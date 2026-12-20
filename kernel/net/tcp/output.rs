@@ -11,7 +11,8 @@
 //! header-only segments are allocated GFP_ATOMIC (Linux
 //! __tcp_push_pending_frames, tcp_send_ack, tcp_retransmit_skb); a
 //! failed allocation sends nothing now and the retransmit or probe
-//! timer tries again.
+//! timer tries again; so does a segment the device's queue drops, which
+//! also reduces the congestion window (tcp_transmit_skb: tcp_enter_cwr).
 //!
 //! Partial segments follow Linux: Nagle with Minshall's variant (hold a
 //! partial segment only while an earlier partial one is unacknowledged)
@@ -23,13 +24,16 @@ use alloc::boxed::Box;
 
 use super::ack::DELACK_MAX;
 use super::cb::{
-    Foc, Out, RTO_MIN, Seg, SegIn, TcpCb, TcpState, Tmr, after, before, flags, skb_mstamp_us,
+    Foc, Out, RTO_MIN, Seg, SegIn, TcpCb, TcpState, Tmr, TxErr, after, before, flags, skb_mstamp_us,
 };
 use super::recovery::{CaState, tag, tso_segs};
 use crate::mm::page_alloc::Gfp;
+use crate::net::csum::{csum_view, finish, pseudo};
+use crate::net::gso::{Gso, GsoType};
 use crate::net::ipv4::{self, IPPROTO_TCP, Ipv4Addr};
 use crate::net::mib::*;
-use crate::net::skb::{Sacks, SkBuff, TX_HEADROOM};
+use crate::net::skb::data::View;
+use crate::net::skb::{Sacks, SkBuff, TX_HEADROOM, TcpSkbCb};
 
 /// TCP header without options
 pub const HLEN: usize = 20;
@@ -78,44 +82,29 @@ impl Push {
     }
 }
 
-/// A copy of `skb`'s payload with headroom for the headers (Linux
-/// skb_clone in tcp_transmit_skb: hk's skbs do not share data)
-fn clone_data(skb: &SkBuff, gfp: Gfp) -> Option<Box<SkBuff>> {
-    let mut c = SkBuff::alloc_tx(skb.len(), gfp)?;
-    c.put_slice(skb.data())?;
-    Some(c)
-}
-
 /// Truesize of a send queue skb before its payload (Linux
 /// tcp_stream_alloc_skb: SKB_TRUESIZE of the linear header room; the
-/// payload is charged as it is copied in or moved)
+/// payload is charged as it is copied in or moved). hk's skb has no
+/// head: the charge is for the one of its transmitted copy
 pub(super) const HEAD_TRUESIZE: usize = TX_HEADROOM + core::mem::size_of::<SkBuff>();
 
-/// Step a send skb's buffer grows by, and the most it may hold beyond
-/// its charge (Linux copies into page frags: sk_page_frag_refill)
-pub(super) const FRAG: usize = crate::mm::filemap::PAGE_SIZE;
-
-/// An skb for up to `len` bytes of send queue payload, charged as its
-/// head only (Linux tcp_stream_alloc_skb, before sk_wmem_schedule)
-pub(super) fn stream_alloc(len: usize, gfp: Gfp) -> Option<Box<SkBuff>> {
-    let mut s = SkBuff::alloc_tx(len, gfp)?;
+/// An skb for the send queues, its payload to come in page fragments,
+/// charged as a head only (Linux tcp_stream_alloc_skb, before
+/// sk_wmem_schedule)
+pub(super) fn stream_alloc(gfp: Gfp) -> Option<Box<SkBuff>> {
+    let mut s = SkBuff::paged(gfp)?;
     s.set_truesize(HEAD_TRUESIZE);
     Some(s)
 }
 
 /// Cut `skb` after `at` payload bytes (Linux tcp_fragment): the rest
-/// moves to a new skb, which takes the FIN and PSH flags and the
-/// rest's truesize, on top of its own head (the caller charges that);
-/// `skb` keeps a buffer fitting what is left. None without memory
-/// (`skb` unchanged)
+/// moves to a new skb by reference (skb_split), which takes the FIN and
+/// PSH flags and the rest's truesize, on top of its own head (the
+/// caller charges that). None without memory (`skb` unchanged)
 fn fragment(skb: &mut SkBuff, at: usize, gfp: Gfp) -> Option<Box<SkBuff>> {
     let rest = skb.len().checked_sub(at)?;
-    let mut n = stream_alloc(rest, gfp)?;
-    n.put_slice(&skb.data()[at..])?;
-    skb.trim(rest)?;
-    if !skb.compact(TX_HEADROOM, FRAG, gfp) {
-        // The rest's bytes are still there
-        let _ = skb.put(rest);
+    let mut n = stream_alloc(gfp)?;
+    if !skb.split(&mut n, at, gfp) {
         return None;
     }
     n.set_truesize(HEAD_TRUESIZE + rest);
@@ -128,20 +117,152 @@ fn fragment(skb: &mut SkBuff, at: usize, gfp: Gfp) -> Option<Box<SkBuff>> {
     Some(n)
 }
 
+/// The GSO state of a segment on its way from its queued skb's control
+/// block (Linux __tcp_transmit_skb's gso_segs, tcp_set_skb_tso_segs)
+fn set_gso(skb: &mut SkBuff, t: &TcpSkbCb) {
+    if t.pcount() > 1 {
+        skb.gso = Gso {
+            ty: GsoType::Tcp4,
+            size: t.gso_size() as u16,
+            segs: t.pcount() as u16,
+            ..Gso::default()
+        };
+    }
+}
+
+use super::mtup::Probed;
+
+/// Linux sysctl_tcp_min_tso_segs, sk_pacing_shift, tcp_tso_rtt_log and
+/// tcp_tso_win_divisor at their defaults
+const MIN_TSO_SEGS: u32 = 2;
+const PACING_SHIFT: u32 = 10;
+const TSO_RTT_LOG: u32 = 9;
+const TSO_WIN_DIVISOR: u32 = 3;
+
 impl TcpCb {
-    /// Queue a SYN (SYN_SENT) or SYN-ACK (the peer's SYN received:
-    /// SYN_RECEIVED, or FIN_WAIT_1 after a close there) with our
-    /// options; false without memory
-    pub(super) fn syn_seg(&mut self, out: &mut Out) -> bool {
+    /// Segments wanted in one skb (Linux tcp_tso_segs): about a
+    /// millisecond of the rate cwnd allows, and more the closer the peer
+    /// is (tcp_tso_autosize), within the route's limits
+    fn tso_autosize(&self, mss: u32) -> u32 {
+        let max = u64::from(self.gso.size);
+        let mut bytes = self.pacing_rate >> PACING_SHIFT;
+        let r = self.min_rtt() >> TSO_RTT_LOG;
+        if r < 32 {
+            bytes = bytes.saturating_add(max >> r);
+        }
+        let segs = (bytes.min(max) / u64::from(mss.max(1))) as u32;
+        segs.max(MIN_TSO_SEGS).clamp(1, self.gso.segs)
+    }
+
+    /// Enough of this connection is in this host's queues: about a
+    /// millisecond at its rate, or two skbs of `truesize`, doubled
+    /// `factor` times (Linux tcp_small_queue_check). With at most one
+    /// skb sent and not acknowledged it always goes on, so a late
+    /// transmit completion cannot stall it
+    fn small_queue(&self, truesize: usize, factor: u32, out: &Out) -> bool {
+        let rate = usize::try_from(self.pacing_rate >> PACING_SHIFT).unwrap_or(usize::MAX);
+        let limit = rate.max(truesize.saturating_mul(2));
+        let over = |l: &dyn super::cb::Link| {
+            l.queued() >= limit.min(l.queue_limit()).saturating_mul(1 << factor)
+        };
+        self.rtx.len() > 1 && out.throttled(over)
+    }
+
+    /// The copy last sent of the queued skb at `seq` has not left this
+    /// host: no reason to send it again (Linux skb_still_in_host_queue)
+    pub(super) fn in_host_queue(&mut self, seq: u32, out: &Out) -> bool {
+        let busy = self.rtx_with(seq, |s| out.throttled(|_| s.fclone_busy()));
+        let busy = busy.unwrap_or(false);
+        if busy {
+            self.net_stat(LINUX_MIB_TCPSPURIOUS_RTX_HOSTQUEUES);
+        }
+        busy
+    }
+
+    /// This host's queues have room again (Linux tcp_tsq_write)
+    pub(super) fn tsq_write(&mut self, now: u64, out: &mut Out) {
+        if !self.may_send() || self.state == TcpState::SynReceived {
+            return;
+        }
+        self.tick(now);
+        if self.lost_out > self.retrans_out && self.cong.snd_cwnd() > self.in_flight() {
+            self.xmit_retransmit_queue(out);
+        }
+        let _ = self.xmit_inner(now, Push::Normal, false, out);
+    }
+
+    /// Packets the congestion window still takes: at most half of it at
+    /// once, "for better scheduling" (Linux tcp_cwnd_test)
+    fn cwnd_test(&self) -> u32 {
+        let cwnd = self.cong.snd_cwnd();
+        (cwnd >> 1)
+            .max(1)
+            .min(cwnd.saturating_sub(self.in_flight()))
+    }
+
+    /// Wait for an ACK that lets a bigger skb go (Linux
+    /// tcp_tso_should_defer): `len` bytes of more than one segment head
+    /// the queue, its `tail` or not, `window` bytes of it left. Some(it
+    /// is the congestion window that limits)
+    fn tso_should_defer(&self, len: u32, window: u32, tail: bool, max_segs: u32) -> Option<bool> {
+        const MSEC: u64 = 1_000_000;
+        if self.ca_state >= super::recovery::CaState::Recovery
+            || self.tcp_clock_cache > self.wstamp_ns + MSEC
+        {
+            return None;
+        }
+        let mss = self.live.mss.get();
+        let cwnd = self.cong.snd_cwnd();
+        let cong = cwnd.saturating_sub(self.in_flight()).saturating_mul(mss);
+        let limit = window.min(cong);
+        if limit >= max_segs.saturating_mul(mss)
+            || (!tail && limit >= len)
+            || limit >= self.snd_wnd.min(cwnd.saturating_mul(mss)) / TSO_WIN_DIVISOR
+        {
+            return None;
+        }
+        // The next ACK is due within min(1 ms, half the RTT), or not soon
+        // enough to wait for
+        let sent = self.rtx.first()?.tstamp as u64;
+        let srtt = u64::from(self.srtt_us) * (1000 >> 3);
+        let due = (sent + srtt).wrapping_sub(self.tcp_clock_cache) as i64;
+        if due > (srtt >> 1).min(MSEC) as i64 {
+            return None;
+        }
+        if cong < window {
+            if cong <= len {
+                return Some(true);
+            }
+        } else if window <= len {
+            return Some(false);
+        }
+        // Nothing follows a FIN
+        (!(tail && self.fin_queued)).then_some(false)
+    }
+
+    /// Send `skb`; the congestion window is reduced if the device's queue
+    /// drops it (Linux __tcp_transmit_skb)
+    fn tx(&mut self, skb: Box<SkBuff>, out: &mut Out) -> Result<(), TxErr> {
+        let r = out.xmit(skb, &mut self.dst_pending_confirm);
+        if r == Err(TxErr::Dropped) {
+            self.enter_cwr();
+        }
+        r
+    }
+
+    /// Send the header-only segment `h`
+    pub(super) fn tx_ctl(&mut self, h: Seg, out: &mut Out) -> Result<(), TxErr> {
+        let skb = out.ctl_skb(h)?;
+        self.tx(skb, out)
+    }
+
+    /// Send a SYN (SYN_SENT) or SYN-ACK (the peer's SYN received:
+    /// SYN_RECEIVED, or FIN_WAIT_1 after a close there) with our options
+    pub(super) fn syn_seg(&mut self, out: &mut Out) -> Result<(), TxErr> {
         let synack = self.state != TcpState::SynSent;
         self.syn_mstamp = self.tcp_mstamp;
-        let ts = if !self.ts_ok {
-            None
-        } else if synack {
-            Some((self.tsval(), self.ts_recent))
-        } else {
-            Some((self.tsval(), 0))
-        };
+        // TS.Recent of a SYN: 0 but for a reused TIME_WAIT entry's
+        let ts = self.ts_ok.then(|| (self.tsval(), self.ts_recent));
         let h = Seg {
             seq: self.iss,
             ack: if synack { self.rcv_nxt } else { 0 },
@@ -154,7 +275,11 @@ impl TcpCb {
             foc: self.syn_option(synack),
             ..Default::default()
         };
-        out.ctl(h)
+        if synack && self.passive {
+            // A request's: Linux tcp_v4_send_synack
+            return out.ctl(h);
+        }
+        self.tx_ctl(h, out)
     }
 
     /// The Fast Open option of the first SYN or SYN-ACK; a SYN's marks
@@ -172,13 +297,13 @@ impl TcpCb {
     /// Linux tcp_send_syn_data's transmit: the SYN carrying the head of
     /// the write queue and the cookie; the data then sits on the
     /// retransmit queue as sent at ISS + 1 (ACK|PSH), TCPOrigDataSent.
-    /// False without memory (nothing sent: the plain SYN follows)
+    /// False if it was not sent (the plain SYN follows)
     pub(super) fn syn_data_send(&mut self, out: &mut Out) -> bool {
         let Some(mut skb) = self.wq.pop_front() else {
             return false;
         };
         let len = skb.len() as u32;
-        let Some(mut c) = clone_data(&skb, out.gfp) else {
+        let Some(mut c) = skb.tx_clone(out.gfp) else {
             self.wq.push_front(skb);
             return false;
         };
@@ -189,17 +314,16 @@ impl TcpCb {
             wnd: self.syn_window(),
             mss: Some(self.adv_mss.min(u32::from(u16::MAX)) as u16),
             ws: self.wscale_ok.then_some(self.rcv_wscale),
-            ts: self.ts_ok.then(|| (self.tsval(), 0)),
+            ts: self.ts_ok.then(|| (self.tsval(), self.ts_recent)),
             sack_perm: self.sack_ok != 0,
             foc: self.syn_option(false),
             ..Default::default()
         };
         h.set_len(len);
-        if put_seg(&mut c, &h).is_none() {
+        if put_seg(&mut c, &h).is_none() || self.tx(c, out).is_err() {
             self.wq.push_front(skb);
             return false;
         }
-        out.segs.push_back(c);
         let t = skb.tcp_mut();
         t.flags = flags::ACK | flags::PSH;
         t.sacked = 0;
@@ -211,6 +335,7 @@ impl TcpCb {
         self.packets_out += 1;
         self.rtx
             .insert_by(skb, |a, b| before(a.tcp().seq, b.tcp().seq));
+        self.sent_move_tail(self.snd_nxt);
         let next = self.snd_nxt.wrapping_add(len);
         self.snd_nxt = next;
         self.snd_max = next;
@@ -225,16 +350,22 @@ impl TcpCb {
 
     /// A SYN or SYN-ACK again (Linux __tcp_retransmit_skb /
     /// tcp_rtx_synack)
-    pub(super) fn syn_rtx(&mut self, out: &mut Out) {
-        self.syn_seg(out);
-        self.tcp_stat(TCP_MIB_RETRANSSEGS);
-        self.net_stat(LINUX_MIB_TCPSYNRETRANS);
+    pub(super) fn syn_rtx(&mut self, out: &mut Out) -> Result<(), TxErr> {
+        let r = self.syn_seg(out);
+        if r.is_ok() || !self.passive {
+            self.tcp_stat(TCP_MIB_RETRANSSEGS);
+            self.net_stat(LINUX_MIB_TCPSYNRETRANS);
+        }
+        if r.is_err() && !self.passive {
+            self.net_stat(LINUX_MIB_TCPRETRANSFAIL);
+        }
+        r
     }
 
     /// The header of a segment of this connection at `seq` with flags
-    /// `fl` and `len` payload bytes: ACK field, window, timestamp; an
-    /// ACK going out settles what was owed
-    fn hdr(&mut self, seq: u32, fl: u8, len: u32) -> Seg {
+    /// `fl` and `len` payload bytes, `segs` packets on the wire: ACK
+    /// field, window, timestamp; an ACK going out settles what was owed
+    fn hdr(&mut self, seq: u32, fl: u8, len: u32, segs: u32) -> Seg {
         let wnd = if fl & flags::ACK != 0 {
             self.select_window()
         } else {
@@ -256,10 +387,13 @@ impl TcpCb {
         // Linux __tcp_transmit_skb: OutSegs leaves out retransmissions
         // (hk's SND.MAX is Linux's snd_nxt)
         let end = seq.wrapping_add(len + u32::from(fl & flags::FIN != 0));
-        self.tcp_stat_if(after(end, self.snd_max) || end == seq, TCP_MIB_OUTSEGS);
-        self.stats.segs_out = self.stats.segs_out.wrapping_add(1);
+        if after(end, self.snd_max) || end == seq {
+            self.tcp_add(TCP_MIB_OUTSEGS, u64::from(segs));
+        }
+        self.stats.segs_out = self.stats.segs_out.wrapping_add(segs);
         if len != 0 {
-            self.stats.data_segs_out = self.stats.data_segs_out.wrapping_add(1);
+            self.stats.data_segs_out = self.stats.data_segs_out.wrapping_add(segs);
+            self.stats.bytes_sent += u64::from(len);
         }
         let mut h = Seg {
             seq,
@@ -287,35 +421,29 @@ impl TcpCb {
             self.ca_event(super::cong::CaEvent::TxStart);
         }
         self.lsndtime = self.clock;
+        self.wstamp_ns = self.wstamp_ns.max(self.tcp_clock_cache);
         self.data_sent(self.clock);
     }
 
     /// Send `skb`'s payload (a queued skb) at `seq` with flags `fl`
-    /// (Linux tcp_transmit_skb on a clone); false without memory
-    fn transmit(&mut self, skb: &SkBuff, seq: u32, fl: u8, out: &mut Out) -> bool {
-        let Some(mut c) = clone_data(skb, out.gfp) else {
-            return false;
-        };
-        if put_seg(&mut c, &self.hdr(seq, fl, skb.len() as u32)).is_none() {
-            return false;
-        }
-        out.segs.push_back(c);
-        true
+    /// (Linux tcp_transmit_skb on a clone)
+    fn transmit(&mut self, skb: &mut SkBuff, seq: u32, fl: u8, out: &mut Out) -> Result<(), TxErr> {
+        let c = skb.tx_clone(out.gfp).ok_or(TxErr::Failed)?;
+        self.send_clone(c, &skb.tcp(), seq, fl, out)
     }
 
     /// A header-only segment at `seq` with flags `fl` (Linux
     /// tcp_send_ack, tcp_xmit_probe_skb). Without memory an owed ACK
     /// waits for the delayed ACK timer (Linux __tcp_send_ack:
     /// inet_csk_schedule_ack + TCP_DELACK_MAX)
-    fn send_ctl(&mut self, seq: u32, fl: u8, out: &mut Out) {
+    fn send_ctl(&mut self, seq: u32, fl: u8, out: &mut Out) -> Result<(), TxErr> {
         let Some(mut skb) = SkBuff::alloc_tx(0, out.gfp) else {
             self.dack.pending = true;
             self.dack.at = Some(self.clock + DELACK_MAX);
-            return;
+            return Err(TxErr::Failed);
         };
-        if put_seg(&mut skb, &self.hdr(seq, fl, 0)).is_some() {
-            out.segs.push_back(skb);
-        }
+        put_seg(&mut skb, &self.hdr(seq, fl, 0, 1)).ok_or(TxErr::Failed)?;
+        self.tx(skb, out)
     }
 
     /// Our FIN was sent and acknowledged
@@ -346,7 +474,39 @@ impl TcpCb {
     /// Send what the windows allow, no ACK check (Linux
     /// tcp_data_snd_check, as header prediction's pure ACK path runs it)
     pub(super) fn data_snd_check(&mut self, now: u64, out: &mut Out) {
-        self.xmit_inner(now, Push::Normal, false, out);
+        let _ = self.xmit_inner(now, Push::Normal, false, out);
+    }
+
+    /// New data was queued, with MSG_MORE if `more` (Linux tcp_push)
+    pub fn push(&mut self, now: u64, more: bool, out: &mut Out) {
+        if self.autocork(out) {
+            return;
+        }
+        if more {
+            self.output_more(now, out);
+        } else {
+            self.output(now, out);
+        }
+    }
+
+    /// The last skb is small and more than it is still on this host: it
+    /// waits for what the next send adds, until that leaves (Linux
+    /// tcp_should_autocork and its caller's second look)
+    fn autocork(&self, out: &Out) -> bool {
+        let (Some(skb), Some(l)) = (self.wq.back(), out.link.as_deref()) else {
+            return false;
+        };
+        if skb.len() >= self.size_goal() as usize || !self.cfg.autocork || self.rtx.is_empty() {
+            return false;
+        }
+        let busy = || l.queued() >= skb.truesize();
+        if !busy() {
+            return false;
+        }
+        if l.throttle() {
+            self.net_stat(LINUX_MIB_TCPAUTOCORKING);
+        }
+        busy()
     }
 
     /// `output` for a send with MSG_MORE
@@ -360,22 +520,42 @@ impl TcpCb {
     }
 
     pub(super) fn xmit(&mut self, now: u64, push: Push, out: &mut Out) {
-        self.xmit_inner(now, push, true, out);
+        let _ = self.xmit_inner(now, push, true, out);
     }
 
     /// `xmit`; with nothing sent, the owed ACK goes out or is delayed
     /// only when `ack_check` (Linux tcp_ack_snd_check after
-    /// tcp_data_snd_check)
-    fn xmit_inner(&mut self, now: u64, push: Push, ack_check: bool, out: &mut Out) {
+    /// tcp_data_snd_check). Err if a segment was stopped by something
+    /// other than the windows: it stays at the send queue's head
+    pub(super) fn xmit_inner(
+        &mut self,
+        now: u64,
+        push: Push,
+        ack_check: bool,
+        out: &mut Out,
+    ) -> Result<(), TxErr> {
         self.tick(now);
         // Linux runs tcp_write_xmit only with a send head
         // (tcp_push_pending_frames)
         let head = self.send_head();
         let mut sent = false;
+        let mut res = Ok(());
+        let mut deferred = false;
         let prior_packets = self.packets_out;
-        while self.may_send() {
-            let Some(fin) = self.next_seg(now, push, out) else {
-                break;
+        let probed = match head && !push.one() && self.may_send() {
+            true => self.mtu_probe(out),
+            false => Probed::No,
+        };
+        sent |= probed == Probed::Sent;
+        let max_segs = self.tso_autosize(self.cur_mss());
+        while self.may_send() && probed != Probed::Wait {
+            let fin = match self.next_seg(now, push, max_segs, &mut deferred, out) {
+                Ok(Some(fin)) => fin,
+                Ok(None) => break,
+                Err(e) => {
+                    res = Err(e);
+                    break;
+                }
             };
             sent = true;
             if fin || push.one() {
@@ -398,21 +578,17 @@ impl TcpCb {
             self.ack_snd_check(now, out);
         }
         // Linux tcp_write_xmit: cwnd-limited when the flight fills it
-        let limited = self.in_flight() >= self.cong.snd_cwnd();
-        if head && (sent || limited) {
+        let limited = deferred || self.in_flight() >= self.cong.snd_cwnd();
+        if head && (sent || limited) && probed != Probed::Wait {
             self.cwnd_validate(limited);
         }
         self.check_persist(now);
+        res
     }
 
-    /// Room for new data: the bytes the peer's window leaves from
-    /// SND.NXT (Linux tcp_snd_wnd_test), none while the packets in
-    /// flight fill the congestion window (tcp_cwnd_test) unless this is
-    /// a loss probe (push_one 2: cwnd_quota forced to 1)
-    fn room(&self, push: Push) -> u32 {
-        if self.in_flight() >= self.cong.snd_cwnd() && push != Push::Tlp {
-            return 0;
-        }
+    /// The bytes the peer's window leaves from SND.NXT (Linux
+    /// tcp_wnd_end - seq)
+    fn window(&self) -> u32 {
         let end = self.snd_una.wrapping_add(self.snd_wnd);
         if after(end, self.snd_nxt) {
             end.wrapping_sub(self.snd_nxt)
@@ -436,33 +612,95 @@ impl TcpCb {
             && !after(self.snd_sml, self.snd_nxt)
     }
 
-    /// Send the next new segment `output` may send, if any: Some(it
-    /// carried the FIN) (Linux tcp_write_xmit's loop body)
-    fn next_seg(&mut self, now: u64, push: Push, out: &mut Out) -> Option<bool> {
-        if after(self.snd_nxt, self.write_seq) {
-            return None; // FIN already sent
-        }
-        let avail = self.write_seq.wrapping_sub(self.snd_nxt);
-        let room = self.room(push);
+    /// How much of the `len` bytes at the write queue's head go out now:
+    /// Some(0) for a FIN alone, None to hold them (Linux
+    /// tcp_write_xmit's tests). `tail`: nothing follows them; `fin`: a
+    /// FIN does.
+    fn split_point(
+        &self,
+        len: u32,
+        (tail, fin): (bool, bool),
+        push: Push,
+        max_segs: u32,
+        deferred: &mut bool,
+    ) -> Option<u32> {
         let mss = self.cur_mss();
-        let head = self.wq.front().map_or(0, |s| s.len() as u32);
-        let n = head.min(mss).min(room);
-        let fin = self.fin_queued && self.snd_nxt.wrapping_add(n) == self.write_seq && room > n;
-        if n == 0 && !fin {
+        let window = self.window();
+        let mut quota = self.cwnd_test();
+        if quota == 0 {
+            // The loss probe goes out even with the window full
+            // (push_one 2), the window probe whatever it is
+            if !push.one() {
+                return None;
+            }
+            quota = 1;
+        }
+        let quota = quota.min(max_segs);
+        if push == Push::Force {
+            // Linux tcp_write_wakeup: cut to one segment and the window
+            let n = len.min(mss);
+            let whole = n + u32::from(fin && n == len) <= window;
+            let n = if whole { n } else { n.min(window) };
+            return (n != 0 || (whole && fin && len == 0)).then_some(n);
+        }
+        // Linux tcp_snd_wnd_test: the first segment whole, its FIN
+        // included, or nothing
+        if len.min(mss) + u32::from(fin && len <= mss) > window {
             return None;
         }
-        let in_flight = self.snd_nxt != self.snd_una;
-        if n < mss && !fin && !push.one() {
-            // Sender SWS avoidance (RFC 9293 3.8.6.2.1): with data in
-            // flight, wait for a full segment unless this ends the queue
-            if n < avail && in_flight && n < self.max_wnd / 2 {
+        if len <= mss {
+            // Nagle holds only the queue's tail; a short segment ahead
+            // of it has no more data to wait for (TCP_NAGLE_PUSH)
+            if len < mss && !fin && tail && self.nagle_hold(push) {
                 return None;
             }
-            if n == avail && self.nagle_hold(push) {
-                return None;
-            }
+            return (len != 0 || fin).then_some(len);
         }
+        if !push.one()
+            && let Some(cwnd) = self.tso_should_defer(len, window, tail, max_segs)
+        {
+            *deferred |= cwnd;
+            return None;
+        }
+        // Linux tcp_mss_split_point
+        let max_len = mss.saturating_mul(quota);
+        let needed = len.min(window);
+        if (max_len <= window && !tail) || max_len <= needed {
+            return Some(len.min(max_len));
+        }
+        let partial = needed % mss;
+        Some(if partial != 0 && self.nagle_hold(push) {
+            needed - partial
+        } else {
+            needed
+        })
+    }
+
+    /// Send the next new segments `output` may send as one skb, if any:
+    /// Some(it carried the FIN) (Linux tcp_write_xmit's loop body)
+    fn next_seg(
+        &mut self,
+        now: u64,
+        push: Push,
+        max_segs: u32,
+        deferred: &mut bool,
+        out: &mut Out,
+    ) -> Result<Option<bool>, TxErr> {
+        if after(self.snd_nxt, self.write_seq) {
+            return Ok(None); // FIN already sent
+        }
+        let avail = self.write_seq.wrapping_sub(self.snd_nxt);
+        let mss = self.cur_mss();
+        let len = self.wq.front().map_or(0, |s| s.len() as u32);
+        let tail = len == avail;
+        let last = (tail, tail && self.fin_queued);
+        let Some(n) = self.split_point(len, last, push, max_segs, deferred) else {
+            return Ok(None);
+        };
         let seq = self.snd_nxt;
+        // A probe cut to the window leaves the FIN for later
+        let cut = push == Push::Force && n + 1 > self.window();
+        let fin = last.1 && n == avail && !cut;
         let mut fl = flags::ACK;
         if n > 0 && seq.wrapping_add(n) == self.write_seq {
             fl |= flags::PSH;
@@ -472,37 +710,30 @@ impl TcpCb {
         }
         // Idle longer than an RTO: the window restarts
         self.slow_start_after_idle_check(now);
-        if !self.send_new(n, fl, out) {
-            return None;
+        if !self.send_new(n, mss, fl, out)? {
+            return Ok(None);
         }
         let next = seq.wrapping_add(n + u32::from(fin));
-        if n < mss {
+        let (segs, _) = tso_segs(n as usize, mss);
+        // Linux tcp_minshall_update
+        if n < segs * mss {
             self.snd_sml = next;
         }
-        // Linux tcp_event_new_data_sent
-        self.net_stat(LINUX_MIB_TCPORIGDATASENT);
-        // Linux tcp_write_xmit: new data sent while reducing counts in PRR
-        if self.in_cwnd_reduction() {
-            self.prr_out += 1;
-        }
-        self.stats.bytes_sent += u64::from(n);
-        self.snd_nxt = next;
-        self.snd_max = next;
-        Some(fin)
+        self.new_data_sent(next, segs);
+        Ok(Some(fin))
     }
 
     /// Send `n` bytes from the write queue's head (cut there if longer,
     /// Linux tcp_fragment) and move them to the retransmit queue, one
     /// packet more out (tcp_event_new_data_sent); a FIN in `fl` rides on
     /// them, or on an skb of its own once the data is gone (Linux
-    /// tcp_send_fin). False without memory.
-    fn send_new(&mut self, n: u32, fl: u8, out: &mut Out) -> bool {
+    /// tcp_send_fin). If it does not go out it stays where it was. False
+    /// if this host's queues hold enough already
+    fn send_new(&mut self, n: u32, mss: u32, fl: u8, out: &mut Out) -> Result<bool, TxErr> {
         let (mut skb, new) = match self.wq.pop_front() {
             Some(s) => (s, false),
             None => {
-                let Some(mut s) = stream_alloc(0, out.gfp) else {
-                    return false;
-                };
+                let mut s = stream_alloc(out.gfp).ok_or(TxErr::Failed)?;
                 s.tcp_mut().seq = self.write_seq;
                 s.tcp_mut().end_seq = self.write_seq;
                 (s, true)
@@ -511,16 +742,38 @@ impl TcpCb {
         if skb.len() > n as usize {
             let Some(rest) = fragment(&mut skb, n as usize, out.gfp) else {
                 self.wq.push_front(skb);
-                return false;
+                return Err(TxErr::Failed);
             };
             // Linux tcp_fragment: sk_wmem_queued_add(buff->truesize)
             // before the rest's payload moves over
             self.wmem_queued += HEAD_TRUESIZE;
             self.wq.push_front(rest);
         }
-        if !self.transmit(&skb, skb.tcp().seq, fl, out) {
+        // Linux tcp_set_skb_tso_segs
+        let (segs, size) = tso_segs(skb.len(), mss);
+        skb.tcp_mut().set_pcount(segs);
+        skb.tcp_mut().set_gso_size(size);
+        if self.small_queue(skb.truesize(), 0, out) {
             self.requeue(skb);
-            return false;
+            return Ok(false);
+        }
+        self.send_queued(skb, new, fl, out)?;
+        Ok(true)
+    }
+
+    /// Send `skb`, taken off the write queue's head, or a FIN's `new`
+    /// one, and move it to the retransmit queue
+    fn send_queued(
+        &mut self,
+        mut skb: Box<SkBuff>,
+        new: bool,
+        fl: u8,
+        out: &mut Out,
+    ) -> Result<(), TxErr> {
+        let (seq, segs) = (skb.tcp().seq, skb.tcp().pcount());
+        if let Err(e) = self.transmit(&mut skb, seq, fl, out) {
+            self.requeue(skb);
+            return Err(e);
         }
         let t = skb.tcp_mut();
         t.flags |= fl;
@@ -528,21 +781,49 @@ impl TcpCb {
             t.end_seq = t.end_seq.wrapping_add(1);
         }
         t.sacked = 0;
-        t.set_pcount(1);
-        t.set_gso_size(0);
         // Linux tcp_rate_skb_sent
         t.tx_delivered = self.delivered;
         t.tx_delivered_mstamp = self.tcp_mstamp.max(1);
         // Linux __tcp_transmit_skb: skb_mstamp_ns
         skb.tstamp = self.tcp_clock_cache as i64;
-        self.packets_out += 1;
+        self.packets_out += segs;
         if new {
             // Linux tcp_send_fin's own skb, charged as it is queued
             self.wmem_queued += skb.truesize();
         }
         self.rtx
             .insert_by(skb, |a, b| before(a.tcp().seq, b.tcp().seq));
-        true
+        self.sent_move_tail(seq);
+        Ok(())
+    }
+
+    /// Send `skb`, `size` bytes off the write queue's head, as one
+    /// segment whatever the MSS (Linux tcp_mtu_probe)
+    pub(super) fn send_mtu_probe(
+        &mut self,
+        mut skb: Box<SkBuff>,
+        size: u32,
+        out: &mut Out,
+    ) -> Result<(), TxErr> {
+        skb.tcp_mut().set_pcount(1);
+        skb.tcp_mut().set_gso_size(0);
+        self.send_queued(skb, false, flags::ACK, out)?;
+        self.new_data_sent(self.snd_nxt.wrapping_add(size), 1);
+        Ok(())
+    }
+
+    /// `segs` packets of new data went out, up to `next` (Linux
+    /// tcp_event_new_data_sent)
+    fn new_data_sent(&mut self, next: u32, segs: u32) {
+        self.net_add(LINUX_MIB_TCPORIGDATASENT, u64::from(segs));
+        // Linux tcp_write_xmit: new data sent while reducing counts in PRR
+        if self.in_cwnd_reduction() {
+            self.prr_out += segs;
+        }
+        // All before it was SACKed: the SACKs to come begin here
+        self.highest_sack.get_or_insert(self.snd_nxt);
+        self.snd_nxt = next;
+        self.snd_max = next;
     }
 
     /// Put an skb back at the head of the write queue (an empty FIN skb
@@ -553,12 +834,20 @@ impl TcpCb {
         }
     }
 
-    /// Send `c`, a copy of a queued skb's payload, at `seq` with `fl`
-    fn send_clone(&mut self, mut c: Box<SkBuff>, seq: u32, fl: u8, out: &mut Out) {
-        let h = self.hdr(seq, fl, c.len() as u32);
-        if put_seg(&mut c, &h).is_some() {
-            out.segs.push_back(c);
-        }
+    /// Send `c`, which shares the payload of a queued skb with control
+    /// block `t`, at `seq` with `fl`
+    fn send_clone(
+        &mut self,
+        mut c: Box<SkBuff>,
+        t: &TcpSkbCb,
+        seq: u32,
+        fl: u8,
+        out: &mut Out,
+    ) -> Result<(), TxErr> {
+        let h = self.hdr(seq, fl, c.len() as u32, t.pcount());
+        put_seg(&mut c, &h).ok_or(TxErr::Failed)?;
+        set_gso(&mut c, t);
+        self.tx(c, out)
     }
 
     /// A pure ACK of everything received (also the RFC 5961 challenge ACK)
@@ -568,7 +857,21 @@ impl TcpCb {
         if self.state == TcpState::Closed {
             return;
         }
-        self.send_ctl(self.snd_nxt, flags::ACK, out);
+        let _ = self.send_ctl(self.acceptable_seq(), flags::ACK, out);
+    }
+
+    /// The sequence number of a segment without data (Linux
+    /// tcp_acceptable_seq): SND.NXT, or the window's end when the peer
+    /// shrank it below by more than the window scale's rounding, so it
+    /// is not dropped as out of window
+    pub(super) fn acceptable_seq(&self) -> u32 {
+        let end = self.snd_una.wrapping_add(self.snd_wnd);
+        let over = self.snd_nxt.wrapping_sub(end);
+        if !before(end, self.snd_nxt) || (self.wscale_ok && over < 1 << self.snd_wscale) {
+            self.snd_nxt
+        } else {
+            end
+        }
     }
 
     // --- the retransmit queue ------------------------------------------------
@@ -597,23 +900,26 @@ impl TcpCb {
             self.adjust_pcount(tags, diff);
         }
         self.wmem_queued += HEAD_TRUESIZE;
+        let cut = rest.tcp().seq;
         self.rtx
             .insert_by(rest, |a, b| before(a.tcp().seq, b.tcp().seq));
+        self.sent_add_after(seq, cut);
         true
     }
 
     /// Drop the first `n` bytes of the sent skb at `seq` (Linux
     /// tcp_trim_head): its seq moves, its truesize and the queue's
-    /// shrink by them and its buffer fits what is left (without memory
-    /// it keeps the old one), the references to it follow, an skb of
-    /// several segments is segmented again; returns the packets it no
-    /// longer counts (its caller accounts for them)
-    pub(super) fn rtx_trim_head(&mut self, seq: u32, n: usize) -> u32 {
-        let Some((new, diff, k)) = self.rtx_with(seq, |s| {
+    /// shrink by them, the references to it follow, an skb of several
+    /// segments is segmented again; returns the packets it no longer
+    /// counts (its caller accounts for them), None without memory
+    /// (skb_unclone: a copy on its way shares the fragments)
+    pub(super) fn rtx_trim_head(&mut self, seq: u32, n: usize) -> Option<u32> {
+        let (new, diff, k) = self.rtx_with(seq, |s| {
             let k = n.min(s.len());
-            let _ = s.pull(k);
+            if !s.eat(k) {
+                return None;
+            }
             s.set_truesize(s.truesize().saturating_sub(k));
-            s.compact(TX_HEADROOM, FRAG, Gfp::ATOMIC);
             let old = s.tcp().pcount();
             if old > 1 {
                 let (p, g) = tso_segs(s.len(), s.tcp().gso_size());
@@ -622,24 +928,23 @@ impl TcpCb {
             }
             let t = s.tcp_mut();
             t.seq = t.seq.wrapping_add(k as u32);
-            (t.seq, old - t.pcount(), k)
-        }) else {
-            return 0;
-        };
+            Some((t.seq, old - t.pcount(), k))
+        })??;
         self.wmem_queued = self.wmem_queued.saturating_sub(k);
+        self.sent_moved(new);
         if self.highest_sack == Some(seq) {
             self.highest_sack = Some(new);
         }
         if self.rtx_hint == Some(seq) {
             self.rtx_hint = Some(new);
         }
-        diff
+        Some(diff)
     }
 
     /// Merge the skb after the one at `seq` into it (Linux
     /// tcp_collapse_retrans): its data with their truesize (skb_shift),
     /// FIN and PSH move over and it goes, one packet less out; false if
-    /// its buffer cannot grow to take them
+    /// it cannot take its fragments
     fn collapse_retrans(&mut self, seq: u32) -> bool {
         let mut c = self.rtx.cursor_floor_mut(|s| !after(s.tcp().seq, seq));
         c.move_next();
@@ -647,18 +952,17 @@ impl TcpCb {
             return false;
         };
         let len = next.len();
-        let fits = self.rtx_with(seq, |h| {
-            h.grow(len, FRAG, usize::MAX, Gfp::ATOMIC).is_some()
-        });
-        let fits = fits == Some(true);
-        if !fits {
+        let mut d = next.take_bytes();
+        let moved = self.rtx_with(seq, |h| h.shift(&mut d, len)) == Some(true);
+        next.set_bytes(d);
+        if !moved {
             self.rtx
                 .insert_by(next, |a, b| before(a.tcp().seq, b.tcp().seq));
             return false;
         }
         let nt = next.tcp();
+        self.sent_gone(next.sent.take());
         self.rtx_with(seq, |h| {
-            let _ = h.put_slice(next.data());
             h.set_truesize(h.truesize() + len);
             let t = h.tcp_mut();
             t.end_seq = nt.end_seq;
@@ -714,15 +1018,28 @@ impl TcpCb {
     /// (Linux __tcp_retransmit_skb: an acknowledged head is trimmed, an
     /// skb beyond a shrunk window waits unless it heads the queue,
     /// longer ones are cut, shorter ones merged with the next). Returns
-    /// the seq it went out at, None if nothing did
-    pub(super) fn retransmit_raw(&mut self, seq: u32, segs: u32, out: &mut Out) -> Option<u32> {
+    /// the seq it went out at
+    pub(super) fn retransmit_raw(
+        &mut self,
+        seq: u32,
+        segs: u32,
+        out: &mut Out,
+    ) -> Result<u32, TxErr> {
+        const NO: TxErr = TxErr::Failed;
+        // "Inconclusive MTU probe"
+        self.mtup.probe = None;
+        if self.in_host_queue(seq, out) {
+            return Err(NO);
+        }
         let mut seq = seq;
-        let (start, end) = self.rtx_with(seq, |s| (s.tcp().seq, s.tcp().end_seq))?;
+        let range = self.rtx_with(seq, |s| (s.tcp().seq, s.tcp().end_seq));
+        let (start, end) = range.ok_or(NO)?;
         if before(start, self.snd_una) {
             if before(end, self.snd_una) {
-                return None;
+                return Err(NO);
             }
-            self.rtx_trim_head(seq, self.snd_una.wrapping_sub(start) as usize);
+            self.rtx_trim_head(seq, self.snd_una.wrapping_sub(start) as usize)
+                .ok_or(NO)?;
             seq = self.snd_una;
         }
         let cur_mss = self.cur_mss();
@@ -730,7 +1047,7 @@ impl TcpCb {
         let mut avail = i64::from(wnd_end.wrapping_sub(seq) as i32);
         if avail <= 0 {
             if seq != self.snd_una {
-                return None;
+                return Err(NO);
             }
             avail = i64::from(cur_mss);
         }
@@ -741,20 +1058,20 @@ impl TcpCb {
                 len = avail;
             }
         }
-        let skb_len = self.rtx_with(seq, |s| s.len())? as i64;
+        let skb_len = self.rtx_with(seq, |s| s.len()).ok_or(NO)? as i64;
         if skb_len > len {
             if !self.rtx_fragment(seq, len as usize, cur_mss) {
-                self.net_stat(LINUX_MIB_TCPRETRANSFAIL);
-                return None;
+                return Err(NO);
             }
         } else {
-            let (tags, diff) = self.rtx_with(seq, |s| {
+            let cut = self.rtx_with(seq, |s| {
                 let old = s.tcp().pcount();
                 let (p, g) = tso_segs(s.len(), cur_mss);
                 s.tcp_mut().set_pcount(p);
                 s.tcp_mut().set_gso_size(g);
                 (s.tcp().sacked, old as i32 - p as i32)
-            })?;
+            });
+            let (tags, diff) = cut.ok_or(NO)?;
             if diff != 0 {
                 self.adjust_pcount(tags, diff);
             }
@@ -764,27 +1081,36 @@ impl TcpCb {
             }
         }
         let gfp = out.gfp;
-        let Some(Some((clone, fl, pc))) = self.rtx_with(seq, |s| {
-            let fl = flags::ACK | (s.tcp().flags & (flags::FIN | flags::PSH));
-            clone_data(s, gfp).map(|c| (c, fl, s.tcp().pcount()))
-        }) else {
-            self.net_stat(LINUX_MIB_TCPRETRANSFAIL);
-            return None;
-        };
-        let n = clone.len();
-        self.send_clone(clone, seq, fl, out);
+        let copy = self.rtx_with(seq, |s| (s.tx_clone(gfp), s.tcp(), s.len()));
+        let (clone, t, n) = copy.ok_or(NO)?;
+        let fl = flags::ACK | (t.flags & (flags::FIN | flags::PSH));
+        let pc = t.pcount();
         self.tcp_add(TCP_MIB_RETRANSSEGS, u64::from(pc));
         self.stats.total_retrans = self.stats.total_retrans.wrapping_add(pc);
         self.stats.bytes_retrans += n as u64;
+        let r = match clone {
+            Some(c) => self.send_clone(c, &t, seq, fl, out),
+            None => Err(NO),
+        };
+        if r.is_err() {
+            self.net_add(LINUX_MIB_TCPRETRANSFAIL, u64::from(pc));
+        }
         let (delivered, stamp, ns) = (self.delivered, self.tcp_mstamp.max(1), self.tcp_clock_cache);
         self.rtx_with(seq, |s| {
             let t = s.tcp_mut();
+            // Sent or not: "To avoid taking spuriously low RTT samples
+            // based on a timestamp for a transmit that never happened"
             t.sacked |= tag::EVER_RETRANS;
-            t.tx_delivered = delivered;
-            t.tx_delivered_mstamp = stamp;
-            s.tstamp = ns as i64;
+            if r.is_ok() {
+                t.tx_delivered = delivered;
+                t.tx_delivered_mstamp = stamp;
+                s.tstamp = ns as i64;
+            }
         });
-        Some(seq)
+        if r.is_ok() {
+            self.sent_move_tail(seq);
+        }
+        r.map(|()| seq)
     }
 
     /// Linux tcp_retransmit_skb: `retransmit_raw`, then the skb is a
@@ -798,23 +1124,23 @@ impl TcpCb {
         segs: u32,
         now: u64,
         out: &mut Out,
-    ) -> Option<u32> {
+    ) -> Result<u32, TxErr> {
         let r = self.retransmit_raw(seq, segs, out);
-        let mut pc = 1;
-        if let Some(at) = r
-            && let Some((tags, p)) = self.rtx_with(at, |s| {
+        let at = r.unwrap_or(seq);
+        let sent = r.is_ok();
+        let (tags, pc) = self
+            .rtx_with(at, |s| {
                 let old = s.tcp().sacked;
-                s.tcp_mut().sacked |= tag::RETRANS;
+                if sent {
+                    s.tcp_mut().sacked |= tag::RETRANS;
+                }
                 (old, s.tcp().pcount())
             })
-        {
-            pc = p;
-            if tags & tag::SACKED_RETRANS == 0 {
-                self.retrans_out += p;
-            }
+            .unwrap_or((tag::SACKED_RETRANS, 1));
+        if sent && tags & tag::SACKED_RETRANS == 0 {
+            self.retrans_out += pc;
         }
         if self.rtx_stamp.is_none() {
-            let at = r.unwrap_or(seq);
             let sent = self.rtx_with(at, |s| skb_mstamp_us(s) / 1000);
             self.rtx_stamp = Some(sent.unwrap_or(now));
         }
@@ -840,6 +1166,7 @@ impl TcpCb {
             }
             None => head,
         };
+        let max_segs = i64::from(self.tso_autosize(self.cur_mss()));
         let mut hole = false;
         let mut rearm = false;
         let mut cur = start;
@@ -870,8 +1197,14 @@ impl TcpCb {
                 cur = self.rtx_next(seq);
                 continue;
             }
-            // One segment per transmit: hk has no GSO (Linux max_segs)
-            let Some(at) = self.retransmit_skb(seq, 1, now, out) else {
+            let truesize = self.rtx_with(seq, |s| s.truesize()).unwrap_or(0);
+            if self.small_queue(truesize, 1, out) {
+                break;
+            }
+            // "In case tcp_shift_skb_data() have aggregated large skbs, we
+            // need to make sure not sending too big TSO packets"
+            let segs = segs.min(max_segs) as u32;
+            let Ok(at) = self.retransmit_skb(seq, segs, now, out) else {
                 break;
             };
             let pc = self.rtx_with(at, |s| s.tcp().pcount()).unwrap_or(1);
@@ -893,9 +1226,24 @@ impl TcpCb {
     /// peer answers with an ACK carrying its window (Linux
     /// tcp_xmit_probe_skb), counted in `mib` (TCPWinProbe or
     /// TCPKeepAlive)
-    pub(super) fn send_probe(&mut self, mib: usize, out: &mut Out) {
+    fn send_probe(&mut self, mib: usize, out: &mut Out) -> Result<(), TxErr> {
         self.net_stat(mib);
-        self.send_ctl(self.snd_una.wrapping_sub(1), flags::ACK, out);
+        self.send_ctl(self.snd_una.wrapping_sub(1), flags::ACK, out)
+    }
+
+    /// Make the peer answer: one segment of what waits if the window
+    /// takes some of it, else a probe counted in `mib` (Linux
+    /// tcp_write_wakeup)
+    pub(super) fn write_wakeup(
+        &mut self,
+        now: u64,
+        mib: usize,
+        out: &mut Out,
+    ) -> Result<(), TxErr> {
+        if self.may_send() && self.send_head() && self.window() != 0 {
+            return self.xmit_inner(now, Push::Force, false, out);
+        }
+        self.send_probe(mib, out)
     }
 
     /// Something to send and nothing in flight, yet nothing went out
@@ -942,24 +1290,9 @@ pub fn reset_for(s: &SegIn) -> Option<Seg> {
 // ============================================================================
 
 /// Internet checksum of a TCP segment with the IPv4 pseudo header
-pub fn checksum(saddr: Ipv4Addr, daddr: Ipv4Addr, seg: &[u8]) -> u16 {
-    let mut sum = u64::from(ipv4::pseudo_header_checksum(
-        saddr,
-        daddr,
-        IPPROTO_TCP,
-        seg.len() as u16,
-    ));
-    let (words, rest) = seg.as_chunks::<2>();
-    for w in words {
-        sum += u64::from(u16::from_be_bytes(*w));
-    }
-    if let [b] = rest {
-        sum += u64::from(*b) << 8;
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
+pub fn checksum(saddr: Ipv4Addr, daddr: Ipv4Addr, seg: View<'_>) -> u16 {
+    let init = ipv4::pseudo_header_checksum(saddr, daddr, IPPROTO_TCP, seg.len() as u16);
+    finish(init, csum_view(seg))
 }
 
 /// Endpoints of a segment on the wire
@@ -1083,30 +1416,39 @@ pub fn put_seg(skb: &mut SkBuff, h: &Seg) -> Option<()> {
 }
 
 /// A segment's header (at `skb`'s data) from `t.laddr:lport` to
-/// `t.raddr:rport`, checksummed (Linux tcp_transmit_skb's th->source /
-/// th->dest and tcp_v4_send_check)
+/// `t.raddr:rport`, the checksum left to the device (Linux
+/// tcp_transmit_skb's th->source / th->dest and __tcp_v4_send_check)
 pub fn finish_hdr(skb: &mut SkBuff, t: &Tuple) -> Option<()> {
-    let d = skb.data_mut();
+    let len = skb.len();
+    let d = skb.head_mut()?;
     if d.len() < HLEN {
         return None;
     }
     d[0..2].copy_from_slice(&t.lport.to_be_bytes());
     d[2..4].copy_from_slice(&t.rport.to_be_bytes());
-    d[16..18].fill(0);
-    let c = checksum(t.laddr, t.raddr, skb.data());
-    skb.data_mut()[16..18].copy_from_slice(&c.to_be_bytes());
+    let init = ipv4::pseudo_header_checksum(t.laddr, t.raddr, IPPROTO_TCP, len as u16);
+    d[16..18].copy_from_slice(&pseudo(init).to_be_bytes());
+    skb.csum_partial(16);
     skb.saddr = Some(t.laddr);
     skb.daddr = Some(t.raddr);
     Some(())
 }
 
 /// A header-only segment `h` from `t`, ready for IP (no socket: RSTs
-/// for unknown tuples, a listener's stray-ACK reset)
+/// for unknown tuples, a listener's stray-ACK reset), its checksum done
+/// (Linux ip_send_unicast_reply)
 pub fn build(h: &Seg, t: &Tuple, gfp: Gfp) -> Option<Box<SkBuff>> {
     let mut skb = SkBuff::alloc_tx(0, gfp)?;
     put_seg(&mut skb, h)?;
     finish_hdr(&mut skb, t)?;
-    Some(skb)
+    skb.checksum_help().then_some(skb)
+}
+
+/// Parse a received segment, its whole header in the linear part
+pub fn parse_skb(skb: &SkBuff) -> Option<(Seg, usize)> {
+    let (mut s, doff) = parse(skb.head())?;
+    s.set_len((skb.len() - doff) as u32);
+    Some((s, doff))
 }
 
 /// Parse a received segment (`b` = TCP header onwards, checksum already
@@ -1367,21 +1709,36 @@ mod tests {
     /// tcp_fragment: the rest takes the end, the FIN and PSH
     #[test]
     fn fragment_moves_the_tail() {
-        let mut skb = SkBuff::alloc_tx(10, Gfp::KERNEL).unwrap();
-        skb.put_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).unwrap();
+        let mut pf = crate::mm::page_frag::PageFrag::new();
+        pf.refill(Gfp::KERNEL).unwrap();
+        let f: Result<_, ()> = pf.fill(10, |b| {
+            b.copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+            Ok(10)
+        });
+        let mut skb = stream_alloc(Gfp::KERNEL).unwrap();
+        assert!(skb.add_frag(f.unwrap().unwrap(), Gfp::KERNEL).is_ok());
+        skb.set_truesize(HEAD_TRUESIZE + 10);
+        // A transmitted copy shares the bytes and keeps its own list
+        let sent = skb.share_frags(Gfp::KERNEL).unwrap();
         skb.tcp_mut().seq = 100;
         skb.tcp_mut().flags = flags::ACK | flags::PSH | flags::FIN;
         skb.tcp_mut().end_seq = 111;
         let rest = fragment(&mut skb, 4, Gfp::KERNEL).unwrap();
         assert_eq!(
-            (skb.data(), skb.tcp().seq, skb.tcp().end_seq),
-            (&[1, 2, 3, 4][..], 100, 104)
+            (skb.view().bytes(0), skb.tcp().seq, skb.tcp().end_seq),
+            (Some([1, 2, 3, 4]), 100, 104)
         );
         assert_eq!(skb.tcp().flags, flags::ACK);
         assert_eq!(
-            (rest.data().len(), rest.tcp().seq, rest.tcp().end_seq),
-            (6, 104, 111)
+            (rest.view().bytes(0), rest.tcp().seq, rest.tcp().end_seq),
+            (Some([5, 6, 7, 8, 9, 10]), 104, 111)
         );
+        assert_eq!((skb.len(), rest.len(), sent.len()), (4, 6, 10));
+        assert_eq!(
+            (skb.truesize(), rest.truesize()),
+            (HEAD_TRUESIZE + 4, HEAD_TRUESIZE + 6)
+        );
+        assert_eq!(sent.view().bytes(3), Some([4, 5]));
         assert!(rest.tcp().has(flags::FIN | flags::PSH));
     }
 }

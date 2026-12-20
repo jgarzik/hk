@@ -9,6 +9,7 @@ use super::cb::{
     Cfg, MSS_DEFAULT, Open, Out, RCV_SHUTDOWN, RTO_MAX, TIMEWAIT_LEN, TcpCb, TcpState, flags, wake,
 };
 use super::output::HEAD_TRUESIZE;
+use super::req::ReqState;
 use super::timewait::{TwCb, TwStatus};
 use crate::mm::page_alloc::Gfp;
 use crate::net::skb::{Sacks, SkBuff};
@@ -16,8 +17,14 @@ use crate::util::error::KernelError;
 
 /// Buffers and memory (`buf.rs`)
 mod buf;
+mod compress;
+mod drop;
 /// Passive Fast Open children (`fastopen.rs`)
 mod fastopen;
+mod mtup;
+mod req;
+mod tsorted;
+mod tsq;
 
 /// A segment as the wire sees it: header fields and payload
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -97,20 +104,20 @@ trait Feed {
 }
 
 impl Feed for TcpCb {
-    /// Feed `s`; a request's completing ACK is handed back, as the
-    /// socket layer does with a listener that has room
-    /// (`TcpSock::syn_recv_sock`): made a full socket, fed again
     fn feed(&mut self, s: &SegIn<'_>, now: u64, out: &mut Out) {
-        let h = s.hdr();
-        self.input(&h, s.skb(), now, out);
-        if let Some(skb) = out.req_ack.take() {
-            self.req_full = true;
-            self.input(&h, skb, now, out);
-        }
+        self.input(&s.hdr(), s.skb(), now, out);
     }
 
+    /// A listener's child for the SYN `s`, its SYN-ACK sent, waiting for
+    /// the ACK (the socket layer makes it from the request when that
+    /// comes: `req` tests the request itself)
     fn passive_in(&mut self, s: &SegIn<'_>, o: Open, now: u64, out: &mut Out) {
-        self.passive(&s.hdr(), o, now, out);
+        let h = s.hdr();
+        let r = self.request(&h, &o);
+        let mut st = ReqState::default();
+        let ts = st.stamp(&r, now * 1000);
+        out.ctl(r.synack(ts, None)).unwrap();
+        self.child_open(&r, &st, o, &h, now);
     }
 }
 
@@ -119,7 +126,13 @@ fn wire(out: &Out) -> Vec<Seg> {
     out.segs
         .iter()
         .map(|skb| {
-            let (h, doff) = super::output::parse(skb.data()).unwrap();
+            let all: Vec<u8> = skb.view().pieces().flatten().copied().collect();
+            let (h, doff) = super::output::parse(&all).unwrap();
+            let n = all.len() - doff;
+            if skb.gso.is_gso() {
+                let (size, segs) = (usize::from(skb.gso.size), usize::from(skb.gso.segs));
+                assert!(segs > 1 && n.div_ceil(size) == segs);
+            }
             Seg {
                 seq: h.seq,
                 ack: h.ack,
@@ -130,7 +143,7 @@ fn wire(out: &Out) -> Vec<Seg> {
                 ts: h.ts,
                 sack_perm: h.sack_perm,
                 sack: h.sack,
-                data: skb.data()[doff..].to_vec(),
+                data: all[doff..].to_vec(),
             }
         })
         .collect()
@@ -157,12 +170,13 @@ fn open(iss: u32, mss: u32) -> Open {
         iss,
         ts_off: iss.wrapping_mul(7919),
         mss,
+        ..Open::default()
     }
 }
 
 /// A passive open for `syn` with receive buffer `cap`
 fn passive(syn: &Seg, iss: u32, mss: u32, cap: usize, now: u64, out: &mut Out) -> TcpCb {
-    let mut b = TcpCb::new(cfg(), Default::default());
+    let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
     b.rcvbuf = cap as u32;
     b.passive_in(&seg_in(syn), open(iss, mss), now, out);
     b
@@ -204,6 +218,7 @@ fn pass(_: &Pair, _: bool, _: &Seg, _: usize) -> Fate {
 fn cfg() -> Cfg {
     Cfg {
         syn_retries: 2,
+        syn_linear_timeouts: 0,
         synack_retries: 2,
         retries2: 15,
         fin_timeout: 60_000,
@@ -225,13 +240,13 @@ impl Pair {
     /// Same, with a's and b's knobs
     fn with_cfgs(mss: u32, cap: usize, ca: Cfg, cb: Cfg) -> Self {
         let mut p = Self::bare();
-        p.a = TcpCb::new(ca, Default::default());
+        p.a = TcpCb::new(ca, Default::default(), Default::default());
         let mut out = Out::default();
         p.a.connect(open(1000, mss), p.now, &mut out);
         p.take(true, out);
         let (_, syn) = p.wire.pop_front().unwrap();
         let mut out = Out::default();
-        p.b = TcpCb::new(cb, Default::default());
+        p.b = TcpCb::new(cb, Default::default(), Default::default());
         p.b.rcvbuf = cap as u32;
         p.b.passive_in(&seg_in(&syn), open(5000, mss), p.now, &mut out);
         p.take(false, out);
@@ -243,8 +258,8 @@ impl Pair {
 
     fn bare() -> Self {
         Self {
-            a: TcpCb::new(cfg(), Default::default()),
-            b: TcpCb::new(cfg(), Default::default()),
+            a: TcpCb::new(cfg(), Default::default(), Default::default()),
+            b: TcpCb::new(cfg(), Default::default(), Default::default()),
             now: 0,
             wire: VecDeque::new(),
             held: None,
@@ -258,6 +273,7 @@ impl Pair {
 
     /// Put `out`'s segments on the wire (from a if `from_a`)
     fn take(&mut self, from_a: bool, out: Out) {
+        tsorted::check(if from_a { &mut self.a } else { &mut self.b });
         for s in wire(&out) {
             let to_b = from_a;
             let i = self.count[!to_b as usize];
@@ -315,6 +331,21 @@ impl Pair {
         while self.step() {
             n += 1;
             assert!(n < 1_000_000, "segment storm");
+        }
+    }
+
+    /// `run`, the delayed ACKs sent too (a FIN's, Linux tcp_fin)
+    fn run_acks(&mut self) {
+        self.run();
+        while let Some(at) = self.a.dack.at.into_iter().chain(self.b.dack.at).min() {
+            self.now = self.now.max(at);
+            let mut out = Out::default();
+            self.a.on_timer(self.now, &mut out);
+            self.take(true, out);
+            let mut out = Out::default();
+            self.b.on_timer(self.now, &mut out);
+            self.take(false, out);
+            self.run();
         }
     }
 
@@ -421,7 +452,7 @@ fn handshake_options_and_isn() {
 
 #[test]
 fn mss_default_without_option() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     a.connect(open(1, 1460), 0, &mut out);
     let synack = SegIn {
@@ -461,7 +492,7 @@ fn lossy(_: &Pair, to_b: bool, s: &Seg, i: usize) -> Fate {
 
 /// The send queues' truesize (Linux sk_wmem_queued); each skb's is its
 /// head and its payload, however it was split, merged or trimmed, and
-/// it holds at most a page more
+/// it holds no head of its own
 fn queued_truesize(c: &TcpCb) -> usize {
     tight(c);
     for s in c.wq.iter().chain(c.rtx.iter()) {
@@ -471,12 +502,12 @@ fn queued_truesize(c: &TcpCb) -> usize {
         + c.rtx.iter().map(|s| s.truesize()).sum::<usize>()
 }
 
-/// Every queued send skb holds at most a page more than it is charged
-/// (Linux's page frag slack)
+/// Every queued send skb holds its payload in fragments only, its own
+/// memory within the head it is charged
 fn tight(c: &TcpCb) {
     for s in c.wq.iter().chain(c.rtx.iter()) {
-        let slack = s.mem_size() - s.truesize();
-        assert!(slack <= 4096, "{} bytes held past {}", slack, s.truesize());
+        assert_eq!(s.headlen(), 0);
+        assert!(s.mem_size() <= HEAD_TRUESIZE);
     }
 }
 
@@ -524,6 +555,161 @@ fn syn_retries_then_etimedout() {
     assert_eq!(p.now, 7000);
     assert_eq!(p.a_out.err, Some(KernelError::TimedOut));
     assert!(p.a_out.done);
+}
+
+/// Linux tcp_syn_linear_timeouts: that many timeouts of a SYN before
+/// the backoff starts, and as many more SYNs; tcp_syn_retries' time
+/// still bounds the whole
+#[test]
+fn syn_linear_timeouts() {
+    let mut p = Pair::bare();
+    let c = Cfg {
+        syn_linear_timeouts: 2,
+        ..cfg()
+    };
+    p.a = TcpCb::new(c, Default::default(), Default::default());
+    p.filter = drop_all;
+    let mut out = Out::default();
+    p.a.connect(open(1, 1460), 0, &mut out);
+    p.take(true, out);
+    p.until(|p| p.a.state == TcpState::Closed, 100);
+    let syns: Vec<u64> = p.log.iter().map(|l| l.0).collect();
+    assert_eq!(syns, [0, 1000, 2000, 3000, 5000]);
+    assert_eq!(p.now, 9000);
+}
+
+/// Linux tcp_rcv_synsent_state_process: a bad ACK answering the first
+/// SYN is an old connection of the peer, reset, and the SYN goes again
+/// at once; not for one after a retransmission
+#[test]
+fn syn_sent_bad_ack_resends_syn() {
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
+    a.connect(open(500, 1460), 0, &mut Out::default());
+    let bad = SegIn {
+        seq: 9,
+        ack: 77,
+        flags: flags::ACK,
+        ..Default::default()
+    };
+    let mut out = Out::default();
+    a.feed(&bad, 10, &mut out);
+    assert!(wire(&out)[0].has(flags::RST));
+    assert_eq!(a.next_timer(), Some(12));
+    let mut out = Out::default();
+    a.on_timer(12, &mut out);
+    assert_eq!(
+        (wire(&out)[0].flags & flags::SYN, wire(&out)[0].seq),
+        (flags::SYN, 500)
+    );
+    let t = a.next_timer();
+    assert!(t >= Some(1012));
+    a.feed(&bad, 20, &mut Out::default());
+    assert_eq!(a.next_timer(), t);
+}
+
+/// Linux tcp_acceptable_seq: a segment without data has SND.NXT unless
+/// the peer shrank its window below that by more than the scale's
+/// rounding; then the window's end
+#[test]
+fn control_seq_within_shrunk_window() {
+    for (wnd, over) in [(0, 2000), (14, 208), (15, 0)] {
+        let mut p = Pair::new(1000);
+        p.filter = drop_all;
+        // Two segments from the initial window of the peer, unanswered
+        p.send_a(&pattern(2000));
+        let (una, nxt) = (p.a.snd_una, p.a.snd_max);
+        assert_eq!(nxt.wrapping_sub(una), 2000);
+        let s = SegIn {
+            seq: p.a.rcv_nxt,
+            ack: una,
+            flags: flags::ACK,
+            wnd,
+            data: b"x",
+            ..Default::default()
+        };
+        p.a.feed(&s, p.now, &mut Out::default());
+        let want = nxt.wrapping_sub(over);
+        let mut out = Out::default();
+        p.a.send_ack(&mut out);
+        assert_eq!(wire(&out)[0].seq, want, "ACK, wnd {wnd}");
+        let mut out = Out::default();
+        p.a.disconnect(&mut out);
+        let w = wire(&out);
+        assert!(w[0].has(flags::RST));
+        assert_eq!(w[0].seq, want, "RST, wnd {wnd}");
+    }
+}
+
+/// Linux tcp_send_delayed_ack: at most tcp_delack_max, one tick less
+/// than the smallest RTO
+#[test]
+fn delayed_ack_before_min_rto() {
+    let mut p = Pair::new(1000);
+    p.send_a(b"x");
+    p.run();
+    p.b.live.quick.set(0);
+    p.b.live.pingpong.set(true);
+    p.b.live.ato.set(800);
+    p.b.srtt_us = 8 * 500_000;
+    let t = p.now;
+    p.send_a(b"y");
+    p.run();
+    assert_eq!(p.b.dack.at, Some(t + 199));
+}
+
+/// Linux __tcp_ack_snd_check: more than a segment unacknowledged is
+/// held while the window cannot advance, but not from a reader that
+/// waits for more (SO_RCVLOWAT), who will not make room
+#[test]
+fn rcvlowat_acks_at_once() {
+    for low in [1, 100_000] {
+        let mut p = Pair::new(1000);
+        for _ in 0..4 {
+            p.send_a(&pattern(1000));
+            p.run();
+        }
+        p.read_b(1 << 20);
+        p.run();
+        assert_eq!(p.a.snd_una, p.a.snd_max);
+        p.b.opts.rcvlowat = low;
+        p.b.live.quick.set(0);
+        p.b.rcv_ssthresh = p.b.rcv_wnd() / 2;
+        p.b.window_clamp = p.b.rcv_ssthresh;
+        p.b.dack.at = None;
+        p.send_a(&pattern(2 * p.a.live.mss.get() as usize));
+        p.run();
+        assert_eq!(p.a.snd_una == p.a.snd_max, low != 1, "rcvlowat {low}");
+    }
+}
+
+/// Linux tcp_ld_RTO_revert (RFC 6069): an unreachable quoting the head
+/// takes one step of the backoff back, the timeout counted from the
+/// head's last transmission; overdue, it is sent again now
+#[test]
+fn icmp_unreachable_reverts_backoff() {
+    let mut p = Pair::new(1000);
+    p.filter = drop_all;
+    p.send_a(b"hello");
+    let una = p.a.snd_una;
+    // Not a retransmission yet: nothing to undo
+    let t = p.a.next_timer();
+    p.a.rto_revert(una, p.now, &mut Out::default());
+    assert_eq!(p.a.next_timer(), t);
+    p.until(|p| p.a.live.backoff.get() == 3, 100);
+    let (sent, rto) = (p.now, p.a.live.rto.get());
+    assert_eq!(p.a.next_timer(), Some(sent + 8 * rto));
+    // Another segment than the head
+    p.a.rto_revert(una.wrapping_add(1), sent + 1, &mut Out::default());
+    assert_eq!(p.a.live.backoff.get(), 3);
+    p.a.rto_revert(una, sent + 1, &mut Out::default());
+    // The time passed is rounded up to a tick
+    let t = p.a.next_timer().expect("armed");
+    assert!((sent + 4 * rto - 1..=sent + 4 * rto).contains(&t));
+    let mut out = Out::default();
+    p.a.rto_revert(una, sent + 3 * rto, &mut out);
+    let w = wire(&out);
+    assert_eq!((w.len(), w[0].seq), (1, una));
+    assert_eq!(p.a.live.backoff.get(), 2);
 }
 
 #[test]
@@ -790,7 +976,7 @@ fn new_control_block_clears_timeout_counts() {
     live.retransmits.set(7);
     live.backoff.set(7);
     live.probes.set(7);
-    let cb = TcpCb::new(cfg(), live);
+    let cb = TcpCb::new(cfg(), live, Default::default());
     assert_eq!(cb.live.retransmits.get(), 0);
     assert_eq!(cb.live.backoff.get(), 0);
     assert_eq!(cb.live.probes.get(), 0);
@@ -841,7 +1027,7 @@ fn forward_progress_confirms_neighbour() {
     let mut out = Out::default();
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::FinWait2);
     assert!(p.a.dst_pending_confirm);
 }
@@ -853,7 +1039,7 @@ fn active_close_and_time_wait() {
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
     assert_eq!(p.a.state, TcpState::FinWait1);
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::FinWait2);
     assert_eq!(p.b.state, TcpState::CloseWait);
     assert_eq!(p.b_out.shut & RCV_SHUTDOWN, RCV_SHUTDOWN);
@@ -906,6 +1092,48 @@ fn tw_seg(seq: u32, fl: u8, ts: Option<(u32, u32)>) -> super::cb::Seg {
         ..Default::default()
     }
     .hdr()
+}
+
+/// Linux tcp_twsk_unique: a connect from a port of its own takes the
+/// tuple at once, one picking a port only an entry older than the delay
+/// and in true TIME_WAIT; the connection goes on past the old one's
+/// sequence numbers and echoes its TS.Recent
+#[test]
+fn time_wait_reuse() {
+    let (p, tw, _) = tw_pair();
+    let now = p.now;
+    let r = tw.reuse(None, now).expect("bound port");
+    assert_eq!(r.seq, p.a.snd_max.wrapping_add(65537));
+    assert_eq!(r.ts_recent, tw.ts_recent);
+    assert_eq!(tw.reuse(Some(1000), now + 1000), None);
+    assert_eq!(tw.reuse(Some(1000), now + 1001), Some(r));
+    let mut c = TcpCb::new(cfg(), Default::default(), Default::default());
+    c.connect_init(open(7, 1460), now + 1001);
+    c.tw_reuse(&r);
+    let mut out = Out::default();
+    c.connect_send(None, now + 1001, &mut out);
+    let w = wire(&out);
+    assert_eq!(w[0].seq, r.seq);
+    assert_eq!(w[0].ts.map(|t| t.1), Some(r.ts_recent));
+    // Without a timestamp there is nothing to tell old segments by
+    let off = Cfg { ts: 0, ..cfg() };
+    let mut p = Pair::with_cfgs(1460, 64 * 1024, off, off);
+    let (tw, _) = tw_close(&mut p);
+    assert_eq!(tw.reuse(None, p.now + 5000), None);
+}
+
+/// An orphan's FIN_WAIT_2 is only reused by a bound port
+#[test]
+fn fin_wait2_entry_reuse() {
+    let mut p = Pair::new(1460);
+    let mut out = Out::default();
+    p.a.close(false, p.now, &mut out);
+    p.take(true, out);
+    p.run_acks();
+    assert_eq!(p.a.state, TcpState::FinWait2);
+    let tw = TwCb::from_cb(&p.a);
+    assert!(tw.reuse(None, p.now).is_some());
+    assert_eq!(tw.reuse(Some(1000), p.now + 5000), None);
 }
 
 /// A retransmitted FIN is ACKed at once and restarts 2MSL (Linux
@@ -986,7 +1214,7 @@ fn half_close_keeps_receiving() {
     let mut out = Out::default();
     assert!(p.a.shutdown_wr(p.now, &mut out));
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::FinWait2);
     assert_eq!(p.b.state, TcpState::CloseWait);
     // b keeps sending to a, which keeps reading
@@ -1091,7 +1319,7 @@ fn rst_rules_rfc5961() {
 
 #[test]
 fn syn_sent_refused_and_bad_ack() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     a.connect(open(500, 1460), 0, &mut out);
     // An ACK for something else: RST from its ACK, still SYN_SENT
@@ -1224,7 +1452,7 @@ fn orphan_fin_wait2_times_out() {
     let mut out = Out::default();
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::FinWait2);
     assert!(p.a_out.timewait);
     let tw = TwCb::from_cb(&p.a);
@@ -1238,7 +1466,7 @@ fn orphan_fin_wait2_times_out() {
     let mut out = Out::default();
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert!(!p.a_out.timewait);
     let t = p.now;
     assert!(p.until(|p| p.a_out.timewait, 10));
@@ -1249,79 +1477,14 @@ fn orphan_fin_wait2_times_out() {
     let mut out = Out::default();
     p.a.shutdown_wr(p.now, &mut out);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::FinWait2);
     assert_eq!(p.a.next_timer(), None);
 }
 
 #[test]
-fn duplicate_syn_resends_synack() {
-    let mut a = TcpCb::new(cfg(), Default::default());
-    let mut out = Out::default();
-    a.connect(open(10, 1460), 0, &mut out);
-    let syn = wire(&out)[0].clone();
-    let mut out = Out::default();
-    let mut b = passive(&syn, 99, 1460, BUFS.0, 0, &mut out);
-    let synack = wire(&out)[0].clone();
-    let mut out = Out::default();
-    b.feed(&seg_in(&syn), 1, &mut out);
-    // The same SYN-ACK, but a fresh TSval
-    let again = Seg {
-        ts: synack.ts,
-        ..wire(&out)[0].clone()
-    };
-    assert_eq!(wire(&out).len(), 1);
-    assert_eq!(again, synack);
-    assert_eq!(b.state, TcpState::SynReceived);
-    assert_eq!(b.stats.total_retrans, 1);
-    // Rate limited (Linux tcp_oow_rate_limited), resent after that
-    let mut out = Out::default();
-    b.feed(&seg_in(&syn), 100, &mut out);
-    assert!(wire(&out).is_empty());
-    let mut out = Out::default();
-    b.feed(&seg_in(&syn), 600, &mut out);
-    assert_eq!(wire(&out).len(), 1);
-    assert!(wire(&out)[0].flags & flags::SYN != 0);
-}
-
-#[test]
-fn new_syn_resets_request() {
-    let mut a = TcpCb::new(cfg(), Default::default());
-    let mut out = Out::default();
-    a.connect(open(10, 1460), 0, &mut out);
-    let syn = wire(&out)[0].clone();
-    let mut out = Out::default();
-    let mut b = passive(&syn, 99, 1460, BUFS.0, 0, &mut out);
-    // A SYN at RCV.NXT (in window, another ISN): Linux tcp_check_req
-    // resets and drops the request
-    let syn2 = Seg { seq: 11, ..syn };
-    let mut out = Out::default();
-    b.feed(&seg_in(&syn2), 1, &mut out);
-    assert_eq!(b.state, TcpState::Closed);
-    assert_eq!(wire(&out).len(), 1);
-    assert_eq!(wire(&out)[0].flags, flags::RST | flags::ACK);
-    assert_eq!(wire(&out)[0].ack, 12);
-}
-
-#[test]
-fn synack_retries_then_give_up() {
-    let mut p = Pair::bare();
-    let mut out = Out::default();
-    p.a.connect(open(1, 1460), 0, &mut out);
-    let syn = wire(&out)[0].clone();
-    let mut out = Out::default();
-    p.b = passive(&syn, 2, 1460, BUFS.0, 0, &mut out);
-    p.filter = drop_all;
-    p.a = TcpCb::new(cfg(), Default::default());
-    p.until(|p| p.b.state == TcpState::Closed, 20);
-    let times: Vec<u64> = p.log.iter().filter(|l| !l.1).map(|l| l.0).collect();
-    assert_eq!(times, [1000, 3000]);
-    assert_eq!(p.now, 7000);
-}
-
-#[test]
 fn ack_with_data_completes_handshake() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     a.connect(open(10, 1460), 0, &mut out);
     let syn = wire(&out)[0].clone();
@@ -1376,6 +1539,74 @@ fn pmtu_shrinks_segments() {
     assert_eq!(p.a.wmem_queued, queued_truesize(&p.a));
 }
 
+/// After the MSS fell with data queued, the old skbs leave short rests
+/// ahead of the queue's tail: they go with the rest of the window
+/// (Linux tcp_write_xmit: TCP_NAGLE_PUSH for all but the tail), not one
+/// per round trip
+#[test]
+fn short_skb_ahead_of_tail_is_sent() {
+    let mut p = Pair::with_cap(1460, 1 << 20);
+    p.a.sndbuf = 1 << 20;
+    p.filter = drop_all;
+    p.send_a(&pattern(60 * 1460));
+    let una = p.a.snd_una;
+    assert_eq!(p.a.snd_nxt.wrapping_sub(una), 10 * p.a.live.mss.get());
+    // The flight arrived, then the path MTU fell
+    let ack = |p: &Pair, ack: u32| SegIn {
+        seq: p.a.rcv_nxt,
+        ack,
+        flags: flags::ACK,
+        wnd: 60_000,
+        ..Default::default()
+    };
+    let (nxt, now) = (p.a.snd_nxt, p.now);
+    p.a.pmtu(1040, now, &mut Out::default());
+    let mss = p.a.live.mss.get() as usize;
+    let mut out = Out::default();
+    p.a.feed(&ack(&p, nxt), now, &mut out);
+    let sent: Vec<usize> = wire(&out).iter().map(|s| s.data.len()).collect();
+    assert!(sent.iter().any(|&n| n < mss), "{sent:?}");
+    assert_eq!(p.a.in_flight(), p.a.cong.snd_cwnd(), "{sent:?}");
+}
+
+/// A segment the window does not hold whole stays (Linux
+/// tcp_snd_wnd_test), also with nothing in flight, until the probe
+/// timer sends what fits (tcp_write_wakeup), its FIN left behind
+#[test]
+fn partial_window_waits_for_probe() {
+    for fin in [false, true] {
+        let mut p = Pair::new(1000);
+        // A window of 384 bytes (3 units of 128)
+        let s = SegIn {
+            seq: p.a.rcv_nxt,
+            ack: p.a.snd_una,
+            flags: flags::ACK,
+            wnd: 3,
+            ..Default::default()
+        };
+        p.a.feed(&s, p.now, &mut Out::default());
+        assert_eq!(p.a.snd_wnd, 384);
+        let una = p.a.snd_una;
+        let mut out = Out::default();
+        if fin {
+            // The data fits, its FIN does not
+            p.a.send(&pattern(384));
+            p.a.shutdown_wr(p.now, &mut out);
+        } else {
+            p.a.send(&pattern(500));
+            p.a.output(p.now, &mut out);
+        }
+        assert!(wire(&out).is_empty());
+        let t = p.a.next_timer().expect("probe timer");
+        let mut out = Out::default();
+        p.a.on_timer(t, &mut out);
+        let w = wire(&out);
+        assert_eq!(w.len(), 1);
+        assert_eq!((w[0].seq, w[0].data.len()), (una, 384));
+        assert!(!w[0].has(flags::FIN));
+    }
+}
+
 /// An skb of `len` bytes of `v` at `seq`
 fn piece(seq: u32, len: usize, v: u8) -> Box<SkBuff> {
     SegIn {
@@ -1384,6 +1615,39 @@ fn piece(seq: u32, len: usize, v: u8) -> Box<SkBuff> {
         ..Default::default()
     }
     .skb()
+}
+
+/// tcp_ooo_try_coalesce: an skb that continues another joins it, by
+/// copy or by reference, unless a clone shares their bytes; the queue's
+/// counts follow
+#[test]
+fn ooo_coalesces() {
+    use super::cb::{Ins, Ooo};
+    let mut o = Ooo::default();
+    assert_eq!(o.insert(piece(100, 10, 1), None).0, Ins::Queued);
+    assert_eq!(o.insert(piece(110, 1000, 2), None).0, Ins::Merged);
+    assert_eq!(o.insert(piece(1110, 2000, 3), None).0, Ins::Merged);
+    assert_eq!((o.pieces(), o.bytes()), (1, 3010));
+    let shared = piece(3110, 10, 4);
+    let held = shared
+        .clone_gfp(crate::mm::page_alloc::Gfp::KERNEL)
+        .unwrap();
+    assert_eq!(o.insert(shared, None).0, Ins::Queued);
+    // Before another: not joined
+    assert_eq!(o.insert(piece(90, 10, 0), None).0, Ins::Queued);
+    assert_eq!((o.pieces(), o.bytes()), (3, 3030));
+    let want = [(90, 10, 0), (100, 3010, 1), (3110, 10, 4)];
+    for (seq, len, first) in want {
+        let s = o.take(seq, seq, None).0.unwrap();
+        assert_eq!((s.tcp().seq, s.len()), (seq, len));
+        assert_eq!(s.view().bytes(0), Some([first]));
+        if seq == 100 {
+            assert_eq!(s.view().bytes(9), Some([1, 2]));
+            assert_eq!(s.view().bytes(1009), Some([2, 3]));
+        }
+    }
+    assert_eq!((o.bytes(), o.truesize()), (0, 0));
+    drop(held);
 }
 
 /// tcp_data_queue_ofo: a covered skb is dropped, one starting where
@@ -1451,14 +1715,20 @@ fn ooo_prune_from_the_top() {
     assert!(o.is_empty() && o.prune_after(100).is_none());
 }
 
+/// Data running past the window (Linux tcp_sequence): taken whole into
+/// an empty receive queue, dropped (BeyondWindow, an ACK at once) with
+/// data queued
 #[test]
-fn rcv_nxt_only_over_accepted_bytes() {
+fn data_past_window() {
+    use crate::net::mib::LINUX_MIB_BEYOND_WINDOW;
     // A 40000-byte buffer offers 40000 * 65 / 256 (Linux
     // TCP_DEFAULT_SCALING_RATIO before any segment is measured)
     let mut p = Pair::with_cap(60_000, 40_000);
-    // b offers 10156; a 30000-byte flood is cut at the window edge
+    let mib = crate::net::mib::NetMib::new().unwrap();
+    p.b.mib = Some(mib.clone());
+    assert_eq!(p.b.rcv_wnd(), 10_156);
     let flood = pattern(30_000);
-    let big = SegIn {
+    let seg = |p: &Pair| SegIn {
         seq: p.b.rcv_nxt,
         ack: p.b.snd_una,
         flags: flags::ACK,
@@ -1466,14 +1736,208 @@ fn rcv_nxt_only_over_accepted_bytes() {
         data: &flood,
         ..Default::default()
     };
-    let (start, edge) = (p.b.rcv_nxt, p.b.rcv_nxt.wrapping_add(p.b.rcv_wnd()));
-    assert_eq!(p.b.rcv_wnd(), 10_156);
+    let end = p.b.rcv_nxt.wrapping_add(30_000);
     let mut out = Out::default();
-    p.b.feed(&big, p.now, &mut out);
-    assert_eq!(p.b.rcv_nxt, edge);
-    assert_eq!(p.b.rcvq_len(), edge.wrapping_sub(start) as usize);
+    p.b.feed(&seg(&p), p.now, &mut out);
+    assert_eq!(p.b.rcv_nxt, end);
+    assert_eq!(p.b.rcvq_len(), 30_000);
     // Its ACK offers a zero window
     assert_eq!(wire(&out).last().unwrap().wnd, 0);
+    assert_eq!(mib.net.fold(LINUX_MIB_BEYOND_WINDOW), 0);
+    let mut out = Out::default();
+    p.b.feed(&seg(&p), p.now, &mut out);
+    assert_eq!(p.b.rcv_nxt, end);
+    assert_eq!(wire(&out).len(), 1);
+    assert_eq!(mib.net.fold(LINUX_MIB_BEYOND_WINDOW), 1);
+}
+
+/// A pure segment to b from outside the window's ordinary flow
+fn to_b<'a>(p: &Pair, seq: u32, fl: u8, data: &'a [u8]) -> SegIn<'a> {
+    SegIn {
+        seq,
+        ack: p.b.snd_una,
+        flags: fl,
+        wnd: 1000,
+        ts: Some((p.a.tsval(), p.b.tsval())),
+        data,
+        ..Default::default()
+    }
+}
+
+/// Data dropped for lack of memory is answered with a zero window that
+/// is recorded (Linux tcp_select_window, ICSK_ACK_NOMEM): the reader's
+/// progress sends a window update, and what was in flight within the
+/// window offered before stays acceptable (rcv_mwnd_seq)
+#[test]
+fn nomem_window_reopens() {
+    let mut p = Pair::new(1000);
+    let d = pattern(1000);
+    let nxt = p.b.rcv_nxt;
+    p.b.feed(&to_b(&p, nxt, flags::ACK, &d), 0, &mut Out::default());
+    // What rmem_ok leaves after a drop
+    p.b.ack_nomem = true;
+    let mut out = Out::default();
+    p.b.send_ack(&mut out);
+    assert_eq!(wire(&out)[0].wnd, 0);
+    assert_eq!(p.b.rcv_wnd(), 0);
+    assert_eq!(p.b.pred_flags, 0);
+    // The reader empties the queue: the window opens at once
+    let mut out = Out::default();
+    let mut buf = [0u8; 1000];
+    assert_eq!(p.b.recv(&mut buf, 0, true, &mut out), 1000);
+    let w = wire(&out);
+    assert_eq!(w.len(), 1, "window update");
+    assert_ne!(w[0].wnd, 0);
+    // Shut again: a segment sent into the window offered before is still
+    // in sequence space (a RST there is challenged, not ignored)
+    p.b.ack_nomem = true;
+    p.b.send_ack(&mut Out::default());
+    assert_eq!(p.b.rcv_wnd(), 0);
+    let at = p.b.rcv_nxt.wrapping_add(2000);
+    let mut out = Out::default();
+    p.b.feed(&to_b(&p, at, flags::RST | flags::ACK, &[]), 0, &mut out);
+    assert_eq!(wire(&out).len(), 1, "challenge ACK");
+}
+
+/// Linux tcp_sequence starts at Last.ACK.sent (rcv_wup): an old segment
+/// after it is processed (its ACK counts), one before it is not
+#[test]
+fn old_segment_from_last_ack_sent() {
+    let mut p = Pair::new(1000);
+    p.send_a(b"x");
+    p.run();
+    p.b.live.quick.set(0);
+    let d = pattern(100);
+    let start = p.b.rcv_nxt;
+    let mut out = Out::default();
+    p.b.feed(&to_b(&p, start, flags::ACK, &d), 0, &mut out);
+    assert!(wire(&out).is_empty(), "delayed");
+    assert_eq!(p.b.rcv_wup, start);
+    // b has data in flight; an old pure segment acknowledges it
+    p.b.send(&[1; 10]);
+    let wup = p.b.rcv_wup;
+    p.b.output(0, &mut Out::default());
+    p.b.rcv_wup = wup;
+    let mut s = to_b(&p, start, flags::ACK, &[]);
+    s.ack = p.b.snd_max;
+    p.b.feed(&s, 0, &mut Out::default());
+    assert_eq!(p.b.snd_una, p.b.snd_max);
+}
+
+/// A FIN beyond a hole that header prediction's segments fill (Linux:
+/// its skb in the out-of-order queue turns prediction off): EOF at once,
+/// and the hole's SACK block covers the FIN
+#[test]
+fn fin_beyond_hole() {
+    for len in [0, 50] {
+        let mut p = Pair::new(1000);
+        // Established header prediction
+        p.send_a(b"x");
+        p.run();
+        let nxt = p.b.rcv_nxt;
+        let (hole, tail) = (pattern(100), pattern(len));
+        let mut out = Out::default();
+        let at = nxt.wrapping_add(100);
+        let fin = to_b(&p, at, flags::ACK | flags::FIN, &tail);
+        p.b.feed(&fin, 0, &mut out);
+        assert_eq!(p.b.state, TcpState::Established);
+        let w = wire(&out);
+        assert_eq!(
+            w[0].sack.blocks(),
+            &[(at, at.wrapping_add(len as u32 + 1))],
+            "len {len}"
+        );
+        let mut out = Out::default();
+        let mut s = to_b(&p, nxt, flags::ACK, &hole);
+        s.wnd = (p.b.snd_wnd >> p.b.snd_wscale) as u16;
+        p.b.feed(&s, 0, &mut out);
+        assert_eq!(p.b.state, TcpState::CloseWait, "len {len}");
+        assert_eq!(out.shut, RCV_SHUTDOWN);
+        assert_eq!(p.b.rcvq_len(), 101 + len);
+    }
+}
+
+/// Where a reset is taken (Linux tcp_validate_incoming): RCV.NXT - 1
+/// after a FIN (macOS), also before Last.ACK.sent, and the right edge of
+/// the right-most SACK block; others are challenged
+#[test]
+fn rst_after_fin_and_at_sack_edge() {
+    let mut p = Pair::new(1000);
+    p.b.sack_ok = p.b.sack_ok.max(1);
+    let nxt = p.b.rcv_nxt;
+    let d = pattern(100);
+    for off in [400, 200] {
+        let s = to_b(&p, nxt.wrapping_add(off), flags::ACK, &d);
+        p.b.feed(&s, 0, &mut Out::default());
+    }
+    let rst = |p: &Pair, off: u32| to_b(p, nxt.wrapping_add(off), flags::RST, &[]);
+    for off in [300, 1] {
+        let s = rst(&p, off);
+        p.b.feed(&s, 0, &mut Out::default());
+        assert_eq!(p.b.state, TcpState::Established, "{off}");
+    }
+    let s = rst(&p, 500);
+    let mut out = Out::default();
+    p.b.feed(&s, 0, &mut out);
+    assert_eq!(p.b.state, TcpState::Closed);
+    assert_eq!(out.err, Some(KernelError::ConnectionReset));
+
+    let mut p = Pair::new(1000);
+    let fin = p.b.rcv_nxt;
+    let s = to_b(&p, fin, flags::ACK | flags::FIN, &[]);
+    p.b.feed(&s, 0, &mut Out::default());
+    assert_eq!(p.b.state, TcpState::CloseWait);
+    // Its ACK, with no data before it, waits for the next tick only
+    assert_eq!(p.b.dack.at, Some(0));
+    p.b.on_timer(0, &mut Out::default());
+    assert_eq!(p.b.rcv_wup, p.b.rcv_nxt);
+    let s = to_b(&p, fin, flags::RST, &[]);
+    let mut out = Out::default();
+    p.b.feed(&s, 0, &mut out);
+    assert_eq!(p.b.state, TcpState::Closed);
+    assert_eq!(out.err, Some(KernelError::BrokenPipe));
+}
+
+/// Header prediction leaves to the slow path a segment past the window
+/// and an ACK older than SND.UNA (Linux tcp_rcv_established: "validate",
+/// between(ack_seq, snd_una, snd_nxt))
+#[test]
+fn fast_path_checks_window_and_ack() {
+    use crate::net::mib::{LINUX_MIB_BEYOND_WINDOW, LINUX_MIB_TCPHPHITS};
+    let mut p = Pair::new(1000);
+    let mib = crate::net::mib::NetMib::new().unwrap();
+    p.send_a(b"x");
+    p.run();
+    p.b.send(&[1; 10]);
+    let mut out = Out::default();
+    p.b.output(p.now, &mut out);
+    p.take(false, out);
+    p.run();
+    p.b.mib = Some(mib.clone());
+    assert_ne!(p.b.pred_flags, 0);
+    let d = pattern(500);
+    let mut s = to_b(&p, p.b.rcv_nxt, flags::ACK, &d);
+    s.wnd = (p.b.snd_wnd >> p.b.snd_wscale) as u16;
+    // Past the window, data queued: refused
+    let adv = p.b.rcv_adv;
+    p.b.rcv_adv = p.b.rcv_nxt.wrapping_add(100);
+    p.b.rcv_mwnd_seq = p.b.rcv_adv;
+    let nxt = p.b.rcv_nxt;
+    p.b.feed(&s, p.now, &mut Out::default());
+    assert_eq!(p.b.rcv_nxt, nxt);
+    assert_eq!(mib.net.fold(LINUX_MIB_BEYOND_WINDOW), 1);
+    p.b.rcv_adv = adv;
+    p.b.rcv_mwnd_seq = adv;
+    // An old ACK: the data is taken, not as a prediction hit
+    s.ack = p.b.snd_una.wrapping_sub(5);
+    p.b.feed(&s, p.now, &mut Out::default());
+    assert_eq!(p.b.rcv_nxt, nxt.wrapping_add(500));
+    assert_eq!(mib.net.fold(LINUX_MIB_TCPHPHITS), 0);
+    // A current one is a hit
+    let mut s = to_b(&p, p.b.rcv_nxt, flags::ACK, &d);
+    s.wnd = (p.b.snd_wnd >> p.b.snd_wscale) as u16;
+    p.b.feed(&s, p.now, &mut Out::default());
+    assert_eq!(mib.net.fold(LINUX_MIB_TCPHPHITS), 1);
 }
 
 #[test]
@@ -1500,9 +1964,9 @@ fn covered_ooo_intervals_do_not_block_fin() {
     // A go-back-N retransmission covers both holes and both intervals
     feed(&mut p.b, seg(0, 400, 0));
     assert_eq!(p.b.rcvq_len(), 400);
-    let out = feed(&mut p.b, seg(400, 0, flags::FIN));
+    feed(&mut p.b, seg(400, 0, flags::FIN));
     assert_eq!(p.b.state, TcpState::CloseWait);
-    assert_eq!(wire(&out).last().unwrap().ack, base.wrapping_add(401));
+    assert_eq!(p.b.rcv_nxt, base.wrapping_add(401));
 }
 
 /// A simultaneous open with both ends in SYN_RECEIVED, each one's
@@ -1561,7 +2025,7 @@ fn shutdown_in_syn_received_sends_fin() {
     assert_eq!(w[0].flags, flags::FIN | flags::ACK);
     assert_eq!(w[0].seq, 101);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::FinWait2);
     assert_eq!(p.b.state, TcpState::CloseWait);
 }
@@ -1579,7 +2043,7 @@ fn close_in_syn_received_sends_fin() {
     assert_eq!((w[0].seq, w[0].ack), (101, 901));
     assert!(!out.done && out.err.is_none());
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::FinWait2);
     assert_eq!(p.b.state, TcpState::CloseWait);
     assert!(!p.log.iter().any(|(_, _, s)| s.has(flags::RST)));
@@ -1736,10 +2200,10 @@ fn wscale_opens_large_window() {
     p.send_a(&data[400_000..]);
     assert!(p.a.snd_max.wrapping_sub(p.a.snd_una) > 65535);
     // The locked buffer picks its own scale (Linux SOCK_RCVBUF_LOCK)
-    let mut b = TcpCb::new(cfg(), Default::default());
+    let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
     b.rcvbuf = 4096;
     b.userlocks = super::buf::RCVBUF_LOCK;
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     a.connect(open(1, 1460), 0, &mut out);
     let mut o2 = Out::default();
@@ -2151,7 +2615,8 @@ fn tw_reopens_with_newer_timestamp() {
 #[test]
 fn syncookie_handshake() {
     use super::output::Tuple;
-    use super::syncookies::{Req, Synack, check, init_sequence, request, synack, timestamp_decode};
+    use super::req::{Limits, ReqState, Request};
+    use super::syncookies::{check, init_sequence, init_timestamp, request, timestamp_decode};
     use crate::net::ipv4::Ipv4Addr;
     let t = Tuple {
         laddr: Ipv4Addr(0x0a00_0001),
@@ -2169,15 +2634,12 @@ fn syncookie_handshake() {
     assert_eq!(mss, 1452);
     let (isn, m) = init_sequence(&t, syn.seq, mss, p.now);
     assert_eq!(m, 1440);
-    let lim = Synack {
+    let lim = Limits {
         rcvbuf: 128 * 1024,
-        rcvbuf_locked: false,
-        window_clamp: 0,
-        user_mss: 0,
-        adv_mss: 1460,
-        ts_off: 0,
+        ..Limits::default()
     };
-    let sa = synack(&syn, &r, isn, &c, &lim, p.now);
+    let req = Request::with(&syn, r, mss, &open(isn, 1460), &c, &lim, None);
+    let sa = req.synack(init_timestamp(&r, p.now).wrapping_add(req.ts_off), None);
     assert!(sa.ws.is_some() && sa.sack_perm && sa.ts.is_some());
     assert_eq!(sa.ack, syn.seq.wrapping_add(1));
     p.now += 10;
@@ -2189,19 +2651,17 @@ fn syncookie_handshake() {
     let ah = seg_in(&ack).hdr();
     let mss = check(&t, ah.seq, ah.ack, p.now);
     assert_eq!(mss, 1440);
-    let req = Req {
-        r: timestamp_decode(ah.ts, &c).unwrap(),
-        mss,
-        tsoff: 0,
-    };
-    assert_eq!(req.r, r);
+    let off = req.ts_off;
+    let ts = ah.ts.map(|(v, e)| (v, e.wrapping_sub(off)));
+    let r2 = timestamp_decode(ts, &c).unwrap();
+    assert_eq!(r2, r);
     p.b.rcvbuf = 128 * 1024;
-    let o = Open {
-        iss: ah.ack.wrapping_sub(1),
-        ts_off: 0,
-        mss: 1460,
-    };
-    p.b.cookie_open(&req.syn(&ah), o, p.now);
+    let o = open(ah.ack.wrapping_sub(1), 1460);
+    let o = Open { ts_off: off, ..o };
+    let mut syn = ah.clone();
+    syn.seq = ah.seq.wrapping_sub(1);
+    let req = Request::with(&syn, r2, mss, &o, &c, &lim, Some(1440));
+    p.b.child_open(&req, &ReqState::default(), o, &ah, p.now);
     let mut out = Out::default();
     p.b.feed(&seg_in(&ack), p.now, &mut out);
     assert_eq!(p.b.state, TcpState::Established);
@@ -2214,66 +2674,6 @@ fn syncookie_handshake() {
     assert_eq!(transfer(&mut p, &data, 500), data);
     core::mem::swap(&mut p.a, &mut p.b);
     assert_eq!(transfer(&mut p, &data, 500), data);
-}
-
-/// A request of a listener with TCP_DEFER_ACCEPT `defer` (in SYN-ACK
-/// retransmissions) after a's bare ACK: dropped, the request acked
-fn defer_pair(defer: u8) -> Pair {
-    let mut p = Pair::bare();
-    let mut out = Out::default();
-    p.a.connect(open(1000, 1460), p.now, &mut out);
-    let syn = wire(&out).remove(0);
-    let mut out = Out::default();
-    p.b.opts.defer_accept = defer;
-    p.b.passive_in(&seg_in(&syn), open(5000, 1460), p.now, &mut out);
-    p.take(false, out);
-    p.run();
-    assert_eq!(p.a.state, TcpState::Established);
-    // Linux tcp_check_req: the bare ACK is dropped
-    assert_eq!(p.b.state, TcpState::SynReceived);
-    assert!(p.b.req_acked);
-    p
-}
-
-/// TCP_DEFER_ACCEPT: data after the dropped bare ACK completes the
-/// request at once
-#[test]
-fn defer_accept_data_completes() {
-    let mut p = defer_pair(super::info::secs_to_retrans(5));
-    p.now += 100;
-    p.send_a(b"hello");
-    p.run();
-    assert_eq!(p.b.state, TcpState::Established);
-    assert_eq!(p.read_b(16), b"hello");
-}
-
-/// TCP_DEFER_ACCEPT without data: no SYN-ACK resent while deferring
-/// (Linux syn_ack_recalc), one last chance at the end of the period,
-/// whose ACK completes the request
-#[test]
-fn defer_accept_last_chance() {
-    let defer = super::info::secs_to_retrans(5);
-    assert_eq!(defer, 3);
-    let mut p = defer_pair(defer);
-    let synacks = |p: &Pair| {
-        p.log
-            .iter()
-            .filter(|(_, to_b, s)| !to_b && s.has(flags::SYN))
-            .count()
-    };
-    assert_eq!(synacks(&p), 1);
-    // Two timeouts (1 s, 2 s): silent
-    for _ in 0..2 {
-        assert!(p.tick());
-        p.run();
-        assert_eq!(synacks(&p), 1);
-        assert_eq!(p.b.state, TcpState::SynReceived);
-    }
-    // The third resends; the peer's duplicate ACK completes it
-    assert!(p.tick());
-    assert_eq!(synacks(&p), 2);
-    p.run();
-    assert_eq!(p.b.state, TcpState::Established);
 }
 
 /// TCP_DEFER_ACCEPT on a connecting socket saves the handshake's last
@@ -2401,14 +2801,14 @@ fn fastopen_option_wire() {
 /// in SYN_RECEIVED; the ACK of its SYN-ACK completes the handshake
 #[test]
 fn fastopen_child() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     a.connect(open(1000, 1460), 0, &mut out);
     let syn = wire(&out).remove(0);
     let data = b"fast open data";
     let mut s = seg_in(&syn);
     s.data = data;
-    let mut b = TcpCb::new(cfg(), Default::default());
+    let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     b.fastopen_open(&s.hdr(), s.skb(), open(5000, 1460), 0, &mut out);
     assert_eq!(b.state, TcpState::SynReceived);
@@ -2447,7 +2847,7 @@ fn fastopen_child() {
 /// tcp_reset gives ECONNREFUSED only in SYN_SENT
 #[test]
 fn reset_in_syn_received_is_connreset() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     a.connect(open(1000, 1460), 0, &mut out);
     let syn = SegIn {
@@ -2476,7 +2876,7 @@ fn reset_in_syn_received_is_connreset() {
 #[test]
 fn synack_data_dropped_without_fastopen() {
     use crate::net::mib::*;
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     let mib = NetMib::new().unwrap();
     a.mib = Some(mib.clone());
     let mut out = Out::default();
@@ -2499,42 +2899,16 @@ fn synack_data_dropped_without_fastopen() {
     assert_eq!(mib.net.fold(LINUX_MIB_TCPZEROWINDOWDROP), 0);
 }
 
-/// The fast path takes predicted in-order data whatever the window
-/// (Linux tcp_rcv_established checks only sk_forward_alloc there)
-#[test]
-fn header_prediction_trusts_window() {
-    let mut p = Pair::new(1460);
-    let data = pattern(3000);
-    assert_eq!(transfer(&mut p, &data, 50), data);
-    assert_ne!(p.b.pred_flags, 0);
-    // A window of 10 bytes advertised, memory for more held
-    p.b.rcv_adv = p.b.rcv_nxt.wrapping_add(10);
-    assert!(p.b.mem_schedule(200, super::cb::MemKind::Recv));
-    let seg = SegIn {
-        seq: p.b.rcv_nxt,
-        ack: p.b.snd_max,
-        flags: flags::ACK,
-        wnd: p.b.pred_flags as u16,
-        ts: Some((p.b.ts_recent.wrapping_add(1), p.b.tsval())),
-        data: &[7; 100],
-        ..Default::default()
-    };
-    let nxt = p.b.rcv_nxt;
-    let mut out = Out::default();
-    p.b.feed(&seg, p.now, &mut out);
-    assert_eq!(p.b.rcv_nxt, nxt.wrapping_add(100));
-}
-
 /// A Fast Open child runs tcp_check_req's fastopen rules: a new SYN in
 /// window is answered by a RST but the child stays; a valid RST resets
 /// it (ECONNRESET), marked for the listener's RST queue
 #[test]
 fn fastopen_child_check_req() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     a.connect(open(1000, 1460), 0, &mut out);
     let syn = wire(&out).remove(0);
-    let mut b = TcpCb::new(cfg(), Default::default());
+    let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     b.fastopen_open(
         &seg_in(&syn).hdr(),
@@ -2573,7 +2947,7 @@ fn fastopen_client_syn_data() {
     use super::cb::{FoReq, Foc};
     use crate::net::mib::*;
     let mib = NetMib::new().unwrap();
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     a.mib = Some(mib.clone());
     a.connect_init(open(1000, 1460), 0);
     let data = b"syn data";
@@ -2598,7 +2972,7 @@ fn fastopen_client_syn_data() {
     let syn = wire(&out).remove(0);
     assert!(syn.has(flags::SYN) && syn.data == data);
     assert!(a.syn_fastopen && a.syn_data);
-    let mut b = TcpCb::new(cfg(), Default::default());
+    let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     b.fastopen_open(
         &seg_in(&syn).hdr(),
@@ -2628,7 +3002,7 @@ fn fastopen_client_fallbacks() {
     use super::cb::{FoReq, Foc};
     use crate::net::mib::*;
     let mib = NetMib::new().unwrap();
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     a.mib = Some(mib.clone());
     a.connect_init(open(1000, 1460), 0);
     a.fastopen_prep(1460, 4);
@@ -2662,7 +3036,7 @@ fn fastopen_client_fallbacks() {
     );
     assert_eq!(mib.net.fold(LINUX_MIB_TCPFASTOPENACTIVEFAIL), 1);
     // A cookie request
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     a.connect_init(open(1000, 1460), 0);
     let mut out = Out::default();
     let fo = FoReq {
@@ -2852,12 +3226,12 @@ fn mib_open_close() {
     assert_eq!(m.tcp.fold(TCP_MIB_ACTIVEOPENS), 1);
     assert_eq!(m.tcp.fold(TCP_MIB_PASSIVEOPENS), 1);
     assert_eq!(m.tcp.fold(TCP_MIB_CURRESTAB), 2);
-    // SYN, SYN-ACK, ACK
-    assert_eq!(m.tcp.fold(TCP_MIB_OUTSEGS), 3);
+    // SYN, ACK (the request counts its SYN-ACK)
+    assert_eq!(m.tcp.fold(TCP_MIB_OUTSEGS), 2);
     let mut out = Out::default();
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     // FIN_WAIT_2 left ESTABLISHED, CLOSE_WAIT is still counted
     assert_eq!(m.tcp.fold(TCP_MIB_CURRESTAB), 1);
     let mut out = Out::default();
@@ -2868,7 +3242,7 @@ fn mib_open_close() {
     assert_eq!(m.tcp.fold(TCP_MIB_CURRESTAB), 0);
     assert_eq!(m.tcp.fold(TCP_MIB_ESTABRESETS), 0);
     // FIN, ACK, FIN, ACK
-    assert_eq!(m.tcp.fold(TCP_MIB_OUTSEGS), 7);
+    assert_eq!(m.tcp.fold(TCP_MIB_OUTSEGS), 6);
     assert_eq!(m.tcp.fold(TCP_MIB_RETRANSSEGS), 0);
     // Both FINs were new sequence space
     assert_eq!(m.net.fold(LINUX_MIB_TCPORIGDATASENT), 2);
@@ -2966,7 +3340,7 @@ fn mib_retransmit() {
 fn mib_refused() {
     use crate::net::mib::*;
     let m = crate::net::mib::NetMib::new().unwrap();
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     a.mib = Some(m.clone());
     let mut out = Out::default();
     a.connect(open(1000, 1460), 0, &mut out);
@@ -3350,6 +3724,42 @@ fn reordering_seen_by_timestamps() {
     assert_eq!(m.net.fold(LINUX_MIB_TCPTSREORDER), 1);
 }
 
+/// New data sent once all that is out but the lost head was SACKed lies
+/// past the highest SACK: its SACKs in order are no reordering (Linux
+/// tcp_event_new_data_sent sets highest_sack)
+#[test]
+fn new_data_after_all_is_sacked_is_not_reordered() {
+    use crate::net::mib::*;
+    let (mut p, m) = sack_pair(1000);
+    p.a.cong.set_cwnd(20);
+    p.send_a(&pattern(5 * 988));
+    let segs = take_to_b(&mut p);
+    for s in &segs[1..] {
+        for a in feed_b(&mut p, s) {
+            p.a.feed(&seg_in(&a), p.now, &mut Out::default());
+        }
+    }
+    assert_eq!((p.a.packets_out, p.a.sacked_out), (5, 4));
+    assert_eq!(p.a.highest_sack, None);
+    p.a.cong.set_cwnd(20);
+    p.send_a(&pattern(6 * 988));
+    let new: Vec<Seg> = take_to_b(&mut p)
+        .into_iter()
+        .filter(|s| !super::cb::before(s.seq, segs[4].seq.wrapping_add(988)))
+        .collect();
+    assert!(new.len() >= 4);
+    assert_eq!(p.a.highest_sack, Some(new[0].seq));
+    // One ACK for all of them: a burst is SACKed at once
+    let mut last = None;
+    for s in &new {
+        last = feed_b(&mut p, s).pop().or(last);
+    }
+    p.a.feed(&seg_in(&last.unwrap()), p.now, &mut Out::default());
+    assert_eq!(p.a.sacked_out, 4 + new.len() as u32);
+    assert_eq!(m.net.fold(LINUX_MIB_TCPSACKREORDER), 0);
+    assert_eq!((p.a.reordering, p.a.reord_seen), (3, 0));
+}
+
 /// SACKed small segments join the SACKed skb before them when its
 /// buffer has room (Linux tcp_shift_skb_data / tcp_shifted_skb:
 /// SACKMerged; the first one has no SACKed skb before it:
@@ -3674,6 +4084,7 @@ fn min_rtt_windowed() {
             ..cfg()
         },
         Default::default(),
+        Default::default(),
     );
     assert_eq!(a.min_rtt(), u64::from(u32::MAX));
     a.tick(0);
@@ -3693,7 +4104,7 @@ fn min_rtt_windowed() {
 /// Linux tcp_rtt_estimator / tcp_set_rto, step by step (us)
 #[test]
 fn rtt_estimator_as_linux() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     a.snd_una = 0;
     a.snd_nxt = 1000;
     // First: srtt 8m, mdev 2m, rttvar max(mdev, TCP_RTO_MIN)
@@ -3731,7 +4142,7 @@ fn rtt_estimator_as_linux() {
 /// Linux tcp_orphan_retries with net.ipv4.tcp_orphan_retries
 #[test]
 fn orphan_retries_sysctl() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     // 0 (the default): 8 while the RTO is below its maximum, else none
     assert_eq!((a.orphan_retries(true), a.orphan_retries(false)), (8, 0));
     a.cfg.orphan_retries = 3;
@@ -3942,4 +4353,88 @@ fn simultaneous_open_delivered() {
     assert_eq!(p.b.state, TcpState::Established);
     assert_eq!((p.a.delivered, p.b.delivered), (2, 2));
     assert_eq!(m.net.fold(LINUX_MIB_TCPDELIVERED), 1);
+}
+
+/// Segments of every queued skb, against the packet counts
+fn counts(c: &TcpCb) {
+    let n: u32 = c.rtx.iter().map(|s| s.tcp().pcount()).sum();
+    assert_eq!(c.packets_out, n, "packets_out");
+    for s in c.rtx.iter() {
+        let t = s.tcp();
+        let (len, size) = (s.len() as u32, t.gso_size());
+        if t.pcount() > 1 {
+            assert!(size != 0 && len.div_ceil(size) == t.pcount());
+        }
+    }
+}
+
+/// A pair whose sender `a` has a device that takes `size` bytes at once
+fn gso_pair(mss: u32, size: u32) -> Pair {
+    let mut p = Pair::with_cap(mss, 1 << 20);
+    p.a.gso = super::cb::GsoMax { size, segs: 65535 };
+    p.a.sndbuf = 1 << 20;
+    p
+}
+
+/// Skbs of several segments: whole ones of one MSS but the last, as the
+/// receiver gets them cut up or not; the packet counts follow
+#[test]
+fn gso_bulk() {
+    let mut p = gso_pair(1000, 65_000);
+    let data = pattern(400_000);
+    let (mut sent, mut got) = (0, Vec::new());
+    for _ in 0..10_000 {
+        if sent < data.len() {
+            sent += p.a.send(&data[sent..]);
+        }
+        let mut out = Out::default();
+        p.a.output(p.now, &mut out);
+        p.take(true, out);
+        counts(&p.a);
+        while p.step() {
+            counts(&p.a);
+        }
+        got.extend(p.read_b(1 << 20));
+        p.run();
+        if got.len() == data.len() {
+            break;
+        }
+        if p.wire.is_empty() && sent == data.len() {
+            p.tick();
+        }
+    }
+    assert_eq!(got, data);
+    let largest = p.log.iter().map(|(_, _, s)| s.data.len()).max().unwrap();
+    assert!(largest > 10_000, "largest skb {largest}");
+    assert_eq!(p.a.packets_out, 0);
+}
+
+/// Whole skbs lost, repeated and reordered: nothing is lost to the
+/// reader, and the counts hold after every segment
+#[test]
+fn gso_loss() {
+    for f in [lossy as fn(&Pair, bool, &Seg, usize) -> Fate, messy] {
+        let mut p = gso_pair(700, 20_000);
+        p.filter = f;
+        let data = pattern(300_000);
+        let (mut sent, mut got) = (0, Vec::new());
+        for _ in 0..200_000 {
+            if sent < data.len() {
+                sent += p.send_a(&data[sent..]);
+            }
+            while p.step() {
+                counts(&p.a);
+            }
+            got.extend(p.read_b(1 << 20));
+            p.run();
+            if got.len() >= data.len() {
+                break;
+            }
+            if p.wire.is_empty() {
+                p.tick();
+                counts(&p.a);
+            }
+        }
+        assert_eq!(got, data);
+    }
 }

@@ -18,6 +18,11 @@ pub struct HkModWeak {
 }
 
 #[repr(C)]
+pub struct HkModRef {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
 pub struct HkIrqSpinLock {
     _opaque: [u8; 0],
 }
@@ -520,13 +525,65 @@ pub struct HkMqOps {
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
 }
 
+/// The volatile write cache of a disk, if any (Linux BLK_FEAT_WRITE_CACHE,
+/// BLK_FEAT_FUA)
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteCache {
+    /// None: what is written is on the medium
+    Through = 0,
+    /// Written data is safe after a flush
+    Back = 1,
+    /// The same, and the disk takes writes that bypass it (FUA)
+    BackFua = 2,
+}
+
+/// What a removable disk has in it now
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Medium {
+    /// Its size in 512-byte sectors
+    pub sectors: u64,
+    pub cache: WriteCache,
+}
+
+/// Whether the file an ioctl came through may write (Linux BLK_OPEN_WRITE)
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read = 0,
+    Write = 1,
+}
+
+/// What of the disk the file has open (Linux bdev_is_partition)
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Extent {
+    Disk = 0,
+    Partition = 1,
+}
+
+/// The open block device an ioctl came through
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BdevOpen {
+    pub access: Access,
+    pub extent: Extent,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HkMqDiskCallbacks {
     pub ctx: *mut c_void,
     pub getgeo: Option<unsafe extern "C" fn(ctx: *mut c_void, geo_out: *mut HkHdGeometry) -> i32>,
     pub ioctl: Option<
-        unsafe extern "C" fn(ctx: *mut c_void, cmd: u32, arg: u64, ret_out: *mut i64) -> i32,
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            from: BdevOpen,
+            cmd: u32,
+            arg: u64,
+            ret_out: *mut i64,
+        ) -> i32,
     >,
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
 }
@@ -570,21 +627,105 @@ pub struct HkEthtoolInfo {
     pub advertising: u32,
     pub ring: HkEthtoolRing,
     pub channels: HkEthtoolChannels,
+    /// The driver keeps a message mask, `msglevel`
+    pub has_msglevel: bool,
+    pub msglevel: u32,
+}
+
+/// Features a driver announces in `HkNetDevOps::features` (Linux
+/// NETIF_F_SG, HW_CSUM, RXCSUM, TSO, TSO_ECN, GSO_UDP_L4)
+pub const HK_NETIF_F_SG: u64 = 1 << 0;
+pub const HK_NETIF_F_HW_CSUM: u64 = 1 << 1;
+pub const HK_NETIF_F_RXCSUM: u64 = 1 << 2;
+pub const HK_NETIF_F_TSO: u64 = 1 << 3;
+pub const HK_NETIF_F_TSO_ECN: u64 = 1 << 4;
+pub const HK_NETIF_F_GSO_UDP_L4: u64 = 1 << 5;
+
+/// `HkSkbTx::gso_type`
+pub const HK_GSO_NONE: u8 = 0;
+pub const HK_GSO_TCP4: u8 = 1;
+pub const HK_GSO_UDP_L4: u8 = 2;
+
+/// Most DMA segments of one skb: its head and MAX_SKB_FRAGS fragments
+pub const HK_SKB_MAX_SEGS: usize = 18;
+
+/// What a driver needs to know to send an skb (Linux skb->len, ip_summed,
+/// csum_start, csum_offset and skb_shinfo's gso_*). Offsets are from the
+/// start of the frame.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HkSkbTx {
+    pub len: u32,
+    /// Bytes in the head; all headers of a GSO skb are there
+    pub headlen: u32,
+    /// The device sums from here to the end (CHECKSUM_PARTIAL, `csum`)
+    pub csum_start: u16,
+    /// and stores the sum this far after `csum_start`
+    pub csum_offset: u16,
+    /// The network header
+    pub nh_off: u16,
+    pub gso_size: u16,
+    pub gso_segs: u16,
+    pub gso_type: u8,
+    pub csum: bool,
+    /// CWR is set (SKB_GSO_TCP_ECN)
+    pub gso_ecn: bool,
+    pub _pad: [u8; 3],
+}
+
+/// One piece of an skb as the device sees it
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HkDmaSeg {
+    pub addr: u64,
+    pub len: u32,
+    pub _pad: u32,
+}
+
+/// What a device shall receive (`RxMode`); the lists are valid during
+/// the call
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkRxMode {
+    pub uc: *const [u8; 6],
+    pub uc_count: usize,
+    pub mc: *const [u8; 6],
+    pub mc_count: usize,
+    pub promisc: bool,
+    pub allmulti: bool,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HkNetDevOps {
     pub ctx: *mut c_void,
+    /// Send `skb`, which is the driver's from now on (Linux
+    /// ndo_start_xmit); 0, or an errno if it was dropped. It has
+    /// fragments, a checksum to finish or several segments only as far as
+    /// `features` says so (`hk_skb_tx_info`); fragments are reached by
+    /// `hk_skb_dma_map` alone, as others may write their pages
     pub xmit: unsafe extern "C" fn(ctx: *mut c_void, skb: *mut HkSkb) -> i32,
     pub open: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,
     pub stop: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,
-    pub set_promisc: Option<unsafe extern "C" fn(ctx: *mut c_void, enable: bool)>,
+    pub set_rx_mode: Option<unsafe extern "C" fn(ctx: *mut c_void, mode: *const HkRxMode)>,
     pub ethtool_info: Option<unsafe extern "C" fn(ctx: *mut c_void, out: *mut HkEthtoolInfo)>,
     pub post_alloc: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
     pub mtu: u32,
     pub max_mtu: u32,
+    /// `HK_NETIF_F_*`
+    pub features: u64,
+    /// The device filters by a list of unicast addresses
+    pub unicast_filter: bool,
+    /// Set the speed and duplex a virtual device tells (Linux
+    /// ->set_link_ksettings)
+    pub set_link: Option<unsafe extern "C" fn(ctx: *mut c_void, speed: u32, duplex: u8) -> i32>,
+    /// Set the ring sizes, which are not above the maxima (Linux
+    /// ->set_ringparam)
+    pub set_ring: Option<unsafe extern "C" fn(ctx: *mut c_void, rx: u32, tx: u32) -> i32>,
+    /// Set the number of queue pairs, from 1 to the maximum (Linux
+    /// ->set_channels)
+    pub set_channels: Option<unsafe extern "C" fn(ctx: *mut c_void, combined: u32) -> i32>,
 }
 
 #[repr(C)]
@@ -593,13 +734,19 @@ pub struct HkDiskOps {
     pub ctx: *mut c_void,
     pub submit_bio: unsafe extern "C" fn(ctx: *mut c_void, bio: *mut HkBio),
     pub ioctl: Option<
-        unsafe extern "C" fn(ctx: *mut c_void, cmd: u32, arg: u64, ret_out: *mut i64) -> i32,
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            from: BdevOpen,
+            cmd: u32,
+            arg: u64,
+            ret_out: *mut i64,
+        ) -> i32,
     >,
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
     /// A removable disk's check for another medium, at the first open: 1
-    /// if it changed, its size in `*sectors`; 0 if not; -ENOMEDIUM
+    /// if it changed, what it is in `*medium`; 0 if not; -ENOMEDIUM
     /// without one
-    pub check_media: Option<unsafe extern "C" fn(ctx: *mut c_void, sectors: *mut u64) -> i32>,
+    pub check_media: Option<unsafe extern "C" fn(ctx: *mut c_void, medium: *mut Medium) -> i32>,
 }
 
 #[repr(C)]
@@ -743,7 +890,10 @@ pub struct HkDrmOps {
 unsafe extern "C" {
     // Module self-ref
     pub fn hk_this_module_weak() -> *mut HkModWeak;
+    pub fn hk_module_weak_clone(w: *const HkModWeak) -> *mut HkModWeak;
     pub fn hk_module_weak_free(w: *mut HkModWeak);
+    pub fn hk_module_try_get(w: *const HkModWeak) -> *mut HkModRef;
+    pub fn hk_module_put(r: *mut HkModRef);
 
     // Sync, wait queues, completions
     pub fn hk_irq_lock_new(class_id: u32) -> *mut HkIrqSpinLock;
@@ -1041,7 +1191,7 @@ unsafe extern "C" {
         name_len: usize,
         sectors: u64,
         limits: *const HkQueueLimits,
-        volatile_cache: bool,
+        cache: WriteCache,
         read_only: bool,
         parent: *const HkDevice,
         owner: *const HkModWeak,
@@ -1050,6 +1200,7 @@ unsafe extern "C" {
     ) -> *mut HkDiskHandle;
     pub fn hk_disk_del(handle: *mut HkDiskHandle) -> u64;
     pub fn hk_bio_op(bio: *const HkBio) -> u32;
+    pub fn hk_bio_fua(bio: *const HkBio) -> bool;
     pub fn hk_bio_sector(bio: *const HkBio) -> u64;
     pub fn hk_bio_seg_count(bio: *const HkBio) -> usize;
     pub fn hk_bio_seg(
@@ -1190,7 +1341,7 @@ unsafe extern "C" {
         name_len: usize,
         sectors: u64,
         limits: *const HkQueueLimits,
-        volatile_cache: bool,
+        cache: WriteCache,
         read_only: bool,
         parent: *const HkDevice,
         owner: *const HkModWeak,
@@ -1204,12 +1355,24 @@ unsafe extern "C" {
     pub fn hk_skb_put(skb: *mut HkSkb, len: usize) -> *mut u8;
     pub fn hk_skb_data(skb: *const HkSkb) -> *const u8;
     pub fn hk_skb_len(skb: *const HkSkb) -> usize;
+    pub fn hk_skb_tx_info(skb: *const HkSkb, out: *mut HkSkbTx);
+    pub fn hk_skb_head_mut(skb: *mut HkSkb) -> *mut u8;
+    pub fn hk_skb_may_pull(skb: *mut HkSkb, len: usize) -> bool;
+    pub fn hk_skb_pad_to(skb: *mut HkSkb, len: usize) -> bool;
+    pub fn hk_skb_dma_map(
+        skb: *const HkSkb,
+        dma_mask: u64,
+        out: *mut HkDmaSeg,
+        max: usize,
+    ) -> usize;
+    pub fn hk_skb_dma_unmap(segs: *const HkDmaSeg, n: usize);
     pub fn hk_skb_free(skb: *mut HkSkb);
     pub fn hk_netif_receive_skb(dev: *const HkNetDev, skb: *mut HkSkb);
     pub fn hk_netdev_register(
         template: *const u8,
         template_len: usize,
         mac: *const u8,
+        mac_random: bool,
         parent: *const HkDevice,
         init_carrier_off: bool,
         ops: *const HkNetDevOps,
@@ -1225,7 +1388,9 @@ unsafe extern "C" {
     pub fn hk_netdev_carrier_on(dev: *const HkNetDev);
     pub fn hk_netdev_carrier_off(dev: *const HkNetDev);
     pub fn hk_netdev_running(dev: *const HkNetDev) -> bool;
+    pub fn hk_netdev_restart(dev: *const HkNetDev);
     pub fn hk_netdev_rx_packet(dev: *const HkNetDev, len: usize);
+    pub fn hk_netdev_tx_sent(dev: *const HkNetDev, packets: u64, bytes: u64);
     pub fn hk_netdev_inc_multicast(dev: *const HkNetDev);
     pub fn hk_netdev_inc_rx_errors(dev: *const HkNetDev);
     pub fn hk_netdev_inc_rx_dropped(dev: *const HkNetDev);
@@ -1335,13 +1500,19 @@ mod tests {
         assert_eq!(size_of::<HkMqDiskCallbacks>(), 32);
         assert_eq!(size_of::<HkEthtoolRing>(), 16);
         assert_eq!(size_of::<HkEthtoolChannels>(), 32);
-        assert_eq!(size_of::<HkEthtoolInfo>(), 100);
+        assert_eq!(size_of::<HkEthtoolInfo>(), 108);
         assert_eq!(offset_of!(HkEthtoolInfo, speed), 40);
         assert_eq!(offset_of!(HkEthtoolInfo, ring), 52);
         assert_eq!(offset_of!(HkEthtoolInfo, channels), 68);
-        assert_eq!(size_of::<HkNetDevOps>(), 72);
+        assert_eq!(size_of::<HkNetDevOps>(), 112);
+        assert_eq!(size_of::<HkSkbTx>(), 24);
+        assert_eq!(offset_of!(HkSkbTx, gso_type), 18);
+        assert_eq!(size_of::<HkDmaSeg>(), 16);
+        assert_eq!(size_of::<HkRxMode>(), 40);
         assert_eq!(offset_of!(HkNetDevOps, mtu), 64);
         assert_eq!(size_of::<HkDiskOps>(), 40);
+        assert_eq!(size_of::<BdevOpen>(), 2);
+        assert_eq!(size_of::<Medium>(), 16);
         assert_eq!(size_of::<HkTtyOps>(), 104);
         assert_eq!(size_of::<HkInputId>(), 8);
         assert_eq!(size_of::<HkInputAbsInfo>(), 24);

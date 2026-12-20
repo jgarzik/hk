@@ -26,7 +26,7 @@ use crate::io::poll::{
 };
 use crate::net::msg::{MSG_DONTWAIT, MSG_OOB, MSG_PEEK, MSG_WAITALL, RecvMsg, SendMsg};
 use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, sf};
-use crate::net::socket::{SOCK_SEQPACKET, SOCK_STREAM};
+use crate::net::socket::{SO_INQ, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET};
 use crate::util::error::KernelError;
 
 use super::scm::{Creds, FpList, Scm, too_many_fds};
@@ -161,6 +161,11 @@ fn try_connect(
         .sk
         .set_flag(sf::PASSPIDFD, other.sk.flag(sf::PASSPIDFD));
     newsk.sk.set_flag(sf::PASSSEC, other.sk.flag(sf::PASSSEC));
+    newsk
+        .sk
+        .set_flag(sf::NO_RIGHTS, other.sk.flag(sf::NO_RIGHTS));
+    let inq = other.inq_cmsg.load(Ordering::Relaxed);
+    newsk.inq_cmsg.store(inq, Ordering::Relaxed);
     *newsk.addr.write() = other.addr();
     // Linux unix_stream_connect: path_get(&otheru->path), the copy
     // made before the embryo's lock (both are `UnixSock.path`, a leaf)
@@ -220,12 +225,13 @@ pub fn accept(s: &UnixSock, nonblock: bool) -> Result<Arc<UnixSock>, KernelError
 }
 
 /// Linux unix_stream_sendmsg: chunks of at most `chunk_max` bytes, each
-/// waiting for sndbuf room; files ride on the first skb only. With
+/// waiting for sndbuf room up to SO_SNDTIMEO; files ride on the first
+/// skb only, explicit credentials on each. With
 /// MSG_OOB the last byte goes alone as the out-of-band byte (queue_oob;
 /// EOPNOTSUPP for an empty send). A partial write returns its count;
 /// EPIPE (SIGPIPE from the socket layer) only when nothing was sent.
 pub fn sendmsg(s: &UnixSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, KernelError> {
-    let mut scm = Scm::parse(&m.control)?;
+    let mut scm = Scm::parse(&m.control, true)?;
     let oob = flags & MSG_OOB != 0;
     let mut len = m.data.len();
     if oob {
@@ -245,18 +251,18 @@ pub fn sendmsg(s: &UnixSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, K
     if s.sk.shutdown() & SEND_SHUTDOWN != 0 {
         return Err(KernelError::BrokenPipe);
     }
-    let mut timeo = s.sk.snd_timeo(flags & MSG_DONTWAIT != 0);
+    let nonblock = flags & MSG_DONTWAIT != 0;
     let mut sent = 0;
     while sent < len {
         let size = (len - sent).min(chunk_max(s));
-        match send_skb(s, &other, m, sent, size, &mut scm, &mut timeo, false) {
+        match send_skb(s, &other, m, sent, size, &mut scm, nonblock, false) {
             Ok(()) => sent += size,
             Err(e) if sent == 0 => return Err(e),
             Err(_) => return Ok(sent),
         }
     }
     if oob {
-        match send_skb(s, &other, m, sent, 1, &mut scm, &mut timeo, true) {
+        match send_skb(s, &other, m, sent, 1, &mut scm, nonblock, true) {
             Ok(()) => sent += 1,
             Err(e) if sent == 0 => return Err(e),
             Err(_) => {}
@@ -275,15 +281,15 @@ fn send_skb(
     off: usize,
     size: usize,
     scm: &mut Scm,
-    timeo: &mut u64,
+    nonblock: bool,
     urg: bool,
 ) -> Result<(), KernelError> {
-    s.wmem_wait(timeo)?;
+    s.wmem_wait(nonblock)?;
     let data = m.data.take_at(off, size)?;
     let mut skb = unix_skb(&s.arc(), data)?;
     {
         let raw = Arc::get_mut(&mut skb).expect("unix_stream: unshared skb");
-        ucb_mut(raw).creds = scm.creds.take();
+        ucb_mut(raw).creds = scm.creds.clone();
         if let Some(f) = scm.fds.take() {
             if too_many_fds() {
                 return Err(KernelError::TooManyRefs);
@@ -302,6 +308,11 @@ fn send_skb(
             drop(skb);
             return Err(KernelError::BrokenPipe);
         }
+        if let Err(e) = other.takes(&skb) {
+            drop(_ost);
+            drop(skb);
+            return Err(e);
+        }
         if urg {
             let old = queue_oob(other, skb);
             // Under unix_state_lock, as Linux queue_oob
@@ -316,6 +327,9 @@ fn send_skb(
     other.sk.data_ready();
     Ok(())
 }
+
+/// The bytes left to read, after a read with SO_INQ
+const SCM_INQ: i32 = SO_INQ;
 
 /// What a read accumulated (Linux scm_cookie of the receive)
 #[derive(Default)]
@@ -381,7 +395,12 @@ pub fn recvmsg(s: &UnixSock, m: &mut RecvMsg<'_>, flags: i32) -> Result<usize, K
         }
     };
     let copied = g.copied;
+    let inq = s.inq_cmsg.load(Ordering::Relaxed);
     super::scm_recv(s, m, g.creds, g.fds);
+    if inq && (copied > 0 || err.is_none()) {
+        let left = s.inq_len.load(Ordering::Acquire) as i32;
+        m.cmsg.put(SOL_SOCKET, SCM_INQ, &left.to_ne_bytes());
+    }
     match err {
         Some(e) if copied == 0 => Err(e),
         _ => Ok(copied),

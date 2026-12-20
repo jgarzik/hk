@@ -21,7 +21,7 @@ pub fn run_tests() {
     // ========================================
     // Part 1: Normalized tests on ramfs (root)
     // ========================================
-    fs_common::run_normalized_tests(b"", b"RAMFS");
+    fs_common::run_normalized_tests(c"", b"RAMFS");
 
     // ========================================
     // Part 2: Ramfs-specific tests
@@ -66,7 +66,7 @@ pub fn run_tests() {
         return;
     }
 
-    fs_common::run_normalized_tests(b"/vfat_test", b"VFAT");
+    fs_common::run_normalized_tests(c"/vfat_test", b"VFAT");
 
     // ========================================
     // Part 5: VFAT-specific tests
@@ -84,9 +84,9 @@ pub fn run_tests() {
 
 /// Test: symlink() - create a symbolic link
 fn test_symlink() {
-    let symlink_target = b"/test.txt\0";
-    let symlink_path = b"/link_to_test\0";
-    let ret = sys_symlink(symlink_target.as_ptr(), symlink_path.as_ptr());
+    let symlink_target = c"/test.txt";
+    let symlink_path = c"/link_to_test";
+    let ret = sys_symlink(symlink_target, symlink_path);
     if ret == 0 {
         pass(b"SYMLINK");
     } else {
@@ -97,9 +97,9 @@ fn test_symlink() {
 
 /// Test: readlink() - read symbolic link target
 fn test_readlink() {
-    let symlink_path = b"/link_to_test\0";
+    let symlink_path = c"/link_to_test";
     let mut readlink_buf: [u8; 64] = [0; 64];
-    let ret = sys_readlink(symlink_path.as_ptr(), readlink_buf.as_mut_ptr(), 64);
+    let ret = sys_readlink(symlink_path, &mut readlink_buf);
     if ret == 9 {
         // "/test.txt" is 9 bytes
         pass(b"READLINK");
@@ -111,8 +111,8 @@ fn test_readlink() {
 
 /// Test: open(O_NOFOLLOW) on a symlink fails with ELOOP
 fn test_symlink_nofollow() {
-    let symlink_path = b"/link_to_test\0";
-    let ret = sys_open(symlink_path.as_ptr(), O_RDONLY | O_NOFOLLOW, 0);
+    let symlink_path = c"/link_to_test";
+    let ret = sys_open(symlink_path, O_RDONLY | O_NOFOLLOW, 0);
     if ret == -40 {
         pass(b"SYMLINK_NOFOLLOW");
     } else {
@@ -125,11 +125,11 @@ fn test_symlink_nofollow() {
 
 /// Test: Open and read through symlink
 fn test_symlink_read() {
-    let symlink_path = b"/link_to_test\0";
-    let fd = sys_open(symlink_path.as_ptr(), O_RDONLY, 0);
+    let symlink_path = c"/link_to_test";
+    let fd = sys_open(symlink_path, O_RDONLY, 0);
     if fd >= 0 {
         let mut buf: [u8; 64] = [0; 64];
-        let bytes_read = sys_read(fd as u64, buf.as_mut_ptr(), 64);
+        let bytes_read = sys_read(fd as u64, &mut buf);
         sys_close(fd as u64);
         if bytes_read == 17 {
             pass(b"SYMLINK_READ");
@@ -145,9 +145,9 @@ fn test_symlink_read() {
 
 /// Test: symlink() with existing name should fail with EEXIST
 fn test_symlink_eexist() {
-    let symlink_target = b"/test.txt\0";
-    let existing_path = b"/test.txt\0";
-    let ret = sys_symlink(symlink_target.as_ptr(), existing_path.as_ptr());
+    let symlink_target = c"/test.txt";
+    let existing_path = c"/test.txt";
+    let ret = sys_symlink(symlink_target, existing_path);
     if ret == -17 {
         // EEXIST
         pass(b"SYMLINK_EEXIST");
@@ -159,9 +159,9 @@ fn test_symlink_eexist() {
 
 /// Test: readlink() on non-symlink should fail with EINVAL
 fn test_readlink_einval() {
-    let regular_file = b"/test.txt\0";
+    let regular_file = c"/test.txt";
     let mut buf: [u8; 64] = [0; 64];
-    let ret = sys_readlink(regular_file.as_ptr(), buf.as_mut_ptr(), 64);
+    let ret = sys_readlink(regular_file, &mut buf);
     if ret == -22 {
         // EINVAL
         pass(b"READLINK_EINVAL");
@@ -173,14 +173,14 @@ fn test_readlink_einval() {
 
 /// Test: link() - create a hard link
 fn test_link() {
-    let hardlink_oldpath = b"/test.txt\0";
-    let hardlink_newpath = b"/hardlink_test\0";
-    let ret = sys_link(hardlink_oldpath.as_ptr(), hardlink_newpath.as_ptr());
+    let hardlink_oldpath = c"/test.txt";
+    let hardlink_newpath = c"/hardlink_test";
+    let ret = sys_link(hardlink_oldpath, hardlink_newpath);
     if ret == 0 {
-        let fd = sys_open(hardlink_newpath.as_ptr(), O_RDONLY, 0);
+        let fd = sys_open(hardlink_newpath, O_RDONLY, 0);
         if fd >= 0 {
             let mut buf: [u8; 64] = [0; 64];
-            let bytes_read = sys_read(fd as u64, buf.as_mut_ptr(), 64);
+            let bytes_read = sys_read(fd as u64, &mut buf);
             sys_close(fd as u64);
             if bytes_read == 17 {
                 pass(b"LINK");
@@ -202,12 +202,12 @@ fn test_link() {
 /// Test: link() to directory should fail with EPERM
 fn test_link_dir_eperm() {
     // Same-fs directory: a cross-fs one (e.g. /proc) gets EXDEV first
-    let dir_path = b"/ld_dir\0";
-    let dir_link = b"/ld_link\0";
-    sys_mkdir(dir_path.as_ptr(), 0o755);
-    let ret = sys_link(dir_path.as_ptr(), dir_link.as_ptr());
-    let xdev = sys_link(b"/proc\0".as_ptr(), b"/proc_link\0".as_ptr());
-    sys_rmdir(dir_path.as_ptr());
+    let dir_path = c"/ld_dir";
+    let dir_link = c"/ld_link";
+    sys_mkdir(dir_path, 0o755);
+    let ret = sys_link(dir_path, dir_link);
+    let xdev = sys_link(c"/proc", c"/proc_link");
+    sys_rmdir(dir_path);
     if ret == -1 && xdev == -18 {
         // EPERM
         pass(b"LINK_DIR_EPERM");
@@ -222,35 +222,35 @@ fn test_link_dir_eperm() {
 
 /// Test: unlink() removes hardlink but file persists
 fn test_unlink_hardlink_persistence() {
-    let hardlink_test = b"/hardlink_target\0";
-    let hardlink_link = b"/hardlink_link\0";
+    let hardlink_test = c"/hardlink_target";
+    let hardlink_link = c"/hardlink_link";
 
-    let ret = sys_mknod(hardlink_test.as_ptr(), 0o100644, 0);
+    let ret = sys_mknod(hardlink_test, 0o100644, 0);
     if ret != 0 {
         print(b"hardlink test setup failed: mknod returned ");
         print_num(ret);
         return;
     }
 
-    let ret = sys_link(hardlink_test.as_ptr(), hardlink_link.as_ptr());
+    let ret = sys_link(hardlink_test, hardlink_link);
     if ret != 0 {
         print(b"hardlink test setup failed: link returned ");
         print_num(ret);
         return;
     }
 
-    let ret = sys_unlink(hardlink_test.as_ptr());
+    let ret = sys_unlink(hardlink_test);
     if ret != 0 {
         print(b"unlink original failed: ");
         print_num(ret);
         return;
     }
 
-    let fd = sys_open(hardlink_link.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(hardlink_link, O_RDONLY, 0);
     if fd >= 0 {
         pass(b"UNLINK_HARDLINK_PERSISTENCE");
         sys_close(fd as u64);
-        sys_unlink(hardlink_link.as_ptr());
+        sys_unlink(hardlink_link);
     } else {
         print(b"UNLINK_HARDLINK_PERSISTENCE:FAIL: file gone after unlink, fd=");
         print_num(fd);
@@ -259,15 +259,15 @@ fn test_unlink_hardlink_persistence() {
 
 /// Test: unlink() on directory should return EISDIR
 fn test_unlink_eisdir() {
-    let test_dir = b"/unlink_test_dir\0";
-    let ret = sys_mkdir(test_dir.as_ptr(), 0o755);
+    let test_dir = c"/unlink_test_dir";
+    let ret = sys_mkdir(test_dir, 0o755);
     if ret != 0 {
         print(b"unlink dir test setup failed: mkdir returned ");
         print_num(ret);
         return;
     }
 
-    let ret = sys_unlink(test_dir.as_ptr());
+    let ret = sys_unlink(test_dir);
     if ret == -21 {
         // EISDIR
         pass(b"UNLINK_EISDIR");
@@ -275,13 +275,13 @@ fn test_unlink_eisdir() {
         print(b"UNLINK_EISDIR:FAIL: expected -21 (EISDIR), got ");
         print_num(ret);
     }
-    sys_rmdir(test_dir.as_ptr());
+    sys_rmdir(test_dir);
 }
 
 /// Test: lseek() with invalid whence
 fn test_lseek_invalid_whence() {
-    let test_file = b"/test.txt\0";
-    let fd = sys_open(test_file.as_ptr(), O_RDONLY, 0);
+    let test_file = c"/test.txt";
+    let fd = sys_open(test_file, O_RDONLY, 0);
     if fd < 0 {
         print(b"lseek invalid whence test setup failed: open returned ");
         print_num(fd);
@@ -301,8 +301,8 @@ fn test_lseek_invalid_whence() {
 
 /// Test: lseek() negative position should fail
 fn test_lseek_negative_pos() {
-    let test_file = b"/test.txt\0";
-    let fd = sys_open(test_file.as_ptr(), O_RDONLY, 0);
+    let test_file = c"/test.txt";
+    let fd = sys_open(test_file, O_RDONLY, 0);
     if fd < 0 {
         print(b"lseek negative position test setup failed: open returned ");
         print_num(fd);
@@ -322,15 +322,15 @@ fn test_lseek_negative_pos() {
 
 /// Test: truncate() on directory should fail with EISDIR
 fn test_truncate_eisdir() {
-    let test_dir = b"/trunc_dir_test\0";
-    let ret = sys_mkdir(test_dir.as_ptr(), 0o755);
+    let test_dir = c"/trunc_dir_test";
+    let ret = sys_mkdir(test_dir, 0o755);
     if ret != 0 {
         print(b"truncate dir test setup failed: mkdir returned ");
         print_num(ret);
         return;
     }
 
-    let ret = sys_truncate(test_dir.as_ptr(), 0);
+    let ret = sys_truncate(test_dir, 0);
     if ret == -21 {
         // EISDIR
         pass(b"TRUNCATE_EISDIR");
@@ -338,32 +338,32 @@ fn test_truncate_eisdir() {
         print(b"TRUNCATE_EISDIR:FAIL: expected -21 (EISDIR), got ");
         print_num(ret);
     }
-    sys_rmdir(test_dir.as_ptr());
+    sys_rmdir(test_dir);
 }
 
 /// Test: rename() cycle detection
 fn test_rename_cycle() {
-    let cycle_a = b"/cycle_a\0";
-    let cycle_b = b"/cycle_a/cycle_b\0";
+    let cycle_a = c"/cycle_a";
+    let cycle_b = c"/cycle_a/cycle_b";
 
-    let ret = sys_mkdir(cycle_a.as_ptr(), 0o755);
+    let ret = sys_mkdir(cycle_a, 0o755);
     if ret != 0 {
         print(b"CYCLE_DETECTION:FAIL: mkdir cycle_a returned ");
         print_num(ret);
         return;
     }
 
-    let ret = sys_mkdir(cycle_b.as_ptr(), 0o755);
+    let ret = sys_mkdir(cycle_b, 0o755);
     if ret != 0 {
         print(b"CYCLE_DETECTION:FAIL: mkdir cycle_b returned ");
         print_num(ret);
-        sys_rmdir(cycle_a.as_ptr());
+        sys_rmdir(cycle_a);
         return;
     }
 
     // Try to rename /cycle_a to /cycle_a/cycle_b/cycle_a (would create a cycle)
-    let cycle_into = b"/cycle_a/cycle_b/cycle_a\0";
-    let ret = sys_rename(cycle_a.as_ptr(), cycle_into.as_ptr());
+    let cycle_into = c"/cycle_a/cycle_b/cycle_a";
+    let ret = sys_rename(cycle_a, cycle_into);
     if ret == -22 {
         // EINVAL
         pass(b"CYCLE_DETECTION");
@@ -374,8 +374,8 @@ fn test_rename_cycle() {
         print_num(ret);
     }
 
-    sys_rmdir(cycle_b.as_ptr());
-    sys_rmdir(cycle_a.as_ptr());
+    sys_rmdir(cycle_b);
+    sys_rmdir(cycle_a);
 }
 
 // ============================================================================
@@ -384,29 +384,29 @@ fn test_rename_cycle() {
 
 /// Helper: Read and print /proc/mounts
 fn print_proc_mounts() {
-    let path = b"/proc/mounts\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/proc/mounts";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         print(b"  Failed to open /proc/mounts: ");
         print_num(fd);
         return;
     }
     let mut buf = [0u8; 256];
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_read(fd as u64, &mut buf);
     if n > 0 {
-        sys_write(1, buf.as_ptr(), n as u64);
+        sys_write(1, &buf[..n as usize]);
     }
     sys_close(fd as u64);
 }
 
 /// Test: mount/umount
 fn test_mount_umount() {
-    let source = b"none\0";
-    let target = b"/mnt\0";
-    let fstype = b"ramfs\0";
+    let source = c"none";
+    let target = c"/mnt";
+    let fstype = c"ramfs";
 
     print(b"Mounting ramfs at /mnt... ");
-    let ret = sys_mount(source.as_ptr(), target.as_ptr(), fstype.as_ptr(), 0, 0);
+    let ret = sys_mount(Some(source), target, Some(fstype), 0, None);
     if ret == 0 {
         println(b"OK");
     } else {
@@ -420,8 +420,8 @@ fn test_mount_umount() {
     print_proc_mounts();
 
     // Test invalid fstype returns ENODEV (-19)
-    let bad_fstype = b"nosuchfs\0";
-    let ret = sys_mount(source.as_ptr(), target.as_ptr(), bad_fstype.as_ptr(), 0, 0);
+    let bad_fstype = c"nosuchfs";
+    let ret = sys_mount(Some(source), target, Some(bad_fstype), 0, None);
     if ret == -19 {
         println(b"Invalid fstype test: ENODEV as expected");
     } else {
@@ -430,7 +430,7 @@ fn test_mount_umount() {
     }
 
     print(b"Unmounting /mnt... ");
-    let ret = sys_umount2(target.as_ptr(), 0);
+    let ret = sys_umount2(target, 0);
     if ret == 0 {
         println(b"OK");
     } else {
@@ -453,12 +453,12 @@ fn test_mount_umount() {
 /// Mount VFAT from /dev/sda (the USB disk) at /vfat_test
 /// Returns true on success, false on failure
 fn mount_vfat() -> bool {
-    let source = b"/dev/sda\0";
-    let target = b"/vfat_test\0";
-    let fstype = b"vfat\0";
+    let source = c"/dev/sda";
+    let target = c"/vfat_test";
+    let fstype = c"vfat";
 
     print(b"Mounting /dev/sda at /vfat_test... ");
-    let ret = sys_mount(source.as_ptr(), target.as_ptr(), fstype.as_ptr(), 0, 0);
+    let ret = sys_mount(Some(source), target, Some(fstype), 0, None);
     if ret == 0 {
         println(b"OK");
     } else {
@@ -469,17 +469,17 @@ fn mount_vfat() -> bool {
     }
 
     // Verify by reading /vfat_test/HELLO.TXT
-    let hello_path = b"/vfat_test/HELLO.TXT\0";
-    let fd = sys_open(hello_path.as_ptr(), O_RDONLY, 0);
+    let hello_path = c"/vfat_test/HELLO.TXT";
+    let fd = sys_open(hello_path, O_RDONLY, 0);
     if fd < 0 {
         print(b"Warning: HELLO.TXT not found: ");
         print_num(fd);
     } else {
         let mut buf = [0u8; 64];
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), 64);
+        let n = sys_read(fd as u64, &mut buf);
         if n > 0 {
             print(b"HELLO.TXT contents: ");
-            sys_write(1, buf.as_ptr(), n as u64);
+            sys_write(1, &buf[..n as usize]);
         }
         sys_close(fd as u64);
     }
@@ -490,8 +490,8 @@ fn mount_vfat() -> bool {
 
 /// Unmount VFAT from /vfat_test
 fn unmount_vfat() {
-    let target = b"/vfat_test\0";
-    let ret = sys_umount2(target.as_ptr(), 0);
+    let target = c"/vfat_test";
+    let ret = sys_umount2(target, 0);
     if ret == 0 {
         pass(b"VFAT_UNMOUNT");
     } else {
@@ -508,22 +508,22 @@ fn unmount_vfat() {
 /// Test: VFAT case-insensitive filename matching
 fn test_vfat_case_insensitive() {
     // Create a file with lowercase name
-    let lowercase = b"/vfat_test/testfile.txt\0";
-    let fd = sys_open(lowercase.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let lowercase = c"/vfat_test/testfile.txt";
+    let fd = sys_open(lowercase, O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
         print(b"VFAT_CASE_INSENSITIVE:FAIL: create lowercase failed: ");
         print_num(fd);
         return;
     }
-    sys_write(fd as u64, b"case test".as_ptr(), 9);
+    sys_write(fd as u64, b"case test");
     sys_close(fd as u64);
 
     // Try to open with uppercase name
-    let uppercase = b"/vfat_test/TESTFILE.TXT\0";
-    let fd = sys_open(uppercase.as_ptr(), O_RDONLY, 0);
+    let uppercase = c"/vfat_test/TESTFILE.TXT";
+    let fd = sys_open(uppercase, O_RDONLY, 0);
     if fd >= 0 {
         let mut buf = [0u8; 20];
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), 20);
+        let n = sys_read(fd as u64, &mut buf);
         sys_close(fd as u64);
         if n == 9 && &buf[..9] == b"case test" {
             pass(b"VFAT_CASE_INSENSITIVE");
@@ -536,5 +536,5 @@ fn test_vfat_case_insensitive() {
     }
 
     // Cleanup
-    sys_unlink(lowercase.as_ptr());
+    sys_unlink(lowercase);
 }

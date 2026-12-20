@@ -9,10 +9,11 @@
 use crate::blk::dsync::{p3_start, pat};
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, msleep, read_file};
+use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, O_RDONLY, O_RDWR, O_WRONLY, PROT_READ, PROT_WRITE, Timespec,
-    sys_clock_gettime, sys_close, sys_mmap, sys_munmap, sys_open, sys_pread64, sys_pwrite64,
-    sys_write,
+    sys_clock_gettime, sys_close, sys_open, sys_pread64, sys_pwrite64, sys_write,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
@@ -20,8 +21,8 @@ const O_DSYNC: u32 = 0o10000;
 /// A page of vda3 (16 MiB) no other test touches
 const OFF: i64 = (12 << 20) + 458752;
 const MSG: &[u8; 8] = b"FLUSHER!";
-const WB: &[u8] = b"/proc/sys/vm/dirty_writeback_centisecs\0";
-const EXP: &[u8] = b"/proc/sys/vm/dirty_expire_centisecs\0";
+const WB: &CStr = c"/proc/sys/vm/dirty_writeback_centisecs";
+const EXP: &CStr = c"/proc/sys/vm/dirty_expire_centisecs";
 /// How long the write may take to land (the interval is 0.5 s)
 const WAIT_MS: u64 = 15000;
 
@@ -48,7 +49,7 @@ fn periodic() -> R {
     set(EXP, &exp[..nexp as usize]);
     // Put the pattern back, on the disk before return
     let fd = open_dev(&p3, O_RDWR | O_DSYNC);
-    let w = sys_pwrite64(fd as i32, pat(OFF).as_ptr(), 8, OFF);
+    let w = sys_pwrite64(fd as i32, &pat(OFF), OFF);
     sys_close(fd as u64);
     r?;
     check(b"restore", w == 8, w)
@@ -57,11 +58,12 @@ fn periodic() -> R {
 /// Write `MSG` buffered at `OFF` of vda3 and wait for it at byte
 /// `disk_off` of vda (O_DIRECT); vda3 stays open meanwhile
 fn landed(vda: &BlkDev, p3: &BlkDev, disk_off: i64) -> R {
+    let mut vm = Space::new();
     let fd = open_dev(p3, O_RDWR);
     check(b"open vda3", fd >= 0, fd)?;
-    let w = sys_pwrite64(fd as i32, MSG.as_ptr(), 8, OFF);
+    let w = sys_pwrite64(fd as i32, &MSG[..8], OFF);
     let r = check(b"write", w == 8, w).and_then(|()| {
-        let waited = wait(vda, disk_off, WAIT_MS)?;
+        let waited = wait(&mut vm, vda, disk_off, WAIT_MS)?;
         check(b"on disk without sync", waited <= WAIT_MS, waited as i64)
     });
     sys_close(fd as u64);
@@ -70,10 +72,15 @@ fn landed(vda: &BlkDev, p3: &BlkDev, disk_off: i64) -> R {
 
 /// Poll the disk's sector holding `disk_off` for `MSG`, up to `limit`
 /// ms: the ms waited when it showed, past `limit` if it never did
-fn wait(vda: &BlkDev, disk_off: i64, limit: u64) -> Result<u64, (&'static [u8], i64)> {
+fn wait(
+    vm: &mut Space,
+    vda: &BlkDev,
+    disk_off: i64,
+    limit: u64,
+) -> Result<u64, (&'static [u8], i64)> {
     let disk = open_dev(vda, O_RDONLY | O_DIRECT);
     check(b"open vda", disk >= 0, disk)?;
-    let buf = sys_mmap(
+    let buf = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -87,10 +94,8 @@ fn wait(vda: &BlkDev, disk_off: i64, limit: u64) -> Result<u64, (&'static [u8], 
     let t0 = now_ms();
     let mut waited = 0;
     while buf > 0 && !seen && waited <= limit {
-        let n = sys_pread64(disk as i32, buf as *mut u8, 512, sector);
-        // SAFETY: the page just mapped, 512 bytes read into it
-        let got = unsafe { core::slice::from_raw_parts((buf as *const u8).add(at), 8) };
-        seen = n == 512 && got == MSG;
+        let n = sys_pread64(disk as i32, vm.span(buf as u64, 512), sector);
+        seen = n == 512 && vm.is((buf as usize + at) as u64, MSG);
         // Clock time, not sleeps counted: an emulated guest's sleeps run
         // long
         waited = now_ms() - t0;
@@ -99,7 +104,7 @@ fn wait(vda: &BlkDev, disk_off: i64, limit: u64) -> Result<u64, (&'static [u8], 
         }
     }
     if buf > 0 {
-        sys_munmap(buf as u64, 4096);
+        vm.munmap(buf as u64, 4096);
     }
     sys_close(disk as u64);
     check(b"mmap", buf > 0, buf)?;
@@ -116,13 +121,12 @@ fn now_ms() -> u64 {
     (t.tv_sec * 1000 + t.tv_nsec / 1_000_000) as u64
 }
 
-fn set(path: &[u8], v: &[u8]) {
-    let fd = sys_open(path.as_ptr(), O_WRONLY, 0);
-    sys_write(fd as u64, v.as_ptr(), v.len() as u64);
+fn set(path: &CStr, v: &[u8]) {
+    let fd = sys_open(path, O_WRONLY, 0);
+    sys_write(fd as u64, v);
     sys_close(fd as u64);
 }
 
 fn open_dev(d: &BlkDev, flags: u32) -> i64 {
-    let mut p = [0u8; 48];
-    sys_open(d.path(&mut p).as_ptr(), flags, 0)
+    sys_open(&d.path(), flags, 0)
 }

@@ -8,15 +8,23 @@
 //! data is held; otherwise the ACK waits up to the adaptive ATO (40 ms
 //! minimum, at most 200 ms / 500 ms, bounded by the smoothed RTT) for a
 //! data segment to piggyback on. Interactive ("pingpong") connections
-//! delay ACKs even in quickack mode. Out-of-order segments, duplicates,
-//! FINs and window-edge trims are acknowledged immediately (`ack_now`).
+//! delay ACKs even in quickack mode; a FIN in ESTABLISHED makes the
+//! connection one, so its ACK may ride on our reply or FIN.
+//! Duplicates, FINs after our own and window-edge trims are
+//! acknowledged immediately (`ack_now`); so are the first out-of-order
+//! segments after a hole, then one ACK stands for many of them (SACK
+//! compression, at most a millisecond of them).
 
 use super::cb::{Out, TcpCb, TcpState};
 use super::flags;
+use crate::net::mib::LINUX_MIB_TCPACKCOMPRESSED;
 
 /// Linux TCP_ATO_MIN / TCP_DELACK_MIN / TCP_DELACK_MAX (ms)
 pub const ATO_MIN: u64 = 40;
 pub const DELACK_MAX: u64 = 200;
+/// A delayed ACK goes before the peer's smallest RTO (Linux
+/// tcp_delack_max: tcp_rto_min less a tick)
+const DELACK_CAP: u64 = super::cb::RTO_MIN - 1;
 /// Linux TCP_MAX_QUICKACKS
 pub const MAX_QUICKACKS: u32 = 16;
 /// Smallest rcv_mss estimate (Linux TCP_MIN_MSS)
@@ -29,8 +37,11 @@ const MSS_DEFAULT: u32 = 536;
 pub(super) struct SegLen {
     /// Payload bytes
     pub len: u32,
+    /// Those of one of its packets (Linux gso_size, or all)
+    pub seg: u32,
     /// TCP header bytes, options included
     pub hlen: u32,
+    /// Less the head of one whose data are in fragments
     pub truesize: u32,
     /// Linux TCPHDR_* flags
     pub flags: u8,
@@ -39,10 +50,16 @@ pub(super) struct SegLen {
 impl SegLen {
     /// `skb`'s, its header pulled
     pub fn of(skb: &crate::net::skb::SkBuff) -> Self {
+        let len = skb.len() as u32;
         Self {
-            len: skb.len() as u32,
+            len,
+            seg: if skb.gso.is_gso() {
+                u32::from(skb.gso.size)
+            } else {
+                len
+            },
             hlen: u32::from(skb.tcp().doff) * 4,
-            truesize: skb.truesize() as u32,
+            truesize: skb.paged_truesize() as u32,
             flags: skb.tcp().flags,
         }
     }
@@ -68,6 +85,14 @@ pub struct Dack {
     pub rcv_mss: u32,
     /// Delayed ACK deadline
     pub at: Option<u64>,
+    /// ACKs of out-of-order data held back (Linux compressed_ack), and
+    /// when one goes for them, ns on the monotonic clock
+    pub compressed: u8,
+    pub comp_at: Option<u64>,
+    /// The duplicate ACKs sent at RCV.NXT `dup_nxt`, up to three (Linux
+    /// dup_ack_counter, compressed_ack_rcv_nxt)
+    pub dups: u8,
+    pub dup_nxt: u32,
 }
 
 impl Dack {
@@ -128,11 +153,11 @@ impl TcpCb {
     /// estimate changes, measure the payload share of truesize and what
     /// window the buffer holds then
     fn measure_rcv_mss(&mut self, seg: SegLen) {
-        let mut len = seg.len;
+        let mut len = seg.seg;
         let lss = core::mem::take(&mut self.dack.last_seg_size);
         if len >= self.dack.rcv_mss {
             if len != self.dack.rcv_mss {
-                let r = (u64::from(len) << 8) / u64::from(seg.truesize.max(1));
+                let r = (u64::from(seg.len) << 8) / u64::from(seg.truesize.max(1));
                 let r = r.clamp(1, 255) as u8;
                 if r != core::mem::replace(&mut self.scaling_ratio, r) {
                     self.scaling_ratio_changed();
@@ -166,6 +191,9 @@ impl TcpCb {
 
     /// An ACK went out (Linux tcp_event_ack_sent): nothing owed any more
     pub(super) fn ack_sent(&mut self) {
+        let held = core::mem::take(&mut self.dack.compressed);
+        self.net_add(LINUX_MIB_TCPACKCOMPRESSED, u64::from(held));
+        self.dack.comp_at = None;
         if self.live.quick.get() > 0 && self.dack.pending {
             self.live.quick.set(self.live.quick.get() - 1);
             if self.live.quick.get() == 0 {
@@ -202,22 +230,71 @@ impl TcpCb {
         }
         // More than a full segment unacknowledged, and the right edge
         // would advance by at least what arrived (else the reader's
-        // tcp_cleanup_rbuf sends the ACK when it makes room)
+        // tcp_cleanup_rbuf sends the ACK when it makes room), or the
+        // reader waits for more than there is (SO_RCVLOWAT)
         let unacked = self.rcv_nxt.wrapping_sub(self.rcv_wup);
         let last = self.rcv_adv.wrapping_sub(self.rcv_wup);
-        if (unacked > self.dack.rcv_mss && self.window_now() >= last)
+        let short = (self.rcv_nxt.wrapping_sub(self.copied_seq) as i32) < self.opts.rcvlowat;
+        if (unacked > self.dack.rcv_mss && (short || self.window_now() >= last))
             || self.in_quickack()
-            || !self.ooo.is_empty()
         {
             self.send_ack(out);
             return;
         }
-        self.delay_ack(now, out);
+        if self.ooo_empty() {
+            self.delay_ack(now, out);
+        } else if !self.compress_ack() {
+            self.send_ack(out);
+        }
     }
 
-    /// Arm the delayed ACK timer (Linux tcp_send_delayed_ack)
+    /// Hold back the ACK of out-of-order data: false to send it, as the
+    /// sender needs three duplicates to see a loss, and one for every
+    /// tcp_comp_sack_nr held. One goes for all after a share of the RTT
+    /// (Linux __tcp_ack_snd_check's end)
+    fn compress_ack(&mut self) -> bool {
+        const FASTRETRANS_THRESH: u8 = 3;
+        if !self.is_sack() || self.dack.compressed >= self.cfg.comp_sack_nr {
+            return false;
+        }
+        if self.dack.dup_nxt != self.rcv_nxt {
+            self.dack.dup_nxt = self.rcv_nxt;
+            self.dack.dups = 0;
+        }
+        if self.dack.dups < FASTRETRANS_THRESH {
+            self.dack.dups += 1;
+            return false;
+        }
+        self.dack.compressed = self.dack.compressed.saturating_add(1);
+        if self.dack.comp_at.is_none() {
+            // Both are eight times the RTT in us
+            let mut rtt = self.rcv_rtt.rtt_us;
+            if self.srtt_us != 0 {
+                rtt = rtt.min(self.srtt_us);
+            }
+            let rtt = u64::from(rtt);
+            let delay = (rtt + (rtt >> 2)) * u64::from(self.cfg.comp_sack_rtt_percent);
+            let delay = delay.min(self.cfg.comp_sack_delay);
+            self.dack.comp_at = Some(self.tcp_clock_cache.saturating_add(delay));
+        }
+        true
+    }
+
+    /// Send the ACK that stands for those held back, if any (Linux
+    /// tcp_sack_compress_send_ack, tcp_compressed_ack_kick)
+    pub(super) fn send_compressed_ack(&mut self, out: &mut Out) {
+        self.dack.comp_at = None;
+        if self.dack.compressed != 0 {
+            // It is one of them: TCPAckCompressed counts those not sent
+            self.dack.compressed -= 1;
+            self.send_ack(out);
+        }
+    }
+
+    /// Arm the delayed ACK timer (Linux tcp_send_delayed_ack): at once
+    /// while no data has set the ATO (a FIN without any before it)
     fn delay_ack(&mut self, now: u64, out: &mut Out) {
-        let mut ato = self.live.ato.get().max(ATO_MIN);
+        let mut ato = self.live.ato.get();
         if ato > ATO_MIN {
             let mut max = 500;
             if self.live.pingpong.get() || self.dack.pushed {
@@ -229,6 +306,7 @@ impl TcpCb {
             }
             ato = ato.min(max);
         }
+        ato = ato.min(DELACK_CAP);
         let mut at = now + ato;
         if let Some(old) = self.dack.at {
             if old <= now + ato / 4 {
@@ -251,9 +329,11 @@ impl TcpCb {
             self.live.pingpong.set(false);
             self.live.ato.set(ATO_MIN);
         } else {
-            self.live
-                .ato
-                .set((self.live.ato.get() << 1).min(self.live.rto.get()));
+            self.live.ato.set(
+                (self.live.ato.get() << 1)
+                    .min(self.live.rto.get())
+                    .min(DELACK_MAX),
+            );
         }
         self.send_ack(out);
         self.net_stat(crate::net::mib::LINUX_MIB_DELAYEDACKS);

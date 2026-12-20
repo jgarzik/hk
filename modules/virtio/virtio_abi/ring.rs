@@ -548,6 +548,22 @@ impl Vring {
         !self.more_used()
     }
 
+    /// Like `enable_cb`, but an interrupt only once three quarters of
+    /// what the device still holds is done (Linux
+    /// virtqueue_enable_cb_delayed); a hint without the event index
+    pub fn enable_cb_delayed(&self) -> bool {
+        self.avail.write(0, 0);
+        let held = self.avail_idx.wrapping_sub(self.last_used);
+        let bufs = (u32::from(held) * 3 / 4) as u16;
+        if self.event {
+            let at = self.last_used.wrapping_add(bufs);
+            self.avail.write(self.used_event_idx(), at.to_le());
+        }
+        // flags (and used_event) store before the used.idx load
+        fence(Ordering::SeqCst);
+        self.used_idx().wrapping_sub(self.last_used) <= bufs
+    }
+
     /// IRQ-safe handle on the interrupt-suppression flag
     pub fn cb(&self) -> VringCb {
         VringCb {
@@ -760,6 +776,29 @@ mod tests {
         assert!(want > 0x1_0000);
         assert_eq!(f.ring.avail_idx, f.dev_avail);
         assert_eq!(f.ring.last_used, f.dev_used);
+    }
+
+    /// The next interrupt comes once three quarters of what is out came
+    /// back, and false says that they already have
+    #[test]
+    fn delayed_callback() {
+        let mut f = Fake::new(16);
+        f.ring.set_event_idx();
+        for k in 0..8 {
+            f.ring.add(&[sg(k, 1)], &[], k as usize).unwrap();
+        }
+        assert!(f.ring.enable_cb_delayed());
+        let at = f.ring.avail.read(f.ring.used_event_idx());
+        assert_eq!(u16::from_le(at), 6);
+        for n in 1..=8 {
+            let (h, _) = f.pop().unwrap();
+            f.push(h, 0);
+            assert_eq!(f.ring.enable_cb_delayed(), n <= 6, "{n}");
+        }
+        // An empty ring waits for the next
+        while f.ring.get().is_some() {}
+        assert!(f.ring.enable_cb_delayed());
+        assert_eq!(f.ring.avail.read(f.ring.used_event_idx()).to_le(), 8);
     }
 
     /// A request's table: header out, data and status in

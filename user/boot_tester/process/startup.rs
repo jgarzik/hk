@@ -3,6 +3,7 @@
 //! fork, newfstatat and interval timers.
 
 use crate::harness::verdict;
+use core::ffi::CStr;
 use hk_syscall::{
     ITIMER_REAL, ITimerVal, Stat, Timespec, Timeval, sys_execve, sys_exit, sys_fork, sys_fstatat,
     sys_getitimer, sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_setitimer, sys_wait4,
@@ -15,10 +16,10 @@ const SIG_BLOCK: i32 = 0;
 const SIG_UNBLOCK: i32 = 1;
 
 pub fn run_tests() {
-    test_exec_mode(b"EXEC_AUXV", b"auxv\0");
-    test_exec_mode(b"EXEC_STACK_LAZY", b"stack\0");
+    test_exec_mode(b"EXEC_AUXV", c"auxv");
+    test_exec_mode(b"EXEC_STACK_LAZY", c"stack");
     test_exec_stack_rlimit();
-    test_exec_mode(b"PROC_SELF_EXE", b"exe\0");
+    test_exec_mode(b"PROC_SELF_EXE", c"exe");
     test_fork_tls();
     test_tls_switch();
     test_newfstatat();
@@ -29,35 +30,25 @@ pub fn run_tests() {
 }
 
 /// Exit status of a child running `f`
-fn in_child(f: fn() -> !) -> i32 {
+fn in_child(f: impl FnOnce() -> !) -> i32 {
     let pid = sys_fork();
     if pid == 0 {
         f();
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     st
 }
 
 /// `/bin/boot_tester2 <mode>` exits 0 when its checks pass
-fn test_exec_mode(name: &[u8], mode: &'static [u8]) {
-    static mut MODE: &[u8] = b"";
-    unsafe { MODE = mode };
+fn test_exec_mode(name: &[u8], mode: &'static CStr) {
     let st = in_child(|| {
-        let argv: [*const u8; 3] = [
-            b"boot_tester2\0".as_ptr(),
-            unsafe { MODE }.as_ptr(),
-            core::ptr::null(),
-        ];
-        let envp: [*const u8; 2] = [b"HK=1\0".as_ptr(), core::ptr::null()];
-        sys_execve(
-            b"/bin/boot_tester2\0".as_ptr(),
-            argv.as_ptr(),
-            envp.as_ptr(),
-        );
+        let argv = [c"boot_tester2", mode];
+        let envp = [c"HK=1"];
+        sys_execve(c"/bin/boot_tester2", &argv, &envp);
         sys_exit(99);
     });
-    verdict(name, st == 0, (st >> 8) as i64);
+    verdict(name, st == 0, i64::from(st >> 8));
 }
 
 /// With RLIMIT_STACK at 64 KiB, the new image's stack VMA is no larger
@@ -69,32 +60,27 @@ fn test_exec_stack_rlimit() {
             rlim_max: u64::MAX,
         };
         hk_syscall::sys_setrlimit(hk_syscall::RLIMIT_STACK, &r);
-        let argv: [*const u8; 3] = [
-            b"boot_tester2\0".as_ptr(),
-            b"stackvma\0".as_ptr(),
-            core::ptr::null(),
-        ];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        sys_execve(
-            b"/bin/boot_tester2\0".as_ptr(),
-            argv.as_ptr(),
-            envp.as_ptr(),
-        );
+        let argv = [c"boot_tester2", c"stackvma"];
+        sys_execve(c"/bin/boot_tester2", &argv, &[]);
         sys_exit(99);
     });
-    verdict(b"EXEC_STACK_RLIMIT", st == 0, (st >> 8) as i64);
+    verdict(b"EXEC_STACK_RLIMIT", st == 0, i64::from(st >> 8));
 }
 
 /// The value the TLS register is set to before forking
 const TLS_MAGIC: u64 = 0x5eed_7150_c0de_0001;
 
-static mut TLS_BLOCK: [u64; 2] = [TLS_MAGIC, 0];
+static TLS_BLOCK: [u64; 2] = [TLS_MAGIC, 0];
 
 /// Set the TLS register (FS base / TPIDR_EL0) to `v`
 fn set_tls(v: u64) {
     #[cfg(target_arch = "x86_64")]
-    hk_syscall::sys_arch_prctl(hk_syscall::ARCH_SET_FS, v);
+    // SAFETY: nothing here keeps data behind fs
+    unsafe {
+        hk_syscall::sys_arch_prctl_base(hk_syscall::ARCH_SET_FS, v)
+    };
     #[cfg(target_arch = "aarch64")]
+    // SAFETY: nothing here keeps data behind the TLS register
     unsafe {
         core::arch::asm!("msr tpidr_el0, {}", in(reg) v)
     };
@@ -105,12 +91,14 @@ fn tls_ok() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         let v: u64;
+        // SAFETY: fs is the address of a block of words
         unsafe { core::arch::asm!("mov {}, fs:[0]", out(reg) v) };
         v == TLS_MAGIC
     }
     #[cfg(target_arch = "aarch64")]
     {
         let v: u64;
+        // SAFETY: reads the TLS register
         unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) v) };
         v == &raw const TLS_BLOCK as u64
     }
@@ -125,13 +113,13 @@ fn test_fork_tls() {
             sys_exit(if tls_ok() { 0 } else { 1 });
         }
         let mut st = 0i32;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         sys_exit(if st == 0 { 0 } else { 2 });
     });
-    verdict(b"FORK_INHERITS_TLS", st == 0, (st >> 8) as i64);
+    verdict(b"FORK_INHERITS_TLS", st == 0, i64::from(st >> 8));
 }
 
-static mut TLS_B: [u64; 2] = [TLS_MAGIC ^ 1, 0];
+static TLS_B: [u64; 2] = [TLS_MAGIC ^ 1, 0];
 
 /// TLS register value as seen by user code (fs:[0] on x86, the register
 /// itself on arm64): what each task must keep across context switches
@@ -139,12 +127,14 @@ fn tls_word() -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
         let v: u64;
+        // SAFETY: fs is the address of a block of words
         unsafe { core::arch::asm!("mov {}, fs:[0]", out(reg) v) };
         v
     }
     #[cfg(target_arch = "aarch64")]
     {
         let v: u64;
+        // SAFETY: reads the TLS register
         unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) v) };
         v
     }
@@ -161,7 +151,7 @@ fn test_tls_switch() {
             tv_nsec: 2_000_000,
         };
         for _ in 0..30 {
-            hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+            hk_syscall::sys_nanosleep(&ts, None);
             if tls_word() != want {
                 sys_exit(1);
             }
@@ -177,18 +167,22 @@ fn test_tls_switch() {
         run(&raw const TLS_B as u64);
     }
     let (mut sa, mut sb) = (0i32, 0i32);
-    sys_wait4(a, &mut sa, 0, 0);
-    sys_wait4(b, &mut sb, 0, 0);
-    verdict(b"TLS_SURVIVES_SWITCH", sa == 0 && sb == 0, (sa | sb) as i64);
+    sys_wait4(a, Some(&mut sa), 0, None);
+    sys_wait4(b, Some(&mut sb), 0, None);
+    verdict(
+        b"TLS_SURVIVES_SWITCH",
+        sa == 0 && sb == 0,
+        i64::from(sa | sb),
+    );
 }
 
 /// newfstatat (fstatat on arm64) on a directory and a missing path
 fn test_newfstatat() {
     let mut st = Stat::default();
-    let r = sys_fstatat(AT_FDCWD, b"/\0".as_ptr(), &mut st, 0);
+    let r = sys_fstatat(AT_FDCWD, c"/", &mut st, 0);
     let dir = r == 0 && st.st_mode & 0o170000 == 0o040000;
-    let r2 = sys_fstatat(AT_FDCWD, b"/\0".as_ptr(), &mut st, AT_SYMLINK_NOFOLLOW);
-    let r3 = sys_fstatat(AT_FDCWD, b"/no/such/file\0".as_ptr(), &mut st, 0);
+    let r2 = sys_fstatat(AT_FDCWD, c"/", &mut st, AT_SYMLINK_NOFOLLOW);
+    let r3 = sys_fstatat(AT_FDCWD, c"/no/such/file", &mut st, 0);
     verdict(b"NEWFSTATAT", dir && r2 == 0 && r3 == -2, r3);
 }
 
@@ -199,17 +193,12 @@ fn alrm_arrives() -> bool {
         tv_sec: 2,
         tv_nsec: 0,
     };
-    sys_rt_sigtimedwait(
-        &set as *const u64 as u64,
-        0,
-        &ts as *const Timespec as u64,
-        8,
-    ) == SIGALRM as i64
+    sys_rt_sigtimedwait(&set, None, Some(&ts)) == SIGALRM as i64
 }
 
 fn block_alrm(how: i32) {
     let set: u64 = 1 << (SIGALRM - 1);
-    sys_rt_sigprocmask(how, &set as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(how, Some(&set), None);
 }
 
 /// setitimer(ITIMER_REAL) fires SIGALRM once; getitimer reports the
@@ -224,7 +213,7 @@ fn test_itimer_real() {
         it_interval: tv(0, 0),
         it_value: tv(0, 200_000),
     };
-    let r = sys_setitimer(ITIMER_REAL, &it, core::ptr::null_mut());
+    let r = sys_setitimer(ITIMER_REAL, Some(&it), None);
     let mut cur = ITimerVal::default();
     sys_getitimer(ITIMER_REAL, &mut cur);
     let left = cur.it_value.tv_sec * 1_000_000 + cur.it_value.tv_usec;
@@ -232,7 +221,7 @@ fn test_itimer_real() {
     let mut after = ITimerVal::default();
     sys_getitimer(ITIMER_REAL, &mut after);
     let idle = after.it_value.tv_sec == 0 && after.it_value.tv_usec == 0;
-    let bad = sys_setitimer(7, &it, core::ptr::null_mut());
+    let bad = sys_setitimer(7, Some(&it), None);
     block_alrm(SIG_UNBLOCK);
     let ok = r == 0 && left > 0 && left <= 200_000 && fired && idle && bad == -22;
     verdict(b"ITIMER_REAL", ok, left);
@@ -252,7 +241,7 @@ fn test_itimer_fork() {
     };
     let mut armed = 0;
     for which in [ITIMER_REAL, 1, 2] {
-        armed |= sys_setitimer(which, &it, core::ptr::null_mut());
+        armed |= sys_setitimer(which, Some(&it), None);
     }
     let st = in_child(|| {
         let mut bad = 0;
@@ -271,10 +260,10 @@ fn test_itimer_fork() {
     sys_getitimer(ITIMER_REAL, &mut left);
     let off = ITimerVal::default();
     for which in [ITIMER_REAL, 1, 2] {
-        sys_setitimer(which, &off, core::ptr::null_mut());
+        sys_setitimer(which, Some(&off), None);
     }
     let ok = armed == 0 && st == 0 && left.it_value.tv_sec > 0;
-    verdict(b"ITIMER_FORK", ok, (st >> 8) as i64);
+    verdict(b"ITIMER_FORK", ok, i64::from(st >> 8));
 }
 
 /// alarm returns the seconds left on the previous alarm and fires

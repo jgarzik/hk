@@ -10,10 +10,8 @@
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::{host_mode, skip};
-use hk_syscall::{
-    IoVec, MAP_ANONYMOUS, MAP_PRIVATE, O_RDONLY, PROT_READ, PROT_WRITE, sys_close, sys_mmap,
-    sys_munmap, sys_open, sys_preadv2,
-};
+use hk_syscall::Anon;
+use hk_syscall::{IoOut, O_RDONLY, sys_close, sys_open, sys_preadv2};
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
 const RWF_NOWAIT: i32 = 8;
@@ -29,24 +27,14 @@ pub fn run_tests() {
 }
 
 fn nowait_sync() -> R {
-    let buf = sys_mmap(
-        0,
-        PAGE,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    check(b"mmap", buf > 0, buf)?;
-    let r = reads(buf as u64);
-    sys_munmap(buf as u64, PAGE);
-    r
+    let mut buf = Anon::new(PAGE as usize).map_err(|e| (&b"mmap"[..], e))?;
+    reads(buf.bytes_mut(0, PAGE as usize))
 }
 
 /// (what, open flags, length, RWF flags, expected result)
 type Case = (&'static [u8], u32, u64, i32, i64);
 
-fn reads(buf: u64) -> R {
+fn reads(buf: &mut [u8]) -> R {
     let cases: [Case; 5] = [
         (
             b"nowait direct read",
@@ -75,13 +63,10 @@ fn reads(buf: u64) -> R {
         (b"direct read", O_RDONLY | O_DIRECT, PAGE, 0, PAGE as i64),
     ];
     for (what, flags, len, rwf, want) in cases {
-        let fd = sys_open(b"/dev/sda\0".as_ptr(), flags, 0);
+        let fd = sys_open(c"/dev/sda", flags, 0);
         check(b"open sda", fd >= 0, fd)?;
-        let iov = IoVec {
-            iov_base: buf as *const u8,
-            iov_len: len as usize,
-        };
-        let n = sys_preadv2(fd as i32, &iov, 1, 0, rwf);
+        let mut iov = [IoOut::new(&mut buf[..len as usize])];
+        let n = sys_preadv2(fd as i32, &mut iov, 0, rwf);
         sys_close(fd as u64);
         check(what, n == want, n)?;
     }

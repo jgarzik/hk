@@ -34,28 +34,23 @@
 use crate::harness::{R, check, report_r};
 use crate::helpers::{host_mode, linux_at_least, msleep, read_file, skip};
 use crate::proc::sysfs::each_entry;
+use core::ffi::CStr;
 use hk_syscall::{
-    LinuxStatFs, O_DIRECT, O_DIRECTORY, O_PATH, O_RDONLY, O_TRUNC, O_WRONLY, Stat, sys_chown,
-    sys_close, sys_exit, sys_fork, sys_mkdir, sys_mount, sys_open, sys_openat2, sys_prctl,
-    sys_pread64, sys_setresgid, sys_setresuid, sys_stat, sys_statfs, sys_umount2, sys_wait4,
-    sys_write,
+    Int, LinuxStatFs, O_DIRECT, O_DIRECTORY, O_PATH, O_RDONLY, O_TRUNC, O_WRONLY, Prctl, Stat,
+    sys_chown, sys_close, sys_exit, sys_fork, sys_mkdir, sys_mount, sys_open, sys_openat2,
+    sys_prctl, sys_pread64, sys_setresgid, sys_setresuid, sys_stat, sys_statfs, sys_umount2,
+    sys_wait4, sys_write,
 };
 
-const MP: &[u8] = b"/sys/kernel/tracing\0";
-const TRACE: &[u8] = b"/sys/kernel/tracing/trace\0";
+const MP: &CStr = c"/sys/kernel/tracing";
+const TRACE: &CStr = c"/sys/kernel/tracing/trace";
 const TRACEFS_MAGIC: i64 = 0x7472_6163;
 const ENODEV: i64 = -19;
 const ENOENT: i64 = -2;
 const HEADER: &[u8] = b"# tracer: nop\n#\n# entries-in-buffer/entries-written: ";
 
 pub fn run_tests() {
-    let r = sys_mount(
-        b"nodev\0".as_ptr(),
-        MP.as_ptr(),
-        b"tracefs\0".as_ptr(),
-        0,
-        0,
-    );
+    let r = sys_mount(Some(c"nodev"), MP, Some(c"tracefs"), 0, None);
     if (r == ENODEV || r == ENOENT) && host_mode() {
         skip(b"TRACEFS_TRACE", b"host kernel without tracefs");
         skip(b"TRACEFS_TRUNC", b"host kernel without tracefs");
@@ -79,13 +74,13 @@ pub fn run_tests() {
         report_r(b"TRACEFS_READDIR", readdir());
         let r = owner();
         // Back to the defaults, for the shared superblock's later users
-        if mount_tr2(b"uid=0,gid=0\0") == 0 {
-            sys_umount2(b"/tmp/tr2\0".as_ptr(), 0);
+        if mount_tr2(c"uid=0,gid=0") == 0 {
+            sys_umount2(c"/tmp/tr2", 0);
         }
         report_r(b"TRACEFS_OWNER", r);
         let r = chown_owner();
-        if mount_tr2(b"uid=0,gid=0,mode=0700\0") == 0 {
-            sys_umount2(b"/tmp/tr2\0".as_ptr(), 0);
+        if mount_tr2(c"uid=0,gid=0,mode=0700") == 0 {
+            sys_umount2(c"/tmp/tr2", 0);
         }
         report_r(b"TRACEFS_CHOWN", r);
         if host_mode() {
@@ -96,17 +91,17 @@ pub fn run_tests() {
             truncate();
             report_r(b"TRACEFS_COMPAT", r);
         }
-        sys_umount2(MP.as_ptr(), 0);
+        sys_umount2(MP, 0);
     }
 }
 
 /// openat2(`dfd`, `p`, O_PATH, RESOLVE_CACHED)
-fn open_cached(dfd: i32, p: &[u8]) -> i64 {
+fn open_cached(dfd: i32, p: &CStr) -> i64 {
     const RESOLVE_CACHED: u64 = 0x20;
     let mut how = [0u8; 24];
     how[..8].copy_from_slice(&u64::from(O_PATH).to_ne_bytes());
     how[16..].copy_from_slice(&RESOLVE_CACHED.to_ne_bytes());
-    let r = sys_openat2(dfd, p.as_ptr(), how.as_ptr(), how.len());
+    let r = sys_openat2(dfd, p, &how);
     if r >= 0 {
         sys_close(r as u64);
     }
@@ -118,12 +113,12 @@ fn open_cached(dfd: i32, p: &[u8]) -> i64 {
 /// looked up is EAGAIN
 fn cached() -> R {
     const EAGAIN: i64 = -11;
-    let dfd = sys_open(MP.as_ptr(), O_PATH | O_DIRECTORY, 0);
+    let dfd = sys_open(MP, O_PATH | O_DIRECTORY, 0);
     check(b"open root", dfd >= 0, dfd)?;
     let mut st = Stat::default();
-    let r = sys_stat(TRACE.as_ptr(), &mut st);
-    let fd = open_cached(dfd as i32, b"trace\0");
-    let miss = open_cached(dfd as i32, b"nosuch\0");
+    let r = sys_stat(TRACE, &mut st);
+    let fd = open_cached(dfd as i32, c"trace");
+    let miss = open_cached(dfd as i32, c"nosuch");
     sys_close(dfd as u64);
     check(b"warm", r == 0, r)?;
     check(b"cached file", fd >= 0, fd)?;
@@ -131,20 +126,14 @@ fn cached() -> R {
 }
 
 /// A second tracefs mount at /tmp/tr2 with options `data`
-fn mount_tr2(data: &[u8]) -> i64 {
-    sys_mount(
-        b"nodev\0".as_ptr(),
-        b"/tmp/tr2\0".as_ptr(),
-        b"tracefs\0".as_ptr(),
-        0,
-        data.as_ptr() as u64,
-    )
+fn mount_tr2(data: &CStr) -> i64 {
+    sys_mount(Some(c"nodev"), c"/tmp/tr2", Some(c"tracefs"), 0, Some(data))
 }
 
 /// The root's (mode, uid, gid) as /sys/kernel/tracing shows it
 fn root_attrs() -> (u32, u32, u32) {
     let mut st = Stat::default();
-    sys_stat(MP.as_ptr(), &mut st);
+    sys_stat(MP, &mut st);
     (st.st_mode & 0o7777, st.st_uid, st.st_gid)
 }
 
@@ -155,23 +144,23 @@ fn opts() -> R {
         root_attrs().0 == 0o700,
         i64::from(root_attrs().0),
     )?;
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    sys_mkdir(b"/tmp/tr2\0".as_ptr(), 0o755);
-    let m = mount_tr2(b"mode=0750,uid=1,gid=2\0");
+    sys_mkdir(c"/tmp", 0o1777);
+    sys_mkdir(c"/tmp/tr2", 0o755);
+    let m = mount_tr2(c"mode=0750,uid=1,gid=2");
     let set = root_attrs();
     let mut buf = [0u8; 8192];
-    let n = read_file(b"/proc/mounts\0", &mut buf).max(0) as usize;
+    let n = read_file(c"/proc/mounts", &mut buf).max(0) as usize;
     let shown = buf[..n].windows(21).any(|w| w == b",uid=1,gid=2,mode=750");
     if m == 0 {
-        sys_umount2(b"/tmp/tr2\0".as_ptr(), 0);
+        sys_umount2(c"/tmp/tr2", 0);
     }
-    let bad = mount_tr2(b"bogus=1\0");
+    let bad = mount_tr2(c"bogus=1");
     if bad == 0 {
-        sys_umount2(b"/tmp/tr2\0".as_ptr(), 0);
+        sys_umount2(c"/tmp/tr2", 0);
     }
     // Back to the defaults, for the shared superblock's later users
-    if mount_tr2(b"mode=0700,uid=0,gid=0\0") == 0 {
-        sys_umount2(b"/tmp/tr2\0".as_ptr(), 0);
+    if mount_tr2(c"mode=0700,uid=0,gid=0") == 0 {
+        sys_umount2(c"/tmp/tr2", 0);
     }
     check(b"mount", m == 0, m)?;
     check(b"set", set == (0o750, 1, 2), i64::from(set.0))?;
@@ -183,7 +172,7 @@ fn opts() -> R {
 fn mounted(r: i64) -> R {
     check(b"mount", r == 0, r)?;
     let mut st = LinuxStatFs::default();
-    let s = sys_statfs(MP.as_ptr(), &mut st);
+    let s = sys_statfs(MP, &mut st);
     check(b"statfs", s == 0, s)?;
     check(b"f_type", st.f_type == TRACEFS_MAGIC, st.f_type)?;
     let mut buf = [0u8; 256];
@@ -217,11 +206,11 @@ pub fn entries() -> Option<(u64, u64)> {
 
 /// Empty the buffer as `echo > trace` does: an O_TRUNC open for writing
 pub fn truncate() -> i64 {
-    let fd = sys_open(TRACE.as_ptr(), O_WRONLY | O_TRUNC, 0);
+    let fd = sys_open(TRACE, O_WRONLY | O_TRUNC, 0);
     if fd < 0 {
         return fd;
     }
-    let w = sys_write(fd as u64, b"\n".as_ptr(), 1);
+    let w = sys_write(fd as u64, b"\n");
     sys_close(fd as u64);
     if w == 1 { 0 } else { w - 1000 }
 }
@@ -238,24 +227,24 @@ fn trunc() -> R {
 }
 
 const EINVAL: i64 = -22;
-const ALL: &[u8] = b"/sys/kernel/tracing/events/enable\0";
-const SYS: &[u8] = b"/sys/kernel/tracing/events/xhci-hcd/enable\0";
-const EV: &[u8] = b"/sys/kernel/tracing/events/xhci-hcd/xhci_urb_enqueue/enable\0";
-const COMPAT: &[u8] = b"/sys/kernel/tracing/events/compat/enable\0";
+const ALL: &CStr = c"/sys/kernel/tracing/events/enable";
+const SYS: &CStr = c"/sys/kernel/tracing/events/xhci-hcd/enable";
+const EV: &CStr = c"/sys/kernel/tracing/events/xhci-hcd/xhci_urb_enqueue/enable";
+const COMPAT: &CStr = c"/sys/kernel/tracing/events/compat/enable";
 
 /// Write `data` to `path` in one write(2): its result, or the open's
-fn write_str(path: &[u8], data: &[u8]) -> i64 {
-    let fd = sys_open(path.as_ptr(), O_WRONLY, 0);
+fn write_str(path: &CStr, data: &[u8]) -> i64 {
+    let fd = sys_open(path, O_WRONLY, 0);
     if fd < 0 {
         return fd;
     }
-    let r = sys_write(fd as u64, data.as_ptr(), data.len() as u64);
+    let r = sys_write(fd as u64, data);
     sys_close(fd as u64);
     r
 }
 
 /// `path` reads exactly `want`
-fn reads(path: &[u8], want: &[u8]) -> bool {
+fn reads(path: &CStr, want: &[u8]) -> bool {
     let mut b = [0u8; 8];
     let n = read_file(path, &mut b);
     n == want.len() as i64 && &b[..want.len()] == want
@@ -264,13 +253,13 @@ fn reads(path: &[u8], want: &[u8]) -> bool {
 /// Make the xHCI work: console output (the USB serial console's bulk
 /// OUT) and an O_DIRECT read of the USB disk (bulk IN)
 fn xhci_work() {
-    write_str(b"/dev/kmsg\0", b"tracefs: xhci work\n");
-    let fd = sys_open(b"/dev/sda\0".as_ptr(), O_RDONLY | O_DIRECT, 0);
+    write_str(c"/dev/kmsg", b"tracefs: xhci work\n");
+    let fd = sys_open(c"/dev/sda", O_RDONLY | O_DIRECT, 0);
     if fd < 0 {
         return;
     }
-    if let Ok(b) = crate::uring::dio::Buf::new(4096) {
-        sys_pread64(fd as i32, b.p, 4096, 0);
+    if let Ok(mut b) = crate::uring::dio::Buf::new(4096) {
+        sys_pread64(fd as i32, b.bytes_mut(0, 4096), 0);
     }
     sys_close(fd as u64);
 }
@@ -338,15 +327,11 @@ fn compat_events() -> R {
     check(b"enable compat", w == 1, w)?;
     check(b"compat reads 1", reads(COMPAT, b"1\n"), 1)?;
     truncate();
-    let _ = sys_prctl(0x7fff_0001, 0, 0, 0, 0);
-    let _ = sys_open(b"/proc/no_such_compat_probe\0".as_ptr(), O_RDONLY, 0);
-    let _ = sys_mount(
-        b"none\0".as_ptr(),
-        b"/tmp\0".as_ptr(),
-        b"no_such_compat_fs\0".as_ptr(),
-        0,
-        0,
-    );
+    // SAFETY: Linux has no such option
+    let unknown: Prctl<Int> = unsafe { Prctl::new(0x7fff_0001) };
+    let _ = sys_prctl(unknown, 0, 0, 0, 0);
+    let _ = sys_open(c"/proc/no_such_compat_probe", O_RDONLY, 0);
+    let _ = sys_mount(Some(c"none"), c"/tmp", Some(c"no_such_compat_fs"), 0, None);
     let mut buf = [0u8; 4096];
     let n = read_file(TRACE, &mut buf);
     check(b"read trace", n > 0, n)?;
@@ -366,7 +351,7 @@ fn compat_events() -> R {
 }
 
 /// Whether directory `dir` lists `name` with d_type `ty`
-fn lists(dir: &[u8], name: &'static [u8], ty: u8) -> R {
+fn lists(dir: &CStr, name: &'static [u8], ty: u8) -> R {
     let mut seen = false;
     let n = each_entry(dir, &mut |e, t| seen |= e == name && t == ty);
     check(b"getdents", n > 0, n)?;
@@ -378,28 +363,28 @@ fn readdir() -> R {
     const DT_REG: u8 = 8;
     lists(MP, b"trace", DT_REG)?;
     lists(MP, b"events", DT_DIR)?;
-    lists(b"/sys/kernel/tracing/events\0", b"enable", DT_REG)
+    lists(c"/sys/kernel/tracing/events", b"enable", DT_REG)
 }
 
 /// (uid, gid) of `p`
-fn ids(p: &[u8]) -> (u32, u32) {
+fn ids(p: &CStr) -> (u32, u32) {
     let mut st = Stat::default();
-    sys_stat(p.as_ptr(), &mut st);
+    sys_stat(p, &mut st);
     (st.st_uid, st.st_gid)
 }
 
 /// A second tracefs mount with `data`, unmounted again: its result
-fn remount_with(data: &[u8]) -> i64 {
+fn remount_with(data: &CStr) -> i64 {
     let m = mount_tr2(data);
     if m == 0 {
-        sys_umount2(b"/tmp/tr2\0".as_ptr(), 0);
+        sys_umount2(c"/tmp/tr2", 0);
     }
     m
 }
 
 fn owner() -> R {
-    const EV_DIR: &[u8] = b"/sys/kernel/tracing/events\0";
-    let m = remount_with(b"uid=1,gid=2\0");
+    const EV_DIR: &CStr = c"/sys/kernel/tracing/events";
+    let m = remount_with(c"uid=1,gid=2");
     check(b"mount uid gid", m == 0, m)?;
     check(
         b"trace follows",
@@ -411,14 +396,14 @@ fn owner() -> R {
         ids(EV_DIR) == (1, 2),
         i64::from(ids(EV_DIR).0),
     )?;
-    let c = sys_chown(TRACE.as_ptr(), 3, 4);
+    let c = sys_chown(TRACE, 3, 4);
     check(b"chown", c == 0, c)?;
     check(
         b"chown sticks",
         ids(TRACE) == (3, 4),
         i64::from(ids(TRACE).0),
     )?;
-    let m = remount_with(b"uid=5\0");
+    let m = remount_with(c"uid=5");
     check(b"mount uid", m == 0, m)?;
     check(
         b"uid reset, gid kept",
@@ -435,17 +420,17 @@ fn chown_as(uid: u32, gid: u32, to: u32) -> i64 {
         if sys_setresgid(gid, gid, gid) != 0 || sys_setresuid(uid, uid, uid) != 0 {
             sys_exit(200);
         }
-        let r = sys_chown(TRACE.as_ptr(), to, u32::MAX);
+        let r = sys_chown(TRACE, to, u32::MAX);
         sys_exit((-r) as u64 & 0xff);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     -i64::from((st >> 8) & 0xff)
 }
 
 fn chown_owner() -> R {
     const EPERM: i64 = -1;
-    let m = remount_with(b"uid=1000,gid=1001,mode=0750\0");
+    let m = remount_with(c"uid=1000,gid=1001,mode=0750");
     check(b"mount", m == 0, m)?;
     // check-linux's 6.8 brings the ids up to date only lazily
     // (set_tracefs_inode_owner at getattr and permission): a stat first,

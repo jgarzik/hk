@@ -19,7 +19,9 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 use crate::io::fasync::{FasyncList, POLL_ERR, POLL_IN, POLL_OUT, kill_fasync};
 use crate::io::poll::{
@@ -70,6 +72,8 @@ pub mod sf {
     pub const SNDBUF_LOCK: u32 = 1 << 17;
     /// SO_LOCK_FILTER (Linux SOCK_FILTER_LOCKED)
     pub const FILTER_LOCKED: u32 = 1 << 18;
+    /// SO_PASSRIGHTS cleared (Linux sk_scm_rights, which starts set)
+    pub const NO_RIGHTS: u32 = 1 << 19;
 }
 
 /// sock_extended_err origins (SO_EE_ORIGIN_*)
@@ -128,10 +132,19 @@ pub enum WakeHow {
 /// Timeout "never" (MAX_SCHEDULE_TIMEOUT in ns)
 pub const TIMEO_FOREVER: u64 = u64::MAX;
 
-/// Common socket state
-/// SO_LINGER switch bit of `Sock.linger` (the time is the low 32 bits)
-const LINGER_ON: u64 = 1 << 32;
+/// SO_LINGER switch bit of `Sock.linger` (the rest is the time)
+const LINGER_ON: u64 = 1 << 63;
+/// The time of a wait without limit (Linux MAX_SCHEDULE_TIMEOUT / HZ)
+const LINGER_MAX: u64 = i64::MAX as u64 / 1000;
 
+/// This CPU's number as SO_INCOMING_CPU gives it; the caller may move
+/// at once (Linux raw_smp_processor_id)
+fn this_cpu() -> i32 {
+    // A CPU number is far below i32::MAX
+    crate::cpu::this_id() as i32
+}
+
+/// Common socket state
 pub struct Sock {
     pub family: u16,
     pub stype: i32,
@@ -147,6 +160,11 @@ pub struct Sock {
     shutdown: AtomicU8,
     rcvbuf: AtomicU32,
     sndbuf: AtomicU32,
+    /// Truesize of its skbs in flight, and one for the socket until
+    /// `free` (Linux sk_wmem_alloc, `net/wmem.rs`)
+    pub(super) wmem_alloc: AtomicUsize,
+    /// `free` ran
+    pub(super) freed: AtomicBool,
     rcvlowat: AtomicI32,
     /// SO_RCVTIMEO / SO_SNDTIMEO in ns (`TIMEO_FOREVER` = none)
     rcvtimeo: AtomicU64,
@@ -159,10 +177,17 @@ pub struct Sock {
     bound_dev_if: AtomicU32,
     pub priority: AtomicU32,
     pub mark: AtomicU32,
+    /// SO_INCOMING_CPU: the CPU that last received for it, or the one
+    /// setsockopt named; -1 none (Linux sk_incoming_cpu, WRITE_ONCE /
+    /// READ_ONCE): a hint lookups prefer a socket by
+    incoming_cpu: AtomicI32,
     /// Datagrams dropped on a full receive queue
     pub drops: AtomicU32,
     /// sockfs inode number (0 until the file exists)
     pub ino: AtomicU64,
+    /// The sockfs inode's permission bits, kept by its setattr (Linux
+    /// SOCK_INODE(sk_socket)->i_mode): a bound AF_UNIX file gets them
+    pub mode: AtomicU16,
     /// Error queue (IP_RECVERR, MSG_ERRQUEUE; Linux sk_error_queue)
     /// and its memory charge
     errq: SkbQueue<Box<SkBuff>>,
@@ -204,7 +229,12 @@ impl Sock {
     /// New socket state in `net`, created by the current task; counted
     /// in its namespace while it lives (Linux sk_alloc's sock_inuse_add)
     pub fn new(net: NetRef, family: u16, stype: i32, protocol: i32) -> Self {
-        let s = Self::uncounted(net, family, stype, protocol);
+        Self::with_cred(net, family, stype, protocol, crate::task::current_cred())
+    }
+
+    /// `new`, created by a task with `cred`
+    pub fn with_cred(net: NetRef, family: u16, stype: i32, protocol: i32, cred: Cred) -> Self {
+        let s = Self::uncounted(net, family, stype, protocol, cred);
         s.inuse_start();
         s
     }
@@ -230,27 +260,36 @@ impl Sock {
     /// at sk_free before the memory's RCU-deferred release with
     /// SOCK_RCU_FREE): out of the count, once, never counted again. hk's
     /// table references are released a grace period after unhashing,
-    /// so the protocols call this where Linux drops the last
-    /// sk_refcnt (datagram release, TCP destroy of an orphan)
-    pub fn inuse_end(&self) {
+    /// so the protocols call `free` where Linux drops the last
+    /// sk_refcnt (datagram release, TCP destroy of an orphan), and this
+    /// runs then or as the last skb in flight goes
+    pub(super) fn inuse_end(&self) {
         if self.inuse.swap(INUSE_ENDED, Ordering::Relaxed) == INUSE_COUNTED {
             self.net.mib.inuse_add(crate::net::mib::INUSE_ALL, false);
         }
     }
 
-    /// `new`, not yet counted
-    fn uncounted(net: NetRef, family: u16, stype: i32, protocol: i32) -> Self {
+    /// Whether it is counted in its namespace
+    #[cfg(test)]
+    pub fn in_use(&self) -> bool {
+        self.inuse.load(Ordering::Relaxed) == INUSE_COUNTED
+    }
+
+    /// `with_cred`, not yet counted
+    fn uncounted(net: NetRef, family: u16, stype: i32, protocol: i32, cred: Cred) -> Self {
         Self {
             family,
             stype,
             protocol,
             net,
-            cred: crate::task::current_cred(),
+            cred,
             wq: WaitQueue::new(),
             err: AtomicI32::new(0),
             shutdown: AtomicU8::new(0),
             rcvbuf: AtomicU32::new(BUF_DEFAULT),
             sndbuf: AtomicU32::new(BUF_DEFAULT),
+            wmem_alloc: AtomicUsize::new(1),
+            freed: AtomicBool::new(false),
             rcvlowat: AtomicI32::new(1),
             rcvtimeo: AtomicU64::new(TIMEO_FOREVER),
             sndtimeo: AtomicU64::new(TIMEO_FOREVER),
@@ -259,8 +298,10 @@ impl Sock {
             bound_dev_if: AtomicU32::new(0),
             priority: AtomicU32::new(0),
             mark: AtomicU32::new(0),
+            incoming_cpu: AtomicI32::new(-1),
             drops: AtomicU32::new(0),
             ino: AtomicU64::new(0),
+            mode: AtomicU16::new(super::socket::SOCK_MODE),
             errq: SkbQueue::new(),
             errmem: AtomicUsize::new(0),
             fasync: FasyncList::new(),
@@ -292,8 +333,8 @@ impl Sock {
     /// whatever task runs the receive path); not counted until
     /// `inuse_start`
     pub fn clone_from(p: &Sock) -> Self {
-        let mut s = Self::uncounted(p.net.clone(), p.family, p.stype, p.protocol);
-        s.cred = p.cred.clone();
+        let cred = p.cred.clone();
+        let mut s = Self::uncounted(p.net.clone(), p.family, p.stype, p.protocol, cred);
         s.rcvbuf.store(p.rcvbuf(), Ordering::Relaxed);
         s.sndbuf.store(p.sndbuf(), Ordering::Relaxed);
         s.rcvtimeo
@@ -307,6 +348,7 @@ impl Sock {
         s.bound_dev_if.store(p.bound_dev_if(), Ordering::Relaxed);
         s.peek_off
             .store(p.peek_off.load(Ordering::Relaxed), Ordering::Relaxed);
+        s.incoming_cpu_update();
         // Linux sk_clone_lock: accepted child inherits listener's socket filter.
         *s.filter.get_mut() = p.filter.read().clone();
         s
@@ -326,8 +368,8 @@ impl Sock {
         let Some(f) = filter else {
             return true;
         };
-        let data = skb.data();
-        let (frame, net_off) = match (skb.frame_from_mac(), skb.network_packet()) {
+        let data = skb.view();
+        let (frame, net_off) = match (skb.mac_view(), skb.network_view()) {
             (Some(mac), Some(nh)) => (mac, mac.len().saturating_sub(nh.len())),
             (Some(mac), None) => (mac, 0),
             (None, Some(nh)) => (nh, 0),
@@ -369,6 +411,32 @@ impl Sock {
         } else {
             self.flags.fetch_and(!f, Ordering::AcqRel);
         }
+    }
+
+    // --- receiving CPU (SO_INCOMING_CPU) ----------------------------------
+
+    pub fn incoming_cpu(&self) -> i32 {
+        self.incoming_cpu.load(Ordering::Relaxed)
+    }
+
+    pub fn set_incoming_cpu(&self, cpu: i32) {
+        self.incoming_cpu.store(cpu, Ordering::Relaxed);
+    }
+
+    /// Its packets come in on this CPU (Linux
+    /// sk_incoming_cpu_update): written only when it changed, so a
+    /// steady flow keeps the cache line shared
+    pub fn incoming_cpu_update(&self) {
+        let cpu = this_cpu();
+        if self.incoming_cpu() != cpu {
+            self.set_incoming_cpu(cpu);
+        }
+    }
+
+    /// It prefers packets of this CPU (Linux compute_score's
+    /// sk_incoming_cpu == raw_smp_processor_id())
+    pub fn on_incoming_cpu(&self) -> bool {
+        self.incoming_cpu() == this_cpu()
     }
 
     // --- peek offset (SO_PEEK_OFF) ---------------------------------------
@@ -575,22 +643,27 @@ impl Sock {
     }
 
     /// SO_LINGER: the time in seconds when switched on (one atomic
-    /// snapshot of both)
-    pub fn linger(&self) -> Option<u32> {
+    /// snapshot of both), `LINGER_MAX` for a wait without limit
+    pub fn linger(&self) -> Option<u64> {
         let v = self.linger.load(Ordering::Acquire);
-        (v & LINGER_ON != 0).then_some(v as u32)
+        (v & LINGER_ON != 0).then_some(v & !LINGER_ON)
     }
 
-    /// SO_LINGER (l_onoff, l_linger) as (on, time)
-    pub fn linger_opt(&self) -> (bool, u32) {
+    /// SO_LINGER (l_onoff, l_linger) as getsockopt gives them
+    pub fn linger_opt(&self) -> (bool, i32) {
         let v = self.linger.load(Ordering::Acquire);
-        (v & LINGER_ON != 0, v as u32)
+        (v & LINGER_ON != 0, v as i32)
     }
 
-    pub fn set_linger(&self, on: bool, secs: u32) {
-        let on_bit = if on { LINGER_ON } else { 0 };
-        self.linger
-            .store(on_bit | u64::from(secs), Ordering::Release);
+    /// Set SO_LINGER (Linux sk_setsockopt): switched off, the time
+    /// stays; a negative one has no limit
+    pub fn set_linger(&self, on: bool, secs: i32) {
+        if on {
+            let secs = u64::try_from(secs).unwrap_or(LINGER_MAX);
+            self.linger.store(LINGER_ON | secs, Ordering::Release);
+        } else {
+            self.linger.fetch_and(!LINGER_ON, Ordering::AcqRel);
+        }
         self.set_flag(sf::LINGER, on);
     }
 

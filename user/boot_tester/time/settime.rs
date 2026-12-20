@@ -29,12 +29,12 @@ pub fn run_tests() {
         sys_exit(child());
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     print(b"SETTIME_PERM");
     if st == 0 {
         println(b":OK");
     } else {
-        fail_num(b":FAIL status ", st as i64);
+        fail_num(b":FAIL status ", i64::from(st));
     }
 }
 
@@ -58,7 +58,7 @@ fn child() -> u64 {
         tv_sec: now.tv_sec,
         tv_usec: 0,
     };
-    if sys_settimeofday(&tv, core::ptr::null()) != EPERM {
+    if sys_settimeofday(Some(&tv), None) != EPERM {
         return 4;
     }
     let mut tx = Timex::default();

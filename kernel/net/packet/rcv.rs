@@ -14,10 +14,11 @@ use crate::util::rculist::RcuList;
 
 use super::{ETH_P_802_2, ETH_P_802_3, ETH_P_ALL, PacketSock, SLL_LEN, Sll, pf};
 use crate::io::poll::{POLLERR, POLLIN, POLLOUT, POLLRDNORM, POLLWRBAND, POLLWRNORM};
+use crate::net::csum::Summed;
 use crate::net::dev::Tap;
 use crate::net::ethernet::{ETH_HLEN, PktType};
-use crate::net::filter::Ctx;
 use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg};
+use crate::net::skb::data::View;
 use crate::net::sock::Sock;
 use crate::net::socket::SOCK_RAW;
 use crate::util::error::KernelError;
@@ -26,27 +27,30 @@ use crate::util::error::KernelError;
 pub const SOL_PACKET: i32 = 263;
 /// PACKET_AUXDATA (option and control message type)
 pub const PACKET_AUXDATA: i32 = 8;
-use super::ring::{TP_STATUS_CSUMNOTREADY, TP_STATUS_USER};
+use super::ring::{TP_STATUS_CSUM_VALID, TP_STATUS_CSUMNOTREADY, TP_STATUS_USER};
 
 /// A frame's flow hash (Linux skb_get_hash; with `symmetric` the two
 /// directions of a flow hash alike, __skb_get_hash_symmetric): IPv4
 /// addresses, protocol and, unless a fragment, TCP/UDP/SCTP ports;
 /// other frames by EtherType. Keyed by a boot-time random seed, as
 /// Linux's hashrnd (Linux uses siphash over flow_keys)
-pub(super) fn flow_hash(frame: &[u8], symmetric: bool) -> u32 {
+pub(super) fn flow_hash(frame: View<'_>, symmetric: bool) -> u32 {
     static SEED: spin::Once<u32> = spin::Once::new();
     let seed = *SEED.call_once(crate::random::get_random_u32);
     let ty = eth_proto(frame);
-    let ip = frame.get(ETH_HLEN..).unwrap_or(&[]);
-    if ty != 0x0800 || ip.len() < 20 || ip[0] >> 4 != 4 {
+    let Some(ip) = frame
+        .bytes::<20>(ETH_HLEN)
+        .filter(|ip| ty == 0x0800 && ip[0] >> 4 == 4)
+    else {
         return crate::util::jhash::jhash_1word(u32::from(ty), seed);
-    }
+    };
     let mut src = u32::from_be_bytes([ip[12], ip[13], ip[14], ip[15]]);
     let mut dst = u32::from_be_bytes([ip[16], ip[17], ip[18], ip[19]]);
     let proto = ip[9];
     let frag = u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff != 0;
     let ihl = usize::from(ip[0] & 0xf) * 4;
-    let (mut sp, mut dp) = match (proto, (ihl >= 20).then(|| ip.get(ihl..ihl + 4)).flatten()) {
+    let ports = (ihl >= 20).then(|| frame.bytes::<4>(ETH_HLEN + ihl));
+    let (mut sp, mut dp) = match (proto, ports.flatten()) {
         (6 | 17 | 132, Some(p)) if !frag => (
             u16::from_be_bytes([p[0], p[1]]),
             u16::from_be_bytes([p[2], p[3]]),
@@ -75,6 +79,8 @@ pub struct PktCb {
     net_off: u16,
     /// tp_status checksum bits (`csum_status`)
     csum: u32,
+    /// Its virtio_net_hdr, for PACKET_VNET_HDR
+    vnet: super::vnet::VnetHdr,
     /// SOCK_PACKET: the device's name (sockaddr_pkt.spkt_device)
     dev_name: [u8; 14],
 }
@@ -112,14 +118,13 @@ impl PktCb {
 
 /// tp_status checksum bits of a tapped frame (Linux tpacket_rcv and
 /// packet_recvmsg from skb->ip_summed): CHECKSUM_PARTIAL is
-/// TP_STATUS_CSUMNOTREADY, in both directions. TP_STATUS_CSUM_VALID
-/// (CHECKSUM_UNNECESSARY, a device's receive checksum offload) never:
-/// hk's drivers verify no checksums, and lo keeps what was sent.
+/// TP_STATUS_CSUMNOTREADY, in both directions; a received frame whose
+/// checksum the device verified is TP_STATUS_CSUM_VALID
 pub(super) fn csum_status(t: &Tap<'_>) -> u32 {
-    if t.csum_partial {
-        TP_STATUS_CSUMNOTREADY
-    } else {
-        0
+    match t.ip_summed {
+        Summed::Partial(_) => TP_STATUS_CSUMNOTREADY,
+        Summed::Unnecessary if t.pkt_type != PktType::Outgoing => TP_STATUS_CSUM_VALID,
+        _ => 0,
     }
 }
 
@@ -210,9 +215,13 @@ impl PktQueue {
         }
     }
 
-    /// Linux datagram_poll (no shutdown on packet sockets)
-    pub fn poll(&self, sk: &Sock) -> u16 {
-        let mut mask = POLLOUT | POLLWRNORM | POLLWRBAND;
+    /// Linux datagram_poll (no shutdown on packet sockets), `writable`
+    /// with room in the send buffer
+    pub fn poll(&self, sk: &Sock, writable: bool) -> u16 {
+        let mut mask = 0;
+        if writable {
+            mask |= POLLOUT | POLLWRNORM | POLLWRBAND;
+        }
         if sk.err_pending() {
             mask |= POLLERR;
         }
@@ -243,7 +252,7 @@ pub fn deliver(
         if m.data.len() < vnet {
             return Err(KernelError::InvalidArgument);
         }
-        let h = super::vnet::from_frame(cb.csum, data).bytes();
+        let h = cb.vnet.bytes();
         m.data.put(0, &h[..vnet])?;
     }
     let n = m.data.put(vnet, data)?;
@@ -305,6 +314,14 @@ pub struct PacketTable {
 }
 
 impl PacketTable {
+    /// The sockets under RCU
+    pub(super) fn iter<'a>(
+        &'a self,
+        g: &'a crate::sync::rcu::RcuReadGuard,
+    ) -> impl Iterator<Item = crate::util::rculist::RcuRef<'a, PacketSock>> {
+        self.sklist.iter_ref(g)
+    }
+
     /// Linux packet_create's sk_add_node_tail_rcu
     pub(super) fn insert(&self, s: &Arc<PacketSock>) {
         self.sklist.push_back(s.clone());
@@ -334,11 +351,11 @@ impl PacketTable {
 }
 
 /// EtherType of a frame as Linux eth_type_trans reports it
-fn eth_proto(frame: &[u8]) -> u16 {
-    let ty = u16::from_be_bytes([frame[12], frame[13]]);
+fn eth_proto(frame: View<'_>) -> u16 {
+    let ty = frame.be16(12).unwrap_or(0);
     if ty >= 0x600 {
         ty
-    } else if frame.get(14..16) == Some(&[0xff, 0xff]) {
+    } else if frame.be16(14) == Some(0xffff) {
         ETH_P_802_3
     } else {
         ETH_P_802_2
@@ -371,28 +388,13 @@ impl PacketSock {
             return self.rcv_spkt(t, proto);
         }
         let raw = self.sk.stype == SOCK_RAW;
-        let data = if raw { t.frame } else { &t.frame[ETH_HLEN..] };
+        let data = if raw { t.frame } else { t.frame.skip(ETH_HLEN) };
         let mut snap = data.len();
         // The filter is cloned out and run with no lock held (an `if let`
         // scrutinee's guard would live across the run)
         let filter = self.sk.filter.read().clone();
         if let Some(f) = filter {
-            let ifindex = t.dev.ifindex();
-            let res = f.run(&Ctx {
-                data,
-                frame: t.frame,
-                net_off: ETH_HLEN,
-                protocol: proto,
-                pkt_type: t.pkt_type.num(),
-                ifindex,
-                ingress_ifindex: if t.pkt_type == PktType::Outgoing {
-                    0
-                } else {
-                    ifindex
-                },
-                hatype: t.dev.link().dev_type,
-                ..Default::default()
-            });
+            let res = f.run(&t.filter_ctx(data, proto));
             if res == 0 {
                 return;
             }
@@ -412,26 +414,32 @@ impl PacketSock {
             sll,
             net_off: if raw { ETH_HLEN as u16 } else { 0 },
             csum: csum_status(t),
+            vnet: super::vnet::from_tap(t),
             dev_name: [0; 14],
         };
         // No memory for the copy: dropped and counted (Linux packet_rcv's
         // failed skb_clone(GFP_ATOMIC) goes to drop_n_acct)
-        let Some(skb) = frame_skb(&data[..snap], cb, self.sk.drops.load(Ordering::Relaxed)) else {
+        let Some(skb) = frame_skb(data.first(snap), cb, self.sk.drops.load(Ordering::Relaxed))
+        else {
             self.sk.drops.fetch_add(1, Ordering::Relaxed);
             self.drops.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        // Counted before anyone can receive it (Linux: both under the
+        // queue's lock)
+        self.packets.fetch_add(1, Ordering::Release);
         self.rxq.enqueue(&self.sk, skb);
-        self.packets.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 /// A queued copy of a tapped frame's `data`, allocated GFP_ATOMIC (a
 /// receive or transmit path, possibly under a socket's lock) and
 /// wrapped in its `Arc` before any queue lock
-pub(super) fn frame_skb(data: &[u8], cb: PktCb, drops: u32) -> Option<Arc<SkBuff>> {
+pub(super) fn frame_skb(data: View<'_>, cb: PktCb, drops: u32) -> Option<Arc<SkBuff>> {
     let mut skb = SkBuff::alloc(0, data.len(), Gfp::ATOMIC)?;
-    skb.put_slice(data)?;
+    if !data.copy_bits(0, skb.put(data.len())?) {
+        return None;
+    }
     skb.cb = SkbCb::Pkt(cb);
     skb.tstamp = crate::net::dgram::now();
     skb.dropcount = drops;
@@ -483,32 +491,4 @@ pub fn proc_net_packet(net: &crate::net::NetNamespace) -> Vec<u8> {
             );
         }
     })
-}
-
-/// Walk AF_PACKET sockets of `net` under RCU for `NETLINK_SOCK_DIAG`
-pub(crate) fn walk_diag(
-    net: &crate::net::NetNamespace,
-    mut f: impl FnMut(crate::net::netlink::sock_diag::PacketDiagEntry) -> bool,
-) {
-    use crate::net::netlink::sock_diag::PacketDiagEntry;
-    let g = crate::sync::rcu::read_lock();
-    for s in net.packet.sklist.iter_ref(&g) {
-        let (num, ifindex) = s.bound();
-        let rmem = s.rxq.rmem() as u32;
-        let entry = PacketDiagEntry {
-            stype: s.sk.stype as u8,
-            num,
-            ifindex: ifindex.max(0) as u32,
-            ino: s.sk.ino.load(Ordering::Acquire) as u32,
-            uid: s.sk.cred.fsuid,
-            rmem,
-            rcvbuf: s.sk.rcvbuf(),
-            wmem: 0,
-            sndbuf: s.sk.sndbuf(),
-            drops: s.sk.drops.load(Ordering::Relaxed),
-        };
-        if !f(entry) {
-            return;
-        }
-    }
 }

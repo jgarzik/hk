@@ -3,6 +3,7 @@
 //! statmount, and listmount.
 
 use crate::helpers::{print, print_num};
+use core::ffi::CStr;
 use hk_syscall::*;
 
 const AT_FDCWD: i32 = -100;
@@ -42,24 +43,6 @@ const EROFS: i64 = -30;
 const EOVERFLOW: i64 = -75;
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct MountAttr {
-    attr_set: u64,
-    attr_clr: u64,
-    propagation: u64,
-    userns_fd: u64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct MntIdReq {
-    size: u32,
-    spare: u32,
-    mnt_id: u64,
-    param: u64,
-}
-
-#[repr(C)]
 #[derive(Clone, Copy)]
 struct StatMountBuf {
     size: u32,
@@ -84,6 +67,29 @@ struct StatMountBuf {
     __spare2: [u64; 50],
     str_buf: [u8; 512],
 }
+hk_syscall::pod!(StatMountBuf {
+    size,
+    __spare1,
+    mask,
+    sb_dev_major,
+    sb_dev_minor,
+    sb_magic,
+    sb_flags,
+    fs_type,
+    mnt_id,
+    mnt_parent_id,
+    mnt_id_old,
+    mnt_parent_id_old,
+    mnt_attr,
+    mnt_propagation,
+    mnt_peer_group,
+    mnt_master,
+    propagate_from,
+    mnt_root,
+    mnt_point,
+    __spare2,
+    str_buf
+});
 
 impl Default for StatMountBuf {
     fn default() -> Self {
@@ -134,16 +140,16 @@ fn fail(name: &[u8], msg: &[u8], got: i64) {
     print(b"\n");
 }
 
-fn create_tmpfs_mnt(src: &[u8], attr_flags: u32) -> Result<i32, i64> {
-    let fc = sys_fsopen(b"tmpfs\0".as_ptr(), FSOPEN_CLOEXEC);
+fn create_tmpfs_mnt(src: &CStr, attr_flags: u32) -> Result<i32, i64> {
+    let fc = sys_fsopen(c"tmpfs", FSOPEN_CLOEXEC);
     if fc < 0 {
         return Err(fc);
     }
     let r = sys_fsconfig(
         fc as i32,
         FSCONFIG_SET_STRING,
-        b"source\0".as_ptr(),
-        src.as_ptr(),
+        Some(c"source"),
+        Some(src),
         0,
     );
     if r < 0 {
@@ -153,21 +159,15 @@ fn create_tmpfs_mnt(src: &[u8], attr_flags: u32) -> Result<i32, i64> {
     let r = sys_fsconfig(
         fc as i32,
         FSCONFIG_SET_STRING,
-        b"size\0".as_ptr(),
-        b"4194304\0".as_ptr(),
+        Some(c"size"),
+        Some(c"4194304"),
         0,
     );
     if r < 0 {
         sys_close(fc as u64);
         return Err(r);
     }
-    let r = sys_fsconfig(
-        fc as i32,
-        FSCONFIG_CMD_CREATE,
-        core::ptr::null(),
-        core::ptr::null(),
-        0,
-    );
+    let r = sys_fsconfig(fc as i32, FSCONFIG_CMD_CREATE, None, None, 0);
     if r < 0 {
         sys_close(fc as u64);
         return Err(r);
@@ -180,32 +180,32 @@ fn create_tmpfs_mnt(src: &[u8], attr_flags: u32) -> Result<i32, i64> {
     Ok(mfd as i32)
 }
 
-fn write_file(path: &[u8], data: &[u8]) -> i64 {
-    let fd = sys_open(path.as_ptr(), (O_CREAT | O_WRONLY | O_TRUNC) as u32, 0o644);
+fn write_file(path: &CStr, data: &[u8]) -> i64 {
+    let fd = sys_open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o644);
     if fd < 0 {
         return fd;
     }
-    let w = sys_write(fd as u64, data.as_ptr(), data.len() as u64);
+    let w = sys_write(fd as u64, data);
     sys_close(fd as u64);
     w
 }
 
-fn read_file(path: &[u8], out: &mut [u8]) -> i64 {
-    let fd = sys_open(path.as_ptr(), O_RDONLY as u32, 0);
+fn read_file(path: &CStr, out: &mut [u8]) -> i64 {
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         return fd;
     }
-    let n = sys_read(fd as u64, out.as_mut_ptr(), out.len() as u64);
+    let n = sys_read(fd as u64, &mut *out);
     sys_close(fd as u64);
     n
 }
 
 pub fn run_tests() {
-    let _ = sys_mkdir(b"/tmp/mapi_a\0".as_ptr(), 0o755);
-    let _ = sys_mkdir(b"/tmp/mapi_b\0".as_ptr(), 0o755);
+    let _ = sys_mkdir(c"/tmp/mapi_a", 0o755);
+    let _ = sys_mkdir(c"/tmp/mapi_b", 0o755);
 
     // 1. fsopen + fsconfig (incl. systemd bogus-option probe) + fsmount + mount_setattr(detached) + move_mount
-    let fc = sys_fsopen(b"tmpfs\0".as_ptr(), FSOPEN_CLOEXEC);
+    let fc = sys_fsopen(c"tmpfs", FSOPEN_CLOEXEC);
     if fc < 0 {
         fail(b"MOUNT_API_FSOPEN", b"fsopen", fc);
         return;
@@ -213,8 +213,8 @@ pub fn run_tests() {
     let probe = sys_fsconfig(
         fc as i32,
         FSCONFIG_SET_FD,
-        b"adefinitelynotexistingmountoption\0".as_ptr(),
-        core::ptr::null(),
+        Some(c"adefinitelynotexistingmountoption"),
+        None,
         fc as i32,
     );
     if probe != EINVAL {
@@ -224,7 +224,7 @@ pub fn run_tests() {
     }
     sys_close(fc as u64);
 
-    let mfd = match create_tmpfs_mnt(b"hk-mapi\0", (MOUNT_ATTR_NODEV | MOUNT_ATTR_NOSUID) as u32) {
+    let mfd = match create_tmpfs_mnt(c"hk-mapi", (MOUNT_ATTR_NODEV | MOUNT_ATTR_NOSUID) as u32) {
         Ok(fd) => fd,
         Err(e) => {
             fail(b"MOUNT_API_FSOPEN", b"create_tmpfs", e);
@@ -237,38 +237,26 @@ pub fn run_tests() {
         attr_set: MOUNT_ATTR_NOEXEC,
         ..MountAttr::default()
     };
-    let r = sys_mount_setattr(
-        mfd,
-        b"\0".as_ptr(),
-        AT_EMPTY_PATH,
-        (&attr as *const MountAttr).cast::<u8>(),
-        core::mem::size_of::<MountAttr>(),
-    );
+    let r = sys_mount_setattr(mfd, Some(c""), AT_EMPTY_PATH, Some(&attr));
     if r != 0 {
         sys_close(mfd as u64);
         fail(b"MOUNT_API_FSOPEN", b"setattr_detached", r);
         return;
     }
 
-    let r = sys_move_mount(
-        mfd,
-        b"\0".as_ptr(),
-        AT_FDCWD,
-        b"/tmp/mapi_a\0".as_ptr(),
-        MOVE_MOUNT_F_EMPTY_PATH,
-    );
+    let r = sys_move_mount(mfd, c"", AT_FDCWD, c"/tmp/mapi_a", MOVE_MOUNT_F_EMPTY_PATH);
     sys_close(mfd as u64);
     if r != 0 {
         fail(b"MOUNT_API_FSOPEN", b"move_mount", r);
         return;
     }
 
-    if write_file(b"/tmp/mapi_a/hello\0", b"mount-api-ok") != 12 {
+    if write_file(c"/tmp/mapi_a/hello", b"mount-api-ok") != 12 {
         fail(b"MOUNT_API_FSOPEN", b"write_file", -1);
         return;
     }
     let mut rbuf = [0u8; 32];
-    let n = read_file(b"/tmp/mapi_a/hello\0", &mut rbuf);
+    let n = read_file(c"/tmp/mapi_a/hello", &mut rbuf);
     if n != 12 || &rbuf[..12] != b"mount-api-ok" {
         fail(b"MOUNT_API_FSOPEN", b"read_file", n);
         return;
@@ -276,25 +264,13 @@ pub fn run_tests() {
     print(b"MOUNT_API_FSOPEN:OK\n");
 
     // 2. fspick + FSCONFIG_CMD_RECONFIGURE (ro -> EROFS -> rw)
-    let pfd = sys_fspick(AT_FDCWD, b"/tmp/mapi_a\0".as_ptr(), FSPICK_CLOEXEC);
+    let pfd = sys_fspick(AT_FDCWD, c"/tmp/mapi_a", FSPICK_CLOEXEC);
     if pfd < 0 {
         fail(b"MOUNT_API_FSPICK", b"fspick", pfd);
         return;
     }
-    let r = sys_fsconfig(
-        pfd as i32,
-        FSCONFIG_SET_FLAG,
-        b"ro\0".as_ptr(),
-        core::ptr::null(),
-        0,
-    );
-    let r2 = sys_fsconfig(
-        pfd as i32,
-        FSCONFIG_CMD_RECONFIGURE,
-        core::ptr::null(),
-        core::ptr::null(),
-        0,
-    );
+    let r = sys_fsconfig(pfd as i32, FSCONFIG_SET_FLAG, Some(c"ro"), None, 0);
+    let r2 = sys_fsconfig(pfd as i32, FSCONFIG_CMD_RECONFIGURE, None, None, 0);
     if r != 0 || r2 != 0 {
         sys_close(pfd as u64);
         fail(
@@ -304,26 +280,14 @@ pub fn run_tests() {
         );
         return;
     }
-    let wr = write_file(b"/tmp/mapi_a/blocked\0", b"x");
+    let wr = write_file(c"/tmp/mapi_a/blocked", b"x");
     if wr != EROFS {
         sys_close(pfd as u64);
         fail(b"MOUNT_API_FSPICK", b"expected_erofs", wr);
         return;
     }
-    let r = sys_fsconfig(
-        pfd as i32,
-        FSCONFIG_SET_FLAG,
-        b"rw\0".as_ptr(),
-        core::ptr::null(),
-        0,
-    );
-    let r2 = sys_fsconfig(
-        pfd as i32,
-        FSCONFIG_CMD_RECONFIGURE,
-        core::ptr::null(),
-        core::ptr::null(),
-        0,
-    );
+    let r = sys_fsconfig(pfd as i32, FSCONFIG_SET_FLAG, Some(c"rw"), None, 0);
+    let r2 = sys_fsconfig(pfd as i32, FSCONFIG_CMD_RECONFIGURE, None, None, 0);
     sys_close(pfd as u64);
     if r != 0 || r2 != 0 {
         fail(
@@ -333,7 +297,7 @@ pub fn run_tests() {
         );
         return;
     }
-    if write_file(b"/tmp/mapi_a/rw_ok\0", b"ok") != 2 {
+    if write_file(c"/tmp/mapi_a/rw_ok", b"ok") != 2 {
         fail(b"MOUNT_API_FSPICK", b"rw_after_reconf", -1);
         return;
     }
@@ -343,7 +307,7 @@ pub fn run_tests() {
     // First test an abandoned clone fd closes cleanly without attaching.
     let drop_fd = sys_open_tree(
         AT_FDCWD,
-        b"/tmp/mapi_a\0".as_ptr(),
+        c"/tmp/mapi_a",
         OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC,
     );
     if drop_fd < 0 {
@@ -354,7 +318,7 @@ pub fn run_tests() {
 
     let cfd = sys_open_tree(
         AT_FDCWD,
-        b"/tmp/mapi_a\0".as_ptr(),
+        c"/tmp/mapi_a",
         OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC,
     );
     if cfd < 0 {
@@ -365,13 +329,7 @@ pub fn run_tests() {
         attr_set: MOUNT_ATTR_RDONLY,
         ..MountAttr::default()
     };
-    let r = sys_mount_setattr(
-        cfd as i32,
-        b"\0".as_ptr(),
-        AT_EMPTY_PATH,
-        (&ro_attr as *const MountAttr).cast::<u8>(),
-        core::mem::size_of::<MountAttr>(),
-    );
+    let r = sys_mount_setattr(cfd as i32, Some(c""), AT_EMPTY_PATH, Some(&ro_attr));
     if r != 0 {
         sys_close(cfd as u64);
         fail(b"MOUNT_API_OPEN_TREE", b"setattr_ro", r);
@@ -379,9 +337,9 @@ pub fn run_tests() {
     }
     let r = sys_move_mount(
         cfd as i32,
-        b"\0".as_ptr(),
+        c"",
         AT_FDCWD,
-        b"/tmp/mapi_b\0".as_ptr(),
+        c"/tmp/mapi_b",
         MOVE_MOUNT_F_EMPTY_PATH,
     );
     sys_close(cfd as u64);
@@ -389,12 +347,12 @@ pub fn run_tests() {
         fail(b"MOUNT_API_OPEN_TREE", b"move_clone", r);
         return;
     }
-    let n = read_file(b"/tmp/mapi_b/hello\0", &mut rbuf);
+    let n = read_file(c"/tmp/mapi_b/hello", &mut rbuf);
     if n != 12 || &rbuf[..12] != b"mount-api-ok" {
         fail(b"MOUNT_API_OPEN_TREE", b"read_clone", n);
         return;
     }
-    let wr_ro = write_file(b"/tmp/mapi_b/nope\0", b"x");
+    let wr_ro = write_file(c"/tmp/mapi_b/nope", b"x");
     if wr_ro != EROFS {
         fail(b"MOUNT_API_OPEN_TREE", b"clone_erofs", wr_ro);
         return;
@@ -403,36 +361,24 @@ pub fn run_tests() {
 
     // 4. mount_setattr probe (-1, NULL, 0, NULL, 0), no-op short-circuit,
     // non-root EINVAL, attached ro toggle, and MS_SHARED group allocation.
-    let probe = sys_mount_setattr(-1, core::ptr::null(), 0, core::ptr::null(), 0);
+    let probe = sys_mount_setattr(-1, None, 0, None);
     if probe != EINVAL {
         fail(b"MOUNT_API_SETATTR", b"probe_einval", probe);
         return;
     }
     let noop = MountAttr::default();
-    let r_noop = sys_mount_setattr(
-        -1,
-        b"/nonexistent_noop_path\0".as_ptr(),
-        0,
-        (&noop as *const MountAttr).cast::<u8>(),
-        core::mem::size_of::<MountAttr>(),
-    );
+    let r_noop = sys_mount_setattr(-1, Some(c"/nonexistent_noop_path"), 0, Some(&noop));
     if r_noop != 0 {
         fail(b"MOUNT_API_SETATTR", b"noop_shortcircuit", r_noop);
         return;
     }
-    let _ = sys_mkdir(b"/tmp/mapi_a/not_a_mnt\0".as_ptr(), 0o755);
+    let _ = sys_mkdir(c"/tmp/mapi_a/not_a_mnt", 0o755);
     let set_ro = MountAttr {
         attr_set: MOUNT_ATTR_RDONLY,
         ..MountAttr::default()
     };
-    let r_sub = sys_mount_setattr(
-        AT_FDCWD,
-        b"/tmp/mapi_a/not_a_mnt\0".as_ptr(),
-        0,
-        (&set_ro as *const MountAttr).cast::<u8>(),
-        core::mem::size_of::<MountAttr>(),
-    );
-    let _ = sys_rmdir(b"/tmp/mapi_a/not_a_mnt\0".as_ptr());
+    let r_sub = sys_mount_setattr(AT_FDCWD, Some(c"/tmp/mapi_a/not_a_mnt"), 0, Some(&set_ro));
+    let _ = sys_rmdir(c"/tmp/mapi_a/not_a_mnt");
     if r_sub != EINVAL {
         fail(b"MOUNT_API_SETATTR", b"nonroot_einval", r_sub);
         return;
@@ -441,18 +387,12 @@ pub fn run_tests() {
         attr_clr: MOUNT_ATTR_RDONLY,
         ..MountAttr::default()
     };
-    let r = sys_mount_setattr(
-        AT_FDCWD,
-        b"/tmp/mapi_b\0".as_ptr(),
-        0,
-        (&clr_ro as *const MountAttr).cast::<u8>(),
-        core::mem::size_of::<MountAttr>(),
-    );
+    let r = sys_mount_setattr(AT_FDCWD, Some(c"/tmp/mapi_b"), 0, Some(&clr_ro));
     if r != 0 {
         fail(b"MOUNT_API_SETATTR", b"clr_ro", r);
         return;
     }
-    if write_file(b"/tmp/mapi_b/now_rw\0", b"ok") != 2 {
+    if write_file(c"/tmp/mapi_b/now_rw", b"ok") != 2 {
         fail(b"MOUNT_API_SETATTR", b"write_after_clr_ro", -1);
         return;
     }
@@ -460,13 +400,7 @@ pub fn run_tests() {
         propagation: MS_SHARED,
         ..MountAttr::default()
     };
-    let r_sh = sys_mount_setattr(
-        AT_FDCWD,
-        b"/tmp/mapi_a\0".as_ptr(),
-        0,
-        (&make_shared as *const MountAttr).cast::<u8>(),
-        core::mem::size_of::<MountAttr>(),
-    );
+    let r_sh = sys_mount_setattr(AT_FDCWD, Some(c"/tmp/mapi_a"), 0, Some(&make_shared));
     if r_sh != 0 {
         fail(b"MOUNT_API_SETATTR", b"make_shared", r_sh);
         return;
@@ -481,12 +415,7 @@ pub fn run_tests() {
         mnt_id: LSMT_ROOT,
         param: 0,
     };
-    let cnt = sys_listmount(
-        (&lreq as *const MntIdReq).cast::<u8>(),
-        ids.as_mut_ptr(),
-        ids.len(),
-        0,
-    );
+    let cnt = sys_listmount(&lreq, &mut ids, 0);
     if cnt <= 0 {
         fail(b"MOUNT_API_STAT_LIST", b"listmount", cnt);
         return;
@@ -500,12 +429,7 @@ pub fn run_tests() {
         param: STATMOUNT_MNT_BASIC,
     };
     let mut tiny = [0u8; 16];
-    let ok_small = sys_statmount(
-        (&sreq_small as *const MntIdReq).cast::<u8>(),
-        tiny.as_mut_ptr(),
-        tiny.len(),
-        0,
-    );
+    let ok_small = sys_statmount(&sreq_small, &mut tiny, 0);
     if ok_small != 0 {
         fail(b"MOUNT_API_STAT_LIST", b"small_header", ok_small);
         return;
@@ -517,12 +441,7 @@ pub fn run_tests() {
         param: STATMOUNT_MNT_POINT | STATMOUNT_FS_TYPE,
     };
     let mut hdr_only = [0u8; 512];
-    let ov = sys_statmount(
-        (&sreq_str as *const MntIdReq).cast::<u8>(),
-        hdr_only.as_mut_ptr(),
-        hdr_only.len(),
-        0,
-    );
+    let ov = sys_statmount(&sreq_str, &mut hdr_only, 0);
     if ov != EOVERFLOW {
         fail(b"MOUNT_API_STAT_LIST", b"eoverflow", ov);
         return;
@@ -542,12 +461,7 @@ pub fn run_tests() {
                 | STATMOUNT_FS_TYPE,
         };
         let mut sm = StatMountBuf::default();
-        let sr = sys_statmount(
-            (&sreq as *const MntIdReq).cast::<u8>(),
-            (&mut sm as *mut StatMountBuf).cast::<u8>(),
-            core::mem::size_of::<StatMountBuf>(),
-            0,
-        );
+        let sr = sys_statmount(&sreq, &mut sm, 0);
         if sr != 0 {
             fail(b"MOUNT_API_STAT_LIST", b"statmount", sr);
             return;
@@ -583,12 +497,7 @@ pub fn run_tests() {
                 mnt_id: cid,
                 param: 0,
             };
-            let sc = sys_listmount(
-                (&lsub as *const MntIdReq).cast::<u8>(),
-                sub.as_mut_ptr(),
-                sub.len(),
-                0,
-            );
+            let sc = sys_listmount(&lsub, &mut sub, 0);
             if sc > 0 {
                 for &sid in &sub[..sc as usize] {
                     let sreq = MntIdReq {
@@ -598,12 +507,7 @@ pub fn run_tests() {
                         param: STATMOUNT_MNT_BASIC | STATMOUNT_MNT_POINT | STATMOUNT_FS_TYPE,
                     };
                     let mut sm = StatMountBuf::default();
-                    if sys_statmount(
-                        (&sreq as *const MntIdReq).cast::<u8>(),
-                        (&mut sm as *mut StatMountBuf).cast::<u8>(),
-                        core::mem::size_of::<StatMountBuf>(),
-                        0,
-                    ) == 0
+                    if sys_statmount(&sreq, &mut sm, 0) == 0
                         && cstr_at(&sm.str_buf, sm.mnt_point) == b"/tmp/mapi_a"
                         && cstr_at(&sm.str_buf, sm.fs_type) == b"tmpfs"
                     {
@@ -622,8 +526,8 @@ pub fn run_tests() {
     // 6. MOVE_MOUNT_BENEATH: mount a top tmpfs on /tmp/mapi_a/sub (whose parent
     // is tmpfs /tmp/mapi_a, not rootfs), tuck a fresh tmpfs underneath it, then
     // umount the top mount to expose the beneath mount.
-    let _ = sys_mkdir(b"/tmp/mapi_a/sub\0".as_ptr(), 0o755);
-    let top_fd = match create_tmpfs_mnt(b"hk-top\0", 0) {
+    let _ = sys_mkdir(c"/tmp/mapi_a/sub", 0o755);
+    let top_fd = match create_tmpfs_mnt(c"hk-top", 0) {
         Ok(fd) => fd,
         Err(e) => {
             fail(b"MOUNT_API_BENEATH", b"create_top", e);
@@ -632,9 +536,9 @@ pub fn run_tests() {
     };
     let r = sys_move_mount(
         top_fd,
-        b"\0".as_ptr(),
+        c"",
         AT_FDCWD,
-        b"/tmp/mapi_a/sub\0".as_ptr(),
+        c"/tmp/mapi_a/sub",
         MOVE_MOUNT_F_EMPTY_PATH,
     );
     sys_close(top_fd as u64);
@@ -642,26 +546,21 @@ pub fn run_tests() {
         fail(b"MOUNT_API_BENEATH", b"mount_top", r);
         return;
     }
-    if write_file(b"/tmp/mapi_a/sub/topfile\0", b"on-top") != 6 {
+    if write_file(c"/tmp/mapi_a/sub/topfile", b"on-top") != 6 {
         fail(b"MOUNT_API_BENEATH", b"write_top", -1);
         return;
     }
 
-    let ufd = match create_tmpfs_mnt(b"hk-under\0", 0) {
+    let ufd = match create_tmpfs_mnt(c"hk-under", 0) {
         Ok(fd) => fd,
         Err(e) => {
             fail(b"MOUNT_API_BENEATH", b"create_under", e);
             return;
         }
     };
-    let ufile = sys_openat(
-        ufd,
-        b"under\0".as_ptr(),
-        (O_CREAT | O_WRONLY | O_TRUNC) as u32,
-        0o644,
-    );
+    let ufile = sys_openat(ufd, c"under", O_CREAT | O_WRONLY | O_TRUNC, 0o644);
     if ufile >= 0 {
-        sys_write(ufile as u64, b"beneath".as_ptr(), 7);
+        sys_write(ufile as u64, b"beneath");
         sys_close(ufile as u64);
     } else {
         sys_close(ufd as u64);
@@ -670,9 +569,9 @@ pub fn run_tests() {
     }
     let r = sys_move_mount(
         ufd,
-        b"\0".as_ptr(),
+        c"",
         AT_FDCWD,
-        b"/tmp/mapi_a/sub\0".as_ptr(),
+        c"/tmp/mapi_a/sub",
         MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_BENEATH,
     );
     sys_close(ufd as u64);
@@ -681,18 +580,18 @@ pub fn run_tests() {
         return;
     }
     // Top mount is still /tmp/mapi_a/sub ("topfile" visible, "under" hidden).
-    if read_file(b"/tmp/mapi_a/sub/topfile\0", &mut rbuf) != 6 {
+    if read_file(c"/tmp/mapi_a/sub/topfile", &mut rbuf) != 6 {
         fail(b"MOUNT_API_BENEATH", b"top_still_visible", -1);
         return;
     }
     // Unmount top mount -> beneath mount becomes visible with "under".
-    let u = sys_umount2(b"/tmp/mapi_a/sub\0".as_ptr(), 0);
+    let u = sys_umount2(c"/tmp/mapi_a/sub", 0);
     if u != 0 {
         fail(b"MOUNT_API_BENEATH", b"umount_top", u);
         return;
     }
     // Reject mounting beneath "/" (caller's root mount) and mounting beneath self.
-    let bad_root_fd = match create_tmpfs_mnt(b"hk-bad-root\0", 0) {
+    let bad_root_fd = match create_tmpfs_mnt(c"hk-bad-root", 0) {
         Ok(fd) => fd,
         Err(e) => {
             fail(b"MOUNT_API_BENEATH", b"create_bad_root", e);
@@ -701,9 +600,9 @@ pub fn run_tests() {
     };
     let r_root = sys_move_mount(
         bad_root_fd,
-        b"\0".as_ptr(),
+        c"",
         AT_FDCWD,
-        b"/\0".as_ptr(),
+        c"/",
         MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_BENEATH,
     );
     sys_close(bad_root_fd as u64);
@@ -713,9 +612,9 @@ pub fn run_tests() {
     }
     let r_self = sys_move_mount(
         AT_FDCWD,
-        b"/tmp/mapi_a/sub\0".as_ptr(),
+        c"/tmp/mapi_a/sub",
         AT_FDCWD,
-        b"/tmp/mapi_a/sub\0".as_ptr(),
+        c"/tmp/mapi_a/sub",
         MOVE_MOUNT_BENEATH,
     );
     if r_self != EINVAL {
@@ -723,7 +622,7 @@ pub fn run_tests() {
         return;
     }
 
-    let n = read_file(b"/tmp/mapi_a/sub/under\0", &mut rbuf);
+    let n = read_file(c"/tmp/mapi_a/sub/under", &mut rbuf);
     if n != 7 || &rbuf[..7] != b"beneath" {
         fail(b"MOUNT_API_BENEATH", b"read_beneath", n);
         return;
@@ -731,10 +630,10 @@ pub fn run_tests() {
     print(b"MOUNT_API_BENEATH:OK\n");
 
     // Clean up all test mounts and directories.
-    let _ = sys_umount2(b"/tmp/mapi_a/sub\0".as_ptr(), 0);
-    let _ = sys_rmdir(b"/tmp/mapi_a/sub\0".as_ptr());
-    let _ = sys_umount2(b"/tmp/mapi_b\0".as_ptr(), 0);
-    let _ = sys_umount2(b"/tmp/mapi_a\0".as_ptr(), 0);
-    let _ = sys_rmdir(b"/tmp/mapi_b\0".as_ptr());
-    let _ = sys_rmdir(b"/tmp/mapi_a\0".as_ptr());
+    let _ = sys_umount2(c"/tmp/mapi_a/sub", 0);
+    let _ = sys_rmdir(c"/tmp/mapi_a/sub");
+    let _ = sys_umount2(c"/tmp/mapi_b", 0);
+    let _ = sys_umount2(c"/tmp/mapi_a", 0);
+    let _ = sys_rmdir(c"/tmp/mapi_b");
+    let _ = sys_rmdir(c"/tmp/mapi_a");
 }

@@ -18,8 +18,8 @@
 use crate::harness::{T, fail_num, pass};
 use crate::helpers::{print, print_cstr, print_num, println, starts_with};
 use hk_syscall::{
-    Timespec, UtsName, sys_clock_gettime, sys_clock_settime, sys_sched_getaffinity,
-    sys_sched_setaffinity, sys_setdomainname, sys_sethostname, sys_times, sys_uname,
+    SYS_TIMES, Timespec, UtsName, sys_clock_gettime, sys_clock_settime, sys_sched_getaffinity,
+    sys_sched_setaffinity, sys_setdomainname, sys_sethostname, sys_times, sys_uname, syscall6,
 };
 use hk_syscall::{Timeval, sys_gettimeofday, sys_settimeofday};
 
@@ -31,7 +31,7 @@ const CLOCK_MONOTONIC: i32 = 1;
 /// (Linux cmdline_proc_show)
 fn test_cmdline() {
     let mut b = [0u8; 2048];
-    let n = crate::helpers::read_file(b"/proc/cmdline\0", &mut b);
+    let n = crate::helpers::read_file(c"/proc/cmdline", &mut b);
     let line = &b[..n.max(0) as usize];
     let ok = n >= 1 && line.last() == Some(&b'\n') && !line[..line.len() - 1].contains(&b'\n');
     crate::harness::verdict(b"PROC_CMDLINE", ok, n);
@@ -58,7 +58,7 @@ pub fn run_tests() {
 /// uname() - get system identification
 fn test_uname() {
     let mut uts = UtsName::default();
-    let ret = sys_uname(&mut uts as *mut UtsName);
+    let ret = sys_uname(&mut uts);
     if ret != 0 {
         print(b"UNAME:FAIL: uname() returned ");
         print_num(ret);
@@ -86,14 +86,14 @@ fn test_uname() {
 /// sethostname() - set hostname
 fn test_sethostname() {
     let hostname = b"testhost";
-    let ret = sys_sethostname(hostname.as_ptr(), hostname.len() as u64);
+    let ret = sys_sethostname(hostname);
     if ret != 0 {
         print(b"SETHOSTNAME:FAIL: sethostname() returned ");
         print_num(ret);
     } else {
         // Verify via uname
         let mut uts2 = UtsName::default();
-        let ret2 = sys_uname(&mut uts2 as *mut UtsName);
+        let ret2 = sys_uname(&mut uts2);
         if ret2 != 0 {
             print(b"SETHOSTNAME:FAIL: uname() returned ");
             print_num(ret2);
@@ -112,14 +112,14 @@ fn test_sethostname() {
 /// setdomainname() - set domain name
 fn test_setdomainname() {
     let domain = b"testdomain";
-    let ret = sys_setdomainname(domain.as_ptr(), domain.len() as u64);
+    let ret = sys_setdomainname(domain);
     if ret != 0 {
         print(b"SETDOMAINNAME:FAIL: setdomainname() returned ");
         print_num(ret);
     } else {
         // Verify via uname
         let mut uts3 = UtsName::default();
-        let ret3 = sys_uname(&mut uts3 as *mut UtsName);
+        let ret3 = sys_uname(&mut uts3);
         if ret3 != 0 {
             print(b"SETDOMAINNAME:FAIL: uname() returned ");
             print_num(ret3);
@@ -139,7 +139,7 @@ fn test_setdomainname() {
 fn test_sethostname_einval() {
     // 65 bytes is > 64 (max length)
     let long_name = [b'x'; 65];
-    let ret = sys_sethostname(long_name.as_ptr(), 65);
+    let ret = sys_sethostname(&long_name);
     if ret == -22 {
         // EINVAL
         pass(b"SETHOSTNAME_EINVAL");
@@ -189,7 +189,7 @@ fn test_clock_settime_basic() {
 
     // The new time should be close to what we set (within a few seconds)
     let diff = ts_after.tv_sec - new_time.tv_sec;
-    if diff >= 0 && diff < 5 {
+    if (0..5).contains(&diff) {
         pass(b"CLOCK_SETTIME");
     } else {
         print(b"CLOCK_SETTIME:FAIL: time difference too large: ");
@@ -248,12 +248,12 @@ fn test_clock_settime_storm() {
     // The whole mask (more than 64 CPUs need more than 8 bytes), put
     // back as it was read
     let mut mask = [0u64; 16];
-    let len = sys_sched_getaffinity(0, core::mem::size_of_val(&mask), mask.as_mut_ptr());
+    let len = sys_sched_getaffinity(0, &mut mask);
     if !t.ok(b"getaffinity", len > 0, len) {
         t.done();
         return;
     }
-    t.eq(b"pin cpu0", sys_sched_setaffinity(0, 8, &1u64), 0);
+    t.eq(b"pin cpu0", sys_sched_setaffinity(0, &1u64), 0);
     let start = clock_ns(CLOCK_MONOTONIC);
     let mut prev = start;
     let mut n = 0i64;
@@ -275,7 +275,7 @@ fn test_clock_settime_storm() {
         n += 1;
     }
     t.ok(b"iterations", n > 0, n);
-    sys_sched_setaffinity(0, len as usize, mask.as_ptr());
+    sys_sched_setaffinity(0, &mask[..len as usize / 8]);
     t.done();
 }
 
@@ -284,7 +284,7 @@ fn num(b: &[u8], i: &mut usize) -> Option<u64> {
     let start = *i;
     let mut v = 0u64;
     while *i < b.len() && b[*i].is_ascii_digit() {
-        v = v * 10 + (b[*i] - b'0') as u64;
+        v = v * 10 + u64::from(b[*i] - b'0');
         *i += 1;
     }
     (*i > start).then_some(v)
@@ -293,7 +293,7 @@ fn num(b: &[u8], i: &mut usize) -> Option<u64> {
 /// Skip the byte `c` at `*i` of `b`
 fn skip(b: &[u8], i: &mut usize, c: u8) -> bool {
     let ok = *i < b.len() && b[*i] == c;
-    *i += ok as usize;
+    *i += usize::from(ok);
     ok
 }
 
@@ -304,11 +304,11 @@ fn test_uptime() {
     const CLOCK_BOOTTIME: i32 = 7;
     fn read() -> Option<(u64, u64)> {
         let mut b = [0u8; 64];
-        let n = crate::helpers::read_file(b"/proc/uptime\0", &mut b);
+        let n = crate::helpers::read_file(c"/proc/uptime", &mut b);
         let b = &b[..n.max(0) as usize];
         let mut i = 0;
         let mut v = [0u64; 2];
-        for (x, end) in v.iter_mut().zip([b' ', b'\n']) {
+        for (x, end) in v.iter_mut().zip(*b" \n") {
             *x = num(b, &mut i)? * 100;
             let dot = skip(b, &mut i, b'.');
             let from = i;
@@ -333,7 +333,7 @@ fn test_uptime() {
         tv_sec: 0,
         tv_nsec: 500_000_000,
     };
-    sys_nanosleep(&half, core::ptr::null_mut());
+    sys_nanosleep(&half, None);
     let (up2, idle2) = read().unwrap_or((0, 0));
     t.ok(b"uptime rose by", up2 >= up + 50, up2 as i64 - up as i64);
     t.ok(b"idle rose by", idle2 > idle, idle2 as i64 - idle as i64);
@@ -347,13 +347,13 @@ fn test_uptime() {
 fn test_loadavg() {
     use hk_syscall::{O_RDONLY, sys_close, sys_open, sys_read, sys_sysinfo};
     let mut t = T::new(b"LOADAVG");
-    let fd = sys_open(b"/proc/loadavg\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/loadavg", O_RDONLY, 0);
     if !t.ok(b"open", fd >= 0, fd) {
         t.done();
         return;
     }
     let mut b = [0u8; 128];
-    let n = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
+    let n = sys_read(fd as u64, &mut b);
     sys_close(fd as u64);
     let b = &b[..n.max(0) as usize];
     let mut i = 0;
@@ -376,11 +376,12 @@ fn test_loadavg() {
     t.ok(b"format", ok, n);
     t.ok(b"running", run >= 1 && run <= total, run as i64);
     t.ok(b"last pid", last > 0, last as i64);
-    let mut si = [0u64; 16];
-    t.eq(b"sysinfo", sys_sysinfo(si.as_mut_ptr() as *mut u8), 0);
+    let mut si = [0u8; 112];
+    t.eq(b"sysinfo", sys_sysinfo(&mut si), 0);
     // Same averages: each sysinfo load, in hundredths, within 1 of the file
     for (k, l) in loads.iter().enumerate() {
-        let h = (si[1 + k] * 100) >> 16;
+        let load = u64::from_ne_bytes(si[8 + 8 * k..][..8].try_into().unwrap());
+        let h = (load * 100) >> 16;
         t.ok(b"sysinfo load", h.abs_diff(*l) <= 1, h as i64);
     }
     t.done();
@@ -393,7 +394,7 @@ fn test_settimeofday_basic() {
         tv_sec: 0,
         tv_usec: 0,
     };
-    let ret = sys_gettimeofday(&mut tv_before, core::ptr::null_mut());
+    let ret = sys_gettimeofday(Some(&mut tv_before), None);
     if ret != 0 {
         print(b"SETTIMEOFDAY:FAIL: gettimeofday() returned ");
         print_num(ret);
@@ -405,7 +406,7 @@ fn test_settimeofday_basic() {
         tv_sec: tv_before.tv_sec + 200,
         tv_usec: 0,
     };
-    let ret = sys_settimeofday(&new_time, core::ptr::null());
+    let ret = sys_settimeofday(Some(&new_time), None);
     if ret != 0 {
         print(b"SETTIMEOFDAY:FAIL: settimeofday() returned ");
         print_num(ret);
@@ -417,7 +418,7 @@ fn test_settimeofday_basic() {
         tv_sec: 0,
         tv_usec: 0,
     };
-    let ret = sys_gettimeofday(&mut tv_after, core::ptr::null_mut());
+    let ret = sys_gettimeofday(Some(&mut tv_after), None);
     if ret != 0 {
         print(b"SETTIMEOFDAY:FAIL: gettimeofday() after set returned ");
         print_num(ret);
@@ -426,7 +427,7 @@ fn test_settimeofday_basic() {
 
     // The new time should be close to what we set
     let diff = tv_after.tv_sec - new_time.tv_sec;
-    if diff >= 0 && diff < 5 {
+    if (0..5).contains(&diff) {
         pass(b"SETTIMEOFDAY");
     } else {
         print(b"SETTIMEOFDAY:FAIL: time difference too large: ");
@@ -440,7 +441,7 @@ fn test_settimeofday_invalid_usec() {
         tv_sec: 1000,
         tv_usec: 1_000_000,
     }; // usec out of range
-    let ret = sys_settimeofday(&tv, core::ptr::null());
+    let ret = sys_settimeofday(Some(&tv), None);
     if ret == -22 {
         // EINVAL
         pass(b"SETTIMEOFDAY_INVALID_USEC");
@@ -454,9 +455,10 @@ fn test_settimeofday_invalid_usec() {
 /// EFAULT for a bad buffer
 fn test_times() {
     let mut tms = [0i64; 4];
-    let a = sys_times(core::ptr::null_mut());
-    let b = sys_times(tms.as_mut_ptr() as *mut u8);
-    let bad = sys_times(8 as *mut u8);
+    let a = sys_times(None);
+    let b = sys_times(Some(&mut tms));
+    // SAFETY: nothing is mapped there: the kernel refuses it
+    let bad = unsafe { syscall6(SYS_TIMES, 8, 0, 0, 0, 0, 0) };
     print(b"TIMES_BASIC");
     if b >= a && tms.iter().all(|&t| t >= 0) && bad == -14 {
         println(b":OK");

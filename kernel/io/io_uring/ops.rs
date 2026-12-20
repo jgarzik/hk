@@ -276,21 +276,23 @@ fn timeout(r: &IoRing, s: &mut Submit, sqe: &IoUringSqe) -> KernelResult<i32> {
 
 /// IORING_OP_ASYNC_CANCEL: cancel the first pending operation whose
 /// user_data is `addr`, or every one with IORING_ASYNC_CANCEL_ALL
-/// (bit 0): the count cancelled
+/// (bit 0), in one pass (Linux io_poll_cancel_all): the count cancelled,
+/// which may be 0
 fn cancel(r: &IoRing, s: &mut Submit, sqe: &IoUringSqe) -> KernelResult<i32> {
     let target = sqe.addr;
     let all = sqe.op_flags & 1 != 0;
     let mut n = 0;
-    while let Some(i) = s.pending.iter().position(|&u| u == target) {
-        s.pending.remove(i);
+    s.pending.retain(|&u| {
+        if u != target || (n > 0 && !all) {
+            return true;
+        }
         r.post_cqe(target, KernelError::Canceled.to_errno_neg(), 0);
         n += 1;
-        if !all {
-            return Ok(0);
-        }
+        false
+    });
+    match n {
+        _ if all => Ok(n),
+        0 => Err(KernelError::NotFound),
+        _ => Ok(0),
     }
-    if n == 0 {
-        return Err(KernelError::NotFound);
-    }
-    Ok(n)
 }

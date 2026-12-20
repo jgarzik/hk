@@ -5,29 +5,28 @@
 //! SCM_CREDENTIALS checks,
 //! EPIPE/SIGPIPE, poll states, /proc/net/unix.
 
+use crate::path::Path;
+use hk_syscall::SigAction;
 use hk_syscall::{
-    AF_UNIX, EPOLL_CTL_ADD, EPOLLET, EPOLLOUT, EpollEvent, FIONREAD, IoVec, MsgHdr, O_RDONLY,
-    SHUT_RD, SHUT_WR, SIG_DFL, SIG_IGN, SIGPIPE, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK,
-    SOCK_STREAM, Stat, sys_accept, sys_bind, sys_chmod, sys_connect, sys_epoll_create1,
-    sys_epoll_ctl, sys_epoll_wait, sys_exit, sys_fcntl, sys_fork, sys_getpeername, sys_getpid,
-    sys_getsockname, sys_ioctl, sys_listen, sys_mkdir, sys_mknod, sys_mount, sys_open, sys_pipe,
-    sys_read, sys_recvfrom, sys_rmdir, sys_rt_sigaction, sys_sendmsg, sys_sendto, sys_setgroups,
-    sys_setresgid, sys_setresuid, sys_shutdown, sys_socket, sys_socketpair, sys_stat, sys_umask,
-    sys_umount2, sys_unlink, sys_wait4, sys_write,
+    AF_UNIX, EPOLL_CTL_ADD, EPOLLET, EPOLLOUT, EpollEvent, F_GETFD, FIONREAD, Ioctl, O_RDONLY, Out,
+    SHUT_RD, SHUT_WR, SIGPIPE, SIOCOUTQ, SO_DOMAIN, SO_PASSCRED, SO_PEERCRED, SO_PEERGROUPS,
+    SO_SNDBUF, SO_TYPE, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET, Stat,
+    sys_accept, sys_bind, sys_chmod, sys_connect, sys_epoll_create1, sys_epoll_ctl, sys_epoll_wait,
+    sys_exit, sys_fcntl, sys_fork, sys_getpeername, sys_getpid, sys_getsockname, sys_ioctl,
+    sys_listen, sys_mkdir, sys_mknod, sys_mount, sys_open, sys_pipe, sys_read, sys_recvfrom,
+    sys_rmdir, sys_rt_sigaction, sys_sendmsg, sys_sendto, sys_setgroups, sys_setresgid,
+    sys_setresuid, sys_shutdown, sys_socket, sys_socketpair, sys_stat, sys_umask, sys_umount2,
+    sys_unlink, sys_wait4, sys_write,
 };
+use hk_syscall::{IoIn, MsgOut};
 
 use crate::harness::T;
 use crate::net::sk::*;
 
 const SOCK_SEQPACKET: i32 = 5;
-const SO_PASSCRED: i32 = 16;
-const SO_PEERCRED: i32 = 17;
-const SO_PEERGROUPS: i32 = 59;
 const SCM_RIGHTS: i32 = 1;
 const SCM_CREDENTIALS: i32 = 2;
 const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
-const SIOCOUTQ: u64 = 0x5411;
-const F_GETFD: i32 = 1;
 const S_IFMT: u32 = 0o170000;
 const S_IFSOCK: u32 = 0o140000;
 const POLLIN: i16 = 0x1;
@@ -42,7 +41,7 @@ const MNT_DETACH: u64 = 2;
 const ERANGE: i64 = -34;
 const ENODATA: i64 = -61;
 const EPROTOTYPE: i64 = -91;
-const ECONNRESET: i64 = -104;
+
 const ENOTCONN_: i64 = -107;
 const USER: u32 = 2000;
 
@@ -120,11 +119,11 @@ fn ux(t: i32) -> i32 {
 }
 
 fn ubind(fd: i32, a: &Sun) -> i64 {
-    sys_bind(fd, a.b.as_ptr(), a.len)
+    sys_bind(fd, &a.b[..a.len as usize])
 }
 
 fn uconnect(fd: i32, a: &Sun) -> i64 {
-    sys_connect(fd, a.b.as_ptr(), a.len)
+    sys_connect(fd, &a.b[..a.len as usize])
 }
 
 /// getsockname / getpeername: (return, length, bytes)
@@ -132,9 +131,9 @@ fn uname(fd: i32, peer: bool) -> (i64, u32, [u8; 128]) {
     let mut b = [0xffu8; 128];
     let mut len = 128u32;
     let r = if peer {
-        sys_getpeername(fd, b.as_mut_ptr(), &mut len)
+        sys_getpeername(fd, &mut b, &mut len)
     } else {
-        sys_getsockname(fd, b.as_mut_ptr(), &mut len)
+        sys_getsockname(fd, &mut b, &mut len)
     };
     (r, len, b)
 }
@@ -145,20 +144,18 @@ pub fn pair(t: i32) -> (i32, i32) {
     (sv[0], sv[1])
 }
 
-/// NUL-terminated copy of a path
-fn cpath(p: &[u8]) -> [u8; 128] {
-    let mut b = [0u8; 128];
-    b[..p.len()].copy_from_slice(p);
-    b
+/// `p` as a path
+fn cpath(p: &[u8]) -> Path {
+    Path::new().with(p)
 }
 
 fn unlink(p: &[u8]) {
-    sys_unlink(cpath(p).as_ptr());
+    sys_unlink(&cpath(p));
 }
 
 fn mode_of(p: &[u8]) -> (i64, u32) {
     let mut st = Stat::default();
-    let r = sys_stat(cpath(p).as_ptr(), &mut st);
+    let r = sys_stat(&cpath(p), &mut st);
     (r, st.st_mode)
 }
 
@@ -178,13 +175,8 @@ pub fn send_cmsg(fd: i32, data: &[u8], level: i32, ty: i32, payload: &[u8], flag
     ctl[8..12].copy_from_slice(&level.to_ne_bytes());
     ctl[12..16].copy_from_slice(&ty.to_ne_bytes());
     ctl[16..clen].copy_from_slice(payload);
-    let mut iov = IoVec {
-        iov_base: data.as_ptr(),
-        iov_len: data.len(),
-    };
-    let mut m = MsgHdr::new(&mut iov, 1);
-    m.msg_control = ctl.as_mut_ptr();
-    m.msg_controllen = (clen + 7) & !7;
+    let iov = [IoIn::new(data)];
+    let m = MsgOut::new(&iov).control(&ctl[..(clen + 7) & !7]);
     sys_sendmsg(fd, &m, flags)
 }
 
@@ -213,41 +205,27 @@ pub fn got_fds(ctl: &[u8], len: usize) -> (i32, usize) {
     }
 }
 
-fn ioctl_int(fd: i32, req: u64) -> (i64, i32) {
+fn ioctl_int(fd: i32, req: Ioctl<Out<i32>>) -> (i64, i32) {
     let mut v: i32 = -1;
-    let r = sys_ioctl(fd, req, &mut v as *mut i32 as u64);
+    let r = sys_ioctl(fd, req, &mut v);
     (r, v)
 }
 
 fn wait_status(pid: i64) -> i32 {
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     st
 }
 
-#[repr(C)]
-struct SigAction {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
-
-fn sigpipe(handler: u64) {
-    let a = SigAction {
-        handler,
-        flags: 0,
-        restorer: 0,
-        mask: 0,
-    };
-    sys_rt_sigaction(SIGPIPE, &a as *const SigAction as u64, 0, 8);
+fn sigpipe(a: SigAction) {
+    sys_rt_sigaction(SIGPIPE, Some(&a), None);
 }
 
 /// ucred of SO_PEERCRED: (return, pid, uid, gid)
 fn peercred(fd: i32) -> (i64, i32, u32, u32) {
     let mut b = [0u8; 12];
     let mut len = 12u32;
-    let r = hk_syscall::sys_getsockopt(fd, SOL_SOCKET, SO_PEERCRED, b.as_mut_ptr(), &mut len);
+    let r = hk_syscall::sys_getsockopt(fd, SO_PEERCRED, &mut b, &mut len);
     let w = |o: usize| u32::from_ne_bytes(b[o..o + 4].try_into().unwrap());
     (r, w(0) as i32, w(4), w(8))
 }
@@ -255,7 +233,7 @@ fn peercred(fd: i32) -> (i64, i32, u32, u32) {
 /// SO_PEERGROUPS into `b` offering `len` bytes: (return, length out)
 fn peergroups(fd: i32, b: &mut [u8], len: u32) -> (i64, u32) {
     let mut l = len;
-    let r = hk_syscall::sys_getsockopt(fd, SOL_SOCKET, SO_PEERGROUPS, b.as_mut_ptr(), &mut l);
+    let r = hk_syscall::sys_getsockopt(fd, SO_PEERGROUPS, b, &mut l);
     (r, l)
 }
 
@@ -281,7 +259,7 @@ fn msleep(ms: u64) {
         tv_sec: 0,
         tv_nsec: (ms * 1_000_000) as i64,
     };
-    hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+    hk_syscall::sys_nanosleep(&ts, None);
 }
 
 // ---------------------------------------------------------------------------
@@ -293,24 +271,20 @@ fn test_create() {
     let mut t = T::new(b"UNIX_CREATE");
     for ty in [SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET] {
         let fd = ux(ty);
-        t.ok(b"socket", fd >= 0, fd as i64);
-        t.eq(
-            b"SO_TYPE",
-            getint(fd, SOL_SOCKET, SO_TYPE).1 as i64,
-            ty as i64,
-        );
+        t.ok(b"socket", fd >= 0, i64::from(fd));
+        t.eq(b"SO_TYPE", i64::from(getint(fd, SO_TYPE).1), i64::from(ty));
         t.eq(
             b"SO_DOMAIN",
-            getint(fd, SOL_SOCKET, SO_DOMAIN).1 as i64,
-            AF_UNIX as i64,
+            i64::from(getint(fd, SO_DOMAIN).1),
+            i64::from(AF_UNIX),
         );
         close(fd);
     }
     let raw = ux(3);
     t.eq(
         b"raw is dgram",
-        getint(raw, SOL_SOCKET, SO_TYPE).1 as i64,
-        SOCK_DGRAM as i64,
+        i64::from(getint(raw, SO_TYPE).1),
+        i64::from(SOCK_DGRAM),
     );
     close(raw);
     t.eq(
@@ -346,13 +320,9 @@ fn test_fs_bind() {
     t.eq(b"bind", ubind(s, &a), 0);
     let (r, mode) = mode_of(p);
     t.eq(b"stat", r, 0);
-    t.eq(b"S_IFSOCK", (mode & S_IFMT) as i64, S_IFSOCK as i64);
-    t.eq(b"mode 0755", (mode & 0o777) as i64, 0o755);
-    t.eq(
-        b"open ENXIO",
-        sys_open(cpath(p).as_ptr(), O_RDONLY, 0),
-        ENXIO,
-    );
+    t.eq(b"S_IFSOCK", i64::from(mode & S_IFMT), i64::from(S_IFSOCK));
+    t.eq(b"mode 0755", i64::from(mode & 0o777), 0o755);
+    t.eq(b"open ENXIO", sys_open(&cpath(p), O_RDONLY, 0), ENXIO);
     let s2 = ux(SOCK_STREAM);
     t.eq(b"EADDRINUSE", ubind(s2, &a), EADDRINUSE);
     t.eq(b"rebind EINVAL", ubind(s, &sun_path(p2)), EINVAL);
@@ -360,24 +330,36 @@ fn test_fs_bind() {
     t.eq(b"rebind same EADDRINUSE", ubind(s, &a), EADDRINUSE);
     let (r, len, b) = uname(s, false);
     t.eq(b"getsockname", r, 0);
-    t.eq(b"name len", len as i64, (2 + p.len() + 1) as i64);
+    t.eq(b"name len", i64::from(len), (2 + p.len() + 1) as i64);
     t.ok(
         b"name bytes",
         &b[2..2 + p.len()] == p && b[2 + p.len()] == 0,
-        b[2] as i64,
+        i64::from(b[2]),
     );
     sys_listen(s, 5);
     let c = ux(SOCK_STREAM);
     t.eq(b"connect", uconnect(c, &a), 0);
-    let acc = sys_accept(s, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
-    t.ok(b"accept", acc >= 0, acc as i64);
-    t.eq(b"peer of client", uname(c, true).1 as i64, a.len as i64);
-    t.eq(b"client unnamed", uname(c, false).1 as i64, 2);
-    t.eq(b"peer of accepted", uname(acc, true).1 as i64, 2);
-    t.eq(b"accepted name", uname(acc, false).1 as i64, a.len as i64);
+    let acc = sys_accept(s) as i32;
+    t.ok(b"accept", acc >= 0, i64::from(acc));
+    t.eq(
+        b"peer of client",
+        i64::from(uname(c, true).1),
+        i64::from(a.len),
+    );
+    t.eq(b"client unnamed", i64::from(uname(c, false).1), 2);
+    t.eq(b"peer of accepted", i64::from(uname(acc, true).1), 2);
+    t.eq(
+        b"accepted name",
+        i64::from(uname(acc, false).1),
+        i64::from(a.len),
+    );
     // Unlinking the path keeps the binding but nobody can reach it
     unlink(p);
-    t.eq(b"name after unlink", uname(s, false).1 as i64, a.len as i64);
+    t.eq(
+        b"name after unlink",
+        i64::from(uname(s, false).1),
+        i64::from(a.len),
+    );
     let c2 = ux(SOCK_STREAM);
     t.eq(b"connect after unlink", uconnect(c2, &a), ENOENT);
     // A long path: 107 characters
@@ -386,7 +368,7 @@ fn test_fs_bind() {
     unlink(&long);
     let s3 = ux(SOCK_DGRAM);
     t.eq(b"bind long", ubind(s3, &sun_path(&long)), 0);
-    t.eq(b"long len", uname(s3, false).1 as i64, 110);
+    t.eq(b"long len", i64::from(uname(s3, false).1), 110);
     unlink(&long);
     // Bytes after the terminator do not count
     let mut a4 = sun_path(b"/tmp/ux_bind4");
@@ -395,7 +377,7 @@ fn test_fs_bind() {
     a4.len = 110;
     let s4 = ux(SOCK_DGRAM);
     t.eq(b"bind full len", ubind(s4, &a4), 0);
-    t.eq(b"len to NUL", uname(s4, false).1 as i64, 2 + 13 + 1);
+    t.eq(b"len to NUL", i64::from(uname(s4, false).1), 2 + 13 + 1);
     unlink(b"/tmp/ux_bind4");
     sys_umask(old as u32);
     for f in [s, s2, c, acc, c2, s3, s4] {
@@ -410,34 +392,34 @@ fn test_fs_bind() {
 /// unlinking the name does not free it
 fn test_fs_bind_busy() {
     let mut t = T::new(b"UNIX_FS_BIND_BUSY");
-    let mp = b"/tmp/ux_mnt\0";
-    sys_mkdir(mp.as_ptr(), 0o755);
-    let r = sys_mount(b"none\0".as_ptr(), mp.as_ptr(), b"tmpfs\0".as_ptr(), 0, 0);
+    let mp = c"/tmp/ux_mnt";
+    sys_mkdir(mp, 0o755);
+    let r = sys_mount(Some(c"none"), mp, Some(c"tmpfs"), 0, None);
     if !t.eq(b"mount", r, 0) {
-        sys_rmdir(mp.as_ptr());
+        sys_rmdir(mp);
         t.done();
         return;
     }
     let p: &[u8] = b"/tmp/ux_mnt/s";
     let a = sun_path(p);
     let s = listener(SOCK_STREAM, &a, 1);
-    t.ok(b"bind", s >= 0, s as i64);
-    t.eq(b"umount bound EBUSY", sys_umount2(mp.as_ptr(), 0), EBUSY);
+    t.ok(b"bind", s >= 0, i64::from(s));
+    t.eq(b"umount bound EBUSY", sys_umount2(mp, 0), EBUSY);
     let c = ux(SOCK_STREAM);
     t.eq(b"connect", uconnect(c, &a), 0);
-    let acc = sys_accept(s, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
-    t.ok(b"accept", acc >= 0, acc as i64);
+    let acc = sys_accept(s) as i32;
+    t.ok(b"accept", acc >= 0, i64::from(acc));
     unlink(p);
     close(s);
-    t.eq(b"umount accepted EBUSY", sys_umount2(mp.as_ptr(), 0), EBUSY);
+    t.eq(b"umount accepted EBUSY", sys_umount2(mp, 0), EBUSY);
     close(acc);
     close(c);
     // A failure above must not leave the mount for later tests: one
     // still busy is detached lazily
-    if !t.eq(b"umount", sys_umount2(mp.as_ptr(), 0), 0) {
-        sys_umount2(mp.as_ptr(), MNT_DETACH);
+    if !t.eq(b"umount", sys_umount2(mp, 0), 0) {
+        sys_umount2(mp, MNT_DETACH);
     }
-    sys_rmdir(mp.as_ptr());
+    sys_rmdir(mp);
     t.done();
 }
 
@@ -452,13 +434,13 @@ fn test_fs_connect_errors() {
     for p in [reg, nod, dg, idle] {
         unlink(p);
     }
-    let f = sys_open(cpath(reg).as_ptr(), 0o101, 0o644);
+    let f = sys_open(&cpath(reg), 0o101, 0o644);
     close(f as i32);
-    sys_mknod(cpath(nod).as_ptr(), S_IFSOCK | 0o666, 0);
+    sys_mknod(&cpath(nod), S_IFSOCK | 0o666, 0);
     t.eq(
         b"mknod S_IFSOCK",
-        (mode_of(nod).1 & S_IFMT) as i64,
-        S_IFSOCK as i64,
+        i64::from(mode_of(nod).1 & S_IFMT),
+        i64::from(S_IFSOCK),
     );
     let d = ux(SOCK_DGRAM);
     ubind(d, &sun_path(dg));
@@ -470,18 +452,10 @@ fn test_fs_connect_errors() {
     t.eq(b"not listening", uconnect(c, &sun_path(idle)), ECONNREFUSED);
     t.eq(b"wrong type", uconnect(c, &sun_path(dg)), EPROTOTYPE);
     t.eq(b"missing", uconnect(c, &sun_path(b"/tmp/ux_none")), ENOENT);
-    t.eq(
-        b"short addr",
-        sys_connect(c, sun_path(dg).b.as_ptr(), 2),
-        EINVAL,
-    );
+    t.eq(b"short addr", sys_connect(c, &sun_path(dg).b[..2]), EINVAL);
     t.eq(b"listen dgram", sys_listen(d, 1), EOPNOTSUPP);
     t.eq(b"listen unbound", sys_listen(c, 1), EINVAL);
-    t.eq(
-        b"accept unlistened",
-        sys_accept(i, core::ptr::null_mut(), core::ptr::null_mut()),
-        EINVAL,
-    );
+    t.eq(b"accept unlistened", sys_accept(i), EINVAL);
     for p in [reg, nod, dg, idle] {
         unlink(p);
     }
@@ -500,7 +474,7 @@ fn test_perm() {
     let old = sys_umask(0o077);
     let a = sun_path(p);
     let l = listener(SOCK_STREAM, &a, 5);
-    t.eq(b"mode 0700", (mode_of(p).1 & 0o777) as i64, 0o700);
+    t.eq(b"mode 0700", i64::from(mode_of(p).1 & 0o777), 0o700);
     sys_umask(old as u32);
     let pid = sys_fork();
     if pid == 0 {
@@ -517,8 +491,8 @@ fn test_perm() {
         }
         sys_exit(0);
     }
-    t.eq(b"non-root refused", wait_status(pid) as i64, 0);
-    sys_chmod(cpath(p).as_ptr(), 0o777);
+    t.eq(b"non-root refused", i64::from(wait_status(pid)), 0);
+    sys_chmod(&cpath(p), 0o777);
     let pid = sys_fork();
     if pid == 0 {
         if sys_setresgid(USER, USER, USER) != 0 || sys_setresuid(USER, USER, USER) != 0 {
@@ -527,7 +501,7 @@ fn test_perm() {
         let c = ux(SOCK_STREAM);
         sys_exit(if uconnect(c, &a) == 0 { 0 } else { 1 });
     }
-    t.eq(b"after chmod", wait_status(pid) as i64, 0);
+    t.eq(b"after chmod", i64::from(wait_status(pid)), 0);
     unlink(p);
     close(l);
     t.done();
@@ -541,11 +515,11 @@ fn test_abstract() {
     let l = ux(SOCK_STREAM);
     t.eq(b"bind", ubind(l, &a), 0);
     let (_, len, b) = uname(l, false);
-    t.eq(b"name len", len as i64, a.len as i64);
+    t.eq(b"name len", i64::from(len), i64::from(a.len));
     t.ok(
         b"name bytes",
         b[2] == 0 && &b[3..12] == b"hk-ux-abs",
-        b[3] as i64,
+        i64::from(b[3]),
     );
     let l2 = ux(SOCK_STREAM);
     t.eq(b"EADDRINUSE", ubind(l2, &a), EADDRINUSE);
@@ -582,38 +556,38 @@ fn test_autobind() {
     let mut t = T::new(b"UNIX_AUTOBIND");
     let s = ux(SOCK_DGRAM);
     let fam = (AF_UNIX as u16).to_ne_bytes();
-    t.eq(b"bind family only", sys_bind(s, fam.as_ptr(), 2), 0);
+    t.eq(b"bind family only", sys_bind(s, &fam[..2]), 0);
     let (_, len, b) = uname(s, false);
-    t.eq(b"len 8", len as i64, 8);
+    t.eq(b"len 8", i64::from(len), 8);
     t.ok(
         b"format",
         b[2] == 0 && b[3..8].iter().all(|&c| is_hex(c)),
-        b[3] as i64,
+        i64::from(b[3]),
     );
     t.eq(b"bound again", ubind(s, &sun_abs(b"hk-ux-auto")), EINVAL);
-    t.eq(b"autobind again", sys_bind(s, fam.as_ptr(), 2), 0);
+    t.eq(b"autobind again", sys_bind(s, &fam[..2]), 0);
     let srv = ux(SOCK_DGRAM);
     let sa = sun_abs(b"hk-ux-auto-srv");
     ubind(srv, &sa);
     let c = ux(SOCK_DGRAM);
-    setint(c, SOL_SOCKET, SO_PASSCRED, 1);
+    setint(c, SO_PASSCRED, 1);
     t.eq(b"connect", uconnect(c, &sa), 0);
-    t.eq(b"passcred autobind", uname(c, false).1 as i64, 8);
+    t.eq(b"passcred autobind", i64::from(uname(c, false).1), 8);
     let c2 = ux(SOCK_DGRAM);
     t.eq(b"plain connect", uconnect(c2, &sa), 0);
-    t.eq(b"no autobind", uname(c2, false).1 as i64, 2);
+    t.eq(b"no autobind", i64::from(uname(c2, false).1), 2);
     // The receiver sees the autobound sender's name
     send(c, b"hi", 0);
     let mut buf = [0u8; 8];
     let mut from = [0u8; 32];
     let mut flen = 32u32;
-    let r = sys_recvfrom(srv, buf.as_mut_ptr(), 8, 0, from.as_mut_ptr(), &mut flen);
+    let r = sys_recvfrom(srv, &mut buf, 0, &mut from, &mut flen);
     t.eq(b"recv", r, 2);
-    t.eq(b"sender name", flen as i64, 8);
+    t.eq(b"sender name", i64::from(flen), 8);
     send(c2, b"hi", 0);
     flen = 32;
-    sys_recvfrom(srv, buf.as_mut_ptr(), 8, 0, from.as_mut_ptr(), &mut flen);
-    t.eq(b"unnamed sender", flen as i64, 0);
+    sys_recvfrom(srv, &mut buf, 0, &mut from, &mut flen);
+    t.eq(b"unnamed sender", i64::from(flen), 0);
     for f in [s, srv, c, c2] {
         close(f);
     }
@@ -627,22 +601,24 @@ fn test_names() {
     let s = ux(SOCK_STREAM);
     let (r, len, b) = uname(s, false);
     t.eq(b"unbound", r, 0);
-    t.eq(b"len 2", len as i64, 2);
+    t.eq(b"len 2", i64::from(len), 2);
     t.eq(
         b"family",
-        u16::from_ne_bytes([b[0], b[1]]) as i64,
-        AF_UNIX as i64,
+        i64::from(u16::from_ne_bytes([b[0], b[1]])),
+        i64::from(AF_UNIX),
     );
     t.eq(b"no peer", uname(s, true).0, ENOTCONN_);
     let a = sun_abs(b"hk-ux-names");
-    t.eq(b"addrlen 1", sys_bind(s, a.b.as_ptr(), 1), EINVAL);
-    t.eq(b"addrlen 111", sys_bind(s, a.b.as_ptr(), 111), EINVAL);
+    t.eq(b"addrlen 1", sys_bind(s, &a.b[..1]), EINVAL);
+    let mut long = [0u8; 111];
+    long[..110].copy_from_slice(&a.b);
+    t.eq(b"addrlen 111", sys_bind(s, &long), EINVAL);
     let mut bad = sun_abs(b"hk-ux-names");
     bad.b[0] = 2;
     t.eq(b"AF_INET family", ubind(s, &bad), EINVAL);
     let (x, y) = pair(SOCK_STREAM);
-    t.eq(b"pair peer len", uname(x, true).1 as i64, 2);
-    t.eq(b"pair name len", uname(y, false).1 as i64, 2);
+    t.eq(b"pair peer len", i64::from(uname(x, true).1), 2);
+    t.eq(b"pair name len", i64::from(uname(y, false).1), 2);
     for f in [s, x, y] {
         close(f);
     }
@@ -715,7 +691,7 @@ fn test_stream_data() {
     }
     t.eq(b"total", got as i64, TOTAL as i64);
     t.ok(b"content", !bad, 0);
-    t.eq(b"writer", wait_status(pid) as i64, 0);
+    t.eq(b"writer", i64::from(wait_status(pid)), 0);
     close(a);
     t.done();
 }
@@ -730,16 +706,20 @@ fn test_stream_coalesce() {
     let mut buf = [0u8; 64];
     t.eq(b"joined", recv(b, &mut buf, 0), 6);
     let mut p = [0i32; 2];
-    sys_pipe(p.as_mut_ptr());
+    sys_pipe(&mut p);
     send(a, b"aaa", 0);
     t.eq(b"send fds", send_fds(a, b"bbb", &[p[0]]), 3);
     send(a, b"ccc", 0);
     let mut ctl = [0u8; 64];
     let (r, fl, clen) = recv_msg(b, &mut buf, &mut ctl, 0);
     t.eq(b"up to the files", r, 6);
-    t.ok(b"data", &buf[..6] == b"aaabbb", buf[0] as i64);
+    t.ok(b"data", &buf[..6] == b"aaabbb", i64::from(buf[0]));
     let (fd, n) = got_fds(&ctl, clen);
-    t.ok(b"fd", fd >= 0 && n == 1 && fl & MSG_CTRUNC == 0, fl as i64);
+    t.ok(
+        b"fd",
+        fd >= 0 && n == 1 && fl & MSG_CTRUNC == 0,
+        i64::from(fl),
+    );
     let (r, _, clen) = recv_msg(b, &mut buf, &mut ctl, 0);
     t.eq(b"rest", r, 3);
     t.eq(b"no more fds", clen as i64, 0);
@@ -756,7 +736,7 @@ fn test_peek_waitall() {
     let (a, b) = pair(SOCK_STREAM);
     send(a, b"hello", 0);
     let mut buf = [0u8; 16];
-    t.eq(b"FIONREAD", ioctl_int(b, FIONREAD as u64).1 as i64, 5);
+    t.eq(b"FIONREAD", i64::from(ioctl_int(b, FIONREAD).1), 5);
     t.eq(b"peek", recv(b, &mut buf, MSG_PEEK), 5);
     t.eq(b"still there", recv(b, &mut buf, 0), 5);
     t.eq(b"DONTWAIT", recv(b, &mut buf, MSG_DONTWAIT), EAGAIN);
@@ -769,7 +749,11 @@ fn test_peek_waitall() {
         sys_exit(0);
     }
     t.eq(b"WAITALL", recv(b, &mut buf[..9], MSG_WAITALL), 9);
-    t.ok(b"WAITALL data", &buf[..9] == b"abcdefghi", buf[0] as i64);
+    t.ok(
+        b"WAITALL data",
+        &buf[..9] == b"abcdefghi",
+        i64::from(buf[0]),
+    );
     wait_status(pid);
     close(a);
     close(b);
@@ -786,17 +770,17 @@ fn test_stream_peek() {
     send(a, b"efg", 0);
     let mut buf = [0u8; 16];
     t.eq(b"peek all", recv(b, &mut buf, MSG_PEEK), 7);
-    t.ok(b"peek data", &buf[..7] == b"abcdefg", buf[0] as i64);
+    t.ok(b"peek data", &buf[..7] == b"abcdefg", i64::from(buf[0]));
     t.eq(b"peek part", recv(b, &mut buf[..3], MSG_PEEK), 3);
-    t.ok(b"peek part data", &buf[..3] == b"abc", buf[0] as i64);
+    t.ok(b"peek part data", &buf[..3] == b"abc", i64::from(buf[0]));
     t.eq(b"read one", recv(b, &mut buf[..1], 0), 1);
     buf.fill(0);
     t.eq(b"peek rest", recv(b, &mut buf, MSG_PEEK), 6);
-    t.ok(b"peek rest data", &buf[..6] == b"bcdefg", buf[0] as i64);
-    t.eq(b"FIONREAD", ioctl_int(b, FIONREAD as u64).1 as i64, 6);
+    t.ok(b"peek rest data", &buf[..6] == b"bcdefg", i64::from(buf[0]));
+    t.eq(b"FIONREAD", i64::from(ioctl_int(b, FIONREAD).1), 6);
     buf.fill(0);
     t.eq(b"read rest", recv(b, &mut buf, 0), 6);
-    t.ok(b"read data", &buf[..6] == b"bcdefg", buf[0] as i64);
+    t.ok(b"read data", &buf[..6] == b"bcdefg", i64::from(buf[0]));
     t.eq(b"empty", recv(b, &mut buf, MSG_DONTWAIT), EAGAIN);
     close(a);
     close(b);
@@ -810,7 +794,7 @@ fn test_stream_peek_fds() {
     let mut t = T::new(b"UNIX_STREAM_PEEK_FDS");
     let (a, b) = pair(SOCK_STREAM);
     let mut p = [0i32; 2];
-    sys_pipe(p.as_mut_ptr());
+    sys_pipe(&mut p);
     t.eq(b"send fds", send_fds(a, b"aa", &[p[0]]), 2);
     send(a, b"bb", 0);
     let mut buf = [0u8; 16];
@@ -861,25 +845,21 @@ fn test_backlog() {
     t.eq(b"first", uconnect(c1, &a), 0);
     let c2 = ux(SOCK_STREAM | SOCK_NONBLOCK);
     t.eq(b"full EAGAIN", uconnect(c2, &a), EAGAIN);
-    let s1 = sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
-    t.ok(b"accept", s1 >= 0, s1 as i64);
+    let s1 = sys_accept(l) as i32;
+    t.ok(b"accept", s1 >= 0, i64::from(s1));
     t.eq(b"EISCONN", uconnect(c1, &a), EISCONN);
     // A listener connecting (to itself) is EINVAL, never a self-deadlock
     t.eq(b"listener connect", uconnect(l, &a), EINVAL);
     t.eq(b"after accept", uconnect(c2, &a), 0);
     // Data written before accept is there after it
     t.eq(b"early write", send(c2, b"early", 0), 5);
-    let s2 = sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+    let s2 = sys_accept(l) as i32;
     let mut buf = [0u8; 8];
     t.eq(b"early read", recv(s2, &mut buf, 0), 5);
     let ln = ux(SOCK_STREAM | SOCK_NONBLOCK);
     ubind(ln, &sun_abs(b"hk-ux-backlog2"));
     sys_listen(ln, 4);
-    t.eq(
-        b"accept EAGAIN",
-        sys_accept(ln, core::ptr::null_mut(), core::ptr::null_mut()),
-        EAGAIN,
-    );
+    t.eq(b"accept EAGAIN", sys_accept(ln), EAGAIN);
     for f in [l, c1, c2, s1, s2, ln] {
         close(f);
     }
@@ -891,7 +871,7 @@ fn test_backlog() {
 fn test_sndbuf() {
     let mut t = T::new(b"UNIX_SNDBUF");
     let (a, b) = pair(SOCK_STREAM | SOCK_NONBLOCK);
-    setint(a, SOL_SOCKET, SO_SNDBUF, 4096);
+    setint(a, SO_SNDBUF, 4096);
     let chunk = [7u8; 1000];
     let mut total = 0i64;
     let mut last = 0;
@@ -906,23 +886,19 @@ fn test_sndbuf() {
     t.ok(b"bounded", total > 0 && total <= 16384, total);
     t.ok(
         b"SIOCOUTQ",
-        ioctl_int(a, SIOCOUTQ).1 as i64 >= total,
-        ioctl_int(a, SIOCOUTQ).1 as i64,
+        i64::from(ioctl_int(a, SIOCOUTQ).1) >= total,
+        i64::from(ioctl_int(a, SIOCOUTQ).1),
     );
-    t.eq(b"FIONREAD", ioctl_int(b, FIONREAD as u64).1 as i64, total);
+    t.eq(b"FIONREAD", i64::from(ioctl_int(b, FIONREAD).1), total);
     t.eq(b"not writable", poll1(a, POLLOUT, 0).0, 0);
     let mut buf = [0u8; 2048];
     while recv(b, &mut buf, 0) > 0 {}
-    t.eq(b"SIOCOUTQ drained", ioctl_int(a, SIOCOUTQ).1 as i64, 0);
+    t.eq(b"SIOCOUTQ drained", i64::from(ioctl_int(a, SIOCOUTQ).1), 0);
     t.eq(b"writable", poll1(a, POLLOUT, 0).0, 1);
     let ln = ux(SOCK_STREAM);
     ubind(ln, &sun_abs(b"hk-ux-sndbuf"));
     sys_listen(ln, 1);
-    t.eq(
-        b"listener SIOCINQ",
-        ioctl_int(ln, FIONREAD as u64).0,
-        EINVAL,
-    );
+    t.eq(b"listener SIOCINQ", ioctl_int(ln, FIONREAD).0, EINVAL);
     for f in [a, b, ln] {
         close(f);
     }
@@ -938,23 +914,19 @@ fn test_dgram() {
     ubind(srv, &sa);
     let c = ux(SOCK_DGRAM);
     for m in [&b"1"[..], b"22", b"333"] {
-        sys_sendto(c, m.as_ptr(), m.len(), 0, sa.b.as_ptr(), sa.len);
+        sys_sendto(c, m, 0, &sa.b[..sa.len as usize]);
     }
     let mut buf = [0u8; 16];
-    t.eq(
-        b"FIONREAD first",
-        ioctl_int(srv, FIONREAD as u64).1 as i64,
-        1,
-    );
+    t.eq(b"FIONREAD first", i64::from(ioctl_int(srv, FIONREAD).1), 1);
     for want in 1..=3 {
         t.eq(b"boundary", recv(srv, &mut buf, 0), want);
     }
-    sys_sendto(c, b"0123456789".as_ptr(), 10, 0, sa.b.as_ptr(), sa.len);
+    sys_sendto(c, b"0123456789", 0, &sa.b[..sa.len as usize]);
     let mut ctl = [0u8; 8];
     let (r, fl, _) = recv_msg(srv, &mut buf[..4], &mut ctl, 0);
     t.eq(b"truncated", r, 4);
-    t.ok(b"MSG_TRUNC flag", fl & MSG_TRUNC != 0, fl as i64);
-    sys_sendto(c, b"0123456789".as_ptr(), 10, 0, sa.b.as_ptr(), sa.len);
+    t.ok(b"MSG_TRUNC flag", fl & MSG_TRUNC != 0, i64::from(fl));
+    sys_sendto(c, b"0123456789", 0, &sa.b[..sa.len as usize]);
     t.eq(
         b"MSG_TRUNC real length",
         recv(srv, &mut buf[..4], MSG_TRUNC),
@@ -964,21 +936,21 @@ fn test_dgram() {
     let x = sun_path(b"/tmp/ux_nowhere");
     t.eq(
         b"ENOENT",
-        sys_sendto(c, b"x".as_ptr(), 1, 0, x.b.as_ptr(), x.len),
+        sys_sendto(c, b"x", 0, &x.b[..x.len as usize]),
         ENOENT,
     );
     let y = sun_abs(b"hk-ux-nobody");
     t.eq(
         b"ECONNREFUSED",
-        sys_sendto(c, b"x".as_ptr(), 1, 0, y.b.as_ptr(), y.len),
+        sys_sendto(c, b"x", 0, &y.b[..y.len as usize]),
         ECONNREFUSED,
     );
     t.eq(b"ENOTCONN", send(c, b"x", 0), ENOTCONN_);
     let big = [0u8; 8192];
-    setint(c, SOL_SOCKET, SO_SNDBUF, 1024);
+    setint(c, SO_SNDBUF, 1024);
     t.eq(
         b"EMSGSIZE",
-        sys_sendto(c, big.as_ptr(), 8192, 0, sa.b.as_ptr(), sa.len),
+        sys_sendto(c, &big, 0, &sa.b[..sa.len as usize]),
         EMSGSIZE,
     );
     // srv connected to another socket refuses c
@@ -989,19 +961,19 @@ fn test_dgram() {
     let c2 = ux(SOCK_DGRAM);
     t.eq(
         b"EPERM",
-        sys_sendto(c2, b"x".as_ptr(), 1, 0, sa.b.as_ptr(), sa.len),
+        sys_sendto(c2, b"x", 0, &sa.b[..sa.len as usize]),
         EPERM,
     );
     t.eq(
         b"from peer ok",
-        sys_sendto(other, b"y".as_ptr(), 1, 0, sa.b.as_ptr(), sa.len),
+        sys_sendto(other, b"y", 0, &sa.b[..sa.len as usize]),
         1,
     );
     let unspec = [0u8; 2];
-    t.eq(b"AF_UNSPEC", sys_connect(srv, unspec.as_ptr(), 2), 0);
+    t.eq(b"AF_UNSPEC", sys_connect(srv, &unspec), 0);
     t.eq(
         b"after disconnect",
-        sys_sendto(c2, b"x".as_ptr(), 1, 0, sa.b.as_ptr(), sa.len),
+        sys_sendto(c2, b"x", 0, &sa.b[..sa.len as usize]),
         1,
     );
     for f in [srv, c, other, c2] {
@@ -1014,9 +986,9 @@ fn test_dgram() {
 /// then EAGAIN (and no POLLOUT for a connected sender) until it reads
 fn test_dgram_queue() {
     let mut t = T::new(b"UNIX_DGRAM_QUEUE");
-    let f = sys_open(b"/proc/sys/net/unix/max_dgram_qlen\0".as_ptr(), O_RDONLY, 0) as i32;
+    let f = sys_open(c"/proc/sys/net/unix/max_dgram_qlen", O_RDONLY, 0) as i32;
     let mut v = [0u8; 8];
-    let n = sys_read(f as u64, v.as_mut_ptr(), 8);
+    let n = sys_read(f as u64, &mut v);
     close(f);
     t.ok(b"max_dgram_qlen 10", n == 3 && &v[..3] == b"10\n", n);
     let sa = sun_abs(b"hk-ux-q");
@@ -1040,7 +1012,7 @@ fn test_dgram_queue() {
     t.ok(
         b"POLLOUT after read",
         n == 1 && ev & POLLOUT != 0,
-        ev as i64,
+        i64::from(ev),
     );
     t.eq(b"room again", send(c, b"m", MSG_DONTWAIT), 1);
     // A blocked sender is woken by the reader (child reads after 100 ms)
@@ -1065,7 +1037,7 @@ fn test_dgram_queue() {
     t.ok(
         b"poll woken",
         n == 1 && ev & POLLOUT != 0 && now_ms() - t0 < 4000,
-        ev as i64,
+        i64::from(ev),
     );
     wait_status(pid);
     for f in [srv, c] {
@@ -1090,13 +1062,13 @@ fn test_dgram_peer_wake() {
     while send(c, b"m", MSG_DONTWAIT) == 1 {}
     let ep = sys_epoll_create1(0) as i32;
     let e = EpollEvent::new(EPOLLOUT | EPOLLET, 7);
-    t.eq(b"epoll add", sys_epoll_ctl(ep, EPOLL_CTL_ADD, c, &e), 0);
-    let mut out = [EpollEvent::empty(); 1];
     t.eq(
-        b"not writable",
-        sys_epoll_wait(ep, out.as_mut_ptr(), 1, 0),
+        b"epoll add",
+        sys_epoll_ctl(ep, EPOLL_CTL_ADD, c, Some(&e)),
         0,
     );
+    let mut out = [EpollEvent::empty(); 1];
+    t.eq(b"not writable", sys_epoll_wait(ep, &mut out, 0), 0);
     let pid = sys_fork();
     if pid == 0 {
         msleep(100);
@@ -1104,7 +1076,7 @@ fn test_dgram_peer_wake() {
         recv(srv, &mut buf, 0);
         sys_exit(0);
     }
-    t.eq(b"woken", sys_epoll_wait(ep, out.as_mut_ptr(), 1, 5000), 1);
+    t.eq(b"woken", sys_epoll_wait(ep, &mut out, 5000), 1);
     wait_status(pid);
     while send(c, b"m", MSG_DONTWAIT) == 1 {}
     t.eq(b"full", poll1(c, POLLOUT, 0).0, 0);
@@ -1126,12 +1098,12 @@ fn test_seqpacket() {
     let l = listener(SOCK_SEQPACKET, &a, 5);
     let c = ux(SOCK_SEQPACKET);
     t.eq(b"connect", uconnect(c, &a), 0);
-    let s = sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+    let s = sys_accept(l) as i32;
     for m in [&b"a"[..], b"bb", b"ccc"] {
         send(c, m, 0);
     }
     let mut buf = [0u8; 16];
-    t.eq(b"FIONREAD sum", ioctl_int(s, FIONREAD as u64).1 as i64, 6);
+    t.eq(b"FIONREAD sum", i64::from(ioctl_int(s, FIONREAD).1), 6);
     for want in 1..=3 {
         t.eq(b"boundary", recv(s, &mut buf, 0), want);
     }
@@ -1173,24 +1145,28 @@ fn test_epipe() {
         sys_exit(3);
     }
     let st = wait_status(pid);
-    t.eq(b"killed by SIGPIPE", (st & 0x7f) as i64, SIGPIPE as i64);
+    t.eq(
+        b"killed by SIGPIPE",
+        i64::from(st & 0x7f),
+        i64::from(SIGPIPE),
+    );
     let pid = sys_fork();
     if pid == 0 {
         let (s1, s2) = pair(SOCK_SEQPACKET);
         close(s2);
         sys_exit(if send(s1, b"x", 0) == EPIPE { 0 } else { 1 });
     }
-    t.eq(b"seqpacket no SIGPIPE", wait_status(pid) as i64, 0);
+    t.eq(b"seqpacket no SIGPIPE", i64::from(wait_status(pid)), 0);
     let pid = sys_fork();
     if pid == 0 {
-        sigpipe(SIG_IGN);
+        sigpipe(SigAction::IGN);
         let (a, b) = pair(SOCK_STREAM);
         close(b);
         let r = send(a, b"x", 0);
-        sigpipe(SIG_DFL);
+        sigpipe(SigAction::DFL);
         sys_exit(if r == EPIPE { 0 } else { 1 });
     }
-    t.eq(b"ignored", wait_status(pid) as i64, 0);
+    t.eq(b"ignored", i64::from(wait_status(pid)), 0);
     // A datagram peer that went away: ECONNREFUSED once, then ENOTCONN
     let (a, b) = pair(SOCK_DGRAM);
     close(b);
@@ -1229,10 +1205,10 @@ fn test_scm_rights() {
     let mut t = T::new(b"UNIX_SCM_RIGHTS");
     let (a, b) = pair(SOCK_DGRAM);
     let mut p = [0i32; 2];
-    sys_pipe(p.as_mut_ptr());
+    sys_pipe(&mut p);
     t.eq(b"send", send_fds(a, b"f", &[p[0]]), 1);
     close(p[0]);
-    sys_write(p[1] as u64, b"hello".as_ptr(), 5);
+    sys_write(p[1] as u64, b"hello");
     let mut buf = [0u8; 8];
     let mut ctl = [0u8; 64];
     let (r, fl, clen) = recv_msg(b, &mut buf, &mut ctl, 0);
@@ -1241,12 +1217,12 @@ fn test_scm_rights() {
     t.ok(
         b"one fd",
         fd >= 0 && n == 1 && fl & MSG_CTRUNC == 0,
-        fl as i64,
+        i64::from(fl),
     );
     t.eq(b"no cloexec", sys_fcntl(fd, F_GETFD, 0), 0);
     let mut data = [0u8; 8];
-    t.eq(b"read pipe", sys_read(fd as u64, data.as_mut_ptr(), 8), 5);
-    t.ok(b"pipe data", &data[..5] == b"hello", data[0] as i64);
+    t.eq(b"read pipe", sys_read(fd as u64, &mut data), 5);
+    t.ok(b"pipe data", &data[..5] == b"hello", i64::from(data[0]));
     send_fds(a, b"g", &[p[1]]);
     let (_, _, clen) = recv_msg(b, &mut buf, &mut ctl, MSG_CMSG_CLOEXEC);
     let (fd2, _) = got_fds(&ctl, clen);
@@ -1259,8 +1235,8 @@ fn test_scm_rights() {
     let (_, _, clen) = recv_msg(b, &mut buf, &mut big, 0);
     let d = cmsg_find(&big, clen, SOL_SOCKET, SCM_RIGHTS).unwrap_or(&[]);
     t.eq(b"253 fds", (d.len() / 4) as i64, 253);
-    for c in d.chunks_exact(4) {
-        close(i32::from_ne_bytes(c.try_into().unwrap()));
+    for c in d.as_chunks::<4>().0 {
+        close(i32::from_ne_bytes(*c));
     }
     // MSG_PEEK duplicates the files; the real read gets them again
     send_fds(a, b"p", &[p[1]]);
@@ -1268,7 +1244,7 @@ fn test_scm_rights() {
     let (pk, _) = got_fds(&ctl, clen);
     let (_, _, clen) = recv_msg(b, &mut buf, &mut ctl, 0);
     let (rd, _) = got_fds(&ctl, clen);
-    t.ok(b"peek fds", pk >= 0 && rd >= 0 && pk != rd, pk as i64);
+    t.ok(b"peek fds", pk >= 0 && rd >= 0 && pk != rd, i64::from(pk));
     for f in [a, b, p[1], fd, fd2, pk, rd] {
         close(f);
     }
@@ -1282,10 +1258,10 @@ fn test_ctrunc() {
     let mut t = T::new(b"UNIX_CTRUNC");
     let pid = sys_fork();
     if pid == 0 {
-        sigpipe(SIG_IGN);
+        sigpipe(SigAction::IGN);
         let (a, b) = pair(SOCK_STREAM);
         let mut p = [0i32; 2];
-        sys_pipe(p.as_mut_ptr());
+        sys_pipe(&mut p);
         if send_fds(a, b"x", &[p[0], p[0], p[0]]) != 1 {
             sys_exit(1);
         }
@@ -1307,10 +1283,10 @@ fn test_ctrunc() {
         }
         close(p[0]);
         close(fd);
-        let w = sys_write(p[1] as u64, b"z".as_ptr(), 1);
+        let w = sys_write(p[1] as u64, b"z");
         sys_exit(if w == EPIPE { 0 } else { 5 });
     }
-    t.eq(b"child", wait_status(pid) as i64, 0);
+    t.eq(b"child", i64::from(wait_status(pid)), 0);
     t.done();
 }
 
@@ -1359,7 +1335,7 @@ fn test_inflight() {
         while recv_msg(b, &mut buf, &mut ctl, MSG_DONTWAIT).0 > 0 {}
         sys_exit(if send_fds(a, b"x", &[a]) == 1 { 0 } else { 3 });
     }
-    t.eq(b"child", wait_status(pid) as i64, 0);
+    t.eq(b"child", i64::from(wait_status(pid)), 0);
     t.done();
 }
 
@@ -1371,13 +1347,13 @@ fn test_peercred() {
     let (a, b) = pair(SOCK_STREAM);
     let (r, pid, uid, gid) = peercred(a);
     t.eq(b"getsockopt", r, 0);
-    t.ok(b"pair", pid == me && uid == 0 && gid == 0, pid as i64);
+    t.ok(b"pair", pid == me && uid == 0 && gid == 0, i64::from(pid));
     let s = ux(SOCK_STREAM);
     let (_, pid, uid, gid) = peercred(s);
     t.ok(
         b"unconnected",
         pid == 0 && uid == u32::MAX && gid == u32::MAX,
-        uid as i64,
+        i64::from(uid),
     );
     let sa = sun_abs(b"hk-ux-cred");
     let l = listener(SOCK_STREAM, &sa, 5);
@@ -1393,15 +1369,15 @@ fn test_peercred() {
         recv(c, &mut b, 0);
         sys_exit(if pp == me && pu == 0 { 0 } else { 1 });
     }
-    let acc = sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+    let acc = sys_accept(l) as i32;
     let (_, cp, cu, cg) = peercred(acc);
     t.ok(
         b"accepted",
-        cp as i64 == pid && cu == USER && cg == USER,
-        cp as i64,
+        i64::from(cp) == pid && cu == USER && cg == USER,
+        i64::from(cp),
     );
     close(acc);
-    t.eq(b"child", wait_status(pid) as i64, 0);
+    t.eq(b"child", i64::from(wait_status(pid)), 0);
     for f in [a, b, s, l] {
         close(f);
     }
@@ -1415,7 +1391,7 @@ const PG_SORTED: [u32; 3] = [3, 7, 1000];
 /// connect capture them; still reported after the groups change
 fn peergroups_child(sa: &Sun) -> u64 {
     let g = [1000u32, 7, 3];
-    if sys_setgroups(3, g.as_ptr()) != 0 {
+    if sys_setgroups(&g) != 0 {
         return 90;
     }
     let (_a, b) = pair(SOCK_STREAM);
@@ -1423,7 +1399,7 @@ fn peergroups_child(sa: &Sun) -> u64 {
     if uconnect(c, sa) != 0 {
         return 91;
     }
-    if sys_setgroups(0, core::ptr::null()) != 0 {
+    if sys_setgroups(&[]) != 0 {
         return 92;
     }
     let mut buf = [0u8; 16];
@@ -1450,27 +1426,27 @@ fn test_peergroups() {
     // A child that fails before connecting must not hang the accept
     if poll1(l, POLLIN, 10_000).0 != 1 {
         hk_syscall::sys_kill(pid, hk_syscall::SIGKILL);
-        t.ok(b"connect", false, wait_status(pid) as i64);
+        t.ok(b"connect", false, i64::from(wait_status(pid)));
         close(l);
         return t.done();
     }
-    let acc = sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+    let acc = sys_accept(l) as i32;
     let mut buf = [0u8; 16];
     let (r, len) = peergroups(acc, &mut buf, 16);
     t.eq(b"accepted", r, 0);
     t.ok(
         b"list",
         len == 12 && gids_are(&buf[..12], &PG_SORTED),
-        len as i64,
+        i64::from(len),
     );
     let (r, len) = peergroups(acc, &mut buf, 4);
     t.eq(b"short", r, ERANGE);
-    t.eq(b"short len", len as i64, 12);
+    t.eq(b"short len", i64::from(len), 12);
     let (r, len) = peergroups(acc, &mut buf, 0);
     t.eq(b"zero", r, ERANGE);
-    t.eq(b"zero len", len as i64, 12);
+    t.eq(b"zero len", i64::from(len), 12);
     send(acc, b"x", 0);
-    t.eq(b"child", wait_status(pid) as i64, 0);
+    t.eq(b"child", i64::from(wait_status(pid)), 0);
     let s = ux(SOCK_STREAM);
     t.eq(b"unconnected", peergroups(s, &mut buf, 16).0, ENODATA);
     let u = sys_socket(hk_syscall::AF_INET, SOCK_DGRAM, 0) as i32;
@@ -1490,12 +1466,12 @@ fn test_peergroups() {
 fn test_creds_userns() {
     let mut t = T::new(b"UNIX_CREDS_USERNS");
     let (a, b) = pair(SOCK_DGRAM);
-    setint(b, SOL_SOCKET, SO_PASSCRED, 1);
+    setint(b, SO_PASSCRED, 1);
     let pid = sys_fork();
     if pid == 0 {
         sys_exit(creds_userns_child(a, b));
     }
-    t.eq(b"child", wait_status(pid) as i64, 0);
+    t.eq(b"child", i64::from(wait_status(pid)), 0);
     close(a);
     close(b);
     t.done();
@@ -1532,7 +1508,7 @@ fn test_scm_creds() {
     let mut t = T::new(b"UNIX_SCM_CREDS");
     let me = sys_getpid() as i32;
     let (a, b) = pair(SOCK_DGRAM);
-    setint(b, SOL_SOCKET, SO_PASSCRED, 1);
+    setint(b, SO_PASSCRED, 1);
     send(a, b"x", 0);
     let mut buf = [0u8; 4];
     let mut ctl = [0u8; 64];
@@ -1629,7 +1605,7 @@ fn test_scm_creds() {
         }
         sys_exit(0);
     }
-    t.eq(b"non-root spoof", wait_status(pid) as i64, 0);
+    t.eq(b"non-root spoof", i64::from(wait_status(pid)), 0);
     let (_, _, clen) = recv_msg(b, &mut buf, &mut ctl, 0);
     let c = cmsg_find(&ctl, clen, SOL_SOCKET, SCM_CREDENTIALS);
     t.ok(
@@ -1641,7 +1617,7 @@ fn test_scm_creds() {
     send(a, b"x", 0);
     let mut none = [0u8; 0];
     let (_, fl, _) = recv_msg(b, &mut buf, &mut none, 0);
-    t.ok(b"CTRUNC", fl & MSG_CTRUNC != 0, fl as i64);
+    t.ok(b"CTRUNC", fl & MSG_CTRUNC != 0, i64::from(fl));
     close(a);
     close(b);
     t.done();
@@ -1652,30 +1628,30 @@ fn test_poll() {
     let mut t = T::new(b"UNIX_POLL");
     let all = POLLIN | POLLOUT | POLLRDHUP;
     let (a, b) = pair(SOCK_STREAM);
-    t.eq(b"idle", poll1(a, all, 0).1 as i64, POLLOUT as i64);
+    t.eq(b"idle", i64::from(poll1(a, all, 0).1), i64::from(POLLOUT));
     send(b, b"x", 0);
     t.eq(
         b"readable",
-        poll1(a, all, 0).1 as i64,
-        (POLLIN | POLLOUT) as i64,
+        i64::from(poll1(a, all, 0).1),
+        i64::from(POLLIN | POLLOUT),
     );
     sys_shutdown(b, SHUT_WR);
     t.eq(
         b"RDHUP",
-        poll1(a, all, 0).1 as i64,
-        (POLLIN | POLLOUT | POLLRDHUP) as i64,
+        i64::from(poll1(a, all, 0).1),
+        i64::from(POLLIN | POLLOUT | POLLRDHUP),
     );
     close(b);
     t.eq(
         b"HUP",
-        poll1(a, all, 0).1 as i64,
-        (POLLIN | POLLOUT | POLLRDHUP | POLLHUP) as i64,
+        i64::from(poll1(a, all, 0).1),
+        i64::from(POLLIN | POLLOUT | POLLRDHUP | POLLHUP),
     );
     let s = ux(SOCK_STREAM);
     t.eq(
         b"unconnected",
-        poll1(s, all, 0).1 as i64,
-        (POLLOUT | POLLHUP) as i64,
+        i64::from(poll1(s, all, 0).1),
+        i64::from(POLLOUT | POLLHUP),
     );
     let sa = sun_abs(b"hk-ux-poll");
     let l = listener(SOCK_STREAM, &sa, 5);
@@ -1684,8 +1660,8 @@ fn test_poll() {
     uconnect(c, &sa);
     t.eq(
         b"listener pending",
-        poll1(l, all, 0).1 as i64,
-        POLLIN as i64,
+        i64::from(poll1(l, all, 0).1),
+        i64::from(POLLIN),
     );
     for f in [a, s, l, c] {
         close(f);
@@ -1702,12 +1678,12 @@ fn test_proc() {
     let l = listener(SOCK_STREAM, &sun_path(p), 5);
     let d = ux(SOCK_DGRAM);
     ubind(d, &sun_abs(b"hk-ux-proc"));
-    let f = sys_open(b"/proc/net/unix\0".as_ptr(), O_RDONLY, 0) as i32;
-    t.ok(b"open", f >= 0, f as i64);
+    let f = sys_open(c"/proc/net/unix", O_RDONLY, 0) as i32;
+    t.ok(b"open", f >= 0, i64::from(f));
     let mut buf = [0u8; 8192];
     let mut n = 0;
     loop {
-        let r = sys_read(f as u64, buf[n..].as_mut_ptr(), (buf.len() - n) as u64);
+        let r = sys_read(f as u64, &mut buf[n..]);
         if r <= 0 || n + r as usize >= buf.len() {
             break;
         }
@@ -1758,11 +1734,11 @@ fn test_proc_big() {
             t.ok(b"bind", false, i as i64);
         }
     }
-    let f = sys_open(b"/proc/net/unix\0".as_ptr(), O_RDONLY, 0) as i32;
+    let f = sys_open(c"/proc/net/unix", O_RDONLY, 0) as i32;
     let buf = &mut [0u8; 32768];
     let mut n = 0;
     loop {
-        let r = sys_read(f as u64, buf[n..].as_mut_ptr(), (buf.len() - n) as u64);
+        let r = sys_read(f as u64, &mut buf[n..]);
         if r <= 0 {
             break;
         }

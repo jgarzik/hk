@@ -3,7 +3,7 @@ name = "hk-mod-ahci"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Loadable PCI AHCI 1.x SATA driver module (ahci.ko)"
+description = "Loadable AHCI 1.x SATA driver module (ahci.ko)"
 
 [lib]
 path = "lib.rs"

@@ -4,6 +4,8 @@
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::{linux_at_least, println};
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
     O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR, Statx, sys_chdir, sys_close, sys_mkdir, sys_mount,
     sys_open, sys_read, sys_readlink, sys_rmdir, sys_statx, sys_umount2, sys_unlink, sys_write,
@@ -15,12 +17,12 @@ const STATX_MNT_ID: u32 = 0x1000;
 const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
 
 pub fn run_tests() {
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777); // hk boots without /tmp
-    let mi = b"/tmp/mi\0";
-    sys_mkdir(mi.as_ptr(), 0o755);
-    if sys_mount(b"none\0".as_ptr(), mi.as_ptr(), b"ramfs\0".as_ptr(), 0, 0) != 0 {
+    sys_mkdir(c"/tmp", 0o1777); // hk boots without /tmp
+    let mi = c"/tmp/mi";
+    sys_mkdir(mi, 0o755);
+    if sys_mount(Some(c"none"), mi, Some(c"ramfs"), 0, None) != 0 {
         println(b"MOUNTINFO:FAIL mount");
-        sys_rmdir(mi.as_ptr());
+        sys_rmdir(mi);
         return;
     }
     let id = mountinfo_id(b"/tmp/mi");
@@ -30,25 +32,25 @@ pub fn run_tests() {
     report_r(b"FDINFO_FIELDS", check_fdinfo(id));
     report_r(b"PROC_CWD_ROOT", check_cwd_root());
     report_r(b"KTHREAD_ROOT", check_kthread_root());
-    sys_chdir(b"/\0".as_ptr());
-    sys_unlink(b"/tmp/mi/f\0".as_ptr());
-    sys_umount2(mi.as_ptr(), 0);
-    sys_rmdir(mi.as_ptr());
+    sys_chdir(c"/");
+    sys_unlink(c"/tmp/mi/f");
+    sys_umount2(mi, 0);
+    sys_rmdir(mi);
 }
 
 /// Read a whole (small) file
-pub fn slurp_pub(path: &[u8], buf: &mut [u8]) -> usize {
+pub fn slurp_pub(path: &CStr, buf: &mut [u8]) -> usize {
     slurp(path, buf)
 }
 
-fn slurp(path: &[u8], buf: &mut [u8]) -> usize {
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+fn slurp(path: &CStr, buf: &mut [u8]) -> usize {
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         return 0;
     }
     let mut n = 0;
     while n < buf.len() {
-        let r = sys_read(fd as u64, buf[n..].as_mut_ptr(), (buf.len() - n) as u64);
+        let r = sys_read(fd as u64, &mut buf[n..]);
         if r <= 0 {
             break;
         }
@@ -67,7 +69,7 @@ fn num(s: &[u8]) -> Option<u64> {
         if !c.is_ascii_digit() {
             return None;
         }
-        v = v * 10 + (c - b'0') as u64;
+        v = v * 10 + u64::from(c - b'0');
     }
     Some(v)
 }
@@ -80,7 +82,7 @@ fn line_for<'a>(text: &'a [u8], mp: &[u8]) -> Option<&'a [u8]> {
 
 fn mountinfo_id(mp: &[u8]) -> u64 {
     let mut buf = [0u8; 8192];
-    let n = slurp(b"/proc/self/mountinfo\0", &mut buf);
+    let n = slurp(c"/proc/self/mountinfo", &mut buf);
     line_for(&buf[..n], mp)
         .and_then(|l| l.split(|&c| c == b' ').next())
         .and_then(num)
@@ -93,7 +95,7 @@ fn mountinfo_id(mp: &[u8]) -> u64 {
 /// before, the rootfs was mount 1 and its own parent.
 fn check_rootfs() -> R {
     let mut buf = [0u8; 8192];
-    let n = slurp(b"/proc/self/mountinfo\0", &mut buf);
+    let n = slurp(c"/proc/self/mountinfo", &mut buf);
     let line = buf[..n].split(|&c| c == b'\n').next().unwrap_or(b"");
     let f: [&[u8]; 5] = {
         let mut it = line.split(|&c| c == b' ');
@@ -121,7 +123,7 @@ fn check_rootfs() -> R {
 /// major:minor, root "/", options from "rw", then "- ramfs none rw"
 fn check_mountinfo(id: u64) -> R {
     let mut buf = [0u8; 8192];
-    let n = slurp(b"/proc/self/mountinfo\0", &mut buf);
+    let n = slurp(c"/proc/self/mountinfo", &mut buf);
     let text = &buf[..n];
     check(b"read", n > 0, 0)?;
     let line = line_for(text, b"/tmp/mi").ok_or((&b"no line"[..], 0))?;
@@ -150,22 +152,22 @@ fn check_mountinfo(id: u64) -> R {
     check(b"type source", tail.starts_with(b"ramfs none rw"), 0)?;
     // /proc/mounts is a link to self/mounts, which lists it too
     let mut l = [0u8; 32];
-    let r = sys_readlink(b"/proc/mounts\0".as_ptr(), l.as_mut_ptr(), l.len() as u64);
+    let r = sys_readlink(c"/proc/mounts", &mut l);
     check(
         b"/proc/mounts link",
         r == 11 && l[..11] == *b"self/mounts",
         r,
     )?;
-    let n = slurp(b"/proc/self/mounts\0", &mut buf);
+    let n = slurp(c"/proc/self/mounts", &mut buf);
     let listed = buf[..n]
         .split(|&c| c == b'\n')
         .any(|l| l.starts_with(b"none /tmp/mi ramfs rw"));
     check(b"self/mounts", listed, n as i64)
 }
 
-fn statx(path: &[u8], mask: u32) -> Result<Statx, i64> {
+fn statx(path: &CStr, mask: u32) -> Result<Statx, i64> {
     let mut st = Statx::default();
-    match sys_statx(AT_FDCWD, path.as_ptr(), 0, mask, &mut st) {
+    match sys_statx(AT_FDCWD, path, 0, mask, &mut st) {
         0 => Ok(st),
         e => Err(e),
     }
@@ -174,14 +176,18 @@ fn statx(path: &[u8], mask: u32) -> Result<Statx, i64> {
 /// statx always reports the mount id; the unique one (from 2^31) when
 /// asked for it
 fn check_statx(id: u64) -> R {
-    let st = statx(b"/tmp/mi\0", STATX_INO).map_err(|e| (&b"statx"[..], e))?;
-    check(b"mask", st.stx_mask & STATX_MNT_ID != 0, st.stx_mask as i64)?;
+    let st = statx(c"/tmp/mi", STATX_INO).map_err(|e| (&b"statx"[..], e))?;
+    check(
+        b"mask",
+        st.stx_mask & STATX_MNT_ID != 0,
+        i64::from(st.stx_mask),
+    )?;
     check(b"mnt_id", st.stx_mnt_id == id, st.stx_mnt_id as i64)?;
-    let u = statx(b"/tmp/mi\0", STATX_MNT_ID_UNIQUE).map_err(|e| (&b"statx unique"[..], e))?;
+    let u = statx(c"/tmp/mi", STATX_MNT_ID_UNIQUE).map_err(|e| (&b"statx unique"[..], e))?;
     check(
         b"unique mask",
         u.stx_mask & STATX_MNT_ID_UNIQUE != 0,
-        u.stx_mask as i64,
+        i64::from(u.stx_mask),
     )?;
     // Above 2^31 (Linux 6.11+, hk) or 2^32 (older): never a reused id
     check(
@@ -204,7 +210,7 @@ pub fn octal(s: &[u8]) -> Option<u64> {
         if !(b'0'..=b'7').contains(&c) {
             return None;
         }
-        v = v * 8 + (c - b'0') as u64;
+        v = v * 8 + u64::from(c - b'0');
     }
     Some(v)
 }
@@ -212,34 +218,21 @@ pub fn octal(s: &[u8]) -> Option<u64> {
 /// fdinfo: pos, flags (octal with a leading 0, O_CLOEXEC included),
 /// mnt_id, ino
 fn check_fdinfo(id: u64) -> R {
-    let fd = sys_open(b"/tmp/mi/f\0".as_ptr(), O_CREAT | O_RDWR | O_CLOEXEC, 0o644);
+    let fd = sys_open(c"/tmp/mi/f", O_CREAT | O_RDWR | O_CLOEXEC, 0o644);
     check(b"open", fd >= 0, fd)?;
-    sys_write(fd as u64, b"hello".as_ptr(), 5);
-    let mut path = *b"/proc/self/fdinfo/\0\0\0\0";
-    let mut d = [0u8; 4];
-    let (mut v, mut k) = (fd as u32, 0);
-    loop {
-        d[k] = b'0' + (v % 10) as u8;
-        k += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    for i in 0..k {
-        path[18 + i] = d[k - 1 - i];
-    }
+    sys_write(fd as u64, b"hello");
+    let path: Path = Path::new().with(b"/proc/self/fdinfo/").with(fd);
     let mut buf = [0u8; 512];
     let n = slurp(&path, &mut buf);
     sys_close(fd as u64);
     let t = &buf[..n];
-    let st = statx(b"/tmp/mi/f\0", STATX_INO).map_err(|e| (&b"statx"[..], e))?;
+    let st = statx(c"/tmp/mi/f", STATX_INO).map_err(|e| (&b"statx"[..], e))?;
     check(b"pos", field(t, b"pos") == Some(b"5"), n as i64)?;
     let flags = field(t, b"flags").ok_or((&b"flags"[..], 0))?;
     check(b"flags leading 0", flags.first() == Some(&b'0'), 0)?;
     let f = octal(flags).ok_or((&b"flags octal"[..], 0))?;
-    check(b"flags cloexec", f & O_CLOEXEC as u64 != 0, f as i64)?;
-    check(b"flags rdwr", f & 3 == O_RDWR as u64, f as i64)?;
+    check(b"flags cloexec", f & u64::from(O_CLOEXEC) != 0, f as i64)?;
+    check(b"flags rdwr", f & 3 == u64::from(O_RDWR), f as i64)?;
     check(b"mnt_id", field(t, b"mnt_id").and_then(num) == Some(id), 0)?;
     check(
         b"ino",
@@ -260,59 +253,27 @@ fn check_kthread_root() -> R {
         let mut want = [b'/'; 64];
         let mut wn = 1;
         if !linux_at_least(7, 3) {
-            let mut p1 = [0u8; 32];
-            let n = proc_path(&mut p1, 1, link);
-            let r = sys_readlink(p1[..n].as_ptr(), want.as_mut_ptr(), want.len() as u64);
+            let r = sys_readlink(&proc_path(1, link), &mut want);
             check(b"pid 1", r > 0, r)?;
             wn = r as usize;
         }
-        let mut path = [0u8; 32];
-        let n = proc_path(&mut path, pid, link);
         let mut b = [0u8; 64];
-        let r = sys_readlink(path[..n].as_ptr(), b.as_mut_ptr(), b.len() as u64);
+        let r = sys_readlink(&proc_path(pid, link), &mut b);
         check(link, r == wn as i64 && b[..wn] == want[..wn], r)?;
     }
     Ok(())
 }
 
-/// "/proc/<pid>/<what>\0" in `out`; its length with the NUL
-fn proc_path(out: &mut [u8; 32], pid: u32, what: &[u8]) -> usize {
-    let mut n = 0;
-    for &c in b"/proc/".iter() {
-        out[n] = c;
-        n += 1;
-    }
-    let mut d = [0u8; 10];
-    let (mut v, mut k) = (pid, 0);
-    loop {
-        d[k] = b'0' + (v % 10) as u8;
-        k += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    for i in (0..k).rev() {
-        out[n] = d[i];
-        n += 1;
-    }
-    out[n] = b'/';
-    n += 1;
-    for &c in what {
-        out[n] = c;
-        n += 1;
-    }
-    out[n] = 0;
-    n + 1
+/// /proc/<pid>/<what>
+fn proc_path(pid: u32, what: &[u8]) -> Path {
+    Path::new().with(b"/proc/").with(pid).with(b"/").with(what)
 }
 
 /// PF_KTHREAD in /proc/<pid>/stat's flags, the 9th field
 fn is_kthread(pid: u32) -> bool {
     const PF_KTHREAD: u64 = 0x0020_0000;
-    let mut path = [0u8; 32];
-    let n = proc_path(&mut path, pid, b"stat");
     let mut buf = [0u8; 512];
-    let len = slurp(&path[..n], &mut buf);
+    let len = slurp(&proc_path(pid, b"stat"), &mut buf);
     let Some(end) = buf[..len].iter().rposition(|&c| c == b')') else {
         return false;
     };
@@ -326,14 +287,10 @@ fn is_kthread(pid: u32) -> bool {
 
 /// /proc/self/cwd and root name the cwd and root
 fn check_cwd_root() -> R {
-    check(b"chdir", sys_chdir(b"/tmp/mi\0".as_ptr()) == 0, -1)?;
+    check(b"chdir", sys_chdir(c"/tmp/mi") == 0, -1)?;
     let mut b = [0u8; 64];
-    let r = sys_readlink(b"/proc/self/cwd\0".as_ptr(), b.as_mut_ptr(), b.len() as u64);
+    let r = sys_readlink(c"/proc/self/cwd", &mut b);
     check(b"cwd", r == 7 && b[..7] == *b"/tmp/mi", r)?;
-    let r = sys_readlink(
-        b"/proc/self/root\0".as_ptr(),
-        b.as_mut_ptr(),
-        b.len() as u64,
-    );
+    let r = sys_readlink(c"/proc/self/root", &mut b);
     check(b"root", r == 1 && b[0] == b'/', r)
 }

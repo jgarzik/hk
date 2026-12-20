@@ -16,50 +16,66 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
+use core::ffi::{CStr, c_char};
 use core::ptr;
-use hk_syscall::{RLIMIT_STACK, RLimit, sys_execve, sys_exit, sys_fork, sys_setrlimit, sys_wait4};
+use hk_syscall::{
+    Anon, RLIMIT_STACK, RLimit, SYS_EXECVE, sys_exit, sys_fork, sys_setrlimit, sys_wait4, syscall6,
+};
 
 const E2BIG: i64 = 7;
 const MAX_ARG_STRLEN: usize = 32 * 4096;
-const BUSYBOX: &[u8] = b"/bin/busybox\0";
+const BUSYBOX: &CStr = c"/bin/busybox";
 const MANY: usize = 2000;
 
-/// Argument bytes, shared by the cases (NUL-terminated where a case
-/// ends a string); each case runs in its own child
-static mut BIG: [u8; MAX_ARG_STRLEN + 1] = [b'a'; MAX_ARG_STRLEN + 1];
-static mut ARGV: [*const u8; MANY + 1] = [ptr::null(); MANY + 1];
+/// An argv of up to `MANY` strings
+///
+/// # Invariants
+/// `ptrs[..n]` are strings that live as long as the program, the rest NULL.
+struct Argv {
+    ptrs: [*const c_char; MANY + 1],
+    n: usize,
+}
+
+impl Argv {
+    fn new() -> Self {
+        Self {
+            ptrs: [ptr::null(); MANY + 1],
+            n: 0,
+        }
+    }
+
+    fn push(&mut self, s: &'static CStr) {
+        assert!(self.n < MANY);
+        self.ptrs[self.n] = s.as_ptr();
+        self.n += 1;
+    }
+}
 
 pub fn run_tests() {
     argc0(b"EXEC_ARGC0_NULL", false);
     argc0(b"EXEC_ARGC0_EMPTY", true);
     // sh -c SCRIPT $0 ARGS...: $# counts ARGS
     case(b"EXEC_ARGS_MANY", 0, |argv| {
-        argv[0] = b"sh\0".as_ptr();
-        argv[1] = b"-c\0".as_ptr();
-        argv[2] = b"[ $# -eq 1996 ]\0".as_ptr();
-        for a in argv.iter_mut().take(MANY).skip(3) {
-            *a = b"x\0".as_ptr();
+        for s in [c"sh", c"-c", c"[ $# -eq 1996 ]"] {
+            argv.push(s);
         }
-        MANY
+        for _ in 3..MANY {
+            argv.push(c"x");
+        }
     });
     case(b"EXEC_ARGS_100K", 0, |argv| {
-        let big = big(100 * 1024);
-        argv[..5].copy_from_slice(&[
-            b"sh\0".as_ptr(),
-            b"-c\0".as_ptr(),
-            b"[ ${#1} -eq 102400 ]\0".as_ptr(),
-            b"sh\0".as_ptr(),
-            big,
-        ]);
-        5
+        for s in [c"sh", c"-c", c"[ ${#1} -eq 102400 ]", c"sh"] {
+            argv.push(s);
+        }
+        argv.push(big(100 * 1024));
     });
     case(b"EXEC_ARGS_STRLEN_MAX", 0, |argv| {
-        argv[..2].copy_from_slice(&[b"true\0".as_ptr(), big(MAX_ARG_STRLEN - 1)]);
-        2
+        argv.push(c"true");
+        argv.push(big(MAX_ARG_STRLEN - 1));
     });
     case(b"EXEC_ARGS_STRLEN_OVER", E2BIG, |argv| {
-        argv[..2].copy_from_slice(&[b"true\0".as_ptr(), big(MAX_ARG_STRLEN)]);
-        2
+        argv.push(c"true");
+        argv.push(big(MAX_ARG_STRLEN));
     });
     let rl = || {
         let r = RLimit {
@@ -75,22 +91,30 @@ pub fn run_tests() {
 }
 
 /// `true` with `n` arguments of 100 KiB
-fn hundreds(argv: &mut [*const u8], n: usize) -> usize {
-    argv[0] = b"true\0".as_ptr();
+fn hundreds(argv: &mut Argv, n: usize) {
+    argv.push(c"true");
     let b = big(100 * 1024);
-    for a in argv.iter_mut().skip(1).take(n) {
-        *a = b;
+    for _ in 0..n {
+        argv.push(b);
     }
-    n + 1
 }
 
-/// BIG as a string of `len` bytes
-fn big(len: usize) -> *const u8 {
-    // SAFETY: only this (single-threaded) child touches BIG
-    let b = unsafe { &mut *ptr::addr_of_mut!(BIG) };
-    b.fill(b'a');
-    b[len] = 0;
-    b.as_ptr()
+/// A string of `len` bytes
+fn big(len: usize) -> &'static CStr {
+    let b = Anon::new(len + 1).expect("mmap").leak();
+    b[..len].fill(b'a');
+    CStr::from_bytes_with_nul(b).expect("one NUL")
+}
+
+/// execve with an empty environment and `argv` as it is: NULL, or more
+/// strings than `sys_execve` takes
+fn exec(path: &CStr, argv: Option<&Argv>) -> i64 {
+    let envp = [ptr::null::<u8>()];
+    let argv = argv.map_or(0, |a| a.ptrs.as_ptr() as u64);
+    let (path, envp) = (path.as_ptr() as u64, envp.as_ptr() as u64);
+    // SAFETY: execve reads its arguments only: a string and, NULL-terminated,
+    // an `Argv` (or NULL) and an empty environment
+    unsafe { syscall6(SYS_EXECVE, path, argv, envp, 0, 0, 0) }
 }
 
 /// Exec boot_tester2 with no arguments (a NULL `argv`, or an empty
@@ -98,14 +122,12 @@ fn big(len: usize) -> *const u8 {
 fn argc0(name: &[u8], array: bool) {
     let pid = sys_fork();
     if pid == 0 {
-        let empty: [*const u8; 1] = [ptr::null()];
-        let argv = if array { empty.as_ptr() } else { ptr::null() };
-        let envp: [*const u8; 1] = [ptr::null()];
-        let r = sys_execve(b"/bin/boot_tester2\0".as_ptr(), argv, envp.as_ptr());
+        let empty = Argv::new();
+        let r = exec(c"/bin/boot_tester2", array.then_some(&empty));
         sys_exit((-r) as u64 & 0xff);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     print(name);
     if st & 0x7f == 0 && (st >> 8) & 0xff == 123 {
         println(b":OK");
@@ -114,27 +136,24 @@ fn argc0(name: &[u8], array: bool) {
     }
 }
 
-fn case(name: &[u8], want: i64, build: fn(&mut [*const u8]) -> usize) {
+fn case(name: &[u8], want: i64, build: fn(&mut Argv)) {
     case_rl(name, want, || {}, build);
 }
 
 /// In a child: `setup`, then exec busybox with the argv `build` makes;
 /// the child's exit code must be `want` (0: the program's success, else
 /// the errno execve returned)
-fn case_rl(name: &[u8], want: i64, setup: fn(), build: fn(&mut [*const u8]) -> usize) {
+fn case_rl(name: &[u8], want: i64, setup: fn(), build: fn(&mut Argv)) {
     let pid = sys_fork();
     if pid == 0 {
         setup();
-        // SAFETY: only this (single-threaded) child touches ARGV
-        let argv = unsafe { &mut *ptr::addr_of_mut!(ARGV) };
-        let n = build(&mut argv[..MANY]);
-        argv[n] = ptr::null();
-        let envp: [*const u8; 1] = [ptr::null()];
-        let r = sys_execve(BUSYBOX.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        let mut argv = Argv::new();
+        build(&mut argv);
+        let r = exec(BUSYBOX, Some(&argv));
         sys_exit((-r) as u64 & 0xff);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     print(name);
     if st & 0x7f == 0 && i64::from((st >> 8) & 0xff) == want {
         println(b":OK");

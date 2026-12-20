@@ -31,12 +31,13 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
-use crate::net::inet::devconf::ci;
+use crate::net::inet::devconf::{self, ci};
 use crate::net::inet::fib::{self, RouteType};
+use crate::net::inet::netconf;
 use crate::net::ipv4::Ipv4Addr;
 use crate::net::netlink::rtnetlink;
 use crate::net::netlink::{ExtAck, NlInfo};
@@ -374,7 +375,22 @@ pub struct InDevice {
     /// (Linux cnf.sysctl, arp_parms->sysctl_table): set and taken
     /// under RTNL, read by /proc lookups (spin leaf)
     sysctl: crate::sync::spin::Mutex<Option<Arc<crate::net::sysctl::DevSysctl>>>,
+    /// IPv4 left the device: it is unregistered or its MTU is too small
+    /// (Linux dev->ip_ptr NULL). Written under RTNL; a reader may act
+    /// on the old value as one of Linux's on the old in_device.
+    off: AtomicBool,
+    /// How many times IPv4 was put on the device: a route held since
+    /// before the last one is dead (`route::HeldRt`; Linux finds those
+    /// in rt_flush_dev). Written under RTNL while `off`.
+    genid: AtomicU32,
+
+    /// The device is in the all-hosts group (ip_mc_up); under RTNL
+    all_hosts: AtomicBool,
 }
+
+/// The least MTU IPv4 works on a device with (Linux IPV4_MIN_MTU,
+/// inetdev_valid_mtu)
+pub const IPV4_MIN_MTU: u32 = 68;
 
 impl Default for InDevice {
     fn default() -> Self {
@@ -383,6 +399,9 @@ impl Default for InDevice {
             cnf: crate::net::inet::devconf::DevConf::dflt(),
             arp_parms: crate::net::neigh::NeighParms::arp_default(),
             sysctl: crate::sync::spin::Mutex::new(None),
+            off: AtomicBool::new(false),
+            genid: AtomicU32::new(0),
+            all_hosts: AtomicBool::new(false),
         }
     }
 }
@@ -399,6 +418,20 @@ impl InDevice {
             self.arp_parms.copy_from(&tbl.parms);
         }
         self.sysctl_register(name);
+        self.genid.fetch_add(1, Ordering::Relaxed);
+        // Last, as Linux sets ip_ptr: packets may come in from now on
+        // (Release: who sees it on sees the new `genid`)
+        self.off.store(false, Ordering::Release);
+    }
+
+    /// The device does IPv4 (Linux __in_dev_get_rcu(dev) != NULL)
+    pub fn is_on(&self) -> bool {
+        !self.off.load(Ordering::Acquire)
+    }
+
+    /// Which time it is that IPv4 is on the device
+    pub fn genid(&self) -> u32 {
+        self.genid.load(Ordering::Relaxed)
     }
 
     /// Register its net/ipv4/{conf,neigh}/`name` directories (Linux
@@ -496,6 +529,79 @@ pub fn inet_select_addr(
     })
 }
 
+/// `a`, and `b` unless it is 0, are in one subnet of `dev` (Linux
+/// inet_addr_onlink)
+pub fn inet_addr_onlink(dev: &NetDevice, a: Ipv4Addr, b: Ipv4Addr) -> bool {
+    let g = crate::sync::rcu::read_lock();
+    dev.in_dev()
+        .addrs(&g)
+        .any(|ifa| ifa.matches(a) && (b.is_unspecified() || ifa.matches(b)))
+}
+
+/// Our address `local` (0: any) of scope `scope` or wider, on `dev` (None:
+/// on any device) with `dst`, unless that is 0, in its subnet (Linux
+/// inet_confirm_addr)
+pub fn inet_confirm_addr(
+    net: &NetNamespace,
+    dev: Option<&NetDevice>,
+    dst: Ipv4Addr,
+    local: Ipv4Addr,
+    scope: u8,
+) -> Option<Ipv4Addr> {
+    let g = crate::sync::rcu::read_lock();
+    match dev {
+        Some(d) => confirm_addr_indev(d, &g, dst, local, scope),
+        None => net
+            .devices_rcu(&g)
+            .find_map(|d| confirm_addr_indev(d, &g, dst, local, scope)),
+    }
+}
+
+/// Linux confirm_addr_indev: an address that fits and one whose subnet
+/// does are looked for in one walk
+fn confirm_addr_indev(
+    dev: &NetDevice,
+    g: &crate::sync::rcu::RcuReadGuard,
+    dst: Ipv4Addr,
+    local: Ipv4Addr,
+    scope: u8,
+) -> Option<Ipv4Addr> {
+    let localnet = dev.in_dev().cnf.get(ci::ROUTE_LOCALNET) != 0;
+    let floor = if localnet {
+        RT_SCOPE_LINK
+    } else {
+        RT_SCOPE_HOST
+    };
+    let (any_local, any_dst) = (local.is_unspecified(), dst.is_unspecified());
+    let (mut addr, mut same) = (None, false);
+    for ifa in dev.in_dev().addrs(g) {
+        let fits = ifa.scope.min(floor) <= scope;
+        if addr.is_none() && (any_local || local == ifa.local) && fits {
+            addr = Some(ifa.local);
+            if same {
+                break;
+            }
+        }
+        if same {
+            continue;
+        }
+        same = (any_local || ifa.matches(local)) && (any_dst || ifa.matches(dst));
+        let Some(a) = addr.filter(|_| same) else {
+            continue;
+        };
+        // Is the address chosen in dst's subnet? If not, this one is
+        if !any_local || any_dst || ifa.matches(a) {
+            break;
+        }
+        if fits {
+            addr = Some(ifa.local);
+            break;
+        }
+        same = false;
+    }
+    addr.filter(|_| same)
+}
+
 /// Device owning local address `addr` (Linux __ip_dev_find, by the
 /// address hash under RCU)
 pub fn ip_dev_find(net: &NetNamespace, addr: Ipv4Addr) -> Option<Arc<NetDevice>> {
@@ -525,6 +631,9 @@ pub fn inet_insert_ifa(
     nl: NlInfo,
     ext: Option<&ExtAck>,
 ) -> Result<(), KernelError> {
+    if !dev.in_dev().is_on() {
+        return Err(KernelError::NoBufferSpace);
+    }
     ifa.set_flags(ifa.flags() & !(IFA_F_SECONDARY | IPV6ONLY_FLAGS));
     let mut last_primary: *const InIfaddr = core::ptr::null();
     {
@@ -564,10 +673,23 @@ pub fn inet_insert_ifa(
     if dev.is_up() {
         fib::fib_sync_up(rtnl, net, dev);
     }
+    addr_genid_bump(net);
     if let Some(delay) = ifa.next_event_ms(now_ms()) {
         schedule_lifetime_check(delay);
     }
     Ok(())
+}
+
+/// The addresses of `net` changed (Linux fib_inetaddr_event)
+fn addr_genid_bump(net: &NetNamespace) {
+    net.dev_addr_genid.fetch_add(1, Ordering::Release);
+}
+
+/// The change count of `net`'s addresses and devices, never 0 (Linux
+/// inet_base_seq)
+pub fn inet_base_seq(net: &NetNamespace) -> u32 {
+    let genid = net.dev_addr_genid.load(Ordering::Acquire);
+    genid.wrapping_add(net.dev_base_seq()).max(1)
 }
 
 /// An address unlinked from its device's list and the hash (Linux
@@ -616,6 +738,7 @@ fn inet_unlink_ifa(
     };
     rtnetlink::notify_addr(net, dev, gone.ifa(), rtnetlink::RTM_DELADDR, nl);
     fib::fib_inetaddr_down(rtnl, net, dev, gone.ifa());
+    addr_genid_bump(net);
     gone.free();
     true
 }
@@ -688,6 +811,7 @@ fn inet_del_ifa_inner(
             if dev.is_up() {
                 fib::fib_sync_up(rtnl, net, dev);
             }
+            addr_genid_bump(net);
         }
         return;
     }
@@ -744,9 +868,12 @@ pub fn devconf_setall(dev: &NetDevice) {
 
 /// Device came up (Linux inetdev_event/fib_netdev_event NETDEV_UP): `lo`
 /// has its settings marked its own (`devconf_setall`) and gets
-/// 127.0.0.1/8 if it has no address; every address's routes are
-/// (re)installed
+/// 127.0.0.1/8 if it has no address; the link is told of the addresses
+/// with arp_notify; every address's routes are (re)installed
 pub fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+    if !dev.in_dev().is_on() {
+        return;
+    }
     if dev.is_loopback() {
         devconf_setall(dev);
     }
@@ -755,31 +882,90 @@ pub fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
         ifa.scope = RT_SCOPE_HOST;
         let _ = inet_insert_ifa(rtnl, net, dev, ifa, NlInfo::default(), None);
     }
+    ip_mc_up(rtnl, dev);
+    arp_notify(rtnl, net, dev);
     // Each route insert takes RTNL-side locks: a reference per address
     for ifa in dev.in_dev().ifa_list.snapshot() {
         fib::fib_add_ifaddr(rtnl, net, dev, &ifa);
     }
     fib::fib_sync_up(rtnl, net, dev);
+    addr_genid_bump(net);
+}
+
+/// `dev`'s MTU changed (Linux inetdev_event NETDEV_CHANGEMTU): below
+/// IPV4_MIN_MTU IPv4 leaves it, with its addresses, routes and
+/// settings; back above that it starts anew
+pub fn inetdev_changemtu(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+    let in_dev = dev.in_dev();
+    match (dev.mtu() >= IPV4_MIN_MTU, in_dev.is_on()) {
+        (true, false) => {
+            in_dev.init(net, &dev.name());
+            if dev.is_up() {
+                ip_mc_up(rtnl, dev);
+            }
+        }
+        (false, true) => inetdev_off(rtnl, net, dev, false),
+        _ => {}
+    }
+}
+
+/// The link-layer group of 224.0.0.1 (Linux ip_eth_mc_map)
+const ALL_HOSTS_MAC: [u8; 6] = [0x01, 0x00, 0x5e, 0, 0, 1];
+
+/// Take frames to the all-hosts group while `dev` is up (Linux ip_mc_up:
+/// ip_mc_inc_group of IGMP_ALL_HOSTS), if it has an address for it
+/// (arp_mc_map: lo does not)
+fn ip_mc_up(rtnl: &RtnlGuard, dev: &NetDevice) {
+    if dev.is_loopback() || dev.in_dev().all_hosts.load(Ordering::Relaxed) {
+        return;
+    }
+    let on = dev.mc_change(rtnl, ALL_HOSTS_MAC, true).is_ok();
+    dev.in_dev().all_hosts.store(on, Ordering::Relaxed);
+}
+
+/// Leave it again (Linux ip_mc_down)
+fn ip_mc_down(rtnl: &RtnlGuard, dev: &NetDevice) {
+    if dev.in_dev().all_hosts.swap(false, Ordering::Relaxed) {
+        let _ = dev.mc_change(rtnl, ALL_HOSTS_MAC, false);
+    }
+}
+
+/// `dev` came up or has another MAC address: with arp_notify its link
+/// hears of its addresses (Linux inetdev_event NETDEV_UP,
+/// NETDEV_CHANGEADDR)
+pub fn arp_notify(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+    if devconf::maxconf(net, &dev.in_dev().cnf, ci::ARP_NOTIFY) != 0 {
+        crate::net::arp::send_gratuitous_arp(rtnl, dev);
+    }
 }
 
 /// Device went down (Linux fib_netdev_event NETDEV_DOWN): routes through
 /// it go, except host-scope (local) ones, and its ARP entries
 pub fn inetdev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+    ip_mc_down(rtnl, dev);
     crate::net::inet::nexthop::nexthop_flush_dev(rtnl, net, dev, false);
-    fib::fib_disable_ip(rtnl, net, dev, false);
+    fib::fib_disable_ip(rtnl, net, dev, false, false);
 }
 
 /// Device unregistered (Linux inetdev_event NETDEV_UNREGISTER ->
 /// inetdev_destroy, then fib_netdev_event -> fib_disable_ip(force)):
 /// every address is deleted and announced, then every route through it
 pub fn inetdev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
-    // Linux inetdev_destroy -> devinet_sysctl_unregister
+    inetdev_off(rtnl, net, dev, true);
+    crate::net::inet::nexthop::nexthop_flush_dev(rtnl, net, dev, true);
+}
+
+/// Take IPv4 off `dev` (Linux inetdev_destroy; `unregister`: with the
+/// routes of several hops, one through it)
+fn inetdev_off(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>, unregister: bool) {
+    dev.in_dev().off.store(true, Ordering::Release);
     dev.in_dev().sysctl_unregister();
+    netconf::notify_del(net, dev);
+    ip_mc_down(rtnl, dev);
     while let Some(ifa) = dev.in_dev().ifa_list.find(|_| true) {
         inet_del_ifa_inner(rtnl, net, dev, &ifa, NlInfo::default(), true);
     }
-    crate::net::inet::nexthop::nexthop_flush_dev(rtnl, net, dev, true);
-    fib::fib_disable_ip(rtnl, net, dev, true);
+    fib::fib_disable_ip(rtnl, net, dev, true, unregister);
 }
 
 /// `dev` was renamed (Linux inetdev_event NETDEV_CHANGENAME, RTNL
@@ -788,6 +974,9 @@ pub fn inetdev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice
 /// sysctl directories to the new name (`devinet_sysctl_unregister` +
 /// `devinet_sysctl_register`).
 pub fn inetdev_changename(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice) {
+    if !dev.in_dev().is_on() {
+        return;
+    }
     let dev_name = dev.name();
     let addrs = dev.in_dev().ifa_list.snapshot();
     let mut named: usize = 0;
@@ -821,7 +1010,9 @@ pub fn inetdev_changename(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice)
     }
     let i = dev.in_dev();
     i.sysctl_unregister();
+    netconf::notify_del(net, dev);
     i.sysctl_register(&dev_name);
+    netconf::notify_new(net, dev);
 }
 
 /// Type of `addr` in the namespace (Linux inet_addr_type)

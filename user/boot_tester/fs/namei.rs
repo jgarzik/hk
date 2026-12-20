@@ -7,6 +7,8 @@
 //! bind mount through a directory renamed out of it
 
 use crate::harness::{R, report_r};
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
     O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_WRONLY, Stat, sys_chdir, sys_close,
     sys_dup3, sys_execve, sys_fstatat, sys_link, sys_lstat, sys_mkdir, sys_mount, sys_open,
@@ -33,7 +35,7 @@ const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
 
 pub fn run_tests() {
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777); // hk boots without /tmp
+    sys_mkdir(c"/tmp", 0o1777); // hk boots without /tmp
     report_r(b"PATH_EMPTY", check_empty());
     report_r(b"PATH_TOOLONG", check_toolong());
     report_r(b"PATH_TRAILING_SLASH", trailing());
@@ -58,24 +60,15 @@ fn want(what: &'static [u8], got: i64, want: i64) -> R {
 }
 
 fn check_empty() -> R {
-    let e = b"\0".as_ptr();
+    let e = c"";
     let mut st = Stat::default();
     want(b"stat", sys_stat(e, &mut st), ENOENT)?;
     want(b"chdir", sys_chdir(e), ENOENT)?;
     want(b"mkdir", sys_mkdir(e, 0o755), ENOENT)?;
     want(b"open", sys_open(e, O_RDONLY, 0), ENOENT)?;
     want(b"unlink", sys_unlink(e), ENOENT)?;
-    want(
-        b"symlink target",
-        sys_symlink(e, b"/tmp/pe_l\0".as_ptr()),
-        ENOENT,
-    )?;
-    let argv = [core::ptr::null::<u8>()];
-    want(
-        b"execve",
-        sys_execve(e, argv.as_ptr(), argv.as_ptr()),
-        ENOENT,
-    )?;
+    want(b"symlink target", sys_symlink(e, c"/tmp/pe_l"), ENOENT)?;
+    want(b"execve", sys_execve(e, &[], &[]), ENOENT)?;
     want(
         b"fstatat empty cwd",
         sys_fstatat(AT_FDCWD, e, &mut st, AT_EMPTY_PATH),
@@ -83,23 +76,19 @@ fn check_empty() -> R {
     )?;
     // dirfd: EBADF, ENOTDIR for a file, unused for an absolute path,
     // any fd with AT_EMPTY_PATH
-    let fd = sys_open(b"/tmp/pe_f\0".as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let fd = sys_open(c"/tmp/pe_f", O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
         return Err((b"create", fd));
     }
     let r = (|| {
-        let x = b"x\0".as_ptr();
+        let x = c"x";
         want(b"bad dirfd", sys_fstatat(999, x, &mut st, 0), EBADF)?;
         want(
             b"file dirfd",
             sys_fstatat(fd as i32, x, &mut st, 0),
             ENOTDIR,
         )?;
-        want(
-            b"absolute bad dirfd",
-            sys_fstatat(999, b"/\0".as_ptr(), &mut st, 0),
-            0,
-        )?;
+        want(b"absolute bad dirfd", sys_fstatat(999, c"/", &mut st, 0), 0)?;
         want(
             b"file empty path",
             sys_fstatat(fd as i32, e, &mut st, AT_EMPTY_PATH),
@@ -107,60 +96,53 @@ fn check_empty() -> R {
         )
     })();
     sys_close(fd as u64);
-    sys_unlink(b"/tmp/pe_f\0".as_ptr());
+    sys_unlink(c"/tmp/pe_f");
     r
 }
 
 fn check_toolong() -> R {
     // PATH_MAX bytes and no NUL among them; then one 256-byte component
-    let mut p = [b'a'; 4097];
-    p[4096] = 0;
+    let p = &*(0..4096).fold(Path::<4097>::new(), |p, _| p.with(b"a"));
     let mut st = Stat::default();
-    want(b"stat", sys_stat(p.as_ptr(), &mut st), ENAMETOOLONG)?;
+    want(b"stat", sys_stat(p, &mut st), ENAMETOOLONG)?;
     want(
         b"open",
-        sys_open(p.as_ptr(), O_CREAT | O_WRONLY, 0o644),
+        sys_open(p, O_CREAT | O_WRONLY, 0o644),
         ENAMETOOLONG,
     )?;
-    want(b"mkdir", sys_mkdir(p.as_ptr(), 0o755), ENAMETOOLONG)?;
-    want(b"unlink", sys_unlink(p.as_ptr()), ENAMETOOLONG)?;
-    want(
-        b"rename",
-        sys_rename(p.as_ptr(), b"/tmp/x\0".as_ptr()),
-        ENAMETOOLONG,
-    )?;
-    want(b"chdir", sys_chdir(p.as_ptr()), ENAMETOOLONG)?;
-    let mut c = [b'b'; 262];
-    c[..5].copy_from_slice(b"/tmp/");
-    c[261] = 0;
+    want(b"mkdir", sys_mkdir(p, 0o755), ENAMETOOLONG)?;
+    want(b"unlink", sys_unlink(p), ENAMETOOLONG)?;
+    want(b"rename", sys_rename(p, c"/tmp/x"), ENAMETOOLONG)?;
+    want(b"chdir", sys_chdir(p), ENAMETOOLONG)?;
+    let c = (0..256).fold(Path::<262>::new().with(b"/tmp/"), |c, _| c.with(b"b"));
     want(
         b"long name",
-        sys_open(c.as_ptr(), O_CREAT | O_WRONLY, 0o644),
+        sys_open(&c, O_CREAT | O_WRONLY, 0o644),
         ENAMETOOLONG,
     )
 }
 
 fn trailing() -> R {
-    let f = b"/tmp/ts_f\0".as_ptr();
+    let f = c"/tmp/ts_f";
     let fd = sys_open(f, O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
         return Err((b"create", fd));
     }
     sys_close(fd as u64);
-    sys_mkdir(b"/tmp/ts_d\0".as_ptr(), 0o755);
-    sys_symlink(b"ts_d\0".as_ptr(), b"/tmp/ts_l\0".as_ptr());
+    sys_mkdir(c"/tmp/ts_d", 0o755);
+    sys_symlink(c"ts_d", c"/tmp/ts_l");
     let r = trailing_ops();
-    for p in [&b"/tmp/ts_f\0"[..], b"/tmp/ts_l\0", b"/tmp/ts_g\0"] {
-        sys_unlink(p.as_ptr());
+    for p in [c"/tmp/ts_f", c"/tmp/ts_l", c"/tmp/ts_g"] {
+        sys_unlink(p);
     }
-    for p in [&b"/tmp/ts_d\0"[..], b"/tmp/ts_e\0", b"/tmp/ts_m\0"] {
-        sys_rmdir(p.as_ptr());
+    for p in [c"/tmp/ts_d", c"/tmp/ts_e", c"/tmp/ts_m"] {
+        sys_rmdir(p);
     }
     r
 }
 
 fn trailing_ops() -> R {
-    let fs = b"/tmp/ts_f/\0".as_ptr();
+    let fs = c"/tmp/ts_f/";
     let mut st = Stat::default();
     want(b"stat file/", sys_stat(fs, &mut st), ENOTDIR)?;
     want(b"open file/", sys_open(fs, O_RDONLY, 0), ENOTDIR)?;
@@ -169,68 +151,56 @@ fn trailing_ops() -> R {
         sys_open(fs, O_CREAT | O_WRONLY, 0o644),
         EISDIR,
     )?;
-    let new = b"/tmp/ts_n/\0".as_ptr();
+    let new = c"/tmp/ts_n/";
     want(
         b"creat new/",
         sys_open(new, O_CREAT | O_WRONLY, 0o644),
         EISDIR,
     )?;
-    want(b"mkdir new/", sys_mkdir(b"/tmp/ts_m/\0".as_ptr(), 0o755), 0)?;
-    want(b"symlink new/", sys_symlink(b"x\0".as_ptr(), new), ENOENT)?;
-    want(b"symlink file/", sys_symlink(b"x\0".as_ptr(), fs), EEXIST)?;
-    want(
-        b"link to new/",
-        sys_link(b"/tmp/ts_f\0".as_ptr(), new),
-        ENOENT,
-    )?;
+    want(b"mkdir new/", sys_mkdir(c"/tmp/ts_m/", 0o755), 0)?;
+    want(b"symlink new/", sys_symlink(c"x", new), ENOENT)?;
+    want(b"symlink file/", sys_symlink(c"x", fs), EEXIST)?;
+    want(b"link to new/", sys_link(c"/tmp/ts_f", new), ENOENT)?;
     want(b"unlink file/", sys_unlink(fs), ENOTDIR)?;
-    want(b"unlink dir/", sys_unlink(b"/tmp/ts_d/\0".as_ptr()), EISDIR)?;
+    want(b"unlink dir/", sys_unlink(c"/tmp/ts_d/"), EISDIR)?;
     // lstat through a trailing slash follows the link to its directory
-    want(
-        b"lstat link/",
-        sys_lstat(b"/tmp/ts_l/\0".as_ptr(), &mut st),
-        0,
-    )?;
+    want(b"lstat link/", sys_lstat(c"/tmp/ts_l/", &mut st), 0)?;
     want(
         b"lstat link/ type",
-        (st.st_mode & S_IFMT) as i64,
-        S_IFDIR as i64,
+        i64::from(st.st_mode & S_IFMT),
+        i64::from(S_IFDIR),
     )?;
-    let g = b"/tmp/ts_g\0".as_ptr();
+    let g = c"/tmp/ts_g";
     want(b"rename file/", sys_rename(fs, g), ENOTDIR)?;
     want(
         b"rename to new/",
-        sys_rename(b"/tmp/ts_f\0".as_ptr(), b"/tmp/ts_g/\0".as_ptr()),
+        sys_rename(c"/tmp/ts_f", c"/tmp/ts_g/"),
         ENOTDIR,
     )?;
-    let (d, e) = (b"/tmp/ts_d/\0".as_ptr(), b"/tmp/ts_e/\0".as_ptr());
+    let (d, e) = (c"/tmp/ts_d/", c"/tmp/ts_e/");
     want(b"rename dir/ dir/", sys_rename(d, e), 0)?;
     want(b"rename back", sys_rename(e, d), 0)
 }
 
 fn dots() -> R {
-    sys_mkdir(b"/tmp/dl\0".as_ptr(), 0o755);
-    let fd = sys_open(b"/tmp/dl_f\0".as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    sys_mkdir(c"/tmp/dl", 0o755);
+    let fd = sys_open(c"/tmp/dl_f", O_CREAT | O_WRONLY, 0o644);
     sys_close(fd as u64);
     let r = dots_ops();
-    sys_unlink(b"/tmp/dl_f\0".as_ptr());
-    sys_unlink(b"/tmp/dl/x\0".as_ptr());
-    sys_rmdir(b"/tmp/dl\0".as_ptr());
+    sys_unlink(c"/tmp/dl_f");
+    sys_unlink(c"/tmp/dl/x");
+    sys_rmdir(c"/tmp/dl");
     r
 }
 
 fn dots_ops() -> R {
-    let (dot, dotdot, root) = (
-        b"/tmp/dl/.\0".as_ptr(),
-        b"/tmp/dl/..\0".as_ptr(),
-        b"/\0".as_ptr(),
-    );
+    let (dot, dotdot, root) = (c"/tmp/dl/.", c"/tmp/dl/..", c"/");
     want(b"mkdir .", sys_mkdir(dot, 0o755), EEXIST)?;
     want(b"mkdir ..", sys_mkdir(dotdot, 0o755), EEXIST)?;
     want(b"mkdir /", sys_mkdir(root, 0o755), EEXIST)?;
     want(
         b"mkdir missing/..",
-        sys_mkdir(b"/tmp/dl_none/..\0".as_ptr(), 0o755),
+        sys_mkdir(c"/tmp/dl_none/..", 0o755),
         ENOENT,
     )?;
     want(b"rmdir .", sys_rmdir(dot), EINVAL)?;
@@ -238,14 +208,10 @@ fn dots_ops() -> R {
     want(b"rmdir /", sys_rmdir(root), EBUSY)?;
     want(b"unlink .", sys_unlink(dot), EISDIR)?;
     want(b"unlink /", sys_unlink(root), EISDIR)?;
-    want(b"symlink ..", sys_symlink(b"x\0".as_ptr(), dotdot), EEXIST)?;
+    want(b"symlink ..", sys_symlink(c"x", dotdot), EEXIST)?;
     want(b"creat .", sys_open(dot, O_CREAT | O_WRONLY, 0o644), EISDIR)?;
-    let f = b"/tmp/dl_f\0".as_ptr();
-    want(
-        b"rename . src",
-        sys_rename(dot, b"/tmp/dl/x\0".as_ptr()),
-        EBUSY,
-    )?;
+    let f = c"/tmp/dl_f";
+    want(b"rename . src", sys_rename(dot, c"/tmp/dl/x"), EBUSY)?;
     want(b"rename .. dst", sys_rename(f, dotdot), EBUSY)?;
     let r = sys_renameat2(AT_FDCWD, f, AT_FDCWD, dotdot, RENAME_NOREPLACE);
     want(b"rename .. noreplace", r, EEXIST)
@@ -256,7 +222,7 @@ fn dots_ops() -> R {
 /// unlink the name is ENOENT again (Linux negative dentries)
 fn negative() -> R {
     let mut st = Stat::default();
-    let p = b"/tmp/nd_x\0".as_ptr();
+    let p = c"/tmp/nd_x";
     let r = (|| {
         want(b"absent", sys_stat(p, &mut st), ENOENT)?;
         want(b"absent again", sys_stat(p, &mut st), ENOENT)?;
@@ -269,33 +235,21 @@ fn negative() -> R {
         want(b"unlink", sys_unlink(p), 0)?;
         want(b"unlinked", sys_stat(p, &mut st), ENOENT)?;
         want(b"mkdir", sys_mkdir(p, 0o755), 0)?;
-        want(
-            b"dir found",
-            sys_stat(b"/tmp/nd_x/.\0".as_ptr(), &mut st),
-            0,
-        )?;
-        want(
-            b"miss inside",
-            sys_stat(b"/tmp/nd_x/y\0".as_ptr(), &mut st),
-            ENOENT,
-        )?;
+        want(b"dir found", sys_stat(c"/tmp/nd_x/.", &mut st), 0)?;
+        want(b"miss inside", sys_stat(c"/tmp/nd_x/y", &mut st), ENOENT)?;
         want(b"rmdir", sys_rmdir(p), 0)?;
         want(b"rmdir gone", sys_stat(p, &mut st), ENOENT)?;
-        want(b"symlink", sys_symlink(b"tgt\0".as_ptr(), p), 0)?;
+        want(b"symlink", sys_symlink(c"tgt", p), 0)?;
         want(b"link found", sys_lstat(p, &mut st), 0)?;
         want(b"unlink link", sys_unlink(p), 0)?;
-        let fd = sys_open(b"/tmp/nd_y\0".as_ptr(), O_CREAT | O_WRONLY, 0o644);
+        let fd = sys_open(c"/tmp/nd_y", O_CREAT | O_WRONLY, 0o644);
         sys_close(fd as u64);
-        want(b"rename in", sys_rename(b"/tmp/nd_y\0".as_ptr(), p), 0)?;
+        want(b"rename in", sys_rename(c"/tmp/nd_y", p), 0)?;
         want(b"renamed found", sys_stat(p, &mut st), 0)?;
-        want(
-            b"source gone",
-            sys_stat(b"/tmp/nd_y\0".as_ptr(), &mut st),
-            ENOENT,
-        )
+        want(b"source gone", sys_stat(c"/tmp/nd_y", &mut st), ENOENT)
     })();
     sys_unlink(p);
-    sys_unlink(b"/tmp/nd_y\0".as_ptr());
+    sys_unlink(c"/tmp/nd_y");
     r
 }
 
@@ -305,37 +259,31 @@ fn negative() -> R {
 fn disconnected() -> R {
     const MS_BIND: u64 = 4096;
     for d in [
-        &b"/tmp/pc\0"[..],
-        b"/tmp/pc/a\0",
-        b"/tmp/pc/a/b\0",
-        b"/tmp/pc/a/b/c\0",
-        b"/tmp/pc/m\0",
+        c"/tmp/pc",
+        c"/tmp/pc/a",
+        c"/tmp/pc/a/b",
+        c"/tmp/pc/a/b/c",
+        c"/tmp/pc/m",
     ] {
-        sys_mkdir(d.as_ptr(), 0o755);
+        sys_mkdir(d, 0o755);
     }
-    let null = core::ptr::null();
+    let null = None;
     let r = (|| {
-        let m = sys_mount(
-            b"/tmp/pc/a/b\0".as_ptr(),
-            b"/tmp/pc/m\0".as_ptr(),
-            null,
-            MS_BIND,
-            0,
-        );
+        let m = sys_mount(Some(c"/tmp/pc/a/b"), c"/tmp/pc/m", null, MS_BIND, None);
         want(b"bind", m, 0)?;
-        let fd = sys_open(b"/tmp/pc/m/c\0".as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+        let fd = sys_open(c"/tmp/pc/m/c", O_RDONLY | O_DIRECTORY, 0);
         if fd < 0 {
             return Err((&b"open"[..], fd));
         }
-        let up = sys_openat(fd as i32, b"..\0".as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+        let up = sys_openat(fd as i32, c"..", O_RDONLY | O_DIRECTORY, 0);
         let r = (|| {
             want(b"dotdot inside", up.min(0), 0)?;
             want(
                 b"rename out",
-                sys_rename(b"/tmp/pc/a/b/c\0".as_ptr(), b"/tmp/pc/a/c\0".as_ptr()),
+                sys_rename(c"/tmp/pc/a/b/c", c"/tmp/pc/a/c"),
                 0,
             )?;
-            let out = sys_openat(fd as i32, b"..\0".as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+            let out = sys_openat(fd as i32, c"..", O_RDONLY | O_DIRECTORY, 0);
             if out >= 0 {
                 sys_close(out as u64);
             }
@@ -347,16 +295,16 @@ fn disconnected() -> R {
         sys_close(fd as u64);
         r
     })();
-    sys_umount2(b"/tmp/pc/m\0".as_ptr(), 0);
+    sys_umount2(c"/tmp/pc/m", 0);
     for d in [
-        &b"/tmp/pc/a/c\0"[..],
-        b"/tmp/pc/a/b/c\0",
-        b"/tmp/pc/a/b\0",
-        b"/tmp/pc/a\0",
-        b"/tmp/pc/m\0",
-        b"/tmp/pc\0",
+        c"/tmp/pc/a/c",
+        c"/tmp/pc/a/b/c",
+        c"/tmp/pc/a/b",
+        c"/tmp/pc/a",
+        c"/tmp/pc/m",
+        c"/tmp/pc",
     ] {
-        sys_rmdir(d.as_ptr());
+        sys_rmdir(d);
     }
     r
 }
@@ -367,81 +315,71 @@ fn disconnected() -> R {
 /// (Linux: try_to_unlazy with the link stack legitimized) and lands
 /// where the plain path does
 fn link_stack() -> R {
-    let links: [(&[u8], &[u8]); 6] = [
-        (b"/proc/self/stat\0", b"/tmp/ls_a\0"),
-        (b"/tmp/ls_a\0", b"/tmp/ls_b\0"),
-        (b"/tmp/ls_b\0", b"/tmp/ls_c\0"),
-        (b"/proc/self/fd\0", b"/tmp/ls_d\0"),
-        (b"/tmp/ls_d/\0", b"/tmp/ls_e\0"),
-        (b"/tmp/ls_e\0", b"/tmp/ls_f\0"),
+    let links: [(&CStr, &CStr); 6] = [
+        (c"/proc/self/stat", c"/tmp/ls_a"),
+        (c"/tmp/ls_a", c"/tmp/ls_b"),
+        (c"/tmp/ls_b", c"/tmp/ls_c"),
+        (c"/proc/self/fd", c"/tmp/ls_d"),
+        (c"/tmp/ls_d/", c"/tmp/ls_e"),
+        (c"/tmp/ls_e", c"/tmp/ls_f"),
     ];
     for (t, l) in links {
-        sys_unlink(l.as_ptr());
-        sys_symlink(t.as_ptr(), l.as_ptr());
+        sys_unlink(l);
+        sys_symlink(t, l);
     }
     let (mut a, mut b) = (Stat::default(), Stat::default());
-    let r1 = sys_stat(b"/tmp/ls_c\0".as_ptr(), &mut a);
-    let r2 = sys_stat(b"/proc/self/stat\0".as_ptr(), &mut b);
+    let r1 = sys_stat(c"/tmp/ls_c", &mut a);
+    let r2 = sys_stat(c"/proc/self/stat", &mut b);
     let same = a.st_ino == b.st_ino && a.st_dev == b.st_dev;
     let (mut c, mut d) = (Stat::default(), Stat::default());
-    let r3 = sys_stat(b"/tmp/ls_f/0\0".as_ptr(), &mut c);
-    let r4 = sys_stat(b"/proc/self/fd/0\0".as_ptr(), &mut d);
+    let r3 = sys_stat(c"/tmp/ls_f/0", &mut c);
+    let r4 = sys_stat(c"/proc/self/fd/0", &mut d);
     let same2 = c.st_ino == d.st_ino && c.st_dev == d.st_dev;
     for (_, l) in links {
-        sys_unlink(l.as_ptr());
+        sys_unlink(l);
     }
     want(b"stat link", r1, 0)?;
     want(b"stat path", r2, 0)?;
-    want(b"same file", same as i64, 1)?;
+    want(b"same file", i64::from(same), 1)?;
     want(b"stat dir link", r3, 0)?;
     want(b"stat fd path", r4, 0)?;
-    want(b"same fd", same2 as i64, 1)
+    want(b"same fd", i64::from(same2), 1)
 }
 
-/// `pre` + two decimal digits of `i` + `post` + NUL, in `b`
-fn numbered<'a>(b: &'a mut [u8; 64], pre: &[u8], i: usize, post: &[u8]) -> &'a [u8] {
+/// `pre` + two decimal digits of `i` + `post`
+fn numbered(pre: &[u8], i: usize, post: &[u8]) -> Path {
     let digits = [b'0' + (i / 10 % 10) as u8, b'0' + (i % 10) as u8];
-    let mut n = 0;
-    for &c in pre.iter().chain(&digits).chain(post) {
-        b[n] = c;
-        n += 1;
-    }
-    b[n] = 0;
-    &b[..=n]
+    Path::new().with(pre).with(&digits).with(post)
 }
 
 /// A chain of `n` relative links /tmp/lsr/`c`NN, each body the next
 /// link with "/." after it (a body with a rest still to walk), the
 /// last's "d/."
 fn chain(c: u8, n: usize) {
-    let (mut lb, mut tb) = ([0u8; 64], [0u8; 64]);
     for i in 0..n {
         let l = numbered(
-            &mut lb,
             &[b'/', b't', b'm', b'p', b'/', b'l', b's', b'r', b'/', c],
             i,
             b"",
         );
-        let t: &[u8] = if i + 1 == n {
-            b"d/.\0"
+        let t = if i + 1 == n {
+            Path::new().with(b"d/.")
         } else {
-            numbered(&mut tb, &[c], i + 1, b"/.")
+            numbered(&[c], i + 1, b"/.")
         };
-        sys_unlink(l.as_ptr());
-        sys_symlink(t.as_ptr(), l.as_ptr());
+        sys_unlink(&l);
+        sys_symlink(&t, &l);
     }
 }
 
 fn unchain(c: u8, n: usize) {
-    let mut lb = [0u8; 64];
     for i in 0..n {
         let l = numbered(
-            &mut lb,
             &[b'/', b't', b'm', b'p', b'/', b'l', b's', b'r', b'/', c],
             i,
             b"",
         );
-        sys_unlink(l.as_ptr());
+        sys_unlink(&l);
     }
 }
 
@@ -452,23 +390,23 @@ fn unchain(c: u8, n: usize) {
 /// component has a slash after it, onto a file, is ENOTDIR; a magic
 /// link (/proc/self/fd/N) mid-path goes on from its object
 fn link_stack_ref() -> R {
-    sys_mkdir(b"/tmp/lsr\0".as_ptr(), 0o755);
-    sys_mkdir(b"/tmp/lsr/d\0".as_ptr(), 0o755);
-    let fd = sys_open(b"/tmp/lsr/d/f\0".as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    sys_mkdir(c"/tmp/lsr", 0o755);
+    sys_mkdir(c"/tmp/lsr/d", 0o755);
+    let fd = sys_open(c"/tmp/lsr/d/f", O_CREAT | O_WRONLY, 0o644);
     if fd >= 0 {
         sys_close(fd as u64);
     }
     chain(b'n', 40);
     chain(b'm', 41);
-    sys_symlink(b"d/f/\0".as_ptr(), b"/tmp/lsr/tf\0".as_ptr());
+    sys_symlink(c"d/f/", c"/tmp/lsr/tf");
     let (mut a, mut b) = (Stat::default(), Stat::default());
-    let r1 = sys_stat(b"/tmp/lsr/n00/f\0".as_ptr(), &mut a);
-    let r2 = sys_stat(b"/tmp/lsr/d/f\0".as_ptr(), &mut b);
+    let r1 = sys_stat(c"/tmp/lsr/n00/f", &mut a);
+    let r2 = sys_stat(c"/tmp/lsr/d/f", &mut b);
     let same = a.st_ino == b.st_ino && a.st_dev == b.st_dev;
-    let r3 = sys_stat(b"/tmp/lsr/m00/f\0".as_ptr(), &mut a);
-    let r4 = sys_stat(b"/tmp/lsr/tf\0".as_ptr(), &mut a);
+    let r3 = sys_stat(c"/tmp/lsr/m00/f", &mut a);
+    let r4 = sys_stat(c"/tmp/lsr/tf", &mut a);
     // Descriptor 42, a two-digit name
-    let fd = sys_open(b"/tmp/lsr/d\0".as_ptr(), O_DIRECTORY | O_RDONLY, 0);
+    let fd = sys_open(c"/tmp/lsr/d", O_DIRECTORY | O_RDONLY, 0);
     let dfd = if fd >= 0 {
         sys_dup3(fd as i32, 42, 0)
     } else {
@@ -477,47 +415,43 @@ fn link_stack_ref() -> R {
     if fd >= 0 {
         sys_close(fd as u64);
     }
-    let r5 = sys_stat(b"/proc/self/fd/42/f\0".as_ptr(), &mut a);
+    let r5 = sys_stat(c"/proc/self/fd/42/f", &mut a);
     let same2 = a.st_ino == b.st_ino && a.st_dev == b.st_dev;
     if dfd >= 0 {
         sys_close(dfd as u64);
     }
     unchain(b'n', 40);
     unchain(b'm', 41);
-    sys_unlink(b"/tmp/lsr/tf\0".as_ptr());
-    sys_unlink(b"/tmp/lsr/d/f\0".as_ptr());
-    sys_rmdir(b"/tmp/lsr/d\0".as_ptr());
-    sys_rmdir(b"/tmp/lsr\0".as_ptr());
+    sys_unlink(c"/tmp/lsr/tf");
+    sys_unlink(c"/tmp/lsr/d/f");
+    sys_rmdir(c"/tmp/lsr/d");
+    sys_rmdir(c"/tmp/lsr");
     want(b"40 links", r1, 0)?;
     want(b"plain path", r2, 0)?;
-    want(b"same file", same as i64, 1)?;
+    want(b"same file", i64::from(same), 1)?;
     want(b"41 links", r3, ELOOP)?;
     want(b"slash after body", r4, ENOTDIR)?;
     want(b"dirfd", dfd, 42)?;
     want(b"magic link", r5, 0)?;
-    want(b"magic same file", same2 as i64, 1)
+    want(b"magic same file", i64::from(same2), 1)
 }
 
 /// open(O_CREAT) through a dangling symlink creates its target (Linux
 /// open_last_lookups follows the link); with O_EXCL it is EEXIST
 fn creat_dangling() -> R {
-    let link = b"/tmp/dangle\0";
-    let target = b"/tmp/dangle_target\0";
-    sys_unlink(target.as_ptr());
-    sys_symlink(target.as_ptr(), link.as_ptr());
-    let ex = sys_open(
-        link.as_ptr(),
-        O_CREAT | hk_syscall::O_EXCL | O_WRONLY,
-        0o644,
-    );
-    let fd = sys_open(link.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let link = c"/tmp/dangle";
+    let target = c"/tmp/dangle_target";
+    sys_unlink(target);
+    sys_symlink(target, link);
+    let ex = sys_open(link, O_CREAT | hk_syscall::O_EXCL | O_WRONLY, 0o644);
+    let fd = sys_open(link, O_CREAT | O_WRONLY, 0o644);
     if fd >= 0 {
         sys_close(fd as u64);
     }
     let mut st = Stat::default();
-    let made = sys_stat(target.as_ptr(), &mut st);
-    sys_unlink(link.as_ptr());
-    sys_unlink(target.as_ptr());
+    let made = sys_stat(target, &mut st);
+    sys_unlink(link);
+    sys_unlink(target);
     if ex != -17 {
         return Err((b"O_EXCL", ex));
     }
@@ -531,8 +465,8 @@ fn creat_dangling() -> R {
 }
 
 /// `path` opened with `flags`: the errno, or 0 (the file closed)
-fn open_err(path: &[u8], flags: u32) -> i64 {
-    let fd = sys_open(path.as_ptr(), flags, 0o644);
+fn open_err(path: &CStr, flags: u32) -> i64 {
+    let fd = sys_open(path, flags, 0o644);
     if fd >= 0 {
         sys_close(fd as u64);
         return 0;
@@ -547,64 +481,60 @@ fn open_err(path: &[u8], flags: u32) -> i64 {
 /// slash after its last component, ".", or a directory is EISDIR;
 /// RESOLVE_CACHED is EAGAIN
 fn creat_last() -> R {
-    sys_mkdir(b"/tmp/cl\0".as_ptr(), 0o755);
-    sys_mkdir(b"/tmp/cl/d\0".as_ptr(), 0o755);
-    open_err(b"/tmp/cl/f\0", O_CREAT | O_WRONLY);
-    let links: [(&[u8], &[u8]); 6] = [
-        (b"f\0", b"/tmp/cl/lf\0"),
-        (b"d\0", b"/tmp/cl/ld\0"),
-        (b"d/new\0", b"/tmp/cl/ln\0"),
-        (b"d/x/\0", b"/tmp/cl/ls\0"),
-        (b".\0", b"/tmp/cl/lo\0"),
-        (b"d/nf\0", b"/tmp/cl/lx\0"),
+    sys_mkdir(c"/tmp/cl", 0o755);
+    sys_mkdir(c"/tmp/cl/d", 0o755);
+    open_err(c"/tmp/cl/f", O_CREAT | O_WRONLY);
+    let links: [(&CStr, &CStr); 6] = [
+        (c"f", c"/tmp/cl/lf"),
+        (c"d", c"/tmp/cl/ld"),
+        (c"d/new", c"/tmp/cl/ln"),
+        (c"d/x/", c"/tmp/cl/ls"),
+        (c".", c"/tmp/cl/lo"),
+        (c"d/nf", c"/tmp/cl/lx"),
     ];
     for (t, l) in links {
-        sys_symlink(t.as_ptr(), l.as_ptr());
+        sys_symlink(t, l);
     }
     let r = creat_last_ops();
     for (_, l) in links {
-        sys_unlink(l.as_ptr());
+        sys_unlink(l);
     }
-    for p in [&b"/tmp/cl/f\0"[..], b"/tmp/cl/d/new\0", b"/tmp/cl/d/nf\0"] {
-        sys_unlink(p.as_ptr());
+    for p in [c"/tmp/cl/f", c"/tmp/cl/d/new", c"/tmp/cl/d/nf"] {
+        sys_unlink(p);
     }
-    sys_rmdir(b"/tmp/cl/d\0".as_ptr());
-    sys_rmdir(b"/tmp/cl\0".as_ptr());
+    sys_rmdir(c"/tmp/cl/d");
+    sys_rmdir(c"/tmp/cl");
     r
 }
 
 fn creat_last_ops() -> R {
     let (c, x, nf) = (O_CREAT | O_WRONLY, O_CREAT | O_EXCL | O_WRONLY, O_NOFOLLOW);
     let mut st = Stat::default();
-    want(b"existing", open_err(b"/tmp/cl/f\0", c), 0)?;
-    want(b"excl existing", open_err(b"/tmp/cl/f\0", x), EEXIST)?;
-    want(b"via link", open_err(b"/tmp/cl/lf\0", c), 0)?;
-    want(b"excl link", open_err(b"/tmp/cl/lf\0", x), EEXIST)?;
-    want(b"excl dangling", open_err(b"/tmp/cl/ln\0", x), EEXIST)?;
-    want(b"nofollow link", open_err(b"/tmp/cl/lf\0", c | nf), ELOOP)?;
-    want(
-        b"nofollow dangling",
-        open_err(b"/tmp/cl/lx\0", c | nf),
-        ELOOP,
-    )?;
-    let r = sys_lstat(b"/tmp/cl/d/nf\0".as_ptr(), &mut st);
+    want(b"existing", open_err(c"/tmp/cl/f", c), 0)?;
+    want(b"excl existing", open_err(c"/tmp/cl/f", x), EEXIST)?;
+    want(b"via link", open_err(c"/tmp/cl/lf", c), 0)?;
+    want(b"excl link", open_err(c"/tmp/cl/lf", x), EEXIST)?;
+    want(b"excl dangling", open_err(c"/tmp/cl/ln", x), EEXIST)?;
+    want(b"nofollow link", open_err(c"/tmp/cl/lf", c | nf), ELOOP)?;
+    want(b"nofollow dangling", open_err(c"/tmp/cl/lx", c | nf), ELOOP)?;
+    let r = sys_lstat(c"/tmp/cl/d/nf", &mut st);
     want(b"not made", r, ENOENT)?;
-    want(b"dangling", open_err(b"/tmp/cl/ln\0", c), 0)?;
-    want(b"made", sys_lstat(b"/tmp/cl/d/new\0".as_ptr(), &mut st), 0)?;
-    want(b"made again", open_err(b"/tmp/cl/ln\0", c), 0)?;
-    want(b"dir", open_err(b"/tmp/cl/d\0", c), EISDIR)?;
-    want(b"dir/", open_err(b"/tmp/cl/d/\0", c), EISDIR)?;
-    want(b"link to dir", open_err(b"/tmp/cl/ld\0", c), EISDIR)?;
-    want(b"body slash", open_err(b"/tmp/cl/ls\0", c), EISDIR)?;
-    want(b"body dot", open_err(b"/tmp/cl/lo\0", c), EISDIR)?;
-    want(b"root", open_err(b"/\0", c), EISDIR)?;
+    want(b"dangling", open_err(c"/tmp/cl/ln", c), 0)?;
+    want(b"made", sys_lstat(c"/tmp/cl/d/new", &mut st), 0)?;
+    want(b"made again", open_err(c"/tmp/cl/ln", c), 0)?;
+    want(b"dir", open_err(c"/tmp/cl/d", c), EISDIR)?;
+    want(b"dir/", open_err(c"/tmp/cl/d/", c), EISDIR)?;
+    want(b"link to dir", open_err(c"/tmp/cl/ld", c), EISDIR)?;
+    want(b"body slash", open_err(c"/tmp/cl/ls", c), EISDIR)?;
+    want(b"body dot", open_err(c"/tmp/cl/lo", c), EISDIR)?;
+    want(b"root", open_err(c"/", c), EISDIR)?;
     // RESOLVE_CACHED never tries a create (Linux build_open_flags)
     let mut how = [0u8; 24];
     how[..8].copy_from_slice(&u64::from(c).to_ne_bytes());
     how[8..16].copy_from_slice(&0o644u64.to_ne_bytes());
     how[16..].copy_from_slice(&0x20u64.to_ne_bytes());
-    let p = b"/tmp/cl/f\0".as_ptr();
-    let r = sys_openat2(AT_FDCWD, p, how.as_ptr(), how.len());
+    let p = c"/tmp/cl/f";
+    let r = sys_openat2(AT_FDCWD, p, &how);
     want(b"cached", r, EAGAIN)
 }
 
@@ -614,57 +544,55 @@ fn creat_last_ops() -> R {
 /// lookup (Linux nd->total_link_count, MAXSYMLINKS): 40 make "new", 42
 /// are ELOOP, as for an open without O_CREAT
 fn creat_links() -> R {
-    sys_mkdir(b"/tmp/cc\0".as_ptr(), 0o755);
-    sys_symlink(b".\0".as_ptr(), b"/tmp/cc/s\0".as_ptr());
+    sys_mkdir(c"/tmp/cc", 0o755);
+    sys_symlink(c".", c"/tmp/cc/s");
     let r = (|| {
         cc_chain(21);
         let c = O_CREAT | O_WRONLY;
-        want(b"42 links", open_err(b"/tmp/cc/t00\0", c), ELOOP)?;
-        let r = open_err(b"/tmp/cc/t00\0", O_RDONLY);
+        want(b"42 links", open_err(c"/tmp/cc/t00", c), ELOOP)?;
+        let r = open_err(c"/tmp/cc/t00", O_RDONLY);
         want(b"42 links plain", r, ELOOP)?;
         cc_unchain(21);
         cc_chain(20);
-        want(b"40 links", open_err(b"/tmp/cc/t00\0", c), 0)?;
+        want(b"40 links", open_err(c"/tmp/cc/t00", c), 0)?;
         let mut st = Stat::default();
-        want(b"made", sys_lstat(b"/tmp/cc/new\0".as_ptr(), &mut st), 0)?;
-        want(b"40 links plain", open_err(b"/tmp/cc/t00\0", O_RDONLY), 0)
+        want(b"made", sys_lstat(c"/tmp/cc/new", &mut st), 0)?;
+        want(b"40 links plain", open_err(c"/tmp/cc/t00", O_RDONLY), 0)
     })();
     cc_unchain(21);
-    sys_unlink(b"/tmp/cc/new\0".as_ptr());
-    sys_unlink(b"/tmp/cc/s\0".as_ptr());
-    sys_rmdir(b"/tmp/cc\0".as_ptr());
+    sys_unlink(c"/tmp/cc/new");
+    sys_unlink(c"/tmp/cc/s");
+    sys_rmdir(c"/tmp/cc");
     r
 }
 
 fn cc_chain(n: usize) {
-    let (mut lb, mut tb) = ([0u8; 64], [0u8; 64]);
     for i in 0..n {
-        let l = numbered(&mut lb, b"/tmp/cc/t", i, b"");
-        let t: &[u8] = if i + 1 == n {
-            b"s/new\0"
+        let l = numbered(b"/tmp/cc/t", i, b"");
+        let t = if i + 1 == n {
+            Path::new().with(b"s/new")
         } else {
-            numbered(&mut tb, b"s/t", i + 1, b"")
+            numbered(b"s/t", i + 1, b"")
         };
-        sys_unlink(l.as_ptr());
-        sys_symlink(t.as_ptr(), l.as_ptr());
+        sys_unlink(&l);
+        sys_symlink(&t, &l);
     }
 }
 
 fn cc_unchain(n: usize) {
-    let mut lb = [0u8; 64];
     for i in 0..n {
-        sys_unlink(numbered(&mut lb, b"/tmp/cc/t", i, b"").as_ptr());
+        sys_unlink(&numbered(b"/tmp/cc/t", i, b""));
     }
 }
 
 /// openat2 of `p` from `dfd` with `flags` (mode 0644) and `resolve`:
 /// the errno, or 0 (the file closed)
-fn open2_err(dfd: i32, p: &[u8], flags: u32, resolve: u64) -> i64 {
+fn open2_err(dfd: i32, p: &CStr, flags: u32, resolve: u64) -> i64 {
     let mut how = [0u8; 24];
     how[..8].copy_from_slice(&u64::from(flags).to_ne_bytes());
     how[8..16].copy_from_slice(&0o644u64.to_ne_bytes());
     how[16..].copy_from_slice(&resolve.to_ne_bytes());
-    let fd = sys_openat2(dfd, p.as_ptr(), how.as_ptr(), how.len());
+    let fd = sys_openat2(dfd, p, &how);
     if fd >= 0 {
         sys_close(fd as u64);
         return 0;
@@ -680,55 +608,55 @@ fn open2_err(dfd: i32, p: &[u8], flags: u32, resolve: u64) -> i64 {
 fn creat_scoped() -> R {
     const BENEATH: u64 = 0x08;
     const IN_ROOT: u64 = 0x10;
-    sys_mkdir(b"/tmp/cs\0".as_ptr(), 0o755);
-    sys_mkdir(b"/tmp/cs/d\0".as_ptr(), 0o755);
-    let links: [(&[u8], &[u8]); 3] = [
-        (b"/tmp/cs/o2\0", b"/tmp/cs/d/abs\0"),
-        (b"../o3\0", b"/tmp/cs/d/up\0"),
-        (b"/n2\0", b"/tmp/cs/d/root\0"),
+    sys_mkdir(c"/tmp/cs", 0o755);
+    sys_mkdir(c"/tmp/cs/d", 0o755);
+    let links: [(&CStr, &CStr); 3] = [
+        (c"/tmp/cs/o2", c"/tmp/cs/d/abs"),
+        (c"../o3", c"/tmp/cs/d/up"),
+        (c"/n2", c"/tmp/cs/d/root"),
     ];
     for (t, l) in links {
-        sys_symlink(t.as_ptr(), l.as_ptr());
+        sys_symlink(t, l);
     }
-    let dfd = sys_open(b"/tmp/cs/d\0".as_ptr(), O_DIRECTORY | O_RDONLY, 0);
+    let dfd = sys_open(c"/tmp/cs/d", O_DIRECTORY | O_RDONLY, 0);
     let r = (|| {
         if dfd < 0 {
             return Err((&b"dirfd"[..], dfd));
         }
         let (d, c) = (dfd as i32, O_CREAT | O_WRONLY);
         let mut st = Stat::default();
-        want(b"beneath ..", open2_err(d, b"../o1\0", c, BENEATH), EXDEV)?;
-        want(b"beneath abs", open2_err(d, b"abs\0", c, BENEATH), EXDEV)?;
-        want(b"beneath up", open2_err(d, b"up\0", c, BENEATH), EXDEV)?;
-        for p in [&b"/tmp/cs/o1\0"[..], b"/tmp/cs/o2\0", b"/tmp/cs/o3\0"] {
-            want(b"nothing made", sys_lstat(p.as_ptr(), &mut st), ENOENT)?;
+        want(b"beneath ..", open2_err(d, c"../o1", c, BENEATH), EXDEV)?;
+        want(b"beneath abs", open2_err(d, c"abs", c, BENEATH), EXDEV)?;
+        want(b"beneath up", open2_err(d, c"up", c, BENEATH), EXDEV)?;
+        for p in [c"/tmp/cs/o1", c"/tmp/cs/o2", c"/tmp/cs/o3"] {
+            want(b"nothing made", sys_lstat(p, &mut st), ENOENT)?;
         }
-        want(b"in root ..", open2_err(d, b"../n1\0", c, IN_ROOT), 0)?;
-        want(b"in root abs", open2_err(d, b"root\0", c, IN_ROOT), 0)?;
-        want(b"in root up", open2_err(d, b"up\0", c, IN_ROOT), 0)?;
-        for p in [&b"/tmp/cs/d/n1\0"[..], b"/tmp/cs/d/n2\0", b"/tmp/cs/d/o3\0"] {
-            want(b"made inside", sys_lstat(p.as_ptr(), &mut st), 0)?;
+        want(b"in root ..", open2_err(d, c"../n1", c, IN_ROOT), 0)?;
+        want(b"in root abs", open2_err(d, c"root", c, IN_ROOT), 0)?;
+        want(b"in root up", open2_err(d, c"up", c, IN_ROOT), 0)?;
+        for p in [c"/tmp/cs/d/n1", c"/tmp/cs/d/n2", c"/tmp/cs/d/o3"] {
+            want(b"made inside", sys_lstat(p, &mut st), 0)?;
         }
-        let r = sys_lstat(b"/tmp/cs/o3\0".as_ptr(), &mut st);
+        let r = sys_lstat(c"/tmp/cs/o3", &mut st);
         want(b"none outside", r, ENOENT)
     })();
     if dfd >= 0 {
         sys_close(dfd as u64);
     }
     for (_, l) in links {
-        sys_unlink(l.as_ptr());
+        sys_unlink(l);
     }
     for p in [
-        &b"/tmp/cs/o1\0"[..],
-        b"/tmp/cs/o2\0",
-        b"/tmp/cs/o3\0",
-        b"/tmp/cs/d/n1\0",
-        b"/tmp/cs/d/n2\0",
-        b"/tmp/cs/d/o3\0",
+        c"/tmp/cs/o1",
+        c"/tmp/cs/o2",
+        c"/tmp/cs/o3",
+        c"/tmp/cs/d/n1",
+        c"/tmp/cs/d/n2",
+        c"/tmp/cs/d/o3",
     ] {
-        sys_unlink(p.as_ptr());
+        sys_unlink(p);
     }
-    sys_rmdir(b"/tmp/cs/d\0".as_ptr());
-    sys_rmdir(b"/tmp/cs\0".as_ptr());
+    sys_rmdir(c"/tmp/cs/d");
+    sys_rmdir(c"/tmp/cs");
     r
 }

@@ -31,11 +31,14 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
+use crate::thread::Words;
+use hk_syscall::Space;
+use hk_syscall::load;
 use hk_syscall::{
-    MAP_ANONYMOUS, MAP_PRIVATE, PROT_NONE, PROT_READ, SA_RESTORER, SA_SIGINFO, SIG_BLOCK, SIG_IGN,
-    SIGILL, SIGSEGV, SIGTRAP, sys_exit, sys_fork, sys_mmap, sys_munmap, sys_rt_sigaction,
-    sys_rt_sigprocmask, sys_wait4,
+    MAP_ANONYMOUS, MAP_PRIVATE, PROT_NONE, PROT_READ, PTRACE_CONT, PTRACE_TRACEME, SIG_BLOCK,
+    SIGILL, SIGSEGV, SIGTRAP, sys_exit, sys_fork, sys_rt_sigaction, sys_rt_sigprocmask, sys_wait4,
 };
+use hk_syscall::{SigAction, SigInfo};
 
 const SEGV_MAPERR: i32 = 1;
 const SEGV_ACCERR: i32 = 2;
@@ -65,13 +68,18 @@ struct Seen {
     pc: u64,
 }
 
-static mut SEEN: Seen = Seen {
-    count: 0,
-    signo: 0,
-    code: 0,
-    addr: 0,
-    pc: 0,
-};
+static SEEN: Words<5> = Words::new();
+
+fn seen() -> Seen {
+    let [count, signo, code, addr, pc] = SEEN.get();
+    Seen {
+        count,
+        signo: signo as i32,
+        code: code as i32,
+        addr,
+        pc,
+    }
+}
 
 // ucontext offsets (Linux): x86-64 uc_mcontext at 40; arm64 at 176
 #[cfg(target_arch = "x86_64")]
@@ -88,39 +96,37 @@ mod uc {
     pub const PC: usize = 176 + 8 + 31 * 8 + 8;
 }
 
-extern "C" fn fault_handler(signo: i32, info: *const u8, ucp: *mut u8) {
-    unsafe {
-        let code = *(info.add(8) as *const i32);
-        let addr = *(info.add(16) as *const u64);
-        #[cfg(target_arch = "x86_64")]
-        {
-            let pc = *(ucp.add(uc::RIP) as *const u64);
-            SEEN = Seen {
-                count: SEEN.count + 1,
-                signo,
-                code,
-                addr,
-                pc,
-            };
-            // Resume at the address the test left in R12; mark RAX
-            *(ucp.add(uc::RIP) as *mut u64) = *(ucp.add(uc::R12) as *const u64);
-            *(ucp.add(uc::RAX) as *mut u64) = HANDLER_MARK;
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            let pc = *(ucp.add(uc::PC) as *const u64);
-            SEEN = Seen {
-                count: SEEN.count + 1,
-                signo,
-                code,
-                addr,
-                pc,
-            };
-            // Resume at the address the test left in x9; mark x12
-            *(ucp.add(uc::PC) as *mut u64) = *(ucp.add(uc::x(9)) as *const u64);
-            *(ucp.add(uc::x(12)) as *mut u64) = HANDLER_MARK;
-        }
-    }
+/// What the test sees of the handler's frame
+///
+/// # Safety
+/// The kernel runs it as an `InfoHandler`.
+unsafe extern "C" fn fault_handler(signo: i32, info: &SigInfo, ucp: *mut u8) {
+    #[cfg(target_arch = "x86_64")]
+    let (pc, result) = (uc::RIP, uc::RAX);
+    #[cfg(target_arch = "aarch64")]
+    let (pc, result) = (uc::PC, uc::x(12));
+    // Where the test left the address to resume at
+    #[cfg(target_arch = "x86_64")]
+    let resume = uc::R12;
+    #[cfg(target_arch = "aarch64")]
+    let resume = uc::x(9);
+    // SAFETY: offsets in the ucontext of this handler
+    let reg = |at: usize| unsafe { ucp.add(at) }.cast::<u64>();
+    // SAFETY: as above
+    let (at, to) = unsafe { (reg(pc).read(), reg(resume).read()) };
+    let w = |v: i32| v.cast_unsigned().into();
+    SEEN.set([
+        seen().count + 1,
+        w(signo),
+        w(info.si_code),
+        info.si_addr(),
+        at,
+    ]);
+    // SAFETY: as above; the instruction after the faulting one, whose
+    // `run_fault!` expects the mark
+    unsafe { reg(pc).write(to) };
+    // SAFETY: as above
+    unsafe { reg(result).write(HANDLER_MARK) };
 }
 
 /// Registers observed after the faulting instruction was skipped
@@ -142,6 +148,8 @@ pub(crate) struct After {
 macro_rules! run_fault {
     ($insn:literal, $arg:expr) => {{
         let (result, keep1, keep2, fault_pc, resume_pc): (u64, u64, u64, u64, u64);
+        // SAFETY: the instruction faults, and the handler goes on at label 4;
+        // every register used is named
         unsafe {
             core::arch::asm!(
                 "lea r12, [rip + 4f]",
@@ -173,6 +181,8 @@ macro_rules! run_fault {
 macro_rules! run_fault {
     ($insn:literal, $arg:expr) => {{
         let (result, keep1, keep2, fault_pc, resume_pc): (u64, u64, u64, u64, u64);
+        // SAFETY: the instruction faults, and the handler goes on at label 4;
+        // every register used is named
         unsafe {
             core::arch::asm!(
                 "adr x9, 4f",
@@ -202,40 +212,24 @@ pub(crate) use run_fault;
 /// The SIGSEGV of the last `run_fault!` since `reset`, if it faulted:
 /// (si_code, si_addr)
 pub(crate) fn fault_seen() -> Option<(i32, u64)> {
-    let s = unsafe { core::ptr::read_volatile(&raw const SEEN) };
+    let s = seen();
     (s.count > 0).then_some((s.code, s.addr))
 }
 
 /// Forget the faults seen so far
 pub(crate) fn reset() {
-    unsafe {
-        core::ptr::write_volatile(
-            &raw mut SEEN,
-            Seen {
-                count: 0,
-                signo: 0,
-                code: 0,
-                addr: 0,
-                pc: 0,
-            },
-        )
-    };
+    SEEN.set([0; 5]);
 }
 
 pub(crate) fn install(sig: u32) -> bool {
-    let action: [u64; 4] = [
-        fault_handler as *const () as u64,
-        SA_SIGINFO | SA_RESTORER,
-        crate::signal::signals::restorer_addr(),
-        0,
-    ];
-    sys_rt_sigaction(sig, action.as_ptr() as u64, 0, 8) == 0
+    let action = SigAction::info(fault_handler, 0);
+    sys_rt_sigaction(sig, Some(&action), None) == 0
 }
 
 /// Check what the handler saw and the state after resuming. Prints the
 /// result line; returns the child exit code.
 fn verify(name: &[u8], after: &After, signo: u32, code: i32, addr: u64, pc: u64) -> u64 {
-    let s = unsafe { core::ptr::read_volatile(&raw const SEEN) };
+    let s = seen();
     let mut err: i64 = 0;
     if s.count != 1 {
         err = 1;
@@ -264,9 +258,9 @@ fn verify(name: &[u8], after: &After, signo: u32, code: i32, addr: u64, pc: u64)
     print(b" count=");
     print_num(s.count as i64);
     print(b" signo=");
-    print_num(s.signo as i64);
+    print_num(i64::from(s.signo));
     print(b" code=");
-    print_num(s.code as i64);
+    print_num(i64::from(s.code));
     print(b" addr=");
     print_num(s.addr as i64);
     print(b" want ");
@@ -291,10 +285,10 @@ fn in_child(name: &[u8], f: fn() -> u64) {
         return;
     }
     let mut status: i32 = 0;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
     if status & 0x7f != 0 {
         print(name);
-        fail_num(b":FAIL: child killed by signal ", (status & 0x7f) as i64);
+        fail_num(b":FAIL: child killed by signal ", i64::from(status & 0x7f));
     } else if (status >> 8) & 0xff == 9 {
         print(name);
         println(b":FAIL: sigaction");
@@ -306,8 +300,6 @@ fn in_child(name: &[u8], f: fn() -> u64) {
 /// child's handler still gets the fault's details (Linux keeps the
 /// siginfo across the ptrace stop)
 fn in_traced_child(name: &[u8], f: fn() -> u64) {
-    const PTRACE_TRACEME: i64 = 0;
-    const PTRACE_CONT: i64 = 7;
     let pid = sys_fork();
     if pid == 0 {
         hk_syscall::sys_ptrace(PTRACE_TRACEME, 0, 0, 0);
@@ -321,7 +313,7 @@ fn in_traced_child(name: &[u8], f: fn() -> u64) {
     }
     let mut status: i32 = 0;
     loop {
-        sys_wait4(pid, &mut status, 0, 0);
+        sys_wait4(pid, Some(&mut status), 0, None);
         if status & 0xff != 0x7f {
             break;
         }
@@ -332,7 +324,7 @@ fn in_traced_child(name: &[u8], f: fn() -> u64) {
     }
     if status & 0x7f != 0 {
         print(name);
-        fail_num(b":FAIL: child killed by signal ", (status & 0x7f) as i64);
+        fail_num(b":FAIL: child killed by signal ", i64::from(status & 0x7f));
     }
 }
 
@@ -357,8 +349,9 @@ fn segv_traced() -> u64 {
 }
 
 fn unmapped_page() -> u64 {
-    let a = sys_mmap(0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    sys_munmap(a as u64, 4096);
+    let mut vm = Space::new();
+    let a = vm.mmap(0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    vm.munmap(a as u64, 4096);
     a as u64
 }
 
@@ -382,18 +375,19 @@ fn segv_maperr() -> u64 {
 }
 
 fn segv_accerr() -> u64 {
+    let mut vm = Space::new();
     if !install(SIGSEGV) {
         return 9;
     }
-    let page = sys_mmap(0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as u64;
+    let page = vm.mmap(0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as u64;
     let addr = page + 0x100;
     // Populate it first: the store then hits a present read-only page
-    unsafe { core::ptr::read_volatile(addr as *const u64) };
+    vm.get::<u64>(addr);
     #[cfg(target_arch = "x86_64")]
     let a = run_fault!("mov qword ptr [rdi], rdx", addr);
     #[cfg(target_arch = "aarch64")]
     let a = run_fault!("str x10, [x0]", addr);
-    sys_munmap(page, 4096);
+    vm.munmap(page, 4096);
     verify(
         b"FAULT_SEGV_ACCERR",
         &a,
@@ -405,16 +399,17 @@ fn segv_accerr() -> u64 {
 }
 
 fn segv_prot_none() -> u64 {
+    let mut vm = Space::new();
     if !install(SIGSEGV) {
         return 9;
     }
-    let page = sys_mmap(0, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as u64;
+    let page = vm.mmap(0, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as u64;
     let addr = page + 0x40;
     #[cfg(target_arch = "x86_64")]
     let a = run_fault!("mov rax, [rdi]", addr);
     #[cfg(target_arch = "aarch64")]
     let a = run_fault!("ldr x12, [x0]", addr);
-    sys_munmap(page, 4096);
+    vm.munmap(page, 4096);
     verify(
         b"FAULT_PROT_NONE",
         &a,
@@ -504,7 +499,7 @@ fn expect_killed(name: &[u8], prep: fn() -> bool) {
             sys_exit(9);
         }
         let addr = unmapped_page();
-        unsafe { core::ptr::read_volatile(addr as *const u64) };
+        load(addr);
         sys_exit(0);
     }
     if pid < 0 {
@@ -513,23 +508,23 @@ fn expect_killed(name: &[u8], prep: fn() -> bool) {
         return;
     }
     let mut status: i32 = 0;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
     print(name);
     if status & 0x7f == SIGSEGV as i32 {
         println(b":OK");
     } else {
-        fail_num(b":FAIL: wait status ", status as i64);
+        fail_num(b":FAIL: wait status ", i64::from(status));
     }
 }
 
 fn prep_blocked() -> bool {
     let set: u64 = 1 << (SIGSEGV - 1);
-    install(SIGSEGV) && sys_rt_sigprocmask(SIG_BLOCK, &set as *const u64 as u64, 0, 8) == 0
+    install(SIGSEGV) && sys_rt_sigprocmask(SIG_BLOCK, Some(&set), None) == 0
 }
 
 fn prep_ignored() -> bool {
-    let action: [u64; 4] = [SIG_IGN, 0, 0, 0];
-    sys_rt_sigaction(SIGSEGV, action.as_ptr() as u64, 0, 8) == 0
+    let action = SigAction::IGN;
+    sys_rt_sigaction(SIGSEGV, Some(&action), None) == 0
 }
 
 /// Run all fault-signal tests
@@ -558,10 +553,17 @@ pub fn run_tests() {
 const UC_RIP: usize = 40 + 16 * 8;
 
 /// SIGUSR1 handler: return to a non-canonical RIP
+///
+/// # Safety
+/// The kernel runs it as an `InfoHandler`.
 #[cfg(target_arch = "x86_64")]
-extern "C" fn bad_rip_handler(_sig: i32, _info: *const u8, uc: *mut u8) {
+unsafe extern "C" fn bad_rip_handler(_sig: i32, _info: &SigInfo, uc: *mut u8) {
     // SAFETY: the kernel's ucontext for this handler
-    unsafe { (uc.add(UC_RIP) as *mut u64).write_volatile(0x8000_0000_0000_0000) };
+    unsafe {
+        uc.add(UC_RIP)
+            .cast::<u64>()
+            .write_volatile(0x8000_0000_0000_0000)
+    };
 }
 
 /// BAD_IRET: a sigreturn to a non-canonical RIP dies of SIGSEGV
@@ -570,24 +572,19 @@ fn bad_iret() {
     use hk_syscall::{SIGUSR1, sys_getpid, sys_kill};
     let pid = sys_fork();
     if pid == 0 {
-        let action: [u64; 4] = [
-            bad_rip_handler as *const () as u64,
-            SA_SIGINFO | SA_RESTORER,
-            crate::signal::signals::restorer_addr(),
-            0,
-        ];
-        if sys_rt_sigaction(SIGUSR1, action.as_ptr() as u64, 0, 8) != 0 {
+        let action = SigAction::info(bad_rip_handler, 0);
+        if sys_rt_sigaction(SIGUSR1, Some(&action), None) != 0 {
             sys_exit(100);
         }
         sys_kill(sys_getpid(), SIGUSR1);
         sys_exit(1); // not reached: the sigreturn goes to the bad RIP
     }
     let mut status: i32 = 0;
-    let r = sys_wait4(pid, &mut status, 0, 0);
+    let r = sys_wait4(pid, Some(&mut status), 0, None);
     if r == pid && status & 0x7f == SIGSEGV as i32 {
         pass(b"BAD_IRET");
     } else {
-        fail_num(b"BAD_IRET:FAIL status ", status as i64);
+        fail_num(b"BAD_IRET:FAIL status ", i64::from(status));
     }
 }
 
@@ -600,13 +597,8 @@ extern "C" fn trap_handler(_sig: i32) {}
 fn df_entry() {
     let pid = sys_fork();
     if pid == 0 {
-        let action: [u64; 4] = [
-            trap_handler as *const () as u64,
-            SA_RESTORER,
-            crate::signal::signals::restorer_addr(),
-            0,
-        ];
-        if sys_rt_sigaction(SIGTRAP, action.as_ptr() as u64, 0, 8) != 0 {
+        let action = SigAction::new(trap_handler, 0);
+        if sys_rt_sigaction(SIGTRAP, Some(&action), None) != 0 {
             sys_exit(100);
         }
         let (flags, kept): (u64, u64);
@@ -627,19 +619,23 @@ fn df_entry() {
         sys_exit(if ok { 0 } else { 1 });
     }
     let mut status: i32 = 0;
-    let r = sys_wait4(pid, &mut status, 0, 0);
+    let r = sys_wait4(pid, Some(&mut status), 0, None);
     if r == pid && status == 0 {
         pass(b"DF_ENTRY");
     } else {
-        fail_num(b"DF_ENTRY:FAIL status ", status as i64);
+        fail_num(b"DF_ENTRY:FAIL status ", i64::from(status));
     }
 }
 
 /// The SIGUSR1 handler's view of its sigcontext: (trapno or 0, error /
 /// ESR, cr2 / fault_address)
-static mut LAST: [u64; 3] = [0; 3];
+static LAST: Words<3> = Words::new();
 
-extern "C" fn last_handler(_sig: i32, _info: *const u8, uc: *mut u8) {
+/// What the test sees of the handler's frame
+///
+/// # Safety
+/// The kernel runs it as an `InfoHandler`.
+unsafe extern "C" fn last_handler(_sig: i32, _info: &SigInfo, uc: *mut u8) {
     // SAFETY: the kernel's ucontext for this handler (Linux layouts)
     unsafe {
         #[cfg(target_arch = "x86_64")]
@@ -667,7 +663,7 @@ extern "C" fn last_handler(_sig: i32, _info: *const u8, uc: *mut u8) {
             }
             [0, esr, r(176)]
         };
-        core::ptr::write_volatile(&raw mut LAST, seen);
+        LAST.set(seen);
     }
 }
 
@@ -678,16 +674,10 @@ fn fault_details(addr: u64) -> [u64; 3] {
     let _ = run_fault!("mov rax, [rdi]", addr);
     #[cfg(target_arch = "aarch64")]
     let _ = run_fault!("ldr x12, [x0]", addr);
-    let act: [u64; 4] = [
-        last_handler as *const () as u64,
-        SA_SIGINFO | SA_RESTORER,
-        crate::signal::signals::restorer_addr(),
-        0,
-    ];
-    sys_rt_sigaction(10, act.as_ptr() as u64, 0, 8);
+    let act = SigAction::info(last_handler, 0);
+    sys_rt_sigaction(10, Some(&act), None);
     hk_syscall::sys_kill(hk_syscall::sys_getpid(), 10);
-    // SAFETY: written by the handler, which has run
-    unsafe { core::ptr::read_volatile(&raw const LAST) }
+    LAST.get()
 }
 
 fn kernel_addr() -> u64 {

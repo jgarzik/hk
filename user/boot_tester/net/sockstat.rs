@@ -15,6 +15,7 @@
 //!   RCU-deferred free of SOCK_RCU_FREE sockets), not a grace period
 //!   later
 
+use core::ffi::CStr;
 use hk_syscall::{
     AF_INET, CLONE_NEWNET, SOCK_DGRAM, SOCK_RAW, sys_exit, sys_fork, sys_socket, sys_unshare,
 };
@@ -27,18 +28,18 @@ use crate::net::tcp_xfer::{accept, listener, wait_child};
 const IPPROTO_ICMP: i32 = 1;
 
 /// The file's text
-struct Stat {
+pub(super) struct Stat {
     buf: [u8; 1024],
     len: usize,
 }
 
 impl Stat {
-    fn read() -> Option<Stat> {
+    pub(super) fn read() -> Option<Stat> {
         let mut s = Stat {
             buf: [0; 1024],
             len: 0,
         };
-        let n = read_file(b"/proc/net/sockstat\0", &mut s.buf);
+        let n = read_file(c"/proc/net/sockstat", &mut s.buf);
         if n <= 0 || n as usize == s.buf.len() {
             return None;
         }
@@ -48,7 +49,7 @@ impl Stat {
 
     /// Field `name` of the line tagged `tag` ("TCP:"): the number after
     /// the name
-    fn get(&self, tag: &[u8], name: &[u8]) -> Option<i64> {
+    pub(super) fn get(&self, tag: &[u8], name: &[u8]) -> Option<i64> {
         let line = self.buf[..self.len]
             .split(|&b| b == b'\n')
             .find(|l| l.starts_with(tag))?;
@@ -107,7 +108,7 @@ pub fn run_tests() {
     } else if code == 2 && host_mode() {
         skip(b"SOCKSTAT", b"unshare(CLONE_NEWNET) not permitted");
     } else {
-        fail_num(b"SOCKSTAT:FAIL status=", st as i64);
+        fail_num(b"SOCKSTAT:FAIL status=", i64::from(st));
     }
 }
 
@@ -227,7 +228,7 @@ fn counts() {
 }
 
 const AF_PACKET: i32 = 17;
-const PING_RANGE: &[u8] = b"/proc/sys/net/ipv4/ping_group_range\0";
+const PING_RANGE: &CStr = c"/proc/sys/net/ipv4/ping_group_range";
 /// Sockets of each kind
 const EACH: usize = 4;
 

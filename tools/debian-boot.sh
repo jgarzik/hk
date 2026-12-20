@@ -86,7 +86,7 @@ if [ "$KERNEL_KIND" = linux ]; then
     if [ ! -f "$LINUX_KERNEL" ]; then
         echo "debian-boot: fetching reference Linux $KVER ($DEB_ARCH)..." >&2
         if $USE_APT; then
-            (cd "$KDIR" && apt-get download "linux-image-$KVER" >/dev/null)
+            fetch_deb "linux-image-$KVER" "$DEB_ARCH" "$KDIR/linux-image.deb"
         else
             fetch_deb "linux-image-unsigned-$KVER" "$DEB_ARCH" "$KDIR/linux-image.deb" "$PKGVER"
         fi
@@ -299,7 +299,7 @@ DISK_INIT
                     MOD_TMP="$WORK/linux-mods"
                     mkdir -p "$MOD_TMP"
                     if $USE_APT; then
-                        (cd "$MOD_TMP" && apt-get download "linux-modules-$KVER" >/dev/null)
+                        fetch_deb "linux-modules-$KVER" "$DEB_ARCH" "$MOD_TMP/linux-modules.deb"
                     else
                         fetch_deb "linux-modules-$KVER" "$DEB_ARCH" "$MOD_TMP/linux-modules.deb" "$PKGVER"
                     fi

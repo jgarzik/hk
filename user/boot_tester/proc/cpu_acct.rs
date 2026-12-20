@@ -23,19 +23,12 @@
 //!   EINVAL
 
 use crate::harness::verdict;
-use crate::mm::fork_mm::{join, spawn_thread};
+use crate::path::Path;
+use crate::thread::Thread;
 use core::sync::atomic::{AtomicU32, Ordering};
-use hk_syscall::{Timespec, Timeval, sys_clock_gettime, sys_getrusage, sys_nanosleep};
+use hk_syscall::{RUsage, Timespec, Timeval, sys_clock_gettime, sys_getrusage, sys_nanosleep};
 
 /// struct rusage: the two times, then 14 longs
-#[repr(C)]
-#[derive(Default)]
-struct Rusage {
-    ru_utime: Timeval,
-    ru_stime: Timeval,
-    rest: [i64; 14],
-}
-
 const RUSAGE_SELF: i32 = 0;
 const MS: i64 = 1_000_000;
 
@@ -51,21 +44,9 @@ pub fn run_tests() {
 
 /// Stat field 9 (flags) of /proc/<pid>/stat, or None
 fn stat_flags(pid: i64) -> Option<u64> {
-    let mut path = [0u8; 24];
-    path[..6].copy_from_slice(b"/proc/");
-    let mut d = [0u8; 10];
-    let (mut n, mut p) = (0, pid);
-    while p > 0 || n == 0 {
-        d[n] = b'0' + (p % 10) as u8;
-        p /= 10;
-        n += 1;
-    }
-    for i in 0..n {
-        path[6 + i] = d[n - 1 - i];
-    }
-    path[6 + n..6 + n + 6].copy_from_slice(b"/stat\0");
+    let path: Path = Path::new().with(b"/proc/").with(pid).with(b"/stat");
     let mut buf = [0u8; 1024];
-    let r = crate::helpers::read_file(&path[..6 + n + 6], &mut buf);
+    let r = crate::helpers::read_file(&path, &mut buf);
     if r <= 0 {
         return None;
     }
@@ -122,12 +103,7 @@ extern "C" fn burn_and_exit(_: u64) -> ! {
 
 fn exited() {
     let before = own_cpu_ms(true);
-    let ok = unsafe {
-        let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-        let ctid = &raw mut CTID;
-        core::ptr::write_volatile(ctid, 1);
-        spawn_thread(top, burn_and_exit, 0, ctid) > 0 && join(ctid)
-    };
+    let ok = THREAD.start(burn_and_exit, 0) > 0 && THREAD.join();
     let grew = own_cpu_ms(true) - before;
     verdict(b"CPU_ACCT_EXITED", ok && grew >= 180, grew);
 }
@@ -139,7 +115,7 @@ fn ms_of(t: &Timeval) -> i64 {
 /// cutime + cstime from /proc/self/stat (fields 16 and 17), in ticks
 fn stat_children_ticks() -> i64 {
     let mut buf = [0u8; 1024];
-    let n = crate::helpers::read_file(b"/proc/self/stat\0", &mut buf);
+    let n = crate::helpers::read_file(c"/proc/self/stat", &mut buf);
     if n <= 0 {
         return -1;
     }
@@ -158,7 +134,7 @@ fn stat_children_ticks() -> i64 {
         if field == 16 || field == 17 {
             let mut v = 0i64;
             for &c in tok {
-                v = v * 10 + (c - b'0') as i64;
+                v = v * 10 + i64::from(c - b'0');
             }
             sum += v;
         }
@@ -168,11 +144,11 @@ fn stat_children_ticks() -> i64 {
 
 fn children() {
     use hk_syscall::{sys_exit, sys_fork, sys_times, sys_wait4};
-    let mut base = Rusage::default();
-    sys_getrusage(-1, &mut base as *mut Rusage as *mut u8);
+    let mut base = RUsage::filled(0);
+    sys_getrusage(-1, &mut base);
     let base_ms = ms_of(&base.ru_utime) + ms_of(&base.ru_stime);
     let mut tb = [0i64; 4];
-    sys_times(tb.as_mut_ptr() as *mut u8);
+    sys_times(Some(&mut tb));
     let base_stat = stat_children_ticks();
     let pid = sys_fork();
     if pid == 0 {
@@ -180,14 +156,14 @@ fn children() {
         sys_exit(0);
     }
     let mut st = 0i32;
-    let mut ru = Rusage::default();
-    sys_wait4(pid, &mut st, 0, &mut ru as *mut Rusage as u64);
+    let mut ru = RUsage::filled(0);
+    sys_wait4(pid, Some(&mut st), 0, Some(&mut ru));
     let waited = ms_of(&ru.ru_utime) + ms_of(&ru.ru_stime);
-    let mut ch = Rusage::default();
-    sys_getrusage(-1, &mut ch as *mut Rusage as *mut u8);
+    let mut ch = RUsage::filled(0);
+    sys_getrusage(-1, &mut ch);
     let children = ms_of(&ch.ru_utime) + ms_of(&ch.ru_stime) - base_ms;
     let mut t = [0i64; 4];
-    sys_times(t.as_mut_ptr() as *mut u8);
+    sys_times(Some(&mut t));
     let ticks = t[2] + t[3] - tb[2] - tb[3];
     let stat = stat_children_ticks() - base_stat;
     let step = if waited < 180 {
@@ -233,13 +209,13 @@ fn nap(ms: i64) {
         tv_sec: ms / 1000,
         tv_nsec: (ms % 1000) * MS,
     };
-    sys_nanosleep(&ts, core::ptr::null_mut());
+    sys_nanosleep(&ts, None);
 }
 
 /// System time so far, in ms
 fn stime_ms() -> i64 {
-    let mut ru = Rusage::default();
-    sys_getrusage(RUSAGE_SELF, &mut ru as *mut Rusage as *mut u8);
+    let mut ru = RUsage::filled(0);
+    sys_getrusage(RUSAGE_SELF, &mut ru);
     ru.ru_stime.tv_sec * 1000 + ru.ru_stime.tv_usec / 1000
 }
 
@@ -252,8 +228,8 @@ fn sleep() {
 
 /// User time so far, in ms
 fn utime_ms() -> i64 {
-    let mut ru = Rusage::default();
-    sys_getrusage(RUSAGE_SELF, &mut ru as *mut Rusage as *mut u8);
+    let mut ru = RUsage::filled(0);
+    sys_getrusage(RUSAGE_SELF, &mut ru);
     ru.ru_utime.tv_sec * 1000 + ru.ru_utime.tv_usec / 1000
 }
 
@@ -274,10 +250,7 @@ fn user() {
 
 static STOP: AtomicU32 = AtomicU32::new(0);
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 
 /// Spin without syscalls until told to stop (bounded, in case)
 extern "C" fn spin(_: u64) -> ! {
@@ -303,12 +276,7 @@ fn thread_cpu_ms(tid: i64) -> i64 {
 }
 
 fn spinner() {
-    let tid = unsafe {
-        let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-        let ctid = &raw mut CTID;
-        core::ptr::write_volatile(ctid, 1);
-        spawn_thread(top, spin, 0, ctid)
-    };
+    let tid = THREAD.start(spin, 0);
     if tid <= 0 {
         return verdict(b"CPU_ACCT_SPINNER", false, -1);
     }
@@ -316,6 +284,6 @@ fn spinner() {
     // The spinner has had its CPU for most of the 300 ms
     let seen = thread_cpu_ms(tid);
     STOP.store(1, Ordering::Relaxed);
-    let joined = join(&raw mut CTID);
+    let joined = THREAD.join();
     verdict(b"CPU_ACCT_SPINNER", joined && seen >= 100, seen);
 }

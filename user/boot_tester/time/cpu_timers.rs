@@ -26,11 +26,11 @@
 //!   EOPNOTSUPP (Linux: thread CPU clocks have no nsleep)
 
 use crate::harness::verdict;
-use crate::mm::fork_mm::{join, spawn_thread};
-use crate::signal::signals::restorer_addr;
+use crate::thread::Thread;
 use core::sync::atomic::{AtomicU32, Ordering};
+use hk_syscall::SigAction;
 use hk_syscall::{
-    ITimerSpec, ITimerVal, SA_RESTORER, SigEvent, Timespec, Timeval, Zeroable, sys_clock_gettime,
+    ITimerSpec, ITimerVal, SigEvent, Timespec, Timeval, Zeroable, sys_clock_gettime,
     sys_clock_nanosleep, sys_exit, sys_fork, sys_getitimer, sys_rt_sigaction, sys_setitimer,
     sys_timer_create, sys_timer_delete, sys_timer_settime, sys_wait4,
 };
@@ -56,22 +56,9 @@ extern "C" fn on_signal(_: i32) {
     HITS.store(HITS.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
 }
 
-#[repr(C)]
-struct SigAction {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
-
 fn catch(sig: u32) {
-    let a = SigAction {
-        handler: on_signal as *const () as u64,
-        flags: SA_RESTORER,
-        restorer: restorer_addr(),
-        mask: 0,
-    };
-    sys_rt_sigaction(sig, &a as *const SigAction as u64, 0, 8);
+    let a = SigAction::new(on_signal, 0);
+    sys_rt_sigaction(sig, Some(&a), None);
 }
 
 fn clock_ms(clock: i32) -> i64 {
@@ -117,8 +104,8 @@ fn timer(clock: i32) -> i64 {
     sev.sigev_signo = SIGUSR2 as i32;
     sev.sigev_notify = SIGEV_SIGNAL;
     let mut id = -1i32;
-    let r = sys_timer_create(clock, &sev, &mut id);
-    if r != 0 { r } else { id as i64 }
+    let r = sys_timer_create(clock, Some(&sev), &mut id);
+    if r != 0 { r } else { i64::from(id) }
 }
 
 pub fn run_tests() {
@@ -140,7 +127,7 @@ fn one_shot(name: &[u8], clock: i32) {
         return verdict(name, false, id);
     }
     let start = clock_ms(clock);
-    sys_timer_settime(id as i32, 0, &spec(100, 0), core::ptr::null_mut());
+    sys_timer_settime(id as i32, 0, &spec(100, 0), None);
     let used = burn_until(clock, 1, 2000);
     let at = clock_ms(clock) - start;
     sys_timer_delete(id as i32);
@@ -158,10 +145,10 @@ fn periodic() {
     if id < 0 {
         return verdict(b"CPU_TIMER_PERIODIC", false, id);
     }
-    sys_timer_settime(id as i32, 0, &spec(20, 20), core::ptr::null_mut());
+    sys_timer_settime(id as i32, 0, &spec(20, 20), None);
     burn_until(PROCESS_CLOCK, 4, 3000);
     sys_timer_delete(id as i32);
-    let hits = HITS.load(Ordering::Relaxed) as i64;
+    let hits = i64::from(HITS.load(Ordering::Relaxed));
     verdict(b"CPU_TIMER_PERIODIC", hits >= 4, hits);
 }
 
@@ -205,7 +192,7 @@ fn tai() {
         },
         it_value: at,
     };
-    sys_timer_settime(id as i32, TIMER_ABSTIME, &s, core::ptr::null_mut());
+    sys_timer_settime(id as i32, TIMER_ABSTIME, &s, None);
     // Up to 2 s for it
     let ts = Timespec {
         tv_sec: 0,
@@ -215,13 +202,13 @@ fn tai() {
         if HITS.load(Ordering::Relaxed) > 0 {
             break;
         }
-        sys_nanosleep(&ts, core::ptr::null_mut());
+        sys_nanosleep(&ts, None);
     }
     sys_timer_delete(id as i32);
     tx.modes = ADJ_TAI;
     tx.constant = 0;
     sys_adjtimex(&mut tx);
-    let hits = HITS.load(Ordering::Relaxed) as i64;
+    let hits = i64::from(HITS.load(Ordering::Relaxed));
     verdict(
         b"TIMER_CREATE_TAI",
         hits >= 1 && (36..=38).contains(&ahead),
@@ -242,7 +229,7 @@ fn itimer_hits(which: i32, sig: u32, clock: i32) -> (u32, i64) {
             tv_usec: 80_000,
         },
     };
-    sys_setitimer(which, &v, core::ptr::null_mut());
+    sys_setitimer(which, Some(&v), None);
     let mut cur = ITimerVal::default();
     sys_getitimer(which, &mut cur);
     let left = cur.it_value.tv_usec;
@@ -260,7 +247,7 @@ fn itimers() {
     verdict(
         b"ITIMER_CPU",
         prof >= 1 && virt >= 1 && left_ok(pleft) && left_ok(vleft),
-        (prof * 10 + virt) as i64,
+        i64::from(prof * 10 + virt),
     );
 }
 
@@ -284,7 +271,7 @@ fn xcpu_child(fd: i32) -> ! {
     };
     sys_getrlimit(RLIMIT_CPU, &mut now);
     let msg = [HITS.load(Ordering::Relaxed) as u8, now.rlim_cur as u8];
-    sys_write(fd as u64, msg.as_ptr(), 2);
+    sys_write(fd as u64, &msg[..2]);
     // Into the hard limit: SIGKILL
     burn_until(PROF_CLOCK, u32::MAX, 5000);
     sys_exit(2)
@@ -293,28 +280,29 @@ fn xcpu_child(fd: i32) -> ! {
 fn rlimit_cpu() {
     use hk_syscall::{sys_close, sys_pipe2, sys_read};
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     let pid = sys_fork();
     if pid == 0 {
         xcpu_child(p[1]);
     }
     sys_close(p[1] as u64);
     let mut msg = [0u8; 2];
-    let n = sys_read(p[0] as u64, msg.as_mut_ptr(), 2);
+    let n = sys_read(p[0] as u64, &mut msg);
     sys_close(p[0] as u64);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     // SIGXCPU seen, soft limit now 2, then killed by SIGKILL
     let ok = n == 2 && msg[0] >= 1 && msg[1] == 2 && st & 0x7f == 9;
-    verdict(b"RLIMIT_CPU_XCPU", ok, st as i64 + 1000 * msg[0] as i64);
+    verdict(
+        b"RLIMIT_CPU_XCPU",
+        ok,
+        i64::from(st) + 1000 * i64::from(msg[0]),
+    );
 }
 
 static STOP: AtomicU32 = AtomicU32::new(0);
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 
 extern "C" fn spinner(_: u64) -> ! {
     let mut n: u64 = 0;
@@ -326,22 +314,17 @@ extern "C" fn spinner(_: u64) -> ! {
 }
 
 fn nsleep() {
-    let started = unsafe {
-        let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-        let ctid = &raw mut CTID;
-        core::ptr::write_volatile(ctid, 1);
-        spawn_thread(top, spinner, 0, ctid) > 0
-    };
+    let started = THREAD.start(spinner, 0) > 0;
     let before = clock_ms(PROCESS_CLOCK);
     let req = Timespec {
         tv_sec: 0,
         tv_nsec: 100 * MS,
     };
-    let r = sys_clock_nanosleep(PROCESS_CLOCK, 0, &req, core::ptr::null_mut());
+    let r = sys_clock_nanosleep(PROCESS_CLOCK, 0, &req, None);
     let used = clock_ms(PROCESS_CLOCK) - before;
     STOP.store(1, Ordering::Relaxed);
-    let joined = started && join(&raw mut CTID);
-    let thread = sys_clock_nanosleep(THREAD_CLOCK, 0, &req, core::ptr::null_mut());
+    let joined = started && THREAD.join();
+    let thread = sys_clock_nanosleep(THREAD_CLOCK, 0, &req, None);
     let v = if !joined {
         -1
     } else if r != 0 {
@@ -359,12 +342,7 @@ fn nsleep() {
 }
 
 fn dead_thread() {
-    let tid = unsafe {
-        let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-        let ctid = &raw mut CTID;
-        core::ptr::write_volatile(ctid, 1);
-        spawn_thread(top, spinner, 0, ctid)
-    };
+    let tid = THREAD.start(spinner, 0);
     if tid <= 0 {
         return verdict(b"CPU_TIMER_DEAD_THREAD", false, tid);
     }
@@ -372,7 +350,7 @@ fn dead_thread() {
     let clock = ((!(tid as i32)) << 3) | 4 | 2;
     let id = timer(clock);
     STOP.store(1, Ordering::Relaxed);
-    let joined = join(&raw mut CTID);
+    let joined = THREAD.join();
     STOP.store(0, Ordering::Relaxed);
     if id < 0 || !joined {
         return verdict(b"CPU_TIMER_DEAD_THREAD", false, id);
@@ -382,8 +360,8 @@ fn dead_thread() {
         tv_sec: 0,
         tv_nsec: 50 * MS,
     };
-    hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
-    let r = sys_timer_settime(id as i32, 0, &spec(10, 0), core::ptr::null_mut());
+    hk_syscall::sys_nanosleep(&ts, None);
+    let r = sys_timer_settime(id as i32, 0, &spec(10, 0), None);
     sys_timer_delete(id as i32);
     verdict(b"CPU_TIMER_DEAD_THREAD", r == -3, r);
 }

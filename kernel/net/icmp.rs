@@ -5,8 +5,10 @@
 //! icmp_echo_ignore_broadcasts applies), echo replies go to ping sockets, and
 //! error messages (destination unreachable, time exceeded, parameter
 //! problem) are matched to the socket that sent the offending packet
-//! (`IcmpErr` -> raw, UDP, ping; TCP's hook waits for the TCP rewrite).
-//! Frag-needed lowers the destination's path MTU.
+//! (`IcmpErr` -> raw, UDP, ping, TCP).
+//! Frag needed and redirects teach the destination's route a path MTU or
+//! a gateway once the quoted packet's protocol took it for a packet of
+//! ours (`update_route`).
 //!
 //! Send: `icmp_send` builds errors about a received or locally queued
 //! packet with Linux's guards (never about ICMP errors, broadcasts,
@@ -21,26 +23,22 @@
 //!
 //! The global credit is two atomics, updated lock-free (Linux
 //! icmp_global_allow: a stamp compare-exchange, then the credit).
-//! `IcmpRate.peers` (`crate::sync::spin::Mutex`, per namespace, thread
-//! only; Linux inet_peer_base.lock) is a leaf over the peer tree: a new
-//! peer's node is allocated GFP_ATOMIC under it, as Linux inet_getpeer
-//! does, and peers collected by the walk's GC are freed after it.
+//! The per-destination credit is in the destination's
+//! `inet::peer::InetPeer`.
 
 use crate::mm::page_alloc::Gfp;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
-use crate::util::rbtree::{RbTree, RbTreeNode, RbTreeNodeReservation};
-
-use crate::sync::spin::Mutex;
-
 use crate::net::NetNamespace;
 use crate::net::af_inet::RxInfo;
+use crate::net::csum::csum_view;
 use crate::net::ethernet::PktType;
 use crate::net::inet::fib::RouteType;
 use crate::net::inet::route;
 use crate::net::ipv4::{self, IP_HLEN_MIN, IPPROTO_ICMP, IpParams, Ipv4Addr, ip_checksum, pmtu};
 use crate::net::mib::*;
 use crate::net::skb::SkBuff;
+use crate::net::skb::data::View;
 use crate::sync::waitqueue::WaitQueue;
 
 /// ICMP header length
@@ -68,13 +66,20 @@ pub mod icmp_type {
 
 /// Codes
 pub mod code {
+    pub const NET_UNREACH: u8 = 0;
     pub const HOST_UNREACH: u8 = 1;
     pub const PROT_UNREACH: u8 = 2;
     pub const PORT_UNREACH: u8 = 3;
     pub const FRAG_NEEDED: u8 = 4;
+    /// A strict source route cannot be followed
+    pub const SR_FAILED: u8 = 5;
+    pub const PKT_FILTERED: u8 = 13;
     /// Highest unreachable code (NR_ICMP_UNREACH)
     pub const MAX_UNREACH: u8 = 15;
-    /// Time exceeded: fragment reassembly
+    /// Redirect: for the host
+    pub const REDIR_HOST: u8 = 1;
+    /// Time exceeded: the TTL; fragment reassembly
+    pub const EXC_TTL: u8 = 0;
     pub const EXC_FRAGTIME: u8 = 1;
 }
 
@@ -182,77 +187,11 @@ impl Global {
     }
 }
 
-/// Per-destination limiter (Linux inet_peer_xrlim_allow), ms
-#[derive(Clone, Copy, Debug)]
-pub struct XrLim {
-    pub tokens: u64,
-    pub last: u64,
-}
-
-/// Burst allowance in multiples of the rate (XRLIM_BURST_FACTOR)
-const BURST: u64 = 6;
-
-impl XrLim {
-    /// A new peer starts with a full burst (Linux: rate_last 60 s back)
-    pub fn new(now: u64) -> Self {
-        Self {
-            tokens: 0,
-            last: now.saturating_sub(60_000),
-        }
-    }
-
-    pub fn allow(&mut self, now: u64, timeout: u64) -> bool {
-        let delta = now.saturating_sub(self.last);
-        if delta != 0 {
-            self.last = now;
-            self.tokens = (self.tokens + delta).min(BURST * timeout);
-        }
-        if self.tokens >= timeout {
-            self.tokens -= timeout;
-            return true;
-        }
-        false
-    }
-}
-
-/// A peer (Linux struct inet_peer: its rate limiter and dtime, the
-/// last use, in ms)
-struct Peer {
-    lim: XrLim,
-    dtime: u64,
-}
-
-/// GC candidates per lookup (Linux PEER_MAX_GC)
-const PEER_MAX_GC: usize = 32;
-/// Peer time to live under high load and normally (Linux
-/// inet_peer_minttl, inet_peer_maxttl), ms
-const PEER_MINTTL: u64 = 120_000;
-const PEER_MAXTTL: u64 = 600_000;
-
-/// Peers past which entries are dropped aggressively (Linux
-/// inet_initpeers: 1% of memory in entries, 4096 to 65536 + 128)
-fn peer_threshold() -> usize {
-    static T: spin::Once<usize> = spin::Once::new();
-    *T.call_once(|| {
-        let entry = core::mem::size_of::<RbTreeNode<Ipv4Addr, Peer>>().next_multiple_of(64);
-        (crate::FRAME_ALLOCATOR.buffer_pages() * 4096 / (100 * entry)).clamp(4096, 65536 + 128)
-    })
-}
-
-/// A namespace's ICMP rate-limit state (Linux net->ipv4.icmp_global_*
-/// and net->ipv4.peers)
+/// A namespace's global ICMP rate limit (Linux
+/// net->ipv4.icmp_global_*)
+#[derive(Default)]
 pub struct IcmpRate {
     global: Global,
-    peers: Mutex<RbTree<Ipv4Addr, Peer>>,
-}
-
-impl Default for IcmpRate {
-    fn default() -> Self {
-        Self {
-            global: Global::default(),
-            peers: Mutex::new(RbTree::new()),
-        }
-    }
 }
 
 impl IcmpRate {
@@ -261,55 +200,6 @@ impl IcmpRate {
         let per_sec = i64::from(s.icmp_msgs_per_sec.load(Ordering::Relaxed));
         let burst = i64::from(s.icmp_msgs_burst.load(Ordering::Relaxed));
         self.global.allow(now, per_sec, burst)
-    }
-
-    /// Linux icmpv4_xrlim_allow: the peer for `dst` (inet_getpeer_v4,
-    /// made GFP_ATOMIC under the lock if new), then its limiter
-    /// (inet_peer_xrlim_allow; no peer, no limit). Peers the lookup
-    /// passed that outlived their time to live go (inet_peer_gc).
-    fn peer_allow(&self, dst: Ipv4Addr, now: u64, timeout: u64) -> bool {
-        let threshold = peer_threshold();
-        let mut gc = [Ipv4Addr(0); PEER_MAX_GC];
-        let mut ngc = 0;
-        let mut dead: [Option<RbTreeNode<Ipv4Addr, Peer>>; PEER_MAX_GC] =
-            [const { None }; PEER_MAX_GC];
-        let mut t = self.peers.lock();
-        let total = t.len();
-        let ttl = if total >= threshold {
-            0
-        } else {
-            PEER_MAXTTL - (PEER_MAXTTL - PEER_MINTTL) * total as u64 / threshold as u64
-        };
-        let mut visit = |k: &Ipv4Addr, p: &Peer| {
-            if ngc < PEER_MAX_GC && *k != dst && now.saturating_sub(p.dtime) >= ttl {
-                gc[ngc] = *k;
-                ngc += 1;
-            }
-        };
-        let ok = match t.get_mut_visiting(&dst, &mut visit) {
-            Some(p) => {
-                p.dtime = now;
-                p.lim.allow(now, timeout)
-            }
-            None => match RbTreeNodeReservation::new_gfp(Gfp::ATOMIC) {
-                Ok(r) => {
-                    let mut p = Peer {
-                        lim: XrLim::new(now),
-                        dtime: now,
-                    };
-                    let ok = p.lim.allow(now, timeout);
-                    let _ = t.insert(r.into_node(dst, p));
-                    ok
-                }
-                Err(_) => true,
-            },
-        };
-        for (k, d) in gc[..ngc].iter().zip(dead.iter_mut()) {
-            *d = t.remove_node(k);
-        }
-        drop(t);
-        drop(dead);
-        ok
     }
 
     fn consume(&self) {
@@ -358,7 +248,14 @@ fn xrlim_allow(
         return true;
     }
     let timeout = net.sysctl.icmp_ratelimit.load(Ordering::Relaxed).max(0) as u64;
-    if timeout != 0 && !rt.dev.is_loopback() && !net.icmp.peer_allow(daddr, now, timeout) {
+    // No memory for a peer: no limit (Linux inet_peer_xrlim_allow)
+    if timeout != 0
+        && !rt.dev.is_loopback()
+        && net
+            .peers
+            .get(daddr)
+            .is_some_and(|p| !p.xrlim_allow(now, timeout))
+    {
         net.mib.icmp.inc(ICMP_MIB_RATELIMITHOST);
         return false;
     }
@@ -372,23 +269,22 @@ fn xrlim_allow(
 
 /// Receive an ICMP packet (from ip_local_deliver; thread context; the
 /// receiving device's namespace), counted as Linux icmp_rcv does
-pub fn icmp_rcv(skb: SkBuff) {
+pub fn icmp_rcv(mut skb: SkBuff) {
     let Some(net) = skb.net() else {
         return;
     };
     let icmp = &net.mib.icmp;
     icmp.inc(ICMP_MIB_INMSGS);
-    let d = skb.data();
-    if ip_checksum(d) != 0 {
+    if !csum_view(skb.view()) != 0 {
         icmp.inc(ICMP_MIB_CSUMERRORS);
         icmp.inc(ICMP_MIB_INERRORS);
         return;
     }
-    if d.len() < ICMP_HLEN {
+    if !skb.may_pull(ICMP_HLEN) {
         icmp.inc(ICMP_MIB_INERRORS);
         return;
     }
-    let ty = d[0];
+    let ty = skb.head()[0];
     net.mib.icmpmsg_in(ty);
     if ty == icmp_type::EXT_ECHO {
         // PROBE (RFC 8335): answered only with icmp_echo_enable_probe,
@@ -423,7 +319,15 @@ pub fn icmp_rcv(skb: SkBuff) {
         icmp_type::DEST_UNREACH
         | icmp_type::TIME_EXCEEDED
         | icmp_type::PARAMETERPROB
-        | icmp_type::SOURCE_QUENCH => icmp_unreach(&net, &skb),
+        | icmp_type::SOURCE_QUENCH
+        | icmp_type::REDIRECT => {
+            // The quoted packet is read in one piece
+            if skb.linearize() {
+                icmp_unreach(&net, &skb);
+            } else {
+                icmp.inc(ICMP_MIB_INERRORS);
+            }
+        }
         _ => {}
     }
 }
@@ -433,14 +337,14 @@ fn icmp_echo(net: &NetNamespace, skb: &SkBuff) {
     if net.sysctl.icmp_echo_ignore_all() {
         return;
     }
-    icmp_reply(net, skb, icmp_type::ECHO_REPLY, None, skb.data(), &[]);
+    icmp_reply(net, skb, icmp_type::ECHO_REPLY, None, skb.view(), &[]);
 }
 
 /// Answer a timestamp request (Linux icmp_timestamp): the request's
 /// header and originate time, then receive and transmit times, both
 /// now; anything past the originate time is not echoed
 fn icmp_timestamp(net: &NetNamespace, skb: &SkBuff) {
-    let req = skb.data();
+    let req = skb.view();
     // Linux: too short past the header
     if req.len() < ICMP_HLEN + 4 {
         net.mib.icmp.inc(ICMP_MIB_INERRORS);
@@ -450,7 +354,7 @@ fn icmp_timestamp(net: &NetNamespace, skb: &SkBuff) {
     let mut times = [0u8; 8];
     times[..4].copy_from_slice(&now);
     times[4..].copy_from_slice(&now);
-    let head = &req[..ICMP_HLEN + 4];
+    let head = req.first(ICMP_HLEN + 4);
     icmp_reply(net, skb, icmp_type::TIMESTAMPREPLY, Some(0), head, &times);
 }
 
@@ -475,18 +379,18 @@ fn icmp_reply(
     skb: &SkBuff,
     ty: u8,
     code: Option<u8>,
-    head: &[u8],
+    head: View<'_>,
     tail: &[u8],
 ) {
     let (Some(src), Some(dst)) = (skb.saddr, skb.daddr) else {
         return;
     };
-    let bad = |a: Ipv4Addr| a.is_broadcast() || a.is_multicast() || (a.0 >> 24) == 0;
+    let bad = |a: Ipv4Addr| a.is_broadcast() || a.is_multicast() || a.is_unspecified();
     if bad(src) {
         return;
     }
     let now = crate::net::neigh::now_ms();
-    let code = code.unwrap_or(head[1]);
+    let code = code.or(head.bytes::<2>(0).map(|b| b[1])).unwrap_or(0);
     let Some(apply) = global_allow(net, ty, code, now) else {
         return;
     };
@@ -494,7 +398,7 @@ fn icmp_reply(
     let saddr = if skb.ip_bcast { Ipv4Addr(0) } else { dst };
     // Linux icmp_reply: the request's options echoed (none sent if
     // they cannot be), a source route followed back
-    let Some(opt) = echo_opts(net, skb.network_packet(), &skb.ip_opt) else {
+    let Some(opt) = echo_opts(net, skb.network_view().map(|v| v.head()), &skb.ip_opt) else {
         return;
     };
     let opt = ipv4::TxOpt::of(Some(opt), src);
@@ -511,12 +415,15 @@ fn icmp_reply(
         net.mib.out_discard();
         return;
     };
-    if out.put_slice(head).is_none() || out.put_slice(tail).is_none() {
+    let copied = out.put(head.len()).is_some_and(|d| head.copy_bits(0, d));
+    if !copied || out.put_slice(tail).is_none() {
         net.mib.icmp.inc(ICMP_MIB_OUTERRORS);
         net.mib.out_discard();
         return;
     }
-    let h = out.data_mut();
+    let Some(h) = out.head_mut() else {
+        return;
+    };
     h[0] = ty;
     h[1] = code;
     h[2] = 0;
@@ -529,6 +436,8 @@ fn icmp_reply(
     // as an echo reply (Icmp OutEchoReps, IcmpMsg OutType0)
     let p = IpParams {
         tos: skb.ip_tos,
+        // Linux icmp_init: the ICMP sockets do no path MTU discovery
+        pmtudisc: pmtu::DONT,
         icmp_type: Some(icmp_type::ECHO_REPLY),
         opt,
         ..Default::default()
@@ -544,7 +453,8 @@ fn icmp_reply(
 pub struct IcmpErr<'a> {
     pub ty: u8,
     pub code: u8,
-    /// Frag needed: next-hop MTU; parameter problem: pointer
+    /// Frag needed: next-hop MTU; parameter problem: pointer;
+    /// redirect: the gateway; else 0
     pub info: u32,
     pub inner: &'a [u8],
     /// Sender of the ICMP message (the offender)
@@ -577,6 +487,16 @@ impl IcmpErr<'_> {
         &self.inner[self.ihl()..]
     }
 
+    /// Path MTU discovery's message
+    pub fn frag_needed(&self) -> bool {
+        self.ty == icmp_type::DEST_UNREACH && self.code == code::FRAG_NEEDED
+    }
+
+    /// A better way for the quoted packet
+    pub fn redirect(&self) -> bool {
+        self.ty == icmp_type::REDIRECT
+    }
+
     /// errno and hard/soft classification shared by the datagram
     /// protocols (Linux udp_err / ping_err switch; frag needed is hard
     /// unless the socket does IP_PMTUDISC_DONT, which ignores it: None)
@@ -596,27 +516,34 @@ impl IcmpErr<'_> {
     }
 }
 
-/// An error message arrived (Linux icmp_unreach + icmp_socket_deliver)
+/// An error message arrived (Linux icmp_unreach, icmp_redirect +
+/// icmp_socket_deliver)
 fn icmp_unreach(net: &NetNamespace, skb: &SkBuff) {
     let d = skb.data();
     let inner = &d[ICMP_HLEN..];
     let ihl = inner.first().map_or(0, |b| usize::from(b & 0x0f) * 4);
-    // Linux icmp_unreach / icmp_socket_deliver: a quote too short or
-    // mangled is an input error
-    if inner.len() < IP_HLEN_MIN || inner[0] >> 4 != 4 || ihl < IP_HLEN_MIN || inner.len() < ihl + 8
-    {
+    // A mangled quote is an input error
+    if inner.len() < IP_HLEN_MIN || inner[0] >> 4 != 4 || ihl < IP_HLEN_MIN {
         net.mib.icmp.inc(ICMP_MIB_INERRORS);
         return;
     }
     let (ty, code) = (d[0], d[1]);
-    if ty == icmp_type::DEST_UNREACH && code > code::MAX_UNREACH {
+    let info = match (ty, code) {
+        (icmp_type::DEST_UNREACH, code::FRAG_NEEDED) => u32::from(u16::from_be_bytes([d[6], d[7]])),
+        (icmp_type::DEST_UNREACH, c) if c > code::MAX_UNREACH => return,
+        // A reassembly that timed out is no path error: no socket hears
+        // of it
+        (icmp_type::TIME_EXCEEDED, code::EXC_FRAGTIME) => return,
+        (icmp_type::PARAMETERPROB, _) => u32::from(d[4]),
+        (icmp_type::REDIRECT, _) => u32::from_be_bytes([d[4], d[5], d[6], d[7]]),
+        _ => 0,
+    };
+    // So is one too short for the protocols, or of the protocol whose
+    // sockets only send: a forged one could change the path MTU through
+    // them (Linux icmp_socket_deliver)
+    if inner.len() < ihl + 8 || inner[9] == ipv4::IPPROTO_RAW {
+        net.mib.icmp.inc(ICMP_MIB_INERRORS);
         return;
-    }
-    let mut info = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
-    if ty == icmp_type::DEST_UNREACH && code == code::FRAG_NEEDED {
-        info = u32::from(u16::from_be_bytes([d[6], d[7]]));
-    } else if ty == icmp_type::PARAMETERPROB {
-        info = u32::from(d[4]) << 24;
     }
     let e = IcmpErr {
         ty,
@@ -632,19 +559,34 @@ fn icmp_unreach(net: &NetNamespace, skb: &SkBuff) {
             tos: skb.ip_tos,
         },
     };
-    if ty == icmp_type::DEST_UNREACH && code == code::FRAG_NEEDED {
-        update_pmtu(net, &e);
-    }
     deliver_err(net, &e);
 }
 
-/// Frag needed for a packet we sent: remember the smaller path MTU
-fn update_pmtu(net: &NetNamespace, e: &IcmpErr<'_>) {
-    if net.fib.addr_type(e.inner_saddr()) != RouteType::Local {
+/// Frag needed or a redirect for a packet no socket vouches for: teach
+/// the route the packet had (Linux ipv4_update_pmtu, ipv4_redirect);
+/// nothing for another error. The error handlers of the protocols call
+/// it, or `Inet::update_route` for a socket's packet: a message nobody
+/// claims must change nothing.
+pub fn update_route(net: &NetNamespace, e: &IcmpErr<'_>) {
+    if !e.frag_needed() && !e.redirect() {
         return;
     }
-    if let Ok(rt) = route::output(net, e.inner_daddr(), Ipv4Addr(0), 0) {
-        route::update_pmtu(net, &rt, e.info);
+    let k = route::OutKey {
+        tos: e.inner[1],
+        proto: e.proto(),
+        ..Default::default()
+    };
+    // No route with a source that is not ours
+    route::learn(net, e, 0, &k);
+}
+
+/// An ICMP error quoting an ICMP message (Linux icmp_err): an echo reply
+/// is the kernel's own, the rest a ping socket's
+fn icmp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
+    if e.l4()[0] != icmp_type::ECHO_REPLY {
+        crate::net::ping::ping_err(net, e);
+    } else {
+        update_route(net, e);
     }
 }
 
@@ -654,7 +596,7 @@ fn deliver_err(net: &NetNamespace, e: &IcmpErr<'_>) {
     match e.proto() {
         ipv4::IPPROTO_TCP => crate::net::tcp::tcp_err(net, e),
         ipv4::IPPROTO_UDP => crate::net::udp::udp_err(net, e),
-        IPPROTO_ICMP => crate::net::ping::ping_err(net, e),
+        IPPROTO_ICMP => icmp_err(net, e),
         _ => {}
     }
 }
@@ -665,8 +607,8 @@ fn deliver_err(net: &NetNamespace, e: &IcmpErr<'_>) {
 
 /// The packet an error is about (Linux skb_in of icmp_send)
 pub struct Offender<'a> {
-    /// IP header onwards
-    pub pkt: &'a [u8],
+    /// IP header onwards, the header in its linear part
+    pub pkt: View<'a>,
     /// Arrived on loopback (exempt from the global limit)
     pub in_lo: bool,
     /// Link-level unicast to us (PACKET_HOST)
@@ -681,7 +623,7 @@ impl<'a> Offender<'a> {
     /// A received packet whose IP header was marked
     pub fn of(skb: &'a SkBuff) -> Option<Self> {
         Some(Self {
-            pkt: skb.network_packet()?,
+            pkt: skb.network_view()?,
             in_lo: skb.dev.as_ref().is_some_and(|d| d.is_loopback()),
             host: skb.pkt_type == PktType::Host,
             bcast: skb.ip_bcast,
@@ -692,7 +634,7 @@ impl<'a> Offender<'a> {
 
 /// May an error be sent about `o` at all (Linux __icmp_send guards)?
 fn may_send(net: &NetNamespace, o: &Offender<'_>, ty: u8) -> bool {
-    let p = o.pkt;
+    let p = o.pkt.head();
     if p.len() < IP_HLEN_MIN || !o.host || o.bcast {
         return false;
     }
@@ -707,8 +649,8 @@ fn may_send(net: &NetNamespace, o: &Offender<'_>, ty: u8) -> bool {
     }
     // Never an error about an ICMP error
     if is_error(ty) && p[9] == IPPROTO_ICMP {
-        match p.get(ihl) {
-            Some(&inner) if !is_error(inner) => {}
+        match o.pkt.bytes(ihl) {
+            Some([inner]) if !is_error(inner) => {}
             _ => return false,
         }
     }
@@ -731,7 +673,7 @@ pub fn icmp_send(net: &NetNamespace, o: &Offender<'_>, ty: u8, code: u8, rest: [
             None => return,
         }
     };
-    let p = o.pkt;
+    let p = o.pkt.head();
     let src = Ipv4Addr::from_be_bytes([p[12], p[13], p[14], p[15]]);
     let dst = Ipv4Addr::from_be_bytes([p[16], p[17], p[18], p[19]]);
     // Reply from the address the packet was for, if it is ours
@@ -764,7 +706,7 @@ pub fn icmp_send(net: &NetNamespace, o: &Offender<'_>, ty: u8, code: u8, rest: [
     if room <= IP_HLEN_MIN {
         return;
     }
-    let quote = &p[..p.len().min(room)];
+    let quote = o.pkt.first(room);
     let tos = if is_error(ty) {
         (p[1] & 0x1e) | 0xc0
     } else {
@@ -801,7 +743,7 @@ fn xmit(
     ty: u8,
     code: u8,
     rest: [u8; 4],
-    data: &[u8],
+    data: View<'_>,
     p: IpParams,
 ) {
     let Some(mut skb) = SkBuff::alloc_tx(ICMP_HLEN + data.len(), Gfp::ATOMIC) else {
@@ -812,14 +754,16 @@ fn xmit(
     };
     if skb.put_slice(&[ty, code, 0, 0]).is_none()
         || skb.put_slice(&rest).is_none()
-        || skb.put_slice(data).is_none()
+        || !skb.put(data.len()).is_some_and(|d| data.copy_bits(0, d))
     {
         net.mib.icmp.inc(ICMP_MIB_OUTERRORS);
         net.mib.out_discard();
         return;
     }
     let c = ip_checksum(skb.data());
-    skb.data_mut()[2..4].copy_from_slice(&c.to_be_bytes());
+    if let Some(h) = skb.head_mut() {
+        h[2..4].copy_from_slice(&c.to_be_bytes());
+    }
     skb.saddr = Some(rt.saddr);
     skb.daddr = Some(rt.daddr);
     if ipv4::ip_send_rt(net, rt, skb, IPPROTO_ICMP, p).is_err() {
@@ -849,7 +793,7 @@ pub fn link_failure(skb: &SkBuff) {
         return;
     };
     let o = Offender {
-        pkt: skb.data(),
+        pkt: skb.view(),
         in_lo: false,
         host: true,
         bcast: false,
@@ -868,7 +812,7 @@ pub fn link_failure(skb: &SkBuff) {
 
 /// A reassembly queue timed out with its first fragment in (`first`:
 /// its IP header + leading payload; Linux ip_expire)
-pub fn frag_expired(net: &NetNamespace, first: &[u8]) {
+pub fn frag_expired(net: &NetNamespace, first: View<'_>) {
     let o = Offender {
         pkt: first,
         in_lo: false,
@@ -906,7 +850,7 @@ pub fn icmp_send_echo(
         .ok_or(KernelError::NoBufferSpace)?;
     skb.put_slice(payload).ok_or(KernelError::NoBufferSpace)?;
     let c = ip_checksum(skb.data());
-    skb.data_mut()[2..4].copy_from_slice(&c.to_be_bytes());
+    skb.head_mut().ok_or(KernelError::NoBufferSpace)?[2..4].copy_from_slice(&c.to_be_bytes());
     skb.daddr = Some(dest);
     ipv4::ip_queue_xmit(net, skb, IPPROTO_ICMP, IpParams::default())
 }
@@ -931,16 +875,6 @@ mod tests {
         // Disabled rate
         let g = Global::default();
         assert!(!g.allow(10_000, 0, 50));
-    }
-
-    #[test]
-    fn peer_bucket_burst_then_rate() {
-        let mut p = XrLim::new(100_000);
-        let sent = (0..20).filter(|_| p.allow(100_000, 1000)).count();
-        assert_eq!(sent, 6);
-        assert!(!p.allow(100_500, 1000));
-        assert!(p.allow(101_000, 1000));
-        assert!(!p.allow(101_001, 1000));
     }
 
     #[test]

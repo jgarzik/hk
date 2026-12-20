@@ -1,7 +1,8 @@
 //! NETLINK_GENERIC (nlctrl) and ethtool generic netlink family (hk and Linux)
 
 use hk_syscall::{
-    AF_INET, SOCK_DGRAM, sys_bind, sys_close, sys_ioctl, sys_recvfrom, sys_sendto, sys_socket,
+    AF_INET, SIOCGIFFLAGS, SIOCGIFNAME, SOCK_DGRAM, sys_bind, sys_close, sys_ioctl, sys_recv,
+    sys_sendto, sys_socket,
 };
 
 use crate::harness::T;
@@ -40,21 +41,19 @@ const ETHTOOL_A_LINKSTATE_LINK: u16 = 2;
 const ETHTOOL_A_FEATURES_HW: u16 = 2;
 const ETHTOOL_A_RINGS_RX_MAX: u16 = 2;
 
-const SIOCGIFNAME: u64 = 0x8910;
-const SIOCGIFFLAGS: u64 = 0x8913;
 const IFF_LOOPBACK: u16 = 0x8;
 
 const ENOENT: i32 = -2;
 const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
 
-struct ReqBuf {
+pub struct ReqBuf {
     buf: [u8; 256],
     len: usize,
 }
 
 impl ReqBuf {
-    fn new(ty: u16, flags: u16, seq: u32, cmd: u8, ver: u8) -> Self {
+    pub fn new(ty: u16, flags: u16, seq: u32, cmd: u8, ver: u8) -> Self {
         let mut r = Self {
             buf: [0u8; 256],
             len: 20,
@@ -67,7 +66,7 @@ impl ReqBuf {
         r
     }
 
-    fn attr(&mut self, ty: u16, data: &[u8]) {
+    pub fn attr(&mut self, ty: u16, data: &[u8]) {
         let nla_len = 4 + data.len();
         self.buf[self.len..self.len + 2].copy_from_slice(&(nla_len as u16).to_ne_bytes());
         self.buf[self.len + 2..self.len + 4].copy_from_slice(&ty.to_ne_bytes());
@@ -75,7 +74,7 @@ impl ReqBuf {
         self.len += (nla_len + 3) & !3;
     }
 
-    fn attr_cstr(&mut self, ty: u16, s: &[u8]) {
+    pub fn attr_cstr(&mut self, ty: u16, s: &[u8]) {
         let mut tmp = [0u8; 32];
         let n = s.len().min(31);
         tmp[..n].copy_from_slice(&s[..n]);
@@ -91,40 +90,33 @@ impl ReqBuf {
         self.buf[start + 2..start + 4].copy_from_slice(&(1u16 | NLA_F_NESTED).to_ne_bytes());
     }
 
-    fn finish(&mut self) -> &[u8] {
+    pub fn finish(&mut self) -> &[u8] {
         self.buf[0..4].copy_from_slice(&(self.len as u32).to_ne_bytes());
         &self.buf[..self.len]
     }
 }
 
-fn genl_open() -> i32 {
+pub fn genl_open() -> i32 {
     let fd = sys_socket(AF_NETLINK, SOCK_DGRAM, NETLINK_GENERIC) as i32;
     if fd < 0 {
         return fd;
     }
     let mut sa = [0u8; 12];
     sa[0..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
-    if sys_bind(fd, sa.as_ptr(), sa.len() as u32) != 0 {
+    if sys_bind(fd, &sa) != 0 {
         sys_close(fd as u64);
         return -1;
     }
     fd
 }
 
-fn genl_send(fd: i32, data: &[u8]) -> i64 {
+pub fn genl_send(fd: i32, data: &[u8]) -> i64 {
     let mut sa = [0u8; 12];
     sa[0..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
-    sys_sendto(
-        fd,
-        data.as_ptr(),
-        data.len(),
-        0,
-        sa.as_ptr(),
-        sa.len() as u32,
-    )
+    sys_sendto(fd, data, 0, &sa)
 }
 
-fn for_each_attr(b: &[u8], mut f: impl FnMut(u16, &[u8])) {
+pub fn for_each_attr(b: &[u8], mut f: impl FnMut(u16, &[u8])) {
     let mut off = 0usize;
     while off + 4 <= b.len() {
         let alen = u16::from_ne_bytes([b[off], b[off + 1]]) as usize;
@@ -138,16 +130,9 @@ fn for_each_attr(b: &[u8], mut f: impl FnMut(u16, &[u8])) {
 }
 
 /// Read single unicast reply or NLMSG_ERROR
-fn genl_recv_one(fd: i32, mut on_msg: impl FnMut(u8, &[u8])) -> Result<bool, i32> {
-    let buf = rxbuf();
-    let n = sys_recvfrom(
-        fd,
-        buf.as_mut_ptr(),
-        buf.len(),
-        0,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-    );
+pub fn genl_recv_one(fd: i32, mut on_msg: impl FnMut(u8, &[u8])) -> Result<bool, i32> {
+    let buf = &mut *rxbuf();
+    let n = sys_recv(fd, &mut *buf, 0);
     if n <= 0 {
         return Err(n as i32);
     }
@@ -174,18 +159,11 @@ fn genl_recv_one(fd: i32, mut on_msg: impl FnMut(u8, &[u8])) -> Result<bool, i32
     Ok(true)
 }
 
-fn genl_recv_dump(fd: i32, mut on_msg: impl FnMut(u8, &[u8])) -> Result<usize, i32> {
+pub fn genl_recv_dump(fd: i32, mut on_msg: impl FnMut(u8, &[u8])) -> Result<usize, i32> {
     let mut count = 0usize;
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     loop {
-        let n = sys_recvfrom(
-            fd,
-            buf.as_mut_ptr(),
-            buf.len(),
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
+        let n = sys_recv(fd, &mut *buf, 0);
         if n <= 0 {
             return Err(n as i32);
         }
@@ -224,13 +202,13 @@ fn find_ether() -> ([u8; 16], usize) {
     for idx in 1..16i32 {
         let mut ifr = [0u8; 40];
         ifr[16..20].copy_from_slice(&idx.to_ne_bytes());
-        if sys_ioctl(fd, SIOCGIFNAME, ifr.as_mut_ptr() as u64) != 0 {
+        if sys_ioctl(fd, SIOCGIFNAME, &mut ifr) != 0 {
             continue;
         }
         let len = ifr[..16].iter().position(|&b| b == 0).unwrap_or(16);
         let mut fl = [0u8; 40];
         fl[..len].copy_from_slice(&ifr[..len]);
-        if sys_ioctl(fd, SIOCGIFFLAGS, fl.as_mut_ptr() as u64) != 0 {
+        if sys_ioctl(fd, SIOCGIFFLAGS, &mut fl) != 0 {
             continue;
         }
         let flags = u16::from_ne_bytes([fl[16], fl[17]]);
@@ -250,7 +228,7 @@ pub fn run_tests() {
     let mut t = T::new(b"NET_GENETLINK");
     let fd = genl_open();
     if fd < 0 {
-        t.ok(b"open_genl", false, fd as i64);
+        t.ok(b"open_genl", false, i64::from(fd));
         t.done();
         return;
     }
@@ -296,7 +274,7 @@ pub fn run_tests() {
     t.ok(
         b"nlctrl_dump",
         r.is_ok() && saw_ctrl && saw_ethtool_dump,
-        r.err().unwrap_or(0) as i64,
+        i64::from(r.err().unwrap_or(0)),
     );
 
     // 2. nlctrl GETFAMILY by name "ethtool"
@@ -322,7 +300,7 @@ pub fn run_tests() {
     t.ok(
         b"nlctrl_get_ethtool",
         r == Ok(true) && ethtool_id >= GENL_ID_CTRL && ethtool_ver >= 1,
-        ethtool_id as i64,
+        i64::from(ethtool_id),
     );
 
     // 3. nlctrl GETFAMILY by id 16 -> nlctrl
@@ -343,7 +321,7 @@ pub fn run_tests() {
     t.ok(
         b"nlctrl_get_by_id",
         r == Ok(true) && got_ctrl,
-        r.err().unwrap_or(0) as i64,
+        i64::from(r.err().unwrap_or(0)),
     );
 
     // 4. Unknown family -> ENOENT
@@ -353,8 +331,8 @@ pub fn run_tests() {
     genl_send(fd, req.finish());
     t.eq(
         b"nlctrl_unknown_enoent",
-        genl_recv_one(fd, |_, _| {}).err().unwrap_or(0) as i64,
-        ENOENT as i64,
+        i64::from(genl_recv_one(fd, |_, _| {}).err().unwrap_or(0)),
+        i64::from(ENOENT),
     );
 
     if ethtool_id >= GENL_ID_CTRL {
@@ -376,7 +354,7 @@ pub fn run_tests() {
         t.ok(
             b"ethnl_lo_linkstate",
             r == Ok(true) && link == 1,
-            link as i64,
+            i64::from(link),
         );
 
         // 6. ethtool LINKSTATE_GET DUMP across devices
@@ -393,7 +371,7 @@ pub fn run_tests() {
         t.ok(
             b"ethnl_linkstate_dump",
             matches!(r, Ok(n) if n >= 1),
-            r.err().unwrap_or(0) as i64,
+            i64::from(r.err().unwrap_or(0)),
         );
 
         // 7. ethtool FEATURES_GET on lo
@@ -414,7 +392,7 @@ pub fn run_tests() {
         t.ok(
             b"ethnl_lo_features",
             r == Ok(true) && got_hw,
-            r.err().unwrap_or(0) as i64,
+            i64::from(r.err().unwrap_or(0)),
         );
 
         // 8. Nonexistent device -> ENODEV
@@ -424,8 +402,8 @@ pub fn run_tests() {
         genl_send(fd, req.finish());
         t.eq(
             b"ethnl_nonexistent_enodev",
-            genl_recv_one(fd, |_, _| {}).err().unwrap_or(0) as i64,
-            ENODEV as i64,
+            i64::from(genl_recv_one(fd, |_, _| {}).err().unwrap_or(0)),
+            i64::from(ENODEV),
         );
 
         // 9. Ethernet NIC: LINKINFO_GET, LINKMODES_GET, RINGS_GET
@@ -450,7 +428,7 @@ pub fn run_tests() {
             t.ok(
                 b"ethnl_eth_linkinfo",
                 r == Ok(true) && got_port,
-                r.err().unwrap_or(0) as i64,
+                i64::from(r.err().unwrap_or(0)),
             );
 
             let mut req = ReqBuf::new(ethtool_id, NLM_F_REQUEST, seq, ETHTOOL_MSG_LINKMODES_GET, 1);
@@ -470,7 +448,7 @@ pub fn run_tests() {
             t.ok(
                 b"ethnl_eth_linkmodes",
                 r == Ok(true) && got_speed,
-                r.err().unwrap_or(0) as i64,
+                i64::from(r.err().unwrap_or(0)),
             );
 
             let mut req = ReqBuf::new(ethtool_id, NLM_F_REQUEST, seq, ETHTOOL_MSG_RINGS_GET, 1);
@@ -489,7 +467,7 @@ pub fn run_tests() {
             t.ok(
                 b"ethnl_eth_rings",
                 r == Ok(true) && rx_max > 0,
-                rx_max as i64,
+                i64::from(rx_max),
             );
         }
     }

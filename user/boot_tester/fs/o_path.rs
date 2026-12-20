@@ -11,15 +11,20 @@ use crate::harness::{R, check, report_r};
 use crate::helpers::{msleep, reap};
 use crate::net::sk::recv_msg;
 use crate::net::unix::{got_fds, send_fds};
+use crate::path::Path;
+use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
-    __O_TMPFILE, AF_UNIX, AT_FDCWD, EpollEvent, Flock, LinuxStatFs, O_CLOEXEC, O_CREAT,
-    O_DIRECTORY, O_NOFOLLOW, O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, PollFd, SOCK_STREAM,
-    Stat, sys_close, sys_dup, sys_epoll_create1, sys_epoll_ctl, sys_execveat, sys_exit, sys_fchdir,
-    sys_fchmod, sys_fchmodat2, sys_fchown, sys_fchownat, sys_fcntl, sys_fgetxattr, sys_flock,
-    sys_fork, sys_fstat, sys_fstatat, sys_fstatfs, sys_fsync, sys_ftruncate, sys_getdents64,
-    sys_ioctl, sys_linkat, sys_lseek, sys_lstat, sys_mkdir, sys_mknod, sys_mmap, sys_mount,
-    sys_open, sys_openat, sys_poll, sys_read, sys_readlinkat, sys_rmdir, sys_setuid,
-    sys_socketpair, sys_stat, sys_symlink, sys_umount2, sys_unlink, sys_wait4, sys_write,
+    __O_TMPFILE, AF_UNIX, AT_FDCWD, EpollEvent, F_DUPFD, F_DUPFD_CLOEXEC, F_GET_SEALS, F_GETFD,
+    F_GETFL, F_GETLK, F_GETOWN, F_GETSIG, F_SETFD, F_SETFL, F_SETLK, F_SETOWN, FIONREAD, Fcntl,
+    Flock, Int, LinuxStatFs, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_NOFOLLOW, O_PATH, O_RDONLY, O_RDWR,
+    O_TRUNC, O_WRONLY, PollFd, SOCK_STREAM, Stat, sys_close, sys_dup, sys_epoll_create1,
+    sys_epoll_ctl, sys_execveat, sys_exit, sys_fchdir, sys_fchmod, sys_fchmodat2, sys_fchown,
+    sys_fchownat, sys_fcntl, sys_fgetxattr, sys_flock, sys_fork, sys_fstat, sys_fstatat,
+    sys_fstatfs, sys_fsync, sys_ftruncate, sys_getdents64, sys_ioctl, sys_linkat, sys_lseek,
+    sys_lstat, sys_mkdir, sys_mknod, sys_mount, sys_open, sys_openat, sys_poll, sys_read,
+    sys_readlinkat, sys_rmdir, sys_setuid, sys_socketpair, sys_stat, sys_symlink, sys_umount2,
+    sys_unlink, sys_wait4, sys_write,
 };
 
 const EBADF: i64 = -9;
@@ -33,37 +38,24 @@ const S_IFLNK: u32 = 0o120000;
 const S_IFREG: u32 = 0o100000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFIFO: u32 = 0o010000;
-const F_DUPFD: i32 = 0;
-const F_GETFD: i32 = 1;
-const F_SETFD: i32 = 2;
-const F_GETFL: i32 = 3;
-const F_SETFL: i32 = 4;
-const F_GETLK: i32 = 5;
-const F_SETLK: i32 = 6;
-const F_SETOWN: i32 = 8;
-const F_GETOWN: i32 = 9;
-const F_GETSIG: i32 = 11;
-const F_DUPFD_CLOEXEC: i32 = 1030;
-const F_GET_SEALS: i32 = 1034;
 const F_WRLCK: i16 = 1;
-const FIONREAD: u64 = 0x541B;
 const POLLNVAL: i16 = 0x20;
 const LOCK_SH: i32 = 1;
 const EPOLL_CTL_ADD: i32 = 1;
 
-const DIR: &[u8] = b"/tmp/op\0";
-const F: &[u8] = b"/tmp/op/f\0";
-const S: &[u8] = b"/tmp/op/s\0";
-const D: &[u8] = b"/tmp/op/d\0";
-const P: &[u8] = b"/tmp/op/p\0";
-const N: &[u8] = b"/tmp/op/n\0";
-const L: &[u8] = b"/tmp/op/l\0";
-const X: &[u8] = b"/tmp/op/d/x\0";
-const MISSING: &[u8] = b"/tmp/op/missing\0";
+const DIR: &CStr = c"/tmp/op";
+const F: &CStr = c"/tmp/op/f";
+const S: &CStr = c"/tmp/op/s";
+const D: &CStr = c"/tmp/op/d";
+const P: &CStr = c"/tmp/op/p";
+const N: &CStr = c"/tmp/op/n";
+const L: &CStr = c"/tmp/op/l";
+const X: &CStr = c"/tmp/op/d/x";
+const MISSING: &CStr = c"/tmp/op/missing";
 
 pub fn run_tests() {
-    sys_mkdir(DIR.as_ptr(), 0o755);
-    if sys_mount(b"none\0".as_ptr(), DIR.as_ptr(), b"ramfs\0".as_ptr(), 0, 0) != 0 {
+    sys_mkdir(DIR, 0o755);
+    if sys_mount(Some(c"none"), DIR, Some(c"ramfs"), 0, None) != 0 {
         report_r(b"O_PATH_MOUNT", Err((b"mount", -1)));
         return;
     }
@@ -81,30 +73,30 @@ pub fn run_tests() {
     report_r(b"O_PATH_POSIX_LOCK", posix_lock());
     report_r(b"O_PATH_PROC_MODE", proc_mode());
     for p in [X, F, S, P, N, L, MISSING] {
-        sys_unlink(p.as_ptr());
+        sys_unlink(p);
     }
-    sys_rmdir(D.as_ptr());
-    sys_umount2(DIR.as_ptr(), 0);
-    sys_rmdir(DIR.as_ptr());
+    sys_rmdir(D);
+    sys_umount2(DIR, 0);
+    sys_rmdir(DIR);
 }
 
 fn setup() {
-    let fd = sys_open(F.as_ptr(), O_CREAT | O_WRONLY, 0o755);
+    let fd = sys_open(F, O_CREAT | O_WRONLY, 0o755);
     if fd >= 0 {
-        sys_write(fd as u64, b"abc".as_ptr(), 3);
+        sys_write(fd as u64, b"abc");
         sys_close(fd as u64);
     }
-    sys_symlink(b"f\0".as_ptr(), S.as_ptr());
-    sys_mkdir(D.as_ptr(), 0o755);
-    sys_mknod(P.as_ptr(), S_IFIFO | 0o644, 0);
-    let fd = sys_open(N.as_ptr(), O_CREAT | O_WRONLY, 0);
+    sys_symlink(c"f", S);
+    sys_mkdir(D, 0o755);
+    sys_mknod(P, S_IFIFO | 0o644, 0);
+    let fd = sys_open(N, O_CREAT | O_WRONLY, 0);
     if fd >= 0 {
         sys_close(fd as u64);
     }
 }
 
-fn opath(p: &[u8], extra: u32) -> Result<i32, (&'static [u8], i64)> {
-    let fd = sys_open(p.as_ptr(), O_PATH | extra, 0);
+fn opath(p: &CStr, extra: u32) -> Result<i32, (&'static [u8], i64)> {
+    let fd = sys_open(p, O_PATH | extra, 0);
     check(b"open O_PATH", fd >= 0, fd)?;
     Ok(fd as i32)
 }
@@ -121,7 +113,7 @@ fn child(f: fn() -> u64) -> R {
         sys_exit(f());
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     check(b"child step", st == 0, i64::from(st >> 8))
 }
 
@@ -183,19 +175,19 @@ fn fcntl_steps(fd: i32) -> R {
     let r = sys_fcntl(fd, F_SETFD, 1);
     check(b"F_SETFD", r == 0, r)?;
     let mut fl = Flock::default();
-    let lk = &mut fl as *mut Flock as u64;
-    for (cmd, arg) in [
-        (F_SETFL, 0),
-        (F_GETLK, lk),
-        (F_SETLK, lk),
-        (F_SETOWN, 0),
-        (F_GETOWN, 0),
-        (F_GETSIG, 0),
-        (F_GET_SEALS, 0),
-        (9999, 0),
+    // SAFETY: Linux has no such command
+    let unknown: Fcntl<Int> = unsafe { Fcntl::new(9999) };
+    for (cmd, r) in [
+        (F_SETFL.nr(), sys_fcntl(fd, F_SETFL, 0)),
+        (F_GETLK.nr(), sys_fcntl(fd, F_GETLK, &mut fl)),
+        (F_SETLK.nr(), sys_fcntl(fd, F_SETLK, &fl)),
+        (F_SETOWN.nr(), sys_fcntl(fd, F_SETOWN, 0)),
+        (F_GETOWN.nr(), sys_fcntl(fd, F_GETOWN, 0)),
+        (F_GETSIG.nr(), sys_fcntl(fd, F_GETSIG, 0)),
+        (F_GET_SEALS.nr(), sys_fcntl(fd, F_GET_SEALS, 0)),
+        (unknown.nr(), sys_fcntl(fd, unknown, 0)),
     ] {
-        let r = sys_fcntl(fd, cmd, arg);
-        check(b"other cmd EBADF", r == EBADF, i64::from(cmd) * 1000 + r)?;
+        check(b"other cmd EBADF", r == EBADF, cmd as i64 * 1000 + r)?;
     }
     Ok(())
 }
@@ -224,15 +216,15 @@ fn stat_steps(fd: i32) -> R {
     check(b"fchmod", r == EBADF, r)?;
     let r = sys_fchown(fd, 0, 0);
     check(b"fchown", r == EBADF, r)?;
-    let r = sys_fchmodat2(fd, b"\0".as_ptr(), 0o751, AT_EMPTY_PATH);
+    let r = sys_fchmodat2(fd, c"", 0o751, AT_EMPTY_PATH);
     check(b"fchmodat2", r == 0, r)?;
-    sys_stat(F.as_ptr(), &mut st);
+    sys_stat(F, &mut st);
     check(
         b"mode set",
         st.st_mode & 0o7777 == 0o751,
         i64::from(st.st_mode),
     )?;
-    let r = sys_fchownat(fd, b"\0".as_ptr(), 0, 0, AT_EMPTY_PATH);
+    let r = sys_fchownat(fd, c"", 0, 0, AT_EMPTY_PATH);
     check(b"fchownat", r == 0, r)
 }
 
@@ -244,26 +236,27 @@ fn io() -> R {
     r?;
     let dfd = opath(D, O_DIRECTORY)?;
     let mut buf = [0u8; 256];
-    let r = sys_getdents64(dfd as u64, buf.as_mut_ptr(), 256);
+    let r = sys_getdents64(dfd as u64, &mut buf);
     close(dfd);
     check(b"getdents64", r == EBADF, r)
 }
 
 fn io_steps(fd: i32) -> R {
+    let mut vm = Space::new();
     let mut b = [0u8; 8];
     let u = fd as u64;
-    let r = sys_read(u, b.as_mut_ptr(), 8);
+    let r = sys_read(u, &mut b);
     check(b"read", r == EBADF, r)?;
-    let r = sys_write(u, b.as_ptr(), 1);
+    let r = sys_write(u, &b[..1]);
     check(b"write", r == EBADF, r)?;
     let r = sys_lseek(fd, 0, 0);
     check(b"lseek", r == EBADF, r)?;
-    let r = sys_fgetxattr(fd, b"user.x\0".as_ptr(), b.as_mut_ptr(), 8);
+    let r = sys_fgetxattr(fd, c"user.x", &mut b);
     check(b"fgetxattr", r == EBADF, r)?;
-    let r = sys_mmap(0, 4096, 1, 2, fd, 0);
+    let r = vm.mmap(0, 4096, 1, 2, fd, 0);
     check(b"mmap", r == EBADF, r)?;
     let mut n = 0i32;
-    let r = sys_ioctl(fd, FIONREAD, &mut n as *mut i32 as u64);
+    let r = sys_ioctl(fd, FIONREAD, &mut n);
     check(b"ioctl", r == EBADF, r)?;
     let r = sys_fsync(fd);
     check(b"fsync", r == EBADF, r)?;
@@ -276,7 +269,7 @@ fn io_steps(fd: i32) -> R {
 
 fn io_poll(fd: i32) -> R {
     let mut p = [PollFd::new(fd, 1)];
-    let r = sys_poll(p.as_mut_ptr(), 1, 0);
+    let r = sys_poll(&mut p, 0);
     check(
         b"poll",
         r == 1 && p[0].revents == POLLNVAL,
@@ -285,7 +278,7 @@ fn io_poll(fd: i32) -> R {
     let ep = sys_epoll_create1(0);
     check(b"epoll_create1", ep >= 0, ep)?;
     let ev = EpollEvent::default();
-    let r = sys_epoll_ctl(ep as i32, EPOLL_CTL_ADD, fd, &ev);
+    let r = sys_epoll_ctl(ep as i32, EPOLL_CTL_ADD, fd, Some(&ev));
     close(ep as i32);
     check(b"epoll_ctl", r == EBADF, r)
 }
@@ -296,52 +289,32 @@ fn noperm() -> u64 {
     if sys_setuid(65534) != 0 {
         return 1;
     }
-    let fd = sys_open(N.as_ptr(), O_PATH, 0);
+    let fd = sys_open(N, O_PATH, 0);
     if fd < 0 {
         return 2;
     }
-    if sys_open(N.as_ptr(), O_RDONLY, 0) != EACCES {
+    if sys_open(N, O_RDONLY, 0) != EACCES {
         return 3;
     }
-    let mut p = *b"/proc/self/fd/\0\0\0\0";
-    let k = fd_name(&mut p[14..], fd);
-    p[14 + k] = 0;
-    if sys_open(p.as_ptr(), O_RDONLY, 0) != EACCES {
+    let p: Path = Path::new().with(b"/proc/self/fd/").with(fd);
+    if sys_open(&p, O_RDONLY, 0) != EACCES {
         return 4;
     }
     0
-}
-
-/// Decimal `fd` into `b`: its length
-fn fd_name(b: &mut [u8], fd: i64) -> usize {
-    let mut d = [0u8; 8];
-    let (mut v, mut k) = (fd as u32, 0);
-    loop {
-        d[k] = b'0' + (v % 10) as u8;
-        k += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    for i in 0..k {
-        b[i] = d[k - 1 - i];
-    }
-    k
 }
 
 /// A FIFO opens at once, with no reader or writer to wait for
 fn fifo() -> R {
     let pid = sys_fork();
     if pid == 0 {
-        let fd = sys_open(P.as_ptr(), O_PATH, 0);
+        let fd = sys_open(P, O_PATH, 0);
         let mut st = Stat::default();
         let ok = fd >= 0 && sys_fstat(fd as i32, &mut st) == 0 && mode(&st) == S_IFIFO;
         sys_exit(u64::from(!ok));
     }
     for _ in 0..200 {
         let mut st = 0i32;
-        if sys_wait4(pid, &mut st, 1, 0) == pid {
+        if sys_wait4(pid, Some(&mut st), 1, None) == pid {
             return check(b"child", st == 0, i64::from(st >> 8));
         }
         msleep(10);
@@ -354,14 +327,14 @@ fn fifo() -> R {
 /// AT_EMPTY_PATH and readlinkat(fd, "") work on it; without O_PATH
 /// it stays ELOOP
 fn symlink() -> R {
-    let r = sys_open(S.as_ptr(), O_RDONLY | O_NOFOLLOW, 0);
+    let r = sys_open(S, O_RDONLY | O_NOFOLLOW, 0);
     check(b"plain O_NOFOLLOW", r == ELOOP, r)?;
     let fd = opath(S, O_NOFOLLOW)?;
     let mut st = Stat::default();
     let r = sys_fstat(fd, &mut st);
-    let at = sys_fstatat(fd, b"\0".as_ptr(), &mut Stat::default(), AT_EMPTY_PATH);
+    let at = sys_fstatat(fd, c"", &mut Stat::default(), AT_EMPTY_PATH);
     let mut buf = [0u8; 16];
-    let n = sys_readlinkat(fd, b"\0".as_ptr(), buf.as_mut_ptr(), 16);
+    let n = sys_readlinkat(fd, c"", &mut buf);
     close(fd);
     check(
         b"fstat",
@@ -383,11 +356,11 @@ fn symlink() -> R {
 /// O_DIRECTORY on a file is ENOTDIR; O_CREAT is dropped, so a missing
 /// name is ENOENT and stays missing
 fn lookup() -> R {
-    let r = sys_open(F.as_ptr(), O_PATH | O_DIRECTORY, 0);
+    let r = sys_open(F, O_PATH | O_DIRECTORY, 0);
     check(b"O_DIRECTORY", r == ENOTDIR, r)?;
-    let r = sys_open(MISSING.as_ptr(), O_PATH | O_CREAT, 0o644);
+    let r = sys_open(MISSING, O_PATH | O_CREAT, 0o644);
     check(b"O_CREAT", r == ENOENT, r)?;
-    let r = sys_lstat(MISSING.as_ptr(), &mut Stat::default());
+    let r = sys_lstat(MISSING, &mut Stat::default());
     check(b"not made", r == ENOENT, r)
 }
 
@@ -399,10 +372,10 @@ fn dirfd() -> R {
     close(dfd);
     r?;
     let fd = opath(F, 0)?;
-    let r = sys_linkat(fd, b"\0".as_ptr(), AT_FDCWD, L.as_ptr(), AT_EMPTY_PATH);
+    let r = sys_linkat(fd, c"", AT_FDCWD, L, AT_EMPTY_PATH);
     close(fd);
     check(b"linkat", r == 0, r)?;
-    let bb = sys_open(b"/bin/busybox\0".as_ptr(), O_PATH, 0);
+    let bb = sys_open(c"/bin/busybox", O_PATH, 0);
     check(b"busybox", bb >= 0, bb)?;
     let code = run_fd(bb as i32);
     close(bb as i32);
@@ -410,18 +383,18 @@ fn dirfd() -> R {
 }
 
 fn dirfd_steps(dfd: i32) -> R {
-    let fd = sys_openat(dfd, b"x\0".as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let fd = sys_openat(dfd, c"x", O_CREAT | O_WRONLY, 0o644);
     check(b"openat", fd >= 0, fd)?;
     close(fd as i32);
-    let r = sys_fstatat(dfd, b"x\0".as_ptr(), &mut Stat::default(), 0);
+    let r = sys_fstatat(dfd, c"x", &mut Stat::default(), 0);
     check(b"fstatat", r == 0, r)?;
     let pid = sys_fork();
     if pid == 0 {
-        let ok = sys_fchdir(dfd) == 0 && sys_stat(b"x\0".as_ptr(), &mut Stat::default()) == 0;
+        let ok = sys_fchdir(dfd) == 0 && sys_stat(c"x", &mut Stat::default()) == 0;
         sys_exit(u64::from(!ok));
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     check(b"fchdir", st == 0, i64::from(st))?;
     let d = sys_dup(dfd);
     check(b"dup", d >= 0, d)?;
@@ -435,19 +408,12 @@ fn dirfd_steps(dfd: i32) -> R {
 fn run_fd(fd: i32) -> i64 {
     let pid = sys_fork();
     if pid == 0 {
-        let argv = [b"true\0".as_ptr(), core::ptr::null()];
-        let envp = [core::ptr::null()];
-        let r = sys_execveat(
-            fd,
-            b"\0".as_ptr(),
-            argv.as_ptr(),
-            envp.as_ptr(),
-            AT_EMPTY_PATH,
-        );
+        let argv = [c"true"];
+        let r = sys_execveat(fd, c"", &argv, &[], AT_EMPTY_PATH);
         sys_exit((-r) as u64 & 0xff);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st & 0x7f == 0 {
         i64::from((st >> 8) & 0xff)
     } else {
@@ -482,15 +448,15 @@ fn pass() -> R {
 /// Closing an O_PATH descriptor of a file leaves the process's POSIX
 /// locks on it (Linux filp_flush skips locks_remove_posix)
 fn posix_lock() -> R {
-    let fd = sys_open(F.as_ptr(), O_RDWR, 0);
+    let fd = sys_open(F, O_RDWR, 0);
     check(b"open", fd >= 0, fd)?;
-    let mut fl = Flock {
+    let fl = Flock {
         l_type: F_WRLCK,
         ..Flock::default()
     };
-    let r = sys_fcntl(fd as i32, F_SETLK, &mut fl as *mut Flock as u64);
+    let r = sys_fcntl(fd as i32, F_SETLK, &fl);
     check(b"F_SETLK", r == 0, r)?;
-    let p = sys_open(F.as_ptr(), O_PATH, 0);
+    let p = sys_open(F, O_PATH, 0);
     close(p as i32);
     let r = child(lock_held);
     close(fd as i32);
@@ -500,12 +466,12 @@ fn posix_lock() -> R {
 
 /// The parent's write lock is still there
 fn lock_held() -> u64 {
-    let fd = sys_open(F.as_ptr(), O_RDWR, 0);
+    let fd = sys_open(F, O_RDWR, 0);
     let mut fl = Flock {
         l_type: F_WRLCK,
         ..Flock::default()
     };
-    if fd < 0 || sys_fcntl(fd as i32, F_GETLK, &mut fl as *mut Flock as u64) != 0 {
+    if fd < 0 || sys_fcntl(fd as i32, F_GETLK, &mut fl) != 0 {
         return 1;
     }
     u64::from(fl.l_type != F_WRLCK) * 2
@@ -521,13 +487,11 @@ fn proc_mode() -> R {
         (O_RDWR, 0o700),
         (O_PATH, 0),
     ] {
-        let fd = sys_open(F.as_ptr(), fl, 0);
+        let fd = sys_open(F, fl, 0);
         check(b"open", fd >= 0, fd)?;
-        let mut p = *b"/proc/self/fd/\0\0\0\0";
-        let k = fd_name(&mut p[14..], fd);
-        p[14 + k] = 0;
+        let p: Path = Path::new().with(b"/proc/self/fd/").with(fd);
         let mut st = Stat::default();
-        let r = sys_lstat(p.as_ptr(), &mut st);
+        let r = sys_lstat(&p, &mut st);
         close(fd as i32);
         check(b"lstat", r == 0, r)?;
         check(

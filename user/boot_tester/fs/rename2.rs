@@ -10,10 +10,12 @@
 //! renameat (38) stays wired, as in Linux (arm64 keeps it).
 
 use crate::harness::verdict;
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
-    AT_FDCWD, O_CREAT, O_DIRECTORY, O_RDONLY, O_WRONLY, Stat, sys_chdir, sys_close, sys_fchdir,
-    sys_getcwd, sys_mkdir, sys_mount, sys_open, sys_renameat2, sys_rmdir, sys_stat, sys_umount2,
-    sys_unlink,
+    AT_FDCWD, O_CREAT, O_DIRECTORY, O_RDONLY, O_WRONLY, SYS_RENAMEAT2, Stat, sys_chdir, sys_close,
+    sys_fchdir, sys_getcwd, sys_mkdir, sys_mount, sys_open, sys_renameat2, sys_rmdir, sys_stat,
+    sys_umount2, sys_unlink, syscall6,
 };
 
 const NOREPLACE: u32 = 1 << 0;
@@ -24,14 +26,14 @@ const EEXIST: i64 = -17;
 const ENOENT: i64 = -2;
 const ENOTEMPTY: i64 = -39;
 
-const DIR: &[u8] = b"/tmp/rn2\0";
-const A: &[u8] = b"/tmp/rn2/a\0";
-const B: &[u8] = b"/tmp/rn2/b\0";
-const C: &[u8] = b"/tmp/rn2/c\0";
+const DIR: &CStr = c"/tmp/rn2";
+const A: &CStr = c"/tmp/rn2/a";
+const B: &CStr = c"/tmp/rn2/b";
+const C: &CStr = c"/tmp/rn2/c";
 
 pub fn run_tests() {
-    sys_mkdir(DIR.as_ptr(), 0o755);
-    let r = sys_mount(b"none\0".as_ptr(), DIR.as_ptr(), b"ramfs\0".as_ptr(), 0, 0);
+    sys_mkdir(DIR, 0o755);
+    let r = sys_mount(Some(c"none"), DIR, Some(c"ramfs"), 0, None);
     if r != 0 {
         verdict(b"RENAME2_MOUNT", false, r);
         return;
@@ -43,30 +45,30 @@ pub fn run_tests() {
     exchange();
     whiteout();
     for p in [A, B, C] {
-        sys_unlink(p.as_ptr());
+        sys_unlink(p);
     }
     trap();
     exchange_dirs();
     long_names();
-    sys_umount2(DIR.as_ptr(), 0);
-    sys_rmdir(DIR.as_ptr());
+    sys_umount2(DIR, 0);
+    sys_rmdir(DIR);
 }
 
-fn touch(p: &[u8]) {
-    let fd = sys_open(p.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+fn touch(p: &CStr) {
+    let fd = sys_open(p, O_CREAT | O_WRONLY, 0o644);
     if fd >= 0 {
         sys_close(fd as u64);
     }
 }
 
-fn rn(old: &[u8], new: &[u8], flags: u32) -> i64 {
-    sys_renameat2(AT_FDCWD, old.as_ptr(), AT_FDCWD, new.as_ptr(), flags)
+fn rn(old: &CStr, new: &CStr, flags: u32) -> i64 {
+    sys_renameat2(AT_FDCWD, old, AT_FDCWD, new, flags)
 }
 
 /// Inode number at `p`, or the errno
-fn ino(p: &[u8]) -> i64 {
+fn ino(p: &CStr) -> i64 {
     let mut st = Stat::default();
-    let r = sys_stat(p.as_ptr(), &mut st);
+    let r = sys_stat(p, &mut st);
     if r < 0 { r } else { st.st_ino as i64 }
 }
 
@@ -85,7 +87,9 @@ fn bad_flags() {
             bad = i as i64 + 1;
         }
     }
-    let r = sys_renameat2(AT_FDCWD, 1 as *const u8, AT_FDCWD, 1 as *const u8, 1 << 3);
+    let cwd = AT_FDCWD as u64;
+    // SAFETY: the paths are only read, and the kernel checks them
+    let r = unsafe { syscall6(SYS_RENAMEAT2, cwd, 1, cwd, 1, 1 << 3, 0) };
     if r != EINVAL {
         bad = 10;
     }
@@ -119,18 +123,18 @@ fn whiteout() {
     verdict(b"RENAME2_WHITEOUT", ok, r);
 }
 
-const T: [&[u8]; 4] = [
-    b"/tmp/rn2/t\0",
-    b"/tmp/rn2/t/a\0",
-    b"/tmp/rn2/t/a/b\0",
-    b"/tmp/rn2/t/a/b/c\0",
+const T: [&CStr; 4] = [
+    c"/tmp/rn2/t",
+    c"/tmp/rn2/t/a",
+    c"/tmp/rn2/t/a/b",
+    c"/tmp/rn2/t/a/b/c",
 ];
 
 /// Exchanges and renames that would move a directory under itself are
 /// refused and leave the tree as it was
 fn trap() {
     for d in T {
-        sys_mkdir(d.as_ptr(), 0o755);
+        sys_mkdir(d, 0o755);
     }
     let before = T.map(ino);
     let (a, c) = (T[1], T[3]);
@@ -142,96 +146,89 @@ fn trap() {
     ];
     let want = [EINVAL, EINVAL, ENOTEMPTY, EINVAL];
     let parent_ok =
-        ino(b"/tmp/rn2/t/a/b/c/..\0") == before[2] && ino(b"/tmp/rn2/t/a/b/..\0") == before[1];
+        ino(c"/tmp/rn2/t/a/b/c/..") == before[2] && ino(c"/tmp/rn2/t/a/b/..") == before[1];
     let intact = T.map(ino) == before && parent_ok;
     let bad = (0..4).find(|&i| r[i] != want[i]);
     let got = bad.map_or(if intact { 0 } else { 99 }, |i| r[i] * 10 - i as i64);
     verdict(b"RENAME2_TRAP", bad.is_none() && intact, got);
     for d in T.iter().rev() {
-        sys_rmdir(d.as_ptr());
+        sys_rmdir(d);
     }
 }
 
 /// Two directories in different parents trade places; each one's ".."
 /// is its new parent
 fn exchange_dirs() {
-    let dirs: [&[u8]; 4] = [
-        b"/tmp/rn2/p1\0",
-        b"/tmp/rn2/p2\0",
-        b"/tmp/rn2/p1/d\0",
-        b"/tmp/rn2/p2/e\0",
+    let dirs: [&CStr; 4] = [
+        c"/tmp/rn2/p1",
+        c"/tmp/rn2/p2",
+        c"/tmp/rn2/p1/d",
+        c"/tmp/rn2/p2/e",
     ];
     for d in dirs {
-        sys_mkdir(d.as_ptr(), 0o755);
+        sys_mkdir(d, 0o755);
     }
     let before = dirs.map(ino);
     let r = rn(dirs[2], dirs[3], EXCHANGE);
     let ok = r == 0
         && ino(dirs[2]) == before[3]
         && ino(dirs[3]) == before[2]
-        && ino(b"/tmp/rn2/p1/d/..\0") == before[0]
-        && ino(b"/tmp/rn2/p2/e/..\0") == before[1];
+        && ino(c"/tmp/rn2/p1/d/..") == before[0]
+        && ino(c"/tmp/rn2/p2/e/..") == before[1];
     verdict(b"RENAME2_EXCHANGE_DIRS", ok, r);
     for d in dirs.iter().rev() {
-        sys_rmdir(d.as_ptr());
+        sys_rmdir(d);
     }
 }
 
-/// `prefix`, `n` bytes `c`, a NUL, in `buf`
-fn named<'a>(buf: &'a mut [u8; 96], prefix: &[u8], c: u8, n: usize) -> &'a [u8] {
-    buf[..prefix.len()].copy_from_slice(prefix);
-    buf[prefix.len()..prefix.len() + n].fill(c);
-    buf[prefix.len() + n] = 0;
-    &buf[..prefix.len() + n + 1]
+/// `prefix` and `n` bytes `c`
+fn named(prefix: &[u8], c: u8, n: usize) -> Path {
+    (0..n).fold(Path::new().with(prefix), |p, _| p.with(&[c]))
 }
 
-/// The cwd is `want` (NUL-terminated)
-fn cwd_is(want: &[u8]) -> bool {
+/// The cwd is `want`
+fn cwd_is(want: &CStr) -> bool {
     let mut b = [0u8; 128];
-    let r = sys_getcwd(b.as_mut_ptr(), b.len());
-    r > 0 && b[..want.len()] == *want
+    let r = sys_getcwd(&mut b);
+    r > 0 && b.starts_with(want.to_bytes_with_nul())
 }
 
 /// A held directory follows a rename to a long name, an exchange with
 /// a short one and a move over an empty directory with another long
 /// name
 fn long_names() {
-    let (mut lb, mut mb) = ([0u8; 96], [0u8; 96]);
-    let s: &[u8] = b"/tmp/rn2/s\0";
-    let f: &[u8] = b"/tmp/rn2/f\0";
-    let l = named(&mut lb, b"/tmp/rn2/", b'x', 60);
-    let m = named(&mut mb, b"/tmp/rn2/", b'y', 45);
+    let s: &CStr = c"/tmp/rn2/s";
+    let f: &CStr = c"/tmp/rn2/f";
+    let l = named(b"/tmp/rn2/", b'x', 60);
+    let m = named(b"/tmp/rn2/", b'y', 45);
     let mut home = [0u8; 256];
-    let saved = sys_getcwd(home.as_mut_ptr(), home.len()) > 0;
-    sys_mkdir(s.as_ptr(), 0o755);
-    sys_mkdir(m.as_ptr(), 0o755);
+    let saved = sys_getcwd(&mut home) > 0;
+    sys_mkdir(s, 0o755);
+    sys_mkdir(&m, 0o755);
     touch(f);
-    let fd = sys_open(s.as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+    let fd = sys_open(s, O_RDONLY | O_DIRECTORY, 0);
     let mut bad = if !saved || fd < 0 || sys_fchdir(fd as i32) != 0 {
         1
     } else {
         0
     };
-    if bad == 0 && (rn(s, l, 0) != 0 || !cwd_is(l)) {
+    if bad == 0 && (rn(s, &l, 0) != 0 || !cwd_is(&l)) {
         bad = 2;
     }
-    if bad == 0 && (rn(l, f, EXCHANGE) != 0 || !cwd_is(f) || ino(l) <= 0) {
+    if bad == 0 && (rn(&l, f, EXCHANGE) != 0 || !cwd_is(f) || ino(&l) <= 0) {
         bad = 3;
     }
-    if bad == 0 && (rn(f, m, 0) != 0 || !cwd_is(m) || ino(f) != ENOENT) {
+    if bad == 0 && (rn(f, &m, 0) != 0 || !cwd_is(&m) || ino(f) != ENOENT) {
         bad = 4;
     }
-    sys_chdir(if saved {
-        home.as_ptr()
-    } else {
-        b"/\0".as_ptr()
-    });
+    let home = CStr::from_bytes_until_nul(&home).unwrap_or_default();
+    sys_chdir(if saved { home } else { c"/" });
     if fd >= 0 {
         sys_close(fd as u64);
     }
     verdict(b"RENAME2_LONG_NAMES", bad == 0, bad);
-    sys_unlink(l.as_ptr());
-    for p in [s, f, m] {
-        sys_rmdir(p.as_ptr());
+    sys_unlink(&l);
+    for p in [s, f, &m] {
+        sys_rmdir(p);
     }
 }

@@ -9,6 +9,9 @@
 //! fail too (Linux's default skips them).
 //!
 //! - FAULT_INJECT_<CALL>: one line per syscall, with the paths it ran
+//! - FAULT_INJECT_EPOLL_ADD: an EPOLL_CTL_ADD without memory is ENOMEM
+//!   and leaves nothing (the next add is no EEXIST); one that succeeds
+//!   reports the file's events
 //! - FAULT_INJECT_XATTR: setxattr/getxattr value buffers fail with
 //!   ENOMEM (Linux kvmalloc), no panic
 //! - FAULT_INJECT_CGROUP_MKDIR: after each failed mkdir of a cgroup the
@@ -18,27 +21,31 @@
 //!   read Linux's defaults and take writes; skipped without them
 
 use crate::helpers::{print, print_num, println, skip};
+use core::ffi::CStr;
 use hk_syscall::{
     EpollEvent, O_CREAT, O_RDONLY, O_RDWR, sys_close, sys_epoll_create1, sys_epoll_ctl,
-    sys_eventfd2, sys_exit, sys_fork, sys_inotify_init1, sys_lseek, sys_mkdir, sys_mount, sys_open,
-    sys_pipe2, sys_read, sys_rmdir, sys_signalfd4, sys_socket, sys_socketpair, sys_timerfd_create,
-    sys_umount2, sys_unlink, sys_wait4, sys_write,
+    sys_epoll_wait, sys_eventfd2, sys_exit, sys_fork, sys_inotify_init1, sys_lseek, sys_mkdir,
+    sys_mount, sys_open, sys_pipe2, sys_read, sys_rmdir, sys_signalfd4, sys_socket, sys_socketpair,
+    sys_timerfd_create, sys_umount2, sys_unlink, sys_wait4, sys_write,
 };
 
 /// Most failure points one call is tried with
 const MAX_NTH: u32 = 400;
 
+/// A name, the call, and what undoes its success
+type Case = (&'static [u8], fn() -> i64, fn(i64));
+
 pub fn run_tests() {
     knobs();
-    let path = b"/proc/self/fail-nth\0";
-    let fd = sys_open(path.as_ptr(), O_RDWR, 0);
+    let path = c"/proc/self/fail-nth";
+    let fd = sys_open(path, O_RDWR, 0);
     if fd < 0 {
         skip(b"FAULT_INJECT", b"no /proc/self/fail-nth");
         return;
     }
     let fd = fd as i32;
     let reach = Reach::new(false);
-    let calls: [(&[u8], fn() -> i64, fn(i64)); 10] = [
+    let calls: [Case; 10] = [
         (b"SOCKETPAIR", socketpair, close_pair),
         (b"SOCKET_INET", || sys_socket(2, 1, 0), close_one),
         (b"PIPE2", pipe2, close_pair),
@@ -54,6 +61,7 @@ pub fn run_tests() {
         run(fd, name, call, undo);
     }
     run(fd, b"FORK", fork, |_| {});
+    epoll_add(fd);
     cgroup_mkdir(fd);
     set(fd, 0);
     drop(reach);
@@ -64,31 +72,31 @@ pub fn run_tests() {
 /// after a failure, the same mkdir without injection succeeds (a leaked
 /// cgroup would make it EEXIST)
 fn cgroup_mkdir(fd: i32) {
-    let mp = b"/tmp/cgfi\0";
-    let d = b"/tmp/cgfi/x\0";
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    sys_mkdir(mp.as_ptr(), 0o755);
-    sys_mount(b"none\0".as_ptr(), mp.as_ptr(), b"cgroup2\0".as_ptr(), 0, 0);
+    let mp = c"/tmp/cgfi";
+    let d = c"/tmp/cgfi/x";
+    sys_mkdir(c"/tmp", 0o1777);
+    sys_mkdir(mp, 0o755);
+    sys_mount(Some(c"none"), mp, Some(c"cgroup2"), 0, None);
     let mut nth = 1;
     let mut done = false;
     let mut leaked = 0;
     while nth <= MAX_NTH {
         set(fd, nth);
-        let r = sys_mkdir(d.as_ptr(), 0o755);
+        let r = sys_mkdir(d, 0o755);
         let left = get(fd);
         set(fd, 0);
-        if r != 0 && sys_mkdir(d.as_ptr(), 0o755) != 0 {
+        if r != 0 && sys_mkdir(d, 0o755) != 0 {
             leaked = nth;
         }
-        sys_rmdir(d.as_ptr());
+        sys_rmdir(d);
         if left != 0 {
             done = true;
             break;
         }
         nth += 1;
     }
-    sys_umount2(mp.as_ptr(), 0);
-    sys_rmdir(mp.as_ptr());
+    sys_umount2(mp, 0);
+    sys_rmdir(mp);
     print(b"FAULT_INJECT_CGROUP_MKDIR");
     if done && leaked == 0 {
         print(b":OK (");
@@ -152,13 +160,13 @@ pub fn set(fd: i32, n: u32) {
     let mut b = [0u8; 12];
     let len = fmt_u32(n, &mut b);
     sys_lseek(fd, 0, 0);
-    sys_write(fd as u64, b.as_ptr(), len as u64);
+    sys_write(fd as u64, &b[..len]);
 }
 
 pub fn get(fd: i32) -> u32 {
     let mut b = [0u8; 16];
     sys_lseek(fd, 0, 0);
-    let n = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
+    let n = sys_read(fd as u64, &mut b);
     b[..n.max(0) as usize]
         .iter()
         .take_while(|c| c.is_ascii_digit())
@@ -184,14 +192,14 @@ fn fmt_u32(mut n: u32, out: &mut [u8; 12]) -> usize {
 
 /// Lines of /proc/net/unix: a socket left behind shows as one more
 fn unix_sockets() -> i64 {
-    let fd = sys_open(b"/proc/net/unix\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/net/unix", O_RDONLY, 0);
     if fd < 0 {
         return -1;
     }
     let mut lines = 0;
     let mut b = [0u8; 512];
     loop {
-        let n = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
+        let n = sys_read(fd as u64, &mut b);
         if n <= 0 {
             break;
         }
@@ -203,7 +211,7 @@ fn unix_sockets() -> i64 {
 
 /// The descriptor the next open gets: a leak shows as a higher one
 fn lowest_free_fd() -> i64 {
-    let fd = sys_open(b"/dev/null\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/dev/null", O_RDONLY, 0);
     sys_close(fd as u64);
     fd
 }
@@ -230,7 +238,7 @@ fn socketpair() -> i64 {
 
 fn pipe2() -> i64 {
     let mut p = [0i32; 2];
-    let r = sys_pipe2(p.as_mut_ptr(), 0);
+    let r = sys_pipe2(&mut p, 0);
     if r < 0 { r } else { pack(p[0], p[1]) }
 }
 
@@ -246,8 +254,43 @@ fn epoll() -> i64 {
         return efd;
     }
     let ev = EpollEvent { events: 1, data: 0 };
-    sys_epoll_ctl(ep as i32, 1, efd as i32, &ev);
+    sys_epoll_ctl(ep as i32, 1, efd as i32, Some(&ev));
     pack(ep as i32, efd as i32)
+}
+
+/// EPOLL_CTL_ADD of a fresh eventfd with each allocation failing in
+/// turn: ENOMEM and not watched, or watched and heard
+fn epoll_add(fd: i32) {
+    let mut t = crate::harness::T::new(b"FAULT_INJECT_EPOLL_ADD");
+    let ep = sys_epoll_create1(0) as i32;
+    let ev = EpollEvent { events: 1, data: 7 };
+    let (mut nth, mut failed) = (1, 0);
+    while nth <= MAX_NTH {
+        let efd = sys_eventfd2(0, 0) as i32;
+        set(fd, nth);
+        let r = sys_epoll_ctl(ep, 1, efd, Some(&ev));
+        let left = get(fd);
+        set(fd, 0);
+        if r == 0 {
+            let mut got = [EpollEvent { events: 0, data: 0 }; 2];
+            let one = 1u64.to_ne_bytes();
+            sys_write(efd as u64, &one[..8]);
+            t.eq(b"heard", sys_epoll_wait(ep, &mut got, 0), 1);
+        } else {
+            failed += 1;
+            t.eq(b"refused", r, -12);
+            t.eq(b"not watched", sys_epoll_ctl(ep, 2, efd, Some(&ev)), -2);
+        }
+        sys_close(efd as u64);
+        if left != 0 {
+            break;
+        }
+        nth += 1;
+    }
+    t.ok(b"ran through", nth <= MAX_NTH, i64::from(nth));
+    t.ok(b"some failed", failed > 0, failed);
+    sys_close(ep as u64);
+    t.done();
 }
 
 fn signalfd() -> i64 {
@@ -256,9 +299,9 @@ fn signalfd() -> i64 {
 }
 
 fn creat() -> i64 {
-    let p = b"/tmp/fault_inject\0";
-    let fd = sys_open(p.as_ptr(), O_CREAT | O_RDWR, 0o600);
-    sys_unlink(p.as_ptr());
+    let p = c"/tmp/fault_inject";
+    let fd = sys_open(p, O_CREAT | O_RDWR, 0o600);
+    sys_unlink(p);
     fd
 }
 
@@ -270,21 +313,21 @@ fn fork() -> i64 {
     }
     if pid > 0 {
         let mut st = 0;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
     }
     pid
 }
 
 /// setxattr then getxattr of a 64-byte user.* value on a scratch file
 fn xattr() -> i64 {
-    let p = b"/tmp/fault_xattr\0";
-    let fd = sys_open(p.as_ptr(), O_CREAT | O_RDWR, 0o600);
+    let p = c"/tmp/fault_xattr";
+    let fd = sys_open(p, O_CREAT | O_RDWR, 0o600);
     sys_close(fd as u64);
     let v = [b'v'; 64];
-    let r = hk_syscall::sys_setxattr(p.as_ptr(), b"user.t\0".as_ptr(), v.as_ptr(), 64, 0);
+    let r = hk_syscall::sys_setxattr(p, c"user.t", &v, 0);
     let mut b = [0u8; 64];
-    let g = hk_syscall::sys_getxattr(p.as_ptr(), b"user.t\0".as_ptr(), b.as_mut_ptr(), 64);
-    sys_unlink(p.as_ptr());
+    let g = hk_syscall::sys_getxattr(p, c"user.t", &mut b);
+    sys_unlink(p);
     if r < 0 { r } else { g.min(0) }
 }
 
@@ -295,16 +338,10 @@ fn xattr() -> i64 {
 fn knobs() {
     const N: &[u8] = b"FAULT_INJECT_KNOBS";
     let mut st = hk_syscall::Stat::default();
-    let mounted = hk_syscall::sys_stat(KNOBS[0].as_ptr(), &mut st) < 0
-        && sys_mount(
-            b"debugfs\0".as_ptr(),
-            DEBUGFS.as_ptr(),
-            b"debugfs\0".as_ptr(),
-            0,
-            0,
-        ) == 0;
-    let hm = b"/sys/kernel/debug/fail_page_alloc/ignore-gfp-highmem\0";
-    let files: [(&[u8], &[u8]); 4] = [
+    let mounted = hk_syscall::sys_stat(KNOBS[0], &mut st) < 0
+        && sys_mount(Some(c"debugfs"), DEBUGFS, Some(c"debugfs"), 0, None) == 0;
+    let hm = c"/sys/kernel/debug/fail_page_alloc/ignore-gfp-highmem";
+    let files: [(&CStr, &[u8]); 4] = [
         (KNOBS[0], b"Y\n"),
         (KNOBS[1], b"Y\n"),
         (hm, b"Y\n"),
@@ -315,7 +352,7 @@ fn knobs() {
         let (b, n) = knob(p, b"");
         if n < 0 {
             if mounted {
-                sys_umount2(DEBUGFS.as_ptr(), 0);
+                sys_umount2(DEBUGFS, 0);
             }
             // A host kernel may lack CONFIG_FAILSLAB / FAIL_PAGE_ALLOC;
             // hk always has them
@@ -329,7 +366,7 @@ fn knobs() {
             why = Some((b"default", i as i64));
         }
     }
-    let steps: [(&[u8], &[u8], &[u8]); 3] = [
+    let steps: [(&CStr, &[u8], &[u8]); 3] = [
         (KNOBS[1], b"N", b"N\n"),
         (KNOBS[1], b"on", b"Y\n"),
         (KNOBS[2], b"0x2\n", b"2\n"),
@@ -342,7 +379,7 @@ fn knobs() {
         }
     }
     if mounted {
-        sys_umount2(DEBUGFS.as_ptr(), 0);
+        sys_umount2(DEBUGFS, 0);
     }
     match why {
         Some((w, v)) => crate::harness::fail_why(N, w, v),
@@ -351,12 +388,12 @@ fn knobs() {
 }
 
 /// The debugfs knob files `Reach` sets
-const KNOBS: [&[u8]; 3] = [
-    b"/sys/kernel/debug/failslab/ignore-gfp-wait\0",
-    b"/sys/kernel/debug/fail_page_alloc/ignore-gfp-wait\0",
-    b"/sys/kernel/debug/fail_page_alloc/min-order\0",
+const KNOBS: [&CStr; 3] = [
+    c"/sys/kernel/debug/failslab/ignore-gfp-wait",
+    c"/sys/kernel/debug/fail_page_alloc/ignore-gfp-wait",
+    c"/sys/kernel/debug/fail_page_alloc/min-order",
 ];
-const DEBUGFS: &[u8] = b"/sys/kernel/debug\0";
+const DEBUGFS: &CStr = c"/sys/kernel/debug";
 
 /// What fail-nth reaches, widened for a test (Linux's knobs by default
 /// skip allocations that may sleep, and single pages): failslab's
@@ -373,14 +410,8 @@ pub struct Reach {
 impl Reach {
     pub fn new(pages: bool) -> Self {
         let mut st = hk_syscall::Stat::default();
-        let mounted = hk_syscall::sys_stat(KNOBS[0].as_ptr(), &mut st) < 0
-            && sys_mount(
-                b"debugfs\0".as_ptr(),
-                DEBUGFS.as_ptr(),
-                b"debugfs\0".as_ptr(),
-                0,
-                0,
-            ) == 0;
+        let mounted = hk_syscall::sys_stat(KNOBS[0], &mut st) < 0
+            && sys_mount(Some(c"debugfs"), DEBUGFS, Some(c"debugfs"), 0, None) == 0;
         let mut r = Self {
             saved: [([0; 16], -1); 3],
             mounted,
@@ -402,24 +433,24 @@ impl Drop for Reach {
             }
         }
         if self.mounted {
-            sys_umount2(DEBUGFS.as_ptr(), 0);
+            sys_umount2(DEBUGFS, 0);
         }
     }
 }
 
 /// Knob `path`'s old value and its length (-1 if it cannot be read),
 /// `set` written to it (if not empty)
-fn knob(path: &[u8], set: &[u8]) -> ([u8; 16], i64) {
+fn knob(path: &CStr, set: &[u8]) -> ([u8; 16], i64) {
     let mut b = [0u8; 16];
-    let fd = sys_open(path.as_ptr(), O_RDWR, 0);
+    let fd = sys_open(path, O_RDWR, 0);
     if fd < 0 {
         return (b, -1);
     }
     let fd = fd as i32;
-    let n = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
+    let n = sys_read(fd as u64, &mut b);
     if !set.is_empty() {
         sys_lseek(fd, 0, 0);
-        sys_write(fd as u64, set.as_ptr(), set.len() as u64);
+        sys_write(fd as u64, set);
     }
     sys_close(fd as u64);
     (b, n)

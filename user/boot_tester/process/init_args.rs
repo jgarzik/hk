@@ -7,18 +7,19 @@
 //! - INIT_ENV: /proc/1/environ is HOME=/ and TERM=linux
 
 use crate::helpers::{print, println};
+use core::ffi::CStr;
 use hk_syscall::{O_RDONLY, sys_close, sys_open, sys_read};
 
 pub fn run_tests() {
-    check(b"INIT_ARGV", b"/proc/1/cmdline\0", b"/bin/init\0");
-    check(b"INIT_ENV", b"/proc/1/environ\0", b"HOME=/\0TERM=linux\0");
+    check(b"INIT_ARGV", c"/proc/1/cmdline", b"/bin/init\0");
+    check(b"INIT_ENV", c"/proc/1/environ", b"HOME=/\0TERM=linux\0");
 }
 
-fn check(name: &[u8], path: &[u8], want: &[u8]) {
+fn check(name: &[u8], path: &CStr, want: &[u8]) {
     let mut buf = [0u8; 256];
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(path, O_RDONLY, 0);
     let n = if fd >= 0 {
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(fd as u64, &mut buf);
         sys_close(fd as u64);
         n
     } else {

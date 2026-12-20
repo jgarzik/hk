@@ -3,19 +3,25 @@
 //! (ip_options_build), IP_RECVOPTS / IP_RETOPTS control messages on
 //! receive, and an ICMP echo reply echoing a record route with its own
 //! entry added (ip_options_echo); malformed sets refused, and options
-//! with IP_HDRINCL.
+//! with IP_HDRINCL; the room they take in a datagram that may not be
+//! fragmented.
 
-use hk_syscall::{AF_INET, SOCK_RAW, sys_getsockopt, sys_setsockopt, sys_socket};
+use hk_syscall::{
+    AF_INET, IP_MTU_DISCOVER, IP_OPTIONS, IP_RECVERR, IP_RECVOPTS, IP_RETOPTS, SOCK_RAW, SOL_IP,
+    TCP_MAXSEG, UDP_SEGMENT, sys_getsockopt, sys_setsockopt, sys_socket,
+};
 
 use crate::harness::T;
+use crate::helpers::linux_at_least;
+use crate::net::dev_gone::configure;
+use crate::net::icmp::recv_err;
+use crate::net::nl::Nl;
+use crate::net::rtnl_ack::in_netns;
 use crate::net::sk::*;
 use crate::net::tcp_xfer::{accept, listener};
+use crate::net::vdev::create_dummy_req;
 
-const IP_OPTIONS: i32 = 4;
-const IP_RECVOPTS: i32 = 6;
-const IP_RETOPTS: i32 = 7;
 const IPOPT_RR: u8 = 7;
-const TCP_MAXSEG: i32 = 2;
 
 pub fn run_tests() {
     crate::helpers::println(b"=== IP Options Tests ===");
@@ -23,16 +29,68 @@ pub fn run_tests() {
     test_datagram();
     test_echo();
     test_tcp();
+    crate::net::vdev::ensure_vdev_modules();
+    in_netns(b"IPOPT_ROOM", room);
+}
+
+/// Options count in the size of a datagram that may not be fragmented
+/// (Linux __ip_append_data), corked or not, and of a GSO datagram's
+/// segments (udp_send_skb); the error says how much there is room for
+fn room(name: &'static [u8]) -> bool {
+    const MSG_MORE: i32 = 0x8000;
+    const IP_PMTUDISC_PROBE: i32 = 3;
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        t.ok(b"netlink", false, 0);
+        return false;
+    };
+    t.eq(b"create", create_dummy_req(&mut nl, b"io0\0"), 0);
+    if configure(&mut t, &mut nl, b"io0\0", [10, 77, 3, 1]).is_none() {
+        return false;
+    }
+    let to = [10, 77, 3, 2];
+    let raw = sys_socket(AF_INET, SOCK_RAW, 253) as i32;
+    let data = [0u8; 3000];
+    // 1500 less the IP header and 8 bytes of options; UDP's header
+    for (fd, max) in [(udp(), 1464usize), (raw, 1472)] {
+        t.eq(b"options", set_opts(fd, &[1; 8]), 0);
+        t.eq(b"probe", setint(fd, IP_MTU_DISCOVER, IP_PMTUDISC_PROBE), 0);
+        t.eq(b"recverr", setint(fd, IP_RECVERR, 1), 0);
+        let mut go = |why: &[u8], n: usize, flags, want: i64| {
+            t.eq(why, send_to(fd, &data[..n], to, 9, flags), want);
+        };
+        go(b"fits", max, 0, max as i64);
+        go(b"cork", 1000, MSG_MORE, 1000);
+        go(b"cork fits", max - 1000, 0, max as i64 - 1000);
+        go(b"too long", max + 1, 0, EMSGSIZE);
+        go(b"cork again", 1000, MSG_MORE, 1000);
+        go(b"cork too long", max - 999, 0, EMSGSIZE);
+        for _ in 0..2 {
+            let (_, _, ee, ..) = recv_err(fd, &mut [0; 8]);
+            t.eq(b"room", ee.map_or(-1, |e| i64::from(e.info)), 1492);
+        }
+        if fd != raw {
+            t.eq(b"segment", setint(fd, UDP_SEGMENT, max as i32), 0);
+            t.eq(b"GSO fits", send_to(fd, &data, to, 9, 0), 3000);
+            t.eq(b"segment + 1", setint(fd, UDP_SEGMENT, max as i32 + 1), 0);
+            let r = send_to(fd, &data, to, 9, 0);
+            // EINVAL before Linux 6.14
+            let old = !linux_at_least(6, 14) && r == EINVAL;
+            t.ok(b"GSO too long", r == EMSGSIZE || old, r);
+        }
+        close(fd);
+    }
+    !t.failed()
 }
 
 fn set_opts(fd: i32, o: &[u8]) -> i64 {
-    sys_setsockopt(fd, SOL_IP, IP_OPTIONS, o.as_ptr(), o.len() as u32)
+    sys_setsockopt(fd, IP_OPTIONS, o)
 }
 
 /// (return, bytes) of IP_OPTIONS
 fn get_opts(fd: i32, out: &mut [u8; 40]) -> (i64, usize) {
     let mut len = 40u32;
-    let r = sys_getsockopt(fd, SOL_IP, IP_OPTIONS, out.as_mut_ptr(), &mut len);
+    let r = sys_getsockopt(fd, IP_OPTIONS, out, &mut len);
     (r, len as usize)
 }
 
@@ -75,8 +133,8 @@ fn test_datagram() {
     let mut t = T::new(b"IPOPT_DATAGRAM");
     let raw = sys_socket(AF_INET, SOCK_RAW, 17) as i32;
     let (r, rp) = udp_lo();
-    t.eq(b"recvopts", setint(r, SOL_IP, IP_RECVOPTS, 1), 0);
-    t.eq(b"retopts", setint(r, SOL_IP, IP_RETOPTS, 1), 0);
+    t.eq(b"recvopts", setint(r, IP_RECVOPTS, 1), 0);
+    t.eq(b"retopts", setint(r, IP_RETOPTS, 1), 0);
     let s = udp();
     let rr = [IPOPT_RR, 11, 4, 0, 0, 0, 0, 0, 0, 0, 0];
     t.eq(b"set", set_opts(s, &rr), 0);
@@ -98,12 +156,12 @@ fn test_datagram() {
     t.eq(b"recv", n, 3);
     t.ok(
         b"IP_RECVOPTS",
-        cmsg_find(&ctl, cl, SOL_IP, IP_RECVOPTS) == Some(&want[..]),
+        cmsg_find(&ctl, cl, SOL_IP, IP_RECVOPTS.name()) == Some(&want[..]),
         0,
     );
     t.ok(
         b"IP_RETOPTS",
-        cmsg_find(&ctl, cl, SOL_IP, IP_RETOPTS) == Some(&want[..]),
+        cmsg_find(&ctl, cl, SOL_IP, IP_RETOPTS.name()) == Some(&want[..]),
         0,
     );
     close(s);
@@ -162,27 +220,15 @@ fn test_tcp() {
     let (l, p) = listener(4);
     let c = tcp();
     let rr12 = [IPOPT_RR, 11, 4, 0, 0, 0, 0, 0, 0, 0, 0];
-    t.eq(
-        b"client set maxseg",
-        setint(c, IPPROTO_TCP, TCP_MAXSEG, 1000),
-        0,
-    );
+    t.eq(b"client set maxseg", setint(c, TCP_MAXSEG, 1000), 0);
     t.eq(b"client set opts", set_opts(c, &rr12), 0);
     t.eq(b"connect", connect(c, LO, p), 0);
     let s = accept(l);
 
     // Both client and accepted child must account for the 12-byte IP options
     // on top of the 12-byte TCP timestamp option: 1000 - 12 - 12 = 976.
-    t.eq(
-        b"client mss",
-        getint(c, IPPROTO_TCP, TCP_MAXSEG).1 as i64,
-        976,
-    );
-    t.eq(
-        b"server mss",
-        getint(s, IPPROTO_TCP, TCP_MAXSEG).1 as i64,
-        976,
-    );
+    t.eq(b"client mss", i64::from(getint(c, TCP_MAXSEG).1), 976);
+    t.eq(b"server mss", i64::from(getint(s, TCP_MAXSEG).1), 976);
 
     // Accepted child inherits the echoed Record Route from the SYN.
     let want = [IPOPT_RR, 11, 12, 127, 0, 0, 1, 127, 0, 0, 1, 0];
@@ -225,19 +271,11 @@ fn test_tcp() {
     // Dynamic IP_OPTIONS update on established socket updates TCP_MAXSEG.
     t.eq(b"clear opts", set_opts(c, &[]), 0);
     t.eq(b"cleared len", get_opts(c, &mut ob).1 as i64, 0);
-    t.eq(
-        b"mss restored",
-        getint(c, IPPROTO_TCP, TCP_MAXSEG).1 as i64,
-        988,
-    );
+    t.eq(b"mss restored", i64::from(getint(c, TCP_MAXSEG).1), 988);
 
     let rr16 = [IPOPT_RR, 15, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     t.eq(b"set 16b opts", set_opts(c, &rr16), 0);
-    t.eq(
-        b"mss shrunk 16",
-        getint(c, IPPROTO_TCP, TCP_MAXSEG).1 as i64,
-        972,
-    );
+    t.eq(b"mss shrunk 16", i64::from(getint(c, TCP_MAXSEG).1), 972);
 
     close(c);
     close(s);

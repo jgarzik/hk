@@ -7,8 +7,9 @@
 //! keeps its cycle alive.
 
 use hk_syscall::{
-    AF_UNIX, CLONE_NEWNET, O_RDONLY, SOCK_DGRAM, SOCK_STREAM, sys_bind, sys_connect, sys_exit,
-    sys_fork, sys_getsockname, sys_listen, sys_open, sys_read, sys_socket, sys_unshare, sys_wait4,
+    AF_UNIX, CLONE_NEWNET, O_RDONLY, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, sys_bind, sys_connect,
+    sys_exit, sys_fork, sys_getsockname, sys_listen, sys_open, sys_read, sys_socket, sys_unshare,
+    sys_wait4,
 };
 
 use crate::harness::T;
@@ -32,13 +33,13 @@ pub fn run_tests() {
         sys_exit(0);
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let code = (st >> 8) & 0xff;
     if code == 2 && host_mode() {
         skip(b"UNIX_GC", b"unshare(CLONE_NEWNET) not permitted");
     } else if st != 0 {
         let mut t = T::new(b"UNIX_GC");
-        t.eq(b"child status", st as i64, 0);
+        t.eq(b"child status", i64::from(st), 0);
         t.done();
     }
 }
@@ -80,14 +81,14 @@ const VARIANTS: [Variant; 4] = [
 
 /// Sockets of this namespace (/proc/net/unix lines past the header)
 fn count() -> i64 {
-    let f = sys_open(b"/proc/net/unix\0".as_ptr(), O_RDONLY, 0) as i32;
+    let f = sys_open(c"/proc/net/unix", O_RDONLY, 0) as i32;
     if f < 0 {
-        return f as i64;
+        return i64::from(f);
     }
     let mut buf = [0u8; 16384];
     let mut n = 0;
     loop {
-        let r = sys_read(f as u64, buf[n..].as_mut_ptr(), (buf.len() - n) as u64);
+        let r = sys_read(f as u64, &mut buf[n..]);
         if r <= 0 {
             break;
         }
@@ -109,7 +110,7 @@ fn settle(want: i64) -> i64 {
             tv_sec: 0,
             tv_nsec: 50_000_000,
         };
-        hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+        hk_syscall::sys_nanosleep(&ts, None);
         c = count();
     }
     c
@@ -127,13 +128,13 @@ fn create(v: &Variant, n: usize, fd: &mut [i32; 32]) {
         }
         let l = sys_socket(AF_UNIX, SOCK_STREAM, 0) as i32;
         let fam = (AF_UNIX as u16).to_ne_bytes();
-        sys_bind(l, fam.as_ptr(), 2);
+        sys_bind(l, &fam[..2]);
         sys_listen(l, -1);
         let mut addr = [0u8; 110];
         let mut len = 110u32;
-        sys_getsockname(l, addr.as_mut_ptr(), &mut len);
+        sys_getsockname(l, &mut addr, &mut len);
         let c = sys_socket(AF_UNIX, SOCK_STREAM, 0) as i32;
-        sys_connect(c, addr.as_ptr(), len);
+        sys_connect(c, &addr[..len as usize]);
         fd[2 * i] = l;
         fd[2 * i + 1] = c;
     }

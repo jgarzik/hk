@@ -40,17 +40,14 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
-use crate::mm::fork_mm::{join, spawn_thread};
-use crate::signal::signals::restorer_addr;
+use crate::thread::Thread;
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use hk_syscall::{
-    SA_RESTORER, SYS_GETPPID, sys_exit, sys_fork, sys_getppid, sys_prctl, sys_rt_sigaction,
-    sys_seccomp, sys_wait4,
+    PR_SET_NO_NEW_PRIVS, SA_RESTORER, SECCOMP_GET_ACTION_AVAIL, SECCOMP_GET_NOTIF_SIZES,
+    SECCOMP_SET_MODE_STRICT, SYS_GETPPID, SYS_SECCOMP, SockFilter, sys_exit, sys_fork, sys_getppid,
+    sys_prctl, sys_rt_sigaction, sys_seccomp, sys_seccomp_filter, sys_wait4, syscall6,
 };
-
-const PR_SET_NO_NEW_PRIVS: i32 = 38;
-const SECCOMP_SET_MODE_STRICT: u32 = 0;
-const SECCOMP_SET_MODE_FILTER: u32 = 1;
+use hk_syscall::{SigAction, SigInfo};
 const SECCOMP_FILTER_FLAG_TSYNC: u32 = 1;
 const RET_KILL_PROCESS: u32 = 0x8000_0000;
 const RET_KILL_THREAD: u32 = 0;
@@ -60,22 +57,6 @@ const RET_TRACE: u32 = 0x7ff0_0000;
 const RET_ALLOW: u32 = 0x7fff_0000;
 const SIGKILL: i32 = 9;
 const SIGSYS: u32 = 31;
-const SIG_IGN: u64 = 1;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SockFilter {
-    code: u16,
-    jt: u8,
-    jf: u8,
-    k: u32,
-}
-
-#[repr(C)]
-struct SockFprog {
-    len: u16,
-    filter: *const SockFilter,
-}
 
 const fn ins(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
     SockFilter { code, jt, jf, k }
@@ -109,15 +90,7 @@ pub(super) fn install(action: u32, flags: u32) -> i64 {
 }
 
 fn load(prog: &[SockFilter], flags: u32) -> i64 {
-    let fp = SockFprog {
-        len: prog.len() as u16,
-        filter: prog.as_ptr(),
-    };
-    sys_seccomp(
-        SECCOMP_SET_MODE_FILTER,
-        flags,
-        &fp as *const SockFprog as u64,
-    )
+    sys_seccomp_filter(flags, prog)
 }
 
 /// Run `f` in a child with no_new_privs set: its wait status
@@ -130,7 +103,7 @@ fn child(f: fn() -> u64) -> i32 {
         sys_exit(f());
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     st
 }
 
@@ -139,7 +112,7 @@ fn report(name: &[u8], ok: bool, st: i32) {
     if ok {
         println(b":OK");
     } else {
-        fail_num(b":FAIL status ", st as i64);
+        fail_num(b":FAIL status ", i64::from(st));
     }
 }
 
@@ -182,27 +155,21 @@ fn flags() {
     const NEW_LISTENER: u32 = 1 << 3;
     const TSYNC_ESRCH: u32 = 1 << 4;
     const WAIT_KILLABLE_RECV: u32 = 1 << 5;
-    const GET_NOTIF_SIZES: u32 = 3;
     const ESRCH: i64 = -3;
     let mut t = crate::harness::T::new(b"SECCOMP_FLAGS");
     let mut sizes = [0u16; 3];
-    let r = sys_seccomp(GET_NOTIF_SIZES, 0, sizes.as_mut_ptr() as u64);
+    let r = sys_seccomp(SECCOMP_GET_NOTIF_SIZES, 0, &mut sizes);
     t.eq(b"notif sizes", r, 0);
     t.ok(b"sizes", sizes == [80, 24, 64], i64::from(sizes[0]));
     t.eq(
         b"sizes flags",
-        sys_seccomp(GET_NOTIF_SIZES, 1, sizes.as_mut_ptr() as u64),
+        sys_seccomp(SECCOMP_GET_NOTIF_SIZES, 1, &mut sizes),
         EINVAL,
     );
     let st = child(|| {
         let allow = [ins(RET_K, 0, 0, RET_ALLOW)];
-        unsafe {
-            let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-            let ctid = &raw mut CTID;
-            core::ptr::write_volatile(ctid, 1);
-            if spawn_thread(top, own_filter, 0, ctid) <= 0 {
-                return 1;
-            }
+        if THREAD.start(own_filter, 0) <= 0 {
+            return 1;
         }
         while READY.load(Ordering::Acquire) == 0 {
             core::hint::spin_loop();
@@ -216,14 +183,14 @@ fn flags() {
         let killable = load(&allow, WAIT_KILLABLE_RECV);
         let spec = load(&allow, SPEC_ALLOW);
         GO.store(1, Ordering::Release);
-        join(&raw mut CTID);
+        THREAD.join();
         match () {
-            _ if tid <= 0 => 3,
-            _ if esrch != ESRCH => 4,
-            _ if pair != EINVAL => 5,
-            _ if killable != EINVAL => 6,
-            _ if spec != 0 => 7,
-            _ => 0,
+            () if tid <= 0 => 3,
+            () if esrch != ESRCH => 4,
+            () if pair != EINVAL => 5,
+            () if killable != EINVAL => 6,
+            () if spec != 0 => 7,
+            () => 0,
         }
     });
     t.eq(b"thread flags", i64::from((st >> 8) & 0xff), 0);
@@ -234,12 +201,11 @@ fn flags() {
 /// (EFAULT), knows the actions Linux knows (EOPNOTSUPP else) and takes
 /// no flags; SECCOMP_SET_MODE_STRICT takes no args (Linux do_seccomp)
 fn action_avail() {
-    const GET_ACTION_AVAIL: u32 = 2;
     const EINVAL: i64 = -22;
     const EFAULT: i64 = -14;
     const EOPNOTSUPP: i64 = -95;
     let mut t = crate::harness::T::new(b"SECCOMP_ACTION_AVAIL");
-    let avail = |a: &u32, flags: u32| sys_seccomp(GET_ACTION_AVAIL, flags, a as *const u32 as u64);
+    let avail = |a: &u32, flags: u32| sys_seccomp(SECCOMP_GET_ACTION_AVAIL, flags, a);
     for a in [
         RET_KILL_PROCESS,
         RET_KILL_THREAD,
@@ -257,7 +223,18 @@ fn action_avail() {
     let bad = usize::MAX & !0xfff;
     t.eq(
         b"fault",
-        sys_seccomp(GET_ACTION_AVAIL, 0, bad as u64),
+        // SAFETY: only reads, and the address is the kernel's, so refused
+        unsafe {
+            syscall6(
+                SYS_SECCOMP,
+                SECCOMP_GET_ACTION_AVAIL.nr(),
+                0,
+                bad as u64,
+                0,
+                0,
+                0,
+            )
+        },
         EFAULT,
     );
     let st = child(|| {
@@ -292,10 +269,7 @@ fn kill_process() {
     report(b"SECCOMP_KILL_PROCESS", st & 0x7f == SIGSYS as i32, st);
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 static THREAD_RET: AtomicI64 = AtomicI64::new(0);
 static GO: AtomicU32 = AtomicU32::new(0);
 
@@ -309,12 +283,7 @@ extern "C" fn call_getppid(_: u64) -> ! {
 
 /// Start the getppid thread (it waits for GO)
 fn start_thread() -> bool {
-    unsafe {
-        let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-        let ctid = &raw mut CTID;
-        core::ptr::write_volatile(ctid, 1);
-        spawn_thread(top, call_getppid, 0, ctid) > 0
-    }
+    THREAD.start(call_getppid, 0) > 0
 }
 
 fn kill_thread() {
@@ -333,7 +302,7 @@ fn kill_thread() {
         }
         THREAD_RET.store(12345, Ordering::Release);
         GO.store(1, Ordering::Release);
-        if !join(&raw mut CTID) {
+        if !THREAD.join() {
             return 3;
         }
         // It never returned from getppid
@@ -356,27 +325,9 @@ extern "C" fn on_sigsys(_: i32) {
     TRAPPED.store(1, Ordering::Release);
 }
 
-#[repr(C)]
-struct SigAction {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
-
-fn sigaction(sig: u32, handler: u64) {
-    let a = SigAction {
-        handler,
-        flags: SA_RESTORER,
-        restorer: restorer_addr(),
-        mask: 0,
-    };
-    sys_rt_sigaction(sig, &a as *const SigAction as u64, 0, 8);
-}
-
 fn trap() {
     let handled = child(|| {
-        sigaction(SIGSYS, on_sigsys as *const () as u64);
+        sys_rt_sigaction(SIGSYS, Some(&SigAction::new(on_sigsys, 0)), None);
         if install(RET_TRAP, 0) != 0 {
             return 1;
         }
@@ -388,7 +339,8 @@ fn trap() {
         }
     });
     let ignored = child(|| {
-        sigaction(SIGSYS, SIG_IGN);
+        let ign = SigAction::IGN.with(SA_RESTORER);
+        sys_rt_sigaction(SIGSYS, Some(&ign), None);
         if install(RET_TRAP, 0) != 0 {
             return 1;
         }
@@ -410,17 +362,15 @@ fn trap() {
 /// si_syscall, si_arch, si_call_addr != 0
 static SEEN: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 
-extern "C" fn on_sigsys_info(_: i32, info: *const u8, _: *const u8) {
-    // SAFETY: the kernel passes a 128-byte siginfo_t
-    let b = unsafe { core::slice::from_raw_parts(info, 128) };
-    let u = |at: usize| u32::from_ne_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
-    // si_errno 4, si_code 8, si_call_addr 16, si_syscall 24, si_arch 28
+extern "C" fn on_sigsys_info(_: i32, info: &SigInfo, _: *mut u8) {
+    // si_call_addr is where si_addr is, si_syscall and si_arch follow it
+    let arch = [info._pad[0], info._pad[1], info._pad[2], info._pad[3]];
     let vals = [
-        u(8),
-        u(4),
-        u(24),
-        u(28),
-        u32::from(u(16) != 0 || u(20) != 0),
+        info.si_code.cast_unsigned(),
+        info.si_errno.cast_unsigned(),
+        info.si_status.cast_unsigned(),
+        u32::from_ne_bytes(arch),
+        u32::from(info.si_addr() != 0),
     ];
     for (s, v) in SEEN.iter().zip(vals) {
         s.store(v, Ordering::Release);
@@ -429,13 +379,8 @@ extern "C" fn on_sigsys_info(_: i32, info: *const u8, _: *const u8) {
 
 fn trap_info() {
     let st = child(|| {
-        let a = SigAction {
-            handler: on_sigsys_info as *const () as u64,
-            flags: SA_RESTORER | 4, // SA_SIGINFO
-            restorer: restorer_addr(),
-            mask: 0,
-        };
-        sys_rt_sigaction(SIGSYS, &a as *const SigAction as u64, 0, 8);
+        let a = SigAction::info(on_sigsys_info, 0);
+        sys_rt_sigaction(SIGSYS, Some(&a), None);
         if install(RET_TRAP | 0x42, 0) != 0 {
             return 1;
         }
@@ -495,7 +440,7 @@ fn tsync() {
             return 2;
         }
         GO.store(1, Ordering::Release);
-        if !join(&raw mut CTID) {
+        if !THREAD.join() {
             return 3;
         }
         if THREAD_RET.load(Ordering::Acquire) == -6 {
@@ -538,7 +483,7 @@ extern "C" fn tsync_after_leader(_: u64) -> ! {
         tv_sec: 0,
         tv_nsec: 50_000_000,
     };
-    hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+    hk_syscall::sys_nanosleep(&ts, None);
     let prog = [ins(RET_K, 0, 0, RET_ALLOW)];
     let r = load(&prog, SECCOMP_FILTER_FLAG_TSYNC);
     ZOMBIE_RESULT.store(r, Ordering::Release);
@@ -547,13 +492,8 @@ extern "C" fn tsync_after_leader(_: u64) -> ! {
 
 fn tsync_zombie() {
     let st = child(|| {
-        unsafe {
-            let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-            let ctid = &raw mut CTID;
-            core::ptr::write_volatile(ctid, 1);
-            if spawn_thread(top, tsync_after_leader, 0, ctid) <= 0 {
-                return 1;
-            }
+        if THREAD.start(tsync_after_leader, 0) <= 0 {
+            return 1;
         }
         // The leader's own filter, then it exits alone
         let prog = [ins(RET_K, 0, 0, RET_ALLOW)];

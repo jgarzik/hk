@@ -242,9 +242,8 @@ fn irq_dispatch() {
         }
         32..=1019 => {
             // SPI (Shared Peripheral Interrupt) - dispatch to registered handlers
-            if !crate::irq::handle_irq(intid) {
-                printkln!("Unhandled SPI: {}", intid);
-            }
+            // One nobody claims is counted there (Linux note_interrupt)
+            crate::irq::handle_irq(intid);
         }
         1020..=1023 => {
             // Spurious interrupt - ignore
@@ -252,9 +251,9 @@ fn irq_dispatch() {
         8192.. => {
             // LPI (Locality-specific Peripheral Interrupt) from GICv3 ITS
             if let Some(virq) = super::gic_its::lpi_to_irq(intid) {
-                if !crate::irq::handle_irq(virq) {
-                    printkln!("Unhandled LPI: {} (virq {})", intid, virq);
-                }
+                // It may have been taken before its handler went: the line
+                // is masked, nothing else (Linux handle_fasteoi_irq)
+                crate::irq::handle_irq(virq);
             } else {
                 printkln!("Unknown LPI: {}", intid);
             }

@@ -38,7 +38,7 @@ fn fits<T>(count: usize) -> Result<usize, KernelError> {
 
 /// An allocation is about to be made: ENOMEM if fault injection picked
 /// it (`mm::fault_inject`)
-fn inject() -> Result<(), KernelError> {
+pub(crate) fn inject() -> Result<(), KernelError> {
     if crate::mm::fault_inject::should_failslab() {
         return Err(KernelError::OutOfMemory);
     }
@@ -221,6 +221,11 @@ impl<T> KVec<T> {
     /// Take out element `i`, shifting the rest down (panics past the end)
     pub fn remove(&mut self, i: usize) -> T {
         self.0.remove(i)
+    }
+
+    /// Keep the elements `f` is true for, in their order, in one pass
+    pub fn retain(&mut self, f: impl FnMut(&T) -> bool) {
+        self.0.retain(f);
     }
 
     pub fn iter(&self) -> core::slice::Iter<'_, T> {

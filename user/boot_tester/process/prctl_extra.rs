@@ -11,11 +11,11 @@
 
 use crate::harness::{fail_num, pass, verdict};
 use crate::helpers::{print, print_num, println};
-use crate::mm::fork_mm::{join, spawn_thread};
+use crate::thread::Thread;
 #[cfg(target_arch = "x86_64")]
 use hk_syscall::{
-    ARCH_GET_CPUID, ARCH_SET_CPUID, PR_GET_TSC, PR_SET_TSC, PR_TSC_ENABLE, PR_TSC_SIGSEGV,
-    sys_arch_prctl,
+    ARCH_GET_CPUID, ARCH_SET_CPUID, Int, PR_GET_TSC, PR_SET_TSC, PR_TSC_ENABLE, PR_TSC_SIGSEGV,
+    Prctl, sys_arch_prctl,
 };
 use hk_syscall::{
     PR_GET_CHILD_SUBREAPER, PR_GET_KEEPCAPS, PR_GET_THP_DISABLE, PR_SET_CHILD_SUBREAPER,
@@ -106,13 +106,7 @@ fn test_keepcaps_invalid() {
 fn test_child_subreaper_default() {
     // PR_GET_CHILD_SUBREAPER returns value via pointer
     let mut value: i32 = -1;
-    let ret = sys_prctl(
-        PR_GET_CHILD_SUBREAPER,
-        &mut value as *mut i32 as u64,
-        0,
-        0,
-        0,
-    );
+    let ret = sys_prctl(PR_GET_CHILD_SUBREAPER, &mut value, 0, 0, 0);
     if ret != 0 {
         fail_num(b"PRCTL_SUBREAPER_DEFAULT:FAIL: get returned ", ret);
         return;
@@ -122,7 +116,7 @@ fn test_child_subreaper_default() {
     } else {
         fail_num(
             b"PRCTL_SUBREAPER_DEFAULT:FAIL: expected 0, got ",
-            value as i64,
+            i64::from(value),
         );
     }
 }
@@ -138,19 +132,16 @@ fn test_child_subreaper_set_get() {
 
     // Get - should be 1
     let mut value: i32 = -1;
-    let ret = sys_prctl(
-        PR_GET_CHILD_SUBREAPER,
-        &mut value as *mut i32 as u64,
-        0,
-        0,
-        0,
-    );
+    let ret = sys_prctl(PR_GET_CHILD_SUBREAPER, &mut value, 0, 0, 0);
     if ret != 0 {
         fail_num(b"PRCTL_SUBREAPER_SET:FAIL: get returned ", ret);
         return;
     }
     if value != 1 {
-        fail_num(b"PRCTL_SUBREAPER_SET:FAIL: expected 1, got ", value as i64);
+        fail_num(
+            b"PRCTL_SUBREAPER_SET:FAIL: expected 1, got ",
+            i64::from(value),
+        );
         return;
     }
 
@@ -163,30 +154,24 @@ fn test_child_subreaper_set_get() {
 
     // Get - should be 0
     let mut value: i32 = -1;
-    let ret = sys_prctl(
-        PR_GET_CHILD_SUBREAPER,
-        &mut value as *mut i32 as u64,
-        0,
-        0,
-        0,
-    );
+    let ret = sys_prctl(PR_GET_CHILD_SUBREAPER, &mut value, 0, 0, 0);
     if ret != 0 || value != 0 {
-        fail_num(b"PRCTL_SUBREAPER_SET:FAIL: after clear, got ", value as i64);
+        fail_num(
+            b"PRCTL_SUBREAPER_SET:FAIL: after clear, got ",
+            i64::from(value),
+        );
         return;
     }
 
     pass(b"PRCTL_SUBREAPER_SET");
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 
 /// PR_GET_CHILD_SUBREAPER of the calling thread
 fn subreaper() -> i32 {
     let mut v: i32 = -1;
-    sys_prctl(PR_GET_CHILD_SUBREAPER, &raw mut v as u64, 0, 0, 0);
+    sys_prctl(PR_GET_CHILD_SUBREAPER, &mut v, 0, 0, 0);
     v
 }
 
@@ -205,7 +190,7 @@ fn test_child_subreaper_thread() {
         sys_exit(subreaper_thread() as u64);
     }
     let mut st = 0i32;
-    sys_wait4(h, &mut st, 0, 0);
+    sys_wait4(h, Some(&mut st), 0, None);
     verdict(b"SUBREAPER_THREAD", st == 0, i64::from(st));
 }
 
@@ -213,11 +198,8 @@ fn test_child_subreaper_thread() {
 /// step
 fn subreaper_thread() -> i32 {
     let me = sys_getpid();
-    let top = unsafe { (&raw mut STACK as *mut u8).add(16384) as u64 };
-    let ctid = &raw mut CTID;
     // Nonzero until the thread's exit clears it (no CLONE_CHILD_SETTID)
-    unsafe { core::ptr::write_volatile(ctid, 1) };
-    if unsafe { spawn_thread(top, set_subreaper, 0, ctid) } <= 0 || !join(ctid) {
+    if THREAD.start(set_subreaper, 0) <= 0 || !THREAD.join() {
         return 1;
     }
     // The flag outlives the thread that set it, read from another
@@ -226,32 +208,32 @@ fn subreaper_thread() -> i32 {
     }
     let mut p = [0i32; 2];
     let mut go = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
-    sys_pipe2(go.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
+    sys_pipe2(&mut go, 0);
     let child = sys_fork();
     if child == 0 {
         let gc = sys_fork();
         if gc == 0 {
             // Once the middle process is gone, report the new parent
             let mut c = [0u8; 1];
-            sys_read(go[0] as u64, c.as_mut_ptr(), 1);
+            sys_read(go[0] as u64, &mut c);
             let v = [sys_getppid()];
-            sys_write(p[1] as u64, v.as_ptr() as *const u8, 8);
+            sys_write(p[1] as u64, &v);
             sys_exit(7);
         }
         // Not inherited (Linux copy_signal: is_child_subreaper is not)
         let v = [gc, i64::from(subreaper())];
-        sys_write(p[1] as u64, v.as_ptr() as *const u8, 16);
+        sys_write(p[1] as u64, &v);
         sys_exit(0);
     }
     let mut v = [0i64; 2];
-    sys_read(p[0] as u64, v.as_mut_ptr() as *mut u8, 16);
+    sys_read(p[0] as u64, &mut v);
     let mut st = 0;
-    sys_wait4(child, &mut st, 0, 0);
-    sys_write(go[1] as u64, b"g".as_ptr(), 1);
+    sys_wait4(child, Some(&mut st), 0, None);
+    sys_write(go[1] as u64, b"g");
     let mut ppid = [0i64; 1];
-    let n = sys_read(p[0] as u64, ppid.as_mut_ptr() as *mut u8, 8);
-    let w = sys_wait4(v[0], &mut st, 0, 0);
+    let n = sys_read(p[0] as u64, &mut ppid);
+    let w = sys_wait4(v[0], Some(&mut st), 0, None);
     for fd in [p[0], p[1], go[0], go[1]] {
         sys_close(fd as u64);
     }
@@ -345,7 +327,7 @@ fn test_io_flusher() {
         sys_exit(get() as u64);
     }
     let mut status = 0i32;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
     let code = i64::from((status >> 8) & 0xff);
     verdict(b"PRCTL_IO_FLUSHER_FORK", pid > 0 && code == 1, code);
     sys_prctl(PR_SET_IO_FLUSHER, 0, 0, 0, 0);
@@ -358,12 +340,12 @@ fn test_tsc_mode() {
     // Get default (should be PR_TSC_ENABLE = 1)
     // PR_GET_TSC returns the value via a pointer in arg2
     let mut tsc_mode: i32 = -1;
-    let ret = sys_prctl(PR_GET_TSC, &mut tsc_mode as *mut i32 as u64, 0, 0, 0);
+    let ret = sys_prctl(PR_GET_TSC, &mut tsc_mode, 0, 0, 0);
     if ret != 0 || tsc_mode != PR_TSC_ENABLE {
         print(b"PRCTL_TSC:FAIL: default not PR_TSC_ENABLE, ret=");
         print_num(ret);
         print(b", tsc_mode=");
-        print_num(tsc_mode as i64);
+        print_num(i64::from(tsc_mode));
         println(b"");
         return;
     }
@@ -377,12 +359,12 @@ fn test_tsc_mode() {
 
     // Get - should be PR_TSC_SIGSEGV = 2
     let mut tsc_mode: i32 = -1;
-    let ret = sys_prctl(PR_GET_TSC, &mut tsc_mode as *mut i32 as u64, 0, 0, 0);
+    let ret = sys_prctl(PR_GET_TSC, &mut tsc_mode, 0, 0, 0);
     if ret != 0 || tsc_mode != PR_TSC_SIGSEGV {
         print(b"PRCTL_TSC:FAIL: get returned ret=");
         print_num(ret);
         print(b", tsc_mode=");
-        print_num(tsc_mode as i64);
+        print_num(i64::from(tsc_mode));
         println(b" expected 2");
         return;
     }
@@ -410,7 +392,9 @@ fn test_cpuid_fault() {
 
     // prctl(48/49) are not CPUID controls on Linux
     for opt in [48, 49] {
-        let ret = sys_prctl(opt, 0, 0, 0, 0);
+        // SAFETY: Linux has no such options
+        let unknown: Prctl<Int> = unsafe { Prctl::new(opt) };
+        let ret = sys_prctl(unknown, 0, 0, 0, 0);
         if ret != EINVAL {
             print(b"PRCTL_CPUID:FAIL: prctl(");
             print_num(opt as i64);

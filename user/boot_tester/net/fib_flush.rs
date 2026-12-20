@@ -7,6 +7,7 @@
 //! Runs after the netlink tests, with the Ethernet link down and
 //! without addresses, and leaves it so.
 
+use hk_syscall::NETLINK_ADD_MEMBERSHIP;
 use hk_syscall::sys_setsockopt;
 
 use crate::harness::{fail_why, pass};
@@ -49,7 +50,7 @@ fn route32(nl: &mut Nl, dst: [u8; 4], gw: [u8; 4], oif: u32, src: [u8; 4]) -> i3
 }
 
 /// Routes in `table` that `f` picks (by message), or a negative errno
-fn count(nl: &mut Nl, table: u8, f: &mut dyn FnMut(&Msg) -> bool) -> i32 {
+fn count(nl: &mut Nl, table: u8, f: &mut dyn FnMut(&Msg<'_>) -> bool) -> i32 {
     let mut n = 0;
     let mut r = Req::new(RTM_GETROUTE, 0, &rtmsg(0, 0, 0, 0, 0));
     let e = nl.dump(&mut r, &mut |m| {
@@ -75,35 +76,35 @@ fn test_linkdown() {
     let result = (|| -> Result<(), (&'static [u8], i64)> {
         let e = addr(&mut nl, true, i, TEST_IP, 24, NLM_F_CREATE | NLM_F_EXCL);
         if e != 0 {
-            return Err((b"newaddr", e as i64));
+            return Err((b"newaddr", i64::from(e)));
         }
         for k in 0..ROUTES {
             let e = route32(&mut nl, [198, 51, 100, k], [0; 4], i, [0; 4]);
             if e != 0 {
-                return Err((b"on-link route", e as i64));
+                return Err((b"on-link route", i64::from(e)));
             }
             let e = route32(&mut nl, [203, 0, 113, k], TEST_GW, i, [0; 4]);
             if e != 0 {
-                return Err((b"gateway route", e as i64));
+                return Err((b"gateway route", i64::from(e)));
             }
         }
-        let on = |m: &Msg| m.attr_u32(12, RTA_OIF) == Some(i);
+        let on = |m: &Msg<'_>| m.attr_u32(12, RTA_OIF) == Some(i);
         // The prefix route and ours
         let want = 1 + 2 * i32::from(ROUTES);
         let n = count(&mut nl, RT_TABLE_MAIN, &mut |m| on(m));
         if n != want {
-            return Err((b"routes before down", n as i64));
+            return Err((b"routes before down", i64::from(n)));
         }
         set_link_up(&mut nl, i, false);
         let n = count(&mut nl, RT_TABLE_MAIN, &mut |m| on(m));
         if n != 0 {
-            return Err((b"main routes left after down", n as i64));
+            return Err((b"main routes left after down", i64::from(n)));
         }
         let n = count(&mut nl, RT_TABLE_LOCAL, &mut |m| {
             on(m) && m.body[7] == RTN_LOCAL && m.attr_ip(12, RTA_DST) == Some(TEST_IP)
         });
         if n != 1 {
-            return Err((b"local route after down", n as i64));
+            return Err((b"local route after down", i64::from(n)));
         }
         Ok(())
     })();
@@ -120,7 +121,7 @@ fn test_linkdown() {
 fn delroutes(mon: &Nl) -> i32 {
     let mut n = 0;
     while wait_readable(mon.fd, 500) {
-        let buf = rxbuf();
+        let buf = &mut *rxbuf();
         let len = mon.recv(buf, 0);
         if len <= 0 {
             break;
@@ -154,43 +155,37 @@ fn test_prefsrc() {
     let result = (|| -> Result<(), (&'static [u8], i64)> {
         let e = addr(&mut nl, true, i, TEST_IP, 24, NLM_F_CREATE | NLM_F_EXCL);
         if e != 0 {
-            return Err((b"newaddr", e as i64));
+            return Err((b"newaddr", i64::from(e)));
         }
         for k in 0..ROUTES {
             let e = route32(&mut nl, [198, 51, 100, k], [0; 4], 1, TEST_IP);
             if e != 0 {
-                return Err((b"route via lo", e as i64));
+                return Err((b"route via lo", i64::from(e)));
             }
         }
-        let ours = |m: &Msg| {
+        let ours = |m: &Msg<'_>| {
             m.attr_u32(12, RTA_OIF) == Some(1) && m.attr_ip(12, RTA_PREFSRC) == Some(TEST_IP)
         };
         let n = count(&mut nl, RT_TABLE_MAIN, &mut |m| ours(m));
         if n != i32::from(ROUTES) {
-            return Err((b"routes before deladdr", n as i64));
+            return Err((b"routes before deladdr", i64::from(n)));
         }
         let g = RTNLGRP_IPV4_ROUTE;
-        let r = sys_setsockopt(
-            mon.fd,
-            SOL_NETLINK,
-            NETLINK_ADD_MEMBERSHIP,
-            &g as *const i32 as *const u8,
-            4,
-        );
+        let r = sys_setsockopt(mon.fd, NETLINK_ADD_MEMBERSHIP, &g);
         if r != 0 {
             return Err((b"subscribe", r));
         }
         let e = addr(&mut nl, false, i, TEST_IP, 24, 0);
         if e != 0 {
-            return Err((b"deladdr", e as i64));
+            return Err((b"deladdr", i64::from(e)));
         }
         let n = count(&mut nl, RT_TABLE_MAIN, &mut |m| ours(m));
         if n != 0 {
-            return Err((b"routes left after deladdr", n as i64));
+            return Err((b"routes left after deladdr", i64::from(n)));
         }
         let n = delroutes(&mon);
         if n != i32::from(ROUTES) {
-            return Err((b"RTM_DELROUTE announced", n as i64));
+            return Err((b"RTM_DELROUTE announced", i64::from(n)));
         }
         Ok(())
     })();
@@ -224,24 +219,24 @@ fn test_shared_addr() {
     let result = (|| -> Result<(), (&'static [u8], i64)> {
         let e = addr(&mut nl, true, i, TEST_IP, 24, NLM_F_CREATE | NLM_F_EXCL);
         if e != 0 {
-            return Err((b"newaddr eth", e as i64));
+            return Err((b"newaddr eth", i64::from(e)));
         }
         let e = addr(&mut nl, true, 1, TEST_IP, 32, NLM_F_CREATE | NLM_F_EXCL);
         if e != 0 {
-            return Err((b"newaddr lo", e as i64));
+            return Err((b"newaddr lo", i64::from(e)));
         }
         let e = route32(&mut nl, dst, [0; 4], 1, TEST_IP);
         if e != 0 {
-            return Err((b"route via lo", e as i64));
+            return Err((b"route via lo", i64::from(e)));
         }
         let e = addr(&mut nl, false, 1, TEST_IP, 32, 0);
         if e != 0 {
-            return Err((b"deladdr lo", e as i64));
+            return Err((b"deladdr lo", i64::from(e)));
         }
-        let ours = |m: &Msg| m.attr_ip(12, RTA_DST) == Some(dst);
+        let ours = |m: &Msg<'_>| m.attr_ip(12, RTA_DST) == Some(dst);
         let n = count(&mut nl, RT_TABLE_MAIN, &mut |m| ours(m));
         if n != 1 {
-            return Err((b"route left", n as i64));
+            return Err((b"route left", i64::from(n)));
         }
         Ok(())
     })();

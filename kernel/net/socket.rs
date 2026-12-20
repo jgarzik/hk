@@ -22,11 +22,14 @@ use core::any::Any;
 use core::sync::atomic::Ordering;
 
 use crate::fs::file::{File, FileOps, RwFlags, flags as fflags, nowait_rw};
-use crate::fs::inode::{AsAny, Inode, InodeData, InodeMode, NULL_INODE_OPS};
+use crate::fs::inode::{
+    AsAny, Inode, InodeData, InodeMode, InodeOps, InodeRef, setattr_copy_times,
+};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::PollTable;
 use crate::net::msg::{Dst, MSG_DONTWAIT, MSG_NOSIGNAL, RecvMsg, SendMsg, Src};
 use crate::net::sock::{Sock, TIMEO_FOREVER, sf};
+use crate::time::Timespec;
 use crate::uaccess::{UserPtr, copy_from_user, copy_to_user, get_user};
 use crate::util::error::KernelError;
 
@@ -206,6 +209,10 @@ pub trait ProtoOps: Send + Sync {
     fn set_peek_off(&self, _val: i32) -> Option<Result<(), KernelError>> {
         None
     }
+    /// SO_INCOMING_CPU write (Linux reuseport_update_incoming_cpu)
+    fn set_incoming_cpu(&self, val: i32) {
+        self.sk().set_incoming_cpu(val);
+    }
     /// The protocol has a `set_peek_off` (Linux: proto_ops.set_peek_off
     /// is not NULL), so getsockopt(SO_PEEK_OFF) reads `Sock.peek_off`
     fn has_set_peek_off(&self) -> bool {
@@ -213,8 +220,9 @@ pub trait ProtoOps: Send + Sync {
     }
 }
 
-/// Inode private data: the protocol socket (Linux SOCKET_I)
-struct SockInode(Arc<dyn ProtoOps>);
+/// Inode private data: the protocol socket (Linux SOCKET_I), once it
+/// has one (Linux sock->sk is NULL until sock_graft)
+struct SockInode(spin::Once<Arc<dyn ProtoOps>>);
 
 impl AsAny for SockInode {
     fn as_any(&self) -> &dyn Any {
@@ -223,56 +231,110 @@ impl AsAny for SockInode {
 }
 impl InodeData for SockInode {}
 
+/// A new socket inode's permissions (Linux sock_alloc: S_IRWXUGO)
+pub const SOCK_MODE: u16 = 0o777;
+
+/// Linux sockfs_inode_ops
+struct SockInodeOps;
+
+impl InodeOps for SockInodeOps {
+    fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+        Err(KernelError::OperationNotSupported)
+    }
+
+    /// Linux sockfs_setattr; the socket learns the mode, as it has no
+    /// way back to its inode
+    fn setattr(
+        &self,
+        inode: &Inode,
+        atime: Option<Timespec>,
+        mtime: Option<Timespec>,
+        ctime: Option<Timespec>,
+    ) {
+        setattr_copy_times(inode, atime, mtime, ctime);
+        if let Some(s) = inode_sock(inode) {
+            let perm = inode.mode().perm();
+            s.sk().mode.store(perm, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The protocol socket behind a file, if it is a socket
 pub fn sock_of(file: &File) -> Option<Arc<dyn ProtoOps>> {
     let inode = file.get_inode()?;
     if !inode.mode().is_socket() {
         return None;
     }
+    inode_sock(&inode)
+}
+
+fn inode_sock(inode: &Inode) -> Option<Arc<dyn ProtoOps>> {
     let p = inode.get_private()?;
-    Some(p.as_any().downcast_ref::<SockInode>()?.0.clone())
+    p.as_any().downcast_ref::<SockInode>()?.0.get().cloned()
+}
+
+/// A new sockfs file without a protocol socket yet (Linux sock_alloc,
+/// sock_alloc_file); dropped so, it releases nothing
+pub struct NewSock {
+    file: FileRef,
+    inode: InodeRef,
+    /// The file's owner, shared with the socket for SIGURG (Linux
+    /// sk_send_sigurg reaches it through sk->sk_socket->file)
+    fown: Arc<crate::io::fasync::FOwner>,
+}
+
+impl NewSock {
+    pub fn alloc(nonblock: bool) -> Result<Self, KernelError> {
+        let cred = crate::task::current_cred();
+        let inode = Inode::alloc(Inode::new(
+            crate::fs::anon_inodes::get_next_ino(),
+            InodeMode::socket(SOCK_MODE),
+            cred.fsuid,
+            cred.fsgid,
+            0,
+            crate::time::TIMEKEEPER.current_time(),
+            Some(&crate::fs::pseudo::SOCKFS.sb()?),
+            &SockInodeOps,
+        ))?;
+        let fown = try_arc(crate::io::fasync::FOwner::default())?;
+        inode.set_private(try_arc(SockInode(spin::Once::new()))?);
+        // On sockfs (Linux sock_alloc_file: alloc_file_pseudo, dname
+        // "socket:[ino]")
+        let path = crate::fs::pseudo::SOCKFS.path("", inode.clone())?;
+        let (mnt, dentry) = path.into_parts();
+        let mut flags = fflags::O_RDWR;
+        if nonblock {
+            flags |= fflags::O_NONBLOCK;
+        }
+        let file = File::try_alloc(dentry, Some(mnt), flags, &SOCK_FOPS)?;
+        file.f_owner.call_once(|| fown.clone());
+        Ok(Self { file, inode, fown })
+    }
+
+    /// Tie `sock` to the file, whose last close releases it (Linux
+    /// sock_graft)
+    pub fn graft(self, sock: Arc<dyn ProtoOps>) -> FileRef {
+        sock.sk().ino.store(self.inode.ino, Ordering::Release);
+        sock.sk().fown.call_once(|| self.fown);
+        if let Some(p) = self.inode.get_private()
+            && let Some(i) = p.as_any().downcast_ref::<SockInode>()
+        {
+            i.0.call_once(|| sock);
+        }
+        self.file
+    }
 }
 
 /// Wrap a protocol socket in a new sockfs file (Linux sock_alloc_file:
 /// on failure the socket is released)
 pub fn sock_alloc_file(sock: Arc<dyn ProtoOps>, nonblock: bool) -> Result<FileRef, KernelError> {
-    let r = sock_file(sock.clone(), nonblock);
-    if r.is_err() {
-        sock.release();
+    match NewSock::alloc(nonblock) {
+        Ok(n) => Ok(n.graft(sock)),
+        Err(e) => {
+            sock.release();
+            Err(e)
+        }
     }
-    r
-}
-
-fn sock_file(sock: Arc<dyn ProtoOps>, nonblock: bool) -> Result<FileRef, KernelError> {
-    let ino = crate::fs::anon_inodes::get_next_ino();
-    sock.sk().ino.store(ino, Ordering::Release);
-    let cred = &sock.sk().cred;
-    let now = crate::time::TIMEKEEPER.current_time();
-    let inode = Inode::alloc(Inode::new(
-        ino,
-        InodeMode::socket(0o777),
-        cred.fsuid,
-        cred.fsgid,
-        0,
-        now,
-        Some(&crate::fs::pseudo::SOCKFS.sb()?),
-        &NULL_INODE_OPS,
-    ))?;
-    // The file's owner, shared with the socket for SIGURG (Linux
-    // sk_send_sigurg reaches it through sk->sk_socket->file)
-    let fown = try_arc(crate::io::fasync::FOwner::default())?;
-    sock.sk().fown.call_once(|| fown.clone());
-    inode.set_private(try_arc(SockInode(sock))?);
-    // On sockfs (Linux sock_alloc_file: alloc_file_pseudo, dname
-    // "socket:[ino]")
-    let (mnt, dentry) = crate::fs::pseudo::SOCKFS.path("", inode)?.into_parts();
-    let mut flags = fflags::O_RDWR;
-    if nonblock {
-        flags |= fflags::O_NONBLOCK;
-    }
-    let f = File::try_alloc(dentry, Some(mnt), flags, &SOCK_FOPS)?;
-    f.f_owner.call_once(|| fown);
-    Ok(f)
 }
 
 /// Create a protocol socket (Linux __sock_create)
@@ -519,6 +581,7 @@ pub const SO_ATTACH_FILTER: i32 = 26;
 pub const SO_GET_FILTER: i32 = SO_ATTACH_FILTER;
 pub const SO_DETACH_FILTER: i32 = 27;
 pub const SO_DETACH_BPF: i32 = SO_DETACH_FILTER;
+pub const SO_INCOMING_CPU: i32 = 49;
 pub const SO_ATTACH_BPF: i32 = 50;
 pub const SO_TIMESTAMP_OLD: i32 = 29;
 pub const SO_ACCEPTCONN: i32 = 30;
@@ -535,6 +598,9 @@ pub const SO_LOCK_FILTER: i32 = 44;
 pub const SO_COOKIE: i32 = 57;
 pub const SO_PEERGROUPS: i32 = 59;
 pub const SO_PASSPIDFD: i32 = 76;
+const SO_PASSRIGHTS: i32 = 83;
+pub const SO_INQ: i32 = 84;
+pub const SO_RIGHTS_NOTRUNC: i32 = 85;
 pub const SO_PEERPIDFD: i32 = 77;
 pub const SO_BINDTOIFINDEX: i32 = 62;
 pub const SO_RCVTIMEO_NEW: i32 = 66;
@@ -572,11 +638,23 @@ fn cap(c: u32) -> bool {
     crate::task::capable(c)
 }
 
+/// Linux sk_is_tcp
+fn sk_is_tcp(sk: &Sock) -> bool {
+    matches!(sk.family, AF_INET | AF_INET6)
+        && sk.stype == SOCK_STREAM
+        && sk.protocol == crate::net::af_inet::IPPROTO_TCP
+}
+
 /// SO_PRIORITY `val`: TC_PRIO_BESTEFFORT..=TC_PRIO_INTERACTIVE for
 /// anyone, others with CAP_NET_RAW or CAP_NET_ADMIN (Linux
 /// sk_set_prio_allowed)
-fn prio_allowed(val: i32) -> bool {
-    (0..=6).contains(&val) || cap(crate::task::CAP_NET_RAW) || cap(crate::task::CAP_NET_ADMIN)
+pub fn prio_allowed(val: i32) -> bool {
+    (0..=6).contains(&val) || mark_allowed()
+}
+
+/// SO_MARK needs CAP_NET_RAW or CAP_NET_ADMIN
+pub fn mark_allowed() -> bool {
+    cap(crate::task::CAP_NET_RAW) || cap(crate::task::CAP_NET_ADMIN)
 }
 
 /// setsockopt(SOL_SOCKET)
@@ -586,6 +664,10 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
         return bindtodevice(sk, v);
     }
     if opt == SO_ATTACH_FILTER {
+        // A filter would tell a TCP socket's owner the sequence numbers
+        if sk_is_tcp(sk) && !cap(crate::task::CAP_NET_ADMIN) {
+            return Err(KernelError::NotPermitted);
+        }
         let locked = sk.flag(sf::FILTER_LOCKED);
         let f = try_arc(crate::net::filter::read_fprog(v, locked)?)?;
         let old = {
@@ -680,7 +762,7 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
                 return Err(KernelError::InvalidArgument);
             }
             let secs = get_user::<i32>(v.ptr + 4).map_err(|_| KernelError::BadAddress)?;
-            sk.set_linger(val != 0, secs.max(0) as u32);
+            sk.set_linger(val != 0, secs);
         }
         SO_RCVLOWAT => sk.set_rcvlowat(val),
         SO_RCVTIMEO_OLD | SO_RCVTIMEO_NEW | SO_SNDTIMEO_OLD | SO_SNDTIMEO_NEW => {
@@ -688,21 +770,33 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
             sk.set_timeo(rcv, read_timeval(v)?);
         }
         SO_MARK => {
-            if !cap(crate::task::CAP_NET_RAW) && !cap(crate::task::CAP_NET_ADMIN) {
+            if !mark_allowed() {
                 return Err(KernelError::NotPermitted);
             }
             sk.mark.store(val as u32, Ordering::Release);
         }
+        SO_INCOMING_CPU => s.set_incoming_cpu(val),
         SO_BINDTOIFINDEX => bind_ifindex(sk, val)?,
         SO_PASSPIDFD => {
             unix_only(sk.family)?;
             sk.set_flag(sf::PASSPIDFD, val != 0);
+        }
+        SO_PASSRIGHTS => {
+            unix_only(sk.family)?;
+            sk.set_flag(sf::NO_RIGHTS, val == 0);
         }
         // Linux sock_setsockopt: the protocol's set_peek_off
         SO_PEEK_OFF => {
             return s
                 .set_peek_off(val)
                 .unwrap_or(Err(KernelError::OperationNotSupported));
+        }
+        // One state in two units (Linux sock_set_timestamp); switching
+        // either off ends both
+        SO_TIMESTAMP_OLD | SO_TIMESTAMPNS_OLD => {
+            let ns = opt == SO_TIMESTAMPNS_OLD;
+            sk.set_flag(sf::TIMESTAMPNS, val != 0 && ns);
+            sk.set_flag(sf::TIMESTAMP, val != 0 && !ns);
         }
         o => {
             let f = bool_opt(o).ok_or(KernelError::NoProtocolOption)?;
@@ -811,10 +905,7 @@ pub fn sock_get_filter(
     raw.try_reserve_exact(byte_len)
         .map_err(|_| KernelError::OutOfMemory)?;
     for insn in orig {
-        raw.extend_from_slice(&insn.code.to_ne_bytes());
-        raw.push(insn.jt);
-        raw.push(insn.jf);
-        raw.extend_from_slice(&insn.k.to_ne_bytes());
+        raw.extend_from_slice(&insn.to_bytes());
     }
     crate::uaccess::copy_to_user(val.addr(), &raw).map_err(|_| KernelError::BadAddress)?;
     Ok(n)
@@ -836,12 +927,17 @@ pub fn sock_getsockopt(s: &dyn ProtoOps, opt: i32) -> Result<OptOut, KernelError
         SO_RCVBUF => int(sk.rcvbuf() as i32),
         SO_PRIORITY => int(sk.priority.load(Ordering::Acquire) as i32),
         SO_MARK => int(sk.mark.load(Ordering::Acquire) as i32),
+        SO_INCOMING_CPU => int(sk.incoming_cpu()),
         SO_RCVLOWAT => int(sk.rcvlowat()),
         SO_SNDLOWAT => int(1),
         SO_BINDTOIFINDEX => int(sk.bound_dev_if() as i32),
         SO_PASSPIDFD => {
             unix_only(sk.family)?;
             int(i32::from(sk.flag(sf::PASSPIDFD)))
+        }
+        SO_PASSRIGHTS => {
+            unix_only(sk.family)?;
+            int(i32::from(!sk.flag(sf::NO_RIGHTS)))
         }
         // Linux sock_getsockopt: only with a set_peek_off
         SO_PEEK_OFF if s.has_set_peek_off() => int(sk.peek_off.load(Ordering::Relaxed)),
@@ -854,7 +950,7 @@ pub fn sock_getsockopt(s: &dyn ProtoOps, opt: i32) -> Result<OptOut, KernelError
             let mut b = Vec::with_capacity(8);
             let (on, secs) = sk.linger_opt();
             b.extend_from_slice(&i32::from(on).to_ne_bytes());
-            b.extend_from_slice(&(secs as i32).to_ne_bytes());
+            b.extend_from_slice(&secs.to_ne_bytes());
             Ok(OptOut::Bytes(b))
         }
         SO_RCVTIMEO_OLD | SO_RCVTIMEO_NEW => Ok(OptOut::Bytes(timeval_bytes(sk.rcvtimeo()))),

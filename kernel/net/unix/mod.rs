@@ -68,6 +68,7 @@
 //!   messages and their files are always dropped with no lock held.
 
 pub mod dgram;
+mod diag;
 pub mod gc;
 pub mod scm;
 pub mod stream;
@@ -90,8 +91,9 @@ use crate::net::msg::{RecvMsg, SendMsg};
 use crate::net::skb::{SkBuff, SkbCb, SkbOwned, SkbOwnedQueue};
 use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock, WakeHow, sf};
 use crate::net::socket::{
-    AF_UNIX, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SO_PEERCRED, SO_PEERGROUPS,
-    SO_PEERPIDFD, SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET,
+    AF_UNIX, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SO_INQ, SO_PEERCRED,
+    SO_PEERGROUPS, SO_PEERPIDFD, SO_RIGHTS_NOTRUNC, SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET,
+    SOCK_STREAM, SOL_SOCKET,
 };
 use crate::net::{NetNamespace, NetRef};
 use crate::sync::Mutex as SMutex;
@@ -319,6 +321,8 @@ pub struct UnixSock {
     dead: AtomicBool,
     /// Queue length limit (Linux sk_max_ack_backlog)
     backlog: AtomicU32,
+    /// SO_INQ (Linux recvmsg_inq; READ_ONCE/WRITE_ONCE, no lock)
+    inq_cmsg: AtomicBool,
     peercred: Mutex<Option<PeerCred>>,
     /// Our in-flight vertex (Linux u->vertex), the listener of an
     /// embryo not yet accepted (u->listener), files of unix sockets
@@ -520,54 +524,6 @@ impl UnixTable {
             }
         }
     }
-
-    /// Walk all live AF_UNIX sockets bucket by bucket for `NETLINK_SOCK_DIAG`
-    /// (zero allocations under bucket spinlock; never takes `UnixSock.st`).
-    pub(crate) fn walk_diag(
-        &self,
-        mut f: impl FnMut(crate::net::netlink::sock_diag::UnixDiagEntry<'_>) -> bool,
-    ) {
-        use crate::net::netlink::sock_diag::UnixDiagEntry;
-        for b in self.buckets.iter() {
-            let b = b.lock();
-            for e in b.iter().filter(|e| e.is_live()) {
-                let s = e.get();
-                let ino = s.sk.ino.load(Ordering::Acquire) as u32;
-                if ino == 0 {
-                    continue;
-                }
-                let state = s.state();
-                let addr_guard = s.addr.read();
-                let name = addr_guard.as_ref().map(|a| &a.name[SUN_PATH..]);
-                let entry = UnixDiagEntry {
-                    stype: s.sk.stype as u8,
-                    state,
-                    ino,
-                    name,
-                    rqueue: if state == LISTEN {
-                        s.rq.len() as u32
-                    } else {
-                        s.inq_len.load(Ordering::Relaxed) as u32
-                    },
-                    wqueue: if state == LISTEN {
-                        s.backlog.load(Ordering::Relaxed)
-                    } else {
-                        s.wmem.load(Ordering::Relaxed) as u32
-                    },
-                    shutdown: s.sk.shutdown(),
-                    uid: s.sk.cred.euid,
-                    rmem: s.inq_len.load(Ordering::Relaxed) as u32,
-                    rcvbuf: s.sk.rcvbuf(),
-                    wmem: s.wmem.load(Ordering::Relaxed) as u32,
-                    sndbuf: s.sk.sndbuf(),
-                    drops: s.sk.drops.load(Ordering::Relaxed),
-                };
-                if !f(entry) {
-                    return;
-                }
-            }
-        }
-    }
 }
 
 /// Linux unix_insert_bsd_socket
@@ -618,6 +574,7 @@ impl UnixSock {
             wmem: AtomicUsize::new(0),
             dead: AtomicBool::new(false),
             backlog: AtomicU32::new(qlen),
+            inq_cmsg: AtomicBool::new(false),
             peercred: Mutex::new(None),
             vertex: gc::GcCell::new(None),
             listener: gc::GcCell::new(None),
@@ -671,6 +628,35 @@ impl UnixSock {
         self.sk.flag(sf::PASSCRED) || self.sk.flag(sf::PASSPIDFD)
     }
 
+    /// SO_INQ, SO_RIGHTS_NOTRUNC (Linux unix_custom_sockopt): an int, 0
+    /// or 1. The second changes what a file refused by an LSM leaves in
+    /// SCM_RIGHTS; there is no LSM, so nothing is kept.
+    fn set_custom(&self, opt: i32, v: OptIn) -> Result<(), KernelError> {
+        if v.len != 4 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let val = v.int()?;
+        if opt == SO_INQ && self.sk.stype != SOCK_STREAM {
+            return Err(KernelError::NoProtocolOption);
+        }
+        if !(0..=1).contains(&val) {
+            return Err(KernelError::InvalidArgument);
+        }
+        if opt == SO_INQ {
+            self.inq_cmsg.store(val != 0, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// A message with files may be queued here (Linux sk_scm_rights:
+    /// EPERM without); caller holds `st`
+    fn takes(&self, skb: &SkBuff) -> Result<(), KernelError> {
+        if self.sk.flag(sf::NO_RIGHTS) && ucb(skb).fp.lock().is_some() {
+            return Err(KernelError::NotPermitted);
+        }
+        Ok(())
+    }
+
     /// Has a socket file (an embryo gets one when accepted)
     fn has_file(&self) -> bool {
         self.sk.ino.load(Ordering::Acquire) != 0
@@ -700,8 +686,10 @@ impl UnixSock {
 
     /// Wait until a message may be charged (Linux sock_alloc_send_pskb):
     /// a pending error first, EPIPE after SHUT_WR, then room below
-    /// sndbuf (one message may overshoot it)
-    fn wmem_wait(&self, timeo: &mut u64) -> Result<(), KernelError> {
+    /// sndbuf (one message may overshoot it); SO_SNDTIMEO starts anew
+    /// with each call
+    fn wmem_wait(&self, nonblock: bool) -> Result<(), KernelError> {
+        let mut timeo = self.sk.snd_timeo(nonblock);
         loop {
             if let Some(e) = self.sk.take_err() {
                 return Err(e);
@@ -712,8 +700,8 @@ impl UnixSock {
             if self.wmem.load(Ordering::Acquire) < self.sk.sndbuf() as usize {
                 return Ok(());
             }
-            self.sk.send_nospace(*timeo);
-            *timeo = self.sk.wait(*timeo, || {
+            self.sk.send_nospace(timeo);
+            timeo = self.sk.wait(timeo, || {
                 self.wmem.load(Ordering::Acquire) < self.sk.sndbuf() as usize
                     || self.sk.has_err()
                     || self.sk.shutdown() & SEND_SHUTDOWN != 0
@@ -753,12 +741,14 @@ impl UnixSock {
         }
     }
 
-    /// Linux unix_bind_bsd: create the inode first (EEXIST is
+    /// Linux unix_bind_bsd: create the inode, with the socket inode's
+    /// mode less the umask, first (EEXIST is
     /// EADDRINUSE), then fail with EINVAL, removing it, if this socket
     /// got bound meanwhile
     fn bind_bsd(&self, a: &[u8]) -> Result<(), KernelError> {
         let (path, name) = bsd_name(a)?;
-        let p = crate::fs::dir::mknod_sock(&path, 0o777).map_err(|e| match e {
+        let mode = self.sk.mode.load(Ordering::Relaxed);
+        let p = crate::fs::dir::mknod_sock(&path, mode).map_err(|e| match e {
             KernelError::AlreadyExists => KernelError::AddressInUse,
             e => e,
         })?;
@@ -1217,8 +1207,14 @@ impl ProtoOps for UnixSock {
     }
 
     /// Linux unix_setsockopt: only SOL_SOCKET (EOPNOTSUPP otherwise)
-    fn setsockopt(&self, level: i32, _opt: i32, _v: OptIn) -> Option<Result<(), KernelError>> {
-        (level != SOL_SOCKET).then_some(Err(KernelError::OperationNotSupported))
+    fn setsockopt(&self, level: i32, opt: i32, v: OptIn) -> Option<Result<(), KernelError>> {
+        if level != SOL_SOCKET {
+            return Some(Err(KernelError::OperationNotSupported));
+        }
+        match opt {
+            SO_INQ | SO_RIGHTS_NOTRUNC => Some(self.set_custom(opt, v)),
+            _ => None,
+        }
     }
 
     /// Linux: no proto getsockopt (EOPNOTSUPP), SO_PEERCRED and

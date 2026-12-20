@@ -5,6 +5,7 @@
 //! All syscalls that access user memory use the uaccess primitives from
 //! crate::uaccess to ensure proper validation and SMAP protection.
 
+use crate::signal::restart::{RestartBlock, set_restart};
 use crate::time::hrtimer::HrClock;
 use crate::time::{ClockId, STA_NANO, STA_UNSYNC, TIMEKEEPER};
 use crate::uaccess::{UserPtr, access_ok};
@@ -320,7 +321,7 @@ pub fn sys_gettimeofday(tv: UserPtr<Timeval>, tz: UserPtr<Timezone>) -> KernelRe
     Ok(())
 }
 
-/// nanosleep(req, rem): -ERESTARTNOHAND on a signal, with the time left
+/// nanosleep(req, rem): -ERESTART_RESTARTBLOCK on a signal, the time left
 /// in `rem` (if non-NULL)
 pub fn sys_nanosleep(req: UserPtr<LinuxTimespec>, rem: UserPtr<LinuxTimespec>) -> KernelResult<()> {
     let total_ns = req.read()?.to_ns()?;
@@ -383,17 +384,19 @@ pub fn sys_clock_getres(clockid: i32, res: UserPtr<LinuxTimespec>) -> KernelResu
 /// Sleep until the CLOCK_MONOTONIC `deadline`, interruptibly
 ///
 /// On a signal, stores the remaining time in `rem` (if non-NULL) and returns
-/// -ERESTARTNOHAND: -EINTR once a handler runs (Linux returns
-/// -ERESTART_RESTARTBLOCK and restarts with the remaining time when no
-/// handler runs; hk restarts with the original request).
-fn do_nanosleep(deadline: u64, rem: UserPtr<LinuxTimespec>) -> KernelResult<()> {
+/// -ERESTART_RESTARTBLOCK: -EINTR once a handler runs, else the sleep
+/// goes on to the same deadline (Linux hrtimer_nanosleep).
+pub fn do_nanosleep(deadline: u64, rem: UserPtr<LinuxTimespec>) -> KernelResult<()> {
     let Err(left) = crate::task::percpu::sleep_until_ns(deadline, true) else {
         return Ok(());
     };
     if !rem.is_null() {
         rem.write(&LinuxTimespec::from_ns(left))?;
     }
-    Err(KernelError::RestartNoHand)
+    Err(set_restart(RestartBlock::Nanosleep {
+        deadline,
+        rem: rem.addr(),
+    }))
 }
 
 /// clock_settime(clockid, tp): only CLOCK_REALTIME can be set

@@ -67,14 +67,16 @@
 //! Runs after cgroup.rs, which mounts cgroup2 at /sys/fs/cgroup and
 //! enables +pids at the root.
 
-use core::sync::atomic::{AtomicI32, Ordering};
+use crate::path::Path;
+use crate::thread::Thread;
+use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use crate::harness::report_step;
+use hk_syscall::Map;
 use hk_syscall::{
     CLONE_NEWPID, CloneArgs, MAP_ANONYMOUS, MAP_SHARED, O_DIRECTORY, O_RDONLY, O_WRONLY, PROT_READ,
     PROT_WRITE, sys_clone3, sys_close, sys_exit, sys_fork, sys_getpid, sys_kill, sys_mkdir,
-    sys_mmap, sys_munmap, sys_open, sys_pause, sys_read, sys_rmdir, sys_sched_yield, sys_unshare,
-    sys_wait4, sys_write,
+    sys_open, sys_pause, sys_read, sys_rmdir, sys_sched_yield, sys_unshare, sys_wait4, sys_write,
 };
 
 const EAGAIN: i64 = -11;
@@ -108,9 +110,8 @@ const CLONE_NEWCGROUP: u64 = 0x0200_0000;
 
 /// Paths seen from a cgroup namespace (in children, which unshare it)
 fn ns_path() -> i64 {
-    let mut b = [0u8; 96];
     for c in [&b"nsa"[..], b"nb", b"nb/d", b"nc"] {
-        sys_mkdir(path(&mut b, c, b"").as_ptr(), 0o755);
+        sys_mkdir(&path(c, b""), 0o755);
     }
     let rooted_at_root = in_child(|| {
         if sys_unshare(CLONE_NEWCGROUP) != 0 {
@@ -156,15 +157,14 @@ fn ns_path() -> i64 {
 /// removed; a name with a newline is EINVAL (Linux cgroup_mkdir)
 fn name_bytes() -> i64 {
     const C: &[u8] = b"nb\xff\x80";
-    let mut b = [0u8; 96];
-    if sys_mkdir(path(&mut b, b"nb\nx", b"").as_ptr(), 0o755) != EINVAL {
+    if sys_mkdir(&path(b"nb\nx", b""), 0o755) != EINVAL {
         remove_cgroup(b"nb\nx");
         return 1;
     }
-    if sys_mkdir(path(&mut b, C, b"").as_ptr(), 0o755) != 0 {
+    if sys_mkdir(&path(C, b""), 0o755) != 0 {
         return 2;
     }
-    let fd = sys_open(path(&mut b, C, b"").as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+    let fd = sys_open(&path(C, b""), O_RDONLY | O_DIRECTORY, 0);
     if fd < 0 {
         remove_cgroup(C);
         return 3;
@@ -183,7 +183,7 @@ fn name_bytes() -> i64 {
         remove_cgroup(C);
         return 3 + step;
     }
-    if sys_rmdir(path(&mut b, C, b"").as_ptr()) != 0 {
+    if sys_rmdir(&path(C, b"")) != 0 {
         return 6;
     }
     0
@@ -192,8 +192,7 @@ fn name_bytes() -> i64 {
 /// In a child's new pid namespace, its init writes "1" to cgroup.procs
 fn procs_pidns() -> i64 {
     const C: &[u8] = b"pl_ns";
-    let mut b = [0u8; 96];
-    sys_mkdir(path(&mut b, C, b"").as_ptr(), 0o755);
+    sys_mkdir(&path(C, b""), 0o755);
     let step = in_child(|| {
         if sys_unshare(CLONE_NEWPID) != 0 {
             return 1;
@@ -212,11 +211,11 @@ fn procs_pidns() -> i64 {
             sys_exit(step);
         }
         let mut ws = 0;
-        sys_wait4(pid, &mut ws, 0, 0);
+        sys_wait4(pid, Some(&mut ws), 0, None);
         if ws & 0x7f != 0 {
             5
         } else {
-            (ws >> 8) as i64 & 0xff
+            i64::from(ws >> 8) & 0xff
         }
     });
     // Undo a move of the wrong process (the global init is this one)
@@ -227,12 +226,12 @@ fn procs_pidns() -> i64 {
 
 /// /proc/self/cgroup ends with `tail`
 fn self_in(tail: &[u8]) -> bool {
-    let fd = sys_open(b"/proc/self/cgroup\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/self/cgroup", O_RDONLY, 0);
     if fd < 0 {
         return false;
     }
     let mut d = [0u8; 64];
-    let n = sys_read(fd as u64, d.as_mut_ptr(), d.len() as u64);
+    let n = sys_read(fd as u64, &mut d);
     sys_close(fd as u64);
     n > 0 && d[..n as usize].ends_with(tail)
 }
@@ -270,7 +269,7 @@ fn read_max_event(name: &[u8], file: &[u8]) -> i64 {
     };
     let mut v = 0i64;
     for &c in rest.iter().take_while(|c| c.is_ascii_digit()) {
-        v = v * 10 + (c - b'0') as i64;
+        v = v * 10 + i64::from(c - b'0');
     }
     v
 }
@@ -278,25 +277,19 @@ fn read_max_event(name: &[u8], file: &[u8]) -> i64 {
 /// clone3(CLONE_INTO_CGROUP) into `name`; the child exits at once.
 /// The result (EAGAIN when refused)
 fn clone_into(name: &[u8]) -> i64 {
-    let mut b = [0u8; 96];
-    let fd = sys_open(path(&mut b, name, b"").as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+    let fd = sys_open(&path(name, b""), O_RDONLY | O_DIRECTORY, 0);
     if fd < 0 {
         return fd;
     }
-    let args = CloneArgs {
-        flags: 0x2_0000_0000, // CLONE_INTO_CGROUP
-        exit_signal: 17,
-        cgroup: fd as u64,
-        ..CloneArgs::default()
-    };
-    let r = sys_clone3(&args, core::mem::size_of::<CloneArgs>());
+    let args = CloneArgs::new(0x2_0000_0000, 17).cgroup(fd as u64);
+    let r = sys_clone3(&args, core::mem::size_of::<CloneArgs<'_>>());
     if r == 0 {
         sys_exit(0);
     }
     sys_close(fd as u64);
     if r > 0 {
         let mut ws = 0;
-        sys_wait4(r, &mut ws, 0, 0);
+        sys_wait4(r, Some(&mut ws), 0, None);
     }
     r
 }
@@ -304,10 +297,9 @@ fn clone_into(name: &[u8]) -> i64 {
 fn pids_events() -> i64 {
     const P: &[u8] = b"pev";
     const C: &[u8] = b"pev/c";
-    let mut b = [0u8; 96];
-    sys_mkdir(path(&mut b, P, b"").as_ptr(), 0o755);
+    sys_mkdir(&path(P, b""), 0o755);
     write_file(P, b"cgroup.subtree_control", b"+pids");
-    sys_mkdir(path(&mut b, C, b"").as_ptr(), 0o755);
+    sys_mkdir(&path(C, b""), 0o755);
     let step = (|| {
         let ev = |cg, f| read_max_event(cg, f);
         if write_file(C, b"pids.max", b"0") < 0 {
@@ -341,19 +333,18 @@ fn pids_events() -> i64 {
         }
         0
     })();
-    sys_rmdir(path(&mut b, C, b"").as_ptr());
-    sys_rmdir(path(&mut b, P, b"").as_ptr());
+    sys_rmdir(&path(C, b""));
+    sys_rmdir(&path(P, b""));
     step
 }
 
 /// The whole of `file` of cgroup `name` in `d`; its length or -errno
 fn read_raw(name: &[u8], file: &[u8], d: &mut [u8]) -> i64 {
-    let mut b = [0u8; 96];
-    let fd = sys_open(path(&mut b, name, file).as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(&path(name, file), O_RDONLY, 0);
     if fd < 0 {
         return fd;
     }
-    let n = sys_read(fd as u64, d.as_mut_ptr(), d.len() as u64);
+    let n = sys_read(fd as u64, &mut *d);
     sys_close(fd as u64);
     n
 }
@@ -365,8 +356,7 @@ fn cpu_max_rw() -> i64 {
     if write_file(b"", b"cgroup.subtree_control", b"+cpu") < 0 {
         return 1;
     }
-    let mut b = [0u8; 96];
-    sys_mkdir(path(&mut b, CG, b"").as_ptr(), 0o755);
+    sys_mkdir(&path(CG, b""), 0o755);
     let mut d = [0u8; 64];
     let step = (|| {
         if write_file(CG, b"cpu.max", b"50000 100000") < 0 {
@@ -408,68 +398,61 @@ fn cpu_max_rw() -> i64 {
             }
         }
         let mut st = 0;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         bad
     })();
     write_file(CG, b"cpu.max", b"max 100000");
-    sys_rmdir(path(&mut b, CG, b"").as_ptr());
+    sys_rmdir(&path(CG, b""));
     step
 }
 
-/// "/sys/fs/cgroup/<name>/<file>\0" in `buf`
-fn path<'a>(buf: &'a mut [u8; 96], name: &[u8], file: &[u8]) -> &'a [u8] {
-    let mut n = 0;
-    for part in [&b"/sys/fs/cgroup/"[..], name, b"/", file] {
-        buf[n..n + part.len()].copy_from_slice(part);
-        n += part.len();
-    }
-    if file.is_empty() {
-        n -= 1; // no trailing slash
-    }
-    buf[n] = 0;
-    &buf[..=n]
+/// /sys/fs/cgroup/<name>/<file>
+fn path(name: &[u8], file: &[u8]) -> Path {
+    // No trailing slash
+    let sep: &[u8] = if file.is_empty() { b"" } else { b"/" };
+    Path::new()
+        .with(b"/sys/fs/cgroup/")
+        .with(name)
+        .with(sep)
+        .with(file)
 }
 
 fn write_file(name: &[u8], file: &[u8], data: &[u8]) -> i64 {
-    let mut b = [0u8; 96];
-    let fd = sys_open(path(&mut b, name, file).as_ptr(), O_WRONLY, 0);
+    let fd = sys_open(&path(name, file), O_WRONLY, 0);
     if fd < 0 {
         return fd;
     }
-    let r = sys_write(fd as u64, data.as_ptr(), data.len() as u64);
+    let r = sys_write(fd as u64, data);
     sys_close(fd as u64);
     r
 }
 
 fn read_num(name: &[u8], file: &[u8]) -> i64 {
-    let mut b = [0u8; 96];
-    let fd = sys_open(path(&mut b, name, file).as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(&path(name, file), O_RDONLY, 0);
     if fd < 0 {
         return fd;
     }
     let mut d = [0u8; 32];
-    let n = sys_read(fd as u64, d.as_mut_ptr(), d.len() as u64);
+    let n = sys_read(fd as u64, &mut d);
     sys_close(fd as u64);
     let mut v = 0i64;
     for &c in &d[..n.max(0) as usize] {
         if !c.is_ascii_digit() {
             break;
         }
-        v = v * 10 + (c - b'0') as i64;
+        v = v * 10 + i64::from(c - b'0');
     }
     v
 }
 
 /// A cgroup `name` with pids.max = `max`
 fn make_cgroup(name: &[u8], max: &[u8]) -> bool {
-    let mut b = [0u8; 96];
-    sys_mkdir(path(&mut b, name, b"").as_ptr(), 0o755);
+    sys_mkdir(&path(name, b""), 0o755);
     write_file(name, b"pids.max", max) > 0
 }
 
 fn remove_cgroup(name: &[u8]) {
-    let mut b = [0u8; 96];
-    sys_rmdir(path(&mut b, name, b"").as_ptr());
+    sys_rmdir(&path(name, b""));
 }
 
 /// Move the calling process into `name`
@@ -503,7 +486,7 @@ fn reap(pid: i64) {
     if pid > 0 {
         sys_kill(pid, 9);
         let mut ws = 0;
-        sys_wait4(pid, &mut ws, 0, 0);
+        sys_wait4(pid, Some(&mut ws), 0, None);
     }
 }
 
@@ -515,11 +498,11 @@ fn in_child(f: impl Fn() -> i64) -> i64 {
         hk_syscall::sys_exit_group(f() as u64);
     }
     let mut ws = 0;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     if ws & 0x7f != 0 {
         101
     } else {
-        (ws >> 8) as i64 & 0xff
+        i64::from(ws >> 8) & 0xff
     }
 }
 
@@ -554,26 +537,20 @@ fn pids_into_cgroup() -> i64 {
     if !make_cgroup(cg, b"0") {
         return 90;
     }
-    let mut b = [0u8; 96];
-    let fd = sys_open(path(&mut b, cg, b"").as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+    let fd = sys_open(&path(cg, b""), O_RDONLY | O_DIRECTORY, 0);
     if fd < 0 {
         remove_cgroup(cg);
         return 91;
     }
-    let args = CloneArgs {
-        flags: 0x2_0000_0000, // CLONE_INTO_CGROUP
-        exit_signal: 17,
-        cgroup: fd as u64,
-        ..CloneArgs::default()
-    };
-    let r = sys_clone3(&args, core::mem::size_of::<CloneArgs>());
+    let args = CloneArgs::new(0x2_0000_0000, 17).cgroup(fd as u64);
+    let r = sys_clone3(&args, core::mem::size_of::<CloneArgs<'_>>());
     if r == 0 {
         sys_exit(0);
     }
     sys_close(fd as u64);
     let verdict = if r > 0 {
         let mut ws = 0;
-        sys_wait4(r, &mut ws, 0, 0);
+        sys_wait4(r, Some(&mut ws), 0, None);
         1
     } else if r != EAGAIN {
         2
@@ -624,20 +601,12 @@ fn pids_max_race() -> i64 {
     if !make_cgroup(cg, b"8") {
         return 90;
     }
-    let p = sys_mmap(
-        0,
-        4096,
-        PROT_READ | PROT_WRITE,
-        MAP_SHARED | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    if p <= 0 {
+    let flags = MAP_SHARED | MAP_ANONYMOUS;
+    let Ok(map) = Map::new(4096, PROT_READ | PROT_WRITE, flags, -1, 0) else {
         remove_cgroup(cg);
         return 91;
-    }
-    // SAFETY: a fresh MAP_SHARED page of 5 i32s, unmapped below
-    let sh = unsafe { core::slice::from_raw_parts(p as *const AtomicI32, 5) };
+    };
+    let sh = map.ints(0, 5);
     let r = in_child(|| {
         // This process and its two forkers: three members
         if !join(cg) {
@@ -653,20 +622,20 @@ fn pids_max_race() -> i64 {
         sh[0].store(1, Ordering::Release);
         for pid in f {
             let mut ws = 0;
-            sys_wait4(pid, &mut ws, 0, 0);
+            sys_wait4(pid, Some(&mut ws), 0, None);
         }
         if f.iter().any(|&p| p <= 0) {
             return 2;
         }
-        let total = sh[1].load(Ordering::Acquire) as i64 + sh[2].load(Ordering::Acquire) as i64;
+        let total =
+            i64::from(sh[1].load(Ordering::Acquire)) + i64::from(sh[2].load(Ordering::Acquire));
         if total != RACE_MAX - 3 {
             return 10 + total;
         }
         0
     });
-    sys_munmap(p as u64, 4096);
-    let mut b = [0u8; 96];
-    if sys_rmdir(path(&mut b, cg, b"").as_ptr()) != 0 && r == 0 {
+    map.unmap();
+    if sys_rmdir(&path(cg, b"")) != 0 && r == 0 {
         return 3;
     }
     r
@@ -694,13 +663,12 @@ fn pids_exit_reap() -> i64 {
             }
             // Polled, so a reap can come the moment it is a zombie
             let mut ws = 0;
-            while sys_wait4(pid, &mut ws, WNOHANG, 0) == 0 {}
+            while sys_wait4(pid, Some(&mut ws), WNOHANG, None) == 0 {}
         }
         0
     });
     let cur = read_num(cg, b"pids.current");
-    let mut b = [0u8; 96];
-    let rm = sys_rmdir(path(&mut b, cg, b"").as_ptr());
+    let rm = sys_rmdir(&path(cg, b""));
     if r != 0 {
         r
     } else if cur != 0 {
@@ -713,34 +681,28 @@ fn pids_exit_reap() -> i64 {
 }
 
 fn clone3_into(fd: i64) -> i64 {
-    let args = CloneArgs {
-        flags: 0x2_0000_0000, // CLONE_INTO_CGROUP
-        exit_signal: 17,
-        cgroup: fd as u64,
-        ..CloneArgs::default()
-    };
-    let r = sys_clone3(&args, core::mem::size_of::<CloneArgs>());
+    let args = CloneArgs::new(0x2_0000_0000, 17).cgroup(fd as u64);
+    let r = sys_clone3(&args, core::mem::size_of::<CloneArgs<'_>>());
     if r == 0 {
         sys_exit(0);
     }
     if r > 0 {
         let mut ws = 0;
-        sys_wait4(r, &mut ws, 0, 0);
+        sys_wait4(r, Some(&mut ws), 0, None);
     }
     r
 }
 
 fn cgroup_dead_enodev() -> i64 {
     let cg = b"pl_dead";
-    let mut b = [0u8; 96];
-    if sys_mkdir(path(&mut b, cg, b"").as_ptr(), 0o755) != 0 {
+    if sys_mkdir(&path(cg, b""), 0o755) != 0 {
         return 90;
     }
-    let procs = sys_open(path(&mut b, cg, b"cgroup.procs").as_ptr(), O_WRONLY, 0);
-    let dir = sys_open(path(&mut b, cg, b"").as_ptr(), O_RDONLY | O_DIRECTORY, 0);
-    let rm = sys_rmdir(path(&mut b, cg, b"").as_ptr());
+    let procs = sys_open(&path(cg, b"cgroup.procs"), O_WRONLY, 0);
+    let dir = sys_open(&path(cg, b""), O_RDONLY | O_DIRECTORY, 0);
+    let rm = sys_rmdir(&path(cg, b""));
     let pid = b"1";
-    let w = sys_write(procs as u64, pid.as_ptr(), 1);
+    let w = sys_write(procs as u64, &pid[..1]);
     let c = clone3_into(dir);
     sys_close(procs as u64);
     sys_close(dir as u64);
@@ -760,24 +722,15 @@ const RMDIR_ROUNDS: i32 = 200;
 
 fn cgroup_rmdir_race() -> i64 {
     let cg = b"pl_rmrace";
-    let p = sys_mmap(
-        0,
-        4096,
-        PROT_READ | PROT_WRITE,
-        MAP_SHARED | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    if p <= 0 {
+    let flags = MAP_SHARED | MAP_ANONYMOUS;
+    let Ok(map) = Map::new(4096, PROT_READ | PROT_WRITE, flags, -1, 0) else {
         return 90;
-    }
+    };
     // [0]: round started, [1]: the child's join result, [2]: rmdir done
-    // SAFETY: a fresh MAP_SHARED page of 3 i32s, unmapped below
-    let sh = unsafe { core::slice::from_raw_parts(p as *const AtomicI32, 3) };
+    let sh = map.ints(0, 3);
     let mut bad = 0;
     for round in 1..=RMDIR_ROUNDS {
-        let mut b = [0u8; 96];
-        sys_mkdir(path(&mut b, cg, b"").as_ptr(), 0o755);
+        sys_mkdir(&path(cg, b""), 0o755);
         sh[1].store(0, Ordering::Relaxed);
         sh[2].store(0, Ordering::Relaxed);
         let child = sys_fork();
@@ -793,31 +746,28 @@ fn cgroup_rmdir_race() -> i64 {
             sys_exit(0);
         }
         sh[0].store(round, Ordering::Release);
-        let rm = sys_rmdir(path(&mut b, cg, b"").as_ptr());
+        let rm = sys_rmdir(&path(cg, b""));
         while sh[1].load(Ordering::Acquire) == 0 {
             sys_sched_yield();
         }
         let joined = sh[1].load(Ordering::Acquire) == 1;
         sh[2].store(1, Ordering::Release);
         let mut ws = 0;
-        sys_wait4(child, &mut ws, 0, 0);
+        sys_wait4(child, Some(&mut ws), 0, None);
         if joined && rm == 0 {
-            bad = round as i64;
+            bad = i64::from(round);
             break;
         }
         if rm != 0 {
-            sys_rmdir(path(&mut b, cg, b"").as_ptr());
+            sys_rmdir(&path(cg, b""));
         }
     }
-    sys_munmap(p as u64, 4096);
+    map.unmap();
     remove_cgroup(cg);
     bad
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 
 extern "C" fn idle_thread(_: u64) -> ! {
     loop {
@@ -827,33 +777,16 @@ extern "C" fn idle_thread(_: u64) -> ! {
 
 /// "<file> of /proc/self/task/<tid>" names cgroup `pl_tg`
 fn in_tg_cgroup(tid: i64) -> bool {
-    let mut p = [0u8; 64];
-    let mut n = 0;
-    for part in [&b"/proc/self/task/"[..]] {
-        p[n..n + part.len()].copy_from_slice(part);
-        n += part.len();
-    }
-    let mut d = [0u8; 12];
-    let mut k = d.len();
-    let mut v = tid as u64;
-    loop {
-        k -= 1;
-        d[k] = b'0' + (v % 10) as u8;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    p[n..n + d.len() - k].copy_from_slice(&d[k..]);
-    n += d.len() - k;
-    let tail = b"/cgroup\0";
-    p[n..n + tail.len()].copy_from_slice(tail);
-    let fd = sys_open(p.as_ptr(), O_RDONLY, 0);
+    let p: Path = Path::new()
+        .with(b"/proc/self/task/")
+        .with(tid)
+        .with(b"/cgroup");
+    let fd = sys_open(&p, O_RDONLY, 0);
     if fd < 0 {
         return false;
     }
     let mut b = [0u8; 64];
-    let r = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
+    let r = sys_read(fd as u64, &mut b);
     sys_close(fd as u64);
     r > 0 && b[..r as usize].ends_with(b"/pl_tg\n")
 }
@@ -861,14 +794,8 @@ fn in_tg_cgroup(tid: i64) -> bool {
 /// In a child: a second thread, then its tid written to cgroup.procs
 fn cgroup_procs_tgid() -> i64 {
     let cg = b"pl_tg";
-    let mut b = [0u8; 96];
-    sys_mkdir(path(&mut b, cg, b"").as_ptr(), 0o755);
-    // SAFETY: the thread runs on its own static stack until the process
-    // exits, and CTID is its clear-child-tid word
-    let tid = unsafe {
-        let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-        crate::mm::fork_mm::spawn_thread(top, idle_thread, 0, &raw mut CTID)
-    };
+    sys_mkdir(&path(cg, b""), 0o755);
+    let tid = THREAD.start(idle_thread, 0);
     if tid <= 0 {
         return 1;
     }
@@ -890,9 +817,9 @@ fn cgroup_procs_tgid() -> i64 {
         return 3;
     }
     // One line, the process
-    let fd = sys_open(path(&mut b, cg, b"cgroup.procs").as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(&path(cg, b"cgroup.procs"), O_RDONLY, 0);
     let mut buf = [0u8; 64];
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_read(fd as u64, &mut buf);
     sys_close(fd as u64);
     let lines = buf[..n.max(0) as usize]
         .iter()
@@ -904,20 +831,18 @@ fn cgroup_procs_tgid() -> i64 {
     0
 }
 
-static mut STACK2: Stack = Stack([0; 16384]);
-static mut CTID2: u32 = 0;
-static mut LEADER: u64 = 0;
+static THREAD2: Thread = Thread::new();
+static LEADER: AtomicU64 = AtomicU64::new(0);
 
 /// The remaining thread: wait for the leader's exit, move the process,
 /// end it (exit status 0 if the write worked)
 extern "C" fn mover_thread(_: u64) -> ! {
-    // SAFETY: LEADER was set before this thread was created
-    let pid = unsafe { LEADER };
+    let pid = LEADER.load(Ordering::Relaxed);
     let ts = hk_syscall::Timespec {
         tv_sec: 0,
         tv_nsec: 50_000_000,
     };
-    hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+    hk_syscall::sys_nanosleep(&ts, None);
     let mut d = [0u8; 12];
     let mut k = d.len();
     let mut v = pid;
@@ -930,31 +855,25 @@ extern "C" fn mover_thread(_: u64) -> ! {
         }
     }
     let ok = write_file(b"pl_lead", b"cgroup.procs", &d[k..]) > 0;
-    hk_syscall::sys_exit_group(!ok as u64)
+    hk_syscall::sys_exit_group(u64::from(!ok))
 }
 
 fn procs_exited_leader() -> i64 {
     let cg = b"pl_lead";
-    let mut b = [0u8; 96];
-    if sys_mkdir(path(&mut b, cg, b"").as_ptr(), 0o755) != 0 {
+    if sys_mkdir(&path(cg, b""), 0o755) != 0 {
         return 90;
     }
     let pid = sys_fork();
     if pid == 0 {
-        // SAFETY: set before the thread exists; the thread runs on its
-        // own static stack until the group exits
-        unsafe {
-            LEADER = sys_getpid() as u64;
-            let top = (&raw mut STACK2 as *mut u8).add(16384) as u64;
-            crate::mm::fork_mm::spawn_thread(top, mover_thread, 0, &raw mut CTID2);
-        }
+        LEADER.store(sys_getpid() as u64, Ordering::Relaxed);
+        THREAD2.start(mover_thread, 0);
         // The main thread alone ends
         sys_exit(0);
     }
     let mut ws = 0;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     let current = read_num(cg, b"pids.current");
-    let rm = sys_rmdir(path(&mut b, cg, b"").as_ptr());
+    let rm = sys_rmdir(&path(cg, b""));
     if ws != 0 {
         return 1;
     }
@@ -970,8 +889,7 @@ fn procs_exited_leader() -> i64 {
 /// pl_sub has pids (the root enables it) and nothing else
 fn subtree_control() -> i64 {
     let cg = b"pl_sub";
-    let mut b = [0u8; 96];
-    if sys_mkdir(path(&mut b, cg, b"").as_ptr(), 0o755) != 0 {
+    if sys_mkdir(&path(cg, b""), 0o755) != 0 {
         return 90;
     }
     let ok = write_file(cg, b"cgroup.subtree_control", b"+pids");

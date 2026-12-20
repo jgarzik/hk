@@ -43,6 +43,8 @@
 //!   run in the receive path (softnet or an inline backlog flush) and in
 //!   `dev_queue_xmit` callers, with no lock held by this module.
 
+use crate::mm::page_alloc::Gfp;
+use crate::util::error::KernelError;
 use crate::util::kalloc::arc_nofail;
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
@@ -53,13 +55,20 @@ use crate::util::list::{ArcList, Link};
 use crate::util::rculist::RcuList;
 use spin::Once;
 
+use crate::net::csum::Summed;
 use crate::net::device::NetDevice;
 use crate::net::ethernet::{self, PktType};
-use crate::net::skb::{SkBuff, SkbQueue};
+use crate::net::features;
+use crate::net::gso::{self, Gso};
+use crate::net::skb::data::View;
+use crate::net::skb::{SkBuff, SkbHead, SkbQueue};
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::kthread::KThread;
 use crate::task::percpu::cpu_has_scheduler;
+
+/// IPv4's EtherType
+const ETH_P_IP: u16 = 0x0800;
 
 /// Default NAPI weight (Linux NAPI_POLL_WEIGHT)
 pub const NAPI_POLL_WEIGHT: usize = 64;
@@ -80,16 +89,45 @@ pub type PacketHandler = fn(Box<SkBuff>);
 /// frames after classification, transmitted ones as PACKET_OUTGOING
 pub struct Tap<'a> {
     pub dev: &'a Arc<NetDevice>,
-    /// The frame from its link-layer header
-    pub frame: &'a [u8],
+    /// The frame from its link-layer header, perhaps with fragments
+    pub frame: View<'a>,
     pub pkt_type: PktType,
     /// Sending socket of an outgoing frame (`SkBuff::owner`), 0 if none
     pub owner: usize,
-    /// `SkBuff::csum_partial` (Linux skb->ip_summed == CHECKSUM_PARTIAL)
-    pub csum_partial: bool,
+    /// `SkBuff::ip_summed`
+    pub ip_summed: Summed,
+    /// Where a checksum left to the device starts in the frame
+    pub csum_start: Option<usize>,
+    /// `SkBuff::gso`
+    pub gso: Gso,
     /// skb->protocol of a frame a packet socket sent (it may differ
     /// from the frame's EtherType, or be 0); None: the frame's
     pub protocol: Option<u16>,
+    /// The frame's skb->mark and skb->priority, for socket filters
+    pub mark: u32,
+    pub priority: u32,
+}
+
+impl Tap<'_> {
+    /// What a socket filter sees of the frame, its packet bytes being
+    /// `data` (Linux: the skb as the packet hook gets it)
+    pub fn filter_ctx<'a>(&'a self, data: View<'a>, proto: u16) -> crate::net::filter::Ctx<'a> {
+        let ifindex = self.dev.ifindex();
+        let out = self.pkt_type == crate::net::ethernet::PktType::Outgoing;
+        crate::net::filter::Ctx {
+            data,
+            frame: self.frame,
+            net_off: crate::net::ethernet::ETH_HLEN,
+            protocol: proto,
+            pkt_type: self.pkt_type.num(),
+            ifindex,
+            ingress_ifindex: if out { 0 } else { ifindex },
+            hatype: self.dev.link().dev_type,
+            mark: self.mark,
+            priority: self.priority,
+            ..Default::default()
+        }
+    }
 }
 
 /// Tap handler (Linux ptype_all, for AF_PACKET): sees every frame
@@ -200,11 +238,18 @@ pub struct Napi {
 crate::adapter!(NapiLink, Napi, poll_list);
 
 impl Napi {
-    /// Create a NAPI context; attach the driver with [`netif_napi_add`]
+    /// Create a driver's NAPI context, disabled (SCHED held) until the
+    /// first [`napi_enable`], so that an interrupt before the first open
+    /// cannot queue it (Linux netif_napi_add_weight); attach the driver
+    /// with [`netif_napi_add`]
     pub fn new(weight: usize) -> Arc<Self> {
+        Self::with_state(weight, st::SCHED)
+    }
+
+    fn with_state(weight: usize, state: u32) -> Arc<Self> {
         // Driver probe has no failure path
         arc_nofail(Self {
-            state: AtomicU32::new(0),
+            state: AtomicU32::new(state),
             weight: weight.clamp(1, NAPI_POLL_WEIGHT),
             poller: Once::new(),
             polls: AtomicU64::new(0),
@@ -248,14 +293,15 @@ impl Napi {
     }
 }
 
-/// Attach `poller` to `napi` and make it schedulable (Linux
-/// netif_napi_add; process context)
+/// Attach `poller` to `napi`, still disabled (Linux netif_napi_add;
+/// process context)
 pub fn netif_napi_add(napi: &Arc<Napi>, poller: Weak<dyn NapiPoll>) {
     napi.poller.call_once(|| poller);
 }
 
 /// Forget `napi` (Linux netif_napi_del; process context): it must be
-/// disabled (`napi_disable`), so it is on no poll list and no poll runs
+/// disabled (`napi_disable`, or never enabled), so it is on no poll list
+/// and no poll runs
 pub fn netif_napi_del(napi: &Arc<Napi>) {
     debug_assert!(
         !napi.poll_list.is_linked(),
@@ -332,7 +378,8 @@ pub fn napi_complete_done(napi: &Napi, _work_done: usize) -> bool {
 
 /// Stop polling `napi` (Linux napi_disable; process context, may
 /// sleep): no new schedule from here (DISABLE), a scheduled or running
-/// poll is waited out, then SCHED is held until `napi_enable`
+/// poll is waited out, then SCHED is held until `napi_enable`. Only for
+/// an enabled one: as on Linux, disabling twice waits forever
 pub fn napi_disable(napi: &Napi) {
     napi.state.fetch_or(st::DISABLE, Ordering::SeqCst);
     while napi
@@ -410,14 +457,8 @@ impl Softnet {
 
     /// The backlog's NAPI, polled by [`process_backlog`] for CPU `cpu`
     fn backlog_napi(&'static self, cpu: u32) -> &'static Arc<Napi> {
-        self.backlog_napi.call_once(|| {
-            let n = Napi::new(NAPI_POLL_WEIGHT);
-            let p: Arc<dyn NapiPoll> = arc_nofail(Backlog(cpu));
-            // The poller lives as long as the per-CPU Softnet
-            n.poller.call_once(|| Arc::downgrade(&p));
-            core::mem::forget(p);
-            n
-        })
+        self.backlog_napi
+            .call_once(|| softnet_napi(arc_nofail(Backlog(cpu))))
     }
 
     /// Poll `napi` once with `quota`; true if it stays scheduled (used
@@ -439,6 +480,16 @@ impl Softnet {
 
 crate::percpu! {
     static SOFTNET: Softnet = Softnet::new();
+}
+
+/// A NAPI of no device that runs `p` for good: idle from the start, not
+/// enabled first (Linux net_dev_init's backlog)
+pub fn softnet_napi(p: Arc<dyn NapiPoll>) -> Arc<Napi> {
+    let n = Napi::with_state(NAPI_POLL_WEIGHT, 0);
+    n.poller.call_once(|| Arc::downgrade(&p));
+    // It lives as long as the kernel
+    core::mem::forget(p);
+    n
 }
 
 static SOFTNET_STARTED: AtomicU32 = AtomicU32::new(0);
@@ -660,19 +711,28 @@ pub fn netif_receive_skb(mut skb: Box<SkBuff>) {
         return;
     }
 
+    if skb.pkt_type == PktType::Loopback {
+        // It starts at its network header, and no tap takes it (Linux
+        // packet_rcv drops PACKET_LOOPBACK)
+        return crate::net::ipv4::ip_rcv(skb);
+    }
     let Some(ethertype) = ethernet::eth_type_trans(&mut skb, &dev) else {
         dev.stats.inc_rx_errors();
         return;
     };
 
     // Taps (AF_PACKET) see every frame, including other hosts' frames
-    if let Some(frame) = skb.frame_from_mac() {
+    if let Some(frame) = skb.mac_view() {
         deliver_taps(&Tap {
             dev: &dev,
             frame,
             pkt_type: skb.pkt_type,
             owner: 0,
-            csum_partial: skb.csum_partial,
+            ip_summed: skb.ip_summed,
+            csum_start: skb.csum_from_mac(),
+            gso: skb.gso,
+            mark: skb.mark,
+            priority: skb.priority,
             protocol: None,
         });
     }
@@ -688,24 +748,85 @@ pub fn netif_receive_skb(mut skb: Box<SkBuff>) {
     }
 }
 
+/// The frames `skb` makes for its device (Linux validate_xmit_skb):
+/// itself, with a checked GSO state if the device cuts it up, in one
+/// piece without NETIF_F_SG, its checksum done without NETIF_F_HW_CSUM;
+/// or, for a GSO skb beyond the device, the packets it stands for. An
+/// error (no memory, headers that do not match) leaves nothing to send.
+fn validate_xmit_skb(
+    mut skb: Box<SkBuff>,
+    dev: &NetDevice,
+) -> Result<SkbHead<Box<SkBuff>>, KernelError> {
+    let mut f = dev.features();
+    if skb.gso.is_gso() {
+        if skb.view().be16(12) != Some(ETH_P_IP) {
+            // Linux skb_mac_gso_segment: no such offload
+            return Err(KernelError::ProtocolNotSupported);
+        }
+        gso::validate(&mut skb, ethernet::ETH_HLEN)?;
+        if !dev.gso_fits(&skb) {
+            f &= !features::GSO_SOFTWARE;
+        }
+        if !gso::dev_can(&skb, f) {
+            return gso::segment(&mut skb, ethernet::ETH_HLEN, f, Gfp::ATOMIC);
+        }
+    }
+    if (f & features::SG == 0 && !skb.linearize())
+        || (f & features::HW_CSUM == 0 && !skb.checksum_help())
+    {
+        return Err(KernelError::OutOfMemory);
+    }
+    let mut q = SkbHead::new();
+    q.push_back(skb);
+    Ok(q)
+}
+
 /// Transmit a frame on `skb.dev` (Linux `dev_queue_xmit`; no qdisc).
 /// `skb.data()` starts at the link-layer header. The taps see it as
-/// PACKET_OUTGOING first (Linux dev_queue_xmit_nit), if the device is up.
-pub fn dev_queue_xmit(skb: Box<SkBuff>) -> Result<(), crate::util::error::KernelError> {
-    let dev: Arc<NetDevice> = skb
-        .dev
-        .clone()
-        .ok_or(crate::util::error::KernelError::NoDevice)?;
-    if dev.is_up() {
-        deliver_taps(&Tap {
-            dev: &dev,
-            frame: skb.data(),
-            pkt_type: PktType::Outgoing,
-            owner: skb.owner,
-            csum_partial: skb.csum_partial,
-            protocol: (skb.owner != 0).then(|| skb.protocol.to_be()),
-        });
+/// PACKET_OUTGOING, as the device gets it (Linux xmit_one's
+/// dev_queue_xmit_nit), if the device is up and has a carrier. The skb
+/// is gone either way: of a GSO skb sent as several frames, the rest
+/// still go out after one is dropped, and the last error is reported.
+pub fn dev_queue_xmit(skb: Box<SkBuff>) -> Result<(), KernelError> {
+    let dev: Arc<NetDevice> = skb.dev.clone().ok_or(KernelError::NoDevice)?;
+    if !dev.is_up() {
+        // Not `dev.xmit`, which looks again: were the device up by then,
+        // its driver would get an skb that nobody validated
+        dev.stats.inc_tx_dropped();
+        return Err(KernelError::NetworkDown);
     }
+    if !dev.tx_active() {
+        // The noop qdisc's, which every device has without a carrier,
+        // also one that has no queue (Linux linkwatch_do_dev): nobody
+        // sees the frame, and NET_XMIT_CN is no error to the sender
+        // (net_xmit_errno)
+        dev.stats.inc_tx_dropped();
+        return Ok(());
+    }
+    let mut q = validate_xmit_skb(skb, &dev).inspect_err(|_| dev.stats.inc_tx_dropped())?;
+    let mut r = Ok(());
+    while let Some(s) = q.pop_front() {
+        if let Err(e) = xmit_one(s, &dev) {
+            r = Err(e);
+        }
+    }
+    r
+}
+
+/// A frame to the taps, then to the driver (Linux xmit_one)
+fn xmit_one(skb: Box<SkBuff>, dev: &Arc<NetDevice>) -> Result<(), KernelError> {
+    deliver_taps(&Tap {
+        dev,
+        frame: skb.view(),
+        pkt_type: PktType::Outgoing,
+        owner: skb.owner,
+        ip_summed: skb.ip_summed,
+        csum_start: skb.csum_from_mac(),
+        gso: skb.gso,
+        mark: skb.mark,
+        priority: skb.priority,
+        protocol: (skb.owner != 0).then(|| skb.protocol.to_be()),
+    });
     dev.xmit(skb)
 }
 
@@ -742,5 +863,16 @@ mod tests {
     fn no_schedule_while_disabling() {
         assert_eq!(prep_next(st::DISABLE), None);
         assert_eq!(prep_next(st::DISABLE | st::SCHED), None);
+    }
+
+    #[test]
+    fn a_new_napi_waits_for_its_first_enable() {
+        let n = Napi::new(64);
+        // An interrupt before the first open does not claim it
+        assert!(!napi_schedule_prep(&n));
+        napi_enable(&n);
+        assert!(napi_schedule_prep(&n));
+        // Held: a second schedule does not link it again
+        assert!(!napi_schedule_prep(&n));
     }
 }

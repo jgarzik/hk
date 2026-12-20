@@ -18,12 +18,14 @@ use core::sync::atomic::Ordering;
 use crate::net::ethernet::ETH_HLEN;
 use crate::net::msg::{MSG_DONTWAIT, SendMsg};
 use crate::net::skb::SkBuff;
+use crate::net::sockcm::SockCm;
 use crate::net::socket::{SOCK_DGRAM, SOCK_RAW};
 use crate::util::error::KernelError;
 
 use super::ring::{Frame, PgRing, TPACKET_V2, TPACKET_V3};
 use super::vnet::{VNET_HDR_LEN, VnetHdr};
 use super::{Dest, PacketSock, SLL_LEN, VLAN_HLEN, pf};
+use crate::net::wmem::Charge;
 
 /// Frame header status words (transmit)
 pub const TP_STATUS_AVAILABLE: u32 = 0;
@@ -111,6 +113,7 @@ impl PacketSock {
         f: &Frame<'_>,
         off: usize,
         tp_len: usize,
+        sockc: SockCm,
     ) -> Result<(Box<SkBuff>, usize), KernelError> {
         let raw = self.sk.stype == SOCK_RAW;
         let vnet = self.vnet_hdr_len();
@@ -131,20 +134,22 @@ impl PacketSock {
         }
         let mut data = crate::util::kmem::try_vec(tp_len, 0u8)?;
         f.r.copy_out(f.off + off, &mut data);
+        let mut skb = self.build(&d.dev, d.proto, d.addr, &data, hdr.map_or(0, |h| h.hdr_len))?;
         if let Some(h) = &hdr {
-            super::vnet::to_frame(h, &mut data)?;
+            super::vnet::to_skb(h, &mut skb)?;
         }
-        let mut skb = self.build(&d.dev, d.proto, d.addr, &data)?;
-        skb.protocol = self.tx_protocol(d.proto, skb.data());
+        skb.protocol = self.tx_protocol(d.proto, skb.head());
         let reserve = if raw { ETH_HLEN } else { 0 };
         if tp_len > d.dev.mtu() as usize + reserve
             && vnet == 0
-            && !super::extra_vlan_allowed(skb.data())
+            && !super::extra_vlan_allowed(&d.dev, skb.head())
         {
             return Err(KernelError::MessageTooLong);
         }
         skb.dev = Some(d.dev.clone());
         skb.owner = self.id();
+        skb.mark = sockc.mark;
+        skb.priority = sockc.priority;
         Ok((skb, tp_len))
     }
 }
@@ -159,6 +164,7 @@ pub fn tpacket_snd(s: &PacketSock, m: &SendMsg<'_>, flags: i32) -> Result<usize,
     if !d.dev.is_up() {
         return Err(KernelError::NetworkDown);
     }
+    let sockc = SockCm::parse(&s.sk, &m.control)?;
     let version = s.version();
     let hdrlen = s.tp_hdrlen.load(Ordering::Acquire) as usize;
     let frame_size = ring.frame_size as usize;
@@ -168,16 +174,17 @@ pub fn tpacket_snd(s: &PacketSock, m: &SendMsg<'_>, flags: i32) -> Result<usize,
         size_max = size_max.min(d.dev.mtu() as usize + reserve + VLAN_HLEN);
     }
     let need_wait = flags & MSG_DONTWAIT == 0;
+    // One SO_SNDTIMEO for the whole call
+    let mut timeo = s.sk.snd_timeo(false);
     let mut len_sum: usize = 0;
-    // Linux skb != NULL: this pass built an skb
-    let mut skb_made = false;
+    // Frames that added no bytes: skipped ones, empty ones
+    let mut empty = 0;
     s.tx_done.store(0, Ordering::Release);
     loop {
         let Some(head) = s.tx_current(&ring, TP_STATUS_SEND_REQUEST) else {
-            if need_wait && (skb_made || s.tx_pending.load(Ordering::Acquire) != 0) {
+            if need_wait && s.tx_pending.load(Ordering::Acquire) != 0 {
                 // Linux wait_for_completion_interruptible_timeout on
                 // po->skb_completion
-                let timeo = s.sk.snd_timeo(false);
                 let consume = || {
                     s.tx_done
                         .try_update(Ordering::AcqRel, Ordering::Acquire, |d| d.checked_sub(1))
@@ -185,43 +192,51 @@ pub fn tpacket_snd(s: &PacketSock, m: &SendMsg<'_>, flags: i32) -> Result<usize,
                         || s.tx_pending.load(Ordering::Acquire) == 0
                 };
                 match crate::net::sock::wait_on(&s.tx_wq, timeo, consume) {
-                    Ok(_) => {}
+                    Ok(left) => timeo = left,
                     Err(KernelError::WouldBlock) => return Err(KernelError::TimedOut),
                     Err(_) => return Err(KernelError::RestartSys),
                 }
-            }
-            // Check for more frames while some are still in flight
-            if need_wait && s.tx_pending.load(Ordering::Acquire) != 0 {
+                // Check for more frames
                 continue;
             }
             break;
         };
         let f = ring.frame(head);
-        skb_made = false;
         let r = s
             .parse_header(&f, frame_size, size_max)
-            .and_then(|(tp_len, off)| {
+            .map(|(tp_len, off)| {
                 if tp_len > i32::MAX as usize - len_sum {
-                    return Ok(None);
+                    return None;
                 }
-                skb_made = true;
-                s.tx_skb(&d, &f, off, tp_len).map(Some)
+                Some((off, tp_len))
             });
+        let r = match r {
+            Ok(Some((off, tp_len))) => {
+                // Linux sock_alloc_send_skb: what was sent so far, else
+                // the error; the frame stays requested
+                if let Err(e) = s.sk.wmem_wait(!need_wait) {
+                    return sent_or(len_sum, e);
+                }
+                s.tx_skb(&d, &f, off, tp_len, sockc).map(Some)
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
         match r {
             Ok(Some((mut skb, tp_len))) => {
-                let done = crate::util::kalloc::try_box(TxDone {
-                    sk: s.me.get().and_then(alloc::sync::Weak::upgrade),
-                    ring: Arc::as_ptr(&ring).addr(),
-                    frame: head,
+                // Linux tpacket_snd's failed uarg allocation, likewise
+                let done = s.arc().and_then(|sk| {
+                    crate::util::kalloc::try_box(TxDone {
+                        _wmem: Charge::new(sk.clone(), skb.truesize()),
+                        sk,
+                        ring: Arc::as_ptr(&ring).addr(),
+                        frame: head,
+                    })
+                    .map_err(|_| KernelError::OutOfMemory)
                 });
-                // Linux tpacket_snd's failed uarg allocation: what was
-                // sent so far, else ENOMEM; the frame stays requested
-                let Ok(done) = done else {
-                    return if len_sum > 0 {
-                        Ok(len_sum)
-                    } else {
-                        Err(KernelError::OutOfMemory)
-                    };
+                let done = match done {
+                    Ok(d) => d,
+                    Err(e) => return sent_or(len_sum, e),
                 };
                 skb.destructor = Some(done);
                 f.set_status(version, TP_STATUS_SENDING);
@@ -236,20 +251,35 @@ pub fn tpacket_snd(s: &PacketSock, m: &SendMsg<'_>, flags: i32) -> Result<usize,
                 }
                 s.tx_increment_head(&ring);
                 len_sum += tp_len;
+                empty += u32::from(tp_len == 0);
             }
             // The byte count would wrap into an errno
             Ok(None) => break,
             Err(_) if s.flag(pf::TP_LOSS) => {
                 f.set_status(version, TP_STATUS_AVAILABLE);
                 s.tx_increment_head(&ring);
+                empty += 1;
             }
             Err(e) => {
                 f.set_status(version, TP_STATUS_WRONG_FORMAT);
                 return Err(e);
             }
         }
+        // The byte count bounds the frames sent. Those without bytes
+        // end the call after a ring's worth, or another thread marking
+        // them again would keep it here, pg_vec_lock held, for good
+        // (Linux has no such bound: its loop can be preempted)
+        if empty > ring.frame_max {
+            break;
+        }
+        crate::task::percpu::cond_resched();
     }
     Ok(len_sum)
+}
+
+/// The bytes sent before a failure, else its error
+fn sent_or(sent: usize, e: KernelError) -> Result<usize, KernelError> {
+    if sent > 0 { Ok(sent) } else { Err(e) }
 }
 
 /// A sent frame's completion, run when its skb is freed or orphaned
@@ -259,7 +289,9 @@ pub fn tpacket_snd(s: &PacketSock, m: &SendMsg<'_>, flags: i32) -> Result<usize,
 /// not held: a ring is freed only by `set_ring`, in thread context,
 /// never by an skb freed in atomic context.
 struct TxDone {
-    sk: Option<Arc<PacketSock>>,
+    sk: Arc<PacketSock>,
+    /// Given back after the rest
+    _wmem: Charge,
     /// The ring's address, compared only
     ring: usize,
     frame: u32,
@@ -269,7 +301,7 @@ impl crate::net::skb::SkbDestructor for TxDone {}
 
 impl Drop for TxDone {
     fn drop(&mut self) {
-        let Some(s) = &self.sk else { return };
+        let s = &self.sk;
         let left = {
             let tx = s.tx.lock();
             let Some(ring) = tx

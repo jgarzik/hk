@@ -8,10 +8,12 @@
 //! Bounded by a deadline so a lost wakeup shows up as FAIL, not a hang.
 
 use crate::harness::T;
+use core::sync::atomic::Ordering;
+use hk_syscall::Map;
 use hk_syscall::{
     CLOCK_MONOTONIC, FUTEX_WAIT, FUTEX_WAKE, MAP_ANONYMOUS, MAP_SHARED, PROT_READ, PROT_WRITE,
-    Timespec, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_futex, sys_kill, sys_mmap,
-    sys_munmap, sys_pipe2, sys_read, sys_wait4, sys_write,
+    Timespec, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_futex, sys_kill, sys_pipe2,
+    sys_read, sys_wait4, sys_write,
 };
 
 const WAITERS: usize = 32;
@@ -40,22 +42,22 @@ fn reap_all(pids: &[i64], ms: i64) -> usize {
     while now_ms() < end && done.iter().take(pids.len()).any(|d| !d) {
         for (i, &p) in pids.iter().enumerate() {
             let mut st = 0i32;
-            if !done[i] && sys_wait4(p, &mut st, WNOHANG, 0) == p {
+            if !done[i] && sys_wait4(p, Some(&mut st), WNOHANG, None) == p {
                 done[i] = true;
-                ok += (st == 0) as usize;
+                ok += usize::from(st == 0);
             }
         }
         let nap = Timespec {
             tv_sec: 0,
             tv_nsec: 1_000_000,
         };
-        hk_syscall::sys_nanosleep(&nap, core::ptr::null_mut());
+        hk_syscall::sys_nanosleep(&nap, None);
     }
     for (i, &p) in pids.iter().enumerate() {
         if !done[i] {
             sys_kill(p, 9);
             let mut st = 0i32;
-            sys_wait4(p, &mut st, 0, 0);
+            sys_wait4(p, Some(&mut st), 0, None);
         }
     }
     ok
@@ -63,81 +65,68 @@ fn reap_all(pids: &[i64], ms: i64) -> usize {
 
 fn test_futex_storm() {
     let mut t = T::new(b"WAKE_STORM_FUTEX");
-    let map = sys_mmap(
-        0,
+    let map = Map::new(
         4096,
         PROT_READ | PROT_WRITE,
         MAP_SHARED | MAP_ANONYMOUS,
         -1,
         0,
     );
-    if !t.ok(b"mmap", map > 0, map) {
-        return t.done();
-    }
-    let word = map as *mut u32;
+    let map = match map {
+        Ok(m) => m,
+        Err(e) => {
+            t.ok(b"mmap", false, e);
+            return t.done();
+        }
+    };
+    let word = map.word(0);
     let mut pids = [0i64; WAITERS];
     for p in pids.iter_mut() {
         let pid = sys_fork();
         if pid == 0 {
             // Wait out every round: the word only grows
             loop {
-                // SAFETY: the shared page stays mapped in this process
-                let v = unsafe { core::ptr::read_volatile(word) };
+                let v = word.load(Ordering::SeqCst);
                 if v >= ROUNDS {
                     sys_exit(0);
                 }
-                sys_futex(
-                    word,
-                    FUTEX_WAIT,
-                    v,
-                    core::ptr::null(),
-                    core::ptr::null_mut(),
-                    0,
-                );
+                sys_futex(word, FUTEX_WAIT, v, None, None, 0);
             }
         }
         *p = pid;
     }
     for r in 1..=ROUNDS {
-        // SAFETY: as above
-        unsafe { core::ptr::write_volatile(word, r) };
-        sys_futex(
-            word,
-            FUTEX_WAKE,
-            i32::MAX as u32,
-            core::ptr::null(),
-            core::ptr::null_mut(),
-            0,
-        );
+        word.store(r, Ordering::SeqCst);
+        sys_futex(word, FUTEX_WAKE, i32::MAX as u32, None, None, 0);
     }
     let ok = reap_all(&pids, 20_000);
     t.eq(b"waiters done", ok as i64, WAITERS as i64);
-    sys_munmap(map as u64, 4096);
+    map.unmap();
     t.done();
 }
 
 fn test_pipe_storm() {
     let mut t = T::new(b"WAKE_STORM_PIPE");
     let (mut a, mut b) = ([0i32; 2], [0i32; 2]);
-    sys_pipe2(a.as_mut_ptr(), 0);
-    sys_pipe2(b.as_mut_ptr(), 0);
+    sys_pipe2(&mut a, 0);
+    sys_pipe2(&mut b, 0);
     let n = 5000;
     let pid = sys_fork();
     if pid == 0 {
         let mut c = [0u8; 1];
         for _ in 0..n {
-            if sys_read(a[0] as u64, c.as_mut_ptr(), 1) != 1 {
+            if sys_read(a[0] as u64, &mut c) != 1 {
                 sys_exit(1);
             }
-            sys_write(b[1] as u64, c.as_ptr(), 1);
+            sys_write(b[1] as u64, &c);
         }
         sys_exit(0);
     }
     let mut c = [7u8; 1];
     let mut good = 0;
     for _ in 0..n {
-        sys_write(a[1] as u64, c.as_ptr(), 1);
-        if sys_read(b[0] as u64, c.as_mut_ptr(), 1) == 1 {
+        sys_write(a[1] as u64, &c);
+        if sys_read(b[0] as u64, &mut c) == 1 {
             good += 1;
         }
     }

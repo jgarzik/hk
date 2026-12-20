@@ -15,6 +15,7 @@
 //! Bounds are loose (TCG).
 
 use crate::harness::T;
+use core::sync::atomic::AtomicU32;
 use hk_syscall::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, EpollEvent, FUTEX_WAIT, FdSet, TIMER_ABSTIME, Timespec,
     sys_clock_gettime, sys_clock_nanosleep, sys_clock_settime, sys_close, sys_epoll_create1,
@@ -67,31 +68,30 @@ fn test_accuracy() {
     let mut t = T::new(b"TIMER_ACCURACY");
     let ns = |d: i64| {
         let r = ts(d);
-        sys_nanosleep(&r, core::ptr::null_mut());
+        sys_nanosleep(&r, None);
     };
     let abs = |d: i64| {
         let r = ts(clock_ns(CLOCK_MONOTONIC) + d);
-        sys_clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &r, core::ptr::null_mut());
+        sys_clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &r, None);
     };
     let ppoll = |d: i64| {
-        let r = ts(d);
-        sys_ppoll(core::ptr::null_mut(), 0, &r, 0, 0);
+        let mut r = ts(d);
+        sys_ppoll(&mut [], Some(&mut r), None, 0);
     };
     let pselect = |d: i64| {
-        let r = ts(d);
-        let null = core::ptr::null_mut();
-        sys_pselect6(0, null, null, null, &r, 0);
+        let mut r = ts(d);
+        sys_pselect6(0, None, None, None, Some(&mut r));
     };
     let ep = sys_epoll_create1(0) as i32;
     let epoll = |d: i64| {
         let r = ts(d);
         let mut ev = [EpollEvent { events: 0, data: 0 }; 1];
-        sys_epoll_pwait2(ep, ev.as_mut_ptr(), 1, &r, core::ptr::null(), 0);
+        sys_epoll_pwait2(ep, &mut ev, Some(&r), None, 0);
     };
     let futex = |d: i64| {
-        let mut word = 0u32;
+        let word = AtomicU32::new(0);
         let r = ts(d);
-        sys_futex(&mut word, FUTEX_WAIT, 0, &r, core::ptr::null_mut(), 0);
+        sys_futex(&word, FUTEX_WAIT, 0, Some(&r), None, 0);
     };
     measure(&mut t, b"nanosleep", 3_000_000, &ns);
     measure(&mut t, b"clock_nanosleep abs", 3_000_000, &abs);
@@ -109,8 +109,8 @@ fn test_accuracy() {
 fn test_poll_subms() {
     let mut t = T::new(b"POLL_SUBMS");
     let start = clock_ns(CLOCK_MONOTONIC);
-    let r = ts(500_000);
-    let ret = sys_ppoll(core::ptr::null_mut(), 0, &r, 0, 0);
+    let mut r = ts(500_000);
+    let ret = sys_ppoll(&mut [], Some(&mut r), None, 0);
     let el = clock_ns(CLOCK_MONOTONIC) - start;
     t.eq(b"ret", ret, 0);
     t.ok(b"blocked", el >= 500_000, el);
@@ -120,8 +120,8 @@ fn test_poll_subms() {
 /// A pipe with a byte ready to read
 fn ready_pipe() -> [i32; 2] {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
-    sys_write(p[1] as u64, b"x".as_ptr(), 1);
+    sys_pipe2(&mut p, 0);
+    sys_write(p[1] as u64, b"x");
     p
 }
 
@@ -135,11 +135,7 @@ fn test_select_remaining() {
         events: 1,
         revents: 0,
     }];
-    t.eq(
-        b"ppoll ret",
-        sys_ppoll(pfd.as_mut_ptr(), 1, &mut r, 0, 0),
-        1,
-    );
+    t.eq(b"ppoll ret", sys_ppoll(&mut pfd, Some(&mut r), None, 0), 1);
     let left = r.tv_sec * 1_000_000_000 + r.tv_nsec;
     t.ok(
         b"ppoll left",
@@ -149,10 +145,9 @@ fn test_select_remaining() {
     let mut set = FdSet::new();
     set.bits[p[0] as usize / 64] |= 1 << (p[0] % 64);
     let mut r = ts(5_000_000_000);
-    let null = core::ptr::null_mut();
     t.eq(
         b"pselect ret",
-        sys_pselect6(p[0] + 1, &mut set, null, null, &mut r, 0),
+        sys_pselect6(p[0] + 1, Some(&mut set.bits), None, None, Some(&mut r)),
         1,
     );
     let left = r.tv_sec * 1_000_000_000 + r.tv_nsec;
@@ -165,7 +160,7 @@ fn test_select_remaining() {
     let mut r = ts(20_000_000);
     t.eq(
         b"pselect timeout",
-        sys_pselect6(0, null, null, null, &mut r, 0),
+        sys_pselect6(0, None, None, None, Some(&mut r)),
         0,
     );
     t.eq(b"pselect zero", r.tv_sec + r.tv_nsec, 0);
@@ -179,7 +174,7 @@ fn test_select_remaining() {
         set.bits[p[0] as usize / 64] |= 1 << (p[0] % 64);
         t.eq(
             b"select ret",
-            hk_syscall::sys_select(p[0] + 1, &mut set, null, null, &mut tv),
+            hk_syscall::sys_select(p[0] + 1, Some(&mut set.bits), None, None, Some(&mut tv)),
             1,
         );
         let left = tv.tv_sec * 1_000_000 + tv.tv_usec;
@@ -201,35 +196,30 @@ fn step_rt(delta: i64) -> i64 {
 /// `step` in the parent, then return that elapsed time (-1 on error)
 fn rt_sleeper(rel: i64, step: &dyn Fn() -> i64) -> i64 {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     let deadline = ts(clock_ns(CLOCK_REALTIME) + rel);
     let pid = sys_fork();
     if pid == 0 {
         let start = clock_ns(CLOCK_MONOTONIC);
-        let r = sys_clock_nanosleep(
-            CLOCK_REALTIME,
-            TIMER_ABSTIME,
-            &deadline,
-            core::ptr::null_mut(),
-        );
+        let r = sys_clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &deadline, None);
         let el = if r == 0 {
             (clock_ns(CLOCK_MONOTONIC) - start) / 1_000_000
         } else {
             -1
         };
-        sys_write(p[1] as u64, &el as *const i64 as *const u8, 8);
+        sys_write(p[1] as u64, &el);
         sys_exit(0);
     }
     // Let the child block first
     let nap = ts(100_000_000);
-    sys_nanosleep(&nap, core::ptr::null_mut());
+    sys_nanosleep(&nap, None);
     if step() != 0 {
         return -2;
     }
     let mut el = -1i64;
-    sys_read(p[0] as u64, &mut el as *mut i64 as *mut u8, 8);
+    sys_read(p[0] as u64, &mut el);
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
     el

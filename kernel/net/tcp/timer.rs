@@ -28,9 +28,8 @@
 
 use super::cb::{
     Live, ORPHAN_RETRIES, Out, RTO_FALLBACK, RTO_INIT, RTO_MAX, RTO_MIN, TIMEWAIT_LEN, TcpCb,
-    TcpState, Tmr,
+    TcpState, Tmr, TxErr,
 };
-use super::output::Push;
 use super::recovery::CaState;
 use crate::net::mib::*;
 use crate::util::error::KernelError;
@@ -128,13 +127,17 @@ impl TcpCb {
                 n => n,
             };
             expired = self.live.retransmits.get() >= retry_until;
-        } else if self.passive && self.state == TcpState::SynReceived {
-            retry_until = self.syn_retries();
-            expired = self.syn_ack_recalc().0;
         } else if matches!(self.state, TcpState::SynSent | TcpState::SynReceived) {
             retry_until = self.syn_retries();
-            expired = self.live.retransmits.get() >= retry_until;
+            let linear = match self.state {
+                TcpState::SynSent => self.cfg.syn_linear_timeouts,
+                _ => 0,
+            };
+            expired = self.live.retransmits.get() >= retry_until + linear;
         } else {
+            if self.retransmits_timed_out(self.cfg.retries1, 0, now) {
+                self.mtu_probing();
+            }
             retry_until = self.cfg.retries2;
             if self.orphan {
                 let alive = self.rto_cur() < RTO_MAX;
@@ -241,32 +244,10 @@ impl TcpCb {
         }
     }
 
-    /// A request's timeout (Linux syn_ack_recalc, its retransmissions
-    /// so far being num_timeout): (expire, resend). With
-    /// TCP_DEFER_ACCEPT, a request acked by a bare ACK lives on until
-    /// the defer period ends and its SYN-ACK is resent only for the last
-    /// chance before that, so the peer's next ACK may complete it
-    pub(super) fn syn_ack_recalc(&self) -> (bool, bool) {
-        let n = self.live.retransmits.get();
-        let max = self.syn_retries();
-        let defer = u32::from(self.opts.defer_accept);
-        if defer == 0 {
-            return (n >= max, true);
-        }
-        let expire = n >= max && (!self.req_acked || n >= defer);
-        (expire, !self.req_acked || n + 1 >= defer)
-    }
-
     /// Give up: the last soft (ICMP) error, else ETIMEDOUT (Linux
-    /// tcp_write_err; a listener's child is a request sock, dropped
-    /// uncounted by its timer, reqsk_timer_handler)
+    /// tcp_write_err)
     fn timed_out(&mut self, out: &mut Out) {
         let e = self.soft_err.take().unwrap_or(KernelError::TimedOut);
-        if self.passive && self.state == TcpState::SynReceived && !self.tfo {
-            out.err = Some(e);
-            self.set_closed(out);
-            return;
-        }
         self.fail(e, out);
         self.net_stat(LINUX_MIB_TCPABORTONTIMEOUT);
     }
@@ -288,6 +269,9 @@ impl TcpCb {
                 }
             }
             return;
+        }
+        if self.dack.comp_at.is_some_and(|t| t <= self.tcp_clock_cache) {
+            self.send_compressed_ack(out);
         }
         if self.dack.at.is_some_and(|t| t <= now) {
             self.delack_timer(out);
@@ -349,28 +333,22 @@ impl TcpCb {
                 self.net_stat(m);
             }
         }
-        // A request's SYN-ACK timer has no congestion state (Linux
-        // tcp_syn_ack_timeout); a SYN_SENT or SYN_RECV socket's does
-        let req = self.passive && self.state == TcpState::SynReceived && !self.tfo;
         // A Fast Open child lowers its window at its second timeout
         // (Linux tcp_fastopen_synack_timer)
-        if !req && (!self.tfo || self.live.retransmits.get() == 1) {
+        if !self.tfo || self.live.retransmits.get() == 1 {
             self.enter_loss();
         }
-        // A deferred request waiting for data is not resent, its timer
-        // runs on (Linux reqsk_timer_handler: syn_ack_recalc, before
-        // num_timeout counts this timeout)
-        let resend = !req || self.syn_ack_recalc().1;
         // Linux tcp_update_rto_stats
         self.live.retransmits.set(self.live.retransmits.get() + 1);
         self.stats.rto_count = self.stats.rto_count.wrapping_add(1);
-        if (handshake || self.syn_unacked) && resend {
+        let mut sent = Ok(());
+        if handshake || self.syn_unacked {
             // Closed in SYN_RECEIVED: the SYN-ACK heads the queue and
             // goes alone (a SYN is never collapsed), what follows once
             // it is acked (the loss state resends it)
             self.syn_rtx = handshake || self.syn_rtx;
             self.stats.total_retrans = self.stats.total_retrans.wrapping_add(1);
-            self.syn_rtx(out);
+            sent = self.syn_rtx(out);
             // tcp_retransmit_skb of the SYN: the episode's first stamp,
             // one more retransmission towards undo
             self.rtx_stamp.get_or_insert(now);
@@ -379,10 +357,51 @@ impl TcpCb {
             && !self.syn_unacked
             && let Some(head) = self.rtx_head()
         {
-            self.retransmit_skb(head, 1, now, out);
+            sent = self.retransmit_skb(head, 1, now, out).map(|_| ());
         }
-        self.live.backoff.set(self.live.backoff.get() + 1);
+        if sent == Err(TxErr::Dropped) && !(self.passive && handshake) {
+            // "Let senders fight for local resources conservatively"
+            self.live
+                .tmr
+                .set(Some((Tmr::Rtx, now + RESOURCE_PROBE_INTERVAL)));
+            return;
+        }
+        // Linux tcp_syn_linear_timeouts: a SYN's first timeouts do not
+        // back off
+        if self.state != TcpState::SynSent || self.stats.rto_count > self.cfg.syn_linear_timeouts {
+            self.live.backoff.set(self.live.backoff.get() + 1);
+        }
         self.arm_rtx_clamped(now);
+    }
+
+    /// An ICMP network or host unreachable quoting SND.UNA (Linux
+    /// tcp_ld_RTO_revert, RFC 6069): the path and not congestion lost
+    /// the retransmission, so one step of the backoff is taken back and
+    /// the timer runs from the head's last transmission, resending it
+    /// now if that time is over
+    pub fn rto_revert(&mut self, seq: u32, now: u64, out: &mut Out) {
+        self.tick(now);
+        let backoff = self.live.backoff.get();
+        if seq != self.snd_una || self.tfo || self.live.retransmits.get() == 0 || backoff == 0 {
+            return;
+        }
+        let Some(sent) = self.rtx.first().map(super::cb::skb_mstamp_us) else {
+            return;
+        };
+        self.live.backoff.set(backoff - 1);
+        if self.srtt_us != 0 {
+            self.set_rto();
+        } else {
+            self.live.rto.set(RTO_INIT);
+        }
+        let passed = usecs_to_jiffies(self.tcp_mstamp.saturating_sub(sent));
+        let left = self.rto_cur().saturating_sub(passed);
+        if left > 0 {
+            self.live.tmr.set(Some((Tmr::Rtx, now + left)));
+        } else {
+            self.live.tmr.set(None);
+            self.rtx_timer(now, out);
+        }
     }
 
     /// The receiver shrank its window over data in flight (Linux
@@ -399,7 +418,7 @@ impl TcpCb {
         // Linux tcp_enter_loss, then tcp_retransmit_skb of the head
         self.enter_loss();
         if let Some(head) = self.rtx_head() {
-            self.retransmit_skb(head, 1, now, out);
+            let _ = self.retransmit_skb(head, 1, now, out);
         }
         self.live.backoff.set(self.live.backoff.get() + 1);
         self.arm_rtx_clamped(now);
@@ -434,7 +453,7 @@ impl TcpCb {
     pub(super) fn rtx_synack(&mut self, now: u64, out: &mut Out) {
         self.syn_rtx = true;
         self.stats.total_retrans = self.stats.total_retrans.wrapping_add(1);
-        self.syn_rtx(out);
+        let _ = self.syn_rtx(out);
         self.arm_rtx(now);
     }
 
@@ -471,18 +490,14 @@ impl TcpCb {
         true
     }
 
-    /// Probe timer (Linux tcp_probe_timer / tcp_send_probe0): an open
-    /// window means data held by cork or Nagle: push one segment; a zero
-    /// window is probed, backing off; a peer that never answers is given
-    /// up on
+    /// Probe timer (Linux tcp_probe_timer): an open window means data
+    /// held by cork or Nagle, or that did not get into the device's
+    /// queue: one segment goes; a zero window is probed, backing off; a
+    /// peer that never answers is given up on
     fn probe_timer(&mut self, now: u64, out: &mut Out) {
-        if self.snd_una != self.snd_max || !self.may_send() {
+        if self.snd_una != self.snd_max || !self.may_send() || !self.send_head() {
             self.live.probes.set(0);
             self.probes_tstamp = None;
-            return;
-        }
-        if self.snd_wnd != 0 {
-            self.xmit(now, Push::Force, out);
             return;
         }
         // Linux tcp_probe_timer: TCP_USER_TIMEOUT since the first probe
@@ -511,13 +526,30 @@ impl TcpCb {
             self.timed_out(out);
             return;
         }
-        // Linux tcp_send_probe0
-        self.send_probe(LINUX_MIB_TCPWINPROBE, out);
-        self.live.probes.set(self.live.probes.get() + 1);
-        if self.live.backoff.get() < self.cfg.retries2 {
-            self.live.backoff.set(self.live.backoff.get() + 1);
+        self.send_probe0(now, out);
+    }
+
+    /// Linux tcp_send_probe0: what the window takes or a probe; the next
+    /// one after a backoff, or RESOURCE_PROBE_INTERVAL if this one did
+    /// not get past the device's queue
+    fn send_probe0(&mut self, now: u64, out: &mut Out) {
+        let r = self.write_wakeup(now, LINUX_MIB_TCPWINPROBE, out);
+        if self.packets_out != 0 || !self.send_head() {
+            // Not required any more
+            self.live.probes.set(0);
+            self.live.backoff.set(0);
+            self.probes_tstamp = None;
+            return;
         }
-        let t = self.probe0_when();
+        self.live.probes.set(self.live.probes.get() + 1);
+        let t = if r == Err(TxErr::Dropped) {
+            RESOURCE_PROBE_INTERVAL
+        } else {
+            if self.live.backoff.get() < self.cfg.retries2 {
+                self.live.backoff.set(self.live.backoff.get() + 1);
+            }
+            self.probe0_when()
+        };
         let t = self.clamp_probe0_to_user_timeout(t, now);
         self.live.tmr.set(Some((Tmr::Probe, now + t)));
     }
@@ -614,9 +646,12 @@ impl TcpCb {
                 self.net_stat(LINUX_MIB_TCPABORTONTIMEOUT);
                 return;
             }
-            self.send_probe(LINUX_MIB_TCPKEEPALIVE, out);
-            self.live.probes.set(self.live.probes.get() + 1);
-            self.keep_intvl()
+            if self.write_wakeup(now, LINUX_MIB_TCPKEEPALIVE, out) == Err(TxErr::Dropped) {
+                RESOURCE_PROBE_INTERVAL
+            } else {
+                self.live.probes.set(self.live.probes.get() + 1);
+                self.keep_intvl()
+            }
         } else {
             self.keep_idle() - idle
         };
@@ -641,24 +676,36 @@ pub(super) fn model_timeout(boundary: u32, rto_base: u64) -> u64 {
     }
 }
 
+/// Linux TCP_RESOURCE_PROBE_INTERVAL (HZ / 2), ms: how soon to try again
+/// what the device's queue dropped
+const RESOURCE_PROBE_INTERVAL: u64 = 500;
+
 /// Linux TCP_TIMEOUT_MIN (2 jiffies), ms
-const TIMEOUT_MIN: u64 = 2;
+pub(super) const TIMEOUT_MIN: u64 = 2;
 
 /// Which of a connection's timers a deadline is for
 pub const RTX: usize = 0;
 pub const DELACK: usize = 1;
 pub const KEEPALIVE: usize = 2;
+pub const COMPRESSED: usize = 3;
 
 impl TcpCb {
-    /// The deadlines of the retransmit, delayed ACK and keepalive
-    /// timers (`RTX`, `DELACK`, `KEEPALIVE`; Linux icsk_timeout,
-    /// icsk_ack.timeout, sk_timer's expiry), ms
-    pub fn deadlines(&self) -> [Option<u64>; 3] {
+    /// The deadlines of the retransmit, delayed ACK, keepalive and
+    /// compressed ACK timers (`RTX`, `DELACK`, `KEEPALIVE`, `COMPRESSED`;
+    /// Linux icsk_timeout, icsk_ack.timeout, sk_timer's and
+    /// compressed_ack_timer's expiry), ns
+    pub fn deadlines(&self) -> [Option<u64>; 4] {
         let keep = [self.live.keep_at.get(), self.live.wait_at.get()]
             .into_iter()
             .flatten()
             .min();
-        [self.live.tmr.get().map(|t| t.1), self.dack.at, keep]
+        let ns = |ms: Option<u64>| ms.map(|t| t.saturating_mul(1_000_000));
+        [
+            ns(self.live.tmr.get().map(|t| t.1)),
+            ns(self.dack.at),
+            ns(keep),
+            self.dack.comp_at,
+        ]
     }
 }
 

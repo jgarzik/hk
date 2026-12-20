@@ -14,16 +14,14 @@
 use crate::harness::fail_num;
 use crate::helpers::reap;
 use crate::helpers::{print, println};
-use crate::mm::fork_mm::{join, spawn_thread};
+use crate::thread::Thread;
 use core::sync::atomic::{AtomicI64, Ordering};
 use hk_syscall::{
-    IoVec, sys_close, sys_exit, sys_fork, sys_pause, sys_pipe2, sys_prctl, sys_process_vm_readv,
-    sys_ptrace, sys_read, sys_setresgid, sys_setresuid, sys_wait4, sys_write,
+    IoOut, PR_SET_DUMPABLE, PTRACE_ATTACH, PTRACE_DETACH, Remote, sys_close, sys_exit, sys_fork,
+    sys_pause, sys_pipe2, sys_prctl, sys_process_vm_readv, sys_ptrace, sys_read, sys_setresgid,
+    sys_setresuid, sys_wait4, sys_write,
 };
 
-const PTRACE_ATTACH: i64 = 16;
-const PTRACE_DETACH: i64 = 17;
-const PR_SET_DUMPABLE: i32 = 4;
 const EPERM: i64 = -1;
 const UID: u32 = 1000;
 
@@ -42,13 +40,13 @@ fn kcmp_pidfd_perm() {
     const KCMP_FILE: i32 = 0;
     const KCMP_VM: i32 = 1;
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     // A root process that waits
     let target = sys_fork();
     if target == 0 {
         sys_close(p[1] as u64);
         let mut c = [0u8; 1];
-        sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+        sys_read(p[0] as u64, &mut c);
         sys_exit(0);
     }
     let prober = sys_fork();
@@ -76,25 +74,22 @@ fn kcmp_pidfd_perm() {
         });
     }
     let mut st = 0i32;
-    sys_wait4(prober, &mut st, 0, 0);
+    sys_wait4(prober, Some(&mut st), 0, None);
     sys_close(p[1] as u64);
     sys_close(p[0] as u64);
     let mut t = 0i32;
-    sys_wait4(target, &mut t, 0, 0);
+    sys_wait4(target, Some(&mut t), 0, None);
     print(b"KCMP_PIDFD_GETFD_PERM");
     if st == 0 {
         println(b":OK");
     } else {
-        fail_num(b":FAIL status ", st as i64);
+        fail_num(b":FAIL status ", i64::from(st));
     }
 }
 
 static SIB_RESULT: AtomicI64 = AtomicI64::new(1);
 
-#[repr(C, align(16))]
-struct SibStack([u8; 16384]);
-static mut SIB_STACK: SibStack = SibStack([0; 16384]);
-static mut SIB_CTID: u32 = 0;
+static SIB_THREAD: Thread = Thread::new();
 
 /// Second thread: PTRACE_ATTACH to its own thread group leader
 extern "C" fn sibling(_: u64) -> ! {
@@ -109,13 +104,8 @@ fn own_group(_: u64) -> u64 {
     // Dumpable again after the uid change, so only the thread-group
     // rule can refuse
     sys_prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
-    unsafe {
-        let top = (&raw mut SIB_STACK as *mut u8).add(16384) as u64;
-        let ctid = &raw mut SIB_CTID;
-        core::ptr::write_volatile(ctid, 1);
-        if spawn_thread(top, sibling, 0, ctid) < 0 || !join(ctid) {
-            return 2;
-        }
+    if SIB_THREAD.start(sibling, 0) < 0 || !SIB_THREAD.join() {
+        return 2;
     }
     if SIB_RESULT.load(Ordering::Relaxed) == EPERM {
         0
@@ -129,7 +119,7 @@ fn report(name: &[u8], st: i32, want: i32) {
     if st & 0x7f == 0 && (st >> 8) & 0xff == want {
         println(b":OK");
     } else {
-        fail_num(b":FAIL status ", st as i64);
+        fail_num(b":FAIL status ", i64::from(st));
     }
 }
 
@@ -147,7 +137,7 @@ fn in_prober(f: fn(u64) -> u64, arg: u64) -> i32 {
         sys_exit(f(arg));
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     st
 }
 
@@ -155,18 +145,18 @@ fn in_prober(f: fn(u64) -> u64, arg: u64) -> i32 {
 /// `dumpable` and blocks; it is ready when this returns
 fn target(uid: u32, dumpable: u64) -> i64 {
     let mut ready = [0i32; 2];
-    sys_pipe2(ready.as_mut_ptr(), 0);
+    sys_pipe2(&mut ready, 0);
     let pid = sys_fork();
     if pid == 0 {
         drop_to(uid);
         sys_prctl(PR_SET_DUMPABLE, dumpable, 0, 0, 0);
-        sys_write(ready[1] as u64, b"x".as_ptr(), 1);
+        sys_write(ready[1] as u64, b"x");
         loop {
             sys_pause();
         }
     }
     let mut b = [0u8; 1];
-    sys_read(ready[0] as u64, b.as_mut_ptr(), 1);
+    sys_read(ready[0] as u64, &mut b);
     sys_close(ready[0] as u64);
     sys_close(ready[1] as u64);
     pid
@@ -184,9 +174,9 @@ fn own_child(dumpable: u64) -> u64 {
 /// Probe, as uid 1000, a process of uid 1001
 fn other_uid() -> i32 {
     let t = target(UID + 1, 1);
-    static mut T: i64 = 0;
-    unsafe { T = t };
-    let st = in_prober(|_| attempt(unsafe { T }), 0);
+    static T: AtomicI64 = AtomicI64::new(0);
+    T.store(t, Ordering::Relaxed);
+    let st = in_prober(|_| attempt(T.load(Ordering::Relaxed)), 0);
     reap(t);
     st
 }
@@ -195,15 +185,12 @@ fn other_uid() -> i32 {
 /// are EPERM, 2/3 if they disagree
 fn attempt(pid: i64) -> u64 {
     let mut buf = [0u8; 8];
-    let local = IoVec {
-        iov_base: buf.as_mut_ptr(),
-        iov_len: 8,
-    };
-    let remote = IoVec {
-        iov_base: SECRET.as_ptr(),
-        iov_len: 8,
-    };
-    let vm = sys_process_vm_readv(pid as i32, &local, 1, &remote, 1, 0);
+    let mut local = [IoOut::new(&mut buf)];
+    let remote = [Remote {
+        addr: SECRET.as_ptr() as u64,
+        len: 8,
+    }];
+    let vm = sys_process_vm_readv(pid as i32, &mut local, &remote, 0);
     let at = sys_ptrace(PTRACE_ATTACH, pid, 0, 0);
     if at == 0 {
         sys_ptrace(PTRACE_DETACH, pid, 0, 0);

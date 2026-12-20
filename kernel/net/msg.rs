@@ -14,6 +14,7 @@ use crate::fs::io::import_ubuf;
 use crate::fs::iov::{IoVec, import_iovec};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::syscall::UIO_MAXIOV;
+use crate::net::skb::data::View;
 use crate::task::fdtable::UnusedFd;
 use crate::uaccess::{UserPtr, copy_from_user, copy_to_user};
 use crate::util::error::KernelError;
@@ -264,15 +265,18 @@ impl MsgHdr {
     }
 }
 
-/// Write back recvmsg results into the user msghdr at `p`
+/// Write back recvmsg results into the user msghdr at `p`; no
+/// `namelen` (no name buffer) leaves msg_namelen as it is
 pub fn msghdr_out(
     p: UserPtr<UserMsgHdr>,
-    namelen: u32,
+    namelen: Option<u32>,
     controllen: usize,
     flags: i32,
 ) -> Result<(), KernelError> {
     let a = p.addr();
-    field::<u32>(a, offset_of!(UserMsgHdr, namelen)).write(&namelen)?;
+    if let Some(n) = namelen {
+        field::<u32>(a, offset_of!(UserMsgHdr, namelen)).write(&n)?;
+    }
     field::<u64>(a, offset_of!(UserMsgHdr, controllen)).write(&(controllen as u64))?;
     field::<i32>(a, offset_of!(UserMsgHdr, flags)).write(&flags)?;
     Ok(())
@@ -425,6 +429,20 @@ impl<'a> Dst<'a> {
                 Ok(n)
             }
         }
+    }
+
+    /// [`put`](Self::put) of a packet's bytes, piece by piece (Linux
+    /// skb_copy_datagram_msg)
+    pub fn put_view(&mut self, off: usize, data: View<'_>) -> Result<usize, KernelError> {
+        let mut done = 0;
+        for d in data.pieces() {
+            let n = self.put(off + done, d)?;
+            done += n;
+            if n < d.len() {
+                break;
+            }
+        }
+        Ok(done)
     }
 }
 

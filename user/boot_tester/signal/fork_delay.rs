@@ -11,10 +11,10 @@
 //!   copying page tables before the child joins the group.
 
 use crate::harness::verdict;
+use hk_syscall::Space;
 use hk_syscall::{
-    SigInfo, Timespec, Zeroable, sys_exit, sys_exit_group, sys_fork, sys_kill, sys_mmap,
-    sys_nanosleep, sys_rt_sigpending, sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_setpgid,
-    sys_wait4,
+    SigInfo, Timespec, Zeroable, sys_exit, sys_exit_group, sys_fork, sys_kill, sys_nanosleep,
+    sys_rt_sigpending, sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_setpgid, sys_wait4,
 };
 
 const SIGUSR1: u32 = 10;
@@ -30,8 +30,8 @@ pub fn run_tests() {
         sys_exit_group(run() as u64);
     }
     let mut st = 0i32;
-    sys_wait4(c, &mut st, 0, 0);
-    verdict(b"FORK_PGRP_SIGNAL", st == 0, (st >> 8) as i64);
+    sys_wait4(c, Some(&mut st), 0, None);
+    verdict(b"FORK_PGRP_SIGNAL", st == 0, i64::from(st >> 8));
 }
 
 fn bit(sig: u32) -> u64 {
@@ -43,42 +43,40 @@ fn sleep_us(us: i64) {
         tv_sec: us / 1_000_000,
         tv_nsec: (us % 1_000_000) * 1000,
     };
-    sys_nanosleep(&t, core::ptr::null_mut());
+    sys_nanosleep(&t, None);
 }
 
 fn pending() -> u64 {
     let mut set = 0u64;
-    sys_rt_sigpending(&mut set as *mut u64 as u64, 8);
+    sys_rt_sigpending(&mut set);
     set
 }
 
 /// sigtimedwait for `mask` up to `secs`: the signal or -errno
 fn wait_sig(mask: u64, secs: i64) -> i64 {
-    let ts = [secs, 0i64];
+    let ts = Timespec {
+        tv_sec: secs,
+        tv_nsec: 0,
+    };
     let mut i = SigInfo::zeroed();
-    sys_rt_sigtimedwait(
-        &mask as *const u64 as u64,
-        &mut i as *mut SigInfo as u64,
-        ts.as_ptr() as u64,
-        8,
-    )
+    sys_rt_sigtimedwait(&mask, Some(&mut i), Some(&ts))
 }
 
 /// In a process group of its own, SIGUSR1 and SIGUSR2 blocked: 0 if
 /// every round's earlier children got the signal and at least half the
 /// rounds' in-flight child did, else the failed step
 fn run() -> i32 {
+    let mut vm = Space::new();
     sys_setpgid(0, 0);
     let m = bit(SIGUSR1) | bit(SIGUSR2);
-    sys_rt_sigprocmask(SIG_BLOCK, &m as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_BLOCK, Some(&m), None);
     // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS
-    let a = sys_mmap(0, MAP_BYTES, 3, 0x22, -1, 0);
+    let a = vm.mmap(0, MAP_BYTES, 3, 0x22, -1, 0);
     if a < 0 {
         return 1;
     }
     for off in (0..MAP_BYTES).step_by(4096) {
-        // SAFETY: inside the mapping just made
-        unsafe { core::ptr::write_volatile((a as u64 + off) as *mut u8, 1) };
+        vm.put::<u8>(a as u64 + off, 1);
     }
     let mut hits = 0;
     for r in 0..ROUNDS {
@@ -100,8 +98,8 @@ fn run() -> i32 {
 fn kid() -> ! {
     let r = wait_sig(bit(SIGUSR1) | bit(SIGUSR2), 20);
     sys_exit(match r {
-        r if r == SIGUSR1 as i64 => 1,
-        r if r == SIGUSR2 as i64 => 0,
+        r if r == i64::from(SIGUSR1) => 1,
+        r if r == i64::from(SIGUSR2) => 0,
         _ => 2,
     })
 }
@@ -137,16 +135,16 @@ fn round(r: usize) -> Result<bool, i32> {
     }
     // The sender's kill is over: every child it reached has the signal
     let mut st = 0i32;
-    sys_wait4(sender, &mut st, 0, 0);
+    sys_wait4(sender, Some(&mut st), 0, None);
     let mut got = [false; MAX_KIDS];
     let mut status = [0i32; MAX_KIDS];
     for (k, &c) in kids[..n].iter().enumerate() {
         sys_kill(c, SIGUSR2);
-        sys_wait4(c, &mut st, 0, 0);
+        sys_wait4(c, Some(&mut st), 0, None);
         got[k] = st == 1 << 8;
         status[k] = st;
     }
-    if wait_sig(bit(SIGUSR1), 0) != SIGUSR1 as i64 {
+    if wait_sig(bit(SIGUSR1), 0) != i64::from(SIGUSR1) {
         return Err(2);
     }
     let Some(last) = last else {

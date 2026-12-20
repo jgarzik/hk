@@ -3,17 +3,19 @@
 
 use crate::harness::verdict_detail;
 use crate::helpers::{host_mode, print, print_num, println, skip};
+use crate::path::Path;
+use crate::thread::Thread;
+use core::ffi::CStr;
+use hk_syscall::CLONE_THREAD;
+use hk_syscall::Space;
 use hk_syscall::{
-    CLONE_SIGHAND, CLONE_VM, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MREMAP_FIXED, MREMAP_MAYMOVE,
-    O_RDONLY, P_PID, PROT_NONE, PROT_READ, PROT_WRITE, SigInfo, Timespec, WEXITED, Zeroable,
-    sys_clone, sys_close, sys_execve, sys_exit, sys_fork, sys_getcpu, sys_kill, sys_madvise,
-    sys_mincore, sys_mmap, sys_mprotect, sys_mremap, sys_munmap, sys_nanosleep, sys_open,
-    sys_pread64, sys_read, sys_sched_getaffinity, sys_sched_setaffinity, sys_sched_yield,
-    sys_vfork, sys_wait4, sys_waitid,
+    CLONE_SIGHAND, CLONE_VM, EXEC_STRINGS, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MREMAP_FIXED,
+    MREMAP_MAYMOVE, O_RDONLY, P_PID, PROT_NONE, PROT_READ, PROT_WRITE, SigInfo, Timespec, WEXITED,
+    Zeroable, sys_close, sys_execve, sys_exit, sys_fork, sys_getcpu, sys_kill, sys_mincore,
+    sys_nanosleep, sys_open, sys_pread64, sys_read, sys_sched_getaffinity, sys_sched_setaffinity,
+    sys_sched_yield, sys_vfork, sys_wait4, sys_waitid,
 };
 
-const CLONE_THREAD: u64 = 0x0001_0000;
-const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 const SIGKILL: u32 = 9;
 const PAGE: u64 = 4096;
 const ENOMEM: i64 = -12;
@@ -43,13 +45,13 @@ pub fn run_tests() {
 
 /// Read /proc/meminfo into `buf`; its length (0 on error)
 fn read_meminfo(buf: &mut [u8]) -> usize {
-    let fd = sys_open(b"/proc/meminfo\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/meminfo", O_RDONLY, 0);
     if fd < 0 {
         return 0;
     }
     let mut len = 0;
     while len < buf.len() {
-        let n = sys_read(fd as u64, buf[len..].as_mut_ptr(), (buf.len() - len) as u64);
+        let n = sys_read(fd as u64, &mut buf[len..]);
         if n <= 0 {
             break;
         }
@@ -71,12 +73,12 @@ pub const SI_FREERAM: usize = 40;
 /// A sysinfo RAM field (SI_TOTALRAM, SI_FREERAM) in bytes, 0 on error
 pub fn sysinfo_ram(off: usize) -> u64 {
     let mut si = [0u8; 112];
-    if hk_syscall::sys_sysinfo(si.as_mut_ptr()) != 0 {
+    if hk_syscall::sys_sysinfo(&mut si) != 0 {
         return 0;
     }
     let v = u64::from_ne_bytes(si[off..off + 8].try_into().unwrap());
     let unit = u32::from_ne_bytes(si[104..108].try_into().unwrap()).max(1);
-    v * unit as u64
+    v * u64::from(unit)
 }
 
 /// RAM above which tests skip filling all of it
@@ -104,7 +106,7 @@ pub fn meminfo(key: &[u8]) -> i64 {
     let mut v: i64 = -1;
     for &b in &l[key.len()..] {
         if b.is_ascii_digit() {
-            v = v.max(0) * 10 + (b - b'0') as i64;
+            v = v.max(0) * 10 + i64::from(b - b'0');
         } else if v >= 0 {
             break;
         }
@@ -167,7 +169,7 @@ fn leak(name: &[u8], n: u32, f: fn() -> bool) {
     let before = user_free();
     for i in 0..n {
         if !f() {
-            verdict_detail(name, false, -2 - i as i64);
+            verdict_detail(name, false, -2 - i64::from(i));
             return;
         }
     }
@@ -199,12 +201,13 @@ fn leak(name: &[u8], n: u32, f: fn() -> bool) {
 /// it fills (Linux cpu_fbatches likewise); MADV_COLD drains them all on
 /// hk (lru_add_drain_all) and is harmless on Linux
 fn settle() {
+    let mut vm = Space::new();
     let ts = Timespec {
         tv_sec: 0,
         tv_nsec: 20_000_000,
     };
-    sys_nanosleep(&ts, core::ptr::null_mut());
-    let p = sys_mmap(
+    sys_nanosleep(&ts, None);
+    let p = vm.mmap(
         0,
         PAGE,
         PROT_READ | PROT_WRITE,
@@ -213,10 +216,10 @@ fn settle() {
         0,
     );
     if p > 0 {
-        unsafe { core::ptr::write_volatile(p as *mut u8, 1) };
+        vm.put::<u8>(p as u64, 1);
         const MADV_COLD: i32 = 20;
-        sys_madvise(p as u64, PAGE, MADV_COLD);
-        sys_munmap(p as u64, PAGE);
+        vm.madvise(p as u64, PAGE, MADV_COLD);
+        vm.munmap(p as u64, PAGE);
     }
 }
 
@@ -226,7 +229,7 @@ fn settle() {
 fn reap_ok(pid: i64) -> bool {
     let mut st = 0i32;
     let w = if pid > 0 {
-        sys_wait4(pid, &mut st, 0, 0)
+        sys_wait4(pid, Some(&mut st), 0, None)
     } else {
         pid
     };
@@ -236,16 +239,16 @@ fn reap_ok(pid: i64) -> bool {
         print(b" wait ");
         print_num(w);
         print(b" status ");
-        print_num(st as i64);
+        print_num(i64::from(st));
         println(b"");
     }
     w == pid && pid > 0 && st == 0
 }
 
 /// 64 pages written, then made PROT_NONE: their address
-fn protnone_pages() -> Option<u64> {
+fn protnone_pages(vm: &mut Space) -> Option<u64> {
     let len = 64 * PAGE;
-    let p = sys_mmap(
+    let p = vm.mmap(
         0,
         len,
         PROT_READ | PROT_WRITE,
@@ -257,30 +260,37 @@ fn protnone_pages() -> Option<u64> {
         return None;
     }
     for a in (p as u64..p as u64 + len).step_by(PAGE as usize) {
-        unsafe { core::ptr::write_volatile(a as *mut u8, 1) };
+        vm.put::<u8>(a, 1);
     }
-    (sys_mprotect(p as u64, len, PROT_NONE) == 0).then_some(p as u64)
+    (vm.mprotect(p as u64, len, PROT_NONE) == 0).then_some(p as u64)
 }
 
 /// munmap of a PROT_NONE range gives its pages back
 fn protnone_munmap() -> bool {
-    protnone_pages().is_some_and(|p| sys_munmap(p, 64 * PAGE) == 0)
+    let mut vm = Space::new();
+    protnone_pages(&mut vm).is_some_and(|p| vm.munmap(p, 64 * PAGE) == 0)
 }
 
 /// So does exit
 fn protnone_exit() -> bool {
     let pid = sys_fork();
     if pid == 0 {
-        sys_exit(if protnone_pages().is_some() { 0 } else { 1 });
+        let mut vm = Space::new();
+        sys_exit(if protnone_pages(&mut vm).is_some() {
+            0
+        } else {
+            1
+        });
     }
     reap_ok(pid)
 }
 
 /// A child that touches some memory (stack, a fresh page) and exits
 fn fork_exit() -> bool {
+    let mut vm = Space::new();
     let pid = sys_fork();
     if pid == 0 {
-        let p = sys_mmap(
+        let p = vm.mmap(
             0,
             8 * PAGE,
             PROT_READ | PROT_WRITE,
@@ -289,41 +299,38 @@ fn fork_exit() -> bool {
             0,
         );
         if p > 0 {
-            unsafe { core::ptr::write_volatile(p as *mut u8, 1) };
+            vm.put::<u8>(p as u64, 1);
         }
         sys_exit(0);
     }
     reap_ok(pid)
 }
 
-const BB: &[u8] = b"/bin/busybox\0";
-const ENVP: [*const u8; 1] = [core::ptr::null()];
+const BB: &CStr = c"/bin/busybox";
 
-/// exec `busybox args...` (NUL-terminated), exit 127 if that fails
-fn exec_bb(args: &[&[u8]]) -> ! {
-    let mut argv: [*const u8; 96] = [core::ptr::null(); 96];
-    argv[0] = BB.as_ptr();
-    for (i, a) in args.iter().take(94).enumerate() {
-        argv[i + 1] = a.as_ptr();
-    }
-    sys_execve(BB.as_ptr(), argv.as_ptr(), ENVP.as_ptr());
+/// exec `busybox args...`, exit 127 if that fails
+fn exec_bb(args: &[&CStr]) -> ! {
+    let mut argv = [BB; EXEC_STRINGS];
+    argv[1..=args.len()].copy_from_slice(args);
+    sys_execve(BB, &argv[..=args.len()], &[]);
     sys_exit(127)
 }
 
 fn fork_exec() -> bool {
     let pid = sys_fork();
     if pid == 0 {
-        exec_bb(&[b"true\0"]);
+        exec_bb(&[c"true"]);
     }
     reap_ok(pid)
 }
 
 /// vfork child: shares the parent's address space until its exec
 fn vfork_exec() -> bool {
-    let argv: [*const u8; 3] = [BB.as_ptr(), b"true\0".as_ptr(), core::ptr::null()];
-    let pid = sys_vfork();
+    let argv = [BB, c"true"];
+    // SAFETY: the child execs or exits
+    let pid = unsafe { sys_vfork() };
     if pid == 0 {
-        sys_execve(BB.as_ptr(), argv.as_ptr(), ENVP.as_ptr());
+        sys_execve(BB, &argv, &[]);
         sys_exit(127);
     }
     reap_ok(pid)
@@ -333,12 +340,12 @@ fn vfork_exec() -> bool {
 fn exec_chain() -> bool {
     let pid = sys_fork();
     if pid == 0 {
-        let mut args: [&[u8]; 81] = [b"\0"; 81];
+        let mut args = [c""; 81];
         for i in 0..40 {
-            args[2 * i] = b"env\0";
+            args[2 * i] = c"env";
             args[2 * i + 1] = BB;
         }
-        args[80] = b"true\0";
+        args[80] = c"true";
         exec_bb(&args);
     }
     reap_ok(pid)
@@ -347,23 +354,16 @@ fn exec_chain() -> bool {
 /// A thread is created and exits; its user stack is reused only after
 /// CLONE_CHILD_CLEARTID shows it gone
 fn thread() -> bool {
-    #[repr(C, align(16))]
-    struct Stack([u8; 8192]);
-    static mut STACK: Stack = Stack([0; 8192]);
-    static mut CTID: u32 = 0;
-    let top = unsafe { (&raw mut STACK as *mut u8).add(8192) } as u64;
-    let ctid = &raw mut CTID;
-    unsafe { core::ptr::write_volatile(ctid, 1) };
-    let flags = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD | CLONE_CHILD_CLEARTID;
-    let r = sys_clone(flags, top, 0, ctid as u64, 0);
-    if r == 0 {
-        sys_exit(0); // exit(2): this thread only
+    static THREAD: Thread<8192> = Thread::new();
+    extern "C" fn quit(_: u64) -> ! {
+        sys_exit(0) // exit(2): this thread only
     }
-    if r < 0 {
+    let flags = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
+    if THREAD.start_with(flags, quit, 0, None) < 0 {
         return false;
     }
     let mut spins = 0u32;
-    while unsafe { core::ptr::read_volatile(ctid) } != 0 {
+    while THREAD.running() {
         spins += 1;
         if spins > 1_000_000 {
             return false;
@@ -375,8 +375,9 @@ fn thread() -> bool {
 
 /// 2MB anonymous mapping, every page touched, unmapped
 fn mmap_cycle() -> bool {
+    let mut vm = Space::new();
     let len = 2 << 20;
-    let p = sys_mmap(
+    let p = vm.mmap(
         0,
         len,
         PROT_READ | PROT_WRITE,
@@ -388,15 +389,16 @@ fn mmap_cycle() -> bool {
         return false;
     }
     for off in (0..len).step_by(PAGE as usize) {
-        unsafe { core::ptr::write_volatile((p as u64 + off) as *mut u8, 0x5a) };
+        vm.put::<u8>(p as u64 + off, 0x5a);
     }
-    sys_munmap(p as u64, len) == 0
+    vm.munmap(p as u64, len) == 0
 }
 
 /// One page touched in a 1GB region never used before, then unmapped:
 /// munmap frees the page tables it needed (Linux free_pgtables), so
 /// sparse mappings do not pile up tables
 fn pgtable_cycle() -> bool {
+    let mut vm = Space::new();
     use core::sync::atomic::{AtomicU64, Ordering};
     // A load and a store: no read-modify-write (outline atomics would
     // need getauxval on arm64); one thread runs this
@@ -404,7 +406,7 @@ fn pgtable_cycle() -> bool {
     let gb = NEXT.load(Ordering::Relaxed);
     NEXT.store(gb + 1, Ordering::Relaxed);
     let addr = (1u64 << 40) + gb * (1 << 30);
-    let p = sys_mmap(
+    let p = vm.mmap(
         addr,
         PAGE,
         PROT_READ | PROT_WRITE,
@@ -415,8 +417,8 @@ fn pgtable_cycle() -> bool {
     if p != addr as i64 {
         return false;
     }
-    unsafe { core::ptr::write_volatile(addr as *mut u8, 0x5a) };
-    sys_munmap(addr, PAGE) == 0
+    vm.put::<u8>(addr, 0x5a);
+    vm.munmap(addr, PAGE) == 0
 }
 
 /// A /proc/<pid>/maps fd held across the target's exit reads as empty
@@ -431,58 +433,41 @@ fn maps_after_exit() {
             tv_sec: 30,
             tv_nsec: 0,
         };
-        sys_nanosleep(&ts, core::ptr::null_mut());
+        sys_nanosleep(&ts, None);
         sys_exit(0);
     }
     let path = proc_path(pid, b"maps");
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0) as i32;
+    let fd = sys_open(&path, O_RDONLY, 0) as i32;
     let mut buf = [0u8; 512];
-    let mut read = || sys_pread64(fd, buf.as_mut_ptr(), 512, 0);
+    let mut read = || sys_pread64(fd, &mut buf, 0);
     let live = read();
     sys_kill(pid, SIGKILL);
     let mut info = SigInfo::zeroed();
-    sys_waitid(P_PID, pid as u64, &mut info, WEXITED | WNOWAIT, 0);
+    sys_waitid(P_PID, pid as u64, Some(&mut info), WEXITED | WNOWAIT, None);
     let zombie = read();
-    sys_wait4(pid, core::ptr::null_mut(), 0, 0);
+    sys_wait4(pid, None, 0, None);
     let reaped = read();
     sys_close(fd as u64);
     let bad = match () {
-        _ if fd < 0 => fd as i64,
-        _ if live <= 0 => 1,
-        _ if zombie != 0 => 2,
-        _ if reaped != ESRCH => 3,
-        _ => 0,
+        () if fd < 0 => i64::from(fd),
+        () if live <= 0 => 1,
+        () if zombie != 0 => 2,
+        () if reaped != ESRCH => 3,
+        () => 0,
     };
     verdict_detail(b"MM_LIFE_MAPS_AFTER_EXIT", bad == 0, bad);
 }
 
 /// "/proc/<pid>/<name>\0"
-fn proc_path(pid: i64, name: &[u8]) -> [u8; 48] {
-    let mut digits = [0u8; 20];
-    let mut n = pid;
-    let mut d = 0;
-    loop {
-        digits[d] = b'0' + (n % 10) as u8;
-        d += 1;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    let mut path = [0u8; 48];
-    path[..6].copy_from_slice(b"/proc/");
-    for i in 0..d {
-        path[6 + i] = digits[d - 1 - i];
-    }
-    path[6 + d] = b'/';
-    path[7 + d..7 + d + name.len()].copy_from_slice(name);
-    path
+fn proc_path(pid: i64, name: &[u8]) -> Path {
+    Path::new().with(b"/proc/").with(pid).with(b"/").with(name)
 }
 
 /// munmap of the second page of two keeps the first mapped, with its
 /// data (Linux splits the VMA): mincore 0 on it, ENOMEM on the hole
 fn munmap_partial() {
-    let p = sys_mmap(
+    let mut vm = Space::new();
+    let p = vm.mmap(
         0,
         2 * PAGE,
         PROT_READ | PROT_WRITE,
@@ -495,37 +480,36 @@ fn munmap_partial() {
         return;
     }
     let a = p as u64;
-    unsafe {
-        core::ptr::write_volatile(a as *mut u8, 0x11);
-        core::ptr::write_volatile((a + PAGE) as *mut u8, 0x22);
-    }
-    let r = sys_munmap(a + PAGE, PAGE);
+    vm.put::<u8>(a, 0x11);
+    vm.put::<u8>(a + PAGE, 0x22);
+    let r = vm.munmap(a + PAGE, PAGE);
     let mut vec = [0u8; 1];
-    let first = sys_mincore(a, PAGE, vec.as_mut_ptr());
-    let hole = sys_mincore(a + PAGE, PAGE, vec.as_mut_ptr());
-    let kept = unsafe { core::ptr::read_volatile(a as *const u8) };
+    let first = sys_mincore(a, PAGE, &mut vec);
+    let hole = sys_mincore(a + PAGE, PAGE, &mut vec);
+    let kept = vm.get::<u8>(a);
     let bad = match () {
-        _ if r != 0 => 1,
-        _ if first != 0 => 2,
-        _ if hole != ENOMEM => 3,
-        _ if kept != 0x11 => 4,
-        _ => 0,
+        () if r != 0 => 1,
+        () if first != 0 => 2,
+        () if hole != ENOMEM => 3,
+        () if kept != 0x11 => 4,
+        () => 0,
     };
-    sys_munmap(a, PAGE);
+    vm.munmap(a, PAGE);
     verdict_detail(b"MM_LIFE_MUNMAP_PARTIAL", bad == 0, bad);
 }
 
 /// MAP_FIXED over a written page gives a fresh zero page (the old one
 /// is unmapped, Linux do_mmap -> do_vmi_munmap)
 fn map_fixed_replace() {
+    let mut vm = Space::new();
     let prot = PROT_READ | PROT_WRITE;
-    let p = sys_mmap(0, PAGE, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let p = vm.mmap(0, PAGE, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if p <= 0 {
         verdict_detail(b"MM_LIFE_MAP_FIXED_REPLACE", false, p);
         return;
     }
-    unsafe { core::ptr::write_volatile(p as *mut u8, 0xaa) };
-    let q = sys_mmap(
+    vm.put::<u8>(p as u64, 0xaa);
+    let q = vm.mmap(
         p as u64,
         PAGE,
         prot,
@@ -533,42 +517,41 @@ fn map_fixed_replace() {
         -1,
         0,
     );
-    let v = unsafe { core::ptr::read_volatile(p as *const u8) };
-    sys_munmap(p as u64, PAGE);
-    verdict_detail(b"MM_LIFE_MAP_FIXED_REPLACE", q == p && v == 0, v as i64);
+    let v = vm.get::<u8>(p as u64);
+    vm.munmap(p as u64, PAGE);
+    verdict_detail(b"MM_LIFE_MAP_FIXED_REPLACE", q == p && v == 0, i64::from(v));
 }
 
 /// mremap(MREMAP_FIXED) onto a written page replaces it with the moved
 /// one and leaves a hole behind (Linux mremap_to unmaps the target)
 fn mremap_fixed_replace() {
+    let mut vm = Space::new();
     let prot = PROT_READ | PROT_WRITE;
     let flags = MAP_PRIVATE | MAP_ANONYMOUS;
-    let a = sys_mmap(0, PAGE, prot, flags, -1, 0);
-    let b = sys_mmap(0, PAGE, prot, flags, -1, 0);
+    let a = vm.mmap(0, PAGE, prot, flags, -1, 0);
+    let b = vm.mmap(0, PAGE, prot, flags, -1, 0);
     if a <= 0 || b <= 0 {
         verdict_detail(b"MM_LIFE_MREMAP_FIXED", false, -1);
         return;
     }
-    unsafe {
-        core::ptr::write_volatile(a as *mut u8, 0x11);
-        core::ptr::write_volatile(b as *mut u8, 0x22);
-    }
-    let r = sys_mremap(
+    vm.put::<u8>(a as u64, 0x11);
+    vm.put::<u8>(b as u64, 0x22);
+    let r = vm.mremap(
         a as u64,
         PAGE,
         PAGE,
         MREMAP_MAYMOVE | MREMAP_FIXED,
         b as u64,
     );
-    let v = unsafe { core::ptr::read_volatile(b as *const u8) };
+    let v = vm.get::<u8>(b as u64);
     let mut vec = [0u8; 1];
-    let hole = sys_mincore(a as u64, PAGE, vec.as_mut_ptr());
-    sys_munmap(b as u64, PAGE);
+    let hole = sys_mincore(a as u64, PAGE, &mut vec);
+    vm.munmap(b as u64, PAGE);
     let bad = match () {
-        _ if r != b => 1,
-        _ if v != 0x11 => 2,
-        _ if hole != ENOMEM => 3,
-        _ => 0,
+        () if r != b => 1,
+        () if v != 0x11 => 2,
+        () if hole != ENOMEM => 3,
+        () => 0,
     };
     verdict_detail(b"MM_LIFE_MREMAP_FIXED", bad == 0, bad);
 }
@@ -576,13 +559,13 @@ fn mremap_fixed_replace() {
 /// nr_dentry of /proc/sys/fs/dentry-state once unused dentries and
 /// inodes are dropped (drop_caches 2): what is still referenced
 fn live_dentries() -> i64 {
-    let fd = sys_open(b"/proc/sys/vm/drop_caches\0".as_ptr(), 1, 0); // O_WRONLY
+    let fd = sys_open(c"/proc/sys/vm/drop_caches", 1, 0); // O_WRONLY
     if fd >= 0 {
-        hk_syscall::sys_write(fd as u64, b"2".as_ptr(), 1);
+        hk_syscall::sys_write(fd as u64, b"2");
         sys_close(fd as u64);
     }
     let mut b = [0u8; 128];
-    let n = crate::helpers::read_file(b"/proc/sys/fs/dentry-state\0", &mut b);
+    let n = crate::helpers::read_file(c"/proc/sys/fs/dentry-state", &mut b);
     if n <= 0 {
         return -1;
     }
@@ -610,18 +593,14 @@ impl Slabs {
             name: [[0; 32]; MAX_CACHES],
             active: [0; MAX_CACHES],
         };
-        let fd = sys_open(b"/proc/slabinfo\0".as_ptr(), O_RDONLY, 0);
+        let fd = sys_open(c"/proc/slabinfo", O_RDONLY, 0);
         if fd < 0 {
             return s;
         }
         let mut buf = [0u8; 4096];
         let mut have = 0;
         loop {
-            let n = sys_read(
-                fd as u64,
-                buf[have..].as_mut_ptr(),
-                (buf.len() - have) as u64,
-            );
+            let n = sys_read(fd as u64, &mut buf[have..]);
             if n <= 0 {
                 break;
             }
@@ -698,16 +677,16 @@ fn fork_exec_objects() {
     // only that CPU's per-CPU caches park objects, so the noise stays
     // that of one CPU however many there are
     let mut orig = [0u64; 16];
-    let len = sys_sched_getaffinity(0, core::mem::size_of_val(&orig), orig.as_mut_ptr());
+    let len = sys_sched_getaffinity(0, &mut orig);
     let mut cpu = 0u32;
-    let pinned = len > 0 && sys_getcpu(&mut cpu, core::ptr::null_mut()) >= 0 && {
+    let pinned = len > 0 && sys_getcpu(Some(&mut cpu), None) >= 0 && {
         let mut one = [0u64; 16];
         one[(cpu / 64) as usize % 16] = 1 << (cpu % 64);
-        sys_sched_setaffinity(0, core::mem::size_of_val(&one), one.as_ptr()) == 0
+        sys_sched_setaffinity(0, &one) == 0
     };
     fork_exec_objects_on(NAME, N);
     if pinned {
-        sys_sched_setaffinity(0, len as usize, orig.as_ptr());
+        sys_sched_setaffinity(0, &orig[..len as usize / 8]);
     }
 }
 
@@ -763,9 +742,10 @@ fn fork_exec_objects_on(name: &[u8], n: i64) {
 /// all is unmapped (the second whole): each 2MB page's spare page table
 /// must come back too
 fn thp_cycle() -> bool {
+    let mut vm = Space::new();
     const HUGE: u64 = 2 << 20;
     const MADV_HUGEPAGE: i32 = 14;
-    let raw = sys_mmap(
+    let raw = vm.mmap(
         0,
         3 * HUGE,
         PROT_READ | PROT_WRITE,
@@ -778,30 +758,31 @@ fn thp_cycle() -> bool {
     }
     let raw = raw as u64;
     let p = (raw + HUGE - 1) & !(HUGE - 1);
-    sys_madvise(p, 2 * HUGE, MADV_HUGEPAGE);
-    unsafe { core::ptr::write_volatile(p as *mut u8, 1) };
-    unsafe { core::ptr::write_volatile((p + HUGE) as *mut u8, 1) };
-    sys_munmap(p + HUGE / 2, PAGE);
-    unsafe { core::ptr::write_volatile((p + HUGE - 8) as *mut u8, 2) };
-    sys_munmap(raw, 3 * HUGE) == 0
+    vm.madvise(p, 2 * HUGE, MADV_HUGEPAGE);
+    vm.put::<u8>(p, 1);
+    vm.put::<u8>(p + HUGE, 1);
+    vm.munmap(p + HUGE / 2, PAGE);
+    vm.put::<u8>(p + HUGE - 8, 2);
+    vm.munmap(raw, 3 * HUGE) == 0
 }
 
 /// A child faults in two 2MB pages (where THP is on) and exits with them
 /// mapped: exit frees each one's spare page table too
 fn thp_exit() -> bool {
+    let mut vm = Space::new();
     let pid = sys_fork();
     if pid == 0 {
         const HUGE: u64 = 2 << 20;
         const MADV_HUGEPAGE: i32 = 14;
         let flags = MAP_PRIVATE | MAP_ANONYMOUS;
-        let raw = sys_mmap(0, 3 * HUGE, PROT_READ | PROT_WRITE, flags, -1, 0);
+        let raw = vm.mmap(0, 3 * HUGE, PROT_READ | PROT_WRITE, flags, -1, 0);
         if raw < 0 {
             sys_exit(1);
         }
         let p = (raw as u64 + HUGE - 1) & !(HUGE - 1);
-        sys_madvise(p, 2 * HUGE, MADV_HUGEPAGE);
-        unsafe { core::ptr::write_volatile(p as *mut u8, 1) };
-        unsafe { core::ptr::write_volatile((p + HUGE) as *mut u8, 1) };
+        vm.madvise(p, 2 * HUGE, MADV_HUGEPAGE);
+        vm.put::<u8>(p, 1);
+        vm.put::<u8>(p + HUGE, 1);
         sys_exit(0);
     }
     reap_ok(pid)

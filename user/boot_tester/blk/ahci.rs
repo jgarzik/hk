@@ -1,5 +1,5 @@
-//! End-to-end loadable AHCI/libahci/libata SATA module tests (x86-64 & arm64):
-//! - `modprobe ahci` loads `libata`, `libahci`, `ahci` over `scsi_mod`/`sd_mod`/`sg`
+//! End-to-end loadable AHCI/ata SATA module tests (x86-64 & arm64):
+//! - `modprobe ahci` loads `ata`, `ahci` over `scsi`
 //! - Discovers the ICH9 AHCI SCSI host (`proc_name == "ahci"`), `/dev/sdX`, `/dev/sgN`
 //! - Reads MBR/FAT32 sector 0 and mounts VFAT read-only to verify `HELLO.TXT`
 //! - Multi-sector (8 KiB) write + `fsync` (`SYNCHRONIZE CACHE` -> `FLUSH CACHE EXT`)
@@ -7,29 +7,39 @@
 //! - `SG_IO` SAT-2/SAT-3 commands (`INQUIRY` std + VPD 00/80/83/89, `TEST UNIT READY`,
 //!   `READ CAPACITY (10/16)`, `MODE SENSE (6)`, `ATA PASS-THROUGH (16)` `IDENTIFY DEVICE`
 //!   with `CK_COND` descriptor sense, and invalid CDB `CHECK CONDITION`)
-//! - Module refcount checks (`-EAGAIN`) + clean `rmmod` (`ahci` -> `libahci` -> `libata`)
+//! - Module refcount checks (`-EAGAIN`) + clean `rmmod` (`ahci` -> `ata`)
 //!   + PCI modalias reload + final clean `rmmod`
+//! - On Linux too: a passthrough read that moves less than it declares
 
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
-    O_RDONLY, O_RDWR, Stat, sys_close, sys_delete_module, sys_fsync, sys_ioctl, sys_mkdir,
-    sys_mount, sys_open, sys_pread64, sys_pwrite64, sys_readlink, sys_rmdir, sys_stat, sys_umount2,
+    Deep, O_RDONLY, O_RDWR, Stat, Timespec, cmds, sys_close, sys_delete_module, sys_finit_module,
+    sys_fsync, sys_ioctl_deep, sys_mkdir, sys_mount, sys_nanosleep, sys_open, sys_pread64,
+    sys_pwrite64, sys_readlink, sys_rmdir, sys_stat, sys_umount2,
 };
 
-use crate::harness::{fail_why, pass};
-use crate::helpers::{host_mode, println, read_file, run_modprobe, skip};
+use crate::harness::{R, check, fail_why, pass, report_r};
+use crate::helpers::{host_mode, msleep, println, read_file, run_modprobe, skip};
 use crate::proc::sysfs::each_entry;
 
 const DT_LNK: u8 = 10;
 const EAGAIN: i64 = 11;
+const ENOENT: i64 = 2;
 const MS_RDONLY: u64 = 1;
 
-const SG_IO: u64 = 0x2285;
-const SG_DXFER_NONE: i32 = -1;
-const SG_DXFER_FROM_DEV: i32 = -3;
+// SAFETY: numbers and arguments as in Linux include/uapi/scsi/sg.h
+cmds! {
+    unsafe Ioctl {
+        SG_IO = 0x2285 => Deep<SgIoHdr>;
+    }
+}
+pub const SG_DXFER_NONE: i32 = -1;
+pub const SG_DXFER_FROM_DEV: i32 = -3;
 
 #[repr(C)]
 #[derive(Default)]
-struct SgIoHdr {
+pub struct SgIoHdr {
     interface_id: i32,
     dxfer_direction: i32,
     cmd_len: u8,
@@ -44,7 +54,7 @@ struct SgIoHdr {
     pack_id: i32,
     _pad0: u32,
     usr_ptr: u64,
-    status: u8,
+    pub status: u8,
     masked_status: u8,
     msg_status: u8,
     sb_len_wr: u8,
@@ -56,23 +66,17 @@ struct SgIoHdr {
     _pad1: u32,
 }
 
-fn path<'a>(buf: &'a mut [u8; 256], parts: &[&[u8]]) -> &'a [u8] {
-    let mut n = 0;
-    for p in parts {
-        buf[n..n + p.len()].copy_from_slice(p);
-        n += p.len();
-    }
-    buf[n] = 0;
-    &buf[..=n]
+pub fn path(parts: &[&[u8]]) -> Path<256> {
+    parts.iter().fold(Path::new(), |p, part| p.with(*part))
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
 }
 
-fn stat_exists(p: &[u8]) -> bool {
+fn stat_exists(p: &CStr) -> bool {
     let mut st = Stat::default();
-    sys_stat(p.as_ptr(), &mut st) == 0
+    sys_stat(p, &mut st) == 0
 }
 
 /// Find the first AHCI SCSI host with a disk (a chipset's own AHCI may
@@ -80,14 +84,13 @@ fn stat_exists(p: &[u8]) -> bool {
 /// and their lengths
 fn find_ahci_disk(host: &mut [u8; 32], sd: &mut [u8; 32]) -> Option<(usize, usize)> {
     let mut found = None;
-    each_entry(b"/sys/class/scsi_host\0", &mut |name, ty| {
+    each_entry(c"/sys/class/scsi_host", &mut |name, ty| {
         if found.is_some() || ty != DT_LNK || name.len() >= host.len() {
             return;
         }
-        let mut pb = [0u8; 256];
         let mut val = [0u8; 32];
         let n = read_file(
-            path(&mut pb, &[b"/sys/class/scsi_host/", name, b"/proc_name"]),
+            &path(&[b"/sys/class/scsi_host/", name, b"/proc_name"]),
             &mut val,
         );
         if n > 0
@@ -110,17 +113,12 @@ fn find_ahci_sd(host_name: &[u8], out: &mut [u8; 32]) -> Option<usize> {
     let needle = &needle_buf[..2 + host_name.len()];
 
     let mut found_len = 0usize;
-    each_entry(b"/sys/block\0", &mut |name, ty| {
+    each_entry(c"/sys/block", &mut |name, ty| {
         if found_len != 0 || ty != DT_LNK || !name.starts_with(b"sd") || name.len() >= out.len() {
             return;
         }
-        let mut pb = [0u8; 256];
         let mut lk = [0u8; 256];
-        let n = sys_readlink(
-            path(&mut pb, &[b"/sys/block/", name]).as_ptr(),
-            lk.as_mut_ptr(),
-            lk.len() as u64,
-        );
+        let n = sys_readlink(&path(&[b"/sys/block/", name]), &mut lk);
         if n > 0 && contains(&lk[..n as usize], needle) {
             out[..name.len()].copy_from_slice(name);
             found_len = name.len();
@@ -130,14 +128,9 @@ fn find_ahci_sd(host_name: &[u8], out: &mut [u8; 32]) -> Option<usize> {
 }
 
 /// Resolve `/dev/sgN` for block device `blk` via `/sys/block/<blk>/device/generic`.
-fn find_sg_for_blk<'a>(blk: &[u8], out: &'a mut [u8; 64]) -> Option<&'a [u8]> {
-    let mut pb = [0u8; 256];
+fn find_sg_for_blk(blk: &[u8]) -> Option<Path> {
     let mut lk = [0u8; 256];
-    let n = sys_readlink(
-        path(&mut pb, &[b"/sys/block/", blk, b"/device/generic"]).as_ptr(),
-        lk.as_mut_ptr(),
-        lk.len() as u64,
-    );
+    let n = sys_readlink(&path(&[b"/sys/block/", blk, b"/device/generic"]), &mut lk);
     if n <= 0 {
         return None;
     }
@@ -145,13 +138,11 @@ fn find_sg_for_blk<'a>(blk: &[u8], out: &'a mut [u8; 64]) -> Option<&'a [u8]> {
     if !base.starts_with(b"sg") || base.len() > 16 {
         return None;
     }
-    out[..5].copy_from_slice(b"/dev/");
-    out[5..5 + base.len()].copy_from_slice(base);
-    out[5 + base.len()] = 0;
-    Some(&out[..=5 + base.len()])
+    Some(Path::new().with(b"/dev/").with(base))
 }
 
-fn sg_exec(
+/// SG_IO of `cdb` on `fd`
+pub fn sg_exec(
     fd: i32,
     cdb: &[u8],
     dir: i32,
@@ -159,7 +150,7 @@ fn sg_exec(
     sense: &mut [u8],
 ) -> Result<SgIoHdr, i64> {
     let mut hdr = SgIoHdr {
-        interface_id: b'S' as i32,
+        interface_id: i32::from(b'S'),
         dxfer_direction: dir,
         cmd_len: cdb.len() as u8,
         mx_sb_len: sense.len() as u8,
@@ -174,15 +165,17 @@ fn sg_exec(
         timeout: 5000,
         ..Default::default()
     };
-    let r = sys_ioctl(fd, SG_IO, &raw mut hdr as u64);
+    // SAFETY: every address in the header is 0 or that of a live buffer as long
+    // as the header says
+    let r = unsafe { sys_ioctl_deep(fd, SG_IO, &mut hdr) };
     if r != 0 {
         return Err(r);
     }
     Ok(hdr)
 }
 
-fn verify_sat_sg_io(sg_path: &[u8]) -> Result<(), (&'static [u8], i64)> {
-    let fd = sys_open(sg_path.as_ptr(), O_RDWR, 0);
+fn verify_sat_sg_io(sg_path: &CStr) -> Result<(), (&'static [u8], i64)> {
+    let fd = sys_open(sg_path, O_RDWR, 0);
     if fd < 0 {
         return Err((b"open ahci sg", fd));
     }
@@ -421,40 +414,34 @@ fn verify_sat_sg_io(sg_path: &[u8]) -> Result<(), (&'static [u8], i64)> {
     res
 }
 
-fn verify_disk_io_and_vfat(dev_path: &[u8]) -> Result<(), (&'static [u8], i64)> {
+fn verify_disk_io_and_vfat(dev_path: &CStr) -> Result<(), (&'static [u8], i64)> {
     // 1. Read MBR / FAT32 boot sector (sector 0)
-    let fd = sys_open(dev_path.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(dev_path, O_RDONLY, 0);
     if fd < 0 {
         return Err((b"open ahci disk ro", fd));
     }
     let mut sec0 = [0u8; 512];
-    let n = sys_pread64(fd as i32, sec0.as_mut_ptr(), 512, 0);
+    let n = sys_pread64(fd as i32, &mut sec0, 0);
     let _ = sys_close(fd as u64);
     if n != 512 || sec0[510] != 0x55 || sec0[511] != 0xAA || !contains(&sec0, b"VFAT_TEST") {
         return Err((b"ahci MBR/FAT32 sector0", n));
     }
 
     // 2. Mount VFAT read-only and read HELLO.TXT + TESTDIR/NESTED.TXT
-    const MP: &[u8] = b"/tmp/ahci_vfat\0";
-    let _ = sys_mkdir(MP.as_ptr(), 0o755);
-    let m = sys_mount(
-        dev_path.as_ptr(),
-        MP.as_ptr(),
-        b"vfat\0".as_ptr(),
-        MS_RDONLY,
-        0,
-    );
+    const MP: &CStr = c"/tmp/ahci_vfat";
+    let _ = sys_mkdir(MP, 0o755);
+    let m = sys_mount(Some(dev_path), MP, Some(c"vfat"), MS_RDONLY, None);
     if m != 0 {
-        let _ = sys_rmdir(MP.as_ptr());
+        let _ = sys_rmdir(MP);
         return Err((b"mount vfat on ahci", m));
     }
     let mut fbuf = [0u8; 64];
-    let hn = read_file(b"/tmp/ahci_vfat/HELLO.TXT\0", &mut fbuf);
+    let hn = read_file(c"/tmp/ahci_vfat/HELLO.TXT", &mut fbuf);
     let hello_ok = hn > 0 && contains(&fbuf[..hn as usize], b"Hello from FAT32!");
-    let nn = read_file(b"/tmp/ahci_vfat/TESTDIR/NESTED.TXT\0", &mut fbuf);
+    let nn = read_file(c"/tmp/ahci_vfat/TESTDIR/NESTED.TXT", &mut fbuf);
     let nested_ok = nn > 0 && contains(&fbuf[..nn as usize], b"Nested file content");
-    let um = sys_umount2(MP.as_ptr(), 0);
-    let _ = sys_rmdir(MP.as_ptr());
+    let um = sys_umount2(MP, 0);
+    let _ = sys_rmdir(MP);
     if !hello_ok || !nested_ok || um != 0 {
         return Err((b"vfat files on ahci", um));
     }
@@ -462,13 +449,13 @@ fn verify_disk_io_and_vfat(dev_path: &[u8]) -> Result<(), (&'static [u8], i64)> 
     // 3. Multi-sector (8 KiB = 16 sectors -> 2 PRDT scatter-gather pages) write +
     //    fsync (SYNCHRONIZE CACHE -> FLUSH CACHE EXT) + readback + restore.
     const TEST_OFF: i64 = 960 * 1024;
-    let rw_fd = sys_open(dev_path.as_ptr(), O_RDWR, 0);
+    let rw_fd = sys_open(dev_path, O_RDWR, 0);
     if rw_fd < 0 {
         return Err((b"open ahci disk rw", rw_fd));
     }
     let rw_res = (|| -> Result<(), (&'static [u8], i64)> {
         let mut orig = [0u8; 8192];
-        let r = sys_pread64(rw_fd as i32, orig.as_mut_ptr(), orig.len() as u64, TEST_OFF);
+        let r = sys_pread64(rw_fd as i32, &mut orig, TEST_OFF);
         if r != orig.len() as i64 {
             return Err((b"pread 8K orig", r));
         }
@@ -477,7 +464,7 @@ fn verify_disk_io_and_vfat(dev_path: &[u8]) -> Result<(), (&'static [u8], i64)> 
         for (i, b) in pat.iter_mut().enumerate() {
             *b = ((i * 7 + 0x5A) & 0xFF) as u8;
         }
-        let w = sys_pwrite64(rw_fd as i32, pat.as_ptr(), pat.len() as u64, TEST_OFF);
+        let w = sys_pwrite64(rw_fd as i32, &pat, TEST_OFF);
         if w != pat.len() as i64 {
             return Err((b"pwrite 8K pattern", w));
         }
@@ -487,18 +474,13 @@ fn verify_disk_io_and_vfat(dev_path: &[u8]) -> Result<(), (&'static [u8], i64)> 
         }
 
         let mut verify = [0u8; 8192];
-        let r2 = sys_pread64(
-            rw_fd as i32,
-            verify.as_mut_ptr(),
-            verify.len() as u64,
-            TEST_OFF,
-        );
+        let r2 = sys_pread64(rw_fd as i32, &mut verify, TEST_OFF);
         if r2 != verify.len() as i64 || verify != pat {
             return Err((b"readback 8K mismatch", r2));
         }
 
         // Restore original bytes and flush.
-        let w2 = sys_pwrite64(rw_fd as i32, orig.as_ptr(), orig.len() as u64, TEST_OFF);
+        let w2 = sys_pwrite64(rw_fd as i32, &orig, TEST_OFF);
         if w2 != orig.len() as i64 {
             return Err((b"restore 8K orig", w2));
         }
@@ -514,11 +496,10 @@ fn verify_disk_io_and_vfat(dev_path: &[u8]) -> Result<(), (&'static [u8], i64)> 
 
 fn unload_ahci_stack() -> Result<(), (&'static [u8], i64)> {
     for (m, label) in [
-        (b"ahci\0".as_slice(), b"rmmod ahci".as_slice()),
-        (b"libahci\0".as_slice(), b"rmmod libahci".as_slice()),
-        (b"libata\0".as_slice(), b"rmmod libata".as_slice()),
+        (c"ahci", b"rmmod ahci".as_slice()),
+        (c"ata", b"rmmod ata".as_slice()),
     ] {
-        let r = sys_delete_module(m.as_ptr(), 0);
+        let r = sys_delete_module(m, 0);
         if r != 0 {
             return Err((label, r));
         }
@@ -526,33 +507,173 @@ fn unload_ahci_stack() -> Result<(), (&'static [u8], i64)> {
     Ok(())
 }
 
+/// Load `ahci`, on Linux from the files that its boot script stages: 0, or
+/// the error, ENOENT where there is no such file
+pub fn load_ahci() -> i64 {
+    if !host_mode() {
+        return if run_modprobe(c"ahci") { 0 } else { -1 };
+    }
+    let load = |m: &CStr| {
+        let fd = sys_open(m, O_RDONLY, 0);
+        if fd < 0 {
+            return fd;
+        }
+        let r = sys_finit_module(fd as i32, c"", 0);
+        let _ = sys_close(fd as u64);
+        r
+    };
+    // Built in on arm64 (Ubuntu), for the platform drivers
+    let _ = load(c"/lib/modules/libahci.ko");
+    load(c"/lib/modules/ahci.ko")
+}
+
+/// Unload `ahci` and what it needs: 0, also if it was not loaded, or the
+/// error. Linux's probe of a disk, in the background, holds the module for
+/// a while, so try for 5 seconds at most
+pub fn unload_ahci() -> i64 {
+    let mut r = sys_delete_module(c"ahci", 0);
+    for _ in 0..250 {
+        if r != -EAGAIN {
+            break;
+        }
+        msleep(20);
+        r = sys_delete_module(c"ahci", 0);
+    }
+    let _ = sys_delete_module(if host_mode() { c"libahci" } else { c"ata" }, 0);
+    if r == -ENOENT { 0 } else { r }
+}
+
+/// The test `name`, which is `f` with ahci loaded
+pub fn with_ahci(name: &[u8], f: impl FnOnce() -> R) {
+    match load_ahci() {
+        0 => {}
+        e if host_mode() && e == -ENOENT => return skip(name, b"no ahci module"),
+        e => return fail_why(name, b"load ahci", e),
+    }
+    let r = f();
+    let un = unload_ahci();
+    report_r(name, r.and(check(b"unload ahci", un == 0, un)));
+}
+
+/// The AHCI disk: its host's name, its own, and its sg node
+pub struct AhciDisk {
+    pub host: Path,
+    pub sd: Path,
+    pub sg: Path,
+}
+
+/// The AHCI disk; Linux looks for disks in the background, so wait for it,
+/// 5 seconds at most
+pub fn ahci_disk() -> Option<AhciDisk> {
+    let tick = Timespec {
+        tv_sec: 0,
+        tv_nsec: 20_000_000,
+    };
+    let (mut host, mut sd) = ([0u8; 32], [0u8; 32]);
+    for _ in 0..250 {
+        if let Some((h, n)) = find_ahci_disk(&mut host, &mut sd)
+            && let Some(sg) = find_sg_for_blk(&sd[..n])
+        {
+            return Some(AhciDisk {
+                host: Path::new().with(&host[..h]),
+                sd: Path::new().with(&sd[..n]),
+                sg,
+            });
+        }
+        sys_nanosleep(&tick, None);
+    }
+    None
+}
+
+/// One command on an open of its own (Linux's sg keeps a buffer per open)
+fn sg_once(sg: &CStr, cdb: &[u8], data: &mut [u8]) -> Result<SgIoHdr, i64> {
+    let fd = sys_open(sg, O_RDWR, 0);
+    if fd < 0 {
+        return Err(fd);
+    }
+    let r = sg_exec(fd as i32, cdb, SG_DXFER_FROM_DEV, data, &mut [0u8; 64]);
+    let _ = sys_close(fd as u64);
+    r
+}
+
+/// ATA PASS-THROUGH (16) that declares 8 sectors of data-in
+fn passthru_in(proto: u8, command: u8) -> [u8; 16] {
+    let mut cdb = [0u8; 16];
+    cdb[0] = 0x85;
+    cdb[1] = proto << 1;
+    cdb[2] = 0x0E; // T_DIR=in, BYT_BLOK, T_LENGTH=count
+    cdb[6] = 8;
+    cdb[13] = 0x40;
+    cdb[14] = command;
+    cdb
+}
+
+/// A passthrough command whose opcode moves less data than it declares, or
+/// none, leaves the rest of the buffer as it was or zero: never the data
+/// of an earlier command
+fn check_passthru_short(sg: &CStr) -> Result<(), (&'static [u8], i64)> {
+    const CHECK_POWER_MODE: u8 = 0xE5;
+    const IDENTIFY: u8 = 0xEC;
+    const PIO_IN: u8 = 4;
+    const DMA: u8 = 6;
+    const MARK: u8 = 0xEE;
+    for (proto, command, moved, why) in [
+        (PIO_IN, CHECK_POWER_MODE, 0, b"PIO-in, no data".as_slice()),
+        (DMA, CHECK_POWER_MODE, 0, b"DMA-in, no data"),
+        (PIO_IN, IDENTIFY, 512, b"PIO-in, short"),
+    ] {
+        // READ (10): 8 sectors, the disk's first, which are not all zero
+        let mut old = [0u8; 4096];
+        let h = sg_once(sg, &[0x28, 0, 0, 0, 0, 0, 0, 0, 8, 0], &mut old)
+            .map_err(|e| (&b"READ (10)"[..], e))?;
+        if h.status != 0 || old[moved..].iter().all(|&b| b == 0) {
+            return Err((b"READ (10) data", i64::from(h.status)));
+        }
+        let mut buf = [MARK; 4096];
+        let h = sg_once(sg, &passthru_in(proto, command), &mut buf).map_err(|e| (why, e))?;
+        if h.status != 0 || h.host_status != 0 {
+            return Err((why, i64::from(h.status)));
+        }
+        if let Some(i) = buf[moved..].iter().position(|&b| b != 0 && b != MARK) {
+            return Err((why, (moved + i) as i64));
+        }
+    }
+    Ok(())
+}
+
+fn test_passthru_short() {
+    with_ahci(b"AHCI_PASSTHRU_SHORT", || {
+        let d = ahci_disk().ok_or((&b"no sgN for ahci disk"[..], 0))?;
+        check_passthru_short(&d.sg)
+    });
+}
+
 pub fn run_tests() {
+    test_passthru_short();
+    test_e2e();
+}
+
+fn test_e2e() {
     const N: &[u8] = b"AHCI_E2E";
     if host_mode() {
         return skip(N, b"hk loadable AHCI module stack");
     }
 
-    println(b"=== AHCI / libahci / libata E2E Tests ===");
+    println(b"=== AHCI / ata E2E Tests ===");
 
-    // 1. Load AHCI stack via `modprobe ahci` (resolves ahci -> libahci -> libata -> scsi_mod)
-    if !run_modprobe(b"ahci\0") {
+    // 1. Load AHCI stack via `modprobe ahci` (resolves ahci -> ata -> scsi)
+    if !run_modprobe(c"ahci") {
         return fail_why(N, b"modprobe ahci", -1);
     }
 
     let mut mods = [0u8; 4096];
-    let n = read_file(b"/proc/modules\0", &mut mods);
+    let n = read_file(c"/proc/modules", &mut mods);
     if n <= 0 {
         let _ = unload_ahci_stack();
         return fail_why(N, b"read /proc/modules", n);
     }
     let mtxt = &mods[..n as usize];
-    for req in [
-        b"scsi_mod ".as_slice(),
-        b"sd_mod ".as_slice(),
-        b"libata ".as_slice(),
-        b"libahci ".as_slice(),
-        b"ahci ".as_slice(),
-    ] {
+    for req in [b"scsi ".as_slice(), b"ata ".as_slice(), b"ahci ".as_slice()] {
         if !contains(mtxt, req) {
             let _ = unload_ahci_stack();
             return fail_why(N, b"missing loaded module", req.len() as i64);
@@ -569,78 +690,67 @@ pub fn run_tests() {
     let host_name = &host_buf[..hlen];
     let sd_name = &sd_buf[..sd_len];
 
-    let mut dev_pb = [0u8; 256];
-    let dev_path = path(&mut dev_pb, &[b"/dev/", sd_name]);
+    let dev_path = path(&[b"/dev/", sd_name]);
 
-    let mut sg_buf = [0u8; 64];
-    let Some(sg_path) = find_sg_for_blk(sd_name, &mut sg_buf) else {
+    let Some(sg_path) = find_sg_for_blk(sd_name) else {
         let _ = unload_ahci_stack();
         return fail_why(N, b"no sgN for ahci disk", 0);
     };
 
     // 3. Sector read, VFAT mount/read, 8 KiB write + fsync + readback
-    if let Err((why, v)) = verify_disk_io_and_vfat(dev_path) {
+    if let Err((why, v)) = verify_disk_io_and_vfat(&dev_path) {
         let _ = unload_ahci_stack();
         return fail_why(N, why, v);
     }
 
     // 4. SG_IO SAT-2/SAT-3 tests (INQUIRY, VPD, READ CAPACITY 10/16, MODE SENSE, ATA PT 16)
-    if let Err((why, v)) = verify_sat_sg_io(sg_path) {
+    if let Err((why, v)) = verify_sat_sg_io(&sg_path) {
         let _ = unload_ahci_stack();
         return fail_why(N, why, v);
     }
 
     // 5. Module refcount pinning checks (-EAGAIN)
-    let r = sys_delete_module(b"libata\0".as_ptr(), 0);
+    let r = sys_delete_module(c"ata", 0);
     if r != -EAGAIN {
         let _ = unload_ahci_stack();
-        return fail_why(N, b"libata dep refcnt", r);
+        return fail_why(N, b"ata dep refcnt", r);
     }
-    let r = sys_delete_module(b"libahci\0".as_ptr(), 0);
-    if r != -EAGAIN {
-        let _ = unload_ahci_stack();
-        return fail_why(N, b"libahci dep refcnt", r);
-    }
-    let pin_fd = sys_open(dev_path.as_ptr(), O_RDONLY, 0);
+    let pin_fd = sys_open(&dev_path, O_RDONLY, 0);
     if pin_fd < 0 {
         let _ = unload_ahci_stack();
         return fail_why(N, b"open ahci disk for refcnt", pin_fd);
     }
-    let r = sys_delete_module(b"sd_mod\0".as_ptr(), 0);
+    // An open disk pins its host's driver (Linux scsi_device_get)
+    let r = sys_delete_module(c"ahci", 0);
     let _ = sys_close(pin_fd as u64);
     if r != -EAGAIN {
         let _ = unload_ahci_stack();
-        return fail_why(N, b"sd_mod open refcnt", r);
+        return fail_why(N, b"ahci open refcnt", r);
     }
 
-    // 6. Clean rmmod: ahci -> libahci -> libata
+    // 6. Clean rmmod: ahci -> ata
     if let Err((why, v)) = unload_ahci_stack() {
         return fail_why(N, why, v);
     }
 
-    let mut host_pb = [0u8; 256];
-    let host_sys = path(&mut host_pb, &[b"/sys/class/scsi_host/", host_name]);
-    if stat_exists(host_sys) || stat_exists(dev_path) {
+    let host_sys = path(&[b"/sys/class/scsi_host/", host_name]);
+    if stat_exists(&host_sys) || stat_exists(&dev_path) {
         return fail_why(N, b"ahci sysfs/dev remained after rmmod", 0);
     }
 
-    let n = read_file(b"/proc/modules\0", &mut mods);
+    let n = read_file(c"/proc/modules", &mut mods);
     if n < 0 {
         return fail_why(N, b"read /proc/modules after rmmod", n);
     }
     let mtxt = &mods[..n as usize];
-    for gone in [
-        b"ahci ".as_slice(),
-        b"libahci ".as_slice(),
-        b"libata ".as_slice(),
-    ] {
+    for gone in [b"ahci ".as_slice(), b"ata ".as_slice()] {
         if contains(mtxt, gone) {
             return fail_why(N, b"ahci module remained", gone.len() as i64);
         }
     }
 
     // 7. Reload via PCI class modalias, verify disk reads cleanly, then final clean rmmod
-    if !run_modprobe(b"pci:v00008086d00002922sv00001AF4sd00001100bc01sc06i01\0") {
+    if !run_modprobe(c"pci:v00008086d00002922sv00001AF4sd00001100bc01sc06i01") {
         return fail_why(N, b"modprobe ahci modalias reload", -1);
     }
     let mut host2_buf = [0u8; 32];
@@ -649,15 +759,14 @@ pub fn run_tests() {
         let _ = unload_ahci_stack();
         return fail_why(N, b"no ahci disk after reload", 0);
     };
-    let mut dev2_pb = [0u8; 256];
-    let dev2_path = path(&mut dev2_pb, &[b"/dev/", &sd2_buf[..sd2_len]]);
-    let fd2 = sys_open(dev2_path.as_ptr(), O_RDONLY, 0);
+    let dev2_path = path(&[b"/dev/", &sd2_buf[..sd2_len]]);
+    let fd2 = sys_open(&dev2_path, O_RDONLY, 0);
     if fd2 < 0 {
         let _ = unload_ahci_stack();
         return fail_why(N, b"open ahci disk after reload", fd2);
     }
     let mut sec = [0u8; 512];
-    let nr = sys_pread64(fd2 as i32, sec.as_mut_ptr(), 512, 0);
+    let nr = sys_pread64(fd2 as i32, &mut sec, 0);
     let _ = sys_close(fd2 as u64);
     if nr != 512 || sec[510] != 0x55 || sec[511] != 0xAA {
         let _ = unload_ahci_stack();

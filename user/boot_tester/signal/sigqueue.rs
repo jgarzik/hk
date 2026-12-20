@@ -59,16 +59,22 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println, read_file, skip};
+use crate::thread::Thread;
+use crate::thread::Words;
+use core::sync::atomic::Ordering;
 use hk_syscall::{
-    MqAttr, O_CREAT, O_RDWR, SigEvent, SigVal, Zeroable, sys_mq_notify, sys_mq_open,
-    sys_mq_timedsend, sys_mq_unlink, sys_ptrace,
+    F_SETFL, F_SETOWN, F_SETSIG, MqAttr, O_CREAT, O_RDWR, PR_SET_CHILD_SUBREAPER, PR_SET_PDEATHSIG,
+    PTRACE_CONT, PTRACE_GETSIGINFO, PTRACE_SEIZE, PTRACE_SETSIGINFO, PTRACE_TRACEME, SigEvent,
+    SigVal, Zeroable, sys_mq_notify, sys_mq_open, sys_mq_timedsend, sys_mq_unlink, sys_ptrace,
+    sys_ptrace_raw,
 };
 use hk_syscall::{
-    RLIMIT_SIGPENDING, RLimit, SA_RESTORER, SA_SIGINFO, SFD_NONBLOCK, SIG_DFL, SigInfo, sys_close,
-    sys_exit, sys_fork, sys_getpid, sys_getrlimit, sys_kill, sys_pause, sys_read, sys_rt_sigaction,
-    sys_rt_sigpending, sys_rt_sigprocmask, sys_rt_sigqueueinfo, sys_rt_sigtimedwait, sys_setrlimit,
-    sys_signalfd4, sys_wait4,
+    RLIMIT_SIGPENDING, RLimit, SFD_NONBLOCK, SigInfo, sys_close, sys_exit, sys_fork, sys_getpid,
+    sys_getrlimit, sys_kill, sys_pause, sys_read, sys_rt_sigaction, sys_rt_sigpending,
+    sys_rt_sigprocmask, sys_rt_sigqueueinfo, sys_rt_sigtimedwait, sys_setrlimit, sys_signalfd4,
+    sys_wait4,
 };
+use hk_syscall::{SigAction, SigStack, Timespec};
 
 const SIG_BLOCK: i32 = 0;
 const SIG_SETMASK: i32 = 2;
@@ -123,28 +129,21 @@ fn bit(sig: u32) -> u64 {
 /// Block `mask`, returning the old mask
 fn block(mask: u64) -> u64 {
     let mut old = 0u64;
-    sys_rt_sigprocmask(
-        SIG_BLOCK,
-        &mask as *const u64 as u64,
-        &mut old as *mut u64 as u64,
-        8,
-    );
+    sys_rt_sigprocmask(SIG_BLOCK, Some(&mask), Some(&mut old));
     old
 }
 
 fn setmask(mask: u64) {
-    sys_rt_sigprocmask(SIG_SETMASK, &mask as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_SETMASK, Some(&mask), None);
 }
 
 /// sigtimedwait for `mask` with a timeout in seconds; the signal or -errno
 fn wait_sig(mask: u64, secs: i64, info: &mut SigInfo) -> i64 {
-    let ts = [secs, 0i64];
-    sys_rt_sigtimedwait(
-        &mask as *const u64 as u64,
-        info as *mut SigInfo as u64,
-        ts.as_ptr() as u64,
-        8,
-    )
+    let ts = Timespec {
+        tv_sec: secs,
+        tv_nsec: 0,
+    };
+    sys_rt_sigtimedwait(&mask, Some(info), Some(&ts))
 }
 
 /// rt_sigqueueinfo to self with si_value = `val` (SI_QUEUE)
@@ -155,14 +154,14 @@ fn queue_self(sig: u32, val: i32) -> i64 {
     info.si_pid = sys_getpid() as i32;
     // sigval_t follows si_pid/si_uid in _rt (si_status's slot)
     info.si_status = val;
-    sys_rt_sigqueueinfo(sys_getpid(), sig, &info as *const SigInfo as u64)
+    sys_rt_sigqueueinfo(sys_getpid(), sig, &info)
 }
 
 /// How many `sig` are pending (taken by sigtimedwait until EAGAIN)
 fn drain(sig: u32) -> i64 {
     let mut n = 0;
     let mut info = SigInfo::zeroed();
-    while wait_sig(bit(sig), 0, &mut info) == sig as i64 {
+    while wait_sig(bit(sig), 0, &mut info) == i64::from(sig) {
         n += 1;
     }
     n
@@ -176,7 +175,7 @@ fn num(s: &[u8]) -> (i64, usize) {
         if !c.is_ascii_digit() {
             break;
         }
-        v = v * 10 + (c - b'0') as i64;
+        v = v * 10 + i64::from(c - b'0');
         n += 1;
     }
     (v, n)
@@ -185,7 +184,7 @@ fn num(s: &[u8]) -> (i64, usize) {
 /// /proc/self/status SigQ: (queued, limit), or (-1, -1)
 fn sigq() -> (i64, i64) {
     let mut buf = [0u8; 2048];
-    let n = read_file(b"/proc/self/status\0", &mut buf);
+    let n = read_file(c"/proc/self/status", &mut buf);
     if n <= 0 {
         return (-1, -1);
     }
@@ -291,7 +290,7 @@ fn test_rt_queue() {
     let mut got = [0i32; 3];
     for g in got.iter_mut() {
         let mut info = SigInfo::zeroed();
-        if wait_sig(bit(SIGRT), 0, &mut info) == SIGRT as i64 && info.si_code == SI_QUEUE {
+        if wait_sig(bit(SIGRT), 0, &mut info) == i64::from(SIGRT) && info.si_code == SI_QUEUE {
             *g = info.si_status;
         }
     }
@@ -305,7 +304,7 @@ fn test_rt_queue() {
         print_num(q);
         print(b" values=");
         for g in got {
-            print_num(g as i64);
+            print_num(i64::from(g));
             print(b",");
         }
         print(b" fourth=");
@@ -325,13 +324,13 @@ fn test_legacy_collapse() {
     let mut b = SigInfo::zeroed();
     let second = wait_sig(bit(SIGUSR1), 0, &mut b);
     setmask(old);
-    if first == SIGUSR1 as i64 && a.si_status == 5 && second == EAGAIN {
+    if first == i64::from(SIGUSR1) && a.si_status == 5 && second == EAGAIN {
         pass(b"SIGQUEUE_LEGACY");
     } else {
         print(b"SIGQUEUE_LEGACY:FAIL first=");
         print_num(first);
         print(b" value=");
-        print_num(a.si_status as i64);
+        print_num(i64::from(a.si_status));
         print(b" second=");
         print_num(second);
         println(b"");
@@ -347,20 +346,20 @@ fn test_kill_info() {
     if child == 0 {
         let mut info = SigInfo::zeroed();
         let r = wait_sig(bit(SIGUSR1), 10, &mut info);
-        let ok = r == SIGUSR1 as i64
+        let ok = r == i64::from(SIGUSR1)
             && info.si_code == SI_USER
-            && info.si_pid as i64 == parent
+            && i64::from(info.si_pid) == parent
             && info.si_uid == 0;
         sys_exit(if ok { 0 } else { 1 });
     }
     sys_kill(child, SIGUSR1);
     let mut status = 0i32;
-    sys_wait4(child, &mut status, 0, 0);
+    sys_wait4(child, Some(&mut status), 0, None);
     setmask(old);
     if status == 0 {
         pass(b"SIGQUEUE_KILL_INFO");
     } else {
-        fail_num(b"SIGQUEUE_KILL_INFO:FAIL status=", status as i64);
+        fail_num(b"SIGQUEUE_KILL_INFO:FAIL status=", i64::from(status));
     }
 }
 
@@ -374,11 +373,11 @@ fn test_sigchld_exit() {
     let mut info = SigInfo::zeroed();
     let r = wait_sig(bit(SIGCHLD), 10, &mut info);
     let mut status = 0i32;
-    sys_wait4(child, &mut status, 0, 0);
+    sys_wait4(child, Some(&mut status), 0, None);
     setmask(old);
-    if r == SIGCHLD as i64
+    if r == i64::from(SIGCHLD)
         && info.si_code == CLD_EXITED
-        && info.si_pid as i64 == child
+        && i64::from(info.si_pid) == child
         && info.si_status == 7
     {
         pass(b"SIGQUEUE_SIGCHLD");
@@ -386,11 +385,11 @@ fn test_sigchld_exit() {
         print(b"SIGQUEUE_SIGCHLD:FAIL r=");
         print_num(r);
         print(b" code=");
-        print_num(info.si_code as i64);
+        print_num(i64::from(info.si_code));
         print(b" pid=");
-        print_num(info.si_pid as i64);
+        print_num(i64::from(info.si_pid));
         print(b" status=");
-        print_num(info.si_status as i64);
+        print_num(i64::from(info.si_status));
         println(b"");
     }
 }
@@ -411,8 +410,8 @@ fn test_signalfd_info() {
     sys_kill(sys_getpid(), SIGUSR1);
     let mut a = [0u8; 128];
     let mut b = [0u8; 128];
-    let ra = sys_read(fd as u64, a.as_mut_ptr(), 128);
-    let rb = sys_read(fd as u64, b.as_mut_ptr(), 128);
+    let ra = sys_read(fd as u64, &mut a);
+    let rb = sys_read(fd as u64, &mut b);
     sys_close(fd as u64);
     setmask(old);
     // ssi_signo 0, ssi_code 8, ssi_pid 12, ssi_uid 16, ssi_int 44,
@@ -437,53 +436,40 @@ fn test_signalfd_info() {
         print_num(rb);
         for (n, at) in [(0, 0), (0, 8), (0, 12), (1, 0), (1, 8), (1, 12), (1, 44)] {
             print(b" ");
-            print_num(ssi_u32(if n == 0 { &a } else { &b }, at) as i64);
+            print_num(i64::from(ssi_u32(if n == 0 { &a } else { &b }, at)));
         }
         println(b"");
     }
 }
 
 /// What the SA_SIGINFO handler saw: si_code, si_pid, si_value, calls
-static mut SEEN: [i32; 4] = [0; 4];
+static SEEN: Words<4> = Words::new();
 
-extern "C" fn info_handler(_sig: i32, info: *const SigInfo, _uc: *const u8) {
-    // SAFETY: the kernel passes a valid siginfo; SEEN is only touched
-    // by this thread, the handler running between its own statements
-    unsafe {
-        let i = &*info;
-        let seen = &raw mut SEEN;
-        (*seen)[0] = i.si_code;
-        (*seen)[1] = i.si_pid;
-        (*seen)[2] = i.si_status;
-        (*seen)[3] += 1;
-    }
+extern "C" fn info_handler(_sig: i32, info: &SigInfo, _uc: *mut u8) {
+    let calls = SEEN.get()[3] + 1;
+    let w = |v: i32| v.cast_unsigned().into();
+    SEEN.set([w(info.si_code), w(info.si_pid), w(info.si_status), calls]);
 }
 
 /// An SA_SIGINFO handler of a queued RT signal gets its info
 fn test_handler_info() {
     let sig = SIGRT + 1;
-    let act: [u64; 4] = [
-        info_handler as *const () as u64,
-        SA_SIGINFO | SA_RESTORER,
-        crate::signal::signals::restorer_addr(),
-        0,
-    ];
-    let dfl: [u64; 4] = [SIG_DFL, 0, 0, 0];
+    let act = SigAction::info(info_handler, 0);
+    let dfl = SigAction::DFL;
     let old = block(bit(sig));
-    let r = sys_rt_sigaction(sig, act.as_ptr() as u64, 0, 8);
+    let r = sys_rt_sigaction(sig, Some(&act), None);
     queue_self(sig, 1234);
     // Unblocked, it is delivered on the way out of this syscall
     setmask(old);
-    sys_rt_sigaction(sig, dfl.as_ptr() as u64, 0, 8);
-    // SAFETY: the handler has run (or not); nothing else writes SEEN
-    let seen = unsafe { core::ptr::read_volatile(&raw const SEEN) };
+    sys_rt_sigaction(sig, Some(&dfl), None);
+    let seen = SEEN.get().map(|v| v as i32);
     let me = sys_getpid() as i32;
     if r == 0 && seen == [SI_QUEUE, me, 1234, 1] {
         pass(b"SIGQUEUE_HANDLER_INFO");
     } else {
         print(b"SIGQUEUE_HANDLER_INFO:FAIL seen=");
         for v in seen {
-            print_num(v as i64);
+            print_num(i64::from(v));
             print(b",");
         }
         println(b"");
@@ -494,9 +480,9 @@ fn test_handler_info() {
 /// info is SI_MESGQ from this process with that value
 fn test_mq_info() {
     const SI_MESGQ: i32 = -3;
-    let name = b"sigqueue_mq\0";
+    let name = c"sigqueue_mq";
     let attr = MqAttr::new(4, 16);
-    let fd = sys_mq_open(name.as_ptr(), O_RDWR as i32 | O_CREAT as i32, 0o600, &attr) as i32;
+    let fd = sys_mq_open(name, O_RDWR as i32 | O_CREAT as i32, 0o600, Some(&attr)) as i32;
     let old = block(bit(SIGRT));
     let sev = SigEvent {
         sigev_value: SigVal { sival_int: 777 },
@@ -504,26 +490,26 @@ fn test_mq_info() {
         sigev_notify: 0, // SIGEV_SIGNAL
         ..SigEvent::default()
     };
-    let n = sys_mq_notify(fd, &sev);
+    let n = sys_mq_notify(fd, Some(&sev));
     let msg = *b"hi";
-    let snd = sys_mq_timedsend(fd, msg.as_ptr(), 2, 0, core::ptr::null());
+    let snd = sys_mq_timedsend(fd, &msg, 0, None);
     let mut info = SigInfo::zeroed();
     let r = wait_sig(bit(SIGRT), 1, &mut info);
     setmask(old);
     sys_close(fd as u64);
-    sys_mq_unlink(name.as_ptr());
+    sys_mq_unlink(name);
     if fd >= 0
         && n == 0
         && snd == 0
-        && r == SIGRT as i64
+        && r == i64::from(SIGRT)
         && info.si_code == SI_MESGQ
-        && info.si_pid as i64 == sys_getpid()
+        && i64::from(info.si_pid) == sys_getpid()
         && info.si_status == 777
     {
         pass(b"SIGQUEUE_MQ_INFO");
     } else {
         print(b"SIGQUEUE_MQ_INFO:FAIL fd=");
-        print_num(fd as i64);
+        print_num(i64::from(fd));
         print(b" notify=");
         print_num(n);
         print(b" send=");
@@ -531,9 +517,9 @@ fn test_mq_info() {
         print(b" r=");
         print_num(r);
         print(b" code=");
-        print_num(info.si_code as i64);
+        print_num(i64::from(info.si_code));
         print(b" value=");
-        print_num(info.si_status as i64);
+        print_num(i64::from(info.si_status));
         println(b"");
     }
 }
@@ -541,7 +527,6 @@ fn test_mq_info() {
 /// A PTRACE_TRACEME child stops on its SIGSTOP: the tracer's SIGCHLD is
 /// CLD_TRAPPED with the child's pid and SIGSTOP as status
 fn test_trapped_info() {
-    const PTRACE_TRACEME: i64 = 0;
     const SIGSTOP: u32 = 19;
     const SIGKILL: u32 = 9;
     const CLD_TRAPPED: i32 = 4;
@@ -556,14 +541,14 @@ fn test_trapped_info() {
     let r = wait_sig(bit(SIGCHLD), 10, &mut info);
     sys_kill(child, SIGKILL);
     let mut st = 0i32;
-    sys_wait4(child, &mut st, 0, 0);
+    sys_wait4(child, Some(&mut st), 0, None);
     // The kill's SIGCHLD, if any, is not this test's
     let mut rest = SigInfo::zeroed();
     wait_sig(bit(SIGCHLD), 0, &mut rest);
     setmask(old);
-    if r == SIGCHLD as i64
+    if r == i64::from(SIGCHLD)
         && info.si_code == CLD_TRAPPED
-        && info.si_pid as i64 == child
+        && i64::from(info.si_pid) == child
         && info.si_status == SIGSTOP as i32
     {
         pass(b"SIGQUEUE_TRAPPED_INFO");
@@ -571,11 +556,11 @@ fn test_trapped_info() {
         print(b"SIGQUEUE_TRAPPED_INFO:FAIL r=");
         print_num(r);
         print(b" code=");
-        print_num(info.si_code as i64);
+        print_num(i64::from(info.si_code));
         print(b" pid=");
-        print_num(info.si_pid as i64);
+        print_num(i64::from(info.si_pid));
         print(b" status=");
-        print_num(info.si_status as i64);
+        print_num(i64::from(info.si_status));
         println(b"");
     }
 }
@@ -585,7 +570,6 @@ fn test_trapped_info() {
 /// section): SIGKILL a pausing child, or a traced one in its stop, then
 /// wait4; SIGCHLD is pending at once, every round
 fn test_sigchld_at_reap() {
-    const PTRACE_TRACEME: i64 = 0;
     const SIGSTOP: u32 = 19;
     const SIGKILL: u32 = 9;
     const ROUNDS: i64 = 40;
@@ -610,12 +594,12 @@ fn test_sigchld_at_reap() {
             }
             sys_kill(child, SIGKILL);
             let mut st = 0i32;
-            sys_wait4(child, &mut st, 0, 0);
-            if wait_sig(bit(SIGCHLD), 0, &mut info) != SIGCHLD as i64 {
-                missed[traced as usize] += 1;
+            sys_wait4(child, Some(&mut st), 0, None);
+            if wait_sig(bit(SIGCHLD), 0, &mut info) != i64::from(SIGCHLD) {
+                missed[usize::from(traced)] += 1;
             }
             // Nothing of this round stays pending for the next
-            while wait_sig(bit(SIGCHLD), 0, &mut info) == SIGCHLD as i64 {}
+            while wait_sig(bit(SIGCHLD), 0, &mut info) == i64::from(SIGCHLD) {}
         }
     }
     setmask(old);
@@ -634,7 +618,7 @@ fn test_sigchld_at_reap() {
 
 fn pending() -> u64 {
     let mut set = 0u64;
-    sys_rt_sigpending(&mut set as *mut u64 as u64, 8);
+    sys_rt_sigpending(&mut set);
     set
 }
 
@@ -642,7 +626,6 @@ fn pending() -> u64 {
 /// and SIG_DFL on SIGCHLD discard both (SigQ drops by the two), the
 /// blocked SIGUSR1 stays
 fn test_ignore_flush() {
-    const SIG_IGN: u64 = 1;
     let mask = bit(SIGRT) | bit(SIGUSR1) | bit(SIGCHLD);
     let old = block(mask);
     let (q0, _) = sigq();
@@ -651,11 +634,11 @@ fn test_ignore_flush() {
     sys_kill(sys_getpid(), SIGUSR1);
     sys_kill(sys_getpid(), SIGCHLD);
     let before = pending() & mask;
-    let ign: [u64; 4] = [SIG_IGN, 0, 0, 0];
-    let dfl: [u64; 4] = [SIG_DFL, 0, 0, 0];
-    sys_rt_sigaction(SIGRT, ign.as_ptr() as u64, 0, 8);
-    sys_rt_sigaction(SIGRT, dfl.as_ptr() as u64, 0, 8);
-    sys_rt_sigaction(SIGCHLD, dfl.as_ptr() as u64, 0, 8);
+    let ign = SigAction::IGN;
+    let dfl = SigAction::DFL;
+    sys_rt_sigaction(SIGRT, Some(&ign), None);
+    sys_rt_sigaction(SIGRT, Some(&dfl), None);
+    sys_rt_sigaction(SIGCHLD, Some(&dfl), None);
     let after = pending() & mask;
     let q = sigq().0 - q0;
     let usr1 = drain(SIGUSR1);
@@ -676,13 +659,12 @@ fn test_ignore_flush() {
 /// The second thread once the main thread has exited: a blocked
 /// process-directed SIGUSR1 is pending, SIG_IGN discards it
 extern "C" fn ign_after_leader(_: u64) -> ! {
-    const SIG_IGN: u64 = 1;
     sleep_ms(100);
     block(bit(SIGUSR1));
     sys_kill(sys_getpid(), SIGUSR1);
     let before = pending() & bit(SIGUSR1);
-    let ign: [u64; 4] = [SIG_IGN, 0, 0, 0];
-    sys_rt_sigaction(SIGUSR1, ign.as_ptr() as u64, 0, 8);
+    let ign = SigAction::IGN;
+    sys_rt_sigaction(SIGUSR1, Some(&ign), None);
     let after = pending() & bit(SIGUSR1);
     let code = match (before != 0, after == 0) {
         (true, true) => 0,
@@ -698,30 +680,21 @@ extern "C" fn ign_after_leader(_: u64) -> ! {
 fn test_ignore_flush_no_leader() {
     let child = sys_fork();
     if child == 0 {
-        // SAFETY: the thread's own stack and tid word, used by it alone
-        unsafe {
-            let top = (&raw mut GROUP_STACK as *mut u8).add(16384) as u64;
-            let ctid = &raw mut GROUP_CTID;
-            core::ptr::write_volatile(ctid, 1);
-            crate::mm::fork_mm::spawn_thread(top, ign_after_leader, 0, ctid);
-        }
+        GROUP_THREAD.start(ign_after_leader, 0);
         sys_exit(0);
     }
     let mut st = 0i32;
-    sys_wait4(child, &mut st, 0, 0);
+    sys_wait4(child, Some(&mut st), 0, None);
     if st == 0 {
         pass(b"SIGQUEUE_IGN_FLUSH_NO_LEADER");
     } else {
-        fail_num(b"SIGQUEUE_IGN_FLUSH_NO_LEADER:FAIL status=", st as i64);
+        fail_num(b"SIGQUEUE_IGN_FLUSH_NO_LEADER:FAIL status=", i64::from(st));
     }
 }
 
 static GROUP_GOT: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
 static GROUP_UP: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
-static mut GROUP_CTID: u32 = 0;
-#[repr(C, align(16))]
-struct GroupStack([u8; 16384]);
-static mut GROUP_STACK: GroupStack = GroupStack([0; 16384]);
+static GROUP_THREAD: Thread = Thread::new();
 
 extern "C" fn group_handler(_: i32) {
     GROUP_GOT.store(
@@ -734,14 +707,13 @@ extern "C" fn group_handler(_: i32) {
 /// ran. Not sigsuspend: the signal may land between the check and the
 /// call (it is unblocked), and the thread would then sleep for good.
 extern "C" fn group_waiter(_: u64) -> ! {
-    use core::sync::atomic::Ordering;
     GROUP_UP.store(hk_syscall::sys_gettid(), Ordering::Release);
     while GROUP_GOT.load(Ordering::Acquire) == 0 {
         let ts = hk_syscall::Timespec {
             tv_sec: 0,
             tv_nsec: 10_000_000,
         };
-        hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+        hk_syscall::sys_nanosleep(&ts, None);
     }
     sys_exit(0)
 }
@@ -749,23 +721,11 @@ extern "C" fn group_waiter(_: u64) -> ! {
 /// In a child: the leader blocks SIGUSR1, a second thread does not;
 /// kill() of the process runs the handler on that thread
 fn test_group_thread() {
-    use core::sync::atomic::Ordering;
     let child = sys_fork();
     if child == 0 {
-        let act: [u64; 4] = [
-            group_handler as *const () as u64,
-            SA_RESTORER,
-            crate::signal::signals::restorer_addr(),
-            0,
-        ];
-        sys_rt_sigaction(SIGUSR1, act.as_ptr() as u64, 0, 8);
-        // SAFETY: the thread's own stack and tid word, used by it alone
-        let tid = unsafe {
-            let top = (&raw mut GROUP_STACK as *mut u8).add(16384) as u64;
-            let ctid = &raw mut GROUP_CTID;
-            core::ptr::write_volatile(ctid, 1);
-            crate::mm::fork_mm::spawn_thread(top, group_waiter, 0, ctid)
-        };
+        let act = SigAction::new(group_handler, 0);
+        sys_rt_sigaction(SIGUSR1, Some(&act), None);
+        let tid = GROUP_THREAD.start(group_waiter, 0);
         block(bit(SIGUSR1));
         while GROUP_UP.load(Ordering::Acquire) == 0 {
             hk_syscall::sys_sched_yield();
@@ -778,16 +738,15 @@ fn test_group_thread() {
             }
             hk_syscall::sys_sched_yield();
         }
-        let ok = GROUP_GOT.load(Ordering::Acquire) == tid
-            && crate::mm::fork_mm::join(&raw mut GROUP_CTID);
+        let ok = GROUP_GOT.load(Ordering::Acquire) == tid && GROUP_THREAD.join();
         hk_syscall::sys_exit_group(if ok { 0 } else { 1 });
     }
     let mut st = 0i32;
-    sys_wait4(child, &mut st, 0, 0);
+    sys_wait4(child, Some(&mut st), 0, None);
     if st == 0 {
         pass(b"SIGQUEUE_GROUP_THREAD");
     } else {
-        fail_num(b"SIGQUEUE_GROUP_THREAD:FAIL status=", st as i64);
+        fail_num(b"SIGQUEUE_GROUP_THREAD:FAIL status=", i64::from(st));
     }
 }
 
@@ -800,7 +759,7 @@ fn ts(sec: i64, nsec: i64) -> hk_syscall::Timespec {
 
 fn sleep_ms(ms: i64) {
     let t = ts(ms / 1000, (ms % 1000) * 1_000_000);
-    hk_syscall::sys_nanosleep(&t, core::ptr::null_mut());
+    hk_syscall::sys_nanosleep(&t, None);
 }
 
 /// timer_create on CLOCK_MONOTONIC signalling `sig` with `value` (as
@@ -814,7 +773,7 @@ fn timer(sig: u32, value: i32, notify: i32, tid: i32) -> i32 {
         ..SigEvent::default()
     };
     let mut id = -1i32;
-    let r = hk_syscall::sys_timer_create(1, &sev, &mut id);
+    let r = hk_syscall::sys_timer_create(1, Some(&sev), &mut id);
     if r < 0 { r as i32 } else { id }
 }
 
@@ -823,7 +782,7 @@ fn arm(id: i32, value_ms: i64, interval_ms: i64) {
         it_interval: ts(0, interval_ms * 1_000_000),
         it_value: ts(0, value_ms * 1_000_000),
     };
-    hk_syscall::sys_timer_settime(id, 0, &spec, core::ptr::null_mut());
+    hk_syscall::sys_timer_settime(id, 0, &spec, None);
 }
 
 /// si_tid (offset 16) and si_overrun (20) of a timer's siginfo
@@ -848,28 +807,28 @@ fn test_timer_info() {
     hk_syscall::sys_timer_delete(a);
     hk_syscall::sys_timer_delete(b);
     setmask(old);
-    let ok_a = ra == SIGRT as i64
+    let ok_a = ra == i64::from(SIGRT)
         && ia.si_code == SI_TIMER
         && tid_overrun(&ia) == (a, 0)
         && ia.si_status == 4242;
-    let ok_b = rb == (SIGRT + 1) as i64 && ib.si_code == SI_TIMER && ib.si_status == 77;
+    let ok_b = rb == i64::from(SIGRT + 1) && ib.si_code == SI_TIMER && ib.si_status == 77;
     if a >= 0 && b >= 0 && ok_a && ok_b {
         pass(b"SIGQUEUE_TIMER_INFO");
     } else {
         print(b"SIGQUEUE_TIMER_INFO:FAIL ids=");
-        print_num(a as i64);
+        print_num(i64::from(a));
         print(b",");
-        print_num(b as i64);
+        print_num(i64::from(b));
         print(b" r=");
         print_num(ra);
         print(b",");
         print_num(rb);
         print(b" code=");
-        print_num(ia.si_code as i64);
+        print_num(i64::from(ia.si_code));
         print(b" tid=");
-        print_num(tid_overrun(&ia).0 as i64);
+        print_num(i64::from(tid_overrun(&ia).0));
         print(b" value=");
-        print_num(ia.si_status as i64);
+        print_num(i64::from(ia.si_status));
         println(b"");
     }
 }
@@ -900,7 +859,7 @@ fn test_timer_overrun() {
     let get = hk_syscall::sys_timer_getoverrun(id);
     let mut again = 0i64;
     let mut j = SigInfo::zeroed();
-    while again < 50 && wait_sig(bit(SIGRT), 0, &mut j) == SIGRT as i64 {
+    while again < 50 && wait_sig(bit(SIGRT), 0, &mut j) == i64::from(SIGRT) {
         again += 1;
     }
     let periods = (mono_ms() - t0) / 10 + 1;
@@ -908,13 +867,17 @@ fn test_timer_overrun() {
     let mut k = SigInfo::zeroed();
     wait_sig(bit(SIGRT), 0, &mut k);
     setmask(old);
-    if r == SIGRT as i64 && (5..=20).contains(&over) && get == over as i64 && again <= periods {
+    if r == i64::from(SIGRT)
+        && (5..=20).contains(&over)
+        && get == i64::from(over)
+        && again <= periods
+    {
         pass(b"SIGQUEUE_TIMER_OVERRUN");
     } else {
         print(b"SIGQUEUE_TIMER_OVERRUN:FAIL r=");
         print_num(r);
         print(b" overrun=");
-        print_num(over as i64);
+        print_num(i64::from(over));
         print(b" getoverrun=");
         print_num(get);
         print(b" again=");
@@ -963,18 +926,17 @@ fn test_timer_drop() {
 /// posixtimer_sig_unignore queues it with its old it_sigqueue_seq and
 /// the dequeue drops it; before, settime cancelled the ignored timer)
 fn test_timer_unignore() {
-    const SIG_IGN: u64 = 1;
-    let ign: [u64; 4] = [SIG_IGN, 0, 0, 0];
-    let dfl: [u64; 4] = [SIG_DFL, 0, 0, 0];
+    let ign = SigAction::IGN;
+    let dfl = SigAction::DFL;
     let old = block(0);
     setmask(old & !bit(SIGRT));
-    sys_rt_sigaction(SIGRT, ign.as_ptr() as u64, 0, 8);
+    sys_rt_sigaction(SIGRT, Some(&ign), None);
     let id = timer(SIGRT, 1, 0, 0);
     arm(id, 5, 5);
     sleep_ms(30);
     arm(id, 0, 0);
     block(bit(SIGRT));
-    sys_rt_sigaction(SIGRT, dfl.as_ptr() as u64, 0, 8);
+    sys_rt_sigaction(SIGRT, Some(&dfl), None);
     let mut i = SigInfo::zeroed();
     let r = wait_sig(bit(SIGRT), 0, &mut i);
     hk_syscall::sys_timer_delete(id);
@@ -984,7 +946,7 @@ fn test_timer_unignore() {
         pass(b"SIGQUEUE_TIMER_UNIGNORE");
     } else {
         print(b"SIGQUEUE_TIMER_UNIGNORE:FAIL id=");
-        print_num(id as i64);
+        print_num(i64::from(id));
         print(b" r=");
         print_num(r);
         println(b"");
@@ -994,12 +956,9 @@ fn test_timer_unignore() {
 /// A pipe whose writes send SIGCONT to this process (O_ASYNC,
 /// F_SETOWN, F_SETSIG): its fds
 fn sigcont_pipe() -> [i32; 2] {
-    const F_SETFL: i32 = 4;
-    const F_SETOWN: i32 = 8;
-    const F_SETSIG: i32 = 10;
     const O_ASYNC: u64 = 0o20000;
     let mut p = [-1i32; 2];
-    hk_syscall::sys_pipe2(p.as_mut_ptr(), 0);
+    hk_syscall::sys_pipe2(&mut p, 0);
     hk_syscall::sys_fcntl(p[0], F_SETOWN, sys_getpid() as u64);
     hk_syscall::sys_fcntl(p[0], F_SETSIG, 18);
     hk_syscall::sys_fcntl(p[0], F_SETFL, O_ASYNC);
@@ -1010,9 +969,9 @@ fn sigcont_pipe() -> [i32; 2] {
 /// the write (Linux pipe_write -> kill_fasync), then the byte is taken
 fn poke(p: &[i32; 2]) {
     let b = [0u8];
-    hk_syscall::sys_write(p[1] as u64, b.as_ptr(), 1);
+    hk_syscall::sys_write(p[1] as u64, &b[..1]);
     let mut r = [0u8];
-    sys_read(p[0] as u64, r.as_mut_ptr(), 1);
+    sys_read(p[0] as u64, &mut r[..1]);
 }
 
 /// SIGTSTP (blocked) from a 5 ms interval timer, flushed by the SIGCONT
@@ -1036,7 +995,7 @@ fn test_timer_flush_sigio() {
     arm(id, 5, 0);
     let mut i = SigInfo::zeroed();
     let r = wait_sig(bit(SIGTSTP), 2, &mut i);
-    let again = r == SIGTSTP as i64 && i.si_code == SI_TIMER && i.si_status == 7;
+    let again = r == i64::from(SIGTSTP) && i.si_code == SI_TIMER && i.si_status == 7;
     // Deleted with its signal queued, then flushed
     arm(id, 5, 0);
     sleep_ms(30);
@@ -1069,7 +1028,7 @@ fn test_itimer_real() {
         it_interval: tv(10_000),
         it_value: tv(10_000),
     };
-    hk_syscall::sys_setitimer(0, &it, core::ptr::null_mut());
+    hk_syscall::sys_setitimer(0, Some(&it), None);
     let mut a = SigInfo::zeroed();
     let ra = wait_sig(bit(SIGALRM), 2, &mut a);
     let mut b = SigInfo::zeroed();
@@ -1078,11 +1037,11 @@ fn test_itimer_real() {
         it_interval: tv(0),
         it_value: tv(0),
     };
-    hk_syscall::sys_setitimer(0, &off, core::ptr::null_mut());
+    hk_syscall::sys_setitimer(0, Some(&off), None);
     let mut c = SigInfo::zeroed();
     wait_sig(bit(SIGALRM), 0, &mut c);
     setmask(old);
-    if ra == SIGALRM as i64 && a.si_code == SI_KERNEL && rb == SIGALRM as i64 {
+    if ra == i64::from(SIGALRM) && a.si_code == SI_KERNEL && rb == i64::from(SIGALRM) {
         pass(b"SIGQUEUE_ITIMER_REAL");
     } else {
         print(b"SIGQUEUE_ITIMER_REAL:FAIL r=");
@@ -1090,7 +1049,7 @@ fn test_itimer_real() {
         print(b",");
         print_num(rb);
         print(b" code=");
-        print_num(a.si_code as i64);
+        print_num(i64::from(a.si_code));
         println(b"");
     }
 }
@@ -1102,38 +1061,32 @@ fn child_exits_wait() -> (i64, i64) {
         sys_exit(3);
     }
     let mut st = 0i32;
-    (c, sys_wait4(c, &mut st, 0, 0))
+    (c, sys_wait4(c, Some(&mut st), 0, None))
 }
 
 /// SIGCHLD ignored: the child is gone without a zombie (ECHILD); with
 /// SA_NOCLDWAIT and a handler, SIGCHLD (CLD_EXITED) still comes and the
 /// child is reaped too
 fn test_autoreap() {
-    const SIG_IGN: u64 = 1;
     const SA_NOCLDWAIT: u64 = 2;
     const ECHILD: i64 = -10;
-    let ign: [u64; 4] = [SIG_IGN, 0, 0, 0];
-    let dfl: [u64; 4] = [SIG_DFL, 0, 0, 0];
-    sys_rt_sigaction(SIGCHLD, ign.as_ptr() as u64, 0, 8);
+    let ign = SigAction::IGN;
+    let dfl = SigAction::DFL;
+    sys_rt_sigaction(SIGCHLD, Some(&ign), None);
     let (_, w1) = child_exits_wait();
     let old = block(bit(SIGCHLD));
-    let nowait: [u64; 4] = [
-        group_handler as *const () as u64,
-        SA_RESTORER | SA_NOCLDWAIT,
-        crate::signal::signals::restorer_addr(),
-        0,
-    ];
-    sys_rt_sigaction(SIGCHLD, nowait.as_ptr() as u64, 0, 8);
+    let nowait = SigAction::new(group_handler, SA_NOCLDWAIT);
+    sys_rt_sigaction(SIGCHLD, Some(&nowait), None);
     let (c2, w2) = child_exits_wait();
     let mut info = SigInfo::zeroed();
     let r = wait_sig(bit(SIGCHLD), 2, &mut info);
-    sys_rt_sigaction(SIGCHLD, dfl.as_ptr() as u64, 0, 8);
+    sys_rt_sigaction(SIGCHLD, Some(&dfl), None);
     setmask(old);
     if w1 == ECHILD
         && w2 == ECHILD
-        && r == SIGCHLD as i64
+        && r == i64::from(SIGCHLD)
         && info.si_code == CLD_EXITED
-        && info.si_pid as i64 == c2
+        && i64::from(info.si_pid) == c2
         && info.si_status == 3
     {
         pass(b"SIGQUEUE_AUTOREAP");
@@ -1145,7 +1098,7 @@ fn test_autoreap() {
         print(b" sig=");
         print_num(r);
         print(b" code=");
-        print_num(info.si_code as i64);
+        print_num(i64::from(info.si_code));
         println(b"");
     }
 }
@@ -1153,36 +1106,35 @@ fn test_autoreap() {
 /// A grandchild with PR_SET_PDEATHSIG SIGUSR1 gets it, from its parent's
 /// pid, when that parent exits; it is then this (init) process's child
 fn test_pdeath() {
-    const PR_SET_PDEATHSIG: i32 = 1;
     let mut fds = [0i32; 2];
-    hk_syscall::sys_pipe(fds.as_mut_ptr());
+    hk_syscall::sys_pipe(&mut fds);
     let old = block(bit(SIGUSR1));
     let a = sys_fork();
     if a == 0 {
         let b = sys_fork();
         if b == 0 {
-            hk_syscall::sys_prctl(PR_SET_PDEATHSIG, SIGUSR1 as u64, 0, 0, 0);
+            hk_syscall::sys_prctl(PR_SET_PDEATHSIG, u64::from(SIGUSR1), 0, 0, 0);
             let pid = (sys_getpid() as u32).to_ne_bytes();
-            hk_syscall::sys_write(fds[1] as u64, pid.as_ptr(), 4);
+            hk_syscall::sys_write(fds[1] as u64, &pid[..4]);
             let mut info = SigInfo::zeroed();
             let r = wait_sig(bit(SIGUSR1), 10, &mut info);
             let parent = hk_syscall::sys_getppid();
-            let ok = r == SIGUSR1 as i64 && info.si_code == SI_USER && parent == 1;
+            let ok = r == i64::from(SIGUSR1) && info.si_code == SI_USER && parent == 1;
             sys_exit(if ok { 0 } else { 1 });
         }
         // Exit once the grandchild has set its pdeath signal
         let mut buf = [0u8; 4];
-        hk_syscall::sys_read(fds[0] as u64, buf.as_mut_ptr(), 4);
-        hk_syscall::sys_write(fds[1] as u64, buf.as_ptr(), 4);
+        hk_syscall::sys_read(fds[0] as u64, &mut buf);
+        hk_syscall::sys_write(fds[1] as u64, &buf);
         sys_exit(0);
     }
     let mut st = 0i32;
-    sys_wait4(a, &mut st, 0, 0);
+    sys_wait4(a, Some(&mut st), 0, None);
     let mut buf = [0u8; 4];
-    hk_syscall::sys_read(fds[0] as u64, buf.as_mut_ptr(), 4);
+    hk_syscall::sys_read(fds[0] as u64, &mut buf);
     let b = i64::from(u32::from_ne_bytes(buf));
     let mut sb = -1i32;
-    let w = sys_wait4(b, &mut sb, 0, 0);
+    let w = sys_wait4(b, Some(&mut sb), 0, None);
     sys_close(fds[0] as u64);
     sys_close(fds[1] as u64);
     setmask(old);
@@ -1192,7 +1144,7 @@ fn test_pdeath() {
         print(b"SIGQUEUE_PDEATH:FAIL wait=");
         print_num(w);
         print(b" status=");
-        print_num(sb as i64);
+        print_num(i64::from(sb));
         println(b"");
     }
 }
@@ -1202,7 +1154,6 @@ static NR_HIT: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::ne
 
 #[cfg(target_arch = "aarch64")]
 extern "C" fn nr_handler(_: i32) {
-    use core::sync::atomic::Ordering;
     // load+store: RMW atomics on aarch64 need libc's getauxval
     NR_HIT.store(NR_HIT.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
 }
@@ -1211,16 +1162,15 @@ extern "C" fn nr_handler(_: i32) {
 /// and returns to the code it interrupted
 #[cfg(target_arch = "aarch64")]
 fn test_no_restorer() {
-    use core::sync::atomic::Ordering;
     let c = sys_fork();
     if c == 0 {
-        let act: [u64; 4] = [nr_handler as *const () as u64, 0, 0, 0];
-        sys_rt_sigaction(SIGUSR1, act.as_ptr() as u64, 0, 8);
+        let act = SigAction::new(nr_handler, 0).no_restorer();
+        sys_rt_sigaction(SIGUSR1, Some(&act), None);
         sys_kill(sys_getpid(), SIGUSR1);
         sys_kill(sys_getpid(), SIGUSR1);
         // The trampoline's mapping: hk's [sigpage], Linux's [vdso]
         let mut buf = [0u8; 4096];
-        let n = read_file(b"/proc/self/maps\0", &mut buf).max(0) as usize;
+        let n = read_file(c"/proc/self/maps", &mut buf).max(0) as usize;
         let name: &[u8] = if crate::helpers::host_mode() {
             b"[vdso]"
         } else {
@@ -1231,16 +1181,15 @@ fn test_no_restorer() {
         sys_exit(if ok { 0 } else { 1 });
     }
     let mut st = 0i32;
-    sys_wait4(c, &mut st, 0, 0);
+    sys_wait4(c, Some(&mut st), 0, None);
     if st == 0 {
         pass(b"SIGQUEUE_NO_RESTORER");
     } else {
-        fail_num(b"SIGQUEUE_NO_RESTORER:FAIL status=", st as i64);
+        fail_num(b"SIGQUEUE_NO_RESTORER:FAIL status=", i64::from(st));
     }
 }
 
-static mut GONE_CTID: u32 = 0;
-static mut GONE_STACK: GroupStack = GroupStack([0; 16384]);
+static GONE_THREAD: Thread = Thread::new();
 
 static GONE_GO: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
 
@@ -1258,16 +1207,10 @@ fn test_timer_gone() {
     let c = sys_fork();
     if c == 0 {
         let old = block(bit(SIGRT));
-        // SAFETY: the thread's own stack and tid word
-        let tid = unsafe {
-            let top = (&raw mut GONE_STACK as *mut u8).add(16384) as u64;
-            let ctid = &raw mut GONE_CTID;
-            core::ptr::write_volatile(ctid, 1);
-            crate::mm::fork_mm::spawn_thread(top, gone_thread, 0, ctid)
-        };
+        let tid = GONE_THREAD.start(gone_thread, 0);
         let id = timer(SIGRT, 5, 4, tid as i32);
         GONE_GO.store(1, core::sync::atomic::Ordering::Release);
-        let joined = crate::mm::fork_mm::join(&raw mut GONE_CTID);
+        let joined = GONE_THREAD.join();
         arm(id, 5, 0);
         sleep_ms(50);
         let mut info = SigInfo::zeroed();
@@ -1278,18 +1221,18 @@ fn test_timer_gone() {
         hk_syscall::sys_exit_group(if ok { 0 } else { 1 });
     }
     let mut st = 0i32;
-    sys_wait4(c, &mut st, 0, 0);
+    sys_wait4(c, Some(&mut st), 0, None);
     if st == 0 {
         pass(b"SIGQUEUE_TIMER_GONE");
     } else {
-        fail_num(b"SIGQUEUE_TIMER_GONE:FAIL status=", st as i64);
+        fail_num(b"SIGQUEUE_TIMER_GONE:FAIL status=", i64::from(st));
     }
 }
 
 /// clone(SIGUSR1): a child whose exit signal is SIGUSR1; it exits after
 /// `ms`
 fn usr1_child(ms: i64) -> i64 {
-    let c = hk_syscall::sys_clone(SIGUSR1 as u64, 0, 0, 0, 0);
+    let c = hk_syscall::sys_clone(u64::from(SIGUSR1), None, None);
     if c == 0 {
         sleep_ms(ms);
         sys_exit(0);
@@ -1304,26 +1247,17 @@ fn test_exit_signal_exec() {
     if p == 0 {
         block(bit(SIGCHLD) | bit(SIGUSR1));
         usr1_child(300);
-        let argv: [*const u8; 3] = [
-            b"boot_tester2\0".as_ptr(),
-            b"chldsig\0".as_ptr(),
-            core::ptr::null(),
-        ];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        hk_syscall::sys_execve(
-            b"/bin/boot_tester2\0".as_ptr(),
-            argv.as_ptr(),
-            envp.as_ptr(),
-        );
+        let argv = [c"boot_tester2", c"chldsig"];
+        hk_syscall::sys_execve(c"/bin/boot_tester2", &argv, &[]);
         sys_exit(99);
     }
     let mut st = 0i32;
-    sys_wait4(p, &mut st, 0, 0);
+    sys_wait4(p, Some(&mut st), 0, None);
     let got = (st >> 8) & 0xff;
     if st & 0x7f == 0 && got == SIGCHLD as i32 {
         pass(b"SIGQUEUE_EXIT_SIGNAL_EXEC");
     } else {
-        fail_num(b"SIGQUEUE_EXIT_SIGNAL_EXEC:FAIL status=", st as i64);
+        fail_num(b"SIGQUEUE_EXIT_SIGNAL_EXEC:FAIL status=", i64::from(st));
     }
 }
 
@@ -1332,52 +1266,49 @@ fn test_exit_signal_exec() {
 fn test_exit_signal_reparent() {
     let old = block(bit(SIGCHLD) | bit(SIGUSR1));
     let mut fds = [0i32; 2];
-    hk_syscall::sys_pipe(fds.as_mut_ptr());
+    hk_syscall::sys_pipe(&mut fds);
     let p = sys_fork();
     if p == 0 {
         let c = usr1_child(300);
         let b = (c as u32).to_ne_bytes();
-        hk_syscall::sys_write(fds[1] as u64, b.as_ptr(), 4);
+        hk_syscall::sys_write(fds[1] as u64, &b[..4]);
         sys_exit(0);
     }
     let mut st = 0i32;
-    sys_wait4(p, &mut st, 0, 0);
+    sys_wait4(p, Some(&mut st), 0, None);
     let mut buf = [0u8; 4];
-    hk_syscall::sys_read(fds[0] as u64, buf.as_mut_ptr(), 4);
+    hk_syscall::sys_read(fds[0] as u64, &mut buf);
     let c = i64::from(u32::from_ne_bytes(buf));
     // SIGCHLDs of others may come first: wait for the child's
     let mut got = 0i64;
     for _ in 0..20 {
         let mut info = SigInfo::zeroed();
         let r = wait_sig(bit(SIGCHLD) | bit(SIGUSR1), 2, &mut info);
-        if r < 0 || info.si_pid as i64 == c {
+        if r < 0 || i64::from(info.si_pid) == c {
             got = r;
             break;
         }
     }
     let mut sc = 0i32;
-    sys_wait4(c, &mut sc, 0x4000_0000, 0);
+    sys_wait4(c, Some(&mut sc), 0x4000_0000, None);
     let mut rest = SigInfo::zeroed();
     while wait_sig(bit(SIGCHLD) | bit(SIGUSR1), 0, &mut rest) > 0 {}
     sys_close(fds[0] as u64);
     sys_close(fds[1] as u64);
     setmask(old);
-    if got == SIGCHLD as i64 {
+    if got == i64::from(SIGCHLD) {
         pass(b"SIGQUEUE_EXIT_SIGNAL_REPARENT");
     } else {
         fail_num(b"SIGQUEUE_EXIT_SIGNAL_REPARENT:FAIL sig=", got);
     }
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut TRACED_STACK: Stack = Stack([0; 16384]);
-static mut TRACED_CTID: u32 = 0;
+static TRACED_THREAD: Thread = Thread::new();
 
 /// Block in read() on `fd`, then exit the thread
 extern "C" fn read_exit(fd: u64) -> ! {
     let mut b = [0u8; 1];
-    sys_read(fd, b.as_mut_ptr(), 1);
+    sys_read(fd, &mut b);
     sys_exit(0)
 }
 
@@ -1393,34 +1324,28 @@ fn test_exit_signal_traced() {
         hk_syscall::sys_exit_group(exit_signal_traced() as u64);
     }
     let mut st = 0i32;
-    sys_wait4(s, &mut st, 0, 0);
+    sys_wait4(s, Some(&mut st), 0, None);
     if st == 0 {
         pass(b"SIGQUEUE_EXIT_SIGNAL_TRACED");
     } else {
-        fail_num(b"SIGQUEUE_EXIT_SIGNAL_TRACED:FAIL status=", st as i64);
+        fail_num(b"SIGQUEUE_EXIT_SIGNAL_TRACED:FAIL status=", i64::from(st));
     }
 }
 
 /// [`test_exit_signal_traced`]'s child: 0, or the failed step << 6 |
 /// the signal it got
 fn exit_signal_traced() -> i32 {
-    const PTRACE_SEIZE: i64 = 0x4206;
     const WALL: i32 = 0x4000_0000;
     block(bit(SIGCHLD) | bit(SIGUSR1));
     let mut seized = [0i32; 2];
     let mut go = [0i32; 2];
-    hk_syscall::sys_pipe2(seized.as_mut_ptr(), 0);
-    hk_syscall::sys_pipe2(go.as_mut_ptr(), 0);
-    let c = hk_syscall::sys_clone(SIGUSR1 as u64, 0, 0, 0, 0);
+    hk_syscall::sys_pipe2(&mut seized, 0);
+    hk_syscall::sys_pipe2(&mut go, 0);
+    let c = hk_syscall::sys_clone(u64::from(SIGUSR1), None, None);
     if c == 0 {
         let mut b = [0u8; 1];
-        sys_read(seized[0] as u64, b.as_mut_ptr(), 1);
-        // SAFETY: a stack of our own (this process's copy) for the thread
-        let top = unsafe { (&raw mut TRACED_STACK as *mut u8).add(16384) as u64 };
-        // SAFETY: read_exit only reads a pipe and exits
-        let t = unsafe {
-            crate::mm::fork_mm::spawn_thread(top, read_exit, go[0] as u64, &raw mut TRACED_CTID)
-        };
+        sys_read(seized[0] as u64, &mut b);
+        let t = TRACED_THREAD.start(read_exit, go[0] as u64);
         if t < 0 {
             hk_syscall::sys_exit_group(1);
         }
@@ -1431,18 +1356,18 @@ fn exit_signal_traced() -> i32 {
         sys_kill(c, 9);
         return 1 << 6;
     }
-    hk_syscall::sys_write(seized[1] as u64, b"x".as_ptr(), 1);
+    hk_syscall::sys_write(seized[1] as u64, b"x");
     let mut i = SigInfo::zeroed();
     let first = wait_sig(bit(SIGCHLD) | bit(SIGUSR1), 5, &mut i);
-    hk_syscall::sys_write(go[1] as u64, b"x".as_ptr(), 1);
+    hk_syscall::sys_write(go[1] as u64, b"x");
     let mut i2 = SigInfo::zeroed();
     let second = wait_sig(bit(SIGCHLD) | bit(SIGUSR1), 5, &mut i2);
     let mut st = 0i32;
-    let r = sys_wait4(c, &mut st, WALL, 0);
-    if first != SIGCHLD as i64 || i.si_pid as i64 != c {
+    let r = sys_wait4(c, Some(&mut st), WALL, None);
+    if first != i64::from(SIGCHLD) || i64::from(i.si_pid) != c {
         return (2 << 6) | (first as i32 & 0x3f);
     }
-    if second != SIGUSR1 as i64 || i2.si_pid as i64 != c {
+    if second != i64::from(SIGUSR1) || i64::from(i2.si_pid) != c {
         return (3 << 6) | (second as i32 & 0x3f);
     }
     if r != c {
@@ -1453,10 +1378,11 @@ fn exit_signal_traced() -> i32 {
 
 static PT_SEEN: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
 
-extern "C" fn pt_handler(_: i32, info: *const SigInfo, _: *const u8) {
-    // SAFETY: the kernel's siginfo for this handler
-    let v = unsafe { (*info).si_status };
-    PT_SEEN.store(i64::from(v), core::sync::atomic::Ordering::Relaxed);
+extern "C" fn pt_handler(_: i32, info: &SigInfo, _: *mut u8) {
+    PT_SEEN.store(
+        i64::from(info.si_status),
+        core::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 /// A traced child queues two SIGRT (blocked, the group's) and SIGUSR1
@@ -1464,21 +1390,11 @@ extern "C" fn pt_handler(_: i32, info: *const SigInfo, _: *const u8) {
 /// info, peeks the two SIGRT, sets the value to 99 and resumes with
 /// SIGUSR1; the child's handler sees 99
 fn test_ptrace_siginfo() {
-    use core::sync::atomic::Ordering;
-    const PTRACE_TRACEME: i64 = 0;
-    const PTRACE_CONT: i64 = 7;
-    const PTRACE_GETSIGINFO: i64 = 0x4202;
-    const PTRACE_SETSIGINFO: i64 = 0x4203;
     const PTRACE_PEEKSIGINFO: i64 = 0x4209;
     let c = sys_fork();
     if c == 0 {
-        let act: [u64; 4] = [
-            pt_handler as *const () as u64,
-            SA_SIGINFO | SA_RESTORER,
-            crate::signal::signals::restorer_addr(),
-            0,
-        ];
-        sys_rt_sigaction(SIGUSR1, act.as_ptr() as u64, 0, 8);
+        let act = SigAction::info(pt_handler, 0);
+        sys_rt_sigaction(SIGUSR1, Some(&act), None);
         block(bit(SIGRT));
         sys_ptrace(PTRACE_TRACEME, 0, 0, 0);
         queue_self(SIGRT, 1);
@@ -1491,10 +1407,10 @@ fn test_ptrace_siginfo() {
         });
     }
     let mut st = 0i32;
-    sys_wait4(c, &mut st, 0, 0);
+    sys_wait4(c, Some(&mut st), 0, None);
     let stopped = st & 0xff == 0x7f && (st >> 8) & 0xff == SIGUSR1 as i32;
     let mut info = SigInfo::zeroed();
-    let g = sys_ptrace(PTRACE_GETSIGINFO, c, 0, &mut info as *mut SigInfo as u64);
+    let g = sys_ptrace(PTRACE_GETSIGINFO, c, 0, &mut info);
     let got = g == 0
         && info.si_signo == SIGUSR1 as i32
         && info.si_code == SI_QUEUE
@@ -1502,38 +1418,39 @@ fn test_ptrace_siginfo() {
     // struct ptrace_peeksiginfo_args: off 0, flags SHARED, nr 4
     let args: [u32; 4] = [0, 0, 1, 4];
     let mut peek: [SigInfo; 4] = core::array::from_fn(|_| SigInfo::zeroed());
-    let n = sys_ptrace(
-        PTRACE_PEEKSIGINFO,
-        c,
-        args.as_ptr() as u64,
-        peek.as_mut_ptr() as u64,
-    );
+    // SAFETY: `peek` has room for the four `args` asks for
+    let n = unsafe {
+        sys_ptrace_raw(
+            PTRACE_PEEKSIGINFO,
+            c,
+            args.as_ptr() as u64,
+            peek.as_mut_ptr() as u64,
+        )
+    };
     let peeked = n == 2 && peek[0].si_status == 1 && peek[1].si_status == 2;
     info.si_status = 99;
-    let s = sys_ptrace(PTRACE_SETSIGINFO, c, 0, &info as *const SigInfo as u64);
-    sys_ptrace(PTRACE_CONT, c, 0, SIGUSR1 as u64);
+    let s = sys_ptrace(PTRACE_SETSIGINFO, c, 0, &info);
+    sys_ptrace(PTRACE_CONT, c, 0, u64::from(SIGUSR1));
     let mut st2 = 0i32;
-    sys_wait4(c, &mut st2, 0, 0);
+    sys_wait4(c, Some(&mut st2), 0, None);
     if stopped && got && peeked && s == 0 && st2 == 0 {
         pass(b"SIGQUEUE_PTRACE_SIGINFO");
     } else {
         print(b"SIGQUEUE_PTRACE_SIGINFO:FAIL stop=");
-        print_num(st as i64);
+        print_num(i64::from(st));
         print(b" get=");
         print_num(g);
         print(b",");
-        print_num(info.si_code as i64);
+        print_num(i64::from(info.si_code));
         print(b" peek=");
         print_num(n);
         print(b" set=");
         print_num(s);
         print(b" exit=");
-        print_num(st2 as i64);
+        print_num(i64::from(st2));
         println(b"");
     }
 }
-
-static mut EXEC_ALTSTACK: [u8; 16384] = [0; 16384];
 
 /// In a child: a handler for SIGUSR1, SIGUSR2 ignored, an SS_AUTODISARM
 /// alternate stack, SIGRT and SIGRT + 1 blocked with SIGRT pending (kill) and a
@@ -1542,18 +1459,15 @@ static mut EXEC_ALTSTACK: [u8; 16384] = [0; 16384];
 fn test_exec_signals() {
     let c = sys_fork();
     if c == 0 {
-        let act: [u64; 4] = [
-            pt_handler as *const () as u64,
-            SA_SIGINFO | SA_RESTORER,
-            crate::signal::signals::restorer_addr(),
-            0,
-        ];
-        sys_rt_sigaction(SIGUSR1, act.as_ptr() as u64, 0, 8);
-        let ign: [u64; 4] = [1, 0, 0, 0];
-        sys_rt_sigaction(12, ign.as_ptr() as u64, 0, 8);
+        let act = SigAction::info(pt_handler, 0);
+        sys_rt_sigaction(SIGUSR1, Some(&act), None);
+        let ign = SigAction::IGN;
+        sys_rt_sigaction(12, Some(&ign), None);
         // SS_AUTODISARM: exec keeps the flags, not the stack
-        let ss: [u64; 3] = [(&raw mut EXEC_ALTSTACK) as u64, 1 << 31, 16384];
-        hk_syscall::sys_sigaltstack(ss.as_ptr() as u64, 0);
+        let mut ss = [0u64; 2048];
+        let ss = SigStack::new((&raw mut ss) as u64, 1 << 31, 16384);
+        // SAFETY: lives as long as this process; no handler asks for it
+        unsafe { hk_syscall::sys_sigaltstack(&ss) };
         block(bit(SIGRT) | bit(SIGRT + 1));
         sys_kill(sys_getpid(), SIGRT);
         let id = timer(SIGRT + 1, 1, 0, 0);
@@ -1570,26 +1484,17 @@ fn test_exec_signals() {
             },
         };
         block(bit(14));
-        hk_syscall::sys_setitimer(0, &it, core::ptr::null_mut());
-        let argv: [*const u8; 3] = [
-            b"boot_tester2\0".as_ptr(),
-            b"sigexec\0".as_ptr(),
-            core::ptr::null(),
-        ];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        hk_syscall::sys_execve(
-            b"/bin/boot_tester2\0".as_ptr(),
-            argv.as_ptr(),
-            envp.as_ptr(),
-        );
+        hk_syscall::sys_setitimer(0, Some(&it), None);
+        let argv = [c"boot_tester2", c"sigexec"];
+        hk_syscall::sys_execve(c"/bin/boot_tester2", &argv, &[]);
         sys_exit(99);
     }
     let mut st = 0i32;
-    sys_wait4(c, &mut st, 0, 0);
+    sys_wait4(c, Some(&mut st), 0, None);
     if st == 0 {
         pass(b"SIGQUEUE_EXEC");
     } else {
-        fail_num(b"SIGQUEUE_EXEC:FAIL status=", st as i64);
+        fail_num(b"SIGQUEUE_EXEC:FAIL status=", i64::from(st));
     }
 }
 
@@ -1604,7 +1509,7 @@ fn test_queue_layout() {
     u[0..4].copy_from_slice(&11i32.to_ne_bytes()); // si_signo SIGSEGV
     u[8..12].copy_from_slice(&7i32.to_ne_bytes()); // si_code
     u[100] = 1;
-    let r = sys_rt_sigqueueinfo(sys_getpid(), SIGRT, u.as_ptr() as u64);
+    let r = sys_rt_sigqueueinfo(sys_getpid(), SIGRT, &u);
     let n = drain(SIGRT);
     setmask(old);
     if r == E2BIG && n == 0 {
@@ -1625,50 +1530,41 @@ fn test_exec_shared_sighand() {
     const CLONE_VM: u64 = 0x100;
     const CLONE_SIGHAND: u64 = 0x800;
     const CLONE_VFORK: u64 = 0x4000;
-    let act: [u64; 4] = [
-        group_handler as *const () as u64,
-        SA_RESTORER,
-        crate::signal::signals::restorer_addr(),
-        0,
-    ];
-    let mut old = [0u64; 4];
-    sys_rt_sigaction(SIGUSR1, act.as_ptr() as u64, old.as_mut_ptr() as u64, 8);
-    let flags = CLONE_VM | CLONE_SIGHAND | CLONE_VFORK | SIGCHLD as u64;
-    let c = hk_syscall::sys_clone(flags, 0, 0, 0, 0);
+    let act = SigAction::new(group_handler, 0);
+    let mut old = SigAction::DFL;
+    sys_rt_sigaction(SIGUSR1, Some(&act), Some(&mut old));
+    let flags = CLONE_VM | CLONE_SIGHAND | CLONE_VFORK | u64::from(SIGCHLD);
+    // SAFETY: the caller sleeps until this child, which only execs, has its
+    // own address space
+    let c = unsafe { hk_syscall::clone_raw(flags, 0, 0, 0, 0) };
     if c == 0 {
-        let argv: [*const u8; 2] = [b"true\0".as_ptr(), core::ptr::null()];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        hk_syscall::sys_execve(b"/bin/busybox\0".as_ptr(), argv.as_ptr(), envp.as_ptr());
+        let argv = [c"true"];
+        hk_syscall::sys_execve(c"/bin/busybox", &argv, &[]);
         sys_exit(127);
     }
-    let mut now = [0u64; 4];
-    sys_rt_sigaction(
-        SIGUSR1,
-        core::ptr::null::<u64>() as u64,
-        now.as_mut_ptr() as u64,
-        8,
-    );
+    let mut now = SigAction::DFL;
+    sys_rt_sigaction(SIGUSR1, None, Some(&mut now));
     let mut st = -1i32;
     if c > 0 {
-        sys_wait4(c, &mut st, 0, 0);
+        sys_wait4(c, Some(&mut st), 0, None);
     }
-    sys_rt_sigaction(SIGUSR1, old.as_ptr() as u64, 0, 8);
-    if c > 0 && st == 0 && now[0] == act[0] {
+    sys_rt_sigaction(SIGUSR1, Some(&old), None);
+    if c > 0 && st == 0 && now.handler() == act.handler() {
         pass(b"SIGQUEUE_EXEC_SHARED_SIGHAND");
     } else {
         print(b"SIGQUEUE_EXEC_SHARED_SIGHAND:FAIL c=");
         print_num(c);
         print(b" status=");
-        print_num(st as i64);
+        print_num(i64::from(st));
         print(b" handler_kept=");
-        print_num((now[0] == act[0]) as i64);
+        print_num(i64::from(now.handler() == act.handler()));
         println(b"");
     }
 }
 
 /// The state letter in /proc/<pid>/stat, or 0
 fn stat_state(pid: i64) -> u8 {
-    let path = crate::exec::exec_identity::proc_path(pid, b"stat\0");
+    let path = crate::exec::exec_identity::proc_path(pid, b"stat");
     let mut b = [0u8; 128];
     let n = read_file(&path, &mut b);
     if n <= 0 {
@@ -1688,8 +1584,6 @@ fn stat_state(pid: i64) -> u8 {
 /// own, and the subreaper then waits for the grandchild (Linux
 /// reparent_leader: only an untraced zombie is reported)
 fn test_reparent_traced_zombie() {
-    const PR_SET_CHILD_SUBREAPER: i32 = 36;
-    const PTRACE_SEIZE: i64 = 0x4206;
     const WALL: i32 = 0x4000_0000;
     const WNOHANG: i32 = 1;
     let s = sys_fork();
@@ -1699,28 +1593,28 @@ fn test_reparent_traced_zombie() {
         let mut up = [0i32; 2];
         let mut go = [0i32; 2];
         let mut cgo = [0i32; 2];
-        hk_syscall::sys_pipe2(up.as_mut_ptr(), 0);
-        hk_syscall::sys_pipe2(go.as_mut_ptr(), 0);
-        hk_syscall::sys_pipe2(cgo.as_mut_ptr(), 0);
+        hk_syscall::sys_pipe2(&mut up, 0);
+        hk_syscall::sys_pipe2(&mut go, 0);
+        hk_syscall::sys_pipe2(&mut cgo, 0);
         let c = sys_fork();
         if c == 0 {
             let g = sys_fork();
             if g == 0 {
                 let mut b = [0u8; 1];
-                sys_read(go[0] as u64, b.as_mut_ptr(), 1);
+                sys_read(go[0] as u64, &mut b);
                 sys_exit(5);
             }
-            hk_syscall::sys_write(up[1] as u64, (&g as *const i64).cast(), 8);
+            hk_syscall::sys_write(up[1] as u64, &g);
             let mut b = [0u8; 1];
-            sys_read(cgo[0] as u64, b.as_mut_ptr(), 1);
+            sys_read(cgo[0] as u64, &mut b);
             sys_exit(0);
         }
         let mut g = 0i64;
-        sys_read(up[0] as u64, (&mut g as *mut i64).cast(), 8);
+        sys_read(up[0] as u64, &mut g);
         if hk_syscall::sys_ptrace(PTRACE_SEIZE, g, 0, 0) != 0 {
             hk_syscall::sys_exit_group(1);
         }
-        hk_syscall::sys_write(go[1] as u64, b"x".as_ptr(), 1);
+        hk_syscall::sys_write(go[1] as u64, b"x");
         let t0 = crate::net::sk::now_ms();
         while stat_state(g) != b'Z' {
             if crate::net::sk::now_ms() - t0 > 5000 {
@@ -1731,23 +1625,26 @@ fn test_reparent_traced_zombie() {
         // The tracee's exit notice
         let mut i = SigInfo::zeroed();
         wait_sig(bit(SIGCHLD), 1, &mut i);
-        hk_syscall::sys_write(cgo[1] as u64, b"x".as_ptr(), 1);
+        hk_syscall::sys_write(cgo[1] as u64, b"x");
         let mut st = 0i32;
-        sys_wait4(c, &mut st, 0, 0);
+        sys_wait4(c, Some(&mut st), 0, None);
         let mut i = SigInfo::zeroed();
         let r = wait_sig(bit(SIGCHLD), 1, &mut i);
-        if r != SIGCHLD as i64 || i.si_pid as i64 != c {
+        if r != i64::from(SIGCHLD) || i64::from(i.si_pid) != c {
             hk_syscall::sys_exit_group(3);
         }
-        let r = sys_wait4(g, &mut st, WNOHANG | WALL, 0);
+        let r = sys_wait4(g, Some(&mut st), WNOHANG | WALL, None);
         let code = if r == g && st == 5 << 8 { 0 } else { 4 };
         hk_syscall::sys_exit_group(code);
     }
     let mut st = 0i32;
-    sys_wait4(s, &mut st, 0, 0);
+    sys_wait4(s, Some(&mut st), 0, None);
     if st == 0 {
         pass(b"SIGQUEUE_REPARENT_TRACED_ZOMBIE");
     } else {
-        fail_num(b"SIGQUEUE_REPARENT_TRACED_ZOMBIE:FAIL status=", st as i64);
+        fail_num(
+            b"SIGQUEUE_REPARENT_TRACED_ZOMBIE:FAIL status=",
+            i64::from(st),
+        );
     }
 }

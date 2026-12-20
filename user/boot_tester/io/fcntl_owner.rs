@@ -8,15 +8,12 @@
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println, reap};
 use hk_syscall::{
-    O_CREAT, O_RDWR, sys_close, sys_exit, sys_fcntl, sys_fork, sys_getpgid, sys_getpid, sys_mkdir,
-    sys_open, sys_pause, sys_pipe2, sys_read, sys_setpgid, sys_setsid, sys_wait4, sys_write,
+    F_GETOWN, F_GETSIG, F_SETOWN, F_SETSIG, O_CREAT, O_RDWR, sys_close, sys_exit, sys_fcntl,
+    sys_fork, sys_getpgid, sys_getpid, sys_mkdir, sys_open, sys_pause, sys_pipe2, sys_read,
+    sys_setpgid, sys_setsid, sys_wait4, sys_write,
 };
 
 // fcntl commands
-const F_SETOWN: i32 = 8;
-const F_GETOWN: i32 = 9;
-const F_SETSIG: i32 = 10;
-const F_GETSIG: i32 = 11;
 
 // Error codes
 const EBADF: i64 = -9;
@@ -25,7 +22,7 @@ const ESRCH: i64 = -3;
 /// Run all fcntl owner tests
 pub fn run_tests() {
     // Create /tmp directory for test files (ignore error if exists)
-    let _ = sys_mkdir(b"/tmp\0".as_ptr(), 0o755);
+    let _ = sys_mkdir(c"/tmp", 0o755);
 
     test_setown_getown();
     test_setown_negative();
@@ -37,9 +34,9 @@ pub fn run_tests() {
 
 /// Test F_SETOWN and F_GETOWN with positive PID
 fn test_setown_getown() {
-    let path = b"/tmp/fcntl_owner_test\0";
+    let path = c"/tmp/fcntl_owner_test";
 
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT, 0o644);
+    let fd = sys_open(path, O_RDWR | O_CREAT, 0o644);
     if fd < 0 {
         fail_num(b"FCNTL_OWNER_SETOWN:FAIL: open returned ", fd);
         return;
@@ -77,9 +74,9 @@ fn test_setown_getown() {
 
 /// Test F_SETOWN with negative value (PGID)
 fn test_setown_negative() {
-    let path = b"/tmp/fcntl_owner_pgid\0";
+    let path = c"/tmp/fcntl_owner_pgid";
 
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT, 0o644);
+    let fd = sys_open(path, O_RDWR | O_CREAT, 0o644);
     if fd < 0 {
         fail_num(b"FCNTL_OWNER_PGID:FAIL: open returned ", fd);
         return;
@@ -103,7 +100,7 @@ fn test_setown_negative() {
 
     // Get owner back: -pgid
     let owner = sys_fcntl(fd as i32, F_GETOWN, 0);
-    if owner != pg as i64 {
+    if owner != i64::from(pg) {
         print(b"FCNTL_OWNER_PGID:FAIL: F_GETOWN returned ");
         print_num(owner);
         println(b" expected -pgid");
@@ -117,9 +114,9 @@ fn test_setown_negative() {
 
 /// Test F_SETSIG and F_GETSIG
 fn test_setsig_getsig() {
-    let path = b"/tmp/fcntl_sig_test\0";
+    let path = c"/tmp/fcntl_sig_test";
 
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT, 0o644);
+    let fd = sys_open(path, O_RDWR | O_CREAT, 0o644);
     if fd < 0 {
         fail_num(b"FCNTL_OWNER_SIG:FAIL: open returned ", fd);
         return;
@@ -149,9 +146,9 @@ fn test_setsig_getsig() {
 
 /// Test F_GETOWN returns 0 for unset owner
 fn test_getown_unset() {
-    let path = b"/tmp/fcntl_owner_unset\0";
+    let path = c"/tmp/fcntl_owner_unset";
 
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT, 0o644);
+    let fd = sys_open(path, O_RDWR | O_CREAT, 0o644);
     if fd < 0 {
         fail_num(b"FCNTL_OWNER_UNSET:FAIL: open returned ", fd);
         return;
@@ -188,7 +185,7 @@ fn test_getown_unset() {
 fn test_setown_session_pid() {
     const NAME: &[u8] = b"FCNTL_OWNER_SESSION_PID";
     let mut ready = [0i32; 2];
-    if sys_pipe2(ready.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut ready, 0) != 0 {
         fail_num(b"FCNTL_OWNER_SESSION_PID:FAIL: pipe2 ", -1);
         return;
     }
@@ -199,7 +196,7 @@ fn test_setown_session_pid() {
             // C: a group of its own in P's session, then its pid out
             sys_setpgid(0, 0);
             let me = sys_getpid() as i32;
-            sys_write(ready[1] as u64, (&me as *const i32).cast(), 4);
+            sys_write(ready[1] as u64, &me);
             loop {
                 sys_pause();
             }
@@ -207,16 +204,16 @@ fn test_setown_session_pid() {
         sys_exit(0);
     }
     let mut c = 0i32;
-    let got = sys_read(ready[0] as u64, (&mut c as *mut i32).cast(), 4);
+    let got = sys_read(ready[0] as u64, &mut c);
     let mut st = 0;
-    sys_wait4(p, &mut st, 0, 0);
+    sys_wait4(p, Some(&mut st), 0, None);
     sys_close(ready[0] as u64);
     sys_close(ready[1] as u64);
     if got != 4 {
         fail_num(b"FCNTL_OWNER_SESSION_PID:FAIL: child pid read ", got);
         return;
     }
-    let fd = sys_open(b"/tmp/fcntl_owner_sess\0".as_ptr(), O_RDWR | O_CREAT, 0o644);
+    let fd = sys_open(c"/tmp/fcntl_owner_sess", O_RDWR | O_CREAT, 0o644);
     let r = if fd < 0 {
         Err(fd)
     } else {
@@ -232,7 +229,7 @@ fn test_setown_session_pid() {
             Some(i) => Err(i as i64 * 1000 + r[i]),
         }
     };
-    reap(c as i64);
+    reap(i64::from(c));
     match r {
         Ok(()) => pass(NAME),
         Err(v) => fail_num(b"FCNTL_OWNER_SESSION_PID:FAIL: step*1000+ret ", v),

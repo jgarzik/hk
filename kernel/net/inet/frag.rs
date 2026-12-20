@@ -39,7 +39,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
-use crate::net::inet::route::IpInput;
+use crate::net::inet::route::OutKey;
+use crate::net::inet::rt_input::{InKey, Input, input};
 use crate::net::ipv4::Ipv4Addr;
 use crate::net::mib::*;
 use crate::net::skb::{SkBuff, SkbCb, SkbTree};
@@ -55,13 +56,22 @@ const IP_MAX: usize = 65535;
 /// needs 1366)
 pub const MAX_FRAGS: usize = 2048;
 
-/// Queue identity (Linux ipq: saddr, daddr, id, protocol)
+/// Who reassembles: each has queues of its own (Linux enum
+/// ip_defrag_users)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum User {
+    LocalDeliver,
+    Packet,
+}
+
+/// Queue identity (Linux ipq: saddr, daddr, id, protocol, user)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FragKey {
     pub saddr: Ipv4Addr,
     pub daddr: Ipv4Addr,
     pub id: u16,
     pub proto: u8,
+    pub user: User,
 }
 
 /// Where a queued fragment's payload lies (Linux FRAG_CB's
@@ -112,6 +122,8 @@ struct Frags {
     first_ihl: Option<usize>,
     /// Bytes charged to the namespace
     mem: usize,
+    /// `ecn_bit` of each fragment so far (Linux qp->ecn)
+    ecn: u8,
     /// Killed: no more fragments (Linux INET_FRAG_COMPLETE)
     complete: bool,
     /// Input device of the latest fragment (Linux qp->iif)
@@ -164,6 +176,7 @@ impl Frags {
         }
         self.last_in = new_last_in;
         self.len = new_len;
+        let ecn = ecn_bit(skb.head()[1]);
         // No device reference while queued (Linux ip_frag_queue keeps
         // the ifindex in qp->iif; skb->dev shares rbnode's storage)
         skb.dev = None;
@@ -178,6 +191,7 @@ impl Frags {
         self.mem += skb.truesize();
         self.tree.insert_by(skb, |a, b| cb(a).off < cb(b).off);
         self.meat += end - off;
+        self.ecn |= ecn;
         if off == 0 {
             self.first_ihl = Some(ihl);
         }
@@ -208,25 +222,55 @@ impl Frags {
     }
 }
 
+/// The ECN field of `tos` as one bit of a set: Not-ECT 1, ECT(1) 2,
+/// ECT(0) 4, CE 8 (Linux ip4_frag_ecn, IPFRAG_ECN_*)
+fn ecn_bit(tos: u8) -> u8 {
+    1 << (tos & 3)
+}
+
+/// What the set of the fragments' `ecn_bit`s adds to the whole's ECN
+/// field: CE if one had it among ECT ones; None if Not-ECT is mixed
+/// with anything (RFC 3168 section 5.3; Linux ip_frag_ecn_table)
+fn reasm_ecn(set: u8) -> Option<u8> {
+    const NOT_ECT: u8 = 1;
+    const CE: u8 = 8;
+    if set & NOT_ECT != 0 && set != NOT_ECT {
+        return None;
+    }
+    Some(if set & CE != 0 && set != CE { 3 } else { 0 })
+}
+
 /// The whole datagram from a complete queue's fragments: the first
 /// one's header (fixed up), then each payload; in an skb made GFP_ATOMIC
 /// with `last`'s receive metadata (Linux ip_frag_reasm); None beyond
-/// 65535 bytes or out of memory (Linux out_oversize, out_nomem)
+/// 65535 bytes, out of memory (Linux out_oversize, out_nomem), or with
+/// ECN fields that do not go together
 fn assemble(f: &Frags, last: &Meta) -> Option<Box<SkBuff>> {
     let ihl = f.first_ihl?;
     if ihl + f.len > IP_MAX {
         return None;
     }
-    let mut s = SkBuff::alloc(crate::net::skb::NET_SKB_PAD, ihl + f.len, Gfp::ATOMIC)?;
+    let ecn = reasm_ecn(f.ecn)?;
     let first = f.tree.first()?;
-    s.put_slice(&first.data()[..ihl])?;
+    // The first fragment's link-layer header stays with the datagram
+    let mac = first.mac_header().unwrap_or_default();
+    let len = mac.len() + ihl + f.len;
+    let mut s = SkBuff::alloc(crate::net::skb::NET_SKB_PAD, len, Gfp::ATOMIC)?;
+    s.mark_mac_header();
+    s.put_slice(mac)?;
+    s.pull(mac.len())?;
+    s.put_slice(&first.head()[..ihl])?;
     for frag in f.tree.iter() {
         let c = cb(frag);
         let from = usize::from(c.ihl);
-        s.put_slice(&frag.data()[from..from + (c.end - c.off) as usize])?;
+        let to = s.put((c.end - c.off) as usize)?;
+        if !frag.view().copy_bits(from, to) {
+            return None;
+        }
     }
-    let out = s.data_mut();
+    let out = s.head_mut()?;
     let tot = u16::try_from(out.len()).ok()?;
+    out[1] |= ecn;
     out[2..4].copy_from_slice(&tot.to_be_bytes());
     out[6] = 0;
     out[7] = 0;
@@ -292,7 +336,7 @@ fn bucket_index(net: &NetNamespace, k: &FragKey) -> usize {
         &[
             u64::from(net.hash_mix),
             (u64::from(k.saddr.0) << 32) | u64::from(k.daddr.0),
-            (u64::from(k.id) << 8) | u64::from(k.proto),
+            (k.user as u64) << 24 | (u64::from(k.id) << 8) | u64::from(k.proto),
         ],
     );
     h as usize & (table().len() - 1)
@@ -326,15 +370,15 @@ impl FragTable {
         )
     }
 
-    /// Add `skb`, a fragment for us (header validated) in `net`
+    /// Add `skb`, a fragment `user` got (header validated) in `net`
     /// (Linux ip_defrag). Counted as Linux does: ReasmReqds for each,
     /// ReasmFails (and ReasmOverlaps) when the queue dies or the
     /// datagram cannot be built; the caller counts ReasmOKs for a
     /// `Whole`.
-    pub fn add(&self, net: &Arc<NetNamespace>, skb: Box<SkBuff>) -> Defrag {
+    pub fn add(&self, net: &Arc<NetNamespace>, skb: Box<SkBuff>, user: User) -> Defrag {
         let ip = &net.mib.ip;
         ip.inc(IPSTATS_MIB_REASMREQDS);
-        let pkt = skb.data();
+        let pkt = skb.head();
         let ihl = ((pkt[0] & 0x0f) as usize) * 4;
         let fo = u16::from_be_bytes([pkt[6], pkt[7]]);
         let key = FragKey {
@@ -342,6 +386,7 @@ impl FragTable {
             daddr: Ipv4Addr::from_be_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]),
             id: u16::from_be_bytes([pkt[4], pkt[5]]),
             proto: pkt[9],
+            user,
         };
         let off = ((fo & 0x1fff) as usize) * 8;
         let more = fo & 0x2000 != 0;
@@ -480,16 +525,12 @@ impl FragTable {
             Gfp::ATOMIC,
         )
         .ok()?;
-        // Armed before it can be found (Linux inet_frag_create's
-        // mod_timer before the insert): a kill by whoever finds it
-        // stops a pending timer, never one armed after
-        let secs = net.sysctl.frag_time.load(Ordering::Relaxed).max(1) as u64;
-        let at = crate::net::neigh::now_ms().saturating_add(secs * 1000);
-        q.timer.reset(&q, at.saturating_mul(1_000_000));
+        // Findable first, then armed, both under its lock: whoever finds
+        // it waits until it is armed, so that a kill stops the timer, and
+        // no expiry comes before its insertion (Linux inet_frag_create)
+        let st = q.st.lock();
         let mut b = head.lock();
         if let Some(old) = b.find(|x| mine(x)) {
-            drop(b);
-            q.timer.stop();
             return Some(old);
         }
         // Counted, then `dead` checked; `net_exit` sets `dead`, then
@@ -498,12 +539,14 @@ impl FragTable {
         self.queues.fetch_add(1, Ordering::SeqCst);
         if self.dead.load(Ordering::SeqCst) {
             self.queues.fetch_sub(1, Ordering::Relaxed);
-            drop(b);
-            q.timer.stop();
             return None;
         }
         b.add_head_rcu(q.clone());
         drop(b);
+        let secs = net.sysctl.frag_time.load(Ordering::Relaxed).max(1) as u64;
+        let at = crate::net::neigh::now_ms().saturating_add(secs * 1000);
+        q.timer.reset(&q, at.saturating_mul(1_000_000));
+        drop(st);
         Some(q)
     }
 
@@ -593,15 +636,32 @@ fn ip_expire(q: Arc<FragQueue>) {
     // full way (Linux ip_route_input_noref; a looped skb's output dst
     // is gone), so a loopback-addressed or self-sourced datagram gets
     // no error (martian), as on Linux
-    if net.dev_get_by_index(dead.iif).is_none() {
+    let Some(dev) = net.dev_get_by_index(dead.iif) else {
         return;
-    }
-    let d = first.data();
+    };
+    let d = first.head();
     let saddr = Ipv4Addr::from_be_bytes([d[12], d[13], d[14], d[15]]);
     let daddr = Ipv4Addr::from_be_bytes([d[16], d[17], d[18], d[19]]);
-    let rt = crate::net::inet::route::classify_in(&net, saddr, daddr, false);
-    if matches!(rt, IpInput::Local | IpInput::Broadcast) {
-        crate::net::icmp::frag_expired(&net, &d[..(ihl + 8).min(d.len())]);
+    let key = InKey {
+        dev: &dev,
+        saddr,
+        daddr,
+        k: OutKey {
+            tos: d[1] & 0xfc,
+            mark: first.mark,
+            ..Default::default()
+        },
+        ip: true,
+    };
+    // Not for a packet socket's copy of what others reassemble (Linux
+    // frag_expire_skip_icmp)
+    let ours = match input(&net, &key) {
+        Input::Local(_) => true,
+        Input::Broadcast(_) => q.key.user == User::LocalDeliver,
+        _ => false,
+    };
+    if ours {
+        crate::net::icmp::frag_expired(&net, first.view().first(ihl + 8));
     }
 }
 
@@ -713,6 +773,22 @@ mod tests {
         // Largest offset with a payload overflowing 16 bits
         let mut q = Frags::default();
         assert_eq!(ins(&mut q, 65528, 64, 1, false), Ins::Kill);
+    }
+
+    /// The fragments' ECN fields, by the bit each sets (Linux
+    /// ip_frag_ecn_table)
+    #[test]
+    fn ecn_sets() {
+        let (not, ect1, ect0, ce) = (ecn_bit(0), ecn_bit(1), ecn_bit(0xfe), ecn_bit(0xff));
+        for s in [not, ect1, ect0, ect0 | ect1, ce] {
+            assert_eq!(reasm_ecn(s), Some(0));
+        }
+        for s in [ce | ect0, ce | ect1, ce | ect0 | ect1] {
+            assert_eq!(reasm_ecn(s), Some(3));
+        }
+        for s in [ce, ect0, ect1, ce | ect0 | ect1] {
+            assert_eq!(reasm_ecn(s | not), None);
+        }
     }
 
     /// The head fragment's parsed options survive, whichever fragment

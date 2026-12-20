@@ -6,20 +6,25 @@
 //!   (rtnl_group_changelink); IFLA_IFALIAS is kept and an empty one
 //!   clears it, one of IFALIASZ - 1 bytes is kept, one of IFALIASZ
 //!   bytes fails ifla_policy (ERANGE);
-//!   IFLA_TXQLEN is kept (dev_change_tx_queue_len); IFLA_BROADCAST is
+//!   IFLA_TXQLEN is kept (dev_change_tx_queue_len), above S16_MAX it is
+//!   ERANGE (a 6.8 kernel takes more); IFLA_BROADCAST is
 //!   copied; GSO/GRO limits are kept up to the device's TSO limits and
 //!   GRO_MAX_SIZE, beyond them EINVAL ("too big ...", validate_linkmsg);
 //!   a GSO/GRO size within 64 KiB is the IPv4 one too
 //!   (netif_set_gso_max_size); a GSO size of MAX_TCP_HEADER or less is
 //!   ERANGE (ifla_policy)
 
+use hk_syscall::{Int, SOCK_DGRAM, cmds, sys_close, sys_ioctl, sys_socket};
+
 use crate::harness::T;
+use crate::helpers::host_mode;
 use crate::net::nl::*;
 use crate::net::rtnl_ack::in_netns;
 
 const RTM_SETLINK: u16 = 19;
 const IFLA_BROADCAST: u16 = 2;
 const IFLA_TXQLEN: u16 = 13;
+const IFLA_LINKINFO: u16 = 18;
 const IFLA_IFALIAS: u16 = 20;
 const IFLA_GROUP: u16 = 27;
 const IFLA_GSO_MAX_SEGS: u16 = 40;
@@ -33,6 +38,90 @@ const ERANGE: i64 = -34;
 pub fn run_tests() {
     crate::helpers::println(b"=== RTNL Link Settings Tests ===");
     in_netns(b"RTNL_LINK_SETTINGS", settings);
+    in_netns(b"RTNL_LINK_ADDRESS", address);
+}
+
+/// A dummy named "d0", its ifindex
+pub fn add_dummy(nl: &mut Nl) -> Option<u32> {
+    let mut li = [0u8; 12];
+    li[..2].copy_from_slice(&10u16.to_ne_bytes());
+    li[2..4].copy_from_slice(&1u16.to_ne_bytes());
+    li[4..10].copy_from_slice(b"dummy\0");
+    let mut r = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(0, 0, 0));
+    r.attr(IFLA_IFNAME, b"d0\0").attr(IFLA_LINKINFO, &li);
+    if nl.ack(&mut r) != 0 {
+        return None;
+    }
+    let mut r = Req::new(RTM_GETLINK, 0, &ifinfo(0, 0, 0));
+    r.attr(IFLA_IFNAME, b"d0\0");
+    nl.send(&mut r);
+    let buf = &mut *rxbuf();
+    let n = nl.recv(buf, 0).max(0) as usize;
+    let mut idx = None;
+    each_msg(&buf[..n], &mut |m| {
+        if m.ty == RTM_NEWLINK {
+            idx = Some(m.u32_at(4));
+        }
+    });
+    idx
+}
+
+/// RTM_SETLINK and SIOCSIFHWADDR change a dummy's address, up or not,
+/// not to a group's; its carrier follows IFLA_CARRIER
+fn address(name: &'static [u8]) -> bool {
+    const IFLA_CARRIER: u16 = 33;
+    // SAFETY: numbers and arguments as in Linux include/uapi/linux/sockios.h
+    cmds! {
+        unsafe Ioctl {
+            SIOCSIFHWADDR = 0x8924 => Int;
+        }
+    }
+    const EADDRNOTAVAIL: i64 = -99;
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        t.ok(b"open", false, 0);
+        return false;
+    };
+    crate::net::vdev::ensure_vdev_modules();
+    let Some(idx) = add_dummy(&mut nl) else {
+        t.ok(b"dummy", false, 0);
+        return false;
+    };
+    t.eq(b"up", i64::from(set_link_up(&mut nl, idx, true)), 0);
+    let put = |nl: &mut Nl, ty: u16, v: &[u8]| {
+        let mut r = Req::new(RTM_SETLINK, 0, &ifinfo(idx, 0, 0));
+        r.attr(ty, v);
+        i64::from(nl.ack(&mut r))
+    };
+    let mut b = [0u8; 32];
+    let mac = [2, 0, 0, 0, 0xa, 1];
+    t.eq(b"set", put(&mut nl, IFLA_ADDRESS, &mac), 0);
+    let n = get_attr_of(&mut nl, idx, IFLA_ADDRESS, &mut b);
+    t.ok(b"kept", n == 6 && b[..6] == mac, n);
+    let e = put(&mut nl, IFLA_ADDRESS, &[1, 0, 0, 0, 0, 1]);
+    t.eq(b"a group's", e, EADDRNOTAVAIL);
+    t.eq(b"short", put(&mut nl, IFLA_ADDRESS, &mac[..5]), EINVAL);
+    // struct ifreq: the name, ARPHRD_ETHER, the address
+    let fd = sys_socket(AF_INET.into(), SOCK_DGRAM, 0);
+    let mut ifr = [0u8; 40];
+    ifr[..2].copy_from_slice(b"d0");
+    ifr[18..24].copy_from_slice(&[2, 0, 0, 0, 0xa, 2]);
+    let p = ifr.as_mut_ptr() as u64;
+    let e = sys_ioctl(fd as i32, SIOCSIFHWADDR, p);
+    t.eq(b"no family", e, EINVAL);
+    ifr[16] = 1;
+    let p = ifr.as_mut_ptr() as u64;
+    let e = sys_ioctl(fd as i32, SIOCSIFHWADDR, p);
+    t.eq(b"ioctl", e, 0);
+    sys_close(fd as u64);
+    let n = get_attr_of(&mut nl, idx, IFLA_ADDRESS, &mut b);
+    t.ok(b"ioctl kept", n == 6 && b[5] == 2, n);
+    for on in [0, 1] {
+        t.eq(b"carrier", put(&mut nl, IFLA_CARRIER, &[on]), 0);
+        get_attr_of(&mut nl, idx, IFLA_CARRIER, &mut b);
+        t.eq(b"carrier kept", b[0].into(), on.into());
+    }
+    !t.failed()
 }
 
 /// RTM_SETLINK on lo with the attributes `f` adds
@@ -45,19 +134,24 @@ fn set(nl: &mut Nl, f: &dyn Fn(&mut Req)) -> i64 {
 /// Attribute `ty` of lo's RTM_GETLINK answer, into `out`: its length,
 /// or -1 if absent
 fn get_attr(nl: &mut Nl, ty: u16, out: &mut [u8; 32]) -> i64 {
-    let mut r = Req::new(RTM_GETLINK, 0, &ifinfo(1, 0, 0));
+    get_attr_of(nl, 1, ty, out)
+}
+
+fn get_attr_of(nl: &mut Nl, idx: u32, ty: u16, out: &mut [u8; 32]) -> i64 {
+    let mut r = Req::new(RTM_GETLINK, 0, &ifinfo(idx, 0, 0));
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut len = -1;
     if n > 0 {
         each_msg(&buf[..n as usize], &mut |m| {
-            if m.seq == seq && m.ty == RTM_NEWLINK {
-                if let Some(a) = m.attr(16, ty) {
-                    let k = a.len().min(out.len());
-                    out[..k].copy_from_slice(&a[..k]);
-                    len = a.len() as i64;
-                }
+            if m.seq == seq
+                && m.ty == RTM_NEWLINK
+                && let Some(a) = m.attr(16, ty)
+            {
+                let k = a.len().min(out.len());
+                out[..k].copy_from_slice(&a[..k]);
+                len = a.len() as i64;
             }
         });
     }
@@ -139,6 +233,17 @@ fn settings(name: &'static [u8]) -> bool {
         0,
     );
     t.eq(b"txqlen kept", get_u32(&mut nl, IFLA_TXQLEN), 500);
+    let mut len = |q: u32| {
+        let e = set(&mut nl, &|r| {
+            r.u32(IFLA_TXQLEN, q);
+        });
+        (e, get_u32(&mut nl, IFLA_TXQLEN))
+    };
+    let max = i16::MAX as u32;
+    t.ok(b"txqlen max", len(max) == (0, max.into()), len(max).0);
+    let (e, kept) = len(max + 1);
+    let refused = e == ERANGE && kept == max.into();
+    t.ok(b"txqlen too long", refused || (host_mode() && e == 0), e);
     // Broadcast address
     let bc = [0x02, 1, 2, 3, 4, 5];
     t.eq(

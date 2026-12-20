@@ -14,6 +14,7 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{print, print_num, println};
+use core::ffi::CStr;
 use hk_syscall::{
     AT_FDCWD, O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, Stat, Timespec,
     UTIME_NOW, UTIME_OMIT, sys_chdir, sys_chmod, sys_chown, sys_close, sys_execve, sys_exit,
@@ -82,12 +83,12 @@ fn chk(name: &[u8], why: &[u8], got: i64, want: i64) -> u64 {
 
 fn wait_ok(name: &[u8], pid: i64) {
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     print(name);
     if st == 0 {
         println(b":OK");
     } else {
-        fail_num(b":FAIL child status ", st as i64);
+        fail_num(b":FAIL child status ", i64::from(st));
     }
 }
 
@@ -113,41 +114,41 @@ fn run_root(name: &'static [u8], f: fn(&[u8]) -> u64) {
 }
 
 /// Create (or truncate) `path` with `data`, then force `mode` and owner
-fn mkfile(path: &[u8], data: &[u8], mode: u32, uid: u32) {
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_WRONLY | O_TRUNC, 0o600);
+fn mkfile(path: &CStr, data: &[u8], mode: u32, uid: u32) {
+    let fd = sys_open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o600);
     if fd >= 0 {
-        sys_write(fd as u64, data.as_ptr(), data.len() as u64);
+        sys_write(fd as u64, data);
         sys_close(fd as u64);
     }
-    sys_chown(path.as_ptr(), uid, uid);
-    sys_chmod(path.as_ptr(), mode);
+    sys_chown(path, uid, uid);
+    sys_chmod(path, mode);
 }
 
-fn mkdirm(path: &[u8], mode: u32, uid: u32) {
-    sys_mkdir(path.as_ptr(), 0o700);
-    sys_chown(path.as_ptr(), uid, uid);
-    sys_chmod(path.as_ptr(), mode);
+fn mkdirm(path: &CStr, mode: u32, uid: u32) {
+    sys_mkdir(path, 0o700);
+    sys_chown(path, uid, uid);
+    sys_chmod(path, mode);
 }
 
-fn mode_of(path: &[u8]) -> i64 {
+fn mode_of(path: &CStr) -> i64 {
     let mut st = Stat::default();
-    if sys_stat(path.as_ptr(), &mut st) != 0 {
+    if sys_stat(path, &mut st) != 0 {
         return -1;
     }
-    (st.st_mode & 0o7777) as i64
+    i64::from(st.st_mode & 0o7777)
 }
 
-fn owner_of(path: &[u8]) -> (i64, i64) {
+fn owner_of(path: &CStr) -> (i64, i64) {
     let mut st = Stat::default();
-    if sys_stat(path.as_ptr(), &mut st) != 0 {
+    if sys_stat(path, &mut st) != 0 {
         return (-1, -1);
     }
-    (st.st_uid as i64, st.st_gid as i64)
+    (i64::from(st.st_uid), i64::from(st.st_gid))
 }
 
 /// open + close; returns the open result (fd >= 0 mapped to 0)
-fn try_open(path: &[u8], flags: u32) -> i64 {
-    let fd = sys_open(path.as_ptr(), flags, 0o666);
+fn try_open(path: &CStr, flags: u32) -> i64 {
+    let fd = sys_open(path, flags, 0o666);
     if fd >= 0 {
         sys_close(fd as u64);
         return 0;
@@ -155,33 +156,32 @@ fn try_open(path: &[u8], flags: u32) -> i64 {
     fd
 }
 
-fn exec(path: &[u8]) -> i64 {
-    let argv: [*const u8; 2] = [path.as_ptr(), core::ptr::null()];
-    let envp: [*const u8; 1] = [core::ptr::null()];
-    sys_execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr())
+fn exec(path: &CStr) -> i64 {
+    let argv = [path];
+    sys_execve(path, &argv, &[])
 }
 
 fn setup() {
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    mkdirm(b"/tmp/dac\0", 0o755, 0);
-    mkfile(b"/tmp/dac/f600\0", b"secret", 0o600, 0);
-    mkfile(b"/tmp/dac/f644\0", b"public", 0o644, 0);
-    mkfile(b"/tmp/dac/f666\0", b"shared", 0o666, 0);
-    mkfile(b"/tmp/dac/f000\0", b"locked", 0o000, 0);
-    mkfile(b"/tmp/dac/x100\0", b"junk junk junk\n", 0o100, USER);
-    mkfile(b"/tmp/dac/x755\0", b"junk junk junk\n", 0o755, 0);
-    mkdirm(b"/tmp/dac/d700\0", 0o700, 0);
-    mkfile(b"/tmp/dac/d700/in\0", b"x", 0o644, 0);
-    mkdirm(b"/tmp/dac/sticky\0", 0o1777, 0);
-    mkfile(b"/tmp/dac/sticky/rootf\0", b"r", 0o666, 0);
-    mkdirm(b"/tmp/dac/sgid\0", 0o2777, 0);
-    sys_chown(b"/tmp/dac/sgid\0".as_ptr(), 0, 3000);
-    sys_chmod(b"/tmp/dac/sgid\0".as_ptr(), 0o2777);
-    mkdirm(b"/tmp/dac/rn\0", 0o755, USER);
-    mkdirm(b"/tmp/dac/rn/a\0", 0o755, USER);
-    mkdirm(b"/tmp/dac/rn/b\0", 0o755, USER);
-    mkdirm(b"/tmp/dac/rn/a/rootsub\0", 0o755, 0);
-    mkfile(b"/tmp/dac/suid\0", b"0123456789", 0o6777, 0);
+    sys_mkdir(c"/tmp", 0o1777);
+    mkdirm(c"/tmp/dac", 0o755, 0);
+    mkfile(c"/tmp/dac/f600", b"secret", 0o600, 0);
+    mkfile(c"/tmp/dac/f644", b"public", 0o644, 0);
+    mkfile(c"/tmp/dac/f666", b"shared", 0o666, 0);
+    mkfile(c"/tmp/dac/f000", b"locked", 0o000, 0);
+    mkfile(c"/tmp/dac/x100", b"junk junk junk\n", 0o100, USER);
+    mkfile(c"/tmp/dac/x755", b"junk junk junk\n", 0o755, 0);
+    mkdirm(c"/tmp/dac/d700", 0o700, 0);
+    mkfile(c"/tmp/dac/d700/in", b"x", 0o644, 0);
+    mkdirm(c"/tmp/dac/sticky", 0o1777, 0);
+    mkfile(c"/tmp/dac/sticky/rootf", b"r", 0o666, 0);
+    mkdirm(c"/tmp/dac/sgid", 0o2777, 0);
+    sys_chown(c"/tmp/dac/sgid", 0, 3000);
+    sys_chmod(c"/tmp/dac/sgid", 0o2777);
+    mkdirm(c"/tmp/dac/rn", 0o755, USER);
+    mkdirm(c"/tmp/dac/rn/a", 0o755, USER);
+    mkdirm(c"/tmp/dac/rn/b", 0o755, USER);
+    mkdirm(c"/tmp/dac/rn/a/rootsub", 0o755, 0);
+    mkfile(c"/tmp/dac/suid", b"0123456789", 0o6777, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -194,52 +194,47 @@ fn t_open(n: &[u8]) -> u64 {
     f += chk(
         n,
         b"0600 read",
-        try_open(b"/tmp/dac/f600\0", O_RDONLY),
+        try_open(c"/tmp/dac/f600", O_RDONLY),
         EACCES,
     );
     f += chk(
         n,
         b"0600 write",
-        try_open(b"/tmp/dac/f600\0", O_WRONLY),
+        try_open(c"/tmp/dac/f600", O_WRONLY),
         EACCES,
     );
-    f += chk(n, b"0644 read", try_open(b"/tmp/dac/f644\0", O_RDONLY), 0);
+    f += chk(n, b"0644 read", try_open(c"/tmp/dac/f644", O_RDONLY), 0);
     f += chk(
         n,
         b"0644 write",
-        try_open(b"/tmp/dac/f644\0", O_WRONLY),
+        try_open(c"/tmp/dac/f644", O_WRONLY),
         EACCES,
     );
-    f += chk(
-        n,
-        b"0644 rdwr",
-        try_open(b"/tmp/dac/f644\0", O_RDWR),
-        EACCES,
-    );
+    f += chk(n, b"0644 rdwr", try_open(c"/tmp/dac/f644", O_RDWR), EACCES);
     f += chk(
         n,
         b"0644 trunc",
-        try_open(b"/tmp/dac/f644\0", O_RDONLY | O_TRUNC),
+        try_open(c"/tmp/dac/f644", O_RDONLY | O_TRUNC),
         EACCES,
     );
-    f += chk(n, b"0666 rdwr", try_open(b"/tmp/dac/f666\0", O_RDWR), 0);
-    f += chk(n, b"dir write", try_open(b"/tmp/dac\0", O_WRONLY), EISDIR);
+    f += chk(n, b"0666 rdwr", try_open(c"/tmp/dac/f666", O_RDWR), 0);
+    f += chk(n, b"dir write", try_open(c"/tmp/dac", O_WRONLY), EISDIR);
     f += chk(
         n,
         b"noatime",
-        try_open(b"/tmp/dac/f644\0", O_RDONLY | O_NOATIME),
+        try_open(c"/tmp/dac/f644", O_RDONLY | O_NOATIME),
         EPERM,
     );
     f += chk(
         n,
         b"access r",
-        sys_faccessat(AT_FDCWD, b"/tmp/dac/f600\0".as_ptr(), R_OK),
+        sys_faccessat(AT_FDCWD, c"/tmp/dac/f600", R_OK),
         EACCES,
     );
     f += chk(
         n,
         b"access w",
-        sys_faccessat(AT_FDCWD, b"/tmp/dac/f666\0".as_ptr(), W_OK),
+        sys_faccessat(AT_FDCWD, c"/tmp/dac/f666", W_OK),
         0,
     );
     f
@@ -249,43 +244,28 @@ fn t_open(n: &[u8]) -> u64 {
 fn t_search(n: &[u8]) -> u64 {
     let mut st = Stat::default();
     let mut f = 0;
-    f += chk(
-        n,
-        b"stat",
-        sys_stat(b"/tmp/dac/d700/in\0".as_ptr(), &mut st),
-        EACCES,
-    );
-    f += chk(
-        n,
-        b"open",
-        try_open(b"/tmp/dac/d700/in\0", O_RDONLY),
-        EACCES,
-    );
+    f += chk(n, b"stat", sys_stat(c"/tmp/dac/d700/in", &mut st), EACCES);
+    f += chk(n, b"open", try_open(c"/tmp/dac/d700/in", O_RDONLY), EACCES);
     f += chk(
         n,
         b"missing",
-        try_open(b"/tmp/dac/d700/none\0", O_RDONLY),
+        try_open(c"/tmp/dac/d700/none", O_RDONLY),
         EACCES,
     );
     f += chk(
         n,
         b"dotdot",
-        try_open(b"/tmp/dac/d700/../f644\0", O_RDONLY),
+        try_open(c"/tmp/dac/d700/../f644", O_RDONLY),
         EACCES,
     );
     f += chk(
         n,
         b"opendir",
-        try_open(b"/tmp/dac/d700\0", O_RDONLY | O_DIRECTORY),
+        try_open(c"/tmp/dac/d700", O_RDONLY | O_DIRECTORY),
         EACCES,
     );
-    f += chk(
-        n,
-        b"stat dir",
-        sys_stat(b"/tmp/dac/d700\0".as_ptr(), &mut st),
-        0,
-    );
-    f += chk(n, b"chdir", sys_chdir(b"/tmp/dac/d700\0".as_ptr()), EACCES);
+    f += chk(n, b"stat dir", sys_stat(c"/tmp/dac/d700", &mut st), 0);
+    f += chk(n, b"chdir", sys_chdir(c"/tmp/dac/d700"), EACCES);
     f
 }
 
@@ -295,112 +275,84 @@ fn t_create(n: &[u8]) -> u64 {
     f += chk(
         n,
         b"creat",
-        try_open(b"/tmp/dac/new\0", O_CREAT | O_WRONLY),
+        try_open(c"/tmp/dac/new", O_CREAT | O_WRONLY),
         EACCES,
     );
-    f += chk(
-        n,
-        b"mkdir",
-        sys_mkdir(b"/tmp/dac/newd\0".as_ptr(), 0o755),
-        EACCES,
-    );
+    f += chk(n, b"mkdir", sys_mkdir(c"/tmp/dac/newd", 0o755), EACCES);
     f += chk(
         n,
         b"mkdir exist",
-        sys_mkdir(b"/tmp/dac/d700\0".as_ptr(), 0o755),
+        sys_mkdir(c"/tmp/dac/d700", 0o755),
         EEXIST,
     );
-    f += chk(
-        n,
-        b"symlink",
-        sys_symlink(b"x\0".as_ptr(), b"/tmp/dac/sl\0".as_ptr()),
-        EACCES,
-    );
+    f += chk(n, b"symlink", sys_symlink(c"x", c"/tmp/dac/sl"), EACCES);
     // Own source file: protected_hardlinks (1 on Ubuntu, 0 upstream) allows it
-    let r = sys_link(b"/tmp/dac/x100\0".as_ptr(), b"/tmp/dac/ln\0".as_ptr());
+    let r = sys_link(c"/tmp/dac/x100", c"/tmp/dac/ln");
     f += chk(n, b"link", r, EACCES);
-    f += chk(
-        n,
-        b"unlink",
-        sys_unlink(b"/tmp/dac/f644\0".as_ptr()),
-        EACCES,
-    );
-    f += chk(n, b"rmdir", sys_rmdir(b"/tmp/dac/d700\0".as_ptr()), EACCES);
-    let r = sys_rename(b"/tmp/dac/f644\0".as_ptr(), b"/tmp/dac/sticky/x\0".as_ptr());
+    f += chk(n, b"unlink", sys_unlink(c"/tmp/dac/f644"), EACCES);
+    f += chk(n, b"rmdir", sys_rmdir(c"/tmp/dac/d700"), EACCES);
+    let r = sys_rename(c"/tmp/dac/f644", c"/tmp/dac/sticky/x");
     f += chk(n, b"rename", r, EACCES);
-    f += chk(n, b"still", try_open(b"/tmp/dac/f644\0", O_RDONLY), 0);
+    f += chk(n, b"still", try_open(c"/tmp/dac/f644", O_RDONLY), 0);
     f
 }
 
 /// Sticky directory: only the file's or directory's owner may remove
 fn t_sticky(n: &[u8]) -> u64 {
     let mut f = 0;
-    let mine = b"/tmp/dac/sticky/mine\0";
+    let mine = c"/tmp/dac/sticky/mine";
     f += chk(n, b"create", try_open(mine, O_CREAT | O_WRONLY), 0);
     f += chk(
         n,
         b"unlink other",
-        sys_unlink(b"/tmp/dac/sticky/rootf\0".as_ptr()),
+        sys_unlink(c"/tmp/dac/sticky/rootf"),
         EPERM,
     );
-    let r = sys_rename(
-        b"/tmp/dac/sticky/rootf\0".as_ptr(),
-        b"/tmp/dac/sticky/y\0".as_ptr(),
-    );
+    let r = sys_rename(c"/tmp/dac/sticky/rootf", c"/tmp/dac/sticky/y");
     f += chk(n, b"rename other", r, EPERM);
-    let r = sys_rename(mine.as_ptr(), b"/tmp/dac/sticky/rootf\0".as_ptr());
+    let r = sys_rename(mine, c"/tmp/dac/sticky/rootf");
     f += chk(n, b"replace other", r, EPERM);
-    f += chk(n, b"unlink own", sys_unlink(mine.as_ptr()), 0);
+    f += chk(n, b"unlink own", sys_unlink(mine), 0);
     f
 }
 
 /// execve needs x permission on a regular file
 fn t_exec(n: &[u8]) -> u64 {
     let mut f = 0;
-    f += chk(n, b"0644", exec(b"/tmp/dac/f644\0"), EACCES);
-    f += chk(n, b"dir", exec(b"/tmp/dac\0"), EACCES);
-    f += chk(n, b"search", exec(b"/tmp/dac/d700/in\0"), EACCES);
-    f += chk(n, b"x100 own", exec(b"/tmp/dac/x100\0"), ENOEXEC);
+    f += chk(n, b"0644", exec(c"/tmp/dac/f644"), EACCES);
+    f += chk(n, b"dir", exec(c"/tmp/dac"), EACCES);
+    f += chk(n, b"search", exec(c"/tmp/dac/d700/in"), EACCES);
+    f += chk(n, b"x100 own", exec(c"/tmp/dac/x100"), ENOEXEC);
     f
 }
 
 /// chmod is owner-only (CAP_FOWNER); SGID dropped outside the group
 fn t_chmod(n: &[u8]) -> u64 {
     let mut f = 0;
-    f += chk(
-        n,
-        b"other",
-        sys_chmod(b"/tmp/dac/f666\0".as_ptr(), 0o777),
-        EPERM,
-    );
-    let p = b"/tmp/dac/sticky/cm\0";
-    let fd = sys_open(p.as_ptr(), O_CREAT | O_WRONLY, 0o644);
-    f += chk(n, b"create", (fd >= 0) as i64, 1);
+    f += chk(n, b"other", sys_chmod(c"/tmp/dac/f666", 0o777), EPERM);
+    let p = c"/tmp/dac/sticky/cm";
+    let fd = sys_open(p, O_CREAT | O_WRONLY, 0o644);
+    f += chk(n, b"create", i64::from(fd >= 0), 1);
     f += chk(n, b"fchmod own", sys_fchmod(fd as i32, 0o2755), 0);
     f += chk(n, b"own mode", mode_of(p), 0o2755);
     sys_close(fd as u64);
-    f += chk(n, b"fchown grp", sys_chown(p.as_ptr(), u32::MAX, 0), EPERM);
-    sys_unlink(p.as_ptr());
+    f += chk(n, b"fchown grp", sys_chown(p, u32::MAX, 0), EPERM);
+    sys_unlink(p);
     f
 }
 
 /// chown needs CAP_CHOWN except an owner "changing" to its own ids
 fn t_chown(n: &[u8]) -> u64 {
     let mut f = 0;
-    f += chk(
-        n,
-        b"other",
-        sys_chown(b"/tmp/dac/f666\0".as_ptr(), USER, USER),
-        EPERM,
-    );
-    let p = b"/tmp/dac/sticky/co\0";
-    let fd = sys_open(p.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    f += chk(n, b"other", sys_chown(c"/tmp/dac/f666", USER, USER), EPERM);
+    let p = c"/tmp/dac/sticky/co";
+    let fd = sys_open(p, O_CREAT | O_WRONLY, 0o644);
     f += chk(n, b"give away", sys_fchown(fd as i32, 0, u32::MAX), EPERM);
     f += chk(n, b"to group 0", sys_fchown(fd as i32, u32::MAX, 0), EPERM);
     f += chk(n, b"to self", sys_fchown(fd as i32, USER, USER), 0);
     f += chk(n, b"noop", sys_fchown(fd as i32, u32::MAX, u32::MAX), 0);
     sys_close(fd as u64);
-    sys_unlink(p.as_ptr());
+    sys_unlink(p);
     f
 }
 
@@ -436,74 +388,54 @@ fn t_utimes(n: &[u8]) -> u64 {
             tv_nsec: UTIME_OMIT,
         },
     ];
-    let rw = b"/tmp/dac/f666\0".as_ptr();
-    let ro = b"/tmp/dac/f644\0".as_ptr();
+    let rw = c"/tmp/dac/f666";
+    let ro = c"/tmp/dac/f644";
     let mut f = 0;
     f += chk(
         n,
         b"explicit",
-        sys_utimensat(AT_FDCWD, rw, set.as_ptr(), 0),
+        sys_utimensat(AT_FDCWD, Some(rw), Some(&set), 0),
         EPERM,
     );
-    f += chk(
-        n,
-        b"null rw",
-        sys_utimensat(AT_FDCWD, rw, core::ptr::null(), 0),
-        0,
-    );
+    f += chk(n, b"null rw", sys_utimensat(AT_FDCWD, Some(rw), None, 0), 0);
     f += chk(
         n,
         b"now rw",
-        sys_utimensat(AT_FDCWD, rw, now.as_ptr(), 0),
+        sys_utimensat(AT_FDCWD, Some(rw), Some(&now), 0),
         0,
     );
     f += chk(
         n,
         b"null ro",
-        sys_utimensat(AT_FDCWD, ro, core::ptr::null(), 0),
+        sys_utimensat(AT_FDCWD, Some(ro), None, 0),
         EACCES,
     );
-    f += chk(n, b"omit", sys_utimensat(AT_FDCWD, ro, omit.as_ptr(), 0), 0);
+    f += chk(
+        n,
+        b"omit",
+        sys_utimensat(AT_FDCWD, Some(ro), Some(&omit), 0),
+        0,
+    );
     f
 }
 
 /// truncate needs write access
 fn t_truncate(n: &[u8]) -> u64 {
     let mut f = 0;
-    f += chk(
-        n,
-        b"0644",
-        sys_truncate(b"/tmp/dac/f644\0".as_ptr(), 0),
-        EACCES,
-    );
-    f += chk(n, b"0666", sys_truncate(b"/tmp/dac/f666\0".as_ptr(), 6), 0);
-    f += chk(
-        n,
-        b"dir",
-        sys_truncate(b"/tmp/dac/sticky\0".as_ptr(), 0),
-        EISDIR,
-    );
+    f += chk(n, b"0644", sys_truncate(c"/tmp/dac/f644", 0), EACCES);
+    f += chk(n, b"0666", sys_truncate(c"/tmp/dac/f666", 6), 0);
+    f += chk(n, b"dir", sys_truncate(c"/tmp/dac/sticky", 0), EISDIR);
     f
 }
 
 /// Moving a directory to another parent needs write on it (its "..")
 fn t_rename_dir(n: &[u8]) -> u64 {
     let mut f = 0;
-    let a = b"/tmp/dac/rn/a/rootsub\0";
-    let r = sys_rename(a.as_ptr(), b"/tmp/dac/rn/b/rootsub\0".as_ptr());
+    let a = c"/tmp/dac/rn/a/rootsub";
+    let r = sys_rename(a, c"/tmp/dac/rn/b/rootsub");
     f += chk(n, b"cross", r, EACCES);
-    f += chk(
-        n,
-        b"same dir",
-        sys_rename(a.as_ptr(), b"/tmp/dac/rn/a/r2\0".as_ptr()),
-        0,
-    );
-    f += chk(
-        n,
-        b"back",
-        sys_rename(b"/tmp/dac/rn/a/r2\0".as_ptr(), a.as_ptr()),
-        0,
-    );
+    f += chk(n, b"same dir", sys_rename(a, c"/tmp/dac/rn/a/r2"), 0);
+    f += chk(n, b"back", sys_rename(c"/tmp/dac/rn/a/r2", a), 0);
     f
 }
 
@@ -511,22 +443,22 @@ fn t_rename_dir(n: &[u8]) -> u64 {
 fn t_owner_new(n: &[u8]) -> u64 {
     let mut f = 0;
     sys_umask(0o077);
-    let p = b"/tmp/dac/sticky/own\0";
+    let p = c"/tmp/dac/sticky/own";
     f += chk(n, b"create", try_open(p, O_CREAT | O_WRONLY), 0);
     let (u, g) = owner_of(p);
-    f += chk(n, b"uid", u, USER as i64);
-    f += chk(n, b"gid", g, USER as i64);
+    f += chk(n, b"uid", u, i64::from(USER));
+    f += chk(n, b"gid", g, i64::from(USER));
     f += chk(n, b"umask", mode_of(p), 0o600);
-    sys_unlink(p.as_ptr());
-    let q = b"/tmp/dac/sgid/f\0";
+    sys_unlink(p);
+    let q = c"/tmp/dac/sgid/f";
     f += chk(n, b"sgid create", try_open(q, O_CREAT | O_WRONLY), 0);
     f += chk(n, b"sgid gid", owner_of(q).1, 3000);
-    let d = b"/tmp/dac/sgid/d\0";
-    f += chk(n, b"sgid mkdir", sys_mkdir(d.as_ptr(), 0o777), 0);
+    let d = c"/tmp/dac/sgid/d";
+    f += chk(n, b"sgid mkdir", sys_mkdir(d, 0o777), 0);
     f += chk(n, b"sgid dir mode", mode_of(d), 0o2700);
     f += chk(n, b"sgid dir gid", owner_of(d).1, 3000);
-    sys_unlink(q.as_ptr());
-    sys_rmdir(d.as_ptr());
+    sys_unlink(q);
+    sys_rmdir(d);
     f
 }
 
@@ -534,21 +466,9 @@ fn t_owner_new(n: &[u8]) -> u64 {
 fn t_xattr(n: &[u8]) -> u64 {
     let v = b"v";
     let mut f = 0;
-    let r = sys_setxattr(
-        b"/tmp/dac/f644\0".as_ptr(),
-        b"user.x\0".as_ptr(),
-        v.as_ptr(),
-        1,
-        0,
-    );
+    let r = sys_setxattr(c"/tmp/dac/f644", c"user.x", &v[..1], 0);
     f += chk(n, b"user ro", r, EACCES);
-    let r = sys_setxattr(
-        b"/tmp/dac/f666\0".as_ptr(),
-        b"trusted.x\0".as_ptr(),
-        v.as_ptr(),
-        1,
-        0,
-    );
+    let r = sys_setxattr(c"/tmp/dac/f666", c"trusted.x", &v[..1], 0);
     f += chk(n, b"trusted", r, EPERM);
     f
 }
@@ -556,10 +476,10 @@ fn t_xattr(n: &[u8]) -> u64 {
 /// A write by an unprivileged process clears SUID and (group-exec) SGID
 fn t_suid_write(n: &[u8]) -> u64 {
     let mut f = 0;
-    let p = b"/tmp/dac/suid\0";
-    let fd = sys_open(p.as_ptr(), O_WRONLY, 0);
-    f += chk(n, b"open", (fd >= 0) as i64, 1);
-    f += chk(n, b"write", sys_write(fd as u64, b"x".as_ptr(), 1), 1);
+    let p = c"/tmp/dac/suid";
+    let fd = sys_open(p, O_WRONLY, 0);
+    f += chk(n, b"open", i64::from(fd >= 0), 1);
+    f += chk(n, b"write", sys_write(fd as u64, b"x"), 1);
     sys_close(fd as u64);
     f += chk(n, b"mode", mode_of(p), 0o777);
     f
@@ -572,36 +492,31 @@ fn t_suid_write(n: &[u8]) -> u64 {
 /// CAP_DAC_OVERRIDE: read/write anything, exec only with some x bit
 fn t_root(n: &[u8]) -> u64 {
     let mut f = 0;
-    f += chk(n, b"read 0000", try_open(b"/tmp/dac/f000\0", O_RDONLY), 0);
-    f += chk(n, b"write 0000", try_open(b"/tmp/dac/f000\0", O_WRONLY), 0);
+    f += chk(n, b"read 0000", try_open(c"/tmp/dac/f000", O_RDONLY), 0);
+    f += chk(n, b"write 0000", try_open(c"/tmp/dac/f000", O_WRONLY), 0);
     f += chk(
         n,
         b"search 0700",
-        try_open(b"/tmp/dac/d700/in\0", O_RDONLY),
+        try_open(c"/tmp/dac/d700/in", O_RDONLY),
         0,
     );
-    f += chk(n, b"exec 0644", exec(b"/tmp/dac/f644\0"), EACCES);
-    f += chk(n, b"exec 0100", exec(b"/tmp/dac/x100\0"), ENOEXEC);
-    let x = sys_faccessat(AT_FDCWD, b"/tmp/dac/f644\0".as_ptr(), X_OK);
+    f += chk(n, b"exec 0644", exec(c"/tmp/dac/f644"), EACCES);
+    f += chk(n, b"exec 0100", exec(c"/tmp/dac/x100"), ENOEXEC);
+    let x = sys_faccessat(AT_FDCWD, c"/tmp/dac/f644", X_OK);
     f += chk(n, b"access x 0644", x, EACCES);
-    let x = sys_faccessat(AT_FDCWD, b"/tmp/dac/x755\0".as_ptr(), X_OK);
+    let x = sys_faccessat(AT_FDCWD, c"/tmp/dac/x755", X_OK);
     f += chk(n, b"access x 0755", x, 0);
-    f += chk(n, b"dir write", try_open(b"/tmp/dac\0", O_RDWR), EISDIR);
-    f += chk(
-        n,
-        b"missing",
-        try_open(b"/tmp/dac/none\0", O_RDONLY),
-        ENOENT,
-    );
+    f += chk(n, b"dir write", try_open(c"/tmp/dac", O_RDWR), EISDIR);
+    f += chk(n, b"missing", try_open(c"/tmp/dac/none", O_RDONLY), ENOENT);
     // Root keeps SUID on its own writes (CAP_FSETID)
-    mkfile(b"/tmp/dac/rsuid\0", b"abc", 0o4755, USER);
-    let fd = sys_open(b"/tmp/dac/rsuid\0".as_ptr(), O_WRONLY, 0);
-    sys_write(fd as u64, b"x".as_ptr(), 1);
+    mkfile(c"/tmp/dac/rsuid", b"abc", 0o4755, USER);
+    let fd = sys_open(c"/tmp/dac/rsuid", O_WRONLY, 0);
+    sys_write(fd as u64, b"x");
     sys_close(fd as u64);
     f += chk(
         n,
         b"root write keeps suid",
-        mode_of(b"/tmp/dac/rsuid\0"),
+        mode_of(c"/tmp/dac/rsuid"),
         0o4755,
     );
     f
@@ -614,24 +529,24 @@ fn t_fsuid(n: &[u8]) -> u64 {
     f += chk(
         n,
         b"fsuid 0600",
-        try_open(b"/tmp/dac/f600\0", O_RDONLY),
+        try_open(c"/tmp/dac/f600", O_RDONLY),
         EACCES,
     );
-    f += chk(n, b"fsuid 0644", try_open(b"/tmp/dac/f644\0", O_RDONLY), 0);
+    f += chk(n, b"fsuid 0644", try_open(c"/tmp/dac/f644", O_RDONLY), 0);
     // access() checks with the real uid (0), not the fsuid
-    let r = sys_faccessat(AT_FDCWD, b"/tmp/dac/f600\0".as_ptr(), R_OK);
+    let r = sys_faccessat(AT_FDCWD, c"/tmp/dac/f600", R_OK);
     f += chk(n, b"access real", r, 0);
     sys_setfsuid(0);
-    f += chk(n, b"fsuid back", try_open(b"/tmp/dac/f600\0", O_RDONLY), 0);
+    f += chk(n, b"fsuid back", try_open(c"/tmp/dac/f600", O_RDONLY), 0);
     f
 }
 
 /// chown clears SUID even when root does it
 fn t_root_chown(n: &[u8]) -> u64 {
-    let p = b"/tmp/dac/csuid\0";
+    let p = c"/tmp/dac/csuid";
     mkfile(p, b"abc", 0o4755, USER);
     let mut f = 0;
-    f += chk(n, b"chown", sys_chown(p.as_ptr(), 0, 0), 0);
+    f += chk(n, b"chown", sys_chown(p, 0, 0), 0);
     f += chk(n, b"mode", mode_of(p), 0o755);
     f
 }
@@ -641,14 +556,14 @@ fn t_root_chown(n: &[u8]) -> u64 {
 /// the child may only ever get a file it created itself
 fn creat_race() {
     const N: u32 = 2000;
-    let p = b"/tmp/dac/sticky/race\0";
+    let p = c"/tmp/dac/sticky/race";
     let pid = sys_fork();
     if pid == 0 {
         if sys_setresgid(USER, USER, USER) != 0 || sys_setresuid(USER, USER, USER) != 0 {
             sys_exit(90);
         }
         for _ in 0..N {
-            let fd = sys_open(p.as_ptr(), O_CREAT | O_RDWR, 0o600);
+            let fd = sys_open(p, O_CREAT | O_RDWR, 0o600);
             if fd < 0 {
                 continue;
             }
@@ -658,19 +573,19 @@ fn creat_race() {
             if st.st_uid != USER {
                 sys_exit(1);
             }
-            sys_unlink(p.as_ptr());
+            sys_unlink(p);
         }
         sys_exit(0);
     }
     for _ in 0..N {
-        let fd = sys_open(p.as_ptr(), O_CREAT | O_EXCL | O_WRONLY, 0o600);
+        let fd = sys_open(p, O_CREAT | O_EXCL | O_WRONLY, 0o600);
         if fd >= 0 {
             sys_close(fd as u64);
-            sys_unlink(p.as_ptr());
+            sys_unlink(p);
         }
     }
     wait_ok(b"DAC_CREAT_RACE", pid);
-    sys_unlink(p.as_ptr());
+    sys_unlink(p);
 }
 
 // ---------------------------------------------------------------------------
@@ -680,17 +595,17 @@ fn creat_race() {
 /// The fs.protected_* values the child expects (0 or 1)
 static PROTECTED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-const PROT_KNOBS: [&[u8]; 4] = [
-    b"/proc/sys/fs/protected_symlinks\0",
-    b"/proc/sys/fs/protected_hardlinks\0",
-    b"/proc/sys/fs/protected_fifos\0",
-    b"/proc/sys/fs/protected_regular\0",
+const PROT_KNOBS: [&CStr; 4] = [
+    c"/proc/sys/fs/protected_symlinks",
+    c"/proc/sys/fs/protected_hardlinks",
+    c"/proc/sys/fs/protected_fifos",
+    c"/proc/sys/fs/protected_regular",
 ];
 
 fn set_protected(v: u8) -> bool {
     PROT_KNOBS.iter().all(|k| {
-        let fd = sys_open(k.as_ptr(), O_WRONLY, 0);
-        let ok = fd >= 0 && sys_write(fd as u64, [b'0' + v].as_ptr(), 1) == 1;
+        let fd = sys_open(k, O_WRONLY, 0);
+        let ok = fd >= 0 && sys_write(fd as u64, &[b'0' + v]) == 1;
         if fd >= 0 {
             sys_close(fd as u64);
         }
@@ -704,35 +619,32 @@ fn protected() {
     // the caller: what the knobs guard), and a root file elsewhere to
     // hard-link
     const OTHER: u32 = 3000;
-    mkdirm(b"/tmp/dac/prot\0", 0o1777, 0);
-    mkfile(b"/tmp/dac/prot/f\0", b"x", 0o666, OTHER);
-    hk_syscall::sys_mknod(b"/tmp/dac/prot/p\0".as_ptr(), 0o010666, 0);
-    sys_chmod(b"/tmp/dac/prot/p\0".as_ptr(), 0o666);
-    sys_chown(b"/tmp/dac/prot/p\0".as_ptr(), OTHER, OTHER);
-    sys_symlink(b"/tmp/dac/prot/f\0".as_ptr(), b"/tmp/dac/prot/l\0".as_ptr());
-    hk_syscall::sys_lchown(b"/tmp/dac/prot/l\0".as_ptr(), OTHER, OTHER);
+    mkdirm(c"/tmp/dac/prot", 0o1777, 0);
+    mkfile(c"/tmp/dac/prot/f", b"x", 0o666, OTHER);
+    hk_syscall::sys_mknod(c"/tmp/dac/prot/p", 0o010666, 0);
+    sys_chmod(c"/tmp/dac/prot/p", 0o666);
+    sys_chown(c"/tmp/dac/prot/p", OTHER, OTHER);
+    sys_symlink(c"/tmp/dac/prot/f", c"/tmp/dac/prot/l");
+    hk_syscall::sys_lchown(c"/tmp/dac/prot/l", OTHER, OTHER);
     // A third user's device node there (checked whatever the knobs), and
     // a link to the regular file from a plain directory (the file's own
     // directory decides)
-    hk_syscall::sys_mknod(b"/tmp/dac/prot/c\0".as_ptr(), 0o020666, (1 << 8) | 3);
-    sys_chmod(b"/tmp/dac/prot/c\0".as_ptr(), 0o666);
-    sys_chown(b"/tmp/dac/prot/c\0".as_ptr(), OTHER, OTHER);
-    mkdirm(b"/tmp/dac/plain\0", 0o777, 0);
-    sys_symlink(
-        b"/tmp/dac/prot/f\0".as_ptr(),
-        b"/tmp/dac/plain/lnk\0".as_ptr(),
-    );
+    hk_syscall::sys_mknod(c"/tmp/dac/prot/c", 0o020666, (1 << 8) | 3);
+    sys_chmod(c"/tmp/dac/prot/c", 0o666);
+    sys_chown(c"/tmp/dac/prot/c", OTHER, OTHER);
+    mkdirm(c"/tmp/dac/plain", 0o777, 0);
+    sys_symlink(c"/tmp/dac/prot/f", c"/tmp/dac/plain/lnk");
     // A third user's link to a directory in the sticky one
-    sys_symlink(b"/tmp/dac/plain\0".as_ptr(), b"/tmp/dac/prot/ld\0".as_ptr());
-    hk_syscall::sys_lchown(b"/tmp/dac/prot/ld\0".as_ptr(), OTHER, OTHER);
-    mkfile(b"/tmp/dac/hl_src\0", b"y", 0o600, 0);
+    sys_symlink(c"/tmp/dac/plain", c"/tmp/dac/prot/ld");
+    hk_syscall::sys_lchown(c"/tmp/dac/prot/ld", OTHER, OTHER);
+    mkfile(c"/tmp/dac/hl_src", b"y", 0o600, 0);
     // A root file in the sticky directory with a third user's file from
     // the plain one bind-mounted on it: the directory the last name was
     // looked up in decides (Linux nd->dir_mode), not the mounted file's
-    mkfile(b"/tmp/dac/prot/m\0", b"", 0o666, 0);
-    mkfile(b"/tmp/dac/plain/o\0", b"o", 0o666, OTHER);
-    let (src, dst) = (b"/tmp/dac/plain/o\0", b"/tmp/dac/prot/m\0");
-    sys_mount(src.as_ptr(), dst.as_ptr(), core::ptr::null(), MS_BIND, 0);
+    mkfile(c"/tmp/dac/prot/m", b"", 0o666, 0);
+    mkfile(c"/tmp/dac/plain/o", b"o", 0o666, OTHER);
+    let (src, dst) = (c"/tmp/dac/plain/o", c"/tmp/dac/prot/m");
+    sys_mount(Some(src), dst, None, MS_BIND, None);
     for (v, name) in [(0u8, &b"DAC_PROTECTED_OFF"[..]), (1, b"DAC_PROTECTED_ON")] {
         if !set_protected(v) {
             print(name);
@@ -742,10 +654,10 @@ fn protected() {
         PROTECTED.store(u32::from(v), core::sync::atomic::Ordering::Relaxed);
         run(name, t_protected);
         // The child cannot unlink root's link in the sticky directory
-        sys_unlink(b"/tmp/dac/prot/hl\0".as_ptr());
+        sys_unlink(c"/tmp/dac/prot/hl");
     }
     set_protected(0);
-    sys_umount2(dst.as_ptr(), 0);
+    sys_umount2(dst, 0);
 }
 
 fn t_protected(name: &[u8]) -> u64 {
@@ -759,50 +671,27 @@ fn t_protected(name: &[u8]) -> u64 {
         }
     };
     let mut bad = 0;
-    let r = closed(sys_open(b"/tmp/dac/prot/l\0".as_ptr(), O_RDONLY, 0));
+    let r = closed(sys_open(c"/tmp/dac/prot/l", O_RDONLY, 0));
     bad += chk(name, b"follow symlink", r, if on { EACCES } else { 0 });
-    let r = sys_link(
-        b"/tmp/dac/hl_src\0".as_ptr(),
-        b"/tmp/dac/prot/hl\0".as_ptr(),
-    );
+    let r = sys_link(c"/tmp/dac/hl_src", c"/tmp/dac/prot/hl");
     bad += chk(name, b"hard link", r, if on { EPERM } else { 0 });
-    let r = closed(sys_open(
-        b"/tmp/dac/prot/f\0".as_ptr(),
-        O_CREAT | O_RDWR,
-        0o666,
-    ));
+    let r = closed(sys_open(c"/tmp/dac/prot/f", O_CREAT | O_RDWR, 0o666));
     bad += chk(name, b"O_CREAT regular", r, if on { EACCES } else { 0 });
     let nb = hk_syscall::O_NONBLOCK;
-    let r = closed(sys_open(
-        b"/tmp/dac/prot/p\0".as_ptr(),
-        O_CREAT | O_RDONLY | nb,
-        0o666,
-    ));
+    let r = closed(sys_open(c"/tmp/dac/prot/p", O_CREAT | O_RDONLY | nb, 0o666));
     bad += chk(name, b"O_CREAT fifo", r, if on { EACCES } else { 0 });
-    let r = closed(sys_open(
-        b"/tmp/dac/prot/c\0".as_ptr(),
-        O_CREAT | O_RDONLY,
-        0o666,
-    ));
+    let r = closed(sys_open(c"/tmp/dac/prot/c", O_CREAT | O_RDONLY, 0o666));
     bad += chk(name, b"O_CREAT device", r, EACCES);
-    let r = closed(sys_open(
-        b"/tmp/dac/plain/lnk\0".as_ptr(),
-        O_CREAT | O_RDWR,
-        0o666,
-    ));
+    let r = closed(sys_open(c"/tmp/dac/plain/lnk", O_CREAT | O_RDWR, 0o666));
     bad += chk(name, b"O_CREAT via link", r, if on { EACCES } else { 0 });
-    let r = closed(sys_open(
-        b"/tmp/dac/prot/m\0".as_ptr(),
-        O_CREAT | O_RDWR,
-        0o666,
-    ));
+    let r = closed(sys_open(c"/tmp/dac/prot/m", O_CREAT | O_RDWR, 0o666));
     bad += chk(name, b"O_CREAT mounted", r, if on { EACCES } else { 0 });
     // Only the trailing link is checked (Linux pick_link's WALK_TRAILING):
     // one crossed on the way is followed, the same one last is not
     let dir = O_RDONLY | O_DIRECTORY;
-    let r = closed(sys_open(b"/tmp/dac/prot/ld/.\0".as_ptr(), dir, 0));
+    let r = closed(sys_open(c"/tmp/dac/prot/ld/.", dir, 0));
     bad += chk(name, b"link crossed", r, 0);
-    let r = closed(sys_open(b"/tmp/dac/prot/ld/\0".as_ptr(), dir, 0));
+    let r = closed(sys_open(c"/tmp/dac/prot/ld/", dir, 0));
     bad += chk(name, b"link last", r, if on { EACCES } else { 0 });
     bad
 }

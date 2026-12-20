@@ -362,9 +362,11 @@ pub fn update_edges(receiver: &UnixSock) {
 }
 
 /// A MSG_PEEK copied in-flight sockets: a run in progress must not
-/// trust its reference counts (Linux unix_peek_fpl)
+/// trust its reference counts (Linux unix_peek_fpl). Never skipped
+/// because no run is seen: a run on another CPU may have begun, its
+/// `IN_PROGRESS` not visible here yet
 pub fn peek_fpl(fpl: &FpList) {
-    if fpl.count_unix == 0 || !IN_PROGRESS.load(Ordering::Acquire) {
+    if fpl.count_unix == 0 {
         return;
     }
     let _l = PEEK_LOCK.lock();

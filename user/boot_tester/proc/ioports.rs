@@ -27,7 +27,7 @@ pub fn run_tests() {
         return skip(b"PROC_IOPORTS", b"no legacy I/O ports");
     }
     let mut buf = [0u8; 4096];
-    let n = read_file(b"/proc/ioports\0", &mut buf).max(0) as usize;
+    let n = read_file(c"/proc/ioports", &mut buf).max(0) as usize;
     let text = &buf[..n];
     // At any depth (Linux nests them in the PCI root bus's windows
     // from ACPI _CRS; without those they are top level)
@@ -56,7 +56,7 @@ pub fn run_tests() {
 /// a file it opens, but not in one opened before it dropped the
 /// capability; 0, else 10 + the failing step
 fn unprivileged() -> i64 {
-    let early = sys_open(b"/proc/ioports\0".as_ptr(), O_RDONLY, 0);
+    let early = sys_open(c"/proc/ioports", O_RDONLY, 0);
     if early < 0 {
         return 9;
     }
@@ -67,15 +67,15 @@ fn unprivileged() -> i64 {
             pid: 0,
         };
         let mut d = [CapUserData::default(); 2];
-        if sys_capget(&mut h, d.as_mut_ptr()) != 0 {
+        if sys_capget(&mut h, Some(&mut d)) != 0 {
             sys_exit(1);
         }
         d[0].effective &= !(1 << CAP_SYS_ADMIN);
-        if sys_capset(&h, d.as_ptr()) != 0 {
+        if sys_capset(&h, &d) != 0 {
             sys_exit(2);
         }
         let mut buf = [0u8; 4096];
-        let n = read_file(b"/proc/ioports\0", &mut buf).max(0) as usize;
+        let n = read_file(c"/proc/ioports", &mut buf).max(0) as usize;
         let text = &buf[..n];
         let zeroed = text
             .split(|&c| c == b'\n')
@@ -88,7 +88,7 @@ fn unprivileged() -> i64 {
         }
         // The opener's capability, not the reader's
         let mut buf = [0u8; 4096];
-        let n = sys_read(early as u64, buf.as_mut_ptr(), buf.len() as u64).max(0) as usize;
+        let n = sys_read(early as u64, &mut buf).max(0) as usize;
         let opener = buf[..n]
             .split(|&c| c == b'\n')
             .any(|x| trim(x) == b"03f8-03ff : serial");
@@ -96,6 +96,6 @@ fn unprivileged() -> i64 {
     }
     sys_close(early as u64);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st == 0 { 0 } else { 10 + i64::from(st >> 8) }
 }

@@ -133,6 +133,13 @@ impl<T: Clone + UserRegs> Frame<T> {
         unsafe { self.with(|r| r.forget_syscall()) }
     }
 
+    /// Run restart_syscall(2) on return
+    #[inline]
+    pub fn restart_block(&self) {
+        // SAFETY: see above
+        unsafe { self.with(|r| r.restart_block()) }
+    }
+
     /// Re-execute the syscall on return
     #[inline]
     pub fn restart_syscall(&self) {

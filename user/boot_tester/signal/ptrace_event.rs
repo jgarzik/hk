@@ -29,20 +29,19 @@
 
 use crate::harness::verdict;
 use hk_syscall::{
-    sys_clone, sys_exit, sys_fork, sys_getpid, sys_kill, sys_ptrace, sys_vfork, sys_wait4,
+    PR_SET_NO_NEW_PRIVS, PTRACE_CONT, PTRACE_GETEVENTMSG, PTRACE_GETSIGINFO, PTRACE_SETOPTIONS,
+    PTRACE_SYSCALL, PTRACE_TRACEME, SigInfo, Zeroable, sys_clone, sys_exit, sys_fork, sys_getpid,
+    sys_kill, sys_ptrace, sys_vfork, sys_wait4,
 };
+#[cfg(target_arch = "x86_64")]
+use hk_syscall::{PTRACE_GETREGS, PTRACE_SETREGS};
 
-const PTRACE_TRACEME: i64 = 0;
-const PTRACE_CONT: i64 = 7;
-const PTRACE_SYSCALL: i64 = 24;
+const SI_USER: i32 = 0;
 const PTRACE_O_TRACESYSGOOD: u64 = 1;
 const PTRACE_O_TRACEEXEC: u64 = 1 << 4;
 const PTRACE_EVENT_EXEC: i32 = 4;
 const PTRACE_O_TRACESECCOMP: u64 = 1 << 7;
 const PTRACE_EVENT_SECCOMP: i32 = 7;
-const PTRACE_SETOPTIONS: i64 = 0x4200;
-const PTRACE_GETEVENTMSG: i64 = 0x4201;
-const PTRACE_GETSIGINFO: i64 = 0x4202;
 const PTRACE_O_TRACEFORK: u64 = 1 << 1;
 const PTRACE_O_TRACEVFORK: u64 = 1 << 2;
 const PTRACE_O_TRACECLONE: u64 = 1 << 3;
@@ -85,7 +84,6 @@ pub fn run_tests() {
 /// getppid under a filter that traces it: the syscall still runs once
 /// the tracer resumes
 fn seccomp_kid() -> ! {
-    const PR_SET_NO_NEW_PRIVS: i32 = 38;
     const RET_TRACE: u32 = 0x7ff0_0000;
     let parent = hk_syscall::sys_getppid();
     if hk_syscall::sys_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
@@ -118,9 +116,8 @@ fn event_seccomp() -> i64 {
 
 /// Exec `busybox true`
 fn exec_true() -> ! {
-    let argv: [*const u8; 2] = [b"true\0".as_ptr(), core::ptr::null()];
-    let envp: [*const u8; 1] = [core::ptr::null()];
-    hk_syscall::sys_execve(b"/bin/busybox\0".as_ptr(), argv.as_ptr(), envp.as_ptr());
+    let argv = [c"true"];
+    hk_syscall::sys_execve(c"/bin/busybox", &argv, &[]);
     sys_exit(127)
 }
 
@@ -158,11 +155,10 @@ fn exec_legacy() -> i64 {
     if !stopped(st, SIGTRAP, 0) {
         return 1000 + i64::from(st);
     }
-    // si_code, after si_signo and si_errno: SI_USER (0)
-    let mut info = [0i32; 32];
-    let r = sys_ptrace(PTRACE_GETSIGINFO, c, 0, info.as_mut_ptr() as u64);
-    if r != 0 || info[2] != 0 {
-        return 3000 + i64::from(info[2]);
+    let mut info = SigInfo::zeroed();
+    let r = sys_ptrace(PTRACE_GETSIGINFO, c, 0, &mut info);
+    if r != 0 || info.si_code != SI_USER {
+        return 3000 + i64::from(info.si_code);
     }
     finish(c, 2000)
 }
@@ -197,7 +193,7 @@ fn exec_syscall() -> i64 {
 /// The traced child's own child exits 5; it reaps it: 0 if that worked
 fn reap_kid(g: i64) -> ! {
     let mut st = 0i32;
-    let r = sys_wait4(g, &mut st, WALL, 0);
+    let r = sys_wait4(g, Some(&mut st), WALL, None);
     sys_exit(if r == g && st == 5 << 8 { 0 } else { 9 })
 }
 
@@ -211,7 +207,7 @@ fn fork_kid() -> ! {
 
 /// A clone with no exit signal (a CLONE event, not a FORK)
 fn clone_kid() -> ! {
-    let g = sys_clone(0, 0, 0, 0, 0);
+    let g = sys_clone(0, None, None);
     if g == 0 {
         sys_exit(5);
     }
@@ -253,7 +249,8 @@ fn event_fork(opt: u64, event: i32, kid: fn() -> !) -> i64 {
 }
 
 fn vfork_kid() -> ! {
-    let g = sys_vfork();
+    // SAFETY: the child only exits
+    let g = unsafe { sys_vfork() };
     if g == 0 {
         sys_exit(5);
     }
@@ -306,9 +303,8 @@ const SYS_EXECVE: i64 = 221;
 /// cannot be read (arm64 has only PTRACE_GETREGSET for it)
 #[cfg(target_arch = "x86_64")]
 fn orig_nr(pid: i64) -> Option<i64> {
-    const PTRACE_GETREGS: i64 = 12;
     let mut r = [0u64; REGS];
-    (sys_ptrace(PTRACE_GETREGS, pid, 0, r.as_mut_ptr() as u64) == 0).then_some(r[15] as i64)
+    (sys_ptrace(PTRACE_GETREGS, pid, 0, &mut r) == 0).then_some(r[15] as i64)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -322,10 +318,7 @@ fn orig_nr(_pid: i64) -> Option<i64> {
 /// returns 0 (x86: PTRACE_SETREGS; arm64 has only SETREGSET)
 #[cfg(target_arch = "x86_64")]
 fn seccomp_skip() -> i64 {
-    const PTRACE_GETREGS: i64 = 12;
-    const PTRACE_SETREGS: i64 = 13;
     let c = traced_child(PTRACE_O_TRACESECCOMP, || {
-        const PR_SET_NO_NEW_PRIVS: i32 = 38;
         const RET_TRACE: u32 = 0x7ff0_0000;
         if hk_syscall::sys_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
             || super::seccomp::install(RET_TRACE, 0) != 0
@@ -343,10 +336,10 @@ fn seccomp_skip() -> i64 {
         return 11_000 + i64::from(st);
     }
     let mut r = [0u64; REGS];
-    sys_ptrace(PTRACE_GETREGS, c, 0, r.as_mut_ptr() as u64);
+    sys_ptrace(PTRACE_GETREGS, c, 0, &mut r);
     r[15] = -2i64 as u64;
     r[10] = 0;
-    if sys_ptrace(PTRACE_SETREGS, c, 0, r.as_ptr() as u64) != 0 {
+    if sys_ptrace(PTRACE_SETREGS, c, 0, &r) != 0 {
         return 12;
     }
     finish(c, 13_000)
@@ -360,7 +353,7 @@ fn seccomp_skip() -> i64 {
 /// Wait for `pid` (any kind of child): its status, or -1
 fn wait(pid: i64) -> i32 {
     let mut st = 0i32;
-    if sys_wait4(pid, &mut st, WALL, 0) != pid {
+    if sys_wait4(pid, Some(&mut st), WALL, None) != pid {
         return -1;
     }
     st
@@ -387,7 +380,7 @@ fn stopped(st: i32, sig: i32, event: i32) -> bool {
 /// The traced child's PTRACE_GETEVENTMSG message
 fn event_msg(pid: i64) -> u64 {
     let mut m = 0u64;
-    sys_ptrace(PTRACE_GETEVENTMSG, pid, 0, &mut m as *mut u64 as u64);
+    sys_ptrace(PTRACE_GETEVENTMSG, pid, 0, &mut m);
     m
 }
 

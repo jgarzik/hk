@@ -21,12 +21,14 @@
 
 use super::pidns::{child, first_fail, ns_child, outer, status};
 use crate::helpers::{msleep, println};
-use crate::signal::signals::restorer_addr;
+use crate::process::pidns::ForkPipe;
+use core::sync::atomic::{AtomicU32, Ordering};
+use hk_syscall::SigAction;
 use hk_syscall::{
     CLONE_NEWPID, CloneArgs, LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
     O_NONBLOCK, SA_RESTART, SA_RESTORER, SIGKILL, SIGTERM, sys_clone3, sys_close, sys_exit,
-    sys_fork, sys_getpid, sys_getppid, sys_kill, sys_pipe2, sys_read, sys_reboot_ret,
-    sys_rt_sigaction, sys_rt_sigpending, sys_unshare, sys_wait4, sys_write,
+    sys_fork, sys_getpid, sys_getppid, sys_kill, sys_read, sys_reboot_ret, sys_rt_sigaction,
+    sys_rt_sigpending, sys_unshare, sys_wait4, sys_write,
 };
 
 const SIGCHLD: u64 = 17;
@@ -60,7 +62,7 @@ fn reaper() -> i32 {
         let a = child(|| i32::from(child(orphan) != 3));
         let sa = status(a);
         let mut st = -1;
-        let w = sys_wait4(-1, &mut st, 0, 0);
+        let w = sys_wait4(-1, Some(&mut st), 0, None);
         first_fail(&[a == 2, sa == 0, w == 3, st == 0])
     })) as i32
 }
@@ -77,15 +79,14 @@ fn orphan() -> i32 {
 }
 
 /// X's pipe: [0] X reads (nonblocking), [1] the namespace holds
-static mut HOLD: [i32; 2] = [-1, -1];
+static HOLD: ForkPipe = ForkPipe::new();
 
 fn hold_fd(i: usize) -> u64 {
-    // SAFETY: written by X before its children exist
-    unsafe { core::ptr::read_volatile(&raw const HOLD)[i] as u64 }
+    HOLD.fd(i)
 }
 
 fn init_exit() -> i32 {
-    if sys_pipe2((&raw mut HOLD).cast::<i32>(), O_NONBLOCK) != 0 {
+    if HOLD.open(O_NONBLOCK) != 0 {
         return 20;
     }
     let y = ns_child(|| {
@@ -104,7 +105,7 @@ fn init_exit() -> i32 {
     let st = status(y);
     // Every writer is gone: EOF, not EAGAIN
     let mut c = [0u8; 1];
-    let eof = sys_read(hold_fd(0), c.as_mut_ptr(), 1);
+    let eof = sys_read(hold_fd(0), &mut c);
     first_fail(&[st == 5, eof == 0, fork_dead_ns() == ENOMEM])
 }
 
@@ -127,54 +128,37 @@ fn fork_dead_ns() -> i64 {
     p
 }
 
-#[repr(C)]
-struct SigAct {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
-
 /// Times the SIGTERM handler ran
-static mut TERMS: u32 = 0;
+static TERMS: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn on_term(_: i32) {
-    // SAFETY: this process's counter, the handler its only writer
-    unsafe { core::ptr::write_volatile(&raw mut TERMS, terms() + 1) };
+    TERMS.store(terms() + 1, Ordering::Relaxed);
 }
 
 fn terms() -> u32 {
-    // SAFETY: as above
-    unsafe { core::ptr::read_volatile(&raw const TERMS) }
+    TERMS.load(Ordering::Relaxed)
 }
 
 /// SIGTERM's action: `on_term`, or SIG_DFL
 fn set_term(handled: bool) {
-    let act = SigAct {
-        handler: if handled {
-            on_term as *const () as u64
-        } else {
-            0
-        },
-        flags: SA_RESTART | SA_RESTORER,
-        restorer: restorer_addr(),
-        mask: 0,
+    let act = if handled {
+        SigAction::new(on_term, SA_RESTART)
+    } else {
+        SigAction::DFL.with(SA_RESTART | SA_RESTORER)
     };
-    sys_rt_sigaction(SIGTERM, &act as *const SigAct as u64, 0, 8);
+    sys_rt_sigaction(SIGTERM, Some(&act), None);
 }
 
 /// Y to X, X to Y
-static mut UP: [i32; 2] = [-1, -1];
-static mut DOWN: [i32; 2] = [-1, -1];
+static UP: ForkPipe = ForkPipe::new();
+static DOWN: ForkPipe = ForkPipe::new();
 
 fn up(i: usize) -> u64 {
-    // SAFETY: written by X before its child exists
-    unsafe { core::ptr::read_volatile(&raw const UP)[i] as u64 }
+    UP.fd(i)
 }
 
 fn down(i: usize) -> u64 {
-    // SAFETY: as above
-    unsafe { core::ptr::read_volatile(&raw const DOWN)[i] as u64 }
+    DOWN.fd(i)
 }
 
 /// Y: signals from inside, then from X
@@ -183,7 +167,7 @@ fn signalled_init() -> i32 {
     let c1 = child(|| i32::from(sys_kill(1, SIGTERM) != 0 || sys_kill(1, SIGKILL) != 0));
     let s1 = status(c1);
     let mut pending: u64 = 0;
-    sys_rt_sigpending(&mut pending as *mut u64 as u64, 8);
+    sys_rt_sigpending(&mut pending);
     // A handler: delivered
     set_term(true);
     let c2 = child(|| i32::from(sys_kill(1, SIGTERM) != 0));
@@ -197,25 +181,23 @@ fn signalled_init() -> i32 {
     set_term(false);
     let ok = [s1 == 0, pending == 0, s2 == 0, terms() == 1];
     let r = [first_fail(&ok) as u8];
-    sys_write(up(1), r.as_ptr(), 1);
+    sys_write(up(1), &r[..1]);
     // X's SIGTERM comes now; still here once it says so
     let mut b = [0u8; 1];
-    sys_read(down(0), b.as_mut_ptr(), 1);
-    sys_write(up(1), b"a".as_ptr(), 1);
+    sys_read(down(0), &mut b);
+    sys_write(up(1), b"a");
     hold()
 }
 
 fn init_signal() -> i32 {
-    if sys_pipe2((&raw mut UP).cast::<i32>(), 0) != 0
-        || sys_pipe2((&raw mut DOWN).cast::<i32>(), 0) != 0
-    {
+    if UP.open(0) != 0 || DOWN.open(0) != 0 {
         return 20;
     }
     let y = ns_child(signalled_init);
     sys_close(up(1));
     sys_close(down(0));
     let mut b = [0u8; 1];
-    if y <= 0 || sys_read(up(0), b.as_mut_ptr(), 1) != 1 {
+    if y <= 0 || sys_read(up(0), &mut b) != 1 {
         return 21;
     }
     if b[0] != 0 {
@@ -224,8 +206,8 @@ fn init_signal() -> i32 {
         return 30 + i32::from(b[0]);
     }
     let term = sys_kill(y, SIGTERM);
-    sys_write(down(1), b"g".as_ptr(), 1);
-    let alive = sys_read(up(0), b.as_mut_ptr(), 1) == 1 && b[0] == b'a';
+    sys_write(down(1), b"g");
+    let alive = sys_read(up(0), &mut b) == 1 && b[0] == b'a';
     let kill = sys_kill(y, SIGKILL);
     let st = status(y);
     first_fail(&[term == 0, alive, kill == 0, st == 100 + i64::from(SIGKILL)])
@@ -234,14 +216,8 @@ fn init_signal() -> i32 {
 /// clone3 with `flags` and the one set_tid number `nr`
 fn clone_tid(flags: u64, nr: i32) -> i64 {
     let tids = [nr];
-    let args = CloneArgs {
-        flags,
-        exit_signal: SIGCHLD,
-        set_tid: tids.as_ptr() as u64,
-        set_tid_size: 1,
-        ..CloneArgs::default()
-    };
-    let p = sys_clone3(&args, core::mem::size_of::<CloneArgs>());
+    let args = CloneArgs::new(flags, SIGCHLD).set_tid(&tids);
+    let p = sys_clone3(&args, core::mem::size_of::<CloneArgs<'_>>());
     if p == 0 {
         sys_exit(u64::from(sys_getpid() != i64::from(nr)));
     }
@@ -249,11 +225,10 @@ fn clone_tid(flags: u64, nr: i32) -> i64 {
 }
 
 /// X's pipe, held by the namespace's init until X writes
-static mut GATE: [i32; 2] = [-1, -1];
+static GATE: ForkPipe = ForkPipe::new();
 
 fn gate(i: usize) -> u64 {
-    // SAFETY: written by X before its children exist
-    unsafe { core::ptr::read_volatile(&raw const GATE)[i] as u64 }
+    GATE.fd(i)
 }
 
 fn set_tid_1() -> i32 {
@@ -265,7 +240,7 @@ fn set_tid_1() -> i32 {
         status(two);
     }
     // After unshare, the namespace has no init until its first child
-    if sys_unshare(CLONE_NEWPID) != 0 || sys_pipe2((&raw mut GATE).cast::<i32>(), 0) != 0 {
+    if sys_unshare(CLONE_NEWPID) != 0 || GATE.open(0) != 0 {
         return 20;
     }
     let early = clone_tid(0, 3);
@@ -274,7 +249,7 @@ fn set_tid_1() -> i32 {
     }
     let init = child(|| {
         let mut b = [0u8; 1];
-        sys_read(gate(0), b.as_mut_ptr(), 1);
+        sys_read(gate(0), &mut b);
         0
     });
     let seven = clone_tid(0, 7);
@@ -283,7 +258,7 @@ fn set_tid_1() -> i32 {
     if dup > 0 {
         status(dup);
     }
-    sys_write(gate(1), b"x".as_ptr(), 1);
+    sys_write(gate(1), b"x");
     let si = status(init);
     first_fail(&[
         two == EINVAL,

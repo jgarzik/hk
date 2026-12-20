@@ -398,11 +398,13 @@ impl<'a> PollTable<'a> {
 
 /// Convert poll events to select category
 ///
-/// Maps POLL* events to read/write/except categories for select().
+/// Maps POLL* events to read/write/except categories for select()
+/// (Linux POLLIN_SET, POLLOUT_SET, POLLEX_SET: a hangup only reads, an
+/// error is no exceptional condition).
 pub fn poll_to_select(events: u16) -> (bool, bool, bool) {
-    let readable = events & (POLLIN | POLLRDNORM | POLLRDBAND | POLLPRI | POLLHUP | POLLERR) != 0;
+    let readable = events & (POLLIN | POLLRDNORM | POLLRDBAND | POLLHUP | POLLERR) != 0;
     let writable = events & (POLLOUT | POLLWRNORM | POLLWRBAND | POLLERR) != 0;
-    let exceptional = events & (POLLPRI | POLLERR) != 0;
+    let exceptional = events & POLLPRI != 0;
     (readable, writable, exceptional)
 }
 

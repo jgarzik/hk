@@ -17,13 +17,15 @@
 //!   a waiting writer, so neither side starves the other.
 
 use core::sync::atomic::{AtomicU64, Ordering};
+use hk_syscall::{Anon, Map};
 
 use crate::harness::T;
-use crate::mm::fork_mm::{join, spawn_thread};
+use crate::thread::Slot;
+use crate::thread::Thread;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_CREAT, O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE,
-    sys_close, sys_exit, sys_fork, sys_kill, sys_lseek, sys_mincore, sys_mmap, sys_mprotect,
-    sys_munmap, sys_open, sys_read, sys_sched_yield, sys_unlink, sys_wait4, sys_write,
+    sys_close, sys_exit, sys_fork, sys_kill, sys_lseek, sys_mincore, sys_open, sys_read,
+    sys_sched_yield, sys_unlink, sys_wait4, sys_write,
 };
 
 const SIGKILL: u32 = 9;
@@ -107,53 +109,43 @@ const CHUNK: u64 = 1 << 20;
 const MUTEX_K: u64 = 2000;
 
 /// Rewind and read the file back to back until killed
-fn relocker(p: &Progress, i: usize, fd: u64, buf: u64) -> ! {
+fn relocker(p: &Progress, i: usize, fd: u64, buf: &mut [u8]) -> ! {
     loop {
         p.step(i, || {
             sys_lseek(fd as i32, 0, SEEK_SET);
-            sys_read(fd, buf as *mut u8, CHUNK);
+            sys_read(fd, &mut *buf);
         });
     }
 }
 
 fn test_mutex_handoff() {
     let mut t = T::new(b"MUTEX_HANDOFF");
-    let path = b"/tmp/mutex_handoff\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o600);
-    let buf = sys_mmap(
-        0,
-        CHUNK,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    let shared = sys_mmap(
-        0,
-        4096,
-        PROT_READ | PROT_WRITE,
-        MAP_SHARED | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
+    let path = c"/tmp/mutex_handoff";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o600);
+    let buf = Anon::new(CHUNK as usize);
+    let flags = MAP_SHARED | MAP_ANONYMOUS;
+    let shared = Map::new(PAGE, PROT_READ | PROT_WRITE, flags, -1, 0);
+    let errno = |e: Option<&i64>| e.copied().unwrap_or(0);
     if !t.ok(b"open", fd >= 0, fd)
-        || !t.ok(b"mmap", buf > 0, buf)
-        || !t.ok(b"mmap shared", shared > 0, shared)
+        || !t.ok(b"mmap", buf.is_ok(), errno(buf.as_ref().err()))
+        || !t.ok(b"mmap shared", shared.is_ok(), errno(shared.as_ref().err()))
     {
         return t.done();
     }
-    // SAFETY: a fresh zeroed shared page, aligned, never unmapped while
-    // the relockers live; a zero Progress is valid (limit set below)
-    let p = unsafe { &*(shared as *const Progress) };
+    let (Ok(mut buf), Ok(shared)) = (buf, shared) else {
+        return t.done();
+    };
+    // SAFETY: zeroed and aligned, atomics only, and `shared` outlives it
+    let p = unsafe { &*(shared.addr() as *const Progress) };
     p.limit.store(u64::MAX, Ordering::Relaxed);
-    let (fd, buf) = (fd as u64, buf as u64);
-    let w = sys_write(fd, buf as *const u8, CHUNK);
+    let fd = fd as u64;
+    let w = sys_write(fd, buf.bytes(0, CHUNK as usize));
     t.eq(b"fill", w, CHUNK as i64);
     let mut pids = [0i64; LOCKERS];
     for (i, pid) in pids.iter_mut().enumerate() {
         *pid = sys_fork();
         if *pid == 0 {
-            relocker(p, i, fd, buf);
+            relocker(p, i, fd, buf.bytes_mut(0, CHUNK as usize));
         }
     }
     let forked = pids.iter().all(|&p| p > 0);
@@ -168,13 +160,11 @@ fn test_mutex_handoff() {
         if pid > 0 {
             sys_kill(pid, SIGKILL);
             let mut st = 0i32;
-            sys_wait4(pid, &mut st, 0, 0);
+            sys_wait4(pid, Some(&mut st), 0, None);
         }
     }
     sys_close(fd);
-    sys_unlink(path.as_ptr());
-    sys_munmap(buf, CHUNK);
-    sys_munmap(shared as u64, 4096);
+    sys_unlink(path);
     t.ok(b"forks", forked, 0);
     t.ok(
         b"relocker iterations in an lseek",
@@ -190,34 +180,27 @@ const PAGES: u64 = 16;
 /// until its handoff timeout (Linux RWSEM_WAIT_TIMEOUT, a tick or 4 ms),
 /// tens of thousands of fast mprotects or mincores
 const RWSEM_K: u64 = 500_000;
-static BASE: AtomicU64 = AtomicU64::new(0);
+/// The region of both tests
+static REGION: Slot<Map> = Slot::new();
 static PROGRESS: Progress = Progress::new();
 
-/// One thread's stack
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACKS: [Stack; LOCKERS] = [const { Stack([0; 16384]) }; LOCKERS];
-static mut CTIDS: [u32; LOCKERS] = [0; LOCKERS];
+static THREADS: [Thread; LOCKERS] = [const { Thread::new() }; LOCKERS];
 
 /// Flip page `i`'s protection (the mmap_lock for writing; its VMA
 /// splits and merges)
 fn protect(i: u64) {
-    let prot = if i % 2 == 0 {
+    let prot = if i.is_multiple_of(2) {
         PROT_READ
     } else {
         PROT_READ | PROT_WRITE
     };
-    sys_mprotect(
-        BASE.load(Ordering::Relaxed) + (i % PAGES) * PAGE,
-        PAGE,
-        prot,
-    );
+    REGION.get().protect((i % PAGES) * PAGE, PAGE, prot);
 }
 
 /// Residency of the region (the mmap_lock for reading)
 fn residency() {
     let mut v = [0u8; PAGES as usize];
-    sys_mincore(BASE.load(Ordering::Relaxed), PAGES * PAGE, v.as_mut_ptr());
+    sys_mincore(REGION.get().addr(), PAGES * PAGE, &mut v);
 }
 
 extern "C" fn protector(me: u64) -> ! {
@@ -243,40 +226,30 @@ fn against(f: extern "C" fn(u64) -> !, op: impl FnMut()) -> (bool, u64) {
     PROGRESS.stop.store(0, Ordering::Relaxed);
     let mut started = [false; LOCKERS];
     for (i, s) in started.iter_mut().enumerate() {
-        // SAFETY: stack and tid word `i` belong to this thread alone
-        // until its exit clears the word (joined below)
-        *s = unsafe {
-            let top = (&raw mut STACKS[i] as *mut u8).add(16384) as u64;
-            let ctid = &raw mut CTIDS[i];
-            core::ptr::write_volatile(ctid, 1);
-            spawn_thread(top, f, i as u64, ctid) > 0
-        };
+        *s = THREADS[i].start(f, i as u64) > 0;
     }
     let all = started.iter().all(|&s| s);
     let worst = if all { PROGRESS.worst(RWSEM_K, op) } else { 0 };
     PROGRESS.stop.store(1, Ordering::Relaxed);
     let mut ok = all;
     for (i, &s) in started.iter().enumerate() {
-        // SAFETY: the word of a started thread (see above)
-        ok &= s && join(unsafe { &raw mut CTIDS[i] });
+        ok &= s && THREADS[i].join();
     }
     (ok, worst)
 }
 
 fn test_rwsem_fair() {
     let mut t = T::new(b"RWSEM_FAIR");
-    let base = sys_mmap(
-        0,
-        PAGES * PAGE,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    if !t.ok(b"mmap", base > 0, base) {
-        return t.done();
-    }
-    BASE.store(base as u64, Ordering::Relaxed);
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    let region = match Map::new(PAGES * PAGE, PROT_READ | PROT_WRITE, flags, -1, 0) {
+        Ok(m) => m,
+        Err(e) => {
+            t.ok(b"mmap", false, e);
+            return t.done();
+        }
+    };
+    t.ok(b"mmap", true, 0);
+    REGION.set(region);
     let (ok, worst) = against(protector, residency);
     t.ok(b"protector threads", ok, 0);
     t.ok(
@@ -295,6 +268,7 @@ fn test_rwsem_fair() {
         worst < RWSEM_K,
         worst as i64,
     );
-    sys_munmap(base as u64, PAGES * PAGE);
+    // SAFETY: the threads are over
+    drop(unsafe { REGION.take() });
     t.done();
 }

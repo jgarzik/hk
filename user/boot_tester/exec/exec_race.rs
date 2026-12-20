@@ -10,8 +10,8 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
-use crate::mm::fork_mm::spawn_thread;
 use crate::net::sk::now_ms;
+use crate::thread::Thread;
 use core::sync::atomic::{AtomicU32, Ordering};
 use hk_syscall::{Timespec, sys_execve, sys_exit, sys_fork, sys_kill, sys_nanosleep, sys_wait4};
 
@@ -21,8 +21,7 @@ const SIGKILL: u32 = 9;
 const WNOHANG: i32 = 1;
 
 static GO: AtomicU32 = AtomicU32::new(0);
-static mut STACK: [u8; 16384] = [0; 16384];
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 
 pub fn run_tests() {
     let mut fail = 0;
@@ -42,9 +41,8 @@ pub fn run_tests() {
 }
 
 fn exec_true() -> ! {
-    let argv: [*const u8; 2] = [b"true\0".as_ptr(), core::ptr::null()];
-    let envp: [*const u8; 1] = [core::ptr::null()];
-    sys_execve(b"/bin/busybox\0".as_ptr(), argv.as_ptr(), envp.as_ptr());
+    let argv = [c"true"];
+    sys_execve(c"/bin/busybox", &argv, &[]);
     sys_exit(127)
 }
 
@@ -59,8 +57,7 @@ extern "C" fn racer(_: u64) -> ! {
 fn round() -> i64 {
     let pid = sys_fork();
     if pid == 0 {
-        let top = unsafe { (&raw mut STACK as *mut u8).add(16384) as u64 };
-        if unsafe { spawn_thread(top, racer, 0, &raw mut CTID) } < 0 {
+        if THREAD.start(racer, 0) < 0 {
             sys_exit(126);
         }
         GO.store(1, Ordering::Release);
@@ -72,7 +69,7 @@ fn round() -> i64 {
     let t0 = now_ms();
     let mut st = 0i32;
     loop {
-        let w = sys_wait4(pid, &mut st, WNOHANG, 0);
+        let w = sys_wait4(pid, Some(&mut st), WNOHANG, None);
         if w == pid {
             break;
         }
@@ -88,7 +85,7 @@ fn round() -> i64 {
             tv_sec: 0,
             tv_nsec: 10_000_000,
         };
-        sys_nanosleep(&ts, core::ptr::null_mut());
+        sys_nanosleep(&ts, None);
     }
     if st != 0 { 4 } else { 0 }
 }

@@ -31,14 +31,14 @@ mod driver {
     use hk_mod::dev::DeviceRef;
     use hk_mod::dma::{IoRemap, wmb};
     use hk_mod::drv_abi::{
-        HkDevice, HkDriverOps, HkEthtoolInfo, HkEthtoolRing, HkNetDev, HkNetDevOps, HkSkb,
+        HkDevice, HkDriverOps, HkEthtoolInfo, HkEthtoolRing, HkNetDev, HkNetDevOps, HkRxMode, HkSkb,
     };
     use hk_mod::err::{EIO, ENODEV, ENOMEM, ModResult};
     use hk_mod::firmware::firmware_request_nowarn;
     use hk_mod::irq::IrqReturn;
     use hk_mod::net::{
-        NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef, NetDevRegistration,
-        NetDevWeak, Skb, ethtool,
+        EthAddr, NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef,
+        NetDevRegistration, NetDevWeak, RxMode, Sent, Skb, ethtool,
     };
     use hk_mod::pci::{
         PCI_IRQ_ALL_TYPES, PCI_IRQ_LEGACY, PciDev, PciDriver, PciId, PciIrqHandler, PciIrqMode,
@@ -49,13 +49,13 @@ mod driver {
 
     use crate::desc::{RING_SIZE, RxOutcome, RxRing, TxRing};
     use crate::fw::ParsedFirmware;
-    use crate::phy::{HwState, read_link_info};
+    use crate::phy::{HwState, MC_ALL, mc_filter, read_link_info};
     use crate::regs::{
         DEVICE_0E10, DEVICE_2502, DEVICE_2600, DEVICE_3000, DEVICE_5000, DEVICE_8129, DEVICE_8136,
         DEVICE_8161, DEVICE_8162, DEVICE_8167, DEVICE_8168, DEVICE_8169, DEVICE_AT_C107,
-        DEVICE_DLINK_4300, DEVICE_DLINK_4302, DEVICE_USR_0116, MmioRegIo, REGS_MIN_SIZE, RegIo,
-        VENDOR_AT, VENDOR_DLINK, VENDOR_REALTEK, VENDOR_USR, config, extract_xid, identify_chip,
-        intr, reg, tppoll,
+        DEVICE_DLINK_4300, DEVICE_DLINK_4302, DEVICE_USR_0116, MacVersion, MmioRegIo,
+        REGS_MIN_SIZE, RegIo, VENDOR_AT, VENDOR_DLINK, VENDOR_REALTEK, VENDOR_USR, config,
+        extract_xid, identify_chip, intr, reg, tppoll,
     };
 
     const DMA_MASK_32: u64 = 0xFFFF_FFFF;
@@ -222,6 +222,20 @@ mod driver {
             IrqReturn::Handled
         }
 
+        /// Take back what the device has sent (Linux rtl_tx)
+        fn clean_tx(&self) -> Sent {
+            let mut tx = self.tx.lock();
+            let Some(tx) = tx.as_mut() else {
+                return Sent::default();
+            };
+            // Linux 8168 burst quirk: re-kick NPQ if more TX descriptors
+            // remain queued after reclaiming a completed batch.
+            if tx.reclaim() > 0 && tx.pending() > 0 {
+                self.doorbell_tx();
+            }
+            tx.take_sent()
+        }
+
         fn poll(&self, budget: usize) -> usize {
             let dev = self.netdev();
             let isr = self.pending_isr.swap(0, Ordering::AcqRel) as u16;
@@ -233,20 +247,14 @@ mod driver {
             if isr & intr::SYS_ERR != 0 && self.is_8169 {
                 printkln!("r8169: PCI system error (ISR={:#06x})", isr);
             }
-            if let Some(tx) = self.tx.lock().as_mut() {
-                let freed = tx.reclaim();
-                // Linux 8168 burst quirk: re-kick NPQ if more TX descriptors
-                // remain queued after reclaiming a completed batch.
-                if freed > 0 && tx.pending() > 0 {
-                    self.doorbell_tx();
-                }
-            }
+            let sent = self.clean_tx();
 
             // Batch 16 SKBs (256 B) to keep the NAPI RX stack shallow.
             const RX_BATCH: usize = 16;
             let mut frames: [Option<Skb>; RX_BATCH] = [const { None }; RX_BATCH];
             let mut work = 0usize;
             if let Some(d) = dev.as_ref() {
+                d.borrow().tx_sent(sent);
                 while work < budget {
                     let want = (budget - work).min(RX_BATCH);
                     let mut out_n = 0usize;
@@ -335,15 +343,21 @@ mod driver {
             if let Some(rx) = self.rx.lock().as_mut() {
                 rx.napi_off = false;
             }
+            // Look at the link again once polling: a change after the read
+            // above may have been acknowledged by a shared line's ISR before
+            // the NAPI could be scheduled. Set before the enable, so that no
+            // cause an ISR adds after it is lost
+            self.pending_isr
+                .store(u32::from(intr::LINK_CHG), Ordering::Release);
             if let Some(napi) = self.napi_ref() {
                 napi.enable();
+                napi.schedule();
             }
-            self.pending_isr.store(0, Ordering::Release);
             io.write16(reg::IMR, self.irq_mask);
             Ok(())
         }
 
-        fn stop(&self) {
+        fn stop(&self, dev: NetDevBorrow) {
             if let Some(napi) = self.napi_ref() {
                 napi.disable();
             }
@@ -353,15 +367,24 @@ mod driver {
             let io = self.io();
             self.hw.lock().hw_quiesce(&io);
             self.pci().disable_device();
+            let sent = self.tx.lock().as_mut().map(TxRing::take_sent);
+            dev.tx_sent(sent.unwrap_or_default());
         }
 
-        fn set_promisc(&self, enable: bool) {
+        fn set_rx_mode(&self, mode: &RxMode<'_>) {
             let io = self.io();
             let running = self.netdev().is_some_and(|d| d.is_running());
             let mut hw = self.hw.lock();
-            hw.promisc = enable;
+            hw.promisc = mode.promisc;
+            // Ver35 cannot filter by group (Linux rtl_set_rx_mode)
+            let all = mode.allmulti || hw.mac_version == MacVersion::Ver35;
+            hw.mc_filter = if mode.promisc || all {
+                MC_ALL
+            } else {
+                mc_filter(mode.mc)
+            };
             if running {
-                hw.apply_rx_mode(&io, [0xFFFF_FFFF, 0xFFFF_FFFF]);
+                hw.apply_rx_mode(&io, hw.mc_filter);
             }
         }
 
@@ -400,20 +423,22 @@ mod driver {
     }
 
     /// # Safety
-    /// Kernel calls with `ctx` from `Arc::into_raw(R8169)`.
-    unsafe extern "C" fn r8169_stop(ctx: *mut c_void, _dev: *const HkNetDev) -> i32 {
+    /// Kernel calls with `ctx` from `Arc::into_raw(R8169)` and live `dev`.
+    unsafe extern "C" fn r8169_stop(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
         // SAFETY: `ctx` points to live `R8169`.
         let d = unsafe { &*ctx.cast::<R8169>() };
-        d.stop();
+        // SAFETY: `dev` is live during `stop`.
+        d.stop(unsafe { NetDevBorrow::from_raw(dev) });
         0
     }
 
     /// # Safety
     /// Kernel calls with `ctx` from `Arc::into_raw(R8169)`.
-    unsafe extern "C" fn r8169_set_promisc(ctx: *mut c_void, enable: bool) {
+    unsafe extern "C" fn r8169_set_rx_mode(ctx: *mut c_void, mode: *const HkRxMode) {
         // SAFETY: `ctx` points to live `R8169`.
         let d = unsafe { &*ctx.cast::<R8169>() };
-        d.set_promisc(enable);
+        // SAFETY: `mode` is live for this call.
+        d.set_rx_mode(&unsafe { RxMode::from_raw(mode) });
     }
 
     /// # Safety
@@ -582,14 +607,6 @@ mod driver {
         }
     }
 
-    fn random_local_mac() -> [u8; 6] {
-        let mut mac = [0u8; 6];
-        hk_mod::get_random_bytes(&mut mac);
-        // Set locally administered bit (bit 1), clear multicast bit (bit 0).
-        mac[0] = (mac[0] & 0xFE) | 0x02;
-        mac
-    }
-
     fn irq_mode_str(mode: PciIrqMode) -> &'static str {
         match mode {
             PciIrqMode::Msix => "MSI-X",
@@ -644,14 +661,13 @@ mod driver {
             return Err(EIO);
         }
 
-        let mac = match hw_state.read_mac(&io) {
-            Some(m) => m,
-            None => {
-                let m = random_local_mac();
-                hw_state.write_mac(&io, m);
-                m
-            }
-        };
+        let addr = hw_state
+            .read_mac(&io)
+            .map_or_else(EthAddr::random, EthAddr::Perm);
+        let mac = *addr.bytes();
+        if matches!(addr, EthAddr::Random(_)) {
+            hw_state.write_mac(&io, mac);
+        }
 
         let fw = load_optional_firmware(chip.fw_name);
         if let Err(e) = hw_state.init_phy(&io, fw.as_ref()) {
@@ -705,9 +721,6 @@ mod driver {
         let napi_box = try_box(NapiHandle::create(NAPI_POLL_WEIGHT, move |budget| {
             weak_dev.upgrade().map_or(0, |d| d.poll(budget))
         })?)?;
-        // Match Linux netif_napi_add(): start disabled until open() enables it
-        // after hw_start(), preventing shared-INTx ISRs from scheduling poll() early.
-        napi_box.disable();
         device
             .napi
             .store(Box::into_raw(napi_box), Ordering::Release);
@@ -715,7 +728,7 @@ mod driver {
         let cleanup_napi = |d: &R8169| {
             let p = d.napi.swap(core::ptr::null_mut(), Ordering::AcqRel);
             if !p.is_null() {
-                // SAFETY: NAPI started disabled and was never enabled; `p` came from `Box::into_raw`.
+                // SAFETY: the NAPI was never enabled; `p` came from `Box::into_raw`.
                 unsafe {
                     drop(Box::from_raw(p));
                 }
@@ -739,16 +752,21 @@ mod driver {
             xmit: r8169_xmit,
             open: Some(r8169_open),
             stop: Some(r8169_stop),
-            set_promisc: Some(r8169_set_promisc),
+            set_rx_mode: Some(r8169_set_rx_mode),
             ethtool_info: Some(r8169_ethtool),
             post_alloc: Some(r8169_post_alloc),
             drop_ctx: Some(r8169_drop_ops_ctx),
             mtu: 1500,
             max_mtu: 1500,
+            features: 0,
+            unicast_filter: false,
+            set_link: None,
+            set_ring: None,
+            set_channels: None,
         };
         // SAFETY: `ops` callbacks match `R8169`; `register_raw` drops `ctx` on failure.
         let netdev = match unsafe {
-            NetDevRegistration::register_raw("eth%d", mac, Some(&pdev_ref), true, ops)
+            NetDevRegistration::register_raw("eth%d", addr, Some(&pdev_ref), true, ops)
         } {
             Ok(nd) => nd,
             Err(e) => {

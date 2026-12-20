@@ -38,6 +38,7 @@ import tempfile
 import time
 
 from debian_shutdown import shutdown_seen
+from stop_signals import exit_on_signals
 
 TOP = Path(__file__).resolve().parent.parent
 
@@ -502,4 +503,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    exit_on_signals()
     raise SystemExit(main())

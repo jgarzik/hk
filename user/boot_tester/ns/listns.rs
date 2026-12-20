@@ -23,10 +23,11 @@
 use super::{first_bad, in_child, pid_path};
 use crate::harness::verdict_detail;
 use crate::helpers::{linux_at_least, skip};
+use core::ffi::CStr;
 use hk_syscall::{
-    CLONE_NEWIPC, CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWUTS, O_RDONLY, sys_close, sys_exit,
-    sys_fork, sys_listns, sys_open, sys_pipe, sys_read, sys_setgid, sys_setuid, sys_unshare,
-    sys_wait4, sys_write,
+    CLONE_NEWIPC, CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWUTS, NS_GET_ID, NsIdReq, O_RDONLY,
+    SYS_LISTNS, sys_close, sys_exit, sys_fork, sys_listns, sys_open, sys_pipe, sys_read,
+    sys_setgid, sys_setuid, sys_unshare, sys_wait4, sys_write, syscall6,
 };
 
 const EINVAL: i64 = -22;
@@ -35,7 +36,6 @@ const EFAULT: i64 = -14;
 const ENOENT: i64 = -2;
 const EOVERFLOW: i64 = -75;
 const EOPNOTSUPP: i64 = -95;
-const NS_GET_ID: u64 = 0x8008_b70d;
 const LISTNS_CURRENT_USER: u64 = u64::MAX;
 const CLONE_NEWCGROUP: u64 = 0x0200_0000;
 const CLONE_NEWPID: u64 = 0x2000_0000;
@@ -65,41 +65,23 @@ pub fn run_tests() {
     verdict_detail(b"LISTNS_ERRNO", r == 0, r);
 }
 
-/// struct ns_id_req, with room past it for a longer version
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct Req {
-    size: u32,
-    spare: u32,
-    ns_id: u64,
-    ns_type: u32,
-    spare2: u32,
-    user_ns_id: u64,
-    more: [u64; 2],
-}
-
-fn req(ns_id: u64, ns_type: u64, user_ns_id: u64) -> Req {
-    Req {
+fn req(ns_id: u64, ns_type: u64, user_ns_id: u64) -> NsIdReq {
+    NsIdReq {
         size: 32,
         ns_id,
         ns_type: ns_type as u32,
         user_ns_id,
-        ..Req::default()
+        ..NsIdReq::default()
     }
 }
 
 /// listns(2) of `r` into `ids` (all of it)
-fn listns(r: &Req, ids: &mut [u64]) -> i64 {
-    sys_listns(
-        (r as *const Req) as u64,
-        ids.as_mut_ptr() as u64,
-        ids.len() as u64,
-        0,
-    )
+fn listns(r: &NsIdReq, ids: &mut [u64]) -> i64 {
+    sys_listns(r, ids, 0)
 }
 
 /// The ids listns gives for `r`, None on an error
-fn list(r: &Req, ids: &mut [u64; MAX]) -> Option<usize> {
+fn list(r: &NsIdReq, ids: &mut [u64; MAX]) -> Option<usize> {
     let n = listns(r, ids);
     (n >= 0 && (n as usize) < MAX).then_some(n as usize)
 }
@@ -112,15 +94,15 @@ fn ascending(ids: &[u64]) -> bool {
 /// NS_GET_ID of `fd`, 0 on error
 fn fd_id(fd: i64) -> u64 {
     let mut id = 0u64;
-    if hk_syscall::sys_ioctl(fd as i32, NS_GET_ID, (&raw mut id) as u64) != 0 {
+    if hk_syscall::sys_ioctl(fd as i32, NS_GET_ID, &mut id) != 0 {
         return 0;
     }
     id
 }
 
-/// NS_GET_ID of the namespace file `path` (NUL-terminated), 0 on error
-fn path_id(path: &[u8]) -> u64 {
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+/// NS_GET_ID of the namespace file `path`, 0 on error
+fn path_id(path: &CStr) -> u64 {
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         return 0;
     }
@@ -133,13 +115,13 @@ fn path_id(path: &[u8]) -> u64 {
 /// cgroup (each nonzero)
 fn own() -> [u64; 7] {
     [
-        path_id(b"/proc/self/ns/mnt\0"),
-        path_id(b"/proc/self/ns/uts\0"),
-        path_id(b"/proc/self/ns/ipc\0"),
-        path_id(b"/proc/self/ns/net\0"),
-        path_id(b"/proc/self/ns/pid\0"),
-        path_id(b"/proc/self/ns/user\0"),
-        path_id(b"/proc/self/ns/cgroup\0"),
+        path_id(c"/proc/self/ns/mnt"),
+        path_id(c"/proc/self/ns/uts"),
+        path_id(c"/proc/self/ns/ipc"),
+        path_id(c"/proc/self/ns/net"),
+        path_id(c"/proc/self/ns/pid"),
+        path_id(c"/proc/self/ns/user"),
+        path_id(c"/proc/self/ns/cgroup"),
     ]
 }
 
@@ -200,7 +182,7 @@ fn all_child() -> u8 {
 /// inactive, so the walk meets no inactive one.
 fn paging() -> bool {
     let made = sys_unshare(CLONE_NEWUTS) == 0;
-    let held = sys_open(b"/proc/self/ns/uts\0".as_ptr(), O_RDONLY, 0);
+    let held = sys_open(c"/proc/self/ns/uts", O_RDONLY, 0);
     let made = made && held >= 0 && sys_unshare(CLONE_NEWUTS) == 0;
     let mut full = [0u64; MAX];
     let nf = list(&req(0, CLONE_NEWUTS, 0), &mut full).unwrap_or(0);
@@ -224,7 +206,7 @@ fn paging() -> bool {
 /// Read one id from `fd`, 0 on error
 fn read_id(fd: i32) -> u64 {
     let mut b = [0u8; 8];
-    if sys_read(fd as u64, b.as_mut_ptr(), 8) != 8 {
+    if sys_read(fd as u64, &mut b) != 8 {
         return 0;
     }
     u64::from_ne_bytes(b)
@@ -240,7 +222,7 @@ fn uts_listed(id: u64) -> bool {
 /// while an fd to its namespace file is open, gone after
 fn active_child() -> u8 {
     let (mut up, mut down) = ([0i32; 2], [0i32; 2]);
-    if sys_pipe(up.as_mut_ptr()) != 0 || sys_pipe(down.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut up) != 0 || sys_pipe(&mut down) != 0 {
         return 100;
     }
     let c = sys_fork();
@@ -248,16 +230,16 @@ fn active_child() -> u8 {
         sys_close(up[0] as u64);
         sys_close(down[1] as u64);
         let id = if sys_unshare(CLONE_NEWUTS) == 0 {
-            path_id(b"/proc/self/ns/uts\0")
+            path_id(c"/proc/self/ns/uts")
         } else {
             0
         };
         // It sees its own new namespace listed
         let seen = id != 0 && uts_listed(id);
         let v = if seen { id } else { 0 };
-        sys_write(up[1] as u64, v.to_ne_bytes().as_ptr(), 8);
+        sys_write(up[1] as u64, &v.to_ne_bytes());
         let mut x = 0u8;
-        sys_read(down[0] as u64, &mut x, 1);
+        sys_read(down[0] as u64, &mut x);
         sys_exit(0);
     }
     sys_close(up[1] as u64);
@@ -266,17 +248,12 @@ fn active_child() -> u8 {
         return 101;
     }
     let id = read_id(up[0]);
-    let mut b = [0u8; 64];
-    let held = sys_open(
-        pid_path(&mut b, b"/proc/", c, b"/ns/uts").as_ptr(),
-        O_RDONLY,
-        0,
-    );
+    let held = sys_open(&pid_path(b"/proc/", c, b"/ns/uts"), O_RDONLY, 0);
     let listed = uts_listed(id);
     // The child exits and is reaped: the fd alone holds it active
     sys_close(down[1] as u64);
     let mut ws = 0;
-    let reaped = sys_wait4(c, &mut ws, 0, 0) == c;
+    let reaped = sys_wait4(c, Some(&mut ws), 0, None) == c;
     let pinned = uts_listed(id);
     let same = fd_id(held) == id;
     sys_close(held as u64);
@@ -291,7 +268,7 @@ fn unpriv_child() -> u8 {
         return 100;
     }
     // Its time namespaces count as its own too where they exist
-    let time = path_id(b"/proc/self/ns/time\0");
+    let time = path_id(c"/proc/self/ns/time");
     let ok_id = |id: &u64| mine.contains(id) || (time != 0 && *id == time);
     let mut a = [0u64; MAX];
     let Some(n) = list(&req(0, 0, 0), &mut a) else {
@@ -319,16 +296,21 @@ fn unpriv_child() -> u8 {
 }
 
 /// listns(2) of `r` with `nr` ids at `ids` and `flags`
-fn raw(r: u64, ids: u64, nr: u64, flags: u32) -> i64 {
-    sys_listns(r, ids, nr, flags)
+///
+/// # Safety
+/// The kernel writes at most `nr` ids at `ids`: that is an address it
+/// refuses, or the live memory of as many as there are.
+unsafe fn raw(r: u64, ids: u64, nr: u64, flags: u32) -> i64 {
+    // SAFETY: the caller's
+    unsafe { syscall6(SYS_LISTNS, r, ids, nr, u64::from(flags), 0, 0) }
 }
 
 fn errno_child() -> u8 {
     let mut ids = [0u64; 4];
     let p = ids.as_mut_ptr() as u64;
     let ok = req(0, 0, 0);
-    let at = |r: &Req| (r as *const Req) as u64;
-    let with = |f: fn(&mut Req)| {
+    let at = |r: &NsIdReq| core::ptr::from_ref(r) as u64;
+    let with = |f: fn(&mut NsIdReq)| {
         let mut r = req(0, 0, 0);
         f(&mut r);
         r
@@ -344,20 +326,25 @@ fn errno_child() -> u8 {
     let bad_type = with(|r| r.ns_type = 1);
     let past = req(1 << 62, 0, 0);
     let no_user = req(0, 0, 1 << 62);
-    first_bad(&[
-        raw(at(&ok), p, 4, 1) == EINVAL,
-        raw(at(&ok), p, 1_000_001, 0) == EOVERFLOW,
-        raw(at(&short), p, 4, 0) == EINVAL,
-        raw(at(&page), p, 4, 0) == E2BIG,
-        raw(at(&spare), p, 4, 0) == EINVAL,
-        raw(at(&longer), p, 4, 0) == 4,
-        raw(at(&unknown), p, 4, 0) == E2BIG,
-        raw(at(&bad_type), p, 4, 0) == EOPNOTSUPP,
-        raw(at(&past), p, 4, 0) == ENOENT,
-        raw(at(&no_user), p, 4, 0) == EINVAL,
-        raw(0, p, 4, 0) == EFAULT,
-        // The id buffer: outside user space (access_ok), then unmapped
-        raw(at(&ok), u64::MAX - 7, 1, 0) == EFAULT,
-        raw(at(&ok), 0x1000, 4, 0) == EFAULT,
-    ])
+    // SAFETY: `ids` is live and has room for the four namespaces there are;
+    // the last two addresses are refused
+    let steps = unsafe {
+        [
+            raw(at(&ok), p, 4, 1) == EINVAL,
+            raw(at(&ok), p, 1_000_001, 0) == EOVERFLOW,
+            raw(at(&short), p, 4, 0) == EINVAL,
+            raw(at(&page), p, 4, 0) == E2BIG,
+            raw(at(&spare), p, 4, 0) == EINVAL,
+            raw(at(&longer), p, 4, 0) == 4,
+            raw(at(&unknown), p, 4, 0) == E2BIG,
+            raw(at(&bad_type), p, 4, 0) == EOPNOTSUPP,
+            raw(at(&past), p, 4, 0) == ENOENT,
+            raw(at(&no_user), p, 4, 0) == EINVAL,
+            raw(0, p, 4, 0) == EFAULT,
+            // The id buffer: outside user space (access_ok), then unmapped
+            raw(at(&ok), u64::MAX - 7, 1, 0) == EFAULT,
+            raw(at(&ok), 0x1000, 4, 0) == EFAULT,
+        ]
+    };
+    first_bad(&steps)
 }

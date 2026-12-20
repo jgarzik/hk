@@ -18,10 +18,14 @@
 //! not fit are dropped and reported once as ENOBUFS (Linux
 //! netlink_overrun; not with NETLINK_NO_ENOBUFS); user-to-user unicast
 //! waits for room or fails with EAGAIN. Dumps are resumable (Linux
-//! netlink_dump): a `DumpCb` cursor produces <= 8 KB NLM_F_MULTI parts,
-//! the first at request time, later ones as recvmsg drains the queue to
-//! half of rcvbuf; NLMSG_DONE ends it. A second dump while one runs is
-//! EBUSY.
+//! netlink_dump): a `DumpCb` fills NLM_F_MULTI parts, the first at
+//! request time, later ones as recvmsg drains the queue to half of
+//! rcvbuf; NLMSG_DONE ends it. A part takes less than a page, or as much
+//! as the largest buffer the socket was read with (up to 32 KiB). A
+//! cursor is the key of the next object, so that entries removed or
+//! added meanwhile neither hide nor repeat others; where the table
+//! counts its changes, a part after one carries NLM_F_DUMP_INTR. A
+//! second dump while one runs is EBUSY.
 //!
 //! ## Locking
 //!
@@ -41,18 +45,22 @@
 //!   thread context only (sendmsg, recvmsg, release); held while the
 //!   cursor reads table snapshots and while its part is queued.
 //!   `NlSock.running` (Linux cb_running) mirrors whether a dump is set,
-//!   written under it, read lock-free by poll.
+//!   written under it, read lock-free by readers.
 //! - `NlSock.rxq`: an `SkbQueue` (spin), thread context only, leaf.
 //!   Senders (notifications under RTNL, requests, peers, dump steps)
 //!   build the skb and its `Arc` before it, push, and wake `wq` after
 //!   dropping it; MSG_PEEK takes a reference under it.
 //! - Order: RTNL -> FIB/addresses -> `NL_TABLE.lock` -> `NlSock.rxq`;
-//!   `NlSock.dump` -> devices/FIB/ARP snapshots -> `NlSock.rxq`. RTNL is
-//!   never taken under `NlSock.dump`.
+//!   `NlSock.dump` -> RTNL (a link dump's part, Linux rtnl_dump_ifinfo)
+//!   or devices/FIB/ARP walks -> `NlSock.rxq`. A dump is never started,
+//!   read or released with RTNL held.
 
+mod ack;
 pub mod attr;
+mod diag;
 pub mod genetlink;
 pub mod ops;
+pub mod policy;
 pub mod rtnetlink;
 pub mod sock_diag;
 
@@ -62,6 +70,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use self::attr::NlBuf;
 use crate::mm::page_alloc::Gfp;
 use crate::net::skb::{SkBuff, SkbCb, SkbQueue};
 use crate::sync::UniqueOwner;
@@ -108,6 +117,8 @@ pub const NLM_F_REQUEST: u16 = 0x01;
 pub const NLM_F_MULTI: u16 = 0x02;
 pub const NLM_F_ACK: u16 = 0x04;
 pub const NLM_F_ECHO: u16 = 0x08;
+/// The table changed since the dump's last part
+pub const NLM_F_DUMP_INTR: u16 = 0x10;
 pub const NLM_F_DUMP_FILTERED: u16 = 0x20;
 pub const NLM_F_ROOT: u16 = 0x100;
 pub const NLM_F_MATCH: u16 = 0x200;
@@ -119,6 +130,8 @@ pub const NLM_F_ACK_TLVS: u16 = 0x200;
 /// string, the offset of the invalid attribute in the request
 pub const NLMSGERR_ATTR_MSG: u16 = 1;
 pub const NLMSGERR_ATTR_OFFS: u16 = 2;
+/// The policy that attribute failed
+pub const NLMSGERR_ATTR_POLICY: u16 = 4;
 
 /// sizeof(struct sockaddr_nl)
 pub const SOCKADDR_NL_LEN: usize = 12;
@@ -136,8 +149,8 @@ pub struct NlInfo {
 }
 
 /// What a request's handler reports beside its errno (Linux struct
-/// netlink_ext_ack: _msg, bad_attr), sent back as NLMSGERR_ATTR_MSG
-/// and NLMSGERR_ATTR_OFFS when the socket set NETLINK_EXT_ACK. Lives
+/// netlink_ext_ack: _msg, bad_attr, policy), sent back as
+/// NLMSGERR_ATTR_MSG, _OFFS and _POLICY when the socket set NETLINK_EXT_ACK. Lives
 /// on the stack of the request's processing; handlers set it through a
 /// shared reference (Linux NL_SET_ERR_MSG overwrites).
 #[derive(Default)]
@@ -146,6 +159,7 @@ pub struct ExtAck {
     /// Address of the offending attribute's header (0: none), turned
     /// into an offset against the request when the ACK is built
     bad_attr: core::cell::Cell<usize>,
+    policy: core::cell::Cell<Option<&'static policy::Attr>>,
 }
 
 impl ExtAck {
@@ -163,8 +177,19 @@ impl ExtAck {
 
     /// Linux NL_SET_ERR_MSG_ATTR
     pub fn attr_msg(&self, payload: &[u8], m: &'static str) {
+        self.policy_msg(payload, m, None);
+    }
+
+    /// Linux NL_SET_ERR_MSG_ATTR_POL
+    pub fn policy_msg(&self, payload: &[u8], m: &'static str, p: Option<&'static policy::Attr>) {
         self.bad_attr(payload);
         self.msg(m);
+        self.policy.set(p);
+    }
+
+    /// The policy that attribute failed, if any
+    pub fn get_policy(&self) -> Option<&'static policy::Attr> {
+        self.policy.get()
     }
 
     /// The message set, if any
@@ -245,6 +270,15 @@ pub struct NlProto {
     /// Unprivileged sockets may subscribe to multicast groups (`NL_CFG_F_NONROOT_RECV`)
     pub nonroot_recv: bool,
     pub input: Option<NlInput>,
+    /// Whether someone sends to a group (Linux netlink_kernel_cfg.bind
+    /// answering ENOENT); None: every group may be joined
+    pub owned: Option<fn(u32) -> bool>,
+}
+
+impl NlProto {
+    fn owns(&self, group: u32) -> bool {
+        self.owned.is_none_or(|f| f(group))
+    }
 }
 
 static ROUTE: NlProto = NlProto {
@@ -252,6 +286,7 @@ static ROUTE: NlProto = NlProto {
     nonroot_send: false,
     nonroot_recv: true,
     input: Some(rtnetlink::rcv),
+    owned: None,
 };
 
 static SOCK_DIAG: NlProto = NlProto {
@@ -259,6 +294,7 @@ static SOCK_DIAG: NlProto = NlProto {
     nonroot_send: false,
     nonroot_recv: true,
     input: Some(sock_diag::rcv),
+    owned: None,
 };
 
 static UEVENT: NlProto = NlProto {
@@ -268,6 +304,7 @@ static UEVENT: NlProto = NlProto {
     nonroot_send: false,
     nonroot_recv: true,
     input: Some(crate::base::uevent::uevent_net_rcv),
+    owned: None,
 };
 
 static USERSOCK: NlProto = NlProto {
@@ -275,6 +312,7 @@ static USERSOCK: NlProto = NlProto {
     nonroot_send: true,
     nonroot_recv: false,
     input: None,
+    owned: None,
 };
 
 static GENL: NlProto = NlProto {
@@ -282,6 +320,7 @@ static GENL: NlProto = NlProto {
     nonroot_send: false,
     nonroot_recv: true,
     input: Some(genetlink::rcv),
+    owned: Some(genetlink::owns_group),
 };
 
 /// The protocol of socket(AF_NETLINK, _, `protocol`)
@@ -316,17 +355,22 @@ pub struct NlSock {
     bound: AtomicBool,
     /// Subscribed groups: bit g-1 for group g
     groups: AtomicU64,
-    /// Connected destination (portid, group)
-    dst: Mutex<(u32, u32)>,
+    /// Destination (portid, group) of a connected socket (Linux
+    /// NETLINK_CONNECTED, dst_portid, dst_group)
+    dst: Mutex<Option<(u32, u32)>>,
     /// Receive queue (Linux sk_receive_queue): each message an skb in
     /// its `Arc`, made before the lock
     rxq: SkbQueue,
     rmem: AtomicUsize,
     pub flags: AtomicU32,
-    /// Receive queue overran; cleared when the reader empties it
+    /// Receive queue overran (Linux NETLINK_S_CONGESTED): nothing more
+    /// is queued until a reader leaves it empty (`rcv_wake`)
     congested: AtomicBool,
     /// Messages dropped on overrun
     drops: AtomicU32,
+    /// Largest buffer it was read with, up to `PART_MAX`: the size of
+    /// the next dump parts (Linux nlk->max_recvmsg_len)
+    max_recvmsg_len: AtomicUsize,
     /// Running dump (Linux netlink_callback, under nlk->cb_mutex)
     dump: crate::sync::Mutex<Option<Dump>>,
     /// A dump is set (Linux cb_running): written under `dump`, read
@@ -355,11 +399,27 @@ pub struct NlSock {
     me: Weak<NlSock>,
 }
 
-/// A dump producer (Linux netlink_callback.dump): appends the next
-/// messages to `buf` (at least one if any are left, at most about
-/// `rtnetlink::DUMP_SIZE` bytes); `Ok(true)` when finished
+/// Smallest dump part (Linux NLMSG_GOODSIZE: a page less an skb's
+/// shared info), which a reader's buffer of a page holds
+const PART_MIN: usize = 4096 - SKB_OVERHEAD;
+/// Largest dump part (Linux SKB_WITH_OVERHEAD(32768))
+const PART_MAX: usize = 32768 - SKB_OVERHEAD;
+/// Linux sizeof(struct skb_shared_info), aligned
+const SKB_OVERHEAD: usize = 320;
+
+/// A dump producer (Linux netlink_callback.dump)
 pub trait DumpCb: Send {
-    fn fill(&mut self, sk: &NlSock, buf: &mut Vec<u8>) -> Result<bool, KernelError>;
+    /// Put the next messages in the empty part `nb`, as many as fit;
+    /// `Ok(true)` when there are no more. An object too large for an
+    /// empty part is EMSGSIZE, which ends the dump. Nothing that failed
+    /// to fit is lost: the next call begins with it.
+    fn fill(&mut self, sk: &NlSock, nb: &mut NlBuf<'_>) -> Result<bool, KernelError>;
+
+    /// The table's change count as the last `fill` saw it (Linux
+    /// cb->seq); 0: not counted
+    fn base_seq(&self) -> u32 {
+        0
+    }
 
     /// The message of the error a dump ended with (Linux cb->extack's
     /// _msg, sent in NLMSG_DONE with NETLINK_EXT_ACK)
@@ -368,9 +428,86 @@ pub trait DumpCb: Send {
     }
 }
 
+/// The result of putting one object in a dump part: whether it went in.
+/// One too large for an empty part is the dump's error.
+pub fn fit(nb: &NlBuf<'_>, r: Result<(), KernelError>) -> Result<bool, KernelError> {
+    match r {
+        Ok(()) => Ok(true),
+        Err(KernelError::MessageTooLong) if !nb.is_empty() => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// A running dump (Linux nlk->cb)
 struct Dump {
     cb: Box<dyn DumpCb>,
     seq: u32,
+    /// `DumpCb::base_seq` of the part before (Linux cb->prev_seq)
+    prev_seq: u32,
+    /// What NLMSG_DONE will say: there is nothing left to dump (Linux
+    /// nlk->dump_done_errno)
+    done: Option<i32>,
+}
+
+impl Dump {
+    /// Fill the next part; true if NLMSG_DONE is in it, which waits for
+    /// a part of its own if this one has no room left (Linux
+    /// netlink_dump)
+    fn part(&mut self, sk: &NlSock, nb: &mut NlBuf<'_>) -> bool {
+        if self.done.is_none() {
+            self.done = match self.cb.fill(sk, nb) {
+                Ok(true) => Some(0),
+                Ok(false) if !nb.is_empty() => None,
+                Ok(false) => Some(-KernelError::MessageTooLong.errno()),
+                Err(e) => Some(-e.errno()),
+            };
+        }
+        let intr = self.changed();
+        if intr {
+            nb.flag_first(NLM_F_DUMP_INTR);
+        }
+        let Some(err) = self.done else {
+            return false;
+        };
+        let f = if intr && nb.is_empty() {
+            NLM_F_DUMP_INTR
+        } else {
+            0
+        };
+        self.put_done(sk, nb, err, f).is_ok()
+    }
+
+    /// The table changed since the part before (Linux
+    /// nl_dump_check_consistent)
+    fn changed(&mut self) -> bool {
+        let s = self.cb.base_seq();
+        let prev = core::mem::replace(&mut self.prev_seq, s);
+        prev != 0 && s != prev
+    }
+
+    /// NLMSG_DONE with `err` (Linux netlink_dump_done): with
+    /// NETLINK_EXT_ACK and an error message, NLM_F_ACK_TLVS and
+    /// NLMSGERR_ATTR_MSG after the error
+    fn put_done(
+        &self,
+        sk: &NlSock,
+        nb: &mut NlBuf<'_>,
+        err: i32,
+        flags: u16,
+    ) -> Result<(), KernelError> {
+        let msg = self.cb.ext_msg().filter(|_| sk.has_flag(sflags::EXT_ACK));
+        let tlvs = if msg.is_some() { NLM_F_ACK_TLVS } else { 0 };
+        let flags = NLM_F_MULTI | flags | tlvs;
+        let m = nb.msg_put(NLMSG_DONE, flags, self.seq, sk.portid(), &err.to_ne_bytes())?;
+        match msg.map_or(Ok(()), |s| nb.put_str(NLMSGERR_ATTR_MSG, s)) {
+            Ok(()) => nb.msg_end(m),
+            Err(e) => {
+                nb.msg_cancel(m);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Next negative autobind port id (Linux netlink_autobind rover)
@@ -386,12 +523,13 @@ impl NlSock {
             portid: AtomicU32::new(0),
             bound: AtomicBool::new(false),
             groups: AtomicU64::new(0),
-            dst: Mutex::new((0, 0)),
+            dst: Mutex::new(None),
             rxq: SkbQueue::new(),
             rmem: AtomicUsize::new(0),
             flags: AtomicU32::new(0),
             congested: AtomicBool::new(false),
             drops: AtomicU32::new(0),
+            max_recvmsg_len: AtomicUsize::new(0),
             dump: crate::sync::Mutex::new(None),
             running: AtomicBool::new(false),
             dead: AtomicBool::new(false),
@@ -448,9 +586,15 @@ impl NlSock {
         self.sk.protocol
     }
 
-    /// Connected destination (portid, group)
+    /// Connected destination (portid, group), (0, 0) if unconnected
     pub fn dst(&self) -> (u32, u32) {
-        *self.dst.lock()
+        self.dst.lock().unwrap_or_default()
+    }
+
+    /// Takes unicasts from port `portid`: a connected socket hears its
+    /// peer only (Linux netlink_getsockbyportid)
+    fn accepts_from(&self, portid: u32) -> bool {
+        self.dst.lock().is_none_or(|(p, _)| p == portid)
     }
 
     /// Linux `netlink_allowed(sock, NL_CFG_F_NONROOT_SEND)`.
@@ -464,7 +608,8 @@ impl NlSock {
     }
 
     /// Bind to `portid` or autobind (0); EINVAL if already bound to
-    /// another port id, EADDRINUSE if taken
+    /// another port id, EADDRINUSE if taken. Groups nobody owns are
+    /// left out, the others joined.
     pub fn bind(self: &Arc<Self>, portid: u32, groups: u32) -> Result<(), KernelError> {
         if groups != 0 && !self.may_recv_mc() {
             return Err(KernelError::NotPermitted);
@@ -486,7 +631,10 @@ impl NlSock {
             self.autobind()?;
         }
         let mask = group_mask(self.proto.ngroups);
-        let g = u64::from(groups) & mask;
+        let g = (1..=u32::BITS)
+            .filter(|&n| groups & (1 << (n - 1)) != 0 && self.proto.owns(n))
+            .fold(0, |g, n| g | 1u64 << (n - 1))
+            & mask;
         // One update of the first 32 groups: a concurrent
         // ADD/DROP_MEMBERSHIP of a higher group is not lost (Linux does
         // both under netlink_table_grab)
@@ -578,15 +726,16 @@ impl NlSock {
     /// Connect (default destination); AF_UNSPEC disconnects
     pub fn connect(self: &Arc<Self>, portid: u32, groups: u32) -> Result<(), KernelError> {
         self.autobind()?;
-        *self.dst.lock() = (portid, ffs(groups));
+        *self.dst.lock() = Some((portid, ffs(groups)));
         Ok(())
     }
 
     pub fn disconnect(&self) {
-        *self.dst.lock() = (0, 0);
+        *self.dst.lock() = None;
     }
 
-    /// Join (`on`) or leave a group (NETLINK_ADD/DROP_MEMBERSHIP)
+    /// Join (`on`) or leave a group (NETLINK_ADD/DROP_MEMBERSHIP); the
+    /// socket stays unbound if it was. ENOENT to join one nobody owns.
     pub fn membership(self: &Arc<Self>, group: u32, on: bool) -> Result<(), KernelError> {
         if !self.may_recv_mc() {
             return Err(KernelError::NotPermitted);
@@ -594,7 +743,9 @@ impl NlSock {
         if group == 0 || group > self.proto.ngroups {
             return Err(KernelError::InvalidArgument);
         }
-        self.autobind()?;
+        if on && !self.proto.owns(group) {
+            return Err(KernelError::NotFound);
+        }
         let bit = 1u64 << (group - 1);
         if on {
             self.groups.fetch_or(bit, Ordering::AcqRel);
@@ -646,7 +797,7 @@ impl NlSock {
     /// attached cBPF socket filter first (dropping silently without ENOBUFS),
     /// then drops with an ENOBUFS overrun when the receive buffer is full
     /// (Linux netlink_unicast/broadcast from the kernel, MSG_DONTWAIT). Dump
-    /// parts enqueue directly without calling `queue`.
+    /// parts run the filter themselves (`dump_step`).
     pub fn queue(&self, mut skb: SkBuff) -> bool {
         if !self.run_filter(&mut skb) {
             return true;
@@ -663,6 +814,12 @@ impl NlSock {
         };
         self.push(skb);
         true
+    }
+
+    /// `queue` a kernel message sent to this socket alone (Linux
+    /// nlmsg_unicast from port 0): refused by one connected elsewhere
+    pub fn unicast(&self, skb: SkBuff) -> bool {
+        self.accepts_from(0) && self.queue(skb)
     }
 
     /// Attach and charge an mqueue `SIGEV_THREAD` 32-byte cookie to `self`
@@ -695,10 +852,7 @@ impl NlSock {
     /// Refund rmem charged by `attach_notify_cookie` when a registration is
     /// aborted before delivery (Linux `netlink_detachskb`).
     fn detach_rmem(&self, ts: usize) {
-        let prev = self.rmem.fetch_sub(ts, Ordering::AcqRel);
-        if prev == ts {
-            self.congested.store(false, Ordering::Release);
-        }
+        self.rmem.fetch_sub(ts, Ordering::AcqRel);
         self.wait.wake_all();
     }
 
@@ -709,6 +863,12 @@ impl NlSock {
             self.sk.set_err(KernelError::NoBufferSpace);
         }
         self.drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// No longer congested (NETLINK_NO_ENOBUFS set): senders may go on
+    fn uncongest(&self) {
+        self.congested.store(false, Ordering::Release);
+        self.wait.wake_all();
     }
 
     /// Queue a message from a user socket: wait for room unless
@@ -739,14 +899,11 @@ impl NlSock {
         (r == 0 || r + ts <= self.sk.rcvbuf() as usize) && !self.congested.load(Ordering::Acquire)
     }
 
-    /// Something to read (or an error to report)
-    /// (a pending dump part counts: recv produces it)
+    /// Something to read, or an error to report (Linux datagram_poll). A
+    /// running dump does not count: it goes on only after a message was
+    /// read.
     pub fn readable(&self) -> bool {
-        // Separate statements: never hold rxq while taking dump (order
-        // is dump -> rxq)
-        let queued = !self.rxq.is_empty();
-        let dumping = self.running.load(Ordering::Acquire);
-        queued || dumping || self.sk.has_err()
+        !self.rxq.is_empty() || self.sk.has_err()
     }
 
     pub fn has_error(&self) -> bool {
@@ -758,6 +915,24 @@ impl NlSock {
     /// is reported first as ENOBUFS. Reading makes room, so a running
     /// dump continues (Linux netlink_recvmsg).
     pub fn recv(&self, peek: bool, nonblock: bool) -> Result<Arc<SkBuff>, KernelError> {
+        let r = self.recv_skb(peek, nonblock);
+        self.rcv_wake();
+        r
+    }
+
+    /// Linux netlink_rcv_wake, on every way out of a read, also one
+    /// that found nothing: the overrun that congested the socket may
+    /// have come after the queue was emptied
+    fn rcv_wake(&self) {
+        if self.rxq.is_empty() {
+            self.congested.store(false, Ordering::Release);
+        }
+        if !self.congested.load(Ordering::Acquire) {
+            self.wait.wake_all();
+        }
+    }
+
+    fn recv_skb(&self, peek: bool, nonblock: bool) -> Result<Arc<SkBuff>, KernelError> {
         let mut timeo = self.sk.rcv_timeo(nonblock);
         loop {
             if let Some(e) = self.sk.take_err() {
@@ -767,11 +942,6 @@ impl NlSock {
                 self.dump_more();
                 return Ok(skb);
             }
-            // Never wait on an empty queue while a dump is pending: its
-            // next part always fits an empty buffer
-            if self.dump_step() {
-                continue;
-            }
             timeo = self.sk.wait(timeo, || self.readable())?;
         }
     }
@@ -780,109 +950,120 @@ impl NlSock {
         if peek {
             return self.rxq.peek();
         }
-        let (skb, empty) = {
-            let mut q = self.rxq.lock();
-            let skb = q.pop_front()?;
-            (skb, q.is_empty())
-        };
+        let skb = self.rxq.lock().pop_front()?;
         self.rmem.fetch_sub(skb.truesize(), Ordering::AcqRel);
-        // Linux netlink_rcv_wake
-        if empty {
-            self.congested.store(false, Ordering::Release);
-        }
-        self.wait.wake_all();
         Some(skb)
     }
 
     /// Start a dump (Linux netlink_dump_start): EBUSY while one runs;
-    /// the first part is queued now, the rest as the reader drains
+    /// the first part is queued now, the rest as the reader drains.
+    /// ENOBUFS without room or memory for it; the dump runs all the same
+    /// and goes on after the next message read.
     pub fn dump_start(&self, cb: Box<dyn DumpCb>, seq: u32) -> Result<(), KernelError> {
         {
             let mut d = self.dump.lock();
             if d.is_some() {
                 return Err(KernelError::Busy);
             }
-            *d = Some(Dump { cb, seq });
+            *d = Some(Dump {
+                cb,
+                seq,
+                prev_seq: 0,
+                done: None,
+            });
             self.running.store(true, Ordering::Release);
         }
-        self.dump_step();
-        Ok(())
+        self.dump_step()
     }
 
-    /// Continue a running dump once at most half the buffer is used
+    /// Forget the running dump (release)
+    fn dump_end(&self) {
+        let dump = {
+            let mut d = self.dump.lock();
+            self.running.store(false, Ordering::Release);
+            d.take()
+        };
+        drop(dump);
+    }
+
+    /// Continue a running dump after a message was read, once at most
+    /// half the buffer is used (Linux netlink_recvmsg); no room or
+    /// memory for a part is the next read's ENOBUFS
     fn dump_more(&self) {
         let half = self.sk.rcvbuf() as usize / 2;
-        if self.rmem.load(Ordering::Acquire) <= half {
-            self.dump_step();
+        if self.rmem.load(Ordering::Acquire) <= half
+            && let Err(e) = self.dump_step()
+        {
+            self.sk.set_err(e);
         }
+    }
+
+    /// Record that the socket is read with a buffer of `len` bytes
+    fn note_recvmsg_len(&self, len: usize) {
+        self.max_recvmsg_len
+            .fetch_max(len.min(PART_MAX), Ordering::Relaxed);
+    }
+
+    /// The buffer of a dump part and its size: the reader's, if memory
+    /// for it is at hand, or `PART_MIN`
+    fn part_buf(&self) -> Result<(Vec<u8>, usize), KernelError> {
+        let want = self.max_recvmsg_len.load(Ordering::Relaxed);
+        if want > PART_MIN
+            && let Ok(v) = crate::util::kalloc::with_gfp(Gfp::NOWAIT, || attr::nlmsg_new(want))
+        {
+            return Ok((v, want));
+        }
+        Ok((attr::nlmsg_new(PART_MIN)?, PART_MIN))
     }
 
     /// Queue the next part of the running dump if it fits; ends with
     /// NLMSG_DONE carrying 0 or the dump's error (Linux netlink_dump)
     ///
-    /// Always makes progress when it runs: a part holds at least one
-    /// object (even one larger than rcvbuf, admitted into an empty
-    /// buffer like Linux's first skb) or ends the dump, and the cursor
-    /// only moves forward, so objects removed mid-dump cannot stall it.
-    /// Returns whether a part was queued.
-    fn dump_step(&self) -> bool {
-        if self.dump.lock().is_none() {
-            return false;
+    /// A part holds at least one object (even one larger than rcvbuf,
+    /// admitted while any room is left, like Linux) or ends the dump,
+    /// and the cursor only moves forward, so objects removed mid-dump
+    /// cannot stall it. ENOBUFS, the dump unchanged, if there is no room
+    /// in the receive buffer or no memory for one.
+    fn dump_step(&self) -> Result<(), KernelError> {
+        if !self.running.load(Ordering::Acquire) {
+            return Ok(());
         }
-        // One part, NLMSG_DONE included (fill leaves room for it), one
-        // slab object
-        let mut buf = Vec::with_capacity(rtnetlink::DUMP_SIZE);
+        // All memory before the cursor moves: nothing filled is lost
+        let no_room = |_| KernelError::NoBufferSpace;
+        let (mut buf, size) = self.part_buf().map_err(no_room)?;
+        let mut arc = try_arc_gfp(kernel_skb(Vec::new(), 0), Gfp::KERNEL).map_err(no_room)?;
         let mut d = self.dump.lock();
         let Some(st) = d.as_mut() else {
-            return false;
+            return Ok(());
         };
-        let r = self.rmem.load(Ordering::Acquire);
-        if r != 0 && r >= self.sk.rcvbuf() as usize {
-            return false;
+        if self.rmem.load(Ordering::Acquire) >= self.sk.rcvbuf() as usize {
+            return Err(KernelError::NoBufferSpace);
         }
-        let done = match st.cb.fill(self, &mut buf) {
-            Ok(false) => None,
-            Ok(true) => Some(0),
-            Err(e) => Some(-e.errno()),
-        };
-        if let Some(err) = done {
-            buf.extend_from_slice(&self.dump_done(st, err));
+        if st.part(self, &mut NlBuf::new(&mut buf, size)) {
             *d = None;
             self.running.store(false, Ordering::Release);
         }
         // Admission was checked above (a racing notification may push
         // rmem past rcvbuf, which Linux also allows for one skb). Queued
-        // under the dump lock (sleeping: the skb's Arc is allocated
-        // there, before the queue lock) so parts stay in order; readers
-        // are woken after it is dropped.
-        let skb = kernel_skb(buf, 0);
-        let ts = skb.truesize();
-        if let Ok(skb) = try_arc_gfp(skb, Gfp::KERNEL) {
-            self.rmem.fetch_add(ts, Ordering::AcqRel);
-            self.enqueue(skb);
+        // under the dump lock so that parts stay in order; readers are
+        // woken after it is dropped.
+        let mut skb = kernel_skb(buf, 0);
+        if self.run_filter(&mut skb)
+            && let Some(p) = Arc::get_mut(&mut arc)
+        {
+            self.rmem.fetch_add(skb.truesize(), Ordering::AcqRel);
+            *p = skb;
+            self.enqueue(arc);
         }
         drop(d);
         self.sk.data_ready();
-        true
-    }
-
-    /// The NLMSG_DONE ending dump `st` with `err` (Linux
-    /// netlink_dump_done): with NETLINK_EXT_ACK and an error message,
-    /// NLM_F_ACK_TLVS and NLMSGERR_ATTR_MSG after the error
-    fn dump_done(&self, st: &Dump, err: i32) -> Vec<u8> {
-        let msg = st.cb.ext_msg().filter(|_| self.has_flag(sflags::EXT_ACK));
-        let flags = NLM_F_MULTI | if msg.is_some() { NLM_F_ACK_TLVS } else { 0 };
-        let mut m = attr::Msg::new(NLMSG_DONE, flags, st.seq, self.portid());
-        m.put(&err.to_ne_bytes());
-        if let Some(s) = msg {
-            m.str(NLMSGERR_ATTR_MSG, s);
-        }
-        m.finish()
+        Ok(())
     }
 
     /// Send `data` to `dst` from this socket with the sender's `creds`
-    /// (Linux netlink_sendmsg after address checks): portid 0 = the
-    /// kernel
+    /// (Linux netlink_sendmsg after address checks): to the group's
+    /// members but the named port, then to the port, 0 being the kernel
+    /// (ECONNREFUSED if the protocol has no receiver there)
     pub fn send(
         self: &Arc<Self>,
         data: &[u8],
@@ -900,26 +1081,25 @@ impl NlSock {
             return Err(KernelError::MessageTooLong);
         }
         let me = self.portid();
-        let cb = |group| NlCb {
+        let cb = NlCb {
             portid: me,
             group,
             creds: creds.clone(),
         };
         if group != 0 {
-            let skb = nl_skb(data.to_vec(), cb(group));
-            broadcast(&self.sk.net, self.sk.protocol, skb, me, Gfp::KERNEL);
+            let skb = nl_skb(data.to_vec(), cb.clone());
+            let not = [me, portid];
+            broadcast_but(&self.sk.net, self.sk.protocol, skb, not, Gfp::KERNEL);
         }
         if portid == 0 {
-            if group == 0
-                && let Some(input) = self.proto.input
-            {
-                input(self, data, explicit, &creds);
-            }
+            let input = self.proto.input.ok_or(KernelError::ConnectionRefused)?;
+            input(self, data, explicit, &creds);
             return Ok(data.len());
         }
         let peer = NlNet::get(&self.sk.net, self.sk.protocol, portid)
+            .filter(|p| p.accepts_from(me))
             .ok_or(KernelError::ConnectionRefused)?;
-        let mut skb = nl_skb(data.to_vec(), cb(0));
+        let mut skb = nl_skb(data.to_vec(), cb);
         if !peer.run_filter(&mut skb) {
             return Ok(data.len());
         }
@@ -932,12 +1112,7 @@ impl NlSock {
     /// running dump, mark the socket dead, purge the receive queue and
     /// wake senders waiting for room in it (they fail ECONNREFUSED)
     pub fn release(&self) {
-        let dump = {
-            let mut d = self.dump.lock();
-            self.running.store(false, Ordering::Release);
-            d.take()
-        };
-        drop(dump);
+        self.dump_end();
         // Dead first: a subscription racing the release cannot put it
         // back on a multicast list
         self.dead.store(true, Ordering::Release);
@@ -966,6 +1141,12 @@ fn ffs(groups: u32) -> u32 {
 /// walks a snapshot of the list, taken before; another walks the list
 /// under RCU.
 pub fn broadcast(net: &NetNamespace, protocol: i32, skb: SkBuff, exclude: u32, gfp: Gfp) {
+    broadcast_but(net, protocol, skb, [exclude; 2], gfp);
+}
+
+/// `broadcast` except to two ports: the sender's and the one it named
+/// (Linux do_one_broadcast's exclude_sk and portid)
+fn broadcast_but(net: &NetNamespace, protocol: i32, skb: SkBuff, exclude: [u32; 2], gfp: Gfp) {
     let group = nl_cb(&skb).group;
     if group == 0 || group > 64 || !(0..MAX_LINKS as i32).contains(&protocol) {
         return;
@@ -996,7 +1177,7 @@ pub fn notify(net: &NetNamespace, protocol: i32, skb: SkBuff, portid: u32, repor
     };
     match copy {
         Some(c) => {
-            peer.queue(c);
+            peer.unicast(c);
         }
         None => peer.overrun(),
     }
@@ -1047,13 +1228,13 @@ fn mc_snapshot(list: &RcuHList<NlMcNode, NlLocked>) -> Vec<Arc<NlSock>> {
 fn deliver<'a>(
     socks: impl Iterator<Item = &'a NlSock>,
     skb: SkBuff,
-    exclude: u32,
+    exclude: [u32; 2],
     bit: u64,
     gfp: Gfp,
 ) {
     let mut first = None;
     for s in socks {
-        if s.portid() == exclude || s.groups_all() & bit == 0 {
+        if exclude.contains(&s.portid()) || s.groups_all() & bit == 0 {
             continue;
         }
         if first.is_none() {
@@ -1176,38 +1357,6 @@ impl NlNet {
     }
 }
 
-/// Walk bound AF_NETLINK sockets of `net` under RCU for `NETLINK_SOCK_DIAG`
-pub(super) fn walk_diag(net: &NetNamespace, mut f: impl FnMut(sock_diag::NlDiagEntry) -> bool) {
-    let Some(table) = NL_TABLE.hash.get() else {
-        return;
-    };
-    let g = crate::sync::rcu::read_lock();
-    for chain in table.iter() {
-        for s in chain.iter_ref(&g) {
-            if s.sk.net.id != net.id {
-                continue;
-            }
-            let (dst_portid, dst_group) = *s.dst.lock();
-            let entry = sock_diag::NlDiagEntry {
-                stype: s.sk.stype as u8,
-                protocol: s.sk.protocol as u8,
-                state: u8::from(dst_portid != 0 || dst_group != 0),
-                portid: s.portid(),
-                dst_portid,
-                dst_group,
-                ino: s.sk.ino.load(Ordering::Relaxed) as u32,
-                rmem: s.rmem.load(Ordering::Relaxed) as u32,
-                rcvbuf: s.sk.rcvbuf(),
-                sndbuf: s.sk.sndbuf(),
-                drops: s.sk.drops.load(Ordering::Relaxed),
-            };
-            if !f(entry) {
-                return;
-            }
-        }
-    }
-}
-
 /// An mqueue `SIGEV_THREAD` cookie pre-charged to a netlink socket's receive
 /// buffer (Linux `netlink_attachskb` / `netlink_sendskb` / `netlink_detachskb`).
 /// Dropping without calling [`deliver`](Self::deliver) refunds the charge.
@@ -1230,7 +1379,7 @@ impl AttachedCookie {
             return;
         }
         if let Some(skb) = Arc::get_mut(&mut arc_skb)
-            && let Some(last) = skb.data_mut().last_mut()
+            && let Some(last) = skb.head_mut().and_then(<[u8]>::last_mut)
         {
             *last = status;
         }
@@ -1272,67 +1421,34 @@ pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelErro
 }
 
 /// Run `cb` on each request message of `data` (Linux netlink_rcv_skb):
-/// messages without NLM_F_REQUEST and control types are skipped, a
-/// short or truncated one ends the walk; each that fails is answered
-/// with its error, each that asks with an ACK (`ack`)
+/// those without NLM_F_REQUEST and control types are not passed to it,
+/// a short or truncated one ends the walk; each that fails is answered
+/// with its error, each that asks, a control message too, with an ACK.
+/// `cb` gives true for a dump it started, which needs none.
 pub fn rcv_skb(
     sk: &NlSock,
     mut data: &[u8],
-    mut cb: impl FnMut(&attr::Hdr, &[u8]) -> Result<(), KernelError>,
+    mut cb: impl FnMut(&attr::Hdr, &[u8], &ExtAck) -> Result<bool, KernelError>,
 ) {
-    while data.len() >= attr::NLMSG_HDRLEN {
-        let Some(h) = attr::Hdr::parse(data) else {
-            return;
-        };
+    while let Some(h) = attr::Hdr::parse(data) {
         let len = h.len as usize;
         if len < attr::NLMSG_HDRLEN || data.len() < len {
             return;
         }
         let msg = &data[..len];
-        if h.flags & NLM_F_REQUEST != 0 && h.ty >= NLMSG_MIN_TYPE {
-            match cb(&h, msg) {
-                Err(e) => ack(sk, &h, msg, -e.errno()),
-                Ok(()) if h.flags & NLM_F_ACK != 0 => ack(sk, &h, msg, 0),
-                Ok(()) => {}
-            }
+        let ext = ExtAck::default();
+        let r = if h.flags & NLM_F_REQUEST != 0 && h.ty >= NLMSG_MIN_TYPE {
+            cb(&h, msg, &ext)
+        } else {
+            Ok(false)
+        };
+        match r {
+            Err(e) => ack::ack(sk, &h, msg, -e.errno(), &ext),
+            Ok(false) if h.flags & NLM_F_ACK != 0 => ack::ack(sk, &h, msg, 0, &ext),
+            Ok(_) => {}
         }
         data = &data[attr::align(len).min(data.len())..];
     }
-}
-
-/// Queue an NLMSG_ERROR (0: an ACK) for request `msg` with header `h`
-/// (Linux netlink_ack without extended ACK attributes): an error
-/// echoes the request unless NETLINK_CAP_ACK; with no memory for even
-/// the capped form the socket gets ENOBUFS
-pub fn ack(sk: &NlSock, h: &attr::Hdr, msg: &[u8], err: i32) {
-    let echo = err != 0 && !sk.has_flag(sflags::CAP_ACK);
-    let len = attr::NLMSG_HDRLEN
-        + 4
-        + if echo {
-            attr::align(msg.len())
-        } else {
-            attr::NLMSG_HDRLEN
-        };
-    let flags = if echo { 0 } else { NLM_F_CAPPED };
-    let mut m = Vec::new();
-    if m.try_reserve_exact(len).is_err() {
-        sk.sk.set_err(KernelError::NoBufferSpace);
-        return;
-    }
-    m.extend_from_slice(&(len as u32).to_ne_bytes());
-    m.extend_from_slice(&NLMSG_ERROR.to_ne_bytes());
-    m.extend_from_slice(&flags.to_ne_bytes());
-    m.extend_from_slice(&h.seq.to_ne_bytes());
-    m.extend_from_slice(&sk.portid().to_ne_bytes());
-    m.extend_from_slice(&err.to_ne_bytes());
-    let body = if echo {
-        msg
-    } else {
-        &msg[..attr::NLMSG_HDRLEN]
-    };
-    m.extend_from_slice(body);
-    m.resize(len, 0);
-    sk.queue(kernel_skb(m, 0));
 }
 
 /// Bitmask covering multicast groups `1..=ngroups` (`u64::MAX` for `ngroups >= 64`)

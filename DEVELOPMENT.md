@@ -164,7 +164,7 @@ package).
 ### Full build and test (recommended)
 
 ```bash
-make gate           # The per-commit gate (SUCCESS criteria: GATE-OK)
+make gate           # The full gate (SUCCESS criteria: GATE-OK)
 
 # Its parts, one at a time
 make check          # Build x86-64 + boot test
@@ -204,6 +204,10 @@ what runs (a move, a refactor) keeps the Linux logs'
 (`target/linux-test-<arch>/serial.clean`) sequence identical; make them
 with `LINUX_NOCACHE=1`, since a cached PASS leaves the old log in place.
 hk logs can show a verdict torn by a concurrent writer.
+
+Ubuntu packages and package indexes are kept by hash in
+`~/.cache/hk-fetch` (`FETCH_CACHE_DIR`), shared by all worktrees; files
+unused for two weeks go.
 
 `check-linux*` results do not depend on the kernel sources, so a PASS is cached
 in `~/.cache/hk-linux-check/<arch>/<hash>` (`LINUX_CACHE_DIR`), shared by
@@ -293,8 +297,8 @@ make test-arm       # aarch64 kernel host unit tests via qemu-user
 
 ```bash
 # Linting (must specify target for no_std crates)
-make clippy         # Run clippy for x86-64 (kernel/ + modules/)
-make clippy-arm     # Run clippy for aarch64 (kernel/ + modules/)
+make clippy         # Run clippy for x86-64 (kernel/, modules/, user/)
+make clippy-arm     # Run clippy for aarch64 (kernel/, modules/, user/)
 
 # Formatting
 make fmt            # Format kernel/, modules/, and user/
@@ -327,7 +331,8 @@ hk/
 │   ├── net/             # e1000, e1000e, r8169, virtio_net
 │   ├── nvme/            # PCIe NVMe host driver
 │   ├── virtio/          # virtio_abi, virtio, virtio_pci
-│   ├── scsi/            # scsi_mod, sd_mod, sg
+│   ├── scsi/            # scsi_abi, scsi (midlayer, sd, sg)
+│   ├── ata/             # ata_abi, ata, ahci
 │   ├── usb/             # usbcore, xhci_hcd, usb_storage, ftdi_sio
 │   ├── fs/              # vfat, jbd2, ext4
 │   └── test/            # hk_modtest, hk_modtest_dep
@@ -426,14 +431,18 @@ Or enable GDB for step-by-step debugging:
 
 ## Debian differential workload
 
-`nice make gate` runs `check-debian` and `check-debian-arm` through L7 on
-every commit. Install qemu-user-binfmt for foreign-architecture rootfs
+`nice make gate` runs `check-debian` and `check-debian-arm` through L7.
+Install qemu-user-binfmt for foreign-architecture rootfs
 builds. The rootfs builder clears `QEMU_CPU` so QEMU system CPU options
 do not affect user emulation. The builder needs unprivileged user namespaces and subordinate
 UID/GID ranges. Use `nice make check-debian DEBIAN_TARGET=l4` for a shorter
 diagnostic run. `DEBIAN_NOCACHE=1` rebuilds the image and bypasses cached
 verdicts. Look under `target/debian/` for serial logs and compatibility
 ledgers. `nice make test-debian` runs just the host harness tests.
+
+The images are cached by input hash in `${DEBIAN_CACHE_DIR:-~/.cache/hk-debian}`,
+shared by all worktrees. A builder removes the other versions of its image
+that no tree has used for two days (`cache_used`, `tools/image-work.sh`).
 
 `nice make check-apps` (arm64: `check-apps-arm`) runs unmodified Debian
 programs at real work on both kernels at once: procps, strace, SQLite, Git,

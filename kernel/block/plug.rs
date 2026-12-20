@@ -204,7 +204,7 @@ fn merge(q: &RequestQueue, rq: &mut Bio, bio: Box<Bio>) -> Result<(), Box<Bio>> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block::blkdev::{BlockDriver, QueueLimits};
+    use crate::block::blkdev::{BlockDriver, QueueLimits, WriteCache};
     use alloc::sync::Arc;
     use alloc::vec::Vec;
 
@@ -220,7 +220,7 @@ mod tests {
             max_segments,
             ..QueueLimits::default()
         };
-        RequestQueue::new_bio(Arc::new(Nop), lim, false)
+        RequestQueue::new_bio(Arc::new(Nop), lim, WriteCache::Through)
     }
 
     /// A read of `pages` pages at `sector`

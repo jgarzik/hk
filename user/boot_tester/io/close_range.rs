@@ -4,10 +4,10 @@
 
 use crate::harness::verdict;
 use hk_syscall::{
-    O_RDONLY, sys_clone, sys_close_range, sys_dup3, sys_exit, sys_fcntl, sys_open, sys_wait4,
+    F_GETFD, O_RDONLY, sys_clone, sys_close_range, sys_dup3, sys_exit, sys_fcntl, sys_open,
+    sys_wait4,
 };
 
-const F_GETFD: i32 = 1;
 const FD_CLOEXEC: i64 = 1;
 const CLONE_FILES: u64 = 0x400;
 const SIGCHLD: u64 = 17;
@@ -17,9 +17,9 @@ const EINVAL: i64 = -22;
 const EBADF: i64 = -9;
 
 pub fn run_tests() {
-    let base = sys_open(b"/\0".as_ptr(), O_RDONLY, 0) as i32;
+    let base = sys_open(c"/", O_RDONLY, 0) as i32;
     if base < 0 {
-        verdict(b"CLOSE_RANGE_OPEN", false, base as i64);
+        verdict(b"CLOSE_RANGE_OPEN", false, i64::from(base));
         return;
     }
     einval();
@@ -100,20 +100,20 @@ fn cloexec(base: i32) {
 /// copy, without it in the shared table too
 fn unshare(base: i32, private: bool) {
     dups(base, &[120]);
-    let pid = sys_clone(CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+    let pid = sys_clone(CLONE_FILES | SIGCHLD, None, None);
     if pid == 0 {
         let flags = if private { UNSHARE } else { 0 };
         let r = sys_close_range(120, 120, flags);
         sys_exit(if r == 0 && !open(120) { 0 } else { 1 });
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let mine = sys_fcntl(120, F_GETFD, 0);
     let (name, ok): (&[u8], bool) = if private {
         (b"CLOSE_RANGE_UNSHARE", st == 0 && mine == 0)
     } else {
         (b"CLOSE_RANGE_SHARED", st == 0 && mine == EBADF)
     };
-    verdict(name, ok, (st as i64) * 1000 + mine);
+    verdict(name, ok, i64::from(st) * 1000 + mine);
     sys_close_range(120, 120, 0);
 }

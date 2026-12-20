@@ -22,15 +22,16 @@ use crate::bpf::{
     BPF_FUNC_GET_PRANDOM_U32, BPF_FUNC_GET_SMP_PROCESSOR_ID, BPF_FUNC_KTIME_GET_NS, BpfInsn,
     BpfMap, BpfProg, convert, interp,
 };
+use crate::net::skb::data::View;
 use crate::util::error::KernelError;
 
 /// What a program may inspect besides the packet bytes
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Ctx<'a> {
     /// The packet as the socket sees it
-    pub data: &'a [u8],
+    pub data: View<'a>,
     /// The whole frame from its link-layer header (SKF_LL_OFF loads)
-    pub frame: &'a [u8],
+    pub frame: View<'a>,
     /// Offset of the network header in `frame` (SKF_NET_OFF loads)
     pub net_off: usize,
     /// EtherType (host order), PACKET_* type, device index and type
@@ -52,9 +53,8 @@ impl classic::Env for Ctx<'_> {
 
     /// `size` bytes at packet offset `off` (negative: SKF_NET_OFF/SKF_LL_OFF)
     fn load(&self, off: i32, size: usize) -> Option<u32> {
-        let bytes = if off >= 0 {
-            self.data
-                .get(off as usize..(off as usize).checked_add(size)?)?
+        let (from, at) = if off >= 0 {
+            (self.data, off as usize)
         } else if off >= SKF_NET_OFF {
             // SKF_AD_OFF range never reaches here for IND loads in Linux
             // either: those offsets are simply out of bounds
@@ -62,14 +62,17 @@ impl classic::Env for Ctx<'_> {
                 return None;
             }
             let o = self.net_off.checked_add((off - SKF_NET_OFF) as usize)?;
-            self.frame.get(o..o.checked_add(size)?)?
+            (self.frame, o)
         } else if off >= SKF_LL_OFF {
-            let o = (off - SKF_LL_OFF) as usize;
-            self.frame.get(o..o.checked_add(size)?)?
+            (self.frame, (off - SKF_LL_OFF) as usize)
         } else {
             return None;
         };
-        Some(bytes.iter().fold(0u32, |v, &b| (v << 8) | u32::from(b)))
+        // A word, half or byte, anywhere in the packet (Linux
+        // skb_copy_bits in bpf_skb_load_helper)
+        let mut b = [0u8; 4];
+        let to = b.get_mut(4 - size.min(4)..)?;
+        from.copy_bits(at, to).then(|| u32::from_be_bytes(b))
     }
 
     fn anc(&self, k: u32) -> u32 {
@@ -91,7 +94,7 @@ impl classic::Env for Ctx<'_> {
 /// `BPF_PROG_TYPE_SOCKET_FILTER` eBPF programs (`SO_ATTACH_BPF`).
 struct SkBuffEnv<'a> {
     buf: [u8; SK_BUFF_SIZE],
-    data: &'a [u8],
+    data: View<'a>,
     maps: &'a [Arc<BpfMap>],
 }
 
@@ -137,7 +140,7 @@ impl interp::Env for SkBuffEnv<'_> {
         true
     }
 
-    fn skb_data(&self) -> Option<&[u8]> {
+    fn skb_data(&self) -> Option<View<'_>> {
         Some(self.data)
     }
 
@@ -177,7 +180,7 @@ impl Filter {
     /// for `SO_GET_FILTER`.
     pub fn new(insns: Vec<Insn>) -> Result<Self, KernelError> {
         classic::check(&insns)?;
-        let prog = convert::convert(&insns, &convert::SOCKET)?;
+        let prog = convert::convert(&insns)?;
         Ok(Self {
             inner: FilterProg::Classic { prog, orig: insns },
         })
@@ -284,8 +287,8 @@ mod tests {
 
     fn ctx(d: &[u8]) -> Ctx<'_> {
         Ctx {
-            data: d,
-            frame: d,
+            data: d.into(),
+            frame: d.into(),
             ..Default::default()
         }
     }
@@ -343,8 +346,8 @@ mod tests {
     fn alu_and_ancillary() {
         let d = [1u8, 2, 3, 4];
         let c = Ctx {
-            data: &d,
-            frame: &d,
+            data: d[..].into(),
+            frame: d[..].into(),
             protocol: 0x0800,
             ..Default::default()
         };

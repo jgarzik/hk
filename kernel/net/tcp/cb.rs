@@ -35,9 +35,12 @@ use core::sync::atomic::AtomicBool;
 use super::ack::Dack;
 use super::cong::Cong;
 use super::mem;
+use super::netns::TcpNet;
 use super::recovery::{CaState, Rack};
+use super::req::{Limits, ReqState, Request};
 use super::sack::Dsack;
 use crate::mm::page_alloc::Gfp;
+use crate::mm::page_frag::PageFrag;
 use crate::net::mib::*;
 use crate::net::skb::{NUM_SACKS, Sacks, SkBuff, SkbHead, SkbTree};
 use crate::sync::{SoleCell, Word};
@@ -186,6 +189,9 @@ pub(super) enum MemKind {
 #[derive(Clone, Copy, Debug)]
 pub struct Cfg {
     pub syn_retries: u32,
+    /// tcp_syn_linear_timeouts: SYN timeouts before the RTO backs off,
+    /// on top of `syn_retries`
+    pub syn_linear_timeouts: u32,
     pub synack_retries: u32,
     pub retries2: u32,
     /// FIN_WAIT2 lifetime of an orphan (tcp_fin_timeout, ms)
@@ -198,6 +204,8 @@ pub struct Cfg {
     pub sack: bool,
     /// tcp_dsack: report duplicate segments in D-SACK blocks
     pub dsack: bool,
+    /// tcp_autocorking: small sends wait for what is still on this host
+    pub autocork: bool,
     /// tcp_reordering: initial reordering degree (packets);
     /// tcp_max_reordering: its bound
     pub reordering: u32,
@@ -217,6 +225,8 @@ pub struct Cfg {
     pub app_win: u8,
     /// tcp_moderate_rcvbuf: tune the receive buffer to the reader
     pub moderate_rcvbuf: bool,
+    /// tcp_rcvbuf_low_rtt (us): below it the buffer grows less
+    pub rcvbuf_low_rtt: u32,
     /// tcp_wmem[0]: send bytes a connection may always queue below
     /// the hard memory limit; tcp_wmem[2]: the send buffer
     /// tcp_sndbuf_expand may reach
@@ -233,6 +243,26 @@ pub struct Cfg {
     /// tcp_slow_start_after_idle: restart and validate the window after
     /// idle (RFC 2861)
     pub slow_start_after_idle: bool,
+    /// tcp_retries1: timeouts after which the path is suspected
+    pub retries1: u32,
+    /// tcp_mtu_probing: 1 once a black hole shows, 2 always (`mtup`)
+    pub mtu_probing: u8,
+    /// tcp_base_mss: the MSS probing starts from
+    pub base_mss: u32,
+    /// tcp_min_snd_mss: the smallest send MSS
+    pub min_snd_mss: u32,
+    /// tcp_mtu_probe_floor: the smallest a black hole makes it
+    pub mtu_probe_floor: u32,
+    /// tcp_probe_threshold: the search ends that close, bytes
+    pub probe_threshold: i32,
+    /// tcp_probe_interval: and begins anew after, s
+    pub probe_interval: u32,
+    /// tcp_comp_sack_nr: ACKs SACK compression holds back at most (0:
+    /// none); tcp_comp_sack_rtt_percent, tcp_comp_sack_delay_ns: how
+    /// long, the lesser
+    pub comp_sack_nr: u8,
+    pub comp_sack_rtt_percent: u32,
+    pub comp_sack_delay: u64,
     /// tcp_orphan_retries (0: Linux's default, 8 while alive)
     pub orphan_retries: u32,
 }
@@ -241,13 +271,25 @@ impl Default for Cfg {
     fn default() -> Self {
         Self {
             syn_retries: 6,
+            syn_linear_timeouts: 4,
             synack_retries: 5,
+            retries1: 3,
             retries2: 15,
+            mtu_probing: 0,
+            base_mss: 1024,
+            min_snd_mss: MSS_MIN,
+            mtu_probe_floor: MSS_MIN,
+            probe_threshold: 8,
+            probe_interval: 600,
+            comp_sack_nr: 44,
+            comp_sack_rtt_percent: 33,
+            comp_sack_delay: 1_000_000,
             fin_timeout: 60_000,
             wscale: true,
             ts: 1,
             sack: true,
             dsack: true,
+            autocork: true,
             reordering: 3,
             max_reordering: 300,
             recovery: 1,
@@ -256,6 +298,7 @@ impl Default for Cfg {
             rmem_max: 6 * 1024 * 1024,
             app_win: 31,
             moderate_rcvbuf: true,
+            rcvbuf_low_rtt: 1000,
             wmem_min: 4096,
             wmem_max: 4 * 1024 * 1024,
             keepidle: 7_200_000,
@@ -299,6 +342,9 @@ pub struct Opts {
     /// TCP_LINGER2: an orphan's FIN_WAIT_2 lifetime, ms (Linux
     /// tp->linger2: 0 for tcp_fin_timeout, negative for none: reset)
     pub linger2: i32,
+    /// SO_RCVLOWAT as set (0: never, the same as 1): a reader waiting
+    /// for that much needs the window's ACKs meanwhile
+    pub rcvlowat: i32,
     /// TCP_WINDOW_CLAMP as set (0: none), for the next connection and
     /// a listener's children (Linux tp->window_clamp, copied to them)
     pub window_clamp: u32,
@@ -314,6 +360,17 @@ pub struct Opts {
     pub ca_set: bool,
 }
 
+/// The MSS we advertise on a route whose own is `mss` (Linux
+/// tcp_mss_clamp): no more than TCP_MAXSEG's `user_mss`, if set
+pub(super) fn adv_mss(mss: u32, user_mss: u32) -> u32 {
+    let mss = mss.clamp(64, 65495);
+    if user_mss != 0 {
+        mss.min(user_mss)
+    } else {
+        mss
+    }
+}
+
 /// Per-connection values for opening (ISN, timestamp offset, our MSS)
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Open {
@@ -321,6 +378,23 @@ pub struct Open {
     pub ts_off: u32,
     /// MSS we advertise: route MTU - 40
     pub mss: u32,
+    /// What one skb may hold
+    pub gso: GsoMax,
+}
+
+/// The largest skb a route's device takes from TCP (Linux
+/// sk_gso_max_size and sk_gso_max_segs, sk_setup_caps)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GsoMax {
+    pub size: u32,
+    pub segs: u32,
+}
+
+impl Default for GsoMax {
+    /// One segment per skb, until a route is known
+    fn default() -> Self {
+        Self { size: 0, segs: 1 }
+    }
 }
 
 /// A segment's header (Linux struct tcphdr and the options
@@ -390,10 +464,14 @@ impl Seg {
 
 /// What a call into the control block asks the caller to do
 pub struct Out {
-    /// Segments to transmit, in order: skbs holding the TCP header and
-    /// payload with headroom for the rest, the ports and checksum left
-    /// to the socket (Linux: tcp_transmit_skb builds the header on the
-    /// clone)
+    /// What sends the segments, each as it is made, so that the control
+    /// block learns its fate at once (Linux icsk_af_ops->queue_xmit)
+    pub link: Option<Arc<dyn Link>>,
+    /// Without a `link`, the segments in order, for the caller to send
+    /// later (a SYN-ACK before its connection can be found): skbs
+    /// holding the TCP header and payload with headroom for the rest,
+    /// the ports and checksum left to the socket (Linux:
+    /// tcp_transmit_skb builds the header on the clone)
     pub segs: SkbHead<Box<SkBuff>>,
     /// The GFP segment buffers are allocated with (Linux passes it down
     /// to tcp_transmit_skb: GFP_ATOMIC from tcp_write_xmit, ACKs and
@@ -411,17 +489,40 @@ pub struct Out {
     pub timewait: bool,
     /// The handshake completed (SYN_RECEIVED/SYN_SENT -> ESTABLISHED)
     pub established: bool,
-    /// A request's completing ACK passed tcp_check_req, unprocessed: the
-    /// socket layer makes it a full socket (its port, the accept queue)
-    /// and feeds it again (Linux tcp_v4_syn_recv_sock,
-    /// inet_csk_complete_hashdance, tcp_child_process)
-    pub req_ack: Option<Box<SkBuff>>,
     /// A Fast Open SYN-ACK's lesson for the destination's cookie cache
     /// (Linux tcp_fastopen_cache_set from tcp_rcv_fastopen_synack)
     pub fo_cache: Option<FoCache>,
     /// Pause active Fast Open in the namespace (Linux
     /// tcp_fastopen_active_disable: a middlebox seems to black-hole it)
     pub tfo_disable: bool,
+}
+
+/// Sends a connection's segments
+pub trait Link: Send + Sync {
+    /// Send `skb`, built as [`Out::segs`] says, carrying the neighbour
+    /// confirmation `confirm`, which is cleared once it is routed
+    /// (Linux ip_queue_xmit; sock_confirm_neigh)
+    fn queue_xmit(&self, skb: Box<SkBuff>, confirm: &mut bool) -> Result<(), TxErr>;
+    /// Bytes of its segments that are still on this host (Linux
+    /// sk_wmem_alloc)
+    fn queued(&self) -> usize;
+    /// How many that may be (Linux sysctl_tcp_limit_output_bytes)
+    fn queue_limit(&self) -> usize;
+    /// Have `TcpCb::tsq_write` called when some of them leave (Linux
+    /// TSQ_THROTTLED, smp_mb__after_atomic); false if that was asked for
+    /// already
+    fn throttle(&self) -> bool;
+}
+
+/// Why a segment did not go out
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxErr {
+    /// The device's queue is full: congestion on this host (Linux's
+    /// positive errors, NET_XMIT_DROP)
+    Dropped,
+    /// Anything else: no memory, no route, the device down (Linux's
+    /// negative ones)
+    Failed,
 }
 
 /// What tcp_rcv_fastopen_synack teaches the cookie cache
@@ -447,6 +548,7 @@ pub struct FoReq {
 impl Default for Out {
     fn default() -> Self {
         Self {
+            link: None,
             segs: SkbHead::new(),
             gfp: Gfp::ATOMIC,
             err: None,
@@ -455,7 +557,6 @@ impl Default for Out {
             done: false,
             timewait: false,
             established: false,
-            req_ack: None,
             fo_cache: None,
             tfo_disable: false,
         }
@@ -463,19 +564,44 @@ impl Default for Out {
 }
 
 impl Out {
-    /// Queue a header-only segment `h` (SYN, ACK, RST), its buffer
-    /// allocated with `gfp`; false if that failed (the segment is lost,
-    /// as after Linux's failed alloc_skb in tcp_send_ack)
-    pub fn ctl(&mut self, mut h: Seg) -> bool {
-        let Some(mut skb) = SkBuff::alloc_tx(0, self.gfp) else {
-            return false;
-        };
-        h.set_len(0);
-        if super::output::put_seg(&mut skb, &h).is_none() {
-            return false;
+    /// Send `skb`
+    pub fn xmit(&mut self, skb: Box<SkBuff>, confirm: &mut bool) -> Result<(), TxErr> {
+        match &self.link {
+            Some(l) => l.queue_xmit(skb, confirm),
+            None => {
+                self.segs.push_back(skb);
+                Ok(())
+            }
         }
-        self.segs.push_back(skb);
-        true
+    }
+
+    /// Too much is in this host's queues, as `busy` finds on a second
+    /// look too, after which it is sure that sending goes on when that
+    /// changes
+    pub(super) fn throttled(&self, busy: impl Fn(&dyn Link) -> bool) -> bool {
+        self.link.as_deref().is_some_and(|l| {
+            busy(l) && {
+                l.throttle();
+                busy(l)
+            }
+        })
+    }
+
+    /// The skb of a header-only segment `h` (SYN, ACK, RST), allocated
+    /// with `gfp`
+    pub fn ctl_skb(&self, mut h: Seg) -> Result<Box<SkBuff>, TxErr> {
+        let mut skb = SkBuff::alloc_tx(0, self.gfp).ok_or(TxErr::Failed)?;
+        h.set_len(0);
+        super::output::put_seg(&mut skb, &h).ok_or(TxErr::Failed)?;
+        Ok(skb)
+    }
+
+    /// Send a header-only segment on nobody's account: no congestion
+    /// state hears of its loss (Linux ip_send_unicast_reply, a request's
+    /// send_synack)
+    pub fn ctl(&mut self, h: Seg) -> Result<(), TxErr> {
+        let skb = self.ctl_skb(h)?;
+        self.xmit(skb, &mut false)
     }
 }
 
@@ -695,7 +821,7 @@ impl Ooo {
     /// overlap with the one before, the ones it covers); returns what
     /// became of it and how many D-SACK blocks were started (each a
     /// TCPDSACKOfoSent)
-    pub fn insert(&mut self, skb: Box<SkBuff>, mut d: Option<&mut Dsack>) -> (Ins, u64) {
+    pub fn insert(&mut self, mut skb: Box<SkBuff>, mut d: Option<&mut Dsack>) -> (Ins, u64) {
         let (seq, end) = (skb.tcp().seq, data_end(&skb));
         let mut sets = 0;
         let mut c = self.tree.cursor_floor_mut(|x| !after(x.tcp().seq, seq));
@@ -730,6 +856,24 @@ impl Ooo {
                     d.on = false;
                     sets += u64::from(d.extend(seq, pend));
                 }
+            } else {
+                // Linux tcp_ooo_try_coalesce. What it covers beyond
+                // stays, as there: `take` drops it
+                let len = skb.len();
+                let mut s = Some(skb);
+                let r = c.with_current_mut(|p| {
+                    let s = s.take().expect("insert: taken once");
+                    super::input::try_coalesce(p, s)
+                });
+                skb = match r {
+                    Some(Ok(delta)) => {
+                        self.bytes += len;
+                        self.truesize += delta;
+                        return (Ins::Merged, sets);
+                    }
+                    Some(Err(s)) => s,
+                    None => s.take().expect("insert: no current"),
+                };
             }
         }
         self.bytes += skb.len();
@@ -768,6 +912,11 @@ impl Ooo {
             }
         }
         sets
+    }
+
+    /// The end of the last skb's payload (Linux ooo_last_skb)
+    pub(super) fn last_end(&self) -> Option<u32> {
+        self.tree.last().map(data_end)
     }
 
     /// The range of contiguous or overlapping skbs that starts with the
@@ -887,9 +1036,12 @@ impl Ooo {
             }
             if after(end, nxt) {
                 let skip = nxt.wrapping_sub(seq) as usize;
-                let _ = skb.pull(skip);
-                skb.tcp_mut().seq = nxt;
-                return (Some(skb), sets);
+                // Without memory it is dropped, as tcp_prune_ofo_queue
+                // drops what was SACKed: the peer keeps it until ACKed
+                if skb.eat(skip) {
+                    skb.tcp_mut().seq = nxt;
+                    return (Some(skb), sets);
+                }
             }
         }
     }
@@ -901,6 +1053,8 @@ pub enum Ins {
     Queued,
     /// Its bytes were all held already
     Covered,
+    /// Joined to the one it continues
+    Merged,
 }
 
 /// The control block
@@ -928,6 +1082,8 @@ pub struct TcpCb {
     pub(super) wq: SkbHead<Box<SkBuff>>,
     /// Sent, unacknowledged segments by sequence (Linux tcp_rtx_queue)
     pub(super) rtx: SkbTree,
+    /// The same skbs by send time (Linux tsorted_sent_queue)
+    pub(super) sent: super::tsorted::Sent,
     /// End of the data queued (Linux write_seq; the FIN is after it)
     pub(super) write_seq: u32,
     /// Linux sk_sndbuf: the send buffer, in skb truesize (the socket's
@@ -944,8 +1100,12 @@ pub struct TcpCb {
     // --- receive sequence space -------------------------------------------
     pub irs: u32,
     pub rcv_nxt: u32,
-    /// Right edge of the window last advertised (never moves left)
+    /// Right edge of the window last advertised (it moves left only for
+    /// the zero window of `ack_nomem`)
     pub(super) rcv_adv: u32,
+    /// The furthest right edge ever advertised: the peer may have sent
+    /// that far (Linux rcv_mwnd_seq, RFC 7323 2.4)
+    pub(super) rcv_mwnd_seq: u32,
     /// RCV.NXT when that window was sent (RFC 7323 Last.ACK.sent)
     pub(super) rcv_wup: u32,
     /// In-order data not yet read (Linux sk_receive_queue): skbs from
@@ -958,6 +1118,8 @@ pub struct TcpCb {
     pub(super) ooo: Ooo,
     /// A FIN seen beyond a hole: its sequence number
     pub(super) ooo_fin: Option<u32>,
+    /// The peer's FIN was taken (Linux SOCK_DONE): nothing more comes
+    pub fin_rcvd: bool,
     /// Linux sk_rcvbuf: the receive buffer, in skb truesize (the
     /// socket's SO_RCVBUF, grown by tcp_rcv_space_adjust)
     pub rcvbuf: u32,
@@ -980,6 +1142,18 @@ pub struct TcpCb {
     /// What the reader copied in the last RTT (Linux rcvq_space,
     /// `buf::RcvqSpace`)
     pub(super) rcvq_space: super::buf::RcvqSpace,
+    /// Memory queued since the last collapse (Linux
+    /// rcv_collapse_credit)
+    pub(super) collapse_credit: u32,
+    /// A listener's child not accepted yet (Linux: no sk_socket)
+    pub unaccepted: bool,
+    /// The rate cwnd allows, bytes/s (Linux sk_pacing_rate, which hk
+    /// computes but does not pace by: it sizes GSO skbs)
+    pub(super) pacing_rate: u64,
+    /// What one skb may hold, from the route (Linux sk_gso_max_*)
+    pub(super) gso: GsoMax,
+    /// When data last went out, ns (Linux tcp_wstamp_ns, not paced)
+    pub(super) wstamp_ns: u64,
     /// No more data will be read (close or SHUT_RD): new data in
     /// FIN_WAIT_1/2 resets the connection (Linux tcp_rcv_state_process)
     pub rcv_shut: bool,
@@ -1018,6 +1192,8 @@ pub struct TcpCb {
     pub(super) peer_mss: u32,
     /// Path MTU - 40 (route, then ICMP frag needed)
     pub(super) path_mss: u32,
+    /// Path MTU probing (`mtup`)
+    pub(super) mtup: super::mtup::Mtup,
     /// Extra IP header option bytes (`IP_OPTIONS`, Linux `icsk_ext_hdr_len`)
     pub(super) ext_hdr_len: u32,
     /// MSS we advertise (our device MTU - 40)
@@ -1043,10 +1219,6 @@ pub struct TcpCb {
     /// A listener's child: in SYN_RECEIVED it is Linux's request sock
     /// (tcp_check_req rules), not a simultaneous open
     pub(super) passive: bool,
-    /// The listener made this request a full socket (Linux: the child
-    /// sock exists, tcp_v4_syn_recv_sock): its completing ACK is
-    /// processed as tcp_child_process does
-    pub(super) req_full: bool,
     /// A listener's Fast Open child whose SYN-ACK is not acknowledged
     /// yet, in SYN_RECEIVED or closed to FIN_WAIT_1 (Linux
     /// tp->fastopen_rsk): already accepted, it may send and receive
@@ -1076,10 +1248,6 @@ pub struct TcpCb {
     /// (ACK only, PSH ignored) and window field word of the segment the
     /// fast path takes, 0 when off
     pub(super) pred_flags: u32,
-    /// A request's SYN-ACK was acknowledged by a bare ACK it dropped
-    /// (TCP_DEFER_ACCEPT) or by one its full accept queue could not
-    /// take (Linux inet_rsk(req)->acked)
-    pub(super) req_acked: bool,
     /// The first retransmission of the episode, ms (Linux
     /// retrans_stamp: the retry and user timeouts count from it, the
     /// timestamp echo is compared with it for undo)
@@ -1173,6 +1341,9 @@ pub struct TcpCb {
     pub owned: bool,
     /// An ACK must go out now (pure ACK if no data segment carries it)
     pub(super) ack_now: bool,
+    /// Writers waiting for the connection (Linux sk_write_pending): the
+    /// handshake's last ACK rides on their data
+    pub(super) write_pending: u32,
     /// In-order data was dropped for memory: the next ACK offers a zero
     /// window (Linux ICSK_ACK_NOMEM)
     pub(super) ack_nomem: bool,
@@ -1185,8 +1356,8 @@ pub struct TcpCb {
     /// The namespace's MIBs, counted in as Linux counts in
     /// sock_net(sk)->mib (None: not counted, unit tests)
     pub mib: Option<Arc<NetMib>>,
-    /// The namespace's shared TCP state (None: unit tests)
-    pub net: Option<Arc<super::netns::TcpNet>>,
+    /// The namespace's shared TCP state
+    pub net: Arc<TcpNet>,
 }
 
 /// Counters for TCP_INFO; the u32 ones wrap, as Linux tcp_info's
@@ -1214,8 +1385,9 @@ impl TcpCb {
         mut slot: Box<core::mem::MaybeUninit<Self>>,
         cfg: Cfg,
         live: Arc<Live>,
+        net: Arc<TcpNet>,
     ) -> Box<Self> {
-        slot.write(Self::new(cfg, live));
+        slot.write(Self::new(cfg, live, net));
         // SAFETY: `slot` was just initialized above.
         unsafe { slot.assume_init() }
     }
@@ -1223,15 +1395,19 @@ impl TcpCb {
     /// Allocate a closed control block directly on the heap via `try_box_with`
     /// so the ~1.2 KiB `TcpCb` never sits on the NAPI/syscall stack.
     #[inline(never)]
-    pub fn try_new_box(cfg: Cfg, live: Arc<Live>) -> Result<Box<Self>, KernelError> {
+    pub fn try_new_box(
+        cfg: Cfg,
+        live: Arc<Live>,
+        net: Arc<TcpNet>,
+    ) -> Result<Box<Self>, KernelError> {
         let slot = crate::util::kalloc::try_box_uninit::<Self>()?;
-        Ok(Self::write_box(slot, cfg, live))
+        Ok(Self::write_box(slot, cfg, live, net))
     }
 
     /// A closed control block, its lockless fields in `live` (reset,
     /// but for the socket's own: see `Live`)
     #[inline(always)]
-    pub fn new(cfg: Cfg, live: Arc<Live>) -> Self {
+    pub fn new(cfg: Cfg, live: Arc<Live>, net: Arc<TcpNet>) -> Self {
         live.reset();
         Self {
             state: Default::default(),
@@ -1246,6 +1422,7 @@ impl TcpCb {
             max_wnd: Default::default(),
             wq: Default::default(),
             rtx: Default::default(),
+            sent: Default::default(),
             write_seq: Default::default(),
             sndbuf: 128 * 1024,
             wmem_queued: 0,
@@ -1254,12 +1431,14 @@ impl TcpCb {
             irs: Default::default(),
             rcv_nxt: Default::default(),
             rcv_adv: Default::default(),
+            rcv_mwnd_seq: Default::default(),
             rcv_wup: Default::default(),
             rcvq: Default::default(),
             copied_seq: Default::default(),
             rcv_bytes: Default::default(),
             ooo: Default::default(),
             ooo_fin: Default::default(),
+            fin_rcvd: false,
             rcvbuf: 128 * 1024,
             userlocks: 0,
             rcvq_truesize: 0,
@@ -1268,6 +1447,11 @@ impl TcpCb {
             window_clamp: 0,
             rcv_rtt: Default::default(),
             rcvq_space: Default::default(),
+            collapse_credit: 0,
+            unaccepted: false,
+            pacing_rate: u64::MAX,
+            gso: GsoMax::default(),
+            wstamp_ns: 0,
             rcv_shut: Default::default(),
             snd_wscale: Default::default(),
             rcv_wscale: Default::default(),
@@ -1284,6 +1468,7 @@ impl TcpCb {
             tcp_mstamp: 0,
             peer_mss: MSS_DEFAULT,
             path_mss: 65495,
+            mtup: Default::default(),
             ext_hdr_len: 0,
             adv_mss: MSS_DEFAULT,
             srtt_us: 0,
@@ -1295,8 +1480,6 @@ impl TcpCb {
             syn_rtx: Default::default(),
             syn_unacked: Default::default(),
             passive: Default::default(),
-            req_full: Default::default(),
-            req_acked: false,
             pred_flags: 0,
             tfo: false,
             tfo_reset: false,
@@ -1347,12 +1530,13 @@ impl TcpCb {
             tw_timeo: TIMEWAIT_LEN,
             owned: false,
             ack_now: Default::default(),
+            write_pending: Default::default(),
             ack_nomem: Default::default(),
             last_oow: Default::default(),
             stats: Default::default(),
             held: Default::default(),
             mib: Default::default(),
-            net: None,
+            net,
             live,
         }
     }
@@ -1376,17 +1560,22 @@ impl TcpCb {
     /// Common setup of both opens
     fn open(&mut self, o: &Open, now: u64) {
         self.tick(now);
-        self.iss = o.iss;
-        self.snd_una = o.iss;
-        self.snd_nxt = o.iss.wrapping_add(1);
-        self.snd_max = self.snd_nxt;
-        self.write_seq = self.snd_nxt;
+        self.set_iss(o.iss);
         self.syn_unacked = true;
         self.ts_off = if self.cfg.ts == 1 { o.ts_off } else { 0 };
         self.assign_cc(self.opts.ca);
         self.set_adv_mss(o.mss);
+        self.gso = o.gso;
         self.rcv_tstamp = now;
         self.lsndtime = now;
+    }
+
+    fn set_iss(&mut self, iss: u32) {
+        self.iss = iss;
+        self.snd_una = iss;
+        self.snd_nxt = iss.wrapping_add(1);
+        self.snd_max = self.snd_nxt;
+        self.write_seq = self.snd_nxt;
     }
 
     /// Active open (Linux tcp_connect): send SYN with our MSS, window
@@ -1403,10 +1592,18 @@ impl TcpCb {
         self.wscale_ok = self.cfg.wscale;
         // Linux tcp_connect_init: no TS.Recent yet, the whole MSS
         self.window_clamp = self.opts.window_clamp;
-        self.init_rwin(false);
+        self.init_rwin();
         self.ts_ok = self.cfg.ts != 0;
         self.sack_ok = if self.cfg.sack { SACK_SEEN } else { 0 };
         self.set_state(TcpState::SynSent);
+    }
+
+    /// The tuple was a TIME_WAIT entry's (Linux tcp_twsk_unique): go on
+    /// from its sequence numbers, with its TS.Recent
+    pub fn tw_reuse(&mut self, r: &super::timewait::Reuse) {
+        self.set_iss(r.seq);
+        self.ts_recent = r.ts_recent;
+        self.ts_stamp = r.ts_stamp;
     }
 
     /// Linux tcp_connect's transmit: the SYN, or with a Fast Open
@@ -1428,7 +1625,7 @@ impl TcpCb {
             }
             None => false,
         };
-        if sent || self.syn_seg(out) {
+        if sent || self.syn_seg(out).is_ok() {
             self.tcp_stat(TCP_MIB_OUTSEGS);
         }
         self.syn_foc = None;
@@ -1461,46 +1658,57 @@ impl TcpCb {
         space.min(size).min(self.live.mss.get() as usize)
     }
 
-    /// Passive open: become a listener's child for its SYN `syn`, in
-    /// SYN_RECEIVED with the SYN-ACK queued (Linux tcp_conn_request +
-    /// tcp_create_openreq_child); options are those of the SYN that the
-    /// sysctls allow
-    pub fn passive(&mut self, syn: &SegIn, o: Open, now: u64, out: &mut Out) {
-        self.passive_open(syn, o, now, None);
-        self.synack_send(now, out);
-    }
-
     /// The first SYN-ACK and its timer
     fn synack_send(&mut self, now: u64, out: &mut Out) {
-        if self.syn_seg(out) {
+        if self.syn_seg(out).is_ok() {
             self.tcp_stat(TCP_MIB_OUTSEGS);
         }
         self.arm_rtx(now);
     }
 
-    /// A request for `syn` in SYN_RECEIVED, nothing sent (Linux
-    /// tcp_openreq_init with tcp_create_openreq_child's setup)
-    /// `rwin_mss`: the MSS the initial window rounds to, when not our
-    /// own less the timestamp option (a cookie's request: its MSS)
-    fn passive_open(&mut self, syn: &SegIn, o: Open, now: u64, rwin_mss: Option<u32>) {
-        self.open(&o, now);
-        self.wscale_ok = self.cfg.wscale && syn.ws.is_some();
-        self.ts_ok = self.cfg.ts != 0 && syn.ts.is_some();
-        self.sack_ok = if self.cfg.sack && syn.sack_perm {
-            SACK_SEEN
-        } else {
-            0
-        };
-        // Linux tcp_openreq_init_rwin with the listener's buffer and
-        // clamp, then tcp_create_openreq_child
-        self.window_clamp = self.opts.window_clamp;
-        match rwin_mss {
-            Some(m) => self.init_rwin_mss(m),
-            None => self.init_rwin(self.ts_ok),
+    /// The request `syn` makes of a listener with this block's options
+    /// and buffer
+    pub(super) fn request(&self, syn: &SegIn, o: &Open) -> Request {
+        Request::new(syn, o, &self.cfg, &self.limits())
+    }
+
+    /// What bounds a listener's requests
+    fn limits(&self) -> Limits {
+        Limits {
+            rcvbuf: self.rcvbuf,
+            userlocks: self.userlocks,
+            window_clamp: self.opts.window_clamp,
+            user_mss: self.opts.user_mss,
         }
-        self.syn_rcvd(syn, now);
+    }
+
+    /// Become the child of the request `r` in SYN_RECEIVED, nothing
+    /// sent (Linux tcp_create_openreq_child); `o` holds what its route
+    /// says now, `wnd` the window of the segment that makes it
+    fn open_req(&mut self, r: &Request, o: &Open, wnd: u16, now: u64) {
+        let iss = r.snt_isn;
+        self.open(&Open { iss, ..*o }, now);
+        self.ts_off = r.ts_off;
+        self.wscale_ok = r.opts.wscale.is_some();
+        self.ts_ok = r.opts.ts;
+        self.sack_ok = if r.opts.sack { SACK_SEEN } else { 0 };
+        self.set_initial_window(r.rcv_wnd, r.rcv_wscale, r.window_clamp);
+        let mut syn = SegIn {
+            seq: r.rcv_isn,
+            flags: flags::SYN,
+            wnd,
+            mss: Some(r.mss),
+            ws: r.opts.wscale,
+            ts: r.opts.ts.then_some((r.ts_recent, 0)),
+            sack_perm: r.opts.sack,
+            ..SegIn::default()
+        };
+        syn.set_len(0);
+        self.syn_rcvd(&syn, now);
         self.set_state(TcpState::SynReceived);
         self.passive = true;
+        // Linux tcp_create_openreq_child: the request became a socket
+        self.tcp_stat(TCP_MIB_PASSIVEOPENS);
     }
 
     /// A Fast Open child for `syn`, its payload `data` (Linux
@@ -1515,9 +1723,9 @@ impl TcpCb {
         now: u64,
         out: &mut Out,
     ) {
-        self.passive_open(syn, o, now, None);
+        let r = self.request(syn, &o);
+        self.open_req(&r, &o, syn.wnd, now);
         self.tfo = true;
-        self.req_full = true;
         self.init_transfer();
         // Linux keeps rcv_wnd, a length: the edge moves with RCV.NXT
         let wnd = self.rcv_wnd_adv();
@@ -1540,22 +1748,25 @@ impl TcpCb {
         }
         self.rcv_wup = self.rcv_nxt;
         self.rcv_adv = self.rcv_nxt.wrapping_add(wnd);
+        self.rcv_mwnd_seq = self.rcv_adv;
         self.synack_send(now, out);
     }
 
-    /// A SYN cookie's request becomes the child (Linux cookie_v4_check
-    /// -> tcp_get_cookie_sock -> tcp_create_openreq_child): `syn` is the
-    /// SYN rebuilt from the cookie ACK (its sequence number less one, the
-    /// cookie's MSS, the options its timestamp carried), `o.iss` the
-    /// cookie. SYN_RECEIVED with the initial window cookie_v4_check
-    /// selects (rounded to the cookie's MSS) and no SYN-ACK timing
-    /// (snt_synack 0), already a full socket: its ACK is processed next,
-    /// as tcp_child_process does
-    pub fn cookie_open(&mut self, syn: &SegIn, o: Open, now: u64) {
-        let mss = syn.mss.map_or(MSS_DEFAULT, u32::from);
-        self.passive_open(syn, o, now, Some(mss));
-        self.syn_rtx = true;
-        self.req_full = true;
+    /// The request `r` (its SYN-ACKs' history `st`) becomes the child
+    /// for its ACK `s`, which it processes next (Linux
+    /// tcp_v4_syn_recv_sock -> tcp_create_openreq_child, then
+    /// tcp_child_process). A SYN cookie's has no history (snt_synack 0)
+    pub fn child_open(&mut self, r: &Request, st: &ReqState, o: Open, s: &SegIn, now: u64) {
+        self.open_req(r, &o, s.wnd, now);
+        self.syn_rtx = st.num_retrans != 0 || st.snt_synack == 0;
+        self.syn_mstamp = st.snt_synack;
+        self.stats.total_retrans = st.num_retrans;
+        self.stats.rto_count = st.num_timeout;
+        // Linux undo_marker, unless the ACK echoes the first SYN-ACK
+        // (tcp_try_undo_spurious_syn)
+        if st.num_timeout != 0 && !s.ts.is_some_and(|(_, e)| st.spurious(e)) {
+            self.undo_marker = Some(r.snt_isn);
+        }
     }
 
     /// Record the peer's SYN: IRS, window, options (`wscale_ok`,
@@ -1569,6 +1780,7 @@ impl TcpCb {
         // offered rcv_wnd stays)
         self.rcv_wup = self.rcv_nxt;
         self.rcv_adv = self.rcv_nxt.wrapping_add(wnd);
+        self.rcv_mwnd_seq = self.rcv_adv;
         self.snd_wnd = u32::from(s.wnd);
         self.max_wnd = self.snd_wnd;
         self.snd_wl1 = s.seq;
@@ -1594,6 +1806,7 @@ impl TcpCb {
         if !s.sack_perm {
             self.sack_ok = 0;
         }
+        self.mtup_init();
         self.update_mss();
         self.dack
             .init(self.adv_mss.min(self.live.mss.get()), self.rcv_wnd_adv());
@@ -1601,11 +1814,9 @@ impl TcpCb {
 
     /// Our MSS from the route (device MTU - 40); also the path limit
     fn set_adv_mss(&mut self, mss: u32) {
-        self.path_mss = mss.clamp(64, 65495);
-        self.adv_mss = self.path_mss;
-        if self.opts.user_mss != 0 {
-            self.adv_mss = self.adv_mss.min(self.opts.user_mss);
-        }
+        self.path_mss = adv_mss(mss, 0);
+        self.adv_mss = adv_mss(mss, self.opts.user_mss);
+        self.mtup_init();
         self.update_mss();
     }
 
@@ -1621,20 +1832,17 @@ impl TcpCb {
         self.update_mss();
     }
 
-    /// Recompute the send MSS (Linux tcp_sync_mss / __tcp_mtu_to_mss:
-    /// the peer's and the user's clamp, IP options `ext_hdr_len` off,
-    /// TCP option bytes off, then at most half the peer's largest window)
+    /// Recompute the send MSS (Linux tcp_sync_mss): what the path MTU
+    /// gives, at most half the peer's largest window, no more than MTU
+    /// probing found to work
     pub(super) fn update_mss(&mut self) {
-        let mut m = self.peer_mss.min(self.path_mss);
-        if self.opts.user_mss != 0 {
-            m = m.min(self.opts.user_mss);
+        let pmtu = self.path_mss + HDRS;
+        self.mtup.high = self.mtup.high.min(pmtu);
+        let mut m = self.bound_half_wnd(self.mtu_to_mss(pmtu));
+        if self.mtup.enabled {
+            m = m.min(self.mtu_to_mss(self.mtup.low));
         }
-        let m = m
-            .saturating_sub(self.ext_hdr_len)
-            .max(MSS_MIN)
-            .saturating_sub(self.opt_len())
-            .max(MSS_MIN);
-        self.live.mss.set(self.bound_half_wnd(m));
+        self.live.mss.set(m);
     }
 
     /// Linux tcp_bound_to_half_wnd: a packet of `size` bytes cut to half
@@ -1650,9 +1858,19 @@ impl TcpCb {
         }
     }
 
-    /// The path MTU to the peer changed (ICMP frag needed): shrink the
-    /// MSS and resend what is in flight in the new size (Linux
-    /// tcp_v4_mtu_reduced -> tcp_simple_retransmit)
+    /// Bytes a write queue skb is filled to: the whole segments a GSO
+    /// skb may hold, within half the peer's window (Linux
+    /// tcp_xmit_size_goal)
+    pub(super) fn size_goal(&self) -> u32 {
+        let mss = self.live.mss.get().max(1);
+        let segs = (self.bound_half_wnd(self.gso.size) / mss).min(self.gso.segs);
+        mss * segs.max(1)
+    }
+
+    /// The path MTU to the peer is `mtu`, after an ICMP frag needed: if
+    /// that is less than it was, shrink the MSS and resend what is in
+    /// flight in the new size (Linux tcp_v4_mtu_reduced: tcp_sync_mss,
+    /// tcp_simple_retransmit)
     pub fn pmtu(&mut self, mtu: u32, now: u64, out: &mut Out) {
         let m = mtu.saturating_sub(HDRS).max(68);
         if m >= self.path_mss {
@@ -1669,46 +1887,55 @@ impl TcpCb {
 
     // --- user calls --------------------------------------------------------
 
-    /// Queue up to `max` bytes for sending, filled in place by `fill`
-    /// (Linux tcp_sendmsg_locked; the caller calls `output`): into the
-    /// tail skb of the write queue while short of the MSS, then into new
-    /// ones of up to one MSS (tcp_stream_alloc_skb with sk_allocation: socket calls
-    /// own the socket, nothing atomic), each copy covered first
-    /// (tcp_wmem_schedule), its room grown a page at a time (as Linux
-    /// copies into page frags) and charged as it lands. `fill` gets each
-    /// skb's new tail and returns the bytes it stored there, short or
-    /// Err after a fault. Returns the bytes queued (0: no room or no
+    /// Queue up to `max` bytes for sending, stored by `fill` in page
+    /// fragments from `pf` (Linux tcp_sendmsg_locked with sk_page_frag;
+    /// the caller calls `output`): into the tail skb of the write queue
+    /// while short of the size goal and of MAX_SKB_FRAGS, then into new ones
+    /// (tcp_stream_alloc_skb with sk_allocation: socket calls own the
+    /// socket, nothing atomic), each copy covered first
+    /// (tcp_wmem_schedule) and charged as it lands. `fill` gets the room
+    /// of each copy and returns the bytes it stored there, short or Err
+    /// after a fault. Returns the bytes queued (0: no room or no
     /// memory), Err if a fault left none; what `fill` did not store is
-    /// taken back.
+    /// not queued.
     pub fn send_with(
         &mut self,
+        pf: &mut PageFrag,
         max: usize,
         mut fill: impl FnMut(&mut [u8]) -> Result<usize, KernelError>,
     ) -> Result<usize, KernelError> {
         let n = max;
         let (mut done, mut err, mut short) = (0, None, false);
         while done < n {
-            let Some(mut skb) = self.wq_tail() else {
-                break;
-            };
-            let mss = self.live.mss.get() as usize;
-            let mut k = self.wmem_schedule((n - done).min(mss - skb.len()));
-            if skb.grow(k, super::output::FRAG, mss, Gfp::KERNEL).is_none() {
+            let Some(room) = pf.refill(Gfp::KERNEL) else {
                 // Linux sk_page_frag_refill failed: wait_for_space
                 self.alloc_failed();
-                k = 0;
-            }
-            let got = match skb.put(k).map(&mut fill) {
-                Some(Ok(g)) => g.min(k),
-                Some(Err(e)) => {
+                break;
+            };
+            let Some(mut skb) = self.wq_tail(pf) else {
+                break;
+            };
+            let goal = self.size_goal() as usize;
+            let mut k = self.wmem_schedule((n - done).min(goal - skb.len()).min(room));
+            let got = match pf.fill(k, &mut fill) {
+                Ok(None) => 0,
+                Ok(Some(f)) => {
+                    let got = f.len();
+                    if skb.add_frag(f, Gfp::KERNEL).is_ok() {
+                        got
+                    } else {
+                        // The bytes are asked for again by the next call,
+                        // as after a failed refill
+                        self.alloc_failed();
+                        k = 0;
+                        0
+                    }
+                }
+                Err(e) => {
                     err = Some(e);
                     0
                 }
-                None => 0,
             };
-            if got < k {
-                let _ = skb.trim(k - got);
-            }
             // Linux skb_copy_to_page_nocache: the copy joins the skb's
             // truesize and sk_wmem_queued
             skb.set_truesize(skb.truesize() + got);
@@ -1740,15 +1967,15 @@ impl TcpCb {
         }
     }
 
-    /// The skb new data goes into: the write queue's tail while short
-    /// of the MSS (Linux tcp_sendmsg_locked: size_goal - skb->len),
-    /// else, with the buffer not full (sk_stream_memory_free before a
+    /// The skb new data from `pf` goes into: the write queue's tail
+    /// while short of the MSS (Linux tcp_sendmsg_locked: size_goal -
+    /// skb->len) with a fragment to spare, else, with the buffer not full (sk_stream_memory_free before a
     /// new segment), a new one charged its head (tcp_stream_alloc_skb:
     /// forced into empty queues, else sk_wmem_schedule); None without
     /// room or memory
-    fn wq_tail(&mut self) -> Option<Box<SkBuff>> {
+    fn wq_tail(&mut self, pf: &PageFrag) -> Option<Box<SkBuff>> {
         if let Some(t) = self.wq.pop_back() {
-            if t.len() < self.live.mss.get() as usize {
+            if t.len() < self.size_goal() as usize && t.frag_room(pf) {
                 return Some(t);
             }
             self.wq.push_back(t);
@@ -1756,7 +1983,7 @@ impl TcpCb {
         if !self.memory_free() {
             return None;
         }
-        let Some(mut skb) = super::output::stream_alloc(0, Gfp::KERNEL) else {
+        let Some(mut skb) = super::output::stream_alloc(Gfp::KERNEL) else {
             self.alloc_failed();
             return None;
         };
@@ -1779,7 +2006,7 @@ impl TcpCb {
     #[cfg(test)]
     pub fn send(&mut self, data: &[u8]) -> usize {
         let mut at = 0;
-        self.send_with(data.len(), |b| {
+        self.send_with(&mut PageFrag::new(), data.len(), |b| {
             b.copy_from_slice(&data[at..at + b.len()]);
             at += b.len();
             Ok(b.len())
@@ -1890,7 +2117,7 @@ impl TcpCb {
         let want = max.min(self.rcv_bytes.saturating_sub(skip));
         let (mut done, mut err) = (0, None);
         let mut seq = self.copied_seq.wrapping_add(skip as u32);
-        for skb in self.rcvq.iter() {
+        'skbs: for skb in self.rcvq.iter() {
             if done == want {
                 break;
             }
@@ -1898,20 +2125,20 @@ impl TcpCb {
                 continue;
             }
             let off = seq.wrapping_sub(skb.tcp().seq) as usize;
-            let piece = &skb.data()[off..];
-            let piece = &piece[..piece.len().min(want - done)];
-            match sink(piece) {
-                Ok(k) => {
-                    let k = k.min(piece.len());
-                    done += k;
-                    seq = seq.wrapping_add(k as u32);
-                    if k < piece.len() {
-                        break;
+            for piece in skb.view().skip(off).first(want - done).pieces() {
+                match sink(piece) {
+                    Ok(k) => {
+                        let k = k.min(piece.len());
+                        done += k;
+                        seq = seq.wrapping_add(k as u32);
+                        if k < piece.len() {
+                            break 'skbs;
+                        }
                     }
-                }
-                Err(e) => {
-                    err = Some(e);
-                    break;
+                    Err(e) => {
+                        err = Some(e);
+                        break 'skbs;
+                    }
                 }
             }
         }
@@ -2011,13 +2238,18 @@ impl TcpCb {
         true
     }
 
-    /// The user closed the socket (Linux tcp_close): unread data resets
-    /// in any state, then `linger0` (SO_LINGER {1, 0}) aborts as
-    /// tcp_disconnect, else the sending side closes (SYN_RECEIVED of a
-    /// simultaneous open included: FIN_WAIT_1 and a FIN). The
-    /// connection lives on as an orphan.
+    /// The user closed the socket, without an SO_LINGER wait
+    #[cfg(test)]
     pub fn close(&mut self, linger0: bool, now: u64, out: &mut Out) {
-        self.orphan = true;
+        self.close_start(linger0, now, out);
+        self.adjudge(now, out);
+    }
+
+    /// Linux __tcp_close up to its wait for the linger time: unread data
+    /// resets in any state, then `linger0` (SO_LINGER {1, 0}) aborts as
+    /// tcp_disconnect, else the sending side closes (SYN_RECEIVED of a
+    /// simultaneous open included: FIN_WAIT_1 and a FIN)
+    pub fn close_start(&mut self, linger0: bool, now: u64, out: &mut Out) {
         self.rcv_shut = true;
         let unread = self.rcv_bytes != 0;
         match self.state {
@@ -2036,8 +2268,14 @@ impl TcpCb {
                 self.shutdown_wr(now, out);
             }
         }
-        // Linux __tcp_close's adjudge_to_death: an orphan's FIN_WAIT_2
-        // ends at once with TCP_LINGER2 negative
+    }
+
+    /// Linux __tcp_close's adjudge_to_death, the linger time over: the
+    /// connection lives on as an orphan, in FIN_WAIT_2 for tcp_fin_time
+    /// (it ends at once with TCP_LINGER2 negative)
+    pub fn adjudge(&mut self, now: u64, out: &mut Out) {
+        self.tick(now);
+        self.orphan = true;
         if self.state == TcpState::FinWait2 && self.opts.linger2 < 0 {
             self.send_reset(out);
             self.set_closed(out);
@@ -2064,14 +2302,15 @@ impl TcpCb {
 
     /// RST to the peer (Linux tcp_send_active_reset: counted before
     /// the buffer is allocated)
-    fn send_reset(&self, out: &mut Out) {
+    fn send_reset(&mut self, out: &mut Out) {
         self.tcp_stat(TCP_MIB_OUTRSTS);
-        let sent = out.ctl(Seg {
-            seq: self.snd_max,
+        let h = Seg {
+            seq: self.acceptable_seq(),
             ack: self.rcv_nxt,
             flags: flags::RST | flags::ACK,
             ..Default::default()
-        });
+        };
+        let sent = self.tx_ctl(h, out).is_ok();
         self.tcp_stat_if(sent, TCP_MIB_OUTSEGS);
         if !sent {
             self.net_stat(LINUX_MIB_TCPABORTFAILED);
@@ -2081,7 +2320,7 @@ impl TcpCb {
     /// The RST `r` answering a received segment (Linux tcp_v4_send_reset from
     /// tcp_v4_do_rcv or a request's send_reset)
     pub(super) fn reset_seg(&self, r: Seg, out: &mut Out) {
-        out.ctl(r);
+        let _ = out.ctl(r);
         self.tcp_stat(TCP_MIB_OUTSEGS);
         self.tcp_stat(TCP_MIB_OUTRSTS);
     }
@@ -2099,6 +2338,7 @@ impl TcpCb {
         }
         self.abort(out);
         self.ca_disconnect();
+        self.fin_rcvd = false;
         if reset {
             out.err = Some(KernelError::ConnectionReset);
         }
@@ -2122,10 +2362,12 @@ impl TcpCb {
     fn purge_wq(&mut self) {
         self.wq = SkbHead::new();
         self.rtx = SkbTree::new();
+        self.sent = Default::default();
         self.wmem_queued = 0;
         // Linux tcp_write_queue_purge + tcp_clear_all_retrans_hints
         self.packets_out = 0;
         self.rtx_hint = None;
+        self.highest_sack = None;
         if after(self.write_seq, self.snd_una) {
             self.write_seq = self.snd_una;
         }
@@ -2300,6 +2542,12 @@ impl TcpCb {
         }
     }
 
+    /// The window left of the furthest edge ever offered (Linux
+    /// tcp_max_receive_window)
+    pub(super) fn max_rcv_wnd(&self) -> u32 {
+        (self.rcv_mwnd_seq.wrapping_sub(self.rcv_nxt) as i32).max(0) as u32
+    }
+
     /// Window we would offer now (Linux __tcp_select_window): the free
     /// space up to `rcv_ssthresh`, within the clamp; below half the
     /// clamped space, receiver SWS avoidance (zero below an MSS
@@ -2345,12 +2593,17 @@ impl TcpCb {
     }
 
     /// Window field for a segment (Linux tcp_select_window): the offered
-    /// right edge never moves left (a scaled window rounds up to its
-    /// unit); records Last.ACK.sent
+    /// right edge moves left only when memory ran out (a scaled window
+    /// rounds up to its unit); records Last.ACK.sent
     pub(super) fn select_window(&mut self) -> u16 {
-        // Data dropped for memory: a zero window, not stored: the window
-        // offered stays (Linux ICSK_ACK_NOMEM)
+        // Data dropped for memory (Linux ICSK_ACK_NOMEM): a zero window,
+        // recorded, so the reader's progress opens it again
+        // (cleanup_rbuf); what the peer sent within the window offered
+        // before stays acceptable (`rcv_mwnd_seq`)
         if self.ack_nomem {
+            self.pred_flags = 0;
+            self.rcv_adv = self.rcv_nxt;
+            self.rcv_wup = self.rcv_nxt;
             return 0;
         }
         let unit = 1u32 << self.rcv_wscale;
@@ -2365,6 +2618,9 @@ impl TcpCb {
         let w = w.min(MAX_WINDOW << self.rcv_wscale);
         self.rcv_adv = self.rcv_nxt.wrapping_add(w);
         self.rcv_wup = self.rcv_nxt;
+        if after(self.rcv_adv, self.rcv_mwnd_seq) {
+            self.rcv_mwnd_seq = self.rcv_adv;
+        }
         let field = (w >> self.rcv_wscale) as u16;
         if field == 0 {
             // Linux: a zero window turns header prediction off
@@ -2494,6 +2750,7 @@ impl TcpCb {
             self.live.tmr.get().map(|t| t.1),
             self.live.wait_at.get(),
             self.dack.at,
+            self.dack.comp_at.map(|t| t.div_ceil(1_000_000)),
             self.live.keep_at.get(),
         ]
         .into_iter()
@@ -2510,6 +2767,8 @@ impl TcpCb {
         self.dack.pushed = false;
         self.dack.pushed2 = false;
         self.dack.at = None;
+        self.dack.compressed = 0;
+        self.dack.comp_at = None;
         self.live.keep_at.set(None);
     }
 }

@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use crate::fs::KernelError;
 use crate::io::poll::PollFd;
 use crate::signal::SigSet;
+use crate::signal::restart::{RestartBlock, set_restart};
 use crate::time::time_syscall::{LinuxTimespec, Timeval};
 use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
@@ -89,13 +90,19 @@ fn read_ts(uptr: UserPtr<[i64; 2]>, kind: PollTs) -> KernelResult<Deadline> {
 
 /// Called after a scan (done with the task state set Interruptible) found
 /// nothing ready: sleep until a registered wait queue fires, a signal, or
-/// the deadline. Returns `Some` when the poll must stop: `Ok(0)` at the
-/// deadline, ERESTARTNOHAND for a signal.
-fn poll_sleep(deadline: Deadline) -> Option<KernelResult<usize>> {
+/// the deadline. Returns `Some` when the poll must stop: ERESTARTNOHAND
+/// for a signal (whatever the timeout), `error` if a registration failed,
+/// `Ok(0)` at the deadline (Linux do_poll's order).
+fn poll_sleep(deadline: Deadline, error: Option<KernelError>) -> Option<KernelResult<usize>> {
     use crate::task::percpu::{SleepState, set_current_state};
-    if crate::sync::waitqueue::signal_pending() {
+    let stop = if crate::sync::waitqueue::signal_pending() {
+        Some(KernelError::RestartNoHand)
+    } else {
+        error
+    };
+    if let Some(e) = stop {
         set_current_state(SleepState::Running);
-        return Some(Err(KernelError::RestartNoHand));
+        return Some(Err(e));
     }
     if let Some(d) = deadline
         && crate::time::monotonic_ns() >= d
@@ -112,7 +119,7 @@ fn poll_sleep_only(deadline: Deadline) -> KernelResult<usize> {
     use crate::task::percpu::{SleepState, set_current_state};
     loop {
         set_current_state(SleepState::Interruptible);
-        if let Some(r) = poll_sleep(deadline) {
+        if let Some(r) = poll_sleep(deadline, None) {
             return r;
         }
     }
@@ -138,7 +145,21 @@ fn poll_sleep_only(deadline: Deadline) -> KernelResult<usize> {
 /// * EINVAL if nfds exceeds limit
 /// * EINTR if interrupted by signal
 pub fn sys_poll(fds: UserPtr<PollFd>, nfds: u32, timeout_ms: i32) -> KernelResult<usize> {
-    do_poll_internal(fds, nfds, poll_deadline(timeout_ms))
+    poll_until(fds, nfds, poll_deadline(timeout_ms))
+}
+
+/// poll(2), which a signal without a handler does not end: it goes on
+/// with the same deadline (Linux do_restart_poll)
+pub fn poll_until(fds: UserPtr<PollFd>, nfds: u32, deadline: Deadline) -> KernelResult<usize> {
+    let r = do_poll_internal(fds, nfds, deadline);
+    if r == Err(KernelError::RestartNoHand) {
+        return Err(set_restart(RestartBlock::Poll {
+            fds: fds.addr(),
+            nfds,
+            deadline,
+        }));
+    }
+    r
 }
 
 /// Internal poll implementation
@@ -149,11 +170,11 @@ pub fn sys_poll(fds: UserPtr<PollFd>, nfds: u32, timeout_ms: i32) -> KernelResul
 /// * `deadline` - None = infinite, Some(0) = immediate, else CLOCK_MONOTONIC ns
 ///
 /// Sleeps on the polled files' wait queues; a deliverable signal ends the
-/// wait with -ERESTARTNOHAND (EINTR once a handler runs).
+/// wait with -ERESTARTNOHAND.
 fn do_poll_internal(fds: UserPtr<PollFd>, nfds: u32, deadline: Deadline) -> KernelResult<usize> {
     use crate::io::poll::{POLLNVAL, PollContext, PollTable};
     use crate::task::percpu::{SleepState, set_current_state};
-    use crate::uaccess::{copy_from_user, copy_to_user};
+    use crate::uaccess::{copy_from_user, put_user};
 
     // As many as the caller may have open (Linux do_sys_poll)
     if u64::from(nfds) > crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_NOFILE) {
@@ -162,9 +183,6 @@ fn do_poll_internal(fds: UserPtr<PollFd>, nfds: u32, deadline: Deadline) -> Kern
 
     // Empty poll: just sleep for the timeout (or until a signal)
     if nfds == 0 {
-        if deadline == Some(0) {
-            return Ok(0);
-        }
         return poll_sleep_only(deadline);
     }
 
@@ -184,9 +202,7 @@ fn do_poll_internal(fds: UserPtr<PollFd>, nfds: u32, deadline: Deadline) -> Kern
     };
     let mut ctx = PollContext::sized(regs);
     let mut first_pass = true;
-    let mut ready_count;
-
-    loop {
+    let result = loop {
         // State first, then scan: a wakeup during the scan is not lost
         set_current_state(SleepState::Interruptible);
 
@@ -196,7 +212,7 @@ fn do_poll_internal(fds: UserPtr<PollFd>, nfds: u32, deadline: Deadline) -> Kern
             poll_table.disable();
         }
         first_pass = false;
-        ready_count = 0;
+        let mut ready_count = 0;
 
         // Each file is looked up alone and polled with no lock held
         // (Linux fdget per fd): a poll method may sleep
@@ -238,28 +254,22 @@ fn do_poll_internal(fds: UserPtr<PollFd>, nfds: u32, deadline: Deadline) -> Kern
             }
         }
 
-        // If any fds are ready, or timeout is 0 (immediate), return
-        if ready_count > 0 || deadline == Some(0) {
+        if ready_count > 0 {
             set_current_state(SleepState::Running);
-            break;
+            break Ok(ready_count);
         }
-        // Nothing ready and a registration failed (Linux do_poll)
-        if let Some(e) = ctx.error() {
-            set_current_state(SleepState::Running);
-            return Err(e);
+        if let Some(r) = poll_sleep(deadline, ctx.error()) {
+            break r;
         }
-
-        match poll_sleep(deadline) {
-            Some(Ok(_)) => break,
-            Some(Err(e)) => return Err(e),
-            None => {}
-        }
-    }
+    };
     drop(ctx);
 
-    // Copy results back to user space
-    copy_to_user(fds.addr(), crate::util::pod::slice_bytes(&pollfds))?;
-    Ok(ready_count)
+    // `revents` alone, after a signal too (Linux do_sys_poll)
+    let at = core::mem::offset_of!(PollFd, revents);
+    for (i, p) in pollfds.iter().enumerate() {
+        put_user(fds.addr() + (i * pollfd_size + at) as u64, p.revents)?;
+    }
+    result
 }
 
 /// ppoll - wait for events on file descriptors with timespec timeout
@@ -421,7 +431,7 @@ fn do_select_internal(
     exceptfds: UserPtr<u64>,
     deadline: Deadline,
 ) -> KernelResult<usize> {
-    use crate::io::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, PollContext, PollTable};
+    use crate::io::poll::{POLLIN, POLLOUT, POLLPRI, PollContext, PollTable, poll_to_select};
     use crate::task::percpu::{SleepState, set_current_state};
     use crate::util::kmem::try_vec;
 
@@ -433,9 +443,6 @@ fn do_select_internal(
 
     // Empty select: just sleep for the timeout (or until a signal)
     if n == 0 && readfds.is_null() && writefds.is_null() && exceptfds.is_null() {
-        if deadline == Some(0) {
-            return Ok(0);
-        }
         return poll_sleep_only(deadline);
     }
 
@@ -507,11 +514,8 @@ fn do_select_internal(
             }
             poll_table.set_key(events);
             let mask = file.poll(Some(&mut poll_table));
-            let hits = [
-                r && mask & (POLLIN | POLLERR | POLLHUP) != 0,
-                w && mask & (POLLOUT | POLLERR | POLLHUP) != 0,
-                x && mask & (POLLPRI | POLLERR) != 0,
-            ];
+            let (rr, wr, xr) = poll_to_select(mask);
+            let hits = [r && rr, w && wr, x && xr];
             for (o, hit) in out.iter_mut().zip(hits) {
                 if hit {
                     o[fd / 64] |= 1 << (fd % 64);
@@ -524,16 +528,11 @@ fn do_select_internal(
                 poll_table.disable();
             }
         }
-        if ready_count > 0 || deadline == Some(0) {
+        if ready_count > 0 {
             set_current_state(SleepState::Running);
             break;
         }
-        // Nothing ready and a registration failed (Linux do_select)
-        if let Some(e) = ctx.error() {
-            set_current_state(SleepState::Running);
-            return Err(e);
-        }
-        match poll_sleep(deadline) {
+        match poll_sleep(deadline, ctx.error()) {
             Some(Ok(_)) => break,
             Some(Err(e)) => return Err(e),
             None => {}

@@ -3,22 +3,17 @@
 //! Ethernet link like `ip link set up; ip addr add 10.0.2.15/24; ip route
 //! add default via 10.0.2.2` on both hk and Linux.
 
-use core::ptr::addr_of_mut;
+use core::ops::{Deref, DerefMut};
+use hk_syscall::Anon;
+use hk_syscall::{IoOut, MsgIn};
 
 use hk_syscall::{
     POLLIN, PollFd, SOCK_CLOEXEC, SOCK_RAW, Timespec, sys_bind, sys_close, sys_nanosleep, sys_poll,
-    sys_recvfrom, sys_sendto, sys_socket,
+    sys_recv, sys_sendto, sys_socket,
 };
 
 pub const AF_NETLINK: i32 = 16;
 pub const NETLINK_ROUTE: i32 = 0;
-pub const SOL_NETLINK: i32 = 270;
-pub const NETLINK_ADD_MEMBERSHIP: i32 = 1;
-pub const NETLINK_PKTINFO: i32 = 3;
-pub const NETLINK_NO_ENOBUFS: i32 = 5;
-pub const NETLINK_CAP_ACK: i32 = 10;
-pub const NETLINK_EXT_ACK: i32 = 11;
-pub const NETLINK_GET_STRICT_CHK: i32 = 12;
 
 pub const NLMSG_ERROR: u16 = 2;
 pub const NLMSG_DONE: u16 = 3;
@@ -79,12 +74,27 @@ pub const RTN_UNICAST: u8 = 1;
 pub const RTN_LOCAL: u8 = 2;
 pub const RTN_BROADCAST: u8 = 3;
 
-const RXBUF_LEN: usize = 32768;
-static mut RXBUF: [u8; RXBUF_LEN] = [0; RXBUF_LEN];
+pub const RXBUF_LEN: usize = 32768;
 
-/// The shared receive buffer (single-threaded test program)
-pub fn rxbuf() -> &'static mut [u8] {
-    unsafe { &mut *addr_of_mut!(RXBUF) }
+/// A receive buffer
+pub struct RxBuf(Anon);
+
+impl Deref for RxBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.0.bytes(0, RXBUF_LEN)
+    }
+}
+
+impl DerefMut for RxBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.0.bytes_mut(0, RXBUF_LEN)
+    }
+}
+
+pub fn rxbuf() -> RxBuf {
+    RxBuf(Anon::new(RXBUF_LEN).expect("mmap"))
 }
 
 /// A request under construction
@@ -263,7 +273,7 @@ impl Nl {
             return None;
         }
         let addr = nladdr(0, 0);
-        if sys_bind(fd as i32, addr.as_ptr(), 12) != 0 {
+        if sys_bind(fd as i32, &addr) != 0 {
             sys_close(fd as u64);
             return None;
         }
@@ -284,7 +294,7 @@ impl Nl {
         let seq = self.seq;
         let b = req.bytes(seq);
         let k = nladdr(0, 0);
-        sys_sendto(self.fd, b.as_ptr(), b.len(), 0, k.as_ptr(), 12);
+        sys_sendto(self.fd, b, 0, &k);
         seq
     }
 
@@ -293,14 +303,7 @@ impl Nl {
         if !wait_readable(self.fd, 5000) {
             return -11;
         }
-        sys_recvfrom(
-            self.fd,
-            buf.as_mut_ptr(),
-            buf.len(),
-            flags,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        )
+        sys_recv(self.fd, &mut *buf, flags)
     }
 
     /// Send with NLM_F_ACK and return the NLMSG_ERROR code (0 = ACK),
@@ -314,7 +317,7 @@ impl Nl {
     /// Read until the NLMSG_ERROR for `seq`
     pub fn wait_ack(&mut self, seq: u32) -> i32 {
         for _ in 0..16 {
-            let buf = rxbuf();
+            let buf = &mut *rxbuf();
             let n = self.recv(buf, 0);
             if n <= 0 {
                 return -10000;
@@ -334,12 +337,12 @@ impl Nl {
 
     /// Dump: calls `f` for every reply message of the request; returns
     /// the message count, a negative errno, or -10000 without DONE
-    pub fn dump(&mut self, req: &mut Req, f: &mut dyn FnMut(&Msg)) -> i32 {
+    pub fn dump(&mut self, req: &mut Req, f: &mut dyn FnMut(&Msg<'_>)) -> i32 {
         req.set_flags(req.flags() | NLM_F_DUMP);
         let seq = self.send(req);
         let mut count = 0;
         for _ in 0..64 {
-            let buf = rxbuf();
+            let buf = &mut *rxbuf();
             let n = self.recv(buf, 0);
             if n <= 0 {
                 return -10000;
@@ -392,12 +395,12 @@ pub fn msleep(ms: i64) {
         tv_sec: ms / 1000,
         tv_nsec: (ms % 1000) * 1_000_000,
     };
-    sys_nanosleep(&req, core::ptr::null_mut());
+    sys_nanosleep(&req, None);
 }
 
 pub fn wait_readable(fd: i32, ms: i32) -> bool {
     let mut pfd = PollFd::new(fd, POLLIN);
-    sys_poll(&mut pfd, 1, ms) == 1 && pfd.revents & POLLIN != 0
+    sys_poll(core::slice::from_mut(&mut pfd), ms) == 1 && pfd.revents & POLLIN != 0
 }
 
 /// Link facts from an RTM_NEWLINK message
@@ -410,7 +413,7 @@ pub struct Link {
     pub mtu: u32,
 }
 
-pub fn link_of(m: &Msg) -> Link {
+pub fn link_of(m: &Msg<'_>) -> Link {
     Link {
         ltype: u16::from_ne_bytes([m.body[2], m.body[3]]),
         index: m.u32_at(4),
@@ -437,7 +440,7 @@ pub fn first_ether(nl: &mut Nl) -> Option<Link> {
 pub fn get_link(nl: &mut Nl, index: u32) -> Option<Link> {
     let mut r = Req::new(RTM_GETLINK, 0, &ifinfo(index, 0, 0));
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut out = None;
     if n > 0 {
@@ -548,20 +551,15 @@ pub fn recv_creds(fd: i32, buf: &mut [u8]) -> (i64, Option<Ucred>) {
     if !wait_readable(fd, 5000) {
         return (-11, None);
     }
-    let mut iov = hk_syscall::IoVec {
-        iov_base: buf.as_mut_ptr(),
-        iov_len: buf.len(),
-    };
-    let mut ctl = [0u64; 16];
-    let mut msg = hk_syscall::MsgHdr::new(&mut iov, 1);
-    msg.msg_control = ctl.as_mut_ptr() as *mut u8;
-    msg.msg_controllen = core::mem::size_of_val(&ctl);
+    let iov = [IoOut::new(buf)];
+    let mut ctl = [0u8; 128];
+    let mut msg = MsgIn::new(&iov).control(&mut ctl);
     let n = hk_syscall::sys_recvmsg(fd, &mut msg, 0);
     if n < 0 {
         return (n, None);
     }
-    // SAFETY: ctl is plain bytes of the size given to the kernel
-    let c = unsafe { core::slice::from_raw_parts(ctl.as_ptr() as *const u8, msg.msg_controllen) };
+    let len = msg.control_len();
+    let c = &ctl[..len];
     let w = |o: usize| u32::from_ne_bytes([c[o], c[o + 1], c[o + 2], c[o + 3]]);
     let mut off = 0;
     while off + 16 <= c.len() {

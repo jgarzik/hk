@@ -12,11 +12,11 @@
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
 use core::sync::atomic::{AtomicU32, Ordering};
+use hk_syscall::SigAction;
 use hk_syscall::{
     Timespec, sys_exit, sys_fork, sys_kill, sys_nanosleep, sys_rt_sigaction, sys_wait4,
 };
 
-const SA_RESTORER: u64 = 0x0400_0000;
 const SA_RESTART: u64 = 0x1000_0000;
 
 const SIGINT: u32 = 2;
@@ -43,16 +43,16 @@ fn blocked_dfl() {
     const SIG_UNBLOCK: i32 = 1;
     const SIGSEGV: u32 = 11;
     let set: u64 = (1 << (SIGSEGV - 1)) | (1 << (SIGTERM - 1));
-    hk_syscall::sys_rt_sigprocmask(SIG_BLOCK, &set as *const u64 as u64, 0, 8);
+    hk_syscall::sys_rt_sigprocmask(SIG_BLOCK, Some(&set), None);
     let st = send_to_init(&[SIGSEGV, SIGTERM]);
-    hk_syscall::sys_rt_sigprocmask(SIG_UNBLOCK, &set as *const u64 as u64, 0, 8);
+    hk_syscall::sys_rt_sigprocmask(SIG_UNBLOCK, Some(&set), None);
     settle();
     // Still running: we print
     print(b"INIT_BLOCKED_DFL");
     if st == 0 {
         println(b":OK");
     } else {
-        fail_num(b":FAIL kill step ", (st >> 8) as i64);
+        fail_num(b":FAIL kill step ", i64::from(st >> 8));
     }
 }
 
@@ -61,7 +61,7 @@ fn settle() {
         tv_sec: 0,
         tv_nsec: 50_000_000,
     };
-    sys_nanosleep(&ts, core::ptr::null_mut());
+    sys_nanosleep(&ts, None);
 }
 
 /// A child sends each signal to pid 1; its exit status is the first
@@ -77,7 +77,7 @@ fn send_to_init(sigs: &[u32]) -> i32 {
         sys_exit(0);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     st
 }
 
@@ -89,28 +89,23 @@ fn unkillable() {
     if st == 0 {
         println(b":OK");
     } else {
-        fail_num(b":FAIL kill step ", (st >> 8) as i64);
+        fail_num(b":FAIL kill step ", i64::from(st >> 8));
     }
 }
 
 fn handled() {
-    let act: [u64; 4] = [
-        on_usr2 as *const () as u64,
-        SA_RESTORER | SA_RESTART,
-        crate::signal::signals::restorer_addr(),
-        0,
-    ];
-    let mut old = [0u64; 4];
-    sys_rt_sigaction(SIGUSR2, act.as_ptr() as u64, old.as_mut_ptr() as u64, 8);
+    let act = SigAction::new(on_usr2, SA_RESTART);
+    let mut old = SigAction::DFL;
+    sys_rt_sigaction(SIGUSR2, Some(&act), Some(&mut old));
     GOT.store(0, Ordering::Relaxed);
     let st = send_to_init(&[SIGUSR2]);
     settle();
     let got = GOT.load(Ordering::Relaxed);
-    sys_rt_sigaction(SIGUSR2, old.as_ptr() as u64, 0, 8);
+    sys_rt_sigaction(SIGUSR2, Some(&old), None);
     print(b"INIT_HANDLED");
     if st == 0 && got == 1 {
         println(b":OK");
     } else {
-        fail_num(b":FAIL got ", got as i64);
+        fail_num(b":FAIL got ", i64::from(got));
     }
 }

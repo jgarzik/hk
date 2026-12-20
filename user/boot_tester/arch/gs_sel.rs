@@ -8,8 +8,8 @@
 use crate::harness::pass;
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    sys_close, sys_exit, sys_fork, sys_geteuid, sys_open, sys_read, sys_setresuid, sys_setuid,
-    sys_wait4,
+    Span, sys_close, sys_exit, sys_fork, sys_geteuid, sys_open, sys_read, sys_setresuid,
+    sys_setuid, sys_wait4,
 };
 
 const EFAULT: i64 = 14;
@@ -47,12 +47,13 @@ fn test_gs_load_keeps_creds() {
             sys_exit(3);
         }
         load_gs_user_ds();
-        let fd = sys_open(b"/dev/zero\0".as_ptr(), 0, 0);
+        let fd = sys_open(c"/dev/zero", 0, 0);
         if fd < 0 {
             sys_exit(4);
         }
         load_gs_user_ds();
-        if sys_read(fd as u64, UNMAPPED as *mut u8, 16) != -EFAULT {
+        // SAFETY: nothing is mapped there: the kernel refuses it
+        if sys_read(fd as u64, unsafe { Span::new(UNMAPPED as *mut u8, 16) }) != -EFAULT {
             sys_exit(5);
         }
         sys_close(fd as u64);
@@ -66,14 +67,14 @@ fn test_gs_load_keeps_creds() {
         sys_exit(0);
     }
     let mut status: i32 = 0;
-    let r = sys_wait4(pid, &mut status, 0, 0);
+    let r = sys_wait4(pid, Some(&mut status), 0, None);
     if r == pid && status == 0 {
         pass(b"GS_SELECTOR_CREDS");
     } else {
         print(b"GS_SELECTOR_CREDS:FAIL: wait ");
         print_num(r);
         print(b" status ");
-        print_num(status as i64);
+        print_num(i64::from(status));
         println(b"");
     }
 }

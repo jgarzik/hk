@@ -8,44 +8,44 @@
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::find_blkdev;
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
-    AF_UNIX, O_CREAT, O_DIRECT, O_DIRECTORY, O_NONBLOCK, O_RDONLY, O_RDWR, SOCK_STREAM, Stat,
-    sys_close, sys_fcntl, sys_memfd_create, sys_mkdir, sys_mknod, sys_mount, sys_open, sys_rmdir,
-    sys_socket, sys_stat, sys_umount2, sys_unlink,
+    AF_UNIX, F_GETFL, F_SETFL, O_CREAT, O_DIRECT, O_DIRECTORY, O_NONBLOCK, O_RDONLY, O_RDWR,
+    SOCK_STREAM, Stat, sys_close, sys_fcntl, sys_memfd_create, sys_mkdir, sys_mknod, sys_mount,
+    sys_open, sys_rmdir, sys_socket, sys_stat, sys_umount2, sys_unlink,
 };
 
 const EINVAL: i64 = -22;
-const F_GETFL: i32 = 3;
-const F_SETFL: i32 = 4;
 const S_IFIFO: u32 = 0o010000;
 const O_TMPFILE: u32 = 0o20000000 | O_DIRECTORY;
 
-const RAMFS: &[u8] = b"/tmp/odir_ram\0";
-const TMPFS: &[u8] = b"/tmp/odir_tmp\0";
-const VFAT: &[u8] = b"/tmp/odir_fat\0";
+const RAMFS: &CStr = c"/tmp/odir_ram";
+const TMPFS: &CStr = c"/tmp/odir_tmp";
+const VFAT: &CStr = c"/tmp/odir_fat";
 
 pub fn run_tests() {
-    sys_mkdir(RAMFS.as_ptr(), 0o755);
-    sys_mkdir(TMPFS.as_ptr(), 0o755);
-    let r = mnt(RAMFS, b"ramfs\0");
-    let t = mnt(TMPFS, b"tmpfs\0");
+    sys_mkdir(RAMFS, 0o755);
+    sys_mkdir(TMPFS, 0o755);
+    let r = mnt(RAMFS, c"ramfs");
+    let t = mnt(TMPFS, c"tmpfs");
     report_r(b"ODIRECT_OPEN", open_rules(r, t));
     report_r(b"ODIRECT_SETFL", setfl_rules(r, t));
     report_r(b"ODIRECT_DEV", dev_rules());
     report_r(b"ODIRECT_VFAT", vfat_rules());
-    sys_umount2(RAMFS.as_ptr(), 0);
-    sys_umount2(TMPFS.as_ptr(), 0);
-    sys_rmdir(RAMFS.as_ptr());
-    sys_rmdir(TMPFS.as_ptr());
+    sys_umount2(RAMFS, 0);
+    sys_umount2(TMPFS, 0);
+    sys_rmdir(RAMFS);
+    sys_rmdir(TMPFS);
 }
 
-fn mnt(dir: &[u8], fstype: &[u8]) -> i64 {
-    sys_mount(fstype.as_ptr(), dir.as_ptr(), fstype.as_ptr(), 0, 0)
+fn mnt(dir: &CStr, fstype: &CStr) -> i64 {
+    sys_mount(Some(fstype), dir, Some(fstype), 0, None)
 }
 
 /// open(path, flags) closed again: 0 or the errno
-fn try_open(path: &[u8], flags: u32) -> i64 {
-    let fd = sys_open(path.as_ptr(), flags, 0o644);
+fn try_open(path: &CStr, flags: u32) -> i64 {
+    let fd = sys_open(path, flags, 0o644);
     if fd < 0 {
         return fd;
     }
@@ -53,9 +53,9 @@ fn try_open(path: &[u8], flags: u32) -> i64 {
     0
 }
 
-fn exists(path: &[u8]) -> bool {
+fn exists(path: &CStr) -> bool {
     let mut st = Stat::default();
-    sys_stat(path.as_ptr(), &mut st) == 0
+    sys_stat(path, &mut st) == 0
 }
 
 /// ramfs refuses, also after creating the file; tmpfs regular files and
@@ -63,31 +63,31 @@ fn exists(path: &[u8]) -> bool {
 fn open_rules(ram: i64, tmp: i64) -> R {
     check(b"mount ramfs", ram == 0, ram)?;
     check(b"mount tmpfs", tmp == 0, tmp)?;
-    let rf = b"/tmp/odir_ram/f\0";
+    let rf = c"/tmp/odir_ram/f";
     let r = try_open(rf, O_RDWR | O_CREAT | O_DIRECT);
     check(b"ramfs create", r == EINVAL, r)?;
     check(b"ramfs created", exists(rf), 0)?;
     let r = try_open(rf, O_RDONLY | O_DIRECT);
     check(b"ramfs open", r == EINVAL, r)?;
-    sys_unlink(rf.as_ptr());
-    let tf = b"/tmp/odir_tmp/f\0";
+    sys_unlink(rf);
+    let tf = c"/tmp/odir_tmp/f";
     let r = try_open(tf, O_RDWR | O_CREAT | O_DIRECT);
     check(b"tmpfs create", r == 0, r)?;
-    let fd = sys_open(tf.as_ptr(), O_RDONLY | O_DIRECT, 0);
+    let fd = sys_open(tf, O_RDONLY | O_DIRECT, 0);
     check(b"tmpfs open", fd >= 0, fd)?;
     let fl = sys_fcntl(fd as i32, F_GETFL, 0);
     sys_close(fd as u64);
     check(b"tmpfs GETFL", fl >= 0 && fl & i64::from(O_DIRECT) != 0, fl)?;
-    sys_unlink(tf.as_ptr());
+    sys_unlink(tf);
     let r = try_open(TMPFS, O_RDONLY | O_DIRECTORY | O_DIRECT);
     check(b"tmpfs dir", r == EINVAL, r)?;
     let r = try_open(TMPFS, O_RDWR | O_TMPFILE | O_DIRECT);
     check(b"tmpfs tmpfile", r == 0, r)?;
-    let ff = b"/tmp/odir_tmp/fifo\0";
-    let m = sys_mknod(ff.as_ptr(), S_IFIFO | 0o644, 0);
+    let ff = c"/tmp/odir_tmp/fifo";
+    let m = sys_mknod(ff, S_IFIFO | 0o644, 0);
     check(b"mkfifo", m == 0, m)?;
     let r = try_open(ff, O_RDONLY | O_NONBLOCK | O_DIRECT);
-    sys_unlink(ff.as_ptr());
+    sys_unlink(ff);
     check(b"fifo", r == EINVAL, r)
 }
 
@@ -105,22 +105,22 @@ fn setfl_direct(fd: i64) -> Result<i64, i64> {
 /// refuses it (EINVAL) elsewhere, leaving the flags unchanged
 fn setfl_rules(ram: i64, tmp: i64) -> R {
     check(b"mounts", ram == 0 && tmp == 0, ram | tmp)?;
-    let tf = b"/tmp/odir_tmp/s\0";
-    let fd = sys_open(tf.as_ptr(), O_RDWR | O_CREAT, 0o644);
+    let tf = c"/tmp/odir_tmp/s";
+    let fd = sys_open(tf, O_RDWR | O_CREAT, 0o644);
     check(b"tmpfs open", fd >= 0, fd)?;
     let on = setfl_direct(fd);
     let off = sys_fcntl(fd as i32, F_SETFL, 0);
     let fl = sys_fcntl(fd as i32, F_GETFL, 0);
     sys_close(fd as u64);
-    sys_unlink(tf.as_ptr());
+    sys_unlink(tf);
     let on = on.unwrap_or_else(|e| e);
     check(b"tmpfs on", on >= 0 && on & i64::from(O_DIRECT) != 0, on)?;
     check(b"tmpfs off", off == 0 && fl & i64::from(O_DIRECT) == 0, fl)?;
     for (what, path) in [
-        (&b"ramfs"[..], &b"/tmp/odir_ram/s\0"[..]),
-        (b"devnull", b"/dev/null\0"),
+        (&b"ramfs"[..], c"/tmp/odir_ram/s"),
+        (b"devnull", c"/dev/null"),
     ] {
-        let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT, 0o644);
+        let fd = sys_open(path, O_RDWR | O_CREAT, 0o644);
         check(b"open", fd >= 0, fd)?;
         let r = setfl_direct(fd);
         let fl = sys_fcntl(fd as i32, F_GETFL, 0);
@@ -128,7 +128,7 @@ fn setfl_rules(ram: i64, tmp: i64) -> R {
         check(what, r == Err(EINVAL), r.unwrap_or_else(|e| e))?;
         check(b"flags kept", fl & i64::from(O_DIRECT) == 0, fl)?;
     }
-    sys_unlink(b"/tmp/odir_ram/s\0".as_ptr());
+    sys_unlink(c"/tmp/odir_ram/s");
     let s = sys_socket(AF_UNIX, SOCK_STREAM, 0);
     check(b"socket", s >= 0, s)?;
     let r = setfl_direct(s);
@@ -140,24 +140,10 @@ fn setfl_rules(ram: i64, tmp: i64) -> R {
 /// A memfd has no FMODE_CAN_ODIRECT; its /proc reopen (shmem ->open)
 /// has
 fn memfd_rules() -> R {
-    let m = sys_memfd_create(b"odir\0".as_ptr(), 0);
+    let m = sys_memfd_create(c"odir", 0);
     check(b"memfd", m >= 0, m)?;
     let r = setfl_direct(m);
-    let mut p = *b"/proc/self/fd/\0\0\0\0\0\0";
-    let mut n = m as u32;
-    let mut d = [0u8; 6];
-    let mut k = 0;
-    loop {
-        d[k] = b'0' + (n % 10) as u8;
-        k += 1;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    for i in 0..k {
-        p[14 + i] = d[k - 1 - i];
-    }
+    let p: Path = Path::new().with(b"/proc/self/fd/").with(m);
     let re = try_open(&p, O_RDWR | O_DIRECT);
     sys_close(m as u64);
     check(b"memfd setfl", r == Err(EINVAL), r.unwrap_or_else(|e| e))?;
@@ -170,14 +156,13 @@ fn dev_rules() -> R {
     let Some(d) = find_blkdev(b"vd", 131072) else {
         return check(b"no vda", false, 0);
     };
-    let mut p = [0u8; 48];
-    let r = try_open(d.path(&mut p), O_RDONLY | O_DIRECT);
+    let r = try_open(&d.path(), O_RDONLY | O_DIRECT);
     check(b"blkdev", r == 0, r)?;
-    let r = try_open(b"/dev/null\0", O_RDWR | O_DIRECT);
+    let r = try_open(c"/dev/null", O_RDWR | O_DIRECT);
     check(b"chrdev", r == EINVAL, r)?;
-    let r = try_open(b"/proc/self/status\0", O_RDONLY | O_DIRECT);
+    let r = try_open(c"/proc/self/status", O_RDONLY | O_DIRECT);
     check(b"procfs", r == EINVAL, r)?;
-    let r = try_open(b"/sys/class\0", O_RDONLY | O_DIRECTORY | O_DIRECT);
+    let r = try_open(c"/sys/class", O_RDONLY | O_DIRECTORY | O_DIRECT);
     check(b"sysfs", r == EINVAL, r)
 }
 
@@ -186,20 +171,19 @@ fn vfat_rules() -> R {
     let Some(p1) = find_blkdev(b"vd", 32768) else {
         return check(b"no vda1", false, 0);
     };
-    let mut p = [0u8; 48];
-    sys_mkdir(VFAT.as_ptr(), 0o755);
+    sys_mkdir(VFAT, 0o755);
     let m = sys_mount(
-        p1.path(&mut p).as_ptr(),
-        VFAT.as_ptr(),
-        b"vfat\0".as_ptr(),
+        Some(&p1.path()),
+        VFAT,
+        Some(c"vfat"),
         0,
-        b"iocharset=cp437\0".as_ptr() as u64,
+        Some(c"iocharset=cp437"),
     );
     check(b"mount", m == 0, m)?;
-    let f = try_open(b"/tmp/odir_fat/HKDISK.TXT\0", O_RDONLY | O_DIRECT);
+    let f = try_open(c"/tmp/odir_fat/HKDISK.TXT", O_RDONLY | O_DIRECT);
     let d = try_open(VFAT, O_RDONLY | O_DIRECTORY | O_DIRECT);
-    sys_umount2(VFAT.as_ptr(), 0);
-    sys_rmdir(VFAT.as_ptr());
+    sys_umount2(VFAT, 0);
+    sys_rmdir(VFAT);
     check(b"file", f == 0, f)?;
     check(b"dir", d == EINVAL, d)
 }

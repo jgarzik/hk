@@ -13,6 +13,7 @@
 //!   until their reader is done: an orphan holding send data past the
 //!   hard limit is reset (tcp_out_of_resources).
 
+use core::ffi::CStr;
 use hk_syscall::{sys_exit, sys_fork};
 
 use crate::harness::T;
@@ -20,7 +21,7 @@ use crate::net::sk::*;
 use crate::net::tcp_xfer::{accept, listener, recv_pat, send_pat, set_timeo, wait_child};
 use crate::proc::sysctl::{read_file, write_file};
 
-const PATH: &[u8] = b"/proc/sys/net/ipv4/tcp_mem\0";
+const PATH: &CStr = c"/proc/sys/net/ipv4/tcp_mem";
 const EINVAL: i64 = -22;
 const ENOENT: i64 = -2;
 const PAIRS: usize = 8;
@@ -48,7 +49,7 @@ fn parse(b: &[u8]) -> Option<[u64; 3]> {
         if f.is_empty() || !f.iter().all(u8::is_ascii_digit) {
             return None;
         }
-        *x = f.iter().fold(0, |a, &d| a * 10 + (d - b'0') as u64);
+        *x = f.iter().fold(0, |a, &d| a * 10 + u64::from(d - b'0'));
     }
     it.next().is_none().then_some(v)
 }
@@ -98,7 +99,7 @@ fn test_netns() {
             2
         });
     }
-    t.eq(b"child", wait_child(pid) as i64, 0);
+    t.eq(b"child", i64::from(wait_child(pid)), 0);
     let mut after = [0u8; 96];
     let m = read_file(PATH, &mut after);
     t.ok(
@@ -110,7 +111,7 @@ fn test_netns() {
 }
 
 fn test_pcpu_rsv() {
-    const RSV: &[u8] = b"/proc/sys/net/core/mem_pcpu_rsv\0";
+    const RSV: &CStr = c"/proc/sys/net/core/mem_pcpu_rsv";
     let mut t = T::new(b"MEM_PCPU_RSV");
     let mut buf = [0u8; 32];
     let n = read_file(RSV, &mut buf);
@@ -135,7 +136,7 @@ fn test_pressure() {
     }
     for (i, &pid) in pids.iter().enumerate() {
         let st = wait_child(pid);
-        if !t.eq(b"pair status", st as i64, 0) {
+        if !t.eq(b"pair status", i64::from(st), 0) {
             t.eq(b"pair", i as i64, -1);
         }
     }
@@ -203,11 +204,7 @@ fn stalled(seed: usize, n: usize, last: i64) {
     print_num(last);
     println(b"");
     let mut buf = [0u8; 8192];
-    for path in [
-        &b"/proc/net/tcp\0"[..],
-        b"/proc/net/netstat\0",
-        b"/proc/net/snmp\0",
-    ] {
+    for path in [c"/proc/net/tcp", c"/proc/net/netstat", c"/proc/net/snmp"] {
         let r = read_file(path, &mut buf);
         if r > 0 {
             print(&buf[..r as usize]);

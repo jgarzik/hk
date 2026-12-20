@@ -10,20 +10,22 @@
 //! Bounds are loose (TCG). Every wait on a child is bounded so a kernel bug
 //! shows up as FAIL instead of hanging the whole boot test.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use crate::thread::Thread;
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use hk_syscall::SigAction;
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    CLOCK_MONOTONIC, CLONE_VM, FUTEX_WAIT, FUTEX_WAKE, P_PID, PollFd, SA_RESTART, SA_RESTORER,
-    SIG_DFL, SIG_SETMASK, SIG_UNBLOCK, SIGALRM, SIGCHLD, SIGKILL, SIGUSR1, SigInfo, Timespec,
-    Zeroable, sys_clock_gettime, sys_clone, sys_close, sys_exit, sys_fork, sys_futex, sys_kill,
-    sys_nanosleep, sys_pause, sys_pipe, sys_poll, sys_read, sys_rt_sigaction, sys_rt_sigprocmask,
+    CLOCK_MONOTONIC, CLONE_VM, FUTEX_WAIT, FUTEX_WAKE, P_PID, PollFd, SA_RESTART, SIG_SETMASK,
+    SIG_UNBLOCK, SIGALRM, SIGCHLD, SIGKILL, SIGUSR1, SigInfo, Span, Timespec, Zeroable, msg, sem,
+    sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_futex, sys_kill, sys_nanosleep,
+    sys_pause, sys_pipe, sys_poll, sys_read, sys_rt_sigaction, sys_rt_sigprocmask,
     sys_rt_sigsuspend, sys_wait4, sys_waitid, sys_write,
 };
 use hk_syscall::{
-    CLOCK_REALTIME, EPOLL_CTL_ADD, EPOLLIN, EpollEvent, IPC_CREAT, IPC_PRIVATE, IPC_RMID, O_CREAT,
-    O_RDWR, Sembuf, sys_epoll_create1, sys_epoll_ctl, sys_epoll_wait, sys_getppid, sys_mq_open,
+    CLOCK_REALTIME, EPOLL_CTL_ADD, EPOLLIN, EpollEvent, IPC_CREAT, IPC_PRIVATE, O_CREAT, O_RDWR,
+    Sembuf, sys_epoll_create1, sys_epoll_ctl, sys_epoll_wait, sys_getppid, sys_mq_open,
     sys_mq_timedreceive, sys_mq_unlink, sys_msgctl, sys_msgget, sys_msgrcv, sys_msgsnd,
     sys_rt_sigtimedwait, sys_semctl, sys_semget, sys_semop,
 };
@@ -45,12 +47,7 @@ pub fn run_tests() {
     set_handler(SIGALRM, 0);
     let ours: u64 = (1 << (SIGUSR1 - 1)) | (1 << (SIGALRM - 1));
     let mut saved: u64 = 0;
-    sys_rt_sigprocmask(
-        SIG_UNBLOCK,
-        &ours as *const u64 as u64,
-        &mut saved as *mut u64 as u64,
-        8,
-    );
+    sys_rt_sigprocmask(SIG_UNBLOCK, Some(&ours), Some(&mut saved));
     reset_handler(SIGUSR1);
     reset_handler(SIGALRM);
     test_poll_timeout();
@@ -74,32 +71,12 @@ pub fn run_tests() {
     test_mq_timeout();
     test_msgrcv_block();
     test_semop_block();
-    sys_rt_sigprocmask(SIG_SETMASK, &saved as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_SETMASK, Some(&saved), None);
 }
 
 // ============================================================================
 // Helpers
 // ============================================================================
-
-#[repr(C)]
-struct SigActionData {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
-
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-unsafe extern "C" fn restorer() -> ! {
-    core::arch::naked_asm!("mov rax, 15", "syscall", "ud2")
-}
-
-#[cfg(target_arch = "aarch64")]
-#[unsafe(naked)]
-unsafe extern "C" fn restorer() -> ! {
-    core::arch::naked_asm!("mov x8, 139", "svc 0", "brk 0")
-}
 
 /// CLOCK_MONOTONIC in milliseconds
 fn now_ms() -> u64 {
@@ -116,7 +93,7 @@ fn sleep_ms(ms: u64) {
         tv_sec: (ms / 1000) as i64,
         tv_nsec: ((ms % 1000) * 1_000_000) as i64,
     };
-    sys_nanosleep(&req, core::ptr::null_mut());
+    sys_nanosleep(&req, None);
 }
 
 /// Handler bookkeeping (per process: each forked child has its own copy)
@@ -128,24 +105,14 @@ extern "C" fn record_handler(_sig: i32) {
     HANDLER_TIME_MS.store(now_ms(), Ordering::Relaxed);
 }
 
-fn set_handler(sig: u32, flags: u64) {
-    let act = SigActionData {
-        handler: record_handler as *const () as u64,
-        flags: flags | SA_RESTORER,
-        restorer: restorer as *const () as u64,
-        mask: 0,
-    };
-    sys_rt_sigaction(sig, &act as *const SigActionData as u64, 0, 8);
+pub fn set_handler(sig: u32, flags: u64) {
+    let act = SigAction::new(record_handler, flags);
+    sys_rt_sigaction(sig, Some(&act), None);
 }
 
-fn reset_handler(sig: u32) {
-    let act = SigActionData {
-        handler: SIG_DFL,
-        flags: 0,
-        restorer: 0,
-        mask: 0,
-    };
-    sys_rt_sigaction(sig, &act as *const SigActionData as u64, 0, 8);
+pub fn reset_handler(sig: u32) {
+    let act = SigAction::DFL;
+    sys_rt_sigaction(sig, Some(&act), None);
 }
 
 /// Reap `pid`, giving up after `ms` (returns the wait status)
@@ -153,7 +120,7 @@ fn reap_within(pid: i64, ms: u64) -> Option<i32> {
     let start = now_ms();
     loop {
         let mut status: i32 = 0;
-        let r = sys_wait4(pid, &mut status, WNOHANG, 0);
+        let r = sys_wait4(pid, Some(&mut status), WNOHANG, None);
         if r == pid {
             return Some(status);
         }
@@ -176,7 +143,7 @@ fn report_child(name: &[u8], status: Option<i32>, codes: &[(i32, &[u8])]) {
     match status {
         None => println(b":FAIL child did not finish (blocked/lost wakeup)"),
         Some(st) if st & 0x7f != 0 => {
-            fail_num(b":FAIL child killed by signal ", (st & 0x7f) as i64);
+            fail_num(b":FAIL child killed by signal ", i64::from(st & 0x7f));
         }
         Some(st) => {
             let code = (st >> 8) & 0xff;
@@ -185,7 +152,7 @@ fn report_child(name: &[u8], status: Option<i32>, codes: &[(i32, &[u8])]) {
                 return;
             }
             print(b":FAIL child exit ");
-            print_num(code as i64);
+            print_num(i64::from(code));
             for (c, what) in codes {
                 if *c == code {
                     print(b" (");
@@ -218,7 +185,7 @@ fn check_elapsed(name: &[u8], ret: i64, expect_ret: i64, elapsed: u64) {
 /// poll(NULL, 0, 300) sleeps ~300 ms of CLOCK_MONOTONIC time
 fn test_poll_timeout() {
     let t0 = now_ms();
-    let r = sys_poll(core::ptr::null_mut(), 0, 300);
+    let r = sys_poll(&mut [], 300);
     check_elapsed(b"TIMING_POLL_300MS", r, 0, now_ms() - t0);
 }
 
@@ -229,14 +196,14 @@ fn test_nanosleep_timeout() {
         tv_nsec: 300_000_000,
     };
     let t0 = now_ms();
-    let r = sys_nanosleep(&req, core::ptr::null_mut());
+    let r = sys_nanosleep(&req, None);
     check_elapsed(b"TIMING_NANOSLEEP_300MS", r, 0, now_ms() - t0);
 }
 
 /// poll() on a pipe that never becomes readable times out after ~300 ms
 fn test_poll_pipe_timeout() {
     let mut fds = [0i32; 2];
-    if sys_pipe(fds.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut fds) != 0 {
         println(b"TIMING_POLL_PIPE_300MS:FAIL pipe");
         return;
     }
@@ -246,7 +213,7 @@ fn test_poll_pipe_timeout() {
         revents: 0,
     };
     let t0 = now_ms();
-    let r = sys_poll(&mut pfd, 1, 300);
+    let r = sys_poll(core::slice::from_mut(&mut pfd), 300);
     check_elapsed(b"TIMING_POLL_PIPE_300MS", r, 0, now_ms() - t0);
     sys_close(fds[0] as u64);
     sys_close(fds[1] as u64);
@@ -260,7 +227,7 @@ fn test_poll_pipe_timeout() {
 /// SA_RESTART): read returns -EINTR after the handler ran.
 fn test_pipe_read_eintr() {
     let mut fds = [0i32; 2];
-    if sys_pipe(fds.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut fds) != 0 {
         println(b"SIGNAL_PIPE_READ_EINTR:FAIL pipe");
         return;
     }
@@ -269,7 +236,7 @@ fn test_pipe_read_eintr() {
     let pid = sys_fork();
     if pid == 0 {
         let mut b = [0u8; 1];
-        let r = sys_read(fds[0] as u64, b.as_mut_ptr(), 1);
+        let r = sys_read(fds[0] as u64, &mut b);
         let ran = HANDLER_RUNS.load(Ordering::Relaxed);
         sys_exit(if r == EINTR && ran == 1 {
             0
@@ -286,7 +253,7 @@ fn test_pipe_read_eintr() {
     let mut st = reap_within(pid, 3000);
     if st.is_none() {
         // Unblock a child that never noticed the signal, so it can report
-        sys_write(fds[1] as u64, b"x".as_ptr(), 1);
+        sys_write(fds[1] as u64, b"x");
         st = reap_within(pid, 3000);
         if st.is_none() {
             kill_and_reap(pid);
@@ -310,7 +277,7 @@ fn test_pipe_read_eintr() {
 /// the read restarts and returns the data written ~300 ms later.
 fn test_pipe_read_restart() {
     let mut fds = [0i32; 2];
-    if sys_pipe(fds.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut fds) != 0 {
         println(b"SIGNAL_PIPE_READ_SA_RESTART:FAIL pipe");
         return;
     }
@@ -320,7 +287,7 @@ fn test_pipe_read_restart() {
     let pid = sys_fork();
     if pid == 0 {
         let mut b = [0u8; 1];
-        let r = sys_read(fds[0] as u64, b.as_mut_ptr(), 1);
+        let r = sys_read(fds[0] as u64, &mut b);
         let t_read = now_ms();
         let ran = HANDLER_RUNS.load(Ordering::Relaxed);
         let t_handler = HANDLER_TIME_MS.load(Ordering::Relaxed);
@@ -337,7 +304,7 @@ fn test_pipe_read_restart() {
     sleep_ms(150);
     sys_kill(pid, SIGALRM);
     sleep_ms(300);
-    sys_write(fds[1] as u64, b"x".as_ptr(), 1);
+    sys_write(fds[1] as u64, b"x");
     let st = reap_within(pid, 3000);
     if st.is_none() {
         kill_and_reap(pid);
@@ -404,7 +371,7 @@ fn test_sigsuspend_sigkill() {
     let pid = sys_fork();
     if pid == 0 {
         let mask: u64 = 0;
-        sys_rt_sigsuspend(&mask as *const u64 as u64, 8);
+        sys_rt_sigsuspend(&mask);
         sys_exit(7);
     }
     sleep_ms(150);
@@ -415,7 +382,7 @@ fn test_sigsuspend_sigkill() {
         Some(s) if s & 0x7f == SIGKILL as i32 => println(b":OK"),
         Some(s) => {
             print(b":FAIL wstatus=");
-            print_num(s as i64);
+            print_num(i64::from(s));
             println(b" (want WIFSIGNALED, WTERMSIG=9)");
         }
         None => println(b":FAIL child not reaped (SIGKILL did not wake sigsuspend)"),
@@ -427,7 +394,7 @@ fn test_waitid_cld_killed() {
     let pid = sys_fork();
     if pid == 0 {
         let mask: u64 = 0;
-        sys_rt_sigsuspend(&mask as *const u64 as u64, 8);
+        sys_rt_sigsuspend(&mask);
         sys_exit(7);
     }
     sleep_ms(150);
@@ -437,8 +404,8 @@ fn test_waitid_cld_killed() {
     let mut got = false;
     while now_ms() - start < 3000 {
         info = SigInfo::zeroed();
-        let r = sys_waitid(P_PID, pid as u64, &mut info, WEXITED | WNOHANG, 0);
-        if r == 0 && info.si_pid as i64 == pid {
+        let r = sys_waitid(P_PID, pid as u64, Some(&mut info), WEXITED | WNOHANG, None);
+        if r == 0 && i64::from(info.si_pid) == pid {
             got = true;
             break;
         }
@@ -455,9 +422,9 @@ fn test_waitid_cld_killed() {
         println(b":OK");
     } else {
         print(b":FAIL si_code=");
-        print_num(info.si_code as i64);
+        print_num(i64::from(info.si_code));
         print(b" si_status=");
-        print_num(info.si_status as i64);
+        print_num(i64::from(info.si_status));
         println(b" (want CLD_KILLED=2, 9)");
     }
 }
@@ -477,7 +444,7 @@ fn test_pipe_wake_stress() {
     let mut to_parent = [[0i32; 2]; PIPE_CHILDREN];
     let mut pids = [0i64; PIPE_CHILDREN];
     for k in 0..PIPE_CHILDREN {
-        if sys_pipe(to_child[k].as_mut_ptr()) != 0 || sys_pipe(to_parent[k].as_mut_ptr()) != 0 {
+        if sys_pipe(&mut to_child[k]) != 0 || sys_pipe(&mut to_parent[k]) != 0 {
             println(b"WAKE_STRESS_PIPE:FAIL pipe");
             return;
         }
@@ -487,10 +454,10 @@ fn test_pipe_wake_stress() {
         if pid == 0 {
             let mut b = [0u8; 1];
             for _ in 0..PIPE_ROUNDS {
-                if sys_read(to_child[k][0] as u64, b.as_mut_ptr(), 1) != 1 {
+                if sys_read(to_child[k][0] as u64, &mut b) != 1 {
                     sys_exit(2);
                 }
-                if sys_write(to_parent[k][1] as u64, b.as_ptr(), 1) != 1 {
+                if sys_write(to_parent[k][1] as u64, &b) != 1 {
                     sys_exit(3);
                 }
             }
@@ -501,7 +468,7 @@ fn test_pipe_wake_stress() {
     let mut failed_round: i64 = -1;
     'rounds: for round in 0..PIPE_ROUNDS {
         for fds in &to_child {
-            sys_write(fds[1] as u64, b"p".as_ptr(), 1);
+            sys_write(fds[1] as u64, b"p");
         }
         for fds in &to_parent {
             let mut pfd = PollFd {
@@ -510,7 +477,9 @@ fn test_pipe_wake_stress() {
                 revents: 0,
             };
             let mut b = [0u8; 1];
-            if sys_poll(&mut pfd, 1, 3000) != 1 || sys_read(fds[0] as u64, b.as_mut_ptr(), 1) != 1 {
+            if sys_poll(core::slice::from_mut(&mut pfd), 3000) != 1
+                || sys_read(fds[0] as u64, &mut b) != 1
+            {
                 failed_round = round as i64;
                 break 'rounds;
             }
@@ -550,9 +519,7 @@ const FUTEX_ROUNDS: u32 = 300;
 static TURN: AtomicU32 = AtomicU32::new(0);
 static CHILD_FAILED: AtomicU32 = AtomicU32::new(0);
 
-#[repr(C, align(16))]
-struct FutexStack([u8; 16384]);
-static mut FUTEX_CHILD_STACK: FutexStack = FutexStack([0; 16384]);
+static FUTEX_CHILD: Thread = Thread::new();
 
 /// Wait (shared futex, so it works across the CLONE_VM process pair) until
 /// TURN == me; false if that takes more than 3 s (lost wakeup)
@@ -563,14 +530,7 @@ fn futex_wait_turn(me: u32) -> bool {
         tv_nsec: 500_000_000,
     };
     while TURN.load(Ordering::Acquire) != me {
-        sys_futex(
-            TURN.as_ptr(),
-            FUTEX_WAIT,
-            1 - me,
-            &timeout,
-            core::ptr::null_mut(),
-            0,
-        );
+        sys_futex(&TURN, FUTEX_WAIT, 1 - me, Some(&timeout), None, 0);
         if now_ms().saturating_sub(start) > 3000 {
             return false;
         }
@@ -580,18 +540,10 @@ fn futex_wait_turn(me: u32) -> bool {
 
 fn futex_pass_turn(to: u32) {
     TURN.store(to, Ordering::Release);
-    sys_futex(
-        TURN.as_ptr(),
-        FUTEX_WAKE,
-        1,
-        core::ptr::null(),
-        core::ptr::null_mut(),
-        0,
-    );
+    sys_futex(&TURN, FUTEX_WAKE, 1, None, None, 0);
 }
 
-#[inline(never)]
-fn futex_child() -> ! {
+extern "C" fn futex_child(_: u64) -> ! {
     for _ in 0..FUTEX_ROUNDS {
         if !futex_wait_turn(1) {
             CHILD_FAILED.store(1, Ordering::Relaxed);
@@ -607,11 +559,8 @@ fn futex_child() -> ! {
 fn test_futex_wake_stress() {
     TURN.store(0, Ordering::Relaxed);
     CHILD_FAILED.store(0, Ordering::Relaxed);
-    let stack_top = unsafe { (&raw mut FUTEX_CHILD_STACK as *mut u8).add(16384) as u64 };
-    let pid = sys_clone(CLONE_VM | SIGCHLD as u64, stack_top, 0, 0, 0);
-    if pid == 0 {
-        futex_child();
-    }
+    let flags = CLONE_VM | u64::from(SIGCHLD);
+    let pid = FUTEX_CHILD.start_with(flags, futex_child, 0, None);
     if pid < 0 {
         fail_num(b"WAKE_STRESS_FUTEX:FAIL clone ", pid);
         return;
@@ -653,6 +602,7 @@ fn test_futex_wake_stress() {
 /// place a signal frame and must kill the task with SIGSEGV (not panic).
 #[cfg(target_arch = "x86_64")]
 fn kill_self_with_tiny_stack(pid: i64) -> ! {
+    // SAFETY: never returns, so the stack pointer is not used again
     unsafe {
         core::arch::asm!(
             "mov rsp, 64",
@@ -660,7 +610,7 @@ fn kill_self_with_tiny_stack(pid: i64) -> ! {
             "ud2",
             in("rax") 62u64, // kill
             in("rdi") pid,
-            in("rsi") SIGUSR1 as u64,
+            in("rsi") u64::from(SIGUSR1),
             options(noreturn)
         )
     }
@@ -668,6 +618,7 @@ fn kill_self_with_tiny_stack(pid: i64) -> ! {
 
 #[cfg(target_arch = "aarch64")]
 fn kill_self_with_tiny_stack(pid: i64) -> ! {
+    // SAFETY: never returns, so the stack pointer is not used again
     unsafe {
         core::arch::asm!(
             "mov x9, 64",
@@ -676,7 +627,7 @@ fn kill_self_with_tiny_stack(pid: i64) -> ! {
             "brk 0",
             in("x8") 129u64, // kill
             in("x0") pid,
-            in("x1") SIGUSR1 as u64,
+            in("x1") u64::from(SIGUSR1),
             options(noreturn)
         )
     }
@@ -685,11 +636,13 @@ fn kill_self_with_tiny_stack(pid: i64) -> ! {
 /// rt_sigreturn with SP = 64: no readable frame, Linux badframe -> SIGSEGV
 #[cfg(target_arch = "x86_64")]
 fn sigreturn_with_tiny_stack() -> ! {
+    // SAFETY: never returns, so the stack pointer is not used again
     unsafe { core::arch::asm!("mov rsp, 64", "syscall", "ud2", in("rax") 15u64, options(noreturn)) }
 }
 
 #[cfg(target_arch = "aarch64")]
 fn sigreturn_with_tiny_stack() -> ! {
+    // SAFETY: never returns, so the stack pointer is not used again
     unsafe {
         core::arch::asm!(
             "mov x9, 64",
@@ -713,9 +666,9 @@ fn expect_killed_by(name: &[u8], pid: i64, sig: i32) {
         Some(s) if s & 0x7f == sig => println(b":OK"),
         Some(s) => {
             print(b":FAIL wstatus=");
-            print_num(s as i64);
+            print_num(i64::from(s));
             print(b" (want WTERMSIG=");
-            print_num(sig as i64);
+            print_num(i64::from(sig));
             println(b")");
         }
         None => {
@@ -750,6 +703,7 @@ fn test_sigreturn_bad_frame() {
 fn test_user_fault_kills() {
     let pid = sys_fork();
     if pid == 0 {
+        // SAFETY: the instruction ends the process
         unsafe {
             #[cfg(target_arch = "x86_64")]
             core::arch::asm!("ud2", options(noreturn));
@@ -765,11 +719,12 @@ fn test_user_fault_kills() {
 fn test_kernel_pointer_efault() {
     const KADDR: u64 = crate::mm::layout::KERNEL_ADDR;
     let mut fds = [0i32; 2];
-    if sys_pipe(fds.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut fds) != 0 {
         println(b"UACCESS_KERNEL_PTR_EFAULT:FAIL pipe");
         return;
     }
-    let r = sys_write(fds[1] as u64, KADDR as *const u8, 16);
+    // SAFETY: a kernel address, which the kernel refuses
+    let r = sys_write(fds[1] as u64, unsafe { Span::new(KADDR as *mut u8, 16) });
     sys_close(fds[0] as u64);
     sys_close(fds[1] as u64);
     if r == -14 {
@@ -800,7 +755,7 @@ fn test_timerfd_huge_values() {
     }
     let fd = fd as i32;
     let mut count = [0u8; 8];
-    let read_count = |buf: &mut [u8; 8]| sys_read(fd as u64, buf.as_mut_ptr(), 8);
+    let read_count = |buf: &mut [u8; 8]| sys_read(fd as u64, &mut buf[..8]);
 
     // Huge interval: one expiry, then effectively never
     let spec = ITimerSpec {
@@ -813,7 +768,7 @@ fn test_timerfd_huge_values() {
             tv_nsec: 1_000_000,
         },
     };
-    let r_set = sys_timerfd_settime(fd, 0, &spec, core::ptr::null_mut());
+    let r_set = sys_timerfd_settime(fd, 0, &spec, None);
     sleep_ms(50);
     let r1 = read_count(&mut count);
     let n1 = u64::from_ne_bytes(count);
@@ -845,7 +800,7 @@ fn test_timerfd_huge_values() {
             tv_nsec: 0,
         },
     };
-    let r_set = sys_timerfd_settime(fd, 0, &spec, core::ptr::null_mut());
+    let r_set = sys_timerfd_settime(fd, 0, &spec, None);
     sleep_ms(20);
     let r = read_count(&mut count);
     print(b"TIMERFD_HUGE_VALUE");
@@ -870,7 +825,7 @@ fn test_timerfd_huge_values() {
             tv_nsec: 0,
         },
     };
-    let r = sys_timerfd_settime(fd, 0, &spec, core::ptr::null_mut());
+    let r = sys_timerfd_settime(fd, 0, &spec, None);
     print(b"TIMERFD_NEGATIVE_EINVAL");
     if r == -22 {
         println(b":OK");
@@ -889,7 +844,7 @@ fn test_posix_timer_huge_values() {
     };
     let sev = SigEvent::none();
     let mut id: i32 = 0;
-    if sys_timer_create(CLOCK_MONOTONIC, &sev, &mut id) != 0 {
+    if sys_timer_create(CLOCK_MONOTONIC, Some(&sev), &mut id) != 0 {
         println(b"POSIX_TIMER_HUGE_INTERVAL:FAIL timer_create");
         return;
     }
@@ -903,7 +858,7 @@ fn test_posix_timer_huge_values() {
             tv_nsec: 1_000_000,
         },
     };
-    let r_set = sys_timer_settime(id, 0, &spec, core::ptr::null_mut());
+    let r_set = sys_timer_settime(id, 0, &spec, None);
     sleep_ms(50);
     let mut cur = ITimerSpec {
         it_interval: Timespec {
@@ -926,7 +881,7 @@ fn test_posix_timer_huge_values() {
             tv_nsec: 0,
         },
     };
-    let r_neg = sys_timer_settime(id, 0, &bad, core::ptr::null_mut());
+    let r_neg = sys_timer_settime(id, 0, &bad, None);
     sys_timer_delete(id);
     print(b"POSIX_TIMER_HUGE_INTERVAL");
     if r_set == 0 && r_get == 0 && r_neg == -22 {
@@ -957,25 +912,25 @@ fn later(ms: u64, f: fn()) -> i64 {
     pid
 }
 
-static mut WAKE_FD: i32 = -1;
-static mut WAKE_ID: i32 = -1;
+static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+static WAKE_ID: AtomicI32 = AtomicI32::new(-1);
 
 fn write_wake_fd() {
-    sys_write(unsafe { WAKE_FD } as u64, b"x".as_ptr(), 1);
+    sys_write(WAKE_FD.load(Ordering::Relaxed) as u64, b"x");
 }
 
 /// epoll_wait(-1) sleeps until another process makes a fd readable
 fn test_epoll_block() {
     const N: &[u8] = b"TIMING_EPOLL_BLOCK";
     let mut p = [0i32; 2];
-    sys_pipe(p.as_mut_ptr());
+    sys_pipe(&mut p);
     let ep = sys_epoll_create1(0) as i32;
     let ev = EpollEvent::new(EPOLLIN, 7);
-    sys_epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev);
-    unsafe { WAKE_FD = p[1] };
+    sys_epoll_ctl(ep, EPOLL_CTL_ADD, p[0], Some(&ev));
+    WAKE_FD.store(p[1], Ordering::Relaxed);
     let pid = later(100, write_wake_fd);
     let mut out = [EpollEvent::empty(); 2];
-    let r = sys_epoll_wait(ep, out.as_mut_ptr(), 2, -1);
+    let r = sys_epoll_wait(ep, &mut out, -1);
     let _ = reap_within(pid, 5000);
     for f in [p[0], p[1], ep] {
         sys_close(f as u64);
@@ -997,30 +952,20 @@ fn kill_parent_usr1() {
 fn test_sigtimedwait_block() {
     let set: u64 = 1 << (SIGUSR1 - 1);
     let mut old: u64 = 0;
-    sys_rt_sigprocmask(
-        0, /* SIG_BLOCK */
-        &set as *const u64 as u64,
-        &mut old as *mut u64 as u64,
-        8,
-    );
+    sys_rt_sigprocmask(0, Some(&set), Some(&mut old));
     let ts = Timespec {
         tv_sec: 0,
         tv_nsec: 300_000_000,
     };
     let t0 = now_ms();
-    let r = sys_rt_sigtimedwait(
-        &set as *const u64 as u64,
-        0,
-        &ts as *const Timespec as u64,
-        8,
-    );
+    let r = sys_rt_sigtimedwait(&set, None, Some(&ts));
     check_elapsed(b"TIMING_SIGTIMEDWAIT_TIMEOUT", r, -11, now_ms() - t0);
     let pid = later(100, kill_parent_usr1);
-    let r = sys_rt_sigtimedwait(&set as *const u64 as u64, 0, 0, 8);
+    let r = sys_rt_sigtimedwait(&set, None, None);
     let _ = reap_within(pid, 5000);
-    sys_rt_sigprocmask(SIG_SETMASK, &old as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_SETMASK, Some(&old), None);
     print(b"TIMING_SIGTIMEDWAIT_BLOCK");
-    if r == SIGUSR1 as i64 {
+    if r == i64::from(SIGUSR1) {
         println(b":OK");
     } else {
         fail_num(b":FAIL ret=", r);
@@ -1030,15 +975,10 @@ fn test_sigtimedwait_block() {
 /// mq_timedreceive on an empty queue: ETIMEDOUT after the absolute
 /// CLOCK_REALTIME timeout (~300 ms)
 fn test_mq_timeout() {
-    let name = b"hk_timing_mq\0";
-    let fd = sys_mq_open(
-        name.as_ptr(),
-        (O_CREAT | O_RDWR) as i32,
-        0o600,
-        core::ptr::null(),
-    ) as i32;
+    let name = c"hk_timing_mq";
+    let fd = sys_mq_open(name, (O_CREAT | O_RDWR) as i32, 0o600, None) as i32;
     if fd < 0 {
-        fail_num(b"TIMING_MQ_TIMEOUT:FAIL mq_open ", fd as i64);
+        fail_num(b"TIMING_MQ_TIMEOUT:FAIL mq_open ", i64::from(fd));
         return;
     }
     let mut now = Timespec {
@@ -1056,26 +996,26 @@ fn test_mq_timeout() {
     }
     let mut buf = [0u8; 8192];
     let t0 = now_ms();
-    let r = sys_mq_timedreceive(fd, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), &abs);
+    let r = sys_mq_timedreceive(fd, &mut buf, None, Some(&abs));
     check_elapsed(b"TIMING_MQ_TIMEOUT", r, -110, now_ms() - t0);
     sys_close(fd as u64);
-    sys_mq_unlink(name.as_ptr());
+    sys_mq_unlink(name);
 }
 
 fn send_wake_msg() {
     let m: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, b'h', b'i', 0, 0, 0, 0, 0, 0];
-    sys_msgsnd(unsafe { WAKE_ID }, m.as_ptr(), 2, 0);
+    sys_msgsnd(WAKE_ID.load(Ordering::Relaxed), &m, 2, 0);
 }
 
 /// msgrcv sleeps until another process sends
 fn test_msgrcv_block() {
     let id = sys_msgget(IPC_PRIVATE, IPC_CREAT | 0o600) as i32;
-    unsafe { WAKE_ID = id };
+    WAKE_ID.store(id, Ordering::Relaxed);
     let pid = later(100, send_wake_msg);
     let mut m = [0u8; 16];
-    let r = sys_msgrcv(id, m.as_mut_ptr(), 8, 0, 0);
+    let r = sys_msgrcv(id, &mut m, 8, 0, 0);
     let _ = reap_within(pid, 5000);
-    sys_msgctl(id, IPC_RMID, 0);
+    sys_msgctl(id, msg::IPC_RMID, 0);
     print(b"TIMING_MSGRCV_BLOCK");
     if r == 2 && &m[8..10] == b"hi" {
         println(b":OK");
@@ -1090,22 +1030,22 @@ fn sem_post() {
         sem_op: 1,
         sem_flg: 0,
     };
-    sys_semop(unsafe { WAKE_ID }, &op, 1);
+    sys_semop(WAKE_ID.load(Ordering::Relaxed), core::slice::from_ref(&op));
 }
 
 /// semop(-1) sleeps until another process increments
 fn test_semop_block() {
     let id = sys_semget(IPC_PRIVATE, 1, IPC_CREAT | 0o600) as i32;
-    unsafe { WAKE_ID = id };
+    WAKE_ID.store(id, Ordering::Relaxed);
     let pid = later(100, sem_post);
     let op = Sembuf {
         sem_num: 0,
         sem_op: -1,
         sem_flg: 0,
     };
-    let r = sys_semop(id, &op, 1);
+    let r = sys_semop(id, core::slice::from_ref(&op));
     let _ = reap_within(pid, 5000);
-    sys_semctl(id, 0, IPC_RMID, 0);
+    sys_semctl(id, 0, sem::IPC_RMID, 0);
     print(b"TIMING_SEMOP_BLOCK");
     if r == 0 {
         println(b":OK");

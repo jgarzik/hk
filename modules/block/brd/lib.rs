@@ -21,7 +21,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use hk_mod::dma::{FRAME_SIZE, alloc_dma_frame, free_dma_frame, phys_to_virt};
-use hk_mod::drv_abi::{HkBio, HkDiskOps, HkQueueLimits};
+use hk_mod::drv_abi::{HkBio, HkDiskOps, HkQueueLimits, WriteCache};
 use hk_mod::err::{EINVAL, ENOMEM, ModResult};
 use hk_mod::gendisk::{
     BioOp, BioRef, DiskRegistration, SECTOR_SHIFT, major, register_blkdev, unregister_blkdev,
@@ -232,7 +232,7 @@ extern "C" fn brd_init() -> i32 {
                 &name,
                 sectors,
                 limits,
-                false,
+                WriteCache::Through,
                 false,
                 None,
                 Some(&owner),

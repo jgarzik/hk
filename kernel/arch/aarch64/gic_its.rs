@@ -327,7 +327,10 @@ impl ItsState {
     }
 
     /// Ring `GITS_CWRITER` and poll `GITS_CREADR` until the ITS drains the
-    /// command queue (or stalls). Returns `true` on clean completion.
+    /// command queue (or stalls). Returns `true` on clean completion; on
+    /// `false` the commands may not have been carried out (Linux
+    /// its_wait_for_range_completion's timeout).
+    #[must_use]
     fn submit_and_wait(&self) -> bool {
         let Some(regs) = self.regs else {
             return false;
@@ -590,7 +593,13 @@ pub fn init(nr_cpus: u32) {
             st.enqueue_cmd(ItsCmd::invall(cpu as u16));
             st.enqueue_cmd(ItsCmd::sync(target));
         }
-        st.submit_and_wait();
+        let ok = st.submit_and_wait();
+        drop(st);
+        if !ok {
+            // No collection to send interrupts to: devices use INTx
+            cmd_failed("MAPC");
+            return;
+        }
     }
 
     ACTIVE.store(true, Ordering::Release);
@@ -615,6 +624,19 @@ pub fn is_active() -> bool {
 pub fn lpi_to_irq(intid: u32) -> Option<u32> {
     let idx = intid.checked_sub(LPI_BASE_INTID)?;
     ((idx as usize) < NR_LPI_IRQS).then_some(FIRST_LPI_IRQ + idx)
+}
+
+/// Report an ITS command the hardware did not complete (Linux "ITS cmd
+/// %ps failed"); no lock held
+fn cmd_failed(what: &str) {
+    use crate::util::ratelimit::{
+        DEFAULT_RATELIMIT_BURST, DEFAULT_RATELIMIT_INTERVAL, RatelimitState,
+    };
+    static RS: RatelimitState =
+        RatelimitState::new(DEFAULT_RATELIMIT_INTERVAL, DEFAULT_RATELIMIT_BURST);
+    if RS.ratelimit("its_cmd") {
+        crate::printkln!("GIC-ITS: {} command failed", what);
+    }
 }
 
 /// Allocate `count` (power of 2, 1..=32) contiguous MSI lines for PCI
@@ -656,6 +678,7 @@ pub fn alloc_msi(raw_dev_id: u32, cpu: u32, count: usize, irqs_out: &mut [u32]) 
     };
 
     let mut unused_itt = None;
+    let mut added = None;
     let event_base = {
         let mut st = ITS_LOCK.lock();
         let target = st.rd_targets[cpu as usize];
@@ -674,6 +697,7 @@ pub fn alloc_msi(raw_dev_id: u32, cpu: u32, count: usize, irqs_out: &mut [u32]) 
             let (size_bits, max_events) = itt_size_bits(itt_entry_size);
             st.devices[slot_idx] = Some(ItsDevice::new(dev_id, max_events));
             st.enqueue_cmd(ItsCmd::mapd(dev_id, size_bits, itt_phys));
+            added = Some(slot_idx);
         } else {
             unused_itt = new_itt_phys;
         }
@@ -691,8 +715,11 @@ pub fn alloc_msi(raw_dev_id: u32, cpu: u32, count: usize, irqs_out: &mut [u32]) 
             }
         }
         if found < count {
-            st.submit_and_wait();
+            let ok = st.submit_and_wait();
             drop(st);
+            if !ok {
+                cmd_failed("MAPD");
+            }
             if let Some(p) = unused_itt {
                 crate::FRAME_ALLOCATOR.free_pages(p, 0);
             }
@@ -704,8 +731,11 @@ pub fn alloc_msi(raw_dev_id: u32, cpu: u32, count: usize, irqs_out: &mut [u32]) 
             .find_device_mut(dev_id)
             .and_then(|d| d.alloc_events(count))
         else {
-            st.submit_and_wait();
+            let ok = st.submit_and_wait();
             drop(st);
+            if !ok {
+                cmd_failed("MAPD");
+            }
             if let Some(p) = unused_itt {
                 crate::FRAME_ALLOCATOR.free_pages(p, 0);
             }
@@ -727,13 +757,30 @@ pub fn alloc_msi(raw_dev_id: u32, cpu: u32, count: usize, irqs_out: &mut [u32]) 
             irqs_out[i] = FIRST_LPI_IRQ + idx as u32;
         }
         st.enqueue_cmd(ItsCmd::sync(target));
-        st.submit_and_wait();
-        ev0
+        let ok = st.submit_and_wait();
+        if !ok {
+            // The vectors may never fire: give them back, so that the
+            // device falls back to INTx. The events stay used, and a new
+            // ITT stays allocated (the ITS may still get to the
+            // commands), but its device is mapped anew next time.
+            for &idx in &lpi_indices[..count] {
+                st.lpis[idx] = None;
+            }
+            if let Some(i) = added {
+                st.devices[i] = None;
+            }
+        }
+        drop(st);
+        ok.then_some(ev0)
     };
 
     if let Some(p) = unused_itt {
         crate::FRAME_ALLOCATOR.free_pages(p, 0);
     }
+    let Some(event_base) = event_base else {
+        cmd_failed("MAPTI");
+        return None;
+    };
 
     Some(MsiMsg {
         addr: doorbell,
@@ -765,7 +812,11 @@ pub fn set_lpi_enabled(virq: u32, enabled: bool) {
     let target = st.rd_targets[usize::from(slot.cpu)];
     st.enqueue_cmd(ItsCmd::inv(slot.dev_id, slot.event_id));
     st.enqueue_cmd(ItsCmd::sync(target));
-    st.submit_and_wait();
+    let ok = st.submit_and_wait();
+    drop(st);
+    if !ok {
+        cmd_failed("INV");
+    }
 }
 
 /// Free an LPI line allocated by [`alloc_msi`].
@@ -790,7 +841,11 @@ pub fn free_msi(virq: u32) {
     let target = st.rd_targets[usize::from(slot.cpu)];
     st.enqueue_cmd(ItsCmd::discard(slot.dev_id, slot.event_id));
     st.enqueue_cmd(ItsCmd::sync(target));
-    st.submit_and_wait();
+    let ok = st.submit_and_wait();
+    drop(st);
+    if !ok {
+        cmd_failed("DISCARD");
+    }
 }
 
 #[cfg(test)]

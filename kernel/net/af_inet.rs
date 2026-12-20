@@ -19,8 +19,10 @@ use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU16, AtomicU32, Ordering};
 use crate::sync::spin::Mutex;
 
 use crate::mm::page_alloc::Gfp;
+use crate::net::icmp::IcmpErr;
 use crate::net::inet::fib::RouteType;
-use crate::net::ipv4::{IP_DEFAULT_TTL, IpParams, Ipv4Addr};
+use crate::net::inet::route;
+use crate::net::ipv4::{IP_DEFAULT_TTL, IpParams, Ipv4Addr, pmtu};
 use crate::net::msg::Cmsg;
 use crate::net::skb::{SkBuff, SkbCb};
 use crate::net::sock::Sock;
@@ -33,6 +35,7 @@ pub const IPPROTO_IP: i32 = 0;
 pub const IPPROTO_ICMP: i32 = 1;
 pub const IPPROTO_TCP: i32 = 6;
 pub const IPPROTO_UDP: i32 = 17;
+const IPPROTO_RAW: u8 = 255;
 pub const SOL_IP: i32 = 0;
 
 /// IP-level options
@@ -53,6 +56,7 @@ pub const IP_FREEBIND: i32 = 15;
 pub const IP_BIND_ADDRESS_NO_PORT: i32 = 24;
 pub const IP_MULTICAST_TTL: i32 = 33;
 pub const IP_MULTICAST_LOOP: i32 = 34;
+pub const IP_PROTOCOL: i32 = 52;
 
 /// sizeof(struct sockaddr_in)
 pub const SIN_LEN: usize = 16;
@@ -130,12 +134,18 @@ impl Default for Inet {
             ttl: AtomicI32::new(-1),
             tos: AtomicU8::new(0),
             flags: AtomicU32::new(ipf::MC_LOOP),
-            pmtudisc: AtomicU8::new(crate::net::ipv4::pmtu::WANT),
+            pmtudisc: AtomicU8::new(pmtu::WANT),
             mc_ttl: AtomicU8::new(1),
             id: AtomicU16::new(crate::random::get_random_u32() as u16),
             opt: Mutex::new(None),
         }
     }
+}
+
+/// The packet priority of a TOS (Linux rt_tos2priority, ip_tos2prio):
+/// best effort, bulk, interactive or interactive bulk
+pub fn rt_tos2priority(tos: u8) -> u32 {
+    [0, 2, 6, 4][usize::from(tos >> 3 & 3)]
 }
 
 impl Inet {
@@ -183,6 +193,30 @@ impl Inet {
         self.pmtudisc.load(Ordering::Acquire)
     }
 
+    /// It takes path MTUs from ICMP (Linux ip_sk_accept_pmtu)
+    pub fn accept_pmtu(&self) -> bool {
+        !matches!(self.pmtudisc(), pmtu::INTERFACE | pmtu::OMIT)
+    }
+
+    /// Frag needed or a redirect for a packet of the datagram or raw
+    /// socket `sk`: teach its route to the quoted destination (Linux
+    /// ipv4_sk_update_pmtu, ipv4_sk_redirect; with no route cached,
+    /// always its __ipv4_sk_update_pmtu); nothing for another error
+    pub fn update_route(&self, sk: &Sock, e: &IcmpErr<'_>) {
+        if !(e.redirect() || e.frag_needed() && self.accept_pmtu()) {
+            return;
+        }
+        // Linux __build_flow_key
+        let proto = if self.flag(ipf::HDRINCL) {
+            IPPROTO_RAW
+        } else {
+            u8::try_from(sk.protocol).unwrap_or(0)
+        };
+        let mut k = sk.out_key(proto, 0, 0);
+        k.tos = self.tos() & 0xfc;
+        route::learn(&sk.net, e, sk.bound_dev_if(), &k);
+    }
+
     /// It may bind an address that is not local (Linux
     /// inet_can_nonlocal_bind: IP_FREEBIND or IP_TRANSPARENT)
     pub fn nonlocal_bind(&self) -> bool {
@@ -210,12 +244,17 @@ impl Inet {
     /// IP parameters of the next packet (Linux ip_select_ident_segs:
     /// a connected socket numbers its packets from its own counter)
     pub fn params(&self) -> IpParams {
+        self.params_segs(1)
+    }
+
+    /// `params` for an skb that stands for `segs` packets
+    pub fn params_segs(&self, segs: u16) -> IpParams {
         let connected = !self.get().daddr.is_unspecified();
         IpParams {
             tos: self.tos(),
             ttl: self.ttl(),
             pmtudisc: self.pmtudisc(),
-            id: connected.then(|| self.id.fetch_add(1, Ordering::Relaxed)),
+            id: connected.then(|| self.next_ids(segs)),
             icmp_type: None,
             confirm: false,
             anysrc: self.anysrc(),
@@ -223,6 +262,11 @@ impl Inet {
             mark: 0,
             uid: 0,
         }
+    }
+
+    /// The first of the next `n` IP IDs of a connected socket
+    pub fn next_ids(&self, n: u16) -> u16 {
+        self.id.fetch_add(n, Ordering::Relaxed)
     }
 
     /// A child (accept) inherits the options of its listener
@@ -283,7 +327,10 @@ impl Inet {
                     // ECN bits belong to TCP
                     t = (t & !3) | (self.tos() & 3);
                 }
-                self.tos.store(t, Ordering::Release);
+                // Linux __ip_sock_set_tos
+                if self.tos.swap(t, Ordering::AcqRel) != t {
+                    sk.priority.store(rt_tos2priority(t), Ordering::Release);
+                }
             }
             IP_TTL => {
                 let t = v.int_or_byte()?;
@@ -330,6 +377,9 @@ impl Inet {
             IP_TRANSPARENT => i32::from(self.flag(ipf::TRANSPARENT)),
             IP_RECVOPTS => i32::from(self.flag(ipf::RECVOPTS)),
             IP_RETOPTS => i32::from(self.flag(ipf::RETOPTS)),
+            // Linux: inet_num, which is the local port but for a raw
+            // socket (`raw`)
+            IP_PROTOCOL => i32::from(self.get().sport),
             // Linux: the options as given (ip_options_undo), cut to the
             // buffer
             IP_OPTIONS => {
@@ -371,7 +421,7 @@ impl Inet {
         let Some(skb) = skb.filter(|s| s.ip_opt.optlen != 0) else {
             return;
         };
-        let Some(h) = skb.network_packet() else {
+        let Some(h) = skb.network_view().map(|v| v.head()) else {
             return;
         };
         let n = usize::from(skb.ip_opt.optlen);

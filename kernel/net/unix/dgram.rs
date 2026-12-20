@@ -133,7 +133,7 @@ enum Tx {
 
 /// Linux unix_dgram_sendmsg
 pub fn sendmsg(s: &UnixSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, KernelError> {
-    let mut scm = Scm::parse(&m.control)?;
+    let mut scm = Scm::parse(&m.control, true)?;
     if flags & MSG_OOB != 0 {
         return Err(KernelError::OperationNotSupported);
     }
@@ -146,8 +146,8 @@ pub fn sendmsg(s: &UnixSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, K
         return Err(KernelError::MessageTooLong);
     }
     let nonblock = flags & MSG_DONTWAIT != 0;
+    s.wmem_wait(nonblock)?;
     let mut timeo = s.sk.snd_timeo(nonblock);
-    s.wmem_wait(&mut timeo)?;
     let mut skb = unix_skb(&s.arc(), m.data.take(len)?)?;
     {
         let raw = Arc::get_mut(&mut skb).expect("unix_dgram: unshared skb");
@@ -228,6 +228,9 @@ fn try_send(
         }
         if rcv_shut(other) {
             return Err(KernelError::BrokenPipe);
+        }
+        if let Some(m) = skb.as_deref() {
+            other.takes(m)?;
         }
         if other.id() != s.id() && !is(&g, s) && other.recvq_full() {
             return Ok(Tx::Full);

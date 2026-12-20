@@ -178,6 +178,12 @@ impl crate::arch::UserRegs for PtRegs {
             _ => self.rax = crate::util::error::KernelError::Interrupted.sysret() as u64,
         }
     }
+
+    /// (Linux get_nr_restart_syscall)
+    fn restart_block(&mut self) {
+        self.orig_rax = syscall::SYS_RESTART_SYSCALL;
+        self.restart_syscall();
+    }
 }
 
 impl PtRegs {

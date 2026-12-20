@@ -4,7 +4,7 @@
 //! the mapped ring (the user-space fast path, io_getevents only to
 //! sleep)
 
-use super::{Ctx, IOCB_CMD_PREAD, IoEvent, Iocb, iocb};
+use super::{Ctx, IOCB_CMD_PREAD, IoEvent, Iocb};
 use crate::blk::dio_bench::{line, now_ns};
 use crate::uring::dio::Buf;
 
@@ -30,18 +30,21 @@ fn run(fd: i32, qd: usize, ring: bool) -> i64 {
     let Ok(b) = Buf::new(qd * 4096) else {
         return -2;
     };
-    let mut cbs = [Iocb::default(); MAXQD];
+    let mut cbs = core::array::from_fn(|_| Iocb::default());
     let mut x = 777u32;
     let mut issue = |c: &Ctx, slot: usize, cbs: &mut [Iocb; MAXQD]| {
-        cbs[slot] = iocb(
-            IOCB_CMD_PREAD,
-            fd,
-            b.addr(slot * 4096),
-            4096,
-            next_off(&mut x) as i64,
-            slot as u64,
-        );
-        c.submit(&[&cbs[slot] as *const Iocb])
+        // SAFETY: `b` outlives the request, awaited below
+        cbs[slot] = unsafe {
+            Iocb::mem(
+                IOCB_CMD_PREAD,
+                fd,
+                b.addr(slot * 4096),
+                4096,
+                next_off(&mut x) as i64,
+                slot as u64,
+            )
+        };
+        c.submit(&[&cbs[slot]])
     };
     let t = now_ns();
     let (mut sent, mut done) = (0u64, 0u64);

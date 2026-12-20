@@ -55,6 +55,8 @@ pub const SYS_PIPE: u64 = 22;
 pub const SYS_POLL: u64 = 7;
 /// ppoll(fds, nfds, tmo_p, sigmask, sigsetsize)
 pub const SYS_PPOLL: u64 = 271;
+/// restart_syscall()
+pub const SYS_RESTART_SYSCALL: u64 = 219;
 /// select(nfds, readfds, writefds, exceptfds, timeout)
 pub const SYS_SELECT: u64 = 23;
 /// pselect6(nfds, readfds, writefds, exceptfds, timeout, sigmask)
@@ -1084,6 +1086,7 @@ pub fn sys_of(nr: u64) -> Option<Sys> {
         SYS_PIPE2 => Sys::Pipe2,
         SYS_PIVOT_ROOT => Sys::PivotRoot,
         SYS_PPOLL => Sys::Ppoll,
+        SYS_RESTART_SYSCALL => Sys::RestartSyscall,
         SYS_PRCTL => Sys::Prctl,
         SYS_PREAD64 => Sys::Pread64,
         SYS_PREADV => Sys::Preadv,

@@ -13,6 +13,7 @@
 
 use crate::harness::{T, pass};
 use crate::helpers::{add_fails, fail_count, print, print_num, println};
+use core::ffi::CStr;
 use hk_syscall::{
     MEMBARRIER_CMD_FLAG_CPU, MEMBARRIER_CMD_GET_REGISTRATIONS, MEMBARRIER_CMD_GLOBAL,
     MEMBARRIER_CMD_GLOBAL_EXPEDITED, MEMBARRIER_CMD_PRIVATE_EXPEDITED,
@@ -52,13 +53,13 @@ fn test_fadvise_ramfs() {
     let c = sys_fadvise64(fd, 1, i64::MAX, 4);
     let d = sys_sync_file_range(fd, 1, i64::MAX - 1, 2);
     let mut back = [0u8; 8192];
-    let n = sys_pread64(fd, back.as_mut_ptr(), 8192, 0);
+    let n = sys_pread64(fd, &mut back, 0);
     close_both(fd, p);
     let ok = a == 0 && b == -22 && c == 0 && d == 0 && n == 8192 && back.iter().all(|&x| x == 7);
     verdict(
         b"FADVISE_DONTNEED_RAMFS",
         ok,
-        [a, b, c, d, n, back[0] as i64],
+        [a, b, c, d, n, i64::from(back[0])],
     );
 }
 
@@ -79,15 +80,11 @@ fn verdict(name: &[u8], ok: bool, got: [i64; 6]) {
 /// A temp file with 8KB written, and a pipe: (file, pipe read end)
 fn file_and_pipe() -> (i32, i32) {
     use hk_syscall::{O_CREAT, O_RDWR, O_TRUNC, sys_open, sys_pipe2, sys_pwrite64};
-    let fd = sys_open(
-        b"/tmp/sfr_test\0".as_ptr(),
-        O_CREAT | O_RDWR | O_TRUNC,
-        0o600,
-    ) as i32;
+    let fd = sys_open(c"/tmp/sfr_test", O_CREAT | O_RDWR | O_TRUNC, 0o600) as i32;
     let buf = [7u8; 8192];
-    sys_pwrite64(fd, buf.as_ptr(), 8192, 0);
+    sys_pwrite64(fd, &buf, 0);
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     hk_syscall::sys_close(p[1] as u64);
     (fd, p[0])
 }
@@ -95,7 +92,7 @@ fn file_and_pipe() -> (i32, i32) {
 fn close_both(fd: i32, p: i32) {
     hk_syscall::sys_close(fd as u64);
     hk_syscall::sys_close(p as u64);
-    hk_syscall::sys_unlink(b"/tmp/sfr_test\0".as_ptr());
+    hk_syscall::sys_unlink(c"/tmp/sfr_test");
 }
 
 /// sync_file_range (Linux ksys_sync_file_range): unknown flags, a
@@ -141,26 +138,26 @@ fn test_fadvise() {
 fn test_dirty_sysctls() {
     use crate::helpers::read_file;
     use hk_syscall::{O_WRONLY, sys_close, sys_open, sys_write};
-    let get = |p: &[u8]| {
+    let get = |p: &CStr| {
         let mut b = [0u8; 32];
         let n = read_file(p, &mut b);
         let mut v = 0i64;
         for &c in &b[..n.max(0) as usize] {
             if c.is_ascii_digit() {
-                v = v * 10 + (c - b'0') as i64;
+                v = v * 10 + i64::from(c - b'0');
             }
         }
         if n > 0 { v } else { -1 }
     };
-    let put = |p: &[u8], v: &[u8]| {
-        let fd = sys_open(p.as_ptr(), O_WRONLY, 0);
-        let r = sys_write(fd as u64, v.as_ptr(), v.len() as u64);
+    let put = |p: &CStr, v: &[u8]| {
+        let fd = sys_open(p, O_WRONLY, 0);
+        let r = sys_write(fd as u64, v);
         sys_close(fd as u64);
         r
     };
-    let ratio = b"/proc/sys/vm/dirty_ratio\0";
-    let bytes = b"/proc/sys/vm/dirty_bytes\0";
-    let (r0, b0) = (get(ratio), get(b"/proc/sys/vm/dirty_background_ratio\0"));
+    let ratio = c"/proc/sys/vm/dirty_ratio";
+    let bytes = c"/proc/sys/vm/dirty_bytes";
+    let (r0, b0) = (get(ratio), get(c"/proc/sys/vm/dirty_background_ratio"));
     let w1 = put(bytes, b"67108864\n");
     let (r1, y1) = (get(ratio), get(bytes));
     let w2 = put(ratio, b"20\n");
@@ -210,14 +207,14 @@ fn test_sync() {
 
 /// fsync() - synchronize a file's state to storage
 fn test_fsync() {
-    let fsync_file = b"/fsync_test.txt\0";
-    let fd = sys_open(fsync_file.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let fsync_file = c"/fsync_test.txt";
+    let fd = sys_open(fsync_file, O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
         print(b"FSYNC:FAIL: open returned ");
         print_num(fd);
     } else {
         // Write some data
-        sys_write(fd as u64, b"fsync test data".as_ptr(), 15);
+        sys_write(fd as u64, b"fsync test data");
 
         // Call fsync on the fd
         let ret = sys_fsync(fd as i32);
@@ -228,7 +225,7 @@ fn test_fsync() {
             print_num(ret);
         }
         sys_close(fd as u64);
-        sys_unlink(fsync_file.as_ptr());
+        sys_unlink(fsync_file);
     }
 }
 
@@ -246,14 +243,14 @@ fn test_fsync_ebadf() {
 
 /// fdatasync() - synchronize file data to storage
 fn test_fdatasync() {
-    let fdatasync_file = b"/fdatasync_test.txt\0";
-    let fd = sys_open(fdatasync_file.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let fdatasync_file = c"/fdatasync_test.txt";
+    let fd = sys_open(fdatasync_file, O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
         print(b"FDATASYNC:FAIL: open returned ");
         print_num(fd);
     } else {
         // Write some data
-        sys_write(fd as u64, b"fdatasync test data".as_ptr(), 19);
+        sys_write(fd as u64, b"fdatasync test data");
 
         // Call fdatasync on the fd
         let ret = sys_fdatasync(fd as i32);
@@ -264,7 +261,7 @@ fn test_fdatasync() {
             print_num(ret);
         }
         sys_close(fd as u64);
-        sys_unlink(fdatasync_file.as_ptr());
+        sys_unlink(fdatasync_file);
     }
 }
 
@@ -282,14 +279,14 @@ fn test_fdatasync_ebadf() {
 
 /// syncfs() - synchronize filesystem containing a file
 fn test_syncfs() {
-    let syncfs_file = b"/syncfs_test.txt\0";
-    let fd = sys_open(syncfs_file.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let syncfs_file = c"/syncfs_test.txt";
+    let fd = sys_open(syncfs_file, O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
         print(b"SYNCFS:FAIL: open returned ");
         print_num(fd);
     } else {
         // Write some data
-        sys_write(fd as u64, b"syncfs test data".as_ptr(), 16);
+        sys_write(fd as u64, b"syncfs test data");
 
         // Call syncfs on the fd
         let ret = sys_syncfs(fd as i32);
@@ -300,7 +297,7 @@ fn test_syncfs() {
             print_num(ret);
         }
         sys_close(fd as u64);
-        sys_unlink(syncfs_file.as_ptr());
+        sys_unlink(syncfs_file);
     }
 }
 
@@ -381,8 +378,10 @@ fn test_membarrier_reg() {
         t.eq(
             b"regs sync",
             sys_membarrier(MEMBARRIER_CMD_GET_REGISTRATIONS, 0, 0),
-            (MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
-                | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE) as i64,
+            i64::from(
+                MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
+                    | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE,
+            ),
         );
         t.eq(
             b"reg global",
@@ -399,9 +398,11 @@ fn test_membarrier_reg() {
             sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0),
             0,
         );
-        let all = (MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED
-            | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
-            | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE) as i64;
+        let all = i64::from(
+            MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED
+                | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
+                | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE,
+        );
         t.eq(
             b"regs all",
             sys_membarrier(MEMBARRIER_CMD_GET_REGISTRATIONS, 0, 0),
@@ -413,13 +414,13 @@ fn test_membarrier_reg() {
             sys_exit(if r == all { 0 } else { 1 });
         }
         let mut st = 0i32;
-        sys_wait4(c, &mut st, 0, 0);
-        t.eq(b"fork inherits", st as i64, 0);
+        sys_wait4(c, Some(&mut st), 0, None);
+        t.eq(b"fork inherits", i64::from(st), 0);
         t.done();
-        sys_exit((fail_count() - before).min(255) as u64);
+        sys_exit(u64::from((fail_count() - before).min(255)));
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     add_fails(((st >> 8) & 0xff) as u32);
 }
 
@@ -474,8 +475,8 @@ fn test_membarrier() {
 /// Test: readahead() - file readahead syscall
 fn test_readahead() {
     // Create a test file first
-    let readahead_file = b"/readahead_test.txt\0";
-    let fd = sys_open(readahead_file.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let readahead_file = c"/readahead_test.txt";
+    let fd = sys_open(readahead_file, O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
         print(b"READAHEAD:FAIL: open for write returned ");
         print_num(fd);
@@ -484,15 +485,15 @@ fn test_readahead() {
 
     // Write some data
     let test_data = b"This is test data for readahead syscall testing.";
-    sys_write(fd as u64, test_data.as_ptr(), test_data.len() as u64);
+    sys_write(fd as u64, test_data);
     sys_close(fd as u64);
 
     // Reopen for reading
-    let fd = sys_open(readahead_file.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(readahead_file, O_RDONLY, 0);
     if fd < 0 {
         print(b"READAHEAD:FAIL: open for read returned ");
         print_num(fd);
-        sys_unlink(readahead_file.as_ptr());
+        sys_unlink(readahead_file);
         return;
     }
 
@@ -502,7 +503,7 @@ fn test_readahead() {
         print(b"READAHEAD:FAIL: readahead returned ");
         print_num(ret);
         sys_close(fd as u64);
-        sys_unlink(readahead_file.as_ptr());
+        sys_unlink(readahead_file);
         return;
     }
 
@@ -513,11 +514,11 @@ fn test_readahead() {
         print(b"READAHEAD:FAIL: expected -9 for bad fd, got ");
         print_num(ret);
         sys_close(fd as u64);
-        sys_unlink(readahead_file.as_ptr());
+        sys_unlink(readahead_file);
         return;
     }
 
     sys_close(fd as u64);
-    sys_unlink(readahead_file.as_ptr());
+    sys_unlink(readahead_file);
     pass(b"READAHEAD");
 }

@@ -170,30 +170,29 @@ impl TcpCb {
     /// `rcv_ssthresh` starts at
     pub(super) fn select_initial_window(&mut self, space: i64, mss: u32, wscale_ok: bool) {
         let w = initial_window(space, mss, wscale_ok, self.window_clamp, self.cfg.rmem_max);
-        let rcv_wnd = w.rcv_wnd;
-        self.rcv_wscale = w.wscale;
-        self.window_clamp = w.clamp;
+        self.set_initial_window(w.rcv_wnd, w.wscale, w.clamp);
+    }
+
+    /// Offer `wnd` first, scaled by `wscale`, at most `clamp`
+    pub(super) fn set_initial_window(&mut self, wnd: u32, wscale: u8, clamp: u32) {
+        self.rcv_wscale = wscale;
+        self.window_clamp = clamp;
         self.rcv_wup = 0;
-        self.rcv_adv = rcv_wnd;
-        self.rcv_ssthresh = rcv_wnd;
+        self.rcv_adv = wnd;
+        self.rcv_mwnd_seq = wnd;
+        self.rcv_ssthresh = wnd;
     }
 
-    /// The initial window of an opening connection (Linux
-    /// tcp_connect_init, tcp_openreq_init_rwin): a fixed SO_RCVBUF
-    /// bounds the clamp; our MSS less the timestamp option bytes
+    /// The initial window of a connecting socket (Linux
+    /// tcp_connect_init): a fixed SO_RCVBUF bounds the clamp; our MSS
     /// rounds it
-    pub(super) fn init_rwin(&mut self, ts: bool) {
-        self.init_rwin_mss(self.adv_mss - if ts { super::cb::TS_LEN } else { 0 });
-    }
-
-    /// `init_rwin` rounded to `mss` (cookie_v4_check: the request's)
-    pub(super) fn init_rwin_mss(&mut self, mss: u32) {
+    pub(super) fn init_rwin(&mut self) {
         let full = self.full_space();
         if self.userlocks & RCVBUF_LOCK != 0 && (self.window_clamp > full || self.window_clamp == 0)
         {
             self.window_clamp = full;
         }
-        self.select_initial_window(i64::from(full), mss, self.wscale_ok);
+        self.select_initial_window(i64::from(full), self.adv_mss, self.wscale_ok);
     }
 
     /// Linux tcp_init_buffer_space (from tcp_init_transfer): the clamp
@@ -290,10 +289,8 @@ impl TcpCb {
     }
 
     /// Linux tcp_rcv_space_adjust (after the reader copied): once per
-    /// receive RTT, a reader that took more than last time gets a
-    /// buffer for twice that plus sixteen segments, grown with the
-    /// sender's rate (tcp_moderate_rcvbuf, no fixed SO_RCVBUF, at most
-    /// tcp_rmem[2]); the clamp follows
+    /// receive RTT, a reader that took more than last time, what it left
+    /// queued not counted, gets a buffer for it (`rcvbuf_grow`)
     pub(super) fn rcv_space_adjust(&mut self) {
         self.tick(self.clock);
         let time = self.tcp_mstamp.saturating_sub(self.rcvq_space.time);
@@ -301,12 +298,11 @@ impl TcpCb {
         if time < u64::from(rtt >> 3) || rtt == 0 {
             return;
         }
+        let inq = self.rcv_nxt.wrapping_sub(self.copied_seq);
         let copied = self.copied_seq.wrapping_sub(self.rcvq_space.seq);
-        if copied > self.rcvq_space.space {
-            if self.cfg.moderate_rcvbuf && self.userlocks & RCVBUF_LOCK == 0 {
-                self.rcvbuf_grow(copied);
-            }
-            self.rcvq_space.space = copied;
+        let copied = copied.wrapping_sub(inq) as i32;
+        if copied > self.rcvq_space.space as i32 {
+            self.rcvbuf_grow(copied as u32);
         }
         self.rcvq_space.seq = self.copied_seq;
         self.rcvq_space.time = self.tcp_mstamp;
@@ -319,19 +315,46 @@ impl TcpCb {
         self.rcvq_space.space = self.rcvq_space.space.min(self.window_clamp);
     }
 
-    /// tcp_rcv_space_adjust's growth for `copied` bytes in an RTT
-    pub(super) fn rcvbuf_grow(&mut self, copied: u32) {
-        let space = u64::from(self.rcvq_space.space.max(1));
-        let mut rcvwin = (u64::from(copied) << 1) + 16 * u64::from(self.adv_mss);
-        // Linux's u64 arithmetic, which wraps on a huge `copied`
-        let grow = rcvwin.wrapping_mul(u64::from(copied) - space) / space;
-        rcvwin = rcvwin.wrapping_add(grow << 1);
+    /// Linux tcp_rcvbuf_grow: the reader takes `newval` bytes an RTT (or
+    /// data queued out of order, `newval` as before): a window of twice
+    /// that ("DRS is always one RTT late"), more as the sender's rate
+    /// grows, or over a short RTT (tcp_rcvbuf_low_rtt) in its proportion,
+    /// and what waits beyond a hole. The buffer for it, at most
+    /// tcp_rmem[2], unless SO_RCVBUF or tcp_moderate_rcvbuf 0 fixed it;
+    /// the clamp follows
+    pub(super) fn rcvbuf_grow(&mut self, newval: u32) {
+        let old = u64::from(core::mem::replace(&mut self.rcvq_space.space, newval).max(1));
+        if !self.cfg.moderate_rcvbuf || self.userlocks & RCVBUF_LOCK != 0 {
+            return;
+        }
+        let mut rcvwin = u64::from(newval) << 1;
+        let rtt = u64::from(self.rcv_rtt.rtt_us >> 3);
+        let low = u64::from(self.cfg.rcvbuf_low_rtt);
+        // Linux computes with u32 and u64 that wrap on a huge `newval`
+        rcvwin = rcvwin.wrapping_add(if rtt < low {
+            rcvwin * rtt / low
+        } else {
+            (rcvwin << 1).wrapping_mul(u64::from(newval).wrapping_sub(old)) / old
+        });
+        if let Some(end) = self.ooo.last_end() {
+            rcvwin = rcvwin.wrapping_add(u64::from(end.wrapping_sub(self.rcv_nxt)));
+        }
         let rcvbuf = self
-            .space_from_win(rcvwin)
+            .space_from_win(rcvwin & u64::from(u32::MAX))
             .min(u64::from(self.cfg.rmem_max)) as u32;
         if rcvbuf > self.rcvbuf {
             self.rcvbuf = rcvbuf;
             self.window_clamp = self.win_from_space(i64::from(rcvbuf)).max(0) as u32;
+        }
+    }
+
+    /// Linux tcp_collapse_credit_add: what the receive queues grew by
+    /// since they held `rmem` counts towards the next collapse
+    pub(super) fn collapse_credit_add(&mut self, rmem: usize) {
+        let delta = self.rmem_alloc().saturating_sub(rmem);
+        if self.collapse_credit < self.rcvbuf {
+            let delta = delta.min(u32::MAX as usize) as u32;
+            self.collapse_credit = self.collapse_credit.saturating_add(delta);
         }
     }
 
@@ -340,8 +363,7 @@ impl TcpCb {
     /// out-of-order one, its truesize counted already, as if not yet);
     /// while the buffer has room,
     /// raise `rcv_ssthresh` when skbs of this overhead would fit the
-    /// window it allows (hk's skbs are linear: truesize_adjust leaves
-    /// truesize as is)
+    /// window it allows
     pub(super) fn grow_window(&mut self, len: u32, truesize: u32, uncharged: bool) {
         // Linux grows an out-of-order skb's window before charging it
         // (skb_set_owner_r follows): its truesize is not counted yet
@@ -522,6 +544,7 @@ impl TcpCb {
                 self.window_clamp = val as u32;
             }
         }
+        self.opts.rcvlowat = val;
         val
     }
 

@@ -47,10 +47,10 @@ resident kernel from loadable hardware drivers:
 |                                                                      |
 |  Block (brd, virtio_blk, nvme)  | Net (e1000, e1000e, r8169,         |
 |                                 |      virtio_net)                   |
-|  Virtio (virtio, virtio_pci)    | SCSI (scsi_mod, sd_mod, sg)        |
+|  Virtio (virtio, virtio_pci)    | SCSI (scsi: midlayer, sd, sg)      |
 |  USB (usbcore, xhci_hcd,        | Filesystems (vfat, jbd2, ext4)     |
 |       usb_storage, ftdi_sio)    | Graphics (simpledrm, virtio_gpu)   |
-|  ATA (libata, libahci, ahci)    | Input (atkbd, pcspkr, usbhid,      |
+|  ATA (ata, ahci)                | Input (atkbd, pcspkr, usbhid,      |
 |                                 |        virtio_input)               |
 +----------------------------------------------------------------------+
 ```
@@ -132,8 +132,8 @@ The versioned `#[repr(C)]` kernel/driver ABI (`kernel/module/drv_abi.rs`,
 into independent Cargo workspaces with zero crate dependency from `modules/`
 on `hk-kernel`. All hardware and on-disk filesystem drivers—block (`brd`,
 `virtio_blk`, `nvme`), network (`e1000`, `e1000e`, `r8169`,
-`virtio_net`), virtio (`virtio`, `virtio_pci`), SCSI (`scsi_mod`, `sd_mod`, `sg`), ATA (`libata`,
-`libahci`, `ahci`), USB (`usbcore`, `xhci_hcd`, `usb_storage`,
+`virtio_net`), virtio (`virtio`, `virtio_pci`), SCSI (`scsi`: midlayer, `sd` and `sg`), ATA (`ata`,
+`ahci`), USB (`usbcore`, `xhci_hcd`, `usb_storage`,
 `ftdi_sio`), input (`atkbd`, `pcspkr`, `usbhid`, `virtio_input`),
 graphics (`simpledrm`, `virtio_gpu`), and filesystems (`vfat`, `jbd2`,
 `ext4`)—build and ship unconditionally as `.ko` modules under `modules/`.
@@ -214,7 +214,7 @@ a small set of audited wrappers (`kernel/arch/`, `kernel/mm/` core,
 drivers above those wrappers stay in safe Rust; see `doc/UNSAFE.md` and
 `doc/STYLE.md`.
 
-Every commit must pass `make gate` independently: formatting, warning-free
+The tip of a series must pass `make gate`: formatting, warning-free
 Clippy on `x86-64`, `aarch64`, and `lockdep`, host unit tests, and parallel
 QEMU boot suites against hk and reference Linux kernels. Phase-end gates add
 `LOCKDEP=1`, `OVERFLOW=1`, TCG runs, and multi-boot stress sweeps.

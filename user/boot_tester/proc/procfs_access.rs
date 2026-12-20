@@ -4,16 +4,20 @@
 //! CAP_SYS_PTRACE.
 
 use crate::harness::verdict;
+use crate::path::Path;
+use crate::thread::Thread;
+use core::ffi::CStr;
+use core::sync::atomic::{AtomicU64, Ordering};
 use hk_syscall::{
-    O_DIRECTORY, O_NOFOLLOW, O_PATH, O_RDONLY, Timespec, sys_close, sys_execve, sys_exit, sys_fork,
-    sys_kill, sys_nanosleep, sys_open, sys_openat, sys_pipe2, sys_prctl, sys_pread64, sys_read,
-    sys_readlink, sys_readlinkat, sys_setresuid, sys_setuid, sys_wait4, sys_write,
+    O_DIRECTORY, O_NOFOLLOW, O_PATH, O_RDONLY, PR_SET_DUMPABLE, Timespec, sys_close, sys_execve,
+    sys_exit, sys_fork, sys_kill, sys_nanosleep, sys_open, sys_openat, sys_pipe2, sys_prctl,
+    sys_pread64, sys_read, sys_readlink, sys_readlinkat, sys_setresuid, sys_setuid, sys_wait4,
+    sys_write,
 };
 
 const EACCES: i64 = -13;
 const ESRCH: i64 = -3;
 const NOBODY: u64 = 65534;
-const PR_SET_DUMPABLE: i32 = 4;
 const SIGKILL: u32 = 9;
 
 pub fn run_tests() {
@@ -35,45 +39,17 @@ fn in_child(name: &[u8], f: fn() -> u64) {
         sys_exit(f());
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
-    verdict(name, st == 0, (st >> 8) as i64);
+    sys_wait4(pid, Some(&mut st), 0, None);
+    verdict(name, st == 0, i64::from(st >> 8));
 }
 
-/// "/proc/<pid>/<what>\0" in `buf`
-fn path<'a>(buf: &'a mut [u8; 64], pid: i64, what: &[u8]) -> &'a [u8] {
-    let mut n = 0;
-    for &c in b"/proc/" {
-        buf[n] = c;
-        n += 1;
-    }
-    let mut d = [0u8; 20];
-    let mut k = 0;
-    let mut v = pid as u64;
-    loop {
-        d[k] = b'0' + (v % 10) as u8;
-        k += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    while k > 0 {
-        k -= 1;
-        buf[n] = d[k];
-        n += 1;
-    }
-    buf[n] = b'/';
-    n += 1;
-    for &c in what {
-        buf[n] = c;
-        n += 1;
-    }
-    buf[n] = 0;
-    &buf[..=n]
+/// /proc/<pid>/<what>
+fn path(pid: i64, what: &[u8]) -> Path {
+    Path::new().with(b"/proc/").with(pid).with(b"/").with(what)
 }
 
-fn open_ret(p: &[u8], flags: u32) -> i64 {
-    let fd = sys_open(p.as_ptr(), flags, 0);
+fn open_ret(p: &CStr, flags: u32) -> i64 {
+    let fd = sys_open(p, flags, 0);
     if fd >= 0 {
         sys_close(fd as u64);
     }
@@ -82,7 +58,6 @@ fn open_ret(p: &[u8], flags: u32) -> i64 {
 
 /// root (CAP_SYS_PTRACE) reads another process's maps, exe and fd/
 fn test_root_reads_all() {
-    let mut b = [0u8; 64];
     let mut l = [0u8; 64];
     let child = sys_fork();
     if child == 0 {
@@ -90,14 +65,14 @@ fn test_root_reads_all() {
             tv_sec: 5,
             tv_nsec: 0,
         };
-        sys_nanosleep(&ts, core::ptr::null_mut());
+        sys_nanosleep(&ts, None);
         sys_exit(0);
     }
-    let maps = open_ret(path(&mut b, child, b"maps"), O_RDONLY);
-    let exe = sys_readlink(path(&mut b, child, b"exe").as_ptr(), l.as_mut_ptr(), 64);
-    let fd = open_ret(path(&mut b, child, b"fd"), O_RDONLY | O_DIRECTORY);
+    let maps = open_ret(&path(child, b"maps"), O_RDONLY);
+    let exe = sys_readlink(&path(child, b"exe"), &mut l);
+    let fd = open_ret(&path(child, b"fd"), O_RDONLY | O_DIRECTORY);
     sys_kill(child, SIGKILL);
-    sys_wait4(child, core::ptr::null_mut(), 0, 0);
+    sys_wait4(child, None, 0, None);
     let ok = maps >= 0 && exe > 0 && fd >= 0;
     verdict(
         b"PROC_ACCESS_ROOT",
@@ -118,18 +93,17 @@ fn other_uid_denied() -> u64 {
     if sys_setuid(NOBODY as u32) != 0 {
         return 1;
     }
-    let mut b = [0u8; 64];
     let mut l = [0u8; 64];
-    if open_ret(path(&mut b, 1, b"maps"), O_RDONLY) != EACCES {
+    if open_ret(&path(1, b"maps"), O_RDONLY) != EACCES {
         return 2;
     }
-    if sys_readlink(path(&mut b, 1, b"exe").as_ptr(), l.as_mut_ptr(), 64) != EACCES {
+    if sys_readlink(&path(1, b"exe"), &mut l) != EACCES {
         return 3;
     }
-    if open_ret(path(&mut b, 1, b"fd"), O_RDONLY | O_DIRECTORY) != EACCES {
+    if open_ret(&path(1, b"fd"), O_RDONLY | O_DIRECTORY) != EACCES {
         return 4;
     }
-    if open_ret(b"/proc/self/maps\0", O_RDONLY) < 0 {
+    if open_ret(c"/proc/self/maps", O_RDONLY) < 0 {
         return 5;
     }
     0
@@ -138,48 +112,44 @@ fn other_uid_denied() -> u64 {
 /// A non-dumpable process's maps are closed to its own uid
 fn test_nondumpable() {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     let a = sys_fork();
     if a == 0 {
         sys_setuid(NOBODY as u32);
         sys_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-        sys_write(p[1] as u64, b"r".as_ptr(), 1);
+        sys_write(p[1] as u64, b"r");
         let ts = Timespec {
             tv_sec: 5,
             tv_nsec: 0,
         };
-        sys_nanosleep(&ts, core::ptr::null_mut());
+        sys_nanosleep(&ts, None);
         sys_exit(0);
     }
     let mut c = [0u8; 1];
-    sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+    sys_read(p[0] as u64, &mut c);
     let b = sys_fork();
     if b == 0 {
         sys_setuid(NOBODY as u32);
-        let mut buf = [0u8; 64];
-        let r = open_ret(path(&mut buf, a, b"maps"), O_RDONLY);
+        let r = open_ret(&path(a, b"maps"), O_RDONLY);
         sys_exit(if r == EACCES { 0 } else { 1 });
     }
     let mut st = 0i32;
-    sys_wait4(b, &mut st, 0, 0);
+    sys_wait4(b, Some(&mut st), 0, None);
     sys_kill(a, SIGKILL);
-    sys_wait4(a, core::ptr::null_mut(), 0, 0);
+    sys_wait4(a, None, 0, None);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
-    verdict(b"PROC_ACCESS_NONDUMPABLE", st == 0, (st >> 8) as i64);
+    verdict(b"PROC_ACCESS_NONDUMPABLE", st == 0, i64::from(st >> 8));
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 /// Write end of the thread's "done" pipe
-static mut DONE_FD: u64 = 0;
+static DONE_FD: AtomicU64 = AtomicU64::new(0);
 
 /// The non-leader thread: the process becomes non-dumpable
 extern "C" fn undump(_: u64) -> ! {
     sys_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-    sys_write(unsafe { DONE_FD }, b"2".as_ptr(), 1);
+    sys_write(DONE_FD.load(Ordering::Relaxed), b"2");
     sys_exit(0)
 }
 
@@ -189,8 +159,7 @@ fn environ_check(pid: i64) -> i32 {
     let b = sys_fork();
     if b == 0 {
         sys_setuid(NOBODY as u32);
-        let mut buf = [0u8; 64];
-        let r = open_ret(path(&mut buf, pid, b"environ"), O_RDONLY);
+        let r = open_ret(&path(pid, b"environ"), O_RDONLY);
         sys_exit(match r {
             r if r >= 0 => 0,
             EACCES => 1,
@@ -198,7 +167,7 @@ fn environ_check(pid: i64) -> i32 {
         });
     }
     let mut st = 0i32;
-    sys_wait4(b, &mut st, 0, 0);
+    sys_wait4(b, Some(&mut st), 0, None);
     (st >> 8) & 0xff
 }
 
@@ -208,43 +177,39 @@ fn environ_check(pid: i64) -> i32 {
 fn test_thread_nondumpable() {
     let mut p = [0i32; 2];
     let mut q = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
-    sys_pipe2(q.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
+    sys_pipe2(&mut q, 0);
     let a = sys_fork();
     if a == 0 {
         sys_setuid(NOBODY as u32);
         sys_prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
-        sys_write(p[1] as u64, b"1".as_ptr(), 1);
+        sys_write(p[1] as u64, b"1");
         let mut c = [0u8; 1];
-        sys_read(q[0] as u64, c.as_mut_ptr(), 1);
-        unsafe {
-            DONE_FD = p[1] as u64;
-            let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-            CTID = 1;
-            crate::mm::fork_mm::spawn_thread(top, undump, 0, &raw mut CTID);
-        }
+        sys_read(q[0] as u64, &mut c);
+        DONE_FD.store(p[1] as u64, Ordering::Relaxed);
+        THREAD.start(undump, 0);
         let ts = Timespec {
             tv_sec: 5,
             tv_nsec: 0,
         };
-        sys_nanosleep(&ts, core::ptr::null_mut());
+        sys_nanosleep(&ts, None);
         sys_exit(0);
     }
     let mut c = [0u8; 1];
-    sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+    sys_read(p[0] as u64, &mut c);
     let before = environ_check(a);
-    sys_write(q[1] as u64, b"g".as_ptr(), 1);
-    sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+    sys_write(q[1] as u64, b"g");
+    sys_read(p[0] as u64, &mut c);
     let after = environ_check(a);
     sys_kill(a, SIGKILL);
-    sys_wait4(a, core::ptr::null_mut(), 0, 0);
+    sys_wait4(a, None, 0, None);
     for fd in [p[0], p[1], q[0], q[1]] {
         sys_close(fd as u64);
     }
     verdict(
         b"PROC_ACCESS_THREAD_NONDUMPABLE",
         before == 0 && after == 1,
-        (before * 10 + after) as i64,
+        i64::from(before * 10 + after),
     );
 }
 
@@ -254,34 +219,33 @@ fn test_thread_nondumpable() {
 fn test_suid_differs() {
     const UID: u32 = 1000;
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     let a = sys_fork();
     if a == 0 {
         sys_setresuid(UID, UID, 0);
-        sys_write(p[1] as u64, b"r".as_ptr(), 1);
+        sys_write(p[1] as u64, b"r");
         let ts = Timespec {
             tv_sec: 5,
             tv_nsec: 0,
         };
-        sys_nanosleep(&ts, core::ptr::null_mut());
+        sys_nanosleep(&ts, None);
         sys_exit(0);
     }
     let mut c = [0u8; 1];
-    sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+    sys_read(p[0] as u64, &mut c);
     let b = sys_fork();
     if b == 0 {
         sys_setuid(UID);
-        let mut buf = [0u8; 64];
-        let r = open_ret(path(&mut buf, a, b"maps"), O_RDONLY);
+        let r = open_ret(&path(a, b"maps"), O_RDONLY);
         sys_exit(if r == EACCES { 0 } else { 1 });
     }
     let mut st = 0i32;
-    sys_wait4(b, &mut st, 0, 0);
+    sys_wait4(b, Some(&mut st), 0, None);
     sys_kill(a, SIGKILL);
-    sys_wait4(a, core::ptr::null_mut(), 0, 0);
+    sys_wait4(a, None, 0, None);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
-    verdict(b"PROC_ACCESS_SUID_DIFFERS", st == 0, (st >> 8) as i64);
+    verdict(b"PROC_ACCESS_SUID_DIFFERS", st == 0, i64::from(st >> 8));
 }
 
 /// fd/ is the generic check (Linux proc_fd_permission): a dumpable
@@ -292,27 +256,26 @@ fn test_suid_differs() {
 fn test_fd_dir_generic() {
     const UID: u32 = 1000;
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     let a = sys_fork();
     if a == 0 {
         sys_setresuid(UID, UID, 0);
         sys_prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
-        sys_write(p[1] as u64, b"r".as_ptr(), 1);
+        sys_write(p[1] as u64, b"r");
         let ts = Timespec {
             tv_sec: 5,
             tv_nsec: 0,
         };
-        sys_nanosleep(&ts, core::ptr::null_mut());
+        sys_nanosleep(&ts, None);
         sys_exit(0);
     }
     let mut c = [0u8; 1];
-    sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+    sys_read(p[0] as u64, &mut c);
     let b = sys_fork();
     if b == 0 {
         sys_setuid(UID);
-        let mut buf = [0u8; 64];
-        let fd = open_ret(path(&mut buf, a, b"fd"), O_RDONLY | O_DIRECTORY);
-        let info = open_ret(path(&mut buf, a, b"fdinfo"), O_RDONLY | O_DIRECTORY);
+        let fd = open_ret(&path(a, b"fd"), O_RDONLY | O_DIRECTORY);
+        let info = open_ret(&path(a, b"fdinfo"), O_RDONLY | O_DIRECTORY);
         let code = if fd < 0 {
             1
         } else if info != EACCES {
@@ -323,12 +286,12 @@ fn test_fd_dir_generic() {
         sys_exit(code);
     }
     let mut st = 0i32;
-    sys_wait4(b, &mut st, 0, 0);
+    sys_wait4(b, Some(&mut st), 0, None);
     sys_kill(a, SIGKILL);
-    sys_wait4(a, core::ptr::null_mut(), 0, 0);
+    sys_wait4(a, None, 0, None);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
-    verdict(b"PROC_FD_DIR_GENERIC", st == 0, (st >> 8) as i64);
+    verdict(b"PROC_FD_DIR_GENERIC", st == 0, i64::from(st >> 8));
 }
 
 /// A walk in the /proc/<pid> directory of a process that is gone is
@@ -336,26 +299,21 @@ fn test_fd_dir_generic() {
 /// (proc_fdinfo_permission)
 fn test_gone_esrch() {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     let a = sys_fork();
     if a == 0 {
         sys_close(p[1] as u64);
         let mut c = [0u8; 1];
-        sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+        sys_read(p[0] as u64, &mut c);
         sys_exit(0);
     }
     sys_close(p[0] as u64);
-    let mut buf = [0u8; 64];
-    let dir = sys_open(path(&mut buf, a, b"").as_ptr(), O_RDONLY | O_DIRECTORY, 0);
-    let info = sys_open(
-        path(&mut buf, a, b"fdinfo").as_ptr(),
-        O_RDONLY | O_DIRECTORY,
-        0,
-    );
+    let dir = sys_open(&path(a, b""), O_RDONLY | O_DIRECTORY, 0);
+    let info = sys_open(&path(a, b"fdinfo"), O_RDONLY | O_DIRECTORY, 0);
     sys_close(p[1] as u64);
-    sys_wait4(a, core::ptr::null_mut(), 0, 0);
-    let r1 = sys_openat(dir as i32, b"stat\0".as_ptr(), O_RDONLY, 0);
-    let r2 = sys_openat(info as i32, b"0\0".as_ptr(), O_RDONLY, 0);
+    sys_wait4(a, None, 0, None);
+    let r1 = sys_openat(dir as i32, c"stat", O_RDONLY, 0);
+    let r2 = sys_openat(info as i32, c"0", O_RDONLY, 0);
     for fd in [dir, info, r1, r2] {
         if fd >= 0 {
             sys_close(fd as u64);
@@ -371,29 +329,23 @@ fn test_gone_esrch() {
 /// (Linux), never the new one
 fn test_maps_after_exec() {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     let a = sys_fork();
     if a == 0 {
         let mut c = [0u8; 1];
-        sys_read(p[0] as u64, c.as_mut_ptr(), 1);
-        let argv: [*const u8; 2] = [b"boot_tester2\0".as_ptr(), core::ptr::null()];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        sys_execve(
-            b"/bin/boot_tester2\0".as_ptr(),
-            argv.as_ptr(),
-            envp.as_ptr(),
-        );
+        sys_read(p[0] as u64, &mut c);
+        let argv = [c"boot_tester2"];
+        sys_execve(c"/bin/boot_tester2", &argv, &[]);
         sys_exit(99);
     }
-    let mut b = [0u8; 64];
-    let fd = sys_open(path(&mut b, a, b"maps").as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(&path(a, b"maps"), O_RDONLY, 0);
     let mut before = [0u8; 2048];
-    let n1 = sys_pread64(fd as i32, before.as_mut_ptr(), before.len() as u64, 0);
-    sys_write(p[1] as u64, b"x".as_ptr(), 1);
+    let n1 = sys_pread64(fd as i32, &mut before, 0);
+    sys_write(p[1] as u64, b"x");
     let mut st = 0i32;
-    sys_wait4(a, &mut st, 0, 0);
+    sys_wait4(a, Some(&mut st), 0, None);
     let mut after = [0u8; 2048];
-    let n2 = sys_pread64(fd as i32, after.as_mut_ptr(), after.len() as u64, 0);
+    let n2 = sys_pread64(fd as i32, &mut after, 0);
     sys_close(fd as u64);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
@@ -417,22 +369,22 @@ fn fd_link_access() -> u64 {
     }
     let mut p = [0i32; 2];
     let mut q = [0i32; 2];
-    if sys_pipe2(p.as_mut_ptr(), 0) != 0 || sys_pipe2(q.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut p, 0) != 0 || sys_pipe2(&mut q, 0) != 0 {
         return 2;
     }
     let a = sys_fork();
     if a == 0 {
         let mut c = [0u8; 1];
-        sys_write(p[1] as u64, b"r".as_ptr(), 1);
-        sys_read(q[0] as u64, c.as_mut_ptr(), 1);
+        sys_write(p[1] as u64, b"r");
+        sys_read(q[0] as u64, &mut c);
         sys_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-        sys_write(p[1] as u64, b"d".as_ptr(), 1);
-        sys_read(q[0] as u64, c.as_mut_ptr(), 1);
+        sys_write(p[1] as u64, b"d");
+        sys_read(q[0] as u64, &mut c);
         sys_exit(0);
     }
     let r = fd_link_steps(a, p[0], q[1]);
     sys_kill(a, SIGKILL);
-    sys_wait4(a, core::ptr::null_mut(), 0, 0);
+    sys_wait4(a, None, 0, None);
     r
 }
 
@@ -440,35 +392,34 @@ fn fd_link_access() -> u64 {
 /// on `rd` and waits on `wr`
 fn fd_link_steps(a: i64, rd: i32, wr: i32) -> u64 {
     let mut c = [0u8; 1];
-    let mut b = [0u8; 64];
     let mut l = [0u8; 64];
-    if sys_read(rd as u64, c.as_mut_ptr(), 1) != 1 {
+    if sys_read(rd as u64, &mut c) != 1 {
         return 3;
     }
-    if open_ret(path(&mut b, a, b"fd"), O_RDONLY | O_DIRECTORY) < 0 {
+    if open_ret(&path(a, b"fd"), O_RDONLY | O_DIRECTORY) < 0 {
         return 4;
     }
-    if sys_readlink(path(&mut b, a, b"fd/0").as_ptr(), l.as_mut_ptr(), 64) <= 0 {
+    if sys_readlink(&path(a, b"fd/0"), &mut l) <= 0 {
         return 5;
     }
     // A handle on the link itself, kept past the fd/ check
-    let h = sys_open(path(&mut b, a, b"fd/0").as_ptr(), O_PATH | O_NOFOLLOW, 0) as i32;
-    if h < 0 || sys_readlinkat(h, b"\0".as_ptr(), l.as_mut_ptr(), 64) <= 0 {
+    let h = sys_open(&path(a, b"fd/0"), O_PATH | O_NOFOLLOW, 0) as i32;
+    if h < 0 || sys_readlinkat(h, c"", &mut l) <= 0 {
         return 9;
     }
     // The target turns non-dumpable
-    sys_write(wr as u64, b"g".as_ptr(), 1);
-    if sys_read(rd as u64, c.as_mut_ptr(), 1) != 1 {
+    sys_write(wr as u64, b"g");
+    if sys_read(rd as u64, &mut c) != 1 {
         return 6;
     }
-    if sys_readlink(path(&mut b, a, b"fd/0").as_ptr(), l.as_mut_ptr(), 64) != EACCES {
+    if sys_readlink(&path(a, b"fd/0"), &mut l) != EACCES {
         return 7;
     }
-    if open_ret(path(&mut b, a, b"fd"), O_RDONLY | O_DIRECTORY) != EACCES {
+    if open_ret(&path(a, b"fd"), O_RDONLY | O_DIRECTORY) != EACCES {
         return 8;
     }
     // Each read of the link rechecks access (Linux proc_fd_access_allowed)
-    let r = sys_readlinkat(h, b"\0".as_ptr(), l.as_mut_ptr(), 64);
+    let r = sys_readlinkat(h, c"", &mut l);
     sys_close(h as u64);
     if r != EACCES {
         return 10;

@@ -22,20 +22,19 @@
 
 use crate::harness::report_step;
 use crate::proc::sysctl::{read_file, write_file};
-use core::ptr;
+use core::ffi::CStr;
 use hk_syscall::{
-    O_RDONLY, RLIM_INFINITY, RLIMIT_NOFILE, RLimit, sys_close, sys_dup3, sys_exit, sys_fcntl,
-    sys_fork, sys_getrlimit, sys_open, sys_prlimit64, sys_setrlimit, sys_wait4,
+    F_DUPFD, F_GETFD, O_RDONLY, RLIM_INFINITY, RLIMIT_NOFILE, RLimit, sys_close, sys_dup3,
+    sys_exit, sys_fcntl, sys_fork, sys_getrlimit, sys_open, sys_prlimit64, sys_setrlimit,
+    sys_wait4,
 };
 
-const PATH: &[u8] = b"/proc/sys/fs/nr_open\0";
+const PATH: &CStr = c"/proc/sys/fs/nr_open";
 const DEFAULT: u64 = 1048576;
 const EBADF: i64 = -9;
 const EINVAL: i64 = -22;
 const EMFILE: i64 = -24;
 const EPERM: i64 = -1;
-const F_DUPFD: i32 = 0;
-const F_GETFD: i32 = 1;
 
 pub fn run_tests() {
     report_step(b"NR_OPEN_DEFAULT", default());
@@ -55,7 +54,7 @@ fn nr_open() -> i64 {
         if !c.is_ascii_digit() {
             break;
         }
-        v = v.max(0) * 10 + (c - b'0') as i64;
+        v = v.max(0) * 10 + i64::from(c - b'0');
     }
     v
 }
@@ -80,7 +79,7 @@ fn default() -> i64 {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    if sys_prlimit64(1, RLIMIT_NOFILE, ptr::null(), &mut r) != 0 {
+    if sys_prlimit64(1, RLIMIT_NOFILE, None, Some(&mut r)) != 0 {
         return 2;
     }
     if r.rlim_cur != 1024 || r.rlim_max != 4096 {
@@ -121,7 +120,7 @@ fn rlimit() -> i64 {
         1
     } else if set_nofile(1024, RLIM_INFINITY) != EPERM {
         2
-    } else if sys_prlimit64(0, RLIMIT_NOFILE, &over, ptr::null_mut()) != EPERM {
+    } else if sys_prlimit64(0, RLIMIT_NOFILE, Some(&over), None) != EPERM {
         3
     } else if set_nofile(DEFAULT, DEFAULT) != 0 {
         4
@@ -138,7 +137,7 @@ fn alloc() -> i64 {
         rlim_max: 0,
     };
     sys_getrlimit(RLIMIT_NOFILE, &mut old);
-    let fd = sys_open(b"/\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/", O_RDONLY, 0);
     if fd < 0 || set_nofile(DEFAULT, DEFAULT) != 0 {
         sys_close(fd as u64);
         return 1;
@@ -176,7 +175,7 @@ fn dup3_rlimit() -> i64 {
         rlim_max: 0,
     };
     sys_getrlimit(RLIMIT_NOFILE, &mut old);
-    let fd = sys_open(b"/\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/", O_RDONLY, 0);
     if fd < 0 || sys_dup3(fd as i32, 100, 0) != 100 {
         sys_close(fd as u64);
         return 1;
@@ -202,7 +201,7 @@ fn dup3_rlimit() -> i64 {
 fn fd_size() -> i64 {
     const KEY: &[u8] = b"FDSize:";
     let mut b = [0u8; 4096];
-    let n = read_file(b"/proc/self/status\0", &mut b).max(0) as usize;
+    let n = read_file(c"/proc/self/status", &mut b).max(0) as usize;
     let Some(at) = b[..n].windows(KEY.len()).position(|w| w == KEY) else {
         return -1;
     };
@@ -214,7 +213,7 @@ fn fd_size() -> i64 {
         if !c.is_ascii_digit() {
             break;
         }
-        v = v.max(0) * 10 + (c - b'0') as i64;
+        v = v.max(0) * 10 + i64::from(c - b'0');
     }
     v
 }
@@ -226,7 +225,7 @@ fn in_child(check: fn() -> i32) -> i32 {
         sys_exit(check() as u64);
     }
     let mut st = 0;
-    if pid < 0 || sys_wait4(pid, &mut st, 0, 0) != pid || st & 0x7f != 0 {
+    if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid || st & 0x7f != 0 {
         return -1;
     }
     (st >> 8) & 0xff
@@ -242,7 +241,7 @@ fn grow() -> i64 {
         rlim_max: 0,
     };
     sys_getrlimit(RLIMIT_NOFILE, &mut old);
-    let fd = sys_open(b"/\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/", O_RDONLY, 0);
     if fd < 0 || set_nofile(HIGH as u64 + 1, HIGH as u64 + 1) != 0 {
         sys_close(fd as u64);
         return 1;

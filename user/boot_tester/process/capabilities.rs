@@ -33,7 +33,7 @@ fn has_cap(cap: u32) -> bool {
         pid: 0,
     };
     let mut data: [CapUserData; 2] = [CapUserData::default(); 2];
-    sys_capget(&mut header as *mut _, data.as_mut_ptr()) == 0
+    sys_capget(&mut header, Some(&mut data)) == 0
         && data[(cap / 32) as usize].effective & (1 << (cap % 32)) != 0
 }
 
@@ -44,11 +44,11 @@ fn drop_cap(cap: u32) -> bool {
         pid: 0,
     };
     let mut data: [CapUserData; 2] = [CapUserData::default(); 2];
-    if sys_capget(&mut header as *mut _, data.as_mut_ptr()) != 0 {
+    if sys_capget(&mut header, Some(&mut data)) != 0 {
         return false;
     }
     data[(cap / 32) as usize].effective &= !(1 << (cap % 32));
-    sys_capset(&header as *const _, data.as_ptr()) == 0
+    sys_capset(&header, &data) == 0
 }
 
 /// reboot(2) needs CAP_SYS_BOOT, checked before the magic numbers
@@ -71,14 +71,14 @@ fn test_reboot_needs_cap() {
     let pid = sys_fork();
     if pid == 0 {
         let ok = drop_cap(CAP_SYS_BOOT) && reboot() == EPERM;
-        sys_exit(!ok as u64);
+        sys_exit(u64::from(!ok));
     }
     let mut status = 0;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
     if pid > 0 && status == 0 {
         pass(b"REBOOT_NEEDS_CAP");
     } else {
-        fail_num(b"REBOOT_NEEDS_CAP:FAIL: status ", status as i64);
+        fail_num(b"REBOOT_NEEDS_CAP:FAIL: status ", i64::from(status));
     }
 }
 
@@ -90,7 +90,7 @@ fn test_capget_self() {
     };
     let mut data: [CapUserData; 2] = [CapUserData::default(); 2];
 
-    let ret = sys_capget(&mut header as *mut _, data.as_mut_ptr());
+    let ret = sys_capget(&mut header, Some(&mut data));
 
     if ret != 0 {
         fail_num(b"CAPGET_SELF:FAIL: capget returned ", ret);
@@ -108,13 +108,13 @@ fn test_capget_self() {
             pass(b"CAPGET_SELF");
         } else {
             print(b"CAPGET_SELF:FAIL: expected full caps, got eff=");
-            print_num(eff_low as i64);
+            print_num(i64::from(eff_low));
             print(b"/");
-            print_num(eff_high as i64);
+            print_num(i64::from(eff_high));
             print(b" perm=");
-            print_num(perm_low as i64);
+            print_num(i64::from(perm_low));
             print(b"/");
-            print_num(perm_high as i64);
+            print_num(i64::from(perm_high));
             println(b"");
         }
     }
@@ -128,7 +128,7 @@ fn test_capget_pid_zero() {
     };
     let mut data: [CapUserData; 2] = [CapUserData::default(); 2];
 
-    let ret = sys_capget(&mut header as *mut _, data.as_mut_ptr());
+    let ret = sys_capget(&mut header, Some(&mut data));
 
     if ret == 0 {
         pass(b"CAPGET_PID_ZERO");
@@ -145,7 +145,7 @@ fn test_capget_invalid_version() {
     };
 
     // NULL datap with invalid version should return 0 and write current version
-    let ret = sys_capget(&mut header as *mut _, core::ptr::null_mut());
+    let ret = sys_capget(&mut header, None);
 
     // After the call, header.version should be set to current version
     if ret == 0 && header.version == _LINUX_CAPABILITY_VERSION_3 {
@@ -154,7 +154,7 @@ fn test_capget_invalid_version() {
         print(b"CAPGET_INVALID_VERSION:FAIL: ret=");
         print_num(ret);
         print(b" version=");
-        print_num(header.version as i64);
+        print_num(i64::from(header.version));
         println(b"");
     }
 }
@@ -168,7 +168,7 @@ fn test_capset_drop_cap() {
     };
     let mut data: [CapUserData; 2] = [CapUserData::default(); 2];
 
-    let ret = sys_capget(&mut header as *mut _, data.as_mut_ptr());
+    let ret = sys_capget(&mut header, Some(&mut data));
     if ret != 0 {
         fail_num(b"CAPSET_DROP:FAIL: initial capget returned ", ret);
         return;
@@ -180,7 +180,7 @@ fn test_capset_drop_cap() {
     data[0].effective &= !cap_mask;
 
     // Set the new capabilities
-    let ret = sys_capset(&header as *const _, data.as_ptr());
+    let ret = sys_capset(&header, &data);
     if ret != 0 {
         fail_num(b"CAPSET_DROP:FAIL: capset returned ", ret);
         return;
@@ -188,7 +188,7 @@ fn test_capset_drop_cap() {
 
     // Verify the capability was dropped
     let mut verify_data: [CapUserData; 2] = [CapUserData::default(); 2];
-    let ret = sys_capget(&mut header as *mut _, verify_data.as_mut_ptr());
+    let ret = sys_capget(&mut header, Some(&mut verify_data));
     if ret != 0 {
         fail_num(b"CAPSET_DROP:FAIL: verify capget returned ", ret);
         return;
@@ -212,7 +212,7 @@ fn test_capset_restore_fails() {
     };
     let mut data: [CapUserData; 2] = [CapUserData::default(); 2];
 
-    let ret = sys_capget(&mut header as *mut _, data.as_mut_ptr());
+    let ret = sys_capget(&mut header, Some(&mut data));
     if ret != 0 {
         fail_num(b"CAPSET_RESTORE:FAIL: capget returned ", ret);
         return;
@@ -223,7 +223,7 @@ fn test_capset_restore_fails() {
     data[0].effective |= cap_mask;
 
     // This should succeed because it's still in permitted
-    let ret = sys_capset(&header as *const _, data.as_ptr());
+    let ret = sys_capset(&header, &data);
     if ret == 0 {
         pass(b"CAPSET_RESTORE");
     } else {

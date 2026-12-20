@@ -23,6 +23,7 @@ use alloc::sync::Arc;
 
 use super::insn::*;
 use super::map::{BPF_MAX_KEY_SIZE, BpfMap, BpfMapOps, SlotAtomic};
+use crate::net::skb::data::View;
 use crate::util::error::KernelError;
 
 /// Synthetic non-zero base offset for `CONST_PTR_TO_MAP` pointers.
@@ -56,8 +57,8 @@ pub trait Env {
     fn ctx_write(&mut self, _off: usize, _src: &[u8]) -> bool {
         false
     }
-    /// Packet payload bytes for `bpf_skb_load_bytes` (`None` if unavailable).
-    fn skb_data(&self) -> Option<&[u8]> {
+    /// The packet for `bpf_skb_load_bytes` (`None` if unavailable).
+    fn skb_data(&self) -> Option<View<'_>> {
         None
     }
     /// Maps referenced by the program (`BPF_PSEUDO_MAP_FD` / `BPF_PSEUDO_MAP_VALUE`).
@@ -575,14 +576,20 @@ impl<E: Env> Vm<'_, E> {
             match to.r {
                 Region::Stack => {
                     let pkt = self.env.skb_data().ok_or(Fault::Call)?;
-                    self.stack[at..at + len].copy_from_slice(&pkt[start..start + len]);
+                    if !pkt.copy_bits(start, &mut self.stack[at..at + len]) {
+                        return Err(Fault::Mem);
+                    }
                     self.spill[(at / 8)..=((at + len - 1) / 8)].fill(Region::None);
                 }
                 Region::MapVal { map, slot } => {
                     let pkt = self.env.skb_data().ok_or(Fault::Call)?;
                     let m = self.env.maps().get(map as usize).ok_or(Fault::Mem)?;
-                    if !m.write_slot(slot, at, &pkt[start..start + len]) {
-                        return Err(Fault::Mem);
+                    let mut at = at;
+                    for d in pkt.skip(start).first(len).pieces() {
+                        if !m.write_slot(slot, at, d) {
+                            return Err(Fault::Mem);
+                        }
+                        at += d.len();
                     }
                 }
                 _ => return Err(Fault::Mem),

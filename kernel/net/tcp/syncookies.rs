@@ -13,8 +13,9 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use super::cb::{Cfg, MAX_WINDOW, SegIn};
+use super::cb::{Cfg, SegIn};
 use super::output::Tuple;
+use super::req::ReqOpts;
 
 /// Upper bits store the count (Linux COOKIEBITS)
 const COOKIEBITS: u32 = 24;
@@ -126,45 +127,6 @@ pub fn check(t: &Tuple, seq: u32, ack: u32, now: u64) -> u16 {
     MSSTAB.get(i as usize).copied().unwrap_or(0)
 }
 
-/// The options of a request a cookie's timestamp carries (Linux
-/// inet_request_sock's wscale_ok, snd_wscale, sack_ok, ecn_ok)
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ReqOpts {
-    pub ts: bool,
-    pub wscale: Option<u8>,
-    pub sack: bool,
-    pub ecn: bool,
-}
-
-/// A request a valid cookie ACK rebuilds (Linux cookie_tcp_reqsk_alloc):
-/// its options, the cookie's MSS, our timestamp offset
-pub struct Req {
-    pub r: ReqOpts,
-    pub mss: u16,
-    pub tsoff: u32,
-}
-
-impl Req {
-    /// The SYN the cookie ACK `s` stands for: a sequence number before
-    /// it (rcv_isn), the cookie's MSS, the options the timestamp
-    /// carried, the ACK's TSval to become TS.Recent (req->ts_recent)
-    pub fn syn(&self, s: &SegIn) -> SegIn {
-        let mut syn = SegIn {
-            seq: s.seq.wrapping_sub(1),
-            flags: super::cb::flags::SYN,
-            mss: Some(self.mss),
-            ws: self.r.wscale,
-            ts: s.ts.filter(|_| self.r.ts).map(|(v, _)| (v, 0)),
-            sack_perm: self.r.sack,
-            sport: s.sport,
-            dport: s.dport,
-            ..SegIn::default()
-        };
-        syn.set_len(0);
-        syn
-    }
-}
-
 /// Linux cookie_init_timestamp in ms: the clock with its low `TSBITS`
 /// replaced by the request's options, never past `now`
 pub fn init_timestamp(r: &ReqOpts, now: u64) -> u32 {
@@ -229,22 +191,10 @@ pub fn synq_no_recent_overflow(last: &AtomicU32, now: u64) -> bool {
     )
 }
 
-/// What a cookie SYN-ACK is built from: the listener's SO_RCVBUF
-/// (and whether set), its window clamp and TCP_MAXSEG, the MSS the
-/// route allows us, the timestamp offset
-pub struct Synack {
-    pub rcvbuf: u32,
-    pub rcvbuf_locked: bool,
-    pub window_clamp: u32,
-    pub user_mss: u32,
-    pub adv_mss: u32,
-    pub ts_off: u32,
-}
-
 /// The request a cookie SYN-ACK answers (Linux tcp_conn_request with
 /// want_cookie: tcp_parse_options under the sysctls, all options
 /// cleared without a timestamp, mss_clamp as TCP_MAXSEG allows, else
-/// TCP_MSS_DEFAULT; hk has no ECN)
+/// TCP_MSS_DEFAULT)
 pub fn request(syn: &SegIn, c: &Cfg, user_mss: u32) -> (ReqOpts, u16) {
     let mut mss = super::cb::MSS_DEFAULT as u16;
     if let Some(m) = syn.mss {
@@ -254,56 +204,8 @@ pub fn request(syn: &SegIn, c: &Cfg, user_mss: u32) -> (ReqOpts, u16) {
             m
         };
     }
-    if c.ts == 0 || syn.ts.is_none() {
-        return (ReqOpts::default(), mss);
-    }
-    let r = ReqOpts {
-        ts: true,
-        wscale: syn.ws.filter(|_| c.wscale),
-        sack: syn.sack_perm && c.sack,
-        ecn: false,
-    };
-    (r, mss)
-}
-
-/// The SYN-ACK of a cookie request `r` for `syn` with ISN `isn` (Linux
-/// tcp_make_synack, TCP_SYNACK_COOKIE: our MSS clamped by TCP_MAXSEG;
-/// the window and scale tcp_openreq_init_rwin picks from the listener's
-/// full space, rounded to that MSS less the timestamp option; the cookie
-/// timestamp echoing the SYN's TSval; the window unscaled)
-pub fn synack(syn: &SegIn, r: &ReqOpts, isn: u32, c: &Cfg, s: &Synack, now: u64) -> SegIn {
-    use super::buf::{DEFAULT_SCALING_RATIO, initial_window, win_from_space};
-    use super::cb::flags;
-    // As a child's (`TcpCb::set_adv_mss`)
-    let mut mss = s.adv_mss.clamp(64, 65495);
-    if s.user_mss != 0 {
-        mss = mss.min(s.user_mss);
-    }
-    let full = win_from_space(DEFAULT_SCALING_RATIO, i64::from(s.rcvbuf)).max(0) as u32;
-    let mut clamp = s.window_clamp;
-    if s.rcvbuf_locked && (clamp > full || clamp == 0) {
-        clamp = full;
-    }
-    let wmss = mss - if r.ts { super::cb::TS_LEN } else { 0 };
-    let w = initial_window(i64::from(full), wmss, r.wscale.is_some(), clamp, c.rmem_max);
-    let (ws, wnd) = (w.wscale, w.rcv_wnd.min(MAX_WINDOW));
-    let ts = syn
-        .ts
-        .filter(|_| r.ts)
-        .map(|(v, _)| (init_timestamp(r, now).wrapping_add(s.ts_off), v));
-    let mut h = SegIn {
-        seq: isn,
-        ack: syn.seq.wrapping_add(1),
-        flags: flags::SYN | flags::ACK,
-        wnd: wnd as u16,
-        mss: Some(mss.min(u32::from(u16::MAX)) as u16),
-        ws: r.wscale.map(|_| ws),
-        ts,
-        sack_perm: r.sack,
-        ..Default::default()
-    };
-    h.set_len(0);
-    h
+    let r = ReqOpts::of(syn, c);
+    (if r.ts { r } else { ReqOpts::default() }, mss)
 }
 
 #[cfg(test)]

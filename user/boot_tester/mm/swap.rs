@@ -6,10 +6,9 @@
 //! These tests focus on error handling and permission checks.
 
 use crate::helpers::{print, println};
+use core::ffi::CStr;
 use hk_syscall::{sys_swapoff, sys_swapon};
 
-#[allow(dead_code)]
-const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
 const EINVAL: i64 = -22;
 
@@ -25,9 +24,9 @@ pub fn run_tests() {
 }
 
 /// A 256-page file whose swap header says the area ends at `last_page`
-fn swap_file(path: &[u8], last_page: u32) -> bool {
+fn swap_file(path: &CStr, last_page: u32) -> bool {
     use hk_syscall::{O_CREAT, O_TRUNC, O_WRONLY, sys_close, sys_ftruncate, sys_open, sys_write};
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_TRUNC | O_WRONLY, 0o600);
+    let fd = sys_open(path, O_CREAT | O_TRUNC | O_WRONLY, 0o600);
     if fd < 0 {
         return false;
     }
@@ -36,8 +35,7 @@ fn swap_file(path: &[u8], last_page: u32) -> bool {
     hdr[1024..1028].copy_from_slice(&1u32.to_ne_bytes());
     hdr[1028..1032].copy_from_slice(&last_page.to_ne_bytes());
     hdr[4086..].copy_from_slice(b"SWAPSPACE2");
-    let ok = sys_write(fd as u64, hdr.as_ptr(), 4096) == 4096
-        && sys_ftruncate(fd as i32, 256 * 4096) == 0;
+    let ok = sys_write(fd as u64, &hdr) == 4096 && sys_ftruncate(fd as i32, 256 * 4096) == 0;
     sys_close(fd as u64);
     ok
 }
@@ -46,19 +44,19 @@ fn swap_file(path: &[u8], last_page: u32) -> bool {
 /// and no bmap, EINVAL), whatever its header says
 fn test_swapon_size() {
     use crate::helpers::print_num as num;
-    let path = b"/tmp/size_swap\0";
+    let path = c"/tmp/size_swap";
     let mut got = [0i64; 2];
     for (i, last) in [0u32, 255].into_iter().enumerate() {
         got[i] = if swap_file(path, last) {
-            sys_swapon(path.as_ptr(), 0)
+            sys_swapon(path, 0)
         } else {
             -1000
         };
         if got[i] == 0 {
-            sys_swapoff(path.as_ptr());
+            sys_swapoff(path);
         }
     }
-    hk_syscall::sys_unlink(path.as_ptr());
+    hk_syscall::sys_unlink(path);
     let ok = got.iter().all(|&g| g == EINVAL);
     print(b"SWAPON_SIZE");
     if ok {
@@ -76,8 +74,8 @@ fn test_swapon_size() {
 /// Test: swapon on non-existent path returns ENOENT
 fn test_swapon_enoent() {
     print(b"  swapon ENOENT: ");
-    let path = b"/nonexistent_swap\0";
-    let ret = sys_swapon(path.as_ptr(), 0);
+    let path = c"/nonexistent_swap";
+    let ret = sys_swapon(path, 0);
     if ret == ENOENT {
         println(b"PASS");
     } else {
@@ -92,7 +90,7 @@ fn test_swapon_enoent() {
 /// capability check and the path lookup, so not ENOENT here)
 fn test_swapon_bad_flags() {
     print(b"  swapon bad flags: ");
-    let ret = sys_swapon(b"/nonexistent_swap\0".as_ptr(), 0x8_0000);
+    let ret = sys_swapon(c"/nonexistent_swap", 0x8_0000);
     if ret == EINVAL {
         println(b"PASS");
     } else {
@@ -106,8 +104,8 @@ fn test_swapon_bad_flags() {
 /// on an existing non-swap file EINVAL
 fn test_swapoff_einval() {
     print(b"  swapoff EINVAL: ");
-    let missing = sys_swapoff(b"/nonexistent_swap\0".as_ptr());
-    let ret = sys_swapoff(b"/test.txt\0".as_ptr());
+    let missing = sys_swapoff(c"/nonexistent_swap");
+    let ret = sys_swapoff(c"/test.txt");
     if missing == -2 && ret == EINVAL {
         println(b"PASS");
     } else {
@@ -125,10 +123,10 @@ fn test_swapon_invalid_header() {
     // Create a file with invalid swap header
     use hk_syscall::{O_CREAT, O_WRONLY, sys_close, sys_open, sys_write};
 
-    let path = b"/tmp/invalid_swap\0";
+    let path = c"/tmp/invalid_swap";
 
     // Create file with invalid content
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_WRONLY, 0o644);
+    let fd = sys_open(path, O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
         println(b"SKIP (cannot create file)");
         return;
@@ -136,11 +134,11 @@ fn test_swapon_invalid_header() {
 
     // Write some garbage data
     let garbage = [0u8; 4096];
-    sys_write(fd as u64, garbage.as_ptr(), garbage.len() as u64);
+    sys_write(fd as u64, &garbage);
     sys_close(fd as u64);
 
     // Try to swapon on it - should fail with EINVAL due to missing magic
-    let ret = sys_swapon(path.as_ptr(), 0);
+    let ret = sys_swapon(path, 0);
     if ret == EINVAL {
         println(b"PASS");
     } else {
@@ -150,7 +148,7 @@ fn test_swapon_invalid_header() {
     }
 
     // Cleanup
-    hk_syscall::sys_unlink(path.as_ptr());
+    hk_syscall::sys_unlink(path);
 }
 
 fn print_num(n: i64) {

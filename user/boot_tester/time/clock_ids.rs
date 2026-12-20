@@ -19,6 +19,7 @@
 //!   timerfd fires), timerfd on monotonic_raw is EINVAL
 
 use crate::helpers::{print, print_num, println};
+use crate::thread::Thread;
 use hk_syscall::{
     ITimerSpec, SigEvent, Timespec, sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep,
     sys_close, sys_exit, sys_fork, sys_getpid, sys_kill, sys_read, sys_timer_create,
@@ -68,7 +69,7 @@ fn now(id: i32) -> Result<i64, i64> {
         tv_nsec: 0,
     };
     match sys_clock_gettime(id, &mut ts) {
-        0 => Ok(ts.tv_sec * SEC + ts.tv_nsec as i64),
+        0 => Ok(ts.tv_sec * SEC + ts.tv_nsec),
         e => Err(e),
     }
 }
@@ -78,8 +79,8 @@ fn res(id: i32) -> Result<i64, i64> {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    match sys_clock_getres(id, &mut ts) {
-        0 => Ok(ts.tv_sec * SEC + ts.tv_nsec as i64),
+    match sys_clock_getres(id, Some(&mut ts)) {
+        0 => Ok(ts.tv_sec * SEC + ts.tv_nsec),
         e => Err(e),
     }
 }
@@ -102,21 +103,21 @@ fn get() {
     ];
     for id in hres {
         if now(id).is_err() {
-            return report(n, b"gettime", id as i64);
+            return report(n, b"gettime", i64::from(id));
         }
         if res(id) != Ok(1) {
-            return report(n, b"hres getres", id as i64);
+            return report(n, b"hres getres", i64::from(id));
         }
     }
     for id in [REALTIME_COARSE, MONOTONIC_COARSE] {
         let r = res(id).unwrap_or(0);
         if now(id).is_err() || !(1_000..=100_000_000).contains(&r) {
-            return report(n, b"coarse", id as i64);
+            return report(n, b"coarse", i64::from(id));
         }
     }
     for id in [10, 12] {
         if now(id) != Err(EINVAL) || res(id) != Err(EINVAL) {
-            return report(n, b"bad id not EINVAL", id as i64);
+            return report(n, b"bad id not EINVAL", i64::from(id));
         }
     }
     report(n, b"", 0);
@@ -127,7 +128,7 @@ fn order() {
     let mono = now(MONOTONIC).unwrap_or(0);
     let boot = now(BOOTTIME).unwrap_or(0);
     if boot < mono {
-        return report(n, b"boottime < monotonic", (mono - boot) as i64);
+        return report(n, b"boottime < monotonic", mono - boot);
     }
     let raw = now(RAW).unwrap_or(0);
     if (raw - now(MONOTONIC).unwrap_or(0)).abs() > SEC {
@@ -137,7 +138,7 @@ fn order() {
         let c = now(coarse).unwrap_or(i64::MAX);
         let f = now(fine).unwrap_or(0);
         if c > f {
-            return report(n, b"coarse ahead", coarse as i64);
+            return report(n, b"coarse ahead", i64::from(coarse));
         }
     }
     let rt = now(REALTIME).unwrap_or(0);
@@ -145,7 +146,7 @@ fn order() {
     let off = tai - rt;
     let secs = (off + SEC / 2) / SEC;
     if !(0..=40).contains(&secs) || (off - secs * SEC).abs() > SEC / 10 {
-        return report(n, b"tai offset", off as i64);
+        return report(n, b"tai offset", off);
     }
     report(n, b"", 0);
 }
@@ -159,7 +160,7 @@ fn cpu() {
     }
     let after = now(PROCESS_CPU).unwrap_or(0);
     if after <= before {
-        return report(n, b"process clock did not grow", (after - before) as i64);
+        return report(n, b"process clock did not grow", after - before);
     }
     if now(THREAD_CPU).unwrap_or(i64::MAX) > now(PROCESS_CPU).unwrap_or(0) {
         return report(n, b"thread past process", 0);
@@ -178,9 +179,9 @@ fn cpu() {
     let other_thread = now(cpuclock(pid, true));
     sys_kill(pid, SIGKILL as u32);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
-    if other.is_err() {
-        return report(n, b"other process clock", other.unwrap_err());
+    sys_wait4(pid, Some(&mut st), 0, None);
+    if let Err(e) = other {
+        return report(n, b"other process clock", e);
     }
     if other_thread != Err(EINVAL) {
         return report(n, b"other thread clock", 0);
@@ -198,10 +199,7 @@ fn cpu() {
 
 static OWN_TID_RESULT: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(1);
 
-#[repr(C, align(16))]
-struct ThreadStack([u8; 16384]);
-static mut OWN_STACK: ThreadStack = ThreadStack([0; 16384]);
-static mut OWN_CTID: u32 = 0;
+static OWN_THREAD: Thread = Thread::new();
 
 extern "C" fn own_tid_thread(_: u64) -> ! {
     let clock = cpuclock(hk_syscall::sys_gettid(), false);
@@ -212,7 +210,7 @@ extern "C" fn own_tid_thread(_: u64) -> ! {
     // clock_gettime maps the own tid to the process; clock_getres does
     // not (Linux lookup_task without gettime): EINVAL
     let r = match now(clock) {
-        Ok(_) if sys_clock_getres(clock, &mut res) == EINVAL => 0,
+        Ok(_) if sys_clock_getres(clock, Some(&mut res)) == EINVAL => 0,
         Ok(_) => -2000,
         Err(e) => e,
     };
@@ -224,23 +222,16 @@ extern "C" fn own_tid_thread(_: u64) -> ! {
 /// pid_for_clock maps it to the process) and clock_getres of it is
 /// EINVAL; 0, the errno, or -2000 if getres accepted it
 fn own_tid_clock() -> i64 {
-    unsafe {
-        let top = (&raw mut OWN_STACK as *mut u8).add(16384) as u64;
-        let ctid = &raw mut OWN_CTID;
-        core::ptr::write_volatile(ctid, 1);
-        if crate::mm::fork_mm::spawn_thread(top, own_tid_thread, 0, ctid) < 0
-            || !crate::mm::fork_mm::join(ctid)
-        {
-            return -1000;
-        }
+    if OWN_THREAD.start(own_tid_thread, 0) < 0 || !OWN_THREAD.join() {
+        return -1000;
     }
     OWN_TID_RESULT.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 fn ts(ns: i64) -> Timespec {
     Timespec {
-        tv_sec: (ns / SEC) as i64,
-        tv_nsec: (ns % SEC) as i64,
+        tv_sec: (ns / SEC),
+        tv_nsec: (ns % SEC),
     }
 }
 
@@ -248,21 +239,21 @@ fn sleep() {
     let n = b"CLOCK_IDS_SLEEP";
     let start = now(MONOTONIC).unwrap_or(0);
     let req = ts(10_000_000);
-    let r = sys_clock_nanosleep(BOOTTIME, 0, &req, core::ptr::null_mut());
+    let r = sys_clock_nanosleep(BOOTTIME, 0, &req, None);
     if r != 0 || now(MONOTONIC).unwrap_or(0) - start < 10_000_000 {
         return report(n, b"boottime", r);
     }
     let until = now(TAI).unwrap_or(0) + 10_000_000;
     let req = ts(until);
-    let r = sys_clock_nanosleep(TAI, TIMER_ABSTIME, &req, core::ptr::null_mut());
+    let r = sys_clock_nanosleep(TAI, TIMER_ABSTIME, &req, None);
     if r != 0 || now(TAI).unwrap_or(0) < until {
         return report(n, b"tai", r);
     }
     for id in [RAW, MONOTONIC_COARSE, REALTIME_COARSE] {
         let req = ts(1_000_000);
-        let r = sys_clock_nanosleep(id, 0, &req, core::ptr::null_mut());
+        let r = sys_clock_nanosleep(id, 0, &req, None);
         if r != EOPNOTSUPP {
-            return report(n, b"not EOPNOTSUPP", id as i64);
+            return report(n, b"not EOPNOTSUPP", i64::from(id));
         }
     }
     report(n, b"", 0);
@@ -284,9 +275,9 @@ fn timers() {
         },
         it_value: ts(5_000_000),
     };
-    let set = sys_timerfd_settime(fd as i32, 0, &spec, core::ptr::null_mut());
+    let set = sys_timerfd_settime(fd as i32, 0, &spec, None);
     let mut exp = [0u8; 8];
-    let got = sys_read(fd as u64, exp.as_mut_ptr(), 8);
+    let got = sys_read(fd as u64, &mut exp);
     sys_close(fd as u64);
     if set != 0 || got != 8 || u64::from_ne_bytes(exp) == 0 {
         return report(n, b"timerfd fire", got);
@@ -299,16 +290,16 @@ fn timers() {
             ..SigEvent::default()
         };
         let mut id = 0i32;
-        let r = sys_timer_create(BOOTTIME, &sev, &mut id);
+        let r = sys_timer_create(BOOTTIME, Some(&sev), &mut id);
         if r == 0 {
             sys_timer_delete(id);
         }
         sys_exit((-r) as u64 & 0xff);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st != 0 {
-        return report(n, b"timer_create boottime", (st >> 8) as i64);
+        return report(n, b"timer_create boottime", i64::from(st >> 8));
     }
     report(n, b"", 0);
 }

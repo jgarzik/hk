@@ -72,6 +72,15 @@ pub struct ChipInfo {
     pub is_pch: bool,
 }
 
+impl ChipInfo {
+    /// Checksums, scatter-gather and TSO are used. Not on the 82571/2 and
+    /// the PCHs, whose transmit errata settings (TARC, IOSFPC in Linux
+    /// e1000_configure_tx and the init_hw_bits functions) are not made
+    pub fn tx_offload(&self) -> bool {
+        matches!(self.family, MacFamily::Mac82573 | MacFamily::Mac82574)
+    }
+}
+
 /// All supported PCI device entries (matches `MODULE_ALIAS` table in `lib.rs`).
 pub const SUPPORTED_CHIPS: &[ChipInfo] = &[
     ChipInfo {
@@ -302,6 +311,8 @@ pub mod reg {
     pub const TDLEN: usize = 0x03808;
     pub const TDH: usize = 0x03810;
     pub const TDT: usize = 0x03818;
+    pub const PBA: usize = 0x01000;
+    pub const TARC0: usize = 0x03840;
     pub const TIDV: usize = 0x03820;
     pub const TXDCTL: usize = 0x03828;
     pub const TADV: usize = 0x0382C;

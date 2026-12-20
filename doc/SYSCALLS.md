@@ -313,6 +313,7 @@ Extended attributes:
 - [x] pselect6
 - [x] poll (x86-64 only, legacy)
 - [x] ppoll
+- [x] restart_syscall (poll, nanosleep, futex timeouts)
 - [x] epoll_create (x86-64 only, legacy)
 - [x] epoll_create1
 - [x] epoll_ctl

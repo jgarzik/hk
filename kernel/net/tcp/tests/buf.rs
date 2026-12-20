@@ -33,13 +33,13 @@ fn mib_pair_buf(mss: u32, rcvbuf: u32, locks: u8) -> (Pair, alloc::sync::Arc<Net
 /// (tcp_init_buffer_space) and rcv_ssthresh starts within it
 #[test]
 fn initial_window_from_buffer() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     a.rcvbuf = 131_072;
     let mut out = Out::default();
     a.connect(open(1, 65_483), 0, &mut out);
     let syn = wire(&out).remove(0);
     assert_eq!((syn.wnd, syn.ws), (33_280, Some(7)));
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     a.rcvbuf = 131_072;
     let mut out = Out::default();
     a.connect(open(1, 1460), 0, &mut out);
@@ -47,7 +47,7 @@ fn initial_window_from_buffer() {
     // 22 segments of 1460
     assert_eq!(syn.wnd, 32_120);
     // The SYN-ACK: segments less the timestamp option
-    let mut b = TcpCb::new(cfg(), Default::default());
+    let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
     b.rcvbuf = 131_072;
     let mut o2 = Out::default();
     b.passive_in(&seg_in(&syn), open(2, 1460), 0, &mut o2);
@@ -59,7 +59,7 @@ fn initial_window_from_buffer() {
     assert_eq!(a.window_clamp(), 33_280 - 1460);
     assert_eq!(a.rcv_ssthresh(), 33_280 - 1460);
     // A fixed SO_RCVBUF bounds the clamp, and so the scale
-    let mut c = TcpCb::new(cfg(), Default::default());
+    let mut c = TcpCb::new(cfg(), Default::default(), Default::default());
     c.rcvbuf = 4096;
     c.userlocks = crate::net::tcp::buf::RCVBUF_LOCK;
     let mut out = Out::default();
@@ -73,7 +73,7 @@ fn initial_window_from_buffer() {
 /// rcv_ssthresh and the window offered
 #[test]
 fn window_clamp_option() {
-    let mut c = TcpCb::new(cfg(), Default::default());
+    let mut c = TcpCb::new(cfg(), Default::default(), Default::default());
     assert_eq!(c.window_clamp(), 0);
     c.set_window_clamp(100).unwrap();
     assert_eq!(c.window_clamp(), 1152);
@@ -236,10 +236,10 @@ fn rcvbuf_autotuning() {
 /// offer it as window, the clamp with it
 #[test]
 fn rcvlowat_grows_buffer() {
-    let mut c = TcpCb::new(cfg(), Default::default());
+    let mut c = TcpCb::new(cfg(), Default::default(), Default::default());
     c.rcvbuf = 131_072;
     assert_eq!(c.set_rcvlowat(i32::MAX), (6 * 1024 * 1024) / 2);
-    let mut c = TcpCb::new(cfg(), Default::default());
+    let mut c = TcpCb::new(cfg(), Default::default(), Default::default());
     c.rcvbuf = 131_072;
     assert_eq!(c.set_rcvlowat(100_000), 100_000);
     assert_eq!(c.rcvbuf, c.space_from_win(100_000) as u32);
@@ -330,12 +330,12 @@ fn sndbuf_moderate() {
 /// huge copy, tcp_init_buffer_space's u32 sum with a huge clamp
 #[test]
 fn buffer_arithmetic_wraps() {
-    let mut c = TcpCb::new(cfg(), Default::default());
+    let mut c = TcpCb::new(cfg(), Default::default(), Default::default());
     c.adv_mss = 1460;
     c.rcvq_space.space = 1;
     c.rcvbuf_grow(u32::MAX);
     assert!(c.rcvbuf <= c.cfg.rmem_max);
-    let mut c = TcpCb::new(cfg(), Default::default());
+    let mut c = TcpCb::new(cfg(), Default::default(), Default::default());
     c.adv_mss = 1460;
     c.rcvbuf = 1 << 20;
     c.window_clamp = u32::MAX - 100;
@@ -351,7 +351,7 @@ fn challenges(net: &alloc::sync::Arc<crate::net::tcp::netns::TcpNet>, n: usize, 
     let mut sent = 0;
     for _ in 0..n {
         let mut p = Pair::new(1460);
-        p.b.net = Some(net.clone());
+        p.b.net = net.clone();
         let syn = SegIn {
             seq: p.b.rcv_nxt,
             flags: flags::SYN,
@@ -410,7 +410,7 @@ fn fin_wait2_timewait_entry() {
     let mut out = Out::default();
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert!(p.a_out.timewait);
     let tw0 = TwCb::from_cb(&p.a);
     assert_eq!(tw0.substate(), TcpState::FinWait2);
@@ -668,8 +668,10 @@ fn send_memory_held_as_charged() {
     assert!(mss > 3 * 4096, "{mss}");
     assert_eq!(p.send_a(&pattern(mss)), mss);
     p.a.snd_wnd = 3000;
+    // Only the probe timer cuts to the window (tcp_write_wakeup)
+    p.now = p.a.next_timer().expect("probe timer");
     let mut out = Out::default();
-    p.a.output(p.now, &mut out);
+    p.a.on_timer(p.now, &mut out);
     assert_eq!(p.a.rtx.len(), 1);
     assert_eq!(p.a.wmem_queued, queued_truesize(&p.a));
     p.a.snd_wnd = wnd;
@@ -730,7 +732,7 @@ fn linger2() {
     let mut out = Out::default();
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert!(p.a_out.timewait);
     assert_eq!(TwCb::from_cb(&p.a).expires() - p.a.clock, 5000);
     // Negative: the ACK of our FIN ends it
@@ -739,7 +741,7 @@ fn linger2() {
     let mut out = Out::default();
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::Closed);
     assert!(!p.a_out.timewait);
     assert_eq!(m.net.fold(LINUX_MIB_TCPABORTONDATA), 1);
@@ -750,7 +752,7 @@ fn linger2() {
     let mut out = Out::default();
     p.a.shutdown_wr(p.now, &mut out);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::FinWait2);
     let mut out = Out::default();
     p.a.close(false, p.now, &mut out);
@@ -802,7 +804,7 @@ fn owned_orphan_fin_wait2_keeps_socket() {
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
     p.a.owned = true;
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::FinWait2);
     assert!(!p.a_out.timewait);
     assert_eq!(p.a.live.wait_at.get(), Some(p.now + 60_000));
@@ -817,6 +819,7 @@ fn owned_orphan_fin_wait2_keeps_socket() {
 fn seg(len: u32, flags: u8) -> crate::net::tcp::ack::SegLen {
     crate::net::tcp::ack::SegLen {
         len,
+        seg: len,
         hlen: 32,
         truesize: 2 * len,
         flags,
@@ -901,4 +904,112 @@ fn no_ack_after_reset() {
     assert_eq!(p.b.recv(&mut [0; 200], 0, true, &mut out), 100);
     assert_eq!(wire(&out).len(), 0);
     assert_eq!(p.b.dack.at, None);
+}
+
+/// Linux tcp_rcvbuf_grow: twice what the reader took in an RTT, plus
+/// the sender's growth (slow start doubles it), or over a receive RTT
+/// below tcp_rcvbuf_low_rtt the window in its proportion, plus what is
+/// queued beyond a hole
+#[test]
+fn rcvbuf_grows_as_linux() {
+    let grown = |rtt_us: u32, hole: bool| {
+        let mut p = Pair::with_cap(1460, 4096);
+        if hole {
+            let s = super::to_b(&p, p.b.rcv_nxt.wrapping_add(100), flags::ACK, &[1; 50]);
+            p.b.feed(&s, p.now, &mut Out::default());
+        }
+        p.b.rcvbuf = 4096;
+        p.b.rcv_rtt.rtt_us = rtt_us << 3;
+        p.b.rcvq_space.space = 10_000;
+        p.b.rcvbuf_grow(20_000);
+        assert_eq!(p.b.rcvq_space.space, 20_000);
+        let win = |w| p.b.space_from_win(w) as u32;
+        (p.b.rcvbuf, win(60_000), win(120_000), win(120_150))
+    };
+    let (got, low, ..) = grown(500, false);
+    assert_eq!(got, low);
+    let (got, _, start, _) = grown(2000, false);
+    assert_eq!(got, start);
+    let (got, .., hole) = grown(2000, true);
+    assert_eq!(got, hole);
+}
+
+/// tcp_rcvbuf_grow's arithmetic at the extremes of what the peer and
+/// tcp_rcvbuf_low_rtt make of it: no overflow, at most tcp_rmem[2]
+#[test]
+fn rcvbuf_grow_extremes() {
+    for low in [0, 1, 1000, i32::MAX as u32] {
+        for rtt in [0, 1, 1000, low.wrapping_sub(1), low, u32::MAX >> 3] {
+            for (old, new) in [
+                (0, u32::MAX),
+                (u32::MAX, 0),
+                (1, 1 << 31),
+                (1, i32::MAX as u32),
+            ] {
+                let mut p = Pair::with_cap(1460, 4096);
+                p.b.cfg.rcvbuf_low_rtt = low;
+                p.b.rcv_rtt.rtt_us = rtt << 3;
+                p.b.rcvq_space.space = old;
+                p.b.rcvbuf_grow(new);
+                assert!(p.b.rcvbuf <= p.b.cfg.rmem_max.max(4096) as u32);
+            }
+        }
+    }
+}
+
+/// What the reader left queued is not what it took (Linux
+/// tcp_rcv_space_adjust: copied -= inq)
+#[test]
+fn rcv_space_without_backlog() {
+    let mut p = Pair::with_cap(1460, 1 << 20);
+    p.send_a(&pattern(30_000));
+    p.run();
+    let space = p.b.rcvq_space.space;
+    p.b.rcv_rtt.rtt_us = 8;
+    p.now += 10;
+    p.b.tick(p.now);
+    // 16000 taken with 14000 left: less than the initial space
+    assert_eq!(p.read_b(16_000).len(), 16_000);
+    assert!(space > 2000, "{space}");
+    assert_eq!(p.b.rcvq_space.space, space);
+}
+
+/// Linux rcv_collapse_credit: a collapse walks both queues, so it waits
+/// until an eighth of the buffer was queued since the last one
+#[test]
+fn collapse_needs_credit() {
+    let (mut p, m) = mib_pair_buf(1460, 8000, crate::net::tcp::buf::RCVBUF_LOCK);
+    let mut feed = |p: &mut Pair| {
+        let s = super::to_b(p, p.b.rcv_nxt, flags::ACK, &[7]);
+        p.b.feed(&s, p.now, &mut Out::default());
+    };
+    for _ in 0..1000 {
+        feed(&mut p);
+        if m.net.fold(LINUX_MIB_TCPRCVCOLLAPSED) != 0 {
+            break;
+        }
+    }
+    assert!(
+        m.net.fold(LINUX_MIB_TCPRCVCOLLAPSED) != 0,
+        "rmem {} of {}, credit {}, window {}, prunes {}",
+        p.b.rmem_alloc(),
+        p.b.rcvbuf,
+        p.b.collapse_credit,
+        p.b.rcv_wnd(),
+        m.net.fold(LINUX_MIB_PRUNECALLED)
+    );
+    // The skb that did not fit counts again
+    assert!(
+        p.b.collapse_credit < p.b.rcvbuf >> 3,
+        "{}",
+        p.b.collapse_credit
+    );
+    let n = m.net.fold(LINUX_MIB_TCPRCVCOLLAPSED);
+    // Over the buffer again without new memory: no walk
+    let full = p.b.rcvbuf;
+    p.b.rcvbuf = 1;
+    p.b.collapse_credit = 0;
+    feed(&mut p);
+    assert_eq!(m.net.fold(LINUX_MIB_TCPRCVCOLLAPSED), n);
+    p.b.rcvbuf = full;
 }

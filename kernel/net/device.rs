@@ -11,8 +11,11 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use crate::sync::spin::RwLock;
 
 use crate::net::KernelError;
+use crate::net::dev_addr::{HwAddr, HwAddrs, RxMode};
 use crate::net::inet::ifaddr::InDevice;
 use crate::net::skb::SkBuff;
+use crate::task::workqueue::{SYSTEM_WQ, Work};
+use crate::util::kalloc::try_arc;
 
 /// Interface flags (matches Linux IFF_* flags)
 pub mod flags {
@@ -39,9 +42,12 @@ pub mod flags {
     /// Driver signals dormant (reported, never stored)
     pub const IFF_DORMANT: u32 = 1 << 17;
 
-    /// Flags userspace may change (Linux dev_change_flags); IFF_UP is
-    /// handled separately (open/close)
-    pub const CHANGEABLE: u32 = IFF_NOARP | IFF_MULTICAST | IFF_PROMISC | IFF_ALLMULTI;
+    /// Flags userspace sets as they are (Linux __dev_change_flags);
+    /// IFF_UP opens or closes the device, `GFLAGS` count as one user
+    pub const CHANGEABLE: u32 = IFF_NOARP | IFF_MULTICAST;
+    /// Flags the administrator shares with the kernel's own users (Linux
+    /// dev->gflags)
+    pub const GFLAGS: u32 = IFF_PROMISC | IFF_ALLMULTI;
 }
 
 /// RFC 2863 operational states (Linux IF_OPER_*)
@@ -85,6 +91,13 @@ fn mac_word(m: &[u8; 6]) -> u64 {
     u64::from_le_bytes([m[0], m[1], m[2], m[3], m[4], m[5], 0, 0])
 }
 
+/// Where a device's address comes from (Linux NET_ADDR_*)
+pub mod addr_assign {
+    pub const PERM: u8 = 0;
+    pub const RANDOM: u8 = 1;
+    pub const SET: u8 = 3;
+}
+
 /// Link-layer types (Linux ARPHRD_*)
 pub const ARPHRD_ETHER: u16 = 1;
 pub const ARPHRD_LOOPBACK: u16 = 772;
@@ -96,7 +109,8 @@ pub const ARPHRD_LOOPBACK: u16 = 772;
 pub trait NetDeviceOps: Send + Sync {
     /// Transmit a packet
     ///
-    /// Takes ownership of the skb. Returns Ok(()) on success or
+    /// Takes ownership of the skb, and counts it once sent
+    /// (`NetDeviceStats::tx_sent`). Returns Ok(()) on success or
     /// error if transmission failed.
     fn xmit(&self, skb: Box<SkBuff>) -> Result<(), KernelError>;
 
@@ -113,6 +127,17 @@ pub trait NetDeviceOps: Send + Sync {
         1500
     }
 
+    /// What it can do (`features::*`)
+    fn features(&self) -> u64 {
+        0
+    }
+
+    /// Those of `features` that cannot be turned off (Linux: not in
+    /// hw_features)
+    fn fixed_features(&self) -> u64 {
+        0
+    }
+
     /// Open/start the interface (Linux ndo_open; called under RTNL with
     /// the device going up). Drivers report the current link state with
     /// `netif_carrier_on/off` from here.
@@ -125,11 +150,28 @@ pub trait NetDeviceOps: Send + Sync {
         Ok(())
     }
 
-    /// Set promiscuous mode
-    fn set_promisc(&self, _enable: bool) {}
+    /// May take address `mac`, the device up or not (Linux
+    /// ndo_set_mac_address; `rtnl::dev_set_mac_address` stores it)
+    fn set_mac(&self, _mac: &[u8; 6]) -> Result<(), KernelError> {
+        Err(KernelError::OperationNotSupported)
+    }
 
-    /// Set multicast list
-    fn set_multicast_list(&self, _addrs: &[[u8; 6]]) {}
+    /// Pretend the carrier is on or off (Linux ndo_change_carrier)
+    fn change_carrier(&self, _dev: &NetDevice, _on: bool) -> Result<(), KernelError> {
+        Err(KernelError::OperationNotSupported)
+    }
+
+    /// Filter received frames by `mode` from now on (Linux
+    /// ndo_set_rx_mode; its sleepable form, ndo_set_rx_mode_async):
+    /// called under RTNL with the device up, at each change and once it
+    /// opened
+    fn set_rx_mode(&self, _mode: &RxMode<'_>) {}
+
+    /// The device can filter by a list of unicast addresses (Linux
+    /// IFF_UNICAST_FLT); else it goes promiscuous for one
+    fn unicast_filter(&self) -> bool {
+        false
+    }
 
     /// Virtual link kind name (e.g. `"dummy"`, `"veth"`), or `None` for
     /// non-deletable hardware/loopback devices (Linux `rtnl_link_ops.kind`).
@@ -143,11 +185,6 @@ pub trait NetDeviceOps: Send + Sync {
         None
     }
 
-    /// Return any paired virtual peer (e.g. `veth`) without detaching it.
-    fn peer_dev(&self) -> Option<Arc<NetDevice>> {
-        None
-    }
-
     /// Detach and return any paired virtual peer (e.g. `veth`), called once
     /// during unregistration under RTNL.
     fn detach_peer(&self) -> Option<Arc<NetDevice>> {
@@ -157,6 +194,13 @@ pub trait NetDeviceOps: Send + Sync {
     /// Ethtool driver/link/ring metadata (Linux `ethtool_ops`)
     fn ethtool_info(&self) -> crate::net::ethtool::EthtoolInfo {
         crate::net::ethtool::EthtoolInfo::default()
+    }
+
+    /// Change one of the things `ethtool_info` has in `set` (Linux
+    /// ethtool_ops' set_link_ksettings, set_ringparam, set_channels),
+    /// under RTNL
+    fn ethtool_set(&self, _set: &crate::net::ethtool::set::EthtoolSet) -> Result<(), KernelError> {
+        Err(KernelError::OperationNotSupported)
     }
 }
 
@@ -201,16 +245,8 @@ impl NetDeviceStats {
         self.mib.inc(stat::RX_PACKETS);
     }
 
-    pub fn inc_tx_packets(&self) {
-        self.mib.inc(stat::TX_PACKETS);
-    }
-
     pub fn add_rx_bytes(&self, bytes: u64) {
         self.mib.add(stat::RX_BYTES, bytes);
-    }
-
-    pub fn add_tx_bytes(&self, bytes: u64) {
-        self.mib.add(stat::TX_BYTES, bytes);
     }
 
     pub fn inc_rx_errors(&self) {
@@ -241,7 +277,18 @@ impl NetDeviceStats {
     pub fn rx_packet(&self, len: usize) {
         self.mib.upd_po(stat::RX_PACKETS, stat::RX_BYTES, len);
     }
+
+    /// Count `packets` sent with `bytes` in all (Linux
+    /// dev_sw_netstats_tx_add)
+    pub fn tx_sent(&self, packets: u64, bytes: u64) {
+        self.mib.add(stat::TX_PACKETS, packets);
+        self.mib.add(stat::TX_BYTES, bytes);
+    }
 }
+
+/// Longest transmit queue that can be asked for (Linux S16_MAX in
+/// netif_change_tx_queue_len and ifla_policy): rings are sized by it
+pub const TXQLEN_MAX: u32 = i16::MAX as u32;
 
 /// Static link-layer description of a device (Linux net_device fields set
 /// by ether_setup/loopback_setup)
@@ -306,8 +353,14 @@ pub struct NetDevice {
     /// Link-layer description
     link: LinkInfo,
 
-    /// Hardware MAC address
-    mac: [u8; 6],
+    /// Hardware address in the low 6 bytes (Linux dev->dev_addr): set
+    /// under RTNL, read per frame
+    mac: AtomicU64,
+    /// Where it comes from (Linux dev->addr_assign_type, NET_ADDR_*)
+    assign_type: AtomicU8,
+    /// The hardware's own address (Linux dev->perm_addr): set at
+    /// registration if the driver found one (`addr_assign::PERM`)
+    perm_mac: spin::Once<[u8; 6]>,
 
     /// Maximum Transmission Unit
     mtu: AtomicU32,
@@ -331,6 +384,9 @@ pub struct NetDevice {
     /// Largest MTU the driver supports (Linux max_mtu; 0 = no limit)
     max_mtu: u32,
 
+    /// What it can do and may be asked to (`features::*`)
+    pub features: crate::net::features::DevFeatures,
+
     /// Device statistics
     pub stats: NetDeviceStats,
 
@@ -344,8 +400,21 @@ pub struct NetDevice {
 
     /// Physical link state (Linux carrier)
     carrier: AtomicBool,
-    /// Carrier-loss nexthop flush pending (cleared by RTNL carrier-down handler)
-    carrier_down_pending: AtomicBool,
+    /// Itself, set when it is registered: `link_watch` queues it by
+    /// reference
+    this: spin::Once<Weak<NetDevice>>,
+    /// A carrier change waits to be handled (Linux
+    /// __LINK_STATE_LINKWATCH_PENDING)
+    pub linkwatch_pending: AtomicBool,
+    /// On the queue of carrier changes (Linux link_watch_list;
+    /// `net::link_watch`)
+    pub link_watch_list: crate::util::list::Link,
+    /// Transmit was activated with the carrier on (Linux: the queue's
+    /// qdisc is not noop); written under RTNL
+    tx_active: AtomicBool,
+    /// Runs `rtnl::dev_restart`, for a driver that asked for it
+    /// (`schedule_restart`); made before the registration
+    restart_work: spin::Once<Arc<crate::sync::IrqSpinlock<Work>>>,
 
     /// RFC 2863 operational state (Linux dev->operstate); updated by
     /// `rfc2863_policy` and `set_operstate`.
@@ -383,10 +452,18 @@ pub struct NetDevice {
     /// RTNL, read without it
     gso: [AtomicU32; gso::N],
 
-    /// Promiscuity and allmulti users (AF_PACKET memberships; Linux
-    /// dev->promiscuity / allmulti); changed under RTNL
+    /// Promiscuity and allmulti users: AF_PACKET memberships and the
+    /// administrator's flag (Linux dev->promiscuity / allmulti); changed
+    /// under RTNL. IFF_PROMISC and IFF_ALLMULTI in `flags` say whether
+    /// there are any
     promiscuity: AtomicU32,
     allmulti: AtomicU32,
+    /// The addresses it takes frames for besides its own (Linux
+    /// dev->uc, dev->mc); changed under RTNL
+    hw_addrs: crate::sync::Mutex<HwAddrs>,
+    /// The administrator's IFF_PROMISC and IFF_ALLMULTI, the ones
+    /// reported to userspace (Linux dev->gflags); changed under RTNL
+    gflags: AtomicU32,
 
     /// The hardware device it belongs to, set by the driver before
     /// registration (Linux SET_NETDEV_DEV)
@@ -404,12 +481,14 @@ pub struct NetDevice {
 
 crate::adapter!(pub DevList, NetDevice, dev_list);
 crate::adapter!(pub TodoList, NetDevice, todo_list);
+crate::adapter!(pub LinkWatchList, NetDevice, link_watch_list);
 
 impl NetDevice {
     /// Create a device named `name` (see `net::dev_alloc_name`)
     pub fn new(name: String, mac: [u8; 6], link: LinkInfo, ops: Arc<dyn NetDeviceOps>) -> Self {
         let mtu = ops.mtu();
         let max_mtu = ops.max_mtu();
+        let features = crate::net::features::DevFeatures::new(ops.features(), ops.fixed_features());
         let link_kind = ops.link_kind();
         let flags = link.flags;
         let (txqlen, bcast) = (link.txqlen, mac_word(&link.broadcast));
@@ -417,17 +496,24 @@ impl NetDevice {
             name: RwLock::new(Arc::from(name.as_str())),
             ifindex: AtomicU32::new(0),
             link,
-            mac,
+            mac: AtomicU64::new(mac_word(&mac)),
+            assign_type: AtomicU8::new(addr_assign::PERM),
+            perm_mac: spin::Once::new(),
             mtu: AtomicU32::new(mtu),
             flags: AtomicU32::new(flags),
             ops: RwLock::new(Some(ops)),
             link_kind,
             max_mtu,
+            features,
             stats: NetDeviceStats::default(),
             ip_ptr: InDevice::default(),
             net: RwLock::new(Weak::new()),
             carrier: AtomicBool::new(true),
-            carrier_down_pending: AtomicBool::new(false),
+            this: spin::Once::new(),
+            linkwatch_pending: AtomicBool::new(false),
+            link_watch_list: crate::util::list::Link::new(),
+            tx_active: AtomicBool::new(false),
+            restart_work: spin::Once::new(),
             operstate: AtomicU8::new(operstate::IF_OPER_UNKNOWN),
             link_mode: AtomicU8::new(linkmode::IF_LINK_MODE_DEFAULT),
             running: AtomicBool::new(false),
@@ -445,6 +531,8 @@ impl NetDevice {
             ],
             promiscuity: AtomicU32::new(0),
             allmulti: AtomicU32::new(0),
+            hw_addrs: crate::sync::Mutex::new(HwAddrs::default()),
+            gflags: AtomicU32::new(0),
             parent: spin::Once::new(),
             kdev: spin::Once::new(),
             dev_list: crate::util::list::Link::new(),
@@ -497,17 +585,29 @@ impl NetDevice {
             .store(operstate::IF_OPER_DOWN, Ordering::Release);
     }
 
-    /// Reconcile initial RFC 2863 operational state after registration
+    /// Reconcile initial RFC 2863 operational state at registration
     /// (Linux `linkwatch_init_dev`).
     pub fn linkwatch_init(&self) {
         if !self.carrier_ok() {
-            self.rfc2863_policy();
+            self.update_operstate();
         }
     }
 
-    /// Return any paired virtual peer link without detaching it.
-    pub(crate) fn peer_dev(&self) -> Option<Arc<NetDevice>> {
-        self.ops().and_then(|o| o.peer_dev())
+    /// Registered from now on: its carrier changes have effects
+    pub(crate) fn set_registered(&self, this: &Arc<Self>) {
+        self.this.call_once(|| Arc::downgrade(this));
+        if self.addr_assign_type() == addr_assign::PERM {
+            self.perm_mac.call_once(|| self.mac());
+        }
+    }
+
+    /// Transmit is active (see `tx_active`)
+    pub fn tx_active(&self) -> bool {
+        self.tx_active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_tx_active(&self, on: bool) {
+        self.tx_active.store(on, Ordering::Release);
     }
 
     /// Detach any virtual peer link before unregistering (RTNL held).
@@ -515,32 +615,30 @@ impl NetDevice {
         self.ops().and_then(|o| o.detach_peer())
     }
 
-    /// Consume a pending carrier-down notification flag.
-    pub(crate) fn take_carrier_down_pending(&self) -> bool {
-        self.carrier_down_pending.swap(false, Ordering::AcqRel)
-    }
-
-    /// Link came up (Linux netif_carrier_on); callable from any thread
+    /// Link came up (Linux netif_carrier_on); any context
     pub fn netif_carrier_on(&self) {
-        if !self.carrier.swap(true, Ordering::AcqRel) {
-            self.carrier_changes.fetch_add(1, Ordering::Relaxed);
-            self.rfc2863_policy();
-            self.link_changed();
-        } else if self.operstate.load(Ordering::Acquire) == operstate::IF_OPER_UNKNOWN {
-            // Driver explicitly signaled carrier on at probe/open: move out of
-            // UNKNOWN per RFC 2863 without bumping carrier_changes.
-            self.rfc2863_policy();
+        if !self.carrier.swap(true, Ordering::AcqRel) || self.this.get().is_none() {
+            self.carrier_changed();
         }
     }
 
-    /// Link went down (Linux netif_carrier_off)
+    /// Link went down (Linux netif_carrier_off); any context
     pub fn netif_carrier_off(&self) {
         if self.carrier.swap(false, Ordering::AcqRel) {
-            self.carrier_changes.fetch_add(1, Ordering::Relaxed);
-            self.carrier_down_pending.store(true, Ordering::Release);
-            self.rfc2863_policy();
-            self.link_changed();
-            crate::net::inet::nexthop::schedule_carrier_down_flush();
+            self.carrier_changed();
+        }
+    }
+
+    /// A registered device's change is counted and handled under RTNL
+    /// (`link_watch`); before that only its first state is being set
+    fn carrier_changed(&self) {
+        let Some(this) = self.this.get() else {
+            self.update_operstate();
+            return;
+        };
+        self.carrier_changes.fetch_add(1, Ordering::Relaxed);
+        if let Some(this) = this.upgrade() {
+            crate::net::link_watch::fire_event(&this);
         }
     }
 
@@ -563,7 +661,13 @@ impl NetDevice {
 
     /// Apply RFC 2863 policy combining carrier and `link_mode`
     /// (Linux `rfc2863_policy`).
-    pub fn rfc2863_policy(&self) {
+    pub fn rfc2863_policy(&self, _rtnl: &crate::net::rtnl::RtnlGuard) {
+        self.update_operstate();
+    }
+
+    /// `rfc2863_policy`, with RTNL held or before anybody can find the
+    /// device
+    fn update_operstate(&self) {
         let mut op = self.default_operstate();
         if op == self.operstate.load(Ordering::Acquire) {
             return;
@@ -582,7 +686,7 @@ impl NetDevice {
 
     /// Userspace RFC 2863 operstate transition (Linux `set_operstate`).
     /// Returns `true` if `dev->operstate` changed.
-    pub fn set_operstate(&self, transition: u8) -> bool {
+    pub fn set_operstate(&self, _rtnl: &crate::net::rtnl::RtnlGuard, transition: u8) -> bool {
         let cur = self.operstate.load(Ordering::Acquire);
         let oper_up = cur == operstate::IF_OPER_UP || cur == operstate::IF_OPER_UNKNOWN;
         let next = match transition {
@@ -615,15 +719,6 @@ impl NetDevice {
     /// Store RFC 2863 link mode (RTNL held); returns `true` if it changed.
     pub fn set_link_mode(&self, mode: u8) -> bool {
         self.link_mode.swap(mode, Ordering::AcqRel) != mode
-    }
-
-    /// Announce an operational change (Linux linkwatch -> RTM_NEWLINK)
-    fn link_changed(&self) {
-        if self.ifindex() != 0
-            && let Some(net) = self.net()
-        {
-            crate::net::netlink::rtnetlink::notify_link(&net, self, Default::default());
-        }
     }
 
     /// Physical link state
@@ -677,6 +772,18 @@ impl NetDevice {
         core::mem::replace(&mut *self.ifalias.write(), a)
     }
 
+    /// What the device does (Linux dev->features; `features::*`)
+    pub fn features(&self) -> u64 {
+        self.features.active()
+    }
+
+    /// A GSO skb is within what the administrator lets the device have
+    /// (Linux gso_within_dev_limits)
+    pub fn gso_fits(&self, skb: &SkBuff) -> bool {
+        u32::from(skb.gso.segs) <= self.gso(gso::GSO_MAX_SEGS_I)
+            && skb.len() < self.gso(gso::GSO_IPV4_MAX_SIZE_I) as usize
+    }
+
     /// GSO/GRO limit `i` (`gso::*` index)
     pub fn gso(&self, i: usize) -> u32 {
         self.gso[i].load(Ordering::Relaxed)
@@ -687,10 +794,10 @@ impl NetDevice {
     }
 
     /// Largest TSO frame and segments the device takes (Linux
-    /// tso_max_size, tso_max_segs: lo GSO_MAX_SIZE, others the legacy
-    /// default)
+    /// tso_max_size, tso_max_segs: GSO_MAX_SIZE for lo and veth, others
+    /// the legacy default)
     pub fn tso_max(&self) -> (u32, u32) {
-        if self.link.dev_type == ARPHRD_LOOPBACK {
+        if self.link.dev_type == ARPHRD_LOOPBACK || self.link_kind == Some("veth") {
             (gso::GSO_MAX_SIZE, gso::TSO_MAX_SEGS)
         } else {
             (gso::TSO_LEGACY_MAX_SIZE, gso::TSO_MAX_SEGS)
@@ -719,9 +826,47 @@ impl NetDevice {
         self.ops().map(|ops| ops.ethtool_info()).unwrap_or_default()
     }
 
+    /// Have the driver change its settings
+    pub fn ethtool_set(
+        &self,
+        _rtnl: &crate::net::rtnl::RtnlGuard,
+        set: &crate::net::ethtool::set::EthtoolSet,
+    ) -> Result<(), KernelError> {
+        self.ops().ok_or(KernelError::NoDevice)?.ethtool_set(set)
+    }
+
     /// Get MAC address
     pub fn mac(&self) -> [u8; 6] {
-        self.mac
+        let b = self.mac.load(Ordering::Relaxed).to_le_bytes();
+        [b[0], b[1], b[2], b[3], b[4], b[5]]
+    }
+
+    /// Set the address, its origin `assign` (RTNL held)
+    pub(crate) fn store_mac(&self, m: &[u8; 6], assign: u8) {
+        self.mac.store(mac_word(m), Ordering::Relaxed);
+        self.assign_type.store(assign, Ordering::Relaxed);
+    }
+
+    /// The driver's answer to taking address `m` (RTNL held)
+    pub(crate) fn try_mac(&self, m: &[u8; 6]) -> Result<(), KernelError> {
+        self.ops().ok_or(KernelError::NoDevice)?.set_mac(m)
+    }
+
+    /// Linux netif_change_carrier (RTNL held)
+    pub(crate) fn change_carrier(&self, on: bool) -> Result<(), KernelError> {
+        let ops = self.ops().ok_or(KernelError::NoDevice)?;
+        ops.change_carrier(self, on)
+    }
+
+    /// The address's origin (`addr_assign`)
+    pub fn addr_assign_type(&self) -> u8 {
+        self.assign_type.load(Ordering::Relaxed)
+    }
+
+    /// The hardware's own address (Linux dev->perm_addr); zeroes if it
+    /// has none
+    pub fn perm_mac(&self) -> [u8; 6] {
+        self.perm_mac.get().copied().unwrap_or_default()
     }
 
     /// Link-layer description (type, broadcast, txqlen)
@@ -744,9 +889,15 @@ impl NetDevice {
         self.mtu.store(mtu, Ordering::Release);
     }
 
-    /// Administrative flags as stored (no derived bits)
+    /// The device's flags as stored (Linux dev->flags: no derived bits;
+    /// IFF_PROMISC and IFF_ALLMULTI whoever asked for them)
     pub fn admin_flags(&self) -> u32 {
         self.flags.load(Ordering::Acquire)
+    }
+
+    /// The administrator's IFF_PROMISC and IFF_ALLMULTI
+    pub fn gflags(&self) -> u32 {
+        self.gflags.load(Ordering::Acquire)
     }
 
     /// Store changeable flags (RTNL held)
@@ -757,12 +908,13 @@ impl NetDevice {
             .store((cur & keep) | (new & flags::CHANGEABLE), Ordering::Release);
     }
 
-    /// Flags as reported to userspace (Linux dev_get_flags): admin flags
+    /// Flags as reported to userspace (Linux dev_get_flags): the
+    /// device's, with the administrator's IFF_PROMISC and IFF_ALLMULTI,
     /// plus IFF_RUNNING (operationally up) and IFF_LOWER_UP (carrier)
     /// while the device is up
     pub fn get_flags(&self) -> u32 {
-        let mut f =
-            self.admin_flags() & !(flags::IFF_RUNNING | flags::IFF_LOWER_UP | flags::IFF_DORMANT);
+        let own = !(flags::GFLAGS | flags::IFF_RUNNING | flags::IFF_LOWER_UP | flags::IFF_DORMANT);
+        let mut f = (self.admin_flags() & own) | self.gflags();
         if f & flags::IFF_UP != 0 {
             let op = self.operstate();
             if op == operstate::IF_OPER_UP || op == operstate::IF_OPER_UNKNOWN {
@@ -812,6 +964,9 @@ impl NetDevice {
             return Err(e);
         }
         self.flags.fetch_or(flags::IFF_UP, Ordering::AcqRel);
+        self.set_rx_mode();
+        // Linux dev_activate
+        self.set_tx_active(self.carrier_ok());
         Ok(())
     }
 
@@ -820,8 +975,53 @@ impl NetDevice {
     pub(crate) fn close(&self) {
         self.flags.fetch_and(!flags::IFF_UP, Ordering::AcqRel);
         self.running.store(false, Ordering::SeqCst);
+        // Linux dev_deactivate_many
+        self.set_tx_active(false);
         if let Some(ops) = self.ops() {
             let _ = ops.stop(self);
+        }
+    }
+
+    /// Stop the driver and open it again, the device staying up (RTNL
+    /// held; see `rtnl::dev_restart`). If it does not open, the device is
+    /// down.
+    pub(crate) fn restart(&self) -> Result<(), KernelError> {
+        let ops = self.ops().ok_or(KernelError::NoDevice)?;
+        self.running.store(false, Ordering::SeqCst);
+        let _ = ops.stop(self);
+        self.running.store(true, Ordering::SeqCst);
+        if let Err(e) = ops.open(self) {
+            self.flags.fetch_and(!flags::IFF_UP, Ordering::AcqRel);
+            self.running.store(false, Ordering::SeqCst);
+            self.set_tx_active(false);
+            return Err(e);
+        }
+        self.set_rx_mode();
+        Ok(())
+    }
+
+    /// Have the work that restarts a device ready, so that asking for it
+    /// allocates nothing (Linux INIT_WORK of a driver's reset_task)
+    pub(crate) fn init_restart(dev: &Arc<Self>) -> Result<(), KernelError> {
+        let weak = Arc::downgrade(dev);
+        // No reference to the device while RTNL is waited for: its
+        // unregistration waits for them
+        let work = Work::try_new(move || {
+            let r = crate::net::rtnl::lock();
+            if let Some(dev) = weak.upgrade() {
+                crate::net::rtnl::dev_restart(&r, &dev);
+            }
+        })?;
+        let work = try_arc(crate::sync::IrqSpinlock::new(work))?;
+        dev.restart_work.call_once(|| work);
+        Ok(())
+    }
+
+    /// Restart the device soon, from a work item (Linux
+    /// schedule_work(&adapter->reset_task)); any thread context
+    pub fn schedule_restart(&self) {
+        if let Some(w) = self.restart_work.get() {
+            SYSTEM_WQ.queue_work(Arc::clone(w));
         }
     }
 
@@ -845,28 +1045,129 @@ impl NetDevice {
         drop(ops);
     }
 
-    /// Add or remove a promiscuity user (Linux dev_set_promiscuity, RTNL
-    /// held): the driver is told on the first and last one. Like Linux,
-    /// the IFF_PROMISC reported to userspace is only the admin flag.
-    pub fn set_promiscuity(&self, _rtnl: &crate::net::rtnl::RtnlGuard, inc: i32) {
-        let old = self.promiscuity.load(Ordering::Acquire);
-        let new = old.saturating_add_signed(inc);
-        self.promiscuity.store(new, Ordering::Release);
-        if (old == 0) != (new == 0)
-            && let Some(ops) = self.ops()
-        {
-            ops.set_promisc(new != 0);
+    /// Add or remove a promiscuity user (Linux __dev_set_promiscuity
+    /// without its announcement, see `rtnl::dev_set_promiscuity`; RTNL
+    /// held): the driver is told on the first and last one
+    pub(crate) fn set_promiscuity(&self, _rtnl: &crate::net::rtnl::RtnlGuard, inc: i32) {
+        if self.promisc_users(inc) {
+            self.set_rx_mode();
         }
     }
 
-    /// Add or remove an allmulti user (Linux dev_set_allmulti, RTNL held)
-    pub fn set_allmulti(&self, _rtnl: &crate::net::rtnl::RtnlGuard, inc: i32) {
-        let old = self.allmulti.load(Ordering::Acquire);
-        self.allmulti
-            .store(old.saturating_add_signed(inc), Ordering::Release);
+    /// Count a promiscuity user; true if the mode changed
+    fn promisc_users(&self, inc: i32) -> bool {
+        let changed = self.count_users(&self.promiscuity, flags::IFF_PROMISC, inc);
+        if changed {
+            let on = self.admin_flags() & flags::IFF_PROMISC != 0;
+            crate::printkln!(
+                "{}: {} promiscuous mode",
+                self.name(),
+                if on { "entered" } else { "left" }
+            );
+        }
+        changed
     }
 
-    /// Promiscuity users (AF_PACKET memberships)
+    /// Add or remove an allmulti user (Linux netif_set_allmulti, RTNL
+    /// held)
+    pub(crate) fn set_allmulti(&self, _rtnl: &crate::net::rtnl::RtnlGuard, inc: i32) {
+        if self.count_users(&self.allmulti, flags::IFF_ALLMULTI, inc) {
+            self.set_rx_mode();
+        }
+    }
+
+    /// Take frames for the unicast address `a` too, or with `add` unset
+    /// no longer for this user (Linux dev_uc_add, dev_uc_del; RTNL held)
+    pub(crate) fn uc_change(
+        &self,
+        _rtnl: &crate::net::rtnl::RtnlGuard,
+        a: HwAddr,
+        add: bool,
+    ) -> Result<(), KernelError> {
+        {
+            let mut l = self.hw_addrs.lock();
+            if add { l.uc.add(a) } else { l.uc.del(a) }?;
+        }
+        self.set_rx_mode();
+        Ok(())
+    }
+
+    /// The same for the multicast group `a` (Linux dev_mc_add,
+    /// dev_mc_del)
+    pub(crate) fn mc_change(
+        &self,
+        _rtnl: &crate::net::rtnl::RtnlGuard,
+        a: HwAddr,
+        add: bool,
+    ) -> Result<(), KernelError> {
+        {
+            let mut l = self.hw_addrs.lock();
+            if add { l.mc.add(a) } else { l.mc.del(a) }?;
+        }
+        self.set_rx_mode();
+        Ok(())
+    }
+
+    /// Tell the driver which frames to pass on (Linux __dev_set_rx_mode;
+    /// RTNL held): nothing while the device is down, opening it comes
+    /// here again
+    fn set_rx_mode(&self) {
+        if !self.is_up() {
+            return;
+        }
+        let Some(ops) = self.ops() else {
+            return;
+        };
+        let mut l = self.hw_addrs.lock();
+        // Linux netif_uc_promisc_update
+        let want = !ops.unicast_filter() && !l.uc.addrs().is_empty();
+        if want != l.uc_promisc {
+            l.uc_promisc = want;
+            self.promisc_users(if want { 1 } else { -1 });
+        }
+        let fl = self.admin_flags();
+        ops.set_rx_mode(&RxMode {
+            promisc: fl & flags::IFF_PROMISC != 0,
+            allmulti: fl & flags::IFF_ALLMULTI != 0,
+            uc: l.uc.addrs(),
+            mc: l.mc.addrs(),
+        });
+    }
+
+    /// Add `inc` to the user count `n` of `flag`, which is set while
+    /// there are any; true if it changed
+    fn count_users(&self, n: &AtomicU32, flag: u32, inc: i32) -> bool {
+        let new = n.load(Ordering::Acquire).saturating_add_signed(inc);
+        n.store(new, Ordering::Release);
+        let old = if new == 0 {
+            self.flags.fetch_and(!flag, Ordering::AcqRel)
+        } else {
+            self.flags.fetch_or(flag, Ordering::AcqRel)
+        };
+        (old & flag == 0) != (new == 0)
+    }
+
+    /// Take the administrator's IFF_PROMISC and IFF_ALLMULTI from `new`,
+    /// each one user more or less when it changes (Linux
+    /// __dev_change_flags)
+    pub(crate) fn set_gflags(&self, rtnl: &crate::net::rtnl::RtnlGuard, new: u32) {
+        let new = new & flags::GFLAGS;
+        let changed = self.gflags.swap(new, Ordering::AcqRel) ^ new;
+        let inc = |f| if new & f != 0 { 1 } else { -1 };
+        if changed & flags::IFF_PROMISC != 0 {
+            self.set_promiscuity(rtnl, inc(flags::IFF_PROMISC));
+        }
+        if changed & flags::IFF_ALLMULTI != 0 {
+            self.set_allmulti(rtnl, inc(flags::IFF_ALLMULTI));
+        }
+    }
+
+    /// Allmulti users (IFLA_ALLMULTI)
+    pub fn allmulti(&self) -> u32 {
+        self.allmulti.load(Ordering::Acquire)
+    }
+
+    /// Promiscuity users (IFLA_PROMISCUITY)
     pub fn promiscuity(&self) -> u32 {
         self.promiscuity.load(Ordering::Acquire)
     }
@@ -876,14 +1177,14 @@ impl NetDevice {
         &self.ip_ptr
     }
 
-    /// Transmit a packet
+    /// Transmit a packet. The driver counts those it sent, at the time
+    /// and in the way Linux's does; what it refuses is counted here.
     pub fn xmit(&self, skb: Box<SkBuff>) -> Result<(), KernelError> {
         if !self.is_up() {
             self.stats.inc_tx_dropped();
             return Err(KernelError::NetworkDown);
         }
 
-        let len = skb.len() as u64;
         // Held across the driver's transmit: `detach_ops` waits for it
         let ops = self.ops.read();
         let Some(ops) = ops.as_ref() else {
@@ -891,11 +1192,7 @@ impl NetDevice {
             return Err(KernelError::NetworkDown);
         };
         match ops.xmit(skb) {
-            Ok(()) => {
-                self.stats.inc_tx_packets();
-                self.stats.add_tx_bytes(len);
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(KernelError::NoBufferSpace) => {
                 // Queue (TX ring) full: dropped, like a qdisc drop
                 self.stats.inc_tx_dropped();

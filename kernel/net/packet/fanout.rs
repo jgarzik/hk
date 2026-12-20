@@ -22,9 +22,14 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use crate::mm::page_alloc::Gfp;
+use crate::net::csum::Summed;
 use crate::net::dev::Tap;
-use crate::net::ethernet::PktType;
+use crate::net::ethernet::{ETH_HLEN, PktType};
 use crate::net::filter::{Ctx, Filter};
+use crate::net::gso::Gso;
+use crate::net::inet::frag::{self, Defrag};
+use crate::net::skb::SkBuff;
 use crate::net::socket::{OptIn, OptOut};
 use crate::sync::spin::RwLock;
 use crate::util::error::KernelError;
@@ -45,6 +50,8 @@ pub const PACKET_FANOUT_EBPF: u8 = 7;
 const FLAG_ROLLOVER: u16 = 0x1000;
 const FLAG_UNIQUEID: u16 = 0x2000;
 const FLAG_IGNORE_OUTGOING: u16 = 0x4000;
+const FLAG_DEFRAG: u16 = 0x8000;
+const ETH_P_IP: u16 = 0x0800;
 /// Linux PACKET_FANOUT_MAX
 const PACKET_FANOUT_MAX: u32 = 1 << 16;
 /// Members when the caller gives no max_num_members (legacy)
@@ -233,28 +240,69 @@ fn ctx<'a>(t: &'a Tap<'_>, proto: u16) -> Ctx<'a> {
     let data = if t.pkt_type == PktType::Outgoing {
         t.frame
     } else {
-        &t.frame[crate::net::ethernet::ETH_HLEN..]
+        t.frame.skip(ETH_HLEN)
     };
-    let ifindex = t.dev.ifindex();
-    Ctx {
-        data,
-        frame: t.frame,
-        net_off: crate::net::ethernet::ETH_HLEN,
-        protocol: proto,
-        pkt_type: t.pkt_type.num(),
-        ifindex,
-        ingress_ifindex: if t.pkt_type == PktType::Outgoing {
-            0
-        } else {
-            ifindex
-        },
-        hatype: t.dev.link().dev_type,
-        ..Default::default()
+    t.filter_ctx(data, proto)
+}
+
+/// What an IPv4 frame is to a group that wants whole datagrams (Linux
+/// ip_check_defrag)
+enum Whole {
+    /// No fragment, or none we can read
+    AsIs,
+    /// Kept until the rest comes (or dropped)
+    Kept,
+    /// The last one, the datagram with it: with a link-layer header
+    Done(alloc::boxed::Box<SkBuff>),
+}
+
+fn check_defrag(net: &Arc<crate::net::NetNamespace>, t: &Tap<'_>, proto: u16) -> Whole {
+    let Some(h) = t.frame.bytes::<20>(ETH_HLEN).filter(|_| proto == ETH_P_IP) else {
+        return Whole::AsIs;
+    };
+    let ihl = usize::from(h[0] & 0x0f) * 4;
+    let len = usize::from(u16::from_be_bytes([h[2], h[3]]));
+    let frag = u16::from_be_bytes([h[6], h[7]]) & 0x3fff != 0;
+    if h[0] >> 4 != 4 || ihl < 20 || len < ihl || !frag {
+        return Whole::AsIs;
+    }
+    // Without the padding; one cut short stays as it is
+    let len = ETH_HLEN + len;
+    if t.frame.len() < len {
+        return Whole::AsIs;
+    }
+    let copy = || {
+        let mut s = SkBuff::alloc(0, len, Gfp::ATOMIC)?;
+        s.mark_mac_header();
+        if !t.frame.copy_bits(0, s.put(len)?) {
+            return None;
+        }
+        s.pull(ETH_HLEN)?;
+        Some(s)
+    };
+    let Some(mut s) = copy() else {
+        return Whole::Kept;
+    };
+    s.dev = Some(t.dev.clone());
+    (s.mark, s.priority) = (t.mark, t.priority);
+    match net.frags.add(net, s, frag::User::Packet) {
+        Defrag::Whole(s) => {
+            net.mib.ip.inc(crate::net::mib::IPSTATS_MIB_REASMOKS);
+            Whole::Done(s)
+        }
+        Defrag::Pending => Whole::Kept,
+    }
+}
+
+/// Give a frame to the member of `f` that it is for
+fn rcv(f: &Fanout, t: &Tap<'_>, proto: u16) {
+    if let Some(m) = pick(f, t, proto) {
+        m.rcv(t, proto);
     }
 }
 
 /// Deliver a tapped frame to the namespace's groups that take it
-pub fn deliver(net: &crate::net::NetNamespace, t: &Tap<'_>, proto: u16) {
+pub fn deliver(net: &Arc<crate::net::NetNamespace>, t: &Tap<'_>, proto: u16) {
     // Under RCU as the socket walk (Linux: ptype handlers run under
     // rcu_read_lock): a ring swap's grace period waits for the member's
     // delivery, so a ring is never last released here
@@ -265,10 +313,32 @@ pub fn deliver(net: &crate::net::NetNamespace, t: &Tap<'_>, proto: u16) {
             return;
         };
         i += 1;
-        if f.wants(t, proto)
-            && let Some(m) = pick(&f, t, proto)
-        {
-            m.rcv(t, proto);
+        if !f.wants(t, proto) {
+            continue;
+        }
+        let whole = if f.has_flag(FLAG_DEFRAG) {
+            check_defrag(net, t, proto)
+        } else {
+            Whole::AsIs
+        };
+        match &whole {
+            Whole::AsIs => rcv(&f, t, proto),
+            Whole::Kept => {}
+            Whole::Done(s) => {
+                if let Some(frame) = s.mac_view() {
+                    rcv(
+                        &f,
+                        &Tap {
+                            frame,
+                            ip_summed: Summed::None,
+                            csum_start: None,
+                            gso: Gso::default(),
+                            ..*t
+                        },
+                        proto,
+                    );
+                }
+            }
         }
     }
 }

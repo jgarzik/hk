@@ -29,15 +29,20 @@
 //!   thread's tid (Linux ptrace_signal: task_pid_vnr(current->parent))
 
 use crate::harness::T;
+use crate::thread::Thread;
+use hk_syscall::SigAction;
+use hk_syscall::Space;
+use hk_syscall::load;
 use hk_syscall::{
-    sys_exit, sys_fork, sys_getpid, sys_getppid, sys_kill, sys_prctl, sys_ptrace, sys_setresgid,
+    Int, IoIn, IoOut, PR_SET_DUMPABLE, PTRACE_ATTACH, PTRACE_CONT, PTRACE_DETACH,
+    PTRACE_GETSIGINFO, PTRACE_PEEKDATA, PTRACE_PEEKTEXT, PTRACE_SETOPTIONS, PTRACE_SINGLESTEP,
+    PTRACE_SYSCALL, PTRACE_TRACEME, Ptrace, Remote, SigInfo, Zeroable, sys_exit, sys_fork,
+    sys_getpid, sys_getppid, sys_kill, sys_prctl, sys_ptrace, sys_ptrace_raw, sys_setresgid,
     sys_setresuid, sys_wait4,
 };
+#[cfg(target_arch = "x86_64")]
+use hk_syscall::{PTRACE_GETREGS, PTRACE_SETREGS};
 
-const PTRACE_TRACEME: i64 = 0;
-const PTRACE_CONT: i64 = 7;
-const PTRACE_SYSCALL: i64 = 24;
-const PTRACE_SETOPTIONS: i64 = 0x4200;
 const PTRACE_O_TRACESYSGOOD: u64 = 1;
 const SIGKILL: u32 = 9;
 const SIGSTOP: u32 = 19;
@@ -81,8 +86,6 @@ fn step_child() -> ! {
 }
 
 fn test_singlestep() {
-    const PTRACE_SINGLESTEP: i64 = 9;
-    const PTRACE_GETSIGINFO: i64 = 0x4202;
     const SIGTRAP: i64 = 5;
     const TRAP_TRACE: i64 = 2;
     let mut t = T::new(b"PTRACE_SINGLESTEP_TRACE");
@@ -90,20 +93,23 @@ fn test_singlestep() {
     if pid == 0 {
         step_child();
     }
-    t.eq(b"sigstop stop", stop_sig(pid) as i64, SIGSTOP as i64);
+    t.eq(
+        b"sigstop stop",
+        i64::from(stop_sig(pid)),
+        i64::from(SIGSTOP),
+    );
     let mut addrs = [0u64; 8];
     for a in addrs.iter_mut() {
         if !t.eq(b"step", sys_ptrace(PTRACE_SINGLESTEP, pid, 0, 0), 0)
-            || !t.eq(b"trap stop", stop_sig_within(pid) as i64, SIGTRAP)
+            || !t.eq(b"trap stop", i64::from(stop_sig_within(pid)), SIGTRAP)
         {
             break;
         }
-        // siginfo: si_signo, si_errno, si_code, pad, si_addr
-        let mut si = [0u64; 16];
-        sys_ptrace(PTRACE_GETSIGINFO, pid, 0, si.as_mut_ptr() as u64);
-        t.eq(b"si_signo", si[0] as i32 as i64, SIGTRAP);
-        t.eq(b"si_code", si[1] as i32 as i64, TRAP_TRACE);
-        *a = si[2];
+        let mut si = SigInfo::zeroed();
+        sys_ptrace(PTRACE_GETSIGINFO, pid, 0, &mut si);
+        t.eq(b"si_signo", i64::from(si.si_signo), SIGTRAP);
+        t.eq(b"si_code", i64::from(si.si_code), TRAP_TRACE);
+        *a = si.si_addr();
     }
     // Each step moved within the loop (nops and the branch back)
     let lo = addrs.iter().copied().min().unwrap_or(0);
@@ -117,7 +123,7 @@ fn test_singlestep() {
     t.ok(b"each step moves", moved, 0);
     sys_kill(pid, SIGKILL);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.done();
 }
 
@@ -130,12 +136,11 @@ extern "C" fn poke_target() -> u64 {
 const POISON: u64 = 0x5a5a_5a5a_5a5a_5a5a;
 
 fn text_word() -> u64 {
-    // SAFETY: the function's own (readable) text
-    unsafe { core::ptr::read_volatile(poke_target as *const u64) }
+    load(poke_target as extern "C" fn() -> u64 as usize as u64)
 }
 
 fn test_poke_text() {
-    const PTRACE_PEEKTEXT: i64 = 1;
+    let mut vm = Space::new();
     const PTRACE_POKETEXT: i64 = 4;
     const EFAULT: i64 = -14;
     const SIGSEGV: i32 = 11;
@@ -143,13 +148,12 @@ fn test_poke_text() {
     let addr = poke_target as *const u64 as u64;
     let orig = text_word();
     // An anonymous page no one touches
-    let fresh = hk_syscall::sys_mmap(0, 4096, 3, 0x22, -1, 0);
+    let fresh = vm.mmap(0, 4096, 3, 0x22, -1, 0);
     // A written page made PROT_NONE: still reachable by a forced access
-    let none = hk_syscall::sys_mmap(0, 4096, 3, 0x22, -1, 0);
+    let none = vm.mmap(0, 4096, 3, 0x22, -1, 0);
     if none > 0 {
-        // SAFETY: the page just mapped read-write
-        unsafe { core::ptr::write_volatile(none as *mut u64, 0x1111) };
-        hk_syscall::sys_mprotect(none as u64, 4096, 0);
+        vm.put::<u64>(none as u64, 0x1111);
+        vm.mprotect(none as u64, 4096, 0);
     }
     let pid = sys_fork();
     if pid == 0 {
@@ -159,63 +163,52 @@ fn test_poke_text() {
             sys_exit(3);
         }
         // Still read-only to the tracee: this faults
-        // SAFETY: deliberately writes read-only text (expected SIGSEGV)
-        unsafe { core::ptr::write_volatile(addr as *mut u64, 0) };
+        // SAFETY: read-only text (expected SIGSEGV), which this child does not
+        // run any more
+        unsafe { core::ptr::with_exposed_provenance_mut::<u64>(addr as usize).write_volatile(0) };
         sys_exit(4);
     }
     let step = (|| {
         if fresh < 0 || stop_sig(pid) != SIGSTOP as i32 {
             return 1;
         }
-        if sys_ptrace(PTRACE_POKETEXT, pid, addr, POISON) != 0 {
+        // SAFETY: the child has its own copy of the page
+        if unsafe { sys_ptrace_raw(PTRACE_POKETEXT, pid, addr, POISON) } != 0 {
             return 2;
         }
         let mut w = 0u64;
-        if sys_ptrace(PTRACE_PEEKTEXT, pid, addr, &mut w as *mut u64 as u64) != 0 || w != POISON {
+        if sys_ptrace(PTRACE_PEEKTEXT, pid, addr, &mut w) != 0 || w != POISON {
             return 3;
         }
         if text_word() != orig {
             return 4; // the tracer's own text changed: no copy was made
         }
         let local = [0u8; 8];
-        let liov = hk_syscall::IoVec {
-            iov_base: local.as_ptr(),
-            iov_len: 8,
-        };
-        let riov = hk_syscall::IoVec {
-            iov_base: addr as *const u8,
-            iov_len: 8,
-        };
-        if hk_syscall::sys_process_vm_writev(pid as i32, &liov, 1, &riov, 1, 0) != EFAULT {
+        let liov = [IoIn::new(&local)];
+        let riov = [Remote { addr, len: 8 }];
+        // SAFETY: the memory of the tracee, not shared with it
+        if unsafe { hk_syscall::sys_process_vm_writev(pid as i32, &liov, &riov, 0) } != EFAULT {
             return 5;
         }
         let mut got = [0xffu8; 8];
-        let liov = hk_syscall::IoVec {
-            iov_base: got.as_mut_ptr(),
-            iov_len: 8,
-        };
-        let riov = hk_syscall::IoVec {
-            iov_base: fresh as *const u8,
-            iov_len: 8,
-        };
-        if hk_syscall::sys_process_vm_readv(pid as i32, &liov, 1, &riov, 1, 0) != 8 || got != [0; 8]
-        {
+        let mut liov = [IoOut::new(&mut got)];
+        let riov = [Remote {
+            addr: fresh as u64,
+            len: 8,
+        }];
+        if hk_syscall::sys_process_vm_readv(pid as i32, &mut liov, &riov, 0) != 8 || got != [0; 8] {
             return 6;
         }
         // PROT_NONE: a forced read and write reach it (Linux FOLL_FORCE)
         let mut w = 0u64;
-        if none < 0
-            || sys_ptrace(PTRACE_PEEKTEXT, pid, none as u64, &mut w as *mut u64 as u64) != 0
-            || w != 0x1111
-        {
+        if none < 0 || sys_ptrace(PTRACE_PEEKTEXT, pid, none as u64, &mut w) != 0 || w != 0x1111 {
             return 9;
         }
-        if sys_ptrace(PTRACE_POKETEXT, pid, none as u64, 0x2222) != 0 {
+        // SAFETY: the child has its own copy of the page
+        if unsafe { sys_ptrace_raw(PTRACE_POKETEXT, pid, none as u64, 0x2222) } != 0 {
             return 10;
         }
-        if sys_ptrace(PTRACE_PEEKTEXT, pid, none as u64, &mut w as *mut u64 as u64) != 0
-            || w != 0x2222
-        {
+        if sys_ptrace(PTRACE_PEEKTEXT, pid, none as u64, &mut w) != 0 || w != 0x2222 {
             return 11;
         }
         sys_ptrace(PTRACE_CONT, pid, 0, 0);
@@ -225,7 +218,7 @@ fn test_poke_text() {
         }
         sys_ptrace(PTRACE_CONT, pid, 0, SIGSEGV as u64);
         let mut st = 0i32;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         if st & 0x7f != SIGSEGV {
             return 8;
         }
@@ -234,7 +227,7 @@ fn test_poke_text() {
     if step != 0 {
         sys_kill(pid, SIGKILL);
         let mut st = 0i32;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
     }
     t.eq(b"step", step, 0);
     t.done();
@@ -246,7 +239,7 @@ fn stop_sig_within(pid: i64) -> i32 {
     const WNOHANG: i32 = 1;
     let mut st = 0i32;
     for _ in 0..200 {
-        match sys_wait4(pid, &mut st, WNOHANG, 0) {
+        match sys_wait4(pid, Some(&mut st), WNOHANG, None) {
             0 => crate::helpers::sleep_ms(10),
             r if r == pid && st & 0xff == 0x7f => return (st >> 8) & 0xff,
             r if r == pid => return -st,
@@ -268,7 +261,7 @@ fn traced_child() -> ! {
 /// wait4 for `pid`: the stop signal of a stop, else -(status)
 fn stop_sig(pid: i64) -> i32 {
     let mut st = 0i32;
-    if sys_wait4(pid, &mut st, 0, 0) != pid {
+    if sys_wait4(pid, Some(&mut st), 0, None) != pid {
         return -1000;
     }
     if st & 0xff == 0x7f {
@@ -284,26 +277,38 @@ fn test_syscall_stop() {
     if pid == 0 {
         traced_child();
     }
-    t.eq(b"sigstop stop", stop_sig(pid) as i64, SIGSTOP as i64);
+    t.eq(
+        b"sigstop stop",
+        i64::from(stop_sig(pid)),
+        i64::from(SIGSTOP),
+    );
     let opt = sys_ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACESYSGOOD);
     t.eq(b"setoptions", opt, 0);
     // getppid entry: the tracer turns it into getpid (x86-64)
     t.eq(b"resume", sys_ptrace(PTRACE_SYSCALL, pid, 0, 0), 0);
-    t.eq(b"entry stop", stop_sig(pid) as i64, SYSGOOD_TRAP as i64);
+    t.eq(
+        b"entry stop",
+        i64::from(stop_sig(pid)),
+        i64::from(SYSGOOD_TRAP),
+    );
     let want = change_syscall(&mut t, pid);
     sys_ptrace(PTRACE_SYSCALL, pid, 0, 0);
-    t.eq(b"exit stop", stop_sig(pid) as i64, SYSGOOD_TRAP as i64);
+    t.eq(
+        b"exit stop",
+        i64::from(stop_sig(pid)),
+        i64::from(SYSGOOD_TRAP),
+    );
     // exit's entry stop, then it runs
     sys_ptrace(PTRACE_SYSCALL, pid, 0, 0);
     t.eq(
         b"exit entry stop",
-        stop_sig(pid) as i64,
-        SYSGOOD_TRAP as i64,
+        i64::from(stop_sig(pid)),
+        i64::from(SYSGOOD_TRAP),
     );
     sys_ptrace(PTRACE_CONT, pid, 0, 0);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
-    t.eq(b"exit status", ((st >> 8) & 0xff) as i64, want);
+    sys_wait4(pid, Some(&mut st), 0, None);
+    t.eq(b"exit status", i64::from((st >> 8) & 0xff), want);
     t.done();
 }
 
@@ -332,10 +337,16 @@ fn test_syscall_info() {
     let mut b = [0u64; 11];
     let mut info = |size: u64| {
         b = [u64::MAX; 11];
-        let n = sys_ptrace(GET_SYSCALL_INFO, pid, size, b.as_mut_ptr() as u64);
+        assert!(size as usize <= size_of_val(&b));
+        // SAFETY: the kernel writes at most `size` bytes
+        let n = unsafe { sys_ptrace_raw(GET_SYSCALL_INFO, pid, size, b.as_mut_ptr() as u64) };
         (n, b)
     };
-    t.eq(b"sigstop stop", stop_sig(pid) as i64, SIGSTOP as i64);
+    t.eq(
+        b"sigstop stop",
+        i64::from(stop_sig(pid)),
+        i64::from(SIGSTOP),
+    );
     sys_ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACESYSGOOD);
     let (n, v) = info(88);
     t.eq(b"signal stop's size", n, 24);
@@ -346,7 +357,11 @@ fn test_syscall_info() {
     );
 
     sys_ptrace(PTRACE_SYSCALL, pid, 0, 0);
-    t.eq(b"entry stop", stop_sig(pid) as i64, SYSGOOD_TRAP as i64);
+    t.eq(
+        b"entry stop",
+        i64::from(stop_sig(pid)),
+        i64::from(SYSGOOD_TRAP),
+    );
     let (n, v) = info(88);
     t.eq(b"entry size", n, 80);
     t.eq(b"entry kind", (v[0] & 0xff) as i64, 1);
@@ -354,8 +369,10 @@ fn test_syscall_info() {
     let mut regs = [0u64; 40];
     let mut iov = [regs.as_mut_ptr() as u64, 320];
     let mut set = |req: i64, kind: u64, len: u64| {
+        assert!(len <= 320);
         iov[1] = len;
-        let r = sys_ptrace(req, pid, kind, iov.as_mut_ptr() as u64);
+        // SAFETY: `iov` covers no more than `regs`, unreferenced here
+        let r = unsafe { sys_ptrace_raw(req, pid, kind, iov.as_mut_ptr() as u64) };
         (r, iov[1])
     };
     let full = words as u64 * 8;
@@ -377,7 +394,11 @@ fn test_syscall_info() {
     t.ok(b"sp", regs[sp] == v[2] && v[2] != 0, v[2] as i64);
 
     sys_ptrace(PTRACE_SYSCALL, pid, 0, 0);
-    t.eq(b"exit stop", stop_sig(pid) as i64, SYSGOOD_TRAP as i64);
+    t.eq(
+        b"exit stop",
+        i64::from(stop_sig(pid)),
+        i64::from(SYSGOOD_TRAP),
+    );
     let (n, v) = info(88);
     t.eq(b"exit size", n, 33);
     t.eq(b"exit kind", (v[0] & 0xff) as i64, 2);
@@ -392,7 +413,7 @@ fn test_syscall_info() {
     );
 
     sys_kill(pid, SIGKILL);
-    sys_wait4(pid, core::ptr::null_mut(), 0, 0);
+    sys_wait4(pid, None, 0, None);
     t.done();
 }
 
@@ -400,22 +421,12 @@ fn test_syscall_info() {
 /// expected exit status
 #[cfg(target_arch = "x86_64")]
 fn change_syscall(t: &mut T, pid: i64) -> i64 {
-    const PTRACE_GETREGS: i64 = 12;
-    const PTRACE_SETREGS: i64 = 13;
     const ORIG_RAX: usize = 15;
     let mut regs = [0u64; 27];
-    t.eq(
-        b"getregs",
-        sys_ptrace(PTRACE_GETREGS, pid, 0, regs.as_mut_ptr() as u64),
-        0,
-    );
+    t.eq(b"getregs", sys_ptrace(PTRACE_GETREGS, pid, 0, &mut regs), 0);
     t.eq(b"orig_rax", regs[ORIG_RAX] as i64, 110);
     regs[ORIG_RAX] = 39;
-    t.eq(
-        b"setregs",
-        sys_ptrace(PTRACE_SETREGS, pid, 0, regs.as_ptr() as u64),
-        0,
-    );
+    t.eq(b"setregs", sys_ptrace(PTRACE_SETREGS, pid, 0, &regs), 0);
     7
 }
 
@@ -430,28 +441,22 @@ fn test_stop_kill() {
     if pid == 0 {
         traced_child();
     }
-    t.eq(b"stop", stop_sig(pid) as i64, SIGSTOP as i64);
+    t.eq(b"stop", i64::from(stop_sig(pid)), i64::from(SIGSTOP));
     sys_kill(pid, SIGKILL);
     let mut st = 0i32;
-    t.eq(b"wait", sys_wait4(pid, &mut st, 0, 0), pid);
-    t.eq(b"killed", (st & 0x7f) as i64, SIGKILL as i64);
+    t.eq(b"wait", sys_wait4(pid, Some(&mut st), 0, None), pid);
+    t.eq(b"killed", i64::from(st & 0x7f), i64::from(SIGKILL));
     t.done();
 }
 
 /// The SIGUSR1 handler's si_pid in the tracee (0 until it runs)
 static SIPID: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
 
-#[repr(C, align(16))]
-struct TracerStack([u8; 16384]);
-static mut TRACER_STACK: TracerStack = TracerStack([0; 16384]);
-static mut TRACER_CTID: u32 = 0;
+static TRACER_THREAD: Thread = Thread::new();
 
-extern "C" fn on_usr1_info(_sig: i32, info: *const i32, _ctx: u64) {
-    // siginfo: si_pid after si_signo, si_errno, si_code and padding
-    // SAFETY: the kernel's siginfo for this delivery
-    let pid = unsafe { core::ptr::read_volatile(info.add(4)) };
+extern "C" fn on_usr1_info(_sig: i32, info: &SigInfo, _ctx: *mut u8) {
     SIPID.store(
-        i64::from(pid as u32) | 1 << 32,
+        i64::from(info.si_pid.cast_unsigned()) | 1 << 32,
         core::sync::atomic::Ordering::SeqCst,
     );
 }
@@ -459,31 +464,19 @@ extern "C" fn on_usr1_info(_sig: i32, info: *const i32, _ctx: u64) {
 /// The tracee: a SA_SIGINFO SIGUSR1 handler, a byte on `ready`, then
 /// sleep until the handler ran; its si_pid goes out on `ready` too
 fn sipid_tracee(ready: i32) -> ! {
-    const SA_SIGINFO: u64 = 4;
-    #[repr(C)]
-    struct SigAction {
-        handler: u64,
-        flags: u64,
-        restorer: u64,
-        mask: u64,
-    }
-    let act = SigAction {
-        handler: on_usr1_info as *const () as u64,
-        flags: SA_SIGINFO | hk_syscall::SA_RESTORER,
-        restorer: crate::signal::signals::restorer_addr(),
-        mask: 0,
-    };
-    hk_syscall::sys_rt_sigaction(10, &act as *const SigAction as u64, 0, 8);
+    let act = SigAction::info(on_usr1_info, 0);
+    hk_syscall::sys_rt_sigaction(10, Some(&act), None);
     // Unblocked (an earlier test may leave it blocked)
     let usr1 = 1u64 << 9;
-    hk_syscall::sys_rt_sigprocmask(1, &usr1 as *const u64 as u64, 0, 8);
+    hk_syscall::sys_rt_sigprocmask(1, Some(&usr1), None);
     let b = 1u8;
-    hk_syscall::sys_write(ready as u64, &b, 1);
+    hk_syscall::sys_write(ready as u64, &b);
+    // Not pause(): a signal taken between the check and it would be lost
     while SIPID.load(core::sync::atomic::Ordering::SeqCst) == 0 {
-        hk_syscall::sys_pause();
+        crate::helpers::sleep_ms(1);
     }
     let pid = SIPID.load(core::sync::atomic::Ordering::SeqCst) as u32 as i32;
-    hk_syscall::sys_write(ready as u64, (&pid as *const i32).cast(), 4);
+    hk_syscall::sys_write(ready as u64, &pid);
     sys_exit(0);
 }
 
@@ -492,20 +485,19 @@ fn sipid_tracee(ready: i32) -> ! {
 /// until the tracee reports the si_pid it got (the tracee reads its
 /// tracer as it takes the signal); its exit code is the check
 extern "C" fn sipid_tracer(arg: u64) -> ! {
-    const PTRACE_ATTACH: i64 = 16;
     const WALL: i32 = 0x4000_0000;
-    let (pid, rd) = ((arg >> 32) as i64, (arg & 0xffff_ffff) as u64);
+    let (pid, rd) = ((arg >> 32) as i64, (arg & 0xffff_ffff));
     let mut st = 0i32;
     let mut code = 0u64;
     if sys_ptrace(PTRACE_ATTACH, pid, 0, 0) != 0 {
         code = 1;
-    } else if sys_wait4(pid, &mut st, WALL, 0) != pid || st & 0xff != 0x7f {
+    } else if sys_wait4(pid, Some(&mut st), WALL, None) != pid || st & 0xff != 0x7f {
         code = 2;
     } else if sys_ptrace(PTRACE_CONT, pid, 0, 10) != 0 {
         code = 3;
     } else {
         let mut got = 0i32;
-        let n = hk_syscall::sys_read(rd, (&mut got as *mut i32).cast(), 4);
+        let n = hk_syscall::sys_read(rd, &mut got);
         if n != 4 {
             code = 4;
         } else if i64::from(got) != hk_syscall::sys_gettid() {
@@ -525,7 +517,7 @@ extern "C" fn sipid_tracer(arg: u64) -> ! {
 /// tracer thread's tid; 5: it was the process's pid)
 fn sipid_process() -> ! {
     let mut p = [0i32; 2];
-    if hk_syscall::sys_pipe2(p.as_mut_ptr(), 0) != 0 {
+    if hk_syscall::sys_pipe2(&mut p, 0) != 0 {
         sys_exit(10);
     }
     let c = sys_fork();
@@ -533,20 +525,17 @@ fn sipid_process() -> ! {
         sipid_tracee(p[1]);
     }
     let mut b = 0u8;
-    if hk_syscall::sys_read(p[0] as u64, &mut b, 1) != 1 {
+    if hk_syscall::sys_read(p[0] as u64, &mut b) != 1 {
         sys_exit(11);
     }
-    let top = unsafe { (&raw mut TRACER_STACK as *mut u8).add(16384) as u64 };
-    unsafe { core::ptr::write_volatile(&raw mut TRACER_CTID, 1) };
     let arg = ((c as u64) << 32) | p[0] as u64;
-    let tid =
-        unsafe { crate::mm::fork_mm::spawn_thread(top, sipid_tracer, arg, &raw mut TRACER_CTID) };
-    if tid <= 0 || !crate::mm::fork_mm::join(&raw mut TRACER_CTID) {
+    let tid = TRACER_THREAD.start(sipid_tracer, arg);
+    if tid <= 0 || !TRACER_THREAD.join() {
         sys_exit(12);
     }
     let code = SIPID.load(core::sync::atomic::Ordering::SeqCst);
     let mut st = 0i32;
-    sys_wait4(c, &mut st, 0, 0);
+    sys_wait4(c, Some(&mut st), 0, None);
     sys_exit(code as u64);
 }
 
@@ -557,8 +546,8 @@ fn test_tracer_sipid() {
         sipid_process();
     }
     let mut st = 0i32;
-    t.eq(b"wait", sys_wait4(pid, &mut st, 0, 0), pid);
-    t.eq(b"status", st as i64, 0);
+    t.eq(b"wait", sys_wait4(pid, Some(&mut st), 0, None), pid);
+    t.eq(b"status", i64::from(st), 0);
     t.done();
 }
 
@@ -569,8 +558,6 @@ static MAGIC: u64 = 0x1234_5678_9abc_def0;
 /// TRACEME child; exit status: bit 0 dumpable peek wrong, bit 1
 /// non-dumpable peek not EIO
 fn peek_tracer() -> ! {
-    const PTRACE_PEEKDATA: i64 = 2;
-    const PR_SET_DUMPABLE: i32 = 4;
     sys_setresgid(1000, 1000, 1000);
     sys_setresuid(1000, 1000, 1000);
     let mut bad = 0;
@@ -584,12 +571,7 @@ fn peek_tracer() -> ! {
         }
         stop_sig(pid);
         let mut word = 0u64;
-        let r = sys_ptrace(
-            PTRACE_PEEKDATA,
-            pid,
-            &MAGIC as *const u64 as u64,
-            &mut word as *mut u64 as u64,
-        );
+        let r = sys_ptrace(PTRACE_PEEKDATA, pid, &raw const MAGIC as u64, &mut word);
         if dumpable == 1 && (r != 0 || word != MAGIC) {
             bad |= 1;
         }
@@ -598,7 +580,7 @@ fn peek_tracer() -> ! {
         }
         sys_kill(pid, SIGKILL);
         let mut st = 0i32;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
     }
     sys_exit(bad);
 }
@@ -610,8 +592,8 @@ fn test_peek_dumpable() {
         peek_tracer();
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
-    t.eq(b"tracer status", st as i64, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
+    t.eq(b"tracer status", i64::from(st), 0);
     t.done();
 }
 
@@ -620,7 +602,8 @@ fn test_peek_dumpable() {
 /// (Linux sys_ptrace: ptrace_check_attach, then ptrace_request's
 /// default)
 fn test_unknown_request() {
-    const UNKNOWN: i64 = 0x7777;
+    // SAFETY: Linux has no such request
+    const UNKNOWN: Ptrace<Int> = unsafe { Ptrace::new(0x7777) };
     const ESRCH: i64 = -3;
     const EIO: i64 = -5;
     let mut t = T::new(b"PTRACE_UNKNOWN_EIO");
@@ -631,17 +614,16 @@ fn test_unknown_request() {
         sys_exit(0);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.ok(b"stopped", st & 0xff == 0x7f, i64::from(st));
     t.eq(b"untraced", sys_ptrace(UNKNOWN, 1, 0, 0), ESRCH);
     t.eq(b"stopped tracee", sys_ptrace(UNKNOWN, pid, 0, 0), EIO);
     sys_kill(pid, SIGKILL);
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.done();
 }
 
 fn test_resume_sig_eio() {
-    const PTRACE_DETACH: i64 = 17;
     const EIO: i64 = -5;
     let mut t = T::new(b"PTRACE_RESUME_SIG_EIO");
     let pid = sys_fork();
@@ -650,7 +632,7 @@ fn test_resume_sig_eio() {
         sys_kill(sys_getpid(), SIGSTOP);
         sys_exit(0);
     }
-    t.eq(b"stop", stop_sig(pid) as i64, SIGSTOP as i64);
+    t.eq(b"stop", i64::from(stop_sig(pid)), i64::from(SIGSTOP));
     t.eq(b"cont 99", sys_ptrace(PTRACE_CONT, pid, 0, 99), EIO);
     t.eq(b"cont 1<<32", sys_ptrace(PTRACE_CONT, pid, 0, 1 << 32), EIO);
     t.eq(b"syscall 65", sys_ptrace(PTRACE_SYSCALL, pid, 0, 65), EIO);
@@ -658,7 +640,7 @@ fn test_resume_sig_eio() {
     // Still stopped: this resume takes it
     t.eq(b"cont 0", sys_ptrace(PTRACE_CONT, pid, 0, 0), 0);
     let mut st = 0i32;
-    t.eq(b"wait", sys_wait4(pid, &mut st, 0, 0), pid);
+    t.eq(b"wait", sys_wait4(pid, Some(&mut st), 0, None), pid);
     t.eq(b"exit 0", i64::from(st), 0);
     t.done();
 }

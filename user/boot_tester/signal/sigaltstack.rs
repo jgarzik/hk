@@ -23,12 +23,16 @@
 //!   page is caught by an SA_ONSTACK handler
 
 use crate::harness::{R, check, report_r};
+use crate::thread::Slot;
+use crate::thread::Thread;
+use crate::thread::Words;
+use hk_syscall::Space;
 use hk_syscall::{
-    MAP_ANONYMOUS, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE, SA_ONSTACK, SA_RESTORER,
-    SA_SIGINFO, SIGCHLD, SIGSEGV, SIGUSR1, sys_exit, sys_exit_group, sys_fork, sys_getpid,
-    sys_gettid, sys_mmap, sys_mprotect, sys_munmap, sys_rt_sigaction, sys_sigaltstack, sys_tgkill,
-    sys_wait4,
+    MAP_ANONYMOUS, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE, SA_ONSTACK, SIGCHLD, SIGSEGV,
+    SIGUSR1, sys_exit, sys_exit_group, sys_fork, sys_getpid, sys_gettid, sys_rt_sigaction,
+    sys_sigaltstack, sys_tgkill, sys_wait4,
 };
+use hk_syscall::{Map, SigAction, SigInfo, SigStack, sys_sigaltstack_get};
 
 const SS_ONSTACK: i32 = 1;
 const SS_DISABLE: i32 = 2;
@@ -43,57 +47,49 @@ const MINSIGSTKSZ: u64 = 5120;
 const ALT_SIZE: u64 = 65536;
 const PAGE: u64 = 4096;
 
-#[repr(C, align(16))]
-struct Stack([u8; ALT_SIZE as usize]);
-static mut ALT: Stack = Stack([0; ALT_SIZE as usize]);
-static mut THREAD_STACK: Stack = Stack([0; ALT_SIZE as usize]);
-
-/// Linux stack_t
-#[repr(C)]
-#[derive(Clone, Copy, Default, PartialEq)]
-struct StackT {
-    ss_sp: u64,
-    ss_flags: i32,
-    _pad: i32,
-    ss_size: u64,
-}
-
-impl StackT {
-    const fn new(ss_sp: u64, ss_flags: i32, ss_size: u64) -> Self {
-        Self {
-            ss_sp,
-            ss_flags,
-            _pad: 0,
-            ss_size,
-        }
-    }
-}
+/// The alternate stack, only ever used by handlers
+static ALT: Slot<Map> = Slot::new();
+static THREAD: Thread<{ ALT_SIZE as usize }> = Thread::new();
 
 /// What the SIGUSR1 handler saw
-#[derive(Clone, Copy, Default)]
 struct Seen {
     count: u64,
     /// Its own stack pointer
     sp: u64,
     /// ucontext uc_stack
-    uc: StackT,
+    uc: SigStack,
     /// sigaltstack(NULL, &oss) inside it
-    query: StackT,
+    query: SigStack,
     /// sigaltstack(&WANT, NULL) inside it
     set_ret: i64,
 }
 
-static mut SEEN: Seen = Seen {
-    count: 0,
-    sp: 0,
-    uc: StackT::new(0, 0, 0),
-    query: StackT::new(0, 0, 0),
-    set_ret: 0,
-};
+static SEEN: Words<9> = Words::new();
+fn words(ss: SigStack) -> [u64; 3] {
+    [ss.ss_sp, u64::from(ss.ss_flags.cast_unsigned()), ss.ss_size]
+}
+
+fn stack([sp, flags, size]: [u64; 3]) -> SigStack {
+    SigStack::new(sp, flags as i32, size)
+}
+
+fn seen() -> Seen {
+    let [count, sp, u0, u1, u2, q0, q1, q2, r] = SEEN.get();
+    Seen {
+        count,
+        sp,
+        uc: stack([u0, u1, u2]),
+        query: stack([q0, q1, q2]),
+        set_ret: r.cast_signed(),
+    }
+}
+
 /// The stack the test installed (the handler tries to install it again)
-static mut WANT: StackT = StackT::new(0, 0, 0);
+static WANT: Words<3> = Words::new();
 
 pub fn run_tests() {
+    let (prot, flags) = (PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+    ALT.set(Map::new(ALT_SIZE, prot, flags, -1, 0).expect("mmap"));
     test_mode_onstack();
     test_minsize();
     test_deliver();
@@ -107,7 +103,7 @@ pub fn run_tests() {
 }
 
 fn alt() -> u64 {
-    (&raw mut ALT) as u64
+    ALT.get().addr()
 }
 
 /// `sp` lies on the alt stack (Linux __on_sig_stack: it grows down)
@@ -118,10 +114,12 @@ fn in_alt(sp: u64) -> bool {
 #[inline(always)]
 fn cur_sp() -> u64 {
     let sp: u64;
+    // SAFETY: reads the stack pointer
     #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::asm!("mov {}, rsp", out(reg) sp)
     };
+    // SAFETY: reads the stack pointer
     #[cfg(target_arch = "aarch64")]
     unsafe {
         core::arch::asm!("mov {}, sp", out(reg) sp)
@@ -129,19 +127,20 @@ fn cur_sp() -> u64 {
     sp
 }
 
-fn set(ss: StackT) -> i64 {
-    sys_sigaltstack(&ss as *const StackT as u64, 0)
+fn set(ss: SigStack) -> i64 {
+    // SAFETY: no stack, or (part of) ALT, which nothing else uses
+    unsafe { sys_sigaltstack(&ss) }
 }
 
 /// Install `ss` as the stack the test wants (the handler's retry too)
-fn want(ss: StackT) -> i64 {
-    unsafe { core::ptr::write_volatile(&raw mut WANT, ss) };
+fn want(ss: SigStack) -> i64 {
+    WANT.set(words(ss));
     set(ss)
 }
 
-fn get() -> StackT {
-    let mut oss = StackT::new(0, -1, 0);
-    let r = sys_sigaltstack(0, &mut oss as *mut StackT as u64);
+fn get() -> SigStack {
+    let mut oss = SigStack::new(0, -1, 0);
+    let r = sys_sigaltstack_get(&mut oss);
     if r != 0 {
         oss.ss_flags = r as i32;
     }
@@ -149,46 +148,32 @@ fn get() -> StackT {
 }
 
 fn disable() {
-    set(StackT::new(0, SS_DISABLE, 0));
+    set(SigStack::new(0, SS_DISABLE, 0));
 }
 
-extern "C" fn usr1(_sig: i32, _info: *const u8, ucp: *const u8) {
+/// What the test sees of the handler's frame
+///
+/// # Safety
+/// The kernel runs it as an `InfoHandler`.
+unsafe extern "C" fn usr1(_sig: i32, _info: &SigInfo, ucp: *mut u8) {
     let sp = cur_sp();
     // uc_stack follows uc_flags and uc_link on both arches
-    let uc = unsafe { core::ptr::read_unaligned(ucp.add(16) as *const StackT) };
+    // SAFETY: the ucontext of this handler
+    let uc = unsafe { ucp.add(16).cast::<SigStack>().read_unaligned() };
     let query = get();
-    let set_ret = set(unsafe { core::ptr::read_volatile(&raw const WANT) });
-    unsafe {
-        let count = core::ptr::read_volatile(&raw const SEEN).count + 1;
-        core::ptr::write_volatile(
-            &raw mut SEEN,
-            Seen {
-                count,
-                sp,
-                uc,
-                query,
-                set_ret,
-            },
-        );
-    }
-}
-
-fn action(handler: u64, flags: u64) -> [u64; 4] {
-    [
-        handler,
-        SA_SIGINFO | SA_RESTORER | flags,
-        crate::signal::signals::restorer_addr(),
-        0,
-    ]
+    let set_ret = set(stack(WANT.get()));
+    let ([u0, u1, u2], [q0, q1, q2]) = (words(uc), words(query));
+    let (count, r) = (seen().count + 1, set_ret.cast_unsigned());
+    SEEN.set([count, sp, u0, u1, u2, q0, q1, q2, r]);
 }
 
 /// Raise SIGUSR1 with the handler's sa_flags `flags`; what it saw
 fn raise(flags: u64) -> Seen {
-    let act = action(usr1 as *const () as u64, flags);
-    sys_rt_sigaction(SIGUSR1, act.as_ptr() as u64, 0, 8);
-    unsafe { core::ptr::write_volatile(&raw mut SEEN, Seen::default()) };
+    let act = SigAction::info(usr1, flags);
+    sys_rt_sigaction(SIGUSR1, Some(&act), None);
+    SEEN.set([0; 9]);
     sys_tgkill(sys_getpid(), sys_gettid(), SIGUSR1);
-    unsafe { core::ptr::read_volatile(&raw const SEEN) }
+    seen()
 }
 
 fn test_mode_onstack() {
@@ -197,12 +182,16 @@ fn test_mode_onstack() {
 }
 
 fn mode_onstack() -> R {
-    let r = set(StackT::new(alt(), SS_ONSTACK, ALT_SIZE));
+    let r = set(SigStack::new(alt(), SS_ONSTACK, ALT_SIZE));
     check(b"set SS_ONSTACK", r == 0, r)?;
     let q = get();
     check(b"sp", q.ss_sp == alt(), q.ss_sp as i64)?;
     check(b"size", q.ss_size == ALT_SIZE, q.ss_size as i64)?;
-    check(b"flags off the stack", q.ss_flags == 0, q.ss_flags as i64)
+    check(
+        b"flags off the stack",
+        q.ss_flags == 0,
+        i64::from(q.ss_flags),
+    )
 }
 
 fn test_minsize() {
@@ -211,9 +200,9 @@ fn test_minsize() {
 }
 
 fn minsize() -> R {
-    let r = set(StackT::new(alt(), 0, MINSIGSTKSZ - 1));
+    let r = set(SigStack::new(alt(), 0, MINSIGSTKSZ - 1));
     check(b"below MINSIGSTKSZ", r == ENOMEM, r)?;
-    let r = set(StackT::new(alt(), 0, MINSIGSTKSZ));
+    let r = set(SigStack::new(alt(), 0, MINSIGSTKSZ));
     check(b"at MINSIGSTKSZ", r == 0, r)
 }
 
@@ -223,7 +212,7 @@ fn test_deliver() {
 }
 
 fn deliver() -> R {
-    let r = want(StackT::new(alt(), 0, ALT_SIZE));
+    let r = want(SigStack::new(alt(), 0, ALT_SIZE));
     check(b"set", r == 0, r)?;
     let s = raise(SA_ONSTACK);
     check(b"SA_ONSTACK ran", s.count == 1, s.count as i64)?;
@@ -239,8 +228,9 @@ fn test_fresh() {
 }
 
 fn fresh() -> R {
+    let mut vm = Space::new();
     let len = 4 * PAGE;
-    let base = sys_mmap(
+    let base = vm.mmap(
         0,
         len,
         PROT_READ | PROT_WRITE,
@@ -254,10 +244,10 @@ fn fresh() -> R {
     // bytes with AVX, 64-byte aligned below the top) starts in the
     // page below, which nothing touched
     let size = 3 * PAGE + 580;
-    let r = want(StackT::new(base, 0, size));
+    let r = want(SigStack::new(base, 0, size));
     let s = raise(SA_ONSTACK);
     disable();
-    sys_munmap(base, len);
+    vm.munmap(base, len);
     check(b"set", r == 0, r)?;
     check(b"ran", s.count == 1, s.count as i64)?;
     check(b"sp on it", s.sp > base && s.sp - base <= size, s.sp as i64)
@@ -269,7 +259,7 @@ fn test_ucstack() {
 }
 
 fn ucstack() -> R {
-    let ss = StackT::new(alt(), 0, ALT_SIZE);
+    let ss = SigStack::new(alt(), 0, ALT_SIZE);
     let r = want(ss);
     check(b"set", r == 0, r)?;
     let s = raise(SA_ONSTACK);
@@ -283,16 +273,16 @@ fn ucstack() -> R {
     check(
         b"uc_stack.ss_flags",
         s.uc.ss_flags == 0,
-        s.uc.ss_flags as i64,
+        i64::from(s.uc.ss_flags),
     )?;
     // A stack set with SS_ONSTACK keeps that mode word
-    let r = want(StackT::new(alt(), SS_ONSTACK, ALT_SIZE));
+    let r = want(SigStack::new(alt(), SS_ONSTACK, ALT_SIZE));
     check(b"set SS_ONSTACK", r == 0, r)?;
     let s = raise(SA_ONSTACK);
     check(
         b"uc_stack mode",
         s.uc.ss_flags == SS_ONSTACK,
-        s.uc.ss_flags as i64,
+        i64::from(s.uc.ss_flags),
     )
 }
 
@@ -302,7 +292,7 @@ fn test_onstack_eperm() {
 }
 
 fn onstack_eperm() -> R {
-    let r = want(StackT::new(alt(), 0, ALT_SIZE));
+    let r = want(SigStack::new(alt(), 0, ALT_SIZE));
     check(b"set", r == 0, r)?;
     let s = raise(SA_ONSTACK);
     check(b"ran", s.count == 1, s.count as i64)?;
@@ -310,11 +300,11 @@ fn onstack_eperm() -> R {
     check(
         b"query flags",
         s.query.ss_flags == SS_ONSTACK,
-        s.query.ss_flags as i64,
+        i64::from(s.query.ss_flags),
     )?;
     check(b"query sp", s.query.ss_sp == alt(), s.query.ss_sp as i64)?;
     let q = get();
-    check(b"after: flags", q.ss_flags == 0, q.ss_flags as i64)
+    check(b"after: flags", q.ss_flags == 0, i64::from(q.ss_flags))
 }
 
 fn test_autodisarm() {
@@ -323,25 +313,25 @@ fn test_autodisarm() {
 }
 
 fn autodisarm() -> R {
-    let ss = StackT::new(alt(), SS_AUTODISARM, ALT_SIZE);
+    let ss = SigStack::new(alt(), SS_AUTODISARM, ALT_SIZE);
     let r = want(ss);
     check(b"set", r == 0, r)?;
     let q = get();
     check(
         b"query flags",
         q.ss_flags == SS_AUTODISARM,
-        q.ss_flags as i64,
+        i64::from(q.ss_flags),
     )?;
     // The handler re-installing it would hide the restore: it tries an
     // invalid mode instead
-    unsafe { core::ptr::write_volatile(&raw mut WANT, StackT::new(0, 7, 0)) };
+    WANT.set(words(SigStack::new(0, 7, 0)));
     let s = raise(SA_ONSTACK);
     check(b"ran", s.count == 1, s.count as i64)?;
     check(b"sp on alt", in_alt(s.sp), s.sp as i64)?;
     check(
         b"inside: flags",
         s.query.ss_flags == SS_DISABLE,
-        s.query.ss_flags as i64,
+        i64::from(s.query.ss_flags),
     )?;
     check(
         b"inside: size",
@@ -351,7 +341,7 @@ fn autodisarm() -> R {
     check(
         b"uc_stack flags",
         s.uc.ss_flags == SS_AUTODISARM,
-        s.uc.ss_flags as i64,
+        i64::from(s.uc.ss_flags),
     )?;
     let q = get();
     check(b"after: sp", q.ss_sp == alt(), q.ss_sp as i64)?;
@@ -359,7 +349,7 @@ fn autodisarm() -> R {
     check(
         b"after: flags",
         q.ss_flags == SS_AUTODISARM,
-        q.ss_flags as i64,
+        i64::from(q.ss_flags),
     )
 }
 
@@ -369,11 +359,10 @@ fn test_fork() {
 }
 
 /// What a vfork child or a thread found
-static mut CHILD_SAW: StackT = StackT::new(0, 0, 0);
-static mut CTID: u32 = 0;
+static CHILD_SAW: Words<3> = Words::new();
 
 fn fork() -> R {
-    let ss = StackT::new(alt(), 0, ALT_SIZE);
+    let ss = SigStack::new(alt(), 0, ALT_SIZE);
     let r = set(ss);
     check(b"set", r == 0, r)?;
     let pid = sys_fork();
@@ -382,16 +371,16 @@ fn fork() -> R {
     }
     check(b"fork", pid > 0, pid)?;
     let mut st = -1i32;
-    sys_wait4(pid, &mut st, 0, 0);
-    check(b"fork child inherits", st == 0, st as i64)?;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    check(b"fork child inherits", st == 0, i64::from(st))?;
     vfork_child();
-    let saw = unsafe { core::ptr::read_volatile(&raw const CHILD_SAW) };
-    check(b"vfork child inherits", saw == ss, saw.ss_flags as i64)?;
+    let saw = stack(CHILD_SAW.get());
+    check(b"vfork child inherits", saw == ss, i64::from(saw.ss_flags))?;
     let saw = thread_saw();
     check(
         b"thread flags",
         saw.ss_flags == SS_DISABLE,
-        saw.ss_flags as i64,
+        i64::from(saw.ss_flags),
     )?;
     check(b"thread size", saw.ss_size == 0, saw.ss_size as i64)
 }
@@ -401,48 +390,50 @@ fn fork() -> R {
 fn vfork_child() {
     const CLONE_VM: u64 = 0x100;
     const CLONE_VFORK: u64 = 0x4000;
-    unsafe { core::ptr::write_volatile(&raw mut CHILD_SAW, StackT::default()) };
-    let c = hk_syscall::sys_clone(CLONE_VM | CLONE_VFORK | SIGCHLD as u64, 0, 0, 0, 0);
+    CHILD_SAW.set([0; 3]);
+    let mut oss = SigStack::default();
+    let flags = CLONE_VM | CLONE_VFORK | u64::from(SIGCHLD);
+    // SAFETY: the caller sleeps until this child, which only makes calls
+    // and leaves `oss` filled, exits
+    let c = unsafe { hk_syscall::clone_raw(flags, 0, 0, 0, 0) };
     if c == 0 {
-        sys_sigaltstack(0, (&raw mut CHILD_SAW) as u64);
+        sys_sigaltstack_get(&mut oss);
+        CHILD_SAW.set(words(oss));
         sys_exit(0);
     }
     if c > 0 {
         let mut st = 0i32;
-        sys_wait4(c, &mut st, 0, 0);
+        sys_wait4(c, Some(&mut st), 0, None);
     }
 }
 
 extern "C" fn thread(_arg: u64) -> ! {
-    let mut oss = StackT::new(0, -1, 0);
-    sys_sigaltstack(0, &mut oss as *mut StackT as u64);
-    unsafe { core::ptr::write_volatile(&raw mut CHILD_SAW, oss) };
+    let mut oss = SigStack::new(0, -1, 0);
+    sys_sigaltstack_get(&mut oss);
+    CHILD_SAW.set(words(oss));
     sys_exit(0)
 }
 
 /// What a new CLONE_VM thread finds
-fn thread_saw() -> StackT {
-    use crate::mm::fork_mm::{join, spawn_thread};
-    unsafe { core::ptr::write_volatile(&raw mut CHILD_SAW, StackT::new(0, -1, 0)) };
-    let top = (&raw mut THREAD_STACK) as u64 + ALT_SIZE;
+fn thread_saw() -> SigStack {
+    CHILD_SAW.set(words(SigStack::new(0, -1, 0)));
     // Cleared by the thread's exit (CLONE_CHILD_CLEARTID)
-    unsafe { core::ptr::write_volatile(&raw mut CTID, 1) };
-    let tid = unsafe { spawn_thread(top, thread, 0, &raw mut CTID) };
-    if tid <= 0 || !join(&raw mut CTID) {
-        return StackT::new(0, -100, 0);
+    let tid = THREAD.start(thread, 0);
+    if tid <= 0 || !THREAD.join() {
+        return SigStack::new(0, -100, 0);
     }
-    unsafe { core::ptr::read_volatile(&raw const CHILD_SAW) }
+    stack(CHILD_SAW.get())
 }
 
 /// The guard page below the overflowing stack
-static mut GUARD: u64 = 0;
+static GUARD: Words<1> = Words::new();
 
 /// SIGSEGV on the alt stack: exit 0 if it is there and the fault is the
 /// guard page's
-extern "C" fn segv(_sig: i32, info: *const u8, _ucp: *const u8) {
+extern "C" fn segv(_sig: i32, info: &SigInfo, _ucp: *mut u8) {
     let sp = cur_sp();
-    let addr = unsafe { *(info.add(16) as *const u64) };
-    let guard = unsafe { core::ptr::read_volatile(&raw const GUARD) };
+    let addr = info.si_addr();
+    let [guard] = GUARD.get();
     let code = if !in_alt(sp) {
         2
     } else if !(guard..guard + PAGE).contains(&addr) {
@@ -464,15 +455,16 @@ fn overflow() -> R {
     }
     check(b"fork", pid > 0, pid)?;
     let mut st = -1i32;
-    sys_wait4(pid, &mut st, 0, 0);
-    check(b"not killed", st & 0x7f == 0, (st & 0x7f) as i64)?;
-    check(b"exit code", st == 0, ((st >> 8) & 0xff) as i64)
+    sys_wait4(pid, Some(&mut st), 0, None);
+    check(b"not killed", st & 0x7f == 0, i64::from(st & 0x7f))?;
+    check(b"exit code", st == 0, i64::from((st >> 8) & 0xff))
 }
 
 /// Run off the bottom of a 64 KiB stack into its guard page
 fn overflow_child() -> ! {
+    let mut vm = Space::new();
     let len = ALT_SIZE + PAGE;
-    let base = sys_mmap(
+    let base = vm.mmap(
         0,
         len,
         PROT_READ | PROT_WRITE,
@@ -480,18 +472,20 @@ fn overflow_child() -> ! {
         -1,
         0,
     );
-    if base < 0 || sys_mprotect(base as u64, PAGE, PROT_NONE) != 0 {
+    if base < 0 || vm.mprotect(base as u64, PAGE, PROT_NONE) != 0 {
         sys_exit_group(10);
     }
-    unsafe { core::ptr::write_volatile(&raw mut GUARD, base as u64) };
-    if set(StackT::new(alt(), 0, ALT_SIZE)) != 0 {
+    GUARD.set([base as u64]);
+    if set(SigStack::new(alt(), 0, ALT_SIZE)) != 0 {
         sys_exit_group(11);
     }
-    let act = action(segv as *const () as u64, SA_ONSTACK);
-    if sys_rt_sigaction(SIGSEGV, act.as_ptr() as u64, 0, 8) != 0 {
+    let act = SigAction::info(segv, SA_ONSTACK);
+    if sys_rt_sigaction(SIGSEGV, Some(&act), None) != 0 {
         sys_exit_group(12);
     }
     let top = base as u64 + len;
+    // SAFETY: never returns; writes down the mapping until the fault ends
+    // the process
     #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::asm!(
@@ -504,6 +498,8 @@ fn overflow_child() -> ! {
             options(noreturn),
         )
     }
+    // SAFETY: never returns; writes down the mapping until the fault ends
+    // the process
     #[cfg(target_arch = "aarch64")]
     unsafe {
         core::arch::asm!(

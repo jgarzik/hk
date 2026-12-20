@@ -13,8 +13,9 @@ use crate::net::NetNamespace;
 use crate::net::arp::arp_tbl;
 use crate::net::device::NetDevice;
 use crate::net::inet::fib::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RouteType};
-use crate::net::neigh::{Key, NeighInfo, Neighbour, nud, upd};
+use crate::net::neigh::{Key, NeighInfo, Neighbour, ntf, nud, upd};
 use crate::net::netlink::attr::{Attrs, NlBuf, align, attr_size, msg_size, nlmsg_new};
+use crate::net::netlink::policy::{Attr, DEPRECATED_STRICT, Kind, LIBERAL, Policy, table, with};
 use crate::net::netlink::{
     ExtAck, NETLINK_ROUTE, NLM_F_DUMP_FILTERED, NlSock, kernel_skb, notify as nl_notify,
 };
@@ -37,6 +38,11 @@ const NDA_PROBES: u16 = 4;
 const NDA_IFINDEX: u16 = 8;
 const NDA_MASTER: u16 = 9;
 const NDA_PROTOCOL: u16 = 12;
+const NDA_VLAN: u16 = 5;
+const NDA_PORT: u16 = 6;
+const NDA_VNI: u16 = 7;
+const NDA_NH_ID: u16 = 13;
+const NDA_FDB_EXT_ATTRS: u16 = 14;
 const NDA_FLAGS_EXT: u16 = 15;
 pub const NDA_MAX: u16 = 16;
 
@@ -44,8 +50,34 @@ pub const NDA_MAX: u16 = 16;
 pub const NTF_USE: u32 = 0x01;
 pub const NTF_PROXY: u32 = 0x08;
 const NTF_EXT_SHIFT: u32 = 8;
-const NTF_MANAGED: u32 = 1 << NTF_EXT_SHIFT;
-const NTF_EXT_VALIDATED: u32 = 4 << NTF_EXT_SHIFT;
+/// What ndm_flags holds
+const NTF_OLD_MASK: u32 = 0xff;
+
+/// NTF_EXT_MASK: managed, locked, externally validated
+const NTF_EXT_MASK: u64 = 7;
+
+/// Linux nda_policy
+static NDA_POLICY: Policy = Policy {
+    strict_from: NDA_NH_ID,
+    attrs: &with::<{ NDA_MAX as usize + 1 }>(
+        table(&[
+            (NDA_DST, Kind::Binary(MAX_ADDR_LEN as u16)),
+            (NDA_LLADDR, Kind::Binary(MAX_ADDR_LEN as u16)),
+            // sizeof(struct nda_cacheinfo)
+            (NDA_CACHEINFO, Kind::Unspec(16)),
+            (NDA_PROBES, Kind::U32),
+            (NDA_VLAN, Kind::U16),
+            (NDA_PORT, Kind::U16),
+            (NDA_VNI, Kind::U32),
+            (NDA_IFINDEX, Kind::U32),
+            (NDA_MASTER, Kind::U32),
+            (NDA_PROTOCOL, Kind::U8),
+            (NDA_NH_ID, Kind::U32),
+            (NDA_FDB_EXT_ATTRS, Kind::Nested(None)),
+        ]),
+        &[(NDA_FLAGS_EXT, Attr::mask(Kind::U32, NTF_EXT_MASK))],
+    ),
+};
 
 /// struct ndmsg
 pub const NDMSG_LEN: usize = 12;
@@ -68,13 +100,13 @@ const NEIGH_NLMSG_SIZE: usize = msg_size(
 );
 
 /// struct ndmsg bytes
-fn ndmsg_hdr(ifindex: u32, state: u16, flags: u8) -> [u8; NDMSG_LEN] {
+fn ndmsg_hdr(ifindex: u32, state: u16, flags: u8, ty: u8) -> [u8; NDMSG_LEN] {
     let mut h = [0u8; NDMSG_LEN];
     h[0] = AF_INET;
     h[4..8].copy_from_slice(&ifindex.to_ne_bytes());
     h[8..10].copy_from_slice(&state.to_ne_bytes());
     h[10] = flags;
-    h[11] = RouteType::Unicast as u8;
+    h[11] = ty;
     h
 }
 
@@ -88,7 +120,12 @@ pub fn fill_neigh(
     seq: u32,
     pid: u32,
 ) -> Result<(), KernelError> {
-    let h = ndmsg_hdr(e.ifindex, u16::from(e.state), 0);
+    let h = ndmsg_hdr(
+        e.ifindex,
+        u16::from(e.state),
+        (e.flags & NTF_OLD_MASK) as u8,
+        e.ty,
+    );
     let m = nb.msg_put(ty, flags, seq, pid, &h)?;
     match neigh_attrs(nb, e) {
         Ok(()) => {
@@ -119,6 +156,10 @@ fn neigh_attrs(nb: &mut NlBuf<'_>, e: &NeighInfo) -> Result<(), KernelError> {
     if e.protocol != 0 {
         nb.put(NDA_PROTOCOL, &[e.protocol])?;
     }
+    let ext = e.flags >> NTF_EXT_SHIFT;
+    if ext != 0 {
+        nb.put_u32(NDA_FLAGS_EXT, ext)?;
+    }
     Ok(())
 }
 
@@ -133,8 +174,12 @@ pub fn fill_pneigh(
     pid: u32,
 ) -> Result<(), KernelError> {
     let f = pn.flags();
-    // ndm_flags holds the low byte (Linux NTF_OLD_MASK)
-    let h = ndmsg_hdr(pn.ifindex(), 0, (f & 0xff) as u8 | NTF_PROXY as u8);
+    let h = ndmsg_hdr(
+        pn.ifindex(),
+        0,
+        (f & NTF_OLD_MASK) as u8 | NTF_PROXY as u8,
+        RouteType::Unicast as u8,
+    );
     let m = nb.msg_put(ty, flags, seq, pid, &h)?;
     let r = (|| {
         nb.put(NDA_DST, &pn.key[..KEY_LEN])?;
@@ -198,19 +243,23 @@ struct NdReq<'a> {
     attrs: Attrs<'a>,
 }
 
-fn ndmsg<'a>(p: &'a [u8], ext: &'a ExtAck) -> Result<NdReq<'a>, KernelError> {
-    if p.len() < NDMSG_LEN {
-        return Err(KernelError::InvalidArgument);
-    }
-    Ok(NdReq {
+/// `level`: how strictly the attributes are checked
+fn ndmsg<'a>(p: &'a [u8], level: u8, ext: &'a ExtAck) -> Result<NdReq<'a>, KernelError> {
+    let b = p.get(NDMSG_LEN..).ok_or(KernelError::InvalidArgument)?;
+    Ok(nd_req(p, Attrs::checked(b, &NDA_POLICY, level, ext)?))
+}
+
+/// The header `p` starts with, whole, and its attributes
+fn nd_req<'a>(p: &'a [u8], attrs: Attrs<'a>) -> NdReq<'a> {
+    NdReq {
         family: p[0],
         ifindex: u32::from_ne_bytes([p[4], p[5], p[6], p[7]]),
         state: u16::from_ne_bytes([p[8], p[9]]),
         flags: p[10],
         pad: p[1..4].iter().any(|&b| b != 0),
         ty: p[11],
-        attrs: Attrs::parse(&p[NDMSG_LEN..], NDA_MAX)?.ext(ext),
-    })
+        attrs,
+    }
 }
 
 /// The key of NDA_DST `dst`, after the family check (Linux
@@ -244,9 +293,20 @@ fn nd_dev(net: &NetNamespace, i: u32) -> Result<Option<Arc<NetDevice>>, KernelEr
     }
 }
 
+/// NTF_EXT_VALIDATED, if among `f`, finds a valid state: the one asked
+/// for, or the one USE and MANAGED leave the entry in, `left`
+fn can_validate(f: u32, asked: u8, left: u8) -> bool {
+    let state = if f & (NTF_USE | ntf::MANAGED) != 0 {
+        left
+    } else {
+        asked
+    };
+    f & ntf::EXT_VALIDATED == 0 || state & nud::VALID != 0
+}
+
 /// RTM_NEWNEIGH (Linux neigh_add; RTNL held by the caller)
 pub fn newneigh(sk: &NlSock, nlflags: u16, p: &[u8], ext: &ExtAck) -> Result<(), KernelError> {
-    let r = ndmsg(p, ext)?;
+    let r = ndmsg(p, LIBERAL, ext)?;
     let a = &r.attrs;
     let dst = a.max(NDA_DST, MAX_ADDR_LEN)?;
     let lladdr = a.max(NDA_LLADDR, MAX_ADDR_LEN)?;
@@ -266,7 +326,7 @@ pub fn newneigh(sk: &NlSock, nlflags: u16, p: &[u8], ext: &ExtAck) -> Result<(),
     let key = key_of(r.family, dst, ext, "Invalid network address")?;
     let state = r.state as u8; // ndm_state is a u16 holding a u8 state
     if ndm_flags & NTF_PROXY != 0 {
-        if ndm_flags & (NTF_MANAGED | NTF_EXT_VALIDATED) != 0 {
+        if ndm_flags & (ntf::MANAGED | ntf::EXT_VALIDATED) != 0 {
             ext.msg("Invalid NTF_* flag combination");
             return Err(KernelError::InvalidArgument);
         }
@@ -286,14 +346,31 @@ pub fn newneigh(sk: &NlSock, nlflags: u16, p: &[u8], ext: &ExtAck) -> Result<(),
         Some(l) => Some(lladdr_of(l).ok_or(KernelError::InvalidArgument)?),
     };
     let tbl = arp_tbl();
-    let mut flags = upd::ADMIN | upd::OVERRIDE;
+    let mut flags = upd::ADMIN | upd::OVERRIDE | upd::OVERRIDE_ISROUTER;
     let n = match tbl.lookup(&dev, &key) {
         None if nlflags & NLM_F_CREATE == 0 => return Err(KernelError::NotFound),
-        None => tbl.create(&dev, &key, state & nud::PERMANENT != 0)?,
+        None => {
+            let perm = state & nud::PERMANENT != 0;
+            if perm && ndm_flags & ntf::MANAGED != 0 {
+                ext.msg("Invalid NTF_* flag for permanent entry");
+                return Err(KernelError::InvalidArgument);
+            }
+            // USE and MANAGED would leave it without a valid state
+            if !can_validate(ndm_flags, state, nud::NONE) {
+                ext.msg("Cannot create externally validated neighbor with an invalid state");
+                return Err(KernelError::InvalidArgument);
+            }
+            let keep = ndm_flags & (ntf::NO_GC | ntf::MANAGED);
+            tbl.create_with(&dev, &key, keep, perm || keep & ntf::NO_GC != 0)?
+        }
         Some(_) if nlflags & NLM_F_EXCL != 0 => return Err(KernelError::AlreadyExists),
         Some(n) => {
+            if !can_validate(ndm_flags, state, n.state() & !nud::PERMANENT) {
+                ext.msg("Cannot mark neighbor as externally validated with an invalid state");
+                return Err(KernelError::InvalidArgument);
+            }
             if nlflags & NLM_F_REPLACE == 0 {
-                flags &= !upd::OVERRIDE;
+                flags &= !(upd::OVERRIDE | upd::OVERRIDE_ISROUTER);
             }
             n
         }
@@ -301,8 +378,16 @@ pub fn newneigh(sk: &NlSock, nlflags: u16, p: &[u8], ext: &ExtAck) -> Result<(),
     if protocol != 0 {
         n.set_protocol(protocol);
     }
-    if ndm_flags & NTF_USE != 0 {
-        flags |= upd::USE;
+    for (n, u) in [
+        (ntf::EXT_LEARNED, upd::EXT_LEARNED),
+        (ntf::ROUTER, upd::ISROUTER),
+        (ntf::MANAGED, upd::MANAGED),
+        (NTF_USE, upd::USE),
+        (ntf::EXT_VALIDATED, upd::EXT_VALIDATED),
+    ] {
+        if ndm_flags & n != 0 {
+            flags |= u;
+        }
     }
     let r = tbl.update(&n, ll, state, flags, sk.portid());
     if let Err(e) = r {
@@ -313,7 +398,7 @@ pub fn newneigh(sk: &NlSock, nlflags: u16, p: &[u8], ext: &ExtAck) -> Result<(),
         // A non-administrative refusal cannot happen here (ADMIN)
         return Err(e);
     }
-    if ndm_flags & NTF_USE != 0 {
+    if ndm_flags & (NTF_USE | ntf::MANAGED) != 0 {
         tbl.event_send(&n);
     }
     Ok(())
@@ -323,7 +408,10 @@ pub fn newneigh(sk: &NlSock, nlflags: u16, p: &[u8], ext: &ExtAck) -> Result<(),
 /// if absent; the entry fails, then leaves the table unless someone
 /// still uses it (then GC frees it later)
 pub fn delneigh(sk: &NlSock, p: &[u8], ext: &ExtAck) -> Result<(), KernelError> {
-    let r = ndmsg(p, ext)?;
+    let b = p.get(NDMSG_LEN..).ok_or(KernelError::InvalidArgument)?;
+    // The address alone is looked for, no policy (Linux
+    // nlmsg_find_attr)
+    let r = nd_req(p, Attrs::parse_lenient(b, NDA_DST));
     let Some(dst) = r.attrs.get(NDA_DST) else {
         ext.msg("Network address not specified");
         return Err(KernelError::InvalidArgument);
@@ -389,7 +477,7 @@ pub fn getneigh(
         ext.msg("Invalid header for neighbor get request");
         return Err(KernelError::InvalidArgument);
     }
-    let r = ndmsg(p, ext)?;
+    let r = ndmsg(p, DEPRECATED_STRICT, ext)?;
     valid_get_req(&r, ext)?;
     let mut v = nlmsg_new(NEIGH_NLMSG_SIZE)?;
     if r.family != AF_INET {
@@ -474,10 +562,11 @@ pub fn dump_req(p: &[u8], strict: bool, ext: &ExtAck) -> Result<NeighFilter, Ker
         master_idx: 0,
     };
     if strict {
-        let Ok(r) = ndmsg(p, ext) else {
+        let Some(b) = p.get(NDMSG_LEN..) else {
             ext.msg("Invalid header for neighbor dump request");
             return Err(E);
         };
+        let r = nd_req(p, Attrs::parse_lenient(b, 0));
         if r.pad || r.ifindex != 0 || r.state != 0 || r.ty != 0 {
             ext.msg("Invalid values in header for neighbor dump request");
             return Err(E);
@@ -487,12 +576,12 @@ pub fn dump_req(p: &[u8], strict: bool, ext: &ExtAck) -> Result<NeighFilter, Ker
             return Err(E);
         }
     }
-    let Some(a) = p
-        .get(NDMSG_LEN..)
-        .and_then(|b| Attrs::parse(b, NDA_MAX).ok())
-    else {
+    let level = if strict { DEPRECATED_STRICT } else { LIBERAL };
+    let b = p.get(NDMSG_LEN..).unwrap_or_default();
+    let a = match Attrs::checked(b, &NDA_POLICY, level, ext) {
+        Ok(a) => a,
         // Linux: a parse error ends only a strict dump
-        return if strict { Err(E) } else { Ok(f) };
+        Err(e) => return if strict { Err(e) } else { Ok(f) },
     };
     for t in 1..=NDA_MAX {
         match t {
@@ -509,29 +598,29 @@ pub fn dump_req(p: &[u8], strict: bool, ext: &ExtAck) -> Result<NeighFilter, Ker
     Ok(f)
 }
 
-/// `net`'s neighbours a dump with `f` lists, under `g` (Linux
+/// `net`'s neighbours a dump with `f` lists, and their buckets, under `g` (Linux
 /// neigh_dump_table)
 pub fn dump_neighs<'a>(
     g: &'a crate::sync::rcu::RcuReadGuard,
     net: &'a NetNamespace,
     f: NeighFilter,
-) -> impl Iterator<Item = &'a Neighbour> + 'a {
+) -> impl Iterator<Item = (u32, &'a Neighbour)> + 'a {
     arp_tbl()
-        .iter_rcu(g)
-        .filter(move |n| n.dev.net_is(net) && !f.filtered(Some(&n.dev)))
+        .iter_buckets(g)
+        .filter(move |(_, n)| n.dev.net_is(net) && !f.filtered(Some(&n.dev)))
 }
 
-/// `net`'s proxy entries a dump with `f` lists, under `g` (Linux
+/// `net`'s proxy entries a dump with `f` lists, and their chains, under `g` (Linux
 /// pneigh_dump_table)
 pub fn dump_pneighs<'a>(
     g: &'a crate::sync::rcu::RcuReadGuard,
     net: &'a NetNamespace,
     f: NeighFilter,
-) -> impl Iterator<Item = &'a PneighEntry> + 'a {
+) -> impl Iterator<Item = (u32, &'a PneighEntry)> + 'a {
     arp_tbl()
         .phash
         .iter(g, net)
-        .filter(move |n| !f.filtered(n.dev.as_deref()))
+        .filter(move |(_, n)| !f.filtered(n.dev.as_deref()))
 }
 
 #[cfg(test)]

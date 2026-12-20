@@ -515,6 +515,8 @@ pub fn sys_rt_sigreturn() -> crate::util::error::KernelResult<i64> {
         return Err(crate::signal::sigreturn_badframe());
     };
 
+    // "Always make any pending restarted system calls return -EINTR"
+    crate::signal::restart::clear();
     // Restore blocked signal mask
     crate::signal::with_task_signal_state(&crate::task::percpu::current(), |state| {
         // SIGKILL/SIGSTOP can never be blocked, even via a crafted frame

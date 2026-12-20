@@ -14,9 +14,9 @@
 //!   bytes > 0, no errors)
 
 use hk_syscall::{
-    AF_INET, CLONE_NEWNET, O_RDONLY, POLLIN, PollFd, SOCK_DGRAM, SockAddrIn, htonl, htons,
-    make_ipv4, sys_bind, sys_close, sys_exit, sys_fork, sys_open, sys_poll, sys_read, sys_recvfrom,
-    sys_sendto, sys_socket, sys_unshare, sys_wait4,
+    AF_INET, CLONE_NEWNET, O_RDONLY, POLLIN, PollFd, SIOCGIFHWADDR, SIOCGIFNAME, SOCK_DGRAM,
+    SockAddrIn, htonl, htons, make_ipv4, sys_bind, sys_close, sys_exit, sys_fork, sys_open,
+    sys_poll, sys_read, sys_recv, sys_sendto, sys_socket, sys_unshare, sys_wait4,
 };
 
 use crate::harness::{fail_num, pass};
@@ -36,17 +36,13 @@ pub fn run_tests() {
 
 /// Read /proc/net/dev into `buf`; returns the length (or <0)
 fn read_proc_net_dev(buf: &mut [u8]) -> i64 {
-    let fd = sys_open(b"/proc/net/dev\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/net/dev", O_RDONLY, 0);
     if fd < 0 {
         return fd;
     }
     let mut total = 0usize;
     loop {
-        let n = sys_read(
-            fd as u64,
-            buf[total..].as_mut_ptr(),
-            (buf.len() - total) as u64,
-        );
+        let n = sys_read(fd as u64, &mut buf[total..]);
         if n <= 0 {
             break;
         }
@@ -65,9 +61,8 @@ fn read_proc_net_dev(buf: &mut [u8]) -> i64 {
 /// compressed)
 fn dev_counters(text: &[u8], name: &[u8]) -> Option<[u64; 16]> {
     for line in text.split(|&b| b == b'\n') {
-        let colon = match line.iter().position(|&b| b == b':') {
-            Some(c) => c,
-            None => continue,
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
         };
         let ifname = trim(&line[..colon]);
         if ifname != name {
@@ -87,12 +82,12 @@ fn dev_counters(text: &[u8], name: &[u8]) -> Option<[u64; 16]> {
                 if !c.is_ascii_digit() {
                     return None;
                 }
-                v = v * 10 + (c - b'0') as u64;
+                v = v * 10 + u64::from(c - b'0');
             }
             vals[n] = v;
             n += 1;
         }
-        return if n == 16 { Some(vals) } else { None };
+        return (n == 16).then_some(vals);
     }
     None
 }
@@ -142,7 +137,7 @@ fn sockaddr(a: u8, b: u8, c: u8, d: u8, port: u16) -> SockAddrIn {
 /// Wait up to `ms` for `fd` to become readable
 fn wait_readable(fd: i32, ms: i32) -> bool {
     let mut pfd = PollFd::new(fd, POLLIN);
-    sys_poll(&mut pfd, 1, ms) == 1 && pfd.revents & POLLIN != 0
+    sys_poll(core::slice::from_mut(&mut pfd), ms) == 1 && pfd.revents & POLLIN != 0
 }
 
 fn test_lo_counters() {
@@ -159,31 +154,16 @@ fn test_lo_counters() {
     }
     let fd = fd as i32;
     let addr = sockaddr(127, 0, 0, 1, PORT);
-    let alen = core::mem::size_of::<SockAddrIn>() as u32;
-    if sys_bind(fd, &addr as *const SockAddrIn as *const u8, alen) != 0 {
+    if sys_bind(fd, &addr) != 0 {
         sys_close(fd as u64);
         println(b"LO_COUNTERS:FAIL bind");
         return;
     }
     let msg = b"lo counter probe";
-    let sent = sys_sendto(
-        fd,
-        msg.as_ptr(),
-        msg.len(),
-        0,
-        &addr as *const SockAddrIn as *const u8,
-        alen,
-    );
+    let sent = sys_sendto(fd, msg, 0, &addr);
     let mut rbuf = [0u8; 64];
     let got = if wait_readable(fd, 5000) {
-        sys_recvfrom(
-            fd,
-            rbuf.as_mut_ptr(),
-            rbuf.len(),
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        )
+        sys_recv(fd, &mut rbuf, 0)
     } else {
         -11
     };
@@ -246,7 +226,7 @@ fn test_netns_proc_net_dev() {
         sys_exit(if ok { 0 } else { 4 });
     }
     let mut status: i32 = 0;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
     let code = (status >> 8) & 0xff;
     if status & 0x7f == 0 && code == 0 {
         pass(b"NETNS_PROC_NET_DEV");
@@ -257,7 +237,7 @@ fn test_netns_proc_net_dev() {
             b"unshare(CLONE_NEWNET) not permitted",
         );
     } else {
-        fail_num(b"NETNS_PROC_NET_DEV:FAIL code=", code as i64);
+        fail_num(b"NETNS_PROC_NET_DEV:FAIL code=", i64::from(code));
     }
 }
 
@@ -279,12 +259,11 @@ fn dns_query(id: u16, out: &mut [u8; 64]) -> usize {
 }
 
 /// Interface name of index `idx` (SIOCGIFNAME)
-fn ifname(idx: u32, out: &mut [u8; 16]) -> usize {
-    const SIOCGIFNAME: u64 = 0x8910;
+pub fn ifname(idx: u32, out: &mut [u8; 16]) -> usize {
     let mut ifr = [0u8; 40];
     ifr[16..20].copy_from_slice(&idx.to_ne_bytes());
     let fd = sys_socket(AF_INET, SOCK_DGRAM, 0);
-    let r = sys_ioctl(fd as i32, SIOCGIFNAME, ifr.as_mut_ptr() as u64);
+    let r = sys_ioctl(fd as i32, SIOCGIFNAME, &mut ifr);
     sys_close(fd as u64);
     if r != 0 {
         return 0;
@@ -323,7 +302,6 @@ fn test_eth0_dns() {
     }
     let fd = fd as i32;
     let server = sockaddr(10, 0, 2, 3, 53);
-    let alen = core::mem::size_of::<SockAddrIn>() as u32;
     let mut q = [0u8; 64];
     let mut reply = [0u8; 512];
     let mut got = -1i64;
@@ -331,28 +309,14 @@ fn test_eth0_dns() {
     // A few tries: the first query also waits for ARP resolution
     for _ in 0..3 {
         let qlen = dns_query(id, &mut q);
-        let s = sys_sendto(
-            fd,
-            q.as_ptr(),
-            qlen,
-            0,
-            &server as *const SockAddrIn as *const u8,
-            alen,
-        );
+        let s = sys_sendto(fd, &q[..qlen], 0, &server);
         if s != qlen as i64 {
             fail_num(b"ETH0_DNS:FAIL sendto ", s);
             sys_close(fd as u64);
             return;
         }
         if wait_readable(fd, 3000) {
-            got = sys_recvfrom(
-                fd,
-                reply.as_mut_ptr(),
-                reply.len(),
-                0,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-            );
+            got = sys_recv(fd, &mut reply, 0);
             if got >= 12 && u16::from_be_bytes([reply[0], reply[1]]) == id {
                 break;
             }
@@ -377,7 +341,7 @@ fn test_eth0_dns() {
         print(b"eth: DNS reply ");
         print_num(got);
         print(b" bytes, rcode=");
-        print_num((reply[3] & 0x0f) as i64);
+        print_num(i64::from(reply[3] & 0x0f));
         print(b", eth0 rx+");
         print_num(rx as i64);
         print(b" tx+");
@@ -405,8 +369,8 @@ fn test_eth0_dns_connected() {
     let fd = udp();
     t.eq(b"connect", connect(fd, [10, 0, 2, 3], 53), 0);
     let (ip, p) = name(fd);
-    t.ok(b"source", ip == [10, 0, 2, 15] && p != 0, ip[3] as i64);
-    setint(fd, SOL_IP, IP_PKTINFO, 1);
+    t.ok(b"source", ip == [10, 0, 2, 15] && p != 0, i64::from(ip[3]));
+    setint(fd, IP_PKTINFO, 1);
     let mut q = [0u8; 64];
     let mut id = 0x5a17u16;
     let mut ok = false;
@@ -422,7 +386,7 @@ fn test_eth0_dns_connected() {
             let (n, _, cl) = recv_msg(fd, &mut reply, &mut ctl, MSG_DONTWAIT);
             if n >= 12 && u16::from_be_bytes([reply[0], reply[1]]) == id && reply[2] & 0x80 != 0 {
                 ok = true;
-                ifidx = cmsg_find(&ctl, cl, SOL_IP, IP_PKTINFO)
+                ifidx = cmsg_find(&ctl, cl, SOL_IP, IP_PKTINFO.name())
                     .map_or(0, |d| i32::from_ne_bytes([d[0], d[1], d[2], d[3]]));
                 break;
             }
@@ -430,18 +394,17 @@ fn test_eth0_dns_connected() {
         id = id.wrapping_add(1);
     }
     t.ok(b"reply", ok, 0);
-    t.ok(b"pktinfo ifindex", !ok || ifidx > 1, ifidx as i64);
+    t.ok(b"pktinfo ifindex", !ok || ifidx > 1, i64::from(ifidx));
     close(fd);
     t.done();
 }
 
 /// MAC of interface `name` (SIOCGIFHWADDR), or None
 fn hwaddr(name: &[u8]) -> Option<[u8; 6]> {
-    const SIOCGIFHWADDR: u64 = 0x8927;
     let mut ifr = [0u8; 40];
     ifr[..name.len()].copy_from_slice(name);
     let fd = sys_socket(AF_INET, SOCK_DGRAM, 0);
-    let r = sys_ioctl(fd as i32, SIOCGIFHWADDR, ifr.as_mut_ptr() as u64);
+    let r = sys_ioctl(fd as i32, SIOCGIFHWADDR, &mut ifr);
     sys_close(fd as u64);
     if r != 0 {
         return None;
@@ -473,10 +436,10 @@ fn test_eth0_nic() {
     };
     let want = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
     if link.flags & want != want || link.operstate != IF_OPER_UP {
-        return fail(b"link flags", link.flags as i64);
+        return fail(b"link flags", i64::from(link.flags));
     }
     if link.mtu != 1500 {
-        return fail(b"mtu", link.mtu as i64);
+        return fail(b"mtu", i64::from(link.mtu));
     }
     // QEMU's default NIC address (both kernels, both NIC models)
     if hwaddr(name) != Some([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]) {

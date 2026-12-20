@@ -30,12 +30,26 @@ infallible, so each one is investigated, not written off.
   a SYN cookie. hk keeps the ISN with the segment, as current Linux.
   TCP_SYNCOOKIE and TCP_TW_ISN's ISN check skip on the host; drop the
   skips once the reference kernels carry the fix.
+- **A send fragment is charged by its bytes, not by the block it keeps**
+  (`mm/page_frag.rs`, `net/tcp/cb.rs` send_with; found by reading, not
+  reproduced): a task's sockets share its 32 KiB block, so one byte
+  queued on a stalled socket keeps the whole block while the rest goes
+  to a socket that drains, and far more memory can be pinned than
+  SO_SNDBUF and tcp_mem count. Linux accounts the same way
+  (skb_copy_to_page_nocache, sk_page_frag).
 - **ICMP reply counted as echo reply:** Linux icmp_reply leaves
   fl4_icmp_type 0 and the ICMP control socket is SOCK_RAW, so
   __ip_make_skb's icmp_out_count counts every reply (timestamp replies
   included) as an echo reply: Icmp OutEchoReps and IcmpMsg OutType0,
   never OutTimestampReps. hk's icmp_reply matches it (the
   `IpParams::icmp_type` override); `net/icmp_ts` tests the Linux count.
+- **A forwarded packet may confirm the router's own neighbour** (found
+  by reading, not reproduced): `SkBuff::dst_pending_confirm` (MSG_CONFIRM,
+  TCP's forward progress) stays set when a packet crosses a veth into
+  another namespace and is forwarded there, so the router takes its next
+  hop's link address as confirmed on the sender's word. Linux has the
+  same: skb_scrub_packet, ip_forward and sock_confirm_neigh all leave
+  the bit. hk follows it.
 
 - **busybox 1.36 udhcpc refuses some good DHCP offers**
   (`user/boot_tester/exec/busybox.rs`): a UDP checksum that computes to
@@ -90,78 +104,42 @@ back up the hierarchy), the IO token bucket under the queue's lock
 (`cgroup/io.rs` `io_max_write`); Linux resolves it to a live whole
 disk first (blkg_conf_open_bdev: ENODEV otherwise).
 
-## user/ does not follow doc/UNSAFE.md
-
-The `user/syscall` wrappers are safe `pub fn`s, and many of them take
-raw pointers, so `sys_read(fd, 0x1234 as *mut u8, n)` corrupts memory
-without `unsafe`. The boot tester uses many `static mut`, open-codes
-volatile access to mmap'd memory, and defines `mem*` without
-`#![no_builtins]`.
-
-Planned fix:
-- one `unsafe fn syscall6` per arch;
-- wrappers that take slices, `&CStr` and `&mut T`;
-- `unsafe fn` for address-space operations (mmap, munmap, brk, clone,
-  futex);
-- an `Mmap` RAII type for mmap'd memory;
-- atomics in place of `static mut`.
-
 ## Network stack gaps
 
 **Location**: `net/`
 
 Listed because real traffic reaches them: TCP has no delivery rate sampling (Linux
 tcp_rate.c; only the rate sample's prior_delivered, for RACK's
-reordering window), RACK checks every skb of the retransmit queue
-(Linux walks tsorted_sent_queue in send order and stops early), no
-SACK compression
-(Linux __tcp_ack_snd_check delays the ACKs for out-of-order data
-after TCP_FASTRETRANS_THRESH of them, tcp_comp_sack_delay_ns,
-TCPAckCompressed: hk ACKs each at once), no CUBIC module parameters
+reordering window), no CUBIC module parameters
 (/sys/module/tcp_cubic/parameters: Linux's defaults are constants).
 Fast Open lacks the route metric RTAX_FASTOPEN_NO_COOKIE (hk routes
 carry no metrics), TCP_INFO's tcpi_fastopen_client_fail, and a
 connecting socket's SYN data is bounded by one segment (Linux sends up
-to the path MTU less the option space even past a small cached MSS). A
-request's SYN-ACK retries
-are not cut while old requests clog the SYN queue (reqsk_timer_handler
-lowers max_syn_ack_retries when qlen * 2 exceeds max(8, backlog) and
-young requests are few: hk keeps no young count), and a connecting
-socket saves the handshake's last ACK for TCP_DEFER_ACCEPT or pingpong
-mode but not for sk_write_pending (tcp_rcv_synsent_state_process: a
-writer waiting for the connection).
+to the path MTU less the option space even past a small cached MSS).
+A TCP connection uses the net.ipv4.tcp_* values from when its socket was
+made, or from its last timer (`cfg`, `run_timers` in `net/tcp/mod.rs`);
+Linux reads them at each use, on the send and ACK paths too.
+There is no tcp_abort_on_overflow sysctl (tcp_check_req: a completed
+handshake that finds the accept queue full is reset instead of dropped),
+and no reuseport migration of requests (net.ipv4.tcp_migrate_req): a
+listener that closes takes its requests and unaccepted connections
+along. SO_REUSEPORT groups, UDP's and TCP's, pick by flow hash or
+SO_INCOMING_CPU only: there is no SO_ATTACH_REUSEPORT_CBPF or _EBPF
+(Linux reuseport_attach_prog).
 
-UDP has no hash4 (Linux udp_table.hash4: connected sockets by
-four-tuple, looked up before hash2), and its compute_score lacks the
-sk_incoming_cpu point (hk does not track a socket's receiving CPU).
-
-skbs are linear (no paged frags, skb_shinfo frags): TCP's SACK
-shifting (`sack.rs` shift, Linux tcp_shift_skb_data / skb_shift moving
-page references) copies the bytes into the previous skb, growing its
-buffer (it gives up without memory), retransmit collapsing copies
-too, a send skb's buffer grows by reallocation a page at a time as
-data are appended (Linux adds page frags), tcp_fragment, tcp_trim_head
-and shifting copy what an skb keeps into a buffer that fits it (one
-left oversized when that GFP_ATOMIC allocation fails, until freed),
-and every retransmission or transmit clone copies the payload (Linux
-skb_clone shares it). No GSO/TSO: one segment per transmission, a
-retransmission resends one MSS (`tcp_retransmit_skb`'s segs is 1;
-Linux sends a multi-segment skb as one GSO packet), and pcount above 1
-only arises when the MSS shrinks under queued skbs.
-An skb holds no reference to its socket (Linux skb->sk with
-sk_wmem_alloc, released by sock_wfree): a closed socket's sent frames
-still queued on a device do not delay its __sk_free, so "sockets:
-used" drops while they are in flight.
-A listener's requests are full child sockets in SYN_RECEIVED on its
-SYN queue (`TcpSock::child`), not Linux request socks (struct
-request_sock in ehash as TCP_NEW_SYN_RECV, inet_reqsk_alloc,
-reqsk_timer_handler): each costs a socket, and the request paths
-mirror tcp_check_req on the child's control block.
-TCP coalesces in-order data into the receive queue's tail only when
-it fits the tail's room (skbs are linear: Linux skb_try_coalesce also
-steals page frags, so it nearly always merges), and never into the
-out-of-order queue (tcp_data_queue_ofo's tcp_ooo_try_coalesce with
-the skb before or ooo_last_skb). Header prediction compares a
+r8169 takes linear skbs only, each checksummed by the stack (Linux
+rtl8169_tso_csum_v2 and rtl8169_xmit_frags, with their per-chip quirks).
+e1000e offers no checksum offload, scatter-gather or TSO on the 82571/2
+and the PCHs (`ChipInfo::tx_offload`), as the transmit errata settings
+Linux makes there are missing (TARC, IOSFPC: e1000_configure_tx,
+e1000_initialize_hw_bits_82571, e1000_initialize_hw_bits_ich8lan).
+virtio_net's checksum offload, TSO and USO have only run against their
+unit tests: QEMU's user network offers none of them.
+UDP, raw and ping sockets do not own the skbs they send (Linux
+sock_alloc_send_skb; the charge is `net/wmem.rs`, which TCP and
+AF_PACKET use): a closed one's frames still queued on a device do not
+delay its __sk_free, so "sockets: used" drops while they are in flight.
+Header prediction compares a
 segment's flags without ECE and CWR (hk's header parse drops them;
 Linux's pred_flags word includes them).
 tcp_metrics keeps only Fast Open's cookie cache (`net/tcp/metrics.rs`):
@@ -171,24 +149,21 @@ connections start from defaults (tcp_init_metrics), and no peer is
 proven for tcp_conn_request's last quarter of tcp_max_syn_backlog
 without SYN cookies (tcp_peer_is_proven), so it drops every new
 request there.
-No IP forwarding: net.ipv4.conf.*.forwarding
-(and ip_forward) is kept and propagated as Linux, but packets for other
-hosts are still dropped (no ip_forward / ip_route_input forwarding
-path). Of the net.ipv4.conf.* attributes (`net/inet/devconf.rs`) only
-forwarding, proxy_arp, proxy_arp_pvlan, medium_id, route_localnet (in
-input-route checks) and promote_secondaries act; the rest are kept and
-shown only (rp_filter, accept/send/secure_redirects, accept_source_route,
-accept_local, log_martians, arp_filter / announce / ignore / accept /
-notify / evict_nocarrier, shared_media, bootp_relay, tag, src_valid_mark,
-bc_forwarding, the IGMP knobs, drop_*, disable_xfrm / disable_policy),
-and a change sends no RTM_NEWNETCONF (hk has no netconf messages). Of the
-neighbour sysctls (`net/core/neigh_sysctl.rs`) anycast_delay,
-interval_probe_time_ms and gc_interval are kept only.
-IP options (`net/inet/options.rs`): UDP, raw, ping and TCP sockets send
-IP_OPTIONS / IP_RETOPTS, and ICMP replies, errors, TCP SYN-ACKs, accepted
-children and stateless resets echo incoming options; a received source
-route with hops left is dropped (no forwarding: ip_options_rcv_srr,
-ip_forward_options), and CIPSO is always refused (no DOI support).
+Of the net.ipv4.conf.* attributes (`net/inet/devconf.rs`) these are kept
+and shown only: bootp_relay, tag, the IGMP knobs, disable_xfrm /
+disable_policy.
+IPv4 forwarding (`net/inet/forward.rs`) has no multicast routing
+(ip_mr_input; mc_forwarding reads 0) and no IP_ROUTER_ALERT sockets
+(ip_call_ra_chain: such packets are forwarded like others). Its limits are
+Linux's defaults; of net.ipv4.route.* only flush exists (no
+redirect_number / load / silence, error_cost / burst, min_pmtu,
+mtu_expires, min_adv_mss, gc_*).
+A frame received on lo counts as our own, already routed
+(`net/ipv4.rs` loopback): Linux knows those by the route the skb
+keeps, and looks up any other, such as one from a packet socket, so that
+127/8 needs route_localnet and our own source address accept_local there
+too.
+CIPSO (`net/inet/options.rs`) is always refused (no DOI support).
 IP_TRANSPARENT binds and sends from foreign addresses, but nothing
 steers foreign traffic to a transparent socket (no netfilter TPROXY;
 TCP resets of a transparent socket's connections are not sent
@@ -201,24 +176,15 @@ forwarding and
 multicast receive; Ip InDiscards counts few of Linux's sites.
 UDP sends are not charged to SO_SNDBUF (Linux sk_wmem_alloc through
 sock_alloc_send_skb, which blocks or fails a send past it; corked
-data included), and SIOCOUTQ is 0. UDP_SEGMENT is segmented in
-software at send (Linux hands a GSO skb to the device); UDP_GRO is
-stored only (no GRO: no coalesced receive, no UDP_GRO cmsg); UDP_ENCAP
+data included), and SIOCOUTQ is 0. UDP_GRO reports the
+datagrams of one UDP_SEGMENT send over lo or veth, but a device's are
+not merged (no GRO); UDP_ENCAP
 takes 0 and L2TP only (UDP_ENCAP_ESPINUDP needs XFRM, which hk lacks).
-SO_NO_CHECK does not turn off the UDP send checksum (Linux udp_send_skb
-sends CHECKSUM_NONE with a zero check field): `udp::UdpSock::xmit`
-always computes it.
-A device MTU change leaves path MTU exceptions (`route::NhExceptions`)
-as they are (Linux NETDEV_CHANGEMTU fib_sync_mtu lowers them with it and
-raises those equal to the old MTU).
 
-## netns_cleanup selftest fails on many CPUs
-
-**Location**: `selftest.rs` (`netns_cleanup`)
-
-Failed once with QEMU_SMP=18 on a loaded host: the dead namespace's
-loopback still had a reference when the wait ended. Either the wait is
-too short for that many CPUs' grace periods, or the reference leaks.
+The wait for an unregistered device (`rtnl.rs take_free`, OWNER_REFS)
+allows one reference more than the todo list's, its owner's; a dummy or
+veth made over netlink has no owner, so one reference leaked to such a
+device goes unnoticed (Linux netdev_refcnt_read counts every one).
 
 ## Networking differences from Linux, found by reading
 
@@ -226,178 +192,36 @@ Compared side by side with Linux; none is reproduced yet. Each needs its
 test first. Worst first within a group.
 
 Devices and interrupts:
-- **NAPI can be scheduled before the first open** (`net/core/dev.rs`
-  `Napi::new`; virtio_net, e1000): a frame between probe and the first
-  up links the NAPI, `napi_enable` clears SCHED, and a second schedule
-  links it again: a list panic, or two CPUs polling it. Linux
-  netif_napi_add_weight creates it with SCHED set. The backlog NAPI is
-  never enabled, and napi_disable on a never-enabled one must not hang.
-- `ip link set DEV promisc on` stores the flag and never tells the
-  driver (`rtnl.rs dev_change_flags`; Linux __dev_set_promiscuity);
-  IFLA_PROMISCUITY shows the flag, not the count.
-- veth does not drop frames longer than the peer's MTU, nor clear
-  skb->mark between namespaces (`vdev.rs`; Linux __dev_forward_skb).
-- e1000_stop leaves the receiver and transmitter on: frames that came
-  while down are delivered after the next up (Linux e1000_down).
-- NETDEV_UP/DOWN effects are announced before the link's own
-  RTM_NEWLINK, and a carrier change of a down device is announced (Linux
-  __dev_notify_flags, linkwatch_do_dev).
-- ITS command errors are ignored: `alloc_msi` returns a vector that may
-  never fire (`arch/aarch64/gic_its.rs`).
-- Unproven: r8169 and e1000e clear the pending causes after enabling the
-  NAPI, which can lose a link change on a shared INTx line; operstate is
-  computed and stored without a lock against carrier changes.
-- virtio_net uses INTx only (Linux vp_find_vqs tries MSI-X first), and
-  MSIs of removed devices print "Unhandled LPI" in every arm64 boot.
 
-IPv4, ARP and routing:
-- **Deleting a device that is one hop of a multipath route hangs**
-  (`inet/fib.rs fib_sync_down_dev`): only that hop dies and keeps its
-  device reference, so `netdev_run_todo` waits forever. Linux drops the
-  whole route on NETDEV_UNREGISTER. Also after the device moved to
-  another namespace.
-- **A host does not receive its own broadcasts** (`ipv4.rs ip_output`):
-  no looped copy (Linux ip_mc_output); `classify` would drop it as a
-  martian, so it must keep the output route.
-- Routes are not ordered by TOS: a TOS-0 route hides one with a TOS for
-  the same prefix (Linux fib_find_alias).
-- Echo and timestamp replies carry DF (Linux: IP_PMTUDISC_DONT).
-- A gateway is not looked up in the route's own table first (Linux
-  fib_check_nh_v4_gw).
-- ARP from a multicast sender MAC is dropped (Linux arp_process takes
-  it: Microsoft NLB), as are gratuitous replies within locktime and
-  ar_hrd 6 (arp_is_garp).
-- Reassembly keeps the first fragment's ECN only (ip_frag_ecn_table).
-- IP_RECVERR's ee_info is shifted wrongly for parameter problem and raw
-  for other types; "reassembly time exceeded" reaches sockets (Linux
-  icmp_unreach stops it).
-- Path MTUs below min_pmtu keep DF, so nothing gets through (Linux
-  locks the metric and drops DF).
-- base_reachable_time 0 makes the neighbour GC work requeue itself
-  without a delay (Linux: at least a second).
-- 0.0.0.0 to 0.0.0.0 is a martian (Linux: brd_input); a STALE neighbour
-  collected in the middle of a send drops the packet.
-- Losing the carrier does not flush ARP entries (Linux
-  arp_netdev_event); a dead default gateway is not left for another of
-  the same metric (fib_select_default).
-
-Sockets and poll:
-- **accept() at the fd limit destroys the connection** (`syscall.rs
-  sys_accept4`): the fd is taken after the accept, so EMFILE drops the
-  child, and an empty queue blocks instead of EMFILE.
-- **SO_LINGER with a negative time aborts the connection**, losing
-  unsent data (Linux: waits without limit); l_onoff 0 overwrites the
-  stored time.
-- select() takes POLLHUP for writable and POLLERR for exceptional
-  (Linux POLLOUT_SET, POLLEX_SET).
-- poll() starts its timeout over after a signal without a handler
-  (SIGSTOP, SIGCONT; Linux do_restart_poll), leaves revents stale on
-  EINTR and writes back `events`.
-- recvmmsg: MSG_WAITFORONE is EINVAL on AF_PACKET; an error after the
-  first message is lost (Linux: sk_err), the time left is not written
-  back, and MSG_OOB does not stop it.
-- connect(AF_UNSPEC): a raw socket keeps the connect's source address
-  and device and goes on receiving; a ping socket keeps its device
-  (Linux __udp_disconnect).
-- getpeername succeeds after a connect to port 0 (raw, ping, udp).
-- Raw sends report ENOBUFS without IP_RECVERR and ignore MSG_MORE.
-- SO_TIMESTAMP and SO_TIMESTAMPNS are independent (Linux: one state).
-- AF_PACKET: PACKET_STATISTICS can miss a frame already received;
-  memberships stop at 256; 802.1AD frames get the VLAN's 4 extra bytes;
-  sends are not charged to SO_SNDBUF; a ring send's timeout starts over
-  at each wait. recvmsg writes msg_namelen 0 when msg_name is NULL.
-- Unproven: UDP takes SO_MARK and SO_PRIORITY control messages and
-  ignores them.
-
-TCP (`net/tcp/`):
-- **The socket error is published after the shutdown bits and their
-  wakeup** (`mod.rs TcpSock::emit`): a poller on another CPU sees a
-  refused connect as POLLHUP without POLLERR and reads SO_ERROR 0. Linux
-  tcp_done_with_error stores sk_err first. It can give
-  TCP_ETH0_REFUSED's "refused got 0"; that test drops the poll events,
-  so print them.
-- **A short skb that is not the queue's tail waits for the whole
-  flight** (`output.rs next_seg`): after the MSS drops with data queued,
-  throughput falls to about one segment per round trip (Linux
-  tcp_write_xmit: TCP_NAGLE_PUSH for all but the tail).
-- A zero window sent for memory pressure is not recorded (`cb.rs
-  select_window`), so draining the socket sends no window update and the
-  peer waits for its probe.
-- recv after the peer's FIN reports a later error (Linux SOCK_DONE: 0).
-- connect: an interrupted or timed-out one is forgotten (the next call
-  gives EISCONN, or starts over after a refusal); a failed one does not
-  disconnect the socket (old source address, shutdown bits); a TIME_WAIT
-  tuple is never reused (Linux tcp_twsk_unique).
-- A FIN beyond a hole is missed when the fast path fills the hole: EOF
-  waits for the peer to send it again.
-- Sequence checks: ACKs and resets ignore a shrunk peer window (Linux
-  tcp_acceptable_seq); `acceptable` starts at rcv_nxt and not rcv_wup; a
-  RST at rcv_nxt - 1 after the FIN, or at the right SACK edge, is not
-  taken.
-- Timers: SYN_SENT with a bad ACK waits a full RTO; the delayed ACK is
-  not capped at tcp_delack_max and ignores SO_RCVLOWAT; ICMP
-  unreachable does not undo the RTO backoff; no
-  tcp_syn_linear_timeouts.
-- Tuning older than current Linux: receive buffer growth, the collapse
-  credit, HyStart's ACK delay allowance; a lingering close counts as an
-  orphan; a retransmit that finds no memory backs off.
-- Unproven: the fast path takes data past the window and ACKs older
-  than snd_una.
+Routing:
+- A table's routes are listed longest prefix first (`FibTable.entries`),
+  in dumps and /proc/net/route; Linux lists them by address.
+- A multipath route picks its hop by the addresses' hash alone
+  (`net/inet/fib.rs`). Linux fib_select_multipath first looks for one
+  whose source address is the packet's (fib_nh_saddr), leaves out those
+  with a failed neighbour with fib_multipath_use_neigh, and hashes ports
+  or inner headers too with fib_multipath_hash_policy (hk has neither
+  sysctl).
 
 Netlink (`net/netlink/`):
-- **A netlink socket can stay congested for ever and hear nothing**
-  (`mod.rs NlSock::recv`): `congested` set by an overrun after the
-  reader emptied the queue is never cleared, so every later message is
-  refused without an error. Linux netlink_recvmsg runs netlink_rcv_wake
-  on every exit. Setting NETLINK_NO_ENOBUFS must clear it too.
-- **Link messages can arrive out of order, so a listener keeps a stale
-  carrier state** (networkd then starts no DHCP): RTM_GETLINK and the
-  carrier's `notify_link` fill and queue without RTNL (Linux
-  linkwatch_event and, since 6bdcf4b4e99d, rtnl_getlink hold it).
-- Dump parts are 8 KiB whatever the reader's buffer: one of 4 KiB gets
-  MSG_TRUNC and loses entries (Linux netlink_dump starts below a page
-  and grows to the largest recvmsg seen). `DiagDump` leaves no room for
-  NLMSG_DONE, so its last part can pass 8 KiB.
-- Dumps resume by position: one deleted entry makes another vanish or
-  repeat, and NLM_F_DUMP_INTR is never set (Linux resumes by ifindex,
-  address index, trie key, bucket).
-- NETLINK_ADD_MEMBERSHIP binds the socket, so a later bind is EINVAL.
-- A connected netlink socket takes unicasts from any port (Linux:
-  ECONNREFUSED).
-- sock_diag: inet dumps ignore sport and dport, want both NLM_F_DUMP
-  bits, and netlink sockets always show 0 drops.
-- Strict dumps: the route filter ignores protocol, type and RTA_OIF, a
-  missing table is empty and not ENOENT, and IFLA_TARGET_NETNSID is
-  ignored for links.
-- RTM_NEWLINK that fails to configure leaves the new dummy or veth
-  registered; a new link is announced before and after its flags.
-- Low: a dump part is lost silently when its `Arc` cannot be allocated;
-  a generic netlink group no family owns can be joined; SCM_RIGHTS,
-  empty sends and MSG_OOB are accepted; NETLINK_LISTEN_ALL_NSID needs no
-  CAP_NET_BROADCAST; dump parts pass the socket filter by; a multicast
-  that also names a port reaches a subscribed target twice. Unproven:
-  control messages with NLM_F_ACK get no ACK.
+- A new link is announced before and after its flags. A veth whose peer
+  is asked to be up is created (Linux: ENOTCONN, the peer being opened
+  before the pair is tied, `create_veth`).
 
-ethtool, proc and sysctl:
-- veth does not answer link settings (Linux: 10000, full, TP); dummy
-  answers GLINK, GMSGLVL and GSTATS (Linux: EOPNOTSUPP); the link of a
-  device that is down shows its carrier; a dump request naming a device
-  is EINVAL; STRSET without a device is an empty reply; FEATURES_GET's HW
-  bitset has no mask.
-- `net.unix.max_dgram_qlen` takes negative values, which lift the limit;
-  `/proc/net/route` prints the metric signed; tcp_rmem goes down to 1.
-- icmp_msgs_per_sec and _burst, tcp_rmem[2] and tcp_wmem[2] have other
-  defaults than current Linux; compare with the reference kernels.
+Neighbours (`net/core/neigh.rs`):
+- A packet for a neighbour that just failed is an error, EHOSTUNREACH,
+  to its sender (`output`, Send::Drop); Linux neigh_resolve_output drops
+  it and returns 0.
 
-AF_UNIX (`net/unix/`):
-- **The collector can purge a live socket's queue on weakly ordered
-  CPUs** (`gc.rs peek_fpl` returns early when no collection is seen to
-  run; Linux dropped that test in 0edbc945eb9e).
-- Explicit SCM_CREDENTIALS go with the first skb of a long stream write
-  only (Linux unix_scm_to_skb: every skb).
-- bind ignores the socket inode's mode (fchmod before bind);
-  SO_SNDTIMEO is one budget for a whole stream write (Linux: for each
-  buffer).
+Files (`fs/file.rs`):
+- fs.file-max is kept and shown only: hk does not count its open files,
+  so nothing fails with ENFILE (Linux alloc_empty_file, for callers
+  without CAP_SYS_ADMIN), and /proc/sys/fs/file-nr is missing.
+
+Sockets (`net/socket.rs`, `net/sock.rs`):
+- fchown of a socket does not change the uid its routes are looked up
+  with (Linux sockfs_setattr sets sk_uid; `Sock::out_key` takes the
+  creator's fsuid).
 
 ## Memory management gaps
 
@@ -528,26 +352,17 @@ signal->min_flt, signal->cmin_flt, ..).
 
 **Location**: `net/packet/`
 
-set_promisc is a no-op on e1000 and virtio-net (which has no control
-queue: QEMU then delivers all frames), and no driver filters multicast:
-allmulti users are only counted.
-Checksum state (TP_STATUS_CSUMNOTREADY, PACKET_VNET_HDR's NEEDS_CSUM):
-UDP and TCP segments over lo are CHECKSUM_PARTIAL
-(`SkBuff::csum_partial`), but a corked UDP datagram is too (Linux
-__ip_append_data leaves MSG_MORE sends CHECKSUM_NONE).
-The TPACKET_V3 retire timeout without tp_retire_blk_tov is always
-8 ms: packet does not consult ethtool link speed (Linux
-prb_calc_retire_blk_tmo derives it from the block size on links of
-1 Gb/s and up, e.g. e1000, r8169). tp_rxhash (TP_FT_REQ_FILL_RXHASH) is a jhash of the flow, not
+Only virtio_net filters by unicast addresses besides the device's own
+(PACKET_MR_UNICAST): e1000, e1000e and r8169 go promiscuous for one, as
+Linux r8169 does; Linux e1000 and e1000e use their other receive address
+registers.
+tp_rxhash (TP_FT_REQ_FILL_RXHASH) is a jhash of the flow, not
 Linux's siphash flow-dissector hash.
-Fanout: PACKET_FANOUT_FLAG_DEFRAG is kept but IPv4 fragments are not
-reassembled before hashing (Linux ip_check_defrag); the flow hash is a
-jhash of the IPv4 5-tuple, not Linux's siphash flow dissector.
-PACKET_VNET_HDR: no GSO, so a send whose virtio_net_hdr asks for
-segmentation (longer than gso_size) is EINVAL where Linux segments it,
-and a NEEDS_CSUM checksum is completed in software before transmit
-where Linux leaves it CHECKSUM_PARTIAL on lo (the bytes on the wire
-differ from Linux lo, not from a device without offload).
+The fanout flow hash is a jhash of the IPv4 5-tuple, not Linux's siphash
+flow dissector.
+PACKET_VNET_HDR: a send longer than its gso_size is EINVAL for UFO
+(VIRTIO_NET_HDR_GSO_UDP) and TCPV6, which Linux segments
+(`packet::vnet::to_skb`).
 
 ## fanotify gaps
 
@@ -639,9 +454,9 @@ or FLAG_LOG.
 
 **Location**: `net/unix/`
 
-Not implemented: SO_INQ / SCM_INQ, SO_PASSRIGHTS and SO_RIGHTS_NOTRUNC
-(newer than the v6.8 reference kernels), SO_PEERSEC (ENOPROTOOPT, as on
-Linux without an LSM).
+Not implemented: SO_PASSPIDFD_THREAD / SCM_PIDFD_THREAD (newer than the
+v6.8 reference kernels), SO_PEERSEC (ENOPROTOOPT, as on Linux without an
+LSM).
 
 ## File permission (DAC) gaps
 
@@ -848,28 +663,15 @@ user_regset: gdb reads debug registers and FP state through them, arm64
 tracers change the syscall with NT_ARM_SYSTEM_CALL).
 PTRACE_SET_SYSCALL_INFO is unknown (EIO).
 
-PTRACE_TRACER_SIPID (`user/boot_tester/signal/ptrace_stop.rs`
-`test_tracer_sipid`) hung once in 20 `make check-stress OVERFLOW=1` x86
-boots (no output after PTRACE_SINGLESTEP_TRACE, boot timeout); not
-reproduced, cause unknown.
-
 ## NETLINK_ROUTE / SIOC* subset gaps
 
 **Location**: `net/netlink/rtnetlink.rs`, `net/core/neigh_nl.rs`, `net/devioctl.rs`
 
-Neighbour entries keep no NTF_* flags: NTF_ROUTER, NTF_EXT_LEARNED,
-NTF_MANAGED and NTF_EXT_VALIDATED of RTM_NEWNEIGH are ignored (Linux
-stores and reports them, and probes managed entries periodically);
-ndm_type is always RTN_UNICAST (Linux arp_constructor types local and
-broadcast keys) and nda_cacheinfo.ndm_refcnt 0.
-Attribute policies are checked as attributes are read, not all at
-parse time (Linux nla_parse validates every one first, so with several
-bad attributes another may be named), and extended ACKs never carry
-NLMSGERR_ATTR_POLICY (Linux netlink_policy_dump_write_attr).
+Neighbours: nda_cacheinfo.ndm_refcnt is always 0.
 Routing rules (`net/core/fib_rules.rs`): output lookups and `ip route get`
 carry TOS/DSCP, SO_MARK, owner uid, protocol and ports, while TCP
 segments sent without the socket lock's send path (retransmit timers,
-TIME_WAIT, resets, SYN-ACKs) and ICMP replies carry no mark or uid
+TIME_WAIT, resets) and ICMP replies carry no mark or uid
 (Linux: the connect-time flow, the skb's mark). Rule dumps of
 other families are EAFNOSUPPORT (Linux lists the IPv6 and IPv4/IPv6
 multicast-routing defaults; hk registers no rules for them). Rule
@@ -878,28 +680,42 @@ ops->lock after). No FIB notifier chain (call_fib_rule_notifiers).
 RTM_NEWLINK/RTM_SETLINK create `dummy` and `veth` links and apply MTU,
 flags, group, alias, broadcast address, txqlen, GSO/GRO limits, rename
 (`IFLA_IFNAME`), netns moves (`IFLA_NET_NS_PID`/`FD`), operational state
-(`IFLA_OPERSTATE`), and link mode (`IFLA_LINKMODE`); other link kinds,
-MAC address, carrier, master, VF, proto_down, XDP and per-family
-(`IFLA_AF_SPEC`) settings return EOPNOTSUPP. GSO/GRO limits are kept and
-reported but bound nothing (no GSO/GRO). IFLA_TARGET_NETNSID /
+(`IFLA_OPERSTATE`), link mode (`IFLA_LINKMODE`), MAC address and
+carrier; the NIC modules take no new MAC address (EOPNOTSUPP; Linux:
+each driver's ndo_set_mac_address), and other link
+kinds, master, VF, proto_down and XDP settings return EOPNOTSUPP. The GRO
+limits are kept and reported but bound nothing (no GRO). IFLA_TARGET_NETNSID /
 IFLA_LINK_NETNSID are EINVAL (no namespace ids).
 
 ## Ethtool, sock_diag and genetlink gaps
 
-**Location**: `net/ethtool/`, `net/netlink/sock_diag.rs`, `net/netlink/genetlink.rs`
+**Location**: `net/ethtool/`, `net/netlink/sock_diag/`, `net/netlink/genetlink.rs`
 
-- `SIOCETHTOOL` and the `"ethtool"` generic netlink family are read-only
-  (`ETHTOOL_SSET`/`SFEATURES`/`SLINKSETTINGS` and genetlink `*_SET` return
-  `EOPNOTSUPP`): no pause, coalesce, WOL, EEE, FEC, cable test, EEPROM, or
-  register dump, and no ethtool multicast notifications.
-- `NETLINK_SOCK_DIAG`: non-dump single-socket `SOCK_DIAG_BY_FAMILY`
-  lookups are supported for `AF_INET` only (`AF_UNIX`, `AF_PACKET`, and
-  `AF_NETLINK` return `EOPNOTSUPP`); `AF_INET` bytecode filters
-  (`INET_DIAG_REQ_BYTECODE`) and extended `INET_DIAG_INFO` (`tcp_info`) /
-  `INET_DIAG_CONG` attributes are not emitted; `AF_INET6` returns an empty
-  dump.
-- `NETLINK_GENERIC`: static built-in family table (`nlctrl`, `ethtool`);
-  no `CTRL_CMD_GETPOLICY` or dynamic family registration yet.
+- `SIOCETHTOOL` and the `"ethtool"` generic netlink family have no
+  pause, coalesce, WOL, EEE, FEC, cable test, EEPROM or register dump,
+  self test, nway or message level, which Linux's e1000, e1000e and
+  r8169 have in part, nor can those three's link settings and rings be
+  set (`HkNetDevOps::set_link`, `set_ring` are virtio_net's only).
+  virtio_net's rings keep their size (no VIRTIO_F_RING_RESET: ENOENT,
+  as Linux's without it) and veth has one queue each way, where Linux's
+  can have one per CPU. A link mode past the few in `LINK_MODE_NAMES` is
+  an unknown bit. A device without checksum offload has no
+  scatter-gather either (`net/core/features.rs fix`; Linux
+  netdev_fix_features leaves it), and a feature change's RTM_NEWLINK has
+  no IFLA_EVENT.
+- `NETLINK_SOCK_DIAG`: no SOCK_DESTROY (EOPNOTSUPP; it must not destroy
+  a child not yet accepted twice, CVE-2026-139098), no dump of bound,
+  unconnected TCP sockets (TCPF_BOUND_INACTIVE), no cgroup condition or
+  INET_DIAG_CGROUP_ID, no TCP-MD5 or ULP information; the delayed ACK
+  timer is not told, and the INET_DIAG_SKMEMINFO fields hk does not
+  count are 0. `AF_INET6` returns an empty dump.
+  A dump's filter (INET_DIAG_REQ_BYTECODE, up to 64 KiB) runs on all
+  sockets of one hash chain in one RCU section, which nothing
+  preempts: many sockets on one UDP port hold a CPU for long (Linux:
+  the same under the bucket's lock).
+- `NETLINK_GENERIC`: families register at boot only: none from a module,
+  none leaves, so no CTRL_CMD_NEWFAMILY, DELFAMILY or NEWMCAST_GRP
+  events.
 
 ## io_uring gaps
 
@@ -918,7 +734,9 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
 - IORING_OP_TIMEOUT has no timer (nothing ever completes it), and has
   no count trigger, TIMEOUT_UPDATE or MULTISHOT
 - IORING_OP_LINK_TIMEOUT returns 0 without arming anything
-- poll ops never complete asynchronously
+- poll ops never complete asynchronously: one that is not ready, like
+  a TIMEOUT, posts a CQE of 0 at once and stays pending, so a cancel
+  posts a second one for it
 - Most opcodes past IORING_OP_SHUTDOWN are not handled (EINVAL CQEs)
 - Setup flags: no SQPOLL (Linux allows it unprivileged), SUBMIT_ALL,
   COOP_TASKRUN, TASKRUN_FLAG, SINGLE_ISSUER, DEFER_TASKRUN,
@@ -927,6 +745,18 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
   (IORING_ENTER_REGISTERED_RING), personalities, provided buffers,
   eventfd, buffer updates or tags (IORING_REGISTER_BUFFERS2,
   BUFFERS_UPDATE)
+
+## No Spectre v1 clamp on user-indexed tables
+
+**Location**: `bpf/interp.rs`, `net/inet/` (fib lookup, ICMP type
+tables), the syscall table, `io/` fd tables, ioctl and netlink type
+tables
+
+hk has no equivalent of Linux's array_index_nospec: an index from user
+space or the network is bounds-checked, but a mispredicted check can
+read past the table speculatively and leave a trace in the cache. The
+BPF interpreter running unprivileged classic filters is the most
+exposed. Ranked as P15 in `doc/res/hk-linux-cve-patterns.md`.
 
 ## Rare QEMU crash in the arm64 boot test (host CPU suspected)
 
@@ -1056,7 +886,8 @@ setup, NOFAIL paths) and plain `Vec`/`String` growth bounded by a sysctl
 or a constant still panic when the heap cannot meet them. User
 allocations stop at `Wmark::Low` on the fastpath (waking `kswapd0`) and
 `Wmark::Min` on the slowpath, matching Linux; a large allocation in
-atomic context (no vmalloc fallback) can still fail under heavy pressure.
+atomic context, or of memory for a device (`heap::kzalloc`: skb heads),
+has no vmalloc fallback and can still fail under heavy pressure.
 
 exec maps PT_LOAD segments from the page cache, except a static PIE
 with no interpreter (hk relocates it in the kernel, so its pages are
@@ -1115,13 +946,58 @@ QEMU's xHCI hides all of them.
 - Only 4 KiB controller pages and up to 512 scratchpad buffers.
 - One interrupter, so one interrupt vector (Linux: up to one per CPU).
 
-## AHCI has one interrupt for all ports
+## Module loading and unloading gaps
 
-**Location**: `modules/ata/ahci/lib.rs` (`wire_irq`)
+**Location**: `kernel/module/loader.rs`, `kernel/module/drv_exports.rs`
 
-Linux ahci_init_irq asks for one MSI or MSI-X vector per port first and
-falls back to one for the controller (also when it reports MRSM); hk
-takes only the latter.
+- A module that needs a symbol of one whose init still runs fails to load
+  at once (`find_symbol` sees only live modules: ENOENT). Linux
+  resolve_symbol_wait waits up to 30 s for the init to end, so two
+  modprobes at the same time both succeed there.
+- The callbacks that free a module's data (`DropCtx`: a device's
+  `drop_data`, a chardev's or a disk's `drop_ctx`) run when the last
+  reference to the kernel's object goes. `Bus::unregister_dynamic` and
+  `Class::unregister_dynamic` do not wait for that, so a reference that
+  something else still holds after rmmod would call into freed module
+  text. Linux objects pin the module of their release function, or its
+  exit waits for them.
+
+## AHCI has no error recovery
+
+**Location**: `modules/ata/ahci/port.rs` (`port_exec_cmd`, `kick_engine`,
+`port_hardreset`), `modules/ata/ata/host.rs`
+
+- After a timeout or a fatal error the port's engine is restarted and
+  that is all (`kick_engine`): the device is not reset, so one that hangs
+  fails every command, each after its timeout. Linux (libata-eh) resets
+  it (ahci_do_hardreset), checks with IDENTIFY that it is the same one
+  (ata_dev_revalidate), sets its modes again and sends the commands again.
+- A port whose engine does not stop is taken offline for good: only a
+  probe (`port_hardreset`) sets `AhciPort.online`.
+- Nothing follows the link: PHY and connect change interrupts start no
+  reset, so a link that drops for a moment leaves the device unconfigured
+  and a new one unseen (no hotplug). A command on an offline port ends as
+  DID_NO_CONNECT, which sd does not retry: a write fails with EIO. Linux
+  holds commands while the port is in recovery.
+
+Planned: an error handler per port in `ata`, a work item that alone
+resets. An error, a timeout or a link change records what happened and
+queues it; commands wait for it, holding no HBA lock. It stops the
+engine, resets with growing timeouts (`port_hardreset`), waits out a short
+link drop, revalidates by IDENTIFY, and then lets the commands be sent
+again or, when it gives up, removes the disk. It takes `AtaPort.state`, as
+commands do.
+
+## usb-storage writes through a shared buffer
+
+**Location**: `modules/usb/storage/lib.rs` (`msc_execute`),
+`modules/usb/core/lib.rs` (`hk_usb_bulk_msg`)
+
+`scsi` passes the data of a write as a `*mut` made from a `&[u8]`
+(`ScsiCmd::write`); both functions make a `&mut [u8]` of it, also for
+the OUT direction. Nothing is written through it, but the two references
+alias, which is undefined behaviour. An OUT transfer needs a `&[u8]` of
+its own down to the URB.
 
 ## USB core gaps
 
@@ -1271,6 +1147,14 @@ its no-writeback skip, before it relies on sync.
   medium too; a medium with another sector size is refused (the queue
   limits are fixed); the drive is not locked while open
   (scsi_set_medium_removal).
+- SCSI disks: `cache_type` and the queue's `write_cache` are read-only
+  (Linux cache_type_store sends a MODE SELECT or overrides the type,
+  queue_wc_store turns flushes off). The mode data's write-protect bit
+  keeps flushes from a disk but does not make it read-only (Linux
+  sd_read_write_protect_flag).
+- NVMe namespaces take FUA writes, but the driver registers its cache
+  without FUA, so such a write is followed by a flush (Linux
+  BLK_FEAT_FUA with a volatile write cache).
 - Exclusive claims have no holder operations (Linux blk_holder_ops:
   mark_dead, sync, freeze, thaw of a mounted filesystem when its device
   goes away or is frozen), no BLK_OPEN_RESTRICT_WRITES and no
@@ -1351,9 +1235,10 @@ Tag = roadmap phase (doc/ROADMAP.md).
 10. **TCP_ETH0_REFUSED flake** (cause unproven): `TCP_ETH0_REFUSED:FAIL
     refused got 0` (hk x86, with and without LOCKDEP): a connect
     through slirp to 10.0.2.2 port 1, refused on the host, read SO_ERROR
-    0 after poll returned. The late socket error under "Networking
-    differences" (TCP) gives this output; the test drops the poll
-    events, so print them to tell.
+    0 after poll returned. Not reproduced by a thousand refused
+    connects in one boot. On failure the test prints the poll events:
+    without POLLERR the shutdown bits were seen before the error, with
+    POLLOUT alone something answered.
 
 12. **FORK_PGRP_SIGNAL flake** (hk x86, once in three local `check`
     runs): `FORK_PGRP_SIGNAL:FAIL got 11`: in round 1 a child forked
@@ -1375,18 +1260,26 @@ Tag = roadmap phase (doc/ROADMAP.md).
     taken minutes apart in time and absorbs host contention; interleave
     the low and high batches, or compare more tries.
 
-16. **MEM_SLAB_TIME_WAIT near its bound** (hk x86): 2000 TIME_WAIT
-    entries grow Slab by 1800-2092 kB against a 2000 kB bound
-    (`user/boot_tester/mm/memcore.rs` `slab_time_wait`), failing about
-    one x86 boot in three; arm64 measures about 1570 kB (both measured
-    with `Arc<TimeWait>` in kmalloc-512). The test's comment puts an
-    entry at about 600 bytes; an `Arc<TimeWait>` is now 312 bytes from
-    its own cache (`mm/slab.rs` `TW_CACHE`, no rounding) and its ehash
-    `Arc<Eh>` 120 in kmalloc-128 (host build), yet the growth stayed
-    near 900 bytes an entry after 3 s of settling, so it is not
-    deferred frees. Find what else each entry allocates
-    (`net/tcp/timewait.rs` `TimeWait::new`, its timer, bhash owner and
-    ehash entries) before touching the bound.
+15. **CPU_ACCT_USER flake** (hk arm64 under TCG, seen once, in a gate
+    with another run on the host): `CPU_ACCT_USER:FAIL got 96`: of
+    about 200 ms spinning in user mode, 96 counted as user time, 100
+    wanted (`user/boot_tester/proc/cpu_acct.rs` `user`). Cause
+    unproven. The split is the exact runtime scaled by the ticks of the
+    process's whole life (`task/cputime.rs` `cputime_adjust`, as
+    Linux), so ticks that a busy host delays or merges leave part of
+    the new runtime to the old ratio, and boot_tester's life so far is
+    mostly system time. To tell: print the raw tick counts, or spin in
+    a fresh child.
+
+16. **DEB_DISK apt flake on Linux** (`check-debian-arm`, L6 disk-rw,
+    seen once, on the reference Linux 6.8 under TCG, with other VMs on
+    the host): `apt-get update` in `tools/debian-guest-test.sh` failed
+    with "Could not resolve '10.0.2.100'", the proxy's literal address,
+    seconds after dhclient had bound 10.0.2.15. No name is looked up for
+    a literal, so neither DNS nor the mirror is to blame; one guess is
+    getaddrinfo's AI_ADDRCONFIG check finding no IPv4 address. Cause
+    unknown. The test prints the addresses, the routes and getent's
+    answer to the serial log when it happens.
 
 ## Namespace file gaps
 

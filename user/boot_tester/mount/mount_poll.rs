@@ -12,6 +12,7 @@
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::linux_at_least;
+use core::ffi::CStr;
 use hk_syscall::{
     CLONE_NEWNS, O_RDONLY, PollFd, sys_close, sys_exit, sys_fork, sys_mkdir, sys_mount, sys_open,
     sys_pipe, sys_poll, sys_read, sys_rmdir, sys_umount2, sys_unshare, sys_wait4, sys_write,
@@ -30,7 +31,7 @@ const POLLERR: i16 = 0x8;
 /// for, POLLERR always reported
 const READABLE: i16 = POLLIN;
 const CHANGED: i16 = READABLE | POLLERR | POLLPRI;
-const DIR: &[u8] = b"/tmp/mpoll\0";
+const DIR: &CStr = c"/tmp/mpoll";
 
 pub fn run_tests() {
     report_r(b"MOUNT_POLL", in_child(poll_child));
@@ -43,38 +44,37 @@ pub fn run_tests() {
 /// namespace and root the open took, not the task)
 fn reaped_child() -> i64 {
     let (mut go, mut ready) = ([0i32; 2], [0i32; 2]);
-    if sys_pipe(go.as_mut_ptr()) != 0 || sys_pipe(ready.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut go) != 0 || sys_pipe(&mut ready) != 0 {
         return 1;
     }
     // Made before the fork: the child mounts on it
-    sys_mkdir(DIR.as_ptr(), 0o755);
+    sys_mkdir(DIR, 0o755);
     let pid = sys_fork();
     if pid == 0 {
         let ok = sys_unshare(CLONE_NEWNS) == 0
-            && remount(b"/\0", MS_REC | MS_PRIVATE) == 0
+            && remount(c"/", MS_REC | MS_PRIVATE) == 0
             && tmpfs(DIR) == 0;
-        sys_write(ready[1] as u64, [ok as u8].as_ptr(), 1);
+        sys_write(ready[1] as u64, &[u8::from(ok)]);
         let mut b = [0u8; 1];
-        sys_read(go[0] as u64, b.as_mut_ptr(), 1);
+        sys_read(go[0] as u64, &mut b);
         sys_exit(0);
     }
     let mut b = [0u8; 1];
-    if sys_read(ready[0] as u64, b.as_mut_ptr(), 1) != 1 || b[0] != 1 {
+    if sys_read(ready[0] as u64, &mut b) != 1 || b[0] != 1 {
         return 2;
     }
-    let mut pb = [0u8; 64];
-    let p = crate::ns::pid_path(&mut pb, b"/proc/", pid, b"/mountinfo\0");
-    let fd = sys_open(p.as_ptr(), O_RDONLY, 0) as i32;
-    sys_write(go[1] as u64, b"g".as_ptr(), 1);
+    let p = crate::ns::pid_path(b"/proc/", pid, b"/mountinfo");
+    let fd = sys_open(&p, O_RDONLY, 0) as i32;
+    sys_write(go[1] as u64, b"g");
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     if fd < 0 {
         return 3;
     }
     let mut buf = [0u8; 16384];
     let n = read_all(fd, &mut buf);
     sys_close(fd as u64);
-    sys_rmdir(DIR.as_ptr());
+    sys_rmdir(DIR);
     if n == 0 {
         return 4;
     }
@@ -93,7 +93,7 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 fn read_all(fd: i32, buf: &mut [u8]) -> usize {
     let mut n = 0;
     while n < buf.len() {
-        let r = sys_read(fd as u64, buf[n..].as_mut_ptr(), (buf.len() - n) as u64);
+        let r = sys_read(fd as u64, &mut buf[n..]);
         if r <= 0 {
             break;
         }
@@ -107,14 +107,14 @@ fn read_all(fd: i32, buf: &mut [u8]) -> usize {
 /// mount in the new namespace it still does not show that mount, a
 /// new open of it does
 fn open_ns_child() -> i64 {
-    let fd = sys_open(b"/proc/self/mountinfo\0".as_ptr(), O_RDONLY, 0) as i32;
+    let fd = sys_open(c"/proc/self/mountinfo", O_RDONLY, 0) as i32;
     if fd < 0 {
         return 1;
     }
-    if sys_unshare(CLONE_NEWNS) != 0 || remount(b"/\0", MS_REC | MS_PRIVATE) != 0 {
+    if sys_unshare(CLONE_NEWNS) != 0 || remount(c"/", MS_REC | MS_PRIVATE) != 0 {
         return 2;
     }
-    sys_mkdir(DIR.as_ptr(), 0o755);
+    sys_mkdir(DIR, 0o755);
     if tmpfs(DIR) != 0 {
         return 3;
     }
@@ -122,12 +122,12 @@ fn open_ns_child() -> i64 {
     let n = read_all(fd, &mut buf);
     sys_close(fd as u64);
     let old = n == 0 || contains(&buf[..n], b" /tmp/mpoll ");
-    let fd = sys_open(b"/proc/self/mountinfo\0".as_ptr(), O_RDONLY, 0) as i32;
+    let fd = sys_open(c"/proc/self/mountinfo", O_RDONLY, 0) as i32;
     let n = if fd < 0 { 0 } else { read_all(fd, &mut buf) };
     sys_close(fd as u64);
     let new = contains(&buf[..n], b" /tmp/mpoll ");
-    sys_umount2(DIR.as_ptr(), 0);
-    sys_rmdir(DIR.as_ptr());
+    sys_umount2(DIR, 0);
+    sys_rmdir(DIR);
     match (!old, new) {
         (true, true) => 0,
         (false, _) => 4,
@@ -143,7 +143,7 @@ fn in_child(f: fn() -> i64) -> R {
     }
     check(b"fork", pid > 0, pid)?;
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     check(b"child step", ws == 0, i64::from(ws >> 8))
 }
 
@@ -159,33 +159,32 @@ fn poll_for(fd: i32, events: i16, ms: i32) -> i16 {
         events,
         revents: 0,
     };
-    let r = sys_poll(&mut p, 1, ms);
+    let r = sys_poll(core::slice::from_mut(&mut p), ms);
     if r < 0 { -1 } else { p.revents }
 }
 
 /// mount(2) with no source or type: remounts and propagation changes
-fn remount(t: &[u8], flags: u64) -> i64 {
-    let none = core::ptr::null();
-    sys_mount(none, t.as_ptr(), none, flags, 0)
+fn remount(t: &CStr, flags: u64) -> i64 {
+    sys_mount(None, t, None, flags, None)
 }
 
-fn tmpfs(t: &[u8]) -> i64 {
-    sys_mount(b"none\0".as_ptr(), t.as_ptr(), b"tmpfs\0".as_ptr(), 0, 0)
+fn tmpfs(t: &CStr) -> i64 {
+    sys_mount(Some(c"none"), t, Some(c"tmpfs"), 0, None)
 }
 
 fn poll_child() -> i64 {
-    if sys_unshare(CLONE_NEWNS) != 0 || remount(b"/\0", MS_REC | MS_PRIVATE) != 0 {
+    if sys_unshare(CLONE_NEWNS) != 0 || remount(c"/", MS_REC | MS_PRIVATE) != 0 {
         return 1;
     }
-    sys_mkdir(DIR.as_ptr(), 0o755);
-    let fd = sys_open(b"/proc/self/mountinfo\0".as_ptr(), O_RDONLY, 0) as i32;
+    sys_mkdir(DIR, 0o755);
+    let fd = sys_open(c"/proc/self/mountinfo", O_RDONLY, 0) as i32;
     if fd < 0 {
         return 2;
     }
     let r = steps(fd);
     sys_close(fd as u64);
-    sys_umount2(DIR.as_ptr(), 0);
-    sys_rmdir(DIR.as_ptr());
+    sys_umount2(DIR, 0);
+    sys_rmdir(DIR);
     r
 }
 
@@ -207,7 +206,7 @@ fn steps(fd: i32) -> i64 {
         && step(other_ns_mounts() == 0)
         && step(revents(fd, 0) == READABLE)
         && step(mount_wakes(fd) == POLLERR | POLLPRI)
-        && step(sys_umount2(DIR.as_ptr(), 0) == 0)
+        && step(sys_umount2(DIR, 0) == 0)
         && step(revents(fd, 0) == CHANGED);
     if ok { 0 } else { n }
 }
@@ -222,13 +221,12 @@ fn propagation_reported(r: i16) -> bool {
 fn other_ns_mounts() -> i64 {
     let pid = sys_fork();
     if pid == 0 {
-        let ok = sys_unshare(CLONE_NEWNS) == 0
-            && tmpfs(b"/tmp\0") == 0
-            && sys_umount2(b"/tmp\0".as_ptr(), 0) == 0;
+        let ok =
+            sys_unshare(CLONE_NEWNS) == 0 && tmpfs(c"/tmp") == 0 && sys_umount2(c"/tmp", 0) == 0;
         sys_exit(if ok { 0 } else { 1 });
     }
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     i64::from(ws)
 }
 
@@ -236,7 +234,7 @@ fn other_ns_mounts() -> i64 {
 /// child of this namespace mounts after a short sleep, so the poll is
 /// asleep by then; the revents
 fn mount_wakes(fd: i32) -> i16 {
-    sys_umount2(DIR.as_ptr(), 0);
+    sys_umount2(DIR, 0);
     revents(fd, 0);
     let pid = sys_fork();
     if pid == 0 {
@@ -244,11 +242,11 @@ fn mount_wakes(fd: i32) -> i16 {
             tv_sec: 0,
             tv_nsec: 100_000_000,
         };
-        hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+        hk_syscall::sys_nanosleep(&ts, None);
         sys_exit(if tmpfs(DIR) == 0 { 0 } else { 1 });
     }
     let r = poll_for(fd, POLLPRI, 10_000);
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     if ws != 0 { -2 } else { r }
 }

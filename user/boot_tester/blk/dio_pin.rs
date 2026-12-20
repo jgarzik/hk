@@ -11,11 +11,12 @@ use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::{find_blkdev, swap_off, swap_on};
-use crate::mm::fork_mm::{join, spawn_thread};
+use crate::thread::Slot;
+use crate::thread::Thread;
+use hk_syscall::Space;
 use hk_syscall::{
-    IoVec, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, O_RDONLY, PROT_READ, PROT_WRITE, sys_close,
-    sys_exit, sys_fork, sys_madvise, sys_mmap, sys_munmap, sys_open, sys_preadv, sys_sched_yield,
-    sys_wait4,
+    IoOut, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, O_RDONLY, PROT_READ, PROT_WRITE, Span, sys_close,
+    sys_exit, sys_fork, sys_open, sys_preadv, sys_sched_yield, sys_wait4,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
@@ -34,8 +35,7 @@ pub fn run_tests() {
         report_r(b"DIO_PIN_FORK", check(b"no vda3", false, 0));
         return;
     };
-    let mut p = [0u8; 48];
-    let fd = sys_open(p3.path(&mut p).as_ptr(), O_RDONLY | O_DIRECT, 0);
+    let fd = sys_open(&p3.path(), O_RDONLY | O_DIRECT, 0);
     report_r(b"DIO_PIN_FORK", with_fd(fd, fork_race));
     report_r(b"DIO_PIN_RECLAIM", with_fd(fd, reclaim_race));
     report_r(b"DIO_PIN_MUNMAP", with_fd(fd, munmap_race));
@@ -63,34 +63,28 @@ fn off_of(k: u64) -> u64 {
     (1 << 20) + (k * (PAGES * PART) as u64) % (6 << 20)
 }
 
-fn anon(len: usize) -> u64 {
-    let p = sys_mmap(
-        0,
-        len as u64,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
+fn anon(vm: &mut Space) -> u64 {
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    let p = vm.mmap(0, LEN as u64, PROT_READ | PROT_WRITE, flags, -1, 0);
     if p < 0 { 0 } else { p as u64 }
 }
 
 /// The iovecs of the pages of `buf`, `PART` bytes each
-fn iovs(buf: u64) -> [IoVec; PAGES] {
-    core::array::from_fn(|i| IoVec {
-        iov_base: (buf + (i * PAGE) as u64) as *const u8,
-        iov_len: PART,
+fn iovs(buf: u64) -> [IoOut<'static>; PAGES] {
+    core::array::from_fn(|i| {
+        let at = (buf + (i * PAGE) as u64) as *mut u8;
+        // SAFETY: the test's buffer, read by address alone; what is
+        // unmapped meanwhile the kernel refuses
+        IoOut::new(unsafe { Span::new(at, PART) })
     })
 }
 
 /// Index of the first byte of a round's read in `buf` that is not the
 /// pattern
-fn mismatch(buf: u64, off: u64) -> Option<usize> {
+fn mismatch(vm: &Space, buf: u64, off: u64) -> Option<usize> {
     (0..PAGES * PART).find(|&i| {
         let at = buf + ((i / PART) * PAGE + i % PART) as u64;
-        // SAFETY: inside the buffer's mapping
-        let b = unsafe { core::ptr::read_volatile(at as *const u8) };
-        b != pat(off + i as u64)
+        vm.get::<u8>(at) != pat(off + i as u64)
     })
 }
 
@@ -103,10 +97,18 @@ static BAD: AtomicI64 = AtomicI64::new(0);
 /// For the munmap race: reads may fail with EFAULT
 static MAY_FAULT: AtomicU64 = AtomicU64::new(0);
 
-#[repr(C, align(16))]
-struct Stack([u8; 32768]);
-static mut STACK: Stack = Stack([0; 32768]);
-static mut CTID: u32 = 0;
+/// The buffer of the races that keep it mapped
+static SHARED: Slot<Space> = Slot::new();
+
+/// Unmap the buffer of a race that is over
+fn unmap_shared() {
+    if !THREAD.running() {
+        // SAFETY: the reader is over
+        drop(unsafe { SHARED.take() });
+    }
+}
+
+static THREAD: Thread<32768> = Thread::new();
 
 /// The reader thread: ROUNDS O_DIRECT reads, each checked
 extern "C" fn reader(_: u64) -> ! {
@@ -114,8 +116,8 @@ extern "C" fn reader(_: u64) -> ! {
     for k in 0..ROUNDS {
         let buf = BUF.load(Ordering::Acquire);
         let off = off_of(k);
-        let v = iovs(buf);
-        let n = sys_preadv(fd, v.as_ptr(), PAGES as i32, off as i64);
+        let mut v = iovs(buf);
+        let n = sys_preadv(fd, &mut v, off as i64);
         let faulted = MAY_FAULT.load(Ordering::Relaxed) != 0;
         // Unmapped under it: EFAULT, or as much as was read (Linux may
         // count part of a sector)
@@ -126,7 +128,7 @@ extern "C" fn reader(_: u64) -> ! {
             BAD.store(if n < 0 { n } else { -1000 - n }, Ordering::Relaxed);
             break;
         }
-        if !faulted && let Some(i) = mismatch(buf, off) {
+        if !faulted && let Some(i) = mismatch(SHARED.get(), buf, off) {
             BAD.store((k as i64) * 1_000_000 + i as i64 + 1, Ordering::Relaxed);
             break;
         }
@@ -143,14 +145,7 @@ fn race(fd: i32, buf: u64, may_fault: bool, step: &mut dyn FnMut(u64)) -> R {
     BAD.store(0, Ordering::Relaxed);
     DONE.store(0, Ordering::Relaxed);
     MAY_FAULT.store(u64::from(may_fault), Ordering::Relaxed);
-    let ctid = &raw mut CTID;
-    // SAFETY: one reader at a time; it is joined before the next race
-    let top = unsafe { (&raw mut STACK).cast::<u8>().add(32768) } as u64;
-    // SAFETY: a stack and tid word no other thread uses
-    let tid = unsafe {
-        ctid.write_volatile(1);
-        spawn_thread(top, reader, 0, ctid)
-    };
+    let tid = THREAD.start(reader, 0);
     check(b"thread", tid > 0, tid)?;
     let mut i = 0u64;
     while DONE.load(Ordering::Acquire) == 0 {
@@ -158,7 +153,7 @@ fn race(fd: i32, buf: u64, may_fault: bool, step: &mut dyn FnMut(u64)) -> R {
         i += 1;
         sys_sched_yield();
     }
-    check(b"join", join(ctid), 0)?;
+    check(b"join", THREAD.join(), 0)?;
     let bad = BAD.load(Ordering::Relaxed);
     check(b"read", bad == 0, bad)
 }
@@ -166,25 +161,24 @@ fn race(fd: i32, buf: u64, may_fault: bool, step: &mut dyn FnMut(u64)) -> R {
 /// Fork while the reader reads; the parent writes the pages' tails, a
 /// child its own copy of everything
 fn fork_race(fd: i32) -> R {
-    let buf = anon(LEN);
+    let mut vm = Space::new();
+    let buf = anon(&mut vm);
     check(b"mmap", buf != 0, 0)?;
-    // SAFETY: the fresh mapping
-    unsafe { core::ptr::write_bytes(buf as *mut u8, 0, LEN) };
+    vm.fill(buf, LEN, 0);
+    let vm = SHARED.set(vm);
     let mut child_bad = 0i64;
     let r = race(fd, buf, false, &mut |i| {
         let pid = sys_fork();
         if pid == 0 {
-            // SAFETY: the child's copy of the mapping
-            unsafe { core::ptr::write_bytes(buf as *mut u8, 0x5a, LEN) };
+            vm.fill(buf, LEN, 0x5a);
             sys_exit(0);
         }
         for pg in 0..PAGES {
             let at = buf + (pg * PAGE + PART) as u64;
-            // SAFETY: the page's tail, outside every read
-            unsafe { core::ptr::write_volatile(at as *mut u64, i) };
+            vm.put(at, i);
         }
         let mut st = 0i32;
-        if pid < 0 || sys_wait4(pid, &mut st, 0, 0) != pid || st != 0 {
+        if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid || st != 0 {
             child_bad = if pid < 0 {
                 pid
             } else {
@@ -192,7 +186,7 @@ fn fork_race(fd: i32) -> R {
             };
         }
     });
-    sys_munmap(buf, LEN as u64);
+    unmap_shared();
     r?;
     check(b"child", child_bad == 0, child_bad)
 }
@@ -200,22 +194,22 @@ fn fork_race(fd: i32) -> R {
 /// Page the buffer out (MADV_PAGEOUT, swap on vda2) while the reader
 /// reads into it
 fn reclaim_race(fd: i32) -> R {
-    let on = swap_on(b"/dev/vda2\0");
+    let mut vm = Space::new();
+    let on = swap_on(c"/dev/vda2");
     check(b"swapon", on == 0, on)?;
-    let buf = anon(LEN);
+    let buf = anon(&mut vm);
     let r = if buf == 0 {
         check(b"mmap", false, 0)
     } else {
-        // SAFETY: the fresh mapping
-        unsafe { core::ptr::write_bytes(buf as *mut u8, 0, LEN) };
-        race(fd, buf, false, &mut |_| {
-            sys_madvise(buf, LEN as u64, MADV_PAGEOUT);
-        })
+        vm.fill(buf, LEN, 0);
+        let vm = SHARED.set(vm);
+        let r = race(fd, buf, false, &mut |_| {
+            vm.madvise(buf, LEN as u64, MADV_PAGEOUT);
+        });
+        unmap_shared();
+        r
     };
-    if buf != 0 {
-        sys_munmap(buf, LEN as u64);
-    }
-    let off = swap_off(b"/dev/vda2\0");
+    let off = swap_off(c"/dev/vda2");
     r?;
     check(b"swapoff", off == 0, off)
 }
@@ -224,11 +218,12 @@ fn reclaim_race(fd: i32) -> R {
 /// fails with EFAULT or comes up short, and one after the race reads the
 /// pattern
 fn munmap_race(fd: i32) -> R {
-    let buf = anon(LEN);
+    let mut vm = Space::new();
+    let buf = anon(&mut vm);
     check(b"mmap", buf != 0, 0)?;
     let r = race(fd, buf, true, &mut |_| {
-        sys_munmap(buf, LEN as u64);
-        sys_mmap(
+        vm.munmap(buf, LEN as u64);
+        vm.mmap(
             buf,
             LEN as u64,
             PROT_READ | PROT_WRITE,
@@ -237,10 +232,10 @@ fn munmap_race(fd: i32) -> R {
             0,
         );
     });
-    let v = iovs(buf);
-    let n = sys_preadv(fd, v.as_ptr(), PAGES as i32, off_of(0) as i64);
-    let bad = mismatch(buf, off_of(0));
-    sys_munmap(buf, LEN as u64);
+    let mut v = iovs(buf);
+    let n = sys_preadv(fd, &mut v, off_of(0) as i64);
+    let bad = mismatch(&vm, buf, off_of(0));
+    vm.munmap(buf, LEN as u64);
     r?;
     check(b"read after", n == (PAGES * PART) as i64, n)?;
     check(b"data after", bad.is_none(), bad.map_or(0, |i| i as i64))

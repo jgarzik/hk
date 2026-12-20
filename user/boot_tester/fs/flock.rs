@@ -41,7 +41,7 @@ const EBADF: i64 = -9;
 /// Run all flock/fallocate/copy_file_range tests
 pub fn run_tests() {
     // Create /tmp directory for test files (ignore error if exists)
-    let _ = sys_mkdir(b"/tmp\0".as_ptr(), 0o755);
+    let _ = sys_mkdir(c"/tmp", 0o755);
 
     test_flock_exclusive();
     test_flock_shared();
@@ -60,10 +60,10 @@ pub fn run_tests() {
 
 /// Test flock with LOCK_EX and LOCK_UN
 fn test_flock_exclusive() {
-    let path = b"/tmp/flock_test\0";
+    let path = c"/tmp/flock_test";
 
     // Create test file
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
         print(b"FLOCK_EXCLUSIVE:FAIL: open returned ");
         print_num(fd);
@@ -94,10 +94,10 @@ fn test_flock_exclusive() {
 
 /// Test flock with LOCK_SH
 fn test_flock_shared() {
-    let path = b"/tmp/flock_shared_test\0";
+    let path = c"/tmp/flock_shared_test";
 
     // Create test file
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
         print(b"FLOCK_SHARED:FAIL: open returned ");
         print_num(fd);
@@ -128,10 +128,10 @@ fn test_flock_shared() {
 
 /// Test flock with LOCK_NB on locked file
 fn test_flock_nonblock() {
-    let path = b"/tmp/flock_nb_test\0";
+    let path = c"/tmp/flock_nb_test";
 
     // Create test file
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
         print(b"FLOCK_NONBLOCK:FAIL: open returned ");
         print_num(fd);
@@ -175,10 +175,10 @@ fn test_flock_ebadf() {
 
 /// Test fallocate extends file
 fn test_fallocate_extend() {
-    let path = b"/tmp/fallocate_test\0";
+    let path = c"/tmp/fallocate_test";
 
     // Create test file
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
         print(b"FALLOCATE_EXTEND:FAIL: open returned ");
         print_num(fd);
@@ -215,10 +215,10 @@ fn test_fallocate_extend() {
 
 /// Test fallocate with FALLOC_FL_KEEP_SIZE
 fn test_fallocate_keep_size() {
-    let path = b"/tmp/fallocate_keep_size_test\0";
+    let path = c"/tmp/fallocate_keep_size_test";
 
     // Create test file with some data
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
         print(b"FALLOCATE_KEEP_SIZE:FAIL: open returned ");
         print_num(fd);
@@ -227,7 +227,7 @@ fn test_fallocate_keep_size() {
 
     // Write some initial data
     let data = b"hello";
-    let ret = sys_write(fd as u64, data.as_ptr(), data.len() as u64);
+    let ret = sys_write(fd as u64, data);
     if ret < 0 {
         print(b"FALLOCATE_KEEP_SIZE:FAIL: write returned ");
         print_num(ret);
@@ -276,19 +276,19 @@ fn test_fallocate_ebadf() {
 
 /// Test copy_file_range basic copy
 fn test_copy_file_range_basic() {
-    let src_path = b"/tmp/copy_src\0";
-    let dst_path = b"/tmp/copy_dst\0";
+    let src_path = c"/tmp/copy_src";
+    let dst_path = c"/tmp/copy_dst";
     let test_data = b"Hello, copy_file_range!";
 
     // Create source file with test data
-    let src_fd = sys_open(src_path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let src_fd = sys_open(src_path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if src_fd < 0 {
         print(b"COPY_FILE_RANGE_BASIC:FAIL: open src returned ");
         print_num(src_fd);
         return;
     }
 
-    let ret = sys_write(src_fd as u64, test_data.as_ptr(), test_data.len() as u64);
+    let ret = sys_write(src_fd as u64, test_data);
     if ret < 0 {
         print(b"COPY_FILE_RANGE_BASIC:FAIL: write returned ");
         print_num(ret);
@@ -300,7 +300,7 @@ fn test_copy_file_range_basic() {
     sys_lseek(src_fd as i32, 0, SEEK_SET);
 
     // Create destination file
-    let dst_fd = sys_open(dst_path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let dst_fd = sys_open(dst_path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if dst_fd < 0 {
         print(b"COPY_FILE_RANGE_BASIC:FAIL: open dst returned ");
         print_num(dst_fd);
@@ -309,14 +309,7 @@ fn test_copy_file_range_basic() {
     }
 
     // Copy data using copy_file_range (NULL offsets = use file positions)
-    let ret = sys_copy_file_range(
-        src_fd as i32,
-        core::ptr::null_mut(),
-        dst_fd as i32,
-        core::ptr::null_mut(),
-        test_data.len(),
-        0,
-    );
+    let ret = sys_copy_file_range(src_fd as i32, None, dst_fd as i32, None, test_data.len(), 0);
 
     if ret < 0 {
         print(b"COPY_FILE_RANGE_BASIC:FAIL: copy_file_range returned ");
@@ -339,7 +332,7 @@ fn test_copy_file_range_basic() {
     // Read back from destination
     let mut buf = [0u8; 32];
     sys_lseek(dst_fd as i32, 0, SEEK_SET);
-    let ret = sys_read(dst_fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let ret = sys_read(dst_fd as u64, &mut buf);
     if ret < 0 {
         print(b"COPY_FILE_RANGE_BASIC:FAIL: read returned ");
         print_num(ret);
@@ -362,19 +355,19 @@ fn test_copy_file_range_basic() {
 
 /// Test copy_file_range with offset pointers
 fn test_copy_file_range_with_offsets() {
-    let src_path = b"/tmp/copy_off_src\0";
-    let dst_path = b"/tmp/copy_off_dst\0";
+    let src_path = c"/tmp/copy_off_src";
+    let dst_path = c"/tmp/copy_off_dst";
     let test_data = b"ABCDEFGHIJKLMNOP";
 
     // Create source file with test data
-    let src_fd = sys_open(src_path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let src_fd = sys_open(src_path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if src_fd < 0 {
         print(b"COPY_FILE_RANGE_OFFSETS:FAIL: open src returned ");
         print_num(src_fd);
         return;
     }
 
-    let ret = sys_write(src_fd as u64, test_data.as_ptr(), test_data.len() as u64);
+    let ret = sys_write(src_fd as u64, test_data);
     if ret < 0 {
         print(b"COPY_FILE_RANGE_OFFSETS:FAIL: write returned ");
         print_num(ret);
@@ -383,7 +376,7 @@ fn test_copy_file_range_with_offsets() {
     }
 
     // Create destination file
-    let dst_fd = sys_open(dst_path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let dst_fd = sys_open(dst_path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if dst_fd < 0 {
         print(b"COPY_FILE_RANGE_OFFSETS:FAIL: open dst returned ");
         print_num(dst_fd);
@@ -396,9 +389,9 @@ fn test_copy_file_range_with_offsets() {
     let mut off_out: u64 = 0;
     let ret = sys_copy_file_range(
         src_fd as i32,
-        &mut off_in as *mut u64,
+        Some(&mut off_in),
         dst_fd as i32,
-        &mut off_out as *mut u64,
+        Some(&mut off_out),
         8,
         0,
     );
@@ -433,7 +426,7 @@ fn test_copy_file_range_with_offsets() {
     // Read back from destination - should be "EFGHIJKL"
     let mut buf = [0u8; 16];
     sys_lseek(dst_fd as i32, 0, SEEK_SET);
-    let ret = sys_read(dst_fd as u64, buf.as_mut_ptr(), 8);
+    let ret = sys_read(dst_fd as u64, &mut buf[..8]);
     if ret < 0 {
         print(b"COPY_FILE_RANGE_OFFSETS:FAIL: read returned ");
         print_num(ret);
@@ -454,14 +447,7 @@ fn test_copy_file_range_with_offsets() {
 
 /// Test copy_file_range returns EBADF for invalid fd
 fn test_copy_file_range_ebadf() {
-    let ret = sys_copy_file_range(
-        9999,
-        core::ptr::null_mut(),
-        9998,
-        core::ptr::null_mut(),
-        100,
-        0,
-    );
+    let ret = sys_copy_file_range(9999, None, 9998, None, 100, 0);
     if ret == EBADF {
         pass(b"COPY_FILE_RANGE_EBADF");
     } else {
@@ -472,10 +458,10 @@ fn test_copy_file_range_ebadf() {
 
 fn test_flock_release_exit() {
     use hk_syscall::{sys_exit, sys_fork, sys_wait4};
-    let path = b"/tmp/flock_exit_test\0";
+    let path = c"/tmp/flock_exit_test";
     let pid = sys_fork();
     if pid == 0 {
-        let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT, 0o644);
+        let fd = sys_open(path, O_RDWR | O_CREAT, 0o644);
         sys_exit(if fd >= 0 && sys_flock(fd as i32, LOCK_EX) == 0 {
             0
         } else {
@@ -483,8 +469,8 @@ fn test_flock_release_exit() {
         });
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT, 0o644);
+    sys_wait4(pid, Some(&mut st), 0, None);
+    let fd = sys_open(path, O_RDWR | O_CREAT, 0o644);
     let r = sys_flock(fd as i32, LOCK_EX | LOCK_NB);
     sys_close(fd as u64);
     if st == 0 && r == 0 {
@@ -497,8 +483,8 @@ fn test_flock_release_exit() {
 fn test_flock_ofd() {
     use hk_syscall::{sys_exit, sys_fork, sys_wait4};
     const EWOULDBLOCK: i64 = -11;
-    let path = b"/tmp/flock_ofd_test\0";
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let path = c"/tmp/flock_ofd_test";
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 || sys_flock(fd as i32, LOCK_EX) != 0 {
         sys_close(fd as u64);
         println(b"FLOCK_OFD:FAIL setup");
@@ -507,7 +493,7 @@ fn test_flock_ofd() {
     let pid = sys_fork();
     if pid == 0 {
         let same = sys_flock(fd as i32, LOCK_EX | LOCK_NB);
-        let other = sys_open(path.as_ptr(), O_RDWR, 0);
+        let other = sys_open(path, O_RDWR, 0);
         let conflict = sys_flock(other as i32, LOCK_EX | LOCK_NB);
         sys_exit(if same != 0 {
             1
@@ -518,32 +504,32 @@ fn test_flock_ofd() {
         });
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     sys_flock(fd as i32, LOCK_UN);
     sys_close(fd as u64);
     if st == 0 {
         pass(b"FLOCK_OFD");
     } else {
-        fail_num(b"FLOCK_OFD:FAIL status ", st as i64);
+        fail_num(b"FLOCK_OFD:FAIL status ", i64::from(st));
     }
 }
 
 fn test_flock_hardlink() {
     use hk_syscall::{sys_link, sys_unlink};
     const EWOULDBLOCK: i64 = -11;
-    let a = b"/tmp/flock_hl_a\0";
-    let b = b"/tmp/flock_hl_b\0";
-    sys_unlink(b.as_ptr());
-    let fa = sys_open(a.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
-    let linked = sys_link(a.as_ptr(), b.as_ptr());
-    let fb = sys_open(b.as_ptr(), O_RDWR, 0);
+    let a = c"/tmp/flock_hl_a";
+    let b = c"/tmp/flock_hl_b";
+    sys_unlink(b);
+    let fa = sys_open(a, O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let linked = sys_link(a, b);
+    let fb = sys_open(b, O_RDWR, 0);
     let ex = sys_flock(fa as i32, LOCK_EX);
     let other = sys_flock(fb as i32, LOCK_EX | LOCK_NB);
     sys_flock(fa as i32, LOCK_UN);
     sys_close(fa as u64);
     sys_close(fb as u64);
-    sys_unlink(a.as_ptr());
-    sys_unlink(b.as_ptr());
+    sys_unlink(a);
+    sys_unlink(b);
     if linked == 0 && ex == 0 && other == EWOULDBLOCK {
         pass(b"FLOCK_HARDLINK");
     } else {

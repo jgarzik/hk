@@ -36,8 +36,10 @@ const REQ_LEN: usize = 16;
 const REQ3_LEN: usize = 28;
 
 /// packet_mreq.mr_type
+const PACKET_MR_MULTICAST: u16 = 0;
 const PACKET_MR_PROMISC: u16 = 1;
 const PACKET_MR_ALLMULTI: u16 = 2;
+const PACKET_MR_UNICAST: u16 = 3;
 
 /// sizeof(struct packet_mreq) and of its 32-byte-address variant
 const MREQ_LEN: usize = 16;
@@ -54,6 +56,17 @@ pub struct Mreq {
 }
 
 impl Mreq {
+    /// struct packet_diag_mclist
+    pub(super) fn diag(&self) -> [u8; 44] {
+        let mut b = [0; 44];
+        b[..4].copy_from_slice(&self.ifindex.to_ne_bytes());
+        b[4..8].copy_from_slice(&self.count.to_ne_bytes());
+        b[8..10].copy_from_slice(&self.ty.to_ne_bytes());
+        b[10..12].copy_from_slice(&self.alen.to_ne_bytes());
+        b[12..].copy_from_slice(&self.addr);
+        b
+    }
+
     fn same(&self, o: &Mreq) -> bool {
         self.ifindex == o.ifindex
             && self.ty == o.ty
@@ -228,13 +241,11 @@ fn read_mreq(v: OptIn) -> Result<Mreq, KernelError> {
 /// Linux packet_mc_add: ENODEV for an unknown device, EINVAL for an
 /// address longer than the device's; duplicates are counted
 fn mc_add(s: &PacketSock, m: Mreq) -> Result<(), KernelError> {
-    const MAX_MC_ENTRIES: usize = 256;
     let r = rtnl::lock();
     let dev = s.dev(m.ifindex).ok_or(KernelError::NoDevice)?;
     if m.alen as usize > crate::net::ethernet::ETH_ALEN {
         return Err(KernelError::InvalidArgument);
     }
-    let ty = m.ty;
     {
         let mut l = s.mclist.lock();
         if let Some(e) = l.iter_mut().find(|e| e.same(&m)) {
@@ -243,14 +254,12 @@ fn mc_add(s: &PacketSock, m: Mreq) -> Result<(), KernelError> {
             e.count = e.count.checked_add(1).ok_or(KernelError::NoBufferSpace)?;
             return Ok(());
         }
-        if l.len() >= MAX_MC_ENTRIES {
-            return Err(KernelError::NoBufferSpace);
-        }
-        l.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
-        l.push(m);
+        l.try_reserve(1).map_err(|_| KernelError::NoBufferSpace)?;
     }
     // RTNL serializes membership changes: no list lock over the driver
-    dev_mc(&r, &dev, ty, 1);
+    dev_mc(&r, &dev, &m, true)?;
+    // Reserved above, and nothing but this adds to the list
+    s.mclist.lock().push(m);
     Ok(())
 }
 
@@ -269,7 +278,7 @@ fn mc_drop(s: &PacketSock, m: &Mreq) -> Result<(), KernelError> {
     if let Some(e) = gone
         && let Some(dev) = s.dev(e.ifindex)
     {
-        dev_mc(&r, &dev, e.ty, -1);
+        let _ = dev_mc(&r, &dev, &e, false);
     }
     Ok(())
 }
@@ -284,7 +293,7 @@ pub fn flush_mclist(s: &PacketSock) {
     let l: Vec<Mreq> = core::mem::take(&mut *s.mclist.lock());
     for e in l {
         if let Some(dev) = s.dev(e.ifindex) {
-            dev_mc(&r, &dev, e.ty, -1);
+            let _ = dev_mc(&r, &dev, &e, false);
         }
     }
 }
@@ -302,19 +311,31 @@ pub fn mclist_delete(r: &rtnl::RtnlGuard, s: &PacketSock, dev: &crate::net::NetD
         gone
     };
     for e in gone {
-        dev_mc(r, dev, e.ty, -1);
+        let _ = dev_mc(r, dev, &e, false);
     }
 }
 
-/// Apply a membership to the device (Linux packet_dev_mc; multicast
-/// and unicast address lists are not filtered by the drivers, so only
-/// promiscuity and allmulti counts change)
-fn dev_mc(r: &rtnl::RtnlGuard, dev: &crate::net::NetDevice, ty: u16, inc: i32) {
-    match ty {
-        PACKET_MR_PROMISC => dev.set_promiscuity(r, inc),
+/// Apply a membership to the device (Linux packet_dev_mc): EINVAL for
+/// an address that is not one of the device's kind
+fn dev_mc(
+    r: &rtnl::RtnlGuard,
+    dev: &crate::net::NetDevice,
+    m: &Mreq,
+    add: bool,
+) -> Result<(), KernelError> {
+    let inc = if add { 1 } else { -1 };
+    let addr = || match (usize::from(m.alen), m.addr) {
+        (crate::net::ethernet::ETH_ALEN, [a, b, c, d, e, f, ..]) => Ok([a, b, c, d, e, f]),
+        _ => Err(KernelError::InvalidArgument),
+    };
+    match m.ty {
+        PACKET_MR_MULTICAST => dev.mc_change(r, addr()?, add)?,
+        PACKET_MR_UNICAST => dev.uc_change(r, addr()?, add)?,
+        PACKET_MR_PROMISC => rtnl::dev_set_promiscuity(r, dev, inc),
         PACKET_MR_ALLMULTI => dev.set_allmulti(r, inc),
         _ => {}
     }
+    Ok(())
 }
 
 /// getsockopt: SOL_PACKET options; `v` the caller's buffer, when known

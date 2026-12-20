@@ -3,23 +3,27 @@
 //! SO_OOBINLINE, POLLPRI and SIGURG to the owner (Linux selftests
 //! af_unix/msg_oob.c, the cases where v6.8 and current Linux agree).
 
+use hk_syscall::SigAction;
 use hk_syscall::{
-    F_SETOWN, IoVec, MsgHdr, SOCK_DGRAM, SOCK_STREAM, sys_fcntl, sys_getpid, sys_ioctl,
+    F_SETOWN, Out, SO_OOBINLINE, SOCK_DGRAM, SOCK_STREAM, cmds, sys_fcntl, sys_getpid, sys_ioctl,
     sys_recvmsg, sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask,
 };
+use hk_syscall::{IoOut, MsgIn};
 
 use crate::harness::T;
 use crate::net::sk::*;
 use crate::net::unix::pair;
 
-const SIOCATMARK: u64 = 0x8905;
-const SO_OOBINLINE: i32 = 10;
+// SAFETY: numbers and arguments as in Linux include/uapi/linux/sockios.h
+cmds! {
+    unsafe Ioctl {
+        SIOCATMARK = 0x8905 => Out<i32>;
+    }
+}
 const POLLPRI: i16 = 0x2;
 const SIGURG: i32 = 23;
 const SIG_BLOCK: i32 = 0;
 const SIG_UNBLOCK: i32 = 1;
-const SIG_IGN: u64 = 1;
-const SIG_DFL: u64 = 0;
 
 pub fn run_tests() {
     crate::helpers::println(b"=== AF_UNIX OOB Tests ===");
@@ -31,19 +35,16 @@ pub fn run_tests() {
 
 fn atmark(fd: i32) -> i64 {
     let mut v: i32 = -1;
-    let r = sys_ioctl(fd, SIOCATMARK, &mut v as *mut i32 as u64);
-    if r < 0 { r } else { v as i64 }
+    let r = sys_ioctl(fd, SIOCATMARK, &mut v);
+    if r < 0 { r } else { i64::from(v) }
 }
 
 /// recvmsg into `buf`: (return, msg_flags)
 fn recv_flags(fd: i32, buf: &mut [u8], flags: i32) -> (i64, i32) {
-    let mut iov = IoVec {
-        iov_base: buf.as_mut_ptr(),
-        iov_len: buf.len(),
-    };
-    let mut m = MsgHdr::new(&mut iov, 1);
+    let iov = [IoOut::new(buf)];
+    let mut m = MsgIn::new(&iov);
     let r = sys_recvmsg(fd, &mut m, flags);
-    (r, m.msg_flags)
+    (r, m.flags())
 }
 
 fn has_pri(fd: i32) -> bool {
@@ -66,7 +67,7 @@ fn test_oob_basic() {
     t.eq(b"FIONREAD", ioctl_fionread(b), 5);
     t.eq(b"not at mark", atmark(b), 0);
     t.eq(b"read to mark", recv(b, &mut buf, 0), 4);
-    t.ok(b"data", &buf[..4] == b"hell", buf[0] as i64);
+    t.ok(b"data", &buf[..4] == b"hell", i64::from(buf[0]));
     t.eq(b"at mark", atmark(b), 1);
     let (r, fl) = recv_flags(b, &mut buf, MSG_OOB | MSG_PEEK);
     t.ok(
@@ -97,8 +98,8 @@ fn test_oob_basic() {
 
 fn ioctl_fionread(fd: i32) -> i64 {
     let mut v: i32 = -1;
-    let r = sys_ioctl(fd, hk_syscall::FIONREAD as u64, &mut v as *mut i32 as u64);
-    if r < 0 { r } else { v as i64 }
+    let r = sys_ioctl(fd, hk_syscall::FIONREAD, &mut v);
+    if r < 0 { r } else { i64::from(v) }
 }
 
 /// Without SO_OOBINLINE a read past the mark drops the out-of-band
@@ -111,7 +112,7 @@ fn test_oob_skip() {
     send(a, b"cd", 0);
     t.eq(b"to mark", recv(b, &mut buf, 0), 1);
     t.eq(b"past mark", recv(b, &mut buf, 0), 2);
-    t.ok(b"OOB byte skipped", &buf[..2] == b"cd", buf[0] as i64);
+    t.ok(b"OOB byte skipped", &buf[..2] == b"cd", i64::from(buf[0]));
     // (v6.8 left u->oob_skb set here; no test of the state after)
     // Replaced: "x" stays as data, "y" is the new mark
     send(a, b"x", MSG_OOB);
@@ -119,7 +120,7 @@ fn test_oob_skip() {
     let (r, _) = recv_flags(b, &mut buf, MSG_OOB);
     t.ok(b"newest OOB", r == 1 && buf[0] == b'y', r);
     t.eq(b"old one is data", recv(b, &mut buf, MSG_DONTWAIT), 1);
-    t.ok(b"old data", buf[0] == b'x', buf[0] as i64);
+    t.ok(b"old data", buf[0] == b'x', i64::from(buf[0]));
     close(a);
     close(b);
     t.done();
@@ -131,41 +132,27 @@ fn test_oob_inline() {
     let mut t = T::new(b"UNIX_OOB_INLINE");
     let (a, b) = pair(SOCK_STREAM);
     let mut buf = [0u8; 16];
-    t.eq(b"set", setint(b, SOL_SOCKET, SO_OOBINLINE, 1), 0);
+    t.eq(b"set", setint(b, SO_OOBINLINE, 1), 0);
     send(a, b"ab", MSG_OOB);
     t.eq(b"MSG_OOB inline", recv(b, &mut buf, MSG_OOB), EINVAL);
     t.eq(b"to mark", recv(b, &mut buf, 0), 1);
-    t.ok(b"first", buf[0] == b'a', buf[0] as i64);
+    t.ok(b"first", buf[0] == b'a', i64::from(buf[0]));
     t.eq(b"at mark", atmark(b), 1);
     t.eq(b"inline byte", recv(b, &mut buf, 0), 1);
-    t.ok(b"OOB data", buf[0] == b'b', buf[0] as i64);
+    t.ok(b"OOB data", buf[0] == b'b', i64::from(buf[0]));
     t.ok(b"no POLLPRI", !has_pri(b), 0);
     close(a);
     close(b);
     t.done();
 }
 
-#[repr(C)]
-struct SigAction {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
-
-fn sigurg_action(handler: u64) {
-    let a = SigAction {
-        handler,
-        flags: 0,
-        restorer: 0,
-        mask: 0,
-    };
-    sys_rt_sigaction(SIGURG as u32, &a as *const SigAction as u64, 0, 8);
+fn sigurg_action(a: SigAction) {
+    sys_rt_sigaction(SIGURG as u32, Some(&a), None);
 }
 
 fn urg_pending() -> bool {
     let mut set: u64 = 0;
-    sys_rt_sigpending(&mut set as *mut u64 as u64, 8);
+    sys_rt_sigpending(&mut set);
     set & (1 << (SIGURG - 1)) != 0
 }
 
@@ -174,7 +161,7 @@ fn urg_pending() -> bool {
 fn test_oob_sigurg() {
     let mut t = T::new(b"UNIX_OOB_SIGURG");
     let mask: u64 = 1 << (SIGURG - 1);
-    sys_rt_sigprocmask(SIG_BLOCK, &mask as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_BLOCK, Some(&mask), None);
     let (a, b) = pair(SOCK_STREAM);
     send(a, b"x", MSG_OOB);
     t.ok(b"no owner", !urg_pending(), 0);
@@ -182,10 +169,10 @@ fn test_oob_sigurg() {
     send(a, b"y", MSG_OOB);
     t.ok(b"SIGURG", urg_pending(), 0);
     // Discard it: ignoring a pending signal drops it
-    sigurg_action(SIG_IGN);
-    sigurg_action(SIG_DFL);
+    sigurg_action(SigAction::IGN);
+    sigurg_action(SigAction::DFL);
     t.ok(b"discarded", !urg_pending(), 0);
-    sys_rt_sigprocmask(SIG_UNBLOCK, &mask as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_UNBLOCK, Some(&mask), None);
     close(a);
     close(b);
     t.done();

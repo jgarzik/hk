@@ -26,10 +26,12 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
-use hk_syscall::{
-    SA_RESTORER, SA_SIGINFO, SIG_DFL, SIGUSR1, sys_close, sys_exit, sys_getpid, sys_pipe,
-    sys_rt_sigaction, sys_wait4,
-};
+use crate::thread::Words;
+use core::ffi::c_char;
+use core::ptr;
+use core::sync::atomic::{AtomicU64, Ordering};
+use hk_syscall::{SIGUSR1, sys_close, sys_exit, sys_getpid, sys_pipe, sys_rt_sigaction, sys_wait4};
+use hk_syscall::{SigAction, SigInfo};
 
 /// Number of SIMD registers tested
 #[cfg(target_arch = "x86_64")]
@@ -162,6 +164,8 @@ fn calls(nr1: u64, a1: u64, nr2: u64, a2: u64, b: u64) -> Calls {
 #[inline(never)]
 fn fp_roundtrip(inp: &FpImage, out: &mut FpImage, c: &Calls) -> i64 {
     let ret: i64;
+    // SAFETY: loads `inp`, stores to `out`, and makes calls `c` whose
+    // arguments its callers keep alive; every register used is named
     unsafe {
         core::arch::asm!(
             "movdqu xmm0, [{i} + 0]",
@@ -218,8 +222,8 @@ fn fp_roundtrip(inp: &FpImage, out: &mut FpImage, c: &Calls) -> i64 {
             "mov dword ptr [{o} + 280], 0x1f80",
             "ldmxcsr [{o} + 280]",
             "mov dword ptr [{o} + 280], 0",
-            i = in(reg) inp as *const FpImage,
-            o = in(reg) out as *mut FpImage,
+            i = in(reg) ptr::from_ref(inp),
+            o = in(reg) ptr::from_mut(out),
             c = in(reg) c.as_ptr(),
             out("rax") ret,
             out("rdi") _, out("rsi") _, out("rdx") _, out("rcx") _, out("r11") _,
@@ -240,6 +244,8 @@ fn fp_roundtrip(inp: &FpImage, out: &mut FpImage, c: &Calls) -> i64 {
     let ret: i64;
     let fpcr: u64;
     let fpsr: u64;
+    // SAFETY: loads `inp`, stores to `out`, and makes calls `c` whose
+    // arguments its callers keep alive; every register used is named
     unsafe {
         core::arch::asm!(
             "ldp q0, q1, [{i}, #0]",
@@ -291,8 +297,8 @@ fn fp_roundtrip(inp: &FpImage, out: &mut FpImage, c: &Calls) -> i64 {
             // Back to the ABI defaults for compiled code
             "msr fpcr, xzr",
             "msr fpsr, xzr",
-            i = in(reg) inp as *const FpImage,
-            o = in(reg) out as *mut FpImage,
+            i = in(reg) ptr::from_ref(inp),
+            o = in(reg) ptr::from_mut(out),
             c = in(reg) c.as_ptr(),
             fpcr = out(reg) fpcr,
             fpsr = out(reg) fpsr,
@@ -321,6 +327,7 @@ fn avx_usable() -> bool {
         return false;
     }
     let xcr0_lo: u32;
+    // SAFETY: OSXSAVE is set
     unsafe {
         core::arch::asm!("xgetbv", in("ecx") 0u32, out("eax") xcr0_lo, out("edx") _);
     }
@@ -339,6 +346,7 @@ fn ymm_roundtrip(
     a2: u64,
     b: u64,
 ) {
+    // SAFETY: as in `fp_roundtrip`; the callers checked for AVX
     unsafe {
         core::arch::asm!(
             "vmovdqu ymm0, [{i} + 0]",
@@ -456,7 +464,7 @@ fn pingpong_side(tag: u64, first_write: bool, rfd: u64, wfd: u64) -> u64 {
 fn test_fpu_ctxsw() {
     let mut p2c = [0i32; 2];
     let mut c2p = [0i32; 2];
-    if sys_pipe(p2c.as_mut_ptr()) != 0 || sys_pipe(c2p.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut p2c) != 0 || sys_pipe(&mut c2p) != 0 {
         println(b"FPU_CTXSW:FAIL: pipe");
         return;
     }
@@ -474,7 +482,7 @@ fn test_fpu_ctxsw() {
         sys_close(fd as u64);
     }
     let mut status: i32 = 0;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
     let child_bad = if status & 0x7f == 0 {
         ((status >> 8) & 0xff) as u64
     } else {
@@ -497,23 +505,23 @@ fn test_fpu_ctxsw() {
 }
 
 /// The first 64 CPUs this task may run on, as a mask
-fn cpus() -> u64 {
+pub fn cpus() -> u64 {
     let mut m = [0u64; 16];
-    if hk_syscall::sys_sched_getaffinity(0, 128, m.as_mut_ptr()) <= 0 {
+    if hk_syscall::sys_sched_getaffinity(0, &mut m) <= 0 {
         return 0;
     }
     m[0]
 }
 
 /// Pin this task to the CPUs in `mask`
-fn pin(mask: u64) -> bool {
-    hk_syscall::sys_sched_setaffinity(0, 8, &mask) == 0
+pub fn pin(mask: u64) -> bool {
+    hk_syscall::sys_sched_setaffinity(0, &mask) == 0
 }
 
 /// The exit status of child `pid` (255 if it did not exit)
 fn reap(pid: i64) -> u64 {
     let mut status: i32 = 0;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
     if status & 0x7f == 0 {
         ((status >> 8) & 0xff) as u64
     } else {
@@ -586,7 +594,7 @@ fn migrator(tag: u64, all: u64, iters: u64) -> u64 {
         let inp = FpImage::pattern(tag, iter);
         let mut out = FpImage::zero();
         let c = [
-            [nr::SETAFFINITY, 0, 8, &mask as *const u64 as u64],
+            [nr::SETAFFINITY, 0, 8, &raw const mask as u64],
             [nr::NANOSLEEP, ts.as_ptr() as u64, 0, 0],
         ];
         if fp_roundtrip(&inp, &mut out, &c) != 0 {
@@ -652,13 +660,13 @@ fn test_fpu_migrate() {
 fn test_fpu_exec() {
     let pid = hk_syscall::sys_fork();
     if pid == 0 {
-        let path = b"/bin/boot_tester2\0";
-        let argv: [*const u8; 3] = [
-            b"boot_tester2\0".as_ptr(),
-            b"fpzero\0".as_ptr(),
+        let path = c"/bin/boot_tester2";
+        let argv: [*const c_char; 3] = [
+            c"boot_tester2".as_ptr(),
+            c"fpzero".as_ptr(),
             core::ptr::null(),
         ];
-        let envp: [*const u8; 1] = [core::ptr::null()];
+        let envp: [*const c_char; 1] = [core::ptr::null()];
         let inp = FpImage::pattern(0x3e, 1);
         let mut out = FpImage::zero();
         let c = [
@@ -713,7 +721,7 @@ fn test_fpu_fork() {
         return;
     }
     let mut status: i32 = 0;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
     let child_bad = if status & 0x7f == 0 {
         (status >> 8) & 0xff
     } else {
@@ -725,7 +733,7 @@ fn test_fpu_fork() {
         print(b"FPU_FORK:FAIL: parent ");
         print_num(bad.map(|k| k as i64).unwrap_or(-1));
         print(b" child ");
-        print_num(child_bad as i64);
+        print_num(i64::from(child_bad));
         println(b"");
     }
 }
@@ -737,13 +745,13 @@ fn test_fpu_fork() {
 /// Value the handler writes into the last vector register of the frame
 const EDITED: [u64; 2] = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
 
-static mut SIG_SEEN: u64 = 0;
+static SIG_SEEN: AtomicU64 = AtomicU64::new(0);
 /// 0 = frame FP record ok, else an error code from the handler
-static mut SIG_FRAME_ERR: u64 = 0;
+static SIG_FRAME_ERR: AtomicU64 = AtomicU64::new(0);
 /// MXCSR (x86) / FPCR (arm64) observed on handler entry
-static mut SIG_HANDLER_CTRL: u64 = 0;
+static SIG_HANDLER_CTRL: AtomicU64 = AtomicU64::new(0);
 /// Expected value of vector register 0 in the frame
-static mut SIG_EXPECT_V0: [u64; 2] = [0; 2];
+static SIG_EXPECT_V0: Words<2> = Words::new();
 
 /// Overwrite every SIMD register and the FP control state
 #[inline(never)]
@@ -760,85 +768,112 @@ fn clobber_fp() {
 #[cfg(target_arch = "x86_64")]
 fn read_fp_ctrl() -> u64 {
     let mut m: u32 = 0;
-    unsafe { core::arch::asm!("stmxcsr [{}]", in(reg) &mut m) };
-    m as u64
+    // SAFETY: stores to `m`
+    unsafe { core::arch::asm!("stmxcsr [{}]", in(reg) &raw mut m) };
+    u64::from(m)
 }
 
 #[cfg(target_arch = "aarch64")]
 fn read_fp_ctrl() -> u64 {
     let v: u64;
+    // SAFETY: reads a control register
     unsafe { core::arch::asm!("mrs {}, fpcr", out(reg) v) };
     v
 }
 
 /// Locate the saved vector registers in the signal frame and check/edit them.
 /// Returns 0 or an error code.
+///
+/// # Safety
+/// `uc` is the ucontext of a signal frame that nothing else refers to.
 #[cfg(target_arch = "x86_64")]
 unsafe fn frame_fp_check_edit(uc: *mut u8) -> u64 {
     // uc_mcontext at 40; sigcontext.fpstate at +184 (r8..cr2 = 23 words)
+    // SAFETY: inside the frame's ucontext
     let fpstate = unsafe { *(uc.add(40 + 184) as *const u64) } as *mut u8;
     if fpstate.is_null() {
         return 1;
     }
     // FXSAVE layout: MXCSR at 24, XMM0 at 160
-    let mxcsr = unsafe { *(fpstate.add(24) as *const u32) } as u64;
+    // SAFETY: not NULL, so the frame's FXSAVE image
+    let mxcsr = u64::from(unsafe { *(fpstate.add(24) as *const u32) });
     if mxcsr != CTRL_A & 0xffff {
         return 2;
     }
-    let xmm = fpstate.wrapping_add(160) as *mut [u64; 2];
-    if unsafe { *xmm } != unsafe { SIG_EXPECT_V0 } {
+    let xmm = fpstate.wrapping_add(160).cast::<[u64; 2]>();
+    // SAFETY: as above
+    if unsafe { *xmm } != SIG_EXPECT_V0.get() {
         return 3;
     }
+    // SAFETY: as above, and nothing refers to the frame
     unsafe { *xmm.add(NREGS - 1) = EDITED };
     0
 }
 
+/// As for x86-64, in the frame's first record
+///
+/// # Safety
+/// `uc` is the ucontext of a signal frame that nothing else refers to.
 #[cfg(target_arch = "aarch64")]
 unsafe fn frame_fp_check_edit(uc: *mut u8) -> u64 {
     // uc_mcontext at 176; __reserved at +288 (fault_address, regs[31], sp,
     // pc, pstate, then 16-byte alignment)
     let rec = uc.wrapping_add(176 + 288);
+    // SAFETY: the frame's reserved area starts with a record header
     let magic = unsafe { *(rec as *const u32) };
+    // SAFETY: as above
     let size = unsafe { *(rec.add(4) as *const u32) };
     if magic != 0x4650_8001 || size != 528 {
         return 1;
     }
-    let fpcr = unsafe { *(rec.add(12) as *const u32) } as u64;
+    // SAFETY: an fpsimd_context, as its header says: fpsr, fpcr, vregs[32]
+    let fpcr = u64::from(unsafe { *(rec.add(12) as *const u32) });
     if fpcr != CTRL_A {
         return 2;
     }
-    let vregs = rec.wrapping_add(16) as *mut [u64; 2];
-    if unsafe { *vregs } != unsafe { SIG_EXPECT_V0 } {
+    let vregs = rec.wrapping_add(16).cast::<[u64; 2]>();
+    // SAFETY: as above
+    if unsafe { *vregs } != SIG_EXPECT_V0.get() {
         return 3;
     }
+    // SAFETY: as above, and nothing refers to the frame
     unsafe { *vregs.add(NREGS - 1) = EDITED };
     0
 }
 
-extern "C" fn fpu_sig_handler(_signo: i32, _info: *mut u8, uc: *mut u8) {
+/// What the test sees of the handler's frame
+///
+/// # Safety
+/// The kernel runs it as an `InfoHandler`.
+unsafe extern "C" fn fpu_sig_handler(_signo: i32, _info: &SigInfo, uc: *mut u8) {
     let ctrl = read_fp_ctrl();
+    // SAFETY: the frame this handler runs on
     let err = unsafe { frame_fp_check_edit(uc) };
     clobber_fp();
     // The clobbered values are saved by the switch, rt_sigreturn's frame
     // replaces them
     hk_syscall::sys_sched_yield();
-    unsafe {
-        core::ptr::write_volatile(&raw mut SIG_HANDLER_CTRL, ctrl);
-        core::ptr::write_volatile(&raw mut SIG_FRAME_ERR, err);
-        core::ptr::write_volatile(&raw mut SIG_SEEN, 1);
-    }
+    SIG_HANDLER_CTRL.store(ctrl, Ordering::Relaxed);
+    SIG_FRAME_ERR.store(err, Ordering::Relaxed);
+    SIG_SEEN.store(1, Ordering::Relaxed);
 }
 
 /// Sets a reserved byte of the frame's XSAVE header (bytes 16..64 of
 /// it must be 0 for XRSTOR); exit 77 without an XSAVE image
+///
+/// # Safety
+/// The kernel runs it as an `InfoHandler`.
 #[cfg(target_arch = "x86_64")]
-extern "C" fn badhdr_handler(_signo: i32, _info: *mut u8, uc: *mut u8) {
+unsafe extern "C" fn badhdr_handler(_signo: i32, _info: &SigInfo, uc: *mut u8) {
     // uc_mcontext at 40; sigcontext.fpstate at +184
+    // SAFETY: inside the frame's ucontext
     let fpstate = unsafe { *(uc.add(40 + 184) as *const u64) } as *mut u8;
     // _fpx_sw_bytes.magic1 at 464: FP_XSTATE_MAGIC1 for an XSAVE image
+    // SAFETY: not NULL, so the frame's FXSAVE image
     if fpstate.is_null() || unsafe { *(fpstate.add(464) as *const u32) } != 0x4650_5853 {
         sys_exit(77);
     }
+    // SAFETY: the XSAVE header follows, as magic1 says
     unsafe { *fpstate.add(512 + 16) = 1 };
 }
 
@@ -848,13 +883,8 @@ extern "C" fn badhdr_handler(_signo: i32, _info: *mut u8, uc: *mut u8) {
 fn test_fpu_signal_badframe() {
     let pid = hk_syscall::sys_fork();
     if pid == 0 {
-        let action: [u64; 4] = [
-            badhdr_handler as *const () as u64,
-            SA_SIGINFO | SA_RESTORER,
-            crate::signal::signals::restorer_addr(),
-            0,
-        ];
-        if sys_rt_sigaction(SIGUSR1, action.as_ptr() as u64, 0, 8) != 0 {
+        let action = SigAction::info(badhdr_handler, 0);
+        if sys_rt_sigaction(SIGUSR1, Some(&action), None) != 0 {
             sys_exit(2);
         }
         hk_syscall::sys_kill(sys_getpid(), SIGUSR1);
@@ -866,34 +896,27 @@ fn test_fpu_signal_badframe() {
         return;
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st & 0x7f == 11 {
         pass(b"FPU_SIGNAL_BADFRAME");
     } else if st == 77 << 8 {
         crate::helpers::skip(b"FPU_SIGNAL_BADFRAME", b"no XSAVE image");
     } else {
-        fail_num(b"FPU_SIGNAL_BADFRAME:FAIL: wait status ", st as i64);
+        fail_num(b"FPU_SIGNAL_BADFRAME:FAIL: wait status ", i64::from(st));
     }
 }
 
 /// Test: a signal handler's FP use does not leak into the interrupted code
 fn test_fpu_signal() {
-    let action: [u64; 4] = [
-        fpu_sig_handler as *const () as u64,
-        SA_SIGINFO | SA_RESTORER,
-        crate::signal::signals::restorer_addr(),
-        0,
-    ];
-    if sys_rt_sigaction(SIGUSR1, action.as_ptr() as u64, 0, 8) != 0 {
+    let action = SigAction::info(fpu_sig_handler, 0);
+    if sys_rt_sigaction(SIGUSR1, Some(&action), None) != 0 {
         println(b"FPU_SIGNAL:FAIL: sigaction");
         return;
     }
     let inp = FpImage::pattern(0x31, 3);
-    unsafe {
-        SIG_SEEN = 0;
-        SIG_FRAME_ERR = 99;
-        SIG_EXPECT_V0 = inp.v[0];
-    }
+    SIG_SEEN.store(0, Ordering::Relaxed);
+    SIG_FRAME_ERR.store(99, Ordering::Relaxed);
+    SIG_EXPECT_V0.set(inp.v[0]);
     let mut out = FpImage::zero();
     let pid = sys_getpid() as u64;
     // getpid, then kill(pid, SIGUSR1): the handler runs on the kill's way out
@@ -904,16 +927,16 @@ fn test_fpu_signal() {
     let r = fp_roundtrip(
         &inp,
         &mut out,
-        &calls(nr1, 0, SYS_KILL, pid, SIGUSR1 as u64),
+        &calls(nr1, 0, SYS_KILL, pid, u64::from(SIGUSR1)),
     );
-    let dfl: [u64; 4] = [SIG_DFL, 0, 0, 0];
-    sys_rt_sigaction(SIGUSR1, dfl.as_ptr() as u64, 0, 8);
+    let dfl = SigAction::DFL;
+    sys_rt_sigaction(SIGUSR1, Some(&dfl), None);
 
     let mut expect = inp;
     expect.v[NREGS - 1] = EDITED;
-    let seen = unsafe { core::ptr::read_volatile(&raw const SIG_SEEN) };
-    let ferr = unsafe { core::ptr::read_volatile(&raw const SIG_FRAME_ERR) };
-    let hctrl = unsafe { core::ptr::read_volatile(&raw const SIG_HANDLER_CTRL) };
+    let seen = SIG_SEEN.load(Ordering::Relaxed);
+    let ferr = SIG_FRAME_ERR.load(Ordering::Relaxed);
+    let hctrl = SIG_HANDLER_CTRL.load(Ordering::Relaxed);
     #[cfg(target_arch = "x86_64")]
     let ctrl_ok = hctrl & 0xffff == 0x1f80; // handler starts with init FP state
     #[cfg(target_arch = "aarch64")]

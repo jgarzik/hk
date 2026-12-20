@@ -37,10 +37,10 @@ fn int_args() {
         sys_exit(3);
     }
     let mut st = 0i32;
-    let w = sys_wait4(MINUS_ONE_32, &mut st, 0, 0);
+    let w = sys_wait4(MINUS_ONE_32, Some(&mut st), 0, None);
     if w != pid {
         // Reap it anyway
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         verdict_detail(b"GEN_INT_ARGS", false, w);
         return;
     }
@@ -49,7 +49,7 @@ fn int_args() {
 }
 
 fn dup() {
-    let fd = sys_open(b"/test.txt\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/test.txt", O_RDONLY, 0);
     if fd < 0 {
         verdict_detail(b"GEN_DUP", false, fd);
         return;
@@ -66,9 +66,9 @@ fn dup() {
 
 fn getcwd() {
     let mut buf = [0u8; 64];
-    let n = sys_getcwd(buf.as_mut_ptr(), buf.len());
+    let n = sys_getcwd(&mut buf);
     let ok = n == 2 && &buf[..2] == b"/\0";
-    let small = sys_getcwd(buf.as_mut_ptr(), 1);
+    let small = sys_getcwd(&mut buf[..1]);
     verdict_detail(
         b"GEN_GETCWD",
         ok && small == ERANGE,
@@ -79,21 +79,14 @@ fn getcwd() {
 fn execveat() {
     let pid = sys_fork();
     if pid == 0 {
-        let argv = [b"true\0".as_ptr(), core::ptr::null()];
-        let envp = [core::ptr::null()];
-        let r = sys_execveat(
-            AT_FDCWD,
-            b"/bin/busybox\0".as_ptr(),
-            argv.as_ptr(),
-            envp.as_ptr(),
-            0,
-        );
+        let argv = [c"true"];
+        let r = sys_execveat(AT_FDCWD, c"/bin/busybox", &argv, &[], 0);
         sys_exit((-r) as u64 & 0x7f | 0x80);
     }
     let mut st = 0i32;
-    if pid < 0 || sys_wait4(pid, &mut st, 0, 0) != pid {
+    if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid {
         verdict_detail(b"GEN_EXECVEAT", false, pid);
         return;
     }
-    verdict_detail(b"GEN_EXECVEAT", st == 0, st as i64);
+    verdict_detail(b"GEN_EXECVEAT", st == 0, i64::from(st));
 }

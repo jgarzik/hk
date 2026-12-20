@@ -22,7 +22,9 @@ use alloc::sync::{Arc, Weak};
 
 use crate::net::device::{LinkInfo, NetDevice, NetDeviceOps};
 use crate::net::ethernet::ETH_HLEN;
-use crate::net::ethtool::{DUPLEX_FULL, EthtoolInfo};
+use crate::net::ethtool::set::{EthtoolSet, SetOps};
+use crate::net::ethtool::{DUPLEX_FULL, EthtoolChannels, EthtoolInfo, PORT_TP};
+use crate::net::features;
 use crate::net::skb::SkBuff;
 use crate::sync::spin::RwLock;
 use crate::util::error::KernelError;
@@ -48,6 +50,16 @@ pub fn eth_hw_addr_random() -> [u8; 6] {
 /// not all zeroes; Linux `is_valid_ether_addr`).
 pub fn is_valid_ether_addr(addr: &[u8; 6]) -> bool {
     (addr[0] & 0x01) == 0 && *addr != [0; 6]
+}
+
+/// `set_mac` of a device that takes any station's address, up or not
+/// (Linux eth_mac_addr with IFF_LIVE_ADDR_CHANGE)
+pub fn eth_mac_addr(mac: &[u8; 6]) -> Result<(), KernelError> {
+    if is_valid_ether_addr(mac) {
+        Ok(())
+    } else {
+        Err(KernelError::AddressNotAvailable)
+    }
 }
 
 /// Validate a network interface name (Linux `dev_valid_name`): non-empty,
@@ -78,7 +90,11 @@ impl DummyOps {
 }
 
 impl NetDeviceOps for DummyOps {
-    fn xmit(&self, _skb: Box<SkBuff>) -> Result<(), KernelError> {
+    /// Linux dummy_xmit
+    fn xmit(&self, skb: Box<SkBuff>) -> Result<(), KernelError> {
+        if let Some(dev) = &skb.dev {
+            dev.stats.tx_sent(1, skb.len() as u64);
+        }
         Ok(())
     }
 
@@ -90,9 +106,28 @@ impl NetDeviceOps for DummyOps {
         1500
     }
 
+    fn features(&self) -> u64 {
+        // Linux dummy_setup
+        features::SG | features::HW_CSUM | features::GSO_SOFTWARE
+    }
+
     fn max_mtu(&self) -> u32 {
         // Linux dummy_setup: max_mtu = 0 (unlimited)
         0
+    }
+
+    fn set_mac(&self, mac: &[u8; 6]) -> Result<(), KernelError> {
+        eth_mac_addr(mac)
+    }
+
+    /// Linux dummy_change_carrier
+    fn change_carrier(&self, dev: &NetDevice, on: bool) -> Result<(), KernelError> {
+        if on {
+            dev.netif_carrier_on();
+        } else {
+            dev.netif_carrier_off();
+        }
+        Ok(())
     }
 
     fn link_kind(&self) -> Option<&'static str> {
@@ -102,6 +137,8 @@ impl NetDeviceOps for DummyOps {
     fn ethtool_info(&self) -> EthtoolInfo {
         EthtoolInfo {
             driver: Some(crate::net::ethtool::DriverName::new("dummy")),
+            // Linux dummy_ethtool_ops
+            has_link: false,
             ..EthtoolInfo::default()
         }
     }
@@ -143,27 +180,63 @@ impl VethOps {
     }
 }
 
+/// `dev` takes `skb`, an Ethernet frame: it is up and the frame is no
+/// longer than its MTU and headers, a VLAN's included (Linux
+/// __is_skb_forwardable)
+fn is_skb_forwardable(dev: &NetDevice, skb: &SkBuff) -> bool {
+    const VLAN_HLEN: usize = 4;
+    // "don't care for length since it could be forwarded without TSO
+    // segmentation"
+    dev.is_up() && (skb.gso.is_gso() || skb.len() <= dev.mtu() as usize + ETH_HLEN + VLAN_HLEN)
+}
+
+/// What a frame carried to another device forgets (Linux
+/// ____dev_forward_skb, skb_scrub_packet): its priority, and its mark if
+/// the device is in another namespace
+fn scrub(skb: &mut SkBuff, to: &NetDevice) {
+    skb.priority = 0;
+    let here = skb.dev.as_ref().and_then(|d| d.net());
+    if !here.is_some_and(|net| to.net_is(&net)) {
+        skb.mark = 0;
+    }
+}
+
 impl NetDeviceOps for VethOps {
     fn xmit(&self, mut skb: Box<SkBuff>) -> Result<(), KernelError> {
         let Some(peer) = self.peer() else {
             return Err(KernelError::NoBufferSpace);
         };
-        if !peer.is_up() || skb.len() < ETH_HLEN {
+        if skb.len() < ETH_HLEN {
             return Err(KernelError::NoBufferSpace);
         }
-        // Linux veth_xmit -> veth_forward_skb: orphan skb, switch dev to peer,
-        // queue on softnet backlog so RX runs outside the TX path.
+        // Linux veth_xmit -> veth_forward_skb -> __dev_forward_skb
+        if !is_skb_forwardable(&peer, &skb) {
+            peer.stats.inc_rx_dropped();
+            return Err(KernelError::NoBufferSpace);
+        }
+        // Queued on the softnet backlog so RX runs outside the TX path
         skb.orphan();
+        scrub(&mut skb, &peer);
         let len = skb.len();
-        skb.dev = Some(Arc::clone(&peer));
-        if crate::net::dev::netif_rx(skb) {
-            peer.stats.rx_packet(len);
+        let dev = skb.dev.replace(Arc::clone(&peer));
+        // Linux veth_forward_skb: NET_RX_DROP is a frame not sent
+        if !crate::net::dev::netif_rx(skb) {
+            return Err(KernelError::NoBufferSpace);
+        }
+        peer.stats.rx_packet(len);
+        if let Some(dev) = dev {
+            dev.stats.tx_sent(1, len as u64);
         }
         Ok(())
     }
 
     fn mac_address(&self) -> [u8; 6] {
         self.mac
+    }
+
+    fn features(&self) -> u64 {
+        // Linux VETH_FEATURES
+        features::SG | features::HW_CSUM | features::RXCSUM | features::GSO_SOFTWARE
     }
 
     fn mtu(&self) -> u32 {
@@ -191,16 +264,16 @@ impl NetDeviceOps for VethOps {
         Ok(())
     }
 
+    fn set_mac(&self, mac: &[u8; 6]) -> Result<(), KernelError> {
+        eth_mac_addr(mac)
+    }
+
     fn link_kind(&self) -> Option<&'static str> {
         Some("veth")
     }
 
     fn iflink(&self) -> Option<u32> {
         self.peer().map(|p| p.ifindex())
-    }
-
-    fn peer_dev(&self) -> Option<Arc<NetDevice>> {
-        self.peer()
     }
 
     fn detach_peer(&self) -> Option<Arc<NetDevice>> {
@@ -211,9 +284,35 @@ impl NetDeviceOps for VethOps {
     fn ethtool_info(&self) -> EthtoolInfo {
         EthtoolInfo {
             driver: Some(crate::net::ethtool::DriverName::new("veth")),
+            has_stats: true,
+            // Linux veth_get_link_ksettings
+            has_link_settings: true,
             speed: 10000,
             duplex: DUPLEX_FULL,
+            port: PORT_TP,
+            // One queue each way (Linux: as many as there are CPUs may
+            // be had)
+            channels: Some(EthtoolChannels {
+                max_rx: 1,
+                max_tx: 1,
+                rx_count: 1,
+                tx_count: 1,
+                ..EthtoolChannels::default()
+            }),
+            set: SetOps {
+                channels: true,
+                ..SetOps::default()
+            },
             ..EthtoolInfo::default()
+        }
+    }
+
+    /// Linux veth_set_channels
+    fn ethtool_set(&self, set: &EthtoolSet) -> Result<(), KernelError> {
+        match set {
+            EthtoolSet::Channels(c) if c.rx_count == 1 && c.tx_count == 1 => Ok(()),
+            EthtoolSet::Channels(_) => Err(KernelError::InvalidArgument),
+            _ => Err(KernelError::OperationNotSupported),
         }
     }
 }

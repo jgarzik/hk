@@ -1,14 +1,19 @@
 //! `SIOCETHTOOL` ioctl dispatch (Linux net/ethtool/ioctl.c)
 
+use alloc::sync::Arc;
 use core::mem::size_of;
 
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
+use crate::net::ethtool::netlink::{self, Ntf};
+use crate::net::ethtool::set::{self, EthtoolSet};
 use crate::net::ethtool::{
     ETH_GSTRING_LEN, ETH_SS_FEATURES, ETH_SS_LINK_MODES, ETH_SS_STATS, FEATURE_NAMES,
-    LINK_MODE_NAMES, STAT_NAMES, XCVR_INTERNAL, link_mode, stat_values, stats_count,
+    LINK_MODE_NAMES, PORT_OTHER, STAT_NAMES, XCVR_INTERNAL, get_link, link_mode, stat_values,
+    stats_count,
 };
-use crate::net::rtnl;
+use crate::net::rtnl::{self, RtnlGuard};
+use crate::net::{ethtool, features};
 use crate::uaccess::{UserPtr, ioctl_read};
 use crate::util::error::KernelError;
 use crate::util::pod::FromBytes;
@@ -21,9 +26,17 @@ pub const ETHTOOL_GMSGLVL: u32 = 0x0000_0007;
 pub const ETHTOOL_GLINK: u32 = 0x0000_000a;
 pub const ETHTOOL_GCOALESCE: u32 = 0x0000_000e;
 pub const ETHTOOL_GRINGPARAM: u32 = 0x0000_0010;
+pub const ETHTOOL_SRINGPARAM: u32 = 0x0000_0011;
 pub const ETHTOOL_GPAUSEPARAM: u32 = 0x0000_0012;
 pub const ETHTOOL_GRXCSUM: u32 = 0x0000_0014;
 pub const ETHTOOL_GTXCSUM: u32 = 0x0000_0016;
+pub const ETHTOOL_SRXCSUM: u32 = 0x0000_0015;
+pub const ETHTOOL_STXCSUM: u32 = 0x0000_0017;
+pub const ETHTOOL_SSG: u32 = 0x0000_0019;
+pub const ETHTOOL_STSO: u32 = 0x0000_001f;
+pub const ETHTOOL_SGSO: u32 = 0x0000_0024;
+pub const ETHTOOL_SFLAGS: u32 = 0x0000_0026;
+pub const ETHTOOL_SGRO: u32 = 0x0000_002c;
 pub const ETHTOOL_GSG: u32 = 0x0000_0018;
 pub const ETHTOOL_GSTRINGS: u32 = 0x0000_001b;
 pub const ETHTOOL_GSTATS: u32 = 0x0000_001d;
@@ -44,6 +57,7 @@ pub const ETHTOOL_GRXFHINDIR: u32 = 0x0000_0038;
 pub const ETHTOOL_GFEATURES: u32 = 0x0000_003a;
 pub const ETHTOOL_SFEATURES: u32 = 0x0000_003b;
 pub const ETHTOOL_GCHANNELS: u32 = 0x0000_003c;
+pub const ETHTOOL_SCHANNELS: u32 = 0x0000_003d;
 pub const ETHTOOL_GET_TS_INFO: u32 = 0x0000_0041;
 pub const ETHTOOL_GEEE: u32 = 0x0000_0044;
 pub const ETHTOOL_GRSSH: u32 = 0x0000_0046;
@@ -190,6 +204,13 @@ struct EthtoolGfeatures {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct EthtoolSetFeaturesBlock {
+    valid: u32,
+    requested: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct EthtoolGetFeaturesBlock {
     available: u32,
     requested: u32,
@@ -227,6 +248,7 @@ crate::pod!(
     EthtoolGstrings { cmd, string_set, len };
     EthtoolStats { cmd, n_stats };
     EthtoolGfeatures { cmd, size };
+    EthtoolSetFeaturesBlock { valid, requested };
     EthtoolGetFeaturesBlock { available, requested, active, never_changed };
 );
 
@@ -299,7 +321,7 @@ fn copy_cstr(dst: &mut [u8], s: &str) {
 pub fn dev_ethtool(net: &NetNamespace, dev_name: &str, useraddr: u64) -> Result<i64, KernelError> {
     let ethcmd = UserPtr::<u32>::new(useraddr).read()?;
     let unpriv = is_unprivileged_cmd(ethcmd);
-    let _rtnl = (!unpriv).then(rtnl::lock);
+    let rtnl = rtnl::lock();
     let dev = net.get_device(dev_name).ok_or(KernelError::NoDevice)?;
     if !unpriv && !crate::task::capable(crate::task::CAP_NET_ADMIN) {
         return Err(KernelError::NotPermitted);
@@ -309,7 +331,9 @@ pub fn dev_ethtool(net: &NetNamespace, dev_name: &str, useraddr: u64) -> Result<
         ETHTOOL_GLINK => ioctl_read(useraddr, || {
             Ok(EthtoolValue {
                 cmd: ETHTOOL_GLINK,
-                data: u32::from(dev.carrier_ok()),
+                data: get_link(&rtnl, &dev)
+                    .ok_or(KernelError::OperationNotSupported)?
+                    .into(),
             })
         }),
         ETHTOOL_GDRVINFO => ioctl_read(useraddr, || build_drvinfo(&dev)),
@@ -322,27 +346,30 @@ pub fn dev_ethtool(net: &NetNamespace, dev_name: &str, useraddr: u64) -> Result<
         ETHTOOL_GSTRINGS => get_strings(&dev, UserPtr::new(useraddr)),
         ETHTOOL_GSTATS => get_stats(&dev, UserPtr::new(useraddr)),
         ETHTOOL_GFEATURES => get_features(&dev, UserPtr::new(useraddr)),
-        ETHTOOL_GMSGLVL => {
-            if dev.ethtool_info().driver.is_none() {
-                return Err(KernelError::OperationNotSupported);
-            }
-            ioctl_read(useraddr, || {
-                Ok(EthtoolValue {
-                    cmd: ETHTOOL_GMSGLVL,
-                    data: 0,
-                })
+        ETHTOOL_GMSGLVL => ioctl_read(useraddr, || {
+            Ok(EthtoolValue {
+                cmd: ETHTOOL_GMSGLVL,
+                data: dev
+                    .ethtool_info()
+                    .msglevel
+                    .ok_or(KernelError::OperationNotSupported)?,
             })
-        }
+        }),
         ETHTOOL_GRXCSUM | ETHTOOL_GTXCSUM | ETHTOOL_GSG | ETHTOOL_GTSO | ETHTOOL_GGSO
         | ETHTOOL_GFLAGS | ETHTOOL_GGRO => ioctl_read(useraddr, || {
             Ok(EthtoolValue {
                 cmd: ethcmd,
-                data: 0,
+                data: u32::from(dev.features() & feature_mask(ethcmd) != 0),
             })
         }),
-        ETHTOOL_SSET | ETHTOOL_SFEATURES | ETHTOOL_SLINKSETTINGS => {
-            Err(KernelError::OperationNotSupported)
-        }
+        ETHTOOL_SFEATURES => set_features(&rtnl, net, &dev, UserPtr::new(useraddr)),
+        ETHTOOL_SRXCSUM | ETHTOOL_STXCSUM | ETHTOOL_SSG | ETHTOOL_STSO | ETHTOOL_SGSO
+        | ETHTOOL_SGRO => set_feature(&rtnl, net, &dev, UserPtr::new(useraddr)),
+        ETHTOOL_SFLAGS => set_flags(UserPtr::new(useraddr)),
+        ETHTOOL_SSET => set_settings(&rtnl, net, &dev, UserPtr::new(useraddr)),
+        ETHTOOL_SLINKSETTINGS => set_link_ksettings(&rtnl, net, &dev, UserPtr::new(useraddr)),
+        ETHTOOL_SRINGPARAM => set_ringparam(&rtnl, net, &dev, UserPtr::new(useraddr)),
+        ETHTOOL_SCHANNELS => set_channels(&rtnl, net, &dev, UserPtr::new(useraddr)),
         _ => Err(KernelError::OperationNotSupported),
     }
 }
@@ -420,6 +447,133 @@ fn get_link_ksettings(
     Ok(0)
 }
 
+/// `ETHTOOL_SSET` (Linux `ethtool_set_settings`)
+fn set_settings(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    ptr: UserPtr<EthtoolCmd>,
+) -> Result<i64, KernelError> {
+    let c = ptr.read()?;
+    if !dev.ethtool_info().set.link {
+        return Err(KernelError::OperationNotSupported);
+    }
+    // Linux convert_legacy_settings_to_link_ksettings
+    if c.maxtxpkt | c.maxrxpkt != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let speed = u32::from(c.speed_hi) << 16 | u32::from(c.speed);
+    let plain = c.port == PORT_OTHER
+        && c.phy_address | c.autoneg | c.mdio_support | c.eth_tp_mdix | c.eth_tp_mdix_ctrl == 0
+        && c.supported | c.lp_advertising == 0;
+    set_link(rtnl, net, dev, speed, c.duplex, plain)
+}
+
+/// `ETHTOOL_SLINKSETTINGS` (Linux `ethtool_set_link_ksettings`)
+fn set_link_ksettings(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    ptr: UserPtr<EthtoolLinkSettings>,
+) -> Result<i64, KernelError> {
+    const N: usize = link_mode::NWORDS;
+    if !dev.ethtool_info().set.link {
+        return Err(KernelError::OperationNotSupported);
+    }
+    let s = ptr.read()?;
+    if s.link_mode_masks_nwords != N as i8 {
+        return Err(KernelError::InvalidArgument);
+    }
+    // supported, advertising, lp_advertising
+    let tail = ptr.tail::<u32>()?;
+    let mut masks = [0u32; 3 * N];
+    for (i, m) in masks.iter_mut().enumerate() {
+        *m = tail.offset(i).ok_or(KernelError::BadAddress)?.read()?;
+    }
+    if s.master_slave_cfg | s.master_slave_state != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let zero = s.phy_address
+        | s.autoneg
+        | s.mdio_support
+        | s.eth_tp_mdix
+        | s.eth_tp_mdix_ctrl
+        | s.transceiver
+        | s.rate_matching;
+    let plain = s.port == PORT_OTHER
+        && zero == 0
+        && s.reserved == [0; 7]
+        && masks[..N].iter().chain(&masks[2 * N..]).all(|m| *m == 0);
+    set_link(rtnl, net, dev, s.speed, s.duplex, plain)
+}
+
+fn set_link(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    speed: u32,
+    duplex: u8,
+    plain: bool,
+) -> Result<i64, KernelError> {
+    set::link(rtnl, dev, speed, duplex, plain)?;
+    netlink::notify(rtnl, net, dev, Ntf::Linkinfo);
+    netlink::notify(rtnl, net, dev, Ntf::Linkmodes);
+    Ok(0)
+}
+
+/// `ETHTOOL_SRINGPARAM` (Linux `ethtool_set_ringparam`)
+fn set_ringparam(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    ptr: UserPtr<EthtoolRingParam>,
+) -> Result<i64, KernelError> {
+    let info = dev.ethtool_info();
+    let Some(mut ring) = info.ring.filter(|_| info.set.ring) else {
+        return Err(KernelError::OperationNotSupported);
+    };
+    let r = ptr.read()?;
+    ring.rx_pending = r.rx_pending;
+    ring.tx_pending = r.tx_pending;
+    // No device has mini or jumbo rings
+    if set::bad_ring(&ring).is_some() || r.rx_mini_pending | r.rx_jumbo_pending != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    dev.ethtool_set(rtnl, &EthtoolSet::Ring(ring))?;
+    netlink::notify(rtnl, net, dev, Ntf::Rings);
+    Ok(0)
+}
+
+/// `ETHTOOL_SCHANNELS` (Linux `ethtool_set_channels`)
+fn set_channels(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    ptr: UserPtr<EthtoolChannels>,
+) -> Result<i64, KernelError> {
+    let info = dev.ethtool_info();
+    let Some(old) = info.channels.filter(|_| info.set.channels) else {
+        return Err(KernelError::OperationNotSupported);
+    };
+    let c = ptr.read()?;
+    let new = super::EthtoolChannels {
+        rx_count: c.rx_count,
+        tx_count: c.tx_count,
+        other_count: c.other_count,
+        combined_count: c.combined_count,
+        ..old
+    };
+    if new == old {
+        return Ok(0);
+    }
+    if set::too_many(&new).or(set::too_few(&new)).is_some() {
+        return Err(KernelError::InvalidArgument);
+    }
+    dev.ethtool_set(rtnl, &EthtoolSet::Channels(new))?;
+    netlink::notify(rtnl, net, dev, Ntf::Channels);
+    Ok(0)
+}
+
 /// `ETHTOOL_GRINGPARAM` (`struct ethtool_ringparam`)
 fn build_ringparam(dev: &NetDevice) -> Result<EthtoolRingParam, KernelError> {
     let ring = dev
@@ -457,9 +611,9 @@ fn build_channels(dev: &NetDevice) -> Result<EthtoolChannels, KernelError> {
 /// `ETHTOOL_GPERMADDR` (`struct ethtool_perm_addr` + trailing address bytes)
 fn get_perm_addr(dev: &NetDevice, ptr: UserPtr<EthtoolPermAddr>) -> Result<i64, KernelError> {
     let req = ptr.read()?;
-    let mac = dev.mac();
+    let mac = dev.perm_mac();
     if (req.size as usize) < mac.len() {
-        return Err(KernelError::ArgListTooLong);
+        return Err(KernelError::TooSmall);
     }
     ptr.write(&EthtoolPermAddr {
         cmd: ETHTOOL_GPERMADDR,
@@ -576,8 +730,86 @@ fn get_stats(dev: &NetDevice, ptr: UserPtr<EthtoolStats>) -> Result<i64, KernelE
     Ok(0)
 }
 
+/// The features a one-feature command is about (Linux
+/// ethtool_get_feature_mask); none for GRO and the flags, which hk lacks
+fn feature_mask(cmd: u32) -> u64 {
+    match cmd {
+        ETHTOOL_GTXCSUM | ETHTOOL_STXCSUM => features::HW_CSUM,
+        ETHTOOL_GRXCSUM | ETHTOOL_SRXCSUM => features::RXCSUM,
+        ETHTOOL_GSG | ETHTOOL_SSG => features::SG,
+        ETHTOOL_GTSO | ETHTOOL_STSO => features::TSO | features::TSO_ECN,
+        ETHTOOL_GGSO | ETHTOOL_SGSO => features::GSO,
+        _ => 0,
+    }
+}
+
+/// A command that turns one feature on or off (Linux
+/// ethtool_set_one_feature)
+fn set_feature(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    ptr: UserPtr<EthtoolValue>,
+) -> Result<i64, KernelError> {
+    let v = ptr.read()?;
+    let mask = feature_mask(v.cmd) & dev.features.hw();
+    if mask == 0 {
+        return Err(KernelError::OperationNotSupported);
+    }
+    let val = if v.data != 0 { mask } else { 0 };
+    ethtool::want_features(rtnl, net, dev, val, mask);
+    Ok(0)
+}
+
+/// `ETHTOOL_SFLAGS` (Linux `__ethtool_set_flags`): no device has any of
+/// these features, so none can be turned on
+fn set_flags(ptr: UserPtr<EthtoolValue>) -> Result<i64, KernelError> {
+    const ALL_FLAGS: u32 = 1 << 7 | 1 << 8 | 1 << 15 | 1 << 27 | 1 << 28;
+    match ptr.read()?.data {
+        0 => Ok(0),
+        f if f & !ALL_FLAGS != 0 => Err(KernelError::InvalidArgument),
+        _ => Err(KernelError::OperationNotSupported),
+    }
+}
+
+/// `ETHTOOL_SFEATURES`: ETHTOOL_F_* bits for what was not done (Linux
+/// `ethtool_set_features`)
+fn set_features(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    ptr: UserPtr<EthtoolGfeatures>,
+) -> Result<i64, KernelError> {
+    const UNSUPPORTED: i64 = 1;
+    const WISH: i64 = 2;
+    const BLOCKS: usize = FEATURE_NAMES.len().div_ceil(32);
+    if ptr.read()?.size as usize != BLOCKS {
+        return Err(KernelError::InvalidArgument);
+    }
+    let tail = ptr.tail::<EthtoolSetFeaturesBlock>()?;
+    let (mut valid, mut wanted) = (0u64, 0u64);
+    for i in 0..BLOCKS {
+        let b = tail.offset(i).ok_or(KernelError::BadAddress)?.read()?;
+        valid |= u64::from(b.valid) << (32 * i);
+        wanted |= u64::from(b.requested) << (32 * i);
+    }
+    if valid >> FEATURE_NAMES.len() != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mut r = 0;
+    if valid & !dev.features.hw() != 0 {
+        valid &= dev.features.hw();
+        r |= UNSUPPORTED;
+    }
+    ethtool::want_features(rtnl, net, dev, wanted, valid);
+    if (dev.features.wanted() ^ dev.features()) & valid != 0 {
+        r |= WISH;
+    }
+    Ok(r)
+}
+
 /// `ETHTOOL_GFEATURES` (`struct ethtool_gfeatures` + trailing blocks)
-fn get_features(_dev: &NetDevice, ptr: UserPtr<EthtoolGfeatures>) -> Result<i64, KernelError> {
+fn get_features(dev: &NetDevice, ptr: UserPtr<EthtoolGfeatures>) -> Result<i64, KernelError> {
     let req = ptr.read()?;
     let blocks = FEATURE_NAMES.len().div_ceil(32) as u32;
     let copy_blocks = req.size.min(blocks) as usize;
@@ -588,19 +820,12 @@ fn get_features(_dev: &NetDevice, ptr: UserPtr<EthtoolGfeatures>) -> Result<i64,
     })?;
     let tail = ptr.tail::<EthtoolGetFeaturesBlock>()?;
     for blk in 0..copy_blocks {
-        let rem = FEATURE_NAMES.len().saturating_sub(blk * 32);
-        let mask: u32 = if rem >= 32 {
-            u32::MAX
-        } else if rem == 0 {
-            0
-        } else {
-            (1u32 << rem) - 1
-        };
+        let word = |f: u64| (f >> (32 * blk)) as u32;
         let block = EthtoolGetFeaturesBlock {
-            available: 0,
-            requested: 0,
-            active: 0,
-            never_changed: mask,
+            available: word(dev.features.hw()),
+            requested: word(dev.features.wanted()),
+            active: word(dev.features()),
+            never_changed: 0,
         };
         tail.offset(blk)
             .ok_or(KernelError::BadAddress)?

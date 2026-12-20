@@ -24,6 +24,7 @@
 //!   icmp_msgs_per_sec/burst global (init_net only), later kernels and
 //!   hk per namespace, so both the parent and the child set them
 
+use core::ffi::CStr;
 use hk_syscall::{
     AF_INET, CLOCK_REALTIME, CLONE_NEWNET, SOCK_RAW, Timespec, sys_clock_gettime, sys_exit,
     sys_fork, sys_socket, sys_unshare,
@@ -38,9 +39,9 @@ use crate::net::snmp::{Mib, SNMP};
 use crate::net::tcp_xfer::wait_child;
 use crate::proc::sysctl::{read_file, write_file};
 
-const PER_SEC: &[u8] = b"/proc/sys/net/ipv4/icmp_msgs_per_sec\0";
-const BURST: &[u8] = b"/proc/sys/net/ipv4/icmp_msgs_burst\0";
-const RATEMASK: &[u8] = b"/proc/sys/net/ipv4/icmp_ratemask\0";
+const PER_SEC: &CStr = c"/proc/sys/net/ipv4/icmp_msgs_per_sec";
+const BURST: &CStr = c"/proc/sys/net/ipv4/icmp_msgs_burst";
+const RATEMASK: &CStr = c"/proc/sys/net/ipv4/icmp_ratemask";
 /// Echo requests in the rate-limit burst
 const BURST_REQS: usize = 20;
 
@@ -80,7 +81,7 @@ pub fn run_tests() {
     } else if code == 2 && host_mode() {
         skip(b"ICMP_TS_NETNS", b"unshare(CLONE_NEWNET) not permitted");
     } else {
-        fail_num(b"ICMP_TS_NETNS:FAIL status=", st as i64);
+        fail_num(b"ICMP_TS_NETNS:FAIL status=", i64::from(st));
     }
 }
 
@@ -92,7 +93,7 @@ fn netns_tests() -> bool {
     };
     let fd = sys_socket(AF_INET, SOCK_RAW, IPPROTO_ICMP) as i32;
     if fd < 0 {
-        fail_num(b"ICMP_TS:FAIL socket", fd as i64);
+        fail_num(b"ICMP_TS:FAIL socket", i64::from(fd));
         return false;
     }
     let ok = test_reply(fd) & test_short(fd);
@@ -105,7 +106,7 @@ fn netns_tests() -> bool {
 
 /// A sysctl's value (up to 32 bytes; empty if unreadable), then `val`
 /// written to it
-fn save_set(path: &[u8], val: &[u8]) -> ([u8; 32], usize) {
+fn save_set(path: &CStr, val: &[u8]) -> ([u8; 32], usize) {
     let mut buf = [0u8; 32];
     let n = read_file(path, &mut buf).max(0) as usize;
     write_file(path, val);
@@ -113,7 +114,7 @@ fn save_set(path: &[u8], val: &[u8]) -> ([u8; 32], usize) {
 }
 
 /// Write back a value `save_set` read
-fn restore(path: &[u8], (buf, n): &([u8; 32], usize)) {
+fn restore(path: &CStr, (buf, n): &([u8; 32], usize)) {
     if *n != 0 {
         write_file(path, &buf[..*n]);
     }
@@ -284,10 +285,10 @@ fn test_reply(fd: i32) -> bool {
     }
     let m = &m[..len];
     t.eq(b"length", len as i64, 20);
-    t.eq(b"code", m[1] as i64, 0);
-    t.eq(b"checksum", csum(m) as i64, 0);
-    t.eq(b"originate", field(m, 0) as i64, ORIG as i64);
-    let (rx, tx) = (field(m, 1) as i64, field(m, 2) as i64);
+    t.eq(b"code", i64::from(m[1]), 0);
+    t.eq(b"checksum", i64::from(csum(m)), 0);
+    t.eq(b"originate", i64::from(field(m, 0)), i64::from(ORIG));
+    let (rx, tx) = (i64::from(field(m, 1)), i64::from(field(m, 2)));
     t.eq(b"transmit != receive", tx, rx);
     t.ok(b"receive out of day", rx < DAY_MS, rx);
     // Within the clock_gettime window (1 s slack each way, midnight

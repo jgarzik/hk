@@ -126,13 +126,16 @@ impl<T> SockLock<T> {
 
     /// Run the backlog as the owner with `slock` dropped until it is
     /// empty, then the deferred work under `slock`; returns `slock`
-    /// held with both empty (Linux __release_sock + release_cb)
+    /// held with both empty (Linux __release_sock + release_cb). Every
+    /// 16 skbs it may let another task run: a long backlog does not
+    /// hold the CPU
     ///
     /// # Safety
     /// - The caller owns the lock (a `SockGuard` that set `owned`) and
     ///   holds no borrow of `data`.
     unsafe fn drain<H: SockHooks<T>>(&self, hooks: &H) -> MutexGuard<'_, Slock> {
         let mut s = self.slock.lock();
+        let mut nb = 0u32;
         while !s.backlog.is_empty() {
             let mut q = core::mem::take(&mut s.backlog);
             drop(s);
@@ -140,6 +143,10 @@ impl<T> SockLock<T> {
                 // SAFETY: owned by the caller, who holds no borrow of
                 // `data` (fn contract, type invariant)
                 hooks.backlog_rcv(unsafe { &mut *self.data.get() }, skb);
+                nb = nb.wrapping_add(1);
+                if nb & 15 == 0 {
+                    crate::task::percpu::cond_resched();
+                }
             }
             s = self.slock.lock();
         }

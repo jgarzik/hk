@@ -10,8 +10,8 @@
 
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    ARCH_GET_GS, ARCH_SET_GS, sys_arch_prctl, sys_exit, sys_fork, sys_getpid, sys_sched_yield,
-    sys_wait4,
+    ARCH_GET_GS, ARCH_SET_GS, sys_arch_prctl, sys_arch_prctl_base, sys_exit, sys_fork, sys_getpid,
+    sys_sched_yield, sys_wait4,
 };
 
 const EPERM: i64 = 1;
@@ -21,7 +21,7 @@ const MAGIC: u64 = 0x6873_5f67_735f_6f6b; // "ko_sg_sh"
 #[repr(C, align(64))]
 struct GsArea([u64; 8]);
 
-static mut AREA: GsArea = GsArea([MAGIC, 1, 2, 3, 4, 5, 6, 7]);
+static AREA: GsArea = GsArea([MAGIC, 1, 2, 3, 4, 5, 6, 7]);
 
 /// Read the quadword at gs:0
 fn gs0() -> u64 {
@@ -44,12 +44,14 @@ pub fn run_tests() {
         }
     }
     // Back to no user GS base, as at exec
-    sys_arch_prctl(ARCH_SET_GS, 0);
+    // SAFETY: only this test reads gs
+    unsafe { sys_arch_prctl_base(ARCH_SET_GS, 0) };
 }
 
 fn check() -> Result<(), (i64, i64)> {
     let area = &raw const AREA as u64;
-    let r = sys_arch_prctl(ARCH_SET_GS, area);
+    // SAFETY: only this test reads gs
+    let r = unsafe { sys_arch_prctl_base(ARCH_SET_GS, area) };
     if r != 0 {
         return Err((1, r));
     }
@@ -57,7 +59,7 @@ fn check() -> Result<(), (i64, i64)> {
         return Err((2, gs0() as i64));
     }
     let mut got: u64 = 0;
-    let r = sys_arch_prctl(ARCH_GET_GS, &raw mut got as u64);
+    let r = sys_arch_prctl(ARCH_GET_GS, &mut got);
     if r != 0 || got != area {
         return Err((3, r));
     }
@@ -77,16 +79,17 @@ fn check() -> Result<(), (i64, i64)> {
         sys_exit(if gs0() == MAGIC { 0 } else { 1 });
     }
     let mut status: i32 = 0;
-    let r = sys_wait4(pid, &mut status, 0, 0);
+    let r = sys_wait4(pid, Some(&mut status), 0, None);
     if r != pid || status != 0 {
-        return Err((6, status as i64));
+        return Err((6, i64::from(status)));
     }
     if gs0() != MAGIC {
         return Err((7, gs0() as i64));
     }
     // A kernel address is refused (Linux: >= TASK_SIZE_MAX, EPERM) and
     // leaves the base alone
-    let r = sys_arch_prctl(ARCH_SET_GS, 0xffff_8000_0000_0000);
+    // SAFETY: only this test reads gs
+    let r = unsafe { sys_arch_prctl_base(ARCH_SET_GS, 0xffff_8000_0000_0000) };
     if r != -EPERM {
         return Err((8, r));
     }

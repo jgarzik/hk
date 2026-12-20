@@ -12,17 +12,20 @@
 
 use crate::harness::verdict;
 use crate::helpers::{linux_at_least, sleep_ms};
-use crate::mm::fork_mm::spawn_thread;
+use crate::thread::Thread;
+use core::ffi::CStr;
+use hk_syscall::Timespec;
 use hk_syscall::{
-    P_PID, SigInfo, WEXITED, Zeroable, sys_close, sys_execve, sys_exit, sys_exit_group, sys_fork,
-    sys_kill, sys_pipe2, sys_read, sys_tgkill, sys_wait4, sys_waitid, sys_write,
+    P_PID, PTRACE_SEIZE, SigInfo, WEXITED, Zeroable, sys_close, sys_execve, sys_exit,
+    sys_exit_group, sys_fork, sys_kill, sys_pipe2, sys_read, sys_tgkill, sys_wait4, sys_waitid,
+    sys_write,
 };
 
 const SIGKILL: u32 = 9;
 const SIGTERM: u32 = 15;
 const WNOHANG: i32 = 1;
 const O_NONBLOCK: u32 = 0o4000;
-const BB: &[u8] = b"/bin/busybox\0";
+const BB: &CStr = c"/bin/busybox";
 
 pub fn run_tests() {
     test_exit_group();
@@ -37,24 +40,17 @@ pub fn run_tests() {
     test_notify_once();
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACKS: [Stack; 3] = [const { Stack([0; 16384]) }; 3];
-static mut CTIDS: [u32; 3] = [0; 3];
+static THREADS: [Thread; 3] = [const { Thread::new() }; 3];
 
 /// Start `f(arg)` on stack `i` (in the calling process); the tid
 fn start(i: usize, f: extern "C" fn(u64) -> !, arg: u64) -> i64 {
-    unsafe {
-        let top = (&raw mut STACKS[i] as *mut u8).add(16384) as u64;
-        let ctid = &raw mut CTIDS[i];
-        spawn_thread(top, f, arg, ctid)
-    }
+    THREADS[i].start(f, arg)
 }
 
 /// Block in read() on `fd` (a pipe nobody writes), then exit the thread
 extern "C" fn reader(fd: u64) -> ! {
     let mut c = [0u8; 1];
-    sys_read(fd, c.as_mut_ptr(), 1);
+    sys_read(fd, &mut c);
     sys_exit(0)
 }
 
@@ -78,9 +74,9 @@ fn pipes() -> Pipes {
         block: [0; 2],
         tids: [0; 2],
     };
-    sys_pipe2(p.hold.as_mut_ptr(), O_NONBLOCK);
-    sys_pipe2(p.block.as_mut_ptr(), 0);
-    sys_pipe2(p.tids.as_mut_ptr(), 0);
+    sys_pipe2(&mut p.hold, O_NONBLOCK);
+    sys_pipe2(&mut p.block, 0);
+    sys_pipe2(&mut p.tids, 0);
     p
 }
 
@@ -96,7 +92,7 @@ fn spawn_blocked(p: &Pipes) {
 
 /// In the child: tell the parent its thread ids
 fn send_tids(p: &Pipes, tids: [i64; 2]) {
-    sys_write(p.tids[1] as u64, tids.as_ptr() as *const u8, 16);
+    sys_write(p.tids[1] as u64, &tids);
 }
 
 /// In the parent: the child's thread ids, the child's ends closed
@@ -106,7 +102,7 @@ fn parent_side(p: &Pipes) -> [i64; 2] {
     let mut tids = [0i64; 2];
     sys_close(p.hold[1] as u64);
     sys_close(p.tids[1] as u64);
-    sys_read(p.tids[0] as u64, tids.as_mut_ptr() as *mut u8, 16);
+    sys_read(p.tids[0] as u64, &mut tids);
     sys_close(p.tids[0] as u64);
     tids
 }
@@ -118,17 +114,17 @@ fn reap(pid: i64, p: &Pipes) -> (Option<i32>, bool) {
     let mut st = 0i32;
     let mut got = None;
     for _ in 0..500 {
-        if sys_wait4(pid, &mut st, WNOHANG, 0) == pid {
+        if sys_wait4(pid, Some(&mut st), WNOHANG, None) == pid {
             got = Some(st);
             break;
         }
         sleep_ms(10);
     }
     let mut c = [0u8; 1];
-    let gone = sys_read(p.hold[0] as u64, c.as_mut_ptr(), 1) == 0;
+    let gone = sys_read(p.hold[0] as u64, &mut c) == 0;
     if got.is_none() {
         sys_kill(pid, SIGKILL);
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
     }
     for fd in [p.hold[0], p.block[0], p.block[1]] {
         sys_close(fd as u64);
@@ -150,7 +146,7 @@ fn test_exit_group() {
     verdict(
         b"GROUP_EXIT_ALL_THREADS",
         st == Some(7 << 8) && gone,
-        st.unwrap_or(-1) as i64 * if gone { 1 } else { -1 },
+        i64::from(st.unwrap_or(-1)) * if gone { 1 } else { -1 },
     );
 }
 
@@ -170,14 +166,14 @@ fn test_fatal_signal() {
     verdict(
         b"GROUP_FATAL_SIGNAL",
         st == Some(SIGTERM as i32) && gone,
-        st.unwrap_or(-1) as i64 * if gone { 1 } else { -1 },
+        i64::from(st.unwrap_or(-1)) * if gone { 1 } else { -1 },
     );
 }
 
 /// Wait for a byte, then exit_group(9)
 extern "C" fn late_exit(fd: u64) -> ! {
     let mut c = [0u8; 1];
-    sys_read(fd, c.as_mut_ptr(), 1);
+    sys_read(fd, &mut c);
     sys_exit_group(9)
 }
 
@@ -195,8 +191,8 @@ fn test_leader_delay() {
     parent_side(&p);
     sleep_ms(100);
     let mut st = 0i32;
-    let early = sys_wait4(pid, &mut st, WNOHANG, 0);
-    sys_write(p.block[1] as u64, b"x".as_ptr(), 1);
+    let early = sys_wait4(pid, Some(&mut st), WNOHANG, None);
+    sys_write(p.block[1] as u64, b"x");
     let (st, gone) = reap(pid, &p);
     verdict(
         b"GROUP_LEADER_DELAY",
@@ -204,7 +200,7 @@ fn test_leader_delay() {
         if early != 0 {
             -1000 - early
         } else {
-            st.unwrap_or(-1) as i64
+            i64::from(st.unwrap_or(-1))
         },
     );
 }
@@ -226,7 +222,7 @@ fn test_kill_zombie_leader() {
     verdict(
         b"GROUP_KILL_ZOMBIE_LEADER",
         st == Some(SIGKILL as i32) && gone,
-        st.unwrap_or(-1) as i64 * if gone { 1 } else { -1 },
+        i64::from(st.unwrap_or(-1)) * if gone { 1 } else { -1 },
     );
 }
 
@@ -251,8 +247,12 @@ fn test_kill_dead_group() {
         sleep_ms(200);
         let k = if kill { sys_kill(pid, SIGKILL) } else { 0 };
         let mut st = 0i32;
-        let w = sys_wait4(pid, &mut st, 0, 0);
-        got[i] = if k != 0 || w != pid { -1 } else { st as i64 };
+        let w = sys_wait4(pid, Some(&mut st), 0, None);
+        got[i] = if k != 0 || w != pid {
+            -1
+        } else {
+            i64::from(st)
+        };
     }
     verdict(b"GROUP_LAST_THREAD_STATUS", got[0] == 5 << 8, got[0]);
     verdict(b"GROUP_KILL_DEAD_STATUS", got[1] == 5 << 8, got[1]);
@@ -278,8 +278,8 @@ fn test_notice_unseen_sender() {
             });
         }
         let mut st = 0i32;
-        sys_wait4(s, &mut st, 0, 0);
-        verdict(name, st == 0, (st >> 8) as i64);
+        sys_wait4(s, Some(&mut st), 0, None);
+        verdict(name, st == 0, i64::from(st >> 8));
     }
 }
 
@@ -294,7 +294,7 @@ fn in_pidns(f: fn() -> u64) -> u64 {
         sys_exit_group(f());
     }
     let mut st = 0i32;
-    if sys_wait4(p, &mut st, 0, 0) != p {
+    if sys_wait4(p, Some(&mut st), 0, None) != p {
         return 10;
     }
     (st >> 8) as u64
@@ -311,27 +311,25 @@ fn notice_steps() -> u64 {
     const SIGCHLD: u32 = 17;
     const CLD_EXITED: i32 = 1;
     let m: u64 = 1 << (SIGCHLD - 1);
-    sys_rt_sigprocmask(0, &m as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(0, Some(&m), None);
     let pid = sys_fork();
     if pid == 0 {
         start(0, thread_exit5, 0);
         sys_exit(3);
     }
-    let ts = [5i64, 0];
+    let ts = Timespec {
+        tv_sec: 5,
+        tv_nsec: 0,
+    };
     let mut i = SigInfo::zeroed();
-    let r = sys_rt_sigtimedwait(
-        &m as *const u64 as u64,
-        &mut i as *mut SigInfo as u64,
-        ts.as_ptr() as u64,
-        8,
-    );
+    let r = sys_rt_sigtimedwait(&m, Some(&mut i), Some(&ts));
     let mut st = 0i32;
-    let w = sys_wait4(pid, &mut st, 0, 0);
-    if r != SIGCHLD as i64 {
+    let w = sys_wait4(pid, Some(&mut st), 0, None);
+    if r != i64::from(SIGCHLD) {
         1
     } else if i.si_code != CLD_EXITED || i.si_status != if linux_at_least(6, 15) { 5 } else { 3 } {
         2
-    } else if i.si_pid as i64 != pid {
+    } else if i64::from(i.si_pid) != pid {
         3
     } else if w != pid || st != 5 << 8 {
         4
@@ -341,16 +339,9 @@ fn notice_steps() -> u64 {
 }
 
 /// exec `busybox sh -c "exit <code>"`
-fn exec_exit(code: &[u8]) -> ! {
-    let argv: [*const u8; 5] = [
-        BB.as_ptr(),
-        b"sh\0".as_ptr(),
-        b"-c\0".as_ptr(),
-        code.as_ptr(),
-        core::ptr::null(),
-    ];
-    let envp: [*const u8; 1] = [core::ptr::null()];
-    sys_execve(BB.as_ptr(), argv.as_ptr(), envp.as_ptr());
+fn exec_exit(code: &CStr) -> ! {
+    let argv = [BB, c"sh", c"-c", code];
+    sys_execve(BB, &argv, &[]);
     sys_exit_group(127)
 }
 
@@ -360,19 +351,19 @@ fn test_exec_leader() {
     let pid = sys_fork();
     if pid == 0 {
         spawn_blocked(&p);
-        exec_exit(b"exit 3\0");
+        exec_exit(c"exit 3");
     }
     parent_side(&p);
     let (st, gone) = reap(pid, &p);
     verdict(
         b"GROUP_EXEC_LEADER",
         st == Some(3 << 8) && gone,
-        st.unwrap_or(-1) as i64 * if gone { 1 } else { -1 },
+        i64::from(st.unwrap_or(-1)) * if gone { 1 } else { -1 },
     );
 }
 
 extern "C" fn exec_thread(_: u64) -> ! {
-    exec_exit(b"exit 5\0")
+    exec_exit(c"exit 5")
 }
 
 /// execve from a non-leader thread ends the main thread (blocked in
@@ -389,15 +380,15 @@ fn test_exec_thread() {
     verdict(
         b"GROUP_EXEC_THREAD",
         st == Some(5 << 8) && gone,
-        st.unwrap_or(-1) as i64 * if gone { 1 } else { -1 },
+        i64::from(st.unwrap_or(-1)) * if gone { 1 } else { -1 },
     );
 }
 
 /// Read one byte from fd `go`, then exec `busybox sh -c "sleep 1; exit 7"`
 extern "C" fn exec_on_go(go: u64) -> ! {
     let mut c = [0u8; 1];
-    sys_read(go, c.as_mut_ptr(), 1);
-    exec_exit(b"sleep 1; exit 7\0")
+    sys_read(go, &mut c);
+    exec_exit(c"sleep 1; exit 7")
 }
 
 /// Wait up to 5 s for traced thread `tid` to be a zombie, leaving it
@@ -410,14 +401,14 @@ fn peek_zombie(tid: i64) -> bool {
         let r = sys_waitid(
             P_PID,
             tid as u64,
-            &mut info,
+            Some(&mut info),
             WEXITED | WNOWAIT | WNOHANG | WALL,
-            0,
+            None,
         );
         if r < 0 {
             return false;
         }
-        if info.si_pid as i64 == tid {
+        if i64::from(info.si_pid) == tid {
             return true;
         }
         sleep_ms(10);
@@ -434,7 +425,6 @@ fn peek_zombie(tid: i64) -> bool {
 /// before the old leader is released; a pid is freed only when no task
 /// uses it in any role)
 fn test_exec_traced_sibling() {
-    const PTRACE_SEIZE: i64 = 0x4206;
     const WALL: i32 = 0x4000_0000;
     let p = pipes();
     let pid = sys_fork();
@@ -446,8 +436,8 @@ fn test_exec_traced_sibling() {
     }
     let tids = parent_side(&p);
     let seized = hk_syscall::sys_ptrace(PTRACE_SEIZE, tids[0], 0, 0);
-    sys_write(p.block[1] as u64, b"x".as_ptr(), 1);
-    let stat = crate::exec::exec_identity::proc_path(pid, b"stat\0");
+    sys_write(p.block[1] as u64, b"x");
+    let stat = crate::exec::exec_identity::proc_path(pid, b"stat");
     let mut buf = [0u8; 64];
     let execd = |buf: &mut [u8; 64]| {
         let n = crate::helpers::read_file(&stat, buf);
@@ -462,7 +452,7 @@ fn test_exec_traced_sibling() {
     let mut st = -1i32;
     let mut r = 0;
     for _ in 0..500 {
-        r = sys_wait4(tids[0], &mut st, WNOHANG | WALL, 0);
+        r = sys_wait4(tids[0], Some(&mut st), WNOHANG | WALL, None);
         if r != 0 {
             break;
         }
@@ -491,7 +481,7 @@ fn test_exec_traced_sibling() {
     } else if alive != 0 {
         alive
     } else {
-        st.unwrap_or(-1) as i64
+        i64::from(st.unwrap_or(-1))
     };
     verdict(b"GROUP_EXEC_TRACED_SIBLING", ok, v);
 }
@@ -500,32 +490,29 @@ const SIGRT: u32 = 40;
 const RTMASK: u64 = 1 << (SIGRT - 1);
 const SIG_BLOCK: i32 = 0;
 const SIG_UNBLOCK: i32 = 1;
-static mut NSTACKS: [Stack; 6] = [const { Stack([0; 16384]) }; 6];
-static mut NCTIDS: [u32; 6] = [0; 6];
+static NTHREADS: [Thread; 6] = [const { Thread::new() }; 6];
 /// The helper thread's step: 0 idle, 1 open the window, 2 a long
 /// window, 3 exit
 static PHASE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Start `f(arg)` on notice-test stack `i`; the tid
 fn nstart(i: usize, f: extern "C" fn(u64) -> !, arg: u64) -> i64 {
-    unsafe {
-        let top = (&raw mut NSTACKS[i] as *mut u8).add(16384) as u64;
-        spawn_thread(top, f, arg, &raw mut NCTIDS[i])
-    }
+    NTHREADS[i].start(f, arg)
 }
 
 /// Block (`how` 0) or unblock (1) SIGRTMIN+6 in this thread
 fn rt_mask(how: i32) {
-    hk_syscall::sys_rt_sigprocmask(how, &RTMASK as *const u64 as u64, 0, 8);
+    hk_syscall::sys_rt_sigprocmask(how, Some(&RTMASK), None);
 }
 
 /// Pending SIGRTMIN+6 instances taken now
 fn rt_drain() -> i64 {
-    let ts = [0i64, 0];
+    let ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     let mut n = 0;
-    while hk_syscall::sys_rt_sigtimedwait(&RTMASK as *const u64 as u64, 0, ts.as_ptr() as u64, 8)
-        == SIGRT as i64
-    {
+    while hk_syscall::sys_rt_sigtimedwait(&RTMASK, None, Some(&ts)) == i64::from(SIGRT) {
         n += 1;
     }
     n
@@ -607,12 +594,12 @@ fn notice_loop() -> u64 {
     nstart(5, window, 0);
     let mut code = 0;
     for i in 0..N {
-        let c = hk_syscall::sys_clone(SIGRT as u64, 0, 0, 0, 0);
+        let c = hk_syscall::sys_clone(u64::from(SIGRT), None, None);
         if c == 0 {
             notice_child(i);
         }
         let mut st = 0i32;
-        sys_wait4(c, &mut st, WALL, 0);
+        sys_wait4(c, Some(&mut st), WALL, None);
         let n = rt_drain();
         if n != 1 {
             code = 1 + 2 * (i as u64 % 120) + u64::from(n > 1);
@@ -645,6 +632,6 @@ fn test_notify_once() {
         sys_exit_group(notice_loop());
     }
     let mut st = -1i32;
-    sys_wait4(p, &mut st, 0, 0);
-    verdict(b"GROUP_NOTIFY_ONCE", st == 0, st as i64);
+    sys_wait4(p, Some(&mut st), 0, None);
+    verdict(b"GROUP_NOTIFY_ONCE", st == 0, i64::from(st));
 }

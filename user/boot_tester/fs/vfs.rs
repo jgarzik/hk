@@ -19,8 +19,8 @@ pub fn run_tests() {
 
 /// Read /test.txt from ramfs
 fn test_read_file() {
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         print(b"ERROR: open(/test.txt) failed: ");
         print_num(fd);
@@ -29,7 +29,7 @@ fn test_read_file() {
         print_num(fd);
 
         let mut buf = [0u8; 256];
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(fd as u64, &mut buf);
         if n < 0 {
             print(b"ERROR: read() failed: ");
             print_num(n);
@@ -37,7 +37,7 @@ fn test_read_file() {
             print(b"Read ");
             print_num(n);
             print(b" bytes: ");
-            sys_write(1, buf.as_ptr(), n as u64);
+            sys_write(1, &buf[..n as usize]);
         }
         sys_close(fd as u64);
     }
@@ -45,8 +45,8 @@ fn test_read_file() {
 
 /// Read /proc/version from procfs
 fn test_read_proc_version() {
-    let path = b"/proc/version\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/proc/version";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         print(b"ERROR: open(/proc/version) failed: ");
         print_num(fd);
@@ -55,7 +55,7 @@ fn test_read_proc_version() {
         print_num(fd);
 
         let mut buf = [0u8; 256];
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(fd as u64, &mut buf);
         if n < 0 {
             print(b"ERROR: read() failed: ");
             print_num(n);
@@ -63,7 +63,7 @@ fn test_read_proc_version() {
             print(b"Read ");
             print_num(n);
             print(b" bytes: ");
-            sys_write(1, buf.as_ptr(), n as u64);
+            sys_write(1, &buf[..n as usize]);
         }
         sys_close(fd as u64);
     }
@@ -71,8 +71,8 @@ fn test_read_proc_version() {
 
 /// List /proc directory
 fn test_list_proc_dir() {
-    let path = b"/proc\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+    let path = c"/proc";
+    let fd = sys_open(path, O_RDONLY | O_DIRECTORY, 0);
     if fd < 0 {
         print(b"ERROR: open(/proc) failed: ");
         print_num(fd);
@@ -81,7 +81,7 @@ fn test_list_proc_dir() {
         print_num(fd);
 
         let mut buf = [0u8; 1024];
-        let n = sys_getdents64(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_getdents64(fd as u64, &mut buf);
         if n < 0 {
             print(b"ERROR: getdents64() failed: ");
             print_num(n);
@@ -107,7 +107,7 @@ fn test_list_proc_dir() {
                 let reclen = reclen_lo | (reclen_hi << 8);
 
                 // Validate reclen
-                if reclen < 20 || reclen > 256 || offset + reclen > total {
+                if !(20..=256).contains(&reclen) || offset + reclen > total {
                     break;
                 }
 
@@ -121,7 +121,7 @@ fn test_list_proc_dir() {
                     if c == 0 {
                         break;
                     }
-                    sys_write(1, &c as *const u8, 1);
+                    sys_write(1, &c);
                     name_idx += 1;
                 }
 

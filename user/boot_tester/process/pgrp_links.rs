@@ -13,14 +13,13 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
-use crate::mm::fork_mm::{join, spawn_thread};
-use crate::signal::signals::restorer_addr;
+use crate::thread::Thread;
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use hk_syscall::SigAction;
 use hk_syscall::{
-    SA_RESTORER, sys_close, sys_exit, sys_fork, sys_getpgid, sys_getpgrp, sys_getpid,
-    sys_getpriority, sys_getsid, sys_gettid, sys_kill, sys_pipe2, sys_read, sys_rt_sigaction,
-    sys_rt_sigprocmask, sys_sched_yield, sys_setpgid, sys_setpriority, sys_setsid, sys_wait4,
-    sys_write,
+    sys_close, sys_exit, sys_fork, sys_getpgid, sys_getpgrp, sys_getpid, sys_getpriority,
+    sys_getsid, sys_gettid, sys_kill, sys_pipe2, sys_read, sys_rt_sigaction, sys_rt_sigprocmask,
+    sys_sched_yield, sys_setpgid, sys_setpriority, sys_setsid, sys_wait4, sys_write,
 };
 
 const SIGUSR1: u32 = 10;
@@ -42,18 +41,7 @@ const CHECKS: [&[u8]; 6] = [
     b"PGRP_LINKS_PRIO_PGRP",
 ];
 
-#[repr(C)]
-struct SigAction {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
-
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 
 /// SIGUSR1 deliveries in the child
 static HITS: AtomicU32 = AtomicU32::new(0);
@@ -68,10 +56,10 @@ static WAKE_FD: AtomicI64 = AtomicI64::new(-1);
 pub fn run_tests() {
     let pid = sys_fork();
     if pid == 0 {
-        sys_exit(child() as u64);
+        sys_exit(u64::from(child()));
     }
     let mut st = 0i32;
-    let r = sys_wait4(pid, &mut st, 0, 0);
+    let r = sys_wait4(pid, Some(&mut st), 0, None);
     let fails = if r == pid && st & 0x7f == 0 {
         (st >> 8) & 0xff
     } else {
@@ -82,7 +70,7 @@ pub fn run_tests() {
         if fails & (1 << i) == 0 {
             println(b":OK");
         } else {
-            fail_num(b":FAIL status ", st as i64);
+            fail_num(b":FAIL status ", i64::from(st));
         }
     }
 }
@@ -102,7 +90,7 @@ extern "C" fn thread(_: u64) -> ! {
     let fd = WAKE_FD.load(Ordering::SeqCst) as u64;
     let mut b = 0u8;
     // EINTR if the group's signal lands here: sleep again
-    while sys_read(fd, &mut b, 1) != 1 {}
+    while sys_read(fd, &mut b) != 1 {}
     sys_exit(0)
 }
 
@@ -119,28 +107,21 @@ fn wait_ready() -> bool {
 /// SIGUSR1 counted by `on_usr1`, unblocked (an earlier test may leave
 /// it blocked; the thread inherits the mask)
 fn catch_usr1() -> bool {
-    let act = SigAction {
-        handler: on_usr1 as *const () as u64,
-        flags: SA_RESTORER,
-        restorer: restorer_addr(),
-        mask: 0,
-    };
+    let act = SigAction::new(on_usr1, 0);
     let usr1 = 1u64 << (SIGUSR1 - 1);
-    sys_rt_sigaction(SIGUSR1, &act as *const SigAction as u64, 0, 8) == 0
-        && sys_rt_sigprocmask(SIG_UNBLOCK, &usr1 as *const u64 as u64, 0, 8) == 0
+    sys_rt_sigaction(SIGUSR1, Some(&act), None) == 0
+        && sys_rt_sigprocmask(SIG_UNBLOCK, Some(&usr1), None) == 0
 }
 
 /// The forked child: the failed checks as a bit mask
 fn child() -> u32 {
     let mut wake = [0i32; 2];
-    if !catch_usr1() || sys_pipe2(wake.as_mut_ptr(), 0) != 0 {
+    if !catch_usr1() || sys_pipe2(&mut wake, 0) != 0 {
         return 0xff;
     }
-    WAKE_FD.store(wake[0] as i64, Ordering::SeqCst);
+    WAKE_FD.store(i64::from(wake[0]), Ordering::SeqCst);
     let me = sys_getpid();
-    let top = unsafe { (&raw mut STACK as *mut u8).add(16384) as u64 };
-    unsafe { core::ptr::write_volatile(&raw mut CTID, 1) };
-    let tid = unsafe { spawn_thread(top, thread, 0, &raw mut CTID) };
+    let tid = THREAD.start(thread, 0);
     if tid <= 0 || !wait_ready() {
         return 0xff;
     }
@@ -173,8 +154,8 @@ fn child() -> u32 {
     check(5, prio_pgrp(me, tid));
 
     let b = 1u8;
-    sys_write(wake[1] as u64, &b, 1);
-    if !join(&raw mut CTID) {
+    sys_write(wake[1] as u64, &b);
+    if !THREAD.join() {
         fails |= 0x80;
     }
     fails
@@ -202,7 +183,7 @@ fn kill_once(me: i64) -> bool {
 fn setsid_eperm(me: i64) -> bool {
     let mut hold = [0i32; 2];
     let mut ready = [0i32; 2];
-    if sys_pipe2(hold.as_mut_ptr(), 0) != 0 || sys_pipe2(ready.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut hold, 0) != 0 || sys_pipe2(&mut ready, 0) != 0 {
         return false;
     }
     // Y stays in group `me` until `hold` closes
@@ -210,7 +191,7 @@ fn setsid_eperm(me: i64) -> bool {
     if y == 0 {
         let mut b = 0u8;
         sys_close(hold[1] as u64);
-        sys_read(hold[0] as u64, &mut b, 1);
+        sys_read(hold[0] as u64, &mut b);
         sys_exit(0);
     }
     // Z leads a group of its own, then waits likewise
@@ -219,12 +200,12 @@ fn setsid_eperm(me: i64) -> bool {
         let mut b = 0u8;
         sys_close(hold[1] as u64);
         let r = sys_setpgid(0, 0) as u8;
-        sys_write(ready[1] as u64, &r, 1);
-        sys_read(hold[0] as u64, &mut b, 1);
+        sys_write(ready[1] as u64, &r);
+        sys_read(hold[0] as u64, &mut b);
         sys_exit(0);
     }
     let mut b = 0xffu8;
-    sys_read(ready[0] as u64, &mut b, 1);
+    sys_read(ready[0] as u64, &mut b);
     let moved =
         b == 0 && sys_setpgid(0, z as u64) == 0 && sys_getpgid(0) == z && sys_getpgrp() == z;
     let eperm = sys_setsid();
@@ -232,8 +213,8 @@ fn setsid_eperm(me: i64) -> bool {
         sys_close(fd as u64);
     }
     let mut st = 0;
-    sys_wait4(y, &mut st, 0, 0);
-    sys_wait4(z, &mut st, 0, 0);
+    sys_wait4(y, Some(&mut st), 0, None);
+    sys_wait4(z, Some(&mut st), 0, None);
     moved && eperm == EPERM && sys_setsid() == me && sys_setsid() == EPERM
 }
 

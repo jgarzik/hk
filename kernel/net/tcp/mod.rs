@@ -6,6 +6,8 @@
 //! - this file: the socket (`TcpSock`, ProtoOps, IPPROTO_TCP options),
 //!   segment demux (`tcp_rcv`), listeners and their queues, ICMP errors
 //!   (`tcp_err`).
+//! - `req`, `reqsk`: a listener's connection requests until their
+//!   handshake completes; `syncookies`: those it keeps nothing of.
 //! - `info`: TCP_INFO and /proc/net/tcp.
 //! - `table`: ehash / lhash / bhash; `timewait`: TIME_WAIT entries.
 //!
@@ -41,9 +43,9 @@
 //!
 //! Order: `TcpSock.lock` owner (sleeping) -> its `slock` (one
 //! socket's at a time: a listener's SYN path takes none, its new child
-//! is set up under the child's own) -> tables (`bhash` -> `ehash`,
+//! is set up under the child's own) -> `ReqSock.st` -> tables (`bhash` -> `ehash`,
 //! `lhash`) -> `Inet.addr` ->
-//! `TcpSock.queue` (listener SYN/accept queues, leaf) -> the
+//! `TcpSock.queue` (listener accept queue, leaf) -> the
 //! timer bases (the socket's timers); and either -> FIB / neighbour / device TX (transmit).
 
 pub mod ack;
@@ -52,14 +54,18 @@ pub mod cb;
 pub mod collapse;
 pub mod cong;
 pub mod cubic;
+pub(crate) mod diag;
 pub mod fastopen;
 pub mod info;
 pub mod input;
 pub mod mem;
 pub mod metrics;
+mod mtup;
 pub mod netns;
 pub mod output;
 pub mod recovery;
+pub mod req;
+pub mod reqsk;
 pub mod sack;
 pub mod syncookies;
 pub mod table;
@@ -67,6 +73,8 @@ pub mod table;
 mod tests;
 pub mod timer;
 pub mod timewait;
+mod tsorted;
+pub mod tsq;
 
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
@@ -79,8 +87,10 @@ use crate::sync::spin::Mutex;
 use crate::sync::waitqueue::Relock;
 use crate::util::kalloc::{try_arc, try_arc_cyclic};
 
-use self::cb::{Cfg, Open, Out, Seg, SegIn, TcpCb, flags};
+use self::cb::{Cfg, Open, Out, Seg, SegIn, TcpCb, TxErr, flags};
 use self::output::Tuple;
+use self::req::{Limits, ReqState, Request};
+use self::reqsk::Parent;
 use self::table::Ent;
 use self::timer::now_ms;
 use self::timewait::{TimeWait, TwCb};
@@ -91,11 +101,11 @@ use crate::io::poll::{
 use crate::mm::page_alloc::Gfp;
 use crate::net::KernelError;
 use crate::net::af_inet::{self, IPPROTO_TCP as PROTO_TCP, Inet, SOL_IP, ipf};
-use crate::net::icmp::IcmpErr;
+use crate::net::icmp::{IcmpErr, code, icmp_type};
 use crate::net::inet::fib::RouteType;
 use crate::net::inet::port::BindInfo;
 use crate::net::inet::route;
-use crate::net::ipv4::{self, IPPROTO_TCP, IpParams, Ipv4Addr};
+use crate::net::ipv4::{self, IPPROTO_TCP, IpParams, Ipv4Addr, pmtu};
 use crate::net::mib::*;
 use crate::net::msg::{
     MSG_DONTWAIT, MSG_ERRQUEUE, MSG_FASTOPEN, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL,
@@ -103,12 +113,14 @@ use crate::net::msg::{
 };
 use crate::net::skb::SkBuff;
 use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock, WakeHow, sf};
+use crate::net::sock_reuseport::{self, ReuseCb};
 use crate::net::socket::{
     AF_INET, AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SO_KEEPALIVE, SO_RCVLOWAT,
     SOCK_STREAM, SOL_SOCKET, shut_bits,
 };
 use crate::net::{NetNamespace, dev};
 use crate::sync::rcu::RcuPuts;
+use crate::task::percpu::current;
 use crate::time::timer::ArcTimer;
 use crate::util::hlist_nulls::NullsLink;
 use crate::util::kalloc::with_gfp;
@@ -163,6 +175,9 @@ mod deferred {
     /// Another ICMP error: `TcpSock.err_soft` becomes the soft error
     /// (Linux sk_err_soft, written while owned)
     pub const ERR: u32 = 4;
+    /// Skbs of it were freed while it was throttled (Linux
+    /// TCP_TSQ_DEFERRED)
+    pub const TSQ: u32 = 8;
 }
 
 /// Mark the connection orphaned (Linux sock_orphan with the
@@ -181,16 +196,17 @@ struct Inner {
     eh: Option<Arc<table::Eh>>,
     /// Owns its local port in bhash
     bound: bool,
-    /// The listener of a child still in SYN_RECEIVED
-    parent: Option<Weak<TcpSock>>,
     /// The listener whose Fast Open queue counts this child while it
     /// holds its request (Linux fastopen_rsk->rsk_listener)
     tfo_parent: Option<Weak<TcpSock>>,
-    /// The deadline (ms) each of `TcpSock.timers` was last armed for
-    armed: [Option<u64>; 3],
-    /// A non-blocking connect is in progress (Linux sock->state
-    /// SS_CONNECTING, under lock_sock)
-    connecting: bool,
+    /// The deadline (ns) each of `TcpSock.timers` was last armed for
+    armed: [Option<u64>; 4],
+    /// What connect() makes of the socket (Linux sock->state, under
+    /// lock_sock)
+    ss: Ss,
+    /// Disconnects (Linux sk_disconnects): a connect() that slept over
+    /// one gives up
+    disconnects: u32,
     /// A Fast Open sendmsg is connecting (Linux tp->fastopen_req)
     fastopen_req: bool,
     /// Counted as an orphan (`cb.orphan`) until destroyed
@@ -200,15 +216,21 @@ struct Inner {
     bufs: (u32, u32),
 }
 
-/// A listener's queues (Linux request_sock_queue + accept queue):
-/// children linked through their own `accept_link` (Linux
-/// rskq_accept_head through req->dl_next), on one list at a time, which
-/// their `accept_owner` names, so a child leaves either in O(1)
+/// Linux socket_state
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ss {
+    Unconnected,
+    /// A connect() was started and its outcome not yet collected
+    Connecting,
+    Connected,
+    /// Shut down while connecting
+    Disconnecting,
+}
+
+/// A listener's accept queue (Linux rskq_accept_head): children linked
+/// through their own `accept_link` (Linux through req->dl_next)
 struct Accept {
     backlog: u32,
-    /// Children in SYN_RECEIVED (hk keeps full child sockets where Linux
-    /// has request socks; the count is bounded by the backlog)
-    syn: OwnedList<AcceptLink>,
     /// Established, not yet accepted
     ready: OwnedList<AcceptLink>,
     /// Fast Open children still in SYN_RECEIVED (Linux fastopenq.qlen),
@@ -226,12 +248,6 @@ impl Accept {
     /// Linux sk_acceptq_is_full
     fn full(&self) -> bool {
         self.ready.len() as u32 > self.backlog
-    }
-
-    /// Linux inet_csk_reqsk_queue_is_full: requests (SYN_RECEIVED
-    /// children) at the backlog
-    fn reqsk_full(&self) -> bool {
-        self.syn.len() as u32 >= self.backlog
     }
 }
 
@@ -288,19 +304,29 @@ pub struct TcpSock {
     /// `queue` with its `ready` list (sk_acceptq_added / removed),
     /// read lock-free by poll, accept's wait and /proc (READ_ONCE)
     ack_backlog: AtomicU32,
+    /// A listener's requests waiting for their ACK, and those of them
+    /// whose SYN-ACK has not timed out yet (Linux request_sock_queue's
+    /// qlen and young, atomic_t): each request counts itself in and out
+    /// once, under its `st`; read by the SYN path and the SYN-ACK timers
+    /// with no lock, as estimates
+    req_qlen: AtomicI32,
+    req_young: AtomicI32,
     snap: Snap,
     /// Its control block's fields /proc/net/tcp reads with no lock
     /// (`cb::Live`, shared with the block)
     live: Arc<cb::Live>,
+    /// Its small queue state (`tsq`; Linux sk_tsq_flags, tsq_node)
+    tsq_flags: AtomicU32,
+    tsq_link: Link,
     /// MTU of an ICMP frag needed met while owned (Linux tp->mtu_info)
     mtu_info: AtomicU32,
     /// errno of another ICMP error met while owned (Linux sk_err_soft)
     err_soft: AtomicI32,
-    /// The retransmit, delayed ACK and keepalive timers (`timer::RTX`,
-    /// `DELACK`, `KEEPALIVE`; Linux icsk_retransmit_timer,
+    /// The retransmit, delayed ACK, keepalive and compressed ACK timers
+    /// (`timer::RTX`, `DELACK`, `KEEPALIVE`, `COMPRESSED`; Linux icsk_retransmit_timer,
     /// icsk_delack_timer, sk_timer), armed by `sync_timers` under the
     /// socket lock
-    timers: [ArcTimer<TcpSock>; 3],
+    timers: [ArcTimer<TcpSock>; 4],
     /// Its lhash chain link (its ehash entry is `Inner.eh`), its bhash
     /// owner link (sk_bind_node) and whether it took the port with
     /// bind()/listen() (written under the bhash chain lock)
@@ -311,7 +337,7 @@ pub struct TcpSock {
     /// Counted in its namespace's INUSE_TCP (`table::tcp_inuse`)
     pub(super) inuse: AtomicBool,
     rcu_puts: RcuPuts,
-    /// A child's place on its listener's SYN or accept queue
+    /// A child's place on its listener's accept queue
     accept_link: Link,
     /// The accept queue `accept_link` is on
     accept_owner: Owner,
@@ -329,6 +355,9 @@ pub struct TcpSock {
     /// Its own Fast Open keys (TCP_FASTOPEN_KEY; Linux fastopenq.ctx);
     /// leaf
     fastopen_ctx: Mutex<Option<fastopen::Ctx>>,
+    /// A listener's SO_REUSEPORT group (Linux sk_reuseport_cb): joined
+    /// and left under the socket lock and its lhash bucket's
+    reuse: ReuseCb<TcpSock>,
     me: Weak<TcpSock>,
 }
 
@@ -336,15 +365,6 @@ crate::rcu_puts!(TcpSock, rcu_puts);
 
 /// The owner of a TCP socket
 type Guard<'a> = SockGuard<'a, Inner, TcpSock>;
-
-/// The wakeups of a locked step, made before it ends
-#[must_use]
-struct Wake {
-    /// `cb::wake` bits
-    w: u8,
-    /// A listener a child became acceptable for
-    ready: Option<Arc<TcpSock>>,
-}
 
 /// socket(AF_INET, SOCK_STREAM, 0)
 pub fn create() -> Result<Arc<dyn ProtoOps>, KernelError> {
@@ -367,13 +387,22 @@ pub(super) fn cfg(net: &NetNamespace) -> Cfg {
     let secs = |v: &core::sync::atomic::AtomicI32| v.load(Ordering::Relaxed).max(1) as u64 * 1000;
     Cfg {
         syn_retries: u32::from(s.tcp_syn_retries.load(Ordering::Relaxed)),
+        syn_linear_timeouts: u32::from(s.tcp_syn_linear_timeouts.load(Ordering::Relaxed)),
         synack_retries: u32::from(s.tcp_synack_retries.load(Ordering::Relaxed)),
+        retries1: u32::from(s.tcp_retries1.load(Ordering::Relaxed)),
         retries2: u32::from(s.tcp_retries2.load(Ordering::Relaxed)),
+        mtu_probing: s.tcp_mtu_probing.load(Ordering::Relaxed),
+        base_mss: s.tcp_base_mss.load(Ordering::Relaxed).clamp(0, 65535) as u32,
+        min_snd_mss: s.tcp_min_snd_mss.load(Ordering::Relaxed).max(1) as u32,
+        mtu_probe_floor: s.tcp_mtu_probe_floor.load(Ordering::Relaxed).max(1) as u32,
+        probe_threshold: s.tcp_probe_threshold.load(Ordering::Relaxed),
+        probe_interval: s.tcp_probe_interval.load(Ordering::Relaxed).max(0) as u32,
         fin_timeout: secs(&s.tcp_fin_timeout),
         wscale: s.tcp_window_scaling.load(Ordering::Relaxed) != 0,
         ts: s.tcp_timestamps.load(Ordering::Relaxed),
         sack: s.tcp_sack.load(Ordering::Relaxed) != 0,
         dsack: s.tcp_dsack.load(Ordering::Relaxed) != 0,
+        autocork: s.tcp_autocorking.load(Ordering::Relaxed) != 0,
         reordering: s.tcp_reordering.load(Ordering::Relaxed).max(1) as u32,
         max_reordering: s.tcp_max_reordering.load(Ordering::Relaxed).max(1) as u32,
         recovery: s.tcp_recovery.load(Ordering::Relaxed),
@@ -382,6 +411,7 @@ pub(super) fn cfg(net: &NetNamespace) -> Cfg {
         rmem_max: s.tcp_rmem[2].load(Ordering::Relaxed).max(1) as u32,
         app_win: s.tcp_app_win.load(Ordering::Relaxed),
         moderate_rcvbuf: s.tcp_moderate_rcvbuf.load(Ordering::Relaxed) != 0,
+        rcvbuf_low_rtt: s.tcp_rcvbuf_low_rtt.load(Ordering::Relaxed).max(0) as u32,
         wmem_min: s.tcp_wmem[0].load(Ordering::Relaxed).max(1) as u32,
         wmem_max: s.tcp_wmem[2].load(Ordering::Relaxed).max(1) as u32,
         keepidle: secs(&s.tcp_keepalive_time),
@@ -390,6 +420,9 @@ pub(super) fn cfg(net: &NetNamespace) -> Cfg {
         frto: s.tcp_frto.load(Ordering::Relaxed),
         min_rtt_wlen: s.tcp_min_rtt_wlen.load(Ordering::Relaxed).max(0) as u32,
         slow_start_after_idle: s.tcp_slow_start_after_idle.load(Ordering::Relaxed) != 0,
+        comp_sack_nr: s.tcp_comp_sack_nr.load(Ordering::Relaxed),
+        comp_sack_rtt_percent: s.tcp_comp_sack_rtt_percent.load(Ordering::Relaxed).max(1) as u32,
+        comp_sack_delay: s.tcp_comp_sack_delay_ns.load(Ordering::Relaxed),
         orphan_retries: u32::from(s.tcp_orphan_retries.load(Ordering::Relaxed)),
     }
 }
@@ -416,13 +449,13 @@ fn ts_off(t: &Tuple) -> u32 {
     crate::net::inet::port::secure_hash(0x7463_7074_736f, &w) as u32
 }
 
-/// Opening values for `t`
-fn open(net: &NetNamespace, t: &Tuple, oif: u32) -> Open {
-    Open {
+/// Opening values for `t`, None without a route
+fn open(net: &NetNamespace, t: &Tuple, oif: u32) -> Option<Open> {
+    Some(Open {
         iss: isn(t),
         ts_off: ts_off(t),
-        mss: route_mss(net, t.raddr, t.laddr, oif),
-    }
+        ..route_open(net, t.raddr, t.laddr, oif)?
+    })
 }
 
 /// Transmit the header-only segment `seg` on `t`, allocated GFP_ATOMIC
@@ -434,8 +467,14 @@ pub(super) fn xmit(net: &NetNamespace, t: &Tuple, seg: &Seg, p: IpParams, oif: u
 }
 
 /// Route and send `skb` (its TCP header on) to `t` (route each time;
-/// no cached dst); false without a route
-fn send(net: &NetNamespace, t: &Tuple, skb: Box<SkBuff>, p: IpParams, oif: u32) -> bool {
+/// no cached dst)
+fn send(
+    net: &NetNamespace,
+    t: &Tuple,
+    skb: Box<SkBuff>,
+    p: IpParams,
+    oif: u32,
+) -> Result<(), SendErr> {
     // Linux ip_route_connect's flow (tcp_v4_connect), the socket's
     // mark and owner with the connection's ports
     let k = route::OutKey {
@@ -448,45 +487,68 @@ fn send(net: &NetNamespace, t: &Tuple, skb: Box<SkBuff>, p: IpParams, oif: u32) 
         anysrc: p.anysrc,
     };
     let hop = ipv4::TxOpt::first_hop(&p.opt, t.raddr);
-    let Ok(rt) = route::output_key(net, hop, t.laddr, oif, &k) else {
-        return false;
-    };
-    let mut skb = skb;
-    // Linux validate_xmit_skb: a device without checksum offload gets
-    // the checksum done (skb_checksum_help); lo keeps it partial
-    if !rt.dev.is_loopback() {
-        skb.csum_partial = false;
-    }
-    let _ = ipv4::ip_send_rt(net, &rt, skb, IPPROTO_TCP, p);
-    true
+    let rt = route::output_key(net, hop, t.laddr, oif, &k).map_err(|_| SendErr::NoRoute)?;
+    ipv4::ip_send_rt(net, &rt, skb, IPPROTO_TCP, p).map_err(|e| match e {
+        // Linux NET_XMIT_DROP: no room in the device's queue
+        KernelError::NoBufferSpace => SendErr::Tx(TxErr::Dropped),
+        _ => SendErr::Tx(TxErr::Failed),
+    })
 }
 
-/// Transmit `out`'s segments to `t` in order (Linux tcp_transmit_skb
-/// with ip_queue_xmit), each header put on its payload skb; each
-/// carries the socket's pending neighbour confirmation, cleared once a
-/// segment is routed with it (Linux skb_set_dst_pending_confirm from
-/// sk_dst_pending_confirm, cleared by sock_confirm_neigh)
-pub(super) fn send_segs(
-    net: &NetNamespace,
-    t: &Tuple,
-    out: &mut Out,
-    mut p: IpParams,
-    oif: u32,
-    confirm: &mut bool,
-) {
-    while let Some(mut skb) = out.segs.pop_front() {
-        // Linux tcp_v4_send_check: CHECKSUM_PARTIAL (hk sums it anyway)
-        skb.csum_partial = true;
+/// Why `send` did not
+enum SendErr {
+    NoRoute,
+    /// Routed, then this
+    Tx(TxErr),
+}
+
+/// Linux ip_queue_xmit as __tcp_transmit_skb calls it: the segment's
+/// header is completed with the connection's addresses, it carries the
+/// socket's pending neighbour confirmation, cleared once it is routed
+/// with it (skb_set_dst_pending_confirm from sk_dst_pending_confirm,
+/// cleared by sock_confirm_neigh), and is charged to the socket until
+/// the device is done with it (refcount_add to sk_wmem_alloc). Runs
+/// under the socket lock, of which it needs nothing.
+impl cb::Link for TcpSock {
+    fn queue_xmit(&self, mut skb: Box<SkBuff>, confirm: &mut bool) -> Result<(), TxErr> {
+        let t = self.cur_tuple().ok_or(TxErr::Failed)?;
+        // Linux __ip_queue_xmit: ip_select_ident_segs(gso_segs)
+        let mut p = self.inet.params_segs(skb.gso.segs.max(1));
+        p.opt = ipv4::TxOpt::of(self.inet.options(), t.raddr);
+        let k = self.sk.out_key(0, 0, 0);
+        (p.mark, p.uid) = (k.mark, k.uid);
         p.confirm = *confirm;
-        if output::finish_hdr(&mut skb, t).is_none() {
-            continue;
+        skb.set_owner_w(self.arc());
+        output::finish_hdr(&mut skb, &t).ok_or(TxErr::Failed)?;
+        let net = &self.sk.net;
+        match send(net, &t, skb, p, self.oif()) {
+            Ok(()) => {
+                *confirm = false;
+                Ok(())
+            }
+            Err(SendErr::Tx(e)) => {
+                *confirm = false;
+                Err(e)
+            }
+            Err(SendErr::NoRoute) => {
+                net.mib.ip.inc(crate::net::mib::IPSTATS_MIB_OUTNOROUTES);
+                Err(TxErr::Failed)
+            }
         }
-        if send(net, t, skb, p, oif) {
-            *confirm = false;
-        } else {
-            // Linux __ip_queue_xmit's no_route
-            net.mib.ip.inc(crate::net::mib::IPSTATS_MIB_OUTNOROUTES);
-        }
+    }
+
+    fn queued(&self) -> usize {
+        self.sk.wmem()
+    }
+
+    fn queue_limit(&self) -> usize {
+        // Linux compares unsigned: a negative limit is none
+        let v = &self.sk.net.sysctl.tcp_limit_output_bytes;
+        usize::try_from(v.load(Ordering::Relaxed)).unwrap_or(usize::MAX)
+    }
+
+    fn throttle(&self) -> bool {
+        self.tsq_throttle()
     }
 }
 
@@ -496,23 +558,52 @@ fn save_ip_opts(net: &NetNamespace, skb: &SkBuff) -> Option<crate::net::inet::op
     if skb.ip_opt.optlen == 0 {
         return None;
     }
-    let iph = skb.network_packet()?;
+    let iph = skb.network_view()?.head();
     let o = crate::net::inet::options::echo(iph, &skb.ip_opt, &|a| net.fib.addr_type(a)).ok()?;
     (o.m.optlen != 0).then_some(o)
 }
 
-/// MSS we advertise toward `daddr` (route MTU - 40)
-fn route_mss(net: &NetNamespace, daddr: Ipv4Addr, saddr: Ipv4Addr, oif: u32) -> u32 {
-    route::output(net, daddr, saddr, oif)
-        .map_or(cb::MSS_DEFAULT, |rt| rt.mtu.saturating_sub(cb::HDRS))
+/// What the route toward `daddr` decides: the MSS we advertise (its MTU
+/// - 40) and the largest skb; None without a route
+fn route_open(net: &NetNamespace, daddr: Ipv4Addr, saddr: Ipv4Addr, oif: u32) -> Option<Open> {
+    let rt = route::output(net, daddr, saddr, oif).ok()?;
+    Some(Open {
+        mss: rt.mtu.saturating_sub(cb::HDRS),
+        gso: gso_max(&rt.dev),
+        ..Open::default()
+    })
+}
+
+/// What bounds the requests of a listener with options `o` and buffers
+/// `caps` (`TcpSock::child_caps`)
+fn limits(o: &cb::Opts, caps: (u32, u32, u8)) -> Limits {
+    Limits {
+        rcvbuf: caps.0,
+        userlocks: caps.2,
+        window_clamp: o.window_clamp,
+        user_mss: o.user_mss,
+    }
+}
+
+/// The largest skb TCP gives `dev` (Linux sk_setup_caps): always of many
+/// segments, which the stack cuts up for a device that cannot
+fn gso_max(dev: &crate::net::NetDevice) -> cb::GsoMax {
+    use crate::net::device::gso::{GSO_IPV4_MAX_SIZE_I, GSO_LEGACY_MAX_SIZE, GSO_MAX_SEGS_I};
+    /// Linux MAX_TCP_HEADER (L1_CACHE_ALIGN(128 + MAX_HEADER))
+    const MAX_TCP_HEADER: u32 = 320;
+    // An IPv4 header's length field has 16 bits: no BIG TCP
+    let size = dev.gso(GSO_IPV4_MAX_SIZE_I).min(GSO_LEGACY_MAX_SIZE);
+    cb::GsoMax {
+        size: size.saturating_sub(MAX_TCP_HEADER + 1),
+        segs: dev.gso(GSO_MAX_SEGS_I).max(1),
+    }
 }
 
 impl TcpSock {
     pub fn new(sk: Sock) -> Result<Arc<Self>, KernelError> {
         let live = try_arc(cb::Live::default())?;
-        let mut cb = TcpCb::try_new_box(cfg(&sk.net), live.clone())?;
+        let mut cb = TcpCb::try_new_box(cfg(&sk.net), live.clone(), Arc::clone(&sk.net.tcp_net))?;
         cb.mib = Some(Arc::clone(&sk.net.mib));
-        cb.net = Some(Arc::clone(&sk.net.tcp_net));
         // Linux tcp_init_sock: tcp_assign_congestion_control
         cb.opts.ca = sk.net.sysctl.tcp_ca.load(Ordering::Relaxed) as usize;
         cb.assign_cc(cb.opts.ca);
@@ -527,23 +618,28 @@ impl TcpSock {
                 eh: None,
                 bound: false,
                 orphan: None,
-                parent: None,
                 tfo_parent: None,
-                armed: [None; 3],
-                connecting: false,
+                armed: [None; 4],
+                ss: Ss::Unconnected,
+                disconnects: 0,
                 bufs: (0, 0),
                 fastopen_req: false,
             }),
             queue: Mutex::new(None),
             ack_backlog: AtomicU32::new(0),
+            req_qlen: AtomicI32::new(0),
+            req_young: AtomicI32::new(0),
             snap,
             live,
+            tsq_flags: AtomicU32::new(0),
+            tsq_link: Link::new(),
             mtu_info: AtomicU32::new(0),
             err_soft: AtomicI32::new(0),
             timers: [
                 ArcTimer::new(TcpSock::rtx_timer),
                 ArcTimer::new(TcpSock::delack_timer),
                 ArcTimer::new(TcpSock::keepalive_timer),
+                ArcTimer::new(TcpSock::compressed_ack_timer),
             ],
             lh_link: NullsLink::new(),
             bind_link: Link::new(),
@@ -556,6 +652,7 @@ impl TcpSock {
             synq_overflow_ts: AtomicU32::new(0),
             synflood_warned: AtomicBool::new(false),
             fastopen_ctx: Mutex::new(None),
+            reuse: ReuseCb::new(),
             me: me.clone(),
         })
     }
@@ -630,6 +727,31 @@ impl TcpSock {
         }
     }
 
+    /// The port of a socket about to listen (Linux inet_csk_listen_start's
+    /// get_port): an unused one if it has none, else its own unless
+    /// another socket on it conflicts with a listener
+    fn listen_port(&self, me: &Arc<Self>, g: &mut Inner) -> Result<(), KernelError> {
+        let a = self.inet.get();
+        if a.sport == 0 {
+            let range = self.sk.net.port_range.get();
+            let p = self
+                .sk
+                .net
+                .tcp
+                .bind(me, &self.bind_info(a.rcv_saddr), 0, range)?;
+            g.bound = true;
+            self.inet.addr.lock().sport = p;
+        } else if !self
+            .sk
+            .net
+            .tcp
+            .can_listen(me, &self.bind_info(a.rcv_saddr), a.sport)
+        {
+            return Err(KernelError::AddressInUse);
+        }
+        Ok(())
+    }
+
     fn oif(&self) -> u32 {
         self.sk.bound_dev_if()
     }
@@ -637,26 +759,10 @@ impl TcpSock {
     // --- after a control block step -----------------------------------------
 
     /// Bookkeeping under the lock after `cb` produced `out`: TIME_WAIT
-    /// hand-over, leaving the tables, listener queues, timer. Returns a
-    /// listener to wake (a child became acceptable).
-    fn post(&self, g: &mut Inner, out: &mut Out) -> Option<Arc<TcpSock>> {
+    /// hand-over, leaving the tables, the Fast Open queue, timers
+    fn post(&self, g: &mut Inner, out: &mut Out) {
         if out.timewait {
             self.to_timewait(g, out);
-        }
-        let mut ready = None;
-        if out.established && g.tuple.is_some() {
-            // A child whose handshake completed is a socket now (Linux
-            // makes it here: sk_clone_lock, inet_ehash_nolisten)
-            self.sk.inuse_start();
-            table::tcp_inuse(self, true);
-        }
-        if out.established
-            && let Some(w) = g.parent.take()
-        {
-            // A child completing its handshake was queued on its
-            // listener (`syn_recv_sock`): wake it (Linux
-            // tcp_child_process -> sk_data_ready)
-            ready = w.upgrade();
         }
         if let Some(f) = out.fo_cache.take() {
             self.fastopen_cache_set(&f);
@@ -689,10 +795,6 @@ impl TcpSock {
             }
         }
         if out.done {
-            if let Some(p) = g.parent.take().and_then(|w| w.upgrade()) {
-                p.child_gone(self);
-                put_listener(p);
-            }
             // Like Linux tcp_set_state(TCP_CLOSE): a port fixed by bind()
             // stays until close()
             let keep = !g.cb.orphan && self.inet.get().port_lock;
@@ -710,12 +812,11 @@ impl TcpSock {
         // in TCP_CLOSE, tcp_time_wait): with its timers stopped, its
         // last reference goes (sk_free)
         if g.cb.orphan && g.cb.state == TcpState::Closed {
-            self.sk.inuse_end();
+            self.sk.free();
         }
-        ready
     }
 
-    /// Arm or stop the three timers for the control block's deadlines
+    /// Arm or stop the timers for the control block's deadlines
     /// (Linux inet_csk_reset_xmit_timer / sk_reset_timer /
     /// inet_csk_clear_xmit_timer): a pending timer holds a reference to
     /// the socket, so a closed connection's timers are stopped here and
@@ -728,7 +829,7 @@ impl TcpSock {
             }
             match want[k] {
                 Some(at) => {
-                    t.reset(&self.arc(), at.saturating_mul(1_000_000));
+                    t.reset(&self.arc(), at);
                 }
                 None => {
                     t.stop();
@@ -820,23 +921,21 @@ impl TcpSock {
         }
     }
 
-    /// Apply `out` under the lock (Linux transmits and sets sk_err /
-    /// sk_shutdown under the socket lock): publish the shutdown bits and
-    /// the error (reported with the wakeups), then transmit to `t`.
-    /// Returns the wakeups still to make.
-    fn emit(&self, out: &mut Out, t: Option<Tuple>, confirm: &mut bool) -> u8 {
-        if out.shut != 0 {
-            self.sk.set_shutdown(out.shut);
-        }
+    /// Apply `out` under the lock (Linux sets sk_err / sk_shutdown under
+    /// the socket lock): publish the error, then the shutdown bits and
+    /// (in `apply`) the state, so a lockless poller that sees the hangup
+    /// sees the error too (Linux tcp_done_with_error's smp_wmb); then
+    /// send the segments that had to wait for it (`Out::segs`). Returns
+    /// the wakeups still to make, which follow all of it.
+    fn emit(&self, out: &mut Out, confirm: &mut bool) -> u8 {
         if let Some(e) = out.err {
             self.sk.store_err(e as u32);
         }
-        if let Some(t) = t {
-            let mut p = self.inet.params();
-            p.opt = ipv4::TxOpt::of(self.inet.options(), t.raddr);
-            let k = self.sk.out_key(0, 0, 0);
-            (p.mark, p.uid) = (k.mark, k.uid);
-            send_segs(&self.sk.net, &t, out, p, self.oif(), confirm);
+        if out.shut != 0 {
+            self.sk.or_shutdown(out.shut);
+        }
+        while let Some(skb) = out.segs.pop_front() {
+            let _ = cb::Link::queue_xmit(self, skb, confirm);
         }
         if out.err.is_some() {
             out.wake | cb::wake::ERR
@@ -846,44 +945,42 @@ impl TcpSock {
     }
 
     /// End of a locked step (owner, or `slock` unowned): post-process
-    /// and apply `out` (segments go to the connection's tuple) and
-    /// publish the lockless view; the wakeups follow (`wake_up`)
-    fn apply(&self, g: &mut Inner, out: &mut Out) -> Wake {
-        let t = g.tuple.or_else(|| self.cur_tuple());
+    /// and apply `out` and publish the lockless view. Returns the
+    /// wakeups to make (`wake`)
+    fn apply(&self, g: &mut Inner, out: &mut Out) -> u8 {
         self.put_caps(g);
-        let ready = self.post(g, out);
-        let w = self.emit(out, t, &mut g.cb.dst_pending_confirm);
+        self.post(g, out);
+        let w = self.emit(out, &mut g.cb.dst_pending_confirm);
         if g.cb.state == TcpState::Listen {
             *self.listen_opts.lock() = g.cb.opts;
         }
         self.snap.store(&g.cb);
-        Wake { w, ready }
+        w
     }
 
     /// `apply`, then the wakeups, still locked (Linux wakes under the
     /// socket lock, either level)
     fn finish(&self, g: &mut Inner, out: &mut Out) {
         let w = self.apply(g, out);
-        self.wake_up(w);
+        self.wake(w);
+    }
+
+    /// An `Out` whose segments go out as they are made
+    fn out(&self) -> Out {
+        Out {
+            link: Some(self.arc()),
+            ..Out::default()
+        }
     }
 
     /// Own the socket, run `f` on it, apply the result and wake,
     /// release (which runs the backlog)
     fn step<R>(&self, f: impl FnOnce(&mut Inner, &mut Out) -> R) -> R {
-        let mut out = Out::default();
+        let mut out = self.out();
         let mut g = self.lock_sock();
         let r = f(&mut g, &mut out);
         self.finish(&mut g, &mut out);
         r
-    }
-
-    /// The wakeups of a step
-    fn wake_up(&self, w: Wake) {
-        self.wake(w.w);
-        if let Some(l) = w.ready {
-            l.sk.data_ready();
-            put_listener(l);
-        }
     }
 
     /// The wakeups `w` (`cb::wake`) asked for, each of them, in Linux's
@@ -952,7 +1049,7 @@ impl TcpSock {
         if self.sk.filter.read().is_none() || skb.len() < 20 {
             return true;
         }
-        let doff = (((skb.data()[12] >> 4) as usize) * 4)
+        let doff = (((skb.head()[12] >> 4) as usize) * 4)
             .max(20)
             .min(skb.len());
         skb.dev = dev.cloned();
@@ -963,56 +1060,24 @@ impl TcpSock {
 
     /// A segment found for this socket under `t` in ehash or lhash
     /// (Linux tcp_v4_rcv's socket part): processed at once unless the
-    /// socket is owned, else queued to the backlog for the owner.
-    ///
-    /// A request whose listener stopped listening is dropped and the
-    /// segment handed back to be looked up again (Linux tcp_v4_rcv:
-    /// inet_csk_reqsk_queue_drop_and_put, goto lookup).
+    /// socket is owned, else queued to the backlog for the owner
     fn rcv(
         &self,
         mut skb: Box<SkBuff>,
         t: Tuple,
         dev: Option<&Arc<crate::net::device::NetDevice>>,
-    ) -> Option<Box<SkBuff>> {
+    ) {
         if !self.tcp_filter(&mut skb, dev) {
-            return None;
+            return;
         }
         let mut b = self.lock.bh_lock();
         match self.bh_get(&mut b) {
             Some(g) => {
-                let mut out = Out::default();
-                if g.tuple == Some(t) && self.req_dead(g) {
-                    // Dropped silently: it leaves the tables, its timer
-                    // stops (Linux inet_csk_reqsk_queue_drop_and_put)
-                    g.cb.set_closed(&mut out);
-                    self.finish(g, &mut out);
-                    return Some(skb);
-                }
+                let mut out = self.out();
                 self.do_rcv(g, skb, t, now_ms(), &mut out);
                 self.finish(g, &mut out);
             }
             None => self.add_backlog(b, skb),
-        }
-        None
-    }
-
-    /// A listener's child still in SYN_RECEIVED (Linux's request sock)
-    /// whose listener is no longer listening (closed, or gone). A live
-    /// one takes the listener's TCP_DEFER_ACCEPT as it is now (Linux
-    /// tcp_check_req and reqsk_timer_handler read the listener's
-    /// rskq_defer_accept)
-    fn req_dead(&self, g: &mut Inner) -> bool {
-        if !(g.cb.passive && g.cb.state == TcpState::SynReceived) || g.cb.tfo {
-            return false;
-        }
-        match g.parent.as_ref().and_then(Weak::upgrade) {
-            None => true,
-            Some(p) => {
-                let dead = !p.listening();
-                g.cb.opts.defer_accept = p.listen_opts.lock().defer_accept;
-                put_listener(p);
-                dead
-            }
         }
     }
 
@@ -1042,7 +1107,7 @@ impl TcpSock {
     /// found by between the lookup and taking its lock
     fn do_rcv(&self, g: &mut Inner, mut skb: Box<SkBuff>, t: Tuple, now: u64, out: &mut Out) {
         // The header, then the payload alone (Linux __skb_pull)
-        let Some((s, doff)) = output::parse(skb.data()) else {
+        let Some((s, doff)) = output::parse_skb(&skb) else {
             return;
         };
         let _ = skb.pull(doff);
@@ -1055,50 +1120,6 @@ impl TcpSock {
             return;
         }
         g.cb.input(s, skb, now, out);
-        if let Some(skb) = out.req_ack.take() {
-            self.syn_recv_sock(g, s, skb, t, now, out);
-        }
-    }
-
-    /// A request's completing ACK passed tcp_check_req (Linux
-    /// tcp_v4_syn_recv_sock, inet_csk_complete_hashdance, then
-    /// tcp_child_process): a full accept queue drops it (the request
-    /// stays, its SYN-ACK is resent); it takes the listener's port
-    /// (without a bind bucket it is dropped); it is queued as a full
-    /// socket, or forgotten with a reset if the listener stopped
-    /// listening (Linux inet_child_forget: tcp_disconnect from
-    /// SYN_RECV), before it processes the segment
-    fn syn_recv_sock(
-        &self,
-        g: &mut Inner,
-        s: &SegIn,
-        skb: Box<SkBuff>,
-        t: Tuple,
-        now: u64,
-        out: &mut Out,
-    ) {
-        let Some(p) = g.parent.as_ref().and_then(Weak::upgrade) else {
-            return;
-        };
-        let full = p.acceptq_full();
-        if full {
-            // Linux tcp_check_req listen_overflow: the request is acked
-            g.cb.req_acked = true;
-            self.listen_overflow();
-        } else if !self.sk.net.tcp.inherit(&self.arc(), t.lport) {
-            self.listen_drop();
-        } else {
-            g.bound = true;
-            if p.child_ready(&self.arc()) {
-                g.cb.req_full = true;
-                g.cb.input(s, skb, now, out);
-            } else {
-                g.parent = None;
-                orphan(g);
-                g.cb.disconnect(out);
-            }
-        }
-        put_listener(p);
     }
 
     // --- listener ---------------------------------------------------------------
@@ -1136,16 +1157,14 @@ impl TcpSock {
         dev: Option<&Arc<crate::net::device::NetDevice>>,
     ) {
         if self.state() != TcpState::Listen {
-            // Not a request: nothing comes back
-            drop(self.rcv(skb, t, dev));
-            return;
+            return self.rcv(skb, t, dev);
         }
         // Linux tcp_v4_rcv runs tcp_filter() before its TCP_LISTEN case too.
         if !self.tcp_filter(&mut skb, dev) {
             return;
         }
         // The header, then the payload alone (Linux __skb_pull)
-        let Some((s, doff)) = output::parse(skb.data()) else {
+        let Some((s, doff)) = output::parse_skb(&skb) else {
             return;
         };
         let _ = skb.pull(doff);
@@ -1156,8 +1175,8 @@ impl TcpSock {
     /// A segment in LISTEN (Linux tcp_v4_do_rcv's TCP_LISTEN case,
     /// tcp_rcv_state_process, tcp_conn_request): an ACK may complete a
     /// SYN cookie (`cookie_check`), else is answered with RST; a SYN
-    /// makes a child in SYN_RECEIVED that answers with SYN-ACK, or a
-    /// cookie SYN-ACK when the SYN queue is full (`syn_flood_action`).
+    /// makes a request, answered with a SYN-ACK (`add_request`), or a
+    /// cookie SYN-ACK when there are too many (`syn_flood_action`).
     /// Takes no lock of the listener but its queue's (the options and
     /// buffer sizes are read as published). `skb` holds the payload.
     /// `isn`: a TIME_WAIT takeover's ISN (Linux tcp_tw_isn), else 0; such
@@ -1187,12 +1206,14 @@ impl TcpSock {
             return;
         }
         let syncookies = self.sk.net.sysctl.tcp_syncookies.load(Ordering::Relaxed);
-        let (qlen, reqq_full, acceptq_full) = {
+        let qlen = self.reqsk_len();
+        let (reqq_full, acceptq_full) = {
             let q = self.queue.lock();
             let Some(q) = q.as_ref() else {
                 return;
             };
-            (q.syn.len() as i32, q.reqsk_full(), q.full())
+            // Linux inet_csk_reqsk_queue_is_full, sk_acceptq_is_full
+            (i64::from(qlen) > i64::from(q.backlog), q.full())
         };
         let mut want_cookie = false;
         if (syncookies == 2 || reqq_full) && isn == 0 {
@@ -1233,7 +1254,18 @@ impl TcpSock {
         if tfo && self.fastopen_child(s, skb, t, opts, caps, child_foc, syn_opt, now) {
             return;
         }
-        self.child(s, t, opts, caps, now, isn, foc, syn_opt);
+        let Some(mut o) = open(&self.sk.net, &t, self.oif()) else {
+            self.listen_drop();
+            return;
+        };
+        // Linux tcp_conn_request: af_ops->init_seq only without tcp_tw_isn
+        if isn != 0 {
+            o.iss = isn;
+        }
+        let r = Request::new(s, &o, &cfg(&self.sk.net), &limits(&opts, caps));
+        if self.add_request(r, t, syn_opt, foc, now).is_err() {
+            self.listen_drop();
+        }
     }
 
     /// Linux tcp_try_fastopen: with TFO_SERVER_ENABLE, a SYN with data
@@ -1335,6 +1367,9 @@ impl TcpSock {
             net.mib.net.inc(LINUX_MIB_TCPFASTOPENPASSIVEFAIL);
             false
         };
+        let Some(o) = open(net, &t, self.oif()) else {
+            return fail();
+        };
         let Some((c, eh)) = self.new_child(&t) else {
             return fail();
         };
@@ -1348,13 +1383,12 @@ impl TcpSock {
             return fail();
         };
         let mut out = Out::default();
-        let o = open(net, &t, self.oif());
         self.init_child_cb(&mut g.cb, opts, caps);
         g.cb.ext_hdr_len = syn_opt.map_or(0, |ip_opt| u32::from(ip_opt.m.optlen));
         // A backup key's cookie: the SYN-ACK carries the primary's
         g.cb.synack_foc = foc;
         g.cb.fastopen_open(s, skb, o, now, &mut out);
-        if !net.tcp.hash(t, &eh, &c) {
+        if !net.tcp.hash(t, &eh) {
             return fail();
         }
         g.tuple = Some(t);
@@ -1381,8 +1415,6 @@ impl TcpSock {
         }
         g.tfo_parent = Some(self.me.clone());
         net.mib.net.inc(LINUX_MIB_TCPFASTOPENPASSIVE);
-        // A full socket now (Linux sk_clone_lock): counted in use
-        c.sk.inuse_start();
         table::tcp_inuse(&c, true);
         let _ = c.apply(g, &mut out);
         // Linux tcp_conn_request: sk->sk_data_ready(listener)
@@ -1399,11 +1431,6 @@ impl TcpSock {
     /// tcp_syncookies is 2); true if a cookie answers. The first time,
     /// a warning (not with tcp_syncookies 2; net_info_ratelimited)
     fn syn_flood_action(&self, syncookies: u8) -> bool {
-        use crate::util::ratelimit::{
-            DEFAULT_RATELIMIT_BURST, DEFAULT_RATELIMIT_INTERVAL, RatelimitState,
-        };
-        static NET_RATELIMIT: RatelimitState =
-            RatelimitState::new(DEFAULT_RATELIMIT_INTERVAL, DEFAULT_RATELIMIT_BURST);
         let want = syncookies != 0;
         let (mib, msg) = if want {
             (LINUX_MIB_TCPREQQFULLDOCOOKIES, "Sending cookies")
@@ -1413,7 +1440,7 @@ impl TcpSock {
         self.sk.net.mib.net.inc(mib);
         if syncookies != 2
             && !self.synflood_warned.swap(true, Ordering::Relaxed)
-            && NET_RATELIMIT.ratelimit("net_ratelimit")
+            && crate::net::net_ratelimit()
         {
             let a = self.inet.get();
             crate::printkln!(
@@ -1446,18 +1473,15 @@ impl TcpSock {
         net.mib.net.inc(LINUX_MIB_SYNCOOKIESSENT);
         let (isn, _) = syncookies::init_sequence(&t, s.seq, mss, now);
         let oif = self.oif();
-        let a = syncookies::Synack {
-            rcvbuf: caps.0,
-            rcvbuf_locked: caps.2 & buf::RCVBUF_LOCK != 0,
-            window_clamp: opts.window_clamp,
-            user_mss: opts.user_mss,
-            adv_mss: route_mss(net, t.raddr, t.laddr, oif),
-            ts_off: if c.ts == 1 { ts_off(&t) } else { 0 },
+        let Some(o) = open(net, &t, oif) else {
+            self.listen_drop();
+            return;
         };
-        let h = syncookies::synack(s, &r, isn, &c, &a, now);
-        let mut p = self.inet.params();
-        p.opt = ipv4::TxOpt::of(syn_opt, t.raddr);
-        xmit(net, &t, &h, p, oif);
+        let o = Open { iss: isn, ..o };
+        let req = Request::with(s, r, mss, &o, &c, &limits(opts, caps), None);
+        let ts = syncookies::init_timestamp(&r, now).wrapping_add(req.ts_off);
+        let h = req.synack(ts, None);
+        xmit(net, &t, &h, self.req_params(syn_opt, &t), oif);
         net.mib.tcp.inc(TCP_MIB_OUTSEGS);
     }
 
@@ -1465,7 +1489,7 @@ impl TcpSock {
     /// tcp_v4_cookie_check -> cookie_v4_check, cookie_tcp_check): with
     /// tcp_syncookies, after a recent SYN queue overflow, a valid cookie
     /// whose timestamp names only enabled options makes the child
-    /// (`cookie_child`). Handed back when the listener answers the
+    /// (`open_child`). Handed back when the listener answers the
     /// segment itself (no cookie, or one naming options turned off:
     /// RST); consumed when a child was made
     /// or the accept queue is full (dropped)
@@ -1502,131 +1526,34 @@ impl TcpSock {
         let Some(r) = syncookies::timestamp_decode(ts, &c) else {
             return Some(skb);
         };
-        // tcp_v4_syn_recv_sock: a full accept queue drops it
-        if self.acceptq_full() {
-            self.listen_overflow();
+        // cookie_tcp_reqsk_alloc, cookie_v4_check: the SYN came a
+        // sequence number before the ACK, whose TSval becomes ts_recent
+        let Some(o) = route_open(net, t.raddr, t.laddr, self.oif()) else {
+            self.listen_drop();
             return None;
-        }
-        let req = syncookies::Req { r, mss, tsoff };
-        self.cookie_child(s, skb, t, &req, now);
-        None
-    }
-
-    /// Make the child of a valid cookie ACK `s` (Linux
-    /// cookie_tcp_reqsk_alloc, tcp_get_cookie_sock: tcp_v4_syn_recv_sock
-    /// hashes it and inherits the port, inet_csk_reqsk_queue_add queues
-    /// it, then tcp_child_process feeds it the ACK, which completes the
-    /// handshake and wakes the listener). A tuple already in ehash drops
-    /// it silently (inet_ehash_nolisten's found_dup_sk)
-    fn cookie_child(&self, s: &SegIn, skb: Box<SkBuff>, t: Tuple, req: &syncookies::Req, now: u64) {
-        let syn = req.syn(s);
+        };
         let o = Open {
             iss: s.ack.wrapping_sub(1),
-            ts_off: req.tsoff,
-            mss: route_mss(&self.sk.net, t.raddr, t.laddr, self.oif()),
+            ts_off: tsoff,
+            ..o
+        };
+        let syn = SegIn {
+            seq: s.seq.wrapping_sub(1),
+            ..*s
         };
         let opts = *self.listen_opts.lock();
-        let caps = self.child_caps();
-        let ack_opt = save_ip_opts(&self.sk.net, &skb);
-        let Some((c, eh)) = self.new_child(&t) else {
-            return;
+        let lim = limits(&opts, self.child_caps());
+        let req = Request::with(&syn, r, mss, &o, &c, &lim, Some(u32::from(mss)));
+        // Linux tcp_get_cookie_sock. A tuple already in ehash drops it
+        // silently (inet_ehash_nolisten's found_dup_sk)
+        let p = Parent {
+            r: &req,
+            st: &ReqState::default(),
+            opt: save_ip_opts(net, &skb),
+            req: None,
         };
-        if let Some(ip_opt) = ack_opt {
-            c.inet.set_options(Some(ip_opt));
-        }
-        let mut b = c.lock.bh_lock();
-        // The child's buffers read as its own (sync_caps): what its
-        // creation tunes is stored from them (put_caps)
-        let Some(g) = c.bh_get(&mut b) else {
-            return;
-        };
-        self.init_child_cb(&mut g.cb, opts, caps);
-        g.cb.ext_hdr_len = ack_opt.map_or(0, |ip_opt| u32::from(ip_opt.m.optlen));
-        g.cb.cookie_open(&syn, o, now);
-        if !self.sk.net.tcp.hash(t, &eh, &c) {
-            return;
-        }
-        g.tuple = Some(t);
-        g.eh = Some(eh);
-        if !self.sk.net.tcp.inherit(&c, t.lport) {
-            self.listen_drop();
-            c.forget(g);
-            return;
-        }
-        g.bound = true;
-        g.parent = Some(self.me.clone());
-        if !self.child_ready(&c) {
-            // Not listening any more (inet_csk_reqsk_queue_add fails)
-            c.forget(g);
-            return;
-        }
-        let mut out = Out::default();
-        g.cb.input(s, skb, now, &mut out);
-        c.finish(g, &mut out);
-    }
-
-    /// Create, hash and queue a SYN_RECEIVED child and send its SYN-ACK
-    /// (under the new child's `slock`: nobody owns it yet; `opts` and
-    /// the buffer `caps` are the listener's; `isn` a TIME_WAIT
-    /// takeover's, else 0 for a fresh one). The child is allocated
-    /// GFP_ATOMIC before any lock is taken (Linux inet_reqsk_alloc,
-    /// sk_clone_lock)
-    #[allow(clippy::too_many_arguments)]
-    fn child(
-        &self,
-        s: &SegIn,
-        t: Tuple,
-        opts: cb::Opts,
-        caps: (u32, u32, u8),
-        now: u64,
-        isn: u32,
-        foc: Option<cb::Foc>,
-        syn_opt: Option<crate::net::inet::options::IpOptions>,
-    ) {
-        let Some((c, eh)) = self.new_child(&t) else {
-            return;
-        };
-        if let Some(ip_opt) = syn_opt {
-            c.inet.set_options(Some(ip_opt));
-        }
-        let mut out = Out::default();
-        let mut o = open(&self.sk.net, &t, self.oif());
-        // Linux tcp_conn_request: af_ops->init_seq only without tcp_tw_isn
-        if isn != 0 {
-            o.iss = isn;
-        }
-        let mut b = c.lock.bh_lock();
-        // The child's buffers read as its own (sync_caps): what its
-        // creation tunes is stored from them (put_caps)
-        let Some(g) = c.bh_get(&mut b) else {
-            return;
-        };
-        self.init_child_cb(&mut g.cb, opts, caps);
-        g.cb.ext_hdr_len = syn_opt.map_or(0, |ip_opt| u32::from(ip_opt.m.optlen));
-        g.cb.synack_foc = foc;
-        g.cb.passive(s, o, now, &mut out);
-        if !self.sk.net.tcp.hash(t, &eh, &c) {
-            self.listen_drop();
-            return;
-        }
-        g.tuple = Some(t);
-        g.eh = Some(eh);
-        g.parent = Some(self.me.clone());
-        let queued = match self.queue.lock().as_mut() {
-            Some(q) => {
-                q.syn.push_back(c.clone());
-                true
-            }
-            None => false,
-        };
-        if !queued {
-            // The listener closed meanwhile (Linux: the request finds
-            // no listener)
-            c.forget(g);
-            return;
-        }
-        // SYN-ACK: nobody waits on a new child, no wakeup
-        let _ = c.apply(g, &mut out);
+        let _ = self.open_child(&p, t, s, 0, skb, now);
+        None
     }
 
     /// A child for `t` and its ehash entry, allocated GFP_ATOMIC before
@@ -1651,6 +1578,8 @@ impl TcpSock {
             self.listen_drop();
             return None;
         };
+        // A full socket from now on (Linux sk_clone_lock)
+        c.sk.inuse_start();
         Some((c, eh))
     }
 
@@ -1663,8 +1592,8 @@ impl TcpSock {
         if opts.syncnt != 0 {
             cb.cfg.synack_retries = opts.syncnt;
         }
-        cb.net = None;
         cb.opts = opts;
+        cb.unaccepted = true;
         // Linux tcp_ca_openreq_child: the namespace's default unless the
         // listener chose one (icsk_ca_setsockopt)
         if !cb.opts.ca_set {
@@ -1677,40 +1606,28 @@ impl TcpSock {
     /// A new child its listener did not take leaves the tables
     /// unanswered (nobody waits on it: no wakeup)
     fn forget(&self, g: &mut Inner) {
-        g.parent = None;
         g.cb.set_closed(&mut Out::default());
         let mut gone = Out {
             done: true,
             ..Out::default()
         };
-        let _ = self.post(g, &mut gone);
+        self.post(g, &mut gone);
     }
 
-    /// A child completed its handshake (Linux inet_csk_complete_hashdance;
-    /// under the child's lock). True: it was queued, the step wakes the
-    /// listener under the child's lock (Linux tcp_child_process). False:
-    /// not listening (Linux inet_csk_reqsk_queue_add); a request made
-    /// before the listener closed and listened again is queued too, as
-    /// in Linux (the request still names its listener).
-    fn child_ready(&self, c: &Arc<TcpSock>) -> bool {
+    /// Queue the child `c` to be accepted, under its lock (Linux
+    /// inet_csk_reqsk_queue_add); false when not listening. A request
+    /// made before the listener closed and listened again is queued
+    /// too, as in Linux (it still names its listener)
+    fn accept_add(&self, c: &Arc<TcpSock>) -> bool {
         let mut q = self.queue.lock();
         let Some(q) = q.as_mut() else {
             return false;
         };
-        let r = q.syn.remove(c).unwrap_or_else(|| c.clone());
-        q.ready.push_back(r);
+        q.ready.push_back(c.clone());
         // Under `queue` (Linux sk_acceptq_added)
         self.ack_backlog
             .store(q.ready.len() as u32, Ordering::Relaxed);
         true
-    }
-
-    /// A child died before being accepted
-    fn child_gone(&self, c: &TcpSock) {
-        let gone = self.queue.lock().as_mut().and_then(|q| q.syn.remove(c));
-        // The queue's reference goes after its lock (the caller holds
-        // another)
-        drop(gone);
     }
 
     /// TCP_SYNCNT or the sysctl
@@ -1718,6 +1635,51 @@ impl TcpSock {
         match o.syncnt {
             0 => u32::from(self.sk.net.sysctl.tcp_syn_retries.load(Ordering::Relaxed)),
             v => v,
+        }
+    }
+
+    /// The route of the connection's segments from `saddr`:`sport` to
+    /// `daddr`:`dport` (Linux inet_sk_init_flowi4's flow: through its
+    /// source route, with its mark, owner, TOS and device)
+    fn route(
+        &self,
+        (saddr, sport): (Ipv4Addr, u16),
+        (daddr, dport): (Ipv4Addr, u16),
+    ) -> Result<route::Rtable, KernelError> {
+        let opt = ipv4::TxOpt::of(self.inet.options(), daddr);
+        let hop = ipv4::TxOpt::first_hop(&opt, daddr);
+        let mut k = self.sk.out_key(IPPROTO_TCP, sport, dport);
+        k.tos = self.inet.tos() & 0xfc;
+        k.anysrc = self.inet.anysrc();
+        route::output_key(&self.sk.net, hop, saddr, self.oif(), &k)
+    }
+
+    /// The path takes only `mtu` bytes: teach the route, and if the
+    /// route's path MTU is now less than the segments were sized for,
+    /// resend them smaller (Linux tcp_v4_mtu_reduced,
+    /// inet_csk_update_pmtu)
+    fn mtu_reduced(&self, g: &mut Inner, mtu: u32, now: u64, out: &mut Out) {
+        if matches!(g.cb.state, TcpState::Listen | TcpState::Closed) {
+            return;
+        }
+        let a = self.inet.get();
+        let rt = || self.route((a.saddr, a.sport), (a.daddr, a.dport));
+        let Ok(old) = rt() else {
+            return;
+        };
+        route::update_pmtu(&self.sk.net, &old, mtu);
+        let Ok(new) = rt() else {
+            return;
+        };
+        let disc = self.inet.pmtudisc();
+        // "Something is about to be wrong": a smaller path than the
+        // route believes, and no fragments (Linux ip_dont_fragment)
+        let df = disc == pmtu::DO || (disc == pmtu::WANT && !new.mtu_locked);
+        if mtu < new.mtu && df {
+            g.cb.soft_err = Some(KernelError::MessageTooLong);
+        }
+        if disc != pmtu::DONT {
+            g.cb.pmtu(new.mtu, now, out);
         }
     }
 
@@ -1734,12 +1696,8 @@ impl TcpSock {
             }
             let a = self.inet.get();
             let ip_opt = self.inet.options();
-            let tx_opt = ipv4::TxOpt::of(ip_opt, daddr);
-            let hop = ipv4::TxOpt::first_hop(&tx_opt, daddr);
-            let mut k = self.sk.out_key(IPPROTO_TCP, a.sport, dport);
-            k.tos = self.inet.tos() & 0xfc;
-            k.anysrc = self.inet.anysrc();
-            let rt = route::output_key(&self.sk.net, hop, a.saddr, self.oif(), &k)
+            let rt = self
+                .route((a.saddr, a.sport), (daddr, dport))
                 .inspect_err(|e| self.sk.net.mib.route_err(e))?;
             if matches!(rt.rtype, RouteType::Broadcast | RouteType::Multicast) {
                 return Err(KernelError::NetworkUnreachable);
@@ -1760,7 +1718,7 @@ impl TcpSock {
             // tables or mutating `self.inet.addr` so OOM leaves socket state untouched.
             let eh = table::Eh::new(&self.sk.net, Ent::Sk(me.clone()), Gfp::KERNEL)?;
             let cb_slot = crate::util::kalloc::try_box_uninit::<TcpCb>()?;
-            let t = self.sk.net.tcp.connect(&me, &eh, want, range)?;
+            let (t, reuse) = self.sk.net.tcp.connect(&me, &eh, want, range)?;
             g.tuple = Some(t);
             g.eh = Some(eh);
             if a.sport == 0 {
@@ -1776,25 +1734,32 @@ impl TcpSock {
                 ad.daddr = daddr;
                 ad.dport = dport;
             }
+            g.ss = Ss::Connecting;
             self.sk.clear_shutdown();
             // A new connection starts with no pending error (Linux
             // tcp_connect_init)
             self.sk.store_err(0);
             let mut c = cfg(&self.sk.net);
             c.syn_retries = self.syncnt(&g.cb.opts);
-            let mut cb = TcpCb::write_box(cb_slot, c, Arc::clone(&self.live));
+            let net = Arc::clone(&self.sk.net.tcp_net);
+            let mut cb = TcpCb::write_box(cb_slot, c, Arc::clone(&self.live), net);
             cb.mib = Some(Arc::clone(&self.sk.net.mib));
-            cb.net = Some(Arc::clone(&self.sk.net.tcp_net));
             cb.opts = g.cb.opts;
             cb.ext_hdr_len = ip_opt.map_or(0, |o| u32::from(o.m.optlen));
             (cb.rcvbuf, cb.sndbuf, cb.userlocks) = (g.cb.rcvbuf, g.cb.sndbuf, g.cb.userlocks);
+            // Writers may wait across a disconnect by another thread
+            cb.write_pending = g.cb.write_pending;
             g.cb = cb;
             let o = Open {
                 iss: isn(&t),
                 ts_off: ts_off(&t),
                 mss: rt.mtu.saturating_sub(cb::HDRS),
+                gso: gso_max(&rt.dev),
             };
             g.cb.connect_init(o, now_ms());
+            if let Some(r) = reuse {
+                g.cb.tw_reuse(&r);
+            }
             Ok(())
         }
     }
@@ -1897,9 +1862,9 @@ impl TcpSock {
     /// Linux tcp_sendmsg_fastopen: with TFO_CLIENT_ENABLE, connect
     /// carrying the first bytes of `m` in the SYN (or send the SYN a
     /// TCP_FASTOPEN_CONNECT connect deferred), then wait for the
-    /// connection unless non-blocking (__inet_stream_connect with
-    /// is_sendmsg). Returns the bytes the SYN took and the connect's
-    /// result
+    /// connection unless non-blocking (__inet_stream_connect, whose
+    /// SS_CONNECTING is EINPROGRESS here). Returns the bytes the SYN took
+    /// and the connect's result
     fn sendmsg_fastopen(
         &self,
         g: &mut Guard<'_>,
@@ -1918,14 +1883,14 @@ impl TcpSock {
             return (0, Err(KernelError::AlreadyInProgress));
         }
         g.fastopen_req = true;
-        let mut out = Out::default();
+        let mut out = self.out();
         let mut copied = 0;
         let r = if g.cb.defer_connect {
             copied = self.syn_data(g, &mut out, m);
             Err(KernelError::InProgress)
         } else {
-            match g.cb.state {
-                TcpState::Closed if !g.connecting => {
+            match g.ss {
+                Ss::Unconnected if g.cb.state == TcpState::Closed => {
                     let r = m
                         .addr
                         .as_deref()
@@ -1940,20 +1905,15 @@ impl TcpSock {
                         Err(e) => Err(e),
                     }
                 }
-                TcpState::SynSent | TcpState::SynReceived => Err(KernelError::AlreadyInProgress),
+                Ss::Connecting => Err(KernelError::InProgress),
+                Ss::Disconnecting => Err(KernelError::InvalidArgument),
                 _ => Err(KernelError::AlreadyConnected),
             }
         };
         self.finish(g, &mut out);
         let r = match r {
-            Err(KernelError::InProgress) if flags & MSG_DONTWAIT == 0 => {
-                let w = self.wait_connect(g);
-                g.connecting = false;
-                w
-            }
             Err(KernelError::InProgress) => {
-                g.connecting = true;
-                Err(KernelError::InProgress)
+                self.connect_end(g, KernelError::InProgress, flags & MSG_DONTWAIT != 0)
             }
             r => r,
         };
@@ -1971,12 +1931,14 @@ impl TcpSock {
         if f.ok {
             let space = g.cb.fastopen_prep(f.mss, m.data.len());
             let mut at = 0;
-            copied =
-                g.cb.send_with(space, |b| {
-                    let k = m.data.copy_at(at, b)?;
-                    at += k;
-                    Ok(k)
-                })
+            let fill = |b: &mut [u8]| {
+                let k = m.data.copy_at(at, b)?;
+                at += k;
+                Ok(k)
+            };
+            copied = current()
+                .task_frag
+                .with(|pf| g.cb.send_with(pf, space, fill))
                 .unwrap_or(0);
         }
         out.gfp = Gfp::KERNEL;
@@ -1985,74 +1947,85 @@ impl TcpSock {
         copied
     }
 
-    /// __inet_stream_connect's part as the owner: the result now, or
-    /// None to wait for the handshake
-    fn connect_locked(
+    /// Linux __inet_stream_connect's switch on sock->state: the result,
+    /// or with a handshake under way the errno for a caller that does
+    /// not wait for its end
+    fn connect_start(
         &self,
         g: &mut Inner,
         out: &mut Out,
         a: &[u8],
-        nonblock: bool,
-    ) -> Option<Result<(), KernelError>> {
-        let state = g.cb.state;
-        if g.cb.defer_connect {
-            // SS_CONNECTING with DEFER_CONNECT: EISCONN
-            return Some(Err(KernelError::AlreadyConnected));
-        }
-        if matches!(state, TcpState::SynSent | TcpState::SynReceived) {
-            return nonblock.then_some(Err(KernelError::AlreadyInProgress));
-        }
-        // The outcome of an earlier non-blocking connect
-        if g.connecting {
-            g.connecting = false;
-            return Some(match state {
-                TcpState::Closed => {
-                    Err(self.sk.take_err().unwrap_or(KernelError::ConnectionAborted))
+    ) -> Result<KernelError, Result<(), KernelError>> {
+        match g.ss {
+            Ss::Disconnecting => Err(Err(KernelError::InvalidArgument)),
+            Ss::Connected => Err(Err(KernelError::AlreadyConnected)),
+            Ss::Connecting if g.cb.defer_connect => Err(Err(KernelError::AlreadyConnected)),
+            Ss::Connecting => Ok(KernelError::AlreadyInProgress),
+            Ss::Unconnected if g.cb.state != TcpState::Closed => {
+                Err(Err(KernelError::AlreadyConnected))
+            }
+            Ss::Unconnected => {
+                af_inet::sin_parse(a, false)
+                    .and_then(|(daddr, dport)| self.start_connect(g, daddr, dport))
+                    .map_err(Err)?;
+                // Deferred: connected as far as the caller sees (Linux:
+                // DEFER_CONNECT returns 0)
+                if self.connect_syn(g, out) {
+                    return Err(Ok(()));
                 }
-                _ => Ok(()),
-            });
-        }
-        if state != TcpState::Closed {
-            return Some(Err(KernelError::AlreadyConnected));
-        }
-        let r = af_inet::sin_parse(a, false)
-            .and_then(|(daddr, dport)| self.start_connect(g, daddr, dport));
-        match r {
-            Err(e) => Some(Err(e)),
-            // Deferred: connected as far as the caller sees (Linux
-            // __inet_stream_connect: DEFER_CONNECT returns 0)
-            Ok(()) if self.connect_syn(g, out) => {
-                g.connecting = true;
-                Some(Ok(()))
+                Ok(KernelError::InProgress)
             }
-            Ok(()) if nonblock => {
-                g.connecting = true;
-                Some(Err(KernelError::InProgress))
-            }
-            Ok(()) => None,
         }
     }
 
-    /// Wait for the handshake, the socket released while asleep (Linux
-    /// inet_wait_for_connect): send timeout -> EINPROGRESS; failure ->
-    /// the socket error or ECONNABORTED
-    fn wait_connect(&self, g: &mut Guard<'_>) -> Result<(), KernelError> {
-        let timeo = self.sk.snd_timeo(false);
-        let r = g.unlocked(|| {
-            dev::netif_rx_flush_local();
-            self.sk.wait(timeo, || {
-                !matches!(self.state(), TcpState::SynSent | TcpState::SynReceived)
-            })
-        });
-        match r {
-            Err(KernelError::WouldBlock) => return Err(KernelError::InProgress),
-            Err(e) => return Err(e),
-            Ok(_) => {}
+    /// The rest of Linux __inet_stream_connect: wait for the handshake
+    /// (inet_wait_for_connect), the socket released while asleep.
+    /// `pending` if it is still under way without time left, and so is
+    /// the connect after a signal: a later call takes it up again. A
+    /// connection that failed leaves the socket disconnected, its error
+    /// (or ECONNABORTED) returned.
+    fn connect_end(
+        &self,
+        g: &mut Guard<'_>,
+        pending: KernelError,
+        nonblock: bool,
+    ) -> Result<(), KernelError> {
+        let busy = |s: TcpState| matches!(s, TcpState::SynSent | TcpState::SynReceived);
+        if busy(g.cb.state) {
+            let timeo = self.sk.snd_timeo(nonblock);
+            if timeo == 0 {
+                // The socket is not released in between
+                return Err(pending);
+            }
+            let dis = g.disconnects;
+            // Linux's writebias: the rest of a Fast Open sendmsg's data
+            // follows
+            let bias = u32::from(g.fastopen_req);
+            g.cb.write_pending += bias;
+            let r = g.unlocked(|| {
+                dev::netif_rx_flush_local();
+                self.sk.wait(timeo, || !busy(self.state()))
+            });
+            g.cb.write_pending -= bias;
+            match r {
+                Err(KernelError::WouldBlock) => return Err(pending),
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
+            if dis != g.disconnects {
+                return Err(KernelError::BrokenPipe);
+            }
         }
-        if g.cb.state == TcpState::Closed {
-            return Err(self.sk.take_err().unwrap_or(KernelError::ConnectionAborted));
+        if g.cb.state != TcpState::Closed {
+            g.ss = Ss::Connected;
+            return Ok(());
         }
-        Ok(())
+        let e = self.sk.take_err().unwrap_or(KernelError::ConnectionAborted);
+        let mut out = self.out();
+        self.disconnect_locked(g, &mut out);
+        self.finish(g, &mut out);
+        self.reset_addrs();
+        Err(e)
     }
 
     /// Readers can stop waiting: more than `more_than` bytes queued, or
@@ -2089,14 +2062,12 @@ impl TcpSock {
     }
 
     fn listen_stop(&self, mut q: Accept) {
-        while q.syn.pop_front().is_some() {}
         while let Some(c) = q.ready.pop_front() {
             // Unaccepted, so never owned (Linux WARN_ON
             // sock_owned_by_user): its slock (bh_lock_sock(child))
             let mut b = c.lock.bh_lock();
             if let Some(g) = c.bh_get(&mut b) {
-                let mut out = Out::default();
-                g.parent = None;
+                let mut out = c.out();
                 orphan(g);
                 g.cb.disconnect(&mut out);
                 c.finish(g, &mut out);
@@ -2114,7 +2085,7 @@ impl TcpSock {
     /// tcp_disconnect's part under the socket lock: stop listening (its
     /// unaccepted children aborted as the owner, Linux
     /// inet_csk_listen_stop under lock_sock), abort, clear the shutdown
-    /// bits and the connecting state, report the error (ECONNRESET for a
+    /// bits and the connect state, report the error (ECONNRESET for a
     /// connection; the report comes anyway)
     fn disconnect_locked(&self, g: &mut Inner, out: &mut Out) {
         if g.cb.state == TcpState::Listen {
@@ -2132,7 +2103,8 @@ impl TcpSock {
         g.cb.disconnect(out);
         out.shut = 0;
         self.sk.clear_shutdown();
-        g.connecting = false;
+        g.ss = Ss::Unconnected;
+        g.disconnects = g.disconnects.wrapping_add(1);
         // Linux tcp_disconnect
         self.sk.set_peek_off(-1);
     }
@@ -2141,6 +2113,12 @@ impl TcpSock {
     /// and the connection's addresses
     fn disconnect_done(&self) {
         dev::netif_rx_flush_local();
+        self.reset_addrs();
+    }
+
+    /// The peer gone, and the local address if bind() did not fix it
+    /// (Linux tcp_disconnect: inet_dport, inet_bhash2_reset_saddr)
+    fn reset_addrs(&self) {
         let mut ad = self.inet.addr.lock();
         ad.daddr = Ipv4Addr::default();
         ad.dport = 0;
@@ -2150,15 +2128,20 @@ impl TcpSock {
         }
     }
 
-    /// Wait for the close handshake up to SO_LINGER seconds (Linux
-    /// sk_stream_wait_close); an exiting task does not wait (Linux
-    /// inet_release: no linger time under PF_EXITING)
-    fn linger_wait(&self) {
-        let secs = match self.sk.linger() {
-            Some(s) if s != 0 && !crate::task::exit::current_exiting() => s,
-            _ => return,
-        };
-        let ns = u64::from(secs) * 1_000_000_000;
+    /// SO_LINGER's time in ns, if close() waits; an exiting task does
+    /// not (Linux inet_release: no linger time under PF_EXITING)
+    fn linger_time(&self) -> Option<u64> {
+        match self.sk.linger() {
+            Some(s) if s != 0 && !crate::task::exit::current_exiting() => {
+                Some(s.saturating_mul(1_000_000_000))
+            }
+            _ => None,
+        }
+    }
+
+    /// Wait for the close handshake up to `ns` (Linux
+    /// sk_stream_wait_close), the socket not an orphan yet
+    fn linger_wait(&self, ns: u64) {
         let _ = self.sk.wait(ns, || {
             !matches!(
                 self.state(),
@@ -2187,6 +2170,24 @@ impl TcpSock {
         let _ = s.timer_fired();
     }
 
+    /// Linux tcp_compressed_ack_kick
+    fn compressed_ack_timer(s: Arc<TcpSock>) {
+        let _ = s.timer_fired();
+    }
+
+    /// The due work, by the sysctls as they are now: a connection that
+    /// hears nothing only runs from here, and changes such as
+    /// tcp_mtu_probing or tcp_retries2 are meant for it too
+    fn run_timers(&self, g: &mut Inner, now: u64, out: &mut Out) {
+        let mut c = cfg(&self.sk.net);
+        c.syn_retries = self.syncnt(&g.cb.opts);
+        if g.cb.opts.syncnt != 0 {
+            c.synack_retries = g.cb.opts.syncnt;
+        }
+        g.cb.cfg = c;
+        g.cb.on_timer(now, out);
+    }
+
     /// A timer fired (`ktimers/N`): the control block's due work runs
     /// now unless the socket is owned, else at the owner's release
     /// (Linux TCP_*_TIMER_DEFERRED); the timer's reference to the socket
@@ -2195,8 +2196,8 @@ impl TcpSock {
         let mut b = self.lock.bh_lock();
         match self.bh_get(&mut b) {
             Some(g) => {
-                let mut out = Out::default();
-                self.on_timer(g, now_ms(), &mut out);
+                let mut out = self.out();
+                self.run_timers(g, now_ms(), &mut out);
                 self.finish(g, &mut out);
                 true
             }
@@ -2206,19 +2207,9 @@ impl TcpSock {
             }
         }
     }
-
-    /// The control block's due timer work; a dead request is dropped
-    /// instead of resending its SYN-ACK (Linux reqsk_timer_handler)
-    fn on_timer(&self, g: &mut Inner, now: u64, out: &mut Out) {
-        if self.req_dead(g) {
-            g.cb.set_closed(out);
-        } else {
-            g.cb.on_timer(now, out);
-        }
-    }
 }
 
-/// Put a listener reference taken under one of its children's slocks:
+/// Put a listener reference taken under a Fast Open child's slock:
 /// a grace period later, so its last drop never runs nested under
 /// another socket's lock (a TCP socket's last drop runs in `rcuc/N`,
 /// as the tables' references do; Linux sock_put of rsk_listener)
@@ -2233,7 +2224,7 @@ impl SockHooks<Inner> for TcpSock {
         let Some(t) = seg_of(&skb).and_then(|s| tuple_of(&skb, &s)) else {
             return;
         };
-        let mut out = Out::default();
+        let mut out = self.out();
         // Linux sock_owned_by_user, as tcp_rcv_state_process sees it
         g.cb.owned = true;
         self.do_rcv(g, skb, t, now_ms(), &mut out);
@@ -2241,7 +2232,8 @@ impl SockHooks<Inner> for TcpSock {
         self.finish(g, &mut out);
     }
 
-    /// Linux tcp_release_cb, under `slock`: the timers that fired, an
+    /// Linux tcp_release_cb, under `slock`: sending that waited for room
+    /// in this host's queues, the timers that fired, an
     /// MTU reduction (tcp_v4_mtu_reduced) and the soft error left while
     /// owned; then the lockless view of the owner's work is published
     /// and the wakeups made. With no deferred work it still publishes
@@ -2253,14 +2245,16 @@ impl SockHooks<Inner> for TcpSock {
     fn release_cb(&self, g: &mut Inner, flags: u32) {
         // The release emptied the backlog and zeroed its length
         self.live.backlog_len.store(0, Ordering::Relaxed);
-        let mut out = Out::default();
+        let mut out = self.out();
         let now = now_ms();
-        if flags & deferred::TIMER != 0 {
-            self.on_timer(g, now, &mut out);
+        if flags & deferred::TSQ != 0 {
+            g.cb.tsq_write(now, &mut out);
         }
-        if flags & deferred::MTU != 0 && !matches!(g.cb.state, TcpState::Listen | TcpState::Closed)
-        {
-            g.cb.pmtu(self.mtu_info.load(Ordering::Relaxed), now, &mut out);
+        if flags & deferred::TIMER != 0 {
+            self.run_timers(g, now, &mut out);
+        }
+        if flags & deferred::MTU != 0 {
+            self.mtu_reduced(g, self.mtu_info.load(Ordering::Relaxed), now, &mut out);
         }
         if flags & deferred::ERR != 0 {
             g.cb.soft_err = KernelError::from_errno(self.err_soft.load(Ordering::Relaxed));
@@ -2286,7 +2280,7 @@ fn tuple_of(skb: &SkBuff, s: &Seg) -> Option<Tuple> {
 /// The header of a received segment, still at its data (Linux
 /// tcp_hdr and tcp_parse_options; it was checked by `tcp_rcv`)
 fn seg_of(skb: &SkBuff) -> Option<Seg> {
-    output::parse(skb.data()).map(|(s, _)| s)
+    output::parse_skb(skb).map(|(s, _)| s)
 }
 
 /// Receive a TCP segment (softnet or an inline loopback flush; thread
@@ -2301,23 +2295,26 @@ pub fn tcp_rcv(mut skb: Box<SkBuff>) {
     }
     let tcp = &net.mib.tcp;
     tcp.inc(TCP_MIB_INSEGS);
-    let b = skb.data();
-    if b.len() < output::HLEN {
+    if !skb.may_pull(output::HLEN) {
         return;
     }
-    if b[12] >> 4 < 5 {
+    let doff = skb.head()[12] >> 4;
+    if doff < 5 {
         // Linux bad_packet: doff below the header
         tcp.inc(TCP_MIB_INERRS);
         return;
     }
-    if output::checksum(saddr, daddr, b) != 0 {
+    if !skb.may_pull(usize::from(doff) * 4) {
+        return;
+    }
+    if !skb.csum_unnecessary() && output::checksum(saddr, daddr, skb.view()) != 0 {
         tcp.inc(TCP_MIB_CSUMERRORS);
         tcp.inc(TCP_MIB_INERRS);
         return;
     }
     // The control block from the header, which stays until TCP
     // processes the segment (Linux tcp_v4_fill_cb)
-    let Some((s, doff)) = output::parse(skb.data()) else {
+    let Some((s, doff)) = output::parse_skb(&skb) else {
         return;
     };
     let cb = skb.tcp_mut();
@@ -2337,8 +2334,12 @@ pub fn tcp_rcv(mut skb: Box<SkBuff>) {
     let now = now_ms();
     let skb = loop {
         match net.tcp.lookup(&t) {
-            // A dead request hands the segment back, dropped from ehash
-            Some(Ent::Sk(sk)) => match sk.rcv(skb, t, dev.as_ref()) {
+            Some(Ent::Sk(sk)) => {
+                sk.sk.incoming_cpu_update();
+                return sk.rcv(skb, t, dev.as_ref());
+            }
+            // A request that is over hands it back, gone from ehash
+            Some(Ent::Req(r)) => match r.rcv(skb, dev.as_ref()) {
                 Some(again) => skb = again,
                 None => return,
             },
@@ -2346,7 +2347,7 @@ pub fn tcp_rcv(mut skb: Box<SkBuff>) {
             // listener takes the tuple over, else the entry ACKs it
             // (Linux do_time_wait TCP_TW_SYN)
             Some(Ent::Tw(tw)) => match tw.rcv(skb, now) {
-                Some(skb) => match net.tcp.listener(daddr, t.lport, dif) {
+                Some(skb) => match net.tcp.listener(&t, dif) {
                     Some(l) => {
                         tw.kill();
                         return l.listen_rcv(skb, t, dev.as_ref());
@@ -2361,7 +2362,7 @@ pub fn tcp_rcv(mut skb: Box<SkBuff>) {
             None => break skb,
         }
     };
-    if let Some(l) = net.tcp.listener(daddr, t.lport, dif) {
+    if let Some(l) = net.tcp.listener(&t, dif) {
         return l.listen_rcv(skb, t, dev.as_ref());
     }
     // No socket: reset (never answer a RST)
@@ -2398,14 +2399,19 @@ pub fn tcp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
     let s = match net.tcp.lookup(&t) {
         Some(Ent::Sk(s)) => s,
         Some(Ent::Tw(_)) => return,
+        Some(Ent::Req(r)) => return r.err(e, seq),
         None => {
             // Linux tcp_v4_err: no socket for it
             net.mib.icmp.inc(ICMP_MIB_INERRORS);
             return;
         }
     };
-    let pmtudisc = s.inet.pmtudisc();
-    let Some((err, _)) = e.errno(pmtudisc) else {
+    if e.redirect() {
+        return s.redirected(seq, e);
+    }
+    // Frag needed teaches the route even for a socket that does no path
+    // MTU discovery (IP_PMTUDISC_DONT)
+    let Some((err, _)) = e.errno(pmtu::WANT) else {
         return;
     };
     let recverr = s.inet.flag(ipf::RECVERR);
@@ -2420,8 +2426,8 @@ pub fn tcp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
     let mut b = s.lock.bh_lock();
     match s.bh_get(&mut b) {
         Some(g) => {
-            let mut out = Out::default();
-            queue(s.err_rcv(g, seq, e.info, err, recverr, &mut out));
+            let mut out = s.out();
+            queue(s.err_rcv(g, seq, e, err, recverr, &mut out));
             s.finish(g, &mut out);
         }
         None => queue(s.err_owned(&mut b, seq, e.info, err)),
@@ -2429,35 +2435,69 @@ pub fn tcp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
 }
 
 impl TcpSock {
+    /// A redirect about segment `seq`, no error (Linux tcp_v4_err's
+    /// do_redirect): the route learns it once `slock` is dropped, as the
+    /// socket caches none. Nothing while a task owns the socket.
+    fn redirected(&self, seq: u32, e: &IcmpErr<'_>) {
+        let mut b = self.lock.bh_lock();
+        let ours = match self.bh_get(&mut b) {
+            Some(g) => self.err_fits(g, seq),
+            None => {
+                self.sk.net.mib.net.inc(LINUX_MIB_LOCKDROPPEDICMPS);
+                false
+            }
+        };
+        drop(b);
+        if ours {
+            self.inet.update_route(&self.sk, e);
+        }
+    }
+
+    /// An error quoting `seq` is about a segment in flight; one outside
+    /// the window is counted
+    fn err_fits(&self, g: &Inner, seq: u32) -> bool {
+        // Nothing sent yet: no error is about it
+        if g.cb.state == TcpState::Closed || g.cb.defer_connect {
+            return false;
+        }
+        let ok = g.cb.state == TcpState::Listen || cb::between(seq, g.cb.snd_una, g.cb.snd_max);
+        if !ok {
+            self.sk.net.mib.net.inc(LINUX_MIB_OUTOFWINDOWICMPS);
+        }
+        ok
+    }
+
     /// tcp_v4_err on an unowned socket (`slock` held): true if the
-    /// handshake failed with `err`
+    /// handshake failed with `err`, what `e` means here
     fn err_rcv(
         &self,
         g: &mut Inner,
         seq: u32,
-        info: u32,
+        e: &IcmpErr<'_>,
         err: KernelError,
         recverr: bool,
         out: &mut Out,
     ) -> bool {
-        if g.cb.state == TcpState::Closed {
+        if !self.err_fits(g, seq) {
             return false;
         }
-        if g.cb.state != TcpState::Listen && !cb::between(seq, g.cb.snd_una, g.cb.snd_max) {
-            self.sk.net.mib.net.inc(LINUX_MIB_OUTOFWINDOWICMPS);
+        if e.frag_needed() {
+            if self.inet.accept_pmtu() {
+                self.mtu_reduced(g, e.info, now_ms(), out);
+            }
             return false;
         }
-        if err == KernelError::MessageTooLong {
-            g.cb.pmtu(info, now_ms(), out);
-            return false;
+        // RFC 6069 (Linux tcp_ld_RTO_revert)
+        let unreach = e.ty == icmp_type::DEST_UNREACH && e.code <= code::HOST_UNREACH;
+        if unreach && g.cb.state.synced() {
+            // In the handshake the error ends the connection just below
+            g.cb.rto_revert(seq, now_ms(), out);
+            if g.cb.state == TcpState::Closed {
+                return false;
+            }
         }
         match g.cb.state {
             TcpState::SynSent | TcpState::SynReceived => {
-                if g.parent.is_some() {
-                    // A listener's child: drop it quietly (Linux tcp_req_err)
-                    g.cb.set_closed(out);
-                    return false;
-                }
                 g.cb.fail(err, out);
                 return true;
             }
@@ -2478,7 +2518,7 @@ impl TcpSock {
             mib.inc(LINUX_MIB_LOCKDROPPEDICMPS);
         }
         let state = self.state();
-        if state == TcpState::Closed {
+        if state == TcpState::Closed || self.snap.defer.load(Ordering::Acquire) {
             return false;
         }
         let una = self.snap.snd_una.load(Ordering::Acquire);
@@ -2488,7 +2528,7 @@ impl TcpSock {
             return false;
         }
         if err == KernelError::MessageTooLong {
-            if state != TcpState::Listen {
+            if state != TcpState::Listen && self.inet.accept_pmtu() {
                 self.mtu_info.store(info, Ordering::Relaxed);
                 b.defer(deferred::MTU);
             }
@@ -2531,7 +2571,7 @@ fn recv_some(
 ) -> Result<usize, KernelError> {
     let peek = flags & MSG_PEEK != 0;
     let want = m.data.len() - copied;
-    let mut out = Out::default();
+    let mut out = s.out();
     let r = if flags & MSG_TRUNC != 0 {
         g.cb.recv_with(skip, want, !peek, |d| Ok(d.len()), &mut out)
     } else {
@@ -2633,6 +2673,11 @@ fn recv_wait(
             return Ok(false);
         }
     } else {
+        // Linux SOCK_DONE: after the peer's FIN the end of the data comes
+        // before an error
+        if g.cb.fin_rcvd {
+            return Ok(false);
+        }
         if err && let Some(e) = s.sk.take_err() {
             return Err(e);
         }
@@ -2681,12 +2726,15 @@ fn wait_connected(s: &TcpSock, g: &mut Guard<'_>, timeo: &mut u64) -> Result<(),
             TcpState::SynReceived if g.cb.tfo => return Ok(()),
             TcpState::SynSent | TcpState::SynReceived => {
                 let t = *timeo;
-                *timeo = g.unlocked(|| {
+                g.cb.write_pending += 1;
+                let r = g.unlocked(|| {
                     dev::netif_rx_flush_local();
                     s.sk.wait(t, || {
                         !matches!(s.state(), TcpState::SynSent | TcpState::SynReceived)
                     })
-                })?;
+                });
+                g.cb.write_pending -= 1;
+                *timeo = r?;
             }
             _ => return Err(s.sk.take_err().unwrap_or(KernelError::BrokenPipe)),
         }
@@ -2777,16 +2825,18 @@ fn send_some(
     }
     let total = m.data.len();
     let mut at = sent;
-    let n = g.cb.send_with(total - sent, |b| {
+    let fill = |b: &mut [u8]| {
         let k = m.data.copy_at(at, b)?;
         at += k;
         Ok(k)
-    })?;
-    let mut out = Out::default();
-    if n > 0 && sent + n == total && flags & MSG_MORE != 0 {
-        g.cb.output_more(now_ms(), &mut out);
-    } else if n > 0 {
-        g.cb.output(now_ms(), &mut out);
+    };
+    let n = current()
+        .task_frag
+        .with(|pf| g.cb.send_with(pf, total - sent, fill))?;
+    let mut out = s.out();
+    if n > 0 {
+        let more = sent + n == total && flags & MSG_MORE != 0;
+        g.cb.push(now_ms(), more, &mut out);
     }
     let no_mem = n == 0 && g.cb.memory_free();
     s.finish(g, &mut out);
@@ -2853,6 +2903,18 @@ fn sendmsg_locked(
 // ProtoOps
 // ============================================================================
 
+impl crate::net::wmem::SkbSock for TcpSock {
+    fn sk(&self) -> &Sock {
+        &self.sk
+    }
+
+    /// Linux tcp_wfree: writers do not wait for it, but for the send
+    /// queues, which only ACKs empty (SOCK_USE_WRITE_QUEUE)
+    fn wfree(&self) {
+        self.tsq_wfree();
+    }
+}
+
 impl ProtoOps for TcpSock {
     fn as_any(&self) -> &dyn Any {
         self
@@ -2865,13 +2927,21 @@ impl ProtoOps for TcpSock {
     /// Last close (Linux tcp_close)
     fn release(&self) {
         let linger0 = self.sk.linger() == Some(0);
+        let linger = self.linger_time();
+        // The linger time over (Linux adjudge_to_death)
+        let adjudge = |g: &mut Inner, out: &mut Out| {
+            orphan(g);
+            g.cb.adjudge(now_ms(), out);
+            if g.cb.state == TcpState::Closed {
+                out.done = true;
+            }
+        };
         self.step(|g, out| {
             // As the owner, as every write of the shutdown bits (Linux
             // __tcp_close under lock_sock)
             self.sk.set_shutdown(SHUTDOWN_MASK);
-            g.cb.orphan = true;
-            g.orphan.get_or_insert_with(mem::Orphan::new);
             if g.cb.state == TcpState::Listen {
+                orphan(g);
                 self.sk.set_flag(sf::ACCEPTCONN, false);
                 self.sk
                     .net
@@ -2886,13 +2956,17 @@ impl ProtoOps for TcpSock {
                 }
                 return;
             }
-            g.cb.close(linger0, now_ms(), out);
-            if g.cb.state == TcpState::Closed {
-                out.done = true;
+            g.cb.close_start(linger0, now_ms(), out);
+            if linger.is_none() {
+                adjudge(g, out);
             }
         });
         dev::netif_rx_flush_local();
-        self.linger_wait();
+        if let Some(ns) = linger {
+            self.linger_wait(ns);
+            self.step(adjudge);
+            dev::netif_rx_flush_local();
+        }
     }
 
     /// Linux inet_bind for TCP
@@ -2937,25 +3011,19 @@ impl ProtoOps for TcpSock {
         Ok(())
     }
 
-    /// Linux __inet_stream_connect, as the owner: the state checks, the
-    /// start and SS_CONNECTING; the wait releases the socket while
-    /// asleep
+    /// Linux __inet_stream_connect under lock_sock
     fn connect(&self, a: &[u8], nonblock: bool) -> Result<(), KernelError> {
         if af_inet::sa_family(a)? == AF_UNSPEC {
             self.disconnect();
             return Ok(());
         }
         let mut g = self.lock_sock();
-        let mut out = Out::default();
-        let next = self.connect_locked(&mut g, &mut out, a, nonblock);
+        let mut out = self.out();
+        let next = self.connect_start(&mut g, &mut out, a);
         self.finish(&mut g, &mut out);
         let r = match next {
-            Some(r) => r,
-            None => {
-                let r = self.wait_connect(&mut g);
-                g.connecting = false;
-                r
-            }
+            Ok(pending) => self.connect_end(&mut g, pending, nonblock),
+            Err(r) => r,
         };
         drop(g);
         dev::netif_rx_flush_local();
@@ -2976,30 +3044,21 @@ impl ProtoOps for TcpSock {
                 }
                 return Ok(());
             }
-            TcpState::Closed if g.tuple.is_none() => {}
+            // Linux inet_listen: SS_UNCONNECTED only
+            TcpState::Closed if g.ss == Ss::Unconnected && g.tuple.is_none() => {}
             _ => return Err(KernelError::InvalidArgument),
         }
-        let a = self.inet.get();
-        if a.sport == 0 {
-            let range = self.sk.net.port_range.get();
-            let p = self
-                .sk
-                .net
-                .tcp
-                .bind(&me, &self.bind_info(a.rcv_saddr), 0, range)?;
-            g.bound = true;
-            self.inet.addr.lock().sport = p;
-        } else if !self
-            .sk
-            .net
-            .tcp
-            .can_listen(&me, &self.bind_info(a.rcv_saddr), a.sport)
-        {
-            return Err(KernelError::AddressInUse);
+        // Linux inet_csk_listen_start: a listener to other sockets'
+        // conflict checks before its own, so of two that share the port
+        // at most one listens
+        self.sk.set_flag(sf::ACCEPTCONN, true);
+        let claimed = self.listen_port(&me, &mut g);
+        if claimed.is_err() {
+            self.sk.set_flag(sf::ACCEPTCONN, false);
+            return claimed;
         }
         *self.queue.lock() = Some(Accept {
             backlog,
-            syn: OwnedList::new(),
             ready: OwnedList::new(),
             tfo_qlen: 0,
             tfo_rst: alloc::collections::VecDeque::new(),
@@ -3015,14 +3074,19 @@ impl ProtoOps for TcpSock {
             self.sk.net.tcp.fastopen_init_key_once();
         }
         g.cb.state = TcpState::Listen;
-        self.sk.set_flag(sf::ACCEPTCONN, true);
         // The options children copy, set before the listener can be
         // found: a SYN backlogged while this call owns the socket is
         // answered at its release, before `apply` would copy them
         // (Linux tcp_conn_request reads the listener itself)
         *self.listen_opts.lock() = g.cb.opts;
         let port = self.inet.get().sport;
-        self.sk.net.tcp.listen_add(port, me);
+        if let Err(e) = self.sk.net.tcp.listen_add(&me) {
+            // Linux inet_csk_listen_start: closed, its port kept
+            g.cb.state = TcpState::Closed;
+            self.sk.set_flag(sf::ACCEPTCONN, false);
+            drop(self.take_queue());
+            return Err(e);
+        }
         // Debug and LOCKDEP builds: a listener owns its port in bhash.
         // Checked here, as the owner (a close cannot race it), not on
         // the lockless SYN path, where one can
@@ -3050,6 +3114,11 @@ impl ProtoOps for TcpSock {
                 c
             });
             if let Some(c) = c {
+                // Linux __inet_accept, sock_graft
+                let mut g = c.lock_sock();
+                g.ss = Ss::Connected;
+                g.cb.unaccepted = false;
+                drop(g);
                 return Ok(c);
             }
             if self.state() != TcpState::Listen {
@@ -3122,6 +3191,8 @@ impl ProtoOps for TcpSock {
             // write() in order for kernel to generate SYN+data"
             mask |= POLLOUT | POLLWRNORM;
         }
+        // Read last, after the state and shutdown bits (Linux tcp_poll:
+        // "Coupled with smp_wmb() in tcp_done_with_error()")
         if self.sk.err_pending() {
             mask |= POLLERR;
         }
@@ -3150,27 +3221,38 @@ impl ProtoOps for TcpSock {
     /// shutdown change as the owner
     fn shutdown(&self, how: i32) -> Result<(), KernelError> {
         let bits = shut_bits(how)?;
-        let (r, q) = self.step(|g, out| match g.cb.state {
-            TcpState::Closed => {
-                self.sk.or_shutdown(bits);
-                (Err(KernelError::NotConnected), false)
+        let (r, q) = self.step(|g, out| {
+            // Linux inet_shutdown
+            if g.ss == Ss::Connecting {
+                g.ss = match g.cb.state {
+                    TcpState::SynSent | TcpState::SynReceived | TcpState::Closed => {
+                        Ss::Disconnecting
+                    }
+                    _ => Ss::Connected,
+                };
             }
-            // Linux: a listener stops listening on SHUT_RD, a SYN_SENT
-            // socket goes back to unconnected (disconnect)
-            TcpState::Listen if bits & RCV_SHUTDOWN == 0 => (Ok(()), false),
-            TcpState::Listen | TcpState::SynSent => {
-                self.disconnect_locked(g, out);
-                (Ok(()), true)
-            }
-            _ => {
-                self.sk.or_shutdown(bits);
-                if bits & RCV_SHUTDOWN != 0 {
-                    g.cb.rcv_shut = true;
+            match g.cb.state {
+                TcpState::Closed => {
+                    self.sk.or_shutdown(bits);
+                    (Err(KernelError::NotConnected), false)
                 }
-                if bits & SEND_SHUTDOWN != 0 {
-                    g.cb.shutdown_wr(now_ms(), out);
+                // Linux: a listener stops listening on SHUT_RD, a SYN_SENT
+                // socket goes back to unconnected (disconnect)
+                TcpState::Listen if bits & RCV_SHUTDOWN == 0 => (Ok(()), false),
+                TcpState::Listen | TcpState::SynSent => {
+                    self.disconnect_locked(g, out);
+                    (Ok(()), true)
                 }
-                (Ok(()), false)
+                _ => {
+                    self.sk.or_shutdown(bits);
+                    if bits & RCV_SHUTDOWN != 0 {
+                        g.cb.rcv_shut = true;
+                    }
+                    if bits & SEND_SHUTDOWN != 0 {
+                        g.cb.shutdown_wr(now_ms(), out);
+                    }
+                    (Ok(()), false)
+                }
             }
         });
         if q {
@@ -3219,6 +3301,15 @@ impl ProtoOps for TcpSock {
 
     fn has_set_peek_off(&self) -> bool {
         true
+    }
+
+    fn set_incoming_cpu(&self, val: i32) {
+        let _g = self.lock_sock();
+        if self.reuse.is_none() {
+            return self.sk.set_incoming_cpu(val);
+        }
+        self.reuse
+            .set_incoming_cpu(self, val, &sock_reuseport::lock());
     }
 }
 
@@ -3370,7 +3461,7 @@ impl TcpSock {
         let g = self.lock_sock();
         let o = &g.cb.opts;
         let v = match opt {
-            TCP_INFO => return Ok(OptOut::Bytes(info::tcp_info(&g.cb, now_ms()))),
+            TCP_INFO => return Ok(OptOut::Bytes(self.info(&g))),
             TCP_CONGESTION => {
                 let mut b = alloc::vec![0u8; cong::NAME_MAX];
                 let name = g.cb.cong.name().as_bytes();

@@ -1,8 +1,8 @@
 //! Storage stack
 //!
 //! Block layer (bios, blk-mq-lite, disks, partitions). Block and SCSI drivers
-//! (`brd`, `scsi_mod`, `sd_mod`, `sg`) live exclusively in loadable `.ko`
-//! modules under `modules/`.
+//! (`brd`, `scsi`) live exclusively in loadable `.ko` modules under
+//! `modules/`.
 
 pub mod blk_mq;
 pub mod blkdev;

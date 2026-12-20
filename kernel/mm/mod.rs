@@ -40,6 +40,7 @@ pub mod mremap;
 pub mod oom_kill;
 pub mod page;
 pub mod page_alloc;
+pub mod page_frag;
 pub mod pagewalk;
 pub mod pgdat;
 pub mod pgtable;

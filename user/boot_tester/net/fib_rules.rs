@@ -17,7 +17,10 @@
 //!   families' rules are ignored); a strict dump with a non-zero table
 //!   in the header is EINVAL
 
-use hk_syscall::{CLONE_NEWNET, sys_exit, sys_fork, sys_setsockopt, sys_unshare};
+use hk_syscall::{
+    CLONE_NEWNET, NETLINK_ADD_MEMBERSHIP, NETLINK_GET_STRICT_CHK, SO_MARK, sys_exit, sys_fork,
+    sys_setsockopt, sys_unshare,
+};
 
 use crate::harness::{T, fail_num, pass};
 use crate::helpers::{host_mode, println, skip};
@@ -61,7 +64,7 @@ fn test_rule_dump() {
     } else if code == 2 && host_mode() {
         skip(b"NL_RULE_DUMP", b"unshare(CLONE_NEWNET) not permitted");
     } else if code != 1 {
-        fail_num(b"NL_RULE_DUMP:FAIL status=", st as i64);
+        fail_num(b"NL_RULE_DUMP:FAIL status=", i64::from(st));
     }
 }
 
@@ -118,23 +121,23 @@ fn rule_dump() -> bool {
         return false;
     };
     let (n, seen, bad) = dump(&mut nl, AF_INET);
-    t.eq(b"inet dump", n as i64, 3);
+    t.eq(b"inet dump", i64::from(n), 3);
     t.eq(b"inet rules", seen as i64, 3);
     t.eq(b"inet rule differs", bad as i64, 0);
     let (n, seen, bad) = dump(&mut nl, AF_UNSPEC);
-    t.ok(b"unspec dump", n >= 3, n as i64);
+    t.ok(b"unspec dump", n >= 3, i64::from(n));
     t.eq(b"unspec inet rules", seen as i64, 3);
     t.eq(b"unspec rule differs", bad as i64, 0);
     // Strict checking: only the family may be set
     let one: i32 = 1;
-    let p1 = &one as *const i32 as *const u8;
-    sys_setsockopt(nl.fd, SOL_NETLINK, NETLINK_GET_STRICT_CHK, p1, 4);
+
+    sys_setsockopt(nl.fd, NETLINK_GET_STRICT_CHK, &one);
     let hdr = [AF_INET, 0, 0, 0, RT_TABLE_MAIN, 0, 0, 0, 0, 0, 0, 0];
     let mut r = Req::new(RTM_GETRULE, 0, &hdr);
     let n = nl.dump(&mut r, &mut |_| {});
-    t.eq(b"strict table", n as i64, EINVAL);
+    t.eq(b"strict table", i64::from(n), EINVAL);
     let (n, seen, _) = dump(&mut nl, AF_INET);
-    t.eq(b"strict dump", n as i64, 3);
+    t.eq(b"strict dump", i64::from(n), 3);
     t.eq(b"strict rules", seen as i64, 3);
     // The parent reports success
     !t.failed()
@@ -144,7 +147,7 @@ const RTM_DELRULE: u16 = 33;
 const RTNLGRP_IPV4_RULE: i32 = 8;
 const FRA_DST: u16 = 1;
 const FRA_SRC: u16 = 2;
-const FRA_IIFNAME: u16 = 3;
+pub const FRA_IIFNAME: u16 = 3;
 const FRA_GOTO: u16 = 4;
 const FRA_OIFNAME: u16 = 17;
 const FRA_FWMARK: u16 = 10;
@@ -170,14 +173,14 @@ fn run_engine_tests() {
 }
 
 /// struct fib_rule_hdr
-fn frh(src_len: u8, dst_len: u8, table: u8, action: u8) -> [u8; 12] {
+pub fn frh(src_len: u8, dst_len: u8, table: u8, action: u8) -> [u8; 12] {
     [
         AF_INET, dst_len, src_len, 0, table, 0, 0, action, 0, 0, 0, 0,
     ]
 }
 
 /// RTM_NEWRULE / RTM_DELRULE: (header, priority, extra attributes)
-fn rule_req(ty: u16, flags: u16, h: [u8; 12], pref: u32, f: &dyn Fn(&mut Req)) -> Req {
+pub fn rule_req(ty: u16, flags: u16, h: [u8; 12], pref: u32, f: &dyn Fn(&mut Req)) -> Req {
     let mut r = Req::new(ty, flags, &h);
     r.u32(FRA_PRIORITY, pref);
     f(&mut r);
@@ -222,7 +225,7 @@ fn route_get_flags(nl: &mut Nl, dst: [u8; 4], src: Option<[u8; 4]>, flags: u32) 
         r.attr(RTA_SRC, &s);
     }
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut out = -10000;
     if n > 0 {
@@ -256,7 +259,7 @@ fn rule_event(sub: &Nl) -> (u16, u32) {
     if !wait_readable(sub.fd, 1000) {
         return (0, 0);
     }
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = sub.recv(buf, 0);
     let mut out = (0, 0);
     if n > 0 {
@@ -276,8 +279,8 @@ fn rule_engine(name: &'static [u8]) -> bool {
         return false;
     };
     let g = RTNLGRP_IPV4_RULE;
-    let p = &g as *const i32 as *const u8;
-    let r = sys_setsockopt(sub.fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, p, 4);
+
+    let r = sys_setsockopt(sub.fd, NETLINK_ADD_MEMBERSHIP, &g);
     t.eq(b"subscribe", r, 0);
     t.eq(b"lo up", i64::from(set_link_up(&mut nl, 1, true)), 0);
     let ip = [10, 20, 0, 1];
@@ -440,6 +443,7 @@ fn rule_engine(name: &'static [u8]) -> bool {
 /// NL_RULE_SOCKET, in a new network namespace
 fn run_socket_tests() {
     crate::net::rtnl_ack::in_netns(b"NL_RULE_SOCKET", rule_socket);
+    crate::net::rtnl_ack::in_netns(b"NL_RULE_IPPROTO", rule_ipproto);
 }
 
 /// A route `dst/plen` through lo in `table` preferring source `src`
@@ -463,7 +467,7 @@ fn udp_src(dst: [u8; 4], mark: u32) -> [u8; 4] {
     let fd = udp();
     if mark != 0 {
         let m = mark as i32;
-        sys_setsockopt(fd, 1, 36, &m as *const i32 as *const u8, 4);
+        sys_setsockopt(fd, SO_MARK, &m);
     }
     let src = if connect(fd, dst, 9) == 0 {
         name(fd).0
@@ -472,6 +476,57 @@ fn udp_src(dst: [u8; 4], mark: u32) -> [u8; 4] {
     };
     close(fd);
     src
+}
+
+/// The protocol rules see of a raw send: the socket's, but with
+/// IP_HDRINCL IPPROTO_RAW or an IP_PROTOCOL control message's (Linux
+/// raw_sendmsg)
+fn rule_ipproto(name: &'static [u8]) -> bool {
+    use crate::net::{sk, sockcm::send_cm_to};
+    use hk_syscall::{IP_HDRINCL, IP_PROTOCOL, IP_TTL, SOCK_RAW, SOL_IP, sys_socket};
+    const FRA_IP_PROTO: u16 = 22;
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        t.ok(b"open", false, 0);
+        return false;
+    };
+    let a = [10, 60, 0, 1];
+    t.eq(b"lo up", i64::from(set_link_up(&mut nl, 1, true)), 0);
+    let r = addr(&mut nl, true, 1, a, 32, NLM_F_CREATE);
+    t.eq(b"addr", i64::from(r), 0);
+    t.eq(b"route", src_route(&mut nl, [10, 70, 0, 0], 24, 254, a), 0);
+    let to = sk::sin([10, 70, 0, 5], 0);
+    let fd = sys_socket(i32::from(AF_INET), SOCK_RAW, 253) as i32;
+    let mut pkt = [0u8; 20];
+    (pkt[0], pkt[8], pkt[9]) = (0x45, 1, 253);
+    pkt[16..20].copy_from_slice(&[10, 70, 0, 5]);
+    // No packet is of protocol `proto` to a rule; then each is
+    for (pref, proto, own, hdr, hdr17) in [
+        (100, 17u8, 20, 20, EACCES),
+        (101, 255, 20, EACCES, EACCES),
+        (102, 253, EACCES, EACCES, EACCES),
+    ] {
+        let ce = NLM_F_CREATE | NLM_F_EXCL;
+        let f = |r: &mut Req| {
+            r.attr(FRA_IP_PROTO, &[proto]);
+        };
+        let mut r = rule_req(RTM_NEWRULE, ce, frh(0, 0, 0, FR_ACT_PROHIBIT), pref, &f);
+        t.eq(b"rule", i64::from(nl.ack(&mut r)), 0);
+        let mut go = |why: &[u8], hdrincl, ty, v: i32, want| {
+            t.eq(b"hdrincl", sk::setint(fd, IP_HDRINCL, hdrincl), 0);
+            let d = v.to_ne_bytes();
+            let r = send_cm_to(fd, &pkt, Some(to), (SOL_IP, ty), &d);
+            t.eq(why, r, want);
+        };
+        let (p, ttl) = (IP_PROTOCOL.name(), IP_TTL.name());
+        go(b"own", 0, ttl, 1, own);
+        go(b"own with message", 0, p, 17, own);
+        go(b"header", 1, ttl, 1, hdr);
+        go(b"header with message", 1, p, 17, hdr17);
+        go(b"header of another", 1, p, 18, 20);
+    }
+    sk::close(fd);
+    !t.failed()
 }
 
 /// Policy routing of a socket's traffic: an fwmark rule takes the

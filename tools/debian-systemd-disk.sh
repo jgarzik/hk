@@ -20,6 +20,7 @@
 set -euo pipefail
 
 TOP=$(cd "$(dirname "$0")/.." && pwd)
+. "$TOP/tools/image-work.sh"
 ARCH=${1:-$(uname -m)}
 case "$ARCH" in
     x86_64|amd64)   ARCH=x86_64;  DEB_ARCH=amd64 ;;
@@ -68,8 +69,7 @@ exec 9>"$CACHED_IMG.lock"
 flock 9
 if [ "${DEBIAN_NOCACHE:-0}" = 1 ] || [ ! -s "$CACHED_IMG" ]; then
     echo "debian-systemd-disk: building 768 MiB GPT systemd disk image ($DEB_ARCH, hash $HASH)..."
-    WORK=$(mktemp -d "${TMPDIR:-/tmp}/hk-debian-sd-disk.XXXXXX")
-    trap 'rm -rf "$WORK" "$CACHED_IMG.tmp"' EXIT
+    work_begin hk-debian-sd-disk "$CACHED_IMG"
 
     # 1. Partition 1: 36 MiB FAT32 ESP with /EFI/hk/sentinel.txt
     truncate -s 36M "$WORK/p1.vfat"
@@ -203,12 +203,12 @@ EOF
     dd if="$WORK/p2.swap" of="$CACHED_IMG.tmp" bs=1M seek=37 conv=notrunc status=none
     dd if="$WORK/p3.ext4" of="$CACHED_IMG.tmp" bs=1M seek=101 conv=notrunc status=none
     mv "$CACHED_IMG.tmp" "$CACHED_IMG"
-    rm -rf "$WORK"
-    trap - EXIT
+    work_end
 else
     echo "debian-systemd-disk: cached $CACHED_IMG"
 fi
 
 ln -sfn "$CACHED_IMG" "$OUT_IMG"
+cache_used "$CACHED_IMG"
 printf '%s\n' "$HASH" > "$TOP/target/debian/debian-systemd-disk-$ARCH.hash"
 echo "debian-systemd-disk: $OUT_IMG -> 768 MiB GPT (ESP+swap+ext4, hash $HASH)"

@@ -63,9 +63,18 @@ pub struct NetNamespace {
     /// The user namespace that owns it (Linux net->user_ns)
     pub user_ns: Arc<super::UserNamespace>,
 
-    /// Network devices in this namespace (registration = ifindex order;
-    /// Linux dev_base_head): read under RCU, changed under RTNL
+    /// Network devices in this namespace, by ascending ifindex (Linux
+    /// dev_base_head and dev_by_index, whose order dumps use): read under
+    /// RCU, changed under RTNL
     devices: RcuList<DevList>,
+
+    /// Counts the changes of `devices`, never 0 (Linux
+    /// net->dev_base_seq): written under RTNL, read by dumps
+    dev_base_seq: AtomicU32,
+
+    /// Counts the changes of the devices' IPv4 addresses (Linux
+    /// net->ipv4.dev_addr_genid): a lock-free counter
+    pub dev_addr_genid: AtomicU32,
 
     /// Next interface index (Linux dev_new_index; lo gets 1)
     next_ifindex: AtomicU32,
@@ -222,6 +231,7 @@ impl NetNamespace {
                 d.store(s.load(Ordering::Relaxed), Ordering::Relaxed);
             }
         }
+        ns.sysctl.inherit(&crate::net::init_net_ns().sysctl);
         Ok(Self::attach(ns, lo, nodes))
     }
 
@@ -262,6 +272,8 @@ impl NetNamespace {
             ns,
             user_ns,
             devices: RcuList::new(),
+            dev_base_seq: AtomicU32::new(1),
+            dev_addr_genid: AtomicU32::new(0),
             next_ifindex: AtomicU32::new(1),
             fib,
             nexthops: crate::net::inet::nexthop::NhTable::new(),
@@ -363,7 +375,7 @@ impl NetNamespace {
             .unwrap()
     }
 
-    /// This namespace's devices in registration order, while `g` is
+    /// This namespace's devices by ascending ifindex, while `g` is
     /// held (Linux for_each_netdev_rcu)
     pub fn devices_rcu<'a>(
         &'a self,
@@ -372,7 +384,7 @@ impl NetNamespace {
         self.devices.iter(g)
     }
 
-    /// References to this namespace's devices (registration order), for
+    /// References to this namespace's devices (by ascending ifindex), for
     /// work done per device outside RCU
     pub fn devices(&self) -> Vec<Arc<NetDevice>> {
         self.devices.snapshot()
@@ -419,9 +431,11 @@ impl NetNamespace {
             }
         };
         dev.set_net(self, idx);
+        dev.set_registered(&dev);
         // Linux inetdev_init from the NETDEV_REGISTER notifier
         dev.in_dev().init(self, &dev.name());
-        self.devices.push_back(dev.clone());
+        crate::net::inet::netconf::notify_new(self, &dev);
+        self.list_device(dev.clone());
         // NETDEV_REGISTER: rules naming it take its index (Linux
         // fib_rules_event's attach_rules)
         self.fib.rules.attach(&dev);
@@ -451,10 +465,22 @@ impl NetNamespace {
         }
     }
 
-    /// Link an already-created device into this namespace's device list
-    /// (used by `dev_change_net_namespace` under RTNL).
+    /// Link a device, its ifindex set, into this namespace's device list
+    /// (Linux list_netdevice; RTNL held, or the namespace not yet listed)
     pub fn list_device(&self, dev: Arc<NetDevice>) {
-        self.devices.push_back(dev);
+        let idx = dev.ifindex();
+        self.devices.insert_before(dev, |d| d.ifindex() > idx);
+        self.dev_base_seq_inc();
+    }
+
+    /// Linux dev_base_seq_inc: 0 would mean "not counted"
+    fn dev_base_seq_inc(&self) {
+        let v = self.dev_base_seq.load(Ordering::Relaxed).wrapping_add(1);
+        self.dev_base_seq.store(v.max(1), Ordering::Release);
+    }
+
+    pub fn dev_base_seq(&self) -> u32 {
+        self.dev_base_seq.load(Ordering::Acquire)
     }
 
     /// Take a device off this namespace's list (Linux
@@ -462,7 +488,9 @@ impl NetNamespace {
     /// `net::unregister_netdevice`): no lookup finds it again, and no
     /// reader still walks over it on return; its ifindex is never reused
     pub fn unlist_device(&self, dev: &NetDevice) {
-        drop(self.devices.remove_first(|d| core::ptr::eq(d, dev)));
+        let gone = self.devices.remove_first(|d| core::ptr::eq(d, dev));
+        self.dev_base_seq_inc();
+        drop(gone);
     }
 }
 
@@ -480,9 +508,12 @@ impl NetDeviceOps for LoopbackOps {
     fn xmit(&self, mut skb: alloc::boxed::Box<crate::net::skb::SkBuff>) -> Result<(), KernelError> {
         // Linux loopback_xmit: skb_orphan (a TX ring frame completes)
         skb.orphan();
-        let len = skb.len();
+        // Linux: skb->len once eth_type_trans took the Ethernet header off
+        let len = skb.len().saturating_sub(crate::net::ethernet::ETH_HLEN);
         let dev = skb.dev.clone().ok_or(KernelError::NoDevice)?;
+        // Sent and received, or neither (Linux dev_lstats_add)
         if crate::net::dev::netif_rx(skb) {
+            dev.stats.tx_sent(1, len as u64);
             dev.stats.rx_packet(len);
         }
         Ok(())
@@ -492,12 +523,27 @@ impl NetDeviceOps for LoopbackOps {
         [0, 0, 0, 0, 0, 0] // Loopback has no MAC
     }
 
+    fn features(&self) -> u64 {
+        use crate::net::features;
+        features::SG | features::HW_CSUM | features::RXCSUM | features::GSO_SOFTWARE
+    }
+
+    fn fixed_features(&self) -> u64 {
+        use crate::net::features;
+        // Linux gen_lo_setup: hw_features is NETIF_F_GSO_SOFTWARE
+        features::SG | features::HW_CSUM | features::RXCSUM
+    }
+
     fn mtu(&self) -> u32 {
         65536 // Loopback has large MTU
     }
 
     fn max_mtu(&self) -> u32 {
         0 // no limit (Linux loopback leaves max_mtu 0)
+    }
+
+    fn set_mac(&self, mac: &[u8; 6]) -> Result<(), KernelError> {
+        crate::net::vdev::eth_mac_addr(mac)
     }
 }
 
@@ -569,8 +615,9 @@ fn put_net_last(ns: Arc<NetNamespace>) {
 /// Tear down the namespaces queued (Linux cleanup_net): unlist them so
 /// no walker finds them, unregister their devices (Linux
 /// default_device_exit_batch, loopback last) and end their TIME_WAIT
-/// entries (tcp_twsk_purge), wait for the callbacks queued meanwhile
-/// (rcu_barrier), then drop the passive references the list held
+/// entries (tcp_twsk_purge) and Fast Open cookies, wait for the callbacks
+/// queued meanwhile (rcu_barrier), then drop the passive references the
+/// list held
 fn cleanup_net() {
     let mut nets = Vec::new();
     let mut cur = CLEANUP_LIST.swap(null_mut(), Ordering::Acquire);
@@ -606,6 +653,7 @@ fn cleanup_net() {
         *net.loopback.write() = None;
     }
     crate::net::tcp::table::twsk_purge(&nets);
+    crate::net::tcp::metrics::flush(&nets);
     crate::sync::rcu::rcu_barrier();
 }
 

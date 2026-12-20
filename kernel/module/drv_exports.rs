@@ -33,7 +33,8 @@ use crate::base::core::{DevNode, Device, DeviceInfo, device_create};
 use crate::base::dd;
 use crate::base::driver::{Bound, Driver};
 use crate::block::blkdev::{
-    self, Bio, BioOp, BlockDevice, BlockDriver, Disk, QueueLimits, RequestQueue, bio_endio,
+    self, BdevOpen, Bio, BioFlags, BioOp, BlockDevice, BlockDriver, Disk, Medium, QueueLimits,
+    RequestQueue, WriteCache, bio_endio,
 };
 use crate::block::genhd::{add_disk, del_gendisk, disk_name};
 use crate::console::{self, ConsoleDriver, ConsoleFlags};
@@ -185,10 +186,31 @@ pub extern "C" fn hk_this_module_weak() -> *mut HkModWeak {
 }
 export_symbol!(hk_this_module_weak);
 
-/// Free a weak module reference returned by `hk_this_module_weak`.
+/// Another reference to the module `w` refers to, to be freed like the
+/// first; null if `w` is, or when out of memory.
 ///
 /// # Safety
-/// `w` must be null or a pointer returned by `hk_this_module_weak` not yet freed.
+/// `w` must be null or a live pointer returned by `hk_this_module_weak` or
+/// this function.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_module_weak_clone(w: *const HkModWeak) -> *mut HkModWeak {
+    if w.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller contract.
+    let weak = unsafe { &*w.cast::<Weak<Module>>() }.clone();
+    match try_box(weak) {
+        Ok(b) => Box::into_raw(b).cast::<HkModWeak>(),
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+export_symbol!(hk_module_weak_clone);
+
+/// Free a weak module reference.
+///
+/// # Safety
+/// `w` must be null or a pointer returned by `hk_this_module_weak` or
+/// `hk_module_weak_clone` not yet freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_module_weak_free(w: *mut HkModWeak) {
     if !w.is_null() {
@@ -197,6 +219,34 @@ pub unsafe extern "C" fn hk_module_weak_free(w: *mut HkModWeak) {
     }
 }
 export_symbol!(hk_module_weak_free);
+
+/// Pin the module `w` refers to, until `hk_module_put` (Linux
+/// try_module_get); null if it is gone or unloading. Allocates nothing.
+///
+/// # Safety
+/// `w` must be null or a live pointer returned by `hk_this_module_weak` or
+/// `hk_module_weak_clone`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_module_try_get(w: *const HkModWeak) -> *mut HkModRef {
+    // SAFETY: caller contract.
+    unsafe { owner_upgrade(w) }
+        .and_then(|m| module::try_module_get(&m))
+        .map_or(core::ptr::null_mut(), |r| r.into_raw().cast_mut().cast())
+}
+export_symbol!(hk_module_try_get);
+
+/// Undo `hk_module_try_get` (Linux module_put).
+///
+/// # Safety
+/// `r` must be null or a pointer returned by `hk_module_try_get` not yet put.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_module_put(r: *mut HkModRef) {
+    if !r.is_null() {
+        // SAFETY: caller contract.
+        drop(unsafe { module::ModuleRef::from_raw(r.cast_const().cast()) });
+    }
+}
+export_symbol!(hk_module_put);
 
 // ============================================================================
 // 2. Sync, wait queues, completions, workqueues, timers, time, alloc, IDA
@@ -2177,7 +2227,8 @@ export_symbol!(hk_dev_remove_child);
 
 /// Break kernfs active protection on `dev`'s child attribute `attr_name` so a
 /// sysfs `store` callback (such as SCSI `delete`) can synchronously delete its
-/// own device. Must be paired with `hk_active_break_drop`.
+/// own device. Must be paired with `hk_active_break_drop`. Null only if there
+/// is no such attribute: nothing is allocated.
 ///
 /// # Safety
 /// Must be called while holding an active kernfs reference on `attr_name`.
@@ -2197,11 +2248,10 @@ pub unsafe extern "C" fn hk_dev_break_active_protection(
     let Some(kn) = d.kobj().find(n) else {
         return core::ptr::null_mut();
     };
-    let brk = kn.break_active_protection_owned();
-    match try_box(brk) {
-        Ok(b) => Box::into_raw(b).cast::<HkActiveBreak>(),
-        Err(_) => core::ptr::null_mut(),
-    }
+    kn.break_active_protection_owned()
+        .into_raw()
+        .cast_mut()
+        .cast::<HkActiveBreak>()
 }
 export_symbol!(hk_dev_break_active_protection);
 
@@ -2213,7 +2263,7 @@ export_symbol!(hk_dev_break_active_protection);
 pub unsafe extern "C" fn hk_active_break_drop(guard: *mut HkActiveBreak) {
     if !guard.is_null() {
         // SAFETY: caller contract.
-        unsafe { drop(Box::from_raw(guard.cast::<OwnedActiveBreak>())) };
+        drop(unsafe { OwnedActiveBreak::from_raw(guard.cast_const().cast()) });
     }
 }
 export_symbol!(hk_active_break_drop);
@@ -3536,30 +3586,33 @@ fn mod_disk_state(disk: &Disk) -> Option<&ModDiskState> {
     disk.private.get()?.downcast_ref::<ModDiskState>()
 }
 
-fn mod_disk_check_media(disk: &Disk) -> Result<Option<u64>, KernelError> {
+fn mod_disk_check_media(disk: &Disk) -> Result<Option<Medium>, KernelError> {
     let Some(st) = mod_disk_state(disk) else {
         return Ok(None);
     };
     let Some(check) = st.drv.ops.check_media else {
         return Ok(None);
     };
-    let mut sectors = 0u64;
-    // SAFETY: `sectors` is valid; `st.drv` keeps `ops.ctx` alive.
-    match unsafe { check(st.drv.ops.ctx, &raw mut sectors) } {
+    let mut medium = Medium {
+        sectors: 0,
+        cache: WriteCache::Through,
+    };
+    // SAFETY: `medium` is valid; `st.drv` keeps `ops.ctx` alive.
+    match unsafe { check(st.drv.ops.ctx, &raw mut medium) } {
         0 => Ok(None),
-        rc if rc > 0 => Ok(Some(sectors)),
+        rc if rc > 0 => Ok(Some(medium)),
         rc => Err(errno_to_err(rc)),
     }
 }
 
-fn mod_disk_ioctl(disk: &Disk, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+fn mod_disk_ioctl(disk: &Disk, from: BdevOpen, cmd: u32, arg: u64) -> Result<i64, KernelError> {
     let st = mod_disk_state(disk).ok_or(KernelError::NotTty)?;
     let Some(ioctl_fn) = st.drv.ops.ioctl else {
         return Err(KernelError::NotTty);
     };
     let mut ret = 0i64;
     // SAFETY: `ret` is valid; `st.drv` keeps `ops.ctx` alive.
-    let rc = unsafe { ioctl_fn(st.drv.ops.ctx, cmd, arg, &raw mut ret) };
+    let rc = unsafe { ioctl_fn(st.drv.ops.ctx, from, cmd, arg, &raw mut ret) };
     if rc == 0 {
         Ok(ret)
     } else {
@@ -3630,7 +3683,7 @@ pub unsafe extern "C" fn hk_disk_add(
     name_len: usize,
     sectors: u64,
     limits: *const HkQueueLimits,
-    volatile_cache: bool,
+    cache: WriteCache,
     read_only: bool,
     parent: *const HkDevice,
     owner: *const HkModWeak,
@@ -3669,7 +3722,7 @@ pub unsafe extern "C" fn hk_disk_add(
             return core::ptr::null_mut();
         }
     };
-    let q = RequestQueue::new_bio(drv.clone(), ql, volatile_cache);
+    let q = RequestQueue::new_bio(drv.clone(), ql, cache);
     let disk = match Disk::new(major, first_minor, minors, dname, sectors, q, read_only) {
         Ok(d) => d,
         Err(e) => {
@@ -3755,6 +3808,19 @@ pub unsafe extern "C" fn hk_bio_op(bio: *const HkBio) -> u32 {
     }
 }
 export_symbol!(hk_bio_op);
+
+/// The written data is durable when `bio` completes: only a queue with
+/// `WriteCache::BackFua` gets such a bio.
+///
+/// # Safety
+/// `bio` must be a valid `*const HkBio`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_bio_fua(bio: *const HkBio) -> bool {
+    // SAFETY: caller contract.
+    let b = unsafe { &*bio.cast::<Bio>() };
+    b.flags.contains(BioFlags::FUA)
+}
+export_symbol!(hk_bio_fua);
 
 /// Starting 512-byte sector of `bio`.
 ///

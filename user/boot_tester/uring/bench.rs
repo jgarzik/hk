@@ -3,13 +3,11 @@
 //! (QD1, QD32, QD128), with plain buffers, registered buffers and, on an
 //! IOPOLL ring, polled completion
 
-use super::{Ring, sqe};
+use super::Ring;
 use crate::blk::dio_bench::{line, now_ns};
 use crate::uring::dio::Buf;
-use hk_syscall::{
-    IORING_OP_READ, IORING_OP_READ_FIXED, IORING_REGISTER_BUFFERS, IORING_SETUP_IOPOLL,
-    IoUringParams, IoVec, sys_io_uring_register,
-};
+use hk_syscall::{IORING_OP_READ, IORING_OP_READ_FIXED, IORING_SETUP_IOPOLL, IoUringParams};
+use hk_syscall::{IoUringSqe, RegBuf, sys_io_uring_register_buffers};
 
 /// Reads per run
 const N: u64 = 4096;
@@ -43,16 +41,11 @@ fn run(fd: i32, qd: u32, m: Mode) -> i64 {
         return -2;
     };
     if m.fixed {
-        let iov = IoVec {
-            iov_base: b.p,
-            iov_len: b.len,
+        let all = RegBuf {
+            base: b.addr(0),
+            len: qd as usize * 4096,
         };
-        let n = sys_io_uring_register(
-            r.fd as u32,
-            IORING_REGISTER_BUFFERS,
-            &iov as *const _ as u64,
-            1,
-        );
+        let n = sys_io_uring_register_buffers(r.fd as u32, &[all]);
         if n != 0 {
             return n;
         }
@@ -64,14 +57,17 @@ fn run(fd: i32, qd: u32, m: Mode) -> i64 {
     };
     let mut x = 777u32;
     let mut issue = |r: &mut Ring, slot: u64| {
-        let s = sqe(
-            op,
-            fd,
-            b.addr(slot as usize * 4096),
-            4096,
-            next_off(&mut x),
-            slot,
-        );
+        // SAFETY: `b` outlives the request, awaited below
+        let s = unsafe {
+            IoUringSqe::mem(
+                op,
+                fd,
+                b.addr(slot as usize * 4096),
+                4096,
+                next_off(&mut x),
+                slot,
+            )
+        };
         r.push(s);
     };
     let t = now_ns();

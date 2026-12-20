@@ -460,7 +460,7 @@ The engine costs about 300 lines (`EthDev`), plus 150 (`QueueIrqs`) and
 1. `QueueIrqs` with D's MSI/MSI-X work: virtio-pci, then e1000 (MSI), then
    xHCI (n = 1).
 2. `Binding` for the remaining drivers.
-3. `EthDev` with e1000, then virtio-net (two gated commits).
+3. `EthDev` with e1000, then virtio-net.
 4. RTL8168g and e1000e on it.
 5. NVMe/AHCI on `QueueIrqs` + `Ring` + blk-mq.
 
@@ -485,5 +485,4 @@ Order:
 4. C's `QueueIrqs` with D's MSI work.
 5. C's `EthDev` (HADL H3, on the owner's go-ahead).
 
-Every step is a gated, bisectable commit that converts its users and
-updates LOCKING.md in the same commit.
+Every step converts its users and updates LOCKING.md with them.

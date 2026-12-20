@@ -3,36 +3,14 @@
 //! Tests for the network socket syscalls.
 
 use hk_syscall::{
-    AF_INET, AF_UNIX, IoVec, MsgHdr, SHUT_RD, SHUT_RDWR, SHUT_WR, SOCK_DGRAM, SOCK_NONBLOCK,
-    SOCK_STREAM, SockAddrIn, Timespec, htonl, htons, make_ipv4, sys_bind, sys_close, sys_exit,
-    sys_fork, sys_getsockname, sys_getsockopt, sys_listen, sys_nanosleep, sys_recvfrom,
-    sys_recvmsg, sys_sendmsg, sys_sendto, sys_setsockopt, sys_shutdown, sys_socket, sys_socketpair,
-    sys_wait4,
+    AF_INET, AF_UNIX, SHUT_RD, SHUT_RDWR, SHUT_WR, SO_BROADCAST, SO_DOMAIN, SO_LINGER, SO_PROTOCOL,
+    SO_REUSEADDR, SO_TYPE, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, SockAddrIn, TCP_KEEPCNT,
+    TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_NODELAY, Timespec, htonl, htons, make_ipv4, sys_bind,
+    sys_close, sys_exit, sys_fork, sys_getsockname, sys_getsockopt, sys_listen, sys_nanosleep,
+    sys_recv, sys_recvfrom, sys_recvmsg, sys_sendmsg, sys_sendto, sys_setsockopt, sys_shutdown,
+    sys_socket, sys_socketpair, sys_wait4,
 };
-
-/// Socket level constants
-const SOL_SOCKET: i32 = 1;
-const IPPROTO_TCP: i32 = 6;
-/// Socket option constants
-const SO_REUSEADDR: i32 = 2;
-const SO_TYPE: i32 = 3;
-#[allow(dead_code)]
-const SO_DONTROUTE: i32 = 5; // Used in SO_DONTROUTE setsockopt, not tested yet
-const SO_BROADCAST: i32 = 6;
-#[allow(dead_code)]
-const SO_SNDBUF: i32 = 7; // Buffer size options, tested elsewhere
-#[allow(dead_code)]
-const SO_RCVBUF: i32 = 8;
-#[allow(dead_code)]
-const SO_KEEPALIVE: i32 = 9; // Keepalive enable, not tested yet
-const SO_LINGER: i32 = 13;
-const SO_PROTOCOL: i32 = 38;
-const SO_DOMAIN: i32 = 39;
-/// TCP option constants
-const TCP_NODELAY: i32 = 1;
-const TCP_KEEPIDLE: i32 = 4;
-const TCP_KEEPINTVL: i32 = 5;
-const TCP_KEEPCNT: i32 = 6;
+use hk_syscall::{IoIn, IoOut, MsgIn, MsgOut, Span};
 
 /// Linger structure for SO_LINGER option
 #[repr(C)]
@@ -40,6 +18,9 @@ struct Linger {
     l_onoff: i32,
     l_linger: i32,
 }
+
+hk_syscall::pod!(Linger { l_onoff, l_linger });
+
 use crate::harness::{T, pass};
 use crate::helpers::{print, print_num, println};
 
@@ -144,11 +125,7 @@ fn test_bind_any() {
 
     // Bind to 0.0.0.0:0
     let addr = SockAddrIn::new(AF_INET as u16, 0, 0);
-    let ret = sys_bind(
-        fd as i32,
-        &addr as *const SockAddrIn as *const u8,
-        core::mem::size_of::<SockAddrIn>() as u32,
-    );
+    let ret = sys_bind(fd as i32, &addr);
 
     print(b"bind(0.0.0.0:0) returned ");
     print_num(ret);
@@ -173,11 +150,7 @@ fn test_getsockname() {
     // Bind to a specific port
     let port: u16 = 12345;
     let addr = SockAddrIn::new(AF_INET as u16, htons(port), 0);
-    let ret = sys_bind(
-        fd as i32,
-        &addr as *const SockAddrIn as *const u8,
-        core::mem::size_of::<SockAddrIn>() as u32,
-    );
+    let ret = sys_bind(fd as i32, &addr);
 
     if ret != 0 {
         print(b"bind() failed: ");
@@ -190,17 +163,13 @@ fn test_getsockname() {
     // Get the bound address
     let mut out_addr = SockAddrIn::new(0, 0, 0);
     let mut addrlen: u32 = core::mem::size_of::<SockAddrIn>() as u32;
-    let ret = sys_getsockname(
-        fd as i32,
-        &mut out_addr as *mut SockAddrIn as *mut u8,
-        &mut addrlen,
-    );
+    let ret = sys_getsockname(fd as i32, &mut out_addr, &mut addrlen);
 
     print(b"getsockname() returned ");
     print_num(ret);
     print(b", port=");
     // Convert back from network order
-    print_num(u16::from_be(out_addr.sin_port) as i64);
+    print_num(i64::from(u16::from_be(out_addr.sin_port)));
 
     sys_close(fd as u64);
 
@@ -222,11 +191,7 @@ fn test_listen() {
 
     // Bind first
     let addr = SockAddrIn::new(AF_INET as u16, htons(12346), 0);
-    let ret = sys_bind(
-        fd as i32,
-        &addr as *const SockAddrIn as *const u8,
-        core::mem::size_of::<SockAddrIn>() as u32,
-    );
+    let ret = sys_bind(fd as i32, &addr);
 
     if ret != 0 {
         print(b"bind() failed: ");
@@ -353,11 +318,7 @@ fn test_udp_bind() {
     // Bind to a specific port
     let port: u16 = 54321;
     let addr = SockAddrIn::new(AF_INET as u16, htons(port), 0);
-    let ret = sys_bind(
-        fd as i32,
-        &addr as *const SockAddrIn as *const u8,
-        core::mem::size_of::<SockAddrIn>() as u32,
-    );
+    let ret = sys_bind(fd as i32, &addr);
 
     print(b"UDP bind() returned ");
     print_num(ret);
@@ -365,15 +326,11 @@ fn test_udp_bind() {
     // Verify with getsockname
     let mut out_addr = SockAddrIn::new(0, 0, 0);
     let mut addrlen: u32 = core::mem::size_of::<SockAddrIn>() as u32;
-    let ret2 = sys_getsockname(
-        fd as i32,
-        &mut out_addr as *mut SockAddrIn as *mut u8,
-        &mut addrlen,
-    );
+    let ret2 = sys_getsockname(fd as i32, &mut out_addr, &mut addrlen);
 
     let bound_port = u16::from_be(out_addr.sin_port);
     print(b", getsockname port=");
-    print_num(bound_port as i64);
+    print_num(i64::from(bound_port));
 
     sys_close(fd as u64);
 
@@ -388,14 +345,14 @@ fn test_udp_bind() {
 fn test_socketpair() {
     let mut sv: [i32; 2] = [-1, -1];
 
-    let ret = sys_socketpair(AF_INET, SOCK_DGRAM, 0, &mut sv as *mut [i32; 2]);
+    let ret = sys_socketpair(AF_INET, SOCK_DGRAM, 0, &mut sv);
 
     print(b"socketpair(AF_INET, SOCK_DGRAM) returned ");
     print_num(ret);
     print(b", fds=[");
-    print_num(sv[0] as i64);
+    print_num(i64::from(sv[0]));
     print(b",");
-    print_num(sv[1] as i64);
+    print_num(i64::from(sv[1]));
     print(b"]");
 
     // AF_INET has no socket pairs (Linux sock_no_socketpair; Linux has
@@ -419,18 +376,14 @@ fn test_sendmsg_recvmsg() {
     }
 
     // Prepare a message with iovec
-    let data: [u8; 5] = [b'H', b'e', b'l', b'l', b'o'];
-    let mut iov = IoVec {
-        iov_base: data.as_ptr(),
-        iov_len: data.len(),
-    };
-
-    let msg = MsgHdr::new(&mut iov as *mut IoVec, 1);
+    let data: [u8; 5] = *b"Hello";
+    let iov = [IoIn::new(&data)];
+    let msg = MsgOut::new(&iov);
 
     // sendmsg on an unconnected TCP socket: EPIPE (Linux
     // sk_stream_wait_connect); MSG_NOSIGNAL suppresses SIGPIPE
     const MSG_NOSIGNAL: i32 = 0x4000;
-    let ret = sys_sendmsg(fd as i32, &msg as *const MsgHdr, MSG_NOSIGNAL);
+    let ret = sys_sendmsg(fd as i32, &msg, MSG_NOSIGNAL);
 
     print(b"sendmsg on unconnected socket returned ");
     print_num(ret);
@@ -452,7 +405,7 @@ fn test_msg_iov_neg_len() {
     const MSG_DONTWAIT: i32 = 0x40;
     let mut t = T::new(b"MSG_IOV_NEG_LEN");
     let mut sv: [i32; 2] = [-1, -1];
-    let r = sys_socketpair(AF_UNIX, SOCK_DGRAM, 0, &mut sv as *mut [i32; 2]);
+    let r = sys_socketpair(AF_UNIX, SOCK_DGRAM, 0, &mut sv);
     if !t.eq(b"socketpair", r, 0) {
         return t.done();
     }
@@ -462,23 +415,16 @@ fn test_msg_iov_neg_len() {
         (b"len -1" as &[u8], usize::MAX),
         (b"len 1<<63", 1usize << 63),
     ] {
-        let mut one = [IoVec {
-            iov_base: p,
-            iov_len: neg,
-        }];
-        let mut two = [
-            IoVec {
-                iov_base: p,
-                iov_len: buf.len(),
-            },
-            IoVec {
-                iov_base: p,
-                iov_len: neg,
-            },
-        ];
-        for iov in [&mut one[..], &mut two[..]] {
-            let mut msg = MsgHdr::new(iov.as_mut_ptr(), iov.len());
+        // SAFETY: the kernel refuses the length before it uses the address
+        let neg = unsafe { Span::new(p, neg) };
+        // SAFETY: the length is the buffer's, which nothing else uses
+        let own = unsafe { Span::new(p, 8) };
+        let out = [IoIn::new(own), IoIn::new(neg)];
+        let into = [IoOut::new(own), IoOut::new(neg)];
+        for from in [1, 0] {
+            let msg = MsgOut::new(&out[from..]);
             t.eq(why, sys_sendmsg(sv[0], &msg, MSG_DONTWAIT), EINVAL);
+            let mut msg = MsgIn::new(&into[from..]);
             t.eq(why, sys_recvmsg(sv[1], &mut msg, MSG_DONTWAIT), EINVAL);
         }
     }
@@ -500,11 +446,7 @@ fn test_udp_loopback() {
 
     // Bind server socket to loopback address
     let server_addr = SockAddrIn::new(AF_INET as u16, htons(PORT), htonl(make_ipv4(127, 0, 0, 1)));
-    let ret = sys_bind(
-        server_fd as i32,
-        &server_addr as *const SockAddrIn as *const u8,
-        core::mem::size_of::<SockAddrIn>() as u32,
-    );
+    let ret = sys_bind(server_fd as i32, &server_addr);
     if ret < 0 {
         sys_close(server_fd as u64);
         println(b"UDP_LOOPBACK:FAIL");
@@ -534,14 +476,7 @@ fn test_udp_loopback() {
 
         // Send data to server
         let msg = b"Hello UDP";
-        let sent = sys_sendto(
-            client_fd as i32,
-            msg.as_ptr(),
-            msg.len(),
-            0,
-            &dest_addr as *const SockAddrIn as *const u8,
-            core::mem::size_of::<SockAddrIn>() as u32,
-        );
+        let sent = sys_sendto(client_fd as i32, msg, 0, &dest_addr);
 
         if sent as usize != msg.len() {
             sys_close(client_fd as u64);
@@ -550,14 +485,7 @@ fn test_udp_loopback() {
 
         // Receive response from server
         let mut buf = [0u8; 64];
-        let n = sys_recvfrom(
-            client_fd as i32,
-            buf.as_mut_ptr(),
-            buf.len(),
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
+        let n = sys_recv(client_fd as i32, &mut buf, 0);
 
         sys_close(client_fd as u64);
 
@@ -576,7 +504,7 @@ fn test_udp_loopback() {
             tv_sec: 0,
             tv_nsec: 10_000_000,
         }; // 10ms
-        sys_nanosleep(&delay, core::ptr::null_mut());
+        sys_nanosleep(&delay, None);
 
         // Receive data from client
         let mut buf = [0u8; 64];
@@ -585,10 +513,9 @@ fn test_udp_loopback() {
 
         let n = sys_recvfrom(
             server_fd as i32,
-            buf.as_mut_ptr(),
-            buf.len(),
+            &mut buf,
             0,
-            &mut client_addr as *mut SockAddrIn as *mut u8,
+            &mut client_addr,
             &mut addrlen,
         );
 
@@ -598,14 +525,7 @@ fn test_udp_loopback() {
             if n as usize == expected.len() && &buf[..n as usize] == expected {
                 // Send response back to client
                 let response = b"UDP reply";
-                sys_sendto(
-                    server_fd as i32,
-                    response.as_ptr(),
-                    response.len(),
-                    0,
-                    &client_addr as *const SockAddrIn as *const u8,
-                    core::mem::size_of::<SockAddrIn>() as u32,
-                );
+                sys_sendto(server_fd as i32, response, 0, &client_addr);
             }
         }
 
@@ -613,7 +533,7 @@ fn test_udp_loopback() {
 
         // Wait for child and check status
         let mut status: i32 = 0;
-        sys_wait4(-1, &mut status, 0, 0);
+        sys_wait4(-1, Some(&mut status), 0, None);
 
         if (status >> 8) == 0 {
             pass(b"UDP_LOOPBACK");
@@ -633,13 +553,7 @@ fn test_setsockopt_reuseaddr() {
 
     // Enable SO_REUSEADDR
     let optval: i32 = 1;
-    let ret = sys_setsockopt(
-        fd as i32,
-        SOL_SOCKET,
-        SO_REUSEADDR,
-        &optval as *const i32 as *const u8,
-        4,
-    );
+    let ret = sys_setsockopt(fd as i32, SO_REUSEADDR, &optval);
 
     print(b"setsockopt(SO_REUSEADDR, 1) returned ");
     print_num(ret);
@@ -663,13 +577,7 @@ fn test_setsockopt_tcp_nodelay() {
 
     // Enable TCP_NODELAY
     let optval: i32 = 1;
-    let ret = sys_setsockopt(
-        fd as i32,
-        IPPROTO_TCP,
-        TCP_NODELAY,
-        &optval as *const i32 as *const u8,
-        4,
-    );
+    let ret = sys_setsockopt(fd as i32, TCP_NODELAY, &optval);
 
     print(b"setsockopt(TCP_NODELAY, 1) returned ");
     print_num(ret);
@@ -693,13 +601,7 @@ fn test_getsockopt_roundtrip() {
 
     // Set SO_REUSEADDR to 1
     let set_val: i32 = 1;
-    let ret1 = sys_setsockopt(
-        fd as i32,
-        SOL_SOCKET,
-        SO_REUSEADDR,
-        &set_val as *const i32 as *const u8,
-        4,
-    );
+    let ret1 = sys_setsockopt(fd as i32, SO_REUSEADDR, &set_val);
 
     if ret1 != 0 {
         sys_close(fd as u64);
@@ -710,18 +612,12 @@ fn test_getsockopt_roundtrip() {
     // Get SO_REUSEADDR and verify it's 1
     let mut get_val: i32 = 0;
     let mut optlen: u32 = 4;
-    let ret2 = sys_getsockopt(
-        fd as i32,
-        SOL_SOCKET,
-        SO_REUSEADDR,
-        &mut get_val as *mut i32 as *mut u8,
-        &mut optlen,
-    );
+    let ret2 = sys_getsockopt(fd as i32, SO_REUSEADDR, &mut get_val, &mut optlen);
 
     print(b"getsockopt(SO_REUSEADDR) returned ");
     print_num(ret2);
     print(b", value=");
-    print_num(get_val as i64);
+    print_num(i64::from(get_val));
 
     sys_close(fd as u64);
 
@@ -743,18 +639,12 @@ fn test_getsockopt_so_type() {
 
     let mut sock_type: i32 = 0;
     let mut optlen: u32 = 4;
-    let ret = sys_getsockopt(
-        tcp_fd as i32,
-        SOL_SOCKET,
-        SO_TYPE,
-        &mut sock_type as *mut i32 as *mut u8,
-        &mut optlen,
-    );
+    let ret = sys_getsockopt(tcp_fd as i32, SO_TYPE, &mut sock_type, &mut optlen);
 
     print(b"getsockopt(SO_TYPE) for TCP returned ");
     print_num(ret);
     print(b", type=");
-    print_num(sock_type as i64);
+    print_num(i64::from(sock_type));
 
     sys_close(tcp_fd as u64);
 
@@ -776,18 +666,12 @@ fn test_getsockopt_so_domain() {
 
     let mut domain: i32 = 0;
     let mut optlen: u32 = 4;
-    let ret = sys_getsockopt(
-        fd as i32,
-        SOL_SOCKET,
-        SO_DOMAIN,
-        &mut domain as *mut i32 as *mut u8,
-        &mut optlen,
-    );
+    let ret = sys_getsockopt(fd as i32, SO_DOMAIN, &mut domain, &mut optlen);
 
     print(b"getsockopt(SO_DOMAIN) returned ");
     print_num(ret);
     print(b", domain=");
-    print_num(domain as i64);
+    print_num(i64::from(domain));
 
     sys_close(fd as u64);
 
@@ -809,18 +693,12 @@ fn test_getsockopt_so_protocol() {
 
     let mut protocol: i32 = 0;
     let mut optlen: u32 = 4;
-    let ret = sys_getsockopt(
-        fd as i32,
-        SOL_SOCKET,
-        SO_PROTOCOL,
-        &mut protocol as *mut i32 as *mut u8,
-        &mut optlen,
-    );
+    let ret = sys_getsockopt(fd as i32, SO_PROTOCOL, &mut protocol, &mut optlen);
 
     print(b"getsockopt(SO_PROTOCOL) returned ");
     print_num(ret);
     print(b", protocol=");
-    print_num(protocol as i64);
+    print_num(i64::from(protocol));
 
     sys_close(fd as u64);
 
@@ -843,13 +721,7 @@ fn test_sockopt_broadcast() {
 
     // Set SO_BROADCAST to 1
     let set_val: i32 = 1;
-    let ret1 = sys_setsockopt(
-        fd as i32,
-        SOL_SOCKET,
-        SO_BROADCAST,
-        &set_val as *const i32 as *const u8,
-        4,
-    );
+    let ret1 = sys_setsockopt(fd as i32, SO_BROADCAST, &set_val);
 
     if ret1 != 0 {
         print(b"setsockopt(SO_BROADCAST) failed: ");
@@ -862,20 +734,14 @@ fn test_sockopt_broadcast() {
     // Get SO_BROADCAST and verify it's 1
     let mut get_val: i32 = 0;
     let mut optlen: u32 = 4;
-    let ret2 = sys_getsockopt(
-        fd as i32,
-        SOL_SOCKET,
-        SO_BROADCAST,
-        &mut get_val as *mut i32 as *mut u8,
-        &mut optlen,
-    );
+    let ret2 = sys_getsockopt(fd as i32, SO_BROADCAST, &mut get_val, &mut optlen);
 
     print(b"SO_BROADCAST roundtrip: set=");
     print_num(ret1);
     print(b", get=");
     print_num(ret2);
     print(b", value=");
-    print_num(get_val as i64);
+    print_num(i64::from(get_val));
 
     sys_close(fd as u64);
 
@@ -899,13 +765,7 @@ fn test_sockopt_linger() {
         l_onoff: 1,
         l_linger: 5,
     };
-    let ret1 = sys_setsockopt(
-        fd as i32,
-        SOL_SOCKET,
-        SO_LINGER,
-        &set_linger as *const Linger as *const u8,
-        core::mem::size_of::<Linger>() as u32,
-    );
+    let ret1 = sys_setsockopt(fd as i32, SO_LINGER, &set_linger);
 
     if ret1 != 0 {
         print(b"setsockopt(SO_LINGER) failed: ");
@@ -921,18 +781,12 @@ fn test_sockopt_linger() {
         l_linger: 0,
     };
     let mut optlen: u32 = core::mem::size_of::<Linger>() as u32;
-    let ret2 = sys_getsockopt(
-        fd as i32,
-        SOL_SOCKET,
-        SO_LINGER,
-        &mut get_linger as *mut Linger as *mut u8,
-        &mut optlen,
-    );
+    let ret2 = sys_getsockopt(fd as i32, SO_LINGER, &mut get_linger, &mut optlen);
 
     print(b"SO_LINGER: onoff=");
-    print_num(get_linger.l_onoff as i64);
+    print_num(i64::from(get_linger.l_onoff));
     print(b", linger=");
-    print_num(get_linger.l_linger as i64);
+    print_num(i64::from(get_linger.l_linger));
 
     sys_close(fd as u64);
 
@@ -953,33 +807,15 @@ fn test_tcp_keepalive_options() {
 
     // Set TCP_KEEPIDLE to 60 seconds
     let idle_val: i32 = 60;
-    let ret1 = sys_setsockopt(
-        fd as i32,
-        IPPROTO_TCP,
-        TCP_KEEPIDLE,
-        &idle_val as *const i32 as *const u8,
-        4,
-    );
+    let ret1 = sys_setsockopt(fd as i32, TCP_KEEPIDLE, &idle_val);
 
     // Set TCP_KEEPINTVL to 10 seconds
     let intvl_val: i32 = 10;
-    let ret2 = sys_setsockopt(
-        fd as i32,
-        IPPROTO_TCP,
-        TCP_KEEPINTVL,
-        &intvl_val as *const i32 as *const u8,
-        4,
-    );
+    let ret2 = sys_setsockopt(fd as i32, TCP_KEEPINTVL, &intvl_val);
 
     // Set TCP_KEEPCNT to 5
     let cnt_val: i32 = 5;
-    let ret3 = sys_setsockopt(
-        fd as i32,
-        IPPROTO_TCP,
-        TCP_KEEPCNT,
-        &cnt_val as *const i32 as *const u8,
-        4,
-    );
+    let ret3 = sys_setsockopt(fd as i32, TCP_KEEPCNT, &cnt_val);
 
     // Verify by getting the values back
     let mut get_idle: i32 = 0;
@@ -987,36 +823,18 @@ fn test_tcp_keepalive_options() {
     let mut get_cnt: i32 = 0;
     let mut optlen: u32 = 4;
 
-    sys_getsockopt(
-        fd as i32,
-        IPPROTO_TCP,
-        TCP_KEEPIDLE,
-        &mut get_idle as *mut i32 as *mut u8,
-        &mut optlen,
-    );
+    sys_getsockopt(fd as i32, TCP_KEEPIDLE, &mut get_idle, &mut optlen);
     optlen = 4;
-    sys_getsockopt(
-        fd as i32,
-        IPPROTO_TCP,
-        TCP_KEEPINTVL,
-        &mut get_intvl as *mut i32 as *mut u8,
-        &mut optlen,
-    );
+    sys_getsockopt(fd as i32, TCP_KEEPINTVL, &mut get_intvl, &mut optlen);
     optlen = 4;
-    sys_getsockopt(
-        fd as i32,
-        IPPROTO_TCP,
-        TCP_KEEPCNT,
-        &mut get_cnt as *mut i32 as *mut u8,
-        &mut optlen,
-    );
+    sys_getsockopt(fd as i32, TCP_KEEPCNT, &mut get_cnt, &mut optlen);
 
     print(b"TCP keepalive: idle=");
-    print_num(get_idle as i64);
+    print_num(i64::from(get_idle));
     print(b", intvl=");
-    print_num(get_intvl as i64);
+    print_num(i64::from(get_intvl));
     print(b", cnt=");
-    print_num(get_cnt as i64);
+    print_num(i64::from(get_cnt));
 
     sys_close(fd as u64);
 

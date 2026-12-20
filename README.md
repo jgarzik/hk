@@ -41,7 +41,7 @@ under `target/`:
 - `modules/` — unconditional loadable `.ko` modules (block `brd`/`virtio_blk`/`nvme`,
   network `e1000`/`e1000e`/`r8169`/`virtio_net`,
   virtio `virtio`/`virtio_pci`, SCSI
-  `scsi_mod`/`sd_mod`/`sg`, ATA `libata`/`libahci`/`ahci`, USB
+  `scsi`, ATA `ata`/`ahci`, USB
   `usbcore`/`xhci_hcd`/`usb_storage`/`ftdi_sio`, input
   `atkbd`/`pcspkr`/`usbhid`/`virtio_input`, graphics
   `simpledrm`/`virtio_gpu`, and filesystems `vfat`/`jbd2`/`ext4`) built on

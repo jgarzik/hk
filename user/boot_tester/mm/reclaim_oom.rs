@@ -28,10 +28,13 @@
 
 use crate::harness::verdict_detail;
 use crate::helpers::{host_mode, print, print_num, println, proc_kb, skip};
+use crate::path::Path;
+use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, O_DIRECTORY, O_RDONLY, O_WRONLY, PROT_READ, PROT_WRITE, Timespec,
-    sys_close, sys_execve, sys_exit, sys_fork, sys_getdents64, sys_getpid, sys_mkdir, sys_mmap,
-    sys_mount, sys_open, sys_pipe2, sys_read, sys_rmdir, sys_wait4, sys_write,
+    sys_close, sys_execve, sys_exit, sys_fork, sys_getdents64, sys_getpid, sys_mkdir, sys_mount,
+    sys_open, sys_pipe2, sys_read, sys_rmdir, sys_wait4, sys_write,
 };
 
 const PAGE: u64 = 4096;
@@ -47,22 +50,22 @@ pub fn run_tests() {
     oom_cgroup_tests();
 }
 
-fn read_small(path: &[u8], buf: &mut [u8]) -> isize {
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+fn read_small(path: &CStr, buf: &mut [u8]) -> isize {
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         return fd as isize;
     }
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_read(fd as u64, &mut *buf);
     sys_close(fd as u64);
     n as isize
 }
 
-fn write_small(path: &[u8], data: &[u8]) -> i64 {
-    let fd = sys_open(path.as_ptr(), O_WRONLY, 0);
+fn write_small(path: &CStr, data: &[u8]) -> i64 {
+    let fd = sys_open(path, O_WRONLY, 0);
     if fd < 0 {
         return fd;
     }
-    let n = sys_write(fd as u64, data.as_ptr(), data.len() as u64);
+    let n = sys_write(fd as u64, data);
     sys_close(fd as u64);
     n
 }
@@ -84,7 +87,7 @@ fn parse_i64(s: &[u8]) -> Option<i64> {
     let start = i;
     let mut v = 0i64;
     while i < s.len() && s[i].is_ascii_digit() {
-        v = v.saturating_mul(10).saturating_add((s[i] - b'0') as i64);
+        v = v.saturating_mul(10).saturating_add(i64::from(s[i] - b'0'));
         i += 1;
     }
     if i == start {
@@ -116,19 +119,8 @@ fn fmt_u64(mut n: u64, out: &mut [u8; 24]) -> &[u8] {
     &out[i..24]
 }
 
-fn pid_path(pid: i64, suffix: &[u8], out: &mut [u8; 64]) -> usize {
-    let prefix = b"/proc/";
-    let mut pos = 0;
-    out[..prefix.len()].copy_from_slice(prefix);
-    pos += prefix.len();
-    let mut tmp = [0u8; 24];
-    let p = fmt_u64(pid as u64, &mut tmp);
-    out[pos..pos + p.len()].copy_from_slice(p);
-    pos += p.len();
-    out[pos..pos + suffix.len()].copy_from_slice(suffix);
-    pos += suffix.len();
-    out[pos] = 0;
-    pos
+fn pid_path(pid: i64, suffix: &[u8]) -> Path {
+    Path::new().with(b"/proc/").with(pid).with(suffix)
 }
 
 fn sleep_ms(ms: i64) {
@@ -136,22 +128,22 @@ fn sleep_ms(ms: i64) {
         tv_sec: ms / 1000,
         tv_nsec: (ms % 1000) * 1_000_000,
     };
-    hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+    hk_syscall::sys_nanosleep(&ts, None);
 }
 
 fn reclaim_lru_meminfo() {
-    let a = proc_kb(b"/proc/meminfo\0", b"Active:");
-    let i = proc_kb(b"/proc/meminfo\0", b"Inactive:");
-    let aa = proc_kb(b"/proc/meminfo\0", b"Active(anon):");
-    let ia = proc_kb(b"/proc/meminfo\0", b"Inactive(anon):");
-    let af = proc_kb(b"/proc/meminfo\0", b"Active(file):");
-    let if_ = proc_kb(b"/proc/meminfo\0", b"Inactive(file):");
+    let a = proc_kb(c"/proc/meminfo", b"Active:");
+    let i = proc_kb(c"/proc/meminfo", b"Inactive:");
+    let aa = proc_kb(c"/proc/meminfo", b"Active(anon):");
+    let ia = proc_kb(c"/proc/meminfo", b"Inactive(anon):");
+    let af = proc_kb(c"/proc/meminfo", b"Active(file):");
+    let if_ = proc_kb(c"/proc/meminfo", b"Inactive(file):");
     let ok = a >= 0 && i >= 0 && aa >= 0 && ia >= 0 && af >= 0 && if_ >= 0;
     verdict_detail(b"RECLAIM_LRU_MEMINFO", ok, a + i);
 }
 
 fn reclaim_swappiness() {
-    let path = b"/proc/sys/vm/swappiness\0";
+    let path = c"/proc/sys/vm/swappiness";
     let mut buf = [0u8; 32];
     let n = read_small(path, &mut buf);
     let orig = if n > 0 {
@@ -159,7 +151,7 @@ fn reclaim_swappiness() {
     } else {
         -1
     };
-    if orig < 0 || orig > 200 {
+    if !(0..=200).contains(&orig) {
         verdict_detail(b"RECLAIM_SWAPPINESS", false, orig);
         return;
     }
@@ -184,7 +176,7 @@ fn reclaim_swappiness() {
 }
 
 fn reclaim_kswapd() {
-    let fd = sys_open(b"/proc\0".as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+    let fd = sys_open(c"/proc", O_RDONLY | O_DIRECTORY, 0);
     if fd < 0 {
         verdict_detail(b"RECLAIM_KSWAPD", false, fd);
         return;
@@ -192,7 +184,7 @@ fn reclaim_kswapd() {
     let mut found = false;
     let mut dbuf = [0u8; 4096];
     loop {
-        let n = sys_getdents64(fd as u64, dbuf.as_mut_ptr(), dbuf.len() as u64);
+        let n = sys_getdents64(fd as u64, &mut dbuf);
         if n <= 0 {
             break;
         }
@@ -208,18 +200,17 @@ fn reclaim_kswapd() {
                 name_end += 1;
             }
             let name = &dbuf[name_start..name_end];
-            if !name.is_empty() && name.iter().all(|b| b.is_ascii_digit()) {
-                if let Some(pid) = parse_i64(name) {
-                    let mut pbuf = [0u8; 64];
-                    pid_path(pid, b"/comm", &mut pbuf);
-                    let mut cbuf = [0u8; 32];
-                    let cn = read_small(&pbuf, &mut cbuf);
-                    if cn > 0 {
-                        let comm = &cbuf[..cn as usize];
-                        if comm == b"kswapd0\n" || comm == b"kswapd0" {
-                            found = true;
-                            break;
-                        }
+            if !name.is_empty()
+                && name.iter().all(|b| b.is_ascii_digit())
+                && let Some(pid) = parse_i64(name)
+            {
+                let mut cbuf = [0u8; 32];
+                let cn = read_small(&pid_path(pid, b"/comm"), &mut cbuf);
+                if cn > 0 {
+                    let comm = &cbuf[..cn as usize];
+                    if comm == b"kswapd0\n" || comm == b"kswapd0" {
+                        found = true;
+                        break;
                     }
                 }
             }
@@ -233,33 +224,29 @@ fn reclaim_kswapd() {
     verdict_detail(b"RECLAIM_KSWAPD", found, i64::from(found));
 }
 
-fn exec_one(path: &[u8], arg1: Option<&[u8]>) -> bool {
+fn exec_one(path: &CStr, arg1: Option<&CStr>) -> bool {
     let pid = sys_fork();
     if pid == 0 {
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        let argv: [*const u8; 3] = match arg1 {
-            Some(a) => [path.as_ptr(), a.as_ptr(), core::ptr::null()],
-            None => [path.as_ptr(), core::ptr::null(), core::ptr::null()],
-        };
-        sys_execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        let argv = [path, arg1.unwrap_or_default()];
+        sys_execve(path, &argv[..1 + usize::from(arg1.is_some())], &[]);
         sys_exit(127);
     }
     if pid < 0 {
         return false;
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0) == pid && st == 0
+    sys_wait4(pid, Some(&mut st), 0, None) == pid && st == 0
 }
 
 fn slab_fork_exec_1000() {
     // Prefer dynamic glibc /usr/bin/true (roadmap target); fall back to busybox
-    let (bin, arg1): (&[u8], Option<&[u8]>) = {
-        let fd = sys_open(b"/usr/bin/true\0".as_ptr(), O_RDONLY, 0);
+    let (bin, arg1) = {
+        let fd = sys_open(c"/usr/bin/true", O_RDONLY, 0);
         if fd >= 0 {
             sys_close(fd as u64);
-            (b"/usr/bin/true\0", None)
+            (c"/usr/bin/true", None)
         } else {
-            (b"/bin/busybox\0", Some(b"true\0"))
+            (c"/bin/busybox", Some(c"true"))
         }
     };
 
@@ -271,7 +258,7 @@ fn slab_fork_exec_1000() {
         }
     }
     sleep_ms(100);
-    let slab_before = proc_kb(b"/proc/meminfo\0", b"Slab:");
+    let slab_before = proc_kb(c"/proc/meminfo", b"Slab:");
 
     let iters = if host_mode() { 200 } else { 1000 };
     for i in 0..iters {
@@ -281,7 +268,7 @@ fn slab_fork_exec_1000() {
         }
     }
     sleep_ms(150);
-    let slab_after = proc_kb(b"/proc/meminfo\0", b"Slab:");
+    let slab_after = proc_kb(c"/proc/meminfo", b"Slab:");
     let growth = slab_after - slab_before;
     print(b"SLAB_FORK_EXEC_1000: Slab before=");
     print_num(slab_before);
@@ -297,7 +284,7 @@ fn slab_fork_exec_1000() {
 
 fn oom_proc_score() {
     let mut buf = [0u8; 32];
-    let n = read_small(b"/proc/self/oom_score\0", &mut buf);
+    let n = read_small(c"/proc/self/oom_score", &mut buf);
     let self_score = if n > 0 {
         parse_i64(&buf[..n as usize]).unwrap_or(-1)
     } else {
@@ -309,7 +296,7 @@ fn oom_proc_score() {
     // (~666 for adj=0, small RSS), then set -1000 and verify it drops to 0.
     let mut p_ready = [0i32; 2];
     let mut p_go = [0i32; 2];
-    if sys_pipe2(p_ready.as_mut_ptr(), 0) != 0 || sys_pipe2(p_go.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut p_ready, 0) != 0 || sys_pipe2(&mut p_go, 0) != 0 {
         verdict_detail(b"OOM_PROC_SCORE", false, -1);
         return;
     }
@@ -318,21 +305,20 @@ fn oom_proc_score() {
         sys_close(p_ready[0] as u64);
         sys_close(p_go[1] as u64);
         let b = 1u8;
-        sys_write(p_ready[1] as u64, &b, 1);
+        sys_write(p_ready[1] as u64, &b);
         let mut g = 0u8;
-        sys_read(p_go[0] as u64, &mut g, 1);
-        let _ = write_small(b"/proc/self/oom_score_adj\0", b"-1000\n");
-        sys_write(p_ready[1] as u64, &b, 1);
-        sys_read(p_go[0] as u64, &mut g, 1);
+        sys_read(p_go[0] as u64, &mut g);
+        let _ = write_small(c"/proc/self/oom_score_adj", b"-1000\n");
+        sys_write(p_ready[1] as u64, &b);
+        sys_read(p_go[0] as u64, &mut g);
         sys_exit(0);
     }
     sys_close(p_ready[1] as u64);
     sys_close(p_go[0] as u64);
     let mut b = 0u8;
-    sys_read(p_ready[0] as u64, &mut b, 1);
+    sys_read(p_ready[0] as u64, &mut b);
 
-    let mut path = [0u8; 64];
-    pid_path(pid, b"/oom_score", &mut path);
+    let path = pid_path(pid, b"/oom_score");
     let cn0 = read_small(&path, &mut buf);
     let default_score = if cn0 > 0 {
         parse_i64(&buf[..cn0 as usize]).unwrap_or(-1)
@@ -342,8 +328,8 @@ fn oom_proc_score() {
     ok = ok && (600..=1333).contains(&default_score);
 
     let g = 1u8;
-    sys_write(p_go[1] as u64, &g, 1);
-    sys_read(p_ready[0] as u64, &mut b, 1);
+    sys_write(p_go[1] as u64, &g);
+    sys_read(p_ready[0] as u64, &mut b);
 
     let cn = read_small(&path, &mut buf);
     let child_score = if cn > 0 {
@@ -353,17 +339,17 @@ fn oom_proc_score() {
     };
     ok = ok && child_score == 0;
 
-    sys_write(p_go[1] as u64, &g, 1);
+    sys_write(p_go[1] as u64, &g);
     sys_close(p_ready[0] as u64);
     sys_close(p_go[1] as u64);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
 
     verdict_detail(b"OOM_PROC_SCORE", ok, default_score * 10000 + child_score);
 }
 
-fn fault_anon(bytes: u64) -> bool {
-    let p = sys_mmap(
+fn fault_anon(vm: &mut Space, bytes: u64) -> bool {
+    let p = vm.mmap(
         0,
         bytes,
         PROT_READ | PROT_WRITE,
@@ -376,13 +362,13 @@ fn fault_anon(bytes: u64) -> bool {
     }
     let mut off = 0u64;
     while off < bytes {
-        unsafe { core::ptr::write_volatile((p as u64 + off) as *mut u8, 0x5A) };
+        vm.put::<u8>(p as u64 + off, 0x5A);
         off += PAGE;
     }
     true
 }
 
-fn write_pid_to_procs(procs_path: &[u8], pid: i64) -> bool {
+fn write_pid_to_procs(procs_path: &CStr, pid: i64) -> bool {
     let mut tmp = [0u8; 24];
     let s = fmt_u64(pid as u64, &mut tmp);
     let mut line = [0u8; 26];
@@ -393,19 +379,19 @@ fn write_pid_to_procs(procs_path: &[u8], pid: i64) -> bool {
 
 fn oom_cgroup_tests() {
     // Ensure cgroup2 is mounted at /sys/fs/cgroup (RECLAIM_OOM runs before CGROUP)
-    let mut rc = write_small(b"/sys/fs/cgroup/cgroup.subtree_control\0", b"+memory\n");
+    let mut rc = write_small(c"/sys/fs/cgroup/cgroup.subtree_control", b"+memory\n");
     if rc < 0 {
-        let _ = sys_mkdir(b"/sys\0".as_ptr(), 0o755);
-        let _ = sys_mkdir(b"/sys/fs\0".as_ptr(), 0o755);
-        let _ = sys_mkdir(b"/sys/fs/cgroup\0".as_ptr(), 0o755);
+        let _ = sys_mkdir(c"/sys", 0o755);
+        let _ = sys_mkdir(c"/sys/fs", 0o755);
+        let _ = sys_mkdir(c"/sys/fs/cgroup", 0o755);
         let _ = sys_mount(
-            b"cgroup2\0".as_ptr(),
-            b"/sys/fs/cgroup\0".as_ptr(),
-            b"cgroup2\0".as_ptr(),
+            Some(c"cgroup2"),
+            c"/sys/fs/cgroup",
+            Some(c"cgroup2"),
             0,
-            0,
+            None,
         );
-        rc = write_small(b"/sys/fs/cgroup/cgroup.subtree_control\0", b"+memory\n");
+        rc = write_small(c"/sys/fs/cgroup/cgroup.subtree_control", b"+memory\n");
     }
     if rc < 0 {
         skip(
@@ -434,19 +420,20 @@ fn oom_cgroup_tests() {
 }
 
 fn oom_cgroup_score_adj() {
-    let cg = b"/sys/fs/cgroup/hk_oom_adj\0";
-    let procs = b"/sys/fs/cgroup/hk_oom_adj/cgroup.procs\0";
-    let max_f = b"/sys/fs/cgroup/hk_oom_adj/memory.max\0";
-    let swap_max_f = b"/sys/fs/cgroup/hk_oom_adj/memory.swap.max\0";
-    let events_f = b"/sys/fs/cgroup/hk_oom_adj/memory.events\0";
+    let mut vm = Space::new();
+    let cg = c"/sys/fs/cgroup/hk_oom_adj";
+    let procs = c"/sys/fs/cgroup/hk_oom_adj/cgroup.procs";
+    let max_f = c"/sys/fs/cgroup/hk_oom_adj/memory.max";
+    let swap_max_f = c"/sys/fs/cgroup/hk_oom_adj/memory.swap.max";
+    let events_f = c"/sys/fs/cgroup/hk_oom_adj/memory.events";
 
-    let _ = sys_rmdir(cg.as_ptr());
-    if sys_mkdir(cg.as_ptr(), 0o755) != 0 {
+    let _ = sys_rmdir(cg);
+    if sys_mkdir(cg, 0o755) != 0 {
         verdict_detail(b"OOM_CGROUP_SCORE_ADJ", false, -1);
         return;
     }
     if write_small(max_f, b"16777216\n") <= 0 {
-        let _ = sys_rmdir(cg.as_ptr());
+        let _ = sys_rmdir(cg);
         verdict_detail(b"OOM_CGROUP_SCORE_ADJ", false, -2);
         return;
     }
@@ -455,8 +442,8 @@ fn oom_cgroup_score_adj() {
 
     let mut p_ready = [0i32; 2];
     let mut p_done = [0i32; 2];
-    if sys_pipe2(p_ready.as_mut_ptr(), 0) != 0 || sys_pipe2(p_done.as_mut_ptr(), 0) != 0 {
-        let _ = sys_rmdir(cg.as_ptr());
+    if sys_pipe2(&mut p_ready, 0) != 0 || sys_pipe2(&mut p_done, 0) != 0 {
+        let _ = sys_rmdir(cg);
         verdict_detail(b"OOM_CGROUP_SCORE_ADJ", false, -3);
         return;
     }
@@ -469,21 +456,21 @@ fn oom_cgroup_score_adj() {
         if !write_pid_to_procs(procs, sys_getpid()) {
             sys_exit(11);
         }
-        if write_small(b"/proc/self/oom_score_adj\0", b"-1000\n") <= 0 {
+        if write_small(c"/proc/self/oom_score_adj", b"-1000\n") <= 0 {
             sys_exit(12);
         }
-        if !fault_anon(8 * MIB) {
+        if !fault_anon(&mut vm, 8 * MIB) {
             sys_exit(13);
         }
         let b = 1u8;
-        sys_write(p_ready[1] as u64, &b, 1);
+        sys_write(p_ready[1] as u64, &b);
         let mut g = 0u8;
-        sys_read(p_done[0] as u64, &mut g, 1);
+        sys_read(p_done[0] as u64, &mut g);
         sys_exit(0);
     }
 
     let mut r = 0u8;
-    sys_read(p_ready[0] as u64, &mut r, 1);
+    sys_read(p_ready[0] as u64, &mut r);
 
     // Child B (victim): oom_score_adj = +500, tries to touch 14 MiB (> 16 MiB total)
     let pid_vic = sys_fork();
@@ -495,24 +482,24 @@ fn oom_cgroup_score_adj() {
         if !write_pid_to_procs(procs, sys_getpid()) {
             sys_exit(21);
         }
-        let _ = write_small(b"/proc/self/oom_score_adj\0", b"500\n");
-        let _ = fault_anon(14 * MIB);
+        let _ = write_small(c"/proc/self/oom_score_adj", b"500\n");
+        let _ = fault_anon(&mut vm, 14 * MIB);
         sys_exit(22);
     }
 
     let mut st_vic = 0i32;
-    sys_wait4(pid_vic, &mut st_vic, 0, 0);
+    sys_wait4(pid_vic, Some(&mut st_vic), 0, None);
 
     // Release protected child
     let g = 1u8;
-    sys_write(p_done[1] as u64, &g, 1);
+    sys_write(p_done[1] as u64, &g);
     sys_close(p_ready[0] as u64);
     sys_close(p_ready[1] as u64);
     sys_close(p_done[0] as u64);
     sys_close(p_done[1] as u64);
 
     let mut st_prot = 0i32;
-    sys_wait4(pid_prot, &mut st_prot, 0, 0);
+    sys_wait4(pid_prot, Some(&mut st_prot), 0, None);
 
     let mut evbuf = [0u8; 256];
     let en = read_small(events_f, &mut evbuf);
@@ -526,7 +513,7 @@ fn oom_cgroup_score_adj() {
         (-1, -1)
     };
 
-    let _ = sys_rmdir(cg.as_ptr());
+    let _ = sys_rmdir(cg);
 
     let vic_killed = (st_vic & 0x7f) == SIGKILL;
     let prot_ok = st_prot == 0;
@@ -535,24 +522,25 @@ fn oom_cgroup_score_adj() {
     verdict_detail(
         b"OOM_CGROUP_SCORE_ADJ",
         ok,
-        (st_vic as i64) * 10000 + (st_prot as i64) * 100 + oom_kill,
+        i64::from(st_vic) * 10000 + i64::from(st_prot) * 100 + oom_kill,
     );
 }
 
 fn oom_cgroup_biggest() {
-    let cg = b"/sys/fs/cgroup/hk_oom_big\0";
-    let procs = b"/sys/fs/cgroup/hk_oom_big/cgroup.procs\0";
-    let max_f = b"/sys/fs/cgroup/hk_oom_big/memory.max\0";
-    let swap_max_f = b"/sys/fs/cgroup/hk_oom_big/memory.swap.max\0";
-    let cur_f = b"/sys/fs/cgroup/hk_oom_big/memory.current\0";
+    let mut vm = Space::new();
+    let cg = c"/sys/fs/cgroup/hk_oom_big";
+    let procs = c"/sys/fs/cgroup/hk_oom_big/cgroup.procs";
+    let max_f = c"/sys/fs/cgroup/hk_oom_big/memory.max";
+    let swap_max_f = c"/sys/fs/cgroup/hk_oom_big/memory.swap.max";
+    let cur_f = c"/sys/fs/cgroup/hk_oom_big/memory.current";
 
-    let _ = sys_rmdir(cg.as_ptr());
-    if sys_mkdir(cg.as_ptr(), 0o755) != 0 {
+    let _ = sys_rmdir(cg);
+    if sys_mkdir(cg, 0o755) != 0 {
         verdict_detail(b"OOM_CGROUP_BIGGEST", false, -1);
         return;
     }
     if write_small(max_f, b"16777216\n") <= 0 {
-        let _ = sys_rmdir(cg.as_ptr());
+        let _ = sys_rmdir(cg);
         verdict_detail(b"OOM_CGROUP_BIGGEST", false, -2);
         return;
     }
@@ -560,8 +548,8 @@ fn oom_cgroup_biggest() {
 
     let mut p_ready = [0i32; 2];
     let mut p_done = [0i32; 2];
-    if sys_pipe2(p_ready.as_mut_ptr(), 0) != 0 || sys_pipe2(p_done.as_mut_ptr(), 0) != 0 {
-        let _ = sys_rmdir(cg.as_ptr());
+    if sys_pipe2(&mut p_ready, 0) != 0 || sys_pipe2(&mut p_done, 0) != 0 {
+        let _ = sys_rmdir(cg);
         verdict_detail(b"OOM_CGROUP_BIGGEST", false, -3);
         return;
     }
@@ -574,18 +562,18 @@ fn oom_cgroup_biggest() {
         if !write_pid_to_procs(procs, sys_getpid()) {
             sys_exit(31);
         }
-        if !fault_anon(2 * MIB) {
+        if !fault_anon(&mut vm, 2 * MIB) {
             sys_exit(32);
         }
         let b = 1u8;
-        sys_write(p_ready[1] as u64, &b, 1);
+        sys_write(p_ready[1] as u64, &b);
         let mut g = 0u8;
-        sys_read(p_done[0] as u64, &mut g, 1);
+        sys_read(p_done[0] as u64, &mut g);
         sys_exit(0);
     }
 
     let mut r = 0u8;
-    sys_read(p_ready[0] as u64, &mut r, 1);
+    sys_read(p_ready[0] as u64, &mut r);
 
     // Child B (big): touches 18 MiB -> must be selected over the 2 MiB child
     let pid_big = sys_fork();
@@ -597,22 +585,22 @@ fn oom_cgroup_biggest() {
         if !write_pid_to_procs(procs, sys_getpid()) {
             sys_exit(41);
         }
-        let _ = fault_anon(18 * MIB);
+        let _ = fault_anon(&mut vm, 18 * MIB);
         sys_exit(42);
     }
 
     let mut st_big = 0i32;
-    sys_wait4(pid_big, &mut st_big, 0, 0);
+    sys_wait4(pid_big, Some(&mut st_big), 0, None);
 
     let g = 1u8;
-    sys_write(p_done[1] as u64, &g, 1);
+    sys_write(p_done[1] as u64, &g);
     sys_close(p_ready[0] as u64);
     sys_close(p_ready[1] as u64);
     sys_close(p_done[0] as u64);
     sys_close(p_done[1] as u64);
 
     let mut st_small = 0i32;
-    sys_wait4(pid_small, &mut st_small, 0, 0);
+    sys_wait4(pid_small, Some(&mut st_small), 0, None);
 
     // Wait briefly for exited pages to uncharge
     sleep_ms(50);
@@ -624,7 +612,7 @@ fn oom_cgroup_biggest() {
         -1
     };
 
-    let _ = sys_rmdir(cg.as_ptr());
+    let _ = sys_rmdir(cg);
 
     let big_killed = (st_big & 0x7f) == SIGKILL;
     let small_ok = st_small == 0;
@@ -633,23 +621,24 @@ fn oom_cgroup_biggest() {
     verdict_detail(
         b"OOM_CGROUP_BIGGEST",
         ok,
-        (st_big as i64) * 10000 + (st_small as i64) * 100 + (cur_after / 4096),
+        i64::from(st_big) * 10000 + i64::from(st_small) * 100 + (cur_after / 4096),
     );
 }
 
 fn oom_cgroup_remote_victim() {
-    let cg = b"/sys/fs/cgroup/hk_oom_rem\0";
-    let procs = b"/sys/fs/cgroup/hk_oom_rem/cgroup.procs\0";
-    let max_f = b"/sys/fs/cgroup/hk_oom_rem/memory.max\0";
-    let swap_max_f = b"/sys/fs/cgroup/hk_oom_rem/memory.swap.max\0";
+    let mut vm = Space::new();
+    let cg = c"/sys/fs/cgroup/hk_oom_rem";
+    let procs = c"/sys/fs/cgroup/hk_oom_rem/cgroup.procs";
+    let max_f = c"/sys/fs/cgroup/hk_oom_rem/memory.max";
+    let swap_max_f = c"/sys/fs/cgroup/hk_oom_rem/memory.swap.max";
 
-    let _ = sys_rmdir(cg.as_ptr());
-    if sys_mkdir(cg.as_ptr(), 0o755) != 0 {
+    let _ = sys_rmdir(cg);
+    if sys_mkdir(cg, 0o755) != 0 {
         verdict_detail(b"OOM_CGROUP_REMOTE_VICTIM", false, -1);
         return;
     }
     if write_small(max_f, b"33554432\n") <= 0 {
-        let _ = sys_rmdir(cg.as_ptr());
+        let _ = sys_rmdir(cg);
         verdict_detail(b"OOM_CGROUP_REMOTE_VICTIM", false, -2);
         return;
     }
@@ -658,11 +647,11 @@ fn oom_cgroup_remote_victim() {
     let mut p_ready = [0i32; 2];
     let mut p_go = [0i32; 2];
     let mut p_done = [0i32; 2];
-    if sys_pipe2(p_ready.as_mut_ptr(), 0) != 0
-        || sys_pipe2(p_go.as_mut_ptr(), 0) != 0
-        || sys_pipe2(p_done.as_mut_ptr(), 0) != 0
+    if sys_pipe2(&mut p_ready, 0) != 0
+        || sys_pipe2(&mut p_go, 0) != 0
+        || sys_pipe2(&mut p_done, 0) != 0
     {
-        let _ = sys_rmdir(cg.as_ptr());
+        let _ = sys_rmdir(cg);
         verdict_detail(b"OOM_CGROUP_REMOTE_VICTIM", false, -3);
         return;
     }
@@ -678,17 +667,17 @@ fn oom_cgroup_remote_victim() {
         if !write_pid_to_procs(procs, sys_getpid()) {
             sys_exit(51);
         }
-        if write_small(b"/proc/self/oom_score_adj\0", b"-1000\n") <= 0 {
+        if write_small(c"/proc/self/oom_score_adj", b"-1000\n") <= 0 {
             sys_exit(52);
         }
-        if !fault_anon(11 * MIB) {
+        if !fault_anon(&mut vm, 11 * MIB) {
             sys_exit(53);
         }
         let b = 1u8;
-        sys_write(p_ready[1] as u64, &b, 1);
+        sys_write(p_ready[1] as u64, &b);
         let mut g = 0u8;
-        sys_read(p_go[0] as u64, &mut g, 1);
-        if !fault_anon(4 * MIB) {
+        sys_read(p_go[0] as u64, &mut g);
+        if !fault_anon(&mut vm, 4 * MIB) {
             sys_exit(54);
         }
         sys_exit(0);
@@ -704,13 +693,13 @@ fn oom_cgroup_remote_victim() {
         if !write_pid_to_procs(procs, sys_getpid()) {
             sys_exit(61);
         }
-        if !fault_anon(2 * MIB) {
+        if !fault_anon(&mut vm, 2 * MIB) {
             sys_exit(62);
         }
         let b = 1u8;
-        sys_write(p_ready[1] as u64, &b, 1);
+        sys_write(p_ready[1] as u64, &b);
         let mut g = 0u8;
-        sys_read(p_done[0] as u64, &mut g, 1);
+        sys_read(p_done[0] as u64, &mut g);
         sys_exit(0);
     }
 
@@ -724,16 +713,16 @@ fn oom_cgroup_remote_victim() {
         if !write_pid_to_procs(procs, sys_getpid()) {
             sys_exit(71);
         }
-        if write_small(b"/proc/self/oom_score_adj\0", b"500\n") <= 0 {
+        if write_small(c"/proc/self/oom_score_adj", b"500\n") <= 0 {
             sys_exit(72);
         }
-        if !fault_anon(16 * MIB) {
+        if !fault_anon(&mut vm, 16 * MIB) {
             sys_exit(73);
         }
         let b = 1u8;
-        sys_write(p_ready[1] as u64, &b, 1);
+        sys_write(p_ready[1] as u64, &b);
         let mut g = 0u8;
-        sys_read(p_done[0] as u64, &mut g, 1);
+        sys_read(p_done[0] as u64, &mut g);
         sys_exit(74);
     }
 
@@ -744,7 +733,7 @@ fn oom_cgroup_remote_victim() {
     // Wait for all 3 children to be mapped (11 + 2 + 16 = 29 MiB < 32 MiB)
     for _ in 0..3 {
         let mut r = 0u8;
-        sys_read(p_ready[0] as u64, &mut r, 1);
+        sys_read(p_ready[0] as u64, &mut r);
     }
     sys_close(p_ready[0] as u64);
 
@@ -752,21 +741,21 @@ fn oom_cgroup_remote_victim() {
     // left to fault, killing Child C (+500) and finishing cleanly without
     // hitting Linux's exit_mmap MMF_OOM_SKIP-before-tlb_finish_mmu race.
     let g = 1u8;
-    sys_write(p_go[1] as u64, &g, 1);
+    sys_write(p_go[1] as u64, &g);
     sys_close(p_go[1] as u64);
 
     let mut st_faulter = 0i32;
-    sys_wait4(pid_faulter, &mut st_faulter, 0, 0);
+    sys_wait4(pid_faulter, Some(&mut st_faulter), 0, None);
 
     let mut st_victim = 0i32;
-    sys_wait4(pid_victim, &mut st_victim, 0, 0);
+    sys_wait4(pid_victim, Some(&mut st_victim), 0, None);
 
     // Release bystander (closing p_done[1] wakes it)
     sys_close(p_done[1] as u64);
     let mut st_bystander = 0i32;
-    sys_wait4(pid_bystander, &mut st_bystander, 0, 0);
+    sys_wait4(pid_bystander, Some(&mut st_bystander), 0, None);
 
-    let _ = sys_rmdir(cg.as_ptr());
+    let _ = sys_rmdir(cg);
 
     let vic_killed = (st_victim & 0x7f) == SIGKILL;
     let faulter_ok = st_faulter == 0;
@@ -780,32 +769,33 @@ fn oom_cgroup_remote_victim() {
     verdict_detail(
         b"OOM_CGROUP_REMOTE_VICTIM",
         ok,
-        (st_victim as i64) * 10000 + (st_faulter as i64) * 100 + (st_bystander as i64),
+        i64::from(st_victim) * 10000 + i64::from(st_faulter) * 100 + i64::from(st_bystander),
     );
 }
 
 fn oom_cgroup_inherited_limit() {
-    let parent_cg = b"/sys/fs/cgroup/hk_oom_inh\0";
-    let child_cg = b"/sys/fs/cgroup/hk_oom_inh/sub\0";
-    let child_procs = b"/sys/fs/cgroup/hk_oom_inh/sub/cgroup.procs\0";
-    let max_f = b"/sys/fs/cgroup/hk_oom_inh/memory.max\0";
-    let swap_max_f = b"/sys/fs/cgroup/hk_oom_inh/memory.swap.max\0";
+    let mut vm = Space::new();
+    let parent_cg = c"/sys/fs/cgroup/hk_oom_inh";
+    let child_cg = c"/sys/fs/cgroup/hk_oom_inh/sub";
+    let child_procs = c"/sys/fs/cgroup/hk_oom_inh/sub/cgroup.procs";
+    let max_f = c"/sys/fs/cgroup/hk_oom_inh/memory.max";
+    let swap_max_f = c"/sys/fs/cgroup/hk_oom_inh/memory.swap.max";
 
-    let _ = sys_rmdir(child_cg.as_ptr());
-    let _ = sys_rmdir(parent_cg.as_ptr());
-    if sys_mkdir(parent_cg.as_ptr(), 0o755) != 0 {
+    let _ = sys_rmdir(child_cg);
+    let _ = sys_rmdir(parent_cg);
+    if sys_mkdir(parent_cg, 0o755) != 0 {
         verdict_detail(b"OOM_CGROUP_INHERITED_LIMIT", false, -1);
         return;
     }
     if write_small(max_f, b"16777216\n") <= 0 {
-        let _ = sys_rmdir(parent_cg.as_ptr());
+        let _ = sys_rmdir(parent_cg);
         verdict_detail(b"OOM_CGROUP_INHERITED_LIMIT", false, -2);
         return;
     }
     let _ = write_small(swap_max_f, b"0\n");
     // Deliberately do NOT write +memory to hk_oom_inh/cgroup.subtree_control
-    if sys_mkdir(child_cg.as_ptr(), 0o755) != 0 {
-        let _ = sys_rmdir(parent_cg.as_ptr());
+    if sys_mkdir(child_cg, 0o755) != 0 {
+        let _ = sys_rmdir(parent_cg);
         verdict_detail(b"OOM_CGROUP_INHERITED_LIMIT", false, -3);
         return;
     }
@@ -815,16 +805,16 @@ fn oom_cgroup_inherited_limit() {
         if !write_pid_to_procs(child_procs, sys_getpid()) {
             sys_exit(81);
         }
-        let _ = fault_anon(24 * MIB);
+        let _ = fault_anon(&mut vm, 24 * MIB);
         sys_exit(82);
     }
 
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
 
-    let _ = sys_rmdir(child_cg.as_ptr());
-    let _ = sys_rmdir(parent_cg.as_ptr());
+    let _ = sys_rmdir(child_cg);
+    let _ = sys_rmdir(parent_cg);
 
     let ok = (st & 0x7f) == SIGKILL;
-    verdict_detail(b"OOM_CGROUP_INHERITED_LIMIT", ok, st as i64);
+    verdict_detail(b"OOM_CGROUP_INHERITED_LIMIT", ok, i64::from(st));
 }

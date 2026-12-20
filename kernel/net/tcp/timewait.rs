@@ -79,6 +79,18 @@ pub struct TwCb {
     last_oow: Option<u64>,
     /// When 2MSL ends (ms; Linux tw_timer's expiry)
     at: u64,
+    /// When TIME_WAIT was entered (ms; Linux tw_entry_stamp)
+    entry: u64,
+}
+
+/// What a connection that reuses a TIME_WAIT entry's tuple takes over
+/// (Linux tcp_twsk_unique): its first sequence number, past anything the
+/// old one sent, and TS.Recent with its age for PAWS
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reuse {
+    pub seq: u32,
+    pub ts_recent: u32,
+    pub ts_stamp: u64,
 }
 
 /// What a segment asks of its TIME_WAIT entry (Linux enum tcp_tw_status)
@@ -132,7 +144,27 @@ impl TwCb {
             ts_stamp: c.ts_stamp,
             last_oow: None,
             at: c.clock + timeo,
+            entry: c.clock,
         }
+    }
+
+    /// Linux tcp_twsk_unique's decision: the connection had timestamps,
+    /// and either connect() comes from a port of its own (`delay` None)
+    /// or the entry is a TIME_WAIT older than `delay` ms
+    /// (tcp_tw_reuse_delay) whose ports may be picked again
+    pub fn reuse(&self, delay: Option<u64>, now: u64) -> Option<Reuse> {
+        let old = |d| self.substate == TcpState::TimeWait && now > self.entry + d;
+        (self.ts_ok && delay.is_none_or(old)).then(|| Reuse {
+            seq: self.next_isn(),
+            ts_recent: self.ts_recent,
+            ts_stamp: self.ts_stamp,
+        })
+    }
+
+    /// Past anything the old connection sent, 0 meaning none (Linux
+    /// tw_snd_nxt + 65535 + 2)
+    fn next_isn(&self) -> u32 {
+        self.snd_nxt.wrapping_add(65535 + 2).max(1)
     }
 
     /// Linux tw_substate
@@ -194,9 +226,7 @@ impl TwCb {
             && (after(s.seq, self.rcv_nxt)
                 || ts.is_some_and(|v| (self.ts_recent.wrapping_sub(v) as i32) < 0))
         {
-            // Linux: past anything the old connection sent, 0 meaning none
-            let isn = self.snd_nxt.wrapping_add(65535 + 2);
-            return TwStatus::Syn(isn.max(1));
+            return TwStatus::Syn(self.next_isn());
         }
         if paws && let Some(m) = mib {
             m.net.inc(LINUX_MIB_PAWS_TW_REJECTED);
@@ -252,6 +282,7 @@ impl TwCb {
         self.substate = TcpState::TimeWait;
         self.rcv_nxt = end;
         if let Some(v) = ts {
+            self.entry = now;
             self.ts_stamp = now;
             self.ts_recent = v;
         }
@@ -409,9 +440,39 @@ impl TimeWait {
         self.inner.lock().0.expires().saturating_sub(now)
     }
 
+    /// Its connection's SO_MARK (Linux tw_mark)
+    pub(super) fn mark(&self) -> u32 {
+        self.params.mark
+    }
+
     /// TIME_WAIT or FIN_WAIT2 (/proc/net/tcp: Linux tw_substate)
     pub fn substate(&self) -> TcpState {
         self.inner.lock().0.substate()
+    }
+
+    /// A connect() wants this tuple, from a port of its own (`bound`) or
+    /// one it is trying: what it takes over if it may have it (Linux
+    /// tcp_twsk_unique; tcp_tw_reuse 1 allows it everywhere, 2 over
+    /// loopback). The caller replaces the entry in ehash, then `kill`s it
+    pub fn unique(&self, bound: bool, now: u64) -> Option<Reuse> {
+        let s = &self.net.sysctl;
+        let t = &self.tuple;
+        let delay = if bound {
+            None
+        } else {
+            let lo = || {
+                self.bind.dev == crate::net::inet::route::LOOPBACK_IFINDEX
+                    || t.raddr.is_loopback()
+                    || t.laddr.is_loopback()
+            };
+            match s.tcp_tw_reuse.load(Ordering::Relaxed) {
+                0 => return None,
+                2 if !lo() => return None,
+                _ => {}
+            }
+            Some(u64::from(s.tcp_tw_reuse_delay.load(Ordering::Relaxed)))
+        };
+        self.inner.lock().0.reuse(delay, now)
     }
 
     /// Arm the 2MSL timer
@@ -448,7 +509,7 @@ impl TimeWait {
     /// which the caller gives to a listener, then [`kill`]s the entry,
     /// or, with no listener, answers with [`syn_ack`].
     pub fn rcv(self: &Arc<Self>, skb: Box<SkBuff>, now: u64) -> Option<Box<SkBuff>> {
-        let (s, _) = super::output::parse(skb.data())?;
+        let (s, _) = super::output::parse_skb(&skb)?;
         let rfc1337 = self.net.sysctl.tcp_rfc1337.load(Ordering::Relaxed) != 0;
         let mut g = self.inner.lock();
         let st = g.0.rcv(&s, now, rfc1337, Some(&self.net.mib));

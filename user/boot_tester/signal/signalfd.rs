@@ -38,33 +38,33 @@ fn test_signalfd_fork() {
     use hk_syscall::{sys_exit, sys_fork, sys_wait4};
     const EAGAIN: i64 = -11;
     let mask: u64 = 1 << (SIGUSR1 - 1);
-    sys_rt_sigprocmask(SIG_BLOCK, &mask as *const u64 as u64, 0, 8);
-    let fd = sys_signalfd4(-1, &mask as *const u64, 8, SFD_NONBLOCK);
+    sys_rt_sigprocmask(SIG_BLOCK, Some(&mask), None);
+    let fd = sys_signalfd4(-1, &mask, 8, SFD_NONBLOCK);
     if fd < 0 {
         println(b"SIGNALFD_FORK:FAIL signalfd4");
         return;
     }
     // A SIGUSR1 earlier tests left pending goes first
     let mut drain = [0u8; 128];
-    while sys_read(fd as u64, drain.as_mut_ptr(), 128) > 0 {}
+    while sys_read(fd as u64, &mut drain) > 0 {}
     let pid = sys_fork();
     if pid == 0 {
         sys_tgkill(sys_getpid(), sys_gettid(), SIGUSR1);
         let mut info = [0u8; 128];
-        let n = sys_read(fd as u64, info.as_mut_ptr(), 128);
+        let n = sys_read(fd as u64, &mut info);
         let signo = u32::from_ne_bytes([info[0], info[1], info[2], info[3]]);
         sys_exit(if n == 128 && signo == SIGUSR1 { 0 } else { 1 });
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let mut info = [0u8; 128];
-    let mine = sys_read(fd as u64, info.as_mut_ptr(), 128);
+    let mine = sys_read(fd as u64, &mut info);
     sys_close(fd as u64);
     if st == 0 && mine == EAGAIN {
         pass(b"SIGNALFD_FORK");
     } else {
         print(b"SIGNALFD_FORK:FAIL status ");
-        print_num(st as i64);
+        print_num(i64::from(st));
         print(b" parent read ");
         print_num(mine);
         println(b"");
@@ -76,12 +76,7 @@ fn test_signalfd_create() {
     // Block SIGUSR1 first (signalfd requires signals to be blocked)
     let mask: u64 = 1 << (SIGUSR1 - 1);
     let mut old_mask: u64 = 0;
-    let ret = sys_rt_sigprocmask(
-        SIG_BLOCK,
-        &mask as *const u64 as u64,
-        &mut old_mask as *mut u64 as u64,
-        8,
-    );
+    let ret = sys_rt_sigprocmask(SIG_BLOCK, Some(&mask), Some(&mut old_mask));
     if ret != 0 {
         print(b"SIGNALFD_CREATE:FAIL: sigprocmask returned ");
         print_num(ret);
@@ -89,7 +84,7 @@ fn test_signalfd_create() {
     }
 
     // Create signalfd for SIGUSR1
-    let fd = sys_signalfd4(-1, &mask as *const u64, 8, 0);
+    let fd = sys_signalfd4(-1, &mask, 8, 0);
     if fd < 0 {
         print(b"SIGNALFD_CREATE:FAIL: signalfd4 returned ");
         print_num(fd);
@@ -110,7 +105,7 @@ fn test_signalfd_create() {
 fn test_signalfd_nonblock() {
     // Block SIGUSR1
     let mask: u64 = 1 << (SIGUSR1 - 1);
-    let ret = sys_rt_sigprocmask(SIG_BLOCK, &mask as *const u64 as u64, 0, 8);
+    let ret = sys_rt_sigprocmask(SIG_BLOCK, Some(&mask), None);
     if ret != 0 {
         print(b"SIGNALFD_NONBLOCK:FAIL: sigprocmask returned ");
         print_num(ret);
@@ -118,7 +113,7 @@ fn test_signalfd_nonblock() {
     }
 
     // Create signalfd with NONBLOCK
-    let fd = sys_signalfd4(-1, &mask as *const u64, 8, SFD_NONBLOCK);
+    let fd = sys_signalfd4(-1, &mask, 8, SFD_NONBLOCK);
     if fd < 0 {
         print(b"SIGNALFD_NONBLOCK:FAIL: signalfd4 returned ");
         print_num(fd);
@@ -127,7 +122,7 @@ fn test_signalfd_nonblock() {
 
     // Read should return EAGAIN (-11) since no signals pending
     let mut buf = [0u8; 128];
-    let ret = sys_read(fd as u64, buf.as_mut_ptr(), 128);
+    let ret = sys_read(fd as u64, &mut buf);
     sys_close(fd as u64);
 
     if ret == -11 {
@@ -143,7 +138,7 @@ fn test_signalfd_nonblock() {
 fn test_signalfd_read() {
     // Block SIGUSR1
     let mask: u64 = 1 << (SIGUSR1 - 1);
-    let ret = sys_rt_sigprocmask(SIG_BLOCK, &mask as *const u64 as u64, 0, 8);
+    let ret = sys_rt_sigprocmask(SIG_BLOCK, Some(&mask), None);
     if ret != 0 {
         print(b"SIGNALFD_READ:FAIL: sigprocmask returned ");
         print_num(ret);
@@ -151,7 +146,7 @@ fn test_signalfd_read() {
     }
 
     // Create signalfd with NONBLOCK so we don't block forever if signal not delivered
-    let fd = sys_signalfd4(-1, &mask as *const u64, 8, SFD_NONBLOCK);
+    let fd = sys_signalfd4(-1, &mask, 8, SFD_NONBLOCK);
     if fd < 0 {
         print(b"SIGNALFD_READ:FAIL: signalfd4 returned ");
         print_num(fd);
@@ -171,7 +166,7 @@ fn test_signalfd_read() {
 
     // Read should return signalfd_siginfo (128 bytes)
     let mut buf = [0u8; 128];
-    let ret = sys_read(fd as u64, buf.as_mut_ptr(), 128);
+    let ret = sys_read(fd as u64, &mut buf);
     sys_close(fd as u64);
 
     if ret != 128 {
@@ -184,9 +179,9 @@ fn test_signalfd_read() {
     let signo = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
     if signo != SIGUSR1 {
         print(b"SIGNALFD_READ:FAIL: expected signal ");
-        print_num(SIGUSR1 as i64);
+        print_num(i64::from(SIGUSR1));
         print(b", got ");
-        print_num(signo as i64);
+        print_num(i64::from(signo));
         return;
     }
 
@@ -197,7 +192,7 @@ fn test_signalfd_read() {
 fn test_signalfd_poll() {
     // Block SIGUSR1
     let mask: u64 = 1 << (SIGUSR1 - 1);
-    let ret = sys_rt_sigprocmask(SIG_BLOCK, &mask as *const u64 as u64, 0, 8);
+    let ret = sys_rt_sigprocmask(SIG_BLOCK, Some(&mask), None);
     if ret != 0 {
         print(b"SIGNALFD_POLL:FAIL: sigprocmask returned ");
         print_num(ret);
@@ -205,7 +200,7 @@ fn test_signalfd_poll() {
     }
 
     // Create signalfd
-    let fd = sys_signalfd4(-1, &mask as *const u64, 8, SFD_NONBLOCK);
+    let fd = sys_signalfd4(-1, &mask, 8, SFD_NONBLOCK);
     if fd < 0 {
         print(b"SIGNALFD_POLL:FAIL: signalfd4 returned ");
         print_num(fd);
@@ -218,12 +213,12 @@ fn test_signalfd_poll() {
         events: POLLIN,
         revents: 0,
     };
-    let ret = sys_poll(&mut pfd, 1, 0); // timeout=0 for non-blocking poll
+    let ret = sys_poll(core::slice::from_mut(&mut pfd), 0); // timeout=0 for non-blocking poll
     if ret != 0 || pfd.revents != 0 {
         print(b"SIGNALFD_POLL:FAIL: poll with no signal returned ");
         print_num(ret);
         print(b", revents=");
-        print_num(pfd.revents as i64);
+        print_num(i64::from(pfd.revents));
         sys_close(fd as u64);
         return;
     }
@@ -241,7 +236,7 @@ fn test_signalfd_poll() {
 
     // Poll should now return 1 with POLLIN
     pfd.revents = 0;
-    let ret = sys_poll(&mut pfd, 1, 0);
+    let ret = sys_poll(core::slice::from_mut(&mut pfd), 0);
     if ret != 1 {
         print(b"SIGNALFD_POLL:FAIL: poll after signal returned ");
         print_num(ret);
@@ -251,14 +246,14 @@ fn test_signalfd_poll() {
 
     if (pfd.revents & POLLIN) == 0 {
         print(b"SIGNALFD_POLL:FAIL: revents missing POLLIN, got ");
-        print_num(pfd.revents as i64);
+        print_num(i64::from(pfd.revents));
         sys_close(fd as u64);
         return;
     }
 
     // Consume the signal
     let mut buf = [0u8; 128];
-    sys_read(fd as u64, buf.as_mut_ptr(), 128);
+    sys_read(fd as u64, &mut buf);
     sys_close(fd as u64);
 
     pass(b"SIGNALFD_POLL");
@@ -268,7 +263,7 @@ fn test_signalfd_poll() {
 fn test_signalfd_mask_update() {
     // Block SIGUSR1
     let mask1: u64 = 1 << (SIGUSR1 - 1);
-    let ret = sys_rt_sigprocmask(SIG_BLOCK, &mask1 as *const u64 as u64, 0, 8);
+    let ret = sys_rt_sigprocmask(SIG_BLOCK, Some(&mask1), None);
     if ret != 0 {
         print(b"SIGNALFD_MASK_UPDATE:FAIL: sigprocmask returned ");
         print_num(ret);
@@ -276,7 +271,7 @@ fn test_signalfd_mask_update() {
     }
 
     // Create signalfd for SIGUSR1
-    let fd = sys_signalfd4(-1, &mask1 as *const u64, 8, SFD_NONBLOCK);
+    let fd = sys_signalfd4(-1, &mask1, 8, SFD_NONBLOCK);
     if fd < 0 {
         print(b"SIGNALFD_MASK_UPDATE:FAIL: signalfd4 returned ");
         print_num(fd);
@@ -285,7 +280,7 @@ fn test_signalfd_mask_update() {
 
     // Update mask to empty (no signals monitored)
     let mask2: u64 = 0;
-    let ret = sys_signalfd4(fd as i32, &mask2 as *const u64, 8, 0);
+    let ret = sys_signalfd4(fd as i32, &mask2, 8, 0);
     if ret != fd {
         print(b"SIGNALFD_MASK_UPDATE:FAIL: update returned ");
         print_num(ret);
@@ -302,7 +297,7 @@ fn test_signalfd_mask_update() {
 
     // Read should return EAGAIN since mask is empty
     let mut buf = [0u8; 128];
-    let ret = sys_read(fd as u64, buf.as_mut_ptr(), 128);
+    let ret = sys_read(fd as u64, &mut buf);
     sys_close(fd as u64);
 
     if ret == -11 {

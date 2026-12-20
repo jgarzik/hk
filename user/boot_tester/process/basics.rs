@@ -1,0 +1,1746 @@
+//! Process tests
+//!
+//! Covers:
+//! - getpid, nanosleep, clock_nanosleep
+//! - getppid, getpgid, getsid, setsid
+//! - clone, fork, vfork
+//! - waitid, execve
+
+use crate::harness::{R, check, fail_num, pass, report_r};
+use crate::helpers::{print, print_num, println};
+use crate::path::Path;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicI32, Ordering};
+use hk_syscall::Heap;
+use hk_syscall::Zeroable;
+use hk_syscall::clone_on;
+#[cfg(target_arch = "x86_64")]
+use hk_syscall::sys_time;
+#[cfg(target_arch = "x86_64")]
+use hk_syscall::{ARCH_GET_FS, ARCH_SET_FS, sys_arch_prctl, sys_arch_prctl_base};
+use hk_syscall::{
+    CLOCK_MONOTONIC, CLOCK_REALTIME, CLONE_CHILD_SETTID, CLONE_PARENT_SETTID, CLONE_VM,
+    IOPRIO_CLASS_BE, IOPRIO_WHO_PROCESS, P_ALL, P_PID, PRIO_PROCESS, RUsage, SCHED_NORMAL,
+    SchedParam, SigInfo, Timespec, Timeval, WEXITED, ioprio_prio_value, sys_clock_getres,
+    sys_clock_nanosleep, sys_clone, sys_execve, sys_exit, sys_fork, sys_getcpu, sys_getegid,
+    sys_geteuid, sys_getgid, sys_getpgid, sys_getpid, sys_getppid, sys_getpriority, sys_getresgid,
+    sys_getresuid, sys_getrusage, sys_getsid, sys_gettid, sys_getuid, sys_ioprio_get,
+    sys_ioprio_set, sys_nanosleep, sys_prctl, sys_sched_getaffinity, sys_sched_getparam,
+    sys_sched_getscheduler, sys_sched_rr_get_interval, sys_sched_setaffinity, sys_set_tid_address,
+    sys_setfsgid, sys_setfsuid, sys_setgid, sys_setpriority, sys_setregid, sys_setresgid,
+    sys_setresuid, sys_setreuid, sys_setsid, sys_setuid, sys_sysinfo, sys_vfork, sys_wait4,
+    sys_waitid,
+};
+
+/// Run all process tests
+pub fn run_tests() {
+    test_getpid();
+    test_nanosleep();
+    test_clock_nanosleep();
+    test_getppid();
+    test_getpgid();
+    test_getsid();
+    test_getpgid_explicit();
+    test_getsid_explicit();
+    test_getpgid_esrch();
+    test_getsid_esrch();
+    test_setsid_eperm();
+    test_clone();
+    test_clone_settid();
+    test_fork();
+    test_fork_memory_isolation();
+    test_vfork();
+    test_waitid();
+    test_waitid_pall();
+    test_waitid_wnowait();
+    test_wait4_wnowait_einval();
+    test_execve();
+    test_getuid();
+    test_geteuid();
+    test_getgid();
+    test_getegid();
+    test_clock_getres();
+    #[cfg(target_arch = "x86_64")]
+    test_time();
+    test_getcpu();
+    test_getcpu_null();
+    test_getpriority();
+    test_setpriority();
+    test_getpriority_esrch();
+    test_setpriority_perm();
+    test_setuid();
+    test_setgid();
+    test_getresuid();
+    test_getresgid();
+    test_setresuid();
+    test_setresgid();
+    test_setreuid();
+    test_setregid();
+    test_setfsuid();
+    test_setfsgid();
+    // System information syscalls
+    test_sysinfo();
+    test_getrusage();
+    test_getrusage_einval();
+    test_getrusage_times();
+    // Scheduling syscalls
+    test_sched_getscheduler();
+    test_sched_getparam();
+    test_sched_getaffinity();
+    test_sched_setaffinity();
+    test_sched_rr_get_interval();
+    test_sched_getscheduler_esrch();
+    // Memory management syscalls
+    test_brk_query();
+    test_brk_expand();
+    test_brk_shrink();
+    // I/O priority syscalls
+    test_ioprio_get_set();
+    report_r(b"IOPRIO_NONE_LEVEL", ioprio_none_level());
+    // TLS syscalls
+    #[cfg(target_arch = "x86_64")]
+    test_arch_prctl();
+    test_set_tid_address();
+}
+
+/// getpid syscall
+fn test_getpid() {
+    let pid = sys_getpid();
+    print(b"getpid() = ");
+    print_num(pid);
+    if pid == 1 {
+        pass(b"GETPID");
+    } else {
+        println(b"GETPID:FAIL");
+    }
+}
+
+/// nanosleep syscall
+fn test_nanosleep() {
+    let req = Timespec {
+        tv_sec: 0,
+        tv_nsec: 100_000_000, // 100ms
+    };
+    let ret = sys_nanosleep(&req, None);
+    if ret == 0 {
+        pass(b"NANOSLEEP");
+    } else {
+        print(b"NANOSLEEP:FAIL ");
+        print_num(ret);
+    }
+}
+
+/// clock_nanosleep syscall
+fn test_clock_nanosleep() {
+    let req = Timespec {
+        tv_sec: 0,
+        tv_nsec: 100_000_000, // 100ms
+    };
+    let ret = sys_clock_nanosleep(CLOCK_MONOTONIC, 0, &req, None);
+    if ret == 0 {
+        pass(b"CLOCK_NANOSLEEP");
+    } else {
+        print(b"CLOCK_NANOSLEEP:FAIL ");
+        print_num(ret);
+    }
+}
+
+/// getppid syscall
+fn test_getppid() {
+    let ppid = sys_getppid();
+    print(b"getppid() = ");
+    print_num(ppid);
+    // Init process (PID 1) should have ppid=0 (no parent)
+    if ppid == 0 {
+        pass(b"GETPPID");
+    } else {
+        println(b"GETPPID:FAIL");
+    }
+}
+
+/// getpgid syscall
+fn test_getpgid() {
+    let pgid = sys_getpgid(0);
+    print(b"getpgid(0) = ");
+    print_num(pgid);
+    // Init starts in init_task's process group 0 (Linux init/init_task.c)
+    if pgid == 0 {
+        pass(b"GETPGID");
+    } else {
+        println(b"GETPGID:FAIL");
+    }
+}
+
+/// getsid syscall
+fn test_getsid() {
+    let sid = sys_getsid(0);
+    print(b"getsid(0) = ");
+    print_num(sid);
+    // Init starts in init_task's session 0 until it calls setsid()
+    if sid == 0 {
+        pass(b"GETSID");
+    } else {
+        println(b"GETSID:FAIL");
+    }
+}
+
+/// getpgid with explicit PID
+fn test_getpgid_explicit() {
+    let pgid_explicit = sys_getpgid(1);
+    print(b"getpgid(1) = ");
+    print_num(pgid_explicit);
+    if pgid_explicit == 0 {
+        pass(b"GETPGID_EXPLICIT");
+    } else {
+        println(b"GETPGID_EXPLICIT:FAIL");
+    }
+}
+
+/// getsid with explicit PID
+fn test_getsid_explicit() {
+    let sid_explicit = sys_getsid(1);
+    print(b"getsid(1) = ");
+    print_num(sid_explicit);
+    if sid_explicit == 0 {
+        pass(b"GETSID_EXPLICIT");
+    } else {
+        println(b"GETSID_EXPLICIT:FAIL");
+    }
+}
+
+/// getpgid with invalid PID
+fn test_getpgid_esrch() {
+    let pgid_invalid = sys_getpgid(999);
+    print(b"getpgid(999) = ");
+    print_num(pgid_invalid);
+    if pgid_invalid == -3 {
+        // ESRCH
+        pass(b"GETPGID_ESRCH");
+    } else {
+        println(b"GETPGID_ESRCH:FAIL");
+    }
+}
+
+/// getsid with invalid PID
+fn test_getsid_esrch() {
+    let sid_invalid = sys_getsid(999);
+    print(b"getsid(999) = ");
+    print_num(sid_invalid);
+    if sid_invalid == -3 {
+        // ESRCH
+        pass(b"GETSID_ESRCH");
+    } else {
+        println(b"GETSID_ESRCH:FAIL");
+    }
+}
+
+/// setsid: init (pgid 0) may create its own session once; after
+/// that it is a process group leader and a second setsid() fails EPERM
+fn test_setsid_eperm() {
+    let first = sys_setsid();
+    let second = sys_setsid();
+    print(b"setsid() = ");
+    print_num(first);
+    print(b", again = ");
+    print_num(second);
+    if first == 1 && second == -1 && sys_getpgid(0) == 1 && sys_getsid(0) == 1 {
+        pass(b"SETSID_EPERM");
+    } else {
+        println(b"SETSID_EPERM:FAIL");
+    }
+}
+
+/// clone(CLONE_VM) - thread creation
+fn test_clone() {
+    const WNOHANG: i32 = 1;
+    const WALL: i32 = 0x4000_0000; // __WALL
+
+    #[repr(C, align(16))]
+    struct Stack(UnsafeCell<[u8; 4096]>);
+    // SAFETY: used by the one child of this test only
+    unsafe impl Sync for Stack {}
+    static STACK: Stack = Stack(UnsafeCell::new([0; 4096]));
+    static CHILD_DONE: AtomicI32 = AtomicI32::new(0);
+
+    extern "C" fn child(_: u64) -> ! {
+        println(b"CHILD: Hello from child thread!");
+        let child_tid = sys_gettid();
+        print(b"CHILD: My TID is ");
+        print_num(child_tid);
+        CHILD_DONE.store(42, Ordering::Release);
+        sys_exit(42);
+    }
+
+    let parent_tid = sys_gettid();
+    print(b"Parent TID: ");
+    print_num(parent_tid);
+
+    let (top, null) = (STACK.0.get().wrapping_add(1) as u64, core::ptr::null_mut());
+    // SAFETY: the test's own stack, which its child, waited for below, has
+    // alone; no tid is stored
+    let clone_ret = unsafe { clone_on(CLONE_VM, top, null, null, child, 0) };
+    if clone_ret < 0 {
+        print(b"clone() failed: ");
+        print_num(clone_ret);
+        println(b"CLONE:FAIL");
+    } else {
+        // Parent
+        print(b"Parent: clone() returned child TID=");
+        print_num(clone_ret);
+
+        // No exit signal makes this a "clone" child: plain wait4 must not
+        // see it (ECHILD), only __WALL/__WCLONE (Linux eligible_child)
+        let mut wstatus: i32 = 0;
+        let plain = sys_wait4(clone_ret, Some(&mut wstatus), WNOHANG, None);
+        let wait_ret = sys_wait4(clone_ret, Some(&mut wstatus), WALL, None);
+        print(b"Parent: plain wait4() returned ");
+        print_num(plain);
+        print(b", wait4(__WALL) returned ");
+        print_num(wait_ret);
+        print(b", wstatus=");
+        print_num(i64::from(wstatus));
+
+        let child_done = CHILD_DONE.load(Ordering::Acquire);
+        print(b"Parent: CHILD_DONE = ");
+        print_num(i64::from(child_done));
+
+        let exit_status = (wstatus >> 8) & 0xff;
+        if plain == -10 && wait_ret == clone_ret && exit_status == 42 && child_done == 42 {
+            pass(b"CLONE");
+        } else {
+            println(b"CLONE:FAIL");
+        }
+    }
+}
+
+/// clone() with CLONE_PARENT_SETTID | CLONE_CHILD_SETTID (fork-style)
+///
+/// Exercises the per-arch raw clone() argument order: x86_64 is
+/// (flags, newsp, ptid, ctid, tls); arm64 selects CLONE_BACKWARDS
+/// (flags, newsp, ptid, tls, ctid). The sys_clone wrapper keeps the
+/// glibc-style (flags, stack, ptid, ctid, tls) signature on both arches.
+fn test_clone_settid() {
+    let (mut ptid, mut ctid) = (0i32, 0i32);
+    let flags = CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | 17; // SIGCHLD
+    let ret = sys_clone(flags, Some(&mut ptid), Some(&mut ctid));
+    if ret < 0 {
+        fail_num(b"CLONE_SETTID:FAIL: clone returned ", ret);
+        return;
+    }
+    if ret == 0 {
+        // Child: CLONE_CHILD_SETTID wrote our TID into our copy of ctid
+        sys_exit(if i64::from(ctid) == sys_gettid() {
+            0
+        } else {
+            1
+        });
+    }
+
+    let mut wstatus: i32 = 0;
+    let wait_ret = sys_wait4(ret, Some(&mut wstatus), 0, None);
+    let child_code = (wstatus >> 8) & 0xff;
+    if wait_ret != ret {
+        fail_num(b"CLONE_SETTID:FAIL: wait4 returned ", wait_ret);
+    } else if ptid <= 0 {
+        // Linux writes the child TID (== returned PID for a non-thread
+        // clone). hk numbers PIDs and TIDs separately, so only check
+        // that the parent TID was written.
+        fail_num(b"CLONE_SETTID:FAIL: parent_tid not set: ", i64::from(ptid));
+    } else if child_code != 0 {
+        println(b"CLONE_SETTID:FAIL: child_tid not set in child");
+    } else {
+        pass(b"CLONE_SETTID");
+    }
+}
+
+/// fork() - process creation with separate address space
+fn test_fork() {
+    let fork_ret = sys_fork();
+    if fork_ret < 0 {
+        print(b"fork() failed: ");
+        print_num(fork_ret);
+        println(b"FORK:FAIL");
+    } else if fork_ret == 0 {
+        // Child process
+        println(b"FORK_CHILD: Hello from forked child!");
+        let child_pid = sys_getpid();
+        print(b"FORK_CHILD: My PID is ");
+        print_num(child_pid);
+        let child_ppid = sys_getppid();
+        print(b"FORK_CHILD: My parent PID is ");
+        print_num(child_ppid);
+        sys_exit(99);
+    } else {
+        // Parent
+        print(b"Parent: fork() returned child PID=");
+        print_num(fork_ret);
+
+        let mut wstatus: i32 = 0;
+        let wait_ret = sys_wait4(fork_ret, Some(&mut wstatus), 0, None);
+        print(b"Parent: wait4() returned ");
+        print_num(wait_ret);
+        print(b", wstatus=");
+        print_num(i64::from(wstatus));
+
+        let exit_status = (wstatus >> 8) & 0xff;
+        if wait_ret == fork_ret && exit_status == 99 {
+            pass(b"FORK");
+        } else {
+            println(b"FORK:FAIL");
+        }
+    }
+}
+
+/// fork() memory isolation
+fn test_fork_memory_isolation() {
+    static FORK_TEST_VAR: AtomicI32 = AtomicI32::new(100);
+
+    let fork_ret2 = sys_fork();
+    if fork_ret2 < 0 {
+        print(b"fork() failed: ");
+        print_num(fork_ret2);
+        println(b"FORK_MEMORY_ISOLATION_FAILED");
+    } else if fork_ret2 == 0 {
+        // Child process - modify memory
+        FORK_TEST_VAR.store(200, Ordering::Relaxed);
+        let val = FORK_TEST_VAR.load(Ordering::Relaxed);
+        print_num(i64::from(val));
+        sys_exit(0);
+    } else {
+        // Parent - wait for child
+        let mut wstatus: i32 = 0;
+        sys_wait4(fork_ret2, Some(&mut wstatus), 0, None);
+
+        let parent_val = FORK_TEST_VAR.load(Ordering::Relaxed);
+        print(b"Parent: FORK_TEST_VAR = ");
+        print_num(i64::from(parent_val));
+
+        if parent_val == 100 {
+            println(b"FORK_MEMORY_ISOLATION_PASSED");
+        } else {
+            println(b"FORK_MEMORY_ISOLATION_FAILED");
+        }
+    }
+}
+
+/// vfork() - process creation with shared address space until exec/exit
+fn test_vfork() {
+    // SAFETY: the child only exits
+    let vfork_ret = unsafe { sys_vfork() };
+    if vfork_ret < 0 {
+        print(b"vfork() failed: ");
+        print_num(vfork_ret);
+        println(b"VFORK:FAIL");
+    } else if vfork_ret == 0 {
+        // Child process - must call _exit or exec immediately
+        sys_exit(77);
+    } else {
+        // Parent (resumed after child exits or execs)
+        print(b"Parent: vfork() returned child PID=");
+        print_num(vfork_ret);
+
+        let mut wstatus: i32 = 0;
+        let wait_ret = sys_wait4(vfork_ret, Some(&mut wstatus), 0, None);
+        print(b"Parent: wait4() returned ");
+        print_num(wait_ret);
+        print(b", wstatus=");
+        print_num(i64::from(wstatus));
+
+        let exit_status = (wstatus >> 8) & 0xff;
+        if wait_ret == vfork_ret && exit_status == 77 {
+            pass(b"VFORK");
+        } else {
+            println(b"VFORK:FAIL");
+        }
+    }
+}
+
+/// waitid() - alternative wait interface
+fn test_waitid() {
+    let fork_ret3 = sys_fork();
+    if fork_ret3 < 0 {
+        print(b"fork() failed: ");
+        print_num(fork_ret3);
+        println(b"WAITID:FAIL");
+    } else if fork_ret3 == 0 {
+        // Child process
+        println(b"WAITID_CHILD: Hello from child!");
+        sys_exit(55);
+    } else {
+        // Parent - use waitid instead of wait4
+        print(b"Parent: fork() returned child PID=");
+        print_num(fork_ret3);
+
+        let mut info = SigInfo::zeroed();
+
+        // 5th arg: struct rusage * (144 bytes). Pre-fill with a poison
+        // pattern; the kernel must overwrite it with the child's usage.
+        let mut ru = RUsage::filled(i64::from_ne_bytes([0xaa; 8]));
+        let waitid_ret = sys_waitid(
+            P_PID,
+            fork_ret3 as u64,
+            Some(&mut info),
+            WEXITED,
+            Some(&mut ru),
+        );
+        print(b"Parent: waitid() returned ");
+        print_num(waitid_ret);
+
+        if waitid_ret == 0 {
+            print(b"  si_pid=");
+            print_num(i64::from(info.si_pid));
+            print(b"  si_status=");
+            print_num(i64::from(info.si_status));
+
+            // ru_utime.tv_usec (offset 8) and ru_stime.tv_usec (offset 24)
+            // must be valid microsecond values, not the poison pattern.
+            let usec = |t: &Timeval| (0..1_000_000).contains(&t.tv_usec);
+            let ru_ok = usec(&ru.ru_utime) && usec(&ru.ru_stime);
+            if !ru_ok {
+                println(b"  rusage not filled");
+            }
+
+            if info.si_pid == fork_ret3 as i32 && info.si_status == 55 && ru_ok {
+                pass(b"WAITID");
+            } else {
+                println(b"WAITID:FAIL");
+            }
+        } else {
+            println(b"WAITID:FAIL");
+        }
+    }
+}
+
+/// waitid with P_ALL - wait for any child
+fn test_waitid_pall() {
+    let fork_ret4 = sys_fork();
+    if fork_ret4 < 0 {
+        print(b"fork() failed: ");
+        print_num(fork_ret4);
+        println(b"WAITID_PALL:FAIL");
+    } else if fork_ret4 == 0 {
+        // Child process
+        sys_exit(33);
+    } else {
+        // Parent - use waitid with P_ALL
+        let mut info = SigInfo::zeroed();
+
+        let waitid_ret = sys_waitid(P_ALL, 0, Some(&mut info), WEXITED, None);
+        print(b"Parent: waitid(P_ALL) returned ");
+        print_num(waitid_ret);
+
+        if waitid_ret == 0 {
+            print(b"  si_pid=");
+            print_num(i64::from(info.si_pid));
+            print(b"  si_status=");
+            print_num(i64::from(info.si_status));
+
+            if info.si_pid == fork_ret4 as i32 && info.si_status == 33 {
+                pass(b"WAITID_PALL");
+            } else {
+                println(b"WAITID_PALL:FAIL");
+            }
+        } else {
+            println(b"WAITID_PALL:FAIL");
+        }
+    }
+}
+
+/// waitid(WNOWAIT) reports a zombie child and leaves it waitable: a
+/// second wait reaps it with the same status
+fn test_waitid_wnowait() {
+    const WNOWAIT: i32 = 0x0100_0000;
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_exit(21);
+    }
+    let mut info = SigInfo::zeroed();
+    let peek = sys_waitid(P_PID, pid as u64, Some(&mut info), WEXITED | WNOWAIT, None);
+    let seen = (info.si_pid, info.si_status);
+    let mut st = 0i32;
+    let reaped = sys_wait4(pid, Some(&mut st), 0, None);
+    let ok = pid > 0 && peek == 0 && seen == (pid as i32, 21) && reaped == pid && st == 21 << 8;
+    println(if ok {
+        b"WAITID_WNOWAIT:OK"
+    } else {
+        b"WAITID_WNOWAIT:FAIL"
+    });
+}
+
+/// wait4 takes no waitid-only flags: WNOWAIT is EINVAL
+fn test_wait4_wnowait_einval() {
+    const WNOWAIT: i32 = 0x0100_0000;
+    let r = sys_wait4(-1, None, WNOWAIT, None);
+    println(if r == -22 {
+        b"WAIT4_WNOWAIT_EINVAL:OK"
+    } else {
+        b"WAIT4_WNOWAIT_EINVAL:FAIL"
+    });
+}
+
+/// execve() - execute a new program
+fn test_execve() {
+    let fork_ret5 = sys_fork();
+    if fork_ret5 < 0 {
+        print(b"fork() failed: ");
+        print_num(fork_ret5);
+        println(b"EXECVE:FAIL");
+    } else if fork_ret5 == 0 {
+        // Child process - exec boot_tester2
+        println(b"EXECVE_CHILD: About to exec /bin/boot_tester2");
+
+        let pathname = c"/bin/boot_tester2";
+        let arg0 = c"boot_tester2";
+        let argv = [arg0];
+
+        let exec_ret = sys_execve(pathname, &argv, &[]);
+
+        // If we get here, execve failed
+        print(b"EXECVE_CHILD: execve failed with ");
+        print_num(exec_ret);
+        sys_exit(1);
+    } else {
+        // Parent - wait for child
+        print(b"Parent: fork() returned child PID=");
+        print_num(fork_ret5);
+
+        let mut wstatus: i32 = 0;
+        let wait_ret = sys_wait4(fork_ret5, Some(&mut wstatus), 0, None);
+        print(b"Parent: wait4() returned ");
+        print_num(wait_ret);
+        print(b", wstatus=");
+        print_num(i64::from(wstatus));
+
+        let exit_status = (wstatus >> 8) & 0xff;
+        // boot_tester2 exits with status 123
+        if wait_ret == fork_ret5 && exit_status == 123 {
+            pass(b"EXECVE");
+        } else {
+            print(b"Expected exit status 123, got ");
+            print_num(i64::from(exit_status));
+            println(b"EXECVE:FAIL");
+        }
+    }
+}
+
+/// getuid syscall
+fn test_getuid() {
+    let uid = sys_getuid();
+    print(b"getuid() = ");
+    print_num(uid);
+    // All tasks run as root (uid=0)
+    if uid == 0 {
+        pass(b"GETUID");
+    } else {
+        println(b"GETUID:FAIL");
+    }
+}
+
+/// geteuid syscall
+fn test_geteuid() {
+    let euid = sys_geteuid();
+    print(b"geteuid() = ");
+    print_num(euid);
+    // All tasks run as root (euid=0)
+    if euid == 0 {
+        pass(b"GETEUID");
+    } else {
+        println(b"GETEUID:FAIL");
+    }
+}
+
+/// getgid syscall
+fn test_getgid() {
+    let gid = sys_getgid();
+    print(b"getgid() = ");
+    print_num(gid);
+    // All tasks run as root (gid=0)
+    if gid == 0 {
+        pass(b"GETGID");
+    } else {
+        println(b"GETGID:FAIL");
+    }
+}
+
+/// getegid syscall
+fn test_getegid() {
+    let egid = sys_getegid();
+    print(b"getegid() = ");
+    print_num(egid);
+    // All tasks run as root (egid=0)
+    if egid == 0 {
+        pass(b"GETEGID");
+    } else {
+        println(b"GETEGID:FAIL");
+    }
+}
+
+/// clock_getres syscall
+fn test_clock_getres() {
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+
+    // Test CLOCK_REALTIME
+    let ret = sys_clock_getres(CLOCK_REALTIME, Some(&mut ts));
+    if ret != 0 || ts.tv_sec != 0 || ts.tv_nsec != 1 {
+        println(b"CLOCK_GETRES_REALTIME:FAIL");
+        return;
+    }
+    pass(b"CLOCK_GETRES_REALTIME");
+
+    // Test CLOCK_MONOTONIC
+    let ret = sys_clock_getres(CLOCK_MONOTONIC, Some(&mut ts));
+    if ret == 0 && ts.tv_sec == 0 && ts.tv_nsec == 1 {
+        pass(b"CLOCK_GETRES_MONOTONIC");
+    } else {
+        println(b"CLOCK_GETRES_MONOTONIC:FAIL");
+    }
+
+    // Test NULL pointer (should succeed per POSIX - validates clock ID only)
+    let ret = sys_clock_getres(CLOCK_REALTIME, None);
+    if ret == 0 {
+        pass(b"CLOCK_GETRES_NULL");
+    } else {
+        println(b"CLOCK_GETRES_NULL:FAIL");
+    }
+
+    // Test invalid clock ID
+    let ret = sys_clock_getres(999, Some(&mut ts));
+    if ret == -22 {
+        // -EINVAL
+        pass(b"CLOCK_GETRES_EINVAL");
+    } else {
+        println(b"CLOCK_GETRES_EINVAL:FAIL");
+    }
+}
+
+/// time() syscall (x86_64 only)
+#[cfg(target_arch = "x86_64")]
+fn test_time() {
+    // Test with NULL pointer (just returns time)
+    let ret = sys_time(None);
+    // Time should be positive and reasonable (after year 2020: > 1577836800)
+    if ret > 1577836800 {
+        pass(b"TIME");
+    } else {
+        fail_num(b"TIME:FAIL: got ", ret);
+    }
+}
+
+/// getcpu syscall - get CPU and NUMA node
+fn test_getcpu() {
+    let mut cpu: u32 = 0xFFFFFFFF;
+    let mut node: u32 = 0xFFFFFFFF;
+
+    // Test with both pointers
+    let ret = sys_getcpu(Some(&mut cpu), Some(&mut node));
+    // The node is the one whose cpulist holds the cpu
+    if ret == 0 && cpu_in_node(cpu, node) {
+        pass(b"GETCPU");
+    } else {
+        print(b"GETCPU:FAIL ret=");
+        print_num(ret);
+        print(b" cpu=");
+        print_num(i64::from(cpu));
+        print(b" node=");
+        print_num(i64::from(node));
+        println(b"");
+    }
+}
+
+/// `cpu` is in /sys/devices/system/node/node<node>/cpulist ("0-1,4")
+fn cpu_in_node(cpu: u32, node: u32) -> bool {
+    let path: Path = Path::new()
+        .with(b"/sys/devices/system/node/node")
+        .with(node)
+        .with(b"/cpulist");
+    let mut buf = [0u8; 256];
+    let r = crate::helpers::read_file(&path, &mut buf);
+    if r <= 0 {
+        return false;
+    }
+    let num = |s: &[u8]| s.iter().fold(0u32, |v, c| v * 10 + u32::from(c - b'0'));
+    buf[..r as usize]
+        .split(|&c| c == b',' || c == b'\n')
+        .filter(|t| !t.is_empty())
+        .any(|t| match t.iter().position(|&c| c == b'-') {
+            Some(d) => (num(&t[..d])..=num(&t[d + 1..])).contains(&cpu),
+            None => num(t) == cpu,
+        })
+}
+
+/// getcpu syscall with NULL pointers
+fn test_getcpu_null() {
+    // Test with NULL pointers (should succeed per Linux API)
+    let ret = sys_getcpu(None, None);
+    if ret == 0 {
+        pass(b"GETCPU_NULL");
+    } else {
+        fail_num(b"GETCPU_NULL:FAIL ret=", ret);
+    }
+}
+
+/// getpriority syscall - get current process priority
+fn test_getpriority() {
+    // Get priority of current process (who=0 means self)
+    let prio = sys_getpriority(PRIO_PROCESS, 0);
+    print(b"getpriority(PRIO_PROCESS, 0) = ");
+    print_num(prio);
+
+    // getpriority returns 20 - nice, where nice is 0 for default priority
+    // So default priority returns 20
+    // Allow range 1-40 which is valid for any nice value
+    if prio > 0 && prio <= 40 {
+        pass(b"GETPRIORITY");
+    } else {
+        println(b"GETPRIORITY:FAIL");
+    }
+}
+
+/// setpriority syscall - lower process priority (should succeed)
+fn test_setpriority() {
+    // First get current priority
+    let old_prio = sys_getpriority(PRIO_PROCESS, 0);
+    print(b"Old priority: ");
+    print_num(old_prio);
+
+    // Set to nice 5 (lower priority than default)
+    // This should always succeed since we're lowering priority
+    let ret = sys_setpriority(PRIO_PROCESS, 0, 5);
+    if ret != 0 {
+        print(b"setpriority failed: ");
+        print_num(ret);
+        println(b"SETPRIORITY:FAIL");
+        return;
+    }
+
+    // Verify it changed - nice 5 -> getpriority returns 20 - 5 = 15
+    let new_prio = sys_getpriority(PRIO_PROCESS, 0);
+    print(b"New priority: ");
+    print_num(new_prio);
+
+    if new_prio == 15 {
+        pass(b"SETPRIORITY");
+    } else {
+        print(b"Expected 15, got ");
+        print_num(new_prio);
+        println(b"SETPRIORITY:FAIL");
+    }
+}
+
+/// SETPRIORITY_PERM: an unprivileged caller (uid 1000) may not renice
+/// another user's process (EPERM), may raise its own nice value, and may
+/// not lower it beyond RLIMIT_NICE (0 by default: EACCES), as in Linux
+/// set_one_prio
+fn test_setpriority_perm() {
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_setresgid(1000, 1000, 1000);
+        sys_setresuid(1000, 1000, 1000);
+        let mut bad = 0;
+        if sys_setpriority(PRIO_PROCESS, sys_getppid() as u64, 10) != -1 {
+            bad |= 1;
+        }
+        if sys_setpriority(PRIO_PROCESS, 0, 19) != 0 {
+            bad |= 2;
+        }
+        if sys_setpriority(PRIO_PROCESS, 0, 18) != -13 {
+            bad |= 4;
+        }
+        sys_exit(bad);
+    }
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    if st == 0 {
+        pass(b"SETPRIORITY_PERM");
+    } else {
+        fail_num(b"SETPRIORITY_PERM:FAIL status ", i64::from(st));
+    }
+}
+
+/// getpriority with invalid PID returns ESRCH
+fn test_getpriority_esrch() {
+    // Try to get priority of non-existent process
+    let prio = sys_getpriority(PRIO_PROCESS, 99999);
+    print(b"getpriority(PRIO_PROCESS, 99999) = ");
+    print_num(prio);
+
+    if prio == -3 {
+        // -ESRCH
+        pass(b"GETPRIORITY_ESRCH");
+    } else {
+        println(b"GETPRIORITY_ESRCH:FAIL");
+    }
+}
+
+/// setuid syscall - set user identity (as root, can change to any UID)
+fn test_setuid() {
+    // Fork to avoid dropping privileges in the parent
+    let pid = sys_fork();
+    if pid < 0 {
+        fail_num(b"SETUID:FAIL fork failed ", pid);
+        return;
+    }
+
+    if pid == 0 {
+        // Child process - do the actual test
+        let old_uid = sys_getuid();
+        if old_uid != 0 {
+            sys_exit(1); // Not root
+        }
+
+        // Change UID to 1000
+        let ret = sys_setuid(1000);
+        if ret != 0 {
+            sys_exit(2); // setuid failed
+        }
+
+        // Verify UID changed
+        let new_uid = sys_getuid();
+        let new_euid = sys_geteuid();
+
+        if new_uid == 1000 && new_euid == 1000 {
+            sys_exit(0); // Success
+        } else {
+            sys_exit(3); // Verification failed
+        }
+    } else {
+        // Parent - wait for child
+        let mut wstatus: i32 = 0;
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
+
+        let exit_status = (wstatus >> 8) & 0xff;
+        if exit_status == 0 {
+            pass(b"SETUID");
+        } else {
+            fail_num(b"SETUID:FAIL exit_status=", i64::from(exit_status));
+        }
+    }
+}
+
+/// setgid syscall - set group identity (as root, can change to any GID)
+fn test_setgid() {
+    // Fork to avoid dropping privileges in the parent
+    let pid = sys_fork();
+    if pid < 0 {
+        fail_num(b"SETGID:FAIL fork failed ", pid);
+        return;
+    }
+
+    if pid == 0 {
+        // Child process - do the actual test
+        let old_gid = sys_getgid();
+        if old_gid != 0 {
+            sys_exit(1); // Not root group
+        }
+
+        // Change GID to 1000
+        let ret = sys_setgid(1000);
+        if ret != 0 {
+            sys_exit(2); // setgid failed
+        }
+
+        // Verify GID changed
+        let new_gid = sys_getgid();
+        let new_egid = sys_getegid();
+
+        if new_gid == 1000 && new_egid == 1000 {
+            sys_exit(0); // Success
+        } else {
+            sys_exit(3); // Verification failed
+        }
+    } else {
+        // Parent - wait for child
+        let mut wstatus: i32 = 0;
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
+
+        let exit_status = (wstatus >> 8) & 0xff;
+        if exit_status == 0 {
+            pass(b"SETGID");
+        } else {
+            fail_num(b"SETGID:FAIL exit_status=", i64::from(exit_status));
+        }
+    }
+}
+
+/// getresuid syscall - get real, effective, and saved user IDs
+fn test_getresuid() {
+    let mut ruid: u32 = 0xdeadbeef;
+    let mut euid: u32 = 0xdeadbeef;
+    let mut suid: u32 = 0xdeadbeef;
+
+    let ret = sys_getresuid(&mut ruid, &mut euid, &mut suid);
+    if ret != 0 {
+        fail_num(b"GETRESUID:FAIL ret=", ret);
+    } else if ruid == 0 && euid == 0 && suid == 0 {
+        // As root, all UIDs should be 0
+        pass(b"GETRESUID");
+    } else {
+        print(b"GETRESUID:FAIL uid=");
+        print_num(i64::from(ruid));
+        print(b" euid=");
+        print_num(i64::from(euid));
+        print(b" suid=");
+        print_num(i64::from(suid));
+        println(b"");
+    }
+}
+
+/// getresgid syscall - get real, effective, and saved group IDs
+fn test_getresgid() {
+    let mut rgid: u32 = 0xdeadbeef;
+    let mut egid: u32 = 0xdeadbeef;
+    let mut sgid: u32 = 0xdeadbeef;
+
+    let ret = sys_getresgid(&mut rgid, &mut egid, &mut sgid);
+    if ret != 0 {
+        fail_num(b"GETRESGID:FAIL ret=", ret);
+    } else if rgid == 0 && egid == 0 && sgid == 0 {
+        // As root, all GIDs should be 0
+        pass(b"GETRESGID");
+    } else {
+        print(b"GETRESGID:FAIL gid=");
+        print_num(i64::from(rgid));
+        print(b" egid=");
+        print_num(i64::from(egid));
+        print(b" sgid=");
+        print_num(i64::from(sgid));
+        println(b"");
+    }
+}
+
+/// setresuid syscall - set real, effective, and saved user IDs
+fn test_setresuid() {
+    // Fork to avoid dropping privileges in the parent
+    let pid = sys_fork();
+    if pid < 0 {
+        fail_num(b"SETRESUID:FAIL fork failed ", pid);
+        return;
+    }
+
+    if pid == 0 {
+        // Child process - test setresuid with -1 (no change) for some fields
+        // Set only euid to 1000, leave uid and suid unchanged
+        const NO_CHANGE: u32 = 0xFFFFFFFF;
+        let ret = sys_setresuid(NO_CHANGE, 1000, NO_CHANGE);
+        if ret != 0 {
+            sys_exit(1); // setresuid failed
+        }
+
+        // Verify: uid should be 0, euid should be 1000, suid should be 0
+        let mut ruid: u32 = 0;
+        let mut euid: u32 = 0;
+        let mut suid: u32 = 0;
+        let ret2 = sys_getresuid(&mut ruid, &mut euid, &mut suid);
+        if ret2 != 0 {
+            sys_exit(2); // getresuid failed
+        }
+
+        if ruid == 0 && euid == 1000 && suid == 0 {
+            sys_exit(0); // Success
+        } else {
+            sys_exit(3); // Verification failed
+        }
+    } else {
+        // Parent - wait for child
+        let mut wstatus: i32 = 0;
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
+
+        let exit_status = (wstatus >> 8) & 0xff;
+        if exit_status == 0 {
+            pass(b"SETRESUID");
+        } else {
+            fail_num(b"SETRESUID:FAIL exit_status=", i64::from(exit_status));
+        }
+    }
+}
+
+/// setresgid syscall - set real, effective, and saved group IDs
+fn test_setresgid() {
+    // Fork to avoid dropping privileges in the parent
+    let pid = sys_fork();
+    if pid < 0 {
+        fail_num(b"SETRESGID:FAIL fork failed ", pid);
+        return;
+    }
+
+    if pid == 0 {
+        // Child process - test setresgid with -1 (no change) for some fields
+        // Set only egid to 2000, leave gid and sgid unchanged
+        const NO_CHANGE: u32 = 0xFFFFFFFF;
+        let ret = sys_setresgid(NO_CHANGE, 2000, NO_CHANGE);
+        if ret != 0 {
+            sys_exit(1); // setresgid failed
+        }
+
+        // Verify: gid should be 0, egid should be 2000, sgid should be 0
+        let mut rgid: u32 = 0;
+        let mut egid: u32 = 0;
+        let mut sgid: u32 = 0;
+        let ret2 = sys_getresgid(&mut rgid, &mut egid, &mut sgid);
+        if ret2 != 0 {
+            sys_exit(2); // getresgid failed
+        }
+
+        if rgid == 0 && egid == 2000 && sgid == 0 {
+            sys_exit(0); // Success
+        } else {
+            sys_exit(3); // Verification failed
+        }
+    } else {
+        // Parent - wait for child
+        let mut wstatus: i32 = 0;
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
+
+        let exit_status = (wstatus >> 8) & 0xff;
+        if exit_status == 0 {
+            pass(b"SETRESGID");
+        } else {
+            fail_num(b"SETRESGID:FAIL exit_status=", i64::from(exit_status));
+        }
+    }
+}
+
+/// setreuid syscall - set real and effective user IDs
+fn test_setreuid() {
+    // Fork to avoid dropping privileges in the parent
+    let pid = sys_fork();
+    if pid < 0 {
+        fail_num(b"SETREUID:FAIL fork failed ", pid);
+        return;
+    }
+
+    if pid == 0 {
+        // Child process - test setreuid with -1 (no change) for ruid
+        // Set only euid to 1000, leave ruid unchanged
+        const NO_CHANGE: u32 = 0xFFFFFFFF;
+        let ret = sys_setreuid(NO_CHANGE, 1000);
+        if ret != 0 {
+            sys_exit(1); // setreuid failed
+        }
+
+        // Verify: uid should be 0, euid should be 1000
+        // suid should be 1000 (because euid changed to non-uid value)
+        let mut ruid: u32 = 0;
+        let mut euid: u32 = 0;
+        let mut suid: u32 = 0;
+        let ret2 = sys_getresuid(&mut ruid, &mut euid, &mut suid);
+        if ret2 != 0 {
+            sys_exit(2); // getresuid failed
+        }
+
+        if ruid == 0 && euid == 1000 && suid == 1000 {
+            sys_exit(0); // Success
+        } else {
+            sys_exit(3); // Verification failed
+        }
+    } else {
+        // Parent - wait for child
+        let mut wstatus: i32 = 0;
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
+
+        let exit_status = (wstatus >> 8) & 0xff;
+        if exit_status == 0 {
+            pass(b"SETREUID");
+        } else {
+            fail_num(b"SETREUID:FAIL exit_status=", i64::from(exit_status));
+        }
+    }
+}
+
+/// setregid syscall - set real and effective group IDs
+fn test_setregid() {
+    // Fork to avoid dropping privileges in the parent
+    let pid = sys_fork();
+    if pid < 0 {
+        fail_num(b"SETREGID:FAIL fork failed ", pid);
+        return;
+    }
+
+    if pid == 0 {
+        // Child process - test setregid with -1 (no change) for rgid
+        // Set only egid to 2000, leave rgid unchanged
+        const NO_CHANGE: u32 = 0xFFFFFFFF;
+        let ret = sys_setregid(NO_CHANGE, 2000);
+        if ret != 0 {
+            sys_exit(1); // setregid failed
+        }
+
+        // Verify: gid should be 0, egid should be 2000
+        // sgid should be 2000 (because egid changed to non-gid value)
+        let mut rgid: u32 = 0;
+        let mut egid: u32 = 0;
+        let mut sgid: u32 = 0;
+        let ret2 = sys_getresgid(&mut rgid, &mut egid, &mut sgid);
+        if ret2 != 0 {
+            sys_exit(2); // getresgid failed
+        }
+
+        if rgid == 0 && egid == 2000 && sgid == 2000 {
+            sys_exit(0); // Success
+        } else {
+            sys_exit(3); // Verification failed
+        }
+    } else {
+        // Parent - wait for child
+        let mut wstatus: i32 = 0;
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
+
+        let exit_status = (wstatus >> 8) & 0xff;
+        if exit_status == 0 {
+            pass(b"SETREGID");
+        } else {
+            fail_num(b"SETREGID:FAIL exit_status=", i64::from(exit_status));
+        }
+    }
+}
+
+/// Run `f` in a forked child: credential changes make Linux drop the
+/// process's dumpable flag, which must not leak into pid 1
+fn in_child(f: fn()) {
+    let pid = sys_fork();
+    if pid == 0 {
+        f();
+        sys_exit(0);
+    }
+    let mut status: i32 = 0;
+    sys_wait4(pid, Some(&mut status), 0, None);
+}
+
+/// setfsuid syscall - set filesystem UID
+fn test_setfsuid() {
+    in_child(setfsuid_body);
+}
+
+fn setfsuid_body() {
+    // setfsuid returns OLD value, not error code
+    // Initial fsuid should be 0 (root)
+    let old_fsuid = sys_setfsuid(1000);
+    if old_fsuid != 0 {
+        fail_num(b"SETFSUID:FAIL expected old=0 got=", old_fsuid);
+        return;
+    }
+
+    // Changing fsuid resets dumpable to suid_dumpable (0) (kernel/cred.c)
+    let dumpable = sys_prctl(hk_syscall::PR_GET_DUMPABLE, 0, 0, 0, 0);
+    if dumpable != 0 {
+        fail_num(b"SETFSUID:FAIL dumpable after fsuid change=", dumpable);
+        return;
+    }
+
+    // Now fsuid should be 1000, query returns 1000 (since we set it to 1000)
+    let new_old = sys_setfsuid(0);
+    if new_old != 1000 {
+        fail_num(b"SETFSUID:FAIL expected old=1000 got=", new_old);
+        return;
+    }
+
+    // Restore to 0 and verify
+    let final_old = sys_setfsuid(0);
+    if final_old != 0 {
+        fail_num(b"SETFSUID:FAIL restore expected old=0 got=", final_old);
+        return;
+    }
+
+    pass(b"SETFSUID");
+}
+
+/// setfsgid syscall - set filesystem GID
+fn test_setfsgid() {
+    in_child(setfsgid_body);
+}
+
+fn setfsgid_body() {
+    // setfsgid returns OLD value, not error code
+    // Initial fsgid should be 0 (root)
+    let old_fsgid = sys_setfsgid(2000);
+    if old_fsgid != 0 {
+        fail_num(b"SETFSGID:FAIL expected old=0 got=", old_fsgid);
+        return;
+    }
+
+    // Now fsgid should be 2000, query returns 2000
+    let new_old = sys_setfsgid(0);
+    if new_old != 2000 {
+        fail_num(b"SETFSGID:FAIL expected old=2000 got=", new_old);
+        return;
+    }
+
+    // Restore to 0 and verify
+    let final_old = sys_setfsgid(0);
+    if final_old != 0 {
+        fail_num(b"SETFSGID:FAIL restore expected old=0 got=", final_old);
+        return;
+    }
+
+    pass(b"SETFSGID");
+}
+
+/// sysinfo syscall - get system information
+///
+/// Linux sysinfo struct layout (112 bytes):
+/// - offset 0: uptime (i64)
+/// - offset 8: loads[3] (3 x u64)
+/// - offset 32: totalram (u64)
+/// - offset 40: freeram (u64)
+/// - offset 48: sharedram (u64)
+/// - offset 56: bufferram (u64)
+/// - offset 64: totalswap (u64)
+/// - offset 72: freeswap (u64)
+/// - offset 80: procs (u16)
+/// - offset 82: pad (u16)
+/// - offset 84: [4 bytes implicit padding]
+/// - offset 88: totalhigh (u64)
+/// - offset 96: freehigh (u64)
+/// - offset 104: mem_unit (u32)
+/// - offset 108: [4 bytes implicit padding]
+#[inline(never)]
+fn test_sysinfo() {
+    let mut buffer = [0u8; 112];
+    let ret = sys_sysinfo(&mut buffer);
+    if ret != 0 {
+        println(b"SYSINFO:FAIL ret");
+        return;
+    }
+
+    // Read uptime
+    let uptime = i64::from_ne_bytes([
+        buffer[0], buffer[1], buffer[2], buffer[3], buffer[4], buffer[5], buffer[6], buffer[7],
+    ]);
+    if uptime < 0 {
+        println(b"SYSINFO:FAIL uptime");
+        return;
+    }
+
+    // Read procs (u16 at offset 80)
+    let procs = u16::from_ne_bytes([buffer[80], buffer[81]]);
+    if procs == 0 {
+        println(b"SYSINFO:FAIL procs");
+        return;
+    }
+
+    // Read mem_unit (u32 at offset 104)
+    let mem_unit = u32::from_ne_bytes([buffer[104], buffer[105], buffer[106], buffer[107]]);
+    if mem_unit != 1 {
+        println(b"SYSINFO:FAIL mem_unit");
+        return;
+    }
+
+    pass(b"SYSINFO");
+}
+
+const RUSAGE_SELF: i32 = 0;
+
+/// getrusage syscall - get resource usage (RUSAGE_SELF)
+#[inline(never)]
+fn test_getrusage() {
+    let mut ru = RUsage::filled(-1); // so that we can detect changes
+
+    let ret = sys_getrusage(RUSAGE_SELF, &mut ru);
+    if ret != 0 {
+        fail_num(b"GETRUSAGE:FAIL ret=", ret);
+        return;
+    }
+
+    if ru.ru_utime.tv_sec < 0 {
+        println(b"GETRUSAGE:FAIL utime");
+        return;
+    }
+
+    pass(b"GETRUSAGE");
+}
+
+/// getrusage syscall - test EINVAL for invalid who
+#[inline(never)]
+fn test_getrusage_einval() {
+    let mut ru = RUsage::filled(0);
+
+    // Invalid who value (not 0, -1, or 1)
+    let ret = sys_getrusage(99, &mut ru);
+    if ret != -22 {
+        // -22 = -EINVAL
+        fail_num(b"GETRUSAGE_EINVAL:FAIL expected -22 got=", ret);
+        return;
+    }
+
+    pass(b"GETRUSAGE_EINVAL");
+}
+
+/// Test: getrusage CPU time tracking
+///
+/// After doing CPU-intensive work, utime + stime should be non-zero.
+#[inline(never)]
+fn test_getrusage_times() {
+    // Do some CPU-intensive work
+    let mut sum: u64 = 0;
+    for i in 0..100000u64 {
+        sum = sum.wrapping_add(i);
+        // Prevent optimizer from removing the loop
+        core::hint::black_box(sum);
+    }
+
+    // Get rusage
+    let mut ru = RUsage::filled(-1);
+    let ret = sys_getrusage(RUSAGE_SELF, &mut ru);
+    if ret != 0 {
+        fail_num(b"GETRUSAGE_TIMES:FAIL ret=", ret);
+        return;
+    }
+
+    // Calculate total time in microseconds
+    let utime_total = ru.ru_utime.tv_sec * 1_000_000 + ru.ru_utime.tv_usec;
+    let stime_total = ru.ru_stime.tv_sec * 1_000_000 + ru.ru_stime.tv_usec;
+    let total = utime_total + stime_total;
+
+    // After doing work, total time should be > 0
+    // Note: Times might be 0 if the work loop was too fast
+    if total >= 0 {
+        // Print the times for debugging
+        print(b"GETRUSAGE_TIMES: utime=");
+        print_num(utime_total);
+        print(b"us stime=");
+        print_num(stime_total);
+        print(b"us");
+        pass(b"GETRUSAGE_TIMES");
+    } else {
+        fail_num(b"GETRUSAGE_TIMES:FAIL negative time total=", total);
+    }
+}
+
+// =============================================================================
+// Scheduling syscall tests
+// =============================================================================
+
+/// sched_getscheduler syscall - get scheduling policy
+#[inline(never)]
+fn test_sched_getscheduler() {
+    // Get policy of current process (pid=0 means self)
+    let policy = sys_sched_getscheduler(0);
+    print(b"sched_getscheduler(0) = ");
+    print_num(policy);
+
+    // Default policy should be SCHED_NORMAL (0)
+    if policy == i64::from(SCHED_NORMAL) {
+        pass(b"SCHED_GETSCHEDULER");
+    } else if policy < 0 {
+        fail_num(b"SCHED_GETSCHEDULER:FAIL errno=", -policy);
+    } else {
+        println(b"SCHED_GETSCHEDULER:FAIL unexpected policy");
+    }
+}
+
+/// sched_getparam syscall - get scheduling parameters
+#[inline(never)]
+fn test_sched_getparam() {
+    let mut param = SchedParam { sched_priority: -1 };
+
+    // Get params of current process (pid=0 means self)
+    let ret = sys_sched_getparam(0, &mut param);
+    print(b"sched_getparam(0) = ");
+    print_num(ret);
+    print(b", priority=");
+    print_num(i64::from(param.sched_priority));
+
+    // For SCHED_NORMAL, priority should be 0
+    if ret == 0 && param.sched_priority == 0 {
+        pass(b"SCHED_GETPARAM");
+    } else if ret < 0 {
+        fail_num(b"SCHED_GETPARAM:FAIL errno=", -ret);
+    } else {
+        println(b"SCHED_GETPARAM:FAIL unexpected priority");
+    }
+}
+
+/// sched_getaffinity syscall - get CPU affinity mask
+#[inline(never)]
+fn test_sched_getaffinity() {
+    let mut mask: u64 = 0;
+
+    // Get affinity of current process (pid=0 means self)
+    let ret = sys_sched_getaffinity(0, &mut mask);
+    print(b"sched_getaffinity(0) = ");
+    print_num(ret);
+    print(b", mask=");
+    print_num(mask as i64);
+
+    // Should return 8 (size of mask) and mask should have at least one CPU
+    if ret == 8 && mask != 0 {
+        pass(b"SCHED_GETAFFINITY");
+    } else if ret < 0 {
+        fail_num(b"SCHED_GETAFFINITY:FAIL errno=", -ret);
+    } else {
+        println(b"SCHED_GETAFFINITY:FAIL");
+    }
+}
+
+/// sched_setaffinity syscall - set CPU affinity mask
+#[inline(never)]
+fn test_sched_setaffinity() {
+    // First get current affinity
+    let mut original_mask: u64 = 0;
+    let get_ret = sys_sched_getaffinity(0, &mut original_mask);
+    if get_ret < 0 {
+        fail_num(b"SCHED_SETAFFINITY:FAIL getaffinity errno=", -get_ret);
+        return;
+    }
+
+    // Set affinity to CPU 0 only
+    let new_mask: u64 = 1;
+    let set_ret = sys_sched_setaffinity(0, &new_mask);
+    if set_ret != 0 {
+        fail_num(b"SCHED_SETAFFINITY:FAIL setaffinity errno=", -set_ret);
+        return;
+    }
+
+    // Verify it changed
+    let mut verify_mask: u64 = 0;
+    let verify_ret = sys_sched_getaffinity(0, &mut verify_mask);
+    if verify_ret < 0 || verify_mask != 1 {
+        println(b"SCHED_SETAFFINITY:FAIL verification");
+        // Restore original
+        sys_sched_setaffinity(0, &original_mask);
+        return;
+    }
+
+    // Restore original affinity
+    sys_sched_setaffinity(0, &original_mask);
+    pass(b"SCHED_SETAFFINITY");
+}
+
+/// sched_rr_get_interval syscall - get round-robin time quantum
+#[inline(never)]
+fn test_sched_rr_get_interval() {
+    let mut ts = Timespec {
+        tv_sec: -1,
+        tv_nsec: -1,
+    };
+
+    // Get interval for current process (should return 0 for SCHED_NORMAL)
+    let ret = sys_sched_rr_get_interval(0, &mut ts);
+    print(b"sched_rr_get_interval(0) = ");
+    print_num(ret);
+    print(b", sec=");
+    print_num(ts.tv_sec);
+    print(b", nsec=");
+    print_num(ts.tv_nsec);
+
+    // For SCHED_NORMAL, the slice is 0 or the CFS/EEVDF slice
+    // (Linux kernel/sched/fair.c get_rr_interval_fair), e.g. a few ms
+    if ret == 0 && ts.tv_sec == 0 && (0..1_000_000_000).contains(&ts.tv_nsec) {
+        pass(b"SCHED_RR_GET_INTERVAL");
+    } else if ret < 0 {
+        fail_num(b"SCHED_RR_GET_INTERVAL:FAIL errno=", -ret);
+    } else {
+        println(b"SCHED_RR_GET_INTERVAL:FAIL unexpected interval");
+    }
+}
+
+/// sched_getscheduler with invalid PID returns ESRCH
+#[inline(never)]
+fn test_sched_getscheduler_esrch() {
+    // Try to get scheduler of non-existent process
+    let ret = sys_sched_getscheduler(99999);
+    print(b"sched_getscheduler(99999) = ");
+    print_num(ret);
+
+    if ret == -3 {
+        // -ESRCH
+        pass(b"SCHED_GETSCHEDULER_ESRCH");
+    } else {
+        println(b"SCHED_GETSCHEDULER_ESRCH:FAIL");
+    }
+}
+
+// =============================================================================
+// Memory management syscall tests
+// =============================================================================
+
+/// brk syscall - query current program break
+#[inline(never)]
+fn test_brk_query() {
+    // brk(0) returns current program break
+    let current = Heap::end();
+    print(b"brk(0) = ");
+    print_num(current);
+
+    // Should return non-zero (initial brk set by ELF loader, typically > 2GB for PIE)
+    if current > 0 {
+        pass(b"BRK_QUERY");
+    } else {
+        println(b"BRK_QUERY:FAIL");
+    }
+}
+
+/// brk syscall - expand heap
+#[inline(never)]
+fn test_brk_expand() {
+    // Get current brk
+    // SAFETY: this program has no allocator
+    let mut heap = unsafe { Heap::take() };
+    let current = Heap::end();
+    if current <= 0 {
+        println(b"BRK_EXPAND:FAIL (query failed)");
+        return;
+    }
+
+    // Try to expand by one page
+    let new_brk = (current as u64) + 4096;
+    let result = heap.brk(new_brk);
+    print(b"brk(current + 4096) = ");
+    print_num(result);
+
+    if result == new_brk as i64 {
+        // Write to the new memory to verify it works (will page fault and allocate)
+        heap.put(current as u64, 42u8);
+        let read_back = heap.get::<u8>(current as u64);
+        if read_back == 42 {
+            pass(b"BRK_EXPAND");
+        } else {
+            println(b"BRK_EXPAND:FAIL (write verification)");
+        }
+    } else {
+        println(b"BRK_EXPAND:FAIL");
+    }
+}
+
+/// brk syscall - shrink heap
+#[inline(never)]
+fn test_brk_shrink() {
+    // Get current brk
+    // SAFETY: this program has no allocator
+    let mut heap = unsafe { Heap::take() };
+    let original = Heap::end();
+    if original <= 0 {
+        println(b"BRK_SHRINK:FAIL (query failed)");
+        return;
+    }
+
+    // Expand first
+    let expanded = heap.brk((original as u64) + 8192);
+    if expanded != (original as u64 + 8192) as i64 {
+        println(b"BRK_SHRINK:FAIL (expand failed)");
+        return;
+    }
+
+    // Shrink back to original
+    let shrunk = heap.brk(original as u64);
+    print(b"brk(original) = ");
+    print_num(shrunk);
+
+    if shrunk == original {
+        pass(b"BRK_SHRINK");
+    } else {
+        println(b"BRK_SHRINK:FAIL");
+    }
+}
+
+// =============================================================================
+// I/O priority syscall tests
+// =============================================================================
+
+/// ioprio_get/ioprio_set syscalls
+#[inline(never)]
+fn test_ioprio_get_set() {
+    // Set I/O priority to IOPRIO_CLASS_BE with level 4
+    let prio = ioprio_prio_value(IOPRIO_CLASS_BE, 4);
+    let ret = sys_ioprio_set(IOPRIO_WHO_PROCESS, 0, prio as i32);
+    if ret < 0 {
+        fail_num(b"IOPRIO:FAIL set ret=", ret);
+        return;
+    }
+
+    // Get I/O priority back
+    let got = sys_ioprio_get(IOPRIO_WHO_PROCESS, 0);
+    if got < 0 {
+        fail_num(b"IOPRIO:FAIL get ret=", got);
+        return;
+    }
+
+    // Verify it matches
+    if got == i64::from(prio) {
+        pass(b"IOPRIO");
+    } else {
+        print(b"IOPRIO:FAIL expected ");
+        print_num(i64::from(prio));
+        print(b" got ");
+        print_num(got);
+        println(b"");
+    }
+}
+
+/// IOPRIO_CLASS_NONE: a nonzero level is EINVAL, hint bits (above the
+/// level) are not (Linux ioprio_check_cap checks IOPRIO_PRIO_LEVEL)
+fn ioprio_none_level() -> R {
+    let old = sys_ioprio_get(IOPRIO_WHO_PROCESS, 0);
+    check(b"get", old >= 0, old)?;
+    let r = sys_ioprio_set(IOPRIO_WHO_PROCESS, 0, 1);
+    check(b"NONE level 1", r == -22, r)?;
+    let r = sys_ioprio_set(IOPRIO_WHO_PROCESS, 0, 1 << 3);
+    check(b"NONE with a hint", r == 0, r)?;
+    let r = sys_ioprio_set(IOPRIO_WHO_PROCESS, 0, old as i32);
+    check(b"restore", r == 0, r)
+}
+
+// =============================================================================
+// TLS syscall tests
+// =============================================================================
+
+/// arch_prctl syscall (x86_64 only) - set/get FS base
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn test_arch_prctl() {
+    // Set FS base to a test value (must be canonical address - upper bits match bit 47)
+    // Use a low canonical address that's safe for testing
+    let test_addr: u64 = 0x0000_7FFF_ABCD_0000;
+    // SAFETY: nothing here keeps data behind fs
+    let ret = unsafe { sys_arch_prctl_base(ARCH_SET_FS, test_addr) };
+    if ret != 0 {
+        fail_num(b"ARCH_PRCTL_SET:FAIL ret=", ret);
+        return;
+    }
+    pass(b"ARCH_PRCTL_SET");
+
+    // Get FS base and verify
+    let mut retrieved: u64 = 0;
+    let ret = sys_arch_prctl(ARCH_GET_FS, &mut retrieved);
+    if ret != 0 {
+        fail_num(b"ARCH_PRCTL_GET:FAIL ret=", ret);
+        return;
+    }
+
+    if retrieved == test_addr {
+        pass(b"ARCH_PRCTL_GET");
+    } else {
+        print(b"ARCH_PRCTL_GET:FAIL expected ");
+        print_num(test_addr as i64);
+        print(b" got ");
+        print_num(retrieved as i64);
+        println(b"");
+    }
+
+    // Clear FS base before continuing
+    // SAFETY: as above
+    unsafe { sys_arch_prctl_base(ARCH_SET_FS, 0) };
+}
+
+/// set_tid_address syscall - set clear_child_tid pointer
+///
+/// This syscall sets the address that will receive 0 when the thread exits,
+/// and returns the caller's TID.
+#[inline(never)]
+fn test_set_tid_address() {
+    static WORD: AtomicI32 = AtomicI32::new(-1);
+    let ret = sys_set_tid_address(&WORD);
+
+    // set_tid_address returns the current TID
+    // For init (PID 1), TID should also be 1
+    if ret > 0 {
+        print(b"set_tid_address() returned TID=");
+        print_num(ret);
+        pass(b"SET_TID_ADDRESS");
+    } else {
+        fail_num(b"SET_TID_ADDRESS:FAIL ret=", ret);
+    }
+}

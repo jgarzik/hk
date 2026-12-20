@@ -28,13 +28,14 @@
 //! READ_ONCE/WRITE_ONCE).
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicI32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
 use crate::net::inet::fib::NLM_F_EXCL;
 use crate::net::inet::ifaddr::IFNAMSIZ;
 use crate::net::netlink::attr::{Attrs, NlBuf, attr_size, msg_size, nlmsg_new};
+use crate::net::netlink::policy::{Attr, Kind, LIBERAL, Policy, table, with};
 use crate::net::netlink::{
     ExtAck, NETLINK_ROUTE, NlInfo, kernel_skb, notify as nl_notify, set_err,
 };
@@ -349,6 +350,9 @@ pub struct RulesOps<A: 'static> {
 pub struct FibRules {
     pub ops: &'static RulesOps<crate::net::inet::fib_rules::Fib4Rule>,
     list: RcuList<RuleLink4>,
+    /// Rules were ever added or deleted: the list may no longer be the
+    /// default one (Linux fib_has_custom_rules)
+    pub custom: AtomicBool,
 }
 
 type Rule = FibRule<crate::net::inet::fib_rules::Fib4Rule>;
@@ -366,7 +370,11 @@ impl FibRules {
                 pref, table,
             ))?);
         }
-        Ok(Self { ops, list })
+        Ok(Self {
+            ops,
+            list,
+            custom: AtomicBool::new(false),
+        })
     }
 
     /// The rules, while `g` is held
@@ -518,8 +526,42 @@ fn u16_attr(tb: &Attrs<'_>, t: u16) -> Result<Option<u16>, KernelError> {
     Ok(tb.min(t, 2)?.map(|b| u16::from_ne_bytes([b[0], b[1]])))
 }
 
+/// Linux fib_rule_policy
+static RULE_POLICY: Policy = Policy {
+    strict_from: FRA_DPORT_RANGE + 1,
+    attrs: &with::<{ FRA_MAX as usize + 1 }>(
+        table(&[
+            (FRA_IIFNAME, Kind::Str(IFNAMSIZ as u16 - 1)),
+            (FRA_OIFNAME, Kind::Str(IFNAMSIZ as u16 - 1)),
+            (FRA_PRIORITY, Kind::U32),
+            (FRA_FWMARK, Kind::U32),
+            (FRA_FLOW, Kind::U32),
+            (FRA_TUN_ID, Kind::U64),
+            (FRA_FWMASK, Kind::U32),
+            (FRA_TABLE, Kind::U32),
+            (FRA_SUPPRESS_PREFIXLEN, Kind::U32),
+            (FRA_SUPPRESS_IFGROUP, Kind::U32),
+            (FRA_GOTO, Kind::U32),
+            (FRA_L3MDEV, Kind::U8),
+            (FRA_UID_RANGE, Kind::Unspec(8)),
+            (FRA_PROTOCOL, Kind::U8),
+            (FRA_IP_PROTO, Kind::U8),
+            (FRA_SPORT_RANGE, Kind::Unspec(4)),
+            (FRA_DPORT_RANGE, Kind::Unspec(4)),
+            (FRA_FLOWLABEL, Kind::Be32),
+            (FRA_FLOWLABEL_MASK, Kind::Be32),
+            (FRA_SPORT_MASK, Kind::U16),
+            (FRA_DPORT_MASK, Kind::U16),
+        ]),
+        &[
+            (FRA_DSCP, Attr::range(Kind::U8, 0, 0x3f)),
+            (FRA_DSCP_MASK, Attr::mask(Kind::U8, 0x3f)),
+        ],
+    ),
+};
+
 fn rule_attrs<'a>(p: &'a [u8], ext: &'a ExtAck) -> Result<RuleAttrs<'a>, KernelError> {
-    let tb = Attrs::parse(&p[FIB_RULE_HDR_LEN..], FRA_MAX)?.ext(ext);
+    let tb = Attrs::checked(&p[FIB_RULE_HDR_LEN..], &RULE_POLICY, LIBERAL, ext)?;
     let u64_attr = |t| -> Result<Option<u64>, KernelError> {
         Ok(tb
             .min(t, 8)?
@@ -820,6 +862,7 @@ pub fn newrule(
     rules
         .list
         .insert_after(Arc::clone(&rule), |x| x.pref <= pref);
+    rules.custom.store(true, Relaxed);
     notify_rule(net, rules, &rule, RTM_NEWRULE, nl);
     Ok(())
 }
@@ -855,6 +898,7 @@ pub fn delrule(
     let Some(gone) = rules.list.remove_first(|x| core::ptr::eq(x, target)) else {
         return Err(KernelError::NotFound);
     };
+    rules.custom.store(true, Relaxed);
     notify_rule(net, rules, gone.item(), RTM_DELRULE, nl);
     gone.defer();
     Ok(())

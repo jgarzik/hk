@@ -64,7 +64,7 @@ help:
 	@echo "  make check-linux-arm - Same, aarch64 Linux (emulated on x86 hosts)"
 	@echo "  make check-linux-ci, check-linux-arm-ci - Same, on CI's Linux (CI_UBUNTU)"
 	@echo "  make check-debian, check-debian-arm - Debian through L7 (DEBIAN_TARGET=l7)"
-	@echo "  make gate     - Full per-commit gate including Debian on both architectures"
+	@echo "  make gate     - Full gate including Debian on both architectures"
 	@echo "  make check-stress - Repeat hk boot tests and Debian L5 on both architectures"
 	@echo "                  (STRESS_N=10 per arch, STRESS_JOBS=3 at a time)"
 	@echo "  make check-uefi - x86 boot test under UEFI (OVMF, q35, Dell-sized)"
@@ -214,7 +214,7 @@ export NO_KVM LINUX_NOCACHE
 
 # BENCH=1: boot with hk.bench on the kernel command line (hk and the
 # Linux reference), which runs the boot tester's print-only benchmarks
-# (DIO_BENCH); extra words go in HK_CMDLINE. Every boot gives virtio-blk
+# (DIO_BENCH, NET_BENCH); extra words go in HK_CMDLINE. Every boot gives virtio-blk
 # a poll queue (Linux's poll_queues module parameter; default 0), so the
 # io_uring IOPOLL tests poll on both kernels
 HK_CMDLINE ?=
@@ -365,18 +365,21 @@ info-arm: build-arm
 CLIPPY_FLAGS ?=
 CLIPPY_FEATURES ?=
 
-# Run clippy for x86-64 kernel (and modules workspace when no kernel-only features set)
+# Run clippy for x86-64 kernel (and the modules and user workspaces when no
+# kernel-only features set); user/ builds with --release only (panic=abort)
 clippy:
 	cd kernel && cargo clippy --target $(TARGET) -p hk-kernel $(CLIPPY_FEATURES) -- $(CLIPPY_FLAGS)
 	@if [ -z "$(CLIPPY_FEATURES)" ]; then \
-		(cd modules && cargo clippy --target $(TARGET) --workspace -- $(CLIPPY_FLAGS)); \
+		(cd modules && cargo clippy --target $(TARGET) --workspace -- $(CLIPPY_FLAGS)) && \
+		(cd user && cargo clippy --release --target x86_64-unknown-linux-gnu --workspace -- $(CLIPPY_FLAGS)); \
 	fi
 
-# Run clippy for aarch64 kernel and modules workspace
+# Run clippy for aarch64 kernel, and the modules and user workspaces
 clippy-arm: user-arm
 	cd kernel && cargo clippy --target $(TARGET_ARM) -p hk-kernel $(CLIPPY_FEATURES) -- $(CLIPPY_FLAGS)
 	@if [ -z "$(CLIPPY_FEATURES)" ]; then \
-		(cd modules && cargo clippy --target $(TARGET_ARM) --workspace -- $(CLIPPY_FLAGS)); \
+		(cd modules && cargo clippy --target $(TARGET_ARM) --workspace -- $(CLIPPY_FLAGS)) && \
+		(cd user && cargo clippy --release --target aarch64-unknown-linux-gnu --workspace -- $(CLIPPY_FLAGS)); \
 	fi
 
 # Format all code (kernel/, modules/, and user/ areas)
@@ -425,7 +428,7 @@ check-apps-arm:
 	@$(MAKE) build-arm modules-arm
 	tools/debian-apps.sh aarch64 $(APPS)
 
-# The full per-commit gate (tools/gate.sh)
+# The full gate (tools/gate.sh)
 gate:
 	@tools/gate.sh
 

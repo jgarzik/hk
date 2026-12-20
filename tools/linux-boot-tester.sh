@@ -4,7 +4,7 @@
 #
 # Same initramfs layout and QEMU machine as hk, but booting Ubuntu's generic
 # kernel. Tests whose expectations disagree with real Linux FAIL here.
-# Needs no root: the kernel .deb is fetched with `apt-get download` and
+# Needs no root: the kernel .deb is fetched by tools/fetch-deb.sh and
 # cached under target/linux-kernel/. Defaults to the native architecture;
 # `-a` selects the other one (emulated; kernel fetched from Ubuntu ports).
 #
@@ -94,8 +94,10 @@ if [ -z "${LINUX_KERNEL:-}" ]; then
     flock 8
     if [ ! -f "$LINUX_KERNEL" ]; then
         echo "Fetching Linux $KVER ($DEB_ARCH)..."
+        # One of an interrupted run, under the other name
+        rm -f "$KDIR"/linux-image*.deb
         if $USE_APT; then
-            (cd "$KDIR" && apt-get download "linux-image-$KVER" >/dev/null)
+            fetch_deb "linux-image-$KVER" "$DEB_ARCH" "$KDIR/linux-image.deb"
         else
             # Foreign arch: same version from the ports archive (no multiarch needed)
             fetch_deb "linux-image-unsigned-$KVER" "$DEB_ARCH" "$KDIR/linux-image.deb" "$PKGVER"
@@ -134,14 +136,18 @@ fi
 # kernel's config from its linux-buildinfo package (small; fetched once)
 if [ -n "${KDIR:-}" ]; then
     CONFIG=$KDIR/usr/lib/linux/$KVER/config
+    exec 8>"$KDIR/.fetch.lock"
+    flock 8
     if [ ! -f "$CONFIG" ]; then
+        rm -f "$KDIR"/linux-buildinfo*.deb
         if $USE_APT; then
-            (cd "$KDIR" && apt-get download "linux-buildinfo-$KVER" >/dev/null)
+            fetch_deb "linux-buildinfo-$KVER" "$DEB_ARCH" "$KDIR/linux-buildinfo.deb"
         else
             fetch_deb "linux-buildinfo-$KVER" "$DEB_ARCH" "$KDIR/linux-buildinfo.deb" "$PKGVER"
         fi
         dpkg-deb -x "$KDIR"/linux-buildinfo*.deb "$KDIR"
     fi
+    exec 8>&-
     for opt in VIRTIO_BLK EFI_PARTITION DEVTMPFS VFAT_FS NLS_CODEPAGE_437; do
         if ! grep -qx "CONFIG_$opt=y" "$CONFIG"; then
             echo "Linux $KVER ($DEB_ARCH): CONFIG_$opt is not =y ($CONFIG);"
@@ -186,6 +192,21 @@ if [ -n "${KDIR:-}" ] && [ -n "${CONFIG:-}" ]; then
     grep -qx "CONFIG_USB_XHCI_PCI_RENESAS=m" "$CONFIG" && STAGE_MODS+=("xhci-pci-renesas:drivers/usb/host/xhci-pci-renesas.ko")
     grep -qx "CONFIG_USB_XHCI_PCI=m" "$CONFIG" && STAGE_MODS+=("xhci-pci:drivers/usb/host/xhci-pci.ko")
     grep -qx "CONFIG_USB_STORAGE=m" "$CONFIG" && STAGE_MODS+=("usb-storage:drivers/usb/storage/usb-storage.ko")
+    grep -qx "CONFIG_SATA_AHCI=m" "$CONFIG" && STAGE_MODS+=("libahci:drivers/ata/libahci.ko" "ahci:drivers/ata/ahci.ko")
+
+    # What `ss` reads; inet_diag before the modules that need it
+    for m in INET_DIAG:ipv4/inet_diag INET_TCP_DIAG:ipv4/tcp_diag \
+        INET_UDP_DIAG:ipv4/udp_diag INET_RAW_DIAG:ipv4/raw_diag \
+        UNIX_DIAG:unix/unix_diag PACKET_DIAG:packet/af_packet_diag \
+        NETLINK_DIAG:netlink/netlink_diag; do
+        grep -qx "CONFIG_${m%%:*}=m" "$CONFIG" && STAGE_MODS+=("${m##*/}:net/${m#*:}.ko")
+    done
+
+    # What this kernel has built in is in no package (arm64: libahci)
+    BUILTIN=$KDIR/usr/lib/linux/$KVER/modules.builtin
+    for i in "${!STAGE_MODS[@]}"; do
+        if grep -qx "${STAGE_MODS[i]%%:*}" "$BUILTIN"; then unset "STAGE_MODS[i]"; fi
+    done
 
     MISSING_MODS=false
     for spec in "${STAGE_MODS[@]}"; do
@@ -217,7 +238,7 @@ if [ -n "${KDIR:-}" ] && [ -n "${CONFIG:-}" ]; then
             MOD_TMP="$WORK/linux-mods"
             rm -rf "$MOD_TMP" && mkdir -p "$MOD_TMP"
             if $USE_APT; then
-                (cd "$MOD_TMP" && apt-get download "linux-modules-$KVER" >/dev/null)
+                fetch_deb "linux-modules-$KVER" "$DEB_ARCH" "$MOD_TMP/linux-modules.deb"
             else
                 fetch_deb "linux-modules-$KVER" "$DEB_ARCH" "$MOD_TMP/linux-modules.deb" "$PKGVER"
             fi
@@ -292,6 +313,16 @@ if [ -f target/vfat.img ]; then
     )
 fi
 
+# SATA disk on an ICH9 AHCI controller (as run-qemu.sh); its driver is
+# loaded by the tests that use it
+AHCI=(-device ich9-ahci,id=ahci)
+if [ -f target/vfat.img ]; then
+    AHCI+=(
+        -drive id=ahcidisk,if=none,format=raw,file=target/vfat.img,snapshot=on
+        -device ide-hd,drive=ahcidisk,bus=ahci.0
+    )
+fi
+
 # Network: same slirp network as hk (tools/qemu-net.sh); virtio-net is
 # built into Ubuntu's generic kernel (CONFIG_VIRTIO_NET=y, VIRTIO_PCI=y on
 # amd64 and arm64), so it comes up as eth0 without modules
@@ -310,7 +341,7 @@ linux_cache_key() {
         tools/fetch-deb.sh tools/qemu-net.sh tools/netpeer tools/cpio-test.sh \
         tools/dyn-root.sh | LC_ALL=C sort -u) || return 1
     {
-        echo "$ARCH $TIMEOUT $SMP $MEM ${KVM[*]} ${QEMU_MACHINE[*]} ${DISK[*]} ${USB[*]} ${HK_CMDLINE:-}" &&
+        echo "$ARCH $TIMEOUT $SMP $MEM ${KVM[*]} ${QEMU_MACHINE[*]} ${DISK[*]} ${USB[*]} ${AHCI[*]} ${HK_CMDLINE:-}" &&
             echo "${QEMU_NET[*]//"$TOP"/}" &&
             "$QEMU_BIN" --version &&
             uname -r &&
@@ -335,7 +366,7 @@ fi
 
 echo "Booting boot_tester on Linux ($([ ${#KVM[@]} = 0 ] && echo TCG || echo KVM), ${TIMEOUT}s timeout)..."
 timeout "$TIMEOUT" "$QEMU_BIN" "${KVM[@]}" "${QEMU_MACHINE[@]}" \
-    -m "$MEM" -smp "$SMP" -nographic -no-reboot -monitor none "${QEMU_NET[@]}" "${DISK[@]}" "${USB[@]}" \
+    -m "$MEM" -smp "$SMP" -nographic -no-reboot -monitor none "${QEMU_NET[@]}" "${DISK[@]}" "${USB[@]}" "${AHCI[@]}" \
     -kernel "$LINUX_KERNEL" -initrd "$WORK/initramfs.cpio" \
     -append "console=$CONSOLE rdinit=/bin/init panic=-1 quiet $KHO_OFF ${HK_CMDLINE:-}" \
     -serial file:"$SERIAL_LOG" "${SERIAL2[@]}" </dev/null || true

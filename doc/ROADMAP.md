@@ -5,7 +5,7 @@ of the Debian ladder first; a refactor or sweep moves ahead of it only
 when a measured Debian failure lands in the code that refactor
 rewrites; bugs the ladder finds are fixed as found. After the ladder:
 largest blast radius, then dependencies. Every phase follows CLAUDE.md:
-Linux semantics binding, each commit gated alone, LOCKING.md with each
+Linux semantics binding, LOCKING.md with each
 lock change, a boot test on hk and Linux for new behavior, /code-review
 and the heavy gate (uncached gate, LOCKDEP x86+arm, TCG, stress with
 OVERFLOW=1) at phase end. Gaps a phase leaves go to BUGS.md.

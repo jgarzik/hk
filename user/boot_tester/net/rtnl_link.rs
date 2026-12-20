@@ -13,6 +13,7 @@
 //!   a missing device is EINVAL, IFLA_MASTER 0 and IFLA_GROUP 0 are
 //!   no-ops, IFLA_PERM_ADDRESS is rejected (EINVAL)
 
+use crate::path::Path;
 use hk_syscall::{
     CLONE_NEWNET, O_RDONLY, sys_close, sys_exit, sys_fork, sys_open, sys_pipe2, sys_read,
     sys_unshare, sys_wait4, sys_write,
@@ -51,33 +52,9 @@ fn lo_req(nl: &mut Nl, ty: u16, attrs: &dyn Fn(&mut Req)) -> i64 {
     i64::from(nl.ack(&mut r))
 }
 
-/// "/proc/<pid>/ns/net", NUL-terminated, into `buf`
-fn ns_path(buf: &mut [u8; 32], pid: i64) -> &[u8] {
-    let mut digits = [0u8; 20];
-    let mut n = 0;
-    let mut v = pid as u64;
-    loop {
-        digits[n] = b'0' + (v % 10) as u8;
-        n += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    let mut len = 0;
-    for &b in b"/proc/" {
-        buf[len] = b;
-        len += 1;
-    }
-    for i in (0..n).rev() {
-        buf[len] = digits[i];
-        len += 1;
-    }
-    for &b in b"/ns/net\0" {
-        buf[len] = b;
-        len += 1;
-    }
-    &buf[..len]
+/// /proc/<pid>/ns/net
+fn ns_path(pid: i64) -> Path {
+    Path::new().with(b"/proc/").with(pid).with(b"/ns/net")
 }
 
 fn test_netns() {
@@ -88,7 +65,7 @@ fn test_netns() {
     };
     let mut ready = [0i32; 2];
     let mut stop = [0i32; 2];
-    if sys_pipe2(ready.as_mut_ptr(), 0) != 0 || sys_pipe2(stop.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut ready, 0) != 0 || sys_pipe2(&mut stop, 0) != 0 {
         t.ok(b"pipe", false, 0);
         return t.done();
     }
@@ -96,13 +73,13 @@ fn test_netns() {
     let pid = sys_fork();
     if pid == 0 {
         let ok = sys_unshare(CLONE_NEWNET) == 0;
-        sys_write(ready[1] as u64, [u8::from(ok)].as_ptr(), 1);
+        sys_write(ready[1] as u64, &[u8::from(ok)]);
         let mut b = [0u8; 1];
-        sys_read(stop[0] as u64, b.as_mut_ptr(), 1);
+        sys_read(stop[0] as u64, &mut b);
         sys_exit(0);
     }
     let mut b = [0u8; 1];
-    let n = sys_read(ready[0] as u64, b.as_mut_ptr(), 1);
+    let n = sys_read(ready[0] as u64, &mut b);
     t.ok(b"child in new netns", n == 1 && b[0] == 1, n);
     let p = pid as u32;
     for ty in [RTM_SETLINK, RTM_NEWLINK] {
@@ -114,9 +91,8 @@ fn test_netns() {
             EINVAL,
         );
     }
-    let mut buf = [0u8; 32];
-    let nsfd = sys_open(ns_path(&mut buf, pid).as_ptr(), O_RDONLY, 0) as i32;
-    t.ok(b"open ns file", nsfd >= 0, nsfd as i64);
+    let nsfd = sys_open(&ns_path(pid), O_RDONLY, 0) as i32;
+    t.ok(b"open ns file", nsfd >= 0, i64::from(nsfd));
     t.eq(
         b"lo to fd's netns",
         lo_req(&mut nl, RTM_SETLINK, &|r| {
@@ -152,9 +128,9 @@ fn test_netns() {
         }),
         EINVAL,
     );
-    sys_write(stop[1] as u64, b"x".as_ptr(), 1);
+    sys_write(stop[1] as u64, b"x");
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     for f in [ready[0], ready[1], stop[0], stop[1], nsfd] {
         if f >= 0 {
             sys_close(f as u64);

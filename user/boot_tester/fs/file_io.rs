@@ -39,13 +39,16 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
+use hk_syscall::Anon;
+use hk_syscall::Space;
 use hk_syscall::{
-    AT_EMPTY_PATH, AT_FDCWD, FIOCLEX, FIONBIO, FIONCLEX, IoVec, LinuxStatFs, MAP_ANONYMOUS,
-    MAP_PRIVATE, MAP_SHARED, O_CREAT, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, PROC_SUPER_MAGIC,
-    PROT_READ, STATX_BASIC_STATS, Stat, Statx, sys_close, sys_fcntl, sys_fstat, sys_fstatfs,
-    sys_ftruncate, sys_getrandom, sys_ioctl, sys_lseek, sys_mmap, sys_munmap, sys_open, sys_pipe2,
-    sys_pread64, sys_preadv, sys_preadv2, sys_pwrite64, sys_pwritev, sys_pwritev2, sys_read,
-    sys_readv, sys_statfs, sys_statx, sys_unlink, sys_write, sys_writev,
+    AT_EMPTY_PATH, AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, FIOCLEX, FIONBIO,
+    FIONCLEX, Int, IoIn, IoOut, Ioctl, LinuxStatFs, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED,
+    O_CREAT, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, PROC_SUPER_MAGIC, PROT_READ, STATX_BASIC_STATS,
+    SYS_FSTAT, SYS_FSTATFS, SYS_READV, Span, Statx, sys_close, sys_fcntl, sys_fstatfs,
+    sys_ftruncate, sys_getrandom, sys_ioctl, sys_lseek, sys_open, sys_pipe2, sys_pread64,
+    sys_preadv, sys_preadv2, sys_pwrite64, sys_pwritev, sys_pwritev2, sys_read, sys_readv,
+    sys_statfs, sys_statx, sys_unlink, sys_write, sys_writev, syscall6,
 };
 
 // RWF flags for preadv2/pwritev2
@@ -54,10 +57,6 @@ const TMPFS_MAGIC: i64 = 0x0102_1994;
 const RWF_APPEND: i32 = 0x10;
 
 // fcntl commands
-const F_DUPFD: i32 = 0;
-const F_GETFD: i32 = 1;
-const F_SETFD: i32 = 2;
-const F_DUPFD_CLOEXEC: i32 = 1030;
 
 // fd flags
 const FD_CLOEXEC: u64 = 1;
@@ -117,22 +116,9 @@ fn test_writev() {
     let msg2 = b"writev ";
     let msg3 = b"world!\n";
 
-    let iov: [IoVec; 3] = [
-        IoVec {
-            iov_base: msg1.as_ptr(),
-            iov_len: msg1.len(),
-        },
-        IoVec {
-            iov_base: msg2.as_ptr(),
-            iov_len: msg2.len(),
-        },
-        IoVec {
-            iov_base: msg3.as_ptr(),
-            iov_len: msg3.len(),
-        },
-    ];
+    let iov = [IoIn::new(msg1), IoIn::new(msg2), IoIn::new(msg3)];
 
-    let ret = sys_writev(1, iov.as_ptr(), 3);
+    let ret = sys_writev(1, &iov);
     let expected_len = (msg1.len() + msg2.len() + msg3.len()) as i64;
     if ret == expected_len {
         pass(b"WRITEV");
@@ -146,8 +132,8 @@ fn test_writev() {
 
 /// readv() - scatter read from file
 fn test_readv() {
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         print(b"ERROR: open(/test.txt) failed: ");
         print_num(fd);
@@ -157,22 +143,13 @@ fn test_readv() {
         let mut buf2 = [0u8; 6];
         let mut buf3 = [0u8; 20];
 
-        let iov_read: [IoVec; 3] = [
-            IoVec {
-                iov_base: buf1.as_mut_ptr(),
-                iov_len: buf1.len(),
-            },
-            IoVec {
-                iov_base: buf2.as_mut_ptr(),
-                iov_len: buf2.len(),
-            },
-            IoVec {
-                iov_base: buf3.as_mut_ptr(),
-                iov_len: buf3.len(),
-            },
+        let mut iov_read = [
+            IoOut::new(&mut buf1),
+            IoOut::new(&mut buf2),
+            IoOut::new(&mut buf3),
         ];
 
-        let ret = sys_readv(fd as u64, iov_read.as_ptr(), 3);
+        let ret = sys_readv(fd as u64, &mut iov_read);
         if ret > 0 {
             print(b"readv() read ");
             print_num(ret);
@@ -180,9 +157,9 @@ fn test_readv() {
 
             // Print what we read (first buffer should have "Hello")
             print(b"buf1: ");
-            sys_write(1, buf1.as_ptr(), 5);
+            sys_write(1, &buf1);
             print(b"buf2: ");
-            sys_write(1, buf2.as_ptr(), 6);
+            sys_write(1, &buf2);
 
             // Check that we read the expected content
             // /test.txt contains "Hello from ramfs!" (17 bytes, no trailing newline)
@@ -204,22 +181,13 @@ fn test_writev_zero_len() {
     let msg_before = b"Before";
     let msg_after = b"After\n";
 
-    let iov_zero: [IoVec; 3] = [
-        IoVec {
-            iov_base: msg_before.as_ptr(),
-            iov_len: msg_before.len(),
-        },
-        IoVec {
-            iov_base: core::ptr::null(),
-            iov_len: 0,
-        }, // zero-length
-        IoVec {
-            iov_base: msg_after.as_ptr(),
-            iov_len: msg_after.len(),
-        },
+    let iov_zero = [
+        IoIn::new(msg_before),
+        IoIn::new(None::<&[u8]>),
+        IoIn::new(msg_after),
     ];
 
-    let ret = sys_writev(1, iov_zero.as_ptr(), 3);
+    let ret = sys_writev(1, &iov_zero);
     let expected = (msg_before.len() + msg_after.len()) as i64;
     if ret == expected {
         pass(b"WRITEV_ZERO_LEN");
@@ -233,7 +201,8 @@ fn test_writev_zero_len() {
 
 /// readv() with invalid iovcnt
 fn test_readv_invalid_iovcnt() {
-    let ret_neg = sys_readv(0, core::ptr::null(), (-1i64) as u64);
+    // SAFETY: the kernel refuses the count before it looks at the vector
+    let ret_neg = unsafe { syscall6(SYS_READV, 0, 0, -1i64 as u64, 0, 0, 0) };
     if ret_neg == -22 {
         // EINVAL
         pass(b"READV_INVALID_IOVCNT");
@@ -246,8 +215,8 @@ fn test_readv_invalid_iovcnt() {
 /// pread64() - positioned read without changing file position
 fn test_pread64() {
     // Open /test.txt which contains "Hello from ramfs!" (17 bytes)
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"PREAD64:FAIL: open failed: ", fd);
         return;
@@ -255,7 +224,7 @@ fn test_pread64() {
 
     // Read first 5 bytes with normal read() to set position
     let mut buf1 = [0u8; 5];
-    let ret = sys_read(fd as u64, buf1.as_mut_ptr(), 5);
+    let ret = sys_read(fd as u64, &mut buf1);
     if ret != 5 {
         fail_num(b"PREAD64:FAIL: initial read failed: ", ret);
         sys_close(fd as u64);
@@ -272,7 +241,7 @@ fn test_pread64() {
 
     // Use pread64 to read "from" starting at offset 6 (after "Hello ")
     let mut buf2 = [0u8; 4];
-    let pret = sys_pread64(fd as i32, buf2.as_mut_ptr(), 4, 6);
+    let pret = sys_pread64(fd as i32, &mut buf2, 6);
     if pret != 4 {
         fail_num(b"PREAD64:FAIL: pread64 returned ", pret);
         sys_close(fd as u64);
@@ -282,7 +251,7 @@ fn test_pread64() {
     // Verify we read "from"
     if buf2[0] != b'f' || buf2[1] != b'r' || buf2[2] != b'o' || buf2[3] != b'm' {
         print(b"PREAD64:FAIL: expected 'from', got ");
-        sys_write(1, buf2.as_ptr(), 4);
+        sys_write(1, &buf2);
         println(b"");
         sys_close(fd as u64);
         return;
@@ -306,8 +275,8 @@ fn test_pread64() {
 /// pwrite64() - positioned write without changing file position
 fn test_pwrite64() {
     // Create a test file in root (ramfs)
-    let path = b"/pwrite_test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let path = c"/pwrite_test.txt";
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
         fail_num(b"PWRITE64:FAIL: open failed: ", fd);
         return;
@@ -315,7 +284,7 @@ fn test_pwrite64() {
 
     // Write initial content: "AAAABBBBCCCC" (12 bytes)
     let initial = b"AAAABBBBCCCC";
-    let ret = sys_write(fd as u64, initial.as_ptr(), 12);
+    let ret = sys_write(fd as u64, &initial[..12]);
     if ret != 12 {
         fail_num(b"PWRITE64:FAIL: initial write failed: ", ret);
         sys_close(fd as u64);
@@ -335,7 +304,7 @@ fn test_pwrite64() {
 
     // Use pwrite64 to write "XXXX" at offset 0 (replacing "AAAA")
     let new_data = b"XXXX";
-    let pret = sys_pwrite64(fd as i32, new_data.as_ptr(), 4, 0);
+    let pret = sys_pwrite64(fd as i32, &new_data[..4], 0);
     if pret != 4 {
         fail_num(b"PWRITE64:FAIL: pwrite64 returned ", pret);
         sys_close(fd as u64);
@@ -356,7 +325,7 @@ fn test_pwrite64() {
     // Verify the file content is now "XXXXBBBBCCCC"
     let _ = sys_lseek(fd as i32, 0, 0); // SEEK_SET to beginning
     let mut verify = [0u8; 12];
-    let vret = sys_read(fd as u64, verify.as_mut_ptr(), 12);
+    let vret = sys_read(fd as u64, &mut verify);
     if vret != 12 {
         fail_num(b"PWRITE64:FAIL: verify read failed: ", vret);
         sys_close(fd as u64);
@@ -366,7 +335,7 @@ fn test_pwrite64() {
     // Check content
     if verify[0] != b'X' || verify[1] != b'X' || verify[2] != b'X' || verify[3] != b'X' {
         print(b"PWRITE64:FAIL: expected 'XXXX' at start, got ");
-        sys_write(1, verify.as_ptr(), 4);
+        sys_write(1, &verify[..4]);
         println(b"");
         sys_close(fd as u64);
         return;
@@ -374,7 +343,7 @@ fn test_pwrite64() {
 
     if verify[4] != b'B' || verify[8] != b'C' {
         print(b"PWRITE64:FAIL: rest of file corrupted: ");
-        sys_write(1, verify.as_ptr(), 12);
+        sys_write(1, &verify);
         println(b"");
         sys_close(fd as u64);
         return;
@@ -387,8 +356,8 @@ fn test_pwrite64() {
 /// preadv() - positioned scatter read without changing file position
 fn test_preadv() {
     // Open /test.txt which contains "Hello from ramfs!" (17 bytes)
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"PREADV:FAIL: open failed: ", fd);
         return;
@@ -396,7 +365,7 @@ fn test_preadv() {
 
     // Read first 5 bytes with normal read() to set position
     let mut initial_buf = [0u8; 5];
-    let ret = sys_read(fd as u64, initial_buf.as_mut_ptr(), 5);
+    let ret = sys_read(fd as u64, &mut initial_buf);
     if ret != 5 {
         fail_num(b"PREADV:FAIL: initial read failed: ", ret);
         sys_close(fd as u64);
@@ -417,22 +386,13 @@ fn test_preadv() {
     let mut buf2 = [0u8; 1]; // " "
     let mut buf3 = [0u8; 6]; // "ramfs!"
 
-    let iov: [IoVec; 3] = [
-        IoVec {
-            iov_base: buf1.as_mut_ptr(),
-            iov_len: buf1.len(),
-        },
-        IoVec {
-            iov_base: buf2.as_mut_ptr(),
-            iov_len: buf2.len(),
-        },
-        IoVec {
-            iov_base: buf3.as_mut_ptr(),
-            iov_len: buf3.len(),
-        },
+    let mut iov = [
+        IoOut::new(&mut buf1),
+        IoOut::new(&mut buf2),
+        IoOut::new(&mut buf3),
     ];
 
-    let pret = sys_preadv(fd as i32, iov.as_ptr(), 3, 6);
+    let pret = sys_preadv(fd as i32, &mut iov, 6);
     if pret != 11 {
         fail_num(b"PREADV:FAIL: preadv returned ", pret);
         sys_close(fd as u64);
@@ -442,7 +402,7 @@ fn test_preadv() {
     // Verify we read "from" into buf1
     if buf1[0] != b'f' || buf1[1] != b'r' || buf1[2] != b'o' || buf1[3] != b'm' {
         print(b"PREADV:FAIL: expected 'from' in buf1, got ");
-        sys_write(1, buf1.as_ptr(), 4);
+        sys_write(1, &buf1);
         println(b"");
         sys_close(fd as u64);
         return;
@@ -451,7 +411,7 @@ fn test_preadv() {
     // Verify we read " " into buf2
     if buf2[0] != b' ' {
         print(b"PREADV:FAIL: expected ' ' in buf2, got ");
-        sys_write(1, buf2.as_ptr(), 1);
+        sys_write(1, &buf2);
         println(b"");
         sys_close(fd as u64);
         return;
@@ -460,7 +420,7 @@ fn test_preadv() {
     // Verify we read "ramfs!" into buf3
     if buf3[0] != b'r' || buf3[5] != b'!' {
         print(b"PREADV:FAIL: expected 'ramfs!' in buf3, got ");
-        sys_write(1, buf3.as_ptr(), 6);
+        sys_write(1, &buf3);
         println(b"");
         sys_close(fd as u64);
         return;
@@ -484,8 +444,8 @@ fn test_preadv() {
 /// pwritev() - positioned gather write without changing file position
 fn test_pwritev() {
     // Create a test file
-    let path = b"/pwritev_test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let path = c"/pwritev_test.txt";
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
         fail_num(b"PWRITEV:FAIL: open failed: ", fd);
         return;
@@ -493,7 +453,7 @@ fn test_pwritev() {
 
     // Write initial content: "AAAA____CCCC" (12 bytes)
     let initial = b"AAAA____CCCC";
-    let ret = sys_write(fd as u64, initial.as_ptr(), 12);
+    let ret = sys_write(fd as u64, &initial[..12]);
     if ret != 12 {
         fail_num(b"PWRITEV:FAIL: initial write failed: ", ret);
         sys_close(fd as u64);
@@ -515,18 +475,9 @@ fn test_pwritev() {
     let data1 = b"BB";
     let data2 = b"BB";
 
-    let iov: [IoVec; 2] = [
-        IoVec {
-            iov_base: data1.as_ptr() as *const u8,
-            iov_len: data1.len(),
-        },
-        IoVec {
-            iov_base: data2.as_ptr() as *const u8,
-            iov_len: data2.len(),
-        },
-    ];
+    let iov = [IoIn::new(data1), IoIn::new(data2)];
 
-    let pret = sys_pwritev(fd as i32, iov.as_ptr(), 2, 4);
+    let pret = sys_pwritev(fd as i32, &iov, 4);
     if pret != 4 {
         fail_num(b"PWRITEV:FAIL: pwritev returned ", pret);
         sys_close(fd as u64);
@@ -547,7 +498,7 @@ fn test_pwritev() {
     // Verify the file content is now "AAAABBBBCCCC"
     let _ = sys_lseek(fd as i32, 0, 0); // SEEK_SET to beginning
     let mut verify = [0u8; 12];
-    let vret = sys_read(fd as u64, verify.as_mut_ptr(), 12);
+    let vret = sys_read(fd as u64, &mut verify);
     if vret != 12 {
         fail_num(b"PWRITEV:FAIL: verify read failed: ", vret);
         sys_close(fd as u64);
@@ -557,7 +508,7 @@ fn test_pwritev() {
     // Check content: "AAAA" at [0..4], "BBBB" at [4..8], "CCCC" at [8..12]
     if verify[0] != b'A' || verify[3] != b'A' {
         print(b"PWRITEV:FAIL: expected 'AAAA' at start, got ");
-        sys_write(1, verify.as_ptr(), 4);
+        sys_write(1, &verify[..4]);
         println(b"");
         sys_close(fd as u64);
         return;
@@ -565,7 +516,7 @@ fn test_pwritev() {
 
     if verify[4] != b'B' || verify[7] != b'B' {
         print(b"PWRITEV:FAIL: expected 'BBBB' at offset 4, got ");
-        sys_write(1, verify[4..8].as_ptr(), 4);
+        sys_write(1, &verify[4..8]);
         println(b"");
         sys_close(fd as u64);
         return;
@@ -573,7 +524,7 @@ fn test_pwritev() {
 
     if verify[8] != b'C' || verify[11] != b'C' {
         print(b"PWRITEV:FAIL: expected 'CCCC' at offset 8, got ");
-        sys_write(1, verify[8..12].as_ptr(), 4);
+        sys_write(1, &verify[8..12]);
         println(b"");
         sys_close(fd as u64);
         return;
@@ -586,8 +537,8 @@ fn test_pwritev() {
 /// fcntl(F_DUPFD) - duplicate fd to lowest available >= arg
 fn test_fcntl_dupfd() {
     // Open /test.txt
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"FCNTL_DUPFD:FAIL: open failed: ", fd);
         return;
@@ -611,7 +562,7 @@ fn test_fcntl_dupfd() {
 
     // Verify the duplicated fd works by reading from it
     let mut buf = [0u8; 5];
-    let ret = sys_read(new_fd as u64, buf.as_mut_ptr(), 5);
+    let ret = sys_read(new_fd as u64, &mut buf);
     if ret != 5 {
         fail_num(b"FCNTL_DUPFD:FAIL: read from new_fd failed: ", ret);
         sys_close(fd as u64);
@@ -622,7 +573,7 @@ fn test_fcntl_dupfd() {
     // Verify we read "Hello"
     if buf[0] != b'H' || buf[4] != b'o' {
         print(b"FCNTL_DUPFD:FAIL: expected 'Hello', got ");
-        sys_write(1, buf.as_ptr(), 5);
+        sys_write(1, &buf);
         println(b"");
         sys_close(fd as u64);
         sys_close(new_fd as u64);
@@ -637,8 +588,8 @@ fn test_fcntl_dupfd() {
 /// fcntl(F_GETFD/F_SETFD) - get/set fd flags (FD_CLOEXEC)
 fn test_fcntl_cloexec() {
     // Open /test.txt
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"FCNTL_CLOEXEC:FAIL: open failed: ", fd);
         return;
@@ -693,8 +644,8 @@ fn test_fcntl_cloexec() {
 /// fcntl(F_DUPFD_CLOEXEC) - duplicate with cloexec
 fn test_fcntl_dupfd_cloexec() {
     // Open /test.txt
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"FCNTL_DUPFD_CLOEXEC:FAIL: open failed: ", fd);
         return;
@@ -761,7 +712,7 @@ fn test_getrandom() {
     let mut buf = [0u8; 32];
 
     // Get random bytes
-    let ret = sys_getrandom(buf.as_mut_ptr(), buf.len(), 0);
+    let ret = sys_getrandom(&mut buf, 0);
     if ret < 0 {
         fail_num(b"GETRANDOM:FAIL: returned ", ret);
         return;
@@ -810,7 +761,7 @@ fn test_getrandom_einval() {
 
     // Use invalid flags (all bits set except valid ones)
     let invalid_flags = 0xFFF8u32; // Invalid flag bits
-    let ret = sys_getrandom(buf.as_mut_ptr(), buf.len(), invalid_flags);
+    let ret = sys_getrandom(&mut buf, invalid_flags);
 
     if ret == -22 {
         // EINVAL = 22
@@ -826,21 +777,20 @@ fn test_getrandom_einval() {
 fn test_getrandom_stream() {
     const GRND_RANDOM: u32 = 2;
     const GRND_INSECURE: u32 = 4;
-    static mut BUF: [u8; 65536] = [0; 65536];
-    // SAFETY: the boot tester is single-threaded here
-    let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
+    let mut mem = Anon::new(65536).expect("mmap");
+    let buf = mem.bytes_mut(0, 65536);
     let mut a = [0u8; 32];
     let mut b = [0u8; 32];
-    let n = sys_getrandom(buf.as_mut_ptr(), buf.len(), 0);
-    sys_getrandom(a.as_mut_ptr(), 32, 0);
-    sys_getrandom(b.as_mut_ptr(), 32, GRND_RANDOM);
+    let n = sys_getrandom(&mut *buf, 0);
+    sys_getrandom(&mut a, 0);
+    sys_getrandom(&mut b, GRND_RANDOM);
     let mut count = [0u32; 256];
     for &x in buf.iter() {
         count[x as usize] += 1;
     }
     let lo = *count.iter().min().unwrap();
     let hi = *count.iter().max().unwrap();
-    let both = sys_getrandom(a.as_mut_ptr(), 1, GRND_INSECURE | GRND_RANDOM);
+    let both = sys_getrandom(&mut a[..1], GRND_INSECURE | GRND_RANDOM);
     let why: &[u8] = if n != buf.len() as i64 {
         b"short read"
     } else if lo < 150 || hi > 380 {
@@ -863,7 +813,9 @@ fn test_getrandom_stream() {
 /// ioctl() with invalid fd returns -EBADF
 fn test_ioctl_ebadf() {
     // Use a clearly invalid fd
-    let ret = sys_ioctl(9999, 0, 0);
+    // SAFETY: there is no command 0
+    let none: Ioctl<Int> = unsafe { Ioctl::new(0) };
+    let ret = sys_ioctl(9999, none, 0);
     if ret == -9 {
         // EBADF = 9
         pass(b"IOCTL_EBADF");
@@ -875,15 +827,17 @@ fn test_ioctl_ebadf() {
 /// ioctl() on regular file returns -ENOTTY
 fn test_ioctl_enotty() {
     // Open a regular file
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"IOCTL_ENOTTY:FAIL: open failed: ", fd);
         return;
     }
 
     // ioctl on regular file should return ENOTTY
-    let ret = sys_ioctl(fd as i32, 0, 0);
+    // SAFETY: there is no command 0
+    let none: Ioctl<Int> = unsafe { Ioctl::new(0) };
+    let ret = sys_ioctl(fd as i32, none, 0);
     sys_close(fd as u64);
 
     if ret == -25 {
@@ -901,8 +855,8 @@ fn test_ioctl_enotty() {
 /// preadv2() - basic positioned scatter read with flags=0
 fn test_preadv2_basic() {
     // Open /test.txt which should contain "Hello from ramfs!"
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"PREADV2_BASIC:FAIL: open failed: ", fd);
         return;
@@ -910,12 +864,9 @@ fn test_preadv2_basic() {
 
     // Read "from" starting at offset 6 with flags=0
     let mut buf = [0u8; 4];
-    let iov: [IoVec; 1] = [IoVec {
-        iov_base: buf.as_mut_ptr(),
-        iov_len: buf.len(),
-    }];
+    let mut iov = [IoOut::new(&mut buf)];
 
-    let ret = sys_preadv2(fd as i32, iov.as_ptr(), 1, 6, 0);
+    let ret = sys_preadv2(fd as i32, &mut iov, 6, 0);
     if ret != 4 {
         fail_num(b"PREADV2_BASIC:FAIL: expected 4 bytes, got ", ret);
         sys_close(fd as u64);
@@ -925,7 +876,7 @@ fn test_preadv2_basic() {
     // Verify we read "from"
     if buf[0] != b'f' || buf[1] != b'r' || buf[2] != b'o' || buf[3] != b'm' {
         print(b"PREADV2_BASIC:FAIL: expected 'from', got ");
-        sys_write(1, buf.as_ptr(), 4);
+        sys_write(1, &buf);
         println(b"");
         sys_close(fd as u64);
         return;
@@ -938,8 +889,8 @@ fn test_preadv2_basic() {
 /// pwritev2() - basic positioned gather write with flags=0
 fn test_pwritev2_basic() {
     // Create a test file
-    let path = b"/pwritev2_test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let path = c"/pwritev2_test.txt";
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
         fail_num(b"PWRITEV2_BASIC:FAIL: open failed: ", fd);
         return;
@@ -947,12 +898,9 @@ fn test_pwritev2_basic() {
 
     // Write "test" at offset 0 with flags=0
     let data = b"test";
-    let iov: [IoVec; 1] = [IoVec {
-        iov_base: data.as_ptr(),
-        iov_len: data.len(),
-    }];
+    let iov = [IoIn::new(data)];
 
-    let ret = sys_pwritev2(fd as i32, iov.as_ptr(), 1, 0, 0);
+    let ret = sys_pwritev2(fd as i32, &iov, 0, 0);
     if ret != 4 {
         fail_num(b"PWRITEV2_BASIC:FAIL: expected 4 bytes written, got ", ret);
         sys_close(fd as u64);
@@ -961,7 +909,7 @@ fn test_pwritev2_basic() {
 
     // Verify by reading back
     let mut buf = [0u8; 4];
-    let read_ret = sys_pread64(fd as i32, buf.as_mut_ptr(), 4, 0);
+    let read_ret = sys_pread64(fd as i32, &mut buf, 0);
     if read_ret != 4 || buf[0] != b't' || buf[3] != b't' {
         print(b"PWRITEV2_BASIC:FAIL: readback failed");
         println(b"");
@@ -975,8 +923,8 @@ fn test_pwritev2_basic() {
 
 /// preadv2() with offset=-1 uses current file position
 fn test_preadv2_offset_minus_one() {
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"PREADV2_OFFSET_NEG1:FAIL: open failed: ", fd);
         return;
@@ -992,12 +940,9 @@ fn test_preadv2_offset_minus_one() {
 
     // Read with offset=-1 (should use current position)
     let mut buf = [0u8; 4];
-    let iov: [IoVec; 1] = [IoVec {
-        iov_base: buf.as_mut_ptr(),
-        iov_len: buf.len(),
-    }];
+    let mut iov = [IoOut::new(&mut buf)];
 
-    let ret = sys_preadv2(fd as i32, iov.as_ptr(), 1, -1, 0);
+    let ret = sys_preadv2(fd as i32, &mut iov, -1, 0);
     if ret != 4 {
         fail_num(b"PREADV2_OFFSET_NEG1:FAIL: expected 4 bytes, got ", ret);
         sys_close(fd as u64);
@@ -1007,7 +952,7 @@ fn test_preadv2_offset_minus_one() {
     // Should have read "from" (at offset 6)
     if buf[0] != b'f' || buf[1] != b'r' || buf[2] != b'o' || buf[3] != b'm' {
         print(b"PREADV2_OFFSET_NEG1:FAIL: expected 'from', got ");
-        sys_write(1, buf.as_ptr(), 4);
+        sys_write(1, &buf);
         println(b"");
         sys_close(fd as u64);
         return;
@@ -1019,8 +964,8 @@ fn test_preadv2_offset_minus_one() {
 
 /// pwritev2() with offset=-1 uses current file position
 fn test_pwritev2_offset_minus_one() {
-    let path = b"/pwritev2_neg1.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let path = c"/pwritev2_neg1.txt";
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
         fail_num(b"PWRITEV2_OFFSET_NEG1:FAIL: open failed: ", fd);
         return;
@@ -1028,7 +973,7 @@ fn test_pwritev2_offset_minus_one() {
 
     // Write "AAAA" to establish file
     let data1 = b"AAAA";
-    sys_write(fd as u64, data1.as_ptr(), 4);
+    sys_write(fd as u64, &data1[..4]);
 
     // Seek to position 2
     let pos = sys_lseek(fd as i32, 2, 0); // SEEK_SET=0
@@ -1040,12 +985,9 @@ fn test_pwritev2_offset_minus_one() {
 
     // Write "BB" with offset=-1 (should use current position = 2)
     let data2 = b"BB";
-    let iov: [IoVec; 1] = [IoVec {
-        iov_base: data2.as_ptr(),
-        iov_len: data2.len(),
-    }];
+    let iov = [IoIn::new(data2)];
 
-    let ret = sys_pwritev2(fd as i32, iov.as_ptr(), 1, -1, 0);
+    let ret = sys_pwritev2(fd as i32, &iov, -1, 0);
     if ret != 2 {
         fail_num(
             b"PWRITEV2_OFFSET_NEG1:FAIL: expected 2 bytes written, got ",
@@ -1057,10 +999,10 @@ fn test_pwritev2_offset_minus_one() {
 
     // Verify: file should be "AABB"
     let mut buf = [0u8; 4];
-    let read_ret = sys_pread64(fd as i32, buf.as_mut_ptr(), 4, 0);
+    let read_ret = sys_pread64(fd as i32, &mut buf, 0);
     if read_ret != 4 || buf[0] != b'A' || buf[1] != b'A' || buf[2] != b'B' || buf[3] != b'B' {
         print(b"PWRITEV2_OFFSET_NEG1:FAIL: expected 'AABB', got ");
-        sys_write(1, buf.as_ptr(), 4);
+        sys_write(1, &buf);
         println(b"");
         sys_close(fd as u64);
         return;
@@ -1072,8 +1014,8 @@ fn test_pwritev2_offset_minus_one() {
 
 /// pwritev2() with RWF_APPEND appends to file
 fn test_pwritev2_rwf_append() {
-    let path = b"/pwritev2_append.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o644);
+    let path = c"/pwritev2_append.txt";
+    let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     if fd < 0 {
         fail_num(b"PWRITEV2_RWF_APPEND:FAIL: open failed: ", fd);
         return;
@@ -1081,17 +1023,14 @@ fn test_pwritev2_rwf_append() {
 
     // Write "Hello" first
     let data1 = b"Hello";
-    sys_write(fd as u64, data1.as_ptr(), 5);
+    sys_write(fd as u64, &data1[..5]);
 
     // Use pwritev2 with RWF_APPEND to append "World"
     // Even though offset=0, RWF_APPEND should append at end
     let data2 = b"World";
-    let iov: [IoVec; 1] = [IoVec {
-        iov_base: data2.as_ptr(),
-        iov_len: data2.len(),
-    }];
+    let iov = [IoIn::new(data2)];
 
-    let ret = sys_pwritev2(fd as i32, iov.as_ptr(), 1, 0, RWF_APPEND);
+    let ret = sys_pwritev2(fd as i32, &iov, 0, RWF_APPEND);
     if ret != 5 {
         fail_num(
             b"PWRITEV2_RWF_APPEND:FAIL: expected 5 bytes written, got ",
@@ -1103,7 +1042,7 @@ fn test_pwritev2_rwf_append() {
 
     // Verify: file should be "HelloWorld" (10 bytes)
     let mut buf = [0u8; 10];
-    let read_ret = sys_pread64(fd as i32, buf.as_mut_ptr(), 10, 0);
+    let read_ret = sys_pread64(fd as i32, &mut buf, 0);
     if read_ret != 10 {
         fail_num(
             b"PWRITEV2_RWF_APPEND:FAIL: expected 10 bytes, got ",
@@ -1116,7 +1055,7 @@ fn test_pwritev2_rwf_append() {
     // Check content
     if buf[0] != b'H' || buf[4] != b'o' || buf[5] != b'W' || buf[9] != b'd' {
         print(b"PWRITEV2_RWF_APPEND:FAIL: expected 'HelloWorld', got ");
-        sys_write(1, buf.as_ptr(), 10);
+        sys_write(1, &buf);
         println(b"");
         sys_close(fd as u64);
         return;
@@ -1128,22 +1067,19 @@ fn test_pwritev2_rwf_append() {
 
 /// preadv2() with invalid flags returns -EOPNOTSUPP
 fn test_preadv2_invalid_flags() {
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"PREADV2_INVALID_FLAGS:FAIL: open failed: ", fd);
         return;
     }
 
     let mut buf = [0u8; 4];
-    let iov: [IoVec; 1] = [IoVec {
-        iov_base: buf.as_mut_ptr(),
-        iov_len: buf.len(),
-    }];
+    let mut iov = [IoOut::new(&mut buf)];
 
     // Use invalid flag (bit not in RWF_SUPPORTED)
     let invalid_flags = 0x1000; // Not a valid RWF flag
-    let ret = sys_preadv2(fd as i32, iov.as_ptr(), 1, 0, invalid_flags);
+    let ret = sys_preadv2(fd as i32, &mut iov, 0, invalid_flags);
 
     sys_close(fd as u64);
 
@@ -1161,19 +1097,16 @@ fn test_preadv2_invalid_flags() {
 /// preadv2() with RWF_NOWAIT on a ramfs file is EOPNOTSUPP:
 /// ramfs/tmpfs files lack FMODE_NOWAIT (Linux kiocb_set_rw_flags)
 fn test_preadv2_rwf_nowait() {
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"PREADV2_RWF_NOWAIT:FAIL: open failed: ", fd);
         return;
     }
 
     let mut buf = [0u8; 4];
-    let iov: [IoVec; 1] = [IoVec {
-        iov_base: buf.as_mut_ptr(),
-        iov_len: buf.len(),
-    }];
-    let ret = sys_preadv2(fd as i32, iov.as_ptr(), 1, 0, RWF_NOWAIT);
+    let mut iov = [IoOut::new(&mut buf)];
+    let ret = sys_preadv2(fd as i32, &mut iov, 0, RWF_NOWAIT);
     sys_close(fd as u64);
 
     if ret == -95 {
@@ -1190,7 +1123,7 @@ fn test_preadv2_rwf_nowait() {
 fn test_preadv2_rwf_nowait_pipe_eagain() {
     // Create a pipe
     let mut pipefds = [0i32; 2];
-    let ret = sys_pipe2(pipefds.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut pipefds, 0);
     if ret < 0 {
         fail_num(b"PREADV2_NOWAIT_PIPE:FAIL: pipe2 failed: ", ret);
         return;
@@ -1201,13 +1134,10 @@ fn test_preadv2_rwf_nowait_pipe_eagain() {
 
     // Try to read from empty pipe with RWF_NOWAIT
     let mut buf = [0u8; 4];
-    let iov: [IoVec; 1] = [IoVec {
-        iov_base: buf.as_mut_ptr(),
-        iov_len: buf.len(),
-    }];
+    let mut iov = [IoOut::new(&mut buf)];
 
     // Use offset=-1 for pipe (pipes don't support positioned I/O)
-    let ret = sys_preadv2(read_fd, iov.as_ptr(), 1, -1, RWF_NOWAIT);
+    let ret = sys_preadv2(read_fd, &mut iov, -1, RWF_NOWAIT);
 
     sys_close(read_fd as u64);
     sys_close(write_fd as u64);
@@ -1233,9 +1163,9 @@ fn test_preadv2_rwf_nowait_pipe_eagain() {
 /// statfs() on root filesystem
 fn test_statfs_root() {
     let mut buf = LinuxStatFs::default();
-    let path = b"/\0";
+    let path = c"/";
 
-    let ret = sys_statfs(path.as_ptr(), &mut buf);
+    let ret = sys_statfs(path, &mut buf);
     if ret != 0 {
         fail_num(b"STATFS_ROOT:FAIL: statfs returned ", ret);
         return;
@@ -1269,9 +1199,9 @@ fn test_statfs_root() {
 /// statfs() on /proc filesystem
 fn test_statfs_proc() {
     let mut buf = LinuxStatFs::default();
-    let path = b"/proc\0";
+    let path = c"/proc";
 
-    let ret = sys_statfs(path.as_ptr(), &mut buf);
+    let ret = sys_statfs(path, &mut buf);
     if ret != 0 {
         fail_num(b"STATFS_PROC:FAIL: statfs returned ", ret);
         return;
@@ -1293,9 +1223,9 @@ fn test_statfs_proc() {
 /// statfs() on nonexistent path returns -ENOENT
 fn test_statfs_enoent() {
     let mut buf = LinuxStatFs::default();
-    let path = b"/nonexistent_path_12345\0";
+    let path = c"/nonexistent_path_12345";
 
-    let ret = sys_statfs(path.as_ptr(), &mut buf);
+    let ret = sys_statfs(path, &mut buf);
     if ret == -2 {
         // ENOENT = 2
         pass(b"STATFS_ENOENT");
@@ -1307,8 +1237,8 @@ fn test_statfs_enoent() {
 /// fstatfs() on open file descriptor
 fn test_fstatfs() {
     // Open a file
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"FSTATFS:FAIL: open failed: ", fd);
         return;
@@ -1336,8 +1266,9 @@ fn test_fstatfs() {
 /// EFAULT (Linux newfstat/fstatfs: vfs_fstat/fd_statfs, then the copy)
 fn test_fstat_ebadf_first() {
     let bad = usize::MAX & !0xfff;
-    let r1 = sys_fstat(-1, bad as *mut Stat);
-    let r2 = sys_fstatfs(-1, bad as *mut LinuxStatFs);
+    // SAFETY: a kernel address, which the kernel refuses
+    let call = |nr| unsafe { syscall6(nr, -1i64 as u64, bad as u64, 0, 0, 0, 0) };
+    let (r1, r2) = (call(SYS_FSTAT), call(SYS_FSTATFS));
     if r1 != -9 {
         fail_num(b"FSTAT_EBADF_FIRST:FAIL: fstat got ", r1);
     } else if r2 != -9 {
@@ -1350,9 +1281,9 @@ fn test_fstat_ebadf_first() {
 /// statx() basic usage
 fn test_statx_basic() {
     let mut buf = Statx::default();
-    let path = b"/test.txt\0";
+    let path = c"/test.txt";
 
-    let ret = sys_statx(AT_FDCWD, path.as_ptr(), 0, STATX_BASIC_STATS, &mut buf);
+    let ret = sys_statx(AT_FDCWD, path, 0, STATX_BASIC_STATS, &mut buf);
     if ret != 0 {
         fail_num(b"STATX_BASIC:FAIL: statx returned ", ret);
         return;
@@ -1362,7 +1293,7 @@ fn test_statx_basic() {
     if buf.stx_mask & STATX_BASIC_STATS == 0 {
         fail_num(
             b"STATX_BASIC:FAIL: stx_mask missing BASIC_STATS: ",
-            buf.stx_mask as i64,
+            i64::from(buf.stx_mask),
         );
         return;
     }
@@ -1384,7 +1315,7 @@ fn test_statx_basic() {
     if buf.stx_mode & s_ifreg != s_ifreg {
         fail_num(
             b"STATX_BASIC:FAIL: not a regular file, mode=",
-            buf.stx_mode as i64,
+            i64::from(buf.stx_mode),
         );
         return;
     }
@@ -1395,24 +1326,18 @@ fn test_statx_basic() {
 /// statx() with AT_EMPTY_PATH on fd
 fn test_statx_at_empty_path() {
     // Open a file
-    let path = b"/test.txt\0";
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let path = c"/test.txt";
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         fail_num(b"STATX_EMPTY_PATH:FAIL: open failed: ", fd);
         return;
     }
 
     let mut buf = Statx::default();
-    let empty = b"\0";
+    let empty = c"";
 
     // statx on the fd itself using AT_EMPTY_PATH
-    let ret = sys_statx(
-        fd as i32,
-        empty.as_ptr(),
-        AT_EMPTY_PATH,
-        STATX_BASIC_STATS,
-        &mut buf,
-    );
+    let ret = sys_statx(fd as i32, empty, AT_EMPTY_PATH, STATX_BASIC_STATS, &mut buf);
     sys_close(fd as u64);
 
     if ret != 0 {
@@ -1424,7 +1349,7 @@ fn test_statx_at_empty_path() {
     if buf.stx_mask & STATX_BASIC_STATS == 0 {
         fail_num(
             b"STATX_EMPTY_PATH:FAIL: stx_mask missing BASIC_STATS: ",
-            buf.stx_mask as i64,
+            i64::from(buf.stx_mask),
         );
         return;
     }
@@ -1442,14 +1367,14 @@ fn test_statx_at_empty_path() {
 fn test_ioctl_fionbio() {
     // Create a pipe to test on (pipes support non-blocking mode)
     let mut pipefd: [i32; 2] = [0; 2];
-    let ret = sys_pipe2(pipefd.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut pipefd, 0);
     if ret < 0 {
         fail_num(b"IOCTL_FIONBIO:FAIL: pipe2 returned ", ret);
         return;
     }
 
     // Get initial flags
-    let flags = sys_fcntl(pipefd[0], 3, 0); // F_GETFL = 3
+    let flags = sys_fcntl(pipefd[0], F_GETFL, 0); // F_GETFL = 3
     if flags < 0 {
         sys_close(pipefd[0] as u64);
         sys_close(pipefd[1] as u64);
@@ -1459,7 +1384,7 @@ fn test_ioctl_fionbio() {
 
     // Set non-blocking mode via FIONBIO
     let enable: i32 = 1;
-    let ret = sys_ioctl(pipefd[0], FIONBIO as u64, &enable as *const i32 as u64);
+    let ret = sys_ioctl(pipefd[0], FIONBIO, &enable);
     if ret != 0 {
         sys_close(pipefd[0] as u64);
         sys_close(pipefd[1] as u64);
@@ -1468,15 +1393,15 @@ fn test_ioctl_fionbio() {
     }
 
     // Verify via fcntl that O_NONBLOCK is set
-    let new_flags = sys_fcntl(pipefd[0], 3, 0); // F_GETFL = 3
+    let new_flags = sys_fcntl(pipefd[0], F_GETFL, 0); // F_GETFL = 3
     let has_nonblock = (new_flags as u32 & O_NONBLOCK) != 0;
 
     // Clear non-blocking mode
     let disable: i32 = 0;
-    let ret = sys_ioctl(pipefd[0], FIONBIO as u64, &disable as *const i32 as u64);
+    let ret = sys_ioctl(pipefd[0], FIONBIO, &disable);
 
     // Verify O_NONBLOCK is cleared
-    let final_flags = sys_fcntl(pipefd[0], 3, 0); // F_GETFL = 3
+    let final_flags = sys_fcntl(pipefd[0], F_GETFL, 0); // F_GETFL = 3
     let still_has_nonblock = (final_flags as u32 & O_NONBLOCK) != 0;
 
     sys_close(pipefd[0] as u64);
@@ -1486,9 +1411,9 @@ fn test_ioctl_fionbio() {
         pass(b"IOCTL_FIONBIO");
     } else {
         print(b"IOCTL_FIONBIO:FAIL: has_nb=");
-        print_num(has_nonblock as i64);
+        print_num(i64::from(has_nonblock));
         print(b", still_has_nb=");
-        print_num(still_has_nonblock as i64);
+        print_num(i64::from(still_has_nonblock));
         println(b"");
     }
 }
@@ -1497,19 +1422,19 @@ fn test_ioctl_fionbio() {
 fn test_ioctl_fioclex() {
     // Create a pipe to test on (avoids file system dependencies)
     let mut pipefd: [i32; 2] = [0; 2];
-    let ret = sys_pipe2(pipefd.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut pipefd, 0);
     if ret < 0 {
         fail_num(b"IOCTL_FIOCLEX:FAIL: pipe2 returned ", ret);
         return;
     }
-    let fd = pipefd[0] as i64; // Use read end of pipe
+    let fd = i64::from(pipefd[0]); // Use read end of pipe
 
     // Get initial fd flags (should not have FD_CLOEXEC)
     let flags1 = sys_fcntl(fd as i32, F_GETFD, 0);
     let initially_cloexec = (flags1 as u64 & FD_CLOEXEC) != 0;
 
     // Set close-on-exec via FIOCLEX
-    let ret = sys_ioctl(fd as i32, FIOCLEX as u64, 0);
+    let ret = sys_ioctl(fd as i32, FIOCLEX, 0);
     if ret != 0 {
         sys_close(fd as u64);
         fail_num(b"IOCTL_FIOCLEX:FAIL: ioctl(FIOCLEX) returned ", ret);
@@ -1521,7 +1446,7 @@ fn test_ioctl_fioclex() {
     let has_cloexec = (flags2 as u64 & FD_CLOEXEC) != 0;
 
     // Clear close-on-exec via FIONCLEX
-    let ret = sys_ioctl(fd as i32, FIONCLEX as u64, 0);
+    let ret = sys_ioctl(fd as i32, FIONCLEX, 0);
     if ret != 0 {
         sys_close(fd as u64);
         fail_num(b"IOCTL_FIOCLEX:FAIL: ioctl(FIONCLEX) returned ", ret);
@@ -1539,11 +1464,11 @@ fn test_ioctl_fioclex() {
         pass(b"IOCTL_FIOCLEX");
     } else {
         print(b"IOCTL_FIOCLEX:FAIL: init=");
-        print_num(initially_cloexec as i64);
+        print_num(i64::from(initially_cloexec));
         print(b", has=");
-        print_num(has_cloexec as i64);
+        print_num(i64::from(has_cloexec));
         print(b", still=");
-        print_num(still_cloexec as i64);
+        print_num(i64::from(still_cloexec));
         println(b"");
     }
 }
@@ -1552,16 +1477,16 @@ fn test_ioctl_fioclex() {
 /// data was, also inside the last page kept (Linux truncate_setsize
 /// zeroes the partial page)
 fn test_trunc_tail() {
-    let path = b"/tmp/trunc_tail\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
+    let path = c"/tmp/trunc_tail";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
     let mut buf = [b'a'; 8192];
-    let w = sys_pwrite64(fd, buf.as_ptr(), buf.len() as u64, 0);
+    let w = sys_pwrite64(fd, &buf, 0);
     let t1 = sys_ftruncate(fd, 100);
     let t2 = sys_ftruncate(fd, 8192);
     buf.fill(b'x');
-    let n = sys_pread64(fd, buf.as_mut_ptr(), buf.len() as u64, 0);
+    let n = sys_pread64(fd, &mut buf, 0);
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     let ok = w == 8192
         && t1 == 0
         && t2 == 0
@@ -1574,7 +1499,7 @@ fn test_trunc_tail() {
         print(b"TRUNC_TAIL_ZERO:FAIL n=");
         print_num(n);
         print(b" byte100=");
-        print_num(buf[100] as i64);
+        print_num(i64::from(buf[100]));
         println(b"");
     }
 }
@@ -1584,25 +1509,28 @@ fn test_trunc_tail() {
 /// source fault must not wait on the page lock the write holds (Linux
 /// generic_perform_write faults the source in before locking)
 fn test_write_own_map() {
-    let path = b"/tmp/write_own_map\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
+    let mut vm = Space::new();
+    let path = c"/tmp/write_own_map";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
     let mut buf = [b'a'; 8192];
     buf[4096..].fill(b'b');
-    let w = sys_pwrite64(fd, buf.as_ptr(), 8192, 0);
-    let map = sys_mmap(0, 8192, PROT_READ, MAP_SHARED, fd, 0);
+    let w = sys_pwrite64(fd, &buf, 0);
+    let map = vm.mmap(0, 8192, PROT_READ, MAP_SHARED, fd, 0);
     let (w1, w2) = if map > 0 {
         let m = map as u64;
-        let w1 = sys_pwrite64(fd, m as *const u8, 4096, 0);
-        let w2 = sys_pwrite64(fd, (m + 4096) as *const u8, 4096, 0);
-        sys_munmap(m, 8192);
+        // SAFETY: the test's own mapping, with no reference to it
+        let w1 = sys_pwrite64(fd, unsafe { Span::new(m as *mut u8, 4096) }, 0);
+        // SAFETY: its second page
+        let w2 = sys_pwrite64(fd, unsafe { Span::new((m + 4096) as *mut u8, 4096) }, 0);
+        vm.munmap(m, 8192);
         (w1, w2)
     } else {
         (map, map)
     };
     buf.fill(0);
-    let n = sys_pread64(fd, buf.as_mut_ptr(), 8192, 0);
+    let n = sys_pread64(fd, &mut buf, 0);
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     if w == 8192 && w1 == 4096 && w2 == 4096 && n == 8192 && buf.iter().all(|&c| c == b'b') {
         pass(b"WRITE_OWN_MAP");
     } else {
@@ -1620,9 +1548,10 @@ fn test_write_own_map() {
 /// move the first segment and return its length; readv advances the
 /// position by just that
 fn test_iov_partial_fault() {
-    let path = b"/tmp/iov_partial\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
-    let bad = sys_mmap(0, 4096, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let mut vm = Space::new();
+    let path = c"/tmp/iov_partial";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
+    let bad = vm.mmap(0, 4096, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     let data = [b'c'; 10];
     let mut back = [0u8; 10];
     let mut w = -1;
@@ -1630,35 +1559,29 @@ fn test_iov_partial_fault() {
     let mut pos = -1;
     if bad > 0 {
         let iov = [
-            IoVec {
-                iov_base: data.as_ptr(),
-                iov_len: data.len(),
-            },
-            IoVec {
-                iov_base: bad as *const u8,
-                iov_len: 100,
-            },
+            IoIn::new(&data),
+            IoIn::new(
+                // SAFETY: nothing may touch that page: the kernel refuses it
+                unsafe { Span::new(bad as *mut u8, 100) },
+            ),
         ];
-        w = sys_writev(fd as u64, iov.as_ptr(), 2);
+        w = sys_writev(fd as u64, &iov);
         let pad = [b'd'; 100];
-        sys_write(fd as u64, pad.as_ptr(), pad.len() as u64);
+        sys_write(fd as u64, &pad);
         sys_lseek(fd, 0, 0);
-        let iov = [
-            IoVec {
-                iov_base: back.as_mut_ptr(),
-                iov_len: back.len(),
-            },
-            IoVec {
-                iov_base: bad as *const u8,
-                iov_len: 100,
-            },
+        let mut iov = [
+            IoOut::new(&mut back),
+            IoOut::new(
+                // SAFETY: nothing may touch that page: the kernel refuses it
+                unsafe { Span::new(bad as *mut u8, 100) },
+            ),
         ];
-        r = sys_readv(fd as u64, iov.as_ptr(), 2);
+        r = sys_readv(fd as u64, &mut iov);
         pos = sys_lseek(fd, 0, 1);
-        sys_munmap(bad as u64, 4096);
+        vm.munmap(bad as u64, 4096);
     }
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     if w == 10 && r == 10 && pos == 10 && back == data {
         pass(b"IOV_PARTIAL_FAULT");
     } else {
@@ -1678,39 +1601,43 @@ fn test_iov_partial_fault() {
 /// copies). A pipe read is EFAULT instead and consumes nothing (Linux
 /// pipe_read): the data is still there for a good buffer
 fn test_rw_straddle() {
-    let path = b"/tmp/rw_straddle\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
+    let mut vm = Space::new();
+    let path = c"/tmp/rw_straddle";
+    let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
     let fill = [b'x'; 8192];
-    sys_write(fd as u64, fill.as_ptr(), fill.len() as u64);
-    let base = sys_mmap(0, 8192, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    sys_write(fd as u64, &fill);
+    let base = vm.mmap(0, 8192, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     let (mut r, mut w, mut pr) = (-1, -1, -1);
     if base > 0 {
-        sys_munmap(base as u64 + 4096, 4096);
+        vm.munmap(base as u64 + 4096, 4096);
         let p = (base as u64 + 2048) as *mut u8;
+        // SAFETY: half mapped, with no reference to it while a call uses
+        // it; the kernel refuses the rest
+        let half = unsafe { Span::new(p, 4096) };
         sys_lseek(fd, 0, 0);
-        r = sys_read(fd as u64, p, 4096);
+        r = sys_read(fd as u64, half);
         // SAFETY: p..p+2048 is mapped
         let got = unsafe { core::slice::from_raw_parts(p, 2048) };
         if !got.iter().all(|&b| b == b'x') {
             r = -100;
         }
         sys_lseek(fd, 0, 0);
-        w = sys_write(fd as u64, p, 4096);
+        w = sys_write(fd as u64, half);
         let mut pfd = [0i32; 2];
-        if sys_pipe2(pfd.as_mut_ptr(), 0) == 0 {
-            sys_write(pfd[1] as u64, fill.as_ptr(), 4096);
-            pr = sys_read(pfd[0] as u64, p, 4096);
+        if sys_pipe2(&mut pfd, 0) == 0 {
+            sys_write(pfd[1] as u64, &fill[..4096]);
+            pr = sys_read(pfd[0] as u64, half);
             let mut good = [0u8; 4096];
-            if sys_read(pfd[0] as u64, good.as_mut_ptr(), 4096) != 4096 {
+            if sys_read(pfd[0] as u64, &mut good) != 4096 {
                 pr = -200;
             }
             sys_close(pfd[0] as u64);
             sys_close(pfd[1] as u64);
         }
-        sys_munmap(base as u64, 4096);
+        vm.munmap(base as u64, 4096);
     }
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
+    sys_unlink(path);
     if r == 2048 && w == 2048 && pr == -14 {
         pass(b"RW_STRADDLE");
     } else {
@@ -1728,27 +1655,25 @@ fn test_rw_straddle() {
 /// store's data whole or not at all (EFAULT), so "12" alone is never
 /// stored
 fn test_sysctl_partial_fault() {
-    let path = b"/proc/sys/vm/dirty_expire_centisecs\0";
-    let fd = sys_open(path.as_ptr(), O_RDWR, 0) as i32;
+    let mut vm = Space::new();
+    let path = c"/proc/sys/vm/dirty_expire_centisecs";
+    let fd = sys_open(path, O_RDWR, 0) as i32;
     let mut before = [0u8; 32];
-    let nb = sys_read(fd as u64, before.as_mut_ptr(), 32);
-    let bad = sys_mmap(0, 4096, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let nb = sys_read(fd as u64, &mut before);
+    let bad = vm.mmap(0, 4096, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     let head = *b"12";
     let iov = [
-        IoVec {
-            iov_base: head.as_ptr(),
-            iov_len: 2,
-        },
-        IoVec {
-            iov_base: bad as *const u8,
-            iov_len: 3,
-        },
+        IoIn::new(&head),
+        IoIn::new(
+            // SAFETY: nothing may touch that page: the kernel refuses it
+            unsafe { Span::new(bad as *mut u8, 3) },
+        ),
     ];
-    let w = sys_writev(fd as u64, iov.as_ptr(), 2);
+    let w = sys_writev(fd as u64, &iov);
     let mut after = [0u8; 32];
     sys_lseek(fd, 0, 0);
-    let na = sys_read(fd as u64, after.as_mut_ptr(), 32);
-    sys_munmap(bad as u64, 4096);
+    let na = sys_read(fd as u64, &mut after);
+    vm.munmap(bad as u64, 4096);
     sys_close(fd as u64);
     if fd >= 0 && w == -14 && nb > 0 && na == nb && before == after {
         pass(b"SYSCTL_PARTIAL_FAULT");
@@ -1767,19 +1692,16 @@ fn test_sysctl_partial_fault() {
 /// sockets): an empty one is EAGAIN without blocking
 fn test_rwf_nowait_streams() {
     let mut buf = [0u8; 8];
-    let iov = [IoVec {
-        iov_base: buf.as_mut_ptr(),
-        iov_len: 8,
-    }];
+    let mut iov = [IoOut::new(&mut buf)];
     let efd = hk_syscall::sys_eventfd2(0, 0);
-    let e = sys_preadv2(efd as i32, iov.as_ptr(), 1, -1, RWF_NOWAIT);
+    let e = sys_preadv2(efd as i32, &mut iov, -1, RWF_NOWAIT);
     sys_close(efd as u64);
     let tfd = hk_syscall::sys_timerfd_create(1, 0);
-    let t = sys_preadv2(tfd as i32, iov.as_ptr(), 1, -1, RWF_NOWAIT);
+    let t = sys_preadv2(tfd as i32, &mut iov, -1, RWF_NOWAIT);
     sys_close(tfd as u64);
     let mut sv = [0i32; 2];
     hk_syscall::sys_socketpair(1, 1, 0, &mut sv);
-    let k = sys_preadv2(sv[0], iov.as_ptr(), 1, -1, RWF_NOWAIT);
+    let k = sys_preadv2(sv[0], &mut iov, -1, RWF_NOWAIT);
     sys_close(sv[0] as u64);
     sys_close(sv[1] as u64);
     // timerfd took RWF_NOWAIT in Linux 6.10 (read_iter); before, the
@@ -1805,7 +1727,7 @@ fn test_rwf_nowait_streams() {
 /// dpkg tries SEEK_CUR before draining padding from a pipe.
 fn pipe_seek() {
     let mut fds = [0i32; 2];
-    let ret = sys_pipe2(fds.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut fds, 0);
     if ret != 0 {
         return fail_num(b"PIPE_SEEK:FAIL: pipe2 ", ret);
     }

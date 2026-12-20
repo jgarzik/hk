@@ -17,8 +17,9 @@
 //!   namespace, read by its parent through /proc/<pid>/net and
 //!   /proc/<pid>/task/<tid>/net, shows its own devices and counters
 
+use core::ffi::CStr;
 use hk_syscall::{
-    CLONE_NEWNET, sys_exit, sys_fork, sys_pipe2, sys_read, sys_readlink, sys_setsockopt,
+    CLONE_NEWNET, SO_LINGER, sys_exit, sys_fork, sys_pipe2, sys_read, sys_readlink, sys_setsockopt,
     sys_unshare, sys_write,
 };
 
@@ -28,8 +29,8 @@ use crate::net::sk::*;
 use crate::net::tcp_xfer::{accept, listener, set_timeo, wait_child};
 use crate::ns::pid_path;
 
-pub const SNMP: &[u8] = b"/proc/net/snmp\0";
-const NETSTAT: &[u8] = b"/proc/net/netstat\0";
+pub const SNMP: &CStr = c"/proc/net/snmp";
+pub const NETSTAT: &CStr = c"/proc/net/netstat";
 const ECONNREFUSED: i64 = -111;
 
 pub fn run_tests() {
@@ -47,7 +48,7 @@ pub struct Mib {
 }
 
 impl Mib {
-    pub fn read(path: &[u8]) -> Option<Mib> {
+    pub fn read(path: &CStr) -> Option<Mib> {
         let mut m = Mib {
             buf: [0; 8192],
             len: 0,
@@ -126,14 +127,14 @@ fn pairs_ok(m: &Mib) -> Result<i64, i64> {
         let vtag = &v[..v.iter().position(|&b| b == b':').unwrap_or(0)];
         let names = words(h).count();
         if tag.is_empty() || vtag != tag || names == 0 || words(v).count() != names {
-            return Err(n as i64);
+            return Err(i64::from(n));
         }
         if words(v).any(|w| num(w).is_none()) {
-            return Err(n as i64);
+            return Err(i64::from(n));
         }
         n += 1;
     }
-    Ok(n as i64)
+    Ok(i64::from(n))
 }
 
 /// Every name of `names` is a field of row `tag`
@@ -316,7 +317,7 @@ fn test_snmp_netns() {
     } else if code == 2 && host_mode() {
         skip(b"SNMP_NETNS", b"unshare(CLONE_NEWNET) not permitted");
     } else {
-        fail_num(b"SNMP_NETNS:FAIL status=", st as i64);
+        fail_num(b"SNMP_NETNS:FAIL status=", i64::from(st));
     }
 }
 
@@ -357,7 +358,7 @@ fn netns_tcp() {
     t.eq(b"connect", connect(c, LO, p), 0);
     set_timeo(l, 10_000);
     let s = accept(l);
-    t.ok(b"accept", s >= 0, s as i64);
+    t.ok(b"accept", s >= 0, i64::from(s));
     set_timeo(s, 10_000);
     // Both ends established (the passive one once its ACK is in)
     let Some((b, _)) = settle(|m, _| m.val(b"Tcp", b"CurrEstab") >= 2) else {
@@ -408,11 +409,7 @@ fn netns_tcp_reset() {
     set_timeo(l, 10_000);
     let s = accept(l);
     let lg = [1i32, 0];
-    t.eq(
-        b"linger",
-        sys_setsockopt(s, SOL_SOCKET, SO_LINGER, lg.as_ptr() as *const u8, 8),
-        0,
-    );
+    t.eq(b"linger", sys_setsockopt(s, SO_LINGER, &lg), 0);
     close(s);
     let mut buf = [0u8; 4];
     t.ok(b"reset", recv(c, &mut buf, 0) < 0, 0);
@@ -506,7 +503,7 @@ fn netns_udp() {
 
 /// The number of lines of a /proc/net/dev text (2 header lines, then
 /// one per device)
-fn dev_lines(path: &[u8]) -> i64 {
+fn dev_lines(path: &CStr) -> i64 {
     let mut b = [0u8; 4096];
     let n = read_file(path, &mut b);
     if n <= 0 {
@@ -525,11 +522,11 @@ fn dev_lines(path: &[u8]) -> i64 {
 fn test_proc_pid_net() {
     let mut t = T::new(b"PROC_PID_NET");
     let mut l = [0u8; 32];
-    let n = sys_readlink(b"/proc/net\0".as_ptr(), l.as_mut_ptr(), l.len() as u64);
+    let n = sys_readlink(c"/proc/net", &mut l);
     t.ok(b"readlink", n == 8 && &l[..8] == b"self/net", n);
     let mut ready = [0i32; 2];
     let mut done = [0i32; 2];
-    if sys_pipe2(ready.as_mut_ptr(), 0) != 0 || sys_pipe2(done.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut ready, 0) != 0 || sys_pipe2(&mut done, 0) != 0 {
         println(b"PROC_PID_NET:FAIL pipe");
         return;
     }
@@ -553,18 +550,18 @@ fn test_proc_pid_net() {
             }
         }
         let b = [u8::from(ok)];
-        sys_write(ready[1] as u64, b.as_ptr(), 1);
+        sys_write(ready[1] as u64, &b[..1]);
         let mut c = [0u8; 1];
-        sys_read(done[0] as u64, c.as_mut_ptr(), 1);
+        sys_read(done[0] as u64, &mut c);
         sys_exit(0);
     }
     // The child's ends only: a read ends if the child dies
     close(ready[1]);
     close(done[0]);
     let mut b = [0u8; 1];
-    sys_read(ready[0] as u64, b.as_mut_ptr(), 1);
+    sys_read(ready[0] as u64, &mut b);
     if b[0] == 0 {
-        sys_write(done[1] as u64, b.as_ptr(), 1);
+        sys_write(done[1] as u64, &b);
         wait_child(pid);
         close(ready[0]);
         close(done[1]);
@@ -575,14 +572,11 @@ fn test_proc_pid_net() {
         }
         return;
     }
-    let mut p = [0u8; 64];
-    let child = Mib::read(pid_path(&mut p, b"/proc/", pid, b"/net/snmp"));
+    let child = Mib::read(&pid_path(b"/proc/", pid, b"/net/snmp"));
     // The child is single-threaded: its tid is its pid
-    let mut t1 = [0u8; 64];
-    let task = pid_path(&mut t1, b"/proc/", pid, b"/task/");
-    let task = &task[..task.len() - 1];
-    let thread = Mib::read(pid_path(&mut p, task, pid, b"/net/snmp"));
-    let mine = Mib::read(b"/proc/self/net/snmp\0");
+    let task = pid_path(b"/proc/", pid, b"/task/");
+    let thread = Mib::read(&pid_path(task.bytes(), pid, b"/net/snmp"));
+    let mine = Mib::read(c"/proc/self/net/snmp");
     match (child, thread, mine) {
         (Some(c), Some(th), Some(m)) => {
             t.eq(b"child OutDatagrams", c.val(b"Udp", b"OutDatagrams"), SENT);
@@ -603,15 +597,15 @@ fn test_proc_pid_net() {
     }
     t.eq(
         b"child dev lines",
-        dev_lines(pid_path(&mut p, b"/proc/", pid, b"/net/dev")),
+        dev_lines(&pid_path(b"/proc/", pid, b"/net/dev")),
         3,
     );
     t.ok(
         b"own dev lines",
-        dev_lines(b"/proc/self/net/dev\0") > 3,
-        dev_lines(b"/proc/self/net/dev\0"),
+        dev_lines(c"/proc/self/net/dev") > 3,
+        dev_lines(c"/proc/self/net/dev"),
     );
-    sys_write(done[1] as u64, b.as_ptr(), 1);
+    sys_write(done[1] as u64, &b);
     wait_child(pid);
     close(ready[0]);
     close(done[1]);

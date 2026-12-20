@@ -393,8 +393,10 @@ impl TcpCb {
         self.tlp_high_seq = None;
         // F-RTO (RFC 5682 3.1 step 1): resend SND.UNA unless a recovery
         // was underway, but for repeated timeouts of one SND.UNA (3.2)
-        // (hk has no MTU probing)
-        self.frto = self.cfg.frto != 0 && (new_recovery || self.live.retransmits.get() != 0);
+        // and not while an MTU probe is out
+        self.frto = self.cfg.frto != 0
+            && (new_recovery || self.live.retransmits.get() != 0)
+            && self.mtup.probe.is_none();
     }
 
     /// Linux tcp_simple_retransmit (path MTU reduced): what no longer
@@ -625,6 +627,17 @@ impl TcpCb {
         self.cong.set_ssthresh(ss);
     }
 
+    /// Linux tcp_enter_cwr: congestion without a loss, reduce the window
+    /// once
+    pub(super) fn enter_cwr(&mut self) {
+        self.prior_ssthresh = 0;
+        if self.ca_state < CaState::Cwr {
+            self.undo_marker = None;
+            self.init_cwnd_reduction();
+            self.set_ca_state(CaState::Cwr);
+        }
+    }
+
     /// Linux tcp_cwnd_reduction (RFC 6937 PRR): spread the reduction
     /// over the round trip while the flight exceeds ssthresh, then send
     /// as much as was delivered (slow start towards ssthresh when
@@ -810,6 +823,7 @@ impl TcpCb {
         num_dupack: u32,
         flg: &mut u32,
         rexmit: &mut Rexmit,
+        out: &mut super::cb::Out,
     ) {
         let f = *flg;
         if self.packets_out == 0 && self.sacked_out != 0 {
@@ -871,12 +885,12 @@ impl TcpCb {
                 if !(self.ca_state == CaState::Open || *flg & flag::LOST_RETRANS != 0) {
                     return;
                 }
-                if !self.alert_default(f, num_dupack, flg) {
+                if !self.alert_default(f, num_dupack, flg, out) {
                     return;
                 }
             }
             _ => {
-                if !self.alert_default(f, num_dupack, flg) {
+                if !self.alert_default(f, num_dupack, flg, out) {
                     return;
                 }
             }
@@ -887,7 +901,13 @@ impl TcpCb {
     /// tcp_fastretrans_alert's default case (Open, Disorder, CWR, and
     /// Loss once undone or a retransmission was lost): false if no
     /// loss is evident (nothing to retransmit)
-    fn alert_default(&mut self, f: u32, num_dupack: u32, flg: &mut u32) -> bool {
+    fn alert_default(
+        &mut self,
+        f: u32,
+        num_dupack: u32,
+        flg: &mut u32,
+        out: &mut super::cb::Out,
+    ) -> bool {
         if self.is_reno() {
             if f & flag::SND_UNA_ADVANCED != 0 {
                 self.reset_reno_sack();
@@ -900,6 +920,9 @@ impl TcpCb {
         self.identify_packet_loss(flg);
         if !self.time_to_recover() {
             self.try_to_open();
+            return false;
+        }
+        if self.mtup_failed(out) {
             return false;
         }
         self.enter_recovery();
@@ -927,6 +950,24 @@ impl TcpCb {
         } else if self.may_raise_cwnd(f) {
             self.cong_avoid(ack, acked_sacked);
         }
+        self.update_pacing_rate();
+    }
+
+    /// Linux tcp_update_pacing_rate: cwnd (or what is in flight) per
+    /// SRTT, 200 % of it in slow start far from its end, else 120 %
+    /// (tcp_pacing_ss_ratio, tcp_pacing_ca_ratio)
+    pub(super) fn update_pacing_rate(&mut self) {
+        let cwnd = self.cong.snd_cwnd();
+        let ratio = if cwnd < self.cong.snd_ssthresh() / 2 {
+            200
+        } else {
+            120
+        };
+        let rate = u64::from(self.live.mss.get())
+            .wrapping_mul((1_000_000 / 100) << 3)
+            .wrapping_mul(ratio)
+            .wrapping_mul(u64::from(cwnd.max(self.packets_out)));
+        self.pacing_rate = rate.checked_div(u64::from(self.srtt_us)).unwrap_or(rate);
     }
 
     /// Linux tcp_xmit_recovery: with cwnd updated, F-RTO's new data or
@@ -1043,30 +1084,27 @@ impl TcpCb {
     /// Linux tcp_rack_detect_loss: a packet sent before the most
     /// recently s/acked one and not s/acked within RTT + the reordering
     /// window is lost. Returns the longest wait left for the others, us
-    /// (Linux walks tsorted_sent_queue in send order and stops at the
-    /// first sent later; hk checks every skb of the queue: the same set)
     fn rack_detect_loss(&mut self) -> u64 {
         let reo_wnd = self.rack_reo_wnd();
         let mut wait = 0;
-        let mut cur = self.rtx_head();
+        let mut cur = self.sent_first();
         while let Some(seq) = cur {
-            cur = self.rtx_next(seq);
-            let Some((t, tx)) = self.rtx_with(seq, |s| (s.tcp(), skb_mstamp_us(s))) else {
+            let Some((t, tx, link)) = self.rtx_with(seq, |s| (s.tcp(), skb_mstamp_us(s), s.sent))
+            else {
                 break;
             };
-            if t.sacked & tag::SACKED_ACKED != 0 {
-                continue;
-            }
+            cur = link.and_then(|l| l.next);
             // Marked lost, not yet retransmitted
             if t.sacked & tag::LOST != 0 && t.sacked & tag::SACKED_RETRANS == 0 {
                 continue;
             }
             if !super::sack::sent_after(self.rack.mstamp, tx, self.rack.end_seq, t.end_seq) {
-                continue;
+                break;
             }
             let left = self.rack_skb_timeout(tx, reo_wnd);
             if left <= 0 {
                 self.mark_skb_lost(seq);
+                self.sent_del(seq);
             } else {
                 wait = wait.max(left as u64);
             }
@@ -1208,6 +1246,9 @@ impl TcpCb {
             return false;
         };
         let (mut seq, pc, len) = last;
+        if self.in_host_queue(seq, out) {
+            return false;
+        }
         if pc > 1 && len > ((pc - 1) * mss) as usize {
             if !self.rtx_fragment(seq, ((pc - 1) * mss) as usize, mss) {
                 return false;
@@ -1217,7 +1258,7 @@ impl TcpCb {
             };
             seq = next;
         }
-        if self.retransmit_raw(seq, 1, out).is_none() {
+        if self.retransmit_raw(seq, 1, out).is_err() {
             return false;
         }
         self.tlp_retrans = true;

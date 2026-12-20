@@ -8,9 +8,10 @@
 //! under spinlocks along the way.)
 
 use hk_syscall::{
-    AF_UNIX, IoVec, MsgHdr, SOCK_DGRAM, sys_accept, sys_exit, sys_fork, sys_kill, sys_listen,
-    sys_pipe, sys_recvmsg, sys_setsockopt, sys_socketpair, sys_wait4,
+    AF_UNIX, SO_LINGER, SOCK_DGRAM, sys_accept, sys_exit, sys_fork, sys_kill, sys_listen, sys_pipe,
+    sys_recvmsg, sys_setsockopt, sys_socketpair, sys_wait4,
 };
+use hk_syscall::{IoOut, MsgIn};
 
 use crate::harness::T;
 use crate::net::nl::{Nl, addr, first_ether, msleep, net_setup_eth0, route, set_link_up};
@@ -55,7 +56,7 @@ pub(crate) fn reap(pids: &[i64]) -> (bool, i32) {
                 continue;
             }
             let mut st = 0i32;
-            if sys_wait4(p, &mut st, WNOHANG, 0) == p {
+            if sys_wait4(p, Some(&mut st), WNOHANG, None) == p {
                 done[i] = true;
                 left -= 1;
                 if st != 0 && worst == 0 {
@@ -69,7 +70,7 @@ pub(crate) fn reap(pids: &[i64]) -> (bool, i32) {
         if !done[i] {
             sys_kill(p, SIGKILL);
             let mut st = 0i32;
-            sys_wait4(p, &mut st, 0, 0);
+            sys_wait4(p, Some(&mut st), 0, None);
         }
     }
     (left == 0, worst)
@@ -84,7 +85,7 @@ fn tcp_lo_once(l: i32, port: u16, i: u32) -> i32 {
         close(c);
         return 1;
     }
-    let s = sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+    let s = sys_accept(l) as i32;
     if s < 0 {
         close(c);
         return 1;
@@ -98,8 +99,8 @@ fn tcp_lo_once(l: i32, port: u16, i: u32) -> i32 {
         && recv(c, &mut r, MSG_WAITALL) == 4096
         && r[0] == i as u8;
     let lg = [1i32, (i % 2) as i32];
-    if i % 3 == 0 {
-        sys_setsockopt(c, SOL_SOCKET, SO_LINGER, lg.as_ptr() as *const u8, 8);
+    if i.is_multiple_of(3) {
+        sys_setsockopt(c, SO_LINGER, &lg);
     }
     close(c);
     close(s);
@@ -220,18 +221,15 @@ fn w_unix(until: u64) -> i32 {
         }
         // Receive one message out of two: the other stays in flight
         // and is released with the receiving socket
-        if i % 2 == 0 {
+        if i.is_multiple_of(2) {
             let mut b = [0u8; 4];
             let mut ctl = [0u8; 128];
-            let mut iov = IoVec {
-                iov_base: b.as_mut_ptr(),
-                iov_len: 4,
-            };
-            let mut m = MsgHdr::new(&mut iov, 1);
-            m.msg_control = ctl.as_mut_ptr();
-            m.msg_controllen = ctl.len();
-            if sys_recvmsg(sv[1], &mut m, 0) > 0 {
-                let (fd, n) = crate::net::unix::got_fds(&ctl, m.msg_controllen);
+            let iov = [IoOut::new(&mut b)];
+            let mut m = MsgIn::new(&iov).control(&mut ctl);
+            let n = sys_recvmsg(sv[1], &mut m, 0);
+            let len = m.control_len();
+            if n > 0 {
+                let (fd, n) = crate::net::unix::got_fds(&ctl, len);
                 for k in 0..n as i32 {
                     close(fd + k);
                 }
@@ -260,7 +258,7 @@ fn test_churn() {
     }
     let (all, worst) = reap(&pids);
     t.ok(b"all workers finished", all, 0);
-    t.eq(b"worker status", worst as i64, 0);
+    t.eq(b"worker status", i64::from(worst), 0);
     // Restore the Ethernet configuration later tests rely on
     let _ = net_setup_eth0();
     let l = tcp();
@@ -269,7 +267,7 @@ fn test_churn() {
     set_timeo(l, 5000);
     t.eq(
         b"lo works after",
-        tcp_lo_once(l, crate::net::sk::port(l), 7) as i64,
+        i64::from(tcp_lo_once(l, crate::net::sk::port(l), 7)),
         0,
     );
     close(l);
@@ -288,11 +286,11 @@ fn test_trunc_race() {
     let c = tcp();
     set_timeo(c, 10_000);
     connect(c, LO, port);
-    let s = sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+    let s = sys_accept(l) as i32;
     set_timeo(s, 2000);
     // Each reader's byte count comes back through a pipe
     let mut p = [-1i32; 2];
-    sys_pipe(p.as_mut_ptr());
+    sys_pipe(&mut p);
     let mut pids = [0i64; 3];
     for (k, pid) in pids.iter_mut().enumerate() {
         *pid = sys_fork();
@@ -300,7 +298,7 @@ fn test_trunc_race() {
             close(c);
             let r = trunc_reader(s, k == 2);
             let b = r.to_ne_bytes();
-            hk_syscall::sys_write(p[1] as u64, b.as_ptr(), 8);
+            hk_syscall::sys_write(p[1] as u64, &b[..8]);
             sys_exit(if r < 0 { 1 } else { 0 });
         }
     }
@@ -321,13 +319,13 @@ fn test_trunc_race() {
     let mut total = 0i64;
     for _ in 0..3 {
         let mut b = [0u8; 8];
-        if hk_syscall::sys_read(p[0] as u64, b.as_mut_ptr(), 8) == 8 {
+        if hk_syscall::sys_read(p[0] as u64, &mut b) == 8 {
             total += i64::from_ne_bytes(b).max(0);
         }
     }
     t.ok(b"readers finished", all, 0);
-    t.eq(b"reader status", worst as i64, 0);
-    t.eq(b"bytes consumed", total, WORDS as i64 * 4);
+    t.eq(b"reader status", i64::from(worst), 0);
+    t.eq(b"bytes consumed", total, i64::from(WORDS) * 4);
     for fd in [c, l, p[0], p[1]] {
         close(fd);
     }
@@ -349,6 +347,6 @@ fn trunc_reader(s: i32, trunc: bool) -> i64 {
         if n <= 0 {
             return if n == 0 || n == EAGAIN { bytes } else { -1 };
         }
-        bytes += n as i64;
+        bytes += n;
     }
 }

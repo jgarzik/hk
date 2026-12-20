@@ -6,11 +6,11 @@
 //! into a previous ordinary buffer it fits in whole.
 
 use crate::harness::{R, check, report_r};
-use hk_syscall::{O_DIRECT, O_NONBLOCK, sys_close, sys_fcntl, sys_pipe2, sys_read, sys_write};
+use hk_syscall::{
+    F_GETFL, F_SETFL, O_DIRECT, O_NONBLOCK, sys_close, sys_fcntl, sys_pipe2, sys_read, sys_write,
+};
 
 const EAGAIN: i64 = -11;
-const F_GETFL: i32 = 3;
-const F_SETFL: i32 = 4;
 
 pub fn run_tests() {
     report_r(b"PIPE_PACKET", packets());
@@ -24,17 +24,17 @@ struct Pipe([i32; 2]);
 impl Pipe {
     fn new(flags: u32) -> Result<Self, (&'static [u8], i64)> {
         let mut fds = [0i32; 2];
-        let r = sys_pipe2(fds.as_mut_ptr(), flags);
+        let r = sys_pipe2(&mut fds, flags);
         check(b"pipe2", r == 0, r)?;
         Ok(Self(fds))
     }
 
     fn put(&self, b: &[u8]) -> i64 {
-        sys_write(self.0[1] as u64, b.as_ptr(), b.len() as u64)
+        sys_write(self.0[1] as u64, b)
     }
 
     fn get(&self, b: &mut [u8]) -> i64 {
-        sys_read(self.0[0] as u64, b.as_mut_ptr(), b.len() as u64)
+        sys_read(self.0[0] as u64, &mut *b)
     }
 
     fn getfl(&self, end: usize) -> i64 {

@@ -5,13 +5,14 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
+use crate::thread::Thread;
+use hk_syscall::CLONE_THREAD;
 use hk_syscall::{
-    CLONE_SIGHAND, CLONE_VM, RLIMIT_NPROC, RLimit, Timespec, sys_clone, sys_execve, sys_exit,
-    sys_fork, sys_kill, sys_nanosleep, sys_sched_yield, sys_setrlimit, sys_setuid, sys_wait4,
+    CLONE_SIGHAND, CLONE_VM, RLIMIT_NPROC, RLimit, Timespec, sys_execve, sys_exit, sys_fork,
+    sys_kill, sys_nanosleep, sys_sched_yield, sys_setrlimit, sys_setuid, sys_wait4,
 };
 
 const EAGAIN: i64 = -11;
-const CLONE_THREAD: u64 = 0x0001_0000;
 const SIGKILL: u32 = 9;
 /// A uid no other test runs as: Linux counts all of its tasks
 const UID: u32 = 4242;
@@ -57,7 +58,7 @@ fn churn() -> u64 {
         if pid < 0 {
             return 7;
         }
-        sys_wait4(pid, core::ptr::null_mut(), 0, 0);
+        sys_wait4(pid, None, 0, None);
         let mut tries = 0;
         while thread() == EAGAIN {
             tries += 1;
@@ -72,7 +73,7 @@ fn churn() -> u64 {
     loop {
         let pid = sys_fork();
         if pid > 0 {
-            sys_wait4(pid, core::ptr::null_mut(), 0, 0);
+            sys_wait4(pid, None, 0, None);
             break;
         }
         if pid == 0 {
@@ -96,7 +97,7 @@ fn churn() -> u64 {
     for k in [a, b] {
         if k > 0 {
             sys_kill(k, SIGKILL);
-            sys_wait4(k, core::ptr::null_mut(), 0, 0);
+            sys_wait4(k, None, 0, None);
         }
     }
     if c == 0 {
@@ -112,12 +113,12 @@ fn run(name: &[u8], f: fn() -> u64) {
         sys_exit(f());
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     print(name);
     if st == 0 {
         println(b":OK");
     } else {
-        fail_num(b":FAIL step ", (st >> 8) as i64);
+        fail_num(b":FAIL step ", i64::from(st >> 8));
     }
 }
 
@@ -129,7 +130,7 @@ fn sleeper() -> i64 {
             tv_sec: 30,
             tv_nsec: 0,
         };
-        sys_nanosleep(&ts, core::ptr::null_mut());
+        sys_nanosleep(&ts, None);
         sys_exit(0);
     }
     pid
@@ -137,13 +138,13 @@ fn sleeper() -> i64 {
 
 /// A thread clone: the child (if the clone succeeds) exits at once
 fn thread() -> i64 {
-    #[repr(C, align(16))]
-    struct Stack([u8; 4096]);
-    static mut STACK: Stack = Stack([0; 4096]);
-    let top = unsafe { (&raw mut STACK as *mut u8).add(4096) } as u64;
-    let r = sys_clone(CLONE_VM | CLONE_SIGHAND | CLONE_THREAD, top, 0, 0, 0);
-    if r == 0 {
-        sys_exit(0); // exit(2): this thread only
+    static THREAD: Thread<4096> = Thread::new();
+    extern "C" fn quit(_: u64) -> ! {
+        sys_exit(0) // exit(2): this thread only
+    }
+    let r = THREAD.start_with(CLONE_VM | CLONE_SIGHAND | CLONE_THREAD, quit, 0, None);
+    if r > 0 {
+        THREAD.join();
     }
     r
 }
@@ -162,7 +163,7 @@ fn root_exempt() -> u64 {
         return 2;
     }
     sys_kill(a, SIGKILL);
-    sys_wait4(a, core::ptr::null_mut(), 0, 0);
+    sys_wait4(a, None, 0, None);
     0
 }
 
@@ -179,7 +180,7 @@ fn setuid_exec() -> u64 {
                 tv_sec: 30,
                 tv_nsec: 0,
             };
-            sys_nanosleep(&ts, core::ptr::null_mut());
+            sys_nanosleep(&ts, None);
             sys_exit(0);
         }
         *k = pid;
@@ -189,7 +190,7 @@ fn setuid_exec() -> u64 {
         tv_sec: 0,
         tv_nsec: 200_000_000,
     };
-    sys_nanosleep(&ts, core::ptr::null_mut());
+    sys_nanosleep(&ts, None);
     let lim = RLimit {
         rlim_cur: 1,
         rlim_max: 1,
@@ -200,20 +201,15 @@ fn setuid_exec() -> u64 {
     } else if sys_setuid(U) != 0 {
         step = 2;
     } else {
-        let argv: [*const u8; 2] = [b"boot_tester2\0".as_ptr(), core::ptr::null()];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        let r = sys_execve(
-            b"/bin/boot_tester2\0".as_ptr(),
-            argv.as_ptr(),
-            envp.as_ptr(),
-        );
+        let argv = [c"boot_tester2"];
+        let r = sys_execve(c"/bin/boot_tester2", &argv, &[]);
         if r != EAGAIN {
             step = 3;
         }
     }
     for k in kids {
         sys_kill(k, SIGKILL);
-        sys_wait4(k, core::ptr::null_mut(), 0, 0);
+        sys_wait4(k, None, 0, None);
     }
     step
 }
@@ -250,8 +246,8 @@ fn nproc() -> u64 {
     }
     sys_kill(a, SIGKILL);
     sys_kill(b, SIGKILL);
-    sys_wait4(a, core::ptr::null_mut(), 0, 0);
-    sys_wait4(b, core::ptr::null_mut(), 0, 0);
+    sys_wait4(a, None, 0, None);
+    sys_wait4(b, None, 0, None);
     // Reaped: both slots are back
     let c = sleeper();
     let d = sleeper();
@@ -260,7 +256,7 @@ fn nproc() -> u64 {
     }
     sys_kill(c, SIGKILL);
     sys_kill(d, SIGKILL);
-    sys_wait4(c, core::ptr::null_mut(), 0, 0);
-    sys_wait4(d, core::ptr::null_mut(), 0, 0);
+    sys_wait4(c, None, 0, None);
+    sys_wait4(d, None, 0, None);
     0
 }

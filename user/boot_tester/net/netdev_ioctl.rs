@@ -5,10 +5,13 @@
 //! with struct rtentry, the /proc/net/route format, EFAULT and EPERM.
 //! Leaves the Ethernet link down without addresses.
 
+use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
-    AF_INET, MAP_PRIVATE, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, PROT_READ, SOCK_DGRAM, SOCK_RAW,
-    sys_close, sys_exit, sys_fork, sys_ioctl, sys_mmap, sys_munmap, sys_open, sys_read, sys_socket,
-    sys_unlink, sys_wait4, sys_write,
+    AF_INET, Deep, IfReq, Ioctl, MAP_PRIVATE, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, Out, PROT_READ,
+    SIOCGIFADDR, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFNAME, SIOCSIFADDR, SIOCSIFFLAGS,
+    SIOCSIFMTU, SOCK_DGRAM, SOCK_RAW, SYS_IOCTL, cmds, sys_close, sys_exit, sys_fork, sys_ioctl,
+    sys_ioctl_deep, sys_open, sys_read, sys_socket, sys_unlink, sys_wait4, sys_write, syscall6,
 };
 
 use crate::harness::{fail_why, pass};
@@ -16,21 +19,18 @@ use crate::helpers::println;
 use crate::net::netlink::drop_caps;
 use crate::net::nl::{AF_NETLINK, NETLINK_ROUTE};
 
-const SIOCADDRT: u64 = 0x890B;
-const SIOCDELRT: u64 = 0x890C;
-const SIOCGIFNAME: u64 = 0x8910;
-const SIOCGIFCONF: u64 = 0x8912;
-const SIOCGIFFLAGS: u64 = 0x8913;
-const SIOCSIFFLAGS: u64 = 0x8914;
-const SIOCGIFADDR: u64 = 0x8915;
-const SIOCSIFADDR: u64 = 0x8916;
-const SIOCGIFBRDADDR: u64 = 0x8919;
-const SIOCGIFNETMASK: u64 = 0x891B;
-const SIOCSIFNETMASK: u64 = 0x891C;
-const SIOCGIFMTU: u64 = 0x8921;
-const SIOCSIFMTU: u64 = 0x8922;
-const SIOCGIFHWADDR: u64 = 0x8927;
-const SIOCGIFINDEX: u64 = 0x8933;
+// SAFETY: numbers and arguments as in Linux include/uapi/linux/sockios.h
+cmds! {
+    unsafe Ioctl {
+        SIOCGIFBRDADDR = 0x8919 => Out<IfReq>;
+        SIOCADDRT = 0x890B => Deep<[u8; 120]>;
+        SIOCDELRT = 0x890C => Deep<[u8; 120]>;
+        SIOCGIFCONF = 0x8912 => Deep<[u8; 16]>;
+        SIOCGIFNETMASK = 0x891B => Out<IfReq>;
+        SIOCSIFNETMASK = 0x891C => Out<IfReq>;
+        SIOCGIFMTU = 0x8921 => Out<IfReq>;
+    }
+}
 
 const IFF_UP: u16 = 0x1;
 const IFF_LOOPBACK: u16 = 0x8;
@@ -104,8 +104,8 @@ impl Ifr {
     }
 }
 
-fn ioc(fd: i32, cmd: u64, r: &mut Ifr) -> i64 {
-    sys_ioctl(fd, cmd, r.0.as_mut_ptr() as u64)
+fn ioc(fd: i32, cmd: Ioctl<Out<IfReq>>, r: &mut Ifr) -> i64 {
+    sys_ioctl(fd, cmd, &mut r.0)
 }
 
 /// The first Ethernet interface (SIOCGIFNAME over small indices +
@@ -131,7 +131,7 @@ fn test_index_name(fd: i32) {
     const N: &[u8] = b"IOC_INDEX_NAME";
     let mut r = Ifr::named(b"lo");
     if ioc(fd, SIOCGIFINDEX, &mut r) != 0 || r.i32() != 1 {
-        return fail_why(N, b"lo index", r.i32() as i64);
+        return fail_why(N, b"lo index", i64::from(r.i32()));
     }
     let mut r = Ifr([0; 40]);
     r.set_i32(1);
@@ -154,7 +154,7 @@ fn test_lo(fd: i32) {
     ioc(fd, SIOCGIFFLAGS, &mut r);
     let want = IFF_UP | IFF_LOOPBACK | IFF_RUNNING;
     if r.short() & want != want {
-        return fail_why(N, b"flags", r.short() as i64);
+        return fail_why(N, b"flags", i64::from(r.short()));
     }
     let mut r = Ifr::named(b"lo");
     if ioc(fd, SIOCGIFADDR, &mut r) != 0 || r.sin() != [127, 0, 0, 1] {
@@ -166,11 +166,11 @@ fn test_lo(fd: i32) {
     }
     let mut r = Ifr::named(b"lo");
     if ioc(fd, SIOCGIFHWADDR, &mut r) != 0 || r.short() != 772 {
-        return fail_why(N, b"hwaddr family", r.short() as i64);
+        return fail_why(N, b"hwaddr family", i64::from(r.short()));
     }
     let mut r = Ifr::named(b"lo");
     if ioc(fd, SIOCGIFMTU, &mut r) != 0 || r.i32() != 65536 {
-        return fail_why(N, b"mtu", r.i32() as i64);
+        return fail_why(N, b"mtu", i64::from(r.i32()));
     }
     pass(N);
 }
@@ -198,7 +198,7 @@ fn test_eth_link(fd: i32, eth: &Ifr) {
     }
     let mut r = *eth;
     if ioc(fd, SIOCGIFFLAGS, &mut r) != 0 || r.short() & IFF_UP != 0 {
-        return fail_why(N, b"initially up", r.short() as i64);
+        return fail_why(N, b"initially up", i64::from(r.short()));
     }
     if set_up(fd, eth, true) != 0 {
         return fail_why(N, b"set up", 0);
@@ -221,10 +221,10 @@ fn test_eth_link(fd: i32, eth: &Ifr) {
     let mut r = *eth;
     ioc(fd, SIOCGIFFLAGS, &mut r);
     if upf & IFF_UP == 0 || r.short() & IFF_UP != 0 {
-        return fail_why(N, b"up/down flags", upf as i64);
+        return fail_why(N, b"up/down flags", i64::from(upf));
     }
     if s1 != 0 || got != 1400 || s2 != EINVAL {
-        return fail_why(N, b"mtu", got as i64);
+        return fail_why(N, b"mtu", i64::from(got));
     }
     pass(N);
 }
@@ -241,7 +241,7 @@ fn test_eth_addr(fd: i32, eth: &Ifr) {
     if ioc(fd, SIOCSIFADDR, &mut r) != 0 {
         return fail_why(N, b"SIOCSIFADDR", 0);
     }
-    let get = |cmd: u64| {
+    let get = |cmd: Ioctl<Out<IfReq>>| {
         let mut r = *eth;
         let e = ioc(fd, cmd, &mut r);
         (e, r.sin())
@@ -292,17 +292,19 @@ fn test_ifconf(fd: i32) {
     const N: &[u8] = b"IOC_IFCONF";
     // struct ifconf { int len; char *buf; }
     let mut ifc = [0u8; 16];
-    if sys_ioctl(fd, SIOCGIFCONF, ifc.as_mut_ptr() as u64) != 0 {
+    // SAFETY: the buffer is NULL or as long as `ifc_len` says
+    if unsafe { sys_ioctl_deep(fd, SIOCGIFCONF, &mut ifc) } != 0 {
         return fail_why(N, b"size query", 0);
     }
     let need = i32::from_ne_bytes([ifc[0], ifc[1], ifc[2], ifc[3]]);
     if need < 40 || need % 40 != 0 {
-        return fail_why(N, b"size", need as i64);
+        return fail_why(N, b"size", i64::from(need));
     }
     let mut buf = [0u8; 400];
     ifc[..4].copy_from_slice(&400i32.to_ne_bytes());
     ifc[8..16].copy_from_slice(&(buf.as_mut_ptr() as u64).to_ne_bytes());
-    sys_ioctl(fd, SIOCGIFCONF, ifc.as_mut_ptr() as u64);
+    // SAFETY: the buffer is NULL or as long as `ifc_len` says
+    unsafe { sys_ioctl_deep(fd, SIOCGIFCONF, &mut ifc) };
     let got = i32::from_ne_bytes([ifc[0], ifc[1], ifc[2], ifc[3]]) as usize;
     let lo = buf[..got.min(400)]
         .chunks(40)
@@ -329,18 +331,14 @@ fn rtentry(dst: [u8; 4], mask: [u8; 4], gw: [u8; 4], flags: u16, dev: *const u8)
     r
 }
 
-fn read_file(path: &[u8], buf: &mut [u8]) -> usize {
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+fn read_file(path: &CStr, buf: &mut [u8]) -> usize {
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         return 0;
     }
     let mut total = 0;
     loop {
-        let n = sys_read(
-            fd as u64,
-            buf[total..].as_mut_ptr(),
-            (buf.len() - total) as u64,
-        );
+        let n = sys_read(fd as u64, &mut buf[total..]);
         if n <= 0 {
             break;
         }
@@ -370,16 +368,19 @@ fn test_rt(fd: i32, eth: &Ifr) {
         RTF_UP | RTF_GATEWAY,
         core::ptr::null(),
     );
-    let p = rt.as_mut_ptr() as u64;
-    let add = sys_ioctl(fd, SIOCADDRT, p);
-    let dup = sys_ioctl(fd, SIOCADDRT, p);
+    // SAFETY: `rt_dev` is NULL or a C string
+    let add = unsafe { sys_ioctl_deep(fd, SIOCADDRT, &mut rt) };
+    // SAFETY: `rt_dev` is NULL or a C string
+    let dup = unsafe { sys_ioctl_deep(fd, SIOCADDRT, &mut rt) };
     let mut text = [0u8; 4096];
-    let n = read_file(b"/proc/net/route\0", &mut text);
+    let n = read_file(c"/proc/net/route", &mut text);
     // 198.51.100.0 and 192.0.2.1 as raw network-order words (both test
     // arches are little-endian), flags RTF_UP|RTF_GATEWAY
     let line = contains(&text[..n], b"\t006433C6\t010200C0\t0003\t");
-    let del = sys_ioctl(fd, SIOCDELRT, p);
-    let del2 = sys_ioctl(fd, SIOCDELRT, p);
+    // SAFETY: `rt_dev` is NULL or a C string
+    let del = unsafe { sys_ioctl_deep(fd, SIOCDELRT, &mut rt) };
+    // SAFETY: `rt_dev` is NULL or a C string
+    let del2 = unsafe { sys_ioctl_deep(fd, SIOCDELRT, &mut rt) };
     let mut bad = rtentry(
         [198, 51, 100, 0],
         [255, 255, 255, 0],
@@ -388,7 +389,8 @@ fn test_rt(fd: i32, eth: &Ifr) {
         core::ptr::null(),
     );
     bad[8] = 10; // AF_INET6 destination
-    let eaf = sys_ioctl(fd, SIOCADDRT, bad.as_mut_ptr() as u64);
+    // SAFETY: `rt_dev` is NULL
+    let eaf = unsafe { sys_ioctl_deep(fd, SIOCADDRT, &mut bad) };
     let mut z = *eth;
     z.set_sin([0; 4]);
     ioc(fd, SIOCSIFADDR, &mut z);
@@ -409,13 +411,14 @@ fn test_rt(fd: i32, eth: &Ifr) {
 /// in yet: Linux copies it under RTNL (rtentry_to_fib_config), so the
 /// page fault runs with RTNL held (a sleeping lock)
 fn test_rt_dev_fault(fd: i32) {
+    let mut vm = Space::new();
     const N: &[u8] = b"IOC_ROUTE_DEV_FAULT";
-    const PATH: &[u8] = b"/tmp/rt_dev_name\0";
-    let f = sys_open(PATH.as_ptr(), O_RDWR | O_CREAT | O_TRUNC, 0o600);
-    sys_write(f as u64, b"lo\0".as_ptr(), 3);
-    let m = sys_mmap(0, 4096, PROT_READ, MAP_PRIVATE, f as i32, 0);
+    const PATH: &CStr = c"/tmp/rt_dev_name";
+    let f = sys_open(PATH, O_RDWR | O_CREAT | O_TRUNC, 0o600);
+    sys_write(f as u64, b"lo\0");
+    let m = vm.mmap(0, 4096, PROT_READ, MAP_PRIVATE, f as i32, 0);
     sys_close(f as u64);
-    sys_unlink(PATH.as_ptr());
+    sys_unlink(PATH);
     if m < 0 {
         return fail_why(N, b"mmap", m);
     }
@@ -426,10 +429,11 @@ fn test_rt_dev_fault(fd: i32) {
         RTF_UP,
         m as *const u8,
     );
-    let p = rt.as_mut_ptr() as u64;
-    let add = sys_ioctl(fd, SIOCADDRT, p);
-    let del = sys_ioctl(fd, SIOCDELRT, p);
-    sys_munmap(m as u64, 4096);
+    // SAFETY: `rt_dev` is NULL or a C string
+    let add = unsafe { sys_ioctl_deep(fd, SIOCADDRT, &mut rt) };
+    // SAFETY: `rt_dev` is NULL or a C string
+    let del = unsafe { sys_ioctl_deep(fd, SIOCDELRT, &mut rt) };
+    vm.munmap(m as u64, 4096);
     if add != 0 || del != 0 {
         return fail_why(N, b"add/del", add * 1000 + del);
     }
@@ -439,7 +443,7 @@ fn test_rt_dev_fault(fd: i32) {
 fn test_proc_route() {
     const N: &[u8] = b"PROC_NET_ROUTE";
     let mut text = [0u8; 4096];
-    let n = read_file(b"/proc/net/route\0", &mut text);
+    let n = read_file(c"/proc/net/route", &mut text);
     let hdr =
         b"Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT";
     if n < hdr.len() || &text[..hdr.len()] != hdr {
@@ -469,7 +473,8 @@ fn test_netlink_fd() {
 fn test_errors(fd: i32, eth: &Ifr) {
     const N: &[u8] = b"IOC_ERRORS";
     // Unmapped ifreq pointer
-    let e = sys_ioctl(fd, SIOCGIFFLAGS, 8);
+    // SAFETY: nothing is mapped there for the kernel to write
+    let e = unsafe { syscall6(SYS_IOCTL, fd as u64, SIOCGIFFLAGS.nr(), 8, 0, 0, 0) };
     if e != EFAULT {
         return fail_why(N, b"EFAULT", e);
     }
@@ -493,9 +498,9 @@ fn test_errors(fd: i32, eth: &Ifr) {
         });
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st != 0 {
-        return fail_why(N, b"EPERM child status", st as i64);
+        return fail_why(N, b"EPERM child status", i64::from(st));
     }
     pass(N);
 }

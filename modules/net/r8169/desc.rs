@@ -6,6 +6,7 @@ use core::mem::offset_of;
 
 use hk_mod::dma::{DmaBox, DmaRing};
 use hk_mod::err::{EMSGSIZE, ENOBUFS, ENOMEM, ModResult};
+use hk_mod::net::Sent;
 use hk_mod::pod::Pod;
 
 /// Default descriptor ring depth (matches Linux `NUM_RX_DESC` / `NUM_TX_DESC`).
@@ -390,6 +391,10 @@ impl<R: DescRing<RxDesc>, B: DescBuf> RxRing<R, B> {
 pub struct TxRing<R: DescRing<TxDesc> = DmaRing<TxDesc>, B: DescBuf = DmaBox> {
     pub desc: R,
     pub bufs: Vec<B>,
+    /// The length of the frame in each slot, as it was given
+    lens: Vec<u32>,
+    /// Sent, and not yet in the device's statistics
+    sent: Sent,
     pub cur: usize,
     pub dirty: usize,
 }
@@ -399,17 +404,23 @@ impl TxRing<DmaRing<TxDesc>, DmaBox> {
     pub fn alloc(dma_mask: u64, count: usize) -> ModResult<Self> {
         let desc = DmaRing::<TxDesc>::alloc(dma_mask, count, false).ok_or(ENOMEM)?;
         let bufs = alloc_bounce_bufs(dma_mask, count)?;
-        Ok(Self::from_parts(desc, bufs))
+        let mut lens = Vec::new();
+        lens.try_reserve_exact(count).map_err(|_| ENOMEM)?;
+        lens.resize(count, 0);
+        Ok(Self::from_parts(desc, bufs, lens))
     }
 }
 
 impl<R: DescRing<TxDesc>, B: DescBuf> TxRing<R, B> {
-    /// Build a TX ring over `desc` and `bufs` and clear all slots.
-    pub fn from_parts(desc: R, bufs: Vec<B>) -> Self {
+    /// Build a TX ring over `desc`, `bufs` and `lens` and clear all slots.
+    pub fn from_parts(desc: R, bufs: Vec<B>, lens: Vec<u32>) -> Self {
         assert_eq!(desc.len(), bufs.len());
+        assert_eq!(desc.len(), lens.len());
         let mut ring = Self {
             desc,
             bufs,
+            lens,
+            sent: Sent::default(),
             cur: 0,
             dirty: 0,
         };
@@ -479,10 +490,16 @@ impl<R: DescRing<TxDesc>, B: DescBuf> TxRing<R, B> {
             if opts1 & desc_bit::OWN != 0 {
                 break;
             }
+            self.sent += Sent::one(u64::from(self.lens[self.dirty]));
             self.dirty = (self.dirty + 1) % n;
             freed += 1;
         }
         freed
+    }
+
+    /// What was sent since the last call, for the device's statistics
+    pub fn take_sent(&mut self) -> Sent {
+        core::mem::take(&mut self.sent)
     }
 
     /// Enqueue one Ethernet frame into the next free TX slot.
@@ -502,6 +519,7 @@ impl<R: DescRing<TxDesc>, B: DescBuf> TxRing<R, B> {
         }
         let idx = self.cur;
         self.bufs[idx].copy_from_slice(0, frame);
+        self.lens[idx] = len as u32;
         let wire_len = if len < ETH_MIN_FRAME {
             self.bufs[idx].zero_range(len, ETH_MIN_FRAME - len);
             ETH_MIN_FRAME
@@ -644,7 +662,7 @@ pub(crate) mod test_mem {
         let bufs = (0..count)
             .map(|i| HostBuf::new(BUF_SIZE, dma_base + 0x20_0000 + (i * BUF_SIZE) as u64))
             .collect();
-        TxRing::from_parts(desc, bufs)
+        TxRing::from_parts(desc, bufs, alloc::vec![0; count])
     }
 }
 

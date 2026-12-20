@@ -16,13 +16,12 @@
 
 use crate::harness::{R, check, report_r};
 use crate::proc::sysctl::{read_file, write_file};
+use core::ffi::CStr;
 use hk_syscall::{
-    CapUserData, CapUserHeader, O_RDONLY, sys_capget, sys_capset, sys_close, sys_exit, sys_fcntl,
-    sys_fork, sys_open, sys_pipe2, sys_read, sys_wait4, sys_write,
+    CapUserData, CapUserHeader, F_GETPIPE_SZ, F_SETPIPE_SZ, O_RDONLY, sys_capget, sys_capset,
+    sys_close, sys_exit, sys_fcntl, sys_fork, sys_open, sys_pipe2, sys_read, sys_wait4, sys_write,
 };
 
-const F_SETPIPE_SZ: i32 = 1031;
-const F_GETPIPE_SZ: i32 = 1032;
 const O_NONBLOCK: u32 = 0o4000;
 const EAGAIN: i64 = -11;
 const EBADF: i64 = -9;
@@ -31,9 +30,9 @@ const EINVAL: i64 = -22;
 const EPERM: i64 = -1;
 const CAP_SYS_RESOURCE: u32 = 24;
 const PAGE: usize = 4096;
-const MAX: &[u8] = b"/proc/sys/fs/pipe-max-size\0";
-const SOFT: &[u8] = b"/proc/sys/fs/pipe-user-pages-soft\0";
-const HARD: &[u8] = b"/proc/sys/fs/pipe-user-pages-hard\0";
+const MAX: &CStr = c"/proc/sys/fs/pipe-max-size";
+const SOFT: &CStr = c"/proc/sys/fs/pipe-user-pages-soft";
+const HARD: &CStr = c"/proc/sys/fs/pipe-user-pages-hard";
 const ENFILE: i64 = -23;
 
 pub fn run_tests() {
@@ -45,7 +44,7 @@ pub fn run_tests() {
 /// Run `f` on a fresh nonblocking pipe, closed after it
 fn with_pipe(f: fn(i32, i32) -> R) -> R {
     let mut fds = [0i32; 2];
-    let r = sys_pipe2(fds.as_mut_ptr(), O_NONBLOCK);
+    let r = sys_pipe2(&mut fds, O_NONBLOCK);
     check(b"pipe2", r == 0, r)?;
     let r = f(fds[0], fds[1]);
     sys_close(fds[0] as u64);
@@ -77,17 +76,17 @@ fn sizes(r: i32, w: i32) -> R {
     check(b"four pages", n == 16384, n)?;
     let page = [0x5au8; PAGE];
     for _ in 0..2 {
-        let n = sys_write(w as u64, page.as_ptr(), PAGE as u64);
+        let n = sys_write(w as u64, &page);
         check(b"fill", n == PAGE as i64, n)?;
     }
     let n = set(w, 4096);
     check(b"busy", n == EBUSY, n)?;
     let n = set(w, 8192);
     check(b"to two pages", n == 8192, n)?;
-    let n = sys_write(w as u64, page.as_ptr(), 1);
+    let n = sys_write(w as u64, &page[..1]);
     check(b"full", n == EAGAIN, n)?;
     let mut buf = [0u8; 2 * PAGE];
-    let n = sys_read(r as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_read(r as u64, &mut buf);
     check(
         b"kept",
         n == 2 * PAGE as i64 && buf.iter().all(|&b| b == 0x5a),
@@ -95,11 +94,11 @@ fn sizes(r: i32, w: i32) -> R {
     )?;
     let n = set(w, 4096);
     check(b"emptied", n == 4096, n)?;
-    let n = sys_write(w as u64, page.as_ptr(), PAGE as u64);
+    let n = sys_write(w as u64, &page);
     check(b"one page fits", n == PAGE as i64, n)?;
-    let n = sys_write(w as u64, page.as_ptr(), 1);
+    let n = sys_write(w as u64, &page[..1]);
     check(b"one page full", n == EAGAIN, n)?;
-    let fd = sys_open(b"/dev/null\0".as_ptr(), O_RDONLY, 0) as i32;
+    let fd = sys_open(c"/dev/null", O_RDONLY, 0) as i32;
     let n = get(fd);
     sys_close(fd as u64);
     check(b"not a pipe", n == EBADF, n)
@@ -142,10 +141,10 @@ fn max_steps() -> R {
     n?;
     let pid = sys_fork();
     if pid == 0 {
-        sys_exit(unprivileged() as u64);
+        sys_exit(u64::from(unprivileged()));
     }
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     check(b"unprivileged", ws == 0, i64::from(ws >> 8))
 }
 
@@ -157,15 +156,15 @@ fn unprivileged() -> u8 {
         pid: 0,
     };
     let mut d = [CapUserData::default(); 2];
-    if sys_capget(&mut h, d.as_mut_ptr()) != 0 {
+    if sys_capget(&mut h, Some(&mut d)) != 0 {
         return 1;
     }
     d[0].effective &= !(1 << CAP_SYS_RESOURCE);
-    if sys_capset(&h, d.as_ptr()) != 0 {
+    if sys_capset(&h, &d) != 0 {
         return 2;
     }
     let mut fds = [0i32; 2];
-    if sys_pipe2(fds.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut fds, 0) != 0 {
         return 3;
     }
     if set(fds[1], 2 << 20) != EPERM {
@@ -187,10 +186,10 @@ fn user_pages() -> R {
     check(b"set hard", write_file(HARD, b"4\n") == 2, 0)?;
     let pid = sys_fork();
     if pid == 0 {
-        sys_exit(limited() as u64);
+        sys_exit(u64::from(limited()));
     }
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     write_file(SOFT, b"16384\n");
     write_file(HARD, b"0\n");
     check(b"limited user", ws == 0, i64::from(ws >> 8))
@@ -208,7 +207,7 @@ fn limited() -> u8 {
         return 1;
     }
     let mut p = [[0i32; 2]; 3];
-    if sys_pipe2(p[0].as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut p[0], 0) != 0 {
         return 2;
     }
     if get(p[0][0]) != 8192 {
@@ -221,10 +220,10 @@ fn limited() -> u8 {
         return 5;
     }
     // 1 + 2 slots: within the hard limit; then 5 is past it
-    if sys_pipe2(p[1].as_mut_ptr(), 0) != 0 || get(p[1][0]) != 8192 {
+    if sys_pipe2(&mut p[1], 0) != 0 || get(p[1][0]) != 8192 {
         return 6;
     }
-    if sys_pipe2(p[2].as_mut_ptr(), 0) != ENFILE {
+    if sys_pipe2(&mut p[2], 0) != ENFILE {
         return 7;
     }
     0

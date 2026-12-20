@@ -1,5 +1,7 @@
 //! Common types used by syscalls (architecture-independent)
 
+use core::marker::PhantomData;
+use core::sync::atomic::{AtomicU32, AtomicU64};
 /// The all-zero value is valid (kernel util/pod.rs `FromBytes::zeroed`)
 ///
 /// For ABI structs that cannot derive `Default` (arrays past 32, unions)
@@ -37,6 +39,8 @@ pub struct Timespec {
     pub tv_nsec: i64,
 }
 
+crate::pod!(Timespec { tv_sec, tv_nsec });
+
 /// Timeval structure for select syscall
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -68,6 +72,12 @@ pub struct PollFd {
     pub revents: i16,
 }
 
+crate::pod!(PollFd {
+    fd,
+    events,
+    revents
+});
+
 impl PollFd {
     pub const fn new(fd: i32, events: i16) -> Self {
         Self {
@@ -90,14 +100,11 @@ impl FdSet {
     }
 
     pub fn zero(&mut self) {
-        // Use volatile writes to ensure compiler doesn't optimize away the zeroing
-        for i in 0..16 {
-            unsafe { core::ptr::write_volatile(&mut self.bits[i], 0) };
-        }
+        self.bits = [0; 16];
     }
 
     pub fn set(&mut self, fd: i32) {
-        if fd >= 0 && fd < 1024 {
+        if (0..1024).contains(&fd) {
             let idx = fd as usize / 64;
             let bit = fd as usize % 64;
             self.bits[idx] |= 1u64 << bit;
@@ -105,7 +112,7 @@ impl FdSet {
     }
 
     pub fn is_set(&self, fd: i32) -> bool {
-        if fd >= 0 && fd < 1024 {
+        if (0..1024).contains(&fd) {
             let idx = fd as usize / 64;
             let bit = fd as usize % 64;
             (self.bits[idx] >> bit) & 1 != 0
@@ -127,17 +134,34 @@ pub const POLLNVAL: i16 = 0x0020;
 // I/O structures
 // ============================================================================
 
-/// iovec structure for readv/writev
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct IoVec {
-    pub iov_base: *const u8,
-    pub iov_len: usize,
-}
-
 // ============================================================================
 // Signal structures
 // ============================================================================
+
+/// `struct rusage`
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RUsage {
+    pub ru_utime: Timeval,
+    pub ru_stime: Timeval,
+    /// `ru_maxrss` to `ru_nivcsw`
+    pub rest: [i64; 14],
+}
+
+impl RUsage {
+    /// Every field `v`
+    pub const fn filled(v: i64) -> Self {
+        let t = Timeval {
+            tv_sec: v,
+            tv_usec: v,
+        };
+        Self {
+            ru_utime: t,
+            ru_stime: t,
+            rest: [v; 14],
+        }
+    }
+}
 
 /// siginfo_t structure for waitid (simplified)
 #[repr(C)]
@@ -152,11 +176,39 @@ pub struct SigInfo {
     pub _pad: [u8; 128 - 28], // Padding to match Linux size
 }
 
+crate::pod!(SigInfo {
+    si_signo,
+    si_errno,
+    si_code,
+    _pad0,
+    si_pid,
+    si_uid,
+    si_status,
+    _pad
+});
+
+impl SigInfo {
+    pub fn new(signo: u32, code: i32, pid: i32, uid: u32) -> Self {
+        Self {
+            si_signo: signo.cast_signed(),
+            si_code: code,
+            si_pid: pid,
+            si_uid: uid,
+            ..Self::zeroed()
+        }
+    }
+
+    /// `si_addr`, which a fault has in place of `si_pid` and `si_uid`
+    pub fn si_addr(&self) -> u64 {
+        u64::from(self.si_pid.cast_unsigned()) | u64::from(self.si_uid) << 32
+    }
+}
+
 // ============================================================================
 // Stat structures
 // ============================================================================
 
-// `struct stat` is per-arch: see `Stat` in x86_64.rs / aarch64.rs.
+// `struct stat` is per-arch: see `Stat` in arch/.
 
 /// Linux dirent64 structure
 #[repr(C, packed)]
@@ -190,12 +242,18 @@ pub const SEEK_END: i32 = 2;
 // ============================================================================
 
 pub const CLONE_VM: u64 = 0x00000100;
+pub const CLONE_FS: u64 = 0x0000_0200;
+pub const CLONE_FILES: u64 = 0x0000_0400;
 pub const CLONE_SIGHAND: u64 = 0x00000800;
+pub const CLONE_PIDFD: u64 = 0x0000_1000;
+pub const CLONE_VFORK: u64 = 0x0000_4000;
 pub const CLONE_PARENT: u64 = 0x00008000;
+pub const CLONE_THREAD: u64 = 0x0001_0000;
 pub const CLONE_NEWNS: u64 = 0x0002_0000;
 pub const CLONE_SYSVSEM: u64 = 0x00040000;
 pub const CLONE_SETTLS: u64 = 0x00080000;
 pub const CLONE_PARENT_SETTID: u64 = 0x00100000;
+pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 pub const CLONE_CHILD_SETTID: u64 = 0x01000000;
 pub const CLONE_NEWUTS: u64 = 0x0400_0000;
 pub const CLONE_NEWIPC: u64 = 0x0800_0000;
@@ -278,6 +336,8 @@ pub const LINUX_REBOOT_CMD_POWER_OFF: u64 = 0x4321fedc;
 
 // AT_FDCWD for *at() syscalls
 pub const AT_FDCWD: i32 = -100;
+/// unlinkat(2): remove a directory
+pub const AT_REMOVEDIR: i32 = 0x200;
 
 // ============================================================================
 // Futex constants
@@ -311,18 +371,27 @@ pub const FUTEX_OWNER_DIED: u32 = 0x40000000;
 /// Mask for TID in futex value
 pub const FUTEX_TID_MASK: u32 = 0x3fffffff;
 
-/// Robust list head structure (matches Linux ABI)
+/// `struct robust_list_head`; the addresses atomic, as the thread that has
+/// set it may change them
 #[repr(C)]
 pub struct RobustListHead {
-    /// The head of the list. Points back to itself if empty.
-    pub list: u64,
-    /// Relative offset from list entry to the futex field
+    /// The address of the first entry, of the head itself if there is none
+    pub list: AtomicU64,
+    /// From an entry to its futex word
     pub futex_offset: i64,
-    /// Address of lock being acquired (for race with exit)
-    pub list_op_pending: u64,
+    /// The entry being locked or unlocked, or 0
+    pub list_op_pending: AtomicU64,
 }
 
 impl RobustListHead {
+    pub const fn new(futex_offset: i64) -> Self {
+        Self {
+            list: AtomicU64::new(0),
+            futex_offset,
+            list_op_pending: AtomicU64::new(0),
+        }
+    }
+
     /// Size of the robust list head structure
     pub const SIZE: usize = core::mem::size_of::<Self>();
 }
@@ -541,6 +610,15 @@ pub struct UtsName {
     pub domainname: [u8; 65],
 }
 
+crate::pod!(UtsName {
+    sysname,
+    nodename,
+    release,
+    version,
+    machine,
+    domainname
+});
+
 impl Default for UtsName {
     fn default() -> Self {
         Self {
@@ -571,6 +649,13 @@ pub struct SockAddrIn {
     /// Padding to match sockaddr size
     pub sin_zero: [u8; 8],
 }
+
+crate::pod!(SockAddrIn {
+    sin_family,
+    sin_port,
+    sin_addr,
+    sin_zero
+});
 
 impl SockAddrIn {
     /// Create a new socket address
@@ -618,87 +703,6 @@ pub const ECONNREFUSED: i64 = 111;
 pub const EINPROGRESS: i64 = 115;
 pub const ENOTCONN: i64 = 107;
 
-// ============================================================================
-// Message header structures for sendmsg/recvmsg
-// ============================================================================
-
-/// Message header for sendmsg/recvmsg (struct msghdr)
-#[repr(C)]
-pub struct MsgHdr {
-    /// Optional address
-    pub msg_name: *mut SockAddrIn,
-    /// Size of address
-    pub msg_namelen: u32,
-    /// Padding
-    _pad1: u32,
-    /// Scatter/gather array
-    pub msg_iov: *mut IoVec,
-    /// Number of elements in iov
-    pub msg_iovlen: usize,
-    /// Ancillary data
-    pub msg_control: *mut u8,
-    /// Ancillary data length
-    pub msg_controllen: usize,
-    /// Flags on received message
-    pub msg_flags: i32,
-    /// Padding
-    _pad2: i32,
-}
-
-impl MsgHdr {
-    /// Create a new MsgHdr with iovec
-    pub fn new(iov: *mut IoVec, iovlen: usize) -> Self {
-        Self {
-            msg_name: core::ptr::null_mut(),
-            msg_namelen: 0,
-            _pad1: 0,
-            msg_iov: iov,
-            msg_iovlen: iovlen,
-            msg_control: core::ptr::null_mut(),
-            msg_controllen: 0,
-            msg_flags: 0,
-            _pad2: 0,
-        }
-    }
-
-    /// Create a MsgHdr with destination address (for UDP sendmsg)
-    pub fn with_addr(addr: *mut SockAddrIn, iov: *mut IoVec, iovlen: usize) -> Self {
-        Self {
-            msg_name: addr,
-            msg_namelen: core::mem::size_of::<SockAddrIn>() as u32,
-            _pad1: 0,
-            msg_iov: iov,
-            msg_iovlen: iovlen,
-            msg_control: core::ptr::null_mut(),
-            msg_controllen: 0,
-            msg_flags: 0,
-            _pad2: 0,
-        }
-    }
-}
-
-/// Multi-message header for sendmmsg/recvmmsg (struct mmsghdr)
-#[repr(C)]
-pub struct MMsgHdr {
-    /// Message header
-    pub msg_hdr: MsgHdr,
-    /// Number of bytes transmitted/received
-    pub msg_len: u32,
-    /// Padding
-    _pad: u32,
-}
-
-impl MMsgHdr {
-    /// Create a new MMsgHdr
-    pub fn new(hdr: MsgHdr) -> Self {
-        Self {
-            msg_hdr: hdr,
-            msg_len: 0,
-            _pad: 0,
-        }
-    }
-}
-
 /// Convert host byte order to network byte order (big-endian) for u16
 #[inline]
 pub const fn htons(val: u16) -> u16 {
@@ -741,12 +745,6 @@ pub const IPC_EXCL: i32 = 0o2000;
 pub const IPC_NOWAIT: i32 = 0o4000;
 /// Private key (always create new)
 pub const IPC_PRIVATE: i32 = 0;
-
-/// IPC control commands
-pub const IPC_RMID: i32 = 0;
-pub const IPC_SET: i32 = 1;
-pub const IPC_STAT: i32 = 2;
-pub const IPC_INFO: i32 = 3;
 
 /// `struct ipc64_perm` (include/uapi/asm-generic/ipcbuf.h; same on x86_64/arm64)
 #[repr(C)]
@@ -796,13 +794,8 @@ impl Sembuf {
 /// Semaphore undo on exit
 pub const SEM_UNDO: i16 = 0x1000;
 
-/// Semctl commands
-pub const GETVAL: i32 = 12;
-pub const SETVAL: i32 = 16;
 pub const GETALL: i32 = 13;
 pub const SETALL: i32 = 17;
-pub const GETNCNT: i32 = 14;
-pub const GETZCNT: i32 = 15;
 
 /// Message queue flags
 pub const MSG_NOERROR: i32 = 0o10000;
@@ -1070,50 +1063,9 @@ pub struct SignalfdSiginfo {
 // Generic ioctl constants
 // ============================================================================
 
-/// Set non-blocking mode
-pub const FIONBIO: u32 = 0x5421;
-/// Enable async I/O
-pub const FIOASYNC: u32 = 0x5452;
-/// Set close-on-exec
-pub const FIOCLEX: u32 = 0x5451;
-/// Clear close-on-exec
-pub const FIONCLEX: u32 = 0x5450;
-/// Get bytes available to read
-pub const FIONREAD: u32 = 0x541B;
-
 // ============================================================================
 // prctl constants (Section 10.4)
 // ============================================================================
-
-/// prctl operation codes
-pub const PR_GET_DUMPABLE: i32 = 3;
-pub const PR_SET_DUMPABLE: i32 = 4;
-pub const PR_GET_KEEPCAPS: i32 = 7;
-pub const PR_SET_KEEPCAPS: i32 = 8;
-pub const PR_SET_NAME: i32 = 15;
-pub const PR_GET_NAME: i32 = 16;
-pub const PR_SET_TIMERSLACK: i32 = 29;
-pub const PR_GET_TIMERSLACK: i32 = 30;
-pub const PR_SET_CHILD_SUBREAPER: i32 = 36;
-pub const PR_GET_CHILD_SUBREAPER: i32 = 37;
-pub const PR_SET_NO_NEW_PRIVS: i32 = 38;
-pub const PR_GET_NO_NEW_PRIVS: i32 = 39;
-pub const PR_SET_THP_DISABLE: i32 = 41;
-pub const PR_GET_THP_DISABLE: i32 = 42;
-pub const PR_SET_IO_FLUSHER: i32 = 57;
-pub const PR_GET_IO_FLUSHER: i32 = 58;
-
-// x86-64 specific prctl operations
-#[cfg(target_arch = "x86_64")]
-pub const PR_GET_TSC: i32 = 25;
-#[cfg(target_arch = "x86_64")]
-pub const PR_SET_TSC: i32 = 26;
-
-// TSC mode values (x86-64 only)
-#[cfg(target_arch = "x86_64")]
-pub const PR_TSC_ENABLE: i32 = 1;
-#[cfg(target_arch = "x86_64")]
-pub const PR_TSC_SIGSEGV: i32 = 2;
 
 /// Dumpable flag values
 pub const SUID_DUMP_DISABLE: i32 = 0;
@@ -1301,40 +1253,37 @@ pub const FUTEX2_MPOL: u32 = 0x08;
 /// FUTEX2 private flag - futex is process-private (same as FUTEX_PRIVATE_FLAG)
 pub const FUTEX2_PRIVATE: u32 = 128;
 
-/// struct futex_waitv - A waiter for vectorized wait
-///
-/// Matches Linux ABI exactly (24 bytes).
+/// `struct futex_waitv`: one futex word and what it should hold
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct FutexWaitv {
-    /// Expected value at uaddr
+pub struct FutexWaitv<'a> {
     pub val: u64,
-    /// User address to wait on
-    pub uaddr: u64,
-    /// Flags for this waiter (FUTEX2_SIZE_*, FUTEX2_PRIVATE)
-    pub flags: u32,
-    /// Reserved member - must be 0
+    uaddr: u64,
+    flags: u32,
+    /// Must be 0
     pub __reserved: u32,
+    word: PhantomData<&'a AtomicU32>,
 }
 
-impl FutexWaitv {
-    /// Create a new futex_waitv entry
-    pub const fn new(uaddr: u64, val: u64, flags: u32) -> Self {
-        Self {
-            val,
-            uaddr,
-            flags,
-            __reserved: 0,
-        }
+impl<'a> FutexWaitv<'a> {
+    /// `flags`: FUTEX2_SIZE_*, FUTEX2_PRIVATE
+    pub fn new(word: &'a AtomicU32, val: u64, flags: u32) -> Self {
+        assert!(flags & FUTEX2_NUMA == 0, "the node word follows");
+        Self::at(word.as_ptr(), val, flags)
     }
 
-    /// Create a private 32-bit futex waiter
-    pub const fn private32(uaddr: u64, val: u32) -> Self {
+    /// FUTEX2_NUMA: the word and its node, which the kernel may write
+    pub fn numa(words: &'a [AtomicU32; 2], val: u64, flags: u32) -> Self {
+        Self::at(words[0].as_ptr(), val, flags | FUTEX2_NUMA)
+    }
+
+    fn at(word: *mut u32, val: u64, flags: u32) -> Self {
         Self {
-            val: val as u64,
-            uaddr,
-            flags: FUTEX2_SIZE_U32 | FUTEX2_PRIVATE,
+            val,
+            uaddr: word.expose_provenance() as u64,
+            flags,
             __reserved: 0,
+            word: PhantomData,
         }
     }
 }
@@ -1633,31 +1582,62 @@ pub struct InotifyEvent {
 /// clone_args structure for clone3 syscall (matches Linux struct clone_args)
 ///
 /// The structure is versioned by size, allowing future extensions.
+///
+/// The addresses in it are 0 but for `set_tid`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct CloneArgs {
+pub struct CloneArgs<'a> {
     /// Clone flags (CLONE_* constants)
     pub flags: u64,
-    /// File descriptor for pidfd (CLONE_PIDFD)
-    pub pidfd: u64,
-    /// Address to store child TID in child's memory (CLONE_CHILD_SETTID)
-    pub child_tid: u64,
-    /// Address to store child TID in parent's memory (CLONE_PARENT_SETTID)
-    pub parent_tid: u64,
+    /// CLONE_PIDFD: stays 0
+    pidfd: u64,
+    child_tid: u64,
+    parent_tid: u64,
     /// Exit signal for child
     pub exit_signal: u64,
-    /// Lowest address of the stack
-    pub stack: u64,
-    /// Size of the stack in bytes
-    pub stack_size: u64,
-    /// TLS pointer for child (CLONE_SETTLS)
-    pub tls: u64,
-    /// Array of PIDs for set_tid feature (not implemented)
-    pub set_tid: u64,
-    /// Size of set_tid array
-    pub set_tid_size: u64,
-    /// Cgroup file descriptor (not implemented)
-    pub cgroup: u64,
+    stack: u64,
+    stack_size: u64,
+    tls: u64,
+    set_tid: u64,
+    set_tid_size: u64,
+    cgroup: u64,
+    mem: PhantomData<&'a [i32]>,
+}
+
+impl<'a> CloneArgs<'a> {
+    pub fn new(flags: u64, exit_signal: u64) -> Self {
+        Self {
+            flags,
+            exit_signal,
+            ..Self::default()
+        }
+    }
+
+    /// With these numbers for the child, innermost PID namespace first
+    #[must_use]
+    pub fn set_tid(self, tids: &'a [i32]) -> Self {
+        Self {
+            set_tid: tids.as_ptr() as u64,
+            set_tid_size: tids.len() as u64,
+            ..self
+        }
+    }
+
+    /// Into the cgroup of this descriptor (CLONE_INTO_CGROUP)
+    #[must_use]
+    pub fn cgroup(self, fd: u64) -> Self {
+        Self { cgroup: fd, ..self }
+    }
+
+    /// With NULL for an array of `n` numbers
+    #[must_use]
+    pub fn null_tids(self, n: u64) -> Self {
+        Self {
+            set_tid: 0,
+            set_tid_size: n,
+            ..self
+        }
+    }
 }
 
 /// Size of clone_args version 0 (flags through tls)
@@ -1811,6 +1791,17 @@ pub const IORING_CQE_F_MORE: u32 = 1 << 1;
 pub const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
 pub const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
 
+/// `iocb` operation codes
+pub const IOCB_CMD_PREAD: u16 = 0;
+pub const IOCB_CMD_PWRITE: u16 = 1;
+pub const IOCB_CMD_FSYNC: u16 = 2;
+pub const IOCB_CMD_FDSYNC: u16 = 3;
+pub const IOCB_CMD_POLL: u16 = 5;
+pub const IOCB_CMD_NOOP: u16 = 6;
+pub const IOCB_CMD_PREADV: u16 = 7;
+pub const IOCB_CMD_PWRITEV: u16 = 8;
+pub const IOCB_FLAG_RESFD: u32 = 1;
+
 /// io_uring operation codes
 pub const IORING_OP_NOP: u8 = 0;
 pub const IORING_OP_READV: u8 = 1;
@@ -1909,25 +1900,6 @@ impl Default for IoUringParams {
     }
 }
 
-/// io_uring submission queue entry (64 bytes)
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct IoUringSqe {
-    pub opcode: u8,
-    pub flags: u8,
-    pub ioprio: u16,
-    pub fd: i32,
-    pub off: u64,
-    pub addr: u64,
-    pub len: u32,
-    pub op_flags: u32,
-    pub user_data: u64,
-    pub buf_index: u16,
-    pub personality: u16,
-    pub splice_fd_in: i32,
-    pub __pad2: [u64; 2],
-}
-
 /// io_uring completion queue entry (16 bytes)
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1936,6 +1908,11 @@ pub struct IoUringCqe {
     pub res: i32,
     pub flags: u32,
 }
+crate::pod!(IoUringCqe {
+    user_data,
+    res,
+    flags
+});
 
 // ============================================================================
 // Keyring types and constants
@@ -1958,50 +1935,12 @@ pub const KEY_SPEC_GROUP_KEYRING: i32 = -6;
 pub const KEY_SPEC_REQKEY_AUTH_KEY: i32 = -7;
 
 // Keyctl commands (KEYCTL_*)
-/// Get keyring ID
-pub const KEYCTL_GET_KEYRING_ID: i32 = 0;
 /// Join session keyring
 pub const KEYCTL_JOIN_SESSION_KEYRING: i32 = 1;
 /// Update key payload
 pub const KEYCTL_UPDATE: i32 = 2;
-/// Revoke key
-pub const KEYCTL_REVOKE: i32 = 3;
-/// Change key ownership
-pub const KEYCTL_CHOWN: i32 = 4;
-/// Set key permissions
-pub const KEYCTL_SETPERM: i32 = 5;
-/// Describe key
-pub const KEYCTL_DESCRIBE: i32 = 6;
-/// Clear keyring contents
-pub const KEYCTL_CLEAR: i32 = 7;
-/// Link key to keyring
-pub const KEYCTL_LINK: i32 = 8;
-/// Unlink key from keyring
-pub const KEYCTL_UNLINK: i32 = 9;
 /// Search keyring tree
 pub const KEYCTL_SEARCH: i32 = 10;
-/// Read key payload
-pub const KEYCTL_READ: i32 = 11;
-/// Instantiate key
-pub const KEYCTL_INSTANTIATE: i32 = 12;
-/// Negate key
-pub const KEYCTL_NEGATE: i32 = 13;
-/// Set key timeout
-pub const KEYCTL_SET_TIMEOUT: i32 = 14;
-/// Assume request_key authority
-pub const KEYCTL_ASSUME_AUTHORITY: i32 = 15;
-/// Get key security label
-pub const KEYCTL_GET_SECURITY: i32 = 17;
-/// Start session management
-pub const KEYCTL_SESSION_TO_PARENT: i32 = 18;
-/// Reject key
-pub const KEYCTL_REJECT: i32 = 19;
-/// Instantiate key with iovec
-pub const KEYCTL_INSTANTIATE_IOV: i32 = 20;
-/// Invalidate key
-pub const KEYCTL_INVALIDATE: i32 = 21;
-/// Get persistent keyring
-pub const KEYCTL_GET_PERSISTENT: i32 = 22;
 
 // Key permission bits
 /// Possessor can view key attributes
@@ -2100,14 +2039,8 @@ pub const SECCOMP_MODE_STRICT: u32 = 1;
 pub const SECCOMP_MODE_FILTER: u32 = 2;
 
 // Seccomp operations (for seccomp syscall)
-/// Set strict mode
-pub const SECCOMP_SET_MODE_STRICT: u32 = 0;
 /// Set filter mode with BPF program
 pub const SECCOMP_SET_MODE_FILTER: u32 = 1;
-/// Check if action is available
-pub const SECCOMP_GET_ACTION_AVAIL: u32 = 2;
-/// Get notification struct sizes
-pub const SECCOMP_GET_NOTIF_SIZES: u32 = 3;
 
 // Seccomp filter flags
 /// Log all non-ALLOW actions
@@ -2148,7 +2081,7 @@ pub const SECCOMP_RET_DATA: u32 = 0x0000ffff;
 
 /// Classic BPF instruction (sock_filter)
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct SockFilter {
     /// Instruction opcode
     pub code: u16,
@@ -2165,11 +2098,19 @@ pub struct SockFilter {
 #[derive(Clone, Copy)]
 pub struct SockFprog {
     /// Number of filter instructions
-    pub len: u16,
-    /// Padding
-    _pad: [u8; 6],
+    len: u16,
     /// Pointer to filter array
-    pub filter: *const SockFilter,
+    filter: *const SockFilter,
+}
+
+impl SockFprog {
+    pub fn new(prog: &[SockFilter]) -> Self {
+        assert!(prog.len() <= usize::from(u16::MAX));
+        Self {
+            len: prog.len() as u16,
+            filter: prog.as_ptr(),
+        }
+    }
 }
 
 // Classic BPF instruction classes
@@ -2311,19 +2252,54 @@ pub const F_WRLCK: i16 = 1;
 pub const F_UNLCK: i16 = 2;
 
 // fcntl command constants for POSIX advisory locks
-/// Get lock info - test if a lock would block
-pub const F_GETLK: i32 = 5;
-/// Set lock (non-blocking) - returns EAGAIN if would block
-pub const F_SETLK: i32 = 6;
-/// Set lock (blocking) - waits until lock available
-pub const F_SETLKW: i32 = 7;
 
 // fcntl command constants for async I/O owner (signal-driven I/O)
-/// Set owner PID/PGID for SIGIO signals
-pub const F_SETOWN: i32 = 8;
-/// Get owner PID/PGID for SIGIO signals
-pub const F_GETOWN: i32 = 9;
-/// Set signal number for async I/O (0 = use SIGIO)
-pub const F_SETSIG: i32 = 10;
-/// Get signal number for async I/O
-pub const F_GETSIG: i32 = 11;
+
+/// `struct file_handle` with room for MAX_HANDLE_SZ bytes
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FileHandle {
+    pub bytes: u32,
+    pub ty: i32,
+    pub f: [u32; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MountAttr {
+    pub attr_set: u64,
+    pub attr_clr: u64,
+    pub propagation: u64,
+    pub userns_fd: u64,
+}
+
+/// What statmount and listmount are asked for (`struct mnt_id_req`)
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MntIdReq {
+    /// The size of this structure, or less
+    pub size: u32,
+    pub spare: u32,
+    pub mnt_id: u64,
+    pub param: u64,
+}
+
+/// `struct f_owner_ex`
+#[repr(C)]
+pub struct FOwnerEx {
+    pub kind: i32,
+    pub pid: i32,
+}
+
+/// `struct ns_id_req`, with room past it for a longer version
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NsIdReq {
+    pub size: u32,
+    pub spare: u32,
+    pub ns_id: u64,
+    pub ns_type: u32,
+    pub spare2: u32,
+    pub user_ns_id: u64,
+    pub more: [u64; 2],
+}

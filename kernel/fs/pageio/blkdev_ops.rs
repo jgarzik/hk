@@ -24,8 +24,8 @@ use alloc::sync::Arc;
 
 use crate::block::DevId;
 use crate::block::blkdev::{
-    BlockDevice, HdGeometry, SECTOR_SHIFT, blkdev_issue_flush, get_blkdev, invalidate_bdev,
-    set_blocksize, sync_blockdev,
+    Access, BdevOpen, BlockDevice, Extent, HdGeometry, SECTOR_SHIFT, blkdev_issue_flush,
+    get_blkdev, invalidate_bdev, set_blocksize, sync_blockdev,
 };
 use crate::block::claim::Holder;
 use crate::block::genhd;
@@ -580,8 +580,25 @@ fn bszset(f: &BdevFile, arg: u64) -> Result<i64, KernelError> {
     set_blocksize(&excl, excl.holder(), n).map(|()| 0)
 }
 
+/// What `file`, an open of `b`, may do (Linux file_to_blk_mode)
+fn opened(file: &File, b: &BlockDevice) -> BdevOpen {
+    BdevOpen {
+        access: if file.is_writable() {
+            Access::Write
+        } else {
+            Access::Read
+        },
+        extent: if b.partno == 0 {
+            Extent::Disk
+        } else {
+            Extent::Partition
+        },
+    }
+}
+
 /// Linux blkdev_common_ioctl / blkdev_ioctl subset
-fn blkdev_ioctl(f: &BdevFile, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+fn blkdev_ioctl(file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    let f = bdev_file(file)?;
     let b = &*f.bdev;
     match cmd {
         ioc::HDIO_GETGEO => getgeo(b, arg),
@@ -613,7 +630,7 @@ fn blkdev_ioctl(f: &BdevFile, cmd: u32, arg: u64) -> Result<i64, KernelError> {
             Ok(0)
         }
         _ => match b.disk.ioctl.get() {
-            Some(f) => f(&b.disk, cmd, arg),
+            Some(f) => f(&b.disk, opened(file, b), cmd, arg),
             None => Err(KernelError::NotTty),
         },
     }
@@ -795,6 +812,6 @@ impl FileOps for BlockFileOps {
     }
 
     fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
-        blkdev_ioctl(bdev_file(file)?, cmd, arg)
+        blkdev_ioctl(file, cmd, arg)
     }
 }

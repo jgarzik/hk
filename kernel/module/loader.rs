@@ -138,6 +138,18 @@ impl ModuleRef {
     pub fn module(&self) -> &Arc<Module> {
         &self.0
     }
+
+    /// The reference as a pointer, for `from_raw`; allocates nothing
+    pub fn into_raw(self) -> *const Module {
+        Arc::as_ptr(&core::mem::ManuallyDrop::new(self).0)
+    }
+
+    /// # Safety
+    /// `raw` came from `into_raw` and was not given back yet.
+    pub unsafe fn from_raw(raw: *const Module) -> Self {
+        // SAFETY: `into_raw` kept the reference, as the caller warrants
+        Self(unsafe { Arc::from_raw(raw) })
+    }
 }
 
 impl Drop for ModuleRef {
@@ -146,19 +158,29 @@ impl Drop for ModuleRef {
     }
 }
 
-/// Take a usage reference on a `LIVE` module; returns `None` if unloading.
+/// Take a usage reference on a module, also while its init runs: what that
+/// registers is open to use at once; `None` if it is unloading or its init
+/// failed (Linux try_module_get, module_is_live)
 pub fn try_module_get(m: &Arc<Module>) -> Option<ModuleRef> {
-    if m.state.load(Ordering::Acquire) != STATE_LIVE {
+    if m.state.load(Ordering::Acquire) == STATE_GOING {
         return None;
     }
     // Full SeqCst Dekker ordering pairs with `delete_module`'s SeqCst
     // `state.store(STATE_GOING)` + `refcnt.load(SeqCst)`.
     let prev = m.refcnt.fetch_add(1, Ordering::SeqCst);
-    if prev < 0 || m.state.load(Ordering::SeqCst) != STATE_LIVE {
+    if prev < 0 || m.state.load(Ordering::SeqCst) == STATE_GOING {
         m.refcnt.fetch_sub(1, Ordering::AcqRel);
         return None;
     }
     Some(ModuleRef(m.clone()))
+}
+
+/// `try_module_get` for a module that uses its symbols: not before its init
+/// has ended (Linux strong_try_module_get)
+fn strong_try_module_get(m: &Arc<Module>) -> Option<ModuleRef> {
+    (m.state.load(Ordering::Acquire) == STATE_LIVE)
+        .then(|| try_module_get(m))
+        .flatten()
 }
 
 /// Return the module currently executing `init()` on the current task, if any.
@@ -261,7 +283,7 @@ pub fn load_module(elf_bytes: &[u8], uargs: &str, flags: u32) -> Result<(), Kern
     let mut dep_refs = Vec::new();
     kmem::try_reserve(&mut dep_refs, loaded.deps.len())?;
     for dep in &loaded.deps {
-        let Some(r) = try_module_get(dep) else {
+        let Some(r) = strong_try_module_get(dep) else {
             return Err(KernelError::Busy);
         };
         dep_refs.push(r);
@@ -315,6 +337,7 @@ pub fn load_module(elf_bytes: &[u8], uargs: &str, flags: u32) -> Result<(), Kern
 
     lock = MODULE_MUTEX.lock();
     if init_rc != 0 {
+        m.state.store(STATE_GOING, Ordering::SeqCst);
         remove_sysfs(&m);
         {
             let mut list = MODULES.write();

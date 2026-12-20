@@ -10,7 +10,10 @@
 //!   promotes the first secondary (clearing `IFA_F_SECONDARY` and updating
 //!   the subnet route's `RTA_PREFSRC`).
 
-use hk_syscall::{O_WRONLY, SOCK_DGRAM, sys_close, sys_ioctl, sys_open, sys_socket, sys_write};
+use core::ffi::CStr;
+use hk_syscall::{
+    O_WRONLY, SIOCSIFADDR, SOCK_DGRAM, sys_close, sys_ioctl, sys_open, sys_socket, sys_write,
+};
 
 use crate::harness::T;
 use crate::net::nl::*;
@@ -26,7 +29,6 @@ const IFF_UP: u32 = 1 << 0;
 const IFA_BROADCAST: u16 = 4;
 const IFA_CACHEINFO: u16 = 6;
 const IFA_FLAGS: u16 = 8;
-const SIOCSIFADDR: u64 = 0x8916;
 const RT_TABLE_LOCAL: u8 = 255;
 const RTN_BROADCAST: u8 = 3;
 
@@ -65,7 +67,7 @@ fn create_dummy_up(nl: &mut Nl, name_nul: &[u8]) -> Option<u32> {
     let mut g = Req::new(RTM_GETLINK, 0, &ifinfo(0, 0, 0));
     g.attr(IFLA_IFNAME, name_nul);
     let seq = nl.send(&mut g);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut idx = 0u32;
     if n > 0 {
@@ -155,29 +157,30 @@ fn get_route_prefsrc(nl: &mut Nl, dst: [u8; 4]) -> Option<[u8; 4]> {
     let mut r = Req::new(RTM_GETROUTE, 0, &rt);
     r.attr(RTA_DST, &dst);
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut out = None;
     if n > 0 {
         each_msg(&buf[..n as usize], &mut |m| {
-            if m.seq == seq && m.ty == RTM_NEWROUTE && m.body.len() >= 12 {
-                if let Some(p) = m.attr(12, RTA_PREFSRC) {
-                    if p.len() >= 4 {
-                        out = Some([p[0], p[1], p[2], p[3]]);
-                    }
-                }
+            if m.seq == seq
+                && m.ty == RTM_NEWROUTE
+                && m.body.len() >= 12
+                && let Some(p) = m.attr(12, RTA_PREFSRC)
+                && p.len() >= 4
+            {
+                out = Some([p[0], p[1], p[2], p[3]]);
             }
         });
     }
     out
 }
 
-fn write_sysctl(path_nul: &[u8], val: &[u8]) -> bool {
-    let fd = sys_open(path_nul.as_ptr(), O_WRONLY, 0);
+fn write_sysctl(path_nul: &CStr, val: &[u8]) -> bool {
+    let fd = sys_open(path_nul, O_WRONLY, 0);
     if fd < 0 {
         return false;
     }
-    let w = sys_write(fd as u64, val.as_ptr(), val.len() as u64);
+    let w = sys_write(fd as u64, val);
     let _ = sys_close(fd as u64);
     w == val.len() as i64
 }
@@ -217,15 +220,19 @@ fn test_cacheinfo(name: &'static [u8]) -> bool {
         t.ok(
             b"starts deprecated",
             (e.flags & IFA_F_DEPRECATED) != 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
         t.ok(
             b"not permanent",
             (e.flags & IFA_F_PERMANENT) == 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
-        t.eq(b"pref 0", e.pref as i64, 0);
-        t.ok(b"valid <= 30", e.valid > 0 && e.valid <= 30, e.valid as i64);
+        t.eq(b"pref 0", i64::from(e.pref), 0);
+        t.ok(
+            b"valid <= 30",
+            e.valid > 0 && e.valid <= 30,
+            i64::from(e.valid),
+        );
     } else {
         t.ok(b"find dep", false, 0);
     }
@@ -246,14 +253,18 @@ fn test_cacheinfo(name: &'static [u8]) -> bool {
         t.ok(
             b"now permanent",
             (e.flags & IFA_F_PERMANENT) != 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
         t.ok(
             b"not deprecated",
             (e.flags & IFA_F_DEPRECATED) == 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
-        t.eq(b"valid inf", e.valid as i64, INFINITY_LIFE_TIME as i64);
+        t.eq(
+            b"valid inf",
+            i64::from(e.valid),
+            i64::from(INFINITY_LIFE_TIME),
+        );
     } else {
         t.ok(b"find inf", false, 0);
     }
@@ -269,14 +280,14 @@ fn test_cacheinfo(name: &'static [u8]) -> bool {
         t.ok(
             b"temp !perm",
             (e.flags & IFA_F_PERMANENT) == 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
         t.ok(
             b"temp !dep initially",
             (e.flags & IFA_F_DEPRECATED) == 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
-        t.ok(b"temp valid <= 2", e.valid <= 2, e.valid as i64);
+        t.ok(b"temp valid <= 2", e.valid <= 2, i64::from(e.valid));
     } else {
         t.ok(b"find temp", false, 0);
     }
@@ -316,28 +327,24 @@ fn test_cacheinfo(name: &'static [u8]) -> bool {
         ifr[0..5].copy_from_slice(b"life0");
         ifr[16..18].copy_from_slice(&(u16::from(AF_INET)).to_ne_bytes());
         ifr[20..24].copy_from_slice(&ip_static);
-        t.eq(
-            b"siocsifaddr",
-            sys_ioctl(ioc, SIOCSIFADDR, ifr.as_mut_ptr() as u64),
-            0,
-        );
+        t.eq(b"siocsifaddr", sys_ioctl(ioc, SIOCSIFADDR, &mut ifr), 0);
         let _ = sys_close(ioc as u64);
     }
     if let Some(e) = find_addr(&mut nl, idx, ip_static) {
         t.ok(
             b"siocsifaddr perm",
             (e.flags & IFA_F_PERMANENT) != 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
         t.eq(
             b"siocsifaddr pref inf",
-            e.pref as i64,
-            INFINITY_LIFE_TIME as i64,
+            i64::from(e.pref),
+            i64::from(INFINITY_LIFE_TIME),
         );
         t.eq(
             b"siocsifaddr valid inf",
-            e.valid as i64,
-            INFINITY_LIFE_TIME as i64,
+            i64::from(e.valid),
+            i64::from(INFINITY_LIFE_TIME),
         );
     } else {
         t.ok(b"siocsifaddr found", false, 0);
@@ -380,12 +387,12 @@ fn test_promote(name: &'static [u8]) -> bool {
         t.ok(
             b"p0 primary",
             (p.flags & IFA_F_SECONDARY) == 0,
-            p.flags as i64,
+            i64::from(p.flags),
         );
         t.ok(
             b"s0a secondary",
             (s.flags & IFA_F_SECONDARY) != 0,
-            s.flags as i64,
+            i64::from(s.flags),
         );
     }
     t.eq(
@@ -412,10 +419,7 @@ fn test_promote(name: &'static [u8]) -> bool {
     // Enable promote_secondaries=1 on prom0.
     t.ok(
         b"enable promote",
-        write_sysctl(
-            b"/proc/sys/net/ipv4/conf/prom0/promote_secondaries\0",
-            b"1\n",
-        ),
+        write_sysctl(c"/proc/sys/net/ipv4/conf/prom0/promote_secondaries", b"1\n"),
         0,
     );
     // Add addresses with explicit broadcast so broadcast route promotion is tested too.
@@ -488,7 +492,7 @@ fn test_promote(name: &'static [u8]) -> bool {
         t.ok(
             b"s1a promoted",
             (e.flags & IFA_F_SECONDARY) == 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
     } else {
         t.ok(b"s1a kept", false, 0);
@@ -497,7 +501,7 @@ fn test_promote(name: &'static [u8]) -> bool {
         t.ok(
             b"s1b still sec",
             (e.flags & IFA_F_SECONDARY) != 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
     } else {
         t.ok(b"s1b kept", false, 0);
@@ -518,7 +522,7 @@ fn test_promote(name: &'static [u8]) -> bool {
         t.ok(
             b"s1b promoted",
             (e.flags & IFA_F_SECONDARY) == 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
     } else {
         t.ok(b"s1b kept 2", false, 0);

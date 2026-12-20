@@ -9,9 +9,10 @@
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, host_mode, skip};
+use core::ffi::CStr;
+use hk_syscall::Anon;
 use hk_syscall::{
-    MAP_ANONYMOUS, MAP_PRIVATE, O_DIRECT, O_RDONLY, PROT_READ, PROT_WRITE, sys_close, sys_madvise,
-    sys_mincore, sys_mmap, sys_munmap, sys_open, sys_pread64,
+    O_DIRECT, O_RDONLY, Span, sys_close, sys_madvise, sys_mincore, sys_open, sys_pread64,
 };
 
 const PAGE: usize = 4096;
@@ -51,31 +52,18 @@ pub fn run_tests() {
 /// Every page state on `d` at byte `off`, checked against a buffered
 /// read of the same bytes
 fn dev(d: &BlkDev, off: i64) -> R {
-    let mut p = [0u8; 48];
-    let path = d.path(&mut p);
-    let want = sys_mmap(
-        0,
-        LEN as u64,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    check(b"mmap", want > 0, want)?;
-    let r = with_want(path, off, want as *mut u8);
-    sys_munmap(want as u64, LEN as u64);
-    r
+    let path = d.path();
+    let mut want = Anon::new(LEN).map_err(|e| (&b"mmap"[..], e))?;
+    with_want(&path, off, want.bytes_mut(0, LEN))
 }
 
-fn with_want(path: &[u8], off: i64, want: *mut u8) -> R {
-    let b = sys_open(path.as_ptr(), O_RDONLY, 0);
+fn with_want(path: &CStr, off: i64, want: &mut [u8]) -> R {
+    let b = sys_open(path, O_RDONLY, 0);
     check(b"open buffered", b >= 0, b)?;
-    let n = sys_pread64(b as i32, want, LEN as u64, off);
+    let n = sys_pread64(b as i32, &mut *want, off);
     sys_close(b as u64);
     check(b"buffered read", n == LEN as i64, n)?;
-    // SAFETY: the mapping holds LEN bytes and lives across the call
-    let want = unsafe { core::slice::from_raw_parts(want, LEN) };
-    let fd = sys_open(path.as_ptr(), O_RDONLY | O_DIRECT, 0);
+    let fd = sys_open(path, O_RDONLY | O_DIRECT, 0);
     check(b"open direct", fd >= 0, fd)?;
     let mut r = Ok(());
     for p in [Page::Touched, Page::Unfaulted, Page::Zero] {
@@ -129,10 +117,12 @@ fn frame_read(fd: i32, off: i64, want: &[u8], p: Page) -> (R, u64) {
 fn read_into(fd: i32, off: i64, want: &[u8], f: &mut Frame, p: Page) -> R {
     let buf = f.buf.as_mut_ptr();
     if p != Page::Touched {
-        let m = sys_madvise(buf as u64, LEN as u64, MADV_DONTNEED);
+        // SAFETY: the buffer is on this stack, borrowed through `f` alone, and
+        // page-aligned: it becomes zeroes
+        let m = unsafe { sys_madvise(buf as u64, LEN as u64, MADV_DONTNEED) };
         check(b"madvise", m == 0, m)?;
         let mut v = [0u8; LEN / PAGE];
-        let m = sys_mincore(buf as u64, LEN as u64, v.as_mut_ptr());
+        let m = sys_mincore(buf as u64, LEN as u64, &mut v);
         check(b"mincore", m == 0, m)?;
         check(b"zapped", v.iter().all(|&b| b & 1 == 0), i64::from(v[0]))?;
     }
@@ -143,7 +133,8 @@ fn read_into(fd: i32, off: i64, want: &[u8], f: &mut Frame, p: Page) -> R {
             check(b"zero page", b == 0, i64::from(b))?;
         }
     }
-    let n = sys_pread64(fd, buf, LEN as u64, off);
+    // SAFETY: `f.buf`, whose page state a reference would not change
+    let n = sys_pread64(fd, unsafe { Span::new(buf, LEN) }, off);
     check(b"direct read", n == LEN as i64, n)?;
     check(b"canary below", intact(&f.lo, CANARY), p as i64)?;
     check(b"canary above", intact(&f.hi, CANARY), p as i64)?;

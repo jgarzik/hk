@@ -21,6 +21,7 @@
 //!   in some node (printed after the CPUs came up)
 
 use crate::helpers::{print, print_num, println};
+use hk_syscall::Anon;
 use hk_syscall::{
     O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY, sys_close, sys_exit, sys_fork, sys_lseek, sys_open,
     sys_read, sys_setresuid, sys_syslog, sys_wait4, sys_write,
@@ -41,9 +42,9 @@ const EACCES: i64 = -13;
 const TEXT: &[u8] = b"hk kmsg test record 4711";
 
 pub fn run_tests() {
-    let fd = sys_open(b"/dev/kmsg\0".as_ptr(), O_RDWR | O_NONBLOCK, 0) as i32;
+    let fd = sys_open(c"/dev/kmsg", O_RDWR | O_NONBLOCK, 0) as i32;
     if fd < 0 {
-        report(b"KMSG_WRITE_READ", b"open", fd as i64);
+        report(b"KMSG_WRITE_READ", b"open", i64::from(fd));
         return;
     }
     write_read(fd);
@@ -58,28 +59,27 @@ pub fn run_tests() {
 
 fn syslog_partial() {
     let n = b"KMSG_SYSLOG_PARTIAL";
-    static mut BIG: [u8; 1 << 17] = [0; 1 << 17];
-    // SAFETY: the boot tester is single-threaded here
-    let big = unsafe { &mut *core::ptr::addr_of_mut!(BIG) };
+    let mut mem = Anon::new(1 << 17).expect("mmap");
+    let big = mem.bytes_mut(0, 1 << 17);
     // Read what is unread (READ waits only when nothing is)
-    while sys_syslog(SYSLOG_ACTION_SIZE_UNREAD, core::ptr::null_mut(), 0) > 0 {
-        if sys_syslog(SYSLOG_ACTION_READ, big.as_mut_ptr(), big.len() as i32) <= 0 {
+    while sys_syslog(SYSLOG_ACTION_SIZE_UNREAD, None::<&mut [u8]>) > 0 {
+        if sys_syslog(SYSLOG_ACTION_READ, &mut *big) <= 0 {
             return report(n, b"drain", 0);
         }
     }
     let line = b"<6>hk kmsg partial record 0815\n";
-    let fd = sys_open(b"/dev/kmsg\0".as_ptr(), O_WRONLY, 0);
-    let w = sys_write(fd as u64, line.as_ptr(), line.len() as u64);
+    let fd = sys_open(c"/dev/kmsg", O_WRONLY, 0);
+    let w = sys_write(fd as u64, line);
     sys_close(fd as u64);
     if w != line.len() as i64 {
         return report(n, b"write", w);
     }
     let mut head = [0u8; 16];
-    let a = sys_syslog(SYSLOG_ACTION_READ, head.as_mut_ptr(), 16);
+    let a = sys_syslog(SYSLOG_ACTION_READ, &mut head);
     if a != 16 || head[0] != b'<' {
         return report(n, b"short read", a);
     }
-    let b = sys_syslog(SYSLOG_ACTION_READ, big.as_mut_ptr(), big.len() as i32);
+    let b = sys_syslog(SYSLOG_ACTION_READ, &mut *big);
     if b <= 0 || !find(&big[..b as usize], b"hk kmsg partial record 0815\n") {
         return report(n, b"rest", b);
     }
@@ -93,29 +93,29 @@ fn restrict() {
         if sys_setresuid(65534, 65534, 65534) != 0 {
             sys_exit(1);
         }
-        let r = sys_open(b"/dev/kmsg\0".as_ptr(), O_RDONLY, 0);
+        let r = sys_open(c"/dev/kmsg", O_RDONLY, 0);
         if r != EPERM {
             sys_exit(2);
         }
         // Write-only is not restricted, but the node is 0644 root
-        let w = sys_open(b"/dev/kmsg\0".as_ptr(), O_WRONLY, 0);
+        let w = sys_open(c"/dev/kmsg", O_WRONLY, 0);
         if w != EACCES {
             sys_exit(3);
         }
         let mut b = [0u8; 64];
-        if sys_syslog(SYSLOG_ACTION_READ_ALL, b.as_mut_ptr(), 64) != EPERM {
+        if sys_syslog(SYSLOG_ACTION_READ_ALL, &mut b) != EPERM {
             sys_exit(4);
         }
-        if sys_syslog(SYSLOG_ACTION_SIZE_UNREAD, core::ptr::null_mut(), 0) != EPERM {
+        if sys_syslog(SYSLOG_ACTION_SIZE_UNREAD, None::<&mut [u8]>) != EPERM {
             sys_exit(5);
         }
-        if sys_syslog(SYSLOG_ACTION_SIZE_BUFFER, core::ptr::null_mut(), 0) != EPERM {
+        if sys_syslog(SYSLOG_ACTION_SIZE_BUFFER, None::<&mut [u8]>) != EPERM {
             sys_exit(6);
         }
         sys_exit(0);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let step = if st & 0x7f == 0 {
         (st >> 8) & 0xff
     } else {
@@ -124,7 +124,7 @@ fn restrict() {
     report(
         b"KMSG_RESTRICT",
         if step == 0 { b"" } else { b"step" },
-        step as i64,
+        i64::from(step),
     );
 }
 
@@ -157,12 +157,12 @@ fn write_read(fd: i32) {
     // for continuation, unseen by readers)
     msg[3 + TEXT.len()] = b'\n';
     let len = 4 + TEXT.len();
-    let w = sys_write(fd as u64, msg.as_ptr(), len as u64);
+    let w = sys_write(fd as u64, &msg[..len]);
     if w != len as i64 {
         return report(n, b"write", w);
     }
     let mut buf = [0u8; 512];
-    let r = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let r = sys_read(fd as u64, &mut buf);
     if r <= 0 {
         return report(n, b"read", r);
     }
@@ -174,7 +174,7 @@ fn write_read(fd: i32) {
     if !rec.starts_with(b"13,") || !rec.ends_with(&tail[..TEXT.len() + 2]) {
         return report(n, b"record", r);
     }
-    let again = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let again = sys_read(fd as u64, &mut buf);
     if again != EAGAIN {
         return report(n, b"not EAGAIN at end", again);
     }
@@ -185,11 +185,11 @@ fn facility(fd: i32) {
     let n = b"KMSG_FACILITY";
     sys_lseek(fd, 0, SEEK_END);
     let msg = b"<256>hk kmsg facility\n";
-    if sys_write(fd as u64, msg.as_ptr(), msg.len() as u64) != msg.len() as i64 {
+    if sys_write(fd as u64, msg) != msg.len() as i64 {
         return report(n, b"write", 0);
     }
     let mut buf = [0u8; 256];
-    let r = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let r = sys_read(fd as u64, &mut buf);
     if r <= 0 || !buf.starts_with(b"256,") {
         return report(n, b"pri", r);
     }
@@ -202,7 +202,7 @@ fn seek(fd: i32) {
         return report(n, b"seek set", 0);
     }
     let mut small = [0u8; 4];
-    let r = sys_read(fd as u64, small.as_mut_ptr(), 4);
+    let r = sys_read(fd as u64, &mut small);
     if r != EINVAL {
         return report(n, b"small read not EINVAL", r);
     }
@@ -219,14 +219,13 @@ fn seek(fd: i32) {
 
 fn syslog() {
     let n = b"KMSG_SYSLOG";
-    static mut BUF: [u8; 1 << 17] = [0; 1 << 17];
-    // SAFETY: the boot tester is single-threaded here
-    let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
-    let size = sys_syslog(SYSLOG_ACTION_SIZE_BUFFER, core::ptr::null_mut(), 0);
+    let mut mem = Anon::new(1 << 17).expect("mmap");
+    let buf = mem.bytes_mut(0, 1 << 17);
+    let size = sys_syslog(SYSLOG_ACTION_SIZE_BUFFER, None::<&mut [u8]>);
     if size <= 0 {
         return report(n, b"size buffer", size);
     }
-    let r = sys_syslog(SYSLOG_ACTION_READ_ALL, buf.as_mut_ptr(), buf.len() as i32);
+    let r = sys_syslog(SYSLOG_ACTION_READ_ALL, &mut *buf);
     if r <= 0 {
         return report(n, b"read all", r);
     }
@@ -246,18 +245,18 @@ fn numa_cpus() {
         return;
     }
     let mut mask = [0u64; 4];
-    let n = hk_syscall::sys_sched_getaffinity(0, 32, mask.as_mut_ptr().cast());
+    let n = hk_syscall::sys_sched_getaffinity(0, &mut mask);
     let online: i64 = if n > 0 {
         mask.iter().map(|m| i64::from(m.count_ones())).sum()
     } else {
         -1
     };
-    let fd = sys_open(b"/dev/kmsg\0".as_ptr(), O_RDONLY | O_NONBLOCK, 0) as i32;
+    let fd = sys_open(c"/dev/kmsg", O_RDONLY | O_NONBLOCK, 0) as i32;
     let mut cpus = 0;
     let mut nodes = 0;
     let mut rec = [0u8; 1024];
     loop {
-        let r = sys_read(fd as u64, rec.as_mut_ptr(), rec.len() as u64);
+        let r = sys_read(fd as u64, &mut rec);
         if r <= 0 {
             break;
         }

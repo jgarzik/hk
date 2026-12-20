@@ -13,10 +13,13 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 use alloc::sync::{Arc, Weak};
 
+use crate::mm::page::PAGE_SHIFT;
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
 use crate::sysctl::range;
@@ -28,11 +31,18 @@ const GID_MAX: i64 = 0x7fff_ffff;
 const PROT_SOCK: i64 = 1024;
 /// MAX_TCP_SYNCNT
 const MAX_SYNCNT: i64 = 127;
+/// Linux tcp_min_rcvbuf
+const TCP_MIN_RCVBUF: i64 = 4096;
 
 /// Per-namespace values
 pub struct NetSysctl {
     /// ping_group_range as (high << 32) | low
     ping_group: AtomicU64,
+    /// Forwarded packets keep to learned path MTUs (Linux
+    /// sysctl_ip_fwd_use_pmtu) and take their priority from their TOS
+    /// (sysctl_ip_fwd_update_priority)
+    ip_fwd_use_pmtu: AtomicU8,
+    ip_fwd_update_priority: AtomicU8,
     pub icmp_echo_ignore_all: AtomicU8,
     pub icmp_echo_ignore_bcast: AtomicU8,
     /// icmp_ratelimit in ms
@@ -40,7 +50,16 @@ pub struct NetSysctl {
     pub icmp_ratemask: AtomicI32,
     pub icmp_msgs_per_sec: AtomicI32,
     pub icmp_msgs_burst: AtomicI32,
+    /// Below this receive RTT (us) the receive buffer grows less
+    pub tcp_rcvbuf_low_rtt: AtomicI32,
+    /// connect() may pick a TIME_WAIT entry's tuple again: 0 never, 1
+    /// always, 2 over loopback
+    pub tcp_tw_reuse: AtomicU8,
+    /// How old (ms) the entry must be for that
+    pub tcp_tw_reuse_delay: AtomicU32,
     pub tcp_syn_retries: AtomicU8,
+    /// SYN timeouts without backoff, on top of tcp_syn_retries
+    pub tcp_syn_linear_timeouts: AtomicU8,
     pub tcp_synack_retries: AtomicU8,
     /// SYN cookies: 0 never, 1 when the SYN queue is full, 2 always
     pub tcp_syncookies: AtomicU8,
@@ -54,6 +73,15 @@ pub struct NetSysctl {
     /// (0: never paused; Linux sysctl_tcp_fastopen_blackhole_timeout)
     pub tcp_fastopen_blackhole_timeout: AtomicI32,
     pub tcp_retries2: AtomicU8,
+    /// tcp_retries1: timeouts after which the path is suspected
+    pub tcp_retries1: AtomicU8,
+    /// Path MTU probing (`net/tcp/mtup.rs`); the interval in seconds
+    pub tcp_mtu_probing: AtomicU8,
+    pub tcp_base_mss: AtomicI32,
+    pub tcp_min_snd_mss: AtomicI32,
+    pub tcp_mtu_probe_floor: AtomicI32,
+    pub tcp_probe_threshold: AtomicI32,
+    pub tcp_probe_interval: AtomicI32,
     /// tcp_fin_timeout in seconds
     pub tcp_fin_timeout: AtomicI32,
     pub tcp_window_scaling: AtomicU8,
@@ -91,6 +119,16 @@ pub struct NetSysctl {
     pub tcp_frto: AtomicU8,
     /// tcp_min_rtt_wlen: the windowed minimum RTT's window, s
     pub tcp_min_rtt_wlen: AtomicI32,
+    /// tcp_limit_output_bytes: what a socket may have in this host's
+    /// queues
+    pub tcp_limit_output_bytes: AtomicI32,
+    /// tcp_autocorking: small sends wait for what is in those queues
+    pub tcp_autocorking: AtomicU8,
+    /// SACK compression: ACKs held back at most, and for how long, as a
+    /// share of the RTT and in ns
+    pub tcp_comp_sack_nr: AtomicU8,
+    pub tcp_comp_sack_rtt_percent: AtomicI32,
+    pub tcp_comp_sack_delay_ns: AtomicU64,
     /// tcp_slow_start_after_idle (RFC 2861 window validation)
     pub tcp_slow_start_after_idle: AtomicU8,
     /// tcp_orphan_retries: an orphan's retransmissions (0: 8 while its
@@ -120,13 +158,19 @@ impl Default for NetSysctl {
         Self {
             // "1 0": nobody may create ping sockets
             ping_group: AtomicU64::new(1),
+            ip_fwd_use_pmtu: AtomicU8::new(0),
+            ip_fwd_update_priority: AtomicU8::new(1),
             icmp_echo_ignore_all: AtomicU8::new(0),
             icmp_echo_ignore_bcast: AtomicU8::new(1),
             icmp_ratelimit: AtomicI32::new(1000),
             icmp_ratemask: AtomicI32::new(0x1818),
-            icmp_msgs_per_sec: AtomicI32::new(1000),
-            icmp_msgs_burst: AtomicI32::new(50),
+            icmp_msgs_per_sec: AtomicI32::new(10_000),
+            icmp_msgs_burst: AtomicI32::new(10_000),
+            tcp_rcvbuf_low_rtt: AtomicI32::new(1000),
+            tcp_tw_reuse: AtomicU8::new(2),
+            tcp_tw_reuse_delay: AtomicU32::new(1000),
             tcp_syn_retries: AtomicU8::new(6),
+            tcp_syn_linear_timeouts: AtomicU8::new(4),
             tcp_synack_retries: AtomicU8::new(5),
             // Linux tcp_sk_init
             tcp_syncookies: AtomicU8::new(1),
@@ -136,6 +180,13 @@ impl Default for NetSysctl {
             // Linux tcp_sk_init (since 5.14)
             tcp_fastopen_blackhole_timeout: AtomicI32::new(0),
             tcp_retries2: AtomicU8::new(15),
+            tcp_retries1: AtomicU8::new(3),
+            tcp_mtu_probing: AtomicU8::new(0),
+            tcp_base_mss: AtomicI32::new(1024),
+            tcp_min_snd_mss: AtomicI32::new(48),
+            tcp_mtu_probe_floor: AtomicI32::new(48),
+            tcp_probe_threshold: AtomicI32::new(8),
+            tcp_probe_interval: AtomicI32::new(600),
             tcp_fin_timeout: AtomicI32::new(60),
             tcp_window_scaling: AtomicU8::new(1),
             tcp_timestamps: AtomicU8::new(1),
@@ -163,6 +214,11 @@ impl Default for NetSysctl {
             tcp_keepalive_probes: AtomicU8::new(9),
             tcp_frto: AtomicU8::new(2),
             tcp_min_rtt_wlen: AtomicI32::new(300),
+            tcp_limit_output_bytes: AtomicI32::new(4 << 20),
+            tcp_autocorking: AtomicU8::new(1),
+            tcp_comp_sack_nr: AtomicU8::new(44),
+            tcp_comp_sack_rtt_percent: AtomicI32::new(33),
+            tcp_comp_sack_delay_ns: AtomicU64::new(1_000_000),
             tcp_slow_start_after_idle: AtomicU8::new(1),
             tcp_orphan_retries: AtomicU8::new(0),
             tcp_ca: AtomicU8::new(crate::net::tcp::cong::DEFAULT as u8),
@@ -180,6 +236,29 @@ impl Default for NetSysctl {
 }
 
 impl NetSysctl {
+    /// The initial namespace's largest TCP buffers, 1/128 of memory each
+    /// within 4 MB to send and 32 MB to receive (Linux tcp_init)
+    pub fn tcp_init(&self) {
+        let limit = crate::FRAME_ALLOCATOR.buffer_pages() << (PAGE_SHIFT - 7);
+        let wmem = limit.clamp(64 << 10, 4 << 20);
+        let rmem = limit.clamp(128 << 10, 32 << 20);
+        self.tcp_wmem[2].store(wmem as i32, Ordering::Relaxed);
+        self.tcp_rmem[2].store(rmem as i32, Ordering::Relaxed);
+    }
+
+    /// What a new namespace takes over from the initial one, `init`
+    /// (Linux tcp_sk_init)
+    pub fn inherit(&self, init: &Self) {
+        for (new, old) in [
+            (&self.tcp_rmem, &init.tcp_rmem),
+            (&self.tcp_wmem, &init.tcp_wmem),
+        ] {
+            for (n, o) in new.iter().zip(old) {
+                n.store(o.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+        }
+    }
+
     /// (low, high) of ping_group_range
     pub fn ping_group(&self) -> (u32, u32) {
         let v = self.ping_group.load(Ordering::Acquire);
@@ -189,6 +268,14 @@ impl NetSysctl {
     fn set_ping_group(&self, lo: u32, hi: u32) {
         self.ping_group
             .store((u64::from(hi) << 32) | u64::from(lo), Ordering::Release);
+    }
+
+    pub fn ip_fwd_use_pmtu(&self) -> bool {
+        self.ip_fwd_use_pmtu.load(Ordering::Relaxed) != 0
+    }
+
+    pub fn ip_fwd_update_priority(&self) -> bool {
+        self.ip_fwd_update_priority.load(Ordering::Relaxed) != 0
     }
 
     pub fn icmp_echo_ignore_all(&self) -> bool {
@@ -560,9 +647,10 @@ fn mem3_show(m: &[AtomicI32; 3]) -> Vec<i64> {
 
 /// tcp_rmem / tcp_wmem: three integers, each at least 1 (Linux
 /// proc_dointvec_minmax, extra1 SYSCTL_ONE)
-fn mem3_store(m: &[AtomicI32; 3], v: &[i64]) -> Result<(), KernelError> {
+/// tcp_rmem and tcp_wmem, each at least `min`
+fn mem3_store(m: &[AtomicI32; 3], v: &[i64], min: i64) -> Result<(), KernelError> {
     for &x in v {
-        range(x, 1, INT_MAX)?;
+        range(x, min, INT_MAX)?;
     }
     for (a, &x) in m.iter().zip(v) {
         a.store(x as i32, Ordering::Relaxed);
@@ -681,6 +769,20 @@ pub static CTLS: &[NetCtl] = &[
         text: None,
     },
     NetCtl {
+        path: "net/ipv4/tcp_syn_linear_timeouts",
+        mode: 0o644,
+        global: false,
+        show: |n| get_u8(n, |s| &s.tcp_syn_linear_timeouts),
+        store: |n, v| {
+            range(v[0], 0, MAX_SYNCNT)?;
+            n.sysctl
+                .tcp_syn_linear_timeouts
+                .store(v[0] as u8, Ordering::Relaxed);
+            Ok(())
+        },
+        text: None,
+    },
+    NetCtl {
         path: "net/ipv4/tcp_synack_retries",
         mode: 0o644,
         global: false,
@@ -740,6 +842,70 @@ pub static CTLS: &[NetCtl] = &[
                 Ok(())
             },
         }),
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_retries1",
+        mode: 0o644,
+        global: false,
+        show: |n| get_u8(n, |s| &s.tcp_retries1),
+        store: |n, v| set_u8(n, |s| &s.tcp_retries1, v),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_mtu_probing",
+        mode: 0o644,
+        global: false,
+        show: |n| get_u8(n, |s| &s.tcp_mtu_probing),
+        store: |n, v| set_u8(n, |s| &s.tcp_mtu_probing, v),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_base_mss",
+        mode: 0o644,
+        global: false,
+        show: |n| get_i32(n, |s| &s.tcp_base_mss),
+        store: |n, v| set_int(n, |s| &s.tcp_base_mss, v, i64::from(i32::MIN), INT_MAX),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_min_snd_mss",
+        mode: 0o644,
+        global: false,
+        show: |n| get_i32(n, |s| &s.tcp_min_snd_mss),
+        store: |n, v| set_int(n, |s| &s.tcp_min_snd_mss, v, 48, 65535),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_mtu_probe_floor",
+        mode: 0o644,
+        global: false,
+        show: |n| get_i32(n, |s| &s.tcp_mtu_probe_floor),
+        store: |n, v| set_int(n, |s| &s.tcp_mtu_probe_floor, v, 48, 65535),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_probe_threshold",
+        mode: 0o644,
+        global: false,
+        show: |n| get_i32(n, |s| &s.tcp_probe_threshold),
+        store: |n, v| {
+            set_int(
+                n,
+                |s| &s.tcp_probe_threshold,
+                v,
+                i64::from(i32::MIN),
+                INT_MAX,
+            )
+        },
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_probe_interval",
+        mode: 0o644,
+        global: false,
+        show: |n| get_i32(n, |s| &s.tcp_probe_interval),
+        store: |n, v| set_int(n, |s| &s.tcp_probe_interval, v, 0, 4_294_967),
+        text: None,
     },
     NetCtl {
         path: "net/ipv4/tcp_retries2",
@@ -843,7 +1009,7 @@ pub static CTLS: &[NetCtl] = &[
         mode: 0o644,
         global: false,
         show: |n| mem3_show(&n.sysctl.tcp_rmem),
-        store: |n, v| mem3_store(&n.sysctl.tcp_rmem, v),
+        store: |n, v| mem3_store(&n.sysctl.tcp_rmem, v, TCP_MIN_RCVBUF),
         text: None,
     },
     NetCtl {
@@ -851,7 +1017,7 @@ pub static CTLS: &[NetCtl] = &[
         mode: 0o644,
         global: false,
         show: |n| mem3_show(&n.sysctl.tcp_wmem),
-        store: |n, v| mem3_store(&n.sysctl.tcp_wmem, v),
+        store: |n, v| mem3_store(&n.sysctl.tcp_wmem, v, 1),
         text: None,
     },
     NetCtl {
@@ -862,6 +1028,45 @@ pub static CTLS: &[NetCtl] = &[
         store: |n, v| {
             range(v[0], 0, 31)?;
             n.sysctl.tcp_app_win.store(v[0] as u8, Ordering::Relaxed);
+            Ok(())
+        },
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_rcvbuf_low_rtt",
+        mode: 0o644,
+        global: false,
+        show: |n| get_i32(n, |s| &s.tcp_rcvbuf_low_rtt),
+        store: |n, v| set_int(n, |s| &s.tcp_rcvbuf_low_rtt, v, 0, INT_MAX),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_tw_reuse",
+        mode: 0o644,
+        global: false,
+        show: |n| get_u8(n, |s| &s.tcp_tw_reuse),
+        store: |n, v| {
+            range(v[0], 0, 2)?;
+            n.sysctl.tcp_tw_reuse.store(v[0] as u8, Ordering::Relaxed);
+            Ok(())
+        },
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_tw_reuse_delay",
+        mode: 0o644,
+        global: false,
+        show: |n| {
+            vec![i64::from(
+                n.sysctl.tcp_tw_reuse_delay.load(Ordering::Relaxed),
+            )]
+        },
+        store: |n, v| {
+            // Linux tcp_tw_reuse_delay_max: TCP_PAWS_MSL
+            range(v[0], 1, 60_000)?;
+            n.sysctl
+                .tcp_tw_reuse_delay
+                .store(v[0] as u32, Ordering::Relaxed);
             Ok(())
         },
         text: None,
@@ -928,6 +1133,59 @@ pub static CTLS: &[NetCtl] = &[
         global: false,
         show: |n| get_i32(n, |s| &s.tcp_min_rtt_wlen),
         store: |n, v| set_int(n, |s| &s.tcp_min_rtt_wlen, v, 0, 86400),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_autocorking",
+        mode: 0o644,
+        global: false,
+        show: |n| get_u8(n, |s| &s.tcp_autocorking),
+        store: |n, v| set_bool(n, |s| &s.tcp_autocorking, v),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_limit_output_bytes",
+        mode: 0o644,
+        global: false,
+        show: |n| get_i32(n, |s| &s.tcp_limit_output_bytes),
+        store: |n, v| {
+            set_int(
+                n,
+                |s| &s.tcp_limit_output_bytes,
+                v,
+                i64::from(i32::MIN),
+                INT_MAX,
+            )
+        },
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_comp_sack_nr",
+        mode: 0o644,
+        global: false,
+        show: |n| get_u8(n, |s| &s.tcp_comp_sack_nr),
+        store: |n, v| set_u8(n, |s| &s.tcp_comp_sack_nr, v),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_comp_sack_rtt_percent",
+        mode: 0o644,
+        global: false,
+        show: |n| get_i32(n, |s| &s.tcp_comp_sack_rtt_percent),
+        store: |n, v| set_int(n, |s| &s.tcp_comp_sack_rtt_percent, v, 1, 1000),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_comp_sack_delay_ns",
+        mode: 0o644,
+        global: false,
+        show: |n| vec![n.sysctl.tcp_comp_sack_delay_ns.load(Ordering::Relaxed) as i64],
+        store: |n, v| {
+            let ns = v.first().and_then(|&v| u64::try_from(v).ok());
+            let ns = ns.ok_or(KernelError::InvalidArgument)?;
+            n.sysctl.tcp_comp_sack_delay_ns.store(ns, Ordering::Relaxed);
+            Ok(())
+        },
         text: None,
     },
     NetCtl {
@@ -1023,6 +1281,22 @@ pub static CTLS: &[NetCtl] = &[
         text: None,
     },
     NetCtl {
+        path: "net/ipv4/ip_forward_use_pmtu",
+        mode: 0o644,
+        global: false,
+        show: |n| get_u8(n, |s| &s.ip_fwd_use_pmtu),
+        store: |n, v| set_u8(n, |s| &s.ip_fwd_use_pmtu, v),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/ip_forward_update_priority",
+        mode: 0o644,
+        global: false,
+        show: |n| get_u8(n, |s| &s.ip_fwd_update_priority),
+        store: |n, v| set_bool(n, |s| &s.ip_fwd_update_priority, v),
+        text: None,
+    },
+    NetCtl {
         path: "net/ipv4/ipfrag_high_thresh",
         mode: 0o644,
         global: false,
@@ -1068,7 +1342,7 @@ pub static CTLS: &[NetCtl] = &[
         mode: 0o644,
         global: false,
         show: |n| get_i32(n, |s| &s.unix_max_dgram_qlen),
-        store: |n, v| set_int(n, |s| &s.unix_max_dgram_qlen, v, INT_MIN, INT_MAX),
+        store: |n, v| set_int(n, |s| &s.unix_max_dgram_qlen, v, 0, INT_MAX),
         text: None,
     },
 ];

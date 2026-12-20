@@ -40,6 +40,7 @@
 //! under RTNL) is changed under RTNL, which device promiscuity changes
 //! need: RTNL -> `mclist`.
 
+pub(crate) mod diag;
 mod fanout;
 mod opts;
 mod rcv;
@@ -56,18 +57,19 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use crate::net::device::NetDevice;
+use crate::net::device::{ARPHRD_ETHER, NetDevice};
 use crate::net::ethernet::{ETH_ALEN, ETH_HLEN};
 use crate::net::msg::{MSG_DONTWAIT, MSG_ERRQUEUE, MSG_PEEK, MSG_TRUNC};
 use crate::net::msg::{RecvMsg, SendMsg};
+use crate::net::skb::data::MAX_SKB_FRAGS;
 use crate::net::skb::{NET_SKB_PAD, SkBuff};
 use crate::net::sock::Sock;
+use crate::net::sockcm::SockCm;
 use crate::net::socket::{
     AF_PACKET, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_DGRAM, SOCK_RAW,
 };
 use crate::util::error::KernelError;
 
-pub(crate) use rcv::walk_diag;
 pub use rcv::{PacketTable, PktCb, proc_net_packet, tap};
 
 /// All protocols (ETH_P_ALL, host order)
@@ -77,7 +79,6 @@ const ETH_P_802_3: u16 = 0x0001;
 const ETH_P_802_2: u16 = 0x0004;
 /// VLAN tag EtherTypes (a tagged frame may be 4 bytes over the MTU)
 const ETH_P_8021Q: u16 = 0x8100;
-const ETH_P_8021AD: u16 = 0x88a8;
 const VLAN_HLEN: usize = 4;
 
 /// sizeof(struct sockaddr_ll) and offsetof(sll_addr)
@@ -519,25 +520,48 @@ impl PacketSock {
         })
     }
 
-    /// Build the frame of a send (link header for SOCK_DGRAM)
+    /// Build the frame of a send (link header for SOCK_DGRAM), the first
+    /// `hdr_len` bytes of `data` in one piece (Linux packet_alloc_skb)
     fn build(
         &self,
         dev: &NetDevice,
         proto: u16,
         addr: Option<[u8; 8]>,
         data: &[u8],
+        hdr_len: u16,
     ) -> Result<alloc::boxed::Box<SkBuff>, KernelError> {
-        let mut skb = SkBuff::alloc(NET_SKB_PAD, data.len() + ETH_HLEN, Gfp::KERNEL)
-            .ok_or(KernelError::NoBufferSpace)?;
-        if self.sk.stype == SOCK_DGRAM {
+        let nobufs = KernelError::NoBufferSpace;
+        let (head, rest) = data.split_at(linear(data.len(), hdr_len.into()));
+        let mut skb =
+            SkBuff::alloc(NET_SKB_PAD, ETH_HLEN + head.len(), Gfp::KERNEL).ok_or(nobufs)?;
+        let dgram = self.sk.stype == SOCK_DGRAM;
+        if dgram {
             skb.reserve(ETH_HLEN);
-            skb.put_slice(data).ok_or(KernelError::NoBufferSpace)?;
+        }
+        skb.put_slice(head).ok_or(nobufs)?;
+        if dgram {
             eth_hard_header(&mut skb, dev, proto, addr, data.len())?;
-        } else {
-            skb.put_slice(data).ok_or(KernelError::NoBufferSpace)?;
+        }
+        let frags = &crate::task::percpu::current().task_frag;
+        if !frags.with(|f| skb.append_frags(f, rest)) {
+            return Err(nobufs);
         }
         Ok(skb)
     }
+}
+
+/// How many bytes of a frame of `len` go into the skb's head, which is
+/// one contiguous block: all if that is less than a page ("Don't bother
+/// with paged skb"), else the headers, `hint` bytes if the sender said so
+/// (hdr_len), and what fragments of a page each could not hold, the first
+/// of them perhaps the rest of one begun
+fn linear(len: usize, hint: usize) -> usize {
+    const PAGE: usize = 4096;
+    if NET_SKB_PAD + ETH_HLEN + len < PAGE {
+        return len;
+    }
+    let over = len.saturating_sub((MAX_SKB_FRAGS - 1) * PAGE);
+    hint.max(ETH_HLEN).max(over).min(len)
 }
 
 /// Linux eth_header: destination from `addr` (if missing: zero on
@@ -567,33 +591,26 @@ fn eth_hard_header(
     Ok(())
 }
 
-/// A frame over the MTU may carry an 802.1Q tag (Linux
-/// packet_extra_vlan_len_allowed, Ethernet devices)
-fn extra_vlan_allowed(frame: &[u8]) -> bool {
-    frame.get(12..14) == Some(&ETH_P_8021Q.to_be_bytes()[..])
+/// A frame over the MTU may carry an 802.1Q tag on an Ethernet device
+/// (Linux packet_extra_vlan_len_allowed; not 802.1AD)
+fn extra_vlan_allowed(dev: &NetDevice, frame: &[u8]) -> bool {
+    dev.link().dev_type == ARPHRD_ETHER && frame.get(12..14) == Some(&ETH_P_8021Q.to_be_bytes()[..])
 }
 
-/// Largest send (Linux packet_snd: MTU plus the link header for
-/// SOCK_RAW, plus a VLAN tag for tagged frames)
-fn check_len(stype: i32, mtu: usize, data: &[u8]) -> Result<(), KernelError> {
-    let reserve = if stype == SOCK_RAW { ETH_HLEN } else { 0 };
-    if data.len() > mtu + reserve + VLAN_HLEN {
-        return Err(KernelError::MessageTooLong);
+impl crate::net::wmem::SkbSock for PacketSock {
+    fn sk(&self) -> &Sock {
+        &self.sk
     }
-    if stype == SOCK_RAW && data.len() < ETH_HLEN {
-        return Err(KernelError::InvalidArgument);
+}
+
+impl PacketSock {
+    /// A reference to itself, for the skbs it sends
+    fn arc(&self) -> Result<Arc<Self>, KernelError> {
+        self.me
+            .get()
+            .and_then(alloc::sync::Weak::upgrade)
+            .ok_or(KernelError::NoBufferSpace)
     }
-    if data.len() > mtu + reserve {
-        let ty = if stype == SOCK_RAW {
-            u16::from_be_bytes([data[12], data[13]])
-        } else {
-            0
-        };
-        if ty != ETH_P_8021Q && ty != ETH_P_8021AD {
-            return Err(KernelError::MessageTooLong);
-        }
-    }
-    Ok(())
 }
 
 impl ProtoOps for PacketSock {
@@ -630,7 +647,7 @@ impl ProtoOps for PacketSock {
         self.rxq.clear();
         self.sk.purge_err();
         // Linux packet_release's sock_put: the last reference
-        self.sk.inuse_end();
+        self.sk.free();
     }
 
     /// Linux packet_bind: a sockaddr_ll
@@ -671,7 +688,7 @@ impl ProtoOps for PacketSock {
     /// has a filled frame
     fn poll(&self) -> u16 {
         fanout::try_clear_pressure(self);
-        let mut mask = self.rxq.poll(&self.sk);
+        let mut mask = self.rxq.poll(&self.sk, self.sk.writable());
         if self.ring_readable() {
             mask |= crate::io::poll::POLLIN | crate::io::poll::POLLRDNORM;
         }
@@ -707,11 +724,12 @@ impl ProtoOps for PacketSock {
         ring::map_page(self, idx)
     }
 
-    /// SIOCINQ: length of the next frame; SIOCOUTQ: nothing is queued
+    /// SIOCINQ: length of the next frame; SIOCOUTQ: bytes of frames in
+    /// flight
     fn ioctl(&self, cmd: u32, arg: u64) -> Result<i64, KernelError> {
         let v = match cmd {
             SIOCINQ => self.rxq.inq(),
-            SIOCOUTQ => 0,
+            SIOCOUTQ => self.sk.wmem(),
             _ => return Err(KernelError::NotTty),
         };
         crate::uaccess::ioctl_read(arg, || Ok(v as i32))
@@ -758,6 +776,7 @@ impl ProtoOps for PacketSock {
         if !dev.is_up() {
             return Err(KernelError::NetworkDown);
         }
+        let sockc = SockCm::parse(&self.sk, &m.control)?;
         let total = m.data.len();
         // Linux packet_snd_vnet_parse: the header first
         let vnet = self.vnet_hdr_len();
@@ -783,25 +802,27 @@ impl ProtoOps for PacketSock {
         if len > max_len {
             return Err(KernelError::MessageTooLong);
         }
-        let mut data = m.data.take_at(vnet, len)?;
-        if gso {
-            if self.sk.stype == SOCK_RAW && data.len() < ETH_HLEN {
-                return Err(KernelError::InvalidArgument);
-            }
-        } else {
-            check_len(self.sk.stype, mtu, &data)?;
+        self.sk.wmem_wait(flags & MSG_DONTWAIT != 0)?;
+        let data = m.data.take_at(vnet, len)?;
+        // dev_validate_header: a whole Ethernet header
+        let raw = self.sk.stype == SOCK_RAW;
+        if raw && len < ETH_HLEN {
+            return Err(KernelError::InvalidArgument);
         }
+        let mut skb = self.build(&dev, proto, addr, &data, hdr.hdr_len)?;
         if vnet != 0 {
-            vnet::to_frame(&hdr, &mut data)?;
+            vnet::to_skb(&hdr, &mut skb)?;
         }
-        if gso {
-            // hk transmits frames unsegmented; enforce device MTU after vnet validation
-            check_len(self.sk.stype, mtu, &data)?;
+        let reserve = if raw { ETH_HLEN } else { 0 };
+        if !gso && len > mtu + reserve && !extra_vlan_allowed(&dev, skb.head()) {
+            return Err(KernelError::MessageTooLong);
         }
-        let mut skb = self.build(&dev, proto, addr, &data)?;
-        skb.protocol = self.tx_protocol(proto, skb.data());
+        skb.protocol = self.tx_protocol(proto, skb.head());
         skb.dev = Some(dev);
         skb.owner = self.id();
+        skb.mark = sockc.mark;
+        skb.priority = sockc.priority;
+        skb.set_owner_w(self.arc()?);
         crate::net::dev::dev_queue_xmit(skb)?;
         Ok(total)
     }

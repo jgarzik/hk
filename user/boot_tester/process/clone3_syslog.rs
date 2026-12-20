@@ -14,9 +14,10 @@ use crate::harness::pass;
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
     CLONE_SIGHAND, PER_LINUX, PERSONALITY_QUERY, SYSLOG_ACTION_CLOSE, SYSLOG_ACTION_CONSOLE_LEVEL,
-    SYSLOG_ACTION_OPEN, SYSLOG_ACTION_SIZE_BUFFER, sys_clone, sys_clone3, sys_exit,
-    sys_personality, sys_syslog, sys_wait4,
+    SYSLOG_ACTION_OPEN, SYSLOG_ACTION_SIZE_BUFFER, Span, sys_clone, sys_exit, sys_personality,
+    sys_syslog, sys_wait4,
 };
+use hk_syscall::{SYS_CLONE3, syscall6};
 
 /// Run all clone3/personality/syslog tests
 pub fn run_tests() {
@@ -33,13 +34,13 @@ pub fn run_tests() {
 /// clone with `flags`: the child (if the kernel made one) exits at once
 /// and is reaped; the result
 fn clone_try(flags: u64) -> i64 {
-    let r = sys_clone(flags, 0, 0, 0, 0);
+    let r = sys_clone(flags, None, None);
     if r == 0 {
         sys_exit(0);
     }
     if r > 0 {
         let mut st = 0i32;
-        sys_wait4(r, &mut st, 0x4000_0000, 0); // __WALL
+        sys_wait4(r, Some(&mut st), 0x4000_0000, None); // __WALL
     }
     r
 }
@@ -91,7 +92,7 @@ fn test_personality_set() {
 
     // Verify it's set
     let new = sys_personality(PERSONALITY_QUERY);
-    if new == PER_LINUX as i64 {
+    if new == i64::from(PER_LINUX) {
         pass(b"PERSONALITY_SET");
     } else {
         print(b"PERSONALITY_SET:FAIL: new personality is ");
@@ -102,7 +103,7 @@ fn test_personality_set() {
 /// Test: syslog() - open and close (no-ops, but should succeed)
 fn test_syslog_open_close() {
     // Open
-    let ret = sys_syslog(SYSLOG_ACTION_OPEN, core::ptr::null_mut(), 0);
+    let ret = sys_syslog(SYSLOG_ACTION_OPEN, None::<&mut [u8]>);
     if ret != 0 {
         print(b"SYSLOG_OPEN:FAIL: returned ");
         print_num(ret);
@@ -110,7 +111,7 @@ fn test_syslog_open_close() {
     }
 
     // Close
-    let ret = sys_syslog(SYSLOG_ACTION_CLOSE, core::ptr::null_mut(), 0);
+    let ret = sys_syslog(SYSLOG_ACTION_CLOSE, None::<&mut [u8]>);
     if ret != 0 {
         print(b"SYSLOG_CLOSE:FAIL: returned ");
         print_num(ret);
@@ -122,7 +123,7 @@ fn test_syslog_open_close() {
 
 /// Test: syslog() - get log buffer size
 fn test_syslog_size_buffer() {
-    let ret = sys_syslog(SYSLOG_ACTION_SIZE_BUFFER, core::ptr::null_mut(), 0);
+    let ret = sys_syslog(SYSLOG_ACTION_SIZE_BUFFER, None::<&mut [u8]>);
     if ret >= 0 {
         pass(b"SYSLOG_SIZE_BUFFER");
     } else {
@@ -134,7 +135,10 @@ fn test_syslog_size_buffer() {
 /// Test: syslog() - set console log level
 fn test_syslog_console_level() {
     // Set level to 4 (warning)
-    let ret = sys_syslog(SYSLOG_ACTION_CONSOLE_LEVEL, core::ptr::null_mut(), 4);
+    // SAFETY: the length is the level; no buffer is used
+    let ret = sys_syslog(SYSLOG_ACTION_CONSOLE_LEVEL, unsafe {
+        Span::new(core::ptr::null_mut(), 4)
+    });
     if ret >= 0 {
         pass(b"SYSLOG_CONSOLE_LEVEL");
     } else {
@@ -145,7 +149,7 @@ fn test_syslog_console_level() {
 
 /// Test: syslog() - invalid type returns EINVAL
 fn test_syslog_invalid_type() {
-    let ret = sys_syslog(99, core::ptr::null_mut(), 0);
+    let ret = sys_syslog(99, None::<&mut [u8]>);
     if ret == -22 {
         // EINVAL
         pass(b"SYSLOG_EINVAL");
@@ -163,19 +167,21 @@ fn test_clone3_big_struct() {
     // 13 words: 104 bytes, past every clone_args version
     let mut a = [0u64; 13];
     a[4] = SIGCHLD; // exit_signal
-    let p = a.as_ptr().cast();
-    let pid = sys_clone3(p, 104);
+    // SAFETY: a fork; the kernel reads 104 bytes of `a`, or refuses the size
+    let clone3 =
+        |a: &[u64; 13], size| unsafe { syscall6(SYS_CLONE3, a.as_ptr() as u64, size, 0, 0, 0, 0) };
+    let pid = clone3(&a, 104);
     if pid == 0 {
         sys_exit(0);
     }
     let mut st = 0i32;
-    let zero_tail_ok = pid > 0 && sys_wait4(pid, &mut st, 0, 0) == pid;
+    let zero_tail_ok = pid > 0 && sys_wait4(pid, Some(&mut st), 0, None) == pid;
     a[12] = 1;
-    let tail = sys_clone3(a.as_ptr().cast(), 104);
+    let tail = clone3(&a, 104);
     if tail == 0 {
         sys_exit(0);
     }
-    let big = sys_clone3(a.as_ptr().cast(), 4097);
+    let big = clone3(&a, 4097);
     if big == 0 {
         sys_exit(0);
     }

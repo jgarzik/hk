@@ -26,8 +26,8 @@ fn in_child(name: &[u8], f: fn() -> u64) {
         sys_exit(f());
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
-    verdict(name, st == 0, st as i64);
+    sys_wait4(pid, Some(&mut st), 0, None);
+    verdict(name, st == 0, i64::from(st));
 }
 
 /// init's 0/1/2 are the console character device
@@ -42,7 +42,7 @@ fn test_console_fds() {
         let r = sys_fstat(fd, &mut st);
         if r != 0 || st.st_mode & S_IFMT != S_IFCHR {
             ok = false;
-            got = if r != 0 { r } else { st.st_mode as i64 };
+            got = if r != 0 { r } else { i64::from(st.st_mode) };
         }
     }
     verdict(b"STDIO_CONSOLE_FDS", ok, got);
@@ -51,7 +51,7 @@ fn test_console_fds() {
 /// write(1) after dup2(pipe, 1) lands in the pipe, not on the console
 fn test_stdout_pipe() {
     let mut p = [0i32; 2];
-    if sys_pipe(p.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut p) != 0 {
         verdict(b"STDIO_STDOUT_PIPE", false, -1);
         return;
     }
@@ -62,18 +62,14 @@ fn test_stdout_pipe() {
             sys_exit(2);
         }
         sys_close(p[1] as u64);
-        let n = sys_write(1, b"to-pipe".as_ptr(), 7);
+        let n = sys_write(1, b"to-pipe");
         sys_exit(if n == 7 { 0 } else { 3 });
     }
     sys_close(p[1] as u64);
     let mut buf = [0u8; 16];
     let mut len = 0usize;
     loop {
-        let n = sys_read(
-            p[0] as u64,
-            buf[len..].as_mut_ptr(),
-            (buf.len() - len) as u64,
-        );
+        let n = sys_read(p[0] as u64, &mut buf[len..]);
         if n <= 0 {
             break;
         }
@@ -81,7 +77,7 @@ fn test_stdout_pipe() {
     }
     sys_close(p[0] as u64);
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     verdict(
         b"STDIO_STDOUT_PIPE",
         st == 0 && &buf[..len] == b"to-pipe",
@@ -93,21 +89,21 @@ fn test_stdout_pipe() {
 fn test_stdin_pipe() {
     in_child(b"STDIO_STDIN_PIPE", || {
         let mut p = [0i32; 2];
-        if sys_pipe(p.as_mut_ptr()) != 0 {
+        if sys_pipe(&mut p) != 0 {
             return 2;
         }
-        sys_write(p[1] as u64, b"abc".as_ptr(), 3);
+        sys_write(p[1] as u64, b"abc");
         sys_close(p[1] as u64);
         if sys_dup3(p[0], 0, 0) != 0 {
             return 3;
         }
         let mut buf = [0u8; 8];
-        let n = sys_read(0, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(0, &mut buf);
         if n != 3 || &buf[..3] != b"abc" {
             return 4;
         }
         // Write end closed: EOF next
-        if sys_read(0, buf.as_mut_ptr(), buf.len() as u64) != 0 {
+        if sys_read(0, &mut buf) != 0 {
             return 5;
         }
         0
@@ -120,7 +116,7 @@ fn test_close_stdout() {
         if sys_close(1) != 0 {
             return 2;
         }
-        if sys_write(1, b"x".as_ptr(), 1) != EBADF {
+        if sys_write(1, b"x") != EBADF {
             return 3;
         }
         // A second close of the same fd fails too

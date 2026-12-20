@@ -9,14 +9,11 @@
 use crate::blk::dsync::pat;
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev};
+use hk_syscall::Anon;
 use hk_syscall::{
-    MAP_ANONYMOUS, MAP_PRIVATE, O_DIRECT, O_RDONLY, O_RDWR, PROT_READ, PROT_WRITE, sys_close,
-    sys_fsync, sys_ioctl, sys_mmap, sys_munmap, sys_open, sys_pread64, sys_pwrite64,
+    BLKBSZGET, BLKBSZSET, BLKFLSBUF, O_DIRECT, O_RDONLY, O_RDWR, sys_close, sys_fsync, sys_ioctl,
+    sys_open, sys_pread64, sys_pwrite64,
 };
-
-const BLKBSZGET: u64 = 0x8008_1270;
-const BLKBSZSET: u64 = 0x4008_1271;
-const BLKFLSBUF: u64 = 0x1261;
 
 /// A range of vda3 (16 MiB) no other test touches
 const BASE: i64 = (13 << 20) + 262144;
@@ -40,18 +37,17 @@ pub fn run_tests() {
 }
 
 fn open_dev(d: &BlkDev, flags: u32) -> i64 {
-    let mut p = [0u8; 48];
-    sys_open(d.path(&mut p).as_ptr(), flags, 0)
+    sys_open(&d.path(), flags, 0)
 }
 
 fn bsz(fd: i64) -> i32 {
     let mut v = 0i32;
-    sys_ioctl(fd as i32, BLKBSZGET, &mut v as *mut i32 as u64);
+    sys_ioctl(fd as i32, BLKBSZGET, &mut v);
     v
 }
 
 fn set_bsz(fd: i64, v: i32) -> i64 {
-    sys_ioctl(fd as i32, BLKBSZSET, &v as *const i32 as u64)
+    sys_ioctl(fd as i32, BLKBSZSET, &v)
 }
 
 /// What the range holds after `WRITES`
@@ -97,7 +93,7 @@ fn writes(fd: i64) -> R {
         let got = bsz(fd);
         check(b"BLKBSZGET", got == size, i64::from(got))?;
         let buf = [v; 2048];
-        let w = sys_pwrite64(fd as i32, buf.as_ptr(), n as u64, BASE + off as i64);
+        let w = sys_pwrite64(fd as i32, &buf[..n], BASE + off as i64);
         check(b"pwrite", w == n as i64, w)?;
     }
     Ok(())
@@ -109,39 +105,31 @@ fn writes(fd: i64) -> R {
 fn verify(p3: &BlkDev, fd: i64) -> R {
     let want = expected();
     let mut got = [0u8; LEN];
-    let n = sys_pread64(fd as i32, got.as_mut_ptr(), LEN as u64, BASE);
+    let n = sys_pread64(fd as i32, &mut got, BASE);
     check(b"cached read", n == LEN as i64, n)?;
     check(b"cached data", got == want, first_diff(&got, &want))?;
     // Again after a block size change: from the disk through new buffers
     let r = set_bsz(fd, 512);
     check(b"BLKBSZSET 512", r == 0, r)?;
-    let n = sys_pread64(fd as i32, got.as_mut_ptr(), LEN as u64, BASE);
+    let n = sys_pread64(fd as i32, &mut got, BASE);
     check(b"reread", n == LEN as i64, n)?;
     check(b"reread data", got == want, first_diff(&got, &want))?;
     // A sub-block write into the 512-byte buffers of a cached page
-    let w = sys_pwrite64(fd as i32, want[300..].as_ptr(), 40, BASE + 300);
+    let w = sys_pwrite64(fd as i32, &want[300..][..40], BASE + 300);
     check(b"rewrite", w == 40, w)?;
     let r = sys_fsync(fd as i32);
     check(b"fsync", r == 0, r)?;
     let dfd = open_dev(p3, O_RDONLY | O_DIRECT);
     check(b"open O_DIRECT", dfd >= 0, dfd)?;
-    let m = sys_mmap(
-        0,
-        LEN as u64,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    if m <= 0 {
-        sys_close(dfd as u64);
-        return check(b"mmap", false, m);
-    }
-    let n = sys_pread64(dfd as i32, m as *mut u8, LEN as u64, BASE);
-    // SAFETY: the mapping just made, LEN bytes
-    let disk = unsafe { core::slice::from_raw_parts(m as *const u8, LEN) };
-    let d = first_diff(disk, &want);
-    sys_munmap(m as u64, LEN as u64);
+    let mut m = match Anon::new(LEN) {
+        Ok(m) => m,
+        Err(e) => {
+            sys_close(dfd as u64);
+            return check(b"mmap", false, e);
+        }
+    };
+    let n = sys_pread64(dfd as i32, m.bytes_mut(0, LEN), BASE);
+    let d = first_diff(m.bytes(0, LEN), &want);
     sys_close(dfd as u64);
     check(b"O_DIRECT read", n == LEN as i64, n)?;
     check(b"disk data", d == -1, d)
@@ -154,7 +142,7 @@ fn restore(fd: i64, init: i32) {
     for (i, b) in p.iter_mut().enumerate() {
         *b = pat(BASE + i as i64)[0];
     }
-    sys_pwrite64(fd as i32, p.as_ptr(), LEN as u64, BASE);
+    sys_pwrite64(fd as i32, &p, BASE);
     sys_fsync(fd as i32);
     sys_ioctl(fd as i32, BLKFLSBUF, 0);
     set_bsz(fd, init);

@@ -7,6 +7,7 @@
 //!   EINVAL
 
 use crate::helpers::{print, print_num, println};
+use crate::path::Path;
 use hk_syscall::{
     sys_acct, sys_close, sys_fanotify_init, sys_fanotify_mark, sys_inotify_add_watch,
     sys_inotify_init1,
@@ -20,19 +21,18 @@ const FAN_OPEN: u64 = 0x20;
 
 pub fn run_tests() {
     // "/" + 300 x 'a' + NUL
-    let mut path = [b'a'; 302];
-    path[0] = b'/';
-    path[301] = 0;
+    let path = (0..300).fold(Path::<302>::new().with(b"/"), |p, _| p.with(b"a"));
+    let path = &*path;
 
     let ifd = sys_inotify_init1(0);
-    let i = sys_inotify_add_watch(ifd as i32, path.as_ptr(), IN_ALL_EVENTS);
+    let i = sys_inotify_add_watch(ifd as i32, path, IN_ALL_EVENTS);
     sys_close(ifd as u64);
 
     let ffd = sys_fanotify_init(0, 0);
-    let f = sys_fanotify_mark(ffd as i32, FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, path.as_ptr());
+    let f = sys_fanotify_mark(ffd as i32, FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, Some(path));
     sys_close(ffd as u64);
 
-    let a = sys_acct(path.as_ptr());
+    let a = sys_acct(Some(path));
 
     print(b"ERRNO_PASSTHROUGH");
     if i == ENAMETOOLONG && f == ENAMETOOLONG && a == ENAMETOOLONG {

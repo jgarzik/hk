@@ -12,14 +12,17 @@
 //!   names the chain's directory, or (once detached) an unreachable
 //!   path. Each round remounts both; at the end the chain is removed.
 
+use crate::path::Path;
+use core::ffi::CStr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::harness::T;
 use crate::helpers::{BlkDev, find_blkdev};
 use crate::net::sk::now_ms;
+use hk_syscall::Space;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_SHARED, PROT_READ, PROT_WRITE, sys_chdir, sys_exit, sys_fork, sys_getcwd,
-    sys_mkdir, sys_mmap, sys_mount, sys_munmap, sys_rmdir, sys_sched_yield, sys_umount2, sys_wait4,
+    sys_mkdir, sys_mount, sys_rmdir, sys_sched_yield, sys_umount2, sys_wait4,
 };
 
 /// Directories in the chain: enough that one walk takes long enough
@@ -29,7 +32,7 @@ const ROUNDS: u32 = 20;
 /// getcwd calls per round
 const CALLS: u32 = 200;
 const MNT_DETACH: u64 = 2;
-const DIR: &[u8] = b"/tmp/dpm\0";
+const DIR: &CStr = c"/tmp/dpm";
 
 /// Shared between the two processes (written by one side each)
 struct Sh {
@@ -48,14 +51,13 @@ struct Sh {
 
 /// vda1's vfat, mounted at /tmp/dpm
 fn mount_vfat(dev: &BlkDev) -> i64 {
-    let mut p = [0u8; 48];
     sys_mount(
-        dev.path(&mut p).as_ptr(),
-        DIR.as_ptr(),
-        b"vfat\0".as_ptr(),
+        Some(&dev.path()),
+        DIR,
+        Some(c"vfat"),
         0,
         // A charset every Linux config has (its default may be absent)
-        b"iocharset=cp437\0".as_ptr() as u64,
+        Some(c"iocharset=cp437"),
     )
 }
 
@@ -71,17 +73,14 @@ fn wait(f: impl Fn() -> bool) -> bool {
     true
 }
 
-/// /tmp/dpm/d/d/.../d/c, NUL included, in `buf`
-fn chain(buf: &mut [u8; 9 + 2 * DEPTH + 3]) -> &[u8] {
-    buf[..8].copy_from_slice(b"/tmp/dpm");
-    let mut n = 8;
-    for _ in 0..DEPTH {
-        buf[n] = b'/';
-        buf[n + 1] = b'd';
-        n += 2;
-    }
-    buf[n..n + 3].copy_from_slice(b"/c\0");
-    &buf[..n + 3]
+/// /tmp/dpm/d/d/.../d/c
+fn chain() -> Path<{ 9 + 2 * DEPTH + 3 }> {
+    bottom().with(b"/c")
+}
+
+/// The chain's bottom directory, without "/c"
+fn bottom() -> Path<{ 9 + 2 * DEPTH + 3 }> {
+    (0..DEPTH).fold(Path::new().with(b"/tmp/dpm"), |c, _| c.with(b"/d"))
 }
 
 pub fn run_tests() {
@@ -91,8 +90,8 @@ pub fn run_tests() {
         t.done();
         return;
     };
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    sys_mkdir(DIR.as_ptr(), 0o755);
+    sys_mkdir(c"/tmp", 0o1777);
+    sys_mkdir(DIR, 0o755);
     if !t.eq(b"mount", mount_vfat(&dev), 0) {
         t.done();
         return;
@@ -104,53 +103,45 @@ pub fn run_tests() {
     // teardown ran (the last one when its walker left)
     t.eq(b"remount", mount_vfat(&dev), 0);
     remove_chain(&mut t);
-    sys_umount2(DIR.as_ptr(), 0);
-    sys_rmdir(DIR.as_ptr());
+    sys_umount2(DIR, 0);
+    sys_rmdir(DIR);
     t.done();
 }
 
 /// The chain under the vfat root, one level at a time
 fn build_chain(t: &mut T) -> bool {
-    sys_chdir(DIR.as_ptr());
+    sys_chdir(DIR);
     let mut ok = true;
     for _ in 0..DEPTH {
-        if !t.eq(b"mkdir d", sys_mkdir(b"d\0".as_ptr(), 0o755), 0)
-            || !t.eq(b"chdir d", sys_chdir(b"d\0".as_ptr()), 0)
-        {
+        if !t.eq(b"mkdir d", sys_mkdir(c"d", 0o755), 0) || !t.eq(b"chdir d", sys_chdir(c"d"), 0) {
             ok = false;
             break;
         }
     }
-    ok = ok && t.eq(b"mkdir c", sys_mkdir(b"c\0".as_ptr(), 0o755), 0);
-    sys_chdir(b"/\0".as_ptr());
+    ok = ok && t.eq(b"mkdir c", sys_mkdir(c"c", 0o755), 0);
+    sys_chdir(c"/");
     ok
 }
 
 /// Remove what `build_chain` made, bottom up
 fn remove_chain(t: &mut T) {
-    let mut buf = [0u8; 9 + 2 * DEPTH + 3];
-    let c = chain(&mut buf);
-    // The chain's bottom directory, without "/c"
-    let mut bottom = [0u8; 9 + 2 * DEPTH + 3];
-    let n = c.len() - 3;
-    bottom[..n].copy_from_slice(&c[..n]);
-    if !t.eq(b"chdir bottom", sys_chdir(bottom.as_ptr()), 0) {
+    if !t.eq(b"chdir bottom", sys_chdir(&bottom()), 0) {
         return;
     }
-    t.eq(b"rmdir c", sys_rmdir(b"c\0".as_ptr()), 0);
+    t.eq(b"rmdir c", sys_rmdir(c"c"), 0);
     for _ in 0..DEPTH {
-        sys_chdir(b"..\0".as_ptr());
-        if !t.eq(b"rmdir d", sys_rmdir(b"d\0".as_ptr()), 0) {
+        sys_chdir(c"..");
+        if !t.eq(b"rmdir d", sys_rmdir(c"d"), 0) {
             break;
         }
     }
-    sys_chdir(b"/\0".as_ptr());
+    sys_chdir(c"/");
 }
 
 fn race(t: &mut T, dev: &BlkDev) {
-    let mut buf = [0u8; 9 + 2 * DEPTH + 3];
-    let c = chain(&mut buf);
-    let p = sys_mmap(
+    let mut vm = Space::new();
+    let c = chain();
+    let p = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -165,15 +156,15 @@ fn race(t: &mut T, dev: &BlkDev) {
     let sh = unsafe { &*(p as *const Sh) };
     let pid = sys_fork();
     if pid == 0 {
-        walker(sh, c);
+        walker(sh, &c);
     }
     for round in 1..=ROUNDS {
         if round > 1 && !t.eq(b"remount", mount_vfat(dev), 0) {
             break;
         }
-        let r = sys_mount(b"none\0".as_ptr(), c.as_ptr(), b"ramfs\0".as_ptr(), 0, 0);
+        let r = sys_mount(Some(c"none"), &c, Some(c"ramfs"), 0, None);
         if !t.eq(b"mount ramfs", r, 0) {
-            sys_umount2(DIR.as_ptr(), 0);
+            sys_umount2(DIR, 0);
             break;
         }
         // Counted before the walker starts: it may make all its calls
@@ -195,7 +186,7 @@ fn race(t: &mut T, dev: &BlkDev) {
         ) {
             break;
         }
-        if !t.eq(b"umount2", sys_umount2(DIR.as_ptr(), MNT_DETACH), 0) {
+        if !t.eq(b"umount2", sys_umount2(DIR, MNT_DETACH), 0) {
             break;
         }
         if !t.ok(
@@ -209,18 +200,18 @@ fn race(t: &mut T, dev: &BlkDev) {
     // Stop the walker (a round past the last ends it)
     sh.go.store(ROUNDS + 1, Ordering::Release);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"walker status", i64::from(st), 0);
     t.eq(
         b"getcwd names",
         i64::from(sh.bad.load(Ordering::Acquire)),
         0,
     );
-    sys_munmap(p as u64, 4096);
+    vm.munmap(p as u64, 4096);
 }
 
 /// The child: each round, stand in the ramfs and walk out of it
-fn walker(sh: &Sh, c: &[u8]) -> ! {
+fn walker(sh: &Sh, c: &CStr) -> ! {
     let mut buf = [0u8; 4096];
     let mut last = 0;
     loop {
@@ -231,10 +222,10 @@ fn walker(sh: &Sh, c: &[u8]) -> ! {
         if last > ROUNDS {
             sys_exit(0);
         }
-        sys_chdir(c.as_ptr());
+        sys_chdir(c);
         sh.ready.store(last, Ordering::Release);
         for _ in 0..CALLS {
-            let r = sys_getcwd(buf.as_mut_ptr(), buf.len());
+            let r = sys_getcwd(&mut buf);
             // The full name until the detach, an unreachable one after
             let ok =
                 r > 0 && (buf.starts_with(b"/tmp/dpm/d/d/") || buf.starts_with(b"(unreachable)"));
@@ -246,7 +237,7 @@ fn walker(sh: &Sh, c: &[u8]) -> ! {
             let n = sh.calls.load(Ordering::Relaxed);
             sh.calls.store(n + 1, Ordering::Release);
         }
-        sys_chdir(b"/\0".as_ptr());
+        sys_chdir(c"/");
         sh.done.store(last, Ordering::Release);
     }
 }

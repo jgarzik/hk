@@ -1,8 +1,8 @@
 //! Basic /proc files, kernel sysctls, and uname release format (hk and Linux):
 //!
 //! - PROC_BASICS: /proc/filesystems, /proc/stat, /proc/consoles,
-//!   /proc/modules, /proc/sys/kernel/pid_max (read + range-checked write
-//!   + restore), /proc/sys/kernel/random/poolsize, and Linux-form
+//!   /proc/modules, /proc/sys/kernel/pid_max (read + range-checked write +
+//!   restore), /proc/sys/kernel/random/poolsize, and Linux-form
 //!   major.minor.patch uname release.
 
 use crate::harness::T;
@@ -47,14 +47,14 @@ pub fn run_tests() {
     let mut buf = [0u8; 4096];
 
     // /proc/filesystems: lists nodev pseudo-filesystems including proc
-    let n = read_file(b"/proc/filesystems\0", &mut buf);
+    let n = read_file(c"/proc/filesystems", &mut buf);
     t.ok(b"filesystems_read", n > 0, n);
     let fs = &buf[..n.max(0) as usize];
     t.ok(b"filesystems_proc", contains(fs, b"nodev\tproc\n"), n);
     t.ok(b"filesystems_tmpfs", contains(fs, b"nodev\ttmpfs\n"), n);
 
     // /proc/stat: aggregate cpu, cpu0, ctxt, btime, processes, procs_running
-    let n = read_file(b"/proc/stat\0", &mut buf);
+    let n = read_file(c"/proc/stat", &mut buf);
     t.ok(b"stat_read", n > 0, n);
     let st = &buf[..n.max(0) as usize];
     t.ok(b"stat_cpu", st.starts_with(b"cpu  "), n);
@@ -66,13 +66,13 @@ pub fn run_tests() {
     t.ok(b"stat_procs_blocked", contains(st, b"\nprocs_blocked "), n);
 
     // /proc/consoles: at least one active write console
-    let n = read_file(b"/proc/consoles\0", &mut buf);
+    let n = read_file(c"/proc/consoles", &mut buf);
     t.ok(b"consoles_read", n > 0, n);
     let con = &buf[..n.max(0) as usize];
     t.ok(b"consoles_write", contains(con, b"W"), n);
 
     // /proc/modules: readable (may be empty when no modules loaded)
-    let fd = sys_open(b"/proc/modules\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/modules", O_RDONLY, 0);
     t.ok(b"modules_open", fd >= 0, fd);
     if fd >= 0 {
         sys_close(fd as u64);
@@ -80,27 +80,27 @@ pub fn run_tests() {
 
     // /proc/sys/kernel/pid_max: positive within [301, 4194304], writable & validated
     let mut saved = [0u8; 32];
-    let n = read_file(b"/proc/sys/kernel/pid_max\0", &mut saved);
+    let n = read_file(c"/proc/sys/kernel/pid_max", &mut saved);
     let orig = parse_u64(&saved[..n.max(0) as usize]).unwrap_or(0);
     t.ok(
         b"pid_max_range",
         n > 0 && (301..=4_194_304).contains(&orig),
         orig as i64,
     );
-    let r = write_file(b"/proc/sys/kernel/pid_max\0", b"100\n");
+    let r = write_file(c"/proc/sys/kernel/pid_max", b"100\n");
     t.eq(b"pid_max_low_einval", r, EINVAL);
-    let r = write_file(b"/proc/sys/kernel/pid_max\0", b"65536\n");
+    let r = write_file(c"/proc/sys/kernel/pid_max", b"65536\n");
     t.ok(b"pid_max_write", r > 0, r);
-    let n2 = read_file(b"/proc/sys/kernel/pid_max\0", &mut buf);
+    let n2 = read_file(c"/proc/sys/kernel/pid_max", &mut buf);
     let v2 = parse_u64(&buf[..n2.max(0) as usize]).unwrap_or(0);
     t.eq(b"pid_max_updated", v2 as i64, 65536);
     // Restore original pid_max
     if n > 0 {
-        let _ = write_file(b"/proc/sys/kernel/pid_max\0", &saved[..n as usize]);
+        let _ = write_file(c"/proc/sys/kernel/pid_max", &saved[..n as usize]);
     }
 
     // /proc/sys/kernel/random/poolsize: positive bit count (256 on Linux 5.18+)
-    let n = read_file(b"/proc/sys/kernel/random/poolsize\0", &mut buf);
+    let n = read_file(c"/proc/sys/kernel/random/poolsize", &mut buf);
     let pool = parse_u64(&buf[..n.max(0) as usize]).unwrap_or(0);
     t.ok(b"random_poolsize", n > 0 && pool >= 256, pool as i64);
 
@@ -131,7 +131,7 @@ fn test_proc_login() {
     let mut buf = [0u8; 512];
 
     // /proc/sys/kernel/cap_last_cap: 40 on hk and Linux 6.8
-    let n = read_file(b"/proc/sys/kernel/cap_last_cap\0", &mut buf);
+    let n = read_file(c"/proc/sys/kernel/cap_last_cap", &mut buf);
     let cap = parse_u64(&buf[..n.max(0) as usize]).unwrap_or(0);
     t.ok(
         b"cap_last_cap",
@@ -140,12 +140,12 @@ fn test_proc_login() {
     );
 
     // /proc/sys/kernel/ngroups_max: 65536 on Linux & hk
-    let n = read_file(b"/proc/sys/kernel/ngroups_max\0", &mut buf);
+    let n = read_file(c"/proc/sys/kernel/ngroups_max", &mut buf);
     let ng = parse_u64(&buf[..n.max(0) as usize]).unwrap_or(0);
     t.eq(b"ngroups_max", ng as i64, 65536);
 
     // /proc/swaps: starts with Linux swap_show header
-    let n = read_file(b"/proc/swaps\0", &mut buf);
+    let n = read_file(c"/proc/swaps", &mut buf);
     t.ok(
         b"swaps_header",
         n > 0 && buf[..n as usize].starts_with(b"Filename\t"),
@@ -158,24 +158,24 @@ fn test_proc_login() {
     if pid == 0 {
         let mut b = [0u8; 64];
         // Initial loginuid: unset (4294967295), no trailing newline
-        let n = read_file(b"/proc/self/loginuid\0", &mut b);
+        let n = read_file(c"/proc/self/loginuid", &mut b);
         if n <= 0 || &b[..n as usize] != b"4294967295" {
             sys_exit(10);
         }
         // Invalid write -> EINVAL
-        if write_file(b"/proc/self/loginuid\0", b"notanumber") != EINVAL {
+        if write_file(c"/proc/self/loginuid", b"notanumber") != EINVAL {
             sys_exit(11);
         }
         // Writing another task's loginuid -> EPERM
-        if write_file(b"/proc/1/loginuid\0", b"1000") != EPERM {
+        if write_file(c"/proc/1/loginuid", b"1000") != EPERM {
             sys_exit(12);
         }
         // pam_loginuid sequence: open(O_RDWR|O_NOFOLLOW), read, lseek(0), ftruncate(0), write
-        let lfd = sys_open(b"/proc/self/loginuid\0".as_ptr(), O_RDWR | O_NOFOLLOW, 0);
+        let lfd = sys_open(c"/proc/self/loginuid", O_RDWR | O_NOFOLLOW, 0);
         if lfd < 0 {
             sys_exit(13);
         }
-        let n = sys_read(lfd as u64, b.as_mut_ptr(), b.len() as u64);
+        let n = sys_read(lfd as u64, &mut b);
         if n <= 0 || b[n as usize - 1] == b'\n' {
             sys_close(lfd as u64);
             sys_exit(14);
@@ -188,37 +188,37 @@ fn test_proc_login() {
             sys_close(lfd as u64);
             sys_exit(16);
         }
-        if sys_write(lfd as u64, b"1000".as_ptr(), 4) != 4 {
+        if sys_write(lfd as u64, b"1000") != 4 {
             sys_close(lfd as u64);
             sys_exit(17);
         }
         // Linux proc_loginuid_write does not advance *ppos: a second write on the
         // same fd without lseek(0) still sees pos == 0 (CAP_AUDIT_CONTROL held).
-        if sys_write(lfd as u64, b"1000".as_ptr(), 4) != 4 {
+        if sys_write(lfd as u64, b"1000") != 4 {
             sys_close(lfd as u64);
             sys_exit(18);
         }
         sys_close(lfd as u64);
-        let n = read_file(b"/proc/self/loginuid\0", &mut b);
+        let n = read_file(c"/proc/self/loginuid", &mut b);
         if n != 4 || &b[..4] != b"1000" {
             sys_exit(19);
         }
 
         // oom_score_adj: default 0\n, writable in [-1000, 1000], EINVAL outside
-        let n = read_file(b"/proc/self/oom_score_adj\0", &mut b);
+        let n = read_file(c"/proc/self/oom_score_adj", &mut b);
         if n <= 0 || &b[..n as usize] != b"0\n" {
             sys_exit(20);
         }
-        if write_file(b"/proc/self/oom_score_adj\0", b"1001\n") != EINVAL {
+        if write_file(c"/proc/self/oom_score_adj", b"1001\n") != EINVAL {
             sys_exit(21);
         }
-        if write_file(b"/proc/self/oom_score_adj\0", b"-1001\n") != EINVAL {
+        if write_file(c"/proc/self/oom_score_adj", b"-1001\n") != EINVAL {
             sys_exit(22);
         }
-        if write_file(b"/proc/self/oom_score_adj\0", b"-500\n") <= 0 {
+        if write_file(c"/proc/self/oom_score_adj", b"-500\n") <= 0 {
             sys_exit(23);
         }
-        let n = read_file(b"/proc/self/oom_score_adj\0", &mut b);
+        let n = read_file(c"/proc/self/oom_score_adj", &mut b);
         if n <= 0 || &b[..n as usize] != b"-500\n" {
             sys_exit(24);
         }
@@ -226,28 +226,28 @@ fn test_proc_login() {
         // Fork grandchild: verify both loginuid and oom_score_adj are inherited
         let gc = sys_fork();
         if gc == 0 {
-            let n1 = read_file(b"/proc/self/loginuid\0", &mut b);
+            let n1 = read_file(c"/proc/self/loginuid", &mut b);
             if n1 != 4 || &b[..4] != b"1000" {
                 sys_exit(30);
             }
-            let n2 = read_file(b"/proc/self/oom_score_adj\0", &mut b);
+            let n2 = read_file(c"/proc/self/oom_score_adj", &mut b);
             if n2 <= 0 || &b[..n2 as usize] != b"-500\n" {
                 sys_exit(31);
             }
             sys_exit(0);
         }
         let mut gst = 0i32;
-        if sys_wait4(gc, &mut gst, 0, 0) != gc || gst != 0 {
+        if sys_wait4(gc, Some(&mut gst), 0, None) != gc || gst != 0 {
             sys_exit(32);
         }
         sys_exit(0);
     }
     let mut st = 0i32;
-    let wr = sys_wait4(pid, &mut st, 0, 0);
+    let wr = sys_wait4(pid, Some(&mut st), 0, None);
     t.ok(
         b"loginuid_and_oom_adj",
         wr == pid && st == 0,
-        (st >> 8) as i64,
+        i64::from(st >> 8),
     );
 
     t.done();

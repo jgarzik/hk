@@ -45,11 +45,11 @@ fn wait_pgrp() {
         sys_exit(4);
     }
     let mut st = 0i32;
-    let w0 = sys_wait4(0, &mut st, 0, 0);
+    let w0 = sys_wait4(0, Some(&mut st), 0, None);
     let st0 = st;
-    let wa = sys_wait4(-a, &mut st, 0, 0);
+    let wa = sys_wait4(-a, Some(&mut st), 0, None);
     let sta = st;
-    let none = sys_wait4(0, &mut st, 0, 0);
+    let none = sys_wait4(0, Some(&mut st), 0, None);
     report_step(
         b"WAIT_PGRP",
         if moved != 0 {
@@ -68,14 +68,14 @@ fn wait_pgrp() {
 
 fn child() {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     let pid = sys_fork();
     if pid == 0 {
         sys_close(p[1] as u64);
         // Not our child: the parent
         let other = sys_setpgid(sys_getppid() as u64, sys_getppid() as u64);
         let mut c = [0u8; 1];
-        sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+        sys_read(p[0] as u64, &mut c);
         sys_exit(if other == ESRCH { 0 } else { 1 });
     }
     sys_close(p[0] as u64);
@@ -91,7 +91,7 @@ fn child() {
     };
     sys_close(p[1] as u64);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     report_step(
         b"SETPGID_CHILD",
         if step == 0 && st != 0 { 4 } else { step },
@@ -100,29 +100,23 @@ fn child() {
 
 fn child_exec() {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), O_CLOEXEC);
+    sys_pipe2(&mut p, O_CLOEXEC);
     let pid = sys_fork();
     if pid == 0 {
         sys_close(p[0] as u64);
-        let argv: [*const u8; 4] = [
-            b"sleep\0".as_ptr(),
-            b"10\0".as_ptr(),
-            core::ptr::null(),
-            core::ptr::null(),
-        ];
-        let envp: [*const u8; 1] = [core::ptr::null()];
-        sys_execve(b"/bin/busybox\0".as_ptr(), argv.as_ptr(), envp.as_ptr());
+        let argv = [c"sleep", c"10"];
+        sys_execve(c"/bin/busybox", &argv, &[]);
         sys_exit(127);
     }
     sys_close(p[1] as u64);
     // EOF once the exec closed the write end
     let mut c = [0u8; 1];
-    let eof = sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+    let eof = sys_read(p[0] as u64, &mut c);
     sys_close(p[0] as u64);
     let r = sys_setpgid(pid as u64, pid as u64);
     sys_kill(pid, 9);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     report_step(
         b"SETPGID_CHILD_EXEC",
         if eof != 0 {

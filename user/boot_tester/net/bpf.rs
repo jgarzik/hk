@@ -20,12 +20,13 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
-use core::mem::size_of;
+use hk_syscall::Anon;
+use hk_syscall::Opt;
 use hk_syscall::{
     AF_INET, BPF_ANY, BPF_MAP_CREATE, BPF_MAP_DELETE_ELEM, BPF_MAP_GET_NEXT_KEY,
     BPF_MAP_LOOKUP_ELEM, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_HASH, BPF_MAP_UPDATE_ELEM, BPF_PROG_LOAD,
-    BPF_PROG_TYPE_SOCKET_FILTER, SOCK_DGRAM, sys_bind, sys_bpf, sys_close, sys_getsockname,
-    sys_recvfrom, sys_sendto, sys_setsockopt, sys_socket,
+    BPF_PROG_TYPE_SOCKET_FILTER, SO_ATTACH_BPF, SO_MARK, SO_PRIORITY, SOCK_DGRAM, sys_bind,
+    sys_bpf, sys_close, sys_getsockname, sys_recv, sys_sendto, sys_setsockopt, sys_socket,
 };
 
 /// Map creation attribute structure
@@ -124,11 +125,6 @@ const BPF_FUNC_GET_PRANDOM_U32: i32 = 7;
 const BPF_FUNC_GET_SMP_PROCESSOR_ID: i32 = 8;
 const BPF_FUNC_SKB_LOAD_BYTES: i32 = 26;
 
-const SOL_SOCKET: i32 = 1;
-const SO_PRIORITY: i32 = 12;
-const SO_MARK: i32 = 36;
-const SO_ATTACH_BPF: i32 = 50;
-
 /// Run all BPF tests
 pub fn run_tests() {
     test_hash_map_create();
@@ -150,18 +146,15 @@ pub fn run_tests() {
 
 /// BPF_MAP_UPDATE_ELEM of `key`/`value` with `flags`
 fn map_update(fd: i64, key: u32, value: u64, flags: u64) -> i64 {
-    let attr = MapElemAttr {
+    let mut attr = MapElemAttr {
         map_fd: fd as u32,
         _pad0: 0,
-        key: &key as *const _ as u64,
-        value: &value as *const _ as u64,
+        key: &raw const key as u64,
+        value: &raw const value as u64,
         flags,
     };
-    sys_bpf(
-        BPF_MAP_UPDATE_ELEM,
-        &attr as *const _ as u64,
-        size_of::<MapElemAttr>() as u32,
-    )
+    // SAFETY: the key and the value are live and as large as the map's
+    unsafe { sys_bpf(BPF_MAP_UPDATE_ELEM, &mut attr) }
 }
 
 /// Update flags as Linux checks them (bpf_map_update_value,
@@ -178,8 +171,8 @@ fn test_update_flags() {
     const EXIST: u64 = 2;
     const F_LOCK: u64 = 4;
     let mut t = crate::harness::T::new(b"BPF_UPDATE_FLAGS");
-    let h = map_create(&hash_attr(4, 8, 4));
-    let a = map_create(&MapCreateAttr {
+    let h = map_create(&mut hash_attr(4, 8, 4));
+    let a = map_create(&mut MapCreateAttr {
         map_type: BPF_MAP_TYPE_ARRAY,
         key_size: 4,
         value_size: 8,
@@ -217,18 +210,15 @@ fn hash_attr(key_size: u32, value_size: u32, max_entries: u32) -> MapCreateAttr 
     }
 }
 
-fn map_create(attr: &MapCreateAttr) -> i64 {
-    sys_bpf(
-        BPF_MAP_CREATE,
-        attr as *const _ as u64,
-        size_of::<MapCreateAttr>() as u32,
-    )
+fn map_create(attr: &mut MapCreateAttr) -> i64 {
+    // SAFETY: `attr` holds no address
+    unsafe { sys_bpf(BPF_MAP_CREATE, attr) }
 }
 
 fn test_hash_budget() {
     const ENOMEM: i64 = -12;
     // 2^20 elements of 64 KB: 64 GB
-    let fd = map_create(&hash_attr(256, 65536, 1 << 20));
+    let fd = map_create(&mut hash_attr(256, 65536, 1 << 20));
     if fd >= 0 {
         sys_close(fd as u64);
     }
@@ -252,18 +242,15 @@ fn get_info(fd: i64, buf: &mut [u8], len: u32) -> (i64, u32) {
         info_len: len,
         info: buf.as_mut_ptr() as u64,
     };
-    let r = sys_bpf(
-        BPF_OBJ_GET_INFO_BY_FD,
-        &mut a as *mut _ as u64,
-        size_of::<InfoAttr>() as u32,
-    );
+    // SAFETY: `info` has room for what the kernel writes
+    let r = unsafe { sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &mut a) };
     (r, a.info_len)
 }
 
 fn test_map_info() {
     const E2BIG: i64 = -7;
     let mut t = crate::harness::T::new(b"BPF_MAP_INFO");
-    let fd = map_create(&hash_attr(4, 8, 10));
+    let fd = map_create(&mut hash_attr(4, 8, 10));
     let u32_at = |b: &[u8], o: usize| u32::from_ne_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
     let mut buf = [0u8; 256];
     let (r, len) = get_info(fd, &mut buf, 24);
@@ -294,7 +281,7 @@ fn test_map_info() {
 
 /// Test BPF hash map creation
 fn test_hash_map_create() {
-    let attr = MapCreateAttr {
+    let mut attr = MapCreateAttr {
         map_type: BPF_MAP_TYPE_HASH,
         key_size: 4,
         value_size: 8,
@@ -302,11 +289,8 @@ fn test_hash_map_create() {
         ..Default::default()
     };
 
-    let fd = sys_bpf(
-        BPF_MAP_CREATE,
-        &attr as *const _ as u64,
-        size_of::<MapCreateAttr>() as u32,
-    );
+    // SAFETY: `attr` holds no address
+    let fd = unsafe { sys_bpf(BPF_MAP_CREATE, &mut attr) };
 
     if fd < 0 {
         print(b"BPF_HASH_CREATE:FAIL: returned ");
@@ -326,7 +310,7 @@ fn test_hash_map_create() {
 
 /// Test BPF array map creation
 fn test_array_map_create() {
-    let attr = MapCreateAttr {
+    let mut attr = MapCreateAttr {
         map_type: BPF_MAP_TYPE_ARRAY,
         key_size: 4, // Array maps require key_size = 4
         value_size: 8,
@@ -334,11 +318,8 @@ fn test_array_map_create() {
         ..Default::default()
     };
 
-    let fd = sys_bpf(
-        BPF_MAP_CREATE,
-        &attr as *const _ as u64,
-        size_of::<MapCreateAttr>() as u32,
-    );
+    // SAFETY: `attr` holds no address
+    let fd = unsafe { sys_bpf(BPF_MAP_CREATE, &mut attr) };
 
     if fd < 0 {
         print(b"BPF_ARRAY_CREATE:FAIL: returned ");
@@ -359,7 +340,7 @@ fn test_array_map_create() {
 /// Test hash map insert/lookup/delete operations
 fn test_hash_map_ops() {
     // Create hash map
-    let create_attr = MapCreateAttr {
+    let mut create_attr = MapCreateAttr {
         map_type: BPF_MAP_TYPE_HASH,
         key_size: 4,
         value_size: 8,
@@ -367,11 +348,8 @@ fn test_hash_map_ops() {
         ..Default::default()
     };
 
-    let map_fd = sys_bpf(
-        BPF_MAP_CREATE,
-        &create_attr as *const _ as u64,
-        size_of::<MapCreateAttr>() as u32,
-    );
+    // SAFETY: `attr` holds no address
+    let map_fd = unsafe { sys_bpf(BPF_MAP_CREATE, &mut create_attr) };
 
     if map_fd < 0 {
         print(b"BPF_HASH_OPS:FAIL: create returned ");
@@ -382,19 +360,16 @@ fn test_hash_map_ops() {
     // Insert element: key=42, value=0xDEADBEEF
     let key: u32 = 42;
     let value: u64 = 0xDEADBEEF;
-    let update_attr = MapElemAttr {
+    let mut update_attr = MapElemAttr {
         map_fd: map_fd as u32,
         _pad0: 0,
-        key: &key as *const _ as u64,
-        value: &value as *const _ as u64,
+        key: &raw const key as u64,
+        value: &raw const value as u64,
         flags: BPF_ANY,
     };
 
-    let ret = sys_bpf(
-        BPF_MAP_UPDATE_ELEM,
-        &update_attr as *const _ as u64,
-        size_of::<MapElemAttr>() as u32,
-    );
+    // SAFETY: the key and the value are live and as large as the map's
+    let ret = unsafe { sys_bpf(BPF_MAP_UPDATE_ELEM, &mut update_attr) };
 
     if ret != 0 {
         print(b"BPF_HASH_OPS:FAIL: insert returned ");
@@ -405,19 +380,16 @@ fn test_hash_map_ops() {
 
     // Lookup element
     let mut read_value: u64 = 0;
-    let lookup_attr = MapElemAttr {
+    let mut lookup_attr = MapElemAttr {
         map_fd: map_fd as u32,
         _pad0: 0,
-        key: &key as *const _ as u64,
-        value: &mut read_value as *mut _ as u64,
+        key: &raw const key as u64,
+        value: &raw mut read_value as u64,
         flags: 0,
     };
 
-    let ret = sys_bpf(
-        BPF_MAP_LOOKUP_ELEM,
-        &lookup_attr as *const _ as u64,
-        size_of::<MapElemAttr>() as u32,
-    );
+    // SAFETY: the key and the value are live and as large as the map's
+    let ret = unsafe { sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut lookup_attr) };
 
     if ret != 0 {
         print(b"BPF_HASH_OPS:FAIL: lookup returned ");
@@ -434,19 +406,16 @@ fn test_hash_map_ops() {
     }
 
     // Delete element
-    let delete_attr = MapElemAttr {
+    let mut delete_attr = MapElemAttr {
         map_fd: map_fd as u32,
         _pad0: 0,
-        key: &key as *const _ as u64,
+        key: &raw const key as u64,
         value: 0,
         flags: 0,
     };
 
-    let ret = sys_bpf(
-        BPF_MAP_DELETE_ELEM,
-        &delete_attr as *const _ as u64,
-        size_of::<MapElemAttr>() as u32,
-    );
+    // SAFETY: the key and the value are live and as large as the map's
+    let ret = unsafe { sys_bpf(BPF_MAP_DELETE_ELEM, &mut delete_attr) };
 
     if ret != 0 {
         print(b"BPF_HASH_OPS:FAIL: delete returned ");
@@ -456,11 +425,8 @@ fn test_hash_map_ops() {
     }
 
     // Lookup should now fail with ENOENT (-2)
-    let ret = sys_bpf(
-        BPF_MAP_LOOKUP_ELEM,
-        &lookup_attr as *const _ as u64,
-        size_of::<MapElemAttr>() as u32,
-    );
+    // SAFETY: the key and the value are live and as large as the map's
+    let ret = unsafe { sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut lookup_attr) };
 
     if ret != -2 {
         print(b"BPF_HASH_OPS:FAIL: lookup after delete returned ");
@@ -476,7 +442,7 @@ fn test_hash_map_ops() {
 /// Test array map update/lookup operations
 fn test_array_map_ops() {
     // Create array map
-    let create_attr = MapCreateAttr {
+    let mut create_attr = MapCreateAttr {
         map_type: BPF_MAP_TYPE_ARRAY,
         key_size: 4,
         value_size: 8,
@@ -484,11 +450,8 @@ fn test_array_map_ops() {
         ..Default::default()
     };
 
-    let map_fd = sys_bpf(
-        BPF_MAP_CREATE,
-        &create_attr as *const _ as u64,
-        size_of::<MapCreateAttr>() as u32,
-    );
+    // SAFETY: `attr` holds no address
+    let map_fd = unsafe { sys_bpf(BPF_MAP_CREATE, &mut create_attr) };
 
     if map_fd < 0 {
         print(b"BPF_ARRAY_OPS:FAIL: create returned ");
@@ -499,19 +462,16 @@ fn test_array_map_ops() {
     // Update index 5
     let key: u32 = 5;
     let value: u64 = 0xCAFEBABE;
-    let update_attr = MapElemAttr {
+    let mut update_attr = MapElemAttr {
         map_fd: map_fd as u32,
         _pad0: 0,
-        key: &key as *const _ as u64,
-        value: &value as *const _ as u64,
+        key: &raw const key as u64,
+        value: &raw const value as u64,
         flags: BPF_ANY,
     };
 
-    let ret = sys_bpf(
-        BPF_MAP_UPDATE_ELEM,
-        &update_attr as *const _ as u64,
-        size_of::<MapElemAttr>() as u32,
-    );
+    // SAFETY: the key and the value are live and as large as the map's
+    let ret = unsafe { sys_bpf(BPF_MAP_UPDATE_ELEM, &mut update_attr) };
 
     if ret != 0 {
         print(b"BPF_ARRAY_OPS:FAIL: update returned ");
@@ -522,19 +482,16 @@ fn test_array_map_ops() {
 
     // Lookup index 5
     let mut read_value: u64 = 0;
-    let lookup_attr = MapElemAttr {
+    let mut lookup_attr = MapElemAttr {
         map_fd: map_fd as u32,
         _pad0: 0,
-        key: &key as *const _ as u64,
-        value: &mut read_value as *mut _ as u64,
+        key: &raw const key as u64,
+        value: &raw mut read_value as u64,
         flags: 0,
     };
 
-    let ret = sys_bpf(
-        BPF_MAP_LOOKUP_ELEM,
-        &lookup_attr as *const _ as u64,
-        size_of::<MapElemAttr>() as u32,
-    );
+    // SAFETY: the key and the value are live and as large as the map's
+    let ret = unsafe { sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut lookup_attr) };
 
     if ret != 0 {
         print(b"BPF_ARRAY_OPS:FAIL: lookup returned ");
@@ -552,19 +509,16 @@ fn test_array_map_ops() {
 
     // Test out of bounds (index 20 > max_entries 10)
     let bad_key: u32 = 20;
-    let bad_lookup_attr = MapElemAttr {
+    let mut bad_lookup_attr = MapElemAttr {
         map_fd: map_fd as u32,
         _pad0: 0,
-        key: &bad_key as *const _ as u64,
-        value: &mut read_value as *mut _ as u64,
+        key: &raw const bad_key as u64,
+        value: &raw mut read_value as u64,
         flags: 0,
     };
 
-    let ret = sys_bpf(
-        BPF_MAP_LOOKUP_ELEM,
-        &bad_lookup_attr as *const _ as u64,
-        size_of::<MapElemAttr>() as u32,
-    );
+    // SAFETY: the key and the value are live and as large as the map's
+    let ret = unsafe { sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut bad_lookup_attr) };
 
     if ret != -2 {
         // ENOENT
@@ -581,7 +535,7 @@ fn test_array_map_ops() {
 /// Test map iteration with get_next_key
 fn test_map_iteration() {
     // Create hash map
-    let create_attr = MapCreateAttr {
+    let mut create_attr = MapCreateAttr {
         map_type: BPF_MAP_TYPE_HASH,
         key_size: 4,
         value_size: 4,
@@ -589,11 +543,8 @@ fn test_map_iteration() {
         ..Default::default()
     };
 
-    let map_fd = sys_bpf(
-        BPF_MAP_CREATE,
-        &create_attr as *const _ as u64,
-        size_of::<MapCreateAttr>() as u32,
-    );
+    // SAFETY: `attr` holds no address
+    let map_fd = unsafe { sys_bpf(BPF_MAP_CREATE, &mut create_attr) };
 
     if map_fd < 0 {
         print(b"BPF_ITERATE:FAIL: create returned ");
@@ -605,19 +556,16 @@ fn test_map_iteration() {
     for i in 1u32..=3 {
         let key = i;
         let value = i * 10;
-        let update_attr = MapElemAttr {
+        let mut update_attr = MapElemAttr {
             map_fd: map_fd as u32,
             _pad0: 0,
-            key: &key as *const _ as u64,
-            value: &value as *const _ as u64,
+            key: &raw const key as u64,
+            value: &raw const value as u64,
             flags: BPF_ANY,
         };
 
-        let ret = sys_bpf(
-            BPF_MAP_UPDATE_ELEM,
-            &update_attr as *const _ as u64,
-            size_of::<MapElemAttr>() as u32,
-        );
+        // SAFETY: the key and the value are live and as large as the map's
+        let ret = unsafe { sys_bpf(BPF_MAP_UPDATE_ELEM, &mut update_attr) };
 
         if ret != 0 {
             print(b"BPF_ITERATE:FAIL: insert returned ");
@@ -629,19 +577,16 @@ fn test_map_iteration() {
 
     // Get first key (key=NULL)
     let mut next_key: u32 = 0;
-    let next_attr = MapElemAttr {
+    let mut next_attr = MapElemAttr {
         map_fd: map_fd as u32,
         _pad0: 0,
         key: 0, // NULL for first key
-        value: &mut next_key as *mut _ as u64,
+        value: &raw mut next_key as u64,
         flags: 0,
     };
 
-    let ret = sys_bpf(
-        BPF_MAP_GET_NEXT_KEY,
-        &next_attr as *const _ as u64,
-        size_of::<MapElemAttr>() as u32,
-    );
+    // SAFETY: the key and the value are live and as large as the map's
+    let ret = unsafe { sys_bpf(BPF_MAP_GET_NEXT_KEY, &mut next_attr) };
 
     if ret != 0 {
         print(b"BPF_ITERATE:FAIL: get_next_key(NULL) returned ");
@@ -655,19 +600,16 @@ fn test_map_iteration() {
     let mut current_key = next_key;
 
     loop {
-        let next_attr = MapElemAttr {
+        let mut next_attr = MapElemAttr {
             map_fd: map_fd as u32,
             _pad0: 0,
-            key: &current_key as *const _ as u64,
-            value: &mut next_key as *mut _ as u64,
+            key: &raw const current_key as u64,
+            value: &raw mut next_key as u64,
             flags: 0,
         };
 
-        let ret = sys_bpf(
-            BPF_MAP_GET_NEXT_KEY,
-            &next_attr as *const _ as u64,
-            size_of::<MapElemAttr>() as u32,
-        );
+        // SAFETY: the key and the value are live and as large as the map's
+        let ret = unsafe { sys_bpf(BPF_MAP_GET_NEXT_KEY, &mut next_attr) };
 
         if ret == -2 {
             // ENOENT - end of iteration
@@ -713,7 +655,7 @@ fn test_prog_load() {
 
     let license = b"GPL\0";
 
-    let attr = ProgLoadAttr {
+    let mut attr = ProgLoadAttr {
         prog_type: BPF_PROG_TYPE_SOCKET_FILTER,
         insn_cnt: 2,
         insns: insns.as_ptr() as u64,
@@ -721,11 +663,9 @@ fn test_prog_load() {
         ..Default::default()
     };
 
-    let fd = sys_bpf(
-        BPF_PROG_LOAD,
-        &attr as *const _ as u64,
-        size_of::<ProgLoadAttr>() as u32,
-    );
+    // SAFETY: the instructions and the license are live and as long as
+    // `attr` says
+    let fd = unsafe { sys_bpf(BPF_PROG_LOAD, &mut attr) };
 
     if fd < 0 {
         print(b"BPF_PROG_LOAD:FAIL: returned ");
@@ -748,30 +688,24 @@ fn test_prog_load() {
 /// needs a heap block far past the slab's largest (vmalloc)
 fn test_prog_load_big() {
     const N: usize = 600_000;
-    let len = (N * 8) as u64;
-    let p = hk_syscall::sys_mmap(0, len, 3, 0x22, -1, 0); // RW, PRIVATE|ANON
-    if p < 0 {
+    let Ok(mut mem) = Anon::new(N * 8) else {
         println(b"BPF_PROG_LOAD_BIG:FAIL mmap");
         return;
-    }
-    // SAFETY: the mapping just made, N u64s
-    let insns = unsafe { core::slice::from_raw_parts_mut(p as *mut u64, N) };
+    };
+    let insns = mem.slice_mut::<u64>(0, N);
     insns.fill(0xb7); // r0 = 0
     insns[N - 1] = 0x95; // exit
     let license = b"GPL\0";
-    let attr = ProgLoadAttr {
+    let mut attr = ProgLoadAttr {
         prog_type: BPF_PROG_TYPE_SOCKET_FILTER,
         insn_cnt: N as u32,
-        insns: p as u64,
+        insns: insns.as_ptr() as u64,
         license: license.as_ptr() as u64,
         ..Default::default()
     };
-    let fd = sys_bpf(
-        BPF_PROG_LOAD,
-        &attr as *const _ as u64,
-        size_of::<ProgLoadAttr>() as u32,
-    );
-    hk_syscall::sys_munmap(p as u64, len);
+    // SAFETY: the instructions and the license are live and as long as
+    // `attr` says
+    let fd = unsafe { sys_bpf(BPF_PROG_LOAD, &mut attr) };
     if fd < 0 {
         fail_num(b"BPF_PROG_LOAD_BIG:FAIL returned ", fd);
         return;
@@ -782,7 +716,7 @@ fn test_prog_load_big() {
 
 /// Test invalid map type returns error
 fn test_invalid_map_type() {
-    let attr = MapCreateAttr {
+    let mut attr = MapCreateAttr {
         map_type: 999, // Invalid
         key_size: 4,
         value_size: 8,
@@ -790,11 +724,8 @@ fn test_invalid_map_type() {
         ..Default::default()
     };
 
-    let fd = sys_bpf(
-        BPF_MAP_CREATE,
-        &attr as *const _ as u64,
-        size_of::<MapCreateAttr>() as u32,
-    );
+    // SAFETY: `attr` holds no address
+    let fd = unsafe { sys_bpf(BPF_MAP_CREATE, &mut attr) };
 
     if fd >= 0 {
         println(b"BPF_INVALID_TYPE:FAIL: should have returned error");
@@ -816,19 +747,16 @@ fn test_invalid_map_type() {
 fn test_invalid_fd() {
     let key: u32 = 1;
     let mut value: u64 = 0;
-    let lookup_attr = MapElemAttr {
+    let mut lookup_attr = MapElemAttr {
         map_fd: 9999, // Invalid fd
         _pad0: 0,
-        key: &key as *const _ as u64,
-        value: &mut value as *mut _ as u64,
+        key: &raw const key as u64,
+        value: &raw mut value as u64,
         flags: 0,
     };
 
-    let ret = sys_bpf(
-        BPF_MAP_LOOKUP_ELEM,
-        &lookup_attr as *const _ as u64,
-        size_of::<MapElemAttr>() as u32,
-    );
+    // SAFETY: the key and the value are live and as large as the map's
+    let ret = unsafe { sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut lookup_attr) };
 
     if ret >= 0 {
         println(b"BPF_INVALID_FD:FAIL: should have returned error");
@@ -847,18 +775,16 @@ fn test_invalid_fd() {
 
 fn load_prog(insns: &[BpfInsn]) -> i64 {
     let license = b"GPL\0";
-    let attr = ProgLoadAttr {
+    let mut attr = ProgLoadAttr {
         prog_type: BPF_PROG_TYPE_SOCKET_FILTER,
         insn_cnt: insns.len() as u32,
         insns: insns.as_ptr() as u64,
         license: license.as_ptr() as u64,
         ..Default::default()
     };
-    sys_bpf(
-        BPF_PROG_LOAD,
-        &attr as *const _ as u64,
-        size_of::<ProgLoadAttr>() as u32,
-    )
+    // SAFETY: the instructions and the license are live and as long as
+    // `attr` says
+    unsafe { sys_bpf(BPF_PROG_LOAD, &mut attr) }
 }
 
 fn ld_map_fd_insns(dst: u8, fd: i32) -> [BpfInsn; 2] {
@@ -870,18 +796,15 @@ fn ld_map_fd_insns(dst: u8, fd: i32) -> [BpfInsn; 2] {
 
 fn map_lookup_u64(fd: i64, key: u32) -> Result<u64, i64> {
     let mut val = 0u64;
-    let attr = MapElemAttr {
+    let mut attr = MapElemAttr {
         map_fd: fd as u32,
         _pad0: 0,
-        key: &key as *const _ as u64,
-        value: &mut val as *mut _ as u64,
+        key: &raw const key as u64,
+        value: &raw mut val as u64,
         flags: 0,
     };
-    let r = sys_bpf(
-        BPF_MAP_LOOKUP_ELEM,
-        &attr as *const _ as u64,
-        size_of::<MapElemAttr>() as u32,
-    );
+    // SAFETY: the key and the value are live and as large as the map's
+    let r = unsafe { sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut attr) };
     if r == 0 { Ok(val) } else { Err(r) }
 }
 
@@ -897,16 +820,16 @@ fn udp_loopback_pair() -> (i32, i32, [u8; 16]) {
     let rx = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
     let tx = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
     let sa = lo_sockaddr(0);
-    sys_bind(rx, sa.as_ptr(), 16);
+    sys_bind(rx, &sa);
     let mut bound = [0u8; 16];
     let mut blen = 16u32;
-    sys_getsockname(rx, bound.as_mut_ptr(), &mut blen);
+    sys_getsockname(rx, &mut bound, &mut blen);
     let port = u16::from_be_bytes([bound[2], bound[3]]);
     (rx, tx, lo_sockaddr(port))
 }
 
-fn set_sock_int(fd: i32, opt: i32, val: i32) -> i64 {
-    sys_setsockopt(fd, SOL_SOCKET, opt, &val as *const i32 as *const u8, 4)
+fn set_sock_int(fd: i32, opt: Opt, val: i32) -> i64 {
+    sys_setsockopt(fd, opt, &val)
 }
 
 /// Live SO_ATTACH_BPF socket filter using BPF_PSEUDO_MAP_FD + map helpers
@@ -919,14 +842,14 @@ fn test_prog_map_ops() {
     let mut t = crate::harness::T::new(b"BPF_PROG_MAP_OPS");
     let u32_at = |b: &[u8], o: usize| u32::from_ne_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
 
-    let arr_fd = map_create(&MapCreateAttr {
+    let arr_fd = map_create(&mut MapCreateAttr {
         map_type: BPF_MAP_TYPE_ARRAY,
         key_size: 4,
         value_size: 8,
         max_entries: 4,
         ..Default::default()
     });
-    let hash_fd = map_create(&hash_attr(4, 8, 8));
+    let hash_fd = map_create(&mut hash_attr(4, 8, 8));
     t.ok(
         b"create maps",
         arr_fd >= 0 && hash_fd >= 0,
@@ -935,20 +858,17 @@ fn test_prog_map_ops() {
 
     // Array delete returns EINVAL on both Linux and hk
     let zero_k = 0u32;
-    let del_attr = MapElemAttr {
+    let mut del_attr = MapElemAttr {
         map_fd: arr_fd as u32,
         _pad0: 0,
-        key: &zero_k as *const _ as u64,
+        key: &raw const zero_k as u64,
         value: 0,
         flags: 0,
     };
+    // SAFETY: the key and the value are live and as large as the map's
     t.eq(
         b"array delete einval",
-        sys_bpf(
-            BPF_MAP_DELETE_ELEM,
-            &del_attr as *const _ as u64,
-            size_of::<MapElemAttr>() as u32,
-        ),
+        unsafe { sys_bpf(BPF_MAP_DELETE_ELEM, &mut del_attr) },
         EINVAL,
     );
 
@@ -1033,7 +953,7 @@ fn test_prog_map_ops() {
         0,
         6,
         0,
-        BPF_ADD as i32,
+        i32::from(BPF_ADD),
     ));
 
     // 3. skb_load_bytes(r9, 8, fp-24, 4) -> hash[42] update or delete
@@ -1176,40 +1096,10 @@ fn test_prog_map_ops() {
     sys_close(pfd as u64);
 
     let mut rbuf = [0u8; 32];
-    t.eq(
-        b"send 1",
-        sys_sendto(tx, b"ABCD".as_ptr(), 4, 0, dst.as_ptr(), 16),
-        4,
-    );
-    t.eq(
-        b"recv 1",
-        sys_recvfrom(
-            rx,
-            rbuf.as_mut_ptr(),
-            32,
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        ),
-        4,
-    );
-    t.eq(
-        b"send 2",
-        sys_sendto(tx, b"WXYZ".as_ptr(), 4, 0, dst.as_ptr(), 16),
-        4,
-    );
-    t.eq(
-        b"recv 2",
-        sys_recvfrom(
-            rx,
-            rbuf.as_mut_ptr(),
-            32,
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        ),
-        4,
-    );
+    t.eq(b"send 1", sys_sendto(tx, b"ABCD", 0, &dst[..16]), 4);
+    t.eq(b"recv 1", sys_recv(rx, &mut rbuf, 0), 4);
+    t.eq(b"send 2", sys_sendto(tx, b"WXYZ", 0, &dst[..16]), 4);
+    t.eq(b"recv 2", sys_recv(rx, &mut rbuf, 0), 4);
 
     t.eq(
         b"arr[0] count",
@@ -1238,23 +1128,8 @@ fn test_prog_map_ops() {
     );
 
     // Send "DEL!" to trigger bpf_map_delete_elem(hash, &42)
-    t.eq(
-        b"send del",
-        sys_sendto(tx, b"DEL!".as_ptr(), 4, 0, dst.as_ptr(), 16),
-        4,
-    );
-    t.eq(
-        b"recv del",
-        sys_recvfrom(
-            rx,
-            rbuf.as_mut_ptr(),
-            32,
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        ),
-        4,
-    );
+    t.eq(b"send del", sys_sendto(tx, b"DEL!", 0, &dst[..16]), 4);
+    t.eq(b"recv del", sys_recv(rx, &mut rbuf, 0), 4);
     t.eq(
         b"arr[0] after del",
         map_lookup_u64(arr_fd, 0).unwrap_or(999) as i64,
@@ -1272,7 +1147,7 @@ fn test_prog_map_ops() {
     );
 
     // Closing the map fd after BPF_PROG_LOAD keeps the referenced map alive
-    let ephem_fd = map_create(&MapCreateAttr {
+    let ephem_fd = map_create(&mut MapCreateAttr {
         map_type: BPF_MAP_TYPE_ARRAY,
         key_size: 4,
         value_size: 8,
@@ -1305,23 +1180,8 @@ fn test_prog_map_ops() {
         0,
     );
     sys_close(pfd2 as u64);
-    t.eq(
-        b"send ephem",
-        sys_sendto(tx2, b"ok".as_ptr(), 2, 0, dst2.as_ptr(), 16),
-        2,
-    );
-    t.eq(
-        b"recv ephem",
-        sys_recvfrom(
-            rx2,
-            rbuf.as_mut_ptr(),
-            32,
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        ),
-        2,
-    );
+    t.eq(b"send ephem", sys_sendto(tx2, b"ok", 0, &dst2[..16]), 2);
+    t.eq(b"recv ephem", sys_recv(rx2, &mut rbuf, 0), 2);
 
     for fd in [rx, tx, rx2, tx2, arr_fd as i32, hash_fd as i32] {
         if fd >= 0 {
@@ -1339,7 +1199,7 @@ fn test_verifier_maps() {
     const EINVAL: i64 = -22;
     let mut t = crate::harness::T::new(b"BPF_VERIFIER_MAPS");
 
-    let map_fd = map_create(&hash_attr(4, 8, 4));
+    let map_fd = map_create(&mut hash_attr(4, 8, 4));
     let sock_fd = sys_socket(AF_INET, SOCK_DGRAM, 0);
     t.ok(b"setup", map_fd >= 0 && sock_fd >= 0, map_fd.min(sock_fd));
     let ldf = ld_map_fd_insns(1, map_fd as i32);
@@ -1529,7 +1389,7 @@ fn test_sk_buff_ctx() {
     }
 
     // 2. Live UDP loopback filter reading __sk_buff fields + writing/reading cb[0..5]
-    let obs_fd = map_create(&MapCreateAttr {
+    let obs_fd = map_create(&mut MapCreateAttr {
         map_type: BPF_MAP_TYPE_ARRAY,
         key_size: 4,
         value_size: 64,
@@ -1599,40 +1459,22 @@ fn test_sk_buff_ctx() {
     sys_close(pfd as u64);
 
     let mut rbuf = [0u8; 32];
-    t.eq(
-        b"send",
-        sys_sendto(tx, b"hello".as_ptr(), 5, 0, dst.as_ptr(), 16),
-        5,
-    );
-    t.eq(
-        b"recv",
-        sys_recvfrom(
-            rx,
-            rbuf.as_mut_ptr(),
-            32,
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        ),
-        5,
-    );
+    t.eq(b"send", sys_sendto(tx, b"hello", 0, &dst[..16]), 5);
+    t.eq(b"recv", sys_recv(rx, &mut rbuf, 0), 5);
 
     let key = 0u32;
     let mut obs = [0u32; 16];
-    let attr = MapElemAttr {
+    let mut attr = MapElemAttr {
         map_fd: obs_fd as u32,
         _pad0: 0,
-        key: &key as *const _ as u64,
+        key: &raw const key as u64,
         value: obs.as_mut_ptr() as u64,
         flags: 0,
     };
+    // SAFETY: the key and the value are live and as large as the map's
     t.eq(
         b"lookup obs",
-        sys_bpf(
-            BPF_MAP_LOOKUP_ELEM,
-            &attr as *const _ as u64,
-            size_of::<MapElemAttr>() as u32,
-        ),
+        unsafe { sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut attr) },
         0,
     );
 

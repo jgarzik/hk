@@ -8,12 +8,13 @@
 
 use crate::harness::{fail_why, pass};
 use crate::helpers::*;
+use hk_syscall::Space;
 use hk_syscall::*;
 
 /// The line "`key` <n>" of /proc/vmstat
 pub fn counter(key: &[u8]) -> i64 {
     let mut buf = [0u8; 16384];
-    let n = read_file(b"/proc/vmstat\0", &mut buf).max(0) as usize;
+    let n = read_file(c"/proc/vmstat", &mut buf).max(0) as usize;
     buf[..n]
         .split(|&c| c == b'\n')
         .find_map(|l| l.strip_prefix(key)?.strip_prefix(b" "))
@@ -28,17 +29,17 @@ type Why = (&'static [u8], i64);
 
 /// Write `PAGES` new pages
 fn fault() -> Result<(), Why> {
+    let mut vm = Space::new();
     let len = PAGES * 4096;
     let rw = PROT_READ | PROT_WRITE;
-    let p = sys_mmap(0, len, rw, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let p = vm.mmap(0, len, rw, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if p < 0 {
         return Err((b"mmap", p));
     }
     for i in 0..PAGES {
-        // SAFETY: a page of the mapping above
-        unsafe { core::ptr::write_volatile((p as u64 + i * 4096) as *mut u8, 1) };
+        vm.put::<u8>(p as u64 + i * 4096, 1);
     }
-    sys_munmap(p as u64, len);
+    vm.munmap(p as u64, len);
     Ok(())
 }
 
@@ -48,7 +49,7 @@ fn read_disk() -> Result<bool, Why> {
     #[repr(align(4096))]
     struct Page([u8; 4096]);
     let mut page = Page([0; 4096]);
-    let fd = sys_open(b"/dev/vda\0".as_ptr(), O_RDONLY | O_DIRECT, 0);
+    let fd = sys_open(c"/dev/vda", O_RDONLY | O_DIRECT, 0);
     if fd < 0 {
         return if host_mode() {
             Ok(false)
@@ -56,7 +57,7 @@ fn read_disk() -> Result<bool, Why> {
             Err((b"open disk", fd))
         };
     }
-    let n = sys_pread64(fd as i32, page.0.as_mut_ptr(), 4096, 0);
+    let n = sys_pread64(fd as i32, &mut page.0[..4096], 0);
     sys_close(fd as u64);
     if n == 4096 {
         Ok(true)
@@ -87,7 +88,7 @@ fn counts() -> Result<(), Why> {
 /// This process's major faults (/proc/self/stat, field 12)
 pub fn majflt() -> i64 {
     let mut buf = [0u8; 512];
-    let n = read_file(b"/proc/self/stat\0", &mut buf).max(0) as usize;
+    let n = read_file(c"/proc/self/stat", &mut buf).max(0) as usize;
     let comm_end = buf[..n].iter().rposition(|&c| c == b')').unwrap_or(0);
     buf[comm_end..n]
         .split(|&c| c == b' ')
@@ -99,22 +100,22 @@ pub fn majflt() -> i64 {
 /// Major faults of a read of /dev/vda's megabyte `MB` through a new
 /// mapping: (this process's, pgmajfault's)
 fn map_disk(fd: i64) -> Result<(i64, i64), Why> {
+    let mut vm = Space::new();
     const MB: u64 = 3 << 20;
-    let p = sys_mmap(0, 4096, PROT_READ, MAP_SHARED, fd as i32, MB);
+    let p = vm.mmap(0, 4096, PROT_READ, MAP_SHARED, fd as i32, MB);
     if p < 0 {
         return Err((b"mmap disk", p));
     }
     let (own, all) = (majflt(), counter(b"pgmajfault"));
-    // SAFETY: the page mapped above
-    unsafe { core::ptr::read_volatile(p as *const u8) };
+    vm.get::<u8>(p as u64);
     let d = (majflt() - own, counter(b"pgmajfault") - all);
-    sys_munmap(p as u64, 4096);
+    vm.munmap(p as u64, 4096);
     Ok(d)
 }
 
 fn major_faults() -> Result<(), Why> {
     const POSIX_FADV_DONTNEED: i32 = 4;
-    let fd = sys_open(b"/dev/vda\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/dev/vda", O_RDONLY, 0);
     if fd < 0 {
         return if host_mode() {
             Ok(())

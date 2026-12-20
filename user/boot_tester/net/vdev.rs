@@ -10,10 +10,13 @@
 //!   `IFLA_NET_NS_PID`, run real cross-netns IPv4 ARP + UDP + TCP traffic,
 //!   and verify parent end disappears when child netns exits.
 
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
-    AF_INET, CLONE_NEWNET, O_RDONLY, SOCK_DGRAM, SOCK_STREAM, sys_accept, sys_bind, sys_close,
-    sys_connect, sys_exit, sys_finit_module, sys_fork, sys_ioctl, sys_listen, sys_open, sys_pipe2,
-    sys_read, sys_recvfrom, sys_sendto, sys_socket, sys_unshare, sys_wait4, sys_write,
+    AF_INET, CLONE_NEWNET, O_RDONLY, Out, SIOCGIFADDR, SOCK_DGRAM, SOCK_STREAM, cmds, sys_accept,
+    sys_bind, sys_close, sys_connect, sys_exit, sys_finit_module, sys_fork, sys_ioctl, sys_listen,
+    sys_open, sys_pipe2, sys_read, sys_recv, sys_recvfrom, sys_send, sys_sendto, sys_socket,
+    sys_unshare, sys_wait4, sys_write,
 };
 
 use crate::harness::T;
@@ -31,7 +34,6 @@ const IFLA_LINKMODE: u16 = 17;
 const IFLA_LINKINFO: u16 = 18;
 const IFLA_GROUP: u16 = 27;
 const IFA_LABEL: u16 = 3;
-const SIOCGIFADDR: u64 = 0x8915;
 
 const IF_OPER_UNKNOWN: u8 = 0;
 const IF_OPER_DOWN: u8 = 2;
@@ -42,7 +44,12 @@ const IF_LINK_MODE_DEFAULT: u8 = 0;
 const IF_LINK_MODE_DORMANT: u8 = 1;
 const IFLA_NET_NS_PID: u16 = 19;
 const IFLA_NET_NS_FD: u16 = 28;
-const SIOCSIFNAME: u64 = 0x8923;
+// SAFETY: numbers and arguments as in Linux include/uapi/linux/sockios.h
+cmds! {
+    unsafe Ioctl {
+        SIOCSIFNAME = 0x8923 => Out<[u8; 40]>;
+    }
+}
 const AF_NETLINK: i32 = 16;
 const NETLINK_KOBJECT_UEVENT: i32 = 15;
 const MSG_DONTWAIT: i32 = 0x40;
@@ -74,15 +81,12 @@ pub fn ensure_vdev_modules() {
         return;
     }
     for (path, params) in [
-        (
-            b"/lib/modules/dummy.ko\0".as_slice(),
-            b"numdummies=0\0".as_slice(),
-        ),
-        (b"/lib/modules/veth.ko\0".as_slice(), b"\0".as_slice()),
+        (c"/lib/modules/dummy.ko", c"numdummies=0"),
+        (c"/lib/modules/veth.ko", c""),
     ] {
-        let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+        let fd = sys_open(path, O_RDONLY, 0);
         if fd >= 0 {
-            let _ = sys_finit_module(fd as i32, params.as_ptr(), 0);
+            let _ = sys_finit_module(fd as i32, params, 0);
             let _ = sys_close(fd as u64);
         }
     }
@@ -108,23 +112,23 @@ fn build_linkinfo(out: &mut [u8; 256], kind: &[u8], data: Option<&[u8]>) -> usiz
 }
 
 /// Query a link by name: returns `Some((ifindex, flags, iflink, mtu, kind_len, kind_buf))`.
-struct LinkQuery {
-    ifindex: u32,
-    flags: u32,
-    iflink: u32,
-    mtu: u32,
-    operstate: u8,
-    link_mode: u8,
-    mac: [u8; 6],
-    kind: [u8; 16],
-    kind_len: usize,
+pub struct LinkQuery {
+    pub ifindex: u32,
+    pub flags: u32,
+    pub iflink: u32,
+    pub mtu: u32,
+    pub operstate: u8,
+    pub link_mode: u8,
+    pub mac: [u8; 6],
+    pub kind: [u8; 16],
+    pub kind_len: usize,
 }
 
-fn get_link_by_name(nl: &mut Nl, name_nul: &[u8]) -> Result<LinkQuery, i32> {
+pub fn get_link_by_name(nl: &mut Nl, name_nul: &[u8]) -> Result<LinkQuery, i32> {
     let mut r = Req::new(RTM_GETLINK, 0, &ifinfo(0, 0, 0));
     r.attr(IFLA_IFNAME, name_nul);
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut err = -19;
     let mut out: Option<LinkQuery> = None;
@@ -159,19 +163,19 @@ fn get_link_by_name(nl: &mut Nl, name_nul: &[u8]) -> Result<LinkQuery, i32> {
                     .and_then(|b| b.first().copied())
                     .unwrap_or(0);
                 let mut mac = [0u8; 6];
-                if let Some(a) = m.attr(16, IFLA_ADDRESS) {
-                    if a.len() >= 6 {
-                        mac.copy_from_slice(&a[..6]);
-                    }
+                if let Some(a) = m.attr(16, IFLA_ADDRESS)
+                    && a.len() >= 6
+                {
+                    mac.copy_from_slice(&a[..6]);
                 }
                 let mut kind = [0u8; 16];
                 let mut kind_len = 0;
-                if let Some(li) = m.attr(16, IFLA_LINKINFO) {
-                    if let Some(k) = find_nested_attr(li, IFLA_INFO_KIND) {
-                        let l = k.iter().position(|&c| c == 0).unwrap_or(k.len()).min(16);
-                        kind[..l].copy_from_slice(&k[..l]);
-                        kind_len = l;
-                    }
+                if let Some(li) = m.attr(16, IFLA_LINKINFO)
+                    && let Some(k) = find_nested_attr(li, IFLA_INFO_KIND)
+                {
+                    let l = k.iter().position(|&c| c == 0).unwrap_or(k.len()).min(16);
+                    kind[..l].copy_from_slice(&k[..l]);
+                    kind_len = l;
                 }
                 out = Some(LinkQuery {
                     ifindex,
@@ -209,7 +213,7 @@ fn find_nested_attr(mut b: &[u8], want: u16) -> Option<&[u8]> {
     None
 }
 
-fn del_link_by_index(nl: &mut Nl, idx: u32) -> i64 {
+pub fn del_link_by_index(nl: &mut Nl, idx: u32) -> i64 {
     let mut r = Req::new(RTM_DELLINK, 0, &ifinfo(idx, 0, 0));
     i64::from(nl.ack(&mut r))
 }
@@ -220,13 +224,13 @@ fn set_link_up(nl: &mut Nl, idx: u32, up: bool) -> i64 {
     i64::from(nl.ack(&mut r))
 }
 
-fn read_sysfs_u32(path_nul: &[u8]) -> Option<u32> {
-    let fd = sys_open(path_nul.as_ptr(), O_RDONLY, 0);
+fn read_sysfs_u32(path_nul: &CStr) -> Option<u32> {
+    let fd = sys_open(path_nul, O_RDONLY, 0);
     if fd < 0 {
         return None;
     }
     let mut buf = [0u8; 32];
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_read(fd as u64, &mut buf);
     let _ = sys_close(fd as u64);
     if n <= 0 {
         return None;
@@ -235,7 +239,7 @@ fn read_sysfs_u32(path_nul: &[u8]) -> Option<u32> {
     let mut any = false;
     for &b in &buf[..n as usize] {
         if b.is_ascii_digit() {
-            val = val * 10 + (b - b'0') as u32;
+            val = val * 10 + u32::from(b - b'0');
             any = true;
         } else {
             break;
@@ -293,8 +297,8 @@ fn test_dummy(name: &'static [u8]) -> bool {
     // Verify RTM_GETLINK attributes.
     match get_link_by_name(&mut nl, b"dummy0\0") {
         Ok(q) => {
-            t.ok(b"ifindex > 1", q.ifindex > 1, q.ifindex as i64);
-            t.eq(b"mtu 9000", q.mtu as i64, 9000);
+            t.ok(b"ifindex > 1", q.ifindex > 1, i64::from(q.ifindex));
+            t.eq(b"mtu 9000", i64::from(q.mtu), 9000);
             t.ok(b"mac match", q.mac == mac, 0);
             t.ok(
                 b"kind dummy",
@@ -304,7 +308,7 @@ fn test_dummy(name: &'static [u8]) -> bool {
             t.ok(
                 b"flags noarp|bcast",
                 (q.flags & (IFF_NOARP | IFF_BROADCAST)) == (IFF_NOARP | IFF_BROADCAST),
-                q.flags as i64,
+                i64::from(q.flags),
             );
             t.eq(b"up", set_link_up(&mut nl, q.ifindex, true), 0);
             if let Ok(q2) = get_link_by_name(&mut nl, b"dummy0\0") {
@@ -312,7 +316,7 @@ fn test_dummy(name: &'static [u8]) -> bool {
                     b"up flags",
                     (q2.flags & (IFF_UP | IFF_RUNNING | IFF_LOWER_UP))
                         == (IFF_UP | IFF_RUNNING | IFF_LOWER_UP),
-                    q2.flags as i64,
+                    i64::from(q2.flags),
                 );
             } else {
                 t.ok(b"get up", false, 0);
@@ -328,14 +332,14 @@ fn test_dummy(name: &'static [u8]) -> bool {
             );
         }
         Err(e) => {
-            t.ok(b"get dummy0", false, e as i64);
+            t.ok(b"get dummy0", false, i64::from(e));
         }
     }
 
     !t.failed()
 }
 
-fn create_veth_req(
+pub fn create_veth_req(
     nl: &mut Nl,
     name_nul: &[u8],
     peer_name_nul: &[u8],
@@ -395,8 +399,16 @@ fn test_veth_basic(name: &'static [u8]) -> bool {
             &q1.kind[..q1.kind_len] == b"veth",
             q1.kind_len as i64,
         );
-        t.eq(b"iflink0 == idx1", q0.iflink as i64, q1.ifindex as i64);
-        t.eq(b"iflink1 == idx0", q1.iflink as i64, q0.ifindex as i64);
+        t.eq(
+            b"iflink0 == idx1",
+            i64::from(q0.iflink),
+            i64::from(q1.ifindex),
+        );
+        t.eq(
+            b"iflink1 == idx0",
+            i64::from(q1.iflink),
+            i64::from(q0.ifindex),
+        );
 
         // Carrier starts off when only one end is UP, turns on when both are UP.
         t.eq(b"up0", set_link_up(&mut nl, q0.ifindex, true), 0);
@@ -404,25 +416,26 @@ fn test_veth_basic(name: &'static [u8]) -> bool {
             t.ok(
                 b"veth0 no carrier yet",
                 (a.flags & IFF_LOWER_UP) == 0,
-                a.flags as i64,
+                i64::from(a.flags),
             );
         }
+        // Linkwatch sets the operational state, some time after.
         t.eq(b"up1", set_link_up(&mut nl, q1.ifindex, true), 0);
-        if let (Ok(a), Ok(b)) = (
-            get_link_by_name(&mut nl, b"veth0\0"),
-            get_link_by_name(&mut nl, b"veth1\0"),
+        if let (Some(a), Some(b)) = (
+            wait_operstate(&mut nl, b"veth0\0", IF_OPER_UP),
+            wait_operstate(&mut nl, b"veth1\0", IF_OPER_UP),
         ) {
             t.ok(
                 b"veth0 carrier on",
                 (a.flags & (IFF_UP | IFF_LOWER_UP | IFF_RUNNING))
                     == (IFF_UP | IFF_LOWER_UP | IFF_RUNNING),
-                a.flags as i64,
+                i64::from(a.flags),
             );
             t.ok(
                 b"veth1 carrier on",
                 (b.flags & (IFF_UP | IFF_LOWER_UP | IFF_RUNNING))
                     == (IFF_UP | IFF_LOWER_UP | IFF_RUNNING),
-                b.flags as i64,
+                i64::from(b.flags),
             );
         }
         // Bringing veth1 down drops carrier on veth0 too.
@@ -431,7 +444,7 @@ fn test_veth_basic(name: &'static [u8]) -> bool {
             t.ok(
                 b"veth0 carrier off",
                 (a.flags & IFF_LOWER_UP) == 0,
-                a.flags as i64,
+                i64::from(a.flags),
             );
         }
 
@@ -470,10 +483,10 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
     let mut p_go = [0i32; 2];
     let mut p_srv = [0i32; 2];
     let mut p_done = [0i32; 2];
-    if sys_pipe2(p_ready.as_mut_ptr(), 0) != 0
-        || sys_pipe2(p_go.as_mut_ptr(), 0) != 0
-        || sys_pipe2(p_srv.as_mut_ptr(), 0) != 0
-        || sys_pipe2(p_done.as_mut_ptr(), 0) != 0
+    if sys_pipe2(&mut p_ready, 0) != 0
+        || sys_pipe2(&mut p_go, 0) != 0
+        || sys_pipe2(&mut p_srv, 0) != 0
+        || sys_pipe2(&mut p_done, 0) != 0
     {
         t.ok(b"pipe", false, 0);
         return false;
@@ -482,9 +495,9 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
     let pid = sys_fork();
     if pid == 0 {
         let ok = sys_unshare(CLONE_NEWNET) == 0;
-        let _ = sys_write(p_ready[1] as u64, [u8::from(ok)].as_ptr(), 1);
+        let _ = sys_write(p_ready[1] as u64, &[u8::from(ok)]);
         let mut b = [0u8; 1];
-        if sys_read(p_go[0] as u64, b.as_mut_ptr(), 1) != 1 || b[0] != 1 {
+        if sys_read(p_go[0] as u64, &mut b) != 1 || b[0] != 1 {
             sys_exit(1);
         }
         let Some(mut nl) = Nl::open() else {
@@ -502,53 +515,39 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
         // Start UDP and TCP echo servers on 10.201.0.2.
         let us = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
         let usa = ipv4_sa([10, 201, 0, 2], 7777);
-        if us < 0 || sys_bind(us, usa.as_ptr(), 16) != 0 {
+        if us < 0 || sys_bind(us, &usa[..16]) != 0 {
             sys_exit(6);
         }
         let ts = sys_socket(AF_INET, SOCK_STREAM, 0) as i32;
         let tsa = ipv4_sa([10, 201, 0, 2], 7778);
-        if ts < 0 || sys_bind(ts, tsa.as_ptr(), 16) != 0 || sys_listen(ts, 4) != 0 {
+        if ts < 0 || sys_bind(ts, &tsa[..16]) != 0 || sys_listen(ts, 4) != 0 {
             sys_exit(7);
         }
-        let _ = sys_write(p_srv[1] as u64, b"R".as_ptr(), 1);
+        let _ = sys_write(p_srv[1] as u64, b"R");
 
         // Echo one UDP datagram.
         let mut ubuf = [0u8; 32];
         let mut peer_sa = [0u8; 16];
         let mut peer_len = 16u32;
-        let un = sys_recvfrom(
-            us,
-            ubuf.as_mut_ptr(),
-            ubuf.len(),
-            0,
-            peer_sa.as_mut_ptr(),
-            &mut peer_len,
-        );
+        let un = sys_recvfrom(us, &mut ubuf, 0, &mut peer_sa, &mut peer_len);
         if un != 10 || &ubuf[..10] != b"hello veth" {
             sys_exit(8);
         }
-        let _ = sys_sendto(us, b"ack veth".as_ptr(), 8, 0, peer_sa.as_ptr(), peer_len);
+        let _ = sys_sendto(us, b"ack veth", 0, &peer_sa[..peer_len as usize]);
 
         // Echo one TCP payload.
-        let acc = sys_accept(ts, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+        let acc = sys_accept(ts) as i32;
         if acc < 0 {
             sys_exit(9);
         }
         let mut tbuf = [0u8; 32];
-        let tn = sys_recvfrom(
-            acc,
-            tbuf.as_mut_ptr(),
-            tbuf.len(),
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
+        let tn = sys_recv(acc, &mut tbuf, 0);
         if tn != 13 || &tbuf[..13] != b"tcp-over-veth" {
             sys_exit(10);
         }
-        let _ = sys_sendto(acc, tbuf.as_ptr(), 13, 0, core::ptr::null(), 0);
+        let _ = sys_send(acc, &tbuf[..13], 0);
 
-        let _ = sys_read(p_done[0] as u64, b.as_mut_ptr(), 1);
+        let _ = sys_read(p_done[0] as u64, &mut b);
         let _ = sys_close(acc as u64);
         let _ = sys_close(ts as u64);
         let _ = sys_close(us as u64);
@@ -556,7 +555,7 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
     }
 
     let mut b = [0u8; 1];
-    let nr = sys_read(p_ready[0] as u64, b.as_mut_ptr(), 1);
+    let nr = sys_read(p_ready[0] as u64, &mut b);
     t.ok(b"child netns", nr == 1 && b[0] == 1, nr);
 
     if let Some(mut nl) = Nl::open() {
@@ -579,9 +578,9 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
         } else {
             t.ok(b"get vx0", false, 0);
         }
-        let _ = sys_write(p_go[1] as u64, &[1u8] as *const u8, 1);
+        let _ = sys_write(p_go[1] as u64, &[1u8]);
 
-        let sr = sys_read(p_srv[0] as u64, b.as_mut_ptr(), 1);
+        let sr = sys_read(p_srv[0] as u64, &mut b);
         t.ok(b"child servers ready", sr == 1 && b[0] == b'R', sr);
 
         // UDP exchange across veth pair (exercises ARP resolution + IPv4 + UDP).
@@ -589,18 +588,11 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
         let udst = ipv4_sa([10, 201, 0, 2], 7777);
         t.eq(
             b"udp send",
-            sys_sendto(ucli, b"hello veth".as_ptr(), 10, 0, udst.as_ptr(), 16),
+            sys_sendto(ucli, b"hello veth", 0, &udst[..16]),
             10,
         );
         let mut rbuf = [0u8; 32];
-        let rn = sys_recvfrom(
-            ucli,
-            rbuf.as_mut_ptr(),
-            rbuf.len(),
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
+        let rn = sys_recv(ucli, &mut rbuf, 0);
         t.eq(b"udp echo len", rn, 8);
         t.ok(b"udp echo data", rn == 8 && &rbuf[..8] == b"ack veth", rn);
         let _ = sys_close(ucli as u64);
@@ -608,20 +600,9 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
         // TCP exchange across veth pair.
         let tcli = sys_socket(AF_INET, SOCK_STREAM, 0) as i32;
         let tdst = ipv4_sa([10, 201, 0, 2], 7778);
-        t.eq(b"tcp connect", sys_connect(tcli, tdst.as_ptr(), 16), 0);
-        t.eq(
-            b"tcp send",
-            sys_sendto(tcli, b"tcp-over-veth".as_ptr(), 13, 0, core::ptr::null(), 0),
-            13,
-        );
-        let tn = sys_recvfrom(
-            tcli,
-            rbuf.as_mut_ptr(),
-            rbuf.len(),
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
+        t.eq(b"tcp connect", sys_connect(tcli, &tdst[..16]), 0);
+        t.eq(b"tcp send", sys_send(tcli, b"tcp-over-veth", 0), 13);
+        let tn = sys_recv(tcli, &mut rbuf, 0);
         t.eq(b"tcp echo len", tn, 13);
         t.ok(
             b"tcp echo data",
@@ -631,10 +612,10 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
         let _ = sys_close(tcli as u64);
 
         // Let child exit so its netns tears down, then verify vx0 disappears too.
-        let _ = sys_write(p_done[1] as u64, b"D".as_ptr(), 1);
+        let _ = sys_write(p_done[1] as u64, b"D");
         let mut st = 0i32;
-        let _ = sys_wait4(pid, &mut st, 0, 0);
-        t.eq(b"child exit", st as i64, 0);
+        let _ = sys_wait4(pid, Some(&mut st), 0, None);
+        t.eq(b"child exit", i64::from(st), 0);
 
         // Wait up to 2s for async netns cleanup workqueue to delete vx0.
         let mut gone = false;
@@ -647,9 +628,9 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
         }
         t.ok(b"vx0 deleted on peer netns exit", gone, 0);
     } else {
-        let _ = sys_write(p_go[1] as u64, &[0u8] as *const u8, 1);
+        let _ = sys_write(p_go[1] as u64, &[0u8]);
         let mut st = 0i32;
-        let _ = sys_wait4(pid, &mut st, 0, 0);
+        let _ = sys_wait4(pid, Some(&mut st), 0, None);
         t.ok(b"nl open", false, 0);
     }
 
@@ -679,13 +660,13 @@ fn test_veth_sysfs() {
     ) {
         t.eq(
             b"sysfs iflink0",
-            read_sysfs_u32(b"/sys/class/net/vs0/iflink\0").map_or(-1, i64::from),
-            q1.ifindex as i64,
+            read_sysfs_u32(c"/sys/class/net/vs0/iflink").map_or(-1, i64::from),
+            i64::from(q1.ifindex),
         );
         t.eq(
             b"sysfs iflink1",
-            read_sysfs_u32(b"/sys/class/net/vs1/iflink\0").map_or(-1, i64::from),
-            q0.ifindex as i64,
+            read_sysfs_u32(c"/sys/class/net/vs1/iflink").map_or(-1, i64::from),
+            i64::from(q0.ifindex),
         );
         t.eq(b"del", del_link_by_index(&mut nl, q0.ifindex), 0);
     } else {
@@ -694,7 +675,7 @@ fn test_veth_sysfs() {
     t.done();
 }
 
-fn create_dummy_req(nl: &mut Nl, name_nul: &[u8]) -> i64 {
+pub fn create_dummy_req(nl: &mut Nl, name_nul: &[u8]) -> i64 {
     let mut li = [0u8; 256];
     let li_len = build_linkinfo(&mut li, b"dummy\0", None);
     let mut r = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(0, 0, 0));
@@ -712,20 +693,20 @@ fn rename_link_nl(nl: &mut Nl, idx: u32, new_name_nul: &[u8]) -> i64 {
 fn rename_link_ioctl(old_name: &[u8], new_name: &[u8]) -> i64 {
     let s = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
     if s < 0 {
-        return s as i64;
+        return i64::from(s);
     }
     let mut ifr = [0u8; 40];
     let on = old_name.len().min(15);
     ifr[..on].copy_from_slice(&old_name[..on]);
     let nn = new_name.len().min(15);
     ifr[16..16 + nn].copy_from_slice(&new_name[..nn]);
-    let ret = sys_ioctl(s, SIOCSIFNAME, ifr.as_mut_ptr() as u64);
+    let ret = sys_ioctl(s, SIOCSIFNAME, &mut ifr);
     let _ = sys_close(s as u64);
     ret
 }
 
-fn path_exists(path_nul: &[u8]) -> bool {
-    let fd = sys_open(path_nul.as_ptr(), O_RDONLY, 0);
+fn path_exists(path_nul: &CStr) -> bool {
+    let fd = sys_open(path_nul, O_RDONLY, 0);
     if fd >= 0 {
         let _ = sys_close(fd as u64);
         true
@@ -762,18 +743,22 @@ fn test_rename(name: &'static [u8]) -> bool {
         ENODEV,
     );
     if let Ok(q1) = get_link_by_name(&mut nl, b"dum_ren1\0") {
-        t.eq(b"same ifindex", q1.ifindex as i64, q0.ifindex as i64);
+        t.eq(
+            b"same ifindex",
+            i64::from(q1.ifindex),
+            i64::from(q0.ifindex),
+        );
     } else {
         t.ok(b"get1", false, 0);
     }
     t.ok(
         b"proc old gone",
-        !path_exists(b"/proc/sys/net/ipv4/conf/dum_ren0/forwarding\0"),
+        !path_exists(c"/proc/sys/net/ipv4/conf/dum_ren0/forwarding"),
         0,
     );
     t.ok(
         b"proc new exists",
-        path_exists(b"/proc/sys/net/ipv4/conf/dum_ren1/forwarding\0"),
+        path_exists(c"/proc/sys/net/ipv4/conf/dum_ren1/forwarding"),
         0,
     );
 
@@ -785,8 +770,12 @@ fn test_rename(name: &'static [u8]) -> bool {
         0,
     );
     if let Ok(q2) = get_link_by_name(&mut nl, b"dum_ren2\0") {
-        t.eq(b"up same ifindex", q2.ifindex as i64, q0.ifindex as i64);
-        t.ok(b"still up", (q2.flags & IFF_UP) != 0, q2.flags as i64);
+        t.eq(
+            b"up same ifindex",
+            i64::from(q2.ifindex),
+            i64::from(q0.ifindex),
+        );
+        t.ok(b"still up", (q2.flags & IFF_UP) != 0, i64::from(q2.flags));
     } else {
         t.ok(b"get2", false, 0);
     }
@@ -799,7 +788,11 @@ fn test_rename(name: &'static [u8]) -> bool {
         0,
     );
     if let Ok(q3) = get_link_by_name(&mut nl, b"dum_ren3\0") {
-        t.eq(b"ioctl same ifindex", q3.ifindex as i64, q0.ifindex as i64);
+        t.eq(
+            b"ioctl same ifindex",
+            i64::from(q3.ifindex),
+            i64::from(q0.ifindex),
+        );
     } else {
         t.ok(b"get3", false, 0);
     }
@@ -836,30 +829,22 @@ fn test_rename_sysfs_uevent() {
         return t.done();
     };
     let uev = sys_socket(AF_NETLINK, SOCK_DGRAM, NETLINK_KOBJECT_UEVENT) as i32;
-    t.ok(b"uev sock", uev >= 0, uev as i64);
+    t.ok(b"uev sock", uev >= 0, i64::from(uev));
     let mut sa = [0u8; 12];
     sa[0..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
     sa[8..12].copy_from_slice(&1u32.to_ne_bytes()); // group 1
-    t.eq(b"uev bind", sys_bind(uev, sa.as_ptr(), 12), 0);
+    t.eq(b"uev bind", sys_bind(uev, &sa), 0);
 
     t.eq(b"create", create_dummy_req(&mut nl, b"dumsys0\0"), 0);
     if let Ok(q0) = get_link_by_name(&mut nl, b"dumsys0\0") {
         t.eq(
             b"sysfs old",
-            read_sysfs_u32(b"/sys/class/net/dumsys0/ifindex\0").map_or(-1, i64::from),
-            q0.ifindex as i64,
+            read_sysfs_u32(c"/sys/class/net/dumsys0/ifindex").map_or(-1, i64::from),
+            i64::from(q0.ifindex),
         );
         // Drain any "add" uevents before renaming.
         let mut ubuf = [0u8; 2048];
-        while sys_recvfrom(
-            uev,
-            ubuf.as_mut_ptr(),
-            ubuf.len(),
-            MSG_DONTWAIT,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        ) > 0
-        {}
+        while sys_recv(uev, &mut ubuf, MSG_DONTWAIT) > 0 {}
 
         t.eq(
             b"rename",
@@ -868,25 +853,18 @@ fn test_rename_sysfs_uevent() {
         );
         t.ok(
             b"sysfs old gone",
-            !path_exists(b"/sys/class/net/dumsys0/ifindex\0"),
+            !path_exists(c"/sys/class/net/dumsys0/ifindex"),
             0,
         );
         t.eq(
             b"sysfs new",
-            read_sysfs_u32(b"/sys/class/net/dumsys1/ifindex\0").map_or(-1, i64::from),
-            q0.ifindex as i64,
+            read_sysfs_u32(c"/sys/class/net/dumsys1/ifindex").map_or(-1, i64::from),
+            i64::from(q0.ifindex),
         );
 
         let mut saw_move = false;
         for _ in 0..16 {
-            let n = sys_recvfrom(
-                uev,
-                ubuf.as_mut_ptr(),
-                ubuf.len(),
-                MSG_DONTWAIT,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-            );
+            let n = sys_recv(uev, &mut ubuf, MSG_DONTWAIT);
             if n <= 0 {
                 break;
             }
@@ -911,32 +889,8 @@ fn test_rename_sysfs_uevent() {
     t.done();
 }
 
-fn fmt_ns_path(buf: &mut [u8; 32], pid: i64) -> &[u8] {
-    let mut digits = [0u8; 20];
-    let mut n = 0;
-    let mut v = pid as u64;
-    loop {
-        digits[n] = b'0' + (v % 10) as u8;
-        n += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    let mut len = 0;
-    for &b in b"/proc/" {
-        buf[len] = b;
-        len += 1;
-    }
-    for i in (0..n).rev() {
-        buf[len] = digits[i];
-        len += 1;
-    }
-    for &b in b"/ns/net\0" {
-        buf[len] = b;
-        len += 1;
-    }
-    &buf[..len]
+fn fmt_ns_path(pid: i64) -> Path {
+    Path::new().with(b"/proc/").with(pid).with(b"/ns/net")
 }
 
 /// Move an existing `veth` end into a child netns via `IFLA_NET_NS_FD` +
@@ -949,10 +903,10 @@ fn test_move_netns(name: &'static [u8]) -> bool {
     let mut p_moved = [0i32; 2];
     let mut p_srv = [0i32; 2];
     let mut p_done = [0i32; 2];
-    if sys_pipe2(p_ready.as_mut_ptr(), 0) != 0
-        || sys_pipe2(p_moved.as_mut_ptr(), 0) != 0
-        || sys_pipe2(p_srv.as_mut_ptr(), 0) != 0
-        || sys_pipe2(p_done.as_mut_ptr(), 0) != 0
+    if sys_pipe2(&mut p_ready, 0) != 0
+        || sys_pipe2(&mut p_moved, 0) != 0
+        || sys_pipe2(&mut p_srv, 0) != 0
+        || sys_pipe2(&mut p_done, 0) != 0
     {
         t.ok(b"pipe", false, 0);
         return false;
@@ -967,9 +921,9 @@ fn test_move_netns(name: &'static [u8]) -> bool {
         } else {
             false
         };
-        let _ = sys_write(p_ready[1] as u64, [u8::from(ok && ok2)].as_ptr(), 1);
+        let _ = sys_write(p_ready[1] as u64, &[u8::from(ok && ok2)]);
         let mut b = [0u8; 1];
-        if sys_read(p_moved[0] as u64, b.as_mut_ptr(), 1) != 1 || b[0] != 1 {
+        if sys_read(p_moved[0] as u64, &mut b) != 1 || b[0] != 1 {
             sys_exit(1);
         }
         let Some(mut nl) = Nl::open() else {
@@ -994,33 +948,26 @@ fn test_move_netns(name: &'static [u8]) -> bool {
         }
         let us = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
         let usa = ipv4_sa([10, 202, 0, 2], 7780);
-        if us < 0 || sys_bind(us, usa.as_ptr(), 16) != 0 {
+        if us < 0 || sys_bind(us, &usa[..16]) != 0 {
             sys_exit(8);
         }
-        let _ = sys_write(p_srv[1] as u64, b"R".as_ptr(), 1);
+        let _ = sys_write(p_srv[1] as u64, b"R");
 
         let mut ubuf = [0u8; 32];
         let mut psa = [0u8; 16];
         let mut plen = 16u32;
-        let un = sys_recvfrom(
-            us,
-            ubuf.as_mut_ptr(),
-            ubuf.len(),
-            0,
-            psa.as_mut_ptr(),
-            &mut plen,
-        );
+        let un = sys_recvfrom(us, &mut ubuf, 0, &mut psa, &mut plen);
         if un != 9 || &ubuf[..9] != b"moved-pkt" {
             sys_exit(9);
         }
-        let _ = sys_sendto(us, b"moved-ack".as_ptr(), 9, 0, psa.as_ptr(), plen);
-        let _ = sys_read(p_done[0] as u64, b.as_mut_ptr(), 1);
+        let _ = sys_sendto(us, b"moved-ack", 0, &psa[..plen as usize]);
+        let _ = sys_read(p_done[0] as u64, &mut b);
         let _ = sys_close(us as u64);
         sys_exit(0);
     }
 
     let mut b = [0u8; 1];
-    let nr = sys_read(p_ready[0] as u64, b.as_mut_ptr(), 1);
+    let nr = sys_read(p_ready[0] as u64, &mut b);
     t.ok(b"child ready", nr == 1 && b[0] == 1, nr);
 
     if let Some(mut nl) = Nl::open() {
@@ -1033,9 +980,8 @@ fn test_move_netns(name: &'static [u8]) -> bool {
         t.eq(b"create dpid0", create_dummy_req(&mut nl, b"dpid0\0"), 0);
         t.eq(b"create clash0", create_dummy_req(&mut nl, b"clash0\0"), 0);
 
-        let mut nsp = [0u8; 32];
-        let nsfd = sys_open(fmt_ns_path(&mut nsp, pid).as_ptr(), O_RDONLY, 0) as i32;
-        t.ok(b"open nsfd", nsfd >= 0, nsfd as i64);
+        let nsfd = sys_open(&fmt_ns_path(pid), O_RDONLY, 0) as i32;
+        t.ok(b"open nsfd", nsfd >= 0, i64::from(nsfd));
 
         if let (Ok(q0), Ok(q1), Ok(qd), Ok(qc)) = (
             get_link_by_name(&mut nl, b"mv0\0"),
@@ -1097,27 +1043,20 @@ fn test_move_netns(name: &'static [u8]) -> bool {
                 )),
                 0,
             );
-            let _ = sys_write(p_moved[1] as u64, &[1u8] as *const u8, 1);
+            let _ = sys_write(p_moved[1] as u64, &[1u8]);
 
-            let sr = sys_read(p_srv[0] as u64, b.as_mut_ptr(), 1);
+            let sr = sys_read(p_srv[0] as u64, &mut b);
             t.ok(b"child srv", sr == 1 && b[0] == b'R', sr);
 
             let ucli = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
             let dst = ipv4_sa([10, 202, 0, 2], 7780);
             t.eq(
                 b"udp send",
-                sys_sendto(ucli, b"moved-pkt".as_ptr(), 9, 0, dst.as_ptr(), 16),
+                sys_sendto(ucli, b"moved-pkt", 0, &dst[..16]),
                 9,
             );
             let mut rbuf = [0u8; 32];
-            let rn = sys_recvfrom(
-                ucli,
-                rbuf.as_mut_ptr(),
-                rbuf.len(),
-                0,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-            );
+            let rn = sys_recv(ucli, &mut rbuf, 0);
             t.eq(b"udp ack len", rn, 9);
             t.ok(b"udp ack data", rn == 9 && &rbuf[..9] == b"moved-ack", rn);
             let _ = sys_close(ucli as u64);
@@ -1125,20 +1064,20 @@ fn test_move_netns(name: &'static [u8]) -> bool {
             t.eq(b"del clash0", del_link_by_index(&mut nl, qc.ifindex), 0);
         } else {
             t.ok(b"get links", false, 0);
-            let _ = sys_write(p_moved[1] as u64, &[0u8] as *const u8, 1);
+            let _ = sys_write(p_moved[1] as u64, &[0u8]);
         }
         if nsfd >= 0 {
             let _ = sys_close(nsfd as u64);
         }
     } else {
-        let _ = sys_write(p_moved[1] as u64, &[0u8] as *const u8, 1);
+        let _ = sys_write(p_moved[1] as u64, &[0u8]);
         t.ok(b"nl open", false, 0);
     }
 
-    let _ = sys_write(p_done[1] as u64, b"D".as_ptr(), 1);
+    let _ = sys_write(p_done[1] as u64, b"D");
     let mut st = 0i32;
-    let _ = sys_wait4(pid, &mut st, 0, 0);
-    t.eq(b"child exit", st as i64, 0);
+    let _ = sys_wait4(pid, Some(&mut st), 0, None);
+    t.eq(b"child exit", i64::from(st), 0);
 
     for f in [
         p_ready[0], p_ready[1], p_moved[0], p_moved[1], p_srv[0], p_srv[1], p_done[0], p_done[1],
@@ -1150,7 +1089,7 @@ fn test_move_netns(name: &'static [u8]) -> bool {
 
 fn wait_operstate(nl: &mut Nl, name_nul: &[u8], want: u8) -> Option<LinkQuery> {
     let mut last = None;
-    for _ in 0..40 {
+    for _ in 0..400 {
         if let Ok(q) = get_link_by_name(nl, name_nul) {
             if q.operstate == want {
                 return Some(q);
@@ -1184,11 +1123,15 @@ fn test_operstate(name: &'static [u8]) -> bool {
         t.ok(b"get", false, 0);
         return false;
     };
-    t.eq(b"down op0", q0.operstate as i64, IF_OPER_DOWN as i64);
+    t.eq(
+        b"down op0",
+        i64::from(q0.operstate),
+        i64::from(IF_OPER_DOWN),
+    );
     t.eq(
         b"default lm0",
-        q0.link_mode as i64,
-        IF_LINK_MODE_DEFAULT as i64,
+        i64::from(q0.link_mode),
+        i64::from(IF_LINK_MODE_DEFAULT),
     );
 
     // Put op0 in IF_LINK_MODE_DORMANT.
@@ -1198,8 +1141,8 @@ fn test_operstate(name: &'static [u8]) -> bool {
     if let Ok(q) = get_link_by_name(&mut nl, b"op0\0") {
         t.eq(
             b"lm0 == dormant",
-            q.link_mode as i64,
-            IF_LINK_MODE_DORMANT as i64,
+            i64::from(q.link_mode),
+            i64::from(IF_LINK_MODE_DORMANT),
         );
     }
 
@@ -1208,13 +1151,13 @@ fn test_operstate(name: &'static [u8]) -> bool {
     if let Some(q) = wait_operstate(&mut nl, b"op0\0", IF_OPER_LOWERLAYERDOWN) {
         t.eq(
             b"op0 lowerlayerdown",
-            q.operstate as i64,
-            IF_OPER_LOWERLAYERDOWN as i64,
+            i64::from(q.operstate),
+            i64::from(IF_OPER_LOWERLAYERDOWN),
         );
         t.ok(
             b"op0 not running",
             (q.flags & IFF_RUNNING) == 0,
-            q.flags as i64,
+            i64::from(q.flags),
         );
     } else {
         t.ok(b"wait lowerlayerdown", false, 0);
@@ -1223,22 +1166,30 @@ fn test_operstate(name: &'static [u8]) -> bool {
     // Bring op1 UP -> op1 becomes UP+RUNNING, op0 becomes DORMANT+!RUNNING.
     t.eq(b"up op1", set_link_up(&mut nl, q1.ifindex, true), 0);
     if let Some(q) = wait_operstate(&mut nl, b"op1\0", IF_OPER_UP) {
-        t.eq(b"op1 up", q.operstate as i64, IF_OPER_UP as i64);
-        t.ok(b"op1 running", (q.flags & IFF_RUNNING) != 0, q.flags as i64);
+        t.eq(b"op1 up", i64::from(q.operstate), i64::from(IF_OPER_UP));
+        t.ok(
+            b"op1 running",
+            (q.flags & IFF_RUNNING) != 0,
+            i64::from(q.flags),
+        );
     } else {
         t.ok(b"wait op1 up", false, 0);
     }
     if let Some(q) = wait_operstate(&mut nl, b"op0\0", IF_OPER_DORMANT) {
-        t.eq(b"op0 dormant", q.operstate as i64, IF_OPER_DORMANT as i64);
+        t.eq(
+            b"op0 dormant",
+            i64::from(q.operstate),
+            i64::from(IF_OPER_DORMANT),
+        );
         t.ok(
             b"op0 lower_up",
             (q.flags & IFF_LOWER_UP) != 0,
-            q.flags as i64,
+            i64::from(q.flags),
         );
         t.ok(
             b"op0 dormant !running",
             (q.flags & IFF_RUNNING) == 0,
-            q.flags as i64,
+            i64::from(q.flags),
         );
     } else {
         t.ok(b"wait op0 dormant", false, 0);
@@ -1249,11 +1200,15 @@ fn test_operstate(name: &'static [u8]) -> bool {
     r.attr(IFLA_OPERSTATE, &[IF_OPER_UP]);
     t.eq(b"set operstate up", i64::from(nl.ack(&mut r)), 0);
     if let Ok(q) = get_link_by_name(&mut nl, b"op0\0") {
-        t.eq(b"op0 promoted up", q.operstate as i64, IF_OPER_UP as i64);
+        t.eq(
+            b"op0 promoted up",
+            i64::from(q.operstate),
+            i64::from(IF_OPER_UP),
+        );
         t.ok(
             b"op0 now running",
             (q.flags & IFF_RUNNING) != 0,
-            q.flags as i64,
+            i64::from(q.flags),
         );
     }
 
@@ -1264,13 +1219,13 @@ fn test_operstate(name: &'static [u8]) -> bool {
     if let Ok(q) = get_link_by_name(&mut nl, b"op0\0") {
         t.eq(
             b"op0 back dormant",
-            q.operstate as i64,
-            IF_OPER_DORMANT as i64,
+            i64::from(q.operstate),
+            i64::from(IF_OPER_DORMANT),
         );
         t.ok(
             b"op0 running off",
             (q.flags & IFF_RUNNING) == 0,
-            q.flags as i64,
+            i64::from(q.flags),
         );
     }
 
@@ -1289,15 +1244,15 @@ fn test_operstate_sysfs() {
     if let Ok(q) = get_link_by_name(&mut nl, b"dop0\0") {
         t.eq(
             b"sysfs lm 0",
-            read_sysfs_u32(b"/sys/class/net/dop0/link_mode\0").map_or(-1, i64::from),
+            read_sysfs_u32(c"/sys/class/net/dop0/link_mode").map_or(-1, i64::from),
             0,
         );
         t.eq(b"up", set_link_up(&mut nl, q.ifindex, true), 0);
         if let Ok(qu) = get_link_by_name(&mut nl, b"dop0\0") {
             t.eq(
                 b"dummy up unknown",
-                qu.operstate as i64,
-                IF_OPER_UNKNOWN as i64,
+                i64::from(qu.operstate),
+                i64::from(IF_OPER_UNKNOWN),
             );
         }
         let mut r = Req::new(RTM_SETLINK, 0, &ifinfo(q.ifindex, 0, 0));
@@ -1306,14 +1261,14 @@ fn test_operstate_sysfs() {
         t.eq(b"set dormant", i64::from(nl.ack(&mut r)), 0);
         t.eq(
             b"sysfs lm 1",
-            read_sysfs_u32(b"/sys/class/net/dop0/link_mode\0").map_or(-1, i64::from),
+            read_sysfs_u32(c"/sys/class/net/dop0/link_mode").map_or(-1, i64::from),
             1,
         );
         // Check operstate file reads "dormant\n".
-        let fd = sys_open(b"/sys/class/net/dop0/operstate\0".as_ptr(), O_RDONLY, 0);
+        let fd = sys_open(c"/sys/class/net/dop0/operstate", O_RDONLY, 0);
         let mut buf = [0u8; 32];
         let n = if fd >= 0 {
-            let k = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+            let k = sys_read(fd as u64, &mut buf);
             let _ = sys_close(fd as u64);
             k
         } else {
@@ -1334,7 +1289,7 @@ fn test_operstate_sysfs() {
 fn get_link_by_index(nl: &mut Nl, idx: u32) -> Result<LinkQuery, i32> {
     let mut r = Req::new(RTM_GETLINK, 0, &ifinfo(idx, 0, 0));
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut err = -19;
     let mut out: Option<LinkQuery> = None;
@@ -1496,7 +1451,7 @@ fn test_create_del_edges(name: &'static [u8]) -> bool {
         let check_gifaddr = |nm: &[u8], want: [u8; 4]| -> bool {
             let mut ifr = [0u8; 40];
             ifr[..nm.len()].copy_from_slice(nm);
-            sys_ioctl(ioc, SIOCGIFADDR, ifr.as_mut_ptr() as u64) == 0 && ifr[20..24] == want
+            sys_ioctl(ioc, SIOCGIFADDR, &mut ifr) == 0 && ifr[20..24] == want
         };
         t.ok(b"gifaddr rn_b", check_gifaddr(b"rn_b", [10, 230, 0, 1]), 0);
         t.ok(
@@ -1562,8 +1517,8 @@ fn test_create_del_edges(name: &'static [u8]) -> bool {
     // Unnamed veth created with IFLA_NET_NS_PID puts BOTH ends in target netns.
     let mut p_ready = [-1i32; 2];
     let mut p_go = [-1i32; 2];
-    t.eq(b"pipe1", sys_pipe2(p_ready.as_mut_ptr(), 0), 0);
-    t.eq(b"pipe2", sys_pipe2(p_go.as_mut_ptr(), 0), 0);
+    t.eq(b"pipe1", sys_pipe2(&mut p_ready, 0), 0);
+    t.eq(b"pipe2", sys_pipe2(&mut p_go, 0), 0);
     let cpid = sys_fork();
     if cpid == 0 {
         let _ = sys_close(p_ready[0] as u64);
@@ -1571,9 +1526,9 @@ fn test_create_del_edges(name: &'static [u8]) -> bool {
         if sys_unshare(CLONE_NEWNET) != 0 {
             sys_exit(2);
         }
-        let _ = sys_write(p_ready[1] as u64, b"R".as_ptr(), 1);
+        let _ = sys_write(p_ready[1] as u64, b"R");
         let mut b = [0u8; 1];
-        let _ = sys_read(p_go[0] as u64, b.as_mut_ptr(), 1);
+        let _ = sys_read(p_go[0] as u64, &mut b);
         let Some(mut cnl) = Nl::open() else {
             sys_exit(3);
         };
@@ -1594,7 +1549,7 @@ fn test_create_del_edges(name: &'static [u8]) -> bool {
     let _ = sys_close(p_ready[1] as u64);
     let _ = sys_close(p_go[0] as u64);
     let mut rb = [0u8; 1];
-    let _ = sys_read(p_ready[0] as u64, rb.as_mut_ptr(), 1);
+    let _ = sys_read(p_ready[0] as u64, &mut rb);
     let mut r_uvns = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(0, 0, 0));
     r_uvns
         .attr(IFLA_IFNAME, b"uv_ns\0")
@@ -1608,9 +1563,9 @@ fn test_create_del_edges(name: &'static [u8]) -> bool {
         i64::from(get_link_by_name(&mut nl, b"uv_ns\0").err().unwrap_or(0)),
         ENODEV,
     );
-    let _ = sys_write(p_go[1] as u64, b"G".as_ptr(), 1);
+    let _ = sys_write(p_go[1] as u64, b"G");
     let mut st = 0i32;
-    let _ = sys_wait4(cpid, &mut st, 0, 0);
+    let _ = sys_wait4(cpid, Some(&mut st), 0, None);
     t.eq(b"uv_ns child ok", i64::from(st), 0);
     let _ = sys_close(p_ready[0] as u64);
     let _ = sys_close(p_go[1] as u64);
@@ -1785,7 +1740,7 @@ fn test_move_sysfs_uevent() {
     // Prime old netns sysfs dentry cache for /sys/class/net/mvsys0.
     t.eq(
         b"sysfs before move",
-        read_sysfs_u32(b"/sys/class/net/mvsys0/ifindex\0").map_or(-1, i64::from),
+        read_sysfs_u32(c"/sys/class/net/mvsys0/ifindex").map_or(-1, i64::from),
         i64::from(qm.ifindex),
     );
 
@@ -1794,12 +1749,12 @@ fn test_move_sysfs_uevent() {
     let mut usa = [0u8; 12];
     usa[0..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
     usa[8..12].copy_from_slice(&1u32.to_ne_bytes()); // group 1
-    t.eq(b"uev old bind", sys_bind(uev_old, usa.as_ptr(), 12), 0);
+    t.eq(b"uev old bind", sys_bind(uev_old, &usa), 0);
 
     let mut p_ready = [-1i32; 2];
     let mut p_go = [-1i32; 2];
-    t.eq(b"pipe1", sys_pipe2(p_ready.as_mut_ptr(), 0), 0);
-    t.eq(b"pipe2", sys_pipe2(p_go.as_mut_ptr(), 0), 0);
+    t.eq(b"pipe1", sys_pipe2(&mut p_ready, 0), 0);
+    t.eq(b"pipe2", sys_pipe2(&mut p_go, 0), 0);
 
     let cpid = sys_fork();
     if cpid == 0 {
@@ -1810,23 +1765,16 @@ fn test_move_sysfs_uevent() {
             sys_exit(2);
         }
         let uev_new = sys_socket(AF_NETLINK, SOCK_DGRAM, NETLINK_KOBJECT_UEVENT) as i32;
-        if uev_new < 0 || sys_bind(uev_new, usa.as_ptr(), 12) != 0 {
+        if uev_new < 0 || sys_bind(uev_new, &usa) != 0 {
             sys_exit(3);
         }
-        let _ = sys_write(p_ready[1] as u64, b"R".as_ptr(), 1);
+        let _ = sys_write(p_ready[1] as u64, b"R");
         let mut b = [0u8; 1];
-        let _ = sys_read(p_go[0] as u64, b.as_mut_ptr(), 1);
+        let _ = sys_read(p_go[0] as u64, &mut b);
         let mut ubuf = [0u8; 1024];
         let mut saw_add = false;
         for _ in 0..32 {
-            let n = sys_recvfrom(
-                uev_new,
-                ubuf.as_mut_ptr(),
-                ubuf.len(),
-                MSG_DONTWAIT,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-            );
+            let n = sys_recv(uev_new, &mut ubuf, MSG_DONTWAIT);
             if n <= 0 {
                 break;
             }
@@ -1845,7 +1793,7 @@ fn test_move_sysfs_uevent() {
     let _ = sys_close(p_ready[1] as u64);
     let _ = sys_close(p_go[0] as u64);
     let mut rb = [0u8; 1];
-    let _ = sys_read(p_ready[0] as u64, rb.as_mut_ptr(), 1);
+    let _ = sys_read(p_ready[0] as u64, &mut rb);
 
     // Move mvsys0 into child's netns keeping its name.
     let mut mv = Req::new(RTM_SETLINK, 0, &ifinfo(qm.ifindex, 0, 0));
@@ -1853,7 +1801,7 @@ fn test_move_sysfs_uevent() {
     t.eq(b"move mvsys0", i64::from(nl.ack(&mut mv)), 0);
 
     // #10: Cached dentry in old netns sysfs must now return ENOENT.
-    let fd_after = sys_open(b"/sys/class/net/mvsys0/ifindex\0".as_ptr(), O_RDONLY, 0);
+    let fd_after = sys_open(c"/sys/class/net/mvsys0/ifindex", O_RDONLY, 0);
     if fd_after >= 0 {
         let _ = sys_close(fd_after as u64);
     }
@@ -1863,14 +1811,7 @@ fn test_move_sysfs_uevent() {
     let mut ubuf = [0u8; 1024];
     let mut saw_remove = false;
     for _ in 0..32 {
-        let n = sys_recvfrom(
-            uev_old,
-            ubuf.as_mut_ptr(),
-            ubuf.len(),
-            MSG_DONTWAIT,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
+        let n = sys_recv(uev_old, &mut ubuf, MSG_DONTWAIT);
         if n <= 0 {
             break;
         }
@@ -1884,9 +1825,9 @@ fn test_move_sysfs_uevent() {
     }
     t.ok(b"old netns remove uevent", saw_remove, 0);
 
-    let _ = sys_write(p_go[1] as u64, b"G".as_ptr(), 1);
+    let _ = sys_write(p_go[1] as u64, b"G");
     let mut st = 0i32;
-    let _ = sys_wait4(cpid, &mut st, 0, 0);
+    let _ = sys_wait4(cpid, Some(&mut st), 0, None);
     t.eq(b"new netns add uevent", i64::from(st), 0);
 
     let _ = sys_close(uev_old as u64);

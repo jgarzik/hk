@@ -1,10 +1,15 @@
 //! The UDP socket table (Linux udp_table: hash by local port, hash2 by
-//! local address and port; net/ipv4/udp.c)
+//! local address and port, hash4 by a connected socket's four-tuple;
+//! net/ipv4/udp.c)
 //!
 //! Every namespace shares one table, sized from memory at boot. A
 //! bound socket is on its port's `hash` slot (Linux sk_node) and on
 //! its (address, port) `hash2` slot (Linux udp_portaddr_node), each
-//! slot counting its sockets. Receive looks up hash2: (daddr, port),
+//! slot counting its sockets. A connected one is on its four-tuple's
+//! `hash4` slot too (Linux udp_lrpa_node), counted on its hash2 slot
+//! (Linux hash4_cnt), so thousands of connected sockets on one address
+//! and port are told apart by one lookup. Receive looks up hash4 if
+//! the address's hash2 slot counts any, then hash2: (daddr, port),
 //! then (INADDR_ANY, port), then the port slot for a socket whose
 //! address changed before its rehash (Linux __udp4_lib_lookup). Bind
 //! checks conflicts on the port slot, or on the two hash2 slots when
@@ -16,10 +21,13 @@
 //!
 //! A `hash` slot's lock (Linux hslot->lock) -> a `hash2` slot's lock
 //! (Linux hslot2->lock; one at a time, under its socket's port slot)
+//! or a `hash4` slot's (Linux hslot4->lock; likewise, never with a
+//! hash2 slot)
 //! and `REUSEPORT_LOCK` (under the port slot, never with a hash2 slot)
 //! -> `Inet.addr`. Lookups walk slots under `rcu::read_lock` once each,
 //! as Linux walks its hlists: a socket moved meanwhile may lead a walk
-//! into another chain, which the port slot fallback covers. Slot counts
+//! into another chain, which the port slot fallback covers; a hash4
+//! walk that ends at another slot's marker starts over. Slot counts
 //! change under their slot's lock; receive reads them unlocked (Linux
 //! `hslot->count > 10`).
 
@@ -43,6 +51,7 @@ use crate::util::hlist_nulls::{NullsGuard, NullsHead};
 
 crate::nulls_adapter!(pub(super) UdpHash, UdpSock, link);
 crate::nulls_adapter!(pub(super) UdpHash2, UdpSock, link2);
+crate::nulls_adapter!(UdpHash4, UdpSock, link4);
 crate::rcu_puts!(UdpSock, rcu);
 
 /// A slot (Linux struct udp_hslot): its chain, lock, and count
@@ -51,6 +60,9 @@ pub(super) struct Slot<A: crate::util::hlist_nulls::NullsAdapter> {
     /// Sockets on it (Linux count): changed under its lock, read
     /// unlocked by lookups choosing a table
     count: AtomicU32,
+    /// On a hash2 slot, its sockets that are on hash4 too (Linux
+    /// hash4_cnt): changed under its lock, read unlocked
+    hash4_cnt: AtomicU32,
 }
 
 impl<A: crate::util::hlist_nulls::NullsAdapter> Slot<A> {
@@ -63,12 +75,26 @@ impl<A: crate::util::hlist_nulls::NullsAdapter> Slot<A> {
         let n = self.count.load(Ordering::Relaxed).wrapping_add_signed(d);
         self.count.store(n, Ordering::Relaxed);
     }
+
+    /// Linux udp_has_hash4
+    fn has_hash4(&self) -> bool {
+        self.hash4_cnt.load(Ordering::Relaxed) != 0
+    }
+
+    /// Linux udp_hash4_inc, udp_hash4_dec, under the slot's lock
+    fn hash4_add(&self, d: i32) {
+        let _g = self.head.lock();
+        let n = self.hash4_cnt.load(Ordering::Relaxed);
+        self.hash4_cnt
+            .store(n.wrapping_add_signed(d), Ordering::Relaxed);
+    }
 }
 
 /// Linux udp_table
 struct Table {
     hash: Box<[Slot<UdpHash>]>,
     hash2: Box<[Slot<UdpHash2>]>,
+    hash4: Box<[Slot<UdpHash4>]>,
     mask: usize,
 }
 
@@ -83,6 +109,7 @@ fn slots<A: crate::util::hlist_nulls::NullsAdapter>(n: usize) -> Box<[Slot<A>]> 
         v.push(Slot {
             head: NullsHead::new(i),
             count: AtomicU32::new(0),
+            hash4_cnt: AtomicU32::new(0),
         });
     }
     v.into_boxed_slice()
@@ -90,7 +117,8 @@ fn slots<A: crate::util::hlist_nulls::NullsAdapter>(n: usize) -> Box<[Slot<A>]> 
 
 /// Size the table from memory (Linux udp_table_init:
 /// alloc_large_system_hash with one slot per 2 MiB, a power of two
-/// between UDP_HTABLE_SIZE_MIN and 64 Ki slots; hash2 as many)
+/// between UDP_HTABLE_SIZE_MIN and 64 Ki slots; hash2 and hash4 as
+/// many)
 pub fn init() {
     let n = (crate::FRAME_ALLOCATOR.buffer_pages() >> 9)
         .next_power_of_two()
@@ -98,6 +126,7 @@ pub fn init() {
     UDP_TABLE.call_once(|| Table {
         hash: slots(n),
         hash2: slots(n),
+        hash4: slots(n),
         mask: n - 1,
     });
 }
@@ -122,6 +151,12 @@ fn hslot(net: &NetNamespace, port: u16) -> &'static Slot<UdpHash> {
 fn hslot2(hash: u32) -> &'static Slot<UdpHash2> {
     let t = table();
     &t.hash2[hash as usize & t.mask]
+}
+
+/// Linux udp_hashslot4: the namespace is mixed into `hash` already
+fn hslot4(hash: u32) -> &'static Slot<UdpHash4> {
+    let t = table();
+    &t.hash4[hash as usize & t.mask]
 }
 
 /// Linux ipv4_portaddr_hash
@@ -263,6 +298,7 @@ pub(super) fn unhash(s: &UdpSock) -> bool {
     };
     hs.count_add(&g, -1);
     s.inet.addr.lock().sport = 0;
+    unhash4(s, &g);
     let s2 = hslot2(s.portaddr_hash.load(Ordering::Relaxed));
     let mut g2 = s2.head.lock();
     let u2 = g2.del_rcu(s);
@@ -313,6 +349,96 @@ pub(super) fn rehash(s: &UdpSock) {
     s.portaddr_hash.store(new, Ordering::Relaxed);
 }
 
+/// Off hash4, if on it, the port slot locked (Linux udp_unhash4)
+fn unhash4(s: &UdpSock, _g: &NullsGuard<'_, UdpHash>) {
+    if !s.link4.is_hashed() {
+        return;
+    }
+    let s4 = hslot4(s.lrpa_hash.load(Ordering::Relaxed));
+    let mut g4 = s4.head.lock();
+    let u = g4.del_rcu(s);
+    if u.is_some() {
+        s4.count_add(&g4, -1);
+    }
+    drop(g4);
+    if let Some(u) = u {
+        hslot2(s.portaddr_hash.load(Ordering::Relaxed)).hash4_add(-1);
+        u.defer();
+    }
+}
+
+/// A connected socket loses its peer: off hash4 while its addresses
+/// still name it (Linux udp_unhash4_on_disconnect); the socket lock
+/// held
+pub(super) fn unhash4_on_disconnect(s: &UdpSock) {
+    if s.link4.is_hashed() {
+        let g = hslot(&s.sk.net, s.inet.get().sport).head.lock();
+        unhash4(s, &g);
+    }
+}
+
+/// `s` connected, or connected elsewhere: on its four-tuple's hash4
+/// slot, out of its reuseport group (Linux udp4_hash4, udp_lib_hash4);
+/// the socket lock held. Its hash2 slot is current: `rehash` ran if
+/// its address changed, which only an unspecified one does, so never
+/// while on hash4.
+pub(super) fn hash4(s: &UdpSock) {
+    let net = &*s.sk.net;
+    let a = s.inet.get();
+    if !s.link.is_hashed() || a.rcv_saddr.is_unspecified() {
+        return;
+    }
+    // As a datagram from the peer asks for it
+    let new = flow_hash(
+        net,
+        &Key {
+            saddr: a.daddr,
+            sport: a.dport,
+            daddr: a.rcv_saddr,
+            dport: a.sport,
+            dif: 0,
+        },
+    );
+    let old = s.lrpa_hash.load(Ordering::Relaxed);
+    let moved = s.link4.is_hashed();
+    if moved && old == new {
+        return;
+    }
+    let _g = hslot(net, a.sport).head.lock();
+    s.lrpa_hash.store(new, Ordering::Relaxed);
+    let (s4, n4) = (hslot4(old), hslot4(new));
+    if moved {
+        if !core::ptr::eq(s4, n4) {
+            move4(s, s4, n4);
+        }
+        return;
+    }
+    if !s.reuse.is_none() {
+        s.reuse.detach(s, &mut sock_reuseport::lock());
+    }
+    let mut g4 = n4.head.lock();
+    g4.add_head_rcu(s.arc());
+    n4.count_add(&g4, 1);
+    drop(g4);
+    hslot2(s.portaddr_hash.load(Ordering::Relaxed)).hash4_add(1);
+}
+
+/// From hash4 slot `from` to `to`, its port slot locked (Linux
+/// udp_rehash4)
+fn move4(s: &UdpSock, from: &Slot<UdpHash4>, to: &Slot<UdpHash4>) {
+    let mut g = from.head.lock();
+    let u = g.del_rcu(s);
+    if u.is_some() {
+        from.count_add(&g, -1);
+    }
+    drop(g);
+    if let Some(u) = u {
+        let mut g = to.head.lock();
+        u.rehash(&mut g);
+        to.count_add(&g, 1);
+    }
+}
+
 /// A received datagram's addressing
 #[derive(Clone, Copy)]
 pub(super) struct Key {
@@ -350,10 +476,11 @@ fn score(s: &UdpSock, net: &NetNamespace, k: &Key, daddr: Ipv4Addr) -> i32 {
         }
         sc += 4;
     }
-    sc
+    sc + i32::from(s.sk.on_incoming_cpu())
 }
 
 /// Linux udp_ehashfn: a keyed hash of the flow, for a reuseport pick
+/// and hash4
 fn flow_hash(net: &NetNamespace, k: &Key) -> u32 {
     port::secure_hash(
         0x7564_7065_6861,
@@ -363,6 +490,22 @@ fn flow_hash(net: &NetNamespace, k: &Key) -> u32 {
             (u64::from(k.sport) << 16) | u64::from(k.dport),
         ],
     ) as u32
+}
+
+/// The socket connected to the datagram's source at its destination
+/// (Linux udp4_lib_lookup4 with inet_match: the four-tuple names one,
+/// so the first match is it)
+fn lookup4<'a>(net: &NetNamespace, k: &Key, g: &'a RcuReadGuard) -> Option<&'a UdpSock> {
+    let found = |s: &UdpSock| {
+        let a = s.inet.get();
+        let dev = s.sk.bound_dev_if();
+        s.sk.net.id == net.id
+            && (a.daddr, a.dport) == (k.saddr, k.sport)
+            && (a.rcv_saddr, a.sport) == (k.daddr, k.dport)
+            && (dev == 0 || dev == k.dif)
+    };
+    let s4 = hslot4(flow_hash(net, k));
+    s4.head.find_rcu(g, found).map(|e| e.get())
 }
 
 /// Best socket on a hash2 slot for local address `daddr` (Linux
@@ -420,12 +563,18 @@ fn lookup1<'a>(net: &NetNamespace, k: &Key, g: &'a RcuReadGuard) -> Option<&'a U
 }
 
 /// Socket for a unicast datagram or an ICMP error (Linux
-/// __udp4_lib_lookup): connected or bound to `daddr`, else bound to
+/// __udp4_lib_lookup): connected to its source, or bound to `daddr`, else bound to
 /// INADDR_ANY, else the port slot fallback
 pub(super) fn lookup(net: &NetNamespace, k: &Key) -> Option<Arc<UdpSock>> {
     let g = crate::sync::rcu::read_lock();
     let s2 = hslot2(portaddr_hash(net, k.daddr, k.dport));
-    let r = lookup2(net, k, k.daddr, s2, &g)
+    let r = if s2.has_hash4() {
+        lookup4(net, k, &g)
+    } else {
+        None
+    };
+    let r = r
+        .or_else(|| lookup2(net, k, k.daddr, s2, &g))
         .or_else(|| {
             let any = Ipv4Addr::default();
             lookup2(net, k, any, hslot2(portaddr_hash(net, any, k.dport)), &g)

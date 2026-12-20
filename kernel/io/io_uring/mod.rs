@@ -294,6 +294,9 @@ impl IoRing {
             if !self.submit_sqe(&mut s, &sqe, &mut link) {
                 break;
             }
+            // A batch is up to 32768 SQEs, each of which may walk the
+            // pending list (Linux relies on kernel preemption here)
+            crate::task::percpu::cond_resched();
         }
         // A chain the batch ended inside is queued as it is (Linux
         // io_submit_state_end: io_queue_sqe_fallback of the link head)
@@ -463,6 +466,7 @@ impl IoRing {
     fn chain_inline(self: &Arc<Self>, s: &mut Submit, sqes: &mut [opreq::Sqe]) {
         let mut failed = false;
         for q in sqes {
+            crate::task::percpu::cond_resched();
             let res = if failed {
                 Err(KernelError::Canceled)
             } else if q.opcode == IORING_OP_LINK_TIMEOUT {

@@ -97,7 +97,8 @@ fn collapse(q: &mut Queue, mut start: u32, end: u32, keep: &mut Queue, ratio: u8
             let size = data_end(skb).wrapping_sub(start) as i32;
             if size > 0 {
                 let size = copy.min(size as usize);
-                if nskb.put_slice(&skb.data()[off..off + size]).is_none() {
+                let to = nskb.put(size);
+                if !to.is_some_and(|d| skb.view().copy_bits(off, d)) {
                     break;
                 }
                 let c = nskb.tcp_mut();
@@ -239,12 +240,17 @@ mod tests {
     #[test]
     fn collapse_queues() {
         use crate::net::mib::NetMib;
-        let mut cb = TcpCb::new(super::super::cb::Cfg::default(), Default::default());
+        let mut cb = TcpCb::new(
+            super::super::cb::Cfg::default(),
+            Default::default(),
+            Default::default(),
+        );
         let mib = NetMib::new().unwrap();
         cb.mib = Some(mib.clone());
         cb.rcv_nxt = 1000;
         cb.copied_seq = 990;
-        for i in 0..8 {
+        // Last first: an skb joins the one before it, not the one after
+        for i in (0..8).rev() {
             cb.ooo.insert(skb(2000 + i * 100, 100, 1500), None);
         }
         cb.ooo.insert(skb(5000, 100, 1500), None);
@@ -270,13 +276,17 @@ mod tests {
     /// return), while one before it is collapsed
     #[test]
     fn collapse_ofo_stops_early() {
-        let mut cb = TcpCb::new(super::super::cb::Cfg::default(), Default::default());
+        let mut cb = TcpCb::new(
+            super::super::cb::Cfg::default(),
+            Default::default(),
+            Default::default(),
+        );
         cb.rcvbuf = 64 * 1024;
         cb.rcv_nxt = 1000;
         cb.copied_seq = 1000;
         // A collapsible range, then tiny lone skbs past the budget,
         // then another collapsible range
-        for i in 0..4 {
+        for i in (0..4).rev() {
             cb.ooo.insert(skb(2000 + i * 10, 10, 1500), None);
         }
         let mut seq = 10_000;
@@ -285,7 +295,7 @@ mod tests {
             seq += 100;
         }
         let tail: alloc::vec::Vec<u32> = (0..4).map(|i| seq + 1000 + i * 10).collect();
-        for &t in &tail {
+        for &t in tail.iter().rev() {
             cb.ooo.insert(skb(t, 10, 1500), None);
         }
         let ids = |cb: &mut TcpCb| -> alloc::vec::Vec<(u32, usize)> {

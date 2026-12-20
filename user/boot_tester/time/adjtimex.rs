@@ -37,7 +37,7 @@ fn test_adjtimex_maxerror_grows() {
         tv_sec: 2,
         tv_nsec: 200_000_000,
     };
-    hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+    hk_syscall::sys_nanosleep(&ts, None);
     let mut txc2 = Timex::default();
     sys_adjtimex(&mut txc2);
     let m = txc2.maxerror;
@@ -119,13 +119,13 @@ fn test_adjtimex_unsync() {
     let ret = sys_adjtimex(&mut txc);
 
     // Initially clock should be unsynchronized
-    if ret == TIME_ERROR as i64 && (txc.status & STA_UNSYNC != 0) {
+    if ret == i64::from(TIME_ERROR) && (txc.status & STA_UNSYNC != 0) {
         pass(b"ADJTIMEX_UNSYNC");
     } else {
         print(b"ADJTIMEX_UNSYNC:FAIL: ret=");
         print_num(ret);
         print(b" status=");
-        print_num(txc.status as i64);
+        print_num(i64::from(txc.status));
         println(b"");
     }
 }
@@ -208,14 +208,14 @@ fn test_adjtimex_offset() {
         let pid = hk_syscall::sys_fork();
         if pid == 0 {
             let r = set_offset(1);
-            hk_syscall::sys_exit((r < 0) as u64);
+            hk_syscall::sys_exit(u64::from(r < 0));
         }
         pid
     });
     let mut ok = true;
     for pid in kids {
         let mut ws = 0;
-        ok &= hk_syscall::sys_wait4(pid, &mut ws, 0, 0) == pid && ws == 0;
+        ok &= hk_syscall::sys_wait4(pid, Some(&mut ws), 0, None) == pid && ws == 0;
     }
     let moved = real_minus_mono() - before;
     set_offset(-2);

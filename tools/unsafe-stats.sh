@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# unsafe use per source directory (kernel/ and modules/; doc/UNSAFE.md):
+# unsafe use per source directory (kernel/, modules/ and user/; doc/UNSAFE.md):
 # unsafe blocks, unsafe fns, unsafe impls, and how many blocks and impls
 # have a `// SAFETY:` comment within the three lines above them.
 #
@@ -8,7 +8,7 @@
 
 cd "$(dirname "$0")/.." || exit 1
 
-out=$(find kernel modules -name '*.rs' |
+out=$(find kernel modules user -name '*.rs' |
     sort | xargs awk '
     FNR == 1 { p1 = p2 = p3 = "" }
     {
@@ -25,6 +25,9 @@ out=$(find kernel modules -name '*.rs' |
         } else if (d ~ /^modules\//) {
             split(d, a, "/")
             d = "modules/" a[2]
+        } else if (d ~ /^user\//) {
+            split(d, a, "/")
+            d = "user/" a[2]
         }
         line = $0
         sub(/\/\/.*/, "", line)
@@ -53,4 +56,4 @@ out=$(find kernel modules -name '*.rs' |
 printf "%-18s %7s %7s %7s %9s\n" dir blocks fns impls SAFETY%
 grep -v '^TOTAL' <<< "$out" | sort -k2 -rn
 grep '^TOTAL' <<< "$out"
-printf "static mut: %d\n" "$(grep -rn --include=*.rs -E '^[^/]*\bstatic mut\b' kernel modules | wc -l)"
+printf "static mut: %d\n" "$(grep -rn --include=*.rs -E "^([^/]*[^/'])?\bstatic mut\b" kernel modules user | wc -l)"

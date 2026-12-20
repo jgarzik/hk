@@ -11,6 +11,7 @@
 use core::ffi::c_void;
 
 use super::fs_abi::HkFile;
+use crate::block::blkdev::{BdevOpen, Medium};
 
 // ============================================================================
 // Opaque kernel handles
@@ -20,6 +21,12 @@ use super::fs_abi::HkFile;
 /// Does NOT increment `Module.refcnt`; used to pin owning modules on `open()`.
 #[repr(C)]
 pub struct HkModWeak {
+    _opaque: [u8; 0],
+}
+
+/// Opaque counted reference to a loadable module (`ModuleRef`).
+#[repr(C)]
+pub struct HkModRef {
     _opaque: [u8; 0],
 }
 
@@ -125,7 +132,7 @@ pub struct HkUeventEnv {
     _opaque: [u8; 0],
 }
 
-/// Opaque kernfs active-protection break guard (`ActiveBreak`).
+/// Opaque kernfs active-protection break guard (`OwnedActiveBreak`).
 #[repr(C)]
 pub struct HkActiveBreak {
     _opaque: [u8; 0],
@@ -575,7 +582,13 @@ pub struct HkMqDiskCallbacks {
     pub ctx: *mut c_void,
     pub getgeo: Option<unsafe extern "C" fn(ctx: *mut c_void, geo_out: *mut HkHdGeometry) -> i32>,
     pub ioctl: Option<
-        unsafe extern "C" fn(ctx: *mut c_void, cmd: u32, arg: u64, ret_out: *mut i64) -> i32,
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            from: BdevOpen,
+            cmd: u32,
+            arg: u64,
+            ret_out: *mut i64,
+        ) -> i32,
     >,
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
 }
@@ -622,6 +635,72 @@ pub struct HkEthtoolInfo {
     pub advertising: u32,
     pub ring: HkEthtoolRing,
     pub channels: HkEthtoolChannels,
+    /// The driver keeps a message mask, `msglevel`
+    pub has_msglevel: bool,
+    pub msglevel: u32,
+}
+
+/// Features a driver announces in `HkNetDevOps::features` (Linux
+/// NETIF_F_SG, HW_CSUM, RXCSUM, TSO, TSO_ECN, GSO_UDP_L4)
+pub const HK_NETIF_F_SG: u64 = 1 << 0;
+pub const HK_NETIF_F_HW_CSUM: u64 = 1 << 1;
+pub const HK_NETIF_F_RXCSUM: u64 = 1 << 2;
+pub const HK_NETIF_F_TSO: u64 = 1 << 3;
+pub const HK_NETIF_F_TSO_ECN: u64 = 1 << 4;
+pub const HK_NETIF_F_GSO_UDP_L4: u64 = 1 << 5;
+
+/// `HkSkbTx::gso_type`
+pub const HK_GSO_NONE: u8 = 0;
+pub const HK_GSO_TCP4: u8 = 1;
+pub const HK_GSO_UDP_L4: u8 = 2;
+
+/// Most DMA segments of one skb: its head and MAX_SKB_FRAGS fragments
+pub const HK_SKB_MAX_SEGS: usize = 18;
+
+/// What a driver needs to know to send an skb (Linux skb->len, ip_summed,
+/// csum_start, csum_offset and skb_shinfo's gso_*). Offsets are from the
+/// start of the frame.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HkSkbTx {
+    pub len: u32,
+    /// Bytes in the head; all headers of a GSO skb are there
+    pub headlen: u32,
+    /// The device sums from here to the end (CHECKSUM_PARTIAL, `csum`)
+    pub csum_start: u16,
+    /// and stores the sum this far after `csum_start`
+    pub csum_offset: u16,
+    /// The network header
+    pub nh_off: u16,
+    pub gso_size: u16,
+    pub gso_segs: u16,
+    pub gso_type: u8,
+    pub csum: bool,
+    /// CWR is set (SKB_GSO_TCP_ECN)
+    pub gso_ecn: bool,
+    pub _pad: [u8; 3],
+}
+
+/// One piece of an skb as the device sees it
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HkDmaSeg {
+    pub addr: u64,
+    pub len: u32,
+    pub _pad: u32,
+}
+
+/// What a device shall receive (`RxMode`); the lists are valid during
+/// the call
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkRxMode {
+    pub uc: *const [u8; 6],
+    pub uc_count: usize,
+    pub mc: *const [u8; 6],
+    pub mc_count: usize,
+    pub promisc: bool,
+    pub allmulti: bool,
 }
 
 /// Operations table for a loadable network device (`NetDeviceOps`).
@@ -636,12 +715,25 @@ pub struct HkNetDevOps {
     pub xmit: unsafe extern "C" fn(ctx: *mut c_void, skb: *mut HkSkb) -> i32,
     pub open: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,
     pub stop: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,
-    pub set_promisc: Option<unsafe extern "C" fn(ctx: *mut c_void, enable: bool)>,
+    pub set_rx_mode: Option<unsafe extern "C" fn(ctx: *mut c_void, mode: *const HkRxMode)>,
     pub ethtool_info: Option<unsafe extern "C" fn(ctx: *mut c_void, out: *mut HkEthtoolInfo)>,
     pub post_alloc: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
     pub mtu: u32,
     pub max_mtu: u32,
+    /// `HK_NETIF_F_*`
+    pub features: u64,
+    /// The device filters by a list of unicast addresses
+    pub unicast_filter: bool,
+    /// Set the speed and duplex a virtual device tells (Linux
+    /// ->set_link_ksettings)
+    pub set_link: Option<unsafe extern "C" fn(ctx: *mut c_void, speed: u32, duplex: u8) -> i32>,
+    /// Set the ring sizes, which are not above the maxima (Linux
+    /// ->set_ringparam)
+    pub set_ring: Option<unsafe extern "C" fn(ctx: *mut c_void, rx: u32, tx: u32) -> i32>,
+    /// Set the number of queue pairs, from 1 to the maximum (Linux
+    /// ->set_channels)
+    pub set_channels: Option<unsafe extern "C" fn(ctx: *mut c_void, combined: u32) -> i32>,
 }
 
 /// Operations table for a dynamically registered bio-based `Disk`.
@@ -651,13 +743,19 @@ pub struct HkDiskOps {
     pub ctx: *mut c_void,
     pub submit_bio: unsafe extern "C" fn(ctx: *mut c_void, bio: *mut HkBio),
     pub ioctl: Option<
-        unsafe extern "C" fn(ctx: *mut c_void, cmd: u32, arg: u64, ret_out: *mut i64) -> i32,
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            from: BdevOpen,
+            cmd: u32,
+            arg: u64,
+            ret_out: *mut i64,
+        ) -> i32,
     >,
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
     /// A removable disk's check for another medium, at the first open: 1
-    /// if it changed, its size in `*sectors`; 0 if not; -ENOMEDIUM
+    /// if it changed, what it is in `*medium`; 0 if not; -ENOMEDIUM
     /// without one
-    pub check_media: Option<unsafe extern "C" fn(ctx: *mut c_void, sectors: *mut u64) -> i32>,
+    pub check_media: Option<unsafe extern "C" fn(ctx: *mut c_void, medium: *mut Medium) -> i32>,
 }
 
 /// Operations table for a dynamically registered TTY / console driver.
@@ -847,13 +945,19 @@ mod tests {
         assert_eq!(size_of::<HkMqDiskCallbacks>(), 32);
         assert_eq!(size_of::<HkEthtoolRing>(), 16);
         assert_eq!(size_of::<HkEthtoolChannels>(), 32);
-        assert_eq!(size_of::<HkEthtoolInfo>(), 100);
+        assert_eq!(size_of::<HkEthtoolInfo>(), 108);
         assert_eq!(offset_of!(HkEthtoolInfo, speed), 40);
         assert_eq!(offset_of!(HkEthtoolInfo, ring), 52);
         assert_eq!(offset_of!(HkEthtoolInfo, channels), 68);
-        assert_eq!(size_of::<HkNetDevOps>(), 72);
+        assert_eq!(size_of::<HkNetDevOps>(), 112);
+        assert_eq!(size_of::<HkSkbTx>(), 24);
+        assert_eq!(offset_of!(HkSkbTx, gso_type), 18);
+        assert_eq!(size_of::<HkDmaSeg>(), 16);
+        assert_eq!(size_of::<HkRxMode>(), 40);
         assert_eq!(offset_of!(HkNetDevOps, mtu), 64);
         assert_eq!(size_of::<HkDiskOps>(), 40);
+        assert_eq!(size_of::<BdevOpen>(), 2);
+        assert_eq!(size_of::<Medium>(), 16);
         assert_eq!(size_of::<HkTtyOps>(), 104);
         assert_eq!(size_of::<HkInputId>(), 8);
         assert_eq!(size_of::<HkInputAbsInfo>(), 24);

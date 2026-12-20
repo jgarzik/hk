@@ -215,6 +215,10 @@ pub fn get_percpu(cpu_id: u32) -> &'static PerCpu {
 /// Try to get current CPU data (returns None if TPIDR_EL1 not set up)
 #[inline]
 pub fn try_current_cpu() -> Option<&'static PerCpu> {
+    // Host unit tests run in user mode, where TPIDR_EL1 cannot be read
+    if cfg!(test) {
+        return None;
+    }
     let tpidr = read_tpidr_el1();
     if tpidr == 0 {
         return None;

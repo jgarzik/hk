@@ -6,9 +6,13 @@
 //! TCP sysctls, and SACK (TCPI_OPT_SACK, tcp_sack / tcp_dsack per
 //! namespace).
 
+use core::ffi::CStr;
+use hk_syscall::Anon;
 use hk_syscall::{
-    CLONE_NEWNET, SHUT_WR, sys_exit, sys_fork, sys_getsockopt, sys_listen, sys_setsockopt,
-    sys_shutdown, sys_unshare,
+    CLONE_NEWNET, SHUT_WR, SO_KEEPALIVE, TCP_CONGESTION, TCP_CORK, TCP_DEFER_ACCEPT, TCP_FASTOPEN,
+    TCP_INFO, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_MAXSEG, TCP_NODELAY, TCP_NOTSENT_LOWAT,
+    TCP_QUICKACK, TCP_SYNCNT, TCP_USER_TIMEOUT, sys_exit, sys_fork, sys_getsockopt, sys_listen,
+    sys_setsockopt, sys_shutdown, sys_unshare,
 };
 
 use crate::harness::T;
@@ -22,20 +26,6 @@ const MB: usize = 1024 * 1024;
 /// slirp guestfwd echo service (tools/qemu-net.sh)
 const ECHO: [u8; 4] = [10, 0, 2, 100];
 
-const TCP_NODELAY: i32 = 1;
-const TCP_MAXSEG: i32 = 2;
-const TCP_CORK: i32 = 3;
-const TCP_KEEPIDLE: i32 = 4;
-const TCP_KEEPINTVL: i32 = 5;
-const TCP_KEEPCNT: i32 = 6;
-const TCP_SYNCNT: i32 = 7;
-const TCP_DEFER_ACCEPT: i32 = 9;
-const TCP_INFO: i32 = 11;
-const TCP_QUICKACK: i32 = 12;
-const TCP_CONGESTION: i32 = 13;
-const TCP_USER_TIMEOUT: i32 = 18;
-const TCP_FASTOPEN: i32 = 23;
-const TCP_NOTSENT_LOWAT: i32 = 25;
 const MSG_MORE: i32 = 0x8000;
 const ENOENT: i64 = -2;
 const EPERM: i64 = -1;
@@ -45,8 +35,8 @@ const TCPI_OPT_TIMESTAMPS: u8 = 1;
 const TCPI_OPT_SACK: u8 = 2;
 const TCPI_OPT_WSCALE: u8 = 4;
 const EINVAL: i64 = -22;
-const TCP_SACK: &[u8] = b"/proc/sys/net/ipv4/tcp_sack\0";
-const TCP_DSACK: &[u8] = b"/proc/sys/net/ipv4/tcp_dsack\0";
+const TCP_SACK: &CStr = c"/proc/sys/net/ipv4/tcp_sack";
+const TCP_DSACK: &CStr = c"/proc/sys/net/ipv4/tcp_dsack";
 
 pub fn run_tests() {
     crate::helpers::println(b"=== TCP Option Tests ===");
@@ -121,7 +111,7 @@ fn test_sack() {
         crate::helpers::skip(b"TCP_SACK", b"unshare(CLONE_NEWNET) not permitted");
         return;
     }
-    t.eq(b"netns child", st as i64, 0);
+    t.eq(b"netns child", i64::from(st), 0);
     t.ok(b"init tcp_sack", reads(TCP_SACK, b"1\n"), 0);
     t.ok(b"init tcp_dsack", reads(TCP_DSACK, b"1\n"), 0);
     t.done();
@@ -145,7 +135,7 @@ struct Info {
 fn tcp_info(fd: i32) -> Info {
     let mut b = [0u8; 512];
     let mut len = b.len() as u32;
-    sys_getsockopt(fd, IPPROTO_TCP, TCP_INFO, b.as_mut_ptr(), &mut len);
+    sys_getsockopt(fd, TCP_INFO, &mut b, &mut len);
     let u32_at = |o: usize| u32::from_ne_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
     Info {
         len,
@@ -166,80 +156,60 @@ fn tcp_info(fd: i32) -> Info {
 fn test_opts() {
     let mut t = T::new(b"TCP_OPT_ROUNDTRIP");
     let fd = tcp();
-    let get = |opt| getint(fd, IPPROTO_TCP, opt).1 as i64;
+    let get = |opt| i64::from(getint(fd, opt).1);
     t.eq(b"nodelay default", get(TCP_NODELAY), 0);
-    setint(fd, IPPROTO_TCP, TCP_NODELAY, 1);
+    setint(fd, TCP_NODELAY, 1);
     t.eq(b"nodelay", get(TCP_NODELAY), 1);
-    setint(fd, IPPROTO_TCP, TCP_CORK, 1);
+    setint(fd, TCP_CORK, 1);
     t.eq(b"cork", get(TCP_CORK), 1);
-    setint(fd, IPPROTO_TCP, TCP_CORK, 0);
+    setint(fd, TCP_CORK, 0);
     t.eq(b"uncork", get(TCP_CORK), 0);
     t.eq(b"quickack default", get(TCP_QUICKACK), 1);
-    setint(fd, IPPROTO_TCP, TCP_QUICKACK, 0);
+    setint(fd, TCP_QUICKACK, 0);
     t.eq(b"quickack off", get(TCP_QUICKACK), 0);
-    setint(fd, IPPROTO_TCP, TCP_QUICKACK, 1);
+    setint(fd, TCP_QUICKACK, 1);
     t.eq(b"quickack on", get(TCP_QUICKACK), 1);
     t.eq(b"keepidle default", get(TCP_KEEPIDLE), 7200);
     t.eq(b"keepintvl default", get(TCP_KEEPINTVL), 75);
     t.eq(b"keepcnt default", get(TCP_KEEPCNT), 9);
-    t.eq(
-        b"keepintvl set",
-        setint(fd, IPPROTO_TCP, TCP_KEEPINTVL, 3),
-        0,
-    );
+    t.eq(b"keepintvl set", setint(fd, TCP_KEEPINTVL, 3), 0);
     t.eq(b"keepintvl", get(TCP_KEEPINTVL), 3);
-    t.eq(
-        b"keepintvl 0",
-        setint(fd, IPPROTO_TCP, TCP_KEEPINTVL, 0),
-        EINVAL,
-    );
-    setint(fd, IPPROTO_TCP, TCP_KEEPCNT, 4);
+    t.eq(b"keepintvl 0", setint(fd, TCP_KEEPINTVL, 0), EINVAL);
+    setint(fd, TCP_KEEPCNT, 4);
     t.eq(b"keepcnt", get(TCP_KEEPCNT), 4);
-    setint(fd, IPPROTO_TCP, TCP_KEEPIDLE, 33);
+    setint(fd, TCP_KEEPIDLE, 33);
     t.eq(b"keepidle", get(TCP_KEEPIDLE), 33);
-    t.eq(
-        b"keepidle max",
-        setint(fd, IPPROTO_TCP, TCP_KEEPIDLE, 32768),
-        EINVAL,
-    );
-    t.eq(
-        b"user_timeout",
-        setint(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, 1234),
-        0,
-    );
+    t.eq(b"keepidle max", setint(fd, TCP_KEEPIDLE, 32768), EINVAL);
+    t.eq(b"user_timeout", setint(fd, TCP_USER_TIMEOUT, 1234), 0);
     t.eq(b"user_timeout get", get(TCP_USER_TIMEOUT), 1234);
     t.eq(
         b"user_timeout neg",
-        setint(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, -1),
+        setint(fd, TCP_USER_TIMEOUT, -1),
         EINVAL,
     );
     t.eq(b"maxseg default", get(TCP_MAXSEG), 536);
-    t.eq(
-        b"maxseg small",
-        setint(fd, IPPROTO_TCP, TCP_MAXSEG, 87),
-        EINVAL,
-    );
-    setint(fd, IPPROTO_TCP, TCP_MAXSEG, 1000);
+    t.eq(b"maxseg small", setint(fd, TCP_MAXSEG, 87), EINVAL);
+    setint(fd, TCP_MAXSEG, 1000);
     t.eq(b"maxseg", get(TCP_MAXSEG), 1000);
-    setint(fd, IPPROTO_TCP, TCP_SYNCNT, 3);
+    setint(fd, TCP_SYNCNT, 3);
     t.eq(b"syncnt", get(TCP_SYNCNT), 3);
     // Seconds -> retransmissions -> seconds (1 + 2 + 4)
-    setint(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, 5);
+    setint(fd, TCP_DEFER_ACCEPT, 5);
     t.eq(b"defer_accept", get(TCP_DEFER_ACCEPT), 7);
-    t.eq(b"fastopen", setint(fd, IPPROTO_TCP, TCP_FASTOPEN, 5), 0);
+    t.eq(b"fastopen", setint(fd, TCP_FASTOPEN, 5), 0);
     t.eq(b"fastopen get", get(TCP_FASTOPEN), 5);
-    setint(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, 16384);
+    setint(fd, TCP_NOTSENT_LOWAT, 16384);
     t.eq(b"notsent_lowat", get(TCP_NOTSENT_LOWAT), 16384);
-    t.eq(b"so_keepalive", setint(fd, SOL_SOCKET, SO_KEEPALIVE, 1), 0);
+    t.eq(b"so_keepalive", setint(fd, SO_KEEPALIVE, 1), 0);
     t.eq(
         b"so_keepalive get",
-        getint(fd, SOL_SOCKET, SO_KEEPALIVE).1 as i64,
+        i64::from(getint(fd, SO_KEEPALIVE).1),
         1,
     );
     // TCP_INFO of an unconnected socket: TCP_CLOSE, Linux's size
     let i = tcp_info(fd);
-    t.ok(b"info len", i.len >= 104, i.len as i64);
-    t.eq(b"info state", i.state as i64, 7);
+    t.ok(b"info len", i.len >= 104, i64::from(i.len));
+    t.eq(b"info state", i64::from(i.state), 7);
     close(fd);
     t.done();
 }
@@ -248,18 +218,12 @@ fn test_opts() {
 fn get_ca(fd: i32) -> (i64, [u8; 16], u32) {
     let mut b = [0xffu8; 16];
     let mut len = 16u32;
-    let r = sys_getsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, b.as_mut_ptr(), &mut len);
+    let r = sys_getsockopt(fd, TCP_CONGESTION, &mut b, &mut len);
     (r, b, len)
 }
 
 fn set_ca(fd: i32, name: &[u8]) -> i64 {
-    sys_setsockopt(
-        fd,
-        IPPROTO_TCP,
-        TCP_CONGESTION,
-        name.as_ptr(),
-        name.len() as u32,
-    )
+    sys_setsockopt(fd, TCP_CONGESTION, name)
 }
 
 /// TCP_CONGESTION: a new socket has the default, cubic; reno and cubic
@@ -269,8 +233,8 @@ fn test_congestion() {
     let fd = tcp();
     let (r, b, len) = get_ca(fd);
     t.eq(b"get", r, 0);
-    t.eq(b"len", len as i64, 16);
-    t.ok(b"cubic default", &b[..6] == b"cubic\0", b[0] as i64);
+    t.eq(b"len", i64::from(len), 16);
+    t.ok(b"cubic default", &b[..6] == b"cubic\0", i64::from(b[0]));
     t.eq(b"reno", set_ca(fd, b"reno"), 0);
     t.ok(b"reno back", &get_ca(fd).1[..5] == b"reno\0", 0);
     t.eq(b"cubic", set_ca(fd, b"cubic"), 0);
@@ -280,8 +244,8 @@ fn test_congestion() {
     t.done();
 }
 
-const ALLOWED: &[u8] = b"/proc/sys/net/ipv4/tcp_allowed_congestion_control\0";
-const CA_DEFAULT: &[u8] = b"/proc/sys/net/ipv4/tcp_congestion_control\0";
+const ALLOWED: &CStr = c"/proc/sys/net/ipv4/tcp_allowed_congestion_control";
+const CA_DEFAULT: &CStr = c"/proc/sys/net/ipv4/tcp_congestion_control";
 
 /// A child namespace's tcp_congestion_control takes only an allowed
 /// algorithm (Linux tcp_set_default_congestion_control: EPERM): the
@@ -331,7 +295,7 @@ fn test_congestion_allowed() {
         }
         sys_exit(0);
     }
-    t.eq(b"unprivileged", wait_child(pid) as i64, 0);
+    t.eq(b"unprivileged", i64::from(wait_child(pid)), 0);
     let st = ca_default_child();
     if st == 2 << 8 && crate::helpers::host_mode() {
         crate::helpers::skip(
@@ -339,7 +303,7 @@ fn test_congestion_allowed() {
             b"unshare(CLONE_NEWNET) not permitted",
         );
     } else {
-        t.eq(b"netns default", st as i64, 0);
+        t.eq(b"netns default", i64::from(st), 0);
     }
     // Privileged: restricted ones too
     let fd = tcp();
@@ -381,35 +345,35 @@ fn test_lo_4mb_info() {
     t.eq(b"got", n as i64, (4 * MB) as i64);
     t.eq(b"data", bad, -1);
     let i = tcp_info(s);
-    t.eq(b"state", i.state as i64, 1);
+    t.eq(b"state", i64::from(i.state), 1);
     t.ok(
         b"wscale opt",
         i.options & TCPI_OPT_WSCALE != 0,
-        i.options as i64,
+        i64::from(i.options),
     );
     t.ok(
         b"ts opt",
         i.options & TCPI_OPT_TIMESTAMPS != 0,
-        i.options as i64,
+        i64::from(i.options),
     );
-    t.ok(b"snd_wscale", i.snd_wscale > 0, i.snd_wscale as i64);
-    t.ok(b"rcv_wscale", i.rcv_wscale > 0, i.rcv_wscale as i64);
+    t.ok(b"snd_wscale", i.snd_wscale > 0, i64::from(i.snd_wscale));
+    t.ok(b"rcv_wscale", i.rcv_wscale > 0, i64::from(i.rcv_wscale));
     t.ok(
         b"snd_mss",
         i.snd_mss > 0 && i.snd_mss <= 65535,
-        i.snd_mss as i64,
+        i64::from(i.snd_mss),
     );
-    t.ok(b"rcv_mss", i.rcv_mss > 0, i.rcv_mss as i64);
-    t.ok(b"advmss", i.advmss >= i.snd_mss, i.advmss as i64);
+    t.ok(b"rcv_mss", i.rcv_mss > 0, i64::from(i.rcv_mss));
+    t.ok(b"advmss", i.advmss >= i.snd_mss, i64::from(i.advmss));
     t.ok(
         b"rto",
         i.rto >= 200_000 && i.rto <= 120_000_000,
-        i.rto as i64,
+        i64::from(i.rto),
     );
-    t.ok(b"rtt", i.rtt < 5_000_000, i.rtt as i64);
-    t.ok(b"cwnd", i.snd_cwnd > 0, i.snd_cwnd as i64);
+    t.ok(b"rtt", i.rtt < 5_000_000, i64::from(i.rtt));
+    t.ok(b"cwnd", i.snd_cwnd > 0, i64::from(i.snd_cwnd));
     sys_shutdown(s, SHUT_WR);
-    t.eq(b"client", wait_child(pid) as i64, 0);
+    t.eq(b"client", i64::from(wait_child(pid)), 0);
     close(s);
     close(l);
     t.done();
@@ -421,20 +385,12 @@ fn test_maxseg_conn() {
     let mut t = T::new(b"TCP_MAXSEG_CONN");
     let (l, p) = listener(4);
     let c = tcp();
-    setint(c, IPPROTO_TCP, TCP_MAXSEG, 1000);
+    setint(c, TCP_MAXSEG, 1000);
     t.eq(b"connect", connect(c, LO, p), 0);
     let s = accept(l);
-    t.eq(
-        b"client mss",
-        getint(c, IPPROTO_TCP, TCP_MAXSEG).1 as i64,
-        988,
-    );
-    t.eq(
-        b"server mss",
-        getint(s, IPPROTO_TCP, TCP_MAXSEG).1 as i64,
-        988,
-    );
-    t.eq(b"info snd_mss", tcp_info(s).snd_mss as i64, 988);
+    t.eq(b"client mss", i64::from(getint(c, TCP_MAXSEG).1), 988);
+    t.eq(b"server mss", i64::from(getint(s, TCP_MAXSEG).1), 988);
+    t.eq(b"info snd_mss", i64::from(tcp_info(s).snd_mss), 988);
     // Data still flows in 988-byte pieces
     set_timeo(s, 10_000);
     set_timeo(c, 10_000);
@@ -456,16 +412,16 @@ fn test_cork_more() {
     t.eq(b"connect", connect(c, LO, p), 0);
     let s = accept(l);
     set_timeo(s, 10_000);
-    setint(c, IPPROTO_TCP, TCP_CORK, 1);
+    setint(c, TCP_CORK, 1);
     t.eq(b"send corked", send(c, b"hello ", 0), 6);
     t.eq(b"send more", send(c, b"wor", MSG_MORE), 3);
     t.eq(b"send", send(c, b"ld", 0), 2);
-    setint(c, IPPROTO_TCP, TCP_CORK, 0);
+    setint(c, TCP_CORK, 0);
     let mut b = [0u8; 11];
     t.eq(b"recv", recv(s, &mut b, MSG_WAITALL), 11);
     t.ok(b"bytes", &b == b"hello world", 0);
     // A corked partial segment still goes out (200 ms ceiling)
-    setint(c, IPPROTO_TCP, TCP_CORK, 1);
+    setint(c, TCP_CORK, 1);
     send(c, b"late", 0);
     t.eq(b"recv late", recv(s, &mut b[..4], MSG_WAITALL), 4);
     close(c);
@@ -474,15 +430,11 @@ fn test_cork_more() {
     t.done();
 }
 
-/// /proc/net/tcp at this point of the suite: about 3200 TIME_WAIT
-/// entries of the earlier tests (as on Linux), 150 bytes each
-static mut PROC: [u8; 2 << 20] = [0; 2 << 20];
-
 /// Hex digits of `v` (`w` wide) into `out`
 fn hex(v: u32, w: usize, out: &mut [u8]) {
-    for i in 0..w {
+    for (i, o) in out[..w].iter_mut().enumerate() {
         let d = ((v >> (4 * (w - 1 - i))) & 15) as u8;
-        out[i] = if d < 10 { b'0' + d } else { b'A' + d - 10 };
+        *o = if d < 10 { b'0' + d } else { b'A' + d - 10 };
     }
 }
 
@@ -501,8 +453,9 @@ fn test_proc_net_tcp() {
     t.eq(b"connect", connect(c, LO, p), 0);
     let s = accept(l);
     let cp = port(c);
-    let buf = unsafe { &mut *core::ptr::addr_of_mut!(PROC) };
-    let n = read_file(b"/proc/net/tcp\0", buf);
+    let mut mem = Anon::new(2 << 20).expect("mmap");
+    let buf = mem.bytes_mut(0, 2 << 20);
+    let n = read_file(c"/proc/net/tcp", buf);
     t.ok(b"read", n > 0, n);
     let text = &buf[..n.max(0) as usize];
     t.ok(
@@ -511,9 +464,9 @@ fn test_proc_net_tcp() {
         0,
     );
     let mut lo = *b"0100007F:0000";
-    hex(p as u32, 4, &mut lo[9..]);
+    hex(u32::from(p), 4, &mut lo[9..]);
     let mut lc = *b"0100007F:0000";
-    hex(cp as u32, 4, &mut lc[9..]);
+    hex(u32::from(cp), 4, &mut lc[9..]);
     let mut lst = *b"0100007F:0000 00000000:0000 0A ";
     lst[..13].copy_from_slice(&lo);
     t.ok(b"listener", has_line(text, &[&lst]), 0);
@@ -551,29 +504,25 @@ fn test_sysctls() {
     let mut b = [0u8; 128];
     for (path, want) in [
         (
-            &b"/proc/sys/net/ipv4/tcp_available_congestion_control\0"[..],
+            c"/proc/sys/net/ipv4/tcp_available_congestion_control",
             &b"reno cubic\n"[..],
         ),
         (ALLOWED, b"reno cubic\n"),
-        (b"/proc/sys/net/ipv4/tcp_congestion_control\0", b"cubic\n"),
-        (b"/proc/sys/net/ipv4/tcp_window_scaling\0", b"1\n"),
-        (b"/proc/sys/net/ipv4/tcp_timestamps\0", b"1\n"),
-        (b"/proc/sys/net/ipv4/tcp_keepalive_time\0", b"7200\n"),
-        (b"/proc/sys/net/ipv4/tcp_keepalive_intvl\0", b"75\n"),
-        (b"/proc/sys/net/ipv4/tcp_keepalive_probes\0", b"9\n"),
-        (b"/proc/sys/net/ipv4/tcp_frto\0", b"2\n"),
-        (b"/proc/sys/net/ipv4/tcp_min_rtt_wlen\0", b"300\n"),
-        (b"/proc/sys/net/ipv4/tcp_slow_start_after_idle\0", b"1\n"),
-        (b"/proc/sys/net/ipv4/tcp_orphan_retries\0", b"0\n"),
+        (c"/proc/sys/net/ipv4/tcp_congestion_control", b"cubic\n"),
+        (c"/proc/sys/net/ipv4/tcp_window_scaling", b"1\n"),
+        (c"/proc/sys/net/ipv4/tcp_timestamps", b"1\n"),
+        (c"/proc/sys/net/ipv4/tcp_keepalive_time", b"7200\n"),
+        (c"/proc/sys/net/ipv4/tcp_keepalive_intvl", b"75\n"),
+        (c"/proc/sys/net/ipv4/tcp_keepalive_probes", b"9\n"),
+        (c"/proc/sys/net/ipv4/tcp_frto", b"2\n"),
+        (c"/proc/sys/net/ipv4/tcp_min_rtt_wlen", b"300\n"),
+        (c"/proc/sys/net/ipv4/tcp_slow_start_after_idle", b"1\n"),
+        (c"/proc/sys/net/ipv4/tcp_orphan_retries", b"0\n"),
     ] {
         let n = read_file(path, &mut b);
-        t.ok(
-            &path[..path.len() - 1],
-            n > 0 && &b[..n as usize] == want,
-            n,
-        );
+        t.ok(path.to_bytes(), n > 0 && &b[..n as usize] == want, n);
     }
-    let n = read_file(b"/proc/sys/net/ipv4/tcp_rmem\0", &mut b);
+    let n = read_file(c"/proc/sys/net/ipv4/tcp_rmem", &mut b);
     t.ok(
         b"tcp_rmem 3 values",
         n > 0 && b[..n as usize].iter().filter(|&&c| c == b'\t').count() == 2,
@@ -606,7 +555,7 @@ fn test_echo_4mb() {
     t.eq(b"echoed", n as i64, (4 * MB) as i64);
     t.eq(b"data", bad, -1);
     t.eq(b"eof", last, 0);
-    t.eq(b"sender", wait_child(pid) as i64, 0);
+    t.eq(b"sender", i64::from(wait_child(pid)), 0);
     close(fd);
     t.done();
 }
@@ -657,11 +606,11 @@ fn test_keepalive_dead_peer() {
     send(fd, b"ping", 0);
     let mut b = [0u8; 4];
     t.eq(b"echo", recv(fd, &mut b, MSG_WAITALL), 4);
-    t.eq(b"keepalive", setint(fd, SOL_SOCKET, SO_KEEPALIVE, 1), 0);
-    setint(fd, IPPROTO_TCP, TCP_KEEPIDLE, 1);
-    setint(fd, IPPROTO_TCP, TCP_KEEPINTVL, 1);
-    setint(fd, IPPROTO_TCP, TCP_KEEPCNT, 2);
-    t.eq(b"blackhole", blackhole(&mut nl, true, ECHO) as i64, 0);
+    t.eq(b"keepalive", setint(fd, SO_KEEPALIVE, 1), 0);
+    setint(fd, TCP_KEEPIDLE, 1);
+    setint(fd, TCP_KEEPINTVL, 1);
+    setint(fd, TCP_KEEPCNT, 2);
+    t.eq(b"blackhole", i64::from(blackhole(&mut nl, true, ECHO)), 0);
     let t0 = now_ms();
     let r = recv(fd, &mut b, 0);
     let dt = now_ms() - t0;
@@ -671,7 +620,11 @@ fn test_keepalive_dead_peer() {
         (1500..20_000).contains(&dt),
         dt as i64,
     );
-    t.eq(b"unblackhole", blackhole(&mut nl, false, ECHO) as i64, 0);
+    t.eq(
+        b"unblackhole",
+        i64::from(blackhole(&mut nl, false, ECHO)),
+        0,
+    );
     close(fd);
     t.done();
 }
@@ -687,7 +640,7 @@ fn test_listen_opts() {
         let l = tcp();
         bind(l, LO, 0);
         let p = port(l);
-        setint(l, IPPROTO_TCP, TCP_NODELAY, 1);
+        setint(l, TCP_NODELAY, 1);
         let pid = sys_fork();
         if pid == 0 {
             for _ in 0..20_000 {
@@ -703,11 +656,7 @@ fn test_listen_opts() {
         sys_listen(l, 8);
         let a = accept(l);
         t.ok(b"accept", a >= 0, round);
-        t.eq(
-            b"nodelay",
-            i64::from(getint(a, IPPROTO_TCP, TCP_NODELAY).1),
-            1,
-        );
+        t.eq(b"nodelay", i64::from(getint(a, TCP_NODELAY).1), 1);
         close(a);
         t.eq(b"client", i64::from((wait_child(pid) >> 8) & 0xff), 0);
         close(l);

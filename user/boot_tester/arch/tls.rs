@@ -6,7 +6,10 @@
 use crate::harness::verdict;
 #[cfg(target_arch = "x86_64")]
 use crate::helpers::{host_mode, print_num};
-use hk_syscall::{sys_clone, sys_exit, sys_wait4};
+use hk_syscall::clone_raw;
+#[cfg(target_arch = "x86_64")]
+use hk_syscall::{PTRACE_GETREGS, PTRACE_SETREGS, PTRACE_TRACEME};
+use hk_syscall::{sys_exit, sys_wait4};
 
 const SIGCHLD: u64 = 17;
 const CLONE_SETTLS: u64 = 0x0008_0000;
@@ -37,19 +40,20 @@ pub fn run_tests() {
 /// ARCH_SET_FS of a bad base: EPERM, the old base kept
 #[cfg(target_arch = "x86_64")]
 fn test_set_fs() {
-    use hk_syscall::{ARCH_GET_FS, ARCH_SET_FS, sys_arch_prctl};
+    use hk_syscall::{ARCH_GET_FS, ARCH_SET_FS, sys_arch_prctl, sys_arch_prctl_base};
     let mut old = 0u64;
-    sys_arch_prctl(ARCH_GET_FS, &raw mut old as u64);
+    sys_arch_prctl(ARCH_GET_FS, &mut old);
     let mut bad = 0;
     for &v in bad_bases() {
-        let r = sys_arch_prctl(ARCH_SET_FS, v);
+        // SAFETY: nothing here keeps data behind fs
+        let r = unsafe { sys_arch_prctl_base(ARCH_SET_FS, v) };
         if r != -1 {
             print_num(r);
             bad += 1;
         }
     }
     let mut now = 0u64;
-    sys_arch_prctl(ARCH_GET_FS, &raw mut now as u64);
+    sys_arch_prctl(ARCH_GET_FS, &mut now);
     verdict(b"TLS_SET_FS_RANGE", bad == 0 && now == old, bad);
 }
 
@@ -57,28 +61,25 @@ fn test_set_fs() {
 #[cfg(target_arch = "x86_64")]
 fn test_ptrace_regs() {
     use hk_syscall::{sys_fork, sys_getpid, sys_kill, sys_ptrace};
-    const TRACEME: i64 = 0;
-    const GETREGS: i64 = 12;
-    const SETREGS: i64 = 13;
     const FS_BASE: usize = 21;
     const GS_BASE: usize = 22;
     let pid = sys_fork();
     if pid == 0 {
-        sys_ptrace(TRACEME, 0, 0, 0);
+        sys_ptrace(PTRACE_TRACEME, 0, 0, 0);
         sys_kill(sys_getpid(), 19); // SIGSTOP
         sys_exit(0);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let mut regs = [0u64; 27];
-    let mut r = sys_ptrace(GETREGS, pid, 0, regs.as_mut_ptr() as u64);
-    let mut bad = (r != 0) as i64;
+    let mut r = sys_ptrace(PTRACE_GETREGS, pid, 0, &mut regs);
+    let mut bad = i64::from(r != 0);
     let good = regs;
     for idx in [FS_BASE, GS_BASE] {
         for &v in bad_bases() {
             regs = good;
             regs[idx] = v;
-            r = sys_ptrace(SETREGS, pid, 0, regs.as_ptr() as u64);
+            r = sys_ptrace(PTRACE_SETREGS, pid, 0, &regs);
             if r != -5 {
                 bad += 1;
             }
@@ -86,16 +87,16 @@ fn test_ptrace_regs() {
     }
     regs = good;
     regs[FS_BASE] = 0x1000;
-    if sys_ptrace(SETREGS, pid, 0, regs.as_ptr() as u64) != 0 {
+    if sys_ptrace(PTRACE_SETREGS, pid, 0, &regs) != 0 {
         bad += 100;
     }
     regs = [0; 27];
-    sys_ptrace(GETREGS, pid, 0, regs.as_mut_ptr() as u64);
+    sys_ptrace(PTRACE_GETREGS, pid, 0, &mut regs);
     if regs[FS_BASE] != 0x1000 {
         bad += 1000;
     }
     sys_kill(pid, 9);
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     verdict(b"TLS_PTRACE_RANGE", bad == 0 && st & 0x7f == 9, bad);
 }
 
@@ -105,13 +106,14 @@ fn test_clone_settls() {
     {
         let mut bad = 0;
         for &v in bad_bases() {
-            let pid = sys_clone(SIGCHLD | CLONE_SETTLS, 0, 0, 0, v);
+            // SAFETY: its own memory; the base is refused
+            let pid = unsafe { clone_raw(SIGCHLD | CLONE_SETTLS, 0, 0, 0, v) };
             if pid == 0 {
                 sys_exit(1);
             }
             if pid > 0 {
                 let mut st = 0i32;
-                sys_wait4(pid, &mut st, 0, 0);
+                sys_wait4(pid, Some(&mut st), 0, None);
             }
             if pid != -1 {
                 bad += 1;
@@ -122,14 +124,16 @@ fn test_clone_settls() {
     #[cfg(target_arch = "aarch64")]
     {
         const V: u64 = 0x8000_0000_0000_0000;
-        let pid = sys_clone(SIGCHLD | CLONE_SETTLS, 0, 0, 0, V);
+        // SAFETY: its own memory; nothing here uses the TLS register
+        let pid = unsafe { clone_raw(SIGCHLD | CLONE_SETTLS, 0, 0, 0, V) };
         if pid == 0 {
             let t: u64;
+            // SAFETY: reads the TLS register
             unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) t) };
-            sys_exit((t != V) as u64);
+            sys_exit(u64::from(t != V));
         }
         let mut st = 0i32;
-        sys_wait4(pid, &mut st, 0, 0);
-        verdict(b"TLS_CLONE_RANGE", pid > 0 && st == 0, st as i64);
+        sys_wait4(pid, Some(&mut st), 0, None);
+        verdict(b"TLS_CLONE_RANGE", pid > 0 && st == 0, i64::from(st));
     }
 }

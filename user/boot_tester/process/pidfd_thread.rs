@@ -20,12 +20,12 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{linux_at_least, msleep, print, println, skip};
-use crate::mm::fork_mm::{join, spawn_thread};
-use crate::signal::signals::restorer_addr;
+use crate::thread::Thread;
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use hk_syscall::SigAction;
 use hk_syscall::{
-    O_EXCL, P_PIDFD, POLLIN, PollFd, SA_RESTORER, WEXITED, sys_close, sys_exit, sys_fork,
-    sys_getpid, sys_gettid, sys_pidfd_open, sys_pidfd_send_signal, sys_pipe2, sys_poll, sys_read,
+    O_EXCL, P_PIDFD, POLLIN, PollFd, WEXITED, sys_close, sys_exit, sys_fork, sys_getpid,
+    sys_gettid, sys_pidfd_open, sys_pidfd_send_signal, sys_pipe2, sys_poll, sys_read,
     sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask, sys_sched_yield, sys_setpgid,
     sys_wait4, sys_waitid, sys_write,
 };
@@ -53,18 +53,7 @@ const CHECKS: [&[u8]; 6] = [
     b"PIDFD_THREAD_WAITID",
 ];
 
-#[repr(C)]
-struct SigAction {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
-}
-
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 
 /// The tid that ran the last SIGUSR1 handler (0: none yet)
 static RAN_ON: AtomicI64 = AtomicI64::new(0);
@@ -82,10 +71,10 @@ pub fn run_tests() {
     }
     let pid = sys_fork();
     if pid == 0 {
-        sys_exit(child() as u64);
+        sys_exit(u64::from(child()));
     }
     let mut st = 0i32;
-    let r = sys_wait4(pid, &mut st, 0, 0);
+    let r = sys_wait4(pid, Some(&mut st), 0, None);
     let fails = if r == pid && st & 0x7f == 0 {
         (st >> 8) & 0xff
     } else {
@@ -96,7 +85,7 @@ pub fn run_tests() {
         if fails & (1 << i) == 0 {
             println(b":OK");
         } else {
-            fail_num(b":FAIL status ", st as i64);
+            fail_num(b":FAIL status ", i64::from(st));
         }
     }
 }
@@ -108,12 +97,12 @@ extern "C" fn on_usr1(_sig: i32) {
 /// The second thread: SIGUSR1 blocked, sleep until the main thread's
 /// byte, then record what is pending and exit
 extern "C" fn thread(fd: u64) -> ! {
-    sys_rt_sigprocmask(SIG_BLOCK, &USR1 as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_BLOCK, Some(&USR1), None);
     READY.store(1, Ordering::SeqCst);
     let mut b = 0u8;
-    while sys_read(fd, &mut b, 1) != 1 {}
+    while sys_read(fd, &mut b) != 1 {}
     let mut set = 0u64;
-    sys_rt_sigpending(&mut set as *mut u64 as u64, 8);
+    sys_rt_sigpending(&mut set);
     T_PENDING.store(set as i64, Ordering::SeqCst);
     sys_exit(0)
 }
@@ -125,7 +114,7 @@ fn poll_in(fd: i64, ms: i32) -> i16 {
         events: POLLIN,
         revents: 0,
     }];
-    if sys_poll(fds.as_mut_ptr(), 1, ms) == 1 {
+    if sys_poll(&mut fds, ms) == 1 {
         fds[0].revents
     } else {
         0
@@ -149,32 +138,25 @@ fn reaped(fd: i64) -> i64 {
 
 /// SIGUSR1 caught by `on_usr1` and unblocked in the calling thread
 fn catch_usr1() -> bool {
-    let act = SigAction {
-        handler: on_usr1 as *const () as u64,
-        flags: SA_RESTORER,
-        restorer: restorer_addr(),
-        mask: 0,
-    };
-    sys_rt_sigaction(SIGUSR1, &act as *const SigAction as u64, 0, 8) == 0
-        && sys_rt_sigprocmask(SIG_UNBLOCK, &USR1 as *const u64 as u64, 0, 8) == 0
+    let act = SigAction::new(on_usr1, 0);
+    sys_rt_sigaction(SIGUSR1, Some(&act), None) == 0
+        && sys_rt_sigprocmask(SIG_UNBLOCK, Some(&USR1), None) == 0
 }
 
 /// pidfd_send_signal(fd, SIGUSR1, flags)
 fn send(fd: i64, flags: u32) -> i64 {
-    sys_pidfd_send_signal(fd as i32, SIGUSR1 as i32, core::ptr::null(), flags)
+    sys_pidfd_send_signal(fd as i32, SIGUSR1 as i32, None, flags)
 }
 
 /// The forked child: the failed checks as a bit mask
 fn child() -> u32 {
     let mut wake = [0i32; 2];
-    if !catch_usr1() || sys_pipe2(wake.as_mut_ptr(), 0) != 0 || sys_setpgid(0, 0) != 0 {
+    if !catch_usr1() || sys_pipe2(&mut wake, 0) != 0 || sys_setpgid(0, 0) != 0 {
         return 0xff;
     }
     let me = sys_gettid();
-    let top = unsafe { (&raw mut STACK as *mut u8).add(16384) as u64 };
     // Nonzero until the thread's exit clears it (no CLONE_CHILD_SETTID)
-    unsafe { core::ptr::write_volatile(&raw mut CTID, 1) };
-    let t = unsafe { spawn_thread(top, thread, wake[0] as u64, &raw mut CTID) };
+    let t = THREAD.start(thread, wake[0] as u64);
     if t <= 0 {
         return 0xff;
     }
@@ -208,19 +190,12 @@ fn child() -> u32 {
     if !pgrp_ok {
         fails |= 1 << 4;
     }
-    if sys_waitid(
-        P_PIDFD,
-        fd as u64,
-        core::ptr::null_mut(),
-        WEXITED | WNOHANG,
-        0,
-    ) != ECHILD
-    {
+    if sys_waitid(P_PIDFD, fd as u64, None, WEXITED | WNOHANG, None) != ECHILD {
         fails |= 1 << 5;
     }
-    sys_write(wake[1] as u64, b"x".as_ptr(), 1);
+    sys_write(wake[1] as u64, b"x");
     let exited = poll_in(fd, 2000) & POLLIN != 0;
-    join(&raw mut CTID);
+    THREAD.join();
     if !exited || reaped(fd) != ESRCH {
         fails |= 1 << 1;
     }

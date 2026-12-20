@@ -18,7 +18,7 @@ pub const NLMSG_HDRLEN: usize = 16;
 pub const NLA_HDRLEN: usize = 4;
 /// Nested attribute flag in nla_type
 pub const NLA_F_NESTED: u16 = 1 << 15;
-const NLA_TYPE_MASK: u16 = !(NLA_F_NESTED | (1 << 14));
+pub const NLA_TYPE_MASK: u16 = !(NLA_F_NESTED | (1 << 14));
 
 /// NLMSG_ALIGN / NLA_ALIGN (4 bytes)
 pub const fn align(n: usize) -> usize {
@@ -253,6 +253,28 @@ impl<'a> NlBuf<'a> {
         Ok(())
     }
 
+    /// A NUL-terminated string attribute (Linux nla_put_string)
+    pub fn put_str(&mut self, ty: u16, s: &str) -> Result<(), KernelError> {
+        let len =
+            u16::try_from(NLA_HDRLEN + s.len() + 1).map_err(|_| KernelError::MessageTooLong)?;
+        self.room(attr_size(s.len() + 1))?;
+        self.buf.extend_from_slice(&len.to_ne_bytes());
+        self.buf.extend_from_slice(&ty.to_ne_bytes());
+        self.buf.extend_from_slice(s.as_bytes());
+        // The NUL, and the padding
+        let pad = align(s.len() + 1) - s.len();
+        self.buf.extend_from_slice(&[0; 4][..pad]);
+        Ok(())
+    }
+
+    /// Set `flags` in the first message's header, if there is one
+    pub fn flag_first(&mut self, flags: u16) {
+        if let Some(f) = self.buf.get_mut(6..8) {
+            let v = u16::from_ne_bytes([f[0], f[1]]) | flags;
+            f.copy_from_slice(&v.to_ne_bytes());
+        }
+    }
+
     /// A u16 attribute (Linux nla_put_u16)
     pub fn put_u16(&mut self, ty: u16, v: u16) -> Result<(), KernelError> {
         self.put(ty, &v.to_ne_bytes())
@@ -264,7 +286,8 @@ impl<'a> NlBuf<'a> {
     }
 
     /// Append raw already-aligned bytes (e.g. `struct rtnexthop` inside
-    /// `RTA_MULTIPATH` or `struct nexthop_grp` entries inside `NHA_GROUP`)
+    /// `RTA_MULTIPATH`, `struct nexthop_grp` entries inside `NHA_GROUP`, a
+    /// whole message built elsewhere)
     pub fn put_raw(&mut self, data: &[u8]) -> Result<(), KernelError> {
         self.room(data.len())?;
         self.buf.extend_from_slice(data);
@@ -301,6 +324,15 @@ impl<'a> NlBuf<'a> {
         self.buf[m.0..m.0 + 4].copy_from_slice(&len.to_ne_bytes());
     }
 
+    /// End message `m` if filling it went well, else drop it
+    pub fn msg_close(&mut self, m: NlMsg, r: Result<(), KernelError>) -> Result<(), KernelError> {
+        match r {
+            Ok(()) => self.msg_end(m),
+            Err(_) => self.msg_cancel(m),
+        }
+        r
+    }
+
     /// Drop message `m` and everything after it (Linux nlmsg_cancel)
     pub fn msg_cancel(&mut self, m: NlMsg) {
         self.buf.truncate(m.0);
@@ -334,6 +366,38 @@ impl<'a> Attrs<'a> {
             b = &b[align(len).min(b.len())..];
         }
         Ok(Self { tb, ext: None })
+    }
+
+    /// Parse attributes in `b`, each checked by `pol` as it comes, at a
+    /// `policy` level (Linux __nla_parse)
+    pub fn checked(
+        b: &'a [u8],
+        pol: &'static super::policy::Policy,
+        level: u8,
+        ext: &'a ExtAck,
+    ) -> Result<Self, KernelError> {
+        let mut tb = crate::util::kmem::try_vec(usize::from(pol.max()) + 1, None)?;
+        super::policy::walk(b, pol, level, ext, 0, &mut |ty, p| {
+            tb[usize::from(ty)] = Some(p);
+        })?;
+        Ok(Self { tb, ext: Some(ext) })
+    }
+
+    /// Parse what is whole, up to the first malformed attribute (Linux
+    /// nla_for_each_attr)
+    pub fn parse_lenient(b: &'a [u8], max: u16) -> Self {
+        let mut end = 0;
+        while let Some(h) = b.get(end..end + NLA_HDRLEN) {
+            let len = u16::from_ne_bytes([h[0], h[1]]) as usize;
+            if len < NLA_HDRLEN || len > b.len() - end {
+                break;
+            }
+            end = (end + align(len)).min(b.len());
+        }
+        Self::parse(&b[..end], max).unwrap_or(Self {
+            tb: alloc::vec::Vec::new(),
+            ext: None,
+        })
     }
 
     /// Report policy failures to `ext`

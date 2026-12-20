@@ -20,17 +20,19 @@
 //!   cmpxchg, so the bit is never lost and the waiter always wakes
 //!   (200 rounds).
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use crate::helpers::cas;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use hk_syscall::Map;
+use hk_syscall::Space;
 
 use crate::harness::fail_num;
 use crate::helpers::sleep_ms;
 use crate::helpers::{print, println};
-use crate::mm::fork_mm::spawn_thread;
+use crate::thread::{Slot, Thread};
 use hk_syscall::{
     FUTEX_WAIT, FUTEX_WAKE, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_FIXED, MREMAP_MAYMOVE,
     O_CREAT, O_RDWR, PROT_READ, PROT_WRITE, RobustListHead, Timespec, sys_close, sys_exit,
-    sys_fork, sys_ftruncate, sys_futex, sys_mmap, sys_mremap, sys_munmap, sys_open,
-    sys_set_robust_list, sys_unlink, sys_wait4,
+    sys_fork, sys_ftruncate, sys_futex, sys_open, sys_set_robust_list, sys_unlink, sys_wait4,
 };
 
 const PAGE: u64 = 4096;
@@ -58,27 +60,20 @@ fn report(name: &[u8], ok: bool, got: i64) {
 }
 
 /// Shared FUTEX_WAIT on `w` while it is 0, for at most `ms`
-fn wait_shared(w: *mut u32, ms: i64) -> i64 {
+fn wait_shared(w: &AtomicU32, ms: i64) -> i64 {
     let ts = Timespec {
         tv_sec: ms / 1000,
         tv_nsec: (ms % 1000) * 1_000_000,
     };
-    sys_futex(w, FUTEX_WAIT, 0, &ts, core::ptr::null_mut(), 0)
+    sys_futex(w, FUTEX_WAIT, 0, Some(&ts), None, 0)
 }
 
 /// Shared FUTEX_WAKE of one waiter on `w`, retried for up to 2 s while
 /// the waiter may not be asleep yet; the last result
-fn wake_shared(w: *mut u32) -> i64 {
+fn wake_shared(w: &AtomicU32) -> i64 {
     let mut r = 0;
     for _ in 0..200 {
-        r = sys_futex(
-            w,
-            FUTEX_WAKE,
-            1,
-            core::ptr::null(),
-            core::ptr::null_mut(),
-            0,
-        );
+        r = sys_futex(w, FUTEX_WAKE, 1, None, None, 0);
         if r != 0 {
             break;
         }
@@ -87,19 +82,19 @@ fn wake_shared(w: *mut u32) -> i64 {
     r
 }
 
-fn map(len: u64, flags: u32, fd: i32) -> i64 {
-    sys_mmap(0, len, PROT_READ | PROT_WRITE, flags, fd, 0)
+fn map(flags: u32, fd: i32) -> Result<Map, i64> {
+    Map::new(PAGE, PROT_READ | PROT_WRITE, flags, fd, 0)
 }
 
 static ALIAS_RES: AtomicU32 = AtomicU32::new(u32::MAX);
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 
-extern "C" fn alias_waiter(addr: u64) -> ! {
-    let r = wait_shared(addr as *mut u32, 3000);
+/// The mapping the waiter waits in
+static ALIAS: Slot<Map> = Slot::new();
+
+extern "C" fn alias_waiter(_: u64) -> ! {
+    let r = wait_shared(ALIAS.get().word(0), 3000);
     ALIAS_RES.store(r as u32, Ordering::SeqCst);
     sys_exit(0)
 }
@@ -107,7 +102,7 @@ extern "C" fn alias_waiter(addr: u64) -> ! {
 /// Wait (up to 3 s) for the helper thread to have exited
 fn join() -> bool {
     for _ in 0..300 {
-        if unsafe { core::ptr::read_volatile(&raw const CTID) } == 0 {
+        if !THREAD.running() {
             return true;
         }
         sleep_ms(10);
@@ -116,36 +111,38 @@ fn join() -> bool {
 }
 
 fn spawn(f: extern "C" fn(u64) -> !, arg: u64) -> bool {
-    unsafe {
-        core::ptr::write_volatile(&raw mut CTID, 1);
-        let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-        spawn_thread(top, f, arg, &raw mut CTID) > 0
-    }
+    THREAD.start(f, arg) > 0
 }
 
 fn shared_alias() {
     const NAME: &[u8] = b"FUTEX_SHARED_ALIAS";
-    let path = b"/tmp/futex_alias\0";
-    let fd = sys_open(path.as_ptr(), O_CREAT | O_RDWR, 0o600);
+    let path = c"/tmp/futex_alias";
+    let fd = sys_open(path, O_CREAT | O_RDWR, 0o600);
     if fd < 0 || sys_ftruncate(fd as i32, PAGE as i64) != 0 {
         return report(NAME, false, fd);
     }
-    let a = map(PAGE, MAP_SHARED, fd as i32);
-    let b = map(PAGE, MAP_SHARED, fd as i32);
+    let a = map(MAP_SHARED, fd as i32);
+    let b = map(MAP_SHARED, fd as i32);
     sys_close(fd as u64);
-    sys_unlink(path.as_ptr());
-    if a < 0 || b < 0 || a == b {
-        return report(NAME, false, if a < 0 { a } else { b });
-    }
+    sys_unlink(path);
+    let (a, b) = match (a, b) {
+        (Ok(a), Ok(b)) if a.addr() != b.addr() => (a, b),
+        (Err(e), _) | (_, Err(e)) => return report(NAME, false, e),
+        (_, Ok(b)) => return report(NAME, false, b.addr() as i64),
+    };
     ALIAS_RES.store(u32::MAX, Ordering::SeqCst);
-    if !spawn(alias_waiter, a as u64) {
+    ALIAS.set(a);
+    if !spawn(alias_waiter, 0) {
         return report(NAME, false, -1);
     }
-    let woke = wake_shared(b as *mut u32);
+    let woke = wake_shared(b.word(0));
     let joined = join();
-    let res = ALIAS_RES.load(Ordering::SeqCst) as i32 as i64;
-    sys_munmap(a as u64, PAGE);
-    sys_munmap(b as u64, PAGE);
+    let res = i64::from(ALIAS_RES.load(Ordering::SeqCst) as i32);
+    // A waiter that did not end still uses it
+    if joined {
+        // SAFETY: the waiter is over
+        drop(unsafe { ALIAS.take() });
+    }
     report(
         NAME,
         woke == 1 && joined && res == 0,
@@ -154,51 +151,52 @@ fn shared_alias() {
 }
 
 fn shared_moved() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"FUTEX_SHARED_MOVED";
-    let w = map(PAGE, MAP_SHARED | MAP_ANONYMOUS, -1);
+    let w = map(MAP_SHARED | MAP_ANONYMOUS, -1);
     // Destination for the child's move, unmapped again (free range)
-    let dst = map(PAGE, MAP_PRIVATE | MAP_ANONYMOUS, -1);
-    if w < 0 || dst < 0 {
-        return report(NAME, false, if w < 0 { w } else { dst });
-    }
-    sys_munmap(dst as u64, PAGE);
+    let dst = map(MAP_PRIVATE | MAP_ANONYMOUS, -1);
+    let (w, dst) = match (w, dst) {
+        (Ok(w), Ok(d)) => (w, d),
+        (Err(e), _) | (_, Err(e)) => return report(NAME, false, e),
+    };
+    let to = dst.addr();
+    dst.unmap();
     let pid = sys_fork();
     if pid == 0 {
-        let moved = sys_mremap(
-            w as u64,
-            PAGE,
-            PAGE,
-            MREMAP_MAYMOVE | MREMAP_FIXED,
-            dst as u64,
-        );
-        if moved != dst {
+        let flags = MREMAP_MAYMOVE | MREMAP_FIXED;
+        let from = vm.take(w);
+        let moved = vm.mremap(from, PAGE, PAGE, flags, to);
+        if moved as u64 != to {
             sys_exit(2)
         }
-        let r = wait_shared(dst as *mut u32, 3000);
+        // SAFETY: the page is there now, and stays
+        let moved = unsafe { AtomicU32::from_ptr(to as *mut u32) };
+        let r = wait_shared(moved, 3000);
         sys_exit(if r == 0 { 0 } else { 1 })
     }
     if pid < 0 {
         return report(NAME, false, pid);
     }
-    let woke = wake_shared(w as *mut u32);
+    let woke = wake_shared(w.word(0));
     let mut st = 0i32;
-    let waited = sys_wait4(pid, &mut st, 0, 0);
-    sys_munmap(w as u64, PAGE);
+    let waited = sys_wait4(pid, Some(&mut st), 0, None);
+    w.unmap();
     let code = (st >> 8) & 0xff;
     report(
         NAME,
         woke == 1 && waited == pid && st & 0x7f == 0 && code == 0,
-        if woke != 1 { woke } else { code as i64 },
+        if woke != 1 { woke } else { i64::from(code) },
     );
 }
 
 fn private_split() {
     const NAME: &[u8] = b"FUTEX_PRIVATE_SPLIT";
-    let w = map(PAGE, MAP_PRIVATE | MAP_ANONYMOUS, -1);
-    if w < 0 {
-        return report(NAME, false, w);
-    }
-    let word = w as *mut u32;
+    let w = match map(MAP_PRIVATE | MAP_ANONYMOUS, -1) {
+        Ok(w) => w,
+        Err(e) => return report(NAME, false, e),
+    };
+    let word = w.word(0);
     // The child waits on its copy; a wake at the same address in the
     // parent must not reach it (it times out)
     let pid = sys_fork();
@@ -211,27 +209,20 @@ fn private_split() {
     }
     let mut woke = 0;
     for _ in 0..20 {
-        woke = sys_futex(
-            word,
-            FUTEX_WAKE,
-            1,
-            core::ptr::null(),
-            core::ptr::null_mut(),
-            0,
-        );
+        woke = sys_futex(word, FUTEX_WAKE, 1, None, None, 0);
         if woke != 0 {
             break;
         }
         sleep_ms(10);
     }
     let mut st = 0i32;
-    let waited = sys_wait4(pid, &mut st, 0, 0);
-    sys_munmap(w as u64, PAGE);
+    let waited = sys_wait4(pid, Some(&mut st), 0, None);
+    w.unmap();
     let code = (st >> 8) & 0xff;
     report(
         NAME,
         woke == 0 && waited == pid && st & 0x7f == 0 && code == 0,
-        if woke != 0 { woke } else { code as i64 },
+        if woke != 0 { woke } else { i64::from(code) },
     );
 }
 
@@ -248,7 +239,7 @@ fn ctid_shared() {
     // The tid word is non-zero until the thread exits; wait on it shared
     let mut r = 0;
     for _ in 0..10 {
-        let tid = unsafe { core::ptr::read_volatile(&raw const CTID) };
+        let tid = THREAD.word().load(Ordering::Acquire);
         if tid == 0 {
             break;
         }
@@ -256,54 +247,60 @@ fn ctid_shared() {
             tv_sec: 2,
             tv_nsec: 0,
         };
-        r = sys_futex(
-            &raw mut CTID,
-            FUTEX_WAIT,
-            tid,
-            &ts,
-            core::ptr::null_mut(),
-            0,
-        );
+        r = sys_futex(THREAD.word(), FUTEX_WAIT, tid, Some(&ts), None, 0);
         if r != EAGAIN {
             break;
         }
     }
-    let cleared = unsafe { core::ptr::read_volatile(&raw const CTID) } == 0;
+    let cleared = !THREAD.running();
     report(NAME, r != ETIMEDOUT && cleared, r);
 }
 
 /// A robust list entry: the link, then the futex word
 #[repr(C)]
 struct Robust {
-    next: u64,
-    word: u32,
+    next: AtomicU64,
+    word: AtomicU32,
 }
 
-static mut ROBUST_HEAD: RobustListHead = RobustListHead {
-    list: 0,
-    futex_offset: 8,
-    list_op_pending: 0,
+static ROBUST_HEAD: RobustListHead = RobustListHead::new(8);
+static ROBUST_ENTRY: Robust = Robust {
+    next: AtomicU64::new(0),
+    word: AtomicU32::new(0),
 };
-static mut ROBUST_ENTRY: Robust = Robust { next: 0, word: 0 };
+
+/// Make [`ROBUST_HEAD`] this thread's list
+fn set_robust(list: u64, pending: u64) {
+    ROBUST_HEAD.list.store(list, Ordering::Relaxed);
+    ROBUST_HEAD
+        .list_op_pending
+        .store(pending, Ordering::Relaxed);
+    // SAFETY: the head and the one entry its addresses lead to are static,
+    // and the entry's word atomic
+    unsafe { sys_set_robust_list(&raw const ROBUST_HEAD, RobustListHead::SIZE) };
+}
+
+fn head_at() -> u64 {
+    &raw const ROBUST_HEAD as u64
+}
+
+fn entry_at() -> u64 {
+    &raw const ROBUST_ENTRY as u64
+}
 
 extern "C" fn robust_dier(_: u64) -> ! {
-    unsafe {
-        let head = &raw mut ROBUST_HEAD;
-        (*head).list = head as u64;
-        (*head).list_op_pending = &raw mut ROBUST_ENTRY as u64;
-        sys_set_robust_list(head, core::mem::size_of::<RobustListHead>());
-    }
+    set_robust(head_at(), entry_at());
     sleep_ms(100);
     sys_exit(0)
 }
 
 fn robust_pending() {
     const NAME: &[u8] = b"FUTEX_ROBUST_PENDING";
-    unsafe { core::ptr::write_volatile(&raw mut ROBUST_ENTRY.word, 0) };
+    ROBUST_ENTRY.word.store(0, Ordering::SeqCst);
     if !spawn(robust_dier, 0) {
         return report(NAME, false, -1);
     }
-    let r = wait_shared(unsafe { &raw mut ROBUST_ENTRY.word }, 3000);
+    let r = wait_shared(&ROBUST_ENTRY.word, 3000);
     let joined = join();
     report(NAME, r == 0 && joined, r);
 }
@@ -314,8 +311,8 @@ const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
 
 fn robust_death_wake() {
     const NAME: &[u8] = b"ROBUST_DEATH_WAKE";
-    let w = unsafe { &raw mut ROBUST_ENTRY.word };
-    unsafe { core::ptr::write_volatile(w, FUTEX_WAITERS) };
+    let w = &ROBUST_ENTRY.word;
+    w.store(FUTEX_WAITERS, Ordering::SeqCst);
     if !spawn(robust_dier, 0) {
         return report(NAME, false, -1);
     }
@@ -323,9 +320,9 @@ fn robust_death_wake() {
         tv_sec: 3,
         tv_nsec: 0,
     };
-    let r = sys_futex(w, FUTEX_WAIT, FUTEX_WAITERS, &ts, core::ptr::null_mut(), 0);
+    let r = sys_futex(w, FUTEX_WAIT, FUTEX_WAITERS, Some(&ts), None, 0);
     let joined = join();
-    let left = unsafe { core::ptr::read_volatile(w) };
+    let left = w.load(Ordering::SeqCst);
     // Woken, the word untouched
     report(NAME, r == 0 && joined && left == FUTEX_WAITERS, r);
 }
@@ -337,8 +334,8 @@ fn robust_death_other_owner() {
     }
     // Owned by this thread (never the dying one), no waiters marked
     let other = hk_syscall::sys_gettid() as u32;
-    let w = unsafe { &raw mut ROBUST_ENTRY.word };
-    unsafe { core::ptr::write_volatile(w, other) };
+    let w = &ROBUST_ENTRY.word;
+    w.store(other, Ordering::SeqCst);
     if !spawn(robust_dier, 0) {
         return report(NAME, false, -1);
     }
@@ -346,9 +343,9 @@ fn robust_death_other_owner() {
         tv_sec: 3,
         tv_nsec: 0,
     };
-    let r = sys_futex(w, FUTEX_WAIT, other, &ts, core::ptr::null_mut(), 0);
+    let r = sys_futex(w, FUTEX_WAIT, other, Some(&ts), None, 0);
     let joined = join();
-    let left = unsafe { core::ptr::read_volatile(w) };
+    let left = w.load(Ordering::SeqCst);
     report(NAME, r == 0 && joined && left == other, r);
 }
 
@@ -358,15 +355,10 @@ static HOLDER_READY: AtomicU32 = AtomicU32::new(0);
 /// Takes `ROBUST_ENTRY` (its TID in the word, the entry on its robust
 /// list), then exits after `spins` yields
 extern "C" fn robust_holder(spins: u64) -> ! {
-    unsafe {
-        let head = &raw mut ROBUST_HEAD;
-        let e = &raw mut ROBUST_ENTRY;
-        (*e).next = head as u64;
-        (*head).list = e as u64;
-        (*head).list_op_pending = 0;
-        core::ptr::write_volatile(&raw mut (*e).word, hk_syscall::sys_gettid() as u32);
-        sys_set_robust_list(head, core::mem::size_of::<RobustListHead>());
-    }
+    ROBUST_ENTRY.next.store(head_at(), Ordering::Relaxed);
+    let tid = hk_syscall::sys_gettid() as u32;
+    ROBUST_ENTRY.word.store(tid, Ordering::Relaxed);
+    set_robust(entry_at(), 0);
     HOLDER_READY.store(1, Ordering::Release);
     for _ in 0..spins {
         hk_syscall::sys_sched_yield();
@@ -374,45 +366,9 @@ extern "C" fn robust_holder(spins: u64) -> ! {
     sys_exit(0)
 }
 
-/// Compare-and-swap on a futex word: the value found (no atomic RMW
-/// from core: on arm64 it needs a libc helper boot_tester lacks)
-fn cas(p: *mut u32, old: u32, new: u32) -> u32 {
-    let found: u32;
-    // SAFETY: `p` is a live, aligned u32 shared only through atomics
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        core::arch::asm!(
-            "lock cmpxchg dword ptr [{p}], {new:e}",
-            p = in(reg) p,
-            new = in(reg) new,
-            inout("eax") old => found,
-            options(nostack),
-        );
-    }
-    // SAFETY: as above
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        core::arch::asm!(
-            "1: ldaxr {f:w}, [{p}]",
-            "   cmp {f:w}, {old:w}",
-            "   b.ne 2f",
-            "   stlxr {t:w}, {new:w}, [{p}]",
-            "   cbnz {t:w}, 1b",
-            "2: clrex",
-            p = in(reg) p,
-            old = in(reg) old,
-            new = in(reg) new,
-            f = out(reg) found,
-            t = out(reg) _,
-            options(nostack),
-        );
-    }
-    found
-}
-
 /// One round: 0, or ETIMEDOUT if the waiter was never woken
 fn robust_round(spins: u64) -> i64 {
-    let w = unsafe { &raw mut ROBUST_ENTRY.word };
+    let w = &ROBUST_ENTRY.word;
     HOLDER_READY.store(0, Ordering::Relaxed);
     if !spawn(robust_holder, spins) {
         return -1;
@@ -422,7 +378,7 @@ fn robust_round(spins: u64) -> i64 {
     }
     let mut r = 0;
     loop {
-        let v = unsafe { core::ptr::read_volatile(w) };
+        let v = w.load(Ordering::SeqCst);
         if v & FUTEX_OWNER_DIED != 0 || v & FUTEX_TID_MASK == 0 {
             break;
         }
@@ -434,7 +390,7 @@ fn robust_round(spins: u64) -> i64 {
             tv_sec: 2,
             tv_nsec: 0,
         };
-        r = sys_futex(w, FUTEX_WAIT, want, &ts, core::ptr::null_mut(), 0);
+        r = sys_futex(w, FUTEX_WAIT, want, Some(&ts), None, 0);
         if r == ETIMEDOUT {
             break;
         }

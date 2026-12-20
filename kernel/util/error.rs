@@ -216,6 +216,13 @@ pub enum KernelError {
     RestartNoIntr = 513,
     /// Restart only if no handler ran, else EINTR (ERESTARTNOHAND)
     RestartNoHand = 514,
+    /// Restart by restart_syscall(2) if no handler ran, else EINTR
+    /// (ERESTART_RESTARTBLOCK)
+    RestartBlock = 516,
+
+    /// Buffer or request is too small (ETOOSMALL, include/linux/errno.h):
+    /// Linux hands this one to user space, from ETHTOOL_GPERMADDR
+    TooSmall = 525,
 }
 
 impl KernelError {
@@ -313,6 +320,8 @@ impl KernelError {
             512 => Self::RestartSys,
             513 => Self::RestartNoIntr,
             514 => Self::RestartNoHand,
+            516 => Self::RestartBlock,
+            525 => Self::TooSmall,
             _ => return None,
         })
     }

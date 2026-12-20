@@ -11,16 +11,17 @@
 //!   and is EACCES for one that does not
 
 use crate::harness::report_step;
+use core::ffi::CStr;
 use hk_syscall::{
-    O_CREAT, O_RDONLY, O_WRONLY, sys_chmod, sys_chown, sys_close, sys_exit, sys_fork,
-    sys_getgroups, sys_open, sys_read, sys_setgroups, sys_setresgid, sys_setresuid, sys_unlink,
-    sys_wait4,
+    O_CREAT, O_RDONLY, O_WRONLY, SYS_SETGROUPS, sys_chmod, sys_chown, sys_close, sys_exit,
+    sys_fork, sys_getgroups, sys_open, sys_read, sys_setgroups, sys_setresgid, sys_setresuid,
+    sys_unlink, sys_wait4, syscall6,
 };
 
 const EINVAL: i64 = -22;
 const EPERM: i64 = -1;
 const EACCES: i64 = -13;
-const FILE: &[u8] = b"/grp_test\0";
+const FILE: &CStr = c"/grp_test";
 
 pub fn run_tests() {
     in_child(b"GROUPS_SET_GET", set_get);
@@ -35,13 +36,13 @@ fn in_child(name: &[u8], f: fn() -> u64) {
         sys_exit(f());
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let step = if st & 0x7f == 0 {
         (st >> 8) & 0xff
     } else {
         100
     };
-    report_step(name, step as i64);
+    report_step(name, i64::from(step));
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> bool {
@@ -50,38 +51,38 @@ fn find(hay: &[u8], needle: &[u8]) -> bool {
 
 fn set_get() -> u64 {
     let set = [100u32, 5, 50];
-    if sys_setgroups(3, set.as_ptr()) != 0 {
+    if sys_setgroups(&set) != 0 {
         return 1;
     }
-    if sys_getgroups(0, core::ptr::null_mut()) != 3 {
+    if sys_getgroups(&mut []) != 3 {
         return 2;
     }
     let mut got = [0u32; 8];
-    if sys_getgroups(8, got.as_mut_ptr()) != 3 || got[..3] != [5, 50, 100] {
+    if sys_getgroups(&mut got) != 3 || got[..3] != [5, 50, 100] {
         return 3;
     }
-    if sys_getgroups(2, got.as_mut_ptr()) != EINVAL {
+    if sys_getgroups(&mut got[..2]) != EINVAL {
         return 4;
     }
     let mut buf = [0u8; 2048];
-    let fd = sys_open(b"/proc/self/status\0".as_ptr(), O_RDONLY, 0);
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let fd = sys_open(c"/proc/self/status", O_RDONLY, 0);
+    let n = sys_read(fd as u64, &mut buf);
     sys_close(fd as u64);
     if n <= 0 || !find(&buf[..n as usize], b"\nGroups:\t5 50 100 \n") {
         return 5;
     }
     let pid = sys_fork();
     if pid == 0 {
-        let ok = sys_getgroups(8, got.as_mut_ptr()) == 3 && got[..3] == [5, 50, 100];
+        let ok = sys_getgroups(&mut got) == 3 && got[..3] == [5, 50, 100];
         sys_exit(if ok { 0 } else { 1 });
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st != 0 {
         return 6;
     }
     // Empty again
-    if sys_setgroups(0, core::ptr::null()) != 0 || sys_getgroups(0, core::ptr::null_mut()) != 0 {
+    if sys_setgroups(&[]) != 0 || sys_getgroups(&mut []) != 0 {
         return 7;
     }
     0
@@ -89,17 +90,18 @@ fn set_get() -> u64 {
 
 fn limits() -> u64 {
     let bad = [7u32, u32::MAX];
-    if sys_setgroups(2, bad.as_ptr()) != EINVAL {
+    if sys_setgroups(&bad) != EINVAL {
         return 1;
     }
-    if sys_setgroups(65537, bad.as_ptr()) != EINVAL {
+    // SAFETY: the kernel refuses the count before it reads the list
+    if unsafe { syscall6(SYS_SETGROUPS, 65537, bad.as_ptr() as u64, 0, 0, 0, 0) } != EINVAL {
         return 2;
     }
     if sys_setresuid(65534, 65534, 65534) != 0 {
         return 3;
     }
     let one = [7u32];
-    if sys_setgroups(1, one.as_ptr()) != EPERM {
+    if sys_setgroups(&one) != EPERM {
         return 4;
     }
     0
@@ -107,13 +109,13 @@ fn limits() -> u64 {
 
 /// Child: hold `groups` (none if empty), become uid/gid 1000, open FILE
 fn open_as(groups: &[u32]) -> u64 {
-    if sys_setgroups(groups.len() as i32, groups.as_ptr()) != 0 {
+    if sys_setgroups(groups) != 0 {
         return 1;
     }
     if sys_setresgid(1000, 1000, 1000) != 0 || sys_setresuid(1000, 1000, 1000) != 0 {
         return 2;
     }
-    let fd = sys_open(FILE.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(FILE, O_RDONLY, 0);
     if fd >= 0 {
         sys_close(fd as u64);
         return 0;
@@ -122,15 +124,15 @@ fn open_as(groups: &[u32]) -> u64 {
 }
 
 fn dac() {
-    let fd = sys_open(FILE.as_ptr(), O_CREAT | O_WRONLY, 0o640);
+    let fd = sys_open(FILE, O_CREAT | O_WRONLY, 0o640);
     sys_close(fd as u64);
-    if fd < 0 || sys_chown(FILE.as_ptr(), 0, 4242) != 0 || sys_chmod(FILE.as_ptr(), 0o640) != 0 {
+    if fd < 0 || sys_chown(FILE, 0, 4242) != 0 || sys_chmod(FILE, 0o640) != 0 {
         report_step(b"GROUPS_DAC", 90);
         return;
     }
     let with = run(|| open_as(&[4242]));
     let without = run(|| open_as(&[]));
-    sys_unlink(FILE.as_ptr());
+    sys_unlink(FILE);
     let step = if with != 0 {
         with
     } else if without != 10 {
@@ -147,9 +149,9 @@ fn run(f: fn() -> u64) -> i64 {
         sys_exit(f());
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st & 0x7f == 0 {
-        ((st >> 8) & 0xff) as i64
+        i64::from((st >> 8) & 0xff)
     } else {
         100
     }

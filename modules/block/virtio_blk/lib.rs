@@ -21,7 +21,7 @@ use hk_mod::dev::DeviceRef;
 use hk_mod::dma::{DmaAddr, DmaDirection, DmaMapping, DmaRing, dma_max_mapping_size, phys_to_virt};
 use hk_mod::drv_abi::{
     HK_MQ_BUSY, HK_MQ_FAILED, HK_MQ_RESOURCE, HK_MQ_STARTED, HkBio, HkBioList, HkBioSeg, HkDevice,
-    HkHdGeometry, HkMqDiskCallbacks, HkMqOps, HkQueueLimits,
+    HkHdGeometry, HkMqDiskCallbacks, HkMqOps, HkQueueLimits, WriteCache,
 };
 use hk_mod::err::{EINVAL, EIO, ENODEV, ENOENT, ENOMEM, ENXIO, EOPNOTSUPP, ModResult};
 use hk_mod::gendisk::{
@@ -916,7 +916,11 @@ mod driver {
                 &dname,
                 cap,
                 lim,
-                wc,
+                if wc {
+                    WriteCache::Back
+                } else {
+                    WriteCache::Through
+                },
                 ro,
                 Some(&dev_ref),
                 Some(&owner),

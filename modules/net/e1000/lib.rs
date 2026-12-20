@@ -1,8 +1,9 @@
 //! Loadable Intel 82540EM / 82545EM (e1000) Network Driver (`e1000.ko`,
 //! Linux `drivers/net/ethernet/intel/e1000/e1000_main.c`).
 //!
-//! Uses PCI BAR0 MMIO, 32-bit coherent DMA descriptor rings and 2 KiB bounce
-//! buffers, shareable INTx interrupts, NAPI polling in `softnet/N`, and
+//! Uses PCI BAR0 MMIO, 32-bit coherent DMA descriptor rings, 2 KiB receive
+//! buffers that frames are copied from, transmit from the skbs' own memory
+//! with checksum and TCP segmentation offload (`hk-intel-tx`), shareable INTx interrupts, NAPI polling in `softnet/N`, and
 //! opaque `Skb` ownership transfer across the kernel/module netdev ABI.
 
 #![cfg_attr(not(test), no_std)]
@@ -14,22 +15,36 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::{MaybeUninit, offset_of};
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use hk_mod::dev::DeviceRef;
 use hk_mod::dma::{DmaBox, DmaRing, IoRemap, wmb};
 use hk_mod::drv_abi::{
-    HkDevice, HkDriverOps, HkEthtoolInfo, HkEthtoolRing, HkNetDev, HkNetDevOps, HkSkb,
+    HK_NETIF_F_HW_CSUM, HK_NETIF_F_SG, HK_NETIF_F_TSO, HkDevice, HkDriverOps, HkEthtoolInfo,
+    HkEthtoolRing, HkNetDev, HkNetDevOps, HkRxMode, HkSkb,
 };
-use hk_mod::err::{EMSGSIZE, ENOBUFS, ENODEV, ENOMEM, ModResult};
+use hk_mod::err::{ENODEV, ENOMEM, ModResult};
 use hk_mod::irq::{IrqRegistration, IrqReturn};
 use hk_mod::net::{
-    NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef, NetDevRegistration,
-    NetDevWeak, Skb, ethtool,
+    EthAddr, NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef,
+    NetDevRegistration, NetDevWeak, RxMode, Skb, ethtool, intel_mta,
 };
 use hk_mod::pci::{PciDev, PciDriver, PciId};
-use hk_mod::sync::SpinLock;
+use hk_mod::sync::{SpinLock, msleep};
 use hk_mod::{printkln, try_arc, try_box};
+
+use hk_intel_tx::{Frame, Limits, TX_BATCH, TX_RING_SIZE, TxRing};
+
+/// What the 8254x takes
+const TX_LIMITS: Limits = Limits {
+    dma_mask: DMA_MASK_32,
+    // ETH_ZLEN: shorter frames "may get corrupted during padding by HW"
+    min_len: 60,
+    max_len: MAX_FRAME,
+    // Linux E1000_MAX_DATA_PER_TXD
+    max_per_txd: 4096,
+    is_8254x: true,
+};
 
 const VENDOR_INTEL: u16 = 0x8086;
 const DEVICE_82540EM: u16 = 0x100E;
@@ -41,6 +56,7 @@ mod reg {
     pub const STATUS: u32 = 0x0008;
     pub const ICR: u32 = 0x00C0;
     pub const ITR: u32 = 0x00C4;
+    pub const ICS: u32 = 0x00C8;
     pub const IMS: u32 = 0x00D0;
     pub const IMC: u32 = 0x00D8;
     pub const RCTL: u32 = 0x0100;
@@ -74,6 +90,9 @@ mod status {
 
 mod rctl {
     pub const EN: u32 = 1 << 1;
+    /// Unicast and multicast promiscuous
+    pub const UPE: u32 = 1 << 3;
+    pub const MPE: u32 = 1 << 4;
     pub const BAM: u32 = 1 << 15;
     pub const BSIZE_2048: u32 = 0;
     pub const SECRC: u32 = 1 << 26;
@@ -98,7 +117,6 @@ mod int {
 
 const RAH_AV: u32 = 1 << 31;
 const RX_RING_SIZE: usize = 128;
-const TX_RING_SIZE: usize = 64;
 const BUF_SIZE: usize = 2048;
 const MAX_FRAME: usize = 1518;
 
@@ -113,54 +131,20 @@ struct RxDesc {
     special: u16,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct TxDesc {
-    buffer_addr: u64,
-    length: u16,
-    cso: u8,
-    cmd: u8,
-    status: u8,
-    css: u8,
-    special: u16,
-}
-
 const _: () = assert!(core::mem::size_of::<RxDesc>() == 16);
-const _: () = assert!(core::mem::size_of::<TxDesc>() == 16);
 
-hk_mod::pod!(
-    RxDesc {
-        buffer_addr,
-        length,
-        checksum,
-        status,
-        errors,
-        special,
-    };
-    TxDesc {
-        buffer_addr,
-        length,
-        cso,
-        cmd,
-        status,
-        css,
-        special,
-    };
-);
+hk_mod::pod!(RxDesc {
+    buffer_addr,
+    length,
+    checksum,
+    status,
+    errors,
+    special,
+});
 
 mod rxd_stat {
     pub const DD: u8 = 1 << 0;
     pub const EOP: u8 = 1 << 1;
-}
-
-mod txd_cmd {
-    pub const EOP: u8 = 1 << 0;
-    pub const IFCS: u8 = 1 << 1;
-    pub const RS: u8 = 1 << 3;
-}
-
-mod txd_stat {
-    pub const DD: u8 = 1 << 0;
 }
 
 struct RxRing {
@@ -168,28 +152,6 @@ struct RxRing {
     bufs: Vec<DmaBox>,
     next: usize,
     napi_off: bool,
-}
-
-struct TxRing {
-    desc: DmaRing<TxDesc>,
-    bufs: Vec<DmaBox>,
-    tail: usize,
-    clean: usize,
-}
-
-impl TxRing {
-    fn reclaim(&mut self) -> usize {
-        let mut n = 0;
-        while self.clean != self.tail {
-            let st: u8 = self.desc.read_field(self.clean, offset_of!(TxDesc, status));
-            if st & txd_stat::DD == 0 {
-                break;
-            }
-            self.clean = (self.clean + 1) % TX_RING_SIZE;
-            n += 1;
-        }
-        n
-    }
 }
 
 struct E1000 {
@@ -203,6 +165,9 @@ struct E1000 {
     napi: AtomicPtr<NapiHandle>,
     netdev: SpinLock<Option<NetDevWeak>>,
     pending_icr: AtomicU32,
+    /// Promiscuous mode wanted; written under RTNL
+    promisc: AtomicBool,
+    allmulti: AtomicBool,
     irqs: AtomicU64,
     irqs_not_ours: AtomicU64,
 }
@@ -258,9 +223,12 @@ impl E1000 {
         }
     }
 
+    /// Give the device an empty receive ring and turn the receiver on
+    /// (Linux e1000_setup_rctl, e1000_configure_rx)
     fn init_rx(&self) {
-        let rx = self.rx.lock();
-        let Some(rx) = rx.as_ref() else { return };
+        let mut rx = self.rx.lock();
+        let Some(rx) = rx.as_mut() else { return };
+        rx.next = 0;
         for i in 0..RX_RING_SIZE {
             rx.desc.write(
                 i,
@@ -278,29 +246,47 @@ impl E1000 {
         self.write_reg(reg::RDH, 0);
         self.write_reg(reg::RDT, (RX_RING_SIZE - 1) as u32);
         self.write_reg(reg::RDTR, 0);
-        self.write_reg(
-            reg::RCTL,
-            rctl::EN | rctl::BAM | rctl::BSIZE_2048 | rctl::SECRC,
-        );
+        self.write_reg(reg::RCTL, self.rctl());
     }
 
-    fn init_tx(&self) {
-        let tx = self.tx.lock();
-        let Some(tx) = tx.as_ref() else { return };
-        for i in 0..TX_RING_SIZE {
-            tx.desc.write(
-                i,
-                TxDesc {
-                    buffer_addr: tx.bufs[i].dma_addr().raw(),
-                    ..TxDesc::default()
-                },
-            );
+    /// Receive control with the receiver on, as the mode asks (Linux
+    /// e1000_setup_rctl, e1000_set_rx_mode)
+    fn rctl(&self) -> u32 {
+        let mode = if self.promisc.load(Ordering::Relaxed) {
+            rctl::UPE | rctl::MPE
+        } else if self.allmulti.load(Ordering::Relaxed) {
+            rctl::MPE
+        } else {
+            0
+        };
+        rctl::EN | rctl::BAM | rctl::BSIZE_2048 | rctl::SECRC | mode
+    }
+
+    /// Filter by `mode` (RTNL held, the device up; Linux
+    /// e1000_set_rx_mode). Other unicast addresses than the first are
+    /// left to promiscuous mode.
+    fn set_rx_mode(&self, mode: &RxMode<'_>) {
+        self.promisc.store(mode.promisc, Ordering::Relaxed);
+        self.allmulti.store(mode.allmulti, Ordering::Relaxed);
+        for (i, v) in (0u32..).zip(intel_mta::<128>(mode.mc)) {
+            self.write_reg(reg::MTA + i * 4, v);
         }
-        let phys = tx.desc.dma_addr().raw();
+        if self.read_reg(reg::RCTL) & rctl::EN != 0 {
+            self.write_reg(reg::RCTL, self.rctl());
+        }
+    }
+
+    /// Give the device an empty transmit ring and turn the transmitter
+    /// on (Linux e1000_configure_tx)
+    fn init_tx(&self) {
+        let mut tx = self.tx.lock();
+        let Some(tx) = tx.as_mut() else { return };
+        let (dma, len) = tx.reset(TX_LIMITS.max_per_txd);
+        let phys = dma.raw();
         wmb();
         self.write_reg(reg::TDBAL, phys as u32);
         self.write_reg(reg::TDBAH, (phys >> 32) as u32);
-        self.write_reg(reg::TDLEN, tx.desc.byte_len() as u32);
+        self.write_reg(reg::TDLEN, len as u32);
         self.write_reg(reg::TDH, 0);
         self.write_reg(reg::TDT, 0);
         self.write_reg(reg::TIPG, 0x0060_200A);
@@ -308,6 +294,46 @@ impl E1000 {
             reg::TCTL,
             tctl::EN | tctl::PSP | (0x10 << tctl::CT_SHIFT) | (0x40 << tctl::COLD_SHIFT),
         );
+    }
+
+    /// The link is `up` or not: the carrier, and whether frames are taken
+    /// for transmit. True if it was lost with frames in the ring.
+    fn set_link(&self, dev: NetDevBorrow, up: bool) -> bool {
+        if up {
+            dev.carrier_on();
+        } else {
+            dev.carrier_off();
+        }
+        let mut tx = self.tx.lock();
+        tx.as_mut().is_some_and(|tx| tx.set_link(up))
+    }
+
+    /// No more frames are taken for transmit: the lock waits for one
+    /// being queued
+    fn stop_tx(&self) {
+        if let Some(tx) = self.tx.lock().as_mut() {
+            tx.stop();
+        }
+    }
+
+    /// Stop the hardware and forget what is in the rings, so that nothing
+    /// of now is delivered or sent after the next open (Linux e1000_down)
+    fn down(&self, dev: NetDevBorrow) {
+        self.write_reg(reg::RCTL, self.read_reg(reg::RCTL) & !rctl::EN);
+        self.stop_tx();
+        self.write_reg(reg::TCTL, self.read_reg(reg::TCTL) & !tctl::EN);
+        // Flush both and let a frame under way finish
+        let _ = self.read_reg(reg::STATUS);
+        msleep(10);
+        if let Some(napi) = self.napi_ref() {
+            napi.disable();
+        }
+        // After the last poll, which may have seen a link
+        dev.carrier_off();
+        self.mask();
+        self.reset();
+        self.purge_tx(dev);
+        self.pending_icr.store(0, Ordering::Release);
     }
 
     fn link_up(&self) -> bool {
@@ -329,37 +355,47 @@ impl E1000 {
         }
     }
 
-    fn transmit(&self, skb: &Skb) -> ModResult<()> {
-        let data = skb.data();
-        let len = data.len();
-        if len == 0 || len > BUF_SIZE {
-            return Err(EMSGSIZE);
-        }
+    /// Linux e1000_xmit_frame. What was sent, and a frame refused, are
+    /// freed with no lock held
+    fn transmit(&self, skb: Skb) -> ModResult<()> {
+        let mut f = Frame::new(skb, &TX_LIMITS)?;
+        let mut done = [const { None }; TX_BATCH];
         let mut tx = self.tx.lock();
-        let tx = tx.as_mut().ok_or(ENODEV)?;
-        tx.reclaim();
-        let next = (tx.tail + 1) % TX_RING_SIZE;
-        if next == tx.clean {
-            return Err(ENOBUFS);
-        }
-        let i = tx.tail;
-        tx.bufs[i].copy_from_slice(0, data);
-        tx.desc
-            .write_field(i, offset_of!(TxDesc, length), len as u16);
-        tx.desc.write_field(i, offset_of!(TxDesc, cso), 0u8);
-        tx.desc.write_field(i, offset_of!(TxDesc, css), 0u8);
-        tx.desc.write_field(i, offset_of!(TxDesc, special), 0u16);
-        tx.desc.write_field(i, offset_of!(TxDesc, status), 0u8);
-        tx.desc.sync_for_device();
-        tx.desc.write_field(
-            i,
-            offset_of!(TxDesc, cmd),
-            txd_cmd::EOP | txd_cmd::IFCS | txd_cmd::RS,
-        );
-        tx.tail = next;
+        let ring = tx.as_mut().ok_or(ENODEV)?;
+        ring.reclaim(&mut done);
+        let tail = f.queue(ring)?;
         wmb();
-        self.write_reg(reg::TDT, next as u32);
+        self.write_reg(reg::TDT, tail as u32);
         Ok(())
+    }
+
+    /// Free and count what the device has sent
+    fn clean_tx(&self, dev: NetDevBorrow) {
+        loop {
+            let mut done = [const { None }; TX_BATCH];
+            let (n, sent) = match self.tx.lock().as_mut() {
+                Some(tx) => (tx.reclaim(&mut done), tx.take_sent()),
+                None => return,
+            };
+            dev.tx_sent(sent);
+            if n < TX_BATCH {
+                return;
+            }
+        }
+    }
+
+    /// Free what the device, now reset, did not send (Linux
+    /// e1000_clean_tx_ring), and count what it did
+    fn purge_tx(&self, dev: NetDevBorrow) {
+        self.stop_tx();
+        let sent = self.tx.lock().as_mut().map(TxRing::take_sent);
+        dev.tx_sent(sent.unwrap_or_default());
+        loop {
+            let skb = self.tx.lock().as_mut().and_then(TxRing::take);
+            if skb.is_none() {
+                return;
+            }
+        }
     }
 
     fn receive(
@@ -420,17 +456,16 @@ impl E1000 {
     fn handle_link_change(&self) {
         let Some(dev) = self.netdev() else { return };
         let up = self.link_up();
-        if up != dev.carrier_ok() {
-            if up {
-                dev.carrier_on();
-            } else {
-                dev.carrier_off();
-            }
-            printkln!(
-                "e1000: {} link {}",
-                dev.name(),
-                if up { "up" } else { "down" }
-            );
+        if up == dev.carrier_ok() {
+            return;
+        }
+        printkln!(
+            "e1000: {} link {}",
+            dev.name(),
+            if up { "up" } else { "down" }
+        );
+        if self.set_link(dev.borrow(), up) {
+            dev.borrow().restart();
         }
     }
 
@@ -454,10 +489,6 @@ impl E1000 {
         if icr & int::LSC != 0 {
             self.handle_link_change();
         }
-        if let Some(tx) = self.tx.lock().as_mut() {
-            tx.reclaim();
-        }
-
         // Batch 16 SKBs (256 B) instead of 64 (1024 B) to keep the NAPI
         // RX stack shallow above `receive_skb -> ip_rcv -> tcp_v4_rcv`.
         const RX_BATCH: usize = 16;
@@ -465,6 +496,7 @@ impl E1000 {
         let dev = self.netdev();
         let mut work = 0usize;
         if let Some(d) = dev.as_ref() {
+            self.clean_tx(d.borrow());
             while work < budget {
                 let want = (budget - work).min(RX_BATCH);
                 let mut out_n = 0usize;
@@ -527,7 +559,7 @@ unsafe extern "C" fn e1000_xmit(ctx: *mut c_void, skb: *mut HkSkb) -> i32 {
     let dev = unsafe { &*ctx.cast::<E1000>() };
     // SAFETY: kernel transfers ownership of `skb`; `Drop` calls `hk_skb_free`.
     let skb = unsafe { Skb::from_raw(skb) };
-    match dev.transmit(&skb) {
+    match dev.transmit(skb) {
         Ok(()) => 0,
         Err(e) => e,
     }
@@ -540,14 +572,15 @@ unsafe extern "C" fn e1000_open(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
     let d = unsafe { &*ctx.cast::<E1000>() };
     // SAFETY: `dev` is live during `open`.
     let nd = unsafe { NetDevBorrow::from_raw(dev) };
-    if d.link_up() {
-        nd.carrier_on();
-    } else {
-        nd.carrier_off();
-    }
     let c = d.read_reg(reg::CTRL);
     d.write_reg(reg::CTRL, c | ctrl::SLU | ctrl::ASDE);
+    // Linux e1000_configure: probe and stop leave the device reset
+    d.set_mac_filter();
+    d.init_tx();
+    d.init_rx();
     d.write_reg(reg::ITR, 0);
+    // The ring is empty: nothing to restart for
+    let _ = d.set_link(nd, d.link_up());
     if let Some(napi) = d.napi_ref() {
         napi.enable();
     }
@@ -555,19 +588,28 @@ unsafe extern "C" fn e1000_open(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
         rx.napi_off = false;
     }
     d.write_reg(reg::IMS, int::ENABLE);
+    // Have the poll look at the link once more
+    d.write_reg(reg::ICS, int::LSC);
+    0
+}
+
+/// # Safety
+/// Kernel calls with `ctx` from `Arc::into_raw(E1000)` and live `dev`.
+unsafe extern "C" fn e1000_stop(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
+    // SAFETY: `ctx` points to live `E1000`.
+    let d = unsafe { &*ctx.cast::<E1000>() };
+    // SAFETY: `dev` is live during `stop`.
+    d.down(unsafe { NetDevBorrow::from_raw(dev) });
     0
 }
 
 /// # Safety
 /// Kernel calls with `ctx` from `Arc::into_raw(E1000)`.
-unsafe extern "C" fn e1000_stop(ctx: *mut c_void, _dev: *const HkNetDev) -> i32 {
+unsafe extern "C" fn e1000_set_rx_mode(ctx: *mut c_void, mode: *const HkRxMode) {
     // SAFETY: `ctx` points to live `E1000`.
     let d = unsafe { &*ctx.cast::<E1000>() };
-    if let Some(napi) = d.napi_ref() {
-        napi.disable();
-    }
-    d.mask();
-    0
+    // SAFETY: `mode` is live for this call.
+    d.set_rx_mode(&unsafe { RxMode::from_raw(mode) });
 }
 
 /// # Safety
@@ -596,6 +638,8 @@ unsafe extern "C" fn e1000_ethtool(ctx: *mut c_void, out: *mut HkEthtoolInfo) {
     info.supported = modes;
     info.advertising = modes;
     info.has_ring = true;
+    info.has_msglevel = true;
+    info.msglevel = ethtool::MSG_DRV_PROBE_LINK;
     info.ring = HkEthtoolRing {
         rx_max_pending: 4096,
         tx_max_pending: 4096,
@@ -701,9 +745,7 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
     };
 
     let rx_desc = DmaRing::<RxDesc>::alloc(DMA_MASK_32, RX_RING_SIZE, false).ok_or(ENOMEM)?;
-    let tx_desc = DmaRing::<TxDesc>::alloc(DMA_MASK_32, TX_RING_SIZE, false).ok_or(ENOMEM)?;
     let rx_bufs = alloc_bufs(RX_RING_SIZE)?;
-    let tx_bufs = alloc_bufs(TX_RING_SIZE)?;
 
     let mut dev = E1000 {
         pdev: pdev_ref.clone(),
@@ -714,22 +756,16 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
                 desc: rx_desc,
                 bufs: rx_bufs,
                 next: 0,
-                napi_off: false,
+                napi_off: true,
             }),
             5,
         )?,
-        tx: SpinLock::try_new(
-            Some(TxRing {
-                desc: tx_desc,
-                bufs: tx_bufs,
-                tail: 0,
-                clean: 0,
-            }),
-            6,
-        )?,
+        tx: SpinLock::try_new(Some(TxRing::new(TX_LIMITS)?), 6)?,
         napi: AtomicPtr::new(core::ptr::null_mut()),
         netdev: SpinLock::try_new(None, 7)?,
         pending_icr: AtomicU32::new(0),
+        promisc: AtomicBool::new(false),
+        allmulti: AtomicBool::new(false),
         irqs: AtomicU64::new(0),
         irqs_not_ours: AtomicU64::new(0),
     };
@@ -759,20 +795,11 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
         .napi
         .store(Box::into_raw(napi_box), Ordering::Release);
 
-    // Program RX/TX DMA rings only after all fallible pre-IRQ allocations succeed
-    // so an OOM can never free DMA buffers while the NIC has DMA enabled.
-    device.set_mac_filter();
-    device.init_rx();
-    device.init_tx();
-
     let cleanup_napi = |d: &E1000| {
         let p = d.napi.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !p.is_null() {
-            // SAFETY: NAPI was never scheduled or was disabled; `p` came from `Box::into_raw`.
-            unsafe {
-                (*p).disable();
-                drop(Box::from_raw(p));
-            }
+            // SAFETY: the NAPI was never enabled; `p` came from `Box::into_raw`.
+            unsafe { drop(Box::from_raw(p)) };
         }
     };
 
@@ -799,16 +826,21 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
         xmit: e1000_xmit,
         open: Some(e1000_open),
         stop: Some(e1000_stop),
-        set_promisc: None,
+        set_rx_mode: Some(e1000_set_rx_mode),
         ethtool_info: Some(e1000_ethtool),
         post_alloc: Some(e1000_post_alloc),
         drop_ctx: Some(e1000_drop_ops_ctx),
         mtu: 1500,
         max_mtu: 1500,
+        features: HK_NETIF_F_SG | HK_NETIF_F_HW_CSUM | HK_NETIF_F_TSO,
+        unicast_filter: false,
+        set_link: None,
+        set_ring: None,
+        set_channels: None,
     };
     // SAFETY: `ops` callbacks match `E1000`; `register_raw` drops `ctx` on failure.
     let netdev = match unsafe {
-        NetDevRegistration::register_raw("eth%d", mac, Some(&pdev_ref), false, ops)
+        NetDevRegistration::register_raw("eth%d", EthAddr::Perm(mac), Some(&pdev_ref), false, ops)
     } {
         Ok(nd) => nd,
         Err(e) => {

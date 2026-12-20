@@ -11,6 +11,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from stop_signals import exit_on_signals
+
 ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = Path(os.environ.get("QEMU_LOG_DIR", str(ROOT / "target" / "qemu")))
 
@@ -785,4 +787,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    exit_on_signals()
     sys.exit(main())

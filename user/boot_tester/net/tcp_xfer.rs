@@ -4,9 +4,11 @@
 //! queued, 50 concurrent connections, and both ends of one connection
 //! sending, receiving and asking for TCP_INFO / SIOCINQ all at once.
 
+use hk_syscall::Anon;
 use hk_syscall::{
-    FIONREAD, POLLIN, SHUT_WR, sys_accept, sys_exit, sys_fork, sys_getsockopt, sys_ioctl,
-    sys_listen, sys_pipe, sys_setsockopt, sys_shutdown, sys_wait4,
+    FIONREAD, POLLIN, SHUT_WR, SO_RCVBUF, SO_RCVTIMEO, SO_SNDTIMEO, TCP_INFO, sys_accept, sys_exit,
+    sys_fork, sys_getsockopt, sys_ioctl, sys_listen, sys_pipe, sys_setsockopt, sys_shutdown,
+    sys_wait4,
 };
 
 use crate::harness::T;
@@ -31,7 +33,7 @@ pub fn run_tests() {
 pub fn set_timeo(fd: i32, ms: u64) {
     let tv = [(ms / 1000) as i64, ((ms % 1000) * 1000) as i64];
     for opt in [SO_RCVTIMEO, SO_SNDTIMEO] {
-        sys_setsockopt(fd, SOL_SOCKET, opt, tv.as_ptr() as *const u8, 16);
+        sys_setsockopt(fd, opt, &tv);
     }
 }
 
@@ -99,12 +101,12 @@ pub fn listener(n: i32) -> (i32, u16) {
 }
 
 pub fn accept(l: i32) -> i32 {
-    sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32
+    sys_accept(l) as i32
 }
 
 pub fn wait_child(pid: i64) -> i32 {
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     st
 }
 
@@ -140,7 +142,7 @@ fn test_lo_2mb() {
         t.eq(b"server last", last, 0);
     }
     t.eq(b"server sent", send_pat(s, 2, 2 * MB), (2 * MB) as i64);
-    t.eq(b"client status", wait_child(pid) as i64, 0);
+    t.eq(b"client status", i64::from(wait_child(pid)), 0);
     close(s);
     close(l);
     t.done();
@@ -153,7 +155,7 @@ fn test_slow_reader() {
     let mut t = T::new(b"TCP_ZERO_WINDOW");
     const LEN: usize = 300 * 1024;
     let l = tcp();
-    setint(l, SOL_SOCKET, SO_RCVBUF, 4096);
+    setint(l, SO_RCVBUF, 4096);
     bind(l, LO, 0);
     sys_listen(l, 4);
     let p = port(l);
@@ -172,12 +174,16 @@ fn test_slow_reader() {
     msleep(400);
     // Little got through while nobody read
     let mut q = 0i32;
-    hk_syscall::sys_ioctl(s, 0x541B /* FIONREAD */, &mut q as *mut i32 as u64);
-    t.ok(b"queued while stalled", q > 0 && q <= 64 * 1024, q as i64);
+    hk_syscall::sys_ioctl(s, FIONREAD, &mut q);
+    t.ok(
+        b"queued while stalled",
+        q > 0 && q <= 64 * 1024,
+        i64::from(q),
+    );
     let (n, bad, _) = recv_pat(s, 3, LEN, 1000);
     t.eq(b"got", n as i64, LEN as i64);
     t.eq(b"data", bad, -1);
-    t.eq(b"sender status", wait_child(pid) as i64, 0);
+    t.eq(b"sender status", i64::from(wait_child(pid)), 0);
     close(s);
     close(l);
     t.done();
@@ -220,8 +226,8 @@ fn test_waitall() {
     set_timeo(s, 30_000);
     // 150000 bytes in one call (a static buffer: too big for the stack
     // of a forked child is not an issue here, the parent has 1 MB)
-    static mut BIG: [u8; 150_000] = [0; 150_000];
-    let big = unsafe { &mut *core::ptr::addr_of_mut!(BIG) };
+    let mut mem = Anon::new(150_000).expect("mmap");
+    let big = mem.bytes_mut(0, 150_000);
     let n = recv(s, big, MSG_WAITALL);
     t.eq(b"waitall", n, 150_000);
     let bad = (0..150_000).find(|&i| big[i] != pat(4, i));
@@ -229,19 +235,12 @@ fn test_waitall() {
     let mut b = [0u8; 8];
     t.eq(b"peek", recv(s, &mut b, MSG_PEEK), 3);
     // A faulting copy leaves the data queued
-    let r = hk_syscall::sys_recvfrom(
-        s,
-        BAD as *mut u8,
-        8,
-        0,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-    );
+    let r = hk_syscall::sys_recv(s, bad_span(8), 0);
     t.eq(b"efault", r, EFAULT);
     t.eq(b"peek again", recv(s, &mut b, MSG_PEEK), 3);
     t.eq(b"read", recv(s, &mut b, 0), 3);
     t.ok(b"bytes", &b[..3] == b"xyz", 0);
-    t.eq(b"child", wait_child(pid) as i64, 0);
+    t.eq(b"child", i64::from(wait_child(pid)), 0);
     close(s);
     close(l);
     t.done();
@@ -254,15 +253,15 @@ fn test_many() {
     let (l, p) = listener(64);
     let mut c = [-1i32; N];
     let mut s = [-1i32; N];
-    for i in 0..N {
-        c[i] = tcp();
-        if !t.eq(b"connect", connect(c[i], LO, p), 0) {
+    for c in &mut c {
+        *c = tcp();
+        if !t.eq(b"connect", connect(*c, LO, p), 0) {
             break;
         }
     }
     for i in 0..N {
         s[i] = accept(l);
-        if !t.ok(b"accept", s[i] >= 0, s[i] as i64) {
+        if !t.ok(b"accept", s[i] >= 0, i64::from(s[i])) {
             break;
         }
         set_timeo(s[i], 10_000);
@@ -316,7 +315,7 @@ fn test_echo_2mb() {
     t.eq(b"echoed", n as i64, (2 * MB) as i64);
     t.eq(b"data", bad, -1);
     t.eq(b"eof", last, 0);
-    t.eq(b"sender", wait_child(pid) as i64, 0);
+    t.eq(b"sender", i64::from(wait_child(pid)), 0);
     close(fd);
     t.done();
 }
@@ -343,19 +342,11 @@ fn poll_info(fd: i32, done: i32) -> bool {
     loop {
         let mut b = [0u8; 256];
         let mut len = b.len() as u32;
-        if sys_getsockopt(
-            fd,
-            IPPROTO_TCP,
-            11, /* TCP_INFO */
-            b.as_mut_ptr(),
-            &mut len,
-        ) != 0
-            || len == 0
-        {
+        if sys_getsockopt(fd, TCP_INFO, &mut b, &mut len) != 0 || len == 0 {
             return false;
         }
         let mut q = 0i32;
-        if sys_ioctl(fd, FIONREAD as u64, &mut q as *mut i32 as u64) != 0 || q < 0 {
+        if sys_ioctl(fd, FIONREAD, &mut q) != 0 || q < 0 {
             return false;
         }
         if poll1(done, POLLIN, 0).1 != 0 {
@@ -382,7 +373,7 @@ fn test_lock_sock_concurrent() {
     let s = accept(l);
     set_timeo(s, 20_000);
     let mut pipe = [-1i32; 2];
-    sys_pipe(pipe.as_mut_ptr());
+    sys_pipe(&mut pipe);
     // Data workers first (reaped first), then the pollers
     let mut pids = [0i64; 6];
     for (i, pid) in pids.iter_mut().enumerate() {
@@ -397,9 +388,9 @@ fn test_lock_sock_concurrent() {
     close(pipe[1]);
     let (poll_done, poll_st) = crate::net::net_stress::reap(&pids[4..]);
     t.ok(b"data workers finished", data_done, 0);
-    t.eq(b"data worker status", data_st as i64, 0);
+    t.eq(b"data worker status", i64::from(data_st), 0);
     t.ok(b"pollers finished", poll_done, 0);
-    t.eq(b"poller status", poll_st as i64, 0);
+    t.eq(b"poller status", i64::from(poll_st), 0);
     for fd in [c, s, l, pipe[0]] {
         close(fd);
     }

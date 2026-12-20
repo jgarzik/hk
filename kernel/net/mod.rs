@@ -53,20 +53,28 @@ pub use crate::ns::{INIT_NET_NS, NetNamespace, NetRef, current_net_ns, init_net_
 // Submodules
 pub mod af_inet;
 pub mod arp;
+pub mod csum;
 #[path = "core/dev.rs"]
 pub mod dev;
+#[path = "core/dev_addr.rs"]
+pub mod dev_addr;
 pub mod device;
 pub mod devioctl;
 pub mod dgram;
 pub mod ethernet;
 pub mod ethtool;
+#[path = "core/features.rs"]
+pub mod features;
 #[path = "core/fib_rules.rs"]
 pub mod fib_rules;
 #[path = "core/filter.rs"]
 pub mod filter;
+pub mod gso;
 pub mod icmp;
 pub mod inet;
 pub mod ipv4;
+#[path = "core/link_watch.rs"]
+pub mod link_watch;
 pub mod mib;
 pub mod msg;
 #[path = "core/neigh.rs"]
@@ -89,6 +97,7 @@ pub mod sock;
 pub mod sock_lock;
 #[path = "core/sock_reuseport.rs"]
 pub mod sock_reuseport;
+pub mod sockcm;
 pub mod socket;
 pub mod syscall;
 pub mod sysctl;
@@ -97,6 +106,7 @@ pub mod tcp;
 pub mod udp;
 pub mod unix;
 pub mod vdev;
+pub mod wmem;
 
 // Re-export commonly used types
 pub use device::{NetDevice, NetDeviceOps, NetDeviceStats};
@@ -106,6 +116,17 @@ pub use skb::SkBuff;
 
 // Import unified error type
 use crate::util::error::KernelError;
+
+/// May the network log another line (Linux net_ratelimit: one limit
+/// for all it says about packets)?
+pub fn net_ratelimit() -> bool {
+    use crate::util::ratelimit::{
+        DEFAULT_RATELIMIT_BURST, DEFAULT_RATELIMIT_INTERVAL, RatelimitState,
+    };
+    static NET_RATELIMIT: RatelimitState =
+        RatelimitState::new(DEFAULT_RATELIMIT_INTERVAL, DEFAULT_RATELIMIT_BURST);
+    NET_RATELIMIT.ratelimit("net_ratelimit")
+}
 
 /// Start the per-CPU softnet threads (after scheduling is enabled)
 pub fn start_threads() {
@@ -118,9 +139,14 @@ pub fn start_threads() {
 pub fn init() {
     dev::net_dev_init();
     netlink::init();
+    link_watch::init();
     crate::ns::net::net_ns_init();
+    netlink::genetlink::init();
+    ethtool::netlink::init();
     tcp::mem::init();
+    init_net_ns().sysctl.tcp_init();
     tcp::table::init();
+    tcp::tsq::init();
     udp::init();
     inet::frag::init();
     arp::arp_init();
@@ -169,7 +195,7 @@ pub fn register_netdev(rtnl: rtnl::RtnlGuard, dev: Arc<NetDevice>) {
     let net = init_net_ns();
     net.passive().register_device(dev.clone());
     // Linux register_netdevice's rtmsg_ifinfo(RTM_NEWLINK)
-    netlink::rtnetlink::notify_link(&net, &dev, Default::default());
+    netlink::rtnetlink::notify_link(&net, &dev, !0);
     drop(rtnl);
 }
 

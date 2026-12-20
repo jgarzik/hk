@@ -21,13 +21,15 @@
 //! - FALLOCATE_RACE: fallocate extending a file that a writer is
 //!   growing never moves its size backwards.
 
+use core::ffi::CStr;
 use core::sync::atomic::{AtomicI32, Ordering};
 
 use crate::harness::{R, check, report_r};
+use hk_syscall::Map;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_SHARED, O_CREAT, O_RDONLY, O_WRONLY, PROT_READ, PROT_WRITE, Stat, sys_chmod,
-    sys_chown, sys_close, sys_exit, sys_fork, sys_fstat, sys_mkdir, sys_mmap, sys_munmap, sys_open,
-    sys_pread64, sys_pwrite64, sys_sched_yield, sys_setuid, sys_stat, sys_unlink, sys_wait4,
+    sys_chown, sys_close, sys_exit, sys_fork, sys_fstat, sys_mkdir, sys_open, sys_pread64,
+    sys_pwrite64, sys_sched_yield, sys_setuid, sys_stat, sys_unlink, sys_wait4,
 };
 
 const S_ISUID: u32 = 0o4000;
@@ -41,9 +43,9 @@ pub fn run_tests() {
     report_r(b"FALLOCATE_RACE", fallocate_race());
 }
 
-fn stat(path: &[u8]) -> Option<Stat> {
+fn stat(path: &CStr) -> Option<Stat> {
     let mut st = Stat::default();
-    (sys_stat(path.as_ptr(), &mut st) == 0).then_some(st)
+    (sys_stat(path, &mut st) == 0).then_some(st)
 }
 
 /// Spin (yielding) until `w` reads `v`
@@ -53,25 +55,23 @@ fn wait_for(w: &AtomicI32, v: i32) {
     }
 }
 
-const FILE: &[u8] = b"/tmp/attr_race\0";
+const FILE: &CStr = c"/tmp/attr_race";
 
 fn chmod_chown_race() -> R {
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    let fd = sys_open(FILE.as_ptr(), O_CREAT | O_WRONLY, 0o755);
+    sys_mkdir(c"/tmp", 0o1777);
+    let fd = sys_open(FILE, O_CREAT | O_WRONLY, 0o755);
     check(b"create", fd >= 0, fd)?;
     sys_close(fd as u64);
     // [0]: round the parent started; [1]: round the child finished
-    let p = sys_mmap(
-        0,
+    let page = Map::new(
         4096,
         PROT_READ | PROT_WRITE,
         MAP_SHARED | MAP_ANONYMOUS,
         -1,
         0,
-    );
-    check(b"mmap", p > 0, p)?;
-    // SAFETY: a fresh MAP_SHARED page, unmapped only below
-    let sh = unsafe { core::slice::from_raw_parts(p as *const AtomicI32, 2) };
+    )
+    .map_err(|e| (&b"mmap"[..], e))?;
+    let sh = page.ints(0, 2);
     let r = (|| {
         let mut bad = None;
         let pid = sys_fork();
@@ -81,17 +81,17 @@ fn chmod_chown_race() -> R {
             }
             for round in 1..=ROUNDS {
                 wait_for(&sh[0], round);
-                sys_chmod(FILE.as_ptr(), 0o4755);
+                sys_chmod(FILE, 0o4755);
                 sh[1].store(round, Ordering::Release);
             }
             sys_exit(0);
         }
         for round in 1..=ROUNDS {
             // The user's file, not set-id
-            sys_chown(FILE.as_ptr(), 1000, 1000);
-            sys_chmod(FILE.as_ptr(), 0o755);
+            sys_chown(FILE, 1000, 1000);
+            sys_chmod(FILE, 0o755);
             sh[0].store(round, Ordering::Release);
-            sys_chown(FILE.as_ptr(), 0, u32::MAX);
+            sys_chown(FILE, 0, u32::MAX);
             wait_for(&sh[1], round);
             let st = stat(FILE).ok_or((&b"stat"[..], 0))?;
             if st.st_uid == 0 && st.st_mode & S_ISUID != 0 {
@@ -107,40 +107,30 @@ fn chmod_chown_race() -> R {
             }
         }
         let mut ws = 0;
-        sys_wait4(pid, &mut ws, 0, 0);
-        check(b"child", ws == 0, (ws >> 8) as i64)?;
-        check(b"setuid root", bad.is_none(), bad.unwrap_or(0) as i64)
+        sys_wait4(pid, Some(&mut ws), 0, None);
+        check(b"child", ws == 0, i64::from(ws >> 8))?;
+        check(b"setuid root", bad.is_none(), i64::from(bad.unwrap_or(0)))
     })();
-    sys_munmap(p as u64, 4096);
-    sys_unlink(FILE.as_ptr());
+    sys_unlink(FILE);
     r
 }
 
 const CHUNK: usize = 64;
 const CHUNKS: u64 = 4000;
-const SIZE_FILE: &[u8] = b"/tmp/size_publish\0";
+const SIZE_FILE: &CStr = c"/tmp/size_publish";
 
 fn size_publish() -> R {
-    let fd = sys_open(
-        SIZE_FILE.as_ptr(),
-        O_CREAT | O_WRONLY | hk_syscall::O_TRUNC,
-        0o644,
-    );
+    let fd = sys_open(SIZE_FILE, O_CREAT | O_WRONLY | hk_syscall::O_TRUNC, 0o644);
     check(b"create", fd >= 0, fd)?;
     let pid = sys_fork();
     if pid == 0 {
         let buf = [0xABu8; CHUNK];
         for i in 0..CHUNKS {
-            sys_pwrite64(
-                fd as i32,
-                buf.as_ptr(),
-                CHUNK as u64,
-                (i * CHUNK as u64) as i64,
-            );
+            sys_pwrite64(fd as i32, &buf, (i * CHUNK as u64) as i64);
         }
         sys_exit(0);
     }
-    let rd = sys_open(SIZE_FILE.as_ptr(), O_RDONLY, 0);
+    let rd = sys_open(SIZE_FILE, O_RDONLY, 0);
     let mut bad = None;
     let end = CHUNKS * CHUNK as u64;
     loop {
@@ -149,12 +139,7 @@ fn size_publish() -> R {
         let size = st.st_size as u64;
         if size >= CHUNK as u64 {
             let mut b = [0u8; CHUNK];
-            let n = sys_pread64(
-                rd as i32,
-                b.as_mut_ptr(),
-                CHUNK as u64,
-                (size - CHUNK as u64) as i64,
-            );
+            let n = sys_pread64(rd as i32, &mut b, (size - CHUNK as u64) as i64);
             if n != CHUNK as i64 || b.iter().any(|&c| c != 0xAB) {
                 bad = Some(size as i64);
                 break;
@@ -165,21 +150,21 @@ fn size_publish() -> R {
         }
     }
     let mut ws = 0;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     sys_close(rd as u64);
     sys_close(fd as u64);
-    sys_unlink(SIZE_FILE.as_ptr());
+    sys_unlink(SIZE_FILE);
     check(b"stale bytes", bad.is_none(), bad.unwrap_or(0))
 }
 
 const KEEP_SIZE: i32 = 0x01;
 const PUNCH_HOLE: i32 = 0x02;
 const ZERO_RANGE: i32 = 0x10;
-const FALLOC_FILE: &[u8] = b"/tmp/falloc_race\0";
+const FALLOC_FILE: &CStr = c"/tmp/falloc_race";
 
 fn falloc_open() -> Result<i64, (&'static [u8], i64)> {
     let fd = sys_open(
-        FALLOC_FILE.as_ptr(),
+        FALLOC_FILE,
         O_CREAT | hk_syscall::O_RDWR | hk_syscall::O_TRUNC,
         0o644,
     );
@@ -205,19 +190,19 @@ fn fallocate_modes() -> R {
         check(b"zero range on tmpfs", r == -95, r)?;
         let r = f(fd, 0, i64::MAX - 1, 10);
         check(b"overflow", r == -27, r)?;
-        let rd = sys_open(FALLOC_FILE.as_ptr(), O_RDONLY, 0);
+        let rd = sys_open(FALLOC_FILE, O_RDONLY, 0);
         let r = f(rd, 0, 0, 1);
         sys_close(rd as u64);
         check(b"read-only", r == -9, r)?;
         let mut p = [0i32; 2];
-        hk_syscall::sys_pipe2(p.as_mut_ptr(), 0);
-        let r = f(p[1] as i64, 0, 0, 1);
+        hk_syscall::sys_pipe2(&mut p, 0);
+        let r = f(i64::from(p[1]), 0, 0, 1);
         sys_close(p[0] as u64);
         sys_close(p[1] as u64);
         check(b"pipe", r == -29, r)
     })();
     sys_close(fd as u64);
-    sys_unlink(FALLOC_FILE.as_ptr());
+    sys_unlink(FALLOC_FILE);
     r
 }
 
@@ -226,13 +211,13 @@ fn fallocate_punch() -> R {
     let r = (|| {
         let buf = [0xCDu8; 4096];
         for i in 0..3 {
-            sys_pwrite64(fd as i32, buf.as_ptr(), 4096, i * 4096);
+            sys_pwrite64(fd as i32, &buf, i * 4096);
         }
         let (start, end) = (100i64, 2 * 4096 + 100);
         let r = hk_syscall::sys_fallocate(fd as i32, PUNCH_HOLE | KEEP_SIZE, start, end - start);
         check(b"punch", r == 0, r)?;
         let mut all = [0u8; 3 * 4096];
-        let n = sys_pread64(fd as i32, all.as_mut_ptr(), all.len() as u64, 0);
+        let n = sys_pread64(fd as i32, &mut all, 0);
         check(b"size kept", n == all.len() as i64, n)?;
         for (i, &b) in all.iter().enumerate() {
             let hole = (start as usize..end as usize).contains(&i);
@@ -242,17 +227,17 @@ fn fallocate_punch() -> R {
         // A hole wholly past EOF, starting beyond a partial last page,
         // touches nothing below EOF
         hk_syscall::sys_ftruncate(fd as i32, 5000);
-        sys_pwrite64(fd as i32, buf.as_ptr(), 904, 4096);
+        sys_pwrite64(fd as i32, &buf[..904], 4096);
         let r = hk_syscall::sys_fallocate(fd as i32, PUNCH_HOLE | KEEP_SIZE, 8192, 4096);
         check(b"punch past EOF", r == 0, r)?;
         let mut tail = [0u8; 904];
-        let n = sys_pread64(fd as i32, tail.as_mut_ptr(), 904, 4096);
+        let n = sys_pread64(fd as i32, &mut tail, 4096);
         check(b"tail read", n == 904, n)?;
         check(b"tail kept", tail.iter().all(|&b| b == 0xCD), 0)?;
         Ok(())
     })();
     sys_close(fd as u64);
-    sys_unlink(FALLOC_FILE.as_ptr());
+    sys_unlink(FALLOC_FILE);
     r
 }
 
@@ -263,12 +248,7 @@ fn fallocate_race() -> R {
     if pid == 0 {
         let buf = [0xABu8; CHUNK];
         for i in 0..CHUNKS {
-            sys_pwrite64(
-                fd as i32,
-                buf.as_ptr(),
-                CHUNK as u64,
-                (i * CHUNK as u64) as i64,
-            );
+            sys_pwrite64(fd as i32, &buf, (i * CHUNK as u64) as i64);
         }
         sys_exit(0);
     }
@@ -287,8 +267,8 @@ fn fallocate_race() -> R {
         hk_syscall::sys_fallocate(fd as i32, 0, 0, (size + CHUNK as u64) as i64);
     }
     let mut ws = 0;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     sys_close(fd as u64);
-    sys_unlink(FALLOC_FILE.as_ptr());
+    sys_unlink(FALLOC_FILE);
     check(b"size went back", bad.is_none(), bad.unwrap_or(0))
 }

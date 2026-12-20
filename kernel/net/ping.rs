@@ -138,6 +138,7 @@ impl PingSock {
     fn disconnect(&self) {
         let _g = self.op.lock();
         self.connected.store(false, Ordering::Release);
+        self.sk.set_bound_dev_if(0);
         let unhash = {
             let mut a = self.inet.addr.lock();
             a.daddr = Ipv4Addr::default();
@@ -161,12 +162,13 @@ impl PingSock {
         saddr: Ipv4Addr,
         oif: u32,
         tos: u8,
+        mark: u32,
     ) -> Result<route::Rtable, KernelError> {
         // Linux ping_v4_sendmsg's flowi4_init_output: the socket's
         // protocol, no ports
         let proto = u8::try_from(self.sk.protocol).unwrap_or(0);
         let mut k = self.sk.out_key(proto, 0, 0);
-        k.tos = tos & 0xfc;
+        (k.tos, k.mark) = (tos & 0xfc, mark);
         k.anysrc = self.inet.anysrc();
         let rt = route::output_key(&self.sk.net, daddr, saddr, oif, &k)
             .inspect_err(|e| self.sk.net.mib.route_err(e))?;
@@ -191,7 +193,7 @@ impl PingSock {
         let mut skb =
             SkBuff::alloc_tx(user.len(), Gfp::KERNEL).ok_or(KernelError::NoBufferSpace)?;
         skb.put_slice(user).ok_or(KernelError::NoBufferSpace)?;
-        let h = skb.data_mut();
+        let h = skb.head_mut().ok_or(KernelError::NoBufferSpace)?;
         h[2] = 0;
         h[3] = 0;
         h[4..6].copy_from_slice(&ident.to_be_bytes());
@@ -239,7 +241,7 @@ impl ProtoOps for PingSock {
         self.rxq.clear();
         self.sk.purge_err();
         // Linux sk_common_release's sock_put: the last reference
-        self.sk.inuse_end();
+        self.sk.free();
     }
 
     /// Linux ping_bind
@@ -284,6 +286,7 @@ impl ProtoOps for PingSock {
             self.inet.get().saddr,
             self.sk.bound_dev_if(),
             self.inet.tos(),
+            self.sk.mark.load(Ordering::Relaxed),
         )?;
         let mut s = self.inet.addr.lock();
         if s.saddr.is_unspecified() {
@@ -302,7 +305,8 @@ impl ProtoOps for PingSock {
     fn getname(&self, peer: bool) -> Result<Vec<u8>, KernelError> {
         let a = self.inet.get();
         if peer {
-            if !self.connected.load(Ordering::Acquire) {
+            // Linux inet_getname: a peer without a port is none
+            if a.dport == 0 || !self.connected.load(Ordering::Acquire) {
                 return Err(KernelError::NotConnected);
             }
             return Ok(af_inet::sin_bytes(a.daddr, a.dport));
@@ -361,7 +365,7 @@ impl ProtoOps for PingSock {
             return Err(KernelError::InvalidArgument);
         }
         let daddr = self.dest(m)?;
-        let c = udp::tx_cmsgs(&self.sk.net, &m.control)?;
+        let c = udp::tx_cmsgs(&self.sk, &m.control)?;
         let a = self.inet.get();
         let oif = if c.oif != 0 {
             c.oif
@@ -376,7 +380,8 @@ impl ProtoOps for PingSock {
         // Linux ping_v4_sendmsg: a source route goes to its first hop
         let opt = c.opt(&self.inet, daddr);
         let hop = ipv4::TxOpt::first_hop(&opt, daddr);
-        let rt = self.route(hop, saddr, oif, c.tos.unwrap_or_else(|| self.inet.tos()))?;
+        let tos = c.tos.unwrap_or_else(|| self.inet.tos());
+        let rt = self.route(hop, saddr, oif, tos, c.sockc.mark)?;
         // Linux ping_v4_sendmsg's do_confirm (len is never 0); then
         // ip_append_data sends nothing for a probe
         if flags & MSG_PROBE != 0 {
@@ -394,15 +399,17 @@ impl ProtoOps for PingSock {
             .inspect_err(|_| self.sk.net.mib.out_discard())?;
         skb.saddr = Some(rt.saddr);
         skb.daddr = Some(rt.daddr);
+        (skb.mark, skb.priority) = (c.sockc.mark, c.sockc.priority);
         let mut p = self.inet.params();
         p.tos = c.tos.unwrap_or(p.tos);
         p.ttl = c.ttl.unwrap_or(p.ttl);
         p.confirm = flags & MSG_CONFIRM != 0;
         p.opt = opt;
+        let mtu = p.err_mtu(p.mtu(&rt));
         match ipv4::ip_send_rt(&self.sk.net, &rt, skb, IPPROTO_ICMP, p) {
             Err(KernelError::MessageTooLong) => {
                 let e = KernelError::MessageTooLong;
-                af_inet::ip_local_error(&self.sk, &self.inet, e, rt.daddr, a.dport, rt.mtu);
+                af_inet::ip_local_error(&self.sk, &self.inet, e, rt.daddr, a.dport, mtu);
                 Err(e)
             }
             r => r
@@ -592,11 +599,12 @@ fn ping_lookup(net: &NetNamespace, ident: u16, daddr: Ipv4Addr, dif: u32) -> Opt
     Some(s.get())
 }
 
-/// An echo reply arrived (Linux ping_rcv; `skb.data()` is the ICMP
+/// An echo reply arrived (Linux ping_rcv; the skb starts at the ICMP
 /// message)
 pub fn ping_rcv(net: &NetNamespace, skb: &SkBuff) {
-    let d = skb.data();
-    let ident = u16::from_be_bytes([d[4], d[5]]);
+    let Some(ident) = skb.view().be16(4) else {
+        return;
+    };
     let dif = skb.dev.as_ref().map_or(0, |d| d.ifindex());
     let Some(s) = ping_lookup(net, ident, skb.daddr.unwrap_or_default(), dif) else {
         return;
@@ -624,8 +632,10 @@ pub fn ping_err(net: &NetNamespace, e: &IcmpErr<'_>) {
     let Some(s) = ping_lookup(net, ident, e.rx.daddr, e.rx.ifindex) else {
         return;
     };
-    // Source quench is no error, but ping wants to see it
-    let r = if e.ty == icmp_type::SOURCE_QUENCH {
+    s.inet.update_route(&s.sk, e);
+    // Source quench and redirects are no errors, but ping wants to see
+    // them
+    let r = if e.ty == icmp_type::SOURCE_QUENCH || e.redirect() {
         Some((KernelError::RemoteIo, false))
     } else {
         e.errno(s.inet.pmtudisc())

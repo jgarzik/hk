@@ -7,6 +7,8 @@
 //! carried from "all" to every device and to ip_forward, attributes
 //! "default" does not carry), and what a new namespace has of both.
 
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
     CLONE_NEWNET, O_RDONLY, sys_close, sys_exit, sys_fork, sys_open, sys_unshare, sys_wait4,
 };
@@ -32,31 +34,27 @@ pub fn run_tests() {
     test_netns();
 }
 
-/// A NUL-terminated /proc/sys/net/ipv4/<sub>/<dir>/<name> path
-fn path(buf: &mut [u8; 96], sub: &[u8], dir: &[u8], name: &[u8]) -> usize {
-    let mut n = 0;
-    for part in [b"/proc/sys/net/ipv4/" as &[u8], sub, b"/", dir, b"/", name] {
-        buf[n..n + part.len()].copy_from_slice(part);
-        n += part.len();
-    }
-    buf[n] = 0;
-    n + 1
+/// The /proc/sys/net/ipv4/<sub>/<dir>/<name> path
+fn path(sub: &[u8], dir: &[u8], name: &[u8]) -> Path {
+    Path::new()
+        .with(b"/proc/sys/net/ipv4/")
+        .with(sub)
+        .with(b"/")
+        .with(dir)
+        .with(b"/")
+        .with(name)
 }
 
-fn neigh(dir: &[u8], name: &[u8]) -> [u8; 96] {
-    let mut b = [0u8; 96];
-    path(&mut b, b"neigh", dir, name);
-    b
+fn neigh(dir: &[u8], name: &[u8]) -> Path {
+    path(b"neigh", dir, name)
 }
 
-fn conf(dir: &[u8], name: &[u8]) -> [u8; 96] {
-    let mut b = [0u8; 96];
-    path(&mut b, b"conf", dir, name);
-    b
+fn conf(dir: &[u8], name: &[u8]) -> Path {
+    path(b"conf", dir, name)
 }
 
 /// The integer a sysctl file reads, or the error
-fn val(p: &[u8]) -> i64 {
+fn val(p: &CStr) -> i64 {
     let mut buf = [0u8; 32];
     let n = read_file(p, &mut buf);
     if n <= 0 {
@@ -75,7 +73,7 @@ fn val(p: &[u8]) -> i64 {
 }
 
 /// Write a decimal value; the write's result
-fn put(p: &[u8], v: i64) -> i64 {
+fn put(p: &CStr, v: i64) -> i64 {
     let mut b = [0u8; 24];
     let mut n = 0;
     let mut x = v.unsigned_abs();
@@ -182,7 +180,7 @@ fn in_netns(f: fn() -> u64) -> i64 {
         sys_exit(f());
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     i64::from(st)
 }
 
@@ -315,7 +313,7 @@ fn test_conf_inherit() {
 /// inet_forward_change); /proc/net/snmp's Forwarding follows
 fn test_conf_forwarding() {
     let mut t = T::new(b"CONF_SYSCTL_FORWARDING");
-    let ipf = b"/proc/sys/net/ipv4/ip_forward\0";
+    let ipf = c"/proc/sys/net/ipv4/ip_forward";
     let all = conf(b"all", b"forwarding");
     t.eq(b"on", put(&all, 1), 1);
     t.eq(b"ip_forward", val(ipf), 1);
@@ -376,12 +374,12 @@ fn netns_child() -> u64 {
     if val(&neigh(b"lo", b"ucast_solicit")) != 3 {
         return 14;
     }
-    let fd = sys_open(b"/proc/sys/net/ipv4/neigh\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/proc/sys/net/ipv4/neigh", O_RDONLY, 0);
     if fd < 0 {
         return 15;
     }
     sys_close(fd as u64);
-    if !reads(b"/proc/sys/net/ipv4/conf/all/forwarding\0", b"0\n") {
+    if !reads(c"/proc/sys/net/ipv4/conf/all/forwarding", b"0\n") {
         return 16;
     }
     0

@@ -126,8 +126,8 @@ pub fn uevent_net_rcv(
     creds: &Creds,
 ) {
     let _g = UEVENT_SOCK_MUTEX.lock();
-    netlink::rcv_skb(sk, data, |_, _| {
-        uevent_net_rcv_skb(sk, data, explicit, creds)
+    netlink::rcv_skb(sk, data, |_, _, _| {
+        uevent_net_rcv_skb(sk, data, explicit, creds).map(|()| false)
     });
 }
 

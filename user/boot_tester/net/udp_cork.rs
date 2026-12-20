@@ -10,21 +10,23 @@
 //! - UDP_CORK_EFAULT: an append from a bad buffer fails and drops
 //!   everything corked (do_append_data's udp_flush_pending_frames).
 //! - UDP_SEGMENT: a send with a segment size arrives as datagrams of
-//!   that size (software GSO on hk, segmented at the receiver on
-//!   Linux's lo); too many segments, or SO_NO_CHECK, is EINVAL.
+//!   that size (one GSO skb over lo, segmented at the receiver); too
+//!   many segments, or SO_NO_CHECK, is EINVAL.
+//! - UDP_GRO_RECV: a socket with UDP_GRO gets that skb whole, its
+//!   segment size in a UDP_GRO control message; a lone datagram has none.
+//! - UDP_NO_CHECK: SO_NO_CHECK sends a zero checksum field, and such a
+//!   datagram is received (udp_send_skb, udp4_csum_init).
 //! - UDP_SOL_OPTS: UDP_ENCAP, UDP_NO_CHECK6_*, UDP_GRO round trips.
 
 use crate::harness::T;
 use crate::net::sk::*;
+use hk_syscall::Span;
+use hk_syscall::{
+    SO_NO_CHECK, SOL_UDP, UDP_CORK, UDP_ENCAP, UDP_GRO, UDP_NO_CHECK6_RX, UDP_NO_CHECK6_TX,
+    UDP_SEGMENT,
+};
 
 const MSG_MORE: i32 = 0x8000;
-const UDP_CORK: i32 = 1;
-const UDP_ENCAP: i32 = 100;
-const UDP_NO_CHECK6_TX: i32 = 101;
-const UDP_NO_CHECK6_RX: i32 = 102;
-const UDP_SEGMENT: i32 = 103;
-const UDP_GRO: i32 = 104;
-const SO_NO_CHECK: i32 = 11;
 
 pub fn run_tests() {
     crate::helpers::println(b"=== UDP cork Tests ===");
@@ -34,6 +36,8 @@ pub fn run_tests() {
     test_cork_efault();
     test_cork_disconnect();
     test_segment();
+    test_gro_recv();
+    test_no_check();
     test_sol_opts();
 }
 
@@ -75,20 +79,20 @@ fn test_cork() {
     let mut t = T::new(b"UDP_CORK");
     let (a, _) = udp_lo();
     let (b, pb) = udp_lo();
-    t.eq(b"cork", setint(a, SOL_UDP, UDP_CORK, 1), 0);
-    t.eq(b"get", getint(a, SOL_UDP, UDP_CORK).1 as i64, 1);
+    t.eq(b"cork", setint(a, UDP_CORK, 1), 0);
+    t.eq(b"get", i64::from(getint(a, UDP_CORK).1), 1);
     t.eq(b"send 1", send_to(a, b"12", LO, pb, 0), 2);
     t.eq(b"send 2", send_to(a, b"34", LO, pb, 0), 2);
     t.ok(b"held", quiet(b), 0);
-    t.eq(b"uncork", setint(a, SOL_UDP, UDP_CORK, 0), 0);
-    t.eq(b"get off", getint(a, SOL_UDP, UDP_CORK).1 as i64, 0);
+    t.eq(b"uncork", setint(a, UDP_CORK, 0), 0);
+    t.eq(b"get off", i64::from(getint(a, UDP_CORK).1), 0);
     let mut buf = [0u8; 16];
     let n = recv_wait(b, &mut buf);
     t.ok(b"flushed", n == 4 && &buf[..4] == b"1234", n);
     t.ok(b"no more", quiet(b), 0);
     // Closing drops what is corked
     let x = udp();
-    setint(x, SOL_UDP, UDP_CORK, 1);
+    setint(x, UDP_CORK, 1);
     send_to(x, b"lost", LO, pb, 0);
     close(x);
     t.ok(b"close drops", quiet(b), 0);
@@ -122,7 +126,11 @@ fn test_cork_efault() {
     let (a, _) = udp_lo();
     let (b, pb) = udp_lo();
     t.eq(b"first", send_to(a, b"ab", LO, pb, MSG_MORE), 2);
-    let bad = hk_syscall::sys_sendto(a, 1 as *const u8, 4, MSG_MORE, core::ptr::null(), 0);
+    let bad = {
+        // SAFETY: nothing is mapped there
+        let buf = unsafe { Span::new(core::ptr::without_provenance_mut(1), 4) };
+        hk_syscall::sys_send(a, buf, MSG_MORE)
+    };
     t.eq(b"bad buffer", bad, EFAULT);
     t.eq(b"after", send_to(a, b"z", LO, pb, 0), 1);
     let mut buf = [0u8; 16];
@@ -146,11 +154,7 @@ fn test_cork_disconnect() {
     t.eq(b"connect", connect(a, LO, pb), 0);
     t.eq(b"more", send(a, b"ab", MSG_MORE), 2);
     let unspec = hk_syscall::SockAddrIn::new(0, 0, 0);
-    t.eq(
-        b"disconnect",
-        hk_syscall::sys_connect(a, sa(&unspec), 16),
-        0,
-    );
+    t.eq(b"disconnect", hk_syscall::sys_connect(a, &unspec), 0);
     t.eq(b"port released", i64::from(port(a)), 0);
     t.eq(b"last", send_to(a, b"cd", LO, pb, 0), 2);
     let mut buf = [0u8; 16];
@@ -171,8 +175,8 @@ fn test_segment() {
     let mut t = T::new(b"UDP_SEGMENT");
     let (a, _) = udp_lo();
     let (b, pb) = udp_lo();
-    t.eq(b"set", setint(a, SOL_UDP, UDP_SEGMENT, 100), 0);
-    t.eq(b"get", getint(a, SOL_UDP, UDP_SEGMENT).1 as i64, 100);
+    t.eq(b"set", setint(a, UDP_SEGMENT, 100), 0);
+    t.eq(b"get", i64::from(getint(a, UDP_SEGMENT).1), 100);
     let mut data = [0u8; 250];
     for (i, x) in data.iter_mut().enumerate() {
         *x = i as u8;
@@ -185,34 +189,101 @@ fn test_segment() {
         t.ok(b"segment", n == want as i64 && buf[0] == first, n);
     }
     t.ok(b"no more", quiet(b), 0);
-    t.eq(b"too many", setint(a, SOL_UDP, UDP_SEGMENT, 1), 0);
+    t.eq(b"too many", setint(a, UDP_SEGMENT, 1), 0);
     t.eq(b"129 segments", send_to(a, &[0u8; 129], LO, pb, 0), EINVAL);
     // Segments need checksums (udp_send_skb: sk_no_check_tx is EINVAL)
-    t.eq(b"segment", setint(a, SOL_UDP, UDP_SEGMENT, 100), 0);
-    t.eq(b"no check", setint(a, SOL_SOCKET, SO_NO_CHECK, 1), 0);
+    t.eq(b"segment", setint(a, UDP_SEGMENT, 100), 0);
+    t.eq(b"no check", setint(a, SO_NO_CHECK, 1), 0);
     t.eq(b"no check send", send_to(a, &data, LO, pb, 0), EINVAL);
-    t.eq(b"check", setint(a, SOL_SOCKET, SO_NO_CHECK, 0), 0);
+    t.eq(b"check", setint(a, SO_NO_CHECK, 0), 0);
     t.ok(b"nothing sent", quiet(b), 0);
-    t.eq(b"negative", setint(a, SOL_UDP, UDP_SEGMENT, -1), EINVAL);
-    t.eq(b"too big", setint(a, SOL_UDP, UDP_SEGMENT, 65536), EINVAL);
+    t.eq(b"negative", setint(a, UDP_SEGMENT, -1), EINVAL);
+    t.eq(b"too big", setint(a, UDP_SEGMENT, 65536), EINVAL);
     close(a);
     close(b);
+    t.done();
+}
+
+fn test_gro_recv() {
+    let mut t = T::new(b"UDP_GRO_RECV");
+    let (a, _) = udp_lo();
+    let (b, pb) = udp_lo();
+    t.eq(b"gro", setint(b, UDP_GRO, 1), 0);
+    t.eq(b"segment", setint(a, UDP_SEGMENT, 1000), 0);
+    let mut data = [0u8; 4500];
+    for (i, x) in data.iter_mut().enumerate() {
+        *x = (i % 251) as u8;
+    }
+    let (mut buf, mut ctl) = ([0u8; 5000], [0u8; 64]);
+    for (len, want) in [(4500usize, Some(1000)), (900, None)] {
+        t.eq(b"send", send_to(a, &data[..len], LO, pb, 0), len as i64);
+        t.ok(b"waited", poll1(b, 1, 1000).0 == 1, 0);
+        let (n, _, cl) = recv_msg(b, &mut buf, &mut ctl, MSG_DONTWAIT);
+        t.ok(b"whole", n == len as i64 && buf[..len] == data[..len], n);
+        let size = cmsg_find(&ctl, cl, SOL_UDP, UDP_GRO.name())
+            .and_then(|d| d.try_into().ok())
+            .map(i32::from_ne_bytes);
+        t.ok(b"cmsg", size == want, size.map_or(-1, i64::from));
+    }
+    t.ok(b"no more", quiet(b), 0);
+    close(a);
+    close(b);
+    t.done();
+}
+
+/// The checksum field of the next UDP datagram to `port` on `raw`
+fn udp_check(raw: i32, port: u16) -> Option<u16> {
+    let mut b = [0u8; 128];
+    for _ in 0..32 {
+        let n = recv_wait(raw, &mut b);
+        if n < 28 {
+            return None;
+        }
+        let h = usize::from(b[0] & 0xf) * 4;
+        if b[h + 2..h + 4] == port.to_be_bytes() {
+            return Some(u16::from_be_bytes([b[h + 6], b[h + 7]]));
+        }
+    }
+    None
+}
+
+fn test_no_check() {
+    let mut t = T::new(b"UDP_NO_CHECK");
+    let raw = hk_syscall::sys_socket(2, hk_syscall::SOCK_RAW, 17) as i32;
+    t.ok(b"raw", raw >= 0, i64::from(raw));
+    let (a, _) = udp_lo();
+    let (b, pb) = udp_lo();
+    let mut buf = [0u8; 8];
+    for (on, want) in [(0, false), (1, true), (0, false)] {
+        t.eq(b"set", setint(a, SO_NO_CHECK, on), 0);
+        t.eq(b"send", send_to(a, b"nc", LO, pb, 0), 2);
+        t.eq(b"received", recv_wait(b, &mut buf), 2);
+        let c = udp_check(raw, pb);
+        t.ok(
+            b"check field",
+            c.is_some_and(|c| (c == 0) == want),
+            c.map_or(-1, i64::from),
+        );
+    }
+    for fd in [raw, a, b] {
+        close(fd);
+    }
     t.done();
 }
 
 fn test_sol_opts() {
     let mut t = T::new(b"UDP_SOL_OPTS");
     let s = udp();
-    t.eq(b"encap l2tp", setint(s, SOL_UDP, UDP_ENCAP, 3), 0);
-    t.eq(b"encap get", getint(s, SOL_UDP, UDP_ENCAP).1 as i64, 3);
-    t.eq(b"encap bad", setint(s, SOL_UDP, UDP_ENCAP, 99), ENOPROTOOPT);
-    t.eq(b"encap off", setint(s, SOL_UDP, UDP_ENCAP, 0), 0);
+    t.eq(b"encap l2tp", setint(s, UDP_ENCAP, 3), 0);
+    t.eq(b"encap get", i64::from(getint(s, UDP_ENCAP).1), 3);
+    t.eq(b"encap bad", setint(s, UDP_ENCAP, 99), ENOPROTOOPT);
+    t.eq(b"encap off", setint(s, UDP_ENCAP, 0), 0);
     for opt in [UDP_NO_CHECK6_TX, UDP_NO_CHECK6_RX, UDP_GRO] {
-        t.eq(b"default", getint(s, SOL_UDP, opt).1 as i64, 0);
-        t.eq(b"set", setint(s, SOL_UDP, opt, 5), 0);
-        t.eq(b"bool", getint(s, SOL_UDP, opt).1 as i64, 1);
+        t.eq(b"default", i64::from(getint(s, opt).1), 0);
+        t.eq(b"set", setint(s, opt, 5), 0);
+        t.eq(b"bool", i64::from(getint(s, opt).1), 1);
     }
-    t.eq(b"unknown", setint(s, SOL_UDP, 999, 1), ENOPROTOOPT);
+    t.eq(b"unknown", setint(s, no_opt(SOL_UDP, 999), 1), ENOPROTOOPT);
     close(s);
     t.done();
 }

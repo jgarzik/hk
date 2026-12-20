@@ -9,7 +9,10 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU32,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
@@ -66,6 +69,82 @@ pub enum NhKind {
     Group(NhGroup),
 }
 
+impl NhEntry {
+    fn selected(&self, oif: u32) -> Result<SelectedNh, KernelError> {
+        if self.blackhole {
+            return Err(KernelError::InvalidArgument);
+        }
+        let dev = self.dev.as_ref().ok_or(KernelError::NetworkUnreachable)?;
+        if oif != 0 && dev.ifindex() != oif {
+            return Err(KernelError::NetworkUnreachable);
+        }
+        Ok(SelectedNh {
+            dev: Arc::clone(dev),
+            gateway: self.gateway,
+            exceptions: Arc::clone(&self.exceptions),
+        })
+    }
+}
+
+impl NhGroup {
+    /// The member for `hash` (Linux nexthop_select_path_hthr): each has
+    /// its share of the hashes. One whose neighbour is not good is
+    /// passed over, its share going to the next good one, or past the
+    /// last to the first; with none good the first member has all.
+    fn path(&self, hash: u32) -> Option<&NhGroupMember> {
+        // A dying member is about to be taken out (Linux
+        // remove_nh_grp_entry rebalances in the same step)
+        let live = || self.members.iter().filter(|m| !m.nh.is_dead());
+        let mut share = HashShare::new(live().map(|m| m.weight));
+        let mut first = None;
+        for m in live() {
+            let mine = share.takes(m.weight, hash);
+            if !m.nh.neigh_good() {
+                continue;
+            }
+            if mine {
+                return Some(m);
+            }
+            first = first.or(Some(m));
+        }
+        first.or_else(|| live().next())
+    }
+}
+
+/// The neighbour entry of `gw` on `dev` is usable, or there is none yet
+/// (Linux ipv4_good_nh)
+fn gw_good(dev: &Arc<NetDevice>, gw: Option<Ipv4Addr>) -> bool {
+    let key = crate::net::neigh::key4(gw.unwrap_or_default());
+    crate::net::arp::arp_tbl_get()
+        .and_then(|t| t.lookup(dev, &key))
+        .is_none_or(|n| n.state() & crate::net::neigh::nud::VALID != 0)
+}
+
+/// The 31-bit hashes divided among nexthops by weight (Linux
+/// fib_rebalance, nh_hthr_group_rebalance)
+pub struct HashShare {
+    total: u64,
+    sum: u64,
+}
+
+impl HashShare {
+    pub fn new(weights: impl Iterator<Item = u32>) -> Self {
+        Self {
+            total: weights.map(u64::from).sum(),
+            sum: 0,
+        }
+    }
+
+    /// Is `hash` in or before the share of the next nexthop, of weight
+    /// `weight`?
+    pub fn takes(&mut self, weight: u32, hash: u32) -> bool {
+        self.sum += u64::from(weight);
+        // One above Linux's upper bound: DIV_ROUND_CLOSEST_ULL
+        let end = ((self.sum << 31) + self.total / 2) / self.total.max(1);
+        u64::from(hash >> 1) < end
+    }
+}
+
 impl NhKind {
     pub fn is_group(&self) -> bool {
         matches!(self, Self::Group(_))
@@ -119,6 +198,24 @@ impl Nexthop {
         Arc::clone(&self.inner.read())
     }
 
+    /// It, or a member of the group it is, goes out of device `oif`
+    /// (Linux nexthop_uses_dev)
+    pub fn uses_oif(&self, oif: u32) -> bool {
+        match self.kind().as_ref() {
+            NhKind::Single(e) => e.dev.as_ref().is_some_and(|d| d.ifindex() == oif),
+            NhKind::Group(g) => g.members.iter().any(|m| m.nh.uses_oif(oif)),
+        }
+    }
+
+    /// The scope of it, or of the first member of the group, that may
+    /// be used for `key`
+    pub fn good_scope(&self, key: &fib::FlowKey) -> Option<u8> {
+        match self.kind().as_ref() {
+            NhKind::Single(e) => self.any_good(key).then_some(e.scope),
+            NhKind::Group(g) => g.members.iter().find_map(|m| m.nh.good_scope(key)),
+        }
+    }
+
     pub fn is_group(&self) -> bool {
         self.kind().is_group()
     }
@@ -135,117 +232,53 @@ impl Nexthop {
         }
     }
 
-    /// Invoke `f` on every underlying `(dev_mtu, exceptions)` pair (Linux
+    /// Invoke `f` on every underlying exceptions (Linux
     /// `__ip_rt_update_pmtu` multipath fan-out across nexthop groups).
-    pub fn for_each_exceptions(&self, mut f: impl FnMut(u32, &NhExceptions)) {
+    pub fn for_each_exceptions(&self, mut f: impl FnMut(&NhExceptions)) {
         let kind = self.kind();
         match kind.as_ref() {
             NhKind::Single(e) => {
-                if let Some(d) = e.dev.as_ref() {
-                    f(d.mtu(), &e.exceptions);
-                }
+                f(&e.exceptions);
             }
             NhKind::Group(g) => {
                 for m in &g.members {
-                    if let NhKind::Single(e) = m.nh.kind().as_ref()
-                        && let Some(d) = e.dev.as_ref()
-                    {
-                        f(d.mtu(), &e.exceptions);
+                    if let NhKind::Single(e) = m.nh.kind().as_ref() {
+                        f(&e.exceptions);
                     }
                 }
             }
         }
     }
 
-    /// Select a concrete nexthop for a flow hash (ECMP weighted selection for
-    /// groups; direct return for single; `Err(InvalidArgument)` for blackhole;
-    /// `Err(NetworkUnreachable)` if dead or no live path).
-    pub fn select(&self, hash: u32, oif: u32) -> Result<SelectedNh, KernelError> {
+    /// The nexthop for a flow with `hash` (Linux nexthop_select_path; with
+    /// a device asked for, the first member out of it, as
+    /// nexthop_get_nhc_lookup finds). `Err(InvalidArgument)` for a
+    /// blackhole, `Err(NetworkUnreachable)` if there is none.
+    pub fn select(&self, hash: u32, key: &fib::FlowKey) -> Result<SelectedNh, KernelError> {
         if self.is_dead() {
             return Err(KernelError::NetworkUnreachable);
         }
-        let kind = self.kind();
-        match kind.as_ref() {
-            NhKind::Single(e) => {
-                if e.blackhole {
-                    return Err(KernelError::InvalidArgument);
-                }
-                let dev = e.dev.clone().ok_or(KernelError::NetworkUnreachable)?;
-                if oif != 0 && dev.ifindex() != oif {
-                    return Err(KernelError::NetworkUnreachable);
-                }
-                Ok(SelectedNh {
-                    dev,
-                    gateway: e.gateway,
-                    exceptions: Arc::clone(&e.exceptions),
-                })
-            }
+        match self.kind().as_ref() {
+            NhKind::Single(e) => e.selected(key.oif),
             NhKind::Group(g) => {
-                // First pass: sum weights of live matching members (prefer carrier-up).
-                let mut total_up: u64 = 0;
-                let mut total_any: u64 = 0;
-                for m in &g.members {
-                    if m.nh.is_dead() {
-                        continue;
-                    }
-                    let mk = m.nh.kind();
-                    let NhKind::Single(e) = mk.as_ref() else {
-                        continue;
-                    };
-                    if e.blackhole {
-                        return Err(KernelError::InvalidArgument);
-                    }
-                    let Some(dev) = e.dev.as_ref() else {
-                        continue;
-                    };
-                    if oif != 0 && dev.ifindex() != oif {
-                        continue;
-                    }
-                    total_any += u64::from(m.weight);
-                    if dev.is_up() && dev.carrier_ok() {
-                        total_up += u64::from(m.weight);
-                    }
-                }
-                let (use_up, total) = if total_up > 0 {
-                    (true, total_up)
-                } else if total_any > 0 {
-                    (false, total_any)
+                let m = if key.oif != 0 {
+                    g.members.iter().find(|m| m.nh.any_good(key))
                 } else {
-                    return Err(KernelError::NetworkUnreachable);
+                    g.path(hash)
                 };
-                let target = u64::from(hash) % total;
-                let mut acc: u64 = 0;
-                let mut fallback: Option<SelectedNh> = None;
-                for m in &g.members {
-                    if m.nh.is_dead() {
-                        continue;
-                    }
-                    let mk = m.nh.kind();
-                    let NhKind::Single(e) = mk.as_ref() else {
-                        continue;
-                    };
-                    let Some(dev) = e.dev.as_ref() else {
-                        continue;
-                    };
-                    if oif != 0 && dev.ifindex() != oif {
-                        continue;
-                    }
-                    if use_up && !(dev.is_up() && dev.carrier_ok()) {
-                        continue;
-                    }
-                    let cand = SelectedNh {
-                        dev: Arc::clone(dev),
-                        gateway: e.gateway,
-                        exceptions: Arc::clone(&e.exceptions),
-                    };
-                    acc += u64::from(m.weight);
-                    if target < acc {
-                        return Ok(cand);
-                    }
-                    fallback = Some(cand);
-                }
-                fallback.ok_or(KernelError::NetworkUnreachable)
+                m.ok_or(KernelError::NetworkUnreachable)?
+                    .nh
+                    .select(hash, key)
             }
+        }
+    }
+
+    /// Its gateway's neighbour entry is not a failed or an unfinished
+    /// one (Linux nexthop_is_good_nh)
+    fn neigh_good(&self) -> bool {
+        match self.kind().as_ref() {
+            NhKind::Single(e) => e.dev.as_ref().is_none_or(|d| gw_good(d, e.gateway)),
+            NhKind::Group(_) => false,
         }
     }
 
@@ -268,22 +301,36 @@ impl Nexthop {
         }
     }
 
-    /// Whether any live member matches output interface `oif`.
-    pub fn matches_oif(&self, oif: u32) -> bool {
-        if oif == 0 {
-            return true;
-        }
+    /// Whether any member may be used for `key` (Linux
+    /// nexthop_get_nhc_lookup)
+    pub fn any_good(&self, key: &fib::FlowKey) -> bool {
         let kind = self.kind();
         match kind.as_ref() {
-            NhKind::Single(e) => e.dev.as_ref().is_some_and(|d| d.ifindex() == oif),
-            NhKind::Group(g) => g.members.iter().any(|m| m.nh.matches_oif(oif)),
+            NhKind::Single(e) => e.dev.as_ref().is_some_and(|d| {
+                (key.ignore_linkstate || d.carrier_ok() || !fib::ignore_linkdown(d))
+                    && (key.oif == 0 || d.ifindex() == key.oif)
+            }),
+            NhKind::Group(g) => g.members.iter().any(|m| m.nh.any_good(key)),
+        }
+    }
+
+    /// The first member's device, gateway and scope, if it has a gateway
+    pub fn first_gw(&self) -> Option<(Arc<NetDevice>, Ipv4Addr, u8)> {
+        let kind = self.kind();
+        match kind.as_ref() {
+            NhKind::Single(e) => Some((e.dev.clone()?, e.gateway?, e.scope)),
+            NhKind::Group(g) => g.members.first()?.nh.first_gw(),
         }
     }
 }
 
 /// Per-namespace nexthop table (sorted by ascending `id`).
 pub struct NhTable {
+    /// By ascending id
     entries: RcuList<NhLink>,
+    /// Counts its changes, never 0 (Linux net->nexthop.seq): written
+    /// under RTNL, read by dumps
+    seq: AtomicU32,
 }
 
 impl Default for NhTable {
@@ -296,7 +343,18 @@ impl NhTable {
     pub fn new() -> Self {
         Self {
             entries: RcuList::new(),
+            seq: AtomicU32::new(1),
         }
+    }
+
+    /// Linux nh_base_seq_inc
+    fn base_seq_inc(&self) {
+        let v = self.seq.load(Relaxed).wrapping_add(1);
+        self.seq.store(v.max(1), Release);
+    }
+
+    pub fn base_seq(&self) -> u32 {
+        self.seq.load(Acquire)
     }
 
     /// Iterate all live nexthops under an RCU read guard.
@@ -412,10 +470,11 @@ fn build_nh_kind(net: &NetNamespace, cfg: &NhConfig) -> Result<NhKind, KernelErr
             if net.fib.addr_type(gw) != RouteType::Unicast {
                 return Err(KernelError::InvalidArgument);
             }
+            RT_SCOPE_LINK
         } else {
-            fib::fib_check_nh_gw_for_dev(net, oif, gw, RT_SCOPE_UNIVERSE, cfg.flags)?;
+            let main = fib::RT_TABLE_MAIN;
+            fib::fib_check_nh_gw_for_dev(net, oif, gw, main, RT_SCOPE_UNIVERSE, cfg.flags)?.1
         }
-        RT_SCOPE_UNIVERSE
     } else {
         if cfg.flags & RTNH_F_ONLINK != 0 {
             return Err(KernelError::InvalidArgument);
@@ -431,6 +490,21 @@ fn build_nh_kind(net: &NetNamespace, cfg: &NhConfig) -> Result<NhKind, KernelErr
         scope,
         exceptions: try_arc(NhExceptions::default())?,
     }))
+}
+
+/// `dev`'s MTU changed from `orig`: so do the path MTUs learned on the
+/// nexthop objects through it (Linux nexthop_sync_mtu)
+pub fn nexthop_sync_mtu(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, orig: u32) {
+    let g = crate::sync::rcu::read_lock();
+    for n in net.nexthops.iter(&g) {
+        if let NhKind::Single(e) = n.kind().as_ref()
+            && e.dev
+                .as_ref()
+                .is_some_and(|d| core::ptr::eq(Arc::as_ptr(d), dev))
+        {
+            e.exceptions.update_mtu(dev.mtu(), orig);
+        }
+    }
 }
 
 /// Add or replace a nexthop object (RTNL held; Linux `nexthop_add` /
@@ -457,10 +531,6 @@ pub fn nexthop_add(
     };
 
     let new_kind = try_arc(build_nh_kind(net, cfg)?)?;
-    // Ensure the carrier-down work item is initialized in thread context so
-    // `netif_carrier_off` from IRQ context never allocates.
-    ensure_carrier_work();
-
     if let Some(existing) = net.nexthops.find(id) {
         if excl || !replace {
             return Err(KernelError::AlreadyExists);
@@ -508,6 +578,7 @@ pub fn nexthop_add(
     net.nexthops
         .entries
         .insert_before(Arc::clone(&nh), |x| x.id > id);
+    net.nexthops.base_seq_inc();
     rtnetlink::notify_nexthop(net, &nh, rtnetlink::RTM_NEWNEXTHOP, cfg.nl);
     Ok(nh)
 }
@@ -602,6 +673,7 @@ fn remove_nexthop(rtnl: &RtnlGuard, net: &NetNamespace, nh: &Arc<Nexthop>, nl: N
 
     // 4. Unlink `nh` from the table, notify `RTM_DELNEXTHOP`, defer RCU free.
     if let Some(unlinked) = net.nexthops.entries.remove_first(|x| x.id == id) {
+        net.nexthops.base_seq_inc();
         rtnetlink::notify_nexthop(net, unlinked.item(), rtnetlink::RTM_DELNEXTHOP, nl);
         unlinked.defer();
     }
@@ -642,35 +714,5 @@ pub fn nexthop_flush_dev(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, 
     }
     for nh in doomed {
         remove_nexthop(rtnl, net, &nh, NlInfo::default());
-    }
-}
-
-static CARRIER_WORK: spin::Once<Arc<crate::sync::IrqSpinlock<crate::task::workqueue::Work>>> =
-    spin::Once::new();
-
-fn ensure_carrier_work() {
-    let _ = CARRIER_WORK.call_once(|| {
-        crate::util::kalloc::arc_nofail(crate::sync::IrqSpinlock::new(
-            crate::task::workqueue::Work::new(carrier_down_work),
-        ))
-    });
-}
-
-/// Queue asynchronous RTNL nexthop flush after carrier loss (IRQ-safe, no
-/// allocation; Linux `linkwatch_fire_event` -> `nh_netdev_event NETDEV_CHANGE`).
-pub fn schedule_carrier_down_flush() {
-    if let Some(w) = CARRIER_WORK.get() {
-        crate::task::workqueue::SYSTEM_WQ.queue_work(Arc::clone(w));
-    }
-}
-
-fn carrier_down_work() {
-    let r = crate::net::rtnl::lock();
-    for net in crate::ns::net::all_net_ns() {
-        for dev in net.devices() {
-            if dev.take_carrier_down_pending() && !dev.carrier_ok() {
-                nexthop_flush_dev(&r, &net, &dev, false);
-            }
-        }
     }
 }

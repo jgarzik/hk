@@ -5,7 +5,7 @@ use core::ffi::c_void;
 
 use crate::abi::HkFile;
 use crate::drv_abi::{
-    HkCharDevOps, HkIovDest, HkIovSource, HkPollTable, hk_file_flags, hk_file_get_private,
+    Access, HkCharDevOps, HkIovDest, HkIovSource, HkPollTable, hk_file_flags, hk_file_get_private,
     hk_file_pos, hk_file_rdev, hk_file_set_pos, hk_file_set_private, hk_generic_llseek,
     hk_iov_dest_copy_to, hk_iov_dest_len, hk_iov_src_copy_from, hk_iov_src_len, hk_poll_wait,
     hk_register_chardev, hk_unregister_chardev,
@@ -22,6 +22,9 @@ pub const POLLRDNORM: u16 = 0x0040;
 pub const POLLWRNORM: u16 = 0x0100;
 
 /// Open file flags.
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const O_ACCMODE: u32 = 3;
 pub const O_NONBLOCK: u32 = 0o4000;
 
 /// Well-known character device major numbers.
@@ -73,6 +76,14 @@ impl FileRef {
     pub fn flags(&self) -> u32 {
         // SAFETY: `self.raw` is live.
         unsafe { hk_file_flags(self.raw) }
+    }
+
+    /// Whether it may write (Linux FMODE_WRITE)
+    pub fn access(&self) -> Access {
+        match self.flags() & O_ACCMODE {
+            O_WRONLY | O_RDWR => Access::Write,
+            _ => Access::Read,
+        }
     }
 
     pub fn rdev(&self) -> Option<(u16, u16)> {

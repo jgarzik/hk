@@ -20,6 +20,7 @@
 //!   its entries but not the device-less one (arp_ifdown ->
 //!   pneigh_ifdown)
 
+use hk_syscall::NETLINK_ADD_MEMBERSHIP;
 use hk_syscall::sys_setsockopt;
 
 use crate::harness::T;
@@ -68,16 +69,16 @@ fn ndmsg(ifindex: u32, state: u16, flags: u8) -> [u8; 12] {
 
 /// One neighbour message's facts
 #[derive(Clone, Copy, Default, PartialEq)]
-struct Nd {
-    ty: u16,
-    ifindex: u32,
-    state: u16,
-    flags: u8,
-    ll: Option<[u8; 6]>,
-    proto: Option<u8>,
+pub struct Nd {
+    pub ty: u16,
+    pub ifindex: u32,
+    pub state: u16,
+    pub flags: u8,
+    pub ll: Option<[u8; 6]>,
+    pub proto: Option<u8>,
 }
 
-fn nd_of(m: &Msg) -> Nd {
+fn nd_of(m: &Msg<'_>) -> Nd {
     Nd {
         ty: m.ty,
         ifindex: m.u32_at(4),
@@ -92,7 +93,7 @@ fn nd_of(m: &Msg) -> Nd {
     }
 }
 
-fn is_neigh(m: &Msg, ip: [u8; 4]) -> bool {
+fn is_neigh(m: &Msg<'_>, ip: [u8; 4]) -> bool {
     matches!(m.ty, RTM_NEWNEIGH | RTM_DELNEIGH)
         && m.body.len() >= 12
         && m.body[0] == AF_INET
@@ -107,7 +108,7 @@ fn next_about(nl: &Nl, ip: [u8; 4], ms: i32) -> Option<Nd> {
             left -= 100;
             continue;
         }
-        let buf = rxbuf();
+        let buf = &mut *rxbuf();
         let n = nl.recv(buf, 0);
         if n <= 0 {
             return None;
@@ -128,18 +129,12 @@ fn next_about(nl: &Nl, ip: [u8; 4], ms: i32) -> Option<Nd> {
 fn subscriber() -> Option<Nl> {
     let nl = Nl::open()?;
     let g = RTNLGRP_NEIGH;
-    let r = sys_setsockopt(
-        nl.fd,
-        SOL_NETLINK,
-        NETLINK_ADD_MEMBERSHIP,
-        &g as *const i32 as *const u8,
-        4,
-    );
+    let r = sys_setsockopt(nl.fd, NETLINK_ADD_MEMBERSHIP, &g);
     (r == 0).then_some(nl)
 }
 
 /// RTM_NEWNEIGH of `ip` on `ifindex`
-fn add(
+pub fn add(
     nl: &mut Nl,
     ifindex: u32,
     flags: u16,
@@ -173,11 +168,11 @@ fn del(nl: &mut Nl, ifindex: u32, ntf: u8, ip: [u8; 4]) -> i64 {
 }
 
 /// RTM_GETNEIGH of `ip`: the reply, or the error
-fn get(nl: &mut Nl, ifindex: u32, ntf: u8, ip: [u8; 4]) -> Result<Nd, i64> {
+pub fn get(nl: &mut Nl, ifindex: u32, ntf: u8, ip: [u8; 4]) -> Result<Nd, i64> {
     let mut r = Req::new(RTM_GETNEIGH, 0, &ndmsg(ifindex, 0, ntf));
     r.attr(NDA_DST, &ip);
     let seq = nl.send(&mut r);
-    let buf = rxbuf();
+    let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
     let mut out = Err(-10000);
     if n > 0 {
@@ -341,7 +336,7 @@ fn proxy(name: &'static [u8]) -> bool {
     let (_, n, _) = proxy_dump(&mut nl, 0);
     t.eq(b"plain dump", n as i64, 0);
     let mut buf = [0u8; 1024];
-    let len = crate::proc::sysctl::read_file(b"/proc/net/arp\0", &mut buf);
+    let len = crate::proc::sysctl::read_file(c"/proc/net/arp", &mut buf);
     let text = &buf[..len.max(0) as usize];
     t.ok(
         b"proc lo",

@@ -5,15 +5,18 @@ use alloc::string::String;
 use core::ffi::c_void;
 
 use crate::dev::DeviceRef;
+use crate::dma::DmaAddr;
 use crate::drv_abi::{
-    HK_ETH_GSTRING_LEN, HK_NAPI_POLL_WEIGHT, HK_NET_SKB_PAD, HkEthtoolChannels, HkEthtoolInfo,
-    HkEthtoolRing, HkNapi, HkNetDev, HkNetDevOps, HkNetDevWeak, HkSkb, hk_napi_complete_done,
-    hk_napi_create, hk_napi_destroy, hk_napi_disable, hk_napi_enable, hk_napi_polls,
-    hk_napi_schedule, hk_netdev_carrier_off, hk_netdev_carrier_ok, hk_netdev_carrier_on,
-    hk_netdev_downgrade, hk_netdev_inc_multicast, hk_netdev_inc_rx_dropped,
-    hk_netdev_inc_rx_errors, hk_netdev_name, hk_netdev_put, hk_netdev_register, hk_netdev_running,
-    hk_netdev_rx_packet, hk_netdev_unregister, hk_netdev_weak_free, hk_netdev_weak_upgrade,
-    hk_netif_receive_skb, hk_skb_alloc, hk_skb_data, hk_skb_free, hk_skb_len, hk_skb_put,
+    HK_ETH_GSTRING_LEN, HK_NAPI_POLL_WEIGHT, HK_NET_SKB_PAD, HK_SKB_MAX_SEGS, HkDmaSeg,
+    HkEthtoolChannels, HkEthtoolInfo, HkEthtoolRing, HkNapi, HkNetDev, HkNetDevOps, HkNetDevWeak,
+    HkSkb, HkSkbTx, hk_napi_complete_done, hk_napi_create, hk_napi_destroy, hk_napi_disable,
+    hk_napi_enable, hk_napi_polls, hk_napi_schedule, hk_netdev_carrier_off, hk_netdev_carrier_ok,
+    hk_netdev_carrier_on, hk_netdev_downgrade, hk_netdev_inc_multicast, hk_netdev_inc_rx_dropped,
+    hk_netdev_inc_rx_errors, hk_netdev_name, hk_netdev_put, hk_netdev_register, hk_netdev_restart,
+    hk_netdev_running, hk_netdev_rx_packet, hk_netdev_tx_sent, hk_netdev_unregister,
+    hk_netdev_weak_free, hk_netdev_weak_upgrade, hk_netif_receive_skb, hk_skb_alloc, hk_skb_data,
+    hk_skb_dma_map, hk_skb_dma_unmap, hk_skb_free, hk_skb_head_mut, hk_skb_len, hk_skb_may_pull,
+    hk_skb_pad_to, hk_skb_put, hk_skb_tx_info,
 };
 use crate::err::{ENOMEM, ModResult};
 use crate::try_box;
@@ -33,6 +36,10 @@ pub mod ethtool {
     pub const PORT_OTHER: u8 = 0xff;
     pub const AUTONEG_DISABLE: u8 = 0x00;
     pub const AUTONEG_ENABLE: u8 = 0x01;
+
+    /// NETIF_MSG_DRV | NETIF_MSG_PROBE | NETIF_MSG_LINK: the messages
+    /// Intel's drivers print unless told otherwise
+    pub const MSG_DRV_PROBE_LINK: u32 = 7;
 
     pub mod link_mode {
         pub const BIT_10BASE_T_HALF: u32 = 1 << 0;
@@ -64,6 +71,8 @@ pub mod ethtool {
             advertising: 0,
             ring: HkEthtoolRing::default(),
             channels: HkEthtoolChannels::default(),
+            has_msglevel: false,
+            msglevel: 0,
         }
     }
 }
@@ -157,6 +166,114 @@ impl Drop for Skb {
     }
 }
 
+impl Skb {
+    /// What the device must do to send it
+    pub fn tx_info(&self) -> HkSkbTx {
+        let mut t = HkSkbTx::default();
+        // SAFETY: `self.raw` is live, `t` writable.
+        unsafe { hk_skb_tx_info(self.raw, &raw mut t) };
+        t
+    }
+
+    /// Have the first `len` bytes in the head (Linux pskb_may_pull)
+    pub fn may_pull(&mut self, len: usize) -> bool {
+        // SAFETY: `self.raw` is exclusively owned.
+        unsafe { hk_skb_may_pull(self.raw, len) }
+    }
+
+    /// At least `len` bytes long, zeroes added (Linux eth_skb_pad);
+    /// false without memory
+    pub fn pad_to(&mut self, len: usize) -> bool {
+        // SAFETY: `self.raw` is exclusively owned.
+        unsafe { hk_skb_pad_to(self.raw, len) }
+    }
+
+    /// Its head, for writing: a private copy if a clone shares it (Linux
+    /// skb_cow_head). None without memory
+    pub fn head_mut(&mut self) -> Option<&mut [u8]> {
+        // SAFETY: `self.raw` is exclusively owned.
+        let p = unsafe { hk_skb_head_mut(self.raw) };
+        let n = self.tx_info().headlen as usize;
+        // SAFETY: the head is `n` initialized bytes that only `self`
+        // reaches, borrowed with it
+        (!p.is_null()).then(|| unsafe { core::slice::from_raw_parts_mut(p, n) })
+    }
+}
+
+/// An skb a device reads: every piece mapped for it. The skb can not be
+/// reached, so nothing changes under the device, until
+/// [`unmap`](Self::unmap) or the drop, which frees it: a driver keeps
+/// this until the device reported it sent, or was reset.
+pub struct TxSkb {
+    skb: core::mem::ManuallyDrop<Skb>,
+    segs: [HkDmaSeg; HK_SKB_MAX_SEGS],
+    n: usize,
+}
+
+impl TxSkb {
+    /// Map `skb` for a device that addresses `dma_mask`. None, the skb
+    /// freed, if a piece can not be mapped
+    pub fn map(skb: Skb, dma_mask: u64) -> Option<Self> {
+        let mut segs = [HkDmaSeg::default(); HK_SKB_MAX_SEGS];
+        // SAFETY: `skb` is owned and from here on out of reach until it
+        // is unmapped; `segs` has room for what is said.
+        let n = unsafe { hk_skb_dma_map(skb.raw, dma_mask, segs.as_mut_ptr(), segs.len()) };
+        (n != 0).then(|| Self {
+            skb: core::mem::ManuallyDrop::new(skb),
+            segs,
+            n,
+        })
+    }
+
+    /// Its pieces in order: where the device reads them, and their bytes
+    pub fn segs(&self) -> impl ExactSizeIterator<Item = (DmaAddr, u32)> + '_ {
+        self.segs[..self.n]
+            .iter()
+            .map(|s| (DmaAddr::mapped(s.addr), s.len))
+    }
+
+    /// The device is done with it: the skb again, to free where no lock
+    /// is held, as its socket may be woken or go with it
+    pub fn unmap(self) -> Skb {
+        let mut me = core::mem::ManuallyDrop::new(self);
+        // SAFETY: `segs[..n]` is from `map`; `me` is not dropped, so this
+        // runs once.
+        unsafe { hk_skb_dma_unmap(me.segs.as_ptr(), me.n) };
+        // SAFETY: taken once, `me` is not used again.
+        unsafe { core::mem::ManuallyDrop::take(&mut me.skb) }
+    }
+}
+
+impl Drop for TxSkb {
+    fn drop(&mut self) {
+        // SAFETY: `segs[..n]` is from `map` and was not unmapped.
+        unsafe { hk_skb_dma_unmap(self.segs.as_ptr(), self.n) };
+        // SAFETY: not taken by `unmap`, which forgets `self`.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.skb) };
+    }
+}
+
+/// Packets a device has sent, kept with its ring until they are added to
+/// its statistics ([`NetDevBorrow::tx_sent`])
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sent {
+    pub packets: u64,
+    pub bytes: u64,
+}
+
+impl Sent {
+    pub const fn one(bytes: u64) -> Self {
+        Self { packets: 1, bytes }
+    }
+}
+
+impl core::ops::AddAssign for Sent {
+    fn add_assign(&mut self, o: Self) {
+        self.packets += o.packets;
+        self.bytes += o.bytes;
+    }
+}
+
 /// Borrowed view of a `*const HkNetDev` (e.g. inside `open`/`stop`/`post_alloc`).
 #[derive(Clone, Copy)]
 pub struct NetDevBorrow {
@@ -198,6 +315,20 @@ impl NetDevBorrow {
         unsafe { hk_netdev_running(self.raw) }
     }
 
+    /// Have the device stopped and opened again, from a work item
+    pub fn restart(&self) {
+        // SAFETY: `self.raw` is live.
+        unsafe { hk_netdev_restart(self.raw) };
+    }
+
+    /// Count what was sent
+    pub fn tx_sent(&self, s: Sent) {
+        if s.packets != 0 {
+            // SAFETY: `self.raw` is live.
+            unsafe { hk_netdev_tx_sent(self.raw, s.packets, s.bytes) };
+        }
+    }
+
     pub fn name(&self) -> String {
         let mut buf = [0u8; 32];
         // SAFETY: `self.raw` is live; `buf` is writable.
@@ -219,6 +350,11 @@ unsafe impl Send for NetDevRef {}
 unsafe impl Sync for NetDevRef {}
 
 impl NetDevRef {
+    pub fn borrow(&self) -> NetDevBorrow {
+        // SAFETY: live as long as `self`, as `NetDevBorrow` asks.
+        unsafe { NetDevBorrow::from_raw(self.raw) }
+    }
+
     pub fn name(&self) -> String {
         // SAFETY: `self.raw` is live.
         unsafe { NetDevBorrow::from_raw(self.raw) }.name()
@@ -307,6 +443,32 @@ impl Drop for NetDevWeak {
     }
 }
 
+/// A device's address and where it comes from (Linux
+/// dev->addr_assign_type)
+#[derive(Clone, Copy)]
+pub enum EthAddr {
+    /// The hardware's own (NET_ADDR_PERM)
+    Perm([u8; 6]),
+    /// Made up (NET_ADDR_RANDOM)
+    Random([u8; 6]),
+}
+
+impl EthAddr {
+    /// A random address: locally administered, unicast (Linux
+    /// eth_hw_addr_random)
+    pub fn random() -> Self {
+        let mut mac = [0u8; 6];
+        crate::get_random_bytes(&mut mac);
+        mac[0] = (mac[0] & 0xfe) | 0x02;
+        Self::Random(mac)
+    }
+
+    pub const fn bytes(&self) -> &[u8; 6] {
+        let (Self::Perm(mac) | Self::Random(mac)) = self;
+        mac
+    }
+}
+
 /// Registered Ethernet `NetDevice`; unregisters synchronously on `Drop` or [`unregister`](Self::unregister).
 pub struct NetDevRegistration {
     raw: *mut HkNetDev,
@@ -324,7 +486,7 @@ impl NetDevRegistration {
     /// All callbacks in `ops` must be sound while the netdev is registered.
     pub unsafe fn register_raw(
         template: &str,
-        mac: [u8; 6],
+        mac: EthAddr,
         parent: Option<&DeviceRef>,
         init_carrier_off: bool,
         ops: HkNetDevOps,
@@ -336,7 +498,8 @@ impl NetDevRegistration {
             hk_netdev_register(
                 template.as_ptr(),
                 template.len(),
-                mac.as_ptr(),
+                mac.bytes().as_ptr(),
+                matches!(mac, EthAddr::Random(_)),
                 parent_ptr,
                 init_carrier_off,
                 &raw const ops,
@@ -373,7 +536,8 @@ impl Drop for NetDevRegistration {
     }
 }
 
-/// Owned NAPI polling handle; must be disabled before dropping.
+/// Owned NAPI polling handle: created disabled, enabled by the driver's
+/// `open`; must be disabled (or never enabled) when dropped.
 pub struct NapiHandle {
     raw: *mut HkNapi,
 }
@@ -423,6 +587,8 @@ impl NapiHandle {
         unsafe { hk_napi_enable(self.raw) };
     }
 
+    /// Wait out a poll and hold the NAPI; only once per `enable` (a second
+    /// one waits forever).
     pub fn disable(&self) {
         // SAFETY: `self.raw` is live.
         unsafe { hk_napi_disable(self.raw) };
@@ -452,5 +618,67 @@ impl Drop for NapiHandle {
             // SAFETY: `self.raw` came from `hk_napi_create`.
             unsafe { hk_napi_destroy(self.raw) };
         }
+    }
+}
+
+/// Which frames a device shall pass on besides those to its own address
+/// and broadcasts
+#[derive(Clone, Copy)]
+pub struct RxMode<'a> {
+    pub promisc: bool,
+    pub allmulti: bool,
+    pub uc: &'a [[u8; 6]],
+    pub mc: &'a [[u8; 6]],
+}
+
+impl<'a> RxMode<'a> {
+    /// # Safety
+    /// `raw` is what the kernel gave a `set_rx_mode` callback, and `'a`
+    /// ends with that call.
+    pub unsafe fn from_raw(raw: *const crate::drv_abi::HkRxMode) -> Self {
+        // SAFETY: the caller's: `raw` and both lists are live and
+        // readable; a Vec's pointer is non-null even when it is empty.
+        unsafe {
+            let m = &*raw;
+            Self {
+                promisc: m.promisc,
+                allmulti: m.allmulti,
+                uc: core::slice::from_raw_parts(m.uc, m.uc_count),
+                mc: core::slice::from_raw_parts(m.mc, m.mc_count),
+            }
+        }
+    }
+}
+
+/// The multicast table array of an Intel MAC with `N` registers for the
+/// groups `mc` (Linux e1000_hash_mc_addr_generic, mc_filter_type 0): a
+/// bit for each value of the hash, 12 bits of the address's last two
+/// bytes with 128 registers, 10 with 32
+pub fn intel_mta<const N: usize>(mc: &[[u8; 6]]) -> [u32; N] {
+    let mask = N * 32 - 1;
+    let shift = mask.count_ones() - 8;
+    let mut mta = [0u32; N];
+    for a in mc {
+        let h = mask & (usize::from(a[4]) >> (8 - shift) | usize::from(a[5]) << shift);
+        mta[h >> 5] |= 1 << (h & 31);
+    }
+    mta
+}
+
+#[cfg(test)]
+mod rx_mode_tests {
+    use super::intel_mta;
+
+    /// Hash values by Linux e1000_hash_mc_addr_generic's own example:
+    /// 01:AA:00:12:34:56 gives 0x563 with 128 registers
+    #[test]
+    fn mta_hash() {
+        let a = [[0x01, 0xAA, 0x00, 0x12, 0x34, 0x56]];
+        let m = intel_mta::<128>(&a);
+        assert_eq!(m[0x563 >> 5], 1 << (0x563 & 31));
+        assert_eq!(m.iter().filter(|r| **r != 0).count(), 1);
+        // 0x56 << 2 | 0x34 >> 6
+        let m = intel_mta::<32>(&a);
+        assert_eq!(m[0x158 >> 5], 1 << (0x158 & 31));
     }
 }

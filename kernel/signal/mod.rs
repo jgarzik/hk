@@ -18,6 +18,7 @@
 
 pub mod notify;
 pub mod pending;
+pub mod restart;
 mod sig;
 pub mod siginfo;
 pub mod stop;
@@ -642,6 +643,8 @@ pub struct TaskSignalState {
     /// pselect6, epoll_pwait): valid while the task's TIF_RESTORE_SIGMASK
     /// is set (Linux saved_sigmask)
     pub saved_sigmask: SigSet,
+    /// What restart_syscall(2) goes on with
+    pub restart_block: restart::RestartBlock,
     /// Pending signals for this task (private)
     pub pending: SigPending,
     /// Alternate signal stack
@@ -907,6 +910,7 @@ impl TaskSignalState {
         Self {
             blocked: SigSet::EMPTY,
             saved_sigmask: SigSet::EMPTY,
+            restart_block: restart::RestartBlock::None,
             pending: SigPending::new(),
             altstack: AltStack::new(),
             real_blocked: SigSet::EMPTY,
@@ -1289,6 +1293,7 @@ pub fn fork_signal(
         Some((blocked, trap, altstack)) => TaskSignalState {
             blocked, // Inherit blocked mask
             saved_sigmask: SigSet::EMPTY,
+            restart_block: restart::RestartBlock::None,
             pending: SigPending::new(), // Fresh private pending
             altstack: if reset_sas { AltStack::new() } else { altstack },
             real_blocked: SigSet::EMPTY,
@@ -3509,6 +3514,7 @@ fn tracer_info(t: &Task, sig: Signal) -> SigInfo {
 /// | -ERESTARTSYS   | restart if SA_RESTART, else EINTR| restart    |
 /// | -ERESTARTNOINTR| restart                          | restart    |
 /// | -ERESTARTNOHAND| EINTR                            | restart    |
+/// | -ERESTART_RESTARTBLOCK | EINTR                    | restart_syscall |
 ///
 /// "Restart" backs the user PC up over the syscall instruction and restores
 /// the syscall's first register, so the syscall runs again (after the
@@ -3522,6 +3528,7 @@ pub fn do_signal(regs: &UserFrame) {
 
     const ERESTARTSYS: i64 = KernelError::RestartSys.sysret();
     const ERESTARTNOINTR: i64 = KernelError::RestartNoIntr.sysret();
+    const ERESTARTBLOCK: i64 = KernelError::RestartBlock.sysret();
     const EINTR: u64 = KernelError::Interrupted.sysret() as u64;
 
     let me = crate::task::percpu::current();
@@ -3605,18 +3612,20 @@ pub fn do_signal(regs: &UserFrame) {
     // No handler ran: an -ERESTART* syscall runs again (Linux
     // arch_do_signal_or_restart)
     restore_saved_sigmask();
-    if restart {
+    if restart && err == ERESTARTBLOCK {
+        regs.restart_block();
+    } else if restart {
         regs.restart_syscall();
     }
 }
 
 /// The syscall returning on `regs` asks for a restart (-ERESTARTSYS,
-/// -ERESTARTNOINTR, -ERESTARTNOHAND): only `do_signal` may turn that
+/// -ERESTARTNOINTR, -ERESTARTNOHAND, -ERESTART_RESTARTBLOCK): only `do_signal` may turn that
 /// into a result. A plain register test, no lock.
 pub fn syscall_restarting(regs: &UserFrame) -> bool {
     use crate::util::error::KernelError;
     const FIRST: i64 = KernelError::RestartSys.sysret();
-    const LAST: i64 = KernelError::RestartNoHand.sysret();
+    const LAST: i64 = KernelError::RestartBlock.sysret();
     regs.in_syscall() && (LAST..=FIRST).contains(&(regs.ret() as i64))
 }
 

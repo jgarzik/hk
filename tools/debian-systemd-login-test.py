@@ -26,6 +26,8 @@ import sys
 import tempfile
 import time
 
+from stop_signals import exit_on_signals
+
 TOP = Path(__file__).resolve().parent.parent
 
 ROOT_PARTUUID = "6b4d2e10-0000-4000-8000-000000005d03"
@@ -537,4 +539,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    exit_on_signals()
     raise SystemExit(main())

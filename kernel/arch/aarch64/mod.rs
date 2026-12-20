@@ -132,6 +132,12 @@ impl crate::arch::UserRegs for Aarch64TrapFrame {
         self.x[0] = self.orig_x0;
     }
 
+    /// (Linux setup_restart_syscall)
+    fn restart_block(&mut self) {
+        self.restart_syscall();
+        self.x[8] = syscall::SYS_RESTART_SYSCALL;
+    }
+
     fn sync_syscall_args(&mut self) {
         self.orig_x0 = self.x[0];
     }

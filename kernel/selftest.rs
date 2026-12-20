@@ -157,13 +157,7 @@ fn selftest_thread(_arg: usize) {
             let extra = Ipv4Addr::new(192, 0, 2, 1);
             if let Some(lo) = net.loopback() {
                 let r = rtnl::lock();
-                let up = rtnl::dev_change_flags(
-                    &r,
-                    &net,
-                    &lo,
-                    lo.admin_flags() | IFF_UP,
-                    NlInfo::default(),
-                );
+                let up = rtnl::dev_change_flags(&r, &net, &lo, lo.admin_flags() | IFF_UP);
                 check("netns_lo_up", up.is_ok(), 0);
                 let ifa = InIfaddr::new(extra, 24, &lo.name());
                 check(
@@ -188,17 +182,31 @@ fn selftest_thread(_arg: usize) {
             // No reference held across the teardown: unregister waits
             // for every holder to let go (Linux netdev_wait_allrefs)
             if let Some(lo) = net.loopback().map(|l| alloc::sync::Arc::downgrade(&l)) {
+                // A Fast Open cookie under its key, which a later
+                // namespace at its address would have too
+                use crate::net::tcp::metrics;
+                let key = metrics::Key::of(&net);
+                metrics::cache_set(key, extra, extra, 1460, None, false, 0, 0);
+                let cached = || metrics::cache_get(key, extra, extra, 0).0;
+                check("netns_tfo_cached", cached() == 1460, u64::from(cached()));
                 drop(net);
                 // Unregistered and freed: its neighbour entries, addresses
                 // and routes went with it, then its owner's reference
                 let done = || lo.strong_count() == 0;
-                for _ in 0..100 {
-                    if done() {
-                        break;
-                    }
+                // The teardown waits for several grace periods, each as long
+                // as the busiest CPU takes to switch, and between them
+                // for holders, up to 250 ms at a time: give it longer
+                // than the 10 s after which a device still held is
+                // reported (netdev_wait_allrefs_any), so that a leak
+                // is told with its count
+                let t0 = crate::time::monotonic_ns();
+                while !(done() && cached() == 0)
+                    && crate::time::monotonic_ns() - t0 < NETNS_CLEANUP_NS
+                {
                     sleep_ms(20);
                 }
                 check("netns_cleanup", done(), lo.strong_count() as u64);
+                check("netns_tfo_flush", cached() == 0, u64::from(cached()));
             }
         }
         Err(e) => check("netns_new", false, e.errno() as u64),
@@ -221,6 +229,8 @@ fn selftest_thread(_arg: usize) {
         check(what, false, 0);
     }
 
+    // 6a. No skb head for a device lies in vmalloc memory
+    check("skb_head_contiguous", crate::net::skb::data::selftest(), 0);
     // 6b. Fallible Arc: std's Arc takes the block kalloc reserved
     check("kalloc_arc_reserve", crate::util::kalloc::selftest(), 0);
     // 6c. RCU: a replaced version is released after a grace period
@@ -267,6 +277,9 @@ fn selftest_thread(_arg: usize) {
         printkln!("\nKSELFTEST:OK");
     }
 }
+
+/// Longest wait for a dead network namespace's devices to go
+const NETNS_CLEANUP_NS: u64 = 30_000_000_000;
 
 /// `irq_stack_fire` ran on the IRQ stack (else 2: off it; 0: not run)
 const IRQ_ON_STACK: u64 = 1;

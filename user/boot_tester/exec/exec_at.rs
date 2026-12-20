@@ -17,6 +17,7 @@
 use crate::harness::verdict_detail;
 use crate::net::sk::recv_msg;
 use crate::net::unix::{got_fds, send_fds};
+use core::ffi::CStr;
 use hk_syscall::{
     AF_UNIX, CLONE_NEWNS, O_CREAT, O_DIRECTORY, O_RDONLY, O_WRONLY, SOCK_STREAM, sys_close,
     sys_execveat, sys_exit, sys_fork, sys_mkdir, sys_mount, sys_open, sys_socketpair, sys_unshare,
@@ -34,24 +35,24 @@ const EACCES: i64 = 13;
 const MS_NOEXEC: u64 = 8;
 
 pub fn run_tests() {
-    let bb = sys_open(b"/bin/busybox\0".as_ptr(), O_RDONLY, 0) as i32;
-    let bin = sys_open(b"/bin\0".as_ptr(), O_RDONLY | O_DIRECTORY, 0) as i32;
+    let bb = sys_open(c"/bin/busybox", O_RDONLY, 0) as i32;
+    let bin = sys_open(c"/bin", O_RDONLY | O_DIRECTORY, 0) as i32;
     if bb < 0 || bin < 0 {
-        verdict_detail(b"EXECVEAT_FEXECVE", false, bb.min(bin) as i64);
+        verdict_detail(b"EXECVEAT_FEXECVE", false, i64::from(bb.min(bin)));
         return;
     }
-    check(b"EXECVEAT_FEXECVE", bb, b"\0", AT_EMPTY_PATH, 0);
-    check(b"EXECVEAT_DIRFD", bin, b"busybox\0", 0, 0);
+    check(b"EXECVEAT_FEXECVE", bb, c"", AT_EMPTY_PATH, 0);
+    check(b"EXECVEAT_DIRFD", bin, c"busybox", 0, 0);
     check(
         b"EXECVEAT_NOFOLLOW",
         AT_FDCWD,
-        b"/bin/true\0",
+        c"/bin/true",
         AT_SYMLINK_NOFOLLOW,
         ELOOP,
     );
-    check(b"EXECVEAT_EMPTY", bb, b"\0", 0, ENOENT);
-    check(b"EXECVEAT_FLAGS", AT_FDCWD, b"/bin/busybox\0", 0x1, EINVAL);
-    check(b"EXECVEAT_ENOTDIR", bb, b"busybox\0", 0, ENOTDIR);
+    check(b"EXECVEAT_EMPTY", bb, c"", 0, ENOENT);
+    check(b"EXECVEAT_FLAGS", AT_FDCWD, c"/bin/busybox", 0x1, EINVAL);
+    check(b"EXECVEAT_ENOTDIR", bb, c"busybox", 0, ENOTDIR);
     sys_close(bb as u64);
     sys_close(bin as u64);
     noexec_fd();
@@ -77,13 +78,13 @@ fn noexec_fd() {
     let (n, _, clen) = recv_msg(sv[0], &mut buf, &mut ctl, 0);
     let (fd, _) = got_fds(&ctl, clen);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     sys_close(sv[0] as u64);
     if n != 1 || fd < 0 {
-        verdict_detail(name, false, -100 - ((st >> 8) & 0xff) as i64);
+        verdict_detail(name, false, -100 - i64::from((st >> 8) & 0xff));
         return;
     }
-    check(name, fd, b"\0", AT_EMPTY_PATH, EACCES);
+    check(name, fd, c"", AT_EMPTY_PATH, EACCES);
     sys_close(fd as u64);
 }
 
@@ -92,25 +93,19 @@ fn noexec_child(sock: i32) -> u64 {
     if sys_unshare(CLONE_NEWNS) != 0 {
         return 1;
     }
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    sys_mkdir(b"/tmp/nxfd\0".as_ptr(), 0o755);
-    let mnt = sys_mount(
-        b"none\0".as_ptr(),
-        b"/tmp/nxfd\0".as_ptr(),
-        b"ramfs\0".as_ptr(),
-        MS_NOEXEC,
-        0,
-    );
+    sys_mkdir(c"/tmp", 0o1777);
+    sys_mkdir(c"/tmp/nxfd", 0o755);
+    let mnt = sys_mount(Some(c"none"), c"/tmp/nxfd", Some(c"ramfs"), MS_NOEXEC, None);
     if mnt != 0 {
         return 2;
     }
-    let path = b"/tmp/nxfd/prog\0";
-    let w = sys_open(path.as_ptr(), O_CREAT | O_WRONLY, 0o755);
-    if w < 0 || sys_write(w as u64, b"\x7fELF".as_ptr(), 4) != 4 {
+    let path = c"/tmp/nxfd/prog";
+    let w = sys_open(path, O_CREAT | O_WRONLY, 0o755);
+    if w < 0 || sys_write(w as u64, b"\x7fELF") != 4 {
         return 3;
     }
     sys_close(w as u64);
-    let fd = sys_open(path.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 || send_fds(sock, b"x", &[fd as i32]) != 1 {
         return 4;
     }
@@ -119,19 +114,18 @@ fn noexec_child(sock: i32) -> u64 {
 
 /// execveat(dirfd, path, flags) in a child; `errno` 0 means it must run
 /// `true` (exit 0), else fail with that errno (the child exits with it)
-fn check(name: &[u8], dirfd: i32, path: &[u8], flags: i32, errno: i64) {
+fn check(name: &[u8], dirfd: i32, path: &CStr, flags: i32, errno: i64) {
     let pid = sys_fork();
     if pid == 0 {
-        let argv = [b"true\0".as_ptr(), core::ptr::null()];
-        let envp = [core::ptr::null()];
-        let r = sys_execveat(dirfd, path.as_ptr(), argv.as_ptr(), envp.as_ptr(), flags);
+        let argv = [c"true"];
+        let r = sys_execveat(dirfd, path, &argv, &[], flags);
         sys_exit((-r) as u64 & 0xff);
     }
     let mut st = 0i32;
-    if pid < 0 || sys_wait4(pid, &mut st, 0, 0) != pid {
+    if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid {
         verdict_detail(name, false, pid);
         return;
     }
     let code = if st & 0x7f == 0 { (st >> 8) & 0xff } else { -1 };
-    verdict_detail(name, code as i64 == errno, code as i64);
+    verdict_detail(name, i64::from(code) == errno, i64::from(code));
 }

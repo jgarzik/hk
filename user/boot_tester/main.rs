@@ -14,33 +14,35 @@ pub mod harness;
 pub mod helpers;
 pub mod io;
 pub mod ipc;
+mod mem;
 pub mod mm;
 pub mod mount;
 pub mod net;
 pub mod ns;
+pub mod path;
 pub mod proc;
 pub mod process;
 pub mod signal;
+pub mod thread;
 pub mod time;
 pub mod uring;
 
-use core::ffi::c_void;
 use core::panic::PanicInfo;
 
 use hk_syscall::{
-    LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, sys_exit, sys_exit_group,
-    sys_getpid, sys_ioctl, sys_reboot,
+    LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, TCSBRK, sys_exit,
+    sys_exit_group, sys_getpid, sys_ioctl, sys_reboot,
 };
 
-/// tcdrain is TCSBRK with a nonzero argument
-const TCSBRK: u64 = 0x5409;
 use helpers::{
     dev_setup, fail_count, fs_setup, host_mode, init_host_mode, loopback_up, print, print_num,
     println,
 };
 
-/// Process entry: the kernel enters with a 16-byte aligned sp and no return
-/// address, so realign per the C ABI before calling into Rust.
+/// The program's entry point
+///
+/// # Safety
+/// Only the kernel starts it, with the initial stack.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
@@ -54,6 +56,10 @@ pub unsafe extern "C" fn _start() -> ! {
     )
 }
 
+/// The program's entry point
+///
+/// # Safety
+/// Only the kernel starts it, with the initial stack.
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
@@ -88,11 +94,11 @@ extern "C" fn rust_start() -> ! {
 
     if host_mode() {
         print(b"Host mode: ");
-        print_num(fail_count() as i64);
+        print_num(i64::from(fail_count()));
         println(b" failed checks"); // must not itself contain "FAIL"
         // Not init (run directly on a host): report via exit status
         if sys_getpid() != 1 {
-            sys_exit_group((fail_count() != 0) as u64);
+            sys_exit_group(u64::from(fail_count() != 0));
         }
     }
 
@@ -109,83 +115,9 @@ extern "C" fn rust_start() -> ! {
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    print(b"PANIC!");
+fn panic(info: &PanicInfo<'_>) -> ! {
+    helpers::print_panic(info);
     sys_exit(1);
-}
-
-// Compiler intrinsics required for no_std
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memset(dest: *mut c_void, c: i32, n: usize) -> *mut c_void {
-    let d = dest as *mut u8;
-    unsafe {
-        let mut i = 0;
-        while i < n {
-            *d.add(i) = c as u8;
-            i += 1;
-        }
-    }
-    dest
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memcpy(dest: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
-    let d = dest as *mut u8;
-    let s = src as *const u8;
-    unsafe {
-        let mut i = 0;
-        while i < n {
-            *d.add(i) = *s.add(i);
-            i += 1;
-        }
-    }
-    dest
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memmove(dest: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
-    let d = dest as *mut u8;
-    let s = src as *const u8;
-    unsafe {
-        if s < d as *const u8 {
-            let mut i = n;
-            while i > 0 {
-                i -= 1;
-                *d.add(i) = *s.add(i);
-            }
-        } else {
-            let mut i = 0;
-            while i < n {
-                *d.add(i) = *s.add(i);
-                i += 1;
-            }
-        }
-    }
-    dest
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memcmp(s1: *const c_void, s2: *const c_void, n: usize) -> i32 {
-    let p1 = s1 as *const u8;
-    let p2 = s2 as *const u8;
-    unsafe {
-        let mut i = 0;
-        while i < n {
-            let a = *p1.add(i);
-            let b = *p2.add(i);
-            if a != b {
-                return a as i32 - b as i32;
-            }
-            i += 1;
-        }
-        0
-    }
-}
-
-// Newer LLVM lowers equality-only memcmp to bcmp
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bcmp(s1: *const c_void, s2: *const c_void, n: usize) -> i32 {
-    unsafe { memcmp(s1, s2, n) }
 }
 
 /// Run a test group in a child process: boot_tester is init, and a
@@ -200,11 +132,11 @@ fn isolated(name: &[u8], f: fn()) {
     }
     if pid == 0 {
         f();
-        sys_exit((helpers::fail_count() - before).min(255) as u64);
+        sys_exit(u64::from((helpers::fail_count() - before).min(255)));
     }
     let mut st = 0i32;
     let r = loop {
-        let r = sys_wait4(pid, &mut st, 0, 0);
+        let r = sys_wait4(pid, Some(&mut st), 0, None);
         if r != EINTR {
             break r;
         }
@@ -217,7 +149,7 @@ fn isolated(name: &[u8], f: fn()) {
     if st & 0x7f != 0 {
         helpers::print(name);
         helpers::print(b"_GROUP:FAIL killed by signal ");
-        helpers::print_num((st & 0x7f) as i64);
+        helpers::print_num(i64::from(st & 0x7f));
         helpers::println(b"");
     }
 }
@@ -257,7 +189,7 @@ pub fn run_all_tests() {
     mount::pnode::run_tests();
     mount::detach::run_tests();
     proc::proc_dcache::run_tests();
-    process::process::run_tests();
+    process::basics::run_tests();
     fs::file_io::run_tests();
     fs::bigio::run_tests();
     fs::fs_ops::run_tests();
@@ -306,7 +238,7 @@ pub fn run_all_tests() {
     process::preempt::run_tests();
     signal::fault_signals::run_tests();
     isolated(b"SIGALTSTACK", signal::sigaltstack::run_tests);
-    ipc::ipc::run_tests();
+    ipc::basics::run_tests();
     ipc::shm_info::run_tests();
     mm::mmap::run_tests();
     mm::memfd::run_tests();
@@ -344,12 +276,14 @@ pub fn run_all_tests() {
     net::sockcore::run_tests();
     net::unix::run_tests();
     net::unix_opt::run_tests();
+    net::unix_new::run_tests();
     net::unix_oob::run_tests();
     net::unix_gc::run_tests();
     net::udp::run_tests();
     net::udp_hash::run_tests();
     net::udp_mem::run_tests();
     net::udp_cork::run_tests();
+    net::dev_gone::run_tests();
     mm::frag::run_tests();
     proc::sysctl::run_tests();
     net::sockopts::run_tests();
@@ -425,11 +359,17 @@ pub fn run_all_tests() {
     process::pgrp_links::run_tests();
     isolated(b"SETPGID", process::setpgid::run_tests);
     net::netlink::run_tests();
+    net::nl_sock::run_tests();
+    net::nl_dump::run_tests();
+    net::nl_strict::run_tests();
+    net::nl_diag::run_tests();
     net::fib_flush::run_tests();
     net::rtnl_ack::run_tests();
     net::rtnl_link::run_tests();
     net::rtnl_link_set::run_tests();
     net::vdev::run_tests();
+    net::link::run_tests();
+    net::ip::run_tests();
     net::ifaddr_life::run_tests();
     net::route_iif::run_tests();
     net::multipath::run_tests();
@@ -438,17 +378,24 @@ pub fn run_all_tests() {
     net::ethtool::run_tests();
     net::sock_diag::run_tests();
     net::genetlink::run_tests();
+    net::nl_policy::run_tests();
+    net::netconf::run_tests();
     net::netdev::run_tests();
+    net::link::rx_mode::run_eth_tests();
     net::neigh::run_tests();
     net::neigh_sysctl::run_tests();
     net::neigh_nl::run_tests();
     net::icmp::run_tests();
     net::icmp::run_ping_tests();
     net::raw::run_tests();
+    net::disconnect::run_tests();
+    net::sockcm::run_tests();
     net::icmp_ts::run_tests();
+    net::pmtu_err::run_tests();
     net::ipopts::run_tests();
     net::packet::run_tests();
     net::packet_ring::run_tests();
+    net::mmsg::run_tests();
     net::packet_fanout::run_tests();
     net::packet_vnet::run_tests();
     net::packet_spkt::run_tests();
@@ -464,11 +411,19 @@ pub fn run_all_tests() {
     net::sockstat::run_tests();
     net::tcp_synrecv::run_tests();
     net::tcp_listen::run_tests();
+    net::tcp_accept::run_tests();
+    net::tcp_ack::run_tests();
+    net::tcp_req::run_tests();
+    net::tcp_tsq::run_tests();
+    net::tcp_mtu::run_tests();
+    net::tcp_comp::run_tests();
     net::net_stress::run_tests();
+    net::bench::run_tests();
     ipc::keys::run_tests();
     process::kcmp::run_tests();
     process::modules::run_tests();
     blk::ahci::run_tests();
+    blk::scsi::run_tests();
     blk::nvme::run_tests();
     mm::process_vm::run_tests();
     io::tty::run_tests();
@@ -487,6 +442,7 @@ pub fn run_all_tests() {
     process::prctl_extra::run_tests();
     arch::tls::run_tests();
     io::poll::run_tests();
+    io::restart::run_tests();
     time::timing::run_tests();
     time::timer_accuracy::run_tests();
     time::timer_rt::run_tests();

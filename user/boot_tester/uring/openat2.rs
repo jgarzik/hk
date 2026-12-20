@@ -19,12 +19,12 @@
 //!   it, ENFILE once none is free (Linux io_fixed_fd_install); also as
 //!   a chain member run within io_uring_enter
 
-use super::{Ring, sqe};
+use super::Ring;
 use crate::harness::{R, check, report_r};
+use hk_syscall::sys_io_uring_register_files;
 use hk_syscall::{
-    AT_FDCWD, IORING_ENTER_GETEVENTS, IORING_OP_ASYNC_CANCEL, IORING_OP_NOP, IORING_OP_OPENAT,
-    IORING_OP_OPENAT2, IORING_REGISTER_FILES, IOSQE_FIXED_FILE, IOSQE_IO_HARDLINK, IOSQE_IO_LINK,
-    IoUringSqe, O_CLOEXEC, O_RDONLY, sys_close, sys_io_uring_register,
+    AT_FDCWD, IORING_ENTER_GETEVENTS, IORING_OP_NOP, IORING_OP_OPENAT, IORING_OP_OPENAT2,
+    IOSQE_FIXED_FILE, IOSQE_IO_HARDLINK, IOSQE_IO_LINK, IoUringSqe, O_CLOEXEC, O_RDONLY, sys_close,
 };
 
 const RESOLVE_NO_SYMLINKS: u64 = 0x04;
@@ -59,14 +59,17 @@ impl How {
     /// An OPENAT2 SQE for `path` with this open_how of `len` bytes
     fn sqe(&self, path: &[u8], len: u32, ud: u64) -> IoUringSqe {
         let how = self.0.as_ptr() as u64;
-        sqe(
-            IORING_OP_OPENAT2,
-            AT_FDCWD,
-            path.as_ptr() as u64,
-            len,
-            how,
-            ud,
-        )
+        // SAFETY: `path` outlives the request, awaited below
+        unsafe {
+            IoUringSqe::mem(
+                IORING_OP_OPENAT2,
+                AT_FDCWD,
+                path.as_ptr() as u64,
+                len,
+                how,
+                ud,
+            )
+        }
     }
 }
 
@@ -125,11 +128,15 @@ fn openat2() -> R {
     s.buf_index = 1;
     let n = run(&mut r, s);
     check(b"buf_index", n == EINVAL, i64::from(n))?;
-    let mut s = sqe(IORING_OP_OPENAT, AT_FDCWD, NULL.as_ptr() as u64, 0, 0, 1);
+    // SAFETY: the path outlives the request, awaited below
+    let mut s =
+        unsafe { IoUringSqe::mem(IORING_OP_OPENAT, AT_FDCWD, NULL.as_ptr() as u64, 0, 0, 1) };
     s.flags = IOSQE_FIXED_FILE;
     let n = run(&mut r, s);
     check(b"fixed file", n == EBADF, i64::from(n))?;
-    let mut s = sqe(IORING_OP_OPENAT, AT_FDCWD, NULL.as_ptr() as u64, 0, 0, 1);
+    // SAFETY: the path outlives the request, awaited below
+    let mut s =
+        unsafe { IoUringSqe::mem(IORING_OP_OPENAT, AT_FDCWD, NULL.as_ptr() as u64, 0, 0, 1) };
     s.op_flags = O_RDONLY | O_CLOEXEC;
     s.splice_fd_in = 1;
     let n = run(&mut r, s);
@@ -141,7 +148,7 @@ fn batch() -> R {
     let plain = How::new(O_RDONLY, 0, 0, 0);
     // A bad OPENAT2 then a NOP: one consumed, the NOP left queued
     r.push(plain.sqe(NULL, 8, 1));
-    r.push(sqe(IORING_OP_NOP, 0, 0, 0, 0, 2));
+    r.push(IoUringSqe::new(IORING_OP_NOP, 0, 2));
     let n = r.enter(2, 0, 0);
     check(b"batch ends", n == 1, n)?;
     let c = reap(&r, 1);
@@ -151,14 +158,14 @@ fn batch() -> R {
     let c = reap(&r, 1);
     check(b"nop res", c[0] == (2, 0), i64::from(c[0].1))?;
     // A chain [NOP, bad OPENAT2, NOP] then a NOP: all four consumed
-    let mut a = sqe(IORING_OP_NOP, 0, 0, 0, 0, 3);
+    let mut a = IoUringSqe::new(IORING_OP_NOP, 0, 3);
     a.flags = IOSQE_IO_LINK;
     let mut b = plain.sqe(NULL, 8, 4);
     b.flags = IOSQE_IO_LINK;
     r.push(a);
     r.push(b);
-    r.push(sqe(IORING_OP_NOP, 0, 0, 0, 0, 5));
-    r.push(sqe(IORING_OP_NOP, 0, 0, 0, 0, 6));
+    r.push(IoUringSqe::new(IORING_OP_NOP, 0, 5));
+    r.push(IoUringSqe::new(IORING_OP_NOP, 0, 6));
     let n = r.enter(4, 0, 0);
     check(b"chain consumed", n == 4, n)?;
     let mut c = reap(&r, 4);
@@ -167,14 +174,14 @@ fn batch() -> R {
     check(b"chain res", c == want, i64::from(c[1].1))?;
     // A batch ending inside a chain queues it as it is (Linux
     // io_submit_state_end): runs if whole, fails if a member failed
-    let mut a = sqe(IORING_OP_NOP, 0, 0, 0, 0, 9);
+    let mut a = IoUringSqe::new(IORING_OP_NOP, 0, 9);
     a.flags = IOSQE_IO_LINK;
     r.push(a);
     let n = r.enter(1, 0, 0);
     check(b"open chain", n == 1, n)?;
     let c = reap(&r, 1);
     check(b"open chain res", c[0] == (9, 0), i64::from(c[0].1))?;
-    let mut a = sqe(IORING_OP_NOP, 0, 0, 0, 0, 10);
+    let mut a = IoUringSqe::new(IORING_OP_NOP, 0, 10);
     a.flags = IOSQE_IO_LINK;
     let mut b = plain.sqe(NULL, 8, 11);
     b.flags = IOSQE_IO_LINK;
@@ -193,7 +200,9 @@ fn batch() -> R {
 
 /// An OPENAT of /dev/null into `slot`
 fn direct_open(r: &mut Ring, slot: i32) -> i32 {
-    let mut s = sqe(IORING_OP_OPENAT, AT_FDCWD, NULL.as_ptr() as u64, 0, 0, 1);
+    // SAFETY: the path outlives the request, awaited below
+    let mut s =
+        unsafe { IoUringSqe::mem(IORING_OP_OPENAT, AT_FDCWD, NULL.as_ptr() as u64, 0, 0, 1) };
     s.op_flags = O_RDONLY;
     s.splice_fd_in = slot;
     run(r, s)
@@ -206,7 +215,7 @@ fn direct() -> R {
     let n = direct_open(&mut r, FILE_INDEX_ALLOC);
     check(b"alloc no table", n == ENFILE, i64::from(n))?;
     let empty = [-1i32; 2];
-    let n = sys_io_uring_register(r.fd as u32, IORING_REGISTER_FILES, empty.as_ptr() as u64, 2);
+    let n = sys_io_uring_register_files(r.fd as u32, &empty);
     check(b"register", n == 0, n)?;
     let n = direct_open(&mut r, 1);
     check(b"slot 1", n == 0, i64::from(n))?;
@@ -224,11 +233,13 @@ fn direct() -> R {
 fn direct_chain() -> R {
     let mut r = Ring::simple(4).map_err(|e| (&b"setup"[..], e))?;
     let empty = [-1i32; 2];
-    let n = sys_io_uring_register(r.fd as u32, IORING_REGISTER_FILES, empty.as_ptr() as u64, 2);
+    let n = sys_io_uring_register_files(r.fd as u32, &empty);
     check(b"register", n == 0, n)?;
-    let mut c = sqe(IORING_OP_ASYNC_CANCEL, -1, 0x5eed, 0, 0, 7);
+    let mut c = IoUringSqe::cancel(0x5eed, 7);
     c.flags = IOSQE_IO_HARDLINK;
-    let mut o = sqe(IORING_OP_OPENAT, AT_FDCWD, NULL.as_ptr() as u64, 0, 0, 8);
+    // SAFETY: the path outlives the request, awaited below
+    let mut o =
+        unsafe { IoUringSqe::mem(IORING_OP_OPENAT, AT_FDCWD, NULL.as_ptr() as u64, 0, 0, 8) };
     o.op_flags = O_RDONLY;
     o.splice_fd_in = FILE_INDEX_ALLOC;
     r.push(c);

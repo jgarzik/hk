@@ -64,34 +64,39 @@
 use crate::harness::{check, fail_num, pass, report_r};
 use crate::helpers::{host_mode, print, println, skip};
 use crate::io::nonblock::{on_sig, sigaction};
+use core::ffi::CStr;
 use hk_syscall::{
-    CLOCK_MONOTONIC, ITimerVal, O_NONBLOCK, O_RDWR, O_WRONLY, POLLIN, PollFd, SIG_DFL, Timespec,
-    Timeval, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_ioctl, sys_kill, sys_open,
+    CLOCK_MONOTONIC, F_GETFL, F_SETFL, F_SETOWN, F_SETSIG, ITimerVal, In, Int, O_NONBLOCK, O_RDWR,
+    O_WRONLY, Out, POLLIN, PollFd, SYS_IOCTL, Span, TCFLSH, TCSBRK, TIOCNOTTY, Timespec, Timeval,
+    cmds, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_ioctl, sys_kill, sys_open,
     sys_poll, sys_read, sys_rt_sigpending, sys_rt_sigprocmask, sys_setitimer, sys_setsid,
-    sys_vhangup, sys_wait4, sys_write,
+    sys_vhangup, sys_wait4, sys_write, syscall6,
 };
+use hk_syscall::{SA_RESTORER, SigAction};
 use hk_syscall::{SigInfo, Zeroable, sys_fcntl, sys_getpid, sys_rt_sigtimedwait};
 use hk_syscall::{sys_getppid, sys_pipe};
 
 const O_NOCTTY: u32 = 0o400;
-const TCGETS: u64 = 0x5401;
-const TIOCGWINSZ: u64 = 0x5413;
-const TIOCSWINSZ: u64 = 0x5414;
-const TCSBRK: u64 = 0x5409;
-const TIOCNOTTY: u64 = 0x5422;
-const TIOCOUTQ: u64 = 0x5411;
-const TCXONC: u64 = 0x540A;
+// SAFETY: numbers and arguments as in Linux include/uapi/asm-
+// generic/ioctls.h
+cmds! {
+    unsafe Ioctl {
+        TCGETS = 0x5401 => Out<[u8; 64]>;
+        TIOCGWINSZ = 0x5413 => Out<[u16; 4]>;
+        TIOCSWINSZ = 0x5414 => In<[u16; 4]>;
+        TIOCOUTQ = 0x5411 => Out<i32>;
+        TCXONC = 0x540A => Int;
+        TIOCGSERIAL = 0x541E => Out<[u8; 72]>;
+        TIOCSSERIAL = 0x541F => In<[u8; 72]>;
+        TIOCSPGRP = 0x5410 => In<i32>;
+    }
+}
 const TCOOFF: u64 = 0;
 const TCOON: u64 = 1;
 const TCIOFF: u64 = 2;
 const TCION: u64 = 3;
 const EINVAL: i64 = -22;
-const TCFLSH: u64 = 0x540B;
 const TCOFLUSH: u64 = 1;
-const F_GETFL: i32 = 3;
-const F_SETFL: i32 = 4;
-const F_SETOWN: i32 = 8;
-const F_SETSIG: i32 = 10;
 const O_ASYNC: u64 = 0o20000;
 const SIGRT: u32 = 41;
 const POLL_OUT: i32 = 2;
@@ -131,13 +136,13 @@ pub fn run_tests() {
 /// Bytes queued for the console's UART
 fn outq(fd: i32) -> i64 {
     let mut n = -1i32;
-    let r = sys_ioctl(fd, TIOCOUTQ, (&raw mut n) as u64);
+    let r = sys_ioctl(fd, TIOCOUTQ, &mut n);
     if r < 0 { r } else { i64::from(n) }
 }
 
 fn test_outq() {
     const NAME: &[u8] = b"TTY_OUTQ";
-    let fd = sys_open(b"/dev/console\0".as_ptr(), O_WRONLY | O_NOCTTY, 0);
+    let fd = sys_open(c"/dev/console", O_WRONLY | O_NOCTTY, 0);
     if fd < 0 {
         return report(NAME, false, fd);
     }
@@ -146,7 +151,7 @@ fn test_outq() {
     line[1499] = b'\n';
     // Earlier output (this process's last report) may still be queued
     sys_ioctl(fd, TCSBRK, 1);
-    let w = sys_write(fd as u64, line.as_ptr(), line.len() as u64);
+    let w = sys_write(fd as u64, &line);
     let queued = outq(fd);
     let drained = sys_ioctl(fd, TCSBRK, 1);
     let left = outq(fd);
@@ -167,7 +172,7 @@ fn test_outq() {
 /// the console while it is stopped: this process would block
 fn test_tcxonc() {
     const NAME: &[u8] = b"TTY_TCXONC";
-    let fd = sys_open(b"/dev/console\0".as_ptr(), O_WRONLY | O_NOCTTY, 0);
+    let fd = sys_open(c"/dev/console", O_WRONLY | O_NOCTTY, 0);
     if fd < 0 {
         return report(NAME, false, fd);
     }
@@ -176,7 +181,7 @@ fn test_tcxonc() {
     let off = sys_ioctl(fd, TCXONC, TCOOFF);
     let off2 = sys_ioctl(fd, TCXONC, TCOOFF);
     let line = b"tty tcxonc: held output\n";
-    let w = sys_write(fd as u64, line.as_ptr(), line.len() as u64);
+    let w = sys_write(fd as u64, line);
     // OPOST|ONLCR: the NL goes out as CR NL
     let held = outq(fd);
     let bad = sys_ioctl(fd, TCXONC, 4);
@@ -213,13 +218,11 @@ fn test_tcxonc() {
 /// SIGRT within `secs` seconds (0: pending now): the signal or -errno
 fn wait_rt(secs: i64, info: &mut SigInfo) -> i64 {
     let mask = 1u64 << (SIGRT - 1);
-    let ts = [secs, 0i64];
-    sys_rt_sigtimedwait(
-        &mask as *const u64 as u64,
-        info as *mut SigInfo as u64,
-        ts.as_ptr() as u64,
-        8,
-    )
+    let ts = Timespec {
+        tv_sec: secs,
+        tv_nsec: 0,
+    };
+    sys_rt_sigtimedwait(&mask, Some(info), Some(&ts))
 }
 
 /// SIGIO POLL_OUT for a short tty write (Linux n_tty_write sets
@@ -227,34 +230,25 @@ fn wait_rt(secs: i64, info: &mut SigInfo) -> i64 {
 /// n_tty_write_wakeup). Output is stopped meanwhile: nothing may print
 fn test_sigio_out() {
     const NAME: &[u8] = b"TTY_SIGIO_OUT";
-    let fd = sys_open(
-        b"/dev/console\0".as_ptr(),
-        O_WRONLY | O_NOCTTY | O_NONBLOCK,
-        0,
-    );
+    let fd = sys_open(c"/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK, 0);
     if fd < 0 {
         return report(NAME, false, fd);
     }
     let fd = fd as i32;
     let mask = 1u64 << (SIGRT - 1);
     let mut old = 0u64;
-    sys_rt_sigprocmask(
-        0,
-        &mask as *const u64 as u64,
-        &mut old as *mut u64 as u64,
-        8,
-    );
+    sys_rt_sigprocmask(0, Some(&mask), Some(&mut old));
     sys_ioctl(fd, TCSBRK, 1);
     let fl = sys_fcntl(fd, F_GETFL, 0) as u64;
     let armed = sys_fcntl(fd, F_SETFL, fl | O_ASYNC);
     sys_fcntl(fd, F_SETOWN, sys_getpid() as u64);
-    sys_fcntl(fd, F_SETSIG, SIGRT as u64);
+    sys_fcntl(fd, F_SETSIG, u64::from(SIGRT));
     sys_ioctl(fd, TCXONC, TCOOFF);
     // Fill the stopped UART's queue (flushed below: none of it goes out)
     let buf = [b' '; 1024];
     let (mut total, mut last) = (0i64, 0i64);
     for _ in 0..64 {
-        last = sys_write(fd as u64, buf.as_ptr(), buf.len() as u64);
+        last = sys_write(fd as u64, &buf);
         if last < 0 {
             break;
         }
@@ -271,18 +265,18 @@ fn test_sigio_out() {
     sys_ioctl(fd, TCXONC, TCOON);
     sys_fcntl(fd, F_SETFL, fl);
     sys_close(fd as u64);
-    sys_rt_sigprocmask(2, &old as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(2, Some(&old), None);
     // struct _sigpoll: si_band at 16 (si_pid's place), si_fd at 24
-    let band = info.si_pid as i64;
+    let band = i64::from(info.si_pid);
     let r = check(b"armed", armed == 0, armed)
         .and_then(|()| check(b"eagain", last == EAGAIN, last))
         .and_then(|()| check(b"filled", total > 0 && held == total, held))
         .and_then(|()| check(b"early", early == EAGAIN, early))
         .and_then(|()| check(b"tcflsh", flushed == 0, flushed))
-        .and_then(|()| check(b"sigio", got == SIGRT as i64, got))
-        .and_then(|()| check(b"code", info.si_code == POLL_OUT, info.si_code as i64))
+        .and_then(|()| check(b"sigio", got == i64::from(SIGRT), got))
+        .and_then(|()| check(b"code", info.si_code == POLL_OUT, i64::from(info.si_code)))
         .and_then(|()| check(b"band", band == 0x304, band))
-        .and_then(|()| check(b"fd", info.si_status == fd, info.si_status as i64))
+        .and_then(|()| check(b"fd", info.si_status == fd, i64::from(info.si_status)))
         .and_then(|()| check(b"once", again == EAGAIN, again));
     report_r(NAME, r);
 }
@@ -304,26 +298,26 @@ fn test_last_close() {
     if cfg!(target_arch = "aarch64") {
         return skip(NAME, b"one UART");
     }
-    let path = b"/dev/ttyS1\0";
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_NOCTTY | O_NONBLOCK, 0);
+    let path = c"/dev/ttyS1";
+    let fd = sys_open(path, O_RDWR | O_NOCTTY | O_NONBLOCK, 0);
     if fd < 0 {
         return report(NAME, false, fd);
     }
     let fd = fd as i32;
     let off = sys_ioctl(fd, TCXONC, TCOOFF);
     let buf = [b'x'; 100];
-    let w = sys_write(fd as u64, buf.as_ptr(), buf.len() as u64);
+    let w = sys_write(fd as u64, &buf);
     let held = outq(fd);
     let t0 = now_ms();
     sys_close(fd as u64);
     let took = now_ms() - t0;
-    let fd = sys_open(path.as_ptr(), O_RDWR | O_NOCTTY | O_NONBLOCK, 0);
+    let fd = sys_open(path, O_RDWR | O_NOCTTY | O_NONBLOCK, 0);
     if fd < 0 {
         return report(NAME, false, fd);
     }
     let fd = fd as i32;
     let fresh = outq(fd);
-    let w2 = sys_write(fd as u64, buf.as_ptr(), 10);
+    let w2 = sys_write(fd as u64, &buf[..10]);
     // Not stopped: the 10 bytes go out (bounded, never a hang)
     let mut left = outq(fd);
     for _ in 0..200 {
@@ -344,8 +338,6 @@ fn test_last_close() {
     report_r(NAME, r);
 }
 
-const TIOCGSERIAL: u64 = 0x541E;
-const TIOCSSERIAL: u64 = 0x541F;
 /// struct serial_struct (Linux uapi/linux/serial.h, 64-bit)
 const SS_SIZE: usize = 72;
 const SS_TYPE: usize = 0;
@@ -383,11 +375,11 @@ fn ss_set16(b: &mut [u8; SS_SIZE], off: usize, v: u16) {
 
 /// The UART for TIOC[GS]SERIAL: ttyS1 on x86 (not the console),
 /// ttyAMA0 (the console, settings restored) on arm64
-fn serial_port_path() -> &'static [u8] {
+fn serial_port_path() -> &'static CStr {
     if cfg!(target_arch = "aarch64") {
-        b"/dev/ttyAMA0\0"
+        c"/dev/ttyAMA0"
     } else {
-        b"/dev/ttyS1\0"
+        c"/dev/ttyS1"
     }
 }
 
@@ -401,47 +393,43 @@ fn serial_unprivileged() -> i32 {
         pid: 0,
     };
     let mut d = [CapUserData::default(); 2];
-    if sys_capget(&mut h, d.as_mut_ptr()) != 0 {
+    if sys_capget(&mut h, Some(&mut d)) != 0 {
         return 10;
     }
     d[0].effective &= !(1 << CAP_SYS_ADMIN);
-    if sys_capset(&h, d.as_ptr()) != 0 {
+    if sys_capset(&h, &d) != 0 {
         return 11;
     }
-    let fd = sys_open(
-        serial_port_path().as_ptr(),
-        O_RDWR | O_NOCTTY | O_NONBLOCK,
-        0,
-    );
+    let fd = sys_open(serial_port_path(), O_RDWR | O_NOCTTY | O_NONBLOCK, 0);
     if fd < 0 {
         return 12;
     }
     let fd = fd as i32;
     let mut ss = [0u8; SS_SIZE];
-    if sys_ioctl(fd, TIOCGSERIAL, ss.as_mut_ptr() as u64) != 0 {
+    if sys_ioctl(fd, TIOCGSERIAL, &mut ss) != 0 {
         return 13;
     }
     let orig = ss;
     let mut w = ss;
     ss_set16(&mut w, SS_CLOSING_WAIT, 100);
-    if sys_ioctl(fd, TIOCSSERIAL, w.as_ptr() as u64) != EPERM {
+    if sys_ioctl(fd, TIOCSSERIAL, &w) != EPERM {
         return 14;
     }
     let mut w = ss;
     ss_set(&mut w, SS_FLAGS, ss_get(&ss, SS_FLAGS) ^ ASYNC_SKIP_TEST);
-    if sys_ioctl(fd, TIOCSSERIAL, w.as_ptr() as u64) != EPERM {
+    if sys_ioctl(fd, TIOCSSERIAL, &w) != EPERM {
         return 15;
     }
     let mut w = ss;
     ss_set(&mut w, SS_FLAGS, ss_get(&ss, SS_FLAGS) | ASYNC_LOW_LATENCY);
     ss_set(&mut w, SS_DIVISOR, 3);
-    if sys_ioctl(fd, TIOCSSERIAL, w.as_ptr() as u64) != 0 {
+    if sys_ioctl(fd, TIOCSSERIAL, &w) != 0 {
         return 16;
     }
     let mut got = [0u8; SS_SIZE];
-    sys_ioctl(fd, TIOCGSERIAL, got.as_mut_ptr() as u64);
+    sys_ioctl(fd, TIOCGSERIAL, &mut got);
     let set = ss_get(&got, SS_FLAGS) & ASYNC_LOW_LATENCY != 0 && ss_get(&got, SS_DIVISOR) == 3;
-    sys_ioctl(fd, TIOCSSERIAL, orig.as_ptr() as u64);
+    sys_ioctl(fd, TIOCSSERIAL, &orig);
     sys_close(fd as u64);
     if set { 0 } else { 17 }
 }
@@ -449,17 +437,13 @@ fn serial_unprivileged() -> i32 {
 fn test_serial_info() {
     const NAME: &[u8] = b"TTY_SERIAL";
     let arm = cfg!(target_arch = "aarch64");
-    let fd = sys_open(
-        serial_port_path().as_ptr(),
-        O_RDWR | O_NOCTTY | O_NONBLOCK,
-        0,
-    );
+    let fd = sys_open(serial_port_path(), O_RDWR | O_NOCTTY | O_NONBLOCK, 0);
     if fd < 0 {
         return report(NAME, false, fd);
     }
     let fd = fd as i32;
     let mut ss = [0u8; SS_SIZE];
-    let g = sys_ioctl(fd, TIOCGSERIAL, ss.as_mut_ptr() as u64);
+    let g = sys_ioctl(fd, TIOCGSERIAL, &mut ss);
     let orig = ss;
     // PORT_16550A ttyS1 at 0x2f8, BASE_BAUD; PORT_AMBA at 0x9000000,
     // the 24 MHz APB clock
@@ -472,37 +456,37 @@ fn test_serial_info() {
     let mut w = ss;
     ss_set16(&mut w, SS_CLOSE_DELAY, 10);
     ss_set16(&mut w, SS_CLOSING_WAIT, ASYNC_CLOSING_WAIT_NONE);
-    let s1 = sys_ioctl(fd, TIOCSSERIAL, w.as_ptr() as u64);
+    let s1 = sys_ioctl(fd, TIOCSSERIAL, &w);
     let mut got = [0u8; SS_SIZE];
-    sys_ioctl(fd, TIOCGSERIAL, got.as_mut_ptr() as u64);
+    sys_ioctl(fd, TIOCGSERIAL, &mut got);
     let mut slow = got;
     ss_set(&mut slow, SS_BAUD, 4800);
-    let s2 = sys_ioctl(fd, TIOCSSERIAL, slow.as_ptr() as u64);
+    let s2 = sys_ioctl(fd, TIOCSSERIAL, &slow);
     let child = in_child(serial_unprivileged);
-    let s3 = sys_ioctl(fd, TIOCSSERIAL, orig.as_ptr() as u64);
+    let s3 = sys_ioctl(fd, TIOCSSERIAL, &orig);
     let mut back = [0u8; SS_SIZE];
-    sys_ioctl(fd, TIOCGSERIAL, back.as_mut_ptr() as u64);
+    sys_ioctl(fd, TIOCGSERIAL, &mut back);
     sys_close(fd as u64);
     let r = check(b"tiocgserial", g == 0, g)
         .and_then(|()| {
             check(
                 b"type",
                 ss_get(&ss, SS_TYPE) == ty,
-                ss_get(&ss, SS_TYPE) as i64,
+                i64::from(ss_get(&ss, SS_TYPE)),
             )
         })
         .and_then(|()| {
             check(
                 b"line",
                 ss_get(&ss, SS_LINE) == line,
-                ss_get(&ss, SS_LINE) as i64,
+                i64::from(ss_get(&ss, SS_LINE)),
             )
         })
         .and_then(|()| {
             check(
                 b"port",
                 ss_get(&ss, SS_PORT) == port,
-                ss_get(&ss, SS_PORT) as i64,
+                i64::from(ss_get(&ss, SS_PORT)),
             )
         })
         .and_then(|()| check(b"iomem", !arm || iomem == 0x0900_0000, iomem as i64))
@@ -510,23 +494,23 @@ fn test_serial_info() {
             check(
                 b"fifo",
                 ss_get(&ss, SS_FIFO) == 16,
-                ss_get(&ss, SS_FIFO) as i64,
+                i64::from(ss_get(&ss, SS_FIFO)),
             )
         })
         .and_then(|()| {
             check(
                 b"baud",
                 ss_get(&ss, SS_BAUD) == baud,
-                ss_get(&ss, SS_BAUD) as i64,
+                i64::from(ss_get(&ss, SS_BAUD)),
             )
         })
         .and_then(|()| {
             let v = ss_get16(&ss, SS_CLOSE_DELAY);
-            check(b"close_delay", v == 50, v as i64)
+            check(b"close_delay", v == 50, i64::from(v))
         })
         .and_then(|()| {
             let v = ss_get16(&ss, SS_CLOSING_WAIT);
-            check(b"closing_wait", v == 3000, v as i64)
+            check(b"closing_wait", v == 3000, i64::from(v))
         })
         .and_then(|()| check(b"tiocsserial", s1 == 0, s1))
         .and_then(|()| {
@@ -551,7 +535,7 @@ const EBUSY: i64 = -16;
 /// /proc/ioports has `line` (at any depth)
 fn ioports_has(line: &[u8]) -> bool {
     let mut buf = [0u8; 4096];
-    let n = crate::helpers::read_file(b"/proc/ioports\0", &mut buf).max(0) as usize;
+    let n = crate::helpers::read_file(c"/proc/ioports", &mut buf).max(0) as usize;
     buf[..n].split(|&c| c == b'\n').any(|l| {
         let i = l.iter().take_while(|&&c| c == b' ').count();
         &l[i..] == line
@@ -565,15 +549,15 @@ fn test_serial_move() {
     if cfg!(target_arch = "aarch64") {
         return skip(NAME, b"no I/O ports");
     }
-    let path = b"/dev/ttyS1\0";
+    let path = c"/dev/ttyS1";
     let flags = O_RDWR | O_NOCTTY | O_NONBLOCK;
-    let fd = sys_open(path.as_ptr(), flags, 0);
+    let fd = sys_open(path, flags, 0);
     if fd < 0 {
         return report(NAME, false, fd);
     }
     let fd = fd as i32;
     let mut orig = [0u8; SS_SIZE];
-    let g = sys_ioctl(fd, TIOCGSERIAL, orig.as_mut_ptr() as u64);
+    let g = sys_ioctl(fd, TIOCGSERIAL, &mut orig);
     let at = |port: u32| {
         let mut w = orig;
         ss_set(&mut w, SS_PORT, port);
@@ -581,43 +565,43 @@ fn test_serial_move() {
     };
     let port_now = || {
         let mut ss = [0u8; SS_SIZE];
-        sys_ioctl(fd, TIOCGSERIAL, ss.as_mut_ptr() as u64);
+        sys_ioctl(fd, TIOCGSERIAL, &mut ss);
         i64::from(ss_get(&ss, SS_PORT))
     };
     let mut t = [0u8; 64];
     let x = b"x";
     // A second open: only the sole user may move it
-    let fd2 = sys_open(path.as_ptr(), flags, 0);
+    let fd2 = sys_open(path, flags, 0);
     let w = at(0x3e8);
-    let shared = sys_ioctl(fd, TIOCSSERIAL, w.as_ptr() as u64);
+    let shared = sys_ioctl(fd, TIOCSSERIAL, &w);
     if fd2 >= 0 {
         sys_close(fd2 as u64);
     }
     // port_high: the address's high half (Linux HIGH_BITS_OFFSET)
     let mut high = orig;
     ss_set(&mut high, SS_PORT_HIGH, 1);
-    let above = sys_ioctl(fd, TIOCSSERIAL, high.as_ptr() as u64);
+    let above = sys_ioctl(fd, TIOCSSERIAL, &high);
     let p0 = port_now();
     // No UART at 0x3e8
-    let nouart = sys_ioctl(fd, TIOCSSERIAL, w.as_ptr() as u64);
+    let nouart = sys_ioctl(fd, TIOCSSERIAL, &w);
     let p1 = port_now();
-    let wr1 = sys_write(fd as u64, x.as_ptr(), 1);
-    let tc1 = sys_ioctl(fd, TCGETS, t.as_mut_ptr() as u64);
+    let wr1 = sys_write(fd as u64, &x[..1]);
+    let tc1 = sys_ioctl(fd, TCGETS, &mut t);
     let moved = ioports_has(b"03e8-03ef : serial") && !ioports_has(b"02f8-02ff : serial");
     // ttyS0's registers
     let w = at(0x3f8);
-    let taken = sys_ioctl(fd, TIOCSSERIAL, w.as_ptr() as u64);
+    let taken = sys_ioctl(fd, TIOCSSERIAL, &w);
     let p2 = port_now();
     // Home again: up, the tty's I/O error stays
-    let back = sys_ioctl(fd, TIOCSSERIAL, orig.as_ptr() as u64);
-    let wr2 = sys_write(fd as u64, x.as_ptr(), 1);
+    let back = sys_ioctl(fd, TIOCSSERIAL, &orig);
+    let wr2 = sys_write(fd as u64, &x[..1]);
     let home = ioports_has(b"02f8-02ff : serial") && !ioports_has(b"03e8-03ef : serial");
     sys_close(fd as u64);
-    let fd = sys_open(path.as_ptr(), flags, 0);
+    let fd = sys_open(path, flags, 0);
     let (wr3, tc3) = if fd >= 0 {
         let r = (
-            sys_write(fd as u64, x.as_ptr(), 1),
-            sys_ioctl(fd as i32, TCGETS, t.as_mut_ptr() as u64),
+            sys_write(fd as u64, &x[..1]),
+            sys_ioctl(fd as i32, TCGETS, &mut t),
         );
         sys_close(fd as u64);
         r
@@ -644,25 +628,24 @@ fn test_serial_move() {
     report_r(NAME, r);
 }
 
-const TIOCSPGRP: u64 = 0x5410;
 const ENOTTY: i64 = -25;
 const SIG_BLOCK: i32 = 0;
 
 /// Block SIGHUP and SIGCONT; the pending set
 fn pending_sigs() -> u64 {
     let mut p = 0u64;
-    sys_rt_sigpending(&mut p as *mut u64 as u64, 8);
+    sys_rt_sigpending(&mut p);
     p
 }
 
 pub(super) fn block_hup_cont() {
     let m: u64 = 1 << (SIGHUP - 1) | 1 << (SIGCONT - 1);
-    sys_rt_sigprocmask(SIG_BLOCK, &m as *const u64 as u64, 0, 8);
+    sys_rt_sigprocmask(SIG_BLOCK, Some(&m), None);
 }
 
 /// The hangup test's tty, made the controlling tty of a new session
 pub(super) fn open_ctty() -> i64 {
-    sys_open(serial_port_path().as_ptr(), O_RDWR | O_NONBLOCK, 0)
+    sys_open(serial_port_path(), O_RDWR | O_NONBLOCK, 0)
 }
 
 /// In a new session: vhangup of the controlling tty. 0 or the failing
@@ -673,11 +656,7 @@ fn hangup_child() -> i32 {
     block_hup_cont();
     sys_setsid();
     let fd = open_ctty();
-    let fd2 = sys_open(
-        serial_port_path().as_ptr(),
-        O_RDWR | O_NOCTTY | O_NONBLOCK,
-        0,
-    );
+    let fd2 = sys_open(serial_port_path(), O_RDWR | O_NOCTTY | O_NONBLOCK, 0);
     if fd < 0 || fd2 < 0 {
         return 2;
     }
@@ -690,10 +669,10 @@ fn hangup_child() -> i32 {
         return 4;
     }
     let mut b = [0u8; 4];
-    if sys_read(fd as u64, b.as_mut_ptr(), 4) != 0 {
+    if sys_read(fd as u64, &mut b) != 0 {
         return 5;
     }
-    if sys_write(fd as u64, b.as_ptr(), 1) != EIO {
+    if sys_write(fd as u64, &b[..1]) != EIO {
         return 6;
     }
     let mut p = PollFd {
@@ -701,15 +680,15 @@ fn hangup_child() -> i32 {
         events: 0x145,
         revents: 0,
     };
-    if sys_poll(&mut p, 1, 0) != 1 || p.revents != 0x15d {
+    if sys_poll(core::slice::from_mut(&mut p), 0) != 1 || p.revents != 0x15d {
         return 7;
     }
     let mut t = [0u8; 64];
-    if sys_ioctl(fd, TCGETS, t.as_mut_ptr() as u64) != EIO {
+    if sys_ioctl(fd, TCGETS, &mut t) != EIO {
         return 8;
     }
     let pg = 1i32;
-    if sys_ioctl(fd, TIOCSPGRP, &pg as *const i32 as u64) != ENOTTY {
+    if sys_ioctl(fd, TIOCSPGRP, &pg) != ENOTTY {
         return 9;
     }
     if sys_fcntl(fd2, F_GETFL, 0) as u64 & O_ASYNC != 0 {
@@ -722,15 +701,11 @@ fn hangup_child() -> i32 {
     if pending_sigs() & want != want {
         return 12;
     }
-    if sys_open(b"/dev/tty\0".as_ptr(), O_RDWR, 0) != ENXIO {
+    if sys_open(c"/dev/tty", O_RDWR, 0) != ENXIO {
         return 13;
     }
-    let fd3 = sys_open(
-        serial_port_path().as_ptr(),
-        O_RDWR | O_NOCTTY | O_NONBLOCK,
-        0,
-    );
-    if fd3 < 0 || sys_ioctl(fd3 as i32, TCGETS, t.as_mut_ptr() as u64) != 0 {
+    let fd3 = sys_open(serial_port_path(), O_RDWR | O_NOCTTY | O_NONBLOCK, 0);
+    if fd3 < 0 || sys_ioctl(fd3 as i32, TCGETS, &mut t) != 0 {
         return 14;
     }
     0
@@ -752,14 +727,14 @@ fn hangup_exit_leader(res: i32) -> i32 {
         return 2;
     }
     let mut ready = [0i32; 2];
-    if sys_pipe(ready.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut ready) != 0 {
         return 3;
     }
     let leader = sys_getpid();
     let pid = sys_fork();
     if pid == 0 {
         block_hup_cont();
-        sys_write(ready[1] as u64, b"r".as_ptr(), 1);
+        sys_write(ready[1] as u64, b"r");
         // Until the leader is gone (reparented)
         for _ in 0..500 {
             if sys_getppid() != leader {
@@ -767,7 +742,7 @@ fn hangup_exit_leader(res: i32) -> i32 {
             }
             crate::helpers::msleep(10);
         }
-        let step: u8 = if sys_write(fd as u64, b"x".as_ptr(), 1) != EIO {
+        let step: u8 = if sys_write(fd as u64, b"x") != EIO {
             1
         } else if pending_sigs() & 1 << (SIGHUP - 1) == 0 {
             2
@@ -780,21 +755,21 @@ fn hangup_exit_leader(res: i32) -> i32 {
         let mut out = [0u8; 5];
         out[..4].copy_from_slice(&me.to_ne_bytes());
         out[4] = step;
-        sys_write(res as u64, out.as_ptr(), 5);
+        sys_write(res as u64, &out);
         sys_exit(0);
     }
     if pid < 0 {
         return 4;
     }
     let mut b = [0u8; 1];
-    sys_read(ready[0] as u64, b.as_mut_ptr(), 1);
+    sys_read(ready[0] as u64, &mut b);
     0
 }
 
 fn test_hangup_exit() {
     const NAME: &[u8] = b"TTY_HANGUP_EXIT";
     let mut res = [0i32; 2];
-    if sys_pipe(res.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut res) != 0 {
         return report(NAME, false, -1);
     }
     let pid = sys_fork();
@@ -804,13 +779,13 @@ fn test_hangup_exit() {
     }
     sys_close(res[1] as u64);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let mut out = [0u8; 5];
-    let n = sys_read(res[0] as u64, out.as_mut_ptr(), 5);
+    let n = sys_read(res[0] as u64, &mut out);
     sys_close(res[0] as u64);
     if n == 5 {
         let member = i32::from_ne_bytes([out[0], out[1], out[2], out[3]]);
-        sys_wait4(member as i64, &mut st, 0, 0);
+        sys_wait4(i64::from(member), Some(&mut st), 0, None);
     }
     let r = check(b"leader", st & 0x7f == 0, i64::from(st))
         .and_then(|()| check(b"report", n == 5, n))
@@ -820,7 +795,7 @@ fn test_hangup_exit() {
 
 /// /dev/tty opens (the caller has a controlling tty): 0, or -errno
 pub(super) fn dev_tty() -> i64 {
-    let fd = sys_open(b"/dev/tty\0".as_ptr(), O_RDWR | O_NONBLOCK, 0);
+    let fd = sys_open(c"/dev/tty", O_RDWR | O_NONBLOCK, 0);
     if fd >= 0 {
         sys_close(fd as u64);
         return 0;
@@ -836,7 +811,7 @@ fn ctty_proc_child() -> i32 {
     block_hup_cont();
     sys_setsid();
     let mut go = [0i32; 2];
-    if sys_pipe(go.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut go) != 0 {
         return 2;
     }
     let early = sys_fork();
@@ -844,7 +819,7 @@ fn ctty_proc_child() -> i32 {
         // Its parent's end only: a read ends if the parent dies
         sys_close(go[1] as u64);
         let mut b = [0u8; 1];
-        sys_read(go[0] as u64, b.as_mut_ptr(), 1);
+        sys_read(go[0] as u64, &mut b);
         sys_exit(if dev_tty() == ENXIO { 0 } else { 1 });
     }
     sys_close(go[0] as u64);
@@ -852,14 +827,14 @@ fn ctty_proc_child() -> i32 {
     if fd < 0 || early < 0 {
         return 3;
     }
-    sys_write(go[1] as u64, b"g".as_ptr(), 1);
+    sys_write(go[1] as u64, b"g");
     let mut st = 0i32;
-    sys_wait4(early, &mut st, 0, 0);
+    sys_wait4(early, Some(&mut st), 0, None);
     if st != 0 {
         return 4;
     }
     let late = in_child(|| {
-        let fd = sys_open(b"/dev/tty\0".as_ptr(), O_RDWR | O_NONBLOCK, 0);
+        let fd = sys_open(c"/dev/tty", O_RDWR | O_NONBLOCK, 0);
         if fd < 0 {
             return 1;
         }
@@ -894,7 +869,7 @@ fn old_pgrp_leader(res: i32) -> i32 {
     sys_setsid();
     let fd = open_ctty();
     let (mut ready, mut hung) = ([0i32; 2], [0i32; 2]);
-    if fd < 0 || sys_pipe(ready.as_mut_ptr()) != 0 || sys_pipe(hung.as_mut_ptr()) != 0 {
+    if fd < 0 || sys_pipe(&mut ready) != 0 || sys_pipe(&mut hung) != 0 {
         return 2;
     }
     let leader = sys_getpid();
@@ -904,10 +879,10 @@ fn old_pgrp_leader(res: i32) -> i32 {
         sys_close(ready[0] as u64);
         sys_close(hung[1] as u64);
         let mut b = [0u8; 1];
-        sys_write(ready[1] as u64, b"r".as_ptr(), 1);
-        sys_read(hung[0] as u64, b.as_mut_ptr(), 1);
+        sys_write(ready[1] as u64, b"r");
+        sys_read(hung[0] as u64, &mut b);
         let mut step: u8 = if pending_sigs() & HUP_CONT != 0 { 1 } else { 0 };
-        sys_write(ready[1] as u64, b"c".as_ptr(), 1);
+        sys_write(ready[1] as u64, b"c");
         for _ in 0..500 {
             if sys_getppid() != leader {
                 break;
@@ -921,7 +896,7 @@ fn old_pgrp_leader(res: i32) -> i32 {
         let mut out = [0u8; 5];
         out[..4].copy_from_slice(&me.to_ne_bytes());
         out[4] = step;
-        sys_write(res as u64, out.as_ptr(), 5);
+        sys_write(res as u64, &out);
         sys_exit(0);
     }
     if pid < 0 {
@@ -930,12 +905,12 @@ fn old_pgrp_leader(res: i32) -> i32 {
     sys_close(ready[1] as u64);
     sys_close(hung[0] as u64);
     let mut b = [0u8; 1];
-    sys_read(ready[0] as u64, b.as_mut_ptr(), 1);
+    sys_read(ready[0] as u64, &mut b);
     let v = sys_vhangup();
     let gone = dev_tty();
-    sys_write(hung[1] as u64, b"h".as_ptr(), 1);
+    sys_write(hung[1] as u64, b"h");
     // Exit only once the member has looked
-    sys_read(ready[0] as u64, b.as_mut_ptr(), 1);
+    sys_read(ready[0] as u64, &mut b);
     if v != 0 {
         4
     } else if gone != ENXIO {
@@ -950,7 +925,7 @@ fn old_pgrp_leader(res: i32) -> i32 {
 fn test_old_pgrp() {
     const NAME: &[u8] = b"TTY_OLD_PGRP";
     let mut res = [0i32; 2];
-    if sys_pipe(res.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut res) != 0 {
         return report(NAME, false, -1);
     }
     let pid = sys_fork();
@@ -960,14 +935,14 @@ fn test_old_pgrp() {
     }
     sys_close(res[1] as u64);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let mut out = [0u8; 5];
-    let n = sys_read(res[0] as u64, out.as_mut_ptr(), 5);
+    let n = sys_read(res[0] as u64, &mut out);
     sys_close(res[0] as u64);
     if n == 5 {
         let m = i32::from_ne_bytes([out[0], out[1], out[2], out[3]]);
         let mut st2 = 0i32;
-        sys_wait4(m as i64, &mut st2, 0, 0);
+        sys_wait4(i64::from(m), Some(&mut st2), 0, None);
     }
     let r = check(b"leader", st == 0, i64::from(st))
         .and_then(|()| check(b"report", n == 5, n))
@@ -994,34 +969,36 @@ pub(super) fn in_child(f: fn() -> i32) -> i64 {
         return -1;
     }
     let mut st = 0i32;
-    if sys_wait4(pid, &mut st, 0, 0) != pid || st & 0x7f != 0 {
+    if sys_wait4(pid, Some(&mut st), 0, None) != pid || st & 0x7f != 0 {
         return -1;
     }
-    ((st >> 8) & 0xff) as i64
+    i64::from((st >> 8) & 0xff)
 }
 
 fn test_noctty_enxio() {
     let code = in_child(|| {
         sys_setsid();
-        let fd = sys_open(b"/dev/tty\0".as_ptr(), O_RDWR, 0);
+        let fd = sys_open(c"/dev/tty", O_RDWR, 0);
         if fd == ENXIO { 0 } else { 1 }
     });
     report(b"TTY_NOCTTY_ENXIO", code == 0, code);
 }
 
 fn test_ioctl_efault() {
-    let fd = sys_open(b"/dev/console\0".as_ptr(), O_RDWR | O_NOCTTY, 0);
+    let fd = sys_open(c"/dev/console", O_RDWR | O_NOCTTY, 0);
     if fd < 0 {
         return report(b"TTY_IOCTL_EFAULT", false, fd);
     }
     let fd = fd as i32;
     // Null and an unmapped address
     let r = [
-        sys_ioctl(fd, TIOCGWINSZ, 0),
-        sys_ioctl(fd, TIOCGWINSZ, 8),
-        sys_ioctl(fd, TIOCSWINSZ, 8),
-        sys_ioctl(fd, TCGETS, 8),
-    ];
+        (TIOCGWINSZ.nr(), 0),
+        (TIOCGWINSZ.nr(), 8),
+        (TIOCSWINSZ.nr(), 8),
+        (TCGETS.nr(), 8),
+    ]
+    // SAFETY: nothing is mapped there for the kernel to write
+    .map(|(nr, p)| unsafe { syscall6(SYS_IOCTL, fd as u64, nr, p, 0, 0, 0) });
     sys_close(fd as u64);
     let bad = r.iter().copied().find(|&e| e != EFAULT);
     report(b"TTY_IOCTL_EFAULT", bad.is_none(), bad.unwrap_or(0));
@@ -1029,11 +1006,11 @@ fn test_ioctl_efault() {
 
 /// The serial tty (Linux names: ttyS0 on x86, ttyAMA0 on arm64)
 fn open_serial(flags: u32) -> i64 {
-    let fd = sys_open(b"/dev/ttyS0\0".as_ptr(), flags, 0);
+    let fd = sys_open(c"/dev/ttyS0", flags, 0);
     if fd >= 0 {
         return fd;
     }
-    sys_open(b"/dev/ttyAMA0\0".as_ptr(), flags, 0)
+    sys_open(c"/dev/ttyAMA0", flags, 0)
 }
 
 fn test_sigwinch() {
@@ -1056,17 +1033,17 @@ fn test_sigwinch() {
         let fd = fd as i32;
         let set: u64 = 1 << (SIGWINCH - 1);
         let block = set | 1 << (SIGHUP - 1) | 1 << (SIGCONT - 1);
-        sys_rt_sigprocmask(0, &block as *const u64 as u64, 0, 8);
+        sys_rt_sigprocmask(0, Some(&block), None);
         let mut ws = [0u16; 4];
-        if sys_ioctl(fd, TIOCGWINSZ, ws.as_mut_ptr() as u64) != 0 {
+        if sys_ioctl(fd, TIOCGWINSZ, &mut ws) != 0 {
             return 3;
         }
         let old = ws;
         ws[0] = ws[0].wrapping_add(1);
-        let r = sys_ioctl(fd, TIOCSWINSZ, ws.as_ptr() as u64);
+        let r = sys_ioctl(fd, TIOCSWINSZ, &ws);
         let mut pending: u64 = 0;
-        sys_rt_sigpending(&mut pending as *mut u64 as u64, 8);
-        sys_ioctl(fd, TIOCSWINSZ, old.as_ptr() as u64);
+        sys_rt_sigpending(&mut pending);
+        sys_ioctl(fd, TIOCSWINSZ, &old);
         sys_ioctl(fd, TIOCNOTTY, 0);
         if r != 0 {
             4
@@ -1099,7 +1076,7 @@ fn test_read_nonblock() {
         return skip(b"TTY_READ_NONBLOCK", b"no serial tty");
     }
     let mut b = [0u8; 16];
-    let r = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
+    let r = sys_read(fd as u64, &mut b);
     sys_close(fd as u64);
     if host_io_error(r) {
         return skip(b"TTY_READ_NONBLOCK", b"host serial tty I/O error");
@@ -1117,7 +1094,7 @@ fn test_poll_idle() {
         events: POLLIN,
         revents: 0,
     };
-    let r = sys_poll(&mut p, 1, 0);
+    let r = sys_poll(core::slice::from_mut(&mut p), 0);
     sys_close(fd as u64);
     report(b"TTY_POLL_IDLE", r == 0, r);
 }
@@ -1127,12 +1104,12 @@ fn test_read_eintr() {
     if fd < 0 {
         return skip(b"TTY_READ_EINTR", b"no serial tty");
     }
-    sigaction(SIGALRM, on_sig as *const () as u64, 0);
+    sigaction(SIGALRM, SigAction::new(on_sig, 0));
     alarm(1);
     let mut b = [0u8; 16];
-    let r = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
+    let r = sys_read(fd as u64, &mut b);
     alarm(0);
-    sigaction(SIGALRM, SIG_DFL, 0);
+    sigaction(SIGALRM, SigAction::DFL.with(SA_RESTORER));
     sys_close(fd as u64);
     if host_io_error(r) {
         return skip(b"TTY_READ_EINTR", b"host serial tty I/O error");
@@ -1153,24 +1130,30 @@ fn now_sec() -> i64 {
 /// A write of `fd` from an unmapped buffer: EFAULT once the tty's
 /// write lock is held, with nothing written to the console
 fn write_fault(fd: i64) -> i64 {
-    sys_write(fd as u64, 8 as *const u8, 4096)
+    // SAFETY: nothing is mapped there: the kernel refuses it
+    sys_write(fd as u64, unsafe { Span::new(8 as *mut u8, 4096) })
 }
 
-/// A child loops writes to the console that fault inside the write
-/// lock (Linux tty_write_lock: trylock, EAGAIN under O_NDELAY); an
-/// O_NONBLOCK writer of the same tty sees it held at some point.
-/// Without the lock two writers interleave inside one write
+/// A child's write sleeps for room, holding the write lock, as output is
+/// stopped (nothing may print meanwhile): an O_NONBLOCK writer gets
+/// EAGAIN before its buffer is looked at (Linux tty_write_lock:
+/// trylock under O_NDELAY). Without the lock two writers interleave
+/// inside one write
 fn test_write_atomic() {
     const NAME: &[u8] = b"TTY_WRITE_ATOMIC";
     let flags = O_WRONLY | O_NOCTTY;
-    let fd = sys_open(b"/dev/console\0".as_ptr(), flags, 0);
-    let nb = sys_open(b"/dev/console\0".as_ptr(), flags | O_NONBLOCK, 0);
+    let fd = sys_open(c"/dev/console", flags, 0);
+    let nb = sys_open(c"/dev/console", flags | O_NONBLOCK, 0);
     if fd < 0 || nb < 0 {
         return report(NAME, false, fd.min(nb));
     }
+    sys_ioctl(fd as i32, TCSBRK, 1);
+    sys_ioctl(fd as i32, TCXONC, TCOOFF);
     let pid = sys_fork();
     if pid == 0 {
-        while write_fault(fd) == EFAULT {}
+        // More than the UART's queue takes (flushed below)
+        let buf = [b' '; 1024];
+        while sys_write(fd as u64, &buf) > 0 {}
         sys_exit(1);
     }
     let end = now_sec() + 10;
@@ -1181,8 +1164,10 @@ fn test_write_atomic() {
     let mut st = 0i32;
     if pid > 0 {
         sys_kill(pid, SIGKILL);
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
     }
+    sys_ioctl(fd as i32, TCFLSH, TCOFLUSH);
+    sys_ioctl(fd as i32, TCXONC, TCOON);
     sys_close(fd as u64);
     sys_close(nb as u64);
     let child_ok = pid > 0 && st & 0x7f == SIGKILL as i32;
@@ -1201,7 +1186,7 @@ fn alarm(sec: i64) {
             tv_usec: 0,
         },
     };
-    sys_setitimer(0, &it, core::ptr::null_mut());
+    sys_setitimer(0, Some(&it), None);
 }
 
 /// The Linux reference's arm64 PL011 (QEMU output to a file, no input)

@@ -3,14 +3,13 @@
 //! intact by default (IP_PMTUDISC_WANT), EMSGSIZE with DF modes;
 //! IP_MTU of a connected socket.
 
-use hk_syscall::{AF_INET, SOCK_DGRAM, sys_ioctl, sys_socket};
+use hk_syscall::{
+    AF_INET, IP_MTU, IP_MTU_DISCOVER, SIOCSIFMTU, SO_RCVBUF, SOCK_DGRAM, sys_ioctl, sys_socket,
+};
 
 use crate::harness::T;
 use crate::net::sk::*;
 
-const SIOCSIFMTU: u64 = 0x8922;
-const IP_MTU_DISCOVER: i32 = 10;
-const IP_MTU: i32 = 14;
 const IP_PMTUDISC_DONT: i32 = 0;
 const IP_PMTUDISC_WANT: i32 = 1;
 const IP_PMTUDISC_DO: i32 = 2;
@@ -34,7 +33,7 @@ pub fn set_mtu(name: &[u8], mtu: i32) -> i64 {
     ifr[..name.len()].copy_from_slice(name);
     ifr[16..20].copy_from_slice(&mtu.to_ne_bytes());
     let fd = sys_socket(AF_INET, SOCK_DGRAM, 0);
-    let r = sys_ioctl(fd as i32, SIOCSIFMTU, ifr.as_mut_ptr() as u64);
+    let r = sys_ioctl(fd as i32, SIOCSIFMTU, &mut ifr);
     close(fd as i32);
     r
 }
@@ -50,7 +49,7 @@ fn test_reassembly() {
     let mut t = T::new(b"FRAG_REASSEMBLY");
     let (a, _) = udp_lo();
     let (b, pb) = udp_lo();
-    setint(b, SOL_SOCKET, SO_RCVBUF, 1 << 20);
+    setint(b, SO_RCVBUF, 1 << 20);
     let mut out = [0u8; 65507];
     let mut inb = [0u8; 65536];
     for (len, seed) in [(8192usize, 3u8), (1473, 5), (65507, 9)] {
@@ -75,8 +74,8 @@ fn test_df_modes() {
     let mut inb = [0u8; 4096];
     t.eq(
         b"default",
-        getint(a, SOL_IP, IP_MTU_DISCOVER).1 as i64,
-        IP_PMTUDISC_WANT as i64,
+        i64::from(getint(a, IP_MTU_DISCOVER).1),
+        i64::from(IP_PMTUDISC_WANT),
     );
     for (mode, want) in [
         (IP_PMTUDISC_DO, EMSGSIZE),
@@ -84,17 +83,17 @@ fn test_df_modes() {
         (IP_PMTUDISC_DONT, 2000),
         (IP_PMTUDISC_WANT, 2000),
     ] {
-        setint(a, SOL_IP, IP_MTU_DISCOVER, mode);
+        setint(a, IP_MTU_DISCOVER, mode);
         t.eq(b"send", send_to(a, &data, LO, pb, 0), want);
         if want > 0 {
             t.eq(b"recv", recv(b, &mut inb, MSG_DONTWAIT), want);
         }
     }
     // A datagram that fits goes out even with DO
-    setint(a, SOL_IP, IP_MTU_DISCOVER, IP_PMTUDISC_DO);
+    setint(a, IP_MTU_DISCOVER, IP_PMTUDISC_DO);
     t.eq(b"fits", send_to(a, &data[..1400], LO, pb, 0), 1400);
     t.eq(b"recv fits", recv(b, &mut inb, MSG_DONTWAIT), 1400);
-    t.eq(b"bad mode", setint(a, SOL_IP, IP_MTU_DISCOVER, 6), EINVAL);
+    t.eq(b"bad mode", setint(a, IP_MTU_DISCOVER, 6), EINVAL);
     close(a);
     close(b);
     t.done();
@@ -104,11 +103,11 @@ fn test_df_modes() {
 fn test_ip_mtu() {
     let mut t = T::new(b"FRAG_IP_MTU");
     let (a, _) = udp_lo();
-    t.eq(b"unconnected", getint(a, SOL_IP, IP_MTU).0, ENOTCONN);
+    t.eq(b"unconnected", getint(a, IP_MTU).0, ENOTCONN);
     let (b, pb) = udp_lo();
     connect(a, LO, pb);
-    let (r, v) = getint(a, SOL_IP, IP_MTU);
-    t.ok(b"connected", r == 0 && v == 1500, v as i64);
+    let (r, v) = getint(a, IP_MTU);
+    t.ok(b"connected", r == 0 && v == 1500, i64::from(v));
     close(a);
     close(b);
     t.done();

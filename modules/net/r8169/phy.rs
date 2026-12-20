@@ -12,6 +12,28 @@ use crate::regs::{
     misc, mtps, ocp, phyar, phystat, rcr, reg, tcr,
 };
 
+/// Every multicast frame
+pub const MC_ALL: [u32; 2] = [0xFFFF_FFFF, 0xFFFF_FFFF];
+
+/// The hash filter for the groups `mc` (Linux rtl_set_rx_mode): the top
+/// six bits of the address's CRC choose the bit (ether_crc)
+pub fn mc_filter(mc: &[[u8; 6]]) -> [u32; 2] {
+    let mut f = [0u32; 2];
+    for a in mc {
+        let mut crc = u32::MAX;
+        for bit in a
+            .iter()
+            .flat_map(|b| (0..8).map(move |i| u32::from(b >> i) & 1))
+        {
+            let x = (crc >> 31) ^ bit;
+            crc = (crc << 1) ^ (x * 0x04C1_1DB7);
+        }
+        let n = crc >> 26;
+        f[(n >> 5) as usize] |= 1 << (n & 31);
+    }
+    f
+}
+
 /// Link state decoded from `PHYstatus` (`0x6C`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkInfo {
@@ -28,6 +50,8 @@ pub struct HwState {
     pub cp_cmd: u16,
     pub irq_mask: u16,
     pub promisc: bool,
+    /// The multicast hash filter, as Linux counts its bits
+    pub mc_filter: [u32; 2],
     // Firmware callbacks cannot return errors. Latch MDIO failures until
     // initialization finishes so a later successful read cannot hide one.
     phy_failed: bool,
@@ -52,6 +76,7 @@ impl HwState {
             cp_cmd,
             irq_mask: default_irq_mask(mac_version),
             promisc: false,
+            mc_filter: MC_ALL,
             phy_failed: false,
         }
     }
@@ -679,7 +704,7 @@ impl HwState {
         }
         io.write32(reg::TCR, tcr_val);
 
-        self.apply_rx_mode(io, [0xFFFF_FFFF, 0xFFFF_FFFF]);
+        self.apply_rx_mode(io, self.mc_filter);
     }
 
     /// Program multicast filter `MAR0..7` and `RCR` packet-acceptance bits.
@@ -692,7 +717,10 @@ impl HwState {
         io.write32(reg::MAR4, mar4);
         io.write32(reg::MAR0, mar0);
 
-        let mut rx_mode = rcr::ACCEPT_BROADCAST | rcr::ACCEPT_MY_PHYS | rcr::ACCEPT_MULTICAST;
+        let mut rx_mode = rcr::ACCEPT_BROADCAST | rcr::ACCEPT_MY_PHYS;
+        if mc_filter != [0, 0] {
+            rx_mode |= rcr::ACCEPT_MULTICAST;
+        }
         if self.promisc {
             rx_mode |= rcr::ACCEPT_ALL_PHYS;
         }

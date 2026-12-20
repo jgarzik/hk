@@ -11,9 +11,9 @@ use core::sync::atomic::Ordering;
 
 use crate::net::dev::Tap;
 use crate::net::ethernet::ETH_HLEN;
-use crate::net::filter::Ctx;
 use crate::net::msg::SendMsg;
 use crate::net::skb::{NET_SKB_PAD, SkBuff};
+use crate::net::sockcm::SockCm;
 use crate::net::socket::AF_PACKET;
 use crate::util::error::KernelError;
 
@@ -83,22 +83,7 @@ impl PacketSock {
         let mut snap = t.frame.len();
         let filter = self.sk.filter.read().clone();
         if let Some(f) = filter {
-            let ifindex = t.dev.ifindex();
-            let res = f.run(&Ctx {
-                data: t.frame,
-                frame: t.frame,
-                net_off: ETH_HLEN,
-                protocol: proto,
-                pkt_type: t.pkt_type.num(),
-                ifindex,
-                ingress_ifindex: if t.pkt_type == crate::net::ethernet::PktType::Outgoing {
-                    0
-                } else {
-                    ifindex
-                },
-                hatype: t.dev.link().dev_type,
-                ..Default::default()
-            });
+            let res = f.run(&t.filter_ctx(t.frame, proto));
             if res == 0 {
                 return;
             }
@@ -114,8 +99,11 @@ impl PacketSock {
             dev_name(&t.dev.name()),
             t.frame.len(),
         );
-        let Some(skb) = frame_skb(&t.frame[..snap], cb, self.sk.drops.load(Ordering::Relaxed))
-        else {
+        let Some(skb) = frame_skb(
+            t.frame.first(snap),
+            cb,
+            self.sk.drops.load(Ordering::Relaxed),
+        ) else {
             self.sk.drops.fetch_add(1, Ordering::Relaxed);
             return;
         };
@@ -147,20 +135,28 @@ impl PacketSock {
         if len > mtu + ETH_HLEN + VLAN_HLEN {
             return Err(KernelError::MessageTooLong);
         }
+        // Linux sock_wmalloc: no waiting
+        if !self.sk.wmem_room() {
+            return Err(KernelError::NoBufferSpace);
+        }
         let data = m.data.take(len)?;
         // dev_validate_header: a whole Ethernet header
         if len < ETH_HLEN {
             return Err(KernelError::InvalidArgument);
         }
-        if len > mtu + ETH_HLEN && !super::extra_vlan_allowed(&data) {
+        if len > mtu + ETH_HLEN && !super::extra_vlan_allowed(&dev, &data) {
             return Err(KernelError::MessageTooLong);
         }
+        let sockc = SockCm::parse(&self.sk, &m.control)?;
         let mut skb = SkBuff::alloc(NET_SKB_PAD, len, crate::mm::page_alloc::Gfp::KERNEL)
             .ok_or(KernelError::NoBufferSpace)?;
         skb.put_slice(&data).ok_or(KernelError::NoBufferSpace)?;
         skb.protocol = crate::net::ethernet::EtherType::from_be(proto);
         skb.dev = Some(Arc::clone(&dev));
         skb.owner = self.id();
+        skb.mark = sockc.mark;
+        skb.priority = sockc.priority;
+        skb.set_owner_w(self.arc()?);
         crate::net::dev::dev_queue_xmit(skb)?;
         Ok(len)
     }

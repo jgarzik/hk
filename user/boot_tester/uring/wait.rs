@@ -12,23 +12,28 @@
 //!   signal it blocks waits for the return, then is delivered)
 
 use core::sync::atomic::{AtomicU32, Ordering};
+use hk_syscall::IoUringSqe;
+use hk_syscall::{GeteventsArg, SYS_IO_URING_ENTER, syscall6};
+use hk_syscall::{SigAction, SigInfo};
 
-use super::{Ring, sqe};
+use super::Ring;
 use crate::harness::{R, check, report_r};
 use crate::helpers::msleep;
-use crate::signal::signals::restorer_addr;
 use hk_syscall::{
     CLOCK_MONOTONIC, IORING_ENTER_EXT_ARG, IORING_ENTER_GETEVENTS, IORING_OP_NOP, ITIMER_REAL,
-    ITimerVal, SA_RESTORER, SA_SIGINFO, SIG_DFL, SIGALRM, Timespec, Timeval, sys_clock_gettime,
-    sys_exit, sys_fork, sys_io_uring_enter, sys_rt_sigaction, sys_setitimer, sys_wait4,
+    ITimerVal, SA_RESTORER, SA_SIGINFO, SIGALRM, Timespec, Timeval, sys_clock_gettime, sys_exit,
+    sys_fork, sys_rt_sigaction, sys_setitimer, sys_wait4,
 };
 
 const EINTR: i64 = -4;
 const EINVAL: i64 = -22;
 const ETIME: i64 = -62;
 
+/// A test and its name
+type Case = (&'static [u8], fn() -> R);
+
 pub fn run_tests() {
-    let cases: [(&[u8], fn() -> R); 5] = [
+    let cases: [Case; 5] = [
         (b"IO_URING_WAIT_WAKE", wake),
         (b"IO_URING_WAIT_TIMEOUT", timeout),
         (b"IO_URING_WAIT_ARGSZ", argsz),
@@ -38,15 +43,6 @@ pub fn run_tests() {
     for (name, t) in cases {
         report_r(name, t());
     }
-}
-
-/// struct io_uring_getevents_arg
-#[repr(C)]
-struct GeteventsArg {
-    sigmask: u64,
-    sigmask_sz: u32,
-    pad: u32,
-    ts: u64,
 }
 
 pub fn now_ms() -> i64 {
@@ -66,27 +62,12 @@ fn wait_ext(r: &Ring, min: u32, ms: i64, mask: u64) -> i64 {
         tv_nsec: (ms % 1000) * 1_000_000,
     };
     let arg = GeteventsArg {
-        sigmask: if mask != 0 {
-            &mask as *const u64 as u64
-        } else {
-            0
-        },
+        sigmask: (mask != 0).then_some(&mask),
         sigmask_sz: 8,
         pad: 0,
-        ts: if ms != 0 {
-            &ts as *const Timespec as u64
-        } else {
-            0
-        },
+        ts: (ms != 0).then_some(&ts),
     };
-    sys_io_uring_enter(
-        r.fd as u32,
-        0,
-        min,
-        IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
-        &arg as *const GeteventsArg as u64,
-        core::mem::size_of::<GeteventsArg>(),
-    )
+    r.enter_arg(0, min, IORING_ENTER_GETEVENTS, Some(&arg))
 }
 
 fn ring() -> Result<Ring, (&'static [u8], i64)> {
@@ -95,7 +76,7 @@ fn ring() -> Result<Ring, (&'static [u8], i64)> {
 
 fn reap(pid: i64) {
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
 }
 
 fn wake() -> R {
@@ -104,7 +85,7 @@ fn wake() -> R {
     if pid == 0 {
         // The child's copy of the ring maps the same pages
         msleep(50);
-        r.push(sqe(IORING_OP_NOP, -1, 0, 0, 0, 42));
+        r.push(IoUringSqe::new(IORING_OP_NOP, -1, 42));
         r.enter(1, 0, 0);
         sys_exit(0);
     }
@@ -128,53 +109,31 @@ fn timeout() -> R {
 
 fn argsz() -> R {
     let r = ring()?;
-    let arg = GeteventsArg {
-        sigmask: 0,
-        sigmask_sz: 0,
-        pad: 0,
-        ts: 0,
-    };
-    let n = sys_io_uring_enter(
-        r.fd as u32,
-        0,
-        1,
-        IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
-        &arg as *const GeteventsArg as u64,
-        16,
-    );
+    let arg = GeteventsArg::default();
+    let flags = u64::from(IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG);
+    let (fd, at) = (r.fd as u64, &raw const arg as u64);
+    // SAFETY: a live argument, nothing submitted
+    let n = unsafe { syscall6(SYS_IO_URING_ENTER, fd, 0, 1, flags, at, 16) };
     check(b"result", n == EINVAL, n)
 }
 
 /// SIGALRM handler runs
 static CAUGHT: AtomicU32 = AtomicU32::new(0);
 
-extern "C" fn on_alrm(_s: i32, _i: *const u8, _u: *const u8) {
+extern "C" fn on_alrm(_s: i32, _i: &SigInfo, _u: *mut u8) {
     // load+store, not fetch_add: RMW atomics on aarch64 need libc's getauxval
     CAUGHT.store(CAUGHT.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
-}
-
-#[repr(C)]
-struct SigAct {
-    handler: u64,
-    flags: u64,
-    restorer: u64,
-    mask: u64,
 }
 
 /// Catch SIGALRM (`on`) or back to SIG_DFL
 fn catch(on: bool) {
     CAUGHT.store(0, Ordering::Relaxed);
-    let act = SigAct {
-        handler: if on {
-            on_alrm as *const () as u64
-        } else {
-            SIG_DFL
-        },
-        flags: SA_SIGINFO | SA_RESTORER,
-        restorer: restorer_addr(),
-        mask: 0,
+    let act = if on {
+        SigAction::info(on_alrm, 0)
+    } else {
+        SigAction::DFL.with(SA_SIGINFO | SA_RESTORER)
     };
-    sys_rt_sigaction(SIGALRM, &act as *const SigAct as u64, 0, 8);
+    sys_rt_sigaction(SIGALRM, Some(&act), None);
 }
 
 /// Wait `ms` (0: none) with `mask` while a timer sends SIGALRM after
@@ -189,7 +148,7 @@ fn signalled(ms: i64, mask: u64) -> Result<(i64, u32), (&'static [u8], i64)> {
             tv_usec: 50_000,
         },
     };
-    let t = sys_setitimer(ITIMER_REAL, &it, core::ptr::null_mut());
+    let t = sys_setitimer(ITIMER_REAL, Some(&it), None);
     let n = wait_ext(&r, 1, ms, mask);
     let caught = CAUGHT.load(Ordering::Relaxed);
     catch(false);

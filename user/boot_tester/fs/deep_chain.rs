@@ -26,7 +26,7 @@ pub fn run_tests() {
         sys_exit(chain() as u64);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     report_step(
         b"DEEP_CHAIN",
         i64::from(st >> 8) + i64::from(st & 0x7f) * 100,
@@ -35,11 +35,11 @@ pub fn run_tests() {
 
 /// The test, in a child (its cwd moves): 0, or the failed step
 fn chain() -> i32 {
-    let d = b"d\0".as_ptr();
-    if sys_chdir(b"/\0".as_ptr()) != 0 || sys_mkdir(b"dchain\0".as_ptr(), 0o755) != 0 {
+    let d = c"d";
+    if sys_chdir(c"/") != 0 || sys_mkdir(c"dchain", 0o755) != 0 {
         return 1;
     }
-    if sys_chdir(b"dchain\0".as_ptr()) != 0 {
+    if sys_chdir(c"dchain") != 0 {
         return 2;
     }
     let depth = if crate::helpers::host_mode() {
@@ -53,19 +53,19 @@ fn chain() -> i32 {
         }
     }
     let mut buf = [0u8; 4096];
-    if sys_getcwd(buf.as_mut_ptr(), buf.len()) != ENAMETOOLONG {
+    if sys_getcwd(&mut buf) != ENAMETOOLONG {
         return 4;
     }
-    let fd = sys_open(b".\0".as_ptr(), O_RDONLY | O_DIRECTORY, 0);
+    let fd = sys_open(c".", O_RDONLY | O_DIRECTORY, 0);
     if fd < 0 {
         return 5;
     }
     for _ in 0..depth {
-        if sys_chdir(b"..\0".as_ptr()) != 0 || sys_rmdir(d) != 0 {
+        if sys_chdir(c"..") != 0 || sys_rmdir(d) != 0 {
             return 6;
         }
     }
-    if sys_chdir(b"..\0".as_ptr()) != 0 || sys_rmdir(b"dchain\0".as_ptr()) != 0 {
+    if sys_chdir(c"..") != 0 || sys_rmdir(c"dchain") != 0 {
         return 7;
     }
     sys_close(fd as u64);

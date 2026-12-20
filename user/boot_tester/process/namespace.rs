@@ -7,6 +7,8 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{linux_at_least, print, print_num, println};
+use crate::path::Path;
+use core::ffi::CStr;
 use hk_syscall::{
     CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS, O_CREAT, O_RDONLY,
     O_WRONLY, Stat, UtsName, sys_chdir, sys_close, sys_exit, sys_fork, sys_mkdir, sys_mount,
@@ -54,7 +56,7 @@ fn in_child(name: &[u8], f: fn() -> i32) {
         sys_exit(f() as u64);
     }
     let mut ws: i32 = 0;
-    if pid < 0 || sys_wait4(pid, &mut ws, 0, 0) != pid {
+    if pid < 0 || sys_wait4(pid, Some(&mut ws), 0, None) != pid {
         fail_num(b":FAIL fork/wait ", pid);
         return;
     }
@@ -64,9 +66,9 @@ fn in_child(name: &[u8], f: fn() -> i32) {
     } else {
         print(b":FAIL step ");
         print_num(if ws & 0x7f != 0 {
-            -(ws as i64 & 0x7f)
+            -(i64::from(ws) & 0x7f)
         } else {
-            st as i64
+            i64::from(st)
         });
         println(b"");
     }
@@ -82,57 +84,53 @@ fn rootfs_ret() -> i64 {
 /// initramfs: chdir to the new root, pivot_root(".", "."), unmount the
 /// old root stacked on it. The new root's file is then at "/".
 fn pivot_rootfs() -> i32 {
-    let dir = b"/tmp/pivot_new\0";
-    sys_mkdir(b"/tmp\0".as_ptr(), 0o1777);
-    sys_mkdir(dir.as_ptr(), 0o755);
-    if sys_mount(b"none\0".as_ptr(), dir.as_ptr(), b"ramfs\0".as_ptr(), 0, 0) != 0 {
+    let dir = c"/tmp/pivot_new";
+    sys_mkdir(c"/tmp", 0o1777);
+    sys_mkdir(dir, 0o755);
+    if sys_mount(Some(c"none"), dir, Some(c"ramfs"), 0, None) != 0 {
         return 1;
     }
-    let fd = sys_open(
-        b"/tmp/pivot_new/marker\0".as_ptr(),
-        O_CREAT | O_WRONLY,
-        0o644,
-    );
+    let fd = sys_open(c"/tmp/pivot_new/marker", O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
         return 2;
     }
     sys_close(fd as u64);
-    if sys_chdir(dir.as_ptr()) != 0 {
+    if sys_chdir(dir) != 0 {
         return 3;
     }
-    let r = sys_pivot_root(b".\0".as_ptr(), b".\0".as_ptr());
+    let r = sys_pivot_root(c".", c".");
     if r != rootfs_ret() {
         return 4;
     }
     if r != 0 {
         return 0;
     }
-    if sys_umount2(b".\0".as_ptr(), MNT_DETACH) != 0 {
+    if sys_umount2(c".", MNT_DETACH) != 0 {
         return 5;
     }
-    if !exists(b"/marker\0") {
+    if !exists(c"/marker") {
         return 6;
     }
     // The old root is gone: nothing of the initramfs is left
-    if exists(b"/tmp\0") {
+    if exists(c"/tmp") {
         return 7;
     }
     0
 }
 
-fn exists(path: &[u8]) -> bool {
+fn exists(path: &CStr) -> bool {
     let mut st = Stat::default();
-    sys_stat(path.as_ptr(), &mut st) == 0
+    sys_stat(path, &mut st) == 0
 }
 
 /// umount2("/", MNT_DETACH) takes the rootfs off its nullfs parent
 /// (7.0+); the absolute root is EINVAL
 fn umount_rootfs() -> i32 {
-    if sys_umount2(b"/\0".as_ptr(), MNT_DETACH) != rootfs_ret() {
+    if sys_umount2(c"/", MNT_DETACH) != rootfs_ret() {
         return 1;
     }
     // Root and cwd still hold the detached rootfs
-    if !exists(b"/proc\0") {
+    if !exists(c"/proc") {
         return 2;
     }
     0
@@ -165,7 +163,7 @@ fn test_unshare_newuts() {
 
         // Set hostname in new namespace
         let new_name = b"nstest\0";
-        let ret = sys_sethostname(new_name.as_ptr(), 6);
+        let ret = sys_sethostname(&new_name[..6]);
         if ret != 0 {
             sys_exit(2);
         }
@@ -191,22 +189,22 @@ fn test_unshare_newuts() {
     } else {
         // Parent: wait for child
         let mut wstatus: i32 = 0;
-        sys_wait4(pid, &mut wstatus, 0, 0);
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
 
         let exit_status = (wstatus >> 8) & 0xff;
         if exit_status == 0 {
             pass(b"UNSHARE_NEWUTS");
         } else {
-            fail_num(b"UNSHARE_NEWUTS:FAIL exit_status=", exit_status as i64);
+            fail_num(b"UNSHARE_NEWUTS:FAIL exit_status=", i64::from(exit_status));
         }
     }
 }
 
-/// The number in "<type>:[<n>]", what readlink of `path` (NUL-terminated)
+/// The number in "<type>:[<n>]", what readlink of `path`
 /// gives for a namespace link of type `ty`; 0 if it is not that
-fn ns_link(path: &[u8], ty: &[u8]) -> u64 {
+fn ns_link(path: &CStr, ty: &[u8]) -> u64 {
     let mut b = [0u8; 64];
-    let n = hk_syscall::sys_readlink(path.as_ptr(), b.as_mut_ptr(), b.len() as u64);
+    let n = hk_syscall::sys_readlink(path, &mut b);
     if n <= 0 {
         return 0;
     }
@@ -229,16 +227,15 @@ fn ns_link(path: &[u8], ty: &[u8]) -> u64 {
 
 /// st_ino of what `path` leads to (0 on error) and whether `path`
 /// itself is a symlink
-fn ns_stat(path: &[u8]) -> (u64, bool) {
+fn ns_stat(path: &CStr) -> (u64, bool) {
     let mut st = Stat::default();
-    let ino = if sys_stat(path.as_ptr(), &mut st) == 0 {
+    let ino = if sys_stat(path, &mut st) == 0 {
         st.st_ino
     } else {
         0
     };
     let mut l = Stat::default();
-    let link =
-        hk_syscall::sys_lstat(path.as_ptr(), &mut l) == 0 && l.st_mode & 0o170000 == 0o120000;
+    let link = hk_syscall::sys_lstat(path, &mut l) == 0 && l.st_mode & 0o170000 == 0o120000;
     (ino, link)
 }
 
@@ -247,7 +244,7 @@ fn ns_stat(path: &[u8]) -> (u64, bool) {
 /// st_ino of the file it leads to; a child shares its parent's number
 /// until it unshares, then has a new one, and the parent's stays
 fn ns_links() -> i32 {
-    let uts = b"/proc/self/ns/uts\0";
+    let uts = c"/proc/self/ns/uts";
     let parent = ns_link(uts, b"uts");
     let (ino, link) = ns_stat(uts);
     if parent == 0 {
@@ -256,8 +253,8 @@ fn ns_links() -> i32 {
     if ino != parent || !link {
         return 2;
     }
-    let pid = ns_link(b"/proc/self/ns/pid\0", b"pid");
-    if pid == 0 || pid == parent || ns_stat(b"/proc/self/ns/pid\0").0 != pid {
+    let pid = ns_link(c"/proc/self/ns/pid", b"pid");
+    if pid == 0 || pid == parent || ns_stat(c"/proc/self/ns/pid").0 != pid {
         return 3;
     }
     let c = sys_fork();
@@ -271,7 +268,7 @@ fn ns_links() -> i32 {
         sys_exit(ok.iter().position(|o| !o).map_or(0, |i| 11 + i as u64));
     }
     let mut ws = 0;
-    if c < 0 || sys_wait4(c, &mut ws, 0, 0) != c {
+    if c < 0 || sys_wait4(c, Some(&mut ws), 0, None) != c {
         return 4;
     }
     if ws != 0 {
@@ -306,13 +303,13 @@ fn test_unshare_newnet() {
     } else {
         // Parent: wait for child
         let mut wstatus: i32 = 0;
-        sys_wait4(pid, &mut wstatus, 0, 0);
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
 
         let exit_status = (wstatus >> 8) & 0xff;
         if exit_status == 0 {
             pass(b"UNSHARE_NEWNET");
         } else {
-            fail_num(b"UNSHARE_NEWNET:FAIL exit_status=", exit_status as i64);
+            fail_num(b"UNSHARE_NEWNET:FAIL exit_status=", i64::from(exit_status));
         }
     }
 }
@@ -337,13 +334,13 @@ fn test_unshare_newpid() {
     } else {
         // Parent: wait for child
         let mut wstatus: i32 = 0;
-        sys_wait4(pid, &mut wstatus, 0, 0);
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
 
         let exit_status = (wstatus >> 8) & 0xff;
         if exit_status == 0 {
             pass(b"UNSHARE_NEWPID");
         } else {
-            fail_num(b"UNSHARE_NEWPID:FAIL exit_status=", exit_status as i64);
+            fail_num(b"UNSHARE_NEWPID:FAIL exit_status=", i64::from(exit_status));
         }
     }
 }
@@ -365,7 +362,7 @@ fn pidns_depth() -> i32 {
         }
         if pid > 0 {
             let mut ws: i32 = 0;
-            if sys_wait4(pid, &mut ws, 0, 0) != pid || ws & 0x7f != 0 {
+            if sys_wait4(pid, Some(&mut ws), 0, None) != pid || ws & 0x7f != 0 {
                 return 51;
             }
             return (ws >> 8) & 0xff;
@@ -397,13 +394,13 @@ fn test_unshare_newuser() {
     } else {
         // Parent: wait for child
         let mut wstatus: i32 = 0;
-        sys_wait4(pid, &mut wstatus, 0, 0);
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
 
         let exit_status = (wstatus >> 8) & 0xff;
         if exit_status == 0 {
             pass(b"UNSHARE_NEWUSER");
         } else {
-            fail_num(b"UNSHARE_NEWUSER:FAIL exit_status=", exit_status as i64);
+            fail_num(b"UNSHARE_NEWUSER:FAIL exit_status=", i64::from(exit_status));
         }
     }
 }
@@ -429,59 +426,10 @@ fn test_setns_uts() {
     let my_pid = sys_getpid();
 
     // Build path: /proc/<pid>/ns/uts
-    let mut path_buf = [0u8; 32];
-    let prefix = b"/proc/";
-    let suffix = b"/ns/uts";
-
-    // Copy prefix
-    let mut i = 0;
-    while i < prefix.len() {
-        path_buf[i] = prefix[i];
-        i += 1;
-    }
-
-    // Convert PID to string
-    let mut pid_str = [0u8; 10];
-    let mut pid_len = 0;
-    let mut temp_pid = my_pid as i64;
-    if temp_pid == 0 {
-        pid_str[0] = b'0';
-        pid_len = 1;
-    } else {
-        while temp_pid > 0 {
-            pid_str[pid_len] = b'0' + (temp_pid % 10) as u8;
-            temp_pid /= 10;
-            pid_len += 1;
-        }
-        // Reverse
-        let mut j = 0;
-        while j < pid_len / 2 {
-            let tmp = pid_str[j];
-            pid_str[j] = pid_str[pid_len - 1 - j];
-            pid_str[pid_len - 1 - j] = tmp;
-            j += 1;
-        }
-    }
-
-    // Copy PID string
-    let mut j = 0;
-    while j < pid_len {
-        path_buf[i] = pid_str[j];
-        i += 1;
-        j += 1;
-    }
-
-    // Copy suffix
-    j = 0;
-    while j < suffix.len() {
-        path_buf[i] = suffix[j];
-        i += 1;
-        j += 1;
-    }
-    path_buf[i] = 0; // NUL terminate
+    let path: Path = Path::new().with(b"/proc/").with(my_pid).with(b"/ns/uts");
 
     // Try to open our own namespace file
-    let fd = sys_open(path_buf.as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(&path, O_RDONLY, 0);
     if fd < 0 {
         print(b"SETNS_UTS:SKIP (cannot open ns file, ret=");
         print_num(fd);
@@ -518,9 +466,9 @@ fn test_setns_uts() {
         pass(b"SETNS_UTS");
     } else {
         print(b"SETNS_UTS:FAIL hostname changed after setns to self, before[0]=");
-        print_num(uts_before.nodename[0] as i64);
+        print_num(i64::from(uts_before.nodename[0]));
         print(b" after[0]=");
-        print_num(uts_after.nodename[0] as i64);
+        print_num(i64::from(uts_after.nodename[0]));
         println(b"");
     }
 }
@@ -545,23 +493,20 @@ fn test_unshare_newns() {
     } else {
         // Parent: wait for child
         let mut wstatus: i32 = 0;
-        sys_wait4(pid, &mut wstatus, 0, 0);
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
 
         let exit_status = (wstatus >> 8) & 0xff;
         if exit_status == 0 {
             pass(b"UNSHARE_NEWNS");
         } else {
-            fail_num(b"UNSHARE_NEWNS:FAIL exit_status=", exit_status as i64);
+            fail_num(b"UNSHARE_NEWNS:FAIL exit_status=", i64::from(exit_status));
         }
     }
 }
 
 /// Test: pivot_root with non-existent paths returns ENOENT
 fn test_pivot_root_enoent() {
-    let ret = sys_pivot_root(
-        b"/nonexistent_path_for_pivot\0".as_ptr(),
-        b"/also_nonexistent\0".as_ptr(),
-    );
+    let ret = sys_pivot_root(c"/nonexistent_path_for_pivot", c"/also_nonexistent");
     if ret == -2 {
         // ENOENT
         pass(b"PIVOT_ROOT_ENOENT");
@@ -573,7 +518,7 @@ fn test_pivot_root_enoent() {
 /// Test: pivot_root with non-directory returns ENOTDIR
 fn test_pivot_root_enotdir() {
     // /dev/null is a character device, not a directory
-    let ret = sys_pivot_root(b"/dev/null\0".as_ptr(), b"/tmp\0".as_ptr());
+    let ret = sys_pivot_root(c"/dev/null", c"/tmp");
     if ret == -20 {
         // ENOTDIR
         pass(b"PIVOT_ROOT_ENOTDIR");
@@ -587,7 +532,7 @@ fn test_pivot_root_einval() {
     // /proc/sys is a directory but not a mount point: EINVAL. Not on
     // the root's mount, which is EBUSY first when the initramfs has a
     // parent (Linux 7.0+: rootfs mounted on nullfs, path_pivot_root)
-    let ret = sys_pivot_root(b"/proc/sys\0".as_ptr(), b"/proc/sys\0".as_ptr());
+    let ret = sys_pivot_root(c"/proc/sys", c"/proc/sys");
     if ret == -22 {
         // EINVAL (not a mountpoint)
         pass(b"PIVOT_ROOT_EINVAL");

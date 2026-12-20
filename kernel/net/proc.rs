@@ -103,7 +103,7 @@ fn route_seq_show(m: &mut crate::fs::proc::seq::SeqBuf, e: &crate::net::inet::fi
         flags,
         0,
         0,
-        e.priority as i32,
+        e.priority,
         raw(mask),
         0,
         0,

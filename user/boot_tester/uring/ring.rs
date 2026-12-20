@@ -29,24 +29,29 @@
 //!   overflow list is lost, counted in cq_overflow, and the next wait
 //!   on an empty CQ is EBADR, once
 
-use super::{EINVAL, EOPNOTSUPP, Ring, sqe};
+use super::{EINVAL, EOPNOTSUPP, Ring};
 use crate::harness::{R, check, report_r};
 use crate::helpers::{host_mode, linux_at_least, skip};
+use hk_syscall::Space;
+use hk_syscall::{GeteventsArg, sys_io_uring_update_files};
+use hk_syscall::{IoOut, IoUringSqe, sys_io_uring_register_files};
 
 const ENOMEM: i64 = -12;
 const EBADF: i64 = -9;
 const EBADR: i64 = -53;
 const ETIME: i64 = -62;
 use hk_syscall::{
-    IORING_ENTER_EXT_ARG, IORING_ENTER_GETEVENTS, IORING_FEAT_NODROP, IORING_FEAT_RW_CUR_POS,
-    IORING_FEAT_SINGLE_MMAP, IORING_OFF_CQ_RING, IORING_OP_NOP, IORING_OP_READ, IORING_OP_READV,
-    IORING_REGISTER_FILES, IORING_SETUP_CQSIZE, IORING_SQ_CQ_OVERFLOW, IoUringParams, IoVec,
-    MAP_SHARED, PROT_READ, SEEK_CUR, Timespec, sys_close, sys_io_uring_enter,
-    sys_io_uring_register, sys_lseek, sys_memfd_create, sys_mmap, sys_munmap, sys_write,
+    IORING_ENTER_GETEVENTS, IORING_FEAT_NODROP, IORING_FEAT_RW_CUR_POS, IORING_FEAT_SINGLE_MMAP,
+    IORING_OFF_CQ_RING, IORING_OP_NOP, IORING_OP_READ, IORING_OP_READV, IORING_SETUP_CQSIZE,
+    IORING_SQ_CQ_OVERFLOW, IoUringParams, MAP_SHARED, PROT_READ, SEEK_CUR, Timespec, sys_close,
+    sys_io_uring_enter, sys_lseek, sys_memfd_create, sys_write,
 };
 
+/// A test and its name
+type Case = (&'static [u8], fn() -> R);
+
 pub fn run_tests() {
-    let cases: [(&[u8], fn() -> R); 11] = [
+    let cases: [Case; 11] = [
         (b"IO_URING_MMAP", mmap),
         (b"IO_URING_NOP", nop),
         (b"IO_URING_READ", read),
@@ -77,6 +82,7 @@ fn ring(entries: u32) -> Result<Ring, (&'static [u8], i64)> {
 }
 
 fn mmap() -> R {
+    let mut vm = Space::new();
     let r = ring(8)?;
     let f = r.p.features;
     check(b"features", f & IORING_FEAT_SINGLE_MMAP != 0, i64::from(f))?;
@@ -87,15 +93,15 @@ fn mmap() -> R {
     check(b"cq mask", r.ring_word(cq.ring_mask) == 15, 0)?;
     // The CQ ring offset maps the same region
     let len = u64::from(cq.cqes) + 16 * 16;
-    let p = sys_mmap(0, len, PROT_READ, MAP_SHARED, r.fd, IORING_OFF_CQ_RING);
+    let p = vm.mmap(0, len, PROT_READ, MAP_SHARED, r.fd, IORING_OFF_CQ_RING);
     check(b"mmap cq ring", p > 0, p)?;
     // SAFETY: the word at the CQ entries offset of the new mapping
     let n = unsafe { ((p as u64 + u64::from(cq.ring_entries)) as *const u32).read_volatile() };
-    sys_munmap(p as u64, len);
+    vm.munmap(p as u64, len);
     check(b"cq ring view", n == 16, i64::from(n))?;
     // EINVAL since Linux 7.2 (df645b745941: before, get_unmapped_area
     // turned the error into ENOMEM)
-    let bad = sys_mmap(0, 4096, PROT_READ, MAP_SHARED, r.fd, 0x2000_0000);
+    let bad = vm.mmap(0, 4096, PROT_READ, MAP_SHARED, r.fd, 0x2000_0000);
     let want = if linux_at_least(7, 2) { EINVAL } else { ENOMEM };
     check(b"bad offset", bad == want, bad)
 }
@@ -103,7 +109,7 @@ fn mmap() -> R {
 fn nop() -> R {
     let mut r = ring(8)?;
     for i in 0..4 {
-        r.push(sqe(IORING_OP_NOP, -1, 0, 0, 0, 100 + i));
+        r.push(IoUringSqe::new(IORING_OP_NOP, -1, 100 + i));
     }
     let n = r.submit_wait(4, 4);
     check(b"enter", n == 4, n)?;
@@ -118,13 +124,13 @@ fn nop() -> R {
 
 /// A memfd holding bytes 0, 1, 2, ... (mod 251) for 8 KiB
 fn data_file() -> Result<i32, (&'static [u8], i64)> {
-    let fd = sys_memfd_create(b"uring\0".as_ptr(), 0);
+    let fd = sys_memfd_create(c"uring", 0);
     check(b"memfd", fd >= 0, fd)?;
     let mut buf = [0u8; 8192];
     for (i, b) in buf.iter_mut().enumerate() {
         *b = (i % 251) as u8;
     }
-    let n = sys_write(fd as u64, buf.as_ptr(), buf.len() as u64);
+    let n = sys_write(fd as u64, &buf);
     if n != buf.len() as i64 {
         sys_close(fd as u64);
         return Err((b"write", n));
@@ -150,24 +156,17 @@ fn read_in(fd: i32) -> R {
     let mut r = ring(4)?;
     let mut a = [0u8; 100];
     let mut b = [0u8; 50];
-    let iov = [
-        IoVec {
-            iov_base: b.as_mut_ptr(),
-            iov_len: b.len(),
-        },
-        IoVec {
-            iov_base: a.as_mut_ptr(),
-            iov_len: 10,
-        },
-    ];
-    r.push(sqe(IORING_OP_READ, fd, a.as_mut_ptr() as u64, 100, 4000, 1));
+    // SAFETY: `a` outlives the request, awaited below
+    r.push(unsafe { IoUringSqe::mem(IORING_OP_READ, fd, a.as_mut_ptr() as u64, 100, 4000, 1) });
     let n = r.submit_wait(1, 1);
     check(b"enter read", n == 1, n)?;
     let c = r.pop().ok_or((&b"no read cqe"[..], 0))?;
     check(b"read res", c.res == 100, i64::from(c.res))?;
     check(b"read data", is_data(&a, 4000), 0)?;
+    let iov = [IoOut::new(&mut b), IoOut::new(&mut a[..10])];
     // 8192 - 8160 = 32 bytes left: short
-    r.push(sqe(IORING_OP_READV, fd, iov.as_ptr() as u64, 2, 8160, 2));
+    // SAFETY: `iov` and its buffers outlive the request, awaited below
+    r.push(unsafe { IoUringSqe::mem(IORING_OP_READV, fd, iov.as_ptr() as u64, 2, 8160, 2) });
     let n = r.submit_wait(1, 1);
     check(b"enter readv", n == 1, n)?;
     let c = r.pop().ok_or((&b"no readv cqe"[..], 0))?;
@@ -190,14 +189,10 @@ fn cur_pos_in(fd: i32) -> R {
     check(b"lseek", p == 1000, p)?;
     let mut a = [0u8; 64];
     for (i, at) in [1000usize, 1064].into_iter().enumerate() {
-        r.push(sqe(
-            IORING_OP_READ,
-            fd,
-            a.as_mut_ptr() as u64,
-            64,
-            u64::MAX,
-            1,
-        ));
+        // SAFETY: `a` outlives the request, awaited below
+        r.push(unsafe {
+            IoUringSqe::mem(IORING_OP_READ, fd, a.as_mut_ptr() as u64, 64, u64::MAX, 1)
+        });
         let n = r.submit_wait(1, 1);
         check(b"enter", n == 1, n)?;
         let c = r.pop().ok_or((&b"no cqe"[..], i as i64))?;
@@ -218,7 +213,7 @@ fn overflow() -> R {
     let f = r.p.features;
     check(b"nodrop", f & IORING_FEAT_NODROP != 0, i64::from(f))?;
     for i in 1..=4 {
-        r.push(sqe(IORING_OP_NOP, -1, 0, 0, 0, i));
+        r.push(IoUringSqe::new(IORING_OP_NOP, -1, i));
         let n = r.enter(1, 0, 0);
         check(b"enter", n == 1, n)?;
     }
@@ -258,8 +253,8 @@ fn overflow() -> R {
 
 fn dropped() -> R {
     let mut r = ring(4)?;
-    r.push_at(sqe(IORING_OP_NOP, -1, 0, 0, 0, 1), 99);
-    r.push(sqe(IORING_OP_NOP, -1, 0, 0, 0, 2));
+    r.push_at(IoUringSqe::new(IORING_OP_NOP, -1, 1), 99);
+    r.push(IoUringSqe::new(IORING_OP_NOP, -1, 2));
     let n = r.enter(2, 0, 0);
     check(b"enter stops", n == 0, n)?;
     check(b"dropped", r.sq_dropped() == 1, i64::from(r.sq_dropped()))?;
@@ -272,7 +267,7 @@ fn dropped() -> R {
 
 fn badop() -> R {
     let mut r = ring(4)?;
-    r.push(sqe(0xff, -1, 0, 0, 0, 7));
+    r.push(IoUringSqe::new(0xff, -1, 7));
     let n = r.submit_wait(1, 1);
     check(b"enter", n == 1, n)?;
     let c = r.pop().ok_or((&b"no cqe"[..], 0))?;
@@ -281,9 +276,10 @@ fn badop() -> R {
 }
 
 fn not_ring() -> R {
-    let fd = sys_memfd_create(b"x\0".as_ptr(), 0);
+    let fd = sys_memfd_create(c"x", 0);
     check(b"memfd", fd >= 0, fd)?;
-    let n = sys_io_uring_enter(fd as u32, 0, 0, 0, 0, 0);
+    // SAFETY: no ring
+    let n = unsafe { sys_io_uring_enter(fd as u32, 0, 0, 0, None) };
     sys_close(fd as u64);
     check(b"enter", n == EOPNOTSUPP, n)
 }
@@ -292,12 +288,7 @@ fn reg_ring() -> R {
     let r = ring(4)?;
     let other = ring(4)?;
     for fd in [r.fd, other.fd] {
-        let n = sys_io_uring_register(
-            r.fd as u32,
-            IORING_REGISTER_FILES,
-            &fd as *const i32 as u64,
-            1,
-        );
+        let n = sys_io_uring_register_files(r.fd as u32, &[fd]);
         check(b"register ring", n == EBADF, n)?;
     }
     Ok(())
@@ -312,7 +303,7 @@ fn overflow_bound() -> R {
     let mut r = Ring::new(2, p).map_err(|e| (&b"setup"[..], e))?;
     // 2 in the CQ, 2 on the overflow list, the fifth lost
     for i in 1..=5 {
-        r.push(sqe(IORING_OP_NOP, -1, 0, 0, 0, i));
+        r.push(IoUringSqe::new(IORING_OP_NOP, -1, i));
         let n = r.enter(1, 0, 0);
         check(b"enter", n == 1, n)?;
     }
@@ -330,17 +321,11 @@ fn overflow_bound() -> R {
         tv_sec: 0,
         tv_nsec: 10_000_000,
     };
-    let arg = [0u64, 0, &ts as *const Timespec as u64];
-    let wait = || {
-        sys_io_uring_enter(
-            r.fd as u32,
-            0,
-            1,
-            IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
-            arg.as_ptr() as u64,
-            24,
-        )
+    let arg = GeteventsArg {
+        ts: Some(&ts),
+        ..GeteventsArg::default()
     };
+    let wait = || r.enter_arg(0, 1, IORING_ENTER_GETEVENTS, Some(&arg));
     let n = wait();
     check(b"first wait", n == EBADR, n)?;
     let n = wait();
@@ -348,18 +333,19 @@ fn overflow_bound() -> R {
 }
 
 fn mmap_split() -> R {
+    let mut vm = Space::new();
     let mut r = ring(256)?;
     let cq = r.p.cq_off;
     let len = u64::from(cq.cqes) + u64::from(r.p.cq_entries) * 16;
     // Not populated: every page of this view is reached after the split
-    let p = sys_mmap(0, len, PROT_READ, MAP_SHARED, r.fd, IORING_OFF_CQ_RING);
+    let p = vm.mmap(0, len, PROT_READ, MAP_SHARED, r.fd, IORING_OFF_CQ_RING);
     check(b"mmap", p > 0, p)?;
-    let n = sys_munmap(p as u64, 4096);
+    let n = vm.munmap(p as u64, 4096);
     let res = (|| {
         check(b"munmap first page", n == 0, n)?;
         // CQE 300 lies in the mapping's second page or later
         for i in 0..301u64 {
-            r.push(sqe(IORING_OP_NOP, -1, 0, 0, 0, 1000 + i));
+            r.push(IoUringSqe::new(IORING_OP_NOP, -1, 1000 + i));
             let k = r.enter(1, 0, 0);
             check(b"enter", k == 1, k)?;
             r.pop().ok_or((&b"no cqe"[..], i as i64))?;
@@ -369,7 +355,7 @@ fn mmap_split() -> R {
         let ud = unsafe { ((p as u64 + off) as *const u64).read_volatile() };
         check(b"cqe 300 user_data", ud == 1300, ud as i64)
     })();
-    sys_munmap(p as u64 + 4096, len - 4096);
+    vm.munmap(p as u64 + 4096, len - 4096);
     res
 }
 
@@ -383,19 +369,16 @@ fn files_update() -> R {
 fn files_update_in(fd: i32) -> R {
     let mut r = ring(4)?;
     let fds = [fd, -1];
-    let n = sys_io_uring_register(r.fd as u32, IORING_REGISTER_FILES, fds.as_ptr() as u64, 2);
+    let n = sys_io_uring_register_files(r.fd as u32, &fds);
     check(b"register", n == 0, n)?;
     let rfd = r.fd as u32;
-    let update = |fds: &[i32]| {
-        // struct io_uring_files_update { u32 offset; u32 resv; u64 fds; }
-        let up = [0u64, fds.as_ptr() as u64];
-        sys_io_uring_register(rfd, 6, up.as_ptr() as u64, fds.len() as u32)
-    };
+    let update = |fds: &[i32]| sys_io_uring_update_files(rfd, 0, fds);
     let n = update(&[-2, 999]);
     check(b"skip then bad fd", n == 1, n)?;
     // Slot 0 still holds the file
     let mut a = [0u8; 16];
-    let mut s = sqe(IORING_OP_READ, 0, a.as_mut_ptr() as u64, 16, 100, 1);
+    // SAFETY: `a` outlives the request, awaited below
+    let mut s = unsafe { IoUringSqe::mem(IORING_OP_READ, 0, a.as_mut_ptr() as u64, 16, 100, 1) };
     s.flags = 1; // IOSQE_FIXED_FILE
     r.push(s);
     let k = r.submit_wait(1, 1);

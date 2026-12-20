@@ -11,7 +11,9 @@ use alloc::sync::{Arc, Weak};
 use core::ffi::c_void;
 
 use crate::block::blk_mq::{BlkMq, MqOps, Queued};
-use crate::block::blkdev::{self, Bio, BioList, Disk, HdGeometry, RequestQueue};
+use crate::block::blkdev::{
+    self, BdevOpen, Bio, BioList, Disk, HdGeometry, RequestQueue, WriteCache,
+};
 use crate::block::genhd::add_disk;
 use crate::export_symbol;
 use crate::hw::dma::{self, DmaDirection};
@@ -25,12 +27,15 @@ use crate::input::{
 };
 use crate::irq::IrqRegistration;
 use crate::mm::page_alloc::Gfp;
+use crate::net::csum::Summed;
 use crate::net::dev::{
     self as netdev_core, Napi, NapiPoll, napi_complete_done, napi_disable, napi_enable,
     napi_schedule, netif_napi_add, netif_napi_del,
 };
 use crate::net::device::{LinkInfo, NetDevice, NetDeviceOps};
+use crate::net::ethtool::set::{EthtoolSet, SetOps};
 use crate::net::ethtool::{DriverName, EthtoolChannels, EthtoolInfo, EthtoolRing};
+use crate::net::gso::GsoType;
 use crate::net::skb::SkBuff;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
@@ -1010,7 +1015,7 @@ fn mod_mq_disk_getgeo(disk: &Disk, geo: &mut HdGeometry) -> Result<(), KernelErr
     }
 }
 
-fn mod_mq_disk_ioctl(disk: &Disk, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+fn mod_mq_disk_ioctl(disk: &Disk, from: BdevOpen, cmd: u32, arg: u64) -> Result<i64, KernelError> {
     let st = disk
         .private
         .get()
@@ -1021,7 +1026,7 @@ fn mod_mq_disk_ioctl(disk: &Disk, cmd: u32, arg: u64) -> Result<i64, KernelError
     };
     let mut ret = 0i64;
     // SAFETY: `ret` is valid; `disk.private` keeps `cbs.ctx` alive.
-    let rc = unsafe { f(st.cbs.ctx, cmd, arg, &raw mut ret) };
+    let rc = unsafe { f(st.cbs.ctx, from, cmd, arg, &raw mut ret) };
     if rc == 0 {
         Ok(ret)
     } else {
@@ -1045,7 +1050,7 @@ pub unsafe extern "C" fn hk_disk_add_mq(
     name_len: usize,
     sectors: u64,
     limits: *const HkQueueLimits,
-    volatile_cache: bool,
+    cache: WriteCache,
     read_only: bool,
     parent: *const HkDevice,
     owner: *const HkModWeak,
@@ -1082,7 +1087,7 @@ pub unsafe extern "C" fn hk_disk_add_mq(
     let ql = queue_limits_from_abi(unsafe { *limits });
     // SAFETY: `mq` is a live `Arc<BlkMq>`; borrow and clone a new ref.
     let mq_borrow = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(mq.cast::<BlkMq>()) });
-    let q = RequestQueue::new_mq_arc(Arc::clone(&mq_borrow), ql, volatile_cache);
+    let q = RequestQueue::new_mq_arc(Arc::clone(&mq_borrow), ql, cache);
     let disk = match Disk::new(major, first_minor, minors, dname, sectors, q, read_only) {
         Ok(d) => d,
         Err(e) => {
@@ -1201,6 +1206,145 @@ pub unsafe extern "C" fn hk_skb_len(skb: *const HkSkb) -> usize {
 }
 export_symbol!(hk_skb_len);
 
+/// Describe `skb`, handed to a driver's `xmit`, in `*out`.
+///
+/// # Safety
+/// `skb` must be a valid `*const HkSkb`, `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_skb_tx_info(skb: *const HkSkb, out: *mut HkSkbTx) {
+    // SAFETY: caller contract.
+    let s = unsafe { &*skb.cast::<SkBuff>() };
+    // SAFETY: caller contract.
+    unsafe { out.write(skb_tx_info(s)) };
+}
+export_symbol!(hk_skb_tx_info);
+
+fn skb_tx_info(s: &SkBuff) -> HkSkbTx {
+    let mut t = HkSkbTx {
+        len: s.len() as u32,
+        headlen: s.headlen() as u32,
+        nh_off: crate::net::ethernet::ETH_HLEN as u16,
+        ..HkSkbTx::default()
+    };
+    if let Summed::Partial(off) = s.ip_summed
+        && let Some(at) = s.csum_start()
+    {
+        (t.csum, t.csum_start, t.csum_offset) = (true, at as u16, off);
+    }
+    if s.gso.is_gso() {
+        t.gso_type = match s.gso.ty {
+            GsoType::Tcp4 => HK_GSO_TCP4,
+            GsoType::UdpL4 => HK_GSO_UDP_L4,
+            GsoType::None => HK_GSO_NONE,
+        };
+        (t.gso_size, t.gso_segs, t.gso_ecn) = (s.gso.size, s.gso.segs, s.gso.ecn);
+    }
+    t
+}
+
+/// The bytes of `skb`'s head, for writing: a head that a clone shares is
+/// copied first (Linux skb_cow_head). Null without memory.
+///
+/// # Safety
+/// `skb` must be an exclusively owned `*mut HkSkb`; the pointer is good
+/// for `HkSkbTx::headlen` bytes until `skb` is used otherwise.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_skb_head_mut(skb: *mut HkSkb) -> *mut u8 {
+    // SAFETY: caller contract.
+    let s = unsafe { &mut *skb.cast::<SkBuff>() };
+    s.head_mut()
+        .map_or(core::ptr::null_mut(), |h| h.as_mut_ptr())
+}
+export_symbol!(hk_skb_head_mut);
+
+/// Have the first `len` bytes of `skb` in its linear part (Linux
+/// pskb_may_pull); false if it is shorter or without memory.
+///
+/// # Safety
+/// `skb` must be an exclusively owned `*mut HkSkb`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_skb_may_pull(skb: *mut HkSkb, len: usize) -> bool {
+    // SAFETY: caller contract.
+    unsafe { &mut *skb.cast::<SkBuff>() }.may_pull(len)
+}
+export_symbol!(hk_skb_may_pull);
+
+/// Make `skb` at least `len` bytes long, zeroes added (Linux
+/// skb_put_padto, its frame being short enough to have no fragments);
+/// false without memory.
+///
+/// # Safety
+/// `skb` must be an exclusively owned `*mut HkSkb`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_skb_pad_to(skb: *mut HkSkb, len: usize) -> bool {
+    // SAFETY: caller contract.
+    let s = unsafe { &mut *skb.cast::<SkBuff>() };
+    let n = len.saturating_sub(s.len());
+    n == 0 || s.pad(n)
+}
+export_symbol!(hk_skb_pad_to);
+
+/// Map all of `skb` for a device that addresses `dma_mask` to read: its
+/// head, if it holds anything, and each fragment, in order, in
+/// `out[..max]` (Linux dma_map_single of skb->data, skb_frag_dma_map).
+/// Returns how many, or 0 with nothing mapped if one did not fit or could
+/// not be mapped.
+///
+/// # Safety
+/// `skb` must be an owned `*const HkSkb` that is neither changed nor
+/// freed until `hk_skb_dma_unmap`; `out` holds `max` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_skb_dma_map(
+    skb: *const HkSkb,
+    dma_mask: u64,
+    out: *mut HkDmaSeg,
+    max: usize,
+) -> usize {
+    // SAFETY: caller contract.
+    let s = unsafe { &*skb.cast::<SkBuff>() };
+    let mut n = 0;
+    for p in s.view().pieces().filter(|p| !p.is_empty()) {
+        // SAFETY: the piece belongs to `skb`, whose bytes the caller
+        // leaves alone while they are mapped
+        let a = unsafe {
+            dma::dma_map_single_raw(dma_mask, p.as_ptr(), p.len(), DmaDirection::ToDevice)
+        };
+        let (Some(addr), true) = (a, n < max) else {
+            if let Some(a) = a {
+                dma::dma_unmap_single_raw(a, p.len(), DmaDirection::ToDevice);
+            }
+            // SAFETY: the first `n` entries were written below
+            unsafe { hk_skb_dma_unmap(out, n) };
+            return 0;
+        };
+        let seg = HkDmaSeg {
+            addr,
+            len: p.len() as u32,
+            _pad: 0,
+        };
+        // SAFETY: n < max
+        unsafe { out.add(n).write(seg) };
+        n += 1;
+    }
+    n
+}
+export_symbol!(hk_skb_dma_map);
+
+/// Undo `hk_skb_dma_map`.
+///
+/// # Safety
+/// `segs[..n]` must be what one `hk_skb_dma_map` wrote, the device done
+/// with it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_skb_dma_unmap(segs: *const HkDmaSeg, n: usize) {
+    for i in 0..n {
+        // SAFETY: caller contract.
+        let s = unsafe { segs.add(i).read() };
+        dma::dma_unmap_single_raw(s.addr, s.len as usize, DmaDirection::ToDevice);
+    }
+}
+export_symbol!(hk_skb_dma_unmap);
+
 /// Free an owned `SkBuff`.
 ///
 /// # Safety
@@ -1255,7 +1399,11 @@ impl Drop for ModNetDevOps {
 }
 
 impl NetDeviceOps for ModNetDevOps {
-    fn xmit(&self, skb: Box<SkBuff>) -> Result<(), KernelError> {
+    fn xmit(&self, mut skb: Box<SkBuff>) -> Result<(), KernelError> {
+        // The driver keeps it until the device has sent it; unregister
+        // waits for every reference to the device before that is stopped
+        // (Linux skb->dev counts none)
+        skb.dev = None;
         let raw = Box::into_raw(skb).cast::<HkSkb>();
         // SAFETY: transfers ownership of `raw` to module `xmit`, which frees it via `hk_skb_free`.
         let rc = unsafe { (self.ops.xmit)(self.ops.ctx, raw) };
@@ -1268,6 +1416,27 @@ impl NetDeviceOps for ModNetDevOps {
 
     fn mac_address(&self) -> [u8; 6] {
         self.mac
+    }
+
+    fn features(&self) -> u64 {
+        use crate::net::features as f;
+        const MAP: [(u64, u64); 6] = [
+            (HK_NETIF_F_SG, f::SG),
+            (HK_NETIF_F_HW_CSUM, f::HW_CSUM),
+            (HK_NETIF_F_RXCSUM, f::RXCSUM),
+            (HK_NETIF_F_TSO, f::TSO),
+            (HK_NETIF_F_TSO_ECN, f::TSO_ECN),
+            (HK_NETIF_F_GSO_UDP_L4, f::GSO_UDP_L4),
+        ];
+        MAP.iter()
+            .filter(|(a, _)| self.ops.features & a != 0)
+            .fold(0, |v, (_, b)| v | b)
+    }
+
+    fn fixed_features(&self) -> u64 {
+        // No driver can be told to leave received checksums alone
+        // (Linux ndo_set_features)
+        crate::net::features::RXCSUM
     }
 
     fn mtu(&self) -> u32 {
@@ -1312,11 +1481,25 @@ impl NetDeviceOps for ModNetDevOps {
         }
     }
 
-    fn set_promisc(&self, enable: bool) {
-        if let Some(f) = self.ops.set_promisc {
-            // SAFETY: module callback contract.
-            unsafe { f(self.ops.ctx, enable) };
-        }
+    fn set_rx_mode(&self, mode: &crate::net::dev_addr::RxMode<'_>) {
+        let Some(f) = self.ops.set_rx_mode else {
+            return;
+        };
+        let raw = HkRxMode {
+            uc: mode.uc.as_ptr(),
+            uc_count: mode.uc.len(),
+            mc: mode.mc.as_ptr(),
+            mc_count: mode.mc.len(),
+            promisc: mode.promisc,
+            allmulti: mode.allmulti,
+        };
+        // SAFETY: module callback contract; `raw` and the lists in it are
+        // live for the call.
+        unsafe { f(self.ops.ctx, &raw const raw) };
+    }
+
+    fn unicast_filter(&self) -> bool {
+        self.ops.unicast_filter
     }
 
     fn ethtool_info(&self) -> EthtoolInfo {
@@ -1338,6 +1521,8 @@ impl NetDeviceOps for ModNetDevOps {
             advertising: 0,
             ring: HkEthtoolRing::default(),
             channels: HkEthtoolChannels::default(),
+            has_msglevel: false,
+            msglevel: 0,
         };
         // SAFETY: `raw` is a valid writable `HkEthtoolInfo`.
         unsafe { f(self.ops.ctx, &raw mut raw) };
@@ -1350,7 +1535,10 @@ impl NetDeviceOps for ModNetDevOps {
             None
         };
         EthtoolInfo {
+            has_stats: driver.is_some(),
             driver,
+            has_link: true,
+            msglevel: raw.has_msglevel.then_some(raw.msglevel),
             has_link_settings: raw.has_link_settings,
             speed: raw.speed,
             duplex: raw.duplex,
@@ -1374,6 +1562,36 @@ impl NetDeviceOps for ModNetDevOps {
                 other_count: raw.channels.other_count,
                 combined_count: raw.channels.combined_count,
             }),
+            set: SetOps {
+                link: self.ops.set_link.is_some(),
+                ring: self.ops.set_ring.is_some(),
+                channels: self.ops.set_channels.is_some(),
+            },
+        }
+    }
+
+    fn ethtool_set(&self, set: &EthtoolSet) -> Result<(), KernelError> {
+        let ctx = self.ops.ctx;
+        // SAFETY: module callback contract, under RTNL.
+        let r = unsafe {
+            match *set {
+                EthtoolSet::Link { speed, duplex } => {
+                    self.ops.set_link.map(|f| f(ctx, speed, duplex))
+                }
+                EthtoolSet::Ring(r) => self
+                    .ops
+                    .set_ring
+                    .map(|f| f(ctx, r.rx_pending, r.tx_pending)),
+                // Drivers have pairs only (Linux virtnet_set_channels)
+                EthtoolSet::Channels(c) if c.rx_count | c.tx_count | c.other_count != 0 => {
+                    return Err(KernelError::InvalidArgument);
+                }
+                EthtoolSet::Channels(c) => self.ops.set_channels.map(|f| f(ctx, c.combined_count)),
+            }
+        };
+        match r.ok_or(KernelError::OperationNotSupported)? {
+            0 => Ok(()),
+            e => Err(errno_to_err(e)),
         }
     }
 }
@@ -1384,6 +1602,9 @@ impl NetDeviceOps for ModNetDevOps {
 /// after `parent` is attached and before `register_netdev` publishes the interface,
 /// allowing the driver to capture a `HkNetDevWeak` before `open()`/`xmit()` can run.
 ///
+/// `mac_random`: the address is made up, not the hardware's (Linux
+/// NET_ADDR_RANDOM).
+///
 /// On failure, `ops.drop_ctx(ops.ctx)` is invoked before returning null.
 ///
 /// # Safety
@@ -1393,6 +1614,7 @@ pub unsafe extern "C" fn hk_netdev_register(
     template: *const u8,
     template_len: usize,
     mac: *const u8,
+    mac_random: bool,
     parent: *const HkDevice,
     init_carrier_off: bool,
     ops: *const HkNetDevOps,
@@ -1435,6 +1657,9 @@ pub unsafe extern "C" fn hk_netdev_register(
         }
     };
     let (rtnl, dev) = crate::net::alloc_netdev(tmpl, mac_arr, LinkInfo::ETHER, mod_ops);
+    if mac_random {
+        dev.store_mac(&mac_arr, crate::net::device::addr_assign::RANDOM);
+    }
     if !parent.is_null() {
         // SAFETY: caller contract.
         let p = unsafe { device_arc_borrow(parent) };
@@ -1450,6 +1675,10 @@ pub unsafe extern "C" fn hk_netdev_register(
             set_err(err_out, errno_to_err(rc));
             return core::ptr::null_mut();
         }
+    }
+    if let Err(e) = NetDevice::init_restart(&dev) {
+        set_err(err_out, e);
+        return core::ptr::null_mut();
     }
     let out = Arc::clone(&dev);
     crate::net::register_netdev(rtnl, dev);
@@ -1606,6 +1835,22 @@ pub unsafe extern "C" fn hk_netdev_running(dev: *const HkNetDev) -> bool {
 }
 export_symbol!(hk_netdev_running);
 
+/// Have `dev` stopped and opened again under RTNL, if it is still up by
+/// then: the driver's `stop`, `open` and `set_rx_mode` run from a work
+/// item. For a driver whose device lost its link with frames in its ring
+/// (Linux e1000_reset_task). May not be called from an interrupt.
+///
+/// # Safety
+/// `dev` must be a valid `*const HkNetDev`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netdev_restart(dev: *const HkNetDev) {
+    if !dev.is_null() {
+        // SAFETY: caller contract.
+        unsafe { &*dev.cast::<NetDevice>() }.schedule_restart();
+    }
+}
+export_symbol!(hk_netdev_restart);
+
 /// Account a received packet of `len` bytes on `dev.stats`.
 ///
 /// # Safety
@@ -1618,6 +1863,21 @@ pub unsafe extern "C" fn hk_netdev_rx_packet(dev: *const HkNetDev, len: usize) {
     }
 }
 export_symbol!(hk_netdev_rx_packet);
+
+/// Account `packets` sent packets with `bytes` in all on `dev.stats`.
+///
+/// # Safety
+/// `dev` must be a valid `*const HkNetDev`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netdev_tx_sent(dev: *const HkNetDev, packets: u64, bytes: u64) {
+    if !dev.is_null() {
+        // SAFETY: caller contract.
+        unsafe { &*dev.cast::<NetDevice>() }
+            .stats
+            .tx_sent(packets, bytes);
+    }
+}
+export_symbol!(hk_netdev_tx_sent);
 
 /// Increment `dev.stats.multicast`.
 ///

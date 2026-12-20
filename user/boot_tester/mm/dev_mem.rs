@@ -43,13 +43,9 @@ fn dev(rdev: u64) -> (u64, u64) {
 }
 
 fn nodes() {
-    for (path, minor) in [
-        (&b"/dev/full\0"[..], 7),
-        (b"/dev/random\0", 8),
-        (b"/dev/urandom\0", 9),
-    ] {
+    for (path, minor) in [(c"/dev/full", 7), (c"/dev/random", 8), (c"/dev/urandom", 9)] {
         let mut st = Stat::default();
-        if sys_stat(path.as_ptr(), &mut st) != 0 {
+        if sys_stat(path, &mut st) != 0 {
             return report(b"DEV_MEM_NODES", b"stat");
         }
         if st.st_mode & S_IFMT != S_IFCHR || dev(st.st_rdev) != (1, minor) {
@@ -60,13 +56,13 @@ fn nodes() {
 }
 
 fn full() {
-    let fd = sys_open(b"/dev/full\0".as_ptr(), O_RDWR, 0);
+    let fd = sys_open(c"/dev/full", O_RDWR, 0);
     if fd < 0 {
         return report(b"DEV_FULL", b"open");
     }
     let mut buf = [0x5au8; 64];
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), 64);
-    let w = sys_write(fd as u64, buf.as_ptr(), 64);
+    let n = sys_read(fd as u64, &mut buf);
+    let w = sys_write(fd as u64, &buf);
     sys_close(fd as u64);
     let why: &[u8] = if n != 64 || buf.iter().any(|&b| b != 0) {
         b"read not zeros"
@@ -79,15 +75,15 @@ fn full() {
 }
 
 fn urandom() {
-    let fd = sys_open(b"/dev/urandom\0".as_ptr(), O_RDWR, 0);
+    let fd = sys_open(c"/dev/urandom", O_RDWR, 0);
     if fd < 0 {
         return report(b"DEV_URANDOM", b"open");
     }
     let mut a = [0u8; 4096];
     let mut b = [0u8; 4096];
-    let na = sys_read(fd as u64, a.as_mut_ptr(), a.len() as u64);
-    let nb = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
-    let w = sys_write(fd as u64, b"seed".as_ptr(), 4);
+    let na = sys_read(fd as u64, &mut a);
+    let nb = sys_read(fd as u64, &mut b);
+    let w = sys_write(fd as u64, b"seed");
     sys_close(fd as u64);
     let why: &[u8] = if na != 4096 || nb != 4096 {
         b"short read"
@@ -102,12 +98,12 @@ fn urandom() {
 }
 
 fn random() {
-    let fd = sys_open(b"/dev/random\0".as_ptr(), O_RDONLY, 0);
+    let fd = sys_open(c"/dev/random", O_RDONLY, 0);
     if fd < 0 {
         return report(b"DEV_RANDOM", b"open");
     }
     let mut a = [0u8; 32];
-    let n = sys_read(fd as u64, a.as_mut_ptr(), 32);
+    let n = sys_read(fd as u64, &mut a);
     sys_close(fd as u64);
     report(
         b"DEV_RANDOM",

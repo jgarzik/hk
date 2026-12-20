@@ -572,7 +572,7 @@ mod tests {
     /// An established Reno connection with `n` packets out, cwnd the
     /// limit
     fn cb(n: u32) -> TcpCb {
-        let mut tp = TcpCb::new(Cfg::default(), Arc::default());
+        let mut tp = TcpCb::new(Cfg::default(), Arc::default(), Default::default());
         tp.live.mss.set(1000);
         tp.state = TcpState::Established;
         tp.assign_cc(0);
@@ -722,7 +722,9 @@ mod tests {
         assert_eq!(find("nosuch"), None);
         assert_eq!(names(), "reno cubic");
         assert_eq!(
-            TcpCb::new(Cfg::default(), Arc::default()).cong.name(),
+            TcpCb::new(Cfg::default(), Arc::default(), Default::default())
+                .cong
+                .name(),
             "cubic"
         );
         assert_eq!(cb(0).cong.name(), "reno");

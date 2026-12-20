@@ -26,24 +26,31 @@
 //!
 //! Reads use vda3's untouched first 7 MiB; writes 13..14 MiB.
 
-use super::{Ring, sqe};
+use super::Ring;
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, host_mode, skip};
+use core::sync::atomic::AtomicU32;
+use hk_syscall::Pod;
+use hk_syscall::{Anon, Map};
 use hk_syscall::{
-    IORING_OP_READ, IORING_OP_READV, IORING_OP_WRITE, IoVec, MAP_ANONYMOUS, MAP_PRIVATE, O_RDONLY,
-    O_RDWR, PROT_READ, PROT_WRITE, SEEK_CUR, sys_close, sys_lseek, sys_mmap, sys_munmap, sys_open,
+    IORING_OP_READ, IORING_OP_READV, IORING_OP_WRITE, O_RDONLY, O_RDWR, SEEK_CUR, sys_close,
+    sys_lseek, sys_open,
 };
+use hk_syscall::{IoOut, IoUringSqe};
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
 const MIB: u64 = 1 << 20;
 const WR: u64 = 13 * MIB;
+
+/// A test and its name
+type Case = (&'static [u8], fn(&BlkDev) -> R);
 
 pub fn run_tests() {
     let Some(p3) = find_blkdev(b"vd", 16384) else {
         report_r(b"IO_URING_DIO", check(b"no vda3", false, 0));
         return;
     };
-    let cases: [(&[u8], fn(&BlkDev) -> R); 6] = [
+    let cases: [Case; 6] = [
         (b"IO_URING_DIO_ASYNC", async_reads),
         (b"IO_URING_DIO_WRITE", writes),
         (b"IO_URING_DIO_CUR_POS", cur_pos),
@@ -69,43 +76,37 @@ pub fn pat(off: u64) -> u8 {
     w.to_le_bytes()[(off % 4) as usize]
 }
 
-/// Anonymous page-aligned memory, unmapped when dropped
-pub struct Buf {
-    pub p: *mut u8,
-    pub len: usize,
-}
+/// Private anonymous memory for a test's data
+pub struct Buf(Anon);
 
 impl Buf {
     pub fn new(len: usize) -> Result<Self, (&'static [u8], i64)> {
-        let p = sys_mmap(
-            0,
-            len as u64,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
-            -1,
-            0,
-        );
-        check(b"mmap", p > 0, p)?;
-        Ok(Self {
-            p: p as *mut u8,
-            len,
-        })
+        Anon::new(len).map(Self).map_err(|e| (&b"mmap"[..], e))
     }
 
-    pub fn bytes(&self, off: usize, n: usize) -> &mut [u8] {
-        assert!(off + n <= self.len);
-        // SAFETY: inside the live mapping
-        unsafe { core::slice::from_raw_parts_mut(self.p.add(off), n) }
+    pub fn bytes(&self, off: usize, n: usize) -> &[u8] {
+        self.0.bytes(off, n)
+    }
+
+    pub fn bytes_mut(&mut self, off: usize, n: usize) -> &mut [u8] {
+        self.0.bytes_mut(off, n)
+    }
+
+    pub fn slice<T: Pod>(&self, off: usize, n: usize) -> &[T] {
+        self.0.slice(off, n)
+    }
+
+    pub fn slice_mut<T: Pod>(&mut self, off: usize, n: usize) -> &mut [T] {
+        self.0.slice_mut(off, n)
     }
 
     pub fn addr(&self, off: usize) -> u64 {
-        self.p as u64 + off as u64
+        self.0.addr(off)
     }
-}
 
-impl Drop for Buf {
-    fn drop(&mut self) {
-        sys_munmap(self.p as u64, self.len as u64);
+    /// The mapping, for a test that changes it
+    pub fn into_map(self) -> Map {
+        self.0.into_map()
     }
 }
 
@@ -116,8 +117,7 @@ pub fn is_pat(s: &[u8], dev: u64) -> bool {
 
 /// vda3 opened with `flags`
 pub fn open(d: &BlkDev, flags: u32) -> Result<i32, (&'static [u8], i64)> {
-    let mut path = [0u8; 48];
-    let fd = sys_open(d.path(&mut path).as_ptr(), flags, 0);
+    let fd = sys_open(&d.path(), flags, 0);
     check(b"open vda3", fd >= 0, fd)?;
     Ok(fd as i32)
 }
@@ -150,15 +150,18 @@ fn async_reads(d: &BlkDev) -> R {
         // Every other 4 KiB block of the first 4 MiB
         for i in 0..N {
             let off = u64::from(i) * 8192;
+            // SAFETY: `b` outlives the request, awaited below
             r.push_at(
-                sqe(
-                    IORING_OP_READ,
-                    fd,
-                    b.addr(i as usize * 4096),
-                    4096,
-                    off,
-                    u64::from(i),
-                ),
+                unsafe {
+                    IoUringSqe::mem(
+                        IORING_OP_READ,
+                        fd,
+                        b.addr(i as usize * 4096),
+                        4096,
+                        off,
+                        u64::from(i),
+                    )
+                },
                 i,
             );
         }
@@ -188,18 +191,21 @@ fn writes(d: &BlkDev) -> R {
         const N: u32 = 16;
         const SZ: usize = 65536;
         let mut r = Ring::simple(N).map_err(|e| (&b"ring"[..], e))?;
-        let b = Buf::new(N as usize * SZ)?;
-        mark(b.bytes(0, N as usize * SZ), 3);
+        let mut b = Buf::new(N as usize * SZ)?;
+        mark(b.bytes_mut(0, N as usize * SZ), 3);
         for i in 0..N {
             let at = i as usize * SZ;
-            let s = sqe(
-                IORING_OP_WRITE,
-                fd,
-                b.addr(at),
-                SZ as u32,
-                WR + at as u64,
-                u64::from(i),
-            );
+            // SAFETY: `b` outlives the request, awaited below
+            let s = unsafe {
+                IoUringSqe::mem(
+                    IORING_OP_WRITE,
+                    fd,
+                    b.addr(at),
+                    SZ as u32,
+                    WR + at as u64,
+                    u64::from(i),
+                )
+            };
             r.push(s);
         }
         let n = r.enter(N, 0, 0);
@@ -208,7 +214,7 @@ fn writes(d: &BlkDev) -> R {
         });
         let back = read_back(&mut r, fd, &b, N as usize * SZ);
         // Put the pattern back whatever happened
-        let restore = put_pattern(&mut r, fd, &b, N as usize * SZ);
+        let restore = put_pattern(&mut r, fd, &mut b, N as usize * SZ);
         check(b"submit", n == i64::from(N), n)?;
         w?;
         back?;
@@ -219,18 +225,11 @@ fn writes(d: &BlkDev) -> R {
 /// READV the written range into the second half of a fresh buffer and
 /// compare it with what was written
 fn read_back(r: &mut Ring, fd: i32, b: &Buf, len: usize) -> R {
-    let rb = Buf::new(len)?;
-    let iov = [
-        IoVec {
-            iov_base: rb.p,
-            iov_len: len / 2,
-        },
-        IoVec {
-            iov_base: rb.addr(len / 2) as *mut u8,
-            iov_len: len / 2,
-        },
-    ];
-    r.push(sqe(IORING_OP_READV, fd, iov.as_ptr() as u64, 2, WR, 99));
+    let mut rb = Buf::new(len)?;
+    let (lo, hi) = rb.bytes_mut(0, len).split_at_mut(len / 2);
+    let iov = [IoOut::new(lo), IoOut::new(hi)];
+    // SAFETY: `iov` and its buffers outlive the request, awaited below
+    r.push(unsafe { IoUringSqe::mem(IORING_OP_READV, fd, iov.as_ptr() as u64, 2, WR, 99) });
     reap(r, 1, 1, &mut |_, res| {
         check(b"readv res", res == len as i32, i64::from(res))
     })?;
@@ -238,11 +237,12 @@ fn read_back(r: &mut Ring, fd: i32, b: &Buf, len: usize) -> R {
 }
 
 /// Write vda3's pattern back over the written range
-fn put_pattern(r: &mut Ring, fd: i32, b: &Buf, len: usize) -> R {
-    for (i, x) in b.bytes(0, len).iter_mut().enumerate() {
+fn put_pattern(r: &mut Ring, fd: i32, b: &mut Buf, len: usize) -> R {
+    for (i, x) in b.bytes_mut(0, len).iter_mut().enumerate() {
         *x = pat(WR + i as u64);
     }
-    r.push(sqe(IORING_OP_WRITE, fd, b.addr(0), len as u32, WR, 7));
+    // SAFETY: `b` outlives the request, awaited below
+    r.push(unsafe { IoUringSqe::mem(IORING_OP_WRITE, fd, b.addr(0), len as u32, WR, 7) });
     reap(r, 1, 1, &mut |_, res| {
         check(b"restore res", res == len as i32, i64::from(res))
     })
@@ -254,7 +254,8 @@ fn cur_pos(d: &BlkDev) -> R {
         let b = Buf::new(4096)?;
         let p = sys_lseek(fd, 65536, 0);
         check(b"lseek", p == 65536, p)?;
-        r.push(sqe(IORING_OP_READ, fd, b.addr(0), 4096, u64::MAX, 1));
+        // SAFETY: `b` outlives the request, awaited below
+        r.push(unsafe { IoUringSqe::mem(IORING_OP_READ, fd, b.addr(0), 4096, u64::MAX, 1) });
         let n = r.submit_wait(1, 1);
         check(b"enter", n == 1, n)?;
         let c = r.pop().ok_or((&b"no cqe"[..], 0))?;
@@ -269,7 +270,8 @@ fn hipri(d: &BlkDev) -> R {
     with_fd(d, O_RDONLY | O_DIRECT, |fd| {
         let mut r = Ring::simple(4).map_err(|e| (&b"ring"[..], e))?;
         let b = Buf::new(4096)?;
-        let mut s = sqe(IORING_OP_READ, fd, b.addr(0), 4096, 0, 1);
+        // SAFETY: `b` outlives the request, awaited below
+        let mut s = unsafe { IoUringSqe::mem(IORING_OP_READ, fd, b.addr(0), 4096, 0, 1) };
         // RWF_HIPRI
         s.op_flags = 1;
         r.push(s);
@@ -288,30 +290,26 @@ fn futex(d: &BlkDev) -> R {
         let b = Buf::new(N as usize * SZ)?;
         for i in 0..N {
             let at = i as usize * SZ;
-            r.push(sqe(
-                IORING_OP_READ,
-                fd,
-                b.addr(at),
-                SZ as u32,
-                at as u64 / 2,
-                u64::from(i),
-            ));
+            // SAFETY: `b` outlives the request, awaited below
+            r.push(unsafe {
+                IoUringSqe::mem(
+                    IORING_OP_READ,
+                    fd,
+                    b.addr(at),
+                    SZ as u32,
+                    at as u64 / 2,
+                    u64::from(i),
+                )
+            });
         }
         let n = r.enter(N, 0, 0);
         check(b"submit", n == i64::from(N), n)?;
-        let word = 0u32;
+        let word = AtomicU32::new(0);
         let ts = hk_syscall::Timespec {
             tv_sec: 0,
             tv_nsec: 200_000_000,
         };
-        let w = hk_syscall::sys_futex(
-            &word as *const u32 as *mut u32,
-            hk_syscall::FUTEX_WAIT,
-            0,
-            &ts,
-            core::ptr::null_mut(),
-            0,
-        );
+        let w = hk_syscall::sys_futex(&word, hk_syscall::FUTEX_WAIT, 0, Some(&ts), None, 0);
         reap(&r, 0, N, &mut |_, res| {
             check(b"read", res == SZ as i32, i64::from(res))
         })?;
@@ -321,13 +319,14 @@ fn futex(d: &BlkDev) -> R {
 }
 
 fn nonowait() -> R {
-    let fd = sys_open(b"/dev/sda\0".as_ptr(), O_RDONLY | O_DIRECT, 0);
+    let fd = sys_open(c"/dev/sda", O_RDONLY | O_DIRECT, 0);
     check(b"open sda", fd >= 0, fd)?;
     let fd = fd as i32;
     let r = (|| {
         let mut r = Ring::simple(4).map_err(|e| (&b"ring"[..], e))?;
         let b = Buf::new(4096)?;
-        r.push(sqe(IORING_OP_READ, fd, b.addr(0), 4096, 0, 1));
+        // SAFETY: `b` outlives the request, awaited below
+        r.push(unsafe { IoUringSqe::mem(IORING_OP_READ, fd, b.addr(0), 4096, 0, 1) });
         reap(&r, 1, 1, &mut |_, res| {
             check(b"res", res == 4096, i64::from(res))
         })
@@ -347,10 +346,11 @@ fn redirty(d: &BlkDev) -> R {
     check(b"fork", pid > 0, pid)?;
     let r = with_fd(d, O_RDWR | O_DIRECT, |fd| {
         let mut r = Ring::simple(4).map_err(|e| (&b"ring"[..], e))?;
-        let b = Buf::new(4096)?;
-        b.bytes(0, 4096).fill(0x5a);
+        let mut b = Buf::new(4096)?;
+        b.bytes_mut(0, 4096).fill(0x5a);
         for i in 0..200 {
-            r.push(sqe(IORING_OP_WRITE, fd, b.addr(0), 4096, RD_PAGE, i));
+            // SAFETY: `b` outlives the request, awaited below
+            r.push(unsafe { IoUringSqe::mem(IORING_OP_WRITE, fd, b.addr(0), 4096, RD_PAGE, i) });
             reap(&r, 1, 1, &mut |_, res| {
                 check(b"write res", res == 4096, i64::from(res))
             })?;
@@ -359,14 +359,14 @@ fn redirty(d: &BlkDev) -> R {
     });
     hk_syscall::sys_kill(pid, 9);
     let mut st = 0;
-    hk_syscall::sys_wait4(pid, &mut st, 0, 0);
+    hk_syscall::sys_wait4(pid, Some(&mut st), 0, None);
     // The pattern back
     let back = with_fd(d, O_RDWR | O_DIRECT, |fd| {
-        let b = Buf::new(4096)?;
-        for (k, v) in b.bytes(0, 4096).iter_mut().enumerate() {
+        let mut b = Buf::new(4096)?;
+        for (k, v) in b.bytes_mut(0, 4096).iter_mut().enumerate() {
             *v = pat(RD_PAGE + k as u64);
         }
-        let w = hk_syscall::sys_pwrite64(fd, b.p, 4096, RD_PAGE as i64);
+        let w = hk_syscall::sys_pwrite64(fd, b.bytes(0, 4096), RD_PAGE as i64);
         check(b"restore", w == 4096, w)
     });
     r.and(back)

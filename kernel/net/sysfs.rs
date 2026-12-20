@@ -12,7 +12,9 @@
 //!
 //! `NetDevice.kdev` is set once, when its sysfs device is created (under
 //! RTNL for driver registrations); `NET_SYSFS` is set once at init.
-//! Attributes read the device without RTNL, as its receive path does.
+//! Attributes read the device without RTNL, as its receive path does, but
+//! for `carrier`, which takes it with its file's protection broken
+//! (`Carrier::rtnl`): an unregistration waits for running reads under RTNL.
 
 use crate::util::kalloc::try_arc;
 use alloc::format;
@@ -23,6 +25,8 @@ use alloc::vec::Vec;
 use spin::Once;
 
 use super::device::NetDevice;
+use super::link_watch;
+use super::rtnl::{self, RtnlGuard};
 use crate::base::{Class, Device, DeviceInfo, device_create};
 use crate::fs::kernfs::{self, KNode};
 use crate::util::error::KernelError;
@@ -71,18 +75,20 @@ fn operstate_name(s: u8) -> &'static str {
 /// An attribute: its name and its value, from the interface
 type NAttr = (&'static [u8], fn(&NetDevice) -> Result<String, KernelError>);
 
-const ATTRS: [NAttr; 17] = [
+const ATTRS: [NAttr; 16] = [
     (b"address", |n| Ok(format!("{}\n", mac_str(&n.mac())))),
     (b"broadcast", |n| {
         Ok(format!("{}\n", mac_str(&n.broadcast())))
     }),
     (b"addr_len", |_| Ok(String::from("6\n"))),
-    // NET_ADDR_PERM: the device's own address
-    (b"addr_assign_type", |_| Ok(String::from("0\n"))),
+    (b"addr_assign_type", |n| {
+        Ok(format!("{}\n", n.addr_assign_type()))
+    }),
     (b"type", |n| Ok(format!("{}\n", n.link().dev_type))),
     (b"ifindex", |n| Ok(format!("{}\n", n.ifindex()))),
     (b"iflink", |n| Ok(format!("{}\n", n.iflink()))),
-    (b"flags", |n| Ok(format!("{:#x}\n", n.get_flags()))),
+    // The device's own flags (Linux dev->flags), unlike netlink's
+    (b"flags", |n| Ok(format!("{:#x}\n", n.admin_flags()))),
     (b"mtu", |n| Ok(format!("{}\n", n.mtu()))),
     (b"tx_queue_len", |n| Ok(format!("{}\n", n.txqlen()))),
     (b"netdev_group", |n| Ok(format!("{}\n", n.group()))),
@@ -94,13 +100,6 @@ const ATTRS: [NAttr; 17] = [
         Ok(format!("{}\n", operstate_name(n.operstate())))
     }),
     (b"link_mode", |n| Ok(format!("{}\n", n.link_mode()))),
-    // Linux carrier_show: EINVAL while the interface is down
-    (b"carrier", |n| {
-        if !n.is_up() {
-            return Err(KernelError::InvalidArgument);
-        }
-        Ok(format!("{}\n", u8::from(n.carrier_ok())))
-    }),
     (b"carrier_changes", |n| {
         Ok(format!("{}\n", n.carrier_changes()))
     }),
@@ -121,10 +120,55 @@ impl kernfs::Attr for NetAttr {
     }
 }
 
+/// The file `carrier` of an interface in its directory `dir`
+struct Carrier {
+    dev: Weak<NetDevice>,
+    dir: Weak<KNode>,
+}
+
+impl Carrier {
+    const NAME: &'static [u8] = b"carrier";
+
+    /// RTNL, for a read (Linux sysfs_rtnl_lock). An unregistration holds
+    /// it while it waits for reads to end, so this one does not count
+    /// while it waits; ENODEV once the device is going.
+    fn rtnl(&self, n: &NetDevice) -> Result<RtnlGuard, KernelError> {
+        let kn = self.dir.upgrade().and_then(|d| d.find(Self::NAME));
+        let kn = kn.ok_or(KernelError::NoDevice)?;
+        let _unprotected = kn.break_active_protection();
+        let r = rtnl::lock_interruptible().map_err(|_| KernelError::RestartSys)?;
+        if n.is_gone() {
+            return Err(KernelError::NoDevice);
+        }
+        Ok(r)
+    }
+}
+
+impl kernfs::Attr for Carrier {
+    /// Linux carrier_show: EINVAL while the interface is down; a change of
+    /// the carrier is put into effect first, so frames are sent on one
+    /// that is there
+    fn show(&self, out: &mut kernfs::SysBuf) -> Result<(), KernelError> {
+        let n = self.dev.upgrade().ok_or(KernelError::NoDevice)?;
+        let r = self.rtnl(&n)?;
+        if !n.netif_running() {
+            return Err(KernelError::InvalidArgument);
+        }
+        link_watch::sync_dev(&r, &n);
+        out.bytes(if n.carrier_ok() { b"1\n" } else { b"0\n" });
+        Ok(())
+    }
+}
+
 fn add_attrs(dir: &Arc<KNode>, n: &Arc<NetDevice>) -> Result<(), KernelError> {
     for (name, f) in ATTRS {
         dir.create_file(name, 0o444, try_arc(NetAttr(Arc::downgrade(n), f))?)?;
     }
+    let carrier = Carrier {
+        dev: Arc::downgrade(n),
+        dir: Arc::downgrade(dir),
+    };
+    dir.create_file(Carrier::NAME, 0o444, try_arc(carrier)?)?;
     let st = dir.create_dir(b"statistics", 0o755)?;
     let stats: [NAttr; 8] = [
         (b"rx_packets", |n| {

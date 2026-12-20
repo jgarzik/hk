@@ -50,6 +50,16 @@ if [ "$MODE" = disk-ro ]; then
     exec /sbin/poweroff -f
 fi
 
+# What the network looks like, for the serial log of a failed download
+net_state() {
+    {
+        echo "network state:"
+        ip addr
+        ip route
+        getent ahostsv4 10.0.2.100 || echo "getent: $?"
+    } >&2 || true
+}
+
 OUT=$(mktemp)
 trap 'rc=$?; if [ "$rc" != 0 ]; then cat "$OUT"; echo "HK_DEB_TEST_FAIL: $rc"; fi; rm -f "$OUT"' EXIT
 {
@@ -158,7 +168,7 @@ Acquire::Languages "none";
 Acquire::Retries "0";
 APT::Update::Error-Mode "any";
 APT
-        apt-get -q update >&2
+        apt-get -q update >&2 || { net_state; exit 100; }
         apt-get -q install -y --no-install-recommends hello >&2
         [ "$(dpkg-query -W -f='${Status}' hello)" = "install ok installed" ]
         [ "$(hello)" = "Hello, world!" ]
