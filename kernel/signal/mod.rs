@@ -1782,7 +1782,12 @@ enum Sent {
 fn send_task(t: &Task, sig: Signal, info: SendInfo, ty: PidType, force: bool) -> KernelResult<()> {
     // Flushed entries go after the siglock
     let mut gone = SigPending::new();
-    send_task_in(t, sig, info, ty, force, &mut gone)
+    send_task_in(t, sig, info, ty, force, false, &mut gone)
+}
+
+fn send_task_force_dfl(t: &Task, sig: Signal, info: SendInfo) -> KernelResult<()> {
+    let mut gone = SigPending::new();
+    send_task_in(t, sig, info, PidType::Pid, true, true, &mut gone)
 }
 
 /// [`send_task`], the entries a stop signal or SIGCONT flushes left in
@@ -1800,6 +1805,7 @@ fn send_task_in(
     info: SendInfo,
     ty: PidType,
     force: bool,
+    force_dfl: bool,
     gone: &mut SigPending,
 ) -> KernelResult<()> {
     check_send_context();
@@ -1810,7 +1816,7 @@ fn send_task_in(
         return Ok(());
     }
     let rcu = crate::sync::rcu::read_lock();
-    let Some(g) = lock_task_sighand(t, &rcu) else {
+    let Some(mut g) = lock_task_sighand(t, &rcu) else {
         return Err(KernelError::NoProcess);
     };
     let tg = target(t, &rcu);
@@ -1822,6 +1828,25 @@ fn send_task_in(
         .is_some_and(|s| matches!(s.group_exit(), GroupExit::Exit(_)))
     {
         return Ok(());
+    }
+    // Under siglock (Linux force_sig_info_to_task): atomically reset
+    // ignored/blocked (or unconditionally for force_sigsegv) and unblock
+    // before queueing so a sibling's rt_sigaction(SIG_IGN) cannot drop a
+    // forced fault/seccomp signal.
+    if force {
+        let ignored = action(&g, sig).is_ignore();
+        let reset = {
+            let mut s = sig_of(t, &g);
+            let blocked = s.blocked.contains(sig);
+            let need = force_dfl || blocked || ignored;
+            if need {
+                s.blocked.remove(sig);
+            }
+            need
+        };
+        if reset {
+            g[sig.idx()] = SigAction::default();
+        }
     }
     // A forced signal whose action is SIG_DFL (a blocked or ignored one
     // was reset by the caller) lifts a namespace init's protection
@@ -2199,7 +2224,7 @@ pub fn send_sig_info_in(
     ty: PidType,
     gone: &mut SigPending,
 ) -> KernelResult<()> {
-    send_task_in(t, sig, info, ty, false, gone)
+    send_task_in(t, sig, info, ty, false, false, gone)
 }
 
 /// `sig` with `info` to the process struct pid `pid` names, after
@@ -2293,7 +2318,7 @@ fn pgrp_send(
     for v in table.pgrp(pg) {
         ret = checked(Some(v.task), sig, check).and_then(|t| {
             sig?.map_or(Ok(()), |s| {
-                send_task_in(&t, s, info, PidType::Pgid, false, gone)
+                send_task_in(&t, s, info, PidType::Pgid, false, false, gone)
             })
         });
         ok |= ret.is_ok();
@@ -2400,6 +2425,10 @@ fn zap_threads(g: &SigGuard<'_>, s: &SignalStruct, except: Option<&Task>) {
     stop::end_for_kill(&mut j);
     for t in s.threads(g) {
         if except.is_some_and(|e| core::ptr::eq(t, e)) {
+            // GroupStop.count was zeroed above: clear stale STOP_PENDING
+            // on the exec-ing thread too so it cannot spuriously stop
+            // after execve completes.
+            stop::clear_pending(&mut sig_of(t, g), jobctl::PENDING_MASK);
             continue;
         }
         if t.has_flag(crate::task::pf::EXITING) {
@@ -3753,17 +3782,6 @@ pub fn force_sig_info(t: &Task, sig: Signal, info: SigInfo) {
 }
 
 fn force_send(t: &Task, sig: Signal, info: SendInfo) {
-    let sighand = get_task_sighand(t);
-    let ignored = sighand
-        .as_ref()
-        .is_some_and(|h| h.get_action(sig).is_ignore());
-    let blocked = with_task_signal_state(t, |s| s.blocked.contains(sig)).unwrap_or(false);
-    if blocked || ignored {
-        if let Some(h) = &sighand {
-            let _ = h.set_action(sig, SigAction::default());
-        }
-        with_task_signal_state(t, |s| s.blocked.remove(sig));
-    }
     let _ = send_task(t, sig, info, PidType::Pid, true);
 }
 
@@ -3771,16 +3789,10 @@ fn force_send(t: &Task, sig: Signal, info: SendInfo) {
 /// signal setup)
 ///
 /// Like Linux force_sigsegv: the handler is reset to SIG_DFL and SIGSEGV is
-/// unblocked, so the task is killed on its way back to user space.
+/// unblocked under one siglock hold, so the task is killed on its way back
+/// to user space.
 pub fn force_sigsegv(t: &Task) {
-    // Reset SIGSEGV to default action
-    if let Some(sighand) = get_task_sighand(t) {
-        let _ = sighand.set_action(SIGSEGV, SigAction::default());
-    }
-    with_task_signal_state(t, |state| state.blocked.remove(SIGSEGV));
-    // Send SIGSEGV to self, forced: it kills even a namespace init (Linux
-    // force_sig_info_to_task clears SIGNAL_UNKILLABLE for SIG_DFL)
-    let _ = send_task(t, SIGSEGV, SendInfo::Kernel, PidType::Pid, true);
+    let _ = send_task_force_dfl(t, SIGSEGV, SendInfo::Kernel);
 }
 
 /// A synchronous fault in user mode (page fault, illegal instruction, ...)
@@ -3811,30 +3823,44 @@ pub fn force_sig_fault(sig: Signal, code: i32, addr: u64, trap: TrapSet, regs: &
         force_sig_info(&me, sig, info);
         return;
     }
-    let sighand = get_task_sighand(&me);
-    let action = sighand
-        .as_ref()
-        .map(|h| h.get_action(sig))
-        .unwrap_or_default();
-    let blocked = with_task_signal_state(&me, |s| s.blocked.contains(sig)).unwrap_or(true);
+    // Inspect disposition and blocked mask atomically under one siglock hold;
+    // reset to SIG_DFL and unblock in place if blocked or ignored.
+    let handler_action = {
+        let rcu = crate::sync::rcu::read_lock();
+        if let Some(mut g) = lock_task_sighand(&me, &rcu) {
+            let act = action(&g, sig);
+            let (take_handler, reset) = {
+                let mut s = sig_of(&me, &g);
+                let blocked = s.blocked.contains(sig);
+                if matches!(act.handler, SigHandler::Handler(_)) && !blocked {
+                    (true, false)
+                } else {
+                    let need = blocked || act.handler == SigHandler::Ignore;
+                    if need {
+                        s.blocked.remove(sig);
+                    }
+                    (false, need)
+                }
+            };
+            if take_handler {
+                Some(act)
+            } else {
+                if reset {
+                    g[sig.idx()] = SigAction::default();
+                }
+                None
+            }
+        } else {
+            None
+        }
+    };
 
-    if let SigHandler::Handler(_) = action.handler
-        && !blocked
-    {
-        if deliver_to_handler(&me, sig, &action, &info, regs) {
+    if let Some(act) = handler_action {
+        if deliver_to_handler(&me, sig, &act, &info, regs) {
             return;
         }
         // No room for the frame: SIGSEGV was reset to SIG_DFL and queued
         do_exit(SIGSEGV.into());
-    }
-
-    if blocked || action.handler == SigHandler::Ignore {
-        if let Some(h) = &sighand {
-            let _ = h.set_action(sig, SigAction::default());
-        }
-        with_task_signal_state(&me, |s| {
-            s.blocked.remove(sig);
-        });
     }
     do_exit(sig.into());
 }
