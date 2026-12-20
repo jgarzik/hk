@@ -16,7 +16,7 @@
 //! - settimeofday() EINVAL - invalid usec
 
 use crate::harness::{T, fail_num, pass};
-use crate::helpers::{print, print_cstr, print_num, println, starts_with};
+use crate::helpers::{print, print_cstr, print_num, println};
 use hk_syscall::{
     SYS_TIMES, Timespec, UtsName, sys_clock_gettime, sys_clock_settime, sys_sched_getaffinity,
     sys_sched_setaffinity, sys_setdomainname, sys_sethostname, sys_times, sys_uname, syscall6,
@@ -98,7 +98,7 @@ fn test_sethostname() {
             print(b"SETHOSTNAME:FAIL: uname() returned ");
             print_num(ret2);
         } else {
-            if starts_with(&uts2.nodename, b"testhost") {
+            if uts2.nodename.starts_with(b"testhost") {
                 pass(b"SETHOSTNAME");
             } else {
                 print(b"SETHOSTNAME:FAIL: nodename is '");
@@ -124,7 +124,7 @@ fn test_setdomainname() {
             print(b"SETDOMAINNAME:FAIL: uname() returned ");
             print_num(ret3);
         } else {
-            if starts_with(&uts3.domainname, b"testdomain") {
+            if uts3.domainname.starts_with(b"testdomain") {
                 pass(b"SETDOMAINNAME");
             } else {
                 print(b"SETDOMAINNAME:FAIL: domainname is '");

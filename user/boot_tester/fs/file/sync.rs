@@ -12,7 +12,7 @@
 //! - Test: readahead() - file readahead syscall
 
 use crate::harness::{T, pass};
-use crate::helpers::{add_fails, fail_count, print, print_num, println};
+use crate::helpers::{print, print_num, println};
 use core::ffi::CStr;
 use hk_syscall::{
     MEMBARRIER_CMD_FLAG_CPU, MEMBARRIER_CMD_GET_REGISTRATIONS, MEMBARRIER_CMD_GLOBAL,
@@ -33,7 +33,7 @@ pub fn run_tests() {
     test_fdatasync_ebadf();
     test_syncfs();
     test_syncfs_ebadf();
-    test_membarrier_reg();
+    crate::harness::isolated(b"MEMBARRIER_REG", test_membarrier_reg);
     test_membarrier();
     test_readahead();
     test_dirty_sysctls();
@@ -321,107 +321,102 @@ fn test_syncfs_ebadf() {
 /// and a fork child inherits what its parent registered
 fn test_membarrier_reg() {
     use hk_syscall::{sys_exit, sys_fork, sys_wait4};
-    let before = fail_count();
-    let pid = sys_fork();
-    if pid == 0 {
-        let mut t = T::new(b"MEMBARRIER_REG");
-        let q = sys_membarrier(MEMBARRIER_CMD_QUERY, 0, 0);
-        let want = MEMBARRIER_CMD_GLOBAL_EXPEDITED
-            | MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED
-            | MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE
-            | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
-            | MEMBARRIER_CMD_GET_REGISTRATIONS;
-        t.ok(b"query", q >= 0 && q as i32 & want == want, q);
-        t.eq(
-            b"regs none",
-            sys_membarrier(MEMBARRIER_CMD_GET_REGISTRATIONS, 0, 0),
-            0,
-        );
-        t.eq(
-            b"private unreg",
-            sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0),
-            -1,
-        );
-        t.eq(
-            b"sync_core unreg",
-            sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0),
-            -1,
-        );
-        t.eq(
-            b"global exp",
-            sys_membarrier(MEMBARRIER_CMD_GLOBAL_EXPEDITED, 0, 0),
-            0,
-        );
-        t.eq(
-            b"flag cpu",
-            sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, MEMBARRIER_CMD_FLAG_CPU, 0),
-            -22,
-        );
-        t.eq(b"bad cmd", sys_membarrier(1 << 12, 0, 0), -22);
-        t.eq(
-            b"reg sync_core",
-            sys_membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0),
-            0,
-        );
-        t.eq(
-            b"sync_core",
-            sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0),
-            0,
-        );
-        // Registering SYNC_CORE marks the private state but not its
-        // readiness (Linux sets PRIVATE_EXPEDITED, not its _READY)
-        t.eq(
-            b"private after sync",
-            sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0),
-            -1,
-        );
-        t.eq(
-            b"regs sync",
-            sys_membarrier(MEMBARRIER_CMD_GET_REGISTRATIONS, 0, 0),
-            i64::from(
-                MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
-                    | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE,
-            ),
-        );
-        t.eq(
-            b"reg global",
-            sys_membarrier(MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED, 0, 0),
-            0,
-        );
-        t.eq(
-            b"reg private",
-            sys_membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0),
-            0,
-        );
-        t.eq(
-            b"private",
-            sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0),
-            0,
-        );
-        let all = i64::from(
-            MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED
-                | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
+    let mut t = T::new(b"MEMBARRIER_REG");
+    let q = sys_membarrier(MEMBARRIER_CMD_QUERY, 0, 0);
+    let want = MEMBARRIER_CMD_GLOBAL_EXPEDITED
+        | MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED
+        | MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE
+        | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
+        | MEMBARRIER_CMD_GET_REGISTRATIONS;
+    t.ok(b"query", q >= 0 && q as i32 & want == want, q);
+    t.eq(
+        b"regs none",
+        sys_membarrier(MEMBARRIER_CMD_GET_REGISTRATIONS, 0, 0),
+        0,
+    );
+    t.eq(
+        b"private unreg",
+        sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0),
+        -1,
+    );
+    t.eq(
+        b"sync_core unreg",
+        sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0),
+        -1,
+    );
+    t.eq(
+        b"global exp",
+        sys_membarrier(MEMBARRIER_CMD_GLOBAL_EXPEDITED, 0, 0),
+        0,
+    );
+    t.eq(
+        b"flag cpu",
+        sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, MEMBARRIER_CMD_FLAG_CPU, 0),
+        -22,
+    );
+    t.eq(b"bad cmd", sys_membarrier(1 << 12, 0, 0), -22);
+    t.eq(
+        b"reg sync_core",
+        sys_membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0),
+        0,
+    );
+    t.eq(
+        b"sync_core",
+        sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE, 0, 0),
+        0,
+    );
+    // Registering SYNC_CORE marks the private state but not its
+    // readiness (Linux sets PRIVATE_EXPEDITED, not its _READY)
+    t.eq(
+        b"private after sync",
+        sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0),
+        -1,
+    );
+    t.eq(
+        b"regs sync",
+        sys_membarrier(MEMBARRIER_CMD_GET_REGISTRATIONS, 0, 0),
+        i64::from(
+            MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
                 | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE,
-        );
-        t.eq(
-            b"regs all",
-            sys_membarrier(MEMBARRIER_CMD_GET_REGISTRATIONS, 0, 0),
-            all,
-        );
-        let c = sys_fork();
-        if c == 0 {
-            let r = sys_membarrier(MEMBARRIER_CMD_GET_REGISTRATIONS, 0, 0);
-            sys_exit(if r == all { 0 } else { 1 });
-        }
-        let mut st = 0i32;
-        sys_wait4(c, Some(&mut st), 0, None);
-        t.eq(b"fork inherits", i64::from(st), 0);
-        t.done();
-        sys_exit(u64::from((fail_count() - before).min(255)));
+        ),
+    );
+    t.eq(
+        b"reg global",
+        sys_membarrier(MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED, 0, 0),
+        0,
+    );
+    t.eq(
+        b"reg private",
+        sys_membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0),
+        0,
+    );
+    t.eq(
+        b"private",
+        sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0),
+        0,
+    );
+    let all = i64::from(
+        MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED
+            | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
+            | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE,
+    );
+    t.eq(
+        b"regs all",
+        sys_membarrier(MEMBARRIER_CMD_GET_REGISTRATIONS, 0, 0),
+        all,
+    );
+    let c = sys_fork();
+    if !t.ok(b"fork", c >= 0, c) {
+        return;
+    }
+    if c == 0 {
+        let r = sys_membarrier(MEMBARRIER_CMD_GET_REGISTRATIONS, 0, 0);
+        sys_exit(if r == all { 0 } else { 1 });
     }
     let mut st = 0i32;
-    sys_wait4(pid, Some(&mut st), 0, None);
-    add_fails(((st >> 8) & 0xff) as u32);
+    t.eq(b"wait for child", sys_wait4(c, Some(&mut st), 0, None), c);
+    t.eq(b"fork inherits", i64::from(st), 0);
+    t.done();
 }
 
 /// Test: membarrier() - memory barrier syscall

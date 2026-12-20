@@ -15,6 +15,9 @@ pub(super) fn run_tests() {
     route_iif::run_tests();
     multipath::run_tests();
     fib_rules::run_tests();
+}
+
+pub(super) fn neighbors() {
     neigh::run_tests();
     neigh_sysctl::run_tests();
     neigh_nl::run_tests();

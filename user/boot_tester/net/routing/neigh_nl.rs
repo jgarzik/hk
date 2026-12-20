@@ -10,7 +10,7 @@
 //!   answers creates the entry and starts resolution (INCOMPLETE, Linux
 //!   neigh_add's neigh_event_send); the subscriber hears it fail
 //!   (RTM_NEWNEIGH FAILED from neigh_timer_handler)
-//! - NEIGH_PROXY (new network namespace): RTM_NEWNEIGH with NTF_PROXY
+//! - NEIGH_PROXY_NETLINK (new network namespace): RTM_NEWNEIGH with NTF_PROXY
 //!   adds proxy entries with or without a device (pneigh_create); a
 //!   NTF_PROXY dump lists them (NTF_PROXY, NUD_NONE, NDA_PROTOCOL), a
 //!   plain dump does not; RTM_GETNEIGH finds one by its device or a
@@ -45,7 +45,7 @@ const EINVAL: i64 = -22;
 
 pub fn run_tests() {
     crate::helpers::println(b"=== Neighbour netlink Tests ===");
-    in_netns(b"NEIGH_PROXY", proxy);
+    in_netns(b"NEIGH_PROXY_NETLINK", proxy);
     let idx = match net_setup_eth0() {
         Ok(i) => i,
         Err(e) => {

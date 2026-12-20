@@ -91,7 +91,7 @@ pub fn find_blkdev(prefix: &[u8], blocks: u64) -> Option<BlkDev> {
     buf[..n as usize]
         .split(|&c| c == b'\n')
         .filter_map(parse_part_line)
-        .find(|d| starts_with(d.name(), prefix) && (blocks == 0 || d.blocks == blocks))
+        .find(|d| d.name().starts_with(prefix) && (blocks == 0 || d.blocks == blocks))
 }
 
 /// Major and minor of a user dev_t (glibc gnu_dev_major/minor)
@@ -101,21 +101,6 @@ pub fn dev_major(dev: u64) -> u32 {
 
 pub fn dev_minor(dev: u64) -> u32 {
     ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32
-}
-
-/// Check if slice starts with prefix
-pub fn starts_with(slice: &[u8], prefix: &[u8]) -> bool {
-    if slice.len() < prefix.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < prefix.len() {
-        if slice[i] != prefix[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
 }
 
 /// A kB field of a /proc file (e.g. b"SwapFree:" of /proc/meminfo,

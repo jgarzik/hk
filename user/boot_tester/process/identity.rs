@@ -8,117 +8,22 @@ use hk_syscall::{
 };
 
 pub fn run_tests() {
-    test_getpid();
-    test_getppid();
-    test_getpgid();
-    test_getsid();
-    test_getpgid_explicit();
-    test_getsid_explicit();
-    test_getpgid_esrch();
-    test_getsid_esrch();
+    // Before setsid, init inherits both group and session 0 from init_task.
+    const ESRCH: i64 = -3;
+    for (name, got, want) in [
+        (b"GETPID" as &[u8], sys_getpid(), 1),
+        (b"GETPPID", sys_getppid(), 0),
+        (b"GETPGID", sys_getpgid(0), 0),
+        (b"GETSID", sys_getsid(0), 0),
+        (b"GETPGID_EXPLICIT", sys_getpgid(1), 0),
+        (b"GETSID_EXPLICIT", sys_getsid(1), 0),
+        (b"GETPGID_ESRCH", sys_getpgid(999), ESRCH),
+        (b"GETSID_ESRCH", sys_getsid(999), ESRCH),
+    ] {
+        crate::harness::verdict(name, got == want, got);
+    }
     test_setsid_eperm();
     test_set_tid_address();
-}
-
-/// getpid syscall
-fn test_getpid() {
-    let pid = sys_getpid();
-    print(b"getpid() = ");
-    print_num(pid);
-    if pid == 1 {
-        pass(b"GETPID");
-    } else {
-        println(b"GETPID:FAIL");
-    }
-}
-
-/// getppid syscall
-fn test_getppid() {
-    let ppid = sys_getppid();
-    print(b"getppid() = ");
-    print_num(ppid);
-    // Init process (PID 1) should have ppid=0 (no parent)
-    if ppid == 0 {
-        pass(b"GETPPID");
-    } else {
-        println(b"GETPPID:FAIL");
-    }
-}
-
-/// getpgid syscall
-fn test_getpgid() {
-    let pgid = sys_getpgid(0);
-    print(b"getpgid(0) = ");
-    print_num(pgid);
-    // Init starts in init_task's process group 0 (Linux init/init_task.c)
-    if pgid == 0 {
-        pass(b"GETPGID");
-    } else {
-        println(b"GETPGID:FAIL");
-    }
-}
-
-/// getsid syscall
-fn test_getsid() {
-    let sid = sys_getsid(0);
-    print(b"getsid(0) = ");
-    print_num(sid);
-    // Init starts in init_task's session 0 until it calls setsid()
-    if sid == 0 {
-        pass(b"GETSID");
-    } else {
-        println(b"GETSID:FAIL");
-    }
-}
-
-/// getpgid with explicit PID
-fn test_getpgid_explicit() {
-    let pgid_explicit = sys_getpgid(1);
-    print(b"getpgid(1) = ");
-    print_num(pgid_explicit);
-    if pgid_explicit == 0 {
-        pass(b"GETPGID_EXPLICIT");
-    } else {
-        println(b"GETPGID_EXPLICIT:FAIL");
-    }
-}
-
-/// getsid with explicit PID
-fn test_getsid_explicit() {
-    let sid_explicit = sys_getsid(1);
-    print(b"getsid(1) = ");
-    print_num(sid_explicit);
-    if sid_explicit == 0 {
-        pass(b"GETSID_EXPLICIT");
-    } else {
-        println(b"GETSID_EXPLICIT:FAIL");
-    }
-}
-
-/// getpgid with invalid PID
-fn test_getpgid_esrch() {
-    let pgid_invalid = sys_getpgid(999);
-    print(b"getpgid(999) = ");
-    print_num(pgid_invalid);
-    if pgid_invalid == -3 {
-        // ESRCH
-        pass(b"GETPGID_ESRCH");
-    } else {
-        println(b"GETPGID_ESRCH:FAIL");
-    }
-}
-
-/// getsid with invalid PID
-fn test_getsid_esrch() {
-    let sid_invalid = sys_getsid(999);
-    print(b"getsid(999) = ");
-    print_num(sid_invalid);
-    if sid_invalid == -3 {
-        // ESRCH
-        pass(b"GETSID_ESRCH");
-    } else {
-        println(b"GETSID_ESRCH:FAIL");
-    }
 }
 
 /// setsid: init (pgid 0) may create its own session once; after

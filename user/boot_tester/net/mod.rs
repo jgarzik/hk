@@ -19,9 +19,11 @@ pub fn run_tests() {
     socket::run_tests();
     unix::run_tests();
     udp::run_tests();
-    device::run_tests();
+    // Netlink and FIB flush inspect an unconfigured eth0.
     netlink::run_tests();
     routing::run_tests();
+    device::run_tests();
+    routing::neighbors();
     ipv4::run_tests();
     packet::run_tests();
     tcp::run_tests();

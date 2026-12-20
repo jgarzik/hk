@@ -23,9 +23,9 @@ pub fn thread_state() {
 
 pub fn privileged() {
     #[cfg(target_arch = "x86_64")]
-    ioport::run_tests();
-    #[cfg(target_arch = "x86_64")]
-    gs_sel::run_tests();
-    #[cfg(target_arch = "x86_64")]
-    arch_gs::run_tests();
+    {
+        ioport::run_tests();
+        gs_sel::run_tests();
+        arch_gs::run_tests();
+    }
 }

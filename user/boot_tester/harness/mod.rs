@@ -18,17 +18,17 @@ pub fn check(what: &'static [u8], ok: bool, got: i64) -> R {
 
 /// NAME:OK, or NAME:FAIL why got N
 pub fn report_r(name: &[u8], r: R) {
-    print(name);
     match r {
-        Ok(()) => println(b":OK"),
-        Err((why, got)) => {
-            print(b":FAIL ");
-            print(why);
-            print(b" got ");
-            print_num(got);
-            println(b"");
-        }
+        Ok(()) => pass(name),
+        Err((why, got)) => fail_got(name, why, got),
     }
+}
+
+fn fail_got(name: &[u8], why: &[u8], got: i64) {
+    print(name);
+    print(b":FAIL ");
+    print(why);
+    fail_num(b" got ", got);
 }
 
 /// NAME:OK, in one write(2) so a concurrent writer cannot split it
@@ -64,50 +64,35 @@ pub fn fail_num(msg: &[u8], v: i64) {
 
 /// NAME:OK if `ok`, else NAME:FAIL got N
 pub fn verdict(name: &[u8], ok: bool, got: i64) {
-    print(name);
     if ok {
-        println(b":OK");
+        pass(name);
     } else {
-        print(b":FAIL got ");
-        print_num(got);
-        println(b"");
+        fail_why(name, b"got", got);
     }
 }
 
 /// NAME:OK if `ok`, else NAME:FAIL N
 pub fn verdict_detail(name: &[u8], ok: bool, detail: i64) {
-    print(name);
     if ok {
-        println(b":OK");
+        pass(name);
     } else {
-        print(b":FAIL ");
-        print_num(detail);
-        println(b"");
+        print(name);
+        fail_num(b":FAIL ", detail);
     }
 }
 
 /// NAME:OK for step 0, else NAME:FAIL step N
 pub fn report_step(name: &[u8], step: i64) {
-    print(name);
     if step == 0 {
-        println(b":OK");
+        pass(name);
     } else {
-        print(b":FAIL step ");
-        print_num(step);
-        println(b"");
+        fail_why(name, b"step", step);
     }
 }
 
 /// NAME:OK for code 0, else NAME:FAIL N
 pub fn report_code(name: &[u8], code: i64) {
-    print(name);
-    if code == 0 {
-        println(b":OK");
-    } else {
-        print(b":FAIL ");
-        print_num(code);
-        println(b"");
-    }
+    verdict_detail(name, code == 0, code);
 }
 
 /// Print NAME:OK or NAME:FAIL why value
@@ -133,12 +118,7 @@ impl T {
     pub fn ok(&mut self, why: &[u8], cond: bool, got: i64) -> bool {
         if !cond && !self.failed {
             self.failed = true;
-            print(self.name);
-            print(b":FAIL ");
-            print(why);
-            print(b" got ");
-            print_num(got);
-            println(b"");
+            fail_got(self.name, why, got);
         }
         cond
     }
@@ -150,8 +130,7 @@ impl T {
 
     pub fn done(self) {
         if !self.failed {
-            print(self.name);
-            println(b":OK");
+            pass(self.name);
         }
     }
 }

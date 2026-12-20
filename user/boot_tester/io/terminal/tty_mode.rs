@@ -65,21 +65,6 @@ const CAP_CHECKPOINT_RESTORE: u32 = 40;
 
 const TIOCM_DTR: u32 = 0x002;
 const TIOCM_RTS: u32 = 0x004;
-#[cfg(not(target_arch = "aarch64"))]
-const TIOCM_CTS: u32 = 0x020;
-#[cfg(not(target_arch = "aarch64"))]
-const TIOCM_CAR: u32 = 0x040;
-#[cfg(not(target_arch = "aarch64"))]
-const TIOCM_RI: u32 = 0x080;
-#[cfg(not(target_arch = "aarch64"))]
-const TIOCM_DSR: u32 = 0x100;
-#[cfg(not(target_arch = "aarch64"))]
-const TIOCM_OUT1: u32 = 0x2000;
-#[cfg(not(target_arch = "aarch64"))]
-const TIOCM_OUT2: u32 = 0x4000;
-#[cfg(not(target_arch = "aarch64"))]
-const TIOCM_LOOP: u32 = 0x8000;
-
 /// struct termios, termios2 and termio sizes; offsets in them
 const T_SIZE: usize = 36;
 const T2_SIZE: usize = 44;
@@ -101,7 +86,7 @@ const CBAUD: u32 = 0x100f;
 const CBAUDEX: u32 = 0x1000;
 const B9600: u32 = 0x000d;
 const B115200: u32 = 0x1002;
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 const B230400: u32 = 0x1003;
 #[cfg(target_arch = "aarch64")]
 const B2000000: u32 = 0x100b;
@@ -408,7 +393,7 @@ fn excl_ctty_child() -> i32 {
 fn open_uart() -> i32 {
     #[cfg(target_arch = "aarch64")]
     let path = c"/dev/ttyAMA0";
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
     let path = c"/dev/ttyS1";
     sys_open(path, O_RDWR | O_NOCTTY, 0) as i32
 }
@@ -573,7 +558,7 @@ fn uart_termios_steps(fd: i32, orig: &[u8; T2_SIZE]) -> R {
     check(b"set 115200", s == 0, s)?;
     #[cfg(target_arch = "aarch64")]
     let too_fast = B2000000; // > 24 MHz / 16 = 1.5 Mbps
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
     let too_fast = B230400; // > 1.8432 MHz / 16 = 115200 bps
     set_u32(&mut w, C_CFLAG, base_cflag | too_fast | CSIZE);
     let s = set(fd, TCSETS2, &w);
@@ -586,7 +571,7 @@ fn uart_termios_steps(fd: i32, orig: &[u8; T2_SIZE]) -> R {
     )?;
 
     // On x86 16550A, test BOTHER custom speed & BOTHER -> exact Bfoo encoding
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
     {
         set_u32(&mut w, C_CFLAG, base_cflag | BOTHER | CSIZE);
         set_u32(&mut w, C_OSPEED, 50_000);
@@ -671,9 +656,16 @@ fn modem_steps(fd: i32, orig_m: u32, orig_t: &[u8; T2_SIZE]) -> R {
         i64::from(orig_m),
     )?;
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
     {
         // 16550A loopback: DTR->DSR, RTS->CTS, OUT1->RI, OUT2->CAR
+        const TIOCM_CTS: u32 = 0x020;
+        const TIOCM_CAR: u32 = 0x040;
+        const TIOCM_RI: u32 = 0x080;
+        const TIOCM_DSR: u32 = 0x100;
+        const TIOCM_OUT1: u32 = 0x2000;
+        const TIOCM_OUT2: u32 = 0x4000;
+        const TIOCM_LOOP: u32 = 0x8000;
         let all = TIOCM_LOOP | TIOCM_DTR | TIOCM_RTS | TIOCM_OUT1 | TIOCM_OUT2;
         let s = sys_ioctl(fd, TIOCMSET, &all);
         check(b"tiocmset loop all", s == 0, s)?;
@@ -815,7 +807,7 @@ fn vhangup_steps() -> R {
 
     // 3. Root TIOCVHANGUP on hardware UART ttyS1 (x86-64) hangs up the fd,
     //    and a fresh reopen succeeds
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
     {
         let fd = sys_open(c"/dev/ttyS1", O_RDWR | O_NOCTTY, 0) as i32;
         check(b"open ttyS1", fd >= 0, i64::from(fd))?;
