@@ -1381,8 +1381,11 @@ impl Tty {
     pub fn hangup(&self, exit_session: bool) {
         let mut f = self.files.lock();
         // Not open (Linux: no tty_struct to hang up), or hung up and
-        // not opened since (TTY_HUPPED)
+        // not opened since (TTY_HUPPED). Still detach any session ctty so
+        // tearing down a dynamic tty (`hk_tty_destroy`) never leaks a
+        // zombie `SignalStruct.ctty` reference pinning the owning module.
         if f.list.is_empty() || f.hupped {
+            jobctrl::detach_session(self);
             return;
         }
         self.hupping.store(true, Ordering::Release);

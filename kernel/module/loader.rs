@@ -360,10 +360,11 @@ pub fn load_module(elf_bytes: &[u8], uargs: &str, flags: u32) -> Result<(), Kern
         }
         drop(lock);
         // Wait for any transient `ModuleRef` taken during failed `init()` to
-        // settle so `ModMemory` teardown happens here in thread context.
-        while m.refcnt.load(Ordering::Acquire) > 0 || Arc::strong_count(&m) > 1 {
+        // release, plus an RCU grace period for any RCU-protected readers.
+        while m.refcnt.load(Ordering::Acquire) > 0 {
             crate::task::percpu::yield_now();
         }
+        crate::sync::rcu::synchronize();
         // Dropping `m` releases all `ModuleRef`s in `m.deps` and frees `ModMemory`.
         return Err(KernelError::from_errno(init_rc.unsigned_abs() as i32)
             .unwrap_or(KernelError::InvalidArgument));
@@ -429,13 +430,12 @@ pub fn delete_module(name: &str, _flags: u32) -> Result<(), KernelError> {
         }
     }
     drop(lock);
-    // Wait until every in-flight `ModuleRef::drop` (which decrements `refcnt`
-    // before dropping its `Arc<Module>`) releases its `Arc`, guaranteeing
-    // `delete_module` itself performs the final `ModMemory::drop` + TLB
-    // shootdown in sleepable thread context.
-    while Arc::strong_count(&m) > 1 {
-        crate::task::percpu::yield_now();
-    }
+    // Wait an RCU grace period so any concurrent `MODULES` / RCU readers
+    // finish releasing transient `Arc<Module>` references before returning.
+    // Long-lived `owner: Arc<Module>` pins (e.g. an open hot-unplugged
+    // chardev/tty) keep `ModMemory` mapped until their own release in thread
+    // context, and `ModRegion::drop` performs zero heap allocations.
+    crate::sync::rcu::synchronize();
     // Dropping `m` here drops `m.deps` (releasing dependency refcnts and Arcs)
     // and drops `ModMemory`, unmapping and freeing all regions.
     Ok(())

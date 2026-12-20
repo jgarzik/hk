@@ -602,11 +602,25 @@ pub fn register_dynamic_console(
 pub unsafe fn unregister_dynamic_console(ptr: *const dyn ConsoleDriver) {
     // SAFETY: `ptr` is live until reclaimed below.
     let name = unsafe { (*ptr).name() };
-    // Only free `ptr` if `unregister_console` actually removed it from
-    // `CONSOLE_REGISTRY` (during oops `OUTPUT_LOCK` may be unavailable).
-    if unregister_console(name) {
-        // SAFETY: `unregister_console` removed `ptr` under `OUTPUT_LOCK` +
-        // `CONSOLE_REGISTRY` and drained all in-flight `tick()` snapshots.
+    let res = crate::printk::with_output_lock(|| {
+        let con = CONSOLE_REGISTRY.lock().find(name);
+        if let Some(c) = con {
+            c.flush();
+        }
+        CONSOLE_REGISTRY.lock().unregister(name)
+    });
+    // Free `ptr` whenever `OUTPUT_LOCK` succeeded (whether `ptr` was removed
+    // from `CONSOLE_REGISTRY` or was never registered into it, e.g. a module
+    // tty not named on `console=`). During oops (`None`), leak rather than UAF.
+    if let Some(removed) = res {
+        if removed {
+            while IN_TICK.load(Ordering::Acquire) != 0 {
+                core::hint::spin_loop();
+            }
+            crate::tty::console_active_changed();
+        }
+        // SAFETY: `ptr` is no longer in `CONSOLE_REGISTRY` and any in-flight
+        // `tick()` snapshot has drained.
         unsafe { drop(Box::from_raw(ptr.cast_mut())) };
     }
 }

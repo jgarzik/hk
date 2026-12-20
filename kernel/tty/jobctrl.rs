@@ -246,6 +246,39 @@ pub fn tiocnotty(tty: &Tty) -> Result<(), KernelError> {
     Ok(())
 }
 
+/// Detach any session's controlling-TTY pointer to `tty` without sending
+/// signals (used when destroying a dynamic tty that already has no open files).
+pub(super) fn detach_session(tty: &Tty) {
+    let (session, _pgrp) = hangup_take(tty);
+    let Some(s) = session else {
+        return;
+    };
+    let mut kept: [Option<TtyRef>; 4] = [None, None, None, None];
+    {
+        let table = TASKLIST.read();
+        for t in table.session(&s) {
+            let Some(sig) = t.signal() else {
+                continue;
+            };
+            let old_tty = {
+                let mut c = sig.ctty.lock();
+                if c.tty
+                    .as_ref()
+                    .is_some_and(|ct| core::ptr::eq(ct.as_ptr(), tty))
+                {
+                    c.tty.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(ot) = old_tty {
+                stash_tty(&mut kept, ot);
+            }
+        }
+    }
+    drop(kept);
+}
+
 /// A hangup takes the tty's session and foreground group (Linux
 /// __tty_hangup under ctrl.lock); the window size stays
 pub(super) fn hangup_take(tty: &Tty) -> (Option<Arc<Pid>>, Option<Arc<Pid>>) {

@@ -570,7 +570,8 @@ pub fn set_data(s: &PacketSock, v: OptIn) -> Result<(), KernelError> {
                 return Err(KernelError::NotPermitted);
             }
             let prog = crate::net::filter::read_fprog(v, locked)?;
-            let old = f.bpf.write().replace(try_arc(prog)?);
+            let filter = try_arc(prog)?;
+            let old = f.bpf.write().replace(filter);
             drop(old);
             Ok(())
         }
