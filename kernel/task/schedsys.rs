@@ -32,16 +32,15 @@ use crate::time::time_syscall::LinuxTimespec;
 /// None required - reads per-CPU data which is stable during syscall execution.
 /// This matches Linux's implementation which uses raw_smp_processor_id().
 pub fn sys_getcpu(cpu: u32, cpup: UserPtr<u32>, nodep: UserPtr<u32>) -> KernelResult<()> {
-    use crate::mm::numa::NUMA_TOPOLOGY;
     use crate::uaccess::put_user;
 
     // Write CPU number if pointer provided
     if !cpup.is_null() {
         put_user::<u32>(cpup.addr(), cpu)?;
     }
-    // Write NUMA node if pointer provided, from the topology
+    // Write NUMA node if pointer provided, lock-free from per-CPU node table.
     if !nodep.is_null() {
-        let node = NUMA_TOPOLOGY.lock().cpu_to_node(cpu);
+        let node = crate::mm::numa::cpu_node(cpu);
         put_user::<u32>(nodep.addr(), node)?;
     }
     Ok(())

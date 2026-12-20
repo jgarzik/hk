@@ -138,26 +138,47 @@ fn wb_workfn(wb: &BdiWriteback) {
 // Dirty limits (Linux mm/page-writeback.c)
 // ============================================================================
 
+/// Bit 63 selects bytes mode (`val = raw & !LIMIT_BYTES_BIT`); clear selects
+/// ratio percent (`val = raw`). Packing both into one `AtomicU64` prevents
+/// readers from observing a torn `(0, 0)` pair during sysctl updates.
+const LIMIT_BYTES_BIT: u64 = 1 << 63;
+
 /// vm.dirty_background_ratio / _bytes, vm.dirty_ratio / _bytes: one of
 /// each pair is in effect (writing one clears the other, as on Linux)
-static BG_RATIO: AtomicU64 = AtomicU64::new(10);
-static BG_BYTES: AtomicU64 = AtomicU64::new(0);
-static DIRTY_RATIO: AtomicU64 = AtomicU64::new(20);
-static DIRTY_BYTES: AtomicU64 = AtomicU64::new(0);
+static BG_LIMIT: AtomicU64 = AtomicU64::new(10);
+static DIRTY_LIMIT: AtomicU64 = AtomicU64::new(20);
 /// vm.dirty_expire_centisecs (the periodic writeback takes data older
 /// than it) and vm.dirty_writeback_centisecs (its interval)
 static EXPIRE_CS: AtomicU64 = AtomicU64::new(3000);
 static WRITEBACK_CS: AtomicU64 = AtomicU64::new(500);
 
-/// Pages a limit of `ratio` percent / `bytes` stands for, of the memory
-/// the page allocator manages (Linux: of dirtyable memory)
-fn limit(ratio: &AtomicU64, bytes: &AtomicU64) -> u64 {
-    let b = bytes.load(Ordering::Relaxed);
-    if b != 0 {
-        return b / 4096;
+/// Pages a packed ratio/bytes limit stands for, of the memory the page
+/// allocator manages (Linux: of dirtyable memory)
+fn limit(packed: &AtomicU64) -> u64 {
+    let raw = packed.load(Ordering::Relaxed);
+    if raw & LIMIT_BYTES_BIT != 0 {
+        return (raw & !LIMIT_BYTES_BIT) / 4096;
     }
     let total = crate::FRAME_ALLOCATOR.stats().total_bytes / 4096;
-    total * ratio.load(Ordering::Relaxed) / 100
+    total * raw / 100
+}
+
+fn show_ratio(packed: &AtomicU64) -> i64 {
+    let raw = packed.load(Ordering::Relaxed);
+    if raw & LIMIT_BYTES_BIT == 0 {
+        raw as i64
+    } else {
+        0
+    }
+}
+
+fn show_bytes(packed: &AtomicU64) -> i64 {
+    let raw = packed.load(Ordering::Relaxed);
+    if raw & LIMIT_BYTES_BIT != 0 {
+        (raw & !LIMIT_BYTES_BIT) as i64
+    } else {
+        0
+    }
 }
 
 crate::percpu! {
@@ -188,7 +209,7 @@ pub fn dirtied(n: i64) {
 /// Linux writeback_set_ratelimit: from the dirty limits and the CPUs
 fn set_ratelimit() -> u64 {
     let cpus = u64::from(crate::cpu::nr_possible().max(1));
-    let r = (limit(&DIRTY_RATIO, &DIRTY_BYTES) / (cpus * 32)).max(16);
+    let r = (limit(&DIRTY_LIMIT) / (cpus * 32)).max(16);
     RATELIMIT_PAGES.store(r, Ordering::Relaxed);
     r
 }
@@ -229,25 +250,29 @@ pub fn balance_dirty_pages(inode: &crate::fs::Inode) {
         return;
     }
     let dirty = crate::mm::filemap::nr_dirty();
-    if dirty > limit(&DIRTY_RATIO, &DIRTY_BYTES) {
+    if dirty > limit(&DIRTY_LIMIT) {
         let _ = crate::fs::pageio::fs_writeback::writeback_inode(inode);
-    } else if dirty > limit(&BG_RATIO, &BG_BYTES)
+    } else if dirty > limit(&BG_LIMIT)
         && let Some(b) = inode.superblock().and_then(|sb| sb.bdev().cloned())
     {
         b.disk.bdi.wakeup();
     }
 }
 
-fn set_pair(
-    on: &AtomicU64,
-    off: &AtomicU64,
+fn set_packed_limit(
+    packed: &AtomicU64,
+    is_bytes: bool,
     v: i64,
     lo: i64,
     hi: i64,
 ) -> Result<(), crate::util::error::KernelError> {
     crate::sysctl::range(v, lo, hi)?;
-    on.store(v as u64, Ordering::Relaxed);
-    off.store(0, Ordering::Relaxed);
+    let raw = if is_bytes {
+        (v as u64) | LIMIT_BYTES_BIT
+    } else {
+        v as u64
+    };
+    packed.store(raw, Ordering::Relaxed);
     // Linux dirty_*_handler: writeback_set_ratelimit
     set_ratelimit();
     Ok(())
@@ -281,29 +306,29 @@ pub static WB_CTLS: &[crate::sysctl::Ctl] = &[
     crate::sysctl::Ctl {
         path: "vm/dirty_background_ratio",
         mode: 0o644,
-        show: || alloc::vec![BG_RATIO.load(Ordering::Relaxed) as i64],
-        store: |v| set_pair(&BG_RATIO, &BG_BYTES, v[0], 0, 100),
+        show: || alloc::vec![show_ratio(&BG_LIMIT)],
+        store: |v| set_packed_limit(&BG_LIMIT, false, v[0], 0, 100),
         text: None,
     },
     crate::sysctl::Ctl {
         path: "vm/dirty_background_bytes",
         mode: 0o644,
-        show: || alloc::vec![BG_BYTES.load(Ordering::Relaxed) as i64],
-        store: |v| set_pair(&BG_BYTES, &BG_RATIO, v[0], 1, i64::MAX),
+        show: || alloc::vec![show_bytes(&BG_LIMIT)],
+        store: |v| set_packed_limit(&BG_LIMIT, true, v[0], 1, i64::MAX),
         text: None,
     },
     crate::sysctl::Ctl {
         path: "vm/dirty_ratio",
         mode: 0o644,
-        show: || alloc::vec![DIRTY_RATIO.load(Ordering::Relaxed) as i64],
-        store: |v| set_pair(&DIRTY_RATIO, &DIRTY_BYTES, v[0], 0, 100),
+        show: || alloc::vec![show_ratio(&DIRTY_LIMIT)],
+        store: |v| set_packed_limit(&DIRTY_LIMIT, false, v[0], 0, 100),
         text: None,
     },
     crate::sysctl::Ctl {
         path: "vm/dirty_bytes",
         mode: 0o644,
-        show: || alloc::vec![DIRTY_BYTES.load(Ordering::Relaxed) as i64],
-        store: |v| set_pair(&DIRTY_BYTES, &DIRTY_RATIO, v[0], 2 * 4096, i64::MAX),
+        show: || alloc::vec![show_bytes(&DIRTY_LIMIT)],
+        store: |v| set_packed_limit(&DIRTY_LIMIT, true, v[0], 2 * 4096, i64::MAX),
         text: None,
     },
     crate::sysctl::Ctl {

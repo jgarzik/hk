@@ -1212,7 +1212,6 @@ pub fn sys_futex_waitv(
 /// this CPU's. hk hashes futexes in one table, so the node picks no
 /// bucket; only the word is observable.
 fn futex_node(uaddr: u64, flags: u32) -> KernelResult<()> {
-    use crate::mm::numa::NUMA_TOPOLOGY;
     if flags & futex2::NUMA == 0 {
         return Ok(());
     }
@@ -1222,7 +1221,7 @@ fn futex_node(uaddr: u64, flags: u32) -> KernelResult<()> {
     let naddr = uaddr + 4;
     let mut node = get_user::<u32>(naddr)?;
     if node != FUTEX_NO_NODE {
-        return match NUMA_TOPOLOGY.lock().node_online(node) {
+        return match crate::mm::numa::node_is_online(node) {
             true => Ok(()),
             false => Err(KernelError::InvalidArgument),
         };
@@ -1231,7 +1230,7 @@ fn futex_node(uaddr: u64, flags: u32) -> KernelResult<()> {
         node = futex_mpol(uaddr)?;
     }
     if node == FUTEX_NO_NODE {
-        node = NUMA_TOPOLOGY.lock().cpu_to_node(crate::cpu::this_id());
+        node = crate::mm::numa::current_cpu_node();
     }
     Ok(crate::uaccess::put_user::<u32>(naddr, node)?)
 }

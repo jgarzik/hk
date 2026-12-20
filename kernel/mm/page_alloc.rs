@@ -731,9 +731,12 @@ impl Zone {
         let order = u32::from(head.order.load(Ordering::Relaxed));
         let count = head.refcount.load(Ordering::Relaxed);
         let head_memcg = head.memcg_id.load(Ordering::Relaxed);
+        // Preserve per-page anon/swap flags on tail frames (Linux __split_huge_page_tail)
+        let inherit_flags = head.flags.load(Ordering::Relaxed)
+            & (super::page::PG_ANON_EXCL | super::page::PG_SWAPBACKED);
         for i in 1..1u64 << order {
             let t = self.page(pfn + i);
-            t.flags.store(0, Ordering::Relaxed);
+            t.flags.store(inherit_flags, Ordering::Relaxed);
             t.private.store(0, Ordering::Relaxed);
             t.refcount.store(count, Ordering::Relaxed);
             t.memcg_id.store(head_memcg, Ordering::Relaxed);

@@ -1527,11 +1527,35 @@ fn evict_folio(m: &AddressSpace, phys: u64) -> bool {
     if !filemap_release_folio(m, phys) {
         return false;
     }
-    // Linux remove_mapping: the count frozen at the cache's and ours
-    if FRAME_ALLOCATOR.refcount(phys) != 2 || page_dirty(phys) {
+    // Atomically verify mapping, clean state, and freeze the cache's reference
+    // (`2 -> 1`, leaving the caller's reference for `put_page`) under
+    // `i_pages.lock()` (Linux `__remove_mapping`), closing any race with
+    // concurrent `find_get`.
+    let index = pg.index.load(Ordering::Relaxed);
+    let evicted = {
+        let mut pages = m.i_pages.lock();
+        if pg.mapping.load(Ordering::Acquire) == m.key()
+            && !page_dirty(phys)
+            && !writeback(phys)
+            && pg
+                .refcount
+                .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            let old = pages.erase(index);
+            debug_assert_eq!(old, phys);
+            pg.mapping.store(0, Ordering::Release);
+            crate::sync::Sole::sole_add(&m.nrpages, u64::MAX);
+            true
+        } else {
+            false
+        }
+    };
+    if !evicted {
         return false;
     }
-    remove(m, phys);
+    count_file(m, -1);
+    m.uncharge(1);
     true
 }
 
@@ -1670,14 +1694,14 @@ fn read_with(
                 // Mark accessed at most once per distinct page index (Linux
                 // filemap_read `pos_same_folio`) so small sequential reads
                 // within one page do not promote streamed data to ActiveFile.
-                if n > 0
-                    && inode
-                        .i_mapping()
-                        .last_read_index
-                        .swap(index, Ordering::Relaxed)
-                        != index
-                {
-                    super::swap::lru::mark_page_accessed(phys);
+                // Check with a plain load first to avoid a locked `swap` RMW
+                // on repeated reads of the same page.
+                if n > 0 {
+                    let last = &inode.i_mapping().last_read_index;
+                    if last.load(Ordering::Relaxed) != index {
+                        last.store(index, Ordering::Relaxed);
+                        super::swap::lru::mark_page_accessed(phys);
+                    }
                 }
                 // SAFETY: an uptodate page with our reference, no
                 // reference to it held; writers hold its lock, a racing

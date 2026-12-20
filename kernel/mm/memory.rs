@@ -378,8 +378,9 @@ fn copy_pinned(dp: &AtomicU64, sp: &AtomicU64, new: u64, addr: u64, vma: &Vma) {
     let old = paging::pte_addr(pte);
     // SAFETY: `new` is ours; `old` stays mapped and referenced (parent
     // PTE lock held). A device writing it meanwhile gives the child a
-    // copy from some moment of the I/O, as Linux's copy does.
-    unsafe { super::page::copy_page(new, old) };
+    // copy from some moment of the I/O, using volatile word loads so
+    // concurrent DMA writes do not trigger Rust `&[u8]` aliasing UB.
+    unsafe { super::page::copy_page_racy(new, old) };
     paging::sync_page(new, paging::pte_exec(pte));
     if let Some(av) = vma
         .anon_vma

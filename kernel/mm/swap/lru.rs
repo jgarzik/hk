@@ -135,7 +135,8 @@ impl Lruvec {
         } else {
             pg.clear_flag(PG_ACTIVE);
         }
-        self.nr[i][ZoneType::of(pfn) as usize].fetch_add(1, Ordering::Relaxed);
+        // Under `self.lock`: single writer (Rule 10)
+        crate::sync::Sole::sole_add(&self.nr[i][ZoneType::of(pfn) as usize], 1);
     }
 
     /// Unlink `pfn` from its list (Linux lruvec_del_folio), lock held
@@ -157,7 +158,8 @@ impl Lruvec {
         pg.next.store(0, Ordering::Relaxed);
         pg.prev.store(0, Ordering::Relaxed);
         pg.clear_flag(PG_LRU | PG_ACTIVE | PG_LRU_ANON);
-        self.nr[i][ZoneType::of(pfn) as usize].fetch_sub(1, Ordering::Relaxed);
+        // Under `self.lock`: single writer (Rule 10)
+        crate::sync::Sole::sole_add(&self.nr[i][ZoneType::of(pfn) as usize], usize::MAX);
     }
 
     /// Pages on list `l`
@@ -382,11 +384,13 @@ impl Lruvec {
         mut pred: impl FnMut(u64) -> bool,
     ) {
         let mut ls = self.lock.lock();
+        // Never grow `out` under the IrqSpinlock: bound by pre-reserved capacity.
+        let limit = nr.min(out.capacity());
         // Never further than the pages here now: skipped ones move in front
         let mut skip = self.len(l).min(MAX_SKIPPED);
         let mut cur = ls.tail[l as usize];
         let mut scanned = 0;
-        while cur != 0 && out.len() < nr && scanned < 4 * nr {
+        while cur != 0 && out.len() < limit && scanned < 4 * nr {
             let pfn = cur - 1;
             cur = page(pfn).prev.load(Ordering::Relaxed);
             if ZoneType::of(pfn) > highest {

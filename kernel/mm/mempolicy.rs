@@ -594,7 +594,7 @@ fn do_mbind(
 fn target_nodes(pol: Option<&Mempolicy>) -> u64 {
     match pol {
         Some(p) if p.mode != MPOL_LOCAL => p.nodes,
-        _ => 1u64 << NUMA_TOPOLOGY.lock().cpu_to_node(crate::cpu::this_id()),
+        _ => 1u64 << crate::mm::numa::current_cpu_node(),
     }
 }
 

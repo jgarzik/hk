@@ -379,6 +379,7 @@ impl Page {
     }
 
     /// Clear the mapping, dropping the page's anon_vma reference
+    #[cfg(test)]
     pub fn clear_mapping(&self) {
         let old = self.mapping.swap(0, Ordering::AcqRel);
         self.clear_flag(PG_ANON);

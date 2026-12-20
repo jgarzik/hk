@@ -242,21 +242,29 @@ pub fn split_huge_pmd(mm: &super::Mm, pmd: Pmd<'_>) -> Option<u64> {
     // the table the moment it appears (Linux __split_huge_pmd_locked:
     // pmd_populate last)
     crate::FRAME_ALLOCATOR.split_huge(base);
-    split_rmap(base);
+    let add_lru = split_rmap_locked(base);
     // SAFETY: `pt`, ours, filled by `split_table`, handed to the tables
     unsafe { pmd.populate(&l, pt) };
+    // Release `Mm.page_table_lock` before adding all 512 split pages to the LRU.
+    drop(l);
+    if add_lru {
+        for i in 0..PAGES_PER_HUGE_PAGE as u64 {
+            crate::mm::swap::lru::lru_add(base + i * PAGE_SIZE);
+        }
+    }
     Some(base)
 }
 
 /// The 512 pages of a split anonymous 2MB page each take the head's
 /// mapping (an AnonVma reference each), their own index and one
-/// mapping, and join the LRU (Linux __split_huge_page_tail,
-/// lru_add_split_folio)
-fn split_rmap(base: u64) {
+/// mapping (Linux `__split_huge_page_tail`). Returns `true` if the
+/// caller should enqueue the 512 pages onto the LRU after dropping
+/// `Mm.page_table_lock`.
+fn split_rmap_locked(base: u64) -> bool {
     use crate::mm::page::phys_to_page;
     use core::sync::atomic::Ordering;
     let Some(head) = phys_to_page(base) else {
-        return;
+        return false;
     };
     let maps = head.mapcount();
     for i in 1..PAGES_PER_HUGE_PAGE as u64 {
@@ -265,19 +273,16 @@ fn split_rmap(base: u64) {
         }
     }
     let Some(av) = head.get_anon_vma() else {
-        return;
+        return false;
     };
     let index = head.index.load(Ordering::Relaxed);
-    for i in 0..PAGES_PER_HUGE_PAGE as u64 {
-        let phys = base + i * PAGE_SIZE;
-        if let Some(pg) = phys_to_page(phys)
-            && i > 0
-        {
+    for i in 1..PAGES_PER_HUGE_PAGE as u64 {
+        if let Some(pg) = phys_to_page(base + i * PAGE_SIZE) {
             pg.set_anon_mapping(&av);
             pg.index.store(index + i, Ordering::Relaxed);
         }
-        crate::mm::swap::lru::lru_add(phys);
     }
+    true
 }
 
 /// Clear the 2MB page entry `pmd` of `mm` (Linux zap_huge_pmd), under

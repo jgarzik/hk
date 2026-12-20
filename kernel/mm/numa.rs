@@ -10,6 +10,7 @@
 
 use crate::sync::IrqSpinlock;
 use crate::util::cpumask::{CpuSet, NR_CPUS};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 /// Maximum number of NUMA nodes supported
 pub const MAX_NUMA_NODES: usize = 64;
@@ -143,6 +144,7 @@ impl NumaTopology {
         self.nodes[0] = Some(node);
         self.nr_nodes = 1;
         self.node_online_mask = 1;
+        NODE_ONLINE_MASK.store(1, Ordering::Release);
 
         // Set up distance matrix (single node = all local)
         self.distance[0][0] = LOCAL_DISTANCE;
@@ -164,6 +166,7 @@ impl NumaTopology {
 
         self.nodes[node_id] = Some(node);
         self.node_online_mask |= 1u64 << node_id;
+        NODE_ONLINE_MASK.store(self.node_online_mask, Ordering::Release);
 
         // Recalculate node count
         self.nr_nodes = self.node_online_mask.count_ones() as usize;
@@ -346,15 +349,50 @@ pub fn node_of(spans: &[(u64, u64, u32)], pfn: u64) -> u32 {
 /// (e.g., page fault handlers querying CPU-to-node mapping).
 pub static NUMA_TOPOLOGY: IrqSpinlock<NumaTopology> = IrqSpinlock::new(NumaTopology::new());
 
+/// Lock-free mirror of `NumaTopology.node_online_mask` (updated at boot).
+static NODE_ONLINE_MASK: AtomicU64 = AtomicU64::new(0);
+
+crate::percpu! {
+    /// Lock-free per-CPU NUMA node ID (populated in [`cpu_up`]).
+    static CPU_NODE: AtomicU8 = AtomicU8::new(0);
+}
+
+/// Lock-free lookup of logical CPU `cpu`'s NUMA node ID (Linux `cpu_to_node`).
+#[inline]
+pub fn cpu_node(cpu: u32) -> u32 {
+    CPU_NODE
+        .try_get(cpu)
+        .map_or(0, |n| u32::from(n.load(Ordering::Relaxed)))
+}
+
+/// Lock-free lookup of the calling CPU's NUMA node ID (Linux `numa_node_id`).
+#[inline]
+pub fn current_cpu_node() -> u32 {
+    u32::from(CPU_NODE.this().load(Ordering::Relaxed))
+}
+
+/// Lock-free check whether NUMA node `node` is online.
+#[inline]
+pub fn node_is_online(node: u32) -> bool {
+    node < 64 && (NODE_ONLINE_MASK.load(Ordering::Acquire) & (1u64 << node)) != 0
+}
+
 /// Initialize NUMA topology as single-node fallback
 ///
 /// Called when no SRAT table (x86-64) or numa-node-id properties (aarch64)
 /// are found. Creates a synthetic node 0 containing all memory and CPUs.
 pub fn init_single_node_fallback(total_pages: u64) {
-    let mut topology = NUMA_TOPOLOGY.lock();
-    if !topology.is_initialized() {
-        topology.init_default_distances();
-        topology.init_single_node(total_pages);
+    let did_init = {
+        let mut topology = NUMA_TOPOLOGY.lock();
+        if !topology.is_initialized() {
+            topology.init_default_distances();
+            topology.init_single_node(total_pages);
+            true
+        } else {
+            false
+        }
+    };
+    if did_init {
         crate::printkln!("NUMA: 1 node (fallback), {} MB", total_pages * 4 / 1024);
     }
 }
@@ -362,27 +400,45 @@ pub fn init_single_node_fallback(total_pages: u64) {
 /// Logical CPU `cpu`, firmware id `hwid`, is coming up (arch per-CPU
 /// init, after the topology is parsed): record its node
 pub fn cpu_up(cpu: u32, hwid: u64) {
-    NUMA_TOPOLOGY.lock().cpu_up(cpu, hwid);
+    let node = {
+        let mut t = NUMA_TOPOLOGY.lock();
+        t.cpu_up(cpu, hwid);
+        t.cpu_to_node(cpu) as u8
+    };
+    if let Some(slot) = CPU_NODE.try_get(cpu) {
+        slot.store(node, Ordering::Release);
+    }
 }
 
-/// Print NUMA topology summary to console
+/// Print NUMA topology summary to console (copies summary out of
+/// `NUMA_TOPOLOGY` before formatting or calling `printkln!`).
 pub fn print_topology() {
-    let topology = NUMA_TOPOLOGY.lock();
-    if !topology.is_initialized() {
+    let (initialized, nr_nodes, summary) = {
+        let topology = NUMA_TOPOLOGY.lock();
+        let mut summary = [None::<(u64, CpuSet)>; MAX_NUMA_NODES];
+        if topology.is_initialized() {
+            for (slot, node) in summary.iter_mut().zip(topology.nodes.iter()) {
+                if let Some(n) = node {
+                    *slot = Some((n.memory_size() / (1024 * 1024), n.cpus));
+                }
+            }
+        }
+        (topology.is_initialized(), topology.nr_nodes, summary)
+    };
+    if !initialized {
         crate::printkln!("NUMA: not initialized");
         return;
     }
 
-    crate::printkln!("NUMA: {} node(s) online", topology.nr_nodes);
-    for (node_id, node) in topology.nodes.iter().enumerate() {
-        if let Some(node) = node {
-            let mb = node.memory_size() / (1024 * 1024);
+    crate::printkln!("NUMA: {} node(s) online", nr_nodes);
+    for (node_id, entry) in summary.iter().enumerate() {
+        if let Some((mb, cpus)) = entry {
             crate::printkln!(
                 "  node {}: {} MB, {} CPUs ({})",
                 node_id,
                 mb,
-                node.cpus.count(),
-                node.cpus.fmt_list()
+                cpus.count(),
+                cpus.fmt_list()
             );
         }
     }
