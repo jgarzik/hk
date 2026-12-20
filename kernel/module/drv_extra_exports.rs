@@ -1842,6 +1842,21 @@ pub unsafe extern "C" fn hk_netdev_rx_packet(dev: *const HkNetDev, len: usize) {
 }
 export_symbol!(hk_netdev_rx_packet);
 
+/// Account `packets` sent packets with `bytes` in all on `dev.stats`.
+///
+/// # Safety
+/// `dev` must be a valid `*const HkNetDev`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_netdev_tx_sent(dev: *const HkNetDev, packets: u64, bytes: u64) {
+    if !dev.is_null() {
+        // SAFETY: caller contract.
+        unsafe { &*dev.cast::<NetDevice>() }
+            .stats
+            .tx_sent(packets, bytes);
+    }
+}
+export_symbol!(hk_netdev_tx_sent);
+
 /// Increment `dev.stats.multicast`.
 ///
 /// # Safety

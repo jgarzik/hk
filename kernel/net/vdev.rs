@@ -90,7 +90,11 @@ impl DummyOps {
 }
 
 impl NetDeviceOps for DummyOps {
-    fn xmit(&self, _skb: Box<SkBuff>) -> Result<(), KernelError> {
+    /// Linux dummy_xmit
+    fn xmit(&self, skb: Box<SkBuff>) -> Result<(), KernelError> {
+        if let Some(dev) = &skb.dev {
+            dev.stats.tx_sent(1, skb.len() as u64);
+        }
         Ok(())
     }
 
@@ -214,9 +218,14 @@ impl NetDeviceOps for VethOps {
         skb.orphan();
         scrub(&mut skb, &peer);
         let len = skb.len();
-        skb.dev = Some(Arc::clone(&peer));
-        if crate::net::dev::netif_rx(skb) {
-            peer.stats.rx_packet(len);
+        let dev = skb.dev.replace(Arc::clone(&peer));
+        // Linux veth_forward_skb: NET_RX_DROP is a frame not sent
+        if !crate::net::dev::netif_rx(skb) {
+            return Err(KernelError::NoBufferSpace);
+        }
+        peer.stats.rx_packet(len);
+        if let Some(dev) = dev {
+            dev.stats.tx_sent(1, len as u64);
         }
         Ok(())
     }

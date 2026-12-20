@@ -39,7 +39,7 @@ mod driver {
     use hk_mod::irq::IrqReturn;
     use hk_mod::net::{
         EthAddr, NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef,
-        NetDevRegistration, NetDevWeak, RxMode, Skb, ethtool,
+        NetDevRegistration, NetDevWeak, RxMode, Sent, Skb, ethtool,
     };
     use hk_mod::pci::{
         PCI_IRQ_ALL_TYPES, PCI_IRQ_LEGACY, PCI_IRQ_MSI, PciDev, PciDriver, PciId, PciIrqHandler,
@@ -71,6 +71,18 @@ mod driver {
     struct IrqSlot {
         handlers: Vec<PciIrqHandler>,
         _vectors: PciIrqVectors,
+    }
+
+    const ETH_FCS_LEN: usize = 4;
+
+    /// As the device's own counters have it, which Linux reports for this
+    /// driver (e1000e_get_stats64: gptc, gotc; gprc, gorc): with the
+    /// frame check sequence
+    fn with_fcs(s: Sent) -> Sent {
+        Sent {
+            bytes: s.bytes + s.packets * ETH_FCS_LEN as u64,
+            ..s
+        }
     }
 
     struct E1000e {
@@ -141,14 +153,15 @@ mod driver {
             Ok(())
         }
 
-        /// Free what the device has sent
-        fn clean_tx(&self) {
+        /// Free and count what the device has sent
+        fn clean_tx(&self, dev: NetDevBorrow) {
             loop {
                 let mut done = [const { None }; TX_BATCH];
-                let n = match self.tx.lock().as_mut() {
-                    Some(tx) => tx.reclaim(&mut done),
-                    None => 0,
+                let (n, sent) = match self.tx.lock().as_mut() {
+                    Some(tx) => (tx.reclaim(&mut done), tx.take_sent()),
+                    None => return,
                 };
+                dev.tx_sent(with_fcs(sent));
                 if n < TX_BATCH {
                     return;
                 }
@@ -156,8 +169,10 @@ mod driver {
         }
 
         /// Free what the device, now reset, did not send (Linux
-        /// e1000_clean_tx_ring)
-        fn purge_tx(&self) {
+        /// e1000_clean_tx_ring), and count what it did
+        fn purge_tx(&self, dev: NetDevBorrow) {
+            let sent = self.tx.lock().as_mut().map(TxRing::take_sent);
+            dev.tx_sent(with_fcs(sent.unwrap_or_default()));
             loop {
                 let skb = self.tx.lock().as_mut().and_then(TxRing::take);
                 if skb.is_none() {
@@ -193,7 +208,7 @@ mod driver {
                             Some(mut skb) => {
                                 if let Some(dst) = skb.put_mut(frame_len) {
                                     rx.bufs[idx].copy_to_slice(0, dst);
-                                    dev.rx_packet(frame_len);
+                                    dev.rx_packet(frame_len + ETH_FCS_LEN);
                                     if dst[0] & 1 != 0 {
                                         dev.inc_multicast();
                                     }
@@ -312,13 +327,12 @@ mod driver {
             {
                 self.update_carrier(d);
             }
-            self.clean_tx();
-
             // Batch 16 SKBs (256 B) to keep the NAPI RX stack shallow.
             const RX_BATCH: usize = 16;
             let mut frames: [Option<Skb>; RX_BATCH] = [const { None }; RX_BATCH];
             let mut work = 0usize;
             if let Some(d) = dev.as_ref() {
+                self.clean_tx(d.borrow());
                 while work < budget {
                     let want = (budget - work).min(RX_BATCH);
                     let mut out_n = 0usize;
@@ -409,7 +423,7 @@ mod driver {
             Ok(())
         }
 
-        fn stop(&self) {
+        fn stop(&self, dev: NetDevBorrow) {
             if let Some(napi) = self.napi_ref() {
                 napi.disable();
             }
@@ -424,7 +438,7 @@ mod driver {
             // Bus mastering goes off before the skbs do: the reset may have
             // failed, and the device would still read them
             self.pci().disable_device();
-            self.purge_tx();
+            self.purge_tx(dev);
         }
 
         /// Linux e1000e_set_rx_mode; other unicast addresses than the
@@ -473,11 +487,12 @@ mod driver {
     }
 
     /// # Safety
-    /// Kernel calls with `ctx` from `Arc::into_raw(E1000e)`.
-    unsafe extern "C" fn e1000e_stop(ctx: *mut c_void, _dev: *const HkNetDev) -> i32 {
+    /// Kernel calls with `ctx` from `Arc::into_raw(E1000e)` and live `dev`.
+    unsafe extern "C" fn e1000e_stop(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
         // SAFETY: `ctx` points to live `E1000e`.
         let d = unsafe { &*ctx.cast::<E1000e>() };
-        d.stop();
+        // SAFETY: `dev` is live during `stop`.
+        d.stop(unsafe { NetDevBorrow::from_raw(dev) });
         0
     }
 

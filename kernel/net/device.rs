@@ -107,7 +107,8 @@ pub const ARPHRD_LOOPBACK: u16 = 772;
 pub trait NetDeviceOps: Send + Sync {
     /// Transmit a packet
     ///
-    /// Takes ownership of the skb. Returns Ok(()) on success or
+    /// Takes ownership of the skb, and counts it once sent
+    /// (`NetDeviceStats::tx_sent`). Returns Ok(()) on success or
     /// error if transmission failed.
     fn xmit(&self, skb: Box<SkBuff>) -> Result<(), KernelError>;
 
@@ -242,16 +243,8 @@ impl NetDeviceStats {
         self.mib.inc(stat::RX_PACKETS);
     }
 
-    pub fn inc_tx_packets(&self) {
-        self.mib.inc(stat::TX_PACKETS);
-    }
-
     pub fn add_rx_bytes(&self, bytes: u64) {
         self.mib.add(stat::RX_BYTES, bytes);
-    }
-
-    pub fn add_tx_bytes(&self, bytes: u64) {
-        self.mib.add(stat::TX_BYTES, bytes);
     }
 
     pub fn inc_rx_errors(&self) {
@@ -281,6 +274,13 @@ impl NetDeviceStats {
     /// Count one received packet of `len` bytes
     pub fn rx_packet(&self, len: usize) {
         self.mib.upd_po(stat::RX_PACKETS, stat::RX_BYTES, len);
+    }
+
+    /// Count `packets` sent with `bytes` in all (Linux
+    /// dev_sw_netstats_tx_add)
+    pub fn tx_sent(&self, packets: u64, bytes: u64) {
+        self.mib.add(stat::TX_PACKETS, packets);
+        self.mib.add(stat::TX_BYTES, bytes);
     }
 }
 
@@ -1128,14 +1128,14 @@ impl NetDevice {
         &self.ip_ptr
     }
 
-    /// Transmit a packet
+    /// Transmit a packet. The driver counts those it sent, at the time
+    /// and in the way Linux's does; what it refuses is counted here.
     pub fn xmit(&self, skb: Box<SkBuff>) -> Result<(), KernelError> {
         if !self.is_up() {
             self.stats.inc_tx_dropped();
             return Err(KernelError::NetworkDown);
         }
 
-        let len = skb.len() as u64;
         // Held across the driver's transmit: `detach_ops` waits for it
         let ops = self.ops.read();
         let Some(ops) = ops.as_ref() else {
@@ -1143,11 +1143,7 @@ impl NetDevice {
             return Err(KernelError::NetworkDown);
         };
         match ops.xmit(skb) {
-            Ok(()) => {
-                self.stats.inc_tx_packets();
-                self.stats.add_tx_bytes(len);
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(KernelError::NoBufferSpace) => {
                 // Queue (TX ring) full: dropped, like a qdisc drop
                 self.stats.inc_tx_dropped();

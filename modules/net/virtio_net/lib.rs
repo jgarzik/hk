@@ -34,7 +34,7 @@ use hk_mod::err::{EINVAL, EIO, EMSGSIZE, ENOBUFS, ENODEV, ENOENT, ENOMEM, ModRes
 use hk_mod::net::RxMode;
 use hk_mod::net::{
     EthAddr, NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef,
-    NetDevRegistration, NetDevWeak, Skb, TxSkb, ethtool,
+    NetDevRegistration, NetDevWeak, Sent, Skb, TxSkb, ethtool,
 };
 use hk_mod::sync::{SleepMutex, SpinLock};
 use hk_mod::{printkln, try_arc, try_box};
@@ -182,6 +182,8 @@ mod driver {
         /// The skb the device reads, per slot in use
         bufs: Vec<Option<TxSkb>>,
         free: Vec<u16>,
+        /// Sent, and not yet in the device's statistics
+        sent: Sent,
     }
 
     impl RxQueue {
@@ -192,6 +194,11 @@ mod driver {
     }
 
     impl TxQueue {
+        /// What was sent since the last call, for the device's statistics
+        fn take_sent(&mut self) -> Sent {
+            core::mem::take(&mut self.sent)
+        }
+
         /// Take back up to a batch of skbs the device has sent; how many
         fn reclaim(&mut self, done: &mut [Option<Skb>; TX_BATCH]) -> usize {
             let mut n = 0;
@@ -199,6 +206,10 @@ mod driver {
                 && let Some((i, _)) = self.vq.get()
             {
                 done[n] = self.bufs[i].take().map(TxSkb::unmap);
+                // A GSO skb is one packet here (Linux __free_old_xmit)
+                if let Some(skb) = &done[n] {
+                    self.sent += Sent::one(skb.len() as u64);
+                }
                 self.free.push(i as u16);
                 n += 1;
             }
@@ -428,17 +439,19 @@ mod driver {
             Ok(!tx.vq.enable_cb_delayed())
         }
 
-        /// Free what the device has sent (Linux virtnet_poll_tx)
-        fn clean_tx(&self) {
+        /// Free and count what the device has sent (Linux
+        /// virtnet_poll_tx)
+        fn clean_tx(&self, dev: NetDevBorrow) {
             loop {
                 let mut done = [const { None }; TX_BATCH];
-                let n = match self.tx.lock().as_mut() {
+                let (n, sent) = match self.tx.lock().as_mut() {
                     Some(tx) => {
                         tx.vq.disable_cb();
-                        tx.reclaim(&mut done)
+                        (tx.reclaim(&mut done), tx.take_sent())
                     }
-                    None => 0,
+                    None => return,
                 };
+                dev.tx_sent(sent);
                 if n < TX_BATCH {
                     return;
                 }
@@ -518,7 +531,6 @@ mod driver {
             {
                 self.update_carrier_ref(d);
             }
-            self.clean_tx();
 
             // Batch 16 SKBs (256 B) instead of 64 (1024 B) to keep the NAPI
             // RX stack shallow above `receive_skb -> ip_rcv -> tcp_v4_rcv`.
@@ -526,6 +538,7 @@ mod driver {
             let mut frames: [Option<Skb>; RX_BATCH] = [const { None }; RX_BATCH];
             let mut work = 0usize;
             if let Some(d) = dev.as_ref() {
+                self.clean_tx(d.borrow());
                 while work < budget {
                     let want = (budget - work).min(RX_BATCH);
                     let mut out_n = 0usize;
@@ -613,13 +626,16 @@ mod driver {
     }
 
     /// # Safety
-    /// Kernel calls with `ctx` = `Arc<VirtioNet>`.
-    unsafe extern "C" fn vn_stop(ctx: *mut c_void, _dev: *const HkNetDev) -> i32 {
+    /// Kernel calls with `ctx` = `Arc<VirtioNet>` and live `dev`.
+    unsafe extern "C" fn vn_stop(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
         // SAFETY: `ctx` points to live `VirtioNet`.
         let d = unsafe { &*ctx.cast::<VirtioNet>() };
         if let Some(napi) = d.napi_ref() {
             napi.disable();
         }
+        let sent = d.tx.lock().as_mut().map(TxQueue::take_sent);
+        // SAFETY: `dev` is live during `stop`.
+        unsafe { NetDevBorrow::from_raw(dev) }.tx_sent(sent.unwrap_or_default());
         let mut rx = d.rx.lock();
         if let Some(rx) = rx.as_mut() {
             rx.napi_off = true;
@@ -799,6 +815,7 @@ mod driver {
             slots,
             bufs,
             free,
+            sent: Sent::default(),
             vq: tvq,
         };
         for i in 0..rx.vq.num() as usize {

@@ -657,6 +657,7 @@ fn rx_ring_multi_packet_drain_errors_and_eor_wrap() {
 fn tx_ring_roundtrip_with_wrap_and_reclaim() {
     let mut tx = host_tx_ring(8, 0x2_0000_0000);
     let mut sent = 0usize;
+    let (mut lens, mut done) = (Vec::new(), 0);
 
     for seq in 0..20usize {
         let len = if seq % 3 == 0 {
@@ -680,9 +681,15 @@ fn tx_ring_roundtrip_with_wrap_and_reclaim() {
                 );
             }
             assert_eq!(tx.reclaim(), 4);
+            // Counted by the length given, not as padded for the wire
+            let s = tx.take_sent();
+            assert_eq!((s.packets, s.bytes), (4, lens[done..done + 4].iter().sum()));
+            assert_eq!(tx.take_sent().packets, 0);
+            done += 4;
         }
 
         let idx = tx.submit(&frame).unwrap();
+        lens.push(len as u64);
         let d = tx.desc.read(idx);
         let st = u32::from_le(d.opts1);
         let expected_wire_len = len.max(ETH_MIN_FRAME);

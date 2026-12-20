@@ -319,7 +319,7 @@ impl E1000 {
         }
         self.mask();
         self.reset();
-        self.purge_tx();
+        self.purge_tx(dev);
         self.pending_icr.store(0, Ordering::Release);
     }
 
@@ -359,14 +359,15 @@ impl E1000 {
         Ok(())
     }
 
-    /// Free what the device has sent
-    fn clean_tx(&self) {
+    /// Free and count what the device has sent
+    fn clean_tx(&self, dev: NetDevBorrow) {
         loop {
             let mut done = [const { None }; TX_BATCH];
-            let n = match self.tx.lock().as_mut() {
-                Some(tx) => tx.reclaim(&mut done),
-                None => 0,
+            let (n, sent) = match self.tx.lock().as_mut() {
+                Some(tx) => (tx.reclaim(&mut done), tx.take_sent()),
+                None => return,
             };
+            dev.tx_sent(sent);
             if n < TX_BATCH {
                 return;
             }
@@ -374,8 +375,10 @@ impl E1000 {
     }
 
     /// Free what the device, now reset, did not send (Linux
-    /// e1000_clean_tx_ring)
-    fn purge_tx(&self) {
+    /// e1000_clean_tx_ring), and count what it did
+    fn purge_tx(&self, dev: NetDevBorrow) {
+        let sent = self.tx.lock().as_mut().map(TxRing::take_sent);
+        dev.tx_sent(sent.unwrap_or_default());
         loop {
             let skb = self.tx.lock().as_mut().and_then(TxRing::take);
             if skb.is_none() {
@@ -476,8 +479,6 @@ impl E1000 {
         if icr & int::LSC != 0 {
             self.handle_link_change();
         }
-        self.clean_tx();
-
         // Batch 16 SKBs (256 B) instead of 64 (1024 B) to keep the NAPI
         // RX stack shallow above `receive_skb -> ip_rcv -> tcp_v4_rcv`.
         const RX_BATCH: usize = 16;
@@ -485,6 +486,7 @@ impl E1000 {
         let dev = self.netdev();
         let mut work = 0usize;
         if let Some(d) = dev.as_ref() {
+            self.clean_tx(d.borrow());
             while work < budget {
                 let want = (budget - work).min(RX_BATCH);
                 let mut out_n = 0usize;

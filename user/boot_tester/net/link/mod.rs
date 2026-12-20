@@ -10,6 +10,7 @@ mod ethnl;
 mod notify;
 mod promisc;
 pub mod rx_mode;
+mod tx;
 mod veth_rx;
 
 const MSG_DONTWAIT: i32 = 0x40;
@@ -20,6 +21,7 @@ pub fn run_tests() {
     rx_mode::run_tests();
     notify::run_tests();
     carrier::run_tests();
+    tx::run_tests();
     veth_rx::run_tests();
     ethnl::run_tests();
 }

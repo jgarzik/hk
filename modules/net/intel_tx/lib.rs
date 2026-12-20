@@ -18,7 +18,7 @@ use core::mem::{offset_of, size_of};
 use hk_mod::dma::{DmaAddr, DmaRing};
 use hk_mod::drv_abi::{HK_GSO_NONE, HK_GSO_TCP4, HkSkbTx};
 use hk_mod::err::{EINVAL, EMSGSIZE, ENOBUFS, ENOMEM, ModResult};
-use hk_mod::net::{Skb, TxSkb};
+use hk_mod::net::{Sent, Skb, TxSkb};
 
 pub const TX_RING_SIZE: usize = 256;
 /// Sent skbs freed at a time, the ring unlocked
@@ -229,11 +229,24 @@ fn descs(
     put(d)
 }
 
+/// What a packet looks like on the wire, as it is counted: each segment
+/// of a TSO packet has the headers (Linux e1000_tx_map's segs and
+/// bytecount)
+fn on_wire(t: &HkSkbTx) -> Sent {
+    let segs = u64::from(t.gso_segs.max(1));
+    Sent {
+        packets: segs,
+        bytes: (segs - 1) * u64::from(t.headlen) + u64::from(t.len),
+    }
+}
+
 pub struct TxRing {
     lim: Limits,
     desc: DmaRing<TxDesc>,
     /// The skb of the packet whose last descriptor this is
-    bufs: Vec<Option<TxSkb>>,
+    bufs: Vec<Option<(TxSkb, Sent)>>,
+    /// Sent, and not yet in the device's statistics
+    sent: Sent,
     /// The last descriptor of the packet that starts here
     last: Vec<u16>,
     tail: usize,
@@ -255,6 +268,7 @@ impl TxRing {
             lim,
             desc,
             bufs,
+            sent: Sent::default(),
             last,
             tail: 0,
             clean: 0,
@@ -275,7 +289,12 @@ impl TxRing {
 
     /// Any skb the device, reset, will not send
     pub fn take(&mut self) -> Option<TxSkb> {
-        self.bufs.iter_mut().find_map(Option::take)
+        self.bufs.iter_mut().find_map(Option::take).map(|b| b.0)
+    }
+
+    /// What was sent since the last call, for the device's statistics
+    pub fn take_sent(&mut self) -> Sent {
+        core::mem::take(&mut self.sent)
     }
 
     /// Take back up to a batch of sent skbs; how many (Linux
@@ -288,7 +307,10 @@ impl TxRing {
             if u32::from_le(st) & STAT_DD == 0 {
                 break;
             }
-            done[n] = self.bufs[eop].take().map(TxSkb::unmap);
+            done[n] = self.bufs[eop].take().map(|(skb, s)| {
+                self.sent += s;
+                skb.unmap()
+            });
             self.clean = (eop + 1) % TX_RING_SIZE;
             n += 1;
         }
@@ -302,7 +324,7 @@ impl TxRing {
     /// Write the packet's descriptors, the last one told to report; the
     /// ring's new tail, for the device once the caller ordered the writes.
     /// The skb is taken from `skb` if there was room.
-    fn add(&mut self, p: &Plan, skb: &mut Option<TxSkb>) -> ModResult<usize> {
+    fn add(&mut self, (p, sent): (&Plan, Sent), skb: &mut Option<TxSkb>) -> ModResult<usize> {
         let segs = skb.as_ref().ok_or(EINVAL)?.segs();
         // Two free ones keep the tail from touching the head
         let room = self.room().saturating_sub(2);
@@ -319,7 +341,7 @@ impl TxRing {
             Ok(())
         })?;
         // The device may read it once the caller moves its tail
-        self.bufs[eop] = skb.take();
+        self.bufs[eop] = skb.take().map(|s| (s, sent));
         self.last[self.tail] = eop as u16;
         self.last_tso = p.mss != 0 || (self.last_tso && !after_tso);
         self.tail = (eop + 1) % TX_RING_SIZE;
@@ -330,6 +352,7 @@ impl TxRing {
 /// A frame ready for the ring: padded, its headers set, mapped
 pub struct Frame {
     plan: Plan,
+    sent: Sent,
     skb: Option<TxSkb>,
 }
 
@@ -357,13 +380,14 @@ impl Frame {
         let skb = TxSkb::map(skb, lim.dma_mask).ok_or(ENOMEM)?;
         Ok(Self {
             plan: p,
+            sent: on_wire(&t),
             skb: Some(skb),
         })
     }
 
     /// Put it in `ring`; the new tail
     pub fn queue(&mut self, ring: &mut TxRing) -> ModResult<usize> {
-        ring.add(&self.plan, &mut self.skb)
+        ring.add((&self.plan, self.sent), &mut self.skb)
     }
 }
 
@@ -454,6 +478,17 @@ mod tests {
         h[46] = 0xf0;
         assert_eq!(plan(&tso_info(), Some(&mut h)), Err(EINVAL));
         assert_eq!(plan(&tso_info(), Some(&mut h[..40])), Err(EINVAL));
+    }
+
+    /// 21 segments, each with its 66 bytes of headers
+    #[test]
+    fn counted_as_on_the_wire() {
+        assert_eq!(on_wire(&csum_info()), Sent::one(1000));
+        let want = Sent {
+            packets: 21,
+            bytes: 30_000 + 21 * 66,
+        };
+        assert_eq!(on_wire(&tso_info()), want);
     }
 
     /// Every byte once, in order, whatever the workarounds cut off

@@ -38,7 +38,7 @@ mod driver {
     use hk_mod::irq::IrqReturn;
     use hk_mod::net::{
         EthAddr, NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef,
-        NetDevRegistration, NetDevWeak, RxMode, Skb, ethtool,
+        NetDevRegistration, NetDevWeak, RxMode, Sent, Skb, ethtool,
     };
     use hk_mod::pci::{
         PCI_IRQ_ALL_TYPES, PCI_IRQ_LEGACY, PciDev, PciDriver, PciId, PciIrqHandler, PciIrqMode,
@@ -222,6 +222,20 @@ mod driver {
             IrqReturn::Handled
         }
 
+        /// Take back what the device has sent (Linux rtl_tx)
+        fn clean_tx(&self) -> Sent {
+            let mut tx = self.tx.lock();
+            let Some(tx) = tx.as_mut() else {
+                return Sent::default();
+            };
+            // Linux 8168 burst quirk: re-kick NPQ if more TX descriptors
+            // remain queued after reclaiming a completed batch.
+            if tx.reclaim() > 0 && tx.pending() > 0 {
+                self.doorbell_tx();
+            }
+            tx.take_sent()
+        }
+
         fn poll(&self, budget: usize) -> usize {
             let dev = self.netdev();
             let isr = self.pending_isr.swap(0, Ordering::AcqRel) as u16;
@@ -233,20 +247,14 @@ mod driver {
             if isr & intr::SYS_ERR != 0 && self.is_8169 {
                 printkln!("r8169: PCI system error (ISR={:#06x})", isr);
             }
-            if let Some(tx) = self.tx.lock().as_mut() {
-                let freed = tx.reclaim();
-                // Linux 8168 burst quirk: re-kick NPQ if more TX descriptors
-                // remain queued after reclaiming a completed batch.
-                if freed > 0 && tx.pending() > 0 {
-                    self.doorbell_tx();
-                }
-            }
+            let sent = self.clean_tx();
 
             // Batch 16 SKBs (256 B) to keep the NAPI RX stack shallow.
             const RX_BATCH: usize = 16;
             let mut frames: [Option<Skb>; RX_BATCH] = [const { None }; RX_BATCH];
             let mut work = 0usize;
             if let Some(d) = dev.as_ref() {
+                d.borrow().tx_sent(sent);
                 while work < budget {
                     let want = (budget - work).min(RX_BATCH);
                     let mut out_n = 0usize;
@@ -349,7 +357,7 @@ mod driver {
             Ok(())
         }
 
-        fn stop(&self) {
+        fn stop(&self, dev: NetDevBorrow) {
             if let Some(napi) = self.napi_ref() {
                 napi.disable();
             }
@@ -359,6 +367,8 @@ mod driver {
             let io = self.io();
             self.hw.lock().hw_quiesce(&io);
             self.pci().disable_device();
+            let sent = self.tx.lock().as_mut().map(TxRing::take_sent);
+            dev.tx_sent(sent.unwrap_or_default());
         }
 
         fn set_rx_mode(&self, mode: &RxMode<'_>) {
@@ -413,11 +423,12 @@ mod driver {
     }
 
     /// # Safety
-    /// Kernel calls with `ctx` from `Arc::into_raw(R8169)`.
-    unsafe extern "C" fn r8169_stop(ctx: *mut c_void, _dev: *const HkNetDev) -> i32 {
+    /// Kernel calls with `ctx` from `Arc::into_raw(R8169)` and live `dev`.
+    unsafe extern "C" fn r8169_stop(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
         // SAFETY: `ctx` points to live `R8169`.
         let d = unsafe { &*ctx.cast::<R8169>() };
-        d.stop();
+        // SAFETY: `dev` is live during `stop`.
+        d.stop(unsafe { NetDevBorrow::from_raw(dev) });
         0
     }
 

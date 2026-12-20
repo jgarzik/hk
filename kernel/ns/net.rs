@@ -510,7 +510,9 @@ impl NetDeviceOps for LoopbackOps {
         skb.orphan();
         let len = skb.len();
         let dev = skb.dev.clone().ok_or(KernelError::NoDevice)?;
+        // Sent and received, or neither (Linux dev_lstats_add)
         if crate::net::dev::netif_rx(skb) {
+            dev.stats.tx_sent(1, len as u64);
             dev.stats.rx_packet(len);
         }
         Ok(())

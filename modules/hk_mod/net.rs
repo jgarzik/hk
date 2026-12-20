@@ -13,9 +13,10 @@ use crate::drv_abi::{
     hk_napi_enable, hk_napi_polls, hk_napi_schedule, hk_netdev_carrier_off, hk_netdev_carrier_ok,
     hk_netdev_carrier_on, hk_netdev_downgrade, hk_netdev_inc_multicast, hk_netdev_inc_rx_dropped,
     hk_netdev_inc_rx_errors, hk_netdev_name, hk_netdev_put, hk_netdev_register, hk_netdev_running,
-    hk_netdev_rx_packet, hk_netdev_unregister, hk_netdev_weak_free, hk_netdev_weak_upgrade,
-    hk_netif_receive_skb, hk_skb_alloc, hk_skb_data, hk_skb_dma_map, hk_skb_dma_unmap, hk_skb_free,
-    hk_skb_head_mut, hk_skb_len, hk_skb_may_pull, hk_skb_pad_to, hk_skb_put, hk_skb_tx_info,
+    hk_netdev_rx_packet, hk_netdev_tx_sent, hk_netdev_unregister, hk_netdev_weak_free,
+    hk_netdev_weak_upgrade, hk_netif_receive_skb, hk_skb_alloc, hk_skb_data, hk_skb_dma_map,
+    hk_skb_dma_unmap, hk_skb_free, hk_skb_head_mut, hk_skb_len, hk_skb_may_pull, hk_skb_pad_to,
+    hk_skb_put, hk_skb_tx_info,
 };
 use crate::err::{ENOMEM, ModResult};
 use crate::try_box;
@@ -252,6 +253,27 @@ impl Drop for TxSkb {
     }
 }
 
+/// Packets a device has sent, kept with its ring until they are added to
+/// its statistics ([`NetDevBorrow::tx_sent`])
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sent {
+    pub packets: u64,
+    pub bytes: u64,
+}
+
+impl Sent {
+    pub const fn one(bytes: u64) -> Self {
+        Self { packets: 1, bytes }
+    }
+}
+
+impl core::ops::AddAssign for Sent {
+    fn add_assign(&mut self, o: Self) {
+        self.packets += o.packets;
+        self.bytes += o.bytes;
+    }
+}
+
 /// Borrowed view of a `*const HkNetDev` (e.g. inside `open`/`stop`/`post_alloc`).
 #[derive(Clone, Copy)]
 pub struct NetDevBorrow {
@@ -293,6 +315,14 @@ impl NetDevBorrow {
         unsafe { hk_netdev_running(self.raw) }
     }
 
+    /// Count what was sent
+    pub fn tx_sent(&self, s: Sent) {
+        if s.packets != 0 {
+            // SAFETY: `self.raw` is live.
+            unsafe { hk_netdev_tx_sent(self.raw, s.packets, s.bytes) };
+        }
+    }
+
     pub fn name(&self) -> String {
         let mut buf = [0u8; 32];
         // SAFETY: `self.raw` is live; `buf` is writable.
@@ -314,6 +344,11 @@ unsafe impl Send for NetDevRef {}
 unsafe impl Sync for NetDevRef {}
 
 impl NetDevRef {
+    pub fn borrow(&self) -> NetDevBorrow {
+        // SAFETY: live as long as `self`, as `NetDevBorrow` asks.
+        unsafe { NetDevBorrow::from_raw(self.raw) }
+    }
+
     pub fn name(&self) -> String {
         // SAFETY: `self.raw` is live.
         unsafe { NetDevBorrow::from_raw(self.raw) }.name()
