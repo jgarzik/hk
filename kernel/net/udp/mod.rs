@@ -1,10 +1,11 @@
 //! UDP (Linux net/ipv4/udp.c, datagram.c)
 //!
 //! Sockets live in the UDP table (`table`: Linux udp_table's hash by
-//! port and hash2 by address and port), from bind/autobind until close
-//! (or disconnect of an autobound port). Binding follows Linux
-//! SO_REUSEADDR/SO_REUSEPORT rules (`inet::port::conflict`); ephemeral
-//! ports come from `ip_local_port_range` at a keyed-hash offset.
+//! port, hash2 by local address and port, and hash4 by 4-tuple for
+//! connected sockets), from bind/autobind until close (or disconnect of
+//! an autobound port). Binding follows Linux SO_REUSEADDR/SO_REUSEPORT
+//! rules (`inet::port::conflict`); ephemeral ports come from
+//! `ip_local_port_range` at a keyed-hash offset.
 //! Receive lookup scores candidates like Linux compute_score, spreads a
 //! SO_REUSEPORT group by flow hash, and delivers broadcasts to every
 //! matching socket. The receive queue is bounded by SO_RCVBUF (drops
@@ -301,8 +302,6 @@ impl UdpSock {
             self.unhash(&mut g);
         }
     }
-
-    // --- send ------------------------------------------------------------
 
     /// Destination of a send: msg_name or the connected peer
     fn dest(&self, m: &SendMsg<'_>) -> Result<(Ipv4Addr, u16, bool), KernelError> {
@@ -876,8 +875,9 @@ impl ProtoOps for UdpSock {
 
     fn getname(&self, peer: bool) -> Result<Vec<u8>, KernelError> {
         if peer {
-            // Load `connected` (Acquire) BEFORE `inet.get()` so peer address
-            // fields stored before `connected.store(true, Release)` are visible.
+            // Load `connected` (Acquire) before `inet.get()` so peer address
+            // fields stored before `connected.store(true, Release)` are
+            // visible.
             if !self.connected.load(Ordering::Acquire) {
                 return Err(KernelError::NotConnected);
             }
@@ -1205,9 +1205,10 @@ fn queue_rcv(net: &crate::net::NetNamespace, s: &UdpSock, mut skb: SkBuff) {
 /// Queue one datagram, or with UDP_GRO one skb of several (Linux
 /// udp_queue_rcv_one_skb)
 fn queue_rcv_one(net: &crate::net::NetNamespace, s: &UdpSock, mut skb: SkBuff) {
-    // Linux udp_queue_rcv_one_skb -> sk_filter_trim_cap(sk, skb, sizeof(udphdr)):
-    // filter sees the UDP header at offset 0 and never trims below UDP_HLEN;
-    // drops jump to `drop:` which increments UDP_MIB_INERRORS and sk_drops.
+    // Linux udp_queue_rcv_one_skb -> sk_filter_trim_cap(sk, skb,
+    // sizeof(udphdr)): filter sees the UDP header at offset 0 and never
+    // trims below UDP_HLEN; drops jump to `drop:` which increments
+    // UDP_MIB_INERRORS and sk_drops.
     if s.sk.has_filter() {
         if skb.unpull(UDP_HLEN).is_none() {
             net.mib.udp.inc(UDP_MIB_INERRORS);

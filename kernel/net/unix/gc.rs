@@ -80,7 +80,6 @@ pub struct Graph {
 // `UNIX_GC`
 unsafe impl UniqueOwner for Graph {}
 
-/// A graph field
 pub type GcCell<T> = LockedBy<T, Graph>;
 
 /// Linux unix_vertex_index
@@ -408,7 +407,6 @@ fn scc_dead(g: &mut Graph, start: &Arc<Vertex>) -> bool {
     !PEEK_SEQ.read_retry(seq) && dead
 }
 
-/// Move every skb of `q` to `hit`
 fn splice(q: &mut OwnedList<SkbOwned>, hit: &mut OwnedList<SkbOwned>) {
     while let Some(skb) = q.pop_front() {
         hit.push_back(skb);
