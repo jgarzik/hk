@@ -175,13 +175,12 @@ pub fn try_reclaim_swap(e: SwapEntry) {
 /// (page lock, I/O): mmap_lock held for reading, no spinlock. `Retry`
 /// if the slot was freed meanwhile (the PTE changed). `major` is set if
 /// the page was not in the cache (Linux VM_FAULT_MAJOR).
-pub fn read_swap_page(e: SwapEntry, major: &mut bool) -> Result<u64, VmFault> {
+pub fn read_swap_page(e: SwapEntry, major: &mut bool) -> Result<PageGuard, VmFault> {
     loop {
         if let Some(phys) = lookup(e) {
             let guard = PageGuard::lock(crate::mm::PhysAddr::new(phys));
             if holds(phys, e) {
-                guard.disarm();
-                return Ok(phys);
+                return Ok(guard);
             }
             drop(guard);
             FRAME_ALLOCATOR.decref(phys);
@@ -211,7 +210,7 @@ fn settled(e: SwapEntry) -> bool {
 
 /// Read `e`, whose slot this task claimed (SWAP_HAS_CACHE), into a new
 /// locked swap-cache page
-fn read_new(e: SwapEntry) -> Result<u64, VmFault> {
+fn read_new(e: SwapEntry) -> Result<PageGuard, VmFault> {
     let Some(phys) = crate::mm::fault::alloc_user_charged(crate::cgroup::memory::ChargeKind::Anon)
     else {
         swapcache_clear(e);
@@ -240,8 +239,7 @@ fn read_new(e: SwapEntry) -> Result<u64, VmFault> {
         pg.set_flag(crate::mm::page::PG_SWAPBACKED);
     }
     super::lru::lru_add(phys);
-    guard.disarm();
-    Ok(phys)
+    Ok(guard)
 }
 
 /// swapoff: bring every page of `si` back into memory (Linux

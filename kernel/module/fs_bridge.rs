@@ -427,10 +427,15 @@ impl Aops for ModuleFs {
         buffer::block_dirty_folio(m, phys);
     }
 
-    fn read_folio(&self, inode: &Inode, phys: u64, index: u64) -> Result<(), KernelError> {
+    fn read_folio(
+        &self,
+        inode: &Inode,
+        page: crate::mm::page::PageGuard,
+        index: u64,
+    ) -> Result<(), KernelError> {
         if let Some(f) = self.ops.read_inline_page {
-            let pa = crate::mm::PhysAddr::new(phys);
-            // SAFETY: `phys` is a locked page owned by the page cache for the duration of `read_folio`.
+            let pa = page.phys();
+            // SAFETY: `page` holds the page lock for the duration of `read_folio`.
             let buf = unsafe { crate::mm::page::frame_bytes(pa) };
             buf.fill(0);
             let rc = f(
@@ -440,24 +445,32 @@ impl Aops for ModuleFs {
                 buf.len(),
             );
             if rc > 0 {
-                filemap::set_uptodate(phys);
-                crate::mm::page::unlock_page(pa);
+                filemap::set_uptodate(pa.as_u64());
                 return Ok(());
             }
             if rc < 0 {
-                crate::mm::page::unlock_page(pa);
                 return errno_to_result(rc);
             }
         }
-        mpage::mpage_read_folio(inode, phys, mod_get_block_trampoline);
+        mpage::mpage_read_folio(inode, page, mod_get_block_trampoline);
         Ok(())
     }
 
-    fn writepage(&self, inode: &Inode, phys: u64, _index: u64) -> Result<(), KernelError> {
-        mpage::mpage_write_folio(inode, phys, mod_get_block_trampoline)
+    fn writepage(
+        &self,
+        inode: &Inode,
+        page: &crate::mm::page::PageGuard,
+        _index: u64,
+    ) -> Result<(), KernelError> {
+        mpage::mpage_write_folio(inode, page, mod_get_block_trampoline)
     }
 
-    fn write_begin(&self, inode: &Inode, pos: u64, len: usize) -> Result<u64, KernelError> {
+    fn write_begin(
+        &self,
+        inode: &Inode,
+        pos: u64,
+        len: usize,
+    ) -> Result<crate::mm::page::PageGuard, KernelError> {
         if let Some(pre) = self.ops.pre_write {
             errno_to_result(pre(core::ptr::from_ref(inode).cast::<HkInode>(), pos, len))?;
         }
@@ -474,8 +487,15 @@ impl Aops for ModuleFs {
         r
     }
 
-    fn write_end(&self, inode: &Inode, pos: u64, len: usize, copied: usize, phys: u64) -> usize {
-        let written = buffer::generic_write_end(inode, pos, len, copied, phys);
+    fn write_end(
+        &self,
+        inode: &Inode,
+        pos: u64,
+        len: usize,
+        copied: usize,
+        page: crate::mm::page::PageGuard,
+    ) -> usize {
+        let written = buffer::generic_write_end(inode, pos, len, copied, page);
         if written < len {
             self.call_write_failed(inode, pos + len as u64);
         }

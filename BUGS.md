@@ -59,20 +59,15 @@ infallible, so each one is investigated, not written off.
   offers, and for as many none of its ACKs. BUSYBOX_UDHCPC runs it again
   after such a reply; drop that when the image's busybox has a fix.
 
-## unsafe not yet wrapped or documented (doc/UNSAFE.md)
+## unsafe not yet wrapped (doc/UNSAFE.md)
 
-Files marked `#![expect(clippy::undocumented_unsafe_blocks)]
-// TODO(unsafe)` (`git grep -l 'TODO(unsafe)' -- '*.rs' ':!user'`) remain.
-Most of their blocks belong in a missing wrapper:
+Remaining raw-pointer/integer patterns that still need a safe wrapper:
 
-- **Frames:** an owned / page-locked / PTL-held frame borrow type in
-  place of the `mm/page.rs` `frame_bytes` unsafe fn (callers: vfat,
-  pipe, fault, filemap, swap, blkdev_ops) and `zero_frame_racy`
-  (callers: buffer, mpage), and in the safe fns that take a page they
-  require locked by its address alone (`fs/pageio/buffer.rs`
-  block_read_full_folio, block_write_full_folio,
-  folio_zero_new_buffers; `fs/pageio/mpage.rs`). `mm/filemap.rs`
-  `zero_page` is still a safe fn zeroing any frame.
+- **Frames:** an owned / PTL-held frame borrow type in place of the
+  `mm/page.rs` `frame_bytes` unsafe fn (callers: pipe, fault, iov_iter,
+  fs_bridge) and raw-bio `zero_frame_racy` (`block/dio.rs`,
+  `fs/pageio/buffer.rs` `guard_bio_eod`). Locked page-cache pages now
+  carry `PageGuard` with safe `zero_range`/`zero_all`/`zero_from`.
 - **Lists:** an intrusive `CursorMut` for the walk-and-remove loops
   (futex, waitqueue, sched, percpu).
 - **Callbacks:** smp calls with a plain `usize` (`smp_call_function_many`

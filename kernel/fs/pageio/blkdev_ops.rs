@@ -427,34 +427,54 @@ impl Aops for BdevAops {
     /// Linux blkdev_read_folio: block_read_full_folio, which unlocks the
     /// page when the read ends; a removed device's page is unlocked
     /// unread (EIO)
-    fn read_folio(&self, inode: &Inode, phys: u64, _index: u64) -> Result<(), KernelError> {
-        if let Err(e) = inode_bdev(inode) {
-            crate::mm::page::unlock_page(crate::mm::PhysAddr::new(phys));
-            return Err(e);
-        }
-        buffer::block_read_full_folio(inode, phys, blkdev_get_block);
+    fn read_folio(
+        &self,
+        inode: &Inode,
+        page: crate::mm::page::PageGuard,
+        _index: u64,
+    ) -> Result<(), KernelError> {
+        let _b = inode_bdev(inode)?;
+        buffer::block_read_full_folio(inode, page, blkdev_get_block);
         Ok(())
     }
 
     /// Linux blkdev_writepages: block_write_full_folio, the dirty
     /// buffers only
-    fn writepage(&self, inode: &Inode, phys: u64, _index: u64) -> Result<(), KernelError> {
+    fn writepage(
+        &self,
+        inode: &Inode,
+        page: &crate::mm::page::PageGuard,
+        _index: u64,
+    ) -> Result<(), KernelError> {
         let _b = inode_bdev(inode)?;
-        buffer::block_write_full_folio(inode, phys, blkdev_get_block)
+        buffer::block_write_full_folio(inode, page, blkdev_get_block)
     }
 
     /// Linux blkdev_buffered_write's iomap_write_begin with
     /// IOMAP_F_BUFFER_HEAD: the blocks the write covers in part read in
-    fn write_begin(&self, inode: &Inode, pos: u64, len: usize) -> Result<u64, KernelError> {
+    fn write_begin(
+        &self,
+        inode: &Inode,
+        pos: u64,
+        len: usize,
+    ) -> Result<crate::mm::page::PageGuard, KernelError> {
         buffer::block_write_begin(inode, pos, len, blkdev_get_block)
     }
 
     /// Linux iomap_write_end with IOMAP_F_BUFFER_HEAD: block_write_end,
     /// the written buffers dirty (a short copy into a page not uptodate
     /// takes nothing); the device's size is fixed
-    fn write_end(&self, _inode: &Inode, pos: u64, len: usize, copied: usize, phys: u64) -> usize {
-        let n = buffer::block_write_end(phys, pos, len, copied);
-        crate::mm::page::unlock_page(crate::mm::PhysAddr::new(phys));
+    fn write_end(
+        &self,
+        _inode: &Inode,
+        pos: u64,
+        len: usize,
+        copied: usize,
+        page: crate::mm::page::PageGuard,
+    ) -> usize {
+        let phys = page.phys_u64();
+        let n = buffer::block_write_end(&page, pos, len, copied);
+        drop(page);
         filemap::put_page(phys);
         n
     }
@@ -462,14 +482,20 @@ impl Aops for BdevAops {
     /// The page without waiting (Linux FGP_NOWAIT), then its blocks: a
     /// page it returns is uptodate or wholly written, so no block is
     /// read
-    fn write_begin_nowait(&self, inode: &Inode, pos: u64, len: usize) -> Result<u64, KernelError> {
-        let phys = filemap::grab_nowait(inode, pos, len)?;
-        if let Err(e) = buffer::block_write_begin_int(inode, phys, pos, len, blkdev_get_block) {
-            crate::mm::page::unlock_page(crate::mm::PhysAddr::new(phys));
+    fn write_begin_nowait(
+        &self,
+        inode: &Inode,
+        pos: u64,
+        len: usize,
+    ) -> Result<crate::mm::page::PageGuard, KernelError> {
+        let page = filemap::grab_nowait(inode, pos, len)?;
+        if let Err(e) = buffer::block_write_begin_int(inode, &page, pos, len, blkdev_get_block) {
+            let phys = page.phys_u64();
+            drop(page);
             filemap::put_page(phys);
             return Err(e);
         }
-        Ok(phys)
+        Ok(page)
     }
 
     /// Linux block_invalidate_folio

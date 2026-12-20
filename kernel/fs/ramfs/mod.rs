@@ -56,10 +56,14 @@ use crate::util::kalloc::try_arc;
 pub struct RamfsAops;
 
 impl Aops for RamfsAops {
-    fn read_folio(&self, _inode: &Inode, phys: u64, _index: u64) -> Result<(), KernelError> {
-        filemap::zero_page(phys, 0);
-        filemap::set_uptodate(phys);
-        crate::mm::page::unlock_page(crate::mm::PhysAddr::new(phys));
+    fn read_folio(
+        &self,
+        _inode: &Inode,
+        page: crate::mm::page::PageGuard,
+        _index: u64,
+    ) -> Result<(), KernelError> {
+        page.zero_all();
+        filemap::set_uptodate(page.phys_u64());
         Ok(())
     }
 
@@ -101,11 +105,21 @@ pub static RAMFS_AOPS: RamfsAops = RamfsAops;
 pub struct TmpfsAops;
 
 impl Aops for TmpfsAops {
-    fn read_folio(&self, inode: &Inode, phys: u64, index: u64) -> Result<(), KernelError> {
-        RAMFS_AOPS.read_folio(inode, phys, index)
+    fn read_folio(
+        &self,
+        inode: &Inode,
+        page: crate::mm::page::PageGuard,
+        index: u64,
+    ) -> Result<(), KernelError> {
+        RAMFS_AOPS.read_folio(inode, page, index)
     }
 
-    fn write_begin(&self, inode: &Inode, pos: u64, len: usize) -> Result<u64, KernelError> {
+    fn write_begin(
+        &self,
+        inode: &Inode,
+        pos: u64,
+        len: usize,
+    ) -> Result<crate::mm::page::PageGuard, KernelError> {
         use crate::mm::memfd::{F_SEAL_FUTURE_WRITE, F_SEAL_GROW, F_SEAL_WRITE};
         let sl = seals(inode);
         if sl & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0

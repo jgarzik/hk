@@ -28,7 +28,7 @@ use crate::fs::pageio::buffer::{
     folio_start_writeback, folio_wait_writeback, guard_bio_eod, ring,
 };
 use crate::mm::filemap::{self, PAGE_SIZE};
-use crate::mm::page::zero_frame_racy;
+use crate::mm::page::PageGuard;
 use crate::util::error::KernelError;
 
 /// The disk run a page's first blocks map to: its first block, how many
@@ -142,8 +142,9 @@ fn map_read(inode: &Inode, phys: u64, get_block: GetBlock) -> Option<(Option<Run
 /// only at the end are read in one bio, the holes zeroed; otherwise
 /// block_read_full_folio. The page is unlocked when the read ends,
 /// uptodate if it worked.
-pub fn mpage_read_folio(inode: &Inode, phys: u64, get_block: GetBlock) {
-    // SAFETY: the caller holds the page lock
+pub fn mpage_read_folio(inode: &Inode, page: PageGuard, get_block: GetBlock) {
+    let phys = page.phys_u64();
+    // SAFETY: `page` holds the page lock
     let mapped = if unsafe { folio_buffers(phys) }.is_some() {
         None
     } else {
@@ -152,35 +153,30 @@ pub fn mpage_read_folio(inode: &Inode, phys: u64, get_block: GetBlock) {
     let Some((run, first_hole)) = mapped else {
         // confused
         if filemap::uptodate(phys) {
-            return crate::mm::page::unlock_page(crate::mm::PhysAddr::new(phys));
+            return;
         }
-        return buffer::block_read_full_folio(inode, phys, get_block);
+        return buffer::block_read_full_folio(inode, page, get_block);
     };
     let blkbits = inode.blkbits();
     if first_hole != PAGE_SIZE >> blkbits {
-        // SAFETY: the locked page (the caller's); its tail
-        unsafe {
-            zero_frame_racy(
-                crate::mm::PhysAddr::new(phys),
-                first_hole << blkbits,
-                PAGE_SIZE - (first_hole << blkbits),
-            )
-        };
+        page.zero_range(first_hole << blkbits, PAGE_SIZE - (first_hole << blkbits));
     }
     match run {
-        // SAFETY: the locked page (the caller's), unlocked by the read's
-        // end
-        Some(r) => unsafe {
-            submit(
-                phys,
-                &r,
-                blkbits,
-                BioOp::Read,
-                crate::block::blkdev::BioEndIo::from_u64::<MpageReadEndIo>(phys),
-            )
-        },
-        // All holes
-        None => folio_end_read(phys, true),
+        Some(r) => {
+            page.disarm();
+            // SAFETY: `page` transferred `PG_locked` ownership to `MpageReadEndIo`.
+            unsafe {
+                submit(
+                    phys,
+                    &r,
+                    blkbits,
+                    BioOp::Read,
+                    crate::block::blkdev::BioEndIo::from_u64::<MpageReadEndIo>(phys),
+                )
+            }
+        }
+        // All holes: mark uptodate; `page` unlocks on drop.
+        None => filemap::set_uptodate(phys),
     }
 }
 
@@ -299,10 +295,15 @@ unsafe fn clean_buffers(phys: u64, blocks: usize) {
 /// past the size zeroed first; any other page through
 /// block_write_full_folio, its dirty buffers only. The page stays
 /// locked; EIO if the write failed.
-pub fn mpage_write_folio(inode: &Inode, phys: u64, get_block: GetBlock) -> Result<(), KernelError> {
+pub fn mpage_write_folio(
+    inode: &Inode,
+    page: &PageGuard,
+    get_block: GetBlock,
+) -> Result<(), KernelError> {
+    let phys = page.phys_u64();
     let i_size = inode.get_size();
     let pos = filemap::folio_pos(phys);
-    // SAFETY: the caller holds the page lock throughout
+    // SAFETY: `page` holds the page lock throughout
     let run = match unsafe { folio_buffers(phys) } {
         // SAFETY: as above
         Some(head) => unsafe { buffers_run(phys, head) },
@@ -317,14 +318,13 @@ pub fn mpage_write_folio(inode: &Inode, phys: u64, get_block: GetBlock) -> Resul
     // Don't bother writing beyond EOF, truncate will discard the folio
     let Some(run) = run.filter(|_| pos < i_size) else {
         // confused
-        return buffer::block_write_full_folio(inode, phys, get_block);
+        return buffer::block_write_full_folio(inode, page, get_block);
     };
     if pos + PAGE_SIZE as u64 > i_size {
         // The page straddles i_size: zeroed past it on each and every
         // write, as it may be mmapped
         let length = (i_size - pos) as usize;
-        // SAFETY: the locked page (the caller's); its tail
-        unsafe { zero_frame_racy(crate::mm::PhysAddr::new(phys), length, PAGE_SIZE - length) };
+        page.zero_range(length, PAGE_SIZE - length);
     }
     let w = WriteIo {
         phys,
