@@ -2,15 +2,15 @@
 #
 # Build the application ladder's image: Debian trixie minbase plus the
 # unmodified packages of PACKAGES, as an uncompressed newc cpio, with
-# rootless mmdebstrap. Cached by input hash like tools/debian-root.sh.
+# rootless mmdebstrap. Cached by input hash like tools/debian/root.sh.
 # Prints the image's path.
 #
-# Usage: tools/debian-apps-root.sh <x86_64|aarch64>
-# Env:   DEBIAN_MIRROR, DEBIAN_CACHE_DIR as tools/debian-root.sh
+# Usage: tools/debian/apps-root.sh <x86_64|aarch64>
+# Env:   DEBIAN_MIRROR, DEBIAN_CACHE_DIR as tools/debian/root.sh
 
 set -euo pipefail
 
-TOP=$(cd "$(dirname "$0")/.." && pwd)
+TOP=$(cd "$(dirname "$0")/../.." && pwd)
 . "$TOP/tools/image-work.sh"
 case "$1" in
     x86_64) DEB_ARCH=amd64 ;;
@@ -33,7 +33,7 @@ exec 9> "$CPIO.lock"
 flock 9
 if [ ! -s "$CPIO" ]; then
     work_begin hk-debian-apps "$CPIO"
-    # Affects qemu-user too (see tools/debian-root.sh)
+    # Affects qemu-user too (see tools/debian/root.sh)
     unset QEMU_CPU
     work_mmdebstrap --variant=minbase --architectures="$DEB_ARCH" \
         --include="$PACKAGES" --keyring="$KEYRING" --format=tar \

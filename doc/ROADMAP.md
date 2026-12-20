@@ -27,8 +27,8 @@ Unmodified Debian programs at work, on the same two architectures and
 against the same reference (`make check-apps`, `check-apps-arm`; by
 hand): procps, strace, SQLite, Git, Redis, nginx, OpenSSH. What a
 program trips over is fixed as found. Next rungs, each a step in
-`tools/debian-apps-test.sh` with its package in
-`tools/debian-apps-root.sh`:
+`tools/debian/apps-test.sh` with its package in
+`tools/debian/apps-root.sh`:
 
 - The same programs as systemd services, with their shipped units.
 - PostgreSQL (SysV and POSIX shared memory, fsync), Python's own test

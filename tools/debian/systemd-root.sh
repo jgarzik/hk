@@ -3,9 +3,9 @@
 # Build a Debian trixie systemd rootfs as an uncompressed newc cpio using
 # rootless mmdebstrap (--mode=unshare), cached by input hash under
 # DEBIAN_CACHE_DIR (default ~/.cache/hk-debian). Kept separate from
-# tools/debian-root.sh so L0-L6 sysvinit images and cache hashes stay intact.
+# tools/debian/root.sh so L0-L6 sysvinit images and cache hashes stay intact.
 #
-# Usage: tools/debian-systemd-root.sh <x86_64|aarch64>
+# Usage: tools/debian/systemd-root.sh <x86_64|aarch64>
 # Env:   DEBIAN_RELEASE    Debian suite (default: trixie)
 #        DEBIAN_MIRROR     Debian mirror URL (default: http://deb.debian.org/debian)
 #        DEBIAN_CACHE_DIR  Shared cache dir (default: ~/.cache/hk-debian)
@@ -13,7 +13,7 @@
 
 set -euo pipefail
 
-TOP=$(cd "$(dirname "$0")/.." && pwd)
+TOP=$(cd "$(dirname "$0")/../.." && pwd)
 . "$TOP/tools/image-work.sh"
 ARCH=${1:-$(uname -m)}
 case "$ARCH" in
@@ -59,7 +59,7 @@ fi
 
 HASH=$( (
     printf 'v1\n%s\n%s\n%s\n%s\n' "$RELEASE" "$MIRROR" "$DEB_ARCH" "$PACKAGES"
-    cat "$TOP/tools/debian-systemd-root.sh" "$TOP/tools/tar2cpio.py"
+    cat "$TOP/tools/debian/systemd-root.sh" "$TOP/tools/tar2cpio.py"
 ) | sha256sum | cut -c1-16 )
 
 mkdir -p "$CACHE_DIR" "$TOP/target/debian"

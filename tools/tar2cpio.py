@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Convert a POSIX/GNU tar archive into an uncompressed SVR4 newc cpio archive.
 
-Used by tools/debian-root.sh to turn rootless `mmdebstrap --mode=unshare
+Used by tools/debian/root.sh to turn rootless `mmdebstrap --mode=unshare
 --format=tar` output into an initramfs cpio without unpacking root-owned files
 onto the host filesystem, preserving uid/gid, setuid/setgid modes, symlinks,
 hardlinks, FIFOs, and device nodes for both Linux init/initramfs.c and hk's

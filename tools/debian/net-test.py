@@ -21,7 +21,7 @@ verifies:
   8. Real glibc DNS resolution through slirp 10.0.2.3 (`getent ahostsv4`).
   9. Clean sysvinit runlevel 0 `poweroff` (QEMU exit 0).
 
-All serial bytes are teed to `--log` so tools/debian-ledger.py can analyze
+All serial bytes are teed to `--log` so tools/debian/ledger.py can analyze
 compat trace events from the run.
 """
 
@@ -38,9 +38,10 @@ import tempfile
 import time
 
 from debian_shutdown import shutdown_seen
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from stop_signals import exit_on_signals
 
-TOP = Path(__file__).resolve().parent.parent
+TOP = Path(__file__).resolve().parents[2]
 
 GUEST_SCRIPT = r"""#!/bin/bash
 set -u
@@ -372,7 +373,7 @@ def run_net_test(
     arch: str, nic: str, mem: str, smp: str, timeout: float, log_path: Path
 ) -> None:
     subprocess.run(
-        [str(TOP / "tools/debian-root.sh"), arch],
+        [str(TOP / "tools/debian/root.sh"), arch],
         check=True,
         stdout=subprocess.DEVNULL,
     )

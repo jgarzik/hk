@@ -16,7 +16,7 @@ Phase 0 (P):
 Classifies each demand as `present`, `absent`, or `unknown` against the hk
 kernel source tree, writes one line per demand to --out, and optionally writes
 all /proc, /sys, /dev paths that Linux answered with ENOENT to --linux-enoent
-so tools/debian-ledger.py can filter them out.
+so tools/debian/ledger.py can filter them out.
 """
 
 from __future__ import annotations
@@ -318,7 +318,7 @@ def parse_trace(trace_path: Path) -> tuple[dict[tuple[str, str], int], set[str]]
 
 
 def main(argv: list[str] | None = None) -> int:
-    default_hk = Path(__file__).resolve().parent.parent
+    default_hk = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(
         description="Reduce a Linux strace log into a classified hk demand manifest."
     )

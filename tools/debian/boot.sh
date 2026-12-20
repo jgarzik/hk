@@ -7,7 +7,7 @@
 # /usr/local/bin/hk-deb-test.
 #
 # Usage:
-#   tools/debian-boot.sh --kernel linux|hk --arch x86_64|aarch64 \
+#   tools/debian/boot.sh --kernel linux|hk --arch x86_64|aarch64 \
 #       --mode l0|sh|rcs|full|disk-ro|disk-rw|systemd|systemd-probe|apps [--root <spec>] [--log <path>] [--fsck-after]
 #
 # Env:
@@ -20,7 +20,7 @@
 
 set -euo pipefail
 
-TOP=$(cd "$(dirname "$0")/.." && pwd)
+TOP=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$TOP"
 
 KERNEL_KIND=linux
@@ -112,12 +112,12 @@ fi
 # Ensure base Debian rootfs exists (cached by input hash)
 if [ "$IS_SYSTEMD" = 1 ]; then
     if [ -z "${DEBIAN_BASE_CPIO:-}" ]; then
-        "$TOP/tools/debian-systemd-root.sh" "$ARCH" >/dev/null
+        "$TOP/tools/debian/systemd-root.sh" "$ARCH" >/dev/null
     fi
     BASE_CPIO=${DEBIAN_BASE_CPIO:-$TOP/target/debian/debian-systemd-$ARCH.cpio}
 else
     if [ -z "${DEBIAN_BASE_CPIO:-}" ]; then
-        "$TOP/tools/debian-root.sh" "$ARCH" >/dev/null
+        "$TOP/tools/debian/root.sh" "$ARCH" >/dev/null
     fi
     BASE_CPIO=${DEBIAN_BASE_CPIO:-$TOP/target/debian/debian-$ARCH.cpio}
 fi
@@ -132,10 +132,10 @@ EXTRA_CMDLINE=
 
 if [ "$IS_DISK" = 1 ]; then
     if [ "$IS_SYSTEMD" = 1 ]; then
-        "$TOP/tools/debian-systemd-disk.sh" "$ARCH" >/dev/null
+        "$TOP/tools/debian/systemd-disk.sh" "$ARCH" >/dev/null
         BASE_DISK="$TOP/target/debian/debian-systemd-$ARCH.img"
     else
-        "$TOP/tools/debian-disk.sh" "$ARCH" >/dev/null
+        "$TOP/tools/debian/disk.sh" "$ARCH" >/dev/null
         BASE_DISK="$TOP/target/debian/debian-$ARCH.img"
     fi
     if [ "$FSCK_AFTER" = 1 ]; then
@@ -384,7 +384,7 @@ case " $CMDLINE " in
         exec /sbin/poweroff -f
         ;;
     *" hk.deb=apps "*)
-        # The application ladder (tools/debian-apps.sh)
+        # The application ladder (tools/debian/apps.sh)
         hostname -F /etc/hostname
         ip link set lo up
         mkdir -p /dev/pts /dev/shm
@@ -444,13 +444,13 @@ exit 0
 RCLOCAL
     chmod 0755 "$OVERLAY_DIR/etc/rc.local"
 
-    if [ -f "$TOP/tools/debian-guest-test.sh" ]; then
-        cp "$TOP/tools/debian-guest-test.sh" "$OVERLAY_DIR/usr/local/bin/hk-deb-test"
+    if [ -f "$TOP/tools/debian/guest-test.sh" ]; then
+        cp "$TOP/tools/debian/guest-test.sh" "$OVERLAY_DIR/usr/local/bin/hk-deb-test"
         chmod 0755 "$OVERLAY_DIR/usr/local/bin/hk-deb-test"
     fi
 
     if [ "$MODE" = apps ]; then
-        cp "$TOP/tools/debian-apps-test.sh" "$OVERLAY_DIR/usr/local/bin/hk-app-test"
+        cp "$TOP/tools/debian/apps-test.sh" "$OVERLAY_DIR/usr/local/bin/hk-app-test"
         printf '%s\n' "${DEBIAN_APPS:-}" > "$OVERLAY_DIR/etc/hk-apps"
     fi
 
@@ -563,7 +563,7 @@ if [ "$KERNEL_KIND" = linux ]; then
     }
 
     if [ "$MODE" = systemd-probe ] && [ "$STRACE" = 1 ] && [ -s "$STRACE_LOG" ]; then
-        nice python3 "$TOP/tools/debian-manifest.py" \
+        nice python3 "$TOP/tools/debian/manifest.py" \
             "$STRACE_LOG" \
             --arch "$ARCH" \
             --out "$TOP/target/debian/manifest-systemd-$ARCH.txt" \
@@ -589,7 +589,7 @@ if [ "$KERNEL_KIND" = linux ]; then
         $ok || { tail -n 40 "$SERIAL_LOG" >&2; exit 1; }
         echo "L0 ($ARCH): PASS (runlevel 2 + login prompt on reference Linux)"
         if [ "$STRACE" = 1 ]; then
-            nice python3 "$TOP/tools/debian-manifest.py" \
+            nice python3 "$TOP/tools/debian/manifest.py" \
                 "$STRACE_LOG" \
                 --arch "$ARCH" \
                 --out "$TOP/target/debian/manifest-$ARCH.txt" \

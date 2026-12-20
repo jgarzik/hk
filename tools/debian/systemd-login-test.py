@@ -26,9 +26,10 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from stop_signals import exit_on_signals
 
-TOP = Path(__file__).resolve().parent.parent
+TOP = Path(__file__).resolve().parents[2]
 
 ROOT_PARTUUID = "6b4d2e10-0000-4000-8000-000000005d03"
 
@@ -403,7 +404,7 @@ def run_session(
     arch: str, mem: str, smp: str, step_scale: float, log_path: Path
 ) -> None:
     subprocess.run(
-        [str(TOP / "tools/debian-systemd-disk.sh"), arch],
+        [str(TOP / "tools/debian/systemd-disk.sh"), arch],
         check=True,
         stdout=subprocess.DEVNULL,
     )

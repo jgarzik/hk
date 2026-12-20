@@ -149,7 +149,7 @@ def path_present(path: str, literals: set[str]) -> bool:
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    default_hk = Path(__file__).resolve().parent.parent
+    default_hk = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(
         description=(
             "Scan an unpacked Debian rootfs for /proc, /sys, and /dev path "

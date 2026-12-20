@@ -1290,7 +1290,7 @@ Tag = roadmap phase (doc/ROADMAP.md).
 
 16. **DEB_DISK apt flake on Linux** (`check-debian-arm`, L6 disk-rw,
     seen once, on the reference Linux 6.8 under TCG, with other VMs on
-    the host): `apt-get update` in `tools/debian-guest-test.sh` failed
+    the host): `apt-get update` in `tools/debian/guest-test.sh` failed
     with "Could not resolve '10.0.2.100'", the proxy's literal address,
     seconds after dhclient had bound 10.0.2.15. No name is looked up for
     a literal, so neither DNS nor the mirror is to blame; one guess is

@@ -3,14 +3,14 @@
 # L0b size test: verify hk boots an initramfs padded to the Debian rootfs's
 # size on x86_64 and aarch64, fixing the check-debian memory size (DEBIAN_MEM).
 #
-# Usage: tools/debian-size-test.sh <x86_64|aarch64>
+# Usage: tools/debian/size-test.sh <x86_64|aarch64>
 # Env:   DEBIAN_MEM  Guest RAM (default: 1536M)
 #        TIMEOUT     QEMU timeout seconds (default: 120 on x86_64, 240 on aarch64)
 #        NO_KVM=1    Force TCG on x86_64
 
 set -euo pipefail
 
-TOP=$(cd "$(dirname "$0")/.." && pwd)
+TOP=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$TOP"
 
 ARCH=${1:-$(uname -m)}
@@ -30,7 +30,7 @@ MEM=${DEBIAN_MEM:-1536M}
 SMP=${QEMU_SMP:-4}
 TIMEOUT=${TIMEOUT:-$DEFAULT_TIMEOUT}
 
-"$TOP/tools/debian-root.sh" "$ARCH" >/dev/null
+"$TOP/tools/debian/root.sh" "$ARCH" >/dev/null
 TARGET_BYTES=$(cat "$TOP/target/debian/debian-$ARCH.size")
 
 # Ensure hk kernel + busybox initramfs exist for this arch

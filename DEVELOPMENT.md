@@ -31,7 +31,7 @@ sudo apt install qemu-user qemu-user-binfmt libc6-dev-arm64-cross
 # unpacking zstd-compressed arm64 kernels (Ubuntu 26.04 and later)
 sudo apt install curl gpgv xz-utils ubuntu-keyring python3 binutils zstd
 
-# Debian trixie rootfs builder (tools/debian-root.sh, make check-debian*)
+# Debian trixie rootfs builder (tools/debian/root.sh, make check-debian*)
 sudo apt install mmdebstrap uidmap debian-archive-keyring
 ```
 
@@ -446,16 +446,16 @@ that no tree has used for two days (`cache_used`, `tools/image-work.sh`).
 
 `nice make check-apps` (arm64: `check-apps-arm`) runs unmodified Debian
 programs at real work on both kernels at once: procps, strace, SQLite, Git,
-Redis, nginx, OpenSSH (`tools/debian-apps-test.sh`). `APPS="git redis"` runs
+Redis, nginx, OpenSSH (`tools/debian/apps-test.sh`). `APPS="git redis"` runs
 only those. Each step prints `APP <name>: OK` or `FAIL` with the failing
 line; the serial logs are `target/debian/serial-{linux,hk}-<arch>-apps.log`.
 It is not in the gate. The image needs 3GB of guest RAM (`DEBIAN_MEM`).
 
-Run `nice tools/debian-boot.sh --kernel linux --arch x86_64 --mode full`
+Run `nice tools/debian/boot.sh --kernel linux --arch x86_64 --mode full`
 and repeat with `--kernel hk` after building the kernel. Compare the logs with
-`nice python3 tools/debian-diff.py --full target/debian/serial-{linux,hk}-x86_64-full.log`.
+`nice python3 tools/debian/diff.py --full target/debian/serial-{linux,hk}-x86_64-full.log`.
 Use `aarch64` for the arm64 pair. Both boots must exit successfully and
-reach sysvinit runlevel 0. Run host regressions with `nice python3 tools/debian-test.py`.
+reach sysvinit runlevel 0. Run host regressions with `nice make test-debian`.
 
 The full guest checks file links, permissions, process enumeration, signals
 and wait status. It switches to debuser with su and checks both access
@@ -465,7 +465,7 @@ The slirp APT peer maps Debian package and index requests to `DEBIAN_MIRROR`
 (default `http://deb.debian.org/debian`). It allows only that archive, refuses
 redirects, and caches successful downloads for a day under
 `${DEBIAN_CACHE_DIR:-~/.cache/hk-debian}/apt`. The guest still verifies signed
-metadata and package hashes. Run `nice python3 -B tools/debian-apt-test.py`
+metadata and package hashes. Run `nice make test-debian`
 to exercise the peer against a temporary local HTTP server.
 
 Full mode starts with empty APT lists and archives, runs `apt-get update`,

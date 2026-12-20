@@ -1,5 +1,5 @@
 #!/bin/bash
-# Guest half of the application ladder (tools/debian-apps.sh): runs
+# Guest half of the application ladder (tools/debian/apps.sh): runs
 # unmodified Debian programs and prints "APP <name>: OK" or "APP <name>:
 # FAIL" for each, then "APPS DONE". The same script runs on Linux and hk.
 # PID 1's only child; $APPS narrows the list.

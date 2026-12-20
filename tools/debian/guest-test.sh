@@ -2,7 +2,7 @@
 #
 # Differential guest test script run inside the Debian trixie rootfs on both
 # reference Linux and hk. Output between HK_DEB_TEST_BEGIN and HK_DEB_TEST_END
-# is normalized and diffed by tools/debian-diff.py.
+# is normalized and diffed by tools/debian/diff.py.
 #
 # Usage: hk-deb-test [sh|full|disk-ro|disk-rw]
 

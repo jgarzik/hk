@@ -227,11 +227,6 @@ QEMU_LOG_DIR ?= $(CURDIR)/target/qemu
 export QEMU_LOG_DIR
 SERIAL_LOG = $(QEMU_LOG_DIR)/serial.log
 SERIAL_LOG_ARM = $(QEMU_LOG_DIR)/serial_arm.log
-# A boot fails on these in its serial log: a test's failure, a panic,
-# and an inode left past its superblock's shutdown (Linux
-# CHECK_DATA_CORRUPTION, a WARN: a bug the boot would hide)
-BOOT_FAIL_RE = FAIL|KERNEL PANIC|Busy inodes after unmount
-
 # NOBUILD=1: boot what is already built (make gate builds first, then
 # boots in parallel; rebuilding would race)
 nobuild = $(if $(NOBUILD),,$(1))
@@ -240,20 +235,7 @@ check: $(call nobuild,iso vfat-image disk-image)
 	@rm -f $(SERIAL_LOG)
 	@echo "Running boot test ($(BOOT_TEST_TIMEOUT) second timeout)..."
 	@./run-qemu.sh -t -T $(BOOT_TEST_TIMEOUT)
-	@if [ ! -f $(SERIAL_LOG) ]; then \
-		echo "Boot test FAILED - QEMU did not create serial log"; \
-		exit 1; \
-	elif ! grep -q "Powering off" $(SERIAL_LOG); then \
-		echo "Boot test FAILED - 'Powering off' not found in serial log:"; \
-		cat $(SERIAL_LOG); \
-		exit 1; \
-	elif grep -qE "$(BOOT_FAIL_RE)" $(SERIAL_LOG); then \
-		echo "Boot test FAILED - test failures or a panic detected:"; \
-		grep -E "$(BOOT_FAIL_RE)" $(SERIAL_LOG); \
-		exit 1; \
-	else \
-		echo "Boot test PASSED"; \
-	fi
+	@python3 -B tools/check_boot.py x86_64 "$(SERIAL_LOG)"
 
 # The x86 boot test under UEFI on a machine shaped like the Dell OptiPlex
 # 3020: q35, 2 CPUs, RAM up to the 32-bit PCI hole (package ovmf, and
@@ -293,20 +275,7 @@ check-arm: $(call nobuild,build-arm modules-arm vfat-image disk-image)
 	@rm -f $(SERIAL_LOG_ARM)
 	@echo "Running ARM boot test ($(BOOT_TEST_TIMEOUT) second timeout)..."
 	@./run-qemu.sh --arch arm -t -T $(BOOT_TEST_TIMEOUT)
-	@if [ ! -f $(SERIAL_LOG_ARM) ]; then \
-		echo "ARM Boot test FAILED - QEMU did not create serial log"; \
-		exit 1; \
-	elif ! grep -qE "(Powering off|System shutdown via PSCI)" $(SERIAL_LOG_ARM); then \
-		echo "ARM Boot test FAILED - shutdown message not found in serial log:"; \
-		cat $(SERIAL_LOG_ARM); \
-		exit 1; \
-	elif grep -qE "$(BOOT_FAIL_RE)" $(SERIAL_LOG_ARM); then \
-		echo "ARM Boot test FAILED - test failures or a panic detected:"; \
-		grep -E "$(BOOT_FAIL_RE)" $(SERIAL_LOG_ARM); \
-		exit 1; \
-	else \
-		echo "ARM Boot test PASSED"; \
-	fi
+	@python3 -B tools/check_boot.py aarch64 "$(SERIAL_LOG_ARM)"
 
 # Differential test: boot_tester as init on a real Linux kernel (native arch)
 # Bounds hangs only
@@ -334,22 +303,22 @@ check-linux-arm-ci: $(call nobuild,disk-image vfat-image)
 # Select a lower rung for diagnosis. The gate always runs through L7.
 DEBIAN_TARGET ?= l7
 check-debian-linux:
-	./tools/debian-boot.sh --kernel linux --arch x86_64 --mode l0
+	./tools/debian/boot.sh --kernel linux --arch x86_64 --mode l0
 
 check-debian-linux-arm:
-	./tools/debian-boot.sh --kernel linux --arch aarch64 --mode l0
+	./tools/debian/boot.sh --kernel linux --arch aarch64 --mode l0
 
 check-debian-size: build user
-	./tools/debian-size-test.sh x86_64
+	./tools/debian/size-test.sh x86_64
 
 check-debian-size-arm: build-arm user-arm
-	./tools/debian-size-test.sh aarch64
+	./tools/debian/size-test.sh aarch64
 
 check-debian: $(call nobuild,build modules user)
-	./tools/debian-check.sh x86_64 --target $(DEBIAN_TARGET)
+	./tools/debian/check.sh x86_64 --target $(DEBIAN_TARGET)
 
 check-debian-arm: $(call nobuild,build-arm modules-arm user-arm)
-	./tools/debian-check.sh aarch64 --target $(DEBIAN_TARGET)
+	./tools/debian/check.sh aarch64 --target $(DEBIAN_TARGET)
 
 info-arm: build-arm
 	@echo "ARM Kernel: $(KERNEL_ARM)"
@@ -407,8 +376,7 @@ check-bigmem:
 	@$(MAKE) check QEMU_MEM=6G NIC=e1000 QEMU_EXTRA="-machine max-ram-below-4g=512M"
 
 test-debian:
-	python3 -B tools/debian-test.py
-	python3 -B tools/debian-apt-test.py
+	cd tools && python3 -B -m unittest discover -s tests
 
 # The Dell's diagnostic image (boot/machines/dell) on a machine shaped
 # like it, under UEFI: the inventory must be complete and the disk
@@ -422,11 +390,11 @@ check-dell:
 # reference Linux and hk; APPS="git redis" runs only those. By hand
 check-apps:
 	@$(MAKE) build modules
-	tools/debian-apps.sh x86_64 $(APPS)
+	tools/debian/apps.sh x86_64 $(APPS)
 
 check-apps-arm:
 	@$(MAKE) build-arm modules-arm
-	tools/debian-apps.sh aarch64 $(APPS)
+	tools/debian/apps.sh aarch64 $(APPS)
 
 # The full gate (tools/gate.sh)
 gate:

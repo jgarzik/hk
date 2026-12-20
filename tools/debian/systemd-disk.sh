@@ -13,13 +13,13 @@
 #                          UUID=6b4d2e10-0000-4000-8000-000000005d04,
 #                          PARTUUID=6b4d2e10-0000-4000-8000-000000005d03)
 #
-# Usage: tools/debian-systemd-disk.sh <x86_64|aarch64>
+# Usage: tools/debian/systemd-disk.sh <x86_64|aarch64>
 # Env:   DEBIAN_CACHE_DIR  Shared cache dir (default: ~/.cache/hk-debian)
 #        DEBIAN_NOCACHE=1  Rebuild even when cached
 
 set -euo pipefail
 
-TOP=$(cd "$(dirname "$0")/.." && pwd)
+TOP=$(cd "$(dirname "$0")/../.." && pwd)
 . "$TOP/tools/image-work.sh"
 ARCH=${1:-$(uname -m)}
 case "$ARCH" in
@@ -29,7 +29,7 @@ case "$ARCH" in
 esac
 
 # Ensure base Debian systemd rootfs cpio exists first.
-"$TOP/tools/debian-systemd-root.sh" "$ARCH" >/dev/null
+"$TOP/tools/debian/systemd-root.sh" "$ARCH" >/dev/null
 BASE_CPIO="$TOP/target/debian/debian-systemd-$ARCH.cpio"
 BASE_HASH=$(cat "$TOP/target/debian/debian-systemd-$ARCH.hash")
 
@@ -58,7 +58,7 @@ HASH=$( (
     printf 'v1\n%s\n%s\n%s\n%s\n%s\n%s\n' \
         "$DEB_ARCH" "$BASE_HASH" "$ESP_FS_UUID" "$SWAP_UUID" "$ROOT_PART_UUID" "$ROOT_FS_UUID"
     "$MKFS_EXT4" -V 2>&1 | head -2
-    cat "$TOP/tools/debian-systemd-disk.sh" "$TOP/tools/debian-systemd-test.sh"
+    cat "$TOP/tools/debian/systemd-disk.sh" "$TOP/tools/debian/systemd-test.sh"
 ) | sha256sum | cut -c1-16 )
 
 mkdir -p "$CACHE_DIR" "$TOP/target/debian"
@@ -140,7 +140,7 @@ AUTOMNT2
 
         # Guest verification service (Type=simple so initial boot transaction
         # completes and `systemctl is-system-running` reaches `running`).
-        cp "$TOP/tools/debian-systemd-test.sh" "$ROOT/usr/local/bin/hk-systemd-test"
+        cp "$TOP/tools/debian/systemd-test.sh" "$ROOT/usr/local/bin/hk-systemd-test"
         chmod 0755 "$ROOT/usr/local/bin/hk-systemd-test"
 
         # Tiny post-switch_root wrapper used only on reference Linux systemd-probe

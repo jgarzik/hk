@@ -9,13 +9,13 @@
 #                      UUID=6b4d2e10-0000-4000-8000-00000000de04,
 #                      PARTUUID=6B4D2E10-0000-4000-8000-00000000DE01)
 #
-# Usage: tools/debian-disk.sh <x86_64|aarch64>
+# Usage: tools/debian/disk.sh <x86_64|aarch64>
 # Env:   DEBIAN_CACHE_DIR  Shared cache dir (default: ~/.cache/hk-debian)
 #        DEBIAN_NOCACHE=1  Rebuild even when cached
 
 set -euo pipefail
 
-TOP=$(cd "$(dirname "$0")/.." && pwd)
+TOP=$(cd "$(dirname "$0")/../.." && pwd)
 . "$TOP/tools/image-work.sh"
 ARCH=${1:-$(uname -m)}
 case "$ARCH" in
@@ -25,7 +25,7 @@ case "$ARCH" in
 esac
 
 # Ensure base Debian rootfs cpio exists first.
-"$TOP/tools/debian-root.sh" "$ARCH" >/dev/null
+"$TOP/tools/debian/root.sh" "$ARCH" >/dev/null
 BASE_CPIO="$TOP/target/debian/debian-$ARCH.cpio"
 BASE_HASH=$(cat "$TOP/target/debian/debian-$ARCH.hash")
 
@@ -46,7 +46,7 @@ FS_UUID="6b4d2e10-0000-4000-8000-00000000de04"
 HASH=$( (
     printf 'v1\n%s\n%s\n%s\n%s\n' "$DEB_ARCH" "$BASE_HASH" "$PART_UUID" "$FS_UUID"
     "$MKFS_EXT4" -V 2>&1 | head -2
-    cat "$TOP/tools/debian-disk.sh" "$TOP/tools/debian-guest-test.sh"
+    cat "$TOP/tools/debian/disk.sh" "$TOP/tools/debian/guest-test.sh"
 ) | sha256sum | cut -c1-16 )
 
 mkdir -p "$CACHE_DIR" "$TOP/target/debian"
@@ -100,7 +100,7 @@ exit 0
 RCLOCAL
         chmod 0755 "$ROOT/etc/rc.local"
 
-        cp "$TOP/tools/debian-guest-test.sh" "$ROOT/usr/local/bin/hk-deb-test"
+        cp "$TOP/tools/debian/guest-test.sh" "$ROOT/usr/local/bin/hk-deb-test"
         chmod 0755 "$ROOT/usr/local/bin/hk-deb-test"
 
         # 510 MiB ext4 partition with Debian trixie defaults (has_journal,

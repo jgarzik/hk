@@ -1,18 +1,18 @@
 #!/bin/bash
 #
 # Application ladder (`make check-apps`, `check-apps-arm`): unmodified
-# Debian programs (tools/debian-apps-root.sh) run tools/debian-apps-test.sh
+# Debian programs (tools/debian/apps-root.sh) run tools/debian/apps-test.sh
 # on reference Linux and on hk, at once. Linux must pass too: a failure
 # there is the test's.
 #
-# Usage: tools/debian-apps.sh <x86_64|aarch64> [app...]
+# Usage: tools/debian/apps.sh <x86_64|aarch64> [app...]
 
 set -euo pipefail
 
-TOP=$(cd "$(dirname "$0")/.." && pwd)
+TOP=$(cd "$(dirname "$0")/../.." && pwd)
 ARCH=$1
 shift
-DEBIAN_BASE_CPIO=$("$TOP/tools/debian-apps-root.sh" "$ARCH")
+DEBIAN_BASE_CPIO=$("$TOP/tools/debian/apps-root.sh" "$ARCH")
 export DEBIAN_BASE_CPIO DEBIAN_APPS="$*"
 # The image is unpacked into RAM, twice over while it is read
 export DEBIAN_MEM=${DEBIAN_MEM:-3G} TIMEOUT=${TIMEOUT:-600}
@@ -22,7 +22,7 @@ mkdir -p "$TOP/target/debian"
 rm -f "$TOP/target/debian/serial-"{linux,hk}"-$ARCH-apps.log"
 declare -A pid
 for k in linux hk; do
-    "$TOP/tools/debian-boot.sh" --kernel "$k" --arch "$ARCH" --mode apps \
+    "$TOP/tools/debian/boot.sh" --kernel "$k" --arch "$ARCH" --mode apps \
         > "$TOP/target/debian/apps-$k-$ARCH.out" 2>&1 &
     pid[$k]=$!
 done
