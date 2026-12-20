@@ -25,6 +25,8 @@ fn dev_seq_show(m: &mut crate::fs::proc::seq::SeqBuf, dev: &crate::net::device::
     use crate::net::device::stat::*;
     let s = &dev.stats;
     let g = |f: usize| s.get(f);
+    // Unsupported hardware counters (rx: fifo/frame/compressed; tx:
+    // fifo/carrier/compressed) are reported as 0.
     let _ = writeln!(
         m,
         "{:>6}:{:8} {:7} {:4} {:4} {:4} {:5} {:10} {:9} {:8} {:7} {:4} {:4} {:4} {:5} {:7} {:10}",
@@ -33,18 +35,18 @@ fn dev_seq_show(m: &mut crate::fs::proc::seq::SeqBuf, dev: &crate::net::device::
         g(RX_PACKETS),
         g(RX_ERRORS),
         g(RX_DROPPED),
-        0, // fifo
-        0, // frame
-        0, // compressed
+        0,
+        0,
+        0,
         g(MULTICAST),
         g(TX_BYTES),
         g(TX_PACKETS),
         g(TX_ERRORS),
         g(TX_DROPPED),
-        0, // fifo
+        0,
         g(COLLISIONS),
-        0, // carrier
-        0, // compressed
+        0,
+        0,
     );
 }
 
@@ -213,14 +215,10 @@ pub fn proc_net_fib_triestat(net: &crate::net::NetNamespace) -> Vec<u8> {
     })
 }
 
-// ============================================================================
-// /proc/net/snmp, /proc/net/netstat (Linux net/ipv4/proc.c)
-// ============================================================================
-
 use crate::net::mib::*;
 
 /// Ip row of /proc/net/snmp after Forwarding and DefaultTTL (Linux
-/// snmp4_ipstats_list)
+/// net/ipv4/proc.c snmp4_ipstats_list)
 const SNMP4_IPSTATS_LIST: &[(&str, usize)] = &[
     ("InReceives", IPSTATS_MIB_INPKTS),
     ("InHdrErrors", IPSTATS_MIB_INHDRERRORS),

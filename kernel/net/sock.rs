@@ -9,8 +9,8 @@
 //! ## Locking
 //!
 //! `Sock` holds atomics, its `WaitQueue` (IrqSpinlock leaf) and the
-//! error queue `errq` (an `SkbQueue`, spin leaf, thread only: the skbs
-//! are built before it and freed after it). Wakeups
+//! error queue `errq` (`spin::Mutex<ErrQueue>`, spin leaf, thread only: the
+//! skbs are built before it and freed after it). Wakeups
 //! (`data_ready`, `write_space`, `state_change`, `error_report`) run
 //! in thread context, where Linux makes them (TCP's under its socket
 //! lock, either level): they also send the O_ASYNC owners' SIGIO
@@ -194,9 +194,8 @@ pub struct Sock {
     rcvtimeo: AtomicU64,
     sndtimeo: AtomicU64,
     flags: AtomicU32,
-    /// SO_LINGER as one word, `LINGER_ON | seconds`, so readers never
-    /// see the switch and the time of different setsockopt calls
-    /// (`sf::LINGER` mirrors the switch)
+    /// SO_LINGER as one word, `LINGER_ON | seconds`, so readers never see
+    /// the switch and the time from different setsockopt calls.
     linger: AtomicU64,
     bound_dev_if: AtomicU32,
     pub priority: AtomicU32,
@@ -375,7 +374,7 @@ impl Sock {
         s.peek_off
             .store(p.peek_off.load(Ordering::Relaxed), Ordering::Relaxed);
         s.incoming_cpu_update();
-        // Linux sk_clone_lock: accepted child inherits listener's socket filter.
+        // Linux sk_clone_lock: accepted child inherits listener's filter.
         *s.filter.get_mut() = p.filter.read().clone();
         s
     }
@@ -454,8 +453,6 @@ impl Sock {
         true
     }
 
-    // --- flags -----------------------------------------------------------
-
     pub fn flag(&self, f: u32) -> bool {
         self.flags.load(Ordering::Acquire) & f != 0
     }
@@ -483,8 +480,6 @@ impl Sock {
         }
     }
 
-    // --- receiving CPU (SO_INCOMING_CPU) ----------------------------------
-
     pub fn incoming_cpu(&self) -> i32 {
         self.incoming_cpu.load(Ordering::Relaxed)
     }
@@ -508,8 +503,6 @@ impl Sock {
     pub fn on_incoming_cpu(&self) -> bool {
         self.incoming_cpu() == this_cpu()
     }
-
-    // --- peek offset (SO_PEEK_OFF) ---------------------------------------
 
     /// Linux sk_set_peek_off
     pub fn set_peek_off(&self, val: i32) {
@@ -542,8 +535,6 @@ impl Sock {
     pub fn peek_offset_fwd(&self, n: i32) {
         self.peek_offset_bwd(n.wrapping_neg());
     }
-
-    // --- errors ----------------------------------------------------------
 
     /// Record an asynchronous error and report it (Linux
     /// sk_error_report)
@@ -638,8 +629,6 @@ impl Sock {
         self.err.swap(0, Ordering::AcqRel)
     }
 
-    // --- shutdown --------------------------------------------------------
-
     pub fn shutdown(&self) -> u8 {
         self.shutdown.load(Ordering::Acquire)
     }
@@ -659,8 +648,6 @@ impl Sock {
         self.shutdown.fetch_or(how, Ordering::AcqRel);
         self.wq.wake_all();
     }
-
-    // --- buffers -----------------------------------------------------------
 
     pub fn rcvbuf(&self) -> u32 {
         self.rcvbuf.load(Ordering::Acquire)
@@ -768,8 +755,6 @@ impl Sock {
             .is_ok()
     }
 
-    // --- timeouts --------------------------------------------------------
-
     pub fn rcvtimeo(&self) -> u64 {
         self.rcvtimeo.load(Ordering::Acquire)
     }
@@ -793,11 +778,7 @@ impl Sock {
         if nonblock { 0 } else { self.sndtimeo() }
     }
 
-    // --- wakeups (Linux sk_data_ready / sk_write_space / sk_state_change
-    // / sk_error_report): everyone wakes; an epoll item only for the
-    // events named, the state change names none
-
-    /// Linux sock_def_readable
+    /// Linux sock_def_readable: wakes pollers/waiters for read events.
     pub fn data_ready(&self) {
         self.wq
             .wake_poll(u32::from(POLLIN | POLLPRI | POLLRDNORM | POLLRDBAND));

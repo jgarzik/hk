@@ -551,10 +551,7 @@ fn sock_ioctl(s: &dyn ProtoOps, file: &File, cmd: u32, arg: u64) -> Result<i64, 
     }
 }
 
-// ============================================================================
-// SOL_SOCKET options (Linux sk_setsockopt / sk_getsockopt)
-// ============================================================================
-
+/// SOL_SOCKET options (Linux sk_setsockopt / sk_getsockopt)
 pub const SOL_SOCKET: i32 = 1;
 pub const SO_DEBUG: i32 = 1;
 pub const SO_REUSEADDR: i32 = 2;
@@ -788,7 +785,7 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
                 .unwrap_or(Err(KernelError::OperationNotSupported));
         }
         // One state in two units (Linux sock_set_timestamp); switching
-        // either off ends both atomically in one `fetch_update`.
+        // either off ends both atomically in one CAS.
         SO_TIMESTAMP_OLD | SO_TIMESTAMPNS_OLD => {
             sk.set_timestamp_flag(opt == SO_TIMESTAMPNS_OLD, val != 0);
         }
@@ -872,9 +869,9 @@ fn bind_ifindex(sk: &Sock, idx: i32) -> Result<(), KernelError> {
 /// getsockopt(SOL_SOCKET, SO_GET_FILTER) (Linux `sk_get_filter`):
 /// `in_len` and the returned count are in `struct sock_filter` blocks (8 bytes
 /// each), not bytes. Returns 0 when no filter is attached, `EACCES` for an
-/// eBPF filter (`SO_ATTACH_BPF`), `orig.len()` without copying when `in_len == 0`,
-/// `EINVAL` when `0 < in_len < orig.len()`, or copies the classic instructions
-/// and returns `orig.len()`.
+/// eBPF filter (`SO_ATTACH_BPF`), `orig.len()` without copying when
+/// `in_len == 0`, `EINVAL` when `0 < in_len < orig.len()`, or copies the
+/// classic instructions and returns `orig.len()`.
 pub fn sock_get_filter(
     s: &dyn ProtoOps,
     val: crate::uaccess::UserPtr<u8>,

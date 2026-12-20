@@ -14,7 +14,7 @@
 //! Socket layer (socket.rs: sockfs + per-family ops; sock.rs: common state)
 //!         |
 //!         v
-//! Transport Layer (tcp.rs, udp.rs)
+//! Transport Layer (tcp/, udp/)
 //!         |
 //!         v
 //! Network Layer (ipv4.rs, inet/{ifaddr,fib,route}.rs, icmp.rs)
@@ -47,10 +47,8 @@
 use crate::util::kalloc::arc_nofail;
 use alloc::sync::Arc;
 
-// Re-export namespace access
 pub use crate::ns::{INIT_NET_NS, NetNamespace, NetRef, current_net_ns, init_net_ns};
 
-// Submodules
 pub mod af_inet;
 pub mod arp;
 pub mod csum;
@@ -108,13 +106,11 @@ pub mod unix;
 pub mod vdev;
 pub mod wmem;
 
-// Re-export commonly used types
 pub use device::{NetDevice, NetDeviceOps, NetDeviceStats};
 pub use ethernet::EtherType;
 pub use ipv4::Ipv4Addr;
 pub use skb::SkBuff;
 
-// Import unified error type
 use crate::util::error::KernelError;
 
 /// May the network log another line (Linux net_ratelimit: one limit
