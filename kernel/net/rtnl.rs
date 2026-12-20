@@ -351,7 +351,7 @@ pub fn netns_exit(net: &Arc<crate::net::NetNamespace>) {
 pub fn dev_set_mtu(
     rtnl: &RtnlGuard,
     net: &NetNamespace,
-    dev: &NetDevice,
+    dev: &Arc<NetDevice>,
     mtu: i32,
 ) -> Result<(), KernelError> {
     let mtu = u32::try_from(mtu).map_err(|_| KernelError::InvalidArgument)?;
@@ -362,7 +362,9 @@ pub fn dev_set_mtu(
     if mtu != dev.mtu() {
         let orig = dev.mtu();
         dev.store_mtu(mtu);
-        // Linux NETDEV_CHANGEMTU: fib_netdev_event, nh_netdev_event
+        // Linux NETDEV_CHANGEMTU: inetdev_event, fib_netdev_event,
+        // nh_netdev_event
+        crate::net::inet::ifaddr::inetdev_changemtu(rtnl, net, dev);
         crate::net::inet::fib::fib_sync_mtu(rtnl, net, dev, orig);
         crate::net::inet::nexthop::nexthop_sync_mtu(rtnl, net, dev, orig);
         rtnetlink::notify_link(net, dev, 0);

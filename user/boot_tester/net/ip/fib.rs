@@ -26,6 +26,7 @@ pub fn run_tests() {
     in_netns(b"FIB_MPATH_DEVDEL", mpath_devdel);
     in_netns(b"FIB_MPATH_L3_HASH", l3_hash);
     in_netns(b"NH_GROUP_NEIGH", group_neigh);
+    in_netns(b"INET_MTU_68", mtu_68);
 }
 
 /// The last byte of the gateway of the route to `dst` with `tos`; 0
@@ -413,5 +414,51 @@ fn group_neigh(name: &'static [u8]) -> bool {
             t.eq(b"goes to", path(&mut w.nl, i as u8, None), want);
         }
     }
+    !t.failed()
+}
+
+/// IPv4 leaves a device whose MTU goes below 68, with its addresses,
+/// routes and settings, and starts anew when it is large enough again
+/// (Linux inetdev_event NETDEV_CHANGEMTU)
+fn mtu_68(name: &'static [u8]) -> bool {
+    const ENOBUFS: i64 = -105;
+    const CONF: &CStr = c"/proc/sys/net/ipv4/conf/ipd/arp_ignore";
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    // Its MTU may be anything (Linux dummy_setup: min_mtu 0)
+    t.eq(b"dummy", create_dummy_req(&mut nl, b"ipd\0"), 0);
+    let dev = index(&mut nl, b"ipd\0");
+    t.eq(b"up", set_flags(&mut nl, dev, IFF_UP, IFF_UP), 0);
+    let set = |t: &mut T, nl: &mut Nl, mtu: u32| {
+        let mut m = Req::new(RTM_NEWLINK, 0, &ifinfo(dev, 0, 0));
+        m.u32(IFLA_MTU, mtu);
+        t.eq(b"mtu", i64::from(nl.ack(&mut m)), 0);
+    };
+    let here = |nl: &mut Nl| i64::from(addr(nl, true, dev, ME, 24, NLM_F_CREATE));
+    t.eq(b"address", here(&mut nl), 0);
+    let write = |v: &[u8]| crate::proc::sysctl::write_file(CONF, v);
+    t.eq(b"setting", write(b"1\n"), 2);
+    set(&mut t, &mut nl, 68);
+    t.eq(b"68: kept", get_route(&mut nl, PEER, 0, &|_| 1), 1);
+    set(&mut t, &mut nl, 67);
+    t.ok(b"67: no route", get_route(&mut nl, PEER, 0, &|_| 1) < 0, 0);
+    t.ok(b"67: no settings", write(b"1\n") < 0, 0);
+    t.eq(b"67: no address", here(&mut nl), ENOBUFS);
+    let fd = sk::udp();
+    t.ok(b"67: not ours", sk::bind(fd, ME, 6606) < 0, 0);
+    set(&mut t, &mut nl, 1500);
+    t.ok(
+        b"1500: no address yet",
+        get_route(&mut nl, PEER, 0, &|_| 1) < 0,
+        0,
+    );
+    let mut b = [0u8; 8];
+    let n = crate::proc::sysctl::read_file(CONF, &mut b);
+    t.ok(b"1500: default settings", n == 2 && b[0] == b'0', n);
+    t.eq(b"1500: an address", here(&mut nl), 0);
+    t.eq(b"1500: a route", get_route(&mut nl, PEER, 0, &|_| 1), 1);
+    sk::close(fd);
     !t.failed()
 }

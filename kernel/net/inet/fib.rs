@@ -1076,7 +1076,7 @@ fn fib_create_info(net: &NetNamespace, cfg: &FibConfig) -> Result<FibEntry, Kern
                 if hop.flags & RTNH_F_ONLINK != 0 {
                     return Err(KernelError::InvalidArgument);
                 }
-                let dev = net.dev_get_by_index(hop.oif).ok_or(KernelError::NoDevice)?;
+                let dev = inetdev_by_index(net, hop.oif)?;
                 if !dev.is_up() {
                     return Err(KernelError::NetworkDown);
                 }
@@ -1097,7 +1097,7 @@ fn fib_create_info(net: &NetNamespace, cfg: &FibConfig) -> Result<FibEntry, Kern
         if cfg.gateway.is_some() {
             return Err(KernelError::InvalidArgument);
         }
-        let dev = net.dev_get_by_index(cfg.oif).ok_or(KernelError::NoDevice)?;
+        let dev = inetdev_by_index(net, cfg.oif)?;
         e.nexthops
             .try_reserve_exact(1)
             .map_err(|_| KernelError::OutOfMemory)?;
@@ -1129,7 +1129,7 @@ fn fib_create_info(net: &NetNamespace, cfg: &FibConfig) -> Result<FibEntry, Kern
         if cfg.flags & RTNH_F_ONLINK != 0 {
             return Err(KernelError::InvalidArgument);
         }
-        let dev = net.dev_get_by_index(cfg.oif).ok_or(KernelError::NoDevice)?;
+        let dev = inetdev_by_index(net, cfg.oif)?;
         if !dev.is_up() {
             return Err(KernelError::NetworkDown);
         }
@@ -1153,6 +1153,13 @@ fn fib_create_info(net: &NetNamespace, cfg: &FibConfig) -> Result<FibEntry, Kern
         }
     }
     Ok(e)
+}
+
+/// The device `oif`, if it does IPv4 (Linux inetdev_by_index)
+fn inetdev_by_index(net: &NetNamespace, oif: u32) -> Result<Arc<NetDevice>, KernelError> {
+    net.dev_get_by_index(oif)
+        .filter(|d| d.in_dev().is_on())
+        .ok_or(KernelError::NoDevice)
 }
 
 /// Gateway nexthop check (Linux fib_check_nh_v4_gw): the gateway must be

@@ -218,8 +218,6 @@ data included), and SIOCOUTQ is 0. UDP_GRO reports the
 datagrams of one UDP_SEGMENT send over lo or veth, but a device's are
 not merged (no GRO); UDP_ENCAP
 takes 0 and L2TP only (UDP_ENCAP_ESPINUDP needs XFRM, which hk lacks).
-A device MTU below 68 does not take IPv4 off the device (Linux
-inetdev_event NETDEV_CHANGEMTU: inetdev_destroy unless inetdev_valid_mtu).
 
 The wait for an unregistered device (`rtnl.rs take_free`, OWNER_REFS)
 allows one reference more than the todo list's, its owner's; a dummy or

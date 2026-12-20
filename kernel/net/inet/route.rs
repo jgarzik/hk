@@ -231,7 +231,7 @@ fn output_fib(
     let mut odev = None;
     if oif != 0 {
         let dev = net.dev_get_by_index(oif).ok_or(KernelError::NoDevice)?;
-        if !dev.is_up() {
+        if !dev.is_up() || !dev.in_dev().is_on() {
             return Err(KernelError::NetworkUnreachable);
         }
         if daddr.is_broadcast() || daddr.is_multicast() {
@@ -331,7 +331,15 @@ fn make(
     gateway: Option<Ipv4Addr>,
     table: u32,
 ) -> Result<Rtable, KernelError> {
-    if saddr.is_loopback() && !dev.is_loopback() {
+    let in_dev = dev.in_dev();
+    if !in_dev.is_on() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let localnet = || {
+        dev.net()
+            .is_some_and(|n| orconf(&n, &in_dev.cnf, ci::ROUTE_LOCALNET))
+    };
+    if saddr.is_loopback() && !dev.is_loopback() && !localnet() {
         return Err(KernelError::InvalidArgument);
     }
     let rtype = if daddr.is_broadcast() {

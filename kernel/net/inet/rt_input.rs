@@ -126,6 +126,9 @@ pub fn input(net: &NetNamespace, p: &InKey<'_>) -> Input {
 }
 
 fn slow(net: &NetNamespace, p: &InKey<'_>) -> Input {
+    if !p.dev.in_dev().is_on() {
+        return Input::Drop(Reason::NotIp);
+    }
     if p.daddr.is_multicast() {
         // No group is joined (Linux ip_route_input_rcu)
         return Input::Drop(Reason::NotIp);

@@ -31,7 +31,7 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
@@ -375,7 +375,15 @@ pub struct InDevice {
     /// (Linux cnf.sysctl, arp_parms->sysctl_table): set and taken
     /// under RTNL, read by /proc lookups (spin leaf)
     sysctl: crate::sync::spin::Mutex<Option<Arc<crate::net::sysctl::DevSysctl>>>,
+    /// IPv4 left the device: it is unregistered or its MTU is too small
+    /// (Linux dev->ip_ptr NULL). Written under RTNL; a reader may act
+    /// on the old value as one of Linux's on the old in_device.
+    off: AtomicBool,
 }
+
+/// The least MTU IPv4 works on a device with (Linux IPV4_MIN_MTU,
+/// inetdev_valid_mtu)
+pub const IPV4_MIN_MTU: u32 = 68;
 
 impl Default for InDevice {
     fn default() -> Self {
@@ -384,6 +392,7 @@ impl Default for InDevice {
             cnf: crate::net::inet::devconf::DevConf::dflt(),
             arp_parms: crate::net::neigh::NeighParms::arp_default(),
             sysctl: crate::sync::spin::Mutex::new(None),
+            off: AtomicBool::new(false),
         }
     }
 }
@@ -400,6 +409,13 @@ impl InDevice {
             self.arp_parms.copy_from(&tbl.parms);
         }
         self.sysctl_register(name);
+        // Last, as Linux sets ip_ptr: packets may come in from now on
+        self.off.store(false, Ordering::Release);
+    }
+
+    /// The device does IPv4 (Linux __in_dev_get_rcu(dev) != NULL)
+    pub fn is_on(&self) -> bool {
+        !self.off.load(Ordering::Acquire)
     }
 
     /// Register its net/ipv4/{conf,neigh}/`name` directories (Linux
@@ -599,6 +615,9 @@ pub fn inet_insert_ifa(
     nl: NlInfo,
     ext: Option<&ExtAck>,
 ) -> Result<(), KernelError> {
+    if !dev.in_dev().is_on() {
+        return Err(KernelError::NoBufferSpace);
+    }
     ifa.set_flags(ifa.flags() & !(IFA_F_SECONDARY | IPV6ONLY_FLAGS));
     let mut last_primary: *const InIfaddr = core::ptr::null();
     {
@@ -836,6 +855,9 @@ pub fn devconf_setall(dev: &NetDevice) {
 /// 127.0.0.1/8 if it has no address; the link is told of the addresses
 /// with arp_notify; every address's routes are (re)installed
 pub fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+    if !dev.in_dev().is_on() {
+        return;
+    }
     if dev.is_loopback() {
         devconf_setall(dev);
     }
@@ -851,6 +873,18 @@ pub fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     }
     fib::fib_sync_up(rtnl, net, dev);
     addr_genid_bump(net);
+}
+
+/// `dev`'s MTU changed (Linux inetdev_event NETDEV_CHANGEMTU): below
+/// IPV4_MIN_MTU IPv4 leaves it, with its addresses, routes and
+/// settings; back above that it starts anew
+pub fn inetdev_changemtu(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+    let in_dev = dev.in_dev();
+    match (dev.mtu() >= IPV4_MIN_MTU, in_dev.is_on()) {
+        (true, false) => in_dev.init(net, &dev.name()),
+        (false, true) => inetdev_off(rtnl, net, dev, false),
+        _ => {}
+    }
 }
 
 /// `dev` came up or has another MAC address: with arp_notify its link
@@ -873,14 +907,20 @@ pub fn inetdev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) 
 /// inetdev_destroy, then fib_netdev_event -> fib_disable_ip(force)):
 /// every address is deleted and announced, then every route through it
 pub fn inetdev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
-    // Linux inetdev_destroy -> devinet_sysctl_unregister
+    inetdev_off(rtnl, net, dev, true);
+    crate::net::inet::nexthop::nexthop_flush_dev(rtnl, net, dev, true);
+}
+
+/// Take IPv4 off `dev` (Linux inetdev_destroy; `unregister`: with the
+/// routes of several hops, one through it)
+fn inetdev_off(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>, unregister: bool) {
+    dev.in_dev().off.store(true, Ordering::Release);
     dev.in_dev().sysctl_unregister();
     netconf::notify_del(net, dev);
     while let Some(ifa) = dev.in_dev().ifa_list.find(|_| true) {
         inet_del_ifa_inner(rtnl, net, dev, &ifa, NlInfo::default(), true);
     }
-    crate::net::inet::nexthop::nexthop_flush_dev(rtnl, net, dev, true);
-    fib::fib_disable_ip(rtnl, net, dev, true, true);
+    fib::fib_disable_ip(rtnl, net, dev, true, unregister);
 }
 
 /// `dev` was renamed (Linux inetdev_event NETDEV_CHANGENAME, RTNL
@@ -889,6 +929,9 @@ pub fn inetdev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice
 /// sysctl directories to the new name (`devinet_sysctl_unregister` +
 /// `devinet_sysctl_register`).
 pub fn inetdev_changename(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice) {
+    if !dev.in_dev().is_on() {
+        return;
+    }
     let dev_name = dev.name();
     let addrs = dev.in_dev().ifa_list.snapshot();
     let mut named: usize = 0;

@@ -303,6 +303,9 @@ fn arp_process(mut skb: Box<SkBuff>) {
     let (sip, sha, tip) = (h.sender_ip(), h.ar_sha, h.target_ip());
     let request = h.operation() == ARPOP_REQUEST;
     let on = |i| devconf::orconf(&net, &dev.in_dev().cnf, i);
+    if !dev.in_dev().is_on() {
+        return;
+    }
     if tip.is_multicast() || (tip.is_loopback() && !on(ci::ROUTE_LOCALNET)) {
         return;
     }
