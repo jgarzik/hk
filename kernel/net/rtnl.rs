@@ -616,7 +616,7 @@ mod tests {
         fn open(&self, dev: &NetDevice) -> Result<(), KernelError> {
             assert!(dev.netif_running());
             self.opens_left
-                .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
                 .map(drop)
                 .map_err(|_| KernelError::Io)
         }

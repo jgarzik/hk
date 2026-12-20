@@ -12,9 +12,7 @@
 //!
 //! ## Ownership
 //!
-//! Head and fragment list are counted apart, each by its `Arc` (a head
-//! made of a message, `from_vec`, is owned until it needs a count, and
-//! cloned by copying it). Linux
+//! Head and fragment list are counted apart, each by its `Arc`. Linux
 //! keeps both counts in one word (skb_shinfo dataref, its upper half the
 //! payload-only holders), which can overflow from one half into the
 //! other; two counts cannot.
@@ -27,6 +25,14 @@
 //!   its own (`cow_head`, `frags_mut`), or the call fails. Moving `data`
 //!   or `tail` writes nothing: each holder has its own.
 //! - A fragment's bytes are never written (`mm::page_frag`).
+//!
+//! ## Memory for devices
+//!
+//! Counted heads and all fragments are [`Block`]s, physically contiguous
+//! by construction: a driver may map them. A message (`from_vec`, netlink
+//! and AF_UNIX only) keeps the Vec it was built in, perhaps vmalloc
+//! memory, as its head (Linux netlink_alloc_large_skb): it is never sent
+//! on a device, a clone copies it, and it never becomes a fragment.
 //!
 //! ## The whole packet
 //!
@@ -46,7 +52,7 @@ use alloc::vec::Vec;
 use crate::mm::page_alloc::Gfp;
 use crate::mm::page_frag::{Block, Frag};
 use crate::util::kalloc::{try_arc_gfp, with_gfp};
-use crate::util::kmem::{try_to_vec, try_vec};
+use crate::util::kmem::try_to_vec;
 
 /// Most fragments of an skb (Linux MAX_SKB_FRAGS)
 pub const MAX_SKB_FRAGS: usize = 17;
@@ -261,8 +267,8 @@ impl<'a> View<'a> {
 
 /// Who holds a head block
 enum Head {
-    /// This skb alone, uncounted: an adopted message
-    Own(Block),
+    /// This skb alone, uncounted: an adopted message, not for a device
+    Own(Vec<u8>),
     /// Counted, perhaps shared
     Arc(Arc<Block>),
 }
@@ -270,7 +276,7 @@ enum Head {
 impl Head {
     fn bytes(&self) -> &[u8] {
         match self {
-            Self::Own(b) => b.bytes(),
+            Self::Own(v) => v,
             Self::Arc(b) => b.bytes(),
         }
     }
@@ -285,7 +291,7 @@ impl Head {
     fn capacity(&self) -> usize {
         match self {
             Self::Own(b) => b.capacity(),
-            Self::Arc(b) => b.capacity(),
+            Self::Arc(b) => b.len(),
         }
     }
 
@@ -296,7 +302,7 @@ impl Head {
     /// All of it to write; None while shared
     fn get_mut(&mut self) -> Option<&mut [u8]> {
         match self {
-            Self::Own(b) => Some(b.bytes_mut()),
+            Self::Own(v) => Some(v),
             Self::Arc(b) => Arc::get_mut(b).map(Block::bytes_mut),
         }
     }
@@ -331,15 +337,15 @@ impl Default for SkbData {
 
 impl SkbData {
     pub fn alloc(headroom: usize, room: usize, gfp: Gfp) -> Option<Self> {
-        let v = with_gfp(gfp, || try_vec(headroom.checked_add(room)?, 0u8).ok())?;
-        let head = Head::Arc(try_arc_gfp(Block::from_vec(v), gfp).ok()?);
+        let head = Head::Arc(Block::new(headroom.checked_add(room)?, gfp)?);
         Some(Self::of(head, headroom, headroom))
     }
 
-    /// `v` as the linear data, taken over without a copy
+    /// `v` as the linear data, taken over without a copy: a message that
+    /// goes to a socket, never to a device
     pub fn from_vec(v: Vec<u8>) -> Self {
         let n = v.len();
-        Self::of(Head::Own(Block::from_vec(v)), 0, n)
+        Self::of(Head::Own(v), 0, n)
     }
 
     fn of(head: Head, data: usize, tail: usize) -> Self {
@@ -510,7 +516,10 @@ impl SkbData {
         let Some(size) = headroom.checked_add(n).and_then(|s| s.checked_add(room)) else {
             return false;
         };
-        let Some(mut new) = with_gfp(gfp, || try_vec(size, 0u8).ok()) else {
+        let Some(mut b) = Block::new(size, gfp) else {
+            return false;
+        };
+        let Some(new) = Arc::get_mut(&mut b).map(Block::bytes_mut) else {
             return false;
         };
         // The bytes before `data` too, as far as they fit: pulled
@@ -518,9 +527,6 @@ impl SkbData {
         let from = self.data - headroom.min(self.data);
         let at = headroom - (self.data - from);
         new[at..headroom + n].copy_from_slice(&self.head.bytes()[from..self.tail]);
-        let Ok(b) = try_arc_gfp(Block::from_vec(new), gfp) else {
-            return false;
-        };
         let moved = |m: Option<usize>| m?.checked_sub(from).map(|m| m + at);
         self.mac = moved(self.mac);
         self.nh = moved(self.nh);
@@ -810,27 +816,18 @@ impl SkbData {
         true
     }
 
-    /// Make the head one that a fragment may refer to: counted and held
-    /// by this skb alone; false if it is shared or without memory
-    fn countable(&mut self, gfp: Gfp) -> bool {
-        if let Head::Own(b) = &mut self.head {
-            let Ok(mut a) = try_arc_gfp(Block::from_vec(Vec::new()), gfp) else {
-                return false;
-            };
-            if let Some(e) = Arc::get_mut(&mut a) {
-                core::mem::swap(e, b);
-            }
-            self.head = Head::Arc(a);
-        }
-        !self.head.shared()
+    /// The head may become a fragment: counted, and this skb's alone
+    fn countable(&self) -> bool {
+        matches!(&self.head, Head::Arc(b) if Arc::strong_count(b) == 1)
     }
 
     /// Append all of `from` (Linux skb_try_coalesce): copied when it
     /// fits our tailroom, else its head and fragments join ours by
     /// reference. Refused, `from` handed back, when our head is shared,
-    /// the fragments would be too many or without memory. Returns
+    /// `from`'s is or is a message's, the fragments would be too many or
+    /// without memory. Returns
     /// whether `from`'s memory moved here
-    pub fn try_coalesce(&mut self, mut from: Self, gfp: Gfp) -> Result<bool, Self> {
+    pub fn try_coalesce(&mut self, from: Self, gfp: Gfp) -> Result<bool, Self> {
         if self.head_shared() {
             return Err(from);
         }
@@ -844,7 +841,7 @@ impl SkbData {
         }
         let hl = from.headlen();
         if self.nr_frags() + from.nr_frags() + usize::from(hl != 0) > MAX_SKB_FRAGS
-            || (hl != 0 && !from.countable(gfp))
+            || (hl != 0 && !from.countable())
             || self.frags_mut(gfp).is_none()
         {
             return Err(from);
@@ -880,14 +877,11 @@ impl SkbData {
     /// without memory, which only an adopted message needs (copied)
     pub fn share(&self, gfp: Gfp) -> Option<Self> {
         let head = match &self.head {
-            Head::Arc(b) => Arc::clone(b),
-            Head::Own(b) => {
-                let v = with_gfp(gfp, || try_to_vec(b.bytes()).ok())?;
-                try_arc_gfp(Block::from_vec(v), gfp).ok()?
-            }
+            Head::Arc(b) => Head::Arc(Arc::clone(b)),
+            Head::Own(v) => Head::Own(with_gfp(gfp, || try_to_vec(v).ok())?),
         };
         Some(Self {
-            head: Head::Arc(head),
+            head,
             frags: self.frags.clone(),
             ..*self
         })
@@ -933,6 +927,26 @@ impl SkbData {
         }
         Some(s)
     }
+}
+
+/// Boot-time check that only a message's bytes may lie in vmalloc
+/// memory: a block larger than any contiguous one, for which the heap
+/// turns to vmalloc at once, as it does for a smaller one when memory is
+/// fragmented, is refused to a head. The size stands in for the
+/// fragmentation, which cannot be had at will.
+pub fn selftest() -> bool {
+    use crate::mm::{page_alloc::MAX_ORDER, vmalloc};
+    const BIG: usize = (4096 << MAX_ORDER) + 1;
+    let k = Gfp::KERNEL;
+    let mapped = |d: &SkbData| vmalloc::contains(d.head.bytes().as_ptr() as u64);
+    let fallback = crate::util::kmem::try_vec(BIG, 0u8).is_ok_and(|v| {
+        let m = SkbData::from_vec(v);
+        mapped(&m) && m.share(k).is_none_or(|c| mapped(&c))
+    });
+    fallback
+        && SkbData::alloc(0, BIG, k).is_none()
+        && SkbData::alloc(64, 1500, k)
+            .is_some_and(|mut d| !d.expand_head(64, BIG, k) && !mapped(&d))
 }
 
 #[cfg(test)]

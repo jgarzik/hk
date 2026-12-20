@@ -61,6 +61,7 @@ use crate::net::device::{ARPHRD_ETHER, NetDevice};
 use crate::net::ethernet::{ETH_ALEN, ETH_HLEN};
 use crate::net::msg::{MSG_DONTWAIT, MSG_ERRQUEUE, MSG_PEEK, MSG_TRUNC};
 use crate::net::msg::{RecvMsg, SendMsg};
+use crate::net::skb::data::MAX_SKB_FRAGS;
 use crate::net::skb::{NET_SKB_PAD, SkBuff};
 use crate::net::sock::Sock;
 use crate::net::sockcm::SockCm;
@@ -519,25 +520,48 @@ impl PacketSock {
         })
     }
 
-    /// Build the frame of a send (link header for SOCK_DGRAM)
+    /// Build the frame of a send (link header for SOCK_DGRAM), the first
+    /// `hdr_len` bytes of `data` in one piece (Linux packet_alloc_skb)
     fn build(
         &self,
         dev: &NetDevice,
         proto: u16,
         addr: Option<[u8; 8]>,
         data: &[u8],
+        hdr_len: u16,
     ) -> Result<alloc::boxed::Box<SkBuff>, KernelError> {
-        let mut skb = SkBuff::alloc(NET_SKB_PAD, data.len() + ETH_HLEN, Gfp::KERNEL)
-            .ok_or(KernelError::NoBufferSpace)?;
-        if self.sk.stype == SOCK_DGRAM {
+        let nobufs = KernelError::NoBufferSpace;
+        let (head, rest) = data.split_at(linear(data.len(), hdr_len.into()));
+        let mut skb =
+            SkBuff::alloc(NET_SKB_PAD, ETH_HLEN + head.len(), Gfp::KERNEL).ok_or(nobufs)?;
+        let dgram = self.sk.stype == SOCK_DGRAM;
+        if dgram {
             skb.reserve(ETH_HLEN);
-            skb.put_slice(data).ok_or(KernelError::NoBufferSpace)?;
+        }
+        skb.put_slice(head).ok_or(nobufs)?;
+        if dgram {
             eth_hard_header(&mut skb, dev, proto, addr, data.len())?;
-        } else {
-            skb.put_slice(data).ok_or(KernelError::NoBufferSpace)?;
+        }
+        let frags = &crate::task::percpu::current().task_frag;
+        if !frags.with(|f| skb.append_frags(f, rest)) {
+            return Err(nobufs);
         }
         Ok(skb)
     }
+}
+
+/// How many bytes of a frame of `len` go into the skb's head, which is
+/// one contiguous block: all if that is less than a page ("Don't bother
+/// with paged skb"), else the headers, `hint` bytes if the sender said so
+/// (hdr_len), and what fragments of a page each could not hold, the first
+/// of them perhaps the rest of one begun
+fn linear(len: usize, hint: usize) -> usize {
+    const PAGE: usize = 4096;
+    if NET_SKB_PAD + ETH_HLEN + len < PAGE {
+        return len;
+    }
+    let over = len.saturating_sub((MAX_SKB_FRAGS - 1) * PAGE);
+    hint.max(ETH_HLEN).max(over).min(len)
 }
 
 /// Linux eth_header: destination from `addr` (if missing: zero on
@@ -785,15 +809,15 @@ impl ProtoOps for PacketSock {
         if raw && len < ETH_HLEN {
             return Err(KernelError::InvalidArgument);
         }
-        let mut skb = self.build(&dev, proto, addr, &data)?;
+        let mut skb = self.build(&dev, proto, addr, &data, hdr.hdr_len)?;
         if vnet != 0 {
             vnet::to_skb(&hdr, &mut skb)?;
         }
         let reserve = if raw { ETH_HLEN } else { 0 };
-        if !gso && len > mtu + reserve && !extra_vlan_allowed(&dev, skb.data()) {
+        if !gso && len > mtu + reserve && !extra_vlan_allowed(&dev, skb.head()) {
             return Err(KernelError::MessageTooLong);
         }
-        skb.protocol = self.tx_protocol(proto, skb.data());
+        skb.protocol = self.tx_protocol(proto, skb.head());
         skb.dev = Some(dev);
         skb.owner = self.id();
         skb.mark = sockc.mark;

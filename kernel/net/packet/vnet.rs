@@ -10,10 +10,10 @@
 
 use crate::net::csum::Summed;
 use crate::net::dev::Tap;
-use crate::net::ethernet::ETH_HLEN;
-use crate::net::ethernet::PktType;
+use crate::net::ethernet::{ETH_HLEN, PktType};
 use crate::net::gso::{Gso, GsoType, TCP_MIN_GSO_SIZE};
 use crate::net::skb::SkBuff;
+use crate::net::skb::data::View;
 use crate::util::error::KernelError;
 
 /// sizeof(struct virtio_net_hdr), sizeof(struct
@@ -21,6 +21,7 @@ use crate::util::error::KernelError;
 pub const VNET_HDR_LEN: usize = 10;
 pub const VNET_HDR_MRG_LEN: usize = 12;
 
+const ETH_P_IP: u16 = 0x0800;
 const F_NEEDS_CSUM: u8 = 1;
 const F_DATA_VALID: u8 = 2;
 const GSO_NONE: u8 = 0;
@@ -110,25 +111,25 @@ pub fn snd_parse(h: &mut VnetHdr, len: usize) -> Result<(), KernelError> {
 }
 
 /// The IPv4 transport header offset and protocol of a frame
-fn ipv4_thoff(frame: &[u8]) -> Option<(usize, u8)> {
-    let ip = frame.get(ETH_HLEN..)?;
-    if frame.get(12..14)? != [0x08, 0x00] || ip.len() < 20 || ip[0] >> 4 != 4 {
+fn ipv4_thoff(frame: View<'_>) -> Option<(usize, u8)> {
+    let ip: [u8; 20] = frame.bytes(ETH_HLEN)?;
+    if frame.be16(12)? != ETH_P_IP || ip[0] >> 4 != 4 {
         return None;
     }
     let ihl = usize::from(ip[0] & 0xf) * 4;
-    if ihl < 20 || ihl > ip.len() {
+    if ihl < 20 || ETH_HLEN + ihl > frame.len() {
         return None;
     }
     Some((ETH_HLEN + ihl, ip[9]))
 }
 
-/// Linux virtio_net_hdr_to_skb on a frame from its link header, still
-/// in one piece: EINVAL for what Linux refuses, and for UFO and IPv6
-/// TCP frames longer than one segment, which hk cannot cut up
+/// Linux virtio_net_hdr_to_skb on a frame from its link header, whose
+/// headers it brings into the head: EINVAL for what Linux refuses, and
+/// for UFO and IPv6 TCP frames longer than one segment, which hk cannot
+/// cut up
 pub fn to_skb(h: &VnetHdr, skb: &mut SkBuff) -> Result<(), KernelError> {
     let inval = Err(KernelError::InvalidArgument);
-    let frame = skb.head();
-    let len = frame.len();
+    let len = skb.len();
     let mut nh_min_len = 20usize;
     let (mut thlen, mut ip_proto) = (0usize, 0u8);
     if h.gso_type != GSO_NONE {
@@ -151,22 +152,21 @@ pub fn to_skb(h: &VnetHdr, skb: &mut SkBuff) -> Result<(), KernelError> {
         let start = usize::from(h.csum_start);
         let off = usize::from(h.csum_offset);
         let needed = start + thlen.max(off + 2);
-        // pskb_may_pull, skb_partial_csum_set
-        if needed > len || start > len || start + off > len - 2 {
+        if !skb.may_pull(needed) {
             return inval;
         }
         p_off = nh_min_len.max(start) + thlen;
-        if p_off > len {
+        if !skb.may_pull(p_off) {
             return inval;
         }
         partial = Some((start, off));
     } else if h.gso_type != GSO_NONE {
         // Linux probes the flow (skb_flow_dissect_flow_keys_basic)
-        let Some((thoff, proto)) = ipv4_thoff(frame) else {
+        let Some((thoff, proto)) = ipv4_thoff(skb.view()) else {
             return inval;
         };
         p_off = thoff + thlen;
-        if p_off > len || proto != ip_proto {
+        if proto != ip_proto || !skb.may_pull(p_off) {
             return inval;
         }
     }
@@ -304,5 +304,31 @@ mod tests {
         // with it
         bad(hdr(0, GSO_TCPV4, 0, 1000, 0, 0), &f);
         bad(hdr(F_NEEDS_CSUM, GSO_TCPV4, 0, 50, 34, 6), &f);
+    }
+
+    /// A frame with only its Ethernet header in the head is checked as a
+    /// linear one, its other headers brought there
+    #[test]
+    fn to_skb_paged() {
+        let f = udp_frame(5000);
+        let mut pf = crate::mm::page_frag::PageFrag::new();
+        for flags in [0, F_NEEDS_CSUM] {
+            let mut s = skb(&f[..ETH_HLEN]);
+            assert!(s.append_frags(&mut pf, &f[ETH_HLEN..]));
+            let gso = if flags == 0 { GSO_NONE } else { GSO_UDP_L4 };
+            assert_eq!(to_skb(&hdr(flags, gso, 0, 1000, 34, 6), &mut s), Ok(()));
+            assert_eq!(s.gso.is_gso(), flags != 0);
+            assert!(flags == 0 || (s.headlen() >= 42 && s.csum_start() == Some(34)));
+            assert_eq!(s.len(), f.len());
+            let mut b = alloc::vec![0; f.len()];
+            assert!(s.view().copy_bits(0, &mut b) && b == f);
+        }
+        // The protocol read from a fragment, and a frame too short
+        let mut s = skb(&f[..ETH_HLEN]);
+        assert!(s.append_frags(&mut pf, &f[ETH_HLEN..]));
+        let e = Err(KernelError::InvalidArgument);
+        assert_eq!(to_skb(&hdr(0, GSO_TCPV4, 0, 1000, 0, 0), &mut s), e);
+        let h = hdr(F_NEEDS_CSUM, 0, 0, 0, 5041, 0);
+        assert_eq!(to_skb(&h, &mut s), e);
     }
 }

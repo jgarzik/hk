@@ -229,6 +229,8 @@ fn selftest_thread(_arg: usize) {
         check(what, false, 0);
     }
 
+    // 6a. No skb head for a device lies in vmalloc memory
+    check("skb_head_contiguous", crate::net::skb::data::selftest(), 0);
     // 6b. Fallible Arc: std's Arc takes the block kalloc reserved
     check("kalloc_arc_reserve", crate::util::kalloc::selftest(), 0);
     // 6c. RCU: a replaced version is released after a grace period

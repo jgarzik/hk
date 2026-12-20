@@ -134,15 +134,15 @@ impl PacketSock {
         }
         let mut data = crate::util::kmem::try_vec(tp_len, 0u8)?;
         f.r.copy_out(f.off + off, &mut data);
-        let mut skb = self.build(&d.dev, d.proto, d.addr, &data)?;
+        let mut skb = self.build(&d.dev, d.proto, d.addr, &data, hdr.map_or(0, |h| h.hdr_len))?;
         if let Some(h) = &hdr {
             super::vnet::to_skb(h, &mut skb)?;
         }
-        skb.protocol = self.tx_protocol(d.proto, skb.data());
+        skb.protocol = self.tx_protocol(d.proto, skb.head());
         let reserve = if raw { ETH_HLEN } else { 0 };
         if tp_len > d.dev.mtu() as usize + reserve
             && vnet == 0
-            && !super::extra_vlan_allowed(&d.dev, skb.data())
+            && !super::extra_vlan_allowed(&d.dev, skb.head())
         {
             return Err(KernelError::MessageTooLong);
         }

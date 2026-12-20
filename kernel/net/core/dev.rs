@@ -784,9 +784,9 @@ fn validate_xmit_skb(
 /// Transmit a frame on `skb.dev` (Linux `dev_queue_xmit`; no qdisc).
 /// `skb.data()` starts at the link-layer header. The taps see it as
 /// PACKET_OUTGOING, as the device gets it (Linux xmit_one's
-/// dev_queue_xmit_nit), if the device is up and has a carrier. The skb is gone either way:
-/// of a GSO skb sent as several frames, the rest still go out after one
-/// is dropped, and the last error is reported.
+/// dev_queue_xmit_nit), if the device is up and has a carrier. The skb
+/// is gone either way: of a GSO skb sent as several frames, the rest
+/// still go out after one is dropped, and the last error is reported.
 pub fn dev_queue_xmit(skb: Box<SkBuff>) -> Result<(), KernelError> {
     let dev: Arc<NetDevice> = skb.dev.clone().ok_or(KernelError::NoDevice)?;
     if !dev.is_up() {

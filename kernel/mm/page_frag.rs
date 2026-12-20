@@ -24,31 +24,30 @@
 //! count is 32 bits and must be tested: skb_frag_try_ref).
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use super::heap::{kfree, kzalloc};
 use super::page_alloc::Gfp;
 use crate::util::kalloc::{try_arc_gfp, with_gfp};
-use crate::util::kmem::try_vec;
 
 /// Block size tried first, without reclaim (Linux SKB_FRAG_PAGE_ORDER:
-/// 32 KiB). An atomic allocation never comes from vmalloc, nor does one
-/// of a page: a writer's block is physically contiguous
+/// 32 KiB)
 const BIG: usize = 32 << 10;
 /// Block size when that is not to be had
 const SMALL: usize = 4096;
 
-/// A block of initialized memory: a fragment writer's, or an skb's head
+/// A block of initialized memory: a fragment writer's, or an skb's head.
+/// Physically contiguous, so that a device may be given any part of it:
+/// there is no other way to make one than [`Block::new`]
 ///
 /// # Invariants
-/// `p`, `len` and `cap` are the raw parts of a `Vec<u8>` this value
-/// owns.
+/// `p` points to `len` initialized bytes from `heap::kzalloc(len)` that
+/// this value owns; it dangles when `len` is 0.
 pub struct Block {
     p: NonNull<u8>,
     len: usize,
-    cap: usize,
 }
 
 // SAFETY: plain memory owned by the value; who may write it when is the
@@ -58,21 +57,16 @@ unsafe impl Send for Block {}
 unsafe impl Sync for Block {}
 
 impl Block {
-    /// `v`'s memory, taken over without a copy
-    pub fn from_vec(v: Vec<u8>) -> Self {
-        let mut v = core::mem::ManuallyDrop::new(v);
-        // INVARIANT: the raw parts of `v`, which is not dropped
-        Self {
-            p: NonNull::new(v.as_mut_ptr()).unwrap_or(NonNull::dangling()),
-            len: v.len(),
-            cap: v.capacity(),
-        }
-    }
-
-    /// `len` zeroed bytes, counted
-    fn new(len: usize, gfp: Gfp) -> Option<Arc<Self>> {
-        let v = with_gfp(gfp, || try_vec(len, 0u8)).ok()?;
-        try_arc_gfp(Self::from_vec(v), gfp).ok()
+    /// `len` zeroed bytes, counted; None if no contiguous block is free
+    /// (Linux kmalloc_reserve, which does not fall back to vmalloc either)
+    pub fn new(len: usize, gfp: Gfp) -> Option<Arc<Self>> {
+        let p = if len == 0 {
+            NonNull::dangling()
+        } else {
+            with_gfp(gfp, || kzalloc(len))?
+        };
+        // INVARIANT: `kzalloc`'s, ours
+        try_arc_gfp(Self { p, len }, gfp).ok()
     }
 
     pub fn len(&self) -> usize {
@@ -81,11 +75,6 @@ impl Block {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
-    }
-
-    /// Bytes of memory it takes
-    pub fn capacity(&self) -> usize {
-        self.cap
     }
 
     /// All of it. A fragment writer's block is never handed out as a
@@ -104,8 +93,10 @@ impl Block {
 
 impl Drop for Block {
     fn drop(&mut self) {
-        // SAFETY: type invariant: a Vec's raw parts, given back once
-        drop(unsafe { Vec::from_raw_parts(self.p.as_ptr(), self.len, self.cap) });
+        if self.len != 0 {
+            // SAFETY: type invariant: from `kzalloc(len)`, freed once
+            unsafe { kfree(self.p, self.len) };
+        }
     }
 }
 

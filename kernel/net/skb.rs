@@ -625,7 +625,8 @@ impl SkBuff {
 
     /// An skb whose data is `v`, taken over without a copy (a netlink
     /// or AF_UNIX message built before any lock); its truesize counts
-    /// the Vec's capacity
+    /// the Vec's capacity. For sockets only: the Vec may lie in vmalloc
+    /// memory, which no device can be given
     pub fn from_vec(v: Vec<u8>) -> Self {
         Self {
             truesize: v.capacity() + core::mem::size_of::<Self>(),

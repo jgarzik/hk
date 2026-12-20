@@ -11,7 +11,8 @@
 //! The arena's lock is an `IrqSpinlock` leaf, like the slab locks, so
 //! the heap is IRQ-safe; vmalloc frees from interrupts are deferred.
 //! A vmalloc block is not physically contiguous: heap memory handed to
-//! a device must come from the DMA API (`hw::dma` asserts).
+//! a device must come from the DMA API (`hw::dma` asserts), or from
+//! [`kzalloc`], which has no fallback (skb heads and fragments).
 #![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use crate::sync::IrqSpinlock;
@@ -270,6 +271,46 @@ fn kvmalloc(layout: Layout) -> *mut u8 {
         return core::ptr::null_mut();
     }
     crate::mm::vmalloc::alloc(size)
+}
+
+/// `size` zeroed bytes of physically contiguous memory (Linux kzalloc),
+/// which a device may be given: never from vmalloc, so None when the slab
+/// has no such block. Under `with_gfp`'s GFP; failslab's, as the heap's
+/// other fallible allocations. Not for `size` 0. Give it back to
+/// [`kfree`].
+pub fn kzalloc(size: usize) -> Option<core::ptr::NonNull<u8>> {
+    if size == 0 || size > SLAB_MAX {
+        return None;
+    }
+    crate::util::kmem::inject().ok()?;
+    let p = if cfg!(test) {
+        // SAFETY: not of size 0
+        unsafe { alloc::alloc::alloc(Layout::array::<u8>(size).ok()?) }
+    } else {
+        crate::sync::lockdep::might_alloc(size, 1);
+        crate::mm::slab::kmalloc(size, 1)
+    };
+    let p = core::ptr::NonNull::new(p)?;
+    // SAFETY: `size` bytes, just allocated for us
+    unsafe { p.write_bytes(0, size) };
+    Some(p)
+}
+
+/// Free what [`kzalloc`] returned
+///
+/// # Safety
+/// `p` came from `kzalloc(size)`, is freed once and used no more.
+pub unsafe fn kfree(p: core::ptr::NonNull<u8>, size: usize) {
+    if cfg!(test) {
+        // SAFETY: `kzalloc` took it from here with this layout, which was
+        // valid then
+        unsafe {
+            let l = Layout::from_size_align_unchecked(size, 1);
+            alloc::alloc::dealloc(p.as_ptr(), l);
+        }
+    } else {
+        crate::mm::slab::kfree(p.as_ptr(), size, 1);
+    }
 }
 
 unsafe impl GlobalAlloc for KernelAlloc {

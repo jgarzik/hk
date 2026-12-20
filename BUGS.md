@@ -882,7 +882,8 @@ setup, NOFAIL paths) and plain `Vec`/`String` growth bounded by a sysctl
 or a constant still panic when the heap cannot meet them. User
 allocations stop at `Wmark::Low` on the fastpath (waking `kswapd0`) and
 `Wmark::Min` on the slowpath, matching Linux; a large allocation in
-atomic context (no vmalloc fallback) can still fail under heavy pressure.
+atomic context, or of memory for a device (`heap::kzalloc`: skb heads),
+has no vmalloc fallback and can still fail under heavy pressure.
 
 exec maps PT_LOAD segments from the page cache, except a static PIE
 with no interpreter (hk relocates it in the kernel, so its pages are

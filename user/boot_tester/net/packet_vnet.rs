@@ -7,11 +7,10 @@
 //! head, PACKET_QDISC_BYPASS.
 
 use core::ffi::CStr;
-use hk_syscall::Space;
 use hk_syscall::{
-    PACKET_AUXDATA, PACKET_QDISC_BYPASS, PACKET_RX_RING, PACKET_VERSION, PACKET_VNET_HDR,
-    PACKET_VNET_HDR_SZ, SOCK_DGRAM, SOCK_RAW, SOL_PACKET, UDP_SEGMENT, sys_sendto, sys_setsockopt,
-    sys_write,
+    Anon, PACKET_AUXDATA, PACKET_QDISC_BYPASS, PACKET_RX_RING, PACKET_VERSION, PACKET_VNET_HDR,
+    PACKET_VNET_HDR_SZ, SOCK_DGRAM, SOCK_RAW, SOL_PACKET, Space, UDP_SEGMENT, sys_sendto,
+    sys_setsockopt, sys_write,
 };
 
 use crate::harness::T;
@@ -34,6 +33,7 @@ pub fn run_tests() {
     test_csum(lo);
     test_gso(lo);
     test_paged(lo);
+    test_big(lo);
 }
 
 /// struct virtio_net_hdr
@@ -514,6 +514,65 @@ fn test_paged(lo: i32) {
         for fd in [tap, a, b] {
             close(fd);
         }
+    }
+    t.done();
+}
+
+/// Frames of many pages, most of which Linux and hk keep out of the
+/// skb's head, arrive whole: a GSO one with and without a hint of how
+/// much is headers (hdr_len), one sent as it is, one through SOCK_DGRAM
+fn test_big(lo: i32) {
+    const CONF: [&CStr; 2] = [
+        c"/proc/sys/net/ipv4/conf/lo/route_localnet",
+        c"/proc/sys/net/ipv4/conf/lo/accept_local",
+    ];
+    const N: usize = 60000;
+    const SEG: usize = 4000;
+    let mut t = T::new(b"PACKET_SEND_BIG");
+    let mut mem = Anon::new(2 * (N + 52)).expect("mmap");
+    let (b, got) = mem.bytes_mut(0, 2 * (N + 52)).split_at_mut(N + 52);
+    for c in CONF {
+        t.ok(b"sysctl", write_file(c, b"1") > 0, 0);
+    }
+    let tx = psock(SOCK_RAW, 0);
+    t.eq(b"vnet tx", setint(tx, PACKET_VNET_HDR, 1), 0);
+    let (u, port) = udp_lo();
+    let a = Sll::new(ETH_P_IP, lo).bytes();
+    for hint in [0u16, 5000] {
+        b[..10].copy_from_slice(&vh(1, 5, hint, SEG as u16, 34, 6));
+        let len = 10 + gso_frame(&mut b[10..], port, N);
+        let r = sys_sendto(tx, &b[..len], 0, &a[..20]);
+        t.eq(b"send gso", r, len as i64);
+        for k in 0..N / SEG {
+            t.ok(b"waited", poll1(u, 1, 1000).0 == 1, k as i64);
+            let n = recv(u, got, MSG_DONTWAIT);
+            let off = 52 + k * SEG;
+            let same = got[..SEG] == b[off..off + SEG];
+            t.ok(b"datagram", n == SEG as i64 && same, n);
+        }
+    }
+    // As it is: to a tap, the Ethernet header made by the kernel or not
+    let tap = psock(SOCK_RAW, ETH_P_TEST);
+    pbind(tap, ETH_P_TEST, lo);
+    let a = Sll::new(ETH_P_TEST, lo).bytes();
+    let f = &mut b[10..];
+    f[..12].fill(0);
+    f[12..14].copy_from_slice(&ETH_P_TEST.to_be_bytes());
+    for dgram in [false, true] {
+        let s = psock(if dgram { SOCK_DGRAM } else { SOCK_RAW }, 0);
+        let from = if dgram { 14 } else { 0 };
+        let r = sys_sendto(s, &f[from..N], 0, &a[..20]);
+        t.eq(b"send", r, (N - from) as i64);
+        let hit = find(tap, got, 2000, &|g: &[u8], _: &Sll| g.len() == N);
+        t.ok(b"tap", hit.is_some(), i64::from(dgram));
+        t.ok(b"same", got[..N] == f[..N], i64::from(dgram));
+        close(s);
+    }
+    for fd in [tap, tx, u] {
+        close(fd);
+    }
+    for c in CONF {
+        write_file(c, b"0");
     }
     t.done();
 }
