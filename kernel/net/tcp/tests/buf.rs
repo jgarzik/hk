@@ -410,7 +410,7 @@ fn fin_wait2_timewait_entry() {
     let mut out = Out::default();
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert!(p.a_out.timewait);
     let tw0 = TwCb::from_cb(&p.a);
     assert_eq!(tw0.substate(), TcpState::FinWait2);
@@ -732,7 +732,7 @@ fn linger2() {
     let mut out = Out::default();
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert!(p.a_out.timewait);
     assert_eq!(TwCb::from_cb(&p.a).expires() - p.a.clock, 5000);
     // Negative: the ACK of our FIN ends it
@@ -741,7 +741,7 @@ fn linger2() {
     let mut out = Out::default();
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::Closed);
     assert!(!p.a_out.timewait);
     assert_eq!(m.net.fold(LINUX_MIB_TCPABORTONDATA), 1);
@@ -752,7 +752,7 @@ fn linger2() {
     let mut out = Out::default();
     p.a.shutdown_wr(p.now, &mut out);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::FinWait2);
     let mut out = Out::default();
     p.a.close(false, p.now, &mut out);
@@ -804,7 +804,7 @@ fn owned_orphan_fin_wait2_keeps_socket() {
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
     p.a.owned = true;
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::FinWait2);
     assert!(!p.a_out.timewait);
     assert_eq!(p.a.live.wait_at.get(), Some(p.now + 60_000));

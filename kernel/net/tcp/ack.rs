@@ -8,8 +8,10 @@
 //! data is held; otherwise the ACK waits up to the adaptive ATO (40 ms
 //! minimum, at most 200 ms / 500 ms, bounded by the smoothed RTT) for a
 //! data segment to piggyback on. Interactive ("pingpong") connections
-//! delay ACKs even in quickack mode. Out-of-order segments, duplicates,
-//! FINs and window-edge trims are acknowledged immediately (`ack_now`).
+//! delay ACKs even in quickack mode; a FIN in ESTABLISHED makes the
+//! connection one, so its ACK may ride on our reply or FIN.
+//! Out-of-order segments, duplicates, FINs after our own and
+//! window-edge trims are acknowledged immediately (`ack_now`).
 
 use super::cb::{Out, TcpCb, TcpState};
 use super::flags;
@@ -229,9 +231,10 @@ impl TcpCb {
         self.delay_ack(now, out);
     }
 
-    /// Arm the delayed ACK timer (Linux tcp_send_delayed_ack)
+    /// Arm the delayed ACK timer (Linux tcp_send_delayed_ack): at once
+    /// while no data has set the ATO (a FIN without any before it)
     fn delay_ack(&mut self, now: u64, out: &mut Out) {
-        let mut ato = self.live.ato.get().max(ATO_MIN);
+        let mut ato = self.live.ato.get();
         if ato > ATO_MIN {
             let mut max = 500;
             if self.live.pingpong.get() || self.dack.pushed {

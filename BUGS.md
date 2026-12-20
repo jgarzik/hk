@@ -148,10 +148,7 @@ to the path MTU less the option space even past a small cached MSS). A
 request's SYN-ACK retries
 are not cut while old requests clog the SYN queue (reqsk_timer_handler
 lowers max_syn_ack_retries when qlen * 2 exceeds max(8, backlog) and
-young requests are few: hk keeps no young count), and a connecting
-socket saves the handshake's last ACK for TCP_DEFER_ACCEPT or pingpong
-mode but not for sk_write_pending (tcp_rcv_synsent_state_process: a
-writer waiting for the connection).
+young requests are few: hk keeps no young count).
 
 r8169 takes linear skbs only, each checksummed by the stack (Linux
 rtl8169_tso_csum_v2 and rtl8169_xmit_frags, with their per-chip quirks).
@@ -246,8 +243,6 @@ TCP (`net/tcp/`):
   retransmit and probe timers try again after 500 ms without backing off
   (TCP_RESOURCE_PROBE_INTERVAL). hk's control block hands its segments
   over (`Out`) before their fate is known.
-- The ACK of a FIN in ESTABLISHED is sent at once (Linux tcp_fin enters
-  pingpong mode, so it may be delayed and ride on the reply).
 
 Netlink (`net/netlink/`):
 - A new link is announced before and after its flags. A veth whose peer

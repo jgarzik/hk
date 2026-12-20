@@ -1247,6 +1247,9 @@ pub struct TcpCb {
     pub owned: bool,
     /// An ACK must go out now (pure ACK if no data segment carries it)
     pub(super) ack_now: bool,
+    /// Writers waiting for the connection (Linux sk_write_pending): the
+    /// handshake's last ACK rides on their data
+    pub(super) write_pending: u32,
     /// In-order data was dropped for memory: the next ACK offers a zero
     /// window (Linux ICSK_ACK_NOMEM)
     pub(super) ack_nomem: bool,
@@ -1428,6 +1431,7 @@ impl TcpCb {
             tw_timeo: TIMEWAIT_LEN,
             owned: false,
             ack_now: Default::default(),
+            write_pending: Default::default(),
             ack_nomem: Default::default(),
             last_oow: Default::default(),
             stats: Default::default(),

@@ -151,8 +151,9 @@ impl TcpCb {
             // takes it); the ACK covers the SYN alone
             drop(skb);
         }
-        if self.opts.defer_accept != 0 || self.live.pingpong.get() {
-            // Linux: "Save one ACK" for the data expected soon: the
+        if self.write_pending != 0 || self.opts.defer_accept != 0 || self.live.pingpong.get() {
+            // Linux: "Save one ACK" for the data expected soon (a writer
+            // waits for the connection, or the like): the
             // ACK owed, quickack mode, the delayed ACK timer at
             // TCP_DELACK_MAX; the segment consumed
             self.dack.pending = true;
@@ -1582,12 +1583,19 @@ impl TcpCb {
         if self.is_sack() {
             self.sack_reset();
         }
-        self.ack_now = true;
+        // Linux inet_csk_schedule_ack; our own close already sent or
+        // under way gets its ACK at once (tcp_send_ack)
+        self.dack.pending = true;
+        self.ack_now |= matches!(self.state, TcpState::FinWait1 | TcpState::FinWait2);
         self.fin_rcvd = true;
         out.shut |= RCV_SHUTDOWN;
         out.wake |= wake::STATE | wake::FIN;
         match self.state {
-            TcpState::Established => self.set_state(TcpState::CloseWait),
+            TcpState::Established => {
+                self.set_state(TcpState::CloseWait);
+                // The ACK may wait for our own FIN or a reply to ride on
+                self.live.pingpong.set(true);
+            }
             TcpState::FinWait1 if self.fin_acked() => self.time_wait(out),
             TcpState::FinWait1 => self.set_state(TcpState::Closing),
             TcpState::FinWait2 => self.time_wait(out),

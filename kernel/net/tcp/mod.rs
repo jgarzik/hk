@@ -1897,6 +1897,8 @@ impl TcpSock {
             cb.opts = g.cb.opts;
             cb.ext_hdr_len = ip_opt.map_or(0, |o| u32::from(o.m.optlen));
             (cb.rcvbuf, cb.sndbuf, cb.userlocks) = (g.cb.rcvbuf, g.cb.sndbuf, g.cb.userlocks);
+            // Writers may wait across a disconnect by another thread
+            cb.write_pending = g.cb.write_pending;
             g.cb = cb;
             let o = Open {
                 iss: isn(&t),
@@ -2146,10 +2148,15 @@ impl TcpSock {
                 return Err(pending);
             }
             let dis = g.disconnects;
+            // Linux's writebias: the rest of a Fast Open sendmsg's data
+            // follows
+            let bias = u32::from(g.fastopen_req);
+            g.cb.write_pending += bias;
             let r = g.unlocked(|| {
                 dev::netif_rx_flush_local();
                 self.sk.wait(timeo, || !busy(self.state()))
             });
+            g.cb.write_pending -= bias;
             match r {
                 Err(KernelError::WouldBlock) => return Err(pending),
                 Err(e) => return Err(e),
@@ -2869,12 +2876,15 @@ fn wait_connected(s: &TcpSock, g: &mut Guard<'_>, timeo: &mut u64) -> Result<(),
             TcpState::SynReceived if g.cb.tfo => return Ok(()),
             TcpState::SynSent | TcpState::SynReceived => {
                 let t = *timeo;
-                *timeo = g.unlocked(|| {
+                g.cb.write_pending += 1;
+                let r = g.unlocked(|| {
                     dev::netif_rx_flush_local();
                     s.sk.wait(t, || {
                         !matches!(s.state(), TcpState::SynSent | TcpState::SynReceived)
                     })
-                })?;
+                });
+                g.cb.write_pending -= 1;
+                *timeo = r?;
             }
             _ => return Err(s.sk.take_err().unwrap_or(KernelError::BrokenPipe)),
         }

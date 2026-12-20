@@ -326,6 +326,21 @@ impl Pair {
         }
     }
 
+    /// `run`, the delayed ACKs sent too (a FIN's, Linux tcp_fin)
+    fn run_acks(&mut self) {
+        self.run();
+        while let Some(at) = self.a.dack.at.into_iter().chain(self.b.dack.at).min() {
+            self.now = self.now.max(at);
+            let mut out = Out::default();
+            self.a.on_timer(self.now, &mut out);
+            self.take(true, out);
+            let mut out = Out::default();
+            self.b.on_timer(self.now, &mut out);
+            self.take(false, out);
+            self.run();
+        }
+    }
+
     /// Advance the clock to the next timer and fire it; false if none
     fn tick(&mut self) -> bool {
         let next = match (self.a.next_timer(), self.b.next_timer()) {
@@ -1004,7 +1019,7 @@ fn forward_progress_confirms_neighbour() {
     let mut out = Out::default();
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::FinWait2);
     assert!(p.a.dst_pending_confirm);
 }
@@ -1016,7 +1031,7 @@ fn active_close_and_time_wait() {
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
     assert_eq!(p.a.state, TcpState::FinWait1);
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::FinWait2);
     assert_eq!(p.b.state, TcpState::CloseWait);
     assert_eq!(p.b_out.shut & RCV_SHUTDOWN, RCV_SHUTDOWN);
@@ -1106,7 +1121,7 @@ fn fin_wait2_entry_reuse() {
     let mut out = Out::default();
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::FinWait2);
     let tw = TwCb::from_cb(&p.a);
     assert!(tw.reuse(None, p.now).is_some());
@@ -1191,7 +1206,7 @@ fn half_close_keeps_receiving() {
     let mut out = Out::default();
     assert!(p.a.shutdown_wr(p.now, &mut out));
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::FinWait2);
     assert_eq!(p.b.state, TcpState::CloseWait);
     // b keeps sending to a, which keeps reading
@@ -1429,7 +1444,7 @@ fn orphan_fin_wait2_times_out() {
     let mut out = Out::default();
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::FinWait2);
     assert!(p.a_out.timewait);
     let tw = TwCb::from_cb(&p.a);
@@ -1443,7 +1458,7 @@ fn orphan_fin_wait2_times_out() {
     let mut out = Out::default();
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert!(!p.a_out.timewait);
     let t = p.now;
     assert!(p.until(|p| p.a_out.timewait, 10));
@@ -1454,7 +1469,7 @@ fn orphan_fin_wait2_times_out() {
     let mut out = Out::default();
     p.a.shutdown_wr(p.now, &mut out);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::FinWait2);
     assert_eq!(p.a.next_timer(), None);
 }
@@ -1929,6 +1944,9 @@ fn rst_after_fin_and_at_sack_edge() {
     let s = to_b(&p, fin, flags::ACK | flags::FIN, &[]);
     p.b.feed(&s, 0, &mut Out::default());
     assert_eq!(p.b.state, TcpState::CloseWait);
+    // Its ACK, with no data before it, waits for the next tick only
+    assert_eq!(p.b.dack.at, Some(0));
+    p.b.on_timer(0, &mut Out::default());
     assert_eq!(p.b.rcv_wup, p.b.rcv_nxt);
     let s = to_b(&p, fin, flags::RST, &[]);
     let mut out = Out::default();
@@ -2003,9 +2021,9 @@ fn covered_ooo_intervals_do_not_block_fin() {
     // A go-back-N retransmission covers both holes and both intervals
     feed(&mut p.b, seg(0, 400, 0));
     assert_eq!(p.b.rcvq_len(), 400);
-    let out = feed(&mut p.b, seg(400, 0, flags::FIN));
+    feed(&mut p.b, seg(400, 0, flags::FIN));
     assert_eq!(p.b.state, TcpState::CloseWait);
-    assert_eq!(wire(&out).last().unwrap().ack, base.wrapping_add(401));
+    assert_eq!(p.b.rcv_nxt, base.wrapping_add(401));
 }
 
 /// A simultaneous open with both ends in SYN_RECEIVED, each one's
@@ -2064,7 +2082,7 @@ fn shutdown_in_syn_received_sends_fin() {
     assert_eq!(w[0].flags, flags::FIN | flags::ACK);
     assert_eq!(w[0].seq, 101);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::FinWait2);
     assert_eq!(p.b.state, TcpState::CloseWait);
 }
@@ -2082,7 +2100,7 @@ fn close_in_syn_received_sends_fin() {
     assert_eq!((w[0].seq, w[0].ack), (101, 901));
     assert!(!out.done && out.err.is_none());
     p.take(true, out);
-    p.run();
+    p.run_acks();
     assert_eq!(p.a.state, TcpState::FinWait2);
     assert_eq!(p.b.state, TcpState::CloseWait);
     assert!(!p.log.iter().any(|(_, _, s)| s.has(flags::RST)));
@@ -3335,7 +3353,7 @@ fn mib_open_close() {
     let mut out = Out::default();
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
-    p.run();
+    p.run_acks();
     // FIN_WAIT_2 left ESTABLISHED, CLOSE_WAIT is still counted
     assert_eq!(m.tcp.fold(TCP_MIB_CURRESTAB), 1);
     let mut out = Out::default();
