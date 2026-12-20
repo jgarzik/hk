@@ -220,7 +220,7 @@ impl OutKey {
 }
 
 /// The largest IPv4 packet there is (Linux IP_MAX_MTU)
-const IP_MAX_MTU: u32 = 0xffff;
+pub const IP_MAX_MTU: u32 = 0xffff;
 
 /// The MTU a route out of `dev` starts with (Linux
 /// ip_dst_mtu_maybe_forward: lo's 65536 is more than a packet has)

@@ -44,7 +44,7 @@ fn raw() -> i32 {
 }
 
 /// The link `name` gets `ip`/24 and comes up: its index
-fn configure(t: &mut T, nl: &mut Nl, name: &[u8], ip: [u8; 4]) -> Option<u32> {
+pub fn configure(t: &mut T, nl: &mut Nl, name: &[u8], ip: [u8; 4]) -> Option<u32> {
     let Ok(q) = get_link_by_name(nl, name) else {
         t.ok(b"link", false, 0);
         return None;

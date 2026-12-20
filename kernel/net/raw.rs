@@ -224,12 +224,13 @@ impl RawSock {
         let c = g.get_or_insert_with(new);
         let now = ipv4::IpParams {
             pmtudisc: self.inet.pmtudisc(),
+            opt: c.opt,
             ..Default::default()
         };
         let max = if now.may_frag() { 0xffff } else { c.fragsize };
-        let hlen = IP_HLEN_MIN + c.opt.map_or(0, |o| usize::from(o.opt.m.optlen));
-        if c.data.len() + data.len() > max - hlen {
-            let (daddr, mtu) = (c.rt.daddr(), c.fragsize as u32);
+        let hlen = IP_HLEN_MIN + ipv4::TxOpt::len(&c.opt);
+        if c.data.len() + data.len() > max.saturating_sub(hlen) {
+            let (daddr, mtu) = (c.rt.daddr(), now.err_mtu(c.fragsize));
             *g = None;
             let e = KernelError::MessageTooLong;
             let dport = self.inet.get().dport;
@@ -270,11 +271,12 @@ impl RawSock {
         p.ttl = c.ttl.unwrap_or(p.ttl);
         p.confirm = c.confirm;
         p.opt = c.opt;
+        let mtu = p.err_mtu(c.fragsize);
         match ipv4::ip_send_rt(&self.sk.net, &rt, skb, self.num as u8, p) {
             Err(KernelError::MessageTooLong) => {
                 let e = KernelError::MessageTooLong;
                 let dport = self.inet.get().dport;
-                af_inet::ip_local_error(&self.sk, &self.inet, e, rt.daddr, dport, rt.mtu);
+                af_inet::ip_local_error(&self.sk, &self.inet, e, rt.daddr, dport, mtu);
                 Err(e)
             }
             r => r.or_else(|e| {

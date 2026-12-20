@@ -58,7 +58,7 @@ use crate::net::gso::{Gso, GsoType};
 use crate::net::inet::fib::RouteType;
 use crate::net::inet::port::{BindInfo, Flow};
 use crate::net::inet::route;
-use crate::net::ipv4::{self, IpParams, Ipv4Addr};
+use crate::net::ipv4::{self, IpParams, Ipv4Addr, TxOpt};
 use crate::net::mib::*;
 use crate::net::msg::{
     MSG_CONFIRM, MSG_ERRQUEUE, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_PROBE, RecvMsg, SendMsg, cmsgs,
@@ -74,6 +74,8 @@ use crate::net::socket::{
 use crate::task::percpu::current;
 use crate::util::error::KernelError;
 
+/// The largest IPv4 packet
+const IP_MAX_MTU: usize = route::IP_MAX_MTU as usize;
 /// UDP header length
 pub const UDP_HLEN: usize = 8;
 /// Largest payload (65535 - IP and UDP headers)
@@ -410,14 +412,14 @@ impl UdpSock {
         }
     }
 
-    /// May `len` bytes go out as `d` says (Linux udp_send_skb's checks
-    /// of a GSO datagram)?
-    fn gso_ok(&self, d: &Dgram, len: usize) -> Result<(), KernelError> {
+    /// May `len` bytes go out as `d` says, with options `opt` (Linux
+    /// udp_send_skb's checks of a GSO datagram)?
+    fn gso_ok(&self, d: &Dgram, opt: &Option<TxOpt>, len: usize) -> Result<(), KernelError> {
         let gso = usize::from(d.gso);
         if gso == 0 {
             return Ok(());
         }
-        let hlen = ipv4::IP_HLEN_MIN + UDP_HLEN;
+        let hlen = ipv4::IP_HLEN_MIN + TxOpt::len(opt) + UDP_HLEN;
         if hlen + len.min(gso) > d.fragsize {
             return Err(KernelError::MessageTooLong);
         }
@@ -438,8 +440,9 @@ impl UdpSock {
         data: &[u8],
         p: IpParams,
     ) -> Result<(), KernelError> {
-        self.gso_ok(&d, data.len())?;
+        self.gso_ok(&d, &p.opt, data.len())?;
         let mib = &self.sk.net.mib;
+        let mtu = p.err_mtu(if d.gso != 0 { IP_MAX_MTU } else { d.fragsize });
         let r = self.xmit(rt, d, data, p);
         match r {
             // Linux udp_send_skb
@@ -454,7 +457,7 @@ impl UdpSock {
                 // (msg_name port: the connected one)
                 let e = KernelError::MessageTooLong;
                 let a = self.inet.get();
-                af_inet::ip_local_error(&self.sk, &self.inet, e, rt.daddr, a.dport, rt.mtu);
+                af_inet::ip_local_error(&self.sk, &self.inet, e, rt.daddr, a.dport, mtu);
                 Err(e)
             }
             Err(e) => {
@@ -486,18 +489,20 @@ impl UdpSock {
         };
         // Linux __ip_append_data: a GSO cork may reach IP_MAX_MTU, else
         // the MTU unless fragmenting is allowed
-        let mtu = if c.gso != 0 { 0xffff } else { c.fragsize };
+        let mtu = if c.gso != 0 { IP_MAX_MTU } else { c.fragsize };
         let now = IpParams {
             pmtudisc: self.inet.pmtudisc(),
+            opt: c.opt,
             ..Default::default()
         };
-        let max = if now.may_frag() { 0xffff } else { mtu };
-        if c.len + ulen > max - ipv4::IP_HLEN_MIN {
+        let max = if now.may_frag() { IP_MAX_MTU } else { mtu };
+        let hlen = ipv4::IP_HLEN_MIN + TxOpt::len(&c.opt);
+        if c.len + ulen > max.saturating_sub(hlen) {
             let daddr = c.rt.daddr();
             self.flush(g);
             let e = KernelError::MessageTooLong;
             let dport = self.inet.get().dport;
-            af_inet::ip_local_error(&self.sk, &self.inet, e, daddr, dport, mtu as u32);
+            af_inet::ip_local_error(&self.sk, &self.inet, e, daddr, dport, now.err_mtu(mtu));
             return Err(e);
         }
         if c.data.try_reserve(data.len()).is_err() {
@@ -536,7 +541,7 @@ impl UdpSock {
         };
         let Some(rt) = c.rt.get(&self.sk.net) else {
             // Linux udp_send_skb: sent, as far as it knows
-            self.gso_ok(&d, c.data.len())?;
+            self.gso_ok(&d, &p.opt, c.data.len())?;
             let mib = &self.sk.net.mib;
             mib.ip.inc(IPSTATS_MIB_OUTREQUESTS);
             mib.udp.inc(UDP_MIB_OUTDATAGRAMS);

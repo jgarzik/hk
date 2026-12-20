@@ -405,10 +405,11 @@ impl ProtoOps for PingSock {
         p.ttl = c.ttl.unwrap_or(p.ttl);
         p.confirm = flags & MSG_CONFIRM != 0;
         p.opt = opt;
+        let mtu = p.err_mtu(p.mtu(&rt));
         match ipv4::ip_send_rt(&self.sk.net, &rt, skb, IPPROTO_ICMP, p) {
             Err(KernelError::MessageTooLong) => {
                 let e = KernelError::MessageTooLong;
-                af_inet::ip_local_error(&self.sk, &self.inet, e, rt.daddr, a.dport, rt.mtu);
+                af_inet::ip_local_error(&self.sk, &self.inet, e, rt.daddr, a.dport, mtu);
                 Err(e)
             }
             r => r

@@ -728,6 +728,11 @@ impl TxOpt {
             _ => daddr,
         }
     }
+
+    /// The bytes they take in the header
+    pub fn len(t: &Option<Self>) -> usize {
+        t.as_ref().map_or(0, |t| usize::from(t.opt.m.optlen))
+    }
 }
 
 impl Default for IpParams {
@@ -756,6 +761,12 @@ impl IpParams {
         } else {
             rt.dev.mtu() as usize
         }
+    }
+
+    /// What ip_local_error says of a datagram too long for `mtu` (Linux
+    /// __ip_append_data): the MTU less the options
+    pub fn err_mtu(&self, mtu: usize) -> u32 {
+        mtu.saturating_sub(TxOpt::len(&self.opt)) as u32
     }
 
     /// Larger datagrams may be fragmented (Linux ip_sk_ignore_df)
@@ -790,8 +801,7 @@ pub fn ip_send_rt(
 ) -> Result<(), KernelError> {
     let src = skb.saddr.unwrap_or_default();
     let saddr = if src.is_unspecified() { rt.saddr } else { src };
-    let optlen = p.opt.map_or(0, |o| usize::from(o.opt.m.optlen));
-    let hlen = IP_HLEN_MIN + optlen;
+    let hlen = IP_HLEN_MIN + TxOpt::len(&p.opt);
     let tot_len = hlen + skb.len();
     let mtu = p.mtu(rt);
     // Packets of a GSO skb are fragmented, not the skb
