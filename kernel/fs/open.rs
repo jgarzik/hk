@@ -645,6 +645,16 @@ pub fn sys_close(fd: i32) -> KernelResult<()> {
     Ok(())
 }
 
+/// Close `fd` with deferred `fput` (safe when the caller holds a lock such
+/// as `IoRing.submit` where `fput_close_sync` is forbidden).
+pub fn close_deferred(fd: i32) -> KernelResult<()> {
+    let files = current_fd_table();
+    let file = files.close_fd(fd).ok_or(KernelError::BadFd)?;
+    crate::fs::file::filp_flush(&file, files.id());
+    drop(file);
+    Ok(())
+}
+
 /// close_range(2) flags
 pub const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
 pub const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;

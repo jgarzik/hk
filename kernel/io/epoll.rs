@@ -612,22 +612,35 @@ fn f_ep_off(item: &EpItem) -> Option<Arc<EpItem>> {
     f_ep_del(&f, item)
 }
 
-impl Drop for Eventpoll {
-    /// The epoll file's last close (Linux ep_free): every item goes,
-    /// unregistered before the ready list is emptied (no callback can
-    /// queue one after); all are released with no lock held. Nothing
-    /// else reaches the map or the ready list (`&mut`), but a callback
-    /// may run on an item until it is unregistered
-    fn drop(&mut self) {
-        let items = core::mem::take(self.mtx.get_mut());
+impl Eventpoll {
+    /// Unregister every watched item and drain the ready list via `&self`
+    /// under `self.mtx` / `self.lock` (Linux `ep_clear_and_put`), called from
+    /// `EpollFileOps::release()` before `&mut self` in `Drop` so concurrent
+    /// `ep_poll_callback(&*item.ep_raw)` calls never alias `&mut Eventpoll`.
+    fn clear(&self) {
+        let items = {
+            let mut m = self.mtx.lock();
+            core::mem::take(&mut *m)
+        };
         for item in items.values() {
             item.unregister();
             let off = f_ep_off(item);
             drop(off);
         }
-        let ready = core::mem::take(self.lock.get_mut());
+        let ready = {
+            let mut r = self.lock.lock();
+            core::mem::take(&mut *r)
+        };
         drop(ready);
         drop(items);
+    }
+}
+
+impl Drop for Eventpoll {
+    /// Safety fallback if dropped without `EpollFileOps::release()` (e.g.
+    /// unit tests or early `create_epoll_file` OOM before `File` wraps it).
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -756,12 +769,16 @@ impl FileOps for EpollFileOps {
         ep.poll(pt)
     }
 
-    /// The epoll file's release: the loop check no longer reaches it
-    /// through its epoll (Linux ep_eventpoll_release clears the epoll)
+    /// The epoll file's release: unlink from loop check and clear all watched
+    /// items on `&Eventpoll` before the last `Arc<Eventpoll>` drops (Linux
+    /// `ep_eventpoll_release` -> `ep_clear_and_put`).
     fn release(&self, file: &File) -> Result<(), KernelError> {
         if let Some(ep) = file.private_ref::<Eventpoll>() {
-            let _nest = EPNESTED.lock();
-            ep.file.store(core::ptr::null_mut(), Ordering::Relaxed);
+            {
+                let _nest = EPNESTED.lock();
+                ep.file.store(core::ptr::null_mut(), Ordering::Relaxed);
+            }
+            ep.clear();
         }
         Ok(())
     }

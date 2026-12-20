@@ -62,7 +62,7 @@ pub fn unbound(op: u8) -> bool {
 pub fn issue(r: &IoRing, s: &mut Submit, sqe: &IoUringSqe) -> Option<KernelResult<i32>> {
     Some(match sqe.opcode {
         IORING_OP_NOP => Ok(0),
-        IORING_OP_CLOSE => crate::fs::syscall::sys_close(sqe.fd).map(|()| 0),
+        IORING_OP_CLOSE => crate::fs::open::close_deferred(sqe.fd).map(|()| 0),
         IORING_OP_POLL_ADD => poll_add(r, s, sqe),
         IORING_OP_POLL_REMOVE | IORING_OP_TIMEOUT_REMOVE => remove(r, s, sqe),
         IORING_OP_TIMEOUT => timeout(r, s, sqe),

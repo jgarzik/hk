@@ -344,15 +344,19 @@ impl IoWq {
             cancel_all(l);
             a.wait.wake_all();
         }
-        for w in self.workers.lock().iter() {
-            if let Some(t) = w.task.get() {
-                t.set_tif(crate::task::tif::NOTIFY_SIGNAL);
-                crate::task::percpu::try_to_wake_up(
-                    t,
-                    crate::task::percpu::WakeMode::Interruptible,
-                );
+        // Collect tasks onto a WakeQ under leaf `self.workers` and wake
+        // after releasing `self.workers` (preserves leaf discipline).
+        let mut wq = crate::task::wake_q::WakeQ::new();
+        {
+            let workers = self.workers.lock();
+            for w in workers.iter() {
+                if let Some(t) = w.task.get() {
+                    t.set_tif(crate::task::tif::NOTIFY_SIGNAL);
+                    wq.add_safe(t.clone());
+                }
             }
         }
+        wq.wake();
         while !self.none_left() {
             // The workers' ends may need this task's callbacks
             task_work_run();
@@ -397,17 +401,21 @@ fn worker(arg: Arc<dyn core::any::Any + Send + Sync>) {
     let me = &arg.worker;
     me.task.call_once(|| task_ref(&current()));
     wq.workers.lock().push_back(me.clone());
-    work_loop(wq, i);
+    let decremented = work_loop(wq, i);
     let gone = {
         let mut l = wq.workers.lock();
         // SAFETY: only this worker links its node, on this list, above
         unsafe { l.remove(me) }
     };
     drop(gone);
-    // The last one out with work left (a kill raced a queue): it ends
+    // The last one out with work left (a kill raced a queue): it ends.
+    // Idle-timeout exits already decremented `q.workers` under `a.q.lock()`
+    // while deciding to exit so two idle workers cannot race to 0.
     let orphans = {
         let mut q = wq.accts[i].q.lock();
-        q.workers -= 1;
+        if !decremented {
+            q.workers -= 1;
+        }
         if q.workers == 0 {
             core::mem::take(&mut q.list)
         } else {
@@ -418,13 +426,14 @@ fn worker(arg: Arc<dyn core::any::Any + Send + Sync>) {
     wq.gone.wake_all();
 }
 
-fn work_loop(wq: &IoWq, i: usize) {
+/// Returns `true` if `q.workers` was already decremented under `a.q.lock()`.
+fn work_loop(wq: &IoWq, i: usize) -> bool {
     let a = &wq.accts[i];
     loop {
         // An interrupt at cancel arrives as a callback flag: consumed here
         task_work_run();
         if crate::signal::fatal_signal_pending() || wq.exiting.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         let w = a.q.lock().list.pop_front();
         if let Some(w) = w {
@@ -443,9 +452,12 @@ fn work_loop(wq: &IoWq, i: usize) {
         );
         let mut q = a.q.lock();
         q.idle -= 1;
-        // Idle too long: gone, unless the pool's last
+        // Idle too long: decrement `q.workers` right here under `a.q.lock()`
+        // so concurrent idle workers cannot both see `workers > 1` and exit
+        // together leaving 0 workers.
         if matches!(left, Ok(0)) && q.list.is_empty() && q.workers > 1 {
-            return;
+            q.workers -= 1;
+            return true;
         }
     }
 }
