@@ -105,8 +105,7 @@ pub(super) fn render_printk_locked(g: &VtGlobal, data: &[u8]) -> bool {
         return true;
     };
     drop(tbl);
-    // SAFETY: caller holds `CONSOLE_SEM`.
-    let sw = unsafe { vc.ctl() }.sw;
+    let sw = vc.ctl(g).sw;
     let Some(mut st) = vc.draw.try_lock() else {
         return false;
     };

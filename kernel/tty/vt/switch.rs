@@ -179,7 +179,7 @@ pub fn set_vesa_blank_mode(mode: u8) -> Result<(), KernelError> {
 }
 
 /// Blank the foreground screen under `CONSOLE_SEM`.
-pub fn do_blank_screen_locked(_g: &VtGlobal, entering_gfx: bool) {
+pub fn do_blank_screen_locked(g: &VtGlobal, entering_gfx: bool) {
     let fg = FG_CONSOLE.load(Ordering::Acquire);
     let Some(vc) = VC_TABLE.lock()[fg].clone() else {
         return;
@@ -194,8 +194,7 @@ pub fn do_blank_screen_locked(_g: &VtGlobal, entering_gfx: bool) {
             _ => BlankMode::Normal,
         }
     };
-    // SAFETY: `CONSOLE_SEM` is held.
-    let sw = unsafe { vc.ctl() }.sw;
+    let sw = vc.ctl(g).sw;
     {
         let st = vc.draw.lock();
         sw.con_cursor(&st, false);
@@ -206,13 +205,12 @@ pub fn do_blank_screen_locked(_g: &VtGlobal, entering_gfx: bool) {
 }
 
 /// Unblank and redraw the foreground screen under `CONSOLE_SEM`.
-pub fn do_unblank_screen_locked(_g: &VtGlobal) {
+pub fn do_unblank_screen_locked(g: &VtGlobal) {
     let fg = FG_CONSOLE.load(Ordering::Acquire);
     let Some(vc) = VC_TABLE.lock()[fg].clone() else {
         return;
     };
-    // SAFETY: `CONSOLE_SEM` is held.
-    let sw = unsafe { vc.ctl() }.sw;
+    let sw = vc.ctl(g).sw;
     {
         let mut st = vc.draw.lock();
         if st.kd_graphics {
@@ -328,9 +326,8 @@ fn send_vt_signal(pid: &Pid, sig: i16) -> bool {
 
 /// Reset a VC whose `VT_PROCESS` owner has died back to `VT_AUTO` + `KD_TEXT`
 /// (Linux `reset_vc`). Caller holds `CONSOLE_SEM`.
-pub fn reset_vc_locked(vc: &Vc) {
-    // SAFETY: `CONSOLE_SEM` is held.
-    let ctl = unsafe { vc.ctl_mut() };
+pub fn reset_vc_locked(vc: &Vc, g: &mut VtGlobal) {
+    let ctl = vc.ctl_mut(g);
     ctl.vt_mode = VtMode::default();
     ctl.vt_pid = None;
     ctl.vt_newvt = None;
@@ -360,8 +357,7 @@ pub fn change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
 
     // Check `VT_PROCESS` release handshake on outgoing VC.
     let (is_process, relsig, pid) = {
-        // SAFETY: `CONSOLE_SEM` is held.
-        let ctl = unsafe { old_vc.ctl_mut() };
+        let ctl = old_vc.ctl_mut(g);
         if ctl.vt_mode.mode == VT_PROCESS {
             ctl.vt_newvt = Some(new_vc_idx);
             (true, ctl.vt_mode.relsig, ctl.vt_pid.clone())
@@ -378,7 +374,7 @@ pub fn change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
             return;
         }
         // Controlling process died: revert to `VT_AUTO` + `KD_TEXT` and switch.
-        reset_vc_locked(&old_vc);
+        reset_vc_locked(&old_vc, g);
     }
 
     // Linux ignores switches out of `KD_GRAPHICS` in `VT_AUTO` mode.
@@ -408,8 +404,7 @@ pub fn complete_change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
 
     // Hide cursor on outgoing VC before swapping foreground.
     if let Some(ref ovc) = old_vc {
-        // SAFETY: `CONSOLE_SEM` is held.
-        let old_sw = unsafe { ovc.ctl() }.sw;
+        let old_sw = ovc.ctl(g).sw;
         let st = ovc.draw.lock();
         if !st.kd_graphics {
             old_sw.con_cursor(&st, false);
@@ -422,8 +417,7 @@ pub fn complete_change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
 
     // Activate renderer for incoming VC.
     let new_was_graphics = {
-        // SAFETY: `CONSOLE_SEM` is held.
-        let new_sw = unsafe { new_vc.ctl() }.sw;
+        let new_sw = new_vc.ctl(g).sw;
         let mut st = new_vc.draw.lock();
         if !st.kd_graphics {
             CONSOLE_BLANKED.store(false, Ordering::Release);
@@ -443,8 +437,7 @@ pub fn complete_change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
 
     // Notify incoming VC's `VT_PROCESS` owner (or reset if it died).
     let (new_is_proc, acqsig, new_pid) = {
-        // SAFETY: `CONSOLE_SEM` is held.
-        let ctl = unsafe { new_vc.ctl() };
+        let ctl = new_vc.ctl(g);
         if ctl.vt_mode.mode == VT_PROCESS {
             (true, ctl.vt_mode.acqsig, ctl.vt_pid.clone())
         } else {
@@ -454,12 +447,11 @@ pub fn complete_change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
     if new_is_proc {
         let alive = new_pid.as_ref().is_some_and(|p| send_vt_signal(p, acqsig));
         if !alive {
-            reset_vc_locked(&new_vc);
+            reset_vc_locked(&new_vc, g);
             let cur_mode = new_vc.kd_mode.load(Ordering::Acquire);
             if new_was_graphics || old_vc_mode != cur_mode {
                 if cur_mode == KD_TEXT {
-                    // SAFETY: `CONSOLE_SEM` is held.
-                    let new_sw = unsafe { new_vc.ctl() }.sw;
+                    let new_sw = new_vc.ctl(g).sw;
                     {
                         let mut st = new_vc.draw.lock();
                         let _ = new_sw.con_switch(&st);
@@ -485,8 +477,7 @@ pub fn vt_reldisp_locked(vc_idx: usize, arg: u64, g: &mut VtGlobal) -> Result<()
         return Err(KernelError::NoDeviceOrAddress);
     };
     let pending_newvt = {
-        // SAFETY: `CONSOLE_SEM` is held.
-        let ctl = unsafe { vc.ctl_mut() };
+        let ctl = vc.ctl_mut(g);
         if ctl.vt_mode.mode != VT_PROCESS {
             return Err(KernelError::InvalidArgument);
         }
@@ -545,14 +536,13 @@ pub fn vt_disallocate(arg: usize) -> Result<(), KernelError> {
     if arg > MAX_NR_CONSOLES {
         return Err(KernelError::NoDeviceOrAddress);
     }
-    let _g = CONSOLE_SEM.lock();
+    let g = CONSOLE_SEM.lock();
     if arg == 0 {
         for i in 1..MAX_NR_CONSOLES {
             if !vt_busy(i) {
                 let taken = VC_TABLE.lock()[i].take();
                 if let Some(vc) = taken {
-                    // SAFETY: `CONSOLE_SEM` is held.
-                    let sw = unsafe { vc.ctl() }.sw;
+                    let sw = vc.ctl(&g).sw;
                     sw.con_deinit(&mut vc.draw.lock());
                     // Remove `/dev/vcs{i+1}` under `CONSOLE_SEM` so a concurrent
                     // `vc_allocate_locked` cannot recreate the VC before removal.
@@ -568,8 +558,7 @@ pub fn vt_disallocate(arg: usize) -> Result<(), KernelError> {
         if idx > 0 {
             let taken = VC_TABLE.lock()[idx].take();
             if let Some(vc) = taken {
-                // SAFETY: `CONSOLE_SEM` is held.
-                let sw = unsafe { vc.ctl() }.sw;
+                let sw = vc.ctl(&g).sw;
                 sw.con_deinit(&mut vc.draw.lock());
                 vcs::vcs_remove_sysfs(idx);
             }
@@ -590,7 +579,7 @@ pub fn vt_resize_all(cols: usize, rows: usize) -> Result<(), KernelError> {
     let mut err: Option<KernelError> = None;
     let fg;
     {
-        let _g = CONSOLE_SEM.lock();
+        let g = CONSOLE_SEM.lock();
         fg = FG_CONSOLE.load(Ordering::Acquire);
         for (i, slot) in resized.iter_mut().enumerate() {
             let Some(vc) = VC_TABLE.lock()[i].clone() else {
@@ -602,8 +591,7 @@ pub fn vt_resize_all(cols: usize, rows: usize) -> Result<(), KernelError> {
             };
             let target_cols = if cols == 0 { cur_cols } else { cols };
             let target_rows = if rows == 0 { cur_rows } else { rows };
-            // SAFETY: `CONSOLE_SEM` is held.
-            let (max_cols, max_rows) = unsafe { vc.ctl() }.sw.default_size();
+            let (max_cols, max_rows) = vc.ctl(&g).sw.default_size();
             if target_cols > max_cols || target_rows > max_rows {
                 err = Some(KernelError::InvalidArgument);
                 break;
@@ -616,8 +604,7 @@ pub fn vt_resize_all(cols: usize, rows: usize) -> Result<(), KernelError> {
                 }
             };
             let old_bufs = {
-                // SAFETY: `CONSOLE_SEM` is held.
-                let sw = unsafe { vc.ctl() }.sw;
+                let sw = vc.ctl(&g).sw;
                 let mut st = vc.draw.lock();
                 let old = st.resize_with_buffers(target_cols, target_rows, ns, nu);
                 let _ = sw.con_resize(&mut st, target_cols, target_rows);

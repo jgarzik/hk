@@ -50,6 +50,9 @@ pub const MAX_NR_CONSOLES: usize = 63;
 const CON_WRITE_CHUNK: usize = 512;
 
 /// Global VT control state guarded by [`CONSOLE_SEM`].
+///
+/// # Invariants
+/// Exactly one `VtGlobal` exists, inside the static [`CONSOLE_SEM`].
 pub struct VtGlobal {
     /// Pending foreground console switch target (P4).
     pub want_console: Option<usize>,
@@ -84,6 +87,10 @@ impl VtGlobal {
         }
     }
 }
+
+// SAFETY: `VtGlobal::new()` is private and called exactly once to construct
+// the singleton `CONSOLE_SEM`, whose `ConsoleSemGuard` enforces exclusive access.
+unsafe impl crate::sync::UniqueOwner for VtGlobal {}
 
 /// IRQ-safe sleeping semaphore protecting VT global state (Linux `console_sem`).
 ///
@@ -297,8 +304,7 @@ pub fn con_write(vc_idx: usize, data: &[u8]) -> usize {
                 return data.len();
             };
             let fg = FG_CONSOLE.load(Ordering::Acquire);
-            // SAFETY: `CONSOLE_SEM` is held.
-            let sw = unsafe { vc.ctl() }.sw;
+            let sw = vc.ctl(&g).sw;
             let visible = vc_idx == fg;
             let mut st = vc.draw.lock();
             let draw_sw = visible.then_some(sw);
@@ -372,8 +378,7 @@ impl TtyDriver for VtTtyDriver {
             let (max_cols, max_rows) = {
                 let g = CONSOLE_SEM.lock();
                 if let Some(vc) = VC_TABLE.lock()[self.vc_idx].clone() {
-                    // SAFETY: `CONSOLE_SEM` is held.
-                    unsafe { vc.ctl() }.sw.default_size()
+                    vc.ctl(&g).sw.default_size()
                 } else {
                     g.con_driver_map[self.vc_idx].default_size()
                 }
@@ -386,8 +391,7 @@ impl TtyDriver for VtTtyDriver {
                 let g = CONSOLE_SEM.lock();
                 let vc = VC_TABLE.lock()[self.vc_idx].clone();
                 let dropped = if let Some(vc) = vc {
-                    // SAFETY: `CONSOLE_SEM` is held.
-                    let sw = unsafe { vc.ctl() }.sw;
+                    let sw = vc.ctl(&g).sw;
                     let (sw_cols, sw_rows) = sw.default_size();
                     if cols > sw_cols || rows > sw_rows {
                         drop(g);
@@ -567,8 +571,7 @@ pub fn do_take_over_console(sw: &'static dyn Consw, first: usize, last: usize) -
             let bufs = vc::VcState::alloc_buffers(new_cols, new_rows).ok();
             let mut old_bufs = None;
             let (final_cols, final_rows, old_unimap) = {
-                // SAFETY: `CONSOLE_SEM` is held.
-                let ctl = unsafe { vc.ctl_mut() };
+                let ctl = vc.ctl_mut(&mut g);
                 let old_sw = ctl.sw;
                 ctl.sw = sw;
                 let mut st = vc.draw.lock();
@@ -614,8 +617,7 @@ pub fn redraw_fg() {
     let fg = FG_CONSOLE.load(Ordering::Acquire);
     let vc = VC_TABLE.lock()[fg].clone();
     if let Some(vc) = vc {
-        // SAFETY: `CONSOLE_SEM` is held.
-        let sw = unsafe { vc.ctl() }.sw;
+        let sw = vc.ctl(&g).sw;
         let mut st = vc.draw.lock();
         if !st.kd_graphics {
             let _ = sw.con_blank(&st, consw::BlankMode::Unblank);

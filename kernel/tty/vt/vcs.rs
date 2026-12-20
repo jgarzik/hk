@@ -183,8 +183,7 @@ impl CharDevice for VcsCharDevice {
         let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
             return Err(KernelError::NoDeviceOrAddress);
         };
-        // SAFETY: `CONSOLE_SEM` is held.
-        let sw = unsafe { vc.ctl() }.sw;
+        let sw = vc.ctl(&g).sw;
         let mut st = vc.draw.lock();
         let cols = st.cols;
         let cells = cols * st.rows;

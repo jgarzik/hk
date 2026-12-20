@@ -123,8 +123,7 @@ pub fn con_set_cmap(arg: u64, perm: bool) -> Result<(), KernelError> {
         }
     }
     for (i, vc) in &vcs {
-        // SAFETY: `CONSOLE_SEM` is held.
-        let sw = unsafe { vc.ctl() }.sw;
+        let sw = vc.ctl(&g).sw;
         let mut st = vc.draw.lock();
         st.palette = cmap;
         if *i == fg && !st.kd_graphics {
@@ -431,15 +430,14 @@ fn con_font_get(vc_idx: usize, op: &mut ConsoleFontOp) -> Result<(), KernelError
     let want_data = op.data != 0;
 
     let font = {
-        let _g = CONSOLE_SEM.lock();
+        let g = CONSOLE_SEM.lock();
         let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
             return Err(KernelError::NoDeviceOrAddress);
         };
         if vc.draw.lock().kd_graphics {
             return Err(KernelError::InvalidArgument);
         }
-        // SAFETY: `CONSOLE_SEM` is held.
-        let sw = unsafe { vc.ctl() }.sw;
+        let sw = vc.ctl(&g).sw;
         sw.con_font_get(vc_idx, vpitch, want_data)?
     };
 
@@ -512,8 +510,7 @@ fn con_font_set(vc_idx: usize, op: &ConsoleFontOp) -> Result<(), KernelError> {
         let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
             return Err(KernelError::NoDeviceOrAddress);
         };
-        // SAFETY: `CONSOLE_SEM` is held.
-        let sw = unsafe { vc.ctl() }.sw;
+        let sw = vc.ctl(&g).sw;
         {
             let st = vc.draw.lock();
             if st.kd_graphics {
@@ -552,8 +549,7 @@ fn con_font_default(vc_idx: usize, op: &mut ConsoleFontOp) -> Result<(), KernelE
         let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
             return Err(KernelError::NoDeviceOrAddress);
         };
-        // SAFETY: `CONSOLE_SEM` is held.
-        let sw = unsafe { vc.ctl() }.sw;
+        let sw = vc.ctl(&g).sw;
         {
             let st = vc.draw.lock();
             if st.kd_graphics {
@@ -576,7 +572,7 @@ fn con_font_default(vc_idx: usize, op: &mut ConsoleFontOp) -> Result<(), KernelE
 /// Apply updated `hi_font_mask`, optional resize, and foreground redraw for all
 /// VCs bound to `sw` while `CONSOLE_SEM` remains held continuously.
 fn apply_font_result_locked(
-    _g: &super::VtGlobal,
+    g: &super::VtGlobal,
     sw: &'static dyn super::consw::Consw,
     r: &FontSetResult,
     recalc: bool,
@@ -587,8 +583,7 @@ fn apply_font_result_locked(
         let Some(vc) = VC_TABLE.lock()[i].clone() else {
             continue;
         };
-        // SAFETY: `CONSOLE_SEM` is held.
-        let vc_sw = unsafe { vc.ctl() }.sw;
+        let vc_sw = vc.ctl(g).sw;
         if !core::ptr::eq(
             core::ptr::from_ref(vc_sw).cast::<()>(),
             core::ptr::from_ref(sw).cast::<()>(),
