@@ -71,7 +71,7 @@ use crate::sync::completion::Completion;
 use crate::util::kalloc::{arc_nofail, box_nofail};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
@@ -467,6 +467,8 @@ struct WorkqueueInner {
     kthread: Option<Arc<crate::task::kthread::KThread>>,
     /// Flag indicating work is available
     has_work: bool,
+    /// Bumped under `inner` whenever delayed work is added or re-timed
+    delayed_gen: u64,
 }
 
 impl WorkqueueInner {
@@ -517,8 +519,6 @@ pub struct Workqueue {
     inner: IrqSpinlock<WorkqueueInner>,
     /// Wait queue for worker thread
     wait: WaitQueue,
-    /// Bumped whenever delayed work is added or re-timed (worker re-arms)
-    delayed_gen: AtomicU64,
     /// Initialization flag
     initialized: AtomicBool,
 }
@@ -538,9 +538,9 @@ impl Workqueue {
                 worker_tid: 0,
                 kthread: None,
                 has_work: false,
+                delayed_gen: 0,
             }),
             wait: WaitQueue::new(),
-            delayed_gen: AtomicU64::new(0),
             initialized: AtomicBool::new(false),
         }
     }
@@ -598,8 +598,9 @@ impl Workqueue {
             g.wake_tick = wake_tick;
             drop(g);
             inner.delay(work);
+            inner.delayed_gen = inner.delayed_gen.wrapping_add(1);
         }
-        self.kick_delayed();
+        self.wait.wake_one();
         true
     }
 
@@ -631,9 +632,10 @@ impl Workqueue {
             if onto {
                 inner.delay(work.clone());
             }
+            inner.delayed_gen = inner.delayed_gen.wrapping_add(1);
             was
         };
-        self.kick_delayed();
+        self.wait.wake_one();
         was
     }
 
@@ -660,18 +662,13 @@ impl Workqueue {
         true
     }
 
-    /// Delayed work was added or re-timed: the worker re-arms its sleep
-    fn kick_delayed(&self) {
-        self.delayed_gen.fetch_add(1, Ordering::AcqRel);
-        self.wait.wake_one();
-    }
-
     /// Move expired delayed work to the pending queue (worker thread;
-    /// Linux delayed_work_timer_fn queues the item itself)
+    /// Linux delayed_work_timer_fn queues the item itself).
     ///
-    /// Returns the earliest remaining wake tick, if any.
-    fn promote_delayed(&self, current_tick: u64) -> Option<u64> {
+    /// Returns `(earliest_remaining_wake_tick, delayed_gen)`.
+    fn promote_delayed(&self, current_tick: u64) -> (Option<u64>, u64) {
         let mut inner = self.inner.lock();
+        let dgen = inner.delayed_gen;
         let mut next: Option<u64> = None;
         let mut due = None::<Arc<IrqSpinlock<DelayedWork>>>;
         inner.sweep(|d| {
@@ -693,7 +690,7 @@ impl Workqueue {
             due = d.lock().dnext.take();
             inner.promote(&d);
         }
-        next
+        (next, dgen)
     }
 
     /// Link `barrier` behind the queueing of `work` on this workqueue
@@ -914,9 +911,7 @@ fn worker_thread_fn(arg: usize) {
     // Safety: `start` takes `&'static self`
     let wq: &'static Workqueue = unsafe { &*(arg as *const Workqueue) };
     loop {
-        // Delayed-queue changes after this point re-run the loop
-        let seen_gen = wq.delayed_gen.load(Ordering::Acquire);
-        let next = wq.promote_delayed(get_ticks());
+        let (next, seen_gen) = wq.promote_delayed(get_ticks());
         wq.process_pending();
         if kthread_should_stop() {
             break;
@@ -927,9 +922,8 @@ fn worker_thread_fn(arg: usize) {
         };
         wq.wait.wait_event_timeout(
             || {
-                wq.has_pending()
-                    || wq.delayed_gen.load(Ordering::Acquire) != seen_gen
-                    || kthread_should_stop()
+                let i = wq.inner.lock();
+                i.has_work || i.delayed_gen != seen_gen || kthread_should_stop()
             },
             timeout,
         );
@@ -1209,14 +1203,14 @@ mod tests {
         assert!(!wq.queue_delayed_work(d.clone(), 5));
         // f cancelled while timed: off the delayed list
         assert!(wq.cancel_delayed_work(&f));
-        assert_eq!(wq.promote_delayed(now + 10), Some(now + 50));
+        assert_eq!(wq.promote_delayed(now + 10).0, Some(now + 50));
         // d promoted, then cancelled before it ran: its entry is void
         assert!(wq.cancel_delayed_work(&d));
         assert_eq!(wq.process_pending(), 1);
         assert!(take_log().is_empty());
         // e re-timed to now: promoted and run once
         assert!(wq.mod_delayed_work(&e, 0));
-        assert_eq!(wq.promote_delayed(now + 10), None);
+        assert_eq!(wq.promote_delayed(now + 10).0, None);
         wq.process_pending();
         assert_eq!(take_log(), [11]);
         for x in [&d, &e, &f] {

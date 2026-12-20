@@ -11,7 +11,6 @@ use crate::task::TableCell;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::{Arc, Weak};
-use core::sync::atomic::AtomicU32;
 use spin::Lazy;
 
 /// Maximum PID namespace nesting level (same as Linux)
@@ -45,8 +44,8 @@ pub struct PidNamespace {
     pub map: crate::task::pid::PidMap,
 
     /// Its pids, with `NS_ADDING` and `NS_INIT` (Linux pid_allocated):
-    /// changed under PIDMAP_LOCK (`task::pid`)
-    pub alloc: AtomicU32,
+    /// changed under `PIDMAP_LOCK` (`task::pid::PidMapTable`).
+    pub alloc: crate::sync::LockedBy<u32, crate::task::pid::PidMapTable>,
 
     /// The task its orphans go to (Linux child_reaper): its init, or
     /// another live thread of init's group once init's thread exits.
@@ -80,7 +79,7 @@ impl PidNamespace {
             user_ns: super::INIT_USER_NS.clone(),
             parent: None,
             map: crate::task::pid::PidMap::new(),
-            alloc: AtomicU32::new(NS_ADDING | NS_INIT),
+            alloc: crate::sync::LockedBy::new(NS_ADDING | NS_INIT),
             reaper: TableCell::new(None),
             reboot: TableCell::new(0),
             bacct: crate::task::acct::Acct::default(),
@@ -121,7 +120,7 @@ impl PidNamespace {
             user_ns: user_ns.clone(),
             parent: Some(parent.clone()),
             map: crate::task::pid::PidMap::new(),
-            alloc: AtomicU32::new(NS_ADDING),
+            alloc: crate::sync::LockedBy::new(NS_ADDING),
             reaper: TableCell::new(None),
             reboot: TableCell::new(0),
             bacct: crate::task::acct::Acct::default(),

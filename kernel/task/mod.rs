@@ -1574,12 +1574,12 @@ impl TaskLock<'_> {
     /// before it first runs, replaces an owner field (one load and
     /// compare: a violation would free what the task is using)
     fn owner_check(&self) {
-        let me = crate::task::percpu::current_tid();
+        let me = crate::task::percpu::current();
         assert!(
-            self.task.tid() == me || !self.task.started.load(Ordering::Acquire),
+            me.is(self.task) || !self.task.started.load(Ordering::Acquire),
             "owner field of task {} changed by task {}",
             self.task.tid(),
-            me
+            me.tid()
         );
     }
 

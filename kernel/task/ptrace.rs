@@ -410,6 +410,7 @@ fn ptrace_attach(target_pid: Pid) -> KernelResult<i64> {
     };
     drop(old_cred);
     drop(gone);
+    drop(_guard);
     wait_trapping(&task);
     Ok(0)
 }
@@ -486,6 +487,7 @@ fn ptrace_seize(target_pid: Pid, options: u32) -> KernelResult<i64> {
         old
     };
     drop(old_cred);
+    drop(_guard);
 
     // Don't send SIGSTOP - tracee continues running
     wait_trapping(&task);
