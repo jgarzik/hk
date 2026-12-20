@@ -195,13 +195,13 @@ fn complete_work(k: &Arc<Kiocb>) {
         u32::from(k.file().poll(None)) & p.events
     };
     let ctx = k.ctx().clone();
-    {
+    let me = {
         // Sleeps while its submission still registers
         let mut reg = p.reg.lock();
         let mut active = ctx.active_lock();
         // Off its queue already (io_submit stole the entry, ready, just
-        // after a wakeup queued this): whoever takes `me` first
-        // completes it, with its own mask
+        // after a wakeup queued this): whoever takes `me` first under
+        // `p.reg` completes it, with its own mask
         if mask == 0 && reg.reg.is_some() {
             let mut st = p.st.lock();
             if !st.cancelled {
@@ -221,15 +221,13 @@ fn complete_work(k: &Arc<Kiocb>) {
             // SAFETY: linked through `active` only on its context's list
             drop(unsafe { active.remove(k) });
         }
-    }
-    finish(p, mask);
+        p.me.lock().take()
+    };
+    finish(me, mask);
 }
 
-/// Complete the poll with `mask`, unless that was done (the work and a
-/// ready submission both try when a wakeup came between them): the one
-/// that takes `me` sets the result and gives up the reference
-fn finish(p: &PollIocb, mask: u32) {
-    let me = p.me.lock().take();
+/// Complete the poll with `mask`, unless already claimed under `p.reg`.
+fn finish(me: Option<Arc<Kiocb>>, mask: u32) {
     if let Some(me) = me {
         me.set_res_raw(i64::from(mask));
         me.put_thread();
@@ -289,14 +287,23 @@ pub fn aio_poll(b: Base, buf: u64, offset: i64, nbytes: u64, rw_flags: i32) -> K
             active.push_back(k.clone());
         }
     }
+    // Claim `p.me` before releasing `regs` so a concurrently queued
+    // `complete_work()` cannot beat a ready submission to `p.me` with mask 0.
+    let finish_me = if mask != 0 {
+        err = None;
+        p.me.lock().take()
+    } else if err.is_some() {
+        drop(p.me.lock().take());
+        None
+    } else {
+        None
+    };
     drop(regs);
     if mask != 0 {
-        err = None;
-        finish(p, mask);
+        finish(finish_me, mask);
     }
     if let Some(e) = err {
         // Not issued: no event (Linux iocb_destroy)
-        drop(p.me.lock().take());
         k.abandon();
         return Err(e);
     }

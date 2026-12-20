@@ -89,7 +89,7 @@ impl IoRing {
     }
 
     /// Wait for `min` CQEs (Linux io_cqring_wait)
-    pub fn cq_wait(&self, min: u32, ext: &ExtArg) -> KernelResult<()> {
+    pub fn cq_wait(&self, min: u32, ext: &ExtArg, consume_drop: bool) -> KernelResult<()> {
         let min = min.min(self.rings.cq_entries());
         task_work_run();
         self.flush_overflow();
@@ -101,14 +101,19 @@ impl IoRing {
             .map(|ns| crate::time::deadline_after(crate::time::monotonic_ns(), ns));
         crate::signal::set_user_sigmask(ext.sig, ext.sigsz)?;
         let target = self.rings.cq_head().wrapping_add(min);
-        let r = self.wait_loop(target, deadline);
+        let r = self.wait_loop(target, deadline, consume_drop);
         crate::signal::restore_saved_sigmask_unless(r == Err(KernelError::Interrupted));
         if self.cq_events() != 0 { Ok(()) } else { r }
     }
 
     /// Sleep until the CQ tail reaches `target`, a signal (EINTR) or
     /// `deadline` (ETIME)
-    fn wait_loop(&self, target: u32, deadline: Option<u64>) -> KernelResult<()> {
+    fn wait_loop(
+        &self,
+        target: u32,
+        deadline: Option<u64>,
+        consume_drop: bool,
+    ) -> KernelResult<()> {
         let w = pin!(WaitEntry::new());
         let r = loop {
             self.cq_wait
@@ -124,8 +129,10 @@ impl IoRing {
             if self.cq_reached(target) {
                 break Ok(());
             }
-            // A lost CQE is reported once (Linux IO_CHECK_CQ_DROPPED_BIT)
-            if self.dropped.load(Ordering::Acquire) {
+            // A lost CQE is reported once (Linux IO_CHECK_CQ_DROPPED_BIT);
+            // atomically consume when the caller will return EBADR so a
+            // concurrent drop is never silently cleared.
+            if self.take_dropped(consume_drop) {
                 break Err(KernelError::BadRequest);
             }
             // Only a real signal ends it (Linux task_sigpending)
@@ -144,6 +151,15 @@ impl IoRing {
     fn cq_reached(&self, target: u32) -> bool {
         // Wrapping distance, signed: at or past
         self.rings.cq_tail().wrapping_sub(target) as i32 >= 0
+    }
+
+    /// Check (and, if `consume` is true, atomically clear) `self.dropped`.
+    fn take_dropped(&self, consume: bool) -> bool {
+        if consume {
+            self.dropped.swap(false, Ordering::AcqRel)
+        } else {
+            self.dropped.load(Ordering::Acquire)
+        }
     }
 }
 
@@ -177,11 +193,11 @@ impl IoRing {
     /// `min` CQEs; it returns early with nothing in flight, on a signal
     /// (EINTR) or when the task should give up the CPU (0, as Linux on
     /// need_resched)
-    pub fn iopoll_check(&self, min: u32) -> KernelResult<()> {
+    pub fn iopoll_check(&self, min: u32, consume_drop: bool) -> KernelResult<()> {
         let min = min.min(self.rings.cq_entries());
         task_work_run();
         self.flush_overflow();
-        if self.dropped.load(Ordering::Acquire) {
+        if self.take_dropped(consume_drop) {
             return Err(KernelError::BadRequest);
         }
         if self.cq_events() != 0 {

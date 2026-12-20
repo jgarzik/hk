@@ -1142,19 +1142,15 @@ pub fn sys_io_uring_enter(
         }
     }
     if flags & IORING_ENTER_GETEVENTS != 0 {
+        let consume_drop = ret == 0;
         let r = wait::get_ext_arg(flags, argp, argsz).and_then(|ext| {
             if ring.iopoll {
-                ring.iopoll_check(min_complete)
+                ring.iopoll_check(min_complete, consume_drop)
             } else {
-                ring.cq_wait(min_complete, &ext)
+                ring.cq_wait(min_complete, &ext, consume_drop)
             }
         });
         if ret == 0 {
-            // Told once: the drop is reported (Linux clears
-            // IO_CHECK_CQ_DROPPED_BIT on returning EBADR)
-            if r == Err(KernelError::BadRequest) {
-                ring.dropped.store(false, Ordering::Release);
-            }
             r?;
         }
     }
