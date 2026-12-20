@@ -17,6 +17,7 @@ use crate::util::error::KernelError;
 
 /// Buffers and memory (`buf.rs`)
 mod buf;
+mod compress;
 mod drop;
 /// Passive Fast Open children (`fastopen.rs`)
 mod fastopen;

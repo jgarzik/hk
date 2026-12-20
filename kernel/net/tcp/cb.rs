@@ -256,6 +256,12 @@ pub struct Cfg {
     pub probe_threshold: i32,
     /// tcp_probe_interval: and begins anew after, s
     pub probe_interval: u32,
+    /// tcp_comp_sack_nr: ACKs SACK compression holds back at most (0:
+    /// none); tcp_comp_sack_rtt_percent, tcp_comp_sack_delay_ns: how
+    /// long, the lesser
+    pub comp_sack_nr: u8,
+    pub comp_sack_rtt_percent: u32,
+    pub comp_sack_delay: u64,
     /// tcp_orphan_retries (0: Linux's default, 8 while alive)
     pub orphan_retries: u32,
 }
@@ -274,6 +280,9 @@ impl Default for Cfg {
             mtu_probe_floor: MSS_MIN,
             probe_threshold: 8,
             probe_interval: 600,
+            comp_sack_nr: 44,
+            comp_sack_rtt_percent: 33,
+            comp_sack_delay: 1_000_000,
             fin_timeout: 60_000,
             wscale: true,
             ts: 1,
@@ -2730,6 +2739,7 @@ impl TcpCb {
             self.live.tmr.get().map(|t| t.1),
             self.live.wait_at.get(),
             self.dack.at,
+            self.dack.comp_at.map(|t| t.div_ceil(1_000_000)),
             self.live.keep_at.get(),
         ]
         .into_iter()
@@ -2746,6 +2756,8 @@ impl TcpCb {
         self.dack.pushed = false;
         self.dack.pushed2 = false;
         self.dack.at = None;
+        self.dack.compressed = 0;
+        self.dack.comp_at = None;
         self.live.keep_at.set(None);
     }
 }

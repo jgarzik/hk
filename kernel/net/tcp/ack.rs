@@ -10,11 +10,14 @@
 //! data segment to piggyback on. Interactive ("pingpong") connections
 //! delay ACKs even in quickack mode; a FIN in ESTABLISHED makes the
 //! connection one, so its ACK may ride on our reply or FIN.
-//! Out-of-order segments, duplicates, FINs after our own and
-//! window-edge trims are acknowledged immediately (`ack_now`).
+//! Duplicates, FINs after our own and window-edge trims are
+//! acknowledged immediately (`ack_now`); so are the first out-of-order
+//! segments after a hole, then one ACK stands for many of them (SACK
+//! compression, at most a millisecond of them).
 
 use super::cb::{Out, TcpCb, TcpState};
 use super::flags;
+use crate::net::mib::LINUX_MIB_TCPACKCOMPRESSED;
 
 /// Linux TCP_ATO_MIN / TCP_DELACK_MIN / TCP_DELACK_MAX (ms)
 pub const ATO_MIN: u64 = 40;
@@ -82,6 +85,14 @@ pub struct Dack {
     pub rcv_mss: u32,
     /// Delayed ACK deadline
     pub at: Option<u64>,
+    /// ACKs of out-of-order data held back (Linux compressed_ack), and
+    /// when one goes for them, ns on the monotonic clock
+    pub compressed: u8,
+    pub comp_at: Option<u64>,
+    /// The duplicate ACKs sent at RCV.NXT `dup_nxt`, up to three (Linux
+    /// dup_ack_counter, compressed_ack_rcv_nxt)
+    pub dups: u8,
+    pub dup_nxt: u32,
 }
 
 impl Dack {
@@ -180,6 +191,9 @@ impl TcpCb {
 
     /// An ACK went out (Linux tcp_event_ack_sent): nothing owed any more
     pub(super) fn ack_sent(&mut self) {
+        let held = core::mem::take(&mut self.dack.compressed);
+        self.net_add(LINUX_MIB_TCPACKCOMPRESSED, u64::from(held));
+        self.dack.comp_at = None;
         if self.live.quick.get() > 0 && self.dack.pending {
             self.live.quick.set(self.live.quick.get() - 1);
             if self.live.quick.get() == 0 {
@@ -223,12 +237,58 @@ impl TcpCb {
         let short = (self.rcv_nxt.wrapping_sub(self.copied_seq) as i32) < self.opts.rcvlowat;
         if (unacked > self.dack.rcv_mss && (short || self.window_now() >= last))
             || self.in_quickack()
-            || !self.ooo_empty()
         {
             self.send_ack(out);
             return;
         }
-        self.delay_ack(now, out);
+        if self.ooo_empty() {
+            self.delay_ack(now, out);
+        } else if !self.compress_ack() {
+            self.send_ack(out);
+        }
+    }
+
+    /// Hold back the ACK of out-of-order data: false to send it, as the
+    /// sender needs three duplicates to see a loss, and one for every
+    /// tcp_comp_sack_nr held. One goes for all after a share of the RTT
+    /// (Linux __tcp_ack_snd_check's end)
+    fn compress_ack(&mut self) -> bool {
+        const FASTRETRANS_THRESH: u8 = 3;
+        if !self.is_sack() || self.dack.compressed >= self.cfg.comp_sack_nr {
+            return false;
+        }
+        if self.dack.dup_nxt != self.rcv_nxt {
+            self.dack.dup_nxt = self.rcv_nxt;
+            self.dack.dups = 0;
+        }
+        if self.dack.dups < FASTRETRANS_THRESH {
+            self.dack.dups += 1;
+            return false;
+        }
+        self.dack.compressed = self.dack.compressed.saturating_add(1);
+        if self.dack.comp_at.is_none() {
+            // Both are eight times the RTT in us
+            let mut rtt = self.rcv_rtt.rtt_us;
+            if self.srtt_us != 0 {
+                rtt = rtt.min(self.srtt_us);
+            }
+            let rtt = u64::from(rtt);
+            let delay = (rtt + (rtt >> 2)) * u64::from(self.cfg.comp_sack_rtt_percent);
+            let delay = delay.min(self.cfg.comp_sack_delay);
+            self.dack.comp_at = Some(self.tcp_clock_cache.saturating_add(delay));
+        }
+        true
+    }
+
+    /// Send the ACK that stands for those held back, if any (Linux
+    /// tcp_sack_compress_send_ack, tcp_compressed_ack_kick)
+    pub(super) fn send_compressed_ack(&mut self, out: &mut Out) {
+        self.dack.comp_at = None;
+        if self.dack.compressed != 0 {
+            // It is one of them: TCPAckCompressed counts those not sent
+            self.dack.compressed -= 1;
+            self.send_ack(out);
+        }
     }
 
     /// Arm the delayed ACK timer (Linux tcp_send_delayed_ack): at once

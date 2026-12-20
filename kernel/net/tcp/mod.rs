@@ -197,8 +197,8 @@ struct Inner {
     /// The listener whose Fast Open queue counts this child while it
     /// holds its request (Linux fastopen_rsk->rsk_listener)
     tfo_parent: Option<Weak<TcpSock>>,
-    /// The deadline (ms) each of `TcpSock.timers` was last armed for
-    armed: [Option<u64>; 3],
+    /// The deadline (ns) each of `TcpSock.timers` was last armed for
+    armed: [Option<u64>; 4],
     /// What connect() makes of the socket (Linux sock->state, under
     /// lock_sock)
     ss: Ss,
@@ -320,11 +320,11 @@ pub struct TcpSock {
     mtu_info: AtomicU32,
     /// errno of another ICMP error met while owned (Linux sk_err_soft)
     err_soft: AtomicI32,
-    /// The retransmit, delayed ACK and keepalive timers (`timer::RTX`,
-    /// `DELACK`, `KEEPALIVE`; Linux icsk_retransmit_timer,
+    /// The retransmit, delayed ACK, keepalive and compressed ACK timers
+    /// (`timer::RTX`, `DELACK`, `KEEPALIVE`, `COMPRESSED`; Linux icsk_retransmit_timer,
     /// icsk_delack_timer, sk_timer), armed by `sync_timers` under the
     /// socket lock
-    timers: [ArcTimer<TcpSock>; 3],
+    timers: [ArcTimer<TcpSock>; 4],
     /// Its lhash chain link (its ehash entry is `Inner.eh`), its bhash
     /// owner link (sk_bind_node) and whether it took the port with
     /// bind()/listen() (written under the bhash chain lock)
@@ -415,6 +415,9 @@ pub(super) fn cfg(net: &NetNamespace) -> Cfg {
         frto: s.tcp_frto.load(Ordering::Relaxed),
         min_rtt_wlen: s.tcp_min_rtt_wlen.load(Ordering::Relaxed).max(0) as u32,
         slow_start_after_idle: s.tcp_slow_start_after_idle.load(Ordering::Relaxed) != 0,
+        comp_sack_nr: s.tcp_comp_sack_nr.load(Ordering::Relaxed),
+        comp_sack_rtt_percent: s.tcp_comp_sack_rtt_percent.load(Ordering::Relaxed).max(1) as u32,
+        comp_sack_delay: s.tcp_comp_sack_delay_ns.load(Ordering::Relaxed),
         orphan_retries: u32::from(s.tcp_orphan_retries.load(Ordering::Relaxed)),
     }
 }
@@ -612,7 +615,7 @@ impl TcpSock {
                 bound: false,
                 orphan: None,
                 tfo_parent: None,
-                armed: [None; 3],
+                armed: [None; 4],
                 ss: Ss::Unconnected,
                 disconnects: 0,
                 bufs: (0, 0),
@@ -632,6 +635,7 @@ impl TcpSock {
                 ArcTimer::new(TcpSock::rtx_timer),
                 ArcTimer::new(TcpSock::delack_timer),
                 ArcTimer::new(TcpSock::keepalive_timer),
+                ArcTimer::new(TcpSock::compressed_ack_timer),
             ],
             lh_link: NullsLink::new(),
             bind_link: Link::new(),
@@ -807,7 +811,7 @@ impl TcpSock {
         }
     }
 
-    /// Arm or stop the three timers for the control block's deadlines
+    /// Arm or stop the timers for the control block's deadlines
     /// (Linux inet_csk_reset_xmit_timer / sk_reset_timer /
     /// inet_csk_clear_xmit_timer): a pending timer holds a reference to
     /// the socket, so a closed connection's timers are stopped here and
@@ -820,7 +824,7 @@ impl TcpSock {
             }
             match want[k] {
                 Some(at) => {
-                    t.reset(&self.arc(), at.saturating_mul(1_000_000));
+                    t.reset(&self.arc(), at);
                 }
                 None => {
                     t.stop();
@@ -2159,6 +2163,11 @@ impl TcpSock {
 
     /// Linux tcp_keepalive_timer (keepalive, orphan FIN_WAIT_2)
     fn keepalive_timer(s: Arc<TcpSock>) {
+        let _ = s.timer_fired();
+    }
+
+    /// Linux tcp_compressed_ack_kick
+    fn compressed_ack_timer(s: Arc<TcpSock>) {
         let _ = s.timer_fired();
     }
 

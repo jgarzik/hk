@@ -112,10 +112,7 @@ Listed because real traffic reaches them: TCP has no delivery rate sampling (Lin
 tcp_rate.c; only the rate sample's prior_delivered, for RACK's
 reordering window), RACK checks every skb of the retransmit queue
 (Linux walks tsorted_sent_queue in send order and stops early), no
-SACK compression
-(Linux __tcp_ack_snd_check delays the ACKs for out-of-order data
-after TCP_FASTRETRANS_THRESH of them, tcp_comp_sack_delay_ns,
-TCPAckCompressed: hk ACKs each at once), no CUBIC module parameters
+CUBIC module parameters
 (/sys/module/tcp_cubic/parameters: Linux's defaults are constants).
 Fast Open lacks the route metric RTAX_FASTOPEN_NO_COOKIE (hk routes
 carry no metrics), TCP_INFO's tcpi_fastopen_client_fail, and a

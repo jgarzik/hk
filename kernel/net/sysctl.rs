@@ -124,6 +124,11 @@ pub struct NetSysctl {
     pub tcp_limit_output_bytes: AtomicI32,
     /// tcp_autocorking: small sends wait for what is in those queues
     pub tcp_autocorking: AtomicU8,
+    /// SACK compression: ACKs held back at most, and for how long, as a
+    /// share of the RTT and in ns
+    pub tcp_comp_sack_nr: AtomicU8,
+    pub tcp_comp_sack_rtt_percent: AtomicI32,
+    pub tcp_comp_sack_delay_ns: AtomicU64,
     /// tcp_slow_start_after_idle (RFC 2861 window validation)
     pub tcp_slow_start_after_idle: AtomicU8,
     /// tcp_orphan_retries: an orphan's retransmissions (0: 8 while its
@@ -211,6 +216,9 @@ impl Default for NetSysctl {
             tcp_min_rtt_wlen: AtomicI32::new(300),
             tcp_limit_output_bytes: AtomicI32::new(4 << 20),
             tcp_autocorking: AtomicU8::new(1),
+            tcp_comp_sack_nr: AtomicU8::new(44),
+            tcp_comp_sack_rtt_percent: AtomicI32::new(33),
+            tcp_comp_sack_delay_ns: AtomicU64::new(1_000_000),
             tcp_slow_start_after_idle: AtomicU8::new(1),
             tcp_orphan_retries: AtomicU8::new(0),
             tcp_ca: AtomicU8::new(crate::net::tcp::cong::DEFAULT as u8),
@@ -1148,6 +1156,35 @@ pub static CTLS: &[NetCtl] = &[
                 i64::from(i32::MIN),
                 INT_MAX,
             )
+        },
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_comp_sack_nr",
+        mode: 0o644,
+        global: false,
+        show: |n| get_u8(n, |s| &s.tcp_comp_sack_nr),
+        store: |n, v| set_u8(n, |s| &s.tcp_comp_sack_nr, v),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_comp_sack_rtt_percent",
+        mode: 0o644,
+        global: false,
+        show: |n| get_i32(n, |s| &s.tcp_comp_sack_rtt_percent),
+        store: |n, v| set_int(n, |s| &s.tcp_comp_sack_rtt_percent, v, 1, 1000),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_comp_sack_delay_ns",
+        mode: 0o644,
+        global: false,
+        show: |n| vec![n.sysctl.tcp_comp_sack_delay_ns.load(Ordering::Relaxed) as i64],
+        store: |n, v| {
+            let ns = v.first().and_then(|&v| u64::try_from(v).ok());
+            let ns = ns.ok_or(KernelError::InvalidArgument)?;
+            n.sysctl.tcp_comp_sack_delay_ns.store(ns, Ordering::Relaxed);
+            Ok(())
         },
         text: None,
     },

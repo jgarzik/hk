@@ -1278,7 +1278,7 @@ impl TcpCb {
         if seq == self.rcv_nxt {
             self.queue_rcv(skb, fin, now, out);
         } else {
-            self.queue_ofo(skb, fin);
+            self.queue_ofo(skb, fin, out);
         }
         self.mem_settle();
     }
@@ -1416,14 +1416,14 @@ impl TcpCb {
 
     /// An accepted skb beyond a hole (its payload at `skb.tcp.seq`, then
     /// a FIN if `fin`, kept as `ooo_fin`) goes to the out-of-order
-    /// queue, ACKed at once (Linux tcp_data_queue_ofo). Linked through
+    /// queue, owing an ACK (Linux tcp_data_queue_ofo). Linked through
     /// the skb itself: nothing allocates; the device reference is
     /// dropped (TCP has no further use for it).
-    fn queue_ofo(&mut self, mut skb: Box<SkBuff>, fin: bool) {
+    fn queue_ofo(&mut self, mut skb: Box<SkBuff>, fin: bool, out: &mut Out) {
         // "Disable header prediction": the fast path would fill the
         // hole without looking at what is beyond it
         self.pred_flags = 0;
-        self.ack_now = true;
+        self.dack.pending = true;
         let len = skb.len();
         let (truesize, paged) = (skb.truesize() as u32, skb.paged_truesize() as u32);
         let mut merged = false;
@@ -1447,7 +1447,7 @@ impl TcpCb {
         }
         if self.is_sack() {
             // The skb's block covers its FIN
-            self.sack_new_ofo_skb(seq, end.wrapping_add(u32::from(fin)));
+            self.sack_new_ofo_skb(seq, end.wrapping_add(u32::from(fin)), out);
             if merged {
                 self.grow_window(len as u32, paged, false);
             } else if kept {
@@ -1499,8 +1499,8 @@ impl TcpCb {
             Some(f) if before(f, self.rcv_nxt) => self.ooo_fin = None,
             _ => {}
         }
-        // RFC 5681 4.2: ACK at once when a hole is filled
-        if had_ooo {
+        // RFC 5681 4.2: ACK at once when a gap in the queue is filled
+        if had_ooo && self.ooo_empty() {
             self.ack_now = true;
         }
         if self.selective_acks.n != 0 {

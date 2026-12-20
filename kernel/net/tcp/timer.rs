@@ -270,6 +270,9 @@ impl TcpCb {
             }
             return;
         }
+        if self.dack.comp_at.is_some_and(|t| t <= self.tcp_clock_cache) {
+            self.send_compressed_ack(out);
+        }
         if self.dack.at.is_some_and(|t| t <= now) {
             self.delack_timer(out);
         }
@@ -684,17 +687,25 @@ pub(super) const TIMEOUT_MIN: u64 = 2;
 pub const RTX: usize = 0;
 pub const DELACK: usize = 1;
 pub const KEEPALIVE: usize = 2;
+pub const COMPRESSED: usize = 3;
 
 impl TcpCb {
-    /// The deadlines of the retransmit, delayed ACK and keepalive
-    /// timers (`RTX`, `DELACK`, `KEEPALIVE`; Linux icsk_timeout,
-    /// icsk_ack.timeout, sk_timer's expiry), ms
-    pub fn deadlines(&self) -> [Option<u64>; 3] {
+    /// The deadlines of the retransmit, delayed ACK, keepalive and
+    /// compressed ACK timers (`RTX`, `DELACK`, `KEEPALIVE`, `COMPRESSED`;
+    /// Linux icsk_timeout, icsk_ack.timeout, sk_timer's and
+    /// compressed_ack_timer's expiry), ns
+    pub fn deadlines(&self) -> [Option<u64>; 4] {
         let keep = [self.live.keep_at.get(), self.live.wait_at.get()]
             .into_iter()
             .flatten()
             .min();
-        [self.live.tmr.get().map(|t| t.1), self.dack.at, keep]
+        let ns = |ms: Option<u64>| ms.map(|t| t.saturating_mul(1_000_000));
+        [
+            ns(self.live.tmr.get().map(|t| t.1)),
+            ns(self.dack.at),
+            ns(keep),
+            self.dack.comp_at,
+        ]
     }
 }
 

@@ -20,7 +20,7 @@
 //! (tcp_shift_skb_data), and each skb is tagged (tcp_sacktag_one),
 //! feeding RACK, reordering detection and undo.
 
-use super::cb::{DSACK_SEEN, TcpCb, after, before, flags, skb_mstamp_us};
+use super::cb::{DSACK_SEEN, Out, TcpCb, after, before, flags, skb_mstamp_us};
 use super::output::{SACK_BASE, SACK_PERBLOCK};
 use super::recovery::{CaState, flag, seglen, tag};
 use crate::net::mib::*;
@@ -121,25 +121,34 @@ impl TcpCb {
 
     /// Linux tcp_sack_new_ofo_skb: [`seq`, `end`) arrived out of order:
     /// extend the block it touches and move it first, else start a new
-    /// first block (forgetting the last when all four are in use)
-    pub(super) fn sack_new_ofo_skb(&mut self, seq: u32, end: u32) {
+    /// first block (forgetting the last when all four are in use). ACKs
+    /// held back go first when more blocks changed than one reports
+    pub(super) fn sack_new_ofo_skb(&mut self, seq: u32, end: u32, out: &mut Out) {
+        /// Linux TCP_SACK_BLOCKS_EXPECTED
+        const EXPECTED: usize = 2;
         let cur = usize::from(self.selective_acks.n);
         if cur == 0 {
             self.selective_acks.n = 1;
             self.selective_acks.b[0] = (seq, end);
             return;
         }
-        let sp = &mut self.selective_acks.b;
         for i in 0..cur {
-            if sack_extend(&mut sp[i], seq, end) {
-                sp[..=i].rotate_right(1);
+            if sack_extend(&mut self.selective_acks.b[i], seq, end) {
+                if i >= EXPECTED {
+                    self.send_compressed_ack(out);
+                }
+                self.selective_acks.b[..=i].rotate_right(1);
                 if cur > 1 {
                     self.sack_maybe_coalesce();
                 }
                 return;
             }
         }
+        if cur >= EXPECTED {
+            self.send_compressed_ack(out);
+        }
         let keep = cur.min(NUM_SACKS - 1);
+        let sp = &mut self.selective_acks.b;
         sp.copy_within(0..keep, 1);
         sp[0] = (seq, end);
         self.selective_acks.n = (keep + 1) as u8;
@@ -946,24 +955,24 @@ mod tests {
     #[test]
     fn ofo_blocks() {
         let mut c = cb();
-        c.sack_new_ofo_skb(100, 200);
-        c.sack_new_ofo_skb(300, 400);
-        c.sack_new_ofo_skb(500, 600);
+        c.sack_new_ofo_skb(100, 200, &mut Out::default());
+        c.sack_new_ofo_skb(300, 400, &mut Out::default());
+        c.sack_new_ofo_skb(500, 600, &mut Out::default());
         assert_eq!(
             c.selective_acks.blocks(),
             &[(500, 600), (300, 400), (100, 200)]
         );
         // Extending an older block moves it first
-        c.sack_new_ofo_skb(400, 450);
+        c.sack_new_ofo_skb(400, 450, &mut Out::default());
         assert_eq!(
             c.selective_acks.blocks(),
             &[(300, 450), (500, 600), (100, 200)]
         );
         // Filling the gap merges two blocks
-        c.sack_new_ofo_skb(450, 500);
+        c.sack_new_ofo_skb(450, 500, &mut Out::default());
         assert_eq!(c.selective_acks.blocks(), &[(300, 600), (100, 200)]);
         for k in 0..4 {
-            c.sack_new_ofo_skb(1000 + k * 100, 1050 + k * 100);
+            c.sack_new_ofo_skb(1000 + k * 100, 1050 + k * 100, &mut Out::default());
         }
         assert_eq!(
             c.selective_acks.blocks(),
