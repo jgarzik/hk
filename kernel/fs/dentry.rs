@@ -328,7 +328,8 @@ fn hash_out(p: &mut DentryInner, d: &Dentry) -> Option<DentryRef> {
 /// reference, None (and nothing changed) if it was not there.
 fn __d_drop(p: &mut DentryInner, d: &Dentry, _dl: &mut DentryInner) -> Option<DentryRef> {
     let r = hash_out(p, d)?;
-    d.d_seq.invalidate();
+    // SAFETY: `_dl` holds `d.d_lock` for writing, serializing `d.d_seq` writers.
+    unsafe { d.d_seq.invalidate() };
     Some(r)
 }
 
@@ -1014,7 +1015,8 @@ impl Dentry {
     /// write_seqcount_begin(&dentry->d_seq)), under this dentry's d_lock
     /// held for writing (`_dl`, its writers' lock)
     fn seq_write(&self, _dl: &mut DentryInner) -> SeqCountGuard<'_> {
-        self.d_seq.write()
+        // SAFETY: `_dl` holds `self.d_lock` for writing, serializing `d_seq`.
+        unsafe { self.d_seq.write() }
     }
 
     /// A reference to the parent (Linux dget_parent): taken under the
@@ -1441,7 +1443,8 @@ impl DentryRef {
     /// one); ENOMEM
     pub fn new(d: Dentry) -> Result<Self, KernelError> {
         let b = crate::util::kalloc::try_box(d)?;
-        NR_DENTRY.this_add(1);
+        // SAFETY: NR_DENTRY slots are only mutated by their owning CPU.
+        unsafe { NR_DENTRY.this_add(1) };
         let r = Self(NonNull::from(Box::leak(b)));
         // A positive one joins its inode's aliases (Linux d_instantiate)
         if let Some(i) = r.get_inode() {
@@ -1690,7 +1693,8 @@ unsafe fn dentry_kill(d: NonNull<Dentry>) -> Option<NonNull<Dentry>> {
     // SAFETY: live until the free queued below runs
     let r = unsafe { d.as_ref() };
     d_lru_del(r);
-    NR_DENTRY.this_add(-1);
+    // SAFETY: NR_DENTRY slots are only mutated by their owning CPU.
+    unsafe { NR_DENTRY.this_add(-1) };
     if let Some(prune) = r.d_op.and_then(|o| o.d_prune) {
         prune(r);
     }

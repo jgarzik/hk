@@ -145,8 +145,12 @@ impl WaitEntry {
     }
 
     /// The waiting task
-    pub fn task(&self) -> &Task {
-        // SAFETY: the task outlives its entries (they are unlinked first)
+    ///
+    /// # Safety
+    /// The waiting task that created `self` must still be alive (e.g.
+    /// `self` is stack-pinned in that task and unlinked before returning).
+    pub unsafe fn task(&self) -> &Task {
+        // SAFETY: the task outlives its entries (caller's contract)
         unsafe { &*self.task }
     }
 
@@ -169,7 +173,9 @@ impl Drop for WaitEntry {
 
 /// Wake `e`'s task (Linux default_wake_function)
 fn default_wake(e: &WaitEntry, mode: WakeMode, _key: usize) -> bool {
-    try_to_wake_up(e.task(), mode)
+    // SAFETY: `default_wake` is only invoked for entries with `func == None`
+    // while linked under `self.head`, so the waiting task is live.
+    try_to_wake_up(unsafe { e.task() }, mode)
 }
 
 /// A wait queue for blocking synchronization
@@ -375,6 +381,15 @@ impl WaitQueue {
     /// ticks left (at least 1), like Linux `wait_event_timeout`.
     pub fn wait_event_timeout<F: FnMut() -> bool>(&self, cond: F, timeout: u64) -> u64 {
         match self.wait_common(cond, timeout, SleepState::Uninterruptible, false) {
+            Ok(left) => left,
+            Err(_) => unreachable!("uninterruptible wait interrupted"),
+        }
+    }
+
+    /// Exclusive [`Self::wait_event_timeout`] (for FIFO completions and locks
+    /// with a timeout).
+    pub fn wait_event_exclusive_timeout<F: FnMut() -> bool>(&self, cond: F, timeout: u64) -> u64 {
+        match self.wait_common(cond, timeout, SleepState::Uninterruptible, true) {
             Ok(left) => left,
             Err(_) => unreachable!("uninterruptible wait interrupted"),
         }
@@ -647,6 +662,15 @@ impl WaitQueue {
     /// Get the number of waiters
     pub fn len(&self) -> usize {
         self.head.lock().len()
+    }
+}
+
+impl Drop for WaitQueue {
+    fn drop(&mut self) {
+        debug_assert!(
+            self.head.lock().is_empty(),
+            "WaitQueue dropped with entries still linked"
+        );
     }
 }
 

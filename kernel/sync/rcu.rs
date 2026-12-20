@@ -360,7 +360,7 @@ impl<T> Drop for RcuArc<T> {
 #[must_use]
 pub struct RcuRetired<T>(Option<Arc<T>>);
 
-impl<T: HasRcuHead + Send + Sync> RcuRetired<T> {
+impl<T: HasRcuHead + Send + Sync + 'static> RcuRetired<T> {
     /// Release it after a grace period without waiting for one (Linux
     /// kfree_rcu instead of synchronize_rcu + kfree): the drop runs in
     /// `rcuc/N` ([`kfree_rcu`]'s rules)
@@ -371,7 +371,7 @@ impl<T: HasRcuHead + Send + Sync> RcuRetired<T> {
     }
 }
 
-impl<T: HasRcuPuts + Send + Sync> RcuRetired<T> {
+impl<T: HasRcuPuts + Send + Sync + 'static> RcuRetired<T> {
     /// Release it after a grace period without waiting, for an object
     /// whose references may be retired several times within one grace
     /// period ([`put_rcu`]'s rules)
@@ -922,7 +922,7 @@ pub fn can_queue() -> bool {
 /// kfree_rcu): its readers may still hold `&T` under a guard. The drop
 /// runs in `rcuc/N`, preemption off: it must not sleep, and allocates
 /// only with a GFP named.
-pub fn kfree_rcu<T: HasRcuHead + Send + Sync>(a: Arc<T>) {
+pub fn kfree_rcu<T: HasRcuHead + Send + Sync + 'static>(a: Arc<T>) {
     /// The reference queued, dropped
     ///
     /// # Safety
@@ -1014,7 +1014,7 @@ macro_rules! rcu_puts {
 /// in the k-th callback, queued after the k-th was handed over. The
 /// drop runs in `rcuc/N`, preemption off: the object's last drop must
 /// not sleep, and allocates only with a GFP named.
-pub fn put_rcu<T: HasRcuPuts + Send + Sync>(a: Arc<T>) {
+pub fn put_rcu<T: HasRcuPuts + Send + Sync + 'static>(a: Arc<T>) {
     let h = core::ptr::from_ref(a.rcu_puts());
     // INVARIANT: leaked here, counted below
     let p = Arc::into_raw(a).cast::<()>();
@@ -1034,7 +1034,7 @@ pub fn put_rcu<T: HasRcuPuts + Send + Sync>(a: Arc<T>) {
 /// # Safety
 /// `p` is an `Arc::into_raw` of a `T` counted in its `RcuPuts`, a grace
 /// period after the head was queued.
-unsafe fn puts_cb<T: HasRcuPuts + Send + Sync>(p: *const ()) {
+unsafe fn puts_cb<T: HasRcuPuts + Send + Sync + 'static>(p: *const ()) {
     let t = p.cast::<T>();
     // SAFETY: a counted reference (the caller's) keeps it until the
     // drop below

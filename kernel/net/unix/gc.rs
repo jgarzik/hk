@@ -47,7 +47,7 @@ use crate::fs::FileRef;
 use crate::net::skb::SkbOwned;
 use crate::sync::IrqSpinlock;
 use crate::sync::spin::{Mutex, MutexGuard};
-use crate::sync::{LockedBy, SeqCount, UniqueOwner};
+use crate::sync::{LockedBy, SeqLock, UniqueOwner};
 use crate::task::ucount::{Ucount, UcountsRef};
 use crate::task::workqueue::{SYSTEM_WQ, Work};
 use crate::util::kalloc::try_arc;
@@ -116,10 +116,9 @@ static STATE: AtomicU8 = AtomicU8::new(NOT_CYCLIC);
 static CYCLIC_SCCS: AtomicUsize = AtomicUsize::new(0);
 /// The collector runs (Linux gc_in_progress)
 static IN_PROGRESS: AtomicBool = AtomicBool::new(false);
-/// MSG_PEEK of in-flight sockets during a run (Linux unix_peek_seq,
-/// its writers serialized by `PEEK_LOCK`, unix_peek_lock)
-static PEEK_SEQ: SeqCount = SeqCount::new();
-static PEEK_LOCK: Mutex<()> = Mutex::new(());
+/// MSG_PEEK of in-flight sockets during a run (Linux unix_peek_seq +
+/// unix_peek_lock combined in one `SeqLock`)
+static PEEK_SEQ: SeqLock<()> = SeqLock::new(());
 
 /// Linux UNIX_INFLIGHT_SANE_USER
 const INFLIGHT_SANE_USER: u64 = (SCM_MAX_FD * 8) as u64;
@@ -369,7 +368,6 @@ pub fn peek_fpl(fpl: &FpList) {
     if fpl.count_unix == 0 {
         return;
     }
-    let _l = PEEK_LOCK.lock();
     PEEK_SEQ.invalidate();
 }
 

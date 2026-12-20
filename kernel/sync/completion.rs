@@ -80,6 +80,8 @@ impl Completion {
     /// As `wait`, giving up after `ticks` (Linux
     /// wait_for_completion_timeout): true if completed (and consumed)
     pub fn wait_timeout(&self, ticks: u64) -> bool {
-        self.wait.wait_event_timeout(|| self.try_wait(), ticks) != 0
+        self.wait
+            .wait_event_exclusive_timeout(|| self.try_wait(), ticks)
+            != 0
     }
 }
