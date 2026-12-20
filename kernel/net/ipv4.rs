@@ -321,7 +321,8 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
     // broadcast or an address the sender's lookup found local, or a
     // packet we pass on
     let looped = skb.pkt_type == ethernet::PktType::Loopback;
-    let forwarded = core::mem::take(&mut skb.ip_forwarded) && dev.is_loopback();
+    skb.ip_forwarded = false;
+    let dst = skb.ip_dst.take().filter(|_| dev.is_loopback());
     let key = InKey {
         dev: &dev,
         saddr,
@@ -331,8 +332,9 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
     };
     let mut rt = if looped {
         Route::Broadcast
-    } else if forwarded {
-        rt_input::forwarded_to_lo(&net, &key).into()
+    } else if let Some(rt) = dst {
+        // Around until its TTL is spent, whatever becomes of the route
+        Route::Forward(Arc::unwrap_or_clone(rt), false)
     } else if dev.is_loopback() {
         match loopback(&net, saddr, daddr) {
             Some(r) => r,
@@ -1001,6 +1003,7 @@ pub fn fragment(skb: &SkBuff, mtu: usize) -> Result<Vec<Box<SkBuff>>, KernelErro
         f.mark = skb.mark;
         f.priority = skb.priority;
         f.ip_forwarded = skb.ip_forwarded;
+        f.ip_dst = skb.ip_dst.clone();
         // Linux __ip_append_data marks the first skb only
         f.dst_pending_confirm = off == 0 && skb.dst_pending_confirm;
         // Linux ip_frag_next: skb_set_owner_w(skb2, skb->sk)

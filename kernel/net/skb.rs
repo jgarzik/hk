@@ -92,6 +92,9 @@ pub struct SkBuff {
     /// We pass it on (Linux IPSKB_FORWARDED): should it come back on lo,
     /// it goes around again and is not for us
     pub ip_forwarded: bool,
+    /// The route out of lo we pass it on by: it comes back with it
+    /// (Linux: its dst, which lo leaves on the skb)
+    pub ip_dst: Option<Arc<crate::net::inet::route::Rtable>>,
     /// Received IP header TTL and TOS (for IP_RECVTTL / IP_RECVTOS)
     pub ip_ttl: u8,
     pub ip_tos: u8,
@@ -654,6 +657,7 @@ impl SkBuff {
             pkt_type: self.pkt_type,
             ip_bcast: self.ip_bcast,
             ip_forwarded: self.ip_forwarded,
+            ip_dst: self.ip_dst.clone(),
             ip_ttl: self.ip_ttl,
             ip_tos: self.ip_tos,
             owner: self.owner,

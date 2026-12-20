@@ -311,20 +311,6 @@ fn dropped(net: &NetNamespace, p: &InKey<'_>, why: Reason) {
     }
 }
 
-/// The route of a forwarded packet that went out lo and came back: it
-/// keeps the one it had (Linux: its dst, input ip_forward), so it goes
-/// around until its TTL is spent
-pub fn forwarded_to_lo(net: &NetNamespace, p: &InKey<'_>) -> Input {
-    let flow = p.flow();
-    let Ok(res) = net.fib.lookup(&flow) else {
-        return Input::Error(KernelError::HostUnreachable);
-    };
-    let Ok(nh) = res.select_nh(&flow, net.hash_mix) else {
-        return Input::Error(KernelError::NetworkUnreachable);
-    };
-    Input::Forward(Rtable::through(res, nh, p.daddr), false)
-}
-
 /// The address of ours a received packet's options name (Linux
 /// fib_compute_spec_dst): the one it was for if `local`, else the one
 /// we would answer its sender from

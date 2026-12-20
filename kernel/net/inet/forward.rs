@@ -11,6 +11,7 @@
 
 use alloc::boxed::Box;
 
+use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::ethernet::PktType;
 use crate::net::gso;
@@ -23,6 +24,7 @@ use crate::net::ipv4::{self, Ipv4Addr, ip_checksum};
 use crate::net::mib::*;
 use crate::net::skb::SkBuff;
 use crate::util::error::KernelError;
+use crate::util::kalloc::try_arc_gfp;
 
 const IP_DF: u8 = 0x40;
 
@@ -113,6 +115,12 @@ pub fn ip_forward(net: &NetNamespace, mut skb: Box<SkBuff>, rt: &Rtable, redirec
     // Linux skb_clear_tstamp
     skb.tstamp = 0;
     skb.ip_forwarded = true;
+    if rt.dev.is_loopback() {
+        let Ok(dst) = try_arc_gfp(rt.clone(), Gfp::ATOMIC) else {
+            return;
+        };
+        skb.ip_dst = Some(dst);
+    }
     let src = source(&skb);
     // An error is counted where it happens (FragFails, the device's
     // drops); nobody here waits for it

@@ -2,15 +2,17 @@
 //! other (10.67.0.0/24), each with its wire
 
 use core::ffi::CStr;
-use hk_syscall::{PACKET_VNET_HDR, sys_setsockopt};
+use hk_syscall::{PACKET_VNET_HDR, sys_attach_filter, sys_fork, sys_kill, sys_setsockopt};
 
 use super::*;
+use crate::arch::fpu::pin;
 use crate::net::fib_rules::{FRA_IIFNAME, frh, rule_req};
-use crate::net::packet::psock;
+use crate::net::packet::{insns, psock};
 use crate::net::packet_vnet::vh;
 use crate::net::rtnl_ack::in_netns;
 use crate::net::sk::{self, bind, close};
 use crate::net::snmp::{Mib, SNMP};
+use crate::net::tcp_xfer::wait_child;
 use crate::path::Path;
 use crate::proc::sysctl::write_file;
 
@@ -41,6 +43,7 @@ pub fn run_tests() {
     in_netns(b"IP_BC_FORWARDING", bc_forwarding);
     in_netns(b"IP_FWD_PRIORITY", priority);
     in_netns(b"IP_FWD_TO_LO", to_lo);
+    in_netns(b"IP_FWD_LO_ROUTE_GONE", lo_route_gone);
 }
 
 /// Write `val` to net.ipv4.conf.`dev`.`name`
@@ -782,5 +785,68 @@ fn to_lo(name: &'static [u8]) -> bool {
         sk::EAGAIN,
     );
     close(rx);
+    !t.failed()
+}
+
+/// Packets going around on lo keep their route: deleted meanwhile, none
+/// leaves by the wider one it uncovers (Linux: an skb keeps its dst)
+fn lo_route_gone(name: &'static [u8]) -> bool {
+    const ROUNDS: u32 = 300;
+    let mut t = T::new(name);
+    let Some(mut r) = Router::new(&mut t) else {
+        return false;
+    };
+    set_flags(&mut r.a.nl, 1, IFF_UP, IFF_UP);
+    let dst = [10, 70, 0, 0];
+    let wide = route(&mut r.b.nl, true, dst, 16, FAR, 0, NLM_F_CREATE);
+    t.eq(b"wide route", i64::from(wide), 0);
+    let mut p = [0u8; 100];
+    let n = udp(PEER, [10, 70, 0, 1], 8, 0, &mut p);
+    p[8] = 255;
+    fix(&mut p);
+    // Out of ip2: what went straight through has a TTL of 254, what had
+    // been on lo less
+    let straight = bound(SOCK_RAW, ETH_P_ALL, r.b.wire as i32);
+    let strayed = bound(SOCK_RAW, ETH_P_ALL, r.b.wire as i32);
+    for (fd, jt, jf) in [(straight, 0, 1), (strayed, 1, 0)] {
+        let ttl = insns([
+            (0x28, 0, 0, 12),
+            (0x15, 0, 3, u32::from(ETH_P_IP)),
+            (0x30, 0, 0, 22),
+            (0x15, jt, jf, 254),
+            (0x06, 0, 0, 0xffff),
+            (0x06, 0, 0, 0),
+        ]);
+        t.eq(b"filter", sys_attach_filter(fd, &ttl), 0);
+    }
+    // They go around on the CPU that sent them: the routes come and go
+    // on another
+    let pid = sys_fork();
+    if pid == 0 {
+        pin(2);
+        loop {
+            r.a.put_ip(&p[..n]);
+        }
+    }
+    pin(1);
+    for _ in 0..ROUNDS {
+        let add = route(&mut r.a.nl, true, dst, 24, [0; 4], 1, NLM_F_CREATE);
+        let del = route(&mut r.a.nl, false, dst, 24, [0; 4], 1, 0);
+        t.ok(b"routes", add == 0 && del == 0, i64::from(add.min(del)));
+    }
+    let ok = sk::poll1(straight, 1, 1000).0;
+    sys_kill(pid, 9);
+    wait_child(pid);
+    t.eq(b"some went straight", i64::from(ok), 1);
+    let mut q = [0u8; 100];
+    let ttl = if sk::poll1(strayed, 1, 50).0 == 1 {
+        sk::recv(strayed, &mut q, sk::MSG_DONTWAIT);
+        i64::from(q[22])
+    } else {
+        0
+    };
+    t.eq(b"none from lo", ttl, 0);
+    close(straight);
+    close(strayed);
     !t.failed()
 }
