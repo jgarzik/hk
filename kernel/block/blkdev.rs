@@ -40,10 +40,13 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 use crate::sync::IrqSpinlock;
 use crate::sync::completion::Completion;
+use crate::sync::waitqueue::WaitQueue;
 
 pub use crate::fs::chardev::{DevId, DevMajor, DevMinor};
 use crate::mm::writeback::{BdiWriteback, bdi_register, bdi_unregister};
@@ -558,6 +561,14 @@ pub struct RequestQueue {
     cache: AtomicU8,
     /// Post-flush state per hardware queue
     fqs: Vec<FlushQueue>,
+    /// Queue is draining for removal (Linux `QUEUE_FLAG_DYING`): bio-based
+    /// queues and post-flush paths reject new submissions once set.
+    dying: AtomicBool,
+    /// In-flight bio-based queue submissions (`q_usage_counter` for `Bio`
+    /// queues so `del_gendisk` waits out active `submit_bio` calls).
+    in_flight: AtomicUsize,
+    /// Woken when `in_flight` or `fqs` drain to idle.
+    drain_wq: WaitQueue,
 }
 
 impl RequestQueue {
@@ -568,6 +579,9 @@ impl RequestQueue {
             kind: QueueKind::Bio(driver),
             cache: AtomicU8::new(cache as u8),
             fqs: flush_queues(1),
+            dying: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
+            drain_wq: WaitQueue::new(),
         }
     }
 
@@ -584,6 +598,9 @@ impl RequestQueue {
             kind: QueueKind::Mq(mq),
             cache: AtomicU8::new(cache as u8),
             fqs,
+            dying: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
+            drain_wq: WaitQueue::new(),
         }
     }
 
@@ -624,19 +641,33 @@ impl RequestQueue {
     }
 
     /// The disk is going away: nothing more is started (Linux
-    /// blk_queue_start_drain); bio-based drivers track nothing
+    /// blk_queue_start_drain) for both blk-mq and bio-based queues.
     pub(super) fn start_drain(&self) {
+        self.dying.store(true, Ordering::SeqCst);
         if let QueueKind::Mq(m) = &self.kind {
             m.start_drain();
         }
     }
 
+    fn fqs_idle(&self) -> bool {
+        self.fqs.iter().all(|fq| {
+            let st = fq.0.lock();
+            st.data_in_flight == 0
+                && st.pending.is_empty()
+                && st.running.is_empty()
+                && st.flush.is_some()
+        })
+    }
+
     /// Wait for what was started before `start_drain` (Linux
-    /// blk_mq_freeze_queue_wait)
+    /// blk_mq_freeze_queue_wait): drains blk-mq, bio-based in-flight
+    /// submissions, and parked FUA post-flush queues.
     pub(super) fn drain(&self) {
         if let QueueKind::Mq(m) = &self.kind {
             m.drain();
         }
+        self.drain_wq
+            .wait_event(|| self.in_flight.load(Ordering::Acquire) == 0 && self.fqs_idle());
     }
 
     /// Pass `bio` to the driver; a flush without a write cache completes
@@ -680,7 +711,19 @@ impl RequestQueue {
 
     fn dispatch(&self, bio: Box<Bio>) {
         match &self.kind {
-            QueueKind::Bio(d) => d.submit_bio(bio),
+            QueueKind::Bio(d) => {
+                self.in_flight.fetch_add(1, Ordering::SeqCst);
+                if self.dying.load(Ordering::SeqCst) {
+                    if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        self.drain_wq.wake_all();
+                    }
+                    return bio_io_error(bio, KernelError::NoDevice);
+                }
+                d.submit_bio(bio);
+                if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    self.drain_wq.wake_all();
+                }
+            }
             QueueKind::Mq(m) => m.submit(bio),
         }
     }
@@ -799,7 +842,15 @@ impl RequestQueue {
         });
         bio.end_io = Some(flushseq_data_done);
         bio.private = Box::into_raw(seq) as usize;
-        self.fqs[h].0.lock().data_in_flight += 1;
+        {
+            let mut st = self.fqs[h].0.lock();
+            if self.dying.load(Ordering::Acquire) {
+                drop(st);
+                bio.status = Err(KernelError::NoDevice);
+                return flushseq_end(bio);
+            }
+            st.data_in_flight += 1;
+        }
         self.dispatch(bio);
     }
 }
@@ -829,7 +880,7 @@ fn flushseq_data_done(bio: Box<Bio>) {
     let rq = unsafe { &*(q as *const RequestQueue) };
     let fq = &rq.fqs[h];
     let failed = bio.status.is_err();
-    let (f, bio) = {
+    let (f, bio, fq_idle) = {
         let mut st = fq.0.lock();
         st.data_in_flight -= 1;
         let bio = if failed {
@@ -841,11 +892,19 @@ fn flushseq_data_done(bio: Box<Bio>) {
             st.pending.push(bio);
             None
         };
-        (st.kick(fq, q), bio)
+        let f = st.kick(fq, q);
+        let fq_idle = st.data_in_flight == 0
+            && st.pending.is_empty()
+            && st.running.is_empty()
+            && st.flush.is_some();
+        (f, bio, fq_idle)
     };
     send_flush(f);
     if let Some(bio) = bio {
         flushseq_end(bio);
+    }
+    if fq_idle && rq.dying.load(Ordering::Acquire) {
+        rq.drain_wq.wake_all();
     }
 }
 
@@ -856,16 +915,28 @@ fn fq_flush_done(f: Box<Bio>) {
     // SAFETY: `kick` made `private` the flush queue, in its queue
     let fq = unsafe { &*(f.private as *const FlushQueue) };
     let (status, q) = (f.status, f.plug_q);
-    let (mut done, next) = {
+    let (mut done, next, fq_idle) = {
         let mut st = fq.0.lock();
         st.flush = Some(f);
         let done = core::mem::take(&mut st.running);
-        (done, st.kick(fq, q))
+        let next = st.kick(fq, q);
+        let fq_idle = st.data_in_flight == 0
+            && st.pending.is_empty()
+            && st.running.is_empty()
+            && st.flush.is_some();
+        (done, next, fq_idle)
     };
     send_flush(next);
     while let Some(mut bio) = done.pop() {
         bio.status = status;
         flushseq_end(bio);
+    }
+    if fq_idle {
+        // SAFETY: `q` outlives its flush queues (`FlushSeq.q` / `kick`).
+        let rq = unsafe { &*(q as *const RequestQueue) };
+        if rq.dying.load(Ordering::Acquire) {
+            rq.drain_wq.wake_all();
+        }
     }
 }
 

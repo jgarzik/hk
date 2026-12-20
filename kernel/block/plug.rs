@@ -67,23 +67,33 @@ pub fn blk_plug<R>(f: impl FnOnce() -> R) -> R {
     };
     let p = &raw mut plug;
     t.plug.store(p, Ordering::Relaxed);
+    // Clear `current().plug` on every exit (including panic unwind) BEFORE
+    // flushing (Linux `blk_finish_plug`), so a synchronous `end_io`
+    // resubmission during flush cannot alias `&mut BlkPlug` or leave an
+    // orphaned bio in the dying plug.
+    let guard = crate::util::scope::ScopeGuard::new(|()| {
+        current()
+            .plug
+            .store(core::ptr::null_mut(), Ordering::Relaxed);
+    });
     let r = f();
-    // SAFETY: `plug` is alive in this frame; the task's pointer, the
-    // only other way to it, is used by this task alone and not now
-    flush(unsafe { &mut *p }, false);
-    current()
-        .plug
-        .store(core::ptr::null_mut(), Ordering::Relaxed);
+    drop(guard);
+    flush(&mut plug, false);
     r
 }
 
-/// Send what a plug holds (Linux blk_mq_flush_plug_list): each queue's
-/// consecutive bios as one batch; from a task about to sleep
-/// (`from_schedule`) kblockd runs the hardware queues
-fn flush(p: &mut BlkPlug, from_schedule: bool) {
-    let mut l = core::mem::take(&mut p.list);
+/// Drain the bios from `p` into a local list so `&mut BlkPlug` is not held
+/// across driver submission or synchronous `end_io` callbacks.
+fn take_plug_list(p: &mut BlkPlug) -> BioList {
     p.count = 0;
     p.multiple_queues = false;
+    core::mem::take(&mut p.list)
+}
+
+/// Send `l` (extracted from a plug, Linux blk_mq_flush_plug_list): each
+/// queue's consecutive bios as one batch; from a task about to sleep
+/// (`from_schedule`) kblockd runs the hardware queues.
+fn send_list(mut l: BioList, from_schedule: bool) {
     let mut run = BioList::new();
     let mut q = 0;
     while let Some(b) = l.pop() {
@@ -96,6 +106,12 @@ fn flush(p: &mut BlkPlug, from_schedule: bool) {
     if !run.is_empty() {
         send(q, &mut run, from_schedule);
     }
+}
+
+/// Send what a plug holds (Linux blk_mq_flush_plug_list)
+fn flush(p: &mut BlkPlug, from_schedule: bool) {
+    let l = take_plug_list(p);
+    send_list(l, from_schedule);
 }
 
 /// Queue `run`, bios for the queue at address `q`
@@ -119,13 +135,19 @@ pub fn flush_on_sleep() {
     if p.is_null() {
         return;
     }
-    // SAFETY: an active plug is in a `blk_plug` frame of this task,
-    // unhooked before that returns; only this task reaches it, and it is
-    // in the scheduler, not in a plug operation (none sleeps)
-    let p = unsafe { &mut *p };
-    if p.count > 0 {
-        flush(p, true);
-    }
+    // Extract the list before dropping `&mut BlkPlug` so nothing aliases
+    // the plug during dispatch.
+    let list = {
+        // SAFETY: an active plug is in a `blk_plug` frame of this task,
+        // unhooked before that returns; only this task reaches it, and it
+        // is in the scheduler, not in a plug operation (none sleeps)
+        let plug = unsafe { &mut *p };
+        if plug.count == 0 {
+            return;
+        }
+        take_plug_list(plug)
+    };
+    send_list(list, true);
 }
 
 /// Hold `bio` for `q` on the current task's plug, merged into a held
@@ -136,42 +158,55 @@ pub fn hold(q: &RequestQueue, mut bio: Box<Bio>) -> Result<(), Box<Bio>> {
     if p.is_null() {
         return Err(bio);
     }
-    // SAFETY: as in `flush_on_sleep`; the task is submitting, not
-    // sleeping, so nothing else uses the plug meanwhile
-    let p = unsafe { &mut *p };
     bio.plug_q = core::ptr::from_ref(q) as usize;
-    let mut bio = match p.list.last_mut() {
-        Some(last) if last.plug_q == bio.plug_q => match merge(q, last, bio) {
-            Ok(()) => return Ok(()),
-            Err(b) => b,
-        },
-        _ => bio,
+    // Try merging under a short-lived `&mut BlkPlug` borrow.
+    bio = {
+        // SAFETY: as in `flush_on_sleep`; only this task accesses `p`, and
+        // no callbacks run while this borrow is live.
+        let plug = unsafe { &mut *p };
+        match plug.list.last_mut() {
+            Some(last) if last.plug_q == bio.plug_q => match merge(q, last, bio) {
+                Ok(()) => return Ok(()),
+                Err(b) => b,
+            },
+            _ => bio,
+        }
     };
     // The request is taken before it is held (Linux
-    // blk_mq_get_new_requests before blk_add_rq_to_plug)
+    // blk_mq_get_new_requests before blk_add_rq_to_plug), with no `&mut
+    // BlkPlug` live so synchronous `bio_io_error` resubmission cannot alias.
     if let Some(mq) = q.mq()
         && !mq.get_rq(&mut bio)
     {
         crate::block::blkdev::bio_io_error(bio, crate::util::error::KernelError::WouldBlock);
         return Ok(());
     }
-    let limit = if p.multiple_queues {
-        2 * BLK_MAX_REQUEST_COUNT
-    } else {
-        BLK_MAX_REQUEST_COUNT
+    // Flush an overfull plug outside `&mut BlkPlug`, then re-borrow `p` to
+    // push `bio`.
+    let to_flush = {
+        // SAFETY: as above; borrow ends before `send_list`.
+        let plug = unsafe { &mut *p };
+        let limit = if plug.multiple_queues {
+            2 * BLK_MAX_REQUEST_COUNT
+        } else {
+            BLK_MAX_REQUEST_COUNT
+        };
+        let big = plug
+            .list
+            .last_mut()
+            .is_some_and(|l| l.rq_sectors() << 9 >= BLK_PLUG_FLUSH_SIZE);
+        (plug.count >= limit || big).then(|| take_plug_list(plug))
     };
-    let big = p
-        .list
-        .last_mut()
-        .is_some_and(|l| l.rq_sectors() << 9 >= BLK_PLUG_FLUSH_SIZE);
-    if p.count >= limit || big {
-        flush(p, false);
+    if let Some(list) = to_flush {
+        send_list(list, false);
     }
-    if p.list.last_mut().is_some_and(|l| l.plug_q != bio.plug_q) {
-        p.multiple_queues = true;
+    // SAFETY: `blk_plug` still owns `p` on this task's stack.
+    let plug = unsafe { &mut *p };
+    if plug.list.last_mut().is_some_and(|l| l.plug_q != bio.plug_q) {
+        plug.multiple_queues = true;
     }
-    p.list.push(bio);
-    p.count += 1;
+    plug.list.push(bio);
+    plug.count += 1;
     Ok(())
 }
 
