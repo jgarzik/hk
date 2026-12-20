@@ -699,10 +699,10 @@ fn end_buffer_async_read(bh: &BufferHead, uptodate: bool) {
     // SAFETY: as above
     let first = unsafe { folio_buffers(folio) }.expect("async read of a page without buffers");
     let mut folio_uptodate = true;
-    {
+    let still_in_flight = {
         let _g = first.b_uptodate_lock.lock();
         bh.clear(BH_ASYNC_READ);
-        unlock_buffer(bh);
+        let mut pending = false;
         let mut tmp = bh;
         loop {
             if !tmp.uptodate() {
@@ -710,15 +710,23 @@ fn end_buffer_async_read(bh: &BufferHead, uptodate: bool) {
             }
             if tmp.test(BH_ASYNC_READ) {
                 debug_assert!(tmp.locked());
-                return;
+                pending = true;
+                break;
             }
             tmp = tmp.next();
             if core::ptr::eq(tmp, bh) {
                 break;
             }
         }
+        pending
+    };
+    // Unlock the buffer outside `b_uptodate_lock` (keeping `b_uptodate_lock`
+    // a pure leaf IrqSpinlock; `BH_LOCK` keeps `bh` alive until cleared here,
+    // and `unlock_buffer` does not touch `bh` after clearing `BH_LOCK`).
+    unlock_buffer(bh);
+    if !still_in_flight {
+        folio_end_read(folio, folio_uptodate);
     }
-    folio_end_read(folio, folio_uptodate);
 }
 
 /// Completion of `block_read_full_folio`'s reads (Linux
@@ -745,20 +753,25 @@ fn bh_end_async_write(bio: Box<Bio>) {
     // hk's ->writepage waits), so its ring stays
     // SAFETY: as above
     let first = unsafe { folio_buffers(folio) }.expect("async write of a page without buffers");
-    {
+    let still_in_flight = {
         let _g = first.b_uptodate_lock.lock();
         bh.clear(BH_ASYNC_WRITE);
-        unlock_buffer(bh);
+        let mut pending = false;
         let mut tmp = bh.next();
         while !core::ptr::eq(tmp, bh) {
             if tmp.test(BH_ASYNC_WRITE) {
                 debug_assert!(tmp.locked());
-                return;
+                pending = true;
+                break;
             }
             tmp = tmp.next();
         }
+        pending
+    };
+    unlock_buffer(bh);
+    if !still_in_flight {
+        folio_end_writeback(folio);
     }
-    folio_end_writeback(folio);
 }
 
 /// A write of the buffer failed (Linux mark_buffer_write_io_error):
@@ -2216,16 +2229,22 @@ unsafe fn assoc_bh<'a>(l: *mut AssocLink) -> &'a BufferHead {
     unsafe { &*l.cast::<u8>().sub(off).cast::<BufferHead>() }
 }
 
+/// Mutable list state protected by [`MappingMetadataBhs::lock`].
+struct MmbInner {
+    list: AssocHead,
+    /// A buffer was ever on it: its drop waits a grace period
+    used: bool,
+}
+
 /// Buffers of the block device a mapping's fsync must write (an
 /// inode's indirect blocks; Linux struct mapping_metadata_bhs)
 ///
 /// # Invariants
-/// `list` holds every buffer whose `b_mmb` is this value, except those
+/// `inner.list` holds every buffer whose `b_mmb` is this value, except those
 /// a running `mmb_sync` holds on its own list; all of them change under
 /// `lock` (a spin lock, Linux mmb->lock): `i_private_lock` -> it.
 pub struct MappingMetadataBhs {
-    lock: crate::sync::spin::Mutex<()>,
-    list: AssocHead,
+    lock: crate::sync::spin::Mutex<MmbInner>,
     /// The `wb_err` of the mapping whose fsync writes them, where a write
     /// error goes (Linux mmb->mapping's): the only part of the mapping
     /// a completion touches, valid after the mapping's drop (`new`)
@@ -2237,12 +2256,10 @@ pub struct MappingMetadataBhs {
     /// an owning reference's last drop would run `Drop for SuperBlock`,
     /// which may sleep (see `Dentry.sb`)
     sb: Weak<SuperBlock>,
-    /// A buffer was ever on it: its drop waits a grace period
-    used: core::sync::atomic::AtomicBool,
 }
 
-// SAFETY: the links are atomics changed only under `lock`; `wb_err`
-// is an atomic (Sync) read only while its memory is allocated (`new`)
+// SAFETY: `MmbInner` is protected by `lock`; `wb_err` is an atomic (`Sync`)
+// read only while its memory is allocated (`new`).
 unsafe impl Send for MappingMetadataBhs {}
 // SAFETY: as above
 unsafe impl Sync for MappingMetadataBhs {}
@@ -2262,11 +2279,12 @@ impl MappingMetadataBhs {
         const { assert!(!core::mem::needs_drop::<crate::util::errseq::ErrSeq>()) };
         let sb = mapping.host_sb().unwrap_or_default();
         Self {
-            lock: crate::sync::spin::Mutex::new(()),
-            list: AssocHead::new(),
+            lock: crate::sync::spin::Mutex::new(MmbInner {
+                list: AssocHead::new(),
+                used: false,
+            }),
             wb_err: &raw const mapping.wb_err,
             sb,
-            used: core::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -2279,7 +2297,7 @@ impl MappingMetadataBhs {
     /// A grace period has passed since the list was last emptied
     /// (`mmb_invalidate`), and no buffer went on it since.
     pub unsafe fn rcu_passed(&self) {
-        self.used.store(false, Ordering::Relaxed);
+        self.lock.lock().used = false;
     }
 }
 
@@ -2289,7 +2307,7 @@ impl Drop for MappingMetadataBhs {
     /// superblock `Weak` go (Linux: the inode holding it is freed by RCU)
     fn drop(&mut self) {
         mmb_invalidate(self);
-        if self.used.load(Ordering::Relaxed) {
+        if self.lock.get_mut().used {
             crate::sync::rcu::synchronize();
         }
     }
@@ -2327,7 +2345,7 @@ fn remove_assoc_queue(bh: &BufferHead) {
 
 /// Buffers are on the list (Linux mmb_has_buffers)
 pub fn mmb_has_buffers(mmb: &MappingMetadataBhs) -> bool {
-    !mmb.list.is_empty()
+    !mmb.lock.lock().list.is_empty()
 }
 
 /// Mark `bh` dirty and put it on `mmb`, for its mapping's fsync (Linux
@@ -2343,7 +2361,7 @@ pub unsafe fn mmb_mark_buffer_dirty(bh: &BufferHead, mmb: &MappingMetadataBhs) {
     if !bh.b_mmb.load(Ordering::Acquire).is_null() {
         return;
     }
-    let _l = mmb.lock.lock();
+    let mut inner = mmb.lock.lock();
     // A corrupted filesystem's multiply claimed block: keep its list
     let me = core::ptr::from_ref(mmb).cast_mut();
     if bh
@@ -2353,20 +2371,17 @@ pub unsafe fn mmb_mark_buffer_dirty(bh: &BufferHead, mmb: &MappingMetadataBhs) {
     {
         return;
     }
-    mmb.used.store(true, Ordering::Relaxed);
+    inner.used = true;
     // SAFETY: under the list's lock, `bh` on no list (b_mmb was null);
     // the list stays put while it holds buffers (the caller's contract)
-    unsafe { mmb.list.add_tail(&bh.b_assoc_buffers) };
+    unsafe { inner.list.add_tail(&bh.b_assoc_buffers) };
 }
 
 /// Drop every buffer from the list, dirty or not (Linux
 /// mmb_invalidate): an inode going away
 pub fn mmb_invalidate(mmb: &MappingMetadataBhs) {
-    if !mmb_has_buffers(mmb) {
-        return;
-    }
-    let _l = mmb.lock.lock();
-    while let Some(l) = core::ptr::NonNull::new(mmb.list.first.load(Ordering::Relaxed)) {
+    let inner = mmb.lock.lock();
+    while let Some(l) = core::ptr::NonNull::new(inner.list.first.load(Ordering::Relaxed)) {
         // SAFETY: a link of the list, under its lock: a live buffer
         // (listed buffers are never freed: drop_buffers unlinks first)
         let bh = unsafe { assoc_bh(l.as_ptr()) };
@@ -2387,7 +2402,7 @@ pub fn mmb_sync(mmb: &MappingMetadataBhs) -> Result<(), KernelError> {
     let me = core::ptr::from_ref(mmb).cast_mut();
     crate::block::plug::blk_plug(|| {
         let mut l = mmb.lock.lock();
-        while let Some(p) = core::ptr::NonNull::new(mmb.list.first.load(Ordering::Relaxed)) {
+        while let Some(p) = core::ptr::NonNull::new(l.list.first.load(Ordering::Relaxed)) {
             // SAFETY: a link of the list under its lock: a live buffer
             let bh = unsafe { assoc_bh(p.as_ptr()) };
             // SAFETY: under its lock, on it
@@ -2423,7 +2438,7 @@ pub fn mmb_sync(mmb: &MappingMetadataBhs) -> Result<(), KernelError> {
         fence(Ordering::SeqCst);
         if r.dirty() {
             // SAFETY: under its lock, `r` on no list
-            unsafe { mmb.list.add(&r.b_assoc_buffers) };
+            unsafe { l.list.add(&r.b_assoc_buffers) };
             r.b_mmb.store(me, Ordering::Release);
         }
         drop(l);

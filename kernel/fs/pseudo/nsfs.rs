@@ -367,19 +367,21 @@ fn ns_prune_dentry(d: &Dentry) {
             .compare_exchange(me, null_mut(), Ordering::AcqRel, Ordering::Relaxed);
 }
 
-/// The stashed dentry of `ns`, a new reference, if one lives (Linux
-/// path_from_stashed's fast path)
-fn stashed(ns: &NsRef) -> Option<DentryRef> {
+/// The stashed dentry of `ns`, a new reference if live, else the raw pointer
+/// observed (null or a dying dentry whose last reference already dropped) so
+/// `ns_get_path` can replace a dying stash directly with one CAS (Linux
+/// `stash_dentry`).
+fn stashed(ns: &NsRef) -> Result<DentryRef, *mut Dentry> {
     let _g = crate::sync::rcu::read_lock();
     let d = ns.common().stashed.load(Ordering::Acquire);
     if d.is_null() {
-        return None;
+        return Err(null_mut());
     }
     // SAFETY: a stashed dentry is cleared from the stash by its kill
     // (`ns_prune_dentry`) before its memory's grace period starts, and
     // this read guard was taken before the load, so the memory is live;
     // `try_get` refuses one whose last reference went
-    DentryRef::try_get(unsafe { &*d })
+    DentryRef::try_get(unsafe { &*d }).ok_or(d)
 }
 
 /// The file of `ns` (Linux ns_get_path): its stashed dentry, or a new
@@ -388,39 +390,42 @@ fn stashed(ns: &NsRef) -> Option<DentryRef> {
 /// mount. ENOMEM.
 pub fn ns_get_path(ns: NsRef) -> Result<Path, KernelError> {
     let mnt = NSFS.mnt()?;
+    let mut old = match stashed(&ns) {
+        Ok(d) => return Ok(Path::new(mnt, d)),
+        Err(ptr) => ptr,
+    };
+    let inum = ns.inum();
+    let inode = Inode::alloc(Inode::new(
+        u64::from(inum),
+        InodeMode::regular(0o444),
+        0,
+        0,
+        0,
+        crate::time::TIMEKEEPER.current_time(),
+        Some(&mnt.sb),
+        &NULL_INODE_OPS,
+    ))?;
+    let name = alloc::format!("{}:[{inum}]", ns.name());
+    inode.set_private(try_arc(NsInode::new(ns.clone()))?);
+    let d = DentryRef::new(Dentry::new_pseudo(name.as_bytes(), inode, &mnt.sb)?)?;
+    let me = DentryRef::as_ptr(&d).cast_mut();
     loop {
-        if let Some(d) = stashed(&ns) {
-            return Ok(Path::new(mnt, d));
-        }
-        let inum = ns.inum();
-        let inode = Inode::alloc(Inode::new(
-            u64::from(inum),
-            InodeMode::regular(0o444),
-            0,
-            0,
-            0,
-            crate::time::TIMEKEEPER.current_time(),
-            Some(&mnt.sb),
-            &NULL_INODE_OPS,
-        ))?;
-        let name = alloc::format!("{}:[{inum}]", ns.name());
-        inode.set_private(try_arc(NsInode::new(ns.clone()))?);
-        let d = DentryRef::new(Dentry::new_pseudo(name.as_bytes(), inode, &mnt.sb)?)?;
-        let me = DentryRef::as_ptr(&d).cast_mut();
-        match ns.common().stashed.compare_exchange(
-            null_mut(),
-            me,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+        match ns
+            .common()
+            .stashed
+            .compare_exchange(old, me, Ordering::AcqRel, Ordering::Acquire)
+        {
             Ok(_) => return Ok(Path::new(mnt, d)),
-            // Another made one first, or a dead one is still stashed
-            // until its kill clears it (Linux -EAGAIN, retried): ours
-            // was never stashed, so its kill leaves the stash alone
-            Err(_) => {
-                drop(d);
-                core::hint::spin_loop();
-            }
+            // Another thread updated the stash concurrently: try grabbing the
+            // new live entry, or retry CAS against the newly observed dead/null
+            // pointer reusing our already-allocated `d`.
+            Err(_) => match stashed(&ns) {
+                Ok(live) => {
+                    drop(d);
+                    return Ok(Path::new(mnt, live));
+                }
+                Err(cur) => old = cur,
+            },
         }
     }
 }

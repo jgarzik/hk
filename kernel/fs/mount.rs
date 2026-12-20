@@ -726,11 +726,16 @@ impl Mount {
 
     /// Return the mountpoint `(name, ino)` of the first direct child submount
     /// attached beneath this mount (used by autofs indirect expire).
+    /// Reads the inode number under RCU without acquiring/dropping an `InodeRef`
+    /// while holding `NAMESPACE_SEM`.
     pub fn first_child_mp(&self) -> Option<(Vec<u8>, u64)> {
         let g = namespace_read();
         let child = self.kids(&*g).next()?;
         let mp = child.get_mountpoint(&*g)?;
-        let ino = mp.get_inode().map_or(1, |i| i.ino);
+        let ino = {
+            let rcu = crate::sync::rcu::read_lock();
+            mp.d_inode_rcu(&rcu).map_or(1, |i| i.ino)
+        };
         Some((mp.name().to_vec(), ino))
     }
 
@@ -811,7 +816,7 @@ impl Mount {
         // SAFETY: the caller holds `mp` (a pin or a mount on it), and
         // MOUNT_LOCK, under which alone it is freed
         let m = unsafe { mp.get() };
-        m.m_count.fetch_add(1, Ordering::Relaxed);
+        *m.m_count.access_mut(ml) += 1;
         // SAFETY: on no mountpoint's list (`mnt_mp` is null: hung once),
         // and it leaves this one in `take_mountpoint`, before it is
         // freed (a mount is off its mountpoint before its teardown)
@@ -1219,8 +1224,8 @@ pub struct Mountpoint {
     m_hash: Link,
     /// The dentry (Linux m_dentry, a reference)
     m_dentry: DentryRef,
-    /// Mounts attached on it (Linux m_count)
-    m_count: AtomicU32,
+    /// Mounts attached on it (Linux m_count), changed only under MOUNT_LOCK
+    m_count: LockedBy<u32, MntHash>,
     /// The mounts hung on it (Linux m_list, through `Mount.mnt_mp_list`;
     /// no reference: each counts the mountpoint while it is on it).
     /// Covers counted in `m_count` are not on it.
@@ -1377,7 +1382,7 @@ pub(super) fn get_mountpoint(d: &DentryRef) -> MpPin {
             if let Some(mp) = lookup_mountpoint(&ml, d) {
                 Some(pin_mp(&mut ml, mp))
             } else if let Some(b) = new.take() {
-                b.m_count.store(1, Ordering::Relaxed);
+                *b.m_count.access_mut(&mut ml) = 1;
                 d.set_mounted(true);
                 let mp = MpPtr(NonNull::from(&*b));
                 mp_hash(DentryRef::as_ptr(d))
@@ -1395,7 +1400,7 @@ pub(super) fn get_mountpoint(d: &DentryRef) -> MpPin {
         new = Some(crate::util::kalloc::box_nofail(Mountpoint {
             m_hash: Link::new(),
             m_dentry: d.clone(),
-            m_count: AtomicU32::new(0),
+            m_count: LockedBy::new(0),
             m_list: LockedBy::new(List::new()),
             m_covers: LockedBy::new(List::new()),
         }));
@@ -1404,9 +1409,9 @@ pub(super) fn get_mountpoint(d: &DentryRef) -> MpPin {
 
 /// Pin a mountpoint that is counted already (Linux pinning old_mp for
 /// pivot_root); under MOUNT_LOCK
-fn pin_mp(_ml: &mut MntHash, mp: MpPtr) -> MpPin {
+fn pin_mp(ml: &mut MntHash, mp: MpPtr) -> MpPin {
     // SAFETY: counted (the caller's contract), under MOUNT_LOCK
-    unsafe { mp.get() }.m_count.fetch_add(1, Ordering::Relaxed);
+    *unsafe { mp.get() }.m_count.access_mut(ml) += 1;
     MpPin(mp)
 }
 
@@ -1424,7 +1429,9 @@ pub(super) fn unpin_mountpoint(ml: &mut MntHash, p: MpPin) -> Option<Box<Mountpo
 fn put_mp(ml: &mut MntHash, mp: MpPtr) -> Option<Box<Mountpoint>> {
     // SAFETY: counted by what leaves it here, under MOUNT_LOCK
     let m = unsafe { mp.get() };
-    if m.m_count.fetch_sub(1, Ordering::Relaxed) != 1 {
+    let cnt = m.m_count.access_mut(ml);
+    *cnt -= 1;
+    if *cnt != 0 {
         return None;
     }
     m.m_dentry.set_mounted(false);
@@ -2107,7 +2114,7 @@ fn leave_cover(ml: &mut MntHash, m: &Mount) {
         return;
     };
     // SAFETY: `m` still counts it, under MOUNT_LOCK
-    unsafe { mp.get() }.m_count.fetch_add(1, Ordering::Relaxed);
+    *unsafe { mp.get() }.m_count.access_mut(ml) += 1;
     cover.mp.store(mp.0.as_ptr(), Ordering::Relaxed);
     cover
         .dentry
@@ -3544,7 +3551,7 @@ mod tests {
         // SAFETY: counted by `a` and `b`, under NAMESPACE_SEM
         let m = unsafe { ma.get() };
         assert!(DentryRef::ptr_eq(&m.m_dentry, &top.root));
-        assert_eq!(m.m_count.load(Ordering::Relaxed), 2);
+        assert_eq!(*m.m_count.access(&MOUNT_LOCK.read_excl()), 2);
         let found = lookup_mnt(&at).unwrap();
         assert!(MountRef::ptr_eq(&found, &b));
         drop(found);

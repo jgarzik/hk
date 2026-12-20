@@ -378,10 +378,9 @@ enum AutofsInodeData {
         /// before `autofs_d_manage` wakes the daemon (avoids sleeping under `i_rwsem`).
         pending: AtomicBool,
         /// Per-dentry requester credentials (Linux `autofs_info.{uid, gid}`),
-        /// recorded when an automount wait is triggered on this entry.
-        req_uid: AtomicU32,
-        req_gid: AtomicU32,
-        req_set: AtomicBool,
+        /// recorded atomically under a leaf lock when an automount wait is
+        /// triggered on this entry.
+        requester: Mutex<Option<(u32, u32)>>,
     },
     Symlink(Vec<u8>),
 }
@@ -428,39 +427,23 @@ fn new_dir_data(pending: bool) -> AutofsInodeData {
     AutofsInodeData::Dir {
         children: Mutex::new(BTreeMap::new()),
         pending: AtomicBool::new(pending),
-        req_uid: AtomicU32::new(u32::MAX),
-        req_gid: AtomicU32::new(u32::MAX),
-        req_set: AtomicBool::new(false),
+        requester: Mutex::new(None),
     }
 }
 
 fn dir_set_requester(inode: &Inode, uid: u32, gid: u32) {
     if let Some(p) = inode.get_private()
-        && let Some(AutofsInodeData::Dir {
-            req_uid,
-            req_gid,
-            req_set,
-            ..
-        }) = p.as_any().downcast_ref::<AutofsInodeData>()
+        && let Some(AutofsInodeData::Dir { requester, .. }) =
+            p.as_any().downcast_ref::<AutofsInodeData>()
     {
-        req_uid.store(uid, Ordering::Relaxed);
-        req_gid.store(gid, Ordering::Relaxed);
-        req_set.store(true, Ordering::Release);
+        *requester.lock() = Some((uid, gid));
     }
 }
 
 fn dir_get_requester(inode: &Inode) -> Option<(u32, u32)> {
     let p = inode.get_private()?;
     match p.as_any().downcast_ref::<AutofsInodeData>() {
-        Some(AutofsInodeData::Dir {
-            req_uid,
-            req_gid,
-            req_set,
-            ..
-        }) if req_set.load(Ordering::Acquire) => Some((
-            req_uid.load(Ordering::Relaxed),
-            req_gid.load(Ordering::Relaxed),
-        )),
+        Some(AutofsInodeData::Dir { requester, .. }) => *requester.lock(),
         _ => None,
     }
 }

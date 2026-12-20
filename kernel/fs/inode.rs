@@ -1256,16 +1256,18 @@ impl Inode {
         );
     }
 
-    /// Set `bits` of `i_state`, under `i_lock` (`l`)
+    /// Set `bits` of `i_state`, under `i_lock` (`l`): single writer (Rule 10)
     pub(super) fn set_state(&self, l: &ILocked, bits: u32) {
         self.assert_locked(l);
-        self.i_state.fetch_or(bits, Ordering::Release);
+        let next = self.i_state.load(Ordering::Relaxed) | bits;
+        self.i_state.store(next, Ordering::Release);
     }
 
-    /// Clear `bits` of `i_state`, under `i_lock` (`l`)
+    /// Clear `bits` of `i_state`, under `i_lock` (`l`): single writer (Rule 10)
     pub(super) fn clear_state(&self, l: &ILocked, bits: u32) {
         self.assert_locked(l);
-        self.i_state.fetch_and(!bits, Ordering::Release);
+        let next = self.i_state.load(Ordering::Relaxed) & !bits;
+        self.i_state.store(next, Ordering::Release);
     }
 
     /// The address of `i_state`, keying its waiters' queue (Linux

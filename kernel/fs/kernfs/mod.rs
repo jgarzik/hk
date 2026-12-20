@@ -417,9 +417,10 @@ impl KNode {
     }
 
     /// A child was linked or unlinked (Linux kernfs_inc_rev), under the
-    /// children's lock held for writing
+    /// children's lock held for writing: single writer (Rule 10).
     fn inc_rev(&self) {
-        self.rev.fetch_add(1, Ordering::AcqRel);
+        let next = self.rev.load(Ordering::Relaxed).wrapping_add(1);
+        self.rev.store(next, Ordering::Release);
     }
 
     /// Children a mount of namespace `ns` sees, from readdir position
