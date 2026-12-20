@@ -2431,6 +2431,19 @@ fn esrch_if_reaped(t: &Task) -> KernelResult<()> {
     }
 }
 
+/// Update this CPU's cached `curr_mm` and `membarrier_state` after
+/// `exec_replace_image` switches away from the old `Mm` (Linux
+/// `membarrier_exec_mmap`).
+pub fn membarrier_exec_mm(mm: &crate::mm::Mm) {
+    if let Some(s) = current_percpu_sched() {
+        s.curr_mm
+            .store(core::ptr::from_ref(mm).addr(), Ordering::SeqCst);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let st = mm.membarrier_state().load(Ordering::Relaxed);
+        s.membarrier_state.store(st, Ordering::Relaxed);
+    }
+}
+
 /// Set task `t`'s scheduling policy and priority
 ///
 /// This is the core implementation for sched_setscheduler/sched_setparam.
@@ -2478,20 +2491,19 @@ pub fn set_task_scheduler(task: &Task, policy: i32, rt_priority: i32) -> KernelR
     if matches!(task.se.class(), Class::Stop | Class::Idle) {
         return Err(KernelError::InvalidArgument);
     }
-    // Nothing changes (Linux __sched_setscheduler: same policy and
-    // priority only updates reset-on-fork)
-    if base_policy == task.se.policy() && rt_priority == i32::from(task.se.rt_priority()) {
-        task.se.set_reset_on_fork(reset_on_fork);
-        return Ok(());
-    }
-    let static_prio = task.se.static_prio();
+    // Check current policy/priority, read `static_prio`, and update
+    // `reset_on_fork` inside `change_class` under `pi_lock` + `rq.lock`
+    // so concurrent `set_task_nice` updates are never clobbered.
     change_class(task, |se| {
-        se.set_params(
-            policy_class(base_policy),
-            base_policy,
-            static_prio,
-            rt_priority as u8,
-        );
+        if base_policy != se.policy() || rt_priority != i32::from(se.rt_priority()) {
+            let static_prio = se.static_prio();
+            se.set_params(
+                policy_class(base_policy),
+                base_policy,
+                static_prio,
+                rt_priority as u8,
+            );
+        }
         se.set_reset_on_fork(reset_on_fork);
     });
     Ok(())

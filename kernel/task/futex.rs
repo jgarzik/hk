@@ -1286,11 +1286,23 @@ fn futex_wait_multiple(
         // SAFETY: the slice is not moved until dropped (Drop dequeues)
         let pinned = |i: usize| unsafe { Pin::new_unchecked(&qs[i]) };
 
-        // Queue on each futex in turn; a value mismatch or fault drops
-        // `qs`, dequeuing those already queued
+        // Queue on each futex in turn; on a value mismatch or fault, unqueue
+        // those already queued and return the index of any already-consumed
+        // wakeup instead of discarding it.
         for (i, e) in entries.iter().enumerate() {
             let bucket = futex_bucket(&qs[i].key());
-            queue_if(bucket, pinned(i), e.uaddr, e.val)?;
+            if let Err(err) = queue_if(bucket, pinned(i), e.uaddr, e.val) {
+                let mut woken_index: i32 = -1;
+                for (j, q) in qs[..i].iter().enumerate() {
+                    if !q.unqueue() && woken_index < 0 {
+                        woken_index = j as i32;
+                    }
+                }
+                if woken_index >= 0 {
+                    return Ok(woken_index);
+                }
+                return Err(err);
+            }
         }
 
         let why = futex_sleep(|| qs.iter().all(|q| q.queued()), timeout_ns, use_realtime);
