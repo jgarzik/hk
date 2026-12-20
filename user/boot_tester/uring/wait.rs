@@ -12,15 +12,17 @@
 //!   signal it blocks waits for the return, then is delivered)
 
 use core::sync::atomic::{AtomicU32, Ordering};
+use hk_syscall::IoUringSqe;
+use hk_syscall::{GeteventsArg, SYS_IO_URING_ENTER, syscall6};
 
-use super::{Ring, sqe};
+use super::Ring;
 use crate::harness::{R, check, report_r};
 use crate::helpers::msleep;
 use crate::signal::signals::restorer_addr;
 use hk_syscall::{
     CLOCK_MONOTONIC, IORING_ENTER_EXT_ARG, IORING_ENTER_GETEVENTS, IORING_OP_NOP, ITIMER_REAL,
     ITimerVal, SA_RESTORER, SA_SIGINFO, SIG_DFL, SIGALRM, Timespec, Timeval, sys_clock_gettime,
-    sys_exit, sys_fork, sys_io_uring_enter, sys_rt_sigaction, sys_setitimer, sys_wait4,
+    sys_exit, sys_fork, sys_rt_sigaction, sys_setitimer, sys_wait4,
 };
 
 const EINTR: i64 = -4;
@@ -40,15 +42,6 @@ pub fn run_tests() {
     }
 }
 
-/// struct io_uring_getevents_arg
-#[repr(C)]
-struct GeteventsArg {
-    sigmask: u64,
-    sigmask_sz: u32,
-    pad: u32,
-    ts: u64,
-}
-
 pub fn now_ms() -> i64 {
     let mut t = Timespec {
         tv_sec: 0,
@@ -66,27 +59,12 @@ fn wait_ext(r: &Ring, min: u32, ms: i64, mask: u64) -> i64 {
         tv_nsec: (ms % 1000) * 1_000_000,
     };
     let arg = GeteventsArg {
-        sigmask: if mask != 0 {
-            &mask as *const u64 as u64
-        } else {
-            0
-        },
+        sigmask: (mask != 0).then_some(&mask),
         sigmask_sz: 8,
         pad: 0,
-        ts: if ms != 0 {
-            &ts as *const Timespec as u64
-        } else {
-            0
-        },
+        ts: (ms != 0).then_some(&ts),
     };
-    sys_io_uring_enter(
-        r.fd as u32,
-        0,
-        min,
-        IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
-        &arg as *const GeteventsArg as u64,
-        core::mem::size_of::<GeteventsArg>(),
-    )
+    r.enter_arg(0, min, IORING_ENTER_GETEVENTS, Some(&arg))
 }
 
 fn ring() -> Result<Ring, (&'static [u8], i64)> {
@@ -104,7 +82,7 @@ fn wake() -> R {
     if pid == 0 {
         // The child's copy of the ring maps the same pages
         msleep(50);
-        r.push(sqe(IORING_OP_NOP, -1, 0, 0, 0, 42));
+        r.push(IoUringSqe::new(IORING_OP_NOP, -1, 42));
         r.enter(1, 0, 0);
         sys_exit(0);
     }
@@ -128,20 +106,11 @@ fn timeout() -> R {
 
 fn argsz() -> R {
     let r = ring()?;
-    let arg = GeteventsArg {
-        sigmask: 0,
-        sigmask_sz: 0,
-        pad: 0,
-        ts: 0,
-    };
-    let n = sys_io_uring_enter(
-        r.fd as u32,
-        0,
-        1,
-        IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
-        &arg as *const GeteventsArg as u64,
-        16,
-    );
+    let arg = GeteventsArg::default();
+    let flags = u64::from(IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG);
+    let (fd, at) = (r.fd as u64, &raw const arg as u64);
+    // SAFETY: a live argument, nothing submitted
+    let n = unsafe { syscall6(SYS_IO_URING_ENTER, fd, 0, 1, flags, at, 16) };
     check(b"result", n == EINVAL, n)
 }
 

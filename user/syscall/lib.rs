@@ -15,6 +15,7 @@ mod buf;
 mod cmd;
 mod types;
 
+mod aio;
 mod fs;
 mod io;
 mod ipc;
@@ -33,6 +34,7 @@ pub use buf::*;
 pub use cmd::*;
 pub use types::*;
 
+pub use aio::*;
 pub use fs::*;
 pub use io::*;
 pub use ipc::*;

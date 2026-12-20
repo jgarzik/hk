@@ -26,16 +26,17 @@
 //!
 //! Reads use vda3's untouched first 7 MiB; writes 13..14 MiB.
 
-use super::{Ring, sqe};
+use super::Ring;
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, host_mode, skip};
 use core::sync::atomic::AtomicU32;
 use hk_syscall::Pod;
 use hk_syscall::{Anon, Map};
 use hk_syscall::{
-    IORING_OP_READ, IORING_OP_READV, IORING_OP_WRITE, IoVec, O_RDONLY, O_RDWR, SEEK_CUR, sys_close,
+    IORING_OP_READ, IORING_OP_READV, IORING_OP_WRITE, O_RDONLY, O_RDWR, SEEK_CUR, sys_close,
     sys_lseek, sys_open,
 };
+use hk_syscall::{IoOut, IoUringSqe};
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
 const MIB: u64 = 1 << 20;
@@ -146,15 +147,18 @@ fn async_reads(d: &BlkDev) -> R {
         // Every other 4 KiB block of the first 4 MiB
         for i in 0..N {
             let off = u64::from(i) * 8192;
+            // SAFETY: `b` outlives the request, awaited below
             r.push_at(
-                sqe(
-                    IORING_OP_READ,
-                    fd,
-                    b.addr(i as usize * 4096),
-                    4096,
-                    off,
-                    u64::from(i),
-                ),
+                unsafe {
+                    IoUringSqe::mem(
+                        IORING_OP_READ,
+                        fd,
+                        b.addr(i as usize * 4096),
+                        4096,
+                        off,
+                        u64::from(i),
+                    )
+                },
                 i,
             );
         }
@@ -188,14 +192,17 @@ fn writes(d: &BlkDev) -> R {
         mark(b.bytes_mut(0, N as usize * SZ), 3);
         for i in 0..N {
             let at = i as usize * SZ;
-            let s = sqe(
-                IORING_OP_WRITE,
-                fd,
-                b.addr(at),
-                SZ as u32,
-                WR + at as u64,
-                u64::from(i),
-            );
+            // SAFETY: `b` outlives the request, awaited below
+            let s = unsafe {
+                IoUringSqe::mem(
+                    IORING_OP_WRITE,
+                    fd,
+                    b.addr(at),
+                    SZ as u32,
+                    WR + at as u64,
+                    u64::from(i),
+                )
+            };
             r.push(s);
         }
         let n = r.enter(N, 0, 0);
@@ -215,18 +222,11 @@ fn writes(d: &BlkDev) -> R {
 /// READV the written range into the second half of a fresh buffer and
 /// compare it with what was written
 fn read_back(r: &mut Ring, fd: i32, b: &Buf, len: usize) -> R {
-    let rb = Buf::new(len)?;
-    let iov = [
-        IoVec {
-            iov_base: rb.addr(0) as *mut u8,
-            iov_len: len / 2,
-        },
-        IoVec {
-            iov_base: rb.addr(len / 2) as *mut u8,
-            iov_len: len / 2,
-        },
-    ];
-    r.push(sqe(IORING_OP_READV, fd, iov.as_ptr() as u64, 2, WR, 99));
+    let mut rb = Buf::new(len)?;
+    let (lo, hi) = rb.bytes_mut(0, len).split_at_mut(len / 2);
+    let iov = [IoOut::new(lo), IoOut::new(hi)];
+    // SAFETY: `iov` and its buffers outlive the request, awaited below
+    r.push(unsafe { IoUringSqe::mem(IORING_OP_READV, fd, iov.as_ptr() as u64, 2, WR, 99) });
     reap(r, 1, 1, &mut |_, res| {
         check(b"readv res", res == len as i32, i64::from(res))
     })?;
@@ -238,7 +238,8 @@ fn put_pattern(r: &mut Ring, fd: i32, b: &mut Buf, len: usize) -> R {
     for (i, x) in b.bytes_mut(0, len).iter_mut().enumerate() {
         *x = pat(WR + i as u64);
     }
-    r.push(sqe(IORING_OP_WRITE, fd, b.addr(0), len as u32, WR, 7));
+    // SAFETY: `b` outlives the request, awaited below
+    r.push(unsafe { IoUringSqe::mem(IORING_OP_WRITE, fd, b.addr(0), len as u32, WR, 7) });
     reap(r, 1, 1, &mut |_, res| {
         check(b"restore res", res == len as i32, i64::from(res))
     })
@@ -250,7 +251,8 @@ fn cur_pos(d: &BlkDev) -> R {
         let b = Buf::new(4096)?;
         let p = sys_lseek(fd, 65536, 0);
         check(b"lseek", p == 65536, p)?;
-        r.push(sqe(IORING_OP_READ, fd, b.addr(0), 4096, u64::MAX, 1));
+        // SAFETY: `b` outlives the request, awaited below
+        r.push(unsafe { IoUringSqe::mem(IORING_OP_READ, fd, b.addr(0), 4096, u64::MAX, 1) });
         let n = r.submit_wait(1, 1);
         check(b"enter", n == 1, n)?;
         let c = r.pop().ok_or((&b"no cqe"[..], 0))?;
@@ -265,7 +267,8 @@ fn hipri(d: &BlkDev) -> R {
     with_fd(d, O_RDONLY | O_DIRECT, |fd| {
         let mut r = Ring::simple(4).map_err(|e| (&b"ring"[..], e))?;
         let b = Buf::new(4096)?;
-        let mut s = sqe(IORING_OP_READ, fd, b.addr(0), 4096, 0, 1);
+        // SAFETY: `b` outlives the request, awaited below
+        let mut s = unsafe { IoUringSqe::mem(IORING_OP_READ, fd, b.addr(0), 4096, 0, 1) };
         // RWF_HIPRI
         s.op_flags = 1;
         r.push(s);
@@ -284,14 +287,17 @@ fn futex(d: &BlkDev) -> R {
         let b = Buf::new(N as usize * SZ)?;
         for i in 0..N {
             let at = i as usize * SZ;
-            r.push(sqe(
-                IORING_OP_READ,
-                fd,
-                b.addr(at),
-                SZ as u32,
-                at as u64 / 2,
-                u64::from(i),
-            ));
+            // SAFETY: `b` outlives the request, awaited below
+            r.push(unsafe {
+                IoUringSqe::mem(
+                    IORING_OP_READ,
+                    fd,
+                    b.addr(at),
+                    SZ as u32,
+                    at as u64 / 2,
+                    u64::from(i),
+                )
+            });
         }
         let n = r.enter(N, 0, 0);
         check(b"submit", n == i64::from(N), n)?;
@@ -316,7 +322,8 @@ fn nonowait() -> R {
     let r = (|| {
         let mut r = Ring::simple(4).map_err(|e| (&b"ring"[..], e))?;
         let b = Buf::new(4096)?;
-        r.push(sqe(IORING_OP_READ, fd, b.addr(0), 4096, 0, 1));
+        // SAFETY: `b` outlives the request, awaited below
+        r.push(unsafe { IoUringSqe::mem(IORING_OP_READ, fd, b.addr(0), 4096, 0, 1) });
         reap(&r, 1, 1, &mut |_, res| {
             check(b"res", res == 4096, i64::from(res))
         })
@@ -339,7 +346,8 @@ fn redirty(d: &BlkDev) -> R {
         let mut b = Buf::new(4096)?;
         b.bytes_mut(0, 4096).fill(0x5a);
         for i in 0..200 {
-            r.push(sqe(IORING_OP_WRITE, fd, b.addr(0), 4096, RD_PAGE, i));
+            // SAFETY: `b` outlives the request, awaited below
+            r.push(unsafe { IoUringSqe::mem(IORING_OP_WRITE, fd, b.addr(0), 4096, RD_PAGE, i) });
             reap(&r, 1, 1, &mut |_, res| {
                 check(b"write res", res == 4096, i64::from(res))
             })?;

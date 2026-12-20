@@ -129,14 +129,6 @@ pub const POLLNVAL: i16 = 0x0020;
 // I/O structures
 // ============================================================================
 
-/// iovec structure for readv/writev
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct IoVec {
-    pub iov_base: *const u8,
-    pub iov_len: usize,
-}
-
 // ============================================================================
 // Signal structures
 // ============================================================================
@@ -1733,6 +1725,17 @@ pub const IORING_CQE_F_MORE: u32 = 1 << 1;
 pub const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
 pub const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
 
+/// `iocb` operation codes
+pub const IOCB_CMD_PREAD: u16 = 0;
+pub const IOCB_CMD_PWRITE: u16 = 1;
+pub const IOCB_CMD_FSYNC: u16 = 2;
+pub const IOCB_CMD_FDSYNC: u16 = 3;
+pub const IOCB_CMD_POLL: u16 = 5;
+pub const IOCB_CMD_NOOP: u16 = 6;
+pub const IOCB_CMD_PREADV: u16 = 7;
+pub const IOCB_CMD_PWRITEV: u16 = 8;
+pub const IOCB_FLAG_RESFD: u32 = 1;
+
 /// io_uring operation codes
 pub const IORING_OP_NOP: u8 = 0;
 pub const IORING_OP_READV: u8 = 1;
@@ -1831,25 +1834,6 @@ impl Default for IoUringParams {
     }
 }
 
-/// io_uring submission queue entry (64 bytes)
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct IoUringSqe {
-    pub opcode: u8,
-    pub flags: u8,
-    pub ioprio: u16,
-    pub fd: i32,
-    pub off: u64,
-    pub addr: u64,
-    pub len: u32,
-    pub op_flags: u32,
-    pub user_data: u64,
-    pub buf_index: u16,
-    pub personality: u16,
-    pub splice_fd_in: i32,
-    pub __pad2: [u64; 2],
-}
-
 /// io_uring completion queue entry (16 bytes)
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1858,6 +1842,11 @@ pub struct IoUringCqe {
     pub res: i32,
     pub flags: u32,
 }
+crate::pod!(IoUringCqe {
+    user_data,
+    res,
+    flags
+});
 
 // ============================================================================
 // Keyring types and constants

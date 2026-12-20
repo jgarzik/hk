@@ -20,18 +20,20 @@
 //!   buffer whose setup fails at any allocation gives back exactly what
 //!   it charged, so the limit still holds afterwards
 
+use super::Ring;
 use super::dio::{Buf, is_pat, open, pat};
-use super::{Ring, sqe};
 use crate::harness::{R, check, report_code, report_r};
 use crate::helpers::{BlkDev, find_blkdev, host_mode, skip};
 use crate::io::fault_inject::{get, set};
 use core::ffi::CStr;
 use hk_syscall::{
-    IORING_OP_READ_FIXED, IORING_OP_WRITE_FIXED, IORING_REGISTER_BUFFERS,
-    IORING_UNREGISTER_BUFFERS, IoUringParams, IoVec, MAP_ANONYMOUS, MAP_SHARED, O_CREAT, O_RDWR,
-    O_TRUNC, PROT_READ, PROT_WRITE, RLIMIT_MEMLOCK, RLimit, sys_close, sys_exit, sys_fork,
-    sys_io_uring_register, sys_io_uring_setup, sys_mkdir, sys_mmap, sys_mount, sys_munmap,
-    sys_open, sys_pwrite64, sys_rmdir, sys_setrlimit, sys_umount2, sys_unlink, sys_wait4,
+    IORING_OP_READ_FIXED, IORING_OP_WRITE_FIXED, IoUringParams, MAP_ANONYMOUS, MAP_SHARED, O_CREAT,
+    O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE, RLIMIT_MEMLOCK, RLimit, sys_close, sys_exit, sys_fork,
+    sys_io_uring_setup, sys_mkdir, sys_mmap, sys_mount, sys_munmap, sys_open, sys_pwrite64,
+    sys_rmdir, sys_setrlimit, sys_umount2, sys_unlink, sys_wait4,
+};
+use hk_syscall::{
+    IoUringSqe, RegBuf, sys_io_uring_register_buffers, sys_io_uring_unregister_buffers,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
@@ -66,20 +68,12 @@ pub fn run_tests() {
     }
 }
 
-fn register(r: &Ring, iov: &[IoVec]) -> i64 {
-    sys_io_uring_register(
-        r.fd as u32,
-        IORING_REGISTER_BUFFERS,
-        iov.as_ptr() as u64,
-        iov.len() as u32,
-    )
+fn register(r: &Ring, bufs: &[RegBuf]) -> i64 {
+    sys_io_uring_register_buffers(r.fd as u32, bufs)
 }
 
-fn iov(base: u64, len: usize) -> IoVec {
-    IoVec {
-        iov_base: base as *mut u8,
-        iov_len: len,
-    }
+fn buf(base: u64, len: usize) -> RegBuf {
+    RegBuf { base, len }
 }
 
 /// Run `sqe` alone, its result
@@ -93,7 +87,7 @@ fn one(r: &mut Ring, s: hk_syscall::IoUringSqe) -> Result<i32, (&'static [u8], i
 /// A ring with buffers 0 and 2 of `b`'s halves registered, 1 sparse
 fn ring_with(b: &Buf) -> Result<Ring, (&'static [u8], i64)> {
     let r = Ring::simple(4).map_err(|e| (&b"ring"[..], e))?;
-    let n = register(&r, &[iov(b.addr(0), SZ), iov(0, 0), iov(b.addr(SZ), SZ)]);
+    let n = register(&r, &[buf(b.addr(0), SZ), buf(0, 0), buf(b.addr(SZ), SZ)]);
     check(b"register", n == 0, n)?;
     Ok(r)
 }
@@ -108,17 +102,20 @@ fn fixed_rw(d: &BlkDev) -> R {
 fn fixed_rw_in(fd: i32) -> R {
     let mut b = Buf::new(2 * SZ)?;
     let mut r = ring_with(&b)?;
-    let rd = sqe(IORING_OP_READ_FIXED, fd, b.addr(4096), 8192, 1 << 20, 1);
+    // SAFETY: `b` outlives the request, awaited below
+    let rd = unsafe { IoUringSqe::mem(IORING_OP_READ_FIXED, fd, b.addr(4096), 8192, 1 << 20, 1) };
     let n = one(&mut r, rd)?;
     check(b"read res", n == 8192, i64::from(n))?;
     check(b"read data", is_pat(b.bytes(4096, 8192), 1 << 20), 0)?;
     for (i, x) in b.bytes_mut(SZ, 16384).iter_mut().enumerate() {
         *x = (i as u8).wrapping_mul(13).wrapping_add(5);
     }
-    let mut wr = sqe(IORING_OP_WRITE_FIXED, fd, b.addr(SZ), 16384, WR, 2);
+    // SAFETY: `b` outlives the request, awaited below
+    let mut wr = unsafe { IoUringSqe::mem(IORING_OP_WRITE_FIXED, fd, b.addr(SZ), 16384, WR, 2) };
     wr.buf_index = 2;
     let w = one(&mut r, wr);
-    let back = sqe(IORING_OP_READ_FIXED, fd, b.addr(0), 16384, WR, 3);
+    // SAFETY: `b` outlives the request, awaited below
+    let back = unsafe { IoUringSqe::mem(IORING_OP_READ_FIXED, fd, b.addr(0), 16384, WR, 3) };
     let rb = one(&mut r, back);
     let same = b.bytes(0, 16384) == b.bytes(SZ, 16384);
     // Put the pattern back whatever happened
@@ -136,10 +133,12 @@ fn efault() -> R {
     let b = Buf::new(2 * SZ)?;
     let mut r = ring_with(&b)?;
     // Placed by index, never touching a device: any fd will do
-    let mut s = sqe(IORING_OP_READ_FIXED, 0, b.addr(SZ - 100), 4096, 0, 1);
+    // SAFETY: `b` outlives the request, awaited below
+    let mut s = unsafe { IoUringSqe::mem(IORING_OP_READ_FIXED, 0, b.addr(SZ - 100), 4096, 0, 1) };
     let n = one(&mut r, s)?;
     check(b"past the end", i64::from(n) == EFAULT, i64::from(n))?;
-    s.addr = b.addr(SZ);
+    // SAFETY: as above
+    s = unsafe { IoUringSqe::mem(IORING_OP_READ_FIXED, 0, b.addr(SZ), 4096, 0, 1) };
     s.buf_index = 1;
     let n = one(&mut r, s)?;
     check(b"empty slot", i64::from(n) == EFAULT, i64::from(n))?;
@@ -153,15 +152,15 @@ fn reg_errors() -> R {
     let r = Ring::simple(4).map_err(|e| (&b"ring"[..], e))?;
     let n = register(&r, &[]);
     check(b"none", n == EINVAL, n)?;
-    let n = register(&r, &[iov(b.addr(0), 1 << 31)]);
+    let n = register(&r, &[buf(b.addr(0), 1 << 31)]);
     check(b"past 1 GiB", n == EFAULT, n)?;
-    let n = register(&r, &[iov(0, 4096)]);
+    let n = register(&r, &[buf(0, 4096)]);
     check(b"null base", n == EFAULT, n)?;
-    let n = register(&r, &[iov(b.addr(0), SZ)]);
+    let n = register(&r, &[buf(b.addr(0), SZ)]);
     check(b"register", n == 0, n)?;
-    let n = register(&r, &[iov(b.addr(0), SZ)]);
+    let n = register(&r, &[buf(b.addr(0), SZ)]);
     check(b"twice", n == EBUSY, n)?;
-    let unreg = || sys_io_uring_register(r.fd as u32, IORING_UNREGISTER_BUFFERS, 0, 0);
+    let unreg = || sys_io_uring_unregister_buffers(r.fd as u32);
     let n = unreg();
     check(b"unregister", n == 0, n)?;
     let n = unreg();
@@ -196,9 +195,9 @@ fn reg_file_map(p1: &BlkDev) -> R {
 /// buffer unregistered again on success
 fn register_one(addr: u64, len: usize) -> Result<i64, (&'static [u8], i64)> {
     let r = Ring::simple(4).map_err(|e| (&b"ring"[..], e))?;
-    let n = register(&r, &[iov(addr, len)]);
+    let n = register(&r, &[buf(addr, len)]);
     if n == 0 {
-        sys_io_uring_register(r.fd as u32, IORING_UNREGISTER_BUFFERS, 0, 0);
+        sys_io_uring_unregister_buffers(r.fd as u32);
     }
     Ok(n)
 }
@@ -238,10 +237,10 @@ fn memlock_child() -> i64 {
         return 2;
     }
     let Ok(r) = Ring::simple(4) else { return 3 };
-    if register(&r, &[iov(b.addr(0), 4 * SZ)]) != ENOMEM {
+    if register(&r, &[buf(b.addr(0), 4 * SZ)]) != ENOMEM {
         return 4;
     }
-    if register(&r, &[iov(b.addr(0), 16384)]) != 0 {
+    if register(&r, &[buf(b.addr(0), 16384)]) != 0 {
         return 5;
     }
     0
@@ -315,17 +314,17 @@ fn memlock_failnth_child() -> i64 {
         return 4;
     }
     // Two pages charged, two left: three more do not fit
-    if register(&r, &[iov(b.addr(0), 3 * 4096)]) != ENOMEM {
+    if register(&r, &[buf(b.addr(0), 3 * 4096)]) != ENOMEM {
         return 5;
     }
     let mut unreg = |_: i64| {
-        sys_io_uring_register(r.fd as u32, IORING_UNREGISTER_BUFFERS, 0, 0);
+        sys_io_uring_unregister_buffers(r.fd as u32);
     };
-    each_failure(&mut || register(&r, &[iov(b.addr(0), 4096)]), &mut unreg);
-    if register(&r, &[iov(b.addr(0), 3 * 4096)]) != ENOMEM {
+    each_failure(&mut || register(&r, &[buf(b.addr(0), 4096)]), &mut unreg);
+    if register(&r, &[buf(b.addr(0), 3 * 4096)]) != ENOMEM {
         return 6;
     }
-    if register(&r, &[iov(b.addr(0), 4096)]) != 0 {
+    if register(&r, &[buf(b.addr(0), 4096)]) != 0 {
         return 7;
     }
     0

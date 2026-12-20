@@ -17,7 +17,7 @@ pub fn run_tests() {
 /// Test io_uring_setup with valid parameters
 fn test_io_uring_setup_basic() {
     let mut params = IoUringParams::default();
-    let fd = sys_io_uring_setup(8, &mut params as *mut IoUringParams);
+    let fd = sys_io_uring_setup(8, &mut params);
     if fd < 0 {
         fail_num(b"IO_URING_SETUP:FAIL: returned ", fd);
         return;
@@ -36,7 +36,7 @@ fn test_io_uring_setup_basic() {
 /// Test io_uring_setup rejects 0 entries
 fn test_io_uring_setup_einval_zero() {
     let mut params = IoUringParams::default();
-    let fd = sys_io_uring_setup(0, &mut params as *mut IoUringParams);
+    let fd = sys_io_uring_setup(0, &mut params);
 
     // Should return -EINVAL (-22)
     if fd == -22 {
@@ -53,7 +53,7 @@ fn test_io_uring_setup_einval_zero() {
 /// (Linux io_uring_fill_params: roundup_pow_of_two)
 fn test_io_uring_setup_round_non_pow2() {
     let mut params = IoUringParams::default();
-    let fd = sys_io_uring_setup(5, &mut params as *mut IoUringParams);
+    let fd = sys_io_uring_setup(5, &mut params);
     if fd >= 0 && params.sq_entries == 8 && params.cq_entries == 16 {
         pass(b"IO_URING_SETUP_ROUND_POW2");
     } else {
@@ -74,7 +74,7 @@ fn test_io_uring_setup_clamp() {
     params.flags = IORING_SETUP_CLAMP;
 
     // 5 should be rounded up to 8 with CLAMP flag
-    let fd = sys_io_uring_setup(5, &mut params as *mut IoUringParams);
+    let fd = sys_io_uring_setup(5, &mut params);
     if fd < 0 {
         fail_num(b"IO_URING_SETUP_CLAMP:FAIL: returned ", fd);
         return;
@@ -97,7 +97,7 @@ fn test_io_uring_setup_clamp() {
 /// Test io_uring_setup fills in params correctly
 fn test_io_uring_setup_params_filled() {
     let mut params = IoUringParams::default();
-    let fd = sys_io_uring_setup(16, &mut params as *mut IoUringParams);
+    let fd = sys_io_uring_setup(16, &mut params);
     if fd < 0 {
         fail_num(b"IO_URING_PARAMS:FAIL: setup returned ", fd);
         return;

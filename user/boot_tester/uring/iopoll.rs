@@ -10,11 +10,12 @@
 //!   flight, never asking for their CQEs, is reaped (its exit polls them:
 //!   Linux io_uring_cancel_generic -> io_iopoll_try_reap_events)
 
+use super::Ring;
 use super::dio::{Buf, is_pat, open};
-use super::{Ring, sqe};
 use crate::harness::{R, check, report_r};
 use crate::helpers::msleep;
 use crate::helpers::{BlkDev, find_blkdev};
+use hk_syscall::IoUringSqe;
 use hk_syscall::{
     IORING_OP_FSYNC, IORING_OP_NOP, IORING_OP_READ, IORING_SETUP_IOPOLL, IoUringParams, O_RDONLY,
     sys_close, sys_exit, sys_fork, sys_kill, sys_memfd_create, sys_wait4,
@@ -44,14 +45,17 @@ fn exit_child(d: &BlkDev) -> u64 {
     let Ok(mut r) = ring(16) else { return 2 };
     let Ok(b) = Buf::new(16 * 4096) else { return 3 };
     for i in 0..16u64 {
-        r.push(sqe(
-            IORING_OP_READ,
-            fd,
-            b.addr(i as usize * 4096),
-            4096,
-            i * 4096,
-            i,
-        ));
+        // SAFETY: `b` outlives the request, awaited below
+        r.push(unsafe {
+            IoUringSqe::mem(
+                IORING_OP_READ,
+                fd,
+                b.addr(i as usize * 4096),
+                4096,
+                i * 4096,
+                i,
+            )
+        });
     }
     if r.enter(16, 0, 0) != 16 {
         return 4;
@@ -102,14 +106,17 @@ fn iopoll_read_in(fd: i32) -> R {
     let b = Buf::new(N as usize * 4096)?;
     for i in 0..N {
         let off = 3 * (1 << 20) + u64::from(i) * 12288;
-        r.push(sqe(
-            IORING_OP_READ,
-            fd,
-            b.addr(i as usize * 4096),
-            4096,
-            off,
-            u64::from(i),
-        ));
+        // SAFETY: `b` outlives the request, awaited below
+        r.push(unsafe {
+            IoUringSqe::mem(
+                IORING_OP_READ,
+                fd,
+                b.addr(i as usize * 4096),
+                4096,
+                off,
+                u64::from(i),
+            )
+        });
     }
     let n = r.enter(N, 0, 0);
     check(b"submit", n == i64::from(N), n)?;
@@ -134,7 +141,7 @@ fn iopoll_read_in(fd: i32) -> R {
 
 fn iopoll_ops() -> R {
     let mut r = ring(4)?;
-    r.push(sqe(IORING_OP_NOP, -1, 0, 0, 0, 1));
+    r.push(IoUringSqe::new(IORING_OP_NOP, -1, 1));
     let n = r.submit_wait(1, 1);
     check(b"nop enter", n == 1, n)?;
     let c = r.pop().ok_or((&b"no nop cqe"[..], 0))?;
@@ -142,17 +149,11 @@ fn iopoll_ops() -> R {
     let m = sys_memfd_create(c"p", 0);
     check(b"memfd", m >= 0, m)?;
     let mut buf = [0u8; 16];
-    r.push(sqe(
-        IORING_OP_READ,
-        m as i32,
-        buf.as_mut_ptr() as u64,
-        16,
-        0,
-        2,
-    ));
+    // SAFETY: `buf` outlives the request, awaited below
+    r.push(unsafe { IoUringSqe::mem(IORING_OP_READ, m as i32, buf.as_mut_ptr() as u64, 16, 0, 2) });
     let n = r.submit_wait(1, 1);
     let c = r.pop();
-    r.push(sqe(IORING_OP_FSYNC, m as i32, 0, 0, 0, 3));
+    r.push(IoUringSqe::new(IORING_OP_FSYNC, m as i32, 3));
     let n2 = r.submit_wait(1, 1);
     let c2 = r.pop();
     sys_close(m as u64);

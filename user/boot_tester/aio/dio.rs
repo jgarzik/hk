@@ -30,13 +30,14 @@ use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev};
 use crate::uring::dio::{Buf, is_pat, open, pat};
 use core::ffi::CStr;
-use hk_syscall::{
-    IoVec, O_CREAT, O_RDONLY, O_TRUNC, sys_eventfd2, sys_mkdir, sys_mount, sys_pread64, sys_read,
-    sys_rmdir, sys_umount2, sys_unlink,
-};
+use hk_syscall::{IoIn, IoUringSqe};
 use hk_syscall::{
     MAP_SHARED, PROT_READ, PROT_WRITE, sys_exit, sys_fork, sys_kill, sys_mmap, sys_pwrite64,
     sys_wait4,
+};
+use hk_syscall::{
+    O_CREAT, O_RDONLY, O_TRUNC, sys_eventfd2, sys_mkdir, sys_mount, sys_pread64, sys_read,
+    sys_rmdir, sys_umount2, sys_unlink,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
@@ -85,7 +86,7 @@ fn check_events(ev: &[IoEvent], cbs: &[Iocb], want: i64, seen: &mut [bool]) -> R
 /// Submit `cbs` at once, reap half by io_getevents and half from the
 /// ring, all with res `want`
 fn run_all(c: &Ctx, cbs: &[Iocb], want: i64) -> R {
-    let ptrs: [*const Iocb; QD] = core::array::from_fn(|i| &cbs[i] as *const Iocb);
+    let ptrs: [&Iocb; QD] = core::array::from_fn(|i| &cbs[i]);
     let n = c.submit(&ptrs[..cbs.len()]);
     check(b"io_submit", n == cbs.len() as i64, n)?;
     let mut ev = [IoEvent::default(); QD];
@@ -103,14 +104,17 @@ fn rw(d: &BlkDev) -> R {
         let c = Ctx::new(64)?;
         let mut b = Buf::new(QD * PAGE)?;
         let cbs: [Iocb; QD] = core::array::from_fn(|i| {
-            iocb(
-                IOCB_CMD_PREAD,
-                fd,
-                b.addr(i * PAGE),
-                PAGE as u64,
-                rd_off(i) as i64,
-                i as u64,
-            )
+            // SAFETY: `b` outlives the request, awaited below
+            unsafe {
+                Iocb::mem(
+                    IOCB_CMD_PREAD,
+                    fd,
+                    b.addr(i * PAGE),
+                    PAGE as u64,
+                    rd_off(i) as i64,
+                    i as u64,
+                )
+            }
         });
         run_all(&c, &cbs, PAGE as i64)?;
         for i in 0..QD {
@@ -126,26 +130,32 @@ fn rw(d: &BlkDev) -> R {
         }
         let at = |i: usize| (WR + (i * PAGE) as u64) as i64;
         let cbs: [Iocb; QD] = core::array::from_fn(|i| {
-            iocb(
-                IOCB_CMD_PWRITE,
-                fd,
-                b.addr(i * PAGE),
-                PAGE as u64,
-                at(i),
-                i as u64,
-            )
+            // SAFETY: `b` outlives the request, awaited below
+            unsafe {
+                Iocb::mem(
+                    IOCB_CMD_PWRITE,
+                    fd,
+                    b.addr(i * PAGE),
+                    PAGE as u64,
+                    at(i),
+                    i as u64,
+                )
+            }
         });
         run_all(&c, &cbs, PAGE as i64)?;
         let mut back = Buf::new(QD * PAGE)?;
         let cbs: [Iocb; QD] = core::array::from_fn(|i| {
-            iocb(
-                IOCB_CMD_PREAD,
-                fd,
-                back.addr(i * PAGE),
-                PAGE as u64,
-                at(i),
-                i as u64,
-            )
+            // SAFETY: `back` outlives the request, awaited below
+            unsafe {
+                Iocb::mem(
+                    IOCB_CMD_PREAD,
+                    fd,
+                    back.addr(i * PAGE),
+                    PAGE as u64,
+                    at(i),
+                    i as u64,
+                )
+            }
         });
         run_all(&c, &cbs, PAGE as i64)?;
         for i in 0..QD {
@@ -159,27 +169,23 @@ fn rw(d: &BlkDev) -> R {
         for (k, v) in b.bytes_mut(0, QD * PAGE).iter_mut().enumerate() {
             *v = pat(WR + k as u64);
         }
-        let iov: [[IoVec; 2]; QD] = core::array::from_fn(|i| {
-            [
-                IoVec {
-                    iov_base: b.addr(i * PAGE) as *mut u8,
-                    iov_len: 1024,
-                },
-                IoVec {
-                    iov_base: b.addr(i * PAGE + 1024) as *mut u8,
-                    iov_len: 3072,
-                },
-            ]
+        let mut pages = b.bytes(0, QD * PAGE).chunks_exact(PAGE);
+        let iov: [[IoIn; 2]; QD] = core::array::from_fn(|_| {
+            let (a, b) = pages.next().expect("QD pages").split_at(1024);
+            [IoIn::new(a), IoIn::new(b)]
         });
         let cbs: [Iocb; QD] = core::array::from_fn(|i| {
-            iocb(
-                IOCB_CMD_PWRITEV,
-                fd,
-                iov[i].as_ptr() as u64,
-                2,
-                at(i),
-                i as u64,
-            )
+            // SAFETY: `iov` and its buffers outlive the request, awaited below
+            unsafe {
+                Iocb::mem(
+                    IOCB_CMD_PWRITEV,
+                    fd,
+                    iov[i].as_ptr() as u64,
+                    2,
+                    at(i),
+                    i as u64,
+                )
+            }
         });
         run_all(&c, &cbs, PAGE as i64)?;
         let n = sys_pread64(fd, back.bytes_mut(0, QD * PAGE), WR as i64);
@@ -197,19 +203,13 @@ fn resfd(d: &BlkDev) -> R {
         check(b"eventfd", efd >= 0, efd)?;
         let c = Ctx::new(16)?;
         let b = Buf::new(8 * PAGE)?;
-        let cbs: [Iocb; 8] = core::array::from_fn(|i| Iocb {
-            flags: IOCB_FLAG_RESFD,
-            resfd: efd as u32,
-            ..iocb(
-                IOCB_CMD_PREAD,
-                fd,
-                b.addr(i * PAGE),
-                PAGE as u64,
-                rd_off(i) as i64,
-                i as u64,
-            )
+        let cbs: [Iocb; 8] = core::array::from_fn(|i| {
+            let (at, off) = (b.addr(i * PAGE), rd_off(i) as i64);
+            // SAFETY: `b` outlives the requests, awaited below
+            let cb = unsafe { Iocb::mem(IOCB_CMD_PREAD, fd, at, PAGE as u64, off, i as u64) };
+            cb.notify(efd as i32)
         });
-        let ptrs: [*const Iocb; 8] = core::array::from_fn(|i| &cbs[i] as *const Iocb);
+        let ptrs: [&Iocb; 8] = core::array::from_fn(|i| &cbs[i]);
         let n = c.submit(&ptrs);
         check(b"io_submit", n == 8, n)?;
         let mut ev = [IoEvent::default(); 8];
@@ -219,12 +219,8 @@ fn resfd(d: &BlkDev) -> R {
         check(b"eventfd read", r == 8, r)?;
         check(b"eventfd count", v == 8, v as i64)?;
         // RESFD naming no eventfd
-        let bad = Iocb {
-            flags: IOCB_FLAG_RESFD,
-            resfd: fd as u32,
-            ..cbs[0]
-        };
-        let n = c.submit(&[&bad as *const Iocb]);
+        let bad = cbs[0].clone().notify(fd);
+        let n = c.submit(&[&bad]);
         check(b"resfd not eventfd", n == EINVAL, n)
     })();
     if efd >= 0 {
@@ -269,14 +265,17 @@ fn redirty(d: &BlkDev) -> R {
             let c = Ctx::new(8)?;
             let mut b = Buf::new(PAGE)?;
             b.bytes_mut(0, PAGE).fill(0x5a);
-            let cb = iocb(
-                IOCB_CMD_PWRITE,
-                fd,
-                b.addr(0),
-                PAGE as u64,
-                RD_PAGE as i64,
-                1,
-            );
+            // SAFETY: `b` outlives the request, awaited below
+            let cb = unsafe {
+                Iocb::mem(
+                    IOCB_CMD_PWRITE,
+                    fd,
+                    b.addr(0),
+                    PAGE as u64,
+                    RD_PAGE as i64,
+                    1,
+                )
+            };
             let mut ev = [IoEvent::default(); 1];
             for _ in 0..REDIRTY_N {
                 c.submit1(&cb)?;
@@ -345,7 +344,8 @@ fn vfat_io() -> R {
             *v = (k / PAGE) as u8 ^ 0x3c;
         }
         // Extending: done at once (Linux: no async extending write)
-        c.submit1(&iocb(IOCB_CMD_PWRITE, fd, b.addr(0), LEN as u64, 0, 1))?;
+        // SAFETY: `b` outlives the request, awaited below
+        c.submit1(&unsafe { Iocb::mem(IOCB_CMD_PWRITE, fd, b.addr(0), LEN as u64, 0, 1) })?;
         let mut ev = [IoEvent::default(); 16];
         c.get_all(&mut ev[..1])?;
         check(b"extending write", ev[0].res == LEN as i64, ev[0].res)?;
@@ -354,16 +354,19 @@ fn vfat_io() -> R {
             b.bytes_mut(i * PAGE, PAGE).fill(0x80 | i as u8);
         }
         let cbs: [Iocb; 16] = core::array::from_fn(|i| {
-            iocb(
-                IOCB_CMD_PWRITE,
-                fd,
-                b.addr(i * PAGE),
-                PAGE as u64,
-                (i * PAGE) as i64,
-                i as u64,
-            )
+            // SAFETY: `b` outlives the request, awaited below
+            unsafe {
+                Iocb::mem(
+                    IOCB_CMD_PWRITE,
+                    fd,
+                    b.addr(i * PAGE),
+                    PAGE as u64,
+                    (i * PAGE) as i64,
+                    i as u64,
+                )
+            }
         });
-        let ptrs: [*const Iocb; 16] = core::array::from_fn(|i| &cbs[i] as *const Iocb);
+        let ptrs: [&Iocb; 16] = core::array::from_fn(|i| &cbs[i]);
         let n = c.submit(&ptrs);
         check(b"overwrites", n == 16, n)?;
         c.get_all(&mut ev)?;
@@ -375,7 +378,8 @@ fn vfat_io() -> R {
         check(b"mtime 2 s", ns == 0 && st.st_mtime % 2 == 0, ns)?;
         // Read back by AIO
         let mut back = Buf::new(LEN + PAGE)?;
-        c.submit1(&iocb(IOCB_CMD_PREAD, fd, back.addr(0), LEN as u64, 0, 2))?;
+        // SAFETY: `back` outlives the request, awaited below
+        c.submit1(&unsafe { Iocb::mem(IOCB_CMD_PREAD, fd, back.addr(0), LEN as u64, 0, 2) })?;
         c.get_all(&mut ev[..1])?;
         check(b"read", ev[0].res == LEN as i64, ev[0].res)?;
         for i in 0..16 {
@@ -399,17 +403,14 @@ fn vfat_io() -> R {
         });
         check(b"buffered data", ok, 0)?;
         // At the end: 0; misaligned memory: EINVAL
-        c.submit1(&iocb(
-            IOCB_CMD_PREAD,
-            fd,
-            back.addr(0),
-            PAGE as u64,
-            LEN as i64,
-            3,
-        ))?;
+        // SAFETY: `back` outlives the request, awaited below
+        c.submit1(&unsafe {
+            Iocb::mem(IOCB_CMD_PREAD, fd, back.addr(0), PAGE as u64, LEN as i64, 3)
+        })?;
         c.get_all(&mut ev[..1])?;
         check(b"read at end", ev[0].res == 0, ev[0].res)?;
-        c.submit1(&iocb(IOCB_CMD_PREAD, fd, back.addr(1), PAGE as u64, 0, 4))?;
+        // SAFETY: `back` outlives the request, awaited below
+        c.submit1(&unsafe { Iocb::mem(IOCB_CMD_PREAD, fd, back.addr(1), PAGE as u64, 0, 4) })?;
         c.get_all(&mut ev[..1])?;
         check(b"misaligned", ev[0].res == EINVAL, ev[0].res)
     })();
@@ -432,14 +433,17 @@ fn write_rwf(
 ) -> Result<i64, (&'static [u8], i64)> {
     if uring {
         let mut r = crate::uring::Ring::simple(4).map_err(|e| (&b"ring"[..], e))?;
-        let mut q = crate::uring::sqe(
-            hk_syscall::IORING_OP_WRITE,
-            fd,
-            b.addr(0),
-            PAGE as u32,
-            off,
-            1,
-        );
+        // SAFETY: `b` outlives the request, awaited below
+        let mut q = unsafe {
+            IoUringSqe::mem(
+                hk_syscall::IORING_OP_WRITE,
+                fd,
+                b.addr(0),
+                PAGE as u32,
+                off,
+                1,
+            )
+        };
         q.op_flags = rwf as u32;
         r.push(q);
         let n = r.submit_wait(1, 1);
@@ -448,7 +452,8 @@ fn write_rwf(
         return Ok(i64::from(c.res));
     }
     let c = Ctx::new(4)?;
-    let mut cb = iocb(IOCB_CMD_PWRITE, fd, b.addr(0), PAGE as u64, off as i64, 1);
+    // SAFETY: `b` outlives the request, awaited below
+    let mut cb = unsafe { Iocb::mem(IOCB_CMD_PWRITE, fd, b.addr(0), PAGE as u64, off as i64, 1) };
     cb.rw_flags = rwf;
     c.submit1(&cb)?;
     let mut ev = [IoEvent::default(); 1];
@@ -545,7 +550,8 @@ fn cache_round(
     check(b"open buffered", bfd >= 0, bfd)?;
     let mut one = Buf::new(PAGE)?;
     let r = (|| {
-        c.submit1(&iocb(IOCB_CMD_PWRITE, fd, b.addr(0), len as u64, 0, 1))?;
+        // SAFETY: `b` outlives the request, awaited below
+        c.submit1(&unsafe { Iocb::mem(IOCB_CMD_PWRITE, fd, b.addr(0), len as u64, 0, 1) })?;
         // Often while the write is in flight: caches the old data
         sys_pread64(bfd as i32, one.bytes_mut(0, PAGE), (len - PAGE) as i64);
         // The race won: read before the write's event, the old data

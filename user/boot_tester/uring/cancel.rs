@@ -8,11 +8,10 @@
 //!   (CVE-2026-99796 is about its cost: one pass over the pending
 //!   requests)
 
-use super::{Ring, sqe};
+use super::Ring;
 use crate::harness::{R, check, report_r};
-use hk_syscall::{
-    IORING_ENTER_GETEVENTS, IORING_OP_ASYNC_CANCEL, IORING_OP_POLL_ADD, sys_close, sys_eventfd2,
-};
+use hk_syscall::IoUringSqe;
+use hk_syscall::{IORING_ENTER_GETEVENTS, IORING_OP_POLL_ADD, sys_close, sys_eventfd2};
 
 const ENOENT: i32 = -2;
 const ECANCELED: i32 = -125;
@@ -32,7 +31,7 @@ pub fn run_tests() {
 /// Cancel `target` with `flags`: the cancel's result, and the number
 /// of `target`'s polls that ended ECANCELED; None for any other CQE
 fn cancel(r: &mut Ring, target: u64, flags: u32, polls: u32) -> Option<(i32, u32)> {
-    let mut c = sqe(IORING_OP_ASYNC_CANCEL, -1, target, 0, 0, C);
+    let mut c = IoUringSqe::cancel(target, C);
     c.op_flags = flags;
     r.push(c);
     r.enter(1, polls + 1, IORING_ENTER_GETEVENTS);
@@ -52,12 +51,9 @@ fn cancel_all() -> R {
     let fd = sys_eventfd2(0, 0);
     check(b"eventfd", fd >= 0, fd)?;
     for i in 0..2 * N {
-        let mut p = sqe(
+        let mut p = IoUringSqe::new(
             IORING_OP_POLL_ADD,
             fd as i32,
-            0,
-            0,
-            0,
             if i % 2 == 0 { A } else { B },
         );
         p.op_flags = POLLIN;

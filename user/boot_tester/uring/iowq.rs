@@ -19,19 +19,20 @@
 //!   submission (Linux io_prep_async_work's req->creds): after a drop to
 //!   an unprivileged uid, an openat of a 0600 root file is EACCES
 
+use super::Ring;
 use super::dio::Buf;
 use super::wait::now_ms;
-use super::{Ring, sqe};
 use crate::harness::{R, check, report_r};
 use crate::helpers::{msleep, read_file};
 use core::ffi::CStr;
+use hk_syscall::GeteventsArg;
 use hk_syscall::{
     AT_FDCWD, IORING_ENTER_GETEVENTS, IORING_OP_NOP, IORING_OP_OPENAT, IORING_OP_READ,
-    IORING_OP_READ_FIXED, IORING_REGISTER_BUFFERS, IoVec, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE,
-    O_CREAT, O_RDONLY, O_WRONLY, PROT_READ, PROT_WRITE, sys_close, sys_exit, sys_fchmod, sys_fork,
-    sys_io_uring_register, sys_kill, sys_memfd_create, sys_mmap, sys_openat, sys_pipe2,
-    sys_setresuid, sys_unlink, sys_wait4, sys_write,
+    IORING_OP_READ_FIXED, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, O_CREAT, O_RDONLY, O_WRONLY,
+    PROT_READ, PROT_WRITE, sys_close, sys_exit, sys_fchmod, sys_fork, sys_kill, sys_memfd_create,
+    sys_mmap, sys_openat, sys_pipe2, sys_setresuid, sys_unlink, sys_wait4, sys_write,
 };
+use hk_syscall::{IoUringSqe, RegBuf, sys_io_uring_register_buffers};
 
 const IOSQE_IO_DRAIN: u8 = 1 << 1;
 const IOSQE_IO_LINK: u8 = 1 << 2;
@@ -84,15 +85,11 @@ fn wait(r: &Ring, n: u32) -> i64 {
         tv_sec: 2,
         tv_nsec: 0,
     };
-    let arg = [0u64, 0, &ts as *const hk_syscall::Timespec as u64];
-    hk_syscall::sys_io_uring_enter(
-        r.fd as u32,
-        0,
-        n,
-        IORING_ENTER_GETEVENTS | hk_syscall::IORING_ENTER_EXT_ARG,
-        arg.as_ptr() as u64,
-        24,
-    )
+    let arg = GeteventsArg {
+        ts: Some(&ts),
+        ..GeteventsArg::default()
+    };
+    r.enter_arg(0, n, IORING_ENTER_GETEVENTS, Some(&arg))
 }
 
 /// Submit what is queued; how long io_uring_enter took (ms)
@@ -109,14 +106,10 @@ fn punt_pipe() -> R {
     let res = (|| {
         let mut r = Ring::simple(4).map_err(|e| (&b"ring"[..], e))?;
         let mut buf = [0u8; 16];
-        r.push(sqe(
-            IORING_OP_READ,
-            rd,
-            buf.as_mut_ptr() as u64,
-            16,
-            u64::MAX,
-            1,
-        ));
+        // SAFETY: `buf` outlives the request, awaited below
+        r.push(unsafe {
+            IoUringSqe::mem(IORING_OP_READ, rd, buf.as_mut_ptr() as u64, 16, u64::MAX, 1)
+        });
         let pid = writer(wr, 300, b"hello")?;
         let dt = submit_timed(&r, 1)?;
         let early = r.pop();
@@ -157,7 +150,9 @@ fn async_child(rd: i32, wr: i32) -> u64 {
     let Ok(mut r) = Ring::simple(4) else { return 1 };
     let before = threads();
     let mut buf = [0u8; 8];
-    let mut s = sqe(IORING_OP_READ, rd, buf.as_mut_ptr() as u64, 8, u64::MAX, 1);
+    // SAFETY: `buf` outlives the request, awaited below
+    let mut s =
+        unsafe { IoUringSqe::mem(IORING_OP_READ, rd, buf.as_mut_ptr() as u64, 8, u64::MAX, 1) };
     s.flags = IOSQE_ASYNC;
     r.push(s);
     if r.enter(1, 0, 0) != 1 {
@@ -197,14 +192,8 @@ fn async_worker() -> R {
 fn exit_child(rd: i32) -> u64 {
     let Ok(mut r) = Ring::simple(4) else { return 1 };
     let mut buf = [0u8; 8];
-    r.push(sqe(
-        IORING_OP_READ,
-        rd,
-        buf.as_mut_ptr() as u64,
-        8,
-        u64::MAX,
-        1,
-    ));
+    // SAFETY: `buf` outlives the request: the process exits from here
+    r.push(unsafe { IoUringSqe::mem(IORING_OP_READ, rd, buf.as_mut_ptr() as u64, 8, u64::MAX, 1) });
     if r.enter(1, 0, 0) != 1 {
         return 2;
     }
@@ -241,15 +230,11 @@ fn drain() -> R {
     let res = (|| {
         let mut r = Ring::simple(4).map_err(|e| (&b"ring"[..], e))?;
         let mut buf = [0u8; 8];
-        r.push(sqe(
-            IORING_OP_READ,
-            rd,
-            buf.as_mut_ptr() as u64,
-            8,
-            u64::MAX,
-            1,
-        ));
-        let mut d = sqe(IORING_OP_NOP, -1, 0, 0, 0, 2);
+        // SAFETY: `buf` outlives the request, awaited below
+        r.push(unsafe {
+            IoUringSqe::mem(IORING_OP_READ, rd, buf.as_mut_ptr() as u64, 8, u64::MAX, 1)
+        });
+        let mut d = IoUringSqe::new(IORING_OP_NOP, -1, 2);
         d.flags = IOSQE_IO_DRAIN;
         r.push(d);
         let pid = writer(wr, 300, b"y")?;
@@ -284,10 +269,12 @@ fn link() -> R {
         let mut r = Ring::simple(4).map_err(|e| (&b"ring"[..], e))?;
         let mut buf = [0u8; 8];
         // One byte asked: not short (a short read breaks the chain)
-        let mut a = sqe(IORING_OP_READ, rd, buf.as_mut_ptr() as u64, 1, u64::MAX, 1);
+        // SAFETY: `buf` outlives the request, awaited below
+        let mut a =
+            unsafe { IoUringSqe::mem(IORING_OP_READ, rd, buf.as_mut_ptr() as u64, 1, u64::MAX, 1) };
         a.flags = IOSQE_IO_LINK;
         r.push(a);
-        r.push(sqe(IORING_OP_NOP, -1, 0, 0, 0, 2));
+        r.push(IoUringSqe::new(IORING_OP_NOP, -1, 2));
         let pid = writer(wr, 300, b"z")?;
         let dt = submit_timed(&r, 2)?;
         let n = wait(&r, 2);
@@ -323,16 +310,11 @@ fn fixed_pages() -> R {
         let mut r = Ring::simple(4).map_err(|e| (&b"ring"[..], e))?;
         let mut b = Buf::new(4096)?;
         b.bytes_mut(0, 4096).fill(1);
-        let iov = IoVec {
-            iov_base: b.addr(0) as *mut u8,
-            iov_len: 4096,
+        let all = RegBuf {
+            base: b.addr(0),
+            len: 4096,
         };
-        let n = sys_io_uring_register(
-            r.fd as u32,
-            IORING_REGISTER_BUFFERS,
-            &iov as *const _ as u64,
-            1,
-        );
+        let n = sys_io_uring_register_buffers(r.fd as u32, &[all]);
         check(b"register", n == 0, n)?;
         // New pages at the buffer's address; the registered ones stay
         // pinned, unmapped
@@ -345,7 +327,8 @@ fn fixed_pages() -> R {
             0,
         );
         check(b"remap", p as u64 == b.addr(0), p)?;
-        r.push(sqe(IORING_OP_READ_FIXED, fd, b.addr(0), 4096, 0, 1));
+        // SAFETY: `b` outlives the request, awaited below
+        r.push(unsafe { IoUringSqe::mem(IORING_OP_READ_FIXED, fd, b.addr(0), 4096, 0, 1) });
         let k = r.submit_wait(1, 1);
         check(b"enter", k == 1, k)?;
         let c = r.pop().ok_or((&b"no cqe"[..], 0))?;
@@ -365,7 +348,9 @@ const CRED_ROOT: &CStr = c"/tmp/uring_cred_root";
 
 /// An IOSQE_ASYNC openat of `path` read-only through `r`: its result
 fn async_open(r: &mut Ring, path: &CStr, ud: u64) -> i64 {
-    let mut s = sqe(IORING_OP_OPENAT, AT_FDCWD, path.as_ptr() as u64, 0, 0, ud);
+    // SAFETY: `path` outlives the request, awaited below
+    let mut s =
+        unsafe { IoUringSqe::mem(IORING_OP_OPENAT, AT_FDCWD, path.as_ptr() as u64, 0, 0, ud) };
     s.op_flags = O_RDONLY;
     s.flags = IOSQE_ASYNC;
     r.push(s);

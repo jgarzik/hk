@@ -45,19 +45,22 @@ pub fn run_tests() {
 }
 
 /// Submit `N` 1 MiB reads of vda3's first `N` MiB... wrapped at 7 MiB,
-/// into `b`
+/// into `b`, which the caller keeps until they are over
 fn reads(c: &Ctx, fd: i32, b: &Buf, cbs: &mut [Iocb; N]) -> R {
     for (i, cb) in cbs.iter_mut().enumerate() {
-        *cb = iocb(
-            IOCB_CMD_PREAD,
-            fd,
-            b.addr(i * MIB),
-            MIB as u64,
-            ((i % 7) * MIB) as i64,
-            i as u64,
-        );
+        // SAFETY: the callers keep `b` until the requests are over
+        *cb = unsafe {
+            Iocb::mem(
+                IOCB_CMD_PREAD,
+                fd,
+                b.addr(i * MIB),
+                MIB as u64,
+                ((i % 7) * MIB) as i64,
+                i as u64,
+            )
+        };
     }
-    let ptrs: [*const Iocb; N] = core::array::from_fn(|i| &cbs[i] as *const Iocb);
+    let ptrs: [&Iocb; N] = core::array::from_fn(|i| &cbs[i]);
     let n = c.submit(&ptrs);
     check(b"io_submit", n == N as i64, n)
 }
@@ -68,9 +71,10 @@ fn destroy(d: &BlkDev) -> R {
         let base = sysctl(b"aio-nr");
         let c = Ctx::new(64)?;
         let b = Buf::new(N * MIB)?;
-        let mut cbs = [Iocb::default(); N];
+        let mut cbs = core::array::from_fn(|_| Iocb::default());
         reads(&c, fd, &b, &mut cbs)?;
-        let r = sys_io_destroy(c.0);
+        // SAFETY: `c` is not used again
+        let r = unsafe { sys_io_destroy(c.0) };
         c.forget();
         check(b"io_destroy", r == 0, r)?;
         for i in 0..N {
@@ -96,7 +100,7 @@ fn close_inflight(d: &BlkDev) -> R {
     }
     let c = Ctx::new(64)?;
     let b = Buf::new(N * MIB)?;
-    let mut cbs = [Iocb::default(); N];
+    let mut cbs = core::array::from_fn(|_| Iocb::default());
     let r = reads(&c, fd, &b, &mut cbs);
     sys_close(fd as u64);
     r?;
@@ -129,7 +133,7 @@ fn exit_child(d: &BlkDev) -> u64 {
     };
     let Ok(c) = Ctx::new(64) else { return 2 };
     let Ok(b) = Buf::new(N * MIB) else { return 3 };
-    let mut cbs = [Iocb::default(); N];
+    let mut cbs = core::array::from_fn(|_| Iocb::default());
     if reads(&c, fd, &b, &mut cbs).is_err() {
         return 4;
     }
@@ -169,10 +173,11 @@ fn fork_child(id: u64, len: u64, inherit: bool) -> u64 {
     if !inherit && m != ENOMEM {
         return 1;
     }
-    if sys_io_submit(id, 0, core::ptr::null()) != EINVAL {
+    if sys_io_submit(id, &[]) != EINVAL {
         return 2;
     }
-    if sys_io_destroy(id) != EINVAL {
+    // SAFETY: no context of this process
+    if unsafe { sys_io_destroy(id) } != EINVAL {
         return 3;
     }
     // An inherited ring: moving it is no move of a context (Linux
@@ -217,7 +222,8 @@ fn fork() -> R {
     check(b"child", st >> 8 == 0, i64::from(st >> 8))?;
     let fd = tmp_file(FORKFILE)?;
     let r = (|| {
-        c.submit1(&iocb(IOCB_CMD_PWRITE, fd, b"ab".as_ptr() as u64, 2, 0, 1))?;
+        // SAFETY: the constant outlives the request, awaited below
+        c.submit1(&unsafe { Iocb::mem(IOCB_CMD_PWRITE, fd, b"ab".as_ptr() as u64, 2, 0, 1) })?;
         let mut ev = [IoEvent::default(); 1];
         c.get_all(&mut ev)?;
         check(b"parent's context", ev[0].res == 2, ev[0].res)
