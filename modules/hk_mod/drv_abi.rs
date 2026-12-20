@@ -660,6 +660,15 @@ pub struct HkNetDevOps {
     pub features: u64,
     /// The device filters by a list of unicast addresses
     pub unicast_filter: bool,
+    /// Set the speed and duplex a virtual device tells (Linux
+    /// ->set_link_ksettings)
+    pub set_link: Option<unsafe extern "C" fn(ctx: *mut c_void, speed: u32, duplex: u8) -> i32>,
+    /// Set the ring sizes, which are not above the maxima (Linux
+    /// ->set_ringparam)
+    pub set_ring: Option<unsafe extern "C" fn(ctx: *mut c_void, rx: u32, tx: u32) -> i32>,
+    /// Set the number of queue pairs, from 1 to the maximum (Linux
+    /// ->set_channels)
+    pub set_channels: Option<unsafe extern "C" fn(ctx: *mut c_void, combined: u32) -> i32>,
 }
 
 #[repr(C)]
@@ -1426,7 +1435,7 @@ mod tests {
         assert_eq!(offset_of!(HkEthtoolInfo, speed), 40);
         assert_eq!(offset_of!(HkEthtoolInfo, ring), 52);
         assert_eq!(offset_of!(HkEthtoolInfo, channels), 68);
-        assert_eq!(size_of::<HkNetDevOps>(), 88);
+        assert_eq!(size_of::<HkNetDevOps>(), 112);
         assert_eq!(size_of::<HkSkbTx>(), 24);
         assert_eq!(offset_of!(HkSkbTx, gso_type), 18);
         assert_eq!(size_of::<HkDmaSeg>(), 16);

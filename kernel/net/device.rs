@@ -192,6 +192,13 @@ pub trait NetDeviceOps: Send + Sync {
     fn ethtool_info(&self) -> crate::net::ethtool::EthtoolInfo {
         crate::net::ethtool::EthtoolInfo::default()
     }
+
+    /// Change one of the things `ethtool_info` has in `set` (Linux
+    /// ethtool_ops' set_link_ksettings, set_ringparam, set_channels),
+    /// under RTNL
+    fn ethtool_set(&self, _set: &crate::net::ethtool::set::EthtoolSet) -> Result<(), KernelError> {
+        Err(KernelError::OperationNotSupported)
+    }
 }
 
 /// Network device statistics, per CPU (Linux pcpu_sw_netstats summed by
@@ -804,6 +811,15 @@ impl NetDevice {
     /// Ethtool metadata for this device
     pub fn ethtool_info(&self) -> crate::net::ethtool::EthtoolInfo {
         self.ops().map(|ops| ops.ethtool_info()).unwrap_or_default()
+    }
+
+    /// Have the driver change its settings
+    pub fn ethtool_set(
+        &self,
+        _rtnl: &crate::net::rtnl::RtnlGuard,
+        set: &crate::net::ethtool::set::EthtoolSet,
+    ) -> Result<(), KernelError> {
+        self.ops().ok_or(KernelError::NoDevice)?.ethtool_set(set)
     }
 
     /// Get MAC address

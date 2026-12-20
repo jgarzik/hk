@@ -826,6 +826,9 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
         max_mtu: 1500,
         features: HK_NETIF_F_SG | HK_NETIF_F_HW_CSUM | HK_NETIF_F_TSO,
         unicast_filter: false,
+        set_link: None,
+        set_ring: None,
+        set_channels: None,
     };
     // SAFETY: `ops` callbacks match `E1000`; `register_raw` drops `ctx` on failure.
     let netdev = match unsafe {

@@ -31,6 +31,7 @@ use crate::net::dev::{
     napi_schedule, netif_napi_add, netif_napi_del,
 };
 use crate::net::device::{LinkInfo, NetDevice, NetDeviceOps};
+use crate::net::ethtool::set::{EthtoolSet, SetOps};
 use crate::net::ethtool::{DriverName, EthtoolChannels, EthtoolInfo, EthtoolRing};
 use crate::net::gso::GsoType;
 use crate::net::skb::SkBuff;
@@ -1559,6 +1560,36 @@ impl NetDeviceOps for ModNetDevOps {
                 other_count: raw.channels.other_count,
                 combined_count: raw.channels.combined_count,
             }),
+            set: SetOps {
+                link: self.ops.set_link.is_some(),
+                ring: self.ops.set_ring.is_some(),
+                channels: self.ops.set_channels.is_some(),
+            },
+        }
+    }
+
+    fn ethtool_set(&self, set: &EthtoolSet) -> Result<(), KernelError> {
+        let ctx = self.ops.ctx;
+        // SAFETY: module callback contract, under RTNL.
+        let r = unsafe {
+            match *set {
+                EthtoolSet::Link { speed, duplex } => {
+                    self.ops.set_link.map(|f| f(ctx, speed, duplex))
+                }
+                EthtoolSet::Ring(r) => self
+                    .ops
+                    .set_ring
+                    .map(|f| f(ctx, r.rx_pending, r.tx_pending)),
+                // Drivers have pairs only (Linux virtnet_set_channels)
+                EthtoolSet::Channels(c) if c.rx_count | c.tx_count | c.other_count != 0 => {
+                    return Err(KernelError::InvalidArgument);
+                }
+                EthtoolSet::Channels(c) => self.ops.set_channels.map(|f| f(ctx, c.combined_count)),
+            }
+        };
+        match r.ok_or(KernelError::OperationNotSupported)? {
+            0 => Ok(()),
+            e => Err(errno_to_err(e)),
         }
     }
 }

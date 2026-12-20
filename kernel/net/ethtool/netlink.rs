@@ -4,7 +4,8 @@
 //! `DEBUG`, `FEATURES`, `RINGS`, `CHANNELS`) over `NETLINK_GENERIC` with both
 //! compact and verbose bitsets, single-device lookup (`DEV_INDEX`/`DEV_NAME`),
 //! and `NLM_F_DUMP` across all devices in the socket's network namespace;
-//! and changes features, which it announces to the "monitor" group.
+//! and changes features, link settings, rings and channels, which it
+//! announces to the "monitor" group.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -14,10 +15,11 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
+use crate::net::ethtool::set::{self, Bad, EthtoolSet};
 use crate::net::ethtool::{
     ETH_SS_COUNT, ETH_SS_FEATURES, ETH_SS_LINK_MODES, ETH_SS_MSG_CLASSES, ETH_SS_PHY_STATS,
     ETH_SS_PRIV_FLAGS, ETH_SS_STATS, ETH_SS_TEST, FEATURE_NAMES, LINK_MODE_NAMES, MSG_CLASS_NAMES,
-    STAT_NAMES, XCVR_INTERNAL, get_link, link_mode, stats_count,
+    PORT_OTHER, STAT_NAMES, XCVR_INTERNAL, get_link, link_mode, stats_count,
 };
 use crate::net::netlink::attr::{Attrs, Msg, NLA_F_NESTED, NLMSG_HDRLEN, NlBuf};
 use crate::net::netlink::fit;
@@ -57,7 +59,30 @@ const ETHTOOL_MSG_LINKSTATE_GET_REPLY: u8 = 6;
 const ETHTOOL_MSG_DEBUG_GET_REPLY: u8 = 7;
 const ETHTOOL_MSG_FEATURES_GET_REPLY: u8 = 11;
 const ETHTOOL_MSG_FEATURES_SET_REPLY: u8 = 12;
-const ETHTOOL_MSG_FEATURES_NTF: u8 = 13;
+
+/// A change the "monitor" group is told, by the command whose reply
+/// tells the same (Linux ethnl_default_notify_ops)
+#[derive(Clone, Copy)]
+pub enum Ntf {
+    Linkinfo,
+    Linkmodes,
+    Features,
+    Rings,
+    Channels,
+}
+
+impl Ntf {
+    /// The GET command and the notification (Linux ETHTOOL_MSG_*_NTF)
+    const fn cmds(self) -> (u8, u8) {
+        match self {
+            Self::Linkinfo => (ETHTOOL_MSG_LINKINFO_GET, 3),
+            Self::Linkmodes => (ETHTOOL_MSG_LINKMODES_GET, 5),
+            Self::Features => (ETHTOOL_MSG_FEATURES_GET, 13),
+            Self::Rings => (ETHTOOL_MSG_RINGS_GET, 17),
+            Self::Channels => (ETHTOOL_MSG_CHANNELS_GET, 19),
+        }
+    }
+}
 const ETHTOOL_MSG_RINGS_GET_REPLY: u8 = 16;
 const ETHTOOL_MSG_CHANNELS_GET_REPLY: u8 = 18;
 
@@ -102,6 +127,19 @@ const ETHTOOL_A_LINKINFO_PHYADDR: u16 = 3;
 const ETHTOOL_A_LINKINFO_TP_MDIX: u16 = 4;
 const ETHTOOL_A_LINKINFO_TP_MDIX_CTRL: u16 = 5;
 const ETHTOOL_A_LINKINFO_TRANSCEIVER: u16 = 6;
+
+// What only requests have
+const ETHTOOL_A_LINKMODES_MASTER_SLAVE_CFG: u16 = 7;
+const ETHTOOL_A_LINKMODES_LANES: u16 = 9;
+const ETHTOOL_A_RINGS_RX_MINI: u16 = 7;
+const ETHTOOL_A_RINGS_RX_JUMBO: u16 = 8;
+const ETHTOOL_A_RINGS_RX_BUF_LEN: u16 = 10;
+const ETHTOOL_A_RINGS_TCP_DATA_SPLIT: u16 = 11;
+const ETHTOOL_A_RINGS_CQE_SIZE: u16 = 12;
+const ETHTOOL_A_RINGS_TX_PUSH: u16 = 13;
+const ETHTOOL_A_RINGS_RX_PUSH: u16 = 14;
+const ETHTOOL_A_RINGS_TX_PUSH_BUF_LEN: u16 = 15;
+const ETHTOOL_A_RINGS_HDS_THRESH: u16 = 17;
 
 // LINKMODES attributes
 const ETHTOOL_A_LINKMODES_HEADER: u16 = 1;
@@ -725,7 +763,7 @@ fn dispatch(r: &GenlInfo<'_>) -> Result<bool, KernelError> {
     if !is_get(r.cmd) {
         return match r.cmd {
             ETHTOOL_MSG_FEATURES_SET => set_features(r),
-            _ => Err(KernelError::OperationNotSupported),
+            _ => set_dev(r),
         };
     }
     let info = parse_hdr(r, !r.is_dump() && !strset)?;
@@ -760,6 +798,239 @@ fn dispatch(r: &GenlInfo<'_>) -> Result<bool, KernelError> {
     drop(g);
     r.sk.unicast(kernel_skb(reply, 0));
     Ok(false)
+}
+
+/// Change what a driver keeps, and tell of it if something did change
+/// (Linux ethnl_default_set_doit)
+fn set_dev(r: &GenlInfo<'_>) -> Result<bool, KernelError> {
+    let dev = parse_hdr(r, true)?.dev.ok_or(KernelError::NoDevice)?;
+    let rtnl = rtnl::lock();
+    let ntf = match r.cmd {
+        ETHTOOL_MSG_LINKINFO_SET => set_linkinfo(r, &rtnl, &dev)?,
+        ETHTOOL_MSG_LINKMODES_SET => set_linkmodes(r, &rtnl, &dev)?,
+        ETHTOOL_MSG_RINGS_SET => set_rings(r, &rtnl, &dev)?,
+        ETHTOOL_MSG_CHANNELS_SET => set_channels(r, &rtnl, &dev)?,
+        // No driver lets its message mask be set
+        _ => return Err(KernelError::OperationNotSupported),
+    };
+    if let Some(ntf) = ntf {
+        notify(&rtnl, r.sk.net(), &dev, ntf);
+    }
+    Ok(false)
+}
+
+/// Put `new`, if given, in `v`: true if that changes it (Linux
+/// ethnl_update_u32)
+fn update<T: PartialEq>(v: &mut T, new: Option<T>) -> bool {
+    match new {
+        Some(n) if n != *v => {
+            *v = n;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn link_failed(r: &GenlInfo<'_>, e: KernelError) -> KernelError {
+    r.ext.msg("link settings update failed");
+    e
+}
+
+/// Linux ethnl_set_linkinfo
+fn set_linkinfo(
+    r: &GenlInfo<'_>,
+    rtnl: &RtnlGuard,
+    dev: &NetDevice,
+) -> Result<Option<Ntf>, KernelError> {
+    let mut i = dev.ethtool_info();
+    if !i.set.link {
+        return Err(KernelError::OperationNotSupported);
+    }
+    let (mut phy, mut mdix) = (0, 0);
+    let changed = update(&mut i.port, r.attrs.u8(ETHTOOL_A_LINKINFO_PORT)?)
+        | update(&mut phy, r.attrs.u8(ETHTOOL_A_LINKINFO_PHYADDR)?)
+        | update(&mut mdix, r.attrs.u8(ETHTOOL_A_LINKINFO_TP_MDIX_CTRL)?);
+    if !changed {
+        return Ok(None);
+    }
+    let plain = i.port == PORT_OTHER && i.autoneg | phy | mdix == 0;
+    set::link(rtnl, dev, i.speed, i.duplex, plain).map_err(|e| link_failed(r, e))?;
+    Ok(Some(Ntf::Linkinfo))
+}
+
+/// Linux ethnl_set_linkmodes
+fn set_linkmodes(
+    r: &GenlInfo<'_>,
+    rtnl: &RtnlGuard,
+    dev: &NetDevice,
+) -> Result<Option<Ntf>, KernelError> {
+    use KernelError::{InvalidArgument, OperationNotSupported};
+    let a = &r.attrs;
+    let bad = |ty, m, e| {
+        r.ext.attr_msg(a.get(ty).unwrap_or_default(), m);
+        Err(e)
+    };
+    let cfg = a.u8(ETHTOOL_A_LINKMODES_MASTER_SLAVE_CFG)?;
+    // MASTER_SLAVE_CFG_MASTER_PREFERRED to _SLAVE_FORCE
+    if cfg.is_some_and(|v| !(2..=5).contains(&v)) {
+        return bad(
+            ETHTOOL_A_LINKMODES_MASTER_SLAVE_CFG,
+            "master/slave value is invalid",
+            OperationNotSupported,
+        );
+    }
+    let lanes = a.u32(ETHTOOL_A_LINKMODES_LANES)?;
+    if lanes.is_some_and(|v| !v.is_power_of_two()) {
+        return bad(
+            ETHTOOL_A_LINKMODES_LANES,
+            "lanes value is invalid",
+            InvalidArgument,
+        );
+    }
+    let mut i = dev.ethtool_info();
+    if !i.set.link {
+        return Err(OperationNotSupported);
+    }
+    if cfg.is_some() {
+        return bad(
+            ETHTOOL_A_LINKMODES_MASTER_SLAVE_CFG,
+            "master/slave configuration not supported by device",
+            OperationNotSupported,
+        );
+    }
+    let mut changed = update(&mut i.autoneg, a.u8(ETHTOOL_A_LINKMODES_AUTONEG)?);
+    if lanes.is_some() && i.autoneg == 0 {
+        return bad(
+            ETHTOOL_A_LINKMODES_LANES,
+            "lanes configuration not supported by device",
+            OperationNotSupported,
+        );
+    }
+    changed |= lanes.is_some();
+    if let Some(b) = a.get(ETHTOOL_A_LINKMODES_OURS) {
+        let (val, mask) = parse_bitset(b, LINK_MODE_NAMES, r.ext)?;
+        changed |= (u64::from(i.advertising) ^ val) & mask != 0;
+    }
+    changed |= update(&mut i.speed, a.u32(ETHTOOL_A_LINKMODES_SPEED)?)
+        | update(&mut i.duplex, a.u8(ETHTOOL_A_LINKMODES_DUPLEX)?);
+    if !changed {
+        return Ok(None);
+    }
+    let plain = i.port == PORT_OTHER && i.autoneg == 0;
+    set::link(rtnl, dev, i.speed, i.duplex, plain).map_err(|e| link_failed(r, e))?;
+    Ok(Some(Ntf::Linkmodes))
+}
+
+/// Linux ethnl_set_rings_validate, ethnl_set_rings
+fn set_rings(
+    r: &GenlInfo<'_>,
+    rtnl: &RtnlGuard,
+    dev: &NetDevice,
+) -> Result<Option<Ntf>, KernelError> {
+    const EXTRA: [(u16, &str); 7] = [
+        (
+            ETHTOOL_A_RINGS_RX_BUF_LEN,
+            "setting rx buf len not supported",
+        ),
+        (
+            ETHTOOL_A_RINGS_TCP_DATA_SPLIT,
+            "setting TCP data split is not supported",
+        ),
+        (
+            ETHTOOL_A_RINGS_HDS_THRESH,
+            "setting hds-thresh is not supported",
+        ),
+        (ETHTOOL_A_RINGS_CQE_SIZE, "setting cqe size not supported"),
+        (ETHTOOL_A_RINGS_TX_PUSH, "setting tx push not supported"),
+        (ETHTOOL_A_RINGS_RX_PUSH, "setting rx push not supported"),
+        (
+            ETHTOOL_A_RINGS_TX_PUSH_BUF_LEN,
+            "setting tx push buf len is not supported",
+        ),
+    ];
+    let a = &r.attrs;
+    for (ty, m) in EXTRA {
+        if let Some(b) = a.get(ty) {
+            r.ext.attr_msg(b, m);
+            return Err(KernelError::OperationNotSupported);
+        }
+    }
+    let info = dev.ethtool_info();
+    let Some(mut ring) = info.ring.filter(|_| info.set.ring) else {
+        return Err(KernelError::OperationNotSupported);
+    };
+    let (mut mini, mut jumbo) = (0, 0);
+    let changed = update(&mut ring.rx_pending, a.u32(ETHTOOL_A_RINGS_RX)?)
+        | update(&mut mini, a.u32(ETHTOOL_A_RINGS_RX_MINI)?)
+        | update(&mut jumbo, a.u32(ETHTOOL_A_RINGS_RX_JUMBO)?)
+        | update(&mut ring.tx_pending, a.u32(ETHTOOL_A_RINGS_TX)?);
+    if !changed {
+        return Ok(None);
+    }
+    let bad = match set::bad_ring(&ring) {
+        Some(Bad::Rx) => Some(ETHTOOL_A_RINGS_RX),
+        // No device has the other two
+        _ if mini != 0 => Some(ETHTOOL_A_RINGS_RX_MINI),
+        _ if jumbo != 0 => Some(ETHTOOL_A_RINGS_RX_JUMBO),
+        Some(_) => Some(ETHTOOL_A_RINGS_TX),
+        None => None,
+    };
+    if let Some(ty) = bad {
+        let b = a.get(ty).unwrap_or_default();
+        r.ext.attr_msg(b, "requested ring size exceeds maximum");
+        return Err(KernelError::InvalidArgument);
+    }
+    dev.ethtool_set(rtnl, &EthtoolSet::Ring(ring))?;
+    Ok(Some(Ntf::Rings))
+}
+
+/// Linux ethnl_set_channels
+fn set_channels(
+    r: &GenlInfo<'_>,
+    rtnl: &RtnlGuard,
+    dev: &NetDevice,
+) -> Result<Option<Ntf>, KernelError> {
+    let a = &r.attrs;
+    let info = dev.ethtool_info();
+    let Some(mut c) = info.channels.filter(|_| info.set.channels) else {
+        return Err(KernelError::OperationNotSupported);
+    };
+    let combined = update(
+        &mut c.combined_count,
+        a.u32(ETHTOOL_A_CHANNELS_COMBINED_COUNT)?,
+    );
+    let changed = combined
+        | update(&mut c.rx_count, a.u32(ETHTOOL_A_CHANNELS_RX_COUNT)?)
+        | update(&mut c.tx_count, a.u32(ETHTOOL_A_CHANNELS_TX_COUNT)?)
+        | update(&mut c.other_count, a.u32(ETHTOOL_A_CHANNELS_OTHER_COUNT)?);
+    if !changed {
+        return Ok(None);
+    }
+    let attr = |b| match b {
+        Bad::Rx => ETHTOOL_A_CHANNELS_RX_COUNT,
+        Bad::Tx => ETHTOOL_A_CHANNELS_TX_COUNT,
+        Bad::Other => ETHTOOL_A_CHANNELS_OTHER_COUNT,
+        Bad::Combined => ETHTOOL_A_CHANNELS_COMBINED_COUNT,
+    };
+    // The attribute may not be there: then the request as a whole is bad
+    let bad = |ty, m| {
+        match a.get(ty) {
+            Some(b) => r.ext.attr_msg(b, m),
+            None => r.ext.msg(m),
+        }
+        Err(KernelError::InvalidArgument)
+    };
+    if let Some(b) = set::too_many(&c) {
+        return bad(attr(b), "requested channel count exceeds maximum");
+    }
+    if let Some(b) = set::too_few(&c) {
+        return bad(
+            attr(if combined { Bad::Combined } else { b }),
+            "requested channel counts would result in no RX or TX channel being configured",
+        );
+    }
+    dev.ethtool_set(rtnl, &EthtoolSet::Channels(c))?;
+    Ok(Some(Ntf::Channels))
 }
 
 /// Change features by name or number, and answer with what came out
@@ -818,11 +1089,12 @@ fn put_genl(m: &mut Msg, cmd: u8) {
     );
 }
 
-/// Tell the "monitor" group a device's features (Linux
-/// ethnl_notify_features, ethnl_default_notify)
-pub fn notify_features(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+/// Tell the "monitor" group what a device has now (Linux ethtool_notify,
+/// ethnl_default_notify)
+pub fn notify(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>, what: Ntf) {
+    let (get, ntf) = what.cmds();
     let req = EthReq {
-        cmd: ETHTOOL_MSG_FEATURES_GET,
+        cmd: get,
         flags: ETHTOOL_FLAG_COMPACT_BITSETS,
         counts_only: false,
         strset_filter: 0,
@@ -832,7 +1104,7 @@ pub fn notify_features(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice
         return;
     };
     // The reply it is made as has another number
-    msg[NLMSG_HDRLEN] = ETHTOOL_MSG_FEATURES_NTF;
+    msg[NLMSG_HDRLEN] = ntf;
     let skb = kernel_skb(msg, group);
     crate::net::netlink::broadcast(net, NETLINK_GENERIC, skb, 0, Gfp::KERNEL);
 }

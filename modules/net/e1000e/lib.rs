@@ -795,6 +795,9 @@ mod driver {
                 0
             },
             unicast_filter: false,
+            set_link: None,
+            set_ring: None,
+            set_channels: None,
         };
         // SAFETY: `ops` callbacks match `E1000e`; `register_raw` drops `ctx` on failure.
         let netdev = match unsafe {

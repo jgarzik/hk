@@ -19,7 +19,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, Ordering};
 
 use hk_mod::dev::DeviceRef;
 use hk_mod::dma::{DmaAddr, DmaBox};
@@ -29,7 +29,7 @@ use hk_mod::drv_abi::{
     HkEthtoolChannels, HkEthtoolInfo, HkEthtoolRing, HkNetDev, HkNetDevOps, HkRxMode, HkSkb,
     HkSkbTx,
 };
-use hk_mod::err::{EINVAL, EIO, EMSGSIZE, ENOBUFS, ENODEV, ENOMEM, ModResult};
+use hk_mod::err::{EINVAL, EIO, EMSGSIZE, ENOBUFS, ENODEV, ENOENT, ENOMEM, ModResult};
 #[cfg(not(test))]
 use hk_mod::net::RxMode;
 use hk_mod::net::{
@@ -295,6 +295,11 @@ mod driver {
         config_pending: AtomicBool,
         rx_ring_num: u32,
         tx_ring_num: u32,
+        /// What the administrator says of the link, which means nothing
+        /// here (Linux virtnet_info's speed and duplex): written under
+        /// RTNL
+        speed: AtomicU32,
+        duplex: AtomicU8,
         /// Read once: asking the transport sleeps
         dma_mask: u64,
     }
@@ -639,6 +644,8 @@ mod driver {
         let d = unsafe { &*ctx.cast::<VirtioNet>() };
         let mut info = ethtool::info_default("virtio_net");
         info.has_link_settings = true;
+        info.speed = d.speed.load(Ordering::Relaxed);
+        info.duplex = d.duplex.load(Ordering::Relaxed);
         info.has_ring = true;
         info.ring = HkEthtoolRing {
             rx_max_pending: d.rx_ring_num,
@@ -659,6 +666,44 @@ mod driver {
         };
         // SAFETY: `out` is writable.
         unsafe { *out = info };
+    }
+
+    /// Linux virtnet_set_link_ksettings
+    ///
+    /// # Safety
+    /// Kernel calls under RTNL with `ctx` = `Arc<VirtioNet>`.
+    unsafe extern "C" fn vn_set_link(ctx: *mut c_void, speed: u32, duplex: u8) -> i32 {
+        // SAFETY: `ctx` points to live `VirtioNet`.
+        let d = unsafe { &*ctx.cast::<VirtioNet>() };
+        d.speed.store(speed, Ordering::Relaxed);
+        d.duplex.store(duplex, Ordering::Relaxed);
+        0
+    }
+
+    /// The rings keep their size: VIRTIO_F_RING_RESET is not used (Linux
+    /// virtnet_set_ringparam, whose virtqueue_resize fails so without
+    /// it)
+    ///
+    /// # Safety
+    /// Kernel calls under RTNL with `ctx` = `Arc<VirtioNet>`.
+    unsafe extern "C" fn vn_set_ring(ctx: *mut c_void, rx: u32, tx: u32) -> i32 {
+        // SAFETY: `ctx` points to live `VirtioNet`.
+        let d = unsafe { &*ctx.cast::<VirtioNet>() };
+        if (rx, tx) == (d.rx_ring_num, d.tx_ring_num) {
+            0
+        } else if rx == 0 || tx == 0 {
+            EINVAL
+        } else {
+            ENOENT
+        }
+    }
+
+    /// There is one pair of queues (Linux virtnet_set_channels)
+    ///
+    /// # Safety
+    /// Kernel calls under RTNL.
+    unsafe extern "C" fn vn_set_channels(_ctx: *mut c_void, combined: u32) -> i32 {
+        if combined == 1 { 0 } else { EINVAL }
     }
 
     /// # Safety
@@ -896,6 +941,8 @@ mod driver {
             config_pending: AtomicBool::new(false),
             rx_ring_num,
             tx_ring_num,
+            speed: AtomicU32::new(ethtool::SPEED_UNKNOWN),
+            duplex: AtomicU8::new(ethtool::DUPLEX_UNKNOWN),
             dma_mask: vdev.dma_mask(),
         }) {
             Ok(a) => a,
@@ -968,6 +1015,9 @@ mod driver {
             features: netdev_features(|f| vdev.has_feature(f)),
             // Without the control queue it passes on every frame anyway
             unicast_filter: true,
+            set_link: Some(vn_set_link),
+            set_ring: Some(vn_set_ring),
+            set_channels: Some(vn_set_channels),
         };
         // SAFETY: `ops` callbacks match `VirtioNet`; `register_raw` drops `ctx` on failure.
         let netdev = match unsafe {

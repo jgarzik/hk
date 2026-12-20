@@ -729,13 +729,18 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
 
 **Location**: `net/ethtool/`, `net/netlink/sock_diag/`, `net/netlink/genetlink.rs`
 
-- Of what a device has, `SIOCETHTOOL` and the `"ethtool"` generic netlink
-  family change the features only (`ETHTOOL_SSET`/`SLINKSETTINGS` and the
-  other genetlink `*_SET` return `EOPNOTSUPP`, and only FEATURES_NTF is
-  sent): no pause, coalesce, WOL, EEE, FEC, cable test, EEPROM, or
-  register dump. A device without checksum offload has no scatter-gather
-  either (`net/core/features.rs fix`; Linux netdev_fix_features leaves
-  it), and a change's RTM_NEWLINK has no IFLA_EVENT.
+- `SIOCETHTOOL` and the `"ethtool"` generic netlink family have no
+  pause, coalesce, WOL, EEE, FEC, cable test, EEPROM or register dump,
+  self test, nway or message level, which Linux's e1000, e1000e and
+  r8169 have in part, nor can those three's link settings and rings be
+  set (`HkNetDevOps::set_link`, `set_ring` are virtio_net's only).
+  virtio_net's rings keep their size (no VIRTIO_F_RING_RESET: ENOENT,
+  as Linux's without it) and veth has one queue each way, where Linux's
+  can have one per CPU. A link mode past the few in `LINK_MODE_NAMES` is
+  an unknown bit. A device without checksum offload has no
+  scatter-gather either (`net/core/features.rs fix`; Linux
+  netdev_fix_features leaves it), and a feature change's RTM_NEWLINK has
+  no IFLA_EVENT.
 - `NETLINK_SOCK_DIAG`: no SOCK_DESTROY (EOPNOTSUPP; it must not destroy
   a child not yet accepted twice, CVE-2026-139098), no dump of bound,
   unconnected TCP sockets (TCPF_BOUND_INACTIVE), no cgroup condition or

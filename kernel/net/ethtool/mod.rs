@@ -5,6 +5,7 @@
 
 pub mod ioctl;
 pub mod netlink;
+pub mod set;
 
 use alloc::sync::Arc;
 
@@ -60,7 +61,7 @@ pub const ETH_SS_MSG_CLASSES: u32 = 10;
 pub const ETH_SS_COUNT: u32 = 24;
 
 /// Ring buffer sizing reported by a NIC driver (Linux `ethtool_ringparam`)
-#[derive(Clone, Copy, Debug)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub struct EthtoolRing {
     pub rx_max_pending: u32,
     pub tx_max_pending: u32,
@@ -69,7 +70,7 @@ pub struct EthtoolRing {
 }
 
 /// Queue channel counts reported by a NIC driver (Linux `ethtool_channels`)
-#[derive(Clone, Copy, Debug)]
+#[derive(PartialEq, Eq, Default, Clone, Copy, Debug)]
 pub struct EthtoolChannels {
     pub max_rx: u32,
     pub max_tx: u32,
@@ -143,6 +144,8 @@ pub struct EthtoolInfo {
     pub ring: Option<EthtoolRing>,
     /// Channel counts (None -> `EOPNOTSUPP`)
     pub channels: Option<EthtoolChannels>,
+    /// What of these can be changed
+    pub set: set::SetOps,
 }
 
 impl Default for EthtoolInfo {
@@ -161,6 +164,7 @@ impl Default for EthtoolInfo {
             advertising: 0,
             ring: None,
             channels: None,
+            set: set::SetOps::default(),
         }
     }
 }
@@ -250,7 +254,7 @@ pub fn want_features(
     mask: u64,
 ) {
     if dev.features.want(rtnl, val, mask) {
-        netlink::notify_features(rtnl, net, dev);
+        netlink::notify(rtnl, net, dev, netlink::Ntf::Features);
         crate::net::netlink::rtnetlink::notify_link(net, dev, 0);
     }
 }

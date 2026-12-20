@@ -260,7 +260,7 @@ fn dns_query(id: u16, out: &mut [u8; 64]) -> usize {
 }
 
 /// Interface name of index `idx` (SIOCGIFNAME)
-fn ifname(idx: u32, out: &mut [u8; 16]) -> usize {
+pub fn ifname(idx: u32, out: &mut [u8; 16]) -> usize {
     let mut ifr = [0u8; 40];
     ifr[16..20].copy_from_slice(&idx.to_ne_bytes());
     let fd = sys_socket(AF_INET, SOCK_DGRAM, 0);

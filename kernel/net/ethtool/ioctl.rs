@@ -5,9 +5,12 @@ use core::mem::size_of;
 
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
+use crate::net::ethtool::netlink::{self, Ntf};
+use crate::net::ethtool::set::{self, EthtoolSet};
 use crate::net::ethtool::{
     ETH_GSTRING_LEN, ETH_SS_FEATURES, ETH_SS_LINK_MODES, ETH_SS_STATS, FEATURE_NAMES,
-    LINK_MODE_NAMES, STAT_NAMES, XCVR_INTERNAL, get_link, link_mode, stat_values, stats_count,
+    LINK_MODE_NAMES, PORT_OTHER, STAT_NAMES, XCVR_INTERNAL, get_link, link_mode, stat_values,
+    stats_count,
 };
 use crate::net::rtnl::{self, RtnlGuard};
 use crate::net::{ethtool, features};
@@ -23,6 +26,7 @@ pub const ETHTOOL_GMSGLVL: u32 = 0x0000_0007;
 pub const ETHTOOL_GLINK: u32 = 0x0000_000a;
 pub const ETHTOOL_GCOALESCE: u32 = 0x0000_000e;
 pub const ETHTOOL_GRINGPARAM: u32 = 0x0000_0010;
+pub const ETHTOOL_SRINGPARAM: u32 = 0x0000_0011;
 pub const ETHTOOL_GPAUSEPARAM: u32 = 0x0000_0012;
 pub const ETHTOOL_GRXCSUM: u32 = 0x0000_0014;
 pub const ETHTOOL_GTXCSUM: u32 = 0x0000_0016;
@@ -53,6 +57,7 @@ pub const ETHTOOL_GRXFHINDIR: u32 = 0x0000_0038;
 pub const ETHTOOL_GFEATURES: u32 = 0x0000_003a;
 pub const ETHTOOL_SFEATURES: u32 = 0x0000_003b;
 pub const ETHTOOL_GCHANNELS: u32 = 0x0000_003c;
+pub const ETHTOOL_SCHANNELS: u32 = 0x0000_003d;
 pub const ETHTOOL_GET_TS_INFO: u32 = 0x0000_0041;
 pub const ETHTOOL_GEEE: u32 = 0x0000_0044;
 pub const ETHTOOL_GRSSH: u32 = 0x0000_0046;
@@ -361,7 +366,10 @@ pub fn dev_ethtool(net: &NetNamespace, dev_name: &str, useraddr: u64) -> Result<
         ETHTOOL_SRXCSUM | ETHTOOL_STXCSUM | ETHTOOL_SSG | ETHTOOL_STSO | ETHTOOL_SGSO
         | ETHTOOL_SGRO => set_feature(&rtnl, net, &dev, UserPtr::new(useraddr)),
         ETHTOOL_SFLAGS => set_flags(UserPtr::new(useraddr)),
-        ETHTOOL_SSET | ETHTOOL_SLINKSETTINGS => Err(KernelError::OperationNotSupported),
+        ETHTOOL_SSET => set_settings(&rtnl, net, &dev, UserPtr::new(useraddr)),
+        ETHTOOL_SLINKSETTINGS => set_link_ksettings(&rtnl, net, &dev, UserPtr::new(useraddr)),
+        ETHTOOL_SRINGPARAM => set_ringparam(&rtnl, net, &dev, UserPtr::new(useraddr)),
+        ETHTOOL_SCHANNELS => set_channels(&rtnl, net, &dev, UserPtr::new(useraddr)),
         _ => Err(KernelError::OperationNotSupported),
     }
 }
@@ -436,6 +444,133 @@ fn get_link_ksettings(
     masks[0] = info.supported;
     masks[link_mode::NWORDS] = info.advertising;
     ptr.tail::<u32>()?.write_slice(&masks)?;
+    Ok(0)
+}
+
+/// `ETHTOOL_SSET` (Linux `ethtool_set_settings`)
+fn set_settings(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    ptr: UserPtr<EthtoolCmd>,
+) -> Result<i64, KernelError> {
+    let c = ptr.read()?;
+    if !dev.ethtool_info().set.link {
+        return Err(KernelError::OperationNotSupported);
+    }
+    // Linux convert_legacy_settings_to_link_ksettings
+    if c.maxtxpkt | c.maxrxpkt != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let speed = u32::from(c.speed_hi) << 16 | u32::from(c.speed);
+    let plain = c.port == PORT_OTHER
+        && c.phy_address | c.autoneg | c.mdio_support | c.eth_tp_mdix | c.eth_tp_mdix_ctrl == 0
+        && c.supported | c.lp_advertising == 0;
+    set_link(rtnl, net, dev, speed, c.duplex, plain)
+}
+
+/// `ETHTOOL_SLINKSETTINGS` (Linux `ethtool_set_link_ksettings`)
+fn set_link_ksettings(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    ptr: UserPtr<EthtoolLinkSettings>,
+) -> Result<i64, KernelError> {
+    const N: usize = link_mode::NWORDS;
+    if !dev.ethtool_info().set.link {
+        return Err(KernelError::OperationNotSupported);
+    }
+    let s = ptr.read()?;
+    if s.link_mode_masks_nwords != N as i8 {
+        return Err(KernelError::InvalidArgument);
+    }
+    // supported, advertising, lp_advertising
+    let tail = ptr.tail::<u32>()?;
+    let mut masks = [0u32; 3 * N];
+    for (i, m) in masks.iter_mut().enumerate() {
+        *m = tail.offset(i).ok_or(KernelError::BadAddress)?.read()?;
+    }
+    if s.master_slave_cfg | s.master_slave_state != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let zero = s.phy_address
+        | s.autoneg
+        | s.mdio_support
+        | s.eth_tp_mdix
+        | s.eth_tp_mdix_ctrl
+        | s.transceiver
+        | s.rate_matching;
+    let plain = s.port == PORT_OTHER
+        && zero == 0
+        && s.reserved == [0; 7]
+        && masks[..N].iter().chain(&masks[2 * N..]).all(|m| *m == 0);
+    set_link(rtnl, net, dev, s.speed, s.duplex, plain)
+}
+
+fn set_link(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    speed: u32,
+    duplex: u8,
+    plain: bool,
+) -> Result<i64, KernelError> {
+    set::link(rtnl, dev, speed, duplex, plain)?;
+    netlink::notify(rtnl, net, dev, Ntf::Linkinfo);
+    netlink::notify(rtnl, net, dev, Ntf::Linkmodes);
+    Ok(0)
+}
+
+/// `ETHTOOL_SRINGPARAM` (Linux `ethtool_set_ringparam`)
+fn set_ringparam(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    ptr: UserPtr<EthtoolRingParam>,
+) -> Result<i64, KernelError> {
+    let info = dev.ethtool_info();
+    let Some(mut ring) = info.ring.filter(|_| info.set.ring) else {
+        return Err(KernelError::OperationNotSupported);
+    };
+    let r = ptr.read()?;
+    ring.rx_pending = r.rx_pending;
+    ring.tx_pending = r.tx_pending;
+    // No device has mini or jumbo rings
+    if set::bad_ring(&ring).is_some() || r.rx_mini_pending | r.rx_jumbo_pending != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    dev.ethtool_set(rtnl, &EthtoolSet::Ring(ring))?;
+    netlink::notify(rtnl, net, dev, Ntf::Rings);
+    Ok(0)
+}
+
+/// `ETHTOOL_SCHANNELS` (Linux `ethtool_set_channels`)
+fn set_channels(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    ptr: UserPtr<EthtoolChannels>,
+) -> Result<i64, KernelError> {
+    let info = dev.ethtool_info();
+    let Some(old) = info.channels.filter(|_| info.set.channels) else {
+        return Err(KernelError::OperationNotSupported);
+    };
+    let c = ptr.read()?;
+    let new = super::EthtoolChannels {
+        rx_count: c.rx_count,
+        tx_count: c.tx_count,
+        other_count: c.other_count,
+        combined_count: c.combined_count,
+        ..old
+    };
+    if new == old {
+        return Ok(0);
+    }
+    if set::too_many(&new).or(set::too_few(&new)).is_some() {
+        return Err(KernelError::InvalidArgument);
+    }
+    dev.ethtool_set(rtnl, &EthtoolSet::Channels(new))?;
+    netlink::notify(rtnl, net, dev, Ntf::Channels);
     Ok(0)
 }
 

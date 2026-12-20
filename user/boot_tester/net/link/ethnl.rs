@@ -12,6 +12,10 @@
 //! - ETHTOOL_FEATURES_SET: what can be changed is, by ioctl and by name
 //!   over netlink; segmentation goes with scatter-gather and comes back;
 //!   netlink tells what changed, to the sender and to "monitor".
+//! - ETHTOOL_LINK_SET: a virtual NIC's speed and duplex are what the
+//!   administrator says, and nothing else of its link can be set.
+//! - ETHTOOL_RINGS_SET, ETHTOOL_CHANNELS_SET: the limits, and a request
+//!   for what is there already.
 //! - FEATURE_USO_OFF: lo without UDP segmentation gets single packets.
 //! - NET_SYSCTL_BOUNDS, PROC_ROUTE_METRIC.
 
@@ -44,6 +48,12 @@ const ETHTOOL_GTSO: u32 = 0x1e;
 const ETHTOOL_STSO: u32 = 0x1f;
 const ETHTOOL_SFLAGS: u32 = 0x26;
 const ETHTOOL_SFEATURES: u32 = 0x3b;
+const ETHTOOL_GRINGPARAM: u32 = 0x10;
+const ETHTOOL_SRINGPARAM: u32 = 0x11;
+const ETHTOOL_GCHANNELS: u32 = 0x3c;
+const ETHTOOL_SCHANNELS: u32 = 0x3d;
+const ETHTOOL_SLINKSETTINGS: u32 = 0x4d;
+const ETHTOOL_GDRVINFO: u32 = 0x3;
 const ETHTOOL_GLINKSETTINGS: u32 = 0x4c;
 const EINVAL: i64 = -22;
 const ENODEV: i64 = -19;
@@ -84,6 +94,9 @@ pub fn run_tests() {
     in_netns(b"ETHNL_FEATURES_HW", features_hw);
     in_netns(b"ETHTOOL_FEATURES_SET", features_set);
     in_netns(b"FEATURE_USO_OFF", uso_off);
+    in_netns(b"ETHTOOL_CHANNELS_SET", channels_set);
+    nic(b"ETHTOOL_LINK_SET", link_set);
+    nic(b"ETHTOOL_RINGS_SET", rings_set);
     in_netns(b"NET_SYSCTL_BOUNDS", sysctl_bounds);
     in_netns(b"PROC_ROUTE_METRIC", route_metric);
 }
@@ -511,6 +524,180 @@ fn lo_packets() -> i64 {
         sk::close(fd);
     }
     if sent == 3000 && got == 3 { n } else { -1 }
+}
+
+/// Run `f` on the first Ethernet NIC, if virtio_net drives it
+fn nic(name: &'static [u8], f: fn(&mut T, &[u8])) {
+    let Some(l) = Nl::open().and_then(|mut nl| first_ether(&mut nl)) else {
+        return crate::helpers::skip(name, b"no NIC");
+    };
+    let mut info = [0u8; 196];
+    info[..4].copy_from_slice(&ETHTOOL_GDRVINFO.to_ne_bytes());
+    let mut buf = [0u8; 16];
+    let n = crate::net::netdev::ifname(l.index, &mut buf);
+    let dev = &buf[..n];
+    if ioctl(dev, &mut info) != 0 || !info[4..].starts_with(b"virtio_net\0") {
+        return crate::helpers::skip(name, b"not virtio_net");
+    }
+    let mut t = T::new(name);
+    f(&mut t, dev);
+    t.done();
+}
+
+/// A *_SET request of `dev` with one u32 or u8 attribute
+fn set_attr(dev: &[u8], cmd: u8, ty: u16, v: &[u8]) -> i64 {
+    let build = |r: &mut ReqBuf| {
+        dev_hdr(r, dev, 0);
+        r.attr(ty, v);
+    };
+    ask(cmd, NLM_F_ACK, &build, &mut |_, _| {})
+}
+
+/// The next notification within `ms`, or 0
+fn next_ntf(mon: i32, ms: i32) -> i64 {
+    let mut cmd = 0;
+    if sk::poll1(mon, 1, ms).0 == 1 {
+        let _ = genl_recv_one(mon, |c, _| cmd = c);
+    }
+    i64::from(cmd)
+}
+
+/// struct ethtool_link_settings and its three masks, whose length is
+/// the kernel's choice: with room for 16 words each
+type LinkSettings = [u8; 48 + 3 * 16 * 4];
+
+/// ETHTOOL_GLINKSETTINGS: cmd to the last mask
+fn link_settings(dev: &[u8]) -> LinkSettings {
+    let mut b = [0u8; 48 + 3 * 16 * 4];
+    b[..4].copy_from_slice(&ETHTOOL_GLINKSETTINGS.to_ne_bytes());
+    ioctl(dev, &mut b);
+    b[..4].copy_from_slice(&ETHTOOL_GLINKSETTINGS.to_ne_bytes());
+    // The kernel told how many words a mask has, negated
+    b[15] = b[15].wrapping_neg().min(16);
+    ioctl(dev, &mut b);
+    b
+}
+
+fn link_set(t: &mut T, dev: &[u8]) {
+    const LINKINFO_SET: u8 = 3;
+    const LINKMODES_SET: u8 = 5;
+    const LINKINFO_PORT: u16 = 2;
+    const LINKMODES_AUTONEG: u16 = 2;
+    const LINKMODES_SPEED: u16 = 5;
+    const LINKMODES_DUPLEX: u16 = 6;
+    let get = |b: &LinkSettings| i64::from(i32::from_ne_bytes([b[4], b[5], b[6], b[7]]));
+    let was = link_settings(dev);
+    let mon = monitor();
+    let mut b = was;
+    b[..4].copy_from_slice(&ETHTOOL_SLINKSETTINGS.to_ne_bytes());
+    b[4..8].copy_from_slice(&2500u32.to_ne_bytes());
+    b[8] = 1;
+    t.eq(b"set", ioctl(dev, &mut b), 0);
+    t.eq(b"linkinfo ntf", next_ntf(mon, 1000), 3);
+    t.eq(b"linkmodes ntf", next_ntf(mon, 1000), 5);
+    let now = link_settings(dev);
+    t.eq(b"speed", get(&now), 2500);
+    t.eq(b"duplex", i64::from(now[8]), 1);
+    b[8] = 7;
+    t.eq(b"bad duplex", ioctl(dev, &mut b), EINVAL);
+    b[8] = 1;
+    b[4..8].copy_from_slice(&0x8000_0000u32.to_ne_bytes());
+    t.eq(b"bad speed", ioctl(dev, &mut b), EINVAL);
+    b[4..8].copy_from_slice(&1000u32.to_ne_bytes());
+    b[11] = 1;
+    t.eq(b"autoneg", ioctl(dev, &mut b), EINVAL);
+    b[11] = 0;
+    b[15] = 1;
+    t.eq(b"mask words", ioctl(dev, &mut b), EINVAL);
+
+    let speed = 40000u32.to_ne_bytes();
+    let r = set_attr(dev, LINKMODES_SET, LINKMODES_SPEED, &speed);
+    t.eq(b"netlink speed", r, 0);
+    t.eq(b"its ntf", next_ntf(mon, 1000), 5);
+    t.eq(b"its speed", get(&link_settings(dev)), 40000);
+    let r = set_attr(dev, LINKMODES_SET, LINKMODES_SPEED, &speed);
+    t.eq(b"same speed", r, 0);
+    t.eq(b"silent", next_ntf(mon, 50), 0);
+    let r = set_attr(dev, LINKMODES_SET, LINKMODES_DUPLEX, &[7]);
+    t.eq(b"netlink duplex", r, EINVAL);
+    let r = set_attr(dev, LINKMODES_SET, LINKMODES_AUTONEG, &[1]);
+    t.eq(b"netlink autoneg", r, EINVAL);
+    let r = set_attr(dev, LINKINFO_SET, LINKINFO_PORT, &[0]);
+    t.eq(b"port", r, EINVAL);
+    sk::close(mon);
+
+    b = was;
+    b[..4].copy_from_slice(&ETHTOOL_SLINKSETTINGS.to_ne_bytes());
+    t.eq(b"back", ioctl(dev, &mut b), 0);
+    let r = set_attr(b"lo", LINKMODES_SET, LINKMODES_SPEED, &speed);
+    t.eq(b"lo", r, EOPNOTSUPP);
+}
+
+fn rings_set(t: &mut T, dev: &[u8]) {
+    const RINGS_SET: u8 = 16;
+    const RINGS_RX: u16 = 6;
+    const RINGS_RX_MINI: u16 = 7;
+    let mut b = [0u8; 36];
+    b[..4].copy_from_slice(&ETHTOOL_GRINGPARAM.to_ne_bytes());
+    t.eq(b"get", ioctl(dev, &mut b), 0);
+    let max = u32::from_ne_bytes([b[4], b[5], b[6], b[7]]);
+    let rx = [b[20], b[21], b[22], b[23]];
+    b[..4].copy_from_slice(&ETHTOOL_SRINGPARAM.to_ne_bytes());
+    t.eq(b"same", ioctl(dev, &mut b), 0);
+    b[20..24].copy_from_slice(&(max + 1).to_ne_bytes());
+    t.eq(b"too big", ioctl(dev, &mut b), EINVAL);
+    b[20..24].copy_from_slice(&rx);
+    b[24] = 1;
+    t.eq(b"mini ring", ioctl(dev, &mut b), EINVAL);
+    t.eq(b"netlink same", set_attr(dev, RINGS_SET, RINGS_RX, &rx), 0);
+    let big = (max + 1).to_ne_bytes();
+    t.eq(
+        b"netlink big",
+        set_attr(dev, RINGS_SET, RINGS_RX, &big),
+        EINVAL,
+    );
+    let one = 1u32.to_ne_bytes();
+    let r = set_attr(dev, RINGS_SET, RINGS_RX_MINI, &one);
+    t.eq(b"netlink mini", r, EINVAL);
+    t.eq(
+        b"lo",
+        set_attr(b"lo", RINGS_SET, RINGS_RX, &one),
+        EOPNOTSUPP,
+    );
+}
+
+fn channels_set(name: &'static [u8]) -> bool {
+    const CHANNELS_SET: u8 = 18;
+    const RX_COUNT: u16 = 6;
+    const OTHER_COUNT: u16 = 8;
+    const COMBINED: u16 = 9;
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let r = create_veth_req(&mut nl, b"ev0\0", b"ev1\0", None);
+    t.eq(b"veth", r, 0);
+    let dev = b"ev0";
+    let mut b = [0u8; 36];
+    b[..4].copy_from_slice(&ETHTOOL_GCHANNELS.to_ne_bytes());
+    t.eq(b"get", ioctl(dev, &mut b), 0);
+    let word = |b: &[u8; 36], i: usize| u32::from_ne_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let max = word(&b, 4);
+    t.eq(b"one rx", i64::from(word(&b, 20)), 1);
+    t.eq(b"one tx", i64::from(word(&b, 24)), 1);
+    b[..4].copy_from_slice(&ETHTOOL_SCHANNELS.to_ne_bytes());
+    t.eq(b"same", ioctl(dev, &mut b), 0);
+    b[20..24].copy_from_slice(&0u32.to_ne_bytes());
+    t.eq(b"none", ioctl(dev, &mut b), EINVAL);
+    b[20..24].copy_from_slice(&(max + 1).to_ne_bytes());
+    t.eq(b"too many", ioctl(dev, &mut b), EINVAL);
+    let set = |ty, v: u32| set_attr(dev, CHANNELS_SET, ty, &v.to_ne_bytes());
+    t.eq(b"netlink same", set(RX_COUNT, 1), 0);
+    t.eq(b"netlink none", set(RX_COUNT, 0), EINVAL);
+    t.eq(b"netlink too many", set(RX_COUNT, max + 1), EINVAL);
+    t.eq(b"netlink other", set(OTHER_COUNT, 1), EINVAL);
+    t.eq(b"netlink combined", set(COMBINED, max + 1), EINVAL);
+    !t.failed()
 }
 
 fn uso_off(name: &'static [u8]) -> bool {

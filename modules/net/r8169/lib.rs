@@ -758,6 +758,9 @@ mod driver {
             max_mtu: 1500,
             features: 0,
             unicast_filter: false,
+            set_link: None,
+            set_ring: None,
+            set_channels: None,
         };
         // SAFETY: `ops` callbacks match `R8169`; `register_raw` drops `ctx` on failure.
         let netdev = match unsafe {

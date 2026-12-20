@@ -22,7 +22,8 @@ use alloc::sync::{Arc, Weak};
 
 use crate::net::device::{LinkInfo, NetDevice, NetDeviceOps};
 use crate::net::ethernet::ETH_HLEN;
-use crate::net::ethtool::{DUPLEX_FULL, EthtoolInfo, PORT_TP};
+use crate::net::ethtool::set::{EthtoolSet, SetOps};
+use crate::net::ethtool::{DUPLEX_FULL, EthtoolChannels, EthtoolInfo, PORT_TP};
 use crate::net::features;
 use crate::net::skb::SkBuff;
 use crate::sync::spin::RwLock;
@@ -280,7 +281,29 @@ impl NetDeviceOps for VethOps {
             speed: 10000,
             duplex: DUPLEX_FULL,
             port: PORT_TP,
+            // One queue each way (Linux: as many as there are CPUs may
+            // be had)
+            channels: Some(EthtoolChannels {
+                max_rx: 1,
+                max_tx: 1,
+                rx_count: 1,
+                tx_count: 1,
+                ..EthtoolChannels::default()
+            }),
+            set: SetOps {
+                channels: true,
+                ..SetOps::default()
+            },
             ..EthtoolInfo::default()
+        }
+    }
+
+    /// Linux veth_set_channels
+    fn ethtool_set(&self, set: &EthtoolSet) -> Result<(), KernelError> {
+        match set {
+            EthtoolSet::Channels(c) if c.rx_count == 1 && c.tx_count == 1 => Ok(()),
+            EthtoolSet::Channels(_) => Err(KernelError::InvalidArgument),
+            _ => Err(KernelError::OperationNotSupported),
         }
     }
 }

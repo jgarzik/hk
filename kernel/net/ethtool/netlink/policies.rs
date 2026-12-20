@@ -11,19 +11,6 @@ const FLAGS_BASIC: u64 = 3;
 /// With ETHTOOL_FLAG_STATS
 const FLAGS_STATS: u64 = 7;
 
-// Attributes only their policy knows
-const ETHTOOL_A_LINKMODES_MASTER_SLAVE_CFG: u16 = 7;
-const ETHTOOL_A_LINKMODES_LANES: u16 = 9;
-const ETHTOOL_A_RINGS_RX_MINI: u16 = 7;
-const ETHTOOL_A_RINGS_RX_JUMBO: u16 = 8;
-const ETHTOOL_A_RINGS_RX_BUF_LEN: u16 = 10;
-const ETHTOOL_A_RINGS_TCP_DATA_SPLIT: u16 = 11;
-const ETHTOOL_A_RINGS_CQE_SIZE: u16 = 12;
-const ETHTOOL_A_RINGS_TX_PUSH: u16 = 13;
-const ETHTOOL_A_RINGS_RX_PUSH: u16 = 14;
-const ETHTOOL_A_RINGS_TX_PUSH_BUF_LEN: u16 = 15;
-const ETHTOOL_A_RINGS_HDS_THRESH: u16 = 17;
-
 const fn header<const N: usize>(flags: u64) -> [Attr; N] {
     with(
         table(&[
