@@ -168,10 +168,11 @@ impl TraceEvent {
         }
     }
 
-    /// Recording (lock-free: the tracepoint's static key)
+    /// Recording (lock-free: the tracepoint's static key; Acquire pairs
+    /// with Release in `enable_event` so ring init is visible first)
     #[inline]
     pub fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.enabled.load(Ordering::Acquire)
     }
 }
 
@@ -227,7 +228,7 @@ fn enable_event(ev: &TraceEvent, on: bool) -> Result<(), KernelError> {
     if on {
         update_buffers()?;
     }
-    ev.enabled.store(on, Ordering::Relaxed);
+    ev.enabled.store(on, Ordering::Release);
     Ok(())
 }
 
@@ -294,14 +295,17 @@ fn boot_events() -> impl Iterator<Item = &'static str> {
 /// tracefs directories, then the boot parameter's events among them
 /// (Linux trace_module_add_events, early_enable_events)
 pub fn register_system(sys: &'static TraceSystem) {
-    register_system_inner(sys, None);
+    let _ = register_system_inner(sys, None);
 }
 
-fn register_system_inner(sys: &'static TraceSystem, dyn_keep: Option<Arc<DynTraceStorage>>) {
+fn register_system_inner(
+    sys: &'static TraceSystem,
+    dyn_keep: Option<Arc<DynTraceStorage>>,
+) -> Result<(), KernelError> {
     let mut systems = EVENT_MUTEX.lock();
-    if systems.try_reserve(1).is_err() {
-        return;
-    }
+    systems
+        .try_reserve(1)
+        .map_err(|_| KernelError::OutOfMemory)?;
     let dir = if let Some(events) = EVENTS_DIR.get()
         && let Ok(d) = tracefs::create_dir(sys.name.as_bytes(), Some(events))
     {
@@ -327,18 +331,24 @@ fn register_system_inner(sys: &'static TraceSystem, dyn_keep: Option<Arc<DynTrac
     for spec in boot_events() {
         let _ = set_clr(&[sys], spec, true);
     }
+    Ok(())
 }
 
 /// Unregister a previously registered trace system (Linux
 /// `trace_module_remove_events`): disables every event, removes the system
-/// from `EVENT_MUTEX`, and removes its tracefs subtree.
+/// from `EVENT_MUTEX`, and removes its tracefs subtree outside `EVENT_MUTEX`.
 pub fn unregister_system(sys: &'static TraceSystem) {
-    let mut systems = EVENT_MUTEX.lock();
-    for &ev in sys.events {
-        ev.enabled.store(false, Ordering::Release);
-    }
-    if let Some(pos) = systems.iter().position(|r| core::ptr::eq(r.sys, sys)) {
-        let reg = systems.remove(pos);
+    let removed = {
+        let mut systems = EVENT_MUTEX.lock();
+        for &ev in sys.events {
+            ev.enabled.store(false, Ordering::Release);
+        }
+        systems
+            .iter()
+            .position(|r| core::ptr::eq(r.sys, sys))
+            .map(|pos| systems.remove(pos))
+    };
+    if let Some(reg) = removed {
         if let Some(d) = reg.dir {
             tracefs::remove(&d);
         }
@@ -430,7 +440,7 @@ pub fn register_dynamic_system(
     })?;
     // SAFETY: `sys_raw` stays alive as long as `keep` (stored in `EVENT_MUTEX` and tracefs inodes).
     let sys: &'static TraceSystem = unsafe { &*sys_raw };
-    register_system_inner(sys, Some(keep));
+    register_system_inner(sys, Some(keep))?;
     Ok(sys)
 }
 
