@@ -26,14 +26,17 @@ use hk_mod::dma::{DmaAddr, DmaBox};
 use hk_mod::drv_abi::{
     HK_GSO_NONE, HK_GSO_TCP4, HK_GSO_UDP_L4, HK_NETIF_F_GSO_UDP_L4, HK_NETIF_F_HW_CSUM,
     HK_NETIF_F_SG, HK_NETIF_F_TSO, HK_NETIF_F_TSO_ECN, HK_SKB_MAX_SEGS, HkDevice,
-    HkEthtoolChannels, HkEthtoolInfo, HkEthtoolRing, HkNetDev, HkNetDevOps, HkSkb, HkSkbTx,
+    HkEthtoolChannels, HkEthtoolInfo, HkEthtoolRing, HkNetDev, HkNetDevOps, HkRxMode, HkSkb,
+    HkSkbTx,
 };
-use hk_mod::err::{EMSGSIZE, ENOBUFS, ENODEV, ENOMEM, ModResult};
+use hk_mod::err::{EINVAL, EIO, EMSGSIZE, ENOBUFS, ENODEV, ENOMEM, ModResult};
+#[cfg(not(test))]
+use hk_mod::net::RxMode;
 use hk_mod::net::{
     NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef, NetDevRegistration,
     NetDevWeak, Skb, TxSkb, ethtool,
 };
-use hk_mod::sync::SpinLock;
+use hk_mod::sync::{SleepMutex, SpinLock};
 use hk_mod::{printkln, try_arc, try_box};
 use hk_virtio_abi::{
     Desc, HkVirtioDev, HkVirtioDriverOps, HkVirtioId, Sg, VIRTIO_DEV_ANY_ID, Virtqueue, VringCb,
@@ -48,6 +51,8 @@ mod net_feature {
     pub const HOST_TSO4: u32 = 11;
     pub const HOST_ECN: u32 = 13;
     pub const STATUS: u32 = 16;
+    pub const CTRL_VQ: u32 = 17;
+    pub const CTRL_RX: u32 = 18;
     pub const HOST_USO: u32 = 56;
 }
 
@@ -115,6 +120,29 @@ const TX_BATCH: usize = 16;
 const _: () = assert!(TX_TABLE + TX_DESCS * size_of::<Desc>() <= TX_SLOT);
 const RXQ: u16 = 0;
 const TXQ: u16 = 1;
+/// The control queue: after the one queue pair (no VIRTIO_NET_F_MQ)
+const CTRLQ: u16 = 2;
+
+/// Control commands, (class, command)
+#[cfg(not(test))]
+mod ctrl {
+    pub const RX_PROMISC: (u8, u8) = (0, 0);
+    pub const RX_ALLMULTI: (u8, u8) = (0, 1);
+    pub const MAC_TABLE_SET: (u8, u8) = (1, 0);
+    /// The status byte of a command carried out
+    pub const OK: u8 = 0;
+    pub const HDR: usize = 2;
+}
+
+/// One of VIRTIO_NET_CTRL_MAC_TABLE_SET's two tables: the count, then the
+/// addresses
+fn mac_table(macs: &[[u8; 6]], out: &mut Vec<u8>) -> ModResult<()> {
+    let n = u32::try_from(macs.len()).map_err(|_| ENOMEM)?;
+    out.try_reserve(4 + macs.len() * 6).map_err(|_| ENOMEM)?;
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(macs.as_flattened());
+    Ok(())
+}
 
 #[cfg(not(test))]
 mod driver {
@@ -206,10 +234,58 @@ mod driver {
         }
     }
 
+    /// The control queue (Linux virtnet_info cvq, under cvq_lock): one
+    /// command at a time, polled for its answer
+    struct CtrlQueue {
+        vq: Virtqueue,
+    }
+
+    impl CtrlQueue {
+        /// Carry out `cmd` with `data`, whose pieces are descriptors of
+        /// their own (Linux virtnet_send_command)
+        fn send(&mut self, dma_mask: u64, cmd: (u8, u8), data: &[&[u8]]) -> ModResult<()> {
+            let len: usize = data.iter().map(|d| d.len()).sum();
+            let status = ctrl::HDR + len;
+            let mem = DmaBox::alloc(dma_mask, status + 1, false).ok_or(ENOMEM)?;
+            let sg = |off: usize, n: usize| -> ModResult<Sg> {
+                let n = u32::try_from(n).map_err(|_| ENOMEM)?;
+                Ok(Sg::new(mem.dma_addr_at(off).ok_or(ENOMEM)?, n))
+            };
+            mem.copy_from_slice(0, &[cmd.0, cmd.1]);
+            let mut out = Vec::new();
+            out.try_reserve_exact(1 + data.len()).map_err(|_| ENOMEM)?;
+            out.push(sg(0, ctrl::HDR)?);
+            let mut off = ctrl::HDR;
+            for d in data {
+                mem.copy_from_slice(off, d);
+                out.push(sg(off, d.len())?);
+                off += d.len();
+            }
+            mem.copy_from_slice(status, &[!ctrl::OK]);
+            self.vq.add(&out, &[sg(status, 1)?], 0).map_err(|_| EIO)?;
+            self.vq.kick();
+            // The kick traps into the hypervisor, which answers at once
+            while self.vq.get().is_none() {
+                if self.vq.is_broken() {
+                    // The device may yet write to it
+                    core::mem::forget(mem);
+                    return Err(EIO);
+                }
+                hk_mod::sync::cond_resched();
+                core::hint::spin_loop();
+            }
+            let mut st = [0u8];
+            mem.copy_to_slice(status, &mut st);
+            if st[0] == ctrl::OK { Ok(()) } else { Err(EIO) }
+        }
+    }
+
     struct VirtioNet {
         vdev: VirtioDevRef,
         rx: SpinLock<Option<RxQueue>>,
         tx: SpinLock<Option<TxQueue>>,
+        /// None without the feature
+        cvq: SleepMutex<Option<CtrlQueue>>,
         rx_cb: VringCb,
         tx_cb: VringCb,
         /// Lock-free pointer to owned `Box<NapiHandle>` set before `request_irq`
@@ -243,6 +319,32 @@ mod driver {
                 return true;
             }
             self.vdev.read_config(|d| d.cfg16(cfg::STATUS)) & S_LINK_UP != 0
+        }
+
+        /// Set the device's filter (Linux virtnet_rx_mode_work). Until
+        /// the first time it passes on every frame.
+        fn set_rx_mode(&self, mode: &RxMode<'_>) {
+            let mut cvq = self.cvq.lock();
+            let Some(q) = cvq.as_mut() else {
+                return;
+            };
+            let mask = self.vdev.dma_mask();
+            // Each on its own: one that fails keeps no other back
+            let told = |what: &str, r: ModResult<()>| {
+                if let Err(e) = r {
+                    let id = self.vdev.bus_id();
+                    printkln!("virtio-net: {}: failed to set {} ({})", id, what, e);
+                }
+            };
+            let on = [mode.promisc.into()];
+            told("promiscuous mode", q.send(mask, ctrl::RX_PROMISC, &[&on]));
+            let on = [mode.allmulti.into()];
+            told("allmulti mode", q.send(mask, ctrl::RX_ALLMULTI, &[&on]));
+            let (mut uc, mut mc) = (Vec::new(), Vec::new());
+            let set = mac_table(mode.uc, &mut uc)
+                .and_then(|()| mac_table(mode.mc, &mut mc))
+                .and_then(|()| q.send(mask, ctrl::MAC_TABLE_SET, &[&uc, &mc]));
+            told("MAC filter table", set);
         }
 
         fn update_carrier_borrow(&self, dev: NetDevBorrow) {
@@ -522,6 +624,15 @@ mod driver {
     }
 
     /// # Safety
+    /// Kernel calls with `ctx` = `Arc<VirtioNet>` and a live `mode`.
+    unsafe extern "C" fn vn_set_rx_mode(ctx: *mut c_void, mode: *const HkRxMode) {
+        // SAFETY: `ctx` points to live `VirtioNet`.
+        let d = unsafe { &*ctx.cast::<VirtioNet>() };
+        // SAFETY: `mode` is live for this call.
+        d.set_rx_mode(&unsafe { RxMode::from_raw(mode) });
+    }
+
+    /// # Safety
     /// Kernel calls with `ctx` = `Arc<VirtioNet>` and writable `out`.
     unsafe extern "C" fn vn_ethtool(ctx: *mut c_void, out: *mut HkEthtoolInfo) {
         // SAFETY: `ctx` points to live `VirtioNet`.
@@ -589,12 +700,24 @@ mod driver {
         mac
     }
 
+    /// The control queue, if the device has one that sets its filter
+    fn setup_cvq(vdev: &VirtioDevRef) -> ModResult<Option<CtrlQueue>> {
+        match [net_feature::CTRL_VQ, net_feature::CTRL_RX].map(|f| vdev.has_feature(f)) {
+            [true, true] => Ok(Some(CtrlQueue {
+                vq: vdev.setup_poll_vq(CTRLQ)?,
+            })),
+            // Linux virtnet_validate_features
+            [false, true] => Err(EINVAL),
+            _ => Ok(None),
+        }
+    }
+
     /// The virtqueues with their buffers. They interrupt through MSI-X,
     /// a vector each and one for the configuration, else INTx (Linux
     /// vp_find_vqs); on an error the caller frees the vectors
     fn setup_queues(vdev: &VirtioDevRef) -> ModResult<(RxQueue, TxQueue)> {
         let dma_mask = vdev.dma_mask();
-        let _ = vdev.alloc_vectors(&[0, 0])?;
+        let _ = vdev.alloc_vectors(&[0, 0])?; // none for the control queue
         let rvq = vdev.setup_vq(RXQ)?;
         let tvq = match vdev.setup_vq(TXQ) {
             Ok(q) => q,
@@ -658,7 +781,11 @@ mod driver {
             return;
         };
         let pools = (rx.pool, tx.slots, tx.bufs);
-        if d.vdev.del_vqs([rx.vq, tx.vq]).is_err() {
+        let cvq = d.cvq.lock().take().map(|c| c.vq);
+        if d.vdev
+            .del_vqs([rx.vq, tx.vq].into_iter().chain(cvq))
+            .is_err()
+        {
             printkln!("virtio-net: {}: reset failed", d.vdev.bus_id());
             core::mem::forget(pools);
         }
@@ -740,6 +867,10 @@ mod driver {
             return ENODEV;
         };
 
+        let cvq_lock = match SleepMutex::try_new(None, 8) {
+            Ok(l) => l,
+            Err(e) => return e,
+        };
         let mac = read_mac(&vdev);
         let (rx, tx) = match setup_queues(&vdev) {
             Ok(q) => q,
@@ -757,6 +888,7 @@ mod driver {
             vdev: vdev.clone(),
             rx: rx_lock,
             tx: tx_lock,
+            cvq: cvq_lock,
             rx_cb,
             tx_cb,
             napi: AtomicPtr::new(core::ptr::null_mut()),
@@ -778,6 +910,13 @@ mod driver {
         };
         *device.rx.lock() = Some(rx);
         *device.tx.lock() = Some(tx);
+        match setup_cvq(&vdev) {
+            Ok(q) => *device.cvq.lock() = q,
+            Err(e) => {
+                virtnet_del_vqs(&device);
+                return e;
+            }
+        }
 
         let weak_dev = Arc::downgrade(&device);
         let napi_box = match NapiHandle::create(NAPI_POLL_WEIGHT, move |budget| {
@@ -820,13 +959,15 @@ mod driver {
             open: Some(vn_open),
             stop: Some(vn_stop),
             // Without VIRTIO_NET_F_CTRL_RX the device passes every frame
-            set_promisc: None,
+            set_rx_mode: Some(vn_set_rx_mode),
             ethtool_info: Some(vn_ethtool),
             post_alloc: Some(vn_post_alloc),
             drop_ctx: Some(vn_drop_ops_ctx),
             mtu: 1500,
             max_mtu: 1500,
             features: netdev_features(|f| vdev.has_feature(f)),
+            // Without the control queue it passes on every frame anyway
+            unicast_filter: true,
         };
         // SAFETY: `ops` callbacks match `VirtioNet`; `register_raw` drops `ctx` on failure.
         let netdev = match unsafe {
@@ -912,6 +1053,8 @@ mod driver {
                 net_feature::HOST_TSO4,
                 net_feature::HOST_ECN,
                 net_feature::STATUS,
+                net_feature::CTRL_VQ,
+                net_feature::CTRL_RX,
                 net_feature::HOST_USO,
             ]
             .iter()

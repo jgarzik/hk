@@ -33,13 +33,13 @@ mod driver {
     use hk_mod::dma::{IoRemap, wmb};
     use hk_mod::drv_abi::{
         HK_NETIF_F_HW_CSUM, HK_NETIF_F_SG, HK_NETIF_F_TSO, HkDevice, HkDriverOps, HkEthtoolInfo,
-        HkEthtoolRing, HkNetDev, HkNetDevOps, HkSkb,
+        HkEthtoolRing, HkNetDev, HkNetDevOps, HkRxMode, HkSkb,
     };
     use hk_mod::err::{EIO, ENOBUFS, ENODEV, ENOMEM, ModResult};
     use hk_mod::irq::IrqReturn;
     use hk_mod::net::{
         NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef, NetDevRegistration,
-        NetDevWeak, Skb, ethtool,
+        NetDevWeak, RxMode, Skb, ethtool,
     };
     use hk_mod::pci::{
         PCI_IRQ_ALL_TYPES, PCI_IRQ_LEGACY, PCI_IRQ_MSI, PciDev, PciDriver, PciId, PciIrqHandler,
@@ -427,10 +427,14 @@ mod driver {
             self.purge_tx();
         }
 
-        fn set_promisc(&self, enable: bool) {
+        /// Linux e1000e_set_rx_mode; other unicast addresses than the
+        /// first are left to promiscuous mode
+        fn set_rx_mode(&self, mode: &RxMode<'_>) {
             let io = self.io();
             let mut hw = self.hw.lock();
-            hw.promisc = enable;
+            hw.promisc = mode.promisc;
+            hw.allmulti = mode.allmulti;
+            hw.set_mc_list(&io, mode.mc);
             hw.apply_rx_mode(&io);
         }
 
@@ -479,10 +483,11 @@ mod driver {
 
     /// # Safety
     /// Kernel calls with `ctx` from `Arc::into_raw(E1000e)`.
-    unsafe extern "C" fn e1000e_set_promisc(ctx: *mut c_void, enable: bool) {
+    unsafe extern "C" fn e1000e_set_rx_mode(ctx: *mut c_void, mode: *const HkRxMode) {
         // SAFETY: `ctx` points to live `E1000e`.
         let d = unsafe { &*ctx.cast::<E1000e>() };
-        d.set_promisc(enable);
+        // SAFETY: `mode` is live for this call.
+        d.set_rx_mode(&unsafe { RxMode::from_raw(mode) });
     }
 
     /// # Safety
@@ -778,7 +783,7 @@ mod driver {
             xmit: e1000e_xmit,
             open: Some(e1000e_open),
             stop: Some(e1000e_stop),
-            set_promisc: Some(e1000e_set_promisc),
+            set_rx_mode: Some(e1000e_set_rx_mode),
             ethtool_info: Some(e1000e_ethtool),
             post_alloc: Some(e1000e_post_alloc),
             drop_ctx: Some(e1000e_drop_ops_ctx),
@@ -789,6 +794,7 @@ mod driver {
             } else {
                 0
             },
+            unicast_filter: false,
         };
         // SAFETY: `ops` callbacks match `E1000e`; `register_raw` drops `ctx` on failure.
         let netdev = match unsafe {

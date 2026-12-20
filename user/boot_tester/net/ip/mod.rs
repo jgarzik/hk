@@ -127,7 +127,7 @@ impl Drop for Wire {
 }
 
 /// The address of link `idx`
-fn mac_of(nl: &mut Nl, idx: u32) -> Option<[u8; 6]> {
+pub fn mac_of(nl: &mut Nl, idx: u32) -> Option<[u8; 6]> {
     let seq = nl.send(&mut Req::new(RTM_GETLINK, 0, &ifinfo(idx, 0, 0)));
     let buf = rxbuf();
     let n = usize::try_from(nl.recv(buf, 0)).ok()?;

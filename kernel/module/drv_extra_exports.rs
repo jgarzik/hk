@@ -1472,11 +1472,25 @@ impl NetDeviceOps for ModNetDevOps {
         }
     }
 
-    fn set_promisc(&self, enable: bool) {
-        if let Some(f) = self.ops.set_promisc {
-            // SAFETY: module callback contract.
-            unsafe { f(self.ops.ctx, enable) };
-        }
+    fn set_rx_mode(&self, mode: &crate::net::dev_addr::RxMode<'_>) {
+        let Some(f) = self.ops.set_rx_mode else {
+            return;
+        };
+        let raw = HkRxMode {
+            uc: mode.uc.as_ptr(),
+            uc_count: mode.uc.len(),
+            mc: mode.mc.as_ptr(),
+            mc_count: mode.mc.len(),
+            promisc: mode.promisc,
+            allmulti: mode.allmulti,
+        };
+        // SAFETY: module callback contract; `raw` and the lists in it are
+        // live for the call.
+        unsafe { f(self.ops.ctx, &raw const raw) };
+    }
+
+    fn unicast_filter(&self) -> bool {
+        self.ops.unicast_filter
     }
 
     fn ethtool_info(&self) -> EthtoolInfo {

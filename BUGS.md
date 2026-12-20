@@ -217,9 +217,6 @@ Compared side by side with Linux; none is reproduced yet. Each needs its
 test first. Worst first within a group.
 
 Devices and interrupts:
-- virtio_net negotiates no control queue (VIRTIO_NET_F_CTRL_RX): the
-  device passes every frame on the wire, whoever it is for, and the stack
-  drops them (Linux virtnet_set_rx_mode).
 
 Routing:
 - A table's routes are listed longest prefix first (`FibTable.entries`),
@@ -380,9 +377,10 @@ signal->min_flt, signal->cmin_flt, ..).
 
 **Location**: `net/packet/`
 
-set_promisc is a no-op on virtio-net (which has no control queue: QEMU
-then delivers all frames), and no driver filters multicast: allmulti
-users are only counted.
+Only virtio_net filters by unicast addresses besides the device's own
+(PACKET_MR_UNICAST): e1000, e1000e and r8169 go promiscuous for one, as
+Linux r8169 does; Linux e1000 and e1000e use their other receive address
+registers.
 Checksum state (TP_STATUS_CSUMNOTREADY, PACKET_VNET_HDR's NEEDS_CSUM):
 a corked UDP datagram to a device with checksum offload is
 CHECKSUM_PARTIAL like any other (`udp::UdpSock::xmit`; Linux

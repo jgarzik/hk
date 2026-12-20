@@ -379,6 +379,9 @@ pub struct InDevice {
     /// (Linux dev->ip_ptr NULL). Written under RTNL; a reader may act
     /// on the old value as one of Linux's on the old in_device.
     off: AtomicBool,
+
+    /// The device is in the all-hosts group (ip_mc_up); under RTNL
+    all_hosts: AtomicBool,
 }
 
 /// The least MTU IPv4 works on a device with (Linux IPV4_MIN_MTU,
@@ -393,6 +396,7 @@ impl Default for InDevice {
             arp_parms: crate::net::neigh::NeighParms::arp_default(),
             sysctl: crate::sync::spin::Mutex::new(None),
             off: AtomicBool::new(false),
+            all_hosts: AtomicBool::new(false),
         }
     }
 }
@@ -866,6 +870,7 @@ pub fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
         ifa.scope = RT_SCOPE_HOST;
         let _ = inet_insert_ifa(rtnl, net, dev, ifa, NlInfo::default(), None);
     }
+    ip_mc_up(rtnl, dev);
     arp_notify(rtnl, net, dev);
     // Each route insert takes RTNL-side locks: a reference per address
     for ifa in dev.in_dev().ifa_list.snapshot() {
@@ -881,9 +886,35 @@ pub fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
 pub fn inetdev_changemtu(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     let in_dev = dev.in_dev();
     match (dev.mtu() >= IPV4_MIN_MTU, in_dev.is_on()) {
-        (true, false) => in_dev.init(net, &dev.name()),
+        (true, false) => {
+            in_dev.init(net, &dev.name());
+            if dev.is_up() {
+                ip_mc_up(rtnl, dev);
+            }
+        }
         (false, true) => inetdev_off(rtnl, net, dev, false),
         _ => {}
+    }
+}
+
+/// The link-layer group of 224.0.0.1 (Linux ip_eth_mc_map)
+const ALL_HOSTS_MAC: [u8; 6] = [0x01, 0x00, 0x5e, 0, 0, 1];
+
+/// Take frames to the all-hosts group while `dev` is up (Linux ip_mc_up:
+/// ip_mc_inc_group of IGMP_ALL_HOSTS), if it has an address for it
+/// (arp_mc_map: lo does not)
+fn ip_mc_up(rtnl: &RtnlGuard, dev: &NetDevice) {
+    if dev.is_loopback() || dev.in_dev().all_hosts.load(Ordering::Relaxed) {
+        return;
+    }
+    let on = dev.mc_change(rtnl, ALL_HOSTS_MAC, true).is_ok();
+    dev.in_dev().all_hosts.store(on, Ordering::Relaxed);
+}
+
+/// Leave it again (Linux ip_mc_down)
+fn ip_mc_down(rtnl: &RtnlGuard, dev: &NetDevice) {
+    if dev.in_dev().all_hosts.swap(false, Ordering::Relaxed) {
+        let _ = dev.mc_change(rtnl, ALL_HOSTS_MAC, false);
     }
 }
 
@@ -899,6 +930,7 @@ pub fn arp_notify(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
 /// Device went down (Linux fib_netdev_event NETDEV_DOWN): routes through
 /// it go, except host-scope (local) ones, and its ARP entries
 pub fn inetdev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+    ip_mc_down(rtnl, dev);
     crate::net::inet::nexthop::nexthop_flush_dev(rtnl, net, dev, false);
     fib::fib_disable_ip(rtnl, net, dev, false, false);
 }
@@ -917,6 +949,7 @@ fn inetdev_off(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>, unreg
     dev.in_dev().off.store(true, Ordering::Release);
     dev.in_dev().sysctl_unregister();
     netconf::notify_del(net, dev);
+    ip_mc_down(rtnl, dev);
     while let Some(ifa) = dev.in_dev().ifa_list.find(|_| true) {
         inet_del_ifa_inner(rtnl, net, dev, &ifa, NlInfo::default(), true);
     }

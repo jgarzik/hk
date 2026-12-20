@@ -1,6 +1,8 @@
 //! Hardware state machine for Intel e1000e controllers (82571/82572/82573/82574L
 //! and ICH/PCH I217/I218/I219) over `RegIo`.
 
+use hk_mod::net::intel_mta;
+
 use crate::regs::{
     ChipInfo, LinkInfo, MacFamily, RegIo, ctrl, ctrl_ext, decode_status_link, eecd, eiac_for_msix,
     encode_ivar_82574, gcr, icr, rah, rctl, read_mac_from_eerd, read_mac_from_rar0, reg, rfctl,
@@ -48,6 +50,7 @@ pub struct HwState {
     pub chip: ChipInfo,
     pub mac: [u8; 6],
     pub promisc: bool,
+    pub allmulti: bool,
     pub irq: IrqConfig,
 }
 
@@ -57,6 +60,7 @@ impl HwState {
             chip,
             mac: [0; 6],
             promisc: false,
+            allmulti: false,
             irq: IrqConfig::new(chip, IrqMode::Legacy, 1),
         }
     }
@@ -218,13 +222,34 @@ impl HwState {
         true
     }
 
-    /// Apply current promiscuous mode (`UPE | MPE`) to `RCTL`.
+    /// `RCTL`'s bits for the mode
+    fn rx_mode_bits(&self) -> u32 {
+        match (self.promisc, self.allmulti) {
+            (true, _) => rctl::UPE | rctl::MPE,
+            (false, true) => rctl::MPE,
+            (false, false) => 0,
+        }
+    }
+
+    /// Take frames to the groups `mc` (Linux
+    /// e1000e_update_mc_addr_list_generic)
+    pub fn set_mc_list(&self, io: &impl RegIo, mc: &[[u8; 6]]) {
+        let put = |mta: &[u32]| {
+            for (i, v) in mta.iter().enumerate() {
+                io.write32(reg::mta(i), *v);
+            }
+        };
+        if self.chip.is_pch {
+            put(&intel_mta::<32>(mc));
+        } else {
+            put(&intel_mta::<{ reg::MTA_COUNT }>(mc));
+        }
+    }
+
+    /// Apply the mode (`UPE`, `MPE`) to `RCTL`.
     pub fn apply_rx_mode(&self, io: &impl RegIo) {
         let mut rctl_val = io.read32(reg::RCTL);
-        rctl_val &= !(rctl::UPE | rctl::MPE);
-        if self.promisc {
-            rctl_val |= rctl::UPE | rctl::MPE;
-        }
+        rctl_val = (rctl_val & !(rctl::UPE | rctl::MPE)) | self.rx_mode_bits();
         io.write32(reg::RCTL, rctl_val);
         io.flush();
     }
@@ -341,10 +366,7 @@ impl HwState {
         io.write32(reg::RADV, 0);
         io.write32(reg::RXDCTL, rxdctl::DEFAULT);
 
-        let mut rctl_val = rctl::EN | rctl::BAM | rctl::BSIZE_2048 | rctl::SECRC;
-        if self.promisc {
-            rctl_val |= rctl::UPE | rctl::MPE;
-        }
+        let rctl_val = rctl::EN | rctl::BAM | rctl::BSIZE_2048 | rctl::SECRC | self.rx_mode_bits();
         io.write32(reg::RCTL, rctl_val);
 
         // Configure TX ring 0.

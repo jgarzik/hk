@@ -9,6 +9,7 @@ mod carrier;
 mod ethnl;
 mod notify;
 mod promisc;
+pub mod rx_mode;
 mod veth_rx;
 
 const MSG_DONTWAIT: i32 = 0x40;
@@ -16,6 +17,7 @@ const MSG_DONTWAIT: i32 = 0x40;
 pub fn run_tests() {
     crate::helpers::println(b"=== Network Device Tests ===");
     promisc::run_tests();
+    rx_mode::run_tests();
     notify::run_tests();
     carrier::run_tests();
     veth_rx::run_tests();

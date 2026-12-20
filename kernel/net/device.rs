@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use crate::sync::spin::RwLock;
 
 use crate::net::KernelError;
+use crate::net::dev_addr::{HwAddr, HwAddrs, RxMode};
 use crate::net::inet::ifaddr::InDevice;
 use crate::net::skb::SkBuff;
 
@@ -151,11 +152,17 @@ pub trait NetDeviceOps: Send + Sync {
         Err(KernelError::OperationNotSupported)
     }
 
-    /// Set promiscuous mode
-    fn set_promisc(&self, _enable: bool) {}
+    /// Filter received frames by `mode` from now on (Linux
+    /// ndo_set_rx_mode; its sleepable form, ndo_set_rx_mode_async):
+    /// called under RTNL with the device up, at each change and once it
+    /// opened
+    fn set_rx_mode(&self, _mode: &RxMode<'_>) {}
 
-    /// Set multicast list
-    fn set_multicast_list(&self, _addrs: &[[u8; 6]]) {}
+    /// The device can filter by a list of unicast addresses (Linux
+    /// IFF_UNICAST_FLT); else it goes promiscuous for one
+    fn unicast_filter(&self) -> bool {
+        false
+    }
 
     /// Virtual link kind name (e.g. `"dummy"`, `"veth"`), or `None` for
     /// non-deletable hardware/loopback devices (Linux `rtnl_link_ops.kind`).
@@ -430,6 +437,9 @@ pub struct NetDevice {
     /// there are any
     promiscuity: AtomicU32,
     allmulti: AtomicU32,
+    /// The addresses it takes frames for besides its own (Linux
+    /// dev->uc, dev->mc); changed under RTNL
+    hw_addrs: crate::sync::Mutex<HwAddrs>,
     /// The administrator's IFF_PROMISC and IFF_ALLMULTI, the ones
     /// reported to userspace (Linux dev->gflags); changed under RTNL
     gflags: AtomicU32,
@@ -498,6 +508,7 @@ impl NetDevice {
             ],
             promiscuity: AtomicU32::new(0),
             allmulti: AtomicU32::new(0),
+            hw_addrs: crate::sync::Mutex::new(HwAddrs::default()),
             gflags: AtomicU32::new(0),
             parent: spin::Once::new(),
             kdev: spin::Once::new(),
@@ -912,6 +923,7 @@ impl NetDevice {
             return Err(e);
         }
         self.flags.fetch_or(flags::IFF_UP, Ordering::AcqRel);
+        self.set_rx_mode();
         // Linux dev_activate
         self.set_tx_active(self.carrier_ok());
         Ok(())
@@ -953,23 +965,89 @@ impl NetDevice {
     /// without its announcement, see `rtnl::dev_set_promiscuity`; RTNL
     /// held): the driver is told on the first and last one
     pub(crate) fn set_promiscuity(&self, _rtnl: &crate::net::rtnl::RtnlGuard, inc: i32) {
-        if self.count_users(&self.promiscuity, flags::IFF_PROMISC, inc) {
+        if self.promisc_users(inc) {
+            self.set_rx_mode();
+        }
+    }
+
+    /// Count a promiscuity user; true if the mode changed
+    fn promisc_users(&self, inc: i32) -> bool {
+        let changed = self.count_users(&self.promiscuity, flags::IFF_PROMISC, inc);
+        if changed {
             let on = self.admin_flags() & flags::IFF_PROMISC != 0;
             crate::printkln!(
                 "{}: {} promiscuous mode",
                 self.name(),
                 if on { "entered" } else { "left" }
             );
-            if let Some(ops) = self.ops() {
-                ops.set_promisc(on);
-            }
         }
+        changed
     }
 
     /// Add or remove an allmulti user (Linux netif_set_allmulti, RTNL
-    /// held); no driver filters multicast
+    /// held)
     pub(crate) fn set_allmulti(&self, _rtnl: &crate::net::rtnl::RtnlGuard, inc: i32) {
-        self.count_users(&self.allmulti, flags::IFF_ALLMULTI, inc);
+        if self.count_users(&self.allmulti, flags::IFF_ALLMULTI, inc) {
+            self.set_rx_mode();
+        }
+    }
+
+    /// Take frames for the unicast address `a` too, or with `add` unset
+    /// no longer for this user (Linux dev_uc_add, dev_uc_del; RTNL held)
+    pub(crate) fn uc_change(
+        &self,
+        _rtnl: &crate::net::rtnl::RtnlGuard,
+        a: HwAddr,
+        add: bool,
+    ) -> Result<(), KernelError> {
+        {
+            let mut l = self.hw_addrs.lock();
+            if add { l.uc.add(a) } else { l.uc.del(a) }?;
+        }
+        self.set_rx_mode();
+        Ok(())
+    }
+
+    /// The same for the multicast group `a` (Linux dev_mc_add,
+    /// dev_mc_del)
+    pub(crate) fn mc_change(
+        &self,
+        _rtnl: &crate::net::rtnl::RtnlGuard,
+        a: HwAddr,
+        add: bool,
+    ) -> Result<(), KernelError> {
+        {
+            let mut l = self.hw_addrs.lock();
+            if add { l.mc.add(a) } else { l.mc.del(a) }?;
+        }
+        self.set_rx_mode();
+        Ok(())
+    }
+
+    /// Tell the driver which frames to pass on (Linux __dev_set_rx_mode;
+    /// RTNL held): nothing while the device is down, opening it comes
+    /// here again
+    fn set_rx_mode(&self) {
+        if !self.is_up() {
+            return;
+        }
+        let Some(ops) = self.ops() else {
+            return;
+        };
+        let mut l = self.hw_addrs.lock();
+        // Linux netif_uc_promisc_update
+        let want = !ops.unicast_filter() && !l.uc.addrs().is_empty();
+        if want != l.uc_promisc {
+            l.uc_promisc = want;
+            self.promisc_users(if want { 1 } else { -1 });
+        }
+        let fl = self.admin_flags();
+        ops.set_rx_mode(&RxMode {
+            promisc: fl & flags::IFF_PROMISC != 0,
+            allmulti: fl & flags::IFF_ALLMULTI != 0,
+            uc: l.uc.addrs(),
+            mc: l.mc.addrs(),
+        });
     }
 
     /// Add `inc` to the user count `n` of `flag`, which is set while

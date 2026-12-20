@@ -31,14 +31,14 @@ mod driver {
     use hk_mod::dev::DeviceRef;
     use hk_mod::dma::{IoRemap, wmb};
     use hk_mod::drv_abi::{
-        HkDevice, HkDriverOps, HkEthtoolInfo, HkEthtoolRing, HkNetDev, HkNetDevOps, HkSkb,
+        HkDevice, HkDriverOps, HkEthtoolInfo, HkEthtoolRing, HkNetDev, HkNetDevOps, HkRxMode, HkSkb,
     };
     use hk_mod::err::{EIO, ENODEV, ENOMEM, ModResult};
     use hk_mod::firmware::firmware_request_nowarn;
     use hk_mod::irq::IrqReturn;
     use hk_mod::net::{
         NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef, NetDevRegistration,
-        NetDevWeak, Skb, ethtool,
+        NetDevWeak, RxMode, Skb, ethtool,
     };
     use hk_mod::pci::{
         PCI_IRQ_ALL_TYPES, PCI_IRQ_LEGACY, PciDev, PciDriver, PciId, PciIrqHandler, PciIrqMode,
@@ -49,13 +49,13 @@ mod driver {
 
     use crate::desc::{RING_SIZE, RxOutcome, RxRing, TxRing};
     use crate::fw::ParsedFirmware;
-    use crate::phy::{HwState, read_link_info};
+    use crate::phy::{HwState, MC_ALL, mc_filter, read_link_info};
     use crate::regs::{
         DEVICE_0E10, DEVICE_2502, DEVICE_2600, DEVICE_3000, DEVICE_5000, DEVICE_8129, DEVICE_8136,
         DEVICE_8161, DEVICE_8162, DEVICE_8167, DEVICE_8168, DEVICE_8169, DEVICE_AT_C107,
-        DEVICE_DLINK_4300, DEVICE_DLINK_4302, DEVICE_USR_0116, MmioRegIo, REGS_MIN_SIZE, RegIo,
-        VENDOR_AT, VENDOR_DLINK, VENDOR_REALTEK, VENDOR_USR, config, extract_xid, identify_chip,
-        intr, reg, tppoll,
+        DEVICE_DLINK_4300, DEVICE_DLINK_4302, DEVICE_USR_0116, MacVersion, MmioRegIo,
+        REGS_MIN_SIZE, RegIo, VENDOR_AT, VENDOR_DLINK, VENDOR_REALTEK, VENDOR_USR, config,
+        extract_xid, identify_chip, intr, reg, tppoll,
     };
 
     const DMA_MASK_32: u64 = 0xFFFF_FFFF;
@@ -361,13 +361,20 @@ mod driver {
             self.pci().disable_device();
         }
 
-        fn set_promisc(&self, enable: bool) {
+        fn set_rx_mode(&self, mode: &RxMode<'_>) {
             let io = self.io();
             let running = self.netdev().is_some_and(|d| d.is_running());
             let mut hw = self.hw.lock();
-            hw.promisc = enable;
+            hw.promisc = mode.promisc;
+            // Ver35 cannot filter by group (Linux rtl_set_rx_mode)
+            let all = mode.allmulti || hw.mac_version == MacVersion::Ver35;
+            hw.mc_filter = if mode.promisc || all {
+                MC_ALL
+            } else {
+                mc_filter(mode.mc)
+            };
             if running {
-                hw.apply_rx_mode(&io, [0xFFFF_FFFF, 0xFFFF_FFFF]);
+                hw.apply_rx_mode(&io, hw.mc_filter);
             }
         }
 
@@ -416,10 +423,11 @@ mod driver {
 
     /// # Safety
     /// Kernel calls with `ctx` from `Arc::into_raw(R8169)`.
-    unsafe extern "C" fn r8169_set_promisc(ctx: *mut c_void, enable: bool) {
+    unsafe extern "C" fn r8169_set_rx_mode(ctx: *mut c_void, mode: *const HkRxMode) {
         // SAFETY: `ctx` points to live `R8169`.
         let d = unsafe { &*ctx.cast::<R8169>() };
-        d.set_promisc(enable);
+        // SAFETY: `mode` is live for this call.
+        d.set_rx_mode(&unsafe { RxMode::from_raw(mode) });
     }
 
     /// # Safety
@@ -742,13 +750,14 @@ mod driver {
             xmit: r8169_xmit,
             open: Some(r8169_open),
             stop: Some(r8169_stop),
-            set_promisc: Some(r8169_set_promisc),
+            set_rx_mode: Some(r8169_set_rx_mode),
             ethtool_info: Some(r8169_ethtool),
             post_alloc: Some(r8169_post_alloc),
             drop_ctx: Some(r8169_drop_ops_ctx),
             mtu: 1500,
             max_mtu: 1500,
             features: 0,
+            unicast_filter: false,
         };
         // SAFETY: `ops` callbacks match `R8169`; `register_raw` drops `ctx` on failure.
         let netdev = match unsafe {

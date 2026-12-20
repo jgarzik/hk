@@ -56,6 +56,8 @@ pub mod arp;
 pub mod csum;
 #[path = "core/dev.rs"]
 pub mod dev;
+#[path = "core/dev_addr.rs"]
+pub mod dev_addr;
 pub mod device;
 pub mod devioctl;
 pub mod dgram;

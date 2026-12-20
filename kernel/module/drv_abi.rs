@@ -677,6 +677,19 @@ pub struct HkDmaSeg {
     pub _pad: u32,
 }
 
+/// What a device shall receive (`RxMode`); the lists are valid during
+/// the call
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkRxMode {
+    pub uc: *const [u8; 6],
+    pub uc_count: usize,
+    pub mc: *const [u8; 6],
+    pub mc_count: usize,
+    pub promisc: bool,
+    pub allmulti: bool,
+}
+
 /// Operations table for a loadable network device (`NetDeviceOps`).
 ///
 /// `xmit` takes ownership of `skb` and must eventually release it via
@@ -689,7 +702,7 @@ pub struct HkNetDevOps {
     pub xmit: unsafe extern "C" fn(ctx: *mut c_void, skb: *mut HkSkb) -> i32,
     pub open: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,
     pub stop: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,
-    pub set_promisc: Option<unsafe extern "C" fn(ctx: *mut c_void, enable: bool)>,
+    pub set_rx_mode: Option<unsafe extern "C" fn(ctx: *mut c_void, mode: *const HkRxMode)>,
     pub ethtool_info: Option<unsafe extern "C" fn(ctx: *mut c_void, out: *mut HkEthtoolInfo)>,
     pub post_alloc: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev) -> i32>,
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
@@ -697,6 +710,8 @@ pub struct HkNetDevOps {
     pub max_mtu: u32,
     /// `HK_NETIF_F_*`
     pub features: u64,
+    /// The device filters by a list of unicast addresses
+    pub unicast_filter: bool,
 }
 
 /// Operations table for a dynamically registered bio-based `Disk`.
@@ -906,10 +921,11 @@ mod tests {
         assert_eq!(offset_of!(HkEthtoolInfo, speed), 40);
         assert_eq!(offset_of!(HkEthtoolInfo, ring), 52);
         assert_eq!(offset_of!(HkEthtoolInfo, channels), 68);
-        assert_eq!(size_of::<HkNetDevOps>(), 80);
+        assert_eq!(size_of::<HkNetDevOps>(), 88);
         assert_eq!(size_of::<HkSkbTx>(), 24);
         assert_eq!(offset_of!(HkSkbTx, gso_type), 18);
         assert_eq!(size_of::<HkDmaSeg>(), 16);
+        assert_eq!(size_of::<HkRxMode>(), 40);
         assert_eq!(offset_of!(HkNetDevOps, mtu), 64);
         assert_eq!(size_of::<HkDiskOps>(), 40);
         assert_eq!(size_of::<HkTtyOps>(), 104);

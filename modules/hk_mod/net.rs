@@ -552,3 +552,65 @@ impl Drop for NapiHandle {
         }
     }
 }
+
+/// Which frames a device shall pass on besides those to its own address
+/// and broadcasts
+#[derive(Clone, Copy)]
+pub struct RxMode<'a> {
+    pub promisc: bool,
+    pub allmulti: bool,
+    pub uc: &'a [[u8; 6]],
+    pub mc: &'a [[u8; 6]],
+}
+
+impl<'a> RxMode<'a> {
+    /// # Safety
+    /// `raw` is what the kernel gave a `set_rx_mode` callback, and `'a`
+    /// ends with that call.
+    pub unsafe fn from_raw(raw: *const crate::drv_abi::HkRxMode) -> Self {
+        // SAFETY: the caller's: `raw` and both lists are live and
+        // readable; a Vec's pointer is non-null even when it is empty.
+        unsafe {
+            let m = &*raw;
+            Self {
+                promisc: m.promisc,
+                allmulti: m.allmulti,
+                uc: core::slice::from_raw_parts(m.uc, m.uc_count),
+                mc: core::slice::from_raw_parts(m.mc, m.mc_count),
+            }
+        }
+    }
+}
+
+/// The multicast table array of an Intel MAC with `N` registers for the
+/// groups `mc` (Linux e1000_hash_mc_addr_generic, mc_filter_type 0): a
+/// bit for each value of the hash, 12 bits of the address's last two
+/// bytes with 128 registers, 10 with 32
+pub fn intel_mta<const N: usize>(mc: &[[u8; 6]]) -> [u32; N] {
+    let mask = N * 32 - 1;
+    let shift = mask.count_ones() - 8;
+    let mut mta = [0u32; N];
+    for a in mc {
+        let h = mask & (usize::from(a[4]) >> (8 - shift) | usize::from(a[5]) << shift);
+        mta[h >> 5] |= 1 << (h & 31);
+    }
+    mta
+}
+
+#[cfg(test)]
+mod rx_mode_tests {
+    use super::intel_mta;
+
+    /// Hash values by Linux e1000_hash_mc_addr_generic's own example:
+    /// 01:AA:00:12:34:56 gives 0x563 with 128 registers
+    #[test]
+    fn mta_hash() {
+        let a = [[0x01, 0xAA, 0x00, 0x12, 0x34, 0x56]];
+        let m = intel_mta::<128>(&a);
+        assert_eq!(m[0x563 >> 5], 1 << (0x563 & 31));
+        assert_eq!(m.iter().filter(|r| **r != 0).count(), 1);
+        // 0x56 << 2 | 0x34 >> 6
+        let m = intel_mta::<32>(&a);
+        assert_eq!(m[0x158 >> 5], 1 << (0x158 & 31));
+    }
+}

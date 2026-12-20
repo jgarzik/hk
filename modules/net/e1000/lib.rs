@@ -21,13 +21,13 @@ use hk_mod::dev::DeviceRef;
 use hk_mod::dma::{DmaBox, DmaRing, IoRemap, wmb};
 use hk_mod::drv_abi::{
     HK_NETIF_F_HW_CSUM, HK_NETIF_F_SG, HK_NETIF_F_TSO, HkDevice, HkDriverOps, HkEthtoolInfo,
-    HkEthtoolRing, HkNetDev, HkNetDevOps, HkSkb,
+    HkEthtoolRing, HkNetDev, HkNetDevOps, HkRxMode, HkSkb,
 };
 use hk_mod::err::{ENOBUFS, ENODEV, ENOMEM, ModResult};
 use hk_mod::irq::{IrqRegistration, IrqReturn};
 use hk_mod::net::{
     NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef, NetDevRegistration,
-    NetDevWeak, Skb, ethtool,
+    NetDevWeak, RxMode, Skb, ethtool, intel_mta,
 };
 use hk_mod::pci::{PciDev, PciDriver, PciId};
 use hk_mod::sync::{SpinLock, msleep};
@@ -167,6 +167,7 @@ struct E1000 {
     pending_icr: AtomicU32,
     /// Promiscuous mode wanted; written under RTNL
     promisc: AtomicBool,
+    allmulti: AtomicBool,
     irqs: AtomicU64,
     irqs_not_ours: AtomicU64,
 }
@@ -253,16 +254,23 @@ impl E1000 {
     fn rctl(&self) -> u32 {
         let mode = if self.promisc.load(Ordering::Relaxed) {
             rctl::UPE | rctl::MPE
+        } else if self.allmulti.load(Ordering::Relaxed) {
+            rctl::MPE
         } else {
             0
         };
         rctl::EN | rctl::BAM | rctl::BSIZE_2048 | rctl::SECRC | mode
     }
 
-    /// Enter or leave promiscuous mode (RTNL held): now if the receiver
-    /// is on, else when it is turned on
-    fn set_promisc(&self, on: bool) {
-        self.promisc.store(on, Ordering::Relaxed);
+    /// Filter by `mode` (RTNL held, the device up; Linux
+    /// e1000_set_rx_mode). Other unicast addresses than the first are
+    /// left to promiscuous mode.
+    fn set_rx_mode(&self, mode: &RxMode<'_>) {
+        self.promisc.store(mode.promisc, Ordering::Relaxed);
+        self.allmulti.store(mode.allmulti, Ordering::Relaxed);
+        for (i, v) in (0u32..).zip(intel_mta::<128>(mode.mc)) {
+            self.write_reg(reg::MTA + i * 4, v);
+        }
         if self.read_reg(reg::RCTL) & rctl::EN != 0 {
             self.write_reg(reg::RCTL, self.rctl());
         }
@@ -589,9 +597,11 @@ unsafe extern "C" fn e1000_stop(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
 
 /// # Safety
 /// Kernel calls with `ctx` from `Arc::into_raw(E1000)`.
-unsafe extern "C" fn e1000_set_promisc(ctx: *mut c_void, enable: bool) {
+unsafe extern "C" fn e1000_set_rx_mode(ctx: *mut c_void, mode: *const HkRxMode) {
     // SAFETY: `ctx` points to live `E1000`.
-    unsafe { &*ctx.cast::<E1000>() }.set_promisc(enable);
+    let d = unsafe { &*ctx.cast::<E1000>() };
+    // SAFETY: `mode` is live for this call.
+    d.set_rx_mode(&unsafe { RxMode::from_raw(mode) });
 }
 
 /// # Safety
@@ -747,6 +757,7 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
         netdev: SpinLock::try_new(None, 7)?,
         pending_icr: AtomicU32::new(0),
         promisc: AtomicBool::new(false),
+        allmulti: AtomicBool::new(false),
         irqs: AtomicU64::new(0),
         irqs_not_ours: AtomicU64::new(0),
     };
@@ -807,13 +818,14 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
         xmit: e1000_xmit,
         open: Some(e1000_open),
         stop: Some(e1000_stop),
-        set_promisc: Some(e1000_set_promisc),
+        set_rx_mode: Some(e1000_set_rx_mode),
         ethtool_info: Some(e1000_ethtool),
         post_alloc: Some(e1000_post_alloc),
         drop_ctx: Some(e1000_drop_ops_ctx),
         mtu: 1500,
         max_mtu: 1500,
         features: HK_NETIF_F_SG | HK_NETIF_F_HW_CSUM | HK_NETIF_F_TSO,
+        unicast_filter: false,
     };
     // SAFETY: `ops` callbacks match `E1000`; `register_raw` drops `ctx` on failure.
     let netdev = match unsafe {

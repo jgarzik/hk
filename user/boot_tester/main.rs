@@ -447,6 +447,7 @@ pub fn run_all_tests() {
     net::nl_policy::run_tests();
     net::netconf::run_tests();
     net::netdev::run_tests();
+    net::link::rx_mode::run_eth_tests();
     net::neigh::run_tests();
     net::neigh_sysctl::run_tests();
     net::neigh_nl::run_tests();

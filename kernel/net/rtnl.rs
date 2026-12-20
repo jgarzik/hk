@@ -594,8 +594,8 @@ mod tests {
             [0; 6]
         }
 
-        fn set_promisc(&self, enable: bool) {
-            let add = if enable { 1 } else { 0x100 };
+        fn set_rx_mode(&self, mode: &crate::net::dev_addr::RxMode<'_>) {
+            let add = if mode.promisc { 1 } else { 0x100 };
             self.0.fetch_add(add, core::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -613,14 +613,22 @@ mod tests {
             Arc::clone(&ops) as Arc<dyn NetDeviceOps>,
         ));
         let r = lock();
-        change_flags(&r, &d, flags::IFF_PROMISC).unwrap();
+        d.open().unwrap();
+        assert_eq!(told(), 0x100);
+        ops.0.store(0, core::sync::atomic::Ordering::Relaxed);
+        change_flags(&r, &d, flags::IFF_UP | flags::IFF_PROMISC).unwrap();
         assert_eq!((told(), d.promiscuity()), (1, 1));
         d.set_promiscuity(&r, 1);
-        change_flags(&r, &d, 0).unwrap();
+        change_flags(&r, &d, flags::IFF_UP).unwrap();
         assert_eq!((told(), d.promiscuity()), (1, 1));
         assert_eq!(d.get_flags() & flags::IFF_PROMISC, 0);
         d.set_promiscuity(&r, -1);
         assert_eq!((told(), d.promiscuity()), (0x101, 0));
+        // A device that cannot filter by address goes promiscuous
+        d.uc_change(&r, [2, 0, 0, 0, 0, 9], true).unwrap();
+        assert_eq!((told() & 0xff, d.promiscuity()), (2, 1));
+        d.uc_change(&r, [2, 0, 0, 0, 0, 9], false).unwrap();
+        assert_eq!(d.promiscuity(), 0);
         assert_eq!(d.admin_flags() & flags::IFF_PROMISC, 0);
     }
 }
