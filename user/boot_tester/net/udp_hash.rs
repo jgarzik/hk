@@ -16,6 +16,8 @@ pub fn run_tests() {
     test_rehash();
     test_connected();
     test_reuseport_connected();
+    test_hash4();
+    test_hash4_auto();
     test_incoming_cpu();
     test_reuseport_cpu();
 }
@@ -307,6 +309,106 @@ fn test_reuseport_cpu() {
         got[0],
     );
     for fd in g {
+        close(fd);
+    }
+    t.done();
+}
+
+/// Many sockets on one address and port, each connected to a peer of
+/// its own (Linux udp_table.hash4): each peer reaches its socket alone;
+/// one that connects elsewhere or disconnects is found by its new peer,
+/// or by anybody, and no longer by its old one
+fn test_hash4() {
+    const N: usize = 48;
+    let mut t = T::new(b"UDP_HASH4");
+    let p = free_port();
+    let (any, r) = reuse_bind(ANY, p);
+    t.eq(b"bind wildcard", r, 0);
+    let mut s = [(-1i32, -1i32); N];
+    for x in &mut s {
+        let (fd, r) = reuse_bind(LO, p);
+        let (peer, port) = udp_lo();
+        t.eq(b"bind", r, 0);
+        t.eq(b"connect", connect(fd, LO, port), 0);
+        *x = (fd, peer);
+    }
+    for (i, &(_, peer)) in s.iter().enumerate() {
+        send_to(peer, &[i as u8], LO, p, 0);
+    }
+    for (i, &(fd, _)) in s.iter().enumerate() {
+        t.eq(b"own peer", recv1(fd), i as i64);
+    }
+    // One send of several datagrams goes to the same socket
+    const UDP_SEGMENT: i32 = 103;
+    let (fd, peer) = s[1];
+    t.eq(b"segment", setint(peer, SOL_UDP, UDP_SEGMENT, 100), 0);
+    t.eq(b"send", send_to(peer, &[7; 250], LO, p, 0), 250);
+    let mut b = [0u8; 300];
+    for n in [100, 100, 50] {
+        t.eq(b"part", recv(fd, &mut b, MSG_DONTWAIT), n);
+    }
+    t.eq(b"segment off", setint(peer, SOL_UDP, UDP_SEGMENT, 0), 0);
+    t.ok(b"wildcard quiet", quiet(any), 0);
+    // Connected elsewhere, its address unchanged
+    let (fd, old) = s[0];
+    let (new, port) = udp_lo();
+    t.eq(b"reconnect", connect(fd, LO, port), 0);
+    send_to(new, &[90], LO, p, 0);
+    t.eq(b"new peer", recv1(fd), 90);
+    send_to(old, &[91], LO, p, 0);
+    t.eq(b"old peer", recv1(any), 91);
+    t.ok(b"not the old peer's", quiet(fd), 0);
+    let x = udp();
+    t.eq(b"port in use", bind(x, ANY, p), EADDRINUSE);
+    t.eq(b"address in use", bind(x, LO, p), EADDRINUSE);
+    close(x);
+    // Disconnected: bound to an address and a port it keeps both
+    let unspec = SockAddrIn::new(0, 0, 0);
+    let r = hk_syscall::sys_connect(fd, sa(&unspec), 16);
+    t.eq(b"disconnect", r, 0);
+    t.ok(b"name kept", name(fd) == (LO, p), i64::from(name(fd).1));
+    send_to(new, &[92], LO, p, 0);
+    t.eq(b"from anybody", recv1(fd), 92);
+    for (i, &(fd, peer)) in s.iter().enumerate().skip(1) {
+        send_to(peer, &[i as u8], LO, p, 0);
+        t.eq(b"others stay", recv1(fd), i as i64);
+        close(fd);
+        send_to(peer, &[93], LO, p, 0);
+        t.eq(b"closed", recv1(s[0].0), 93);
+        close(peer);
+    }
+    for fd in [fd, old, new, any] {
+        close(fd);
+    }
+    t.done();
+}
+
+/// A socket that never bound: connect gives it an address and a port,
+/// disconnect takes both, again and again
+fn test_hash4_auto() {
+    let mut t = T::new(b"UDP_HASH4_AUTO");
+    let a = udp();
+    let (c, pc) = udp_lo();
+    let (d, pd) = udp_lo();
+    let unspec = SockAddrIn::new(0, 0, 0);
+    for i in 0..20u8 {
+        let (peer, port, other) = if i % 2 == 0 { (c, pc, d) } else { (d, pd, c) };
+        t.eq(b"connect", connect(a, LO, port), 0);
+        let (ip, p) = name(a);
+        t.ok(b"named", ip == LO && p != 0, i64::from(p));
+        send_to(peer, &[i], LO, p, 0);
+        t.eq(b"from peer", recv1(a), i64::from(i));
+        send_to(other, &[i], LO, p, 0);
+        t.ok(b"stranger", quiet(a), 0);
+        let r = hk_syscall::sys_connect(a, sa(&unspec), 16);
+        t.eq(b"disconnect", r, 0);
+        t.ok(b"no name", name(a) == (ANY, 0), i64::from(name(a).1));
+        // The port is free again
+        let x = udp();
+        t.eq(b"port free", bind(x, LO, p), 0);
+        close(x);
+    }
+    for fd in [a, c, d] {
         close(fd);
     }
     t.done();

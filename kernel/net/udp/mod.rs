@@ -170,6 +170,12 @@ pub struct UdpSock {
     /// Its hash2 hash (Linux udp_portaddr_hash): set when hashed and
     /// on rehash, under the socket lock
     portaddr_hash: AtomicU32,
+    /// Link on its four-tuple's hash4 slot while connected (Linux
+    /// udp_lrpa_node)
+    link4: NullsLink,
+    /// Its hash4 hash (Linux udp_lrpa_hash): set when hashed there,
+    /// under the socket lock
+    lrpa_hash: AtomicU32,
     /// Its SO_REUSEPORT group (Linux sk_reuseport_cb)
     reuse: ReuseCb<UdpSock>,
     /// The table reference's deferred release (Linux SOCK_RCU_FREE)
@@ -194,6 +200,8 @@ pub fn create() -> Result<Arc<dyn ProtoOps>, KernelError> {
         link: NullsLink::new(),
         link2: NullsLink::new(),
         portaddr_hash: AtomicU32::new(0),
+        link4: NullsLink::new(),
+        lrpa_hash: AtomicU32::new(0),
         reuse: ReuseCb::new(),
         rcu: RcuPuts::new(),
         me: me.clone(),
@@ -264,6 +272,10 @@ impl UdpSock {
     /// a port it did not fix released
     fn disconnect(&self) {
         let _g = self.op.lock();
+        // Before the peer is cleared, and whatever is bound: neither
+        // `rehash` nor `unhash` runs for a socket bound to an address
+        // and a port (Linux udp_unhash4_on_disconnect)
+        table::unhash4_on_disconnect(self);
         self.connected.store(false, Ordering::Release);
         self.sk.set_bound_dev_if(0);
         let (addr_lock, port_lock) = {
@@ -829,6 +841,7 @@ impl ProtoOps for UdpSock {
         if !self.reuse.is_none() {
             self.reuse.set_conns(&sock_reuseport::lock());
         }
+        table::hash4(self);
         Ok(())
     }
 

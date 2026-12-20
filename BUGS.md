@@ -153,10 +153,6 @@ socket saves the handshake's last ACK for TCP_DEFER_ACCEPT or pingpong
 mode but not for sk_write_pending (tcp_rcv_synsent_state_process: a
 writer waiting for the connection).
 
-UDP has no hash4 (Linux udp_table.hash4: connected sockets by
-four-tuple, looked up before hash2), and its compute_score lacks the
-sk_incoming_cpu point (hk does not track a socket's receiving CPU).
-
 r8169 takes linear skbs only, each checksummed by the stack (Linux
 rtl8169_tso_csum_v2 and rtl8169_xmit_frags, with their per-chip quirks).
 e1000e offers no checksum offload, scatter-gather or TSO on the 82571/2
