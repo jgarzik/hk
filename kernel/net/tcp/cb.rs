@@ -418,10 +418,14 @@ impl Seg {
 
 /// What a call into the control block asks the caller to do
 pub struct Out {
-    /// Segments to transmit, in order: skbs holding the TCP header and
-    /// payload with headroom for the rest, the ports and checksum left
-    /// to the socket (Linux: tcp_transmit_skb builds the header on the
-    /// clone)
+    /// What sends the segments, each as it is made, so that the control
+    /// block learns its fate at once (Linux icsk_af_ops->queue_xmit)
+    pub link: Option<Arc<dyn Link>>,
+    /// Without a `link`, the segments in order, for the caller to send
+    /// later (a SYN-ACK before its connection can be found): skbs
+    /// holding the TCP header and payload with headroom for the rest,
+    /// the ports and checksum left to the socket (Linux:
+    /// tcp_transmit_skb builds the header on the clone)
     pub segs: SkbHead<Box<SkBuff>>,
     /// The GFP segment buffers are allocated with (Linux passes it down
     /// to tcp_transmit_skb: GFP_ATOMIC from tcp_write_xmit, ACKs and
@@ -452,6 +456,25 @@ pub struct Out {
     pub tfo_disable: bool,
 }
 
+/// Sends a connection's segments
+pub trait Link: Send + Sync {
+    /// Send `skb`, built as [`Out::segs`] says, carrying the neighbour
+    /// confirmation `confirm`, which is cleared once it is routed
+    /// (Linux ip_queue_xmit; sock_confirm_neigh)
+    fn queue_xmit(&self, skb: Box<SkBuff>, confirm: &mut bool) -> Result<(), TxErr>;
+}
+
+/// Why a segment did not go out
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxErr {
+    /// The device's queue is full: congestion on this host (Linux's
+    /// positive errors, NET_XMIT_DROP)
+    Dropped,
+    /// Anything else: no memory, no route, the device down (Linux's
+    /// negative ones)
+    Failed,
+}
+
 /// What tcp_rcv_fastopen_synack teaches the cookie cache
 #[derive(Clone, Copy, Debug)]
 pub struct FoCache {
@@ -475,6 +498,7 @@ pub struct FoReq {
 impl Default for Out {
     fn default() -> Self {
         Self {
+            link: None,
             segs: SkbHead::new(),
             gfp: Gfp::ATOMIC,
             err: None,
@@ -491,19 +515,32 @@ impl Default for Out {
 }
 
 impl Out {
-    /// Queue a header-only segment `h` (SYN, ACK, RST), its buffer
-    /// allocated with `gfp`; false if that failed (the segment is lost,
-    /// as after Linux's failed alloc_skb in tcp_send_ack)
-    pub fn ctl(&mut self, mut h: Seg) -> bool {
-        let Some(mut skb) = SkBuff::alloc_tx(0, self.gfp) else {
-            return false;
-        };
-        h.set_len(0);
-        if super::output::put_seg(&mut skb, &h).is_none() {
-            return false;
+    /// Send `skb`
+    pub fn xmit(&mut self, skb: Box<SkBuff>, confirm: &mut bool) -> Result<(), TxErr> {
+        match &self.link {
+            Some(l) => l.queue_xmit(skb, confirm),
+            None => {
+                self.segs.push_back(skb);
+                Ok(())
+            }
         }
-        self.segs.push_back(skb);
-        true
+    }
+
+    /// The skb of a header-only segment `h` (SYN, ACK, RST), allocated
+    /// with `gfp`
+    pub fn ctl_skb(&self, mut h: Seg) -> Result<Box<SkBuff>, TxErr> {
+        let mut skb = SkBuff::alloc_tx(0, self.gfp).ok_or(TxErr::Failed)?;
+        h.set_len(0);
+        super::output::put_seg(&mut skb, &h).ok_or(TxErr::Failed)?;
+        Ok(skb)
+    }
+
+    /// Send a header-only segment on nobody's account: no congestion
+    /// state hears of its loss (Linux ip_send_unicast_reply, a request's
+    /// send_synack)
+    pub fn ctl(&mut self, h: Seg) -> Result<(), TxErr> {
+        let skb = self.ctl_skb(h)?;
+        self.xmit(skb, &mut false)
     }
 }
 
@@ -1526,7 +1563,7 @@ impl TcpCb {
             }
             None => false,
         };
-        if sent || self.syn_seg(out) {
+        if sent || self.syn_seg(out).is_ok() {
             self.tcp_stat(TCP_MIB_OUTSEGS);
         }
         self.syn_foc = None;
@@ -1570,7 +1607,7 @@ impl TcpCb {
 
     /// The first SYN-ACK and its timer
     fn synack_send(&mut self, now: u64, out: &mut Out) {
-        if self.syn_seg(out) {
+        if self.syn_seg(out).is_ok() {
             self.tcp_stat(TCP_MIB_OUTSEGS);
         }
         self.arm_rtx(now);
@@ -2194,14 +2231,15 @@ impl TcpCb {
 
     /// RST to the peer (Linux tcp_send_active_reset: counted before
     /// the buffer is allocated)
-    fn send_reset(&self, out: &mut Out) {
+    fn send_reset(&mut self, out: &mut Out) {
         self.tcp_stat(TCP_MIB_OUTRSTS);
-        let sent = out.ctl(Seg {
+        let h = Seg {
             seq: self.acceptable_seq(),
             ack: self.rcv_nxt,
             flags: flags::RST | flags::ACK,
             ..Default::default()
-        });
+        };
+        let sent = self.tx_ctl(h, out).is_ok();
         self.tcp_stat_if(sent, TCP_MIB_OUTSEGS);
         if !sent {
             self.net_stat(LINUX_MIB_TCPABORTFAILED);
@@ -2211,7 +2249,7 @@ impl TcpCb {
     /// The RST `r` answering a received segment (Linux tcp_v4_send_reset from
     /// tcp_v4_do_rcv or a request's send_reset)
     pub(super) fn reset_seg(&self, r: Seg, out: &mut Out) {
-        out.ctl(r);
+        let _ = out.ctl(r);
         self.tcp_stat(TCP_MIB_OUTSEGS);
         self.tcp_stat(TCP_MIB_OUTRSTS);
     }

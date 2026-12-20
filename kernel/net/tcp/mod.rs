@@ -80,7 +80,7 @@ use crate::sync::spin::Mutex;
 use crate::sync::waitqueue::Relock;
 use crate::util::kalloc::{try_arc, try_arc_cyclic};
 
-use self::cb::{Cfg, Open, Out, Seg, SegIn, TcpCb, flags};
+use self::cb::{Cfg, Open, Out, Seg, SegIn, TcpCb, TxErr, flags};
 use self::output::Tuple;
 use self::table::Ent;
 use self::timer::now_ms;
@@ -452,8 +452,14 @@ pub(super) fn xmit(net: &NetNamespace, t: &Tuple, seg: &Seg, p: IpParams, oif: u
 }
 
 /// Route and send `skb` (its TCP header on) to `t` (route each time;
-/// no cached dst); false without a route
-fn send(net: &NetNamespace, t: &Tuple, skb: Box<SkBuff>, p: IpParams, oif: u32) -> bool {
+/// no cached dst)
+fn send(
+    net: &NetNamespace,
+    t: &Tuple,
+    skb: Box<SkBuff>,
+    p: IpParams,
+    oif: u32,
+) -> Result<(), SendErr> {
     // Linux ip_route_connect's flow (tcp_v4_connect), the socket's
     // mark and owner with the connection's ports
     let k = route::OutKey {
@@ -466,42 +472,53 @@ fn send(net: &NetNamespace, t: &Tuple, skb: Box<SkBuff>, p: IpParams, oif: u32) 
         anysrc: p.anysrc,
     };
     let hop = ipv4::TxOpt::first_hop(&p.opt, t.raddr);
-    let Ok(rt) = route::output_key(net, hop, t.laddr, oif, &k) else {
-        return false;
-    };
-    let _ = ipv4::ip_send_rt(net, &rt, skb, IPPROTO_TCP, p);
-    true
+    let rt = route::output_key(net, hop, t.laddr, oif, &k).map_err(|_| SendErr::NoRoute)?;
+    ipv4::ip_send_rt(net, &rt, skb, IPPROTO_TCP, p).map_err(|e| match e {
+        // Linux NET_XMIT_DROP: no room in the device's queue
+        KernelError::NoBufferSpace => SendErr::Tx(TxErr::Dropped),
+        _ => SendErr::Tx(TxErr::Failed),
+    })
 }
 
-/// Transmit `out`'s segments to `t` in order (Linux tcp_transmit_skb
-/// with ip_queue_xmit), each header put on its payload skb; each
-/// carries the socket's pending neighbour confirmation, cleared once a
-/// segment is routed with it (Linux skb_set_dst_pending_confirm from
-/// sk_dst_pending_confirm, cleared by sock_confirm_neigh) and is charged
-/// to `sk` until the device is done with it (refcount_add to
-/// sk_wmem_alloc)
-fn send_segs(
-    sk: &Arc<TcpSock>,
-    net: &NetNamespace,
-    t: &Tuple,
-    out: &mut Out,
-    mut p: IpParams,
-    oif: u32,
-    confirm: &mut bool,
-) {
-    while let Some(mut skb) = out.segs.pop_front() {
-        skb.set_owner_w(sk.clone());
-        p.confirm = *confirm;
+/// Why `send` did not
+enum SendErr {
+    NoRoute,
+    /// Routed, then this
+    Tx(TxErr),
+}
+
+/// Linux ip_queue_xmit as __tcp_transmit_skb calls it: the segment's
+/// header is completed with the connection's addresses, it carries the
+/// socket's pending neighbour confirmation, cleared once it is routed
+/// with it (skb_set_dst_pending_confirm from sk_dst_pending_confirm,
+/// cleared by sock_confirm_neigh), and is charged to the socket until
+/// the device is done with it (refcount_add to sk_wmem_alloc). Runs
+/// under the socket lock, of which it needs nothing.
+impl cb::Link for TcpSock {
+    fn queue_xmit(&self, mut skb: Box<SkBuff>, confirm: &mut bool) -> Result<(), TxErr> {
+        let t = self.cur_tuple().ok_or(TxErr::Failed)?;
         // Linux __ip_queue_xmit: ip_select_ident_segs(gso_segs)
-        p.id = p.id.map(|_| sk.inet.next_ids(skb.gso.segs.max(1)));
-        if output::finish_hdr(&mut skb, t).is_none() {
-            continue;
-        }
-        if send(net, t, skb, p, oif) {
-            *confirm = false;
-        } else {
-            // Linux __ip_queue_xmit's no_route
-            net.mib.ip.inc(crate::net::mib::IPSTATS_MIB_OUTNOROUTES);
+        let mut p = self.inet.params_segs(skb.gso.segs.max(1));
+        p.opt = ipv4::TxOpt::of(self.inet.options(), t.raddr);
+        let k = self.sk.out_key(0, 0, 0);
+        (p.mark, p.uid) = (k.mark, k.uid);
+        p.confirm = *confirm;
+        skb.set_owner_w(self.arc());
+        output::finish_hdr(&mut skb, &t).ok_or(TxErr::Failed)?;
+        let net = &self.sk.net;
+        match send(net, &t, skb, p, self.oif()) {
+            Ok(()) => {
+                *confirm = false;
+                Ok(())
+            }
+            Err(SendErr::Tx(e)) => {
+                *confirm = false;
+                Err(e)
+            }
+            Err(SendErr::NoRoute) => {
+                net.mib.ip.inc(crate::net::mib::IPSTATS_MIB_OUTNOROUTES);
+                Err(TxErr::Failed)
+            }
         }
     }
 }
@@ -886,28 +903,21 @@ impl TcpSock {
         }
     }
 
-    /// Apply `out` under the lock (Linux transmits and sets sk_err /
-    /// sk_shutdown under the socket lock): publish the error, then the
-    /// shutdown bits and (in `apply`) the state, so a lockless poller
-    /// that sees the hangup sees the error too (Linux
-    /// tcp_done_with_error's smp_wmb); then transmit to `t`. Returns the
-    /// wakeups still to make, which follow all of it.
-    fn emit(&self, out: &mut Out, t: Option<Tuple>, confirm: &mut bool) -> u8 {
+    /// Apply `out` under the lock (Linux sets sk_err / sk_shutdown under
+    /// the socket lock): publish the error, then the shutdown bits and
+    /// (in `apply`) the state, so a lockless poller that sees the hangup
+    /// sees the error too (Linux tcp_done_with_error's smp_wmb); then
+    /// send the segments that had to wait for it (`Out::segs`). Returns
+    /// the wakeups still to make, which follow all of it.
+    fn emit(&self, out: &mut Out, confirm: &mut bool) -> u8 {
         if let Some(e) = out.err {
             self.sk.store_err(e as u32);
         }
         if out.shut != 0 {
             self.sk.or_shutdown(out.shut);
         }
-        if let Some(t) = t
-            && !out.segs.is_empty()
-        {
-            // Each skb takes its IDs as it goes out (`send_segs`)
-            let mut p = self.inet.params_segs(0);
-            p.opt = ipv4::TxOpt::of(self.inet.options(), t.raddr);
-            let k = self.sk.out_key(0, 0, 0);
-            (p.mark, p.uid) = (k.mark, k.uid);
-            send_segs(&self.arc(), &self.sk.net, &t, out, p, self.oif(), confirm);
+        while let Some(skb) = out.segs.pop_front() {
+            let _ = cb::Link::queue_xmit(self, skb, confirm);
         }
         if out.err.is_some() {
             out.wake | cb::wake::ERR
@@ -917,13 +927,12 @@ impl TcpSock {
     }
 
     /// End of a locked step (owner, or `slock` unowned): post-process
-    /// and apply `out` (segments go to the connection's tuple) and
-    /// publish the lockless view; the wakeups follow (`wake_up`)
+    /// and apply `out` and publish the lockless view; the wakeups
+    /// follow (`wake_up`)
     fn apply(&self, g: &mut Inner, out: &mut Out) -> Wake {
-        let t = g.tuple.or_else(|| self.cur_tuple());
         self.put_caps(g);
         let ready = self.post(g, out);
-        let w = self.emit(out, t, &mut g.cb.dst_pending_confirm);
+        let w = self.emit(out, &mut g.cb.dst_pending_confirm);
         if g.cb.state == TcpState::Listen {
             *self.listen_opts.lock() = g.cb.opts;
         }
@@ -938,10 +947,18 @@ impl TcpSock {
         self.wake_up(w);
     }
 
+    /// An `Out` whose segments go out as they are made
+    fn out(&self) -> Out {
+        Out {
+            link: Some(self.arc()),
+            ..Out::default()
+        }
+    }
+
     /// Own the socket, run `f` on it, apply the result and wake,
     /// release (which runs the backlog)
     fn step<R>(&self, f: impl FnOnce(&mut Inner, &mut Out) -> R) -> R {
-        let mut out = Out::default();
+        let mut out = self.out();
         let mut g = self.lock_sock();
         let r = f(&mut g, &mut out);
         self.finish(&mut g, &mut out);
@@ -1051,7 +1068,7 @@ impl TcpSock {
         let mut b = self.lock.bh_lock();
         match self.bh_get(&mut b) {
             Some(g) => {
-                let mut out = Out::default();
+                let mut out = self.out();
                 if g.tuple == Some(t) && self.req_dead(g) {
                     // Dropped silently: it leaves the tables, its timer
                     // stops (Linux inet_csk_reqsk_queue_drop_and_put)
@@ -1626,7 +1643,7 @@ impl TcpSock {
             c.forget(g);
             return;
         }
-        let mut out = Out::default();
+        let mut out = c.out();
         g.cb.input(s, skb, now, &mut out);
         c.finish(g, &mut out);
     }
@@ -2033,7 +2050,7 @@ impl TcpSock {
             return (0, Err(KernelError::AlreadyInProgress));
         }
         g.fastopen_req = true;
-        let mut out = Out::default();
+        let mut out = self.out();
         let mut copied = 0;
         let r = if g.cb.defer_connect {
             copied = self.syn_data(g, &mut out, m);
@@ -2171,7 +2188,7 @@ impl TcpSock {
             return Ok(());
         }
         let e = self.sk.take_err().unwrap_or(KernelError::ConnectionAborted);
-        let mut out = Out::default();
+        let mut out = self.out();
         self.disconnect_locked(g, &mut out);
         self.finish(g, &mut out);
         self.reset_addrs();
@@ -2218,7 +2235,7 @@ impl TcpSock {
             // sock_owned_by_user): its slock (bh_lock_sock(child))
             let mut b = c.lock.bh_lock();
             if let Some(g) = c.bh_get(&mut b) {
-                let mut out = Out::default();
+                let mut out = c.out();
                 g.parent = None;
                 orphan(g);
                 g.cb.disconnect(&mut out);
@@ -2330,7 +2347,7 @@ impl TcpSock {
         let mut b = self.lock.bh_lock();
         match self.bh_get(&mut b) {
             Some(g) => {
-                let mut out = Out::default();
+                let mut out = self.out();
                 self.on_timer(g, now_ms(), &mut out);
                 self.finish(g, &mut out);
                 true
@@ -2368,7 +2385,7 @@ impl SockHooks<Inner> for TcpSock {
         let Some(t) = seg_of(&skb).and_then(|s| tuple_of(&skb, &s)) else {
             return;
         };
-        let mut out = Out::default();
+        let mut out = self.out();
         // Linux sock_owned_by_user, as tcp_rcv_state_process sees it
         g.cb.owned = true;
         self.do_rcv(g, skb, t, now_ms(), &mut out);
@@ -2388,7 +2405,7 @@ impl SockHooks<Inner> for TcpSock {
     fn release_cb(&self, g: &mut Inner, flags: u32) {
         // The release emptied the backlog and zeroed its length
         self.live.backlog_len.store(0, Ordering::Relaxed);
-        let mut out = Out::default();
+        let mut out = self.out();
         let now = now_ms();
         if flags & deferred::TIMER != 0 {
             self.on_timer(g, now, &mut out);
@@ -2569,7 +2586,7 @@ pub fn tcp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
     let mut b = s.lock.bh_lock();
     match s.bh_get(&mut b) {
         Some(g) => {
-            let mut out = Out::default();
+            let mut out = s.out();
             queue(s.err_rcv(g, seq, e, err, recverr, &mut out));
             s.finish(g, &mut out);
         }
@@ -2721,7 +2738,7 @@ fn recv_some(
 ) -> Result<usize, KernelError> {
     let peek = flags & MSG_PEEK != 0;
     let want = m.data.len() - copied;
-    let mut out = Out::default();
+    let mut out = s.out();
     let r = if flags & MSG_TRUNC != 0 {
         g.cb.recv_with(skip, want, !peek, |d| Ok(d.len()), &mut out)
     } else {
@@ -2983,7 +3000,7 @@ fn send_some(
     let n = current()
         .task_frag
         .with(|pf| g.cb.send_with(pf, total - sent, fill))?;
-    let mut out = Out::default();
+    let mut out = s.out();
     if n > 0 && sent + n == total && flags & MSG_MORE != 0 {
         g.cb.output_more(now_ms(), &mut out);
     } else if n > 0 {
@@ -3167,7 +3184,7 @@ impl ProtoOps for TcpSock {
             return Ok(());
         }
         let mut g = self.lock_sock();
-        let mut out = Out::default();
+        let mut out = self.out();
         let next = self.connect_start(&mut g, &mut out, a);
         self.finish(&mut g, &mut out);
         let r = match next {

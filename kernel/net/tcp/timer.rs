@@ -28,9 +28,8 @@
 
 use super::cb::{
     Live, ORPHAN_RETRIES, Out, RTO_FALLBACK, RTO_INIT, RTO_MAX, RTO_MIN, TIMEWAIT_LEN, TcpCb,
-    TcpState, Tmr,
+    TcpState, Tmr, TxErr,
 };
-use super::output::Push;
 use super::recovery::CaState;
 use crate::net::mib::*;
 use crate::util::error::KernelError;
@@ -368,13 +367,14 @@ impl TcpCb {
         // Linux tcp_update_rto_stats
         self.live.retransmits.set(self.live.retransmits.get() + 1);
         self.stats.rto_count = self.stats.rto_count.wrapping_add(1);
+        let mut sent = Ok(());
         if (handshake || self.syn_unacked) && resend {
             // Closed in SYN_RECEIVED: the SYN-ACK heads the queue and
             // goes alone (a SYN is never collapsed), what follows once
             // it is acked (the loss state resends it)
             self.syn_rtx = handshake || self.syn_rtx;
             self.stats.total_retrans = self.stats.total_retrans.wrapping_add(1);
-            self.syn_rtx(out);
+            sent = self.syn_rtx(out);
             // tcp_retransmit_skb of the SYN: the episode's first stamp,
             // one more retransmission towards undo
             self.rtx_stamp.get_or_insert(now);
@@ -383,7 +383,14 @@ impl TcpCb {
             && !self.syn_unacked
             && let Some(head) = self.rtx_head()
         {
-            self.retransmit_skb(head, 1, now, out);
+            sent = self.retransmit_skb(head, 1, now, out).map(|_| ());
+        }
+        if sent == Err(TxErr::Dropped) && !(self.passive && handshake) {
+            // "Let senders fight for local resources conservatively"
+            self.live
+                .tmr
+                .set(Some((Tmr::Rtx, now + RESOURCE_PROBE_INTERVAL)));
+            return;
         }
         // Linux tcp_syn_linear_timeouts: a SYN's first timeouts do not
         // back off
@@ -437,7 +444,7 @@ impl TcpCb {
         // Linux tcp_enter_loss, then tcp_retransmit_skb of the head
         self.enter_loss();
         if let Some(head) = self.rtx_head() {
-            self.retransmit_skb(head, 1, now, out);
+            let _ = self.retransmit_skb(head, 1, now, out);
         }
         self.live.backoff.set(self.live.backoff.get() + 1);
         self.arm_rtx_clamped(now);
@@ -472,7 +479,7 @@ impl TcpCb {
     pub(super) fn rtx_synack(&mut self, now: u64, out: &mut Out) {
         self.syn_rtx = true;
         self.stats.total_retrans = self.stats.total_retrans.wrapping_add(1);
-        self.syn_rtx(out);
+        let _ = self.syn_rtx(out);
         self.arm_rtx(now);
     }
 
@@ -509,18 +516,14 @@ impl TcpCb {
         true
     }
 
-    /// Probe timer (Linux tcp_probe_timer / tcp_send_probe0): an open
-    /// window means data held by cork or Nagle: push one segment; a zero
-    /// window is probed, backing off; a peer that never answers is given
-    /// up on
+    /// Probe timer (Linux tcp_probe_timer): an open window means data
+    /// held by cork or Nagle, or that did not get into the device's
+    /// queue: one segment goes; a zero window is probed, backing off; a
+    /// peer that never answers is given up on
     fn probe_timer(&mut self, now: u64, out: &mut Out) {
-        if self.snd_una != self.snd_max || !self.may_send() {
+        if self.snd_una != self.snd_max || !self.may_send() || !self.send_head() {
             self.live.probes.set(0);
             self.probes_tstamp = None;
-            return;
-        }
-        if self.snd_wnd != 0 {
-            self.xmit(now, Push::Force, out);
             return;
         }
         // Linux tcp_probe_timer: TCP_USER_TIMEOUT since the first probe
@@ -549,13 +552,30 @@ impl TcpCb {
             self.timed_out(out);
             return;
         }
-        // Linux tcp_send_probe0
-        self.send_probe(LINUX_MIB_TCPWINPROBE, out);
-        self.live.probes.set(self.live.probes.get() + 1);
-        if self.live.backoff.get() < self.cfg.retries2 {
-            self.live.backoff.set(self.live.backoff.get() + 1);
+        self.send_probe0(now, out);
+    }
+
+    /// Linux tcp_send_probe0: what the window takes or a probe; the next
+    /// one after a backoff, or RESOURCE_PROBE_INTERVAL if this one did
+    /// not get past the device's queue
+    fn send_probe0(&mut self, now: u64, out: &mut Out) {
+        let r = self.write_wakeup(now, LINUX_MIB_TCPWINPROBE, out);
+        if self.packets_out != 0 || !self.send_head() {
+            // Not required any more
+            self.live.probes.set(0);
+            self.live.backoff.set(0);
+            self.probes_tstamp = None;
+            return;
         }
-        let t = self.probe0_when();
+        self.live.probes.set(self.live.probes.get() + 1);
+        let t = if r == Err(TxErr::Dropped) {
+            RESOURCE_PROBE_INTERVAL
+        } else {
+            if self.live.backoff.get() < self.cfg.retries2 {
+                self.live.backoff.set(self.live.backoff.get() + 1);
+            }
+            self.probe0_when()
+        };
         let t = self.clamp_probe0_to_user_timeout(t, now);
         self.live.tmr.set(Some((Tmr::Probe, now + t)));
     }
@@ -652,9 +672,12 @@ impl TcpCb {
                 self.net_stat(LINUX_MIB_TCPABORTONTIMEOUT);
                 return;
             }
-            self.send_probe(LINUX_MIB_TCPKEEPALIVE, out);
-            self.live.probes.set(self.live.probes.get() + 1);
-            self.keep_intvl()
+            if self.write_wakeup(now, LINUX_MIB_TCPKEEPALIVE, out) == Err(TxErr::Dropped) {
+                RESOURCE_PROBE_INTERVAL
+            } else {
+                self.live.probes.set(self.live.probes.get() + 1);
+                self.keep_intvl()
+            }
         } else {
             self.keep_idle() - idle
         };
@@ -678,6 +701,10 @@ pub(super) fn model_timeout(boundary: u32, rto_base: u64) -> u64 {
         ((2u64 << t) - 1) * rto_base + (b - t) * RTO_MAX
     }
 }
+
+/// Linux TCP_RESOURCE_PROBE_INTERVAL (HZ / 2), ms: how soon to try again
+/// what the device's queue dropped
+const RESOURCE_PROBE_INTERVAL: u64 = 500;
 
 /// Linux TCP_TIMEOUT_MIN (2 jiffies), ms
 pub(super) const TIMEOUT_MIN: u64 = 2;

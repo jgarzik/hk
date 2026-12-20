@@ -237,17 +237,15 @@ Routing:
   or inner headers too with fib_multipath_hash_policy (hk has neither
   sysctl).
 
-TCP (`net/tcp/`):
-- A segment or window probe that the device queue drops is not noticed:
-  Linux tcp_transmit_skb reduces cwnd (tcp_enter_cwr), and the
-  retransmit and probe timers try again after 500 ms without backing off
-  (TCP_RESOURCE_PROBE_INTERVAL). hk's control block hands its segments
-  over (`Out`) before their fate is known.
-
 Netlink (`net/netlink/`):
 - A new link is announced before and after its flags. A veth whose peer
   is asked to be up is created (Linux: ENOTCONN, the peer being opened
   before the pair is tied, `create_veth`).
+
+Neighbours (`net/core/neigh.rs`):
+- A packet for a neighbour that just failed is an error, EHOSTUNREACH,
+  to its sender (`output`, Send::Drop); Linux neigh_resolve_output drops
+  it and returns 0.
 
 Files (`fs/file.rs`):
 - fs.file-max is kept and shown only: hk does not count its open files,

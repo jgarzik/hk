@@ -625,6 +625,17 @@ impl TcpCb {
         self.cong.set_ssthresh(ss);
     }
 
+    /// Linux tcp_enter_cwr: congestion without a loss, reduce the window
+    /// once
+    pub(super) fn enter_cwr(&mut self) {
+        self.prior_ssthresh = 0;
+        if self.ca_state < CaState::Cwr {
+            self.undo_marker = None;
+            self.init_cwnd_reduction();
+            self.set_ca_state(CaState::Cwr);
+        }
+    }
+
     /// Linux tcp_cwnd_reduction (RFC 6937 PRR): spread the reduction
     /// over the round trip while the flight exceeds ssthresh, then send
     /// as much as was delivered (slow start towards ssthresh when
@@ -1235,7 +1246,7 @@ impl TcpCb {
             };
             seq = next;
         }
-        if self.retransmit_raw(seq, 1, out).is_none() {
+        if self.retransmit_raw(seq, 1, out).is_err() {
             return false;
         }
         self.tlp_retrans = true;

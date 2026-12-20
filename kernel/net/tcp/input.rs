@@ -109,7 +109,7 @@ impl TcpCb {
             // Simultaneous open: SYN-ACK from our ISS, wait for its ACK
             // (not in OutSegs: its end is not beyond SND.NXT, as Linux)
             self.set_state(TcpState::SynReceived);
-            self.syn_seg(out);
+            let _ = self.syn_seg(out);
             return;
         }
         let prior_snd_una = self.snd_una;
