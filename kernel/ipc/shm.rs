@@ -103,8 +103,8 @@ pub struct ShmidKernel {
     inode: crate::fs::InodeRef,
     /// Destroyed (namespace totals given back): at most once
     destroyed: AtomicBool,
-    /// Namespace this segment belongs to
-    ns: Arc<IpcNamespace>,
+    /// Weak namespace reference (avoids `IpcNamespace <-> ShmidKernel` Arc cycle)
+    ns: alloc::sync::Weak<IpcNamespace>,
 }
 
 impl ShmidKernel {
@@ -131,7 +131,7 @@ impl ShmidKernel {
             file,
             inode,
             destroyed: AtomicBool::new(false),
-            ns,
+            ns: Arc::downgrade(&ns),
         })
     }
 
@@ -163,7 +163,9 @@ impl IpcObject for ShmidKernel {
             return;
         }
         let pages = self.segsz.div_ceil(PAGE_SIZE) as u64;
-        self.ns.shm_tot.fetch_sub(pages, Ordering::Relaxed);
+        if let Some(ns) = self.ns.upgrade() {
+            ns.shm_tot.fetch_sub(pages, Ordering::Relaxed);
+        }
     }
 }
 
@@ -258,7 +260,9 @@ impl Drop for ShmAttach {
             last.then_some(p.id)
         };
         if let Some(id) = last {
-            shp.ns.shm_ids().remove_obj(id, &self.seg);
+            if let Some(ns) = shp.ns.upgrade() {
+                ns.shm_ids().remove_obj(id, &self.seg);
+            }
             self.seg.destroy();
         }
     }

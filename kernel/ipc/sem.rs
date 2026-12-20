@@ -244,8 +244,8 @@ pub struct SemArray {
     /// Complex mode (Linux use_global_lock): written under `global`,
     /// read by the single-operation fast path without it
     use_global_lock: AtomicU32,
-    /// Namespace reference
-    ns: Arc<IpcNamespace>,
+    /// Weak namespace reference (avoids `IpcNamespace <-> SemArray` Arc cycle)
+    ns: alloc::sync::Weak<IpcNamespace>,
 }
 
 /// A pending list: one semaphore's or the array's
@@ -681,7 +681,7 @@ impl SemArray {
                 list_id: ArcList::new(),
             }),
             use_global_lock: AtomicU32::new(0),
-            ns,
+            ns: Arc::downgrade(&ns),
         })
     }
 
@@ -801,7 +801,9 @@ impl IpcObject for SemArray {
         }
         drop(dead);
         wq.wake();
-        self.ns.used_sems.fetch_sub(self.nsems, Ordering::Relaxed);
+        if let Some(ns) = self.ns.upgrade() {
+            ns.used_sems.fetch_sub(self.nsems, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1497,9 +1499,14 @@ pub fn exit_sem(t: &Task) {
             drop(un);
             continue;
         };
-        // Removed (IPC_RMID): freeary takes the entry off (Linux:
-        // continue)
+        // Removed (IPC_RMID): avoid hammering `sma.lock_all()` while
+        // `destroy()` is acquiring it to unlink `un` from `ulp.list_proc`.
+        if sma.perm().is_deleted() {
+            crate::task::percpu::yield_now();
+            continue;
+        }
         let Ok(mut l) = sma.lock_valid() else {
+            crate::task::percpu::yield_now();
             continue;
         };
         let mut lp = ulp.list_proc.lock();

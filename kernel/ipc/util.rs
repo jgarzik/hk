@@ -365,11 +365,17 @@ impl<T: IpcObject> IpcIds<T> {
         Some(entry.to_key_value().1)
     }
 
-    /// Take index `id`'s entry and key off the table
-    fn unlink(&self, id: i32) -> Option<IdsRemoved<T>> {
+    /// Take index `id`'s entry and key off the table (optionally requiring
+    /// `Arc::ptr_eq` against `expected` inside the same write lock hold).
+    fn unlink_if(&self, id: i32, expected: Option<&Arc<T>>) -> Option<IdsRemoved<T>> {
         let mut inner = self.inner.write();
         let idx = (id as u32) & (IPCMNI - 1);
         let obj = inner.entries.get(&idx)?;
+        if let Some(exp) = expected
+            && !Arc::ptr_eq(obj, exp)
+        {
+            return None;
+        }
         let key = obj.perm().key();
         obj.perm().mark_deleted();
         let key = (key != IPC_PRIVATE)
@@ -380,19 +386,17 @@ impl<T: IpcObject> IpcIds<T> {
         Some((entry, key))
     }
 
+    /// Take index `id`'s entry and key off the table
+    fn unlink(&self, id: i32) -> Option<IdsRemoved<T>> {
+        self.unlink_if(id, None)
+    }
+
     /// Remove `obj` (id `id`) if it is still the one in the table (a
-    /// removed shm segment's last detach)
+    /// removed shm segment's last detach), checking `Arc::ptr_eq` atomically
+    /// inside `inner.write()`.
     pub fn remove_obj(&self, id: i32, obj: &Arc<T>) {
-        let idx = (id as u32) & (IPCMNI - 1);
-        let same = self
-            .inner
-            .read()
-            .entries
-            .get(&idx)
-            .is_some_and(|o| Arc::ptr_eq(o, obj));
-        if same {
-            self.remove(id);
-        }
+        let gone = self.unlink_if(id, Some(obj));
+        drop(gone);
     }
 
     /// Drop `obj`'s key so lookups by key miss it while it stays found

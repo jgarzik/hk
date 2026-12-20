@@ -124,8 +124,8 @@ pub struct MsgQueue {
     q: Mutex<MsgState>,
     /// Wait queue for blocked operations
     pub waitq: WaitQueue,
-    /// Namespace reference
-    ns: Arc<IpcNamespace>,
+    /// Weak namespace reference (avoids `IpcNamespace <-> MsgQueue` Arc cycle)
+    ns: alloc::sync::Weak<IpcNamespace>,
 }
 
 impl MsgQueue {
@@ -139,7 +139,7 @@ impl MsgQueue {
                 ..Default::default()
             }),
             waitq: WaitQueue::new(),
-            ns,
+            ns: Arc::downgrade(&ns),
         })
     }
 
@@ -216,13 +216,17 @@ impl MsgQueue {
         if bytes >= 0 {
             q.cbytes += n;
             q.qnum += 1;
-            self.ns.msg_bytes.fetch_add(n, Ordering::Relaxed);
-            self.ns.msg_hdrs.fetch_add(1, Ordering::Relaxed);
+            if let Some(ns) = self.ns.upgrade() {
+                ns.msg_bytes.fetch_add(n, Ordering::Relaxed);
+                ns.msg_hdrs.fetch_add(1, Ordering::Relaxed);
+            }
         } else {
             q.cbytes -= n;
             q.qnum -= 1;
-            self.ns.msg_bytes.fetch_sub(n, Ordering::Relaxed);
-            self.ns.msg_hdrs.fetch_sub(1, Ordering::Relaxed);
+            if let Some(ns) = self.ns.upgrade() {
+                ns.msg_bytes.fetch_sub(n, Ordering::Relaxed);
+                ns.msg_hdrs.fetch_sub(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -394,6 +398,10 @@ pub fn sys_msgrcv(
     let search = Search::new(msgtyp, msgflg);
     loop {
         if let Some(msg) = queue.take_msg(search, msgsz, noerror, pid)? {
+            // Wake waiting senders immediately once queue space is freed,
+            // before usercopy (which may EFAULT and return early).
+            queue.waitq.wake_all();
+
             // Copy to user
             msgp.write(&msg.mtype)?;
 
@@ -402,9 +410,6 @@ pub fn sys_msgrcv(
                 let data_ptr = msgp.addr() + 8;
                 copy_to_user(data_ptr, &msg.mtext[..copy_len])?;
             }
-
-            // Wake any waiting senders
-            queue.waitq.wake_all();
 
             return Ok(copy_len);
         }
