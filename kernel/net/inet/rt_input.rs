@@ -372,7 +372,7 @@ pub fn input_key(
     };
     let lo = net.loopback().ok_or(KernelError::NetworkUnreachable)?;
     Ok(Rtable {
-        mtu: lo.mtu(),
+        mtu: route::dev_mtu(&lo),
         dev: lo,
         rtype,
         saddr: Ipv4Addr(0),

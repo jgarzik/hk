@@ -49,7 +49,7 @@ fn forward_mtu(net: &NetNamespace, rt: &Rtable) -> u32 {
     if net.sysctl.ip_fwd_use_pmtu() {
         rt.mtu
     } else {
-        rt.dev.mtu()
+        route::dev_mtu(&rt.dev)
     }
 }
 

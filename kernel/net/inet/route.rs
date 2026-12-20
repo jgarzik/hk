@@ -61,7 +61,7 @@ impl Rtable {
     /// `nh`, a nexthop of `res` (Linux __mkroute_input's rt_set_nexthop)
     pub fn through(res: Arc<FibEntry>, nh: SelectedNh, daddr: Ipv4Addr) -> Self {
         Self {
-            mtu: nh.dev.mtu(),
+            mtu: dev_mtu(&nh.dev),
             dev: nh.dev,
             rtype: res.rtype,
             saddr: Ipv4Addr(0),
@@ -140,6 +140,15 @@ impl OutKey {
     }
 }
 
+/// The largest IPv4 packet there is (Linux IP_MAX_MTU)
+const IP_MAX_MTU: u32 = 0xffff;
+
+/// The MTU a route out of `dev` starts with (Linux
+/// ip_dst_mtu_maybe_forward: lo's 65536 is more than a packet has)
+pub fn dev_mtu(dev: &NetDevice) -> u32 {
+    dev.mtu().min(IP_MAX_MTU)
+}
+
 /// Route a locally generated packet of no socket (`output_key` with
 /// zero mark, uid and ports)
 pub fn output(
@@ -163,9 +172,7 @@ pub fn output_key(
     k: &OutKey,
 ) -> Result<Rtable, KernelError> {
     let mut rt = output_fib(net, daddr, saddr, oif, k)?;
-    if rt.rtype == RouteType::Unicast {
-        bind_exception(net, &mut rt);
-    }
+    bind_exception(net, &mut rt);
     Ok(rt)
 }
 
@@ -263,6 +270,9 @@ fn output_fib(
         }
         let mut rt = make(lo()?, daddr, saddr, None, res.table)?;
         rt.rtype = RouteType::Local;
+        // Linux binds exceptions to these too (fi is not NULL)
+        rt.nh_exceptions = res.select_nh(&key, net.hash_mix).ok().map(|n| n.exceptions);
+        rt.fi = Some(res);
         return Ok(rt);
     }
     // Linux fib_select_path
@@ -338,7 +348,7 @@ fn make(
     } else {
         None
     };
-    let mtu = dev.mtu();
+    let mtu = dev_mtu(&dev);
     Ok(Rtable {
         dev,
         rtype,

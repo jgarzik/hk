@@ -11,6 +11,7 @@ const MIN_PMTU: i64 = 552;
 pub fn run_tests() {
     in_netns(b"PMTU_MIN_LOCK", min_lock);
     in_netns(b"PMTU_DEV_MTU", dev_mtu);
+    in_netns(b"PMTU_LOCAL", local);
 }
 
 /// IP_MTU of a socket connected to the peer now
@@ -103,5 +104,41 @@ fn dev_mtu(name: &'static [u8]) -> bool {
     for g in low {
         t.eq(b"small", g, 1200);
     }
+    !t.failed()
+}
+
+/// The route to an address of ours learns a path MTU like any (Linux
+/// __ip_rt_update_pmtu). A new socket is asked: Linux never caches such
+/// a route (__mkroute_output), so the socket the error is about keeps
+/// the one it has.
+fn local(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(w) = Wire::new(&mut t) else {
+        return false;
+    };
+    let fd = sk::udp();
+    t.eq(b"bind", bind(fd, ME, 0), 0);
+    t.eq(b"connect", sk::connect(fd, ME, 6604), 0);
+    let m = |fd| i64::from(getint(fd, SOL_IP, IP_MTU).1);
+    t.eq(b"before", m(fd), 65535);
+    let (mut b, mut p) = ([0u8; 64], [0u8; 96]);
+    let k = icmp_err((3, 4), [0, 0, 5, 0x78], sk::port(fd), (ME, 6604), &mut b);
+    let k = Ip::new(IPPROTO_ICMP, PEER, ME).build(&b[..k], &mut p);
+    w.put_ip(&p[..k]);
+    let fresh = || {
+        let fd = sk::udp();
+        sk::connect(fd, ME, 6604);
+        let v = m(fd);
+        close(fd);
+        v
+    };
+    for _ in 0..100 {
+        if fresh() != 65535 {
+            break;
+        }
+        msleep(10);
+    }
+    t.eq(b"after", fresh(), 1400);
+    close(fd);
     !t.failed()
 }
