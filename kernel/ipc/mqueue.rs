@@ -149,8 +149,8 @@ crate::adapter!(MqMsgA, MqMessage, link);
 type MsgList = BoxList<MqMsgA>;
 type MsgNode = RbTreeNodeReservation<u32, MsgList>;
 
-/// A queue's messages (Linux info->msg_tree, node_cache, mq_curmsgs and
-/// qsize, under info->lock)
+/// A queue's messages and notification state (Linux `info->msg_tree`,
+/// `node_cache`, `mq_curmsgs`, `qsize`, and `notify_owner`, under `info->lock`).
 struct MsgTree {
     /// A FIFO per priority present, by priority; never an empty one
     tree: RbTree<u32, MsgList>,
@@ -162,6 +162,9 @@ struct MsgTree {
     curmsgs: usize,
     /// Their bytes (QSIZE)
     qsize: usize,
+    /// Notification registration, folded under `messages` so transition from
+    /// empty to non-empty and notification claim happen atomically.
+    notify: Option<MqNotify>,
 }
 
 impl MsgTree {
@@ -171,6 +174,7 @@ impl MsgTree {
             node_cache: None,
             curmsgs: 0,
             qsize: 0,
+            notify: None,
         }
     }
 
@@ -259,11 +263,9 @@ pub struct MqQueue {
     /// whether to allocate a spare first (Linux reads info->node_cache
     /// unlocked); written under it
     cache_empty: core::sync::atomic::AtomicBool,
-    flags: Mutex<i64>,
     mode: u32,
     uid: u32,
     gid: u32,
-    notify: Mutex<Option<MqNotify>>,
     waitq_send: WaitQueue,
     waitq_recv: WaitQueue,
     /// The creator's counters (a reference) and the bytes charged to
@@ -277,7 +279,7 @@ impl Drop for MqQueue {
     /// notification (Linux `mqueue_evict_inode` -> `remove_notification`)
     /// and return its charges.
     fn drop(&mut self) {
-        if let Some(n) = self.notify.get_mut().take() {
+        if let Some(n) = self.messages.get_mut().notify.take() {
             n.deliver_removed();
         }
         mq_uncharge(&self.charge.0, self.charge.1);
@@ -288,8 +290,9 @@ impl MqQueue {
     /// "QSIZE:... NOTIFY:... SIGNO:... NOTIFY_PID:...\n" (Linux
     /// mqueue_read_file's format)
     fn status(&self) -> alloc::string::String {
-        let qsize = self.messages.lock().qsize;
-        let (notify, signo, pid) = match self.notify.lock().as_ref() {
+        let msgs = self.messages.lock();
+        let qsize = msgs.qsize;
+        let (notify, signo, pid) = match msgs.notify.as_ref() {
             Some(n) => {
                 let (ntype, sig) = match &n.kind {
                     MqNotifyKind::Signal { sig, .. } => (SIGEV_SIGNAL, sig.nr()),
@@ -302,6 +305,7 @@ impl MqQueue {
             }
             None => (0, 0, 0),
         };
+        drop(msgs);
         alloc::format!(
             "QSIZE:{qsize:<10} NOTIFY:{notify:<5} SIGNO:{signo:<5} NOTIFY_PID:{pid:<6}\n"
         )
@@ -316,12 +320,10 @@ impl MqQueue {
             msgsize,
             messages: Mutex::new(MsgTree::new()),
             cache_empty: core::sync::atomic::AtomicBool::new(true),
-            flags: Mutex::new(0),
             mode,
             // Linux mqueue_get_inode: the creator's fsuid and fsgid
             uid: cred.fsuid,
             gid: cred.fsgid,
-            notify: Mutex::new(None),
             waitq_send: WaitQueue::new(),
             waitq_recv: WaitQueue::new(),
             charge,
@@ -358,25 +360,15 @@ impl MqQueue {
         cred.fsuid == self.uid || cred.fsuid == 0 || crate::task::capable(crate::task::CAP_FOWNER)
     }
 
-    fn get_attr(&self) -> MqAttr {
+    fn get_attr(&self, nonblock: bool) -> MqAttr {
         let msgs = self.messages.lock();
         MqAttr {
-            mq_flags: *self.flags.lock(),
+            mq_flags: if nonblock { i64::from(O_NONBLOCK) } else { 0 },
             mq_maxmsg: self.maxmsg,
             mq_msgsize: self.msgsize,
             mq_curmsgs: msgs.curmsgs as i64,
             __reserved: [0; 4],
         }
-    }
-
-    fn set_flags(&self, new_flags: i64) {
-        // Only O_NONBLOCK can be changed
-        let mut flags = self.flags.lock();
-        *flags = new_flags & i64::from(O_NONBLOCK);
-    }
-
-    fn is_nonblocking(&self) -> bool {
-        (*self.flags.lock() & i64::from(O_NONBLOCK)) != 0
     }
 
     /// Queue `msg` (Linux do_mq_timedsend): allocated before the lock,
@@ -403,12 +395,13 @@ impl MqQueue {
                         return Err(KernelError::OutOfMemory);
                     }
 
-                    // Check for notification
-                    let should_notify = msgs.curmsgs == 1; // Queue was empty
+                    // Claim notification atomically while still holding
+                    // `messages` on the empty -> non-empty transition.
+                    let notify = (msgs.curmsgs == 1).then(|| msgs.notify.take()).flatten();
                     drop(msgs);
 
-                    if should_notify {
-                        self.fire_notification();
+                    if let Some(n) = notify {
+                        Self::deliver_notification(n);
                     }
 
                     // Wake up receivers
@@ -417,7 +410,7 @@ impl MqQueue {
                 }
             }
 
-            if nonblock || self.is_nonblocking() {
+            if nonblock {
                 return Err(KernelError::WouldBlock);
             }
 
@@ -457,7 +450,7 @@ impl MqQueue {
                 }
             }
 
-            if nonblock || self.is_nonblocking() {
+            if nonblock {
                 return Err(KernelError::WouldBlock);
             }
 
@@ -475,28 +468,24 @@ impl MqQueue {
         }
     }
 
-    fn fire_notification(&self) {
-        // Taken out of the lock: the send allocates its queue entry
-        let n = self.notify.lock().take();
-        if let Some(n) = n {
-            // The registrant's authority, not the sender's (Linux
-            // __do_notify sends without the kill permission check), and
-            // only to the process that registered: not after it exited
-            // or exec'd (Linux __do_notify: pid_task and self_exec_id;
-            // a released process has no task to send to); SIGEV_NONE
-            // sends nothing
-            match n.kind {
-                MqNotifyKind::None => {}
-                MqNotifyKind::Signal { sig, value } => {
-                    if n.owner.exec_gen() == n.exec_gen {
-                        let info = mesgq_info(sig, value, &n.owner);
-                        // To the registrant's struct pid, never its number
-                        let _ = crate::signal::kill_pid_info(&n.owner, sig, info, |_, _| Ok(()));
-                    }
+    fn deliver_notification(n: MqNotify) {
+        // The registrant's authority, not the sender's (Linux
+        // __do_notify sends without the kill permission check), and
+        // only to the process that registered: not after it exited
+        // or exec'd (Linux __do_notify: pid_task and self_exec_id;
+        // a released process has no task to send to); SIGEV_NONE
+        // sends nothing
+        match n.kind {
+            MqNotifyKind::None => {}
+            MqNotifyKind::Signal { sig, value } => {
+                if n.owner.exec_gen() == n.exec_gen {
+                    let info = mesgq_info(sig, value, &n.owner);
+                    // To the registrant's struct pid, never its number
+                    let _ = crate::signal::kill_pid_info(&n.owner, sig, info, |_, _| Ok(()));
                 }
-                MqNotifyKind::Thread(attached) => {
-                    attached.deliver(NOTIFY_WOKENUP);
-                }
+            }
+            MqNotifyKind::Thread(attached) => {
+                attached.deliver(NOTIFY_WOKENUP);
             }
         }
     }
@@ -586,12 +575,13 @@ impl FileOps for MqFileOps {
         if let Some(mq) = mq_of(file) {
             let me = crate::task::percpu::current_pid();
             let removed = {
-                let mut notify = mq.queue.notify.lock();
-                if notify
+                let mut msgs = mq.queue.messages.lock();
+                if msgs
+                    .notify
                     .as_ref()
                     .is_some_and(|n| u64::from(n.owner.nr()) == me)
                 {
-                    notify.take()
+                    msgs.notify.take()
                 } else {
                     None
                 }
@@ -670,7 +660,7 @@ fn create_mq_file(queue: Arc<MqQueue>, access_mode: i32, oflag: i32) -> KernelRe
     // Create anonymous inode
     let mode = InodeMode::regular(0o644);
     let inode = Inode::alloc(Inode::new(
-        MQ_NEXT_ID.fetch_add(1, AtomicOrdering::SeqCst),
+        MQ_NEXT_ID.fetch_add(1, AtomicOrdering::Relaxed),
         mode,
         0,                           // uid
         0,                           // gid
@@ -799,11 +789,6 @@ pub fn sys_mq_open(
             // A queue that cannot be made returns its charge as it drops
             let queue = try_arc(MqQueue::new(mode, maxmsg, msgsize, charge))?;
 
-            // Set initial flags
-            if oflag & O_NONBLOCK != 0 {
-                queue.set_flags(i64::from(O_NONBLOCK));
-            }
-
             registry.insert(queue_name.into(), queue.clone());
             queue
         }
@@ -826,15 +811,20 @@ pub fn sys_mq_unlink(name_ptr: UserPtr<u8>) -> KernelResult<()> {
     validate_mq_name(&name)?;
     let queue_name = name;
 
-    let mut registry = MQ_REGISTRY.write();
-    let q = registry
-        .get(queue_name.as_slice())
-        .ok_or(KernelError::NotFound)?;
-    // The mqueue root's sticky bit (Linux may_delete): EPERM
-    if !q.may_unlink() {
-        return Err(KernelError::NotPermitted);
-    }
-    registry.remove(queue_name.as_slice());
+    // Drop any last `Arc<MqQueue>` (which runs `deliver_removed` and
+    // `mq_uncharge`) after releasing `MQ_REGISTRY.write()`.
+    let removed = {
+        let mut registry = MQ_REGISTRY.write();
+        let q = registry
+            .get(queue_name.as_slice())
+            .ok_or(KernelError::NotFound)?;
+        // The mqueue root's sticky bit (Linux may_delete): EPERM
+        if !q.may_unlink() {
+            return Err(KernelError::NotPermitted);
+        }
+        registry.remove(queue_name.as_slice())
+    };
+    drop(removed);
     Ok(())
 }
 
@@ -890,7 +880,7 @@ pub fn sys_mq_timedsend(
         data: msg_buf,
     })?;
     let deadline = mq_deadline(abs_timeout)?;
-    let nonblock = mq_ops.queue.is_nonblocking();
+    let nonblock = (file.get_flags() & flags::O_NONBLOCK) != 0;
     mq_ops.queue.send(msg, nonblock, deadline)
 }
 
@@ -916,7 +906,7 @@ pub fn sys_mq_timedreceive(
     }
 
     let deadline = mq_deadline(abs_timeout)?;
-    let nonblock = mq_ops.queue.is_nonblocking();
+    let nonblock = (file.get_flags() & flags::O_NONBLOCK) != 0;
     let (data, prio) = mq_ops.queue.receive(nonblock, deadline)?;
     let len = data.len().min(msg_len);
 
@@ -950,12 +940,13 @@ pub fn sys_mq_notify(mqdes: i32, sevp_ptr: UserPtr<SigEvent>) -> KernelResult<()
     let Some(kind) = kind else {
         // Remove notification (only if we own it)
         let removed = {
-            let mut notify = mq_ops.queue.notify.lock();
-            if notify
+            let mut msgs = mq_ops.queue.messages.lock();
+            if msgs
+                .notify
                 .as_ref()
                 .is_some_and(|n| u64::from(n.owner.nr()) == current_pid)
             {
-                notify.take()
+                msgs.notify.take()
             } else {
                 None
             }
@@ -971,13 +962,13 @@ pub fn sys_mq_notify(mqdes: i32, sevp_ptr: UserPtr<SigEvent>) -> KernelResult<()
         .ok()
         .and_then(|nr| crate::task::pid::find_pid(&crate::ns::INIT_PID_NS, nr))
         .ok_or(KernelError::NoProcess)?;
-    let mut notify = mq_ops.queue.notify.lock();
-    if notify.is_some() {
+    let mut msgs = mq_ops.queue.messages.lock();
+    if msgs.notify.is_some() {
         return Err(KernelError::Busy);
     }
 
     // Register notification
-    *notify = Some(MqNotify {
+    msgs.notify = Some(MqNotify {
         exec_gen: owner.exec_gen(),
         owner,
         kind,
@@ -1023,19 +1014,24 @@ pub fn sys_mq_getsetattr(
     newattr_ptr: UserPtr<MqAttr>,
     oldattr_ptr: UserPtr<MqAttr>,
 ) -> KernelResult<()> {
+    // Copy newattr from user before touching the file or queue locks.
+    let new_attr = if !newattr_ptr.is_null() {
+        Some(newattr_ptr.read()?)
+    } else {
+        None
+    };
     let file = fget(mqdes)?;
     let mq_ops = mq_of(&file).ok_or(KernelError::BadFd)?;
 
-    // Get old attributes if requested
-    if !oldattr_ptr.is_null() {
-        oldattr_ptr.write(&mq_ops.queue.get_attr())?;
-    }
+    // O_NONBLOCK is per-open-file (Linux mqueue `f_flags`), updated atomically
+    // under `File.f_lock` before reading `curmsgs` under `MqQueue.messages`.
+    let old_nonblock = match new_attr {
+        Some(na) => file.swap_nonblock((na.mq_flags & i64::from(O_NONBLOCK)) != 0),
+        None => (file.get_flags() & flags::O_NONBLOCK) != 0,
+    };
 
-    // Set new attributes if provided
-    if !newattr_ptr.is_null() {
-        let new_attr = newattr_ptr.read()?;
-        // Only mq_flags (O_NONBLOCK) can be changed
-        mq_ops.queue.set_flags(new_attr.mq_flags);
+    if !oldattr_ptr.is_null() {
+        oldattr_ptr.write(&mq_ops.queue.get_attr(old_nonblock))?;
     }
 
     Ok(())

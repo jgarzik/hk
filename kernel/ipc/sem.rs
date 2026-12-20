@@ -301,9 +301,10 @@ impl<'a> SemLock<'a> {
     /// `un`'s adjustment of semaphore `n` (Linux un->semadj[n]), under
     /// that semaphore's lock as its value is
     fn adj<'s>(&'s mut self, un: &'s SemUndo, n: usize) -> &'s mut i16 {
-        self.covering(n);
-        // SAFETY: as in `sem`: semaphore n is locked for this context
-        // alone, and `&mut self` makes the reference unique
+        let arr = self.covering(n);
+        debug_assert!(core::ptr::eq(un.sma.as_ptr(), arr));
+        // SAFETY: as in `sem`: semaphore n of `un`'s owning array is locked
+        // for this context alone, and `&mut self` makes the reference unique
         unsafe { &mut *un.semadj[n].get() }
     }
 
@@ -777,26 +778,48 @@ impl IpcObject for SemArray {
     fn destroy(&self) {
         let mut wq = WakeQ::new();
         let mut dead = ArcList::<UndoIdA>::new();
-        {
-            let mut l = self.lock_all();
-            let g = l.global().expect("complex mode");
-            while let Some(un) = g.list_id.pop_front() {
-                un.unlink_proc();
-                dead.push_back(un);
-            }
-            g.complex_count = 0;
-            let eidrm = Err(KernelError::IdentifierRemoved);
-            let lists = (0..self.nsems as usize)
-                .map(Pending::Sem)
-                .chain([Pending::Array]);
-            for at in lists {
-                for alter in [true, false] {
-                    let list = l.list(at, alter).expect("complex mode");
-                    while let Some(q) = list.pop_front() {
-                        // SAFETY: just unlinked, under the locks
-                        unsafe { complete(q, eidrm, &mut wq) };
+        // Drain undo structures in bounded stack batches so any upgraded
+        // `Arc<SemUndoList>` is always dropped outside `SemArray.global`
+        // without allocating under the spinlock.
+        loop {
+            let mut ulps: [Option<Arc<SemUndoList>>; 16] = [const { None }; 16];
+            let mut n_ulps = 0usize;
+            let more = {
+                let mut l = self.lock_all();
+                let g = l.global().expect("complex mode");
+                while n_ulps < ulps.len() {
+                    let Some(un) = g.list_id.pop_front() else {
+                        break;
+                    };
+                    if let Some(ulp) = un.unlink_proc() {
+                        ulps[n_ulps] = Some(ulp);
+                        n_ulps += 1;
                     }
+                    dead.push_back(un);
                 }
+                if !g.list_id.is_empty() {
+                    true
+                } else {
+                    g.complex_count = 0;
+                    let eidrm = Err(KernelError::IdentifierRemoved);
+                    let lists = (0..self.nsems as usize)
+                        .map(Pending::Sem)
+                        .chain([Pending::Array]);
+                    for at in lists {
+                        for alter in [true, false] {
+                            let list = l.list(at, alter).expect("complex mode");
+                            while let Some(q) = list.pop_front() {
+                                // SAFETY: just unlinked, under the locks
+                                unsafe { complete(q, eidrm, &mut wq) };
+                            }
+                        }
+                    }
+                    false
+                }
+            };
+            drop(ulps);
+            if !more {
+                break;
             }
         }
         drop(dead);
@@ -1316,18 +1339,21 @@ crate::adapter!(UndoIdA, SemUndo, list_id);
 impl SemUndo {
     /// Off its undo list (freeary): the list's lock nests inside the
     /// array's global lock, which the caller holds with the entry just
-    /// taken off `list_id`
-    fn unlink_proc(&self) {
+    /// taken off `list_id`. Returns the upgraded `Arc<SemUndoList>` so the
+    /// caller drops it after releasing `SemArray.global`.
+    fn unlink_proc(&self) -> Option<Arc<SemUndoList>> {
         let Some(ulp) = self.ulp.upgrade() else {
             // The list is being freed: its drop takes the entry off
             self.semid.store(-1, Ordering::Relaxed);
-            return;
+            return None;
         };
         let mut lp = ulp.list_proc.lock();
         self.semid.store(-1, Ordering::Relaxed);
         // SAFETY: on its undo list while it was on `list_id` (both
         // change together) and the list is alive
         drop(unsafe { lp.remove(self) });
+        drop(lp);
+        Some(ulp)
     }
 
     fn semid(&self) -> i32 {

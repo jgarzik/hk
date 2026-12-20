@@ -817,6 +817,21 @@ impl File {
             .store(RwFlags::from_file(*guard).bits(), Ordering::Relaxed);
     }
 
+    /// Atomically update `O_NONBLOCK` on this open file description and return
+    /// whether `O_NONBLOCK` was previously set (used by `mq_getsetattr`).
+    pub fn swap_nonblock(&self, on: bool) -> bool {
+        let mut guard = self.f_lock.lock();
+        let was = (*guard & flags::O_NONBLOCK) != 0;
+        if on {
+            *guard |= flags::O_NONBLOCK;
+        } else {
+            *guard &= !flags::O_NONBLOCK;
+        }
+        self.f_iocb
+            .store(RwFlags::from_file(*guard).bits(), Ordering::Relaxed);
+        was
+    }
+
     /// The file's I/O flags (Linux f_iocb_flags)
     #[inline]
     pub fn iocb_flags(&self) -> RwFlags {

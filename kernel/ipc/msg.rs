@@ -11,7 +11,6 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
 
 use crate::ipc::util::{
     IPC_PERM_READ, IPC_PERM_WRITE, IpcObject, IpcOps, KernIpcPerm, ipc_checkperm, ipcget,
@@ -124,8 +123,6 @@ pub struct MsgQueue {
     q: Mutex<MsgState>,
     /// Wait queue for blocked operations
     pub waitq: WaitQueue,
-    /// Weak namespace reference (avoids `IpcNamespace <-> MsgQueue` Arc cycle)
-    ns: alloc::sync::Weak<IpcNamespace>,
 }
 
 impl MsgQueue {
@@ -139,7 +136,6 @@ impl MsgQueue {
                 ..Default::default()
             }),
             waitq: WaitQueue::new(),
-            ns: Arc::downgrade(&ns),
         })
     }
 
@@ -209,24 +205,16 @@ impl MsgQueue {
         q.cbytes + len as u64 <= q.qbytes && q.qnum < q.qbytes
     }
 
-    /// One message of `bytes` added (> 0) or removed (< 0): the queue's
-    /// counters (under its lock) and the namespace's statistics
+    /// One message of `bytes` added (> 0) or removed (< 0): update the
+    /// queue's counters under its lock.
     fn account(&self, q: &mut MsgState, bytes: i64) {
         let n = bytes.unsigned_abs();
         if bytes >= 0 {
             q.cbytes += n;
             q.qnum += 1;
-            if let Some(ns) = self.ns.upgrade() {
-                ns.msg_bytes.fetch_add(n, Ordering::Relaxed);
-                ns.msg_hdrs.fetch_add(1, Ordering::Relaxed);
-            }
         } else {
             q.cbytes -= n;
             q.qnum -= 1;
-            if let Some(ns) = self.ns.upgrade() {
-                ns.msg_bytes.fetch_sub(n, Ordering::Relaxed);
-                ns.msg_hdrs.fetch_sub(1, Ordering::Relaxed);
-            }
         }
     }
 
