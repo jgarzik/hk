@@ -1,0 +1,357 @@
+//! TTY and console (`tty/`, `console.rs`) exports for loadable `.ko` modules.
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::sync::Arc;
+
+use crate::base::core::Device;
+use crate::console::{self, ConsoleDriver, ConsoleFlags};
+use crate::export_symbol;
+use crate::fs::chardev::{self, DevId};
+use crate::tty::termios::{KTermios, Termios};
+use crate::tty::{self, DynTtyConsole, Tty, TtyCharDyn, TtyDriver};
+use crate::util::error::KernelError;
+use crate::util::kalloc::{try_arc, try_box};
+
+use super::super::drv_abi::*;
+use super::{DropCtx, device_arc_borrow, errno_to_err, owner_upgrade, set_err, str_from_raw};
+
+// ============================================================================
+// 8. TTY and Console (`tty/`, `console.rs`)
+// ============================================================================
+
+struct ModTtyDriver {
+    ops: HkTtyOps,
+    serial_termios: bool,
+}
+
+// SAFETY: module warrants TTY driver context is Send + Sync.
+unsafe impl Send for ModTtyDriver {}
+// SAFETY: module warrants TTY driver context is Send + Sync.
+unsafe impl Sync for ModTtyDriver {}
+
+impl Drop for ModTtyDriver {
+    fn drop(&mut self) {
+        if let Some(f) = self.ops.drop_ctx {
+            // SAFETY: module drop callback matches `ops.ctx`.
+            unsafe { f(self.ops.ctx) };
+        }
+    }
+}
+
+impl TtyDriver for ModTtyDriver {
+    fn write(&self, _tty: &Tty, data: &[u8]) -> Result<usize, KernelError> {
+        let mut written = 0usize;
+        // SAFETY: `data` and `written` are valid for the duration of `write`.
+        let rc =
+            unsafe { (self.ops.write)(self.ops.ctx, data.as_ptr(), data.len(), &raw mut written) };
+        if rc == 0 {
+            Ok(written)
+        } else {
+            Err(errno_to_err(rc))
+        }
+    }
+
+    fn stop(&self) {
+        if let Some(f) = self.ops.stop {
+            // SAFETY: module callback contract.
+            unsafe { f(self.ops.ctx) };
+        }
+    }
+
+    fn start(&self) {
+        if let Some(f) = self.ops.start {
+            // SAFETY: module callback contract.
+            unsafe { f(self.ops.ctx) };
+        }
+    }
+
+    fn send_xchar(&self, _tty: &Tty, ch: u8) {
+        if let Some(f) = self.ops.send_xchar {
+            // SAFETY: module callback contract.
+            unsafe { f(self.ops.ctx, ch) };
+        }
+    }
+
+    fn write_room(&self) -> usize {
+        match self.ops.write_room {
+            // SAFETY: module callback contract.
+            Some(f) => unsafe { f(self.ops.ctx) },
+            None => usize::MAX,
+        }
+    }
+
+    fn chars_in_buffer(&self) -> usize {
+        match self.ops.chars_in_buffer {
+            // SAFETY: module callback contract.
+            Some(f) => unsafe { f(self.ops.ctx) },
+            None => 0,
+        }
+    }
+
+    fn flush_buffer(&self) {
+        if let Some(f) = self.ops.flush_buffer {
+            // SAFETY: module callback contract.
+            unsafe { f(self.ops.ctx) };
+        }
+    }
+
+    fn shutdown(&self, down: bool, drop_dtr: bool) {
+        if let Some(f) = self.ops.shutdown {
+            // SAFETY: module callback contract.
+            unsafe { f(self.ops.ctx, down, drop_dtr) };
+        }
+    }
+
+    fn activate(&self, _tty: &Tty, admin: bool) -> Result<bool, KernelError> {
+        let Some(f) = self.ops.activate else {
+            return Ok(true);
+        };
+        let mut up = true;
+        // SAFETY: module callback contract.
+        let rc = unsafe { f(self.ops.ctx, admin, &raw mut up) };
+        if rc == 0 {
+            Ok(up)
+        } else {
+            Err(errno_to_err(rc))
+        }
+    }
+
+    fn init_termios(&self) -> Termios {
+        if self.serial_termios {
+            Termios::serial()
+        } else {
+            Termios::cooked()
+        }
+    }
+
+    fn set_termios(&self, _tty: &Tty, _new: &mut KTermios, _old: &KTermios) {
+        // Accept software termios changes for module USB/serial TTYs.
+    }
+
+    fn console_write(&self, data: &[u8]) {
+        if let Some(f) = self.ops.console_write {
+            // SAFETY: `data` is readable for `data.len()` bytes.
+            unsafe { f(self.ops.ctx, data.as_ptr(), data.len()) };
+        }
+    }
+
+    fn console_kick(&self) {
+        if let Some(f) = self.ops.console_kick {
+            // SAFETY: module callback contract.
+            unsafe { f(self.ops.ctx) };
+        }
+    }
+}
+
+struct ModTtyHandle {
+    tty: Arc<Tty>,
+    devt: DevId,
+    cls_dev: Option<Arc<Device>>,
+}
+
+/// Allocate a dynamic TTY, register its chardev `(major, minor)`, and create its
+/// `/sys/class/tty/<name>` device under `parent`.
+///
+/// # Safety
+/// `name[..name_len]` and `ops` must be valid; `parent` and `owner` may be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_tty_create(
+    name: *const u8,
+    name_len: usize,
+    major: u16,
+    minor: u16,
+    parent: *const HkDevice,
+    owner: *const HkModWeak,
+    serial_termios: bool,
+    ops: *const HkTtyOps,
+    err_out: *mut i32,
+) -> *mut HkTtyHandle {
+    if ops.is_null() {
+        set_err(err_out, KernelError::InvalidArgument);
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller contract.
+    let ops_val = unsafe { *ops };
+    let mut ctx_guard = DropCtx {
+        ptr: ops_val.ctx,
+        drop_fn: ops_val.drop_ctx,
+    };
+    // SAFETY: caller contract.
+    let tname = match unsafe { str_from_raw(name, name_len) } {
+        Ok(s) => String::from(s),
+        Err(e) => {
+            set_err(err_out, e);
+            return core::ptr::null_mut();
+        }
+    };
+    // SAFETY: caller contract.
+    let owner_arc = unsafe { owner_upgrade(owner) };
+    ctx_guard.disarm();
+    let drv = match try_arc(ModTtyDriver {
+        ops: ops_val,
+        serial_termios,
+    }) {
+        Ok(a) => a,
+        Err(e) => {
+            set_err(err_out, e);
+            return core::ptr::null_mut();
+        }
+    };
+    let devt = DevId::new(major, minor);
+    let tty = match Tty::alloc_dyn(tname, devt, drv, owner_arc) {
+        Ok(t) => t,
+        Err(e) => {
+            set_err(err_out, e);
+            return core::ptr::null_mut();
+        }
+    };
+    let cdev = match try_arc(TtyCharDyn(tty.clone())) {
+        Ok(c) => c,
+        Err(e) => {
+            set_err(err_out, e);
+            return core::ptr::null_mut();
+        }
+    };
+    if let Err(e) = chardev::register_chardev(devt, cdev) {
+        set_err(err_out, e);
+        return core::ptr::null_mut();
+    }
+    let cls_dev = if parent.is_null() {
+        None
+    } else {
+        // SAFETY: caller contract.
+        let p = unsafe { device_arc_borrow(parent) };
+        tty::tty_register_device_dyn(&tty, &p)
+    };
+    let cls_dev_rollback = cls_dev.clone();
+    match try_box(ModTtyHandle { tty, devt, cls_dev }) {
+        Ok(h) => Box::into_raw(h).cast::<HkTtyHandle>(),
+        Err(e) => {
+            if let Some(d) = cls_dev_rollback {
+                d.del();
+            }
+            chardev::unregister_chardev(devt);
+            set_err(err_out, e);
+            core::ptr::null_mut()
+        }
+    }
+}
+export_symbol!(hk_tty_create);
+
+/// Hang up `tty`'s open files.
+///
+/// # Safety
+/// `tty` must be a valid `*const HkTtyHandle`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_tty_hangup(tty: *const HkTtyHandle) {
+    if !tty.is_null() {
+        // SAFETY: caller contract.
+        unsafe { &*tty.cast::<ModTtyHandle>() }.tty.hangup(false);
+    }
+}
+export_symbol!(hk_tty_hangup);
+
+/// Wake writers waiting for room on `tty`.
+///
+/// # Safety
+/// `tty` must be a valid `*const HkTtyHandle`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_tty_write_wakeup(tty: *const HkTtyHandle) {
+    if !tty.is_null() {
+        // SAFETY: caller contract.
+        unsafe { &*tty.cast::<ModTtyHandle>() }.tty.write_wakeup();
+    }
+}
+export_symbol!(hk_tty_write_wakeup);
+
+/// Flush any pending flip work on `tty`.
+///
+/// # Safety
+/// `tty` must be a valid `*const HkTtyHandle`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_tty_flush_flip(tty: *const HkTtyHandle) {
+    if !tty.is_null() {
+        // SAFETY: caller contract.
+        tty::flip::flush_work(&unsafe { &*tty.cast::<ModTtyHandle>() }.tty);
+    }
+}
+export_symbol!(hk_tty_flush_flip);
+
+/// Remove `tty`'s class device, hang up opens, unregister its chardev, flush
+/// flip work, and release the handle.
+///
+/// # Safety
+/// `tty` must be null or an owned pointer returned by `hk_tty_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_tty_destroy(tty: *mut HkTtyHandle) {
+    if tty.is_null() {
+        return;
+    }
+    // SAFETY: caller contract.
+    let h = unsafe { Box::from_raw(tty.cast::<ModTtyHandle>()) };
+    if let Some(d) = h.cls_dev {
+        d.del();
+    }
+    h.tty.hangup(false);
+    chardev::unregister_chardev(h.devt);
+    tty::flip::flush_work(&h.tty);
+}
+export_symbol!(hk_tty_destroy);
+
+struct ModConsoleHandle {
+    ptr: *const dyn ConsoleDriver,
+}
+
+/// Register a dynamic TTY handle as a kernel console (`register_console`).
+///
+/// # Safety
+/// `tty` must be a valid `*const HkTtyHandle`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_console_register_tty(
+    tty: *const HkTtyHandle,
+    flags: u16,
+) -> *mut HkConsoleHandle {
+    if tty.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller contract.
+    let t = unsafe { &*tty.cast::<ModTtyHandle>() }.tty.clone();
+    let Ok(con_box) = try_box(DynTtyConsole(t)) else {
+        return core::ptr::null_mut();
+    };
+    let cflags = ConsoleFlags::from_bits_truncate(flags);
+    let (ptr, _primary) = console::register_dynamic_console(con_box, cflags);
+    match try_box(ModConsoleHandle { ptr }) {
+        Ok(h) => Box::into_raw(h).cast::<HkConsoleHandle>(),
+        Err(_) => {
+            // SAFETY: rollback registration on OOM.
+            unsafe { console::unregister_dynamic_console(ptr) };
+            core::ptr::null_mut()
+        }
+    }
+}
+export_symbol!(hk_console_register_tty);
+
+/// Unregister and free a dynamic console returned by `hk_console_register_tty`.
+///
+/// # Safety
+/// `con` must be null or an owned pointer returned by `hk_console_register_tty`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_console_unregister(con: *mut HkConsoleHandle) {
+    if con.is_null() {
+        return;
+    }
+    // SAFETY: caller contract.
+    let h = unsafe { Box::from_raw(con.cast::<ModConsoleHandle>()) };
+    // SAFETY: `h.ptr` came from `register_dynamic_console`.
+    unsafe { console::unregister_dynamic_console(h.ptr) };
+}
+export_symbol!(hk_console_unregister);
+
+/// Defer a console `kick()` to the next scheduler tick (safe in any context).
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_console_defer_kick() {
+    console::console_defer_kick();
+}
+export_symbol!(hk_console_defer_kick);
