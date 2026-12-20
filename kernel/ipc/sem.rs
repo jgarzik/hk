@@ -386,9 +386,10 @@ impl Drop for SemLock<'_> {
         if g.complex_count != 0 {
             return;
         }
-        while let Some(q) = g.pending_alter.pop_front() {
-            // SAFETY: a queued entry is live (see `SemQueue`)
-            let n = unsafe { &*q }.sops[0].sem_num as usize;
+        let mut cur = g.pending_alter.cursor_front_mut();
+        while let Some(q_ref) = cur.current() {
+            let n = q_ref.sops[0].sem_num as usize;
+            let q = cur.remove_current().expect("cursor at current");
             // SAFETY: complex mode, under the global lock (as `sem`)
             let s = unsafe { &mut *arr.sems[n].data.get() };
             // SAFETY: live, and just taken off its only list
@@ -497,21 +498,16 @@ fn unlinked(l: &mut SemLock<'_>, q: &SemQueue) {
 fn wake_const_ops(l: &mut SemLock<'_>, at: Pending, wq: &mut WakeQ) -> bool {
     let mut list = l.take(at, false);
     let mut done = false;
-    let mut cur = list.front();
-    while let Some(p) = cur {
-        // SAFETY: `p` is on `list`; its successor is read before it may
-        // leave
-        cur = unsafe { list.next(p) };
-        // SAFETY: a linked entry is live (see `SemQueue`)
-        let q = unsafe { &*p };
+    let mut cur = list.cursor_front_mut();
+    while let Some(q) = cur.current() {
         let r = retry(l, q);
         if r == Ok(Semop::Blocks) {
+            cur.move_next();
             continue;
         }
-        // SAFETY: on `list`
-        unsafe { list.remove(p) };
         unlinked(l, q);
         done |= r.is_ok();
+        let p = cur.remove_current().expect("cursor at current");
         // SAFETY: just unlinked, under the locks
         unsafe { complete(p, r.map(|_| ()), wq) };
     }
@@ -545,41 +541,35 @@ fn do_smart_wakeup_zero(l: &mut SemLock<'_>, sops: Option<&[Sembuf]>, wq: &mut W
 /// array's list has entries (check_restart)
 fn update_queue(l: &mut SemLock<'_>, at: Pending, wq: &mut WakeQ) {
     let mut list = l.take(at, true);
-    'again: loop {
-        let mut cur = list.front();
-        while let Some(p) = cur {
-            // A semaphore at zero lets no decrement through (and single
-            // increments never wait)
-            if let Pending::Sem(n) = at
-                && l.sem(n).val == 0
-            {
-                break 'again;
-            }
-            // SAFETY: `p` is on `list`; its successor is read before it
-            // may leave
-            cur = unsafe { list.next(p) };
-            // SAFETY: a linked entry is live (see `SemQueue`)
-            let q = unsafe { &*p };
-            let r = retry(l, q);
-            if r == Ok(Semop::Blocks) {
-                continue;
-            }
-            // SAFETY: on `list`
-            unsafe { list.remove(p) };
-            unlinked(l, q);
-            let mut restart = false;
-            if r.is_ok() {
-                do_smart_wakeup_zero(l, Some(&q.sops), wq);
-                restart = q.sops.len() > 1 || matches!(at, Pending::Array) && !list.is_empty();
-            }
-            // SAFETY: just unlinked, under the locks; `q` is not used
-            // after this
-            unsafe { complete(p, r.map(|_| ()), wq) };
-            if restart {
-                continue 'again;
-            }
+    let mut cur = list.cursor_front_mut();
+    while let Some(q) = cur.current() {
+        // A semaphore at zero lets no decrement through (and single
+        // increments never wait)
+        if let Pending::Sem(n) = at
+            && l.sem(n).val == 0
+        {
+            break;
         }
-        break;
+        let r = retry(l, q);
+        if r == Ok(Semop::Blocks) {
+            cur.move_next();
+            continue;
+        }
+        unlinked(l, q);
+        let multi = q.sops.len() > 1;
+        if r.is_ok() {
+            // `list` is taken out of `l` and `do_smart_wakeup_zero` only
+            // touches `pending_const` lists, never `at`'s alter list.
+            do_smart_wakeup_zero(l, Some(&q.sops), wq);
+        }
+        let p = cur.remove_current().expect("cursor at current");
+        let restart = r.is_ok() && (multi || matches!(at, Pending::Array) && !cur.is_list_empty());
+        // SAFETY: just unlinked, under the locks; `q` is not used
+        // after this
+        unsafe { complete(p, r.map(|_| ()), wq) };
+        if restart {
+            cur.reset();
+        }
     }
     l.put(at, true, list);
 }
@@ -1394,9 +1384,7 @@ fn lookup_undo(
     semid: i32,
     sma: &Arc<SemArray>,
 ) -> Option<Arc<SemUndo>> {
-    let un: *const SemUndo = list.iter().find(|u| u.is(semid, sma))?;
-    // SAFETY: found on `list`, which holds a reference to it
-    let un = unsafe { list.remove(&*un) };
+    let un = list.remove_first(|u| u.is(semid, sma))?;
     list.push_front(un.clone());
     Some(un)
 }
@@ -1536,12 +1524,9 @@ pub fn exit_sem(t: &Task) {
             continue;
         };
         let mut lp = ulp.list_proc.lock();
-        let un: *const SemUndo = match lp.iter().find(|u| u.is(semid, &sma)) {
-            Some(un) => un,
-            None => continue,
+        let Some(un) = lp.remove_first(|u| u.is(semid, &sma)) else {
+            continue;
         };
-        // SAFETY: found on the undo list, which holds a reference
-        let un = unsafe { lp.remove(&*un) };
         drop(lp);
         let g = l.global().expect("complex mode");
         // SAFETY: on `list_id` while it was on the undo list (both
