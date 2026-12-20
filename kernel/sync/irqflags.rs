@@ -108,3 +108,25 @@ pub fn local_irq_restore(f: IrqFlags) {
     }
     restore(f.0)
 }
+
+/// RAII guard for [`local_irq_save`] / [`local_irq_restore`]: restores the
+/// previous interrupt state automatically on every exit path, including panic
+/// unwind. `!Send` because `IrqFlags` is `!Send`.
+#[must_use]
+pub struct IrqSaveGuard(Option<IrqFlags>);
+
+impl Drop for IrqSaveGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            local_irq_restore(f);
+        }
+    }
+}
+
+/// Disable interrupts on this CPU until the returned [`IrqSaveGuard`] drops.
+#[inline]
+#[cfg_attr(feature = "lockdep", track_caller)]
+pub fn local_irq_guard() -> IrqSaveGuard {
+    IrqSaveGuard(Some(local_irq_save()))
+}

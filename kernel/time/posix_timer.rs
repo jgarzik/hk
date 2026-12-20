@@ -141,6 +141,8 @@ struct PosixTimerInner {
     /// the firer has unlinked it (Linux never re-links a timer still on
     /// a firing list: settime waits out the firing)
     collected: bool,
+    /// Timer has been deleted (`invalidate()` ran); rejects racing `settime`
+    deleted: bool,
 }
 
 impl PosixTimerInner {
@@ -158,6 +160,7 @@ impl PosixTimerInner {
             sig_periodic: false,
             firing: false,
             collected: false,
+            deleted: false,
         }
     }
 }
@@ -318,8 +321,8 @@ impl PosixTimer {
     /// * `flags` - TIMER_ABSTIME for absolute time
     ///
     /// # Returns
-    /// Previous timer value
-    pub fn settime(&self, new_value: &ITimerSpec, flags: i32) -> ITimerSpec {
+    /// Previous timer value, or `EINVAL` if the timer was deleted concurrently.
+    pub fn settime(&self, new_value: &ITimerSpec, flags: i32) -> Result<ITimerSpec, KernelError> {
         if let Some(c) = self.cpu {
             return self.cpu_settime(c, new_value, flags);
         }
@@ -327,6 +330,9 @@ impl PosixTimer {
         // `cancel_sync()` if a callback is executing (Linux common_timer_set).
         let mut inner = loop {
             let inner = self.inner.lock();
+            if inner.deleted {
+                return Err(KernelError::InvalidArgument);
+            }
             if self.timer.try_cancel().is_none() {
                 drop(inner);
                 self.timer.cancel_sync();
@@ -347,7 +353,7 @@ impl PosixTimer {
             inner.expires_ns = 0;
             inner.interval_ns = 0;
             inner.armed = false;
-            return old_value;
+            return Ok(old_value);
         }
 
         // Calculate expiration time
@@ -382,7 +388,7 @@ impl PosixTimer {
         inner.armed = true;
         self.timer().start(expires_ns, clock);
 
-        old_value
+        Ok(old_value)
     }
 
     /// Get current timer value
@@ -404,11 +410,14 @@ impl PosixTimer {
         c: crate::time::cpu_timer::CpuClock,
         new_value: &ITimerSpec,
         flags: i32,
-    ) -> ITimerSpec {
+    ) -> Result<ITimerSpec, KernelError> {
         // The clock's value, before `inner` (it may take TASKLIST)
         let now =
             crate::time::cpu_timer::sample_now(c, crate::task::percpu::current_pid()).unwrap_or(0);
         let mut inner = self.inner.lock();
+        if inner.deleted {
+            return Err(KernelError::InvalidArgument);
+        }
         let old_value = cpu_value(&mut inner, now);
         reset_signal(&mut inner);
         // A firing under way generates no event (Linux
@@ -418,7 +427,7 @@ impl PosixTimer {
             inner.expires_ns = 0;
             inner.interval_ns = 0;
             inner.armed = false;
-            return old_value;
+            return Ok(old_value);
         }
         let value_ns = new_value.value_to_ns();
         inner.interval_ns = new_value.interval_to_ns();
@@ -431,7 +440,7 @@ impl PosixTimer {
         inner.armed = true;
         drop(inner);
         crate::time::cpu_timer::arm(c, at);
-        old_value
+        Ok(old_value)
     }
 
     /// A CPU-time timer's clock
@@ -669,6 +678,7 @@ impl PosixTimer {
     /// it_signal_seq++ and the it_signal invalidation)
     fn invalidate(&self) {
         let mut i = self.inner.lock();
+        i.deleted = true;
         i.armed = false;
         i.requeue = false;
         i.firing = false;
@@ -1207,7 +1217,7 @@ pub fn cpu_nanosleep(clockid: i32, abs: bool, value_ns: u64) -> Result<(), (Kern
     let r = if value_ns == 0 && !abs {
         Ok(())
     } else {
-        t.settime(&spec, if abs { timer_flags::TIMER_ABSTIME } else { 0 });
+        let _ = t.settime(&spec, if abs { timer_flags::TIMER_ABSTIME } else { 0 });
         t.wq.wait_event_interruptible(|| !t.armed())
     };
     let left = match crate::time::cpu_timer::sample_now(c, current_pid()) {
@@ -1317,7 +1327,7 @@ pub fn sys_timer_settime(
         return Err(KernelError::NoProcess);
     }
 
-    let old_spec = timer.settime(&new_spec, flags);
+    let old_spec = timer.settime(&new_spec, flags)?;
     if !old_value.is_null() {
         old_value.write(&old_spec)?;
     }
@@ -1536,7 +1546,7 @@ pub fn sys_setitimer(
 /// Arm the current process's itimer `which` (a valid one) with `spec`,
 /// returning its previous setting (Linux do_setitimer)
 pub fn do_setitimer(which: i32, spec: &ITimerSpec) -> ITimerVal {
-    to_itimerval(with_itimer(which, |t| t.settime(spec, 0)).unwrap_or_default())
+    to_itimerval(with_itimer(which, |t| t.settime(spec, 0).unwrap_or_default()).unwrap_or_default())
 }
 
 #[cfg(test)]

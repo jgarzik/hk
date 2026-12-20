@@ -176,7 +176,7 @@ impl HrTimer {
     pub fn start(self: Pin<&Self>, expires: u64, clock: HrClock) -> bool {
         // Interrupts off: no migration or timer interrupt between
         // queueing and programming this CPU's clock event
-        let flags = crate::sync::local_irq_save();
+        let _irq = crate::sync::local_irq_guard();
         self.home();
         let (mut base, mut q) = self.lock_base().expect("hrtimer: no base");
         let was = q.detach(&self);
@@ -209,7 +209,6 @@ impl HrTimer {
         if crate::cpu::try_this_id() == Some(cpu) {
             reprogram(cpu);
         }
-        crate::sync::local_irq_restore(flags);
         was
     }
 
@@ -552,10 +551,9 @@ pub fn soft_due(cpu: u32) -> bool {
 /// again (Linux hrtimer_run_softirq)
 pub fn run_soft(cpu: u32) {
     BASES.get(cpu)[1].run(true);
-    let flags = crate::sync::local_irq_save();
+    let _irq = crate::sync::local_irq_guard();
     SOFT_ACTIVATED.get(cpu).store(false, Ordering::Relaxed);
     reprogram(cpu);
-    crate::sync::local_irq_restore(flags);
 }
 
 /// Sleep until woken or `deadline` ns on `clock` passes (Linux
