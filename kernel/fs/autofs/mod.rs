@@ -378,9 +378,9 @@ enum AutofsInodeData {
         /// before `autofs_d_manage` wakes the daemon (avoids sleeping under `i_rwsem`).
         pending: AtomicBool,
         /// Per-dentry requester credentials (Linux `autofs_info.{uid, gid}`),
-        /// recorded atomically under a leaf lock when an automount wait is
+        /// recorded atomically under a leaf spin lock when an automount wait is
         /// triggered on this entry.
-        requester: Mutex<Option<(u32, u32)>>,
+        requester: crate::sync::spin::Mutex<Option<(u32, u32)>>,
     },
     Symlink(Vec<u8>),
 }
@@ -427,7 +427,7 @@ fn new_dir_data(pending: bool) -> AutofsInodeData {
     AutofsInodeData::Dir {
         children: Mutex::new(BTreeMap::new()),
         pending: AtomicBool::new(pending),
-        requester: Mutex::new(None),
+        requester: crate::sync::spin::Mutex::new(None),
     }
 }
 
