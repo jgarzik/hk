@@ -469,6 +469,7 @@ pub static DEVPTS_TYPE: FileSystemType = FileSystemType {
     mount,
     kill_sb,
     file_ops: &DEVPTS_FILE_OPS,
+    owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
 };

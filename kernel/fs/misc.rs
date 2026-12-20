@@ -349,7 +349,7 @@ fn new_mount(
         sb_flags |= super::superblock::SB_RDONLY;
     }
     let fc = super::superblock::FsContext {
-        fs_type,
+        fs_type: fs_type.as_type(),
         sb_flags,
         source,
         data,

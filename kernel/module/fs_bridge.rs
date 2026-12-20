@@ -1263,6 +1263,7 @@ pub(crate) fn register_mod_fs(ops: HkFsOps) -> Result<*mut ModuleFs, KernelError
         mount: mod_fs_mount,
         kill_sb: kill_block_super,
         file_ops: mfs_ref,
+        owner: mfs_ref.owner.clone(),
         next: FsNext::new(None),
         fs_supers: FsSupers::new(WeakList::new()),
     }) {

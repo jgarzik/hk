@@ -1112,6 +1112,7 @@ pub static AUTOFS_TYPE: FileSystemType = FileSystemType {
     mount: autofs_mount,
     kill_sb: autofs_kill_sb,
     file_ops: &AUTOFS_FILE_OPS,
+    owner: None,
     next: FsNext::new(None),
     fs_supers: FsSupers::new(WeakList::new()),
 };

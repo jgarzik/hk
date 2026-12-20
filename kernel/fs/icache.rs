@@ -354,6 +354,7 @@ mod tests {
         mount,
         kill_sb: kill_anon_super,
         file_ops: &crate::fs::RAMFS_FILE_OPS,
+        owner: None,
         next: FsNext::new(None),
         fs_supers: FsSupers::new(crate::util::list::WeakList::new()),
     };

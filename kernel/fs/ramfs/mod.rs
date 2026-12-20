@@ -1269,6 +1269,7 @@ pub static RAMFS_TYPE: FileSystemType = FileSystemType {
     mount: ramfs_mount,
     kill_sb: ramfs_kill_sb,
     file_ops: &RAMFS_FILE_OPS,
+    owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
 };

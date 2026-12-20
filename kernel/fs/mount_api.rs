@@ -25,7 +25,7 @@ use crate::fs::mount::{
 use crate::fs::namei::{filename_lookup, getname, getname_maybe_null};
 use crate::fs::pnode::Prop;
 use crate::fs::superblock::{
-    FileSystemType, FsContext, SB_DIRSYNC, SB_RDONLY, SB_SYNCHRONOUS, SbActive, find_filesystem,
+    FsContext, FsTypeRef, SB_DIRSYNC, SB_RDONLY, SB_SYNCHRONOUS, SbActive, find_filesystem,
     reconfigure_super, vfs_get_tree,
 };
 use crate::fs::{KernelError, LookupFlags, Path};
@@ -261,7 +261,7 @@ enum FcPhase {
 
 struct FsContextState {
     phase: FcPhase,
-    fs_type: &'static FileSystemType,
+    fs_type: FsTypeRef,
     sb_flags: u32,
     sb_flags_mask: u32,
     source: Option<Vec<u8>>,
@@ -305,9 +305,7 @@ fn fscontext_of(file: &File) -> Result<&FsContextFile, KernelError> {
 
 /// Look up a registered filesystem type, attempting `request_module("fs-<name>")`
 /// if not yet loaded (Linux `get_fs_type`).
-pub(super) fn find_or_load_filesystem(
-    fstype: &str,
-) -> Result<&'static FileSystemType, KernelError> {
+pub(super) fn find_or_load_filesystem(fstype: &str) -> Result<FsTypeRef, KernelError> {
     if let Some(ft) = find_filesystem(fstype) {
         return Ok(ft);
     }
@@ -620,7 +618,7 @@ pub fn sys_fspick(dfd: i32, path_ptr: UserPtr<u8>, flags: u32) -> KernelResult<i
     }
 
     let sb_flags = p.mnt.sb.flags();
-    let fs_type = p.mnt.sb.fs_type;
+    let fs_type = FsTypeRef::from_pinned(p.mnt.sb.fs_type);
     let (pick_mnt, _pick_dentry) = p.into_parts();
     let fc = try_arc(FsContextFile {
         state: Mutex::new(FsContextState {
@@ -808,7 +806,7 @@ pub fn sys_fsconfig(
             }
             let source = st.source.as_deref().unwrap_or(b"");
             let ctx = FsContext {
-                fs_type: st.fs_type,
+                fs_type: st.fs_type.as_type(),
                 sb_flags: st.sb_flags,
                 source,
                 data: &st.options,

@@ -943,6 +943,7 @@ pub static CGROUPFS_TYPE: FileSystemType = FileSystemType {
     mount: cgroupfs_mount,
     kill_sb: cgroup_kill_sb,
     file_ops: &CGROUPFS_FILE_OPS,
+    owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
 };

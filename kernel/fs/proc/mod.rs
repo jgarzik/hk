@@ -3194,6 +3194,7 @@ pub static PROCFS_TYPE: FileSystemType = FileSystemType {
     mount: procfs_mount,
     kill_sb: proc_kill_sb,
     file_ops: &PROCFS_FILE_OPS,
+    owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
 };
