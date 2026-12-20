@@ -16,9 +16,9 @@ use hk_syscall::{
     sys_pwrite64, sys_read, sys_setresuid, sys_syslog, sys_wait4, sys_write,
 };
 
-use super::ahci::{SG_DXFER_NONE, ahci_disk, load_ahci, path, sg_exec, unload_ahci};
-use crate::harness::{R, check, fail_why, report_r};
-use crate::helpers::{host_mode, msleep, read_file, skip};
+use super::ahci::{SG_DXFER_NONE, ahci_disk, load_ahci, path, sg_exec, unload_ahci, with_ahci};
+use crate::harness::{R, check};
+use crate::helpers::{host_mode, msleep, read_file};
 use crate::path::Path;
 use crate::proc::sysfs::each_entry;
 
@@ -130,8 +130,10 @@ fn delete_race() -> R {
     }
     for round in 0..4 {
         delete_at_once(&sd, true)?;
-        unload_ahci();
-        check(b"load ahci again", load_ahci(), round)?;
+        let r = unload_ahci();
+        check(b"unload ahci", r == 0, r)?;
+        let r = load_ahci();
+        check(b"load ahci again", r == 0, r)?;
         sd = ahci_disk()
             .ok_or((&b"no disk after a reload"[..], round))?
             .sd;
@@ -322,8 +324,8 @@ fn remove_flush() -> R {
     let scan = path(&[b"/sys/class/scsi_host/", d.host.bytes(), b"/scan"]);
     check(b"a disk after a rescan", rescan(&scan).is_some(), 0)?;
     let (sent, failed) = flushes(b"hk scsi unload\n", || {
-        unload_ahci();
-        Ok(())
+        let r = unload_ahci();
+        check(b"unload ahci", r == 0, r)
     })?;
     check(b"flush at unload", sent && !failed, i64::from(failed))
 }
@@ -340,13 +342,6 @@ const TESTS: [Test; 4] = [
 
 pub fn run_tests() {
     for (name, f) in TESTS {
-        if load_ahci() {
-            report_r(name, f());
-        } else if host_mode() {
-            skip(name, b"no ahci module");
-        } else {
-            fail_why(name, b"modprobe ahci", -1);
-        }
-        unload_ahci();
+        with_ahci(name, f);
     }
 }

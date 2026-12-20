@@ -19,12 +19,13 @@ use hk_syscall::{
     sys_pwrite64, sys_readlink, sys_rmdir, sys_stat, sys_umount2,
 };
 
-use crate::harness::{fail_why, pass};
-use crate::helpers::{host_mode, println, read_file, run_modprobe, skip};
+use crate::harness::{R, check, fail_why, pass, report_r};
+use crate::helpers::{host_mode, msleep, println, read_file, run_modprobe, skip};
 use crate::proc::sysfs::each_entry;
 
 const DT_LNK: u8 = 10;
 const EAGAIN: i64 = 11;
+const ENOENT: i64 = 2;
 const MS_RDONLY: u64 = 1;
 
 // SAFETY: numbers and arguments as in Linux include/uapi/scsi/sg.h
@@ -506,32 +507,52 @@ fn unload_ahci_stack() -> Result<(), (&'static [u8], i64)> {
     Ok(())
 }
 
-/// Load `ahci`: on Linux from the files that its boot script stages
-pub fn load_ahci() -> bool {
+/// Load `ahci`, on Linux from the files that its boot script stages: 0, or
+/// the error, ENOENT where there is no such file
+pub fn load_ahci() -> i64 {
     if !host_mode() {
-        return run_modprobe(c"ahci");
+        return if run_modprobe(c"ahci") { 0 } else { -1 };
     }
     let load = |m: &CStr| {
         let fd = sys_open(m, O_RDONLY, 0);
         if fd < 0 {
-            return false;
+            return fd;
         }
         let r = sys_finit_module(fd as i32, c"", 0);
         let _ = sys_close(fd as u64);
-        r == 0
+        r
     };
     // Built in on arm64 (Ubuntu), for the platform drivers
     let _ = load(c"/lib/modules/libahci.ko");
     load(c"/lib/modules/ahci.ko")
 }
 
-pub fn unload_ahci() {
-    if !host_mode() {
-        let _ = unload_ahci_stack();
-        return;
+/// Unload `ahci` and what it needs: 0, also if it was not loaded, or the
+/// error. Linux's probe of a disk, in the background, holds the module for
+/// a while, so try for 5 seconds at most
+pub fn unload_ahci() -> i64 {
+    let mut r = sys_delete_module(c"ahci", 0);
+    for _ in 0..250 {
+        if r != -EAGAIN {
+            break;
+        }
+        msleep(20);
+        r = sys_delete_module(c"ahci", 0);
     }
-    let _ = sys_delete_module(c"ahci", 0);
-    let _ = sys_delete_module(c"libahci", 0);
+    let _ = sys_delete_module(if host_mode() { c"libahci" } else { c"ata" }, 0);
+    if r == -ENOENT { 0 } else { r }
+}
+
+/// The test `name`, which is `f` with ahci loaded
+pub fn with_ahci(name: &[u8], f: impl FnOnce() -> R) {
+    match load_ahci() {
+        0 => {}
+        e if host_mode() && e == -ENOENT => return skip(name, b"no ahci module"),
+        e => return fail_why(name, b"load ahci", e),
+    }
+    let r = f();
+    let un = unload_ahci();
+    report_r(name, r.and(check(b"unload ahci", un == 0, un)));
 }
 
 /// The AHCI disk: its host's name, its own, and its sg node
@@ -621,24 +642,10 @@ fn check_passthru_short(sg: &CStr) -> Result<(), (&'static [u8], i64)> {
 }
 
 fn test_passthru_short() {
-    const N: &[u8] = b"AHCI_PASSTHRU_SHORT";
-    if !load_ahci() {
-        unload_ahci();
-        return if host_mode() {
-            skip(N, b"no ahci module")
-        } else {
-            fail_why(N, b"modprobe ahci", -1)
-        };
-    }
-    let r = match ahci_disk() {
-        Some(d) => check_passthru_short(&d.sg),
-        None => Err((&b"no sgN for ahci disk"[..], 0)),
-    };
-    unload_ahci();
-    match r {
-        Ok(()) => pass(N),
-        Err((why, v)) => fail_why(N, why, v),
-    }
+    with_ahci(b"AHCI_PASSTHRU_SHORT", || {
+        let d = ahci_disk().ok_or((&b"no sgN for ahci disk"[..], 0))?;
+        check_passthru_short(&d.sg)
+    });
 }
 
 pub fn run_tests() {
