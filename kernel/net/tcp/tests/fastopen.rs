@@ -205,3 +205,278 @@ fn active_syn_data_resend_clears_stamp() {
     assert!(a.rtx_stamp.is_none());
     assert_eq!(a.ca_state, CaState::Loss);
 }
+
+/// Fast Open options on the wire (Linux tcp_options_write,
+/// tcp_parse_fastopen_option): a cookie request, a cookie padded to a
+/// word, the experimental option; an odd length is no option
+#[test]
+fn fastopen_option_wire() {
+    use crate::net::tcp::cb::Foc;
+    let mut f = Foc {
+        len: 8,
+        ..Foc::default()
+    };
+    f.val[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    for foc in [Foc::default(), f, Foc { exp: true, ..f }] {
+        let mut h = crate::net::tcp::cb::Seg {
+            seq: 7,
+            flags: flags::SYN,
+            mss: Some(1460),
+            ts: Some((1, 0)),
+            foc: Some(foc),
+            ..Default::default()
+        };
+        h.set_len(0);
+        let skb = crate::net::tcp::output::build(&h, &Default::default(), Gfp::KERNEL).unwrap();
+        let (p, doff) = crate::net::tcp::output::parse(skb.data()).unwrap();
+        assert_eq!(doff % 4, 0);
+        assert_eq!(p.foc, Some(foc));
+    }
+    // A cookie of 5 bytes is no option
+    let mut b = [0u8; 28];
+    b[12] = 7 << 4;
+    b[13] = flags::SYN;
+    b[20..27].copy_from_slice(&[34, 7, 1, 2, 3, 4, 5]);
+    b[27] = 1;
+    assert_eq!(crate::net::tcp::output::parse(&b).unwrap().0.foc, None);
+}
+
+/// A Fast Open child (Linux tcp_fastopen_create_child): the SYN's data
+/// is readable at once and acknowledged by the SYN-ACK; the child sends
+/// in SYN_RECEIVED; the ACK of its SYN-ACK completes the handshake
+#[test]
+fn fastopen_child() {
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
+    let mut out = Out::default();
+    a.connect(open(1000, 1460), 0, &mut out);
+    let syn = wire(&out).remove(0);
+    let data = b"fast open data";
+    let mut s = seg_in(&syn);
+    s.data = data;
+    let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
+    let mut out = Out::default();
+    b.fastopen_open(&s.hdr(), s.skb(), open(5000, 1460), 0, &mut out);
+    assert_eq!(b.state, TcpState::SynReceived);
+    assert!(b.tfo);
+    let w = wire(&out);
+    assert!(w[0].has(flags::SYN | flags::ACK));
+    assert_eq!(w[0].ack, 1001 + data.len() as u32);
+    let mut buf = [0u8; 32];
+    let mut out = Out::default();
+    assert_eq!(b.recv(&mut buf, 0, true, &mut out), data.len());
+    assert_eq!(&buf[..data.len()], data);
+    // It sends before the handshake completes
+    assert_eq!(b.send(b"reply"), 5);
+    let mut out = Out::default();
+    b.output(10, &mut out);
+    let w = wire(&out);
+    assert!(w.iter().any(|s| s.data == b"reply" && s.seq == 5001));
+    // The peer's ACK of the SYN-ACK
+    let ack = SegIn {
+        seq: 1001 + data.len() as u32,
+        ack: 5001,
+        flags: flags::ACK,
+        wnd: 1000,
+        ts: syn.ts.map(|(v, _)| (v + 10, b.tsval())),
+        ..Default::default()
+    };
+    let mut out = Out::default();
+    b.feed(&ack, 20, &mut out);
+    assert_eq!(b.state, TcpState::Established);
+    assert!(!b.tfo);
+    // The reply is in flight: its timer runs
+    assert!(b.next_timer().is_some());
+}
+
+/// Data on a SYN-ACK is dropped without Fast Open (Linux
+/// tcp_rcv_synsent_state_process: the ACK covers the SYN alone, the
+/// peer resends the data)
+#[test]
+fn synack_data_dropped_without_fastopen() {
+    use crate::net::mib::*;
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
+    let mib = NetMib::new().unwrap();
+    a.mib = Some(mib.clone());
+    let mut out = Out::default();
+    a.connect(open(1000, 1460), 0, &mut out);
+    let synack = SegIn {
+        seq: 7000,
+        ack: 1001,
+        flags: flags::SYN | flags::ACK,
+        wnd: 1000,
+        data: b"early",
+        ..Default::default()
+    };
+    let mut out = Out::default();
+    a.feed(&synack, 0, &mut out);
+    assert_eq!(a.state, TcpState::Established);
+    assert_eq!(a.rcvq_len(), 0);
+    let w = wire(&out);
+    assert!(w[0].has(flags::ACK) && w[0].ack == 7001);
+    // Not a zero-window drop: never looked at
+    assert_eq!(mib.net.fold(LINUX_MIB_TCPZEROWINDOWDROP), 0);
+}
+
+/// A Fast Open child runs tcp_check_req's fastopen rules: a new SYN in
+/// window is answered by a RST but the child stays; a valid RST resets
+/// it (ECONNRESET), marked for the listener's RST queue
+#[test]
+fn fastopen_child_check_req() {
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
+    let mut out = Out::default();
+    a.connect(open(1000, 1460), 0, &mut out);
+    let syn = wire(&out).remove(0);
+    let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
+    let mut out = Out::default();
+    b.fastopen_open(
+        &seg_in(&syn).hdr(),
+        seg_in(&syn).skb(),
+        open(5000, 1460),
+        0,
+        &mut out,
+    );
+    let bad = SegIn {
+        seq: 1005,
+        flags: flags::SYN,
+        ..Default::default()
+    };
+    let mut out = Out::default();
+    b.feed(&bad, 0, &mut out);
+    assert!(wire(&out).iter().any(|s| s.has(flags::RST)));
+    assert_eq!(b.state, TcpState::SynReceived);
+    let rst = SegIn {
+        seq: 1001,
+        flags: flags::RST,
+        ..Default::default()
+    };
+    let mut out = Out::default();
+    b.feed(&rst, 0, &mut out);
+    assert_eq!(b.state, TcpState::Closed);
+    assert_eq!(out.err, Some(KernelError::ConnectionReset));
+    assert!(b.tfo_reset);
+}
+
+/// Active Fast Open with a cookie: the SYN carries it and the data; a
+/// Fast Open listener's child takes the data and acknowledges it in its
+/// SYN-ACK (Linux tcp_send_syn_data, tcp_rcv_fastopen_synack:
+/// TCPFastOpenActive)
+#[test]
+fn fastopen_client_syn_data() {
+    use crate::net::mib::*;
+    use crate::net::tcp::cb::{FoReq, Foc};
+    let mib = NetMib::new().unwrap();
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
+    a.mib = Some(mib.clone());
+    a.connect_init(open(1000, 1460), 0);
+    let data = b"syn data";
+    let space = a.fastopen_prep(1460, data.len());
+    assert_eq!(space, data.len());
+    assert_eq!(a.send(data), data.len());
+    let mut c = Foc {
+        len: 8,
+        ..Foc::default()
+    };
+    c.val[0] = 3;
+    let mut out = Out::default();
+    a.connect_send(
+        Some(FoReq {
+            ok: true,
+            cookie: Some(c),
+            mss: 1460,
+        }),
+        0,
+        &mut out,
+    );
+    let syn = wire(&out).remove(0);
+    assert!(syn.has(flags::SYN) && syn.data == data);
+    assert!(a.syn_fastopen && a.syn_data);
+    let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
+    let mut out = Out::default();
+    b.fastopen_open(
+        &seg_in(&syn).hdr(),
+        seg_in(&syn).skb(),
+        open(5000, 1460),
+        0,
+        &mut out,
+    );
+    let synack = wire(&out).remove(0);
+    assert_eq!(synack.ack, 1001 + data.len() as u32);
+    let mut out = Out::default();
+    a.feed(&seg_in(&synack), 10, &mut out);
+    assert_eq!(a.state, TcpState::Established);
+    assert!(a.syn_data_acked);
+    assert_eq!(a.packets_out, 0);
+    assert_eq!(mib.net.fold(LINUX_MIB_TCPFASTOPENACTIVE), 1);
+    assert!(out.fo_cache.is_some());
+    // A SYN retry carries no option
+    assert!(a.syn_foc.is_none());
+}
+
+/// SYN data the SYN-ACK does not acknowledge is resent at once
+/// (TCPFastOpenActiveFail); a cookie request's SYN-ACK cookie goes to
+/// the cache
+#[test]
+fn fastopen_client_fallbacks() {
+    use crate::net::mib::*;
+    use crate::net::tcp::cb::{FoReq, Foc};
+    let mib = NetMib::new().unwrap();
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
+    a.mib = Some(mib.clone());
+    a.connect_init(open(1000, 1460), 0);
+    a.fastopen_prep(1460, 4);
+    a.send(b"data");
+    let c = Foc {
+        len: 8,
+        ..Foc::default()
+    };
+    let mut out = Out::default();
+    let fo = FoReq {
+        ok: true,
+        cookie: Some(c),
+        mss: 0,
+    };
+    a.connect_send(Some(fo), 0, &mut out);
+    let synack = SegIn {
+        seq: 7000,
+        ack: 1001,
+        flags: flags::SYN | flags::ACK,
+        wnd: 5000,
+        mss: Some(1460),
+        ..Default::default()
+    };
+    let mut out = Out::default();
+    a.feed(&synack, 10, &mut out);
+    assert_eq!(a.state, TcpState::Established);
+    let w = wire(&out);
+    assert!(
+        w.iter()
+            .any(|s| s.seq == 1001 && s.data == b"data" && s.ack == 7001)
+    );
+    assert_eq!(mib.net.fold(LINUX_MIB_TCPFASTOPENACTIVEFAIL), 1);
+    // A cookie request
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
+    a.connect_init(open(1000, 1460), 0);
+    let mut out = Out::default();
+    let fo = FoReq {
+        ok: false,
+        cookie: Some(Foc::default()),
+        mss: 0,
+    };
+    a.connect_send(Some(fo), 0, &mut out);
+    let syn = wire(&out).remove(0);
+    assert_eq!(syn.data.len(), 0);
+    let mut sa = SegIn {
+        seq: 7000,
+        ack: 1001,
+        flags: flags::SYN | flags::ACK,
+        wnd: 5000,
+        ..Default::default()
+    }
+    .hdr();
+    sa.foc = Some(Foc { len: 8, ..c });
+    let skb = SkBuff::alloc_tx(0, Gfp::KERNEL).unwrap();
+    let mut out = Out::default();
+    a.input(&sa, skb, 10, &mut out);
+    let f = out.fo_cache.unwrap();
+    assert_eq!(f.cookie.map(|c| c.len), Some(8));
+}

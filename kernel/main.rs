@@ -161,8 +161,6 @@ pub(crate) fn kmain() -> ! {
     // Initialize DMA subsystem (uses frame allocator)
     dma_init(&DIRECT_DMA_OPS);
 
-    // Run page cache self-tests (verifies locking correctness)
-
     // Initialize ioremap subsystem (MMIO virtual address management)
     crate::mm::ioremap::init();
     // SAFETY: once, at boot, after ioremap is up and the boot framebuffer
