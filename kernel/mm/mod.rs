@@ -20,6 +20,7 @@ use crate::sync::spin::Mutex;
 use crate::sync::{RwSem, RwSemReadGuard, RwSemWriteGuard};
 use crate::util::error::{KernelError, KernelResult};
 
+pub mod addr;
 pub mod anon_vma;
 #[cfg(feature = "mmcheck")]
 pub mod check;
@@ -61,6 +62,7 @@ pub mod vmstat;
 pub mod writeback;
 pub mod xarray;
 
+pub use addr::{Pfn, PhysAddr};
 pub use swap::swap_entry::SwapEntry;
 pub use swap::swapfile::{SWAP_FLAG_DISCARD, SWAP_FLAG_PREFER, sys_swapoff, sys_swapon};
 

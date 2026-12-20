@@ -147,7 +147,8 @@ pub fn deposit(pmd: &Pmd<'_>, l: &PtLock<'_>, pt: u64) {
     use core::sync::atomic::Ordering::Relaxed;
     assert_eq!(l.pgd(), pmd.pgd(), "page_table_lock of another mm");
     let head = &pmd.table_page().private;
-    let ptp = crate::mm::page::phys_to_page(pt).expect("page table outside RAM");
+    let ptp = crate::mm::page::phys_to_page(crate::mm::PhysAddr::new(pt))
+        .expect("page table outside RAM");
     ptp.next.store(head.load(Relaxed), Relaxed);
     head.store((pt >> 12) + 1, Relaxed);
 }
@@ -164,7 +165,8 @@ pub fn withdraw(pmd: &Pmd<'_>, l: &PtLock<'_>) -> Option<u64> {
         return None;
     }
     let pt = (v - 1) << 12;
-    let ptp = crate::mm::page::phys_to_page(pt).expect("page table outside RAM");
+    let ptp = crate::mm::page::phys_to_page(crate::mm::PhysAddr::new(pt))
+        .expect("page table outside RAM");
     head.store(ptp.next.swap(0, Relaxed), Relaxed);
     Some(pt)
 }
@@ -173,13 +175,14 @@ pub fn withdraw(pmd: &Pmd<'_>, l: &PtLock<'_>) -> Option<u64> {
 /// freed with its address space (Linux zap_deposited_table at exit)
 pub fn free_deposits(table: u64) {
     use core::sync::atomic::Ordering::Relaxed;
-    let Some(tp) = crate::mm::page::phys_to_page(table) else {
+    let Some(tp) = crate::mm::page::phys_to_page(crate::mm::PhysAddr::new(table)) else {
         return;
     };
     let mut v = tp.private.swap(0, Relaxed);
     while v != 0 {
         let pt = (v - 1) << 12;
-        let ptp = crate::mm::page::phys_to_page(pt).expect("page table outside RAM");
+        let ptp = crate::mm::page::phys_to_page(crate::mm::PhysAddr::new(pt))
+            .expect("page table outside RAM");
         v = ptp.next.swap(0, Relaxed);
         crate::FRAME_ALLOCATOR.free(pt);
     }
@@ -263,12 +266,12 @@ pub fn split_huge_pmd(mm: &super::Mm, pmd: Pmd<'_>) -> Option<u64> {
 fn split_rmap_locked(base: u64) -> bool {
     use crate::mm::page::phys_to_page;
     use core::sync::atomic::Ordering;
-    let Some(head) = phys_to_page(base) else {
+    let Some(head) = phys_to_page(crate::mm::PhysAddr::new(base)) else {
         return false;
     };
     let maps = head.mapcount();
     for i in 1..PAGES_PER_HUGE_PAGE as u64 {
-        if let Some(pg) = phys_to_page(base + i * PAGE_SIZE) {
+        if let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(base + i * PAGE_SIZE)) {
             pg.mapcount.store(maps, Ordering::Relaxed);
         }
     }
@@ -277,7 +280,7 @@ fn split_rmap_locked(base: u64) -> bool {
     };
     let index = head.index.load(Ordering::Relaxed);
     for i in 1..PAGES_PER_HUGE_PAGE as u64 {
-        if let Some(pg) = phys_to_page(base + i * PAGE_SIZE) {
+        if let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(base + i * PAGE_SIZE)) {
             pg.set_anon_mapping(&av);
             pg.index.store(index + i, Ordering::Relaxed);
         }

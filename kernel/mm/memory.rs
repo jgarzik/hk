@@ -366,7 +366,8 @@ fn needs_cow_for_dma(pte: u64) -> bool {
         return false;
     }
     let phys = paging::pte_addr(pte);
-    phys_to_page(phys).is_some_and(|p| p.anon_exclusive()) && super::gup::maybe_dma_pinned(phys)
+    phys_to_page(crate::mm::PhysAddr::new(phys)).is_some_and(|p| p.anon_exclusive())
+        && super::gup::maybe_dma_pinned(phys)
 }
 
 /// Give the child at `addr` a copy, in the fresh page `new`, of the
@@ -380,19 +381,21 @@ fn copy_pinned(dp: &AtomicU64, sp: &AtomicU64, new: u64, addr: u64, vma: &Vma) {
     // PTE lock held). A device writing it meanwhile gives the child a
     // copy from some moment of the I/O, using volatile word loads so
     // concurrent DMA writes do not trigger Rust `&[u8]` aliasing UB.
-    unsafe { super::page::copy_page_racy(new, old) };
+    unsafe {
+        super::page::copy_page_racy(crate::mm::PhysAddr::new(new), crate::mm::PhysAddr::new(old))
+    };
     paging::sync_page(new, paging::pte_exec(pte));
     if let Some(av) = vma
         .anon_vma
         .as_ref()
-        .filter(|_| phys_to_page(old).is_some_and(|p| p.is_anon()))
+        .filter(|_| phys_to_page(crate::mm::PhysAddr::new(old)).is_some_and(|p| p.is_anon()))
     {
         super::rmap::page_add_anon_rmap(new, av, vma.index_of(addr));
         super::swap::lru::lru_add(new);
     } else {
         super::rmap::page_add_file_rmap(new);
     }
-    if let Some(pg) = phys_to_page(new) {
+    if let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(new)) {
         pg.set_anon_exclusive();
     }
     // The parent's entry with the child's page: its protection (a
@@ -424,7 +427,7 @@ fn copy_pte(dst_mm: &Mm, dp: &AtomicU64, sp: &AtomicU64, cow: bool) -> KernelRes
     let mut child = pte;
     if cow {
         // Shared copy-on-write from now on: no longer the parent's alone
-        if let Some(pg) = phys_to_page(paging::pte_addr(pte)) {
+        if let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(paging::pte_addr(pte))) {
             pg.clear_flag(super::page::PG_ANON_EXCL);
         }
     }
@@ -445,7 +448,7 @@ fn copy_pte(dst_mm: &Mm, dp: &AtomicU64, sp: &AtomicU64, cow: bool) -> KernelRes
     // One more mapping (Linux folio_try_dup_anon_rmap_pte,
     // folio_dup_file_rmap_pte); both mm's anon_vma chains hold the VMA
     // (dup_mm)
-    if let Some(pg) = phys_to_page(paging::pte_addr(pte)) {
+    if let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(paging::pte_addr(pte))) {
         pg.inc_mapcount();
     }
     dp.store(child, Ordering::Release);

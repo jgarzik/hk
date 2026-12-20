@@ -199,7 +199,7 @@ impl PipePage {
     #[expect(clippy::mut_from_ref)]
     pub unsafe fn bytes(&self) -> &mut [u8] {
         // SAFETY: the page's own frame; the caller's contract
-        unsafe { crate::mm::page::frame_bytes(self.frame) }
+        unsafe { crate::mm::page::frame_bytes(crate::mm::PhysAddr::new(self.frame)) }
     }
 }
 

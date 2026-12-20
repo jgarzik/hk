@@ -429,8 +429,9 @@ impl Aops for ModuleFs {
 
     fn read_folio(&self, inode: &Inode, phys: u64, index: u64) -> Result<(), KernelError> {
         if let Some(f) = self.ops.read_inline_page {
+            let pa = crate::mm::PhysAddr::new(phys);
             // SAFETY: `phys` is a locked page owned by the page cache for the duration of `read_folio`.
-            let buf = unsafe { crate::mm::page::frame_bytes(phys) };
+            let buf = unsafe { crate::mm::page::frame_bytes(pa) };
             buf.fill(0);
             let rc = f(
                 core::ptr::from_ref(inode).cast::<HkInode>(),
@@ -440,11 +441,11 @@ impl Aops for ModuleFs {
             );
             if rc > 0 {
                 filemap::set_uptodate(phys);
-                crate::mm::page::unlock_page(phys);
+                crate::mm::page::unlock_page(pa);
                 return Ok(());
             }
             if rc < 0 {
-                crate::mm::page::unlock_page(phys);
+                crate::mm::page::unlock_page(pa);
                 return errno_to_result(rc);
             }
         }

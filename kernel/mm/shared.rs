@@ -46,7 +46,7 @@ impl SharedRegion {
             .ok_or(KernelError::OutOfMemory)?;
         for i in 0..pages {
             // SAFETY: a fresh frame of ours, not yet shared
-            unsafe { super::page::clear_page(phys + i as u64 * PAGE_SIZE) };
+            unsafe { super::page::clear_page(super::PhysAddr::new(phys + i as u64 * PAGE_SIZE)) };
         }
         // INVARIANT: contiguous fresh frames, zeroed, one reference each
         Ok(Self {

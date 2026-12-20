@@ -27,6 +27,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use spin::Once;
 
+use super::PhysAddr;
 use super::anon_vma::AnonVma;
 use super::fault::VmFault;
 use super::page::{
@@ -170,7 +171,7 @@ impl Aops for NoAops {
     fn read_folio(&self, _inode: &Inode, phys: u64, _index: u64) -> Result<(), KernelError> {
         zero_page(phys, 0);
         set_uptodate(phys);
-        unlock_page(phys);
+        unlock_page(PhysAddr::new(phys));
         Ok(())
     }
 }
@@ -464,7 +465,7 @@ fn test_clear_dirty(pg: &Page) -> bool {
 }
 
 fn page(phys: u64) -> &'static Page {
-    phys_to_page(phys).expect("page cache frame outside RAM")
+    phys_to_page(PhysAddr::new(phys)).expect("page cache frame outside RAM")
 }
 
 /// The page is uptodate (Linux folio_test_uptodate)
@@ -488,7 +489,7 @@ fn zero_bytes(phys: u64, from: usize, to: usize) {
     let to = to.min(PAGE_SIZE);
     if from < to {
         // SAFETY: the caller owns it (locked or not yet visible)
-        let bytes = unsafe { frame_bytes(phys) };
+        let bytes = unsafe { frame_bytes(PhysAddr::new(phys)) };
         bytes[from..to].fill(0);
     }
 }
@@ -716,7 +717,7 @@ fn shmem_swapin(
                 false
             }
         };
-        unlock_page(phys);
+        unlock_page(PhysAddr::new(phys));
         if restored {
             put_page(phys);
         }
@@ -730,7 +731,7 @@ fn shmem_swapin(
     // Free the swap slot now that the data is safely resident in RAM
     super::swap::swapfile::swap_free(e);
     if !keep_locked {
-        unlock_page(phys);
+        unlock_page(PhysAddr::new(phys));
     }
     Ok(Some(phys))
 }
@@ -820,12 +821,12 @@ pub fn grab(m: &AddressSpace, index: u64) -> Result<u64, KernelError> {
     loop {
         match lookup_entry(m, index) {
             Lookup::Page(phys) => {
-                lock_page(phys);
+                lock_page(PhysAddr::new(phys));
                 if page(phys).mapping.load(Ordering::Acquire) == m.key() {
                     return Ok(phys);
                 }
                 // Removed while we waited for the lock (truncate)
-                unlock_page(phys);
+                unlock_page(PhysAddr::new(phys));
                 put_page(phys);
             }
             Lookup::Swap(e) => {
@@ -874,7 +875,7 @@ fn add_new(m: &AddressSpace, index: u64) -> Result<Option<u64>, KernelError> {
 /// dirty buffers a write left (a block device page written in part)
 fn filemap_read_folio(inode: &Inode, phys: u64, index: u64) -> Result<(), KernelError> {
     inode.i_mapping().aops().read_folio(inode, phys, index)?;
-    super::page::wait_on_page_locked(phys);
+    super::page::wait_on_page_locked(PhysAddr::new(phys));
     if uptodate(phys) {
         Ok(())
     } else {
@@ -907,24 +908,24 @@ fn read_page_major(inode: &Inode, index: u64, major: &mut bool) -> Result<u64, K
             return Ok(phys);
         }
         let inv = m.invalidate_lock.read();
-        if !super::page::trylock_page(phys) {
+        if !super::page::trylock_page(PhysAddr::new(phys)) {
             // A read in flight: wait for it, then look again (Linux
             // filemap_update_page: folio_put_wait_locked with the
             // invalidate_lock dropped)
             drop(inv);
-            super::page::wait_on_page_locked(phys);
+            super::page::wait_on_page_locked(PhysAddr::new(phys));
             put_page(phys);
             continue;
         }
         // Truncated from the mapping meanwhile
         if page(phys).mapping.load(Ordering::Acquire) != m.key() {
-            unlock_page(phys);
+            unlock_page(PhysAddr::new(phys));
             put_page(phys);
             continue;
         }
         // Someone else locked and filled the page in a very small window
         if uptodate(phys) {
-            unlock_page(phys);
+            unlock_page(PhysAddr::new(phys));
             return Ok(phys);
         }
         let r = filemap_read_folio(inode, phys, index);
@@ -1009,12 +1010,12 @@ fn truncate_pages(m: &AddressSpace, from: u64, last: u64) {
                 index
             }
             Some(Found::Page(index, phys)) => {
-                lock_page(phys);
+                lock_page(PhysAddr::new(phys));
                 let still_ours = page(phys).mapping.load(Ordering::Acquire) == m.key();
                 if still_ours {
                     truncate_folio(m, phys);
                 }
-                unlock_page(phys);
+                unlock_page(PhysAddr::new(phys));
                 put_page(phys);
                 if !still_ours {
                     // A racing shmem_swapin failure may have restored a swap
@@ -1133,7 +1134,7 @@ pub fn folio_mark_dirty_lock(phys: u64) {
     if page_dirty(phys) {
         return;
     }
-    lock_page(phys);
+    lock_page(PhysAddr::new(phys));
     // SAFETY: locked here until after the borrow's last use
     match unsafe { locked_mapping(phys) } {
         Some(m) => dirty_page(m, phys),
@@ -1141,7 +1142,7 @@ pub fn folio_mark_dirty_lock(phys: u64) {
             test_set_page_dirty(phys);
         }
     }
-    unlock_page(phys);
+    unlock_page(PhysAddr::new(phys));
 }
 
 /// The page-cache mapping of the locked page at `phys` (Linux
@@ -1287,7 +1288,7 @@ pub fn write_range(inode: &Inode, first: u64, last: u64) -> Result<(), KernelErr
         let Some((index, phys)) = next else {
             break;
         };
-        lock_page(phys);
+        lock_page(PhysAddr::new(phys));
         let pg = page(phys);
         if pg.mapping.load(Ordering::Acquire) == m.key() {
             // Under writeback while it is written (Linux
@@ -1311,7 +1312,7 @@ pub fn write_range(inode: &Inode, first: u64, last: u64) -> Result<(), KernelErr
             }
             m.i_pages.lock().clear_mark(index, MARK_WRITEBACK);
         }
-        unlock_page(phys);
+        unlock_page(PhysAddr::new(phys));
         put_page(phys);
         match index.checked_add(1) {
             Some(n) => at = n,
@@ -1421,13 +1422,13 @@ pub fn invalidate_pages2(inode: &Inode, first: u64, last: u64) -> Result<(), Ker
             unmap_pages(m, index, last);
             unmapped = true;
         }
-        lock_page(phys);
+        lock_page(PhysAddr::new(phys));
         if page(phys).mapping.load(Ordering::Acquire) == m.key()
             && let Err(e) = unmap_invalidate(m, phys, index)
         {
             ret = Err(e);
         }
-        unlock_page(phys);
+        unlock_page(PhysAddr::new(phys));
         put_page(phys);
         match index.checked_add(1) {
             Some(n) => at = n,
@@ -1468,8 +1469,8 @@ fn wait_writeback(m: &AddressSpace, first: u64, last: u64) {
         let Some((index, phys)) = next else {
             return;
         };
-        lock_page(phys);
-        unlock_page(phys);
+        lock_page(PhysAddr::new(phys));
+        unlock_page(PhysAddr::new(phys));
         put_page(phys);
         match index.checked_add(1) {
             Some(n) => at = n,
@@ -1494,11 +1495,11 @@ pub fn invalidate_clean(inode: &Inode, first: u64, last: u64) -> u64 {
         let Some((index, phys)) = find_get_range(m, at, last) else {
             return freed;
         };
-        if super::page::trylock_page(phys) {
+        if super::page::trylock_page(PhysAddr::new(phys)) {
             if evict_folio(m, phys) {
                 freed += 1;
             }
-            unlock_page(phys);
+            unlock_page(PhysAddr::new(phys));
         }
         put_page(phys);
         match index.checked_add(1) {
@@ -1600,7 +1601,7 @@ pub fn simple_write_end(inode: &Inode, pos: u64, len: usize, copied: usize, phys
         inode.set_size(end);
     }
     dirty_page(inode.i_mapping(), phys);
-    unlock_page(phys);
+    unlock_page(PhysAddr::new(phys));
     put_page(phys);
     copied
 }
@@ -1766,12 +1767,12 @@ pub fn grab_nowait(inode: &Inode, at: u64, n: usize) -> Result<u64, KernelError>
         }
         return simple_write_begin(inode, at, n);
     };
-    if !super::page::trylock_page(phys) {
+    if !super::page::trylock_page(PhysAddr::new(phys)) {
         put_page(phys);
         return Err(KernelError::WouldBlock);
     }
     if page(phys).mapping.load(Ordering::Acquire) != m.key() || !(whole || uptodate(phys)) {
-        unlock_page(phys);
+        unlock_page(PhysAddr::new(phys));
         put_page(phys);
         return Err(KernelError::WouldBlock);
     }
@@ -1905,7 +1906,7 @@ pub fn truncate_pagecache(inode: &Inode, size: u64) {
             find_get_or_swapin(m, size / PAGE_SIZE as u64, &mut false)
         })
     {
-        lock_page(phys);
+        lock_page(PhysAddr::new(phys));
         if uptodate(phys) {
             zero_page(phys, off);
         }
@@ -1914,7 +1915,7 @@ pub fn truncate_pagecache(inode: &Inode, size: u64) {
         if page(phys).mapping.load(Ordering::Acquire) == m.key() && folio_private(phys).is_some() {
             folio_invalidate(m, phys, off, PAGE_SIZE - off);
         }
-        unlock_page(phys);
+        unlock_page(PhysAddr::new(phys));
         put_page(phys);
     }
 }
@@ -1940,11 +1941,11 @@ pub fn punch_range(inode: &Inode, start: u64, end: u64) {
         if let Ok(Some(phys)) = crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
             find_get_or_swapin(m, index, &mut false)
         }) {
-            lock_page(phys);
+            lock_page(PhysAddr::new(phys));
             if uptodate(phys) {
                 zero_bytes(phys, from as usize, to as usize);
             }
-            unlock_page(phys);
+            unlock_page(PhysAddr::new(phys));
             put_page(phys);
         }
     };
@@ -1997,7 +1998,7 @@ fn falloc_page(m: &AddressSpace, index: u64) -> Result<(), KernelError> {
     };
     let phys = match old {
         Some(p) => {
-            lock_page(p);
+            lock_page(PhysAddr::new(p));
             p
         }
         None => grab(m, index)?,
@@ -2006,7 +2007,7 @@ fn falloc_page(m: &AddressSpace, index: u64) -> Result<(), KernelError> {
         zero_page(phys, 0);
         set_uptodate(phys);
     }
-    unlock_page(phys);
+    unlock_page(PhysAddr::new(phys));
     put_page(phys);
     Ok(())
 }
@@ -2017,11 +2018,11 @@ fn falloc_page(m: &AddressSpace, index: u64) -> Result<(), KernelError> {
 fn undo_falloc(m: &AddressSpace, first: u64, last: u64) {
     for index in first..=last {
         if let Some(phys) = find_get(m, index) {
-            lock_page(phys);
+            lock_page(PhysAddr::new(phys));
             if !uptodate(phys) {
                 remove(m, phys);
             }
-            unlock_page(phys);
+            unlock_page(PhysAddr::new(phys));
             put_page(phys);
         }
     }
@@ -2048,10 +2049,10 @@ pub fn fault(inode: &Inode, index: u64, major: &mut bool) -> Result<u64, VmFault
     };
     loop {
         let phys = read_page_major(inode, index, major).map_err(err)?;
-        lock_page(phys);
+        lock_page(PhysAddr::new(phys));
         if page(phys).mapping.load(Ordering::Acquire) != inode.i_mapping().key() {
             // Truncated meanwhile
-            unlock_page(phys);
+            unlock_page(PhysAddr::new(phys));
             put_page(phys);
             if past(inode) {
                 return Err(VmFault::Bus);
@@ -2059,7 +2060,7 @@ pub fn fault(inode: &Inode, index: u64, major: &mut bool) -> Result<u64, VmFault
             continue;
         }
         if past(inode) {
-            unlock_page(phys);
+            unlock_page(PhysAddr::new(phys));
             put_page(phys);
             return Err(VmFault::Bus);
         }
@@ -2099,7 +2100,7 @@ pub enum FileReclaim {
 /// `vmscan::shrink_active_list` for `ActiveFile`). Locks the page via trylock
 /// to safely read its `AddressSpace`.
 pub fn active_file_referenced(phys: u64) -> bool {
-    if !super::page::trylock_page(phys) {
+    if !super::page::trylock_page(PhysAddr::new(phys)) {
         return true;
     }
     let pg = page(phys);
@@ -2121,7 +2122,7 @@ pub fn active_file_referenced(phys: u64) -> bool {
         }
         None => false,
     };
-    unlock_page(phys);
+    unlock_page(PhysAddr::new(phys));
     keep_active
 }
 
@@ -2135,7 +2136,7 @@ pub fn reclaim_file_page(phys: u64, io: bool) -> FileReclaim {
     // `PG_locked` before releasing `s_umount` or running `iput` (`inode` drop).
     let inode;
     let _umount;
-    let Some(guard) = PageGuard::try_lock(phys) else {
+    let Some(guard) = PageGuard::try_lock(PhysAddr::new(phys)) else {
         return FileReclaim::Keep { active: false };
     };
     if super::gup::maybe_dma_pinned(phys) {
@@ -2266,7 +2267,7 @@ pub fn reclaim_shmem_page(phys: u64, io: bool, ignore_references: bool) -> FileR
     }
     // Declare `inode` before `guard` so `PG_locked` always unlocks before `iput`.
     let inode;
-    let Some(guard) = PageGuard::try_lock(phys) else {
+    let Some(guard) = PageGuard::try_lock(PhysAddr::new(phys)) else {
         return FileReclaim::Keep { active: false };
     };
     if super::gup::maybe_dma_pinned(phys) {

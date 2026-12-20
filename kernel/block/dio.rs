@@ -722,7 +722,7 @@ impl Cursor {
             if bytes >= max_bytes {
                 break;
             }
-            let at = s.phys + u64::from(s.off) + self.at as u64;
+            let at = s.phys.as_u64() + u64::from(s.off) + self.at as u64;
             let left = (s.len as usize - self.at).min(max_bytes - bytes);
             let room = match last {
                 Some((end, len)) if end == at => seg_max - len,
@@ -735,7 +735,7 @@ impl Cursor {
             let n = left.min(if grow { room } else { seg_max });
             f(
                 BioSeg {
-                    frame: s.phys,
+                    frame: s.phys.as_u64(),
                     offset: s.off as usize + self.at,
                     len: n,
                 },
@@ -802,7 +802,7 @@ mod tests {
         lens.iter()
             .enumerate()
             .map(|(i, &len)| PageSeg {
-                phys: 0x2000 * (i as u64 + 1),
+                phys: crate::mm::PhysAddr::new(0x2000 * (i as u64 + 1)),
                 off: if i == 0 { off } else { 0 },
                 len,
             })
@@ -867,7 +867,7 @@ mod tests {
         let segs: Vec<PageSeg> = [1u64, 2, 3, 5, 6]
             .iter()
             .map(|&p| PageSeg {
-                phys: p * 0x1000,
+                phys: crate::mm::PhysAddr::new(p * 0x1000),
                 off: 0,
                 len: 4096,
             })

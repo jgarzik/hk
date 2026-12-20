@@ -152,7 +152,7 @@ pub fn mpage_read_folio(inode: &Inode, phys: u64, get_block: GetBlock) {
     let Some((run, first_hole)) = mapped else {
         // confused
         if filemap::uptodate(phys) {
-            return crate::mm::page::unlock_page(phys);
+            return crate::mm::page::unlock_page(crate::mm::PhysAddr::new(phys));
         }
         return buffer::block_read_full_folio(inode, phys, get_block);
     };
@@ -161,7 +161,7 @@ pub fn mpage_read_folio(inode: &Inode, phys: u64, get_block: GetBlock) {
         // SAFETY: the locked page (the caller's); its tail
         unsafe {
             zero_frame_racy(
-                phys,
+                crate::mm::PhysAddr::new(phys),
                 first_hole << blkbits,
                 PAGE_SIZE - (first_hole << blkbits),
             )
@@ -324,7 +324,7 @@ pub fn mpage_write_folio(inode: &Inode, phys: u64, get_block: GetBlock) -> Resul
         // write, as it may be mmapped
         let length = (i_size - pos) as usize;
         // SAFETY: the locked page (the caller's); its tail
-        unsafe { zero_frame_racy(phys, length, PAGE_SIZE - length) };
+        unsafe { zero_frame_racy(crate::mm::PhysAddr::new(phys), length, PAGE_SIZE - length) };
     }
     let w = WriteIo {
         phys,

@@ -73,7 +73,7 @@ fn shrink_folio_list_opts(pages: Vec<u64>, ignore_references: bool) -> usize {
     let io = may_io();
     let mut freed = 0;
     for phys in pages {
-        let (is_anon, is_shmem) = phys_to_page(phys)
+        let (is_anon, is_shmem) = phys_to_page(crate::mm::PhysAddr::new(phys))
             .map(|p| (p.is_anon(), p.is_swapbacked()))
             .unwrap_or((false, false));
         if is_anon {
@@ -130,13 +130,14 @@ fn may_io() -> bool {
 
 /// Reclaim one isolated anonymous page (`io`: may write to swap)
 fn shrink_anon_page(phys: u64, io: bool, ignore_references: bool) -> Fate {
-    let Some(pg) = phys_to_page(phys) else {
+    let pa = crate::mm::PhysAddr::new(phys);
+    let Some(pg) = phys_to_page(pa) else {
         return Fate::Keep { active: true };
     };
     if !pg.is_anon() {
         return Fate::Keep { active: false };
     }
-    let Some(guard) = PageGuard::try_lock(phys) else {
+    let Some(guard) = PageGuard::try_lock(pa) else {
         return Fate::Keep { active: false };
     };
     // A device may be reading or writing it (Linux: try_to_unmap fails
@@ -163,8 +164,9 @@ fn shrink_anon_page(phys: u64, io: bool, ignore_references: bool) -> Fate {
 /// Without `io` (Linux no __GFP_IO) only a clean swap-cache page is freed: no
 /// slot is taken and nothing is written.
 fn pageout(guard: PageGuard, io: bool) -> Fate {
-    let phys = guard.phys();
-    let Some(pg) = phys_to_page(phys) else {
+    let pa = guard.phys();
+    let phys = pa.as_u64();
+    let Some(pg) = phys_to_page(pa) else {
         return Fate::Keep { active: true };
     };
     // A slot and a swap-cache place (Linux add_to_swap)
@@ -263,7 +265,7 @@ fn shrink_active_list(active_list: Lru, nr: usize, sc: &ScanControl<'_>) {
     for phys in sc.isolate(active_list, nr) {
         let keep_active = match active_list {
             Lru::ActiveAnon => {
-                if let Some(pg) = phys_to_page(phys)
+                if let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(phys))
                     && pg.is_anon()
                 {
                     let (_refs, locked) = crate::mm::rmap::folio_referenced_anon(phys);

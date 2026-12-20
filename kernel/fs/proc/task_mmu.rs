@@ -321,7 +321,9 @@ impl PteWalk for Stats {
             // Split under us
             return Ok(false);
         }
-        if let Some(page) = phys_to_page(paging::pte_addr(e) & !(HUGE_PAGE_SIZE - 1)) {
+        if let Some(page) = phys_to_page(crate::mm::PhysAddr::new(
+            paging::pte_addr(e) & !(HUGE_PAGE_SIZE - 1),
+        )) {
             let size = end - addr;
             self.anonymous_thp += size;
             let (young, dirty) = (paging::pte_young(e), is_dirty(page, e));
@@ -334,7 +336,7 @@ impl PteWalk for Stats {
     fn pte(&mut self, e: &AtomicU64, _: u64) -> Result<(), Self::Err> {
         let pte = e.load(Ordering::Acquire);
         if paging::pte_present(pte) {
-            let phys = paging::pte_addr(pte);
+            let phys = crate::mm::PhysAddr::new(paging::pte_addr(pte));
             if let Some(page) = phys_to_page(phys) {
                 let (young, dirty) = (paging::pte_young(pte), is_dirty(page, pte));
                 self.account(page, page.mapcount(), PAGE_SIZE, young, dirty);

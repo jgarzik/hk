@@ -649,7 +649,7 @@ impl SlabPages for KernelPages {
     }
 
     fn page(&self, base: usize) -> &Page {
-        let pa = crate::arch::virt_to_phys(base as u64);
+        let pa = crate::mm::PhysAddr::new(crate::arch::virt_to_phys(base as u64));
         match crate::mm::page::phys_to_page(pa) {
             Some(pg) => pg,
             None => panic!("slab: no struct page (base={base:#x}, pa={pa:#x})"),
@@ -657,8 +657,8 @@ impl SlabPages for KernelPages {
     }
 
     fn base(&self, pg: &Page) -> usize {
-        let pfn = crate::mm::page::page_to_pfn(pg);
-        crate::arch::phys_to_virt(pfn << crate::mm::page::PAGE_SHIFT) as usize
+        let pa = crate::mm::page::page_to_pfn(pg).phys();
+        crate::arch::phys_to_virt(pa.as_u64()) as usize
     }
 }
 

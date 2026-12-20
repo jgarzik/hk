@@ -819,7 +819,7 @@ fn read_header(inode: &Inode, hdr: &mut [u8]) -> Result<(), KernelError> {
     assert!(hdr.len() <= PAGE_SIZE);
     // SAFETY: a page-cache page our reference keeps allocated; `hdr`
     // is at most a page
-    unsafe { crate::mm::page::copy_from_frame_racy(hdr, phys, 0) };
+    unsafe { crate::mm::page::copy_from_frame_racy(hdr, crate::mm::PhysAddr::new(phys), 0) };
     crate::mm::filemap::put_page(phys);
     Ok(())
 }

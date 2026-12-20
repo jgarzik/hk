@@ -71,7 +71,7 @@ pub struct Lruvec {
 pub static LRUVEC: Lruvec = Lruvec::new();
 
 fn page(pfn: u64) -> &'static Page {
-    pfn_to_page(pfn)
+    pfn_to_page(crate::mm::Pfn::new(pfn))
 }
 
 #[inline]
@@ -234,7 +234,7 @@ fn add_all(pfns: &[u64]) {
 /// file) onto the LRU through this CPU's batch (Linux folio_add_lru); huge
 /// pages stay off (not reclaimed whole).
 pub fn lru_add(phys: u64) {
-    let Some(pg) = phys_to_page(phys) else {
+    let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(phys)) else {
         return;
     };
     if pg.is_on_lru() || pg.flags.load(Ordering::Relaxed) & crate::mm::page::PG_HEAD != 0 {
@@ -271,7 +271,7 @@ pub fn lru_add_file(phys: u64) {
 /// - inactive + referenced -> promote to active list, clear `PG_REFERENCED`
 /// - active -> set `PG_REFERENCED`
 pub fn mark_page_accessed(phys: u64) {
-    let Some(pg) = phys_to_page(phys) else {
+    let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(phys)) else {
         return;
     };
     if !pg.is_active() {
@@ -340,7 +340,7 @@ pub fn page_freed(pfn: u64) {
 /// (Linux folio_isolate_lru); false if not on a list (or being freed)
 pub fn isolate(phys: u64) -> bool {
     let pfn = phys >> 12;
-    if !phys_to_page(phys).is_some_and(|p| p.is_on_lru()) {
+    if !phys_to_page(crate::mm::PhysAddr::new(phys)).is_some_and(|p| p.is_on_lru()) {
         return false;
     }
     let mut ls = LRUVEC.lock.lock();
@@ -458,7 +458,7 @@ pub fn putback(phys: u64, l: Lru, tail: bool) {
     {
         let mut ls = LRUVEC.lock.lock();
         let pfn = phys >> 12;
-        if let Some(pg) = phys_to_page(phys) {
+        if let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(phys)) {
             debug_assert!(!pg.is_on_lru(), "lru::putback on page already on LRU");
             if !pg.is_on_lru() {
                 LRUVEC.add(&mut ls, pfn, l, tail);
@@ -471,7 +471,7 @@ pub fn putback(phys: u64, l: Lru, tail: bool) {
 /// Move an LRU page to the tail of its inactive list, next for reclaim
 /// (Linux folio_deactivate, MADV_COLD)
 pub fn deactivate(phys: u64) {
-    let Some(pg) = phys_to_page(phys) else {
+    let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(phys)) else {
         return;
     };
     if isolate(phys) {

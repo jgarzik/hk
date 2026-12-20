@@ -330,7 +330,7 @@ fn fault(mm: &Mm, addr: u64, access: Access, major: &mut bool) -> Result<(), VmF
     if locked {
         // Mapped under the page lock (Linux finish_fault): see
         // filemap::fault
-        super::page::unlock_page(page);
+        super::page::unlock_page(super::PhysAddr::new(page));
     }
     drop(map);
     r
@@ -480,7 +480,7 @@ fn fault_page(
     }
     let frame = alloc_user_charged(crate::cgroup::memory::ChargeKind::Anon).ok_or(VmFault::Oom)?;
     // SAFETY: a fresh frame, ours alone
-    let buf = unsafe { super::page::frame_bytes(frame) };
+    let buf = unsafe { super::page::frame_bytes(super::PhysAddr::new(frame)) };
     buf.fill(0);
     let file = matches!((area.anon, &area.file), (false, Some(_)));
     if let (false, Some(f)) = (area.anon, &area.file) {
@@ -525,7 +525,7 @@ fn file_page(
         // a mapping made before swapon is SIGBUS (Linux
         // do_page_mkwrite), a read maps the page read-only
         if access == Access::Write {
-            super::page::unlock_page(page);
+            super::page::unlock_page(super::PhysAddr::new(page));
             super::filemap::put_page(page);
             return Some(Err(VmFault::Bus));
         }
@@ -548,13 +548,14 @@ fn file_page(
     }
     // Release PG_locked before charging/allocating the COW page so memcg
     // reclaim/OOM never runs while holding a page-cache page lock.
-    super::page::unlock_page(page);
+    let page_pa = super::PhysAddr::new(page);
+    super::page::unlock_page(page_pa);
     let copy = alloc_user_charged(crate::cgroup::memory::ChargeKind::Anon);
     if let Some(new) = copy {
-        super::page::lock_page(page);
+        super::page::lock_page(page_pa);
         // SAFETY: the new frame is ours; the cache page is locked and referenced
-        unsafe { super::page::copy_page(new, page) };
-        super::page::unlock_page(page);
+        unsafe { super::page::copy_page(super::PhysAddr::new(new), page_pa) };
+        super::page::unlock_page(page_pa);
         paging::sync_page(new, exec);
     }
     super::filemap::put_page(page);
@@ -606,7 +607,7 @@ fn do_fault(
 /// The private mapping that just mapped `phys` owns it alone (Linux
 /// RMAP_EXCLUSIVE)
 fn set_exclusive(phys: u64) {
-    if let Some(pg) = super::page::phys_to_page(phys) {
+    if let Some(pg) = super::page::phys_to_page(super::PhysAddr::new(phys)) {
         pg.set_anon_exclusive();
     }
 }
@@ -634,7 +635,7 @@ fn do_swap_page(
     };
     paging::sync_page(page, area.prot & PROT_EXEC != 0);
     let r = map_swap_page(mm, ptep, pte, page, addr, area, access);
-    super::page::unlock_page(page);
+    super::page::unlock_page(super::PhysAddr::new(page));
     r
 }
 
@@ -738,13 +739,14 @@ fn do_wp_page(mm: &Mm, ptep: Pte<'_>, pte: u64, addr: u64, area: &Area) -> Resul
         if !FRAME_ALLOCATOR.incref(phys) {
             return Ok(());
         }
-        super::page::lock_page(phys);
+        let pa = super::PhysAddr::new(phys);
+        super::page::lock_page(pa);
         let r = wp_locked(mm, ptep, pte, addr, area, &mut None);
         let updated = matches!(r, Ok(true));
         if updated {
             super::filemap::dirty_page(inode.i_mapping(), phys);
         }
-        super::page::unlock_page(phys);
+        super::page::unlock_page(pa);
         FRAME_ALLOCATOR.decref(phys);
         if updated {
             super::writeback::balance_dirty_pages(&inode);
@@ -806,7 +808,7 @@ fn wp_locked(
     }
     // The mapping's own page, pinned or not, is reused in place (Linux
     // wp_can_reuse_anon_folio, PageAnonExclusive)
-    let excl = !area.shared && super::page::reusable(old);
+    let excl = !area.shared && super::page::reusable(super::PhysAddr::new(old));
     if area.shared || excl || FRAME_ALLOCATOR.refcount(old) <= 1 {
         let changed = t.set(addr, pte, own(pte));
         if changed {
@@ -820,7 +822,7 @@ fn wp_locked(
     let new = spare.take().ok_or(VmFault::Retry)?;
     // `old` stays mapped (and referenced) until the PTE is switched
     // SAFETY: the new frame is ours; `old` stays mapped and referenced
-    unsafe { super::page::copy_page(new, old) };
+    unsafe { super::page::copy_page(super::PhysAddr::new(new), super::PhysAddr::new(old)) };
     paging::sync_page(new, paging::pte_exec(pte));
     let entry = own((pte & !paging::PTE_ADDR_MASK) | new);
     if !replace_pte(mm, &t, addr, pte, entry) {
@@ -843,10 +845,11 @@ fn wp_locked(
 /// swap PTE needs its slot (Linux wp_can_reuse_anon_folio), so the
 /// page may be reused in place. PTE lock held: trylock only.
 fn reuse_swap_page(phys: u64) {
-    let cached = super::page::phys_to_page(phys).is_some_and(|p| p.is_swapcache());
-    if cached && super::page::trylock_page(phys) {
+    let pa = super::PhysAddr::new(phys);
+    let cached = super::page::phys_to_page(pa).is_some_and(|p| p.is_swapcache());
+    if cached && super::page::trylock_page(pa) {
         super::swap::swap_state::try_free_swap(phys);
-        super::page::unlock_page(phys);
+        super::page::unlock_page(pa);
     }
 }
 
@@ -855,12 +858,13 @@ fn reuse_swap_page(phys: u64) {
 /// checks). Drain the local batch first, then all batches if needed.
 /// Safe under PTE lock (`PTE lock -> batch lock | lru_lock`).
 fn drain_for_reuse(phys: u64) {
-    if super::page::phys_to_page(phys).is_some_and(|p| p.is_on_lru()) {
+    let pa = super::PhysAddr::new(phys);
+    if super::page::phys_to_page(pa).is_some_and(|p| p.is_on_lru()) {
         return;
     }
     super::swap::lru::lru_add_drain_local();
     if FRAME_ALLOCATOR.refcount(phys) > 1
-        && !super::page::phys_to_page(phys).is_some_and(|p| p.is_on_lru())
+        && !super::page::phys_to_page(pa).is_some_and(|p| p.is_on_lru())
     {
         super::swap::lru::lru_add_drain_all();
     }

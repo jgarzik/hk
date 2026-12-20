@@ -654,7 +654,7 @@ impl Queue {
     /// The page at `phys` (Linux queue_folio_required and the checks
     /// after it); Err stops the walk (MPOL_MF_STRICT alone)
     fn page(&mut self, phys: u64) -> Result<(), ()> {
-        if crate::mm::page::phys_to_page(phys).is_none() {
+        if crate::mm::page::phys_to_page(crate::mm::PhysAddr::new(phys)).is_none() {
             return Ok(());
         }
         let node = crate::mm::numa::node_of(&self.spans, phys / PAGE_SIZE);

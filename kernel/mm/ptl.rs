@@ -58,7 +58,8 @@ fn class() -> &'static core::panic::Location<'static> {
 /// Lock the PTE table frame `table` (a live user table)
 #[track_caller]
 pub fn table_lock(table: u64) -> PteLock {
-    let page: &'static Page = phys_to_page(table).expect("page table outside RAM");
+    let page: &'static Page =
+        phys_to_page(crate::mm::PhysAddr::new(table)).expect("page table outside RAM");
     let word = &page.ptl;
     // A spin lock like Linux spin_lock: no preemption, and in_atomic()
     // for what runs under it, so an allocation there never enters

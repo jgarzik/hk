@@ -16,6 +16,7 @@ extern crate alloc;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
+use crate::mm::addr::{Pfn, PhysAddr};
 use crate::mm::anon_vma::AnonVma;
 use crate::sync::rcu::RcuHead;
 
@@ -456,13 +457,13 @@ impl Page {
 /// order: mmap_lock -> page lock -> AnonVma lock -> PTE lock. The
 /// caller holds a reference on the page.
 #[track_caller]
-pub fn lock_page(phys: u64) {
+pub fn lock_page(phys: PhysAddr) {
     crate::sync::might_sleep();
     let Some(pg) = phys_to_page(phys) else {
         return;
     };
     while !pg.try_lock() {
-        crate::sync::waitqueue::page_wait_queue(phys).wait_event(|| !pg.is_locked());
+        crate::sync::waitqueue::page_wait_queue(phys.as_u64()).wait_event(|| !pg.is_locked());
     }
 }
 
@@ -470,31 +471,31 @@ pub fn lock_page(phys: u64) {
 /// folio_wait_locked): a read's end, which unlocks it. Thread context,
 /// no spinlock held; the caller holds a reference on the page.
 #[track_caller]
-pub fn wait_on_page_locked(phys: u64) {
+pub fn wait_on_page_locked(phys: PhysAddr) {
     crate::sync::might_sleep();
     let Some(pg) = phys_to_page(phys) else {
         return;
     };
-    crate::sync::waitqueue::page_wait_queue(phys).wait_event(|| !pg.is_locked());
+    crate::sync::waitqueue::page_wait_queue(phys.as_u64()).wait_event(|| !pg.is_locked());
 }
 
 /// The page at `phys` is a private mapping's own, writable in place
 /// whatever its count ([`Page::reusable`]; Linux PageAnonExclusive)
-pub fn reusable(phys: u64) -> bool {
+pub fn reusable(phys: PhysAddr) -> bool {
     phys_to_page(phys).is_some_and(|p| p.reusable())
 }
 
 /// Unlock the page at `phys` and wake its waiters (Linux folio_unlock)
-pub fn unlock_page(phys: u64) {
+pub fn unlock_page(phys: PhysAddr) {
     if let Some(pg) = phys_to_page(phys) {
         pg.unlock();
-        crate::sync::waitqueue::page_wait_queue(phys).wake_all();
+        crate::sync::waitqueue::page_wait_queue(phys.as_u64()).wake_all();
     }
 }
 
 /// Lock the page at `phys` if no one holds it (Linux folio_trylock):
 /// never sleeps, so it may be taken under a spinlock
-pub fn trylock_page(phys: u64) -> bool {
+pub fn trylock_page(phys: PhysAddr) -> bool {
     phys_to_page(phys).is_some_and(|pg| pg.try_lock())
 }
 
@@ -502,7 +503,7 @@ pub fn trylock_page(phys: u64) -> bool {
 /// / `folio_unlock`). Dropping the guard unlocks the page and wakes waiters.
 #[must_use = "dropping a PageGuard immediately unlocks the page"]
 pub struct PageGuard {
-    phys: u64,
+    phys: PhysAddr,
     armed: bool,
     _not_send: core::marker::PhantomData<*const ()>,
 }
@@ -510,7 +511,7 @@ pub struct PageGuard {
 impl PageGuard {
     /// Lock the page at `phys` and return an RAII guard (Linux `folio_lock`).
     #[track_caller]
-    pub fn lock(phys: u64) -> Self {
+    pub fn lock(phys: PhysAddr) -> Self {
         lock_page(phys);
         Self {
             phys,
@@ -520,7 +521,7 @@ impl PageGuard {
     }
 
     /// Try to lock the page at `phys` without sleeping (Linux `folio_trylock`).
-    pub fn try_lock(phys: u64) -> Option<Self> {
+    pub fn try_lock(phys: PhysAddr) -> Option<Self> {
         trylock_page(phys).then_some(Self {
             phys,
             armed: true,
@@ -530,7 +531,7 @@ impl PageGuard {
 
     /// Physical address of the locked page frame.
     #[inline]
-    pub fn phys(&self) -> u64 {
+    pub fn phys(&self) -> PhysAddr {
         self.phys
     }
 
@@ -571,9 +572,11 @@ impl Drop for PageGuard {
 /// holds its page lock, or keeps it referenced while no one else writes
 /// it; and no other reference to its bytes is alive meanwhile.
 #[inline]
-pub unsafe fn frame_bytes<'a>(phys: u64) -> &'a mut [u8] {
+pub unsafe fn frame_bytes<'a>(phys: PhysAddr) -> &'a mut [u8] {
     // SAFETY: a direct-mapped RAM frame; exclusivity is the caller's
-    unsafe { core::slice::from_raw_parts_mut(crate::arch::phys_to_virt(phys), 1 << PAGE_SHIFT) }
+    unsafe {
+        core::slice::from_raw_parts_mut(crate::arch::phys_to_virt(phys.as_u64()), 1 << PAGE_SHIFT)
+    }
 }
 
 /// Zero the page frame at `phys` (Linux clear_page)
@@ -581,7 +584,7 @@ pub unsafe fn frame_bytes<'a>(phys: u64) -> &'a mut [u8] {
 /// # Safety
 /// As [`frame_bytes`].
 #[inline]
-pub unsafe fn clear_page(phys: u64) {
+pub unsafe fn clear_page(phys: PhysAddr) {
     // SAFETY: the caller's contract
     unsafe { frame_bytes(phys) }.fill(0);
 }
@@ -592,7 +595,7 @@ pub unsafe fn clear_page(phys: u64) {
 /// As [`frame_bytes`] for `dst`; `src` is a different RAM frame no
 /// one writes meanwhile.
 #[inline]
-pub unsafe fn copy_page(dst: u64, src: u64) {
+pub unsafe fn copy_page(dst: PhysAddr, src: PhysAddr) {
     debug_assert_ne!(dst, src);
     // SAFETY: the caller's contract; two different frames
     unsafe { frame_bytes(dst).copy_from_slice(frame_bytes(src)) };
@@ -606,11 +609,11 @@ pub unsafe fn copy_page(dst: u64, src: u64) {
 /// # Safety
 /// As [`frame_bytes`] for `dst`; `src` is a different RAM frame that
 /// stays allocated meanwhile.
-pub unsafe fn copy_page_racy(dst: u64, src: u64) {
+pub unsafe fn copy_page_racy(dst: PhysAddr, src: PhysAddr) {
     debug_assert_ne!(dst, src);
     let words = (1usize << PAGE_SHIFT) / 8;
-    let s = crate::arch::phys_to_virt(src).cast::<u64>();
-    let d = crate::arch::phys_to_virt(dst).cast::<u64>();
+    let s = crate::arch::phys_to_virt(src.as_u64()).cast::<u64>();
+    let d = crate::arch::phys_to_virt(dst.as_u64()).cast::<u64>();
     for i in 0..words {
         // SAFETY: word `i` of two allocated RAM frames (the caller's
         // contract), page-aligned; `dst` is the caller's alone
@@ -626,9 +629,9 @@ pub unsafe fn copy_page_racy(dst: u64, src: u64) {
 /// # Safety
 /// `phys` is a RAM frame kept allocated meanwhile (pinned) and meant to
 /// be written (no kernel data); [off, off + src.len()) lies in it.
-pub unsafe fn copy_to_frame_racy(phys: u64, off: usize, src: &[u8]) {
+pub unsafe fn copy_to_frame_racy(phys: PhysAddr, off: usize, src: &[u8]) {
     debug_assert!(off + src.len() <= 1 << PAGE_SHIFT);
-    let d = crate::arch::phys_to_virt(phys).wrapping_add(off);
+    let d = crate::arch::phys_to_virt(phys.as_u64()).wrapping_add(off);
     for (i, &b) in src.iter().enumerate() {
         // SAFETY: byte `off + i` of the frame, in it (the caller's
         // contract); volatile: another party may access it
@@ -644,7 +647,7 @@ pub unsafe fn copy_to_frame_racy(phys: u64, off: usize, src: &[u8]) {
 /// `phys` is a RAM frame kept allocated meanwhile (a page-cache page
 /// locked or under its locked buffer's I/O, a pinned page) and meant
 /// to be written (no kernel data); [off, off + len) lies in it.
-pub unsafe fn zero_frame_racy(phys: u64, off: usize, len: usize) {
+pub unsafe fn zero_frame_racy(phys: PhysAddr, off: usize, len: usize) {
     const Z: [u8; 64] = [0; 64];
     let mut done = 0;
     while done < len {
@@ -661,9 +664,9 @@ pub unsafe fn zero_frame_racy(phys: u64, off: usize, len: usize) {
 /// # Safety
 /// `phys` is a RAM frame kept allocated meanwhile (pinned);
 /// [off, off + dst.len()) lies in it.
-pub unsafe fn copy_from_frame_racy(dst: &mut [u8], phys: u64, off: usize) {
+pub unsafe fn copy_from_frame_racy(dst: &mut [u8], phys: PhysAddr, off: usize) {
     debug_assert!(off + dst.len() <= 1 << PAGE_SHIFT);
-    let s = crate::arch::phys_to_virt(phys).wrapping_add(off);
+    let s = crate::arch::phys_to_virt(phys.as_u64()).wrapping_add(off);
     for (i, b) in dst.iter_mut().enumerate() {
         // SAFETY: byte `off + i` of the frame, in it (the caller's
         // contract)
@@ -700,30 +703,30 @@ pub const MAX_PFN: u64 = 1 << (MAX_PHYS_BITS - PAGE_SHIFT);
 
 /// The pfn has a struct page (Linux pfn_valid)
 #[inline]
-pub fn pfn_valid(pfn: u64) -> bool {
-    let sec = (pfn / SECTION_PFNS) as usize;
+pub fn pfn_valid(pfn: Pfn) -> bool {
+    let sec = (pfn.as_u64() / SECTION_PFNS) as usize;
     sec < NR_SECTIONS && SECTIONS[sec / 64].load(Ordering::Acquire) & (1 << (sec % 64)) != 0
 }
 
 /// The struct page of `pfn`, which must be valid (checked: one bitmap
 /// test keeps this safe fn from reading unmapped memory)
 #[inline]
-pub fn pfn_to_page(pfn: u64) -> &'static Page {
+pub fn pfn_to_page(pfn: Pfn) -> &'static Page {
     assert!(pfn_valid(pfn), "pfn_to_page: invalid pfn {pfn:#x}");
     // SAFETY: the memory map of a valid pfn's section is mapped for good
-    unsafe { &*((crate::arch::paging::VMEMMAP_START + pfn * 64) as *const Page) }
+    unsafe { &*((crate::arch::paging::VMEMMAP_START + pfn.as_u64() * 64) as *const Page) }
 }
 
 /// The pfn of a struct page of the memory map (Linux page_to_pfn)
 #[inline]
-pub fn page_to_pfn(pg: &Page) -> u64 {
-    (core::ptr::from_ref(pg) as u64 - crate::arch::paging::VMEMMAP_START) / 64
+pub fn page_to_pfn(pg: &Page) -> Pfn {
+    Pfn::new((core::ptr::from_ref(pg) as u64 - crate::arch::paging::VMEMMAP_START) / 64)
 }
 
 /// The struct page of the frame at `phys`, if it has one
 #[inline]
-pub fn phys_to_page(phys: u64) -> Option<&'static Page> {
-    let pfn = phys >> PAGE_SHIFT;
+pub fn phys_to_page(phys: PhysAddr) -> Option<&'static Page> {
+    let pfn = phys.pfn();
     pfn_valid(pfn).then(|| pfn_to_page(pfn))
 }
 
@@ -946,7 +949,7 @@ mod tests {
 
     #[test]
     fn no_struct_page_without_memory_map() {
-        assert!(!pfn_valid(MAX_PFN));
-        assert!(phys_to_page(0x1000).is_none());
+        assert!(!pfn_valid(Pfn::new(MAX_PFN)));
+        assert!(phys_to_page(PhysAddr::new(0x1000)).is_none());
     }
 }

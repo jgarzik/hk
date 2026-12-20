@@ -129,7 +129,9 @@ fn change_pte(pte: &AtomicU64, prot: u32, up: WriteUpgrade) {
     let write = match up {
         WriteUpgrade::Shared => true,
         WriteUpgrade::Dirty => paging::pte_write(old),
-        WriteUpgrade::Private => FRAME_ALLOCATOR.refcount(phys) <= 1 || super::page::reusable(phys),
+        WriteUpgrade::Private => {
+            FRAME_ALLOCATOR.refcount(phys) <= 1 || super::page::reusable(super::PhysAddr::new(phys))
+        }
     };
     // Write implies read (x86, arm64): a page left read-only keeps it
     let prot = if write || prot & PROT_WRITE == 0 {

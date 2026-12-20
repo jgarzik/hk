@@ -326,7 +326,8 @@ impl Zone {
     /// to be ours
     #[inline]
     pub fn valid(&self, pfn: u64) -> bool {
-        self.spans(pfn) && (!self.span().sections || crate::mm::page::pfn_valid(pfn))
+        self.spans(pfn)
+            && (!self.span().sections || crate::mm::page::pfn_valid(crate::mm::Pfn::new(pfn)))
     }
 
     /// A page in a state it must not be in (Linux bad_page): reported

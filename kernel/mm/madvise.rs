@@ -333,7 +333,7 @@ fn own_page(e: &AtomicU64, anon_only: bool) -> Option<u64> {
         return None;
     }
     let phys = paging::pte_addr(pte);
-    super::page::phys_to_page(phys)
+    super::page::phys_to_page(super::PhysAddr::new(phys))
         .filter(|pg| pg.mapcount() == 1 && (pg.is_anon() || (!anon_only && pg.is_swapbacked())))
         .map(|_| phys)
 }

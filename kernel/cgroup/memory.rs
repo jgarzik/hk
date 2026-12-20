@@ -594,7 +594,7 @@ fn subtree_slot_mask(root: &MemoryState) -> [u64; MEMCG_SLOT_WORDS] {
 /// to check whether `phys` is charged to a cgroup in `mask`.
 #[inline]
 pub fn page_matches_slot_mask(phys: u64, mask: &[u64; MEMCG_SLOT_WORDS]) -> bool {
-    let Some(pg) = crate::mm::page::phys_to_page(phys) else {
+    let Some(pg) = crate::mm::page::phys_to_page(crate::mm::PhysAddr::new(phys)) else {
         return false;
     };
     let slot = usize::from(pg.memcg_id.load(Ordering::Relaxed) & SLOT_MASK);
@@ -668,7 +668,7 @@ fn try_charge_current_inner(
 
     // Fast path (per-CPU stock + batching)
     if try_charge_with_stock(&state, pages, kind, force).is_ok() {
-        if let Some(pg) = crate::mm::page::phys_to_page(phys) {
+        if let Some(pg) = crate::mm::page::phys_to_page(crate::mm::PhysAddr::new(phys)) {
             pg.memcg_id
                 .store(make_tag(kind, slot_id), Ordering::Release);
         }
@@ -685,7 +685,7 @@ fn try_charge_current_inner(
     for _ in 0..4u32 {
         match try_charge_hierarchy(&state, bytes, kind, false) {
             Ok(()) => {
-                if let Some(pg) = crate::mm::page::phys_to_page(phys) {
+                if let Some(pg) = crate::mm::page::phys_to_page(crate::mm::PhysAddr::new(phys)) {
                     pg.memcg_id
                         .store(make_tag(kind, slot_id), Ordering::Release);
                 }
@@ -702,7 +702,9 @@ fn try_charge_current_inner(
                         )
                     });
                     if freed > 0 && try_charge_hierarchy(&state, bytes, kind, false).is_ok() {
-                        if let Some(pg) = crate::mm::page::phys_to_page(phys) {
+                        if let Some(pg) =
+                            crate::mm::page::phys_to_page(crate::mm::PhysAddr::new(phys))
+                        {
                             pg.memcg_id
                                 .store(make_tag(kind, slot_id), Ordering::Release);
                         }
@@ -750,7 +752,9 @@ fn try_charge_current_inner(
                 if !crate::signal::fatal_signal_pending() {
                     crate::task::percpu::yield_now();
                     if try_charge_hierarchy(&state, bytes, kind, false).is_ok() {
-                        if let Some(pg) = crate::mm::page::phys_to_page(phys) {
+                        if let Some(pg) =
+                            crate::mm::page::phys_to_page(crate::mm::PhysAddr::new(phys))
+                        {
                             pg.memcg_id
                                 .store(make_tag(kind, slot_id), Ordering::Release);
                         }
@@ -762,7 +766,9 @@ fn try_charge_current_inner(
                 if !crate::signal::fatal_signal_pending() {
                     crate::task::percpu::yield_now();
                     if try_charge_hierarchy(&state, bytes, kind, false).is_ok() {
-                        if let Some(pg) = crate::mm::page::phys_to_page(phys) {
+                        if let Some(pg) =
+                            crate::mm::page::phys_to_page(crate::mm::PhysAddr::new(phys))
+                        {
                             pg.memcg_id
                                 .store(make_tag(kind, slot_id), Ordering::Release);
                         }

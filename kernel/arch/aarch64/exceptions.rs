@@ -168,7 +168,7 @@ fn show_pte(addr: u64) {
     printkln!("[{addr:016x}] {name} table {table:#x} (TTBR {ttbr:#x})");
     for (level, shift) in [39, 30, 21, 12].into_iter().enumerate() {
         // A damaged entry must not lead the walk out of RAM
-        if !crate::mm::page::pfn_valid(table >> 12) {
+        if !crate::mm::page::pfn_valid(crate::mm::PhysAddr::new(table).pfn()) {
             printkln!("  L{level}: table {table:#x} is not RAM");
             return;
         }
