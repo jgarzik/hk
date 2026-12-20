@@ -691,17 +691,53 @@ const STA_RW_MASK: i32 = crate::time::STA_PLL
 /// Reading (modes=0) is always allowed.
 /// Setting values requires CAP_SYS_TIME capability.
 pub fn sys_adjtimex(txc_p: UserPtr<Timex>) -> KernelResult<i32> {
+    const ADJ_ADJTIME: u32 = 0x8000;
+
     let mut txc = txc_p.read()?;
+    validate_timex(&txc)?;
 
-    // Check if any modifications are requested
-    let is_read_only = txc.modes == 0;
+    // Linux __do_adjtimex: in old adjtime mode only the single-shot offset is
+    // examined, no other mode bit applies.
+    let user_modes = txc.modes;
+    if txc.modes & ADJ_ADJTIME != 0 {
+        txc.modes = 0;
+    }
 
-    // Linux timekeeping_validate_timex: changing anything needs
-    // CAP_SYS_TIME; the old adjtime mode only with its read-only bit
-    // does not; ADJ_SETOFFSET always does
+    if txc.modes & ADJ_SETOFFSET != 0 {
+        let sub = if txc.modes & ADJ_NANO != 0 {
+            txc.time.tv_usec
+        } else {
+            txc.time.tv_usec.saturating_mul(1000)
+        };
+        let offset_ns = txc
+            .time
+            .tv_sec
+            .saturating_mul(1_000_000_000)
+            .saturating_add(sub);
+        if !TIMEKEEPER.inject_offset(offset_ns) {
+            return Err(KernelError::InvalidArgument);
+        }
+    }
+
+    let modes = txc.modes;
+    let (ntp, tai, ts) = TIMEKEEPER.ntp_update(|n| apply_timex_modes(n, &txc, modes));
+    fill_timex_output(&mut txc, ntp, tai, ts, user_modes);
+    txc_p.write(&txc)?;
+
+    Ok(if ntp.status & STA_UNSYNC != 0 {
+        TIME_ERROR
+    } else {
+        TIME_OK
+    })
+}
+
+/// Validate `adjtimex(2)` permissions, tick bounds, and `ADJ_SETOFFSET` range
+/// (Linux `timekeeping_validate_timex`).
+fn validate_timex(txc: &Timex) -> KernelResult<()> {
     const ADJ_ADJTIME: u32 = 0x8000;
     const ADJ_OFFSET_SINGLESHOT: u32 = 0x0001;
     const ADJ_OFFSET_READONLY: u32 = 0x2000;
+
     let cap = || crate::task::capable(crate::task::CAP_SYS_TIME);
     if txc.modes & ADJ_ADJTIME != 0 {
         if txc.modes & ADJ_OFFSET_SINGLESHOT == 0 {
@@ -716,108 +752,77 @@ pub fn sys_adjtimex(txc_p: UserPtr<Timex>) -> KernelResult<i32> {
     if txc.modes & ADJ_SETOFFSET != 0 && !cap() {
         return Err(KernelError::NotPermitted);
     }
-    if !is_read_only {
-        // Validate tick range if being set
-        if txc.modes & ADJ_TICK != 0 {
-            // Tick must be within 10% of nominal (10000 usec = 10ms for 100Hz)
-            if txc.tick < 9000 || txc.tick > 11000 {
-                return Err(KernelError::InvalidArgument);
-            }
-        }
-
-        // Validate offset if ADJ_SETOFFSET is used
-        if txc.modes & ADJ_SETOFFSET != 0 {
-            if txc.time.tv_usec < 0 {
-                return Err(KernelError::InvalidArgument);
-            }
-            if txc.modes & ADJ_NANO != 0 {
-                if txc.time.tv_usec >= 1_000_000_000 {
-                    return Err(KernelError::InvalidArgument);
-                }
-            } else if txc.time.tv_usec >= 1_000_000 {
-                return Err(KernelError::InvalidArgument);
-            }
-        }
+    if txc.modes == 0 {
+        return Ok(());
     }
-
-    // Linux __do_adjtimex: in the old adjtime mode only the single-shot
-    // offset (not kept by hk) is looked at, no other mode bit applies
-    let user_modes = txc.modes;
-    if txc.modes & ADJ_ADJTIME != 0 {
-        txc.modes = 0;
+    if txc.modes & ADJ_TICK != 0 && !(9000..=11000).contains(&txc.tick) {
+        return Err(KernelError::InvalidArgument);
     }
-
-    // ADJ_SETOFFSET first, in its own write section (Linux do_adjtimex:
-    // timekeeping_inject_offset before the NTP state)
     if txc.modes & ADJ_SETOFFSET != 0 {
-        let offset_ns = if txc.modes & ADJ_NANO != 0 {
-            txc.time
-                .tv_sec
-                .saturating_mul(1_000_000_000)
-                .saturating_add(txc.time.tv_usec)
+        let max_sub = if txc.modes & ADJ_NANO != 0 {
+            1_000_000_000
         } else {
-            txc.time
-                .tv_sec
-                .saturating_mul(1_000_000_000)
-                .saturating_add(txc.time.tv_usec.saturating_mul(1000))
+            1_000_000
         };
-        if !TIMEKEEPER.inject_offset(offset_ns) {
+        if txc.time.tv_usec < 0 || txc.time.tv_usec >= max_sub {
             return Err(KernelError::InvalidArgument);
         }
     }
+    Ok(())
+}
 
-    // The NTP state changes and the read-back under one hold of the
-    // timekeeper lock (Linux __do_adjtimex)
-    let modes = txc.modes;
-    let (ntp, tai, ts) = TIMEKEEPER.ntp_update(|n| {
-        // In Linux process_adjtimex_modes' order
-        if modes & ADJ_STATUS != 0 {
-            // Only allow setting writable status bits
-            n.status = (n.status & !STA_RW_MASK) | (txc.status & STA_RW_MASK);
+/// Apply `ADJ_*` updates to NTP state under the timekeeper lock (Linux
+/// `process_adjtimex_modes`), returning any new TAI offset.
+fn apply_timex_modes(n: &mut crate::time::Ntp, txc: &Timex, modes: u32) -> Option<i32> {
+    if modes & ADJ_STATUS != 0 {
+        n.status = (n.status & !STA_RW_MASK) | (txc.status & STA_RW_MASK);
+    }
+    if modes & ADJ_NANO != 0 {
+        n.status |= crate::time::STA_NANO;
+    }
+    if modes & ADJ_MICRO != 0 {
+        n.status &= !crate::time::STA_NANO;
+    }
+    if modes & ADJ_FREQUENCY != 0 {
+        n.freq = freq_set(txc.freq);
+    }
+    let limit = crate::time::NTP_PHASE_LIMIT;
+    if modes & ADJ_MAXERROR != 0 {
+        n.maxerror = txc.maxerror.clamp(0, limit);
+    }
+    if modes & ADJ_ESTERROR != 0 {
+        n.esterror = txc.esterror.clamp(0, limit);
+    }
+    if modes & ADJ_TIMECONST != 0 {
+        let mut c = txc.constant.clamp(0, MAXTC);
+        if n.status & crate::time::STA_NANO == 0 {
+            c += 4;
         }
-        if modes & ADJ_NANO != 0 {
-            n.status |= crate::time::STA_NANO;
-        }
-        if modes & ADJ_MICRO != 0 {
-            n.status &= !crate::time::STA_NANO;
-        }
-        if modes & ADJ_FREQUENCY != 0 {
-            n.freq = freq_set(txc.freq);
-        }
-        let limit = crate::time::NTP_PHASE_LIMIT;
-        if modes & ADJ_MAXERROR != 0 {
-            n.maxerror = txc.maxerror.clamp(0, limit);
-        }
-        if modes & ADJ_ESTERROR != 0 {
-            n.esterror = txc.esterror.clamp(0, limit);
-        }
-        if modes & ADJ_TIMECONST != 0 {
-            let mut c = txc.constant.clamp(0, MAXTC);
-            if n.status & crate::time::STA_NANO == 0 {
-                c += 4;
-            }
-            n.constant = c.clamp(0, MAXTC);
-        }
-        if modes & ADJ_TICK != 0 {
-            n.tick = txc.tick;
-        }
-        // Linux __do_adjtimex: the new TAI offset is `constant`, ignored
-        // outside 0..=MAX_TAI_OFFSET (`tai` is only read back)
-        (modes & ADJ_TAI != 0 && (0..=100_000).contains(&txc.constant))
-            .then_some(txc.constant as i32)
-    });
-    let status = ntp.status;
+        n.constant = c.clamp(0, MAXTC);
+    }
+    if modes & ADJ_TICK != 0 {
+        n.tick = txc.tick;
+    }
+    (modes & ADJ_TAI != 0 && (0..=100_000).contains(&txc.constant)).then_some(txc.constant as i32)
+}
 
-    txc.offset = 0; // No ongoing adjustment
+fn fill_timex_output(
+    txc: &mut Timex,
+    ntp: crate::time::Ntp,
+    tai: i32,
+    ts: crate::time::Timespec,
+    user_modes: u32,
+) {
+    txc.offset = 0;
     txc.freq = freq_get(ntp.freq);
     txc.maxerror = ntp.maxerror;
     txc.esterror = ntp.esterror;
-    txc.status = status;
+    txc.status = ntp.status;
     txc.constant = ntp.constant;
-    txc.precision = 1; // 1 microsecond precision
-    txc.tolerance = 500; // 500 ppm tolerance
+    txc.precision = 1;
+    txc.tolerance = 500;
     txc.time.tv_sec = ts.sec;
-    txc.time.tv_usec = if status & STA_NANO != 0 {
+    txc.time.tv_usec = if ntp.status & STA_NANO != 0 {
         i64::from(ts.nsec)
     } else {
         i64::from(ts.nsec) / 1000
@@ -832,17 +837,7 @@ pub fn sys_adjtimex(txc_p: UserPtr<Timex>) -> KernelResult<i32> {
     txc.errcnt = 0;
     txc.stbcnt = 0;
     txc.tai = tai;
-
-    // Copy result back to user space
     txc.modes = user_modes;
-    txc_p.write(&txc)?;
-
-    // Return clock state
-    Ok(if status & STA_UNSYNC != 0 {
-        TIME_ERROR
-    } else {
-        TIME_OK
-    })
 }
 
 #[cfg(test)]

@@ -138,12 +138,31 @@ fn discover_boot_framebuffer() {
 
 /// Main kernel function (unified for all architectures)
 pub(crate) fn kmain() -> ! {
-    // ========================================================================
-    // Phase 1: Memory Subsystem
-    // ========================================================================
+    boot_memory();
+    init_numa_topology();
+    CurrentArch::init_exceptions();
 
-    // Firmware memory map and boot reservations (multiboot2 on x86,
-    // DTB on arm), then every free range goes to the frame allocator
+    let mut frame_alloc = mm::frame_alloc::FrameAllocRef(&FRAME_ALLOCATOR);
+    boot_platform_smp(&mut frame_alloc);
+    hw::swiotlb::init();
+    CurrentArch::power_enable();
+    crate::net::init();
+
+    let init = boot_scheduler(&mut frame_alloc);
+    boot_vfs_and_drivers(&init);
+    boot_initramfs();
+
+    gfx::init();
+    printkln!("KERNEL_READY");
+    crate::sync::waitqueue::run_locking_tests();
+    crate::selftest::start();
+    fs::open::console_on_rootfs();
+    run_init()
+}
+
+/// Phase 1: firmware memory map, vmemmap, frame allocator, slab, DMA, ioremap,
+/// and early framebuffer.
+fn boot_memory() {
     CurrentArch::memblock_init();
     discover_boot_framebuffer();
     hw::swiotlb::reserve();
@@ -158,155 +177,82 @@ pub(crate) fn kmain() -> ! {
     ALLOCATOR.slab_ready();
     printkln!("MEM: {} MB", FRAME_ALLOCATOR.stats().total_bytes >> 20);
 
-    // Initialize DMA subsystem (uses frame allocator)
     dma_init(&DIRECT_DMA_OPS);
-
-    // Initialize ioremap subsystem (MMIO virtual address management)
     crate::mm::ioremap::init();
     // SAFETY: once, at boot, after ioremap is up and the boot framebuffer
     // is reserved
     unsafe { gfx::earlyfb::init() };
+}
 
-    // ========================================================================
-    // Phase 1b: NUMA Topology Discovery
-    // ========================================================================
-    // Initialize NUMA topology from firmware (ACPI SRAT on x86, DTB numa-node-id on arm)
-    // This must happen after ioremap_init but before SMP init
-    init_numa_topology();
+/// Phase 3: ACPI/DT platform discovery, per-CPU areas, local interrupt
+/// controller, SMP bring-up, local timer, timekeeper, and CRNG.
+fn boot_platform_smp(frame_alloc: &mut mm::frame_alloc::FrameAllocRef<'_>) {
+    let Some(platform) = CurrentArch::platform_info() else {
+        panic!("no usable ACPI tables or device tree");
+    };
+    let me = CurrentArch::current_hw_cpu_id();
+    let bsp_missing = !platform.cpus.contains(&me);
+    crate::cpu::setup_areas((platform.cpus.len() + usize::from(bsp_missing)) as u32);
 
-    // ========================================================================
-    // Phase 2: Exception/Interrupt Subsystem
-    // ========================================================================
+    if let Some(power_info) = &platform.power_info {
+        CurrentArch::power_init(power_info);
+    }
 
-    // Initialize exception vectors and interrupt controller
-    // (no-op on x86 where this is done in early_init, GIC init on arm)
-    CurrentArch::init_exceptions();
-
-    // Create a reference wrapper for use with APIs requiring &mut FrameAlloc
-    let mut frame_alloc = mm::frame_alloc::FrameAllocRef(&FRAME_ALLOCATOR);
-
-    // ========================================================================
-    // Phase 3: Platform Discovery and SMP
-    // ========================================================================
-
-    // Initialize SMP (bring up additional CPUs)
-    if let Some(platform) = CurrentArch::platform_info() {
-        // Every possible CPU's per-CPU area, before anything sizes
-        // per-CPU data by the CPU count (Linux setup_per_cpu_areas from
-        // the possible map prefilled from the MADT/DT): each CPU
-        // listed, plus the boot CPU if the list leaves it out (the
-        // bring-up loop then numbers every entry as an AP)
-        let me = CurrentArch::current_hw_cpu_id();
-        let bsp_missing = !platform.cpus.contains(&me);
-        crate::cpu::setup_areas((platform.cpus.len() + usize::from(bsp_missing)) as u32);
-
-        // Initialize power management from ACPI/device tree
-        if let Some(power_info) = &platform.power_info {
-            CurrentArch::power_init(power_info);
-        }
-
-        // Map local interrupt controller MMIO region
-        // SAFETY: the interrupt controller's registers from ACPI/DTB
+    // SAFETY: the interrupt controller's registers from ACPI/DTB
+    let ic_virt =
         match unsafe { crate::mm::ioremap::ioremap(platform.interrupt_controller_base, 4096) } {
+            Ok(v) => v,
             Err(e) => {
                 printkln!("SMP: Failed to ioremap interrupt controller: {:?}", e);
+                return;
             }
-            Ok(ic_virt) => {
-                // Initialize local interrupt controller
-                // SAFETY: the controller just mapped, on the BSP, once
-                unsafe {
-                    CurrentArch::init_local_interrupt_controller(ic_virt as u64);
-                }
+        };
+    // SAFETY: the controller just mapped, on the BSP, once
+    unsafe { CurrentArch::init_local_interrupt_controller(ic_virt as u64) };
 
-                let online = CurrentArch::smp_init(&platform, &mut frame_alloc);
-                smp::init(online as u32);
-                // Every CPU has recorded its node (numa::cpu_up) by now
-                mm::numa::print_topology();
+    let online = CurrentArch::smp_init(&platform, frame_alloc);
+    smp::init(online as u32);
+    mm::numa::print_topology();
 
-                // Calibrate and start local timer (10ms interval)
-                let ticks_per_ms = CurrentArch::calibrate_and_start_timer(
-                    CurrentArch::TIMER_VECTOR,
-                    10, // 10ms = 100Hz
-                );
-                printkln!("TIMER: {} ticks/ms, {} CPUs", ticks_per_ms, online);
+    let ticks_per_ms = CurrentArch::calibrate_and_start_timer(CurrentArch::TIMER_VECTOR, 10);
+    printkln!("TIMER: {} ticks/ms, {} CPUs", ticks_per_ms, online);
 
-                // Initialize clock source for timekeeping
-                if let Some(clock) = CurrentArch::init_clock_source() {
-                    let freq = CurrentArch::clock_frequency(&clock);
-                    let rtc_time = CurrentArch::read_rtc();
-                    crate::time::TIMEKEEPER.init(rtc_time, freq, CurrentArch::read_cycles);
-                    printkln!("CLOCK: {} Hz, RTC={}", freq, rtc_time);
-
-                    // Initialize CRNG (uses cycle counter for entropy)
-                    crate::random::init();
-                }
-
-                // Enable APs to start their timers and participate in scheduling
-                CurrentArch::enable_ap_scheduling();
-
-                // This CPU answers IPIs once it takes interrupts (its
-                // first task enables them)
-                smp::set_active(crate::cpu::this_id());
-            }
-        }
-    } else {
-        // No interrupt controller, timer or CPU list: nothing below works
-        panic!("no usable ACPI tables or device tree");
+    if let Some(clock) = CurrentArch::init_clock_source() {
+        let freq = CurrentArch::clock_frequency(&clock);
+        let rtc_time = CurrentArch::read_rtc();
+        crate::time::TIMEKEEPER.init(rtc_time, freq, CurrentArch::read_cycles);
+        printkln!("CLOCK: {} Hz, RTC={}", freq, rtc_time);
+        crate::random::init();
     }
-    // An area per possible CPU
-    hw::swiotlb::init();
 
-    // ACPI mode (Linux acpi_bus_init -> acpi_enable_subsystem), timed by
-    // the timekeeper started above
-    CurrentArch::power_enable();
+    CurrentArch::enable_ap_scheduling();
+    smp::set_active(crate::cpu::this_id());
+}
 
-    // Initialize network subsystem (sets up loopback, static IP config)
-    crate::net::init();
-
-    // ========================================================================
-    // Phase 4: The scheduler runs (Linux sched_init, rest_init): the boot
-    // context becomes pid 1 in kernel mode with interrupts on, so driver
-    // probe, VFS setup and the initramfs below may sleep like any task.
-    // Its program is loaded into the address space made here once the
-    // initramfs is unpacked (Linux kernel_init, then run_init_process).
-    // ========================================================================
-    let Some(mut user_pt) = ArchPageTable::new_user(&mut frame_alloc) else {
+/// Phase 4: create PID 1, start core kernel threads (RCU, timers, workqueue,
+/// softnet), enable interrupts, and enter `SystemState::Scheduling`.
+fn boot_scheduler(frame_alloc: &mut mm::frame_alloc::FrameAllocRef<'_>) -> task::tasklist::TaskRef {
+    let Some(mut user_pt) = ArchPageTable::new_user(frame_alloc) else {
         printkln!("ERR: page table alloc");
         CurrentArch::halt_loop();
     };
     user_pt.copy_kernel_mappings();
-    // Its stack comes with the program exec loads into it (run_init)
-    let user_stack_top = USER_STACK_TOP;
-    // Kernel stack for PID 1 (init process), never freed
     let kernel_stack = mm::vmstack::alloc()
         .expect("Failed to allocate kernel stack for init")
         .leak()
         + task::percpu::KERNEL_STACK_SIZE as u64;
 
-    // The default cgroup hierarchy's root before the first task and its
-    // namespaces (Linux cgroup_init_early, early in start_kernel; here
-    // once the heap is up)
     cgroup::cgroup_init_early();
-
-    // The per-CPU scheduler with its idle task, then pid 1 (the idle
-    // tasks are tid 0, Linux swapper). No parent, pgid=sid=0
-    // like Linux's init_task (init/init_task.c); init calls setsid()
-    // itself if it wants a session
     task::percpu::init();
     let init = task::percpu::create_user_task(task::percpu::UserTaskConfig {
-        pgid: 0, // inherited from init_task, not a group leader
-        sid: 0,  // not a session leader until setsid()
+        pgid: 0,
+        sid: 0,
         kstack_top: kernel_stack,
-        user_stack_top,
+        user_stack_top: USER_STACK_TOP,
         page_table: user_pt,
     })
     .expect("Failed to create user task");
 
-    // RCU grace periods (rcu_gp) before a second CPU runs anything;
-    // schedulers for the APs, then the kernel threads: RCU callbacks
-    // (rcuc/N), timer callbacks
-    // (ktimers/N), the system workqueue worker, the per-CPU network
-    // softnet threads. Then interrupts on: pid 1 may sleep from here.
     crate::sync::rcu::start();
     task::percpu::init_ap_schedulers();
     crate::sync::rcu::spawn_core_kthreads();
@@ -315,66 +261,43 @@ pub(crate) fn kmain() -> ! {
     crate::task::workqueue::init();
     crate::net::start_threads();
     CurrentArch::enable_interrupts();
-    // Tasks can be scheduled from here (Linux rest_init)
     system_state::set_system_state(system_state::SystemState::Scheduling);
+    init
+}
 
-    // Linux vfs_caches_init: dcache_init (the dentry hash table, sized
-    // to RAM), files_init (the files' delayed release), then mnt_init
-    // (the mount and mountpoint hash tables, sized to RAM, and the
-    // mounts' delayed teardown here; the tree below)
+/// Phase 5: VFS caches, mount tree, pseudo-filesystems, sysfs/module/chrdev
+/// core initcalls, bus probes, shrinkers/kswapd, and PID 1's root fs.
+fn boot_vfs_and_drivers(init: &task::tasklist::TaskRef) {
     let pages = FRAME_ALLOCATOR.stats().total_bytes / 4096;
     fs::dentry::dcache_init(pages);
     fs::file::files_init();
     fs::mount::mnt_hash_init(pages);
     fs::mntput::mnt_init();
-    // Linux order: mnt_init (start_kernel), then do_basic_setup:
-    // driver_init (devtmpfs), core initcalls (ksysfs), fs initcalls
-    // (chr_dev_init), then device initcalls (bus probes below)
     mnt_init();
-    // vfs_caches_init's bdev_cache_init, after mnt_init
     pseudo_init(&fs::pseudo::BDEV);
-    // start_kernel's nsfs_init, after proc_root_init
     pseudo_init(&fs::pseudo::NSFS);
-    // then cgroup_init: the controllers' states in the root cgroup
     cgroup::cgroup_init();
     fs::ramfs::devtmpfs::init();
     base::driver_init();
     ksysfs::init();
     module::init();
-    // debugfs and tracefs (Linux debugfs_init, tracefs_init: core
-    // initcalls), then the trace files (tracer_init_tracefs,
-    // event_trace_init: fs initcalls)
     fs::debugfs::init();
     fs::tracefs::init();
     trace::init();
-    // sock_init, a core initcall after kernel/'s (ksysfs)
     pseudo_init(&fs::pseudo::SOCKFS);
     base::topology_init();
     net::sysfs::net_sysfs_init();
-    // fs initcalls: init_pipe_fs, anon_inode_init, then drivers/'s
-    // chr_dev_init
     pseudo_init(&fs::pseudo::PIPEFS);
     if let Err(e) = fs::anon_inodes::anon_inode_init() {
         printkln!("ERR: anon_inodefs: {:?}", e);
     }
     chr_dev_init();
-    // Virtual consoles move from vgacon/dummycon to a firmware linear
-    // framebuffer (UEFI GOP, Multiboot2, DTB) as soon as they exist:
-    // tty0 has just replaced the boot consoles, and until this it shows
-    // nothing on a machine without VGA text mode
     // SAFETY: once, at boot, after ioremap is up and the boot framebuffer
     // is reserved
-    unsafe {
-        gfx::fbcon::init_fbcon();
-    }
+    unsafe { gfx::fbcon::init_fbcon() };
     input::init();
     tty::vt::keyboard::kbd_init();
 
-    // Device initcalls (Linux order: buses scanned, drivers registered,
-    // each registration probing what it matches; a probe may register
-    // child devices, probed in turn)
-    // Linux subsys_initcall order (mm/ before block/): default_bdi_init,
-    // then genhd_device_init
     mm::writeback::default_bdi_init();
     block::genhd::genhd_init();
     base::amba::amba_init();
@@ -383,23 +306,18 @@ pub(crate) fn kmain() -> ! {
     hw::pci::pci_scan();
     trace::register_system(&trace::compat::TRACE_SYSTEM);
 
-    // Late initcalls: shrinker registry, kswapd0 daemon, and fault-injection
-    // knobs (Linux failslab_debugfs_init, fail_page_alloc_debugfs)
     mm::shrinker::init();
     mm::swap::vmscan::start_kswapd();
     mm::fault_inject::init_debugfs();
 
-    // pid 1's root and working directory: the VFS exists now
     if let Some(fs) = crate::fs::FsStruct::new_root() {
-        crate::fs::init_task_fs(&init, fs);
+        crate::fs::init_task_fs(init, fs);
     }
-
-    // Architecture-specific VFS extras (e.g., VFAT ramdisk from multiboot2 module on x86)
     CurrentArch::init_vfs_extras();
+}
 
-    // ========================================================================
-    // Phase 6: Initramfs Unpacking
-    // ========================================================================
+/// Phase 6: unpack initramfs into rootfs and release the boot archive.
+fn boot_initramfs() {
     let initrd = CurrentArch::get_initramfs();
     let root_dentry = crate::ns::init_mnt_ns()
         .root_path()
@@ -413,29 +331,8 @@ pub(crate) fn kmain() -> ! {
             CurrentArch::halt_loop();
         }
     }
-    // Everything was copied out (Linux do_populate_rootfs)
     initrd.free();
     init_flush_fput();
-
-    // ========================================================================
-    // Phase 6b: DRM Subsystem Initialization
-    // ========================================================================
-    // Initialize DRM subsystem (/sys/class/drm) and publish the
-    // `simple-framebuffer` platform device for loadable `simpledrm.ko`.
-    gfx::init();
-
-    printkln!("KERNEL_READY");
-
-    // Run locking infrastructure self-tests
-    crate::sync::waitqueue::run_locking_tests();
-
-    // The boot self-test
-    crate::selftest::start();
-
-    // stdin/stdout/stderr of init: /dev/console (Linux kernel_init)
-    fs::open::console_on_rootfs();
-
-    run_init()
 }
 
 /// Run the first user program in pid 1 (Linux init/main.c kernel_init):
