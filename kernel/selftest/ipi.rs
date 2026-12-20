@@ -21,14 +21,13 @@ fn ipi_count(_info: usize) {
 /// everywhere including here
 fn ipi_stress_thread(_arg: usize) {
     use crate::smp::{active_cpus, on_each_cpu, smp_call_function_many};
-    use crate::sync::{local_irq_restore, local_irq_save};
+    use crate::sync::local_irq_guard;
     let all = active_cpus();
     for r in 0..IPI_ROUNDS {
         let wait = r % 4 != 3 || r == IPI_ROUNDS - 1;
         if r % 3 == 0 {
-            let irq = local_irq_save();
+            let _irq = local_irq_guard();
             smp_call_function_many(&all, ipi_count, 0, wait);
-            local_irq_restore(irq);
         } else {
             smp_call_function_many(&all, ipi_count, 0, wait);
         }

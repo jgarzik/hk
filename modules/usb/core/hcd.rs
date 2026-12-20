@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use hk_mod::dma::{DmaCoherent, FRAME_SIZE};
+use hk_mod::dma::{DmaBox, FRAME_SIZE};
 use hk_mod::err::ModResult;
 use hk_mod::sync::cond_resched;
 use hk_mod::try_box;
@@ -110,9 +110,9 @@ impl UsbHcd {
 
     /// Coherent transfer buffer aligned so the first 64 KiB never crosses a
     /// 64 KiB boundary (matching `xhci.rs` `buffer_alloc`).
-    pub fn buffer_alloc(&self, size: usize) -> Option<DmaCoherent> {
+    pub fn buffer_alloc(&self, size: usize) -> Option<DmaBox> {
         let align = size.next_power_of_two().clamp(FRAME_SIZE, 1 << 16);
-        DmaCoherent::alloc(self.ops.dma_mask, size, align, false)
+        DmaBox::alloc_aligned(self.ops.dma_mask, size, align, false)
     }
 
     pub(crate) fn urb_enqueue(

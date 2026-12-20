@@ -513,6 +513,37 @@ impl DmaBox {
             mem: core::mem::ManuallyDrop::new(mem),
         })
     }
+
+    /// Consume this box and return its raw `(cpu_addr, dma_addr, size)` parts
+    /// without freeing (for transfer across a module FFI boundary).
+    #[inline]
+    pub fn into_raw(mut self) -> (*mut u8, DmaAddr, usize) {
+        // SAFETY: `self` is immediately forgotten so `Drop` never frees `mem`.
+        let mem = unsafe { core::mem::ManuallyDrop::take(&mut self.mem) };
+        core::mem::forget(self);
+        (mem.cpu_addr(), mem.dma_addr(), mem.size())
+    }
+
+    /// Reclaim a raw coherent allocation previously returned by [`Self::into_raw`]
+    /// so it is freed when the returned `DmaBox` drops.
+    ///
+    /// # Safety
+    /// `(cpu_addr, dma_addr, size)` must come from a live [`Self::into_raw`]
+    /// (allocated with `FRAME_SIZE` alignment under host tests), no other owner
+    /// may free it, and no device or CPU pointer into it may remain in use after
+    /// drop.
+    #[inline]
+    pub unsafe fn from_raw(cpu_addr: *mut u8, dma_addr: u64, size: usize) -> Self {
+        Self {
+            mem: core::mem::ManuallyDrop::new(DmaCoherent {
+                cpu_addr,
+                dma_addr: DmaAddr(dma_addr),
+                size,
+                #[cfg(test)]
+                align: FRAME_SIZE,
+            }),
+        }
+    }
 }
 
 impl core::ops::Deref for DmaBox {
