@@ -365,18 +365,21 @@ info-arm: build-arm
 CLIPPY_FLAGS ?=
 CLIPPY_FEATURES ?=
 
-# Run clippy for x86-64 kernel (and modules workspace when no kernel-only features set)
+# Run clippy for x86-64 kernel (and the modules and user workspaces when no
+# kernel-only features set); user/ builds with --release only (panic=abort)
 clippy:
 	cd kernel && cargo clippy --target $(TARGET) -p hk-kernel $(CLIPPY_FEATURES) -- $(CLIPPY_FLAGS)
 	@if [ -z "$(CLIPPY_FEATURES)" ]; then \
-		(cd modules && cargo clippy --target $(TARGET) --workspace -- $(CLIPPY_FLAGS)); \
+		(cd modules && cargo clippy --target $(TARGET) --workspace -- $(CLIPPY_FLAGS)) && \
+		(cd user && cargo clippy --release --target x86_64-unknown-linux-gnu --workspace -- $(CLIPPY_FLAGS)); \
 	fi
 
-# Run clippy for aarch64 kernel and modules workspace
+# Run clippy for aarch64 kernel, and the modules and user workspaces
 clippy-arm: user-arm
 	cd kernel && cargo clippy --target $(TARGET_ARM) -p hk-kernel $(CLIPPY_FEATURES) -- $(CLIPPY_FLAGS)
 	@if [ -z "$(CLIPPY_FEATURES)" ]; then \
-		(cd modules && cargo clippy --target $(TARGET_ARM) --workspace -- $(CLIPPY_FLAGS)); \
+		(cd modules && cargo clippy --target $(TARGET_ARM) --workspace -- $(CLIPPY_FLAGS)) && \
+		(cd user && cargo clippy --release --target aarch64-unknown-linux-gnu --workspace -- $(CLIPPY_FLAGS)); \
 	fi
 
 # Format all code (kernel/, modules/, and user/ areas)

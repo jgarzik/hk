@@ -5,8 +5,8 @@ wrappers. Everything else should then be safe Rust. This policy follows the
 Rust-for-Linux safety standard (`Documentation/rust/coding-guidelines.rst`),
 Asterinas's rule of confining `unsafe` to a small core, and the safe-mmio
 model of device memory. The rules apply to the core kernel (`kernel/`),
-loadable modules (`modules/`), and `tools/`; `user/` is a temporary exception
-(see the end). Unqualified subsystem paths below are relative to `kernel/`.
+loadable modules (`modules/`), the boot tester and its syscall layer (`user/`),
+and `tools/`. Unqualified subsystem paths below are relative to `kernel/`.
 
 `make unsafe-stats` prints the `unsafe` count and `// SAFETY:` coverage per
 directory.
@@ -20,7 +20,10 @@ directory.
 - the mm frame and page-table core;
 - MMIO, DMA, per-CPU and the uaccess core;
 - `sync`, `list`, `rbtree`, `heap`;
-- entry and context switch.
+- entry and context switch;
+- the syscall crate (`user/syscall/`): one raw `unsafe fn` per arch, under
+  wrappers that take slices, `&CStr` and references. A test that passes a bad
+  pointer on purpose calls the raw one, and says why it is safe.
 
 Subsystem code (fs, net, ipc, drivers above the register level) should need
 none. If it does, the wrapper it should be calling is missing. This is a
@@ -161,9 +164,9 @@ Give no `options(...)` without a comment that justifies each one.
 
 ### 11. Lints
 
-The workspace `[lints]` tables (`kernel/Cargo.toml`, `modules/Cargo.toml`)
-and `clippy.toml` (`kernel/clippy.toml`, `modules/clippy.toml`, with
-`check-private-items`) enforce these rules. The gate runs clippy with
+The workspace `[lints]` tables (`Cargo.toml` of `kernel/`, `modules/` and
+`user/`) and the `clippy.toml` next to each (with `check-private-items`)
+enforce these rules. The gate runs clippy with
 `-D warnings`, so every lint listed there, warn-level included, blocks
 a commit. Do not silence an `unsafe` lint locally without a comment
 saying why.
@@ -172,7 +175,7 @@ saying why.
 this policy carry `#![expect(clippy::undocumented_unsafe_blocks)] //
 TODO(unsafe)` until their blocks are documented or wrapped. Remove the
 line when the file is clean, and never add it to a new file
-(`git grep -l 'TODO(unsafe)' -- '*.rs' ':!user'` lists what is left).
+(`git grep -l 'TODO(unsafe)' -- '*.rs'` lists what is left).
 
 ### 12. Deferred release (RCU)
 
@@ -245,10 +248,3 @@ cannot reach memory given back to the page allocator.
 5. Leaks: what if the guard is forgotten?
 6. Provenance: where did the pointer come from?
 7. Locks: does it change a lock rule (`doc/LOCKING.md`)?
-
-## Exceptions in force
-
-- **`user/`** (the boot tester and its syscall layer) does not follow this
-  policy yet. Its syscall wrappers are safe fns that take raw pointers.
-  They will become slice- and reference-typed wrappers over one
-  `unsafe fn syscall6` per arch, in a later chunk (see `BUGS.md`).

@@ -104,30 +104,6 @@ back up the hierarchy), the IO token bucket under the queue's lock
 (`cgroup/io.rs` `io_max_write`); Linux resolves it to a live whole
 disk first (blkg_conf_open_bdev: ENODEV otherwise).
 
-## user/ does not follow doc/UNSAFE.md
-
-The `user/syscall` wrappers are safe `pub fn`s, and many of them take
-raw pointers, so `sys_read(fd, 0x1234 as *mut u8, n)` corrupts memory
-without `unsafe`. The boot tester uses many `static mut`, open-codes
-volatile access to mmap'd memory, and defines `mem*` without
-`#![no_builtins]`.
-
-Planned fix:
-- one `unsafe fn syscall6` per arch;
-- wrappers that take slices, `&CStr` and `&mut T`;
-- `unsafe fn` for address-space operations (mmap, munmap, brk, clone,
-  futex);
-- an `Mmap` RAII type for mmap'd memory;
-- atomics in place of `static mut`.
-
-Nor is it linted: `make clippy` and `clippy-arm` cover kernel/ and
-modules/ only. Clippy's errors there are a few safe functions that
-dereference a raw pointer argument or make `&mut` from `&`, which the
-fix above removes. Nearly all of its many warnings are one lint,
-hand-written NUL-terminated strings (`b"...\0"` for `c"..."`), in most
-of boot_tester's files; the rest is small. Once it is clean, add user/
-to both targets.
-
 ## Network stack gaps
 
 **Location**: `net/`

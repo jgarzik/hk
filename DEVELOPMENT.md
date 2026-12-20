@@ -297,8 +297,8 @@ make test-arm       # aarch64 kernel host unit tests via qemu-user
 
 ```bash
 # Linting (must specify target for no_std crates)
-make clippy         # Run clippy for x86-64 (kernel/ + modules/)
-make clippy-arm     # Run clippy for aarch64 (kernel/ + modules/)
+make clippy         # Run clippy for x86-64 (kernel/, modules/, user/)
+make clippy-arm     # Run clippy for aarch64 (kernel/, modules/, user/)
 
 # Formatting
 make fmt            # Format kernel/, modules/, and user/
