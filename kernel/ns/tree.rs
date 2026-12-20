@@ -454,7 +454,6 @@ mod tests {
             parent: Some(INIT_USER_NS.clone()),
             owner: 0,
             group: 0,
-            setgroups_denied: core::sync::atomic::AtomicBool::new(false),
             ns: NsCommon::new(Inum::alloc().unwrap()),
         })
         .unwrap();

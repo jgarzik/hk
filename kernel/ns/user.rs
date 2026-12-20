@@ -29,7 +29,6 @@ use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Lazy;
 
 use crate::task::percpu;
@@ -55,14 +54,23 @@ pub struct UidGidExtent {
     pub count: u32,
 }
 
+#[derive(Default)]
+struct UidGidMapInner {
+    /// Mapping extents (Linux allows up to 340)
+    extents: Vec<UidGidExtent>,
+    /// For `gid_map`: whether `/proc/<pid>/setgroups` has been locked to
+    /// `"deny"` (Linux USERNS_SETGROUPS_ALLOWED inverted; serialized with
+    /// `extents` so `setgroups("deny")` cannot race `gid_map` setup).
+    setgroups_denied: bool,
+}
+
 /// UID/GID map
 ///
 /// Contains a set of extents that define the mapping between
 /// IDs in this namespace and IDs in the parent namespace.
 #[derive(Default)]
 pub struct UidGidMap {
-    /// Mapping extents (Linux allows up to 340)
-    extents: RwLock<Vec<UidGidExtent>>,
+    inner: RwLock<UidGidMapInner>,
 }
 
 impl UidGidMap {
@@ -88,8 +96,8 @@ impl UidGidMap {
             return None;
         }
         let end = u64::from(id) + u64::from(count);
-        let extents = self.extents.read();
-        for ext in extents.iter() {
+        let inner = self.inner.read();
+        for ext in inner.extents.iter() {
             let ext_start = u64::from(ext.first);
             let ext_end = ext_start + u64::from(ext.count);
             if u64::from(id) >= ext_start && end <= ext_end {
@@ -103,8 +111,8 @@ impl UidGidMap {
     ///
     /// Returns None if the ID is not mapped.
     pub fn map_id_down(&self, id: u32) -> Option<u32> {
-        let extents = self.extents.read();
-        for ext in extents.iter() {
+        let inner = self.inner.read();
+        for ext in inner.extents.iter() {
             if id >= ext.first && id < ext.first.saturating_add(ext.count) {
                 return Some(ext.lower_first.saturating_add(id - ext.first));
             }
@@ -116,8 +124,8 @@ impl UidGidMap {
     ///
     /// Returns None if the ID is not mapped.
     pub fn map_id_up(&self, id: u32) -> Option<u32> {
-        let extents = self.extents.read();
-        for ext in extents.iter() {
+        let inner = self.inner.read();
+        for ext in inner.extents.iter() {
             if id >= ext.lower_first && id < ext.lower_first.saturating_add(ext.count) {
                 return Some(ext.first.saturating_add(id - ext.lower_first));
             }
@@ -134,37 +142,52 @@ impl UidGidMap {
     /// * `Ok(())` - Mapping set successfully
     /// * `Err(errno)` - If mapping already set or invalid
     pub fn set_mapping(&self, new_extents: Vec<UidGidExtent>) -> Result<(), KernelError> {
-        let mut extents = self.extents.write();
-        if !extents.is_empty() {
+        let mut inner = self.inner.write();
+        if !inner.extents.is_empty() {
             return Err(KernelError::NotPermitted); // already set
         }
-        *extents = new_extents;
+        inner.extents = new_extents;
+        Ok(())
+    }
+
+    /// Set the mapping only if `check` accepts the current `setgroups_denied`
+    /// flag, atomically under the write lock.
+    fn set_mapping_if(
+        &self,
+        new_extents: Vec<UidGidExtent>,
+        check: impl FnOnce(bool) -> bool,
+    ) -> Result<(), KernelError> {
+        let mut inner = self.inner.write();
+        if !inner.extents.is_empty() || !check(inner.setgroups_denied) {
+            return Err(KernelError::NotPermitted);
+        }
+        inner.extents = new_extents;
         Ok(())
     }
 
     /// Check if the map has any extents defined
     pub fn is_set(&self) -> bool {
-        !self.extents.read().is_empty()
+        !self.inner.read().extents.is_empty()
     }
 
     /// Format mapping extents in Linux `/proc/<pid>/{uid,gid}_map` format
     /// (`"%10u %10u %10u\n"` per extent), projecting `lower_first` through
     /// `project_lower` (Linux `uid_m_show`/`gid_m_show`). Pre-reserves outside
-    /// the spin lock so no allocation occurs under `extents.read()`.
+    /// the spin lock so no allocation occurs under `inner.read()`.
     pub fn format_map_with(&self, project_lower: impl Fn(u32) -> u32) -> Vec<u8> {
         let mut copy: Vec<UidGidExtent> = Vec::new();
         loop {
-            let n = self.extents.read().len();
+            let n = self.inner.read().extents.len();
             if n == 0 {
                 break;
             }
             if copy.capacity() < n {
                 copy.reserve(n - copy.capacity());
             }
-            let guard = self.extents.read();
-            if guard.len() <= copy.capacity() {
+            let guard = self.inner.read();
+            if guard.extents.len() <= copy.capacity() {
                 copy.clear();
-                copy.extend_from_slice(&guard);
+                copy.extend_from_slice(&guard.extents);
                 break;
             }
         }
@@ -260,10 +283,6 @@ pub struct UserNamespace {
     /// Creator's GID in the parent namespace
     pub group: u32,
 
-    /// Whether `/proc/<pid>/setgroups` has been locked to `"deny"`
-    /// (Linux USERNS_SETGROUPS_ALLOWED inverted; irreversible once denied)
-    pub setgroups_denied: AtomicBool,
-
     /// Its inode number and nsfs dentry (Linux ns)
     pub ns: super::NsCommon,
 }
@@ -279,7 +298,6 @@ impl UserNamespace {
             parent: None,
             owner: 0,
             group: 0,
-            setgroups_denied: AtomicBool::new(false),
             ns: super::NsCommon::init(super::inum::Inum::fixed(super::inum::USER_INIT)),
         });
         // Linux user_namespaces_init: ns_tree_add(&init_user_ns)
@@ -319,7 +337,6 @@ impl UserNamespace {
             parent: Some(parent.clone()),
             owner: cred.uid,
             group: cred.gid,
-            setgroups_denied: AtomicBool::new(false),
             ns: super::NsCommon::new(inum),
         })?;
         // Linux create_user_ns: ns_tree_add once made
@@ -376,13 +393,14 @@ impl UserNamespace {
 
     /// Whether `setgroups(2)` has been denied via `/proc/<pid>/setgroups`
     pub fn setgroups_denied(&self) -> bool {
-        self.setgroups_denied.load(Ordering::Acquire)
+        self.gid_map.inner.read().setgroups_denied
     }
 
     /// Whether `setgroups(2)` is permitted in this user namespace (Linux
     /// `userns_may_setgroups`): requires a `gid_map` and `setgroups` not denied.
     pub fn may_setgroups(&self) -> bool {
-        self.gid_map.is_set() && !self.setgroups_denied()
+        let g = self.gid_map.inner.read();
+        !g.extents.is_empty() && !g.setgroups_denied
     }
 
     /// Write `/proc/<pid>/setgroups` (`"allow"` or `"deny"`, Linux
@@ -392,14 +410,15 @@ impl UserNamespace {
         let s = text.strip_suffix('\n').unwrap_or(text);
         match s {
             "deny" => {
-                if self.gid_map.is_set() {
+                let mut g = self.gid_map.inner.write();
+                if !g.extents.is_empty() {
                     return Err(KernelError::NotPermitted);
                 }
-                self.setgroups_denied.store(true, Ordering::Release);
+                g.setgroups_denied = true;
                 Ok(())
             }
             "allow" => {
-                if self.setgroups_denied.load(Ordering::Acquire) {
+                if self.gid_map.inner.read().setgroups_denied {
                     return Err(KernelError::NotPermitted);
                 }
                 Ok(())
@@ -439,21 +458,17 @@ impl UserNamespace {
         } else {
             crate::task::CAP_SETUID
         };
-        let permitted = if crate::task::capable(cap) {
-            true
-        } else if extents.len() == 1 && extents[0].count == 1 && self.owner == cred.euid {
-            if is_gid {
-                self.setgroups_denied() && extents[0].lower_first == cred.egid
-            } else {
-                extents[0].lower_first == cred.euid
-            }
+        let has_cap = crate::task::capable(cap);
+        let single_self = extents.len() == 1 && extents[0].count == 1 && self.owner == cred.euid;
+        if is_gid {
+            let egid_match = single_self && extents[0].lower_first == cred.egid;
+            map.set_mapping_if(extents, |denied| has_cap || (egid_match && denied))
         } else {
-            false
-        };
-        if !permitted {
-            return Err(KernelError::NotPermitted);
+            if !(has_cap || (single_self && extents[0].lower_first == cred.euid)) {
+                return Err(KernelError::NotPermitted);
+            }
+            map.set_mapping(extents)
         }
-        map.set_mapping(extents)
     }
 
     /// Format `/proc/<pid>/{uid,gid}_map` from `reader`'s user namespace

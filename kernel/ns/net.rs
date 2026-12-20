@@ -649,8 +649,9 @@ fn cleanup_net() {
         crate::net::rtnl::netns_exit(net);
         // Linux ipv4_frags_exit_net
         crate::net::inet::frag::net_exit(net);
-        // Linux loopback_net_exit
-        *net.loopback.write() = None;
+        // Linux loopback_net_exit: drop `Arc<NetDevice>` outside spinlock
+        let lo = net.loopback.write().take();
+        drop(lo);
     }
     crate::net::tcp::table::twsk_purge(&nets);
     crate::net::tcp::metrics::flush(&nets);
