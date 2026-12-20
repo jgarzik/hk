@@ -1,0 +1,21 @@
+//! signal delivery tests
+
+pub(crate) mod fault_signals;
+mod fork_delay;
+mod sigaltstack;
+mod sigmask;
+mod signalfd;
+mod signals;
+mod signo;
+mod sigqueue;
+
+pub(super) fn run_tests() {
+    signals::run_tests();
+    signo::run_tests();
+    sigqueue::run_tests();
+    fork_delay::run_tests();
+    sigmask::run_tests();
+    fault_signals::run_tests();
+    crate::harness::isolated(b"SIGALTSTACK", sigaltstack::run_tests);
+    signalfd::run_tests();
+}

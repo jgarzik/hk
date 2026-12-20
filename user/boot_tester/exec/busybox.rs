@@ -14,7 +14,7 @@ use crate::net::nl::{
     AF_INET, IFA_LOCAL, Nl, RT_TABLE_MAIN, RTA_GATEWAY, RTA_OIF, RTM_GETADDR, RTM_GETROUTE,
     RTM_NEWADDR, RTM_NEWROUTE, Req, addr as nl_addr, ifaddr, net_setup_eth0, rtmsg,
 };
-use crate::net::packet::{ETH_P_IP, bound};
+use crate::net::packet::raw::{ETH_P_IP, bound};
 use core::ffi::CStr;
 use hk_syscall::{
     O_CLOEXEC, POLLIN, PollFd, SIGKILL, SOCK_DGRAM, SOCK_NONBLOCK, sys_close, sys_dup3, sys_execve,

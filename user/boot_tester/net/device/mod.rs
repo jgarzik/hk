@@ -1,0 +1,18 @@
+//! net device tests
+
+pub(crate) mod dev_gone;
+mod ethtool;
+pub(crate) mod link;
+pub(crate) mod netdev;
+mod netdev_ioctl;
+pub(crate) mod vdev;
+
+pub(super) fn run_tests() {
+    dev_gone::run_tests();
+    vdev::run_tests();
+    link::run_tests();
+    link::rx_mode::run_eth_tests();
+    netdev_ioctl::run_tests();
+    ethtool::run_tests();
+    netdev::run_tests();
+}

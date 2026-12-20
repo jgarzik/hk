@@ -711,7 +711,7 @@ fn test_user_fault_kills() {
 /// A user pointer into the kernel half (the direct map of the kernel
 /// image on hk) must fail with EFAULT (access_ok), not read kernel memory
 fn test_kernel_pointer_efault() {
-    const KADDR: u64 = crate::mm::layout::KERNEL_ADDR;
+    const KADDR: u64 = crate::mm::mapping::layout::KERNEL_ADDR;
     let mut fds = [0i32; 2];
     if sys_pipe(&mut fds) != 0 {
         println(b"UACCESS_KERNEL_PTR_EFAULT:FAIL pipe");

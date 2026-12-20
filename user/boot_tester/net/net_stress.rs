@@ -17,7 +17,7 @@ use crate::harness::T;
 use crate::helpers::sleep_ms;
 use crate::net::nl::{Nl, addr, first_ether, net_setup_eth0, route, set_link_up};
 use crate::net::sk::*;
-use crate::net::tcp_xfer::set_timeo;
+use crate::net::tcp::xfer::set_timeo;
 
 const ECHO: [u8; 4] = [10, 0, 2, 100];
 /// How long the churn workers run
@@ -217,7 +217,7 @@ fn w_unix(until: u64) -> i32 {
         {
             return 1;
         }
-        if crate::net::unix::send_fds(sv[0], b"f", &[x[0], x[1]]) < 0 {
+        if crate::net::unix::stream::send_fds(sv[0], b"f", &[x[0], x[1]]) < 0 {
             return 1;
         }
         // Receive one message out of two: the other stays in flight
@@ -230,7 +230,7 @@ fn w_unix(until: u64) -> i32 {
             let n = sys_recvmsg(sv[1], &mut m, 0);
             let len = m.control_len();
             if n > 0 {
-                let (fd, n) = crate::net::unix::got_fds(&ctl, len);
+                let (fd, n) = crate::net::unix::stream::got_fds(&ctl, len);
                 for k in 0..n as i32 {
                     close(fd + k);
                 }

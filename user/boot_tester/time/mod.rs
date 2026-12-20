@@ -1,11 +1,28 @@
 //! Clock and timer tests
 
-pub mod adjtimex;
-pub mod clock_ids;
-pub mod cpu_timers;
-pub mod posix_timer;
-pub mod settime;
-pub mod timer_accuracy;
-pub mod timer_rt;
-pub mod timerfd;
-pub mod timing;
+mod adjtimex;
+mod clock_ids;
+mod clocks;
+mod cpu_timers;
+mod posix_timer;
+mod settime;
+mod timer_accuracy;
+mod timer_rt;
+mod timerfd;
+pub(crate) mod timing;
+
+pub fn clocks() {
+    clocks::run_tests();
+    clock_ids::run_tests();
+}
+
+pub fn run_tests() {
+    timerfd::run_tests();
+    posix_timer::run_tests();
+    adjtimex::run_tests();
+    crate::harness::isolated(b"SETTIME", settime::run_tests);
+    crate::harness::isolated(b"CPU_TIMERS", cpu_timers::run_tests);
+    timing::run_tests();
+    timer_accuracy::run_tests();
+    timer_rt::run_tests();
+}

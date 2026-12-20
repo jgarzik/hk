@@ -24,7 +24,7 @@ use super::Ring;
 use super::dio::{Buf, is_pat, open, pat};
 use crate::harness::{R, check, report_code, report_r};
 use crate::helpers::{BlkDev, find_blkdev, host_mode, skip};
-use crate::io::fault_inject::{get, set};
+use crate::io::fault::inject::{get, set};
 use core::ffi::CStr;
 use hk_syscall::Space;
 use hk_syscall::{
@@ -235,7 +235,7 @@ fn memlock_child() -> i64 {
         rlim_cur: SZ as u64,
         rlim_max: SZ as u64,
     };
-    if !crate::net::netlink::drop_caps() || sys_setrlimit(RLIMIT_MEMLOCK, &lim) != 0 {
+    if !crate::net::netlink::messages::drop_caps() || sys_setrlimit(RLIMIT_MEMLOCK, &lim) != 0 {
         return 2;
     }
     let Ok(r) = Ring::simple(4) else { return 3 };
@@ -278,7 +278,7 @@ fn each_failure(call: &mut dyn FnMut() -> i64, undo: &mut dyn FnMut(i64)) -> boo
     }
     let fd = fd as i32;
     // GFP_KERNEL allocations fail too (failslab/ignore-gfp-wait N)
-    let reach = crate::io::fault_inject::Reach::new(false);
+    let reach = crate::io::fault::inject::Reach::new(false);
     for nth in 1..64 {
         set(fd, nth);
         let r = call();
@@ -305,7 +305,7 @@ fn memlock_failnth_child() -> i64 {
         rlim_cur: 4 * 4096,
         rlim_max: 4 * 4096,
     };
-    if !crate::net::netlink::drop_caps() || sys_setrlimit(RLIMIT_MEMLOCK, &lim) != 0 {
+    if !crate::net::netlink::messages::drop_caps() || sys_setrlimit(RLIMIT_MEMLOCK, &lim) != 0 {
         return 2;
     }
     let Ok(r) = Ring::simple(4) else { return 3 };

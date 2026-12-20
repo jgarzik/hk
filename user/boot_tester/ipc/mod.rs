@@ -1,10 +1,21 @@
 //! IPC, futex and key tests
 
-pub mod basics;
-pub mod futex;
-pub mod futex_requeue;
-pub mod futex_shared;
-pub mod keys;
-pub mod mqueue;
-pub mod shm_info;
-pub mod sysv_race;
+mod basics;
+mod futex;
+mod futex_requeue;
+mod futex_shared;
+mod keys;
+mod mqueue;
+mod shm_info;
+mod sysv_race;
+
+pub fn run_tests() {
+    basics::run_tests();
+    shm_info::run_tests();
+    futex::run_tests();
+    futex_requeue::run_tests();
+    futex_shared::run_tests();
+    sysv_race::run_tests();
+    mqueue::run_tests();
+    keys::run_tests();
+}

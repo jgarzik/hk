@@ -1,43 +1,24 @@
 //! Filesystem and VFS tests
 
-pub mod anon_inode;
-pub mod append;
-pub mod attr_race;
-pub mod autofs;
-pub mod bigio;
-pub mod cpio_nodes;
-pub mod dac;
-pub mod deep_chain;
-pub mod dirents;
-pub mod dpath_rename;
-pub mod emptypath;
-pub mod etxtbsy;
-pub mod ext4;
-pub mod fanotify;
-pub mod fhandle;
-pub mod fifo;
-pub mod file_io;
-pub mod flock;
-pub mod fs_common;
-pub mod fs_ops;
-pub mod fs_times;
-pub mod inotify;
-pub mod linkat;
-pub mod mount_api;
-pub mod namei;
-pub mod o_path;
-pub mod open_flags;
-pub mod openat2;
-pub mod permissions;
-pub mod posix_lock;
-pub mod pread_special;
-pub mod rename2;
-pub mod reopen;
-pub mod resolve;
-pub mod splice;
-pub mod sync;
-pub mod tmpfs;
-pub mod vfat_disk;
-pub mod vfat_names;
-pub mod vfs;
-pub mod xattr;
+pub(crate) mod file;
+mod filesystems;
+pub(crate) mod fs_common;
+mod locks;
+mod metadata;
+mod notify;
+pub(crate) mod paths;
+
+pub fn initial() {
+    paths::initial();
+    file::initial();
+    metadata::initial();
+}
+
+pub fn run_tests() {
+    file::run_tests();
+    paths::run_tests();
+    metadata::run_tests();
+    filesystems::run_tests();
+    notify::run_tests();
+    locks::run_tests();
+}

@@ -32,7 +32,7 @@
 use crate::harness::verdict;
 use crate::helpers::sleep_ms;
 use crate::path::Path;
-use crate::signal::ptrace_exit::stat_state;
+use crate::signal::ptrace::exit::stat_state;
 use crate::thread::Thread;
 use hk_syscall::Timespec;
 use hk_syscall::{

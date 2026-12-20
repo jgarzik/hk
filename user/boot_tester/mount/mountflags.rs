@@ -230,7 +230,7 @@ fn test_noexec_mayexec() {
 fn test_noexec_fd_passed() {
     let mut vm = Space::new();
     use crate::net::sk::recv_msg;
-    use crate::net::unix::{got_fds, send_fds};
+    use crate::net::unix::stream::{got_fds, send_fds};
     const CLONE_NEWNS: u64 = 0x20000;
     let n = b"MOUNT_NOEXEC_FD_PASSED";
     let mp = c"/tmp/mnt_nxp";

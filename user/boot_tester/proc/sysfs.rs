@@ -1440,9 +1440,9 @@ fn test_bind_fail_nth() {
     }
     // Sleeping slab and page allocations, single pages too, fail as
     // well (Linux's defaults skip them)
-    let reach = crate::io::fault_inject::Reach::new(true);
+    let reach = crate::io::fault::inject::Reach::new(true);
     let r = bind_fail_nth(fi as i32);
-    crate::io::fault_inject::set(fi as i32, 0);
+    crate::io::fault::inject::set(fi as i32, 0);
     drop(reach);
     sys_close(fi as u64);
     match r {
@@ -1485,8 +1485,8 @@ pub fn binds_failing_nth(
     name: &[u8],
     there: fn() -> bool,
 ) -> Result<i64, (&'static [u8], i64)> {
-    use crate::io::fault_inject::{get, set};
-    use crate::mm::mm_life::meminfo;
+    use crate::io::fault::inject::{get, set};
+    use crate::mm::reclaim::lifetime::meminfo;
     let bind = path(&[b"/sys", drv, b"/bind"]);
     let unbind = path(&[b"/sys", drv, b"/unbind"]);
     let link = path(&[b"/sys", drv, b"/", name]);

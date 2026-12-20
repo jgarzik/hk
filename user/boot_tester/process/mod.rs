@@ -1,33 +1,44 @@
 //! Process, credential and namespace tests
 
-pub mod basics;
-pub mod cap_prctl;
-pub mod capabilities;
-pub mod caps_checks;
-pub mod clone3_syslog;
-pub mod group_exit;
-pub mod groups;
-pub mod init_args;
-pub mod init_signals;
-pub mod kcmp;
-pub mod lock_fair;
-pub mod modules;
-pub mod namespace;
-pub mod nproc;
-pub mod pgrp_links;
-pub mod pid_tid;
-pub mod pidfd;
-pub mod pidfd_thread;
-pub mod pidns;
-pub mod pidns_init;
-pub mod pidns_proc;
-pub mod prctl;
-pub mod prctl_extra;
-pub mod preempt;
-pub mod reboot_cad;
-pub mod rlimit;
-pub mod sched_ids;
-pub mod setpgid;
-pub mod startup;
-pub mod uptr_top;
-pub mod wake_storm;
+mod identity;
+mod init_args;
+mod init_signals;
+mod kcmp;
+mod modules;
+pub(crate) mod namespace;
+mod personality;
+mod reboot_cad;
+pub(crate) mod resources;
+mod security;
+mod startup;
+mod task;
+mod uptr_top;
+
+pub fn init() {
+    identity::run_tests();
+    task::init();
+    security::init();
+    resources::init();
+    init_args::run_tests();
+    init_signals::run_tests();
+    reboot_cad::run_tests();
+}
+
+pub fn run_tests() {
+    crate::harness::isolated(b"STARTUP", startup::run_tests);
+    resources::run_tests();
+    namespace::run_tests();
+    security::run_tests();
+    personality::run_tests();
+    task::run_tests();
+    crate::harness::isolated(b"UPTR_TOP", uptr_top::run_tests);
+    kcmp::run_tests();
+}
+
+pub fn drivers() {
+    modules::run_tests();
+}
+
+pub fn stress() {
+    resources::stress();
+}

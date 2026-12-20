@@ -1,23 +1,27 @@
 //! procfs, sysfs, sysctl and cgroup tests
 
-pub mod acct;
-pub mod basics;
-pub mod cgroup;
-pub mod cgroup_race;
-pub mod cpu_acct;
-pub mod cpuinfo;
-pub mod interrupts;
-pub mod ioports;
-pub mod kmsg;
-pub mod proc_dcache;
-pub mod proc_hidepid;
-pub mod proc_pid;
-pub mod proc_seq;
-pub mod procfs_access;
-pub mod smaps;
-pub mod sysctl;
-pub mod sysfs;
-pub mod sysinfo;
-pub mod topology;
-pub mod tracefs;
-pub mod vmstat;
+mod cgroup;
+mod kmsg;
+mod pid;
+pub(crate) mod sysctl;
+pub(crate) mod sysfs;
+mod syslog;
+pub(crate) mod system;
+mod topology;
+mod tracefs;
+
+pub fn devices() {
+    sysfs::run_tests();
+    topology::run_tests();
+    tracefs::run_tests();
+    pid::devices();
+}
+
+pub fn run_tests() {
+    system::run_tests();
+    kmsg::run_tests();
+    pid::run_tests();
+    sysctl::run_tests();
+    cgroup::run_tests();
+    syslog::run_tests();
+}

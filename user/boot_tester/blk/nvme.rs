@@ -342,7 +342,7 @@ fn rebind(dev: &[u8]) -> Result<(), (&'static [u8], i64)> {
 }
 
 fn bind_fail_nth(dev: &[u8]) -> Result<(), (&'static [u8], i64)> {
-    use crate::io::fault_inject::{Reach, set};
+    use crate::io::fault::inject::{Reach, set};
     let fi = sys_open(c"/proc/self/fail-nth", O_RDWR, 0);
     if fi < 0 {
         return Err((b"fail-nth", fi));
