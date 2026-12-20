@@ -110,6 +110,8 @@ struct Dgram {
     gso: u16,
     mark: u32,
     priority: u32,
+    /// Built by MSG_MORE or UDP_CORK sends
+    corked: bool,
 }
 
 /// A corked datagram (Linux up->pending, up->len, inet->cork and the
@@ -522,6 +524,7 @@ impl UdpSock {
             gso: c.gso,
             mark: c.mark,
             priority: c.priority,
+            corked: true,
         };
         self.send_out(&c.rt, d, &c.data, p)
     }
@@ -633,6 +636,12 @@ impl UdpSock {
             let init = ipv4::pseudo_header_checksum(saddr, rt.daddr, IPPROTO_UDP as u8, len);
             h[6..8].copy_from_slice(&pseudo(init).to_be_bytes());
             skb.csum_partial(6);
+        }
+        // One that sends were added to is summed here (Linux
+        // __ip_append_data: no CHECKSUM_PARTIAL with MSG_MORE, unless it
+        // is cut into segments)
+        if d.corked && !gso.is_gso() && !skb.checksum_help() {
+            return Err(nobufs());
         }
         skb.saddr = Some(saddr);
         skb.daddr = Some(rt.daddr);
@@ -1007,6 +1016,7 @@ impl ProtoOps for UdpSock {
                 gso,
                 mark: c.sockc.mark,
                 priority: c.sockc.priority,
+                corked: false,
             };
             self.send_out(&rt, d, &data, p)?;
             return Ok(len);

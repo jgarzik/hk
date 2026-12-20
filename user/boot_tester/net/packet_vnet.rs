@@ -313,6 +313,16 @@ fn test_csum(lo: i32) {
             6,
         );
     }
+    // A datagram of several sends has its checksum filled in (Linux
+    // __ip_append_data: CHECKSUM_NONE with MSG_MORE)
+    const MSG_MORE: i32 = 0x8000;
+    t.eq(b"more", send_to(u, b"cork", LO, port, MSG_MORE), 4);
+    t.eq(b"last", send_to(u, b"ed", LO, port, 0), 2);
+    let corked = |f: &[u8]| is_udp(f) && f.ends_with(b"corked");
+    for what in [&b"corked outgoing"[..], b"corked incoming"] {
+        let s = aux_status(all, &corked);
+        t.ok(what, s.is_some_and(|s| s & 8 == 0), s.map_or(-1, i64::from));
+    }
     // TCP data over lo: tcp_v4_send_check's CHECKSUM_PARTIAL
     let l = tcp();
     bind(l, LO, 0);

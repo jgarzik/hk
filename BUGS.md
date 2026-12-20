@@ -381,10 +381,6 @@ Only virtio_net filters by unicast addresses besides the device's own
 (PACKET_MR_UNICAST): e1000, e1000e and r8169 go promiscuous for one, as
 Linux r8169 does; Linux e1000 and e1000e use their other receive address
 registers.
-Checksum state (TP_STATUS_CSUMNOTREADY, PACKET_VNET_HDR's NEEDS_CSUM):
-a corked UDP datagram to a device with checksum offload is
-CHECKSUM_PARTIAL like any other (`udp::UdpSock::xmit`; Linux
-__ip_append_data leaves MSG_MORE sends CHECKSUM_NONE).
 The TPACKET_V3 retire timeout without tp_retire_blk_tov is always
 8 ms: packet does not consult ethtool link speed (Linux
 prb_calc_retire_blk_tmo derives it from the block size on links of
