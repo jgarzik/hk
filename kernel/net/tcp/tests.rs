@@ -9,6 +9,7 @@ use super::cb::{
     Cfg, MSS_DEFAULT, Open, Out, RCV_SHUTDOWN, RTO_MAX, TIMEWAIT_LEN, TcpCb, TcpState, flags, wake,
 };
 use super::output::HEAD_TRUESIZE;
+use super::req::ReqState;
 use super::timewait::{TwCb, TwStatus};
 use crate::mm::page_alloc::Gfp;
 use crate::net::skb::{Sacks, SkBuff};
@@ -19,6 +20,7 @@ mod buf;
 mod drop;
 /// Passive Fast Open children (`fastopen.rs`)
 mod fastopen;
+mod req;
 
 /// A segment as the wire sees it: header fields and payload
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -98,20 +100,20 @@ trait Feed {
 }
 
 impl Feed for TcpCb {
-    /// Feed `s`; a request's completing ACK is handed back, as the
-    /// socket layer does with a listener that has room
-    /// (`TcpSock::syn_recv_sock`): made a full socket, fed again
     fn feed(&mut self, s: &SegIn<'_>, now: u64, out: &mut Out) {
-        let h = s.hdr();
-        self.input(&h, s.skb(), now, out);
-        if let Some(skb) = out.req_ack.take() {
-            self.req_full = true;
-            self.input(&h, skb, now, out);
-        }
+        self.input(&s.hdr(), s.skb(), now, out);
     }
 
+    /// A listener's child for the SYN `s`, its SYN-ACK sent, waiting for
+    /// the ACK (the socket layer makes it from the request when that
+    /// comes: `req` tests the request itself)
     fn passive_in(&mut self, s: &SegIn<'_>, o: Open, now: u64, out: &mut Out) {
-        self.passive(&s.hdr(), o, now, out);
+        let h = s.hdr();
+        let r = self.request(&h, &o);
+        let mut st = ReqState::default();
+        let ts = st.stamp(&r, now * 1000);
+        out.ctl(r.synack(ts, None)).unwrap();
+        self.child_open(&r, &st, o, &h, now);
     }
 }
 
@@ -1476,71 +1478,6 @@ fn orphan_fin_wait2_times_out() {
 }
 
 #[test]
-fn duplicate_syn_resends_synack() {
-    let mut a = TcpCb::new(cfg(), Default::default());
-    let mut out = Out::default();
-    a.connect(open(10, 1460), 0, &mut out);
-    let syn = wire(&out)[0].clone();
-    let mut out = Out::default();
-    let mut b = passive(&syn, 99, 1460, BUFS.0, 0, &mut out);
-    let synack = wire(&out)[0].clone();
-    let mut out = Out::default();
-    b.feed(&seg_in(&syn), 1, &mut out);
-    // The same SYN-ACK, but a fresh TSval
-    let again = Seg {
-        ts: synack.ts,
-        ..wire(&out)[0].clone()
-    };
-    assert_eq!(wire(&out).len(), 1);
-    assert_eq!(again, synack);
-    assert_eq!(b.state, TcpState::SynReceived);
-    assert_eq!(b.stats.total_retrans, 1);
-    // Rate limited (Linux tcp_oow_rate_limited), resent after that
-    let mut out = Out::default();
-    b.feed(&seg_in(&syn), 100, &mut out);
-    assert!(wire(&out).is_empty());
-    let mut out = Out::default();
-    b.feed(&seg_in(&syn), 600, &mut out);
-    assert_eq!(wire(&out).len(), 1);
-    assert!(wire(&out)[0].flags & flags::SYN != 0);
-}
-
-#[test]
-fn new_syn_resets_request() {
-    let mut a = TcpCb::new(cfg(), Default::default());
-    let mut out = Out::default();
-    a.connect(open(10, 1460), 0, &mut out);
-    let syn = wire(&out)[0].clone();
-    let mut out = Out::default();
-    let mut b = passive(&syn, 99, 1460, BUFS.0, 0, &mut out);
-    // A SYN at RCV.NXT (in window, another ISN): Linux tcp_check_req
-    // resets and drops the request
-    let syn2 = Seg { seq: 11, ..syn };
-    let mut out = Out::default();
-    b.feed(&seg_in(&syn2), 1, &mut out);
-    assert_eq!(b.state, TcpState::Closed);
-    assert_eq!(wire(&out).len(), 1);
-    assert_eq!(wire(&out)[0].flags, flags::RST | flags::ACK);
-    assert_eq!(wire(&out)[0].ack, 12);
-}
-
-#[test]
-fn synack_retries_then_give_up() {
-    let mut p = Pair::bare();
-    let mut out = Out::default();
-    p.a.connect(open(1, 1460), 0, &mut out);
-    let syn = wire(&out)[0].clone();
-    let mut out = Out::default();
-    p.b = passive(&syn, 2, 1460, BUFS.0, 0, &mut out);
-    p.filter = drop_all;
-    p.a = TcpCb::new(cfg(), Default::default());
-    p.until(|p| p.b.state == TcpState::Closed, 20);
-    let times: Vec<u64> = p.log.iter().filter(|l| !l.1).map(|l| l.0).collect();
-    assert_eq!(times, [1000, 3000]);
-    assert_eq!(p.now, 7000);
-}
-
-#[test]
 fn ack_with_data_completes_handshake() {
     let mut a = TcpCb::new(cfg(), Default::default());
     let mut out = Out::default();
@@ -2673,7 +2610,7 @@ fn tw_reopens_with_newer_timestamp() {
 #[test]
 fn syncookie_handshake() {
     use super::output::Tuple;
-    use super::req::{Limits, Request};
+    use super::req::{Limits, ReqState, Request};
     use super::syncookies::{check, init_sequence, init_timestamp, request, timestamp_decode};
     use crate::net::ipv4::Ipv4Addr;
     let t = Tuple {
@@ -2719,7 +2656,7 @@ fn syncookie_handshake() {
     let mut syn = ah.clone();
     syn.seq = ah.seq.wrapping_sub(1);
     let req = Request::with(&syn, r2, mss, &o, &c, &lim, Some(1440));
-    p.b.cookie_open(&req, o, ah.wnd, p.now);
+    p.b.child_open(&req, &ReqState::default(), o, &ah, p.now);
     let mut out = Out::default();
     p.b.feed(&seg_in(&ack), p.now, &mut out);
     assert_eq!(p.b.state, TcpState::Established);
@@ -2732,66 +2669,6 @@ fn syncookie_handshake() {
     assert_eq!(transfer(&mut p, &data, 500), data);
     core::mem::swap(&mut p.a, &mut p.b);
     assert_eq!(transfer(&mut p, &data, 500), data);
-}
-
-/// A request of a listener with TCP_DEFER_ACCEPT `defer` (in SYN-ACK
-/// retransmissions) after a's bare ACK: dropped, the request acked
-fn defer_pair(defer: u8) -> Pair {
-    let mut p = Pair::bare();
-    let mut out = Out::default();
-    p.a.connect(open(1000, 1460), p.now, &mut out);
-    let syn = wire(&out).remove(0);
-    let mut out = Out::default();
-    p.b.opts.defer_accept = defer;
-    p.b.passive_in(&seg_in(&syn), open(5000, 1460), p.now, &mut out);
-    p.take(false, out);
-    p.run();
-    assert_eq!(p.a.state, TcpState::Established);
-    // Linux tcp_check_req: the bare ACK is dropped
-    assert_eq!(p.b.state, TcpState::SynReceived);
-    assert!(p.b.req_acked);
-    p
-}
-
-/// TCP_DEFER_ACCEPT: data after the dropped bare ACK completes the
-/// request at once
-#[test]
-fn defer_accept_data_completes() {
-    let mut p = defer_pair(super::info::secs_to_retrans(5));
-    p.now += 100;
-    p.send_a(b"hello");
-    p.run();
-    assert_eq!(p.b.state, TcpState::Established);
-    assert_eq!(p.read_b(16), b"hello");
-}
-
-/// TCP_DEFER_ACCEPT without data: no SYN-ACK resent while deferring
-/// (Linux syn_ack_recalc), one last chance at the end of the period,
-/// whose ACK completes the request
-#[test]
-fn defer_accept_last_chance() {
-    let defer = super::info::secs_to_retrans(5);
-    assert_eq!(defer, 3);
-    let mut p = defer_pair(defer);
-    let synacks = |p: &Pair| {
-        p.log
-            .iter()
-            .filter(|(_, to_b, s)| !to_b && s.has(flags::SYN))
-            .count()
-    };
-    assert_eq!(synacks(&p), 1);
-    // Two timeouts (1 s, 2 s): silent
-    for _ in 0..2 {
-        assert!(p.tick());
-        p.run();
-        assert_eq!(synacks(&p), 1);
-        assert_eq!(p.b.state, TcpState::SynReceived);
-    }
-    // The third resends; the peer's duplicate ACK completes it
-    assert!(p.tick());
-    assert_eq!(synacks(&p), 2);
-    p.run();
-    assert_eq!(p.b.state, TcpState::Established);
 }
 
 /// TCP_DEFER_ACCEPT on a connecting socket saves the handshake's last
@@ -3344,8 +3221,8 @@ fn mib_open_close() {
     assert_eq!(m.tcp.fold(TCP_MIB_ACTIVEOPENS), 1);
     assert_eq!(m.tcp.fold(TCP_MIB_PASSIVEOPENS), 1);
     assert_eq!(m.tcp.fold(TCP_MIB_CURRESTAB), 2);
-    // SYN, SYN-ACK, ACK
-    assert_eq!(m.tcp.fold(TCP_MIB_OUTSEGS), 3);
+    // SYN, ACK (the request counts its SYN-ACK)
+    assert_eq!(m.tcp.fold(TCP_MIB_OUTSEGS), 2);
     let mut out = Out::default();
     p.a.close(false, p.now, &mut out);
     p.take(true, out);
@@ -3360,7 +3237,7 @@ fn mib_open_close() {
     assert_eq!(m.tcp.fold(TCP_MIB_CURRESTAB), 0);
     assert_eq!(m.tcp.fold(TCP_MIB_ESTABRESETS), 0);
     // FIN, ACK, FIN, ACK
-    assert_eq!(m.tcp.fold(TCP_MIB_OUTSEGS), 7);
+    assert_eq!(m.tcp.fold(TCP_MIB_OUTSEGS), 6);
     assert_eq!(m.tcp.fold(TCP_MIB_RETRANSSEGS), 0);
     // Both FINs were new sequence space
     assert_eq!(m.net.fold(LINUX_MIB_TCPORIGDATASENT), 2);

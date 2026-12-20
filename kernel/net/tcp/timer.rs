@@ -127,9 +127,6 @@ impl TcpCb {
                 n => n,
             };
             expired = self.live.retransmits.get() >= retry_until;
-        } else if self.passive && self.state == TcpState::SynReceived {
-            retry_until = self.syn_retries();
-            expired = self.syn_ack_recalc().0;
         } else if matches!(self.state, TcpState::SynSent | TcpState::SynReceived) {
             retry_until = self.syn_retries();
             let linear = match self.state {
@@ -244,32 +241,10 @@ impl TcpCb {
         }
     }
 
-    /// A request's timeout (Linux syn_ack_recalc, its retransmissions
-    /// so far being num_timeout): (expire, resend). With
-    /// TCP_DEFER_ACCEPT, a request acked by a bare ACK lives on until
-    /// the defer period ends and its SYN-ACK is resent only for the last
-    /// chance before that, so the peer's next ACK may complete it
-    pub(super) fn syn_ack_recalc(&self) -> (bool, bool) {
-        let n = self.live.retransmits.get();
-        let max = self.syn_retries();
-        let defer = u32::from(self.opts.defer_accept);
-        if defer == 0 {
-            return (n >= max, true);
-        }
-        let expire = n >= max && (!self.req_acked || n >= defer);
-        (expire, !self.req_acked || n + 1 >= defer)
-    }
-
     /// Give up: the last soft (ICMP) error, else ETIMEDOUT (Linux
-    /// tcp_write_err; a listener's child is a request sock, dropped
-    /// uncounted by its timer, reqsk_timer_handler)
+    /// tcp_write_err)
     fn timed_out(&mut self, out: &mut Out) {
         let e = self.soft_err.take().unwrap_or(KernelError::TimedOut);
-        if self.passive && self.state == TcpState::SynReceived && !self.tfo {
-            out.err = Some(e);
-            self.set_closed(out);
-            return;
-        }
         self.fail(e, out);
         self.net_stat(LINUX_MIB_TCPABORTONTIMEOUT);
     }
@@ -352,23 +327,16 @@ impl TcpCb {
                 self.net_stat(m);
             }
         }
-        // A request's SYN-ACK timer has no congestion state (Linux
-        // tcp_syn_ack_timeout); a SYN_SENT or SYN_RECV socket's does
-        let req = self.passive && self.state == TcpState::SynReceived && !self.tfo;
         // A Fast Open child lowers its window at its second timeout
         // (Linux tcp_fastopen_synack_timer)
-        if !req && (!self.tfo || self.live.retransmits.get() == 1) {
+        if !self.tfo || self.live.retransmits.get() == 1 {
             self.enter_loss();
         }
-        // A deferred request waiting for data is not resent, its timer
-        // runs on (Linux reqsk_timer_handler: syn_ack_recalc, before
-        // num_timeout counts this timeout)
-        let resend = !req || self.syn_ack_recalc().1;
         // Linux tcp_update_rto_stats
         self.live.retransmits.set(self.live.retransmits.get() + 1);
         self.stats.rto_count = self.stats.rto_count.wrapping_add(1);
         let mut sent = Ok(());
-        if (handshake || self.syn_unacked) && resend {
+        if handshake || self.syn_unacked {
             // Closed in SYN_RECEIVED: the SYN-ACK heads the queue and
             // goes alone (a SYN is never collapsed), what follows once
             // it is acked (the loss state resends it)

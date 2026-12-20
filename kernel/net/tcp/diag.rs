@@ -33,7 +33,7 @@ const TIMER_TIMEWAIT: u8 = 3;
 
 impl TcpSock {
     /// The accept queue's limit (Linux sk_max_ack_backlog)
-    fn max_backlog(&self) -> u32 {
+    pub(super) fn max_backlog(&self) -> u32 {
         self.queue.lock().as_ref().map_or(0, |a| a.backlog)
     }
 
@@ -62,8 +62,7 @@ impl TcpSock {
     }
 
     /// As inet_diag shows it (Linux inet_sk_diag_fill,
-    /// tcp_diag_get_info; a child not yet accepted: tcp_req_diag_fill),
-    /// read without the socket's lock
+    /// tcp_diag_get_info), read without the socket's lock
     fn diag_entry(&self) -> InetDiagEntry<'_> {
         let a = self.inet.get();
         let state = self.state();
@@ -79,7 +78,6 @@ impl TcpSock {
         } else {
             v.probes
         };
-        let request = state == TcpState::SynReceived && self.sk.ino.load(Ordering::Relaxed) == 0;
         let rmem = self.snap.rmem.load(Ordering::Acquire);
         InetDiagEntry {
             state: state.linux(),
@@ -98,7 +96,7 @@ impl TcpSock {
             },
             rqueue,
             wqueue,
-            full: (!request).then(|| FullSock {
+            full: Some(FullSock {
                 sk: &self.sk,
                 inet: &self.inet,
                 mem: SkMemInfo {
@@ -132,6 +130,7 @@ fn entry(e: &Ent) -> InetDiagEntry<'_> {
     match e {
         Ent::Sk(s) => s.diag_entry(),
         Ent::Tw(t) => tw_entry(t),
+        Ent::Req(r) => r.diag_entry(),
     }
 }
 
@@ -160,7 +159,8 @@ fn collect(net: &NetNamespace, pos: &mut Pos, want: &InetWant, b: &mut Batch<Ent
     n == BATCH
 }
 
-/// Walk the listeners, then the connections and TIME_WAIT entries, of
+/// Walk the listeners, then the connections, requests and TIME_WAIT
+/// entries, of
 /// `net` from `pos` on (Linux tcp_diag_dump)
 pub(crate) fn walk(
     net: &NetNamespace,

@@ -36,7 +36,7 @@ use super::ack::Dack;
 use super::cong::Cong;
 use super::mem;
 use super::recovery::{CaState, Rack};
-use super::req::{Limits, Request};
+use super::req::{Limits, ReqState, Request};
 use super::sack::Dsack;
 use crate::mm::page_alloc::Gfp;
 use crate::mm::page_frag::PageFrag;
@@ -455,11 +455,6 @@ pub struct Out {
     pub timewait: bool,
     /// The handshake completed (SYN_RECEIVED/SYN_SENT -> ESTABLISHED)
     pub established: bool,
-    /// A request's completing ACK passed tcp_check_req, unprocessed: the
-    /// socket layer makes it a full socket (its port, the accept queue)
-    /// and feeds it again (Linux tcp_v4_syn_recv_sock,
-    /// inet_csk_complete_hashdance, tcp_child_process)
-    pub req_ack: Option<Box<SkBuff>>,
     /// A Fast Open SYN-ACK's lesson for the destination's cookie cache
     /// (Linux tcp_fastopen_cache_set from tcp_rcv_fastopen_synack)
     pub fo_cache: Option<FoCache>,
@@ -519,7 +514,6 @@ impl Default for Out {
             done: false,
             timewait: false,
             established: false,
-            req_ack: None,
             fo_cache: None,
             tfo_disable: false,
         }
@@ -1166,10 +1160,6 @@ pub struct TcpCb {
     /// A listener's child: in SYN_RECEIVED it is Linux's request sock
     /// (tcp_check_req rules), not a simultaneous open
     pub(super) passive: bool,
-    /// The listener made this request a full socket (Linux: the child
-    /// sock exists, tcp_v4_syn_recv_sock): its completing ACK is
-    /// processed as tcp_child_process does
-    pub(super) req_full: bool,
     /// A listener's Fast Open child whose SYN-ACK is not acknowledged
     /// yet, in SYN_RECEIVED or closed to FIN_WAIT_1 (Linux
     /// tp->fastopen_rsk): already accepted, it may send and receive
@@ -1199,10 +1189,6 @@ pub struct TcpCb {
     /// (ACK only, PSH ignored) and window field word of the segment the
     /// fast path takes, 0 when off
     pub(super) pred_flags: u32,
-    /// A request's SYN-ACK was acknowledged by a bare ACK it dropped
-    /// (TCP_DEFER_ACCEPT) or by one its full accept queue could not
-    /// take (Linux inet_rsk(req)->acked)
-    pub(super) req_acked: bool,
     /// The first retransmission of the episode, ms (Linux
     /// retrans_stamp: the retry and user timeouts count from it, the
     /// timestamp echo is compared with it for undo)
@@ -1428,8 +1414,6 @@ impl TcpCb {
             syn_rtx: Default::default(),
             syn_unacked: Default::default(),
             passive: Default::default(),
-            req_full: Default::default(),
-            req_acked: false,
             pred_flags: 0,
             tfo: false,
             tfo_reset: false,
@@ -1608,16 +1592,6 @@ impl TcpCb {
         space.min(size).min(self.live.mss.get() as usize)
     }
 
-    /// Passive open: become a listener's child for its SYN `syn`, in
-    /// SYN_RECEIVED with the SYN-ACK queued (Linux tcp_conn_request +
-    /// tcp_create_openreq_child); options are those of the SYN that the
-    /// sysctls allow
-    pub fn passive(&mut self, syn: &SegIn, o: Open, now: u64, out: &mut Out) {
-        let r = self.request(syn, &o);
-        self.open_req(&r, &o, syn.wnd, now);
-        self.synack_send(now, out);
-    }
-
     /// The first SYN-ACK and its timer
     fn synack_send(&mut self, now: u64, out: &mut Out) {
         if self.syn_seg(out).is_ok() {
@@ -1628,7 +1602,7 @@ impl TcpCb {
 
     /// The request `syn` makes of a listener with this block's options
     /// and buffer
-    fn request(&self, syn: &SegIn, o: &Open) -> Request {
+    pub(super) fn request(&self, syn: &SegIn, o: &Open) -> Request {
         Request::new(syn, o, &self.cfg, &self.limits())
     }
 
@@ -1667,6 +1641,8 @@ impl TcpCb {
         self.syn_rcvd(&syn, now);
         self.set_state(TcpState::SynReceived);
         self.passive = true;
+        // Linux tcp_create_openreq_child: the request became a socket
+        self.tcp_stat(TCP_MIB_PASSIVEOPENS);
     }
 
     /// A Fast Open child for `syn`, its payload `data` (Linux
@@ -1684,7 +1660,6 @@ impl TcpCb {
         let r = self.request(syn, &o);
         self.open_req(&r, &o, syn.wnd, now);
         self.tfo = true;
-        self.req_full = true;
         self.init_transfer();
         // Linux keeps rcv_wnd, a length: the edge moves with RCV.NXT
         let wnd = self.rcv_wnd_adv();
@@ -1711,15 +1686,21 @@ impl TcpCb {
         self.synack_send(now, out);
     }
 
-    /// A SYN cookie's request `r` becomes the child (Linux
-    /// cookie_v4_check -> tcp_get_cookie_sock ->
-    /// tcp_create_openreq_child) for the ACK whose window is `wnd`: no
-    /// SYN-ACK timing (snt_synack 0), already a full socket; its ACK is
-    /// processed next, as tcp_child_process does
-    pub fn cookie_open(&mut self, r: &Request, o: Open, wnd: u16, now: u64) {
-        self.open_req(r, &o, wnd, now);
-        self.syn_rtx = true;
-        self.req_full = true;
+    /// The request `r` (its SYN-ACKs' history `st`) becomes the child
+    /// for its ACK `s`, which it processes next (Linux
+    /// tcp_v4_syn_recv_sock -> tcp_create_openreq_child, then
+    /// tcp_child_process). A SYN cookie's has no history (snt_synack 0)
+    pub fn child_open(&mut self, r: &Request, st: &ReqState, o: Open, s: &SegIn, now: u64) {
+        self.open_req(r, &o, s.wnd, now);
+        self.syn_rtx = st.num_retrans != 0 || st.snt_synack == 0;
+        self.syn_mstamp = st.snt_synack;
+        self.stats.total_retrans = st.num_retrans;
+        self.stats.rto_count = st.num_timeout;
+        // Linux undo_marker, unless the ACK echoes the first SYN-ACK
+        // (tcp_try_undo_spurious_syn)
+        if st.num_timeout != 0 && !s.ts.is_some_and(|(_, e)| st.spurious(e)) {
+            self.undo_marker = Some(r.snt_isn);
+        }
     }
 
     /// Record the peer's SYN: IRS, window, options (`wscale_ok`,

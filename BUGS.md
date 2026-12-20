@@ -144,11 +144,10 @@ TCPAckCompressed: hk ACKs each at once), no CUBIC module parameters
 Fast Open lacks the route metric RTAX_FASTOPEN_NO_COOKIE (hk routes
 carry no metrics), TCP_INFO's tcpi_fastopen_client_fail, and a
 connecting socket's SYN data is bounded by one segment (Linux sends up
-to the path MTU less the option space even past a small cached MSS). A
-request's SYN-ACK retries
-are not cut while old requests clog the SYN queue (reqsk_timer_handler
-lowers max_syn_ack_retries when qlen * 2 exceeds max(8, backlog) and
-young requests are few: hk keeps no young count).
+to the path MTU less the option space even past a small cached MSS).
+There is no tcp_abort_on_overflow sysctl (tcp_check_req: a completed
+handshake that finds the accept queue full is reset instead of dropped),
+and no reuseport migration of requests (net.ipv4.tcp_migrate_req).
 
 r8169 takes linear skbs only, each checksummed by the stack (Linux
 rtl8169_tso_csum_v2 and rtl8169_xmit_frags, with their per-chip quirks).
@@ -165,11 +164,6 @@ delay its __sk_free, so "sockets: used" drops while they are in flight.
 TCP does not look at what it has in the device's queues (no TCP small
 queues: tcp_small_queue_check; no skb_still_in_host_queue before a
 retransmission).
-A listener's requests are full child sockets in SYN_RECEIVED on its
-SYN queue (`TcpSock::child`), not Linux request socks (struct
-request_sock in ehash as TCP_NEW_SYN_RECV, inet_reqsk_alloc,
-reqsk_timer_handler): each costs a socket, and the request paths
-mirror tcp_check_req on the child's control block.
 Header prediction compares a
 segment's flags without ECE and CWR (hk's header parse drops them;
 Linux's pred_flags word includes them).
@@ -717,7 +711,7 @@ Neighbours: nda_cacheinfo.ndm_refcnt is always 0.
 Routing rules (`net/core/fib_rules.rs`): output lookups and `ip route get`
 carry TOS/DSCP, SO_MARK, owner uid, protocol and ports, while TCP
 segments sent without the socket lock's send path (retransmit timers,
-TIME_WAIT, resets, SYN-ACKs) and ICMP replies carry no mark or uid
+TIME_WAIT, resets) and ICMP replies carry no mark or uid
 (Linux: the connect-time flow, the skb's mark). Rule dumps of
 other families are EAFNOSUPPORT (Linux lists the IPv6 and IPv4/IPv6
 multicast-routing defaults; hk registers no rules for them). Rule

@@ -250,8 +250,6 @@ impl TcpCb {
         // The handshake's timeouts are over (Linux tcp_finish_connect,
         // tcp_rcv_state_process SYN_RECV: icsk_retransmits = 0)
         self.live.retransmits.set(0);
-        // Linux tcp_create_openreq_child: the request became a socket
-        self.tcp_stat_if(self.passive, TCP_MIB_PASSIVEOPENS);
         self.snd_wnd = self.seg_wnd(s);
         if self.passive {
             // Linux tcp_create_openreq_child: max_window from the ACK,
@@ -508,12 +506,10 @@ impl TcpCb {
         } else {
             skb
         };
-        // A request, or a Fast Open child still holding its request, in
-        // SYN_RECEIVED or closed to FIN_WAIT_1 (Linux
-        // tcp_rcv_state_process runs tcp_check_req with fastopen for it
-        // too)
-        let req = self.passive && (self.state == TcpState::SynReceived || self.tfo);
-        if req
+        // A Fast Open child still holding its request, in SYN_RECEIVED
+        // or closed to FIN_WAIT_1 (Linux tcp_rcv_state_process runs
+        // tcp_check_req with fastopen for it)
+        if self.tfo
             && s.has(flags::SYN)
             && !s.has(flags::ACK | flags::RST)
             && s.seq == self.irs
@@ -573,16 +569,11 @@ impl TcpCb {
                     out.tfo_disable = true;
                 }
                 self.challenge_ack(out); // RFC 5961 3.2
-            } else if req && self.tfo {
+            } else if self.tfo {
                 // Linux tcp_check_req embryonic_reset for Fast Open:
                 // reqsk_fastopen_remove(reset), then tcp_reset
                 self.tcp_stat(TCP_MIB_ATTEMPTFAILS);
                 self.tfo_reset = true;
-                self.on_reset(out);
-            } else if req {
-                // Linux tcp_check_req: the request dies (embryonic_reset)
-                self.tcp_stat(TCP_MIB_ATTEMPTFAILS);
-                self.net_stat(LINUX_MIB_EMBRYONICRSTS);
                 self.on_reset(out);
             } else {
                 self.on_reset(out);
@@ -601,18 +592,13 @@ impl TcpCb {
             && s.seq.wrapping_add(1) == self.rcv_nxt
             && s.ack == self.snd_nxt;
         if s.has(flags::SYN) && !cross {
-            if req {
-                // A new SYN in window: reset, drop the request (Linux
-                // tcp_check_req embryonic_reset); a Fast Open child
-                // only answers it ("try not to reset the local
-                // connection")
+            if self.tfo {
+                // A new SYN in window is only answered with a RST (Linux
+                // tcp_check_req embryonic_reset: "try not to reset the
+                // local connection")
                 self.tcp_stat(TCP_MIB_ATTEMPTFAILS);
                 if let Some(r) = super::output::reset_for(s) {
                     self.reset_seg(r, out);
-                }
-                if !self.tfo {
-                    self.net_stat(LINUX_MIB_EMBRYONICRSTS);
-                    self.set_closed(out);
                 }
             } else {
                 self.syn_challenge(out); // RFC 5961 4.2
@@ -632,22 +618,6 @@ impl TcpCb {
                     },
                     out,
                 );
-                return;
-            }
-            if req && !self.req_full {
-                // Linux tcp_check_req: "While TCP_DEFER_ACCEPT is
-                // active, drop bare ACK" (the request remembers it was
-                // acked, its TSval noted first)
-                let defer = u32::from(self.opts.defer_accept);
-                if self.live.retransmits.get() < defer && s.end_seq == self.irs.wrapping_add(1) {
-                    self.update_ts_recent(s);
-                    self.req_acked = true;
-                    self.net_stat(LINUX_MIB_TCPDEFERACCEPTDROP);
-                    return;
-                }
-                // tcp_check_req accepted it: the listener makes the
-                // child, then the child processes it (state unchanged)
-                out.req_ack = Some(skb);
                 return;
             }
             if self.passive {

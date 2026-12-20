@@ -327,9 +327,36 @@ fn tw_line(i: usize, tw: &super::timewait::TimeWait, now: u64) -> Line {
     l
 }
 
-/// `/proc/net/tcp` of `net`: listeners, then connections and TIME_WAIT
-/// the hash walk); a socket's line takes no socket lock (`sock_line`)
-/// the hash walk); a socket's line takes only its `slock` (`sock_line`)
+/// A request's line (Linux get_openreq4)
+fn req_line(i: usize, r: &super::reqsk::ReqSock) -> Line {
+    let (t, p) = (&r.tuple, r.pending());
+    let mut l = Line::new();
+    let _ = write!(
+        l,
+        "{:4}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:x}",
+        i,
+        raw(t.laddr),
+        t.lport,
+        raw(t.raddr),
+        t.rport,
+        TcpState::SynReceived.linux(),
+        0,
+        0,
+        1,
+        ticks(p.left),
+        p.num_timeout,
+        r.owner_euid(),
+        0,
+        0,
+        0,
+        0
+    );
+    l
+}
+
+/// `/proc/net/tcp` of `net`: listeners, then connections, requests and
+/// TIME_WAIT entries (the hash walk); a line takes no socket lock
+/// (`sock_line`), a request's its leaf
 pub fn proc_net_tcp(net: &crate::net::NetNamespace) -> Vec<u8> {
     seq::generate(|m| {
         let mut l = Line::new();
@@ -351,6 +378,7 @@ pub fn proc_net_tcp(net: &crate::net::NetNamespace) -> Vec<u8> {
             |s| sock_line(&mut m.borrow_mut(), next(), s, now),
             |s| sock_line(&mut m.borrow_mut(), next(), s, now),
             |t| tw_line(next(), t, now).put(&mut m.borrow_mut()),
+            |r| req_line(next(), r).put(&mut m.borrow_mut()),
         );
     })
 }
