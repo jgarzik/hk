@@ -487,8 +487,9 @@ pub struct CgroupSubsysState {
     /// Parent CSS (for resource inheritance)
     parent: Option<Weak<CgroupSubsysState>>,
 
-    /// Controller-specific private data
-    private: RwLock<Option<Arc<dyn CssPrivate>>>,
+    /// Controller-specific private data (immutable once constructed; no
+    /// spinlock on hot fault/fork/migration paths)
+    private: Option<Arc<dyn CssPrivate>>,
 }
 
 impl CgroupSubsysState {
@@ -498,13 +499,14 @@ impl CgroupSubsysState {
         controller: ControllerType,
         id: u64,
         parent_css: Option<&Arc<CgroupSubsysState>>,
+        private: Option<Arc<dyn CssPrivate>>,
     ) -> Result<Arc<Self>, KernelError> {
         try_arc(Self {
             cgroup: Arc::downgrade(cgroup),
             controller,
             id,
             parent: parent_css.map(Arc::downgrade),
-            private: RwLock::new(None),
+            private,
         })
     }
 
@@ -518,14 +520,9 @@ impl CgroupSubsysState {
         self.parent.as_ref().and_then(Weak::upgrade)
     }
 
-    /// Set controller-specific private data
-    pub fn set_private(&self, data: Arc<dyn CssPrivate>) {
-        *self.private.write() = Some(data);
-    }
-
     /// Get controller-specific private data
     pub fn private(&self) -> Option<Arc<dyn CssPrivate>> {
-        self.private.read().clone()
+        self.private.clone()
     }
 
     /// Get private data cast to a specific type
@@ -652,9 +649,8 @@ pub fn cgroup_init() {
     for controller in root.registered_controllers() {
         if let Some(ops) = root.get_controller(controller)
             && let Ok(private) = ops.css_alloc(None)
-            && let Ok(css) = CgroupSubsysState::new(&root_cg, controller, 1, None)
+            && let Ok(css) = CgroupSubsysState::new(&root_cg, controller, 1, None, Some(private))
         {
-            css.set_private(private);
             if controller == ControllerType::Memory {
                 memory::bind_cgroup(&css, &root_cg);
             }
@@ -717,25 +713,30 @@ fn migrate_one(
         (Some(_), Some((_, ops))) => ops,
         _ => &empty,
     };
-    let mut slot = t.cgroup.lock();
-    // Exiting: exit owns it (Linux skips PF_EXITING). Exit sets the flag
-    // before it detaches under this lock, so a thread seen live here is
-    // detached from wherever this leaves it
-    if t.has_flag(crate::task::pf::EXITING) {
-        return;
-    }
-    let pid = t.tid() as Pid;
-    if let Some(old) = slot.clone() {
-        for (css, ops) in from {
-            ops.detach(css, pid);
+    // Drop any replaced `Arc<Cgroup>` outside `t.cgroup.lock()`.
+    let prev = {
+        let mut slot = t.cgroup.lock();
+        // Exiting: exit owns it (Linux skips PF_EXITING). Exit sets the flag
+        // before it detaches under this lock, so a thread seen live here is
+        // detached from wherever this leaves it
+        if t.has_flag(crate::task::pf::EXITING) {
+            return;
         }
-        old.remove_task(t);
-    }
-    for (css, ops) in to {
-        ops.attach(css, pid);
-    }
-    target.add_task(t);
-    *slot = Some(target.clone());
+        let pid = t.tid() as Pid;
+        let prev = slot.replace(target.clone());
+        if let Some(ref old_cg) = prev {
+            for (css, ops) in from {
+                ops.detach(css, pid);
+            }
+            old_cg.remove_task(t);
+        }
+        for (css, ops) in to {
+            ops.attach(css, pid);
+        }
+        target.add_task(t);
+        prev
+    };
+    drop(prev);
 }
 
 /// Detach the exiting task `t` from its cgroup (Linux cgroup_exit):
@@ -810,27 +811,43 @@ pub fn cgroup_mkdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<Arc<Cgroup>, Ke
     // Create new cgroup
     let new_cg = Cgroup::new(root.alloc_cg_id(), Vec::from(name), Some(parent), &root)?;
 
-    // Initialize CSS for controllers enabled in parent's subtree_control
-    for controller in root.registered_controllers() {
-        if parent.subtree_control_enabled(controller)
-            && let Some(ops) = root.get_controller(controller)
-        {
-            let parent_css = parent.css(controller);
-            // ENOMEM fails the mkdir (Linux css_create); the new cgroup
-            // is not linked yet, and css_free has nothing to undo
-            let private = ops.css_alloc(parent_css.as_ref())?;
-            let css_id = root.alloc_cg_id(); // Reuse cg_id allocator for css_id
-            let css = CgroupSubsysState::new(&new_cg, controller, css_id, parent_css.as_ref())?;
-            css.set_private(private);
-            if controller == ControllerType::Memory {
-                memory::bind_cgroup(&css, &new_cg);
+    // Initialize CSS for controllers enabled in parent's subtree_control.
+    // Track created CSSs so any partial failure unwinds via `css_free`
+    // (preventing permanent `MEMCG_TABLE` slot leaks).
+    let mut created: Vec<(&'static dyn CgroupSubsysOps, Arc<CgroupSubsysState>)> = Vec::new();
+    let res: Result<(), KernelError> = (|| {
+        for controller in root.registered_controllers() {
+            if parent.subtree_control_enabled(controller)
+                && let Some(ops) = root.get_controller(controller)
+            {
+                let parent_css = parent.css(controller);
+                let private = ops.css_alloc(parent_css.as_ref())?;
+                let css_id = root.alloc_cg_id();
+                let css = match CgroupSubsysState::new(
+                    &new_cg,
+                    controller,
+                    css_id,
+                    parent_css.as_ref(),
+                    Some(private),
+                ) {
+                    Ok(c) => c,
+                    Err(e) => return Err(e),
+                };
+                if controller == ControllerType::Memory {
+                    memory::bind_cgroup(&css, &new_cg);
+                }
+                new_cg.set_css(controller, css.clone());
+                created.push((ops, css));
             }
-            new_cg.set_css(controller, css);
         }
+        parent.add_child(new_cg.clone())
+    })();
+    if let Err(e) = res {
+        for (ops, css) in created.into_iter().rev() {
+            ops.css_free(&css);
+        }
+        return Err(e);
     }
-
-    // Add to parent
-    parent.add_child(new_cg.clone())?;
 
     Ok(new_cg)
 }

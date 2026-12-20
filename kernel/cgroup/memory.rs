@@ -348,11 +348,36 @@ fn effective_memory_state(mut cg: Arc<Cgroup>) -> Option<Arc<MemoryState>> {
 /// Charge `pages` frames starting at physical address `phys` to the current
 /// task's memory cgroup (Linux `mem_cgroup_charge`).
 ///
+/// Charge `pages` pages to `current`'s effective memory cgroup.
+///
 /// Enforces `memory.max` hierarchically: on breach, increments `events.max`,
-/// attempts memcg-scoped direct reclaim, and invokes `mm::oom_kill::out_of_memory`
-/// scoped to the offending cgroup subtree (`events.oom` / `events.oom_kill`).
+/// attempts memcg-scoped direct reclaim, and either defers OOM kill/wait to
+/// `oom_synchronize()` (when `IN_PAGEFAULT` is set, so `mmap_lock` is
+/// dropped first — Linux `mem_cgroup_oom_synchronize`) or runs one OOM kill
+/// attempt for non-fault callers.
 #[cfg(not(test))]
 pub fn try_charge_current(phys: u64, pages: u64, kind: ChargeKind) -> Result<(), KernelError> {
+    try_charge_current_inner(phys, pages, kind, true)
+}
+
+/// Like [`try_charge_current`] without triggering OOM kill or setting
+/// `PF_MEMCG_OOM` (used by 2 MiB THP fallback so a 4 KiB retry can proceed).
+#[cfg(not(test))]
+pub fn try_charge_current_no_oom(
+    phys: u64,
+    pages: u64,
+    kind: ChargeKind,
+) -> Result<(), KernelError> {
+    try_charge_current_inner(phys, pages, kind, false)
+}
+
+#[cfg(not(test))]
+fn try_charge_current_inner(
+    phys: u64,
+    pages: u64,
+    kind: ChargeKind,
+    allow_oom: bool,
+) -> Result<(), KernelError> {
     if pages == 0 || !crate::task::percpu::can_sleep() {
         return Ok(());
     }
@@ -380,8 +405,10 @@ pub fn try_charge_current(phys: u64, pages: u64, kind: ChargeKind) -> Result<(),
         return Ok(());
     }
 
-    // Slow path: over memory.max — memcg-scoped reclaim, then memcg OOM kill
-    for attempt in 0..128u32 {
+    // Slow path: memcg-scoped direct reclaim first (never holds OOM_LOCK or
+    // TASKLIST; uses non-blocking page trylock in vmscan).
+    let mut last_over = None;
+    for _ in 0..4u32 {
         match try_charge_hierarchy(&state, bytes, kind, false) {
             Ok(()) => {
                 if let Some(pg) = crate::mm::page::phys_to_page(phys) {
@@ -392,9 +419,6 @@ pub fn try_charge_current(phys: u64, pages: u64, kind: ChargeKind) -> Result<(),
             }
             Err(over) => {
                 over.events_max.fetch_add(1, Ordering::Relaxed);
-
-                // Try memcg-scoped direct reclaim before OOM (never evict or
-                // swap out other cgroups' pages on this cgroup's breach).
                 if !crate::sync::in_atomic() && !cur.has_flag(crate::task::pf::MEMALLOC) {
                     let mask = subtree_slot_mask(&over);
                     let freed = crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
@@ -410,49 +434,70 @@ pub fn try_charge_current(phys: u64, pages: u64, kind: ChargeKind) -> Result<(),
                         }
                         return Ok(());
                     }
+                    if freed == 0 {
+                        last_over = Some(over);
+                        break;
+                    }
+                } else {
+                    last_over = Some(over);
+                    break;
                 }
+                last_over = Some(over);
+            }
+        }
+    }
 
-                // Still over limit: trigger memcg OOM killer
-                let Some(oom_cg) = over.cgroup.get().and_then(Weak::upgrade) else {
-                    over.events_oom.fetch_add(1, Ordering::Relaxed);
-                    cur.set_flag(crate::task::pf::MEMCG_OOM);
-                    return Err(KernelError::OutOfMemory);
-                };
-                let limit_pages = (over.max() / PAGE_BYTES).max(1);
-                let res =
-                    crate::mm::oom_kill::out_of_memory(crate::mm::oom_kill::OomScope::Memcg {
-                        cgroup: oom_cg,
-                        limit_pages,
-                    });
-                match res {
-                    crate::mm::oom_kill::OomResult::Killed => {
-                        over.events_oom.fetch_add(1, Ordering::Relaxed);
-                        over.events_oom_kill.fetch_add(1, Ordering::Relaxed);
-                        if crate::signal::fatal_signal_pending() {
-                            cur.set_flag(crate::task::pf::MEMCG_OOM);
-                            return Err(KernelError::OutOfMemory);
+    if !allow_oom {
+        return Err(KernelError::OutOfMemory);
+    }
+
+    // Inside a page fault: defer memcg OOM kill + wait to
+    // `pagefault_out_of_memory()` -> `oom_synchronize()` so `mmap_lock` is
+    // released before taking `OOM_LOCK` / `TASKLIST` (Linux
+    // `mem_cgroup_oom_synchronize`).
+    if cur.has_flag(crate::task::pf::IN_PAGEFAULT) {
+        cur.set_flag(crate::task::pf::MEMCG_OOM);
+        return Err(KernelError::OutOfMemory);
+    }
+
+    // Non-fault path (e.g. buffered write): perform at most one OOM kill
+    // attempt and one retry without a long sleep loop under VFS locks.
+    if let Some(over) = last_over
+        && let Some(oom_cg) = over.cgroup.get().and_then(Weak::upgrade)
+    {
+        let limit_pages = (over.max() / PAGE_BYTES).max(1);
+        match crate::mm::oom_kill::out_of_memory(crate::mm::oom_kill::OomScope::Memcg {
+            cgroup: oom_cg,
+            limit_pages,
+        }) {
+            crate::mm::oom_kill::OomResult::Killed => {
+                over.events_oom.fetch_add(1, Ordering::Relaxed);
+                over.events_oom_kill.fetch_add(1, Ordering::Relaxed);
+                if !crate::signal::fatal_signal_pending() {
+                    crate::task::percpu::yield_now();
+                    if try_charge_hierarchy(&state, bytes, kind, false).is_ok() {
+                        if let Some(pg) = crate::mm::page::phys_to_page(phys) {
+                            pg.memcg_id
+                                .store(make_tag(kind, slot_id), Ordering::Release);
                         }
-                        // Yield so the killed sibling exits and uncharges its pages
-                        crate::task::percpu::yield_now();
-                    }
-                    crate::mm::oom_kill::OomResult::InProgress => {
-                        if crate::signal::fatal_signal_pending() {
-                            cur.set_flag(crate::task::pf::MEMCG_OOM);
-                            return Err(KernelError::OutOfMemory);
-                        }
-                        if attempt < 4 {
-                            crate::task::percpu::yield_now();
-                        } else {
-                            let wake = crate::task::percpu::get_ticks().saturating_add(1);
-                            crate::task::percpu::sleep_current_until(wake);
-                        }
-                    }
-                    crate::mm::oom_kill::OomResult::NoVictim => {
-                        over.events_oom.fetch_add(1, Ordering::Relaxed);
-                        cur.set_flag(crate::task::pf::MEMCG_OOM);
-                        return Err(KernelError::OutOfMemory);
+                        return Ok(());
                     }
                 }
+            }
+            crate::mm::oom_kill::OomResult::InProgress => {
+                if !crate::signal::fatal_signal_pending() {
+                    crate::task::percpu::yield_now();
+                    if try_charge_hierarchy(&state, bytes, kind, false).is_ok() {
+                        if let Some(pg) = crate::mm::page::phys_to_page(phys) {
+                            pg.memcg_id
+                                .store(make_tag(kind, slot_id), Ordering::Release);
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            crate::mm::oom_kill::OomResult::NoVictim => {
+                over.events_oom.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -460,9 +505,83 @@ pub fn try_charge_current(phys: u64, pages: u64, kind: ChargeKind) -> Result<(),
     Err(KernelError::OutOfMemory)
 }
 
+/// Complete a deferred page-fault memcg OOM after `mmap_lock` has been
+/// dropped (Linux `mem_cgroup_oom_synchronize`). Returns `true` if the
+/// fault should retry (a victim was killed, an OOM is in progress, or
+/// usage already dropped below `memory.max`), or `false` if no killable
+/// victim exists and the caller must terminate `current`.
+#[cfg(not(test))]
+pub fn oom_synchronize() -> bool {
+    let cur = crate::task::percpu::current();
+    let Some(cg) = super::get_task_cgroup(&cur) else {
+        return true;
+    };
+    let Some(state) = effective_memory_state(cg) else {
+        return true;
+    };
+    // Find the lowest ancestor at or near its `memory.max`.
+    let mut over: Option<Arc<MemoryState>> = None;
+    let mut walk: Option<Arc<MemoryState>> = Some(state);
+    while let Some(st) = walk {
+        let max = st.max();
+        if max != u64::MAX && st.current() + PAGE_BYTES > max {
+            over = Some(st);
+            break;
+        }
+        walk = st.parent.clone();
+    }
+    let Some(over) = over else {
+        // Memory became available while unwinding the fault; retry.
+        return true;
+    };
+    let Some(oom_cg) = over.cgroup.get().and_then(Weak::upgrade) else {
+        over.events_oom.fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    let limit_pages = (over.max() / PAGE_BYTES).max(1);
+    match crate::mm::oom_kill::out_of_memory(crate::mm::oom_kill::OomScope::Memcg {
+        cgroup: oom_cg,
+        limit_pages,
+    }) {
+        crate::mm::oom_kill::OomResult::Killed => {
+            over.events_oom.fetch_add(1, Ordering::Relaxed);
+            over.events_oom_kill.fetch_add(1, Ordering::Relaxed);
+            if !crate::signal::fatal_signal_pending() {
+                crate::task::percpu::yield_now();
+            }
+            true
+        }
+        crate::mm::oom_kill::OomResult::InProgress => {
+            if !crate::signal::fatal_signal_pending() {
+                let wake = crate::task::percpu::get_ticks().saturating_add(1);
+                crate::task::percpu::sleep_current_until(wake);
+            }
+            true
+        }
+        crate::mm::oom_kill::OomResult::NoVictim => {
+            over.events_oom.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 pub fn try_charge_current(_phys: u64, _pages: u64, _kind: ChargeKind) -> Result<(), KernelError> {
     Ok(())
+}
+
+#[cfg(test)]
+pub fn try_charge_current_no_oom(
+    _phys: u64,
+    _pages: u64,
+    _kind: ChargeKind,
+) -> Result<(), KernelError> {
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn oom_synchronize() -> bool {
+    true
 }
 
 impl CssPrivate for MemoryState {
