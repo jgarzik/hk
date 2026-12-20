@@ -230,6 +230,12 @@ impl IoWq {
         let a = &self.accts[i];
         let start = {
             let mut q = a.q.lock();
+            // Re-check `exiting` under `a.q` so a concurrent `cancel()`
+            // cannot drain `q.list` and finish before `w` is pushed.
+            if self.exiting.load(Ordering::Acquire) {
+                drop(q);
+                return (*w).cancel();
+            }
             q.list.push_back(w);
             q.idle == 0 && q.workers < Self::max(i)
         };
@@ -261,7 +267,10 @@ impl IoWq {
         };
         {
             let mut q = self.accts[i].q.lock();
-            if q.workers >= Self::max(i) || q.list.is_empty() {
+            if self.exiting.load(Ordering::Acquire)
+                || q.workers >= Self::max(i)
+                || q.list.is_empty()
+            {
                 return;
             }
             q.workers += 1;
