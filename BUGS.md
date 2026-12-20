@@ -121,6 +121,9 @@ Fast Open lacks the route metric RTAX_FASTOPEN_NO_COOKIE (hk routes
 carry no metrics), TCP_INFO's tcpi_fastopen_client_fail, and a
 connecting socket's SYN data is bounded by one segment (Linux sends up
 to the path MTU less the option space even past a small cached MSS).
+A TCP connection uses the net.ipv4.tcp_* values from when its socket was
+made, or from its last timer (`cfg`, `run_timers` in `net/tcp/mod.rs`);
+Linux reads them at each use, on the send and ACK paths too.
 There is no tcp_abort_on_overflow sysctl (tcp_check_req: a completed
 handshake that finds the accept queue full is reset instead of dropped),
 and no reuseport migration of requests (net.ipv4.tcp_migrate_req).

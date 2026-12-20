@@ -242,6 +242,20 @@ pub struct Cfg {
     /// tcp_slow_start_after_idle: restart and validate the window after
     /// idle (RFC 2861)
     pub slow_start_after_idle: bool,
+    /// tcp_retries1: timeouts after which the path is suspected
+    pub retries1: u32,
+    /// tcp_mtu_probing: 1 once a black hole shows, 2 always (`mtup`)
+    pub mtu_probing: u8,
+    /// tcp_base_mss: the MSS probing starts from
+    pub base_mss: u32,
+    /// tcp_min_snd_mss: the smallest send MSS
+    pub min_snd_mss: u32,
+    /// tcp_mtu_probe_floor: the smallest a black hole makes it
+    pub mtu_probe_floor: u32,
+    /// tcp_probe_threshold: the search ends that close, bytes
+    pub probe_threshold: i32,
+    /// tcp_probe_interval: and begins anew after, s
+    pub probe_interval: u32,
     /// tcp_orphan_retries (0: Linux's default, 8 while alive)
     pub orphan_retries: u32,
 }
@@ -252,7 +266,14 @@ impl Default for Cfg {
             syn_retries: 6,
             syn_linear_timeouts: 4,
             synack_retries: 5,
+            retries1: 3,
             retries2: 15,
+            mtu_probing: 0,
+            base_mss: 1024,
+            min_snd_mss: MSS_MIN,
+            mtu_probe_floor: MSS_MIN,
+            probe_threshold: 8,
+            probe_interval: 600,
             fin_timeout: 60_000,
             wscale: true,
             ts: 1,
@@ -1159,6 +1180,8 @@ pub struct TcpCb {
     pub(super) peer_mss: u32,
     /// Path MTU - 40 (route, then ICMP frag needed)
     pub(super) path_mss: u32,
+    /// Path MTU probing (`mtup`)
+    pub(super) mtup: super::mtup::Mtup,
     /// Extra IP header option bytes (`IP_OPTIONS`, Linux `icsk_ext_hdr_len`)
     pub(super) ext_hdr_len: u32,
     /// MSS we advertise (our device MTU - 40)
@@ -1427,6 +1450,7 @@ impl TcpCb {
             tcp_mstamp: 0,
             peer_mss: MSS_DEFAULT,
             path_mss: 65495,
+            mtup: Default::default(),
             ext_hdr_len: 0,
             adv_mss: MSS_DEFAULT,
             srtt_us: 0,
@@ -1764,6 +1788,7 @@ impl TcpCb {
         if !s.sack_perm {
             self.sack_ok = 0;
         }
+        self.mtup_init();
         self.update_mss();
         self.dack
             .init(self.adv_mss.min(self.live.mss.get()), self.rcv_wnd_adv());
@@ -1773,6 +1798,7 @@ impl TcpCb {
     fn set_adv_mss(&mut self, mss: u32) {
         self.path_mss = adv_mss(mss, 0);
         self.adv_mss = adv_mss(mss, self.opts.user_mss);
+        self.mtup_init();
         self.update_mss();
     }
 
@@ -1788,20 +1814,17 @@ impl TcpCb {
         self.update_mss();
     }
 
-    /// Recompute the send MSS (Linux tcp_sync_mss / __tcp_mtu_to_mss:
-    /// the peer's and the user's clamp, IP options `ext_hdr_len` off,
-    /// TCP option bytes off, then at most half the peer's largest window)
+    /// Recompute the send MSS (Linux tcp_sync_mss): what the path MTU
+    /// gives, at most half the peer's largest window, no more than MTU
+    /// probing found to work
     pub(super) fn update_mss(&mut self) {
-        let mut m = self.peer_mss.min(self.path_mss);
-        if self.opts.user_mss != 0 {
-            m = m.min(self.opts.user_mss);
+        let pmtu = self.path_mss + HDRS;
+        self.mtup.high = self.mtup.high.min(pmtu);
+        let mut m = self.bound_half_wnd(self.mtu_to_mss(pmtu));
+        if self.mtup.enabled {
+            m = m.min(self.mtu_to_mss(self.mtup.low));
         }
-        let m = m
-            .saturating_sub(self.ext_hdr_len)
-            .max(MSS_MIN)
-            .saturating_sub(self.opt_len())
-            .max(MSS_MIN);
-        self.live.mss.set(self.bound_half_wnd(m));
+        self.live.mss.set(m);
     }
 
     /// Linux tcp_bound_to_half_wnd: a packet of `size` bytes cut to half

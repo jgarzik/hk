@@ -130,6 +130,8 @@ fn set_gso(skb: &mut SkBuff, t: &TcpSkbCb) {
     }
 }
 
+use super::mtup::Probed;
+
 /// Linux sysctl_tcp_min_tso_segs, sk_pacing_shift, tcp_tso_rtt_log and
 /// tcp_tso_win_divisor at their defaults
 const MIN_TSO_SEGS: u32 = 2;
@@ -539,8 +541,13 @@ impl TcpCb {
         let mut res = Ok(());
         let mut deferred = false;
         let prior_packets = self.packets_out;
+        let probed = match head && !push.one() && self.may_send() {
+            true => self.mtu_probe(out),
+            false => Probed::No,
+        };
+        sent |= probed == Probed::Sent;
         let max_segs = self.tso_autosize(self.cur_mss());
-        while self.may_send() {
+        while self.may_send() && probed != Probed::Wait {
             let fin = match self.next_seg(now, push, max_segs, &mut deferred, out) {
                 Ok(Some(fin)) => fin,
                 Ok(None) => break,
@@ -571,7 +578,7 @@ impl TcpCb {
         }
         // Linux tcp_write_xmit: cwnd-limited when the flight fills it
         let limited = deferred || self.in_flight() >= self.cong.snd_cwnd();
-        if head && (sent || limited) {
+        if head && (sent || limited) && probed != Probed::Wait {
             self.cwnd_validate(limited);
         }
         self.check_persist(now);
@@ -711,14 +718,7 @@ impl TcpCb {
         if n < segs * mss {
             self.snd_sml = next;
         }
-        // Linux tcp_event_new_data_sent
-        self.net_add(LINUX_MIB_TCPORIGDATASENT, u64::from(segs));
-        // Linux tcp_write_xmit: new data sent while reducing counts in PRR
-        if self.in_cwnd_reduction() {
-            self.prr_out += segs;
-        }
-        self.snd_nxt = next;
-        self.snd_max = next;
+        self.new_data_sent(next, segs);
         Ok(Some(fin))
     }
 
@@ -756,7 +756,20 @@ impl TcpCb {
             self.requeue(skb);
             return Ok(false);
         }
-        let seq = skb.tcp().seq;
+        self.send_queued(skb, new, fl, out)?;
+        Ok(true)
+    }
+
+    /// Send `skb`, taken off the write queue's head, or a FIN's `new`
+    /// one, and move it to the retransmit queue
+    fn send_queued(
+        &mut self,
+        mut skb: Box<SkBuff>,
+        new: bool,
+        fl: u8,
+        out: &mut Out,
+    ) -> Result<(), TxErr> {
+        let (seq, segs) = (skb.tcp().seq, skb.tcp().pcount());
         if let Err(e) = self.transmit(&mut skb, seq, fl, out) {
             self.requeue(skb);
             return Err(e);
@@ -779,7 +792,34 @@ impl TcpCb {
         }
         self.rtx
             .insert_by(skb, |a, b| before(a.tcp().seq, b.tcp().seq));
-        Ok(true)
+        Ok(())
+    }
+
+    /// Send `skb`, `size` bytes off the write queue's head, as one
+    /// segment whatever the MSS (Linux tcp_mtu_probe)
+    pub(super) fn send_mtu_probe(
+        &mut self,
+        mut skb: Box<SkBuff>,
+        size: u32,
+        out: &mut Out,
+    ) -> Result<(), TxErr> {
+        skb.tcp_mut().set_pcount(1);
+        skb.tcp_mut().set_gso_size(0);
+        self.send_queued(skb, false, flags::ACK, out)?;
+        self.new_data_sent(self.snd_nxt.wrapping_add(size), 1);
+        Ok(())
+    }
+
+    /// `segs` packets of new data went out, up to `next` (Linux
+    /// tcp_event_new_data_sent)
+    fn new_data_sent(&mut self, next: u32, segs: u32) {
+        self.net_add(LINUX_MIB_TCPORIGDATASENT, u64::from(segs));
+        // Linux tcp_write_xmit: new data sent while reducing counts in PRR
+        if self.in_cwnd_reduction() {
+            self.prr_out += segs;
+        }
+        self.snd_nxt = next;
+        self.snd_max = next;
     }
 
     /// Put an skb back at the head of the write queue (an empty FIN skb
@@ -978,6 +1018,8 @@ impl TcpCb {
         out: &mut Out,
     ) -> Result<u32, TxErr> {
         const NO: TxErr = TxErr::Failed;
+        // "Inconclusive MTU probe"
+        self.mtup.probe = None;
         if self.in_host_queue(seq, out) {
             return Err(NO);
         }

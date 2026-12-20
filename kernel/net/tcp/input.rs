@@ -131,7 +131,7 @@ impl TcpCb {
         if self.ack_is_dubious(flg) {
             let mut rexmit = Rexmit::None;
             self.rcv_tsecr = s.ts.filter(|_| self.ts_ok).map(|(_, e)| e);
-            self.fastretrans_alert(prior_snd_una, 0, &mut flg, &mut rexmit);
+            self.fastretrans_alert(prior_snd_una, 0, &mut flg, &mut rexmit, out);
         }
         self.established(s, now, out);
         // Linux tcp_finish_connect: predicted only unscaled
@@ -255,6 +255,7 @@ impl TcpCb {
             // Linux tcp_create_openreq_child: max_window from the ACK,
             // then tcp_v4_syn_recv_sock's tcp_sync_mss
             self.max_wnd = self.snd_wnd;
+            self.mtup_init();
             self.update_mss();
         } else {
             self.max_wnd = self.max_wnd.max(self.snd_wnd);
@@ -874,7 +875,7 @@ impl TcpCb {
             if !blocks.is_empty() {
                 let prior_delivered = self.delivered;
                 let mut flg = self.sacktag_write_queue(ack, blocks, prior_snd_una, &mut st);
-                self.fastretrans_alert(prior_snd_una, 0, &mut flg, &mut rexmit);
+                self.fastretrans_alert(prior_snd_una, 0, &mut flg, &mut rexmit, out);
                 self.newly_delivered(prior_delivered);
                 self.xmit_recovery(rexmit, out);
             }
@@ -937,7 +938,7 @@ impl TcpCb {
         if prior_packets == 0 {
             // Linux no_queue: a D-SACK may undo a reduction
             if flg & flag::DSACKING_ACK != 0 {
-                self.fastretrans_alert(prior_snd_una, 0, &mut flg, &mut rexmit);
+                self.fastretrans_alert(prior_snd_una, 0, &mut flg, &mut rexmit, out);
                 self.newly_delivered(prior_delivered);
             }
             if flg & flag::SET_XMIT_TIMER != 0 {
@@ -957,7 +958,7 @@ impl TcpCb {
         if self.ack_is_dubious(flg) {
             let num_dupack =
                 u32::from(flg & (flag::SND_UNA_ADVANCED | flag::NOT_DUP | flag::DSACKING_ACK) == 0);
-            self.fastretrans_alert(prior_snd_una, num_dupack, &mut flg, &mut rexmit);
+            self.fastretrans_alert(prior_snd_una, num_dupack, &mut flg, &mut rexmit, out);
         }
         if flg & flag::SET_XMIT_TIMER != 0 {
             self.set_xmit_timer(now);
@@ -1175,6 +1176,7 @@ impl TcpCb {
         }
         if flg & flag::ACKED != 0 {
             flg |= flag::SET_XMIT_TIMER;
+            self.mtup_acked();
             if self.is_reno() {
                 self.remove_reno_sacks(pkts_acked);
                 // A cumulative ACK cannot tell which copy arrived

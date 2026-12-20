@@ -53,7 +53,7 @@ pub fn run_tests() {
 }
 
 /// The u32 at `off` of TCP_INFO
-fn info(fd: i32, off: usize) -> i64 {
+pub(crate) fn info(fd: i32, off: usize) -> i64 {
     let mut b = [0u8; 232];
     let mut len = b.len() as u32;
     sys_getsockopt(fd, TCP_INFO, &mut b, &mut len);
@@ -91,9 +91,18 @@ impl Turns {
     }
 }
 
-/// The peer: takes one connection, echoes a byte, then at each turn
-/// changes whether it answers ARP, with its address
-fn peer(p: &Turns) -> ! {
+/// What the peer does with its device or its socket `c` at its turn
+/// `n`, from 0
+pub(crate) type OnTurn = fn(nl: &mut Nl, dev: u32, c: i32, n: u32);
+
+/// Stop answering ARP, the address gone, then start again
+fn mute(nl: &mut Nl, dev: u32, _c: i32, n: u32) {
+    addr(nl, !n.is_multiple_of(2), dev, B, 24, NLM_F_CREATE);
+}
+
+/// The peer: takes one connection, echoes a byte, then does `act` at
+/// each turn; with `drain` it reads all after the second
+fn peer(p: &Turns, act: OnTurn, drain: bool) -> ! {
     sys_unshare(CLONE_NEWNET);
     p.give();
     let ok = p.wait() && set_up(b"tq1\0", B);
@@ -109,35 +118,49 @@ fn peer(p: &Turns) -> ! {
     recv(c, &mut b, 0);
     send(c, &b, 0);
     let dev = ifindex(b"tq1") as u32;
-    let mut mute = true;
+    let mut n = 0;
     while p.wait() {
         if let Some(mut nl) = Nl::open() {
-            addr(&mut nl, !mute, dev, B, 24, NLM_F_CREATE);
+            act(&mut nl, dev, c, n);
         }
-        mute = !mute;
+        n += 1;
         p.give();
+        if drain && n == 2 {
+            let mut b = [0u8; 4096];
+            while recv(c, &mut b, 0) > 0 {}
+            break;
+        }
     }
     sys_exit(0);
 }
 
-/// A connection to the peer, which just stopped answering ARP, its
-/// neighbour entry deleted
-struct Net {
+/// A connection to the peer; by `new`, one that just stopped answering
+/// ARP, its neighbour entry deleted
+pub(crate) struct Net {
     nl: Nl,
     dev: u32,
     /// The peer's link address
     mac: [u8; 6],
-    fd: i32,
+    pub(crate) fd: i32,
     turns: Turns,
     pid: i64,
 }
 
 impl Net {
     fn new(t: &mut T) -> Option<Self> {
+        let mut net = Self::with(t, mute, false)?;
+        net.turn(t);
+        del_neigh(&mut net.nl, net.dev, B);
+        (!t.failed()).then_some(net)
+    }
+
+    /// A connection to a peer that does `act` at its turns, `drain` as
+    /// [`peer`] says
+    pub(crate) fn with(t: &mut T, act: OnTurn, drain: bool) -> Option<Self> {
         let (turns, theirs) = Turns::pair()?;
         let pid = sys_fork();
         if pid == 0 {
-            peer(&theirs);
+            peer(&theirs, act, drain);
         }
         close(theirs.rx);
         close(theirs.tx);
@@ -157,7 +180,7 @@ impl Net {
         let dev = ifindex(b"tq0") as u32;
         let mac = neigh_state(&mut nl, dev, B).and_then(|(_, m)| m);
         t.ok(b"peer's address", mac.is_some(), 0);
-        let mut net = Self {
+        let net = Self {
             nl,
             dev,
             mac: mac.unwrap_or_default(),
@@ -165,13 +188,11 @@ impl Net {
             turns,
             pid,
         };
-        net.turn(t);
-        del_neigh(&mut net.nl, dev, B);
         (!t.failed()).then_some(net)
     }
 
-    /// The peer stops or starts answering ARP
-    fn turn(&self, t: &mut T) {
+    /// The peer's turn
+    pub(crate) fn turn(&self, t: &mut T) {
         self.turns.give();
         t.ok(b"turn", self.turns.wait(), 0);
     }
@@ -195,7 +216,7 @@ impl Drop for Net {
 }
 
 /// Wait up to `ms` until `f` holds
-fn until(ms: u64, f: impl Fn() -> bool) -> bool {
+pub(crate) fn until(ms: u64, f: impl Fn() -> bool) -> bool {
     let end = now_ms() + ms;
     while !f() {
         if now_ms() > end {

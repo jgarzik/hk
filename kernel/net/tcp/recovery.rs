@@ -393,8 +393,10 @@ impl TcpCb {
         self.tlp_high_seq = None;
         // F-RTO (RFC 5682 3.1 step 1): resend SND.UNA unless a recovery
         // was underway, but for repeated timeouts of one SND.UNA (3.2)
-        // (hk has no MTU probing)
-        self.frto = self.cfg.frto != 0 && (new_recovery || self.live.retransmits.get() != 0);
+        // and not while an MTU probe is out
+        self.frto = self.cfg.frto != 0
+            && (new_recovery || self.live.retransmits.get() != 0)
+            && self.mtup.probe.is_none();
     }
 
     /// Linux tcp_simple_retransmit (path MTU reduced): what no longer
@@ -821,6 +823,7 @@ impl TcpCb {
         num_dupack: u32,
         flg: &mut u32,
         rexmit: &mut Rexmit,
+        out: &mut super::cb::Out,
     ) {
         let f = *flg;
         if self.packets_out == 0 && self.sacked_out != 0 {
@@ -882,12 +885,12 @@ impl TcpCb {
                 if !(self.ca_state == CaState::Open || *flg & flag::LOST_RETRANS != 0) {
                     return;
                 }
-                if !self.alert_default(f, num_dupack, flg) {
+                if !self.alert_default(f, num_dupack, flg, out) {
                     return;
                 }
             }
             _ => {
-                if !self.alert_default(f, num_dupack, flg) {
+                if !self.alert_default(f, num_dupack, flg, out) {
                     return;
                 }
             }
@@ -898,7 +901,13 @@ impl TcpCb {
     /// tcp_fastretrans_alert's default case (Open, Disorder, CWR, and
     /// Loss once undone or a retransmission was lost): false if no
     /// loss is evident (nothing to retransmit)
-    fn alert_default(&mut self, f: u32, num_dupack: u32, flg: &mut u32) -> bool {
+    fn alert_default(
+        &mut self,
+        f: u32,
+        num_dupack: u32,
+        flg: &mut u32,
+        out: &mut super::cb::Out,
+    ) -> bool {
         if self.is_reno() {
             if f & flag::SND_UNA_ADVANCED != 0 {
                 self.reset_reno_sack();
@@ -911,6 +920,9 @@ impl TcpCb {
         self.identify_packet_loss(flg);
         if !self.time_to_recover() {
             self.try_to_open();
+            return false;
+        }
+        if self.mtup_failed(out) {
             return false;
         }
         self.enter_recovery();

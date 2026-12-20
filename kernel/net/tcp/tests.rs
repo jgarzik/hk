@@ -20,6 +20,7 @@ mod buf;
 mod drop;
 /// Passive Fast Open children (`fastopen.rs`)
 mod fastopen;
+mod mtup;
 mod req;
 mod tsq;
 

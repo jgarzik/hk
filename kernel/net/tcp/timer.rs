@@ -135,6 +135,9 @@ impl TcpCb {
             };
             expired = self.live.retransmits.get() >= retry_until + linear;
         } else {
+            if self.retransmits_timed_out(self.cfg.retries1, 0, now) {
+                self.mtu_probing();
+            }
             retry_until = self.cfg.retries2;
             if self.orphan {
                 let alive = self.rto_cur() < RTO_MAX;

@@ -198,7 +198,7 @@ impl TcpCb {
     }
 
     /// Option bytes the SACK blocks of the next segment take
-    fn sack_opt_len(&self) -> u32 {
+    pub(super) fn sack_opt_len(&self) -> u32 {
         let n = self.sack_blocks().n;
         if n == 0 {
             0

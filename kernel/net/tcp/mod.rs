@@ -60,6 +60,7 @@ pub mod info;
 pub mod input;
 pub mod mem;
 pub mod metrics;
+mod mtup;
 pub mod netns;
 pub mod output;
 pub mod recovery;
@@ -383,7 +384,14 @@ pub(super) fn cfg(net: &NetNamespace) -> Cfg {
         syn_retries: u32::from(s.tcp_syn_retries.load(Ordering::Relaxed)),
         syn_linear_timeouts: u32::from(s.tcp_syn_linear_timeouts.load(Ordering::Relaxed)),
         synack_retries: u32::from(s.tcp_synack_retries.load(Ordering::Relaxed)),
+        retries1: u32::from(s.tcp_retries1.load(Ordering::Relaxed)),
         retries2: u32::from(s.tcp_retries2.load(Ordering::Relaxed)),
+        mtu_probing: s.tcp_mtu_probing.load(Ordering::Relaxed),
+        base_mss: s.tcp_base_mss.load(Ordering::Relaxed).clamp(0, 65535) as u32,
+        min_snd_mss: s.tcp_min_snd_mss.load(Ordering::Relaxed).max(1) as u32,
+        mtu_probe_floor: s.tcp_mtu_probe_floor.load(Ordering::Relaxed).max(1) as u32,
+        probe_threshold: s.tcp_probe_threshold.load(Ordering::Relaxed),
+        probe_interval: s.tcp_probe_interval.load(Ordering::Relaxed).max(0) as u32,
         fin_timeout: secs(&s.tcp_fin_timeout),
         wscale: s.tcp_window_scaling.load(Ordering::Relaxed) != 0,
         ts: s.tcp_timestamps.load(Ordering::Relaxed),
@@ -2154,6 +2162,19 @@ impl TcpSock {
         let _ = s.timer_fired();
     }
 
+    /// The due work, by the sysctls as they are now: a connection that
+    /// hears nothing only runs from here, and changes such as
+    /// tcp_mtu_probing or tcp_retries2 are meant for it too
+    fn run_timers(&self, g: &mut Inner, now: u64, out: &mut Out) {
+        let mut c = cfg(&self.sk.net);
+        c.syn_retries = self.syncnt(&g.cb.opts);
+        if g.cb.opts.syncnt != 0 {
+            c.synack_retries = g.cb.opts.syncnt;
+        }
+        g.cb.cfg = c;
+        g.cb.on_timer(now, out);
+    }
+
     /// A timer fired (`ktimers/N`): the control block's due work runs
     /// now unless the socket is owned, else at the owner's release
     /// (Linux TCP_*_TIMER_DEFERRED); the timer's reference to the socket
@@ -2163,7 +2184,7 @@ impl TcpSock {
         match self.bh_get(&mut b) {
             Some(g) => {
                 let mut out = self.out();
-                g.cb.on_timer(now_ms(), &mut out);
+                self.run_timers(g, now_ms(), &mut out);
                 self.finish(g, &mut out);
                 true
             }
@@ -2217,7 +2238,7 @@ impl SockHooks<Inner> for TcpSock {
             g.cb.tsq_write(now, &mut out);
         }
         if flags & deferred::TIMER != 0 {
-            g.cb.on_timer(now, &mut out);
+            self.run_timers(g, now, &mut out);
         }
         if flags & deferred::MTU != 0 {
             self.mtu_reduced(g, self.mtu_info.load(Ordering::Relaxed), now, &mut out);

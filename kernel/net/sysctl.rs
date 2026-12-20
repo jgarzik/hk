@@ -73,6 +73,15 @@ pub struct NetSysctl {
     /// (0: never paused; Linux sysctl_tcp_fastopen_blackhole_timeout)
     pub tcp_fastopen_blackhole_timeout: AtomicI32,
     pub tcp_retries2: AtomicU8,
+    /// tcp_retries1: timeouts after which the path is suspected
+    pub tcp_retries1: AtomicU8,
+    /// Path MTU probing (`net/tcp/mtup.rs`); the interval in seconds
+    pub tcp_mtu_probing: AtomicU8,
+    pub tcp_base_mss: AtomicI32,
+    pub tcp_min_snd_mss: AtomicI32,
+    pub tcp_mtu_probe_floor: AtomicI32,
+    pub tcp_probe_threshold: AtomicI32,
+    pub tcp_probe_interval: AtomicI32,
     /// tcp_fin_timeout in seconds
     pub tcp_fin_timeout: AtomicI32,
     pub tcp_window_scaling: AtomicU8,
@@ -166,6 +175,13 @@ impl Default for NetSysctl {
             // Linux tcp_sk_init (since 5.14)
             tcp_fastopen_blackhole_timeout: AtomicI32::new(0),
             tcp_retries2: AtomicU8::new(15),
+            tcp_retries1: AtomicU8::new(3),
+            tcp_mtu_probing: AtomicU8::new(0),
+            tcp_base_mss: AtomicI32::new(1024),
+            tcp_min_snd_mss: AtomicI32::new(48),
+            tcp_mtu_probe_floor: AtomicI32::new(48),
+            tcp_probe_threshold: AtomicI32::new(8),
+            tcp_probe_interval: AtomicI32::new(600),
             tcp_fin_timeout: AtomicI32::new(60),
             tcp_window_scaling: AtomicU8::new(1),
             tcp_timestamps: AtomicU8::new(1),
@@ -818,6 +834,70 @@ pub static CTLS: &[NetCtl] = &[
                 Ok(())
             },
         }),
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_retries1",
+        mode: 0o644,
+        global: false,
+        show: |n| get_u8(n, |s| &s.tcp_retries1),
+        store: |n, v| set_u8(n, |s| &s.tcp_retries1, v),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_mtu_probing",
+        mode: 0o644,
+        global: false,
+        show: |n| get_u8(n, |s| &s.tcp_mtu_probing),
+        store: |n, v| set_u8(n, |s| &s.tcp_mtu_probing, v),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_base_mss",
+        mode: 0o644,
+        global: false,
+        show: |n| get_i32(n, |s| &s.tcp_base_mss),
+        store: |n, v| set_int(n, |s| &s.tcp_base_mss, v, i64::from(i32::MIN), INT_MAX),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_min_snd_mss",
+        mode: 0o644,
+        global: false,
+        show: |n| get_i32(n, |s| &s.tcp_min_snd_mss),
+        store: |n, v| set_int(n, |s| &s.tcp_min_snd_mss, v, 48, 65535),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_mtu_probe_floor",
+        mode: 0o644,
+        global: false,
+        show: |n| get_i32(n, |s| &s.tcp_mtu_probe_floor),
+        store: |n, v| set_int(n, |s| &s.tcp_mtu_probe_floor, v, 48, 65535),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_probe_threshold",
+        mode: 0o644,
+        global: false,
+        show: |n| get_i32(n, |s| &s.tcp_probe_threshold),
+        store: |n, v| {
+            set_int(
+                n,
+                |s| &s.tcp_probe_threshold,
+                v,
+                i64::from(i32::MIN),
+                INT_MAX,
+            )
+        },
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_probe_interval",
+        mode: 0o644,
+        global: false,
+        show: |n| get_i32(n, |s| &s.tcp_probe_interval),
+        store: |n, v| set_int(n, |s| &s.tcp_probe_interval, v, 0, 4_294_967),
+        text: None,
     },
     NetCtl {
         path: "net/ipv4/tcp_retries2",
