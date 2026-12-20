@@ -20,7 +20,7 @@ use hk_syscall::{
 };
 
 use crate::harness::{R, check, fail_why, pass, report_r};
-use crate::helpers::{host_mode, msleep, println, read_file, run_modprobe, skip};
+use crate::helpers::{host_mode, println, read_file, run_modprobe, skip, sleep_ms};
 use crate::proc::sysfs::each_entry;
 
 const DT_LNK: u8 = 10;
@@ -536,7 +536,7 @@ pub fn unload_ahci() -> i64 {
         if r != -EAGAIN {
             break;
         }
-        msleep(20);
+        sleep_ms(20);
         r = sys_delete_module(c"ahci", 0);
     }
     let _ = sys_delete_module(if host_mode() { c"libahci" } else { c"ata" }, 0);

@@ -13,7 +13,7 @@
 use super::Ring;
 use super::dio::{Buf, is_pat, open};
 use crate::harness::{R, check, report_r};
-use crate::helpers::msleep;
+use crate::helpers::sleep_ms;
 use crate::helpers::{BlkDev, find_blkdev};
 use hk_syscall::IoUringSqe;
 use hk_syscall::{
@@ -79,7 +79,7 @@ fn iopoll_exit(d: &BlkDev) -> R {
         if w == pid {
             return check(b"child status", st >> 8 == 0, i64::from(st >> 8));
         }
-        msleep(10);
+        sleep_ms(10);
     }
     sys_kill(pid, 9);
     check(b"child never exited", false, 0)

@@ -1,21 +1,46 @@
 //! Block devices and direct I/O tests
 
-pub mod ahci;
-pub mod bdev_excl;
-pub mod bufhead;
-pub mod dio;
-pub mod dio_alias;
-pub mod dio_bench;
-pub mod dio_nowait;
-pub mod dio_pin;
-pub mod dio_stack;
-pub mod dioalign;
-pub mod disk;
-pub mod dsync;
-pub mod limits;
-pub mod mmap_dirty;
-pub mod nvme;
-pub mod odirect;
-pub mod scsi;
-pub mod vfat_dio;
-pub mod writeback;
+mod ahci;
+mod bdev_excl;
+mod bufhead;
+pub(crate) mod dio;
+mod dio_alias;
+pub(crate) mod dio_bench;
+mod dio_nowait;
+mod dio_pin;
+mod dio_stack;
+mod dioalign;
+mod disk;
+pub(crate) mod dsync;
+mod limits;
+mod mmap_dirty;
+mod nvme;
+mod odirect;
+mod scsi;
+mod vfat_dio;
+mod writeback;
+
+pub fn run_tests() {
+    crate::harness::isolated(b"BLK", disk::run_tests);
+    limits::run_tests();
+    odirect::run_tests();
+    dioalign::run_tests();
+    dsync::run_tests();
+    bufhead::run_tests();
+    dio_pin::run_tests();
+    dio_alias::run_tests();
+    dio::run_tests();
+    vfat_dio::run_tests();
+    bdev_excl::run_tests();
+    dio_stack::run_tests();
+    mmap_dirty::run_tests();
+    dio_nowait::run_tests();
+    writeback::run_tests();
+    dio_bench::run_tests();
+}
+
+pub fn drivers() {
+    ahci::run_tests();
+    scsi::run_tests();
+    nvme::run_tests();
+}

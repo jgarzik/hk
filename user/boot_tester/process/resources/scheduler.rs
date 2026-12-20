@@ -1,0 +1,358 @@
+//! CPU placement, priority, policy and affinity
+
+use crate::harness::{R, check, fail_num, pass, report_r};
+use crate::helpers::{print, print_num, println};
+use crate::path::Path;
+use hk_syscall::{
+    IOPRIO_CLASS_BE, IOPRIO_WHO_PROCESS, PRIO_PROCESS, SCHED_NORMAL, SchedParam, Timespec,
+    ioprio_prio_value, sys_exit, sys_fork, sys_getcpu, sys_getppid, sys_getpriority,
+    sys_ioprio_get, sys_ioprio_set, sys_sched_getaffinity, sys_sched_getparam,
+    sys_sched_getscheduler, sys_sched_rr_get_interval, sys_sched_setaffinity, sys_setpriority,
+    sys_setresgid, sys_setresuid, sys_wait4,
+};
+
+pub fn run_tests() {
+    test_getcpu();
+    test_getcpu_null();
+    test_getpriority();
+    test_setpriority();
+    test_setpriority_perm();
+    test_getpriority_esrch();
+    test_sched_getscheduler();
+    test_sched_getparam();
+    test_sched_getaffinity();
+    test_sched_setaffinity();
+    test_sched_rr_get_interval();
+    test_sched_getscheduler_esrch();
+    test_ioprio_get_set();
+    report_r(b"IOPRIO_NONE_LEVEL", ioprio_none_level());
+}
+
+/// getcpu syscall - get CPU and NUMA node
+fn test_getcpu() {
+    let mut cpu: u32 = 0xFFFFFFFF;
+    let mut node: u32 = 0xFFFFFFFF;
+
+    // Test with both pointers
+    let ret = sys_getcpu(Some(&mut cpu), Some(&mut node));
+    // The node is the one whose cpulist holds the cpu
+    if ret == 0 && cpu_in_node(cpu, node) {
+        pass(b"GETCPU");
+    } else {
+        print(b"GETCPU:FAIL ret=");
+        print_num(ret);
+        print(b" cpu=");
+        print_num(i64::from(cpu));
+        print(b" node=");
+        print_num(i64::from(node));
+        println(b"");
+    }
+}
+
+/// `cpu` is in /sys/devices/system/node/node<node>/cpulist ("0-1,4")
+fn cpu_in_node(cpu: u32, node: u32) -> bool {
+    let path: Path = Path::new()
+        .with(b"/sys/devices/system/node/node")
+        .with(node)
+        .with(b"/cpulist");
+    let mut buf = [0u8; 256];
+    let r = crate::helpers::read_file(&path, &mut buf);
+    if r <= 0 {
+        return false;
+    }
+    let num = |s: &[u8]| s.iter().fold(0u32, |v, c| v * 10 + u32::from(c - b'0'));
+    buf[..r as usize]
+        .split(|&c| c == b',' || c == b'\n')
+        .filter(|t| !t.is_empty())
+        .any(|t| match t.iter().position(|&c| c == b'-') {
+            Some(d) => (num(&t[..d])..=num(&t[d + 1..])).contains(&cpu),
+            None => num(t) == cpu,
+        })
+}
+
+/// getcpu syscall with NULL pointers
+fn test_getcpu_null() {
+    // Test with NULL pointers (should succeed per Linux API)
+    let ret = sys_getcpu(None, None);
+    if ret == 0 {
+        pass(b"GETCPU_NULL");
+    } else {
+        fail_num(b"GETCPU_NULL:FAIL ret=", ret);
+    }
+}
+
+/// getpriority syscall - get current process priority
+fn test_getpriority() {
+    // Get priority of current process (who=0 means self)
+    let prio = sys_getpriority(PRIO_PROCESS, 0);
+    print(b"getpriority(PRIO_PROCESS, 0) = ");
+    print_num(prio);
+
+    // getpriority returns 20 - nice, where nice is 0 for default priority
+    // So default priority returns 20
+    // Allow range 1-40 which is valid for any nice value
+    if prio > 0 && prio <= 40 {
+        pass(b"GETPRIORITY");
+    } else {
+        println(b"GETPRIORITY:FAIL");
+    }
+}
+
+/// setpriority syscall - lower process priority (should succeed)
+fn test_setpriority() {
+    // First get current priority
+    let old_prio = sys_getpriority(PRIO_PROCESS, 0);
+    print(b"Old priority: ");
+    print_num(old_prio);
+
+    // Set to nice 5 (lower priority than default)
+    // This should always succeed since we're lowering priority
+    let ret = sys_setpriority(PRIO_PROCESS, 0, 5);
+    if ret != 0 {
+        print(b"setpriority failed: ");
+        print_num(ret);
+        println(b"SETPRIORITY:FAIL");
+        return;
+    }
+
+    // Verify it changed - nice 5 -> getpriority returns 20 - 5 = 15
+    let new_prio = sys_getpriority(PRIO_PROCESS, 0);
+    print(b"New priority: ");
+    print_num(new_prio);
+
+    if new_prio == 15 {
+        pass(b"SETPRIORITY");
+    } else {
+        print(b"Expected 15, got ");
+        print_num(new_prio);
+        println(b"SETPRIORITY:FAIL");
+    }
+}
+
+/// SETPRIORITY_PERM: an unprivileged caller (uid 1000) may not renice
+/// another user's process (EPERM), may raise its own nice value, and may
+/// not lower it beyond RLIMIT_NICE (0 by default: EACCES), as in Linux
+/// set_one_prio
+fn test_setpriority_perm() {
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_setresgid(1000, 1000, 1000);
+        sys_setresuid(1000, 1000, 1000);
+        let mut bad = 0;
+        if sys_setpriority(PRIO_PROCESS, sys_getppid() as u64, 10) != -1 {
+            bad |= 1;
+        }
+        if sys_setpriority(PRIO_PROCESS, 0, 19) != 0 {
+            bad |= 2;
+        }
+        if sys_setpriority(PRIO_PROCESS, 0, 18) != -13 {
+            bad |= 4;
+        }
+        sys_exit(bad);
+    }
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    if st == 0 {
+        pass(b"SETPRIORITY_PERM");
+    } else {
+        fail_num(b"SETPRIORITY_PERM:FAIL status ", i64::from(st));
+    }
+}
+
+/// getpriority with invalid PID returns ESRCH
+fn test_getpriority_esrch() {
+    // Try to get priority of non-existent process
+    let prio = sys_getpriority(PRIO_PROCESS, 99999);
+    print(b"getpriority(PRIO_PROCESS, 99999) = ");
+    print_num(prio);
+
+    if prio == -3 {
+        // -ESRCH
+        pass(b"GETPRIORITY_ESRCH");
+    } else {
+        println(b"GETPRIORITY_ESRCH:FAIL");
+    }
+}
+
+/// sched_getscheduler syscall - get scheduling policy
+#[inline(never)]
+fn test_sched_getscheduler() {
+    // Get policy of current process (pid=0 means self)
+    let policy = sys_sched_getscheduler(0);
+    print(b"sched_getscheduler(0) = ");
+    print_num(policy);
+
+    // Default policy should be SCHED_NORMAL (0)
+    if policy == i64::from(SCHED_NORMAL) {
+        pass(b"SCHED_GETSCHEDULER");
+    } else if policy < 0 {
+        fail_num(b"SCHED_GETSCHEDULER:FAIL errno=", -policy);
+    } else {
+        println(b"SCHED_GETSCHEDULER:FAIL unexpected policy");
+    }
+}
+
+/// sched_getparam syscall - get scheduling parameters
+#[inline(never)]
+fn test_sched_getparam() {
+    let mut param = SchedParam { sched_priority: -1 };
+
+    // Get params of current process (pid=0 means self)
+    let ret = sys_sched_getparam(0, &mut param);
+    print(b"sched_getparam(0) = ");
+    print_num(ret);
+    print(b", priority=");
+    print_num(i64::from(param.sched_priority));
+
+    // For SCHED_NORMAL, priority should be 0
+    if ret == 0 && param.sched_priority == 0 {
+        pass(b"SCHED_GETPARAM");
+    } else if ret < 0 {
+        fail_num(b"SCHED_GETPARAM:FAIL errno=", -ret);
+    } else {
+        println(b"SCHED_GETPARAM:FAIL unexpected priority");
+    }
+}
+
+/// sched_getaffinity syscall - get CPU affinity mask
+#[inline(never)]
+fn test_sched_getaffinity() {
+    let mut mask: u64 = 0;
+
+    // Get affinity of current process (pid=0 means self)
+    let ret = sys_sched_getaffinity(0, &mut mask);
+    print(b"sched_getaffinity(0) = ");
+    print_num(ret);
+    print(b", mask=");
+    print_num(mask as i64);
+
+    // Should return 8 (size of mask) and mask should have at least one CPU
+    if ret == 8 && mask != 0 {
+        pass(b"SCHED_GETAFFINITY");
+    } else if ret < 0 {
+        fail_num(b"SCHED_GETAFFINITY:FAIL errno=", -ret);
+    } else {
+        println(b"SCHED_GETAFFINITY:FAIL");
+    }
+}
+
+/// sched_setaffinity syscall - set CPU affinity mask
+#[inline(never)]
+fn test_sched_setaffinity() {
+    // First get current affinity
+    let mut original_mask: u64 = 0;
+    let get_ret = sys_sched_getaffinity(0, &mut original_mask);
+    if get_ret < 0 {
+        fail_num(b"SCHED_SETAFFINITY:FAIL getaffinity errno=", -get_ret);
+        return;
+    }
+
+    // Set affinity to CPU 0 only
+    let new_mask: u64 = 1;
+    let set_ret = sys_sched_setaffinity(0, &new_mask);
+    if set_ret != 0 {
+        fail_num(b"SCHED_SETAFFINITY:FAIL setaffinity errno=", -set_ret);
+        return;
+    }
+
+    // Verify it changed
+    let mut verify_mask: u64 = 0;
+    let verify_ret = sys_sched_getaffinity(0, &mut verify_mask);
+    if verify_ret < 0 || verify_mask != 1 {
+        println(b"SCHED_SETAFFINITY:FAIL verification");
+        // Restore original
+        sys_sched_setaffinity(0, &original_mask);
+        return;
+    }
+
+    // Restore original affinity
+    sys_sched_setaffinity(0, &original_mask);
+    pass(b"SCHED_SETAFFINITY");
+}
+
+/// sched_rr_get_interval syscall - get round-robin time quantum
+#[inline(never)]
+fn test_sched_rr_get_interval() {
+    let mut ts = Timespec {
+        tv_sec: -1,
+        tv_nsec: -1,
+    };
+
+    // Get interval for current process (should return 0 for SCHED_NORMAL)
+    let ret = sys_sched_rr_get_interval(0, &mut ts);
+    print(b"sched_rr_get_interval(0) = ");
+    print_num(ret);
+    print(b", sec=");
+    print_num(ts.tv_sec);
+    print(b", nsec=");
+    print_num(ts.tv_nsec);
+
+    // For SCHED_NORMAL, the slice is 0 or the CFS/EEVDF slice
+    // (Linux kernel/sched/fair.c get_rr_interval_fair), e.g. a few ms
+    if ret == 0 && ts.tv_sec == 0 && (0..1_000_000_000).contains(&ts.tv_nsec) {
+        pass(b"SCHED_RR_GET_INTERVAL");
+    } else if ret < 0 {
+        fail_num(b"SCHED_RR_GET_INTERVAL:FAIL errno=", -ret);
+    } else {
+        println(b"SCHED_RR_GET_INTERVAL:FAIL unexpected interval");
+    }
+}
+
+/// sched_getscheduler with invalid PID returns ESRCH
+#[inline(never)]
+fn test_sched_getscheduler_esrch() {
+    // Try to get scheduler of non-existent process
+    let ret = sys_sched_getscheduler(99999);
+    print(b"sched_getscheduler(99999) = ");
+    print_num(ret);
+
+    if ret == -3 {
+        // -ESRCH
+        pass(b"SCHED_GETSCHEDULER_ESRCH");
+    } else {
+        println(b"SCHED_GETSCHEDULER_ESRCH:FAIL");
+    }
+}
+
+/// ioprio_get/ioprio_set syscalls
+#[inline(never)]
+fn test_ioprio_get_set() {
+    // Set I/O priority to IOPRIO_CLASS_BE with level 4
+    let prio = ioprio_prio_value(IOPRIO_CLASS_BE, 4);
+    let ret = sys_ioprio_set(IOPRIO_WHO_PROCESS, 0, prio as i32);
+    if ret < 0 {
+        fail_num(b"IOPRIO:FAIL set ret=", ret);
+        return;
+    }
+
+    // Get I/O priority back
+    let got = sys_ioprio_get(IOPRIO_WHO_PROCESS, 0);
+    if got < 0 {
+        fail_num(b"IOPRIO:FAIL get ret=", got);
+        return;
+    }
+
+    // Verify it matches
+    if got == i64::from(prio) {
+        pass(b"IOPRIO");
+    } else {
+        print(b"IOPRIO:FAIL expected ");
+        print_num(i64::from(prio));
+        print(b" got ");
+        print_num(got);
+        println(b"");
+    }
+}
+
+/// IOPRIO_CLASS_NONE: a nonzero level is EINVAL, hint bits (above the
+/// level) are not (Linux ioprio_check_cap checks IOPRIO_PRIO_LEVEL)
+fn ioprio_none_level() -> R {
+    let old = sys_ioprio_get(IOPRIO_WHO_PROCESS, 0);
+    check(b"get", old >= 0, old)?;
+    let r = sys_ioprio_set(IOPRIO_WHO_PROCESS, 0, 1);
+    check(b"NONE level 1", r == -22, r)?;
+    let r = sys_ioprio_set(IOPRIO_WHO_PROCESS, 0, 1 << 3);
+    check(b"NONE with a hint", r == 0, r)?;
+    let r = sys_ioprio_set(IOPRIO_WHO_PROCESS, 0, old as i32);
+    check(b"restore", r == 0, r)
+}

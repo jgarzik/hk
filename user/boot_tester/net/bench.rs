@@ -18,12 +18,12 @@ use hk_syscall::{
 };
 
 use crate::blk::dio_bench::{now_ns, wanted};
-use crate::helpers::{msleep, print, print_num, println, read_file};
+use crate::helpers::{print, print_num, println, read_file, sleep_ms};
+use crate::net::device::vdev::{create_veth_req, get_link_by_name};
+use crate::net::netlink::rtnl_ack::in_netns;
 use crate::net::nl::*;
-use crate::net::rtnl_ack::in_netns;
 use crate::net::sk::*;
-use crate::net::tcp_xfer::{accept, listener, set_timeo, wait_child};
-use crate::net::vdev::{create_veth_req, get_link_by_name};
+use crate::net::tcp::xfer::{accept, listener, set_timeo, wait_child};
 
 const ECHO: [u8; 4] = [10, 0, 2, 100];
 const SIGKILL: u32 = 9;
@@ -132,7 +132,7 @@ fn dial(ip: [u8; 4], port: u16) -> Option<i32> {
             return Some(c);
         }
         close(c);
-        msleep(20);
+        sleep_ms(20);
     }
     None
 }

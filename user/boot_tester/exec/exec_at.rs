@@ -16,7 +16,7 @@
 
 use crate::harness::verdict_detail;
 use crate::net::sk::recv_msg;
-use crate::net::unix::{got_fds, send_fds};
+use crate::net::unix::stream::{got_fds, send_fds};
 use core::ffi::CStr;
 use hk_syscall::{
     AF_UNIX, CLONE_NEWNS, O_CREAT, O_DIRECTORY, O_RDONLY, O_WRONLY, SOCK_STREAM, sys_close,
@@ -35,6 +35,7 @@ const EACCES: i64 = 13;
 const MS_NOEXEC: u64 = 8;
 
 pub fn run_tests() {
+    execveat();
     let bb = sys_open(c"/bin/busybox", O_RDONLY, 0) as i32;
     let bin = sys_open(c"/bin", O_RDONLY | O_DIRECTORY, 0) as i32;
     if bb < 0 || bin < 0 {
@@ -128,4 +129,19 @@ fn check(name: &[u8], dirfd: i32, path: &CStr, flags: i32, errno: i64) {
     }
     let code = if st & 0x7f == 0 { (st >> 8) & 0xff } else { -1 };
     verdict_detail(name, i64::from(code) == errno, i64::from(code));
+}
+
+fn execveat() {
+    let pid = sys_fork();
+    if pid == 0 {
+        let argv = [c"true"];
+        let r = sys_execveat(AT_FDCWD, c"/bin/busybox", &argv, &[], 0);
+        sys_exit((-r) as u64 & 0x7f | 0x80);
+    }
+    let mut st = 0i32;
+    if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid {
+        verdict_detail(b"GEN_EXECVEAT", false, pid);
+        return;
+    }
+    verdict_detail(b"GEN_EXECVEAT", st == 0, i64::from(st));
 }

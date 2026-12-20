@@ -11,7 +11,7 @@
 
 use crate::harness::T;
 use crate::helpers::read_file;
-use crate::mm::mm_life::meminfo;
+use crate::mm::reclaim::lifetime::meminfo;
 use hk_syscall::Space;
 use hk_syscall::{IPC_CREAT, Out, Shmctl, shm, sys_shmctl, sys_shmget};
 

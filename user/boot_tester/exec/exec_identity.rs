@@ -5,8 +5,6 @@
 //! (would_dump): an execute-only program cannot be attached to or read
 //! through /proc by its own uid
 
-use crate::harness::fail_num;
-use crate::helpers::{print, println};
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
@@ -19,29 +17,29 @@ use hk_syscall::{
 const UID: u32 = 1000;
 
 pub fn run_tests() {
-    report(b"COMM_EXEC", in_child(|| exec(c"comm")), 0);
-    report(b"COMM_FORK", in_child(comm_fork), 0);
-    report(b"DUMPABLE_FORK", in_child(dumpable_fork), 0);
+    report_exit(b"COMM_EXEC", in_child(|| exec(c"comm")), 0);
+    report_exit(b"COMM_FORK", in_child(comm_fork), 0);
+    report_exit(b"DUMPABLE_FORK", in_child(dumpable_fork), 0);
     // exec of a plain file with all ids equal: dumpable (1) again
-    report(b"DUMPABLE_EXEC", in_child(dumpable_exec), 1);
+    report_exit(b"DUMPABLE_EXEC", in_child(dumpable_exec), 1);
     // euid differs from the real uid: stays non-dumpable (0)
-    report(b"DUMPABLE_EXEC_EUID", in_child(dumpable_exec_euid), 0);
+    report_exit(b"DUMPABLE_EXEC_EUID", in_child(dumpable_exec_euid), 0);
     // An image its uid may read is open to it; an execute-only one not
     let bin = c"/bin/boot_tester2";
     let ok = copy(bin, XONLY, 0o711) && copy(bin, READ, 0o755);
     if ok {
-        report(b"DUMPABLE_EXEC_READABLE", in_child(|| probe_exec(READ)), 0);
-        report(b"DUMPABLE_EXEC_XONLY", in_child(|| probe_exec(XONLY)), 1);
+        report_exit(b"DUMPABLE_EXEC_READABLE", in_child(|| probe_exec(READ)), 0);
+        report_exit(b"DUMPABLE_EXEC_XONLY", in_child(|| probe_exec(XONLY)), 1);
     } else {
-        report(b"DUMPABLE_EXEC_COPY", 1 << 8, 0);
+        report_exit(b"DUMPABLE_EXEC_COPY", 1 << 8, 0);
     }
     sys_unlink(XONLY);
     sys_unlink(READ);
     // A failed exec changes neither; a good one makes it dumpable (1)
     if write_bad_elf() {
-        report(b"EXEC_BAD_KEEPS_IDENTITY", in_child(fail_then_exec), 1);
+        report_exit(b"EXEC_BAD_KEEPS_IDENTITY", in_child(fail_then_exec), 1);
     } else {
-        report(b"EXEC_BAD_ELF_WRITE", 1 << 8, 0);
+        report_exit(b"EXEC_BAD_ELF_WRITE", 1 << 8, 0);
     }
     sys_unlink(BAD);
 }
@@ -152,14 +150,7 @@ pub fn proc_path(pid: i64, what: &[u8]) -> Path {
     Path::new().with(b"/proc/").with(pid).with(b"/").with(what)
 }
 
-fn report(name: &[u8], st: i32, want: i32) {
-    print(name);
-    if st & 0x7f == 0 && (st >> 8) & 0xff == want {
-        println(b":OK");
-    } else {
-        fail_num(b":FAIL status ", i64::from(st));
-    }
-}
+use crate::harness::report_exit;
 
 /// Wait status of a child running `f`
 fn in_child(f: fn() -> !) -> i32 {

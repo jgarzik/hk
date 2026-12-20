@@ -88,13 +88,7 @@ fn now_ms() -> u64 {
     ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
 }
 
-fn sleep_ms(ms: u64) {
-    let req = Timespec {
-        tv_sec: (ms / 1000) as i64,
-        tv_nsec: ((ms % 1000) * 1_000_000) as i64,
-    };
-    sys_nanosleep(&req, None);
-}
+use crate::helpers::sleep_ms;
 
 /// Handler bookkeeping (per process: each forked child has its own copy)
 static HANDLER_RUNS: AtomicU32 = AtomicU32::new(0);
@@ -717,7 +711,7 @@ fn test_user_fault_kills() {
 /// A user pointer into the kernel half (the direct map of the kernel
 /// image on hk) must fail with EFAULT (access_ok), not read kernel memory
 fn test_kernel_pointer_efault() {
-    const KADDR: u64 = crate::mm::layout::KERNEL_ADDR;
+    const KADDR: u64 = crate::mm::mapping::layout::KERNEL_ADDR;
     let mut fds = [0i32; 2];
     if sys_pipe(&mut fds) != 0 {
         println(b"UACCESS_KERNEL_PTR_EFAULT:FAIL pipe");

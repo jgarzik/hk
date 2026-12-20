@@ -32,7 +32,7 @@
 //!   compat_cmd, compat_enoent and compat_fstype misses in `trace`
 
 use crate::harness::{R, check, report_r};
-use crate::helpers::{host_mode, linux_at_least, msleep, read_file, skip};
+use crate::helpers::{host_mode, linux_at_least, read_file, skip, sleep_ms};
 use crate::proc::sysfs::each_entry;
 use core::ffi::CStr;
 use hk_syscall::{
@@ -272,7 +272,7 @@ fn entries_soon() -> u64 {
         {
             return n;
         }
-        msleep(50);
+        sleep_ms(50);
     }
     0
 }
@@ -308,10 +308,10 @@ fn events() -> R {
     check(b"event reads 0 again", reads(EV, b"0\n"), 0)?;
     check(b"system off", reads(SYS, b"0\n"), 0)?;
     if !host_mode() {
-        msleep(100);
+        sleep_ms(100);
         truncate();
         xhci_work();
-        msleep(300);
+        sleep_ms(300);
         let e = entries();
         check(
             b"none once off",

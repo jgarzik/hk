@@ -14,7 +14,7 @@ use crate::net::nl::{
     AF_INET, IFA_LOCAL, Nl, RT_TABLE_MAIN, RTA_GATEWAY, RTA_OIF, RTM_GETADDR, RTM_GETROUTE,
     RTM_NEWADDR, RTM_NEWROUTE, Req, addr as nl_addr, ifaddr, net_setup_eth0, rtmsg,
 };
-use crate::net::packet::{ETH_P_IP, bound};
+use crate::net::packet::raw::{ETH_P_IP, bound};
 use core::ffi::CStr;
 use hk_syscall::{
     O_CLOEXEC, POLLIN, PollFd, SIGKILL, SOCK_DGRAM, SOCK_NONBLOCK, sys_close, sys_dup3, sys_execve,
@@ -528,7 +528,7 @@ fn test_nc_lo() {
         if client.ok() {
             break;
         }
-        crate::net::nl::msleep(100);
+        crate::helpers::sleep_ms(100);
         client = bb_input(&[c"nc", c"127.0.0.1", c"5577"], b"over lo\n", 10_000);
     }
     let s = finish(server, 10_000);
@@ -558,7 +558,7 @@ fn wait_listen(port: u16) -> bool {
                 return true;
             }
         }
-        crate::net::nl::msleep(100);
+        crate::helpers::sleep_ms(100);
     }
     false
 }

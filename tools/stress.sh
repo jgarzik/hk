@@ -45,15 +45,15 @@ for a in $ARCHS; do
     ref=$OUT/reference_$a
     mkdir -p "$ref"
     echo "stress: Debian reference $arch"
-    if ! tools/debian-root.sh "$arch" >"$ref/root.out" 2>&1; then
+    if ! tools/debian/root.sh "$arch" >"$ref/root.out" 2>&1; then
         tail -30 "$ref/root.out"
         exit 1
     fi
     images[$a]=$(readlink -f "target/debian/debian-$arch.cpio")
     linux_log="$ref/serial-linux-$arch-full.log"
     if ! DEBIAN_RUN_DIR="$ref" DEBIAN_BASE_CPIO="${images[$a]}" \
-        tools/debian-boot.sh --kernel linux --arch "$arch" --mode full >"$ref/boot.out" 2>&1 ||
-        ! python3 tools/debian-diff.py --reference "$linux_log"; then
+        tools/debian/boot.sh --kernel linux --arch "$arch" --mode full >"$ref/boot.out" 2>&1 ||
+        ! python3 tools/debian/diff.py --reference "$linux_log"; then
         echo "STRESS-FAILED: Debian reference ($ref)"
         exit 1
     fi
@@ -67,8 +67,8 @@ boot() {
     QEMU_LOG_DIR=$dir make --no-print-directory "$target" NOBUILD=1 > "$dir/make.out" 2>&1
     local rc=$? arch=${deb_arch[$1]}
     if ! DEBIAN_RUN_DIR="$dir" DEBIAN_BASE_CPIO="${images[$1]}" \
-        tools/debian-boot.sh --kernel hk --arch "$arch" --mode full >"$dir/debian.out" 2>&1 ||
-        ! python3 tools/debian-diff.py --full \
+        tools/debian/boot.sh --kernel hk --arch "$arch" --mode full >"$dir/debian.out" 2>&1 ||
+        ! python3 tools/debian/diff.py --full \
             "$OUT/reference_$1/serial-linux-$arch-full.log" \
             "$dir/serial-hk-$arch-full.log" >>"$dir/debian.out" 2>&1; then
         rc=1

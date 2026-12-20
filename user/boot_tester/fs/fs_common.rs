@@ -32,7 +32,7 @@ fn test_getdents(prefix: &CStr, fs_name: &[u8]) {
         name[i] = b;
         i += 1;
     }
-    crate::fs::dirents::check_dir(prefix, &name[..i], 40);
+    crate::fs::paths::dirents::check_dir(prefix, &name[..i], 40);
 }
 
 /// Print test marker in format: "{FS_NAME}_{TEST_NAME}:OK" or ":FAIL"

@@ -18,11 +18,11 @@ use hk_syscall::{SigAction, SigInfo};
 
 use super::Ring;
 use crate::harness::{R, check, report_r};
-use crate::helpers::msleep;
+use crate::helpers::sleep_ms;
 use hk_syscall::{
     CLOCK_MONOTONIC, IORING_ENTER_EXT_ARG, IORING_ENTER_GETEVENTS, IORING_OP_NOP, ITIMER_REAL,
     ITimerVal, SA_RESTORER, SA_SIGINFO, SIGALRM, Timespec, Timeval, sys_clock_gettime, sys_exit,
-    sys_fork, sys_rt_sigaction, sys_setitimer, sys_wait4,
+    sys_fork, sys_rt_sigaction, sys_setitimer,
 };
 
 const EINTR: i64 = -4;
@@ -74,17 +74,14 @@ fn ring() -> Result<Ring, (&'static [u8], i64)> {
     Ring::simple(4).map_err(|e| (&b"ring setup/mmap"[..], e))
 }
 
-fn reap(pid: i64) {
-    let mut st = 0;
-    sys_wait4(pid, Some(&mut st), 0, None);
-}
+use crate::helpers::wait_child;
 
 fn wake() -> R {
     let mut r = ring()?;
     let pid = sys_fork();
     if pid == 0 {
         // The child's copy of the ring maps the same pages
-        msleep(50);
+        sleep_ms(50);
         r.push(IoUringSqe::new(IORING_OP_NOP, -1, 42));
         r.enter(1, 0, 0);
         sys_exit(0);
@@ -92,7 +89,7 @@ fn wake() -> R {
     check(b"fork", pid > 0, pid)?;
     let n = r.enter(0, 1, IORING_ENTER_GETEVENTS);
     let got = r.pop();
-    reap(pid);
+    wait_child(pid);
     check(b"enter", n == 0, n)?;
     let c = got.ok_or((&b"returned with no cqe"[..], 0))?;
     check(b"user_data", c.user_data == 42, c.user_data as i64)

@@ -1113,12 +1113,24 @@ fn vfat_evict_writeback() {
     }
     let w = sys_pwrite64(fd, &pat, 0);
     sys_close(fd as u64);
-    drop_caches();
+    // Evict directly. Running the cache-accounting suite here would
+    // fsync a second file on this volume before testing writeback.
+    let dropped = drop_caches_write(b"3\n");
     let mut back = [0u8; 8192];
     let n = read_file(f, &mut back);
     sys_unlink(f);
     let ok = w == pat.len() as i64 && n == pat.len() as i64 && back == pat;
-    verdict(b"VFAT_EVICT_WRITEBACK", ok, if w != 8192 { w } else { n });
+    verdict(
+        b"VFAT_EVICT_WRITEBACK",
+        dropped == 2 && ok,
+        if dropped != 2 {
+            dropped
+        } else if w != 8192 {
+            w
+        } else {
+            n
+        },
+    );
 }
 
 /// Two mounts of vda1 share one superblock (Linux get_tree_bdev:

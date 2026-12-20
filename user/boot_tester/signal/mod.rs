@@ -1,17 +1,16 @@
 //! Signal, ptrace and seccomp tests
 
-pub mod fault_signals;
-pub mod fork_delay;
-pub mod jobctl;
-pub mod ptrace_access;
-pub mod ptrace_event;
-pub mod ptrace_exit;
-pub mod ptrace_listen;
-pub mod ptrace_stop;
-pub mod seccomp;
-pub mod sigaltstack;
-pub mod sigmask;
-pub mod signalfd;
-pub mod signals;
-pub mod signo;
-pub mod sigqueue;
+pub(crate) mod delivery;
+pub(crate) mod jobctl;
+pub(crate) mod ptrace;
+pub(crate) mod seccomp;
+
+pub fn run_tests() {
+    delivery::run_tests();
+}
+
+pub fn tracing() {
+    ptrace::tracing();
+    crate::harness::isolated(b"SECCOMP", seccomp::run_tests);
+    jobctl::run_tests();
+}

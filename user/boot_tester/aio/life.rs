@@ -19,7 +19,7 @@
 
 use super::*;
 use crate::harness::{R, check, report_r};
-use crate::helpers::{BlkDev, find_blkdev, linux_at_least, msleep};
+use crate::helpers::{BlkDev, find_blkdev, linux_at_least, sleep_ms};
 use crate::uring::dio::{Buf, is_pat, open};
 use core::ffi::CStr;
 use hk_syscall::Space;
@@ -120,7 +120,7 @@ fn close_inflight(d: &BlkDev) -> R {
         if got == 0 {
             break;
         }
-        msleep(5);
+        sleep_ms(5);
     }
     sys_close(fd2 as u64);
     check(b"file released (flock free)", got == 0, got)
@@ -156,7 +156,7 @@ fn exit(d: &BlkDev) -> R {
             let nr = sysctl(b"aio-nr");
             return check(b"aio-nr back", nr == base, nr);
         }
-        msleep(10);
+        sleep_ms(10);
     }
     sys_kill(pid, 9);
     sys_wait4(pid, Some(&mut st), 0, None);

@@ -20,7 +20,6 @@
 //! - KMSG_NUMA_CPUS (hk): the boot topology lines list every online CPU
 //!   in some node (printed after the CPUs came up)
 
-use crate::helpers::{print, print_num, println};
 use hk_syscall::Anon;
 use hk_syscall::{
     O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY, sys_close, sys_exit, sys_fork, sys_lseek, sys_open,
@@ -44,7 +43,7 @@ const TEXT: &[u8] = b"hk kmsg test record 4711";
 pub fn run_tests() {
     let fd = sys_open(c"/dev/kmsg", O_RDWR | O_NONBLOCK, 0) as i32;
     if fd < 0 {
-        report(b"KMSG_WRITE_READ", b"open", i64::from(fd));
+        report_error(b"KMSG_WRITE_READ", b"open", i64::from(fd));
         return;
     }
     write_read(fd);
@@ -64,7 +63,7 @@ fn syslog_partial() {
     // Read what is unread (READ waits only when nothing is)
     while sys_syslog(SYSLOG_ACTION_SIZE_UNREAD, None::<&mut [u8]>) > 0 {
         if sys_syslog(SYSLOG_ACTION_READ, &mut *big) <= 0 {
-            return report(n, b"drain", 0);
+            return report_error(n, b"drain", 0);
         }
     }
     let line = b"<6>hk kmsg partial record 0815\n";
@@ -72,18 +71,18 @@ fn syslog_partial() {
     let w = sys_write(fd as u64, line);
     sys_close(fd as u64);
     if w != line.len() as i64 {
-        return report(n, b"write", w);
+        return report_error(n, b"write", w);
     }
     let mut head = [0u8; 16];
     let a = sys_syslog(SYSLOG_ACTION_READ, &mut head);
     if a != 16 || head[0] != b'<' {
-        return report(n, b"short read", a);
+        return report_error(n, b"short read", a);
     }
     let b = sys_syslog(SYSLOG_ACTION_READ, &mut *big);
     if b <= 0 || !find(&big[..b as usize], b"hk kmsg partial record 0815\n") {
-        return report(n, b"rest", b);
+        return report_error(n, b"rest", b);
     }
-    report(n, b"", 0);
+    report_error(n, b"", 0);
 }
 
 /// As nobody, in a child: exit status is the first failed step
@@ -121,25 +120,14 @@ fn restrict() {
     } else {
         100
     };
-    report(
+    report_error(
         b"KMSG_RESTRICT",
         if step == 0 { b"" } else { b"step" },
         i64::from(step),
     );
 }
 
-fn report(name: &[u8], why: &[u8], detail: i64) {
-    print(name);
-    if why.is_empty() {
-        println(b":OK");
-    } else {
-        print(b":FAIL ");
-        print(why);
-        print(b" ");
-        print_num(detail);
-        println(b"");
-    }
-}
+use crate::harness::report_error;
 
 fn find(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
@@ -148,7 +136,7 @@ fn find(hay: &[u8], needle: &[u8]) -> bool {
 fn write_read(fd: i32) {
     let n = b"KMSG_WRITE_READ";
     if sys_lseek(fd, 0, SEEK_END) != 0 {
-        return report(n, b"seek end", 0);
+        return report_error(n, b"seek end", 0);
     }
     let mut msg = [0u8; 64];
     msg[..3].copy_from_slice(b"<5>");
@@ -159,12 +147,12 @@ fn write_read(fd: i32) {
     let len = 4 + TEXT.len();
     let w = sys_write(fd as u64, &msg[..len]);
     if w != len as i64 {
-        return report(n, b"write", w);
+        return report_error(n, b"write", w);
     }
     let mut buf = [0u8; 512];
     let r = sys_read(fd as u64, &mut buf);
     if r <= 0 {
-        return report(n, b"read", r);
+        return report_error(n, b"read", r);
     }
     let rec = &buf[..r as usize];
     let mut tail = [0u8; 64];
@@ -172,13 +160,13 @@ fn write_read(fd: i32) {
     tail[1..1 + TEXT.len()].copy_from_slice(TEXT);
     tail[1 + TEXT.len()] = b'\n';
     if !rec.starts_with(b"13,") || !rec.ends_with(&tail[..TEXT.len() + 2]) {
-        return report(n, b"record", r);
+        return report_error(n, b"record", r);
     }
     let again = sys_read(fd as u64, &mut buf);
     if again != EAGAIN {
-        return report(n, b"not EAGAIN at end", again);
+        return report_error(n, b"not EAGAIN at end", again);
     }
-    report(n, b"", 0);
+    report_error(n, b"", 0);
 }
 
 fn facility(fd: i32) {
@@ -186,35 +174,35 @@ fn facility(fd: i32) {
     sys_lseek(fd, 0, SEEK_END);
     let msg = b"<256>hk kmsg facility\n";
     if sys_write(fd as u64, msg) != msg.len() as i64 {
-        return report(n, b"write", 0);
+        return report_error(n, b"write", 0);
     }
     let mut buf = [0u8; 256];
     let r = sys_read(fd as u64, &mut buf);
     if r <= 0 || !buf.starts_with(b"256,") {
-        return report(n, b"pri", r);
+        return report_error(n, b"pri", r);
     }
-    report(n, b"", 0);
+    report_error(n, b"", 0);
 }
 
 fn seek(fd: i32) {
     let n = b"KMSG_SEEK";
     if sys_lseek(fd, 0, SEEK_SET) != 0 {
-        return report(n, b"seek set", 0);
+        return report_error(n, b"seek set", 0);
     }
     let mut small = [0u8; 4];
     let r = sys_read(fd as u64, &mut small);
     if r != EINVAL {
-        return report(n, b"small read not EINVAL", r);
+        return report_error(n, b"small read not EINVAL", r);
     }
     let r = sys_lseek(fd, 1, SEEK_SET);
     if r != ESPIPE {
-        return report(n, b"offset not ESPIPE", r);
+        return report_error(n, b"offset not ESPIPE", r);
     }
     let r = sys_lseek(fd, 0, SEEK_CUR);
     if r != EINVAL {
-        return report(n, b"SEEK_CUR not EINVAL", r);
+        return report_error(n, b"SEEK_CUR not EINVAL", r);
     }
-    report(n, b"", 0);
+    report_error(n, b"", 0);
 }
 
 fn syslog() {
@@ -223,17 +211,17 @@ fn syslog() {
     let buf = mem.bytes_mut(0, 1 << 17);
     let size = sys_syslog(SYSLOG_ACTION_SIZE_BUFFER, None::<&mut [u8]>);
     if size <= 0 {
-        return report(n, b"size buffer", size);
+        return report_error(n, b"size buffer", size);
     }
     let r = sys_syslog(SYSLOG_ACTION_READ_ALL, &mut *buf);
     if r <= 0 {
-        return report(n, b"read all", r);
+        return report_error(n, b"read all", r);
     }
     let all = &buf[..r as usize];
     if !all.starts_with(b"<") || !find(all, b">[") || !find(all, TEXT) {
-        return report(n, b"content", r);
+        return report_error(n, b"content", r);
     }
-    report(n, b"", 0);
+    report_error(n, b"", 0);
 }
 
 /// hk's boot log has a `  node <n>: <m> MB, <c> CPUs (...)` line per
@@ -279,8 +267,8 @@ fn numa_cpus() {
     }
     sys_close(fd as u64);
     if nodes > 0 && cpus == online {
-        report(NAME, b"", 0);
+        report_error(NAME, b"", 0);
     } else {
-        report(NAME, b"cpus", cpus * 1000 + online);
+        report_error(NAME, b"cpus", cpus * 1000 + online);
     }
 }

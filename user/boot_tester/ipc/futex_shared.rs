@@ -25,9 +25,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use hk_syscall::Map;
 use hk_syscall::Space;
 
-use crate::harness::fail_num;
 use crate::helpers::sleep_ms;
-use crate::helpers::{print, println};
 use crate::thread::{Slot, Thread};
 use hk_syscall::{
     FUTEX_WAIT, FUTEX_WAKE, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_FIXED, MREMAP_MAYMOVE,
@@ -50,14 +48,7 @@ pub fn run_tests() {
     robust_death_waiters();
 }
 
-fn report(name: &[u8], ok: bool, got: i64) {
-    print(name);
-    if ok {
-        println(b":OK");
-    } else {
-        fail_num(b":FAIL: got ", got);
-    }
-}
+use crate::harness::verdict;
 
 /// Shared FUTEX_WAIT on `w` while it is 0, for at most `ms`
 fn wait_shared(w: &AtomicU32, ms: i64) -> i64 {
@@ -119,7 +110,7 @@ fn shared_alias() {
     let path = c"/tmp/futex_alias";
     let fd = sys_open(path, O_CREAT | O_RDWR, 0o600);
     if fd < 0 || sys_ftruncate(fd as i32, PAGE as i64) != 0 {
-        return report(NAME, false, fd);
+        return verdict(NAME, false, fd);
     }
     let a = map(MAP_SHARED, fd as i32);
     let b = map(MAP_SHARED, fd as i32);
@@ -127,13 +118,13 @@ fn shared_alias() {
     sys_unlink(path);
     let (a, b) = match (a, b) {
         (Ok(a), Ok(b)) if a.addr() != b.addr() => (a, b),
-        (Err(e), _) | (_, Err(e)) => return report(NAME, false, e),
-        (_, Ok(b)) => return report(NAME, false, b.addr() as i64),
+        (Err(e), _) | (_, Err(e)) => return verdict(NAME, false, e),
+        (_, Ok(b)) => return verdict(NAME, false, b.addr() as i64),
     };
     ALIAS_RES.store(u32::MAX, Ordering::SeqCst);
     ALIAS.set(a);
     if !spawn(alias_waiter, 0) {
-        return report(NAME, false, -1);
+        return verdict(NAME, false, -1);
     }
     let woke = wake_shared(b.word(0));
     let joined = join();
@@ -143,7 +134,7 @@ fn shared_alias() {
         // SAFETY: the waiter is over
         drop(unsafe { ALIAS.take() });
     }
-    report(
+    verdict(
         NAME,
         woke == 1 && joined && res == 0,
         if woke != 1 { woke } else { res },
@@ -158,7 +149,7 @@ fn shared_moved() {
     let dst = map(MAP_PRIVATE | MAP_ANONYMOUS, -1);
     let (w, dst) = match (w, dst) {
         (Ok(w), Ok(d)) => (w, d),
-        (Err(e), _) | (_, Err(e)) => return report(NAME, false, e),
+        (Err(e), _) | (_, Err(e)) => return verdict(NAME, false, e),
     };
     let to = dst.addr();
     dst.unmap();
@@ -176,14 +167,14 @@ fn shared_moved() {
         sys_exit(if r == 0 { 0 } else { 1 })
     }
     if pid < 0 {
-        return report(NAME, false, pid);
+        return verdict(NAME, false, pid);
     }
     let woke = wake_shared(w.word(0));
     let mut st = 0i32;
     let waited = sys_wait4(pid, Some(&mut st), 0, None);
     w.unmap();
     let code = (st >> 8) & 0xff;
-    report(
+    verdict(
         NAME,
         woke == 1 && waited == pid && st & 0x7f == 0 && code == 0,
         if woke != 1 { woke } else { i64::from(code) },
@@ -194,7 +185,7 @@ fn private_split() {
     const NAME: &[u8] = b"FUTEX_PRIVATE_SPLIT";
     let w = match map(MAP_PRIVATE | MAP_ANONYMOUS, -1) {
         Ok(w) => w,
-        Err(e) => return report(NAME, false, e),
+        Err(e) => return verdict(NAME, false, e),
     };
     let word = w.word(0);
     // The child waits on its copy; a wake at the same address in the
@@ -205,7 +196,7 @@ fn private_split() {
         sys_exit(if r == ETIMEDOUT { 0 } else { 1 })
     }
     if pid < 0 {
-        return report(NAME, false, pid);
+        return verdict(NAME, false, pid);
     }
     let mut woke = 0;
     for _ in 0..20 {
@@ -219,7 +210,7 @@ fn private_split() {
     let waited = sys_wait4(pid, Some(&mut st), 0, None);
     w.unmap();
     let code = (st >> 8) & 0xff;
-    report(
+    verdict(
         NAME,
         woke == 0 && waited == pid && st & 0x7f == 0 && code == 0,
         if woke != 0 { woke } else { i64::from(code) },
@@ -234,7 +225,7 @@ extern "C" fn ctid_sleeper(_: u64) -> ! {
 fn ctid_shared() {
     const NAME: &[u8] = b"FUTEX_CTID_SHARED";
     if !spawn(ctid_sleeper, 0) {
-        return report(NAME, false, -1);
+        return verdict(NAME, false, -1);
     }
     // The tid word is non-zero until the thread exits; wait on it shared
     let mut r = 0;
@@ -253,7 +244,7 @@ fn ctid_shared() {
         }
     }
     let cleared = !THREAD.running();
-    report(NAME, r != ETIMEDOUT && cleared, r);
+    verdict(NAME, r != ETIMEDOUT && cleared, r);
 }
 
 /// A robust list entry: the link, then the futex word
@@ -298,11 +289,11 @@ fn robust_pending() {
     const NAME: &[u8] = b"FUTEX_ROBUST_PENDING";
     ROBUST_ENTRY.word.store(0, Ordering::SeqCst);
     if !spawn(robust_dier, 0) {
-        return report(NAME, false, -1);
+        return verdict(NAME, false, -1);
     }
     let r = wait_shared(&ROBUST_ENTRY.word, 3000);
     let joined = join();
-    report(NAME, r == 0 && joined, r);
+    verdict(NAME, r == 0 && joined, r);
 }
 
 const FUTEX_WAITERS: u32 = 0x8000_0000;
@@ -314,7 +305,7 @@ fn robust_death_wake() {
     let w = &ROBUST_ENTRY.word;
     w.store(FUTEX_WAITERS, Ordering::SeqCst);
     if !spawn(robust_dier, 0) {
-        return report(NAME, false, -1);
+        return verdict(NAME, false, -1);
     }
     let ts = Timespec {
         tv_sec: 3,
@@ -324,7 +315,7 @@ fn robust_death_wake() {
     let joined = join();
     let left = w.load(Ordering::SeqCst);
     // Woken, the word untouched
-    report(NAME, r == 0 && joined && left == FUTEX_WAITERS, r);
+    verdict(NAME, r == 0 && joined && left == FUTEX_WAITERS, r);
 }
 
 fn robust_death_other_owner() {
@@ -337,7 +328,7 @@ fn robust_death_other_owner() {
     let w = &ROBUST_ENTRY.word;
     w.store(other, Ordering::SeqCst);
     if !spawn(robust_dier, 0) {
-        return report(NAME, false, -1);
+        return verdict(NAME, false, -1);
     }
     let ts = Timespec {
         tv_sec: 3,
@@ -346,7 +337,7 @@ fn robust_death_other_owner() {
     let r = sys_futex(w, FUTEX_WAIT, other, Some(&ts), None, 0);
     let joined = join();
     let left = w.load(Ordering::SeqCst);
-    report(NAME, r == 0 && joined && left == other, r);
+    verdict(NAME, r == 0 && joined && left == other, r);
 }
 
 /// The holder is ready: its TID is in the word
@@ -406,8 +397,8 @@ fn robust_death_waiters() {
     for round in 0..200u64 {
         let r = robust_round(round % 8);
         if r != 0 {
-            return report(NAME, false, r);
+            return verdict(NAME, false, r);
         }
     }
-    report(NAME, true, 0);
+    verdict(NAME, true, 0);
 }

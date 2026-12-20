@@ -8,8 +8,8 @@ use hk_syscall::Anon;
 use hk_syscall::{IoOut, MsgIn};
 
 use hk_syscall::{
-    POLLIN, PollFd, SOCK_CLOEXEC, SOCK_RAW, Timespec, sys_bind, sys_close, sys_nanosleep, sys_poll,
-    sys_recv, sys_sendto, sys_socket,
+    POLLIN, PollFd, SOCK_CLOEXEC, SOCK_RAW, sys_bind, sys_close, sys_poll, sys_recv, sys_sendto,
+    sys_socket,
 };
 
 pub const AF_NETLINK: i32 = 16;
@@ -387,15 +387,6 @@ pub fn nladdr(pid: u32, groups: u32) -> [u8; 12] {
     a[4..8].copy_from_slice(&pid.to_ne_bytes());
     a[8..12].copy_from_slice(&groups.to_ne_bytes());
     a
-}
-
-/// Sleep `ms` milliseconds
-pub fn msleep(ms: i64) {
-    let req = Timespec {
-        tv_sec: ms / 1000,
-        tv_nsec: (ms % 1000) * 1_000_000,
-    };
-    sys_nanosleep(&req, None);
 }
 
 pub fn wait_readable(fd: i32, ms: i32) -> bool {

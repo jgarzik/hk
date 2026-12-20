@@ -13,10 +13,10 @@ pub mod setup;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::harness::check;
-use crate::helpers::{msleep, read_file};
+use crate::helpers::{read_file, sleep_ms};
 pub use hk_syscall::{
     IOCB_CMD_FDSYNC, IOCB_CMD_FSYNC, IOCB_CMD_NOOP, IOCB_CMD_POLL, IOCB_CMD_PREAD, IOCB_CMD_PREADV,
-    IOCB_CMD_PWRITE, IOCB_CMD_PWRITEV, IOCB_FLAG_RESFD, IoEvent, Iocb,
+    IOCB_CMD_PWRITE, IOCB_CMD_PWRITEV, IoEvent, Iocb,
 };
 use hk_syscall::{
     O_RDWR, O_WRONLY, Timespec, sys_close, sys_io_destroy, sys_io_getevents, sys_io_setup,
@@ -133,7 +133,7 @@ impl Ctx {
             if got == out.len() {
                 return Ok(());
             }
-            msleep(1);
+            sleep_ms(1);
         }
         check(b"ring events", false, got as i64)
     }
