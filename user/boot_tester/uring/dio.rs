@@ -29,6 +29,7 @@
 use super::{Ring, sqe};
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, host_mode, skip};
+use core::sync::atomic::AtomicU32;
 use hk_syscall::Pod;
 use hk_syscall::{Anon, Map};
 use hk_syscall::{
@@ -294,19 +295,12 @@ fn futex(d: &BlkDev) -> R {
         }
         let n = r.enter(N, 0, 0);
         check(b"submit", n == i64::from(N), n)?;
-        let word = 0u32;
+        let word = AtomicU32::new(0);
         let ts = hk_syscall::Timespec {
             tv_sec: 0,
             tv_nsec: 200_000_000,
         };
-        let w = hk_syscall::sys_futex(
-            &word as *const u32 as *mut u32,
-            hk_syscall::FUTEX_WAIT,
-            0,
-            &ts,
-            core::ptr::null_mut(),
-            0,
-        );
+        let w = hk_syscall::sys_futex(&word, hk_syscall::FUTEX_WAIT, 0, Some(&ts), None, 0);
         reap(&r, 0, N, &mut |_, res| {
             check(b"read", res == SZ as i32, i64::from(res))
         })?;

@@ -512,3 +512,40 @@ pub fn reap(pid: i64) {
     let mut st = 0;
     sys_wait4(pid, Some(&mut st), 0, None);
 }
+
+/// Compare-and-swap on a futex word: the value found (no atomic RMW
+/// from core: on arm64 it needs a libc helper boot_tester lacks)
+pub fn cas(word: &AtomicU32, old: u32, new: u32) -> u32 {
+    let p = word.as_ptr();
+    let found: u32;
+    // SAFETY: an atomic operation on a live atomic
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!(
+            "lock cmpxchg dword ptr [{p}], {new:e}",
+            p = in(reg) p,
+            new = in(reg) new,
+            inout("eax") old => found,
+            options(nostack),
+        );
+    }
+    // SAFETY: as above
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!(
+            "1: ldaxr {f:w}, [{p}]",
+            "   cmp {f:w}, {old:w}",
+            "   b.ne 2f",
+            "   stlxr {t:w}, {new:w}, [{p}]",
+            "   cbnz {t:w}, 1b",
+            "2: clrex",
+            p = in(reg) p,
+            old = in(reg) old,
+            new = in(reg) new,
+            f = out(reg) found,
+            t = out(reg) _,
+            options(nostack),
+        );
+    }
+    found
+}

@@ -5,10 +5,11 @@
 //! B (ETIMEDOUT) and exit; a wake of B then finds nobody.
 
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use hk_syscall::sys_futex_requeue;
 
 use crate::harness::report_code;
 use crate::helpers::sleep_ms;
-use crate::mm::fork_mm::spawn_thread;
+use crate::thread::Thread;
 use hk_syscall::{
     FUTEX_CMP_REQUEUE, FUTEX_PRIVATE_FLAG, FUTEX_WAIT, FUTEX_WAKE, Timespec, sys_exit, sys_futex,
 };
@@ -25,10 +26,7 @@ static RES: [AtomicI64; N] = [const { AtomicI64::new(1) }; N];
 /// Relative timeout of the waiters (0 = none), ms
 static TIMEOUT_MS: AtomicI64 = AtomicI64::new(0);
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACKS: [Stack; N] = [const { Stack([0; 16384]) }; N];
-static mut CTIDS: [u32; N] = [0; N];
+static THREADS: [Thread; N] = [const { Thread::new() }; N];
 
 pub fn run_tests() {
     requeue_sleep();
@@ -39,18 +37,11 @@ fn futex(
     word: &AtomicU32,
     op: u32,
     val: u32,
-    ts: *const Timespec,
+    ts: Option<&Timespec>,
     word2: &AtomicU32,
     val3: u32,
 ) -> i64 {
-    sys_futex(
-        word.as_ptr(),
-        op | FUTEX_PRIVATE_FLAG,
-        val,
-        ts,
-        word2.as_ptr(),
-        val3,
-    )
+    sys_futex(word, op | FUTEX_PRIVATE_FLAG, val, ts, Some(word2), val3)
 }
 
 extern "C" fn waiter(i: u64) -> ! {
@@ -59,11 +50,7 @@ extern "C" fn waiter(i: u64) -> ! {
         tv_sec: ms / 1000,
         tv_nsec: (ms % 1000) * 1_000_000,
     };
-    let tsp = if ms > 0 {
-        &ts as *const Timespec
-    } else {
-        core::ptr::null()
-    };
+    let tsp = (ms > 0).then_some(&ts);
     READY[i as usize].store(1, Ordering::SeqCst);
     let r = futex(&A, FUTEX_WAIT, 0, tsp, &A, 0);
     RES[i as usize].store(r, Ordering::SeqCst);
@@ -78,12 +65,8 @@ fn start(timeout_ms: i64) -> bool {
     for (i, r) in RES.iter().enumerate() {
         r.store(1, Ordering::SeqCst);
         READY[i].store(0, Ordering::SeqCst);
-        unsafe {
-            core::ptr::write_volatile(&raw mut CTIDS[i], 1);
-            let top = (&raw mut STACKS[i] as *mut u8).add(16384) as u64;
-            if spawn_thread(top, waiter, i as u64, &raw mut CTIDS[i]) <= 0 {
-                return false;
-            }
+        if THREADS[i].start(waiter, i as u64) <= 0 {
+            return false;
         }
     }
     for _ in 0..1000 {
@@ -101,11 +84,11 @@ fn requeue_all() -> i64 {
     let mut moved = 0i64;
     for _ in 0..100 {
         sleep_ms(10);
-        let r = futex(
+        let r = sys_futex_requeue(
             &A,
-            FUTEX_CMP_REQUEUE,
+            FUTEX_CMP_REQUEUE | FUTEX_PRIVATE_FLAG,
             0,
-            (N as i64 - moved) as usize as *const Timespec,
+            (N as i64 - moved) as u32,
             &B,
             0,
         );
@@ -128,7 +111,7 @@ fn done() -> i64 {
 /// Wait (up to 3 s) for every waiter to have exited
 fn join_all() -> bool {
     for _ in 0..300 {
-        if (0..N).all(|i| unsafe { core::ptr::read_volatile(&raw const CTIDS[i]) } == 0) {
+        if THREADS.iter().all(|t| !t.running()) {
             return true;
         }
         sleep_ms(10);
@@ -144,17 +127,17 @@ fn requeue_sleep() {
     let moved = requeue_all();
     if moved != N as i64 {
         report_code(NAME, -100 - moved);
-        futex(&B, FUTEX_WAKE, N as u32, core::ptr::null(), &B, 0);
-        futex(&A, FUTEX_WAKE, N as u32, core::ptr::null(), &A, 0);
+        futex(&B, FUTEX_WAKE, N as u32, None, &B, 0);
+        futex(&A, FUTEX_WAKE, N as u32, None, &A, 0);
         join_all();
         return;
     }
     sleep_ms(50);
     let early = done();
-    let on_a = futex(&A, FUTEX_WAKE, N as u32, core::ptr::null(), &A, 0);
+    let on_a = futex(&A, FUTEX_WAKE, N as u32, None, &A, 0);
     sleep_ms(50);
     let after_a = done();
-    let on_b = futex(&B, FUTEX_WAKE, N as u32, core::ptr::null(), &B, 0);
+    let on_b = futex(&B, FUTEX_WAKE, N as u32, None, &B, 0);
     let joined = join_all();
     let all_zero = RES.iter().all(|r| r.load(Ordering::SeqCst) == 0);
     let code = if early != 0 {
@@ -179,7 +162,7 @@ fn requeue_exit() {
     let moved = requeue_all();
     let joined = join_all();
     // The waiters timed out on B and left it: nobody to wake
-    let on_b = futex(&B, FUTEX_WAKE, N as u32, core::ptr::null(), &B, 0);
+    let on_b = futex(&B, FUTEX_WAKE, N as u32, None, &B, 0);
     let timed_out = RES.iter().all(|r| r.load(Ordering::SeqCst) == -110);
     let code = if moved != N as i64 {
         -100 - moved

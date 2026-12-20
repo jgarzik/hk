@@ -13,7 +13,7 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
-use crate::mm::fork_mm::{join, spawn_thread};
+use crate::thread::Thread;
 use core::sync::atomic::{AtomicI64, Ordering};
 use hk_syscall::{
     sys_exit, sys_fork, sys_getpriority, sys_gettid, sys_ioprio_set, sys_sched_setaffinity,
@@ -25,10 +25,7 @@ const PRIO_USER: i32 = 2;
 const IOPRIO_WHO_PROCESS: i32 = 1;
 const IOPRIO_CLASS_IDLE: i32 = 3;
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 static T_TID: AtomicI64 = AtomicI64::new(0);
 static T_PRIO: AtomicI64 = AtomicI64::new(-1);
 static T_AFF: AtomicI64 = AtomicI64::new(-1);
@@ -85,13 +82,8 @@ fn child() -> u64 {
     }
     // Inherited from the boot tester, whose nice earlier tests changed
     let base = sys_getpriority(PRIO_PROCESS, 0);
-    unsafe {
-        let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-        let ctid = &raw mut CTID;
-        core::ptr::write_volatile(ctid, 1);
-        if spawn_thread(top, worker, 0, ctid) <= 0 || !join(ctid) {
-            return 0x80;
-        }
+    if THREAD.start(worker, 0) <= 0 || !THREAD.join() {
+        return 0x80;
     }
     let mut bits = 0;
     // The thread's nice became 19 (20 - 19 = 1), the main thread's stayed

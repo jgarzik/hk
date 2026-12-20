@@ -10,8 +10,8 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
-use crate::mm::fork_mm::spawn_thread;
 use crate::net::sk::now_ms;
+use crate::thread::Thread;
 use core::sync::atomic::{AtomicU32, Ordering};
 use hk_syscall::{Timespec, sys_execve, sys_exit, sys_fork, sys_kill, sys_nanosleep, sys_wait4};
 
@@ -21,8 +21,7 @@ const SIGKILL: u32 = 9;
 const WNOHANG: i32 = 1;
 
 static GO: AtomicU32 = AtomicU32::new(0);
-static mut STACK: [u8; 16384] = [0; 16384];
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 
 pub fn run_tests() {
     let mut fail = 0;
@@ -58,8 +57,7 @@ extern "C" fn racer(_: u64) -> ! {
 fn round() -> i64 {
     let pid = sys_fork();
     if pid == 0 {
-        let top = unsafe { (&raw mut STACK as *mut u8).add(16384) as u64 };
-        if unsafe { spawn_thread(top, racer, 0, &raw mut CTID) } < 0 {
+        if THREAD.start(racer, 0) < 0 {
             sys_exit(126);
         }
         GO.store(1, Ordering::Release);

@@ -1,5 +1,7 @@
 //! Common types used by syscalls (architecture-independent)
 
+use core::marker::PhantomData;
+use core::sync::atomic::{AtomicU32, AtomicU64};
 /// The all-zero value is valid (kernel util/pod.rs `FromBytes::zeroed`)
 ///
 /// For ABI structs that cannot derive `Default` (arrays past 32, unions)
@@ -222,12 +224,18 @@ pub const SEEK_END: i32 = 2;
 // ============================================================================
 
 pub const CLONE_VM: u64 = 0x00000100;
+pub const CLONE_FS: u64 = 0x0000_0200;
+pub const CLONE_FILES: u64 = 0x0000_0400;
 pub const CLONE_SIGHAND: u64 = 0x00000800;
+pub const CLONE_PIDFD: u64 = 0x0000_1000;
+pub const CLONE_VFORK: u64 = 0x0000_4000;
 pub const CLONE_PARENT: u64 = 0x00008000;
+pub const CLONE_THREAD: u64 = 0x0001_0000;
 pub const CLONE_NEWNS: u64 = 0x0002_0000;
 pub const CLONE_SYSVSEM: u64 = 0x00040000;
 pub const CLONE_SETTLS: u64 = 0x00080000;
 pub const CLONE_PARENT_SETTID: u64 = 0x00100000;
+pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 pub const CLONE_CHILD_SETTID: u64 = 0x01000000;
 pub const CLONE_NEWUTS: u64 = 0x0400_0000;
 pub const CLONE_NEWIPC: u64 = 0x0800_0000;
@@ -345,18 +353,27 @@ pub const FUTEX_OWNER_DIED: u32 = 0x40000000;
 /// Mask for TID in futex value
 pub const FUTEX_TID_MASK: u32 = 0x3fffffff;
 
-/// Robust list head structure (matches Linux ABI)
+/// `struct robust_list_head`; the addresses atomic, as the thread that has
+/// set it may change them
 #[repr(C)]
 pub struct RobustListHead {
-    /// The head of the list. Points back to itself if empty.
-    pub list: u64,
-    /// Relative offset from list entry to the futex field
+    /// The address of the first entry, of the head itself if there is none
+    pub list: AtomicU64,
+    /// From an entry to its futex word
     pub futex_offset: i64,
-    /// Address of lock being acquired (for race with exit)
-    pub list_op_pending: u64,
+    /// The entry being locked or unlocked, or 0
+    pub list_op_pending: AtomicU64,
 }
 
 impl RobustListHead {
+    pub const fn new(futex_offset: i64) -> Self {
+        Self {
+            list: AtomicU64::new(0),
+            futex_offset,
+            list_op_pending: AtomicU64::new(0),
+        }
+    }
+
     /// Size of the robust list head structure
     pub const SIZE: usize = core::mem::size_of::<Self>();
 }
@@ -1209,40 +1226,37 @@ pub const FUTEX2_MPOL: u32 = 0x08;
 /// FUTEX2 private flag - futex is process-private (same as FUTEX_PRIVATE_FLAG)
 pub const FUTEX2_PRIVATE: u32 = 128;
 
-/// struct futex_waitv - A waiter for vectorized wait
-///
-/// Matches Linux ABI exactly (24 bytes).
+/// `struct futex_waitv`: one futex word and what it should hold
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct FutexWaitv {
-    /// Expected value at uaddr
+pub struct FutexWaitv<'a> {
     pub val: u64,
-    /// User address to wait on
-    pub uaddr: u64,
-    /// Flags for this waiter (FUTEX2_SIZE_*, FUTEX2_PRIVATE)
-    pub flags: u32,
-    /// Reserved member - must be 0
+    uaddr: u64,
+    flags: u32,
+    /// Must be 0
     pub __reserved: u32,
+    word: PhantomData<&'a AtomicU32>,
 }
 
-impl FutexWaitv {
-    /// Create a new futex_waitv entry
-    pub const fn new(uaddr: u64, val: u64, flags: u32) -> Self {
-        Self {
-            val,
-            uaddr,
-            flags,
-            __reserved: 0,
-        }
+impl<'a> FutexWaitv<'a> {
+    /// `flags`: FUTEX2_SIZE_*, FUTEX2_PRIVATE
+    pub fn new(word: &'a AtomicU32, val: u64, flags: u32) -> Self {
+        assert!(flags & FUTEX2_NUMA == 0, "the node word follows");
+        Self::at(word.as_ptr(), val, flags)
     }
 
-    /// Create a private 32-bit futex waiter
-    pub const fn private32(uaddr: u64, val: u32) -> Self {
+    /// FUTEX2_NUMA: the word and its node, which the kernel may write
+    pub fn numa(words: &'a [AtomicU32; 2], val: u64, flags: u32) -> Self {
+        Self::at(words[0].as_ptr(), val, flags | FUTEX2_NUMA)
+    }
+
+    fn at(word: *mut u32, val: u64, flags: u32) -> Self {
         Self {
-            val: val as u64,
-            uaddr,
-            flags: FUTEX2_SIZE_U32 | FUTEX2_PRIVATE,
+            val,
+            uaddr: word.expose_provenance() as u64,
+            flags,
             __reserved: 0,
+            word: PhantomData,
         }
     }
 }

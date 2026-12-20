@@ -15,6 +15,7 @@
 //! Bounds are loose (TCG).
 
 use crate::harness::T;
+use core::sync::atomic::AtomicU32;
 use hk_syscall::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, EpollEvent, FUTEX_WAIT, FdSet, TIMER_ABSTIME, Timespec,
     sys_clock_gettime, sys_clock_nanosleep, sys_clock_settime, sys_close, sys_epoll_create1,
@@ -88,9 +89,9 @@ fn test_accuracy() {
         sys_epoll_pwait2(ep, &mut ev, Some(&r), None, 0);
     };
     let futex = |d: i64| {
-        let mut word = 0u32;
+        let word = AtomicU32::new(0);
         let r = ts(d);
-        sys_futex(&mut word, FUTEX_WAIT, 0, &r, core::ptr::null_mut(), 0);
+        sys_futex(&word, FUTEX_WAIT, 0, Some(&r), None, 0);
     };
     measure(&mut t, b"nanosleep", 3_000_000, &ns);
     measure(&mut t, b"clock_nanosleep abs", 3_000_000, &abs);

@@ -10,6 +10,7 @@
 //! Bounds are loose (TCG). Every wait on a child is bounded so a kernel bug
 //! shows up as FAIL instead of hanging the whole boot test.
 
+use crate::thread::Thread;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::harness::{fail_num, pass};
@@ -17,9 +18,9 @@ use crate::helpers::{print, print_num, println};
 use hk_syscall::{
     CLOCK_MONOTONIC, CLONE_VM, FUTEX_WAIT, FUTEX_WAKE, P_PID, PollFd, SA_RESTART, SA_RESTORER,
     SIG_DFL, SIG_SETMASK, SIG_UNBLOCK, SIGALRM, SIGCHLD, SIGKILL, SIGUSR1, SigInfo, Span, Timespec,
-    Zeroable, msg, sem, sys_clock_gettime, sys_clone, sys_close, sys_exit, sys_fork, sys_futex,
-    sys_kill, sys_nanosleep, sys_pause, sys_pipe, sys_poll, sys_read, sys_rt_sigaction,
-    sys_rt_sigprocmask, sys_rt_sigsuspend, sys_wait4, sys_waitid, sys_write,
+    Zeroable, msg, sem, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_futex, sys_kill,
+    sys_nanosleep, sys_pause, sys_pipe, sys_poll, sys_read, sys_rt_sigaction, sys_rt_sigprocmask,
+    sys_rt_sigsuspend, sys_wait4, sys_waitid, sys_write,
 };
 use hk_syscall::{
     CLOCK_REALTIME, EPOLL_CTL_ADD, EPOLLIN, EpollEvent, IPC_CREAT, IPC_PRIVATE, O_CREAT, O_RDWR,
@@ -552,9 +553,7 @@ const FUTEX_ROUNDS: u32 = 300;
 static TURN: AtomicU32 = AtomicU32::new(0);
 static CHILD_FAILED: AtomicU32 = AtomicU32::new(0);
 
-#[repr(C, align(16))]
-struct FutexStack([u8; 16384]);
-static mut FUTEX_CHILD_STACK: FutexStack = FutexStack([0; 16384]);
+static FUTEX_CHILD: Thread = Thread::new();
 
 /// Wait (shared futex, so it works across the CLONE_VM process pair) until
 /// TURN == me; false if that takes more than 3 s (lost wakeup)
@@ -565,14 +564,7 @@ fn futex_wait_turn(me: u32) -> bool {
         tv_nsec: 500_000_000,
     };
     while TURN.load(Ordering::Acquire) != me {
-        sys_futex(
-            TURN.as_ptr(),
-            FUTEX_WAIT,
-            1 - me,
-            &timeout,
-            core::ptr::null_mut(),
-            0,
-        );
+        sys_futex(&TURN, FUTEX_WAIT, 1 - me, Some(&timeout), None, 0);
         if now_ms().saturating_sub(start) > 3000 {
             return false;
         }
@@ -582,18 +574,10 @@ fn futex_wait_turn(me: u32) -> bool {
 
 fn futex_pass_turn(to: u32) {
     TURN.store(to, Ordering::Release);
-    sys_futex(
-        TURN.as_ptr(),
-        FUTEX_WAKE,
-        1,
-        core::ptr::null(),
-        core::ptr::null_mut(),
-        0,
-    );
+    sys_futex(&TURN, FUTEX_WAKE, 1, None, None, 0);
 }
 
-#[inline(never)]
-fn futex_child() -> ! {
+extern "C" fn futex_child(_: u64) -> ! {
     for _ in 0..FUTEX_ROUNDS {
         if !futex_wait_turn(1) {
             CHILD_FAILED.store(1, Ordering::Relaxed);
@@ -609,11 +593,8 @@ fn futex_child() -> ! {
 fn test_futex_wake_stress() {
     TURN.store(0, Ordering::Relaxed);
     CHILD_FAILED.store(0, Ordering::Relaxed);
-    let stack_top = unsafe { (&raw mut FUTEX_CHILD_STACK as *mut u8).add(16384) as u64 };
-    let pid = sys_clone(CLONE_VM | SIGCHLD as u64, stack_top, 0, 0, 0);
-    if pid == 0 {
-        futex_child();
-    }
+    let flags = CLONE_VM | u64::from(SIGCHLD);
+    let pid = FUTEX_CHILD.start_with(flags, futex_child, 0, None);
     if pid < 0 {
         fail_num(b"WAKE_STRESS_FUTEX:FAIL clone ", pid);
         return;

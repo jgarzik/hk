@@ -42,7 +42,9 @@
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
 use crate::path::{Padded, Path};
+use crate::thread::Thread;
 use core::ffi::CStr;
+use core::sync::atomic::{AtomicI64, Ordering};
 use hk_syscall::{
     _LINUX_CAPABILITY_VERSION_3, BPF_MAP_CREATE, BPF_PROG_LOAD, CapUserData, CapUserHeader, Int,
     KEYCTL_CHOWN, KEYCTL_CLEAR, KEYCTL_DESCRIBE, KEYCTL_GET_KEYRING_ID, KEYCTL_LINK, KEYCTL_READ,
@@ -858,11 +860,8 @@ fn clone3_error_no_leak() -> u64 {
 }
 const EKEYREVOKED: i64 = -128;
 
-#[repr(C, align(16))]
-struct KStack([u8; 16384]);
-static mut KSTACK: KStack = KStack([0; 16384]);
-static mut KCTID: u32 = 0;
-static mut KSERIAL: i64 = 0;
+static KTHREAD: Thread = Thread::new();
+static KSERIAL: AtomicI64 = AtomicI64::new(0);
 
 /// Set the hard NOFILE limit back to 100, over and over (EPERM once the
 /// main thread lowered it)
@@ -888,13 +887,7 @@ fn rlimit_round(spins: u64) -> u64 {
     {
         return 1;
     }
-    // SAFETY: the thread runs on the file's static stack (free while
-    // this test runs) and clears KCTID when it exits
-    let t = unsafe {
-        core::ptr::write_volatile(&raw mut KCTID, 1);
-        let top = (&raw mut KSTACK as *mut u8).add(16384) as u64;
-        crate::mm::fork_mm::spawn_thread(top, raiser, 0, &raw mut KCTID)
-    };
+    let t = KTHREAD.start(raiser, 0);
     if t <= 0 {
         return 2;
     }
@@ -908,8 +901,7 @@ fn rlimit_round(spins: u64) -> u64 {
     if hk_syscall::sys_setrlimit(RLIMIT_NOFILE, &low) != 0 {
         return 3;
     }
-    // SAFETY: KCTID is the thread's clear-child-tid word
-    while unsafe { core::ptr::read_volatile(&raw const KCTID) } != 0 {
+    while KTHREAD.running() {
         hk_syscall::sys_sched_yield();
     }
     let mut now = hk_syscall::RLimit {
@@ -932,8 +924,7 @@ fn rlimit_raise_race() -> u64 {
 
 /// Update the key over and over (its errors are expected once revoked)
 extern "C" fn updater(_: u64) -> ! {
-    // SAFETY: KSERIAL is set before this thread exists
-    let k = unsafe { KSERIAL };
+    let k = KSERIAL.load(Ordering::Relaxed);
     let p = b"v";
     for _ in 0..2000 {
         sys_keyctl_update(k as u64, p);
@@ -961,20 +952,14 @@ fn key_revoke_update() -> u64 {
     if k2 <= 0 {
         return 4;
     }
-    // SAFETY: set before the thread exists; the thread runs on its own
-    // static stack and its tid word is CTID
-    let t = unsafe {
-        KSERIAL = k2;
-        let top = (&raw mut KSTACK as *mut u8).add(16384) as u64;
-        crate::mm::fork_mm::spawn_thread(top, updater, 0, &raw mut KCTID)
-    };
+    KSERIAL.store(k2, Ordering::Relaxed);
+    let t = KTHREAD.start(updater, 0);
     if t <= 0 {
         return 5;
     }
     keyctl(KEYCTL_REVOKE, k2 as u64, 0, 0);
-    // Wait for the updater (CLONE_CHILD_CLEARTID clears KCTID)
-    // SAFETY: KCTID is the thread's clear-child-tid word
-    while unsafe { core::ptr::read_volatile(&raw const KCTID) } != 0 {
+    // Wait for the updater
+    while KTHREAD.running() {
         hk_syscall::sys_sched_yield();
     }
     if sys_keyctl_get(KEYCTL_READ, k2 as u64, &mut buf[..16]) != EKEYREVOKED {

@@ -11,7 +11,7 @@
 
 use crate::harness::{fail_num, pass, verdict};
 use crate::helpers::{print, print_num, println};
-use crate::mm::fork_mm::{join, spawn_thread};
+use crate::thread::Thread;
 #[cfg(target_arch = "x86_64")]
 use hk_syscall::{
     ARCH_GET_CPUID, ARCH_SET_CPUID, Int, PR_GET_TSC, PR_SET_TSC, PR_TSC_ENABLE, PR_TSC_SIGSEGV,
@@ -160,10 +160,7 @@ fn test_child_subreaper_set_get() {
     pass(b"PRCTL_SUBREAPER_SET");
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 
 /// PR_GET_CHILD_SUBREAPER of the calling thread
 fn subreaper() -> i32 {
@@ -195,11 +192,8 @@ fn test_child_subreaper_thread() {
 /// step
 fn subreaper_thread() -> i32 {
     let me = sys_getpid();
-    let top = unsafe { (&raw mut STACK as *mut u8).add(16384) as u64 };
-    let ctid = &raw mut CTID;
     // Nonzero until the thread's exit clears it (no CLONE_CHILD_SETTID)
-    unsafe { core::ptr::write_volatile(ctid, 1) };
-    if unsafe { spawn_thread(top, set_subreaper, 0, ctid) } <= 0 || !join(ctid) {
+    if THREAD.start(set_subreaper, 0) <= 0 || !THREAD.join() {
         return 1;
     }
     // The flag outlives the thread that set it, read from another

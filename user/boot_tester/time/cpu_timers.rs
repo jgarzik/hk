@@ -26,8 +26,8 @@
 //!   EOPNOTSUPP (Linux: thread CPU clocks have no nsleep)
 
 use crate::harness::verdict;
-use crate::mm::fork_mm::{join, spawn_thread};
 use crate::signal::signals::restorer_addr;
+use crate::thread::Thread;
 use core::sync::atomic::{AtomicU32, Ordering};
 use hk_syscall::{
     ITimerSpec, ITimerVal, SA_RESTORER, SigEvent, Timespec, Timeval, Zeroable, sys_clock_gettime,
@@ -311,10 +311,7 @@ fn rlimit_cpu() {
 
 static STOP: AtomicU32 = AtomicU32::new(0);
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 
 extern "C" fn spinner(_: u64) -> ! {
     let mut n: u64 = 0;
@@ -326,12 +323,7 @@ extern "C" fn spinner(_: u64) -> ! {
 }
 
 fn nsleep() {
-    let started = unsafe {
-        let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-        let ctid = &raw mut CTID;
-        core::ptr::write_volatile(ctid, 1);
-        spawn_thread(top, spinner, 0, ctid) > 0
-    };
+    let started = THREAD.start(spinner, 0) > 0;
     let before = clock_ms(PROCESS_CLOCK);
     let req = Timespec {
         tv_sec: 0,
@@ -340,7 +332,7 @@ fn nsleep() {
     let r = sys_clock_nanosleep(PROCESS_CLOCK, 0, &req, None);
     let used = clock_ms(PROCESS_CLOCK) - before;
     STOP.store(1, Ordering::Relaxed);
-    let joined = started && join(&raw mut CTID);
+    let joined = started && THREAD.join();
     let thread = sys_clock_nanosleep(THREAD_CLOCK, 0, &req, None);
     let v = if !joined {
         -1
@@ -359,12 +351,7 @@ fn nsleep() {
 }
 
 fn dead_thread() {
-    let tid = unsafe {
-        let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-        let ctid = &raw mut CTID;
-        core::ptr::write_volatile(ctid, 1);
-        spawn_thread(top, spinner, 0, ctid)
-    };
+    let tid = THREAD.start(spinner, 0);
     if tid <= 0 {
         return verdict(b"CPU_TIMER_DEAD_THREAD", false, tid);
     }
@@ -372,7 +359,7 @@ fn dead_thread() {
     let clock = ((!(tid as i32)) << 3) | 4 | 2;
     let id = timer(clock);
     STOP.store(1, Ordering::Relaxed);
-    let joined = join(&raw mut CTID);
+    let joined = THREAD.join();
     STOP.store(0, Ordering::Relaxed);
     if id < 0 || !joined {
         return verdict(b"CPU_TIMER_DEAD_THREAD", false, id);

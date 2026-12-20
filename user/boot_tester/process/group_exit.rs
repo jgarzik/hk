@@ -12,7 +12,7 @@
 
 use crate::harness::verdict;
 use crate::helpers::{linux_at_least, sleep_ms};
-use crate::mm::fork_mm::spawn_thread;
+use crate::thread::Thread;
 use core::ffi::CStr;
 use hk_syscall::{
     P_PID, PTRACE_SEIZE, SigInfo, WEXITED, Zeroable, sys_close, sys_execve, sys_exit,
@@ -39,18 +39,11 @@ pub fn run_tests() {
     test_notify_once();
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACKS: [Stack; 3] = [const { Stack([0; 16384]) }; 3];
-static mut CTIDS: [u32; 3] = [0; 3];
+static THREADS: [Thread; 3] = [const { Thread::new() }; 3];
 
 /// Start `f(arg)` on stack `i` (in the calling process); the tid
 fn start(i: usize, f: extern "C" fn(u64) -> !, arg: u64) -> i64 {
-    unsafe {
-        let top = (&raw mut STACKS[i] as *mut u8).add(16384) as u64;
-        let ctid = &raw mut CTIDS[i];
-        spawn_thread(top, f, arg, ctid)
-    }
+    THREADS[i].start(f, arg)
 }
 
 /// Block in read() on `fd` (a pipe nobody writes), then exit the thread
@@ -494,18 +487,14 @@ const SIGRT: u32 = 40;
 const RTMASK: u64 = 1 << (SIGRT - 1);
 const SIG_BLOCK: i32 = 0;
 const SIG_UNBLOCK: i32 = 1;
-static mut NSTACKS: [Stack; 6] = [const { Stack([0; 16384]) }; 6];
-static mut NCTIDS: [u32; 6] = [0; 6];
+static NTHREADS: [Thread; 6] = [const { Thread::new() }; 6];
 /// The helper thread's step: 0 idle, 1 open the window, 2 a long
 /// window, 3 exit
 static PHASE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Start `f(arg)` on notice-test stack `i`; the tid
 fn nstart(i: usize, f: extern "C" fn(u64) -> !, arg: u64) -> i64 {
-    unsafe {
-        let top = (&raw mut NSTACKS[i] as *mut u8).add(16384) as u64;
-        spawn_thread(top, f, arg, &raw mut NCTIDS[i])
-    }
+    NTHREADS[i].start(f, arg)
 }
 
 /// Block (`how` 0) or unblock (1) SIGRTMIN+6 in this thread

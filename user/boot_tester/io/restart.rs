@@ -2,6 +2,7 @@
 //! SIGSTOP and SIGCONT without a handler do not start a timeout over,
 //! and poll(2) tells a handler's EINTR from what it found
 
+use core::sync::atomic::AtomicU32;
 use hk_syscall::{
     PollFd, Timespec, sys_exit, sys_fork, sys_futex, sys_kill, sys_nanosleep, sys_pipe, sys_poll,
     sys_wait4,
@@ -42,15 +43,8 @@ fn sleep_wait(_: i32) {
 
 fn futex_wait(_: i32) {
     const FUTEX_WAIT_PRIVATE: u32 = 128;
-    let mut w = 0u32;
-    sys_futex(
-        &mut w,
-        FUTEX_WAIT_PRIVATE,
-        0,
-        &ts(),
-        core::ptr::null_mut(),
-        0,
-    );
+    let w = AtomicU32::new(0);
+    sys_futex(&w, FUTEX_WAIT_PRIVATE, 0, Some(&ts()), None, 0);
 }
 
 /// Each wait in a child of its own, all stopped together. The child

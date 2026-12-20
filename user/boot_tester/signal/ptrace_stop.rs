@@ -29,6 +29,7 @@
 //!   thread's tid (Linux ptrace_signal: task_pid_vnr(current->parent))
 
 use crate::harness::T;
+use crate::thread::Thread;
 use hk_syscall::{
     Int, IoIn, IoOut, PR_SET_DUMPABLE, PTRACE_ATTACH, PTRACE_CONT, PTRACE_DETACH,
     PTRACE_GETSIGINFO, PTRACE_PEEKDATA, PTRACE_PEEKTEXT, PTRACE_SETOPTIONS, PTRACE_SINGLESTEP,
@@ -420,10 +421,7 @@ fn test_stop_kill() {
 /// The SIGUSR1 handler's si_pid in the tracee (0 until it runs)
 static SIPID: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
 
-#[repr(C, align(16))]
-struct TracerStack([u8; 16384]);
-static mut TRACER_STACK: TracerStack = TracerStack([0; 16384]);
-static mut TRACER_CTID: u32 = 0;
+static TRACER_THREAD: Thread = Thread::new();
 
 extern "C" fn on_usr1_info(_sig: i32, info: *const i32, _ctx: u64) {
     // siginfo: si_pid after si_signo, si_errno, si_code and padding
@@ -514,12 +512,9 @@ fn sipid_process() -> ! {
     if hk_syscall::sys_read(p[0] as u64, &mut b) != 1 {
         sys_exit(11);
     }
-    let top = unsafe { (&raw mut TRACER_STACK as *mut u8).add(16384) as u64 };
-    unsafe { core::ptr::write_volatile(&raw mut TRACER_CTID, 1) };
     let arg = ((c as u64) << 32) | p[0] as u64;
-    let tid =
-        unsafe { crate::mm::fork_mm::spawn_thread(top, sipid_tracer, arg, &raw mut TRACER_CTID) };
-    if tid <= 0 || !crate::mm::fork_mm::join(&raw mut TRACER_CTID) {
+    let tid = TRACER_THREAD.start(sipid_tracer, arg);
+    if tid <= 0 || !TRACER_THREAD.join() {
         sys_exit(12);
     }
     let code = SIPID.load(core::sync::atomic::Ordering::SeqCst);

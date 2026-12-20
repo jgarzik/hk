@@ -12,8 +12,9 @@
 //!   non-leader's getppid names the new parent too.
 
 use crate::harness::verdict;
-use crate::mm::fork_mm::{join, spawn_thread, spawn_thread_ptid};
 use crate::path::Path;
+use crate::thread::{THREAD_FLAGS, Thread};
+use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use hk_syscall::{
     PR_SET_CHILD_SUBREAPER, PR_SET_NAME, sys_close, sys_dup3, sys_execve, sys_exit, sys_exit_group,
     sys_faccessat, sys_fork, sys_getpid, sys_getppid, sys_gettid, sys_pipe2, sys_prctl, sys_read,
@@ -59,20 +60,17 @@ fn fork_ids() {
     );
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
-static mut PTID: u32 = 0;
-static mut SEEN: i64 = 0;
-static mut GO: u32 = 0;
+static THREAD: Thread = Thread::new();
+static PTID: AtomicU32 = AtomicU32::new(0);
+static SEEN: AtomicI64 = AtomicI64::new(0);
+static GO: AtomicU32 = AtomicU32::new(0);
 
 /// The thread names itself, records its own tid and stays until the
 /// test is done
 extern "C" fn record(_: u64) -> ! {
     sys_prctl(PR_SET_NAME, c"bt-thread", 0, 0, 0);
-    unsafe { core::ptr::write_volatile(&raw mut SEEN, sys_gettid()) };
-    while unsafe { core::ptr::read_volatile(&raw const GO) } == 0 {
+    SEEN.store(sys_gettid(), Ordering::Release);
+    while GO.load(Ordering::Acquire) == 0 {
         hk_syscall::sys_sched_yield();
     }
     sys_exit(0)
@@ -86,29 +84,22 @@ fn task_path(tid: i64) -> Path {
 /// clone's return, CLONE_PARENT_SETTID's word and the thread's gettid
 /// agree, differ from the pid, and name a /proc/self/task entry
 fn thread_ids() {
-    unsafe {
-        core::ptr::write_volatile(&raw mut CTID, 0);
-        core::ptr::write_volatile(&raw mut PTID, 0);
-        core::ptr::write_volatile(&raw mut SEEN, 0);
-        core::ptr::write_volatile(&raw mut GO, 0);
-    }
-    let top = unsafe { (&raw mut STACK as *mut u8).add(16384) as u64 };
-    let tid = unsafe { spawn_thread_ptid(top, record, 0, &raw mut CTID, &raw mut PTID) };
-    // CLONE_CHILD_CLEARTID clears the word at exit: it must hold the
-    // tid first (the thread waits for GO)
-    unsafe { core::ptr::write_volatile(&raw mut CTID, tid as u32) };
+    PTID.store(0, Ordering::Relaxed);
+    SEEN.store(0, Ordering::Relaxed);
+    GO.store(0, Ordering::Relaxed);
+    let tid = THREAD.start_with(THREAD_FLAGS, record, 0, Some(&PTID));
     // The task entry exists while the thread does: check before join
     let listed = tid > 0 && sys_faccessat(AT_FDCWD, &task_path(tid), 0) == 0;
     if tid > 0 {
-        while unsafe { core::ptr::read_volatile(&raw const SEEN) } == 0 {
+        while SEEN.load(Ordering::Acquire) == 0 {
             hk_syscall::sys_sched_yield();
         }
         task_files(tid);
     }
-    unsafe { core::ptr::write_volatile(&raw mut GO, 1) };
-    let joined = tid > 0 && join(&raw mut CTID);
-    let ptid = unsafe { core::ptr::read_volatile(&raw const PTID) } as i64;
-    let seen = unsafe { core::ptr::read_volatile(&raw const SEEN) };
+    GO.store(1, Ordering::Release);
+    let joined = tid > 0 && THREAD.join();
+    let ptid = PTID.load(Ordering::Acquire) as i64;
+    let seen = SEEN.load(Ordering::Acquire);
     let ok = tid > 0 && joined && ptid == tid && seen == tid && tid != sys_getpid() && listed;
     verdict(b"PID_TID_THREAD", ok, tid);
 }
@@ -154,8 +145,7 @@ fn exec_thread() {
     let pid = sys_fork();
     if pid == 0 {
         sys_dup3(p[1], 3, 0);
-        let top = unsafe { (&raw mut STACK as *mut u8).add(16384) as u64 };
-        unsafe { spawn_thread_ptid(top, exec_ids, 0, &raw mut CTID, core::ptr::null_mut()) };
+        THREAD.start(exec_ids, 0);
         // The leader waits (on a pipe of its own) to be ended by the exec
         let mut c = [0u8; 1];
         loop {
@@ -220,8 +210,7 @@ fn reparent() {
     );
 }
 
-static mut RSTACK: Stack = Stack([0; 16384]);
-static mut RCTID: u32 = 0;
+static RTHREAD: Thread = Thread::new();
 
 /// The orphan's thread: told to go (`arg` high half: the read end),
 /// it sends its getppid (low half: the write end) and ends the process
@@ -279,9 +268,8 @@ fn reparent_thread() {
 fn orphan(out: i32, go: i32) -> ! {
     let mut hold = [0i32; 2];
     sys_pipe2(&mut hold, 0);
-    let top = unsafe { (&raw mut RSTACK as *mut u8).add(16384) as u64 };
     let arg = ((go as u64) << 32) | out as u64;
-    let tid = unsafe { spawn_thread(top, report_ppid, arg, &raw mut RCTID) };
+    let tid = RTHREAD.start(report_ppid, arg);
     if tid <= 0 {
         sys_exit(1);
     }

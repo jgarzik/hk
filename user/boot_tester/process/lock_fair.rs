@@ -19,7 +19,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::harness::T;
-use crate::mm::fork_mm::{join, spawn_thread};
+use crate::thread::Thread;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_CREAT, O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE, Span,
     sys_close, sys_exit, sys_fork, sys_kill, sys_lseek, sys_mincore, sys_mmap, sys_mprotect,
@@ -195,11 +195,7 @@ const RWSEM_K: u64 = 500_000;
 static BASE: AtomicU64 = AtomicU64::new(0);
 static PROGRESS: Progress = Progress::new();
 
-/// One thread's stack
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACKS: [Stack; LOCKERS] = [const { Stack([0; 16384]) }; LOCKERS];
-static mut CTIDS: [u32; LOCKERS] = [0; LOCKERS];
+static THREADS: [Thread; LOCKERS] = [const { Thread::new() }; LOCKERS];
 
 /// Flip page `i`'s protection (the mmap_lock for writing; its VMA
 /// splits and merges)
@@ -247,12 +243,7 @@ fn against(f: extern "C" fn(u64) -> !, op: impl FnMut()) -> (bool, u64) {
     for (i, s) in started.iter_mut().enumerate() {
         // SAFETY: stack and tid word `i` belong to this thread alone
         // until its exit clears the word (joined below)
-        *s = unsafe {
-            let top = (&raw mut STACKS[i] as *mut u8).add(16384) as u64;
-            let ctid = &raw mut CTIDS[i];
-            core::ptr::write_volatile(ctid, 1);
-            spawn_thread(top, f, i as u64, ctid) > 0
-        };
+        *s = THREADS[i].start(f, i as u64) > 0;
     }
     let all = started.iter().all(|&s| s);
     let worst = if all { PROGRESS.worst(RWSEM_K, op) } else { 0 };
@@ -260,7 +251,7 @@ fn against(f: extern "C" fn(u64) -> !, op: impl FnMut()) -> (bool, u64) {
     let mut ok = all;
     for (i, &s) in started.iter().enumerate() {
         // SAFETY: the word of a started thread (see above)
-        ok &= s && join(unsafe { &raw mut CTIDS[i] });
+        ok &= s && THREADS[i].join();
     }
     (ok, worst)
 }

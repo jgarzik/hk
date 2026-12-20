@@ -33,6 +33,7 @@ use crate::harness::verdict;
 use crate::helpers::sleep_ms;
 use crate::path::Path;
 use crate::signal::ptrace_exit::stat_state;
+use crate::thread::Thread;
 use hk_syscall::{
     P_PID, PTRACE_ATTACH, PTRACE_CONT, PTRACE_GETSIGINFO, PTRACE_SEIZE, PTRACE_TRACEME, RUsage,
     SigInfo, Zeroable, sys_close, sys_exit, sys_exit_group, sys_fork, sys_kill, sys_pipe2,
@@ -80,10 +81,7 @@ pub(crate) fn in_child(name: &[u8], f: fn() -> i32) {
     verdict(name, st == 0, (st >> 8) as i64);
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACKS: [Stack; 2] = [const { Stack([0; 16384]) }; 2];
-static mut CTIDS: [u32; 2] = [0; 2];
+static THREADS: [Thread; 2] = [const { Thread::new() }; 2];
 
 /// Sleep in a loop forever (a thread)
 extern "C" fn idle(_: u64) -> ! {
@@ -106,10 +104,7 @@ fn spawn_three() -> (i64, [i64; 3]) {
         let mut tids = [0i64; 2];
         for (i, t) in tids.iter_mut().enumerate() {
             // SAFETY: this process's own stacks, one per thread
-            *t = unsafe {
-                let top = (&raw mut STACKS[i] as *mut u8).add(16384) as u64;
-                crate::mm::fork_mm::spawn_thread(top, idle, 0, &raw mut CTIDS[i])
-            };
+            *t = THREADS[i].start(idle, 0);
         }
         sys_write(p[1] as u64, &tids);
         loop {

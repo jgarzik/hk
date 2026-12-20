@@ -40,6 +40,7 @@
 //!   reports
 
 use crate::path::Path;
+use crate::thread::Thread;
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicI64, Ordering};
 
@@ -928,10 +929,7 @@ const SIGTERM: u32 = 15;
 const SIGSTOP: u32 = 19;
 const WNOHANG: i32 = 1;
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut KILL_STACK: Stack = Stack([0; 16384]);
-static mut KILL_CTID: u32 = 0;
+static KILL_THREAD: Thread = Thread::new();
 
 /// A thread that sleeps on a pipe no one writes (`fd`)
 extern "C" fn pgrp_kill_sleeper(fd: u64) -> ! {
@@ -962,11 +960,8 @@ fn pgrp_kill_threads(pg: i64, ready: [i32; 2]) -> i32 {
     setmask(0);
     sys_setpgid(0, pg as u64);
     let q = pipe();
-    let top = (&raw mut KILL_STACK) as u64 + 16384;
     // SAFETY: the stack and tid word are this process's alone
-    let tid = unsafe {
-        crate::mm::fork_mm::spawn_thread(top, pgrp_kill_sleeper, q[0] as u64, &raw mut KILL_CTID)
-    };
+    let tid = KILL_THREAD.start(pgrp_kill_sleeper, q[0] as u64);
     if tid < 0 {
         return 72;
     }

@@ -59,6 +59,7 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println, read_file, skip};
+use crate::thread::Thread;
 use hk_syscall::{
     F_SETFL, F_SETOWN, F_SETSIG, MqAttr, O_CREAT, O_RDWR, PR_SET_CHILD_SUBREAPER, PR_SET_PDEATHSIG,
     PTRACE_CONT, PTRACE_GETSIGINFO, PTRACE_SEIZE, PTRACE_SETSIGINFO, PTRACE_TRACEME, SigEvent,
@@ -698,13 +699,7 @@ extern "C" fn ign_after_leader(_: u64) -> ! {
 fn test_ignore_flush_no_leader() {
     let child = sys_fork();
     if child == 0 {
-        // SAFETY: the thread's own stack and tid word, used by it alone
-        unsafe {
-            let top = (&raw mut GROUP_STACK as *mut u8).add(16384) as u64;
-            let ctid = &raw mut GROUP_CTID;
-            core::ptr::write_volatile(ctid, 1);
-            crate::mm::fork_mm::spawn_thread(top, ign_after_leader, 0, ctid);
-        }
+        GROUP_THREAD.start(ign_after_leader, 0);
         sys_exit(0);
     }
     let mut st = 0i32;
@@ -718,10 +713,7 @@ fn test_ignore_flush_no_leader() {
 
 static GROUP_GOT: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
 static GROUP_UP: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
-static mut GROUP_CTID: u32 = 0;
-#[repr(C, align(16))]
-struct GroupStack([u8; 16384]);
-static mut GROUP_STACK: GroupStack = GroupStack([0; 16384]);
+static GROUP_THREAD: Thread = Thread::new();
 
 extern "C" fn group_handler(_: i32) {
     GROUP_GOT.store(
@@ -760,12 +752,7 @@ fn test_group_thread() {
         ];
         sys_rt_sigaction(SIGUSR1, act.as_ptr() as u64, 0, 8);
         // SAFETY: the thread's own stack and tid word, used by it alone
-        let tid = unsafe {
-            let top = (&raw mut GROUP_STACK as *mut u8).add(16384) as u64;
-            let ctid = &raw mut GROUP_CTID;
-            core::ptr::write_volatile(ctid, 1);
-            crate::mm::fork_mm::spawn_thread(top, group_waiter, 0, ctid)
-        };
+        let tid = GROUP_THREAD.start(group_waiter, 0);
         block(bit(SIGUSR1));
         while GROUP_UP.load(Ordering::Acquire) == 0 {
             hk_syscall::sys_sched_yield();
@@ -778,8 +765,7 @@ fn test_group_thread() {
             }
             hk_syscall::sys_sched_yield();
         }
-        let ok = GROUP_GOT.load(Ordering::Acquire) == tid
-            && crate::mm::fork_mm::join(&raw mut GROUP_CTID);
+        let ok = GROUP_GOT.load(Ordering::Acquire) == tid && GROUP_THREAD.join();
         hk_syscall::sys_exit_group(if ok { 0 } else { 1 });
     }
     let mut st = 0i32;
@@ -1235,8 +1221,7 @@ fn test_no_restorer() {
     }
 }
 
-static mut GONE_CTID: u32 = 0;
-static mut GONE_STACK: GroupStack = GroupStack([0; 16384]);
+static GONE_THREAD: Thread = Thread::new();
 
 static GONE_GO: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
 
@@ -1255,15 +1240,10 @@ fn test_timer_gone() {
     if c == 0 {
         let old = block(bit(SIGRT));
         // SAFETY: the thread's own stack and tid word
-        let tid = unsafe {
-            let top = (&raw mut GONE_STACK as *mut u8).add(16384) as u64;
-            let ctid = &raw mut GONE_CTID;
-            core::ptr::write_volatile(ctid, 1);
-            crate::mm::fork_mm::spawn_thread(top, gone_thread, 0, ctid)
-        };
+        let tid = GONE_THREAD.start(gone_thread, 0);
         let id = timer(SIGRT, 5, 4, tid as i32);
         GONE_GO.store(1, core::sync::atomic::Ordering::Release);
-        let joined = crate::mm::fork_mm::join(&raw mut GONE_CTID);
+        let joined = GONE_THREAD.join();
         arm(id, 5, 0);
         sleep_ms(50);
         let mut info = SigInfo::zeroed();
@@ -1356,10 +1336,7 @@ fn test_exit_signal_reparent() {
     }
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut TRACED_STACK: Stack = Stack([0; 16384]);
-static mut TRACED_CTID: u32 = 0;
+static TRACED_THREAD: Thread = Thread::new();
 
 /// Block in read() on `fd`, then exit the thread
 extern "C" fn read_exit(fd: u64) -> ! {
@@ -1402,11 +1379,8 @@ fn exit_signal_traced() -> i32 {
         let mut b = [0u8; 1];
         sys_read(seized[0] as u64, &mut b);
         // SAFETY: a stack of our own (this process's copy) for the thread
-        let top = unsafe { (&raw mut TRACED_STACK as *mut u8).add(16384) as u64 };
         // SAFETY: read_exit only reads a pipe and exits
-        let t = unsafe {
-            crate::mm::fork_mm::spawn_thread(top, read_exit, go[0] as u64, &raw mut TRACED_CTID)
-        };
+        let t = TRACED_THREAD.start(read_exit, go[0] as u64);
         if t < 0 {
             hk_syscall::sys_exit_group(1);
         }

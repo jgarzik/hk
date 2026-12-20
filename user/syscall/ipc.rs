@@ -5,6 +5,8 @@ use crate::buf::{Dst, Src};
 use crate::cmd::{Kind, Msgctl, Semctl, Shmctl};
 use crate::types::*;
 use core::ffi::CStr;
+use core::ptr;
+use core::sync::atomic::AtomicU32;
 
 /// mq_open(name, oflag, mode, attr)
 #[inline(always)]
@@ -149,62 +151,70 @@ pub fn sys_msgctl<K: Kind>(msqid: i32, cmd: Msgctl<K>, arg: K::Arg<'_>) -> i64 {
     unsafe { syscall!(SYS_MSGCTL, msqid, cmd.nr(), K::reg(arg)) }
 }
 
+/// futex(2); `word2` is the word of the two-word operations. The requeue
+/// operations are [`sys_futex_requeue`]'s.
 #[inline(always)]
 pub fn sys_futex(
-    uaddr: *mut u32,
+    word: &AtomicU32,
     op: u32,
     val: u32,
-    timeout: *const Timespec,
-    uaddr2: *mut u32,
+    timeout: Option<&Timespec>,
+    word2: Option<&AtomicU32>,
     val3: u32,
 ) -> i64 {
-    unsafe { syscall!(SYS_FUTEX, uaddr, op, val, timeout, uaddr2, val3) }
+    let word2 = word2.map_or(ptr::null_mut(), AtomicU32::as_ptr);
+    // SAFETY: the kernel reads and writes both words atomically
+    unsafe { syscall!(SYS_FUTEX, word.as_ptr(), op, val, timeout, word2, val3) }
 }
 
+/// FUTEX_REQUEUE, FUTEX_CMP_REQUEUE: wake `wake` waiters of `from` and move up
+/// to `requeue` others to `to`, if `from` still holds `val3`
 #[inline(always)]
-pub fn sys_set_robust_list(head: *const RobustListHead, len: usize) -> i64 {
+pub fn sys_futex_requeue(
+    from: &AtomicU32,
+    op: u32,
+    wake: u32,
+    requeue: u32,
+    to: &AtomicU32,
+    val3: u32,
+) -> i64 {
+    let (from, to) = (from.as_ptr(), to.as_ptr());
+    let cmd = op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+    assert!(matches!(cmd, FUTEX_REQUEUE | FUTEX_CMP_REQUEUE));
+    // SAFETY: the fourth argument is a count for these operations, and the
+    // kernel reads both words atomically
+    unsafe { syscall!(SYS_FUTEX, from, op, wake, requeue, to, val3) }
+}
+
+/// # Safety
+/// The kernel reads `head` when the thread exits, and writes the futex words
+/// of the list it heads: both stay valid until then, or until another head
+/// (or NULL) replaces it.
+#[inline(always)]
+pub unsafe fn sys_set_robust_list(head: *const RobustListHead, len: usize) -> i64 {
+    // SAFETY: the caller's contract
     unsafe { syscall!(SYS_SET_ROBUST_LIST, head, len) }
 }
 
+/// The address and the size of the head the thread `pid` has set
 #[inline(always)]
-pub fn sys_get_robust_list(
-    pid: i32,
-    head_ptr: *mut *const RobustListHead,
-    len_ptr: *mut usize,
-) -> i64 {
-    unsafe { syscall!(SYS_GET_ROBUST_LIST, pid, head_ptr, len_ptr) }
+pub fn sys_get_robust_list(pid: i32, head: &mut u64, len: &mut usize) -> i64 {
+    // SAFETY: live references to what the kernel writes
+    unsafe { syscall!(SYS_GET_ROBUST_LIST, pid, head, len) }
 }
 
-/// futex_waitv - wait on multiple futexes
+/// futex_waitv - wait on up to 128 futexes at once; the index of one that was
+/// woken
 ///
-/// # Arguments
-/// * `waiters` - Pointer to array of FutexWaitv structures
-/// * `nr_futexes` - Number of futexes in the array (1-128)
-/// * `flags` - Syscall flags (must be 0)
-/// * `timeout` - Optional pointer to absolute timeout (struct timespec)
-/// * `clockid` - Clock for timeout (CLOCK_MONOTONIC=1 or CLOCK_REALTIME=0)
-///
-/// # Returns
-/// * >= 0: Index of woken futex
-/// * -EINVAL: Invalid arguments
-/// * -EAGAIN: Value mismatch
-/// * -ETIMEDOUT: Timeout expired
+/// `flags` must be 0, `clockid` is the clock of the absolute `timeout`.
 #[inline(always)]
 pub fn sys_futex_waitv(
-    waiters: *const FutexWaitv,
-    nr_futexes: u32,
+    waiters: &[FutexWaitv<'_>],
     flags: u32,
-    timeout: *const Timespec,
+    timeout: Option<&Timespec>,
     clockid: i32,
 ) -> i64 {
-    unsafe {
-        syscall!(
-            SYS_FUTEX_WAITV,
-            waiters,
-            nr_futexes,
-            flags,
-            timeout,
-            clockid
-        )
-    }
+    let (list, n) = (waiters.as_ptr(), waiters.len());
+    // SAFETY: a live list of `n` waiters, whose words live as long
+    unsafe { syscall!(SYS_FUTEX_WAITV, list, n, flags, timeout, clockid) }
 }

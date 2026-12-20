@@ -5,13 +5,14 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
+use crate::thread::Thread;
+use hk_syscall::CLONE_THREAD;
 use hk_syscall::{
-    CLONE_SIGHAND, CLONE_VM, RLIMIT_NPROC, RLimit, Timespec, sys_clone, sys_execve, sys_exit,
-    sys_fork, sys_kill, sys_nanosleep, sys_sched_yield, sys_setrlimit, sys_setuid, sys_wait4,
+    CLONE_SIGHAND, CLONE_VM, RLIMIT_NPROC, RLimit, Timespec, sys_execve, sys_exit, sys_fork,
+    sys_kill, sys_nanosleep, sys_sched_yield, sys_setrlimit, sys_setuid, sys_wait4,
 };
 
 const EAGAIN: i64 = -11;
-const CLONE_THREAD: u64 = 0x0001_0000;
 const SIGKILL: u32 = 9;
 /// A uid no other test runs as: Linux counts all of its tasks
 const UID: u32 = 4242;
@@ -137,13 +138,13 @@ fn sleeper() -> i64 {
 
 /// A thread clone: the child (if the clone succeeds) exits at once
 fn thread() -> i64 {
-    #[repr(C, align(16))]
-    struct Stack([u8; 4096]);
-    static mut STACK: Stack = Stack([0; 4096]);
-    let top = unsafe { (&raw mut STACK as *mut u8).add(4096) } as u64;
-    let r = sys_clone(CLONE_VM | CLONE_SIGHAND | CLONE_THREAD, top, 0, 0, 0);
-    if r == 0 {
-        sys_exit(0); // exit(2): this thread only
+    static THREAD: Thread<4096> = Thread::new();
+    extern "C" fn quit(_: u64) -> ! {
+        sys_exit(0) // exit(2): this thread only
+    }
+    let r = THREAD.start_with(CLONE_VM | CLONE_SIGHAND | CLONE_THREAD, quit, 0, None);
+    if r > 0 {
+        THREAD.join();
     }
     r
 }

@@ -23,6 +23,7 @@
 //!   page is caught by an SA_ONSTACK handler
 
 use crate::harness::{R, check, report_r};
+use crate::thread::Thread;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE, SA_ONSTACK, SA_RESTORER,
     SA_SIGINFO, SIGCHLD, SIGSEGV, SIGUSR1, sys_exit, sys_exit_group, sys_fork, sys_getpid,
@@ -46,7 +47,7 @@ const PAGE: u64 = 4096;
 #[repr(C, align(16))]
 struct Stack([u8; ALT_SIZE as usize]);
 static mut ALT: Stack = Stack([0; ALT_SIZE as usize]);
-static mut THREAD_STACK: Stack = Stack([0; ALT_SIZE as usize]);
+static THREAD: Thread<{ ALT_SIZE as usize }> = Thread::new();
 
 /// Linux stack_t
 #[repr(C)]
@@ -370,7 +371,6 @@ fn test_fork() {
 
 /// What a vfork child or a thread found
 static mut CHILD_SAW: StackT = StackT::new(0, 0, 0);
-static mut CTID: u32 = 0;
 
 fn fork() -> R {
     let ss = StackT::new(alt(), 0, ALT_SIZE);
@@ -422,13 +422,10 @@ extern "C" fn thread(_arg: u64) -> ! {
 
 /// What a new CLONE_VM thread finds
 fn thread_saw() -> StackT {
-    use crate::mm::fork_mm::{join, spawn_thread};
     unsafe { core::ptr::write_volatile(&raw mut CHILD_SAW, StackT::new(0, -1, 0)) };
-    let top = (&raw mut THREAD_STACK) as u64 + ALT_SIZE;
     // Cleared by the thread's exit (CLONE_CHILD_CLEARTID)
-    unsafe { core::ptr::write_volatile(&raw mut CTID, 1) };
-    let tid = unsafe { spawn_thread(top, thread, 0, &raw mut CTID) };
-    if tid <= 0 || !join(&raw mut CTID) {
+    let tid = THREAD.start(thread, 0);
+    if tid <= 0 || !THREAD.join() {
         return StackT::new(0, -100, 0);
     }
     unsafe { core::ptr::read_volatile(&raw const CHILD_SAW) }

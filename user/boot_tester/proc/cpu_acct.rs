@@ -23,8 +23,8 @@
 //!   EINVAL
 
 use crate::harness::verdict;
-use crate::mm::fork_mm::{join, spawn_thread};
 use crate::path::Path;
+use crate::thread::Thread;
 use core::sync::atomic::{AtomicU32, Ordering};
 use hk_syscall::{RUsage, Timespec, Timeval, sys_clock_gettime, sys_getrusage, sys_nanosleep};
 
@@ -103,12 +103,7 @@ extern "C" fn burn_and_exit(_: u64) -> ! {
 
 fn exited() {
     let before = own_cpu_ms(true);
-    let ok = unsafe {
-        let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-        let ctid = &raw mut CTID;
-        core::ptr::write_volatile(ctid, 1);
-        spawn_thread(top, burn_and_exit, 0, ctid) > 0 && join(ctid)
-    };
+    let ok = THREAD.start(burn_and_exit, 0) > 0 && THREAD.join();
     let grew = own_cpu_ms(true) - before;
     verdict(b"CPU_ACCT_EXITED", ok && grew >= 180, grew);
 }
@@ -255,10 +250,7 @@ fn user() {
 
 static STOP: AtomicU32 = AtomicU32::new(0);
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 
 /// Spin without syscalls until told to stop (bounded, in case)
 extern "C" fn spin(_: u64) -> ! {
@@ -284,12 +276,7 @@ fn thread_cpu_ms(tid: i64) -> i64 {
 }
 
 fn spinner() {
-    let tid = unsafe {
-        let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-        let ctid = &raw mut CTID;
-        core::ptr::write_volatile(ctid, 1);
-        spawn_thread(top, spin, 0, ctid)
-    };
+    let tid = THREAD.start(spin, 0);
     if tid <= 0 {
         return verdict(b"CPU_ACCT_SPINNER", false, -1);
     }
@@ -297,6 +284,6 @@ fn spinner() {
     // The spinner has had its CPU for most of the 300 ms
     let seen = thread_cpu_ms(tid);
     STOP.store(1, Ordering::Relaxed);
-    let joined = join(&raw mut CTID);
+    let joined = THREAD.join();
     verdict(b"CPU_ACCT_SPINNER", joined && seen >= 100, seen);
 }

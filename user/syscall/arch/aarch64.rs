@@ -37,6 +37,49 @@ pub unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
     ret
 }
 
+/// clone(2) of a task that starts on a stack of its own and calls `f(arg)`
+/// there; the parent's result
+///
+/// # Safety
+/// - `stack_top` is the 16-byte aligned end of a stack no other task uses as
+///   long as the new one lives.
+/// - `ptid` and `ctid` are writable where `flags` makes the kernel store to
+///   them, `ctid` until the task has exited.
+/// - What `flags` shares stays sound with `f` running beside the caller.
+#[inline(never)]
+pub unsafe fn clone_on(
+    flags: u64,
+    stack_top: u64,
+    ptid: *mut u32,
+    ctid: *mut u32,
+    f: extern "C" fn(u64) -> !,
+    arg: u64,
+) -> i64 {
+    let ret: i64;
+    // SAFETY: the entry convention of `syscall6`; the child, on its empty
+    // stack, only calls `f` and never returns here. The rest is the caller's
+    // contract.
+    unsafe {
+        core::arch::asm!(
+            "svc 0",
+            "cbnz x0, 2f",
+            "mov x0, x9",
+            "blr x10",
+            "brk #0",
+            "2:",
+            inlateout("x0") flags.cast_signed() => ret,
+            in("x1") stack_top,
+            in("x2") ptid,
+            in("x3") 0u64,
+            in("x4") ctid,
+            in("x8") SYS_CLONE,
+            in("x9") arg,
+            in("x10") f,
+        );
+    }
+    ret
+}
+
 pub const SYS_IO_SETUP: u64 = 0;
 pub const SYS_IO_DESTROY: u64 = 1;
 pub const SYS_IO_SUBMIT: u64 = 2;

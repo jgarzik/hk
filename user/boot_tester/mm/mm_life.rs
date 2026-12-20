@@ -4,18 +4,18 @@
 use crate::harness::verdict_detail;
 use crate::helpers::{host_mode, print, print_num, println, skip};
 use crate::path::Path;
+use crate::thread::Thread;
 use core::ffi::CStr;
+use hk_syscall::CLONE_THREAD;
 use hk_syscall::{
     CLONE_SIGHAND, CLONE_VM, EXEC_STRINGS, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MREMAP_FIXED,
     MREMAP_MAYMOVE, O_RDONLY, P_PID, PROT_NONE, PROT_READ, PROT_WRITE, SigInfo, Timespec, WEXITED,
-    Zeroable, sys_clone, sys_close, sys_execve, sys_exit, sys_fork, sys_getcpu, sys_kill,
-    sys_madvise, sys_mincore, sys_mmap, sys_mprotect, sys_mremap, sys_munmap, sys_nanosleep,
-    sys_open, sys_pread64, sys_read, sys_sched_getaffinity, sys_sched_setaffinity, sys_sched_yield,
+    Zeroable, sys_close, sys_execve, sys_exit, sys_fork, sys_getcpu, sys_kill, sys_madvise,
+    sys_mincore, sys_mmap, sys_mprotect, sys_mremap, sys_munmap, sys_nanosleep, sys_open,
+    sys_pread64, sys_read, sys_sched_getaffinity, sys_sched_setaffinity, sys_sched_yield,
     sys_vfork, sys_wait4, sys_waitid,
 };
 
-const CLONE_THREAD: u64 = 0x0001_0000;
-const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 const SIGKILL: u32 = 9;
 const PAGE: u64 = 4096;
 const ENOMEM: i64 = -12;
@@ -345,23 +345,16 @@ fn exec_chain() -> bool {
 /// A thread is created and exits; its user stack is reused only after
 /// CLONE_CHILD_CLEARTID shows it gone
 fn thread() -> bool {
-    #[repr(C, align(16))]
-    struct Stack([u8; 8192]);
-    static mut STACK: Stack = Stack([0; 8192]);
-    static mut CTID: u32 = 0;
-    let top = unsafe { (&raw mut STACK as *mut u8).add(8192) } as u64;
-    let ctid = &raw mut CTID;
-    unsafe { core::ptr::write_volatile(ctid, 1) };
-    let flags = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD | CLONE_CHILD_CLEARTID;
-    let r = sys_clone(flags, top, 0, ctid as u64, 0);
-    if r == 0 {
-        sys_exit(0); // exit(2): this thread only
+    static THREAD: Thread<8192> = Thread::new();
+    extern "C" fn quit(_: u64) -> ! {
+        sys_exit(0) // exit(2): this thread only
     }
-    if r < 0 {
+    let flags = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
+    if THREAD.start_with(flags, quit, 0, None) < 0 {
         return false;
     }
     let mut spins = 0u32;
-    while unsafe { core::ptr::read_volatile(ctid) } != 0 {
+    while THREAD.running() {
         spins += 1;
         if spins > 1_000_000 {
             return false;

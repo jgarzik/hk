@@ -23,6 +23,7 @@
 
 use crate::harness::verdict;
 use crate::helpers::{read_file, sleep_ms};
+use crate::thread::Thread;
 use hk_syscall::{
     PR_SET_CHILD_SUBREAPER, PTRACE_SEIZE, PTRACE_TRACEME, SigInfo, Zeroable, sys_close, sys_exit,
     sys_exit_group, sys_fork, sys_kill, sys_pipe2, sys_prctl, sys_ptrace, sys_read,
@@ -175,17 +176,13 @@ fn exitkill() -> i32 {
     if st != SIGKILL as i32 { 3 } else { 0 }
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 
 /// Start `f(arg)` as a thread of the calling process; its tid
 fn start(f: extern "C" fn(u64) -> !, arg: u64) -> i64 {
     // SAFETY: the stack is this process's own copy, used by one thread
-    let top = unsafe { (&raw mut STACK as *mut u8).add(16384) as u64 };
     // SAFETY: `f` only reads a pipe and exits
-    unsafe { crate::mm::fork_mm::spawn_thread(top, f, arg, &raw mut CTID) }
+    THREAD.start(f, arg)
 }
 
 /// Read a byte from `fd`, then exit the thread with 5

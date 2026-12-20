@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::{find_blkdev, swap_off, swap_on};
-use crate::mm::fork_mm::{join, spawn_thread};
+use crate::thread::Thread;
 use hk_syscall::{
     IoOut, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, O_RDONLY, PROT_READ, PROT_WRITE, Span, sys_close,
     sys_exit, sys_fork, sys_madvise, sys_mmap, sys_munmap, sys_open, sys_preadv, sys_sched_yield,
@@ -104,10 +104,7 @@ static BAD: AtomicI64 = AtomicI64::new(0);
 /// For the munmap race: reads may fail with EFAULT
 static MAY_FAULT: AtomicU64 = AtomicU64::new(0);
 
-#[repr(C, align(16))]
-struct Stack([u8; 32768]);
-static mut STACK: Stack = Stack([0; 32768]);
-static mut CTID: u32 = 0;
+static THREAD: Thread<32768> = Thread::new();
 
 /// The reader thread: ROUNDS O_DIRECT reads, each checked
 extern "C" fn reader(_: u64) -> ! {
@@ -144,14 +141,9 @@ fn race(fd: i32, buf: u64, may_fault: bool, step: &mut dyn FnMut(u64)) -> R {
     BAD.store(0, Ordering::Relaxed);
     DONE.store(0, Ordering::Relaxed);
     MAY_FAULT.store(u64::from(may_fault), Ordering::Relaxed);
-    let ctid = &raw mut CTID;
     // SAFETY: one reader at a time; it is joined before the next race
-    let top = unsafe { (&raw mut STACK).cast::<u8>().add(32768) } as u64;
     // SAFETY: a stack and tid word no other thread uses
-    let tid = unsafe {
-        ctid.write_volatile(1);
-        spawn_thread(top, reader, 0, ctid)
-    };
+    let tid = THREAD.start(reader, 0);
     check(b"thread", tid > 0, tid)?;
     let mut i = 0u64;
     while DONE.load(Ordering::Acquire) == 0 {
@@ -159,7 +151,7 @@ fn race(fd: i32, buf: u64, may_fault: bool, step: &mut dyn FnMut(u64)) -> R {
         i += 1;
         sys_sched_yield();
     }
-    check(b"join", join(ctid), 0)?;
+    check(b"join", THREAD.join(), 0)?;
     let bad = BAD.load(Ordering::Relaxed);
     check(b"read", bad == 0, bad)
 }

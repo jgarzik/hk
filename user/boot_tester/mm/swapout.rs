@@ -12,6 +12,7 @@ use crate::helpers::{
 };
 use crate::proc::vmstat::majflt;
 use crate::process::preempt::ncpus_allowed;
+use crate::thread::Thread;
 use core::ffi::CStr;
 use hk_syscall::{
     MADV_COLD, MADV_PAGEOUT, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_FIXED, MREMAP_MAYMOVE,
@@ -549,10 +550,7 @@ fn swapoff_swapped(path: &CStr) {
 /// Pages written while swapoff runs, per round
 const RACE_PAGES: u64 = 32;
 
-#[repr(C, align(16))]
-struct ThreadStack([u8; 16384]);
-static mut RACE_STACK: ThreadStack = ThreadStack([0; 16384]);
-static mut RACE_CTID: u32 = 0;
+static RACE_THREAD: Thread = Thread::new();
 /// The swap path, and what swapoff returned (i64::MIN: not yet)
 static RACE_PATH: AtomicU64 = AtomicU64::new(0);
 static RACE_RC: AtomicI64 = AtomicI64::new(i64::MIN);
@@ -573,7 +571,6 @@ extern "C" fn swapoff_thread(_: u64) -> ! {
 /// data stays; the device is torn down only after its last user (hk:
 /// SwapInfo's release asserts a sleepable context)
 fn swapoff_race(path: &CStr) {
-    use crate::mm::fork_mm::{join, spawn_thread};
     let len = RACE_PAGES * 4096;
     RACE_PATH.store(path.as_ptr() as u64, Ordering::Release);
     let mut code = 0i64;
@@ -593,17 +590,14 @@ fn swapoff_race(path: &CStr) {
         // Read back: swap-cache pages, mapped read-only
         let read = check(p, len, 10 + round).is_none();
         RACE_RC.store(i64::MIN, Ordering::Relaxed);
-        let ctid = &raw mut RACE_CTID;
-        let top = unsafe { (&raw mut RACE_STACK as *mut u8).add(16384) } as u64;
-        unsafe { core::ptr::write_volatile(ctid, 1) };
-        if unsafe { spawn_thread(top, swapoff_thread, 0, ctid) } <= 0 {
+        if RACE_THREAD.start(swapoff_thread, 0) <= 0 {
             swap_off(path);
             sys_munmap(p, len);
             code = 3;
             break;
         }
         fill(p, len, 100 + round);
-        let joined = join(ctid);
+        let joined = RACE_THREAD.join();
         let rc = RACE_RC.load(Ordering::Acquire);
         let total = proc_kb(c"/proc/meminfo", b"SwapTotal:");
         let data = check(p, len, 100 + round).is_none();

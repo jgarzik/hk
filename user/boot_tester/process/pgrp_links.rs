@@ -13,8 +13,8 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
-use crate::mm::fork_mm::{join, spawn_thread};
 use crate::signal::signals::restorer_addr;
+use crate::thread::Thread;
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use hk_syscall::{
     SA_RESTORER, sys_close, sys_exit, sys_fork, sys_getpgid, sys_getpgrp, sys_getpid,
@@ -50,10 +50,7 @@ struct SigAction {
     mask: u64,
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 
 /// SIGUSR1 deliveries in the child
 static HITS: AtomicU32 = AtomicU32::new(0);
@@ -138,9 +135,7 @@ fn child() -> u32 {
     }
     WAKE_FD.store(wake[0] as i64, Ordering::SeqCst);
     let me = sys_getpid();
-    let top = unsafe { (&raw mut STACK as *mut u8).add(16384) as u64 };
-    unsafe { core::ptr::write_volatile(&raw mut CTID, 1) };
-    let tid = unsafe { spawn_thread(top, thread, 0, &raw mut CTID) };
+    let tid = THREAD.start(thread, 0);
     if tid <= 0 || !wait_ready() {
         return 0xff;
     }
@@ -174,7 +169,7 @@ fn child() -> u32 {
 
     let b = 1u8;
     sys_write(wake[1] as u64, &b);
-    if !join(&raw mut CTID) {
+    if !THREAD.join() {
         fails |= 0x80;
     }
     fails

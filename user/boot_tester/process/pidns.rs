@@ -34,9 +34,9 @@
 
 use crate::harness::report_step;
 use crate::helpers::println;
-use crate::mm::fork_mm::{join, spawn_thread};
 use crate::net::sk::{cmsg_find, recv_msg, send, setint};
 use crate::net::unix::send_cmsg;
+use crate::thread::Thread;
 use core::sync::atomic::{AtomicI32, Ordering};
 use hk_syscall::{
     AF_UNIX, CLONE_CHILD_SETTID, CLONE_NEWPID, CLONE_PARENT_SETTID, CloneArgs, P_PID, SO_PASSCRED,
@@ -450,14 +450,8 @@ fn scm() -> i32 {
     }
 }
 
-/// A stack for the thread [`unshare`] must not get, and its
-/// CLONE_CHILD_CLEARTID word
-static mut STACK: [u64; 512] = [0; 512];
-static mut CTID: u32 = 0;
-
-fn stack_top() -> u64 {
-    (&raw mut STACK) as u64 + 512 * 8
-}
+/// The thread [`unshare`] must not get
+static THREAD: Thread<4096> = Thread::new();
 
 extern "C" fn quit(_: u64) -> ! {
     sys_exit(0)
@@ -471,17 +465,11 @@ fn unshare() -> i32 {
     if sys_getpid() != me {
         return 2;
     }
-    let ctid = &raw mut CTID;
-    // SAFETY: the thread runs `quit` on a stack of its own; `ctid` is
-    // a static it clears at exit
-    let thread = unsafe {
-        core::ptr::write_volatile(ctid, 1);
-        spawn_thread(stack_top(), quit, 0, ctid)
-    };
+    let thread = THREAD.start(quit, 0);
     if thread != EINVAL {
         // Gone before this thread decides the process's status
         if thread > 0 {
-            join(ctid);
+            THREAD.join();
         }
         return 3;
     }

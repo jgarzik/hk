@@ -19,6 +19,7 @@
 //!   timerfd fires), timerfd on monotonic_raw is EINVAL
 
 use crate::helpers::{print, print_num, println};
+use crate::thread::Thread;
 use hk_syscall::{
     ITimerSpec, SigEvent, Timespec, sys_clock_getres, sys_clock_gettime, sys_clock_nanosleep,
     sys_close, sys_exit, sys_fork, sys_getpid, sys_kill, sys_read, sys_timer_create,
@@ -198,10 +199,7 @@ fn cpu() {
 
 static OWN_TID_RESULT: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(1);
 
-#[repr(C, align(16))]
-struct ThreadStack([u8; 16384]);
-static mut OWN_STACK: ThreadStack = ThreadStack([0; 16384]);
-static mut OWN_CTID: u32 = 0;
+static OWN_THREAD: Thread = Thread::new();
 
 extern "C" fn own_tid_thread(_: u64) -> ! {
     let clock = cpuclock(hk_syscall::sys_gettid(), false);
@@ -224,15 +222,8 @@ extern "C" fn own_tid_thread(_: u64) -> ! {
 /// pid_for_clock maps it to the process) and clock_getres of it is
 /// EINVAL; 0, the errno, or -2000 if getres accepted it
 fn own_tid_clock() -> i64 {
-    unsafe {
-        let top = (&raw mut OWN_STACK as *mut u8).add(16384) as u64;
-        let ctid = &raw mut OWN_CTID;
-        core::ptr::write_volatile(ctid, 1);
-        if crate::mm::fork_mm::spawn_thread(top, own_tid_thread, 0, ctid) < 0
-            || !crate::mm::fork_mm::join(ctid)
-        {
-            return -1000;
-        }
+    if OWN_THREAD.start(own_tid_thread, 0) < 0 || !OWN_THREAD.join() {
+        return -1000;
     }
     OWN_TID_RESULT.load(core::sync::atomic::Ordering::Relaxed)
 }

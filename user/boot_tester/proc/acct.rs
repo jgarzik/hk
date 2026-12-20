@@ -19,7 +19,7 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
-use crate::mm::fork_mm::spawn_thread;
+use crate::thread::Thread;
 use core::ffi::CStr;
 use hk_syscall::{
     O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, Timespec, sys_acct, sys_close, sys_exit_group, sys_fork,
@@ -132,10 +132,7 @@ fn test_acct_pidns() {
 
 const THREADS: usize = 7;
 
-#[repr(C, align(16))]
-struct ThreadStack([u8; 16384]);
-static mut STACKS: [ThreadStack; THREADS] = [const { ThreadStack([0; 16384]) }; THREADS];
-static mut CTIDS: [u32; THREADS] = [0; THREADS];
+static WORKERS: [Thread; THREADS] = [const { Thread::new() }; THREADS];
 
 /// A thread that sleeps until its group dies
 extern "C" fn sleeper(_: u64) -> ! {
@@ -163,11 +160,7 @@ fn test_acct_group_once() {
     let pid = sys_fork();
     if pid == 0 {
         for i in 0..THREADS {
-            // SAFETY: each thread gets its own static stack and tid word
-            unsafe {
-                let top = (&raw mut STACKS[i] as *mut u8).add(16384) as u64;
-                spawn_thread(top, sleeper, 0, &raw mut CTIDS[i]);
-            }
+            WORKERS[i].start(sleeper, 0);
         }
         let ts = Timespec {
             tv_sec: 0,

@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::harness::verdict;
 use crate::helpers::sleep_ms;
-use crate::mm::fork_mm::{join, spawn_thread};
+use crate::thread::Thread;
 use hk_syscall::{
     CLOCK_MONOTONIC, IoIn, MADV_DONTNEED, MAP_ANONYMOUS, MAP_PRIVATE, O_CREAT, O_RDONLY, O_RDWR,
     O_TRUNC, PROT_EXEC, PROT_READ, PROT_WRITE, Remote, SA_RESTART, SA_RESTORER, Span, Timespec,
@@ -69,25 +69,16 @@ fn mono_ms() -> i64 {
     ts.tv_sec * 1000 + ts.tv_nsec / 1_000_000
 }
 
-/// One thread's stack
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
 const THREADS: usize = 4;
-static mut STACKS: [Stack; THREADS] = [const { Stack([0; 16384]) }; THREADS];
-static mut CTIDS: [u32; THREADS] = [0; THREADS];
+static WORKERS: [Thread; THREADS] = [const { Thread::new() }; THREADS];
 
 /// Start `f(arg)` on stack `i`; the tid, or -errno
 fn start(i: usize, f: extern "C" fn(u64) -> !, arg: u64) -> i64 {
-    unsafe {
-        let top = (&raw mut STACKS[i] as *mut u8).add(16384) as u64;
-        let ctid = &raw mut CTIDS[i];
-        core::ptr::write_volatile(ctid, 1);
-        spawn_thread(top, f, arg, ctid)
-    }
+    WORKERS[i].start(f, arg)
 }
 
 fn wait_thread(i: usize) -> bool {
-    join(unsafe { &raw mut CTIDS[i] })
+    WORKERS[i].join()
 }
 
 /// Timer ticks keep coming while a syscall runs long without sleeping

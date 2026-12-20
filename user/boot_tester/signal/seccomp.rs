@@ -40,8 +40,8 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
-use crate::mm::fork_mm::{join, spawn_thread};
 use crate::signal::signals::restorer_addr;
+use crate::thread::Thread;
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use hk_syscall::{
     PR_SET_NO_NEW_PRIVS, SA_RESTORER, SECCOMP_GET_ACTION_AVAIL, SECCOMP_GET_NOTIF_SIZES,
@@ -169,13 +169,8 @@ fn flags() {
     );
     let st = child(|| {
         let allow = [ins(RET_K, 0, 0, RET_ALLOW)];
-        unsafe {
-            let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-            let ctid = &raw mut CTID;
-            core::ptr::write_volatile(ctid, 1);
-            if spawn_thread(top, own_filter, 0, ctid) <= 0 {
-                return 1;
-            }
+        if THREAD.start(own_filter, 0) <= 0 {
+            return 1;
         }
         while READY.load(Ordering::Acquire) == 0 {
             core::hint::spin_loop();
@@ -189,7 +184,7 @@ fn flags() {
         let killable = load(&allow, WAIT_KILLABLE_RECV);
         let spec = load(&allow, SPEC_ALLOW);
         GO.store(1, Ordering::Release);
-        join(&raw mut CTID);
+        THREAD.join();
         match () {
             _ if tid <= 0 => 3,
             _ if esrch != ESRCH => 4,
@@ -274,10 +269,7 @@ fn kill_process() {
     report(b"SECCOMP_KILL_PROCESS", st & 0x7f == SIGSYS as i32, st);
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 static THREAD_RET: AtomicI64 = AtomicI64::new(0);
 static GO: AtomicU32 = AtomicU32::new(0);
 
@@ -291,12 +283,7 @@ extern "C" fn call_getppid(_: u64) -> ! {
 
 /// Start the getppid thread (it waits for GO)
 fn start_thread() -> bool {
-    unsafe {
-        let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-        let ctid = &raw mut CTID;
-        core::ptr::write_volatile(ctid, 1);
-        spawn_thread(top, call_getppid, 0, ctid) > 0
-    }
+    THREAD.start(call_getppid, 0) > 0
 }
 
 fn kill_thread() {
@@ -315,7 +302,7 @@ fn kill_thread() {
         }
         THREAD_RET.store(12345, Ordering::Release);
         GO.store(1, Ordering::Release);
-        if !join(&raw mut CTID) {
+        if !THREAD.join() {
             return 3;
         }
         // It never returned from getppid
@@ -477,7 +464,7 @@ fn tsync() {
             return 2;
         }
         GO.store(1, Ordering::Release);
-        if !join(&raw mut CTID) {
+        if !THREAD.join() {
             return 3;
         }
         if THREAD_RET.load(Ordering::Acquire) == -6 {
@@ -529,13 +516,8 @@ extern "C" fn tsync_after_leader(_: u64) -> ! {
 
 fn tsync_zombie() {
     let st = child(|| {
-        unsafe {
-            let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-            let ctid = &raw mut CTID;
-            core::ptr::write_volatile(ctid, 1);
-            if spawn_thread(top, tsync_after_leader, 0, ctid) <= 0 {
-                return 1;
-            }
+        if THREAD.start(tsync_after_leader, 0) <= 0 {
+            return 1;
         }
         // The leader's own filter, then it exits alone
         let prog = [ins(RET_K, 0, 0, RET_ALLOW)];

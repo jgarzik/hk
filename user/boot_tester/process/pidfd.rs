@@ -31,8 +31,8 @@
 
 use crate::harness::{fail_num, pass, verdict};
 use crate::helpers::{linux_at_least, msleep, print, print_num, println};
-use crate::mm::fork_mm::{join, spawn_thread};
 use crate::path::Path;
+use crate::thread::Thread;
 use hk_syscall::{
     CloneArgs, F_DUPFD, F_GETFD, O_NONBLOCK, P_PIDFD, POLLHUP, POLLIN, PTRACE_SEIZE, PollFd,
     RLIMIT_NOFILE, RLimit, SIGKILL, SigInfo, WEXITED, Zeroable, sys_clone, sys_clone3, sys_close,
@@ -62,17 +62,12 @@ pub fn run_tests() {
     test_pidfd_emfile();
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 
 /// Start `f(arg)` as a second thread of this process: its tid
 fn start(f: extern "C" fn(u64) -> !, arg: u64) -> i64 {
-    let top = unsafe { (&raw mut STACK as *mut u8).add(16384) as u64 };
     // Nonzero until the thread's exit clears it (no CLONE_CHILD_SETTID)
-    unsafe { core::ptr::write_volatile(&raw mut CTID, 1) };
-    unsafe { spawn_thread(top, f, arg, &raw mut CTID) }
+    THREAD.start(f, arg)
 }
 
 /// Read a byte from `fd`, then exit the thread with status 3
@@ -182,7 +177,7 @@ fn test_pidfd_open_thread() {
         let t = start(exit_after, go[0] as u64);
         let r = sys_pidfd_open(t as i32, 0);
         sys_write(go[1] as u64, b"x");
-        join(&raw mut CTID);
+        THREAD.join();
         let want = if linux_at_least(6, 16) { -2 } else { -22 };
         sys_exit_group(if t > 0 && r == want { 0 } else { 1 });
     }

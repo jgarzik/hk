@@ -4,7 +4,7 @@
 
 use crate::harness::{T, fail_num};
 use crate::helpers::{print, print_num, println};
-use crate::mm::fork_mm::{join, spawn_thread};
+use crate::thread::Thread;
 use core::sync::atomic::{AtomicI64, Ordering};
 use hk_syscall::{
     IoIn, IoOut, PR_SET_DUMPABLE, Remote, SYS_PROCESS_VM_READV, Span, sys_exit, sys_fork,
@@ -31,10 +31,7 @@ pub fn run_tests() {
 static SIB_RESULT: AtomicI64 = AtomicI64::new(0);
 static SIB_DATA: [u8; 8] = *b"sibling!";
 
-#[repr(C, align(16))]
-struct SibStack([u8; 16384]);
-static mut SIB_STACK: SibStack = SibStack([0; 16384]);
-static mut SIB_CTID: u32 = 0;
+static SIB_THREAD: Thread = Thread::new();
 
 /// Thread body: read the process's own memory by pid
 extern "C" fn sib_reader(_: u64) -> ! {
@@ -60,13 +57,8 @@ fn test_process_vm_sibling() {
             sys_exit(2);
         }
         sys_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-        unsafe {
-            let top = (&raw mut SIB_STACK as *mut u8).add(16384) as u64;
-            let ctid = &raw mut SIB_CTID;
-            core::ptr::write_volatile(ctid, 1);
-            if spawn_thread(top, sib_reader, 0, ctid) < 0 || !join(ctid) {
-                sys_exit(3);
-            }
+        if SIB_THREAD.start(sib_reader, 0) < 0 || !SIB_THREAD.join() {
+            sys_exit(3);
         }
         sys_exit(if SIB_RESULT.load(Ordering::Relaxed) == 1 {
             0

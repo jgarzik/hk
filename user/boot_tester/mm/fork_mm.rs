@@ -81,6 +81,7 @@
 //!   removes the segment midway; at the end the id is gone and the
 //!   memory comes back
 
+use crate::thread::Thread;
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -1174,23 +1175,13 @@ fn shm_attach_addr() {
 // FORK_COW_RACE: writer threads vs fork
 // ---------------------------------------------------------------------
 
-const CLONE_THREAD_FLAGS: u64 = 0x100 // CLONE_VM
-    | 0x200 // CLONE_FS
-    | 0x400 // CLONE_FILES
-    | 0x800 // CLONE_SIGHAND
-    | 0x1_0000 // CLONE_THREAD
-    | 0x4_0000 // CLONE_SYSVSEM
-    | 0x20_0000; // CLONE_CHILD_CLEARTID
 const RACE_PAGES: u64 = 8;
 const WRITERS: usize = 2;
 
 static RACE_BASE: AtomicU64 = AtomicU64::new(0);
 static RACE_STOP: AtomicU64 = AtomicU64::new(0);
 
-#[repr(C, align(16))]
-struct ThreadStack([u8; 16384]);
-static mut STACKS: [ThreadStack; WRITERS] = [const { ThreadStack([0; 16384]) }; WRITERS];
-static mut CTIDS: [u32; WRITERS] = [0; WRITERS];
+static THREADS: [Thread; WRITERS] = [const { Thread::new() }; WRITERS];
 
 /// Writer thread `idx`: bump its word (idx) of every page until stopped
 /// (yielding now and then)
@@ -1208,106 +1199,6 @@ extern "C" fn writer(idx: u64) -> ! {
         }
     }
     sys_exit(0)
-}
-
-/// Start a thread running `f(arg)` on `stack_top`; its tid word `ctid`
-/// is cleared (and woken) when it exits. The tid, or -errno.
-pub(crate) unsafe fn spawn_thread(
-    stack_top: u64,
-    f: extern "C" fn(u64) -> !,
-    arg: u64,
-    ctid: *mut u32,
-) -> i64 {
-    unsafe { spawn_thread_ptid(stack_top, f, arg, ctid, core::ptr::null_mut()) }
-}
-
-/// [`spawn_thread`], with the tid also stored at `ptid` in the caller's
-/// memory (CLONE_PARENT_SETTID) unless it is null
-pub(crate) unsafe fn spawn_thread_ptid(
-    stack_top: u64,
-    f: extern "C" fn(u64) -> !,
-    arg: u64,
-    ctid: *mut u32,
-    ptid: *mut u32,
-) -> i64 {
-    const CLONE_PARENT_SETTID: u64 = 0x10_0000;
-    let flags = if ptid.is_null() {
-        CLONE_THREAD_FLAGS
-    } else {
-        CLONE_THREAD_FLAGS | CLONE_PARENT_SETTID
-    };
-    let ret: i64;
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        core::arch::asm!(
-            "syscall",
-            "test rax, rax",
-            "jnz 2f",
-            "mov rdi, r12",
-            "call r13",
-            "ud2",
-            "2:",
-            inlateout("rax") 56i64 => ret,
-            in("rdi") flags,
-            in("rsi") stack_top,
-            in("rdx") ptid,
-            in("r10") ctid,
-            in("r8") 0u64,
-            in("r12") arg,
-            in("r13") f,
-            lateout("rcx") _,
-            lateout("r11") _,
-        );
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        core::arch::asm!(
-            "svc 0",
-            "cbnz x0, 2f",
-            "mov x0, x9",
-            "blr x10",
-            "brk #0",
-            "2:",
-            inlateout("x0") flags as i64 => ret,
-            in("x1") stack_top,
-            in("x2") ptid,
-            in("x3") 0u64,
-            in("x4") ctid,
-            in("x8") 220u64,
-            in("x9") arg,
-            in("x10") f,
-        );
-    }
-    ret
-}
-
-/// Wait (up to 60 s) for the thread whose tid word is `ctid` to exit:
-/// its exit clears the word and wakes a futex wait on it
-/// (CLONE_CHILD_CLEARTID). Bounded by time, not by a count of yields,
-/// which a waiter alone on its CPU runs through at once.
-pub(crate) fn join(ctid: *mut u32) -> bool {
-    let t0 = crate::net::sk::now_ms();
-    loop {
-        let v = unsafe { core::ptr::read_volatile(ctid) };
-        if v == 0 {
-            return true;
-        }
-        if crate::net::sk::now_ms() - t0 > 60_000 {
-            return false;
-        }
-        let ts = hk_syscall::Timespec {
-            tv_sec: 0,
-            tv_nsec: 100_000_000,
-        };
-        hk_syscall::sys_futex(
-            ctid,
-            hk_syscall::FUTEX_WAIT,
-            v,
-            &ts,
-            core::ptr::null_mut(),
-            0,
-        );
-    }
 }
 
 /// Child of one race round: its pages must not change (the writer
@@ -1349,10 +1240,7 @@ fn cow_race() {
     RACE_STOP.store(0, Ordering::Relaxed);
     let mut started = 0;
     for i in 0..WRITERS {
-        let ctid = unsafe { &raw mut CTIDS[i] } as *mut u32;
-        let top = unsafe { (&raw mut STACKS[i] as *mut u8).add(16384) } as u64;
-        unsafe { core::ptr::write_volatile(ctid, 1) };
-        if unsafe { spawn_thread(top, writer, i as u64, ctid) } > 0 {
+        if THREADS[i].start(writer, i as u64) > 0 {
             started += 1;
         }
     }
@@ -1377,7 +1265,7 @@ fn cow_race() {
     }
     RACE_STOP.store(1, Ordering::Relaxed);
     for i in 0..WRITERS {
-        if !join(unsafe { &raw mut CTIDS[i] } as *mut u32) && code == 0 {
+        if !THREADS[i].join() && code == 0 {
             code = -3;
         }
     }
@@ -1483,10 +1371,7 @@ fn trunc_fork_race() {
     TRUNC_FD.store(fd as u64, Ordering::Relaxed);
     TRUNC_GO.store(0, Ordering::Relaxed);
     TRUNC_DONE.store(0, Ordering::Relaxed);
-    let ctid = unsafe { &raw mut CTIDS[0] } as *mut u32;
-    let top = unsafe { (&raw mut STACKS[0] as *mut u8).add(16384) } as u64;
-    unsafe { core::ptr::write_volatile(ctid, 1) };
-    let mut code = if unsafe { spawn_thread(top, truncater, 0, ctid) } > 0 {
+    let mut code = if THREADS[0].start(truncater, 0) > 0 {
         0
     } else {
         -2
@@ -1498,7 +1383,7 @@ fn trunc_fork_race() {
         code = trunc_round(fd, p, round, pipe);
     }
     TRUNC_GO.store(u64::MAX, Ordering::Release);
-    if !join(ctid) && code == 0 {
+    if !THREADS[0].join() && code == 0 {
         code = -3;
     }
     sys_close(pipe[0] as u64);
@@ -1564,10 +1449,7 @@ fn mremap_trunc_race() {
     TRUNC_FD.store(fd as u64, Ordering::Relaxed);
     TRUNC_GO.store(0, Ordering::Relaxed);
     TRUNC_DONE.store(0, Ordering::Relaxed);
-    let ctid = unsafe { &raw mut CTIDS[0] } as *mut u32;
-    let top = unsafe { (&raw mut STACKS[0] as *mut u8).add(16384) } as u64;
-    unsafe { core::ptr::write_volatile(ctid, 1) };
-    let mut code = if unsafe { spawn_thread(top, truncater, 0, ctid) } > 0 {
+    let mut code = if THREADS[0].start(truncater, 0) > 0 {
         0
     } else {
         -2
@@ -1579,7 +1461,7 @@ fn mremap_trunc_race() {
         code = mremap_trunc_round(fd, round, dst);
     }
     TRUNC_GO.store(u64::MAX, Ordering::Release);
-    if !join(ctid) && code == 0 {
+    if !THREADS[0].join() && code == 0 {
         code = -3;
     }
     unmap_file(fd, 0, 0);
@@ -1634,10 +1516,7 @@ fn mprotect_race() {
     }
     RACE_BASE.store(base, Ordering::Relaxed);
     RACE_STOP.store(0, Ordering::Relaxed);
-    let ctid = unsafe { &raw mut CTIDS[0] } as *mut u32;
-    let top = unsafe { (&raw mut STACKS[0] as *mut u8).add(16384) } as u64;
-    unsafe { core::ptr::write_volatile(ctid, 1) };
-    let mut code = if unsafe { spawn_thread(top, reader, 0, ctid) } > 0 {
+    let mut code = if THREADS[0].start(reader, 0) > 0 {
         0
     } else {
         -2
@@ -1658,7 +1537,7 @@ fn mprotect_race() {
         }
     }
     RACE_STOP.store(1, Ordering::Relaxed);
-    if !join(ctid) && code == 0 {
+    if !THREADS[0].join() && code == 0 {
         code = -3;
     }
     report_code(NAME, code);

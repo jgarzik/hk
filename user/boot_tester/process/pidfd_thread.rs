@@ -20,8 +20,8 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{linux_at_least, msleep, print, println, skip};
-use crate::mm::fork_mm::{join, spawn_thread};
 use crate::signal::signals::restorer_addr;
+use crate::thread::Thread;
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use hk_syscall::{
     O_EXCL, P_PIDFD, POLLIN, PollFd, SA_RESTORER, WEXITED, sys_close, sys_exit, sys_fork,
@@ -61,10 +61,7 @@ struct SigAction {
     mask: u64,
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 
 /// The tid that ran the last SIGUSR1 handler (0: none yet)
 static RAN_ON: AtomicI64 = AtomicI64::new(0);
@@ -171,10 +168,8 @@ fn child() -> u32 {
         return 0xff;
     }
     let me = sys_gettid();
-    let top = unsafe { (&raw mut STACK as *mut u8).add(16384) as u64 };
     // Nonzero until the thread's exit clears it (no CLONE_CHILD_SETTID)
-    unsafe { core::ptr::write_volatile(&raw mut CTID, 1) };
-    let t = unsafe { spawn_thread(top, thread, wake[0] as u64, &raw mut CTID) };
+    let t = THREAD.start(thread, wake[0] as u64);
     if t <= 0 {
         return 0xff;
     }
@@ -213,7 +208,7 @@ fn child() -> u32 {
     }
     sys_write(wake[1] as u64, b"x");
     let exited = poll_in(fd, 2000) & POLLIN != 0;
-    join(&raw mut CTID);
+    THREAD.join();
     if !exited || reaped(fd) != ESRCH {
         fails |= 1 << 1;
     }

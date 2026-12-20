@@ -14,7 +14,7 @@
 use crate::harness::fail_num;
 use crate::helpers::reap;
 use crate::helpers::{print, println};
-use crate::mm::fork_mm::{join, spawn_thread};
+use crate::thread::Thread;
 use core::sync::atomic::{AtomicI64, Ordering};
 use hk_syscall::{
     IoOut, PR_SET_DUMPABLE, PTRACE_ATTACH, PTRACE_DETACH, Remote, sys_close, sys_exit, sys_fork,
@@ -89,10 +89,7 @@ fn kcmp_pidfd_perm() {
 
 static SIB_RESULT: AtomicI64 = AtomicI64::new(1);
 
-#[repr(C, align(16))]
-struct SibStack([u8; 16384]);
-static mut SIB_STACK: SibStack = SibStack([0; 16384]);
-static mut SIB_CTID: u32 = 0;
+static SIB_THREAD: Thread = Thread::new();
 
 /// Second thread: PTRACE_ATTACH to its own thread group leader
 extern "C" fn sibling(_: u64) -> ! {
@@ -107,13 +104,8 @@ fn own_group(_: u64) -> u64 {
     // Dumpable again after the uid change, so only the thread-group
     // rule can refuse
     sys_prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
-    unsafe {
-        let top = (&raw mut SIB_STACK as *mut u8).add(16384) as u64;
-        let ctid = &raw mut SIB_CTID;
-        core::ptr::write_volatile(ctid, 1);
-        if spawn_thread(top, sibling, 0, ctid) < 0 || !join(ctid) {
-            return 2;
-        }
+    if SIB_THREAD.start(sibling, 0) < 0 || !SIB_THREAD.join() {
+        return 2;
     }
     if SIB_RESULT.load(Ordering::Relaxed) == EPERM {
         0

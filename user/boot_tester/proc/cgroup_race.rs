@@ -68,7 +68,8 @@
 //! enables +pids at the root.
 
 use crate::path::Path;
-use core::sync::atomic::{AtomicI32, Ordering};
+use crate::thread::Thread;
+use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use crate::harness::report_step;
 use hk_syscall::{
@@ -796,10 +797,7 @@ fn cgroup_rmdir_race() -> i64 {
     bad
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 
 extern "C" fn idle_thread(_: u64) -> ! {
     loop {
@@ -827,12 +825,7 @@ fn in_tg_cgroup(tid: i64) -> bool {
 fn cgroup_procs_tgid() -> i64 {
     let cg = b"pl_tg";
     sys_mkdir(&path(cg, b""), 0o755);
-    // SAFETY: the thread runs on its own static stack until the process
-    // exits, and CTID is its clear-child-tid word
-    let tid = unsafe {
-        let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-        crate::mm::fork_mm::spawn_thread(top, idle_thread, 0, &raw mut CTID)
-    };
+    let tid = THREAD.start(idle_thread, 0);
     if tid <= 0 {
         return 1;
     }
@@ -868,15 +861,13 @@ fn cgroup_procs_tgid() -> i64 {
     0
 }
 
-static mut STACK2: Stack = Stack([0; 16384]);
-static mut CTID2: u32 = 0;
-static mut LEADER: u64 = 0;
+static THREAD2: Thread = Thread::new();
+static LEADER: AtomicU64 = AtomicU64::new(0);
 
 /// The remaining thread: wait for the leader's exit, move the process,
 /// end it (exit status 0 if the write worked)
 extern "C" fn mover_thread(_: u64) -> ! {
-    // SAFETY: LEADER was set before this thread was created
-    let pid = unsafe { LEADER };
+    let pid = LEADER.load(Ordering::Relaxed);
     let ts = hk_syscall::Timespec {
         tv_sec: 0,
         tv_nsec: 50_000_000,
@@ -904,13 +895,8 @@ fn procs_exited_leader() -> i64 {
     }
     let pid = sys_fork();
     if pid == 0 {
-        // SAFETY: set before the thread exists; the thread runs on its
-        // own static stack until the group exits
-        unsafe {
-            LEADER = sys_getpid() as u64;
-            let top = (&raw mut STACK2 as *mut u8).add(16384) as u64;
-            crate::mm::fork_mm::spawn_thread(top, mover_thread, 0, &raw mut CTID2);
-        }
+        LEADER.store(sys_getpid() as u64, Ordering::Relaxed);
+        THREAD2.start(mover_thread, 0);
         // The main thread alone ends
         sys_exit(0);
     }

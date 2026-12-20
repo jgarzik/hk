@@ -8,10 +8,12 @@
 //! Bounded by a deadline so a lost wakeup shows up as FAIL, not a hang.
 
 use crate::harness::T;
+use core::sync::atomic::Ordering;
+use hk_syscall::Map;
 use hk_syscall::{
     CLOCK_MONOTONIC, FUTEX_WAIT, FUTEX_WAKE, MAP_ANONYMOUS, MAP_SHARED, PROT_READ, PROT_WRITE,
-    Timespec, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_futex, sys_kill, sys_mmap,
-    sys_munmap, sys_pipe2, sys_read, sys_wait4, sys_write,
+    Timespec, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_futex, sys_kill, sys_pipe2,
+    sys_read, sys_wait4, sys_write,
 };
 
 const WAITERS: usize = 32;
@@ -63,56 +65,43 @@ fn reap_all(pids: &[i64], ms: i64) -> usize {
 
 fn test_futex_storm() {
     let mut t = T::new(b"WAKE_STORM_FUTEX");
-    let map = sys_mmap(
-        0,
+    let map = Map::new(
         4096,
         PROT_READ | PROT_WRITE,
         MAP_SHARED | MAP_ANONYMOUS,
         -1,
         0,
     );
-    if !t.ok(b"mmap", map > 0, map) {
-        return t.done();
-    }
-    let word = map as *mut u32;
+    let map = match map {
+        Ok(m) => m,
+        Err(e) => {
+            t.ok(b"mmap", false, e);
+            return t.done();
+        }
+    };
+    let word = map.word(0);
     let mut pids = [0i64; WAITERS];
     for p in pids.iter_mut() {
         let pid = sys_fork();
         if pid == 0 {
             // Wait out every round: the word only grows
             loop {
-                // SAFETY: the shared page stays mapped in this process
-                let v = unsafe { core::ptr::read_volatile(word) };
+                let v = word.load(Ordering::SeqCst);
                 if v >= ROUNDS {
                     sys_exit(0);
                 }
-                sys_futex(
-                    word,
-                    FUTEX_WAIT,
-                    v,
-                    core::ptr::null(),
-                    core::ptr::null_mut(),
-                    0,
-                );
+                sys_futex(word, FUTEX_WAIT, v, None, None, 0);
             }
         }
         *p = pid;
     }
     for r in 1..=ROUNDS {
-        // SAFETY: as above
-        unsafe { core::ptr::write_volatile(word, r) };
-        sys_futex(
-            word,
-            FUTEX_WAKE,
-            i32::MAX as u32,
-            core::ptr::null(),
-            core::ptr::null_mut(),
-            0,
-        );
+        word.store(r, Ordering::SeqCst);
+        sys_futex(word, FUTEX_WAKE, i32::MAX as u32, None, None, 0);
     }
     let ok = reap_all(&pids, 20_000);
     t.eq(b"waiters done", ok as i64, WAITERS as i64);
-    sys_munmap(map as u64, 4096);
+    map.unmap();
     t.done();
 }
 

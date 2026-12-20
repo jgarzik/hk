@@ -5,7 +5,9 @@
 
 use crate::harness::verdict;
 use crate::path::Path;
+use crate::thread::Thread;
 use core::ffi::CStr;
+use core::sync::atomic::{AtomicU64, Ordering};
 use hk_syscall::{
     O_DIRECTORY, O_NOFOLLOW, O_PATH, O_RDONLY, PR_SET_DUMPABLE, Timespec, sys_close, sys_execve,
     sys_exit, sys_fork, sys_kill, sys_nanosleep, sys_open, sys_openat, sys_pipe2, sys_prctl,
@@ -140,17 +142,14 @@ fn test_nondumpable() {
     verdict(b"PROC_ACCESS_NONDUMPABLE", st == 0, (st >> 8) as i64);
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
-static mut CTID: u32 = 0;
+static THREAD: Thread = Thread::new();
 /// Write end of the thread's "done" pipe
-static mut DONE_FD: u64 = 0;
+static DONE_FD: AtomicU64 = AtomicU64::new(0);
 
 /// The non-leader thread: the process becomes non-dumpable
 extern "C" fn undump(_: u64) -> ! {
     sys_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-    sys_write(unsafe { DONE_FD }, b"2");
+    sys_write(DONE_FD.load(Ordering::Relaxed), b"2");
     sys_exit(0)
 }
 
@@ -187,12 +186,8 @@ fn test_thread_nondumpable() {
         sys_write(p[1] as u64, b"1");
         let mut c = [0u8; 1];
         sys_read(q[0] as u64, &mut c);
-        unsafe {
-            DONE_FD = p[1] as u64;
-            let top = (&raw mut STACK as *mut u8).add(16384) as u64;
-            CTID = 1;
-            crate::mm::fork_mm::spawn_thread(top, undump, 0, &raw mut CTID);
-        }
+        DONE_FD.store(p[1] as u64, Ordering::Relaxed);
+        THREAD.start(undump, 0);
         let ts = Timespec {
             tv_sec: 5,
             tv_nsec: 0,
