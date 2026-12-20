@@ -444,8 +444,9 @@ fn generate_control_file_content(
     }
 }
 
-/// Handle write to a built-in control file
+/// Handle write to a built-in control file (under `CGROUP_MUTEX`)
 fn handle_control_file_write(
+    hier: &mut crate::cgroup::CgroupHierarchy,
     cgroup: &Arc<Cgroup>,
     file_type: CgroupControlFileType,
     data: &[u8],
@@ -457,8 +458,8 @@ fn handle_control_file_write(
             let pid: Pid = s.trim().parse().map_err(|_| KernelError::InvalidArgument)?;
             // The whole thread group moves, against forks (Linux
             // cgroup_procs_write: cgroup_attach_lock, threadgroup)
-            let _tg = crate::cgroup::CGROUP_THREADGROUP_RWSEM.write();
-            crate::cgroup::migrate_thread_group(cgroup, pid)
+            let tg = crate::cgroup::CGROUP_THREADGROUP_RWSEM.write();
+            crate::cgroup::migrate_thread_group(hier, &tg, cgroup, pid)
         }
         CgroupControlFileType::SubtreeControl => {
             // Enable/disable controllers for children
@@ -485,13 +486,18 @@ fn handle_control_file_write(
             {
                 return Err(KernelError::NotFound);
             }
+            // Compute the final mask locally and publish once with Release
+            // so concurrent readers never observe half-applied token writes.
+            let mut mask = cgroup.subtree_control_mask();
             for (on, ctrl) in changes {
+                let bit = 1u64 << ctrl as u64;
                 if on {
-                    cgroup.enable_subtree_control(ctrl);
+                    mask |= bit;
                 } else {
-                    cgroup.disable_subtree_control(ctrl);
+                    mask &= !bit;
                 }
             }
+            cgroup.set_subtree_control(hier, mask);
             Ok(())
         }
         _ => Err(KernelError::OperationNotSupported),
@@ -556,7 +562,10 @@ fn cgroupfs_content(file: &File) -> Result<Vec<u8>, KernelError> {
         .ok_or(KernelError::Io)?;
     match data {
         CgroupfsInodeData::ControlFile { cgroup, file_type } => {
-            let cg = cgroup.upgrade().ok_or(KernelError::NotFound)?;
+            let cg = cgroup
+                .upgrade()
+                .filter(|c| !c.is_dead())
+                .ok_or(KernelError::NoDevice)?;
             generate_control_file_content(&cg, *file_type)
         }
         CgroupfsInodeData::SubsysFile {
@@ -564,7 +573,10 @@ fn cgroupfs_content(file: &File) -> Result<Vec<u8>, KernelError> {
             controller,
             file_name,
         } => {
-            let cg = cgroup.upgrade().ok_or(KernelError::NotFound)?;
+            let cg = cgroup
+                .upgrade()
+                .filter(|c| !c.is_dead())
+                .ok_or(KernelError::NoDevice)?;
             generate_subsys_file_content(&cg, *controller, file_name)
         }
         CgroupfsInodeData::Directory { .. } => Err(KernelError::IsDirectory),
@@ -585,7 +597,7 @@ fn cgroupfs_write(file: &File, buf: &[u8]) -> Result<usize, KernelError> {
     // cgroup.procs, subtree_control and freeze); a removed cgroup's
     // files are ENODEV (Linux kernfs_fop_write: no active reference to
     // a removed node)
-    let _g = crate::cgroup::CGROUP_MUTEX.lock();
+    let mut hier = crate::cgroup::CGROUP_MUTEX.lock();
     let live = |c: &alloc::sync::Weak<Cgroup>| {
         c.upgrade()
             .filter(|c| !c.is_dead())
@@ -594,7 +606,7 @@ fn cgroupfs_write(file: &File, buf: &[u8]) -> Result<usize, KernelError> {
     match data {
         CgroupfsInodeData::ControlFile { cgroup, file_type } => {
             let cg = live(cgroup)?;
-            handle_control_file_write(&cg, *file_type, buf)?;
+            handle_control_file_write(&mut hier, &cg, *file_type, buf)?;
             Ok(buf.len())
         }
         CgroupfsInodeData::SubsysFile {

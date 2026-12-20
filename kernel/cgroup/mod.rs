@@ -122,9 +122,9 @@ pub struct Cgroup {
 crate::adapter!(CgTask, Task, cg_node);
 
 impl Cgroup {
-    /// Create a new cgroup as a child of parent, or ENOMEM
+    /// Create a new cgroup as a child of parent, or ENOMEM (under `CGROUP_MUTEX`)
     pub fn new(
-        id: CgroupId,
+        hier: &mut CgroupHierarchy,
         name: Vec<u8>,
         parent: Option<&Arc<Cgroup>>,
         root: &Arc<CgroupRoot>,
@@ -140,13 +140,22 @@ impl Cgroup {
             ancestors.try_push(Arc::downgrade(p))?;
         }
         let ancestors = ancestors.into_vec().into_boxed_slice();
-        try_arc(Self::fresh(id, name, parent, root, ancestors))
+        let id = hier.alloc_cg_id();
+        let ino = hier.alloc_ino();
+        try_arc(Self::fresh(id, ino, name, parent, root, ancestors))
     }
 
     /// A root cgroup made at boot (failure cannot be reported)
-    pub fn new_root(id: CgroupId, name: Vec<u8>, root: &Arc<CgroupRoot>) -> Arc<Self> {
+    pub fn new_root(
+        hier: &mut CgroupHierarchy,
+        name: Vec<u8>,
+        root: &Arc<CgroupRoot>,
+    ) -> Arc<Self> {
+        let id = hier.alloc_cg_id();
+        let ino = hier.alloc_ino();
         arc_nofail(Self::fresh(
             id,
+            ino,
             name,
             None,
             root,
@@ -157,13 +166,13 @@ impl Cgroup {
     /// A cgroup's state
     fn fresh(
         id: CgroupId,
+        ino: u64,
         name: Vec<u8>,
         parent: Option<&Arc<Cgroup>>,
         root: &Arc<CgroupRoot>,
         ancestors: alloc::boxed::Box<[Weak<Cgroup>]>,
     ) -> Self {
         let level = parent.map(|p| p.level + 1).unwrap_or(0);
-        let ino = root.alloc_ino();
 
         Self {
             id,
@@ -224,8 +233,12 @@ impl Cgroup {
         self.children.read().values().cloned().collect()
     }
 
-    /// Add a child cgroup
-    pub fn add_child(&self, child: Arc<Cgroup>) -> Result<(), KernelError> {
+    /// Add a child cgroup (under `CGROUP_MUTEX`)
+    pub fn add_child(
+        &self,
+        _hier: &mut CgroupHierarchy,
+        child: Arc<Cgroup>,
+    ) -> Result<(), KernelError> {
         let name = child.name.clone();
         let mut children = self.children.write();
         if children.contains_key(&name) {
@@ -236,8 +249,8 @@ impl Cgroup {
         Ok(())
     }
 
-    /// Remove a child cgroup
-    pub fn remove_child(&self, name: &[u8]) -> Option<Arc<Cgroup>> {
+    /// Remove a child cgroup (under `CGROUP_MUTEX`)
+    pub fn remove_child(&self, _hier: &mut CgroupHierarchy, name: &[u8]) -> Option<Arc<Cgroup>> {
         let mut children = self.children.write();
         let c = children.remove(name);
         if c.is_some() {
@@ -251,10 +264,12 @@ impl Cgroup {
         self.rev.load(Ordering::Acquire)
     }
 
-    /// An entry came or went (Linux kernfs_inc_rev), under the lock of
-    /// what changed, held for writing
+    /// An entry came or went (Linux kernfs_inc_rev): single writer under
+    /// `CGROUP_MUTEX` and the modified map's write lock, so plain load +
+    /// Release store without a locked RMW.
     fn inc_rev(&self) {
-        self.rev.fetch_add(1, Ordering::AcqRel);
+        let next = self.rev.load(Ordering::Relaxed).wrapping_add(1);
+        self.rev.store(next, Ordering::Release);
     }
 
     /// Get CSS for a controller (if enabled)
@@ -262,17 +277,26 @@ impl Cgroup {
         self.subsys.read().get(&controller).cloned()
     }
 
-    /// Set CSS for a controller
+    /// Set CSS for a controller (under `CGROUP_MUTEX`).
     /// Its files come with it (Linux css_populate_dir)
-    pub fn set_css(&self, controller: ControllerType, css: Arc<CgroupSubsysState>) {
+    pub fn set_css(
+        &self,
+        _hier: &mut CgroupHierarchy,
+        controller: ControllerType,
+        css: Arc<CgroupSubsysState>,
+    ) {
         let mut s = self.subsys.write();
         s.insert(controller, css);
         self.inc_rev();
     }
 
-    /// Remove CSS for a controller; its files go with it (Linux
-    /// css_clear_dir)
-    pub fn remove_css(&self, controller: ControllerType) -> Option<Arc<CgroupSubsysState>> {
+    /// Remove CSS for a controller (under `CGROUP_MUTEX`); its files go with it
+    /// (Linux css_clear_dir)
+    pub fn remove_css(
+        &self,
+        _hier: &mut CgroupHierarchy,
+        controller: ControllerType,
+    ) -> Option<Arc<CgroupSubsysState>> {
         let mut s = self.subsys.write();
         let c = s.remove(&controller);
         if c.is_some() {
@@ -365,13 +389,17 @@ impl Cgroup {
         no_children && self.tasks.read().is_empty()
     }
 
-    /// Check if this cgroup or any ancestor is frozen
+    /// Check if this cgroup or any ancestor is frozen (non-recursive)
     pub fn is_frozen(&self) -> bool {
         if self.frozen.load(Ordering::Acquire) {
             return true;
         }
-        if let Some(parent) = self.parent() {
-            return parent.is_frozen();
+        for a in self.ancestors.iter().rev() {
+            if let Some(parent) = a.upgrade()
+                && parent.frozen.load(Ordering::Acquire)
+            {
+                return true;
+            }
         }
         false
     }
@@ -450,22 +478,20 @@ impl Cgroup {
         p
     }
 
+    /// Read the current `subtree_control` bitmask
+    pub fn subtree_control_mask(&self) -> u64 {
+        self.subtree_control.load(Ordering::Acquire)
+    }
+
     /// Check subtree_control for a controller
     pub fn subtree_control_enabled(&self, controller: ControllerType) -> bool {
-        let mask = self.subtree_control.load(Ordering::Relaxed);
-        (mask & (1 << controller as u64)) != 0
+        (self.subtree_control_mask() & (1 << controller as u64)) != 0
     }
 
-    /// Enable a controller in subtree_control
-    pub fn enable_subtree_control(&self, controller: ControllerType) {
-        self.subtree_control
-            .fetch_or(1 << controller as u64, Ordering::Relaxed);
-    }
-
-    /// Disable a controller in subtree_control
-    pub fn disable_subtree_control(&self, controller: ControllerType) {
-        self.subtree_control
-            .fetch_and(!(1 << controller as u64), Ordering::Relaxed);
+    /// Publish an updated `subtree_control` bitmask atomically under
+    /// `CGROUP_MUTEX` (single Release store, avoiding torn multi-token updates).
+    pub fn set_subtree_control(&self, _hier: &mut CgroupHierarchy, mask: u64) {
+        self.subtree_control.store(mask, Ordering::Release);
     }
 }
 
@@ -532,49 +558,60 @@ impl CgroupSubsysState {
     }
 }
 
+/// Hierarchy-wide state protected by [`CGROUP_MUTEX`] (Linux `cgroup_mutex`).
+pub struct CgroupHierarchy {
+    next_cg_id: u64,
+    next_ino: u64,
+}
+
+impl CgroupHierarchy {
+    const fn new() -> Self {
+        Self {
+            next_cg_id: 1,
+            next_ino: 1,
+        }
+    }
+
+    /// Allocate a new cgroup or CSS ID under `CGROUP_MUTEX`
+    pub fn alloc_cg_id(&mut self) -> CgroupId {
+        let id = self.next_cg_id;
+        self.next_cg_id = self.next_cg_id.wrapping_add(1);
+        id
+    }
+
+    /// Allocate a new cgroupfs inode number under `CGROUP_MUTEX`
+    pub fn alloc_ino(&mut self) -> u64 {
+        let ino = self.next_ino;
+        self.next_ino = self.next_ino.wrapping_add(1);
+        ino
+    }
+}
+
 /// Cgroup Root - The unified hierarchy root
 ///
 /// In cgroup v2, there is a single unified hierarchy with one root.
 /// This structure holds global state for the entire hierarchy.
 pub struct CgroupRoot {
-    /// Root cgroup of the hierarchy
-    pub root_cgrp: RwLock<Option<Arc<Cgroup>>>,
-
-    /// Next cgroup ID to allocate
-    next_cg_id: AtomicU64,
-
-    /// Next inode number for cgroupfs
-    next_ino: AtomicU64,
+    /// Root cgroup of the hierarchy (set once at early boot)
+    root_cgrp: spin::Once<Arc<Cgroup>>,
 }
 
 impl CgroupRoot {
     /// Create a new cgroup hierarchy root
     pub const fn new() -> Self {
         Self {
-            root_cgrp: RwLock::new(None),
-            next_cg_id: AtomicU64::new(1),
-            next_ino: AtomicU64::new(1),
+            root_cgrp: spin::Once::new(),
         }
     }
 
-    /// Allocate a new cgroup ID
-    pub fn alloc_cg_id(&self) -> CgroupId {
-        self.next_cg_id.fetch_add(1, Ordering::Relaxed)
-    }
-
-    /// Allocate a new inode number
-    pub fn alloc_ino(&self) -> u64 {
-        self.next_ino.fetch_add(1, Ordering::Relaxed)
-    }
-
-    /// Get the root cgroup
+    /// Get the root cgroup (lock-free after boot init)
     pub fn root_cgroup(&self) -> Option<Arc<Cgroup>> {
-        self.root_cgrp.read().clone()
+        self.root_cgrp.get().cloned()
     }
 
-    /// Set the root cgroup
+    /// Set the root cgroup (once at early boot)
     pub fn set_root_cgroup(&self, cg: Arc<Cgroup>) {
-        *self.root_cgrp.write() = Some(cg);
+        self.root_cgrp.call_once(|| cg);
     }
 
     /// A controller's operations (Linux cgroup_subsys[]: a static table)
@@ -633,7 +670,8 @@ pub fn remove_task_cgroup(t: &Task) -> Option<Arc<Cgroup>> {
 /// every cgroup2 mount shows this one hierarchy
 pub fn cgroup_init_early() {
     let root = CGROUP_ROOT.clone();
-    root.set_root_cgroup(Cgroup::new_root(root.alloc_cg_id(), Vec::new(), &root));
+    let mut hier = CGROUP_MUTEX.lock();
+    root.set_root_cgroup(Cgroup::new_root(&mut hier, Vec::new(), &root));
 }
 
 /// The controllers' states in the root cgroup (Linux cgroup_init:
@@ -644,6 +682,7 @@ pub fn cgroup_init() {
     let root_cg = root
         .root_cgroup()
         .expect("cgroup: cgroup_init_early runs first");
+    let mut hier = CGROUP_MUTEX.lock();
 
     // Initialize CSS for root cgroup for each controller
     for controller in root.registered_controllers() {
@@ -654,7 +693,7 @@ pub fn cgroup_init() {
             if controller == ControllerType::Memory {
                 memory::bind_cgroup(&css, &root_cg);
             }
-            root_cg.set_css(controller, css);
+            root_cg.set_css(&mut hier, controller, css);
         }
     }
 }
@@ -665,7 +704,12 @@ pub fn cgroup_init() {
 /// moves none; then each thread under its own cgroup pointer's lock,
 /// which exit also takes to detach it, so a thread that exits meanwhile
 /// is skipped, never re-attached
-pub fn migrate_thread_group(target: &Arc<Cgroup>, pid: Pid) -> Result<(), KernelError> {
+pub fn migrate_thread_group(
+    _hier: &CgroupHierarchy,
+    _tg: &crate::sync::RwSemWriteGuard<'_, ()>,
+    target: &Arc<Cgroup>,
+    pid: Pid,
+) -> Result<(), KernelError> {
     let threads = thread_group(pid)?;
     let to = target.css_ops();
     for t in &threads {
@@ -763,7 +807,8 @@ pub fn detach_task(t: &Task) {
 /// sees a cgroup's death and membership settle together. Under a
 /// cgroupfs directory's i_rwsem; above `Cgroup.{children, subsys}`,
 /// every cgroup spin lock and TASKLIST.
-pub static CGROUP_MUTEX: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+pub static CGROUP_MUTEX: crate::sync::Mutex<CgroupHierarchy> =
+    crate::sync::Mutex::new(CgroupHierarchy::new());
 
 /// Fork against migration (Linux cgroup_threadgroup_rwsem, its default
 /// global form): a fork holds it shared from admission to post_fork, a
@@ -797,7 +842,7 @@ pub fn cgroup_mkdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<Arc<Cgroup>, Ke
     if name.contains(&b'\n') {
         return Err(KernelError::InvalidArgument);
     }
-    let _g = CGROUP_MUTEX.lock();
+    let mut hier = CGROUP_MUTEX.lock();
     if parent.is_dead() {
         return Err(KernelError::NoDevice);
     }
@@ -809,7 +854,7 @@ pub fn cgroup_mkdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<Arc<Cgroup>, Ke
     }
 
     // Create new cgroup
-    let new_cg = Cgroup::new(root.alloc_cg_id(), Vec::from(name), Some(parent), &root)?;
+    let new_cg = Cgroup::new(&mut hier, Vec::from(name), Some(parent), &root)?;
 
     // Initialize CSS for controllers enabled in parent's subtree_control.
     // Track created CSSs so any partial failure unwinds via `css_free`
@@ -822,7 +867,7 @@ pub fn cgroup_mkdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<Arc<Cgroup>, Ke
             {
                 let parent_css = parent.css(controller);
                 let private = ops.css_alloc(parent_css.as_ref())?;
-                let css_id = root.alloc_cg_id();
+                let css_id = hier.alloc_cg_id();
                 let css = match CgroupSubsysState::new(
                     &new_cg,
                     controller,
@@ -836,11 +881,11 @@ pub fn cgroup_mkdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<Arc<Cgroup>, Ke
                 if controller == ControllerType::Memory {
                     memory::bind_cgroup(&css, &new_cg);
                 }
-                new_cg.set_css(controller, css.clone());
+                new_cg.set_css(&mut hier, controller, css.clone());
                 created.push((ops, css));
             }
         }
-        parent.add_child(new_cg.clone())
+        parent.add_child(&mut hier, new_cg.clone())
     })();
     if let Err(e) = res {
         for (ops, css) in created.into_iter().rev() {
@@ -856,7 +901,7 @@ pub fn cgroup_mkdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<Arc<Cgroup>, Ke
 /// EBUSY while it has tasks or children, else it is dead from here on,
 /// so no attach or CLONE_INTO_CGROUP can join it after the check
 pub fn cgroup_rmdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<(), KernelError> {
-    let _g = CGROUP_MUTEX.lock();
+    let mut hier = CGROUP_MUTEX.lock();
     let child = parent.lookup_child(name).ok_or(KernelError::NotFound)?;
 
     // Check if empty
@@ -868,7 +913,7 @@ pub fn cgroup_rmdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<(), KernelError
     // Cleanup CSS for all controllers
     let root = CGROUP_ROOT.clone();
     for controller in child.enabled_controllers() {
-        if let Some(css) = child.remove_css(controller)
+        if let Some(css) = child.remove_css(&mut hier, controller)
             && let Some(ops) = root.get_controller(controller)
         {
             ops.css_free(&css);
@@ -876,7 +921,7 @@ pub fn cgroup_rmdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<(), KernelError
     }
 
     // Remove from parent
-    parent.remove_child(name);
+    parent.remove_child(&mut hier, name);
 
     Ok(())
 }
@@ -899,7 +944,7 @@ pub struct ForkCg {
     _tg: crate::sync::RwSemReadGuard<'static, ()>,
     /// CLONE_INTO_CGROUP: CGROUP_MUTEX until post_fork (Linux
     /// cgroup_css_set_fork .. cgroup_css_set_put_fork), released last
-    _lock: Option<crate::sync::MutexGuard<'static, ()>>,
+    _lock: Option<crate::sync::MutexGuard<'static, CgroupHierarchy>>,
 }
 
 /// Admit a new task into its cgroup (Linux cgroup_css_set_fork +
