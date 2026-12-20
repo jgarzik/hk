@@ -611,17 +611,28 @@ pub unsafe fn unregister_dynamic_console(ptr: *const dyn ConsoleDriver) {
 /// Write `data` (at ring position `next_seq`) to all enabled consoles.
 /// Called from `printk` with `OUTPUT_LOCK` held.
 pub(crate) fn console_write_at(data: &[u8], next_seq: u64) {
+    let oops = crate::printk::oops_in_progress();
     let snapshot = {
-        let mut registry = CONSOLE_REGISTRY.lock();
+        let mut registry = if oops {
+            // Panic path: CONSOLE_REGISTRY is acquired without OUTPUT_LOCK
+            // by tick()/proc_consoles()/etc.; never block on it during oops.
+            let Some(reg) = CONSOLE_REGISTRY.try_lock() else {
+                CurrentArch::early_write(data);
+                crate::tty::vt::console::console_flush_on_panic(data);
+                return;
+            };
+            reg
+        } else {
+            CONSOLE_REGISTRY.lock()
+        };
         if !registry.has_console() {
             // Panic before any console registered: fall back to direct early UART
-            if crate::printk::oops_in_progress() {
+            if oops {
                 CurrentArch::early_write(data);
             }
             return;
         }
-        let include_replaying = crate::printk::oops_in_progress();
-        registry.snapshot_and_advance(next_seq, include_replaying)
+        registry.snapshot_and_advance(next_seq, oops)
     };
 
     for console in snapshot.into_iter().flatten() {
