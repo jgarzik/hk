@@ -1542,13 +1542,11 @@ fn fput_deferred(f: Last) {
 /// `cb` is the `f_task_work` of a file whose release (`Last`) was handed
 /// to the list it came off.
 unsafe fn ____fput(cb: *const CallbackHead) {
-    let off = core::mem::offset_of!(File, f_task_work);
-    // SAFETY: the caller's contract: `cb` is inside a File, and its
-    // release is ours
-    let f = unsafe { cb.cast::<u8>().sub(off).cast::<File>().cast_mut() };
+    // SAFETY: caller guarantees `cb` is `File.f_task_work` and transfers
+    // ownership of the file's final release (`Last`).
+    let f = unsafe { CallbackHead::owner::<File>(cb, core::mem::offset_of!(File, f_task_work)) };
     // INVARIANT: the release the list held
-    // SAFETY: inside a file, not null
-    release(Last(unsafe { core::ptr::NonNull::new_unchecked(f) }));
+    release(Last(f));
 }
 
 /// Files whose release waits for the system workqueue (Linux

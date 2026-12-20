@@ -367,10 +367,11 @@ fn mntput_deferred(m: Arc<Mount>) {
 /// `cb` is the `mnt_task_work` of a mount whose `Arc` was handed to the
 /// list it came off (`Arc::into_raw`).
 pub(super) unsafe fn __cleanup_mnt(cb: *const CallbackHead) {
-    let off = core::mem::offset_of!(Mount, mnt_task_work);
-    // SAFETY: the caller's contract: `cb` is inside a Mount, and its
-    // `Arc` is ours
-    let m = unsafe { Arc::from_raw(cb.cast::<u8>().sub(off).cast::<Mount>()) };
+    // SAFETY: caller guarantees `cb` is `Mount.mnt_task_work` and transfers
+    // ownership of the mount's `Arc`.
+    let m = unsafe {
+        CallbackHead::owner_arc::<Mount>(cb, core::mem::offset_of!(Mount, mnt_task_work))
+    };
     crate::sync::might_sleep();
     // SAFETY: the mount is doomed (`put_slow`): no reference exists or
     // can be made, and this runs once per mount

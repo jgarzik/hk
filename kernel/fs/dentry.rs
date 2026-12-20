@@ -1724,28 +1724,11 @@ unsafe fn dentry_kill(d: NonNull<Dentry>) -> Option<NonNull<Dentry>> {
     }
     // The parent's reference is ours now; the pointer stays
     let parent = NonNull::new(r.parent_ptr().cast_mut());
-    let p = d.as_ptr().cast_const().cast::<()>();
-    if crate::sync::rcu::can_queue() {
-        // SAFETY: `d_rcu` is in the dentry, which nothing frees before
-        // `d_free` runs; `d_free` only drops the box it is given, which
-        // may happen in any context
-        unsafe { crate::sync::rcu::call_rcu(&r.d_rcu, d_free, p) };
-    } else {
-        // SAFETY: no reader can stand on it (one CPU, no RCU yet)
-        unsafe { d_free(p) };
-    }
+    // SAFETY: `d` is the leaked `Box<Dentry>` from `DentryRef::new`, `d_rcu`
+    // is embedded in it, and dropping `Dentry` only frees its name and box
+    // (safe in `rcuc/N`).
+    unsafe { crate::sync::rcu::call_rcu_box(&r.d_rcu, d) };
     parent
-}
-
-/// Free a killed dentry's memory (Linux __d_free): its name and the
-/// box
-///
-/// # Safety
-/// `p` is a killed dentry (`dentry_kill`), freed once, a grace period
-/// after its kill (no RCU reader still on it).
-unsafe fn d_free(p: *const ()) {
-    // SAFETY: the box `DentryRef::new` leaked, taken back once
-    drop(unsafe { Box::from_raw(p.cast::<Dentry>().cast_mut()) });
 }
 
 /// /proc/sys/fs/dentry-state (Linux: nr_dentry, nr_unused, age_limit,

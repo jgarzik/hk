@@ -33,3 +33,17 @@ pub mod siphash;
 pub mod smallvec;
 pub mod textbuf;
 pub mod win_minmax;
+
+/// Recover a `NonNull<T>` to an enclosing struct from a pointer to one of its
+/// embedded fields at byte offset `offset` (Linux `container_of`).
+///
+/// # Safety
+/// `field` must point to the field at byte offset `offset` inside a live,
+/// validly aligned allocation of `T`.
+#[inline]
+pub unsafe fn container_of<T>(field: *const u8, offset: usize) -> core::ptr::NonNull<T> {
+    // SAFETY: caller guarantees `field` lies at byte offset `offset` inside a
+    // live `T` allocation, so subtracting `offset` yields a valid, non-null `T`
+    // pointer.
+    unsafe { core::ptr::NonNull::new_unchecked(field.sub(offset).cast::<T>().cast_mut()) }
+}

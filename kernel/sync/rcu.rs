@@ -863,6 +863,33 @@ impl CbList {
     }
 }
 
+/// Queue a leaked `Box<T>` (whose embedded `RcuHead` is `h`) to be reclaimed
+/// after an RCU grace period, or free it immediately during single-CPU early
+/// boot when RCU is not yet running.
+///
+/// # Safety
+/// `ptr` came from `Box::into_raw`, is owned exclusively by this call, and
+/// `h` is embedded inside `*ptr` (not already queued on an RCU list). `T`'s
+/// `Drop` implementation must be safe to run in `rcuc/N` with preemption off.
+pub unsafe fn call_rcu_box<T: Send + 'static>(h: &RcuHead, ptr: core::ptr::NonNull<T>) {
+    /// # Safety
+    /// `p` is the raw `Box<T>` pointer queued by `call_rcu_box`, freed once.
+    unsafe fn drop_boxed<T>(p: *const ()) {
+        // SAFETY: `p` came from `call_rcu_box`'s `Box::into_raw` and is freed
+        // once after the grace period (or immediately when RCU is not active).
+        drop(unsafe { alloc::boxed::Box::from_raw(p.cast::<T>().cast_mut()) });
+    }
+    let raw = ptr.as_ptr().cast_const().cast::<()>();
+    if can_queue() {
+        // SAFETY: caller guarantees `h` lives inside `ptr` until `drop_boxed`
+        // runs and `T::drop` is safe in `rcuc/N`.
+        unsafe { call_rcu(h, drop_boxed::<T>, raw) };
+    } else {
+        // SAFETY: RCU is not yet active (single CPU, no concurrent readers).
+        unsafe { drop_boxed::<T>(raw) };
+    }
+}
+
 /// Queue `func(arg)` to run after a grace period (Linux call_rcu):
 /// `arg` is a reference to the object `h` is embedded in, which `func`
 /// releases. Any context; never sleeps, never allocates. Panics if `h`
