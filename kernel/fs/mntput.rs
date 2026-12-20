@@ -158,6 +158,16 @@ impl MountRef {
         Some(Self(p))
     }
 
+    /// Like [`MountRef::try_get_mnt`], when the caller already holds
+    /// `MOUNT_LOCK` and therefore must not re-acquire it.
+    pub(super) fn try_get_mnt_locked(a: &Mount, _ml: &super::mount::MntHash) -> Option<Self> {
+        if a.doomed.load(Ordering::Acquire) {
+            return None;
+        }
+        a.pcp_add(1);
+        Some(Self(NonNull::from(a)))
+    }
+
     /// A reference to `m`, reached under an RCU read guard with
     /// MOUNT_LOCK's sequence `seq` sampled before (Linux
     /// __legitimize_mnt): the add first, then the sequence. Unmoved, no

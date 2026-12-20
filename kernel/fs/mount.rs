@@ -792,6 +792,12 @@ impl Mount {
         MountRef::try_get_mnt(self.parent_in(s)?)
     }
 
+    /// Like [`Self::get_parent`], when the caller already holds `MOUNT_LOCK`
+    /// (avoids recursive `MOUNT_LOCK` acquisition when `parent.ns() == 0`).
+    pub(super) fn get_parent_locked(&self, ml: &MntHash) -> Option<MountRef> {
+        MountRef::try_get_mnt_locked(self.parent_in(ml)?, ml)
+    }
+
     /// It hangs on a parent (Linux mnt_has_parent), under a lock that
     /// holds the tree's links still
     pub fn has_parent(&self, _s: &impl Stable) -> bool {
@@ -2620,18 +2626,27 @@ pub fn clone_detached_tree(src: &Path, recursive: bool) -> Result<MountRef, Kern
 fn lock_mount_beneath(p: &Path) -> Result<(LockedMp, MountRef), KernelError> {
     loop {
         let (top_mnt, parent, mp_dentry) = {
-            let ml = MOUNT_LOCK.read_excl();
-            let top = where_to_mount(p, &ml);
-            if !DentryRef::ptr_eq(&top.dentry, &top.mnt.root) {
-                return Err(KernelError::InvalidArgument);
-            }
-            let Some(parent) = top.mnt.get_parent(&*ml) else {
-                return Err(KernelError::InvalidArgument);
+            // Keep `top` alive until `ml` (`MOUNT_LOCK`) is released so
+            // dropping `MountRef`/`DentryRef` never triggers `put_slow` or
+            // `dentry_kill` under `MOUNT_LOCK`.
+            let top_out;
+            let res = {
+                let ml = MOUNT_LOCK.read_excl();
+                let top = where_to_mount(p, &ml);
+                let out = if !DentryRef::ptr_eq(&top.dentry, &top.mnt.root) {
+                    Err(KernelError::InvalidArgument)
+                } else if let Some(parent) = top.mnt.get_parent_locked(&ml)
+                    && let Some(mp_dentry) = top.mnt.get_mountpoint(&*ml)
+                {
+                    Ok((top.mnt.clone(), parent, mp_dentry))
+                } else {
+                    Err(KernelError::InvalidArgument)
+                };
+                top_out = top;
+                out
             };
-            let Some(mp_dentry) = top.mnt.get_mountpoint(&*ml) else {
-                return Err(KernelError::InvalidArgument);
-            };
-            (top.mnt.clone(), parent, mp_dentry)
+            drop(top_out);
+            res?
         };
         let dir = mp_dentry.get_inode().ok_or(KernelError::NotFound)?;
         let lock = dir.lock_arc();
