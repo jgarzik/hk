@@ -75,7 +75,10 @@ static mut TLS_BLOCK: [u64; 2] = [TLS_MAGIC, 0];
 /// Set the TLS register (FS base / TPIDR_EL0) to `v`
 fn set_tls(v: u64) {
     #[cfg(target_arch = "x86_64")]
-    hk_syscall::sys_arch_prctl(hk_syscall::ARCH_SET_FS, v);
+    // SAFETY: nothing here keeps data behind fs
+    unsafe {
+        hk_syscall::sys_arch_prctl_base(hk_syscall::ARCH_SET_FS, v)
+    };
     #[cfg(target_arch = "aarch64")]
     unsafe {
         core::arch::asm!("msr tpidr_el0, {}", in(reg) v)

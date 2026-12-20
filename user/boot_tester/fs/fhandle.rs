@@ -104,7 +104,7 @@ fn same(a: &FileHandle, b: &FileHandle) -> bool {
 pub fn run_tests() {
     sys_mkdir(c"/tmp", 0o1777);
     sys_mkdir(MP, 0o755);
-    let m = sys_mount(Some(c"tmpfs"), MP, Some(c"tmpfs"), 0, 0);
+    let m = sys_mount(Some(c"tmpfs"), MP, Some(c"tmpfs"), 0, None);
     if m != 0 {
         report_r(b"FHANDLE_SETUP", Err((b"mount", m)));
         sys_rmdir(MP);
@@ -354,7 +354,7 @@ fn open_flags() -> R {
 /// The path is the mount fd's mount's: a bind mount of d
 fn bind() -> R {
     sys_mkdir(BIND, 0o755);
-    let m = sys_mount(Some(D), BIND, None, MS_BIND, 0);
+    let m = sys_mount(Some(D), BIND, None, MS_BIND, None);
     if m != 0 {
         sys_rmdir(BIND);
         return check(b"bind mount", false, m);
@@ -447,7 +447,7 @@ fn mount_fd() -> R {
 /// No export operations: only a file id, which does not open
 fn fid() -> R {
     sys_mkdir(RAM, 0o755);
-    let m = sys_mount(Some(c"none"), RAM, Some(c"ramfs"), 0, 0);
+    let m = sys_mount(Some(c"none"), RAM, Some(c"ramfs"), 0, None);
     if m != 0 {
         sys_rmdir(RAM);
         return check(b"ramfs mount", false, m);

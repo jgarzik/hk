@@ -44,9 +44,11 @@ use crate::helpers::{print, println};
 use crate::path::{Padded, Path};
 use core::ffi::CStr;
 use hk_syscall::{
-    _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, PR_SET_KEEPCAPS, sys_capget,
-    sys_capset, sys_exit, sys_fork, sys_getuid, sys_prctl, sys_setgid, sys_setresuid, sys_setreuid,
-    sys_setuid, sys_wait4,
+    _LINUX_CAPABILITY_VERSION_3, BPF_MAP_CREATE, BPF_PROG_LOAD, CapUserData, CapUserHeader, Int,
+    KEYCTL_CHOWN, KEYCTL_CLEAR, KEYCTL_DESCRIBE, KEYCTL_GET_KEYRING_ID, KEYCTL_LINK, KEYCTL_READ,
+    KEYCTL_REVOKE, KEYCTL_SETPERM, Keyctl, PR_SET_KEEPCAPS, sem, sys_capget, sys_capset, sys_exit,
+    sys_fork, sys_getuid, sys_keyctl_get, sys_keyctl_search, sys_keyctl_update, sys_prctl,
+    sys_setgid, sys_setresuid, sys_setreuid, sys_setuid, sys_wait4,
 };
 
 const EPERM: i64 = -1;
@@ -328,8 +330,6 @@ fn prlimit_perm() -> u64 {
 const EACCES: i64 = -13;
 const IPC_PRIVATE: i32 = 0;
 const IPC_CREAT: i32 = 0o1000;
-const IPC_RMID: i32 = 0;
-const GETVAL: i32 = 12;
 const CAP_DAC_OVERRIDE: u32 = 1;
 const CAP_DAC_READ_SEARCH: u32 = 2;
 const CAP_IPC_OWNER: u32 = 15;
@@ -349,7 +349,7 @@ fn become_user(caps: u32) -> bool {
 /// Root-owned 0600 set `own`, root-owned 0060 set `grp` of group 500,
 /// root's 0600 queue: what uid 1000 may do with and without capabilities
 fn ipc_user(own: i32, grp: i32) -> u64 {
-    let getval = |id| hk_syscall::sys_semctl(id, 0, GETVAL, 0);
+    let getval = |id| hk_syscall::sys_semctl(id, 0, sem::GETVAL, 0);
     // No capabilities: the owner's bits refuse it, the group's admit it
     let none = in_child_with(|| {
         if !become_user(0) {
@@ -361,7 +361,7 @@ fn ipc_user(own: i32, grp: i32) -> u64 {
         if getval(grp) != 0 {
             return 3;
         }
-        if hk_syscall::sys_semctl(own, 0, IPC_RMID, 0) != EPERM {
+        if hk_syscall::sys_semctl(own, 0, sem::IPC_RMID, 0) != EPERM {
             return 4;
         }
         let q = hk_syscall::sys_mq_open(MQ_NAME, hk_syscall::O_RDWR as i32, 0, None);
@@ -391,7 +391,7 @@ fn ipc_user(own: i32, grp: i32) -> u64 {
             return 13;
         }
         hk_syscall::sys_close(q as u64);
-        if hk_syscall::sys_semctl(own, 0, IPC_RMID, 0) != 0 {
+        if hk_syscall::sys_semctl(own, 0, sem::IPC_RMID, 0) != 0 {
             return 14;
         }
         0
@@ -420,11 +420,11 @@ fn ipc_caps() -> u64 {
         return 90;
     }
     // grp: group 500, mode 0060 (IPC_STAT, then IPC_SET with them)
-    let mut ds = [0u32; 32];
-    hk_syscall::sys_semctl(grp, 0, 2, ds.as_mut_ptr() as u64);
-    ds[2] = 500; // sem_perm.gid
-    ds[5] = 0o060; // sem_perm.mode
-    if hk_syscall::sys_semctl(grp, 0, 1, ds.as_ptr() as u64) != 0 {
+    let mut ds = hk_syscall::Semid64Ds::default();
+    hk_syscall::sys_semctl(grp, 0, sem::IPC_STAT, &mut ds);
+    ds.sem_perm.gid = 500;
+    ds.sem_perm.mode = 0o060;
+    if hk_syscall::sys_semctl(grp, 0, sem::IPC_SET, &ds) != 0 {
         return 91;
     }
     hk_syscall::sys_mq_unlink(MQ_NAME);
@@ -439,16 +439,11 @@ fn ipc_caps() -> u64 {
     }
     hk_syscall::sys_close(q as u64);
     let r = ipc_user(own, grp);
-    hk_syscall::sys_semctl(own, 0, IPC_RMID, 0);
-    hk_syscall::sys_semctl(grp, 0, IPC_RMID, 0);
+    hk_syscall::sys_semctl(own, 0, sem::IPC_RMID, 0);
+    hk_syscall::sys_semctl(grp, 0, sem::IPC_RMID, 0);
     hk_syscall::sys_mq_unlink(MQ_NAME);
     r
 }
-
-const KEYCTL_CHOWN: i32 = 4;
-const KEYCTL_SETPERM: i32 = 5;
-const KEYCTL_DESCRIBE: i32 = 6;
-const KEYCTL_READ: i32 = 11;
 const KEY_SPEC_PROCESS_KEYRING: i32 = -2;
 const KEY_USR_ALL: u64 = 0x003f_0000;
 
@@ -457,11 +452,9 @@ fn add_key(desc: &CStr) -> i64 {
     hk_syscall::sys_add_key(c"user", desc, payload, KEY_SPEC_PROCESS_KEYRING)
 }
 
-fn keyctl(cmd: i32, a2: u64, a3: u64, a4: u64) -> i64 {
+fn keyctl(cmd: Keyctl<Int>, a2: u64, a3: u64, a4: u64) -> i64 {
     hk_syscall::sys_keyctl(cmd, a2, a3, a4, 0)
 }
-
-const KEYCTL_LINK: i32 = 8;
 const EDEADLK: i64 = -35;
 
 /// A "keyring" key in the process keyring
@@ -497,7 +490,6 @@ fn key_depth() -> u64 {
 /// it finds (Linux search_nested_keyrings): a denied nested keyring is
 /// skipped (ENOKEY), a denied match is EACCES
 fn key_search_nested() -> u64 {
-    const KEYCTL_SEARCH: i32 = 10;
     const ENOKEY: i64 = -126;
     const EACCES: i64 = -13;
     const ALL: u64 = 0x3f3f_0000;
@@ -508,14 +500,7 @@ fn key_search_nested() -> u64 {
     if outer <= 0 || inner <= 0 || key <= 0 {
         return 1;
     }
-    let search = || {
-        keyctl(
-            KEYCTL_SEARCH,
-            outer as u64,
-            b"user\0".as_ptr() as u64,
-            b"ns_key\0".as_ptr() as u64,
-        )
-    };
+    let search = || sys_keyctl_search(outer as u64, c"user", c"ns_key", 0);
     if search() != key {
         return 2;
     }
@@ -539,7 +524,6 @@ fn key_search_nested() -> u64 {
 /// A forked process inherits its parent's session keyring but not its
 /// process keyring (Linux copy_creds)
 fn key_fork_keyrings() -> u64 {
-    const KEYCTL_GET_KEYRING_ID: i32 = 0;
     const SESSION: u64 = -3i64 as u64;
     const PROCESS: u64 = -2i64 as u64;
     const ENOKEY: i64 = -126;
@@ -618,7 +602,6 @@ fn key_quota() -> u64 {
 /// key_payload_reserve): growing six 1-byte keys to 4000 bytes passes the
 /// 20000-byte user quota (EDQUOT)
 fn key_update_quota() -> u64 {
-    const KEYCTL_UPDATE: i32 = 2;
     let pid = sys_fork();
     if pid == 0 {
         if sys_setresuid(1000, 1000, 1000) != 0 {
@@ -646,12 +629,7 @@ fn key_update_quota() -> u64 {
             }
         }
         for k in keys {
-            let r = keyctl(
-                KEYCTL_UPDATE,
-                k as u64,
-                big.as_ptr() as u64,
-                big.len() as u64,
-            );
+            let r = sys_keyctl_update(k as u64, &big);
             if r == EDQUOT {
                 sys_exit(0);
             }
@@ -672,7 +650,6 @@ fn key_update_quota() -> u64 {
 /// Unlinked keys are freed and their quota returned (Linux key_put and
 /// the key GC, which runs asynchronously: retried for up to 2 s)
 fn key_gc() -> u64 {
-    const KEYCTL_CLEAR: i32 = 7;
     let pid = sys_fork();
     if pid == 0 {
         if sys_setresuid(1000, 1000, 1000) != 0 {
@@ -795,13 +772,7 @@ fn keys_no_root_bypass() -> u64 {
     if keyctl(KEYCTL_SETPERM, k as u64, 0, 0) != 0 {
         return 3;
     }
-    if keyctl(
-        KEYCTL_READ,
-        k as u64,
-        buf.as_mut_ptr() as u64,
-        buf.len() as u64,
-    ) != EACCES
-    {
+    if sys_keyctl_get(KEYCTL_READ, k as u64, &mut buf) != EACCES {
         return 4;
     }
     // A key the user may set attributes on, given to uid 1000
@@ -812,12 +783,7 @@ fn keys_no_root_bypass() -> u64 {
     if keyctl(KEYCTL_CHOWN, k2 as u64, 1000, u32::MAX as u64) != 0 {
         return 6;
     }
-    let n = keyctl(
-        KEYCTL_DESCRIBE,
-        k2 as u64,
-        buf.as_mut_ptr() as u64,
-        buf.len() as u64,
-    );
+    let n = sys_keyctl_get(KEYCTL_DESCRIBE, k2 as u64, &mut buf);
     if n <= 0 || !buf.starts_with(b"user;1000;") {
         return 7;
     }
@@ -890,9 +856,6 @@ fn clone3_error_no_leak() -> u64 {
     }
     0
 }
-
-const KEYCTL_UPDATE: i32 = 2;
-const KEYCTL_REVOKE: i32 = 3;
 const EKEYREVOKED: i64 = -128;
 
 #[repr(C, align(16))]
@@ -973,7 +936,7 @@ extern "C" fn updater(_: u64) -> ! {
     let k = unsafe { KSERIAL };
     let p = b"v";
     for _ in 0..2000 {
-        keyctl(KEYCTL_UPDATE, k as u64, p.as_ptr() as u64, 1);
+        sys_keyctl_update(k as u64, p);
     }
     hk_syscall::sys_exit(0)
 }
@@ -986,11 +949,11 @@ fn key_revoke_update() -> u64 {
     }
     keyctl(KEYCTL_REVOKE, k as u64, 0, 0);
     let p = b"v";
-    if keyctl(KEYCTL_UPDATE, k as u64, p.as_ptr() as u64, 1) != EKEYREVOKED {
+    if sys_keyctl_update(k as u64, p) != EKEYREVOKED {
         return 2;
     }
     let mut buf = [0u8; 16];
-    if keyctl(KEYCTL_READ, k as u64, buf.as_mut_ptr() as u64, 16) != EKEYREVOKED {
+    if sys_keyctl_get(KEYCTL_READ, k as u64, &mut buf[..16]) != EKEYREVOKED {
         return 3;
     }
     // A revoke racing a stream of updates
@@ -1014,27 +977,25 @@ fn key_revoke_update() -> u64 {
     while unsafe { core::ptr::read_volatile(&raw const KCTID) } != 0 {
         hk_syscall::sys_sched_yield();
     }
-    if keyctl(KEYCTL_READ, k2 as u64, buf.as_mut_ptr() as u64, 16) != EKEYREVOKED {
+    if sys_keyctl_get(KEYCTL_READ, k2 as u64, &mut buf[..16]) != EKEYREVOKED {
         return 6;
     }
     0
 }
-
-const BPF_MAP_CREATE: i32 = 0;
-const BPF_PROG_LOAD: i32 = 5;
 const UNPRIV_BPF: &CStr = c"/proc/sys/kernel/unprivileged_bpf_disabled";
 
 /// An array map of one 4-byte value
 fn bpf_map() -> i64 {
-    let attr = [2u32, 4, 4, 1, 0, 0, 0, 0];
-    hk_syscall::sys_bpf(BPF_MAP_CREATE, attr.as_ptr() as u64, 32)
+    let mut attr = [2u32, 4, 4, 1, 0, 0, 0, 0];
+    // SAFETY: `attr` holds no address
+    unsafe { hk_syscall::sys_bpf(BPF_MAP_CREATE, &mut attr) }
 }
 
 /// A socket filter "r0 = 0; exit"
 fn bpf_prog() -> i64 {
     let insns = [0xb7u64, 0x95];
     let license = b"GPL\0";
-    let attr = [
+    let mut attr = [
         1u32, // BPF_PROG_TYPE_SOCKET_FILTER
         2,
         insns.as_ptr() as u64 as u32,
@@ -1048,7 +1009,9 @@ fn bpf_prog() -> i64 {
         0,
         0,
     ];
-    hk_syscall::sys_bpf(BPF_PROG_LOAD, attr.as_ptr() as u64, 48)
+    // SAFETY: the instructions and the license are live and as long as
+    // `attr` says
+    unsafe { hk_syscall::sys_bpf(BPF_PROG_LOAD, &mut attr) }
 }
 
 /// With unprivileged BPF disabled (the default), root may create maps

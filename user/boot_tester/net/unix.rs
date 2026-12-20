@@ -7,7 +7,7 @@
 
 use crate::path::Path;
 use hk_syscall::{
-    AF_UNIX, Cmd, EPOLL_CTL_ADD, EPOLLET, EPOLLOUT, EpollEvent, F_GETFD, FIONREAD, IoVec, MsgHdr,
+    AF_UNIX, EPOLL_CTL_ADD, EPOLLET, EPOLLOUT, EpollEvent, F_GETFD, FIONREAD, IoVec, Ioctl, MsgHdr,
     O_RDONLY, Out, SHUT_RD, SHUT_WR, SIG_DFL, SIG_IGN, SIGPIPE, SIOCOUTQ, SOCK_CLOEXEC, SOCK_DGRAM,
     SOCK_NONBLOCK, SOCK_STREAM, Stat, sys_accept, sys_bind, sys_chmod, sys_connect,
     sys_epoll_create1, sys_epoll_ctl, sys_epoll_wait, sys_exit, sys_fcntl, sys_fork,
@@ -210,7 +210,7 @@ pub fn got_fds(ctl: &[u8], len: usize) -> (i32, usize) {
     }
 }
 
-fn ioctl_int(fd: i32, req: Cmd<Out<i32>>) -> (i64, i32) {
+fn ioctl_int(fd: i32, req: Ioctl<Out<i32>>) -> (i64, i32) {
     let mut v: i32 = -1;
     let r = sys_ioctl(fd, req, &mut v);
     (r, v)
@@ -405,7 +405,7 @@ fn test_fs_bind_busy() {
     let mut t = T::new(b"UNIX_FS_BIND_BUSY");
     let mp = c"/tmp/ux_mnt";
     sys_mkdir(mp, 0o755);
-    let r = sys_mount(Some(c"none"), mp, Some(c"tmpfs"), 0, 0);
+    let r = sys_mount(Some(c"none"), mp, Some(c"tmpfs"), 0, None);
     if !t.eq(b"mount", r, 0) {
         sys_rmdir(mp);
         t.done();

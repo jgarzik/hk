@@ -106,7 +106,7 @@ fn test_inotify_unmount() {
 fn unmount(fd: i32, mp: &CStr) -> crate::harness::R {
     use crate::harness::check;
     check(b"init1", fd >= 0, i64::from(fd))?;
-    let m = hk_syscall::sys_mount(Some(c"none"), mp, Some(c"ramfs"), 0, 0);
+    let m = hk_syscall::sys_mount(Some(c"none"), mp, Some(c"ramfs"), 0, None);
     check(b"mount", m == 0, m)?;
     check(b"create", touch(c"/tmp/inu/f") >= 0, -1)?;
     let wd_dir = sys_inotify_add_watch(fd, mp, IN_CREATE);
@@ -163,9 +163,9 @@ fn mntns_exit(fd: i32, mp: &CStr) -> crate::harness::R {
         // inotify descriptor
         let step = if hk_syscall::sys_unshare(CLONE_NEWNS) != 0 {
             1
-        } else if hk_syscall::sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, 0) != 0 {
+        } else if hk_syscall::sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, None) != 0 {
             2
-        } else if hk_syscall::sys_mount(Some(c"none"), mp, Some(c"ramfs"), 0, 0) != 0 {
+        } else if hk_syscall::sys_mount(Some(c"none"), mp, Some(c"ramfs"), 0, None) != 0 {
             3
         } else if touch(c"/tmp/inns/f") < 0 {
             4

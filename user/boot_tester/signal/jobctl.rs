@@ -34,9 +34,10 @@ use crate::helpers::sleep_ms;
 use crate::path::Path;
 use crate::signal::ptrace_exit::stat_state;
 use hk_syscall::{
-    P_PID, RUsage, SigInfo, Zeroable, sys_close, sys_exit, sys_exit_group, sys_fork, sys_kill,
-    sys_pipe2, sys_ptrace, sys_read, sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_setpgid,
-    sys_setsid, sys_wait4, sys_waitid, sys_write,
+    P_PID, PTRACE_ATTACH, PTRACE_CONT, PTRACE_GETSIGINFO, PTRACE_SEIZE, PTRACE_TRACEME, RUsage,
+    SigInfo, Zeroable, sys_close, sys_exit, sys_exit_group, sys_fork, sys_kill, sys_pipe2,
+    sys_ptrace, sys_read, sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_setpgid, sys_setsid,
+    sys_wait4, sys_waitid, sys_write,
 };
 
 const SIGKILL: u32 = 9;
@@ -431,10 +432,6 @@ fn orphan_tstp() -> i32 {
 /// signal-delivery stop traps for the group stop (`seize`: seized, as
 /// PTRACE_EVENT_STOP), then runs on when continued
 fn ptrace_gstop(seize: bool) -> i32 {
-    const PTRACE_TRACEME: i64 = 0;
-    const PTRACE_CONT: i64 = 7;
-    const PTRACE_GETSIGINFO: i64 = 0x4202;
-    const PTRACE_SEIZE: i64 = 0x4206;
     const EVENT_STOP: i32 = 128;
     const EINVAL: i64 = -22;
     let base = if seize { 10 } else { 0 };
@@ -464,8 +461,8 @@ fn ptrace_gstop(seize: bool) -> i32 {
     if wait_within(c, &mut st, 0) != c || st != STOPPED_SIGSTOP {
         return step(2);
     }
-    let mut si = [0u64; 16];
-    if sys_ptrace(PTRACE_GETSIGINFO, c, 0, si.as_mut_ptr() as u64) != 0 {
+    let mut si = SigInfo::zeroed();
+    if sys_ptrace(PTRACE_GETSIGINFO, c, 0, &mut si) != 0 {
         return step(3);
     }
     sys_ptrace(PTRACE_CONT, c, 0, SIGSTOP as u64);
@@ -477,10 +474,10 @@ fn ptrace_gstop(seize: bool) -> i32 {
     if wait_within(c, &mut st, 0) != c || st != want {
         return step(4);
     }
-    let r = sys_ptrace(PTRACE_GETSIGINFO, c, 0, si.as_mut_ptr() as u64);
+    let r = sys_ptrace(PTRACE_GETSIGINFO, c, 0, &mut si);
     if seize {
-        let code = si[1] as i32;
-        if r != 0 || si[0] as i32 != SIGSTOP as i32 || code != SIGSTOP as i32 | (EVENT_STOP << 8) {
+        let code = si.si_code;
+        if r != 0 || si.si_signo != SIGSTOP as i32 || code != SIGSTOP as i32 | (EVENT_STOP << 8) {
             return step(5);
         }
         kill_reap(c);
@@ -500,7 +497,6 @@ fn ptrace_gstop(seize: bool) -> i32 {
 /// it stop for that SIGSTOP and exits without waiting: the child,
 /// untraced, takes the SIGSTOP and stops for its group
 fn attach_exit() -> i32 {
-    const PTRACE_ATTACH: i64 = 16;
     let (c, tids) = spawn_three();
     let t = hk_syscall::sys_clone(0, 0, 0, 0, 0);
     if t == 0 {
@@ -533,7 +529,6 @@ fn attach_exit() -> i32 {
 /// A seized child stops for its tracer on SIGWINCH and SIGCHLD, both
 /// ignored by default, then runs on when continued
 fn ptrace_ignored() -> i32 {
-    const PTRACE_SEIZE: i64 = 0x4206;
     const SIGWINCH: u32 = 28;
     let c = sys_fork();
     if c == 0 {
@@ -553,7 +548,6 @@ fn ptrace_ignored() -> i32 {
 }
 
 fn ptrace_ignored_steps(c: i64, sigs: &[u32]) -> i32 {
-    const PTRACE_CONT: i64 = 7;
     let mut st = 0i32;
     for (i, &sig) in sigs.iter().enumerate() {
         sys_kill(c, sig);

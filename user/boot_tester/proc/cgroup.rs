@@ -43,8 +43,8 @@ fn two_mounts() {
     sys_mkdir(a, 0o755);
     sys_mkdir(b, 0o755);
     let fs = c"cgroup2";
-    let ra = sys_mount(Some(c"none"), a, Some(fs), 0, 0);
-    let rb = sys_mount(Some(c"none"), b, Some(fs), 0, 0);
+    let ra = sys_mount(Some(c"none"), a, Some(fs), 0, None);
+    let rb = sys_mount(Some(c"none"), b, Some(fs), 0, None);
     if t.eq(b"mount a", ra, 0) && t.eq(b"mount b", rb, 0) {
         two_mounts_cases(&mut t);
     }
@@ -86,7 +86,7 @@ fn test_mount_cgroupfs() {
     // Mount cgroup2 filesystem
     let source = c"none";
     let fstype = c"cgroup2";
-    let ret = sys_mount(Some(source), cgroup_path, Some(fstype), 0, 0);
+    let ret = sys_mount(Some(source), cgroup_path, Some(fstype), 0, None);
     if ret < 0 && ret != -16 {
         // -16 is EBUSY (already mounted)
         print(b"ERROR: mount cgroup2 failed: ");

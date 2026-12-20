@@ -40,7 +40,7 @@ fn exe_exit() {
     let alias = c"/tmp/exe_exit/bt2b";
     sys_mkdir(dir, 0o755);
     let tmpfs = Some(c"tmpfs");
-    let m = sys_mount(tmpfs, dir, tmpfs, 0, 0);
+    let m = sys_mount(tmpfs, dir, tmpfs, 0, None);
     let copied = m == 0 && copy(c"/bin/boot_tester2", exe) && sys_link(exe, alias) == 0;
     let (mut w, mut u, mut maps) = (-1000, -1000, -1000);
     if copied {

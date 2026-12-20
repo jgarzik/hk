@@ -57,13 +57,7 @@ pub fn run_tests() {
     sys_mkdir(c"/tmp", 0o1777);
     sys_mkdir(DIR, 0o755);
     let path = dev_.path();
-    let r = sys_mount(
-        Some(&path),
-        DIR,
-        Some(c"vfat"),
-        0,
-        b"iocharset=cp437\0".as_ptr() as u64,
-    );
+    let r = sys_mount(Some(&path), DIR, Some(c"vfat"), 0, Some(c"iocharset=cp437"));
     if !t.eq(b"mount vfat", r, 0) {
         sys_rmdir(DIR);
         t.done();
@@ -96,7 +90,7 @@ fn check(t: &mut T) {
         r,
     );
     sys_chdir(c"/");
-    let r = sys_mount(Some(c"none"), c"/tmp/vci/dir", Some(c"ramfs"), 0, 0);
+    let r = sys_mount(Some(c"none"), c"/tmp/vci/dir", Some(c"ramfs"), 0, None);
     if t.eq(b"mount ramfs", r, 0) {
         let d = dev(c"/tmp/vci/Dir");
         t.ok(b"Dir crosses the mount", d != 0 && d != vfat, d as i64);
@@ -249,13 +243,7 @@ fn rename_over(dev: &CStr) {
     t.eq(b"dir over file", sys_rename(TGT, RB), -20);
     // The disk as left, through a new superblock
     t.eq(b"umount", sys_umount2(DIR, 0), 0);
-    let r = sys_mount(
-        Some(dev),
-        DIR,
-        Some(c"vfat"),
-        0,
-        b"iocharset=cp437\0".as_ptr() as u64,
-    );
+    let r = sys_mount(Some(dev), DIR, Some(c"vfat"), 0, Some(c"iocharset=cp437"));
     t.eq(b"remount", r, 0);
     t.ok(b"b after remount", holds(RB, b"AAA"), 0);
     t.eq(b"a still gone", stat_r(RA), ENOENT);

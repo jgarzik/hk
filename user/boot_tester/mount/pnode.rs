@@ -230,15 +230,15 @@ fn new_skipped() -> R {
 }
 
 fn ramfs(t: &CStr) -> i64 {
-    sys_mount(Some(c"none"), t, Some(c"ramfs"), 0, 0)
+    sys_mount(Some(c"none"), t, Some(c"ramfs"), 0, None)
 }
 
 fn bind(s: &CStr, t: &CStr) -> i64 {
-    sys_mount(Some(s), t, None, MS_BIND, 0)
+    sys_mount(Some(s), t, None, MS_BIND, None)
 }
 
 fn set(t: &CStr, flags: u64) -> i64 {
-    sys_mount(None, t, None, flags, 0)
+    sys_mount(None, t, None, flags, None)
 }
 
 fn dev(p: &CStr) -> Result<u64, i64> {
@@ -497,7 +497,7 @@ fn slave_groups() -> R {
             c"/tmp/pg_a/x",
             None,
             MS_BIND | MS_REC,
-            0,
+            None,
         );
         check(b"rbind", r == 0, r)?;
         let (p, q) = (
@@ -650,7 +650,7 @@ fn pivot_shared() -> R {
             sys_mkdir(c"/tmp/psh", 0o755);
             if ramfs(c"/tmp/psh") != 0 || sys_chdir(c"/tmp/psh") != 0 {
                 2
-            } else if sys_mount(Some(c"."), c"/", None, 8192, 0) != 0 || sys_chroot(c".") != 0 {
+            } else if sys_mount(Some(c"."), c"/", None, 8192, None) != 0 || sys_chroot(c".") != 0 {
                 3
             } else {
                 sys_mkdir(c"/new", 0o755);

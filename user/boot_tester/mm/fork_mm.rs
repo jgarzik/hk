@@ -88,9 +88,9 @@ use crate::harness::report_code;
 use crate::helpers::{host_mode, print, print_num, println};
 use crate::mm::mm_life::meminfo;
 use hk_syscall::{
-    IPC_CREAT, IPC_PRIVATE, IPC_RMID, IPC_STAT, IoIn, IoOut, MADV_DONTFORK, MADV_DONTNEED,
-    MADV_REMOVE, MADV_WIPEONFORK, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_MAYMOVE, O_CREAT,
-    O_RDONLY, O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE, Remote, Span, Timespec, sys_close, sys_exit,
+    IPC_CREAT, IPC_PRIVATE, IoIn, IoOut, MADV_DONTFORK, MADV_DONTNEED, MADV_REMOVE,
+    MADV_WIPEONFORK, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_MAYMOVE, O_CREAT, O_RDONLY,
+    O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE, Remote, Span, Timespec, shm, sys_close, sys_exit,
     sys_fork, sys_ftruncate, sys_madvise, sys_mmap, sys_mprotect, sys_mremap, sys_munmap,
     sys_nanosleep, sys_open, sys_pipe, sys_pread64, sys_process_vm_readv, sys_process_vm_writev,
     sys_pwrite64, sys_read, sys_sched_yield, sys_setresuid, sys_shmat, sys_shmctl, sys_shmdt,
@@ -909,7 +909,7 @@ fn thp() {
 /// shm_nattch of segment `id` (shmid64_ds: offset 88), -errno
 fn nattch(id: i32) -> i64 {
     let mut ds = [0u64; 14];
-    let r = sys_shmctl(id, IPC_STAT, ds.as_mut_ptr() as u64);
+    let r = sys_shmctl(id, shm::IPC_STAT, &mut ds);
     if r < 0 { r } else { ds[11] as i64 }
 }
 
@@ -952,7 +952,7 @@ fn shm_nattch_fork() {
     if code == 0 && nattch(id) != 0 {
         code = 5;
     }
-    sys_shmctl(id, IPC_RMID, 0);
+    sys_shmctl(id, shm::IPC_RMID, 0);
     if code == 0 && nattch(id) != -22 {
         code = 6;
     }
@@ -993,7 +993,7 @@ fn shm_rmid_exit() {
             put(p, p);
         }
         let ok = meminfo(b"MemFree:") < before - (SIZE as i64 >> 10) + tol;
-        sys_shmctl(id, IPC_RMID, 0);
+        sys_shmctl(id, shm::IPC_RMID, 0);
         sys_write(from_child, &id);
         // Exit still attached: the exit's detach destroys it
         sys_exit(if ok { 0 } else { 2 });
@@ -1044,7 +1044,7 @@ fn stress_worker(id: i32, a: u64, size: u64, w: u64) -> u64 {
             return 1;
         }
         if w == 0 && round == 10 {
-            sys_shmctl(id, IPC_RMID, 0);
+            sys_shmctl(id, shm::IPC_RMID, 0);
         }
     }
     0
@@ -1132,7 +1132,7 @@ fn shm_rdonly_perm() {
         code = 2000 - r;
     }
     sys_shmdt(a);
-    sys_shmctl(id, IPC_RMID, 0);
+    sys_shmctl(id, shm::IPC_RMID, 0);
     let p = map(PAGE, MAP_PRIVATE);
     let r = sys_madvise(p, PAGE, MADV_REMOVE);
     if code == 0 && r != EINVAL {
@@ -1166,7 +1166,7 @@ fn shm_attach_addr() {
     if code == 0 && r != -22 {
         code = 3000 - r;
     }
-    sys_shmctl(id, IPC_RMID, 0);
+    sys_shmctl(id, shm::IPC_RMID, 0);
     report_code(b"SHM_ATTACH_ADDR", code);
 }
 

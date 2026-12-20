@@ -24,12 +24,11 @@
 use crate::harness::verdict;
 use crate::helpers::{read_file, sleep_ms};
 use hk_syscall::{
-    PR_SET_CHILD_SUBREAPER, SigInfo, Zeroable, sys_close, sys_exit, sys_exit_group, sys_fork,
-    sys_kill, sys_pipe2, sys_prctl, sys_ptrace, sys_read, sys_rt_sigprocmask, sys_rt_sigtimedwait,
-    sys_tgkill, sys_wait4, sys_write,
+    PR_SET_CHILD_SUBREAPER, PTRACE_SEIZE, PTRACE_TRACEME, SigInfo, Zeroable, sys_close, sys_exit,
+    sys_exit_group, sys_fork, sys_kill, sys_pipe2, sys_prctl, sys_ptrace, sys_read,
+    sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_tgkill, sys_wait4, sys_write,
 };
 
-const PTRACE_SEIZE: i64 = 0x4206;
 const SIGKILL: u32 = 9;
 const SIGCHLD: u32 = 17;
 const WNOHANG: i32 = 1;
@@ -553,7 +552,6 @@ fn tracer(c: i64, exits: bool, cmd: [i32; 2], up: [i32; 2]) -> i32 {
 fn exit_ignored_zombie() -> i32 {
     use hk_syscall::{P_PID, WEXITED, sys_rt_sigaction, sys_waitid};
     const WNOWAIT: i32 = 0x0100_0000;
-    const PTRACE_TRACEME: i64 = 0;
     const SIG_IGN: u64 = 1;
     const ECHILD: i64 = -10;
     sys_prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);

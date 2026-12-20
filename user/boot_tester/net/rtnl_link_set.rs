@@ -72,7 +72,7 @@ fn address(name: &'static [u8]) -> bool {
     const IFLA_CARRIER: u16 = 33;
     // SAFETY: numbers and arguments as in Linux include/uapi/linux/sockios.h
     cmds! {
-        unsafe {
+        unsafe Ioctl {
             SIOCSIFHWADDR = 0x8924 => Int;
         }
     }

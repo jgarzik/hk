@@ -205,8 +205,8 @@ fn test_file(buf: &mut [u8]) {
             sys_mkdir(MNT, 0o755);
             let dev = p1.path();
             // A charset every Linux config has (its default may be absent)
-            let opts = b"iocharset=cp437\0".as_ptr() as u64;
-            let r = sys_mount(Some(&dev), MNT, Some(c"vfat"), 0, opts);
+            let opts = c"iocharset=cp437";
+            let r = sys_mount(Some(&dev), MNT, Some(c"vfat"), 0, Some(opts));
             if t.eq(b"mount", r, 0) {
                 file_page(&mut t, c"/tmp/smaps/SMAPS", buf);
                 t.eq(b"umount", sys_umount2(MNT, 0), 0);

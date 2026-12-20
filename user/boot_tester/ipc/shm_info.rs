@@ -12,14 +12,10 @@
 use crate::harness::T;
 use crate::helpers::read_file;
 use crate::mm::mm_life::meminfo;
-use hk_syscall::{IPC_CREAT, IPC_RMID, IPC_STAT, sys_shmat, sys_shmctl, sys_shmdt, sys_shmget};
+use hk_syscall::{IPC_CREAT, Out, Shmctl, shm, sys_shmat, sys_shmctl, sys_shmdt, sys_shmget};
 
 const ENOENT: i64 = -2;
 const EINVAL: i64 = -22;
-const IPC_INFO: i32 = 3;
-const SHM_STAT: i32 = 13;
-const SHM_INFO: i32 = 14;
-const SHM_STAT_ANY: i32 = 15;
 const SHM_DEST: u64 = 0o1000;
 
 pub fn run_tests() {
@@ -29,9 +25,9 @@ pub fn run_tests() {
 
 /// shmid64_ds as 14 words (key: low half of word 0, mode: high half
 /// of word 2, nattch: word 11), and the shmctl result
-fn stat(id: i32, cmd: i32) -> ([u64; 14], i64) {
+fn stat(id: i32, cmd: Shmctl<Out<[u64; 14]>>) -> ([u64; 14], i64) {
     let mut ds = [0u64; 14];
-    let r = sys_shmctl(id, cmd, ds.as_mut_ptr() as u64);
+    let r = sys_shmctl(id, cmd, &mut ds);
     (ds, r)
 }
 
@@ -45,9 +41,9 @@ fn rmid_attached() {
     }
     // SAFETY: the 4096-byte attachment made above
     unsafe { (a as *mut u64).write_volatile(42) };
-    t.eq(b"rmid", sys_shmctl(id, IPC_RMID, 0), 0);
+    t.eq(b"rmid", sys_shmctl(id, shm::IPC_RMID, 0), 0);
     t.eq(b"key gone", sys_shmget(key, 4096, 0), ENOENT);
-    let (ds, r) = stat(id, IPC_STAT);
+    let (ds, r) = stat(id, shm::IPC_STAT);
     t.eq(b"stat", r, 0);
     t.ok(
         b"SHM_DEST",
@@ -65,7 +61,7 @@ fn rmid_attached() {
         sys_shmdt(b as u64);
     }
     t.eq(b"detach", sys_shmdt(a as u64), 0);
-    t.eq(b"id gone", stat(id, IPC_STAT).1, EINVAL);
+    t.eq(b"id gone", stat(id, shm::IPC_STAT).1, EINVAL);
     t.done();
 }
 
@@ -113,12 +109,12 @@ fn info() {
         ((a + 4096) as *mut u8).write_volatile(1);
     }
     let mut lim = [0u64; 9];
-    let maxidx = sys_shmctl(0, IPC_INFO, lim.as_mut_ptr() as u64);
+    let maxidx = sys_shmctl(0, shm::IPC_INFO, &mut lim);
     t.ok(b"IPC_INFO", maxidx >= 0, maxidx);
     t.eq(b"shmmin", lim[1] as i64, 1);
     t.ok(b"shmseg", lim[3] == lim[2] && lim[2] > 0, lim[3] as i64);
     let mut si = [0u64; 6];
-    let r = sys_shmctl(0, SHM_INFO, si.as_mut_ptr() as u64);
+    let r = sys_shmctl(0, shm::SHM_INFO, &mut si);
     t.eq(b"SHM_INFO idx", r, maxidx);
     t.ok(b"used_ids", si[0] as u32 >= 1, si[0] as i64);
     t.ok(b"shm_tot", si[1] >= 2, si[1] as i64);
@@ -126,8 +122,8 @@ fn info() {
     // SHM_STAT / SHM_STAT_ANY take an index and return the id
     let mut found = (false, false);
     for i in 0..=maxidx.max(0) as i32 {
-        found.0 |= stat(i, SHM_STAT).1 == i64::from(id);
-        found.1 |= stat(i, SHM_STAT_ANY).1 == i64::from(id);
+        found.0 |= stat(i, shm::SHM_STAT).1 == i64::from(id);
+        found.1 |= stat(i, shm::SHM_STAT_ANY).1 == i64::from(id);
     }
     t.ok(b"SHM_STAT", found.0, 0);
     t.ok(b"SHM_STAT_ANY", found.1, 0);
@@ -155,6 +151,6 @@ fn info() {
         meminfo(b"Shmem:"),
     );
     sys_shmdt(a as u64);
-    sys_shmctl(id, IPC_RMID, 0);
+    sys_shmctl(id, shm::IPC_RMID, 0);
     t.done();
 }

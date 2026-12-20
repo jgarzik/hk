@@ -30,14 +30,15 @@
 
 use crate::harness::T;
 use hk_syscall::{
-    IoIn, IoOut, PR_SET_DUMPABLE, Remote, sys_exit, sys_fork, sys_getpid, sys_getppid, sys_kill,
-    sys_prctl, sys_ptrace, sys_setresgid, sys_setresuid, sys_wait4,
+    Int, IoIn, IoOut, PR_SET_DUMPABLE, PTRACE_ATTACH, PTRACE_CONT, PTRACE_DETACH,
+    PTRACE_GETSIGINFO, PTRACE_PEEKDATA, PTRACE_PEEKTEXT, PTRACE_SETOPTIONS, PTRACE_SINGLESTEP,
+    PTRACE_SYSCALL, PTRACE_TRACEME, Ptrace, Remote, SigInfo, Zeroable, sys_exit, sys_fork,
+    sys_getpid, sys_getppid, sys_kill, sys_prctl, sys_ptrace, sys_ptrace_raw, sys_setresgid,
+    sys_setresuid, sys_wait4,
 };
+#[cfg(target_arch = "x86_64")]
+use hk_syscall::{PTRACE_GETREGS, PTRACE_SETREGS};
 
-const PTRACE_TRACEME: i64 = 0;
-const PTRACE_CONT: i64 = 7;
-const PTRACE_SYSCALL: i64 = 24;
-const PTRACE_SETOPTIONS: i64 = 0x4200;
 const PTRACE_O_TRACESYSGOOD: u64 = 1;
 const SIGKILL: u32 = 9;
 const SIGSTOP: u32 = 19;
@@ -81,8 +82,6 @@ fn step_child() -> ! {
 }
 
 fn test_singlestep() {
-    const PTRACE_SINGLESTEP: i64 = 9;
-    const PTRACE_GETSIGINFO: i64 = 0x4202;
     const SIGTRAP: i64 = 5;
     const TRAP_TRACE: i64 = 2;
     let mut t = T::new(b"PTRACE_SINGLESTEP_TRACE");
@@ -98,12 +97,11 @@ fn test_singlestep() {
         {
             break;
         }
-        // siginfo: si_signo, si_errno, si_code, pad, si_addr
-        let mut si = [0u64; 16];
-        sys_ptrace(PTRACE_GETSIGINFO, pid, 0, si.as_mut_ptr() as u64);
-        t.eq(b"si_signo", si[0] as i32 as i64, SIGTRAP);
-        t.eq(b"si_code", si[1] as i32 as i64, TRAP_TRACE);
-        *a = si[2];
+        let mut si = SigInfo::zeroed();
+        sys_ptrace(PTRACE_GETSIGINFO, pid, 0, &mut si);
+        t.eq(b"si_signo", i64::from(si.si_signo), SIGTRAP);
+        t.eq(b"si_code", i64::from(si.si_code), TRAP_TRACE);
+        *a = si.si_addr();
     }
     // Each step moved within the loop (nops and the branch back)
     let lo = addrs.iter().copied().min().unwrap_or(0);
@@ -135,7 +133,6 @@ fn text_word() -> u64 {
 }
 
 fn test_poke_text() {
-    const PTRACE_PEEKTEXT: i64 = 1;
     const PTRACE_POKETEXT: i64 = 4;
     const EFAULT: i64 = -14;
     const SIGSEGV: i32 = 11;
@@ -167,11 +164,12 @@ fn test_poke_text() {
         if fresh < 0 || stop_sig(pid) != SIGSTOP as i32 {
             return 1;
         }
-        if sys_ptrace(PTRACE_POKETEXT, pid, addr, POISON) != 0 {
+        // SAFETY: the child has its own copy of the page
+        if unsafe { sys_ptrace_raw(PTRACE_POKETEXT, pid, addr, POISON) } != 0 {
             return 2;
         }
         let mut w = 0u64;
-        if sys_ptrace(PTRACE_PEEKTEXT, pid, addr, &mut w as *mut u64 as u64) != 0 || w != POISON {
+        if sys_ptrace(PTRACE_PEEKTEXT, pid, addr, &mut w) != 0 || w != POISON {
             return 3;
         }
         if text_word() != orig {
@@ -195,18 +193,14 @@ fn test_poke_text() {
         }
         // PROT_NONE: a forced read and write reach it (Linux FOLL_FORCE)
         let mut w = 0u64;
-        if none < 0
-            || sys_ptrace(PTRACE_PEEKTEXT, pid, none as u64, &mut w as *mut u64 as u64) != 0
-            || w != 0x1111
-        {
+        if none < 0 || sys_ptrace(PTRACE_PEEKTEXT, pid, none as u64, &mut w) != 0 || w != 0x1111 {
             return 9;
         }
-        if sys_ptrace(PTRACE_POKETEXT, pid, none as u64, 0x2222) != 0 {
+        // SAFETY: the child has its own copy of the page
+        if unsafe { sys_ptrace_raw(PTRACE_POKETEXT, pid, none as u64, 0x2222) } != 0 {
             return 10;
         }
-        if sys_ptrace(PTRACE_PEEKTEXT, pid, none as u64, &mut w as *mut u64 as u64) != 0
-            || w != 0x2222
-        {
+        if sys_ptrace(PTRACE_PEEKTEXT, pid, none as u64, &mut w) != 0 || w != 0x2222 {
             return 11;
         }
         sys_ptrace(PTRACE_CONT, pid, 0, 0);
@@ -323,7 +317,9 @@ fn test_syscall_info() {
     let mut b = [0u64; 11];
     let mut info = |size: u64| {
         b = [u64::MAX; 11];
-        let n = sys_ptrace(GET_SYSCALL_INFO, pid, size, b.as_mut_ptr() as u64);
+        assert!(size as usize <= size_of_val(&b));
+        // SAFETY: the kernel writes at most `size` bytes
+        let n = unsafe { sys_ptrace_raw(GET_SYSCALL_INFO, pid, size, b.as_mut_ptr() as u64) };
         (n, b)
     };
     t.eq(b"sigstop stop", stop_sig(pid) as i64, SIGSTOP as i64);
@@ -345,8 +341,10 @@ fn test_syscall_info() {
     let mut regs = [0u64; 40];
     let mut iov = [regs.as_mut_ptr() as u64, 320];
     let mut set = |req: i64, kind: u64, len: u64| {
+        assert!(len <= 320);
         iov[1] = len;
-        let r = sys_ptrace(req, pid, kind, iov.as_mut_ptr() as u64);
+        // SAFETY: `iov` covers no more than `regs`, unreferenced here
+        let r = unsafe { sys_ptrace_raw(req, pid, kind, iov.as_mut_ptr() as u64) };
         (r, iov[1])
     };
     let full = words as u64 * 8;
@@ -391,22 +389,12 @@ fn test_syscall_info() {
 /// expected exit status
 #[cfg(target_arch = "x86_64")]
 fn change_syscall(t: &mut T, pid: i64) -> i64 {
-    const PTRACE_GETREGS: i64 = 12;
-    const PTRACE_SETREGS: i64 = 13;
     const ORIG_RAX: usize = 15;
     let mut regs = [0u64; 27];
-    t.eq(
-        b"getregs",
-        sys_ptrace(PTRACE_GETREGS, pid, 0, regs.as_mut_ptr() as u64),
-        0,
-    );
+    t.eq(b"getregs", sys_ptrace(PTRACE_GETREGS, pid, 0, &mut regs), 0);
     t.eq(b"orig_rax", regs[ORIG_RAX] as i64, 110);
     regs[ORIG_RAX] = 39;
-    t.eq(
-        b"setregs",
-        sys_ptrace(PTRACE_SETREGS, pid, 0, regs.as_ptr() as u64),
-        0,
-    );
+    t.eq(b"setregs", sys_ptrace(PTRACE_SETREGS, pid, 0, &regs), 0);
     7
 }
 
@@ -483,7 +471,6 @@ fn sipid_tracee(ready: i32) -> ! {
 /// until the tracee reports the si_pid it got (the tracee reads its
 /// tracer as it takes the signal); its exit code is the check
 extern "C" fn sipid_tracer(arg: u64) -> ! {
-    const PTRACE_ATTACH: i64 = 16;
     const WALL: i32 = 0x4000_0000;
     let (pid, rd) = ((arg >> 32) as i64, (arg & 0xffff_ffff) as u64);
     let mut st = 0i32;
@@ -560,7 +547,6 @@ static MAGIC: u64 = 0x1234_5678_9abc_def0;
 /// TRACEME child; exit status: bit 0 dumpable peek wrong, bit 1
 /// non-dumpable peek not EIO
 fn peek_tracer() -> ! {
-    const PTRACE_PEEKDATA: i64 = 2;
     sys_setresgid(1000, 1000, 1000);
     sys_setresuid(1000, 1000, 1000);
     let mut bad = 0;
@@ -574,12 +560,7 @@ fn peek_tracer() -> ! {
         }
         stop_sig(pid);
         let mut word = 0u64;
-        let r = sys_ptrace(
-            PTRACE_PEEKDATA,
-            pid,
-            &MAGIC as *const u64 as u64,
-            &mut word as *mut u64 as u64,
-        );
+        let r = sys_ptrace(PTRACE_PEEKDATA, pid, &MAGIC as *const u64 as u64, &mut word);
         if dumpable == 1 && (r != 0 || word != MAGIC) {
             bad |= 1;
         }
@@ -610,7 +591,8 @@ fn test_peek_dumpable() {
 /// (Linux sys_ptrace: ptrace_check_attach, then ptrace_request's
 /// default)
 fn test_unknown_request() {
-    const UNKNOWN: i64 = 0x7777;
+    // SAFETY: Linux has no such request
+    const UNKNOWN: Ptrace<Int> = unsafe { Ptrace::new(0x7777) };
     const ESRCH: i64 = -3;
     const EIO: i64 = -5;
     let mut t = T::new(b"PTRACE_UNKNOWN_EIO");
@@ -631,7 +613,6 @@ fn test_unknown_request() {
 }
 
 fn test_resume_sig_eio() {
-    const PTRACE_DETACH: i64 = 17;
     const EIO: i64 = -5;
     let mut t = T::new(b"PTRACE_RESUME_SIG_EIO");
     let pid = sys_fork();

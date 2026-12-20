@@ -250,7 +250,7 @@ fn test_bus_scsi() {
 // SAFETY: numbers and arguments as in Linux include/uapi/scsi/sg.h,
 // linux/usbdevice_fs.h, linux/rtc.h
 cmds! {
-    unsafe {
+    unsafe Ioctl {
         SG_GET_SCSI_ID = 0x2276 => Out<SgScsiId>;
         SG_GET_SG_TABLESIZE = 0x227F => Out<i32>;
         SG_GET_VERSION_NUM = 0x2282 => Out<i32>;
@@ -1122,7 +1122,7 @@ fn test_module_usb_scsi_lifecycle() {
     const TRACE_MP: &CStr = c"/tmp/trace_modtest";
     const TRACE_XHCI: &CStr = c"/tmp/trace_modtest/events/xhci-hcd";
     let _ = sys_mkdir(TRACE_MP, 0o755);
-    let tr_mounted = sys_mount(Some(c"tracefs"), TRACE_MP, Some(c"tracefs"), 0, 0) == 0;
+    let tr_mounted = sys_mount(Some(c"tracefs"), TRACE_MP, Some(c"tracefs"), 0, None) == 0;
     if !tr_mounted || stat(TRACE_XHCI).is_err() {
         if tr_mounted {
             let _ = sys_umount2(TRACE_MP, 0);

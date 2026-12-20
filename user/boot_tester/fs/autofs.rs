@@ -2,6 +2,7 @@
 //! automounts, `AT_NO_AUTOMOUNT`, `AUTOFS_DEV_IOCTL_*`, `AUTOFS_IOC_*`).
 
 use crate::helpers::{print, print_num};
+use core::ffi::CStr;
 use hk_syscall::*;
 
 const AUTOFS_SUPER_MAGIC: u32 = 0x0187;
@@ -13,7 +14,7 @@ const AUTOFS_PTYPE_MISSING_DIRECT: i32 = 5;
 // SAFETY: numbers and arguments as in Linux include/uapi/linux/auto_fs.h and
 // auto_dev-ioctl.h
 cmds! {
-    unsafe {
+    unsafe Ioctl {
         AUTOFS_IOC_READY = 0x9360 => Int;
         AUTOFS_IOC_FAIL = 0x9361 => Int;
         AUTOFS_IOC_EXPIRE_MULTI = 0x4004_9366 => In<u32>;
@@ -224,7 +225,7 @@ pub fn run_tests() {
         c"/tmp/auto_dir",
         Some(c"autofs"),
         0,
-        opts.as_ptr() as u64,
+        CStr::from_bytes_until_nul(&opts).ok(),
     );
     sys_close(pipefd[1] as u64);
     if r != 0 {
@@ -327,7 +328,7 @@ pub fn run_tests() {
     }
 
     // Mount backing tmpfs on /tmp/auto_dir, populate sentinel, and notify READY.
-    let mr = sys_mount(Some(c"tmpfs"), c"/tmp/auto_dir", Some(c"tmpfs"), 0, 0);
+    let mr = sys_mount(Some(c"tmpfs"), c"/tmp/auto_dir", Some(c"tmpfs"), 0, None);
     if mr == 0 {
         let sfd = sys_open(
             c"/tmp/auto_dir/sentinel",
@@ -370,7 +371,7 @@ pub fn run_tests() {
         c"/tmp/auto_fail",
         Some(c"autofs"),
         0,
-        opts.as_ptr() as u64,
+        CStr::from_bytes_until_nul(&opts).ok(),
     );
     sys_close(p2[1] as u64);
     if r != 0 {
@@ -421,7 +422,7 @@ pub fn run_tests() {
         c"/tmp/auto_ind",
         Some(c"autofs"),
         0,
-        opts.as_ptr() as u64,
+        CStr::from_bytes_until_nul(&opts).ok(),
     );
     sys_close(p3[1] as u64);
     if r != 0 {
@@ -445,7 +446,7 @@ pub fn run_tests() {
         c"/tmp/auto_ind/sub/leaf",
         Some(c"tmpfs"),
         0,
-        0,
+        None,
     );
 
     let pid3 = sys_fork();
@@ -518,7 +519,13 @@ pub fn run_tests() {
         pkt3.ptype == AUTOFS_PTYPE_MISSING_INDIRECT && pkt3.len == 4 && &pkt3.name[..4] == b"item";
     if name_ok {
         let _ = sys_mkdir(c"/tmp/auto_ind/item", 0o755);
-        let _ = sys_mount(Some(c"tmpfs"), c"/tmp/auto_ind/item", Some(c"tmpfs"), 0, 0);
+        let _ = sys_mount(
+            Some(c"tmpfs"),
+            c"/tmp/auto_ind/item",
+            Some(c"tmpfs"),
+            0,
+            None,
+        );
         let mfd = sys_open(
             c"/tmp/auto_ind/item/msg",
             (O_CREAT | O_WRONLY | O_TRUNC) as u32,

@@ -84,7 +84,8 @@ pub fn run_tests() {
 /// file's, bit 2: the replaced file's; bit 3: what the directory's
 /// submount covered shows; 64: setup failed)
 fn child(up: i32, down: i32) -> u64 {
-    if sys_unshare(CLONE_NEWNS) != 0 || sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, 0) != 0 {
+    if sys_unshare(CLONE_NEWNS) != 0 || sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, None) != 0
+    {
         return 64;
     }
     if ramfs(DIR) != 0
@@ -147,9 +148,9 @@ fn touch(p: &CStr) -> bool {
 }
 
 fn ramfs(t: &CStr) -> i64 {
-    sys_mount(Some(c"none"), t, Some(c"ramfs"), 0, 0)
+    sys_mount(Some(c"none"), t, Some(c"ramfs"), 0, None)
 }
 
 fn bind(s: &CStr, t: &CStr) -> i64 {
-    sys_mount(Some(s), t, None, MS_BIND, 0)
+    sys_mount(Some(s), t, None, MS_BIND, None)
 }

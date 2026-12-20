@@ -95,7 +95,7 @@ fn noexec_child(sock: i32) -> u64 {
     }
     sys_mkdir(c"/tmp", 0o1777);
     sys_mkdir(c"/tmp/nxfd", 0o755);
-    let mnt = sys_mount(Some(c"none"), c"/tmp/nxfd", Some(c"ramfs"), MS_NOEXEC, 0);
+    let mnt = sys_mount(Some(c"none"), c"/tmp/nxfd", Some(c"ramfs"), MS_NOEXEC, None);
     if mnt != 0 {
         return 2;
     }

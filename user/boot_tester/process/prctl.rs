@@ -11,9 +11,9 @@
 use crate::harness::pass;
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    Cmd, Int, PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_GET_TIMERSLACK,
-    PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_TIMERSLACK, SUID_DUMP_DISABLE,
-    SUID_DUMP_ROOT, SUID_DUMP_USER, sys_prctl,
+    Int, PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_GET_TIMERSLACK, PR_SET_DUMPABLE,
+    PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_TIMERSLACK, Prctl, SUID_DUMP_DISABLE, SUID_DUMP_ROOT,
+    SUID_DUMP_USER, sys_prctl,
 };
 
 /// Run all prctl tests
@@ -243,7 +243,7 @@ fn test_prctl_timerslack() {
 fn test_prctl_einval() {
     // Use an invalid/unsupported option
     // SAFETY: Linux has no such option
-    let unknown: Cmd<Int> = unsafe { Cmd::new(99999) };
+    let unknown: Prctl<Int> = unsafe { Prctl::new(99999) };
     let ret = sys_prctl(unknown, 0, 0, 0, 0);
     if ret != -22 {
         // EINVAL

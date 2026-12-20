@@ -60,7 +60,7 @@ pub fn run_tests() {
 }
 
 fn ramfs(target: &CStr) -> i64 {
-    sys_mount(Some(c"none"), target, Some(c"ramfs"), 0, 0)
+    sys_mount(Some(c"none"), target, Some(c"ramfs"), 0, None)
 }
 
 /// st_dev of `p`, or the errno
@@ -368,7 +368,7 @@ fn exdev_same_sb() -> R {
     let (a, b) = (c"/tmp/x1", c"/tmp/x2");
     sys_mkdir(a, 0o755);
     sys_mkdir(b, 0o755);
-    let dt = |t: &CStr| sys_mount(Some(c"devtmpfs"), t, Some(c"devtmpfs"), 0, 0);
+    let dt = |t: &CStr| sys_mount(Some(c"devtmpfs"), t, Some(c"devtmpfs"), 0, None);
     let r = (|| {
         check(b"mount 1", dt(a) == 0, -1)?;
         check(b"mount 2", dt(b) == 0, -1)?;
@@ -387,7 +387,7 @@ fn exdev_same_sb() -> R {
 }
 
 fn bind(src: &CStr, dst: &CStr, extra: u64) -> i64 {
-    sys_mount(Some(src), dst, None, MS_BIND | extra, 0)
+    sys_mount(Some(src), dst, None, MS_BIND | extra, None)
 }
 
 /// A bind mount shows the source directory (or file) at the target:
@@ -507,7 +507,7 @@ fn bind_unbindable() -> R {
     }
     let r = (|| {
         check(b"mount", ramfs(c"/tmp/ubp/u") == 0, -1)?;
-        let r = sys_mount(None, c"/tmp/ubp/u", None, MS_UNBINDABLE, 0);
+        let r = sys_mount(None, c"/tmp/ubp/u", None, MS_UNBINDABLE, None);
         check(b"make unbindable", r == 0, r)?;
         let r = bind(c"/tmp/ubp/u", c"/tmp/ub2", 0);
         check(b"bind it", r == EINVAL, r)?;
@@ -529,7 +529,7 @@ fn bind_unbindable() -> R {
 }
 
 fn mv(src: &CStr, dst: &CStr) -> i64 {
-    sys_mount(Some(src), dst, None, MS_MOVE, 0)
+    sys_mount(Some(src), dst, None, MS_MOVE, None)
 }
 
 /// MS_MOVE takes a mount (with what is in it) to a new place; not into
@@ -697,7 +697,7 @@ fn pivot_dot_dot_child() -> i32 {
         return 7;
     }
     // New root "/" must still be mounted (old root was detached, not new root)
-    if sys_mount(None, c"/", None, MS_REC | MS_SHARED, 0) != 0 {
+    if sys_mount(None, c"/", None, MS_REC | MS_SHARED, None) != 0 {
         return 8;
     }
     if dev(c"/pdd_marker").is_err() {
@@ -756,8 +756,8 @@ fn statx_mount_root() -> R {
 fn ramfs_mode() -> R {
     let d = c"/tmp/rm";
     sys_mkdir(d, 0o755);
-    let opts = b"mode=0710,whatever=1\0";
-    let r = sys_mount(Some(c"none"), d, Some(c"ramfs"), 0, opts.as_ptr() as u64);
+    let opts = c"mode=0710,whatever=1";
+    let r = sys_mount(Some(c"none"), d, Some(c"ramfs"), 0, Some(opts));
     let mut st = Stat::default();
     let s = sys_stat(d, &mut st);
     sys_umount2(d, 0);

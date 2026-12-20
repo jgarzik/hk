@@ -20,7 +20,10 @@
 use crate::helpers::sleep_ms;
 use crate::signal::jobctl::{in_child, kill_reap, wait_within};
 use crate::signal::ptrace_exit::stat_state;
-use hk_syscall::{sys_fork, sys_kill, sys_ptrace, sys_rt_sigprocmask, sys_wait4};
+use hk_syscall::{
+    PTRACE_ATTACH, PTRACE_CONT, PTRACE_GETSIGINFO, PTRACE_INTERRUPT, PTRACE_LISTEN, PTRACE_SEIZE,
+    SigInfo, Zeroable, sys_fork, sys_kill, sys_ptrace, sys_rt_sigprocmask, sys_wait4,
+};
 
 const SIGTRAP: i32 = 5;
 const SIGUSR1: i32 = 10;
@@ -30,12 +33,6 @@ const WNOHANG: i32 = 1;
 const SIG_SETMASK: i32 = 2;
 const ESRCH: i64 = -3;
 const EIO: i64 = -5;
-const PTRACE_CONT: i64 = 7;
-const PTRACE_ATTACH: i64 = 16;
-const PTRACE_GETSIGINFO: i64 = 0x4202;
-const PTRACE_SEIZE: i64 = 0x4206;
-const PTRACE_INTERRUPT: i64 = 0x4207;
-const PTRACE_LISTEN: i64 = 0x4208;
 const EVENT_STOP: i32 = 128;
 
 /// A wait4 status: stopped with `code` (WSTOPSIG and the event)
@@ -88,9 +85,9 @@ fn quiet(c: i64) -> bool {
 
 /// The stopped tracee's siginfo: (si_signo, si_code), or the error
 fn siginfo(c: i64) -> Result<(i32, i32), i64> {
-    let mut si = [0u64; 16];
-    match sys_ptrace(PTRACE_GETSIGINFO, c, 0, si.as_mut_ptr() as u64) {
-        0 => Ok((si[0] as i32, si[1] as i32)),
+    let mut si = SigInfo::zeroed();
+    match sys_ptrace(PTRACE_GETSIGINFO, c, 0, &mut si) {
+        0 => Ok((si.si_signo, si.si_code)),
         e => Err(e),
     }
 }

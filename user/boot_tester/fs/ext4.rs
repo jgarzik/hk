@@ -124,7 +124,7 @@ fn crc32c_raw(mut crc: u32, data: &[u8]) -> u32 {
 
 fn test_mount() -> R {
     let _ = sys_mkdir(MNT, 0o755);
-    let r = sys_mount(Some(DEV), MNT, Some(c"ext4"), MS_RDONLY, 0);
+    let r = sys_mount(Some(DEV), MNT, Some(c"ext4"), MS_RDONLY, None);
     check(b"mount_ro", r == 0, r)?;
 
     let mut sfs = LinuxStatFs::default();
@@ -319,21 +319,21 @@ fn test_xattr() -> R {
 
 fn test_rw_remount() -> R {
     // Remount ro -> rw
-    let r = sys_mount(None, MNT, None, MS_REMOUNT, 0);
+    let r = sys_mount(None, MNT, None, MS_REMOUNT, None);
     check(b"remount_rw", r == 0, r)?;
 
     let n = write_file(c"/tmp/ext4_ro/remount_ok.txt", b"rw-remount-works\n");
     check(b"write_after_rw", n == 17, n)?;
 
     // Remount rw -> ro and verify EROFS returns
-    let r = sys_mount(None, MNT, None, MS_REMOUNT | MS_RDONLY, 0);
+    let r = sys_mount(None, MNT, None, MS_REMOUNT | MS_RDONLY, None);
     check(b"remount_ro", r == 0, r)?;
 
     let w = sys_open(c"/tmp/ext4_ro/ro_again", O_CREAT | O_WRONLY, 0o644);
     check(b"erofs_after_ro", w == EROFS, w)?;
 
     // Back to rw for remaining write tests
-    let r = sys_mount(None, MNT, None, MS_REMOUNT, 0);
+    let r = sys_mount(None, MNT, None, MS_REMOUNT, None);
     check(b"remount_rw2", r == 0, r)?;
     Ok(())
 }
@@ -706,7 +706,7 @@ fn test_rw_persist() -> R {
     // Clean unmount + remount RW to prove all data & metadata persisted on disk.
     let r = sys_umount2(MNT, 0);
     check(b"umount_1", r == 0, r)?;
-    let r = sys_mount(Some(DEV), MNT, Some(c"ext4"), 0, 0);
+    let r = sys_mount(Some(DEV), MNT, Some(c"ext4"), 0, None);
     check(b"remount_fresh", r == 0, r)?;
 
     let mut buf = [0u8; 64];
@@ -911,7 +911,7 @@ fn test_jbd2_replay() -> R {
     r?;
 
     // Mount RW: triggers JBD2 journal recovery!
-    let mr = sys_mount(Some(DEV), MNT, Some(c"ext4"), 0, 0);
+    let mr = sys_mount(Some(DEV), MNT, Some(c"ext4"), 0, None);
     check(b"mount_replay", mr == 0, mr)?;
 
     let mut verify = [0u8; 32];

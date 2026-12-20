@@ -127,7 +127,7 @@ fn cgroup() {
     let mp = c"/tmp/cgp";
     sys_mkdir(c"/tmp", 0o1777);
     sys_mkdir(mp, 0o755);
-    sys_mount(Some(c"none"), mp, Some(c"cgroup2"), 0, 0);
+    sys_mount(Some(c"none"), mp, Some(c"cgroup2"), 0, None);
     let fd = open(c"/tmp/cgp/cgroup.stat", O_RDONLY);
     let r = cgroup_pread(fd);
     sys_umount2(mp, 0);

@@ -62,13 +62,15 @@
 use core::sync::atomic::{AtomicI32, Ordering};
 
 use crate::harness::{R, check, report_r};
-use hk_syscall::{CLONE_NEWIPC, CLONE_SYSVSEM, sys_clone, sys_unshare};
 use hk_syscall::{
-    GETALL, GETNCNT, GETVAL, GETZCNT, IPC_CREAT, IPC_EXCL, IPC_NOWAIT, IPC_PRIVATE, IPC_RMID,
-    IPC_SET, IPC_STAT, MAP_ANONYMOUS, MAP_SHARED, PROT_READ, PROT_WRITE, SETVAL, Sembuf, Timespec,
-    sys_clock_gettime, sys_exit, sys_fork, sys_mmap, sys_msgctl, sys_msgget, sys_msgrcv,
-    sys_msgsnd, sys_munmap, sys_semctl, sys_semget, sys_semop, sys_semtimedop, sys_setuid,
-    sys_shmctl, sys_shmget, sys_wait4,
+    CLONE_NEWIPC, CLONE_SYSVSEM, Int, SYS_MSGCTL, SYS_SEMCTL, SYS_SHMCTL, Semctl, msg, sem, shm,
+    sys_clone, sys_semctl_getall, sys_unshare, syscall6,
+};
+use hk_syscall::{
+    IPC_CREAT, IPC_EXCL, IPC_NOWAIT, IPC_PRIVATE, MAP_ANONYMOUS, MAP_SHARED, PROT_READ, PROT_WRITE,
+    Sembuf, Timespec, sys_clock_gettime, sys_exit, sys_fork, sys_mmap, sys_msgctl, sys_msgget,
+    sys_msgrcv, sys_msgsnd, sys_munmap, sys_semctl, sys_semget, sys_semop, sys_semtimedop,
+    sys_setuid, sys_shmctl, sys_shmget, sys_wait4,
 };
 
 const SIGCHLD: u64 = 17;
@@ -168,7 +170,7 @@ fn rmid_keys(base: i32) {
     for k in 0..KEYS {
         let id = sys_semget(base + k as i32, 0, 0);
         if id >= 0 {
-            sys_semctl(id as i32, 0, IPC_RMID, 0);
+            sys_semctl(id as i32, 0, sem::IPC_RMID, 0);
         }
     }
 }
@@ -215,14 +217,14 @@ fn more_checks() -> R {
     check(b"semget", id >= 0, id)?;
     let more = sys_semget(key, 3, 0);
     let same = sys_semget(key, 1, 0);
-    sys_semctl(id as i32, 0, IPC_RMID, 0);
+    sys_semctl(id as i32, 0, sem::IPC_RMID, 0);
     check(b"more sems", more == EINVAL, more)?;
     check(b"fewer sems", same == id, same)?;
     let shm = sys_shmget(key, 4096, IPC_CREAT | 0o600);
     check(b"shmget", shm >= 0, shm)?;
     let bigger = sys_shmget(key, 8192, 0);
     let smaller = sys_shmget(key, 100, 0);
-    sys_shmctl(shm as i32, IPC_RMID, 0);
+    sys_shmctl(shm as i32, shm::IPC_RMID, 0);
     check(b"bigger shm", bigger == EINVAL, bigger)?;
     check(b"smaller shm", smaller == shm, smaller)
 }
@@ -230,11 +232,14 @@ fn more_checks() -> R {
 fn set_efault() -> R {
     // An id nothing has; the buffer is checked first
     let bad = 0x7fff_fff0;
-    let r = sys_msgctl(bad, IPC_SET, 8);
+    // SAFETY: the kernel only reads there, and nothing is mapped
+    let r = unsafe { syscall6(SYS_MSGCTL, bad, msg::IPC_SET.nr(), 8, 0, 0, 0) };
     check(b"msgctl", r == EFAULT, r)?;
-    let r = sys_semctl(bad, 0, IPC_SET, 8);
+    // SAFETY: as above
+    let r = unsafe { syscall6(SYS_SEMCTL, bad, 0, sem::IPC_SET.nr(), 8, 0, 0) };
     check(b"semctl", r == EFAULT, r)?;
-    let r = sys_shmctl(bad, IPC_SET, 8);
+    // SAFETY: as above
+    let r = unsafe { syscall6(SYS_SHMCTL, bad, shm::IPC_SET.nr(), 8, 0, 0, 0) };
     check(b"shmctl", r == EFAULT, r)
 }
 
@@ -246,10 +251,10 @@ impl Set {
         Set(sys_semget(IPC_PRIVATE, n, IPC_CREAT | 0o600) as i32)
     }
     fn set(&self, num: i32, v: u64) -> i64 {
-        sys_semctl(self.0, num, SETVAL, v)
+        sys_semctl(self.0, num, sem::SETVAL, v)
     }
     fn get(&self, num: i32) -> i64 {
-        sys_semctl(self.0, num, GETVAL, 0)
+        sys_semctl(self.0, num, sem::GETVAL, 0)
     }
     fn op(&self, sops: &[Sembuf]) -> i64 {
         sys_semop(self.0, &sops)
@@ -258,7 +263,7 @@ impl Set {
 
 impl Drop for Set {
     fn drop(&mut self) {
-        sys_semctl(self.0, 0, IPC_RMID, 0);
+        sys_semctl(self.0, 0, sem::IPC_RMID, 0);
     }
 }
 
@@ -371,7 +376,8 @@ fn sem_getall_sum() -> R {
     let mut bad = None;
     for _ in 0..ROUNDS {
         let mut v = [0u16; 2];
-        sys_semctl(set.0, 0, GETALL, v.as_mut_ptr() as u64);
+        // SAFETY: the set has two semaphores
+        unsafe { sys_semctl_getall(set.0, &mut v) };
         let sum = v[0] as i32 + v[1] as i32;
         if sum != UNITS {
             bad = Some(sum);
@@ -424,7 +430,7 @@ fn undo_sysvsem_child(id: i32) -> u64 {
     if ws != 0 {
         return 3;
     }
-    (sys_semctl(id, 0, GETVAL, 0) != 3) as u64 * 4
+    (sys_semctl(id, 0, sem::GETVAL, 0) != 3) as u64 * 4
 }
 
 /// A child's +3 is undone by its unshare(CLONE_NEWIPC), while it lives
@@ -472,7 +478,7 @@ fn undo_setval_child(id: i32) -> u64 {
     if sys_semop(id, &op) != 0 {
         return 1;
     }
-    (sys_semctl(id, 0, SETVAL, 5) != 0) as u64 * 2
+    (sys_semctl(id, 0, sem::SETVAL, 5) != 0) as u64 * 2
 }
 
 fn undo_erange_child(id: i32) -> u64 {
@@ -492,7 +498,7 @@ fn undo_erange_child(id: i32) -> u64 {
     }
     // The failed semop changed nothing: value 1; the exit adds -32768
     // and clamps at 0
-    (sys_semctl(id, 0, GETVAL, 0) != 1) as u64 * 4
+    (sys_semctl(id, 0, sem::GETVAL, 0) != 1) as u64 * 4
 }
 
 fn undo_rmid_child(id: i32) -> u64 {
@@ -507,7 +513,7 @@ fn undo_rmid_child(id: i32) -> u64 {
     if sys_semop(id, &two) != 0 || sys_semop(id, &plain) != 0 {
         return 2;
     }
-    if sys_semctl(a.0, 0, IPC_RMID, 0) != 0 {
+    if sys_semctl(a.0, 0, sem::IPC_RMID, 0) != 0 {
         return 3;
     }
     if a.op(&one(1)) != EINVAL {
@@ -531,7 +537,7 @@ fn sem_undo_wake() -> R {
         sys_exit((timed(set.0, &down) != 0) as u64);
     }
     let t0 = mono_ms();
-    while sys_semctl(set.0, 0, GETNCNT, 0) != 1 && mono_ms() - t0 < 2000 {
+    while sys_semctl(set.0, 0, sem::GETNCNT, 0) != 1 && mono_ms() - t0 < 2000 {
         let ts = Timespec {
             tv_sec: 0,
             tv_nsec: 5_000_000,
@@ -566,10 +572,10 @@ fn sem_ncnt() -> R {
     if b == 0 {
         ncnt_child(set.0, 1, 0);
     }
-    let cnt = |cmd, num| sys_semctl(set.0, num, cmd, 0);
+    let cnt = |cmd: Semctl<Int>, num| sys_semctl(set.0, num, cmd, 0);
     // Both children asleep: wait (bounded) until they are counted
     let t0 = mono_ms();
-    while (cnt(GETNCNT, 0) != 1 || cnt(GETZCNT, 1) != 1) && mono_ms() - t0 < 2000 {
+    while (cnt(sem::GETNCNT, 0) != 1 || cnt(sem::GETZCNT, 1) != 1) && mono_ms() - t0 < 2000 {
         let ts = Timespec {
             tv_sec: 0,
             tv_nsec: 5_000_000,
@@ -577,13 +583,17 @@ fn sem_ncnt() -> R {
         hk_syscall::sys_nanosleep(&ts, None);
     }
     let r = (|| {
-        check(b"ncnt 0", cnt(GETNCNT, 0) == 1, cnt(GETNCNT, 0))?;
-        check(b"zcnt 1", cnt(GETZCNT, 1) == 1, cnt(GETZCNT, 1))?;
-        check(b"zcnt 0", cnt(GETZCNT, 0) == 0, cnt(GETZCNT, 0))?;
-        check(b"ncnt 1", cnt(GETNCNT, 1) == 0, cnt(GETNCNT, 1))?;
-        check(b"semnum", cnt(GETNCNT, 2) == EINVAL, cnt(GETNCNT, 2))
+        check(b"ncnt 0", cnt(sem::GETNCNT, 0) == 1, cnt(sem::GETNCNT, 0))?;
+        check(b"zcnt 1", cnt(sem::GETZCNT, 1) == 1, cnt(sem::GETZCNT, 1))?;
+        check(b"zcnt 0", cnt(sem::GETZCNT, 0) == 0, cnt(sem::GETZCNT, 0))?;
+        check(b"ncnt 1", cnt(sem::GETNCNT, 1) == 0, cnt(sem::GETNCNT, 1))?;
+        check(
+            b"semnum",
+            cnt(sem::GETNCNT, 2) == EINVAL,
+            cnt(sem::GETNCNT, 2),
+        )
     })();
-    sys_semctl(set.0, 0, IPC_RMID, 0);
+    sys_semctl(set.0, 0, sem::IPC_RMID, 0);
     let mut ok = true;
     for p in [a, b] {
         let mut ws = 0;
@@ -664,7 +674,7 @@ const EPERM: i64 = -1;
 
 fn msq_stat(id: i32) -> Result<[u64; MSQ_WORDS], i64> {
     let mut ds = [0u64; MSQ_WORDS];
-    let r = sys_msgctl(id, IPC_STAT, ds.as_mut_ptr() as u64);
+    let r = sys_msgctl(id, msg::IPC_STAT, &mut ds);
     if r != 0 { Err(r) } else { Ok(ds) }
 }
 
@@ -673,7 +683,7 @@ fn msq_set_qbytes(id: i32, qbytes: u64) -> i64 {
         return -999;
     };
     ds[MSG_QBYTES] = qbytes;
-    sys_msgctl(id, IPC_SET, ds.as_ptr() as u64)
+    sys_msgctl(id, msg::IPC_SET, &ds)
 }
 
 /// As uid 1000, the owner of its own queue: lower, raise to MSGMNB,
@@ -701,7 +711,7 @@ fn qbytes_child() -> u64 {
         }
         0
     })();
-    sys_msgctl(id, IPC_RMID, 0);
+    sys_msgctl(id, msg::IPC_RMID, 0);
     verdict
 }
 
@@ -769,7 +779,7 @@ fn msg_stat_stress() -> R {
         .map(|i| sh[i].load(Ordering::Relaxed))
         .find(|&r| r != 0);
     unshare(sh);
-    sys_msgctl(id, IPC_RMID, 0);
+    sys_msgctl(id, msg::IPC_RMID, 0);
     check(b"children", failed.is_none(), failed.unwrap_or(0) as i64)?;
     check(b"snapshot", bad.is_none(), bad.unwrap_or(0))
 }

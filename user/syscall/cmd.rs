@@ -5,29 +5,30 @@
 //! integer: those commands are of kind [`Int`] only if the kernel takes
 //! their argument as a number, or ignores it.
 
+use crate::arch::Semid64Ds;
 use crate::arg::Arg;
-use crate::types::{FOwnerEx, Flock};
+use crate::types::{FOwnerEx, Flock, SigInfo};
 use core::ffi::CStr;
 use core::marker::PhantomData;
 
-/// The command `nr`, with an argument of kind `K`
-pub struct Cmd<K> {
+/// The command `nr` of the call `C`, with an argument of kind `K`
+pub struct Cmd<C, K> {
     nr: u64,
-    kind: PhantomData<fn(K)>,
+    kind: PhantomData<fn(C, K)>,
 }
 
-impl<K> Clone for Cmd<K> {
+impl<C, K> Clone for Cmd<C, K> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<K> Copy for Cmd<K> {}
+impl<C, K> Copy for Cmd<C, K> {}
 
-impl<K> Cmd<K> {
+impl<C, K> Cmd<C, K> {
     /// # Safety
-    /// Every call that knows the command takes an argument of kind `K`: the
-    /// kernel reads or writes no more than its type holds, any value it
+    /// Every use of the command by this call takes an argument of kind `K`:
+    /// the kernel reads or writes no more than its type holds, any value it
     /// writes is a valid one, and it follows no address inside it. A
     /// command the kernel refuses is of any kind.
     pub const unsafe fn new(nr: u64) -> Self {
@@ -40,6 +41,28 @@ impl<K> Cmd<K> {
     pub fn nr(self) -> u64 {
         self.nr
     }
+}
+
+/// The calls that take commands; a number means another thing to each
+macro_rules! calls {
+    ($($tag:ident $name:ident)*) => { $(
+        #[doc(hidden)]
+        pub struct $tag;
+        pub type $name<K> = Cmd<$tag, K>;
+    )* };
+}
+
+calls! {
+    IoctlCall Ioctl
+    FcntlCall Fcntl
+    PrctlCall Prctl
+    ShmCall Shmctl
+    SemCall Semctl
+    MsgCall Msgctl
+    SeccompCall Seccomp
+    KeyCall Keyctl
+    ArchCall ArchPrctl
+    PtraceCall Ptrace
 }
 
 /// What a command takes
@@ -94,10 +117,10 @@ pub struct Deep<T>(PhantomData<T>);
 /// keeps the contract of [`Cmd::new`].
 #[macro_export]
 macro_rules! cmds {
-    (unsafe { $($(#[$m:meta])* $n:ident = $nr:expr => $k:ty;)* }) => {
-        $($(#[$m])* pub const $n: $crate::Cmd<$k> =
+    (unsafe $call:ident { $($(#[$m:meta])* $n:ident = $nr:expr => $k:ty;)* }) => {
+        $($(#[$m])* pub const $n: $crate::$call<$k> =
             // SAFETY: the caller's, at the list
-            unsafe { $crate::Cmd::new($nr) };)*
+            unsafe { $crate::$call::new($nr) };)*
     };
 }
 
@@ -107,7 +130,7 @@ pub type IfReq = [u8; 40];
 // SAFETY: numbers and arguments as in Linux include/uapi/linux/fcntl.h and
 // asm-generic/fcntl.h (the same on both architectures)
 cmds! {
-    unsafe {
+    unsafe Fcntl {
         F_DUPFD = 0 => Int;
         F_GETFD = 1 => Int;
         F_SETFD = 2 => Int;
@@ -136,7 +159,7 @@ cmds! {
 // SAFETY: numbers and second arguments as in Linux include/uapi/linux/prctl.h;
 // every later argument is a number
 cmds! {
-    unsafe {
+    unsafe Prctl {
         PR_SET_PDEATHSIG = 1 => Int;
         PR_GET_PDEATHSIG = 2 => Out<i32>;
         PR_GET_DUMPABLE = 3 => Int;
@@ -169,7 +192,7 @@ cmds! {
 // linux/fs.h, linux/sockios.h, linux/vt.h, linux/kd.h, linux/uinput.h and
 // linux/nsfs.h
 cmds! {
-    unsafe {
+    unsafe Ioctl {
         FIOCLEX = 0x5451 => Int;
         FIONCLEX = 0x5450 => Int;
         FIONBIO = 0x5421 => In<i32>;
@@ -204,5 +227,117 @@ cmds! {
         UI_DEV_DESTROY = 0x5502 => Int;
         UI_SET_EVBIT = 0x40045564 => Int;
         NS_GET_ID = 0x8008b70d => Out<u64>;
+    }
+}
+
+/// Commands of shmctl
+pub mod shm {
+    use super::*;
+
+    /// `struct shmid64_ds`, the same on both architectures
+    pub type ShmidDs = [u64; 14];
+
+    // SAFETY: numbers and arguments as in Linux include/uapi/linux/ipc.h,
+    // linux/shm.h and asm-generic/shmbuf.h
+    cmds! {
+        unsafe Shmctl {
+            IPC_RMID = 0 => Int;
+            IPC_SET = 1 => In<ShmidDs>;
+            IPC_STAT = 2 => Out<ShmidDs>;
+            IPC_INFO = 3 => Out<[u64; 9]>;
+            SHM_STAT = 13 => Out<ShmidDs>;
+            SHM_INFO = 14 => Out<[u64; 6]>;
+            SHM_STAT_ANY = 15 => Out<ShmidDs>;
+        }
+    }
+}
+
+/// Commands of semctl, without GETALL and SETALL
+pub mod sem {
+    use super::*;
+
+    // SAFETY: numbers and arguments as in Linux include/uapi/linux/ipc.h and
+    // linux/sem.h
+    cmds! {
+        unsafe Semctl {
+            IPC_RMID = 0 => Int;
+            IPC_SET = 1 => In<Semid64Ds>;
+            IPC_STAT = 2 => Out<Semid64Ds>;
+            GETVAL = 12 => Int;
+            GETNCNT = 14 => Int;
+            GETZCNT = 15 => Int;
+            SETVAL = 16 => Int;
+        }
+    }
+}
+
+/// Commands of msgctl
+pub mod msg {
+    use super::*;
+
+    /// `struct msqid64_ds`, the same on both architectures
+    pub type MsqidDs = [u64; 15];
+
+    // SAFETY: numbers and arguments as in Linux include/uapi/linux/ipc.h and
+    // asm-generic/msgbuf.h
+    cmds! {
+        unsafe Msgctl {
+            IPC_RMID = 0 => Int;
+            IPC_SET = 1 => In<MsqidDs>;
+            IPC_STAT = 2 => Out<MsqidDs>;
+        }
+    }
+}
+
+// SAFETY: numbers and arguments as in Linux include/uapi/linux/seccomp.h
+cmds! {
+    unsafe Seccomp {
+        SECCOMP_SET_MODE_STRICT = 0 => Int;
+        SECCOMP_GET_ACTION_AVAIL = 2 => In<u32>;
+        SECCOMP_GET_NOTIF_SIZES = 3 => Out<[u16; 3]>;
+    }
+}
+
+/// A key's payload or description, read out by
+/// [`sys_keyctl_get`](crate::sys_keyctl_get)
+pub struct Get;
+
+// SAFETY: numbers and arguments as in Linux include/uapi/linux/keyctl.h;
+// all arguments of the first group are numbers
+cmds! {
+    unsafe Keyctl {
+        KEYCTL_GET_KEYRING_ID = 0 => Int;
+        KEYCTL_REVOKE = 3 => Int;
+        KEYCTL_CHOWN = 4 => Int;
+        KEYCTL_SETPERM = 5 => Int;
+        KEYCTL_CLEAR = 7 => Int;
+        KEYCTL_LINK = 8 => Int;
+        KEYCTL_UNLINK = 9 => Int;
+        KEYCTL_INVALIDATE = 21 => Int;
+        KEYCTL_DESCRIBE = 6 => Get;
+        KEYCTL_READ = 11 => Get;
+    }
+}
+
+// SAFETY: numbers and arguments as in Linux include/uapi/linux/ptrace.h. An
+// address given beside the argument is one of the tracee's, which these only
+// read.
+cmds! {
+    unsafe Ptrace {
+        PTRACE_TRACEME = 0 => Int;
+        PTRACE_PEEKTEXT = 1 => Out<u64>;
+        PTRACE_PEEKDATA = 2 => Out<u64>;
+        PTRACE_CONT = 7 => Int;
+        PTRACE_SINGLESTEP = 9 => Int;
+        PTRACE_ATTACH = 16 => Int;
+        PTRACE_DETACH = 17 => Int;
+        PTRACE_SYSCALL = 24 => Int;
+        PTRACE_SETOPTIONS = 0x4200 => Int;
+        PTRACE_GETEVENTMSG = 0x4201 => Out<u64>;
+        PTRACE_GETSIGINFO = 0x4202 => Out<SigInfo>;
+        PTRACE_SETSIGINFO = 0x4203 => In<SigInfo>;
+        PTRACE_SEIZE = 0x4206 => Int;
+        PTRACE_INTERRUPT = 0x4207 => Int;
+        PTRACE_LISTEN = 0x4208 => Int;
     }
 }

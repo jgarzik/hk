@@ -313,7 +313,7 @@ fn vfat(p1: &BlkDev) -> R {
         MNT,
         Some(c"vfat"),
         0,
-        b"iocharset=cp437\0".as_ptr() as u64,
+        Some(c"iocharset=cp437"),
     );
     check(b"mount", m == 0, m)?;
     let r = vfat_io();

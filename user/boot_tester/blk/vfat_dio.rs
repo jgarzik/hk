@@ -65,7 +65,7 @@ fn mount(p1: &BlkDev) -> i64 {
         MNT,
         Some(c"vfat"),
         0,
-        b"iocharset=cp437\0".as_ptr() as u64,
+        Some(c"iocharset=cp437"),
     )
 }
 

@@ -10,7 +10,7 @@ use crate::helpers::{host_mode, println, read_file};
 
 // SAFETY: numbers and arguments as in Linux include/uapi/linux/sockios.h
 cmds! {
-    unsafe {
+    unsafe Ioctl {
         SIOCGIFTXQLEN = 0x8942 => Out<[u8; 40]>;
         SIOCSIFTXQLEN = 0x8943 => Out<[u8; 40]>;
         SIOCETHTOOL = 0x8946 => Deep<IfReq>;

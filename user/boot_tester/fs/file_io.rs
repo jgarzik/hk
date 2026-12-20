@@ -40,8 +40,8 @@
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    AT_EMPTY_PATH, AT_FDCWD, Cmd, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, FIOCLEX,
-    FIONBIO, FIONCLEX, Int, IoIn, IoOut, LinuxStatFs, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED,
+    AT_EMPTY_PATH, AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, FIOCLEX, FIONBIO,
+    FIONCLEX, Int, IoIn, IoOut, Ioctl, LinuxStatFs, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED,
     O_CREAT, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, PROC_SUPER_MAGIC, PROT_READ, STATX_BASIC_STATS,
     SYS_FSTAT, SYS_FSTATFS, SYS_READV, Span, Statx, sys_close, sys_fcntl, sys_fstatfs,
     sys_ftruncate, sys_getrandom, sys_ioctl, sys_lseek, sys_mmap, sys_munmap, sys_open, sys_pipe2,
@@ -813,7 +813,7 @@ fn test_getrandom_stream() {
 fn test_ioctl_ebadf() {
     // Use a clearly invalid fd
     // SAFETY: there is no command 0
-    let none: Cmd<Int> = unsafe { Cmd::new(0) };
+    let none: Ioctl<Int> = unsafe { Ioctl::new(0) };
     let ret = sys_ioctl(9999, none, 0);
     if ret == -9 {
         // EBADF = 9
@@ -835,7 +835,7 @@ fn test_ioctl_enotty() {
 
     // ioctl on regular file should return ENOTTY
     // SAFETY: there is no command 0
-    let none: Cmd<Int> = unsafe { Cmd::new(0) };
+    let none: Ioctl<Int> = unsafe { Ioctl::new(0) };
     let ret = sys_ioctl(fd as i32, none, 0);
     sys_close(fd as u64);
 

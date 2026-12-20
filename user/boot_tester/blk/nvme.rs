@@ -99,7 +99,7 @@ fn verify_sector0_and_vfat() -> Result<(), (&'static [u8], i64)> {
 
     const MP: &CStr = c"/tmp/nvme_vfat";
     let _ = sys_mkdir(MP, 0o755);
-    let m = sys_mount(Some(DEV_PATH), MP, Some(c"vfat"), MS_RDONLY, 0);
+    let m = sys_mount(Some(DEV_PATH), MP, Some(c"vfat"), MS_RDONLY, None);
     if m != 0 {
         let _ = sys_rmdir(MP);
         return Err((b"mount vfat on nvme0n1", m));

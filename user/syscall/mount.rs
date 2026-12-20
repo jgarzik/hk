@@ -11,7 +11,7 @@ pub fn sys_mount(
     target: &CStr,
     fstype: Option<&CStr>,
     flags: u64,
-    data: u64,
+    data: Option<&CStr>,
 ) -> i64 {
     unsafe { syscall!(SYS_MOUNT, source, target, fstype, flags, data) }
 }

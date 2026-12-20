@@ -104,7 +104,7 @@ fn make_suid_copy() -> bool {
     if sys_mkdir(DIR, 0o755) != 0 {
         return false;
     }
-    if sys_mount(Some(c"none"), DIR, Some(c"ramfs"), 0, 0) != 0 {
+    if sys_mount(Some(c"none"), DIR, Some(c"ramfs"), 0, None) != 0 {
         sys_rmdir(DIR);
         return false;
     }

@@ -25,9 +25,9 @@ use crate::harness::verdict_detail;
 use crate::helpers::{linux_at_least, skip};
 use core::ffi::CStr;
 use hk_syscall::{
-    CLONE_NEWIPC, CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWUTS, NS_GET_ID, O_RDONLY, sys_close,
-    sys_exit, sys_fork, sys_listns, sys_open, sys_pipe, sys_read, sys_setgid, sys_setuid,
-    sys_unshare, sys_wait4, sys_write,
+    CLONE_NEWIPC, CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWUTS, NS_GET_ID, NsIdReq, O_RDONLY,
+    SYS_LISTNS, sys_close, sys_exit, sys_fork, sys_listns, sys_open, sys_pipe, sys_read,
+    sys_setgid, sys_setuid, sys_unshare, sys_wait4, sys_write, syscall6,
 };
 
 const EINVAL: i64 = -22;
@@ -65,41 +65,23 @@ pub fn run_tests() {
     verdict_detail(b"LISTNS_ERRNO", r == 0, r);
 }
 
-/// struct ns_id_req, with room past it for a longer version
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct Req {
-    size: u32,
-    spare: u32,
-    ns_id: u64,
-    ns_type: u32,
-    spare2: u32,
-    user_ns_id: u64,
-    more: [u64; 2],
-}
-
-fn req(ns_id: u64, ns_type: u64, user_ns_id: u64) -> Req {
-    Req {
+fn req(ns_id: u64, ns_type: u64, user_ns_id: u64) -> NsIdReq {
+    NsIdReq {
         size: 32,
         ns_id,
         ns_type: ns_type as u32,
         user_ns_id,
-        ..Req::default()
+        ..NsIdReq::default()
     }
 }
 
 /// listns(2) of `r` into `ids` (all of it)
-fn listns(r: &Req, ids: &mut [u64]) -> i64 {
-    sys_listns(
-        (r as *const Req) as u64,
-        ids.as_mut_ptr() as u64,
-        ids.len() as u64,
-        0,
-    )
+fn listns(r: &NsIdReq, ids: &mut [u64]) -> i64 {
+    sys_listns(r, ids, 0)
 }
 
 /// The ids listns gives for `r`, None on an error
-fn list(r: &Req, ids: &mut [u64; MAX]) -> Option<usize> {
+fn list(r: &NsIdReq, ids: &mut [u64; MAX]) -> Option<usize> {
     let n = listns(r, ids);
     (n >= 0 && (n as usize) < MAX).then_some(n as usize)
 }
@@ -314,16 +296,21 @@ fn unpriv_child() -> u8 {
 }
 
 /// listns(2) of `r` with `nr` ids at `ids` and `flags`
-fn raw(r: u64, ids: u64, nr: u64, flags: u32) -> i64 {
-    sys_listns(r, ids, nr, flags)
+///
+/// # Safety
+/// The kernel writes at most `nr` ids at `ids`: that is an address it
+/// refuses, or the live memory of as many as there are.
+unsafe fn raw(r: u64, ids: u64, nr: u64, flags: u32) -> i64 {
+    // SAFETY: the caller's
+    unsafe { syscall6(SYS_LISTNS, r, ids, nr, u64::from(flags), 0, 0) }
 }
 
 fn errno_child() -> u8 {
     let mut ids = [0u64; 4];
     let p = ids.as_mut_ptr() as u64;
     let ok = req(0, 0, 0);
-    let at = |r: &Req| (r as *const Req) as u64;
-    let with = |f: fn(&mut Req)| {
+    let at = |r: &NsIdReq| (r as *const NsIdReq) as u64;
+    let with = |f: fn(&mut NsIdReq)| {
         let mut r = req(0, 0, 0);
         f(&mut r);
         r
@@ -339,20 +326,25 @@ fn errno_child() -> u8 {
     let bad_type = with(|r| r.ns_type = 1);
     let past = req(1 << 62, 0, 0);
     let no_user = req(0, 0, 1 << 62);
-    first_bad(&[
-        raw(at(&ok), p, 4, 1) == EINVAL,
-        raw(at(&ok), p, 1_000_001, 0) == EOVERFLOW,
-        raw(at(&short), p, 4, 0) == EINVAL,
-        raw(at(&page), p, 4, 0) == E2BIG,
-        raw(at(&spare), p, 4, 0) == EINVAL,
-        raw(at(&longer), p, 4, 0) == 4,
-        raw(at(&unknown), p, 4, 0) == E2BIG,
-        raw(at(&bad_type), p, 4, 0) == EOPNOTSUPP,
-        raw(at(&past), p, 4, 0) == ENOENT,
-        raw(at(&no_user), p, 4, 0) == EINVAL,
-        raw(0, p, 4, 0) == EFAULT,
-        // The id buffer: outside user space (access_ok), then unmapped
-        raw(at(&ok), u64::MAX - 7, 1, 0) == EFAULT,
-        raw(at(&ok), 0x1000, 4, 0) == EFAULT,
-    ])
+    // SAFETY: `ids` is live and has room for the four namespaces there are;
+    // the last two addresses are refused
+    let steps = unsafe {
+        [
+            raw(at(&ok), p, 4, 1) == EINVAL,
+            raw(at(&ok), p, 1_000_001, 0) == EOVERFLOW,
+            raw(at(&short), p, 4, 0) == EINVAL,
+            raw(at(&page), p, 4, 0) == E2BIG,
+            raw(at(&spare), p, 4, 0) == EINVAL,
+            raw(at(&longer), p, 4, 0) == 4,
+            raw(at(&unknown), p, 4, 0) == E2BIG,
+            raw(at(&bad_type), p, 4, 0) == EOPNOTSUPP,
+            raw(at(&past), p, 4, 0) == ENOENT,
+            raw(at(&no_user), p, 4, 0) == EINVAL,
+            raw(0, p, 4, 0) == EFAULT,
+            // The id buffer: outside user space (access_ok), then unmapped
+            raw(at(&ok), u64::MAX - 7, 1, 0) == EFAULT,
+            raw(at(&ok), 0x1000, 4, 0) == EFAULT,
+        ]
+    };
+    first_bad(&steps)
 }

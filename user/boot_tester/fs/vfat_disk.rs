@@ -187,13 +187,7 @@ fn start(e: &Ent) -> u32 {
 
 /// Mount the vfat of `dev` on MNT
 fn mount(dev: &CStr) -> i64 {
-    sys_mount(
-        Some(dev),
-        MNT,
-        Some(c"vfat"),
-        0,
-        b"iocharset=cp437\0".as_ptr() as u64,
-    )
+    sys_mount(Some(dev), MNT, Some(c"vfat"), 0, Some(c"iocharset=cp437"))
 }
 
 pub fn run_tests() {
@@ -478,8 +472,8 @@ fn stimes(p: &CStr) -> [(i64, i64); 3] {
 }
 
 /// Mount the vfat of `dev` on MNT with options `opts`
-fn mount_with(dev: &CStr, opts: &[u8]) -> i64 {
-    sys_mount(Some(dev), MNT, Some(c"vfat"), 0, opts.as_ptr() as u64)
+fn mount_with(dev: &CStr, opts: &CStr) -> i64 {
+    sys_mount(Some(dev), MNT, Some(c"vfat"), 0, Some(opts))
 }
 
 /// VFAT_TIMES on TD/F, renamed TD/G
@@ -543,7 +537,7 @@ fn times(dev: &CStr) {
     t.eq(b"umount 2", sys_umount2(MNT, 0), 0);
     t.eq(
         b"time_offset=60",
-        mount_with(dev, b"iocharset=cp437,time_offset=60\0"),
+        mount_with(dev, c"iocharset=cp437,time_offset=60"),
         0,
     );
     let [_, om, _] = stimes(g);
@@ -586,7 +580,7 @@ fn atime_ro(dev: &CStr) {
             MNT,
             None,
             MS_REMOUNT | f,
-            b"iocharset=cp437\0".as_ptr() as u64,
+            Some(c"iocharset=cp437"),
         )
     };
     t.eq(b"remount ro", remount(MS_RDONLY), 0);
@@ -819,7 +813,7 @@ fn fsync_times(dev: &CStr) {
     t.eq(b"umount", sys_umount2(MNT, 0), 0);
     t.eq(
         b"mount tz=UTC",
-        mount_with(dev, b"iocharset=cp437,tz=UTC\0"),
+        mount_with(dev, c"iocharset=cp437,tz=UTC"),
         0,
     );
     let fd = sys_open(f, O_CREAT | O_WRONLY, 0o644);
@@ -891,7 +885,7 @@ fn fdatasync_times(dev: &CStr) {
     t.eq(b"umount", sys_umount2(MNT, 0), 0);
     t.eq(
         b"mount tz=UTC",
-        mount_with(dev, b"iocharset=cp437,tz=UTC\0"),
+        mount_with(dev, c"iocharset=cp437,tz=UTC"),
         0,
     );
     let fd = sys_open(f, O_CREAT | O_RDWR, 0o644);
@@ -923,7 +917,7 @@ fn odsync_times(dev: &CStr) {
     t.eq(b"umount", sys_umount2(MNT, 0), 0);
     t.eq(
         b"mount tz=UTC",
-        mount_with(dev, b"iocharset=cp437,tz=UTC\0"),
+        mount_with(dev, c"iocharset=cp437,tz=UTC"),
         0,
     );
     for (flag, name, synced) in [
@@ -985,7 +979,7 @@ fn remount_ro(dev: &CStr) {
     const NEW: (i64, i64) = (12 << 11 | 26 << 5 | 20, 40 << 9 | 9 << 5 | 13);
     let mut t = T::new(b"VFAT_REMOUNT_RO");
     let (f, short) = (c"/tmp/vdk/RO", b"RO         ");
-    let opts = b"iocharset=cp437,tz=UTC\0";
+    let opts = c"iocharset=cp437,tz=UTC";
     t.eq(b"umount", sys_umount2(MNT, 0), 0);
     t.eq(b"mount tz=UTC", mount_with(dev, opts), 0);
     let fd = sys_open(f, O_CREAT | O_WRONLY, 0o644);
@@ -1001,7 +995,7 @@ fn remount_ro(dev: &CStr) {
         disk_time(dev, short).0,
     );
     t.eq(b"utimensat new", utimes(f, 1_600_000_000), 0);
-    let remount = |fl: u64| sys_mount(Some(dev), MNT, None, MS_REMOUNT | fl, opts.as_ptr() as u64);
+    let remount = |fl: u64| sys_mount(Some(dev), MNT, None, MS_REMOUNT | fl, Some(opts));
     t.eq(b"remount ro", remount(MS_RDONLY), 0);
     let got = disk_time(dev, short);
     t.ok(b"written by the remount", got == NEW, got.0);
@@ -1093,7 +1087,7 @@ fn dirsync(dev: &CStr) {
         MNT,
         Some(c"vfat"),
         MS_DIRSYNC,
-        b"iocharset=cp437,tz=UTC\0".as_ptr() as u64,
+        Some(c"iocharset=cp437,tz=UTC"),
     );
     t.eq(b"mount dirsync", r, 0);
     t.eq(b"mkdir", sys_mkdir(d, 0o755), 0);

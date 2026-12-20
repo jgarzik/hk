@@ -87,7 +87,7 @@ fn pivot_rootfs() -> i32 {
     let dir = c"/tmp/pivot_new";
     sys_mkdir(c"/tmp", 0o1777);
     sys_mkdir(dir, 0o755);
-    if sys_mount(Some(c"none"), dir, Some(c"ramfs"), 0, 0) != 0 {
+    if sys_mount(Some(c"none"), dir, Some(c"ramfs"), 0, None) != 0 {
         return 1;
     }
     let fd = sys_open(c"/tmp/pivot_new/marker", O_CREAT | O_WRONLY, 0o644);

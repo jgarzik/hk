@@ -78,10 +78,10 @@ static mut F: Option<fn(i64) -> i32> = None;
 /// the setup failed)
 fn ns_init() -> i32 {
     let none = None;
-    if sys_mount(Some(c"none"), c"/", none, MS_REC | MS_PRIVATE, 0) != 0 {
+    if sys_mount(Some(c"none"), c"/", none, MS_REC | MS_PRIVATE, None) != 0 {
         return 50;
     }
-    if sys_mount(Some(c"proc"), MP, Some(c"proc"), 0, 0) != 0 {
+    if sys_mount(Some(c"proc"), MP, Some(c"proc"), 0, None) != 0 {
         return 51;
     }
     let z = child(|| {

@@ -17,12 +17,11 @@ use crate::helpers::{print, println};
 use crate::mm::fork_mm::{join, spawn_thread};
 use core::sync::atomic::{AtomicI64, Ordering};
 use hk_syscall::{
-    IoOut, PR_SET_DUMPABLE, Remote, sys_close, sys_exit, sys_fork, sys_pause, sys_pipe2, sys_prctl,
-    sys_process_vm_readv, sys_ptrace, sys_read, sys_setresgid, sys_setresuid, sys_wait4, sys_write,
+    IoOut, PR_SET_DUMPABLE, PTRACE_ATTACH, PTRACE_DETACH, Remote, sys_close, sys_exit, sys_fork,
+    sys_pause, sys_pipe2, sys_prctl, sys_process_vm_readv, sys_ptrace, sys_read, sys_setresgid,
+    sys_setresuid, sys_wait4, sys_write,
 };
 
-const PTRACE_ATTACH: i64 = 16;
-const PTRACE_DETACH: i64 = 17;
 const EPERM: i64 = -1;
 const UID: u32 = 1000;
 

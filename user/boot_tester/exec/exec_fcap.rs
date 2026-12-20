@@ -355,7 +355,7 @@ fn copy_exe(path: &CStr, mode: u32) -> bool {
 }
 
 fn mount_tmpfs(target: &CStr, flags: u64) -> i64 {
-    sys_mount(Some(c"none"), target, Some(c"tmpfs"), flags, 0)
+    sys_mount(Some(c"none"), target, Some(c"tmpfs"), flags, None)
 }
 
 fn cleanup() {

@@ -40,7 +40,7 @@ pub fn run_tests() {
 }
 
 fn mnt(dir: &CStr, fstype: &CStr) -> i64 {
-    sys_mount(Some(fstype), dir, Some(fstype), 0, 0)
+    sys_mount(Some(fstype), dir, Some(fstype), 0, None)
 }
 
 /// open(path, flags) closed again: 0 or the errno
@@ -177,7 +177,7 @@ fn vfat_rules() -> R {
         VFAT,
         Some(c"vfat"),
         0,
-        b"iocharset=cp437\0".as_ptr() as u64,
+        Some(c"iocharset=cp437"),
     );
     check(b"mount", m == 0, m)?;
     let f = try_open(c"/tmp/odir_fat/HKDISK.TXT", O_RDONLY | O_DIRECT);

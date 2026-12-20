@@ -17,7 +17,7 @@ use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
 use core::ffi::CStr;
 use hk_syscall::{
-    Cmd, F_DUPFD, F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_SETLK, F_SETLKW, Flock, In,
+    F_DUPFD, F_GETLK, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_SETLK, F_SETLKW, Fcntl, Flock, In,
     O_CREAT, O_RDWR, O_TRUNC, sys_close, sys_fcntl, sys_mkdir, sys_open, sys_write,
 };
 
@@ -347,7 +347,7 @@ fn sleep_ms(ms: i64) {
     hk_syscall::sys_nanosleep(&ts, None);
 }
 
-fn wrlck(fd: i32, cmd: Cmd<In<Flock>>, start: i64) -> i64 {
+fn wrlck(fd: i32, cmd: Fcntl<In<Flock>>, start: i64) -> i64 {
     let fl = Flock {
         l_type: F_WRLCK,
         l_whence: SEEK_SET,

@@ -14,8 +14,8 @@ use crate::net::unix::{got_fds, send_fds};
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
-    __O_TMPFILE, AF_UNIX, AT_FDCWD, Cmd, EpollEvent, F_DUPFD, F_DUPFD_CLOEXEC, F_GET_SEALS,
-    F_GETFD, F_GETFL, F_GETLK, F_GETOWN, F_GETSIG, F_SETFD, F_SETFL, F_SETLK, F_SETOWN, FIONREAD,
+    __O_TMPFILE, AF_UNIX, AT_FDCWD, EpollEvent, F_DUPFD, F_DUPFD_CLOEXEC, F_GET_SEALS, F_GETFD,
+    F_GETFL, F_GETLK, F_GETOWN, F_GETSIG, F_SETFD, F_SETFL, F_SETLK, F_SETOWN, FIONREAD, Fcntl,
     Flock, Int, LinuxStatFs, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_NOFOLLOW, O_PATH, O_RDONLY, O_RDWR,
     O_TRUNC, O_WRONLY, PollFd, SOCK_STREAM, Stat, sys_close, sys_dup, sys_epoll_create1,
     sys_epoll_ctl, sys_execveat, sys_exit, sys_fchdir, sys_fchmod, sys_fchmodat2, sys_fchown,
@@ -54,7 +54,7 @@ const MISSING: &CStr = c"/tmp/op/missing";
 
 pub fn run_tests() {
     sys_mkdir(DIR, 0o755);
-    if sys_mount(Some(c"none"), DIR, Some(c"ramfs"), 0, 0) != 0 {
+    if sys_mount(Some(c"none"), DIR, Some(c"ramfs"), 0, None) != 0 {
         report_r(b"O_PATH_MOUNT", Err((b"mount", -1)));
         return;
     }
@@ -175,7 +175,7 @@ fn fcntl_steps(fd: i32) -> R {
     check(b"F_SETFD", r == 0, r)?;
     let mut fl = Flock::default();
     // SAFETY: Linux has no such command
-    let unknown: Cmd<Int> = unsafe { Cmd::new(9999) };
+    let unknown: Fcntl<Int> = unsafe { Fcntl::new(9999) };
     for (cmd, r) in [
         (F_SETFL.nr(), sys_fcntl(fd, F_SETFL, 0)),
         (F_GETLK.nr(), sys_fcntl(fd, F_GETLK, &mut fl)),

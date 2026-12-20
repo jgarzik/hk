@@ -29,7 +29,7 @@ const S: &CStr = c"/tmp/ep/s";
 
 pub fn run_tests() {
     sys_mkdir(DIR, 0o755);
-    if sys_mount(Some(c"none"), DIR, Some(c"ramfs"), 0, 0) != 0 {
+    if sys_mount(Some(c"none"), DIR, Some(c"ramfs"), 0, None) != 0 {
         report_r(b"O_EMPTYPATH_MOUNT", Err((b"mount", -1)));
         return;
     }

@@ -46,7 +46,7 @@ const IFLA_NET_NS_PID: u16 = 19;
 const IFLA_NET_NS_FD: u16 = 28;
 // SAFETY: numbers and arguments as in Linux include/uapi/linux/sockios.h
 cmds! {
-    unsafe {
+    unsafe Ioctl {
         SIOCSIFNAME = 0x8923 => Out<[u8; 40]>;
     }
 }

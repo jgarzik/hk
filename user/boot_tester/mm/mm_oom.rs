@@ -39,7 +39,7 @@ use crate::helpers::{host_mode, print, print_num, println, skip};
 use crate::mm::mm_life::{exhaust_ok, meminfo};
 use core::ffi::CStr;
 use hk_syscall::{
-    IPC_CREAT, IPC_PRIVATE, IPC_RMID, MAP_FIXED, sys_shmat, sys_shmctl, sys_shmdt, sys_shmget,
+    IPC_CREAT, IPC_PRIVATE, MAP_FIXED, shm, sys_shmat, sys_shmctl, sys_shmdt, sys_shmget,
 };
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_DONTUNMAP, MREMAP_MAYMOVE, O_NONBLOCK, O_RDONLY,
@@ -250,7 +250,7 @@ fn rlimit_as_shm_child() -> u64 {
     if r > 0 {
         sys_shmdt(r as u64);
     }
-    sys_shmctl(id as i32, IPC_RMID, 0);
+    sys_shmctl(id as i32, shm::IPC_RMID, 0);
     match () {
         _ if !ok => 2,
         _ if r != a => 3,

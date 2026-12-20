@@ -32,9 +32,9 @@
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    MAP_ANONYMOUS, MAP_PRIVATE, PROT_NONE, PROT_READ, SA_RESTORER, SA_SIGINFO, SIG_BLOCK, SIG_IGN,
-    SIGILL, SIGSEGV, SIGTRAP, sys_exit, sys_fork, sys_mmap, sys_munmap, sys_rt_sigaction,
-    sys_rt_sigprocmask, sys_wait4,
+    MAP_ANONYMOUS, MAP_PRIVATE, PROT_NONE, PROT_READ, PTRACE_CONT, PTRACE_TRACEME, SA_RESTORER,
+    SA_SIGINFO, SIG_BLOCK, SIG_IGN, SIGILL, SIGSEGV, SIGTRAP, sys_exit, sys_fork, sys_mmap,
+    sys_munmap, sys_rt_sigaction, sys_rt_sigprocmask, sys_wait4,
 };
 
 const SEGV_MAPERR: i32 = 1;
@@ -306,8 +306,6 @@ fn in_child(name: &[u8], f: fn() -> u64) {
 /// child's handler still gets the fault's details (Linux keeps the
 /// siginfo across the ptrace stop)
 fn in_traced_child(name: &[u8], f: fn() -> u64) {
-    const PTRACE_TRACEME: i64 = 0;
-    const PTRACE_CONT: i64 = 7;
     let pid = sys_fork();
     if pid == 0 {
         hk_syscall::sys_ptrace(PTRACE_TRACEME, 0, 0, 0);

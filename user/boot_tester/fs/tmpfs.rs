@@ -68,9 +68,9 @@ pub fn run_tests() {
     sys_rmdir(MP);
 }
 
-/// Mount tmpfs on MP with options `opts` (NUL-terminated)
-fn mount(opts: &[u8]) -> i64 {
-    sys_mount(Some(c"tmpfs"), MP, Some(c"tmpfs"), 0, opts.as_ptr() as u64)
+/// Mount tmpfs on MP with options `opts`
+fn mount(opts: &CStr) -> i64 {
+    sys_mount(Some(c"tmpfs"), MP, Some(c"tmpfs"), 0, Some(opts))
 }
 
 fn statfs() -> LinuxStatFs {
@@ -93,7 +93,7 @@ fn limits() {
     let mut t = T::new(b"TMPFS_LIMITS");
     if !t.eq(
         b"mount",
-        mount(b"size=8k,nr_inodes=4,mode=750,uid=12,gid=34\0"),
+        mount(c"size=8k,nr_inodes=4,mode=750,uid=12,gid=34"),
         0,
     ) {
         return t.done();
@@ -152,21 +152,21 @@ fn limits() {
 
 fn remount() {
     let mut t = T::new(b"TMPFS_REMOUNT");
-    if !t.eq(b"mount", mount(b"size=8k,nr_inodes=8\0"), 0) {
+    if !t.eq(b"mount", mount(c"size=8k,nr_inodes=8"), 0) {
         return t.done();
     }
     let fd = sys_open(c"/tmp/tmpfs_lim/f", O_CREAT | O_RDWR, 0o644);
     let buf = [0x5au8; 2 * 4096];
     t.eq(b"fill", sys_write(fd as u64, &buf), 2 * 4096);
-    let re = |opts: &[u8]| sys_mount(None, MP, None, MS_REMOUNT, opts.as_ptr() as u64);
-    t.eq(b"grow", re(b"size=16k\0"), 0);
+    let re = |opts: &CStr| sys_mount(None, MP, None, MS_REMOUNT, Some(opts));
+    t.eq(b"grow", re(c"size=16k"), 0);
     let st = statfs();
     t.eq(b"f_blocks", st.f_blocks, 4);
     t.eq(b"f_bfree", st.f_bfree, 2);
-    t.eq(b"shrink", re(b"size=4k\0"), EINVAL);
+    t.eq(b"shrink", re(c"size=4k"), EINVAL);
     // Root and f use two inodes
-    t.eq(b"inodes below use", re(b"nr_inodes=1\0"), EINVAL);
-    t.eq(b"inodes", re(b"nr_inodes=2\0"), 0);
+    t.eq(b"inodes below use", re(c"nr_inodes=1"), EINVAL);
+    t.eq(b"inodes", re(c"nr_inodes=2"), 0);
     t.eq(b"f_ffree", statfs().f_ffree, 0);
     t.eq(b"more", sys_write(fd as u64, &buf), 2 * 4096);
     t.eq(
@@ -188,7 +188,7 @@ fn remount() {
 
 fn defaults() {
     let mut t = T::new(b"TMPFS_DEFAULTS");
-    if !t.eq(b"mount", mount(b"\0"), 0) {
+    if !t.eq(b"mount", mount(c""), 0) {
         return t.done();
     }
     let half = (sysinfo_ram(SI_TOTALRAM) / 4096 / 2) as i64;
@@ -208,14 +208,14 @@ fn defaults() {
     let want = b"tmpfs /tmp/tmpfs_lim tmpfs rw,relatime,inode64 0 0\n";
     t.ok(b"mounts line", contains(&m[..n], want), n as i64);
     t.eq(b"umount", sys_umount2(MP, 0), 0);
-    if t.eq(b"unlimited", mount(b"size=0,nr_inodes=0\0"), 0) {
+    if t.eq(b"unlimited", mount(c"size=0,nr_inodes=0"), 0) {
         let st = statfs();
         t.ok(b"zeros", st.f_blocks == 0 && st.f_files == 0, st.f_blocks);
         sys_umount2(MP, 0);
     }
-    t.eq(b"bad size", mount(b"size=12q\0"), EINVAL);
-    t.eq(b"unknown", mount(b"bogus=1\0"), EINVAL);
-    t.eq(b"empty", mount(b"nr_inodes=\0"), EINVAL);
+    t.eq(b"bad size", mount(c"size=12q"), EINVAL);
+    t.eq(b"unknown", mount(c"bogus=1"), EINVAL);
+    t.eq(b"empty", mount(c"nr_inodes="), EINVAL);
     t.done();
 }
 
@@ -241,7 +241,7 @@ fn rootfs() {
     // ramfs keeps Linux ramfs's: no xattrs, no fallocate
     if t.eq(
         b"ramfs",
-        sys_mount(Some(c"none"), MP, Some(c"ramfs"), 0, 0),
+        sys_mount(Some(c"none"), MP, Some(c"ramfs"), 0, None),
         0,
     ) {
         let fd = sys_open(c"/tmp/tmpfs_lim/f", O_CREAT | O_RDWR, 0o644);
@@ -284,17 +284,9 @@ fn devtmpfs() {
         contains(&m[..n], b",mode=755,inode64"),
         n as i64,
     );
-    let dt = |opts: &[u8]| {
-        sys_mount(
-            Some(c"devtmpfs"),
-            MP,
-            Some(c"devtmpfs"),
-            0,
-            opts.as_ptr() as u64,
-        )
-    };
-    t.eq(b"bad option", dt(b"bogus\0"), EINVAL);
-    if t.eq(b"mount", dt(b"size=1m\0"), 0) {
+    let dt = |opts: &CStr| sys_mount(Some(c"devtmpfs"), MP, Some(c"devtmpfs"), 0, Some(opts));
+    t.eq(b"bad option", dt(c"bogus"), EINVAL);
+    if t.eq(b"mount", dt(c"size=1m"), 0) {
         let mut s2 = Stat::default();
         sys_stat(c"/tmp/tmpfs_lim/null", &mut s2);
         t.eq(b"null", s2.st_rdev as i64, 0x103);
@@ -334,7 +326,7 @@ fn restore_dev(t: &mut T, blocks: i64) {
         MP,
         Some(c"devtmpfs"),
         0,
-        opt.as_ptr() as u64,
+        CStr::from_bytes_until_nul(&opt).ok(),
     );
     t.eq(b"restore", r, 0);
     sys_umount2(MP, 0);
@@ -407,7 +399,7 @@ fn tmpfile() {
     t.eq(b"procfs", tmpf(c"/proc", O_RDWR), EOPNOTSUPP);
 
     // tmpfs: the root and the tmpfile use both inodes; linking it takes none
-    if t.eq(b"mount", mount(b"nr_inodes=2\0"), 0) {
+    if t.eq(b"mount", mount(c"nr_inodes=2"), 0) {
         let fd = tmpf(MP, O_RDWR);
         t.ok(b"tmpfs open", fd >= 0, fd);
         t.eq(b"tmpfs full", tmpf(MP, O_RDWR), ENOSPC);
@@ -457,7 +449,7 @@ fn madv_remove() {
     sys_unlink(path);
     if t.eq(
         b"ramfs",
-        sys_mount(Some(c"none"), MP, Some(c"ramfs"), 0, 0),
+        sys_mount(Some(c"none"), MP, Some(c"ramfs"), 0, None),
         0,
     ) {
         let fd = sys_open(c"/tmp/tmpfs_lim/r", O_CREAT | O_RDWR, 0o644);
@@ -482,7 +474,7 @@ fn falloc() {
     const ZERO_RANGE: i32 = 0x10;
     const EOPNOTSUPP: i64 = -95;
     let mut t = T::new(b"TMPFS_FALLOC");
-    if !t.eq(b"mount", mount(b"size=16k\0"), 0) {
+    if !t.eq(b"mount", mount(c"size=16k"), 0) {
         return t.done();
     }
     let fd = sys_open(c"/tmp/tmpfs_lim/f", O_CREAT | O_RDWR, 0o644);
@@ -518,7 +510,7 @@ fn owner() {
     if pid == 0 {
         hk_syscall::sys_setfsgid(5678);
         hk_syscall::sys_setfsuid(1234);
-        let code = if mount(b"\0") != 0 {
+        let code = if mount(c"") != 0 {
             1
         } else {
             let mut s = Stat::default();

@@ -7,8 +7,8 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use hk_syscall::{
-    Cmd, Deep, In, Int, KDGKBMODE, Name, O_NONBLOCK, O_RDWR, Out, POLLERR, POLLHUP, POLLIN, PollFd,
-    SA_RESTORER, SIG_SETMASK, SIG_UNBLOCK, TCFLSH, Timespec, UI_DEV_CREATE, UI_DEV_DESTROY,
+    Deep, In, Int, Ioctl, KDGKBMODE, Name, O_NONBLOCK, O_RDWR, Out, POLLERR, POLLHUP, POLLIN,
+    PollFd, SA_RESTORER, SIG_SETMASK, SIG_UNBLOCK, TCFLSH, Timespec, UI_DEV_CREATE, UI_DEV_DESTROY,
     UI_SET_EVBIT, VT_ACTIVATE, VT_WAITACTIVE, cmds, sys_close, sys_delete_module, sys_ioctl,
     sys_ioctl_deep, sys_nanosleep, sys_open, sys_poll, sys_read, sys_reboot_ret, sys_rt_sigaction,
     sys_rt_sigprocmask, sys_write,
@@ -37,7 +37,7 @@ const CLOCK_MONOTONIC: i32 = 1;
 // SAFETY: numbers and arguments as in Linux include/uapi/linux/kd.h,
 // linux/uinput.h, linux/input.h, asm-generic/ioctls.h, linux/vt.h
 cmds! {
-    unsafe {
+    unsafe Ioctl {
         #[cfg(target_arch = "x86_64")]
         KDGETKEYCODE = 0x4B4C => Out<KbKeycode>;
         #[cfg(target_arch = "x86_64")]
@@ -89,13 +89,13 @@ const fn ior(ty: u8, nr: u8, size: usize) -> u64 {
 
 /// A command that reads out N bytes: its number holds the buffer's size.
 /// EVIOCGNAME, GPHYS, GKEY, GLED and GBIT, and UI_GET_SYSNAME
-const fn sized<const N: usize>(ty: u8, nr: u8) -> Cmd<Out<[u8; N]>> {
+const fn sized<const N: usize>(ty: u8, nr: u8) -> Ioctl<Out<[u8; N]>> {
     assert!(matches!(
         (ty, nr),
         (b'E', 0x06 | 0x07 | 0x18 | 0x19 | 0x20..=0x3f) | (b'U', 44)
     ));
     // SAFETY: these write at most the size in their number
-    unsafe { Cmd::new(ior(ty, nr, N)) }
+    unsafe { Ioctl::new(ior(ty, nr, N)) }
 }
 
 #[repr(C)]

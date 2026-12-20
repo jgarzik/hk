@@ -51,12 +51,12 @@ pub fn run_tests() {
 
 /// A new mount (ramfs on both kernels) on `t`
 fn ramfs(t: &CStr) -> i64 {
-    sys_mount(Some(c"none"), t, Some(c"ramfs"), 0, 0)
+    sys_mount(Some(c"none"), t, Some(c"ramfs"), 0, None)
 }
 
 /// mount(2) with no source or type: remounts and propagation changes
 fn remount(t: &CStr, flags: u64) -> i64 {
-    sys_mount(None, t, None, flags, 0)
+    sys_mount(None, t, None, flags, None)
 }
 
 /// The exit status of a child running `f`: the number of its first
@@ -118,8 +118,8 @@ fn locked_child() -> u8 {
         remount(sub, bind | MS_RDONLY | MS_NOSUID | MS_NOATIME) == EPERM,
         remount(sub, MS_REMOUNT | MS_NOSUID) == EPERM,
         // A lone bind would uncover the secret; a locked mount stays put
-        sys_mount(Some(c"/tmp/ml"), c"/tmp/ml/b", None, MS_BIND, 0) == EINVAL,
-        sys_mount(Some(sub), c"/tmp/ml/b", None, MS_MOVE, 0) == EINVAL,
+        sys_mount(Some(c"/tmp/ml"), c"/tmp/ml/b", None, MS_BIND, None) == EINVAL,
+        sys_mount(Some(sub), c"/tmp/ml/b", None, MS_MOVE, None) == EINVAL,
         // What is mounted over a locked mount comes and goes freely
         ramfs(sub) == 0,
         sys_umount2(sub, 0) == 0,
@@ -139,7 +139,7 @@ fn cover_child() -> u8 {
         return 101;
     }
     let b = c"/tmp/ml/b";
-    let bound = sys_mount(Some(c"/tmp/ml"), b, None, MS_BIND | MS_REC, 0);
+    let bound = sys_mount(Some(c"/tmp/ml"), b, None, MS_BIND | MS_REC, None);
     if bound != 0 {
         return 102;
     }
@@ -201,7 +201,7 @@ fn propagated_child() -> u8 {
     }
     let mut b = [0u8; 1];
     sys_read(ready[0] as u64, &mut b);
-    let bound = sys_mount(Some(c"/tmp/mt"), c"/tmp/mp/t", None, MS_BIND | MS_REC, 0);
+    let bound = sys_mount(Some(c"/tmp/mt"), c"/tmp/mp/t", None, MS_BIND | MS_REC, None);
     sys_write(go[1] as u64, b"g");
     let mut ws = 0i32;
     sys_wait4(pid, Some(&mut ws), 0, None);
@@ -227,32 +227,32 @@ fn foreign_child(fd: i32) -> ! {
         sys_exit(64);
     }
     // Keep the parent's tree out of reach of propagation either way
-    sys_mount(Some(c"none"), c"/", None, MS_REC | MS_PRIVATE, 0);
+    sys_mount(Some(c"none"), c"/", None, MS_REC | MS_PRIVATE, None);
     if sys_fchdir(fd) != 0 {
         sys_exit(65);
     }
     let mut bad = 0;
     let dot = c".";
     let dst = c"/tmp/mntns_b";
-    if sys_mount(Some(dot), dst, None, MS_MOVE, 0) != EINVAL {
+    if sys_mount(Some(dot), dst, None, MS_MOVE, None) != EINVAL {
         bad |= 1;
     }
-    if sys_mount(Some(dot), dst, None, MS_BIND, 0) != EINVAL {
+    if sys_mount(Some(dot), dst, None, MS_BIND, None) != EINVAL {
         bad |= 2;
     }
-    if sys_mount(Some(c"none"), dot, Some(c"ramfs"), 0, 0) != EINVAL {
+    if sys_mount(Some(c"none"), dot, Some(c"ramfs"), 0, None) != EINVAL {
         bad |= 4;
     }
     if sys_umount2(dot, MNT_DETACH) != EINVAL {
         bad |= 8;
     }
-    if sys_mount(None, dot, None, MS_REMOUNT | MS_BIND | MS_RDONLY, 0) != EINVAL {
+    if sys_mount(None, dot, None, MS_REMOUNT | MS_BIND | MS_RDONLY, None) != EINVAL {
         bad |= 16;
     }
-    if sys_mount(None, dot, None, MS_REMOUNT | MS_RDONLY, 0) != EINVAL {
+    if sys_mount(None, dot, None, MS_REMOUNT | MS_RDONLY, None) != EINVAL {
         bad |= 32;
     }
-    if sys_mount(None, dot, None, MS_PRIVATE, 0) != 0 {
+    if sys_mount(None, dot, None, MS_PRIVATE, None) != 0 {
         bad |= 64;
     }
     sys_exit(bad);
@@ -261,7 +261,7 @@ fn foreign_child(fd: i32) -> ! {
 fn test_foreign_mount() {
     sys_mkdir(c"/tmp/mntns_a", 0o755);
     sys_mkdir(c"/tmp/mntns_b", 0o755);
-    let r = sys_mount(Some(c"none"), c"/tmp/mntns_a", Some(c"ramfs"), 0, 0);
+    let r = sys_mount(Some(c"none"), c"/tmp/mntns_a", Some(c"ramfs"), 0, None);
     if r != 0 {
         fail_num(b"MNTNS_FOREIGN:FAIL mount ", r);
         return;

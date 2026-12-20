@@ -343,7 +343,7 @@ fn vfat(buf: u64) {
         VFAT_MNT,
         Some(c"vfat"),
         0,
-        b"iocharset=cp437\0".as_ptr() as u64,
+        Some(c"iocharset=cp437"),
     );
     if m != 0 {
         println(b"DIO_BENCH: vfat mount error");

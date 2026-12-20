@@ -995,7 +995,7 @@ fn test_net() {
         }
         let dir = c"/tmp/sysfs_netns";
         sys_mkdir(dir, 0o755);
-        let r = sys_mount(Some(c"sysfs"), dir, Some(c"sysfs"), 0, 0);
+        let r = sys_mount(Some(c"sysfs"), dir, Some(c"sysfs"), 0, None);
         if r != 0 {
             sys_exit(3);
         }

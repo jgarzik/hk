@@ -79,7 +79,7 @@ const O_NOCTTY: u32 = 0o400;
 // SAFETY: numbers and arguments as in Linux include/uapi/asm-
 // generic/ioctls.h
 cmds! {
-    unsafe {
+    unsafe Ioctl {
         TCGETS = 0x5401 => Out<[u8; 64]>;
         TIOCGWINSZ = 0x5413 => Out<[u16; 4]>;
         TIOCSWINSZ = 0x5414 => In<[u16; 4]>;

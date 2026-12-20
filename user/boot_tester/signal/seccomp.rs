@@ -44,12 +44,10 @@ use crate::mm::fork_mm::{join, spawn_thread};
 use crate::signal::signals::restorer_addr;
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use hk_syscall::{
-    PR_SET_NO_NEW_PRIVS, SA_RESTORER, SYS_GETPPID, sys_exit, sys_fork, sys_getppid, sys_prctl,
-    sys_rt_sigaction, sys_seccomp, sys_wait4,
+    PR_SET_NO_NEW_PRIVS, SA_RESTORER, SECCOMP_GET_ACTION_AVAIL, SECCOMP_GET_NOTIF_SIZES,
+    SECCOMP_SET_MODE_STRICT, SYS_GETPPID, SYS_SECCOMP, SockFilter, sys_exit, sys_fork, sys_getppid,
+    sys_prctl, sys_rt_sigaction, sys_seccomp, sys_seccomp_filter, sys_wait4, syscall6,
 };
-
-const SECCOMP_SET_MODE_STRICT: u32 = 0;
-const SECCOMP_SET_MODE_FILTER: u32 = 1;
 const SECCOMP_FILTER_FLAG_TSYNC: u32 = 1;
 const RET_KILL_PROCESS: u32 = 0x8000_0000;
 const RET_KILL_THREAD: u32 = 0;
@@ -60,21 +58,6 @@ const RET_ALLOW: u32 = 0x7fff_0000;
 const SIGKILL: i32 = 9;
 const SIGSYS: u32 = 31;
 const SIG_IGN: u64 = 1;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SockFilter {
-    code: u16,
-    jt: u8,
-    jf: u8,
-    k: u32,
-}
-
-#[repr(C)]
-struct SockFprog {
-    len: u16,
-    filter: *const SockFilter,
-}
 
 const fn ins(code: u16, jt: u8, jf: u8, k: u32) -> SockFilter {
     SockFilter { code, jt, jf, k }
@@ -108,15 +91,7 @@ pub(super) fn install(action: u32, flags: u32) -> i64 {
 }
 
 fn load(prog: &[SockFilter], flags: u32) -> i64 {
-    let fp = SockFprog {
-        len: prog.len() as u16,
-        filter: prog.as_ptr(),
-    };
-    sys_seccomp(
-        SECCOMP_SET_MODE_FILTER,
-        flags,
-        &fp as *const SockFprog as u64,
-    )
+    sys_seccomp_filter(flags, prog)
 }
 
 /// Run `f` in a child with no_new_privs set: its wait status
@@ -181,16 +156,15 @@ fn flags() {
     const NEW_LISTENER: u32 = 1 << 3;
     const TSYNC_ESRCH: u32 = 1 << 4;
     const WAIT_KILLABLE_RECV: u32 = 1 << 5;
-    const GET_NOTIF_SIZES: u32 = 3;
     const ESRCH: i64 = -3;
     let mut t = crate::harness::T::new(b"SECCOMP_FLAGS");
     let mut sizes = [0u16; 3];
-    let r = sys_seccomp(GET_NOTIF_SIZES, 0, sizes.as_mut_ptr() as u64);
+    let r = sys_seccomp(SECCOMP_GET_NOTIF_SIZES, 0, &mut sizes);
     t.eq(b"notif sizes", r, 0);
     t.ok(b"sizes", sizes == [80, 24, 64], i64::from(sizes[0]));
     t.eq(
         b"sizes flags",
-        sys_seccomp(GET_NOTIF_SIZES, 1, sizes.as_mut_ptr() as u64),
+        sys_seccomp(SECCOMP_GET_NOTIF_SIZES, 1, &mut sizes),
         EINVAL,
     );
     let st = child(|| {
@@ -233,12 +207,11 @@ fn flags() {
 /// (EFAULT), knows the actions Linux knows (EOPNOTSUPP else) and takes
 /// no flags; SECCOMP_SET_MODE_STRICT takes no args (Linux do_seccomp)
 fn action_avail() {
-    const GET_ACTION_AVAIL: u32 = 2;
     const EINVAL: i64 = -22;
     const EFAULT: i64 = -14;
     const EOPNOTSUPP: i64 = -95;
     let mut t = crate::harness::T::new(b"SECCOMP_ACTION_AVAIL");
-    let avail = |a: &u32, flags: u32| sys_seccomp(GET_ACTION_AVAIL, flags, a as *const u32 as u64);
+    let avail = |a: &u32, flags: u32| sys_seccomp(SECCOMP_GET_ACTION_AVAIL, flags, a);
     for a in [
         RET_KILL_PROCESS,
         RET_KILL_THREAD,
@@ -256,7 +229,17 @@ fn action_avail() {
     let bad = usize::MAX & !0xfff;
     t.eq(
         b"fault",
-        sys_seccomp(GET_ACTION_AVAIL, 0, bad as u64),
+        unsafe {
+            syscall6(
+                SYS_SECCOMP,
+                SECCOMP_GET_ACTION_AVAIL.nr(),
+                0,
+                bad as u64,
+                0,
+                0,
+                0,
+            )
+        },
         EFAULT,
     );
     let st = child(|| {

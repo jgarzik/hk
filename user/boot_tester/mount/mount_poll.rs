@@ -165,11 +165,11 @@ fn poll_for(fd: i32, events: i16, ms: i32) -> i16 {
 
 /// mount(2) with no source or type: remounts and propagation changes
 fn remount(t: &CStr, flags: u64) -> i64 {
-    sys_mount(None, t, None, flags, 0)
+    sys_mount(None, t, None, flags, None)
 }
 
 fn tmpfs(t: &CStr) -> i64 {
-    sys_mount(Some(c"none"), t, Some(c"tmpfs"), 0, 0)
+    sys_mount(Some(c"none"), t, Some(c"tmpfs"), 0, None)
 }
 
 fn poll_child() -> i64 {

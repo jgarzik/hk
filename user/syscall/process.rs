@@ -2,7 +2,7 @@
 
 use crate::arch::*;
 use crate::arg::{list_mut, list_ref};
-use crate::cmd::{Cmd, Kind};
+use crate::cmd::{Kind, Prctl, Ptrace, Seccomp};
 use crate::types::*;
 use core::ffi::{CStr, c_char};
 use core::ptr;
@@ -212,7 +212,7 @@ pub fn sys_setfsgid(gid: u32) -> i64 {
 /// prctl(option, arg2, arg3, arg4, arg5) - process/thread control
 #[inline(always)]
 pub fn sys_prctl<K: Kind>(
-    option: Cmd<K>,
+    option: Prctl<K>,
     arg2: K::Arg<'_>,
     arg3: u64,
     arg4: u64,
@@ -224,7 +224,24 @@ pub fn sys_prctl<K: Kind>(
 
 /// ptrace(request, pid, addr, data)
 #[inline(always)]
-pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> i64 {
+///
+/// `addr` is the tracee's, or no address at all.
+pub fn sys_ptrace<K: Kind>(request: Ptrace<K>, pid: i64, addr: u64, data: K::Arg<'_>) -> i64 {
+    // SAFETY: the argument the request takes (`Cmd::new`)
+    unsafe { syscall!(SYS_PTRACE, request.nr(), pid, addr, K::reg(data)) }
+}
+
+/// ptrace with a request that takes more than one argument of its own, or
+/// writes to the tracee's memory
+///
+/// # Safety
+/// `addr` and `data` are what the request takes: an address among them is
+/// that of live memory of the size it uses, unreferenced if it writes there.
+/// Memory written in the tracee is not shared with this process, or
+/// unreferenced.
+#[inline(always)]
+pub unsafe fn sys_ptrace_raw(request: i64, pid: i64, addr: u64, data: u64) -> i64 {
+    // SAFETY: the caller's
     unsafe { syscall!(SYS_PTRACE, request, pid, addr, data) }
 }
 
@@ -240,8 +257,11 @@ pub fn sys_setns(fd: i32, nstype: i32) -> i64 {
 
 /// listns(2): the ids of the namespaces `req` (struct ns_id_req) asks
 /// for, up to `nr` of them, into `ids`
-pub fn sys_listns(req: u64, ids: u64, nr: u64, flags: u32) -> i64 {
-    unsafe { syscall!(SYS_LISTNS, req, ids, nr, flags) }
+pub fn sys_listns(req: &NsIdReq, ids: &mut [u64], flags: u32) -> i64 {
+    assert!(req.size as usize <= size_of::<NsIdReq>());
+    // SAFETY: the kernel reads `size` bytes of `req` and writes at most
+    // `ids.len()` ids
+    unsafe { syscall!(SYS_LISTNS, req, ids.as_mut_ptr(), ids.len(), flags) }
 }
 
 #[inline(always)]
@@ -359,6 +379,15 @@ pub fn sys_kcmp(pid1: u64, pid2: u64, type_: i32, idx1: u64, idx2: u64) -> i64 {
 /// # Returns
 /// 0 on success, or a negative error code
 #[inline(always)]
-pub fn sys_seccomp(op: u32, flags: u32, args: u64) -> i64 {
-    unsafe { syscall!(SYS_SECCOMP, op, flags, args) }
+pub fn sys_seccomp<K: Kind>(op: Seccomp<K>, flags: u32, arg: K::Arg<'_>) -> i64 {
+    // SAFETY: the argument the operation takes (`Cmd::new`)
+    unsafe { syscall!(SYS_SECCOMP, op.nr(), flags, K::reg(arg)) }
+}
+
+/// seccomp(SECCOMP_SET_MODE_FILTER, flags, prog)
+#[inline(always)]
+pub fn sys_seccomp_filter(flags: u32, prog: &[SockFilter]) -> i64 {
+    let fprog = SockFprog::new(prog);
+    // SAFETY: the kernel copies the live instructions `fprog` counts
+    unsafe { syscall!(SYS_SECCOMP, SECCOMP_SET_MODE_FILTER, flags, &fprog) }
 }

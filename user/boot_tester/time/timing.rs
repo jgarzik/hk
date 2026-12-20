@@ -17,13 +17,13 @@ use crate::helpers::{print, print_num, println};
 use hk_syscall::{
     CLOCK_MONOTONIC, CLONE_VM, FUTEX_WAIT, FUTEX_WAKE, P_PID, PollFd, SA_RESTART, SA_RESTORER,
     SIG_DFL, SIG_SETMASK, SIG_UNBLOCK, SIGALRM, SIGCHLD, SIGKILL, SIGUSR1, SigInfo, Span, Timespec,
-    Zeroable, sys_clock_gettime, sys_clone, sys_close, sys_exit, sys_fork, sys_futex, sys_kill,
-    sys_nanosleep, sys_pause, sys_pipe, sys_poll, sys_read, sys_rt_sigaction, sys_rt_sigprocmask,
-    sys_rt_sigsuspend, sys_wait4, sys_waitid, sys_write,
+    Zeroable, msg, sem, sys_clock_gettime, sys_clone, sys_close, sys_exit, sys_fork, sys_futex,
+    sys_kill, sys_nanosleep, sys_pause, sys_pipe, sys_poll, sys_read, sys_rt_sigaction,
+    sys_rt_sigprocmask, sys_rt_sigsuspend, sys_wait4, sys_waitid, sys_write,
 };
 use hk_syscall::{
-    CLOCK_REALTIME, EPOLL_CTL_ADD, EPOLLIN, EpollEvent, IPC_CREAT, IPC_PRIVATE, IPC_RMID, O_CREAT,
-    O_RDWR, Sembuf, sys_epoll_create1, sys_epoll_ctl, sys_epoll_wait, sys_getppid, sys_mq_open,
+    CLOCK_REALTIME, EPOLL_CTL_ADD, EPOLLIN, EpollEvent, IPC_CREAT, IPC_PRIVATE, O_CREAT, O_RDWR,
+    Sembuf, sys_epoll_create1, sys_epoll_ctl, sys_epoll_wait, sys_getppid, sys_mq_open,
     sys_mq_timedreceive, sys_mq_unlink, sys_msgctl, sys_msgget, sys_msgrcv, sys_msgsnd,
     sys_rt_sigtimedwait, sys_semctl, sys_semget, sys_semop,
 };
@@ -1073,7 +1073,7 @@ fn test_msgrcv_block() {
     let mut m = [0u8; 16];
     let r = sys_msgrcv(id, &mut m, 8, 0, 0);
     let _ = reap_within(pid, 5000);
-    sys_msgctl(id, IPC_RMID, 0);
+    sys_msgctl(id, msg::IPC_RMID, 0);
     print(b"TIMING_MSGRCV_BLOCK");
     if r == 2 && &m[8..10] == b"hi" {
         println(b":OK");
@@ -1103,7 +1103,7 @@ fn test_semop_block() {
     };
     let r = sys_semop(id, core::slice::from_ref(&op));
     let _ = reap_within(pid, 5000);
-    sys_semctl(id, 0, IPC_RMID, 0);
+    sys_semctl(id, 0, sem::IPC_RMID, 0);
     print(b"TIMING_SEMOP_BLOCK");
     if r == 0 {
         println(b":OK");

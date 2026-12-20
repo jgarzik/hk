@@ -36,7 +36,7 @@ use crate::helpers::{host_mode, linux_at_least, msleep, read_file, skip};
 use crate::proc::sysfs::each_entry;
 use core::ffi::CStr;
 use hk_syscall::{
-    Cmd, Int, LinuxStatFs, O_DIRECT, O_DIRECTORY, O_PATH, O_RDONLY, O_TRUNC, O_WRONLY, Stat,
+    Int, LinuxStatFs, O_DIRECT, O_DIRECTORY, O_PATH, O_RDONLY, O_TRUNC, O_WRONLY, Prctl, Stat,
     sys_chown, sys_close, sys_exit, sys_fork, sys_mkdir, sys_mount, sys_open, sys_openat2,
     sys_prctl, sys_pread64, sys_setresgid, sys_setresuid, sys_stat, sys_statfs, sys_umount2,
     sys_wait4, sys_write,
@@ -50,7 +50,7 @@ const ENOENT: i64 = -2;
 const HEADER: &[u8] = b"# tracer: nop\n#\n# entries-in-buffer/entries-written: ";
 
 pub fn run_tests() {
-    let r = sys_mount(Some(c"nodev"), MP, Some(c"tracefs"), 0, 0);
+    let r = sys_mount(Some(c"nodev"), MP, Some(c"tracefs"), 0, None);
     if (r == ENODEV || r == ENOENT) && host_mode() {
         skip(b"TRACEFS_TRACE", b"host kernel without tracefs");
         skip(b"TRACEFS_TRUNC", b"host kernel without tracefs");
@@ -74,12 +74,12 @@ pub fn run_tests() {
         report_r(b"TRACEFS_READDIR", readdir());
         let r = owner();
         // Back to the defaults, for the shared superblock's later users
-        if mount_tr2(b"uid=0,gid=0\0") == 0 {
+        if mount_tr2(c"uid=0,gid=0") == 0 {
             sys_umount2(c"/tmp/tr2", 0);
         }
         report_r(b"TRACEFS_OWNER", r);
         let r = chown_owner();
-        if mount_tr2(b"uid=0,gid=0,mode=0700\0") == 0 {
+        if mount_tr2(c"uid=0,gid=0,mode=0700") == 0 {
             sys_umount2(c"/tmp/tr2", 0);
         }
         report_r(b"TRACEFS_CHOWN", r);
@@ -126,14 +126,8 @@ fn cached() -> R {
 }
 
 /// A second tracefs mount at /tmp/tr2 with options `data`
-fn mount_tr2(data: &[u8]) -> i64 {
-    sys_mount(
-        Some(c"nodev"),
-        c"/tmp/tr2",
-        Some(c"tracefs"),
-        0,
-        data.as_ptr() as u64,
-    )
+fn mount_tr2(data: &CStr) -> i64 {
+    sys_mount(Some(c"nodev"), c"/tmp/tr2", Some(c"tracefs"), 0, Some(data))
 }
 
 /// The root's (mode, uid, gid) as /sys/kernel/tracing shows it
@@ -152,7 +146,7 @@ fn opts() -> R {
     )?;
     sys_mkdir(c"/tmp", 0o1777);
     sys_mkdir(c"/tmp/tr2", 0o755);
-    let m = mount_tr2(b"mode=0750,uid=1,gid=2\0");
+    let m = mount_tr2(c"mode=0750,uid=1,gid=2");
     let set = root_attrs();
     let mut buf = [0u8; 8192];
     let n = read_file(c"/proc/mounts", &mut buf).max(0) as usize;
@@ -160,12 +154,12 @@ fn opts() -> R {
     if m == 0 {
         sys_umount2(c"/tmp/tr2", 0);
     }
-    let bad = mount_tr2(b"bogus=1\0");
+    let bad = mount_tr2(c"bogus=1");
     if bad == 0 {
         sys_umount2(c"/tmp/tr2", 0);
     }
     // Back to the defaults, for the shared superblock's later users
-    if mount_tr2(b"mode=0700,uid=0,gid=0\0") == 0 {
+    if mount_tr2(c"mode=0700,uid=0,gid=0") == 0 {
         sys_umount2(c"/tmp/tr2", 0);
     }
     check(b"mount", m == 0, m)?;
@@ -334,10 +328,10 @@ fn compat_events() -> R {
     check(b"compat reads 1", reads(COMPAT, b"1\n"), 1)?;
     truncate();
     // SAFETY: Linux has no such option
-    let unknown: Cmd<Int> = unsafe { Cmd::new(0x7fff_0001) };
+    let unknown: Prctl<Int> = unsafe { Prctl::new(0x7fff_0001) };
     let _ = sys_prctl(unknown, 0, 0, 0, 0);
     let _ = sys_open(c"/proc/no_such_compat_probe", O_RDONLY, 0);
-    let _ = sys_mount(Some(c"none"), c"/tmp", Some(c"no_such_compat_fs"), 0, 0);
+    let _ = sys_mount(Some(c"none"), c"/tmp", Some(c"no_such_compat_fs"), 0, None);
     let mut buf = [0u8; 4096];
     let n = read_file(TRACE, &mut buf);
     check(b"read trace", n > 0, n)?;
@@ -380,7 +374,7 @@ fn ids(p: &CStr) -> (u32, u32) {
 }
 
 /// A second tracefs mount with `data`, unmounted again: its result
-fn remount_with(data: &[u8]) -> i64 {
+fn remount_with(data: &CStr) -> i64 {
     let m = mount_tr2(data);
     if m == 0 {
         sys_umount2(c"/tmp/tr2", 0);
@@ -390,7 +384,7 @@ fn remount_with(data: &[u8]) -> i64 {
 
 fn owner() -> R {
     const EV_DIR: &CStr = c"/sys/kernel/tracing/events";
-    let m = remount_with(b"uid=1,gid=2\0");
+    let m = remount_with(c"uid=1,gid=2");
     check(b"mount uid gid", m == 0, m)?;
     check(
         b"trace follows",
@@ -409,7 +403,7 @@ fn owner() -> R {
         ids(TRACE) == (3, 4),
         i64::from(ids(TRACE).0),
     )?;
-    let m = remount_with(b"uid=5\0");
+    let m = remount_with(c"uid=5");
     check(b"mount uid", m == 0, m)?;
     check(
         b"uid reset, gid kept",
@@ -436,7 +430,7 @@ fn chown_as(uid: u32, gid: u32, to: u32) -> i64 {
 
 fn chown_owner() -> R {
     const EPERM: i64 = -1;
-    let m = remount_with(b"uid=1000,gid=1001,mode=0750\0");
+    let m = remount_with(c"uid=1000,gid=1001,mode=0750");
     check(b"mount", m == 0, m)?;
     // check-linux's 6.8 brings the ids up to date only lazily
     // (set_tracefs_inode_owner at getattr and permission): a stat first,

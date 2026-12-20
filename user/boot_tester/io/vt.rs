@@ -27,7 +27,7 @@ const SEEK_SET: i32 = 0;
 // generic/ioctls.h, linux/kd.h, linux/vt.h, drm/drm.h and drm_mode.h,
 // linux/uinput.h
 cmds! {
-    unsafe {
+    unsafe Ioctl {
         TCGETS = 0x5401 => Out<Termios>;
         TCSETS = 0x5402 => In<Termios>;
         KDGKBTYPE = 0x4B33 => Out<u8>;

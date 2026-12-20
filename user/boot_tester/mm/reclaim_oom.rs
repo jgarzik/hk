@@ -382,7 +382,13 @@ fn oom_cgroup_tests() {
         let _ = sys_mkdir(c"/sys", 0o755);
         let _ = sys_mkdir(c"/sys/fs", 0o755);
         let _ = sys_mkdir(c"/sys/fs/cgroup", 0o755);
-        let _ = sys_mount(Some(c"cgroup2"), c"/sys/fs/cgroup", Some(c"cgroup2"), 0, 0);
+        let _ = sys_mount(
+            Some(c"cgroup2"),
+            c"/sys/fs/cgroup",
+            Some(c"cgroup2"),
+            0,
+            None,
+        );
         rc = write_small(c"/sys/fs/cgroup/cgroup.subtree_control", b"+memory\n");
     }
     if rc < 0 {

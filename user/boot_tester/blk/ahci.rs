@@ -29,7 +29,7 @@ const MS_RDONLY: u64 = 1;
 
 // SAFETY: numbers and arguments as in Linux include/uapi/scsi/sg.h
 cmds! {
-    unsafe {
+    unsafe Ioctl {
         SG_IO = 0x2285 => Deep<SgIoHdr>;
     }
 }
@@ -428,7 +428,7 @@ fn verify_disk_io_and_vfat(dev_path: &CStr) -> Result<(), (&'static [u8], i64)> 
     // 2. Mount VFAT read-only and read HELLO.TXT + TESTDIR/NESTED.TXT
     const MP: &CStr = c"/tmp/ahci_vfat";
     let _ = sys_mkdir(MP, 0o755);
-    let m = sys_mount(Some(dev_path), MP, Some(c"vfat"), MS_RDONLY, 0);
+    let m = sys_mount(Some(dev_path), MP, Some(c"vfat"), MS_RDONLY, None);
     if m != 0 {
         let _ = sys_rmdir(MP);
         return Err((b"mount vfat on ahci", m));

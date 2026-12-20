@@ -6,6 +6,8 @@
 use crate::harness::verdict;
 #[cfg(target_arch = "x86_64")]
 use crate::helpers::{host_mode, print_num};
+#[cfg(target_arch = "x86_64")]
+use hk_syscall::{PTRACE_GETREGS, PTRACE_SETREGS, PTRACE_TRACEME};
 use hk_syscall::{sys_clone, sys_exit, sys_wait4};
 
 const SIGCHLD: u64 = 17;
@@ -37,19 +39,20 @@ pub fn run_tests() {
 /// ARCH_SET_FS of a bad base: EPERM, the old base kept
 #[cfg(target_arch = "x86_64")]
 fn test_set_fs() {
-    use hk_syscall::{ARCH_GET_FS, ARCH_SET_FS, sys_arch_prctl};
+    use hk_syscall::{ARCH_GET_FS, ARCH_SET_FS, sys_arch_prctl, sys_arch_prctl_base};
     let mut old = 0u64;
-    sys_arch_prctl(ARCH_GET_FS, &raw mut old as u64);
+    sys_arch_prctl(ARCH_GET_FS, &mut old);
     let mut bad = 0;
     for &v in bad_bases() {
-        let r = sys_arch_prctl(ARCH_SET_FS, v);
+        // SAFETY: nothing here keeps data behind fs
+        let r = unsafe { sys_arch_prctl_base(ARCH_SET_FS, v) };
         if r != -1 {
             print_num(r);
             bad += 1;
         }
     }
     let mut now = 0u64;
-    sys_arch_prctl(ARCH_GET_FS, &raw mut now as u64);
+    sys_arch_prctl(ARCH_GET_FS, &mut now);
     verdict(b"TLS_SET_FS_RANGE", bad == 0 && now == old, bad);
 }
 
@@ -57,28 +60,25 @@ fn test_set_fs() {
 #[cfg(target_arch = "x86_64")]
 fn test_ptrace_regs() {
     use hk_syscall::{sys_fork, sys_getpid, sys_kill, sys_ptrace};
-    const TRACEME: i64 = 0;
-    const GETREGS: i64 = 12;
-    const SETREGS: i64 = 13;
     const FS_BASE: usize = 21;
     const GS_BASE: usize = 22;
     let pid = sys_fork();
     if pid == 0 {
-        sys_ptrace(TRACEME, 0, 0, 0);
+        sys_ptrace(PTRACE_TRACEME, 0, 0, 0);
         sys_kill(sys_getpid(), 19); // SIGSTOP
         sys_exit(0);
     }
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);
     let mut regs = [0u64; 27];
-    let mut r = sys_ptrace(GETREGS, pid, 0, regs.as_mut_ptr() as u64);
+    let mut r = sys_ptrace(PTRACE_GETREGS, pid, 0, &mut regs);
     let mut bad = (r != 0) as i64;
     let good = regs;
     for idx in [FS_BASE, GS_BASE] {
         for &v in bad_bases() {
             regs = good;
             regs[idx] = v;
-            r = sys_ptrace(SETREGS, pid, 0, regs.as_ptr() as u64);
+            r = sys_ptrace(PTRACE_SETREGS, pid, 0, &regs);
             if r != -5 {
                 bad += 1;
             }
@@ -86,11 +86,11 @@ fn test_ptrace_regs() {
     }
     regs = good;
     regs[FS_BASE] = 0x1000;
-    if sys_ptrace(SETREGS, pid, 0, regs.as_ptr() as u64) != 0 {
+    if sys_ptrace(PTRACE_SETREGS, pid, 0, &regs) != 0 {
         bad += 100;
     }
     regs = [0; 27];
-    sys_ptrace(GETREGS, pid, 0, regs.as_mut_ptr() as u64);
+    sys_ptrace(PTRACE_GETREGS, pid, 0, &mut regs);
     if regs[FS_BASE] != 0x1000 {
         bad += 1000;
     }

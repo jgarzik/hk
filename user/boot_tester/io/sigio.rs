@@ -47,13 +47,13 @@ use crate::helpers::{msleep, print, print_num, println};
 use crate::io::nonblock::{on_sig, sigaction};
 use hk_syscall::{
     AF_INET, AF_UNIX, F_GETFL, F_GETOWN, F_GETOWN_EX, F_SETFL, F_SETOWN, F_SETOWN_EX, F_SETSIG,
-    FIOASYNC, FOwnerEx, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC, SIG_DFL, SIGUSR1, SOCK_STREAM,
-    SigInfo, SockAddrIn, Zeroable, htonl, make_ipv4, sys_accept, sys_bind, sys_close, sys_connect,
-    sys_dup, sys_exit, sys_fanotify_init, sys_fcntl, sys_fork, sys_getpid, sys_getppid,
-    sys_getsockname, sys_gettid, sys_inotify_init1, sys_ioctl, sys_listen, sys_mknod, sys_open,
-    sys_pipe2, sys_read, sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_setpgid, sys_setresuid,
-    sys_setsid, sys_socket, sys_socketpair, sys_splice, sys_tkill, sys_unlink, sys_wait4,
-    sys_write,
+    FIOASYNC, FOwnerEx, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC, PTRACE_TRACEME, SIG_DFL, SIGUSR1,
+    SOCK_STREAM, SigInfo, SockAddrIn, Zeroable, htonl, make_ipv4, sys_accept, sys_bind, sys_close,
+    sys_connect, sys_dup, sys_exit, sys_fanotify_init, sys_fcntl, sys_fork, sys_getpid,
+    sys_getppid, sys_getsockname, sys_gettid, sys_inotify_init1, sys_ioctl, sys_listen, sys_mknod,
+    sys_open, sys_pipe2, sys_read, sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_setpgid,
+    sys_setresuid, sys_setsid, sys_socket, sys_socketpair, sys_splice, sys_tkill, sys_unlink,
+    sys_wait4, sys_write,
 };
 use hk_syscall::{SHUT_RD, sys_getsockopt, sys_shutdown};
 use hk_syscall::{sys_kill, sys_ptrace};
@@ -934,7 +934,6 @@ fn test_owner_ex() {
 const SIGKILL: u32 = 9;
 const SIGTERM: u32 = 15;
 const SIGSTOP: u32 = 19;
-const PTRACE_TRACEME: i64 = 0;
 const WNOHANG: i32 = 1;
 
 #[repr(C, align(16))]

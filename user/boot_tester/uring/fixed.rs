@@ -181,7 +181,7 @@ fn reg_file_map(p1: &BlkDev) -> R {
         Some(c"vfat"),
         0,
         // A charset every Linux config has (its default may be absent)
-        b"iocharset=cp437\0".as_ptr() as u64,
+        Some(c"iocharset=cp437"),
     );
     check(b"mount", m == 0, m)?;
     let r = reg_file_map_in();

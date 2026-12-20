@@ -2,6 +2,7 @@
 
 use crate::arch::*;
 use crate::buf::{Dst, Src};
+use crate::cmd::{Kind, Msgctl, Semctl, Shmctl};
 use crate::types::*;
 use core::ffi::CStr;
 
@@ -73,8 +74,9 @@ pub fn sys_shmdt(shmaddr: u64) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_shmctl(shmid: i32, cmd: i32, buf: u64) -> i64 {
-    unsafe { syscall!(SYS_SHMCTL, shmid, cmd, buf) }
+pub fn sys_shmctl<K: Kind>(shmid: i32, cmd: Shmctl<K>, arg: K::Arg<'_>) -> i64 {
+    // SAFETY: the argument the command takes (`Cmd::new`)
+    unsafe { syscall!(SYS_SHMCTL, shmid, cmd.nr(), K::reg(arg)) }
 }
 
 #[inline(always)]
@@ -95,8 +97,29 @@ pub fn sys_semtimedop(semid: i32, sops: &[Sembuf], timeout: &Timespec) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: u64) -> i64 {
-    unsafe { syscall!(SYS_SEMCTL, semid, semnum, cmd, arg) }
+pub fn sys_semctl<K: Kind>(semid: i32, semnum: i32, cmd: Semctl<K>, arg: K::Arg<'_>) -> i64 {
+    // SAFETY: the argument the command takes (`Cmd::new`)
+    unsafe { syscall!(SYS_SEMCTL, semid, semnum, cmd.nr(), K::reg(arg)) }
+}
+
+/// semctl(GETALL): the value of every semaphore of the set
+///
+/// # Safety
+/// `vals` has room for every semaphore of the set.
+#[inline(always)]
+pub unsafe fn sys_semctl_getall(semid: i32, vals: &mut [u16]) -> i64 {
+    // SAFETY: the caller's
+    unsafe { syscall!(SYS_SEMCTL, semid, 0, GETALL, vals.as_mut_ptr()) }
+}
+
+/// semctl(SETALL): set every semaphore of the set
+///
+/// # Safety
+/// `vals` has a value for every semaphore of the set.
+#[inline(always)]
+pub unsafe fn sys_semctl_setall(semid: i32, vals: &[u16]) -> i64 {
+    // SAFETY: the caller's
+    unsafe { syscall!(SYS_SEMCTL, semid, 0, SETALL, vals.as_ptr()) }
 }
 
 #[inline(always)]
@@ -121,8 +144,9 @@ pub fn sys_msgrcv(msqid: i32, msg: impl Dst, msgsz: usize, msgtyp: i64, msgflg: 
 }
 
 #[inline(always)]
-pub fn sys_msgctl(msqid: i32, cmd: i32, buf: u64) -> i64 {
-    unsafe { syscall!(SYS_MSGCTL, msqid, cmd, buf) }
+pub fn sys_msgctl<K: Kind>(msqid: i32, cmd: Msgctl<K>, arg: K::Arg<'_>) -> i64 {
+    // SAFETY: the argument the command takes (`Cmd::new`)
+    unsafe { syscall!(SYS_MSGCTL, msqid, cmd.nr(), K::reg(arg)) }
 }
 
 #[inline(always)]

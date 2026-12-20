@@ -236,7 +236,7 @@ fn test_hk_ko_lifecycle() -> R {
     // Try /dev/vda1 (FAT32 disk partition) or /dev/sda (USB vfat) if present.
     let mut mounted_dev: Option<&CStr> = None;
     for dev in [c"/dev/vda1", c"/dev/sda"] {
-        if sys_mount(Some(dev), mnt, Some(c"vfat"), 0, 0) == 0 {
+        if sys_mount(Some(dev), mnt, Some(c"vfat"), 0, None) == 0 {
             mounted_dev = Some(dev);
             break;
         }
@@ -257,7 +257,7 @@ fn test_hk_ko_lifecycle() -> R {
     )?;
     // Mounting vfat while unloaded must trigger request_module("fs-vfat").
     let dev = mounted_dev.unwrap_or(c"/dev/vda1");
-    let r = sys_mount(Some(dev), mnt, Some(c"vfat"), 0, 0);
+    let r = sys_mount(Some(dev), mnt, Some(c"vfat"), 0, None);
     check(b"vfat_autoload_mount", r == 0, r)?;
     let r = sys_umount2(mnt, 0);
     check(b"vfat_autoload_umount", r == 0, r)?;

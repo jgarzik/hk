@@ -32,7 +32,7 @@ const DEVPTS_SUPER_MAGIC: i64 = 0x1cd1;
 // SAFETY: numbers and arguments as in Linux include/uapi/asm-
 // generic/ioctls.h
 cmds! {
-    unsafe {
+    unsafe Ioctl {
         TCGETS = 0x5401 => Out<[u8; 36]>;
         TCSETS = 0x5402 => In<[u8; 36]>;
         TIOCGWINSZ = 0x5413 => Out<[u16; 4]>;
@@ -126,7 +126,7 @@ pub(super) fn ensure_devpts() -> Result<(), i64> {
         c"/dev/pts",
         Some(c"devpts"),
         0,
-        b"mode=0620,ptmxmode=0666\0".as_ptr() as u64,
+        Some(c"mode=0620,ptmxmode=0666"),
     );
     if m < 0 && m != EBUSY {
         return Err(m);
@@ -214,7 +214,7 @@ fn test_devpts() -> R {
         mp,
         Some(c"devpts"),
         0,
-        b"newinstance,mode=0620,ptmxmode=0666\0".as_ptr() as u64,
+        Some(c"newinstance,mode=0620,ptmxmode=0666"),
     );
     check(b"mount devpts", m == 0, m)?;
 

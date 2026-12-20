@@ -73,7 +73,7 @@ fn cgroup_mkdir(fd: i32) {
     let d = c"/tmp/cgfi/x";
     sys_mkdir(c"/tmp", 0o1777);
     sys_mkdir(mp, 0o755);
-    sys_mount(Some(c"none"), mp, Some(c"cgroup2"), 0, 0);
+    sys_mount(Some(c"none"), mp, Some(c"cgroup2"), 0, None);
     let mut nth = 1;
     let mut done = false;
     let mut leaked = 0;
@@ -336,7 +336,7 @@ fn knobs() {
     const N: &[u8] = b"FAULT_INJECT_KNOBS";
     let mut st = hk_syscall::Stat::default();
     let mounted = hk_syscall::sys_stat(KNOBS[0], &mut st) < 0
-        && sys_mount(Some(c"debugfs"), DEBUGFS, Some(c"debugfs"), 0, 0) == 0;
+        && sys_mount(Some(c"debugfs"), DEBUGFS, Some(c"debugfs"), 0, None) == 0;
     let hm = c"/sys/kernel/debug/fail_page_alloc/ignore-gfp-highmem";
     let files: [(&CStr, &[u8]); 4] = [
         (KNOBS[0], b"Y\n"),
@@ -408,7 +408,7 @@ impl Reach {
     pub fn new(pages: bool) -> Self {
         let mut st = hk_syscall::Stat::default();
         let mounted = hk_syscall::sys_stat(KNOBS[0], &mut st) < 0
-            && sys_mount(Some(c"debugfs"), DEBUGFS, Some(c"debugfs"), 0, 0) == 0;
+            && sys_mount(Some(c"debugfs"), DEBUGFS, Some(c"debugfs"), 0, None) == 0;
         let mut r = Self {
             saved: [([0; 16], -1); 3],
             mounted,

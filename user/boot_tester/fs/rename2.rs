@@ -33,7 +33,7 @@ const C: &CStr = c"/tmp/rn2/c";
 
 pub fn run_tests() {
     sys_mkdir(DIR, 0o755);
-    let r = sys_mount(Some(c"none"), DIR, Some(c"ramfs"), 0, 0);
+    let r = sys_mount(Some(c"none"), DIR, Some(c"ramfs"), 0, None);
     if r != 0 {
         verdict(b"RENAME2_MOUNT", false, r);
         return;

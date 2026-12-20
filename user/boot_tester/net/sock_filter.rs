@@ -161,18 +161,16 @@ fn set_int(fd: i32, level: i32, opt: i32, v: i32) -> i64 {
 
 fn load_ebpf(insns: &[BpfInsn]) -> i64 {
     let lic = b"GPL\0";
-    let attr = ProgLoadAttr {
+    let mut attr = ProgLoadAttr {
         prog_type: BPF_PROG_TYPE_SOCKET_FILTER,
         insn_cnt: insns.len() as u32,
         insns: insns.as_ptr() as u64,
         license: lic.as_ptr() as u64,
         ..Default::default()
     };
-    sys_bpf(
-        BPF_PROG_LOAD,
-        &attr as *const _ as u64,
-        size_of::<ProgLoadAttr>() as u32,
-    )
+    // SAFETY: the instructions and the license are live and as long as
+    // `attr` says
+    unsafe { sys_bpf(BPF_PROG_LOAD, &mut attr) }
 }
 
 fn lo_addr(port: u16) -> [u8; 16] {

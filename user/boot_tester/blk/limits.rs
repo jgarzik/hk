@@ -10,7 +10,7 @@ use crate::harness::verdict;
 use crate::helpers::{BlkDev, find_blkdev, print, print_num, println, read_file};
 use core::ffi::CStr;
 use hk_syscall::{
-    BLKPBSZGET, BLKROGET, BLKROSET, Cmd, In, O_RDONLY, O_RDWR, Out, SYS_IOCTL, cmds, sys_close,
+    BLKPBSZGET, BLKROGET, BLKROSET, In, Ioctl, O_RDONLY, O_RDWR, Out, SYS_IOCTL, cmds, sys_close,
     sys_exit, sys_fork, sys_ioctl, sys_open, sys_pread64, sys_pwrite64, sys_setuid, sys_wait4,
     syscall6,
 };
@@ -18,7 +18,7 @@ use hk_syscall::{
 // SAFETY: numbers and arguments as in Linux include/uapi/linux/hdreg.h,
 // linux/fs.h
 cmds! {
-    unsafe {
+    unsafe Ioctl {
         HDIO_GETGEO = 0x0301 => Out<[u8; 16]>;
         BLKSECTGET = 0x1267 => Out<[u8; 4]>;
         BLKIOMIN = 0x1278 => Out<i32>;
@@ -42,12 +42,12 @@ fn open_dev(d: &BlkDev, flags: u32) -> i32 {
     sys_open(&d.path(), flags, 0) as i32
 }
 
-fn get_int(fd: i32, cmd: Cmd<Out<i32>>) -> (i64, i32) {
+fn get_int(fd: i32, cmd: Ioctl<Out<i32>>) -> (i64, i32) {
     let mut v = 0i32;
     (sys_ioctl(fd, cmd, &mut v), v)
 }
 
-fn set_int(fd: i32, cmd: Cmd<In<i32>>, v: i32) -> i64 {
+fn set_int(fd: i32, cmd: Ioctl<In<i32>>, v: i32) -> i64 {
     sys_ioctl(fd, cmd, &v)
 }
 
@@ -307,13 +307,13 @@ fn roset_mount() {
     let dev = c"/dev/vda1";
     let fd = sys_open(dev, O_RDONLY, 0) as i32;
     let set = set_int(fd, BLKROSET, 1);
-    let opts = b"iocharset=cp437\0".as_ptr() as u64;
+    let opts = c"iocharset=cp437";
     let vfat = c"vfat";
-    let rw = sys_mount(Some(dev), dir, Some(vfat), 0, opts);
+    let rw = sys_mount(Some(dev), dir, Some(vfat), 0, Some(opts));
     if rw == 0 {
         sys_umount2(dir, 0);
     }
-    let ro = sys_mount(Some(dev), dir, Some(vfat), MS_RDONLY, opts);
+    let ro = sys_mount(Some(dev), dir, Some(vfat), MS_RDONLY, Some(opts));
     if ro == 0 {
         sys_umount2(dir, 0);
     }

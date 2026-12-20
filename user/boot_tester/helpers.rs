@@ -31,9 +31,9 @@ fn cstr_ends_with(buf: &[u8], suffix: &[u8]) -> bool {
 /// Pseudo-filesystems are init's to mount, on both kernels
 pub fn fs_setup() {
     sys_mkdir(c"/proc", 0o555);
-    sys_mount(Some(c"proc"), c"/proc", Some(c"proc"), 0, 0);
+    sys_mount(Some(c"proc"), c"/proc", Some(c"proc"), 0, None);
     sys_mkdir(c"/sys", 0o555);
-    sys_mount(Some(c"sysfs"), c"/sys", Some(c"sysfs"), 0, 0);
+    sys_mount(Some(c"sysfs"), c"/sys", Some(c"sysfs"), 0, None);
     sys_mkdir(c"/tmp", 0o1777);
 }
 
@@ -41,7 +41,7 @@ pub fn fs_setup() {
 /// every registered device, block devices included)
 pub fn dev_setup() {
     sys_mkdir(c"/dev", 0o755);
-    let r = sys_mount(Some(c"devtmpfs"), c"/dev", Some(c"devtmpfs"), 0, 0);
+    let r = sys_mount(Some(c"devtmpfs"), c"/dev", Some(c"devtmpfs"), 0, None);
     if r != 0 {
         print(b"DEVTMPFS_MOUNT:FAIL ");
         print_num(r);

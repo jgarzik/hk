@@ -14,8 +14,8 @@ use crate::helpers::{
 };
 use core::ffi::CStr;
 use hk_syscall::{
-    BLKBSZGET, BLKBSZSET, BLKGETSIZE, BLKGETSIZE64, BLKPBSZGET, BLKROGET, BLKRRPART, BLKSSZGET,
-    Cmd, In, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, Out, Stat, sys_close, sys_fstat,
+    BLKBSZGET, BLKBSZSET, BLKGETSIZE, BLKGETSIZE64, BLKPBSZGET, BLKROGET, BLKRRPART, BLKSSZGET, In,
+    Ioctl, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, Out, Stat, sys_close, sys_fstat,
     sys_fsync, sys_ioctl, sys_lseek, sys_mkdir, sys_mount, sys_open, sys_pread64, sys_pwrite64,
     sys_read, sys_rename, sys_stat, sys_swapoff, sys_swapon, sys_umount2, sys_unlink,
 };
@@ -186,17 +186,17 @@ fn fat_boot(p1: &BlkDev) {
     verdict(b"BLK_FAT_SIGNATURE", ok, n);
 }
 
-fn get_u64(fd: i32, cmd: Cmd<Out<u64>>) -> (i64, u64) {
+fn get_u64(fd: i32, cmd: Ioctl<Out<u64>>) -> (i64, u64) {
     let mut v = 0u64;
     (sys_ioctl(fd, cmd, &mut v), v)
 }
 
-fn get_int(fd: i32, cmd: Cmd<Out<i32>>) -> (i64, i32) {
+fn get_int(fd: i32, cmd: Ioctl<Out<i32>>) -> (i64, i32) {
     let mut v = 0i32;
     (sys_ioctl(fd, cmd, &mut v), v)
 }
 
-fn set_int(fd: i32, cmd: Cmd<In<i32>>, v: i32) -> i64 {
+fn set_int(fd: i32, cmd: Ioctl<In<i32>>, v: i32) -> i64 {
     sys_ioctl(fd, cmd, &v)
 }
 
@@ -375,7 +375,7 @@ fn vfat(d: &Disk) {
         c"/mnt/vd1",
         Some(c"vfat"),
         0,
-        b"iocharset=cp437\0".as_ptr() as u64,
+        Some(c"iocharset=cp437"),
     );
     verdict(b"BLK_VFAT_MOUNT", r == 0, r);
     if r != 0 {
@@ -492,7 +492,7 @@ fn vfat_remount(p1: &BlkDev) {
         c"/mnt/vd1",
         Some(c"vfat"),
         0,
-        b"iocharset=cp437\0".as_ptr() as u64,
+        Some(c"iocharset=cp437"),
     );
     let mut b = [0u8; 9000];
     let n = read_file(c"/mnt/vd1/M.TXT", &mut b);
@@ -533,7 +533,7 @@ fn vfat_remount(p1: &BlkDev) {
 /// returns): a new mount reads it
 fn vfat_lazy_umount(p1: &BlkDev) {
     const MNT_DETACH: u64 = 2;
-    let opts = b"iocharset=cp437\0";
+    let opts = c"iocharset=cp437";
     let path = c"/mnt/vd1/LAZY.TXT";
     let r = mount_vd1(p1, opts);
     let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
@@ -553,15 +553,9 @@ fn vfat_lazy_umount(p1: &BlkDev) {
     );
 }
 
-/// Mount vda1 on /mnt/vd1 with mount data `opts` (NUL-terminated)
-fn mount_vd1(p1: &BlkDev, opts: &[u8]) -> i64 {
-    sys_mount(
-        Some(&p1.path()),
-        c"/mnt/vd1",
-        Some(c"vfat"),
-        0,
-        opts.as_ptr() as u64,
-    )
+/// Mount vda1 on /mnt/vd1 with mount data `opts`
+fn mount_vd1(p1: &BlkDev, opts: &CStr) -> i64 {
+    sys_mount(Some(&p1.path()), c"/mnt/vd1", Some(c"vfat"), 0, Some(opts))
 }
 
 /// `name` is an entry of /mnt/vd1, byte for byte
@@ -593,7 +587,7 @@ fn vd1_lists(name: &[u8]) -> bool {
 /// and undecodable names are EINVAL; trailing dots are dropped
 fn vfat_names(p1: &BlkDev) {
     let n = b"VFAT_UTF8_NAME";
-    let r = mount_vd1(p1, b"iocharset=cp437,utf8\0");
+    let r = mount_vd1(p1, c"iocharset=cp437,utf8");
     if r != 0 {
         return verdict(n, false, r);
     }
@@ -610,7 +604,7 @@ fn vfat_names(p1: &BlkDev) {
     sys_unlink(c"/mnt/vd1/dot");
     sys_umount2(c"/mnt/vd1", 0);
     // The same name through cp437: \x82 is e-acute there
-    let r2 = mount_vd1(p1, b"iocharset=cp437\0");
+    let r2 = mount_vd1(p1, c"iocharset=cp437");
     let cp = vd1_lists(b"\x82t\x82.txt");
     sys_unlink(c"/mnt/vd1/\x82t\x82.txt");
     sys_umount2(c"/mnt/vd1", 0);
@@ -632,7 +626,7 @@ fn vfat_names(p1: &BlkDev) {
 fn vfat_opts(p1: &BlkDev) {
     let r = mount_vd1(
         p1,
-        b"iocharset=cp437,uid=1000,gid=1001,fmask=0133,dmask=0022\0",
+        c"iocharset=cp437,uid=1000,gid=1001,fmask=0133,dmask=0022",
     );
     let mut f = Stat::default();
     let mut d = Stat::default();
@@ -659,8 +653,8 @@ fn vfat_opts(p1: &BlkDev) {
         println(b"");
     }
     verdict(b"VFAT_MOUNT_OPTS", ok, r);
-    let bogus = mount_vd1(p1, b"iocharset=cp437,bogus\0");
-    let badval = mount_vd1(p1, b"iocharset=cp437,uid=abc\0");
+    let bogus = mount_vd1(p1, c"iocharset=cp437,bogus");
+    let badval = mount_vd1(p1, c"iocharset=cp437,uid=abc");
     if bogus == 0 || badval == 0 {
         sys_umount2(c"/mnt/vd1", 0);
     }
@@ -1006,7 +1000,7 @@ fn swap(p2: &BlkDev) {
 /// after a failed lookup of another spelling (Linux vfat_revalidate_ci:
 /// no stale negative dentry)
 fn vfat_neg_case(p1: &BlkDev) {
-    let r = mount_vd1(p1, b"iocharset=cp437\0");
+    let r = mount_vd1(p1, c"iocharset=cp437");
     let mut st = Stat::default();
     let miss = sys_stat(c"/mnt/vd1/NEGCASE.TXT", &mut st);
     let miss2 = sys_stat(c"/mnt/vd1/td.", &mut st);
@@ -1027,11 +1021,11 @@ fn vfat_neg_case(p1: &BlkDev) {
 /// "al" are one directory, and what is under the mount stays hidden
 /// (Linux: one dentry through vfat's d_hash/d_compare)
 fn vfat_mount_alias(p1: &BlkDev) {
-    let r = mount_vd1(p1, b"iocharset=cp437\0");
+    let r = mount_vd1(p1, c"iocharset=cp437");
     sys_mkdir(c"/mnt/vd1/al", 0o755);
     let fd = sys_open(c"/mnt/vd1/al/under", O_CREAT | O_WRONLY, 0o644);
     sys_close(fd as u64);
-    let m = sys_mount(Some(c"none"), c"/mnt/vd1/al", Some(c"ramfs"), 0, 0);
+    let m = sys_mount(Some(c"none"), c"/mnt/vd1/al", Some(c"ramfs"), 0, None);
     let mut st = Stat::default();
     let lower = sys_stat(c"/mnt/vd1/al/under", &mut st);
     let upper = sys_stat(c"/mnt/vd1/AL/under", &mut st);
@@ -1124,10 +1118,10 @@ fn vfat_shared_sb(p1: &BlkDev) {
     let dev = p1.path();
     sys_mkdir(c"/mnt/vd1b", 0o755);
     sys_mkdir(c"/mnt/vd1c", 0o755);
-    let opts = b"iocharset=cp437\0".as_ptr() as u64;
+    let opts = c"iocharset=cp437";
     let fs = Some(c"vfat");
-    let a = sys_mount(Some(&dev), c"/mnt/vd1", fs, 0, opts);
-    let b = sys_mount(Some(&dev), c"/mnt/vd1b", fs, 0, opts);
+    let a = sys_mount(Some(&dev), c"/mnt/vd1", fs, 0, Some(opts));
+    let b = sys_mount(Some(&dev), c"/mnt/vd1b", fs, 0, Some(opts));
     let fd = sys_open(c"/mnt/vd1/SHARED.TXT", O_CREAT | O_WRONLY, 0o644);
     sys_close(fd as u64);
     let mut st = Stat::default();
@@ -1136,7 +1130,7 @@ fn vfat_shared_sb(p1: &BlkDev) {
     sys_stat(c"/mnt/vd1", &mut ra);
     sys_stat(c"/mnt/vd1b", &mut rb);
     let same = ra.st_ino == rb.st_ino && ra.st_dev == rb.st_dev;
-    let ro = sys_mount(Some(&dev), c"/mnt/vd1c", fs, MS_RDONLY, opts);
+    let ro = sys_mount(Some(&dev), c"/mnt/vd1c", fs, MS_RDONLY, Some(opts));
     if ro == 0 {
         sys_umount2(c"/mnt/vd1c", 0);
     }
@@ -1156,7 +1150,7 @@ fn dirty_after_write(p1: &BlkDev, flags: u64, oflags: u32) -> i64 {
         c"/mnt/vd1",
         Some(c"vfat"),
         flags,
-        b"iocharset=cp437\0".as_ptr() as u64,
+        Some(c"iocharset=cp437"),
     );
     if r != 0 {
         return r * 1_000_000;
@@ -1207,7 +1201,7 @@ fn vfat_corrupt_chain(p1: &BlkDev) {
     let put = |v: &[u8; 4]| {
         sys_pwrite64(fd, &v[..4], at);
         sys_fsync(fd);
-        mount_vd1(p1, b"iocharset=cp437\0")
+        mount_vd1(p1, c"iocharset=cp437")
     };
     let free = put(&[0; 4]);
     if free == 0 {

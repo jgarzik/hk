@@ -71,7 +71,7 @@ type Case = (Option<&'static CStr>, &'static CStr, u32, u64, Want);
 
 pub fn run_tests() {
     sys_mkdir(TOP, 0o755);
-    if sys_mount(Some(c"none"), TOP, Some(c"ramfs"), 0, 0) != 0 {
+    if sys_mount(Some(c"none"), TOP, Some(c"ramfs"), 0, None) != 0 {
         report_r(b"RESOLVE_SETUP", Err((b"mount", -1)));
         return;
     }
@@ -112,7 +112,7 @@ fn setup() -> R {
         let r = sys_mkdir(&at(d), 0o755);
         check(b"mkdir", r == 0, r)?;
     }
-    let r = sys_mount(Some(c"tmpfs"), MNT, Some(c"tmpfs"), 0, 0);
+    let r = sys_mount(Some(c"tmpfs"), MNT, Some(c"tmpfs"), 0, None);
     check(b"mount tmpfs", r == 0, r)?;
     let fd = sys_open(&at(b"etc/passwd"), O_CREAT | O_WRONLY, 0o644);
     check(b"passwd", fd >= 0, fd)?;
@@ -489,7 +489,7 @@ fn cached_kernfs(rootfd: i32) -> R {
     let mp = at(b"cg");
     let r = sys_mkdir(&mp, 0o755);
     check(b"mkdir", r == 0, r)?;
-    let r = sys_mount(Some(c"none"), &mp, Some(c"cgroup2"), 0, 0);
+    let r = sys_mount(Some(c"none"), &mp, Some(c"cgroup2"), 0, None);
     if r != 0 {
         sys_rmdir(&at(b"cg"));
         return check(b"mount cgroup2", false, r);

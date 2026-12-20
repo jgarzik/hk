@@ -46,14 +46,8 @@ pub fn run_tests() {
     }
 }
 
-fn mount(flags: u64, opts: &[u8]) -> i64 {
-    sys_mount(
-        Some(c"proc"),
-        MP,
-        Some(c"proc"),
-        flags,
-        opts.as_ptr() as u64,
-    )
+fn mount(flags: u64, opts: &CStr) -> i64 {
+    sys_mount(Some(c"proc"), MP, Some(c"proc"), flags, Some(opts))
 }
 
 fn stat(p: &CStr) -> i64 {
@@ -153,9 +147,9 @@ fn noaccess() -> i32 {
 }
 
 fn run() -> R {
-    let r = mount(0, b"bogus=1\0");
+    let r = mount(0, c"bogus=1");
     check(b"unknown option", r == EINVAL, r)?;
-    let r = mount(0, b"hidepid=invisible,gid=4242\0");
+    let r = mount(0, c"hidepid=invisible,gid=4242");
     check(b"mount", r == 0, r)?;
     check(b"mounts shows", shows(b",gid=4242,hidepid=invisible"), 0)?;
     check(b"root sees pid 1", stat(c"/tmp/ph/1") == 0, 0)?;
@@ -163,7 +157,7 @@ fn run() -> R {
     check(b"invisible", v == 0, v)?;
     let v = as_user(GID, exempt);
     check(b"gid exempt", v == 0, v)?;
-    let r = mount(MS_REMOUNT, b"hidepid=noaccess\0");
+    let r = mount(MS_REMOUNT, c"hidepid=noaccess");
     check(b"remount", r == 0, r)?;
     check(b"remount shows", shows(b",gid=4242,hidepid=noaccess"), 0)?;
     let v = as_user(UID, noaccess);
@@ -171,14 +165,14 @@ fn run() -> R {
     // A remount that fails (read-only while a file is open for writing)
     // changes nothing, its options included (Linux reconfigure_super)
     let w = sys_open(c"/tmp/ph/sys/vm/drop_caches", O_WRONLY, 0);
-    let r = mount(MS_REMOUNT | MS_RDONLY, b"hidepid=invisible\0");
+    let r = mount(MS_REMOUNT | MS_RDONLY, c"hidepid=invisible");
     if w >= 0 {
         sys_close(w as u64);
     }
     check(b"busy remount", w >= 0 && r == EBUSY, r)?;
     check(b"busy remount kept options", shows(b",hidepid=noaccess"), 0)?;
     sys_umount2(MP, 0);
-    let r = mount(0, b"subset=pid\0");
+    let r = mount(0, c"subset=pid");
     check(b"subset mount", r == 0, r)?;
     check(b"subset shows", shows(b",subset=pid"), 0)?;
     let v = stat(c"/tmp/ph/version");

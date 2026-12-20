@@ -58,7 +58,7 @@ pub fn run_tests() {
     wait_past_old();
     sys_mkdir(c"/tmp", 0o1777);
     sys_mkdir(MP, 0o755);
-    if sys_mount(Some(c"none"), MP, Some(c"ramfs"), 0, 0) != 0 {
+    if sys_mount(Some(c"none"), MP, Some(c"ramfs"), 0, None) != 0 {
         println(b"FS_TIMES_MOUNT:FAIL");
         return;
     }
@@ -256,7 +256,7 @@ const ST_NODIRATIME: i64 = 0x800;
 const ST_RELATIME: i64 = 0x1000;
 
 fn mount(flags: u64) -> bool {
-    sys_mount(Some(c"none"), MP, Some(c"ramfs"), flags, 0) == 0
+    sys_mount(Some(c"none"), MP, Some(c"ramfs"), flags, None) == 0
 }
 
 fn atime_of(p: &CStr) -> i64 {
@@ -355,12 +355,12 @@ fn atime() {
     add(b"mmap", atime_of(f) > 2 * OLD);
     // A read-only mount: never (times set before: utimensat is EROFS)
     set_times(f, OLD, 2 * OLD);
-    sys_mount(None, MP, None, MS_REMOUNT | MS_RDONLY, 0);
+    sys_mount(None, MP, None, MS_REMOUNT | MS_RDONLY, None);
     let fd = sys_open(f, O_RDONLY, 0);
     sys_read(fd as u64, &mut b[..1]);
     sys_close(fd as u64);
     add(b"read-only", atime_of(f) == OLD);
-    sys_mount(None, MP, None, MS_REMOUNT, 0);
+    sys_mount(None, MP, None, MS_REMOUNT, None);
     sys_unlink(l);
     sys_unlink(f);
     sys_umount2(MP, 0);
@@ -378,7 +378,7 @@ fn atime() {
     add(b"noatime statfs", st_atime_flags() == ST_NOATIME);
     add(b"noatime mounts", mounts_atime() == 1);
     add(b"noatime", read_atime(f, 0, OLD, 2 * OLD) == OLD);
-    sys_mount(None, MP, None, MS_REMOUNT, 0);
+    sys_mount(None, MP, None, MS_REMOUNT, None);
     add(
         b"remount keeps noatime",
         read_atime(f, 0, OLD, 2 * OLD) == OLD,

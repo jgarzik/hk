@@ -406,7 +406,7 @@ fn test_mount_umount() {
     let fstype = c"ramfs";
 
     print(b"Mounting ramfs at /mnt... ");
-    let ret = sys_mount(Some(source), target, Some(fstype), 0, 0);
+    let ret = sys_mount(Some(source), target, Some(fstype), 0, None);
     if ret == 0 {
         println(b"OK");
     } else {
@@ -421,7 +421,7 @@ fn test_mount_umount() {
 
     // Test invalid fstype returns ENODEV (-19)
     let bad_fstype = c"nosuchfs";
-    let ret = sys_mount(Some(source), target, Some(bad_fstype), 0, 0);
+    let ret = sys_mount(Some(source), target, Some(bad_fstype), 0, None);
     if ret == -19 {
         println(b"Invalid fstype test: ENODEV as expected");
     } else {
@@ -458,7 +458,7 @@ fn mount_vfat() -> bool {
     let fstype = c"vfat";
 
     print(b"Mounting /dev/sda at /vfat_test... ");
-    let ret = sys_mount(Some(source), target, Some(fstype), 0, 0);
+    let ret = sys_mount(Some(source), target, Some(fstype), 0, None);
     if ret == 0 {
         println(b"OK");
     } else {

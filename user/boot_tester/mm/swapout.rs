@@ -187,7 +187,7 @@ fn tmpfs_noswap(_base: i64) {
         dir,
         Some(c"tmpfs"),
         0,
-        b"size=16M,noswap\0".as_ptr() as u64,
+        Some(c"size=16M,noswap"),
     );
     if m != 0 {
         let _ = sys_rmdir(dir);

@@ -13,7 +13,7 @@ use hk_syscall::Zeroable;
 #[cfg(target_arch = "x86_64")]
 use hk_syscall::sys_time;
 #[cfg(target_arch = "x86_64")]
-use hk_syscall::{ARCH_GET_FS, ARCH_SET_FS, sys_arch_prctl};
+use hk_syscall::{ARCH_GET_FS, ARCH_SET_FS, sys_arch_prctl, sys_arch_prctl_base};
 use hk_syscall::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, CLONE_CHILD_SETTID, CLONE_PARENT_SETTID, CLONE_VM,
     IOPRIO_CLASS_BE, IOPRIO_WHO_PROCESS, P_ALL, P_PID, PRIO_PROCESS, RUsage, SCHED_NORMAL,
@@ -1701,7 +1701,8 @@ fn test_arch_prctl() {
     // Set FS base to a test value (must be canonical address - upper bits match bit 47)
     // Use a low canonical address that's safe for testing
     let test_addr: u64 = 0x0000_7FFF_ABCD_0000;
-    let ret = sys_arch_prctl(ARCH_SET_FS, test_addr);
+    // SAFETY: nothing here keeps data behind fs
+    let ret = unsafe { sys_arch_prctl_base(ARCH_SET_FS, test_addr) };
     if ret != 0 {
         fail_num(b"ARCH_PRCTL_SET:FAIL ret=", ret);
         return;
@@ -1710,7 +1711,7 @@ fn test_arch_prctl() {
 
     // Get FS base and verify
     let mut retrieved: u64 = 0;
-    let ret = sys_arch_prctl(ARCH_GET_FS, &mut retrieved as *mut u64 as u64);
+    let ret = sys_arch_prctl(ARCH_GET_FS, &mut retrieved);
     if ret != 0 {
         fail_num(b"ARCH_PRCTL_GET:FAIL ret=", ret);
         return;
@@ -1727,7 +1728,8 @@ fn test_arch_prctl() {
     }
 
     // Clear FS base before continuing
-    sys_arch_prctl(ARCH_SET_FS, 0);
+    // SAFETY: as above
+    unsafe { sys_arch_prctl_base(ARCH_SET_FS, 0) };
 }
 
 /// set_tid_address syscall - set clear_child_tid pointer

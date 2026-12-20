@@ -61,8 +61,9 @@ use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println, read_file, skip};
 use hk_syscall::{
     F_SETFL, F_SETOWN, F_SETSIG, MqAttr, O_CREAT, O_RDWR, PR_SET_CHILD_SUBREAPER, PR_SET_PDEATHSIG,
-    SigEvent, SigVal, Zeroable, sys_mq_notify, sys_mq_open, sys_mq_timedsend, sys_mq_unlink,
-    sys_ptrace,
+    PTRACE_CONT, PTRACE_GETSIGINFO, PTRACE_SEIZE, PTRACE_SETSIGINFO, PTRACE_TRACEME, SigEvent,
+    SigVal, Zeroable, sys_mq_notify, sys_mq_open, sys_mq_timedsend, sys_mq_unlink, sys_ptrace,
+    sys_ptrace_raw,
 };
 use hk_syscall::{
     RLIMIT_SIGPENDING, RLimit, SA_RESTORER, SA_SIGINFO, SFD_NONBLOCK, SIG_DFL, SigInfo, sys_close,
@@ -542,7 +543,6 @@ fn test_mq_info() {
 /// A PTRACE_TRACEME child stops on its SIGSTOP: the tracer's SIGCHLD is
 /// CLD_TRAPPED with the child's pid and SIGSTOP as status
 fn test_trapped_info() {
-    const PTRACE_TRACEME: i64 = 0;
     const SIGSTOP: u32 = 19;
     const SIGKILL: u32 = 9;
     const CLD_TRAPPED: i32 = 4;
@@ -586,7 +586,6 @@ fn test_trapped_info() {
 /// section): SIGKILL a pausing child, or a traced one in its stop, then
 /// wait4; SIGCHLD is pending at once, every round
 fn test_sigchld_at_reap() {
-    const PTRACE_TRACEME: i64 = 0;
     const SIGSTOP: u32 = 19;
     const SIGKILL: u32 = 9;
     const ROUNDS: i64 = 40;
@@ -1392,7 +1391,6 @@ fn test_exit_signal_traced() {
 /// [`test_exit_signal_traced`]'s child: 0, or the failed step << 6 |
 /// the signal it got
 fn exit_signal_traced() -> i32 {
-    const PTRACE_SEIZE: i64 = 0x4206;
     const WALL: i32 = 0x4000_0000;
     block(bit(SIGCHLD) | bit(SIGUSR1));
     let mut seized = [0i32; 2];
@@ -1453,10 +1451,6 @@ extern "C" fn pt_handler(_: i32, info: *const SigInfo, _: *const u8) {
 /// SIGUSR1; the child's handler sees 99
 fn test_ptrace_siginfo() {
     use core::sync::atomic::Ordering;
-    const PTRACE_TRACEME: i64 = 0;
-    const PTRACE_CONT: i64 = 7;
-    const PTRACE_GETSIGINFO: i64 = 0x4202;
-    const PTRACE_SETSIGINFO: i64 = 0x4203;
     const PTRACE_PEEKSIGINFO: i64 = 0x4209;
     let c = sys_fork();
     if c == 0 {
@@ -1482,7 +1476,7 @@ fn test_ptrace_siginfo() {
     sys_wait4(c, Some(&mut st), 0, None);
     let stopped = st & 0xff == 0x7f && (st >> 8) & 0xff == SIGUSR1 as i32;
     let mut info = SigInfo::zeroed();
-    let g = sys_ptrace(PTRACE_GETSIGINFO, c, 0, &mut info as *mut SigInfo as u64);
+    let g = sys_ptrace(PTRACE_GETSIGINFO, c, 0, &mut info);
     let got = g == 0
         && info.si_signo == SIGUSR1 as i32
         && info.si_code == SI_QUEUE
@@ -1490,15 +1484,18 @@ fn test_ptrace_siginfo() {
     // struct ptrace_peeksiginfo_args: off 0, flags SHARED, nr 4
     let args: [u32; 4] = [0, 0, 1, 4];
     let mut peek: [SigInfo; 4] = core::array::from_fn(|_| SigInfo::zeroed());
-    let n = sys_ptrace(
-        PTRACE_PEEKSIGINFO,
-        c,
-        args.as_ptr() as u64,
-        peek.as_mut_ptr() as u64,
-    );
+    // SAFETY: `peek` has room for the four `args` asks for
+    let n = unsafe {
+        sys_ptrace_raw(
+            PTRACE_PEEKSIGINFO,
+            c,
+            args.as_ptr() as u64,
+            peek.as_mut_ptr() as u64,
+        )
+    };
     let peeked = n == 2 && peek[0].si_status == 1 && peek[1].si_status == 2;
     info.si_status = 99;
-    let s = sys_ptrace(PTRACE_SETSIGINFO, c, 0, &info as *const SigInfo as u64);
+    let s = sys_ptrace(PTRACE_SETSIGINFO, c, 0, &info);
     sys_ptrace(PTRACE_CONT, c, 0, SIGUSR1 as u64);
     let mut st2 = 0i32;
     sys_wait4(c, Some(&mut st2), 0, None);
@@ -1666,7 +1663,6 @@ fn stat_state(pid: i64) -> u8 {
 /// own, and the subreaper then waits for the grandchild (Linux
 /// reparent_leader: only an untraced zombie is reported)
 fn test_reparent_traced_zombie() {
-    const PTRACE_SEIZE: i64 = 0x4206;
     const WALL: i32 = 0x4000_0000;
     const WNOHANG: i32 = 1;
     let s = sys_fork();

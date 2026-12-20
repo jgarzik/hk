@@ -3,7 +3,7 @@
 use crate::arch::*;
 use crate::arg::{list_mut, words};
 use crate::buf::{Dst, IoIn, IoOut, Src};
-use crate::cmd::{Cmd, Deep, Kind};
+use crate::cmd::{Deep, Fcntl, Ioctl, Kind};
 use crate::types::*;
 
 #[inline(always)]
@@ -121,13 +121,13 @@ pub fn sys_getdents64(fd: u64, dirp: impl Dst) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_fcntl<K: Kind>(fd: i32, cmd: Cmd<K>, arg: K::Arg<'_>) -> i64 {
+pub fn sys_fcntl<K: Kind>(fd: i32, cmd: Fcntl<K>, arg: K::Arg<'_>) -> i64 {
     // SAFETY: the argument the command takes (`Cmd::new`)
     unsafe { syscall!(SYS_FCNTL, fd, cmd.nr(), K::reg(arg)) }
 }
 
 #[inline(always)]
-pub fn sys_ioctl<K: Kind>(fd: i32, cmd: Cmd<K>, arg: K::Arg<'_>) -> i64 {
+pub fn sys_ioctl<K: Kind>(fd: i32, cmd: Ioctl<K>, arg: K::Arg<'_>) -> i64 {
     // SAFETY: the argument the command takes (`Cmd::new`)
     unsafe { syscall!(SYS_IOCTL, fd, cmd.nr(), K::reg(arg)) }
 }
@@ -138,7 +138,7 @@ pub fn sys_ioctl<K: Kind>(fd: i32, cmd: Cmd<K>, arg: K::Arg<'_>) -> i64 {
 /// The memory `arg` points to is as large as `arg` says and stays valid, with
 /// no reference to what the kernel writes, until the kernel is done with it.
 #[inline(always)]
-pub unsafe fn sys_ioctl_deep<T>(fd: i32, cmd: Cmd<Deep<T>>, arg: &mut T) -> i64 {
+pub unsafe fn sys_ioctl_deep<T>(fd: i32, cmd: Ioctl<Deep<T>>, arg: &mut T) -> i64 {
     // SAFETY: the caller's
     unsafe { syscall!(SYS_IOCTL, fd, cmd.nr(), arg) }
 }

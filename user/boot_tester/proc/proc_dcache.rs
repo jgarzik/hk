@@ -121,13 +121,13 @@ fn flush_detach_child() -> u64 {
     const MS_REC: u64 = 16384;
     const MS_PRIVATE: u64 = 1 << 18;
     if hk_syscall::sys_unshare(CLONE_NEWNS) != 0
-        || hk_syscall::sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, 0) != 0
+        || hk_syscall::sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, None) != 0
     {
         return 1;
     }
     let (pid, w) = waiting_child();
     let dir = proc_path(pid, b"");
-    let r = hk_syscall::sys_mount(Some(c"hkflushsrc"), &dir, Some(c"tmpfs"), 0, 0);
+    let r = hk_syscall::sys_mount(Some(c"hkflushsrc"), &dir, Some(c"tmpfs"), 0, None);
     let on = r == 0 && mounted(b" hkflushsrc ");
     sys_kill(pid, SIGKILL);
     let mut ws = 0i32;
@@ -313,7 +313,7 @@ fn drop_dentries() -> R {
     let mp = c"/tmp/dcm";
     hk_syscall::sys_mkdir(c"/tmp", 0o1777);
     hk_syscall::sys_mkdir(mp, 0o755);
-    let mounted = hk_syscall::sys_mount(Some(c"none"), mp, Some(c"ramfs"), 0, 0);
+    let mounted = hk_syscall::sys_mount(Some(c"none"), mp, Some(c"ramfs"), 0, None);
     let me = hk_syscall::sys_getpid();
     let mut fds = [0i64; 120];
     for f in fds.iter_mut() {
@@ -377,7 +377,7 @@ fn umount_freed() -> R {
     hk_syscall::sys_mkdir(mp, 0o755);
     drop_caches2();
     let before = nr_dentry();
-    let r = hk_syscall::sys_mount(Some(c"proc"), mp, Some(c"proc"), 0, 0);
+    let r = hk_syscall::sys_mount(Some(c"proc"), mp, Some(c"proc"), 0, None);
     let mut fds = [0i64; 60];
     for f in fds.iter_mut() {
         *f = sys_open(c"/tmp/dlk/self/status", O_RDONLY, 0);

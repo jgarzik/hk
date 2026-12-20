@@ -11,9 +11,9 @@ use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
     O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PR_GET_DUMPABLE, PR_GET_NAME, PR_SET_DUMPABLE,
-    PR_SET_NAME, sys_chmod, sys_close, sys_dup3, sys_execve, sys_exit, sys_fork, sys_kill,
-    sys_open, sys_pipe2, sys_prctl, sys_ptrace, sys_read, sys_setresgid, sys_setresuid, sys_unlink,
-    sys_wait4, sys_write,
+    PR_SET_NAME, PTRACE_ATTACH, PTRACE_DETACH, sys_chmod, sys_close, sys_dup3, sys_execve,
+    sys_exit, sys_fork, sys_kill, sys_open, sys_pipe2, sys_prctl, sys_ptrace, sys_read,
+    sys_setresgid, sys_setresuid, sys_unlink, sys_wait4, sys_write,
 };
 
 const UID: u32 = 1000;
@@ -82,8 +82,6 @@ fn fail_then_exec() -> ! {
 
 const XONLY: &CStr = c"/tmp/bt2_xonly";
 const READ: &CStr = c"/tmp/bt2_read";
-const PTRACE_ATTACH: i64 = 16;
-const PTRACE_DETACH: i64 = 17;
 const SIGKILL: u32 = 9;
 
 /// Copy `from` to a new file `to` with `mode`

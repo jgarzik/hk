@@ -40,7 +40,7 @@ const S: &CStr = c"/tmp/o2/s";
 
 pub fn run_tests() {
     sys_mkdir(DIR, 0o755);
-    if sys_mount(Some(c"none"), DIR, Some(c"ramfs"), 0, 0) != 0 {
+    if sys_mount(Some(c"none"), DIR, Some(c"ramfs"), 0, None) != 0 {
         report_r(b"OPENAT2_MOUNT", Err((b"mount", -1)));
         return;
     }

@@ -33,13 +33,13 @@ pub fn run_tests() {
     sys_mkdir(c"/tmp", 0o1777);
     sys_mkdir(A, 0o755);
     sys_mkdir(B, 0o755);
-    let m = sys_mount(Some(c"none"), A, Some(c"tmpfs"), 0, 0);
+    let m = sys_mount(Some(c"none"), A, Some(c"tmpfs"), 0, None);
     let m = if m == 0 {
         m
     } else {
-        sys_mount(Some(c"none"), A, Some(c"ramfs"), 0, 0)
+        sys_mount(Some(c"none"), A, Some(c"ramfs"), 0, None)
     };
-    let b = sys_mount(Some(A), B, None, MS_BIND, 0);
+    let b = sys_mount(Some(A), B, None, MS_BIND, None);
     if m == 0 && b == 0 {
         report_step(b"REMOUNT_RO_BUSY", remount_ro_busy());
         report_step(b"REMOUNT_RO_RACE", remount_ro_race());
@@ -53,7 +53,7 @@ pub fn run_tests() {
 }
 
 fn remount(target: &CStr, flags: u64) -> i64 {
-    sys_mount(None, target, None, MS_REMOUNT | flags, 0)
+    sys_mount(None, target, None, MS_REMOUNT | flags, None)
 }
 
 fn rdonly(target: &CStr) -> bool {

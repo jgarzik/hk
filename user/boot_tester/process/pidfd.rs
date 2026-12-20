@@ -34,9 +34,9 @@ use crate::helpers::{linux_at_least, msleep, print, print_num, println};
 use crate::mm::fork_mm::{join, spawn_thread};
 use crate::path::Path;
 use hk_syscall::{
-    CloneArgs, F_DUPFD, F_GETFD, O_NONBLOCK, P_PIDFD, POLLHUP, POLLIN, PollFd, RLIMIT_NOFILE,
-    RLimit, SIGKILL, SigInfo, WEXITED, Zeroable, sys_clone, sys_clone3, sys_close, sys_exit,
-    sys_exit_group, sys_fcntl, sys_fork, sys_getpid, sys_getrlimit, sys_kill, sys_open,
+    CloneArgs, F_DUPFD, F_GETFD, O_NONBLOCK, P_PIDFD, POLLHUP, POLLIN, PTRACE_SEIZE, PollFd,
+    RLIMIT_NOFILE, RLimit, SIGKILL, SigInfo, WEXITED, Zeroable, sys_clone, sys_clone3, sys_close,
+    sys_exit, sys_exit_group, sys_fcntl, sys_fork, sys_getpid, sys_getrlimit, sys_kill, sys_open,
     sys_pidfd_getfd, sys_pidfd_open, sys_pidfd_send_signal, sys_pipe2, sys_poll, sys_ptrace,
     sys_read, sys_rt_sigaction, sys_setrlimit, sys_wait4, sys_waitid, sys_write,
 };
@@ -112,7 +112,6 @@ fn test_pidfd_poll_group() {
 /// becomes readable only once the thread is reaped, and hangs up once
 /// the child is; else the failed step
 fn poll_group() -> i32 {
-    const PTRACE_SEIZE: i64 = 0x4206;
     const WALL: i32 = 0x4000_0000;
     let mut tids = [0i32; 2];
     let mut block = [0i32; 2];

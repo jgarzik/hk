@@ -36,7 +36,7 @@ pub fn run_tests() {
 }
 
 fn bind(src: &CStr, dst: &CStr, flags: u64) -> i64 {
-    sys_mount(Some(src), dst, None, MS_BIND | flags, 0)
+    sys_mount(Some(src), dst, None, MS_BIND | flags, None)
 }
 
 fn touch(p: &CStr) -> bool {
@@ -51,14 +51,15 @@ fn ino(p: &CStr) -> u64 {
 
 /// A private namespace with a ramfs at /tmp/nsl holding files f and g
 fn setup() -> bool {
-    if sys_unshare(CLONE_NEWNS) != 0 || sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, 0) != 0 {
+    if sys_unshare(CLONE_NEWNS) != 0 || sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, None) != 0
+    {
         return false;
     }
     sys_mkdir(c"/tmp", 0o1777);
     for d in [c"/tmp/nsl", c"/tmp/nsl2", c"/tmp/nsl3"] {
         sys_mkdir(d, 0o755);
     }
-    sys_mount(Some(c"none"), c"/tmp/nsl", Some(c"ramfs"), 0, 0) == 0
+    sys_mount(Some(c"none"), c"/tmp/nsl", Some(c"ramfs"), 0, None) == 0
         && touch(c"/tmp/nsl/f")
         && touch(c"/tmp/nsl/g")
 }
@@ -110,7 +111,7 @@ fn loop_child() -> u8 {
     // A recursive bind copies it
     let rbind = bind(c"/tmp/nsl", c"/tmp/nsl3", MS_REC);
     // /tmp/nsl2 a peer of /tmp/nsl: what is mounted in one propagates
-    let shared = sys_mount(None, c"/tmp/nsl", None, MS_SHARED, 0) == 0
+    let shared = sys_mount(None, c"/tmp/nsl", None, MS_SHARED, None) == 0
         && bind(c"/tmp/nsl", c"/tmp/nsl2", 0) == 0;
     let net = ns_link(c"/proc/self/ns/net", b"net");
     let steps = [
@@ -141,7 +142,7 @@ fn proc_in_userns(want: i64) -> bool {
         }
         let r = sys_fork();
         if r == 0 {
-            let got = sys_mount(Some(c"proc"), c"/tmp/rv", Some(c"proc"), 0, 0);
+            let got = sys_mount(Some(c"proc"), c"/tmp/rv", Some(c"proc"), 0, None);
             sys_exit(u64::from(got != want));
         }
         let mut ws = 0;
@@ -154,7 +155,8 @@ fn proc_in_userns(want: i64) -> bool {
 
 /// Child of MOUNT_TOO_REVEALING
 fn reveal_child() -> u8 {
-    if sys_unshare(CLONE_NEWNS) != 0 || sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, 0) != 0 {
+    if sys_unshare(CLONE_NEWNS) != 0 || sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, None) != 0
+    {
         return 100;
     }
     sys_mkdir(c"/tmp", 0o1777);
@@ -162,6 +164,6 @@ fn reveal_child() -> u8 {
     let visible = proc_in_userns(0);
     // A mount over the non-empty /proc/sys, locked in the copy for the
     // new user namespace, hides what a new proc would show
-    let covered = sys_mount(Some(c"none"), c"/proc/sys", Some(c"ramfs"), 0, 0) == 0;
+    let covered = sys_mount(Some(c"none"), c"/proc/sys", Some(c"ramfs"), 0, None) == 0;
     first_bad(&[visible, covered, covered && proc_in_userns(EPERM)])
 }

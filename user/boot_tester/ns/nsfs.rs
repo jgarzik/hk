@@ -34,7 +34,7 @@ use crate::helpers::linux_at_least;
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
-    CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS, Cmd, F_GETFD, Int,
+    CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS, F_GETFD, Int, Ioctl,
     NS_GET_ID, O_CREAT, O_RDONLY, O_WRONLY, Out, UtsName, cmds, sys_close, sys_exit, sys_fork,
     sys_getpid, sys_mkdir, sys_mount, sys_open, sys_pipe, sys_read, sys_sethostname, sys_setns,
     sys_uname, sys_unshare, sys_wait4, sys_write,
@@ -155,12 +155,13 @@ fn pinned_task(up: [i32; 2], down: [i32; 2]) -> i64 {
 /// Child of NSFS_PIN, in a mount namespace of its own
 fn pin_child() -> u8 {
     let none = None;
-    if sys_unshare(CLONE_NEWNS) != 0 || sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, 0) != 0 {
+    if sys_unshare(CLONE_NEWNS) != 0 || sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, None) != 0
+    {
         return 100;
     }
     sys_mkdir(c"/tmp", 0o1777);
     sys_mkdir(c"/tmp/nsfs", 0o755);
-    if sys_mount(Some(c"none"), c"/tmp/nsfs", Some(c"ramfs"), 0, 0) != 0 {
+    if sys_mount(Some(c"none"), c"/tmp/nsfs", Some(c"ramfs"), 0, None) != 0 {
         return 101;
     }
     let f = c"/tmp/nsfs/uts";
@@ -180,7 +181,7 @@ fn pin_child() -> u8 {
     let link = pid_path(b"/proc/", c, b"/ns/uts");
     let inum = ns_link(&link, b"uts");
     let held = sys_open(&link, O_RDONLY, 0);
-    let bound = sys_mount(Some(&link), f, none, MS_BIND, 0);
+    let bound = sys_mount(Some(&link), f, none, MS_BIND, None);
     // The last task in the namespace exits and is reaped
     sys_close(down[1] as u64);
     let mut ws = 0;
@@ -256,7 +257,7 @@ fn pidfd_child() -> u8 {
 
 // SAFETY: numbers and arguments as in Linux include/uapi/linux/nsfs.h
 cmds! {
-    unsafe {
+    unsafe Ioctl {
         NS_GET_USERNS = 0xb701 => Int;
         NS_GET_PARENT = 0xb702 => Int;
         NS_GET_NSTYPE = 0xb703 => Int;
@@ -275,7 +276,7 @@ const EPERM: i64 = -1;
 const ENOTTY: i64 = -25;
 
 /// ioctl(2) on a namespace file with no argument
-fn nsio(fd: i64, cmd: Cmd<Int>) -> i64 {
+fn nsio(fd: i64, cmd: Ioctl<Int>) -> i64 {
     hk_syscall::sys_ioctl(fd as i32, cmd, 0)
 }
 
@@ -298,7 +299,7 @@ fn ioctl_child() -> u8 {
     let pid = sys_open(c"/proc/self/ns/pid", O_RDONLY, 0);
     let u = nsio(uts, NS_GET_USERNS);
     // SAFETY: nsfs has no such command
-    let unknown: Cmd<Int> = unsafe { Cmd::new(0xb7ff) };
+    let unknown: Ioctl<Int> = unsafe { Ioctl::new(0xb7ff) };
     let steps = [
         user != 0 && uts >= 0 && pid >= 0,
         nsio(uts, NS_GET_NSTYPE) == CLONE_NEWUTS as i64,
@@ -395,7 +396,7 @@ fn child_ns_ioctls(user: u64) -> u8 {
 const ENOENT: i64 = -2;
 
 /// An id ioctl's u64 result, or the error
-fn get_id(fd: i64, cmd: Cmd<Out<u64>>) -> Result<u64, i64> {
+fn get_id(fd: i64, cmd: Ioctl<Out<u64>>) -> Result<u64, i64> {
     let mut id = 0u64;
     match hk_syscall::sys_ioctl(fd as i32, cmd, &mut id) {
         0 => Ok(id),
@@ -405,7 +406,7 @@ fn get_id(fd: i64, cmd: Cmd<Out<u64>>) -> Result<u64, i64> {
 
 /// struct mnt_ns_info (size, nr_mounts, mnt_ns_id) an NS_MNT_GET_*
 /// ioctl fills, with its return
-fn mnt_info(fd: i64, cmd: Cmd<Out<[u64; 2]>>) -> (i64, [u32; 2], u64) {
+fn mnt_info(fd: i64, cmd: Ioctl<Out<[u64; 2]>>) -> (i64, [u32; 2], u64) {
     let mut b = [0u64; 2];
     let r = hk_syscall::sys_ioctl(fd as i32, cmd, &mut b);
     (r, [b[0] as u32, (b[0] >> 32) as u32], b[1])
@@ -453,15 +454,15 @@ fn ids_child() -> u8 {
     let (r, [size, nr], id) = mnt_info(mnt, NS_MNT_GET_INFO);
     steps[4] = want(v612, r == 0 && size == 16 && Ok(id) == mid, r);
     // A new mount namespace: a higher id; one more mount, one more counted
-    let new_ok =
-        sys_unshare(CLONE_NEWNS) == 0 && sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, 0) == 0;
+    let new_ok = sys_unshare(CLONE_NEWNS) == 0
+        && sys_mount(None, c"/", None, MS_REC | MS_PRIVATE, None) == 0;
     let mine = open(c"/proc/self/ns/mnt");
     let nid = get_id(mine, NS_GET_MNTNS_ID);
     steps[5] = new_ok && want(v611, nid.is_ok_and(|n| mid.is_ok_and(|m| n > m)), err(nid));
     let (_, [_, nr0], _) = mnt_info(mine, NS_MNT_GET_INFO);
     sys_mkdir(c"/tmp", 0o1777);
     sys_mkdir(c"/tmp/nsid", 0o755);
-    let ramfs = sys_mount(Some(c"none"), c"/tmp/nsid", Some(c"ramfs"), 0, 0) == 0;
+    let ramfs = sys_mount(Some(c"none"), c"/tmp/nsid", Some(c"ramfs"), 0, None) == 0;
     let (r, [_, nr1], _) = mnt_info(mine, NS_MNT_GET_INFO);
     steps[6] = ramfs && want(v612, nr1 == nr0 + 1 && nr > 0, r);
     // Neighbours in id order, each a new descriptor with its info
@@ -527,9 +528,9 @@ fn xlate_child() -> u8 {
     }
     let p = sys_open(&pid_path(b"/proc/", c, b"/ns/pid"), O_RDONLY, 0);
     let uts = sys_open(c"/proc/self/ns/uts", O_RDONLY, 0);
-    let io = |fd: i64, cmd: Cmd<Int>, arg: i64| hk_syscall::sys_ioctl(fd as i32, cmd, arg as u64);
+    let io = |fd: i64, cmd: Ioctl<Int>, arg: i64| hk_syscall::sys_ioctl(fd as i32, cmd, arg as u64);
     let me = sys_getpid();
-    let checks: [(i64, Cmd<Int>, i64, i64); 7] = [
+    let checks: [(i64, Ioctl<Int>, i64, i64); 7] = [
         (p, NS_GET_PID_IN_PIDNS, c, 1),
         (p, NS_GET_TGID_IN_PIDNS, c, 1),
         (p, NS_GET_PID_FROM_PIDNS, 1, c),

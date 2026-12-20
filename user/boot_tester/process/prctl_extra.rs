@@ -14,8 +14,8 @@ use crate::helpers::{print, print_num, println};
 use crate::mm::fork_mm::{join, spawn_thread};
 #[cfg(target_arch = "x86_64")]
 use hk_syscall::{
-    ARCH_GET_CPUID, ARCH_SET_CPUID, Cmd, Int, PR_GET_TSC, PR_SET_TSC, PR_TSC_ENABLE,
-    PR_TSC_SIGSEGV, sys_arch_prctl,
+    ARCH_GET_CPUID, ARCH_SET_CPUID, Int, PR_GET_TSC, PR_SET_TSC, PR_TSC_ENABLE, PR_TSC_SIGSEGV,
+    Prctl, sys_arch_prctl,
 };
 use hk_syscall::{
     PR_GET_CHILD_SUBREAPER, PR_GET_KEEPCAPS, PR_GET_THP_DISABLE, PR_SET_CHILD_SUBREAPER,
@@ -393,7 +393,7 @@ fn test_cpuid_fault() {
     // prctl(48/49) are not CPUID controls on Linux
     for opt in [48, 49] {
         // SAFETY: Linux has no such options
-        let unknown: Cmd<Int> = unsafe { Cmd::new(opt) };
+        let unknown: Prctl<Int> = unsafe { Prctl::new(opt) };
         let ret = sys_prctl(unknown, 0, 0, 0, 0);
         if ret != EINVAL {
             print(b"PRCTL_CPUID:FAIL: prctl(");

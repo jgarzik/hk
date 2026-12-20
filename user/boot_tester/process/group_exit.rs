@@ -15,8 +15,9 @@ use crate::helpers::{linux_at_least, sleep_ms};
 use crate::mm::fork_mm::spawn_thread;
 use core::ffi::CStr;
 use hk_syscall::{
-    P_PID, SigInfo, WEXITED, Zeroable, sys_close, sys_execve, sys_exit, sys_exit_group, sys_fork,
-    sys_kill, sys_pipe2, sys_read, sys_tgkill, sys_wait4, sys_waitid, sys_write,
+    P_PID, PTRACE_SEIZE, SigInfo, WEXITED, Zeroable, sys_close, sys_execve, sys_exit,
+    sys_exit_group, sys_fork, sys_kill, sys_pipe2, sys_read, sys_tgkill, sys_wait4, sys_waitid,
+    sys_write,
 };
 
 const SIGKILL: u32 = 9;
@@ -428,7 +429,6 @@ fn peek_zombie(tid: i64) -> bool {
 /// before the old leader is released; a pid is freed only when no task
 /// uses it in any role)
 fn test_exec_traced_sibling() {
-    const PTRACE_SEIZE: i64 = 0x4206;
     const WALL: i32 = 0x4000_0000;
     let p = pipes();
     let pid = sys_fork();

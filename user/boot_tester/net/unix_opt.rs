@@ -30,7 +30,7 @@ const SCM_CREDENTIALS: i32 = 2;
 const SO_PASSCRED: i32 = 16;
 // SAFETY: numbers and arguments as in Linux include/uapi/linux/sockios.h
 cmds! {
-    unsafe {
+    unsafe Ioctl {
         SIOCUNIXFILE = 0x89E0 => Int;
     }
 }

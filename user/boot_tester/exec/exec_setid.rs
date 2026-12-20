@@ -14,10 +14,11 @@ use core::ffi::CStr;
 use hk_syscall::{
     _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
     PR_GET_DUMPABLE, PR_SET_DUMPABLE, PR_SET_KEEPCAPS, PR_SET_NO_NEW_PRIVS, PR_SET_PDEATHSIG,
-    RLimit, sys_capget, sys_capset, sys_chmod, sys_chown, sys_clone, sys_close, sys_execve,
-    sys_execveat, sys_exit, sys_fork, sys_mkdir, sys_mount, sys_open, sys_personality, sys_pipe2,
-    sys_prctl, sys_ptrace, sys_read, sys_rmdir, sys_setresgid, sys_setresuid, sys_setrlimit,
-    sys_umount2, sys_unlink, sys_unshare, sys_vfork, sys_wait4, sys_write,
+    PTRACE_ATTACH, PTRACE_CONT, PTRACE_TRACEME, RLimit, sys_capget, sys_capset, sys_chmod,
+    sys_chown, sys_clone, sys_close, sys_execve, sys_execveat, sys_exit, sys_fork, sys_mkdir,
+    sys_mount, sys_open, sys_personality, sys_pipe2, sys_prctl, sys_ptrace, sys_read, sys_rmdir,
+    sys_setresgid, sys_setresuid, sys_setrlimit, sys_umount2, sys_unlink, sys_unshare, sys_vfork,
+    sys_wait4, sys_write,
 };
 
 const UID: u32 = 1000;
@@ -30,9 +31,6 @@ const CLONE_NEWNS: u64 = 0x2_0000;
 const SIGCHLD: u64 = 17;
 const SIGTERM: u64 = 15;
 const AT_EMPTY_PATH: i32 = 0x1000;
-const PTRACE_TRACEME: i64 = 0;
-const PTRACE_CONT: i64 = 7;
-const PTRACE_ATTACH: i64 = 16;
 const RLIMIT_STACK: u32 = 3;
 const ADDR_NO_RANDOMIZE: u32 = 0x0004_0000;
 const READ_IMPLIES_EXEC: u32 = 0x0040_0000;
@@ -486,7 +484,7 @@ fn write_script() -> bool {
 }
 
 fn mount(target: &CStr, flags: u64) -> i64 {
-    sys_mount(Some(c"none"), target, Some(c"ramfs"), flags, 0)
+    sys_mount(Some(c"none"), target, Some(c"ramfs"), flags, None)
 }
 
 fn cleanup() {

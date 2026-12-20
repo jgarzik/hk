@@ -3,6 +3,7 @@
 
 use crate::arg::{list_mut, words};
 use crate::buf::Dst;
+use crate::cmd::{ArchPrctl, In, Int, Kind, Out};
 use crate::types::*;
 use core::ffi::CStr;
 
@@ -360,15 +361,25 @@ pub const PR_TSC_SIGSEGV: i32 = 2;
 
 pub const ARCH_SET_GS: i32 = 0x1001;
 
+// SAFETY: numbers and arguments as in Linux
+// arch/x86/include/uapi/asm/ptrace-abi.h (`struct user_regs_struct`)
+crate::cmds! {
+    unsafe Ptrace {
+        PTRACE_GETREGS = 12 => Out<[u64; 27]>;
+        PTRACE_SETREGS = 13 => In<[u64; 27]>;
+    }
+}
+
+// SAFETY: numbers and arguments as in Linux arch/x86/include/uapi/asm/prctl.h
+crate::cmds! {
+    unsafe ArchPrctl {
+        ARCH_GET_FS = 0x1003 => Out<u64>;
+        ARCH_GET_GS = 0x1004 => Out<u64>;
+        ARCH_GET_CPUID = 0x1011 => Int;
+        ARCH_SET_CPUID = 0x1012 => Int;
+    }
+}
 pub const ARCH_SET_FS: i32 = 0x1002;
-
-pub const ARCH_GET_FS: i32 = 0x1003;
-
-pub const ARCH_GET_GS: i32 = 0x1004;
-
-pub const ARCH_GET_CPUID: i32 = 0x1011;
-
-pub const ARCH_SET_CPUID: i32 = 0x1012;
 
 /// `struct stat` (arch/x86/include/uapi/asm/stat.h, x86_64 layout)
 #[repr(C)]
@@ -632,8 +643,19 @@ pub fn sys_select(
 }
 
 #[inline(always)]
-pub fn sys_arch_prctl(code: i32, addr: u64) -> i64 {
-    unsafe { syscall!(SYS_ARCH_PRCTL, code, addr) }
+pub fn sys_arch_prctl<K: Kind>(code: ArchPrctl<K>, arg: K::Arg<'_>) -> i64 {
+    // SAFETY: the argument the code takes (`Cmd::new`)
+    unsafe { syscall!(SYS_ARCH_PRCTL, code.nr(), K::reg(arg)) }
+}
+
+/// arch_prctl(ARCH_SET_FS or ARCH_SET_GS, base)
+///
+/// # Safety
+/// No live code relies on the old base.
+#[inline(always)]
+pub unsafe fn sys_arch_prctl_base(code: i32, base: u64) -> i64 {
+    // SAFETY: the caller's
+    unsafe { syscall!(SYS_ARCH_PRCTL, code, base) }
 }
 
 /// inotify_init(void) - legacy, create inotify instance

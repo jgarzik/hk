@@ -644,7 +644,7 @@ fn protected() {
     mkfile(c"/tmp/dac/prot/m", b"", 0o666, 0);
     mkfile(c"/tmp/dac/plain/o", b"o", 0o666, OTHER);
     let (src, dst) = (c"/tmp/dac/plain/o", c"/tmp/dac/prot/m");
-    sys_mount(Some(src), dst, None, MS_BIND, 0);
+    sys_mount(Some(src), dst, None, MS_BIND, None);
     for (v, name) in [(0u8, &b"DAC_PROTECTED_OFF"[..]), (1, b"DAC_PROTECTED_ON")] {
         if !set_protected(v) {
             print(name);

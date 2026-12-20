@@ -177,6 +177,13 @@ pub struct SigInfo {
     pub _pad: [u8; 128 - 28], // Padding to match Linux size
 }
 
+impl SigInfo {
+    /// `si_addr`, which a fault has in place of `si_pid` and `si_uid`
+    pub fn si_addr(&self) -> u64 {
+        u64::from(self.si_pid.cast_unsigned()) | u64::from(self.si_uid) << 32
+    }
+}
+
 // ============================================================================
 // Stat structures
 // ============================================================================
@@ -769,12 +776,6 @@ pub const IPC_NOWAIT: i32 = 0o4000;
 /// Private key (always create new)
 pub const IPC_PRIVATE: i32 = 0;
 
-/// IPC control commands
-pub const IPC_RMID: i32 = 0;
-pub const IPC_SET: i32 = 1;
-pub const IPC_STAT: i32 = 2;
-pub const IPC_INFO: i32 = 3;
-
 /// `struct ipc64_perm` (include/uapi/asm-generic/ipcbuf.h; same on x86_64/arm64)
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -823,13 +824,8 @@ impl Sembuf {
 /// Semaphore undo on exit
 pub const SEM_UNDO: i16 = 0x1000;
 
-/// Semctl commands
-pub const GETVAL: i32 = 12;
-pub const SETVAL: i32 = 16;
 pub const GETALL: i32 = 13;
 pub const SETALL: i32 = 17;
-pub const GETNCNT: i32 = 14;
-pub const GETZCNT: i32 = 15;
 
 /// Message queue flags
 pub const MSG_NOERROR: i32 = 0o10000;
@@ -1944,50 +1940,12 @@ pub const KEY_SPEC_GROUP_KEYRING: i32 = -6;
 pub const KEY_SPEC_REQKEY_AUTH_KEY: i32 = -7;
 
 // Keyctl commands (KEYCTL_*)
-/// Get keyring ID
-pub const KEYCTL_GET_KEYRING_ID: i32 = 0;
 /// Join session keyring
 pub const KEYCTL_JOIN_SESSION_KEYRING: i32 = 1;
 /// Update key payload
 pub const KEYCTL_UPDATE: i32 = 2;
-/// Revoke key
-pub const KEYCTL_REVOKE: i32 = 3;
-/// Change key ownership
-pub const KEYCTL_CHOWN: i32 = 4;
-/// Set key permissions
-pub const KEYCTL_SETPERM: i32 = 5;
-/// Describe key
-pub const KEYCTL_DESCRIBE: i32 = 6;
-/// Clear keyring contents
-pub const KEYCTL_CLEAR: i32 = 7;
-/// Link key to keyring
-pub const KEYCTL_LINK: i32 = 8;
-/// Unlink key from keyring
-pub const KEYCTL_UNLINK: i32 = 9;
 /// Search keyring tree
 pub const KEYCTL_SEARCH: i32 = 10;
-/// Read key payload
-pub const KEYCTL_READ: i32 = 11;
-/// Instantiate key
-pub const KEYCTL_INSTANTIATE: i32 = 12;
-/// Negate key
-pub const KEYCTL_NEGATE: i32 = 13;
-/// Set key timeout
-pub const KEYCTL_SET_TIMEOUT: i32 = 14;
-/// Assume request_key authority
-pub const KEYCTL_ASSUME_AUTHORITY: i32 = 15;
-/// Get key security label
-pub const KEYCTL_GET_SECURITY: i32 = 17;
-/// Start session management
-pub const KEYCTL_SESSION_TO_PARENT: i32 = 18;
-/// Reject key
-pub const KEYCTL_REJECT: i32 = 19;
-/// Instantiate key with iovec
-pub const KEYCTL_INSTANTIATE_IOV: i32 = 20;
-/// Invalidate key
-pub const KEYCTL_INVALIDATE: i32 = 21;
-/// Get persistent keyring
-pub const KEYCTL_GET_PERSISTENT: i32 = 22;
 
 // Key permission bits
 /// Possessor can view key attributes
@@ -2086,14 +2044,8 @@ pub const SECCOMP_MODE_STRICT: u32 = 1;
 pub const SECCOMP_MODE_FILTER: u32 = 2;
 
 // Seccomp operations (for seccomp syscall)
-/// Set strict mode
-pub const SECCOMP_SET_MODE_STRICT: u32 = 0;
 /// Set filter mode with BPF program
 pub const SECCOMP_SET_MODE_FILTER: u32 = 1;
-/// Check if action is available
-pub const SECCOMP_GET_ACTION_AVAIL: u32 = 2;
-/// Get notification struct sizes
-pub const SECCOMP_GET_NOTIF_SIZES: u32 = 3;
 
 // Seccomp filter flags
 /// Log all non-ALLOW actions
@@ -2151,11 +2103,19 @@ pub struct SockFilter {
 #[derive(Clone, Copy)]
 pub struct SockFprog {
     /// Number of filter instructions
-    pub len: u16,
-    /// Padding
-    _pad: [u8; 6],
+    len: u16,
     /// Pointer to filter array
-    pub filter: *const SockFilter,
+    filter: *const SockFilter,
+}
+
+impl SockFprog {
+    pub fn new(prog: &[SockFilter]) -> Self {
+        assert!(prog.len() <= usize::from(u16::MAX));
+        Self {
+            len: prog.len() as u16,
+            filter: prog.as_ptr(),
+        }
+    }
 }
 
 // Classic BPF instruction classes
@@ -2334,4 +2294,17 @@ pub struct MntIdReq {
 pub struct FOwnerEx {
     pub kind: i32,
     pub pid: i32,
+}
+
+/// `struct ns_id_req`, with room past it for a longer version
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NsIdReq {
+    pub size: u32,
+    pub spare: u32,
+    pub ns_id: u64,
+    pub ns_type: u32,
+    pub spare2: u32,
+    pub user_ns_id: u64,
+    pub more: [u64; 2],
 }

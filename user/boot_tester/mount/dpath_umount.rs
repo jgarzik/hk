@@ -56,7 +56,7 @@ fn mount_vfat(dev: &BlkDev) -> i64 {
         Some(c"vfat"),
         0,
         // A charset every Linux config has (its default may be absent)
-        b"iocharset=cp437\0".as_ptr() as u64,
+        Some(c"iocharset=cp437"),
     )
 }
 
@@ -160,7 +160,7 @@ fn race(t: &mut T, dev: &BlkDev) {
         if round > 1 && !t.eq(b"remount", mount_vfat(dev), 0) {
             break;
         }
-        let r = sys_mount(Some(c"none"), &c, Some(c"ramfs"), 0, 0);
+        let r = sys_mount(Some(c"none"), &c, Some(c"ramfs"), 0, None);
         if !t.eq(b"mount ramfs", r, 0) {
             sys_umount2(DIR, 0);
             break;

@@ -172,7 +172,7 @@ fn test_xattr_space() {
         dir,
         Some(c"tmpfs"),
         0,
-        b"nr_inodes=1024\0".as_ptr() as u64,
+        Some(c"nr_inodes=1024"),
     );
     let fd = sys_open(path, O_RDWR | O_CREAT, 0o644) as i32;
     let val = hk_syscall::sys_mmap(0, VAL as u64, 3, 0x22, -1, 0);

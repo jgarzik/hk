@@ -20,7 +20,7 @@ pub fn run_tests() {
     sys_mkdir(c"/tmp", 0o1777); // hk boots without /tmp
     let mi = c"/tmp/mi";
     sys_mkdir(mi, 0o755);
-    if sys_mount(Some(c"none"), mi, Some(c"ramfs"), 0, 0) != 0 {
+    if sys_mount(Some(c"none"), mi, Some(c"ramfs"), 0, None) != 0 {
         println(b"MOUNTINFO:FAIL mount");
         sys_rmdir(mi);
         return;

@@ -10,12 +10,12 @@
 use crate::harness::pass;
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    FdSet, GETALL, GETVAL, IPC_CREAT, IPC_NOWAIT, IPC_PRIVATE, IPC_RMID, IPC_STAT, IoIn, IoOut,
-    O_NONBLOCK, O_RDONLY, POLLIN, POLLNVAL, POLLOUT, PollFd, SETALL, SETVAL, SYS_MSGRCV,
-    SYS_MSGSND, Sembuf, Semid64Ds, Span, Timespec, Timeval, sys_clock_gettime, sys_close,
-    sys_msgctl, sys_msgget, sys_msgrcv, sys_msgsnd, sys_open, sys_pipe, sys_pipe2, sys_poll,
-    sys_read, sys_select, sys_semctl, sys_semget, sys_semop, sys_semtimedop, sys_sendfile,
-    sys_shmat, sys_shmctl, sys_shmdt, sys_shmget, sys_splice, sys_tee, sys_vmsplice,
+    FdSet, GETALL, IPC_CREAT, IPC_NOWAIT, IPC_PRIVATE, IoIn, IoOut, O_NONBLOCK, O_RDONLY, POLLIN,
+    POLLNVAL, POLLOUT, PollFd, SETALL, SYS_MSGRCV, SYS_MSGSND, SYS_SEMCTL, Sembuf, Semid64Ds, Span,
+    Timespec, Timeval, msg, sem, shm, sys_clock_gettime, sys_close, sys_msgctl, sys_msgget,
+    sys_msgrcv, sys_msgsnd, sys_open, sys_pipe, sys_pipe2, sys_poll, sys_read, sys_select,
+    sys_semctl, sys_semctl_getall, sys_semctl_setall, sys_semget, sys_semop, sys_semtimedop,
+    sys_sendfile, sys_shmat, sys_shmctl, sys_shmdt, sys_shmget, sys_splice, sys_tee, sys_vmsplice,
     sys_vmsplice_read, sys_write, syscall6,
 };
 use hk_syscall::{O_CREAT, O_RDWR, O_TRUNC, sys_pread64, sys_unlink};
@@ -414,7 +414,7 @@ fn test_shmget_create() {
 
     if shmid >= 0 {
         // Clean up
-        sys_shmctl(shmid as i32, IPC_RMID, 0);
+        sys_shmctl(shmid as i32, shm::IPC_RMID, 0);
         println(b" SHMGET_CREATE:OK");
     } else {
         println(b" SHMGET_CREATE:FAIL");
@@ -449,7 +449,7 @@ fn test_shmat_write_read() {
 
     if addr < 0 {
         println(b" SHMAT_RW:FAIL");
-        sys_shmctl(shmid as i32, IPC_RMID, 0);
+        sys_shmctl(shmid as i32, shm::IPC_RMID, 0);
         return;
     }
 
@@ -475,7 +475,7 @@ fn test_shmat_write_read() {
     let dt_ret = sys_shmdt(addr as u64);
 
     // Clean up
-    sys_shmctl(shmid as i32, IPC_RMID, 0);
+    sys_shmctl(shmid as i32, shm::IPC_RMID, 0);
 
     if read_val == 0xDEADBEEF_CAFEBABE && dt_ret == 0 {
         println(b" SHMAT_RW:OK");
@@ -494,7 +494,7 @@ fn test_shmctl_rmid() {
     }
 
     // Remove it
-    let ret = sys_shmctl(shmid as i32, IPC_RMID, 0);
+    let ret = sys_shmctl(shmid as i32, shm::IPC_RMID, 0);
 
     print(b"shmctl(IPC_RMID) returned ");
     print_num(ret);
@@ -520,7 +520,7 @@ fn test_semget_create() {
 
     if semid >= 0 {
         // Clean up
-        sys_semctl(semid as i32, 0, IPC_RMID, 0);
+        sys_semctl(semid as i32, 0, sem::IPC_RMID, 0);
         println(b" SEMGET_CREATE:OK");
     } else {
         println(b" SEMGET_CREATE:FAIL");
@@ -537,23 +537,23 @@ fn test_semctl_setval_getval() {
     }
 
     // Set value to 42
-    let set_ret = sys_semctl(semid as i32, 0, SETVAL, 42);
+    let set_ret = sys_semctl(semid as i32, 0, sem::SETVAL, 42);
     print(b"semctl(SETVAL, 42) returned ");
     print_num(set_ret);
 
     if set_ret < 0 {
-        sys_semctl(semid as i32, 0, IPC_RMID, 0);
+        sys_semctl(semid as i32, 0, sem::IPC_RMID, 0);
         println(b" SEMCTL_VAL:FAIL");
         return;
     }
 
     // Get value back
-    let val = sys_semctl(semid as i32, 0, GETVAL, 0);
+    let val = sys_semctl(semid as i32, 0, sem::GETVAL, 0);
     print(b" semctl(GETVAL) returned ");
     print_num(val);
 
     // Clean up
-    sys_semctl(semid as i32, 0, IPC_RMID, 0);
+    sys_semctl(semid as i32, 0, sem::IPC_RMID, 0);
 
     if val == 42 {
         println(b" SEMCTL_VAL:OK");
@@ -570,8 +570,8 @@ fn test_semctl_ipc_stat() {
         return;
     }
     let mut ds = Semid64Ds::default();
-    let ret = sys_semctl(semid as i32, 0, IPC_STAT, &mut ds as *mut Semid64Ds as u64);
-    sys_semctl(semid as i32, 0, IPC_RMID, 0);
+    let ret = sys_semctl(semid as i32, 0, sem::IPC_STAT, &mut ds);
+    sys_semctl(semid as i32, 0, sem::IPC_RMID, 0);
     let (nsems, mode, ctime) = (ds.sem_nsems, ds.sem_perm.mode, ds.sem_ctime);
     if ret == 0 && nsems == 3 && mode & 0o777 == 0o640 && ctime > 0 {
         pass(b"SEMCTL_IPC_STAT");
@@ -598,7 +598,7 @@ fn test_semop_increment() {
     }
 
     // Set initial value to 5
-    sys_semctl(semid as i32, 0, SETVAL, 5);
+    sys_semctl(semid as i32, 0, sem::SETVAL, 5);
 
     // Increment by 3
     let sop = Sembuf::new(0, 3, 0);
@@ -608,12 +608,12 @@ fn test_semop_increment() {
     print_num(ret);
 
     // Get new value
-    let val = sys_semctl(semid as i32, 0, GETVAL, 0);
+    let val = sys_semctl(semid as i32, 0, sem::GETVAL, 0);
     print(b" new value=");
     print_num(val);
 
     // Clean up
-    sys_semctl(semid as i32, 0, IPC_RMID, 0);
+    sys_semctl(semid as i32, 0, sem::IPC_RMID, 0);
 
     if ret == 0 && val == 8 {
         println(b" SEMOP_INC:OK");
@@ -632,7 +632,7 @@ fn test_semtimedop_timeout() {
     }
 
     // Set initial value to 0
-    sys_semctl(semid as i32, 0, SETVAL, 0);
+    sys_semctl(semid as i32, 0, sem::SETVAL, 0);
 
     // Try to decrement (which would block) with a very short timeout
     // -1 means "decrement by 1" - this will block because value is 0
@@ -648,7 +648,7 @@ fn test_semtimedop_timeout() {
     print_num(ret);
 
     // Clean up
-    sys_semctl(semid as i32, 0, IPC_RMID, 0);
+    sys_semctl(semid as i32, 0, sem::IPC_RMID, 0);
 
     // Should return EAGAIN (-11) because operation couldn't complete in time
     if ret == -11 {
@@ -672,7 +672,7 @@ fn test_msgget_create() {
 
     if msqid >= 0 {
         // Clean up
-        sys_msgctl(msqid as i32, IPC_RMID, 0);
+        sys_msgctl(msqid as i32, msg::IPC_RMID, 0);
         println(b" MSGGET_CREATE:OK");
     } else {
         println(b" MSGGET_CREATE:FAIL");
@@ -710,7 +710,7 @@ fn test_msgsnd_msgrcv() {
     print_num(send_ret);
 
     if send_ret < 0 {
-        sys_msgctl(msqid as i32, IPC_RMID, 0);
+        sys_msgctl(msqid as i32, msg::IPC_RMID, 0);
         println(b" MSGSND_MSGRCV:FAIL");
         return;
     }
@@ -733,7 +733,7 @@ fn test_msgsnd_msgrcv() {
     print_num(recv_ret);
 
     // Clean up
-    sys_msgctl(msqid as i32, IPC_RMID, 0);
+    sys_msgctl(msqid as i32, msg::IPC_RMID, 0);
 
     // Verify the message
     let matches = recv_ret >= 0
@@ -759,7 +759,7 @@ fn test_msgctl_rmid() {
     }
 
     // Remove it
-    let ret = sys_msgctl(msqid as i32, IPC_RMID, 0);
+    let ret = sys_msgctl(msqid as i32, msg::IPC_RMID, 0);
 
     print(b"msgctl(IPC_RMID) returned ");
     print_num(ret);
@@ -1152,15 +1152,21 @@ fn test_semctl_all_efault() {
     }
     let semid = semid as i32;
 
-    let get_bad = sys_semctl(semid, 0, GETALL, BAD_ADDR);
-    let set_bad = sys_semctl(semid, 0, SETALL, BAD_ADDR);
+    let bad = |cmd: i32| {
+        // SAFETY: the kernel refuses its own address
+        unsafe { syscall6(SYS_SEMCTL, semid as u64, 0, cmd as u64, BAD_ADDR, 0, 0) }
+    };
+    let get_bad = bad(GETALL);
+    let set_bad = bad(SETALL);
 
     let vals: [u16; 3] = [7, 8, 9];
-    let set_ok = sys_semctl(semid, 0, SETALL, vals.as_ptr() as u64);
+    // SAFETY: one value for each of the three semaphores
+    let set_ok = unsafe { sys_semctl_setall(semid, &vals) };
     let mut out: [u16; 3] = [0; 3];
-    let get_ok = sys_semctl(semid, 0, GETALL, out.as_mut_ptr() as u64);
-    let rmid = sys_semctl(semid, 0, IPC_RMID, 0);
-    let after = sys_semctl(semid, 0, GETVAL, 0);
+    // SAFETY: room for each of the three semaphores
+    let get_ok = unsafe { sys_semctl_getall(semid, &mut out) };
+    let rmid = sys_semctl(semid, 0, sem::IPC_RMID, 0);
+    let after = sys_semctl(semid, 0, sem::GETVAL, 0);
 
     print(b"semctl GETALL(bad)=");
     print_num(get_bad);
@@ -1259,7 +1265,7 @@ fn test_msgrcv_long_min() {
     let msqid = sys_msgget(IPC_PRIVATE, IPC_CREAT | 0o666) as i32;
     let sent = msqid >= 0 && msg_send(msqid, 7, 4) == 0 && msg_send(msqid, 5, 4) == 0;
     let (r, t) = msg_recv(msqid, 32, i64::MIN);
-    sys_msgctl(msqid, IPC_RMID, 0);
+    sys_msgctl(msqid, msg::IPC_RMID, 0);
     if sent && r == 4 && t == 5 {
         pass(b"MSGRCV_LONG_MIN");
     } else {
@@ -1280,7 +1286,7 @@ fn test_msgrcv_e2big_order() {
         && msg_send(msqid, 1, 4) == 0;
     let (big, _) = msg_recv(msqid, 8, 1);
     let (r, t) = msg_recv(msqid, 32, 0);
-    sys_msgctl(msqid, IPC_RMID, 0);
+    sys_msgctl(msqid, msg::IPC_RMID, 0);
     if sent && big == -7 && r == 4 && t == 2 {
         pass(b"MSGRCV_E2BIG_ORDER");
     } else {
@@ -1310,10 +1316,10 @@ fn test_ipc_size_errno() {
     // SAFETY: the size is refused before anything is written to `m`
     let r = unsafe { syscall6(SYS_MSGRCV, id, at, u64::MAX, 0, nowait, 0) };
     t.eq(b"msgrcv neg", r, EINVAL);
-    sys_msgctl(msqid, IPC_RMID, 0);
+    sys_msgctl(msqid, msg::IPC_RMID, 0);
     let r = hk_syscall::sys_shmget(IPC_PRIVATE, 1usize << 63, IPC_CREAT | 0o600);
     if r >= 0 {
-        sys_shmctl(r as i32, IPC_RMID, 0);
+        sys_shmctl(r as i32, shm::IPC_RMID, 0);
     }
     t.eq(b"shmget huge", r, EINVAL);
     t.done();

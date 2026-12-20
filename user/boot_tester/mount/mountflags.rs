@@ -297,11 +297,11 @@ fn done(name: &[u8], fails: u32) {
 }
 
 fn ramfs(target: &CStr, flags: u64) -> i64 {
-    sys_mount(Some(c"none"), target, Some(c"ramfs"), flags, 0)
+    sys_mount(Some(c"none"), target, Some(c"ramfs"), flags, None)
 }
 
 fn remount(target: &CStr, flags: u64) -> i64 {
-    sys_mount(None, target, None, MS_REMOUNT | flags, 0)
+    sys_mount(None, target, None, MS_REMOUNT | flags, None)
 }
 
 fn st_flags(path: &CStr) -> i64 {
@@ -483,7 +483,7 @@ fn test_sync_nosymfollow() {
     sys_umount2(mp, 0);
     // A second mount of a superblock already mounted (sysfs) leaves its
     // flags alone (Linux applies them to a new superblock only)
-    let r = sys_mount(Some(c"sysfs"), mp, Some(c"sysfs"), MS_SYNCHRONOUS, 0);
+    let r = sys_mount(Some(c"sysfs"), mp, Some(c"sysfs"), MS_SYNCHRONOUS, None);
     f += chk(n, b"sysfs again", r, 0);
     f += chk(n, b"sysfs kept", st_flags(c"/sys") & ST_SYNCHRONOUS, 0);
     sys_umount2(mp, 0);

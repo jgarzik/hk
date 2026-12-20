@@ -7,7 +7,7 @@
 
 use core::ffi::CStr;
 use hk_syscall::{
-    AF_INET, Cmd, Deep, IfReq, MAP_PRIVATE, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, Out, PROT_READ,
+    AF_INET, Deep, IfReq, Ioctl, MAP_PRIVATE, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, Out, PROT_READ,
     SIOCGIFADDR, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFNAME, SIOCSIFADDR, SIOCSIFFLAGS,
     SIOCSIFMTU, SOCK_DGRAM, SOCK_RAW, SYS_IOCTL, cmds, sys_close, sys_exit, sys_fork, sys_ioctl,
     sys_ioctl_deep, sys_mmap, sys_munmap, sys_open, sys_read, sys_socket, sys_unlink, sys_wait4,
@@ -21,7 +21,7 @@ use crate::net::nl::{AF_NETLINK, NETLINK_ROUTE};
 
 // SAFETY: numbers and arguments as in Linux include/uapi/linux/sockios.h
 cmds! {
-    unsafe {
+    unsafe Ioctl {
         SIOCGIFBRDADDR = 0x8919 => Out<IfReq>;
         SIOCADDRT = 0x890B => Deep<[u8; 120]>;
         SIOCDELRT = 0x890C => Deep<[u8; 120]>;
@@ -104,7 +104,7 @@ impl Ifr {
     }
 }
 
-fn ioc(fd: i32, cmd: Cmd<Out<IfReq>>, r: &mut Ifr) -> i64 {
+fn ioc(fd: i32, cmd: Ioctl<Out<IfReq>>, r: &mut Ifr) -> i64 {
     sys_ioctl(fd, cmd, &mut r.0)
 }
 
@@ -241,7 +241,7 @@ fn test_eth_addr(fd: i32, eth: &Ifr) {
     if ioc(fd, SIOCSIFADDR, &mut r) != 0 {
         return fail_why(N, b"SIOCSIFADDR", 0);
     }
-    let get = |cmd: Cmd<Out<IfReq>>| {
+    let get = |cmd: Ioctl<Out<IfReq>>| {
         let mut r = *eth;
         let e = ioc(fd, cmd, &mut r);
         (e, r.sin())

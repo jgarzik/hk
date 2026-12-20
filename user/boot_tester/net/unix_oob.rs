@@ -14,7 +14,7 @@ use crate::net::unix::pair;
 
 // SAFETY: numbers and arguments as in Linux include/uapi/linux/sockios.h
 cmds! {
-    unsafe {
+    unsafe Ioctl {
         SIOCATMARK = 0x8905 => Out<i32>;
     }
 }

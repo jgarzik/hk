@@ -2,6 +2,7 @@
 
 use crate::arch::*;
 use crate::buf::{Dst, Src};
+use crate::cmd::{Get, Int, Keyctl};
 use crate::types::*;
 use core::ffi::CStr;
 
@@ -189,8 +190,39 @@ pub fn sys_request_key(
 ///
 /// Returns operation-specific value on success, or a negative error code.
 #[inline(always)]
-pub fn sys_keyctl(cmd: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
-    unsafe { syscall!(SYS_KEYCTL, cmd, arg2, arg3, arg4, arg5) }
+pub fn sys_keyctl(cmd: Keyctl<Int>, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
+    // SAFETY: the command takes numbers only (`Cmd::new`)
+    unsafe { syscall!(SYS_KEYCTL, cmd.nr(), arg2, arg3, arg4, arg5) }
+}
+
+/// keyctl(KEYCTL_READ or KEYCTL_DESCRIBE, key, buf, len)
+#[inline(always)]
+pub fn sys_keyctl_get(cmd: Keyctl<Get>, key: u64, buf: impl Dst) -> i64 {
+    let (ptr, len) = buf.raw();
+    // SAFETY: `Dst`'s contract covers the memory passed
+    unsafe { syscall!(SYS_KEYCTL, cmd.nr(), key, ptr, len, 0) }
+}
+
+/// keyctl(KEYCTL_UPDATE, key, payload, len)
+#[inline(always)]
+pub fn sys_keyctl_update(key: u64, payload: impl Src) -> i64 {
+    let (ptr, len) = payload.raw();
+    // SAFETY: `Src`'s contract covers the memory passed
+    unsafe { syscall!(SYS_KEYCTL, KEYCTL_UPDATE, key, ptr, len, 0) }
+}
+
+/// keyctl(KEYCTL_JOIN_SESSION_KEYRING, name): an anonymous one for None
+#[inline(always)]
+pub fn sys_keyctl_join(name: Option<&CStr>) -> i64 {
+    // SAFETY: the name is NULL or a C string
+    unsafe { syscall!(SYS_KEYCTL, KEYCTL_JOIN_SESSION_KEYRING, name, 0, 0, 0) }
+}
+
+/// keyctl(KEYCTL_SEARCH, keyring, type, description, dest)
+#[inline(always)]
+pub fn sys_keyctl_search(keyring: u64, key_type: &CStr, desc: &CStr, dest: u64) -> i64 {
+    // SAFETY: both names are C strings
+    unsafe { syscall!(SYS_KEYCTL, KEYCTL_SEARCH, keyring, key_type, desc, dest) }
 }
 
 /// bpf(cmd, attr, size) - BPF syscall
@@ -205,6 +237,11 @@ pub fn sys_keyctl(cmd: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64 {
 /// # Returns
 /// File descriptor or 0 on success, negative error on failure
 #[inline(always)]
-pub fn sys_bpf(cmd: i32, attr: u64, size: u32) -> i64 {
-    unsafe { syscall!(SYS_BPF, cmd, attr, size) }
+///
+/// # Safety
+/// Every address in `attr` is that of live memory as large as the command
+/// and the map make it, unreferenced where the kernel writes.
+pub unsafe fn sys_bpf<T>(cmd: i32, attr: &mut T) -> i64 {
+    // SAFETY: the caller's
+    unsafe { syscall!(SYS_BPF, cmd, attr, size_of::<T>()) }
 }

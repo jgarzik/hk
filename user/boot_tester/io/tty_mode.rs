@@ -26,7 +26,7 @@
 use super::tty::{block_hup_cont, dev_tty, in_child, open_ctty, report};
 use crate::harness::{R, check, report_r};
 use hk_syscall::{
-    CapUserData, CapUserHeader, Cmd, In, Int, O_RDWR, Out, POLLHUP, POLLIN, PollFd, TCSBRK,
+    CapUserData, CapUserHeader, In, Int, Ioctl, O_RDWR, Out, POLLHUP, POLLIN, PollFd, TCSBRK,
     TIOCNOTTY, cmds, sys_capget, sys_capset, sys_close, sys_ioctl, sys_open, sys_poll, sys_read,
     sys_setsid, sys_write,
 };
@@ -35,7 +35,7 @@ const O_NOCTTY: u32 = 0o400;
 // SAFETY: numbers and arguments as in Linux include/uapi/asm-
 // generic/ioctls.h
 cmds! {
-    unsafe {
+    unsafe Ioctl {
         TCGETS = 0x5401 => Out<[u8; T_SIZE]>;
         TCSETS = 0x5402 => In<[u8; T_SIZE]>;
         TCGETA = 0x5405 => Out<[u8; TIO_SIZE]>;
@@ -175,11 +175,11 @@ fn open_console() -> i32 {
     sys_open(c"/dev/console", O_RDWR | O_NOCTTY, 0) as i32
 }
 
-fn get<const N: usize>(fd: i32, cmd: Cmd<Out<[u8; N]>>, b: &mut [u8; N]) -> i64 {
+fn get<const N: usize>(fd: i32, cmd: Ioctl<Out<[u8; N]>>, b: &mut [u8; N]) -> i64 {
     sys_ioctl(fd, cmd, b)
 }
 
-fn set<const N: usize>(fd: i32, cmd: Cmd<In<[u8; N]>>, b: &[u8; N]) -> i64 {
+fn set<const N: usize>(fd: i32, cmd: Ioctl<In<[u8; N]>>, b: &[u8; N]) -> i64 {
     sys_ioctl(fd, cmd, b)
 }
 

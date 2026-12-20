@@ -269,7 +269,7 @@ fn disconnected() -> R {
     }
     let null = None;
     let r = (|| {
-        let m = sys_mount(Some(c"/tmp/pc/a/b"), c"/tmp/pc/m", null, MS_BIND, 0);
+        let m = sys_mount(Some(c"/tmp/pc/a/b"), c"/tmp/pc/m", null, MS_BIND, None);
         want(b"bind", m, 0)?;
         let fd = sys_open(c"/tmp/pc/m/c", O_RDONLY | O_DIRECTORY, 0);
         if fd < 0 {

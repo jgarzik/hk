@@ -26,7 +26,7 @@ use crate::proc::sysctl::{read_file, write_file};
 
 // SAFETY: numbers and arguments as in Linux include/uapi/linux/sockios.h
 cmds! {
-    unsafe {
+    unsafe Ioctl {
         SIOCETHTOOL = 0x8946 => Deep<IfReq>;
     }
 }
