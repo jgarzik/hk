@@ -81,7 +81,6 @@ pub struct HwAddrs {
 mod tests {
     use super::*;
 
-    /// An address stays as long as it has users
     #[test]
     fn list_counts_users() {
         let mut l = HwAddrList::default();

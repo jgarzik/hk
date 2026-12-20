@@ -27,13 +27,10 @@ const PARM_MS_MAX: i64 = 24 * 60 * 60 * 1000;
 /// Linux SKB_TRUESIZE(ETH_FRAME_LEN) on 64-bit: unres_qlen's packet
 /// size (1514 + the aligned sk_buff and skb_shared_info)
 const QLEN_TRUESIZE: i64 = 1514 + 256 + 320;
-/// ms per USER_HZ tick
 const MS_PER_TICK: i64 = 1000 / crate::time::USER_HZ as i64;
 /// Linux HZ of the reference, for proc_dointvec_jiffies's bound
 const HZ: i64 = 1000;
 
-/// The parameters a directory stands for: a device's, or the table's
-/// defaults
 fn parms(t: &Target) -> &NeighParms {
     match t {
         Target::Dev(d) => &d.in_dev().arp_parms,
@@ -144,7 +141,6 @@ fn gc_store(i: usize, v: &[i64]) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// "default" in the initial namespace only
 fn fixed(net: &NetNamespace) -> &'static [(&'static str, bool)] {
     if crate::net::sysctl::is_init(net) {
         &[("default", false)]
