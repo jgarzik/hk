@@ -232,50 +232,50 @@ impl BioEndIo {
     /// `ctx` must remain valid and immutable for `&T` until completion finishes.
     pub unsafe fn from_ref<C: BioRefCb<T>, T: Sync>(ctx: *const T) -> Self {
         /// # Safety
-        /// `data` is the valid `*const T` passed to [`BioEndIo::from_ref`].
+        /// `data` is the valid `*const T` address exposed by [`BioEndIo::from_ref`].
         unsafe fn call_ref<C: BioRefCb<T>, T: Sync>(bio: Box<Bio>, data: usize) {
-            // SAFETY: caller of `from_ref` guarantees `data` points to a live
-            // `T` until this completion returns.
-            let ctx = unsafe { &*(data as *const T) };
+            // SAFETY: caller of `from_ref` guarantees `data` was exposed from
+            // a live `*const T` that remains valid until completion returns.
+            let ctx = unsafe { &*core::ptr::with_exposed_provenance::<T>(data) };
             C::complete(bio, ctx);
         }
         Self {
             func: call_ref::<C, T>,
-            data: ctx.addr(),
+            data: ctx.expose_provenance(),
         }
     }
 
     /// Completion callback taking exclusive ownership of `Box<T>`.
     pub fn from_box<C: BioBoxCb<T>, T: Send>(ctx: Box<T>) -> Self {
         /// # Safety
-        /// `data` is the owned `Box::into_raw` pointer created by
+        /// `data` is the owned `Box::into_raw` address exposed by
         /// [`BioEndIo::from_box`].
         unsafe fn call_box<C: BioBoxCb<T>, T: Send>(bio: Box<Bio>, data: usize) {
             // SAFETY: `from_box` transferred unique ownership via `Box::into_raw`
-            // and `BioEndIo` is non-Copy so this runs at most once.
-            let ctx = unsafe { Box::from_raw(data as *mut T) };
+            // with exposed provenance and `BioEndIo` is non-Copy so this runs once.
+            let ctx = unsafe { Box::from_raw(core::ptr::with_exposed_provenance_mut::<T>(data)) };
             C::complete(bio, ctx);
         }
         Self {
             func: call_box::<C, T>,
-            data: Box::into_raw(ctx).addr(),
+            data: Box::into_raw(ctx).expose_provenance(),
         }
     }
 
     /// Completion callback taking ownership of one `Arc<T>` strong reference.
     pub fn from_arc<C: BioArcCb<T>, T: Send + Sync>(ctx: Arc<T>) -> Self {
         /// # Safety
-        /// `data` is the owned `Arc::into_raw` pointer created by
+        /// `data` is the owned `Arc::into_raw` address exposed by
         /// [`BioEndIo::from_arc`].
         unsafe fn call_arc<C: BioArcCb<T>, T: Send + Sync>(bio: Box<Bio>, data: usize) {
             // SAFETY: `from_arc` transferred one strong reference via
-            // `Arc::into_raw` and `BioEndIo` is non-Copy so this runs once.
-            let ctx = unsafe { Arc::from_raw(data as *const T) };
+            // `Arc::into_raw` with exposed provenance and `BioEndIo` is non-Copy.
+            let ctx = unsafe { Arc::from_raw(core::ptr::with_exposed_provenance::<T>(data)) };
             C::complete(bio, ctx);
         }
         Self {
             func: call_arc::<C, T>,
-            data: Arc::into_raw(ctx).addr(),
+            data: Arc::into_raw(ctx).expose_provenance(),
         }
     }
 

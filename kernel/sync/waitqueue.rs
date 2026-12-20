@@ -160,12 +160,12 @@ impl WaitEntry {
     /// `WaitEntry` can be linked on any `WaitQueue`.
     pub unsafe fn for_handler<T: WaitHandler>(owner: *const T) -> Self {
         fn trampoline<T: WaitHandler>(e: &WaitEntry, mode: WakeMode, key: usize) -> bool {
-            // SAFETY: caller of `for_handler` guarantees `e.data` points to a
-            // live `T` while this entry is linked on a `WaitQueue`.
-            let owner = unsafe { &*(e.data as *const T) };
+            // SAFETY: caller of `for_handler` guarantees `e.data` was exposed
+            // from a live `*const T` while this entry is linked on a `WaitQueue`.
+            let owner = unsafe { &*core::ptr::with_exposed_provenance::<T>(e.data) };
             owner.wake(e, mode, key)
         }
-        Self::with_func(Some(trampoline::<T>), owner.addr())
+        Self::with_func(Some(trampoline::<T>), owner.expose_provenance())
     }
 
     /// Plain numeric data passed to [`WaitEntry::with_func`].

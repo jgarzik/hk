@@ -1758,10 +1758,17 @@ unsafe fn dentry_kill(d: NonNull<Dentry>) -> Option<NonNull<Dentry>> {
     }
     // The parent's reference is ours now; the pointer stays
     let parent = NonNull::new(r.parent_ptr().cast_mut());
+    // End shared borrow `r` before passing raw `d_rcu` pointer so
+    // `call_rcu_box`'s synchronous early-boot fallback never frees behind a
+    // live `&Dentry` or `&RcuHead`.
+    let _ = r;
     // SAFETY: `d` is the leaked `Box<Dentry>` from `DentryRef::new`, `d_rcu`
-    // is embedded in it, and dropping `Dentry` only frees its name and box
-    // (safe in `rcuc/N`).
-    unsafe { crate::sync::rcu::call_rcu_box(&r.d_rcu, d) };
+    // is embedded in it, no reference into `*d` remains live, and dropping
+    // `Dentry` only frees its name and box (safe in `rcuc/N`).
+    unsafe {
+        let rcu = &raw const (*d.as_ptr()).d_rcu;
+        crate::sync::rcu::call_rcu_box(rcu, d);
+    }
     parent
 }
 

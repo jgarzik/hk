@@ -49,6 +49,10 @@ pub const MAX_NR_CONSOLES: usize = 63;
 /// Max bytes processed under one `Vc.draw` hold in `con_write`.
 const CON_WRITE_CHUNK: usize = 512;
 
+/// Private zero-sized token ensuring [`VtGlobal`] can only be constructed by
+/// [`VtGlobal::new`] for the singleton [`CONSOLE_SEM`].
+struct VtGlobalSealed;
+
 /// Global VT control state guarded by [`CONSOLE_SEM`].
 ///
 /// # Invariants
@@ -71,6 +75,7 @@ pub struct VtGlobal {
     /// Shared active-renderer Unicode-to-font map (`GIO_UNIMAP`/`PIO_UNIMAP`,
     /// `None` = default CP437; cleared on renderer takeover).
     pub unimap: Option<Arc<alloc::vec::Vec<(u16, u16)>>>,
+    _sealed: VtGlobalSealed,
 }
 
 impl VtGlobal {
@@ -84,12 +89,14 @@ impl VtGlobal {
             lock_switch: false,
             default_cmap: DEFAULT_PALETTE,
             unimap: None,
+            _sealed: VtGlobalSealed,
         }
     }
 }
 
-// SAFETY: `VtGlobal::new()` is private and called exactly once to construct
-// the singleton `CONSOLE_SEM`, whose `ConsoleSemGuard` enforces exclusive access.
+// SAFETY: `VtGlobal` contains a private `VtGlobalSealed` field and
+// `VtGlobal::new()` is private and called exactly once to construct the
+// singleton `CONSOLE_SEM`, whose `ConsoleSemGuard` enforces exclusive access.
 unsafe impl crate::sync::UniqueOwner for VtGlobal {}
 
 /// IRQ-safe sleeping semaphore protecting VT global state (Linux `console_sem`).
