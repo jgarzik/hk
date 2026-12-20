@@ -497,7 +497,7 @@ fn test_fpu_ctxsw() {
 }
 
 /// The first 64 CPUs this task may run on, as a mask
-fn cpus() -> u64 {
+pub fn cpus() -> u64 {
     let mut m = [0u64; 16];
     if hk_syscall::sys_sched_getaffinity(0, 128, m.as_mut_ptr()) <= 0 {
         return 0;
@@ -506,7 +506,7 @@ fn cpus() -> u64 {
 }
 
 /// Pin this task to the CPUs in `mask`
-fn pin(mask: u64) -> bool {
+pub fn pin(mask: u64) -> bool {
     hk_syscall::sys_sched_setaffinity(0, 8, &mask) == 0
 }
 

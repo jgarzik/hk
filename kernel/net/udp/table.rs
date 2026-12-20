@@ -350,7 +350,7 @@ fn score(s: &UdpSock, net: &NetNamespace, k: &Key, daddr: Ipv4Addr) -> i32 {
         }
         sc += 4;
     }
-    sc
+    sc + i32::from(s.sk.on_incoming_cpu())
 }
 
 /// Linux udp_ehashfn: a keyed hash of the flow, for a reuseport pick

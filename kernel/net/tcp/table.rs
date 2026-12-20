@@ -758,7 +758,11 @@ impl TcpTables {
             {
                 return -1;
             }
-            i32::from(!a.rcv_saddr.is_unspecified()) * 2 + i32::from(dev != 0)
+            // Linux compute_score: the address's hash chain is searched
+            // before INADDR_ANY's, then the device and the CPU count
+            i32::from(!a.rcv_saddr.is_unspecified()) * 4
+                + i32::from(dev != 0)
+                + i32::from(s.sk.on_incoming_cpu())
         };
         let head = self.lhead(port);
         let g = crate::sync::rcu::read_lock();

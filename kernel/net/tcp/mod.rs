@@ -2468,10 +2468,13 @@ pub fn tcp_rcv(mut skb: Box<SkBuff>) {
     let skb = loop {
         match net.tcp.lookup(&t) {
             // A dead request hands the segment back, dropped from ehash
-            Some(Ent::Sk(sk)) => match sk.rcv(skb, t, dev.as_ref()) {
-                Some(again) => skb = again,
-                None => return,
-            },
+            Some(Ent::Sk(sk)) => {
+                sk.sk.incoming_cpu_update();
+                match sk.rcv(skb, t, dev.as_ref()) {
+                    Some(again) => skb = again,
+                    None => return,
+                }
+            }
             // A TIME_WAIT entry consumes it unless it is a new SYN: a
             // listener takes the tuple over, else the entry ACKs it
             // (Linux do_time_wait TCP_TW_SYN)

@@ -137,6 +137,13 @@ const LINGER_ON: u64 = 1 << 63;
 /// The time of a wait without limit (Linux MAX_SCHEDULE_TIMEOUT / HZ)
 const LINGER_MAX: u64 = i64::MAX as u64 / 1000;
 
+/// This CPU's number as SO_INCOMING_CPU gives it; the caller may move
+/// at once (Linux raw_smp_processor_id)
+fn this_cpu() -> i32 {
+    // A CPU number is far below i32::MAX
+    crate::cpu::this_id() as i32
+}
+
 /// Common socket state
 pub struct Sock {
     pub family: u16,
@@ -170,6 +177,10 @@ pub struct Sock {
     bound_dev_if: AtomicU32,
     pub priority: AtomicU32,
     pub mark: AtomicU32,
+    /// SO_INCOMING_CPU: the CPU that last received for it, or the one
+    /// setsockopt named; -1 none (Linux sk_incoming_cpu, WRITE_ONCE /
+    /// READ_ONCE): a hint lookups prefer a socket by
+    incoming_cpu: AtomicI32,
     /// Datagrams dropped on a full receive queue
     pub drops: AtomicU32,
     /// sockfs inode number (0 until the file exists)
@@ -287,6 +298,7 @@ impl Sock {
             bound_dev_if: AtomicU32::new(0),
             priority: AtomicU32::new(0),
             mark: AtomicU32::new(0),
+            incoming_cpu: AtomicI32::new(-1),
             drops: AtomicU32::new(0),
             ino: AtomicU64::new(0),
             mode: AtomicU16::new(super::socket::SOCK_MODE),
@@ -336,6 +348,7 @@ impl Sock {
         s.bound_dev_if.store(p.bound_dev_if(), Ordering::Relaxed);
         s.peek_off
             .store(p.peek_off.load(Ordering::Relaxed), Ordering::Relaxed);
+        s.incoming_cpu_update();
         // Linux sk_clone_lock: accepted child inherits listener's socket filter.
         *s.filter.get_mut() = p.filter.read().clone();
         s
@@ -398,6 +411,32 @@ impl Sock {
         } else {
             self.flags.fetch_and(!f, Ordering::AcqRel);
         }
+    }
+
+    // --- receiving CPU (SO_INCOMING_CPU) ----------------------------------
+
+    pub fn incoming_cpu(&self) -> i32 {
+        self.incoming_cpu.load(Ordering::Relaxed)
+    }
+
+    pub fn set_incoming_cpu(&self, cpu: i32) {
+        self.incoming_cpu.store(cpu, Ordering::Relaxed);
+    }
+
+    /// Its packets come in on this CPU (Linux
+    /// sk_incoming_cpu_update): written only when it changed, so a
+    /// steady flow keeps the cache line shared
+    pub fn incoming_cpu_update(&self) {
+        let cpu = this_cpu();
+        if self.incoming_cpu() != cpu {
+            self.set_incoming_cpu(cpu);
+        }
+    }
+
+    /// It prefers packets of this CPU (Linux compute_score's
+    /// sk_incoming_cpu == raw_smp_processor_id())
+    pub fn on_incoming_cpu(&self) -> bool {
+        self.incoming_cpu() == this_cpu()
     }
 
     // --- peek offset (SO_PEEK_OFF) ---------------------------------------

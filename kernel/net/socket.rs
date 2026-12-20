@@ -209,6 +209,10 @@ pub trait ProtoOps: Send + Sync {
     fn set_peek_off(&self, _val: i32) -> Option<Result<(), KernelError>> {
         None
     }
+    /// SO_INCOMING_CPU write (Linux reuseport_update_incoming_cpu)
+    fn set_incoming_cpu(&self, val: i32) {
+        self.sk().set_incoming_cpu(val);
+    }
     /// The protocol has a `set_peek_off` (Linux: proto_ops.set_peek_off
     /// is not NULL), so getsockopt(SO_PEEK_OFF) reads `Sock.peek_off`
     fn has_set_peek_off(&self) -> bool {
@@ -554,6 +558,7 @@ pub const SO_ATTACH_FILTER: i32 = 26;
 pub const SO_GET_FILTER: i32 = SO_ATTACH_FILTER;
 pub const SO_DETACH_FILTER: i32 = 27;
 pub const SO_DETACH_BPF: i32 = SO_DETACH_FILTER;
+pub const SO_INCOMING_CPU: i32 = 49;
 pub const SO_ATTACH_BPF: i32 = 50;
 pub const SO_TIMESTAMP_OLD: i32 = 29;
 pub const SO_ACCEPTCONN: i32 = 30;
@@ -747,6 +752,7 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
             }
             sk.mark.store(val as u32, Ordering::Release);
         }
+        SO_INCOMING_CPU => s.set_incoming_cpu(val),
         SO_BINDTOIFINDEX => bind_ifindex(sk, val)?,
         SO_PASSPIDFD => {
             unix_only(sk.family)?;
@@ -898,6 +904,7 @@ pub fn sock_getsockopt(s: &dyn ProtoOps, opt: i32) -> Result<OptOut, KernelError
         SO_RCVBUF => int(sk.rcvbuf() as i32),
         SO_PRIORITY => int(sk.priority.load(Ordering::Acquire) as i32),
         SO_MARK => int(sk.mark.load(Ordering::Acquire) as i32),
+        SO_INCOMING_CPU => int(sk.incoming_cpu()),
         SO_RCVLOWAT => int(sk.rcvlowat()),
         SO_SNDLOWAT => int(1),
         SO_BINDTOIFINDEX => int(sk.bound_dev_if() as i32),

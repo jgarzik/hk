@@ -1065,6 +1065,15 @@ impl ProtoOps for UdpSock {
         Some(Ok(()))
     }
 
+    fn set_incoming_cpu(&self, val: i32) {
+        let _g = self.op.lock();
+        if self.reuse.is_none() {
+            return self.sk.set_incoming_cpu(val);
+        }
+        self.reuse
+            .set_incoming_cpu(self, val, &sock_reuseport::lock());
+    }
+
     fn has_set_peek_off(&self) -> bool {
         true
     }
@@ -1164,6 +1173,10 @@ fn queue_rcv_one(net: &crate::net::NetNamespace, s: &UdpSock, mut skb: SkBuff) {
             s.sk.drops.fetch_add(1, Ordering::Relaxed);
             return;
         }
+    }
+    // Linux __udp_queue_rcv_skb: a connected socket follows its flow
+    if !s.inet.get().daddr.is_unspecified() {
+        s.sk.incoming_cpu_update();
     }
     let rmem_min = net.sysctl.udp_rmem_min.load(Ordering::Relaxed) as usize;
     let Err(e) = s.rxq.enqueue(&s.sk, rmem_min, skb) else {

@@ -6,6 +6,7 @@
 
 use hk_syscall::SockAddrIn;
 
+use crate::arch::fpu::{cpus, pin};
 use crate::harness::T;
 use crate::net::sk::*;
 
@@ -15,6 +16,8 @@ pub fn run_tests() {
     test_rehash();
     test_connected();
     test_reuseport_connected();
+    test_incoming_cpu();
+    test_reuseport_cpu();
 }
 
 /// A free port, by a bind and close
@@ -204,5 +207,107 @@ fn test_reuseport_connected() {
         close(fd);
     }
     close(c);
+    t.done();
+}
+
+const SO_INCOMING_CPU: i32 = 49;
+
+fn set_cpu(fd: i32, cpu: i32) -> i64 {
+    setint(fd, SOL_SOCKET, SO_INCOMING_CPU, cpu)
+}
+
+fn get_cpu(fd: i32) -> i64 {
+    i64::from(getint(fd, SOL_SOCKET, SO_INCOMING_CPU).1)
+}
+
+/// SO_INCOMING_CPU: none at first; a connected socket shows the CPU its
+/// datagrams come in on; of two like sockets the one naming the
+/// receiving CPU is preferred (Linux compute_score). Loopback receives
+/// on the sender's CPU.
+fn test_incoming_cpu() {
+    let mut t = T::new(b"UDP_INCOMING_CPU");
+    let all = cpus();
+    let (a, pa) = udp_lo();
+    let (c, pc) = udp_lo();
+    t.eq(b"none", get_cpu(a), -1);
+    t.eq(b"connect", connect(a, LO, pc), 0);
+    for cpu in (0..64).filter(|c| all >> c & 1 != 0).take(4) {
+        t.ok(b"pin", pin(1 << cpu), cpu);
+        send_to(c, &[1], LO, pa, 0);
+        t.eq(b"received", recv1(a), 1);
+        t.eq(b"CPU", get_cpu(a), cpu);
+    }
+    let cpu = all.trailing_zeros() as i32;
+    t.ok(b"pin first", pin(1 << cpu), 0);
+    let p = free_port();
+    let (x, r) = reuse_bind(ANY, p);
+    t.eq(b"bind x", r, 0);
+    let (y, r) = reuse_bind(ANY, p);
+    t.eq(b"bind y", r, 0);
+    for (on, off) in [(x, y), (y, x)] {
+        t.eq(b"name this CPU", set_cpu(on, cpu), 0);
+        t.eq(b"name another", set_cpu(off, cpu + 1), 0);
+        t.eq(b"named", get_cpu(on), i64::from(cpu));
+        send_byte(5, LO, p);
+        t.eq(b"preferred", recv1(on), 5);
+        t.ok(b"other quiet", quiet(off), 0);
+    }
+    pin(all);
+    for fd in [a, c, x, y] {
+        close(fd);
+    }
+    t.done();
+}
+
+/// A SO_REUSEPORT group with a member per CPU: each takes what comes in
+/// on its CPU, whatever the flow (Linux reuseport_select_sock_by_hash);
+/// naming none again, the flow hash spreads them
+fn test_reuseport_cpu() {
+    let mut t = T::new(b"UDP_REUSEPORT_CPU");
+    let all = cpus();
+    let n = (all.count_ones() as usize).min(4);
+    let p = free_port();
+    let mut g = [-1i32; 4];
+    for (i, fd) in g.iter_mut().enumerate() {
+        *fd = udp();
+        setint(*fd, SOL_SOCKET, SO_REUSEPORT, 1);
+        // Half of them name it before they join
+        if i % 2 == 0 {
+            t.eq(b"name", set_cpu(*fd, i as i32), 0);
+        }
+        t.eq(b"join", bind(*fd, LO, p), 0);
+        t.eq(b"name", set_cpu(*fd, i as i32), 0);
+    }
+    for cpu in (0..n).filter(|&c| all >> c & 1 != 0) {
+        t.ok(b"pin", pin(1 << cpu), cpu as i64);
+        for i in 0..8u8 {
+            send_byte(i, LO, p);
+            t.eq(b"its CPU's member", recv1(g[cpu]), i64::from(i));
+        }
+    }
+    pin(all);
+    for &fd in &g {
+        t.eq(b"name none", set_cpu(fd, -1), 0);
+    }
+    for i in 0..64u8 {
+        send_byte(i, LO, p);
+    }
+    let mut got = [0i64; 4];
+    let mut b = [0u8; 8];
+    for (k, &fd) in g.iter().enumerate() {
+        poll1(fd, 1, 200);
+        while recv(fd, &mut b, MSG_DONTWAIT) > 0 {
+            got[k] += 1;
+        }
+    }
+    t.eq(b"all came", got.iter().sum::<i64>(), 64);
+    t.ok(
+        b"spread",
+        got.iter().filter(|&&n| n > 0).count() > 1,
+        got[0],
+    );
+    for fd in g {
+        close(fd);
+    }
     t.done();
 }

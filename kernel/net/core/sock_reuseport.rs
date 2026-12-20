@@ -25,9 +25,10 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 use crate::mm::page_alloc::Gfp;
+use crate::net::socket::ProtoOps;
 use crate::sync::UniqueOwner;
 use crate::sync::rcu::{HasRcuPuts, RcuLockedArc, RcuPuts, RcuReadGuard};
 use crate::sync::spin::{Mutex, MutexGuard};
@@ -76,7 +77,21 @@ pub struct Group<S> {
     members: RcuLockedArc<Members<S>, ReuseLocked>,
     /// A member connected: lookups score the pick (Linux has_conns)
     has_conns: AtomicBool,
+    /// Members with SO_INCOMING_CPU set: while any, a pick prefers the
+    /// receiving CPU's (Linux incoming_cpu); written under
+    /// `REUSEPORT_LOCK`
+    incoming_cpu: AtomicI32,
     rcu: RcuPuts,
+}
+
+impl<S: ProtoOps> Group<S> {
+    /// Count `s` in (`d` = 1) or out (-1) if it names a CPU (Linux
+    /// reuseport_get_incoming_cpu, reuseport_put_incoming_cpu)
+    fn count_cpu(&self, s: &S, d: i32) {
+        if s.sk().incoming_cpu() >= 0 {
+            self.incoming_cpu.fetch_add(d, Ordering::Relaxed);
+        }
+    }
 }
 
 // SAFETY: a field of the item, named for this use only
@@ -105,13 +120,13 @@ fn members<S>(cap: usize) -> Result<Arc<Members<S>>, KernelError> {
 /// A member's group (Linux sk_reuseport_cb), none while in no group
 pub struct ReuseCb<S>(RcuLockedArc<Group<S>, ReuseLocked>);
 
-impl<S: HasRcuPuts + Send + Sync> Default for ReuseCb<S> {
+impl<S: HasRcuPuts + ProtoOps> Default for ReuseCb<S> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<S: HasRcuPuts + Send + Sync> ReuseCb<S> {
+impl<S: HasRcuPuts + ProtoOps> ReuseCb<S> {
     pub const fn new() -> Self {
         Self(RcuLockedArc::none())
     }
@@ -131,6 +146,7 @@ impl<S: HasRcuPuts + Send + Sync> ReuseCb<S> {
             try_arc(Group {
                 members: RcuLockedArc::new(Some(m)),
                 has_conns: AtomicBool::new(false),
+                incoming_cpu: AtomicI32::new(0),
                 rcu: RcuPuts::new(),
             })
         })?;
@@ -175,6 +191,7 @@ impl<S: HasRcuPuts + Send + Sync> ReuseCb<S> {
         m.socks[n].replace(Some(me.clone()), o).defer_put();
         // Readers see the slot filled before the count covers it
         m.n.store(n + 1, Ordering::Release);
+        g.count_cpu(me, 1);
         Ok(())
     }
 
@@ -201,10 +218,24 @@ impl<S: HasRcuPuts + Send + Sync> ReuseCb<S> {
                     m.socks[i].replace(last, o).defer_put();
                 }
                 m.n.store(n - 1, Ordering::Release);
+                g.count_cpu(me, -1);
                 m.socks[n - 1].replace(None, o).defer_put();
             }
         }
         self.0.replace(None, o).defer_put();
+    }
+
+    /// `me` names `cpu` (SO_INCOMING_CPU), its group's count following
+    /// (Linux reuseport_update_incoming_cpu)
+    pub fn set_incoming_cpu(&self, me: &S, cpu: i32, o: &ReuseLocked) {
+        let g = self.0.protected(o);
+        if let Some(g) = g {
+            g.count_cpu(me, -1);
+        }
+        me.sk().set_incoming_cpu(cpu);
+        if let Some(g) = g {
+            g.count_cpu(me, 1);
+        }
     }
 
     /// A member connected (Linux reuseport_has_conns_set)
@@ -218,7 +249,8 @@ impl<S: HasRcuPuts + Send + Sync> ReuseCb<S> {
     /// members (Linux reuseport_select_sock with no program,
     /// reuseport_select_sock_by_hash: from the slot reciprocal_scale
     /// gives over num_socks, the first member `established` rejects
-    /// not); None if in no group or none qualifies (a slot read empty
+    /// not, or with members that name a CPU the first naming this one,
+    /// if any); None if in no group or none qualifies (a slot read empty
     /// mid-leave is skipped)
     pub fn select<'a>(
         &'a self,
@@ -233,10 +265,16 @@ impl<S: HasRcuPuts + Send + Sync> ReuseCb<S> {
             return None;
         }
         let j = ((u64::from(hash) * n as u64) >> 32) as usize;
-        let s = (j..n)
+        let mut it = (j..n)
             .chain(0..j)
             .filter_map(|i| m.socks[i].read(g))
-            .find(|s| !established(s))?;
+            .filter(|s| !established(s));
+        let first = it.next()?;
+        let s = if grp.incoming_cpu.load(Ordering::Relaxed) == 0 || first.sk().on_incoming_cpu() {
+            first
+        } else {
+            it.find(|s| s.sk().on_incoming_cpu()).unwrap_or(first)
+        };
         Some((s, grp.has_conns.load(Ordering::Acquire)))
     }
 }
