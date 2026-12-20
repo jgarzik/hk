@@ -132,9 +132,16 @@ impl InodeOps for TracefsIops {
     }
 
     /// Linux tracefs_permission: the owner brought up to date, then
-    /// generic_permission (an RCU walk's too: atomics only)
+    /// generic_permission. In RCU walk (`MAY_NOT_BLOCK`), refuse child
+    /// inodes so the walk drops to ref-walk before touching `Inode.sb`.
     fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
-        set_owner(inode);
+        if mask & crate::fs::dac::MAY_NOT_BLOCK != 0 {
+            if ti(inode).is_some_and(|t| t.child) {
+                return Err(KernelError::NoChild);
+            }
+        } else {
+            set_owner(inode);
+        }
         crate::fs::dac::generic_permission(cred, inode, mask)
     }
 
@@ -535,6 +542,7 @@ pub static TRACEFS_TYPE: FileSystemType = FileSystemType {
     mount,
     kill_sb,
     file_ops: &TRACEFS_FOPS,
+    owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
 };
