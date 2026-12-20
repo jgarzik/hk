@@ -10,6 +10,7 @@
 //!   promotes the first secondary (clearing `IFA_F_SECONDARY` and updating
 //!   the subnet route's `RTA_PREFSRC`).
 
+use crate::helpers::sleep_ms;
 use core::ffi::CStr;
 use hk_syscall::{
     O_WRONLY, SIOCSIFADDR, SOCK_DGRAM, sys_close, sys_ioctl, sys_open, sys_socket, sys_write,
@@ -306,7 +307,7 @@ fn test_cacheinfo(name: &'static [u8]) -> bool {
                 break;
             }
         }
-        msleep(100);
+        sleep_ms(100);
     }
     t.ok(b"temp deprecated", saw_dep, 0);
     t.ok(b"temp expired", expired, 0);

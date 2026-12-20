@@ -339,13 +339,7 @@ fn now_ms() -> i64 {
     ts.tv_sec * 1000 + ts.tv_nsec / 1_000_000
 }
 
-fn sleep_ms(ms: i64) {
-    let ts = hk_syscall::Timespec {
-        tv_sec: 0,
-        tv_nsec: ms * 1_000_000,
-    };
-    hk_syscall::sys_nanosleep(&ts, None);
-}
+use crate::helpers::sleep_ms;
 
 fn wrlck(fd: i32, cmd: Fcntl<In<Flock>>, start: i64) -> i64 {
     let fl = Flock {

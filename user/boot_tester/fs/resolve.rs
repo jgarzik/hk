@@ -458,7 +458,7 @@ fn cached_symlink(rootfd: i32) -> R {
     let r = sys_symlink(c"etc/passwd", &at(b"freshlink"));
     check(b"symlink", r == 0, r)?;
     // A later clock tick than the links' creation, then each followed
-    crate::helpers::msleep(30);
+    crate::helpers::sleep_ms(30);
     let cases: [(&CStr, u32, Want); 4] = [
         (c"freshlink", 0, At(c"etc/passwd")),
         (c"relsym", 0, At(c"etc/passwd")),

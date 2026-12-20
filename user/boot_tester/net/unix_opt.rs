@@ -17,7 +17,7 @@ use hk_syscall::{
 use hk_syscall::{sys_dup, sys_fchmod, sys_umask};
 
 use crate::harness::T;
-use crate::helpers::msleep;
+use crate::helpers::sleep_ms;
 use crate::net::nl::rxbuf;
 use crate::net::sk::*;
 use crate::net::unix::{pair, send_cmsg};
@@ -369,7 +369,7 @@ fn test_sndtimeo() {
         // Each round empties the queue; the write ends with the last
         let mut got = 0;
         while got < fit + len {
-            msleep(400);
+            sleep_ms(400);
             loop {
                 let r = recv(b, buf, MSG_DONTWAIT);
                 if r == 0 {

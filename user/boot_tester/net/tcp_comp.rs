@@ -76,7 +76,7 @@ fn compress(t: &mut T) {
         return close(l);
     };
     // A slow ACK and an old echo: a long RTT both ways
-    sleep_ms(RTT);
+    sleep_ms(RTT as u64);
     let echo = ts(tsval);
     let seg = |seq: u32, d: &[u8]| {
         peer.send_full((PEER_PORT, pl), seq, iss + 1, ACK, &echo, d);

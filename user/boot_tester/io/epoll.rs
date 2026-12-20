@@ -851,7 +851,7 @@ fn test_epoll_et_two_waiters() {
         }
         let a = et_waiter(epfd);
         let b = et_waiter(epfd);
-        crate::helpers::msleep(50);
+        crate::helpers::sleep_ms(50);
         sys_write(p[1] as u64, b"x");
         let (ca, cb) = (exit_code(a), exit_code(b));
         sys_close(p[0] as u64);

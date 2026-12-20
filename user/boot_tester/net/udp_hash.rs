@@ -197,7 +197,7 @@ fn test_reuseport_connected() {
         if counts.iter().sum::<i64>() >= 48 {
             break;
         }
-        crate::helpers::msleep(10);
+        crate::helpers::sleep_ms(10);
     }
     t.eq(b"all delivered", counts.iter().sum::<i64>(), 48);
     t.eq(b"peer to connected member", counts[0], 16);

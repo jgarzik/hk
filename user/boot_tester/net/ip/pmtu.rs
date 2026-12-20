@@ -1,6 +1,7 @@
 //! Learned path MTUs
 
 use super::*;
+use crate::helpers::sleep_ms;
 use crate::net::rtnl_ack::in_netns;
 use crate::net::sk::{self, bind, close, getint};
 use hk_syscall::IP_MTU;
@@ -39,7 +40,7 @@ fn frag_needed(w: &Wire, mtu: u16) {
         if path_mtu() != before {
             break;
         }
-        msleep(10);
+        sleep_ms(10);
     }
     close(fd);
 }
@@ -136,7 +137,7 @@ fn local(name: &'static [u8]) -> bool {
         if fresh() != 65535 {
             break;
         }
-        msleep(10);
+        sleep_ms(10);
     }
     t.eq(b"after", fresh(), 1400);
     close(fd);

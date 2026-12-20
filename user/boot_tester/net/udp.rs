@@ -278,7 +278,7 @@ fn test_reuseport_group() {
         if counts.iter().sum::<i64>() >= 64 {
             break;
         }
-        crate::helpers::msleep(10);
+        crate::helpers::sleep_ms(10);
     }
     let total: i64 = counts.iter().sum();
     t.eq(b"each once", total, 64);
@@ -624,7 +624,7 @@ fn test_peek_off() {
     send_to(a, b"abcd", LO, pb, 0);
     send_to(a, b"efgh", LO, pb, 0);
     poll1(b, 1, 1000);
-    crate::helpers::msleep(20);
+    crate::helpers::sleep_ms(20);
     let mut buf = [0u8; 2];
     let mut peek = |want: &[u8], t: &mut T| {
         buf.fill(0);

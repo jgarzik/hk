@@ -3,6 +3,9 @@
 //! Each prints `NAME:OK`, or `NAME:FAIL` with what went wrong, on one
 //! line; the gate counts the FAIL lines.
 
+mod isolate;
+pub use isolate::isolated;
+
 use crate::helpers::{print, print_num, println};
 
 /// A failed check: what was checked and the value seen
@@ -150,5 +153,23 @@ impl T {
             print(self.name);
             println(b":OK");
         }
+    }
+}
+
+/// Check the raw wait status of a child expected to exit normally.
+pub fn report_exit(name: &[u8], st: i32, want: i32) {
+    if st & 0x7f == 0 && (st >> 8) & 0xff == want {
+        pass(name);
+    } else {
+        fail_why(name, b"status", i64::from(st));
+    }
+}
+
+/// A first-error accumulator leaves the reason empty on success.
+pub fn report_error(name: &[u8], why: &[u8], detail: i64) {
+    if why.is_empty() {
+        pass(name);
+    } else {
+        fail_why(name, why, detail);
     }
 }

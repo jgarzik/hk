@@ -19,7 +19,7 @@
 //! Before Linux 6.9 PIDFD_THREAD is EINVAL: the checks are skipped.
 
 use crate::harness::fail_num;
-use crate::helpers::{linux_at_least, msleep, print, println, skip};
+use crate::helpers::{linux_at_least, print, println, skip, sleep_ms};
 use crate::thread::Thread;
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use hk_syscall::SigAction;
@@ -129,7 +129,7 @@ fn reaped(fd: i64) -> i64 {
     let mut r = send(fd, 0);
     let mut n = 0;
     while r == 0 && n < 2000 {
-        msleep(1);
+        sleep_ms(1);
         r = send(fd, 0);
         n += 1;
     }

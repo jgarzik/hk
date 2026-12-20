@@ -4,6 +4,7 @@
 use super::forward::{FAR, ME2, Router, conf};
 use super::input::{arp, has_ll};
 use super::*;
+use crate::helpers::sleep_ms;
 use crate::net::neigh_nl;
 use crate::net::rtnl_ack::in_netns;
 use crate::net::sk::{self, bind, close};
@@ -128,7 +129,7 @@ fn accept(name: &'static [u8]) -> bool {
     let tell = |w: &Wire, op, ip, tip| {
         let p = arp(op, 1, PEER_MAC, ip, PEER_MAC, tip);
         w.put(BCAST, PEER_MAC, ETH_P_ARP, &p);
-        msleep(50);
+        sleep_ms(50);
     };
     for (i, (mode, near, far)) in [
         (b"0\n", false, false),
@@ -171,7 +172,7 @@ fn drop_garp(name: &'static [u8]) -> bool {
     let garp = arp(REQUEST, 1, b, ip, [0; 6], ip);
     t.ok(b"on", conf(b"ip0", b"drop_gratuitous_arp", b"1\n"), 0);
     w.put(BCAST, b, ETH_P_ARP, &garp);
-    msleep(100);
+    sleep_ms(100);
     t.ok(b"dropped", has_ll(&mut w, ip, a), 0);
     t.ok(b"off", conf(b"ip0", b"drop_gratuitous_arp", b"0\n"), 0);
     w.put(BCAST, b, ETH_P_ARP, &garp);

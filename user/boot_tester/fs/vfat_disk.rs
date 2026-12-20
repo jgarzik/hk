@@ -1051,7 +1051,7 @@ fn dirty_expire(dev: &CStr) {
         // only, the inode stays dirty
         sys_sync_file_range(fd as i32, 0, 0, 7);
         sys_pwrite64(fd as i32, b"y", 0);
-        crate::helpers::msleep(100);
+        crate::helpers::sleep_ms(100);
         got = disk_size(dev, short);
         if got == 1 {
             break;

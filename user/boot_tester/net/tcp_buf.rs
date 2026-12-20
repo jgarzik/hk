@@ -296,7 +296,7 @@ fn test_max_orphans() {
             aborted = true;
             break;
         }
-        crate::helpers::msleep(50);
+        crate::helpers::sleep_ms(50);
     }
     write_file(MAX_ORPHANS, &old[..n as usize]);
     t.ok(b"aborted", aborted, abort_on_memory() - before);
@@ -351,14 +351,14 @@ fn tw_refused() -> u64 {
     }
     let s = accept(l);
     close(c);
-    crate::helpers::msleep(50);
+    crate::helpers::sleep_ms(50);
     close(s);
     for _ in 0..100 {
         if ovf() > before {
             close(l);
             return 0;
         }
-        crate::helpers::msleep(20);
+        crate::helpers::sleep_ms(20);
     }
     3
 }
@@ -415,7 +415,7 @@ fn fw2_entry() -> u64 {
             seen = true;
             break;
         }
-        crate::helpers::msleep(10);
+        crate::helpers::sleep_ms(10);
     }
     if !seen {
         return 2;
@@ -443,7 +443,7 @@ fn fw2_entry() -> u64 {
             closed = true;
             break;
         }
-        crate::helpers::msleep(10);
+        crate::helpers::sleep_ms(10);
     }
     if !closed {
         return 4;
@@ -482,7 +482,7 @@ fn test_peek_off() {
                 break;
             }
             setint(s, SO_PEEK_OFF, 0);
-            crate::helpers::msleep(10);
+            crate::helpers::sleep_ms(10);
         }
         setint(s, SO_PEEK_OFF, 0);
         let get = |flags: i32, n: usize| {

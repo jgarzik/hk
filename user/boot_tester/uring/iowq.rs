@@ -23,7 +23,7 @@ use super::Ring;
 use super::dio::Buf;
 use super::wait::now_ms;
 use crate::harness::{R, check, report_r};
-use crate::helpers::{msleep, read_file};
+use crate::helpers::{read_file, sleep_ms};
 use core::ffi::CStr;
 use hk_syscall::GeteventsArg;
 use hk_syscall::Space;
@@ -70,7 +70,7 @@ fn pipe() -> Result<(i32, i32), (&'static [u8], i64)> {
 fn writer(fd: i32, ms: u64, data: &'static [u8]) -> Result<i64, (&'static [u8], i64)> {
     let pid = sys_fork();
     if pid == 0 {
-        msleep(ms);
+        sleep_ms(ms);
         sys_write(fd as u64, data);
         sys_exit(0);
     }
@@ -78,10 +78,7 @@ fn writer(fd: i32, ms: u64, data: &'static [u8]) -> Result<i64, (&'static [u8], 
     Ok(pid)
 }
 
-fn reap(pid: i64) {
-    let mut st = 0;
-    sys_wait4(pid, Some(&mut st), 0, None);
-}
+use crate::helpers::wait_child;
 
 /// Wait up to 2 s for `n` CQEs
 fn wait(r: &Ring, n: u32) -> i64 {
@@ -119,7 +116,7 @@ fn punt_pipe() -> R {
         let early = r.pop();
         let n = wait(&r, 1);
         let c = r.pop();
-        reap(pid);
+        wait_child(pid);
         check(b"enter blocked (ms)", dt < 200, dt)?;
         check(b"cqe before the write", early.is_none(), 0)?;
         check(b"wait", n == 0, n)?;
@@ -162,7 +159,7 @@ fn async_child(rd: i32, wr: i32) -> u64 {
     if r.enter(1, 0, 0) != 1 {
         return 2;
     }
-    msleep(100);
+    sleep_ms(100);
     let during = threads();
     sys_write(wr as u64, b"x");
     if wait(&r, 1) != 0 {
@@ -218,10 +215,10 @@ fn punt_exit() -> R {
             if sys_wait4(pid, Some(&mut st), 1, None) == pid {
                 return check(b"child status", st >> 8 == 0, i64::from(st >> 8));
             }
-            msleep(10);
+            sleep_ms(10);
         }
         sys_kill(pid, 9);
-        reap(pid);
+        wait_child(pid);
         check(b"child never exited", false, 0)
     })();
     sys_close(rd as u64);
@@ -245,7 +242,7 @@ fn drain() -> R {
         let dt = submit_timed(&r, 2)?;
         let early = r.pop();
         let n = wait(&r, 2);
-        reap(pid);
+        wait_child(pid);
         check(b"enter blocked (ms)", dt < 200, dt)?;
         check(b"cqe before the write", early.is_none(), 0)?;
         check(b"wait", n == 0, n)?;
@@ -282,7 +279,7 @@ fn link() -> R {
         let pid = writer(wr, 300, b"z")?;
         let dt = submit_timed(&r, 2)?;
         let n = wait(&r, 2);
-        reap(pid);
+        wait_child(pid);
         check(b"enter blocked (ms)", dt < 200, dt)?;
         check(b"wait", n == 0, n)?;
         let a = r.pop().ok_or((&b"no first cqe"[..], 0))?;

@@ -45,7 +45,7 @@ use core::ffi::CStr;
 use core::sync::atomic::{AtomicI64, Ordering};
 use hk_syscall::{SA_RESTORER, SigAction, Timespec};
 
-use crate::helpers::{msleep, print, print_num, println};
+use crate::helpers::{print, print_num, println, sleep_ms};
 use crate::io::nonblock::{on_sig, sigaction};
 use hk_syscall::{
     AF_INET, AF_UNIX, F_GETFL, F_GETOWN, F_GETOWN_EX, F_SETFL, F_SETOWN, F_SETOWN_EX, F_SETSIG,
@@ -336,7 +336,7 @@ fn proc_pending(pid: i64, sig: u32) -> Option<bool> {
 /// process has SIGIO pending (exit 1; 0 not, 2 unknown), then signal
 /// the reading thread
 fn kick_reader() -> i32 {
-    msleep(150);
+    sleep_ms(150);
     let r = match proc_pending(sys_getppid(), SIGIO) {
         Some(true) => 1,
         Some(false) => 0,

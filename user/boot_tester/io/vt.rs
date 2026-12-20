@@ -388,13 +388,7 @@ fn install_vt_sig(sig: u32, handler: extern "C" fn(i32)) {
     let _ = sys_rt_sigaction(sig, Some(&a), None);
 }
 
-fn sleep_ms(ms: i64) {
-    let ts = Timespec {
-        tv_sec: ms / 1000,
-        tv_nsec: (ms % 1000) * 1_000_000,
-    };
-    let _ = sys_nanosleep(&ts, None);
-}
+use crate::helpers::sleep_ms;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

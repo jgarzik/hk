@@ -11,7 +11,7 @@
 //!   256 pages), so the margins allow it.
 
 use crate::harness::T;
-use crate::helpers::msleep;
+use crate::helpers::sleep_ms;
 use crate::net::sk::*;
 use crate::proc::sysctl::{read_file, write_file};
 use core::ffi::CStr;
@@ -101,7 +101,7 @@ fn udp_mem_at_least(want: i64) -> i64 {
         if m >= want {
             return m;
         }
-        msleep(10);
+        sleep_ms(10);
     }
     udp_mem()
 }

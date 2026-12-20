@@ -24,7 +24,7 @@ use hk_syscall::{
 };
 
 use crate::harness::{T, fail_num, pass};
-use crate::helpers::{host_mode, loopback_up, msleep, println, read_file, skip};
+use crate::helpers::{host_mode, loopback_up, println, read_file, skip, sleep_ms};
 use crate::net::sk::*;
 use crate::net::tcp_xfer::{accept, listener, set_timeo, wait_child};
 use crate::ns::pid_path;
@@ -279,7 +279,7 @@ fn settle(done: impl Fn(&Mib, &Mib) -> bool) -> Option<(Mib, Mib)> {
         if done(&s.0, &s.1) {
             return Some(s);
         }
-        msleep(10);
+        sleep_ms(10);
     }
     snap()
 }

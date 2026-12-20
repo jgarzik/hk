@@ -174,7 +174,7 @@ fn poll() -> R {
         let c = Ctx::new(8)?;
         let rd = Iocb::poll(p[0], POLLIN, 1);
         c.submit1(&rd)?;
-        crate::helpers::msleep(50);
+        crate::helpers::sleep_ms(50);
         check(b"not ready", c.ready() == 0, i64::from(c.ready()))?;
         sys_write(p[1] as u64, b"x");
         let mut ev = [IoEvent::default(); 1];

@@ -2,8 +2,7 @@
 //! buffer (Linux MAX_RW_COUNT is INT_MAX & PAGE_MASK), and many tasks
 //! blocked in big reads at once must not exhaust kernel memory.
 
-use crate::helpers::msleep;
-use crate::helpers::{print, print_num, println};
+use crate::helpers::sleep_ms;
 use crate::mm::mm_life::{SI_FREERAM, SI_TOTALRAM, exhaust_ok, sysinfo_ram};
 use core::ffi::CStr;
 use hk_syscall::Anon;
@@ -26,18 +25,7 @@ pub fn run_tests() {
     test_blocked_reads();
 }
 
-fn verdict(name: &[u8], why: &[u8], got: i64) {
-    print(name);
-    if why.is_empty() {
-        println(b":OK");
-        return;
-    }
-    print(b":FAIL ");
-    print(why);
-    print(b" got ");
-    print_num(got);
-    println(b"");
-}
+use crate::harness::report_error;
 
 /// More ramfs data than the page cache keeps of evictable pages (hk
 /// caps those at 4MB): ramfs pages can never be evicted, so they must
@@ -46,7 +34,7 @@ fn test_ramfs_pages() {
     const N: &[u8] = b"BIGIO_RAMFS_PAGES";
     let fd = sys_open(c"/ramfs_big", O_CREAT | O_RDWR | O_TRUNC, 0o644);
     if fd < 0 {
-        return verdict(N, b"open", fd);
+        return report_error(N, b"open", fd);
     }
     let n = write_mb(fd, 8);
     let small = sys_open(c"/ramfs_small", O_CREAT | O_RDWR | O_TRUNC, 0o644);
@@ -60,15 +48,15 @@ fn test_ramfs_pages() {
     sys_unlink(c"/ramfs_big");
     sys_unlink(c"/ramfs_small");
     if n != 8 * MB as i64 {
-        return verdict(N, b"big write", n);
+        return report_error(N, b"big write", n);
     }
     if w != 2 || r != 2 || &b != b"ok" {
-        return verdict(N, b"small file", w * 10 + r);
+        return report_error(N, b"small file", w * 10 + r);
     }
     if tail != 1 || last[0] != 0x5a {
-        return verdict(N, b"big file tail", tail);
+        return report_error(N, b"big file tail", tail);
     }
-    verdict(N, b"", 0);
+    report_error(N, b"", 0);
 }
 
 /// Write `mb` MB of 0x5a in 16KB chunks: bytes written, or the first
@@ -145,7 +133,7 @@ fn test_ramfs_unlink() {
         3 => b"memory grew",
         _ => b"child",
     };
-    verdict(b"BIGIO_RAMFS_UNLINK", why, i64::from(st));
+    report_error(b"BIGIO_RAMFS_UNLINK", why, i64::from(st));
 }
 
 /// Filling the root fails cleanly with ENOSPC (the rootfs tmpfs is
@@ -212,7 +200,7 @@ fn test_ramfs_full() {
         5 => b"space not reusable",
         _ => b"child",
     };
-    verdict(b"BIGIO_RAMFS_FULL", why, i64::from(st));
+    report_error(b"BIGIO_RAMFS_FULL", why, i64::from(st));
 }
 
 /// Run `f` in a child process and wait for it
@@ -236,7 +224,7 @@ fn test_file() {
     const NAME: &[u8] = b"BIGIO_FILE";
     let len = 768 * 1024;
     let (Ok(mut w), Ok(mut r)) = (Anon::new(len), Anon::new(len)) else {
-        return verdict(NAME, b"mmap", -1);
+        return report_error(NAME, b"mmap", -1);
     };
     let (w, r) = (w.bytes_mut(0, len), r.bytes_mut(0, len));
     for (i, b) in w.iter_mut().enumerate() {
@@ -248,8 +236,8 @@ fn test_file() {
     sys_close(fd as u64);
     sys_unlink(path);
     match why {
-        Ok(()) => verdict(NAME, b"", 0),
-        Err((w, got)) => verdict(NAME, w, got),
+        Ok(()) => report_error(NAME, b"", 0),
+        Err((w, got)) => report_error(NAME, w, got),
     }
 }
 
@@ -287,15 +275,15 @@ fn test_null() {
     const NAME: &[u8] = b"BIGIO_NULL";
     let len = 3 * MB / 2;
     let Ok(w) = Anon::new(len) else {
-        return verdict(NAME, b"mmap", -1);
+        return report_error(NAME, b"mmap", -1);
     };
     let fd = sys_open(c"/dev/null", O_RDWR, 0);
     let n = sys_write(fd as u64, w.bytes(0, len));
     sys_close(fd as u64);
     if n == len as i64 {
-        verdict(NAME, b"", 0)
+        report_error(NAME, b"", 0)
     } else {
-        verdict(NAME, b"write", n)
+        report_error(NAME, b"write", n)
     }
 }
 
@@ -306,7 +294,7 @@ fn test_pipe() {
     const LEN: usize = 300 * 1024;
     let mut fds = [0i32; 2];
     if sys_pipe(&mut fds) != 0 {
-        return verdict(NAME, b"pipe", -1);
+        return report_error(NAME, b"pipe", -1);
     }
     let pid = sys_fork();
     if pid == 0 {
@@ -340,13 +328,13 @@ fn test_pipe() {
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);
     if got != LEN {
-        verdict(NAME, b"bytes", got as i64)
+        report_error(NAME, b"bytes", got as i64)
     } else if let Some(i) = bad {
-        verdict(NAME, b"data", i as i64)
+        report_error(NAME, b"data", i as i64)
     } else if st != 0 {
-        verdict(NAME, b"writer status", i64::from(st))
+        report_error(NAME, b"writer status", i64::from(st))
     } else {
-        verdict(NAME, b"", 0)
+        report_error(NAME, b"", 0)
     }
 }
 
@@ -359,7 +347,7 @@ fn test_blocked_reads() {
     let mut pids = [0i64; N];
     for i in 0..N {
         if sys_pipe(&mut pipes[i]) != 0 {
-            return verdict(NAME, b"pipe", i as i64);
+            return report_error(NAME, b"pipe", i as i64);
         }
         let pid = sys_fork();
         if pid == 0 {
@@ -373,7 +361,7 @@ fn test_blocked_reads() {
         pids[i] = pid;
         sys_close(pipes[i][0] as u64);
     }
-    msleep(200);
+    sleep_ms(200);
     for p in &pipes {
         sys_write(p[1] as u64, b"x");
         sys_close(p[1] as u64);
@@ -386,8 +374,8 @@ fn test_blocked_reads() {
         }
     }
     if failed == 0 {
-        verdict(NAME, b"", 0)
+        report_error(NAME, b"", 0)
     } else {
-        verdict(NAME, b"readers failed", failed)
+        report_error(NAME, b"readers failed", failed)
     }
 }

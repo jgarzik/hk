@@ -40,8 +40,8 @@ use hk_syscall::{
     F_SETFL, IoIn, O_APPEND, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC, SIGPIPE, SYS_VMSPLICE, Span,
     Timespec, sys_close, sys_copy_file_range, sys_exit, sys_fcntl, sys_fork, sys_lseek,
     sys_nanosleep, sys_open, sys_pipe2, sys_pread64, sys_pwrite64, sys_read, sys_rt_sigaction,
-    sys_sendfile, sys_socketpair, sys_splice, sys_tee, sys_unlink, sys_vmsplice, sys_wait4,
-    sys_write, syscall6,
+    sys_sendfile, sys_socketpair, sys_splice, sys_tee, sys_unlink, sys_vmsplice, sys_write,
+    syscall6,
 };
 
 const SRC: &CStr = c"/splice_src";
@@ -313,10 +313,7 @@ fn later(fd: i32, drain: bool) -> i64 {
     pid
 }
 
-fn reap(pid: i64) {
-    let mut st = 0;
-    sys_wait4(pid, Some(&mut st), 0, None);
-}
+use crate::helpers::wait_child;
 
 /// A pipe whose buffer is full (page writes until EAGAIN)
 fn full_pipe() -> [i32; 2] {
@@ -340,14 +337,14 @@ fn splice_wait() {
     let out = file(DST, b"", 0);
     let pid = later(p[1], false);
     t.eq(b"pipe->file", sys_splice(p[0], None, out, None, 16, 0), 2);
-    reap(pid);
+    wait_child(pid);
     let q = pipe();
     let pid = later(p[1], false);
     t.eq(b"pipe->pipe", sys_splice(p[0], None, q[1], None, 16, 0), 2);
-    reap(pid);
+    wait_child(pid);
     let pid = later(p[1], false);
     t.eq(b"tee", sys_tee(p[0], q[1], 16, 0), 2);
-    reap(pid);
+    wait_child(pid);
     // Nonblocking on the empty pipe (its writer still open): EAGAIN; the
     // other way round, from `q` with no writer once drained: 0
     let mut buf = [0u8; 16];
@@ -370,7 +367,7 @@ fn splice_wait() {
     let f = full_pipe();
     let pid = later(f[0], true);
     t.eq(b"file->pipe", sys_splice(src, None, f[1], None, 16, 0), 16);
-    reap(pid);
+    wait_child(pid);
     // No reader: EPIPE
     close(f[0]);
     sigpipe(SigAction::IGN);
@@ -406,7 +403,7 @@ fn vmsplice_wait() {
     let f = full_pipe();
     let pid = later(f[0], true);
     t.eq(b"full", sys_vmsplice(f[1], &iov(16), 0), 16);
-    reap(pid);
+    wait_child(pid);
     // Full again; one page read frees one buffer, too few for 16 bytes
     // on two pages
     let mut page = [0u8; 4096];

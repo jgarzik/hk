@@ -59,7 +59,7 @@ fn test_transparent() {
         if got.0 >= 0 {
             break;
         }
-        crate::net::nl::msleep(10);
+        crate::helpers::sleep_ms(10);
     }
     t.ok(b"from foreign", got.0 == 2 && got.1 == FOREIGN, got.0);
     close(u);

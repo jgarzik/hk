@@ -8,7 +8,7 @@
 
 use crate::fs::open_flags::fdinfo_flags;
 use crate::harness::{R, check, report_r};
-use crate::helpers::{msleep, reap};
+use crate::helpers::{reap, sleep_ms};
 use crate::net::sk::recv_msg;
 use crate::net::unix::{got_fds, send_fds};
 use crate::path::Path;
@@ -317,7 +317,7 @@ fn fifo() -> R {
         if sys_wait4(pid, Some(&mut st), 1, None) == pid {
             return check(b"child", st == 0, i64::from(st >> 8));
         }
-        msleep(10);
+        sleep_ms(10);
     }
     reap(pid);
     Err((b"open blocked", 0))

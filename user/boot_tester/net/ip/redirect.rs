@@ -1,5 +1,6 @@
 //! ICMP redirects: what a router sends, what a host believes
 
+use crate::helpers::sleep_ms;
 use hk_syscall::{AF_INET, SOCK_NONBLOCK, SOCK_STREAM, sys_socket};
 
 use super::forward::{Router, conf, next_icmp};
@@ -147,7 +148,7 @@ fn goes_to(w: &Wire, fd: i32, mac: [u8; 6]) -> bool {
         if mac_to(w, fd, FAR) == mac {
             return true;
         }
-        msleep(10);
+        sleep_ms(10);
     }
     false
 }
@@ -191,7 +192,7 @@ fn refused(name: &'static [u8]) -> bool {
         (b"unknown code", R1, R2, 4),
     ] {
         redirect(&w, from, gw, code, port);
-        msleep(30);
+        sleep_ms(30);
         t.ok(what, mac_to(&w, fd, FAR) == R1_MAC, 0);
     }
     // A host takes none only when both say so
@@ -199,7 +200,7 @@ fn refused(name: &'static [u8]) -> bool {
         conf(b"all", b"accept_redirects", all);
         conf(b"ip0", b"accept_redirects", dev);
         redirect(&w, R1, R2, 1, port);
-        msleep(50);
+        sleep_ms(50);
         t.ok(b"accept_redirects", mac_to(&w, fd, FAR) == want, 0);
     }
     // A router only when both say so
@@ -207,7 +208,7 @@ fn refused(name: &'static [u8]) -> bool {
     crate::proc::sysctl::write_file(flush, b"1\n");
     conf(b"ip0", b"forwarding", b"1\n");
     redirect(&w, R1, R2, 1, port);
-    msleep(50);
+    sleep_ms(50);
     t.ok(b"router", mac_to(&w, fd, FAR) == R1_MAC, 0);
     close(fd);
     !t.failed()
@@ -225,10 +226,10 @@ fn secure(name: &'static [u8]) -> bool {
         conf(d, b"secure_redirects", b"1\n");
     }
     redirect(&w, R1, [10, 98, 0, 1], 1, port);
-    msleep(50);
+    sleep_ms(50);
     t.ok(b"elsewhere", mac_to(&w, fd, FAR) == R1_MAC, 0);
     redirect(&w, R1, R2, 1, port);
-    msleep(50);
+    sleep_ms(50);
     t.ok(b"no gateway", mac_to(&w, fd, FAR) == R1_MAC, 0);
     let oif = w.host;
     let a = route(&mut w.nl, true, [0; 4], 0, R2, oif, NLM_F_CREATE);

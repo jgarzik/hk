@@ -16,6 +16,7 @@
 //! - NL_NETNS_ADDR_EXIT: namespaces with addresses, created and left
 //!   many times, leave none of them local in the initial namespace
 
+use crate::helpers::sleep_ms;
 use crate::net::sk::no_opt;
 use hk_syscall::Anon;
 use hk_syscall::{
@@ -540,7 +541,7 @@ fn link_wait(nl: &mut Nl, index: u32, f: &dyn Fn(&Link) -> bool) -> Option<Link>
         if last.as_ref().is_some_and(f) {
             return last;
         }
-        msleep(100);
+        sleep_ms(100);
     }
     last
 }
@@ -1434,7 +1435,7 @@ fn test_dead_receiver() {
     let pid = sys_fork();
     if pid == 0 {
         // Holds the last reference once the parent closed its copy
-        msleep(300);
+        sleep_ms(300);
         sys_close(rx as u64);
         sys_exit(0);
     }

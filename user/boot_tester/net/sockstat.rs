@@ -21,7 +21,7 @@ use hk_syscall::{
 };
 
 use crate::harness::{T, fail_num, pass};
-use crate::helpers::{host_mode, loopback_up, msleep, println, read_file, skip};
+use crate::helpers::{host_mode, loopback_up, println, read_file, skip, sleep_ms};
 use crate::net::sk::*;
 use crate::net::tcp_xfer::{accept, listener, wait_child};
 
@@ -142,7 +142,7 @@ fn settle(f: impl Fn(&Stat) -> bool) -> Option<Stat> {
         if f(&s) {
             return Some(s);
         }
-        msleep(10);
+        sleep_ms(10);
     }
     Stat::read()
 }

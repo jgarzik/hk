@@ -148,7 +148,7 @@ fn test_datagram() {
             seen = buf[20..32] == want;
             break;
         }
-        crate::net::nl::msleep(10);
+        crate::helpers::sleep_ms(10);
     }
     t.ok(b"header", seen, 0);
     let mut ctl = [0u8; 128];
@@ -194,7 +194,7 @@ fn test_echo() {
             }
             continue;
         }
-        crate::net::nl::msleep(10);
+        crate::helpers::sleep_ms(10);
     }
     let want = [
         IPOPT_RR, 15, 16, 127, 0, 0, 1, 127, 0, 0, 1, 127, 0, 0, 1, 0,

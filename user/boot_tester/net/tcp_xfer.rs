@@ -12,7 +12,7 @@ use hk_syscall::{
 };
 
 use crate::harness::T;
-use crate::helpers::msleep;
+use crate::helpers::sleep_ms;
 use crate::net::sk::*;
 
 /// slirp guestfwd echo service (tools/qemu-net.sh)
@@ -171,7 +171,7 @@ fn test_slow_reader() {
     }
     let s = accept(l);
     set_timeo(s, 60_000);
-    msleep(400);
+    sleep_ms(400);
     // Little got through while nobody read
     let mut q = 0i32;
     hk_syscall::sys_ioctl(s, FIONREAD, &mut q);
@@ -204,7 +204,7 @@ fn test_waitall() {
         let mut buf = [0u8; 16384];
         let mut off = 0;
         for _ in 0..3 {
-            msleep(100);
+            sleep_ms(100);
             let end = off + 50_000;
             while off < end {
                 let n = (end - off).min(buf.len());
@@ -217,9 +217,9 @@ fn test_waitall() {
                 off += n;
             }
         }
-        msleep(100);
+        sleep_ms(100);
         send(c, b"xyz", 0);
-        msleep(200);
+        sleep_ms(200);
         sys_exit(0);
     }
     let s = accept(l);

@@ -18,7 +18,8 @@ use hk_syscall::{
 
 use crate::harness::T;
 use crate::helpers::println;
-use crate::net::nl::{Nl, msleep, set_link_up};
+use crate::helpers::sleep_ms;
+use crate::net::nl::{Nl, set_link_up};
 use crate::net::packet::{
     AF_PACKET, ETH_P_ALL, ETH_P_TEST, PACKET_HOST, Sll, ifindex, pbind, psock, sendto_ll,
     test_frame,
@@ -121,7 +122,7 @@ fn wait_user(vm: &Space, f: u64, ver: i32, ms: u64) -> bool {
         if status(vm, f, ver) & TP_STATUS_USER != 0 {
             return true;
         }
-        msleep(10);
+        sleep_ms(10);
     }
     false
 }
@@ -439,7 +440,7 @@ fn test_full(lo: i32) {
         sendto_ll(tx, test_frame(&mut buf, i, 60), &to, 20);
     }
     t.ok(b"filled", wait_user(&vm, f(3), TPACKET_V2, 3000), 0);
-    msleep(100);
+    sleep_ms(100);
     for i in 0..4u64 {
         t.eq(
             b"no losing",
@@ -728,7 +729,7 @@ fn wait_block(vm: &Space, b: u64, ms: u64) -> bool {
         if rd32(vm, b + 8) & 1 != 0 {
             return true;
         }
-        msleep(10);
+        sleep_ms(10);
     }
     false
 }

@@ -13,10 +13,10 @@ use hk_syscall::{SockFilter, bpf_jump, bpf_stmt};
 use hk_syscall::{
     AF_INET, AF_UNIX, BPF_PROG_LOAD, BPF_PROG_TYPE_SOCKET_FILTER, PACKET_FANOUT, SO_ATTACH_BPF,
     SO_ATTACH_FILTER, SO_DETACH_FILTER, SO_LOCK_FILTER, SO_RXQ_OVFL, SOCK_DGRAM, SOCK_NONBLOCK,
-    SOCK_RAW, SOCK_STREAM, SOL_SOCKET, Timespec, sys_accept, sys_accept4, sys_bind, sys_bpf,
-    sys_close, sys_connect, sys_exit, sys_fork, sys_getsockname, sys_listen, sys_nanosleep,
-    sys_recv, sys_recvmsg, sys_rename, sys_send, sys_sendto, sys_setresuid, sys_setsockopt,
-    sys_socket, sys_socketpair, sys_unlink, sys_wait4,
+    SOCK_RAW, SOCK_STREAM, SOL_SOCKET, sys_accept, sys_accept4, sys_bind, sys_bpf, sys_close,
+    sys_connect, sys_exit, sys_fork, sys_getsockname, sys_listen, sys_recv, sys_recvmsg,
+    sys_rename, sys_send, sys_sendto, sys_setresuid, sys_setsockopt, sys_socket, sys_socketpair,
+    sys_unlink, sys_wait4,
 };
 
 use crate::harness::T;
@@ -138,13 +138,7 @@ fn bound_port(fd: i32) -> u16 {
     u16::from_be_bytes([sa[2], sa[3]])
 }
 
-fn sleep_ms(ms: u64) {
-    let ts = Timespec {
-        tv_sec: (ms / 1000) as i64,
-        tv_nsec: ((ms % 1000) * 1_000_000) as i64,
-    };
-    let _ = sys_nanosleep(&ts, None);
-}
+use crate::helpers::sleep_ms;
 
 fn close_fd(fd: i32) {
     if fd >= 0 {

@@ -19,8 +19,9 @@ use hk_syscall::{
 use hk_syscall::{SockFilter, SockFprog, sys_attach_filter};
 
 use crate::harness::{T, fail_num, pass};
+use crate::helpers::sleep_ms;
 use crate::helpers::{host_mode, loopback_up, println, skip};
-use crate::net::nl::{Nl, addr as nl_addr, msleep, net_setup_eth0};
+use crate::net::nl::{Nl, addr as nl_addr, net_setup_eth0};
 use crate::net::sk::*;
 use crate::net::tcp_xfer::{accept, listener, pat, set_timeo};
 
@@ -266,7 +267,7 @@ fn netdev_down(lo: i32) {
     t.ok(b"rehooked", find(fd, &mut buf, 2000, &ours).is_some(), 0);
     let pid = sys_fork();
     if pid == 0 {
-        msleep(200);
+        sleep_ms(200);
         sys_exit(if set_lo(false) == 0 { 0 } else { 1 });
     }
     let tv: [i64; 2] = [5, 0];
@@ -603,7 +604,7 @@ fn test_rcvbuf(lo: i32) {
     for i in 0..N {
         send(tx, test_frame(&mut f, i as u8, 1000), 0);
     }
-    msleep(200);
+    sleep_ms(200);
     let mut got = 0;
     let mut buf = [0u8; 1100];
     while recv(rx, &mut buf, MSG_DONTWAIT) > 0 {

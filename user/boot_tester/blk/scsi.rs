@@ -18,7 +18,7 @@ use hk_syscall::{
 
 use super::ahci::{SG_DXFER_NONE, ahci_disk, load_ahci, path, sg_exec, unload_ahci, with_ahci};
 use crate::harness::{R, check};
-use crate::helpers::{host_mode, msleep, read_file};
+use crate::helpers::{host_mode, read_file, sleep_ms};
 use crate::path::Path;
 use crate::proc::sysfs::each_entry;
 
@@ -64,7 +64,7 @@ impl<const N: usize> Crew<N> {
                     return -1;
                 }
                 left -= 1;
-                msleep(10);
+                sleep_ms(10);
             }
             if bad == 0 {
                 bad = i64::from(st);

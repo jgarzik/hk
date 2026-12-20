@@ -12,7 +12,7 @@ use hk_syscall::{
 use hk_syscall::{MAP_ANONYMOUS, MAP_SHARED, Map, PROT_READ, PROT_WRITE};
 
 use crate::harness::T;
-use crate::helpers::msleep;
+use crate::helpers::sleep_ms;
 use crate::net::sk::*;
 use crate::net::tcp_xfer::{accept, set_timeo, wait_child};
 
@@ -124,7 +124,7 @@ fn stuck_client(l: i32) -> i32 {
     let t0 = now_ms();
     while send(c, &buf, MSG_DONTWAIT) > 0 && now_ms() - t0 < 5000 {}
     // Let the window close (the last segments reach the peer)
-    msleep(50);
+    sleep_ms(50);
     let lg = [1i32, LINGER_S];
     hk_syscall::sys_setsockopt(c, SO_LINGER, &lg);
     c
@@ -148,7 +148,7 @@ fn sibling(go: i32) -> i64 {
     }
     let mut b = [0u8; 1];
     sys_read(go as u64, &mut b);
-    msleep(300);
+    sleep_ms(300);
     let t0 = now_ms();
     for _ in 0..50 {
         let fd = sys_fcntl(go, F_DUPFD, 0);
@@ -284,7 +284,7 @@ fn test_linger_not_orphan() {
     let mut b = [0u8; 1];
     sys_read(p[0] as u64, &mut b);
     let before = orphans();
-    msleep(500);
+    sleep_ms(500);
     // Others may end meanwhile
     let during = orphans();
     t.ok(b"sockstat", before >= 0, before);

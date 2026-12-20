@@ -88,13 +88,7 @@ fn now_ms() -> u64 {
     ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
 }
 
-fn sleep_ms(ms: u64) {
-    let req = Timespec {
-        tv_sec: (ms / 1000) as i64,
-        tv_nsec: ((ms % 1000) * 1_000_000) as i64,
-    };
-    sys_nanosleep(&req, None);
-}
+use crate::helpers::sleep_ms;
 
 /// Handler bookkeeping (per process: each forked child has its own copy)
 static HANDLER_RUNS: AtomicU32 = AtomicU32::new(0);

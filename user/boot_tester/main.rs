@@ -10,7 +10,8 @@ pub mod arch;
 pub mod blk;
 pub mod exec;
 pub mod fs;
-pub mod harness;
+mod harness;
+use harness::isolated;
 pub mod helpers;
 pub mod io;
 pub mod ipc;
@@ -74,6 +75,11 @@ pub unsafe extern "C" fn _start() -> ! {
 }
 
 extern "C" fn rust_start() -> ! {
+    // The suite mounts filesystems, manipulates devices and powers off the VM.
+    if sys_getpid() != 1 {
+        println(b"boot_tester requires PID 1");
+        sys_exit_group(1);
+    }
     init_host_mode();
 
     println(b"=== hk Boot Tester ===");
@@ -96,10 +102,6 @@ extern "C" fn rust_start() -> ! {
         print(b"Host mode: ");
         print_num(i64::from(fail_count()));
         println(b" failed checks"); // must not itself contain "FAIL"
-        // Not init (run directly on a host): report via exit status
-        if sys_getpid() != 1 {
-            sys_exit_group(u64::from(fail_count() != 0));
-        }
     }
 
     // Shutdown the system via ACPI S5, the console drained first
@@ -119,52 +121,6 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     helpers::print_panic(info);
     sys_exit(1);
 }
-
-/// Run a test group in a child process: boot_tester is init, and a
-/// group that crashes must show up as a FAIL, never kill init
-fn isolated(name: &[u8], f: fn()) {
-    use hk_syscall::{sys_exit, sys_fork, sys_wait4};
-    let before = helpers::fail_count();
-    let pid = sys_fork();
-    if pid < 0 {
-        group_fail(name, b"fork", pid);
-        return;
-    }
-    if pid == 0 {
-        f();
-        sys_exit(u64::from((helpers::fail_count() - before).min(255)));
-    }
-    let mut st = 0i32;
-    let r = loop {
-        let r = sys_wait4(pid, Some(&mut st), 0, None);
-        if r != EINTR {
-            break r;
-        }
-    };
-    if r != pid {
-        group_fail(name, b"wait4", r);
-        return;
-    }
-    helpers::add_fails(((st >> 8) & 0xff) as u32);
-    if st & 0x7f != 0 {
-        helpers::print(name);
-        helpers::print(b"_GROUP:FAIL killed by signal ");
-        helpers::print_num(i64::from(st & 0x7f));
-        helpers::println(b"");
-    }
-}
-
-/// NAME_GROUP:FAIL what N: the group could not run or be waited for
-fn group_fail(name: &[u8], what: &[u8], r: i64) {
-    helpers::print(name);
-    helpers::print(b"_GROUP:FAIL ");
-    helpers::print(what);
-    helpers::print(b" ");
-    helpers::print_num(r);
-    helpers::println(b"");
-}
-
-const EINTR: i64 = -4;
 
 /// Run all test categories in order
 pub fn run_all_tests() {

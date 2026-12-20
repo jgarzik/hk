@@ -2,6 +2,7 @@
 //! ndo_set_rx_mode): packet sockets' unicast and multicast memberships,
 //! and what the filter of the machine's network card lets through
 
+use crate::helpers::sleep_ms;
 use hk_syscall::{
     Opt, PACKET_ADD_MEMBERSHIP as ADD, PACKET_DROP_MEMBERSHIP as DROP, sys_close, sys_setsockopt,
 };
@@ -121,7 +122,7 @@ impl Asker {
             match r {
                 None => return -1,
                 Some(_) if b[..6] == me => return 1,
-                Some(_) => msleep(20),
+                Some(_) => sleep_ms(20),
             }
         }
         0
@@ -162,7 +163,7 @@ fn filter(idx: u32) {
         t.eq(what, a.answered(me, 5), 1);
         t.eq(what, member(rx, DROP, idx, ty, addr), 0);
         // Linux may set the filter from a work item
-        msleep(100);
+        sleep_ms(100);
     }
     t.eq(b"at the end", a.answered(uc, 1), 0);
     sys_close(rx as u64);

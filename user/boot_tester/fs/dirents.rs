@@ -7,7 +7,7 @@
 //! GETDENTS_COUNT_U32: count is an unsigned int, so 2^32 + 8 is a count
 //! of 8 (too small: EINVAL) and 2^32 + 4096 one of 4096
 
-use crate::helpers::{print, print_num, println};
+use crate::helpers::{print, println};
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
@@ -56,7 +56,7 @@ fn check_legacy() {
     const N: usize = 40;
     let dir = c"/tmp/gdl";
     if sys_mkdir(&join(dir, b""), 0o755) != 0 {
-        return verdict(NAME, b"mkdir", -1);
+        return report_error(NAME, b"mkdir", -1);
     }
     for i in 0..N {
         let fd = sys_open(&join(dir, &fname(i)), O_CREAT | O_WRONLY, 0o644);
@@ -68,8 +68,8 @@ fn check_legacy() {
     }
     sys_rmdir(&join(dir, b""));
     match why {
-        Ok(()) => verdict(NAME, b"", 0),
-        Err((w, got)) => verdict(NAME, w, got),
+        Ok(()) => report_error(NAME, b"", 0),
+        Err((w, got)) => report_error(NAME, w, got),
     }
 }
 
@@ -131,7 +131,7 @@ fn check_utf8() {
     let target = c"\xc3\xbc\xe2\x86\x92";
     let fd = sys_open(file, O_CREAT | O_WRONLY, 0o644);
     if fd < 0 {
-        return verdict(NAME, b"open", fd);
+        return report_error(NAME, b"open", fd);
     }
     sys_close(fd as u64);
     let why: &[u8] = if sys_symlink(target, link) != 0 {
@@ -150,7 +150,7 @@ fn check_utf8() {
     };
     sys_unlink(link);
     sys_unlink(file);
-    verdict(NAME, why, 0);
+    report_error(NAME, why, 0);
 }
 
 /// Names are any bytes but '/' and NUL, valid UTF-8 or not (Linux
@@ -160,7 +160,7 @@ fn check_nonutf8() {
     const NAME: &[u8] = b"PATH_NONUTF8";
     let dir: &CStr = c"/tmp/n\xff";
     if sys_mkdir(dir, 0o755) != 0 {
-        return verdict(NAME, b"mkdir", -1);
+        return report_error(NAME, b"mkdir", -1);
     }
     let why = nonutf8_ops();
     sys_chdir(c"/");
@@ -169,8 +169,8 @@ fn check_nonutf8() {
     sys_unlink(c"/tmp/n\xff/l");
     sys_rmdir(dir);
     match why {
-        Ok(()) => verdict(NAME, b"", 0),
-        Err((w, got)) => verdict(NAME, w, got),
+        Ok(()) => report_error(NAME, b"", 0),
+        Err((w, got)) => report_error(NAME, w, got),
     }
 }
 
@@ -232,18 +232,7 @@ fn listed(dir: &CStr, name: &[u8]) -> bool {
     found
 }
 
-fn verdict(name: &[u8], why: &[u8], got: i64) {
-    print(name);
-    if why.is_empty() {
-        println(b":OK");
-        return;
-    }
-    print(b":FAIL ");
-    print(why);
-    print(b" got ");
-    print_num(got);
-    println(b"");
-}
+use crate::harness::report_error;
 
 /// Read all entries of `fd` with `bufsz`-byte calls, `f(name, d_off)`
 /// per entry. Returns the number of entries, or the failing errno.
@@ -332,12 +321,12 @@ pub fn check_dir(prefix: &CStr, name: &[u8], n: usize) {
     let dir = &*join(prefix, b"gdt");
     let r = sys_mkdir(&join(dir, b""), 0o755);
     if r != 0 {
-        return verdict(name, b"mkdir", r);
+        return report_error(name, b"mkdir", r);
     }
     for i in 0..n {
         let fd = sys_open(&join(dir, &fname(i)), O_CREAT | O_WRONLY, 0o644);
         if fd < 0 {
-            return verdict(name, b"create", fd);
+            return report_error(name, b"create", fd);
         }
         sys_close(fd as u64);
     }
@@ -348,8 +337,8 @@ pub fn check_dir(prefix: &CStr, name: &[u8], n: usize) {
     }
     sys_rmdir(&join(dir, b""));
     match why {
-        Ok(()) => verdict(name, b"", 0),
-        Err((w, got)) => verdict(name, w, got),
+        Ok(()) => report_error(name, b"", 0),
+        Err((w, got)) => report_error(name, w, got),
     }
 }
 
@@ -449,7 +438,7 @@ fn check_fd(fd: i64, dir: &CStr, n: usize) -> Result<(), (&'static [u8], i64)> {
 fn check_proc() {
     let fd = sys_open(c"/proc", O_RDONLY | O_DIRECTORY, 0);
     if fd < 0 {
-        return verdict(b"GETDENTS_PROC", b"open", fd);
+        return report_error(b"GETDENTS_PROC", b"open", fd);
     }
     let mut names = [[0u8; 16]; 256];
     let mut lens = [0usize; 256];
@@ -469,9 +458,9 @@ fn check_proc() {
     sys_close(fd as u64);
     let has = |s: &[u8]| (0..cnt).any(|j| lens[j] == s.len() && names[j][..s.len()] == *s);
     if r < 0 {
-        verdict(b"GETDENTS_PROC", b"walk", r);
+        report_error(b"GETDENTS_PROC", b"walk", r);
     } else if dup != 0 {
-        verdict(b"GETDENTS_PROC", b"duplicates", dup);
+        report_error(b"GETDENTS_PROC", b"duplicates", dup);
     } else if !has(b"self") || !has(b"1") {
         print(b"/proc:");
         for j in 0..cnt {
@@ -479,8 +468,8 @@ fn check_proc() {
             print(&names[j][..lens[j]]);
         }
         println(b"");
-        verdict(b"GETDENTS_PROC", b"missing self/1", cnt as i64);
+        report_error(b"GETDENTS_PROC", b"missing self/1", cnt as i64);
     } else {
-        verdict(b"GETDENTS_PROC", b"", 0);
+        report_error(b"GETDENTS_PROC", b"", 0);
     }
 }

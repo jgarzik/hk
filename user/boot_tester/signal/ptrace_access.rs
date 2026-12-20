@@ -28,10 +28,10 @@ const UID: u32 = 1000;
 static SECRET: [u8; 8] = *b"hksecret";
 
 pub fn run_tests() {
-    report(b"PTRACE_ACCESS_SAME_UID", in_prober(own_child, 1), 0);
-    report(b"PTRACE_ACCESS_NONDUMPABLE", in_prober(own_child, 0), 1);
-    report(b"PTRACE_ACCESS_OTHER_UID", other_uid(), 1);
-    report(b"PTRACE_ATTACH_OWN_GROUP", in_prober(own_group, 0), 0);
+    report_exit(b"PTRACE_ACCESS_SAME_UID", in_prober(own_child, 1), 0);
+    report_exit(b"PTRACE_ACCESS_NONDUMPABLE", in_prober(own_child, 0), 1);
+    report_exit(b"PTRACE_ACCESS_OTHER_UID", other_uid(), 1);
+    report_exit(b"PTRACE_ATTACH_OWN_GROUP", in_prober(own_group, 0), 0);
     kcmp_pidfd_perm();
 }
 
@@ -114,14 +114,7 @@ fn own_group(_: u64) -> u64 {
     }
 }
 
-fn report(name: &[u8], st: i32, want: i32) {
-    print(name);
-    if st & 0x7f == 0 && (st >> 8) & 0xff == want {
-        println(b":OK");
-    } else {
-        fail_num(b":FAIL status ", i64::from(st));
-    }
-}
+use crate::harness::report_exit;
 
 /// Become uid `uid` (gid 1000) for good
 fn drop_to(uid: u32) {

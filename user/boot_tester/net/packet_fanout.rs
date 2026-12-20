@@ -14,7 +14,7 @@ use hk_syscall::{
 
 use crate::harness::T;
 use crate::helpers::println;
-use crate::net::nl::msleep;
+use crate::helpers::sleep_ms;
 use crate::net::packet::{ETH_P_TEST, Sll, ifindex, pbind, psock, sendto_ll, test_frame};
 use crate::net::sk::*;
 
@@ -77,7 +77,7 @@ fn burst(lo: i32, n: usize, len: usize) {
         );
     }
     close(tx);
-    msleep(200);
+    sleep_ms(200);
 }
 
 /// Frames queued on `fd`, drained
@@ -304,7 +304,7 @@ fn test_defrag(lo: i32) {
             let len = fragment(off, n, more, &mut f);
             sendto_ll(tx, &f[..len], &Sll::new(ETH_P_IP, lo), 20);
         }
-        msleep(100);
+        sleep_ms(100);
         let (mut b, mut got) = ([0u8; 256], 0);
         loop {
             let n = recv(rx, &mut b, MSG_DONTWAIT);

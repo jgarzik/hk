@@ -254,13 +254,7 @@ fn ucred(pid: i32, uid: u32, gid: u32) -> [u8; 12] {
     b
 }
 
-fn msleep(ms: u64) {
-    let ts = hk_syscall::Timespec {
-        tv_sec: 0,
-        tv_nsec: (ms * 1_000_000) as i64,
-    };
-    hk_syscall::sys_nanosleep(&ts, None);
-}
+use crate::helpers::sleep_ms;
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -743,7 +737,7 @@ fn test_peek_waitall() {
     let pid = sys_fork();
     if pid == 0 {
         for part in [b"abc", b"def", b"ghi"] {
-            msleep(30);
+            sleep_ms(30);
             send(a, part, 0);
         }
         sys_exit(0);
@@ -1018,7 +1012,7 @@ fn test_dgram_queue() {
     // A blocked sender is woken by the reader (child reads after 100 ms)
     let pid = sys_fork();
     if pid == 0 {
-        msleep(100);
+        sleep_ms(100);
         recv(srv, &mut buf, 0);
         sys_exit(0);
     }
@@ -1028,7 +1022,7 @@ fn test_dgram_queue() {
     t.eq(b"full again", send(c, b"m", MSG_DONTWAIT), EAGAIN);
     let pid = sys_fork();
     if pid == 0 {
-        msleep(100);
+        sleep_ms(100);
         recv(srv, &mut buf, 0);
         sys_exit(0);
     }
@@ -1071,7 +1065,7 @@ fn test_dgram_peer_wake() {
     t.eq(b"not writable", sys_epoll_wait(ep, &mut out, 0), 0);
     let pid = sys_fork();
     if pid == 0 {
-        msleep(100);
+        sleep_ms(100);
         let mut buf = [0u8; 4];
         recv(srv, &mut buf, 0);
         sys_exit(0);

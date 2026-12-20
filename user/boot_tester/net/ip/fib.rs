@@ -1,6 +1,7 @@
 //! Which route a lookup takes
 
 use super::*;
+use crate::helpers::sleep_ms;
 use crate::net::multipath::{
     NHA_GATEWAY, NHA_GROUP, NHA_ID, NHA_OIF, RTA_DPORT, RTA_NH_ID, RTA_SPORT, RTM_NEWNEXTHOP,
 };
@@ -191,7 +192,7 @@ fn linkdown(name: &'static [u8]) -> bool {
         if f & RTNH_F_LINKDOWN != 0 {
             break;
         }
-        msleep(10);
+        sleep_ms(10);
     }
     t.eq(b"linkdown", f & 0xff, RTNH_F_LINKDOWN);
     let to = [172, 31, 3, 9];
@@ -236,7 +237,7 @@ fn linkdown_local(name: &'static [u8]) -> bool {
         if flags_of(&mut w.nl, [10, 66, 0, 0]) & 0xff == DOWN {
             break;
         }
-        msleep(10);
+        sleep_ms(10);
     }
     let r = addr(&mut w.nl, true, w.host, ADDED, 24, NLM_F_CREATE);
     t.eq(b"add address", i64::from(r), 0);

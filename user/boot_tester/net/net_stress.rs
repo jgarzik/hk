@@ -14,7 +14,8 @@ use hk_syscall::{
 use hk_syscall::{IoOut, MsgIn};
 
 use crate::harness::T;
-use crate::net::nl::{Nl, addr, first_ether, msleep, net_setup_eth0, route, set_link_up};
+use crate::helpers::sleep_ms;
+use crate::net::nl::{Nl, addr, first_ether, net_setup_eth0, route, set_link_up};
 use crate::net::sk::*;
 use crate::net::tcp_xfer::set_timeo;
 
@@ -64,7 +65,7 @@ pub(crate) fn reap(pids: &[i64]) -> (bool, i32) {
                 }
             }
         }
-        msleep(20);
+        sleep_ms(20);
     }
     for (i, &p) in pids.iter().enumerate() {
         if !done[i] {
@@ -154,7 +155,7 @@ fn w_tcp_eth(until: u64) -> i32 {
             let _ = recv(c, &mut r, MSG_WAITALL);
         }
         close(c);
-        msleep(10);
+        sleep_ms(10);
     }
     0
 }
@@ -193,11 +194,11 @@ fn w_config(until: u64) -> i32 {
             && i % 8 == 7
         {
             set_link_up(&mut nl, e, false);
-            msleep(20);
+            sleep_ms(20);
             set_link_up(&mut nl, e, true);
         }
         i += 1;
-        msleep(5);
+        sleep_ms(5);
     }
     0
 }

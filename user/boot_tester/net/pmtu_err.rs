@@ -15,6 +15,7 @@
 //! - PMTU_ICMP: so do a ping socket's request and an echo reply, which
 //!   only the kernel sends (Linux icmp_err)
 
+use crate::helpers::sleep_ms;
 use hk_syscall::{
     AF_INET, IP_MTU, IP_MTU_DISCOVER, SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, sys_socket,
 };
@@ -153,7 +154,7 @@ fn lowered(dst: [u8; 4]) -> i64 {
         if m != DEV_MTU {
             return m;
         }
-        msleep(10);
+        sleep_ms(10);
     }
     DEV_MTU
 }
@@ -165,7 +166,7 @@ fn settle(t: &mut T, n: &Net) {
     n.needed(EXP, peer(250), [0; 8]);
     t.eq(b"a right one", lowered(peer(250)), i64::from(LOW));
     close(r);
-    msleep(20);
+    sleep_ms(20);
 }
 
 fn forged(name: &'static [u8]) -> bool {
@@ -232,7 +233,7 @@ fn raw_errs(name: &'static [u8]) -> bool {
     let r = raw(EXP);
     setint(r, IP_MTU_DISCOVER, PMTUDISC_OMIT);
     n.needed(EXP, peer(30), [0; 8]);
-    msleep(50);
+    sleep_ms(50);
     t.eq(b"OMIT", path_mtu(peer(30)), DEV_MTU);
     close(r);
     let r = raw(EXP);

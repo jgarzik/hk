@@ -30,7 +30,7 @@
 //!   with EMFILE (Linux get_unused_fd_flags)
 
 use crate::harness::{fail_num, pass, verdict};
-use crate::helpers::{linux_at_least, msleep, print, print_num, println};
+use crate::helpers::{linux_at_least, print, print_num, println, sleep_ms};
 use crate::path::Path;
 use crate::thread::Thread;
 use hk_syscall::{
@@ -537,7 +537,7 @@ fn test_waitid_pidfd_nonblock() {
     }
     if pid == 0 {
         // Bounded, so a kernel that blocks still finishes the test
-        msleep(2000);
+        sleep_ms(2000);
         sys_exit(0);
     }
     let fd = sys_pidfd_open(pid as i32, O_NONBLOCK);
@@ -567,7 +567,7 @@ fn test_waitid_pidfd_nonblock() {
         if dead != EAGAIN {
             break;
         }
-        msleep(1);
+        sleep_ms(1);
     }
     sys_close(fd as u64);
     if busy == 0 {

@@ -18,7 +18,7 @@ use hk_syscall::{
 };
 
 use crate::blk::dio_bench::{now_ns, wanted};
-use crate::helpers::{msleep, print, print_num, println, read_file};
+use crate::helpers::{print, print_num, println, read_file, sleep_ms};
 use crate::net::nl::*;
 use crate::net::rtnl_ack::in_netns;
 use crate::net::sk::*;
@@ -132,7 +132,7 @@ fn dial(ip: [u8; 4], port: u16) -> Option<i32> {
             return Some(c);
         }
         close(c);
-        msleep(20);
+        sleep_ms(20);
     }
     None
 }

@@ -18,6 +18,7 @@
 //!   waits for a message to be read; meanwhile reads of the empty queue
 //!   fail or sleep, poll reports nothing, and SIGKILL ends a reader
 
+use crate::helpers::sleep_ms;
 use core::ffi::CStr;
 use hk_syscall::Opt;
 use hk_syscall::{IoIn, MsgOut};
@@ -129,7 +130,7 @@ fn charger(nl: i32) -> i64 {
             }
         }
         loop {
-            msleep(1000);
+            sleep_ms(1000);
         }
     }
     pid
@@ -157,7 +158,7 @@ fn congested(name: &'static [u8], by_opt: bool) {
     rcvbuf(rx, 0);
     opt(rx, NETLINK_ADD_MEMBERSHIP, RTNLGRP_LINK);
     let pid = charger(rx);
-    msleep(300);
+    sleep_ms(300);
     // Refused: no room. The overrun is reported once.
     for mtu in [65535u32, 65536] {
         let mut r = Req::new(RTM_NEWLINK, 0, &ifinfo(1, 0, 0));
@@ -366,7 +367,7 @@ fn reap(pid: i64) -> Option<i64> {
         if sys_wait4(pid, Some(&mut st), WNOHANG, None) == pid {
             return Some(i64::from(st >> 8 & 0xff));
         }
-        msleep(10);
+        sleep_ms(10);
     }
     None
 }
@@ -431,7 +432,7 @@ fn dump_stall() {
     let mut t = T::new(b"NL_DUMP_STALL");
     let rx = bound(NETLINK_ROUTE);
     let pid = charger(rx);
-    msleep(300);
+    sleep_ms(300);
     rcvbuf(rx, 0);
     // In children: a read that never ends must not take the tests along
     let reader = sys_fork();
@@ -447,7 +448,7 @@ fn dump_stall() {
     if sleeper == 0 {
         sys_exit(sys_recv(rx, &mut [0u8; 64], 0).unsigned_abs());
     }
-    msleep(100);
+    sleep_ms(100);
     t.eq(b"kill", sys_kill(sleeper, SIGKILL), 0);
     // Killed, not exited
     t.eq(b"killed", reap(sleeper).unwrap_or(-1), 0);

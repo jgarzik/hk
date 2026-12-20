@@ -701,12 +701,7 @@ fn wait_for(pid: i64, ms: i64) -> Option<i32> {
     }
 }
 
-/// Kill and reap a child that did not finish
-fn reap(pid: i64) {
-    sys_kill(pid, SIGKILL);
-    let mut status: i32 = 0;
-    sys_wait4(pid, Some(&mut status), 0, None);
-}
+use crate::helpers::reap;
 
 /// SIGKILL_SPIN: a spinning child dies of SIGKILL within 2s
 fn test_sigkill_spin() {

@@ -1,5 +1,6 @@
 //! What the host takes from the wire and how it answers
 
+use crate::helpers::sleep_ms;
 use hk_syscall::{
     AF_INET, IP_MTU, IP_RECVERR, IP_RECVTOS, SO_BINDTOIFINDEX, SO_BROADCAST, SOL_IP, sys_socket,
 };
@@ -227,7 +228,7 @@ fn err_proto_raw(name: &'static [u8]) -> bool {
         if errors() - before >= 2 {
             break;
         }
-        msleep(10);
+        sleep_ms(10);
     }
     let mut b = [0u8; 64];
     let r = crate::net::icmp::recv_err(fd, &mut b).0;
@@ -305,7 +306,7 @@ pub fn has_ll(w: &mut Wire, ip: [u8; 4], ll: [u8; 6]) -> bool {
         if neigh_nl::get(&mut w.nl, w.host, 0, ip).is_ok_and(|n| n.ll == Some(ll)) {
             return true;
         }
-        msleep(10);
+        sleep_ms(10);
     }
     false
 }
@@ -356,7 +357,7 @@ fn garp_reply(name: &'static [u8]) -> bool {
     w.put([0xff; 6], a, ETH_P_ARP, &arp(1, 1, a, ip, [0; 6], ME));
     t.ok(b"learnt", has_ll(&mut w, ip, a), 0);
     w.put([0xff; 6], b, ETH_P_ARP, &arp(2, 1, b, ip, [0; 6], ip));
-    msleep(100);
+    sleep_ms(100);
     t.ok(b"no target: kept", has_ll(&mut w, ip, a), 0);
     w.put([0xff; 6], c, ETH_P_ARP, &arp(2, 1, c, ip, c, ip));
     t.ok(b"gratuitous: replaced", has_ll(&mut w, ip, c), 0);

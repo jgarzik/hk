@@ -277,7 +277,7 @@ fn test_pmtu_flush() {
         if mtu != 1500 {
             break;
         }
-        crate::net::nl::msleep(20);
+        crate::helpers::sleep_ms(20);
     }
     t.eq(b"mtu learned", i64::from(mtu), 1280);
     // The error the frag-needed left (EMSGSIZE on Linux) is cleared

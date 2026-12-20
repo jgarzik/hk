@@ -233,11 +233,7 @@ fn sleeper() -> i64 {
     pid
 }
 
-fn reap(pid: i64) {
-    hk_syscall::sys_kill(pid, 9);
-    let mut ws = 0;
-    sys_wait4(pid, Some(&mut ws), 0, None);
-}
+use crate::helpers::reap;
 
 /// An unprivileged process without CAP_KILL cannot signal a process it
 /// does not own (Linux check_kill_permission): kill and tgkill both

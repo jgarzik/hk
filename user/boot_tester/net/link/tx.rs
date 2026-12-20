@@ -1,6 +1,7 @@
 //! What becomes of a frame handed to a device: counted once it is sent,
 //! dropped without an error while there is no carrier
 
+use crate::helpers::sleep_ms;
 use hk_syscall::sys_close;
 
 use super::{index, set_flags};
@@ -88,7 +89,7 @@ fn set_carrier(nl: &mut Nl, idx: u32, on: bool) -> i64 {
     let mut r = Req::new(RTM_NEWLINK, 0, &ifinfo(idx, 0, 0));
     r.attr(IFLA_CARRIER, &[u8::from(on)]);
     let r = i64::from(nl.ack(&mut r));
-    msleep(1500);
+    sleep_ms(1500);
     r
 }
 

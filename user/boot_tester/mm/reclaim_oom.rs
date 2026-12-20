@@ -32,9 +32,9 @@ use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::Space;
 use hk_syscall::{
-    MAP_ANONYMOUS, MAP_PRIVATE, O_DIRECTORY, O_RDONLY, O_WRONLY, PROT_READ, PROT_WRITE, Timespec,
-    sys_close, sys_execve, sys_exit, sys_fork, sys_getdents64, sys_getpid, sys_mkdir, sys_mount,
-    sys_open, sys_pipe2, sys_read, sys_rmdir, sys_wait4, sys_write,
+    MAP_ANONYMOUS, MAP_PRIVATE, O_DIRECTORY, O_RDONLY, O_WRONLY, PROT_READ, PROT_WRITE, sys_close,
+    sys_execve, sys_exit, sys_fork, sys_getdents64, sys_getpid, sys_mkdir, sys_mount, sys_open,
+    sys_pipe2, sys_read, sys_rmdir, sys_wait4, sys_write,
 };
 
 const PAGE: u64 = 4096;
@@ -123,13 +123,7 @@ fn pid_path(pid: i64, suffix: &[u8]) -> Path {
     Path::new().with(b"/proc/").with(pid).with(suffix)
 }
 
-fn sleep_ms(ms: i64) {
-    let ts = Timespec {
-        tv_sec: ms / 1000,
-        tv_nsec: (ms % 1000) * 1_000_000,
-    };
-    hk_syscall::sys_nanosleep(&ts, None);
-}
+use crate::helpers::sleep_ms;
 
 fn reclaim_lru_meminfo() {
     let a = proc_kb(c"/proc/meminfo", b"Active:");

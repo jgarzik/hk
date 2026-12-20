@@ -60,7 +60,7 @@ fn rcu_cached() -> R {
     // Looked up, then again a clock tick later (the link's atime then
     // needs no update: relatime)
     let ok = warm(c"/proc/self/status");
-    crate::helpers::msleep(30);
+    crate::helpers::sleep_ms(30);
     let ok = ok && warm(c"/proc/self/status");
     check(b"warm", ok, -1)?;
     let r = open2(dir as i32, c"status", O_PATH, RESOLVE_CACHED);

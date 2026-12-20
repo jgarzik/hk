@@ -20,7 +20,7 @@
 //!   EINVAL there. Only ever called inside a namespace.
 
 use super::pidns::{child, first_fail, ns_child, outer, status};
-use crate::helpers::{msleep, println};
+use crate::helpers::{println, sleep_ms};
 use crate::process::pidns::ForkPipe;
 use core::sync::atomic::{AtomicU32, Ordering};
 use hk_syscall::SigAction;
@@ -52,7 +52,7 @@ pub fn run_tests() {
 /// Sleep until killed
 fn hold() -> i32 {
     loop {
-        msleep(1000);
+        sleep_ms(1000);
     }
 }
 
@@ -73,7 +73,7 @@ fn orphan() -> i32 {
         if sys_getppid() == 1 {
             return 0;
         }
-        msleep(10);
+        sleep_ms(10);
     }
     1
 }
@@ -176,7 +176,7 @@ fn signalled_init() -> i32 {
         if terms() != 0 {
             break;
         }
-        msleep(10);
+        sleep_ms(10);
     }
     set_term(false);
     let ok = [s1 == 0, pending == 0, s2 == 0, terms() == 1];

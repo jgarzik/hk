@@ -75,8 +75,8 @@ use crate::harness::report_step;
 use hk_syscall::Map;
 use hk_syscall::{
     CLONE_NEWPID, CloneArgs, MAP_ANONYMOUS, MAP_SHARED, O_DIRECTORY, O_RDONLY, O_WRONLY, PROT_READ,
-    PROT_WRITE, sys_clone3, sys_close, sys_exit, sys_fork, sys_getpid, sys_kill, sys_mkdir,
-    sys_open, sys_pause, sys_read, sys_rmdir, sys_sched_yield, sys_unshare, sys_wait4, sys_write,
+    PROT_WRITE, sys_clone3, sys_close, sys_exit, sys_fork, sys_getpid, sys_mkdir, sys_open,
+    sys_pause, sys_read, sys_rmdir, sys_sched_yield, sys_unshare, sys_wait4, sys_write,
 };
 
 const EAGAIN: i64 = -11;
@@ -482,13 +482,7 @@ fn sleeper() -> i64 {
     pid
 }
 
-fn reap(pid: i64) {
-    if pid > 0 {
-        sys_kill(pid, 9);
-        let mut ws = 0;
-        sys_wait4(pid, Some(&mut ws), 0, None);
-    }
-}
+use crate::helpers::reap;
 
 /// `f`'s verdict from a child
 fn in_child(f: impl Fn() -> i64) -> i64 {

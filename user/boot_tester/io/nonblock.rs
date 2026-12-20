@@ -17,7 +17,7 @@ use hk_syscall::{
 };
 
 use crate::harness::T;
-use crate::helpers::msleep;
+use crate::helpers::sleep_ms;
 use crate::net::sk::*;
 
 const POLLIN: i16 = 1;
@@ -122,9 +122,9 @@ pub(crate) fn sigaction(sig: u32, act: SigAction) {
 
 /// Child: after 150 ms signal the parent; after 300 ms send it a datagram
 fn signal_then_send(port: u16) -> ! {
-    msleep(150);
+    sleep_ms(150);
     sys_kill(sys_getppid(), SIGUSR1);
-    msleep(150);
+    sleep_ms(150);
     let fd = udp();
     send_to(fd, b"late", LO, port, 0);
     sys_exit(0)
@@ -184,7 +184,7 @@ fn test_fionread() {
     close(b);
     let (l, c, s) = tcp_pair();
     send(c, b"0123456", 0);
-    msleep(50);
+    sleep_ms(50);
     sys_ioctl(s, FIONREAD, &mut v);
     t.eq(b"tcp bytes", i64::from(v), 7);
     for f in [l, c, s] {
@@ -267,14 +267,14 @@ fn test_tcp_recv_flags() {
     let mut t = T::new(b"NONBLOCK_TCP_RECV_FLAGS");
     let (l, c, s) = tcp_pair();
     send(c, b"abcd", 0);
-    msleep(20);
+    sleep_ms(20);
     let mut buf = [0u8; 16];
     t.eq(b"peek", recv(s, &mut buf, MSG_PEEK), 4);
     t.eq(b"after peek", recv(s, &mut buf, 0), 4);
     let pid = sys_fork();
     if pid == 0 {
         for chunk in [b"0123", b"4567", b"89ab"] {
-            msleep(50);
+            sleep_ms(50);
             send(c, chunk, 0);
         }
         sys_exit(0);

@@ -4,7 +4,7 @@
 //! meminfo Slab)
 
 use crate::harness::verdict_detail;
-use crate::helpers::{host_mode, msleep, print, print_num, println};
+use crate::helpers::{host_mode, print, print_num, println, sleep_ms};
 use crate::mm::mm_life::meminfo;
 use hk_syscall::{
     IoUringParams, MqAttr, O_CREAT, O_RDWR, sys_close, sys_epoll_create1, sys_eventfd2, sys_getpid,
@@ -112,7 +112,7 @@ fn settled(before: i64) -> i64 {
         if grew <= 64 {
             break;
         }
-        msleep(10);
+        sleep_ms(10);
         grew = meminfo(b"Slab:") - before;
     }
     grew

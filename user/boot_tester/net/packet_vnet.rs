@@ -237,7 +237,7 @@ fn test_rcv(lo: i32) {
         sys_sendto(tx, fr, 0, &a[..20]);
         let end = now_ms() + 2000;
         while u64::from(rd32(&vm, base)) & TP_STATUS_USER == 0 && now_ms() < end {
-            crate::net::nl::msleep(10);
+            crate::helpers::sleep_ms(10);
         }
         // TPACKET_ALIGN(52 + 16) + 10 = 90, the MAC header 14 before
         t.eq(b"tp_net", i64::from(rd16(&vm, base + 14)), 90);

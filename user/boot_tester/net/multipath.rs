@@ -18,6 +18,7 @@
 //!     flush member nexthop, empty group, and referencing routes
 
 use crate::harness::T;
+use crate::helpers::sleep_ms;
 use crate::net::nl::*;
 use crate::net::rtnl_ack::in_netns;
 use hk_syscall::{IP_MTU, IP_TOS};
@@ -1025,7 +1026,7 @@ fn test_routing_edges(name: &'static [u8]) -> bool {
         if learned == 1280 {
             break;
         }
-        msleep(20);
+        sleep_ms(20);
     }
     t.eq(b"pmtu u0 1280", i64::from(learned), 1280);
     let _ = sys_close(u0 as u64);
@@ -1077,7 +1078,7 @@ fn test_routing_edges(name: &'static [u8]) -> bool {
                 flushed = true;
                 break;
             }
-            msleep(20);
+            sleep_ms(20);
         }
         t.ok(b"carrier loss flushes nh40", flushed, 0);
     } else {

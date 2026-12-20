@@ -8,9 +8,10 @@
 //! hundreds: a multipart dump and /proc/net/arp past a page.
 
 use crate::harness::T;
+use crate::helpers::sleep_ms;
 use crate::helpers::{host_mode, skip};
 use crate::net::nl::{
-    AF_INET, Msg, NLM_F_CREATE, NLM_F_EXCL, Nl, RTM_GETNEIGH, RTM_NEWNEIGH, Req, each_msg, msleep,
+    AF_INET, Msg, NLM_F_CREATE, NLM_F_EXCL, Nl, RTM_GETNEIGH, RTM_NEWNEIGH, Req, each_msg,
     net_setup_eth0, route, rxbuf,
 };
 use crate::net::sk::*;
@@ -124,7 +125,7 @@ fn test_gateway(idx: u32) {
         if st.is_some_and(|(s, _)| s & NUD_RESOLVED != 0) {
             break;
         }
-        msleep(50);
+        sleep_ms(50);
     }
     let (s, ll) = st.unwrap_or((0, None));
     t.ok(b"resolved", s & NUD_RESOLVED != 0, i64::from(s));
@@ -164,7 +165,7 @@ fn test_failed(idx: u32) {
         if s == NUD_FAILED {
             break;
         }
-        msleep(100);
+        sleep_ms(100);
     }
     let el = (now_ms() - start) as i64;
     t.ok(b"failed", s == NUD_FAILED, i64::from(s));
@@ -314,7 +315,7 @@ fn test_flags(idx: u32) {
         if got.is_some_and(|g| g.0 & NUD_RESOLVED != 0) {
             break;
         }
-        msleep(20);
+        sleep_ms(20);
     }
     t.ok(
         b"resolved",

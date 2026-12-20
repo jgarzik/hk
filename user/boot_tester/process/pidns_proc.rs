@@ -18,7 +18,7 @@
 //!   the reading procfs's namespace down (outer: two numbers; MP: 1).
 
 use super::pidns::{child, first_fail, outer, status};
-use crate::helpers::{msleep, println, read_file};
+use crate::helpers::{println, read_file, sleep_ms};
 use crate::path::Path;
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicI64, Ordering};
@@ -80,7 +80,7 @@ fn ns_init(f: fn(i64) -> i32) -> i32 {
     }
     let z = child(|| {
         loop {
-            msleep(1000);
+            sleep_ms(1000);
         }
     });
     let r = f(z);

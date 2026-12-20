@@ -10,6 +10,7 @@
 //!   `IFLA_NET_NS_PID`, run real cross-netns IPv4 ARP + UDP + TCP traffic,
 //!   and verify parent end disappears when child netns exits.
 
+use crate::helpers::sleep_ms;
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
@@ -624,7 +625,7 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
                 gone = true;
                 break;
             }
-            msleep(50);
+            sleep_ms(50);
         }
         t.ok(b"vx0 deleted on peer netns exit", gone, 0);
     } else {
@@ -1096,7 +1097,7 @@ fn wait_operstate(nl: &mut Nl, name_nul: &[u8], want: u8) -> Option<LinkQuery> {
             }
             last = Some(q);
         }
-        msleep(5);
+        sleep_ms(5);
     }
     last
 }

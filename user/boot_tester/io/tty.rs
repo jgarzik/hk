@@ -324,7 +324,7 @@ fn test_last_close() {
         if left == 0 {
             break;
         }
-        crate::helpers::msleep(10);
+        crate::helpers::sleep_ms(10);
         left = outq(fd);
     }
     sys_close(fd as u64);
@@ -740,7 +740,7 @@ fn hangup_exit_leader(res: i32) -> i32 {
             if sys_getppid() != leader {
                 break;
             }
-            crate::helpers::msleep(10);
+            crate::helpers::sleep_ms(10);
         }
         let step: u8 = if sys_write(fd as u64, b"x") != EIO {
             1
@@ -887,7 +887,7 @@ fn old_pgrp_leader(res: i32) -> i32 {
             if sys_getppid() != leader {
                 break;
             }
-            crate::helpers::msleep(10);
+            crate::helpers::sleep_ms(10);
         }
         if step == 0 && pending_sigs() & HUP_CONT != HUP_CONT {
             step = 2;

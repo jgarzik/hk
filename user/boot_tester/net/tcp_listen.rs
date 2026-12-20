@@ -674,7 +674,7 @@ fn test_fastopen_deferred() {
         let s = forged_seg(pl, pc, ack, flags);
         t.eq(b"forge", send_to(r, &s, LO, 0, 0), 20);
     }
-    crate::net::nl::msleep(50);
+    crate::helpers::sleep_ms(50);
     let (st, ans) = (state(), answers(r, pc));
     if st == SYN_SENT || !host_mode() {
         t.eq(b"still deferred", st, SYN_SENT);

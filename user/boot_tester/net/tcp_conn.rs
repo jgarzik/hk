@@ -14,7 +14,7 @@ use hk_syscall::{
 };
 
 use crate::harness::T;
-use crate::helpers::msleep;
+use crate::helpers::sleep_ms;
 use crate::net::sk::*;
 use crate::net::tcp_xfer::{accept, listener, set_timeo, wait_child};
 use crate::proc::sysctl::{read_file, write_file};
@@ -109,7 +109,7 @@ fn test_backlog() {
         let r = connect(*fd, LO, p);
         t.ok(b"connect", r == EINPROGRESS || r == 0, r);
     }
-    msleep(300);
+    sleep_ms(300);
     let up = c.iter().filter(|&&fd| connected(fd)).count();
     t.ok(b"queued", (1..=2).contains(&up), up as i64);
     set_timeo(l, 10_000);
@@ -263,7 +263,7 @@ fn test_time_wait_bind() {
     t.eq(b"client eof", recv(c, &mut b, 0), 0);
     close(c);
     close(l);
-    msleep(100);
+    sleep_ms(100);
     let n = tcp();
     t.eq(b"bind without REUSEADDR", bind(n, LO, p), EADDRINUSE);
     close(n);
@@ -643,7 +643,7 @@ fn to_time_wait(t: &mut T, c: i32, l: i32, p: u16) {
     close(c);
     poll1(s, POLLIN, 2000);
     close(s);
-    msleep(50);
+    sleep_ms(50);
 }
 
 /// A connect() may take over its own tuple in TIME_WAIT (Linux
@@ -677,7 +677,7 @@ fn test_time_wait_reuse() {
     let range = port_range(base);
     t.ok(b"set range", write_file(PORTS, &range.0[..range.1]) > 0, 0);
     to_time_wait(&mut t, tcp(), l, p);
-    msleep(2100);
+    sleep_ms(2100);
     t.eq(b"reuse off", write_file(TW_REUSE, b"0\n"), 2);
     let c = tcp();
     t.eq(b"not reused", connect(c, LO, p), EADDRNOTAVAIL);

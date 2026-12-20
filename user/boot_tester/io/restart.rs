@@ -9,7 +9,7 @@ use hk_syscall::{
 };
 
 use crate::harness::T;
-use crate::helpers::msleep;
+use crate::helpers::sleep_ms;
 use crate::net::sk::{close, now_ms};
 
 const SIGSTOP: u32 = 19;
@@ -70,11 +70,11 @@ fn test_stop() {
         }
         pid
     });
-    msleep(200);
+    sleep_ms(200);
     for pid in pids {
         sys_kill(pid, SIGSTOP);
     }
-    msleep(STOP_MS);
+    sleep_ms(STOP_MS);
     for pid in pids {
         sys_kill(pid, SIGCONT);
     }

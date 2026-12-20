@@ -757,10 +757,7 @@ fn ts(sec: i64, nsec: i64) -> hk_syscall::Timespec {
     }
 }
 
-fn sleep_ms(ms: i64) {
-    let t = ts(ms / 1000, (ms % 1000) * 1_000_000);
-    hk_syscall::sys_nanosleep(&t, None);
-}
+use crate::helpers::sleep_ms;
 
 /// timer_create on CLOCK_MONOTONIC signalling `sig` with `value` (as
 /// `notify`, to thread `tid`): its id, or -errno
@@ -1231,7 +1228,7 @@ fn test_timer_gone() {
 
 /// clone(SIGUSR1): a child whose exit signal is SIGUSR1; it exits after
 /// `ms`
-fn usr1_child(ms: i64) -> i64 {
+fn usr1_child(ms: u64) -> i64 {
     let c = hk_syscall::sys_clone(u64::from(SIGUSR1), None, None);
     if c == 0 {
         sleep_ms(ms);

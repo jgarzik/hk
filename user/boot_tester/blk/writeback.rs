@@ -8,7 +8,7 @@
 
 use crate::blk::dsync::{p3_start, pat};
 use crate::harness::{R, check, report_r};
-use crate::helpers::{BlkDev, find_blkdev, msleep, read_file};
+use crate::helpers::{BlkDev, find_blkdev, read_file, sleep_ms};
 use core::ffi::CStr;
 use hk_syscall::Space;
 use hk_syscall::{
@@ -100,7 +100,7 @@ fn wait(
         // long
         waited = now_ms() - t0;
         if !seen {
-            msleep(100);
+            sleep_ms(100);
         }
     }
     if buf > 0 {
