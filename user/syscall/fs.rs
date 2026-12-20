@@ -52,16 +52,19 @@ pub fn sys_openat2(dirfd: i32, path: &CStr, how: impl Src) -> i64 {
 pub fn sys_name_to_handle_at(
     dfd: i32,
     name: &CStr,
-    handle: *mut u8,
-    mnt_id: *mut u8,
+    handle: &mut FileHandle,
+    mnt_id: &mut i64,
     flag: i32,
 ) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes; it refuses a
+    // `bytes` past MAX_HANDLE_SZ
     unsafe { syscall!(SYS_NAME_TO_HANDLE_AT, dfd, name, handle, mnt_id, flag) }
 }
 
 /// open_by_handle_at(mountdirfd, handle, flags)
 #[inline(always)]
-pub fn sys_open_by_handle_at(mountdirfd: i32, handle: *const u8, flags: u32) -> i64 {
+pub fn sys_open_by_handle_at(mountdirfd: i32, handle: &FileHandle, flags: u32) -> i64 {
+    // SAFETY: as in `sys_name_to_handle_at`
     unsafe { syscall!(SYS_OPEN_BY_HANDLE_AT, mountdirfd, handle, flags) }
 }
 

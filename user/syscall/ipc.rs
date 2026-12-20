@@ -7,7 +7,8 @@ use core::ffi::CStr;
 
 /// mq_open(name, oflag, mode, attr)
 #[inline(always)]
-pub fn sys_mq_open(name: &CStr, oflag: i32, mode: u32, attr: *const MqAttr) -> i64 {
+pub fn sys_mq_open(name: &CStr, oflag: i32, mode: u32, attr: Option<&MqAttr>) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_MQ_OPEN, name, oflag, mode, attr) }
 }
 
@@ -19,8 +20,9 @@ pub fn sys_mq_unlink(name: &CStr) -> i64 {
 
 /// mq_timedsend(mqdes, msg_ptr, msg_len, msg_prio, abs_timeout)
 #[inline(always)]
-pub fn sys_mq_timedsend(mqdes: i32, msg: impl Src, prio: u32, timeout: *const Timespec) -> i64 {
+pub fn sys_mq_timedsend(mqdes: i32, msg: impl Src, prio: u32, timeout: Option<&Timespec>) -> i64 {
     let (ptr, len) = msg.raw();
+    // SAFETY: `Src`'s contract covers the message
     unsafe { syscall!(SYS_MQ_TIMEDSEND, mqdes, ptr, len, prio, timeout) }
 }
 
@@ -29,22 +31,29 @@ pub fn sys_mq_timedsend(mqdes: i32, msg: impl Src, prio: u32, timeout: *const Ti
 pub fn sys_mq_timedreceive(
     mqdes: i32,
     msg: impl Dst,
-    prio: *mut u32,
-    timeout: *const Timespec,
+    prio: Option<&mut u32>,
+    timeout: Option<&Timespec>,
 ) -> i64 {
     let (ptr, len) = msg.raw();
+    // SAFETY: `Dst`'s contract covers the message
     unsafe { syscall!(SYS_MQ_TIMEDRECEIVE, mqdes, ptr, len, prio, timeout) }
 }
 
 /// mq_notify(mqdes, sevp)
 #[inline(always)]
-pub fn sys_mq_notify(mqdes: i32, sevp: *const SigEvent) -> i64 {
+pub fn sys_mq_notify(mqdes: i32, sevp: Option<&SigEvent>) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_MQ_NOTIFY, mqdes, sevp) }
 }
 
 /// mq_getsetattr(mqdes, newattr, oldattr)
 #[inline(always)]
-pub fn sys_mq_getsetattr(mqdes: i32, newattr: *const MqAttr, oldattr: *mut MqAttr) -> i64 {
+pub fn sys_mq_getsetattr(
+    mqdes: i32,
+    newattr: Option<&MqAttr>,
+    oldattr: Option<&mut MqAttr>,
+) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_MQ_GETSETATTR, mqdes, newattr, oldattr) }
 }
 
@@ -74,18 +83,15 @@ pub fn sys_semget(key: i32, nsems: i32, semflg: i32) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_semop(semid: i32, sops: *const Sembuf, nsops: usize) -> i64 {
-    unsafe { syscall!(SYS_SEMOP, semid, sops, nsops) }
+pub fn sys_semop(semid: i32, sops: &[Sembuf]) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
+    unsafe { syscall!(SYS_SEMOP, semid, sops.as_ptr(), sops.len()) }
 }
 
 #[inline(always)]
-pub fn sys_semtimedop(
-    semid: i32,
-    sops: *const Sembuf,
-    nsops: usize,
-    timeout: *const Timespec,
-) -> i64 {
-    unsafe { syscall!(SYS_SEMTIMEDOP, semid, sops, nsops, timeout) }
+pub fn sys_semtimedop(semid: i32, sops: &[Sembuf], timeout: &Timespec) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
+    unsafe { syscall!(SYS_SEMTIMEDOP, semid, sops.as_ptr(), sops.len(), timeout) }
 }
 
 #[inline(always)]
@@ -99,13 +105,19 @@ pub fn sys_msgget(key: i32, msgflg: i32) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_msgsnd(msqid: i32, msgp: *const u8, msgsz: usize, msgflg: i32) -> i64 {
-    unsafe { syscall!(SYS_MSGSND, msqid, msgp, msgsz, msgflg) }
+pub fn sys_msgsnd(msqid: i32, msg: impl Src, msgsz: usize, msgflg: i32) -> i64 {
+    let (ptr, len) = msg.raw();
+    assert!(msgsz.saturating_add(8) <= len);
+    // SAFETY: `msg` holds the type and `msgsz` bytes
+    unsafe { syscall!(SYS_MSGSND, msqid, ptr, msgsz, msgflg) }
 }
 
 #[inline(always)]
-pub fn sys_msgrcv(msqid: i32, msgp: *mut u8, msgsz: usize, msgtyp: i64, msgflg: i32) -> i64 {
-    unsafe { syscall!(SYS_MSGRCV, msqid, msgp, msgsz, msgtyp, msgflg) }
+pub fn sys_msgrcv(msqid: i32, msg: impl Dst, msgsz: usize, msgtyp: i64, msgflg: i32) -> i64 {
+    let (ptr, len) = msg.raw();
+    assert!(msgsz.saturating_add(8) <= len);
+    // SAFETY: `msg` has room for the type and `msgsz` bytes
+    unsafe { syscall!(SYS_MSGRCV, msqid, ptr, msgsz, msgtyp, msgflg) }
 }
 
 #[inline(always)]

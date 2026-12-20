@@ -109,7 +109,7 @@ fn scm_chain() -> R {
         events: POLLOUT,
         revents: 0,
     };
-    let n = sys_poll(&mut pf, 1, 0);
+    let n = sys_poll(core::slice::from_mut(&mut pf), 0);
     check(
         b"reader in flight",
         n == 1 && pf.revents & POLLERR == 0,
@@ -117,7 +117,7 @@ fn scm_chain() -> R {
     )?;
     s1.close(1);
     pf.revents = 0;
-    let n = sys_poll(&mut pf, 1, 0);
+    let n = sys_poll(core::slice::from_mut(&mut pf), 0);
     check(
         b"reader released",
         n == 1 && pf.revents & POLLERR != 0,
@@ -132,13 +132,13 @@ fn epoll() -> R {
     let ep = Fds([ep as i32]);
     let mut p = pipe()?;
     let ev = EpollEvent::new(EPOLLIN, 7);
-    let r = sys_epoll_ctl(ep.0[0], EPOLL_CTL_ADD, p.0[0], &ev);
+    let r = sys_epoll_ctl(ep.0[0], EPOLL_CTL_ADD, p.0[0], Some(&ev));
     check(b"epoll_ctl", r == 0, r)?;
     check(b"write", sys_write(p.0[1] as u64, b"x") == 1, 0)?;
     let mut out = [EpollEvent::new(0, 0); 2];
-    let n = sys_epoll_wait(ep.0[0], out.as_mut_ptr(), 2, 0);
+    let n = sys_epoll_wait(ep.0[0], &mut out, 0);
     check(b"ready", n == 1, n)?;
     p.close(0);
-    let n = sys_epoll_wait(ep.0[0], out.as_mut_ptr(), 2, 0);
+    let n = sys_epoll_wait(ep.0[0], &mut out, 0);
     check(b"gone after close", n == 0, n)
 }

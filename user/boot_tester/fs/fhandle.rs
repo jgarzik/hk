@@ -41,11 +41,11 @@ use crate::helpers::linux_at_least;
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
-    _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, O_CREAT, O_DIRECTORY, O_EXCL, O_PATH,
-    O_RDONLY, O_RDWR, O_WRONLY, Stat, Statx, sys_capget, sys_capset, sys_chdir, sys_close,
-    sys_exit, sys_fcntl, sys_fork, sys_fstat, sys_mkdir, sys_mount, sys_name_to_handle_at,
-    sys_open, sys_open_by_handle_at, sys_pipe2, sys_read, sys_readlink, sys_rmdir, sys_statx,
-    sys_symlink, sys_umount2, sys_unlink, sys_wait4, sys_write,
+    _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, FileHandle, O_CREAT, O_DIRECTORY,
+    O_EXCL, O_PATH, O_RDONLY, O_RDWR, O_WRONLY, Stat, Statx, sys_capget, sys_capset, sys_chdir,
+    sys_close, sys_exit, sys_fcntl, sys_fork, sys_fstat, sys_mkdir, sys_mount,
+    sys_name_to_handle_at, sys_open, sys_open_by_handle_at, sys_pipe2, sys_read, sys_readlink,
+    sys_rmdir, sys_statx, sys_symlink, sys_umount2, sys_unlink, sys_wait4, sys_write,
 };
 
 const ENOENT: i64 = -2;
@@ -87,33 +87,19 @@ const RAM: &CStr = c"/tmp/fhr";
 const RAMF: &CStr = c"/tmp/fhr/f";
 const BIND: &CStr = c"/tmp/fhb";
 
-/// struct file_handle with room for MAX_HANDLE_SZ bytes
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Fh {
-    bytes: u32,
-    ty: i32,
-    f: [u32; 32],
+/// An empty handle with `room` bytes
+fn empty(room: u32) -> FileHandle {
+    FileHandle {
+        bytes: room,
+        ty: 0,
+        f: [0; 32],
+    }
 }
 
-impl Fh {
-    fn new(room: u32) -> Self {
-        Self {
-            bytes: room,
-            ty: 0,
-            f: [0; 32],
-        }
-    }
-
-    fn ptr(&mut self) -> *mut u8 {
-        (self as *mut Self).cast()
-    }
-
-    /// Same type and bytes
-    fn same(&self, o: &Fh) -> bool {
-        let n = (self.bytes / 4) as usize;
-        self.bytes == o.bytes && self.ty == o.ty && self.f[..n] == o.f[..n]
-    }
+/// Same type and bytes
+fn same(a: &FileHandle, b: &FileHandle) -> bool {
+    let n = (a.bytes / 4) as usize;
+    a.bytes == b.bytes && a.ty == b.ty && a.f[..n] == b.f[..n]
 }
 
 pub fn run_tests() {
@@ -150,13 +136,13 @@ pub fn run_tests() {
 }
 
 /// name_to_handle_at into `fh`, the int mount id into `id`
-fn n2h(dfd: i32, p: &CStr, fh: &mut Fh, id: &mut i64, flag: i32) -> i64 {
-    sys_name_to_handle_at(dfd, p, fh.ptr(), (id as *mut i64).cast(), flag)
+fn n2h(dfd: i32, p: &CStr, fh: &mut FileHandle, id: &mut i64, flag: i32) -> i64 {
+    sys_name_to_handle_at(dfd, p, fh, id, flag)
 }
 
 /// The handle of `p` (0 flags), or the error
-fn handle(p: &CStr, flag: i32) -> Result<Fh, (&'static [u8], i64)> {
-    let mut fh = Fh::new(MAX_HANDLE_SZ);
+fn handle(p: &CStr, flag: i32) -> Result<FileHandle, (&'static [u8], i64)> {
+    let mut fh = empty(MAX_HANDLE_SZ);
     let mut id = 0;
     let r = n2h(AT_FDCWD, p, &mut fh, &mut id, flag);
     check(b"name_to_handle_at", r == 0, r)?;
@@ -164,12 +150,12 @@ fn handle(p: &CStr, flag: i32) -> Result<Fh, (&'static [u8], i64)> {
 }
 
 /// open_by_handle_at, closing nothing
-fn obh(mfd: i32, fh: &Fh, flags: u32) -> i64 {
-    sys_open_by_handle_at(mfd, (fh as *const Fh).cast(), flags)
+fn obh(mfd: i32, fh: &FileHandle, flags: u32) -> i64 {
+    sys_open_by_handle_at(mfd, fh, flags)
 }
 
 /// open_by_handle_at's result, the descriptor closed
-fn obh_ret(mfd: i32, fh: &Fh, flags: u32) -> i64 {
+fn obh_ret(mfd: i32, fh: &FileHandle, flags: u32) -> i64 {
     let r = obh(mfd, fh, flags);
     if r >= 0 {
         sys_close(r as u64);
@@ -198,7 +184,7 @@ fn fd_link(fd: i32, b: &mut [u8; 64]) -> usize {
 }
 
 /// open_by_handle_at opens a descriptor linking to `want`
-fn opens_at(mfd: i32, fh: &Fh, flags: u32, want: &[u8]) -> R {
+fn opens_at(mfd: i32, fh: &FileHandle, flags: u32, want: &[u8]) -> R {
     let fd = obh(mfd, fh, flags);
     check(b"open_by_handle_at", fd >= 0, fd)?;
     let mut b = [0u8; 64];
@@ -210,7 +196,7 @@ fn opens_at(mfd: i32, fh: &Fh, flags: u32, want: &[u8]) -> R {
 /// A tmpfs handle is the generation, then the inode number's halves;
 /// AT_HANDLE_FID makes the same; the mount id is statx's
 fn encode() -> R {
-    let mut fh = Fh::new(MAX_HANDLE_SZ);
+    let mut fh = empty(MAX_HANDLE_SZ);
     let mut id = -1i64;
     let r = n2h(AT_FDCWD, F, &mut fh, &mut id, 0);
     check(b"name_to_handle_at", r == 0, r)?;
@@ -224,7 +210,7 @@ fn encode() -> R {
     check(b"mount id", got as u64 == st.stx_mnt_id, got)?;
     check(b"mount id is an int", id >> 32 == -1, id)?;
     let fid = handle(F, AT_HANDLE_FID)?;
-    check(b"fid same", fid.same(&fh), i64::from(fid.ty))
+    check(b"fid same", same(&fid, &fh), i64::from(fid.ty))
 }
 
 /// Too small: EOVERFLOW with the size needed and type 255, mount id
@@ -232,7 +218,7 @@ fn encode() -> R {
 fn overflow() -> R {
     let st = statx(F, STATX_MNT_ID);
     for room in [0u32, 11] {
-        let mut fh = Fh::new(room);
+        let mut fh = empty(room);
         let mut id = -1i64;
         let r = n2h(AT_FDCWD, F, &mut fh, &mut id, 0);
         check(b"too small", r == EOVERFLOW, r)?;
@@ -241,19 +227,19 @@ fn overflow() -> R {
         check(b"body untouched", fh.f[0] == 0, i64::from(fh.f[0]))?;
         check(b"mount id", (id & 0xffff_ffff) as u64 == st.stx_mnt_id, id)?;
     }
-    let mut fh = Fh::new(MAX_HANDLE_SZ + 1);
+    let mut fh = empty(MAX_HANDLE_SZ + 1);
     let mut id = 0;
     let r = n2h(AT_FDCWD, F, &mut fh, &mut id, 0);
     check(b"past MAX_HANDLE_SZ", r == EINVAL, r)?;
     // 13 bytes of room: three words fit
-    let mut fh = Fh::new(13);
+    let mut fh = empty(13);
     let r = n2h(AT_FDCWD, F, &mut fh, &mut id, 0);
     check(b"13 bytes", r == 0 && fh.bytes == 12, r)
 }
 
 /// Flag checks
 fn flags() -> R {
-    let mut fh = Fh::new(MAX_HANDLE_SZ);
+    let mut fh = empty(MAX_HANDLE_SZ);
     let mut id = 0;
     let r = n2h(AT_FDCWD, F, &mut fh, &mut id, AT_RECURSIVE);
     check(b"unknown flag", r == EINVAL, r)?;
@@ -284,16 +270,16 @@ fn flags() -> R {
 fn paths() -> R {
     let f = handle(F, 0)?;
     let s = handle(S, 0)?;
-    check(b"symlink's own", !s.same(&f), 0)?;
+    check(b"symlink's own", !same(&s, &f), 0)?;
     let t = handle(S, AT_SYMLINK_FOLLOW)?;
-    check(b"followed", t.same(&f), 0)?;
+    check(b"followed", same(&t, &f), 0)?;
     let fd = open_fd(F, false)?;
-    let mut e = Fh::new(MAX_HANDLE_SZ);
+    let mut e = empty(MAX_HANDLE_SZ);
     let mut id = 0;
     let r1 = n2h(fd, c"", &mut e, &mut id, AT_EMPTY_PATH);
     let r2 = n2h(fd, c"", &mut e, &mut id, 0);
     sys_close(fd as u64);
-    check(b"empty path", r1 == 0 && e.same(&f), r1)?;
+    check(b"empty path", r1 == 0 && same(&e, &f), r1)?;
     check(b"empty without flag", r2 == ENOENT, r2)
 }
 
@@ -469,7 +455,7 @@ fn fid() -> R {
     }
     sys_close(sys_open(RAMF, O_CREAT | O_WRONLY, 0o644) as u64);
     let r = (|| {
-        let mut fh = Fh::new(MAX_HANDLE_SZ);
+        let mut fh = empty(MAX_HANDLE_SZ);
         let mut id = 0;
         let r = n2h(AT_FDCWD, RAMF, &mut fh, &mut id, 0);
         check(b"ramfs handle", r == EOPNOTSUPP, r)?;
@@ -485,7 +471,7 @@ fn fid() -> R {
         // A pipe (pipefs has no export operations either)
         let mut p = [0i32; 2];
         check(b"pipe", sys_pipe2(&mut p, 0) == 0, 0)?;
-        let mut ph = Fh::new(MAX_HANDLE_SZ);
+        let mut ph = empty(MAX_HANDLE_SZ);
         let r1 = n2h(p[0], c"", &mut ph, &mut id, AT_EMPTY_PATH);
         let r2 = n2h(p[0], c"", &mut ph, &mut id, AT_EMPTY_PATH | AT_HANDLE_FID);
         sys_close(p[0] as u64);
@@ -501,7 +487,7 @@ fn fid() -> R {
 
 /// AT_HANDLE_MNT_ID_UNIQUE writes the u64 unique id
 fn mnt_id_unique() -> R {
-    let mut fh = Fh::new(MAX_HANDLE_SZ);
+    let mut fh = empty(MAX_HANDLE_SZ);
     let mut id = 0i64;
     let r = n2h(AT_FDCWD, F, &mut fh, &mut id, AT_HANDLE_MNT_ID_UNIQUE);
     check(b"name_to_handle_at", r == 0, r)?;
@@ -536,9 +522,9 @@ fn perm() -> R {
                 return 1;
             }
             let mfd = sys_open(MP, O_RDONLY | O_DIRECTORY, 0) as i32;
-            let mut h = Fh::new(MAX_HANDLE_SZ);
+            let mut h = empty(MAX_HANDLE_SZ);
             let mut id = 0;
-            if n2h(AT_FDCWD, F, &mut h, &mut id, 0) != 0 || !h.same(&f) {
+            if n2h(AT_FDCWD, F, &mut h, &mut id, 0) != 0 || !same(&h, &f) {
                 return 2;
             }
             if obh_ret(mfd, &f, O_RDONLY) != EPERM {

@@ -52,7 +52,7 @@ fn io_uring_cycle() -> i64 {
 fn mq_cycle() -> i64 {
     let name = c"fd_leak_mq";
     let attr = MqAttr::new(4, 64);
-    let fd = sys_mq_open(name, (O_RDWR | O_CREAT) as i32, 0o600, &attr);
+    let fd = sys_mq_open(name, (O_RDWR | O_CREAT) as i32, 0o600, Some(&attr));
     sys_mq_unlink(name);
     fd_cycle(fd)
 }

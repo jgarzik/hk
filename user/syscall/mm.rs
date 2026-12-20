@@ -3,6 +3,7 @@
 use crate::arch::*;
 use crate::buf::{IoIn, IoOut, Remote};
 use core::ffi::CStr;
+use core::ptr;
 
 /// membarrier command constants
 pub const MEMBARRIER_CMD_QUERY: i32 = 0;
@@ -72,8 +73,10 @@ pub fn sys_msync(addr: u64, length: u64, flags: i32) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_mincore(addr: u64, length: u64, vec: *mut u8) -> i64 {
-    unsafe { syscall!(SYS_MINCORE, addr, length, vec) }
+pub fn sys_mincore(addr: u64, length: u64, vec: &mut [u8]) -> i64 {
+    assert!(length.div_ceil(4096) <= vec.len() as u64);
+    // SAFETY: `vec` has a byte for each page
+    unsafe { syscall!(SYS_MINCORE, addr, length, vec.as_mut_ptr()) }
 }
 
 #[inline(always)]
@@ -86,6 +89,21 @@ pub fn sys_mremap(old_addr: u64, old_len: u64, new_len: u64, flags: u32, new_add
     unsafe { syscall!(SYS_MREMAP, old_addr, old_len, new_len, flags, new_addr) }
 }
 
+/// Whether `mask` has the `maxnode` - 1 bits the kernel uses of it, or it
+/// refuses the count (none, or more than a page of bits)
+fn holds(mask: &[u64], maxnode: u64) -> bool {
+    let bits = maxnode.wrapping_sub(1);
+    bits > 4096 * 8 || bits.div_ceil(64) <= mask.len() as u64
+}
+
+/// NULL for `None`
+fn nodes(mask: Option<&[u64]>, maxnode: u64) -> *const u64 {
+    mask.map_or(ptr::null(), |m| {
+        assert!(holds(m, maxnode));
+        m.as_ptr()
+    })
+}
+
 /// get_mempolicy - Get NUMA memory policy
 ///
 /// # Arguments
@@ -96,13 +114,18 @@ pub fn sys_mremap(old_addr: u64, old_len: u64, new_len: u64, flags: u32, new_add
 /// * `flags` - MPOL_F_NODE, MPOL_F_ADDR, MPOL_F_MEMS_ALLOWED
 #[inline(always)]
 pub fn sys_get_mempolicy(
-    policy: *mut i32,
-    nodemask: *mut u64,
+    policy: &mut i32,
+    nodemask: Option<&mut [u64]>,
     maxnode: u64,
     addr: u64,
     flags: u64,
 ) -> i64 {
-    unsafe { syscall!(SYS_GET_MEMPOLICY, policy, nodemask, maxnode, addr, flags) }
+    let mask = nodemask.map_or(ptr::null_mut(), |m| {
+        assert!(holds(m, maxnode));
+        m.as_mut_ptr()
+    });
+    // SAFETY: `maxnode` is checked against the mask
+    unsafe { syscall!(SYS_GET_MEMPOLICY, policy, mask, maxnode, addr, flags) }
 }
 
 /// set_mempolicy - Set NUMA memory policy for process
@@ -112,8 +135,10 @@ pub fn sys_get_mempolicy(
 /// * `nodemask` - Pointer to node mask
 /// * `maxnode` - Size of nodemask in bits
 #[inline(always)]
-pub fn sys_set_mempolicy(mode: i32, nodemask: *const u64, maxnode: u64) -> i64 {
-    unsafe { syscall!(SYS_SET_MEMPOLICY, mode, nodemask, maxnode) }
+pub fn sys_set_mempolicy(mode: i32, nodemask: Option<&[u64]>, maxnode: u64) -> i64 {
+    let mask = nodes(nodemask, maxnode);
+    // SAFETY: `maxnode` is checked against the mask
+    unsafe { syscall!(SYS_SET_MEMPOLICY, mode, mask, maxnode) }
 }
 
 /// mbind - Set NUMA memory policy for a memory range
@@ -130,11 +155,13 @@ pub fn sys_mbind(
     start: u64,
     len: u64,
     mode: u64,
-    nodemask: *const u64,
+    nodemask: Option<&[u64]>,
     maxnode: u64,
     flags: u32,
 ) -> i64 {
-    unsafe { syscall!(SYS_MBIND, start, len, mode, nodemask, maxnode, flags) }
+    let mask = nodes(nodemask, maxnode);
+    // SAFETY: `maxnode` is checked against the mask
+    unsafe { syscall!(SYS_MBIND, start, len, mode, mask, maxnode, flags) }
 }
 
 /// migrate_pages - Migrate pages between NUMA nodes
@@ -148,10 +175,12 @@ pub fn sys_mbind(
 pub fn sys_migrate_pages(
     pid: i64,
     maxnode: u64,
-    old_nodes: *const u64,
-    new_nodes: *const u64,
+    old_nodes: Option<&[u64]>,
+    new_nodes: Option<&[u64]>,
 ) -> i64 {
-    unsafe { syscall!(SYS_MIGRATE_PAGES, pid, maxnode, old_nodes, new_nodes) }
+    let (old, new) = (nodes(old_nodes, maxnode), nodes(new_nodes, maxnode));
+    // SAFETY: `maxnode` is checked against the mask
+    unsafe { syscall!(SYS_MIGRATE_PAGES, pid, maxnode, old, new) }
 }
 
 /// move_pages - Move pages to specific NUMA nodes
@@ -166,13 +195,26 @@ pub fn sys_migrate_pages(
 #[inline(always)]
 pub fn sys_move_pages(
     pid: i64,
-    nr_pages: u64,
-    pages: *const u64,
-    nodes: *const i32,
-    status: *mut i32,
+    pages: &[u64],
+    nodes: Option<&[i32]>,
+    status: &mut [i32],
     flags: i32,
 ) -> i64 {
-    unsafe { syscall!(SYS_MOVE_PAGES, pid, nr_pages, pages, nodes, status, flags) }
+    let n = pages.len();
+    assert!(status.len() >= n && nodes.is_none_or(|l| l.len() >= n));
+    let nodes = nodes.map_or(ptr::null(), <[i32]>::as_ptr);
+    // SAFETY: every list has an entry for each page
+    unsafe {
+        syscall!(
+            SYS_MOVE_PAGES,
+            pid,
+            n,
+            pages.as_ptr(),
+            nodes,
+            status.as_mut_ptr(),
+            flags
+        )
+    }
 }
 
 /// membarrier(cmd, flags, cpu_id) - memory barrier across threads

@@ -218,7 +218,7 @@ fn check_elapsed(name: &[u8], ret: i64, expect_ret: i64, elapsed: u64) {
 /// poll(NULL, 0, 300) sleeps ~300 ms of CLOCK_MONOTONIC time
 fn test_poll_timeout() {
     let t0 = now_ms();
-    let r = sys_poll(core::ptr::null_mut(), 0, 300);
+    let r = sys_poll(&mut [], 300);
     check_elapsed(b"TIMING_POLL_300MS", r, 0, now_ms() - t0);
 }
 
@@ -246,7 +246,7 @@ fn test_poll_pipe_timeout() {
         revents: 0,
     };
     let t0 = now_ms();
-    let r = sys_poll(&mut pfd, 1, 300);
+    let r = sys_poll(core::slice::from_mut(&mut pfd), 300);
     check_elapsed(b"TIMING_POLL_PIPE_300MS", r, 0, now_ms() - t0);
     sys_close(fds[0] as u64);
     sys_close(fds[1] as u64);
@@ -510,7 +510,9 @@ fn test_pipe_wake_stress() {
                 revents: 0,
             };
             let mut b = [0u8; 1];
-            if sys_poll(&mut pfd, 1, 3000) != 1 || sys_read(fds[0] as u64, &mut b) != 1 {
+            if sys_poll(core::slice::from_mut(&mut pfd), 3000) != 1
+                || sys_read(fds[0] as u64, &mut b) != 1
+            {
                 failed_round = round as i64;
                 break 'rounds;
             }
@@ -972,11 +974,11 @@ fn test_epoll_block() {
     sys_pipe(&mut p);
     let ep = sys_epoll_create1(0) as i32;
     let ev = EpollEvent::new(EPOLLIN, 7);
-    sys_epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev);
+    sys_epoll_ctl(ep, EPOLL_CTL_ADD, p[0], Some(&ev));
     unsafe { WAKE_FD = p[1] };
     let pid = later(100, write_wake_fd);
     let mut out = [EpollEvent::empty(); 2];
-    let r = sys_epoll_wait(ep, out.as_mut_ptr(), 2, -1);
+    let r = sys_epoll_wait(ep, &mut out, -1);
     let _ = reap_within(pid, 5000);
     for f in [p[0], p[1], ep] {
         sys_close(f as u64);
@@ -1032,7 +1034,7 @@ fn test_sigtimedwait_block() {
 /// CLOCK_REALTIME timeout (~300 ms)
 fn test_mq_timeout() {
     let name = c"hk_timing_mq";
-    let fd = sys_mq_open(name, (O_CREAT | O_RDWR) as i32, 0o600, core::ptr::null()) as i32;
+    let fd = sys_mq_open(name, (O_CREAT | O_RDWR) as i32, 0o600, None) as i32;
     if fd < 0 {
         fail_num(b"TIMING_MQ_TIMEOUT:FAIL mq_open ", fd as i64);
         return;
@@ -1052,7 +1054,7 @@ fn test_mq_timeout() {
     }
     let mut buf = [0u8; 8192];
     let t0 = now_ms();
-    let r = sys_mq_timedreceive(fd, &mut buf, core::ptr::null_mut(), &abs);
+    let r = sys_mq_timedreceive(fd, &mut buf, None, Some(&abs));
     check_elapsed(b"TIMING_MQ_TIMEOUT", r, -110, now_ms() - t0);
     sys_close(fd as u64);
     sys_mq_unlink(name);
@@ -1060,7 +1062,7 @@ fn test_mq_timeout() {
 
 fn send_wake_msg() {
     let m: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, b'h', b'i', 0, 0, 0, 0, 0, 0];
-    sys_msgsnd(unsafe { WAKE_ID }, m.as_ptr(), 2, 0);
+    sys_msgsnd(unsafe { WAKE_ID }, &m, 2, 0);
 }
 
 /// msgrcv sleeps until another process sends
@@ -1069,7 +1071,7 @@ fn test_msgrcv_block() {
     unsafe { WAKE_ID = id };
     let pid = later(100, send_wake_msg);
     let mut m = [0u8; 16];
-    let r = sys_msgrcv(id, m.as_mut_ptr(), 8, 0, 0);
+    let r = sys_msgrcv(id, &mut m, 8, 0, 0);
     let _ = reap_within(pid, 5000);
     sys_msgctl(id, IPC_RMID, 0);
     print(b"TIMING_MSGRCV_BLOCK");
@@ -1086,7 +1088,7 @@ fn sem_post() {
         sem_op: 1,
         sem_flg: 0,
     };
-    sys_semop(unsafe { WAKE_ID }, &op, 1);
+    sys_semop(unsafe { WAKE_ID }, core::slice::from_ref(&op));
 }
 
 /// semop(-1) sleeps until another process increments
@@ -1099,7 +1101,7 @@ fn test_semop_block() {
         sem_op: -1,
         sem_flg: 0,
     };
-    let r = sys_semop(id, &op, 1);
+    let r = sys_semop(id, core::slice::from_ref(&op));
     let _ = reap_within(pid, 5000);
     sys_semctl(id, 0, IPC_RMID, 0);
     print(b"TIMING_SEMOP_BLOCK");

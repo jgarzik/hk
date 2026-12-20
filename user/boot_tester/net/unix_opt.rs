@@ -191,7 +191,7 @@ fn pidfd_is(t: &mut T, fd: i64, pid: i64) {
     t.eq(b"FD_CLOEXEC", sys_fcntl(fd, F_GETFD, 0) & 1, 1);
     t.eq(
         b"pidfd_send_signal 0",
-        sys_pidfd_send_signal(fd, 0, core::ptr::null(), 0),
+        sys_pidfd_send_signal(fd, 0, None, 0),
         0,
     );
     close(fd);

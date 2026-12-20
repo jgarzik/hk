@@ -69,7 +69,7 @@ fn test_get_mempolicy_default() {
     print(b"  get_mempolicy default: ");
 
     let mut policy: i32 = -1;
-    let ret = sys_get_mempolicy(&mut policy as *mut i32, core::ptr::null_mut(), 0, 0, 0);
+    let ret = sys_get_mempolicy(&mut policy, None, 0, 0, 0);
 
     if ret == 0 && policy == MPOL_DEFAULT {
         println(b"PASS");
@@ -87,7 +87,7 @@ fn test_get_mempolicy_default() {
 fn test_set_mempolicy_default() {
     print(b"  set_mempolicy DEFAULT: ");
 
-    let ret = sys_set_mempolicy(MPOL_DEFAULT, core::ptr::null(), 0);
+    let ret = sys_set_mempolicy(MPOL_DEFAULT, None, 0);
 
     if ret == 0 {
         println(b"PASS");
@@ -103,7 +103,7 @@ fn test_set_mempolicy_default() {
 fn test_set_mempolicy_local() {
     print(b"  set_mempolicy LOCAL: ");
 
-    let ret = sys_set_mempolicy(MPOL_LOCAL, core::ptr::null(), 0);
+    let ret = sys_set_mempolicy(MPOL_LOCAL, None, 0);
 
     if ret == 0 {
         println(b"PASS");
@@ -121,7 +121,7 @@ fn test_set_mempolicy_bind_node0() {
 
     // Node mask with only bit 0 set (node 0)
     let nodemask: u64 = 1;
-    let ret = sys_set_mempolicy(MPOL_BIND, &nodemask as *const u64, 64);
+    let ret = sys_set_mempolicy(MPOL_BIND, Some(&[nodemask]), 64);
 
     if ret == 0 {
         println(b"PASS");
@@ -160,7 +160,7 @@ fn test_mbind_anonymous() {
         ptr as u64,
         4096,
         MPOL_BIND as u64,
-        &nodemask as *const u64,
+        Some(&[nodemask]),
         64,
         0, // no flags
     );
@@ -186,8 +186,8 @@ fn test_get_mempolicy_nodemask() {
     let mut nodemask: u64 = 0;
 
     let ret = sys_get_mempolicy(
-        &mut policy as *mut i32,
-        &mut nodemask as *mut u64,
+        &mut policy,
+        Some(core::slice::from_mut(&mut nodemask)),
         64, // maxnode
         0,
         0,
@@ -214,7 +214,7 @@ fn test_migrate_pages_self() {
     let old_nodes: u64 = 1; // bit 0 = node 0
     let new_nodes: u64 = 1; // bit 0 = node 0
 
-    let ret = sys_migrate_pages(0, 64, &old_nodes as *const u64, &new_nodes as *const u64);
+    let ret = sys_migrate_pages(0, 64, Some(&[old_nodes]), Some(&[new_nodes]));
 
     if ret == 0 {
         println(b"PASS");
@@ -230,7 +230,7 @@ fn test_migrate_pages_self() {
 fn test_migrate_pages_null_masks() {
     print(b"  migrate_pages null masks: ");
 
-    let ret = sys_migrate_pages(0, 64, core::ptr::null(), core::ptr::null());
+    let ret = sys_migrate_pages(0, 64, None, None);
 
     // NULL new_nodes is an empty mask: EINVAL (Linux kernel_migrate_pages)
     if ret == -22 {
@@ -272,10 +272,9 @@ fn test_move_pages_query() {
 
     let ret = sys_move_pages(
         0,
-        1,
-        pages.as_ptr(),
-        core::ptr::null(), // Query mode
-        status.as_mut_ptr(),
+        &pages,
+        None, // Query mode
+        &mut status,
         0,
     );
 
@@ -321,7 +320,7 @@ fn test_move_pages_node0() {
     let nodes: [i32; 1] = [0]; // Node 0
     let mut status: [i32; 1] = [-1];
 
-    let ret = sys_move_pages(0, 1, pages.as_ptr(), nodes.as_ptr(), status.as_mut_ptr(), 0);
+    let ret = sys_move_pages(0, &pages, Some(&nodes), &mut status, 0);
 
     sys_munmap(ptr as u64, 4096);
 
@@ -363,7 +362,7 @@ fn test_move_pages_invalid_node() {
     let nodes: [i32; 1] = [63];
     let mut status: [i32; 1] = [0];
 
-    let ret = sys_move_pages(0, 1, pages.as_ptr(), nodes.as_ptr(), status.as_mut_ptr(), 0);
+    let ret = sys_move_pages(0, &pages, Some(&nodes), &mut status, 0);
 
     sys_munmap(ptr as u64, 4096);
 
@@ -405,13 +404,12 @@ fn test_migrate_pages_perm() {
             sys_exit(0);
         }
         let node0: u64 = 1;
-        let mask = &node0 as *const u64;
+        let mask = Some(&[node0][..]);
         let word = 0u64;
         let pages: [u64; 1] = [&word as *const u64 as u64];
         let mut status: [i32; 1] = [0];
-        let none = core::ptr::null();
         let mut move_query =
-            |pid: i64, n: u64| sys_move_pages(pid, n, pages.as_ptr(), none, status.as_mut_ptr(), 0);
+            |pid: i64, n: usize| sys_move_pages(pid, &pages[..n], None, &mut status, 0);
         let code = if sys_migrate_pages(99_999_999, 64, mask, mask) != ESRCH {
             2
         } else if sys_migrate_pages(1, 64, mask, mask) != EPERM {
@@ -465,19 +463,19 @@ fn run(name: &[u8], f: fn() -> R) {
 
 /// Back to MPOL_DEFAULT
 fn reset() {
-    sys_set_mempolicy(MPOL_DEFAULT, core::ptr::null(), 0);
+    sys_set_mempolicy(MPOL_DEFAULT, None, 0);
 }
 
 /// set_mempolicy with a one-word mask, all 64 bits read
 fn set1(mode: i32, mask: u64) -> i64 {
-    sys_set_mempolicy(mode, &mask, 65)
+    sys_set_mempolicy(mode, Some(&[mask]), 65)
 }
 
 /// (return, policy, mask) of get_mempolicy with a one-word mask
 fn get1(addr: u64, flags: u64) -> (i64, i32, u64) {
     let mut p = -1;
     let mut m = !0u64;
-    let r = sys_get_mempolicy(&mut p, &mut m, 64, addr, flags);
+    let r = sys_get_mempolicy(&mut p, Some(core::slice::from_mut(&mut m)), 64, addr, flags);
     (r, p, m)
 }
 
@@ -517,7 +515,7 @@ fn set_get() -> R {
     check(b"local with nodes", r == EINVAL, r)?;
     let r = set1(MPOL_BIND, 0);
     check(b"bind without nodes", r == EINVAL, r)?;
-    let r = sys_set_mempolicy(MPOL_INTERLEAVE, core::ptr::null(), 64);
+    let r = sys_set_mempolicy(MPOL_INTERLEAVE, None, 64);
     check(b"interleave null mask", r == EINVAL, r)?;
     let r = set1(MPOL_PREFERRED, 1);
     check(b"preferred", r == 0, r)?;
@@ -531,29 +529,29 @@ fn set_get() -> R {
 /// MAX_NUMNODES must be zero; more than a page of bits is EINVAL
 fn maxnode() -> R {
     let one = 1u64;
-    let r = sys_set_mempolicy(MPOL_BIND, &one, 0);
+    let r = sys_set_mempolicy(MPOL_BIND, Some(&[one]), 0);
     check(b"maxnode 0", r == EINVAL, r)?;
-    let r = sys_set_mempolicy(MPOL_BIND, &one, 1);
+    let r = sys_set_mempolicy(MPOL_BIND, Some(&[one]), 1);
     check(b"maxnode 1", r == EINVAL, r)?;
-    let r = sys_set_mempolicy(MPOL_BIND, &one, 2);
+    let r = sys_set_mempolicy(MPOL_BIND, Some(&[one]), 2);
     check(b"maxnode 2", r == 0, r)?;
     let top = 1u64 << 63;
-    let r = sys_set_mempolicy(MPOL_BIND, &top, 64);
+    let r = sys_set_mempolicy(MPOL_BIND, Some(&[top]), 64);
     check(b"bit 63 of 64", r == EINVAL, r)?;
-    let r = sys_set_mempolicy(MPOL_BIND, &(top | 1), 64);
+    let r = sys_set_mempolicy(MPOL_BIND, Some(&[top | 1]), 64);
     check(b"bits 0 and 63 of 64", r == 0, r)?;
     // A page of bits; 1100 is past any MAX_NUMNODES (at most 1024)
     let mut page = [0u64; 512];
     page[0] = 1;
     page[1100 / 64] = 1 << (1100 % 64);
-    let r = sys_set_mempolicy(MPOL_BIND, page.as_ptr(), 2048);
+    let r = sys_set_mempolicy(MPOL_BIND, Some(&page), 2048);
     check(b"node 1100", r == EINVAL, r)?;
     page[1100 / 64] = 0;
-    let r = sys_set_mempolicy(MPOL_BIND, page.as_ptr(), 2048);
+    let r = sys_set_mempolicy(MPOL_BIND, Some(&page), 2048);
     check(b"2047 bits", r == 0, r)?;
-    let r = sys_set_mempolicy(MPOL_BIND, page.as_ptr(), PAGE * 8 + 1);
+    let r = sys_set_mempolicy(MPOL_BIND, Some(&page), PAGE * 8 + 1);
     check(b"a page of bits", r == 0, r)?;
-    let r = sys_set_mempolicy(MPOL_BIND, page.as_ptr(), PAGE * 8 + 2);
+    let r = sys_set_mempolicy(MPOL_BIND, Some(&page), PAGE * 8 + 2);
     check(b"past a page", r == EINVAL, r)
 }
 
@@ -627,16 +625,16 @@ fn get_flags() -> R {
     check(b"interleave next node", r == 0 && p == 0 && m == 1, r)?;
     let mut p = -1;
     let mut w = [!0u64; 3];
-    let r = sys_get_mempolicy(&mut p, w.as_mut_ptr(), 0, 0, 0);
+    let r = sys_get_mempolicy(&mut p, Some(&mut w), 0, 0, 0);
     check(b"maxnode 0", r == EINVAL, r)?;
-    let r = sys_get_mempolicy(&mut p, core::ptr::null_mut(), 0, 0, 0);
+    let r = sys_get_mempolicy(&mut p, None, 0, 0, 0);
     check(b"no mask", r == 0 && p == MPOL_INTERLEAVE, r)?;
-    let r = sys_get_mempolicy(&mut p, w.as_mut_ptr(), 129, 0, 0);
+    let r = sys_get_mempolicy(&mut p, Some(&mut w), 129, 0, 0);
     check(b"129 bits", r == 0, r)?;
     check(b"word 0", w[0] == 1, w[0] as i64)?;
     check(b"word 1 zeroed", w[1] == 0, w[1] as i64)?;
     check(b"word 2 kept", w[2] == !0, w[2] as i64)?;
-    let r = sys_get_mempolicy(&mut p, w.as_mut_ptr(), PAGE * 8 + 2, 0, 0);
+    let r = sys_get_mempolicy(&mut p, Some(&mut w), PAGE * 8 + 2, 0, 0);
     check(b"past a page", r == EINVAL, r)
 }
 
@@ -719,7 +717,7 @@ const MPOL_MF_LAZY: u32 = 8;
 
 /// mbind with a one-word mask, all 64 bits read
 fn mbind1(a: u64, len: u64, mode: i32, mask: u64, flags: u32) -> i64 {
-    sys_mbind(a, len, mode as u64, &mask, 65, flags)
+    sys_mbind(a, len, mode as u64, Some(&[mask]), 65, flags)
 }
 
 /// The VMA policy at `a` is `want` with nodes `mask`
@@ -915,8 +913,8 @@ fn brk_steps(base: u64) -> R {
 /// maxnode 1 holds no node bits, so the new nodes are empty (EINVAL)
 fn migrate_maxnode() -> R {
     let one = 1u64;
-    let r = sys_migrate_pages(0, 1, &one, &one);
+    let r = sys_migrate_pages(0, 1, Some(&[one]), Some(&[one]));
     check(b"maxnode 1", r == -22, r)?;
-    let r = sys_migrate_pages(0, 2, &one, &one);
+    let r = sys_migrate_pages(0, 2, Some(&[one]), Some(&[one]));
     check(b"maxnode 2", r >= 0, r)
 }

@@ -1085,13 +1085,13 @@ fn test_dgram_peer_wake() {
     while send(c, b"m", MSG_DONTWAIT) == 1 {}
     let ep = sys_epoll_create1(0) as i32;
     let e = EpollEvent::new(EPOLLOUT | EPOLLET, 7);
-    t.eq(b"epoll add", sys_epoll_ctl(ep, EPOLL_CTL_ADD, c, &e), 0);
-    let mut out = [EpollEvent::empty(); 1];
     t.eq(
-        b"not writable",
-        sys_epoll_wait(ep, out.as_mut_ptr(), 1, 0),
+        b"epoll add",
+        sys_epoll_ctl(ep, EPOLL_CTL_ADD, c, Some(&e)),
         0,
     );
+    let mut out = [EpollEvent::empty(); 1];
+    t.eq(b"not writable", sys_epoll_wait(ep, &mut out, 0), 0);
     let pid = sys_fork();
     if pid == 0 {
         msleep(100);
@@ -1099,7 +1099,7 @@ fn test_dgram_peer_wake() {
         recv(srv, &mut buf, 0);
         sys_exit(0);
     }
-    t.eq(b"woken", sys_epoll_wait(ep, out.as_mut_ptr(), 1, 5000), 1);
+    t.eq(b"woken", sys_epoll_wait(ep, &mut out, 5000), 1);
     wait_status(pid);
     while send(c, b"m", MSG_DONTWAIT) == 1 {}
     t.eq(b"full", poll1(c, POLLOUT, 0).0, 0);
@@ -1410,7 +1410,7 @@ const PG_SORTED: [u32; 3] = [3, 7, 1000];
 /// connect capture them; still reported after the groups change
 fn peergroups_child(sa: &Sun) -> u64 {
     let g = [1000u32, 7, 3];
-    if sys_setgroups(3, g.as_ptr()) != 0 {
+    if sys_setgroups(&g) != 0 {
         return 90;
     }
     let (_a, b) = pair(SOCK_STREAM);
@@ -1418,7 +1418,7 @@ fn peergroups_child(sa: &Sun) -> u64 {
     if uconnect(c, sa) != 0 {
         return 91;
     }
-    if sys_setgroups(0, core::ptr::null()) != 0 {
+    if sys_setgroups(&[]) != 0 {
         return 92;
     }
     let mut buf = [0u8; 16];

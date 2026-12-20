@@ -169,7 +169,7 @@ fn epoll_wait_mask(timeout: i32, mask: &u64, size: usize) -> i64 {
         return epfd;
     }
     let mut ev = [EpollEvent::new(0, 0); 1];
-    let r = sys_epoll_pwait(epfd as i32, ev.as_mut_ptr(), 1, timeout, mask, size);
+    let r = sys_epoll_pwait(epfd as i32, &mut ev, timeout, Some(mask), size);
     sys_close(epfd as u64);
     r
 }
@@ -238,12 +238,12 @@ fn test_ppoll_restore() {
         events: 1, // POLLIN
         revents: 0,
     }];
-    let ts = Timespec {
+    let mut ts = Timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     let orig = set_mask(USR1);
-    let r = sys_ppoll(pfd.as_mut_ptr(), 1, &ts, &USR2 as *const u64 as u64, 8);
+    let r = sys_ppoll(&mut pfd, Some(&mut ts), Some(&USR2), 8);
     let after = get_mask();
     set_mask(orig);
     sys_close(fds[0] as u64);

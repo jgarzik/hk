@@ -10,12 +10,13 @@
 use crate::harness::pass;
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    FdSet, GETALL, GETVAL, IPC_CREAT, IPC_PRIVATE, IPC_RMID, IPC_STAT, IoIn, IoOut, O_NONBLOCK,
-    O_RDONLY, POLLIN, POLLNVAL, POLLOUT, PollFd, SETALL, SETVAL, Sembuf, Semid64Ds, Span, Timespec,
-    Timeval, sys_clock_gettime, sys_close, sys_msgctl, sys_msgget, sys_msgrcv, sys_msgsnd,
-    sys_open, sys_pipe, sys_pipe2, sys_poll, sys_read, sys_select, sys_semctl, sys_semget,
-    sys_semop, sys_semtimedop, sys_sendfile, sys_shmat, sys_shmctl, sys_shmdt, sys_shmget,
-    sys_splice, sys_tee, sys_vmsplice, sys_vmsplice_read, sys_write,
+    FdSet, GETALL, GETVAL, IPC_CREAT, IPC_NOWAIT, IPC_PRIVATE, IPC_RMID, IPC_STAT, IoIn, IoOut,
+    O_NONBLOCK, O_RDONLY, POLLIN, POLLNVAL, POLLOUT, PollFd, SETALL, SETVAL, SYS_MSGRCV,
+    SYS_MSGSND, Sembuf, Semid64Ds, Span, Timespec, Timeval, sys_clock_gettime, sys_close,
+    sys_msgctl, sys_msgget, sys_msgrcv, sys_msgsnd, sys_open, sys_pipe, sys_pipe2, sys_poll,
+    sys_read, sys_select, sys_semctl, sys_semget, sys_semop, sys_semtimedop, sys_sendfile,
+    sys_shmat, sys_shmctl, sys_shmdt, sys_shmget, sys_splice, sys_tee, sys_vmsplice,
+    sys_vmsplice_read, sys_write, syscall6,
 };
 use hk_syscall::{O_CREAT, O_RDWR, O_TRUNC, sys_pread64, sys_unlink};
 
@@ -200,7 +201,7 @@ fn test_poll_data_ready() {
 
     // Poll for read readiness with timeout 0 (immediate)
     let mut fds = [PollFd::new(read_fd, POLLIN)];
-    let ret = sys_poll(fds.as_mut_ptr(), 1, 0);
+    let ret = sys_poll(&mut fds, 0);
 
     print(b"poll() returned ");
     print_num(ret);
@@ -233,7 +234,7 @@ fn test_poll_no_data() {
     // Don't write any data
     // Poll with timeout 0 (immediate return)
     let mut fds = [PollFd::new(read_fd, POLLIN)];
-    let ret = sys_poll(fds.as_mut_ptr(), 1, 0);
+    let ret = sys_poll(&mut fds, 0);
 
     print(b"poll() returned ");
     print_num(ret);
@@ -255,7 +256,7 @@ fn test_poll_no_data() {
 fn test_poll_invalid_fd() {
     // Poll a clearly invalid fd
     let mut fds = [PollFd::new(9999, POLLIN)];
-    let ret = sys_poll(fds.as_mut_ptr(), 1, 0);
+    let ret = sys_poll(&mut fds, 0);
 
     print(b"poll() returned ");
     print_num(ret);
@@ -284,7 +285,7 @@ fn test_poll_write_ready() {
 
     // Poll write end - should be ready (buffer empty)
     let mut fds = [PollFd::new(write_fd, POLLOUT)];
-    let ret = sys_poll(fds.as_mut_ptr(), 1, 0);
+    let ret = sys_poll(&mut fds, 0);
 
     print(b"poll() returned ");
     print_num(ret);
@@ -331,10 +332,10 @@ fn test_select_data_ready() {
 
     let ret = sys_select(
         read_fd + 1,
-        &mut readfds,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-        &mut tv,
+        Some(&mut readfds.bits),
+        None,
+        None,
+        Some(&mut tv),
     );
 
     print(b"select() returned ");
@@ -378,10 +379,10 @@ fn test_select_no_data() {
 
     let ret = sys_select(
         read_fd + 1,
-        &mut readfds,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-        &mut tv,
+        Some(&mut readfds.bits),
+        None,
+        None,
+        Some(&mut tv),
     );
 
     print(b"select() returned ");
@@ -601,7 +602,7 @@ fn test_semop_increment() {
 
     // Increment by 3
     let sop = Sembuf::new(0, 3, 0);
-    let ret = sys_semop(semid as i32, &sop, 1);
+    let ret = sys_semop(semid as i32, core::slice::from_ref(&sop));
 
     print(b"semop(+3) returned ");
     print_num(ret);
@@ -641,7 +642,7 @@ fn test_semtimedop_timeout() {
         tv_nsec: 1_000_000,
     }; // 1ms timeout
 
-    let ret = sys_semtimedop(semid as i32, &sop, 1, &timeout);
+    let ret = sys_semtimedop(semid as i32, core::slice::from_ref(&sop), &timeout);
 
     print(b"semtimedop(-1, 1ms timeout) returned ");
     print_num(ret);
@@ -684,6 +685,7 @@ struct TestMsg {
     mtype: i64,
     mtext: [u8; 32],
 }
+hk_syscall::pod!(TestMsg { mtype, mtext });
 
 /// Test msgsnd/msgrcv
 fn test_msgsnd_msgrcv() {
@@ -702,12 +704,7 @@ fn test_msgsnd_msgrcv() {
     let text = b"Hello, MQ!";
     send_msg.mtext[..text.len()].copy_from_slice(text);
 
-    let send_ret = sys_msgsnd(
-        msqid as i32,
-        &send_msg as *const TestMsg as *const u8,
-        text.len(),
-        0,
-    );
+    let send_ret = sys_msgsnd(msqid as i32, &send_msg, text.len(), 0);
 
     print(b"msgsnd() returned ");
     print_num(send_ret);
@@ -726,7 +723,7 @@ fn test_msgsnd_msgrcv() {
 
     let recv_ret = sys_msgrcv(
         msqid as i32,
-        &mut recv_msg as *mut TestMsg as *mut u8,
+        &mut recv_msg,
         32,
         0, // Receive any message type
         0,
@@ -1205,7 +1202,7 @@ fn mono_ms() -> i64 {
 /// Test: poll(NULL, 0, 30) is a plain 30ms sleep returning 0
 fn test_poll_empty_timeout() {
     let t0 = mono_ms();
-    let ret = sys_poll(core::ptr::null_mut(), 0, 30);
+    let ret = sys_poll(&mut [], 30);
     let dt = mono_ms() - t0;
     if ret == 0 && (20..2000).contains(&dt) {
         pass(b"POLL_EMPTY_TIMEOUT");
@@ -1224,9 +1221,8 @@ fn test_select_empty_timeout() {
         tv_sec: 0,
         tv_usec: 30_000,
     };
-    let null = core::ptr::null_mut();
     let t0 = mono_ms();
-    let ret = sys_select(0, null, null, null, &mut tv);
+    let ret = sys_select(0, None, None, None, Some(&mut tv));
     let dt = mono_ms() - t0;
     if ret == 0 && (20..2000).contains(&dt) {
         pass(b"SELECT_EMPTY_TIMEOUT");
@@ -1245,12 +1241,7 @@ fn msg_send(msqid: i32, mtype: i64, len: usize) -> i64 {
         mtype,
         mtext: [b'x'; 32],
     };
-    sys_msgsnd(
-        msqid,
-        &m as *const TestMsg as *const u8,
-        len,
-        hk_syscall::IPC_NOWAIT,
-    )
+    sys_msgsnd(msqid, &m, len, IPC_NOWAIT)
 }
 
 /// msgrcv into a `size`-byte buffer; (result, type received)
@@ -1259,13 +1250,7 @@ fn msg_recv(msqid: i32, size: usize, msgtyp: i64) -> (i64, i64) {
         mtype: 0,
         mtext: [0; 32],
     };
-    let r = sys_msgrcv(
-        msqid,
-        &mut m as *mut TestMsg as *mut u8,
-        size,
-        msgtyp,
-        hk_syscall::IPC_NOWAIT,
-    );
+    let r = sys_msgrcv(msqid, &mut m, size, msgtyp, IPC_NOWAIT);
     (r, m.mtype)
 }
 
@@ -1314,8 +1299,17 @@ fn test_ipc_size_errno() {
     const EINVAL: i64 = -22;
     let mut t = crate::harness::T::new(b"IPC_SIZE_ERRNO");
     let msqid = sys_msgget(IPC_PRIVATE, IPC_CREAT | 0o666) as i32;
-    t.eq(b"msgsnd msgmax", msg_send(msqid, 1, 65537), EINVAL);
-    t.eq(b"msgrcv neg", msg_recv(msqid, usize::MAX, 0).0, EINVAL);
+    let mut m = TestMsg {
+        mtype: 1,
+        mtext: [b'x'; 32],
+    };
+    let (id, at, nowait) = (msqid as u64, &raw mut m as u64, IPC_NOWAIT as u64);
+    // SAFETY: the size is refused before `m` is read
+    let r = unsafe { syscall6(SYS_MSGSND, id, at, 65537, nowait, 0, 0) };
+    t.eq(b"msgsnd msgmax", r, EINVAL);
+    // SAFETY: the size is refused before anything is written to `m`
+    let r = unsafe { syscall6(SYS_MSGRCV, id, at, u64::MAX, 0, nowait, 0) };
+    t.eq(b"msgrcv neg", r, EINVAL);
     sys_msgctl(msqid, IPC_RMID, 0);
     let r = hk_syscall::sys_shmget(IPC_PRIVATE, 1usize << 63, IPC_CREAT | 0o600);
     if r >= 0 {

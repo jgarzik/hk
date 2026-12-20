@@ -219,7 +219,7 @@ fn protect(i: u64) {
 /// Residency of the region (the mmap_lock for reading)
 fn residency() {
     let mut v = [0u8; PAGES as usize];
-    sys_mincore(BASE.load(Ordering::Relaxed), PAGES * PAGE, v.as_mut_ptr());
+    sys_mincore(BASE.load(Ordering::Relaxed), PAGES * PAGE, &mut v);
 }
 
 extern "C" fn protector(me: u64) -> ! {

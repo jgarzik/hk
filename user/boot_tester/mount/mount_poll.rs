@@ -159,7 +159,7 @@ fn poll_for(fd: i32, events: i16, ms: i32) -> i16 {
         events,
         revents: 0,
     };
-    let r = sys_poll(&mut p, 1, ms);
+    let r = sys_poll(core::slice::from_mut(&mut p), ms);
     if r < 0 { -1 } else { p.revents }
 }
 

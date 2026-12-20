@@ -397,7 +397,7 @@ pub fn msleep(ms: i64) {
 
 pub fn wait_readable(fd: i32, ms: i32) -> bool {
     let mut pfd = PollFd::new(fd, POLLIN);
-    sys_poll(&mut pfd, 1, ms) == 1 && pfd.revents & POLLIN != 0
+    sys_poll(core::slice::from_mut(&mut pfd), ms) == 1 && pfd.revents & POLLIN != 0
 }
 
 /// Link facts from an RTM_NEWLINK message

@@ -252,7 +252,7 @@ impl Set {
         sys_semctl(self.0, num, GETVAL, 0)
     }
     fn op(&self, sops: &[Sembuf]) -> i64 {
-        sys_semop(self.0, sops.as_ptr(), sops.len())
+        sys_semop(self.0, &sops)
     }
 }
 
@@ -294,7 +294,7 @@ fn sem_nowait_per_op() -> R {
         tv_nsec: 60_000_000,
     };
     let t0 = mono_ms();
-    let r = sys_semtimedop(set.0, sops.as_ptr(), 2, &ts);
+    let r = sys_semtimedop(set.0, &sops, &ts);
     let waited = mono_ms() - t0;
     check(b"timed out", r == EAGAIN, r)?;
     check(b"waited", waited >= 40, waited)?;
@@ -304,9 +304,9 @@ fn sem_nowait_per_op() -> R {
 fn sem_errno_order() -> R {
     let set = Set::new(1);
     let sop = [Sembuf::new(0, 1, 0)];
-    let r = sys_semop(set.0, sop.as_ptr(), 0);
+    let r = sys_semop(set.0, &sop[..0]);
     check(b"nsops 0", r == EINVAL, r)?;
-    let r = sys_semop(-1, sop.as_ptr(), 1);
+    let r = sys_semop(-1, &sop);
     check(b"semid -1", r == EINVAL, r)
 }
 
@@ -317,14 +317,14 @@ fn mutex_child(i: usize, out: &[AtomicI32]) {
     let p = [Sembuf::new(0, -1, 0)];
     let v = [Sembuf::new(0, 1, 0)];
     for _ in 0..ROUNDS {
-        if sys_semop(id, p.as_ptr(), 1) != 0 {
+        if sys_semop(id, &p) != 0 {
             out[2 + i].store(1, Ordering::Relaxed);
             return;
         }
         // A plain read-modify-write: only the semaphore orders it
         let c = out[1].load(Ordering::Relaxed);
         out[1].store(c + 1, Ordering::Relaxed);
-        sys_semop(id, v.as_ptr(), 1);
+        sys_semop(id, &v);
     }
 }
 
@@ -350,7 +350,7 @@ fn transfer_child(i: usize, out: &[AtomicI32]) {
     let (a, b) = if i % 2 == 0 { (0, 1) } else { (1, 0) };
     let mv = [Sembuf::new(a, -1, IPC_NOWAIT as i16), Sembuf::new(b, 1, 0)];
     for _ in 0..ROUNDS {
-        sys_semop(id, mv.as_ptr(), 2);
+        sys_semop(id, &mv);
     }
 }
 
@@ -405,7 +405,7 @@ fn sem_undo(child: fn(i32) -> u64, want: i64) -> R {
 
 fn undo_exit_child(id: i32) -> u64 {
     let op = [Sembuf::new(0, 3, UNDO)];
-    (sys_semop(id, op.as_ptr(), 1) != 0) as u64
+    (sys_semop(id, &op) != 0) as u64
 }
 
 /// The middle process: its CLONE_SYSVSEM child's +3 stays after that
@@ -414,7 +414,7 @@ fn undo_sysvsem_child(id: i32) -> u64 {
     let pid = sys_clone(SIGCHLD | CLONE_SYSVSEM, 0, 0, 0, 0);
     if pid == 0 {
         let op = [Sembuf::new(0, 3, UNDO)];
-        sys_exit((sys_semop(id, op.as_ptr(), 1) != 0) as u64);
+        sys_exit((sys_semop(id, &op) != 0) as u64);
     }
     if pid < 0 {
         return 2;
@@ -435,7 +435,7 @@ fn sem_undo_unshare_ipc() -> R {
     let pid = sys_fork();
     if pid == 0 {
         let op = [Sembuf::new(0, 3, UNDO)];
-        let ok = sys_semop(set.0, op.as_ptr(), 1) == 0 && sys_unshare(CLONE_NEWIPC) == 0;
+        let ok = sys_semop(set.0, &op) == 0 && sys_unshare(CLONE_NEWIPC) == 0;
         flag[0].store(if ok { 1 } else { -1 }, Ordering::Release);
         while flag[0].load(Ordering::Acquire) != 2 {
             hk_syscall::sys_sched_yield();
@@ -469,7 +469,7 @@ fn sem_clone_newipc_sysvsem() -> R {
 
 fn undo_setval_child(id: i32) -> u64 {
     let op = [Sembuf::new(0, 1, UNDO)];
-    if sys_semop(id, op.as_ptr(), 1) != 0 {
+    if sys_semop(id, &op) != 0 {
         return 1;
     }
     (sys_semctl(id, 0, SETVAL, 5) != 0) as u64 * 2
@@ -480,14 +480,14 @@ fn undo_erange_child(id: i32) -> u64 {
     let up = [Sembuf::new(0, 32767, UNDO)];
     let down = [Sembuf::new(0, -32767, 0)];
     let one = [Sembuf::new(0, 1, UNDO)];
-    if sys_semop(id, up.as_ptr(), 1) != 0 || sys_semop(id, down.as_ptr(), 1) != 0 {
+    if sys_semop(id, &up) != 0 || sys_semop(id, &down) != 0 {
         return 1;
     }
     // -32768 is the last adjustment allowed
-    if sys_semop(id, one.as_ptr(), 1) != 0 {
+    if sys_semop(id, &one) != 0 {
         return 2;
     }
-    if sys_semop(id, one.as_ptr(), 1) != -34 {
+    if sys_semop(id, &one) != -34 {
         return 3;
     }
     // The failed semop changed nothing: value 1; the exit adds -32768
@@ -504,7 +504,7 @@ fn undo_rmid_child(id: i32) -> u64 {
     // +2 with SEM_UNDO and +1 without on the parent's array
     let two = [Sembuf::new(0, 2, UNDO)];
     let plain = [Sembuf::new(0, 1, 0)];
-    if sys_semop(id, two.as_ptr(), 1) != 0 || sys_semop(id, plain.as_ptr(), 1) != 0 {
+    if sys_semop(id, &two) != 0 || sys_semop(id, &plain) != 0 {
         return 2;
     }
     if sys_semctl(a.0, 0, IPC_RMID, 0) != 0 {
@@ -550,7 +550,7 @@ fn sem_undo_wake() -> R {
 /// Block in semop(`sem_op` on `num`); exit 0 on EIDRM
 fn ncnt_child(id: i32, num: u16, sem_op: i16) -> ! {
     let op = [Sembuf::new(num, sem_op, 0)];
-    let r = sys_semop(id, op.as_ptr(), 1);
+    let r = sys_semop(id, &op);
     sys_exit(if r == -43 { 0 } else { 1 })
 }
 
@@ -600,7 +600,7 @@ fn timed(id: i32, sops: &[Sembuf]) -> i64 {
         tv_sec: 2,
         tv_nsec: 0,
     };
-    sys_semtimedop(id, sops.as_ptr(), sops.len(), &ts)
+    sys_semtimedop(id, &sops, &ts)
 }
 
 /// Children 0 and 1: semaphore 0 as a mutex around out[1]; children 2
@@ -723,9 +723,9 @@ fn msg_child(i: usize, out: &[AtomicI32]) {
     buf[0] = 1; // mtype 1
     for _ in 0..ROUNDS {
         let r = if i == 0 {
-            sys_msgsnd(id, buf.as_ptr(), MSG_SIZE, 0)
+            sys_msgsnd(id, &buf, MSG_SIZE, 0)
         } else {
-            sys_msgrcv(id, buf.as_mut_ptr(), MSG_SIZE, 0, 0)
+            sys_msgrcv(id, &mut buf, MSG_SIZE, 0, 0)
         };
         if r < 0 {
             out[1 + i].store(r as i32, Ordering::Relaxed);

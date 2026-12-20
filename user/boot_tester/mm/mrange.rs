@@ -70,10 +70,10 @@ use hk_syscall::{
     MADV_KEEPONFORK, MADV_NORMAL, MADV_PAGEOUT, MADV_RANDOM, MADV_REMOVE, MADV_WILLNEED,
     MADV_WIPEONFORK, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_POPULATE, MAP_PRIVATE,
     MAP_SHARED, MCL_CURRENT, MLOCK_ONFAULT, MS_ASYNC, MS_INVALIDATE, MS_SYNC, O_RDONLY, PROT_NONE,
-    PROT_READ, PROT_WRITE, RLIMIT_DATA, RLIMIT_MEMLOCK, RLimit, sys_brk, sys_close, sys_exit,
-    sys_fork, sys_madvise, sys_mincore, sys_mlock, sys_mlock2, sys_mlockall, sys_mmap,
+    PROT_READ, PROT_WRITE, RLIMIT_DATA, RLIMIT_MEMLOCK, RLimit, SYS_MINCORE, sys_brk, sys_close,
+    sys_exit, sys_fork, sys_madvise, sys_mincore, sys_mlock, sys_mlock2, sys_mlockall, sys_mmap,
     sys_mprotect, sys_msync, sys_munlock, sys_munlockall, sys_munmap, sys_open, sys_read,
-    sys_setrlimit, sys_wait4,
+    sys_setrlimit, sys_wait4, syscall6,
 };
 
 const P: u64 = 4096;
@@ -165,7 +165,7 @@ fn zeroed(a: u64, len: u64) -> bool {
 /// A VMA is mapped at `a` (mincore succeeds)
 fn mapped(a: u64) -> bool {
     let mut v = [0u8; 1];
-    sys_mincore(a, P, v.as_mut_ptr()) == 0
+    sys_mincore(a, P, &mut v) == 0
 }
 
 /// `n` read-write private anonymous pages, filled, with an unmapped
@@ -662,7 +662,7 @@ fn mremap_grow_locked() {
         } else {
             b = r as u64;
             let mut v = [0u8; 4];
-            sys_mincore(b, 4 * P, v.as_mut_ptr());
+            sys_mincore(b, 4 * P, &mut v);
             if v.iter().any(|&x| x & 1 == 0) {
                 code = 10 + v.iter().filter(|&&x| x & 1 == 0).count() as i64;
             }
@@ -693,7 +693,7 @@ fn mremap_grow_onfault() -> i64 {
     }
     let b = r as u64;
     let mut v = [0u8; 2];
-    sys_mincore(b + 2 * P, 2 * P, v.as_mut_ptr());
+    sys_mincore(b + 2 * P, 2 * P, &mut v);
     sys_munlock(b, 4 * P);
     sys_munmap(b, 4 * P);
     v.iter().filter(|&&x| x & 1 != 0).count() as i64
@@ -1056,7 +1056,8 @@ fn msync_on(a: u64, b: u64) -> i64 {
 }
 
 fn mincore(a: u64, len: u64, vec: i64) -> i64 {
-    sys_mincore(a, len, vec as *mut u8)
+    // SAFETY: the callers pass lengths or vectors the kernel refuses
+    unsafe { syscall6(SYS_MINCORE, a, len, vec as u64, 0, 0, 0) }
 }
 
 fn mincore_args() {
@@ -1100,11 +1101,11 @@ fn mincore_on(a: u64) -> i64 {
     }
     let mut v = [0xaau8; 8];
     // Into the hole: the four pages before it are reported
-    if sys_mincore(a, 5 * P, v.as_mut_ptr()) != ENOMEM || v[..4] != [1; 4] || v[4] != 0xaa {
+    if sys_mincore(a, 5 * P, &mut v) != ENOMEM || v[..4] != [1; 4] || v[4] != 0xaa {
         return 100;
     }
     let mut v = [0xaau8; 8];
-    if sys_mincore(a, 4 * P - 1, v.as_mut_ptr()) != 0 || v[..4] != [1; 4] || v[4] != 0xaa {
+    if sys_mincore(a, 4 * P - 1, &mut v) != 0 || v[..4] != [1; 4] || v[4] != 0xaa {
         return 101;
     }
     0
@@ -1126,7 +1127,7 @@ fn mincore_big() -> i64 {
     put(m + 4500 * P, 1);
     let v = unsafe { core::slice::from_raw_parts_mut(vb as *mut u8, 2 * P as usize) };
     v.fill(0xaa);
-    if code == 0 && sys_mincore(m, N * P - 1, vb as *mut u8) != 0 {
+    if code == 0 && sys_mincore(m, N * P - 1, &mut *v) != 0 {
         code = 302;
     }
     let want = |i: usize| match i {
@@ -1183,7 +1184,7 @@ fn sparse_child() -> i64 {
         return 6;
     }
     let mut v = [0u8; 4];
-    if sys_mincore(m as u64, 4 * P, v.as_mut_ptr()) != 0 || v != [1; 4] {
+    if sys_mincore(m as u64, 4 * P, &mut v) != 0 || v != [1; 4] {
         return 7;
     }
     if get(p) != 1 || get(q) != 2 {

@@ -193,7 +193,7 @@ fn collect(r: &mut Run, fd: i32, pid: i64, timeout_ms: i64) -> bool {
             events: POLLIN,
             revents: 0,
         };
-        if sys_poll(&mut p, 1, left.min(1000) as i32) <= 0 {
+        if sys_poll(core::slice::from_mut(&mut p), left.min(1000) as i32) <= 0 {
             continue;
         }
         let room = OUT_MAX - r.len;

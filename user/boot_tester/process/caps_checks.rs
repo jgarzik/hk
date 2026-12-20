@@ -340,7 +340,7 @@ const MQ_NAME: &CStr = c"caps_checks_q";
 fn become_user(caps: u32) -> bool {
     let groups = [500u32];
     sys_prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) == 0
-        && hk_syscall::sys_setgroups(1, groups.as_ptr()) == 0
+        && hk_syscall::sys_setgroups(&groups) == 0
         && hk_syscall::sys_setresgid(1000, 1000, 1000) == 0
         && sys_setresuid(1000, 1000, 1000) == 0
         && set_effective(caps)
@@ -364,7 +364,7 @@ fn ipc_user(own: i32, grp: i32) -> u64 {
         if hk_syscall::sys_semctl(own, 0, IPC_RMID, 0) != EPERM {
             return 4;
         }
-        let q = hk_syscall::sys_mq_open(MQ_NAME, hk_syscall::O_RDWR as i32, 0, core::ptr::null());
+        let q = hk_syscall::sys_mq_open(MQ_NAME, hk_syscall::O_RDWR as i32, 0, None);
         if q != EACCES {
             return 5;
         }
@@ -386,7 +386,7 @@ fn ipc_user(own: i32, grp: i32) -> u64 {
         if getval(own) != 0 {
             return 12;
         }
-        let q = hk_syscall::sys_mq_open(MQ_NAME, hk_syscall::O_RDWR as i32, 0, core::ptr::null());
+        let q = hk_syscall::sys_mq_open(MQ_NAME, hk_syscall::O_RDWR as i32, 0, None);
         if q < 0 {
             return 13;
         }
@@ -432,7 +432,7 @@ fn ipc_caps() -> u64 {
         MQ_NAME,
         hk_syscall::O_RDWR as i32 | hk_syscall::O_CREAT as i32,
         0o600,
-        core::ptr::null(),
+        None,
     );
     if q < 0 {
         return 92;

@@ -496,19 +496,11 @@ fn test_poll_epoll() {
     t.ok(b"idle", n == 1 && ev == 4, ev as i64);
     let ep = sys_epoll_create1(0) as i32;
     let e = EpollEvent::new(EPOLLIN, 1);
-    sys_epoll_ctl(ep, EPOLL_CTL_ADD, b, &e);
+    sys_epoll_ctl(ep, EPOLL_CTL_ADD, b, Some(&e));
     let mut out = [EpollEvent::empty(); 1];
-    t.eq(
-        b"epoll empty",
-        sys_epoll_wait(ep, out.as_mut_ptr(), 1, 0),
-        0,
-    );
+    t.eq(b"epoll empty", sys_epoll_wait(ep, &mut out, 0), 0);
     send_to(a, b"x", LO, pb, 0);
-    t.eq(
-        b"epoll ready",
-        sys_epoll_wait(ep, out.as_mut_ptr(), 1, 2000),
-        1,
-    );
+    t.eq(b"epoll ready", sys_epoll_wait(ep, &mut out, 2000), 1);
     let (n, ev) = poll1(b, 1, 0);
     t.ok(b"pollin", n == 1 && ev & 1 != 0, ev as i64);
     sys_close(ep as u64);

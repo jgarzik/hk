@@ -1,6 +1,7 @@
 //! Scheduling, limits and accounting
 
 use crate::arch::*;
+use crate::buf::{Dst, Src};
 use crate::types::*;
 
 /// getcpu(cpup, nodep) - get CPU and NUMA node for calling thread
@@ -57,13 +58,17 @@ pub fn sys_sched_setparam(pid: i64, param: &SchedParam) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_sched_getaffinity(pid: i64, cpusetsize: usize, mask: *mut u64) -> i64 {
-    unsafe { syscall!(SYS_SCHED_GETAFFINITY, pid, cpusetsize, mask) }
+pub fn sys_sched_getaffinity(pid: i64, mask: impl Dst) -> i64 {
+    let (ptr, len) = mask.raw();
+    // SAFETY: `Dst`'s contract covers the mask
+    unsafe { syscall!(SYS_SCHED_GETAFFINITY, pid, len, ptr) }
 }
 
 #[inline(always)]
-pub fn sys_sched_setaffinity(pid: i64, cpusetsize: usize, mask: *const u64) -> i64 {
-    unsafe { syscall!(SYS_SCHED_SETAFFINITY, pid, cpusetsize, mask) }
+pub fn sys_sched_setaffinity(pid: i64, mask: impl Src) -> i64 {
+    let (ptr, len) = mask.raw();
+    // SAFETY: `Src`'s contract covers the mask
+    unsafe { syscall!(SYS_SCHED_SETAFFINITY, pid, len, ptr) }
 }
 
 #[inline(always)]

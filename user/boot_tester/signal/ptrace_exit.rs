@@ -132,11 +132,11 @@ fn handled_within(fd: i32, ms: i64) -> bool {
         events: 1, // POLLIN
         revents: 0,
     };
-    let ts = Timespec {
+    let mut ts = Timespec {
         tv_sec: ms / 1000,
         tv_nsec: (ms % 1000) * 1_000_000,
     };
-    sys_ppoll(&mut p, 1, &ts, 0, 8) == 1
+    sys_ppoll(core::slice::from_mut(&mut p), Some(&mut ts), None, 8) == 1
 }
 
 /// PTRACE_EXITKILL: a middle process seizes its sleeping child with

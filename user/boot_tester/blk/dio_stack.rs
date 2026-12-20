@@ -133,7 +133,7 @@ fn read_into(fd: i32, off: i64, want: &[u8], f: &mut Frame, p: Page) -> R {
         let m = sys_madvise(buf as u64, LEN as u64, MADV_DONTNEED);
         check(b"madvise", m == 0, m)?;
         let mut v = [0u8; LEN / PAGE];
-        let m = sys_mincore(buf as u64, LEN as u64, v.as_mut_ptr());
+        let m = sys_mincore(buf as u64, LEN as u64, &mut v);
         check(b"mincore", m == 0, m)?;
         check(b"zapped", v.iter().all(|&b| b & 1 == 0), i64::from(v[0]))?;
     }

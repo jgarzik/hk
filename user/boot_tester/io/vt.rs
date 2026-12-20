@@ -888,7 +888,7 @@ fn test_vt_switch() -> R {
             events: POLLPRI,
             revents: 0,
         };
-        let pr = sys_poll(&mut pfd, 1, 500);
+        let pr = sys_poll(core::slice::from_mut(&mut pfd), 500);
         check(
             b"sw_active_poll",
             pr == 1 && (pfd.revents & POLLPRI) != 0,
@@ -1195,7 +1195,7 @@ fn wait_snd_tone<F: Fn(i32) -> bool>(ufd: i32, timeout_ms: i32, pred: F) -> Opti
             events: POLLIN,
             revents: 0,
         };
-        let pr = sys_poll(&raw mut pfd, 1, step);
+        let pr = sys_poll(core::slice::from_mut(&mut pfd), step);
         if pr > 0 && (pfd.revents & POLLIN) != 0 {
             let mut ev = InputEvent::default();
             loop {

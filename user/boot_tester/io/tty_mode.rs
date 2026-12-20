@@ -760,7 +760,7 @@ fn check_hung(fd: i32) -> R {
         events: POLLIN,
         revents: 0,
     };
-    let pr = sys_poll(&mut pfd, 1, 200);
+    let pr = sys_poll(core::slice::from_mut(&mut pfd), 200);
     check(
         b"poll hup",
         pr > 0 && (pfd.revents & POLLHUP) != 0,

@@ -351,7 +351,7 @@ fn thp_mremap_move() {
         1
     } else if !moved_intact(dst, base, 2 * HUGE) {
         2
-    } else if sys_mincore(base, PAGE, vec.as_mut_ptr()) != ENOMEM {
+    } else if sys_mincore(base, PAGE, &mut vec) != ENOMEM {
         3
     } else {
         0
@@ -438,7 +438,7 @@ fn protnone_present() {
         8
     } else if load(p) != Ok(pattern(p)) || load(p + 2 * PAGE) != Ok(pattern(p + 2 * PAGE)) {
         3
-    } else if sys_mincore(mid, PAGE, vec.as_mut_ptr()) != 0 || vec[0] & 1 == 0 {
+    } else if sys_mincore(mid, PAGE, &mut vec) != 0 || vec[0] & 1 == 0 {
         4
     } else if sys_mprotect(mid, PAGE, RW) != 0 {
         5
@@ -695,7 +695,7 @@ fn thp_split_munmap() {
         code = 1;
     } else if !intact(base, 2 * HUGE, hole, hole_end) {
         code = 2;
-    } else if sys_mincore(hole, PAGE, vec.as_mut_ptr()) != ENOMEM {
+    } else if sys_mincore(hole, PAGE, &mut vec) != ENOMEM {
         code = 3;
     } else {
         // The pages around the hole are still writable

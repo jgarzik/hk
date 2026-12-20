@@ -508,7 +508,7 @@ fn cap_bsetdrop_check() -> ! {
 fn stack_check(sp: *const u64) -> ! {
     let probe = (sp as u64 & !4095) - 64 * 1024;
     let mut vec = [0u8; 1];
-    if hk_syscall::sys_mincore(probe, 4096, vec.as_mut_ptr()) != 0 {
+    if hk_syscall::sys_mincore(probe, 4096, &mut vec) != 0 {
         sys_exit(1);
     }
     if vec[0] & 1 != 0 {
@@ -520,7 +520,7 @@ fn stack_check(sp: *const u64) -> ! {
         a -= 4096;
         unsafe { core::ptr::write_volatile(a as *mut u8, 1) };
     }
-    if hk_syscall::sys_mincore(probe, 4096, vec.as_mut_ptr()) != 0 || vec[0] & 1 == 0 {
+    if hk_syscall::sys_mincore(probe, 4096, &mut vec) != 0 || vec[0] & 1 == 0 {
         sys_exit(3);
     }
     sys_exit(0);

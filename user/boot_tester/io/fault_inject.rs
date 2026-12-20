@@ -251,7 +251,7 @@ fn epoll() -> i64 {
         return efd;
     }
     let ev = EpollEvent { events: 1, data: 0 };
-    sys_epoll_ctl(ep as i32, 1, efd as i32, &ev);
+    sys_epoll_ctl(ep as i32, 1, efd as i32, Some(&ev));
     pack(ep as i32, efd as i32)
 }
 
@@ -265,18 +265,18 @@ fn epoll_add(fd: i32) {
     while nth <= MAX_NTH {
         let efd = sys_eventfd2(0, 0) as i32;
         set(fd, nth);
-        let r = sys_epoll_ctl(ep, 1, efd, &ev);
+        let r = sys_epoll_ctl(ep, 1, efd, Some(&ev));
         let left = get(fd);
         set(fd, 0);
         if r == 0 {
             let mut got = [EpollEvent { events: 0, data: 0 }; 2];
             let one = 1u64.to_ne_bytes();
             sys_write(efd as u64, &one[..8]);
-            t.eq(b"heard", sys_epoll_wait(ep, got.as_mut_ptr(), 2, 0), 1);
+            t.eq(b"heard", sys_epoll_wait(ep, &mut got, 0), 1);
         } else {
             failed += 1;
             t.eq(b"refused", r, -12);
-            t.eq(b"not watched", sys_epoll_ctl(ep, 2, efd, &ev), -2);
+            t.eq(b"not watched", sys_epoll_ctl(ep, 2, efd, Some(&ev)), -2);
         }
         sys_close(efd as u64);
         if left != 0 {

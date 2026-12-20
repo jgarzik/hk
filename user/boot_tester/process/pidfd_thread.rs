@@ -125,7 +125,7 @@ fn poll_in(fd: i64, ms: i32) -> i16 {
         events: POLLIN,
         revents: 0,
     }];
-    if sys_poll(fds.as_mut_ptr(), 1, ms) == 1 {
+    if sys_poll(&mut fds, ms) == 1 {
         fds[0].revents
     } else {
         0
@@ -161,7 +161,7 @@ fn catch_usr1() -> bool {
 
 /// pidfd_send_signal(fd, SIGUSR1, flags)
 fn send(fd: i64, flags: u32) -> i64 {
-    sys_pidfd_send_signal(fd as i32, SIGUSR1 as i32, core::ptr::null(), flags)
+    sys_pidfd_send_signal(fd as i32, SIGUSR1 as i32, None, flags)
 }
 
 /// The forked child: the failed checks as a bit mask

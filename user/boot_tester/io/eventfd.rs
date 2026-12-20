@@ -257,7 +257,7 @@ fn test_eventfd_poll() {
         revents: 0,
     }];
 
-    let ret = sys_poll(fds.as_mut_ptr(), 1, 0);
+    let ret = sys_poll(&mut fds, 0);
     if ret < 0 {
         print(b"EVENTFD_POLL:FAIL: poll returned ");
         print_num(ret);
@@ -278,7 +278,7 @@ fn test_eventfd_poll() {
 
     // Now poll with timeout=0 should return 0 (no events ready)
     fds[0].revents = 0;
-    let ret = sys_poll(fds.as_mut_ptr(), 1, 0);
+    let ret = sys_poll(&mut fds, 0);
     if ret != 0 {
         // Expect no fds ready
         print(b"EVENTFD_POLL:FAIL: poll after read returned ");

@@ -36,7 +36,7 @@ fn check(text: &[u8]) -> i64 {
         cpus += 1;
     }
     let mut mask = [0u64; 16];
-    if sys_sched_getaffinity(0, 128, mask.as_mut_ptr().cast()) <= 0 {
+    if sys_sched_getaffinity(0, &mut mask) <= 0 {
         return 2;
     }
     if cpus != mask.iter().map(|m| m.count_ones()).sum::<u32>() {

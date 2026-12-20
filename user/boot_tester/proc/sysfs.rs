@@ -1071,7 +1071,7 @@ fn test_cpu() {
         return fail_why(N, b"online/possible format", 0);
     };
     let mut aff = [0u64; 16];
-    let r = hk_syscall::sys_sched_getaffinity(0, 128, aff.as_mut_ptr());
+    let r = hk_syscall::sys_sched_getaffinity(0, &mut aff);
     if r <= 0 {
         return fail_why(N, b"sched_getaffinity", r);
     }

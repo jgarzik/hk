@@ -73,10 +73,10 @@ fn nfds_check() -> i64 {
     }
     fds[1999].fd = efd;
     fds[1999].events = POLLIN as i16;
-    if sys_poll(fds.as_mut_ptr(), 2000, 0) != 1 {
+    if sys_poll(&mut fds[..2000], 0) != 1 {
         return 3;
     }
-    if sys_poll(fds.as_mut_ptr(), N as u32, 0) != -22 {
+    if sys_poll(fds, 0) != -22 {
         return 4;
     }
     // select with nfds 2000 and the eventfd at 1500
@@ -89,13 +89,7 @@ fn nfds_check() -> i64 {
         tv_sec: 0,
         tv_usec: 0,
     };
-    let r = sys_select(
-        2000,
-        set.as_mut_ptr() as *mut FdSet,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-        &mut tv,
-    );
+    let r = sys_select(2000, Some(&mut set), None, None, Some(&mut tv));
     if r != 1 || set[1500 / 64] & (1 << (1500 % 64)) == 0 {
         return 6;
     }
@@ -133,7 +127,7 @@ fn test_poll_pipe_readable() {
 
     // Poll for read readiness with timeout=0 (immediate)
     let mut fds = [PollFd::new(pipefd[0], POLLIN)];
-    let ret = sys_poll(fds.as_mut_ptr(), 1, 0);
+    let ret = sys_poll(&mut fds, 0);
 
     if ret == 1 && (fds[0].revents & POLLIN) != 0 {
         pass(b"POLL_PIPE_READ");
@@ -161,7 +155,7 @@ fn test_poll_timeout_zero() {
 
     // Poll with timeout=0 should return 0 immediately
     let mut fds = [PollFd::new(pipefd[0], POLLIN)];
-    let ret = sys_poll(fds.as_mut_ptr(), 1, 0);
+    let ret = sys_poll(&mut fds, 0);
 
     if ret == 0 {
         pass(b"POLL_TIMEOUT_ZERO");
@@ -177,7 +171,7 @@ fn test_poll_timeout_zero() {
 fn test_poll_bad_fd() {
     // Poll on fd 9999 which should be invalid
     let mut fds = [PollFd::new(9999, POLLIN)];
-    let ret = sys_poll(fds.as_mut_ptr(), 1, 0);
+    let ret = sys_poll(&mut fds, 0);
 
     // poll returns 1 (one fd with events) and sets POLLNVAL
     if ret == 1 && (fds[0].revents & POLLNVAL) != 0 {
@@ -203,7 +197,7 @@ fn test_poll_write_ready() {
 
     // Write end should be immediately writable (buffer not full)
     let mut fds = [PollFd::new(pipefd[1], POLLOUT)];
-    let ret = sys_poll(fds.as_mut_ptr(), 1, 0);
+    let ret = sys_poll(&mut fds, 0);
 
     if ret == 1 && (fds[0].revents & POLLOUT) != 0 {
         pass(b"POLL_WRITE_READY");
@@ -251,10 +245,10 @@ fn test_select_pipe_readable() {
     let nfds = pipefd[0] + 1;
     let ret = sys_select(
         nfds,
-        &mut readfds as *mut FdSet,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-        &mut timeout as *mut Timeval,
+        Some(&mut readfds.bits),
+        None,
+        None,
+        Some(&mut timeout),
     );
 
     if ret == 1 && readfds.is_set(pipefd[0]) {
@@ -295,10 +289,10 @@ fn test_select_timeout_zero() {
     let nfds = pipefd[0] + 1;
     let ret = sys_select(
         nfds,
-        &mut readfds as *mut FdSet,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-        &mut timeout as *mut Timeval,
+        Some(&mut readfds.bits),
+        None,
+        None,
+        Some(&mut timeout),
     );
 
     // Should return 0 (no fds ready)
@@ -327,11 +321,11 @@ fn test_ppoll_null_sigmask() {
 
     // ppoll with timeout=0 and NULL sigmask
     let mut fds = [PollFd::new(pipefd[0], POLLIN)];
-    let timeout = Timespec {
+    let mut timeout = Timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    let ret = sys_ppoll(fds.as_mut_ptr(), 1, &timeout, 0, 0);
+    let ret = sys_ppoll(&mut fds, Some(&mut timeout), None, 0);
 
     if ret == 1 && (fds[0].revents & POLLIN) != 0 {
         pass(b"PPOLL_NULL_SIGMASK");
@@ -359,11 +353,11 @@ fn test_ppoll_with_timeout() {
 
     // ppoll with 1ms timeout, no data - should timeout
     let mut fds = [PollFd::new(pipefd[0], POLLIN)];
-    let timeout = Timespec {
+    let mut timeout = Timespec {
         tv_sec: 0,
         tv_nsec: 1_000_000, // 1ms
     };
-    let ret = sys_ppoll(fds.as_mut_ptr(), 1, &timeout, 0, 0);
+    let ret = sys_ppoll(&mut fds, Some(&mut timeout), None, 0);
 
     // Should return 0 (timeout, no fds ready)
     if ret == 0 {
@@ -417,18 +411,17 @@ fn test_pselect6_null_sigmask() {
     let mut readfds = FdSet::new();
     readfds.set(pipefd[0]);
 
-    let timeout = Timespec {
+    let mut timeout = Timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     let nfds = pipefd[0] + 1;
     let ret = sys_pselect6(
         nfds,
-        &mut readfds as *mut FdSet,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-        &timeout,
-        0, // NULL sigmask
+        Some(&mut readfds.bits),
+        None,
+        None,
+        Some(&mut timeout),
     );
 
     if ret == 1 && readfds.is_set(pipefd[0]) {
@@ -460,7 +453,13 @@ fn test_select_sets() {
         }
         let [r, w, x] = &mut sets;
         let mut tv = Timeval::default();
-        let n = sys_select(fd + 1, r, w, x, &mut tv);
+        let n = sys_select(
+            fd + 1,
+            Some(&mut r.bits),
+            Some(&mut w.bits),
+            Some(&mut x.bits),
+            Some(&mut tv),
+        );
         (
             n,
             sets.iter()

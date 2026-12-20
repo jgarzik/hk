@@ -2342,3 +2342,32 @@ pub const F_GETOWN: i32 = 9;
 pub const F_SETSIG: i32 = 10;
 /// Get signal number for async I/O
 pub const F_GETSIG: i32 = 11;
+
+/// `struct file_handle` with room for MAX_HANDLE_SZ bytes
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FileHandle {
+    pub bytes: u32,
+    pub ty: i32,
+    pub f: [u32; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MountAttr {
+    pub attr_set: u64,
+    pub attr_clr: u64,
+    pub propagation: u64,
+    pub userns_fd: u64,
+}
+
+/// What statmount and listmount are asked for (`struct mnt_id_req`)
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MntIdReq {
+    /// The size of this structure, or less
+    pub size: u32,
+    pub spare: u32,
+    pub mnt_id: u64,
+    pub param: u64,
+}

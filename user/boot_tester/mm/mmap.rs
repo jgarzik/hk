@@ -1899,7 +1899,7 @@ fn test_mincore_basic() {
 
     // Call mincore to check residency
     let mut vec: [u8; 1] = [0];
-    let ret = sys_mincore(ptr as u64, 4096, vec.as_mut_ptr());
+    let ret = sys_mincore(ptr as u64, 4096, &mut vec);
 
     if ret != 0 {
         fail_num(b"MINCORE_BASIC:FAIL mincore errno=", -ret);
@@ -1940,7 +1940,7 @@ fn test_mincore_invalid_addr() {
 
     // Try mincore with unaligned address - should return EINVAL (-22)
     let mut vec: [u8; 1] = [0];
-    let ret = sys_mincore((ptr as u64) + 1, 4096, vec.as_mut_ptr());
+    let ret = sys_mincore((ptr as u64) + 1, 4096, &mut vec);
 
     if ret != -22 {
         // EINVAL

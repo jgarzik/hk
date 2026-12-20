@@ -776,7 +776,7 @@ fn exercise_usbfs_node(
             events: POLLOUT,
             revents: 0,
         };
-        let pr = sys_poll(&mut pfd, 1, 5000);
+        let pr = sys_poll(core::slice::from_mut(&mut pfd), 5000);
         if pr != 1 || (pfd.revents & POLLOUT) == 0 {
             return Err((b"usbfs poll(POLLOUT)", pr));
         }

@@ -243,7 +243,7 @@ pub fn run_tests() {
         events: POLLIN,
         revents: 0,
     };
-    if sys_poll(&mut pfd_check, 1, 0) != 0 {
+    if sys_poll(core::slice::from_mut(&mut pfd_check), 0) != 0 {
         fail(b"AUTOFS_DIRECT", b"stat_triggered_automount", 1);
         return;
     }

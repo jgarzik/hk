@@ -74,19 +74,18 @@ fn test_accuracy() {
         sys_clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &r, None);
     };
     let ppoll = |d: i64| {
-        let r = ts(d);
-        sys_ppoll(core::ptr::null_mut(), 0, &r, 0, 0);
+        let mut r = ts(d);
+        sys_ppoll(&mut [], Some(&mut r), None, 0);
     };
     let pselect = |d: i64| {
-        let r = ts(d);
-        let null = core::ptr::null_mut();
-        sys_pselect6(0, null, null, null, &r, 0);
+        let mut r = ts(d);
+        sys_pselect6(0, None, None, None, Some(&mut r));
     };
     let ep = sys_epoll_create1(0) as i32;
     let epoll = |d: i64| {
         let r = ts(d);
         let mut ev = [EpollEvent { events: 0, data: 0 }; 1];
-        sys_epoll_pwait2(ep, ev.as_mut_ptr(), 1, &r, core::ptr::null(), 0);
+        sys_epoll_pwait2(ep, &mut ev, Some(&r), None, 0);
     };
     let futex = |d: i64| {
         let mut word = 0u32;
@@ -109,8 +108,8 @@ fn test_accuracy() {
 fn test_poll_subms() {
     let mut t = T::new(b"POLL_SUBMS");
     let start = clock_ns(CLOCK_MONOTONIC);
-    let r = ts(500_000);
-    let ret = sys_ppoll(core::ptr::null_mut(), 0, &r, 0, 0);
+    let mut r = ts(500_000);
+    let ret = sys_ppoll(&mut [], Some(&mut r), None, 0);
     let el = clock_ns(CLOCK_MONOTONIC) - start;
     t.eq(b"ret", ret, 0);
     t.ok(b"blocked", el >= 500_000, el);
@@ -135,11 +134,7 @@ fn test_select_remaining() {
         events: 1,
         revents: 0,
     }];
-    t.eq(
-        b"ppoll ret",
-        sys_ppoll(pfd.as_mut_ptr(), 1, &mut r, 0, 0),
-        1,
-    );
+    t.eq(b"ppoll ret", sys_ppoll(&mut pfd, Some(&mut r), None, 0), 1);
     let left = r.tv_sec * 1_000_000_000 + r.tv_nsec;
     t.ok(
         b"ppoll left",
@@ -149,10 +144,9 @@ fn test_select_remaining() {
     let mut set = FdSet::new();
     set.bits[p[0] as usize / 64] |= 1 << (p[0] % 64);
     let mut r = ts(5_000_000_000);
-    let null = core::ptr::null_mut();
     t.eq(
         b"pselect ret",
-        sys_pselect6(p[0] + 1, &mut set, null, null, &mut r, 0),
+        sys_pselect6(p[0] + 1, Some(&mut set.bits), None, None, Some(&mut r)),
         1,
     );
     let left = r.tv_sec * 1_000_000_000 + r.tv_nsec;
@@ -165,7 +159,7 @@ fn test_select_remaining() {
     let mut r = ts(20_000_000);
     t.eq(
         b"pselect timeout",
-        sys_pselect6(0, null, null, null, &mut r, 0),
+        sys_pselect6(0, None, None, None, Some(&mut r)),
         0,
     );
     t.eq(b"pselect zero", r.tv_sec + r.tv_nsec, 0);
@@ -179,7 +173,7 @@ fn test_select_remaining() {
         set.bits[p[0] as usize / 64] |= 1 << (p[0] % 64);
         t.eq(
             b"select ret",
-            hk_syscall::sys_select(p[0] + 1, &mut set, null, null, &mut tv),
+            hk_syscall::sys_select(p[0] + 1, Some(&mut set.bits), None, None, Some(&mut tv)),
             1,
         );
         let left = tv.tv_sec * 1_000_000 + tv.tv_usec;

@@ -1,6 +1,8 @@
 //! Mounts, the new mount API and swap
 
 use crate::arch::*;
+use crate::buf::Dst;
+use crate::types::{MntIdReq, MountAttr};
 use core::ffi::CStr;
 
 #[inline(always)]
@@ -80,25 +82,22 @@ pub fn sys_mount_setattr(
     dfd: i32,
     path: Option<&CStr>,
     flags: u32,
-    uattr: *const u8,
-    usize_arg: usize,
+    attr: Option<&MountAttr>,
 ) -> i64 {
-    unsafe {
-        syscall!(
-            SYS_MOUNT_SETATTR,
-            dfd as u64,
-            path,
-            flags as u64,
-            uattr,
-            usize_arg as u64
-        )
-    }
+    let size = attr.map_or(0, size_of_val);
+    // SAFETY: live references to what the kernel reads and writes
+    unsafe { syscall!(SYS_MOUNT_SETATTR, dfd, path, flags, attr, size) }
 }
 
-pub fn sys_statmount(req: *const u8, buf: *mut u8, bufsize: usize, flags: u32) -> i64 {
-    unsafe { syscall!(SYS_STATMOUNT, req, buf, bufsize as u64, flags as u64) }
+pub fn sys_statmount(req: &MntIdReq, buf: impl Dst, flags: u32) -> i64 {
+    assert!(req.size as usize <= size_of::<MntIdReq>());
+    let (ptr, len) = buf.raw();
+    // SAFETY: a live request, and `Dst`'s contract covers the answer
+    unsafe { syscall!(SYS_STATMOUNT, req, ptr, len, flags) }
 }
 
-pub fn sys_listmount(req: *const u8, mnt_ids: *mut u64, nr: usize, flags: u32) -> i64 {
-    unsafe { syscall!(SYS_LISTMOUNT, req, mnt_ids, nr as u64, flags as u64) }
+pub fn sys_listmount(req: &MntIdReq, ids: &mut [u64], flags: u32) -> i64 {
+    assert!(req.size as usize <= size_of::<MntIdReq>());
+    // SAFETY: live references to what the kernel reads and writes
+    unsafe { syscall!(SYS_LISTMOUNT, req, ids.as_mut_ptr(), ids.len(), flags) }
 }

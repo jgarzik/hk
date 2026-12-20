@@ -246,7 +246,7 @@ fn numa_cpus() {
         return;
     }
     let mut mask = [0u64; 4];
-    let n = hk_syscall::sys_sched_getaffinity(0, 32, mask.as_mut_ptr().cast());
+    let n = hk_syscall::sys_sched_getaffinity(0, &mut mask);
     let online: i64 = if n > 0 {
         mask.iter().map(|m| i64::from(m.count_ones())).sum()
     } else {

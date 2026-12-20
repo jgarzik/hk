@@ -1467,7 +1467,7 @@ fn test_sched_getaffinity() {
     let mut mask: u64 = 0;
 
     // Get affinity of current process (pid=0 means self)
-    let ret = sys_sched_getaffinity(0, 8, &mut mask);
+    let ret = sys_sched_getaffinity(0, &mut mask);
     print(b"sched_getaffinity(0) = ");
     print_num(ret);
     print(b", mask=");
@@ -1488,7 +1488,7 @@ fn test_sched_getaffinity() {
 fn test_sched_setaffinity() {
     // First get current affinity
     let mut original_mask: u64 = 0;
-    let get_ret = sys_sched_getaffinity(0, 8, &mut original_mask);
+    let get_ret = sys_sched_getaffinity(0, &mut original_mask);
     if get_ret < 0 {
         fail_num(b"SCHED_SETAFFINITY:FAIL getaffinity errno=", -get_ret);
         return;
@@ -1496,7 +1496,7 @@ fn test_sched_setaffinity() {
 
     // Set affinity to CPU 0 only
     let new_mask: u64 = 1;
-    let set_ret = sys_sched_setaffinity(0, 8, &new_mask);
+    let set_ret = sys_sched_setaffinity(0, &new_mask);
     if set_ret != 0 {
         fail_num(b"SCHED_SETAFFINITY:FAIL setaffinity errno=", -set_ret);
         return;
@@ -1504,16 +1504,16 @@ fn test_sched_setaffinity() {
 
     // Verify it changed
     let mut verify_mask: u64 = 0;
-    let verify_ret = sys_sched_getaffinity(0, 8, &mut verify_mask);
+    let verify_ret = sys_sched_getaffinity(0, &mut verify_mask);
     if verify_ret < 0 || verify_mask != 1 {
         println(b"SCHED_SETAFFINITY:FAIL verification");
         // Restore original
-        sys_sched_setaffinity(0, 8, &original_mask);
+        sys_sched_setaffinity(0, &original_mask);
         return;
     }
 
     // Restore original affinity
-    sys_sched_setaffinity(0, 8, &original_mask);
+    sys_sched_setaffinity(0, &original_mask);
     pass(b"SCHED_SETAFFINITY");
 }
 

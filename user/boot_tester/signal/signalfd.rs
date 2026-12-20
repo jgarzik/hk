@@ -39,7 +39,7 @@ fn test_signalfd_fork() {
     const EAGAIN: i64 = -11;
     let mask: u64 = 1 << (SIGUSR1 - 1);
     sys_rt_sigprocmask(SIG_BLOCK, &mask as *const u64 as u64, 0, 8);
-    let fd = sys_signalfd4(-1, &mask as *const u64, 8, SFD_NONBLOCK);
+    let fd = sys_signalfd4(-1, &mask, 8, SFD_NONBLOCK);
     if fd < 0 {
         println(b"SIGNALFD_FORK:FAIL signalfd4");
         return;
@@ -89,7 +89,7 @@ fn test_signalfd_create() {
     }
 
     // Create signalfd for SIGUSR1
-    let fd = sys_signalfd4(-1, &mask as *const u64, 8, 0);
+    let fd = sys_signalfd4(-1, &mask, 8, 0);
     if fd < 0 {
         print(b"SIGNALFD_CREATE:FAIL: signalfd4 returned ");
         print_num(fd);
@@ -118,7 +118,7 @@ fn test_signalfd_nonblock() {
     }
 
     // Create signalfd with NONBLOCK
-    let fd = sys_signalfd4(-1, &mask as *const u64, 8, SFD_NONBLOCK);
+    let fd = sys_signalfd4(-1, &mask, 8, SFD_NONBLOCK);
     if fd < 0 {
         print(b"SIGNALFD_NONBLOCK:FAIL: signalfd4 returned ");
         print_num(fd);
@@ -151,7 +151,7 @@ fn test_signalfd_read() {
     }
 
     // Create signalfd with NONBLOCK so we don't block forever if signal not delivered
-    let fd = sys_signalfd4(-1, &mask as *const u64, 8, SFD_NONBLOCK);
+    let fd = sys_signalfd4(-1, &mask, 8, SFD_NONBLOCK);
     if fd < 0 {
         print(b"SIGNALFD_READ:FAIL: signalfd4 returned ");
         print_num(fd);
@@ -205,7 +205,7 @@ fn test_signalfd_poll() {
     }
 
     // Create signalfd
-    let fd = sys_signalfd4(-1, &mask as *const u64, 8, SFD_NONBLOCK);
+    let fd = sys_signalfd4(-1, &mask, 8, SFD_NONBLOCK);
     if fd < 0 {
         print(b"SIGNALFD_POLL:FAIL: signalfd4 returned ");
         print_num(fd);
@@ -218,7 +218,7 @@ fn test_signalfd_poll() {
         events: POLLIN,
         revents: 0,
     };
-    let ret = sys_poll(&mut pfd, 1, 0); // timeout=0 for non-blocking poll
+    let ret = sys_poll(core::slice::from_mut(&mut pfd), 0); // timeout=0 for non-blocking poll
     if ret != 0 || pfd.revents != 0 {
         print(b"SIGNALFD_POLL:FAIL: poll with no signal returned ");
         print_num(ret);
@@ -241,7 +241,7 @@ fn test_signalfd_poll() {
 
     // Poll should now return 1 with POLLIN
     pfd.revents = 0;
-    let ret = sys_poll(&mut pfd, 1, 0);
+    let ret = sys_poll(core::slice::from_mut(&mut pfd), 0);
     if ret != 1 {
         print(b"SIGNALFD_POLL:FAIL: poll after signal returned ");
         print_num(ret);
@@ -276,7 +276,7 @@ fn test_signalfd_mask_update() {
     }
 
     // Create signalfd for SIGUSR1
-    let fd = sys_signalfd4(-1, &mask1 as *const u64, 8, SFD_NONBLOCK);
+    let fd = sys_signalfd4(-1, &mask1, 8, SFD_NONBLOCK);
     if fd < 0 {
         print(b"SIGNALFD_MASK_UPDATE:FAIL: signalfd4 returned ");
         print_num(fd);
@@ -285,7 +285,7 @@ fn test_signalfd_mask_update() {
 
     // Update mask to empty (no signals monitored)
     let mask2: u64 = 0;
-    let ret = sys_signalfd4(fd as i32, &mask2 as *const u64, 8, 0);
+    let ret = sys_signalfd4(fd as i32, &mask2, 8, 0);
     if ret != fd {
         print(b"SIGNALFD_MASK_UPDATE:FAIL: update returned ");
         print_num(ret);

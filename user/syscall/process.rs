@@ -1,6 +1,7 @@
 //! Processes, credentials, namespaces and tracing
 
 use crate::arch::*;
+use crate::arg::{list_mut, list_ref};
 use crate::types::*;
 use core::ffi::{CStr, c_char};
 use core::ptr;
@@ -61,14 +62,16 @@ pub fn sys_execve(pathname: &CStr, argv: &[&CStr], envp: &[&CStr]) -> i64 {
 
 /// getgroups(size, list)
 #[inline(always)]
-pub fn sys_getgroups(size: i32, list: *mut u32) -> i64 {
-    unsafe { syscall!(SYS_GETGROUPS, size, list) }
+pub fn sys_getgroups(list: &mut [u32]) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
+    unsafe { syscall!(SYS_GETGROUPS, list.len(), list_mut(list)) }
 }
 
 /// setgroups(size, list)
 #[inline(always)]
-pub fn sys_setgroups(size: i32, list: *const u32) -> i64 {
-    unsafe { syscall!(SYS_SETGROUPS, size, list) }
+pub fn sys_setgroups(list: &[u32]) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
+    unsafe { syscall!(SYS_SETGROUPS, list.len(), list_ref(list)) }
 }
 
 /// execveat(dirfd, pathname, argv, envp, flags)
@@ -298,7 +301,8 @@ pub fn sys_pidfd_open(pid: i32, flags: u32) -> i64 {
 ///
 /// Returns 0 on success, or a negative error code on failure.
 #[inline(always)]
-pub fn sys_pidfd_send_signal(pidfd: i32, sig: i32, info: *const u8, flags: u32) -> i64 {
+pub fn sys_pidfd_send_signal(pidfd: i32, sig: i32, info: Option<&SigInfo>, flags: u32) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_PIDFD_SEND_SIGNAL, pidfd, sig, info, flags) }
 }
 

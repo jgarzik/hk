@@ -43,24 +43,6 @@ const EROFS: i64 = -30;
 const EOVERFLOW: i64 = -75;
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct MountAttr {
-    attr_set: u64,
-    attr_clr: u64,
-    propagation: u64,
-    userns_fd: u64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct MntIdReq {
-    size: u32,
-    spare: u32,
-    mnt_id: u64,
-    param: u64,
-}
-
-#[repr(C)]
 #[derive(Clone, Copy)]
 struct StatMountBuf {
     size: u32,
@@ -85,6 +67,29 @@ struct StatMountBuf {
     __spare2: [u64; 50],
     str_buf: [u8; 512],
 }
+hk_syscall::pod!(StatMountBuf {
+    size,
+    __spare1,
+    mask,
+    sb_dev_major,
+    sb_dev_minor,
+    sb_magic,
+    sb_flags,
+    fs_type,
+    mnt_id,
+    mnt_parent_id,
+    mnt_id_old,
+    mnt_parent_id_old,
+    mnt_attr,
+    mnt_propagation,
+    mnt_peer_group,
+    mnt_master,
+    propagate_from,
+    mnt_root,
+    mnt_point,
+    __spare2,
+    str_buf
+});
 
 impl Default for StatMountBuf {
     fn default() -> Self {
@@ -232,13 +237,7 @@ pub fn run_tests() {
         attr_set: MOUNT_ATTR_NOEXEC,
         ..MountAttr::default()
     };
-    let r = sys_mount_setattr(
-        mfd,
-        Some(c""),
-        AT_EMPTY_PATH,
-        (&attr as *const MountAttr).cast::<u8>(),
-        core::mem::size_of::<MountAttr>(),
-    );
+    let r = sys_mount_setattr(mfd, Some(c""), AT_EMPTY_PATH, Some(&attr));
     if r != 0 {
         sys_close(mfd as u64);
         fail(b"MOUNT_API_FSOPEN", b"setattr_detached", r);
@@ -330,13 +329,7 @@ pub fn run_tests() {
         attr_set: MOUNT_ATTR_RDONLY,
         ..MountAttr::default()
     };
-    let r = sys_mount_setattr(
-        cfd as i32,
-        Some(c""),
-        AT_EMPTY_PATH,
-        (&ro_attr as *const MountAttr).cast::<u8>(),
-        core::mem::size_of::<MountAttr>(),
-    );
+    let r = sys_mount_setattr(cfd as i32, Some(c""), AT_EMPTY_PATH, Some(&ro_attr));
     if r != 0 {
         sys_close(cfd as u64);
         fail(b"MOUNT_API_OPEN_TREE", b"setattr_ro", r);
@@ -368,19 +361,13 @@ pub fn run_tests() {
 
     // 4. mount_setattr probe (-1, NULL, 0, NULL, 0), no-op short-circuit,
     // non-root EINVAL, attached ro toggle, and MS_SHARED group allocation.
-    let probe = sys_mount_setattr(-1, None, 0, core::ptr::null(), 0);
+    let probe = sys_mount_setattr(-1, None, 0, None);
     if probe != EINVAL {
         fail(b"MOUNT_API_SETATTR", b"probe_einval", probe);
         return;
     }
     let noop = MountAttr::default();
-    let r_noop = sys_mount_setattr(
-        -1,
-        Some(c"/nonexistent_noop_path"),
-        0,
-        (&noop as *const MountAttr).cast::<u8>(),
-        core::mem::size_of::<MountAttr>(),
-    );
+    let r_noop = sys_mount_setattr(-1, Some(c"/nonexistent_noop_path"), 0, Some(&noop));
     if r_noop != 0 {
         fail(b"MOUNT_API_SETATTR", b"noop_shortcircuit", r_noop);
         return;
@@ -390,13 +377,7 @@ pub fn run_tests() {
         attr_set: MOUNT_ATTR_RDONLY,
         ..MountAttr::default()
     };
-    let r_sub = sys_mount_setattr(
-        AT_FDCWD,
-        Some(c"/tmp/mapi_a/not_a_mnt"),
-        0,
-        (&set_ro as *const MountAttr).cast::<u8>(),
-        core::mem::size_of::<MountAttr>(),
-    );
+    let r_sub = sys_mount_setattr(AT_FDCWD, Some(c"/tmp/mapi_a/not_a_mnt"), 0, Some(&set_ro));
     let _ = sys_rmdir(c"/tmp/mapi_a/not_a_mnt");
     if r_sub != EINVAL {
         fail(b"MOUNT_API_SETATTR", b"nonroot_einval", r_sub);
@@ -406,13 +387,7 @@ pub fn run_tests() {
         attr_clr: MOUNT_ATTR_RDONLY,
         ..MountAttr::default()
     };
-    let r = sys_mount_setattr(
-        AT_FDCWD,
-        Some(c"/tmp/mapi_b"),
-        0,
-        (&clr_ro as *const MountAttr).cast::<u8>(),
-        core::mem::size_of::<MountAttr>(),
-    );
+    let r = sys_mount_setattr(AT_FDCWD, Some(c"/tmp/mapi_b"), 0, Some(&clr_ro));
     if r != 0 {
         fail(b"MOUNT_API_SETATTR", b"clr_ro", r);
         return;
@@ -425,13 +400,7 @@ pub fn run_tests() {
         propagation: MS_SHARED,
         ..MountAttr::default()
     };
-    let r_sh = sys_mount_setattr(
-        AT_FDCWD,
-        Some(c"/tmp/mapi_a"),
-        0,
-        (&make_shared as *const MountAttr).cast::<u8>(),
-        core::mem::size_of::<MountAttr>(),
-    );
+    let r_sh = sys_mount_setattr(AT_FDCWD, Some(c"/tmp/mapi_a"), 0, Some(&make_shared));
     if r_sh != 0 {
         fail(b"MOUNT_API_SETATTR", b"make_shared", r_sh);
         return;
@@ -446,12 +415,7 @@ pub fn run_tests() {
         mnt_id: LSMT_ROOT,
         param: 0,
     };
-    let cnt = sys_listmount(
-        (&lreq as *const MntIdReq).cast::<u8>(),
-        ids.as_mut_ptr(),
-        ids.len(),
-        0,
-    );
+    let cnt = sys_listmount(&lreq, &mut ids, 0);
     if cnt <= 0 {
         fail(b"MOUNT_API_STAT_LIST", b"listmount", cnt);
         return;
@@ -465,12 +429,7 @@ pub fn run_tests() {
         param: STATMOUNT_MNT_BASIC,
     };
     let mut tiny = [0u8; 16];
-    let ok_small = sys_statmount(
-        (&sreq_small as *const MntIdReq).cast::<u8>(),
-        tiny.as_mut_ptr(),
-        tiny.len(),
-        0,
-    );
+    let ok_small = sys_statmount(&sreq_small, &mut tiny, 0);
     if ok_small != 0 {
         fail(b"MOUNT_API_STAT_LIST", b"small_header", ok_small);
         return;
@@ -482,12 +441,7 @@ pub fn run_tests() {
         param: STATMOUNT_MNT_POINT | STATMOUNT_FS_TYPE,
     };
     let mut hdr_only = [0u8; 512];
-    let ov = sys_statmount(
-        (&sreq_str as *const MntIdReq).cast::<u8>(),
-        hdr_only.as_mut_ptr(),
-        hdr_only.len(),
-        0,
-    );
+    let ov = sys_statmount(&sreq_str, &mut hdr_only, 0);
     if ov != EOVERFLOW {
         fail(b"MOUNT_API_STAT_LIST", b"eoverflow", ov);
         return;
@@ -507,12 +461,7 @@ pub fn run_tests() {
                 | STATMOUNT_FS_TYPE,
         };
         let mut sm = StatMountBuf::default();
-        let sr = sys_statmount(
-            (&sreq as *const MntIdReq).cast::<u8>(),
-            (&mut sm as *mut StatMountBuf).cast::<u8>(),
-            core::mem::size_of::<StatMountBuf>(),
-            0,
-        );
+        let sr = sys_statmount(&sreq, &mut sm, 0);
         if sr != 0 {
             fail(b"MOUNT_API_STAT_LIST", b"statmount", sr);
             return;
@@ -548,12 +497,7 @@ pub fn run_tests() {
                 mnt_id: cid,
                 param: 0,
             };
-            let sc = sys_listmount(
-                (&lsub as *const MntIdReq).cast::<u8>(),
-                sub.as_mut_ptr(),
-                sub.len(),
-                0,
-            );
+            let sc = sys_listmount(&lsub, &mut sub, 0);
             if sc > 0 {
                 for &sid in &sub[..sc as usize] {
                     let sreq = MntIdReq {
@@ -563,12 +507,7 @@ pub fn run_tests() {
                         param: STATMOUNT_MNT_BASIC | STATMOUNT_MNT_POINT | STATMOUNT_FS_TYPE,
                     };
                     let mut sm = StatMountBuf::default();
-                    if sys_statmount(
-                        (&sreq as *const MntIdReq).cast::<u8>(),
-                        (&mut sm as *mut StatMountBuf).cast::<u8>(),
-                        core::mem::size_of::<StatMountBuf>(),
-                        0,
-                    ) == 0
+                    if sys_statmount(&sreq, &mut sm, 0) == 0
                         && cstr_at(&sm.str_buf, sm.mnt_point) == b"/tmp/mapi_a"
                         && cstr_at(&sm.str_buf, sm.fs_type) == b"tmpfs"
                     {

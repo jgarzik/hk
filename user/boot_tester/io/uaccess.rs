@@ -15,8 +15,8 @@
 use crate::harness::fail_num;
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    IoIn, IoOut, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, SYS_READV, Span, sys_close,
-    sys_getsockopt, sys_ioctl, sys_mincore, sys_mmap, sys_munmap, sys_pipe, sys_readv,
+    IoIn, IoOut, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, SYS_MINCORE, SYS_READV, Span,
+    sys_close, sys_getsockopt, sys_ioctl, sys_mmap, sys_munmap, sys_pipe, sys_readv,
     sys_socketpair, sys_vmsplice, sys_write, sys_writev, syscall6,
 };
 
@@ -271,7 +271,8 @@ fn test_mincore_bad_vec() {
         println(b"MINCORE_BAD_VEC_EFAULT:FAIL mmap/munmap");
         return;
     };
-    let r = sys_mincore(a as u64, PAGE, bad as *mut u8);
+    // SAFETY: not mapped: the kernel refuses it
+    let r = unsafe { syscall6(SYS_MINCORE, a as u64, PAGE, bad, 0, 0, 0) };
     sys_munmap(a as u64, PAGE);
     report(b"MINCORE_BAD_VEC_EFAULT", r);
 }

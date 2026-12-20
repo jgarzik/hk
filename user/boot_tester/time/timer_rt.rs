@@ -104,8 +104,12 @@ fn test_timerfd_cancel_on_set() {
         events: 1,
         revents: 0,
     }];
-    let zero = ts(0);
-    t.eq(b"readable", sys_ppoll(pfd.as_mut_ptr(), 1, &zero, 0, 0), 1);
+    let mut zero = ts(0);
+    t.eq(
+        b"readable",
+        sys_ppoll(&mut pfd, Some(&mut zero), None, 0),
+        1,
+    );
     t.eq(b"read canceled", tfd_read(fd), ECANCELED);
     t.eq(b"read again", tfd_read(fd), EAGAIN);
     sys_close(fd as u64);

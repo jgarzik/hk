@@ -1,6 +1,7 @@
 //! x86-64: the syscall instruction, numbers, structures that differ, and
 //! the calls only this architecture has or makes by a legacy number
 
+use crate::arg::{list_mut, words};
 use crate::buf::Dst;
 use crate::types::*;
 use core::ffi::CStr;
@@ -570,22 +571,41 @@ pub fn sys_eventfd(initval: u32) -> i64 {
     unsafe { syscall!(SYS_EVENTFD, initval) }
 }
 
-/// signalfd(fd, mask, flags) - legacy signalfd (x86_64 only)
-#[inline(always)]
-pub fn sys_signalfd(fd: i32, mask: *const u64, flags: i32) -> i64 {
-    unsafe { syscall!(SYS_SIGNALFD, fd, mask, flags) }
-}
-
 /// epoll_create(size) - create an epoll instance (size is ignored but must be > 0)
 #[inline(always)]
 pub fn sys_epoll_create(size: i32) -> i64 {
     unsafe { syscall!(SYS_EPOLL_CREATE, size) }
 }
 
+/// [`sys_epoll_wait`] with a count the caller makes up
+///
+/// # Safety
+/// `events` has room for `maxevents` events, or the kernel refuses the
+/// count or the address.
+#[inline(always)]
+pub unsafe fn epoll_wait_raw(
+    epfd: i32,
+    events: *mut EpollEvent,
+    maxevents: i32,
+    timeout: i32,
+) -> i64 {
+    // SAFETY: the caller's contract
+    unsafe { syscall!(SYS_EPOLL_WAIT, epfd, events, maxevents, timeout) }
+}
+
 /// epoll_wait(epfd, events, maxevents, timeout) - wait for events
 #[inline(always)]
-pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeout: i32) -> i64 {
-    unsafe { syscall!(SYS_EPOLL_WAIT, epfd, events, maxevents, timeout) }
+pub fn sys_epoll_wait(epfd: i32, events: &mut [EpollEvent], timeout: i32) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
+    unsafe {
+        syscall!(
+            SYS_EPOLL_WAIT,
+            epfd,
+            events.as_mut_ptr(),
+            events.len(),
+            timeout
+        )
+    }
 }
 
 #[inline(always)]
@@ -595,19 +615,23 @@ pub fn sys_pipe(pipefd: &mut [i32; 2]) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i64 {
-    unsafe { syscall!(SYS_POLL, fds, nfds, timeout) }
+pub fn sys_poll(fds: &mut [PollFd], timeout: i32) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
+    unsafe { syscall!(SYS_POLL, list_mut(fds), fds.len(), timeout) }
 }
 
 #[inline(always)]
 pub fn sys_select(
     nfds: i32,
-    readfds: *mut FdSet,
-    writefds: *mut FdSet,
-    exceptfds: *mut FdSet,
-    timeout: *mut Timeval,
+    readfds: Option<&mut [u64]>,
+    writefds: Option<&mut [u64]>,
+    exceptfds: Option<&mut [u64]>,
+    timeout: Option<&mut Timeval>,
 ) -> i64 {
-    unsafe { syscall!(SYS_SELECT, nfds, readfds, writefds, exceptfds, timeout) }
+    let sets = [readfds, writefds, exceptfds].map(|s| words(s, nfds));
+    // SAFETY: live references to what the kernel reads and writes, of
+    // `nfds` bits each
+    unsafe { syscall!(SYS_SELECT, nfds, sets[0], sets[1], sets[2], timeout) }
 }
 
 #[inline(always)]

@@ -1539,7 +1539,7 @@ fn mremap_trunc_round(fd: i32, round: u64, dst: u64) -> i64 {
         core::hint::spin_loop();
     }
     let mut vec = [0u8; 1];
-    let r = hk_syscall::sys_mincore(dst + PAGE, PAGE, vec.as_mut_ptr());
+    let r = hk_syscall::sys_mincore(dst + PAGE, PAGE, &mut vec);
     sys_munmap(if q > 0 { dst } else { p }, 2 * PAGE);
     if q < 0 || r != 0 {
         return -5;

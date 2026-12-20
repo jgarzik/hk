@@ -38,7 +38,7 @@ pub fn run_tests() {
 
 fn add(ep: i32, fd: i32, events: u32) -> i64 {
     let ev = EpollEvent { events, data: 0 };
-    sys_epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev)
+    sys_epoll_ctl(ep, EPOLL_CTL_ADD, fd, Some(&ev))
 }
 
 /// EPOLL_CTL_ADD of `path`; the result
@@ -104,7 +104,7 @@ fn test_eperm_order() {
     let fd = sys_open(c"/tmp/pollperm_ord", O_RDWR | O_CREAT, 0o644) as i32;
     let ep = sys_epoll_create1(0) as i32;
     let ev = EpollEvent { events: 0, data: 0 };
-    let del = sys_epoll_ctl(ep, EPOLL_CTL_DEL, fd, &ev);
+    let del = sys_epoll_ctl(ep, EPOLL_CTL_DEL, fd, Some(&ev));
     let selfadd = add(fd, fd, EPOLLIN);
     sys_close(ep as u64);
     sys_close(fd as u64);
@@ -124,7 +124,7 @@ fn test_eperm_order() {
 fn test_poll_regular() {
     let fd = sys_open(c"/tmp/pollperm_poll", O_RDWR | O_CREAT, 0o644) as i32;
     let mut pfd = [PollFd::new(fd, POLLIN | POLLOUT)];
-    let p = sys_poll(pfd.as_mut_ptr(), 1, 0);
+    let p = sys_poll(&mut pfd, 0);
     let mut r = FdSet::new();
     let mut w = FdSet::new();
     r.zero();
@@ -135,7 +135,13 @@ fn test_poll_regular() {
         tv_sec: 0,
         tv_usec: 0,
     };
-    let s = sys_select(fd + 1, &mut r, &mut w, core::ptr::null_mut(), &mut tv);
+    let s = sys_select(
+        fd + 1,
+        Some(&mut r.bits),
+        Some(&mut w.bits),
+        None,
+        Some(&mut tv),
+    );
     sys_close(fd as u64);
     sys_unlink(c"/tmp/pollperm_poll");
     let rev = pfd[0].revents;
@@ -155,7 +161,7 @@ fn test_poll_regular() {
 /// Events reported by an immediate epoll_wait
 fn wait0(ep: i32) -> i64 {
     let mut evs = [EpollEvent { events: 0, data: 0 }; 4];
-    sys_epoll_wait(ep, evs.as_mut_ptr(), 4, 0)
+    sys_epoll_wait(ep, &mut evs, 0)
 }
 
 /// EPOLLIN|EPOLLET on a semaphore eventfd holding 2: one event; a read

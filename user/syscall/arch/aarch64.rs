@@ -4,7 +4,6 @@
 use crate::buf::Dst;
 use crate::*;
 use core::ffi::CStr;
-use core::ptr;
 
 /// The svc instruction: number in X8, arguments in X0 to X5, result in X0.
 /// X1 to X7 are treated as clobbered.
@@ -433,7 +432,7 @@ pub fn sys_vfork() -> i64 {
 /// pause() - arm64 has no pause syscall; glibc uses ppoll(NULL, 0, NULL, NULL)
 #[inline(always)]
 pub fn sys_pause() -> i64 {
-    sys_ppoll(ptr::null_mut(), 0, ptr::null(), 0, 0)
+    sys_ppoll(&mut [], None, None, 0)
 }
 
 /// epoll_create(size) - create an epoll instance
@@ -446,11 +445,37 @@ pub fn sys_epoll_create(size: i32) -> i64 {
     sys_epoll_create1(0)
 }
 
+/// [`sys_epoll_wait`] with a count the caller makes up
+///
+/// # Safety
+/// `events` has room for `maxevents` events, or the kernel refuses the
+/// count or the address.
+#[inline(always)]
+pub unsafe fn epoll_wait_raw(
+    epfd: i32,
+    events: *mut EpollEvent,
+    maxevents: i32,
+    timeout: i32,
+) -> i64 {
+    // SAFETY: the caller's contract
+    unsafe {
+        syscall!(
+            SYS_EPOLL_PWAIT,
+            epfd,
+            events,
+            maxevents,
+            timeout,
+            0u64,
+            0u64
+        )
+    }
+}
+
 /// epoll_wait(epfd, events, maxevents, timeout) - wait for events
 /// On aarch64, this is implemented via epoll_pwait with null sigmask
 #[inline(always)]
-pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeout: i32) -> i64 {
-    sys_epoll_pwait(epfd, events, maxevents, timeout, ptr::null(), 0)
+pub fn sys_epoll_wait(epfd: i32, events: &mut [EpollEvent], timeout: i32) -> i64 {
+    sys_epoll_pwait(epfd, events, timeout, None, 0)
 }
 
 /// mkdir(pathname, mode) - compatibility wrapper
@@ -533,39 +558,40 @@ pub fn sys_pipe(pipefd: &mut [i32; 2]) -> i64 {
 
 /// sys_poll - wrapper that calls ppoll with NULL sigmask
 #[inline(always)]
-pub fn sys_poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i64 {
-    if timeout < 0 {
-        // Infinite wait - NULL timeout
-        sys_ppoll(fds, nfds, ptr::null(), 0, 0)
-    } else {
-        // Convert milliseconds to timespec
-        let ts = Timespec {
-            tv_sec: (timeout / 1000) as i64,
-            tv_nsec: ((timeout % 1000) * 1_000_000) as i64,
-        };
-        sys_ppoll(fds, nfds, &ts, 0, 0)
-    }
+pub fn sys_poll(fds: &mut [PollFd], timeout: i32) -> i64 {
+    sys_ppoll(
+        fds,
+        // Milliseconds to timespec; a negative timeout waits for ever
+        (timeout >= 0)
+            .then_some(Timespec {
+                tv_sec: i64::from(timeout / 1000),
+                tv_nsec: i64::from(timeout % 1000) * 1_000_000,
+            })
+            .as_mut(),
+        None,
+        0,
+    )
 }
 
 /// sys_select - wrapper that calls pselect6 with NULL sigmask
 #[inline(always)]
 pub fn sys_select(
     nfds: i32,
-    readfds: *mut FdSet,
-    writefds: *mut FdSet,
-    exceptfds: *mut FdSet,
-    timeout: *mut Timeval,
+    readfds: Option<&mut [u64]>,
+    writefds: Option<&mut [u64]>,
+    exceptfds: Option<&mut [u64]>,
+    timeout: Option<&mut Timeval>,
 ) -> i64 {
-    if timeout.is_null() {
-        // Infinite wait - NULL timeout
-        sys_pselect6(nfds, readfds, writefds, exceptfds, ptr::null(), 0)
-    } else {
-        // Convert timeval to timespec
-        let tv = unsafe { &*timeout };
-        let ts = Timespec {
-            tv_sec: tv.tv_sec,
-            tv_nsec: tv.tv_usec * 1000,
-        };
-        sys_pselect6(nfds, readfds, writefds, exceptfds, &ts, 0)
-    }
+    sys_pselect6(
+        nfds,
+        readfds,
+        writefds,
+        exceptfds,
+        timeout
+            .map(|tv| Timespec {
+                tv_sec: tv.tv_sec,
+                tv_nsec: tv.tv_usec * 1000,
+            })
+            .as_mut(),
+    )
 }

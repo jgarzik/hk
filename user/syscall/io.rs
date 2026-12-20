@@ -1,6 +1,7 @@
 //! Descriptor I/O, polling, splicing, AIO and io_uring
 
 use crate::arch::*;
+use crate::arg::{list_mut, words};
 use crate::buf::{Dst, IoIn, IoOut, Src};
 use crate::types::*;
 
@@ -142,7 +143,8 @@ pub fn sys_eventfd2(initval: u32, flags: i32) -> i64 {
 
 /// signalfd4(fd, mask, sizemask, flags) - create/update signalfd
 #[inline(always)]
-pub fn sys_signalfd4(fd: i32, mask: *const u64, sizemask: usize, flags: i32) -> i64 {
+pub fn sys_signalfd4(fd: i32, mask: &u64, sizemask: usize, flags: i32) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes; it refuses any size but 8
     unsafe { syscall!(SYS_SIGNALFD4, fd, mask, sizemask, flags) }
 }
 
@@ -154,7 +156,8 @@ pub fn sys_epoll_create1(flags: i32) -> i64 {
 
 /// epoll_ctl(epfd, op, fd, event) - control an epoll instance
 #[inline(always)]
-pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: *const EpollEvent) -> i64 {
+pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: Option<&EpollEvent>) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_EPOLL_CTL, epfd, op, fd, event) }
 }
 
@@ -162,18 +165,19 @@ pub fn sys_epoll_ctl(epfd: i32, op: i32, fd: i32, event: *const EpollEvent) -> i
 #[inline(always)]
 pub fn sys_epoll_pwait(
     epfd: i32,
-    events: *mut EpollEvent,
-    maxevents: i32,
+    events: &mut [EpollEvent],
     timeout: i32,
-    sigmask: *const u64,
+    sigmask: Option<&u64>,
     sigsetsize: usize,
 ) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes; it refuses
+    // any mask size but 8
     unsafe {
         syscall!(
             SYS_EPOLL_PWAIT,
             epfd,
-            events,
-            maxevents,
+            events.as_mut_ptr(),
+            events.len(),
             timeout,
             sigmask,
             sigsetsize
@@ -185,18 +189,19 @@ pub fn sys_epoll_pwait(
 #[inline(always)]
 pub fn sys_epoll_pwait2(
     epfd: i32,
-    events: *mut EpollEvent,
-    maxevents: i32,
-    timeout: *const Timespec,
-    sigmask: *const u64,
+    events: &mut [EpollEvent],
+    timeout: Option<&Timespec>,
+    sigmask: Option<&u64>,
     sigsetsize: usize,
 ) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes; it refuses
+    // any mask size but 8
     unsafe {
         syscall!(
             SYS_EPOLL_PWAIT2,
             epfd,
-            events,
-            maxevents,
+            events.as_mut_ptr(),
+            events.len(),
             timeout,
             sigmask,
             sigsetsize
@@ -212,35 +217,37 @@ pub fn sys_pipe2(pipefd: &mut [i32; 2], flags: u32) -> i64 {
 
 #[inline(always)]
 pub fn sys_ppoll(
-    fds: *mut PollFd,
-    nfds: u32,
-    tmo_p: *const Timespec,
-    sigmask: u64,
-    sigsetsize: u64,
+    fds: &mut [PollFd],
+    timeout: Option<&mut Timespec>,
+    sigmask: Option<&u64>,
+    sigsetsize: usize,
 ) -> i64 {
-    unsafe { syscall!(SYS_PPOLL, fds, nfds, tmo_p, sigmask, sigsetsize) }
+    // SAFETY: live references to what the kernel reads and writes; it refuses
+    // any mask size but 8
+    unsafe {
+        syscall!(
+            SYS_PPOLL,
+            list_mut(fds),
+            fds.len(),
+            timeout,
+            sigmask,
+            sigsetsize
+        )
+    }
 }
 
 #[inline(always)]
 pub fn sys_pselect6(
     nfds: i32,
-    readfds: *mut FdSet,
-    writefds: *mut FdSet,
-    exceptfds: *mut FdSet,
-    timeout: *const Timespec,
-    sigmask: u64,
+    readfds: Option<&mut [u64]>,
+    writefds: Option<&mut [u64]>,
+    exceptfds: Option<&mut [u64]>,
+    timeout: Option<&mut Timespec>,
 ) -> i64 {
-    unsafe {
-        syscall!(
-            SYS_PSELECT6,
-            nfds,
-            readfds,
-            writefds,
-            exceptfds,
-            timeout,
-            sigmask
-        )
-    }
+    let sets = [readfds, writefds, exceptfds].map(|s| words(s, nfds));
+    // SAFETY: live references to what the kernel reads and writes, of
+    // `nfds` bits each
+    unsafe { syscall!(SYS_PSELECT6, nfds, sets[0], sets[1], sets[2], timeout, 0u64) }
 }
 
 #[inline(always)]

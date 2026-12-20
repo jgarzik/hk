@@ -112,7 +112,7 @@ fn recv(fd: i32, buf: &mut [u8]) -> i64 {
 fn charge_cookie(nl: i32, name: &CStr) -> i64 {
     let attr = MqAttr::new(1, 8);
     const O_RDWR_CREAT: i32 = 0o102;
-    let q = sys_mq_open(name, O_RDWR_CREAT, 0o600, &attr);
+    let q = sys_mq_open(name, O_RDWR_CREAT, 0o600, Some(&attr));
     if q < 0 {
         return q;
     }
@@ -126,7 +126,7 @@ fn charge_cookie(nl: i32, name: &CStr) -> i64 {
         sigev_notify: 2, // SIGEV_THREAD
         ..SigEvent::default()
     };
-    sys_mq_notify(q as i32, &sev)
+    sys_mq_notify(q as i32, Some(&sev))
 }
 
 /// A child that charges cookies to `nl` until the receive buffer is

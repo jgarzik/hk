@@ -164,12 +164,12 @@ fn pollhup() {
         return report_step(n, 1);
     }
     let mut p = PollFd::new(r as i32, POLLIN);
-    let before = sys_poll(&mut p, 1, 0);
+    let before = sys_poll(core::slice::from_mut(&mut p), 0);
     let early = p.revents;
     let w = open(O_WRONLY | O_NONBLOCK);
     close(w);
     let mut p = PollFd::new(r as i32, POLLIN);
-    sys_poll(&mut p, 1, 0);
+    sys_poll(core::slice::from_mut(&mut p), 0);
     close(r);
     let step = if before != 0 || early & POLLHUP != 0 {
         2
@@ -194,7 +194,7 @@ fn pollhup_present() {
     }
     close(w);
     let mut p = PollFd::new(r2 as i32, POLLIN);
-    sys_poll(&mut p, 1, 0);
+    sys_poll(core::slice::from_mut(&mut p), 0);
     close(r1);
     close(r2);
     report_step(n, if p.revents & POLLHUP != 0 { 0 } else { 2 });

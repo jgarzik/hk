@@ -165,7 +165,7 @@ const FORKFILE: &CStr = c"/tmp/aio_fork";
 /// context there; an inherited `len`-byte ring there cannot be moved
 fn fork_child(id: u64, len: u64, inherit: bool) -> u64 {
     let mut v = [0u8; 1];
-    let m = sys_mincore(id, 4096, v.as_mut_ptr());
+    let m = sys_mincore(id, 4096, &mut v);
     if !inherit && m != ENOMEM {
         return 1;
     }

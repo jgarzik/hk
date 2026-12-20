@@ -686,7 +686,7 @@ fn hangup_child() -> i32 {
         events: 0x145,
         revents: 0,
     };
-    if sys_poll(&mut p, 1, 0) != 1 || p.revents != 0x15d {
+    if sys_poll(core::slice::from_mut(&mut p), 0) != 1 || p.revents != 0x15d {
         return 7;
     }
     let mut t = [0u8; 64];
@@ -1098,7 +1098,7 @@ fn test_poll_idle() {
         events: POLLIN,
         revents: 0,
     };
-    let r = sys_poll(&mut p, 1, 0);
+    let r = sys_poll(core::slice::from_mut(&mut p), 0);
     sys_close(fd as u64);
     report(b"TTY_POLL_IDLE", r == 0, r);
 }

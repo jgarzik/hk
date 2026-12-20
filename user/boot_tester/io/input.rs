@@ -296,7 +296,7 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
                 events: POLLIN,
                 revents: 0,
             };
-            let pr = sys_poll(&mut pfd, 1, 500);
+            let pr = sys_poll(core::slice::from_mut(&mut pfd), 500);
             check(
                 b"ev_poll_in",
                 pr == 1 && (pfd.revents & POLLIN) != 0,
@@ -337,7 +337,7 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
                     events: POLLIN,
                     revents: 0,
                 };
-                if sys_poll(&mut rpfd, 1, 150) == 1 {
+                if sys_poll(core::slice::from_mut(&mut rpfd), 150) == 1 {
                     let mut rev = [InputEvent::default(); 4];
                     let n = sys_read(ev1 as u64, &mut rev);
                     if n > 0 {
@@ -453,7 +453,7 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
                     events: POLLIN,
                     revents: 0,
                 };
-                let upr = sys_poll(&mut upfd, 1, 500);
+                let upr = sys_poll(core::slice::from_mut(&mut upfd), 500);
                 check(
                     b"ui_led_poll",
                     upr == 1 && (upfd.revents & POLLIN) != 0,
@@ -480,7 +480,7 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
                     events: POLLIN,
                     revents: 0,
                 };
-                let _ = sys_poll(&mut rev_pfd, 1, 0);
+                let _ = sys_poll(core::slice::from_mut(&mut rev_pfd), 0);
                 check(
                     b"ev_revoked_hup",
                     (rev_pfd.revents & (POLLHUP | POLLERR)) != 0,
@@ -900,7 +900,7 @@ fn read_tty_exact(tfd: i64, tag: &'static [u8], expected: &[u8]) -> R {
             break;
         }
         pfd.revents = 0;
-        let pr = sys_poll(&mut pfd, 1, 20);
+        let pr = sys_poll(core::slice::from_mut(&mut pfd), 20);
         if pr > 0 && (pfd.revents & POLLIN) != 0 {
             let n = sys_read(tfd as u64, &mut got[total..][..expected.len() - total]);
             if n > 0 {
@@ -1314,7 +1314,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
             events: POLLIN,
             revents: 0,
         };
-        let pr = sys_poll(&mut pfd, 1, 30);
+        let pr = sys_poll(core::slice::from_mut(&mut pfd), 30);
         check(b"kbd_off_silent", pr == 0, pr)?;
 
         check(

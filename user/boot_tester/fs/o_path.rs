@@ -278,7 +278,7 @@ fn io_steps(fd: i32) -> R {
 
 fn io_poll(fd: i32) -> R {
     let mut p = [PollFd::new(fd, 1)];
-    let r = sys_poll(p.as_mut_ptr(), 1, 0);
+    let r = sys_poll(&mut p, 0);
     check(
         b"poll",
         r == 1 && p[0].revents == POLLNVAL,
@@ -287,7 +287,7 @@ fn io_poll(fd: i32) -> R {
     let ep = sys_epoll_create1(0);
     check(b"epoll_create1", ep >= 0, ep)?;
     let ev = EpollEvent::default();
-    let r = sys_epoll_ctl(ep as i32, EPOLL_CTL_ADD, fd, &ev);
+    let r = sys_epoll_ctl(ep as i32, EPOLL_CTL_ADD, fd, Some(&ev));
     close(ep as i32);
     check(b"epoll_ctl", r == EBADF, r)
 }

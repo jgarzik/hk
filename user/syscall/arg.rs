@@ -81,6 +81,32 @@ impl<T> Arg for Option<&mut T> {
     }
 }
 
+/// The address of a list, NULL for an empty one
+pub(crate) fn list_ref<T>(l: &[T]) -> *const T {
+    if l.is_empty() {
+        ptr::null()
+    } else {
+        l.as_ptr()
+    }
+}
+
+/// [`list_ref`] of a list the kernel writes
+pub(crate) fn list_mut<T>(l: &mut [T]) -> *mut T {
+    if l.is_empty() {
+        ptr::null_mut()
+    } else {
+        l.as_mut_ptr()
+    }
+}
+
+/// The address of a select set, which has the `nfds` bits the kernel uses
+pub(crate) fn words(set: Option<&mut [u64]>, nfds: i32) -> *mut u64 {
+    set.map_or(ptr::null_mut(), |s| {
+        assert!(usize::try_from(nfds).is_ok_and(|n| n <= s.len() * 64));
+        s.as_mut_ptr()
+    })
+}
+
 /// `syscall6` with up to six arguments of any `Arg` type, the rest zero
 macro_rules! syscall {
     ($nr:expr) => { syscall!(@ $nr, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) };

@@ -138,7 +138,7 @@ fn sockaddr(a: u8, b: u8, c: u8, d: u8, port: u16) -> SockAddrIn {
 /// Wait up to `ms` for `fd` to become readable
 fn wait_readable(fd: i32, ms: i32) -> bool {
     let mut pfd = PollFd::new(fd, POLLIN);
-    sys_poll(&mut pfd, 1, ms) == 1 && pfd.revents & POLLIN != 0
+    sys_poll(core::slice::from_mut(&mut pfd), ms) == 1 && pfd.revents & POLLIN != 0
 }
 
 fn test_lo_counters() {

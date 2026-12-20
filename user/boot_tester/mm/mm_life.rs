@@ -481,8 +481,8 @@ fn munmap_partial() {
     }
     let r = sys_munmap(a + PAGE, PAGE);
     let mut vec = [0u8; 1];
-    let first = sys_mincore(a, PAGE, vec.as_mut_ptr());
-    let hole = sys_mincore(a + PAGE, PAGE, vec.as_mut_ptr());
+    let first = sys_mincore(a, PAGE, &mut vec);
+    let hole = sys_mincore(a + PAGE, PAGE, &mut vec);
     let kept = unsafe { core::ptr::read_volatile(a as *const u8) };
     let bad = match () {
         _ if r != 0 => 1,
@@ -542,7 +542,7 @@ fn mremap_fixed_replace() {
     );
     let v = unsafe { core::ptr::read_volatile(b as *const u8) };
     let mut vec = [0u8; 1];
-    let hole = sys_mincore(a as u64, PAGE, vec.as_mut_ptr());
+    let hole = sys_mincore(a as u64, PAGE, &mut vec);
     sys_munmap(b as u64, PAGE);
     let bad = match () {
         _ if r != b => 1,
@@ -674,16 +674,16 @@ fn fork_exec_objects() {
     // only that CPU's per-CPU caches park objects, so the noise stays
     // that of one CPU however many there are
     let mut orig = [0u64; 16];
-    let len = sys_sched_getaffinity(0, core::mem::size_of_val(&orig), orig.as_mut_ptr());
+    let len = sys_sched_getaffinity(0, &mut orig);
     let mut cpu = 0u32;
     let pinned = len > 0 && sys_getcpu(Some(&mut cpu), None) >= 0 && {
         let mut one = [0u64; 16];
         one[(cpu / 64) as usize % 16] = 1 << (cpu % 64);
-        sys_sched_setaffinity(0, core::mem::size_of_val(&one), one.as_ptr()) == 0
+        sys_sched_setaffinity(0, &one) == 0
     };
     fork_exec_objects_on(NAME, N);
     if pinned {
-        sys_sched_setaffinity(0, len as usize, orig.as_ptr());
+        sys_sched_setaffinity(0, &orig[..len as usize / 8]);
     }
 }
 

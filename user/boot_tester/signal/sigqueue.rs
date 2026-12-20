@@ -496,7 +496,7 @@ fn test_mq_info() {
     const SI_MESGQ: i32 = -3;
     let name = c"sigqueue_mq";
     let attr = MqAttr::new(4, 16);
-    let fd = sys_mq_open(name, O_RDWR as i32 | O_CREAT as i32, 0o600, &attr) as i32;
+    let fd = sys_mq_open(name, O_RDWR as i32 | O_CREAT as i32, 0o600, Some(&attr)) as i32;
     let old = block(bit(SIGRT));
     let sev = SigEvent {
         sigev_value: SigVal { sival_int: 777 },
@@ -504,9 +504,9 @@ fn test_mq_info() {
         sigev_notify: 0, // SIGEV_SIGNAL
         ..SigEvent::default()
     };
-    let n = sys_mq_notify(fd, &sev);
+    let n = sys_mq_notify(fd, Some(&sev));
     let msg = *b"hi";
-    let snd = sys_mq_timedsend(fd, &msg, 0, core::ptr::null());
+    let snd = sys_mq_timedsend(fd, &msg, 0, None);
     let mut info = SigInfo::zeroed();
     let r = wait_sig(bit(SIGRT), 1, &mut info);
     setmask(old);

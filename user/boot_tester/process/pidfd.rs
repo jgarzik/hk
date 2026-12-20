@@ -89,7 +89,7 @@ fn poll_in(fd: i64, ms: i32) -> i16 {
         events: POLLIN,
         revents: 0,
     }];
-    if sys_poll(fds.as_mut_ptr(), 1, ms) == 1 {
+    if sys_poll(&mut fds, ms) == 1 {
         fds[0].revents
     } else {
         0
@@ -301,7 +301,7 @@ fn test_pidfd_send_signal() {
     }
 
     // Send signal 0 (null signal - just checks permissions)
-    let ret = sys_pidfd_send_signal(fd as i32, 0, core::ptr::null(), 0);
+    let ret = sys_pidfd_send_signal(fd as i32, 0, None, 0);
     if ret != 0 {
         fail_num(b"PIDFD_SIGNAL:FAIL: pidfd_send_signal returned ", ret);
         sys_close(fd as u64);
@@ -343,7 +343,7 @@ fn test_pidfd_poll_exit() {
         revents: 0,
     }];
 
-    let ret = sys_poll(fds.as_mut_ptr(), 1, 1000); // 1 second timeout
+    let ret = sys_poll(&mut fds, 1000); // 1 second timeout
     if ret < 0 {
         fail_num(b"PIDFD_POLL:FAIL: poll returned ", ret);
         sys_close(pidfd as u64);
@@ -416,7 +416,7 @@ fn autoreap_poll() -> i32 {
         events: POLLIN,
         revents: 0,
     }];
-    let r = sys_poll(fds.as_mut_ptr(), 1, 2000);
+    let r = sys_poll(&mut fds, 2000);
     if r != 1 {
         return 2;
     }

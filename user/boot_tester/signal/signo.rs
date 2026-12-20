@@ -94,18 +94,17 @@ fn test_sigaction() {
 
 fn test_pidfd() {
     let mut t = T::new(b"SIGNO_PIDFD");
-    let none = core::ptr::null();
-    t.eq(b"ebadf", sys_pidfd_send_signal(9999, 99, none, 0), EBADF);
+    t.eq(b"ebadf", sys_pidfd_send_signal(9999, 99, None, 0), EBADF);
     let fd = sys_pidfd_open(sys_getpid() as i32, 0);
     if t.ok(b"pidfd_open", fd >= 0, fd) {
         let fd32 = fd as i32;
-        t.eq(b"einval", sys_pidfd_send_signal(fd32, 99, none, 0), EINVAL);
+        t.eq(b"einval", sys_pidfd_send_signal(fd32, 99, None, 0), EINVAL);
         t.eq(
             b"negative",
-            sys_pidfd_send_signal(fd32, -1, none, 0),
+            sys_pidfd_send_signal(fd32, -1, None, 0),
             EINVAL,
         );
-        t.eq(b"probe", sys_pidfd_send_signal(fd32, 0, none, 0), 0);
+        t.eq(b"probe", sys_pidfd_send_signal(fd32, 0, None, 0), 0);
         sys_close(fd as u64);
     }
     t.done();

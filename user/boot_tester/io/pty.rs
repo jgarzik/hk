@@ -90,7 +90,7 @@ fn read_exact_timed(fd: u64, buf: &mut [u8], timeout_ms: i32) -> i64 {
             events: POLLIN,
             revents: 0,
         };
-        let pr = sys_poll(&mut pfd, 1, timeout_ms);
+        let pr = sys_poll(core::slice::from_mut(&mut pfd), timeout_ms);
         if pr == EINTR {
             continue;
         }
@@ -335,7 +335,7 @@ fn test_ntty_canon() -> R {
             events: POLLIN,
             revents: 0,
         };
-        let pr = sys_poll(&mut pfd, 1, 500);
+        let pr = sys_poll(core::slice::from_mut(&mut pfd), 500);
         check(
             b"poll eof ready",
             pr == 1 && (pfd.revents & POLLIN) != 0,
@@ -381,7 +381,7 @@ fn test_ntty_raw() -> R {
             events: POLLIN,
             revents: 0,
         };
-        let pr = sys_poll(&mut pfd, 1, 30);
+        let pr = sys_poll(core::slice::from_mut(&mut pfd), 30);
         check(b"poll below VMIN=3", pr == 0, pr)?;
 
         // 3rd byte satisfies VMIN=3
@@ -397,7 +397,7 @@ fn test_ntty_raw() -> R {
             events: POLLIN,
             revents: 0,
         };
-        let mpr = sys_poll(&mut mpfd, 1, 20);
+        let mpr = sys_poll(core::slice::from_mut(&mut mpfd), 20);
         check(b"no echo in raw mode", mpr == 0, mpr)?;
 
         // VMIN=0, VTIME=1 (100ms): read with no input times out and returns 0
@@ -456,7 +456,7 @@ fn test_ntty_isig() -> R {
             events: POLLIN,
             revents: 0,
         };
-        let _ = sys_poll(&mut dummy, 1, 1000);
+        let _ = sys_poll(core::slice::from_mut(&mut dummy), 1000);
         sys_close(s as u64);
         let code = if SIG_COUNT.load(Ordering::Relaxed) >= 1 {
             0
@@ -528,7 +528,7 @@ fn test_winsz_close() -> R {
                 events: POLLIN,
                 revents: 0,
             };
-            let _ = sys_poll(&mut dummy, 1, 1000);
+            let _ = sys_poll(core::slice::from_mut(&mut dummy), 1000);
             let mut ws = [0u16; 4];
             let gr = sys_ioctl(s as i32, TIOCGWINSZ, ws.as_mut_ptr() as u64);
             sys_close(s as u64);
@@ -581,7 +581,7 @@ fn test_winsz_close() -> R {
             events: POLLIN,
             revents: 0,
         };
-        let pr = sys_poll(&mut pfd, 1, 100);
+        let pr = sys_poll(core::slice::from_mut(&mut pfd), 100);
         sys_close(m);
 
         check(
@@ -606,7 +606,7 @@ fn test_winsz_close() -> R {
             events: POLLIN,
             revents: 0,
         };
-        let pr = sys_poll(&mut pfd, 1, 100);
+        let pr = sys_poll(core::slice::from_mut(&mut pfd), 100);
         let mut b = [0u8; 8];
         let r = sys_read(s, &mut b);
 
@@ -666,7 +666,7 @@ fn test_winsz_close() -> R {
             events: POLLIN,
             revents: 0,
         };
-        let pr = sys_poll(&mut pfd, 1, 500);
+        let pr = sys_poll(core::slice::from_mut(&mut pfd), 500);
         let mut b = [0u8; 8];
         let rr = sys_read(m as u64, &mut b);
         sys_close(m as u64);

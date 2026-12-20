@@ -42,7 +42,7 @@ extern "C" fn worker(_: u64) -> ! {
     T_PRIO.store(if set == 0 { mine } else { -1000 + set }, Ordering::Release);
     let mask: u64 = 1;
     T_AFF.store(
-        sys_sched_setaffinity(sys_gettid(), 8, &mask),
+        sys_sched_setaffinity(sys_gettid(), &mask),
         Ordering::Release,
     );
     sys_exit(0)

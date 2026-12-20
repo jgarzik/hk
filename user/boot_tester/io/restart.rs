@@ -23,7 +23,10 @@ pub fn run_tests() {
 }
 
 fn poll_wait(fd: i32) {
-    sys_poll(&mut PollFd::new(fd, 1), 1, WAIT_MS as i32);
+    sys_poll(
+        core::slice::from_mut(&mut PollFd::new(fd, 1)),
+        WAIT_MS as i32,
+    );
 }
 
 fn ts() -> Timespec {
@@ -118,7 +121,7 @@ fn test_revents() {
     let mut fds = [PollFd::new(p[0], 1), PollFd::new(p[0], 1)];
     fds[0].revents = 0x7f;
     fds[1].revents = 0x7f;
-    t.eq(b"poll", sys_poll(fds.as_mut_ptr(), 2, 5000), -4);
+    t.eq(b"poll", sys_poll(&mut fds, 5000), -4);
     t.eq(b"revents", (fds[0].revents | fds[1].revents) as i64, 0);
     t.eq(b"events", fds[1].events as i64, 1);
     crate::time::timing::reset_handler(SIGALRM);
