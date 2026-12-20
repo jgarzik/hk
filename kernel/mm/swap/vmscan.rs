@@ -28,7 +28,7 @@ use super::swap_state;
 use super::swapfile::get_swap_page;
 use crate::FRAME_ALLOCATOR;
 use crate::mm::filemap::FileReclaim;
-use crate::mm::page::{PG_DIRTY, phys_to_page, trylock_page, unlock_page};
+use crate::mm::page::{PG_DIRTY, PageGuard, phys_to_page};
 use crate::mm::page_alloc::Wmark;
 use crate::mm::pgdat::ZoneType;
 use crate::sync::waitqueue::WaitQueue;
@@ -133,40 +133,37 @@ fn shrink_anon_page(phys: u64, io: bool, ignore_references: bool) -> Fate {
     let Some(pg) = phys_to_page(phys) else {
         return Fate::Keep { active: true };
     };
-    if !pg.is_anon() || !trylock_page(phys) {
+    if !pg.is_anon() {
         return Fate::Keep { active: false };
     }
+    let Some(guard) = PageGuard::try_lock(phys) else {
+        return Fate::Keep { active: false };
+    };
     // A device may be reading or writing it (Linux: try_to_unmap fails
     // for a maybe-pinned page, folio_try_share_anon_rmap_pte)
     if crate::mm::gup::maybe_dma_pinned(phys) {
-        unlock_page(phys);
         return Fate::Keep { active: true };
     }
     if !ignore_references {
         let (refs, vm_locked) = crate::mm::rmap::folio_referenced_anon(phys);
         match crate::mm::rmap::check_references(pg, refs, vm_locked) {
             crate::mm::rmap::FolioRef::Activate => {
-                unlock_page(phys);
                 return Fate::Keep { active: true };
             }
             crate::mm::rmap::FolioRef::Keep => {
-                unlock_page(phys);
                 return Fate::Keep { active: false };
             }
             crate::mm::rmap::FolioRef::Reclaim => {}
         }
     }
-    let fate = pageout(phys, io);
-    if !matches!(fate, Fate::Freed) {
-        unlock_page(phys);
-    }
-    fate
+    pageout(guard, io)
 }
 
-/// Swap out the locked anonymous page `phys` (isolation reference held).
+/// Swap out the locked anonymous page `guard` (isolation reference held).
 /// Without `io` (Linux no __GFP_IO) only a clean swap-cache page is freed: no
 /// slot is taken and nothing is written.
-fn pageout(phys: u64, io: bool) -> Fate {
+fn pageout(guard: PageGuard, io: bool) -> Fate {
+    let phys = guard.phys();
     let Some(pg) = phys_to_page(phys) else {
         return Fate::Keep { active: true };
     };
@@ -207,7 +204,7 @@ fn pageout(phys: u64, io: bool) -> Fate {
     if !swap_state::delete_frozen(e, phys, 2) {
         return Fate::Keep { active: false };
     }
-    pg.unlock();
+    guard.unlock_frozen();
     FRAME_ALLOCATOR.free_frozen(phys);
     Fate::Freed
 }

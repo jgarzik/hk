@@ -46,7 +46,7 @@ crate::percpu! {
 
 /// Add `v` to `item` (Linux mod_node_page_state)
 pub fn add(item: Item, v: i64) {
-    let irq = crate::sync::local_irq_save();
+    let _irq = crate::sync::local_irq_guard();
     let w = &DIFF.this().d[item as usize];
     let x = w.load(Ordering::Relaxed) + v;
     if x.abs() > threshold() {
@@ -55,7 +55,6 @@ pub fn add(item: Item, v: i64) {
     } else {
         w.store(x, Ordering::Relaxed);
     }
-    crate::sync::local_irq_restore(irq);
 }
 
 /// `item`, unfolded parts left out, never below 0 (Linux
@@ -90,10 +89,9 @@ crate::percpu! {
 
 /// `n` more of `e` (Linux count_vm_events); any context
 pub fn count(e: Event, n: u64) {
-    let irq = crate::sync::local_irq_save();
+    let _irq = crate::sync::local_irq_guard();
     let w = &EVENTS.this()[e as usize];
     w.store(w.load(Ordering::Relaxed) + n, Ordering::Relaxed);
-    crate::sync::local_irq_restore(irq);
 }
 
 /// `e` on all CPUs (Linux all_vm_events)

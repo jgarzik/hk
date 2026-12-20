@@ -25,7 +25,7 @@ use super::swapfile::{
 };
 use crate::FRAME_ALLOCATOR;
 use crate::mm::fault::VmFault;
-use crate::mm::page::{PG_SWAPCACHE, lock_page, phys_to_page, trylock_page, unlock_page};
+use crate::mm::page::{PG_SWAPCACHE, PageGuard, phys_to_page};
 use crate::util::error::KernelError;
 
 /// The swap-cache page of `e`, with a reference (Linux
@@ -140,9 +140,8 @@ pub fn try_free_swap(phys: u64) -> bool {
 /// it there. Never sleeps (trylock).
 pub fn free_swap_cache(phys: u64) {
     let unmapped = phys_to_page(phys).is_some_and(|pg| pg.is_swapcache() && pg.mapcount() == 0);
-    if unmapped && trylock_page(phys) {
+    if unmapped && let Some(_guard) = PageGuard::try_lock(phys) {
         try_free_swap(phys);
-        unlock_page(phys);
     }
 }
 
@@ -153,12 +152,11 @@ pub fn try_reclaim_swap(e: SwapEntry) {
     let Some(phys) = lookup(e) else {
         return;
     };
-    if trylock_page(phys) {
+    if let Some(_guard) = PageGuard::try_lock(phys) {
         let unmapped = phys_to_page(phys).is_some_and(|pg| pg.mapcount() == 0);
         if unmapped && holds(phys, e) {
             try_free_swap(phys);
         }
-        unlock_page(phys);
     }
     FRAME_ALLOCATOR.decref(phys);
 }
@@ -172,11 +170,12 @@ pub fn try_reclaim_swap(e: SwapEntry) {
 pub fn read_swap_page(e: SwapEntry, major: &mut bool) -> Result<u64, VmFault> {
     loop {
         if let Some(phys) = lookup(e) {
-            lock_page(phys);
+            let guard = PageGuard::lock(phys);
             if holds(phys, e) {
+                guard.disarm();
                 return Ok(phys);
             }
-            unlock_page(phys);
+            drop(guard);
             FRAME_ALLOCATOR.decref(phys);
             continue;
         }
@@ -210,10 +209,9 @@ fn read_new(e: SwapEntry) -> Result<u64, VmFault> {
         swapcache_clear(e);
         return Err(VmFault::Oom);
     };
-    let locked = trylock_page(phys);
-    debug_assert!(locked);
+    let guard = PageGuard::try_lock(phys).expect("freshly allocated page unlocked");
     if !add(e, phys) {
-        unlock_page(phys);
+        drop(guard);
         FRAME_ALLOCATOR.decref(phys);
         swapcache_clear(e);
         return Err(VmFault::Oom);
@@ -222,7 +220,7 @@ fn read_new(e: SwapEntry) -> Result<u64, VmFault> {
     super::swapfile::swap_wait(e).wake_all();
     if swap_read_page(e, phys).is_err() {
         delete(e, phys);
-        unlock_page(phys);
+        drop(guard);
         FRAME_ALLOCATOR.decref(phys);
         return Err(VmFault::Bus);
     }
@@ -233,6 +231,7 @@ fn read_new(e: SwapEntry) -> Result<u64, VmFault> {
         pg.set_flag(crate::mm::page::PG_SWAPBACKED);
     }
     super::lru::lru_add(phys);
+    guard.disarm();
     Ok(phys)
 }
 
@@ -317,11 +316,12 @@ fn drop_cache(si: &SwapInfo) {
         from = off + 1;
         let e = SwapEntry::new(si.swap_type, off);
         if let Some(phys) = lookup(e) {
-            lock_page(phys);
-            if holds(phys, e) {
-                try_free_swap(phys);
+            {
+                let _guard = PageGuard::lock(phys);
+                if holds(phys, e) {
+                    try_free_swap(phys);
+                }
             }
-            unlock_page(phys);
             FRAME_ALLOCATOR.decref(phys);
         }
     }

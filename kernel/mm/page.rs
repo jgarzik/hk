@@ -498,6 +498,68 @@ pub fn trylock_page(phys: u64) -> bool {
     phys_to_page(phys).is_some_and(|pg| pg.try_lock())
 }
 
+/// RAII guard holding `PG_locked` on a physical page frame (Linux `folio_lock`
+/// / `folio_unlock`). Dropping the guard unlocks the page and wakes waiters.
+#[must_use = "dropping a PageGuard immediately unlocks the page"]
+pub struct PageGuard {
+    phys: u64,
+    armed: bool,
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl PageGuard {
+    /// Lock the page at `phys` and return an RAII guard (Linux `folio_lock`).
+    #[track_caller]
+    pub fn lock(phys: u64) -> Self {
+        lock_page(phys);
+        Self {
+            phys,
+            armed: true,
+            _not_send: core::marker::PhantomData,
+        }
+    }
+
+    /// Try to lock the page at `phys` without sleeping (Linux `folio_trylock`).
+    pub fn try_lock(phys: u64) -> Option<Self> {
+        trylock_page(phys).then_some(Self {
+            phys,
+            armed: true,
+            _not_send: core::marker::PhantomData,
+        })
+    }
+
+    /// Physical address of the locked page frame.
+    #[inline]
+    pub fn phys(&self) -> u64 {
+        self.phys
+    }
+
+    /// Transfer ownership of `PG_locked` (e.g., to a caller expecting a locked
+    /// page or an async bio completion) without unlocking on drop.
+    #[inline]
+    pub fn disarm(mut self) {
+        self.armed = false;
+    }
+
+    /// Unlock a refcount-frozen page immediately before `free_frozen` without
+    /// waking waiters (no other holder can exist once the refcount is frozen).
+    #[inline]
+    pub fn unlock_frozen(mut self) {
+        self.armed = false;
+        if let Some(pg) = phys_to_page(self.phys) {
+            pg.unlock();
+        }
+    }
+}
+
+impl Drop for PageGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            unlock_page(self.phys);
+        }
+    }
+}
+
 // ============================================================================
 // Page contents (Linux clear_page, copy_page, kmap_local_page)
 // ============================================================================

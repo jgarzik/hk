@@ -31,7 +31,7 @@ use super::anon_vma::AnonVma;
 use super::fault::VmFault;
 use super::page::{
     PG_ANON, PG_DIRTY, PG_LOCKED, PG_PRIVATE, PG_SLAB, PG_SWAPBACKED, PG_UPTODATE, PG_WRITEBACK,
-    Page, frame_bytes, lock_page, phys_to_page, unlock_page,
+    Page, PageGuard, frame_bytes, lock_page, phys_to_page, unlock_page,
 };
 use super::swap::swap_entry::SwapEntry;
 use super::xarray::{MARK_DIRTY, MARK_WRITEBACK, XArray};
@@ -2131,48 +2131,44 @@ pub fn active_file_referenced(phys: u64) -> bool {
 /// strips private buffer heads via `filemap_release_folio`, and freezes/frees
 /// the page atomically under `i_pages.lock()`.
 pub fn reclaim_file_page(phys: u64, io: bool) -> FileReclaim {
-    if !super::page::trylock_page(phys) {
+    // Declare `inode` and `umount` before `guard` so Rust always unlocks
+    // `PG_locked` before releasing `s_umount` or running `iput` (`inode` drop).
+    let inode;
+    let _umount;
+    let Some(guard) = PageGuard::try_lock(phys) else {
         return FileReclaim::Keep { active: false };
-    }
+    };
     if super::gup::maybe_dma_pinned(phys) {
-        unlock_page(phys);
         return FileReclaim::Keep { active: true };
     }
     // Never swap out a `!PG_UPTODATE` page (e.g. an unzeroed `fallocate`
     // placeholder), or subsequent `shmem_swapin()` would mark stale RAM uptodate.
     if !uptodate(phys) {
-        unlock_page(phys);
         return FileReclaim::Keep { active: false };
     }
     let pg = page(phys);
     // SAFETY: page lock is held; we release it only after last use of `m`.
     let Some(m_ptr) = (unsafe { locked_mapping(phys) }).map(core::ptr::from_ref) else {
-        unlock_page(phys);
         return FileReclaim::Keep { active: false };
     };
     // SAFETY: `m_ptr` points to the page's `AddressSpace`, kept live while
     // `phys` is locked (and pinned by `inode` below).
     let m = unsafe { &*m_ptr };
     if m.has_flag(AS_UNEVICTABLE | AS_SHMEM) {
-        unlock_page(phys);
         return FileReclaim::Keep { active: true };
     }
     if writeback(phys) {
-        unlock_page(phys);
         return FileReclaim::Keep { active: false };
     }
-    let Some(inode) = host_igrab(m) else {
-        unlock_page(phys);
-        return FileReclaim::Keep { active: false };
+    inode = match host_igrab(m) {
+        Some(i) => i,
+        None => return FileReclaim::Keep { active: false },
     };
     let sb = inode.superblock();
-    let umount = match sb {
+    _umount = match sb {
         Some(s) => match crate::fs::superblock::super_trylock_shared(s) {
             Some(g) => Some(g),
-            None => {
-                unlock_page(phys);
-                return FileReclaim::Keep { active: false };
-            }
+            None => return FileReclaim::Keep { active: false },
         },
         None => None,
     };
@@ -2181,25 +2177,12 @@ pub fn reclaim_file_page(phys: u64, io: bool) -> FileReclaim {
     let index = pg.index.load(Ordering::Relaxed);
     let (refs, locked, _exec) = super::rmap::folio_referenced_file(m, index, phys);
     match super::rmap::check_references(pg, refs, locked) {
-        super::rmap::FolioRef::Activate => {
-            unlock_page(phys);
-            drop(umount);
-            drop(inode);
-            return FileReclaim::Keep { active: true };
-        }
-        super::rmap::FolioRef::Keep => {
-            unlock_page(phys);
-            drop(umount);
-            drop(inode);
-            return FileReclaim::Keep { active: false };
-        }
+        super::rmap::FolioRef::Activate => return FileReclaim::Keep { active: true },
+        super::rmap::FolioRef::Keep => return FileReclaim::Keep { active: false },
         super::rmap::FolioRef::Reclaim => {}
     }
 
     if !super::rmap::try_to_unmap_file(m, index, phys) {
-        unlock_page(phys);
-        drop(umount);
-        drop(inode);
         return FileReclaim::Keep { active: true };
     }
 
@@ -2213,9 +2196,6 @@ pub fn reclaim_file_page(phys: u64, io: bool) -> FileReclaim {
         #[cfg(test)]
         let is_kswapd = true;
         if !io || !is_kswapd || !m.aops().can_dirty() {
-            unlock_page(phys);
-            drop(umount);
-            drop(inode);
             return FileReclaim::Keep { active: true };
         }
         {
@@ -2233,18 +2213,12 @@ pub fn reclaim_file_page(phys: u64, io: bool) -> FileReclaim {
         m.i_pages.lock().clear_mark(index, MARK_WRITEBACK);
         if let Err(e) = write_res {
             mapping_set_error(&inode, e);
-            unlock_page(phys);
-            drop(umount);
-            drop(inode);
             return FileReclaim::Keep { active: true };
         }
     }
 
     // Strip attached buffer heads / private data before evicting
     if !filemap_release_folio(m, phys) {
-        unlock_page(phys);
-        drop(umount);
-        drop(inode);
         return FileReclaim::Keep { active: false };
     }
 
@@ -2273,15 +2247,10 @@ pub fn reclaim_file_page(phys: u64, io: bool) -> FileReclaim {
     if frozen {
         count_file(m, -1);
         m.uncharge(1);
-        pg.unlock();
+        guard.unlock_frozen();
         FRAME_ALLOCATOR.free_frozen(phys);
-        drop(umount);
-        drop(inode);
         FileReclaim::Freed
     } else {
-        unlock_page(phys);
-        drop(umount);
-        drop(inode);
         FileReclaim::Keep { active: false }
     }
 }
@@ -2295,35 +2264,33 @@ pub fn reclaim_shmem_page(phys: u64, io: bool, ignore_references: bool) -> FileR
     if !io {
         return FileReclaim::Keep { active: false };
     }
-    if !super::page::trylock_page(phys) {
+    // Declare `inode` before `guard` so `PG_locked` always unlocks before `iput`.
+    let inode;
+    let Some(guard) = PageGuard::try_lock(phys) else {
         return FileReclaim::Keep { active: false };
-    }
+    };
     if super::gup::maybe_dma_pinned(phys) {
-        unlock_page(phys);
         return FileReclaim::Keep { active: true };
     }
     // Never swap out a `!PG_UPTODATE` page (e.g. an unzeroed `fallocate`
     // placeholder), or subsequent `shmem_swapin()` would mark stale RAM uptodate.
     if !uptodate(phys) {
-        unlock_page(phys);
         return FileReclaim::Keep { active: false };
     }
     let pg = page(phys);
     // SAFETY: page lock is held; we release it only after last use of `m`.
     let Some(m_ptr) = (unsafe { locked_mapping(phys) }).map(core::ptr::from_ref) else {
-        unlock_page(phys);
         return FileReclaim::Keep { active: false };
     };
     // SAFETY: `m_ptr` points to the page's `AddressSpace`, kept live while
     // `phys` is locked (and pinned by `inode` below).
     let m = unsafe { &*m_ptr };
     if !m.has_flag(AS_SHMEM) || m.has_flag(AS_UNEVICTABLE) {
-        unlock_page(phys);
         return FileReclaim::Keep { active: true };
     }
-    let Some(inode) = host_igrab(m) else {
-        unlock_page(phys);
-        return FileReclaim::Keep { active: false };
+    inode = match host_igrab(m) {
+        Some(i) => i,
+        None => return FileReclaim::Keep { active: false },
     };
     let m = inode.i_mapping();
     let index = pg.index.load(Ordering::Relaxed);
@@ -2331,43 +2298,27 @@ pub fn reclaim_shmem_page(phys: u64, io: bool, ignore_references: bool) -> FileR
     if !ignore_references {
         let (refs, locked, _exec) = super::rmap::folio_referenced_file(m, index, phys);
         match super::rmap::check_references(pg, refs, locked) {
-            super::rmap::FolioRef::Activate => {
-                unlock_page(phys);
-                drop(inode);
-                return FileReclaim::Keep { active: true };
-            }
-            super::rmap::FolioRef::Keep => {
-                unlock_page(phys);
-                drop(inode);
-                return FileReclaim::Keep { active: false };
-            }
+            super::rmap::FolioRef::Activate => return FileReclaim::Keep { active: true },
+            super::rmap::FolioRef::Keep => return FileReclaim::Keep { active: false },
             super::rmap::FolioRef::Reclaim => {}
         }
     }
 
     if !super::rmap::try_to_unmap_file(m, index, phys) {
-        unlock_page(phys);
-        drop(inode);
         return FileReclaim::Keep { active: true };
     }
 
     // Fast-fail before allocating swap / doing I/O if another reader holds a ref
     if pg.refcount.load(Ordering::Acquire) > 2 {
-        unlock_page(phys);
-        drop(inode);
         return FileReclaim::Keep { active: false };
     }
 
     let Some(e) = super::swap::swapfile::get_swap_page() else {
-        unlock_page(phys);
-        drop(inode);
         return FileReclaim::Keep { active: false };
     };
 
     if super::swap::swapfile::swap_write_page(e, phys).is_err() {
         super::swap::swapfile::swapcache_clear(e);
-        unlock_page(phys);
-        drop(inode);
         return FileReclaim::Keep { active: false };
     }
 
@@ -2377,8 +2328,6 @@ pub fn reclaim_shmem_page(phys: u64, io: bool, ignore_references: bool) -> FileR
     // immediately, our `swapcache_clear(e)` drops the slot cleanly to 0.
     if !super::swap::swapfile::swap_duplicate(e) {
         super::swap::swapfile::swapcache_clear(e);
-        unlock_page(phys);
-        drop(inode);
         return FileReclaim::Keep { active: false };
     }
 
@@ -2407,15 +2356,12 @@ pub fn reclaim_shmem_page(phys: u64, io: bool, ignore_references: bool) -> FileR
         // Swapped shmem pages leave RAM (NR_FILE_PAGES / NR_SHMEM decrease),
         // while tmpfs `used_blocks` remains charged until truncated/evicted.
         count_file(m, -1);
-        pg.unlock();
+        guard.unlock_frozen();
         FRAME_ALLOCATOR.free_frozen(phys);
-        drop(inode);
         FileReclaim::Freed
     } else {
         super::swap::swapfile::swap_free(e);
         super::swap::swapfile::swapcache_clear(e);
-        unlock_page(phys);
-        drop(inode);
         FileReclaim::Keep { active: false }
     }
 }

@@ -200,10 +200,9 @@ const DIRTIED_PAUSE: u64 = 32;
 /// account_page_dirtied: current->nr_dirtied, bdp_ratelimits)
 pub fn dirtied(n: i64) {
     crate::sync::Sole::sole_add(&crate::task::percpu::current().nr_dirtied, n as u64);
-    let irq = crate::sync::local_irq_save();
+    let _irq = crate::sync::local_irq_guard();
     let w = BDP_RATELIMITS.this();
     w.store(w.load(Ordering::Relaxed) + n, Ordering::Relaxed);
-    crate::sync::local_irq_restore(irq);
 }
 
 /// Linux writeback_set_ratelimit: from the dirty limits and the CPUs
@@ -225,13 +224,15 @@ fn ratelimit_due() -> bool {
     };
     let me = crate::task::percpu::current();
     let task_due = me.nr_dirtied.load(Ordering::Relaxed) >= DIRTIED_PAUSE;
-    let irq = crate::sync::local_irq_save();
-    let w = BDP_RATELIMITS.this();
-    let due = task_due || w.load(Ordering::Relaxed) >= r as i64;
-    if due {
-        w.store(0, Ordering::Relaxed);
-    }
-    crate::sync::local_irq_restore(irq);
+    let due = {
+        let _irq = crate::sync::local_irq_guard();
+        let w = BDP_RATELIMITS.this();
+        let due = task_due || w.load(Ordering::Relaxed) >= r as i64;
+        if due {
+            w.store(0, Ordering::Relaxed);
+        }
+        due
+    };
     if due {
         // Linux balance_dirty_pages: current->nr_dirtied = 0
         me.nr_dirtied.store(0, Ordering::Relaxed);

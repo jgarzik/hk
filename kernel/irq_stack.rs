@@ -86,19 +86,16 @@ pub fn run<F: FnOnce()>(f: F) {
 /// nothing else on this CPU uses the stack, and `f` must not sleep.
 /// Directly if SP is on it already.
 pub fn run_softirq<F: FnOnce()>(f: F) {
-    let mut saved = Some(crate::sync::local_irq_save());
+    let mut irq_guard = Some(crate::sync::local_irq_guard());
     crate::arch::preempt_disable();
+    let _preempt = crate::util::scope::ScopeGuard::new(|()| crate::arch::preempt_enable());
     run(|| {
-        if let Some(s) = saved.take() {
-            crate::sync::local_irq_restore(s);
-        }
+        drop(irq_guard.take());
         f();
-        saved = Some(crate::sync::local_irq_save());
+        irq_guard = Some(crate::sync::local_irq_guard());
     });
-    crate::arch::preempt_enable();
-    if let Some(s) = saved.take() {
-        crate::sync::local_irq_restore(s);
-    }
+    drop(_preempt);
+    drop(irq_guard);
 }
 
 /// `run`'s `f`, on the IRQ stack

@@ -34,7 +34,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mm::page::{PG_SLAB, Page};
 use crate::mm::page_alloc::{Gfp, this_cpu};
-use crate::sync::{IrqSpinlock, local_irq_restore, local_irq_save};
+use crate::sync::{IrqSpinlock, local_irq_guard};
 
 /// Largest per-CPU array
 const MAX_LIMIT: usize = 64;
@@ -526,20 +526,21 @@ impl KmemCache {
     /// cache_grow_begin enables interrupts for a blocking allocation).
     pub fn alloc(&self) -> *mut u8 {
         loop {
-            let flags = local_irq_save();
-            // SAFETY: interrupts are off
-            let obj = match unsafe { self.array() } {
-                Some(ac) => {
-                    if ac.avail > 0 || self.refill(ac) {
-                        ac.avail -= 1;
-                        ac.entry[ac.avail]
-                    } else {
-                        0
+            let obj = {
+                let _irq = local_irq_guard();
+                // SAFETY: interrupts are off
+                match unsafe { self.array() } {
+                    Some(ac) => {
+                        if ac.avail > 0 || self.refill(ac) {
+                            ac.avail -= 1;
+                            ac.entry[ac.avail]
+                        } else {
+                            0
+                        }
                     }
+                    None => self.list_alloc(&mut self.list_lock.lock()).unwrap_or(0),
                 }
-                None => self.list_alloc(&mut self.list_lock.lock()).unwrap_or(0),
             };
-            local_irq_restore(flags);
             if obj != 0 {
                 return obj as *mut u8;
             }
@@ -551,7 +552,7 @@ impl KmemCache {
 
     /// Free an object of this cache
     pub fn free(&self, obj: *mut u8) {
-        let flags = local_irq_save();
+        let _irq = local_irq_guard();
         // SAFETY: interrupts are off
         match unsafe { self.array() } {
             Some(ac) => {
@@ -563,7 +564,6 @@ impl KmemCache {
             }
             None => self.slow_free(obj as usize),
         }
-        local_irq_restore(flags);
     }
 
     /// Free without a per-CPU array
