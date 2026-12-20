@@ -176,7 +176,7 @@ fn open(iss: u32, mss: u32) -> Open {
 
 /// A passive open for `syn` with receive buffer `cap`
 fn passive(syn: &Seg, iss: u32, mss: u32, cap: usize, now: u64, out: &mut Out) -> TcpCb {
-    let mut b = TcpCb::new(cfg(), Default::default());
+    let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
     b.rcvbuf = cap as u32;
     b.passive_in(&seg_in(syn), open(iss, mss), now, out);
     b
@@ -240,13 +240,13 @@ impl Pair {
     /// Same, with a's and b's knobs
     fn with_cfgs(mss: u32, cap: usize, ca: Cfg, cb: Cfg) -> Self {
         let mut p = Self::bare();
-        p.a = TcpCb::new(ca, Default::default());
+        p.a = TcpCb::new(ca, Default::default(), Default::default());
         let mut out = Out::default();
         p.a.connect(open(1000, mss), p.now, &mut out);
         p.take(true, out);
         let (_, syn) = p.wire.pop_front().unwrap();
         let mut out = Out::default();
-        p.b = TcpCb::new(cb, Default::default());
+        p.b = TcpCb::new(cb, Default::default(), Default::default());
         p.b.rcvbuf = cap as u32;
         p.b.passive_in(&seg_in(&syn), open(5000, mss), p.now, &mut out);
         p.take(false, out);
@@ -258,8 +258,8 @@ impl Pair {
 
     fn bare() -> Self {
         Self {
-            a: TcpCb::new(cfg(), Default::default()),
-            b: TcpCb::new(cfg(), Default::default()),
+            a: TcpCb::new(cfg(), Default::default(), Default::default()),
+            b: TcpCb::new(cfg(), Default::default(), Default::default()),
             now: 0,
             wire: VecDeque::new(),
             held: None,
@@ -452,7 +452,7 @@ fn handshake_options_and_isn() {
 
 #[test]
 fn mss_default_without_option() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     a.connect(open(1, 1460), 0, &mut out);
     let synack = SegIn {
@@ -567,7 +567,7 @@ fn syn_linear_timeouts() {
         syn_linear_timeouts: 2,
         ..cfg()
     };
-    p.a = TcpCb::new(c, Default::default());
+    p.a = TcpCb::new(c, Default::default(), Default::default());
     p.filter = drop_all;
     let mut out = Out::default();
     p.a.connect(open(1, 1460), 0, &mut out);
@@ -583,7 +583,7 @@ fn syn_linear_timeouts() {
 /// at once; not for one after a retransmission
 #[test]
 fn syn_sent_bad_ack_resends_syn() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     a.connect(open(500, 1460), 0, &mut Out::default());
     let bad = SegIn {
         seq: 9,
@@ -976,7 +976,7 @@ fn new_control_block_clears_timeout_counts() {
     live.retransmits.set(7);
     live.backoff.set(7);
     live.probes.set(7);
-    let cb = TcpCb::new(cfg(), live);
+    let cb = TcpCb::new(cfg(), live, Default::default());
     assert_eq!(cb.live.retransmits.get(), 0);
     assert_eq!(cb.live.backoff.get(), 0);
     assert_eq!(cb.live.probes.get(), 0);
@@ -1107,7 +1107,7 @@ fn time_wait_reuse() {
     assert_eq!(r.ts_recent, tw.ts_recent);
     assert_eq!(tw.reuse(Some(1000), now + 1000), None);
     assert_eq!(tw.reuse(Some(1000), now + 1001), Some(r));
-    let mut c = TcpCb::new(cfg(), Default::default());
+    let mut c = TcpCb::new(cfg(), Default::default(), Default::default());
     c.connect_init(open(7, 1460), now + 1001);
     c.tw_reuse(&r);
     let mut out = Out::default();
@@ -1319,7 +1319,7 @@ fn rst_rules_rfc5961() {
 
 #[test]
 fn syn_sent_refused_and_bad_ack() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     a.connect(open(500, 1460), 0, &mut out);
     // An ACK for something else: RST from its ACK, still SYN_SENT
@@ -1484,7 +1484,7 @@ fn orphan_fin_wait2_times_out() {
 
 #[test]
 fn ack_with_data_completes_handshake() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     a.connect(open(10, 1460), 0, &mut out);
     let syn = wire(&out)[0].clone();
@@ -2200,10 +2200,10 @@ fn wscale_opens_large_window() {
     p.send_a(&data[400_000..]);
     assert!(p.a.snd_max.wrapping_sub(p.a.snd_una) > 65535);
     // The locked buffer picks its own scale (Linux SOCK_RCVBUF_LOCK)
-    let mut b = TcpCb::new(cfg(), Default::default());
+    let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
     b.rcvbuf = 4096;
     b.userlocks = super::buf::RCVBUF_LOCK;
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     a.connect(open(1, 1460), 0, &mut out);
     let mut o2 = Out::default();
@@ -2801,14 +2801,14 @@ fn fastopen_option_wire() {
 /// in SYN_RECEIVED; the ACK of its SYN-ACK completes the handshake
 #[test]
 fn fastopen_child() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     a.connect(open(1000, 1460), 0, &mut out);
     let syn = wire(&out).remove(0);
     let data = b"fast open data";
     let mut s = seg_in(&syn);
     s.data = data;
-    let mut b = TcpCb::new(cfg(), Default::default());
+    let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     b.fastopen_open(&s.hdr(), s.skb(), open(5000, 1460), 0, &mut out);
     assert_eq!(b.state, TcpState::SynReceived);
@@ -2847,7 +2847,7 @@ fn fastopen_child() {
 /// tcp_reset gives ECONNREFUSED only in SYN_SENT
 #[test]
 fn reset_in_syn_received_is_connreset() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     a.connect(open(1000, 1460), 0, &mut out);
     let syn = SegIn {
@@ -2876,7 +2876,7 @@ fn reset_in_syn_received_is_connreset() {
 #[test]
 fn synack_data_dropped_without_fastopen() {
     use crate::net::mib::*;
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     let mib = NetMib::new().unwrap();
     a.mib = Some(mib.clone());
     let mut out = Out::default();
@@ -2904,11 +2904,11 @@ fn synack_data_dropped_without_fastopen() {
 /// it (ECONNRESET), marked for the listener's RST queue
 #[test]
 fn fastopen_child_check_req() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     a.connect(open(1000, 1460), 0, &mut out);
     let syn = wire(&out).remove(0);
-    let mut b = TcpCb::new(cfg(), Default::default());
+    let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     b.fastopen_open(
         &seg_in(&syn).hdr(),
@@ -2947,7 +2947,7 @@ fn fastopen_client_syn_data() {
     use super::cb::{FoReq, Foc};
     use crate::net::mib::*;
     let mib = NetMib::new().unwrap();
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     a.mib = Some(mib.clone());
     a.connect_init(open(1000, 1460), 0);
     let data = b"syn data";
@@ -2972,7 +2972,7 @@ fn fastopen_client_syn_data() {
     let syn = wire(&out).remove(0);
     assert!(syn.has(flags::SYN) && syn.data == data);
     assert!(a.syn_fastopen && a.syn_data);
-    let mut b = TcpCb::new(cfg(), Default::default());
+    let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
     let mut out = Out::default();
     b.fastopen_open(
         &seg_in(&syn).hdr(),
@@ -3002,7 +3002,7 @@ fn fastopen_client_fallbacks() {
     use super::cb::{FoReq, Foc};
     use crate::net::mib::*;
     let mib = NetMib::new().unwrap();
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     a.mib = Some(mib.clone());
     a.connect_init(open(1000, 1460), 0);
     a.fastopen_prep(1460, 4);
@@ -3036,7 +3036,7 @@ fn fastopen_client_fallbacks() {
     );
     assert_eq!(mib.net.fold(LINUX_MIB_TCPFASTOPENACTIVEFAIL), 1);
     // A cookie request
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     a.connect_init(open(1000, 1460), 0);
     let mut out = Out::default();
     let fo = FoReq {
@@ -3340,7 +3340,7 @@ fn mib_retransmit() {
 fn mib_refused() {
     use crate::net::mib::*;
     let m = crate::net::mib::NetMib::new().unwrap();
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     a.mib = Some(m.clone());
     let mut out = Out::default();
     a.connect(open(1000, 1460), 0, &mut out);
@@ -4048,6 +4048,7 @@ fn min_rtt_windowed() {
             ..cfg()
         },
         Default::default(),
+        Default::default(),
     );
     assert_eq!(a.min_rtt(), u64::from(u32::MAX));
     a.tick(0);
@@ -4067,7 +4068,7 @@ fn min_rtt_windowed() {
 /// Linux tcp_rtt_estimator / tcp_set_rto, step by step (us)
 #[test]
 fn rtt_estimator_as_linux() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     a.snd_una = 0;
     a.snd_nxt = 1000;
     // First: srtt 8m, mdev 2m, rttvar max(mdev, TCP_RTO_MIN)
@@ -4105,7 +4106,7 @@ fn rtt_estimator_as_linux() {
 /// Linux tcp_orphan_retries with net.ipv4.tcp_orphan_retries
 #[test]
 fn orphan_retries_sysctl() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     // 0 (the default): 8 while the RTO is below its maximum, else none
     assert_eq!((a.orphan_retries(true), a.orphan_retries(false)), (8, 0));
     a.cfg.orphan_retries = 3;

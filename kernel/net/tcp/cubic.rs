@@ -390,7 +390,7 @@ mod tests {
     use alloc::sync::Arc;
 
     fn cb() -> TcpCb {
-        let mut tp = TcpCb::new(Cfg::default(), Arc::default());
+        let mut tp = TcpCb::new(Cfg::default(), Arc::default(), Default::default());
         tp.live.mss.set(1000);
         tp.state = TcpState::Established;
         tp.snd_una = 1;

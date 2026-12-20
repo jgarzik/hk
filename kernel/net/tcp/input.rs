@@ -747,11 +747,7 @@ impl TcpCb {
             self.net_stat(LINUX_MIB_TCPACKSKIPPEDCHALLENGE);
             return;
         }
-        if self
-            .net
-            .as_ref()
-            .is_some_and(|n| !n.challenge_ok(self.clock))
-        {
+        if !self.net.challenge_ok(self.clock) {
             return;
         }
         self.net_stat(LINUX_MIB_TCPCHALLENGEACK);
@@ -1603,7 +1599,11 @@ mod tests {
     /// then tcp_rate_skb_delivered on the same skb)
     #[test]
     fn partial_ack_rate_sample() {
-        let mut cb = TcpCb::new(super::super::cb::Cfg::default(), Default::default());
+        let mut cb = TcpCb::new(
+            super::super::cb::Cfg::default(),
+            Default::default(),
+            Default::default(),
+        );
         let seq = 1000;
         let mut skb = SkBuff::alloc_tx(2000, Gfp::KERNEL).unwrap();
         skb.put_slice(&[0; 2000]).unwrap();
@@ -1643,7 +1643,11 @@ mod tests {
     /// else as an skb of its own; the reader sees the bytes in order
     #[test]
     fn rcv_queue_coalesces() {
-        let mut cb = TcpCb::new(super::super::cb::Cfg::default(), Default::default());
+        let mut cb = TcpCb::new(
+            super::super::cb::Cfg::default(),
+            Default::default(),
+            Default::default(),
+        );
         let mib = crate::net::mib::NetMib::new().unwrap();
         cb.mib = Some(mib.clone());
         cb.rcv_nxt = 100;

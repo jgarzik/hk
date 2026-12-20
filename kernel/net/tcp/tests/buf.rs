@@ -33,13 +33,13 @@ fn mib_pair_buf(mss: u32, rcvbuf: u32, locks: u8) -> (Pair, alloc::sync::Arc<Net
 /// (tcp_init_buffer_space) and rcv_ssthresh starts within it
 #[test]
 fn initial_window_from_buffer() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     a.rcvbuf = 131_072;
     let mut out = Out::default();
     a.connect(open(1, 65_483), 0, &mut out);
     let syn = wire(&out).remove(0);
     assert_eq!((syn.wnd, syn.ws), (33_280, Some(7)));
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     a.rcvbuf = 131_072;
     let mut out = Out::default();
     a.connect(open(1, 1460), 0, &mut out);
@@ -47,7 +47,7 @@ fn initial_window_from_buffer() {
     // 22 segments of 1460
     assert_eq!(syn.wnd, 32_120);
     // The SYN-ACK: segments less the timestamp option
-    let mut b = TcpCb::new(cfg(), Default::default());
+    let mut b = TcpCb::new(cfg(), Default::default(), Default::default());
     b.rcvbuf = 131_072;
     let mut o2 = Out::default();
     b.passive_in(&seg_in(&syn), open(2, 1460), 0, &mut o2);
@@ -59,7 +59,7 @@ fn initial_window_from_buffer() {
     assert_eq!(a.window_clamp(), 33_280 - 1460);
     assert_eq!(a.rcv_ssthresh(), 33_280 - 1460);
     // A fixed SO_RCVBUF bounds the clamp, and so the scale
-    let mut c = TcpCb::new(cfg(), Default::default());
+    let mut c = TcpCb::new(cfg(), Default::default(), Default::default());
     c.rcvbuf = 4096;
     c.userlocks = crate::net::tcp::buf::RCVBUF_LOCK;
     let mut out = Out::default();
@@ -73,7 +73,7 @@ fn initial_window_from_buffer() {
 /// rcv_ssthresh and the window offered
 #[test]
 fn window_clamp_option() {
-    let mut c = TcpCb::new(cfg(), Default::default());
+    let mut c = TcpCb::new(cfg(), Default::default(), Default::default());
     assert_eq!(c.window_clamp(), 0);
     c.set_window_clamp(100).unwrap();
     assert_eq!(c.window_clamp(), 1152);
@@ -236,10 +236,10 @@ fn rcvbuf_autotuning() {
 /// offer it as window, the clamp with it
 #[test]
 fn rcvlowat_grows_buffer() {
-    let mut c = TcpCb::new(cfg(), Default::default());
+    let mut c = TcpCb::new(cfg(), Default::default(), Default::default());
     c.rcvbuf = 131_072;
     assert_eq!(c.set_rcvlowat(i32::MAX), (6 * 1024 * 1024) / 2);
-    let mut c = TcpCb::new(cfg(), Default::default());
+    let mut c = TcpCb::new(cfg(), Default::default(), Default::default());
     c.rcvbuf = 131_072;
     assert_eq!(c.set_rcvlowat(100_000), 100_000);
     assert_eq!(c.rcvbuf, c.space_from_win(100_000) as u32);
@@ -330,12 +330,12 @@ fn sndbuf_moderate() {
 /// huge copy, tcp_init_buffer_space's u32 sum with a huge clamp
 #[test]
 fn buffer_arithmetic_wraps() {
-    let mut c = TcpCb::new(cfg(), Default::default());
+    let mut c = TcpCb::new(cfg(), Default::default(), Default::default());
     c.adv_mss = 1460;
     c.rcvq_space.space = 1;
     c.rcvbuf_grow(u32::MAX);
     assert!(c.rcvbuf <= c.cfg.rmem_max);
-    let mut c = TcpCb::new(cfg(), Default::default());
+    let mut c = TcpCb::new(cfg(), Default::default(), Default::default());
     c.adv_mss = 1460;
     c.rcvbuf = 1 << 20;
     c.window_clamp = u32::MAX - 100;
@@ -351,7 +351,7 @@ fn challenges(net: &alloc::sync::Arc<crate::net::tcp::netns::TcpNet>, n: usize, 
     let mut sent = 0;
     for _ in 0..n {
         let mut p = Pair::new(1460);
-        p.b.net = Some(net.clone());
+        p.b.net = net.clone();
         let syn = SegIn {
             seq: p.b.rcv_nxt,
             flags: flags::SYN,

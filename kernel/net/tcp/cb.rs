@@ -35,6 +35,7 @@ use core::sync::atomic::AtomicBool;
 use super::ack::Dack;
 use super::cong::Cong;
 use super::mem;
+use super::netns::TcpNet;
 use super::recovery::{CaState, Rack};
 use super::req::{Limits, ReqState, Request};
 use super::sack::Dsack;
@@ -1355,8 +1356,8 @@ pub struct TcpCb {
     /// The namespace's MIBs, counted in as Linux counts in
     /// sock_net(sk)->mib (None: not counted, unit tests)
     pub mib: Option<Arc<NetMib>>,
-    /// The namespace's shared TCP state (None: unit tests)
-    pub net: Option<Arc<super::netns::TcpNet>>,
+    /// The namespace's shared TCP state
+    pub net: Arc<TcpNet>,
 }
 
 /// Counters for TCP_INFO; the u32 ones wrap, as Linux tcp_info's
@@ -1384,8 +1385,9 @@ impl TcpCb {
         mut slot: Box<core::mem::MaybeUninit<Self>>,
         cfg: Cfg,
         live: Arc<Live>,
+        net: Arc<TcpNet>,
     ) -> Box<Self> {
-        slot.write(Self::new(cfg, live));
+        slot.write(Self::new(cfg, live, net));
         // SAFETY: `slot` was just initialized above.
         unsafe { slot.assume_init() }
     }
@@ -1393,15 +1395,19 @@ impl TcpCb {
     /// Allocate a closed control block directly on the heap via `try_box_with`
     /// so the ~1.2 KiB `TcpCb` never sits on the NAPI/syscall stack.
     #[inline(never)]
-    pub fn try_new_box(cfg: Cfg, live: Arc<Live>) -> Result<Box<Self>, KernelError> {
+    pub fn try_new_box(
+        cfg: Cfg,
+        live: Arc<Live>,
+        net: Arc<TcpNet>,
+    ) -> Result<Box<Self>, KernelError> {
         let slot = crate::util::kalloc::try_box_uninit::<Self>()?;
-        Ok(Self::write_box(slot, cfg, live))
+        Ok(Self::write_box(slot, cfg, live, net))
     }
 
     /// A closed control block, its lockless fields in `live` (reset,
     /// but for the socket's own: see `Live`)
     #[inline(always)]
-    pub fn new(cfg: Cfg, live: Arc<Live>) -> Self {
+    pub fn new(cfg: Cfg, live: Arc<Live>, net: Arc<TcpNet>) -> Self {
         live.reset();
         Self {
             state: Default::default(),
@@ -1530,7 +1536,7 @@ impl TcpCb {
             stats: Default::default(),
             held: Default::default(),
             mib: Default::default(),
-            net: None,
+            net,
             live,
         }
     }

@@ -240,7 +240,11 @@ mod tests {
     #[test]
     fn collapse_queues() {
         use crate::net::mib::NetMib;
-        let mut cb = TcpCb::new(super::super::cb::Cfg::default(), Default::default());
+        let mut cb = TcpCb::new(
+            super::super::cb::Cfg::default(),
+            Default::default(),
+            Default::default(),
+        );
         let mib = NetMib::new().unwrap();
         cb.mib = Some(mib.clone());
         cb.rcv_nxt = 1000;
@@ -272,7 +276,11 @@ mod tests {
     /// return), while one before it is collapsed
     #[test]
     fn collapse_ofo_stops_early() {
-        let mut cb = TcpCb::new(super::super::cb::Cfg::default(), Default::default());
+        let mut cb = TcpCb::new(
+            super::super::cb::Cfg::default(),
+            Default::default(),
+            Default::default(),
+        );
         cb.rcvbuf = 64 * 1024;
         cb.rcv_nxt = 1000;
         cb.copied_seq = 1000;

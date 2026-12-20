@@ -52,6 +52,9 @@
 //! - TCP_REUSEPORT_CPU: of such listeners the one whose SO_INCOMING_CPU
 //!   is the receiving CPU gets the connection (Linux
 //!   reuseport_select_sock_by_hash)
+//! - TCP_CHALLENGE_ACCEPTED: tcp_challenge_ack_limit bounds the
+//!   challenge ACKs of accepted connections too (Linux
+//!   tcp_send_challenge_ack)
 
 use core::ffi::CStr;
 use hk_syscall::{
@@ -64,6 +67,7 @@ use hk_syscall::{
 use crate::arch::fpu::{cpus, pin};
 use crate::harness::T;
 use crate::helpers::{host_mode, skip};
+use crate::net::rtnl_ack::in_netns;
 use crate::net::sk::*;
 use crate::net::snmp::Mib;
 use crate::net::tcp_synrecv::{ACK, FIN, PEER_PORT, Peer, RST, SYN, VOID, got};
@@ -84,6 +88,7 @@ pub fn run_tests() {
     test_fastopen_deferred();
     test_reuseport();
     test_reuseport_cpu();
+    in_netns(b"TCP_CHALLENGE_ACCEPTED", challenge_accepted);
 }
 
 /// SYN options: MSS 1460, SACK permitted, timestamps (`tsval`, 0),
@@ -782,4 +787,46 @@ fn test_reuseport_cpu() {
     close(a);
     close(b);
     t.done();
+}
+
+/// With a limit of 1 a second's budget is one challenge ACK; the SYNs
+/// come within a second, so in two of them at most
+fn challenge_accepted(name: &'static [u8]) -> bool {
+    const Y: u32 = 0x7e00_0000;
+    const P: u16 = 7880;
+    const LIMIT: &CStr = c"/proc/sys/net/ipv4/tcp_challenge_ack_limit";
+    let mut t = T::new(name);
+    crate::helpers::loopback_up();
+    t.eq(b"limit", write_file(LIMIT, b"1"), 1);
+    let Some(peer) = Peer::new(&mut t) else {
+        return false;
+    };
+    let (l, pl) = listener(8);
+    let fds = [0u16, 1, 2, 3, 4, 5].map(|i| {
+        let ports = (P + i, pl);
+        peer.send_full(ports, Y, 0, SYN, &[], &[]);
+        let (f, s, _) = got(peer.next_from_to(pl, P + i, 1000));
+        t.eq(b"syn-ack", f, i64::from(SYN | ACK));
+        peer.send_full(ports, Y + 1, s.wrapping_add(1), ACK, &[], &[]);
+        let a = accept_in(l, 1000);
+        t.ok(b"accept", a >= 0, i64::from(a));
+        a
+    });
+    let sent = || tcpext(b"TCPChallengeACK");
+    t.eq(b"none yet", sent(), 0);
+    for i in 0..fds.len() as u16 {
+        peer.send_full((P + i, pl), Y + 1, 0, SYN, &[], &[]);
+    }
+    let t0 = now_ms();
+    while sent() == 0 && now_ms() - t0 < 1000 {
+        crate::helpers::sleep_ms(5);
+    }
+    crate::helpers::sleep_ms(50);
+    let n = sent();
+    t.ok(b"within the limit", n == 1 || n == 2, n);
+    for fd in fds {
+        abort(fd);
+    }
+    close(l);
+    !t.failed()
 }

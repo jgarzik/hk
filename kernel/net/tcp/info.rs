@@ -399,7 +399,11 @@ mod tests {
 
     #[test]
     fn info_layout() {
-        let cb = TcpCb::new(super::super::cb::Cfg::default(), Default::default());
+        let cb = TcpCb::new(
+            super::super::cb::Cfg::default(),
+            Default::default(),
+            Default::default(),
+        );
         let b = tcp_info(&cb, 0);
         assert_eq!(b.len(), INFO_LEN);
         assert_eq!(b[0], TcpState::Closed.linux());
@@ -408,7 +412,11 @@ mod tests {
     /// tcpi_delivered is tp->delivered, a packet count (offset 192)
     #[test]
     fn info_delivered_packets() {
-        let mut cb = TcpCb::new(super::super::cb::Cfg::default(), Default::default());
+        let mut cb = TcpCb::new(
+            super::super::cb::Cfg::default(),
+            Default::default(),
+            Default::default(),
+        );
         cb.delivered = 7;
         cb.stats.bytes_acked = 100_000;
         let b = tcp_info(&cb, 0);

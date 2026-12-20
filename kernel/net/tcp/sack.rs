@@ -950,7 +950,7 @@ mod tests {
     use super::*;
 
     fn cb() -> TcpCb {
-        let mut c = TcpCb::new(Default::default(), Default::default());
+        let mut c = TcpCb::new(Default::default(), Default::default(), Default::default());
         c.sack_ok = super::super::cb::SACK_SEEN;
         c.ts_ok = true;
         c

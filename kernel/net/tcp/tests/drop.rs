@@ -109,7 +109,7 @@ fn window_probe_retried_soon() {
 /// A SYN the device does not take is tried again after 500 ms
 #[test]
 fn syn_retried_soon() {
-    let mut a = TcpCb::new(cfg(), Default::default());
+    let mut a = TcpCb::new(cfg(), Default::default(), Default::default());
     a.connect(open(1000, 1460), 0, &mut full());
     let (kind, at) = a.live.tmr.get().unwrap();
     assert_eq!(kind, Tmr::Rtx);

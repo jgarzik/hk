@@ -602,9 +602,8 @@ fn gso_max(dev: &crate::net::NetDevice) -> cb::GsoMax {
 impl TcpSock {
     pub fn new(sk: Sock) -> Result<Arc<Self>, KernelError> {
         let live = try_arc(cb::Live::default())?;
-        let mut cb = TcpCb::try_new_box(cfg(&sk.net), live.clone())?;
+        let mut cb = TcpCb::try_new_box(cfg(&sk.net), live.clone(), Arc::clone(&sk.net.tcp_net))?;
         cb.mib = Some(Arc::clone(&sk.net.mib));
-        cb.net = Some(Arc::clone(&sk.net.tcp_net));
         // Linux tcp_init_sock: tcp_assign_congestion_control
         cb.opts.ca = sk.net.sysctl.tcp_ca.load(Ordering::Relaxed) as usize;
         cb.assign_cc(cb.opts.ca);
@@ -1593,7 +1592,6 @@ impl TcpSock {
         if opts.syncnt != 0 {
             cb.cfg.synack_retries = opts.syncnt;
         }
-        cb.net = None;
         cb.opts = opts;
         cb.unaccepted = true;
         // Linux tcp_ca_openreq_child: the namespace's default unless the
@@ -1743,9 +1741,9 @@ impl TcpSock {
             self.sk.store_err(0);
             let mut c = cfg(&self.sk.net);
             c.syn_retries = self.syncnt(&g.cb.opts);
-            let mut cb = TcpCb::write_box(cb_slot, c, Arc::clone(&self.live));
+            let net = Arc::clone(&self.sk.net.tcp_net);
+            let mut cb = TcpCb::write_box(cb_slot, c, Arc::clone(&self.live), net);
             cb.mib = Some(Arc::clone(&self.sk.net.mib));
-            cb.net = Some(Arc::clone(&self.sk.net.tcp_net));
             cb.opts = g.cb.opts;
             cb.ext_hdr_len = ip_opt.map_or(0, |o| u32::from(o.m.optlen));
             (cb.rcvbuf, cb.sndbuf, cb.userlocks) = (g.cb.rcvbuf, g.cb.sndbuf, g.cb.userlocks);
