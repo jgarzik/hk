@@ -43,12 +43,18 @@ pub trait SkbSock: Send + Sync {
 pub struct Charge {
     sk: Arc<dyn SkbSock>,
     truesize: usize,
+    /// The queued skb it is a transmit copy of (`SkBuff::fclone`)
+    fclone: Option<Arc<()>>,
 }
 
 impl Charge {
     pub fn new(sk: Arc<dyn SkbSock>, truesize: usize) -> Self {
         sk.sk().wmem_alloc.fetch_add(truesize, Ordering::Relaxed);
-        Self { sk, truesize }
+        Self {
+            sk,
+            truesize,
+            fclone: None,
+        }
     }
 
     /// The socket, charged `truesize` for another skb
@@ -59,6 +65,8 @@ impl Charge {
 
 impl Drop for Charge {
     fn drop(&mut self) {
+        // Before `wfree`, which lets a sender that waits for it look
+        self.fclone = None;
         // The last byte goes after the wakeup, as Linux sock_wfree
         let sk = self.sk.sk();
         if self.truesize > 1 {
@@ -70,10 +78,13 @@ impl Drop for Charge {
 }
 
 impl SkBuff {
-    /// Charge it to `sk`, which then owns it (Linux skb_set_owner_w)
+    /// Charge it to `sk`, which then owns it (Linux skb_set_owner_w);
+    /// a transmit copy then counts as busy until that charge goes
     pub fn set_owner_w(&mut self, sk: Arc<dyn SkbSock>) {
         self.orphan();
-        self.sk = Some(Charge::new(sk, self.truesize()));
+        let mut c = Charge::new(sk, self.truesize());
+        c.fclone = self.fclone.take();
+        self.sk = Some(c);
     }
 }
 

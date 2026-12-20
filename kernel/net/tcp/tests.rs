@@ -21,6 +21,7 @@ mod drop;
 /// Passive Fast Open children (`fastopen.rs`)
 mod fastopen;
 mod req;
+mod tsq;
 
 /// A segment as the wire sees it: header fields and payload
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

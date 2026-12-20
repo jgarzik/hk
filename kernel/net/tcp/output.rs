@@ -152,6 +152,43 @@ impl TcpCb {
         segs.max(MIN_TSO_SEGS).clamp(1, self.gso.segs)
     }
 
+    /// Enough of this connection is in this host's queues: about a
+    /// millisecond at its rate, or two skbs of `truesize`, doubled
+    /// `factor` times (Linux tcp_small_queue_check). With at most one
+    /// skb sent and not acknowledged it always goes on, so a late
+    /// transmit completion cannot stall it
+    fn small_queue(&self, truesize: usize, factor: u32, out: &Out) -> bool {
+        let rate = usize::try_from(self.pacing_rate >> PACING_SHIFT).unwrap_or(usize::MAX);
+        let limit = rate.max(truesize.saturating_mul(2));
+        let over = |l: &dyn super::cb::Link| {
+            l.queued() >= limit.min(l.queue_limit()).saturating_mul(1 << factor)
+        };
+        self.rtx.len() > 1 && out.throttled(over)
+    }
+
+    /// The copy last sent of the queued skb at `seq` has not left this
+    /// host: no reason to send it again (Linux skb_still_in_host_queue)
+    pub(super) fn in_host_queue(&mut self, seq: u32, out: &Out) -> bool {
+        let busy = self.rtx_with(seq, |s| out.throttled(|_| s.fclone_busy()));
+        let busy = busy.unwrap_or(false);
+        if busy {
+            self.net_stat(LINUX_MIB_TCPSPURIOUS_RTX_HOSTQUEUES);
+        }
+        busy
+    }
+
+    /// This host's queues have room again (Linux tcp_tsq_write)
+    pub(super) fn tsq_write(&mut self, now: u64, out: &mut Out) {
+        if !self.may_send() || self.state == TcpState::SynReceived {
+            return;
+        }
+        self.tick(now);
+        if self.lost_out > self.retrans_out && self.cong.snd_cwnd() > self.in_flight() {
+            self.xmit_retransmit_queue(out);
+        }
+        let _ = self.xmit_inner(now, Push::Normal, false, out);
+    }
+
     /// Packets the congestion window still takes: at most half of it at
     /// once, "for better scheduling" (Linux tcp_cwnd_test)
     fn cwnd_test(&self) -> u32 {
@@ -264,7 +301,7 @@ impl TcpCb {
             return false;
         };
         let len = skb.len() as u32;
-        let Some(mut c) = skb.share_frags(out.gfp) else {
+        let Some(mut c) = skb.tx_clone(out.gfp) else {
             self.wq.push_front(skb);
             return false;
         };
@@ -387,8 +424,8 @@ impl TcpCb {
 
     /// Send `skb`'s payload (a queued skb) at `seq` with flags `fl`
     /// (Linux tcp_transmit_skb on a clone)
-    fn transmit(&mut self, skb: &SkBuff, seq: u32, fl: u8, out: &mut Out) -> Result<(), TxErr> {
-        let c = skb.share_frags(out.gfp).ok_or(TxErr::Failed)?;
+    fn transmit(&mut self, skb: &mut SkBuff, seq: u32, fl: u8, out: &mut Out) -> Result<(), TxErr> {
+        let c = skb.tx_clone(out.gfp).ok_or(TxErr::Failed)?;
         self.send_clone(c, &skb.tcp(), seq, fl, out)
     }
 
@@ -435,6 +472,38 @@ impl TcpCb {
     /// tcp_data_snd_check, as header prediction's pure ACK path runs it)
     pub(super) fn data_snd_check(&mut self, now: u64, out: &mut Out) {
         let _ = self.xmit_inner(now, Push::Normal, false, out);
+    }
+
+    /// New data was queued, with MSG_MORE if `more` (Linux tcp_push)
+    pub fn push(&mut self, now: u64, more: bool, out: &mut Out) {
+        if self.autocork(out) {
+            return;
+        }
+        if more {
+            self.output_more(now, out);
+        } else {
+            self.output(now, out);
+        }
+    }
+
+    /// The last skb is small and more than it is still on this host: it
+    /// waits for what the next send adds, until that leaves (Linux
+    /// tcp_should_autocork and its caller's second look)
+    fn autocork(&self, out: &Out) -> bool {
+        let (Some(skb), Some(l)) = (self.wq.back(), out.link.as_deref()) else {
+            return false;
+        };
+        if skb.len() >= self.size_goal() as usize || !self.cfg.autocork || self.rtx.is_empty() {
+            return false;
+        }
+        let busy = || l.queued() >= skb.truesize();
+        if !busy() {
+            return false;
+        }
+        if l.throttle() {
+            self.net_stat(LINUX_MIB_TCPAUTOCORKING);
+        }
+        busy()
     }
 
     /// `output` for a send with MSG_MORE
@@ -633,7 +702,9 @@ impl TcpCb {
         }
         // Idle longer than an RTO: the window restarts
         self.slow_start_after_idle_check(now);
-        self.send_new(n, mss, fl, out)?;
+        if !self.send_new(n, mss, fl, out)? {
+            return Ok(None);
+        }
         let next = seq.wrapping_add(n + u32::from(fin));
         let (segs, _) = tso_segs(n as usize, mss);
         // Linux tcp_minshall_update
@@ -655,8 +726,9 @@ impl TcpCb {
     /// Linux tcp_fragment) and move them to the retransmit queue, one
     /// packet more out (tcp_event_new_data_sent); a FIN in `fl` rides on
     /// them, or on an skb of its own once the data is gone (Linux
-    /// tcp_send_fin). If it does not go out it stays where it was.
-    fn send_new(&mut self, n: u32, mss: u32, fl: u8, out: &mut Out) -> Result<(), TxErr> {
+    /// tcp_send_fin). If it does not go out it stays where it was. False
+    /// if this host's queues hold enough already
+    fn send_new(&mut self, n: u32, mss: u32, fl: u8, out: &mut Out) -> Result<bool, TxErr> {
         let (mut skb, new) = match self.wq.pop_front() {
             Some(s) => (s, false),
             None => {
@@ -680,7 +752,12 @@ impl TcpCb {
         let (segs, size) = tso_segs(skb.len(), mss);
         skb.tcp_mut().set_pcount(segs);
         skb.tcp_mut().set_gso_size(size);
-        if let Err(e) = self.transmit(&skb, skb.tcp().seq, fl, out) {
+        if self.small_queue(skb.truesize(), 0, out) {
+            self.requeue(skb);
+            return Ok(false);
+        }
+        let seq = skb.tcp().seq;
+        if let Err(e) = self.transmit(&mut skb, seq, fl, out) {
             self.requeue(skb);
             return Err(e);
         }
@@ -702,7 +779,7 @@ impl TcpCb {
         }
         self.rtx
             .insert_by(skb, |a, b| before(a.tcp().seq, b.tcp().seq));
-        Ok(())
+        Ok(true)
     }
 
     /// Put an skb back at the head of the write queue (an empty FIN skb
@@ -901,6 +978,9 @@ impl TcpCb {
         out: &mut Out,
     ) -> Result<u32, TxErr> {
         const NO: TxErr = TxErr::Failed;
+        if self.in_host_queue(seq, out) {
+            return Err(NO);
+        }
         let mut seq = seq;
         let range = self.rtx_with(seq, |s| (s.tcp().seq, s.tcp().end_seq));
         let (start, end) = range.ok_or(NO)?;
@@ -951,7 +1031,7 @@ impl TcpCb {
             }
         }
         let gfp = out.gfp;
-        let copy = self.rtx_with(seq, |s| (s.share_frags(gfp), s.tcp(), s.len()));
+        let copy = self.rtx_with(seq, |s| (s.tx_clone(gfp), s.tcp(), s.len()));
         let (clone, t, n) = copy.ok_or(NO)?;
         let fl = flags::ACK | (t.flags & (flags::FIN | flags::PSH));
         let pc = t.pcount();
@@ -1063,6 +1143,10 @@ impl TcpCb {
             if sacked & (tag::SACKED_ACKED | tag::SACKED_RETRANS) != 0 {
                 cur = self.rtx_next(seq);
                 continue;
+            }
+            let truesize = self.rtx_with(seq, |s| s.truesize()).unwrap_or(0);
+            if self.small_queue(truesize, 1, out) {
+                break;
             }
             // "In case tcp_shift_skb_data() have aggregated large skbs, we
             // need to make sure not sending too big TSO packets"

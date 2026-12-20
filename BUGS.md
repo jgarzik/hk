@@ -137,9 +137,6 @@ UDP, raw and ping sockets do not own the skbs they send (Linux
 sock_alloc_send_skb; the charge is `net/wmem.rs`, which TCP and
 AF_PACKET use): a closed one's frames still queued on a device do not
 delay its __sk_free, so "sockets: used" drops while they are in flight.
-TCP does not look at what it has in the device's queues (no TCP small
-queues: tcp_small_queue_check; no skb_still_in_host_queue before a
-retransmission).
 Header prediction compares a
 segment's flags without ECE and CWR (hk's header parse drops them;
 Linux's pred_flags word includes them).

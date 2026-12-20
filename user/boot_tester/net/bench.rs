@@ -204,7 +204,7 @@ fn lo() {
 }
 
 /// `name` up with `ip`/24
-fn set_up(name: &[u8], ip: [u8; 4]) -> bool {
+pub fn set_up(name: &[u8], ip: [u8; 4]) -> bool {
     let Some(mut nl) = Nl::open() else {
         return false;
     };

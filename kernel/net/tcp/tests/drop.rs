@@ -13,6 +13,18 @@ impl Link for Full {
     fn queue_xmit(&self, _skb: Box<SkBuff>, _confirm: &mut bool) -> Result<(), TxErr> {
         Err(TxErr::Dropped)
     }
+
+    fn queued(&self) -> usize {
+        0
+    }
+
+    fn queue_limit(&self) -> usize {
+        usize::MAX
+    }
+
+    fn throttle(&self) -> bool {
+        true
+    }
 }
 
 fn full() -> Out {

@@ -413,6 +413,7 @@ pub fn run_all_tests() {
     net::tcp_accept::run_tests();
     net::tcp_ack::run_tests();
     net::tcp_req::run_tests();
+    net::tcp_tsq::run_tests();
     net::net_stress::run_tests();
     net::bench::run_tests();
     ipc::keys::run_tests();

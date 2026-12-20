@@ -120,6 +120,11 @@ pub struct SkBuff {
     /// another skb->destructor: a TX ring frame's completion); not
     /// cloned
     pub destructor: Option<Box<dyn SkbDestructor>>,
+    /// Shared by an skb on a retransmit queue and its transmit copies,
+    /// where it moves into their charge (`set_owner_w`): while a copy
+    /// has an owner it waits on this host (Linux skb->fclone and
+    /// fclone_ref); not cloned
+    pub(super) fclone: Option<Arc<()>>,
     /// Arrival time, CLOCK_REALTIME ns (Linux skb->tstamp, a ktime_t;
     /// 0: not stamped yet, the receiving socket stamps it as it queues);
     /// of an skb TCP sent, when it last went out, monotonic ns (Linux
@@ -258,6 +263,27 @@ impl SkBuff {
             ..Default::default()
         };
         try_box_gfp(skb, gfp).ok()
+    }
+
+    /// [`share_frags`](Self::share_frags) for an skb that stays queued
+    /// and asks later whether the copy is still on this host
+    /// ([`fclone_busy`](Self::fclone_busy)). Without memory for the
+    /// mark it counts as gone
+    pub fn tx_clone(&mut self, gfp: Gfp) -> Option<Box<Self>> {
+        let mut c = self.share_frags(gfp)?;
+        if self.fclone.is_none() {
+            self.fclone = crate::util::kalloc::try_arc_gfp((), gfp).ok();
+        }
+        c.fclone = self.fclone.clone();
+        Some(c)
+    }
+
+    /// A transmit copy of it has not left this host: it waits in a
+    /// device's or a neighbour's queue (Linux skb_fclone_busy)
+    pub fn fclone_busy(&self) -> bool {
+        self.fclone
+            .as_ref()
+            .is_some_and(|f| Arc::strong_count(f) > 1)
     }
 
     /// Append `f` (Linux skb_frag_fill_page_desc, or the last fragment
@@ -667,6 +693,7 @@ impl SkBuff {
             ip_opt: self.ip_opt,
             sk: None,
             destructor: None,
+            fclone: None,
             tstamp: self.tstamp,
             dropcount: self.dropcount,
             peeked: core::sync::atomic::AtomicBool::new(false),

@@ -457,15 +457,8 @@ impl Softnet {
 
     /// The backlog's NAPI, polled by [`process_backlog`] for CPU `cpu`
     fn backlog_napi(&'static self, cpu: u32) -> &'static Arc<Napi> {
-        self.backlog_napi.call_once(|| {
-            // Never enabled: idle from the start (Linux net_dev_init)
-            let n = Napi::with_state(NAPI_POLL_WEIGHT, 0);
-            let p: Arc<dyn NapiPoll> = arc_nofail(Backlog(cpu));
-            // The poller lives as long as the per-CPU Softnet
-            n.poller.call_once(|| Arc::downgrade(&p));
-            core::mem::forget(p);
-            n
-        })
+        self.backlog_napi
+            .call_once(|| softnet_napi(arc_nofail(Backlog(cpu))))
     }
 
     /// Poll `napi` once with `quota`; true if it stays scheduled (used
@@ -487,6 +480,16 @@ impl Softnet {
 
 crate::percpu! {
     static SOFTNET: Softnet = Softnet::new();
+}
+
+/// A NAPI of no device that runs `p` for good: idle from the start, not
+/// enabled first (Linux net_dev_init's backlog)
+pub fn softnet_napi(p: Arc<dyn NapiPoll>) -> Arc<Napi> {
+    let n = Napi::with_state(NAPI_POLL_WEIGHT, 0);
+    n.poller.call_once(|| Arc::downgrade(&p));
+    // It lives as long as the kernel
+    core::mem::forget(p);
+    n
 }
 
 static SOFTNET_STARTED: AtomicU32 = AtomicU32::new(0);

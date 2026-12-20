@@ -376,7 +376,7 @@ fn add_stale(nl: &mut Nl, ifindex: u32, ip: [u8; 4]) -> i64 {
     i64::from(nl.ack(&mut r))
 }
 
-fn del_neigh(nl: &mut Nl, ifindex: u32, ip: [u8; 4]) {
+pub fn del_neigh(nl: &mut Nl, ifindex: u32, ip: [u8; 4]) {
     let mut r = Req::new(RTM_DELNEIGH, 0, &ndmsg(AF_INET, ifindex, 0));
     r.attr(NDA_DST, &ip);
     nl.ack(&mut r);

@@ -110,6 +110,11 @@ pub struct NetSysctl {
     pub tcp_frto: AtomicU8,
     /// tcp_min_rtt_wlen: the windowed minimum RTT's window, s
     pub tcp_min_rtt_wlen: AtomicI32,
+    /// tcp_limit_output_bytes: what a socket may have in this host's
+    /// queues
+    pub tcp_limit_output_bytes: AtomicI32,
+    /// tcp_autocorking: small sends wait for what is in those queues
+    pub tcp_autocorking: AtomicU8,
     /// tcp_slow_start_after_idle (RFC 2861 window validation)
     pub tcp_slow_start_after_idle: AtomicU8,
     /// tcp_orphan_retries: an orphan's retransmissions (0: 8 while its
@@ -188,6 +193,8 @@ impl Default for NetSysctl {
             tcp_keepalive_probes: AtomicU8::new(9),
             tcp_frto: AtomicU8::new(2),
             tcp_min_rtt_wlen: AtomicI32::new(300),
+            tcp_limit_output_bytes: AtomicI32::new(4 << 20),
+            tcp_autocorking: AtomicU8::new(1),
             tcp_slow_start_after_idle: AtomicU8::new(1),
             tcp_orphan_retries: AtomicU8::new(0),
             tcp_ca: AtomicU8::new(crate::net::tcp::cong::DEFAULT as u8),
@@ -1038,6 +1045,30 @@ pub static CTLS: &[NetCtl] = &[
         global: false,
         show: |n| get_i32(n, |s| &s.tcp_min_rtt_wlen),
         store: |n, v| set_int(n, |s| &s.tcp_min_rtt_wlen, v, 0, 86400),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_autocorking",
+        mode: 0o644,
+        global: false,
+        show: |n| get_u8(n, |s| &s.tcp_autocorking),
+        store: |n, v| set_bool(n, |s| &s.tcp_autocorking, v),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv4/tcp_limit_output_bytes",
+        mode: 0o644,
+        global: false,
+        show: |n| get_i32(n, |s| &s.tcp_limit_output_bytes),
+        store: |n, v| {
+            set_int(
+                n,
+                |s| &s.tcp_limit_output_bytes,
+                v,
+                i64::from(i32::MIN),
+                INT_MAX,
+            )
+        },
         text: None,
     },
     NetCtl {

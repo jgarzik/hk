@@ -1237,6 +1237,9 @@ impl TcpCb {
             return false;
         };
         let (mut seq, pc, len) = last;
+        if self.in_host_queue(seq, out) {
+            return false;
+        }
         if pc > 1 && len > ((pc - 1) * mss) as usize {
             if !self.rtx_fragment(seq, ((pc - 1) * mss) as usize, mss) {
                 return false;

@@ -146,6 +146,7 @@ pub fn init() {
     tcp::mem::init();
     init_net_ns().sysctl.tcp_init();
     tcp::table::init();
+    tcp::tsq::init();
     udp::init();
     inet::frag::init();
     arp::arp_init();

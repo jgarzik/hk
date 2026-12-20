@@ -203,6 +203,8 @@ pub struct Cfg {
     pub sack: bool,
     /// tcp_dsack: report duplicate segments in D-SACK blocks
     pub dsack: bool,
+    /// tcp_autocorking: small sends wait for what is still on this host
+    pub autocork: bool,
     /// tcp_reordering: initial reordering degree (packets);
     /// tcp_max_reordering: its bound
     pub reordering: u32,
@@ -256,6 +258,7 @@ impl Default for Cfg {
             ts: 1,
             sack: true,
             dsack: true,
+            autocork: true,
             reordering: 3,
             max_reordering: 300,
             recovery: 1,
@@ -469,6 +472,15 @@ pub trait Link: Send + Sync {
     /// confirmation `confirm`, which is cleared once it is routed
     /// (Linux ip_queue_xmit; sock_confirm_neigh)
     fn queue_xmit(&self, skb: Box<SkBuff>, confirm: &mut bool) -> Result<(), TxErr>;
+    /// Bytes of its segments that are still on this host (Linux
+    /// sk_wmem_alloc)
+    fn queued(&self) -> usize;
+    /// How many that may be (Linux sysctl_tcp_limit_output_bytes)
+    fn queue_limit(&self) -> usize;
+    /// Have `TcpCb::tsq_write` called when some of them leave (Linux
+    /// TSQ_THROTTLED, smp_mb__after_atomic); false if that was asked for
+    /// already
+    fn throttle(&self) -> bool;
 }
 
 /// Why a segment did not go out
@@ -530,6 +542,18 @@ impl Out {
                 Ok(())
             }
         }
+    }
+
+    /// Too much is in this host's queues, as `busy` finds on a second
+    /// look too, after which it is sure that sending goes on when that
+    /// changes
+    pub(super) fn throttled(&self, busy: impl Fn(&dyn Link) -> bool) -> bool {
+        self.link.as_deref().is_some_and(|l| {
+            busy(l) && {
+                l.throttle();
+                busy(l)
+            }
+        })
     }
 
     /// The skb of a header-only segment `h` (SYN, ACK, RST), allocated

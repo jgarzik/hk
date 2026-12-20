@@ -72,6 +72,7 @@ pub mod table;
 mod tests;
 pub mod timer;
 pub mod timewait;
+pub mod tsq;
 
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
@@ -171,6 +172,9 @@ mod deferred {
     /// Another ICMP error: `TcpSock.err_soft` becomes the soft error
     /// (Linux sk_err_soft, written while owned)
     pub const ERR: u32 = 4;
+    /// Skbs of it were freed while it was throttled (Linux
+    /// TCP_TSQ_DEFERRED)
+    pub const TSQ: u32 = 8;
 }
 
 /// Mark the connection orphaned (Linux sock_orphan with the
@@ -308,6 +312,9 @@ pub struct TcpSock {
     /// Its control block's fields /proc/net/tcp reads with no lock
     /// (`cb::Live`, shared with the block)
     live: Arc<cb::Live>,
+    /// Its small queue state (`tsq`; Linux sk_tsq_flags, tsq_node)
+    tsq_flags: AtomicU32,
+    tsq_link: Link,
     /// MTU of an ICMP frag needed met while owned (Linux tp->mtu_info)
     mtu_info: AtomicU32,
     /// errno of another ICMP error met while owned (Linux sk_err_soft)
@@ -382,6 +389,7 @@ pub(super) fn cfg(net: &NetNamespace) -> Cfg {
         ts: s.tcp_timestamps.load(Ordering::Relaxed),
         sack: s.tcp_sack.load(Ordering::Relaxed) != 0,
         dsack: s.tcp_dsack.load(Ordering::Relaxed) != 0,
+        autocork: s.tcp_autocorking.load(Ordering::Relaxed) != 0,
         reordering: s.tcp_reordering.load(Ordering::Relaxed).max(1) as u32,
         max_reordering: s.tcp_max_reordering.load(Ordering::Relaxed).max(1) as u32,
         recovery: s.tcp_recovery.load(Ordering::Relaxed),
@@ -512,6 +520,20 @@ impl cb::Link for TcpSock {
             }
         }
     }
+
+    fn queued(&self) -> usize {
+        self.sk.wmem()
+    }
+
+    fn queue_limit(&self) -> usize {
+        // Linux compares unsigned: a negative limit is none
+        let v = &self.sk.net.sysctl.tcp_limit_output_bytes;
+        usize::try_from(v.load(Ordering::Relaxed)).unwrap_or(usize::MAX)
+    }
+
+    fn throttle(&self) -> bool {
+        self.tsq_throttle()
+    }
 }
 
 /// Save echoed IPv4 options from an incoming TCP segment (Linux
@@ -594,6 +616,8 @@ impl TcpSock {
             req_young: AtomicI32::new(0),
             snap,
             live,
+            tsq_flags: AtomicU32::new(0),
+            tsq_link: Link::new(),
             mtu_info: AtomicU32::new(0),
             err_soft: AtomicI32::new(0),
             timers: [
@@ -2174,7 +2198,8 @@ impl SockHooks<Inner> for TcpSock {
         self.finish(g, &mut out);
     }
 
-    /// Linux tcp_release_cb, under `slock`: the timers that fired, an
+    /// Linux tcp_release_cb, under `slock`: sending that waited for room
+    /// in this host's queues, the timers that fired, an
     /// MTU reduction (tcp_v4_mtu_reduced) and the soft error left while
     /// owned; then the lockless view of the owner's work is published
     /// and the wakeups made. With no deferred work it still publishes
@@ -2188,6 +2213,9 @@ impl SockHooks<Inner> for TcpSock {
         self.live.backlog_len.store(0, Ordering::Relaxed);
         let mut out = self.out();
         let now = now_ms();
+        if flags & deferred::TSQ != 0 {
+            g.cb.tsq_write(now, &mut out);
+        }
         if flags & deferred::TIMER != 0 {
             g.cb.on_timer(now, &mut out);
         }
@@ -2772,10 +2800,9 @@ fn send_some(
         .task_frag
         .with(|pf| g.cb.send_with(pf, total - sent, fill))?;
     let mut out = s.out();
-    if n > 0 && sent + n == total && flags & MSG_MORE != 0 {
-        g.cb.output_more(now_ms(), &mut out);
-    } else if n > 0 {
-        g.cb.output(now_ms(), &mut out);
+    if n > 0 {
+        let more = sent + n == total && flags & MSG_MORE != 0;
+        g.cb.push(now_ms(), more, &mut out);
     }
     let no_mem = n == 0 && g.cb.memory_free();
     s.finish(g, &mut out);
@@ -2847,9 +2874,11 @@ impl crate::net::wmem::SkbSock for TcpSock {
         &self.sk
     }
 
-    /// Nothing waits for it (Linux tcp_wfree): writers wait for the
-    /// send queues, which only ACKs empty (SOCK_USE_WRITE_QUEUE)
-    fn wfree(&self) {}
+    /// Linux tcp_wfree: writers do not wait for it, but for the send
+    /// queues, which only ACKs empty (SOCK_USE_WRITE_QUEUE)
+    fn wfree(&self) {
+        self.tsq_wfree();
+    }
 }
 
 impl ProtoOps for TcpSock {

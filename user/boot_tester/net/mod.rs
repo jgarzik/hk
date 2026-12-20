@@ -61,6 +61,7 @@ pub mod tcp_mem;
 pub mod tcp_opt;
 pub mod tcp_req;
 pub mod tcp_synrecv;
+pub mod tcp_tsq;
 pub mod tcp_xfer;
 pub mod udp;
 pub mod udp_cork;
