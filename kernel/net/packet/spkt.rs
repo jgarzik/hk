@@ -20,7 +20,6 @@ use crate::util::error::KernelError;
 use super::rcv::{PktCb, frame_skb};
 use super::{PacketSock, VLAN_HLEN};
 
-/// SOCK_PACKET
 pub const SOCK_PACKET: i32 = 10;
 /// sizeof(struct sockaddr), sizeof(struct sockaddr_pkt)
 const SA_LEN: usize = 16;

@@ -46,7 +46,8 @@ pub mod link_mode {
     pub const NWORDS: usize = 3;
 }
 
-/// String length for `ETHTOOL_GSTRINGS` / `ETHTOOL_GDRVINFO` (Linux `ETH_GSTRING_LEN`)
+/// String length for `ETHTOOL_GSTRINGS` / `ETHTOOL_GDRVINFO`
+/// (Linux `ETH_GSTRING_LEN`)
 pub const ETH_GSTRING_LEN: usize = 32;
 
 /// String set IDs (Linux `enum ethtool_stringset`)
@@ -172,7 +173,8 @@ impl Default for EthtoolInfo {
 /// Feature names for `ETH_SS_FEATURES`
 pub use crate::net::features::NAMES as FEATURE_NAMES;
 
-/// Link mode names for indices 0..8 (`ETH_SS_LINK_MODES`, Linux `link_mode_names`)
+/// Link mode names for indices 0..8 (`ETH_SS_LINK_MODES`, Linux
+/// `link_mode_names`)
 pub const LINK_MODE_NAMES: &[&str] = &[
     "10baseT/Half",
     "10baseT/Full",
@@ -203,7 +205,8 @@ pub const MSG_CLASS_NAMES: &[&str] = &[
     "wol",
 ];
 
-/// Standard statistics names for `ETH_SS_STATS` when a driver exposes ethtool
+/// Standard statistics names for `ETH_SS_STATS` when a driver exposes
+/// ethtool stats
 pub const STAT_NAMES: &[&str] = &[
     "rx_packets",
     "tx_packets",
