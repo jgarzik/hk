@@ -402,6 +402,32 @@ impl Drop for NetDevWeak {
     }
 }
 
+/// A device's address and where it comes from (Linux
+/// dev->addr_assign_type)
+#[derive(Clone, Copy)]
+pub enum EthAddr {
+    /// The hardware's own (NET_ADDR_PERM)
+    Perm([u8; 6]),
+    /// Made up (NET_ADDR_RANDOM)
+    Random([u8; 6]),
+}
+
+impl EthAddr {
+    /// A random address: locally administered, unicast (Linux
+    /// eth_hw_addr_random)
+    pub fn random() -> Self {
+        let mut mac = [0u8; 6];
+        crate::get_random_bytes(&mut mac);
+        mac[0] = (mac[0] & 0xfe) | 0x02;
+        Self::Random(mac)
+    }
+
+    pub const fn bytes(&self) -> &[u8; 6] {
+        let (Self::Perm(mac) | Self::Random(mac)) = self;
+        mac
+    }
+}
+
 /// Registered Ethernet `NetDevice`; unregisters synchronously on `Drop` or [`unregister`](Self::unregister).
 pub struct NetDevRegistration {
     raw: *mut HkNetDev,
@@ -419,7 +445,7 @@ impl NetDevRegistration {
     /// All callbacks in `ops` must be sound while the netdev is registered.
     pub unsafe fn register_raw(
         template: &str,
-        mac: [u8; 6],
+        mac: EthAddr,
         parent: Option<&DeviceRef>,
         init_carrier_off: bool,
         ops: HkNetDevOps,
@@ -431,7 +457,8 @@ impl NetDevRegistration {
             hk_netdev_register(
                 template.as_ptr(),
                 template.len(),
-                mac.as_ptr(),
+                mac.bytes().as_ptr(),
+                matches!(mac, EthAddr::Random(_)),
                 parent_ptr,
                 init_carrier_off,
                 &raw const ops,

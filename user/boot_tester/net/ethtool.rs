@@ -7,6 +7,11 @@ use hk_syscall::{
 
 use crate::harness::T;
 use crate::helpers::{host_mode, println, read_file};
+use crate::net::nl::{
+    IFLA_ADDRESS, IFLA_IFNAME, Nl, RTM_GETLINK, RTM_NEWLINK, Req, each_msg, ifinfo, rxbuf,
+};
+use crate::net::rtnl_ack::in_netns;
+use crate::net::vdev::{create_dummy_req, create_veth_req, get_link_by_name};
 
 // SAFETY: numbers and arguments as in Linux include/uapi/linux/sockios.h
 cmds! {
@@ -18,6 +23,7 @@ cmds! {
 }
 
 const IFF_LOOPBACK: u16 = 0x8;
+const IFLA_PERM_ADDRESS: u16 = 54;
 
 const ETHTOOL_GDRVINFO: u32 = 0x0000_0003;
 const ETHTOOL_GLINK: u32 = 0x0000_000a;
@@ -113,8 +119,80 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
+/// ETHTOOL_GPERMADDR of `dev` with room for `size` bytes
+fn perm_addr(fd: i32, dev: &[u8], size: u32) -> (i64, [u8; 6]) {
+    let mut b = [0u8; 40];
+    b[..4].copy_from_slice(&ETHTOOL_GPERMADDR.to_ne_bytes());
+    b[4..8].copy_from_slice(&size.to_ne_bytes());
+    // What is not written shows
+    b[8..].fill(0xee);
+    let r = eth_ioctl(fd, dev, &mut b);
+    (r, core::array::from_fn(|i| b[8 + i]))
+}
+
+/// The 6-byte attribute `ty` of the link `dev`, if it has one
+fn link_mac(nl: &mut Nl, dev: &[u8], ty: u16) -> Option<[u8; 6]> {
+    let mut r = Req::new(RTM_GETLINK, 0, &ifinfo(0, 0, 0));
+    r.attr(IFLA_IFNAME, dev);
+    let seq = nl.send(&mut r);
+    let buf = &mut *rxbuf();
+    let n = nl.recv(buf, 0).max(0) as usize;
+    let mut v = None;
+    each_msg(&buf[..n], &mut |m| {
+        if m.seq == seq && m.ty == RTM_NEWLINK {
+            v = m.attr(16, ty).and_then(|a| a.try_into().ok());
+        }
+    });
+    v
+}
+
+/// Only an address the hardware has is permanent, not one made up or
+/// given, and zeroes stand for none
+fn test_perm_addr(name: &'static [u8]) -> bool {
+    const ETOOSMALL: i64 = -525;
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        t.ok(b"open", false, 0);
+        return false;
+    };
+    let fd = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
+    t.eq(b"dummy", create_dummy_req(&mut nl, b"pa0\0"), 0);
+    t.eq(
+        b"veth",
+        create_veth_req(&mut nl, b"pa1\0", b"pa2\0", None),
+        0,
+    );
+    for dev in [b"pa0\0", b"pa1\0", b"pa2\0"] {
+        let mac = get_link_by_name(&mut nl, dev).map_or([0; 6], |q| q.mac);
+        t.ok(b"has an address", mac != [0; 6], 0);
+        let (r, perm) = perm_addr(fd, &dev[..3], 32);
+        t.eq(b"GPERMADDR", r, 0);
+        t.ok(b"zeroes", perm == [0; 6], i64::from(perm[0]));
+        let a = link_mac(&mut nl, dev, IFLA_PERM_ADDRESS);
+        t.ok(b"no IFLA_PERM_ADDRESS", a.is_none(), 0);
+    }
+    t.eq(b"too small", perm_addr(fd, b"pa0", 5).0, ETOOSMALL);
+    sys_close(fd as u64);
+    !t.failed()
+}
+
+/// The address of the Ethernet device `dev` is its own
+fn test_eth_perm(t: &mut T, fd: i32, dev: &[u8]) {
+    let Some(mut nl) = Nl::open() else {
+        t.ok(b"open", false, 0);
+        return;
+    };
+    let mac = link_mac(&mut nl, dev, IFLA_ADDRESS);
+    let (r, perm) = perm_addr(fd, dev, 32);
+    t.ok(b"eth_gpermaddr", r == 0 && mac == Some(perm), r);
+    let a = link_mac(&mut nl, dev, IFLA_PERM_ADDRESS);
+    t.ok(b"eth_perm_attr", a == Some(perm), 0);
+    sys_close(nl.fd as u64);
+}
+
 pub fn run_tests() {
     println(b"=== Ethtool & FIB Trie Tests ===");
+    in_netns(b"NET_PERM_ADDR", test_perm_addr);
     let mut t = T::new(b"NET_ETHTOOL");
     let fd = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
     if fd < 0 {
@@ -198,6 +276,8 @@ pub fn run_tests() {
     let (eth_buf, eth_len) = find_ether(fd);
     if eth_len > 0 {
         let eth = &eth_buf[..eth_len];
+        // With its NUL
+        test_eth_perm(&mut t, fd, &eth_buf[..=eth_len]);
 
         let mut drv = [0u8; 196];
         drv[0..4].copy_from_slice(&ETHTOOL_GDRVINFO.to_ne_bytes());

@@ -37,8 +37,8 @@ mod driver {
     use hk_mod::firmware::firmware_request_nowarn;
     use hk_mod::irq::IrqReturn;
     use hk_mod::net::{
-        NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef, NetDevRegistration,
-        NetDevWeak, RxMode, Skb, ethtool,
+        EthAddr, NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef,
+        NetDevRegistration, NetDevWeak, RxMode, Skb, ethtool,
     };
     use hk_mod::pci::{
         PCI_IRQ_ALL_TYPES, PCI_IRQ_LEGACY, PciDev, PciDriver, PciId, PciIrqHandler, PciIrqMode,
@@ -596,14 +596,6 @@ mod driver {
         }
     }
 
-    fn random_local_mac() -> [u8; 6] {
-        let mut mac = [0u8; 6];
-        hk_mod::get_random_bytes(&mut mac);
-        // Set locally administered bit (bit 1), clear multicast bit (bit 0).
-        mac[0] = (mac[0] & 0xFE) | 0x02;
-        mac
-    }
-
     fn irq_mode_str(mode: PciIrqMode) -> &'static str {
         match mode {
             PciIrqMode::Msix => "MSI-X",
@@ -658,14 +650,13 @@ mod driver {
             return Err(EIO);
         }
 
-        let mac = match hw_state.read_mac(&io) {
-            Some(m) => m,
-            None => {
-                let m = random_local_mac();
-                hw_state.write_mac(&io, m);
-                m
-            }
-        };
+        let addr = hw_state
+            .read_mac(&io)
+            .map_or_else(EthAddr::random, EthAddr::Perm);
+        let mac = *addr.bytes();
+        if matches!(addr, EthAddr::Random(_)) {
+            hw_state.write_mac(&io, mac);
+        }
 
         let fw = load_optional_firmware(chip.fw_name);
         if let Err(e) = hw_state.init_phy(&io, fw.as_ref()) {
@@ -764,7 +755,7 @@ mod driver {
         };
         // SAFETY: `ops` callbacks match `R8169`; `register_raw` drops `ctx` on failure.
         let netdev = match unsafe {
-            NetDevRegistration::register_raw("eth%d", mac, Some(&pdev_ref), true, ops)
+            NetDevRegistration::register_raw("eth%d", addr, Some(&pdev_ref), true, ops)
         } {
             Ok(nd) => nd,
             Err(e) => {

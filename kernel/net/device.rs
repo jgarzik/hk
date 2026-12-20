@@ -356,6 +356,9 @@ pub struct NetDevice {
     mac: AtomicU64,
     /// Where it comes from (Linux dev->addr_assign_type, NET_ADDR_*)
     assign_type: AtomicU8,
+    /// The hardware's own address (Linux dev->perm_addr): set at
+    /// registration if the driver found one (`addr_assign::PERM`)
+    perm_mac: spin::Once<[u8; 6]>,
 
     /// Maximum Transmission Unit
     mtu: AtomicU32,
@@ -490,6 +493,7 @@ impl NetDevice {
             link,
             mac: AtomicU64::new(mac_word(&mac)),
             assign_type: AtomicU8::new(addr_assign::PERM),
+            perm_mac: spin::Once::new(),
             mtu: AtomicU32::new(mtu),
             flags: AtomicU32::new(flags),
             ops: RwLock::new(Some(ops)),
@@ -586,6 +590,9 @@ impl NetDevice {
     /// Registered from now on: its carrier changes have effects
     pub(crate) fn set_registered(&self, this: &Arc<Self>) {
         self.this.call_once(|| Arc::downgrade(this));
+        if self.addr_assign_type() == addr_assign::PERM {
+            self.perm_mac.call_once(|| self.mac());
+        }
     }
 
     /// Transmit is active (see `tx_active`)
@@ -848,6 +855,12 @@ impl NetDevice {
     /// The address's origin (`addr_assign`)
     pub fn addr_assign_type(&self) -> u8 {
         self.assign_type.load(Ordering::Relaxed)
+    }
+
+    /// The hardware's own address (Linux dev->perm_addr); zeroes if it
+    /// has none
+    pub fn perm_mac(&self) -> [u8; 6] {
+        self.perm_mac.get().copied().unwrap_or_default()
     }
 
     /// Link-layer description (type, broadcast, txqlen)

@@ -38,8 +38,8 @@ mod driver {
     use hk_mod::err::{EIO, ENOBUFS, ENODEV, ENOMEM, ModResult};
     use hk_mod::irq::IrqReturn;
     use hk_mod::net::{
-        NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef, NetDevRegistration,
-        NetDevWeak, RxMode, Skb, ethtool,
+        EthAddr, NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef,
+        NetDevRegistration, NetDevWeak, RxMode, Skb, ethtool,
     };
     use hk_mod::pci::{
         PCI_IRQ_ALL_TYPES, PCI_IRQ_LEGACY, PCI_IRQ_MSI, PciDev, PciDriver, PciId, PciIrqHandler,
@@ -616,14 +616,6 @@ mod driver {
         }
     }
 
-    fn random_local_mac() -> [u8; 6] {
-        let mut mac = [0u8; 6];
-        hk_mod::get_random_bytes(&mut mac);
-        // Set locally administered bit (bit 1), clear multicast bit (bit 0).
-        mac[0] = (mac[0] & 0xFE) | 0x02;
-        mac
-    }
-
     fn to_irq_mode(mode: PciIrqMode) -> IrqMode {
         match mode {
             PciIrqMode::Msix => IrqMode::Msix,
@@ -709,7 +701,10 @@ mod driver {
             printkln!("e1000e: reset or PHY initialization failed");
             return Err(EIO);
         }
-        let mac = hw_state.read_mac(&io).unwrap_or_else(random_local_mac);
+        let addr = hw_state
+            .read_mac(&io)
+            .map_or_else(EthAddr::random, EthAddr::Perm);
+        let mac = *addr.bytes();
         hw_state.mac = mac;
 
         let rx_ring = RxRing::alloc(DMA_MASK_64, RING_SIZE)?;
@@ -801,7 +796,7 @@ mod driver {
         };
         // SAFETY: `ops` callbacks match `E1000e`; `register_raw` drops `ctx` on failure.
         let netdev = match unsafe {
-            NetDevRegistration::register_raw("eth%d", mac, Some(&pdev_ref), true, ops)
+            NetDevRegistration::register_raw("eth%d", addr, Some(&pdev_ref), true, ops)
         } {
             Ok(nd) => nd,
             Err(e) => {

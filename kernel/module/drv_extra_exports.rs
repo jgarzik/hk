@@ -1600,6 +1600,9 @@ impl NetDeviceOps for ModNetDevOps {
 /// after `parent` is attached and before `register_netdev` publishes the interface,
 /// allowing the driver to capture a `HkNetDevWeak` before `open()`/`xmit()` can run.
 ///
+/// `mac_random`: the address is made up, not the hardware's (Linux
+/// NET_ADDR_RANDOM).
+///
 /// On failure, `ops.drop_ctx(ops.ctx)` is invoked before returning null.
 ///
 /// # Safety
@@ -1609,6 +1612,7 @@ pub unsafe extern "C" fn hk_netdev_register(
     template: *const u8,
     template_len: usize,
     mac: *const u8,
+    mac_random: bool,
     parent: *const HkDevice,
     init_carrier_off: bool,
     ops: *const HkNetDevOps,
@@ -1651,6 +1655,9 @@ pub unsafe extern "C" fn hk_netdev_register(
         }
     };
     let (rtnl, dev) = crate::net::alloc_netdev(tmpl, mac_arr, LinkInfo::ETHER, mod_ops);
+    if mac_random {
+        dev.store_mac(&mac_arr, crate::net::device::addr_assign::RANDOM);
+    }
     if !parent.is_null() {
         // SAFETY: caller contract.
         let p = unsafe { device_arc_borrow(parent) };

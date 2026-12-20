@@ -1306,6 +1306,7 @@ unsafe extern "C" {
         template: *const u8,
         template_len: usize,
         mac: *const u8,
+        mac_random: bool,
         parent: *const HkDevice,
         init_carrier_off: bool,
         ops: *const HkNetDevOps,

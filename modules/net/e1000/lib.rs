@@ -26,8 +26,8 @@ use hk_mod::drv_abi::{
 use hk_mod::err::{ENOBUFS, ENODEV, ENOMEM, ModResult};
 use hk_mod::irq::{IrqRegistration, IrqReturn};
 use hk_mod::net::{
-    NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef, NetDevRegistration,
-    NetDevWeak, RxMode, Skb, ethtool, intel_mta,
+    EthAddr, NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef,
+    NetDevRegistration, NetDevWeak, RxMode, Skb, ethtool, intel_mta,
 };
 use hk_mod::pci::{PciDev, PciDriver, PciId};
 use hk_mod::sync::{SpinLock, msleep};
@@ -832,7 +832,7 @@ fn e1000_setup(pdev_ref: DeviceRef, pci: PciDev, mmio_phys: u64) -> ModResult<E1
     };
     // SAFETY: `ops` callbacks match `E1000`; `register_raw` drops `ctx` on failure.
     let netdev = match unsafe {
-        NetDevRegistration::register_raw("eth%d", mac, Some(&pdev_ref), false, ops)
+        NetDevRegistration::register_raw("eth%d", EthAddr::Perm(mac), Some(&pdev_ref), false, ops)
     } {
         Ok(nd) => nd,
         Err(e) => {

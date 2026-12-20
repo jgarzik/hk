@@ -1595,6 +1595,10 @@ pub fn fill_link(dev: &NetDevice, ty: u16, flags: u16, seq: u32, pid: u32, chang
         m.str(IFLA_INFO_KIND, kind);
         let _ = m.nest_end(off);
     }
+    let perm = dev.perm_mac();
+    if perm != [0; ETH_ALEN] {
+        m.attr(IFLA_PERM_ADDRESS, &perm);
+    }
     m.finish()
 }
 

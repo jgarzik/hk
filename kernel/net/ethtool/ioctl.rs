@@ -611,9 +611,9 @@ fn build_channels(dev: &NetDevice) -> Result<EthtoolChannels, KernelError> {
 /// `ETHTOOL_GPERMADDR` (`struct ethtool_perm_addr` + trailing address bytes)
 fn get_perm_addr(dev: &NetDevice, ptr: UserPtr<EthtoolPermAddr>) -> Result<i64, KernelError> {
     let req = ptr.read()?;
-    let mac = dev.mac();
+    let mac = dev.perm_mac();
     if (req.size as usize) < mac.len() {
-        return Err(KernelError::ArgListTooLong);
+        return Err(KernelError::TooSmall);
     }
     ptr.write(&EthtoolPermAddr {
         cmd: ETHTOOL_GPERMADDR,

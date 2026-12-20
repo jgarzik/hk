@@ -33,8 +33,8 @@ use hk_mod::err::{EINVAL, EIO, EMSGSIZE, ENOBUFS, ENODEV, ENOENT, ENOMEM, ModRes
 #[cfg(not(test))]
 use hk_mod::net::RxMode;
 use hk_mod::net::{
-    NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef, NetDevRegistration,
-    NetDevWeak, Skb, TxSkb, ethtool,
+    EthAddr, NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef,
+    NetDevRegistration, NetDevWeak, Skb, TxSkb, ethtool,
 };
 use hk_mod::sync::{SleepMutex, SpinLock};
 use hk_mod::{printkln, try_arc, try_box};
@@ -734,15 +734,12 @@ mod driver {
         }
     }
 
-    fn read_mac(vdev: &VirtioDevRef) -> [u8; 6] {
-        if vdev.has_feature(net_feature::MAC) {
-            return vdev.read_config(|d| core::array::from_fn(|i| d.cfg8(cfg::MAC + i as u32)));
+    fn read_mac(vdev: &VirtioDevRef) -> EthAddr {
+        if !vdev.has_feature(net_feature::MAC) {
+            return EthAddr::random();
         }
-        let mut mac = [0u8; 6];
-        hk_mod::get_random_bytes(&mut mac);
-        // Set locally administered bit (bit 1), clear multicast bit (bit 0).
-        mac[0] = (mac[0] & 0xFE) | 0x02;
-        mac
+        let mac = vdev.read_config(|d| core::array::from_fn(|i| d.cfg8(cfg::MAC + i as u32)));
+        EthAddr::Perm(mac)
     }
 
     /// The control queue, if the device has one that sets its filter
@@ -916,7 +913,8 @@ mod driver {
             Ok(l) => l,
             Err(e) => return e,
         };
-        let mac = read_mac(&vdev);
+        let addr = read_mac(&vdev);
+        let mac = addr.bytes();
         let (rx, tx) = match setup_queues(&vdev) {
             Ok(q) => q,
             Err(e) => {
@@ -1021,7 +1019,7 @@ mod driver {
         };
         // SAFETY: `ops` callbacks match `VirtioNet`; `register_raw` drops `ctx` on failure.
         let netdev = match unsafe {
-            NetDevRegistration::register_raw("eth%d", mac, Some(&dev_ref), false, ops)
+            NetDevRegistration::register_raw("eth%d", addr, Some(&dev_ref), false, ops)
         } {
             Ok(nd) => nd,
             Err(e) => {
