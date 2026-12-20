@@ -323,10 +323,17 @@ impl PosixTimer {
         if let Some(c) = self.cpu {
             return self.cpu_settime(c, new_value, flags);
         }
-        // Cancel the existing timer, waiting out its callback (it takes
-        // `inner`)
-        self.timer.cancel_sync();
-        let mut inner = self.inner.lock();
+        // Cancel any armed hrtimer under `inner.lock()`, retrying after
+        // `cancel_sync()` if a callback is executing (Linux common_timer_set).
+        let mut inner = loop {
+            let inner = self.inner.lock();
+            if self.timer.try_cancel().is_none() {
+                drop(inner);
+                self.timer.cancel_sync();
+                continue;
+            }
+            break inner;
+        };
 
         // Save old value
         let old_value = self.get_current_value_locked(&mut inner);
@@ -720,8 +727,10 @@ fn overrun_int(v: i64) -> i32 {
 pub fn deliver(q: Box<SigQueue>) -> Option<crate::signal::SigInfo> {
     let t = q.timer()?.upgrade()?;
     let mut info = *q.info();
-    let ok = t.deliver_locked(&mut info);
+    // Return the preallocated SigQueue before deliver_locked() re-arms
+    // the periodic timer so a fast next expiry never sees t.sigq == None.
     *t.sigq.lock() = Some(q);
+    let ok = t.deliver_locked(&mut info);
     ok.then_some(info)
 }
 

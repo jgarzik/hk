@@ -189,25 +189,34 @@ impl TimerList {
     /// the callback is this task, and the base does not touch the timer
     /// after it returns.
     pub fn del_timer_sync(&self) -> bool {
+        self.del_timer_sync_count() != 0
+    }
+
+    /// Like [`Self::del_timer_sync`], returning the exact number of pending
+    /// armings detached across retries (used by `ArcTimer::stop_sync` so a
+    /// callback that re-arms before finishing never leaks an `Arc`).
+    pub fn del_timer_sync_count(&self) -> usize {
         let Some(base) = base_ref(self.base.load(Ordering::Acquire)) else {
-            return false;
+            return 0;
         };
         let me = core::ptr::from_ref::<TimerList>(self).addr();
-        let mut was = false;
+        let mut detached = 0usize;
         // Linux timer_delete_sync: try_to_del_timer_sync under the base
         // lock, then wait for the callback with the lock dropped
         loop {
             let mut w = base.wheel.lock();
-            was |= w.detach(self);
+            if w.detach(self) {
+                detached += 1;
+            }
             if w.running != me || w.runner == crate::task::percpu::current_tid() {
-                return was;
+                return detached;
             }
             drop(w);
             if self.flags & TIMER_HARD != 0 {
                 // Its callback runs in another CPU's tick, interrupts off
                 core::hint::spin_loop();
             } else {
-                base.wq.wait_event(|| base.wheel.lock().running != me);
+                base.sync_wq.wait_event(|| base.wheel.lock().running != me);
             }
         }
     }
@@ -330,9 +339,12 @@ impl Wheel {
 /// A CPU's timers of one kind (Linux struct timer_base)
 pub struct TimerBase {
     wheel: IrqSpinlock<Wheel>,
-    /// SOFT: `ktimers/N` waits here for due timers, `del_timer_sync`
-    /// for a callback to end
+    /// SOFT: `ktimers/N` waits here for due timers
     wq: WaitQueue,
+    /// SOFT: `del_timer_sync` / `cancel_sync` waiters wait here and are
+    /// woken immediately after each SOFT callback clears `running = 0`,
+    /// preventing cross-timer AB-BA deadlocks with later callbacks.
+    sync_wq: WaitQueue,
 }
 
 impl TimerBase {
@@ -345,6 +357,7 @@ impl TimerBase {
                 runner: 0,
             }),
             wq: WaitQueue::new(),
+            sync_wq: WaitQueue::new(),
         }
     }
 
@@ -352,8 +365,10 @@ impl TimerBase {
         self.wheel.lock().slots.is_some()
     }
 
-    /// Run the callbacks due by jiffy `now` (Linux __run_timers)
-    fn run(&self, now: u64) {
+    /// Run the callbacks due by jiffy `now` (Linux __run_timers); when
+    /// `wake_sync` is true (SOFT base), wake `sync_wq` immediately after
+    /// each callback clears `running = 0`.
+    fn run(&self, now: u64, wake_sync: bool) {
         let mut w = self.wheel.lock();
         for _ in 0..MAX_RUN {
             let Some(p) = w.due(now) else { break };
@@ -376,6 +391,11 @@ impl TimerBase {
             (t.func)(t);
             w = self.wheel.lock();
             w.running = 0;
+            if wake_sync {
+                drop(w);
+                self.sync_wq.wake_all();
+                w = self.wheel.lock();
+            }
         }
     }
 }
@@ -426,7 +446,7 @@ pub fn run_local() {
     };
     let now = get_ticks();
     let [hard, soft] = BASES.get(cpu);
-    hard.run(now);
+    hard.run(now, false);
     if soft.wheel.lock().any_due(now) {
         soft.wq.wake_all();
     }
@@ -441,10 +461,8 @@ fn ktimers(cpu: usize) {
         soft.wq.wait_event(|| {
             soft.wheel.lock().any_due(get_ticks()) || crate::time::hrtimer::soft_due(cpu)
         });
-        soft.run(get_ticks());
+        soft.run(get_ticks(), true);
         crate::time::hrtimer::run_soft(cpu);
-        // `del_timer_sync` / `cancel_sync` waiters look again
-        soft.wq.wake_all();
         // A scheduling point between passes: callbacks due again at
         // once cannot keep this CPU's tasks off it
         crate::task::percpu::cond_resched();
@@ -456,10 +474,16 @@ pub fn wake_ktimers(cpu: u32) {
     BASES.get(cpu)[1].wq.wake_all();
 }
 
-/// Sleep until `cond` holds, woken whenever `ktimers/N` of `cpu`
-/// finishes a pass (a SOFT callback cancelled with `cancel_sync`)
+/// Wake `del_timer_sync` / `cancel_sync` waiters on `cpu`'s SOFT base
+/// immediately after a SOFT callback clears `running = 0`.
+pub fn wake_soft_sync(cpu: u32) {
+    BASES.get(cpu)[1].sync_wq.wake_all();
+}
+
+/// Sleep until `cond` holds, woken immediately after each SOFT callback
+/// on `cpu` clears `running = 0`.
 pub fn wait_soft(cpu: u32, cond: impl FnMut() -> bool) {
-    BASES.get(cpu)[1].wq.wait_event(cond);
+    BASES.get(cpu)[1].sync_wq.wait_event(cond);
 }
 
 /// Start `ktimers/N` on every CPU with a scheduler
@@ -567,12 +591,13 @@ impl<T: Send + Sync> ArcTimer<T> {
     /// Disarm and wait for a running callback (Linux
     /// sk_stop_timer_sync); thread context, may sleep
     pub fn stop_sync(&self) -> bool {
-        let was = self.timer.del_timer_sync();
-        if was {
-            // SAFETY: as in `stop`
+        let count = self.timer.del_timer_sync_count();
+        for _ in 0..count {
+            // SAFETY: each detached pending arming held one Arc reference
+            // taken via `Arc::into_raw` when armed.
             drop(unsafe { Arc::from_raw(self.timer.data() as *const T) });
         }
-        was
+        count != 0
     }
 
     /// Armed and not yet fired (Linux timer_pending)

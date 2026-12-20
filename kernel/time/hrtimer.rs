@@ -154,10 +154,16 @@ impl HrTimer {
     }
 
     /// Its base, locked: the one `base` names once the lock is held
-    /// (Linux lock_hrtimer_base); None if it was never started
+    /// (Linux lock_hrtimer_base); None if it was never started. Spins
+    /// while `MIGRATION_BASE` indicates an in-flight base switch.
     fn lock_base(&self) -> Option<(&'static HrBase, IrqSpinlockGuard<'static, HrQueues>)> {
         loop {
-            let base = base_ref(self.base.load(Ordering::Acquire))?;
+            let p = self.base.load(Ordering::Acquire);
+            if core::ptr::eq(p, &raw const MIGRATION_BASE) {
+                core::hint::spin_loop();
+                continue;
+            }
+            let base = base_ref(p)?;
             let q = base.q.lock();
             if core::ptr::eq(self.base.load(Ordering::Acquire), base) {
                 return Some((base, q));
@@ -175,18 +181,25 @@ impl HrTimer {
         let (mut base, mut q) = self.lock_base().expect("hrtimer: no base");
         let was = q.detach(&self);
         // Linux switch_hrtimer_base: onto this CPU's base, unless its
-        // callback is running on the old one (cancel_sync waits there)
+        // callback is running on the old one (cancel_sync waits there).
+        // Publish MIGRATION_BASE while dropping the old lock so concurrent
+        // lockers spin instead of racing on `here.q` before `self.base`
+        // settles.
         if let Some(cpu) = crate::cpu::try_this_id() {
             let here = base_of(cpu, self.flags);
             let me = core::ptr::from_ref::<HrTimer>(&self).addr();
             if !core::ptr::eq(base, here) && q.running != me {
                 self.base.store(
-                    core::ptr::from_ref::<HrBase>(here).cast_mut(),
+                    core::ptr::from_ref::<HrBase>(&MIGRATION_BASE).cast_mut(),
                     Ordering::Release,
                 );
                 drop(q);
                 base = here;
                 q = here.q.lock();
+                self.base.store(
+                    core::ptr::from_ref::<HrBase>(here).cast_mut(),
+                    Ordering::Release,
+                );
             }
         }
         q.set_node(&self, HrNode { expires, clock });
@@ -204,6 +217,20 @@ impl HrTimer {
     /// running check); true if it was pending
     pub fn cancel(&self) -> bool {
         self.lock_base().is_some_and(|(_, mut q)| q.detach(self))
+    }
+
+    /// Non-blocking cancel (Linux `hrtimer_try_to_cancel`): returns `None`
+    /// if the callback is currently executing (caller must drop its own
+    /// lock and wait via `cancel_sync`), else `Some(was_pending)`.
+    pub fn try_cancel(&self) -> Option<bool> {
+        let Some((_, mut q)) = self.lock_base() else {
+            return Some(false);
+        };
+        let me = core::ptr::from_ref::<HrTimer>(self).addr();
+        if q.running == me {
+            return None;
+        }
+        Some(q.detach(self))
     }
 
     /// Stop it and wait out a running callback (Linux hrtimer_cancel);
@@ -366,8 +393,10 @@ impl HrBase {
         }
     }
 
-    /// Run the callbacks due now (Linux __hrtimer_run_queues)
-    fn run(&self) {
+    /// Run the callbacks due now (Linux __hrtimer_run_queues). When
+    /// `wake_sync` is true (SOFT base), wake `sync_wq` immediately after
+    /// each callback clears `running = 0`.
+    fn run(&self, wake_sync: bool) {
         let mut q = self.q.lock();
         for _ in 0..MAX_RUN {
             let (mono, real) = (crate::time::monotonic_ns(), crate::time::realtime_ns());
@@ -384,6 +413,12 @@ impl HrBase {
             (t.func)(t);
             q = self.q.lock();
             q.running = 0;
+            if wake_sync {
+                let cpu = base_cpu(self);
+                drop(q);
+                crate::time::timer::wake_soft_sync(cpu);
+                q = self.q.lock();
+            }
         }
     }
 
@@ -393,6 +428,10 @@ impl HrBase {
         self.q.lock().first_due(mono, real).is_some()
     }
 }
+
+/// Sentinel base stored in `HrTimer.base` during `start()` base migration
+/// (Linux `migration_base`).
+static MIGRATION_BASE: HrBase = HrBase::new();
 
 crate::percpu! {
     /// Per CPU: [HARD, SOFT]
@@ -491,7 +530,7 @@ pub fn interrupt() {
         Pin::static_ref(tick).start(now + TICK_NS, HrClock::Monotonic);
     }
     let [hard, soft] = BASES.get(cpu);
-    hard.run();
+    hard.run(false);
     // Set or cleared at every interrupt: a due timer cancelled before
     // ktimers/N ran leaves nothing to wait for
     let due = soft.due();
@@ -512,7 +551,7 @@ pub fn soft_due(cpu: u32) -> bool {
 /// context), then program the clock event with the SOFT timers counted
 /// again (Linux hrtimer_run_softirq)
 pub fn run_soft(cpu: u32) {
-    BASES.get(cpu)[1].run();
+    BASES.get(cpu)[1].run(true);
     let flags = crate::sync::local_irq_save();
     SOFT_ACTIVATED.get(cpu).store(false, Ordering::Relaxed);
     reprogram(cpu);
