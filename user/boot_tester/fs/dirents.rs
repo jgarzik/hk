@@ -11,9 +11,9 @@ use crate::helpers::{print, print_num, println};
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
-    O_CREAT, O_DIRECTORY, O_RDONLY, O_WRONLY, SEEK_SET, Stat, sys_chdir, sys_close, sys_getcwd,
-    sys_getdents64, sys_lseek, sys_mkdir, sys_open, sys_readlink, sys_rename, sys_rmdir, sys_stat,
-    sys_symlink, sys_unlink,
+    O_CREAT, O_DIRECTORY, O_RDONLY, O_WRONLY, SEEK_SET, Span, Stat, sys_chdir, sys_close,
+    sys_getcwd, sys_getdents64, sys_lseek, sys_mkdir, sys_open, sys_readlink, sys_rename,
+    sys_rmdir, sys_stat, sys_symlink, sys_unlink,
 };
 
 const EINVAL: i64 = -22;
@@ -34,8 +34,12 @@ pub fn run_tests() {
 fn check_count_u32() {
     let fd = sys_open(c"/", O_RDONLY | O_DIRECTORY, 0);
     let mut buf = [0u8; 4096];
-    let small = sys_getdents64(fd as u64, buf.as_mut_ptr(), (1 << 32) + 8);
-    let ok = sys_getdents64(fd as u64, buf.as_mut_ptr(), (1 << 32) + 4096);
+    let at = buf.as_mut_ptr();
+    // SAFETY: the kernel takes the low 32 bits of the count, no more than
+    // the buffer holds
+    let count = |n| unsafe { Span::new(at, n) };
+    let small = sys_getdents64(fd as u64, count((1 << 32) + 8));
+    let ok = sys_getdents64(fd as u64, count((1 << 32) + 4096));
     sys_close(fd as u64);
     crate::harness::verdict(
         b"GETDENTS_COUNT_U32",
@@ -81,7 +85,7 @@ fn legacy_walk(dir: &CStr, n: usize) -> Result<(), (&'static [u8], i64)> {
     let (mut dots, mut bad) = (0i64, 0i64);
     let mut buf = [0u8; 200];
     let r = loop {
-        let r = hk_syscall::sys_getdents(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let r = hk_syscall::sys_getdents(fd as u64, &mut buf);
         if r <= 0 {
             break r;
         }
@@ -135,7 +139,7 @@ fn check_utf8() {
     } else {
         let target = target.to_bytes();
         let mut buf = [0u8; 32];
-        let n = sys_readlink(link, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_readlink(link, &mut buf);
         if n != target.len() as i64 || buf[..target.len()] != *target {
             b"readlink bytes" as &[u8]
         } else if !listed(c"/tmp", &file.to_bytes()[5..]) {
@@ -196,7 +200,7 @@ fn nonutf8_ops() -> Result<(), (&'static [u8], i64)> {
         return Err((b"symlink", r));
     }
     let mut buf = [0u8; 32];
-    let n = sys_readlink(c"/tmp/n\xff/l", buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_readlink(c"/tmp/n\xff/l", &mut buf);
     if n != target.len() as i64 || buf[..target.len()] != *target {
         return Err((b"readlink bytes", n));
     }
@@ -204,7 +208,7 @@ fn nonutf8_ops() -> Result<(), (&'static [u8], i64)> {
     if r != 0 {
         return Err((b"chdir", r));
     }
-    let n = sys_getcwd(buf.as_mut_ptr(), buf.len());
+    let n = sys_getcwd(&mut buf);
     if n != 8 || buf[..8] != *b"/tmp/n\xff\0" {
         return Err((b"getcwd bytes", n));
     }
@@ -247,7 +251,7 @@ fn walk(fd: i64, bufsz: usize, f: &mut dyn FnMut(&[u8], i64)) -> i64 {
     let mut buf = [0u8; 512];
     let mut total = 0usize;
     loop {
-        let n = sys_getdents64(fd as u64, buf.as_mut_ptr(), bufsz as u64);
+        let n = sys_getdents64(fd as u64, &mut buf[..bufsz]);
         if n <= 0 {
             return if n < 0 { n } else { total as i64 };
         }
@@ -361,14 +365,14 @@ fn check_open_dir(dir: &CStr, n: usize) -> Result<(), (&'static [u8], i64)> {
 
 fn check_fd(fd: i64, dir: &CStr, n: usize) -> Result<(), (&'static [u8], i64)> {
     let mut buf = [0u8; 64];
-    let r = sys_getdents64(fd as u64, buf.as_mut_ptr(), 8);
+    let r = sys_getdents64(fd as u64, &mut buf[..8]);
     if r != EINVAL {
         return Err((b"tiny buffer", r));
     }
     let mut seen = [0u8; 512];
     full_pass(fd, n, &mut seen)?;
     // At the end: stays at the end
-    let r = sys_getdents64(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let r = sys_getdents64(fd as u64, &mut buf);
     if r != 0 {
         return Err((b"after end", r));
     }
@@ -406,7 +410,7 @@ fn check_fd(fd: i64, dir: &CStr, n: usize) -> Result<(), (&'static [u8], i64)> {
     let mut first_len = 0;
     let mut got_one = false;
     let mut b2 = [0u8; 64];
-    let r = sys_getdents64(fd as u64, b2.as_mut_ptr(), b2.len() as u64);
+    let r = sys_getdents64(fd as u64, &mut b2);
     if r > 0 {
         let reclen = u16::from_ne_bytes([b2[16], b2[17]]) as usize;
         let name = &b2[19..reclen];

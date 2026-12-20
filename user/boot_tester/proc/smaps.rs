@@ -75,13 +75,13 @@ fn shared_with_child(t: &mut T, p: u64, buf: &mut [u8]) {
     if pid == 0 {
         sys_close(go[1] as u64);
         poke(p);
-        sys_write(done[1] as u64, b"x".as_ptr(), 1);
+        sys_write(done[1] as u64, b"x");
         let mut b = 0u8;
-        sys_read(go[0] as u64, &mut b, 1);
+        sys_read(go[0] as u64, &mut b);
         sys_exit(0);
     }
     let mut b = 0u8;
-    t.eq(b"child wrote", sys_read(done[0] as u64, &mut b, 1), 1);
+    t.eq(b"child wrote", sys_read(done[0] as u64, &mut b), 1);
     let e = entry(p, buf);
     t.eq(b"shared: Rss", kb(e, b"Rss"), 8);
     t.eq(b"shared: Shared_Dirty", kb(e, b"Shared_Dirty"), 4);
@@ -140,7 +140,7 @@ fn file_page(t: &mut T, name: &CStr, buf: &mut [u8]) {
     let data = [7u8; PAGE as usize];
     t.eq(
         b"write",
-        sys_write(fd as u64, data.as_ptr(), PAGE),
+        sys_write(fd as u64, &data[..PAGE as usize]),
         PAGE as i64,
     );
     let p = sys_mmap(0, PAGE, PROT_READ, MAP_SHARED, fd as i32, 0) as u64;
@@ -174,13 +174,13 @@ fn file_page(t: &mut T, name: &CStr, buf: &mut [u8]) {
         sys_close(go[1] as u64);
         // SAFETY: the mapping fork gave the child
         unsafe { (p as *const u8).read_volatile() };
-        sys_write(done[1] as u64, b"x".as_ptr(), 1);
+        sys_write(done[1] as u64, b"x");
         let mut b = 0u8;
-        sys_read(go[0] as u64, &mut b, 1);
+        sys_read(go[0] as u64, &mut b);
         sys_exit(0);
     }
     let mut b = 0u8;
-    t.eq(b"child read", sys_read(done[0] as u64, &mut b, 1), 1);
+    t.eq(b"child read", sys_read(done[0] as u64, &mut b), 1);
     let e = entry(p, buf);
     let (c, d) = (kb(e, b"Shared_Clean"), kb(e, b"Shared_Dirty"));
     t.eq(b"Shared with child", c + d, 4);

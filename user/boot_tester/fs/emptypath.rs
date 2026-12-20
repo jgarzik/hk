@@ -35,7 +35,7 @@ pub fn run_tests() {
         return;
     }
     let fd = sys_open(F, O_CREAT | O_WRONLY, 0o600);
-    sys_write(fd as u64, b"abc".as_ptr(), 3);
+    sys_write(fd as u64, b"abc");
     sys_close(fd as u64);
     sys_symlink(c"f", S);
     report_r(b"O_EMPTYPATH_ENOENT", without_flag());
@@ -87,7 +87,7 @@ fn reopen() -> R {
     }
     check(b"reopen", r >= 0, r)?;
     let mut b = [0u8; 4];
-    let n = sys_read(r as u64, b.as_mut_ptr(), 4);
+    let n = sys_read(r as u64, &mut b);
     let fl = sys_fcntl(r as i32, F_GETFL, 0);
     sys_close(r as u64);
     check(b"read", n == 3 && &b[..3] == b"abc", n)?;
@@ -131,7 +131,7 @@ fn opath() -> R {
     check(b"O_PATH", r >= 0, r)?;
     let fl = sys_fcntl(r as i32, F_GETFL, 0);
     let mut b = [0u8; 4];
-    let n = hk_syscall::sys_readlinkat(r as i32, c"", b.as_mut_ptr(), 4);
+    let n = hk_syscall::sys_readlinkat(r as i32, c"", &mut b);
     sys_close(r as u64);
     check(b"F_GETFL", fl == i64::from(O_PATH | O_EMPTYPATH), fl)?;
     check(b"the symlink", n == 1 && b[0] == b'f', n)
@@ -142,7 +142,7 @@ fn openat2() -> R {
     let fd = opath_fd(F, false)?;
     let mut how = [0u8; 24];
     how[..8].copy_from_slice(&u64::from(O_RDONLY | O_EMPTYPATH).to_ne_bytes());
-    let r = sys_openat2(fd as i32, c"", how.as_ptr(), 24);
+    let r = sys_openat2(fd as i32, c"", &how);
     sys_close(fd as u64);
     if r >= 0 {
         sys_close(r as u64);

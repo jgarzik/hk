@@ -11,8 +11,8 @@ use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, host_mode, skip};
 use core::ffi::CStr;
 use hk_syscall::{
-    MAP_ANONYMOUS, MAP_PRIVATE, O_DIRECT, O_RDONLY, PROT_READ, PROT_WRITE, sys_close, sys_madvise,
-    sys_mincore, sys_mmap, sys_munmap, sys_open, sys_pread64,
+    MAP_ANONYMOUS, MAP_PRIVATE, O_DIRECT, O_RDONLY, PROT_READ, PROT_WRITE, Span, sys_close,
+    sys_madvise, sys_mincore, sys_mmap, sys_munmap, sys_open, sys_pread64,
 };
 
 const PAGE: usize = 4096;
@@ -70,7 +70,8 @@ fn dev(d: &BlkDev, off: i64) -> R {
 fn with_want(path: &CStr, off: i64, want: *mut u8) -> R {
     let b = sys_open(path, O_RDONLY, 0);
     check(b"open buffered", b >= 0, b)?;
-    let n = sys_pread64(b as i32, want, LEN as u64, off);
+    // SAFETY: the caller's mapping, not yet borrowed
+    let n = sys_pread64(b as i32, unsafe { Span::new(want, LEN) }, off);
     sys_close(b as u64);
     check(b"buffered read", n == LEN as i64, n)?;
     // SAFETY: the mapping holds LEN bytes and lives across the call
@@ -143,7 +144,8 @@ fn read_into(fd: i32, off: i64, want: &[u8], f: &mut Frame, p: Page) -> R {
             check(b"zero page", b == 0, i64::from(b))?;
         }
     }
-    let n = sys_pread64(fd, buf, LEN as u64, off);
+    // SAFETY: `f.buf`, whose page state a reference would not change
+    let n = sys_pread64(fd, unsafe { Span::new(buf, LEN) }, off);
     check(b"direct read", n == LEN as i64, n)?;
     check(b"canary below", intact(&f.lo, CANARY), p as i64)?;
     check(b"canary above", intact(&f.hi, CANARY), p as i64)?;

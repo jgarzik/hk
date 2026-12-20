@@ -50,11 +50,11 @@ fn test_ramfs_pages() {
     }
     let n = write_mb(fd, 8);
     let small = sys_open(c"/ramfs_small", O_CREAT | O_RDWR | O_TRUNC, 0o644);
-    let w = sys_write(small as u64, b"ok".as_ptr(), 2);
+    let w = sys_write(small as u64, b"ok");
     let mut b = [0u8; 2];
-    let r = sys_pread64(small as i32, b.as_mut_ptr(), 2, 0);
+    let r = sys_pread64(small as i32, &mut b, 0);
     let mut last = [0u8; 1];
-    let tail = sys_pread64(fd as i32, last.as_mut_ptr(), 1, (8 * MB - 1) as i64);
+    let tail = sys_pread64(fd as i32, &mut last, (8 * MB - 1) as i64);
     sys_close(fd as u64);
     sys_close(small as u64);
     sys_unlink(c"/ramfs_big");
@@ -77,7 +77,7 @@ fn write_mb(fd: i64, mb: usize) -> i64 {
     let chunk = [0x5au8; 16384];
     let mut done = 0;
     while done < mb * MB {
-        let n = sys_write(fd as u64, chunk.as_ptr(), chunk.len() as u64);
+        let n = sys_write(fd as u64, &chunk);
         if n < 0 {
             return if done == 0 { n } else { done as i64 };
         }
@@ -166,7 +166,7 @@ fn test_ramfs_full() {
         let limit = sysinfo_ram(SI_TOTALRAM) + 256 * MB as u64;
         let mut total = 0u64;
         let err = loop {
-            let n = sys_write(fd as u64, chunk.as_ptr(), chunk.len() as u64);
+            let n = sys_write(fd as u64, &chunk);
             if n <= 0 {
                 break n;
             }
@@ -273,11 +273,11 @@ fn file_check(fd: i64, w: &[u8], r: &mut [u8]) -> Result<(), (&'static [u8], i64
     if fd < 0 {
         return Err((b"open", fd));
     }
-    let n = sys_write(fd as u64, w.as_ptr(), w.len() as u64);
+    let n = sys_write(fd as u64, w);
     if n != w.len() as i64 {
         return Err((b"write", n));
     }
-    let n = sys_pread64(fd as i32, r.as_mut_ptr(), r.len() as u64, 0);
+    let n = sys_pread64(fd as i32, &mut *r, 0);
     if n != r.len() as i64 {
         return Err((b"pread", n));
     }
@@ -286,11 +286,11 @@ fn file_check(fd: i64, w: &[u8], r: &mut [u8]) -> Result<(), (&'static [u8], i64
     }
     // A read at an offset stops at end of file
     let off = 100_000;
-    let n = sys_pread64(fd as i32, r.as_mut_ptr(), r.len() as u64, off as i64);
+    let n = sys_pread64(fd as i32, &mut *r, off as i64);
     if n != (w.len() - off) as i64 || r[0] != w[off] {
         return Err((b"pread tail", n));
     }
-    let n = sys_read(fd as u64, r.as_mut_ptr(), r.len() as u64);
+    let n = sys_read(fd as u64, &mut *r);
     if n != 0 {
         return Err((b"read at eof", n));
     }
@@ -306,7 +306,7 @@ fn test_null() {
         return verdict(NAME, b"mmap", -1);
     };
     let fd = sys_open(c"/dev/null", O_RDWR, 0);
-    let n = sys_write(fd as u64, w.as_ptr(), len as u64);
+    let n = sys_write(fd as u64, &w[..len]);
     sys_close(fd as u64);
     if n == len as i64 {
         verdict(NAME, b"", 0)
@@ -331,14 +331,14 @@ fn test_pipe() {
         for (i, b) in w.iter_mut().enumerate() {
             *b = pattern(i);
         }
-        let n = sys_write(fds[1] as u64, w.as_ptr(), LEN as u64);
+        let n = sys_write(fds[1] as u64, &w[..LEN]);
         sys_exit(if n == LEN as i64 { 0 } else { 1 });
     }
     sys_close(fds[1] as u64);
     let mut buf = [0u8; 4096];
     let (mut got, mut bad) = (0usize, None);
     loop {
-        let n = sys_read(fds[0] as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(fds[0] as u64, &mut buf);
         if n <= 0 {
             break;
         }
@@ -377,7 +377,7 @@ fn test_blocked_reads() {
         let pid = sys_fork();
         if pid == 0 {
             let Some(b) = map(MB) else { sys_exit(2) };
-            let n = sys_read(pipes[i][0] as u64, b.as_mut_ptr(), MB as u64);
+            let n = sys_read(pipes[i][0] as u64, &mut b[..MB]);
             sys_exit(if n == 1 && b[0] == b'x' { 0 } else { 1 });
         }
         pids[i] = pid;
@@ -385,7 +385,7 @@ fn test_blocked_reads() {
     }
     msleep(200);
     for p in &pipes {
-        sys_write(p[1] as u64, b"x".as_ptr(), 1);
+        sys_write(p[1] as u64, b"x");
         sys_close(p[1] as u64);
     }
     let mut failed = 0;

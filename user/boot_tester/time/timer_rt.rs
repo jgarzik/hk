@@ -66,7 +66,7 @@ fn sleep_ns(ns: i64) {
 /// Read a timerfd's expiration count (or a negative errno)
 fn tfd_read(fd: i64) -> i64 {
     let mut n = 0u64;
-    let r = sys_read(fd as u64, &mut n as *mut u64 as *mut u8, 8);
+    let r = sys_read(fd as u64, &mut n);
     if r < 0 { r } else { n as i64 }
 }
 

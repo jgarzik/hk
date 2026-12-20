@@ -53,7 +53,7 @@ fn chain() -> i32 {
         }
     }
     let mut buf = [0u8; 4096];
-    if sys_getcwd(buf.as_mut_ptr(), buf.len()) != ENAMETOOLONG {
+    if sys_getcwd(&mut buf) != ENAMETOOLONG {
         return 4;
     }
     let fd = sys_open(c".", O_RDONLY | O_DIRECTORY, 0);

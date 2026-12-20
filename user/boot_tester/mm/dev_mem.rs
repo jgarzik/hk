@@ -61,8 +61,8 @@ fn full() {
         return report(b"DEV_FULL", b"open");
     }
     let mut buf = [0x5au8; 64];
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), 64);
-    let w = sys_write(fd as u64, buf.as_ptr(), 64);
+    let n = sys_read(fd as u64, &mut buf);
+    let w = sys_write(fd as u64, &buf);
     sys_close(fd as u64);
     let why: &[u8] = if n != 64 || buf.iter().any(|&b| b != 0) {
         b"read not zeros"
@@ -81,9 +81,9 @@ fn urandom() {
     }
     let mut a = [0u8; 4096];
     let mut b = [0u8; 4096];
-    let na = sys_read(fd as u64, a.as_mut_ptr(), a.len() as u64);
-    let nb = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
-    let w = sys_write(fd as u64, b"seed".as_ptr(), 4);
+    let na = sys_read(fd as u64, &mut a);
+    let nb = sys_read(fd as u64, &mut b);
+    let w = sys_write(fd as u64, b"seed");
     sys_close(fd as u64);
     let why: &[u8] = if na != 4096 || nb != 4096 {
         b"short read"
@@ -103,7 +103,7 @@ fn random() {
         return report(b"DEV_RANDOM", b"open");
     }
     let mut a = [0u8; 32];
-    let n = sys_read(fd as u64, a.as_mut_ptr(), 32);
+    let n = sys_read(fd as u64, &mut a);
     sys_close(fd as u64);
     report(
         b"DEV_RANDOM",

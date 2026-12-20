@@ -11,7 +11,7 @@
 use crate::harness::{R, check, report_r};
 use crate::helpers::{host_mode, skip};
 use hk_syscall::{
-    IoVec, MAP_ANONYMOUS, MAP_PRIVATE, O_RDONLY, PROT_READ, PROT_WRITE, sys_close, sys_mmap,
+    IoOut, MAP_ANONYMOUS, MAP_PRIVATE, O_RDONLY, PROT_READ, PROT_WRITE, Span, sys_close, sys_mmap,
     sys_munmap, sys_open, sys_preadv2,
 };
 
@@ -77,11 +77,11 @@ fn reads(buf: u64) -> R {
     for (what, flags, len, rwf, want) in cases {
         let fd = sys_open(c"/dev/sda", flags, 0);
         check(b"open sda", fd >= 0, fd)?;
-        let iov = IoVec {
-            iov_base: buf as *const u8,
-            iov_len: len as usize,
-        };
-        let n = sys_preadv2(fd as i32, &iov, 1, 0, rwf);
+        let mut iov = [IoOut::new(
+            // SAFETY: the caller's page, with no reference to it
+            unsafe { Span::new(buf as *mut u8, len as usize) },
+        )];
+        let n = sys_preadv2(fd as i32, &mut iov, 0, rwf);
         sys_close(fd as u64);
         check(what, n == want, n)?;
     }

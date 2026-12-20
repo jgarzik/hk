@@ -100,7 +100,7 @@ fn write_sysctl(path_nul: &CStr, val: &[u8]) -> bool {
     if fd < 0 {
         return false;
     }
-    let w = sys_write(fd as u64, val.as_ptr(), val.len() as u64);
+    let w = sys_write(fd as u64, val);
     let _ = sys_close(fd as u64);
     w == val.len() as i64
 }

@@ -71,7 +71,7 @@ fn read_all(path: &CStr, buf: &mut [u8]) -> i64 {
     }
     let mut off = 0usize;
     while off < buf.len() {
-        let n = sys_read(fd as u64, buf[off..].as_mut_ptr(), (buf.len() - off) as u64);
+        let n = sys_read(fd as u64, &mut buf[off..]);
         if n <= 0 {
             sys_close(fd as u64);
             return if n < 0 { n } else { off as i64 };
@@ -89,7 +89,7 @@ fn write_file(path: &CStr, data: &[u8]) -> i64 {
     }
     let mut off = 0usize;
     while off < data.len() {
-        let n = sys_write(fd as u64, data[off..].as_ptr(), (data.len() - off) as u64);
+        let n = sys_write(fd as u64, &data[off..]);
         if n <= 0 {
             sys_close(fd as u64);
             return if n < 0 { n } else { -5 };
@@ -163,7 +163,7 @@ fn test_extents() -> R {
     let mut buf = [0u8; 4096];
     let mut off = 0usize;
     while off < 65536 {
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(fd as u64, &mut buf);
         if n <= 0 {
             sys_close(fd as u64);
             return check(b"big_read", false, n);
@@ -185,7 +185,7 @@ fn test_extents() -> R {
     let dfd = sys_open(c"/tmp/ext4_ro/big.bin", O_RDONLY | O_DIRECT, 0);
     check(b"open_dio", dfd >= 0, dfd)?;
     let mut page = AlignedPage([0u8; 4096]);
-    let n = sys_pread64(dfd as i32, page.0.as_mut_ptr(), 4096, 0);
+    let n = sys_pread64(dfd as i32, &mut page.0[..4096], 0);
     sys_close(dfd as u64);
     check(b"dio_read", n == 4096, n)?;
     for (i, &b) in page.0.iter().enumerate() {
@@ -206,16 +206,16 @@ fn test_sparse() -> R {
     let fd = sys_open(c"/tmp/ext4_ro/sparse.bin", O_RDONLY, 0);
     check(b"open", fd >= 0, fd)?;
     let mut buf = [0u8; 4096];
-    let n = sys_pread64(fd as i32, buf.as_mut_ptr(), 16, 0);
+    let n = sys_pread64(fd as i32, &mut buf[..16], 0);
     check(b"head_len", n == 16, n)?;
     check(b"head_val", &buf[..16] == b"HEAD-EXT4-SPARSE", 0)?;
 
     buf.fill(0xaa);
-    let n = sys_pread64(fd as i32, buf.as_mut_ptr(), 4096, 32768);
+    let n = sys_pread64(fd as i32, &mut buf, 32768);
     check(b"hole_len", n == 4096, n)?;
     check(b"hole_zero", buf.iter().all(|&b| b == 0), 0)?;
 
-    let n = sys_pread64(fd as i32, buf.as_mut_ptr(), 16, 65536);
+    let n = sys_pread64(fd as i32, &mut buf[..16], 65536);
     sys_close(fd as u64);
     check(b"tail_len", n == 16, n)?;
     check(b"tail_val", &buf[..16] == b"TAIL-EXT4-SPARSE", 0)?;
@@ -224,12 +224,7 @@ fn test_sparse() -> R {
 
 fn test_links() -> R {
     let mut target = [0u8; 128];
-    let n = sys_readlinkat(
-        AT_FDCWD,
-        c"/tmp/ext4_ro/fast_link",
-        target.as_mut_ptr(),
-        target.len() as u64,
-    );
+    let n = sys_readlinkat(AT_FDCWD, c"/tmp/ext4_ro/fast_link", &mut target);
     check(b"fast_len", n == 9, n)?;
     check(b"fast_target", &target[..9] == b"hello.txt", 0)?;
 
@@ -239,12 +234,7 @@ fn test_links() -> R {
 
     let want_slow =
         b"sub/nested/../../../../sub/nested/../../../../sub/nested/../../../../sub/nested/deep.txt";
-    let n = sys_readlinkat(
-        AT_FDCWD,
-        c"/tmp/ext4_ro/slow_link",
-        target.as_mut_ptr(),
-        target.len() as u64,
-    );
+    let n = sys_readlinkat(AT_FDCWD, c"/tmp/ext4_ro/slow_link", &mut target);
     check(b"slow_len", n == want_slow.len() as i64, n)?;
     check(b"slow_target", &target[..want_slow.len()] == want_slow, 0)?;
 
@@ -279,7 +269,7 @@ fn test_htree() -> R {
     let mut dbuf = [0u8; 4096];
     let mut count = 0usize;
     loop {
-        let n = sys_getdents64(fd as u64, dbuf.as_mut_ptr(), dbuf.len() as u64);
+        let n = sys_getdents64(fd as u64, &mut dbuf);
         if n < 0 {
             sys_close(fd as u64);
             return check(b"getdents", false, n);
@@ -303,15 +293,15 @@ fn test_htree() -> R {
 fn test_xattr() -> R {
     let path = c"/tmp/ext4_ro/hello.txt";
     let mut val = [0u8; 64];
-    let n = sys_getxattr(path, c"user.hk", val.as_mut_ptr(), val.len());
+    let n = sys_getxattr(path, c"user.hk", &mut val);
     check(b"getxattr_len", n == 10, n)?;
     check(b"getxattr_val", &val[..10] == b"ext4-xattr", 0)?;
 
-    let n = sys_getxattr(path, c"system.data", val.as_mut_ptr(), val.len());
+    let n = sys_getxattr(path, c"system.data", &mut val);
     check(b"hide_system_data", n == EOPNOTSUPP, n)?;
 
     let mut list = [0u8; 128];
-    let n = sys_listxattr(path, list.as_mut_ptr(), list.len());
+    let n = sys_listxattr(path, &mut list);
     check(b"listxattr_ok", n > 0, n)?;
     let sl = &list[..n as usize];
     check(b"list_has_user_hk", find_subslice(sl, b"user.hk\0"), n)?;
@@ -353,7 +343,7 @@ fn test_rw_files() -> R {
     let fd = sys_open(c"/tmp/ext4_ro/hello.txt", O_RDWR, 0);
     check(b"open_inline_rw", fd >= 0, fd)?;
     let tail = [b'X'; 4100];
-    let n = sys_pwrite64(fd as i32, tail.as_ptr(), tail.len() as u64, 11);
+    let n = sys_pwrite64(fd as i32, &tail, 11);
     check(b"promote_write", n == 4100, n)?;
     check(b"promote_fsync", sys_fsync(fd as i32) == 0, 0)?;
     sys_close(fd as u64);
@@ -383,15 +373,15 @@ fn test_rw_files() -> R {
     let mut blk = [0u8; 4096];
     for step in 0..8usize {
         blk.fill((0x30 + step) as u8);
-        let na = sys_pwrite64(fa as i32, blk.as_ptr(), 4096, (step * 4096) as i64);
+        let na = sys_pwrite64(fa as i32, &blk, (step * 4096) as i64);
         check(b"frag_a_w", na == 4096, na)?;
         blk.fill((0x80 + step) as u8);
-        let nb = sys_pwrite64(fb as i32, blk.as_ptr(), 4096, (step * 4096) as i64);
+        let nb = sys_pwrite64(fb as i32, &blk, (step * 4096) as i64);
         check(b"frag_b_w", nb == 4096, nb)?;
     }
     sys_close(fb as u64);
     for step in 0..8usize {
-        let nr = sys_pread64(fa as i32, blk.as_mut_ptr(), 4096, (step * 4096) as i64);
+        let nr = sys_pread64(fa as i32, &mut blk, (step * 4096) as i64);
         check(b"frag_a_r", nr == 4096, nr)?;
         check(
             b"frag_a_v",
@@ -409,11 +399,11 @@ fn test_rw_files() -> R {
         st.st_size,
     )?;
     check(b"trunc_extend", sys_ftruncate(fa as i32, 12288) == 0, 0)?;
-    let nr = sys_pread64(fa as i32, blk.as_mut_ptr(), 4096, 4096);
+    let nr = sys_pread64(fa as i32, &mut blk, 4096);
     check(b"trunc_part_r", nr == 4096, nr)?;
     check(b"trunc_part_keep", blk[..904].iter().all(|&b| b == 0x31), 0)?;
     check(b"trunc_part_zero", blk[904..].iter().all(|&b| b == 0), 0)?;
-    let nr = sys_pread64(fa as i32, blk.as_mut_ptr(), 4096, 8192);
+    let nr = sys_pread64(fa as i32, &mut blk, 8192);
     check(
         b"trunc_ext_zero",
         nr == 4096 && blk.iter().all(|&b| b == 0),
@@ -429,10 +419,10 @@ fn test_rw_files() -> R {
     );
     check(b"open_dio_rw", dfd >= 0, dfd)?;
     let wpage = AlignedPage([0x5a; 4096]);
-    let nw = sys_pwrite64(dfd as i32, wpage.0.as_ptr(), 4096, 0);
+    let nw = sys_pwrite64(dfd as i32, &wpage.0[..4096], 0);
     check(b"dio_w", nw == 4096, nw)?;
     let mut rpage = AlignedPage([0u8; 4096]);
-    let nr = sys_pread64(dfd as i32, rpage.0.as_mut_ptr(), 4096, 0);
+    let nr = sys_pread64(dfd as i32, &mut rpage.0[..4096], 0);
     sys_close(dfd as u64);
     check(
         b"dio_r",
@@ -626,7 +616,7 @@ fn test_rw_orphan() -> R {
     let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644);
     check(b"open_orphan", fd >= 0, fd)?;
     let data = [0x42u8; 16384];
-    let n = sys_pwrite64(fd as i32, data.as_ptr(), data.len() as u64, 0);
+    let n = sys_pwrite64(fd as i32, &data, 0);
     check(b"write_orphan", n == 16384, n)?;
     check(b"fsync_orphan", sys_fsync(fd as i32) == 0, 0)?;
 
@@ -636,7 +626,7 @@ fn test_rw_orphan() -> R {
     // Unlink while open: file stays readable/writable via open fd, not freed yet.
     check(b"unlink_orphan", sys_unlink(path) == 0, 0)?;
     let mut rbuf = [0u8; 64];
-    let nr = sys_pread64(fd as i32, rbuf.as_mut_ptr(), 64, 8192);
+    let nr = sys_pread64(fd as i32, &mut rbuf, 8192);
     check(
         b"read_unlinked",
         nr == 64 && rbuf.iter().all(|&b| b == 0x42),
@@ -663,22 +653,22 @@ fn test_rw_orphan() -> R {
 fn test_rw_xattr() -> R {
     let path = c"/tmp/ext4_ro/rwdir/hlink";
     // 1. Small ibody xattr + XATTR_CREATE + XATTR_REPLACE
-    let r = sys_setxattr(path, c"user.small", b"v1".as_ptr(), 2, XATTR_CREATE);
+    let r = sys_setxattr(path, c"user.small", b"v1", XATTR_CREATE);
     check(b"set_small", r == 0, r)?;
-    let r = sys_setxattr(path, c"user.small", b"v2".as_ptr(), 2, XATTR_CREATE);
+    let r = sys_setxattr(path, c"user.small", b"v2", XATTR_CREATE);
     check(b"create_eexist", r == EEXIST, r)?;
-    let r = sys_setxattr(path, c"user.small", b"v2-rep".as_ptr(), 6, XATTR_REPLACE);
+    let r = sys_setxattr(path, c"user.small", b"v2-rep", XATTR_REPLACE);
     check(b"replace_ok", r == 0, r)?;
 
     // 2. Large external-block xattr (512 bytes overflows 256B inode ibody -> i_file_acl)
     let big = [b'Z'; 512];
-    let r = sys_setxattr(path, c"user.big", big.as_ptr(), big.len(), 0);
+    let r = sys_setxattr(path, c"user.big", &big, 0);
     check(b"set_big", r == 0, r)?;
 
     let mut out = [0u8; 600];
-    let n = sys_getxattr(path, c"user.small", out.as_mut_ptr(), out.len());
+    let n = sys_getxattr(path, c"user.small", &mut out);
     check(b"get_small", n == 6 && &out[..6] == b"v2-rep", n)?;
-    let n = sys_getxattr(path, c"user.big", out.as_mut_ptr(), out.len());
+    let n = sys_getxattr(path, c"user.big", &mut out);
     check(
         b"get_big",
         n == 512 && out[..512].iter().all(|&b| b == b'Z'),
@@ -686,7 +676,7 @@ fn test_rw_xattr() -> R {
     )?;
 
     let mut list = [0u8; 128];
-    let n = sys_listxattr(path, list.as_mut_ptr(), list.len());
+    let n = sys_listxattr(path, &mut list);
     check(
         b"list_both",
         n > 0
@@ -698,7 +688,7 @@ fn test_rw_xattr() -> R {
     // 3. Remove big xattr (frees external block) while keeping user.small for persist test.
     let r = sys_removexattr(path, c"user.big");
     check(b"rm_big", r == 0, r)?;
-    let n = sys_getxattr(path, c"user.big", out.as_mut_ptr(), out.len());
+    let n = sys_getxattr(path, c"user.big", &mut out);
     check(b"rm_big_gone", n == ENODATA, n)?;
     Ok(())
 }
@@ -733,12 +723,7 @@ fn test_rw_persist() -> R {
     let n = read_all(c"/tmp/ext4_ro/htree/entry_999", &mut buf);
     check(b"persist_htree", n == 4 && &buf[..4] == b"v999", n)?;
 
-    let n = sys_getxattr(
-        c"/tmp/ext4_ro/rwdir/hlink",
-        c"user.small",
-        buf.as_mut_ptr(),
-        buf.len(),
-    );
+    let n = sys_getxattr(c"/tmp/ext4_ro/rwdir/hlink", c"user.small", &mut buf);
     check(b"persist_xattr", n == 6 && &buf[..6] == b"v2-rep", n)?;
     Ok(())
 }
@@ -766,7 +751,7 @@ fn test_jbd2_replay() -> R {
         let mut sb = [0u8; 1024];
         check(
             b"read_sb",
-            sys_pread64(bfd as i32, sb.as_mut_ptr(), 1024, 1024) == 1024,
+            sys_pread64(bfd as i32, &mut sb, 1024) == 1024,
             0,
         )?;
         let bs = 1024u64 << u32::from_le_bytes([sb[0x18], sb[0x19], sb[0x1a], sb[0x1b]]);
@@ -785,14 +770,14 @@ fn test_jbd2_replay() -> R {
             let rel = u64::from((ino - 1) % ipg);
             let mut gd = [0u8; 64];
             let gdt_off = 4096 + g * desc_size;
-            if sys_pread64(bfd as i32, gd.as_mut_ptr(), 64, gdt_off as i64) != 64 {
+            if sys_pread64(bfd as i32, &mut gd, gdt_off as i64) != 64 {
                 return Err((b"read_gd", -5));
             }
             let itbl = u64::from(u32::from_le_bytes([gd[8], gd[9], gd[10], gd[11]]))
                 | (u64::from(u32::from_le_bytes([gd[0x28], gd[0x29], gd[0x2a], gd[0x2b]])) << 32);
             let mut raw = [0u8; 256];
             let ioff = itbl * bs + rel * inode_size;
-            if sys_pread64(bfd as i32, raw.as_mut_ptr(), 256, ioff as i64) != 256 {
+            if sys_pread64(bfd as i32, &mut raw, ioff as i64) != 256 {
                 return Err((b"read_ino", -5));
             }
             // Extent header at 0x28 (12 bytes), first leaf extent at 0x34 (12 bytes).
@@ -817,7 +802,7 @@ fn test_jbd2_replay() -> R {
         let mut jsb = [0u8; 4096];
         check(
             b"read_jsb",
-            sys_pread64(bfd as i32, jsb.as_mut_ptr(), 4096, (j0 * bs) as i64) == 4096,
+            sys_pread64(bfd as i32, &mut jsb, (j0 * bs) as i64) == 4096,
             0,
         )?;
         let jmagic = u32::from_be_bytes([jsb[0], jsb[1], jsb[2], jsb[3]]);
@@ -885,17 +870,17 @@ fn test_jbd2_replay() -> R {
         let j1_off = ((j0 + u64::from(jfirst)) * bs) as i64;
         check(
             b"w_jdesc",
-            sys_pwrite64(bfd as i32, desc.as_ptr(), 4096, j1_off) == 4096,
+            sys_pwrite64(bfd as i32, &desc, j1_off) == 4096,
             0,
         )?;
         check(
             b"w_jdata",
-            sys_pwrite64(bfd as i32, data_blk.as_ptr(), 4096, j1_off + 4096) == 4096,
+            sys_pwrite64(bfd as i32, &data_blk, j1_off + 4096) == 4096,
             0,
         )?;
         check(
             b"w_jcommit",
-            sys_pwrite64(bfd as i32, commit.as_ptr(), 4096, j1_off + 8192) == 4096,
+            sys_pwrite64(bfd as i32, &commit, j1_off + 8192) == 4096,
             0,
         )?;
 
@@ -908,7 +893,7 @@ fn test_jbd2_replay() -> R {
         }
         check(
             b"w_jsb",
-            sys_pwrite64(bfd as i32, jsb.as_ptr(), 4096, (j0 * bs) as i64) == 4096,
+            sys_pwrite64(bfd as i32, &jsb, (j0 * bs) as i64) == 4096,
             0,
         )?;
 
@@ -918,11 +903,7 @@ fn test_jbd2_replay() -> R {
         sb[0x60..0x64].copy_from_slice(&inc.to_le_bytes());
         let sb_csum = crc32c_raw(!0u32, &sb[..0x3fc]);
         sb[0x3fc..0x400].copy_from_slice(&sb_csum.to_le_bytes());
-        check(
-            b"w_sb",
-            sys_pwrite64(bfd as i32, sb.as_ptr(), 1024, 1024) == 1024,
-            0,
-        )?;
+        check(b"w_sb", sys_pwrite64(bfd as i32, &sb, 1024) == 1024, 0)?;
         check(b"fsync_vda4", sys_fsync(bfd as i32) == 0, 0)?;
         Ok(())
     })();

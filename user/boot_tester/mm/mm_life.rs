@@ -51,7 +51,7 @@ fn read_meminfo(buf: &mut [u8]) -> usize {
     }
     let mut len = 0;
     while len < buf.len() {
-        let n = sys_read(fd as u64, buf[len..].as_mut_ptr(), (buf.len() - len) as u64);
+        let n = sys_read(fd as u64, &mut buf[len..]);
         if n <= 0 {
             break;
         }
@@ -435,7 +435,7 @@ fn maps_after_exit() {
     let path = proc_path(pid, b"maps");
     let fd = sys_open(&path, O_RDONLY, 0) as i32;
     let mut buf = [0u8; 512];
-    let mut read = || sys_pread64(fd, buf.as_mut_ptr(), 512, 0);
+    let mut read = || sys_pread64(fd, &mut buf, 0);
     let live = read();
     sys_kill(pid, SIGKILL);
     let mut info = SigInfo::zeroed();
@@ -558,7 +558,7 @@ fn mremap_fixed_replace() {
 fn live_dentries() -> i64 {
     let fd = sys_open(c"/proc/sys/vm/drop_caches", 1, 0); // O_WRONLY
     if fd >= 0 {
-        hk_syscall::sys_write(fd as u64, b"2".as_ptr(), 1);
+        hk_syscall::sys_write(fd as u64, b"2");
         sys_close(fd as u64);
     }
     let mut b = [0u8; 128];
@@ -597,11 +597,7 @@ impl Slabs {
         let mut buf = [0u8; 4096];
         let mut have = 0;
         loop {
-            let n = sys_read(
-                fd as u64,
-                buf[have..].as_mut_ptr(),
-                (buf.len() - have) as u64,
-            );
+            let n = sys_read(fd as u64, &mut buf[have..]);
             if n <= 0 {
                 break;
             }

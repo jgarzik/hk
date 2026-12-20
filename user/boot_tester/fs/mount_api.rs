@@ -180,7 +180,7 @@ fn write_file(path: &CStr, data: &[u8]) -> i64 {
     if fd < 0 {
         return fd;
     }
-    let w = sys_write(fd as u64, data.as_ptr(), data.len() as u64);
+    let w = sys_write(fd as u64, data);
     sys_close(fd as u64);
     w
 }
@@ -190,7 +190,7 @@ fn read_file(path: &CStr, out: &mut [u8]) -> i64 {
     if fd < 0 {
         return fd;
     }
-    let n = sys_read(fd as u64, out.as_mut_ptr(), out.len() as u64);
+    let n = sys_read(fd as u64, &mut *out);
     sys_close(fd as u64);
     n
 }
@@ -621,7 +621,7 @@ pub fn run_tests() {
     };
     let ufile = sys_openat(ufd, c"under", (O_CREAT | O_WRONLY | O_TRUNC) as u32, 0o644);
     if ufile >= 0 {
-        sys_write(ufile as u64, b"beneath".as_ptr(), 7);
+        sys_write(ufile as u64, b"beneath");
         sys_close(ufile as u64);
     } else {
         sys_close(ufd as u64);

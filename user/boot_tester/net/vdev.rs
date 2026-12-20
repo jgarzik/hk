@@ -225,7 +225,7 @@ fn read_sysfs_u32(path_nul: &CStr) -> Option<u32> {
         return None;
     }
     let mut buf = [0u8; 32];
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_read(fd as u64, &mut buf);
     let _ = sys_close(fd as u64);
     if n <= 0 {
         return None;
@@ -482,9 +482,9 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
     let pid = sys_fork();
     if pid == 0 {
         let ok = sys_unshare(CLONE_NEWNET) == 0;
-        let _ = sys_write(p_ready[1] as u64, [u8::from(ok)].as_ptr(), 1);
+        let _ = sys_write(p_ready[1] as u64, &[u8::from(ok)]);
         let mut b = [0u8; 1];
-        if sys_read(p_go[0] as u64, b.as_mut_ptr(), 1) != 1 || b[0] != 1 {
+        if sys_read(p_go[0] as u64, &mut b) != 1 || b[0] != 1 {
             sys_exit(1);
         }
         let Some(mut nl) = Nl::open() else {
@@ -510,7 +510,7 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
         if ts < 0 || sys_bind(ts, tsa.as_ptr(), 16) != 0 || sys_listen(ts, 4) != 0 {
             sys_exit(7);
         }
-        let _ = sys_write(p_srv[1] as u64, b"R".as_ptr(), 1);
+        let _ = sys_write(p_srv[1] as u64, b"R");
 
         // Echo one UDP datagram.
         let mut ubuf = [0u8; 32];
@@ -548,7 +548,7 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
         }
         let _ = sys_sendto(acc, tbuf.as_ptr(), 13, 0, core::ptr::null(), 0);
 
-        let _ = sys_read(p_done[0] as u64, b.as_mut_ptr(), 1);
+        let _ = sys_read(p_done[0] as u64, &mut b);
         let _ = sys_close(acc as u64);
         let _ = sys_close(ts as u64);
         let _ = sys_close(us as u64);
@@ -556,7 +556,7 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
     }
 
     let mut b = [0u8; 1];
-    let nr = sys_read(p_ready[0] as u64, b.as_mut_ptr(), 1);
+    let nr = sys_read(p_ready[0] as u64, &mut b);
     t.ok(b"child netns", nr == 1 && b[0] == 1, nr);
 
     if let Some(mut nl) = Nl::open() {
@@ -579,9 +579,9 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
         } else {
             t.ok(b"get vx0", false, 0);
         }
-        let _ = sys_write(p_go[1] as u64, &[1u8] as *const u8, 1);
+        let _ = sys_write(p_go[1] as u64, &[1u8]);
 
-        let sr = sys_read(p_srv[0] as u64, b.as_mut_ptr(), 1);
+        let sr = sys_read(p_srv[0] as u64, &mut b);
         t.ok(b"child servers ready", sr == 1 && b[0] == b'R', sr);
 
         // UDP exchange across veth pair (exercises ARP resolution + IPv4 + UDP).
@@ -631,7 +631,7 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
         let _ = sys_close(tcli as u64);
 
         // Let child exit so its netns tears down, then verify vx0 disappears too.
-        let _ = sys_write(p_done[1] as u64, b"D".as_ptr(), 1);
+        let _ = sys_write(p_done[1] as u64, b"D");
         let mut st = 0i32;
         let _ = sys_wait4(pid, &mut st, 0, 0);
         t.eq(b"child exit", st as i64, 0);
@@ -647,7 +647,7 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
         }
         t.ok(b"vx0 deleted on peer netns exit", gone, 0);
     } else {
-        let _ = sys_write(p_go[1] as u64, &[0u8] as *const u8, 1);
+        let _ = sys_write(p_go[1] as u64, &[0u8]);
         let mut st = 0i32;
         let _ = sys_wait4(pid, &mut st, 0, 0);
         t.ok(b"nl open", false, 0);
@@ -943,9 +943,9 @@ fn test_move_netns(name: &'static [u8]) -> bool {
         } else {
             false
         };
-        let _ = sys_write(p_ready[1] as u64, [u8::from(ok && ok2)].as_ptr(), 1);
+        let _ = sys_write(p_ready[1] as u64, &[u8::from(ok && ok2)]);
         let mut b = [0u8; 1];
-        if sys_read(p_moved[0] as u64, b.as_mut_ptr(), 1) != 1 || b[0] != 1 {
+        if sys_read(p_moved[0] as u64, &mut b) != 1 || b[0] != 1 {
             sys_exit(1);
         }
         let Some(mut nl) = Nl::open() else {
@@ -973,7 +973,7 @@ fn test_move_netns(name: &'static [u8]) -> bool {
         if us < 0 || sys_bind(us, usa.as_ptr(), 16) != 0 {
             sys_exit(8);
         }
-        let _ = sys_write(p_srv[1] as u64, b"R".as_ptr(), 1);
+        let _ = sys_write(p_srv[1] as u64, b"R");
 
         let mut ubuf = [0u8; 32];
         let mut psa = [0u8; 16];
@@ -990,13 +990,13 @@ fn test_move_netns(name: &'static [u8]) -> bool {
             sys_exit(9);
         }
         let _ = sys_sendto(us, b"moved-ack".as_ptr(), 9, 0, psa.as_ptr(), plen);
-        let _ = sys_read(p_done[0] as u64, b.as_mut_ptr(), 1);
+        let _ = sys_read(p_done[0] as u64, &mut b);
         let _ = sys_close(us as u64);
         sys_exit(0);
     }
 
     let mut b = [0u8; 1];
-    let nr = sys_read(p_ready[0] as u64, b.as_mut_ptr(), 1);
+    let nr = sys_read(p_ready[0] as u64, &mut b);
     t.ok(b"child ready", nr == 1 && b[0] == 1, nr);
 
     if let Some(mut nl) = Nl::open() {
@@ -1072,9 +1072,9 @@ fn test_move_netns(name: &'static [u8]) -> bool {
                 )),
                 0,
             );
-            let _ = sys_write(p_moved[1] as u64, &[1u8] as *const u8, 1);
+            let _ = sys_write(p_moved[1] as u64, &[1u8]);
 
-            let sr = sys_read(p_srv[0] as u64, b.as_mut_ptr(), 1);
+            let sr = sys_read(p_srv[0] as u64, &mut b);
             t.ok(b"child srv", sr == 1 && b[0] == b'R', sr);
 
             let ucli = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
@@ -1100,17 +1100,17 @@ fn test_move_netns(name: &'static [u8]) -> bool {
             t.eq(b"del clash0", del_link_by_index(&mut nl, qc.ifindex), 0);
         } else {
             t.ok(b"get links", false, 0);
-            let _ = sys_write(p_moved[1] as u64, &[0u8] as *const u8, 1);
+            let _ = sys_write(p_moved[1] as u64, &[0u8]);
         }
         if nsfd >= 0 {
             let _ = sys_close(nsfd as u64);
         }
     } else {
-        let _ = sys_write(p_moved[1] as u64, &[0u8] as *const u8, 1);
+        let _ = sys_write(p_moved[1] as u64, &[0u8]);
         t.ok(b"nl open", false, 0);
     }
 
-    let _ = sys_write(p_done[1] as u64, b"D".as_ptr(), 1);
+    let _ = sys_write(p_done[1] as u64, b"D");
     let mut st = 0i32;
     let _ = sys_wait4(pid, &mut st, 0, 0);
     t.eq(b"child exit", st as i64, 0);
@@ -1288,7 +1288,7 @@ fn test_operstate_sysfs() {
         let fd = sys_open(c"/sys/class/net/dop0/operstate", O_RDONLY, 0);
         let mut buf = [0u8; 32];
         let n = if fd >= 0 {
-            let k = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+            let k = sys_read(fd as u64, &mut buf);
             let _ = sys_close(fd as u64);
             k
         } else {
@@ -1546,9 +1546,9 @@ fn test_create_del_edges(name: &'static [u8]) -> bool {
         if sys_unshare(CLONE_NEWNET) != 0 {
             sys_exit(2);
         }
-        let _ = sys_write(p_ready[1] as u64, b"R".as_ptr(), 1);
+        let _ = sys_write(p_ready[1] as u64, b"R");
         let mut b = [0u8; 1];
-        let _ = sys_read(p_go[0] as u64, b.as_mut_ptr(), 1);
+        let _ = sys_read(p_go[0] as u64, &mut b);
         let Some(mut cnl) = Nl::open() else {
             sys_exit(3);
         };
@@ -1569,7 +1569,7 @@ fn test_create_del_edges(name: &'static [u8]) -> bool {
     let _ = sys_close(p_ready[1] as u64);
     let _ = sys_close(p_go[0] as u64);
     let mut rb = [0u8; 1];
-    let _ = sys_read(p_ready[0] as u64, rb.as_mut_ptr(), 1);
+    let _ = sys_read(p_ready[0] as u64, &mut rb);
     let mut r_uvns = Req::new(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &ifinfo(0, 0, 0));
     r_uvns
         .attr(IFLA_IFNAME, b"uv_ns\0")
@@ -1583,7 +1583,7 @@ fn test_create_del_edges(name: &'static [u8]) -> bool {
         i64::from(get_link_by_name(&mut nl, b"uv_ns\0").err().unwrap_or(0)),
         ENODEV,
     );
-    let _ = sys_write(p_go[1] as u64, b"G".as_ptr(), 1);
+    let _ = sys_write(p_go[1] as u64, b"G");
     let mut st = 0i32;
     let _ = sys_wait4(cpid, &mut st, 0, 0);
     t.eq(b"uv_ns child ok", i64::from(st), 0);
@@ -1788,9 +1788,9 @@ fn test_move_sysfs_uevent() {
         if uev_new < 0 || sys_bind(uev_new, usa.as_ptr(), 12) != 0 {
             sys_exit(3);
         }
-        let _ = sys_write(p_ready[1] as u64, b"R".as_ptr(), 1);
+        let _ = sys_write(p_ready[1] as u64, b"R");
         let mut b = [0u8; 1];
-        let _ = sys_read(p_go[0] as u64, b.as_mut_ptr(), 1);
+        let _ = sys_read(p_go[0] as u64, &mut b);
         let mut ubuf = [0u8; 1024];
         let mut saw_add = false;
         for _ in 0..32 {
@@ -1820,7 +1820,7 @@ fn test_move_sysfs_uevent() {
     let _ = sys_close(p_ready[1] as u64);
     let _ = sys_close(p_go[0] as u64);
     let mut rb = [0u8; 1];
-    let _ = sys_read(p_ready[0] as u64, rb.as_mut_ptr(), 1);
+    let _ = sys_read(p_ready[0] as u64, &mut rb);
 
     // Move mvsys0 into child's netns keeping its name.
     let mut mv = Req::new(RTM_SETLINK, 0, &ifinfo(qm.ifindex, 0, 0));
@@ -1859,7 +1859,7 @@ fn test_move_sysfs_uevent() {
     }
     t.ok(b"old netns remove uevent", saw_remove, 0);
 
-    let _ = sys_write(p_go[1] as u64, b"G".as_ptr(), 1);
+    let _ = sys_write(p_go[1] as u64, b"G");
     let mut st = 0i32;
     let _ = sys_wait4(cpid, &mut st, 0, 0);
     t.eq(b"new netns add uevent", i64::from(st), 0);

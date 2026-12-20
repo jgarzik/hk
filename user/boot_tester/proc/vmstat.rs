@@ -56,7 +56,7 @@ fn read_disk() -> Result<bool, Why> {
             Err((b"open disk", fd))
         };
     }
-    let n = sys_pread64(fd as i32, page.0.as_mut_ptr(), 4096, 0);
+    let n = sys_pread64(fd as i32, &mut page.0[..4096], 0);
     sys_close(fd as u64);
     if n == 4096 {
         Ok(true)

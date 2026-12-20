@@ -155,7 +155,7 @@ fn open2(dfd: i32, p: &CStr, flags: u64, mode: u64, resolve: u64) -> i64 {
     b[..8].copy_from_slice(&flags.to_ne_bytes());
     b[8..16].copy_from_slice(&mode.to_ne_bytes());
     b[16..].copy_from_slice(&resolve.to_ne_bytes());
-    sys_openat2(dfd, p, b.as_ptr(), 24)
+    sys_openat2(dfd, p, &b)
 }
 
 /// open2 with RESOLVE_CACHED for O_PATH: the errno, or a descriptor

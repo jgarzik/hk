@@ -70,7 +70,7 @@ fn mlock_child(len: u64, fd: i32) -> ! {
     let t0 = now_ms();
     let r = sys_mlock(p as u64, len);
     let ms = [(now_ms() - t0) as i64];
-    sys_write(fd as u64, ms.as_ptr() as *const u8, 8);
+    sys_write(fd as u64, &ms);
     sys_exit(if r == 0 { 0 } else { 3 })
 }
 
@@ -89,7 +89,7 @@ fn killable() {
         mlock_child(len, p[1]);
     }
     let mut ms = [0i64; 1];
-    let n = sys_read(p[0] as u64, ms.as_mut_ptr() as *mut u8, 8);
+    let n = sys_read(p[0] as u64, &mut ms);
     let mut st = 0i32;
     sys_wait4(pid, &mut st, 0, 0);
     let full = ms[0];

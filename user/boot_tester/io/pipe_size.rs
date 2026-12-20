@@ -78,17 +78,17 @@ fn sizes(r: i32, w: i32) -> R {
     check(b"four pages", n == 16384, n)?;
     let page = [0x5au8; PAGE];
     for _ in 0..2 {
-        let n = sys_write(w as u64, page.as_ptr(), PAGE as u64);
+        let n = sys_write(w as u64, &page);
         check(b"fill", n == PAGE as i64, n)?;
     }
     let n = set(w, 4096);
     check(b"busy", n == EBUSY, n)?;
     let n = set(w, 8192);
     check(b"to two pages", n == 8192, n)?;
-    let n = sys_write(w as u64, page.as_ptr(), 1);
+    let n = sys_write(w as u64, &page[..1]);
     check(b"full", n == EAGAIN, n)?;
     let mut buf = [0u8; 2 * PAGE];
-    let n = sys_read(r as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_read(r as u64, &mut buf);
     check(
         b"kept",
         n == 2 * PAGE as i64 && buf.iter().all(|&b| b == 0x5a),
@@ -96,9 +96,9 @@ fn sizes(r: i32, w: i32) -> R {
     )?;
     let n = set(w, 4096);
     check(b"emptied", n == 4096, n)?;
-    let n = sys_write(w as u64, page.as_ptr(), PAGE as u64);
+    let n = sys_write(w as u64, &page);
     check(b"one page fits", n == PAGE as i64, n)?;
-    let n = sys_write(w as u64, page.as_ptr(), 1);
+    let n = sys_write(w as u64, &page[..1]);
     check(b"one page full", n == EAGAIN, n)?;
     let fd = sys_open(c"/dev/null", O_RDONLY, 0) as i32;
     let n = get(fd);

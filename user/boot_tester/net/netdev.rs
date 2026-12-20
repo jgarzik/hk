@@ -42,11 +42,7 @@ fn read_proc_net_dev(buf: &mut [u8]) -> i64 {
     }
     let mut total = 0usize;
     loop {
-        let n = sys_read(
-            fd as u64,
-            buf[total..].as_mut_ptr(),
-            (buf.len() - total) as u64,
-        );
+        let n = sys_read(fd as u64, &mut buf[total..]);
         if n <= 0 {
             break;
         }

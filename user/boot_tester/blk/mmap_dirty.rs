@@ -12,7 +12,7 @@
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev};
 use hk_syscall::{
-    IoVec, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_RDWR, PROT_READ, PROT_WRITE, sys_close,
+    IoIn, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_RDWR, PROT_READ, PROT_WRITE, Remote, sys_close,
     sys_getpid, sys_mmap, sys_mprotect, sys_munmap, sys_open, sys_pread64, sys_process_vm_writev,
     sys_pwrite64,
 };
@@ -83,14 +83,14 @@ fn mapped(b: i32, d: i32, off: u64, t: fn(u64) -> R) -> R {
     );
     check(b"buffer", buf > 0, buf)?;
     let p = buf as *mut u8;
-    let n = sys_pread64(d, p, PAGE, off as i64);
-    // SAFETY: the buffer's mapping
+    // SAFETY: the mapping just made, zeroed, used through `got` only
     let got = unsafe { core::slice::from_raw_parts_mut(p, PAGE as usize) };
+    let n = sys_pread64(d, &mut *got, off as i64);
     let (ok, first_got) = (got[..8] == *MSG, got[0]);
     for (i, x) in got.iter_mut().enumerate() {
         *x = pat(off + i as u64);
     }
-    let w = sys_pwrite64(d, p, PAGE, off as i64);
+    let w = sys_pwrite64(d, &*got, off as i64);
     sys_munmap(buf as u64, PAGE);
     check(b"direct read", n == PAGE as i64, n)?;
     check(b"on disk", ok, i64::from(first_got))?;
@@ -112,14 +112,9 @@ fn mprotect_rw(m: u64) -> R {
 
 /// process_vm_writev into this very process
 fn process_vm(m: u64) -> R {
-    let local = IoVec {
-        iov_base: MSG.as_ptr(),
-        iov_len: 8,
-    };
-    let remote = IoVec {
-        iov_base: m as *const u8,
-        iov_len: 8,
-    };
-    let w = sys_process_vm_writev(sys_getpid() as i32, &local, 1, &remote, 1, 0);
+    let local = [IoIn::new(MSG)];
+    let remote = [Remote { addr: m, len: 8 }];
+    // SAFETY: the caller's mapping, with no reference to it
+    let w = unsafe { sys_process_vm_writev(sys_getpid() as i32, &local, &remote, 0) };
     check(b"process_vm_writev", w == 8, w)
 }

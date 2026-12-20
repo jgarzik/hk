@@ -126,7 +126,7 @@ fn mapped_bytes() -> u64 {
     }
     let mut len = 0;
     while len < buf.len() {
-        let n = sys_read(fd as u64, buf[len..].as_mut_ptr(), (buf.len() - len) as u64);
+        let n = sys_read(fd as u64, &mut buf[len..]);
         if n <= 0 {
             break;
         }
@@ -360,7 +360,7 @@ fn pipe_hog() -> u64 {
             break;
         }
         let n = PIPE_DATA.len() as u64;
-        if sys_write(fds[1] as u64, PIPE_DATA.as_ptr(), n) < n as i64 {
+        if sys_write(fds[1] as u64, &PIPE_DATA[..n as usize]) < n as i64 {
             full = true;
             break;
         }
@@ -390,7 +390,7 @@ fn read_int(path: &CStr) -> i64 {
     if fd < 0 {
         return -1;
     }
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_read(fd as u64, &mut buf);
     sys_close(fd as u64);
     let mut v = -1i64;
     for &b in &buf[..n.max(0) as usize] {

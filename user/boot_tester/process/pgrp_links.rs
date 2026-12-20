@@ -102,7 +102,7 @@ extern "C" fn thread(_: u64) -> ! {
     let fd = WAKE_FD.load(Ordering::SeqCst) as u64;
     let mut b = 0u8;
     // EINTR if the group's signal lands here: sleep again
-    while sys_read(fd, &mut b, 1) != 1 {}
+    while sys_read(fd, &mut b) != 1 {}
     sys_exit(0)
 }
 
@@ -173,7 +173,7 @@ fn child() -> u32 {
     check(5, prio_pgrp(me, tid));
 
     let b = 1u8;
-    sys_write(wake[1] as u64, &b, 1);
+    sys_write(wake[1] as u64, &b);
     if !join(&raw mut CTID) {
         fails |= 0x80;
     }
@@ -210,7 +210,7 @@ fn setsid_eperm(me: i64) -> bool {
     if y == 0 {
         let mut b = 0u8;
         sys_close(hold[1] as u64);
-        sys_read(hold[0] as u64, &mut b, 1);
+        sys_read(hold[0] as u64, &mut b);
         sys_exit(0);
     }
     // Z leads a group of its own, then waits likewise
@@ -219,12 +219,12 @@ fn setsid_eperm(me: i64) -> bool {
         let mut b = 0u8;
         sys_close(hold[1] as u64);
         let r = sys_setpgid(0, 0) as u8;
-        sys_write(ready[1] as u64, &r, 1);
-        sys_read(hold[0] as u64, &mut b, 1);
+        sys_write(ready[1] as u64, &r);
+        sys_read(hold[0] as u64, &mut b);
         sys_exit(0);
     }
     let mut b = 0xffu8;
-    sys_read(ready[0] as u64, &mut b, 1);
+    sys_read(ready[0] as u64, &mut b);
     let moved =
         b == 0 && sys_setpgid(0, z as u64) == 0 && sys_getpgid(0) == z && sys_getpgrp() == z;
     let eperm = sys_setsid();

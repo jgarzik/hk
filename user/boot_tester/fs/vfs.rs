@@ -29,7 +29,7 @@ fn test_read_file() {
         print_num(fd);
 
         let mut buf = [0u8; 256];
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(fd as u64, &mut buf);
         if n < 0 {
             print(b"ERROR: read() failed: ");
             print_num(n);
@@ -37,7 +37,7 @@ fn test_read_file() {
             print(b"Read ");
             print_num(n);
             print(b" bytes: ");
-            sys_write(1, buf.as_ptr(), n as u64);
+            sys_write(1, &buf[..n as usize]);
         }
         sys_close(fd as u64);
     }
@@ -55,7 +55,7 @@ fn test_read_proc_version() {
         print_num(fd);
 
         let mut buf = [0u8; 256];
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(fd as u64, &mut buf);
         if n < 0 {
             print(b"ERROR: read() failed: ");
             print_num(n);
@@ -63,7 +63,7 @@ fn test_read_proc_version() {
             print(b"Read ");
             print_num(n);
             print(b" bytes: ");
-            sys_write(1, buf.as_ptr(), n as u64);
+            sys_write(1, &buf[..n as usize]);
         }
         sys_close(fd as u64);
     }
@@ -81,7 +81,7 @@ fn test_list_proc_dir() {
         print_num(fd);
 
         let mut buf = [0u8; 1024];
-        let n = sys_getdents64(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_getdents64(fd as u64, &mut buf);
         if n < 0 {
             print(b"ERROR: getdents64() failed: ");
             print_num(n);
@@ -121,7 +121,7 @@ fn test_list_proc_dir() {
                     if c == 0 {
                         break;
                     }
-                    sys_write(1, &c as *const u8, 1);
+                    sys_write(1, &c);
                     name_idx += 1;
                 }
 

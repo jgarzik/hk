@@ -286,7 +286,7 @@ fn timers() {
     };
     let set = sys_timerfd_settime(fd as i32, 0, &spec, core::ptr::null_mut());
     let mut exp = [0u8; 8];
-    let got = sys_read(fd as u64, exp.as_mut_ptr(), 8);
+    let got = sys_read(fd as u64, &mut exp);
     sys_close(fd as u64);
     if set != 0 || got != 8 || u64::from_ne_bytes(exp) == 0 {
         return report(n, b"timerfd fire", got);

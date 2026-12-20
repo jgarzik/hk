@@ -43,7 +43,7 @@ pub fn read_file(path: &CStr, buf: &mut [u8]) -> i64 {
     }
     let mut n = 0usize;
     loop {
-        let r = sys_read(fd as u64, buf[n..].as_mut_ptr(), (buf.len() - n) as u64);
+        let r = sys_read(fd as u64, &mut buf[n..]);
         if r <= 0 {
             break;
         }
@@ -62,7 +62,7 @@ pub fn write_file(path: &CStr, val: &[u8]) -> i64 {
     if fd < 0 {
         return fd;
     }
-    let r = sys_write(fd as u64, val.as_ptr(), val.len() as u64);
+    let r = sys_write(fd as u64, val);
     sys_close(fd as u64);
     r
 }
@@ -352,7 +352,7 @@ fn in_child(name: &'static [u8], f: fn() -> u64) {
 /// The value read through `fd` from offset 0 is `want`
 fn fd_reads(fd: i64, want: &[u8]) -> bool {
     let mut buf = [0u8; 32];
-    let n = sys_pread64(fd as i32, buf.as_mut_ptr(), buf.len() as u64, 0);
+    let n = sys_pread64(fd as i32, &mut buf, 0);
     n >= 0 && &buf[..n as usize] == want
 }
 
@@ -370,7 +370,7 @@ fn test_netns_bind() {
         if a < 0 || fd < 0 || dir < 0 {
             return 10;
         }
-        if sys_pwrite64(fd as i32, b"3".as_ptr(), 1, 0) != 1 {
+        if sys_pwrite64(fd as i32, b"3", 0) != 1 {
             return 11;
         }
         if sys_unshare(CLONE_NEWNET) != 0 {
@@ -380,7 +380,7 @@ fn test_netns_bind() {
         if !reads(SYN, b"6\n") || !fd_reads(fd, b"3\n") {
             return 13;
         }
-        if sys_pwrite64(fd as i32, b"4".as_ptr(), 1, 0) != 1 || !reads(SYN, b"6\n") {
+        if sys_pwrite64(fd as i32, b"4", 0) != 1 || !reads(SYN, b"6\n") {
             return 14;
         }
         let f = sys_openat(dir as i32, c"tcp_syn_retries", O_RDONLY, 0);
@@ -422,7 +422,7 @@ fn test_netns_init_only() {
         if read_file(SOMAX, &mut buf) <= 0 {
             return 12;
         }
-        if sys_pread64(fd as i32, buf.as_mut_ptr(), buf.len() as u64, 0) <= 0 {
+        if sys_pread64(fd as i32, &mut buf, 0) <= 0 {
             return 13;
         }
         // Back in the initial namespace the path finds tcp_mem again
@@ -492,10 +492,10 @@ fn test_perm_call() {
             return 12;
         }
         let mut buf = [0u8; 8];
-        if sys_pread64(r as i32, buf.as_mut_ptr(), buf.len() as u64, 0) != EPERM {
+        if sys_pread64(r as i32, &mut buf, 0) != EPERM {
             return 13;
         }
-        if sys_pwrite64(w as i32, b"6".as_ptr(), 1, 0) != EPERM {
+        if sys_pwrite64(w as i32, b"6", 0) != EPERM {
             return 14;
         }
         0

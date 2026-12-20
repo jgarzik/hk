@@ -13,7 +13,7 @@ use crate::harness::{R, check, report_r};
 use crate::helpers::{find_blkdev, swap_off, swap_on};
 use crate::mm::fork_mm::{join, spawn_thread};
 use hk_syscall::{
-    IoVec, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, O_RDONLY, PROT_READ, PROT_WRITE, sys_close,
+    IoOut, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, O_RDONLY, PROT_READ, PROT_WRITE, Span, sys_close,
     sys_exit, sys_fork, sys_madvise, sys_mmap, sys_munmap, sys_open, sys_preadv, sys_sched_yield,
     sys_wait4,
 };
@@ -75,10 +75,12 @@ fn anon(len: usize) -> u64 {
 }
 
 /// The iovecs of the pages of `buf`, `PART` bytes each
-fn iovs(buf: u64) -> [IoVec; PAGES] {
-    core::array::from_fn(|i| IoVec {
-        iov_base: (buf + (i * PAGE) as u64) as *const u8,
-        iov_len: PART,
+fn iovs(buf: u64) -> [IoOut<'static>; PAGES] {
+    core::array::from_fn(|i| {
+        let at = (buf + (i * PAGE) as u64) as *mut u8;
+        // SAFETY: the test's buffer, read by address alone; what is
+        // unmapped meanwhile the kernel refuses
+        IoOut::new(unsafe { Span::new(at, PART) })
     })
 }
 
@@ -113,8 +115,8 @@ extern "C" fn reader(_: u64) -> ! {
     for k in 0..ROUNDS {
         let buf = BUF.load(Ordering::Acquire);
         let off = off_of(k);
-        let v = iovs(buf);
-        let n = sys_preadv(fd, v.as_ptr(), PAGES as i32, off as i64);
+        let mut v = iovs(buf);
+        let n = sys_preadv(fd, &mut v, off as i64);
         let faulted = MAY_FAULT.load(Ordering::Relaxed) != 0;
         // Unmapped under it: EFAULT, or as much as was read (Linux may
         // count part of a sector)
@@ -236,8 +238,8 @@ fn munmap_race(fd: i32) -> R {
             0,
         );
     });
-    let v = iovs(buf);
-    let n = sys_preadv(fd, v.as_ptr(), PAGES as i32, off_of(0) as i64);
+    let mut v = iovs(buf);
+    let n = sys_preadv(fd, &mut v, off_of(0) as i64);
     let bad = mismatch(buf, off_of(0));
     sys_munmap(buf, LEN as u64);
     r?;

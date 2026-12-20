@@ -15,7 +15,7 @@ use crate::process::preempt::ncpus_allowed;
 use core::ffi::CStr;
 use hk_syscall::{
     MADV_COLD, MADV_PAGEOUT, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_FIXED, MREMAP_MAYMOVE,
-    O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, PR_SET_IO_FLUSHER, PROT_READ, PROT_WRITE, sys_close,
+    O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, PR_SET_IO_FLUSHER, PROT_READ, PROT_WRITE, Span, sys_close,
     sys_exit, sys_fork, sys_ftruncate, sys_madvise, sys_mkdir, sys_mmap, sys_mount, sys_mprotect,
     sys_mremap, sys_munmap, sys_open, sys_prctl, sys_read, sys_rmdir, sys_umount2, sys_unlink,
     sys_wait4,
@@ -270,7 +270,7 @@ fn proc_swaps_check() {
     let fd = sys_open(c"/proc/swaps", O_RDONLY, 0);
     let mut b = [0u8; 512];
     let n = if fd >= 0 {
-        let r = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
+        let r = sys_read(fd as u64, &mut b);
         sys_close(fd as u64);
         r.max(0) as usize
     } else {
@@ -293,7 +293,10 @@ fn read_through(path: &CStr) -> i64 {
     }
     let mut total = 0;
     loop {
-        let n = sys_read(fd as u64, buf as *mut u8, MIB);
+        // SAFETY: the test's own mapping, with no reference to it
+        let n = sys_read(fd as u64, unsafe {
+            Span::new(buf as *mut u8, MIB as usize)
+        });
         if n <= 0 {
             break;
         }

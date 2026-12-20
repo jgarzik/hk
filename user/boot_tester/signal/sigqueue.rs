@@ -411,8 +411,8 @@ fn test_signalfd_info() {
     sys_kill(sys_getpid(), SIGUSR1);
     let mut a = [0u8; 128];
     let mut b = [0u8; 128];
-    let ra = sys_read(fd as u64, a.as_mut_ptr(), 128);
-    let rb = sys_read(fd as u64, b.as_mut_ptr(), 128);
+    let ra = sys_read(fd as u64, &mut a);
+    let rb = sys_read(fd as u64, &mut b);
     sys_close(fd as u64);
     setmask(old);
     // ssi_signo 0, ssi_code 8, ssi_pid 12, ssi_uid 16, ssi_int 44,
@@ -506,7 +506,7 @@ fn test_mq_info() {
     };
     let n = sys_mq_notify(fd, &sev);
     let msg = *b"hi";
-    let snd = sys_mq_timedsend(fd, msg.as_ptr(), 2, 0, core::ptr::null());
+    let snd = sys_mq_timedsend(fd, &msg, 0, core::ptr::null());
     let mut info = SigInfo::zeroed();
     let r = wait_sig(bit(SIGRT), 1, &mut info);
     setmask(old);
@@ -1010,9 +1010,9 @@ fn sigcont_pipe() -> [i32; 2] {
 /// the write (Linux pipe_write -> kill_fasync), then the byte is taken
 fn poke(p: &[i32; 2]) {
     let b = [0u8];
-    hk_syscall::sys_write(p[1] as u64, b.as_ptr(), 1);
+    hk_syscall::sys_write(p[1] as u64, &b[..1]);
     let mut r = [0u8];
-    sys_read(p[0] as u64, r.as_mut_ptr(), 1);
+    sys_read(p[0] as u64, &mut r[..1]);
 }
 
 /// SIGTSTP (blocked) from a 5 ms interval timer, flushed by the SIGCONT
@@ -1163,7 +1163,7 @@ fn test_pdeath() {
         if b == 0 {
             hk_syscall::sys_prctl(PR_SET_PDEATHSIG, SIGUSR1 as u64, 0, 0, 0);
             let pid = (sys_getpid() as u32).to_ne_bytes();
-            hk_syscall::sys_write(fds[1] as u64, pid.as_ptr(), 4);
+            hk_syscall::sys_write(fds[1] as u64, &pid[..4]);
             let mut info = SigInfo::zeroed();
             let r = wait_sig(bit(SIGUSR1), 10, &mut info);
             let parent = hk_syscall::sys_getppid();
@@ -1172,14 +1172,14 @@ fn test_pdeath() {
         }
         // Exit once the grandchild has set its pdeath signal
         let mut buf = [0u8; 4];
-        hk_syscall::sys_read(fds[0] as u64, buf.as_mut_ptr(), 4);
-        hk_syscall::sys_write(fds[1] as u64, buf.as_ptr(), 4);
+        hk_syscall::sys_read(fds[0] as u64, &mut buf);
+        hk_syscall::sys_write(fds[1] as u64, &buf);
         sys_exit(0);
     }
     let mut st = 0i32;
     sys_wait4(a, &mut st, 0, 0);
     let mut buf = [0u8; 4];
-    hk_syscall::sys_read(fds[0] as u64, buf.as_mut_ptr(), 4);
+    hk_syscall::sys_read(fds[0] as u64, &mut buf);
     let b = i64::from(u32::from_ne_bytes(buf));
     let mut sb = -1i32;
     let w = sys_wait4(b, &mut sb, 0, 0);
@@ -1328,13 +1328,13 @@ fn test_exit_signal_reparent() {
     if p == 0 {
         let c = usr1_child(300);
         let b = (c as u32).to_ne_bytes();
-        hk_syscall::sys_write(fds[1] as u64, b.as_ptr(), 4);
+        hk_syscall::sys_write(fds[1] as u64, &b[..4]);
         sys_exit(0);
     }
     let mut st = 0i32;
     sys_wait4(p, &mut st, 0, 0);
     let mut buf = [0u8; 4];
-    hk_syscall::sys_read(fds[0] as u64, buf.as_mut_ptr(), 4);
+    hk_syscall::sys_read(fds[0] as u64, &mut buf);
     let c = i64::from(u32::from_ne_bytes(buf));
     // SIGCHLDs of others may come first: wait for the child's
     let mut got = 0i64;
@@ -1368,7 +1368,7 @@ static mut TRACED_CTID: u32 = 0;
 /// Block in read() on `fd`, then exit the thread
 extern "C" fn read_exit(fd: u64) -> ! {
     let mut b = [0u8; 1];
-    sys_read(fd, b.as_mut_ptr(), 1);
+    sys_read(fd, &mut b);
     sys_exit(0)
 }
 
@@ -1405,7 +1405,7 @@ fn exit_signal_traced() -> i32 {
     let c = hk_syscall::sys_clone(SIGUSR1 as u64, 0, 0, 0, 0);
     if c == 0 {
         let mut b = [0u8; 1];
-        sys_read(seized[0] as u64, b.as_mut_ptr(), 1);
+        sys_read(seized[0] as u64, &mut b);
         // SAFETY: a stack of our own (this process's copy) for the thread
         let top = unsafe { (&raw mut TRACED_STACK as *mut u8).add(16384) as u64 };
         // SAFETY: read_exit only reads a pipe and exits
@@ -1422,10 +1422,10 @@ fn exit_signal_traced() -> i32 {
         sys_kill(c, 9);
         return 1 << 6;
     }
-    hk_syscall::sys_write(seized[1] as u64, b"x".as_ptr(), 1);
+    hk_syscall::sys_write(seized[1] as u64, b"x");
     let mut i = SigInfo::zeroed();
     let first = wait_sig(bit(SIGCHLD) | bit(SIGUSR1), 5, &mut i);
-    hk_syscall::sys_write(go[1] as u64, b"x".as_ptr(), 1);
+    hk_syscall::sys_write(go[1] as u64, b"x");
     let mut i2 = SigInfo::zeroed();
     let second = wait_sig(bit(SIGCHLD) | bit(SIGUSR1), 5, &mut i2);
     let mut st = 0i32;
@@ -1688,20 +1688,20 @@ fn test_reparent_traced_zombie() {
             let g = sys_fork();
             if g == 0 {
                 let mut b = [0u8; 1];
-                sys_read(go[0] as u64, b.as_mut_ptr(), 1);
+                sys_read(go[0] as u64, &mut b);
                 sys_exit(5);
             }
-            hk_syscall::sys_write(up[1] as u64, (&g as *const i64).cast(), 8);
+            hk_syscall::sys_write(up[1] as u64, &g);
             let mut b = [0u8; 1];
-            sys_read(cgo[0] as u64, b.as_mut_ptr(), 1);
+            sys_read(cgo[0] as u64, &mut b);
             sys_exit(0);
         }
         let mut g = 0i64;
-        sys_read(up[0] as u64, (&mut g as *mut i64).cast(), 8);
+        sys_read(up[0] as u64, &mut g);
         if hk_syscall::sys_ptrace(PTRACE_SEIZE, g, 0, 0) != 0 {
             hk_syscall::sys_exit_group(1);
         }
-        hk_syscall::sys_write(go[1] as u64, b"x".as_ptr(), 1);
+        hk_syscall::sys_write(go[1] as u64, b"x");
         let t0 = crate::net::sk::now_ms();
         while stat_state(g) != b'Z' {
             if crate::net::sk::now_ms() - t0 > 5000 {
@@ -1712,7 +1712,7 @@ fn test_reparent_traced_zombie() {
         // The tracee's exit notice
         let mut i = SigInfo::zeroed();
         wait_sig(bit(SIGCHLD), 1, &mut i);
-        hk_syscall::sys_write(cgo[1] as u64, b"x".as_ptr(), 1);
+        hk_syscall::sys_write(cgo[1] as u64, b"x");
         let mut st = 0i32;
         sys_wait4(c, &mut st, 0, 0);
         let mut i = SigInfo::zeroed();

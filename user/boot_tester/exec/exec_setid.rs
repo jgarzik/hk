@@ -375,7 +375,7 @@ fn ptrace_priv_preserves() -> i32 {
             sys_exit(91);
         }
         let mut b = [0u8; 1];
-        let _ = sys_read(p[0] as u64, b.as_mut_ptr(), 1);
+        let _ = sys_read(p[0] as u64, &mut b);
         sys_close(p[0] as u64);
         exec_mode(SUID, c"idroot");
     }
@@ -399,7 +399,7 @@ fn ptrace_priv_preserves() -> i32 {
         sys_close(p[1] as u64);
         return 93;
     }
-    let _ = sys_write(p[1] as u64, b"x".as_ptr(), 1);
+    let _ = sys_write(p[1] as u64, b"x");
     sys_close(p[1] as u64);
     if sys_ptrace(PTRACE_CONT, pid, 0, 0) != 0 {
         return 94;
@@ -465,12 +465,12 @@ fn copy_exe(path: &CStr, mode: u32, uid: u32, gid: u32) -> bool {
     let mut buf = [0u8; 4096];
     let mut ok = true;
     loop {
-        let n = sys_read(src as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(src as u64, &mut buf);
         if n <= 0 {
             ok &= n == 0;
             break;
         }
-        ok &= sys_write(dst as u64, buf.as_ptr(), n as u64) == n;
+        ok &= sys_write(dst as u64, &buf[..n as usize]) == n;
     }
     sys_close(src as u64);
     sys_close(dst as u64);
@@ -484,7 +484,7 @@ fn write_script() -> bool {
         return false;
     }
     let body = b"#!/bin/boot_tester2 idplain\n";
-    let ok = sys_write(fd as u64, body.as_ptr(), body.len() as u64) == body.len() as i64;
+    let ok = sys_write(fd as u64, body) == body.len() as i64;
     sys_close(fd as u64);
     ok
 }

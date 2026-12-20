@@ -52,7 +52,7 @@ fn fmt_num(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
 /// readlink("/proc/self/fd/<fd>") into `out`; length or -errno
 fn fd_link(fd: i64, out: &mut [u8; 64]) -> i64 {
     let path: Path = Path::new().add(b"/proc/self/fd/").add(fd);
-    sys_readlink(&path, out.as_mut_ptr(), out.len() as u64)
+    sys_readlink(&path, &mut *out)
 }
 
 /// The anonymous files under test, with their expected link targets

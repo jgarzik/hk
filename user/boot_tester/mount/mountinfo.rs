@@ -50,7 +50,7 @@ fn slurp(path: &CStr, buf: &mut [u8]) -> usize {
     }
     let mut n = 0;
     while n < buf.len() {
-        let r = sys_read(fd as u64, buf[n..].as_mut_ptr(), (buf.len() - n) as u64);
+        let r = sys_read(fd as u64, &mut buf[n..]);
         if r <= 0 {
             break;
         }
@@ -152,7 +152,7 @@ fn check_mountinfo(id: u64) -> R {
     check(b"type source", tail.starts_with(b"ramfs none rw"), 0)?;
     // /proc/mounts is a link to self/mounts, which lists it too
     let mut l = [0u8; 32];
-    let r = sys_readlink(c"/proc/mounts", l.as_mut_ptr(), l.len() as u64);
+    let r = sys_readlink(c"/proc/mounts", &mut l);
     check(
         b"/proc/mounts link",
         r == 11 && l[..11] == *b"self/mounts",
@@ -216,7 +216,7 @@ pub fn octal(s: &[u8]) -> Option<u64> {
 fn check_fdinfo(id: u64) -> R {
     let fd = sys_open(c"/tmp/mi/f", O_CREAT | O_RDWR | O_CLOEXEC, 0o644);
     check(b"open", fd >= 0, fd)?;
-    sys_write(fd as u64, b"hello".as_ptr(), 5);
+    sys_write(fd as u64, b"hello");
     let path: Path = Path::new().add(b"/proc/self/fdinfo/").add(fd);
     let mut buf = [0u8; 512];
     let n = slurp(&path, &mut buf);
@@ -249,12 +249,12 @@ fn check_kthread_root() -> R {
         let mut want = [b'/'; 64];
         let mut wn = 1;
         if !linux_at_least(7, 3) {
-            let r = sys_readlink(&proc_path(1, link), want.as_mut_ptr(), want.len() as u64);
+            let r = sys_readlink(&proc_path(1, link), &mut want);
             check(b"pid 1", r > 0, r)?;
             wn = r as usize;
         }
         let mut b = [0u8; 64];
-        let r = sys_readlink(&proc_path(pid, link), b.as_mut_ptr(), b.len() as u64);
+        let r = sys_readlink(&proc_path(pid, link), &mut b);
         check(link, r == wn as i64 && b[..wn] == want[..wn], r)?;
     }
     Ok(())
@@ -285,8 +285,8 @@ fn is_kthread(pid: u32) -> bool {
 fn check_cwd_root() -> R {
     check(b"chdir", sys_chdir(c"/tmp/mi") == 0, -1)?;
     let mut b = [0u8; 64];
-    let r = sys_readlink(c"/proc/self/cwd", b.as_mut_ptr(), b.len() as u64);
+    let r = sys_readlink(c"/proc/self/cwd", &mut b);
     check(b"cwd", r == 7 && b[..7] == *b"/tmp/mi", r)?;
-    let r = sys_readlink(c"/proc/self/root", b.as_mut_ptr(), b.len() as u64);
+    let r = sys_readlink(c"/proc/self/root", &mut b);
     check(b"root", r == 1 && b[0] == b'/', r)
 }

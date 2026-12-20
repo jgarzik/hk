@@ -199,7 +199,7 @@ fn test_setown_session_pid() {
             // C: a group of its own in P's session, then its pid out
             sys_setpgid(0, 0);
             let me = sys_getpid() as i32;
-            sys_write(ready[1] as u64, (&me as *const i32).cast(), 4);
+            sys_write(ready[1] as u64, &me);
             loop {
                 sys_pause();
             }
@@ -207,7 +207,7 @@ fn test_setown_session_pid() {
         sys_exit(0);
     }
     let mut c = 0i32;
-    let got = sys_read(ready[0] as u64, (&mut c as *mut i32).cast(), 4);
+    let got = sys_read(ready[0] as u64, &mut c);
     let mut st = 0;
     sys_wait4(p, &mut st, 0, 0);
     sys_close(ready[0] as u64);

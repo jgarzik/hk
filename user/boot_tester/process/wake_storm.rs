@@ -126,18 +126,18 @@ fn test_pipe_storm() {
     if pid == 0 {
         let mut c = [0u8; 1];
         for _ in 0..n {
-            if sys_read(a[0] as u64, c.as_mut_ptr(), 1) != 1 {
+            if sys_read(a[0] as u64, &mut c) != 1 {
                 sys_exit(1);
             }
-            sys_write(b[1] as u64, c.as_ptr(), 1);
+            sys_write(b[1] as u64, &c);
         }
         sys_exit(0);
     }
     let mut c = [7u8; 1];
     let mut good = 0;
     for _ in 0..n {
-        sys_write(a[1] as u64, c.as_ptr(), 1);
-        if sys_read(b[0] as u64, c.as_mut_ptr(), 1) == 1 {
+        sys_write(a[1] as u64, &c);
+        if sys_read(b[0] as u64, &mut c) == 1 {
             good += 1;
         }
     }

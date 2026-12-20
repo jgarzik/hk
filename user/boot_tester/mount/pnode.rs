@@ -186,7 +186,7 @@ fn read_info(file: &CStr, buf: &mut [u8]) -> usize {
     let fd = sys_open(file, O_RDONLY, 0);
     let mut n = 0usize;
     while fd >= 0 && n < buf.len() {
-        let r = sys_read(fd as u64, buf[n..].as_mut_ptr(), (buf.len() - n) as u64);
+        let r = sys_read(fd as u64, &mut buf[n..]);
         if r <= 0 {
             break;
         }
@@ -606,20 +606,20 @@ fn propagate_from() -> R {
         let pid = sys_fork();
         if pid == 0 {
             let ok = sys_chroot(c"/tmp/pf/vis") == 0;
-            sys_write(ready[1] as u64, [ok as u8].as_ptr(), 1);
+            sys_write(ready[1] as u64, &[ok as u8]);
             let mut b = [0u8; 1];
-            sys_read(go[0] as u64, b.as_mut_ptr(), 1);
+            sys_read(go[0] as u64, &mut b);
             sys_exit(0);
         }
         let mut b = [0u8; 1];
-        sys_read(ready[0] as u64, b.as_mut_ptr(), 1);
+        sys_read(ready[0] as u64, &mut b);
         let file = mountinfo_of(pid);
         let (zm, zp, zs) = (
             opt_in(&file, b"/z", b"master"),
             opt_in(&file, b"/z", b"propagate_from"),
             opt_in(&file, b"/x", b"shared"),
         );
-        sys_write(go[1] as u64, b"g".as_ptr(), 1);
+        sys_write(go[1] as u64, b"g");
         let mut ws = 0i32;
         sys_wait4(pid, &mut ws, 0, 0);
         for fd in [ready[0], ready[1], go[0], go[1]] {

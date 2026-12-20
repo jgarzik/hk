@@ -123,7 +123,7 @@ fn test_poll_pipe_readable() {
 
     // Write data to pipe to make it readable
     let data = b"x";
-    let wret = sys_write(pipefd[1] as u64, data.as_ptr(), 1);
+    let wret = sys_write(pipefd[1] as u64, &data[..1]);
     if wret != 1 {
         fail_num(b"POLL_PIPE_READ:FAIL write returned ", wret);
         sys_close(pipefd[0] as u64);
@@ -231,7 +231,7 @@ fn test_select_pipe_readable() {
 
     // Write data to pipe
     let data = b"y";
-    let wret = sys_write(pipefd[1] as u64, data.as_ptr(), 1);
+    let wret = sys_write(pipefd[1] as u64, &data[..1]);
     if wret != 1 {
         fail_num(b"SELECT_PIPE_READ:FAIL write returned ", wret);
         sys_close(pipefd[0] as u64);
@@ -323,7 +323,7 @@ fn test_ppoll_null_sigmask() {
     }
 
     let data = b"z";
-    sys_write(pipefd[1] as u64, data.as_ptr(), 1);
+    sys_write(pipefd[1] as u64, &data[..1]);
 
     // ppoll with timeout=0 and NULL sigmask
     let mut fds = [PollFd::new(pipefd[0], POLLIN)];
@@ -387,7 +387,7 @@ fn test_pselect6_null_sigmask() {
     }
 
     let data = b"w";
-    let w1 = sys_write(pipefd[1] as u64, data.as_ptr(), 1);
+    let w1 = sys_write(pipefd[1] as u64, &data[..1]);
     if w1 != 1 {
         fail_num(b"PSELECT6_NULL_SIGMASK:FAIL write1 returned ", w1);
         sys_close(pipefd[0] as u64);
@@ -397,7 +397,7 @@ fn test_pselect6_null_sigmask() {
 
     // Drain the pipe to verify we can read
     let mut buf = [0u8; 1];
-    let r1 = sys_read(pipefd[0] as u64, buf.as_mut_ptr(), 1);
+    let r1 = sys_read(pipefd[0] as u64, &mut buf);
     if r1 != 1 {
         fail_num(b"PSELECT6_NULL_SIGMASK:FAIL read returned ", r1);
         sys_close(pipefd[0] as u64);
@@ -406,7 +406,7 @@ fn test_pselect6_null_sigmask() {
     }
 
     // Write again for the actual test
-    let w2 = sys_write(pipefd[1] as u64, data.as_ptr(), 1);
+    let w2 = sys_write(pipefd[1] as u64, &data[..1]);
     if w2 != 1 {
         fail_num(b"PSELECT6_NULL_SIGMASK:FAIL write2 returned ", w2);
         sys_close(pipefd[0] as u64);

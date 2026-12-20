@@ -326,6 +326,13 @@ struct InputEvent {
     code: u16,
     value: i32,
 }
+hk_syscall::pod!(InputEvent {
+    tv_sec,
+    tv_usec,
+    type_,
+    code,
+    value
+});
 
 const KD_GRAPHICS: i32 = 0x01;
 const VT_AUTO: u8 = 0x00;
@@ -566,7 +573,7 @@ fn test_vt_ioctls_p1() -> R {
     )?;
 
     let msg = b"hello\tVT\r\nline2\x08!\n";
-    let wn = sys_write(fd2 as u64, msg.as_ptr(), msg.len() as u64);
+    let wn = sys_write(fd2 as u64, msg);
     check(b"tty2_write", wn == msg.len() as i64, wn)?;
 
     // While tty2 is open, VT_GETSTATE bit 2 must be set and VT_OPENQRY >= 3
@@ -591,7 +598,7 @@ fn test_vt_ioctls_p1() -> R {
 }
 
 fn write_all(fd: i64, data: &[u8]) -> R {
-    let n = sys_write(fd as u64, data.as_ptr(), data.len() as u64);
+    let n = sys_write(fd as u64, data);
     check(b"vt_write_all", n == data.len() as i64, n)
 }
 
@@ -605,7 +612,7 @@ fn read_vcsa_cell(
     let r = sys_lseek(fd as i32, off as i64, SEEK_SET);
     check(b"vcsa_seek", r == off as i64, r)?;
     let mut b = [0u8; 2];
-    let n = sys_read(fd as u64, b.as_mut_ptr(), 2);
+    let n = sys_read(fd as u64, &mut b);
     check(b"vcsa_read", n == 2, n)?;
     Ok((b[0], b[1]))
 }
@@ -614,7 +621,7 @@ fn read_vcsa_hdr(fd: i64) -> Result<[u8; 4], (&'static [u8], i64)> {
     let r = sys_lseek(fd as i32, 0, SEEK_SET);
     check(b"vcsa_hdr_seek", r == 0, r)?;
     let mut h = [0u8; 4];
-    let n = sys_read(fd as u64, h.as_mut_ptr(), 4);
+    let n = sys_read(fd as u64, &mut h);
     check(b"vcsa_hdr_read", n == 4, n)?;
     Ok(h)
 }
@@ -629,7 +636,7 @@ fn read_vcsu_cell(
     let r = sys_lseek(fd as i32, off as i64, SEEK_SET);
     check(b"vcsu_seek", r == off as i64, r)?;
     let mut b = [0u8; 4];
-    let n = sys_read(fd as u64, b.as_mut_ptr(), 4);
+    let n = sys_read(fd as u64, &mut b);
     check(b"vcsu_read", n == 4, n)?;
     Ok(u32::from_le_bytes(b))
 }
@@ -641,7 +648,7 @@ fn read_tty_resp(fd: i64, dst: &mut [u8]) -> usize {
         tv_nsec: 10_000_000,
     };
     for _ in 0..50 {
-        let n = sys_read(fd as u64, dst[got..].as_mut_ptr(), (dst.len() - got) as u64);
+        let n = sys_read(fd as u64, &mut dst[got..]);
         if n > 0 {
             got += n as usize;
             if got >= dst.len() || dst[..got].contains(&b'R') || dst[..got].contains(&b'c') {
@@ -830,7 +837,7 @@ fn test_vt_esc() -> R {
         let r = sys_lseek(fda as i32, off as i64, SEEK_SET);
         check(b"vcsa_w_seek", r == off as i64, r)?;
         let pair = [b'Q', 0x2f];
-        let wn = sys_write(fda as u64, pair.as_ptr(), 2);
+        let wn = sys_write(fda as u64, &pair[..2]);
         check(b"vcsa_write", wn == 2, wn)?;
         check(
             b"vcsa_w_readback",
@@ -851,7 +858,7 @@ fn test_vt_esc() -> R {
 fn read_tty0_active(fd: i64, buf: &mut [u8; 16]) -> Result<usize, (&'static [u8], i64)> {
     let r = sys_lseek(fd as i32, 0, SEEK_SET);
     check(b"active_seek", r == 0, r)?;
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_read(fd as u64, &mut *buf);
     check(b"active_read", n > 0, n)?;
     Ok(n as usize)
 }
@@ -1192,11 +1199,7 @@ fn wait_snd_tone<F: Fn(i32) -> bool>(ufd: i32, timeout_ms: i32, pred: F) -> Opti
         if pr > 0 && (pfd.revents & POLLIN) != 0 {
             let mut ev = InputEvent::default();
             loop {
-                let n = sys_read(
-                    ufd as u64,
-                    (&raw mut ev).cast::<u8>(),
-                    size_of::<InputEvent>() as u64,
-                );
+                let n = sys_read(ufd as u64, &mut ev);
                 if n != size_of::<InputEvent>() as i64 {
                     break;
                 }

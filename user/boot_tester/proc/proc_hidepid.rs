@@ -80,7 +80,7 @@ fn lists(name: &[u8]) -> bool {
     let mut buf = [0u8; 4096];
     let mut found = false;
     loop {
-        let n = sys_getdents64(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_getdents64(fd as u64, &mut buf);
         if n <= 0 {
             break;
         }

@@ -79,12 +79,12 @@ fn copy(src: &CStr, dst: &CStr) -> bool {
     let mut ok = s >= 0 && d >= 0;
     let mut buf = [0u8; 4096];
     while ok {
-        let n = sys_read(s as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(s as u64, &mut buf);
         if n <= 0 {
             ok = n == 0;
             break;
         }
-        ok = sys_write(d as u64, buf.as_ptr(), n as u64) == n;
+        ok = sys_write(d as u64, &buf[..n as usize]) == n;
     }
     for fd in [s, d] {
         if fd >= 0 {
@@ -107,7 +107,7 @@ fn spawn_sleeper(path: &CStr) -> i64 {
         sys_exit(99);
     }
     let mut b = [0u8; 1];
-    sys_read(p[0] as u64, b.as_mut_ptr(), 1);
+    sys_read(p[0] as u64, &mut b);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
     pid
@@ -158,11 +158,11 @@ fn exec_writer() {
     let mut buf = [0u8; 4096];
     let mut off = 0i64;
     loop {
-        let n = hk_syscall::sys_read(src as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = hk_syscall::sys_read(src as u64, &mut buf);
         if n <= 0 {
             break;
         }
-        sys_pwrite64(dst as i32, buf.as_ptr(), n as u64, off);
+        sys_pwrite64(dst as i32, &buf[..n as usize], off);
         off += n;
     }
     sys_close(src as u64);

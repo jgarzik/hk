@@ -191,19 +191,11 @@ fn test_bus_scsi() {
             return fail_why(N, b"scsi uevent", i as i64);
         }
         let mut dl = [0u8; 256];
-        let dn = sys_readlink(
-            &path(&[b"/sys/bus/scsi/devices/", d, b"/driver"]),
-            dl.as_mut_ptr(),
-            dl.len() as u64,
-        );
+        let dn = sys_readlink(&path(&[b"/sys/bus/scsi/devices/", d, b"/driver"]), &mut dl);
         if dn <= 0 || !dl[..dn as usize].ends_with(b"/sd") {
             return fail_why(N, b"sd driver link", i as i64);
         }
-        let gn = sys_readlink(
-            &path(&[b"/sys/bus/scsi/devices/", d, b"/generic"]),
-            dl.as_mut_ptr(),
-            dl.len() as u64,
-        );
+        let gn = sys_readlink(&path(&[b"/sys/bus/scsi/devices/", d, b"/generic"]), &mut dl);
         if gn <= 0 || !contains_subslice(&dl[..gn as usize], b"scsi_generic/sg") {
             return fail_why(N, b"generic symlink", i as i64);
         }
@@ -227,11 +219,7 @@ fn test_bus_scsi() {
     // (not /sys/devices/virtual) and both can be read.
     for dev in [&b"sda"[..], b"sdb"] {
         let mut lk = [0u8; 256];
-        let n = sys_readlink(
-            &path(&[b"/sys/block/", dev]),
-            lk.as_mut_ptr(),
-            lk.len() as u64,
-        );
+        let n = sys_readlink(&path(&[b"/sys/block/", dev]), &mut lk);
         if n <= 0 {
             return fail_why(N, b"block symlink", n);
         }
@@ -244,7 +232,7 @@ fn test_bus_scsi() {
             return fail_why(N, b"open sd", fd);
         }
         let mut sec = [0u8; 512];
-        let r = sys_pread64(fd as i32, sec.as_mut_ptr(), 512, 0);
+        let r = sys_pread64(fd as i32, &mut sec, 0);
         sys_close(fd as u64);
         if r != 512 || sec[510] != 0x55 || sec[511] != 0xAA {
             return fail_why(N, b"read sd boot sector", r);
@@ -352,11 +340,7 @@ fn sg_inquiry(fd: i32, out: &mut [u8; 36]) -> Result<(), (&'static [u8], i64)> {
 /// `/sys/block/<blk>/device/generic`.
 fn sg_path_for_blk(blk: &[u8]) -> Option<Path> {
     let mut lk = [0u8; 256];
-    let n = sys_readlink(
-        &path(&[b"/sys/block/", blk, b"/device/generic"]),
-        lk.as_mut_ptr(),
-        lk.len() as u64,
-    );
+    let n = sys_readlink(&path(&[b"/sys/block/", blk, b"/device/generic"]), &mut lk);
     if n <= 0 {
         return None;
     }
@@ -587,11 +571,7 @@ fn test_usb_topology() {
             }
             Some(b"usb_interface") => {
                 let mut lk = [0u8; 256];
-                let ln = sys_readlink(
-                    &path(&[base, d, b"/driver"]),
-                    lk.as_mut_ptr(),
-                    lk.len() as u64,
-                );
+                let ln = sys_readlink(&path(&[base, d, b"/driver"]), &mut lk);
                 if ln > 0 && lk[..ln as usize].ends_with(b"/hub") {
                     hub_ifaces += 1;
                     // Check for `<hub>-port1` under this hub interface.
@@ -702,7 +682,7 @@ fn exercise_usbfs_node(
     let r = (|| -> Result<(), (&'static [u8], i64)> {
         // 1. Positional read() returns 18-byte device descriptor + config descriptor
         let mut raw = [0u8; 128];
-        let n = sys_read(fd as u64, raw.as_mut_ptr(), raw.len() as u64);
+        let n = sys_read(fd as u64, &mut raw);
         if n < 27 || raw[0] != 18 || raw[1] != 1 || raw[18] != 9 || raw[19] != 2 {
             return Err((b"read descriptors", n));
         }
@@ -716,7 +696,7 @@ fn exercise_usbfs_node(
             return Err((b"lseek 0", -1));
         }
         let mut raw2 = [0u8; 18];
-        if sys_read(fd as u64, raw2.as_mut_ptr(), 18) != 18 || raw2 != raw[..18] {
+        if sys_read(fd as u64, &mut raw2) != 18 || raw2 != raw[..18] {
             return Err((b"re-read after lseek", -1));
         }
 
@@ -943,11 +923,7 @@ fn test_bus_amba() {
             }
 
             let mut lk = [0u8; 256];
-            let ln = sys_readlink(
-                &path(&[base, d, b"/driver"]),
-                lk.as_mut_ptr(),
-                lk.len() as u64,
-            );
+            let ln = sys_readlink(&path(&[base, d, b"/driver"]), &mut lk);
             if id_lo.ends_with(b"41011") {
                 if ln <= 0 || !lk[..ln as usize].ends_with(b"/uart-pl011") {
                     return fail_why(N, b"pl011 driver link", ln);
@@ -1312,7 +1288,7 @@ fn test_module_usb_scsi_lifecycle() {
         return fail_why(N, b"reopen /dev/sda", fd);
     }
     let mut sec = [0u8; 512];
-    let n = sys_pread64(fd as i32, sec.as_mut_ptr(), 512, 0);
+    let n = sys_pread64(fd as i32, &mut sec, 0);
     let _ = sys_close(fd as u64);
     if n != 512 {
         return fail_why(N, b"pread /dev/sda after reload", n);
@@ -1352,7 +1328,7 @@ fn test_removable_disk() {
                 return fail_why(N, b"open", fd);
             }
             let mut sec = [0u8; 512];
-            let n = sys_pread64(fd as i32, sec.as_mut_ptr(), 512, 0);
+            let n = sys_pread64(fd as i32, &mut sec, 0);
             let _ = sys_close(fd as u64);
             if n != 512 || sec[510..] != [0x55, 0xaa] {
                 return fail_why(N, b"read the boot sector", n);

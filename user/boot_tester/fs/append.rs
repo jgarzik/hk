@@ -9,9 +9,9 @@ use crate::harness::verdict;
 use core::ffi::CStr;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
-    PROT_READ, PROT_WRITE, SEEK_CUR, Stat, sys_close, sys_exit, sys_fork, sys_fstat, sys_lseek,
-    sys_mmap, sys_munmap, sys_open, sys_pipe, sys_pread64, sys_pwrite64, sys_read, sys_unlink,
-    sys_wait4, sys_write,
+    PROT_READ, PROT_WRITE, SEEK_CUR, Span, Stat, sys_close, sys_exit, sys_fork, sys_fstat,
+    sys_lseek, sys_mmap, sys_munmap, sys_open, sys_pipe, sys_pread64, sys_pwrite64, sys_read,
+    sys_unlink, sys_wait4, sys_write,
 };
 
 const REC: usize = 32;
@@ -35,14 +35,14 @@ fn test_append_mmap() {
         return verdict(b"APPEND_MMAP_SHARED", false, fd);
     }
     let page = [b'a'; 4096];
-    sys_write(fd as u64, page.as_ptr(), 4096);
+    sys_write(fd as u64, &page);
     let m = sys_mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd as i32, 0);
     let mut buf = [0u8; 4];
     if m >= 0 {
         // SAFETY: a fresh 4096-byte shared mapping of the file
         unsafe { core::ptr::copy_nonoverlapping(b"MAP!".as_ptr(), m as *mut u8, 4) };
         sys_munmap(m as u64, 4096);
-        sys_pread64(fd as i32, buf.as_mut_ptr(), 4, 0);
+        sys_pread64(fd as i32, &mut buf, 0);
     }
     sys_close(fd as u64);
     sys_unlink(path);
@@ -66,7 +66,7 @@ fn appender(path: &CStr, tag: u8) -> ! {
     let mut rec = [tag; REC];
     rec[REC - 1] = b'\n';
     for _ in 0..NREC {
-        if sys_write(fd as u64, rec.as_ptr(), REC as u64) != REC as i64 {
+        if sys_write(fd as u64, &rec) != REC as i64 {
             sys_exit(3);
         }
     }
@@ -97,7 +97,7 @@ fn test_append_race() {
     let mut count = [0usize; 2];
     let mut rec = [0u8; REC];
     for i in 0..2 * NREC {
-        if sys_pread64(fd as i32, rec.as_mut_ptr(), REC as u64, (i * REC) as i64) != REC as i64 {
+        if sys_pread64(fd as i32, &mut rec, (i * REC) as i64) != REC as i64 {
             bad += 1;
             continue;
         }
@@ -131,7 +131,8 @@ fn big_appender(path: &CStr) -> ! {
     if fd < 0 || buf < 0 {
         sys_exit(2);
     }
-    let n = sys_write(fd as u64, buf as *const u8, BIG as u64);
+    // SAFETY: the test's own mapping, with no reference to it
+    let n = sys_write(fd as u64, unsafe { Span::new(buf as *mut u8, BIG) });
     sys_exit(if n == BIG as i64 { 0 } else { 3 });
 }
 
@@ -158,13 +159,13 @@ fn test_faulting_writer() {
     let (mut pos, mut recs, mut blocks, mut bad) = (0i64, 0, 0, 0);
     let mut rec = [0u8; REC];
     while pos < size && bad == 0 {
-        if sys_pread64(fd as i32, rec.as_mut_ptr(), REC as u64, pos) != REC as i64 {
+        if sys_pread64(fd as i32, &mut rec, pos) != REC as i64 {
             bad += 1;
         } else if rec[0] == 0 {
             // The zero block: BIG bytes of zeros from here
             let mut off = 0;
             while off < BIG && bad == 0 {
-                let n = sys_pread64(fd as i32, rec.as_mut_ptr(), REC as u64, pos + off as i64);
+                let n = sys_pread64(fd as i32, &mut rec, pos + off as i64);
                 if n != REC as i64 || rec.iter().any(|&c| c != 0) {
                     bad += 1;
                 }
@@ -198,11 +199,11 @@ fn test_append_pwrite() {
     if fd < 0 {
         return verdict(b"APPEND_PWRITE", false, fd);
     }
-    sys_write(fd as u64, b"abc".as_ptr(), 3);
+    sys_write(fd as u64, b"abc");
     let pos = sys_lseek(fd as i32, 0, SEEK_CUR);
-    let w = sys_pwrite64(fd as i32, b"XY".as_ptr(), 2, 0);
+    let w = sys_pwrite64(fd as i32, b"XY", 0);
     let mut buf = [0u8; 8];
-    let n = sys_pread64(fd as i32, buf.as_mut_ptr(), buf.len() as u64, 0);
+    let n = sys_pread64(fd as i32, &mut buf, 0);
     sys_close(fd as u64);
     sys_unlink(path);
     let ok = pos == 3 && w == 2 && n == 5 && &buf[..5] == b"abcXY";
@@ -216,7 +217,7 @@ const SNREC: usize = 2000;
 fn reader(fd: i64) -> (u64, u64) {
     let mut rec = [0u8; SREC];
     let (mut n, mut sum) = (0u64, 0u64);
-    while sys_read(fd as u64, rec.as_mut_ptr(), SREC as u64) == SREC as i64 {
+    while sys_read(fd as u64, &mut rec) == SREC as i64 {
         n += 1;
         sum += u64::from_ne_bytes(rec[..8].try_into().unwrap());
     }
@@ -234,7 +235,7 @@ fn test_shared_pos() {
     let mut rec = [0u8; SREC];
     for i in 0..SNREC {
         rec[..8].copy_from_slice(&(i as u64).to_ne_bytes());
-        sys_write(fd as u64, rec.as_ptr(), SREC as u64);
+        sys_write(fd as u64, &rec);
     }
     sys_close(fd as u64);
     let fd = sys_open(path, O_RDONLY, 0);
@@ -244,12 +245,12 @@ fn test_shared_pos() {
     if pid == 0 {
         let r = reader(fd);
         let out = [r.0.to_ne_bytes(), r.1.to_ne_bytes()];
-        sys_write(p[1] as u64, out.as_ptr() as *const u8, 16);
+        sys_write(p[1] as u64, &out);
         sys_exit(0);
     }
     let mine = reader(fd);
     let mut out = [0u8; 16];
-    sys_read(p[0] as u64, out.as_mut_ptr(), 16);
+    sys_read(p[0] as u64, &mut out);
     let mut st = 0;
     sys_wait4(pid, &mut st, 0, 0);
     sys_close(p[0] as u64);

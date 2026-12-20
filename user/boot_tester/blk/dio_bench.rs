@@ -14,11 +14,11 @@
 use crate::helpers::{find_blkdev, print, print_num, println, read_file};
 use core::ffi::CStr;
 use hk_syscall::{
-    IoVec, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
-    PROT_READ, PROT_WRITE, Timespec, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_fsync,
-    sys_ioctl, sys_mkdir, sys_mmap, sys_mount, sys_munmap, sys_open, sys_pipe2, sys_pread64,
-    sys_preadv2, sys_pwrite64, sys_pwritev2, sys_read, sys_rmdir, sys_umount2, sys_unlink,
-    sys_wait4, sys_write,
+    IoIn, IoOut, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC,
+    O_WRONLY, PROT_READ, PROT_WRITE, Span, Timespec, sys_clock_gettime, sys_close, sys_exit,
+    sys_fork, sys_fsync, sys_ioctl, sys_mkdir, sys_mmap, sys_mount, sys_munmap, sys_open,
+    sys_pipe2, sys_pread64, sys_preadv2, sys_pwrite64, sys_pwritev2, sys_read, sys_rmdir,
+    sys_umount2, sys_unlink, sys_wait4, sys_write,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
@@ -152,16 +152,22 @@ fn dsync(ro: i32, buf: u64) -> i64 {
     let mut ns = 0;
     let mut off = 8 * MIB;
     while off < 8 * MIB + DSYNC {
-        if sys_pread64(ro, buf as *mut u8, MIB, off as i64) != MIB as i64 {
+        // SAFETY: the 1 MiB benchmark buffer
+        if sys_pread64(
+            ro,
+            unsafe { Span::new(buf as *mut u8, MIB as usize) },
+            off as i64,
+        ) != MIB as i64
+        {
             ns = -1;
             break;
         }
-        let iov = IoVec {
-            iov_base: buf as *const u8,
-            iov_len: MIB as usize,
-        };
+        let iov = [IoIn::new(
+            // SAFETY: the 1 MiB benchmark buffer
+            unsafe { Span::new(buf as *mut u8, MIB as usize) },
+        )];
         let t = now_ns();
-        let n = sys_pwritev2(fd, &iov, 1, off as i64, RWF_DSYNC);
+        let n = sys_pwritev2(fd, &iov, off as i64, RWF_DSYNC);
         if n != MIB as i64 {
             ns = n.min(-1);
             break;
@@ -206,11 +212,11 @@ fn reads(fd: i32, buf: u64, r: Run, k: u64, procs: u64) -> i64 {
         } else {
             (i * procs + k) * r.len
         };
-        let iov = IoVec {
-            iov_base: buf as *const u8,
-            iov_len: r.len as usize,
-        };
-        let n = sys_preadv2(fd, &iov, 1, off as i64, r.flags);
+        let mut iov = [IoOut::new(
+            // SAFETY: the benchmark buffer, 1 MiB; `len` is no more
+            unsafe { Span::new(buf as *mut u8, r.len as usize) },
+        )];
+        let n = sys_preadv2(fd, &mut iov, off as i64, r.flags);
         if n != r.len as i64 {
             return n.min(-1);
         }
@@ -248,7 +254,7 @@ fn parallel(fd: i32, r: Run, procs: u64) -> i64 {
     sys_close(pfd[0] as u64);
     let t = now_ns();
     let go = [0u8; 8];
-    sys_write(pfd[1] as u64, go.as_ptr(), procs);
+    sys_write(pfd[1] as u64, &go[..procs as usize]);
     let mut ok = true;
     for &pid in pids.iter().take(procs as usize) {
         let mut st = 0i32;
@@ -282,7 +288,7 @@ fn child(fd: i32, r: Run, k: u64, procs: u64, go: i32, ends: u64) -> u64 {
     // SAFETY: the mapping just made, `r.len` bytes
     unsafe { core::ptr::write_bytes(buf as *mut u8, 0, r.len as usize) };
     let mut b = 0u8;
-    sys_read(go as u64, &mut b, 1);
+    sys_read(go as u64, &mut b);
     let e = reads(fd, buf as u64, r, k, procs);
     // SAFETY: slot `k` of the shared page (k < 8)
     unsafe { core::ptr::write_volatile((ends as *mut i64).add(k as usize), now_ns()) };
@@ -320,7 +326,7 @@ const VFAT_SIZE: u64 = 16 * MIB;
 fn drop_caches() {
     let fd = sys_open(c"/proc/sys/vm/drop_caches", O_WRONLY, 0);
     if fd >= 0 {
-        sys_write(fd as u64, b"1\n".as_ptr(), 2);
+        sys_write(fd as u64, b"1\n");
         sys_close(fd as u64);
     }
 }
@@ -394,7 +400,12 @@ fn vfat_fill(buf: u64) -> bool {
     let mut ok = true;
     let mut off = 0;
     while ok && off < VFAT_SIZE {
-        ok = sys_pwrite64(fd, buf as *const u8, MIB, off as i64) == MIB as i64;
+        // SAFETY: the 1 MiB benchmark buffer
+        ok = sys_pwrite64(
+            fd,
+            unsafe { Span::new(buf as *mut u8, MIB as usize) },
+            off as i64,
+        ) == MIB as i64;
         off += MIB;
     }
     ok &= sys_fsync(fd) == 0;

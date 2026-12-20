@@ -54,7 +54,7 @@ fn read_small(path: &CStr, buf: &mut [u8]) -> isize {
     if fd < 0 {
         return fd as isize;
     }
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_read(fd as u64, &mut *buf);
     sys_close(fd as u64);
     n as isize
 }
@@ -64,7 +64,7 @@ fn write_small(path: &CStr, data: &[u8]) -> i64 {
     if fd < 0 {
         return fd;
     }
-    let n = sys_write(fd as u64, data.as_ptr(), data.len() as u64);
+    let n = sys_write(fd as u64, data);
     sys_close(fd as u64);
     n
 }
@@ -183,7 +183,7 @@ fn reclaim_kswapd() {
     let mut found = false;
     let mut dbuf = [0u8; 4096];
     loop {
-        let n = sys_getdents64(fd as u64, dbuf.as_mut_ptr(), dbuf.len() as u64);
+        let n = sys_getdents64(fd as u64, &mut dbuf);
         if n <= 0 {
             break;
         }
@@ -303,18 +303,18 @@ fn oom_proc_score() {
         sys_close(p_ready[0] as u64);
         sys_close(p_go[1] as u64);
         let b = 1u8;
-        sys_write(p_ready[1] as u64, &b, 1);
+        sys_write(p_ready[1] as u64, &b);
         let mut g = 0u8;
-        sys_read(p_go[0] as u64, &mut g, 1);
+        sys_read(p_go[0] as u64, &mut g);
         let _ = write_small(c"/proc/self/oom_score_adj", b"-1000\n");
-        sys_write(p_ready[1] as u64, &b, 1);
-        sys_read(p_go[0] as u64, &mut g, 1);
+        sys_write(p_ready[1] as u64, &b);
+        sys_read(p_go[0] as u64, &mut g);
         sys_exit(0);
     }
     sys_close(p_ready[1] as u64);
     sys_close(p_go[0] as u64);
     let mut b = 0u8;
-    sys_read(p_ready[0] as u64, &mut b, 1);
+    sys_read(p_ready[0] as u64, &mut b);
 
     let path = pid_path(pid, b"/oom_score");
     let cn0 = read_small(&path, &mut buf);
@@ -326,8 +326,8 @@ fn oom_proc_score() {
     ok = ok && (600..=1333).contains(&default_score);
 
     let g = 1u8;
-    sys_write(p_go[1] as u64, &g, 1);
-    sys_read(p_ready[0] as u64, &mut b, 1);
+    sys_write(p_go[1] as u64, &g);
+    sys_read(p_ready[0] as u64, &mut b);
 
     let cn = read_small(&path, &mut buf);
     let child_score = if cn > 0 {
@@ -337,7 +337,7 @@ fn oom_proc_score() {
     };
     ok = ok && child_score == 0;
 
-    sys_write(p_go[1] as u64, &g, 1);
+    sys_write(p_go[1] as u64, &g);
     sys_close(p_ready[0] as u64);
     sys_close(p_go[1] as u64);
     let mut st = 0i32;
@@ -454,14 +454,14 @@ fn oom_cgroup_score_adj() {
             sys_exit(13);
         }
         let b = 1u8;
-        sys_write(p_ready[1] as u64, &b, 1);
+        sys_write(p_ready[1] as u64, &b);
         let mut g = 0u8;
-        sys_read(p_done[0] as u64, &mut g, 1);
+        sys_read(p_done[0] as u64, &mut g);
         sys_exit(0);
     }
 
     let mut r = 0u8;
-    sys_read(p_ready[0] as u64, &mut r, 1);
+    sys_read(p_ready[0] as u64, &mut r);
 
     // Child B (victim): oom_score_adj = +500, tries to touch 14 MiB (> 16 MiB total)
     let pid_vic = sys_fork();
@@ -483,7 +483,7 @@ fn oom_cgroup_score_adj() {
 
     // Release protected child
     let g = 1u8;
-    sys_write(p_done[1] as u64, &g, 1);
+    sys_write(p_done[1] as u64, &g);
     sys_close(p_ready[0] as u64);
     sys_close(p_ready[1] as u64);
     sys_close(p_done[0] as u64);
@@ -556,14 +556,14 @@ fn oom_cgroup_biggest() {
             sys_exit(32);
         }
         let b = 1u8;
-        sys_write(p_ready[1] as u64, &b, 1);
+        sys_write(p_ready[1] as u64, &b);
         let mut g = 0u8;
-        sys_read(p_done[0] as u64, &mut g, 1);
+        sys_read(p_done[0] as u64, &mut g);
         sys_exit(0);
     }
 
     let mut r = 0u8;
-    sys_read(p_ready[0] as u64, &mut r, 1);
+    sys_read(p_ready[0] as u64, &mut r);
 
     // Child B (big): touches 18 MiB -> must be selected over the 2 MiB child
     let pid_big = sys_fork();
@@ -583,7 +583,7 @@ fn oom_cgroup_biggest() {
     sys_wait4(pid_big, &mut st_big, 0, 0);
 
     let g = 1u8;
-    sys_write(p_done[1] as u64, &g, 1);
+    sys_write(p_done[1] as u64, &g);
     sys_close(p_ready[0] as u64);
     sys_close(p_ready[1] as u64);
     sys_close(p_done[0] as u64);
@@ -663,9 +663,9 @@ fn oom_cgroup_remote_victim() {
             sys_exit(53);
         }
         let b = 1u8;
-        sys_write(p_ready[1] as u64, &b, 1);
+        sys_write(p_ready[1] as u64, &b);
         let mut g = 0u8;
-        sys_read(p_go[0] as u64, &mut g, 1);
+        sys_read(p_go[0] as u64, &mut g);
         if !fault_anon(4 * MIB) {
             sys_exit(54);
         }
@@ -686,9 +686,9 @@ fn oom_cgroup_remote_victim() {
             sys_exit(62);
         }
         let b = 1u8;
-        sys_write(p_ready[1] as u64, &b, 1);
+        sys_write(p_ready[1] as u64, &b);
         let mut g = 0u8;
-        sys_read(p_done[0] as u64, &mut g, 1);
+        sys_read(p_done[0] as u64, &mut g);
         sys_exit(0);
     }
 
@@ -709,9 +709,9 @@ fn oom_cgroup_remote_victim() {
             sys_exit(73);
         }
         let b = 1u8;
-        sys_write(p_ready[1] as u64, &b, 1);
+        sys_write(p_ready[1] as u64, &b);
         let mut g = 0u8;
-        sys_read(p_done[0] as u64, &mut g, 1);
+        sys_read(p_done[0] as u64, &mut g);
         sys_exit(74);
     }
 
@@ -722,7 +722,7 @@ fn oom_cgroup_remote_victim() {
     // Wait for all 3 children to be mapped (11 + 2 + 16 = 29 MiB < 32 MiB)
     for _ in 0..3 {
         let mut r = 0u8;
-        sys_read(p_ready[0] as u64, &mut r, 1);
+        sys_read(p_ready[0] as u64, &mut r);
     }
     sys_close(p_ready[0] as u64);
 
@@ -730,7 +730,7 @@ fn oom_cgroup_remote_victim() {
     // left to fault, killing Child C (+500) and finishing cleanly without
     // hitting Linux's exit_mmap MMF_OOM_SKIP-before-tlb_finish_mmu race.
     let g = 1u8;
-    sys_write(p_go[1] as u64, &g, 1);
+    sys_write(p_go[1] as u64, &g);
     sys_close(p_go[1] as u64);
 
     let mut st_faulter = 0i32;

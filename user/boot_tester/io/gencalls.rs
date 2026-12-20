@@ -66,9 +66,9 @@ fn dup() {
 
 fn getcwd() {
     let mut buf = [0u8; 64];
-    let n = sys_getcwd(buf.as_mut_ptr(), buf.len());
+    let n = sys_getcwd(&mut buf);
     let ok = n == 2 && &buf[..2] == b"/\0";
-    let small = sys_getcwd(buf.as_mut_ptr(), 1);
+    let small = sys_getcwd(&mut buf[..1]);
     verdict_detail(
         b"GEN_GETCWD",
         ok && small == ERANGE,

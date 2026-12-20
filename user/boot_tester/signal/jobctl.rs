@@ -110,13 +110,13 @@ fn spawn_three() -> (i64, [i64; 3]) {
                 crate::mm::fork_mm::spawn_thread(top, idle, 0, &raw mut CTIDS[i])
             };
         }
-        sys_write(p[1] as u64, tids.as_ptr().cast(), 16);
+        sys_write(p[1] as u64, &tids);
         loop {
             sleep_ms(5);
         }
     }
     let mut tids = [0i64; 2];
-    sys_read(p[0] as u64, tids.as_mut_ptr().cast(), 16);
+    sys_read(p[0] as u64, &mut tids);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
     (c, [c, tids[0], tids[1]])
@@ -425,13 +425,13 @@ fn orphan_tstp() -> i32 {
     let c = sys_fork();
     if c == 0 {
         sys_setpgid(0, 0);
-        sys_write(p[1] as u64, b"x".as_ptr(), 1);
+        sys_write(p[1] as u64, b"x");
         loop {
             sleep_ms(5);
         }
     }
     let mut b = [0u8; 1];
-    sys_read(p[0] as u64, b.as_mut_ptr(), 1);
+    sys_read(p[0] as u64, &mut b);
     sys_kill(c, SIGTSTP);
     let r = wait_within(c, &mut st, WUNTRACED);
     kill_reap(c);

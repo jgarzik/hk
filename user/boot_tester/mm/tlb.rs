@@ -210,7 +210,7 @@ fn code_file() -> Option<u64> {
     }
     let mut page = [0u8; PAGE as usize];
     page[..CODE.len()].copy_from_slice(&CODE);
-    (sys_write(fd as u64, page.as_ptr(), PAGE) == PAGE as i64).then_some(fd as u64)
+    (sys_write(fd as u64, &page[..PAGE as usize]) == PAGE as i64).then_some(fd as u64)
 }
 
 /// A private writable executable file mapping, copied on write after

@@ -1,16 +1,21 @@
 //! Descriptor I/O, polling, splicing, AIO and io_uring
 
 use crate::arch::*;
+use crate::buf::{Dst, IoIn, IoOut, Src};
 use crate::types::*;
 
 #[inline(always)]
-pub fn sys_write(fd: u64, buf: *const u8, len: u64) -> i64 {
-    unsafe { syscall!(SYS_WRITE, fd, buf, len) }
+pub fn sys_write(fd: u64, buf: impl Src) -> i64 {
+    let (ptr, len) = buf.raw();
+    // SAFETY: `Src`'s contract covers the memory passed
+    unsafe { syscall!(SYS_WRITE, fd, ptr, len) }
 }
 
 #[inline(always)]
-pub fn sys_read(fd: u64, buf: *mut u8, len: u64) -> i64 {
-    unsafe { syscall!(SYS_READ, fd, buf, len) }
+pub fn sys_read(fd: u64, buf: impl Dst) -> i64 {
+    let (ptr, len) = buf.raw();
+    // SAFETY: `Dst`'s contract covers the memory passed
+    unsafe { syscall!(SYS_READ, fd, ptr, len) }
 }
 
 #[inline(always)]
@@ -35,44 +40,53 @@ pub fn sys_lseek(fd: i32, offset: i64, whence: i32) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_readv(fd: u64, iov: *const IoVec, iovcnt: u64) -> i64 {
-    unsafe { syscall!(SYS_READV, fd, iov, iovcnt) }
+pub fn sys_readv(fd: u64, iov: &mut [IoOut<'_>]) -> i64 {
+    // SAFETY: `Dst`'s contract covers the memory passed
+    unsafe { syscall!(SYS_READV, fd, iov.as_mut_ptr(), iov.len()) }
 }
 
 #[inline(always)]
-pub fn sys_writev(fd: u64, iov: *const IoVec, iovcnt: u64) -> i64 {
-    unsafe { syscall!(SYS_WRITEV, fd, iov, iovcnt) }
+pub fn sys_writev(fd: u64, iov: &[IoIn<'_>]) -> i64 {
+    // SAFETY: `Src`'s contract covers the memory passed
+    unsafe { syscall!(SYS_WRITEV, fd, iov.as_ptr(), iov.len()) }
 }
 
 #[inline(always)]
-pub fn sys_pread64(fd: i32, buf: *mut u8, count: u64, offset: i64) -> i64 {
-    unsafe { syscall!(SYS_PREAD64, fd, buf, count, offset) }
+pub fn sys_pread64(fd: i32, buf: impl Dst, offset: i64) -> i64 {
+    let (ptr, len) = buf.raw();
+    // SAFETY: `Dst`'s contract covers the memory passed
+    unsafe { syscall!(SYS_PREAD64, fd, ptr, len, offset) }
 }
 
 #[inline(always)]
-pub fn sys_pwrite64(fd: i32, buf: *const u8, count: u64, offset: i64) -> i64 {
-    unsafe { syscall!(SYS_PWRITE64, fd, buf, count, offset) }
+pub fn sys_pwrite64(fd: i32, buf: impl Src, offset: i64) -> i64 {
+    let (ptr, len) = buf.raw();
+    // SAFETY: `Src`'s contract covers the memory passed
+    unsafe { syscall!(SYS_PWRITE64, fd, ptr, len, offset) }
 }
 
 #[inline(always)]
-pub fn sys_preadv(fd: i32, iov: *const IoVec, iovcnt: i32, offset: i64) -> i64 {
-    unsafe { syscall!(SYS_PREADV, fd, iov, iovcnt, offset) }
+pub fn sys_preadv(fd: i32, iov: &mut [IoOut<'_>], offset: i64) -> i64 {
+    // SAFETY: `Dst`'s contract covers the memory passed
+    unsafe { syscall!(SYS_PREADV, fd, iov.as_mut_ptr(), iov.len(), offset) }
 }
 
 #[inline(always)]
-pub fn sys_pwritev(fd: i32, iov: *const IoVec, iovcnt: i32, offset: i64) -> i64 {
-    unsafe { syscall!(SYS_PWRITEV, fd, iov, iovcnt, offset) }
+pub fn sys_pwritev(fd: i32, iov: &[IoIn<'_>], offset: i64) -> i64 {
+    // SAFETY: `Src`'s contract covers the memory passed
+    unsafe { syscall!(SYS_PWRITEV, fd, iov.as_ptr(), iov.len(), offset) }
 }
 
 #[inline(always)]
-pub fn sys_preadv2(fd: i32, iov: *const IoVec, iovcnt: i32, offset: i64, flags: i32) -> i64 {
+pub fn sys_preadv2(fd: i32, iov: &mut [IoOut<'_>], offset: i64, flags: i32) -> i64 {
     // Linux ABI: (fd, vec, vlen, pos_l, pos_h, flags), like glibc's LO_HI_LONG
+    // SAFETY: `Dst`'s contract covers the memory passed
     unsafe {
         syscall!(
             SYS_PREADV2,
             fd,
-            iov,
-            iovcnt,
+            iov.as_mut_ptr(),
+            iov.len(),
             offset,
             (offset as u64) >> 32,
             flags
@@ -81,14 +95,15 @@ pub fn sys_preadv2(fd: i32, iov: *const IoVec, iovcnt: i32, offset: i64, flags: 
 }
 
 #[inline(always)]
-pub fn sys_pwritev2(fd: i32, iov: *const IoVec, iovcnt: i32, offset: i64, flags: i32) -> i64 {
+pub fn sys_pwritev2(fd: i32, iov: &[IoIn<'_>], offset: i64, flags: i32) -> i64 {
     // Linux ABI: (fd, vec, vlen, pos_l, pos_h, flags), like glibc's LO_HI_LONG
+    // SAFETY: `Src`'s contract covers the memory passed
     unsafe {
         syscall!(
             SYS_PWRITEV2,
             fd,
-            iov,
-            iovcnt,
+            iov.as_ptr(),
+            iov.len(),
             offset,
             (offset as u64) >> 32,
             flags
@@ -97,8 +112,10 @@ pub fn sys_pwritev2(fd: i32, iov: *const IoVec, iovcnt: i32, offset: i64, flags:
 }
 
 #[inline(always)]
-pub fn sys_getdents64(fd: u64, dirp: *mut u8, count: u64) -> i64 {
-    unsafe { syscall!(SYS_GETDENTS64, fd, dirp, count) }
+pub fn sys_getdents64(fd: u64, dirp: impl Dst) -> i64 {
+    let (ptr, len) = dirp.raw();
+    // SAFETY: `Dst`'s contract covers the memory passed
+    unsafe { syscall!(SYS_GETDENTS64, fd, ptr, len) }
 }
 
 #[inline(always)]
@@ -247,9 +264,18 @@ pub fn sys_tee(fd_in: i32, fd_out: i32, len: usize, flags: u32) -> i64 {
     unsafe { syscall!(SYS_TEE, fd_in, fd_out, len, flags) }
 }
 
+/// vmsplice of a pipe's write end: memory into the pipe
 #[inline(always)]
-pub fn sys_vmsplice(fd: i32, iov: *const IoVec, nr_segs: usize, flags: u32) -> i64 {
-    unsafe { syscall!(SYS_VMSPLICE, fd, iov, nr_segs, flags) }
+pub fn sys_vmsplice(fd: i32, iov: &[IoIn<'_>], flags: u32) -> i64 {
+    // SAFETY: `Src`'s contract covers the memory passed
+    unsafe { syscall!(SYS_VMSPLICE, fd, iov.as_ptr(), iov.len(), flags) }
+}
+
+/// vmsplice of a pipe's read end: the pipe's data into memory
+#[inline(always)]
+pub fn sys_vmsplice_read(fd: i32, iov: &mut [IoOut<'_>], flags: u32) -> i64 {
+    // SAFETY: `Dst`'s contract covers the memory passed
+    unsafe { syscall!(SYS_VMSPLICE, fd, iov.as_mut_ptr(), iov.len(), flags) }
 }
 
 #[inline(always)]

@@ -36,10 +36,11 @@
 use crate::harness::T;
 use core::ffi::CStr;
 use hk_syscall::{
-    IoVec, O_APPEND, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC, SIG_DFL, SIG_IGN, SIGPIPE, Timespec,
-    sys_close, sys_copy_file_range, sys_exit, sys_fcntl, sys_fork, sys_lseek, sys_nanosleep,
-    sys_open, sys_pipe2, sys_pread64, sys_pwrite64, sys_read, sys_rt_sigaction, sys_sendfile,
-    sys_socketpair, sys_splice, sys_tee, sys_unlink, sys_vmsplice, sys_wait4, sys_write,
+    IoIn, O_APPEND, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC, SIG_DFL, SIG_IGN, SIGPIPE, SYS_VMSPLICE,
+    Span, Timespec, sys_close, sys_copy_file_range, sys_exit, sys_fcntl, sys_fork, sys_lseek,
+    sys_nanosleep, sys_open, sys_pipe2, sys_pread64, sys_pwrite64, sys_read, sys_rt_sigaction,
+    sys_sendfile, sys_socketpair, sys_splice, sys_tee, sys_unlink, sys_vmsplice, sys_wait4,
+    sys_write, syscall6,
 };
 
 const SRC: &CStr = c"/splice_src";
@@ -71,7 +72,7 @@ pub fn run_tests() {
 fn file(path: &CStr, data: &[u8], extra: u32) -> i32 {
     let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC | extra, 0o600) as i32;
     if fd >= 0 && !data.is_empty() {
-        sys_pwrite64(fd, data.as_ptr(), data.len() as u64, 0);
+        sys_pwrite64(fd, data, 0);
     }
     fd
 }
@@ -91,13 +92,13 @@ fn pipe_file_short() {
     let null = core::ptr::null_mut();
     let p = pipe();
     let out = file(DST, b"", 0);
-    sys_write(p[1] as u64, b"ABCDEFGH".as_ptr(), 8);
+    sys_write(p[1] as u64, b"ABCDEFGH");
     close(p[1]);
     t.eq(b"first", sys_splice(p[0], null, out, null, 3, 0), 3);
     // The writer is gone: the rest, then EOF
     t.eq(b"second", sys_splice(p[0], null, out, null, 100, 0), 5);
     let mut buf = [0u8; 16];
-    let n = sys_pread64(out, buf.as_mut_ptr(), 16, 0);
+    let n = sys_pread64(out, &mut buf, 0);
     t.ok(b"file", n == 8 && &buf[..8] == b"ABCDEFGH", n);
     close(p[0]);
     close(out);
@@ -109,7 +110,7 @@ fn splice_args() {
     let null = core::ptr::null_mut();
     let a = pipe();
     let b = pipe();
-    sys_write(a[1] as u64, b"xyz".as_ptr(), 3);
+    sys_write(a[1] as u64, b"xyz");
     t.eq(
         b"flags",
         sys_splice(a[0], null, b[1], null, 1, 0x10),
@@ -178,7 +179,7 @@ fn sendfile_short() {
         page.iter_mut()
             .enumerate()
             .for_each(|(i, b)| *b = byte(at + i));
-        sys_pwrite64(src, page.as_ptr(), page.len() as u64, at as i64);
+        sys_pwrite64(src, &page, at as i64);
     }
     let mut sv = [-1i32; 2];
     const AF_UNIX: i32 = 1;
@@ -206,7 +207,7 @@ fn sendfile_short() {
         }
         let before = seen;
         loop {
-            let n = sys_read(sv[1] as u64, page.as_mut_ptr(), 1000);
+            let n = sys_read(sv[1] as u64, &mut page[..1000]);
             if n <= 0 {
                 break;
             }
@@ -233,27 +234,25 @@ fn vmsplice_iov() {
     let mut t = T::new(b"VMSPLICE_IOV");
     let p = pipe();
     let byte = 0u8;
-    let iov = [IoVec {
-        iov_base: &byte,
-        iov_len: 1,
-    }; 2];
-    t.eq(
-        b"iov_max",
-        sys_vmsplice(p[1], iov.as_ptr(), 1025, 0),
-        EINVAL,
-    );
-    let neg = [
-        IoVec {
-            iov_base: &byte,
-            iov_len: 1,
-        },
-        IoVec {
-            iov_base: &byte,
-            iov_len: usize::MAX,
-        },
-    ];
-    t.eq(b"neg len", sys_vmsplice(p[1], neg.as_ptr(), 2, 0), EINVAL);
-    t.eq(b"ok", sys_vmsplice(p[1], iov.as_ptr(), 2, 0), 2);
+    let iov = [IoIn::new(&byte); 2];
+    // SAFETY: the kernel refuses the count before it looks at the vector
+    let max = unsafe {
+        syscall6(
+            SYS_VMSPLICE,
+            p[1] as u64,
+            iov.as_ptr() as u64,
+            1025,
+            0,
+            0,
+            0,
+        )
+    };
+    t.eq(b"iov_max", max, EINVAL);
+    // SAFETY: the kernel refuses the length before it reads anything
+    let neg = unsafe { Span::new((&raw const byte).cast_mut(), usize::MAX) };
+    let neg = [IoIn::new(&byte), IoIn::new(neg)];
+    t.eq(b"neg len", sys_vmsplice(p[1], &neg, 0), EINVAL);
+    t.eq(b"ok", sys_vmsplice(p[1], &iov, 0), 2);
     close(p[0]);
     close(p[1]);
     t.done();
@@ -312,9 +311,9 @@ fn later(fd: i32, drain: bool) -> i64 {
         sys_nanosleep(&ts, core::ptr::null_mut());
         let mut buf = [0u8; 4096];
         if drain {
-            sys_read(fd as u64, buf.as_mut_ptr(), 4096);
+            sys_read(fd as u64, &mut buf);
         } else {
-            sys_write(fd as u64, b"XY".as_ptr(), 2);
+            sys_write(fd as u64, b"XY");
         }
         sys_exit(0);
     }
@@ -331,7 +330,7 @@ fn full_pipe() -> [i32; 2] {
     let p = pipe();
     let page = [b'p'; 4096];
     sys_fcntl(p[1], F_SETFL, u64::from(O_NONBLOCK));
-    while sys_write(p[1] as u64, page.as_ptr(), 4096) > 0 {}
+    while sys_write(p[1] as u64, &page) > 0 {}
     sys_fcntl(p[1], F_SETFL, 0);
     p
 }
@@ -362,13 +361,13 @@ fn splice_wait() {
     // Nonblocking on the empty pipe (its writer still open): EAGAIN; the
     // other way round, from `q` with no writer once drained: 0
     let mut buf = [0u8; 16];
-    sys_read(p[0] as u64, buf.as_mut_ptr(), 16);
+    sys_read(p[0] as u64, &mut buf);
     t.eq(
         b"tee nb",
         sys_tee(p[0], q[1], 16, SPLICE_F_NONBLOCK),
         EAGAIN,
     );
-    sys_read(q[0] as u64, buf.as_mut_ptr(), 16);
+    sys_read(q[0] as u64, &mut buf);
     close(q[1]);
     t.eq(
         b"pipe->pipe nb eof",
@@ -391,7 +390,7 @@ fn splice_wait() {
         sys_splice(src, off, f[1], null, 16, 0),
         EPIPE,
     );
-    sys_write(p[1] as u64, b"Z".as_ptr(), 1);
+    sys_write(p[1] as u64, b"Z");
     t.eq(
         b"pipe->pipe epipe",
         sys_splice(p[0], null, f[1], null, 16, SPLICE_F_NONBLOCK),
@@ -408,42 +407,39 @@ fn splice_wait() {
 /// many pipe buffers it takes (16 bytes across one need two)
 #[repr(C, align(4096))]
 struct VBuf([u8; 8192]);
-static mut VBUF: VBuf = VBuf([b'v'; 8192]);
 
 fn vmsplice_wait() {
     let mut t = T::new(b"VMSPLICE_WAIT");
-    let iov_at = |off, len| IoVec {
-        iov_base: (&raw const VBUF).cast::<u8>().wrapping_add(off),
-        iov_len: len,
-    };
+    let buf = VBuf([b'v'; 8192]);
+    let iov_at = |off: usize, len: usize| [IoIn::new(&buf.0[off..off + len])];
     let iov = |len| iov_at(0, len);
     let f = full_pipe();
     let pid = later(f[0], true);
-    t.eq(b"full", sys_vmsplice(f[1], &iov(16), 1, 0), 16);
+    t.eq(b"full", sys_vmsplice(f[1], &iov(16), 0), 16);
     reap(pid);
     // Full again; one page read frees one buffer, too few for 16 bytes
     // on two pages
     let mut page = [0u8; 4096];
-    sys_read(f[0] as u64, page.as_mut_ptr(), 4096);
-    t.eq(b"straddle", sys_vmsplice(f[1], &iov_at(4088, 16), 1, 0), 8);
+    sys_read(f[0] as u64, &mut page);
+    t.eq(b"straddle", sys_vmsplice(f[1], &iov_at(4088, 16), 0), 8);
     close(f[0]);
     sigpipe(SIG_IGN);
-    t.eq(b"epipe", sys_vmsplice(f[1], &iov(16), 1, 0), EPIPE);
+    t.eq(b"epipe", sys_vmsplice(f[1], &iov(16), 0), EPIPE);
     sigpipe(SIG_DFL);
     close(f[1]);
     let p = pipe();
-    t.eq(b"two pages", sys_vmsplice(p[1], &iov(8192), 1, 0), 8192);
+    t.eq(b"two pages", sys_vmsplice(p[1], &iov(8192), 0), 8192);
     close(p[0]);
     close(p[1]);
     // A write after it takes its own buffer, not the vmspliced one's
     // rest: 16 slots less those two leave 14 for pages
     let p = pipe();
-    sys_vmsplice(p[1], &iov(16), 1, 0);
-    sys_write(p[1] as u64, b"w".as_ptr(), 1);
+    sys_vmsplice(p[1], &iov(16), 0);
+    sys_write(p[1] as u64, b"w");
     let page = [b'p'; 4096];
     sys_fcntl(p[1], F_SETFL, u64::from(O_NONBLOCK));
     let mut pages = 0;
-    while pages < 64 && sys_write(p[1] as u64, page.as_ptr(), 4096) == 4096 {
+    while pages < 64 && sys_write(p[1] as u64, &page) == 4096 {
         pages += 1;
     }
     t.eq(b"no merge", pages, 14);
@@ -456,11 +452,11 @@ fn vmsplice_wait() {
 /// (closes `p`): 15 if that byte merged into the buffer at the head, 14
 /// if it took its own
 fn pages_after_write(p: [i32; 2]) -> i64 {
-    sys_write(p[1] as u64, b"w".as_ptr(), 1);
+    sys_write(p[1] as u64, b"w");
     let page = [b'p'; 4096];
     sys_fcntl(p[1], F_SETFL, u64::from(O_NONBLOCK));
     let mut pages = 0;
-    while pages < 64 && sys_write(p[1] as u64, page.as_ptr(), 4096) == 4096 {
+    while pages < 64 && sys_write(p[1] as u64, &page) == 4096 {
         pages += 1;
     }
     close(p[0]);
@@ -479,7 +475,7 @@ fn splice_merge() {
     close(src);
     // Written (mergeable) buffers in `p`, moved or linked into `q`
     let (p, q) = (pipe(), pipe());
-    sys_write(p[1] as u64, b"ab".as_ptr(), 2);
+    sys_write(p[1] as u64, b"ab");
     sys_tee(p[0], q[1], 2, 0);
     t.eq(b"tee", pages_after_write(q), 14);
     let q = pipe();

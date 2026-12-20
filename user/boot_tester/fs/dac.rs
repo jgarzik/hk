@@ -117,7 +117,7 @@ fn run_root(name: &'static [u8], f: fn(&[u8]) -> u64) {
 fn mkfile(path: &CStr, data: &[u8], mode: u32, uid: u32) {
     let fd = sys_open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o600);
     if fd >= 0 {
-        sys_write(fd as u64, data.as_ptr(), data.len() as u64);
+        sys_write(fd as u64, data);
         sys_close(fd as u64);
     }
     sys_chown(path, uid, uid);
@@ -471,9 +471,9 @@ fn t_owner_new(n: &[u8]) -> u64 {
 fn t_xattr(n: &[u8]) -> u64 {
     let v = b"v";
     let mut f = 0;
-    let r = sys_setxattr(c"/tmp/dac/f644", c"user.x", v.as_ptr(), 1, 0);
+    let r = sys_setxattr(c"/tmp/dac/f644", c"user.x", &v[..1], 0);
     f += chk(n, b"user ro", r, EACCES);
-    let r = sys_setxattr(c"/tmp/dac/f666", c"trusted.x", v.as_ptr(), 1, 0);
+    let r = sys_setxattr(c"/tmp/dac/f666", c"trusted.x", &v[..1], 0);
     f += chk(n, b"trusted", r, EPERM);
     f
 }
@@ -484,7 +484,7 @@ fn t_suid_write(n: &[u8]) -> u64 {
     let p = c"/tmp/dac/suid";
     let fd = sys_open(p, O_WRONLY, 0);
     f += chk(n, b"open", (fd >= 0) as i64, 1);
-    f += chk(n, b"write", sys_write(fd as u64, b"x".as_ptr(), 1), 1);
+    f += chk(n, b"write", sys_write(fd as u64, b"x"), 1);
     sys_close(fd as u64);
     f += chk(n, b"mode", mode_of(p), 0o777);
     f
@@ -516,7 +516,7 @@ fn t_root(n: &[u8]) -> u64 {
     // Root keeps SUID on its own writes (CAP_FSETID)
     mkfile(c"/tmp/dac/rsuid", b"abc", 0o4755, USER);
     let fd = sys_open(c"/tmp/dac/rsuid", O_WRONLY, 0);
-    sys_write(fd as u64, b"x".as_ptr(), 1);
+    sys_write(fd as u64, b"x");
     sys_close(fd as u64);
     f += chk(
         n,
@@ -610,7 +610,7 @@ const PROT_KNOBS: [&CStr; 4] = [
 fn set_protected(v: u8) -> bool {
     PROT_KNOBS.iter().all(|k| {
         let fd = sys_open(k, O_WRONLY, 0);
-        let ok = fd >= 0 && sys_write(fd as u64, [b'0' + v].as_ptr(), 1) == 1;
+        let ok = fd >= 0 && sys_write(fd as u64, &[b'0' + v]) == 1;
         if fd >= 0 {
             sys_close(fd as u64);
         }

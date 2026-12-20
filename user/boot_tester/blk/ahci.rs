@@ -112,11 +112,7 @@ fn find_ahci_sd(host_name: &[u8], out: &mut [u8; 32]) -> Option<usize> {
             return;
         }
         let mut lk = [0u8; 256];
-        let n = sys_readlink(
-            &path(&[b"/sys/block/", name]),
-            lk.as_mut_ptr(),
-            lk.len() as u64,
-        );
+        let n = sys_readlink(&path(&[b"/sys/block/", name]), &mut lk);
         if n > 0 && contains(&lk[..n as usize], needle) {
             out[..name.len()].copy_from_slice(name);
             found_len = name.len();
@@ -128,11 +124,7 @@ fn find_ahci_sd(host_name: &[u8], out: &mut [u8; 32]) -> Option<usize> {
 /// Resolve `/dev/sgN` for block device `blk` via `/sys/block/<blk>/device/generic`.
 fn find_sg_for_blk(blk: &[u8]) -> Option<Path> {
     let mut lk = [0u8; 256];
-    let n = sys_readlink(
-        &path(&[b"/sys/block/", blk, b"/device/generic"]),
-        lk.as_mut_ptr(),
-        lk.len() as u64,
-    );
+    let n = sys_readlink(&path(&[b"/sys/block/", blk, b"/device/generic"]), &mut lk);
     if n <= 0 {
         return None;
     }
@@ -420,7 +412,7 @@ fn verify_disk_io_and_vfat(dev_path: &CStr) -> Result<(), (&'static [u8], i64)> 
         return Err((b"open ahci disk ro", fd));
     }
     let mut sec0 = [0u8; 512];
-    let n = sys_pread64(fd as i32, sec0.as_mut_ptr(), 512, 0);
+    let n = sys_pread64(fd as i32, &mut sec0, 0);
     let _ = sys_close(fd as u64);
     if n != 512 || sec0[510] != 0x55 || sec0[511] != 0xAA || !contains(&sec0, b"VFAT_TEST") {
         return Err((b"ahci MBR/FAT32 sector0", n));
@@ -454,7 +446,7 @@ fn verify_disk_io_and_vfat(dev_path: &CStr) -> Result<(), (&'static [u8], i64)> 
     }
     let rw_res = (|| -> Result<(), (&'static [u8], i64)> {
         let mut orig = [0u8; 8192];
-        let r = sys_pread64(rw_fd as i32, orig.as_mut_ptr(), orig.len() as u64, TEST_OFF);
+        let r = sys_pread64(rw_fd as i32, &mut orig, TEST_OFF);
         if r != orig.len() as i64 {
             return Err((b"pread 8K orig", r));
         }
@@ -463,7 +455,7 @@ fn verify_disk_io_and_vfat(dev_path: &CStr) -> Result<(), (&'static [u8], i64)> 
         for (i, b) in pat.iter_mut().enumerate() {
             *b = ((i * 7 + 0x5A) & 0xFF) as u8;
         }
-        let w = sys_pwrite64(rw_fd as i32, pat.as_ptr(), pat.len() as u64, TEST_OFF);
+        let w = sys_pwrite64(rw_fd as i32, &pat, TEST_OFF);
         if w != pat.len() as i64 {
             return Err((b"pwrite 8K pattern", w));
         }
@@ -473,18 +465,13 @@ fn verify_disk_io_and_vfat(dev_path: &CStr) -> Result<(), (&'static [u8], i64)> 
         }
 
         let mut verify = [0u8; 8192];
-        let r2 = sys_pread64(
-            rw_fd as i32,
-            verify.as_mut_ptr(),
-            verify.len() as u64,
-            TEST_OFF,
-        );
+        let r2 = sys_pread64(rw_fd as i32, &mut verify, TEST_OFF);
         if r2 != verify.len() as i64 || verify != pat {
             return Err((b"readback 8K mismatch", r2));
         }
 
         // Restore original bytes and flush.
-        let w2 = sys_pwrite64(rw_fd as i32, orig.as_ptr(), orig.len() as u64, TEST_OFF);
+        let w2 = sys_pwrite64(rw_fd as i32, &orig, TEST_OFF);
         if w2 != orig.len() as i64 {
             return Err((b"restore 8K orig", w2));
         }
@@ -753,7 +740,7 @@ fn test_e2e() {
         return fail_why(N, b"open ahci disk after reload", fd2);
     }
     let mut sec = [0u8; 512];
-    let nr = sys_pread64(fd2 as i32, sec.as_mut_ptr(), 512, 0);
+    let nr = sys_pread64(fd2 as i32, &mut sec, 0);
     let _ = sys_close(fd2 as u64);
     if nr != 512 || sec[510] != 0x55 || sec[511] != 0xAA {
         let _ = unload_ahci_stack();

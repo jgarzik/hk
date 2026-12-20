@@ -163,7 +163,7 @@ fn test_epoll_wait_pipe() {
 
     // Write to pipe to make read end ready
     let data = b"X";
-    sys_write(pipefd[1] as u64, data.as_ptr(), 1);
+    sys_write(pipefd[1] as u64, &data[..1]);
 
     // Wait should return 1 event
     let mut events = [EpollEvent::empty(); 4];
@@ -574,7 +574,7 @@ fn test_epoll_pwait2_with_data() {
 
     // Write to pipe
     let data = b"Y";
-    sys_write(pipefd[1] as u64, data.as_ptr(), 1);
+    sys_write(pipefd[1] as u64, &data[..1]);
 
     // Use 100ms timeout (in nanoseconds)
     let timeout = Timespec {
@@ -640,7 +640,7 @@ fn test_epoll_close_eof() {
         }
         sys_close(p[1] as u64);
         let mut b = [0u8; 1];
-        let r = hk_syscall::sys_read(p[0] as u64, b.as_mut_ptr(), 1);
+        let r = hk_syscall::sys_read(p[0] as u64, &mut b);
         sys_close(p[0] as u64);
         sys_close(epfd as u64);
         if r != 0 { 3 } else { 0 }
@@ -711,7 +711,7 @@ fn test_epoll_et_rearm() {
             return 2;
         }
         let mut out = [EpollEvent::empty(); 2];
-        sys_write(p[1] as u64, b"a".as_ptr(), 1);
+        sys_write(p[1] as u64, b"a");
         let r = (|| {
             if sys_epoll_wait(epfd, out.as_mut_ptr(), 2, 0) != 1 {
                 return 3;
@@ -721,7 +721,7 @@ fn test_epoll_et_rearm() {
                 return 4;
             }
             // New data, old data unread: a new event
-            sys_write(p[1] as u64, b"b".as_ptr(), 1);
+            sys_write(p[1] as u64, b"b");
             if sys_epoll_wait(epfd, out.as_mut_ptr(), 2, 0) != 1 {
                 return 5;
             }
@@ -807,11 +807,11 @@ fn test_epoll_et_partial_read() {
         if sys_epoll_ctl(epfd, EPOLL_CTL_ADD, p[0], &ev) != 0 {
             return 2;
         }
-        sys_write(p[1] as u64, b"ab".as_ptr(), 2);
+        sys_write(p[1] as u64, b"ab");
         let mut out = [EpollEvent::empty(); 2];
         let first = sys_epoll_wait(epfd, out.as_mut_ptr(), 2, 0);
         let mut b = [0u8; 1];
-        hk_syscall::sys_read(p[0] as u64, b.as_mut_ptr(), 1);
+        hk_syscall::sys_read(p[0] as u64, &mut b);
         let second = sys_epoll_wait(epfd, out.as_mut_ptr(), 2, 0);
         sys_close(p[0] as u64);
         sys_close(p[1] as u64);
@@ -865,7 +865,7 @@ fn test_epoll_et_two_waiters() {
         let a = et_waiter(epfd);
         let b = et_waiter(epfd);
         crate::helpers::msleep(50);
-        sys_write(p[1] as u64, b"x".as_ptr(), 1);
+        sys_write(p[1] as u64, b"x");
         let (ca, cb) = (exit_code(a), exit_code(b));
         sys_close(p[0] as u64);
         sys_close(p[1] as u64);

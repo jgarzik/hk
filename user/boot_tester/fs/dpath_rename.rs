@@ -147,7 +147,7 @@ fn walker(sh: &Sh) -> ! {
     let mut buf = [0u8; 4096];
     let (mut calls, mut bad) = (0u32, 0u32);
     while sh.stop.load(Ordering::Acquire) == 0 {
-        let r = sys_getcwd(buf.as_mut_ptr(), buf.len());
+        let r = sys_getcwd(&mut buf);
         let name = &buf[..a.bytes().len() + 1];
         if r != name.len() as i64
             || (name != a.to_bytes_with_nul() && name != b.to_bytes_with_nul())

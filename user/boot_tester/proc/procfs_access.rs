@@ -67,7 +67,7 @@ fn test_root_reads_all() {
         sys_exit(0);
     }
     let maps = open_ret(&path(child, b"maps"), O_RDONLY);
-    let exe = sys_readlink(&path(child, b"exe"), l.as_mut_ptr(), 64);
+    let exe = sys_readlink(&path(child, b"exe"), &mut l);
     let fd = open_ret(&path(child, b"fd"), O_RDONLY | O_DIRECTORY);
     sys_kill(child, SIGKILL);
     sys_wait4(child, core::ptr::null_mut(), 0, 0);
@@ -95,7 +95,7 @@ fn other_uid_denied() -> u64 {
     if open_ret(&path(1, b"maps"), O_RDONLY) != EACCES {
         return 2;
     }
-    if sys_readlink(&path(1, b"exe"), l.as_mut_ptr(), 64) != EACCES {
+    if sys_readlink(&path(1, b"exe"), &mut l) != EACCES {
         return 3;
     }
     if open_ret(&path(1, b"fd"), O_RDONLY | O_DIRECTORY) != EACCES {
@@ -115,7 +115,7 @@ fn test_nondumpable() {
     if a == 0 {
         sys_setuid(NOBODY as u32);
         sys_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-        sys_write(p[1] as u64, b"r".as_ptr(), 1);
+        sys_write(p[1] as u64, b"r");
         let ts = Timespec {
             tv_sec: 5,
             tv_nsec: 0,
@@ -124,7 +124,7 @@ fn test_nondumpable() {
         sys_exit(0);
     }
     let mut c = [0u8; 1];
-    sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+    sys_read(p[0] as u64, &mut c);
     let b = sys_fork();
     if b == 0 {
         sys_setuid(NOBODY as u32);
@@ -150,7 +150,7 @@ static mut DONE_FD: u64 = 0;
 /// The non-leader thread: the process becomes non-dumpable
 extern "C" fn undump(_: u64) -> ! {
     sys_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-    sys_write(unsafe { DONE_FD }, b"2".as_ptr(), 1);
+    sys_write(unsafe { DONE_FD }, b"2");
     sys_exit(0)
 }
 
@@ -184,9 +184,9 @@ fn test_thread_nondumpable() {
     if a == 0 {
         sys_setuid(NOBODY as u32);
         sys_prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
-        sys_write(p[1] as u64, b"1".as_ptr(), 1);
+        sys_write(p[1] as u64, b"1");
         let mut c = [0u8; 1];
-        sys_read(q[0] as u64, c.as_mut_ptr(), 1);
+        sys_read(q[0] as u64, &mut c);
         unsafe {
             DONE_FD = p[1] as u64;
             let top = (&raw mut STACK as *mut u8).add(16384) as u64;
@@ -201,10 +201,10 @@ fn test_thread_nondumpable() {
         sys_exit(0);
     }
     let mut c = [0u8; 1];
-    sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+    sys_read(p[0] as u64, &mut c);
     let before = environ_check(a);
-    sys_write(q[1] as u64, b"g".as_ptr(), 1);
-    sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+    sys_write(q[1] as u64, b"g");
+    sys_read(p[0] as u64, &mut c);
     let after = environ_check(a);
     sys_kill(a, SIGKILL);
     sys_wait4(a, core::ptr::null_mut(), 0, 0);
@@ -228,7 +228,7 @@ fn test_suid_differs() {
     let a = sys_fork();
     if a == 0 {
         sys_setresuid(UID, UID, 0);
-        sys_write(p[1] as u64, b"r".as_ptr(), 1);
+        sys_write(p[1] as u64, b"r");
         let ts = Timespec {
             tv_sec: 5,
             tv_nsec: 0,
@@ -237,7 +237,7 @@ fn test_suid_differs() {
         sys_exit(0);
     }
     let mut c = [0u8; 1];
-    sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+    sys_read(p[0] as u64, &mut c);
     let b = sys_fork();
     if b == 0 {
         sys_setuid(UID);
@@ -266,7 +266,7 @@ fn test_fd_dir_generic() {
     if a == 0 {
         sys_setresuid(UID, UID, 0);
         sys_prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
-        sys_write(p[1] as u64, b"r".as_ptr(), 1);
+        sys_write(p[1] as u64, b"r");
         let ts = Timespec {
             tv_sec: 5,
             tv_nsec: 0,
@@ -275,7 +275,7 @@ fn test_fd_dir_generic() {
         sys_exit(0);
     }
     let mut c = [0u8; 1];
-    sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+    sys_read(p[0] as u64, &mut c);
     let b = sys_fork();
     if b == 0 {
         sys_setuid(UID);
@@ -309,7 +309,7 @@ fn test_gone_esrch() {
     if a == 0 {
         sys_close(p[1] as u64);
         let mut c = [0u8; 1];
-        sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+        sys_read(p[0] as u64, &mut c);
         sys_exit(0);
     }
     sys_close(p[0] as u64);
@@ -338,19 +338,19 @@ fn test_maps_after_exec() {
     let a = sys_fork();
     if a == 0 {
         let mut c = [0u8; 1];
-        sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+        sys_read(p[0] as u64, &mut c);
         let argv = [c"boot_tester2"];
         sys_execve(c"/bin/boot_tester2", &argv, &[]);
         sys_exit(99);
     }
     let fd = sys_open(&path(a, b"maps"), O_RDONLY, 0);
     let mut before = [0u8; 2048];
-    let n1 = sys_pread64(fd as i32, before.as_mut_ptr(), before.len() as u64, 0);
-    sys_write(p[1] as u64, b"x".as_ptr(), 1);
+    let n1 = sys_pread64(fd as i32, &mut before, 0);
+    sys_write(p[1] as u64, b"x");
     let mut st = 0i32;
     sys_wait4(a, &mut st, 0, 0);
     let mut after = [0u8; 2048];
-    let n2 = sys_pread64(fd as i32, after.as_mut_ptr(), after.len() as u64, 0);
+    let n2 = sys_pread64(fd as i32, &mut after, 0);
     sys_close(fd as u64);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
@@ -380,11 +380,11 @@ fn fd_link_access() -> u64 {
     let a = sys_fork();
     if a == 0 {
         let mut c = [0u8; 1];
-        sys_write(p[1] as u64, b"r".as_ptr(), 1);
-        sys_read(q[0] as u64, c.as_mut_ptr(), 1);
+        sys_write(p[1] as u64, b"r");
+        sys_read(q[0] as u64, &mut c);
         sys_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-        sys_write(p[1] as u64, b"d".as_ptr(), 1);
-        sys_read(q[0] as u64, c.as_mut_ptr(), 1);
+        sys_write(p[1] as u64, b"d");
+        sys_read(q[0] as u64, &mut c);
         sys_exit(0);
     }
     let r = fd_link_steps(a, p[0], q[1]);
@@ -398,33 +398,33 @@ fn fd_link_access() -> u64 {
 fn fd_link_steps(a: i64, rd: i32, wr: i32) -> u64 {
     let mut c = [0u8; 1];
     let mut l = [0u8; 64];
-    if sys_read(rd as u64, c.as_mut_ptr(), 1) != 1 {
+    if sys_read(rd as u64, &mut c) != 1 {
         return 3;
     }
     if open_ret(&path(a, b"fd"), O_RDONLY | O_DIRECTORY) < 0 {
         return 4;
     }
-    if sys_readlink(&path(a, b"fd/0"), l.as_mut_ptr(), 64) <= 0 {
+    if sys_readlink(&path(a, b"fd/0"), &mut l) <= 0 {
         return 5;
     }
     // A handle on the link itself, kept past the fd/ check
     let h = sys_open(&path(a, b"fd/0"), O_PATH | O_NOFOLLOW, 0) as i32;
-    if h < 0 || sys_readlinkat(h, c"", l.as_mut_ptr(), 64) <= 0 {
+    if h < 0 || sys_readlinkat(h, c"", &mut l) <= 0 {
         return 9;
     }
     // The target turns non-dumpable
-    sys_write(wr as u64, b"g".as_ptr(), 1);
-    if sys_read(rd as u64, c.as_mut_ptr(), 1) != 1 {
+    sys_write(wr as u64, b"g");
+    if sys_read(rd as u64, &mut c) != 1 {
         return 6;
     }
-    if sys_readlink(&path(a, b"fd/0"), l.as_mut_ptr(), 64) != EACCES {
+    if sys_readlink(&path(a, b"fd/0"), &mut l) != EACCES {
         return 7;
     }
     if open_ret(&path(a, b"fd"), O_RDONLY | O_DIRECTORY) != EACCES {
         return 8;
     }
     // Each read of the link rechecks access (Linux proc_fd_access_allowed)
-    let r = sys_readlinkat(h, c"", l.as_mut_ptr(), 64);
+    let r = sys_readlinkat(h, c"", &mut l);
     sys_close(h as u64);
     if r != EACCES {
         return 10;

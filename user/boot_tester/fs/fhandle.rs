@@ -126,7 +126,7 @@ pub fn run_tests() {
         return;
     }
     let fd = sys_open(F, O_CREAT | O_WRONLY, 0o644);
-    sys_write(fd as u64, b"hello".as_ptr(), 5);
+    sys_write(fd as u64, b"hello");
     sys_close(fd as u64);
     sys_mkdir(D, 0o755);
     sys_close(sys_open(X, O_CREAT | O_WRONLY, 0o644) as u64);
@@ -194,7 +194,7 @@ fn statx(p: &CStr, mask: u32) -> Statx {
 /// The path /proc/self/fd/<fd> links to, in `b`
 fn fd_link(fd: i32, b: &mut [u8; 64]) -> usize {
     let p: Path = Path::new().add(b"/proc/self/fd/").add(fd);
-    sys_readlink(&p, b.as_mut_ptr(), 64).max(0) as usize
+    sys_readlink(&p, &mut b[..64]).max(0) as usize
 }
 
 /// open_by_handle_at opens a descriptor linking to `want`
@@ -305,7 +305,7 @@ fn open() -> R {
         let fd = obh(mfd, &f, O_RDONLY);
         check(b"open file", fd >= 0, fd)?;
         let mut b = [0u8; 8];
-        let n = sys_read(fd as u64, b.as_mut_ptr(), 8);
+        let n = sys_read(fd as u64, &mut b);
         let mut st = Stat::default();
         sys_fstat(fd as i32, &mut st);
         sys_close(fd as u64);
@@ -390,7 +390,7 @@ fn bind() -> R {
 fn drop_caches() {
     let fd = sys_open(c"/proc/sys/vm/drop_caches", O_WRONLY, 0);
     if fd >= 0 {
-        sys_write(fd as u64, b"2".as_ptr(), 1);
+        sys_write(fd as u64, b"2");
         sys_close(fd as u64);
     }
 }

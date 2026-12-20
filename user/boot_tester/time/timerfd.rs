@@ -221,7 +221,7 @@ fn test_timerfd_nonblock_eagain() {
 
     // Try to read - should return EAGAIN (-11) since timer hasn't expired
     let mut buf = [0u8; 8];
-    let ret = sys_read(fd as u64, buf.as_mut_ptr(), 8);
+    let ret = sys_read(fd as u64, &mut buf);
 
     if ret == -11 {
         // EAGAIN

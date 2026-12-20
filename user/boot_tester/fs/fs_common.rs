@@ -89,7 +89,7 @@ fn test_lseek_limits(prefix: &CStr, fs_name: &[u8]) {
         if fd < 0 {
             return 1;
         }
-        sys_write(fd as u64, b"0123456789".as_ptr(), 10);
+        sys_write(fd as u64, b"0123456789");
         if sys_lseek(fd, 5, SEEK_SET) != 5 || sys_lseek(fd, i64::MIN, SEEK_CUR) != EINVAL {
             return 2;
         }
@@ -134,7 +134,7 @@ fn test_write_limits(prefix: &CStr, fs_name: &[u8]) {
         if fd < 0 {
             return 1;
         }
-        if hk_syscall::sys_pwrite64(fd as i32, buf.as_ptr(), 10, i64::MAX - 5) != EINVAL {
+        if hk_syscall::sys_pwrite64(fd as i32, &buf[..10], i64::MAX - 5) != EINVAL {
             return 2;
         }
         if fs_name == b"VFAT" && sys_ftruncate(fd as i32, 1 << 32) != EFBIG {
@@ -149,10 +149,10 @@ fn test_write_limits(prefix: &CStr, fs_name: &[u8]) {
             if hk_syscall::sys_setrlimit(1, &lim) != 0 {
                 hk_syscall::sys_exit(4);
             }
-            if sys_write(fd as u64, buf.as_ptr(), 200) != 100 {
+            if sys_write(fd as u64, &buf) != 100 {
                 hk_syscall::sys_exit(5);
             }
-            sys_write(fd as u64, buf.as_ptr(), 1);
+            sys_write(fd as u64, &buf[..1]);
             hk_syscall::sys_exit(6);
         }
         let mut st = 0i32;
@@ -305,7 +305,7 @@ fn test_create_write_read(prefix: &CStr, fs_name: &[u8]) {
         return;
     }
 
-    let written = sys_write(fd as u64, test_data.as_ptr(), test_data.len() as u64);
+    let written = sys_write(fd as u64, test_data);
     sys_close(fd as u64);
 
     if written != test_data.len() as i64 {
@@ -329,7 +329,7 @@ fn test_create_write_read(prefix: &CStr, fs_name: &[u8]) {
     }
 
     let mut buf = [0u8; 64];
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), 64);
+    let n = sys_read(fd as u64, &mut buf);
     sys_close(fd as u64);
 
     if n == test_data.len() as i64 && &buf[..test_data.len()] == test_data {
@@ -413,7 +413,7 @@ fn test_lseek_set(prefix: &CStr, fs_name: &[u8]) {
         print_marker(fs_name, b"LSEEK_SET", false);
         return;
     }
-    sys_write(fd as u64, test_data.as_ptr(), test_data.len() as u64);
+    sys_write(fd as u64, test_data);
     sys_close(fd as u64);
 
     // Open for read and seek
@@ -429,7 +429,7 @@ fn test_lseek_set(prefix: &CStr, fs_name: &[u8]) {
     let pos = sys_lseek(fd as i32, 10, SEEK_SET);
     if pos == 10 {
         let mut buf = [0u8; 10];
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), 6);
+        let n = sys_read(fd as u64, &mut buf[..6]);
         if n == 6 && &buf[..6] == b"ABCDEF" {
             print_marker(fs_name, b"LSEEK_SET", true);
         } else {
@@ -458,7 +458,7 @@ fn test_lseek_cur(prefix: &CStr, fs_name: &[u8]) {
         print_marker(fs_name, b"LSEEK_CUR", false);
         return;
     }
-    sys_write(fd as u64, test_data.as_ptr(), test_data.len() as u64);
+    sys_write(fd as u64, test_data);
     sys_close(fd as u64);
 
     // Open and read 5 bytes, then seek forward 3
@@ -470,11 +470,11 @@ fn test_lseek_cur(prefix: &CStr, fs_name: &[u8]) {
     }
 
     let mut buf = [0u8; 10];
-    sys_read(fd as u64, buf.as_mut_ptr(), 5); // Now at position 5
+    sys_read(fd as u64, &mut buf[..5]); // Now at position 5
 
     let pos = sys_lseek(fd as i32, 3, SEEK_CUR); // Should be at 8
     if pos == 8 {
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), 4);
+        let n = sys_read(fd as u64, &mut buf[..4]);
         if n == 4 && &buf[..4] == b"89AB" {
             print_marker(fs_name, b"LSEEK_CUR", true);
         } else {
@@ -501,7 +501,7 @@ fn test_lseek_end(prefix: &CStr, fs_name: &[u8]) {
         print_marker(fs_name, b"LSEEK_END", false);
         return;
     }
-    sys_write(fd as u64, test_data.as_ptr(), test_data.len() as u64);
+    sys_write(fd as u64, test_data);
     sys_close(fd as u64);
 
     // Open and seek to 4 bytes before end
@@ -515,7 +515,7 @@ fn test_lseek_end(prefix: &CStr, fs_name: &[u8]) {
     let pos = sys_lseek(fd as i32, -4, SEEK_END); // Should be at 12
     if pos == 12 {
         let mut buf = [0u8; 10];
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), 10);
+        let n = sys_read(fd as u64, &mut buf);
         if n == 4 && &buf[..4] == b"CDEF" {
             print_marker(fs_name, b"LSEEK_END", true);
         } else {
@@ -543,7 +543,7 @@ fn test_ftruncate_shrink(prefix: &CStr, fs_name: &[u8]) {
     }
 
     let data = b"Hello World!"; // 12 bytes
-    sys_write(fd as u64, data.as_ptr(), 12);
+    sys_write(fd as u64, &data[..12]);
 
     // Truncate to 5 bytes
     let ret = sys_ftruncate(fd as i32, 5);
@@ -559,7 +559,7 @@ fn test_ftruncate_shrink(prefix: &CStr, fs_name: &[u8]) {
     // Seek to start and read
     sys_lseek(fd as i32, 0, SEEK_SET);
     let mut buf = [0u8; 20];
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), 20);
+    let n = sys_read(fd as u64, &mut buf);
     sys_close(fd as u64);
 
     if n == 5 && &buf[..5] == b"Hello" {
@@ -586,7 +586,7 @@ fn test_ftruncate_extend(prefix: &CStr, fs_name: &[u8]) {
     }
 
     let data = b"Hi"; // 2 bytes
-    sys_write(fd as u64, data.as_ptr(), 2);
+    sys_write(fd as u64, &data[..2]);
 
     // Extend to 6 bytes
     let ret = sys_ftruncate(fd as i32, 6);
@@ -602,7 +602,7 @@ fn test_ftruncate_extend(prefix: &CStr, fs_name: &[u8]) {
     // Seek to start and read
     sys_lseek(fd as i32, 0, SEEK_SET);
     let mut buf = [0u8; 20];
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), 20);
+    let n = sys_read(fd as u64, &mut buf);
     sys_close(fd as u64);
 
     // Should be "Hi" followed by 4 zero bytes
@@ -630,7 +630,7 @@ fn test_rename(prefix: &CStr, fs_name: &[u8]) {
         return;
     }
     let data = b"rename test";
-    sys_write(fd as u64, data.as_ptr(), data.len() as u64);
+    sys_write(fd as u64, data);
     sys_close(fd as u64);
 
     // Rename
@@ -662,7 +662,7 @@ fn test_rename(prefix: &CStr, fs_name: &[u8]) {
     }
 
     let mut buf = [0u8; 20];
-    let n = sys_read(fd_new as u64, buf.as_mut_ptr(), 20);
+    let n = sys_read(fd_new as u64, &mut buf);
     sys_close(fd_new as u64);
 
     if n == data.len() as i64 && &buf[..data.len()] == data {
@@ -687,7 +687,7 @@ fn test_rename_overwrite(prefix: &CStr, fs_name: &[u8]) {
         return;
     }
     let src_data = b"source data";
-    sys_write(fd as u64, src_data.as_ptr(), src_data.len() as u64);
+    sys_write(fd as u64, src_data);
     sys_close(fd as u64);
 
     // Create destination file (to be overwritten)
@@ -698,7 +698,7 @@ fn test_rename_overwrite(prefix: &CStr, fs_name: &[u8]) {
         return;
     }
     let dst_data = b"old destination";
-    sys_write(fd as u64, dst_data.as_ptr(), dst_data.len() as u64);
+    sys_write(fd as u64, dst_data);
     sys_close(fd as u64);
 
     // Rename src to dst (overwriting dst)
@@ -730,7 +730,7 @@ fn test_rename_overwrite(prefix: &CStr, fs_name: &[u8]) {
     }
 
     let mut buf = [0u8; 20];
-    let n = sys_read(fd_dst as u64, buf.as_mut_ptr(), 20);
+    let n = sys_read(fd_dst as u64, &mut buf);
     sys_close(fd_dst as u64);
 
     if n == src_data.len() as i64 && &buf[..src_data.len()] == src_data {

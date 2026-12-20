@@ -54,18 +54,18 @@ fn reaped_child() -> i64 {
         let ok = sys_unshare(CLONE_NEWNS) == 0
             && remount(c"/", MS_REC | MS_PRIVATE) == 0
             && tmpfs(DIR) == 0;
-        sys_write(ready[1] as u64, [ok as u8].as_ptr(), 1);
+        sys_write(ready[1] as u64, &[ok as u8]);
         let mut b = [0u8; 1];
-        sys_read(go[0] as u64, b.as_mut_ptr(), 1);
+        sys_read(go[0] as u64, &mut b);
         sys_exit(0);
     }
     let mut b = [0u8; 1];
-    if sys_read(ready[0] as u64, b.as_mut_ptr(), 1) != 1 || b[0] != 1 {
+    if sys_read(ready[0] as u64, &mut b) != 1 || b[0] != 1 {
         return 2;
     }
     let p = crate::ns::pid_path(b"/proc/", pid, b"/mountinfo");
     let fd = sys_open(&p, O_RDONLY, 0) as i32;
-    sys_write(go[1] as u64, b"g".as_ptr(), 1);
+    sys_write(go[1] as u64, b"g");
     let mut ws = 0i32;
     sys_wait4(pid, &mut ws, 0, 0);
     if fd < 0 {
@@ -93,7 +93,7 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 fn read_all(fd: i32, buf: &mut [u8]) -> usize {
     let mut n = 0;
     while n < buf.len() {
-        let r = sys_read(fd as u64, buf[n..].as_mut_ptr(), (buf.len() - n) as u64);
+        let r = sys_read(fd as u64, &mut buf[n..]);
         if r <= 0 {
             break;
         }

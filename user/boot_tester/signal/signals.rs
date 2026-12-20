@@ -555,7 +555,7 @@ fn test_sigqueueinfo_eperm() {
     if child == 0 {
         sys_close(fds[1] as u64);
         let mut b = [0u8; 1];
-        sys_read(fds[0] as u64, b.as_mut_ptr(), 1);
+        sys_read(fds[0] as u64, &mut b);
         sys_exit(0);
     }
     sys_close(fds[0] as u64);
@@ -756,7 +756,7 @@ fn test_sigpipe_broken_pipe() {
 
     // Write to the pipe - should fail and generate SIGPIPE
     let buf = [0u8; 4];
-    let write_ret = sys_write(write_fd as u64, buf.as_ptr(), 4);
+    let write_ret = sys_write(write_fd as u64, &buf);
 
     // Check if SIGPIPE is pending
     let mut pending: u64 = 0;

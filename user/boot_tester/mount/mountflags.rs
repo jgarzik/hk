@@ -82,7 +82,7 @@ fn test_ro_ops() {
         ),
         (
             b"setxattr",
-            sys_setxattr(c"/tmp/mnt_rops/f", c"user.x", b"v".as_ptr(), 1, 0),
+            sys_setxattr(c"/tmp/mnt_rops/f", c"user.x", b"v", 0),
         ),
         (
             b"removexattr",
@@ -111,7 +111,7 @@ fn test_remount_busy() {
     let fd = sys_open(c"/tmp/mnt_busy/f", O_CREAT | O_WRONLY, 0o644);
     f += chk(n, b"remount ro busy", remount(mp, MS_RDONLY), EBUSY);
     f += chk(n, b"still rw", st_flags(mp) & ST_RDONLY, 0);
-    f += chk(n, b"write", sys_write(fd as u64, b"x".as_ptr(), 1), 1);
+    f += chk(n, b"write", sys_write(fd as u64, b"x"), 1);
     sys_close(fd as u64);
     f += chk(n, b"remount ro", remount(mp, MS_RDONLY), 0);
     remount(mp, 0);
@@ -164,7 +164,7 @@ fn test_noexec_mmap() {
     let mut f = chk(n, b"mount", ramfs(mp, MS_NOEXEC), 0);
     let fd = sys_open(file, O_CREAT | O_WRONLY, 0o755);
     let page = [0u8; 4096];
-    sys_write(fd as u64, page.as_ptr(), 4096);
+    sys_write(fd as u64, &page);
     sys_close(fd as u64);
     let fd = sys_open(file, O_RDONLY, 0);
     let r = sys_mmap(0, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd as i32, 0);
@@ -197,7 +197,7 @@ fn test_noexec_mayexec() {
     let mut f = chk(n, b"mount", ramfs(mp, MS_NOEXEC), 0);
     let fd = sys_open(file, O_CREAT | O_WRONLY, 0o755);
     let page = [0u8; 4096];
-    sys_write(fd as u64, page.as_ptr(), 4096);
+    sys_write(fd as u64, &page);
     sys_close(fd as u64);
     let fd = sys_open(file, O_RDONLY, 0);
     let a = sys_mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd as i32, 0);
@@ -241,13 +241,13 @@ fn test_noexec_fd_passed() {
         let file = c"/tmp/mnt_nxp/f";
         let fd = sys_open(file, O_CREAT | O_WRONLY, 0o755);
         let page = [0u8; 4096];
-        sys_write(fd as u64, page.as_ptr(), 4096);
+        sys_write(fd as u64, &page);
         sys_close(fd as u64);
         let fd = sys_open(file, O_RDONLY, 0);
         send_fds(sv[1], b"f", &[fd as i32]);
         // Keep the namespace until the parent is done
         let mut c = [0u8; 1];
-        sys_read(sv[1] as u64, c.as_mut_ptr(), 1);
+        sys_read(sv[1] as u64, &mut c);
         sys_exit(0);
     }
     let mut buf = [0u8; 8];
@@ -263,7 +263,7 @@ fn test_noexec_fd_passed() {
         }
         sys_close(fd as u64);
     }
-    sys_write(sv[0] as u64, b"x".as_ptr(), 1);
+    sys_write(sv[0] as u64, b"x");
     let mut st = 0i32;
     sys_wait4(pid, &mut st, 0, 0);
     f += chk(n, b"child", st as i64, 0);
@@ -342,7 +342,7 @@ fn test_rdonly() {
     sys_mkdir(mp, 0o755);
     let mut f = chk(n, b"mount rw", ramfs(mp, 0), 0);
     let fd = sys_open(c"/tmp/mnt_ro/f", O_CREAT | O_WRONLY, 0o644);
-    sys_write(fd as u64, b"data".as_ptr(), 4);
+    sys_write(fd as u64, b"data");
     sys_close(fd as u64);
     f += chk(n, b"remount ro", remount(mp, MS_RDONLY), 0);
     f += chk(n, b"statfs ro", st_flags(mp) & ST_RDONLY, ST_RDONLY);
@@ -360,7 +360,7 @@ fn test_rdonly() {
     f += chk(n, b"truncate", sys_truncate(c"/tmp/mnt_ro/f", 0), EROFS);
     let r = sys_open(c"/tmp/mnt_ro/f", O_RDONLY, 0);
     let mut buf = [0u8; 8];
-    f += chk(n, b"read", sys_read(r as u64, buf.as_mut_ptr(), 8), 4);
+    f += chk(n, b"read", sys_read(r as u64, &mut buf), 4);
     sys_close(r as u64);
     f += chk(n, b"remount rw", remount(mp, 0), 0);
     f += chk(n, b"statfs rw", st_flags(mp) & ST_RDONLY, 0);
@@ -389,11 +389,11 @@ fn copy_exe(dst: &CStr) -> bool {
     }
     let mut buf = [0u8; 512];
     loop {
-        let r = sys_read(src as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let r = sys_read(src as u64, &mut buf);
         if r <= 0 {
             break;
         }
-        sys_write(out as u64, buf.as_ptr(), r as u64);
+        sys_write(out as u64, &buf[..r as usize]);
     }
     sys_close(src as u64);
     sys_close(out as u64);
@@ -524,7 +524,7 @@ fn test_sync_nosymfollow() {
     f += chk(n, b"protected before nosymfollow", protected_follow(), -13);
     hk_syscall::sys_lchown(c"/tmp/mnt_uns/l", 0, 0);
     let mut buf = [0u8; 64];
-    let r = hk_syscall::sys_readlink(c"/tmp/mnt_uns/l", buf.as_mut_ptr(), 64);
+    let r = hk_syscall::sys_readlink(c"/tmp/mnt_uns/l", &mut buf);
     f += chk(n, b"readlink", r, target.count_bytes() as i64);
     // Remount without it: following works again
     f += chk(n, b"remount", remount(mp, 0), 0);
@@ -561,7 +561,7 @@ fn protected_follow() -> i64 {
     let knob = c"/proc/sys/fs/protected_symlinks";
     let set = |v: &[u8]| {
         let fd = sys_open(knob, O_WRONLY, 0);
-        sys_write(fd as u64, v.as_ptr(), 1);
+        sys_write(fd as u64, &v[..1]);
         sys_close(fd as u64);
     };
     set(b"1");

@@ -111,7 +111,7 @@ fn cache(p3: &BlkDev) {
     const OFF: u64 = 8 << 20;
     let a = open_dev(p3, O_RDWR);
     let b = open_dev(p3, O_RDWR);
-    let w = sys_pwrite64(a, b"coherent".as_ptr(), 8, OFF as i64);
+    let w = sys_pwrite64(a, b"coherent", OFF as i64);
     let p = sys_mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, b, OFF);
     let mut ok = w == 8 && p > 0;
     if p > 0 {
@@ -121,15 +121,15 @@ fn cache(p3: &BlkDev) {
         sys_munmap(p as u64, 4096);
     }
     let mut got = [0u8; 4];
-    sys_pread64(a, got.as_mut_ptr(), 4, OFF as i64 + 100);
+    sys_pread64(a, &mut got, OFF as i64 + 100);
     ok &= &got == b"mmap";
     verdict(b"BLK_CACHE_COHERENT", ok, w);
-    let w2 = sys_pwrite64(a, b"on disk!".as_ptr(), 8, OFF as i64 + 512);
+    let w2 = sys_pwrite64(a, b"on disk!", OFF as i64 + 512);
     sys_close(a as u64);
     sys_close(b as u64);
     let c = open_dev(p3, O_RDONLY);
     let mut back = [0u8; 8];
-    let n = sys_pread64(c, back.as_mut_ptr(), 8, OFF as i64 + 512);
+    let n = sys_pread64(c, &mut back, OFF as i64 + 512);
     sys_close(c as u64);
     verdict(
         b"BLK_WRITEBACK_CLOSE",
@@ -172,7 +172,7 @@ fn nodes(d: &Disk) {
 fn gpt(whole: &BlkDev) {
     let fd = open_dev(whole, O_RDONLY);
     let mut s = [0u8; 1024];
-    let n = sys_read(fd as u64, s.as_mut_ptr(), 1024);
+    let n = sys_read(fd as u64, &mut s);
     sys_close(fd as u64);
     let rec = &s[0x1be..0x1ce];
     let ok = n == 1024
@@ -188,7 +188,7 @@ fn gpt(whole: &BlkDev) {
 fn fat_boot(p1: &BlkDev) {
     let fd = open_dev(p1, O_RDONLY);
     let mut s = [0u8; 512];
-    let n = sys_pread64(fd, s.as_mut_ptr(), 512, 0);
+    let n = sys_pread64(fd, &mut s, 0);
     sys_close(fd as u64);
     let ok = n == 512 && s[510] == 0x55 && s[511] == 0xaa && &s[82..90] == b"FAT32   ";
     verdict(b"BLK_FAT_SIGNATURE", ok, n);
@@ -281,7 +281,7 @@ fn pattern_read(p3: &BlkDev) {
         (P3_SIZE - 512, 512),
     ];
     for (i, &(off, len)) in checks.iter().enumerate() {
-        let n = sys_pread64(fd, buf.as_mut_ptr(), len as u64, off as i64);
+        let n = sys_pread64(fd, &mut buf[..len], off as i64);
         let bad = pat_mismatch(&buf[..len], off);
         print(b"BLK_PATTERN_READ_");
         print_num(i as i64);
@@ -293,7 +293,7 @@ fn pattern_read(p3: &BlkDev) {
     }
     // read() advances the position
     let p = sys_lseek(fd, 4096, SEEK_SET);
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), 4096);
+    let n = sys_read(fd as u64, &mut buf[..4096]);
     let pos = sys_lseek(fd, 0, 1);
     let ok = p == 4096 && n == 4096 && pos == 8192 && pat_mismatch(&buf[..4096], 4096).is_none();
     verdict(b"BLK_PATTERN_READ_POS", ok, pos);
@@ -309,7 +309,7 @@ fn pattern_write(p3: &BlkDev) {
         *b = (i * 7 + 1) as u8;
     }
     let fd = open_dev(p3, O_RDWR);
-    let w = sys_pwrite64(fd, data.as_ptr(), data.len() as u64, off as i64);
+    let w = sys_pwrite64(fd, &data, off as i64);
     let f = sys_fsync(fd);
     sys_close(fd as u64);
     verdict(b"BLK_WRITE", w == data.len() as i64, w);
@@ -317,7 +317,7 @@ fn pattern_write(p3: &BlkDev) {
     let fd = open_dev(p3, O_RDONLY);
     let mut back = [0u8; 3000 + 2 * 512];
     let start = off - 512;
-    let n = sys_pread64(fd, back.as_mut_ptr(), back.len() as u64, start as i64);
+    let n = sys_pread64(fd, &mut back, start as i64);
     sys_close(fd as u64);
     let ok = n == back.len() as i64
         && back[512..3512] == data
@@ -333,8 +333,8 @@ fn eof(p3: &BlkDev) {
     let fd = open_dev(p3, O_RDWR);
     let s = P3_SIZE as i64;
     let mut buf = [0u8; 4096];
-    let at_end = sys_pread64(fd, buf.as_mut_ptr(), 4096, s);
-    let short = sys_pread64(fd, buf.as_mut_ptr(), 4096, s - 100);
+    let at_end = sys_pread64(fd, &mut buf, s);
+    let short = sys_pread64(fd, &mut buf, s - 100);
     let short_ok = short == 100 && pat_mismatch(&buf[..100], P3_SIZE - 100).is_none();
     verdict(
         b"BLK_EOF_READ",
@@ -343,10 +343,10 @@ fn eof(p3: &BlkDev) {
     );
     let end = sys_lseek(fd, 0, SEEK_END);
     let past = sys_lseek(fd, s + 1, SEEK_SET);
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), 4096);
+    let n = sys_read(fd as u64, &mut buf);
     verdict(b"BLK_EOF_SEEK", end == s && past == EINVAL && n == 0, end);
-    let w_end = sys_pwrite64(fd, buf.as_ptr(), 16, s);
-    let w_short = sys_pwrite64(fd, buf.as_ptr(), 100, s - 10);
+    let w_end = sys_pwrite64(fd, &buf[..16], s);
+    let w_short = sys_pwrite64(fd, &buf[..100], s - 10);
     verdict(
         b"BLK_EOF_WRITE",
         w_end == ENOSPC && w_short == 10,
@@ -408,7 +408,7 @@ fn vfat(d: &Disk) {
         n,
     );
     let fd = sys_open(c"/mnt/vd1/NEW.TXT", O_RDWR | O_CREAT, 0o644) as i32;
-    let w = sys_pwrite64(fd, b"written".as_ptr(), 7, 0);
+    let w = sys_pwrite64(fd, b"written", 0);
     let f = sys_fsync(fd);
     let mut st = Stat::default();
     let s = sys_fstat(fd, &mut st);
@@ -480,7 +480,7 @@ fn vfat_blocks() {
         st.st_blocks as i64
     };
     let buf = [7u8; 1000];
-    let w = sys_pwrite64(fd, buf.as_ptr(), 1000, 0);
+    let w = sys_pwrite64(fd, &buf, 0);
     let b1 = blocks(fd);
     let f = sys_fallocate(fd, KEEP_SIZE, 0, 8192);
     let b2 = blocks(fd);
@@ -546,7 +546,7 @@ fn vfat_lazy_umount(p1: &BlkDev) {
     let r = mount_vd1(p1, opts);
     let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
     let u = sys_umount2(c"/mnt/vd1", MNT_DETACH);
-    let w = sys_pwrite64(fd, b"after detach".as_ptr(), 12, 0);
+    let w = sys_pwrite64(fd, b"after detach", 0);
     sys_close(fd as u64);
     let m = mount_vd1(p1, opts);
     let mut b = [0u8; 32];
@@ -578,7 +578,7 @@ fn vd1_lists(name: &[u8]) -> bool {
     let mut buf = [0u8; 2048];
     let mut found = false;
     loop {
-        let n = hk_syscall::sys_getdents64(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = hk_syscall::sys_getdents64(fd as u64, &mut buf);
         if n <= 0 {
             break;
         }
@@ -682,7 +682,7 @@ fn vfat_opts(p1: &BlkDev) {
 /// Write `v` to /proc/sys/vm/drop_caches
 fn drop_caches_write(v: &[u8]) -> i64 {
     let fd = sys_open(c"/proc/sys/vm/drop_caches", O_WRONLY, 0) as i32;
-    let r = hk_syscall::sys_write(fd as u64, v.as_ptr(), v.len() as u64);
+    let r = hk_syscall::sys_write(fd as u64, v);
     sys_close(fd as u64);
     r
 }
@@ -696,14 +696,14 @@ fn drop_caches() {
     let fd = sys_open(c"/mnt/vd1/DC.BIN", O_RDWR | O_CREAT, 0o644) as i32;
     let buf = [b'd'; 4096];
     for i in 0..256 {
-        sys_pwrite64(fd, buf.as_ptr(), 4096, i * 4096);
+        sys_pwrite64(fd, &buf, i * 4096);
     }
     sys_fsync(fd);
     let before = proc_kb(c"/proc/meminfo", b"Cached:");
     let w = drop_caches_write(b"1\n");
     let after = proc_kb(c"/proc/meminfo", b"Cached:");
     let mut back = [0u8; 4096];
-    let n = sys_pread64(fd, back.as_mut_ptr(), 4096, 255 * 4096);
+    let n = sys_pread64(fd, &mut back, 255 * 4096);
     sys_close(fd as u64);
     sys_unlink(c"/mnt/vd1/DC.BIN");
     verdict(
@@ -712,10 +712,10 @@ fn drop_caches() {
         before - after,
     );
     let t = sys_open(c"/tmp/dc_ramfs", O_RDWR | O_CREAT, 0o644) as i32;
-    sys_pwrite64(t, b"ramfs keeps it".as_ptr(), 14, 0);
+    sys_pwrite64(t, b"ramfs keeps it", 0);
     let w = drop_caches_write(b"3\n");
     let mut r = [0u8; 14];
-    let n = sys_pread64(t, r.as_mut_ptr(), 14, 0);
+    let n = sys_pread64(t, &mut r, 0);
     sys_close(t as u64);
     sys_unlink(c"/tmp/dc_ramfs");
     verdict(
@@ -741,8 +741,7 @@ fn vfat_swapfile() {
         hdr[1024..1028].copy_from_slice(&1u32.to_ne_bytes());
         hdr[1028..1032].copy_from_slice(&last.to_ne_bytes());
         hdr[4086..].copy_from_slice(b"SWAPSPACE2");
-        let ok =
-            sys_pwrite64(fd, hdr.as_ptr(), 4096, 0) == 4096 && sys_ftruncate(fd, 256 * 4096) == 0;
+        let ok = sys_pwrite64(fd, &hdr, 0) == 4096 && sys_ftruncate(fd, 256 * 4096) == 0;
         sys_fsync(fd);
         sys_close(fd as u64);
         // A shared writable mapping made before swapon
@@ -777,7 +776,7 @@ fn vfat_swapfile() {
             // Active: no write, truncate (also by O_TRUNC) or unlink
             // (Linux IS_SWAPFILE: ETXTBSY, EPERM for unlink)
             let fd = sys_open(path, O_WRONLY, 0) as i32;
-            let w = sys_pwrite64(fd, b"x".as_ptr(), 1, 8192);
+            let w = sys_pwrite64(fd, b"x", 8192);
             let t = sys_ftruncate(fd, 4096);
             sys_close(fd as u64);
             let ot = sys_open(path, O_WRONLY | O_TRUNC, 0);
@@ -845,7 +844,7 @@ fn swapfile_map(rw: i32, early: i64, early_ro: i64) -> [i64; 5] {
         hk_syscall::sys_munmap(m as u64, 4096);
     }
     let src = sys_open(c"/mnt/vd1/CFR.SRC", O_RDWR | O_CREAT, 0o600) as i32;
-    sys_pwrite64(src, b"y".as_ptr(), 1, 0);
+    sys_pwrite64(src, b"y", 0);
     let mut off: u64 = 8192;
     let c = hk_syscall::sys_copy_file_range(src, core::ptr::null_mut(), rw, &mut off, 1, 0);
     sys_close(src as u64);
@@ -888,7 +887,7 @@ fn vfat_mmap_write() {
     use hk_syscall::{MAP_SHARED, PROT_READ, PROT_WRITE, sys_ftruncate, sys_mmap, sys_munmap};
     let fd = sys_open(c"/mnt/vd1/M.TXT", O_RDWR | O_CREAT, 0o644) as i32;
     let page = [b'w'; 4096];
-    let w = sys_pwrite64(fd, page.as_ptr(), 4096, 0);
+    let w = sys_pwrite64(fd, &page, 0);
     let t = sys_ftruncate(fd, 8192);
     let m = sys_mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     let mut ok = fd >= 0 && w == 4096 && t == 0 && m > 0;
@@ -896,7 +895,7 @@ fn vfat_mmap_write() {
         let v = unsafe { core::slice::from_raw_parts_mut(m as *mut u8, 8192) };
         ok &= v[10] == b'w' && v[5000] == 0;
         v[4096..4100].copy_from_slice(b"mmap");
-        sys_pwrite64(fd, b"W".as_ptr(), 1, 11);
+        sys_pwrite64(fd, b"W", 11);
         ok &= v[11] == b'W';
         // Written back (and write-protected): a write through the
         // mapping now must dirty the page again (Linux folio_mkclean)
@@ -920,8 +919,8 @@ fn vfat_mmap_write() {
         }
     }
     let mut got = [0u8; 4];
-    sys_pread64(fd, got.as_mut_ptr(), 4, 4096);
-    sys_pwrite64(fd, b"w".as_ptr(), 1, 11);
+    sys_pread64(fd, &mut got, 4096);
+    sys_pwrite64(fd, b"w", 11);
     sys_close(fd as u64);
     verdict(b"VFAT_MAP_SHARED", ok && &got == b"MMAP", w);
 }
@@ -951,10 +950,10 @@ fn vfat_unlink_reuse() {
     let old = sys_open(p, O_RDWR | O_CREAT, 0o644) as i32;
     let un = sys_unlink(p);
     let new = sys_open(p, O_RDWR | O_CREAT, 0o644) as i32;
-    let wn = sys_pwrite64(new, b"new".as_ptr(), 3, 0);
+    let wn = sys_pwrite64(new, b"new", 0);
     sys_close(new as u64);
     let big = [b'o'; 8192];
-    let wo = sys_pwrite64(old, big.as_ptr(), big.len() as u64, 0);
+    let wo = sys_pwrite64(old, &big, 0);
     sys_fsync(old);
     let mut b = [0u8; 16];
     let n = read_file(p, &mut b);
@@ -973,16 +972,16 @@ fn vfat_unlink_open() {
     let mut buf = [0u8; 16384];
     buf.fill(b'u');
     let fd = sys_open(c"/mnt/vd1/U.TXT", O_RDWR | O_CREAT, 0o644) as i32;
-    let w = sys_pwrite64(fd, buf.as_ptr(), buf.len() as u64, 0);
+    let w = sys_pwrite64(fd, &buf, 0);
     sys_fsync(fd);
     let un = sys_unlink(c"/mnt/vd1/U.TXT");
     buf.fill(b'v');
     let v = sys_open(c"/mnt/vd1/V.TXT", O_RDWR | O_CREAT, 0o644) as i32;
-    let wv = sys_pwrite64(v, buf.as_ptr(), buf.len() as u64, 0);
+    let wv = sys_pwrite64(v, &buf, 0);
     sys_fsync(v);
     sys_close(v as u64);
     buf.fill(0);
-    let n = sys_pread64(fd, buf.as_mut_ptr(), buf.len() as u64, 0);
+    let n = sys_pread64(fd, &mut buf, 0);
     let mut st = Stat::default();
     sys_fstat(fd, &mut st);
     sys_close(fd as u64);
@@ -1003,7 +1002,7 @@ fn swap(p2: &BlkDev) {
     // An active swap partition cannot be written (Linux
     // blkdev_write_iter: IS_SWAPFILE -> ETXTBSY)
     let fd = sys_open(&path, O_WRONLY, 0) as i32;
-    let w = sys_pwrite64(fd, b"x".as_ptr(), 1, 8192);
+    let w = sys_pwrite64(fd, b"x", 8192);
     sys_close(fd as u64);
     let off = sys_swapoff(&path);
     let ok = on == 0 && again == EBUSY && off == 0;
@@ -1071,7 +1070,7 @@ fn vfat_statfs() {
     let buf = [b'q'; 4096];
     let mut w = 0;
     for i in 0..SIZE / 4096 {
-        w += sys_pwrite64(fd, buf.as_ptr(), 4096, (i * 4096) as i64);
+        w += sys_pwrite64(fd, &buf, (i * 4096) as i64);
     }
     sys_fsync(fd);
     let (_, st1) = free();
@@ -1114,7 +1113,7 @@ fn vfat_evict_writeback() {
     for (i, b) in pat.iter_mut().enumerate() {
         *b = (i % 251) as u8;
     }
-    let w = sys_pwrite64(fd, pat.as_ptr(), pat.len() as u64, 0);
+    let w = sys_pwrite64(fd, &pat, 0);
     sys_close(fd as u64);
     drop_caches();
     let mut back = [0u8; 8192];
@@ -1175,7 +1174,7 @@ fn dirty_after_write(p1: &BlkDev, flags: u64, oflags: u32) -> i64 {
     let buf = [b's'; 4096];
     let before = proc_kb(c"/proc/meminfo", b"Dirty:");
     for i in 0..512 {
-        sys_pwrite64(fd, buf.as_ptr(), 4096, i * 4096);
+        sys_pwrite64(fd, &buf, i * 4096);
     }
     let after = proc_kb(c"/proc/meminfo", b"Dirty:");
     sys_close(fd as u64);
@@ -1206,15 +1205,15 @@ fn vfat_sync(p1: &BlkDev) {
 fn vfat_corrupt_chain(p1: &BlkDev) {
     let fd = open_dev(p1, O_RDWR);
     let mut bpb = [0u8; 512];
-    sys_pread64(fd, bpb.as_mut_ptr(), 512, 0);
+    sys_pread64(fd, &mut bpb, 0);
     let bps = u64::from(u16::from_le_bytes([bpb[11], bpb[12]]));
     let reserved = u64::from(u16::from_le_bytes([bpb[14], bpb[15]]));
     let root = u32::from_le_bytes([bpb[44], bpb[45], bpb[46], bpb[47]]);
     let at = (reserved * bps + u64::from(root) * 4) as i64;
     let mut old = [0u8; 4];
-    sys_pread64(fd, old.as_mut_ptr(), 4, at);
+    sys_pread64(fd, &mut old, at);
     let put = |v: &[u8; 4]| {
-        sys_pwrite64(fd, v.as_ptr(), 4, at);
+        sys_pwrite64(fd, &v[..4], at);
         sys_fsync(fd);
         mount_vd1(p1, b"iocharset=cp437\0")
     };

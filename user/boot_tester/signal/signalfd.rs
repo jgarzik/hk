@@ -46,19 +46,19 @@ fn test_signalfd_fork() {
     }
     // A SIGUSR1 earlier tests left pending goes first
     let mut drain = [0u8; 128];
-    while sys_read(fd as u64, drain.as_mut_ptr(), 128) > 0 {}
+    while sys_read(fd as u64, &mut drain) > 0 {}
     let pid = sys_fork();
     if pid == 0 {
         sys_tgkill(sys_getpid(), sys_gettid(), SIGUSR1);
         let mut info = [0u8; 128];
-        let n = sys_read(fd as u64, info.as_mut_ptr(), 128);
+        let n = sys_read(fd as u64, &mut info);
         let signo = u32::from_ne_bytes([info[0], info[1], info[2], info[3]]);
         sys_exit(if n == 128 && signo == SIGUSR1 { 0 } else { 1 });
     }
     let mut st = 0i32;
     sys_wait4(pid, &mut st, 0, 0);
     let mut info = [0u8; 128];
-    let mine = sys_read(fd as u64, info.as_mut_ptr(), 128);
+    let mine = sys_read(fd as u64, &mut info);
     sys_close(fd as u64);
     if st == 0 && mine == EAGAIN {
         pass(b"SIGNALFD_FORK");
@@ -127,7 +127,7 @@ fn test_signalfd_nonblock() {
 
     // Read should return EAGAIN (-11) since no signals pending
     let mut buf = [0u8; 128];
-    let ret = sys_read(fd as u64, buf.as_mut_ptr(), 128);
+    let ret = sys_read(fd as u64, &mut buf);
     sys_close(fd as u64);
 
     if ret == -11 {
@@ -171,7 +171,7 @@ fn test_signalfd_read() {
 
     // Read should return signalfd_siginfo (128 bytes)
     let mut buf = [0u8; 128];
-    let ret = sys_read(fd as u64, buf.as_mut_ptr(), 128);
+    let ret = sys_read(fd as u64, &mut buf);
     sys_close(fd as u64);
 
     if ret != 128 {
@@ -258,7 +258,7 @@ fn test_signalfd_poll() {
 
     // Consume the signal
     let mut buf = [0u8; 128];
-    sys_read(fd as u64, buf.as_mut_ptr(), 128);
+    sys_read(fd as u64, &mut buf);
     sys_close(fd as u64);
 
     pass(b"SIGNALFD_POLL");
@@ -302,7 +302,7 @@ fn test_signalfd_mask_update() {
 
     // Read should return EAGAIN since mask is empty
     let mut buf = [0u8; 128];
-    let ret = sys_read(fd as u64, buf.as_mut_ptr(), 128);
+    let ret = sys_read(fd as u64, &mut buf);
     sys_close(fd as u64);
 
     if ret == -11 {

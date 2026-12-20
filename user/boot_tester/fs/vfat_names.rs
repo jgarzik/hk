@@ -88,7 +88,7 @@ fn check(t: &mut T) {
     t.ok(b"stat dir", vfat != 0, 0);
     t.eq(b"chdir DIR.", sys_chdir(c"/tmp/vci/DIR."), 0);
     let mut buf = [0u8; 64];
-    let r = sys_getcwd(buf.as_mut_ptr(), buf.len());
+    let r = sys_getcwd(&mut buf);
     let want = b"/tmp/vci/dir\0";
     t.ok(
         b"getcwd",
@@ -110,7 +110,7 @@ fn open_cached(p: &CStr) -> i64 {
     let mut how = [0u8; 24];
     how[..8].copy_from_slice(&u64::from(O_PATH).to_ne_bytes());
     how[16..].copy_from_slice(&RESOLVE_CACHED.to_ne_bytes());
-    let r = sys_openat2(-100, p, how.as_ptr(), how.len());
+    let r = sys_openat2(-100, p, &how);
     if r >= 0 {
         sys_close(r as u64);
     }
@@ -121,7 +121,7 @@ fn open_cached(p: &CStr) -> i64 {
 fn fd_is(fd: i64, want: &[u8]) -> bool {
     let p: Path = Path::new().add(b"/proc/self/fd/").add(fd);
     let mut buf = [0u8; 64];
-    let r = sys_readlink(&p, buf.as_mut_ptr(), buf.len() as u64);
+    let r = sys_readlink(&p, &mut buf);
     r == want.len() as i64 && &buf[..want.len()] == want
 }
 
@@ -172,7 +172,7 @@ fn put(path: &CStr, data: &[u8]) -> i64 {
     if fd < 0 {
         return fd;
     }
-    let r = sys_write(fd as u64, data.as_ptr(), data.len() as u64);
+    let r = sys_write(fd as u64, data);
     sys_close(fd as u64);
     r
 }
@@ -230,7 +230,7 @@ fn rename_over(dev: &CStr) {
     t.ok(b"b is a's inode", ia != 0 && ino(RB) == ia, ino(RB) as i64);
     if fd >= 0 {
         let mut b = [0u8; 8];
-        let n = sys_pread64(fd as i32, b.as_mut_ptr(), b.len() as u64, 0);
+        let n = sys_pread64(fd as i32, &mut b, 0);
         t.ok(b"replaced readable", n == 5 && &b[..5] == b"BBBBB", n);
         sys_close(fd as u64);
     }

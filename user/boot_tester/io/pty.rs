@@ -97,7 +97,7 @@ fn read_exact_timed(fd: u64, buf: &mut [u8], timeout_ms: i32) -> i64 {
         if pr <= 0 {
             break;
         }
-        let r = sys_read(fd, buf[got..].as_mut_ptr(), (buf.len() - got) as u64);
+        let r = sys_read(fd, &mut buf[got..]);
         if r == EINTR {
             continue;
         }
@@ -161,7 +161,7 @@ fn dir_has_names(dir_fd: u64, a: &[u8], b: &[u8]) -> bool {
     let mut saw_a = false;
     let mut saw_b = false;
     loop {
-        let n = sys_getdents64(dir_fd, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_getdents64(dir_fd, &mut buf);
         if n <= 0 {
             break;
         }
@@ -257,7 +257,7 @@ fn test_devpts() -> R {
         // Open slave by path and test slave -> master OPOST/ONLCR write
         let slave = sys_open(c"/tmp/ptytest/0", O_RDWR | O_NOCTTY, 0);
         check(b"open slave 0", slave >= 0, slave)?;
-        let w = sys_write(slave as u64, b"ok\n".as_ptr(), 3);
+        let w = sys_write(slave as u64, b"ok\n");
         check(b"slave write", w == 3, w)?;
         let mut rbuf = [0u8; 4];
         let n = read_exact_timed(master as u64, &mut rbuf, 500);
@@ -280,7 +280,7 @@ fn test_devpts() -> R {
     // Also verify /dev/ptmx resolving sibling /dev/pts mount
     ensure_devpts().map_err(|e| (b"mount /dev/pts" as &[u8], e))?;
     let (m, s, _idx) = open_pty_pair().map_err(|e| (b"open /dev/ptmx pair" as &[u8], e))?;
-    let w = sys_write(s, b"Z".as_ptr(), 1);
+    let w = sys_write(s, b"Z");
     let mut b1 = [0u8; 1];
     let n = read_exact_timed(m, &mut b1, 500);
     sys_close(s);
@@ -296,7 +296,7 @@ fn test_ntty_canon() -> R {
     let res = (|| -> R {
         // 1. Canonical line editing: "abx" + VERASE (0x7f) + "c" + CR (ICRNL -> NL)
         let input = b"abx\x7fc\r";
-        let w = sys_write(m, input.as_ptr(), input.len() as u64);
+        let w = sys_write(m, input);
         check(b"master write canon", w == input.len() as i64, w)?;
 
         let mut line = [0u8; 4];
@@ -315,20 +315,20 @@ fn test_ntty_canon() -> R {
 
         // 2. VKILL (0x15 Ctrl-U) wipes line before "good\n"
         let kill_in = b"junk\x15good\n";
-        let w = sys_write(m, kill_in.as_ptr(), kill_in.len() as u64);
+        let w = sys_write(m, kill_in);
         check(b"master write vkill", w == kill_in.len() as i64, w)?;
         let mut kbuf = [0u8; 5];
         let kn = read_exact_timed(s, &mut kbuf, 500);
         check(b"slave read after vkill", kn == 5 && &kbuf == b"good\n", kn)?;
 
         // 3. VEOF (0x04 Ctrl-D): flushes partial line without newline, then 0-byte EOF
-        let w = sys_write(m, b"part\x04".as_ptr(), 5);
+        let w = sys_write(m, b"part\x04");
         check(b"master write partial eof", w == 5, w)?;
         let mut pbuf = [0u8; 4];
         let pn = read_exact_timed(s, &mut pbuf, 500);
         check(b"slave read partial eof", pn == 4 && &pbuf == b"part", pn)?;
 
-        let w = sys_write(m, b"\x04".as_ptr(), 1);
+        let w = sys_write(m, b"\x04");
         check(b"master write empty eof", w == 1, w)?;
         let mut pfd = PollFd {
             fd: s as i32,
@@ -342,7 +342,7 @@ fn test_ntty_canon() -> R {
             pr,
         )?;
         let mut zbuf = [0u8; 8];
-        let zn = sys_read(s, zbuf.as_mut_ptr(), zbuf.len() as u64);
+        let zn = sys_read(s, &mut zbuf);
         check(b"slave read 0 on VEOF", zn == 0, zn)?;
         Ok(())
     })();
@@ -374,7 +374,7 @@ fn test_ntty_raw() -> R {
         check(b"TCSETS raw vmin=3", r == 0, r)?;
 
         // Write 2 bytes: below VMIN=3 so poll must not report readable yet
-        let w = sys_write(m, b"12".as_ptr(), 2);
+        let w = sys_write(m, b"12");
         check(b"write 2 bytes", w == 2, w)?;
         let mut pfd = PollFd {
             fd: s as i32,
@@ -385,7 +385,7 @@ fn test_ntty_raw() -> R {
         check(b"poll below VMIN=3", pr == 0, pr)?;
 
         // 3rd byte satisfies VMIN=3
-        let w = sys_write(m, b"3".as_ptr(), 1);
+        let w = sys_write(m, b"3");
         check(b"write 3rd byte", w == 1, w)?;
         let mut rbuf = [0u8; 3];
         let n = read_exact_timed(s, &mut rbuf, 500);
@@ -406,7 +406,7 @@ fn test_ntty_raw() -> R {
         let r = sys_ioctl(s as i32, TCSETS, t.as_ptr() as u64);
         check(b"TCSETS vmin=0 vtime=1", r == 0, r)?;
         let mut tbuf = [0u8; 8];
-        let tn = sys_read(s, tbuf.as_mut_ptr(), tbuf.len() as u64);
+        let tn = sys_read(s, &mut tbuf);
         check(b"raw VTIME=1 timeout read=0", tn == 0, tn)?;
         Ok(())
     })();
@@ -447,7 +447,7 @@ fn test_ntty_isig() -> R {
         }
         SIG_COUNT.store(0, Ordering::Relaxed);
         sigaction(SIGINT, sig_inc as *const () as usize as u64, 0);
-        let _ = sys_write(pfd[1] as u64, b"R".as_ptr(), 1);
+        let _ = sys_write(pfd[1] as u64, b"R");
         sys_close(pfd[1] as u64);
 
         // Wait up to 1s for SIGINT (poll returns EINTR when signal runs)
@@ -468,11 +468,11 @@ fn test_ntty_isig() -> R {
 
     sys_close(pfd[1] as u64);
     let mut ready = [0u8; 1];
-    let rn = sys_read(pfd[0] as u64, ready.as_mut_ptr(), 1);
+    let rn = sys_read(pfd[0] as u64, &mut ready);
     sys_close(pfd[0] as u64);
 
     // Send VINTR (Ctrl-C) from master
-    let w = sys_write(m as u64, b"\x03".as_ptr(), 1);
+    let w = sys_write(m as u64, b"\x03");
     let mut status: i32 = 0;
     let wr = sys_wait4(pid, &mut status, 0, 0);
     sys_close(m as u64);
@@ -520,7 +520,7 @@ fn test_winsz_close() -> R {
             }
             SIG_COUNT.store(0, Ordering::Relaxed);
             sigaction(SIGWINCH, sig_inc as *const () as usize as u64, 0);
-            let _ = sys_write(pfd[1] as u64, b"R".as_ptr(), 1);
+            let _ = sys_write(pfd[1] as u64, b"R");
             sys_close(pfd[1] as u64);
 
             let mut dummy = PollFd {
@@ -540,7 +540,7 @@ fn test_winsz_close() -> R {
 
         sys_close(pfd[1] as u64);
         let mut ready = [0u8; 1];
-        let rn = sys_read(pfd[0] as u64, ready.as_mut_ptr(), 1);
+        let rn = sys_read(pfd[0] as u64, &mut ready);
         sys_close(pfd[0] as u64);
 
         let ws: [u16; 4] = [40, 120, 0, 0];
@@ -560,7 +560,7 @@ fn test_winsz_close() -> R {
     // 2. Slave writes then closes -> master drains bytes then gets EIO & POLLHUP
     {
         let (m, s, _) = open_pty_pair().map_err(|e| (b"open pty drain" as &[u8], e))?;
-        let w = sys_write(s, b"tail\n".as_ptr(), 5);
+        let w = sys_write(s, b"tail\n");
         sys_close(s);
         check(b"slave write tail", w == 5, w)?;
 
@@ -568,7 +568,7 @@ fn test_winsz_close() -> R {
         let mut got = 0usize;
         let mut end_err = 0i64;
         for _ in 0..8 {
-            let r = sys_read(m, buf[got..].as_mut_ptr(), (buf.len() - got) as u64);
+            let r = sys_read(m, &mut buf[got..]);
             if r > 0 {
                 got += r as usize;
             } else {
@@ -608,7 +608,7 @@ fn test_winsz_close() -> R {
         };
         let pr = sys_poll(&mut pfd, 1, 100);
         let mut b = [0u8; 8];
-        let r = sys_read(s, b.as_mut_ptr(), b.len() as u64);
+        let r = sys_read(s, &mut b);
 
         // Allocate another pty while hung-up slave `s` is still open: must not reuse `idx1`
         let m2 = sys_open(c"/dev/ptmx", O_RDWR | O_NOCTTY, 0);
@@ -668,7 +668,7 @@ fn test_winsz_close() -> R {
         };
         let pr = sys_poll(&mut pfd, 1, 500);
         let mut b = [0u8; 8];
-        let rr = sys_read(m as u64, b.as_mut_ptr(), b.len() as u64);
+        let rr = sys_read(m as u64, &mut b);
         sys_close(m as u64);
 
         check(

@@ -157,13 +157,13 @@ pub fn set(fd: i32, n: u32) {
     let mut b = [0u8; 12];
     let len = fmt_u32(n, &mut b);
     sys_lseek(fd, 0, 0);
-    sys_write(fd as u64, b.as_ptr(), len as u64);
+    sys_write(fd as u64, &b[..len]);
 }
 
 pub fn get(fd: i32) -> u32 {
     let mut b = [0u8; 16];
     sys_lseek(fd, 0, 0);
-    let n = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
+    let n = sys_read(fd as u64, &mut b);
     b[..n.max(0) as usize]
         .iter()
         .take_while(|c| c.is_ascii_digit())
@@ -196,7 +196,7 @@ fn unix_sockets() -> i64 {
     let mut lines = 0;
     let mut b = [0u8; 512];
     loop {
-        let n = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
+        let n = sys_read(fd as u64, &mut b);
         if n <= 0 {
             break;
         }
@@ -271,7 +271,7 @@ fn epoll_add(fd: i32) {
         if r == 0 {
             let mut got = [EpollEvent { events: 0, data: 0 }; 2];
             let one = 1u64.to_ne_bytes();
-            sys_write(efd as u64, one.as_ptr(), 8);
+            sys_write(efd as u64, &one[..8]);
             t.eq(b"heard", sys_epoll_wait(ep, got.as_mut_ptr(), 2, 0), 1);
         } else {
             failed += 1;
@@ -321,9 +321,9 @@ fn xattr() -> i64 {
     let fd = sys_open(p, O_CREAT | O_RDWR, 0o600);
     sys_close(fd as u64);
     let v = [b'v'; 64];
-    let r = hk_syscall::sys_setxattr(p, c"user.t", v.as_ptr(), 64, 0);
+    let r = hk_syscall::sys_setxattr(p, c"user.t", &v, 0);
     let mut b = [0u8; 64];
-    let g = hk_syscall::sys_getxattr(p, c"user.t", b.as_mut_ptr(), 64);
+    let g = hk_syscall::sys_getxattr(p, c"user.t", &mut b);
     sys_unlink(p);
     if r < 0 { r } else { g.min(0) }
 }
@@ -444,10 +444,10 @@ fn knob(path: &CStr, set: &[u8]) -> ([u8; 16], i64) {
         return (b, -1);
     }
     let fd = fd as i32;
-    let n = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
+    let n = sys_read(fd as u64, &mut b);
     if !set.is_empty() {
         sys_lseek(fd, 0, 0);
-        sys_write(fd as u64, set.as_ptr(), set.len() as u64);
+        sys_write(fd as u64, set);
     }
     sys_close(fd as u64);
     (b, n)

@@ -163,7 +163,7 @@ fn test_unshare_newuts() {
 
         // Set hostname in new namespace
         let new_name = b"nstest\0";
-        let ret = sys_sethostname(new_name.as_ptr(), 6);
+        let ret = sys_sethostname(&new_name[..6]);
         if ret != 0 {
             sys_exit(2);
         }
@@ -204,7 +204,7 @@ fn test_unshare_newuts() {
 /// gives for a namespace link of type `ty`; 0 if it is not that
 fn ns_link(path: &CStr, ty: &[u8]) -> u64 {
     let mut b = [0u8; 64];
-    let n = hk_syscall::sys_readlink(path, b.as_mut_ptr(), b.len() as u64);
+    let n = hk_syscall::sys_readlink(path, &mut b);
     if n <= 0 {
         return 0;
     }

@@ -170,10 +170,10 @@ fn ns_dropped() -> u64 {
         return 1;
     }
     let name = b"nocap";
-    if hk_syscall::sys_sethostname(name.as_ptr(), name.len() as u64) != EPERM {
+    if hk_syscall::sys_sethostname(name) != EPERM {
         return 2;
     }
-    if hk_syscall::sys_setdomainname(name.as_ptr(), name.len() as u64) != EPERM {
+    if hk_syscall::sys_setdomainname(name) != EPERM {
         return 3;
     }
     if hk_syscall::sys_unshare(CLONE_NEWUTS) != EPERM {
@@ -201,7 +201,7 @@ fn ns_kept() -> u64 {
         return 3;
     }
     let name = b"capns";
-    if hk_syscall::sys_sethostname(name.as_ptr(), name.len() as u64) != 0 {
+    if hk_syscall::sys_sethostname(name) != 0 {
         return 4;
     }
     0
@@ -453,13 +453,7 @@ const KEY_USR_ALL: u64 = 0x003f_0000;
 
 fn add_key(desc: &CStr) -> i64 {
     let payload = b"secret";
-    hk_syscall::sys_add_key(
-        c"user",
-        desc,
-        payload.as_ptr(),
-        payload.len(),
-        KEY_SPEC_PROCESS_KEYRING,
-    )
+    hk_syscall::sys_add_key(c"user", desc, payload, KEY_SPEC_PROCESS_KEYRING)
 }
 
 fn keyctl(cmd: i32, a2: u64, a3: u64, a4: u64) -> i64 {
@@ -508,9 +502,8 @@ fn key_search_nested() -> u64 {
     const ALL: u64 = 0x3f3f_0000;
     const NO_SEARCH: u64 = 0x3737_0000;
     let outer = add_keyring(c"ns_outer");
-    let inner =
-        hk_syscall::sys_add_key(c"keyring", c"ns_inner", core::ptr::null(), 0, outer as i32);
-    let key = hk_syscall::sys_add_key(c"user", c"ns_key", b"x".as_ptr(), 1, inner as i32);
+    let inner = hk_syscall::sys_add_key(c"keyring", c"ns_inner", None::<&[u8]>, outer as i32);
+    let key = hk_syscall::sys_add_key(c"user", c"ns_key", b"x", inner as i32);
     if outer <= 0 || inner <= 0 || key <= 0 {
         return 1;
     }
@@ -573,13 +566,7 @@ fn key_fork_keyrings() -> u64 {
 }
 
 fn add_keyring(desc: &CStr) -> i64 {
-    hk_syscall::sys_add_key(
-        c"keyring",
-        desc,
-        core::ptr::null(),
-        0,
-        KEY_SPEC_PROCESS_KEYRING,
-    )
+    hk_syscall::sys_add_key(c"keyring", desc, None::<&[u8]>, KEY_SPEC_PROCESS_KEYRING)
 }
 
 /// Serial of a key the parent creates, read by the forked child
@@ -604,8 +591,7 @@ fn key_quota() -> u64 {
         // Unique descriptions; well past the 200-key cap
         for i in 0..260i32 {
             let desc = key_desc(b"kq", i);
-            let r =
-                hk_syscall::sys_add_key(c"user", &desc, b"x".as_ptr(), 1, KEY_SPEC_PROCESS_KEYRING);
+            let r = hk_syscall::sys_add_key(c"user", &desc, b"x", KEY_SPEC_PROCESS_KEYRING);
             if r == EDQUOT {
                 // The cap is 200/user; keyrings this uid owns count too
                 // on Linux, so allow some slack
@@ -648,13 +634,7 @@ fn key_update_quota() -> u64 {
         for (i, k) in keys.iter_mut().enumerate() {
             let desc = Path::<8>::new().add(b"kuq").add(i);
             for _ in 0..200 {
-                *k = hk_syscall::sys_add_key(
-                    c"user",
-                    &desc,
-                    b"x".as_ptr(),
-                    1,
-                    KEY_SPEC_PROCESS_KEYRING,
-                );
+                *k = hk_syscall::sys_add_key(c"user", &desc, b"x", KEY_SPEC_PROCESS_KEYRING);
                 if *k != EDQUOT {
                     break;
                 }
@@ -699,7 +679,7 @@ fn key_gc() -> u64 {
         }
         let add = |i: i32| {
             let desc = key_desc(b"kg", i);
-            hk_syscall::sys_add_key(c"user", &desc, b"x".as_ptr(), 1, KEY_SPEC_PROCESS_KEYRING)
+            hk_syscall::sys_add_key(c"user", &desc, b"x", KEY_SPEC_PROCESS_KEYRING)
         };
         // The add that fails must fail for quota. Its error is the one
         // checked: keys of an earlier test of this uid may still be
@@ -1102,7 +1082,7 @@ fn bpf_sysctl() -> u64 {
         if fd < 0 {
             return fd;
         }
-        let r = hk_syscall::sys_write(fd as u64, v.as_ptr(), v.len() as u64);
+        let r = hk_syscall::sys_write(fd as u64, v);
         hk_syscall::sys_close(fd as u64);
         r
     };

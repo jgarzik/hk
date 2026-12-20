@@ -136,7 +136,7 @@ fn fsync() -> R {
     let fd = tmp_file(BUFFILE)?;
     let r = (|| {
         let c = Ctx::new(8)?;
-        sys_write(fd as u64, b"data".as_ptr(), 4);
+        sys_write(fd as u64, b"data");
         for (op, d) in [(IOCB_CMD_FSYNC, 1u64), (IOCB_CMD_FDSYNC, 2)] {
             c.submit1(&iocb(op, fd, 0, 0, 0, d))?;
             let mut ev = [IoEvent::default(); 1];
@@ -190,7 +190,7 @@ fn poll() -> R {
         c.submit1(&rd)?;
         crate::helpers::msleep(50);
         check(b"not ready", c.ready() == 0, i64::from(c.ready()))?;
-        sys_write(p[1] as u64, b"x".as_ptr(), 1);
+        sys_write(p[1] as u64, b"x");
         let mut ev = [IoEvent::default(); 1];
         c.get_all(&mut ev)?;
         check(
@@ -204,7 +204,7 @@ fn poll() -> R {
         check(b"pollout", e.res as u64 & POLLOUT != 0, e.res)?;
         // Drained; the finished one cannot be cancelled
         let mut x = [0u8; 1];
-        sys_read(p[0] as u64, x.as_mut_ptr(), 1);
+        sys_read(p[0] as u64, &mut x);
         let n = sys_io_cancel(c.0, &rd as *const Iocb as u64, 0);
         check(b"cancel finished", n == EINVAL, n)
     })();

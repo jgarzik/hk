@@ -30,11 +30,11 @@ impl Pipe {
     }
 
     fn put(&self, b: &[u8]) -> i64 {
-        sys_write(self.0[1] as u64, b.as_ptr(), b.len() as u64)
+        sys_write(self.0[1] as u64, b)
     }
 
     fn get(&self, b: &mut [u8]) -> i64 {
-        sys_read(self.0[0] as u64, b.as_mut_ptr(), b.len() as u64)
+        sys_read(self.0[0] as u64, &mut *b)
     }
 
     fn getfl(&self, end: usize) -> i64 {

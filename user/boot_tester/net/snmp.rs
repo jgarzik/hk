@@ -526,7 +526,7 @@ fn dev_lines(path: &CStr) -> i64 {
 fn test_proc_pid_net() {
     let mut t = T::new(b"PROC_PID_NET");
     let mut l = [0u8; 32];
-    let n = sys_readlink(c"/proc/net", l.as_mut_ptr(), l.len() as u64);
+    let n = sys_readlink(c"/proc/net", &mut l);
     t.ok(b"readlink", n == 8 && &l[..8] == b"self/net", n);
     let mut ready = [0i32; 2];
     let mut done = [0i32; 2];
@@ -554,18 +554,18 @@ fn test_proc_pid_net() {
             }
         }
         let b = [u8::from(ok)];
-        sys_write(ready[1] as u64, b.as_ptr(), 1);
+        sys_write(ready[1] as u64, &b[..1]);
         let mut c = [0u8; 1];
-        sys_read(done[0] as u64, c.as_mut_ptr(), 1);
+        sys_read(done[0] as u64, &mut c);
         sys_exit(0);
     }
     // The child's ends only: a read ends if the child dies
     close(ready[1]);
     close(done[0]);
     let mut b = [0u8; 1];
-    sys_read(ready[0] as u64, b.as_mut_ptr(), 1);
+    sys_read(ready[0] as u64, &mut b);
     if b[0] == 0 {
-        sys_write(done[1] as u64, b.as_ptr(), 1);
+        sys_write(done[1] as u64, &b);
         wait_child(pid);
         close(ready[0]);
         close(done[1]);
@@ -609,7 +609,7 @@ fn test_proc_pid_net() {
         dev_lines(c"/proc/self/net/dev") > 3,
         dev_lines(c"/proc/self/net/dev"),
     );
-    sys_write(done[1] as u64, b.as_ptr(), 1);
+    sys_write(done[1] as u64, &b);
     wait_child(pid);
     close(ready[0]);
     close(done[1]);

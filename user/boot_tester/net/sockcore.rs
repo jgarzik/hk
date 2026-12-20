@@ -64,7 +64,7 @@ fn test_proc_fd() {
     let (_, _, i) = ino(fd);
     let path: Path = Path::new().add(b"/proc/self/fd/").add(fd);
     let mut buf = [0u8; 64];
-    let r = sys_readlink(&path, buf.as_mut_ptr(), buf.len() as u64);
+    let r = sys_readlink(&path, &mut buf);
     let mut want = [0u8; 40];
     let w = fmt_socket(&mut want, i);
     t.ok(b"readlink", r == w as i64 && buf[..w] == want[..w], r);

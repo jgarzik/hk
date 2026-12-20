@@ -227,7 +227,7 @@ fn test_fallocate_keep_size() {
 
     // Write some initial data
     let data = b"hello";
-    let ret = sys_write(fd as u64, data.as_ptr(), data.len() as u64);
+    let ret = sys_write(fd as u64, data);
     if ret < 0 {
         print(b"FALLOCATE_KEEP_SIZE:FAIL: write returned ");
         print_num(ret);
@@ -288,7 +288,7 @@ fn test_copy_file_range_basic() {
         return;
     }
 
-    let ret = sys_write(src_fd as u64, test_data.as_ptr(), test_data.len() as u64);
+    let ret = sys_write(src_fd as u64, test_data);
     if ret < 0 {
         print(b"COPY_FILE_RANGE_BASIC:FAIL: write returned ");
         print_num(ret);
@@ -339,7 +339,7 @@ fn test_copy_file_range_basic() {
     // Read back from destination
     let mut buf = [0u8; 32];
     sys_lseek(dst_fd as i32, 0, SEEK_SET);
-    let ret = sys_read(dst_fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let ret = sys_read(dst_fd as u64, &mut buf);
     if ret < 0 {
         print(b"COPY_FILE_RANGE_BASIC:FAIL: read returned ");
         print_num(ret);
@@ -374,7 +374,7 @@ fn test_copy_file_range_with_offsets() {
         return;
     }
 
-    let ret = sys_write(src_fd as u64, test_data.as_ptr(), test_data.len() as u64);
+    let ret = sys_write(src_fd as u64, test_data);
     if ret < 0 {
         print(b"COPY_FILE_RANGE_OFFSETS:FAIL: write returned ");
         print_num(ret);
@@ -433,7 +433,7 @@ fn test_copy_file_range_with_offsets() {
     // Read back from destination - should be "EFGHIJKL"
     let mut buf = [0u8; 16];
     sys_lseek(dst_fd as i32, 0, SEEK_SET);
-    let ret = sys_read(dst_fd as u64, buf.as_mut_ptr(), 8);
+    let ret = sys_read(dst_fd as u64, &mut buf[..8]);
     if ret < 0 {
         print(b"COPY_FILE_RANGE_OFFSETS:FAIL: read returned ");
         print_num(ret);

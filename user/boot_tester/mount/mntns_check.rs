@@ -189,9 +189,9 @@ fn propagated_child() -> u8 {
     let pid = sys_fork();
     if pid == 0 {
         let ok = sys_unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0;
-        sys_write(ready[1] as u64, [u8::from(ok)].as_ptr(), 1);
+        sys_write(ready[1] as u64, &[u8::from(ok)]);
         let mut b = [0u8; 1];
-        sys_read(go[0] as u64, b.as_mut_ptr(), 1);
+        sys_read(go[0] as u64, &mut b);
         let code = first_bad(&[
             ok,
             sys_umount2(c"/tmp/mp/t/x", 0) == EINVAL,
@@ -200,9 +200,9 @@ fn propagated_child() -> u8 {
         sys_exit(u64::from(code));
     }
     let mut b = [0u8; 1];
-    sys_read(ready[0] as u64, b.as_mut_ptr(), 1);
+    sys_read(ready[0] as u64, &mut b);
     let bound = sys_mount(Some(c"/tmp/mt"), c"/tmp/mp/t", None, MS_BIND | MS_REC, 0);
-    sys_write(go[1] as u64, b"g".as_ptr(), 1);
+    sys_write(go[1] as u64, b"g");
     let mut ws = 0i32;
     sys_wait4(pid, &mut ws, 0, 0);
     if bound != 0 {

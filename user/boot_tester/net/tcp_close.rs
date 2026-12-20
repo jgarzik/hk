@@ -158,7 +158,7 @@ fn sibling(go: i32) -> i64 {
         return pid;
     }
     let mut b = [0u8; 1];
-    sys_read(go as u64, b.as_mut_ptr(), 1);
+    sys_read(go as u64, &mut b);
     msleep(300);
     let t0 = now_ms();
     for _ in 0..50 {
@@ -179,7 +179,7 @@ fn with_sibling(release: impl FnOnce(i32) -> i64) -> (i64, u64, i32, i32) {
     let mut p = [-1i32; 2];
     sys_pipe(p.as_mut_ptr());
     let pid = sibling(p[0]);
-    sys_write(p[1] as u64, b"g".as_ptr(), 1);
+    sys_write(p[1] as u64, b"g");
     let t0 = now_ms();
     let r = release(c);
     let ms = now_ms() - t0;
@@ -234,13 +234,13 @@ fn test_exit_linger() {
     let pid = sys_fork();
     if pid == 0 {
         let _c = stuck_client(l);
-        sys_write(p[1] as u64, b"x".as_ptr(), 1);
+        sys_write(p[1] as u64, b"x");
         sys_exit(0);
     }
     set_timeo(l, 10_000);
     let s = accept(l);
     let mut b = [0u8; 1];
-    t.eq(b"ready", sys_read(p[0] as u64, b.as_mut_ptr(), 1), 1);
+    t.eq(b"ready", sys_read(p[0] as u64, &mut b), 1);
     let t0 = now_ms();
     let st = wait_child(pid);
     let ms = now_ms() - t0;
@@ -291,13 +291,13 @@ fn test_linger_not_orphan() {
     let pid = sys_fork();
     if pid == 0 {
         let (_l, c, _s) = stuck_conn();
-        sys_write(p[1] as u64, b"x".as_ptr(), 1);
+        sys_write(p[1] as u64, b"x");
         let t0 = now_ms();
         close(c);
         sys_exit(u64::from(now_ms() - t0 < 3000));
     }
     let mut b = [0u8; 1];
-    sys_read(p[0] as u64, b.as_mut_ptr(), 1);
+    sys_read(p[0] as u64, &mut b);
     let before = orphans();
     msleep(500);
     // Others may end meanwhile

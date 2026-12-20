@@ -110,7 +110,7 @@ fn test_proc_self_cgroup() {
     print_num(fd);
 
     let mut buf = [0u8; 256];
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_read(fd as u64, &mut buf);
     if n < 0 {
         print(b"ERROR: read /proc/self/cgroup failed: ");
         print_num(n);
@@ -118,7 +118,7 @@ fn test_proc_self_cgroup() {
         print(b"Read ");
         print_num(n);
         print(b" bytes: ");
-        sys_write(1, buf.as_ptr(), n as u64);
+        sys_write(1, &buf[..n as usize]);
     }
     sys_close(fd as u64);
 }
@@ -147,9 +147,9 @@ fn test_read_control_files() {
     } else {
         print(b"cgroup.controllers: ");
         let mut buf = [0u8; 256];
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(fd as u64, &mut buf);
         if n > 0 {
-            sys_write(1, buf.as_ptr(), n as u64);
+            sys_write(1, &buf[..n as usize]);
         } else {
             println(b"(empty)");
         }
@@ -165,9 +165,9 @@ fn test_read_control_files() {
     } else {
         print(b"cgroup.procs: ");
         let mut buf = [0u8; 256];
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(fd as u64, &mut buf);
         if n > 0 {
-            sys_write(1, buf.as_ptr(), n as u64);
+            sys_write(1, &buf[..n as usize]);
         } else {
             println(b"(empty)");
         }
@@ -183,9 +183,9 @@ fn test_read_control_files() {
     } else {
         print(b"test_cgroup/pids.max: ");
         let mut buf = [0u8; 64];
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(fd as u64, &mut buf);
         if n > 0 {
-            sys_write(1, buf.as_ptr(), n as u64);
+            sys_write(1, &buf[..n as usize]);
         }
         sys_close(fd as u64);
     }
@@ -198,7 +198,7 @@ fn test_write_pids_max() {
     let fd = sys_open(subtree_control_path, O_RDWR, 0);
     if fd >= 0 {
         let enable_pids = b"+pids";
-        let ret = sys_write(fd as u64, enable_pids.as_ptr(), enable_pids.len() as u64);
+        let ret = sys_write(fd as u64, enable_pids);
         if ret < 0 {
             print(b"Note: enabling pids controller returned: ");
             print_num(ret);
@@ -219,7 +219,7 @@ fn test_write_pids_max() {
 
     // Set pids.max to 100
     let limit = b"100";
-    let ret = sys_write(fd as u64, limit.as_ptr(), limit.len() as u64);
+    let ret = sys_write(fd as u64, limit);
     if ret < 0 {
         print(b"ERROR: write pids.max failed: ");
         print_num(ret);
@@ -233,9 +233,9 @@ fn test_write_pids_max() {
     if fd >= 0 {
         print(b"Verify pids.max: ");
         let mut buf = [0u8; 64];
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(fd as u64, &mut buf);
         if n > 0 {
-            sys_write(1, buf.as_ptr(), n as u64);
+            sys_write(1, &buf[..n as usize]);
         }
         sys_close(fd as u64);
     }

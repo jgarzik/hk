@@ -48,11 +48,11 @@ pub fn run_tests() {
         sys_exit(child(up[1], down[0]));
     }
     let mut c = [0u8; 1];
-    let ready = sys_read(up[0] as u64, c.as_mut_ptr(), 1) == 1;
+    let ready = sys_read(up[0] as u64, &mut c) == 1;
     let rm = sys_rmdir(DIR);
     let un = sys_unlink(FILE);
     let rn = sys_rename(SRC, REPL);
-    sys_write(down[1] as u64, b"g".as_ptr(), 1);
+    sys_write(down[1] as u64, b"g");
     let mut st = 0i32;
     sys_wait4(pid, &mut st, 0, 0);
     let code = if ready { (st >> 8) as i64 } else { -1 };
@@ -99,9 +99,9 @@ fn child(up: i32, down: i32) -> u64 {
     }
     let mut buf = [0u8; 16384];
     let before = [b"/tmp/dt_d".as_slice(), b"/tmp/dt_f", b"/tmp/dt_r"].map(|m| on(&mut buf, m));
-    sys_write(up as u64, b"r".as_ptr(), 1);
+    sys_write(up as u64, b"r");
     let mut c = [0u8; 1];
-    sys_read(down as u64, c.as_mut_ptr(), 1);
+    sys_read(down as u64, &mut c);
     let after = [b"/tmp/dt_d".as_slice(), b"/tmp/dt_f", b"/tmp/dt_r"].map(|m| on(&mut buf, m));
     let want = [2, 1, 1];
     let mut code = 0;
@@ -123,7 +123,7 @@ fn on(buf: &mut [u8], mp: &[u8]) -> usize {
     let fd = sys_open(c"/proc/self/mountinfo", O_RDONLY, 0);
     let mut n = 0usize;
     while fd >= 0 && n < buf.len() {
-        let r = sys_read(fd as u64, buf[n..].as_mut_ptr(), (buf.len() - n) as u64);
+        let r = sys_read(fd as u64, &mut buf[n..]);
         if r <= 0 {
             break;
         }

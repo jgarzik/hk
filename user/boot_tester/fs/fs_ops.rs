@@ -99,7 +99,7 @@ fn test_symlink() {
 fn test_readlink() {
     let symlink_path = c"/link_to_test";
     let mut readlink_buf: [u8; 64] = [0; 64];
-    let ret = sys_readlink(symlink_path, readlink_buf.as_mut_ptr(), 64);
+    let ret = sys_readlink(symlink_path, &mut readlink_buf);
     if ret == 9 {
         // "/test.txt" is 9 bytes
         pass(b"READLINK");
@@ -129,7 +129,7 @@ fn test_symlink_read() {
     let fd = sys_open(symlink_path, O_RDONLY, 0);
     if fd >= 0 {
         let mut buf: [u8; 64] = [0; 64];
-        let bytes_read = sys_read(fd as u64, buf.as_mut_ptr(), 64);
+        let bytes_read = sys_read(fd as u64, &mut buf);
         sys_close(fd as u64);
         if bytes_read == 17 {
             pass(b"SYMLINK_READ");
@@ -161,7 +161,7 @@ fn test_symlink_eexist() {
 fn test_readlink_einval() {
     let regular_file = c"/test.txt";
     let mut buf: [u8; 64] = [0; 64];
-    let ret = sys_readlink(regular_file, buf.as_mut_ptr(), 64);
+    let ret = sys_readlink(regular_file, &mut buf);
     if ret == -22 {
         // EINVAL
         pass(b"READLINK_EINVAL");
@@ -180,7 +180,7 @@ fn test_link() {
         let fd = sys_open(hardlink_newpath, O_RDONLY, 0);
         if fd >= 0 {
             let mut buf: [u8; 64] = [0; 64];
-            let bytes_read = sys_read(fd as u64, buf.as_mut_ptr(), 64);
+            let bytes_read = sys_read(fd as u64, &mut buf);
             sys_close(fd as u64);
             if bytes_read == 17 {
                 pass(b"LINK");
@@ -392,9 +392,9 @@ fn print_proc_mounts() {
         return;
     }
     let mut buf = [0u8; 256];
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_read(fd as u64, &mut buf);
     if n > 0 {
-        sys_write(1, buf.as_ptr(), n as u64);
+        sys_write(1, &buf[..n as usize]);
     }
     sys_close(fd as u64);
 }
@@ -476,10 +476,10 @@ fn mount_vfat() -> bool {
         print_num(fd);
     } else {
         let mut buf = [0u8; 64];
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), 64);
+        let n = sys_read(fd as u64, &mut buf);
         if n > 0 {
             print(b"HELLO.TXT contents: ");
-            sys_write(1, buf.as_ptr(), n as u64);
+            sys_write(1, &buf[..n as usize]);
         }
         sys_close(fd as u64);
     }
@@ -515,7 +515,7 @@ fn test_vfat_case_insensitive() {
         print_num(fd);
         return;
     }
-    sys_write(fd as u64, b"case test".as_ptr(), 9);
+    sys_write(fd as u64, b"case test");
     sys_close(fd as u64);
 
     // Try to open with uppercase name
@@ -523,7 +523,7 @@ fn test_vfat_case_insensitive() {
     let fd = sys_open(uppercase, O_RDONLY, 0);
     if fd >= 0 {
         let mut buf = [0u8; 20];
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), 20);
+        let n = sys_read(fd as u64, &mut buf);
         sys_close(fd as u64);
         if n == 9 && &buf[..9] == b"case test" {
             pass(b"VFAT_CASE_INSENSITIVE");

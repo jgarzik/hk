@@ -175,7 +175,7 @@ fn test_proc_login() {
         if lfd < 0 {
             sys_exit(13);
         }
-        let n = sys_read(lfd as u64, b.as_mut_ptr(), b.len() as u64);
+        let n = sys_read(lfd as u64, &mut b);
         if n <= 0 || b[n as usize - 1] == b'\n' {
             sys_close(lfd as u64);
             sys_exit(14);
@@ -188,13 +188,13 @@ fn test_proc_login() {
             sys_close(lfd as u64);
             sys_exit(16);
         }
-        if sys_write(lfd as u64, b"1000".as_ptr(), 4) != 4 {
+        if sys_write(lfd as u64, b"1000") != 4 {
             sys_close(lfd as u64);
             sys_exit(17);
         }
         // Linux proc_loginuid_write does not advance *ppos: a second write on the
         // same fd without lseek(0) still sees pos == 0 (CAP_AUDIT_CONTROL held).
-        if sys_write(lfd as u64, b"1000".as_ptr(), 4) != 4 {
+        if sys_write(lfd as u64, b"1000") != 4 {
             sys_close(lfd as u64);
             sys_exit(18);
         }

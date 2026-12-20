@@ -1,6 +1,7 @@
 //! POSIX and SysV IPC, futexes
 
 use crate::arch::*;
+use crate::buf::{Dst, Src};
 use crate::types::*;
 use core::ffi::CStr;
 
@@ -18,26 +19,21 @@ pub fn sys_mq_unlink(name: &CStr) -> i64 {
 
 /// mq_timedsend(mqdes, msg_ptr, msg_len, msg_prio, abs_timeout)
 #[inline(always)]
-pub fn sys_mq_timedsend(
-    mqdes: i32,
-    msg: *const u8,
-    len: usize,
-    prio: u32,
-    timeout: *const Timespec,
-) -> i64 {
-    unsafe { syscall!(SYS_MQ_TIMEDSEND, mqdes, msg, len, prio, timeout) }
+pub fn sys_mq_timedsend(mqdes: i32, msg: impl Src, prio: u32, timeout: *const Timespec) -> i64 {
+    let (ptr, len) = msg.raw();
+    unsafe { syscall!(SYS_MQ_TIMEDSEND, mqdes, ptr, len, prio, timeout) }
 }
 
 /// mq_timedreceive(mqdes, msg_ptr, msg_len, msg_prio, abs_timeout)
 #[inline(always)]
 pub fn sys_mq_timedreceive(
     mqdes: i32,
-    msg: *mut u8,
-    len: usize,
+    msg: impl Dst,
     prio: *mut u32,
     timeout: *const Timespec,
 ) -> i64 {
-    unsafe { syscall!(SYS_MQ_TIMEDRECEIVE, mqdes, msg, len, prio, timeout) }
+    let (ptr, len) = msg.raw();
+    unsafe { syscall!(SYS_MQ_TIMEDRECEIVE, mqdes, ptr, len, prio, timeout) }
 }
 
 /// mq_notify(mqdes, sevp)

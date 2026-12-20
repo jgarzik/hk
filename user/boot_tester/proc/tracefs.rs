@@ -101,7 +101,7 @@ fn open_cached(dfd: i32, p: &CStr) -> i64 {
     let mut how = [0u8; 24];
     how[..8].copy_from_slice(&u64::from(O_PATH).to_ne_bytes());
     how[16..].copy_from_slice(&RESOLVE_CACHED.to_ne_bytes());
-    let r = sys_openat2(dfd, p, how.as_ptr(), how.len());
+    let r = sys_openat2(dfd, p, &how);
     if r >= 0 {
         sys_close(r as u64);
     }
@@ -216,7 +216,7 @@ pub fn truncate() -> i64 {
     if fd < 0 {
         return fd;
     }
-    let w = sys_write(fd as u64, b"\n".as_ptr(), 1);
+    let w = sys_write(fd as u64, b"\n");
     sys_close(fd as u64);
     if w == 1 { 0 } else { w - 1000 }
 }
@@ -244,7 +244,7 @@ fn write_str(path: &CStr, data: &[u8]) -> i64 {
     if fd < 0 {
         return fd;
     }
-    let r = sys_write(fd as u64, data.as_ptr(), data.len() as u64);
+    let r = sys_write(fd as u64, data);
     sys_close(fd as u64);
     r
 }
@@ -265,7 +265,7 @@ fn xhci_work() {
         return;
     }
     if let Ok(b) = crate::uring::dio::Buf::new(4096) {
-        sys_pread64(fd as i32, b.p, 4096, 0);
+        sys_pread64(fd as i32, b.span(0, 4096), 0);
     }
     sys_close(fd as u64);
 }

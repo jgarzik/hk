@@ -78,7 +78,7 @@ fn start(f: extern "C" fn(u64) -> !, arg: u64) -> i64 {
 /// Read a byte from `fd`, then exit the thread with status 3
 extern "C" fn exit3_after(fd: u64) -> ! {
     let mut c = [0u8; 1];
-    sys_read(fd, c.as_mut_ptr(), 1);
+    sys_read(fd, &mut c);
     sys_exit(3)
 }
 
@@ -123,18 +123,18 @@ fn poll_group() -> i32 {
     let c = sys_fork();
     if c == 0 {
         let t = [start(exit3_after, block[0] as u64)];
-        sys_write(tids[1] as u64, t.as_ptr() as *const u8, 8);
+        sys_write(tids[1] as u64, &t);
         let mut b = [0u8; 1];
-        sys_read(lead[0] as u64, b.as_mut_ptr(), 1);
+        sys_read(lead[0] as u64, &mut b);
         // The leader alone: the thread is still listed
         sys_exit(0);
     }
     let pidfd = sys_pidfd_open(c as i32, 0);
     let mut t = [0i64; 1];
-    sys_read(tids[0] as u64, t.as_mut_ptr() as *mut u8, 8);
+    sys_read(tids[0] as u64, &mut t);
     let seized = sys_ptrace(PTRACE_SEIZE, t[0], 0, 0);
-    sys_write(block[1] as u64, b"t".as_ptr(), 1);
-    sys_write(lead[1] as u64, b"l".as_ptr(), 1);
+    sys_write(block[1] as u64, b"t");
+    sys_write(lead[1] as u64, b"l");
     let r = if pidfd < 0 || t[0] <= 0 || seized != 0 {
         1
     } else if poll_in(pidfd, 300) != 0 {
@@ -168,7 +168,7 @@ fn poll_group() -> i32 {
 /// Read a byte from `fd`, then exit the thread
 extern "C" fn exit_after(fd: u64) -> ! {
     let mut c = [0u8; 1];
-    sys_read(fd, c.as_mut_ptr(), 1);
+    sys_read(fd, &mut c);
     sys_exit(0)
 }
 
@@ -182,7 +182,7 @@ fn test_pidfd_open_thread() {
         sys_pipe2(go.as_mut_ptr(), 0);
         let t = start(exit_after, go[0] as u64);
         let r = sys_pidfd_open(t as i32, 0);
-        sys_write(go[1] as u64, b"x".as_ptr(), 1);
+        sys_write(go[1] as u64, b"x");
         join(&raw mut CTID);
         let want = if linux_at_least(6, 16) { -2 } else { -22 };
         sys_exit_group(if t > 0 && r == want { 0 } else { 1 });
@@ -402,7 +402,7 @@ fn autoreap_poll() -> i32 {
         // Exit once the parent closes the pipe
         sys_close(go[1] as u64);
         let mut b = [0u8; 1];
-        sys_read(go[0] as u64, b.as_mut_ptr(), 1);
+        sys_read(go[0] as u64, &mut b);
         sys_exit(0);
     }
     let pidfd = sys_pidfd_open(c as i32, 0);
@@ -451,7 +451,7 @@ fn test_pidfd_fdinfo() {
     }
 
     let mut buf = [0u8; 256];
-    let bytes_read = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let bytes_read = sys_read(fd as u64, &mut buf);
     sys_close(fd as u64);
 
     if bytes_read < 0 {

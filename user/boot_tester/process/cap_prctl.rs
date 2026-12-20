@@ -128,12 +128,12 @@ fn make_suid_copy() -> bool {
     let mut buf = [0u8; 4096];
     let mut ok = true;
     loop {
-        let n = sys_read(src as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(src as u64, &mut buf);
         if n <= 0 {
             ok &= n == 0;
             break;
         }
-        ok &= sys_write(dst as u64, buf.as_ptr(), n as u64) == n;
+        ok &= sys_write(dst as u64, &buf[..n as usize]) == n;
     }
     sys_close(src as u64);
     sys_close(dst as u64);

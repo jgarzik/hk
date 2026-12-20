@@ -51,12 +51,12 @@ fn memdev() {
     let zero = open(c"/dev/zero", O_RDWR);
     let rnd = open(c"/dev/urandom", O_RDONLY);
     let mut b = [0xffu8; 16];
-    let z = sys_pread64(zero, b.as_mut_ptr(), 16, 100);
+    let z = sys_pread64(zero, &mut b, 100);
     let zeros = b.iter().all(|&c| c == 0);
-    let zw = sys_pwrite64(zero, b"abc".as_ptr(), 3, 9);
-    let nr = sys_pread64(null, b.as_mut_ptr(), 16, 5);
-    let nw = sys_pwrite64(null, b"hello".as_ptr(), 5, 7);
-    let rr = sys_pread64(rnd, b.as_mut_ptr(), 8, 0);
+    let zw = sys_pwrite64(zero, b"abc", 9);
+    let nr = sys_pread64(null, &mut b, 5);
+    let nw = sys_pwrite64(null, b"hello", 7);
+    let rr = sys_pread64(rnd, &mut b[..8], 0);
     let ns = sys_lseek(null, 100, SEEK_SET);
     let zs = sys_lseek(zero, 0, SEEK_END);
     let rs = sys_lseek(rnd, 5, SEEK_SET);
@@ -82,11 +82,11 @@ fn memdev() {
 /// returns read()'s bytes from `off` on, and leaves the position
 fn pread_matches(fd: i32, off: usize) -> (i64, bool) {
     let mut whole = [0u8; 4096];
-    let m = sys_read(fd as u64, whole.as_mut_ptr(), 4096);
+    let m = sys_read(fd as u64, &mut whole);
     let mut part = [0u8; 4096];
-    let n = sys_pread64(fd, part.as_mut_ptr(), 4096, off as i64);
+    let n = sys_pread64(fd, &mut part, off as i64);
     let mut again = [0u8; 8];
-    let after = sys_read(fd as u64, again.as_mut_ptr(), 8);
+    let after = sys_read(fd as u64, &mut again);
     let ok = m > off as i64
         && n == m - off as i64
         && part[..n as usize] == whole[off..m as usize]
@@ -99,18 +99,18 @@ fn procsys() {
     let fd = open(p, O_RDWR);
     // A number reads only from offset 0 (Linux do_proc_dointvec)
     let mut b = [0u8; 24];
-    let n = sys_pread64(fd, b.as_mut_ptr(), 24, 2);
-    let r0 = sys_pread64(fd, b.as_mut_ptr(), 24, 0);
+    let n = sys_pread64(fd, &mut b, 2);
+    let r0 = sys_pread64(fd, &mut b, 0);
     let matches = n == 0 && r0 > 2;
     // pwrite at 0 stores: the value read back
     let mut old = [0u8; 24];
-    let on = sys_pread64(fd, old.as_mut_ptr(), 24, 0);
-    let w = sys_pwrite64(fd, b"70000\n".as_ptr(), 6, 0);
+    let on = sys_pread64(fd, &mut old, 0);
+    let w = sys_pwrite64(fd, b"70000\n", 0);
     let mut now = [0u8; 24];
-    let nn = sys_pread64(fd, now.as_mut_ptr(), 24, 0);
+    let nn = sys_pread64(fd, &mut now, 0);
     let stored = nn == 6 && &now[..6] == b"70000\n";
     if on > 0 {
-        sys_pwrite64(fd, old.as_ptr(), on as u64, 0);
+        sys_pwrite64(fd, &old[..on as usize], 0);
     }
     sys_close(fd as u64);
     report(

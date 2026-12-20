@@ -1,6 +1,7 @@
 //! Files, directories, attributes and file system events
 
 use crate::arch::*;
+use crate::buf::{Dst, Src};
 use crate::types::*;
 use core::ffi::CStr;
 
@@ -40,8 +41,10 @@ pub fn sys_openat(dirfd: i32, path: &CStr, flags: u32, mode: u32) -> i64 {
 
 /// openat2(dirfd, path, how, size)
 #[inline(always)]
-pub fn sys_openat2(dirfd: i32, path: &CStr, how: *const u8, size: usize) -> i64 {
-    unsafe { syscall!(SYS_OPENAT2, dirfd, path, how, size) }
+pub fn sys_openat2(dirfd: i32, path: &CStr, how: impl Src) -> i64 {
+    let (ptr, len) = how.raw();
+    // SAFETY: `Src`'s contract covers the memory passed; the names are C strings
+    unsafe { syscall!(SYS_OPENAT2, dirfd, path, ptr, len) }
 }
 
 /// name_to_handle_at(dfd, name, handle, mnt_id, flag)
@@ -73,8 +76,10 @@ pub fn sys_fchownat(dirfd: i32, pathname: &CStr, owner: u32, group: u32, flags: 
 }
 
 #[inline(always)]
-pub fn sys_readlinkat(dirfd: i32, pathname: &CStr, buf: *mut u8, bufsiz: u64) -> i64 {
-    unsafe { syscall!(SYS_READLINKAT, dirfd, pathname, buf, bufsiz) }
+pub fn sys_readlinkat(dirfd: i32, pathname: &CStr, buf: impl Dst) -> i64 {
+    let (ptr, len) = buf.raw();
+    // SAFETY: `Dst`'s contract covers the memory passed; the names are C strings
+    unsafe { syscall!(SYS_READLINKAT, dirfd, pathname, ptr, len) }
 }
 
 /// linkat(olddirfd, oldpath, newdirfd, newpath, flags)
@@ -178,8 +183,10 @@ pub fn sys_syncfs(fd: i32) -> i64 {
 
 /// getcwd(buf, size)
 #[inline(always)]
-pub fn sys_getcwd(buf: *mut u8, size: usize) -> i64 {
-    unsafe { syscall!(SYS_GETCWD, buf, size) }
+pub fn sys_getcwd(buf: impl Dst) -> i64 {
+    let (ptr, len) = buf.raw();
+    // SAFETY: `Dst`'s contract covers the memory passed
+    unsafe { syscall!(SYS_GETCWD, ptr, len) }
 }
 
 /// fstat(fd, statbuf)
@@ -214,48 +221,66 @@ pub fn sys_statx(dirfd: i32, pathname: &CStr, flags: i32, mask: u32, buf: *mut S
 }
 
 #[inline(always)]
-pub fn sys_setxattr(path: &CStr, name: &CStr, value: *const u8, size: usize, flags: i32) -> i64 {
-    unsafe { syscall!(SYS_SETXATTR, path, name, value, size, flags) }
+pub fn sys_setxattr(path: &CStr, name: &CStr, value: impl Src, flags: i32) -> i64 {
+    let (ptr, len) = value.raw();
+    // SAFETY: `Src`'s contract covers the memory passed; the names are C strings
+    unsafe { syscall!(SYS_SETXATTR, path, name, ptr, len, flags) }
 }
 
 #[inline(always)]
-pub fn sys_lsetxattr(path: &CStr, name: &CStr, value: *const u8, size: usize, flags: i32) -> i64 {
-    unsafe { syscall!(SYS_LSETXATTR, path, name, value, size, flags) }
+pub fn sys_lsetxattr(path: &CStr, name: &CStr, value: impl Src, flags: i32) -> i64 {
+    let (ptr, len) = value.raw();
+    // SAFETY: `Src`'s contract covers the memory passed; the names are C strings
+    unsafe { syscall!(SYS_LSETXATTR, path, name, ptr, len, flags) }
 }
 
 #[inline(always)]
-pub fn sys_fsetxattr(fd: i32, name: &CStr, value: *const u8, size: usize, flags: i32) -> i64 {
-    unsafe { syscall!(SYS_FSETXATTR, fd, name, value, size, flags) }
+pub fn sys_fsetxattr(fd: i32, name: &CStr, value: impl Src, flags: i32) -> i64 {
+    let (ptr, len) = value.raw();
+    // SAFETY: `Src`'s contract covers the memory passed; the names are C strings
+    unsafe { syscall!(SYS_FSETXATTR, fd, name, ptr, len, flags) }
 }
 
 #[inline(always)]
-pub fn sys_getxattr(path: &CStr, name: &CStr, value: *mut u8, size: usize) -> i64 {
-    unsafe { syscall!(SYS_GETXATTR, path, name, value, size) }
+pub fn sys_getxattr(path: &CStr, name: &CStr, value: impl Dst) -> i64 {
+    let (ptr, len) = value.raw();
+    // SAFETY: `Dst`'s contract covers the memory passed; the names are C strings
+    unsafe { syscall!(SYS_GETXATTR, path, name, ptr, len) }
 }
 
 #[inline(always)]
-pub fn sys_lgetxattr(path: &CStr, name: &CStr, value: *mut u8, size: usize) -> i64 {
-    unsafe { syscall!(SYS_LGETXATTR, path, name, value, size) }
+pub fn sys_lgetxattr(path: &CStr, name: &CStr, value: impl Dst) -> i64 {
+    let (ptr, len) = value.raw();
+    // SAFETY: `Dst`'s contract covers the memory passed; the names are C strings
+    unsafe { syscall!(SYS_LGETXATTR, path, name, ptr, len) }
 }
 
 #[inline(always)]
-pub fn sys_fgetxattr(fd: i32, name: &CStr, value: *mut u8, size: usize) -> i64 {
-    unsafe { syscall!(SYS_FGETXATTR, fd, name, value, size) }
+pub fn sys_fgetxattr(fd: i32, name: &CStr, value: impl Dst) -> i64 {
+    let (ptr, len) = value.raw();
+    // SAFETY: `Dst`'s contract covers the memory passed; the names are C strings
+    unsafe { syscall!(SYS_FGETXATTR, fd, name, ptr, len) }
 }
 
 #[inline(always)]
-pub fn sys_listxattr(path: &CStr, list: *mut u8, size: usize) -> i64 {
-    unsafe { syscall!(SYS_LISTXATTR, path, list, size) }
+pub fn sys_listxattr(path: &CStr, list: impl Dst) -> i64 {
+    let (ptr, len) = list.raw();
+    // SAFETY: `Dst`'s contract covers the memory passed; the names are C strings
+    unsafe { syscall!(SYS_LISTXATTR, path, ptr, len) }
 }
 
 #[inline(always)]
-pub fn sys_llistxattr(path: &CStr, list: *mut u8, size: usize) -> i64 {
-    unsafe { syscall!(SYS_LLISTXATTR, path, list, size) }
+pub fn sys_llistxattr(path: &CStr, list: impl Dst) -> i64 {
+    let (ptr, len) = list.raw();
+    // SAFETY: `Dst`'s contract covers the memory passed; the names are C strings
+    unsafe { syscall!(SYS_LLISTXATTR, path, ptr, len) }
 }
 
 #[inline(always)]
-pub fn sys_flistxattr(fd: i32, list: *mut u8, size: usize) -> i64 {
-    unsafe { syscall!(SYS_FLISTXATTR, fd, list, size) }
+pub fn sys_flistxattr(fd: i32, list: impl Dst) -> i64 {
+    let (ptr, len) = list.raw();
+    // SAFETY: `Dst`'s contract covers the memory passed
+    unsafe { syscall!(SYS_FLISTXATTR, fd, ptr, len) }
 }
 
 #[inline(always)]

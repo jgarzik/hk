@@ -206,7 +206,7 @@ fn test_snd(lo: i32) {
     t.eq(b"bind", pbind(tx, 0, lo), 0);
     let mut w = [0u8; 72];
     w[12..].copy_from_slice(udp_frame(&mut f, 0xa4));
-    t.eq(b"sz 12 write", sys_write(tx as u64, w.as_ptr(), 72), 72);
+    t.eq(b"sz 12 write", sys_write(tx as u64, &w), 72);
     poll1(rx, 1, 2000);
     let n = recv(rx, &mut buf, MSG_DONTWAIT);
     t.ok(b"sz 12 write frame", n == 60 && buf[..60] == w[12..], n);

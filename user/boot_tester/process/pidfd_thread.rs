@@ -111,7 +111,7 @@ extern "C" fn thread(fd: u64) -> ! {
     sys_rt_sigprocmask(SIG_BLOCK, &USR1 as *const u64 as u64, 0, 8);
     READY.store(1, Ordering::SeqCst);
     let mut b = 0u8;
-    while sys_read(fd, &mut b, 1) != 1 {}
+    while sys_read(fd, &mut b) != 1 {}
     let mut set = 0u64;
     sys_rt_sigpending(&mut set as *mut u64 as u64, 8);
     T_PENDING.store(set as i64, Ordering::SeqCst);
@@ -218,7 +218,7 @@ fn child() -> u32 {
     {
         fails |= 1 << 5;
     }
-    sys_write(wake[1] as u64, b"x".as_ptr(), 1);
+    sys_write(wake[1] as u64, b"x");
     let exited = poll_in(fd, 2000) & POLLIN != 0;
     join(&raw mut CTID);
     if !exited || reaped(fd) != ESRCH {

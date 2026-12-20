@@ -44,7 +44,7 @@ pub fn run_tests() {
 /// Write an executable file
 fn script(path: &CStr, body: &[u8]) {
     let fd = sys_open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o755);
-    sys_write(fd as u64, body.as_ptr(), body.len() as u64);
+    sys_write(fd as u64, body);
     sys_close(fd as u64);
 }
 
@@ -71,7 +71,7 @@ fn run(path: &CStr, fd: i32) -> i32 {
 
 fn output(buf: &mut [u8]) -> &[u8] {
     let fd = sys_open(OUT, O_RDONLY, 0);
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_read(fd as u64, &mut *buf);
     sys_close(fd as u64);
     &buf[..n.max(0) as usize]
 }

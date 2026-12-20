@@ -73,13 +73,13 @@ fn test_netns() {
     let pid = sys_fork();
     if pid == 0 {
         let ok = sys_unshare(CLONE_NEWNET) == 0;
-        sys_write(ready[1] as u64, [u8::from(ok)].as_ptr(), 1);
+        sys_write(ready[1] as u64, &[u8::from(ok)]);
         let mut b = [0u8; 1];
-        sys_read(stop[0] as u64, b.as_mut_ptr(), 1);
+        sys_read(stop[0] as u64, &mut b);
         sys_exit(0);
     }
     let mut b = [0u8; 1];
-    let n = sys_read(ready[0] as u64, b.as_mut_ptr(), 1);
+    let n = sys_read(ready[0] as u64, &mut b);
     t.ok(b"child in new netns", n == 1 && b[0] == 1, n);
     let p = pid as u32;
     for ty in [RTM_SETLINK, RTM_NEWLINK] {
@@ -128,7 +128,7 @@ fn test_netns() {
         }),
         EINVAL,
     );
-    sys_write(stop[1] as u64, b"x".as_ptr(), 1);
+    sys_write(stop[1] as u64, b"x");
     let mut st = 0;
     sys_wait4(pid, &mut st, 0, 0);
     for f in [ready[0], ready[1], stop[0], stop[1], nsfd] {

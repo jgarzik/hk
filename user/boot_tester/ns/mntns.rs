@@ -70,9 +70,9 @@ fn newer_ns(up: [i32; 2], down: [i32; 2]) -> i64 {
         sys_close(up[0] as u64);
         sys_close(down[1] as u64);
         let ok = sys_unshare(CLONE_NEWNS) == 0;
-        sys_write(up[1] as u64, b"x".as_ptr(), u64::from(ok));
+        sys_write(up[1] as u64, &b"x"[..usize::from(ok)]);
         let mut x = 0u8;
-        sys_read(down[0] as u64, &mut x, 1);
+        sys_read(down[0] as u64, &mut x);
         sys_exit(0);
     }
     c
@@ -91,7 +91,7 @@ fn loop_child() -> u8 {
     sys_close(up[1] as u64);
     sys_close(down[0] as u64);
     let mut x = 0u8;
-    if c < 0 || sys_read(up[0] as u64, &mut x, 1) != 1 {
+    if c < 0 || sys_read(up[0] as u64, &mut x) != 1 {
         return 102;
     }
     let theirs = pid_path(b"/proc/", c, b"/ns/mnt");

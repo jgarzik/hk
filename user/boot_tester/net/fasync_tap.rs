@@ -185,7 +185,7 @@ fn pgrp_leader() -> i32 {
     if child == 0 {
         // Wait for the leader's send, then look for SIGIO
         let mut b = [0u8; 1];
-        sys_read(fds[0] as u64, b.as_mut_ptr(), 1);
+        sys_read(fds[0] as u64, &mut b);
         sys_exit(if take_sigio(1) == i64::from(SIGIO) {
             0
         } else {
@@ -194,12 +194,12 @@ fn pgrp_leader() -> i32 {
     }
     let p = armed_tap(-sys_getpid());
     if p < 0 {
-        sys_write(fds[1] as u64, b"x".as_ptr(), 1);
+        sys_write(fds[1] as u64, b"x");
         return 2;
     }
     tcp_traffic();
     let mine = take_sigio(1) == i64::from(SIGIO);
-    sys_write(fds[1] as u64, b"x".as_ptr(), 1);
+    sys_write(fds[1] as u64, b"x");
     let mut st = 0i32;
     sys_wait4(child, &mut st, 0, 0);
     sys_close(p as u64);

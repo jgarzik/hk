@@ -25,7 +25,7 @@ use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
 use crate::path::{Padded, Path};
 use hk_syscall::{
-    O_CREAT, O_RDWR, SYS_SETXATTR, XATTR_CREATE, XATTR_REPLACE, sys_close, sys_fgetxattr,
+    O_CREAT, O_RDWR, SYS_SETXATTR, Span, XATTR_CREATE, XATTR_REPLACE, sys_close, sys_fgetxattr,
     sys_fsetxattr, sys_getxattr, sys_listxattr, sys_mkdir, sys_open, sys_removexattr, sys_setxattr,
     syscall6,
 };
@@ -68,10 +68,11 @@ fn test_xattr_buf_after() {
     let path = c"/tmp/xattr_buf";
     let fd = sys_open(path, O_RDWR | O_CREAT, 0o644);
     t.ok(b"open", fd >= 0, fd);
-    let bad = (usize::MAX & !0xfff) as *mut u8;
-    let r = sys_getxattr(path, c"user.none", bad, 64);
+    // SAFETY: a kernel address, which the kernel refuses
+    let bad = unsafe { Span::new((usize::MAX & !0xfff) as *mut u8, 64) };
+    let r = sys_getxattr(path, c"user.none", bad);
     t.eq(b"get", r, ENODATA);
-    t.eq(b"list", sys_listxattr(path, bad, 64), 0);
+    t.eq(b"list", sys_listxattr(path, bad), 0);
     if fd >= 0 {
         sys_close(fd as u64);
     }
@@ -87,19 +88,19 @@ fn test_xattr_name_bytes() {
     let name = c"user.\xff\xfe\x80";
     let fd = sys_open(path, O_RDWR | O_CREAT, 0o644);
     t.ok(b"open", fd >= 0, fd);
-    let r = sys_setxattr(path, name, b"v1".as_ptr(), 2, 0);
+    let r = sys_setxattr(path, name, b"v1", 0);
     t.eq(b"set", r, 0);
     let mut buf = [0u8; 64];
-    let r = sys_getxattr(path, name, buf.as_mut_ptr(), buf.len());
+    let r = sys_getxattr(path, name, &mut buf);
     t.ok(b"get", r == 2 && &buf[..2] == b"v1", r);
-    let r = sys_listxattr(path, buf.as_mut_ptr(), buf.len());
+    let r = sys_listxattr(path, &mut buf);
     let listed = r > 0
         && buf[..r as usize]
             .split(|&c| c == 0)
             .any(|n| n == name.to_bytes());
     t.ok(b"list", listed, r);
     t.eq(b"remove", sys_removexattr(path, name), 0);
-    let r = sys_getxattr(path, name, buf.as_mut_ptr(), buf.len());
+    let r = sys_getxattr(path, name, &mut buf);
     t.eq(b"gone", r, ENODATA);
     if fd >= 0 {
         sys_close(fd as u64);
@@ -175,10 +176,12 @@ fn test_xattr_space() {
     );
     let fd = sys_open(path, O_RDWR | O_CREAT, 0o644) as i32;
     let val = hk_syscall::sys_mmap(0, VAL as u64, 3, 0x22, -1, 0);
+    // SAFETY: that mapping, or a kernel address if it failed (refused)
+    let value = unsafe { Span::new(val as *mut u8, VAL) };
     let name = |i: usize| -> Path { Path::new().add(b"user.sp").add(Padded(i as u32, 4)) };
     let (mut made, mut last) = (0, 0);
     while made < MAX && mounted == 0 && fd >= 0 && val > 0 {
-        last = sys_fsetxattr(fd, &name(made), val as *const u8, VAL, 0);
+        last = sys_fsetxattr(fd, &name(made), value, 0);
         if last != 0 {
             break;
         }
@@ -187,7 +190,7 @@ fn test_xattr_space() {
     for i in 0..made {
         hk_syscall::sys_fremovexattr(fd, &name(i));
     }
-    let again = sys_fsetxattr(fd, &name(0), val as *const u8, VAL, 0);
+    let again = sys_fsetxattr(fd, &name(0), value, 0);
     hk_syscall::sys_fremovexattr(fd, &name(0));
     if val > 0 {
         hk_syscall::sys_munmap(val as u64, VAL as u64);
@@ -213,13 +216,15 @@ fn test_xattr_size_limits() {
     let name = c"user.s";
     let fd = sys_open(path, O_RDWR | O_CREAT, 0o644);
     let buf = hk_syscall::sys_mmap(0, BIG as u64, 3, 0x22, -1, 0);
+    // SAFETY: that mapping, used if it was made, with no reference to it
+    let span = |n| unsafe { Span::new(buf as *mut u8, n) };
     let step = if fd < 0 || buf < 0 {
         1
-    } else if sys_setxattr(path, name, b"abcd".as_ptr(), 4, 0) != 0 {
+    } else if sys_setxattr(path, name, b"abcd", 0) != 0 {
         2
-    } else if sys_getxattr(path, name, buf as *mut u8, BIG) != 4 {
+    } else if sys_getxattr(path, name, span(BIG)) != 4 {
         3
-    } else if sys_setxattr(path, name, buf as *const u8, 70_000, 0) != E2BIG {
+    } else if sys_setxattr(path, name, span(70_000), 0) != E2BIG {
         4
     } else {
         0
@@ -254,7 +259,7 @@ fn test_setxattr_getxattr() {
     sys_close(fd as u64);
 
     // Set attribute
-    let ret = sys_setxattr(path, attr_name, attr_value.as_ptr(), attr_value.len(), 0);
+    let ret = sys_setxattr(path, attr_name, attr_value, 0);
     if ret != 0 {
         print(b"SETXATTR_GETXATTR:FAIL: setxattr returned ");
         print_num(ret);
@@ -263,7 +268,7 @@ fn test_setxattr_getxattr() {
 
     // Get attribute
     let mut buf = [0u8; 64];
-    let ret = sys_getxattr(path, attr_name, buf.as_mut_ptr(), buf.len());
+    let ret = sys_getxattr(path, attr_name, &mut buf);
     if ret < 0 {
         print(b"SETXATTR_GETXATTR:FAIL: getxattr returned ");
         print_num(ret);
@@ -285,7 +290,7 @@ fn test_getxattr_enodata() {
     let attr_name = c"user.nonexistent";
 
     let mut buf = [0u8; 64];
-    let ret = sys_getxattr(path, attr_name, buf.as_mut_ptr(), buf.len());
+    let ret = sys_getxattr(path, attr_name, &mut buf);
 
     if ret == ENODATA {
         pass(b"GETXATTR_ENODATA");
@@ -311,13 +316,7 @@ fn test_setxattr_create_flag() {
     sys_close(fd as u64);
 
     // First set should succeed with XATTR_CREATE
-    let ret = sys_setxattr(
-        path,
-        attr_name,
-        attr_value.as_ptr(),
-        attr_value.len(),
-        XATTR_CREATE,
-    );
+    let ret = sys_setxattr(path, attr_name, attr_value, XATTR_CREATE);
     if ret != 0 {
         print(b"SETXATTR_CREATE:FAIL: first set returned ");
         print_num(ret);
@@ -325,13 +324,7 @@ fn test_setxattr_create_flag() {
     }
 
     // Second set with XATTR_CREATE should fail with EEXIST
-    let ret = sys_setxattr(
-        path,
-        attr_name,
-        attr_value.as_ptr(),
-        attr_value.len(),
-        XATTR_CREATE,
-    );
+    let ret = sys_setxattr(path, attr_name, attr_value, XATTR_CREATE);
     if ret == EEXIST {
         pass(b"SETXATTR_CREATE");
     } else {
@@ -356,13 +349,7 @@ fn test_setxattr_replace_flag() {
     sys_close(fd as u64);
 
     // First set with XATTR_REPLACE should fail with ENODATA (attr doesn't exist)
-    let ret = sys_setxattr(
-        path,
-        attr_name,
-        attr_value.as_ptr(),
-        attr_value.len(),
-        XATTR_REPLACE,
-    );
+    let ret = sys_setxattr(path, attr_name, attr_value, XATTR_REPLACE);
     if ret == ENODATA {
         pass(b"SETXATTR_REPLACE");
     } else {
@@ -386,13 +373,7 @@ fn test_fsetxattr_fgetxattr() {
     }
 
     // Set attribute via fd
-    let ret = sys_fsetxattr(
-        fd as i32,
-        attr_name,
-        attr_value.as_ptr(),
-        attr_value.len(),
-        0,
-    );
+    let ret = sys_fsetxattr(fd as i32, attr_name, attr_value, 0);
     if ret != 0 {
         print(b"FSETXATTR_FGETXATTR:FAIL: fsetxattr returned ");
         print_num(ret);
@@ -402,7 +383,7 @@ fn test_fsetxattr_fgetxattr() {
 
     // Get attribute via fd
     let mut buf = [0u8; 64];
-    let ret = sys_fgetxattr(fd as i32, attr_name, buf.as_mut_ptr(), buf.len());
+    let ret = sys_fgetxattr(fd as i32, attr_name, &mut buf);
     if ret < 0 {
         print(b"FSETXATTR_FGETXATTR:FAIL: fgetxattr returned ");
         print_num(ret);
@@ -426,7 +407,7 @@ fn test_fgetxattr_ebadf() {
     let attr_name = c"user.test";
     let mut buf = [0u8; 64];
 
-    let ret = sys_fgetxattr(9999, attr_name, buf.as_mut_ptr(), buf.len());
+    let ret = sys_fgetxattr(9999, attr_name, &mut buf);
     if ret == EBADF {
         pass(b"FGETXATTR_EBADF");
     } else {
@@ -452,12 +433,12 @@ fn test_listxattr() {
     sys_close(fd as u64);
 
     // Set two attributes
-    sys_setxattr(path, attr1_name, attr_value.as_ptr(), attr_value.len(), 0);
-    sys_setxattr(path, attr2_name, attr_value.as_ptr(), attr_value.len(), 0);
+    sys_setxattr(path, attr1_name, attr_value, 0);
+    sys_setxattr(path, attr2_name, attr_value, 0);
 
     // List attributes
     let mut buf = [0u8; 256];
-    let ret = sys_listxattr(path, buf.as_mut_ptr(), buf.len());
+    let ret = sys_listxattr(path, &mut buf);
     if ret < 0 {
         print(b"LISTXATTR:FAIL: listxattr returned ");
         print_num(ret);
@@ -479,7 +460,7 @@ fn test_listxattr_size_query() {
     let path = c"/tmp/listxattr_test";
 
     // Query size (size=0, null buffer)
-    let ret = sys_listxattr(path, core::ptr::null_mut(), 0);
+    let ret = sys_listxattr(path, None::<&mut [u8]>);
     if ret < 0 {
         print(b"LISTXATTR_SIZE_QUERY:FAIL: listxattr returned ");
         print_num(ret);
@@ -511,7 +492,7 @@ fn test_removexattr() {
     sys_close(fd as u64);
 
     // Set attribute
-    sys_setxattr(path, attr_name, attr_value.as_ptr(), attr_value.len(), 0);
+    sys_setxattr(path, attr_name, attr_value, 0);
 
     // Remove attribute
     let ret = sys_removexattr(path, attr_name);
@@ -523,7 +504,7 @@ fn test_removexattr() {
 
     // Verify it's gone (getxattr should return ENODATA)
     let mut buf = [0u8; 64];
-    let ret = sys_getxattr(path, attr_name, buf.as_mut_ptr(), buf.len());
+    let ret = sys_getxattr(path, attr_name, &mut buf);
     if ret == ENODATA {
         pass(b"REMOVEXATTR");
     } else {
@@ -562,7 +543,7 @@ fn test_xattr_on_directory() {
     }
 
     // Set attribute on directory
-    let ret = sys_setxattr(path, attr_name, attr_value.as_ptr(), attr_value.len(), 0);
+    let ret = sys_setxattr(path, attr_name, attr_value, 0);
     if ret != 0 {
         print(b"XATTR_DIR:FAIL: setxattr returned ");
         print_num(ret);
@@ -571,7 +552,7 @@ fn test_xattr_on_directory() {
 
     // Get attribute from directory
     let mut buf = [0u8; 64];
-    let ret = sys_getxattr(path, attr_name, buf.as_mut_ptr(), buf.len());
+    let ret = sys_getxattr(path, attr_name, &mut buf);
     if ret < 0 {
         print(b"XATTR_DIR:FAIL: getxattr returned ");
         print_num(ret);
@@ -593,7 +574,7 @@ fn test_getxattr_erange() {
 
     // Get attribute with tiny buffer (smaller than value "hello world")
     let mut buf = [0u8; 3]; // Too small
-    let ret = sys_getxattr(path, attr_name, buf.as_mut_ptr(), buf.len());
+    let ret = sys_getxattr(path, attr_name, &mut buf);
 
     if ret == ERANGE {
         pass(b"GETXATTR_ERANGE");

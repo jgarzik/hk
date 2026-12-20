@@ -42,11 +42,11 @@ fn fork_ids() {
     let ret = sys_fork();
     if ret == 0 {
         let ids = [sys_getpid(), sys_gettid()];
-        sys_write(p[1] as u64, ids.as_ptr() as *const u8, 16);
+        sys_write(p[1] as u64, &ids);
         sys_exit(0);
     }
     let mut ids = [0i64; 2];
-    let n = sys_read(p[0] as u64, ids.as_mut_ptr() as *mut u8, 16);
+    let n = sys_read(p[0] as u64, &mut ids);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
     let mut st = 0;
@@ -159,14 +159,14 @@ fn exec_thread() {
         // The leader waits (on a pipe of its own) to be ended by the exec
         let mut c = [0u8; 1];
         loop {
-            sys_read(block[0] as u64, c.as_mut_ptr(), 1);
+            sys_read(block[0] as u64, &mut c);
         }
     }
     sys_close(block[0] as u64);
     sys_close(block[1] as u64);
     sys_close(p[1] as u64);
     let mut ids = [0i64; 2];
-    let n = sys_read(p[0] as u64, ids.as_mut_ptr() as *mut u8, 16);
+    let n = sys_read(p[0] as u64, &mut ids);
     sys_close(p[0] as u64);
     let mut st = 0;
     let w = sys_wait4(pid, &mut st, 0, 0);
@@ -193,22 +193,22 @@ fn reparent() {
         if gc == 0 {
             // Wait until the middle process is gone, then report
             let mut c = [0u8; 1];
-            sys_read(go[0] as u64, c.as_mut_ptr(), 1);
+            sys_read(go[0] as u64, &mut c);
             let v = [sys_getppid()];
-            sys_write(p[1] as u64, v.as_ptr() as *const u8, 8);
+            sys_write(p[1] as u64, &v);
             sys_exit(7);
         }
         let v = [gc];
-        sys_write(p[1] as u64, v.as_ptr() as *const u8, 8);
+        sys_write(p[1] as u64, &v);
         sys_exit(0);
     }
     let mut gc = [0i64; 1];
-    sys_read(p[0] as u64, gc.as_mut_ptr() as *mut u8, 8);
+    sys_read(p[0] as u64, &mut gc);
     let mut st = 0;
     sys_wait4(child, &mut st, 0, 0);
-    sys_write(go[1] as u64, b"g".as_ptr(), 1);
+    sys_write(go[1] as u64, b"g");
     let mut ppid = [0i64; 1];
-    let n = sys_read(p[0] as u64, ppid.as_mut_ptr() as *mut u8, 8);
+    let n = sys_read(p[0] as u64, &mut ppid);
     let w = sys_wait4(gc[0], &mut st, 0, 0);
     sys_prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0);
     for fd in [p[0], p[1], go[0], go[1]] {
@@ -229,9 +229,9 @@ static mut RCTID: u32 = 0;
 extern "C" fn report_ppid(arg: u64) -> ! {
     let (go, out) = (arg >> 32, arg & 0xffff_ffff);
     let mut c = [0u8; 1];
-    sys_read(go, c.as_mut_ptr(), 1);
+    sys_read(go, &mut c);
     let v = [sys_getppid()];
-    sys_write(out, v.as_ptr() as *const u8, 8);
+    sys_write(out, &v);
     sys_exit_group(7)
 }
 
@@ -253,17 +253,17 @@ fn reparent_thread() {
         }
         // Gone once told: the grandchild's thread exists by then
         let mut c = [0u8; 1];
-        sys_read(cx[0] as u64, c.as_mut_ptr(), 1);
+        sys_read(cx[0] as u64, &mut c);
         sys_exit(0);
     }
     let mut gc = [0i64; 1];
-    sys_read(p[0] as u64, gc.as_mut_ptr() as *mut u8, 8);
-    sys_write(cx[1] as u64, b"x".as_ptr(), 1);
+    sys_read(p[0] as u64, &mut gc);
+    sys_write(cx[1] as u64, b"x");
     let mut st = 0;
     sys_wait4(child, &mut st, 0, 0);
-    sys_write(go[1] as u64, b"g".as_ptr(), 1);
+    sys_write(go[1] as u64, b"g");
     let mut ppid = [0i64; 1];
-    let n = sys_read(p[0] as u64, ppid.as_mut_ptr() as *mut u8, 8);
+    let n = sys_read(p[0] as u64, &mut ppid);
     let w = sys_wait4(gc[0], &mut st, 0, 0);
     sys_prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0);
     for fd in [p[0], p[1], go[0], go[1], cx[0], cx[1]] {
@@ -288,8 +288,8 @@ fn orphan(out: i32, go: i32) -> ! {
         sys_exit(1);
     }
     let v = [sys_getpid()];
-    sys_write(out as u64, v.as_ptr() as *const u8, 8);
+    sys_write(out as u64, &v);
     let mut c = [0u8; 1];
-    sys_read(hold[0] as u64, c.as_mut_ptr(), 1);
+    sys_read(hold[0] as u64, &mut c);
     sys_exit(2)
 }

@@ -88,7 +88,7 @@ fn unprivileged() -> i64 {
         }
         // The opener's capability, not the reader's
         let mut buf = [0u8; 4096];
-        let n = sys_read(early as u64, buf.as_mut_ptr(), buf.len() as u64).max(0) as usize;
+        let n = sys_read(early as u64, &mut buf).max(0) as usize;
         let opener = buf[..n]
             .split(|&c| c == b'\n')
             .any(|x| trim(x) == b"03f8-03ff : serial");

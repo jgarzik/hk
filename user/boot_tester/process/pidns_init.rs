@@ -104,7 +104,7 @@ fn init_exit() -> i32 {
     let st = status(y);
     // Every writer is gone: EOF, not EAGAIN
     let mut c = [0u8; 1];
-    let eof = sys_read(hold_fd(0), c.as_mut_ptr(), 1);
+    let eof = sys_read(hold_fd(0), &mut c);
     first_fail(&[st == 5, eof == 0, fork_dead_ns() == ENOMEM])
 }
 
@@ -197,11 +197,11 @@ fn signalled_init() -> i32 {
     set_term(false);
     let ok = [s1 == 0, pending == 0, s2 == 0, terms() == 1];
     let r = [first_fail(&ok) as u8];
-    sys_write(up(1), r.as_ptr(), 1);
+    sys_write(up(1), &r[..1]);
     // X's SIGTERM comes now; still here once it says so
     let mut b = [0u8; 1];
-    sys_read(down(0), b.as_mut_ptr(), 1);
-    sys_write(up(1), b"a".as_ptr(), 1);
+    sys_read(down(0), &mut b);
+    sys_write(up(1), b"a");
     hold()
 }
 
@@ -215,7 +215,7 @@ fn init_signal() -> i32 {
     sys_close(up(1));
     sys_close(down(0));
     let mut b = [0u8; 1];
-    if y <= 0 || sys_read(up(0), b.as_mut_ptr(), 1) != 1 {
+    if y <= 0 || sys_read(up(0), &mut b) != 1 {
         return 21;
     }
     if b[0] != 0 {
@@ -224,8 +224,8 @@ fn init_signal() -> i32 {
         return 30 + i32::from(b[0]);
     }
     let term = sys_kill(y, SIGTERM);
-    sys_write(down(1), b"g".as_ptr(), 1);
-    let alive = sys_read(up(0), b.as_mut_ptr(), 1) == 1 && b[0] == b'a';
+    sys_write(down(1), b"g");
+    let alive = sys_read(up(0), &mut b) == 1 && b[0] == b'a';
     let kill = sys_kill(y, SIGKILL);
     let st = status(y);
     first_fail(&[term == 0, alive, kill == 0, st == 100 + i64::from(SIGKILL)])
@@ -274,7 +274,7 @@ fn set_tid_1() -> i32 {
     }
     let init = child(|| {
         let mut b = [0u8; 1];
-        sys_read(gate(0), b.as_mut_ptr(), 1);
+        sys_read(gate(0), &mut b);
         0
     });
     let seven = clone_tid(0, 7);
@@ -283,7 +283,7 @@ fn set_tid_1() -> i32 {
     if dup > 0 {
         status(dup);
     }
-    sys_write(gate(1), b"x".as_ptr(), 1);
+    sys_write(gate(1), b"x");
     let si = status(init);
     first_fail(&[
         two == EINVAL,

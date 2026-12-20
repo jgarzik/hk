@@ -93,27 +93,27 @@ fn mark(name: &'static [u8]) -> bool {
     if pid == 0 {
         let mut b = [0u8; 1];
         sys_unshare(CLONE_NEWNET);
-        sys_write(up[1] as u64, b.as_ptr(), 1);
-        sys_read(go[0] as u64, b.as_mut_ptr(), 1);
+        sys_write(up[1] as u64, &b);
+        sys_read(go[0] as u64, &mut b);
         let Some(mut nl) = Nl::open() else {
             sys_exit(9);
         };
         let i = index(&mut nl, b"mk1\0");
         set_flags(&mut nl, i, IFF_UP, IFF_UP);
         let rx = filtered(i, 0);
-        sys_write(up[1] as u64, b.as_ptr(), 1);
+        sys_write(up[1] as u64, &b);
         let mut buf = [0u8; 128];
         let got = find(rx, &mut buf, 3000, &|_, _| true);
         sys_exit(if got.is_some() { 0 } else { 1 });
     }
     let mut b = [0u8; 1];
-    sys_read(up[0] as u64, b.as_mut_ptr(), 1);
+    sys_read(up[0] as u64, &mut b);
     let r = create_veth_req(&mut nl, b"mk0\0", b"mk1\0", Some(pid as u32));
     t.eq(b"create", r, 0);
     let a = index(&mut nl, b"mk0\0");
     t.eq(b"up", set_flags(&mut nl, a, IFF_UP, IFF_UP), 0);
-    sys_write(go[1] as u64, b.as_ptr(), 1);
-    sys_read(up[0] as u64, b.as_mut_ptr(), 1);
+    sys_write(go[1] as u64, &b);
+    sys_read(up[0] as u64, &mut b);
     send_marked(a, 7);
     t.eq(b"other ns", i64::from(wait_child(pid) >> 8), 0);
     for fd in up.iter().chain(&go) {

@@ -230,7 +230,7 @@ fn self_in(tail: &[u8]) -> bool {
         return false;
     }
     let mut d = [0u8; 64];
-    let n = sys_read(fd as u64, d.as_mut_ptr(), d.len() as u64);
+    let n = sys_read(fd as u64, &mut d);
     sys_close(fd as u64);
     n > 0 && d[..n as usize].ends_with(tail)
 }
@@ -348,7 +348,7 @@ fn read_raw(name: &[u8], file: &[u8], d: &mut [u8]) -> i64 {
     if fd < 0 {
         return fd;
     }
-    let n = sys_read(fd as u64, d.as_mut_ptr(), d.len() as u64);
+    let n = sys_read(fd as u64, &mut *d);
     sys_close(fd as u64);
     n
 }
@@ -426,7 +426,7 @@ fn write_file(name: &[u8], file: &[u8], data: &[u8]) -> i64 {
     if fd < 0 {
         return fd;
     }
-    let r = sys_write(fd as u64, data.as_ptr(), data.len() as u64);
+    let r = sys_write(fd as u64, data);
     sys_close(fd as u64);
     r
 }
@@ -437,7 +437,7 @@ fn read_num(name: &[u8], file: &[u8]) -> i64 {
         return fd;
     }
     let mut d = [0u8; 32];
-    let n = sys_read(fd as u64, d.as_mut_ptr(), d.len() as u64);
+    let n = sys_read(fd as u64, &mut d);
     sys_close(fd as u64);
     let mut v = 0i64;
     for &c in &d[..n.max(0) as usize] {
@@ -723,7 +723,7 @@ fn cgroup_dead_enodev() -> i64 {
     let dir = sys_open(&path(cg, b""), O_RDONLY | O_DIRECTORY, 0);
     let rm = sys_rmdir(&path(cg, b""));
     let pid = b"1";
-    let w = sys_write(procs as u64, pid.as_ptr(), 1);
+    let w = sys_write(procs as u64, &pid[..1]);
     let c = clone3_into(dir);
     sys_close(procs as u64);
     sys_close(dir as u64);
@@ -818,7 +818,7 @@ fn in_tg_cgroup(tid: i64) -> bool {
         return false;
     }
     let mut b = [0u8; 64];
-    let r = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
+    let r = sys_read(fd as u64, &mut b);
     sys_close(fd as u64);
     r > 0 && b[..r as usize].ends_with(b"/pl_tg\n")
 }
@@ -856,7 +856,7 @@ fn cgroup_procs_tgid() -> i64 {
     // One line, the process
     let fd = sys_open(&path(cg, b"cgroup.procs"), O_RDONLY, 0);
     let mut buf = [0u8; 64];
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_read(fd as u64, &mut buf);
     sys_close(fd as u64);
     let lines = buf[..n.max(0) as usize]
         .iter()

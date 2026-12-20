@@ -10,7 +10,7 @@ use crate::blk::dsync::pat;
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev};
 use hk_syscall::{
-    MAP_ANONYMOUS, MAP_PRIVATE, O_DIRECT, O_RDONLY, O_RDWR, PROT_READ, PROT_WRITE, sys_close,
+    MAP_ANONYMOUS, MAP_PRIVATE, O_DIRECT, O_RDONLY, O_RDWR, PROT_READ, PROT_WRITE, Span, sys_close,
     sys_fsync, sys_ioctl, sys_mmap, sys_munmap, sys_open, sys_pread64, sys_pwrite64,
 };
 
@@ -96,7 +96,7 @@ fn writes(fd: i64) -> R {
         let got = bsz(fd);
         check(b"BLKBSZGET", got == size, i64::from(got))?;
         let buf = [v; 2048];
-        let w = sys_pwrite64(fd as i32, buf.as_ptr(), n as u64, BASE + off as i64);
+        let w = sys_pwrite64(fd as i32, &buf[..n], BASE + off as i64);
         check(b"pwrite", w == n as i64, w)?;
     }
     Ok(())
@@ -108,17 +108,17 @@ fn writes(fd: i64) -> R {
 fn verify(p3: &BlkDev, fd: i64) -> R {
     let want = expected();
     let mut got = [0u8; LEN];
-    let n = sys_pread64(fd as i32, got.as_mut_ptr(), LEN as u64, BASE);
+    let n = sys_pread64(fd as i32, &mut got, BASE);
     check(b"cached read", n == LEN as i64, n)?;
     check(b"cached data", got == want, first_diff(&got, &want))?;
     // Again after a block size change: from the disk through new buffers
     let r = set_bsz(fd, 512);
     check(b"BLKBSZSET 512", r == 0, r)?;
-    let n = sys_pread64(fd as i32, got.as_mut_ptr(), LEN as u64, BASE);
+    let n = sys_pread64(fd as i32, &mut got, BASE);
     check(b"reread", n == LEN as i64, n)?;
     check(b"reread data", got == want, first_diff(&got, &want))?;
     // A sub-block write into the 512-byte buffers of a cached page
-    let w = sys_pwrite64(fd as i32, want[300..].as_ptr(), 40, BASE + 300);
+    let w = sys_pwrite64(fd as i32, &want[300..][..40], BASE + 300);
     check(b"rewrite", w == 40, w)?;
     let r = sys_fsync(fd as i32);
     check(b"fsync", r == 0, r)?;
@@ -136,7 +136,8 @@ fn verify(p3: &BlkDev, fd: i64) -> R {
         sys_close(dfd as u64);
         return check(b"mmap", false, m);
     }
-    let n = sys_pread64(dfd as i32, m as *mut u8, LEN as u64, BASE);
+    // SAFETY: the mapping just made
+    let n = sys_pread64(dfd as i32, unsafe { Span::new(m as *mut u8, LEN) }, BASE);
     // SAFETY: the mapping just made, LEN bytes
     let disk = unsafe { core::slice::from_raw_parts(m as *const u8, LEN) };
     let d = first_diff(disk, &want);
@@ -153,7 +154,7 @@ fn restore(fd: i64, init: i32) {
     for (i, b) in p.iter_mut().enumerate() {
         *b = pat(BASE + i as i64)[0];
     }
-    sys_pwrite64(fd as i32, p.as_ptr(), LEN as u64, BASE);
+    sys_pwrite64(fd as i32, &p, BASE);
     sys_fsync(fd as i32);
     sys_ioctl(fd as i32, BLKFLSBUF, 0);
     set_bsz(fd, init);

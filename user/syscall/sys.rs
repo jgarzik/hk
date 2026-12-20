@@ -1,6 +1,7 @@
 //! System-wide calls: names, log, reboot, modules, keys and BPF
 
 use crate::arch::*;
+use crate::buf::{Dst, Src};
 use crate::types::*;
 use core::ffi::CStr;
 
@@ -35,13 +36,17 @@ pub const BPF_NOEXIST: u64 = 1;
 pub const BPF_EXIST: u64 = 2;
 
 #[inline(always)]
-pub fn sys_getrandom(buf: *mut u8, buflen: usize, flags: u32) -> i64 {
-    unsafe { syscall!(SYS_GETRANDOM, buf, buflen, flags) }
+pub fn sys_getrandom(buf: impl Dst, flags: u32) -> i64 {
+    let (ptr, len) = buf.raw();
+    // SAFETY: `Dst`'s contract covers the memory passed
+    unsafe { syscall!(SYS_GETRANDOM, ptr, len, flags) }
 }
 
 #[inline(always)]
-pub fn sys_init_module(module_image: *const u8, len: usize, param_values: &CStr) -> i64 {
-    unsafe { syscall!(SYS_INIT_MODULE, module_image, len, param_values) }
+pub fn sys_init_module(module_image: impl Src, param_values: &CStr) -> i64 {
+    let (ptr, len) = module_image.raw();
+    // SAFETY: `Src`'s contract covers the memory passed; the names are C strings
+    unsafe { syscall!(SYS_INIT_MODULE, ptr, len, param_values) }
 }
 
 #[inline(always)]
@@ -60,13 +65,17 @@ pub fn sys_uname(buf: *mut UtsName) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_sethostname(name: *const u8, len: u64) -> i64 {
-    unsafe { syscall!(SYS_SETHOSTNAME, name, len) }
+pub fn sys_sethostname(name: impl Src) -> i64 {
+    let (ptr, len) = name.raw();
+    // SAFETY: `Src`'s contract covers the memory passed
+    unsafe { syscall!(SYS_SETHOSTNAME, ptr, len) }
 }
 
 #[inline(always)]
-pub fn sys_setdomainname(name: *const u8, len: u64) -> i64 {
-    unsafe { syscall!(SYS_SETDOMAINNAME, name, len) }
+pub fn sys_setdomainname(name: impl Src) -> i64 {
+    let (ptr, len) = name.raw();
+    // SAFETY: `Src`'s contract covers the memory passed
+    unsafe { syscall!(SYS_SETDOMAINNAME, ptr, len) }
 }
 
 /// reboot(2) that returns its result (the error cases: bad magic,
@@ -110,8 +119,10 @@ pub fn sys_acct(filename: Option<&CStr>) -> i64 {
 /// - 9: SIZE_UNREAD - return number of unread characters
 /// - 10: SIZE_BUFFER - return size of log buffer
 #[inline(always)]
-pub fn sys_syslog(type_: i32, buf: *mut u8, len: i32) -> i64 {
-    unsafe { syscall!(SYS_SYSLOG, type_, buf, len) }
+pub fn sys_syslog(type_: i32, buf: impl Dst) -> i64 {
+    let (ptr, len) = buf.raw();
+    // SAFETY: `Dst`'s contract covers the memory passed
+    unsafe { syscall!(SYS_SYSLOG, type_, ptr, len) }
 }
 
 /// vhangup() - simulate hangup on controlling terminal
@@ -133,14 +144,10 @@ pub fn sys_vhangup() -> i64 {
 ///
 /// Returns the key serial number on success, or a negative error code.
 #[inline(always)]
-pub fn sys_add_key(
-    key_type: &CStr,
-    description: &CStr,
-    payload: *const u8,
-    plen: usize,
-    keyring: i32,
-) -> i64 {
-    unsafe { syscall!(SYS_ADD_KEY, key_type, description, payload, plen, keyring) }
+pub fn sys_add_key(key_type: &CStr, description: &CStr, payload: impl Src, keyring: i32) -> i64 {
+    let (ptr, len) = payload.raw();
+    // SAFETY: `Src`'s contract covers the memory passed; the names are C strings
+    unsafe { syscall!(SYS_ADD_KEY, key_type, description, ptr, len, keyring) }
 }
 
 /// request_key(type, description, callout_info, dest_keyring) - search for a key

@@ -223,7 +223,7 @@ fn walker(sh: &Sh, c: &CStr) -> ! {
         sys_chdir(c);
         sh.ready.store(last, Ordering::Release);
         for _ in 0..CALLS {
-            let r = sys_getcwd(buf.as_mut_ptr(), buf.len());
+            let r = sys_getcwd(&mut buf);
             // The full name until the detach, an unreachable one after
             let ok =
                 r > 0 && (buf.starts_with(b"/tmp/dpm/d/d/") || buf.starts_with(b"(unreachable)"));

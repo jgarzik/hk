@@ -284,7 +284,7 @@ fn xcpu_child(fd: i32) -> ! {
     };
     sys_getrlimit(RLIMIT_CPU, &mut now);
     let msg = [HITS.load(Ordering::Relaxed) as u8, now.rlim_cur as u8];
-    sys_write(fd as u64, msg.as_ptr(), 2);
+    sys_write(fd as u64, &msg[..2]);
     // Into the hard limit: SIGKILL
     burn_until(PROF_CLOCK, u32::MAX, 5000);
     sys_exit(2)
@@ -300,7 +300,7 @@ fn rlimit_cpu() {
     }
     sys_close(p[1] as u64);
     let mut msg = [0u8; 2];
-    let n = sys_read(p[0] as u64, msg.as_mut_ptr(), 2);
+    let n = sys_read(p[0] as u64, &mut msg);
     sys_close(p[0] as u64);
     let mut st = 0i32;
     sys_wait4(pid, &mut st, 0, 0);

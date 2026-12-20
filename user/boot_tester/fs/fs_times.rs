@@ -119,7 +119,7 @@ fn data() {
     let f = c"/tmp/fst/f";
     let fd = sys_open(f, O_CREAT | O_RDWR, 0o644) as i32;
     set_times(f, OLD, OLD);
-    sys_write(fd as u64, b"abcd".as_ptr(), 4);
+    sys_write(fd as u64, b"abcd");
     let write = touched(f);
     set_times(f, OLD, OLD);
     sys_ftruncate(fd, 2);
@@ -300,7 +300,7 @@ fn read_atime(p: &CStr, extra: u32, a: i64, m: i64) -> i64 {
     set_times(p, a, m);
     let fd = sys_open(p, O_RDONLY | extra, 0);
     let mut c = [0u8; 1];
-    sys_read(fd as u64, c.as_mut_ptr(), 1);
+    sys_read(fd as u64, &mut c);
     sys_close(fd as u64);
     atime_of(p)
 }
@@ -310,14 +310,14 @@ fn readdir_atime(d: &CStr) -> i64 {
     set_times(d, OLD, 2 * OLD);
     let fd = sys_open(d, O_RDONLY | O_DIRECTORY, 0);
     let mut b = [0u8; 256];
-    sys_getdents64(fd as u64, b.as_mut_ptr(), b.len() as u64);
+    sys_getdents64(fd as u64, &mut b);
     sys_close(fd as u64);
     atime_of(d)
 }
 
 fn make_file(p: &CStr) {
     let fd = sys_open(p, O_CREAT | O_WRONLY, 0o644);
-    sys_write(fd as u64, b"x".as_ptr(), 1);
+    sys_write(fd as u64, b"x");
     sys_close(fd as u64);
 }
 
@@ -345,7 +345,7 @@ fn atime() {
     add(b"readdir", readdir_atime(MP) > 2 * OLD);
     set_times(l, OLD, 2 * OLD);
     let mut b = [0u8; 8];
-    sys_readlink(l, b.as_mut_ptr(), 8);
+    sys_readlink(l, &mut b);
     add(b"readlink", atime_of(l) > 2 * OLD);
     set_times(f, OLD, 2 * OLD);
     let fd = sys_open(f, O_RDONLY, 0);
@@ -357,7 +357,7 @@ fn atime() {
     set_times(f, OLD, 2 * OLD);
     sys_mount(None, MP, None, MS_REMOUNT | MS_RDONLY, 0);
     let fd = sys_open(f, O_RDONLY, 0);
-    sys_read(fd as u64, b.as_mut_ptr(), 1);
+    sys_read(fd as u64, &mut b[..1]);
     sys_close(fd as u64);
     add(b"read-only", atime_of(f) == OLD);
     sys_mount(None, MP, None, MS_REMOUNT, 0);

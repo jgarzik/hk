@@ -98,6 +98,13 @@ struct InputEvent {
     code: u16,
     value: i32,
 }
+hk_syscall::pod!(InputEvent {
+    tv_sec,
+    tv_usec,
+    type_,
+    code,
+    value
+});
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -115,11 +122,7 @@ fn emit(ufd: i64, type_: u16, code: u16, value: i32) -> R {
         code,
         value,
     };
-    let n = sys_write(
-        ufd as u64,
-        (&raw const ev) as *const u8,
-        size_of::<InputEvent>() as u64,
-    );
+    let n = sys_write(ufd as u64, &ev);
     check(b"uinput_emit", n == size_of::<InputEvent>() as i64, n)
 }
 
@@ -302,11 +305,7 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
 
             // Read into an exact 2-event buffer (verifies read fills full user buffer)
             let mut evs = [InputEvent::default(); 2];
-            let rn = sys_read(
-                ev1 as u64,
-                evs.as_mut_ptr() as *mut u8,
-                (evs.len() * size_of::<InputEvent>()) as u64,
-            );
+            let rn = sys_read(ev1 as u64, &mut evs);
             check(
                 b"ev_read_press",
                 rn == (2 * size_of::<InputEvent>()) as i64
@@ -340,11 +339,7 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
                 };
                 if sys_poll(&mut rpfd, 1, 150) == 1 {
                     let mut rev = [InputEvent::default(); 4];
-                    let n = sys_read(
-                        ev1 as u64,
-                        rev.as_mut_ptr() as *mut u8,
-                        (rev.len() * size_of::<InputEvent>()) as u64,
-                    );
+                    let n = sys_read(ev1 as u64, &mut rev);
                     if n > 0 {
                         let cnt = (n as usize) / size_of::<InputEvent>();
                         for e in &rev[..cnt] {
@@ -365,11 +360,7 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
             emit(ufd, EV_KEY, KEY_A, 0)?;
             emit(ufd, EV_SYN, SYN_REPORT, 0)?;
             let mut drain = [InputEvent::default(); 16];
-            let _ = sys_read(
-                ev1 as u64,
-                drain.as_mut_ptr() as *mut u8,
-                (drain.len() * size_of::<InputEvent>()) as u64,
-            );
+            let _ = sys_read(ev1 as u64, &mut drain);
 
             // 9. EVIOCSMASK: filter out KEY_B, verify KEY_B suppressed, restore mask
             let mut mask_bits = [0xffu8; 96];
@@ -386,11 +377,7 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
             emit(ufd, EV_KEY, KEY_B, 0)?;
             emit(ufd, EV_SYN, SYN_REPORT, 0)?;
             let mut masked_saw_b = false;
-            let n = sys_read(
-                ev1 as u64,
-                drain.as_mut_ptr() as *mut u8,
-                (drain.len() * size_of::<InputEvent>()) as u64,
-            );
+            let n = sys_read(ev1 as u64, &mut drain);
             if n > 0 {
                 let cnt = (n as usize) / size_of::<InputEvent>();
                 for e in &drain[..cnt] {
@@ -432,16 +419,8 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
                 emit(ufd, EV_KEY, KEY_B, 0)?;
                 emit(ufd, EV_SYN, SYN_REPORT, 0)?;
                 let mut e1 = [InputEvent::default(); 8];
-                let n1 = sys_read(
-                    ev1 as u64,
-                    e1.as_mut_ptr() as *mut u8,
-                    (e1.len() * size_of::<InputEvent>()) as u64,
-                );
-                let n2 = sys_read(
-                    ev2 as u64,
-                    e1.as_mut_ptr() as *mut u8,
-                    (e1.len() * size_of::<InputEvent>()) as u64,
-                );
+                let n1 = sys_read(ev1 as u64, &mut e1);
+                let n2 = sys_read(ev2 as u64, &mut e1);
                 check(b"ev_grab_excl", n1 > 0 && n2 == EAGAIN, n2)?;
 
                 let r = sys_ioctl(ev1 as i32, EVIOCGRAB, 0);
@@ -455,11 +434,7 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
                     code: LED_CAPSL,
                     value: 1,
                 };
-                let wn = sys_write(
-                    ev1 as u64,
-                    (&raw const led_ev) as *const u8,
-                    size_of::<InputEvent>() as u64,
-                );
+                let wn = sys_write(ev1 as u64, &led_ev);
                 check(b"ev_write_led", wn == size_of::<InputEvent>() as i64, wn)?;
                 let mut gled = [0u8; 8];
                 let r = sys_ioctl(
@@ -485,11 +460,7 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
                     upr,
                 )?;
                 let mut fb = InputEvent::default();
-                let fn_ = sys_read(
-                    ufd as u64,
-                    (&raw mut fb) as *mut u8,
-                    size_of::<InputEvent>() as u64,
-                );
+                let fn_ = sys_read(ufd as u64, &mut fb);
                 check(
                     b"ui_led_read",
                     fn_ == size_of::<InputEvent>() as i64
@@ -502,11 +473,7 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
                 // EVIOCREVOKE on ev2
                 let r = sys_ioctl(ev2 as i32, EVIOCREVOKE, 0);
                 check(b"ev_revoke", r == 0, r)?;
-                let rn = sys_read(
-                    ev2 as u64,
-                    (&raw mut fb) as *mut u8,
-                    size_of::<InputEvent>() as u64,
-                );
+                let rn = sys_read(ev2 as u64, &mut fb);
                 check(b"ev_revoked_enodev", rn == ENODEV, rn)?;
                 let mut rev_pfd = PollFd {
                     fd: ev2 as i32,
@@ -529,11 +496,7 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
             let r = sys_ioctl(ufd as i32, UI_DEV_DESTROY, 0);
             check(b"ui_destroy", r == 0, r)?;
             let mut dummy = InputEvent::default();
-            let rn = sys_read(
-                ev1 as u64,
-                (&raw mut dummy) as *mut u8,
-                size_of::<InputEvent>() as u64,
-            );
+            let rn = sys_read(ev1 as u64, &mut dummy);
             check(b"ev_after_destroy", rn == ENODEV, rn)?;
 
             Ok(())
@@ -939,11 +902,7 @@ fn read_tty_exact(tfd: i64, tag: &'static [u8], expected: &[u8]) -> R {
         pfd.revents = 0;
         let pr = sys_poll(&mut pfd, 1, 20);
         if pr > 0 && (pfd.revents & POLLIN) != 0 {
-            let n = sys_read(
-                tfd as u64,
-                got[total..].as_mut_ptr(),
-                (expected.len() - total) as u64,
-            );
+            let n = sys_read(tfd as u64, &mut got[total..][..expected.len() - total]);
             if n > 0 {
                 total += n as usize;
             }
@@ -988,7 +947,7 @@ fn wait_vt_active(tfd: i64, tag: &'static [u8], expected: u16) -> R {
 fn drain_tty(tfd: i64) {
     let mut tmp = [0u8; 64];
     for _ in 0..8 {
-        if sys_read(tfd as u64, tmp.as_mut_ptr(), tmp.len() as u64) <= 0 {
+        if sys_read(tfd as u64, &mut tmp) <= 0 {
             break;
         }
     }

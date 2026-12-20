@@ -11,6 +11,7 @@
 #[macro_use]
 mod arg;
 mod arch;
+mod buf;
 mod types;
 
 mod fs;
@@ -26,6 +27,7 @@ mod sys;
 mod time;
 
 pub use arch::*;
+pub use buf::*;
 pub use types::*;
 
 pub use fs::*;

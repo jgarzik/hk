@@ -55,7 +55,7 @@ fn start(i: usize, f: extern "C" fn(u64) -> !, arg: u64) -> i64 {
 /// Block in read() on `fd` (a pipe nobody writes), then exit the thread
 extern "C" fn reader(fd: u64) -> ! {
     let mut c = [0u8; 1];
-    sys_read(fd, c.as_mut_ptr(), 1);
+    sys_read(fd, &mut c);
     sys_exit(0)
 }
 
@@ -97,7 +97,7 @@ fn spawn_blocked(p: &Pipes) {
 
 /// In the child: tell the parent its thread ids
 fn send_tids(p: &Pipes, tids: [i64; 2]) {
-    sys_write(p.tids[1] as u64, tids.as_ptr() as *const u8, 16);
+    sys_write(p.tids[1] as u64, &tids);
 }
 
 /// In the parent: the child's thread ids, the child's ends closed
@@ -107,7 +107,7 @@ fn parent_side(p: &Pipes) -> [i64; 2] {
     let mut tids = [0i64; 2];
     sys_close(p.hold[1] as u64);
     sys_close(p.tids[1] as u64);
-    sys_read(p.tids[0] as u64, tids.as_mut_ptr() as *mut u8, 16);
+    sys_read(p.tids[0] as u64, &mut tids);
     sys_close(p.tids[0] as u64);
     tids
 }
@@ -126,7 +126,7 @@ fn reap(pid: i64, p: &Pipes) -> (Option<i32>, bool) {
         sleep_ms(10);
     }
     let mut c = [0u8; 1];
-    let gone = sys_read(p.hold[0] as u64, c.as_mut_ptr(), 1) == 0;
+    let gone = sys_read(p.hold[0] as u64, &mut c) == 0;
     if got.is_none() {
         sys_kill(pid, SIGKILL);
         sys_wait4(pid, &mut st, 0, 0);
@@ -178,7 +178,7 @@ fn test_fatal_signal() {
 /// Wait for a byte, then exit_group(9)
 extern "C" fn late_exit(fd: u64) -> ! {
     let mut c = [0u8; 1];
-    sys_read(fd, c.as_mut_ptr(), 1);
+    sys_read(fd, &mut c);
     sys_exit_group(9)
 }
 
@@ -197,7 +197,7 @@ fn test_leader_delay() {
     sleep_ms(100);
     let mut st = 0i32;
     let early = sys_wait4(pid, &mut st, WNOHANG, 0);
-    sys_write(p.block[1] as u64, b"x".as_ptr(), 1);
+    sys_write(p.block[1] as u64, b"x");
     let (st, gone) = reap(pid, &p);
     verdict(
         b"GROUP_LEADER_DELAY",
@@ -390,7 +390,7 @@ fn test_exec_thread() {
 /// Read one byte from fd `go`, then exec `busybox sh -c "sleep 1; exit 7"`
 extern "C" fn exec_on_go(go: u64) -> ! {
     let mut c = [0u8; 1];
-    sys_read(go, c.as_mut_ptr(), 1);
+    sys_read(go, &mut c);
     exec_exit(c"sleep 1; exit 7")
 }
 
@@ -440,7 +440,7 @@ fn test_exec_traced_sibling() {
     }
     let tids = parent_side(&p);
     let seized = hk_syscall::sys_ptrace(PTRACE_SEIZE, tids[0], 0, 0);
-    sys_write(p.block[1] as u64, b"x".as_ptr(), 1);
+    sys_write(p.block[1] as u64, b"x");
     let stat = crate::exec::exec_identity::proc_path(pid, b"stat");
     let mut buf = [0u8; 64];
     let execd = |buf: &mut [u8; 64]| {

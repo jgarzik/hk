@@ -161,7 +161,7 @@ fn time_wait_count(ports: core::ops::Range<u16>) -> i64 {
     let mut line = [0u8; 64];
     let (mut ll, mut n) = (0usize, 0i64);
     loop {
-        let r = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let r = sys_read(fd as u64, &mut *buf);
         if r <= 0 {
             break;
         }

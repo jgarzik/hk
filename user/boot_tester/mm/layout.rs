@@ -117,7 +117,7 @@ fn test_maps() {
     let mut buf = [0u8; 8192];
     let mut len = 0;
     loop {
-        let n = sys_read(fd as u64, buf[len..].as_mut_ptr(), (buf.len() - len) as u64);
+        let n = sys_read(fd as u64, &mut buf[len..]);
         if n <= 0 {
             break;
         }

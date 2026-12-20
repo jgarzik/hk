@@ -59,7 +59,7 @@ fn write_bad_elf() -> bool {
     }
     let mut img = [0u8; 128];
     img[..4].copy_from_slice(b"\x7fELF");
-    let ok = sys_write(fd as u64, img.as_ptr(), img.len() as u64) == 128;
+    let ok = sys_write(fd as u64, &img) == 128;
     sys_close(fd as u64);
     ok
 }
@@ -99,12 +99,12 @@ fn copy(from: &CStr, to: &CStr, mode: u32) -> bool {
     let mut buf = [0u8; 4096];
     let mut ok = true;
     loop {
-        let n = sys_read(src as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(src as u64, &mut buf);
         if n <= 0 {
             ok &= n == 0;
             break;
         }
-        ok &= sys_write(dst as u64, buf.as_ptr(), n as u64) == n;
+        ok &= sys_write(dst as u64, &buf[..n as usize]) == n;
     }
     sys_close(src as u64);
     sys_close(dst as u64);
@@ -127,7 +127,7 @@ fn probe_exec(prog: &CStr) -> ! {
         sys_exit(99);
     }
     let mut b = [0u8; 1];
-    let r = sys_read(p[0] as u64, b.as_mut_ptr(), 1);
+    let r = sys_read(p[0] as u64, &mut b);
     let opens = |what: &[u8]| {
         let fd = sys_open(&proc_path(pid, what), O_RDONLY, 0);
         if fd >= 0 {

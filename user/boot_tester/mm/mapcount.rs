@@ -44,7 +44,7 @@ fn write_limit(v: i64) -> bool {
     if fd < 0 {
         return false;
     }
-    let w = sys_write(fd as u64, b[n..].as_ptr(), (b.len() - n) as u64);
+    let w = sys_write(fd as u64, &b[n..]);
     sys_close(fd as u64);
     w == (b.len() - n) as i64
 }

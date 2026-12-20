@@ -166,7 +166,7 @@ fn et_eventfd() -> (i64, i64) {
     add(ep, efd, EPOLLIN | EPOLLET);
     let first = wait0(ep);
     let mut v = 0u64;
-    sys_read(efd as u64, &mut v as *mut u64 as *mut u8, 8);
+    sys_read(efd as u64, &mut v);
     let second = wait0(ep);
     sys_close(ep as u64);
     sys_close(efd as u64);
@@ -178,7 +178,7 @@ fn et_eventfd() -> (i64, i64) {
 fn et_sndbuf() -> (i64, i64) {
     let mut sv = [0i32; 2];
     sys_socketpair(AF_UNIX, SOCK_STREAM, 0, &mut sv);
-    sys_write(sv[1] as u64, b"x".as_ptr(), 1);
+    sys_write(sv[1] as u64, b"x");
     let ep = sys_epoll_create1(0) as i32;
     add(ep, sv[0], EPOLLIN | EPOLLET);
     let first = wait0(ep);
@@ -224,7 +224,7 @@ fn fionread(fd: i32) -> i64 {
 fn fionread_pipe() -> i64 {
     let mut p = [0i32; 2];
     sys_pipe2(p.as_mut_ptr(), 0);
-    sys_write(p[1] as u64, b"hello".as_ptr(), 5);
+    sys_write(p[1] as u64, b"hello");
     let n = fionread(p[0]);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
@@ -235,7 +235,7 @@ fn fionread_fifo() -> i64 {
     let path = c"/tmp/pollperm_fifo";
     sys_mknod(path, 0o010644, 0);
     let fd = sys_open(path, O_RDWR | O_NONBLOCK, 0) as i32;
-    sys_write(fd as u64, b"abc".as_ptr(), 3);
+    sys_write(fd as u64, b"abc");
     let n = fionread(fd);
     sys_close(fd as u64);
     sys_unlink(path);
@@ -246,7 +246,7 @@ fn fionread_file() -> i64 {
     let path = c"/tmp/pollperm_size";
     let fd = sys_open(path, O_RDWR | O_CREAT, 0o644) as i32;
     let buf = [0u8; 100];
-    sys_write(fd as u64, buf.as_ptr(), 100);
+    sys_write(fd as u64, &buf);
     sys_lseek(fd, 30, 0);
     let n = fionread(fd);
     sys_close(fd as u64);

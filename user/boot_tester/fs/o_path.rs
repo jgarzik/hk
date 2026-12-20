@@ -93,7 +93,7 @@ pub fn run_tests() {
 fn setup() {
     let fd = sys_open(F, O_CREAT | O_WRONLY, 0o755);
     if fd >= 0 {
-        sys_write(fd as u64, b"abc".as_ptr(), 3);
+        sys_write(fd as u64, b"abc");
         sys_close(fd as u64);
     }
     sys_symlink(c"f", S);
@@ -246,7 +246,7 @@ fn io() -> R {
     r?;
     let dfd = opath(D, O_DIRECTORY)?;
     let mut buf = [0u8; 256];
-    let r = sys_getdents64(dfd as u64, buf.as_mut_ptr(), 256);
+    let r = sys_getdents64(dfd as u64, &mut buf);
     close(dfd);
     check(b"getdents64", r == EBADF, r)
 }
@@ -254,13 +254,13 @@ fn io() -> R {
 fn io_steps(fd: i32) -> R {
     let mut b = [0u8; 8];
     let u = fd as u64;
-    let r = sys_read(u, b.as_mut_ptr(), 8);
+    let r = sys_read(u, &mut b);
     check(b"read", r == EBADF, r)?;
-    let r = sys_write(u, b.as_ptr(), 1);
+    let r = sys_write(u, &b[..1]);
     check(b"write", r == EBADF, r)?;
     let r = sys_lseek(fd, 0, 0);
     check(b"lseek", r == EBADF, r)?;
-    let r = sys_fgetxattr(fd, c"user.x", b.as_mut_ptr(), 8);
+    let r = sys_fgetxattr(fd, c"user.x", &mut b);
     check(b"fgetxattr", r == EBADF, r)?;
     let r = sys_mmap(0, 4096, 1, 2, fd, 0);
     check(b"mmap", r == EBADF, r)?;
@@ -343,7 +343,7 @@ fn symlink() -> R {
     let r = sys_fstat(fd, &mut st);
     let at = sys_fstatat(fd, c"", &mut Stat::default(), AT_EMPTY_PATH);
     let mut buf = [0u8; 16];
-    let n = sys_readlinkat(fd, c"", buf.as_mut_ptr(), 16);
+    let n = sys_readlinkat(fd, c"", &mut buf);
     close(fd);
     check(
         b"fstat",

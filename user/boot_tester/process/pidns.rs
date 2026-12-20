@@ -290,12 +290,12 @@ fn siginfo() -> i32 {
     block(SIGCHLD as u32);
     let y = ns_child(|| {
         block(SIGUSR1);
-        sys_write(pipe_fd(1), b"r".as_ptr(), 1);
+        sys_write(pipe_fd(1), b"r");
         let (r, info) = take(SIGUSR1);
         first_fail(&[r == i64::from(SIGUSR1), info.si_pid == 0, info.si_code == 0])
     });
     let mut b = [0u8; 1];
-    if y <= 0 || sys_read(pipe_fd(0), b.as_mut_ptr(), 1) != 1 {
+    if y <= 0 || sys_read(pipe_fd(0), &mut b) != 1 {
         return 21;
     }
     if sys_kill(y, SIGUSR1) != 0 {
@@ -343,7 +343,7 @@ fn pgrp() -> i32 {
         let s = sys_setsid();
         let c = child(|| {
             let mut b = [0u8; 1];
-            sys_read(pipe_fd(0), b.as_mut_ptr(), 1);
+            sys_read(pipe_fd(0), &mut b);
             0
         });
         let ok = [
@@ -357,7 +357,7 @@ fn pgrp() -> i32 {
             sys_getpgid(outer_pid() as u64) == ESRCH,
             sys_getsid(outer_pid() as u64) == ESRCH,
         ];
-        sys_write(pipe_fd(1), b"g".as_ptr(), 1);
+        sys_write(pipe_fd(1), b"g");
         let r = first_fail(&ok);
         if status(c) != 0 && r == 0 { 20 } else { r }
     })) as i32

@@ -202,11 +202,11 @@ fn geometry(w: i32, p: i32) {
 /// allowed, EPERM when the device is read-only
 fn rewrite(p: i32) -> i64 {
     let mut s = [0u8; 512];
-    let n = sys_pread64(p, s.as_mut_ptr(), 512, 0);
+    let n = sys_pread64(p, &mut s, 0);
     if n != 512 {
         return n.min(-1000);
     }
-    sys_pwrite64(p, s.as_ptr(), 512, 0)
+    sys_pwrite64(p, &s, 0)
 }
 
 /// BLKROSET without CAP_SYS_ADMIN is EACCES: a child that set its

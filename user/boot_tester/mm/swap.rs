@@ -37,8 +37,7 @@ fn swap_file(path: &CStr, last_page: u32) -> bool {
     hdr[1024..1028].copy_from_slice(&1u32.to_ne_bytes());
     hdr[1028..1032].copy_from_slice(&last_page.to_ne_bytes());
     hdr[4086..].copy_from_slice(b"SWAPSPACE2");
-    let ok = sys_write(fd as u64, hdr.as_ptr(), 4096) == 4096
-        && sys_ftruncate(fd as i32, 256 * 4096) == 0;
+    let ok = sys_write(fd as u64, &hdr) == 4096 && sys_ftruncate(fd as i32, 256 * 4096) == 0;
     sys_close(fd as u64);
     ok
 }
@@ -137,7 +136,7 @@ fn test_swapon_invalid_header() {
 
     // Write some garbage data
     let garbage = [0u8; 4096];
-    sys_write(fd as u64, garbage.as_ptr(), garbage.len() as u64);
+    sys_write(fd as u64, &garbage);
     sys_close(fd as u64);
 
     // Try to swapon on it - should fail with EINVAL due to missing magic

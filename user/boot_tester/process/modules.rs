@@ -45,7 +45,7 @@ fn test_syscall_errors() -> R {
     check(b"finit_ebadf", r == -EBADF, r)?;
 
     let garbage = [0xdeu8; 16];
-    let r = sys_init_module(garbage.as_ptr(), garbage.len(), c"");
+    let r = sys_init_module(&garbage, c"");
     check(b"init_garbage_enoexec", r == -ENOEXEC, r)?;
 
     // Unprivileged child lacks CAP_SYS_MODULE -> EPERM.
@@ -56,7 +56,7 @@ fn test_syscall_errors() -> R {
             sys_exit(10);
         }
         let r1 = sys_delete_module(c"nonexistent_hk_mod", 0);
-        let r2 = sys_init_module(garbage.as_ptr(), garbage.len(), c"");
+        let r2 = sys_init_module(&garbage, c"");
         let r3 = sys_finit_module(9999, c"", 0);
         if r1 != -EPERM || r2 != -EPERM || r3 != -EPERM {
             sys_exit(11);
@@ -112,7 +112,7 @@ fn test_hk_ko_lifecycle() -> R {
         let ap = arch_pos.unwrap();
         let orig_a = img[ap];
         img[ap] ^= 0x01;
-        let r = sys_init_module(img.as_ptr(), len, c"");
+        let r = sys_init_module(&img[..len as usize], c"");
         img[ap] = orig_a;
         check(b"bad_vermagic_enoexec", r == -ENOEXEC, r)?;
     } else {
@@ -125,7 +125,7 @@ fn test_hk_ko_lifecycle() -> R {
         check(b"crc_off", pos >= 8, pos as i64)?;
         let crc_off = pos - 8;
         img[crc_off] ^= 0xff;
-        let r = sys_init_module(img.as_ptr(), len, c"");
+        let r = sys_init_module(&img[..len as usize], c"");
         img[crc_off] ^= 0xff;
         check(b"bad_crc_enoexec", r == -ENOEXEC, r)?;
     } else {
@@ -182,7 +182,7 @@ fn test_hk_ko_lifecycle() -> R {
     check(b"unload_dep", r == 0, r)?;
 
     // 7. Reload dep via init_module(2) from memory buffer and unload again.
-    let r = sys_init_module(img.as_ptr(), len, c"");
+    let r = sys_init_module(&img[..len as usize], c"");
     check(b"reload_init_module", r == 0, r)?;
     let r = sys_delete_module(c"hk_modtest_dep", 0);
     check(b"unload_reloaded", r == 0, r)?;
@@ -303,11 +303,11 @@ fn test_hk_driver_modules() -> R {
     for (i, b) in wbuf.iter_mut().enumerate() {
         *b = ((i * 37) ^ 0x5a) as u8;
     }
-    let wn = sys_pwrite64(fd as i32, wbuf.as_ptr(), wbuf.len() as u64, 4096);
+    let wn = sys_pwrite64(fd as i32, &wbuf, 4096);
     check(b"brd_pwrite", wn == 4096, wn)?;
 
     let mut rbuf = [0u8; 4096];
-    let rn = sys_pread64(fd as i32, rbuf.as_mut_ptr(), rbuf.len() as u64, 4096);
+    let rn = sys_pread64(fd as i32, &mut rbuf, 4096);
     check(b"brd_pread", rn == 4096 && rbuf == wbuf, rn)?;
 
     // Unload must be refused with -EAGAIN while /dev/ram0 is open.

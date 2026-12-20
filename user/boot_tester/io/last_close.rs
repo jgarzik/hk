@@ -55,14 +55,14 @@ fn pipe() -> Result<Fds<2>, (&'static [u8], i64)> {
 
 fn read1(fd: i32) -> i64 {
     let mut b = [0u8; 1];
-    sys_read(fd as u64, b.as_mut_ptr(), 1)
+    sys_read(fd as u64, &mut b)
 }
 
 /// EOF (not EAGAIN) once the only write end is closed, by close(2) or
 /// by its holder's exit
 fn pipe_eof() -> R {
     let mut p = pipe()?;
-    check(b"write", sys_write(p.0[1] as u64, b"x".as_ptr(), 1) == 1, 0)?;
+    check(b"write", sys_write(p.0[1] as u64, b"x") == 1, 0)?;
     p.close(1);
     let n = read1(p.0[0]);
     check(b"data", n == 1, n)?;
@@ -134,7 +134,7 @@ fn epoll() -> R {
     let ev = EpollEvent::new(EPOLLIN, 7);
     let r = sys_epoll_ctl(ep.0[0], EPOLL_CTL_ADD, p.0[0], &ev);
     check(b"epoll_ctl", r == 0, r)?;
-    check(b"write", sys_write(p.0[1] as u64, b"x".as_ptr(), 1) == 1, 0)?;
+    check(b"write", sys_write(p.0[1] as u64, b"x") == 1, 0)?;
     let mut out = [EpollEvent::new(0, 0); 2];
     let n = sys_epoll_wait(ep.0[0], out.as_mut_ptr(), 2, 0);
     check(b"ready", n == 1, n)?;

@@ -59,7 +59,7 @@ fn test_eventfd_read_write() {
 
     // Read should return 42 and reset to 0
     let mut buf = [0u8; 8];
-    let ret = sys_read(fd as u64, buf.as_mut_ptr(), 8);
+    let ret = sys_read(fd as u64, &mut buf);
     if ret != 8 {
         print(b"EVENTFD_RW:FAIL: read returned ");
         print_num(ret);
@@ -78,7 +78,7 @@ fn test_eventfd_read_write() {
     // Write a new value
     let write_val: u64 = 100;
     let write_buf = write_val.to_le_bytes();
-    let ret = sys_write(fd as u64, write_buf.as_ptr(), 8);
+    let ret = sys_write(fd as u64, &write_buf[..8]);
     if ret != 8 {
         print(b"EVENTFD_RW:FAIL: write returned ");
         print_num(ret);
@@ -87,7 +87,7 @@ fn test_eventfd_read_write() {
     }
 
     // Read it back
-    let ret = sys_read(fd as u64, buf.as_mut_ptr(), 8);
+    let ret = sys_read(fd as u64, &mut buf);
     if ret != 8 {
         print(b"EVENTFD_RW:FAIL: read2 returned ");
         print_num(ret);
@@ -120,7 +120,7 @@ fn test_eventfd_counter_add() {
     let write_val: u64 = 10;
     let write_buf = write_val.to_le_bytes();
     for _ in 0..3 {
-        let ret = sys_write(fd as u64, write_buf.as_ptr(), 8);
+        let ret = sys_write(fd as u64, &write_buf[..8]);
         if ret != 8 {
             print(b"EVENTFD_ADD:FAIL: write returned ");
             print_num(ret);
@@ -131,7 +131,7 @@ fn test_eventfd_counter_add() {
 
     // Read should return 30 (10 + 10 + 10)
     let mut buf = [0u8; 8];
-    let ret = sys_read(fd as u64, buf.as_mut_ptr(), 8);
+    let ret = sys_read(fd as u64, &mut buf);
     if ret != 8 {
         print(b"EVENTFD_ADD:FAIL: read returned ");
         print_num(ret);
@@ -162,7 +162,7 @@ fn test_eventfd_semaphore() {
 
     // First read should return 1 (not 3), counter becomes 2
     let mut buf = [0u8; 8];
-    let ret = sys_read(fd as u64, buf.as_mut_ptr(), 8);
+    let ret = sys_read(fd as u64, &mut buf);
     if ret != 8 {
         print(b"EVENTFD_SEM:FAIL: read1 returned ");
         print_num(ret);
@@ -179,7 +179,7 @@ fn test_eventfd_semaphore() {
     }
 
     // Second read should return 1, counter becomes 1
-    let ret = sys_read(fd as u64, buf.as_mut_ptr(), 8);
+    let ret = sys_read(fd as u64, &mut buf);
     if ret != 8 {
         print(b"EVENTFD_SEM:FAIL: read2 returned ");
         print_num(ret);
@@ -196,7 +196,7 @@ fn test_eventfd_semaphore() {
     }
 
     // Third read should return 1, counter becomes 0
-    let ret = sys_read(fd as u64, buf.as_mut_ptr(), 8);
+    let ret = sys_read(fd as u64, &mut buf);
     if ret != 8 {
         print(b"EVENTFD_SEM:FAIL: read3 returned ");
         print_num(ret);
@@ -227,7 +227,7 @@ fn test_eventfd_nonblock() {
 
     // Try to read from empty eventfd - should return EAGAIN (-11)
     let mut buf = [0u8; 8];
-    let ret = sys_read(fd as u64, buf.as_mut_ptr(), 8);
+    let ret = sys_read(fd as u64, &mut buf);
 
     if ret == -11 {
         // EAGAIN
@@ -274,7 +274,7 @@ fn test_eventfd_poll() {
 
     // Read the value to empty it
     let mut buf = [0u8; 8];
-    sys_read(fd as u64, buf.as_mut_ptr(), 8);
+    sys_read(fd as u64, &mut buf);
 
     // Now poll with timeout=0 should return 0 (no events ready)
     fds[0].revents = 0;
@@ -314,11 +314,9 @@ fn reaped_ok(pid: i64) -> bool {
 /// A read of an empty eventfd sleeps until another process writes
 fn test_eventfd_block_read() {
     let fd = sys_eventfd2(0, 0);
-    let pid = after_delay(fd, |fd| {
-        sys_write(fd as u64, 5u64.to_ne_bytes().as_ptr(), 8) == 8
-    });
+    let pid = after_delay(fd, |fd| sys_write(fd as u64, &5u64.to_ne_bytes()) == 8);
     let mut buf = [0u8; 8];
-    let ret = sys_read(fd as u64, buf.as_mut_ptr(), 8);
+    let ret = sys_read(fd as u64, &mut buf);
     let ok = reaped_ok(pid);
     sys_close(fd as u64);
     if ret == 8 && u64::from_ne_bytes(buf) == 5 && ok {
@@ -334,19 +332,19 @@ fn test_eventfd_block_read() {
 fn test_eventfd_block_write() {
     let fd = sys_eventfd2(0, 0);
     let full = (u64::MAX - 1).to_ne_bytes();
-    if sys_write(fd as u64, full.as_ptr(), 8) != 8 {
+    if sys_write(fd as u64, &full[..8]) != 8 {
         println(b"EVENTFD_BLOCK_WRITE:FAIL: fill");
         sys_close(fd as u64);
         return;
     }
     let pid = after_delay(fd, |fd| {
         let mut b = [0u8; 8];
-        sys_read(fd as u64, b.as_mut_ptr(), 8) == 8 && u64::from_ne_bytes(b) == u64::MAX - 1
+        sys_read(fd as u64, &mut b) == 8 && u64::from_ne_bytes(b) == u64::MAX - 1
     });
-    let ret = sys_write(fd as u64, 3u64.to_ne_bytes().as_ptr(), 8);
+    let ret = sys_write(fd as u64, &3u64.to_ne_bytes());
     let ok = reaped_ok(pid);
     let mut buf = [0u8; 8];
-    let got = sys_read(fd as u64, buf.as_mut_ptr(), 8);
+    let got = sys_read(fd as u64, &mut buf);
     sys_close(fd as u64);
     if ret == 8 && ok && got == 8 && u64::from_ne_bytes(buf) == 3 {
         pass(b"EVENTFD_BLOCK_WRITE");

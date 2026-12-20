@@ -37,7 +37,7 @@ fn open2(dfd: i32, p: &CStr, flags: u64, resolve: u64) -> i64 {
     let mut b = [0u8; 24];
     b[..8].copy_from_slice(&flags.to_ne_bytes());
     b[16..].copy_from_slice(&resolve.to_ne_bytes());
-    hk_syscall::sys_openat2(dfd, p, b.as_ptr(), 24)
+    hk_syscall::sys_openat2(dfd, p, &b)
 }
 
 /// A process's /proc entries answer an RCU walk (Linux pid_revalidate
@@ -106,7 +106,7 @@ fn mounted(src: &[u8]) -> bool {
     let mut buf = [0u8; 16384];
     let mut n = 0;
     while n < buf.len() {
-        let r = sys_read(fd as u64, buf[n..].as_mut_ptr(), (buf.len() - n) as u64);
+        let r = sys_read(fd as u64, &mut buf[n..]);
         if r <= 0 {
             break;
         }
@@ -166,7 +166,7 @@ fn waiting_child() -> (i64, i32) {
     if pid == 0 {
         sys_close(fds[1] as u64);
         let mut b = [0u8; 1];
-        sys_read(fds[0] as u64, b.as_mut_ptr(), 1);
+        sys_read(fds[0] as u64, &mut b);
         sys_exit(0);
     }
     sys_close(fds[0] as u64);
@@ -201,9 +201,9 @@ fn open_reaped() -> R {
     sys_wait4(pid, &mut ws, 0, 0);
     sys_close(w as u64);
     let mut buf = [0u8; 256];
-    let r1 = sys_read(status as u64, buf.as_mut_ptr(), buf.len() as u64);
-    let r2 = sys_read(st as u64, buf.as_mut_ptr(), buf.len() as u64);
-    let r3 = hk_syscall::sys_getdents64(dir as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let r1 = sys_read(status as u64, &mut buf);
+    let r2 = sys_read(st as u64, &mut buf);
+    let r3 = hk_syscall::sys_getdents64(dir as u64, &mut buf);
     for fd in [status, st, dir] {
         if fd >= 0 {
             sys_close(fd as u64);
@@ -231,7 +231,7 @@ fn fd_closed() -> R {
     check(b"open entries", open, -1)?;
     check(b"link gone", stat(&link).err() == Some(ENOENT), -1)?;
     let mut t = [0u8; 32];
-    let r = sys_readlink(&link, t.as_mut_ptr(), t.len() as u64);
+    let r = sys_readlink(&link, &mut t);
     check(b"readlink gone", r == ENOENT, r)?;
     check(b"fdinfo gone", stat(&info).err() == Some(ENOENT), -1)
 }
@@ -248,21 +248,21 @@ fn owner_refresh() -> R {
         sys_setgid(1000);
         sys_setuid(1000);
         sys_prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
-        sys_write(done[1] as u64, b"r".as_ptr(), 1);
-        sys_read(go[0] as u64, b.as_mut_ptr(), 1);
+        sys_write(done[1] as u64, b"r");
+        sys_read(go[0] as u64, &mut b);
         sys_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-        sys_write(done[1] as u64, b"d".as_ptr(), 1);
-        sys_read(go[0] as u64, b.as_mut_ptr(), 1);
+        sys_write(done[1] as u64, b"d");
+        sys_read(go[0] as u64, &mut b);
         sys_exit(0);
     }
     let mut b = [0u8; 1];
     let env = proc_path(pid, b"/environ");
-    sys_read(done[0] as u64, b.as_mut_ptr(), 1);
+    sys_read(done[0] as u64, &mut b);
     let before = stat(&env).map_or(-1, |s| s.st_uid as i64);
-    sys_write(go[1] as u64, b"g".as_ptr(), 1);
-    sys_read(done[0] as u64, b.as_mut_ptr(), 1);
+    sys_write(go[1] as u64, b"g");
+    sys_read(done[0] as u64, &mut b);
     let after = stat(&env).map_or(-1, |s| s.st_uid as i64);
-    sys_write(go[1] as u64, b"g".as_ptr(), 1);
+    sys_write(go[1] as u64, b"g");
     let mut ws = 0i32;
     sys_wait4(pid, &mut ws, 0, 0);
     for f in [go[0], go[1], done[0], done[1]] {
@@ -294,7 +294,7 @@ fn ino_unique() -> R {
 fn nr_dentry() -> i64 {
     let fd = sys_open(c"/proc/sys/fs/dentry-state", O_RDONLY, 0);
     let mut b = [0u8; 128];
-    let n = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
+    let n = sys_read(fd as u64, &mut b);
     sys_close(fd as u64);
     let mut v = 0i64;
     for &c in b[..n.max(0) as usize]
@@ -331,7 +331,7 @@ fn drop_dentries() -> R {
     let (mut w, mut after) = (0, before);
     for _ in 0..tries {
         let fd = sys_open(c"/proc/sys/vm/drop_caches", 1, 0);
-        w = sys_write(fd as u64, b"2\n".as_ptr(), 2);
+        w = sys_write(fd as u64, b"2\n");
         sys_close(fd as u64);
         after = nr_dentry();
         if w != 2 || before - after >= 100 {
@@ -363,7 +363,7 @@ fn drop_dentries() -> R {
 fn drop_caches2() {
     for _ in 0..2 {
         let fd = sys_open(c"/proc/sys/vm/drop_caches", 1, 0);
-        sys_write(fd as u64, b"2\n".as_ptr(), 2);
+        sys_write(fd as u64, b"2\n");
         sys_close(fd as u64);
     }
 }

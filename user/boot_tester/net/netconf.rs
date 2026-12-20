@@ -122,7 +122,7 @@ fn write(path: &CStr, v: &[u8]) -> i64 {
     if fd < 0 {
         return fd;
     }
-    let r = sys_write(fd as u64, v.as_ptr(), v.len() as u64);
+    let r = sys_write(fd as u64, v);
     sys_close(fd as u64);
     r
 }

@@ -66,7 +66,7 @@ fn set_get() -> u64 {
     }
     let mut buf = [0u8; 2048];
     let fd = sys_open(c"/proc/self/status", O_RDONLY, 0);
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_read(fd as u64, &mut buf);
     sys_close(fd as u64);
     if n <= 0 || !find(&buf[..n as usize], b"\nGroups:\t5 50 100 \n") {
         return 5;

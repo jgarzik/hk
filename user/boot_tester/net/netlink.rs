@@ -1379,7 +1379,7 @@ fn newaddr_on(fd: i32, write: bool) -> i32 {
     r.attr(IFA_LOCAL, &TEST_IP).attr(IFA_ADDRESS, &TEST_IP);
     let code = if write {
         let b = r.bytes(7777);
-        sys_write(fd as u64, b.as_ptr(), b.len() as u64);
+        sys_write(fd as u64, b);
         nl.wait_ack(7777)
     } else {
         nl.ack(&mut r)
@@ -1414,13 +1414,13 @@ fn test_deputy() {
         }
         let Some(nl) = Nl::open() else { sys_exit(3) };
         let fd = nl.fd;
-        sys_write(p[1] as u64, &fd as *const i32 as *const u8, 4);
+        sys_write(p[1] as u64, &fd);
         let mut b = [0u8; 1];
-        sys_read(q[0] as u64, b.as_mut_ptr(), 1);
+        sys_read(q[0] as u64, &mut b);
         sys_exit(0);
     }
     let mut cfd: i32 = -1;
-    sys_read(p[0] as u64, &mut cfd as *mut i32 as *mut u8, 4);
+    sys_read(p[0] as u64, &mut cfd);
     let pidfd = sys_pidfd_open(pid as i32, 0) as i32;
     let fd = if pidfd >= 0 {
         sys_pidfd_getfd(pidfd, cfd, 0) as i32
@@ -1432,7 +1432,7 @@ fn test_deputy() {
     } else {
         (fd, fd)
     };
-    sys_write(q[1] as u64, b"x".as_ptr(), 1);
+    sys_write(q[1] as u64, b"x");
     let mut st = 0;
     sys_wait4(pid, &mut st, 0, 0);
     for f in [p[0], p[1], q[0], q[1], pidfd, fd] {

@@ -79,7 +79,7 @@ fn test_setlk_wrlck() {
     }
 
     // Write some data
-    let _ = sys_write(fd as u64, b"test data".as_ptr(), 9);
+    let _ = sys_write(fd as u64, b"test data");
 
     // Acquire write lock on bytes 0-100
     let mut flock = Flock {
@@ -291,7 +291,7 @@ fn test_lock_exec() {
     }
     sys_close(p[1] as u64);
     let mut c = [0u8; 1];
-    let eof = sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+    let eof = sys_read(p[0] as u64, &mut c);
     sys_close(p[0] as u64);
     let (ty, owner) = getlk(path);
     sys_kill(pid, 9);
@@ -321,15 +321,15 @@ fn test_lock_close_any() {
         let locked = wrlock(fd1) == 0;
         let fd2 = sys_open(path, O_RDWR, 0);
         sys_close(fd2 as u64);
-        sys_write(ready[1] as u64, b"x".as_ptr(), 1);
+        sys_write(ready[1] as u64, b"x");
         let mut c = [0u8; 1];
-        sys_read(done[0] as u64, c.as_mut_ptr(), 1);
+        sys_read(done[0] as u64, &mut c);
         sys_exit(if locked { 0 } else { 1 });
     }
     let mut c = [0u8; 1];
-    sys_read(ready[0] as u64, c.as_mut_ptr(), 1);
+    sys_read(ready[0] as u64, &mut c);
     let (ty, _) = getlk(path);
-    sys_write(done[1] as u64, b"x".as_ptr(), 1);
+    sys_write(done[1] as u64, b"x");
     let mut st = 0i32;
     sys_wait4(pid, &mut st, 0, 0);
     for f in [ready[0], ready[1], done[0], done[1]] {
@@ -393,7 +393,7 @@ fn test_blocking() {
     const LOCK_UN: i32 = 8;
     let path = c"/tmp/posix_block_test";
     let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
-    sys_write(fd as u64, b"0123456789".as_ptr(), 10);
+    sys_write(fd as u64, b"0123456789");
 
     // flock: child takes LOCK_EX on its own open, holds 200 ms
     let pid = sys_fork();
@@ -445,12 +445,12 @@ fn test_blocking() {
     let pid = sys_fork();
     if pid == 0 {
         wrlck(fd, F_SETLK, 1);
-        sys_write(p[1] as u64, b"x".as_ptr(), 1);
+        sys_write(p[1] as u64, b"x");
         let r = wrlck(fd, F_SETLKW, 0);
         sys_exit(if r == 0 { 0 } else { (-r) as u64 });
     }
     let mut b = [0u8; 1];
-    hk_syscall::sys_read(p[0] as u64, b.as_mut_ptr(), 1);
+    hk_syscall::sys_read(p[0] as u64, &mut b);
     sleep_ms(100);
     let dl = wrlck(fd, F_SETLKW, 1);
     sys_fcntl(fd, F_SETLK, &mut un as *mut Flock as u64);
@@ -526,12 +526,12 @@ fn test_flock_upgrade() {
     if pid == 0 {
         let c = sys_open(path, O_RDWR, 0) as i32;
         sys_flock(c, LOCK_SH);
-        sys_write(p[1] as u64, b"s".as_ptr(), 1);
+        sys_write(p[1] as u64, b"s");
         let r = sys_flock(c, LOCK_EX);
         sys_exit(if r == 0 { 0 } else { 1 });
     }
     let mut b = [0u8; 1];
-    sys_read(p[0] as u64, b.as_mut_ptr(), 1);
+    sys_read(p[0] as u64, &mut b);
     let mut got = -1;
     for _ in 0..200 {
         got = sys_flock(fd, LOCK_EX | LOCK_NB);

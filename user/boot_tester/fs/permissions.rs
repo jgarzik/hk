@@ -454,7 +454,7 @@ fn test_chroot() {
         }
         // The cwd ("/" of the old root) is outside the new one
         let mut buf = [0u8; 64];
-        let n = sys_getcwd(buf.as_mut_ptr(), buf.len());
+        let n = sys_getcwd(&mut buf);
         if n < 14 || buf[..13] != *b"(unreachable)" {
             sys_exit(4);
         }
@@ -469,7 +469,7 @@ fn test_chroot() {
         }
         sys_close(found as u64);
         sys_chdir(c"/");
-        let n = sys_getcwd(buf.as_mut_ptr(), buf.len());
+        let n = sys_getcwd(&mut buf);
         if n != 2 || buf[..2] != *b"/\0" {
             sys_exit(6);
         }

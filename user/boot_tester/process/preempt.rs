@@ -266,7 +266,7 @@ fn stat_sched() -> [i64; 4] {
     if fd < 0 {
         return [i64::MIN; 4];
     }
-    let n = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64).max(0) as usize;
+    let n = sys_read(fd as u64, &mut b).max(0) as usize;
     sys_close(fd as u64);
     let b = &b[..n];
     let Some(rp) = b.iter().rposition(|&c| c == b')') else {
@@ -590,13 +590,13 @@ fn test_affinity_migrate() {
             let first = 1u64 << cpus.trailing_zeros();
             sys_sched_setaffinity(0, 8, &first);
             let mut b = [0u8; 1];
-            sys_read(fds[0] as u64, b.as_mut_ptr(), 1);
+            sys_read(fds[0] as u64, &mut b);
             sys_exit(getcpu() as u64 & 0xff);
         }
         sleep_ms(50);
         let m = 1u64 << last;
         t.eq(b"pin child", sys_sched_setaffinity(child, 8, &m), 0);
-        sys_write(fds[1] as u64, b"x".as_ptr(), 1);
+        sys_write(fds[1] as u64, b"x");
         let mut st = 0i32;
         sys_wait4(child, &mut st, 0, 0);
         t.eq(b"child woke on", ((st >> 8) & 0xff) as i64, last as i64);

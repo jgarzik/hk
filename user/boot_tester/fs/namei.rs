@@ -534,7 +534,7 @@ fn creat_last_ops() -> R {
     how[8..16].copy_from_slice(&0o644u64.to_ne_bytes());
     how[16..].copy_from_slice(&0x20u64.to_ne_bytes());
     let p = c"/tmp/cl/f";
-    let r = sys_openat2(AT_FDCWD, p, how.as_ptr(), how.len());
+    let r = sys_openat2(AT_FDCWD, p, &how);
     want(b"cached", r, EAGAIN)
 }
 
@@ -592,7 +592,7 @@ fn open2_err(dfd: i32, p: &CStr, flags: u32, resolve: u64) -> i64 {
     how[..8].copy_from_slice(&u64::from(flags).to_ne_bytes());
     how[8..16].copy_from_slice(&0o644u64.to_ne_bytes());
     how[16..].copy_from_slice(&resolve.to_ne_bytes());
-    let fd = sys_openat2(dfd, p, how.as_ptr(), how.len());
+    let fd = sys_openat2(dfd, p, &how);
     if fd >= 0 {
         sys_close(fd as u64);
         return 0;

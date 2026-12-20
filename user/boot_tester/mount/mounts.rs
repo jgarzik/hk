@@ -182,7 +182,7 @@ fn pinned_trap_ops() -> R {
     let r = sys_rename(c"/tmp/t/c", c"z");
     check(b"rename into own subtree", r == EINVAL, r)?;
     let mut buf = [0u8; 64];
-    let n = sys_getcwd(buf.as_mut_ptr(), buf.len());
+    let n = sys_getcwd(&mut buf);
     let want = b"/tmp/t/c/b\0";
     check(
         b"getcwd",
@@ -230,7 +230,7 @@ fn id(p: &CStr) -> Result<(u64, u64), i64> {
 /// `want` (NUL included) is what getcwd returns
 fn cwd_is(want: &[u8]) -> bool {
     let mut buf = [0u8; 64];
-    let n = sys_getcwd(buf.as_mut_ptr(), buf.len());
+    let n = sys_getcwd(&mut buf);
     n == want.len() as i64 && buf[..want.len()] == *want
 }
 
@@ -317,11 +317,11 @@ fn getcwd_in_mount() -> R {
         check(b"create", fd >= 0, fd)?;
         let link: Path = Path::new().add(b"/proc/self/fd/").add(fd);
         let mut buf = [0u8; 64];
-        let r = sys_readlink(&link, buf.as_mut_ptr(), buf.len() as u64);
+        let r = sys_readlink(&link, &mut buf);
         let want = b"/tmp/gm/sub/f";
         let ok = r == want.len() as i64 && buf[..want.len()] == *want;
         sys_unlink(c"f");
-        let r2 = sys_readlink(&link, buf.as_mut_ptr(), buf.len() as u64);
+        let r2 = sys_readlink(&link, &mut buf);
         let del = b"/tmp/gm/sub/f (deleted)";
         let ok2 = r2 == del.len() as i64 && buf[..del.len()] == *del;
         sys_close(fd as u64);
@@ -329,7 +329,7 @@ fn getcwd_in_mount() -> R {
         check(b"fd link deleted", ok2, r2)?;
         sys_rmdir(c"/tmp/gm/sub");
         let mut b2 = [0u8; 64];
-        let r = sys_getcwd(b2.as_mut_ptr(), b2.len());
+        let r = sys_getcwd(&mut b2);
         check(b"getcwd removed", r == ENOENT, r)
     })();
     sys_chdir(c"/");
@@ -585,7 +585,7 @@ fn lazy_umount() -> R {
         let r = sys_umount2(c"/tmp/lz", MNT_DETACH);
         check(b"detach", r == 0, r)?;
         check(b"tree gone", dev(c"/tmp/lz/sub") == Err(ENOENT), -1)?;
-        let w = sys_write(fd as u64, b"x".as_ptr(), 1);
+        let w = sys_write(fd as u64, b"x");
         sys_close(fd as u64);
         check(b"fd still works", w == 1, w)?;
         check(b"mount ex", ramfs(c"/tmp/ex") == 0, -1)?;
@@ -649,7 +649,7 @@ fn pivot_child() -> i32 {
         return 7;
     }
     let mut buf = [0u8; 8];
-    if sys_getcwd(buf.as_mut_ptr(), buf.len()) != 2 || buf[0] != b'/' {
+    if sys_getcwd(&mut buf) != 2 || buf[0] != b'/' {
         return 8;
     }
     0
@@ -782,14 +782,14 @@ fn busy_cwd() -> R {
     if pid == 0 {
         let mut b = [0u8; 1];
         sys_chdir(d);
-        sys_write(ready[1] as u64, b"r".as_ptr(), 1);
-        sys_read(go[0] as u64, b.as_mut_ptr(), 1);
+        sys_write(ready[1] as u64, b"r");
+        sys_read(go[0] as u64, &mut b);
         sys_exit(0);
     }
     let mut b = [0u8; 1];
-    sys_read(ready[0] as u64, b.as_mut_ptr(), 1);
+    sys_read(ready[0] as u64, &mut b);
     let busy = sys_umount2(d, 0);
-    sys_write(go[1] as u64, b"g".as_ptr(), 1);
+    sys_write(go[1] as u64, b"g");
     let mut ws = 0i32;
     sys_wait4(pid, &mut ws, 0, 0);
     for f in [go[0], go[1], ready[0], ready[1]] {
@@ -902,13 +902,13 @@ fn hardlink() -> R {
     touch(c"/tmp/hl_a");
     sys_link(c"/tmp/hl_a", c"/tmp/hl_b");
     let fd = sys_open(c"/tmp/hl_src", O_CREAT | O_WRONLY, 0o644);
-    sys_write(fd as u64, b"S".as_ptr(), 1);
+    sys_write(fd as u64, b"S");
     sys_close(fd as u64);
     let r = (|| {
         check(b"bind", bind(c"/tmp/hl_src", c"/tmp/hl_a", 0) == 0, -1)?;
         let mut b = [0u8; 4];
         let fd = sys_open(c"/tmp/hl_b", O_RDONLY, 0);
-        let n = sys_read(fd as u64, b.as_mut_ptr(), 4);
+        let n = sys_read(fd as u64, &mut b);
         sys_close(fd as u64);
         check(b"other link unbound", n == 0, n)?;
         let r = sys_unlink(c"/tmp/hl_b");

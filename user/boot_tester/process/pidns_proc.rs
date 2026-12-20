@@ -157,7 +157,7 @@ fn pid_entries(path: &CStr) -> (u32, u64) {
     let (mut count, mut bits) = (0, 0u64);
     let mut buf = [0u8; 4096];
     loop {
-        let n = sys_getdents64(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_getdents64(fd as u64, &mut buf);
         if n <= 0 {
             break;
         }
@@ -183,7 +183,7 @@ fn pid_entries(path: &CStr) -> (u32, u64) {
 /// readlink of `MP` + `rest` as a number
 fn link_mp(rest: &[u8]) -> i64 {
     let mut b = [0u8; 32];
-    let n = sys_readlink(&mp(rest), b.as_mut_ptr(), b.len() as u64);
+    let n = sys_readlink(&mp(rest), &mut b);
     if n < 0 { n } else { num(&b[..n as usize]) }
 }
 

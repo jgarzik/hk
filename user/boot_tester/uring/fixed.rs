@@ -217,7 +217,7 @@ fn reg_file_map_in() -> R {
     check(b"open", fd >= 0, fd)?;
     let fd = fd as i32;
     let data = [0x5au8; MAP];
-    let w = sys_pwrite64(fd, data.as_ptr(), MAP as u64, 0);
+    let w = sys_pwrite64(fd, &data, 0);
     let n = register_map(fd, MAP_SHARED);
     sys_close(fd as u64);
     check(b"write", w == MAP as i64, w)?;

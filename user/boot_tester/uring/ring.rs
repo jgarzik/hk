@@ -124,7 +124,7 @@ fn data_file() -> Result<i32, (&'static [u8], i64)> {
     for (i, b) in buf.iter_mut().enumerate() {
         *b = (i % 251) as u8;
     }
-    let n = sys_write(fd as u64, buf.as_ptr(), buf.len() as u64);
+    let n = sys_write(fd as u64, &buf);
     if n != buf.len() as i64 {
         sys_close(fd as u64);
         return Err((b"write", n));

@@ -14,8 +14,8 @@ use crate::harness::verdict;
 use crate::helpers::sleep_ms;
 use crate::mm::fork_mm::{join, spawn_thread};
 use hk_syscall::{
-    CLOCK_MONOTONIC, IoVec, MADV_DONTNEED, MAP_ANONYMOUS, MAP_PRIVATE, O_CREAT, O_RDONLY, O_RDWR,
-    O_TRUNC, PROT_EXEC, PROT_READ, PROT_WRITE, SA_RESTART, SA_RESTORER, Timespec,
+    CLOCK_MONOTONIC, IoIn, MADV_DONTNEED, MAP_ANONYMOUS, MAP_PRIVATE, O_CREAT, O_RDONLY, O_RDWR,
+    O_TRUNC, PROT_EXEC, PROT_READ, PROT_WRITE, Remote, SA_RESTART, SA_RESTORER, Span, Timespec,
     sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_getpid, sys_kill, sys_madvise, sys_mmap,
     sys_mprotect, sys_munmap, sys_open, sys_pipe2, sys_pread64, sys_process_vm_writev,
     sys_pwrite64, sys_read, sys_rt_sigaction, sys_sched_yield, sys_tgkill, sys_times, sys_unlink,
@@ -109,7 +109,10 @@ fn test_ticks_long_syscall() {
     let m0 = mono_ms();
     let mut n = 0;
     while n < 4 || mono_ms() - m0 < 200 {
-        sys_read(fd as u64, buf as *mut u8, LEN);
+        // SAFETY: the test's own mapping, with no reference to it
+        sys_read(fd as u64, unsafe {
+            Span::new(buf as *mut u8, LEN as usize)
+        });
         n += 1;
         if n > 1000 {
             break;
@@ -213,7 +216,7 @@ static PIPE_RD: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn blocked_reader(_: u64) -> ! {
     let mut c = [0u8; 1];
-    sys_read(PIPE_RD.load(Ordering::Relaxed), c.as_mut_ptr(), 1);
+    sys_read(PIPE_RD.load(Ordering::Relaxed), &mut c);
     sys_exit(0)
 }
 
@@ -302,11 +305,11 @@ fn test_kill_mmap_storm() {
             start(1, map_churn, 0),
             start(2, fault_churn, base),
         ];
-        sys_write(p[1] as u64, tids.as_ptr() as *const u8, 24);
+        sys_write(p[1] as u64, &tids);
         fault_churn(base);
     }
     let mut tids = [0i64; 3];
-    sys_read(p[0] as u64, tids.as_mut_ptr() as *mut u8, 24);
+    sys_read(p[0] as u64, &mut tids);
     let started = tids.iter().all(|&t| t > 0);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
@@ -367,7 +370,7 @@ fn test_remote_cow_race() {
         return;
     }
     let data = [b'A'; PAGE as usize];
-    sys_write(fd as u64, data.as_ptr(), PAGE);
+    sys_write(fd as u64, &data[..PAGE as usize]);
     sys_close(fd as u64);
     let pid = sys_fork();
     if pid == 0 {
@@ -377,7 +380,7 @@ fn test_remote_cow_race() {
     sys_wait4(pid, &mut st, 0, 0);
     let mut back = [0u8; PAGE as usize];
     let fd = sys_open(COW_FILE, O_RDONLY, 0);
-    let n = sys_pread64(fd as i32, back.as_mut_ptr(), PAGE, 0);
+    let n = sys_pread64(fd as i32, &mut back[..PAGE as usize], 0);
     sys_close(fd as u64);
     sys_unlink(COW_FILE);
     let same = n == PAGE as i64 && back.iter().all(|&c| c == b'A');
@@ -404,17 +407,15 @@ fn cow_race_child() -> u64 {
     let b = [b'B'; 8];
     for i in 0..2000u64 {
         let off = (i * 8) % PAGE;
-        let local = IoVec {
-            iov_base: b.as_ptr(),
-            iov_len: 8,
-        };
-        let remote = IoVec {
-            iov_base: (a + off) as *const u8,
-            iov_len: 8,
-        };
-        sys_process_vm_writev(me, &local, 1, &remote, 1, 0);
+        let local = [IoIn::new(&b)];
+        let remote = [Remote {
+            addr: a + off,
+            len: 8,
+        }];
+        // SAFETY: the mapping at `a`, with no reference to it
+        unsafe { sys_process_vm_writev(me, &local, &remote, 0) };
         if mem >= 0 {
-            sys_pwrite64(mem as i32, b.as_ptr(), 8, (a + off) as i64);
+            sys_pwrite64(mem as i32, &b, (a + off) as i64);
         }
         if i % 8 == 0 {
             sys_sched_yield();

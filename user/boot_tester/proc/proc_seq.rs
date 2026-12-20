@@ -43,7 +43,7 @@ pub fn run_tests() {
         if len + 16 > out.len() {
             break;
         }
-        let n = sys_read(fd as u64, out[len..].as_mut_ptr(), 16);
+        let n = sys_read(fd as u64, &mut out[len..][..16]);
         if n <= 0 {
             break;
         }

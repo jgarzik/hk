@@ -54,7 +54,7 @@ fn records(path: &CStr) -> ([(u32, u32); 16], usize) {
     let mut buf = [0u8; 64 * 16];
     let fd = sys_open(path, O_RDONLY, 0);
     let n = if fd >= 0 {
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64).max(0) as usize;
+        let n = sys_read(fd as u64, &mut buf).max(0) as usize;
         sys_close(fd as u64);
         n
     } else {
@@ -188,7 +188,7 @@ fn test_acct_group_once() {
     // acct_v3 records: ac_pid at byte 16 of each 64
     let mut buf = [0u8; 4096];
     let fd = sys_open(path, O_RDONLY, 0);
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64).max(0) as usize;
+    let n = sys_read(fd as u64, &mut buf).max(0) as usize;
     sys_close(fd as u64);
     sys_unlink(path);
     let pid_of = |r: &[u8]| u32::from_ne_bytes([r[16], r[17], r[18], r[19]]) as i64;
@@ -285,7 +285,7 @@ fn test_acct_asu() {
     sys_acct(None);
     let mut buf = [0u8; 512];
     let fd = sys_open(path, O_RDONLY, 0);
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64).max(0) as usize;
+    let n = sys_read(fd as u64, &mut buf).max(0) as usize;
     sys_close(fd as u64);
     sys_unlink(path);
     let pid_of = |r: &[u8]| u32::from_ne_bytes([r[16], r[17], r[18], r[19]]) as i64;

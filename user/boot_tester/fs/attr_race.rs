@@ -128,12 +128,7 @@ fn size_publish() -> R {
     if pid == 0 {
         let buf = [0xABu8; CHUNK];
         for i in 0..CHUNKS {
-            sys_pwrite64(
-                fd as i32,
-                buf.as_ptr(),
-                CHUNK as u64,
-                (i * CHUNK as u64) as i64,
-            );
+            sys_pwrite64(fd as i32, &buf, (i * CHUNK as u64) as i64);
         }
         sys_exit(0);
     }
@@ -146,12 +141,7 @@ fn size_publish() -> R {
         let size = st.st_size as u64;
         if size >= CHUNK as u64 {
             let mut b = [0u8; CHUNK];
-            let n = sys_pread64(
-                rd as i32,
-                b.as_mut_ptr(),
-                CHUNK as u64,
-                (size - CHUNK as u64) as i64,
-            );
+            let n = sys_pread64(rd as i32, &mut b, (size - CHUNK as u64) as i64);
             if n != CHUNK as i64 || b.iter().any(|&c| c != 0xAB) {
                 bad = Some(size as i64);
                 break;
@@ -223,13 +213,13 @@ fn fallocate_punch() -> R {
     let r = (|| {
         let buf = [0xCDu8; 4096];
         for i in 0..3 {
-            sys_pwrite64(fd as i32, buf.as_ptr(), 4096, i * 4096);
+            sys_pwrite64(fd as i32, &buf, i * 4096);
         }
         let (start, end) = (100i64, 2 * 4096 + 100);
         let r = hk_syscall::sys_fallocate(fd as i32, PUNCH_HOLE | KEEP_SIZE, start, end - start);
         check(b"punch", r == 0, r)?;
         let mut all = [0u8; 3 * 4096];
-        let n = sys_pread64(fd as i32, all.as_mut_ptr(), all.len() as u64, 0);
+        let n = sys_pread64(fd as i32, &mut all, 0);
         check(b"size kept", n == all.len() as i64, n)?;
         for (i, &b) in all.iter().enumerate() {
             let hole = (start as usize..end as usize).contains(&i);
@@ -239,11 +229,11 @@ fn fallocate_punch() -> R {
         // A hole wholly past EOF, starting beyond a partial last page,
         // touches nothing below EOF
         hk_syscall::sys_ftruncate(fd as i32, 5000);
-        sys_pwrite64(fd as i32, buf.as_ptr(), 904, 4096);
+        sys_pwrite64(fd as i32, &buf[..904], 4096);
         let r = hk_syscall::sys_fallocate(fd as i32, PUNCH_HOLE | KEEP_SIZE, 8192, 4096);
         check(b"punch past EOF", r == 0, r)?;
         let mut tail = [0u8; 904];
-        let n = sys_pread64(fd as i32, tail.as_mut_ptr(), 904, 4096);
+        let n = sys_pread64(fd as i32, &mut tail, 4096);
         check(b"tail read", n == 904, n)?;
         check(b"tail kept", tail.iter().all(|&b| b == 0xCD), 0)?;
         Ok(())
@@ -260,12 +250,7 @@ fn fallocate_race() -> R {
     if pid == 0 {
         let buf = [0xABu8; CHUNK];
         for i in 0..CHUNKS {
-            sys_pwrite64(
-                fd as i32,
-                buf.as_ptr(),
-                CHUNK as u64,
-                (i * CHUNK as u64) as i64,
-            );
+            sys_pwrite64(fd as i32, &buf, (i * CHUNK as u64) as i64);
         }
         sys_exit(0);
     }

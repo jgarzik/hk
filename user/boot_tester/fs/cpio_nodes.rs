@@ -85,7 +85,7 @@ fn read_all(path: &CStr, buf: &mut [u8]) -> i64 {
     if fd < 0 {
         return fd;
     }
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_read(fd as u64, &mut *buf);
     sys_close(fd as u64);
     n
 }
@@ -133,7 +133,7 @@ fn concat() {
         return report(b"CPIO_CONCAT", b"not char 1:3");
     }
     let fd = sys_open(c"/cpio_test/null", O_WRONLY, 0);
-    let w = sys_write(fd as u64, b"x".as_ptr(), 1);
+    let w = sys_write(fd as u64, b"x");
     sys_close(fd as u64);
     report(
         b"CPIO_CONCAT",

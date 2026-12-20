@@ -17,7 +17,7 @@ pub fn pid_path(pre: &[u8], pid: i64, post: &[u8]) -> Path {
 /// gives for a namespace link of type `ty`; 0 if it is not that
 pub fn ns_link(path: &CStr, ty: &[u8]) -> u64 {
     let mut b = [0u8; 64];
-    let n = hk_syscall::sys_readlink(path, b.as_mut_ptr(), b.len() as u64);
+    let n = hk_syscall::sys_readlink(path, &mut b);
     if n <= 0 {
         return 0;
     }

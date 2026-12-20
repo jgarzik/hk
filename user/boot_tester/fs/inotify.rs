@@ -49,7 +49,7 @@ pub fn run_tests() {
 fn events(fd: i32) -> ([(i32, u32); 8], usize) {
     let mut out = [(0, 0); 8];
     let mut buf = [0u8; 1024];
-    let n = hk_syscall::sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let n = hk_syscall::sys_read(fd as u64, &mut buf);
     let mut k = 0;
     let mut off = 0;
     while n > 0 && off + 16 <= n as usize && k < 8 {
@@ -267,7 +267,7 @@ fn write_str(path: &CStr, s: &[u8]) -> i64 {
     if fd < 0 {
         return fd;
     }
-    let r = hk_syscall::sys_write(fd as u64, s.as_ptr(), s.len() as u64);
+    let r = hk_syscall::sys_write(fd as u64, s);
     sys_close(fd as u64);
     r
 }

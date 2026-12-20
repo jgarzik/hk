@@ -141,7 +141,7 @@ fn build_autofs_opts(wfd: i32, pgrp: u32, kind: &[u8], out: &mut [u8; 128]) {
 fn read_exact(fd: i32, buf: &mut [u8]) -> i64 {
     let mut off = 0usize;
     while off < buf.len() {
-        let r = sys_read(fd as u64, buf[off..].as_mut_ptr(), (buf.len() - off) as u64);
+        let r = sys_read(fd as u64, &mut buf[off..]);
         if r == -4 {
             continue; // EINTR
         }
@@ -331,7 +331,7 @@ pub fn run_tests() {
             sys_exit(10);
         }
         let mut buf = [0u8; 32];
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(fd as u64, &mut buf);
         sys_close(fd as u64);
         if n == 16 && &buf[..16] == b"autofs-direct-ok" {
             sys_exit(0);
@@ -363,7 +363,7 @@ pub fn run_tests() {
             0o644,
         );
         if sfd >= 0 {
-            sys_write(sfd as u64, b"autofs-direct-ok".as_ptr(), 16);
+            sys_write(sfd as u64, b"autofs-direct-ok");
             sys_close(sfd as u64);
         }
     }
@@ -518,13 +518,13 @@ pub fn run_tests() {
         let mut how = [0u8; 24];
         how[0..8].copy_from_slice(&((O_RDONLY | O_DIRECTORY) as u64).to_ne_bytes());
         how[16..24].copy_from_slice(&RESOLVE_NO_XDEV.to_ne_bytes());
-        let xfd = sys_openat2(subfd as i32, c"..", how.as_ptr(), how.len());
+        let xfd = sys_openat2(subfd as i32, c"..", &how);
         sys_close(subfd as u64);
         if xfd < 0 {
             sys_exit(28);
         }
         sys_close(xfd as u64);
-        if sys_openat2(dirfd as i32, c"sub", how.as_ptr(), how.len()) != -(EXDEV as i64) {
+        if sys_openat2(dirfd as i32, c"sub", &how) != -(EXDEV as i64) {
             sys_exit(28);
         }
         // Linux follow_automount(): lstat on a missing indirect entry wakes the
@@ -538,7 +538,7 @@ pub fn run_tests() {
             sys_exit(30);
         }
         let mut buf = [0u8; 32];
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(fd as u64, &mut buf);
         sys_close(fd as u64);
         if n == 13 && &buf[..13] == b"autofs-ind-ok" {
             sys_exit(0);
@@ -573,7 +573,7 @@ pub fn run_tests() {
             0o644,
         );
         if mfd >= 0 {
-            sys_write(mfd as u64, b"autofs-ind-ok".as_ptr(), 13);
+            sys_write(mfd as u64, b"autofs-ind-ok");
             sys_close(mfd as u64);
         }
     }

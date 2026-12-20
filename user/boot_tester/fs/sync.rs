@@ -53,7 +53,7 @@ fn test_fadvise_ramfs() {
     let c = sys_fadvise64(fd, 1, i64::MAX, 4);
     let d = sys_sync_file_range(fd, 1, i64::MAX - 1, 2);
     let mut back = [0u8; 8192];
-    let n = sys_pread64(fd, back.as_mut_ptr(), 8192, 0);
+    let n = sys_pread64(fd, &mut back, 0);
     close_both(fd, p);
     let ok = a == 0 && b == -22 && c == 0 && d == 0 && n == 8192 && back.iter().all(|&x| x == 7);
     verdict(
@@ -82,7 +82,7 @@ fn file_and_pipe() -> (i32, i32) {
     use hk_syscall::{O_CREAT, O_RDWR, O_TRUNC, sys_open, sys_pipe2, sys_pwrite64};
     let fd = sys_open(c"/tmp/sfr_test", O_CREAT | O_RDWR | O_TRUNC, 0o600) as i32;
     let buf = [7u8; 8192];
-    sys_pwrite64(fd, buf.as_ptr(), 8192, 0);
+    sys_pwrite64(fd, &buf, 0);
     let mut p = [0i32; 2];
     sys_pipe2(p.as_mut_ptr(), 0);
     hk_syscall::sys_close(p[1] as u64);
@@ -151,7 +151,7 @@ fn test_dirty_sysctls() {
     };
     let put = |p: &CStr, v: &[u8]| {
         let fd = sys_open(p, O_WRONLY, 0);
-        let r = sys_write(fd as u64, v.as_ptr(), v.len() as u64);
+        let r = sys_write(fd as u64, v);
         sys_close(fd as u64);
         r
     };
@@ -214,7 +214,7 @@ fn test_fsync() {
         print_num(fd);
     } else {
         // Write some data
-        sys_write(fd as u64, b"fsync test data".as_ptr(), 15);
+        sys_write(fd as u64, b"fsync test data");
 
         // Call fsync on the fd
         let ret = sys_fsync(fd as i32);
@@ -250,7 +250,7 @@ fn test_fdatasync() {
         print_num(fd);
     } else {
         // Write some data
-        sys_write(fd as u64, b"fdatasync test data".as_ptr(), 19);
+        sys_write(fd as u64, b"fdatasync test data");
 
         // Call fdatasync on the fd
         let ret = sys_fdatasync(fd as i32);
@@ -286,7 +286,7 @@ fn test_syncfs() {
         print_num(fd);
     } else {
         // Write some data
-        sys_write(fd as u64, b"syncfs test data".as_ptr(), 16);
+        sys_write(fd as u64, b"syncfs test data");
 
         // Call syncfs on the fd
         let ret = sys_syncfs(fd as i32);
@@ -481,7 +481,7 @@ fn test_readahead() {
 
     // Write some data
     let test_data = b"This is test data for readahead syscall testing.";
-    sys_write(fd as u64, test_data.as_ptr(), test_data.len() as u64);
+    sys_write(fd as u64, test_data);
     sys_close(fd as u64);
 
     // Reopen for reading

@@ -30,8 +30,8 @@
 
 use crate::harness::T;
 use hk_syscall::{
-    sys_exit, sys_fork, sys_getpid, sys_getppid, sys_kill, sys_prctl, sys_ptrace, sys_setresgid,
-    sys_setresuid, sys_wait4,
+    IoIn, IoOut, Remote, sys_exit, sys_fork, sys_getpid, sys_getppid, sys_kill, sys_prctl,
+    sys_ptrace, sys_setresgid, sys_setresuid, sys_wait4,
 };
 
 const PTRACE_TRACEME: i64 = 0;
@@ -178,28 +178,19 @@ fn test_poke_text() {
             return 4; // the tracer's own text changed: no copy was made
         }
         let local = [0u8; 8];
-        let liov = hk_syscall::IoVec {
-            iov_base: local.as_ptr(),
-            iov_len: 8,
-        };
-        let riov = hk_syscall::IoVec {
-            iov_base: addr as *const u8,
-            iov_len: 8,
-        };
-        if hk_syscall::sys_process_vm_writev(pid as i32, &liov, 1, &riov, 1, 0) != EFAULT {
+        let liov = [IoIn::new(&local)];
+        let riov = [Remote { addr, len: 8 }];
+        // SAFETY: the memory of the tracee, not shared with it
+        if unsafe { hk_syscall::sys_process_vm_writev(pid as i32, &liov, &riov, 0) } != EFAULT {
             return 5;
         }
         let mut got = [0xffu8; 8];
-        let liov = hk_syscall::IoVec {
-            iov_base: got.as_mut_ptr(),
-            iov_len: 8,
-        };
-        let riov = hk_syscall::IoVec {
-            iov_base: fresh as *const u8,
-            iov_len: 8,
-        };
-        if hk_syscall::sys_process_vm_readv(pid as i32, &liov, 1, &riov, 1, 0) != 8 || got != [0; 8]
-        {
+        let mut liov = [IoOut::new(&mut got)];
+        let riov = [Remote {
+            addr: fresh as u64,
+            len: 8,
+        }];
+        if hk_syscall::sys_process_vm_readv(pid as i32, &mut liov, &riov, 0) != 8 || got != [0; 8] {
             return 6;
         }
         // PROT_NONE: a forced read and write reach it (Linux FOLL_FORCE)
@@ -478,12 +469,12 @@ fn sipid_tracee(ready: i32) -> ! {
     let usr1 = 1u64 << 9;
     hk_syscall::sys_rt_sigprocmask(1, &usr1 as *const u64 as u64, 0, 8);
     let b = 1u8;
-    hk_syscall::sys_write(ready as u64, &b, 1);
+    hk_syscall::sys_write(ready as u64, &b);
     while SIPID.load(core::sync::atomic::Ordering::SeqCst) == 0 {
         hk_syscall::sys_pause();
     }
     let pid = SIPID.load(core::sync::atomic::Ordering::SeqCst) as u32 as i32;
-    hk_syscall::sys_write(ready as u64, (&pid as *const i32).cast(), 4);
+    hk_syscall::sys_write(ready as u64, &pid);
     sys_exit(0);
 }
 
@@ -505,7 +496,7 @@ extern "C" fn sipid_tracer(arg: u64) -> ! {
         code = 3;
     } else {
         let mut got = 0i32;
-        let n = hk_syscall::sys_read(rd, (&mut got as *mut i32).cast(), 4);
+        let n = hk_syscall::sys_read(rd, &mut got);
         if n != 4 {
             code = 4;
         } else if i64::from(got) != hk_syscall::sys_gettid() {
@@ -533,7 +524,7 @@ fn sipid_process() -> ! {
         sipid_tracee(p[1]);
     }
     let mut b = 0u8;
-    if hk_syscall::sys_read(p[0] as u64, &mut b, 1) != 1 {
+    if hk_syscall::sys_read(p[0] as u64, &mut b) != 1 {
         sys_exit(11);
     }
     let top = unsafe { (&raw mut TRACER_STACK as *mut u8).add(16384) as u64 };

@@ -447,8 +447,8 @@ fn eof_round(k: usize, l: i32) -> i64 {
         close(r);
         close(go[1]);
         let mut b = [0u8; 1];
-        sys_read(go[0] as u64, b.as_mut_ptr(), 1);
-        sys_write(w as u64, b"x".as_ptr(), 1);
+        sys_read(go[0] as u64, &mut b);
+        sys_write(w as u64, b"x");
         close(w);
         sys_exit(0);
     }
@@ -456,11 +456,11 @@ fn eof_round(k: usize, l: i32) -> i64 {
     close(go[0]);
     let fl = sys_fcntl(r, F_GETFL, 0) as u64;
     sys_fcntl(r, F_SETFL, fl | O_NONBLOCK as u64);
-    sys_write(go[1] as u64, b"g".as_ptr(), 1);
+    sys_write(go[1] as u64, b"g");
     let mut b = [0u8; 2];
     let t0 = now_ms();
     let mut got = loop {
-        let n = sys_read(r as u64, b.as_mut_ptr(), 2);
+        let n = sys_read(r as u64, &mut b);
         if n != EAGAIN || now_ms() - t0 > 10_000 {
             break n;
         }
@@ -468,7 +468,7 @@ fn eof_round(k: usize, l: i32) -> i64 {
     if got == 1 {
         // EOF follows (the close may still be on its way)
         sys_fcntl(r, F_SETFL, fl);
-        let n = sys_read(r as u64, b.as_mut_ptr(), 2);
+        let n = sys_read(r as u64, &mut b);
         if n != 0 {
             got = if n < 0 { n } else { 100 + n };
         }

@@ -31,7 +31,8 @@ use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, host_mode, skip};
 use hk_syscall::{
     IORING_OP_READ, IORING_OP_READV, IORING_OP_WRITE, IoVec, MAP_ANONYMOUS, MAP_PRIVATE, O_RDONLY,
-    O_RDWR, PROT_READ, PROT_WRITE, SEEK_CUR, sys_close, sys_lseek, sys_mmap, sys_munmap, sys_open,
+    O_RDWR, PROT_READ, PROT_WRITE, SEEK_CUR, Span, sys_close, sys_lseek, sys_mmap, sys_munmap,
+    sys_open,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
@@ -96,6 +97,14 @@ impl Buf {
         assert!(off + n <= self.len);
         // SAFETY: inside the live mapping
         unsafe { core::slice::from_raw_parts_mut(self.p.add(off), n) }
+    }
+
+    /// `n` bytes at `off` for the kernel
+    pub fn span(&self, off: usize, n: usize) -> Span {
+        assert!(off + n <= self.len);
+        // SAFETY: inside the live mapping; callers drop what `bytes` gave
+        // them before they pass the same bytes to a call
+        unsafe { Span::new(self.p.add(off), n) }
     }
 
     pub fn addr(&self, off: usize) -> u64 {
@@ -365,7 +374,7 @@ fn redirty(d: &BlkDev) -> R {
         for (k, v) in b.bytes(0, 4096).iter_mut().enumerate() {
             *v = pat(RD_PAGE + k as u64);
         }
-        let w = hk_syscall::sys_pwrite64(fd, b.p, 4096, RD_PAGE as i64);
+        let w = hk_syscall::sys_pwrite64(fd, b.span(0, 4096), RD_PAGE as i64);
         check(b"restore", w == 4096, w)
     });
     r.and(back)

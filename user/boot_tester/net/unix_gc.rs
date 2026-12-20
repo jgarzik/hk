@@ -87,7 +87,7 @@ fn count() -> i64 {
     let mut buf = [0u8; 16384];
     let mut n = 0;
     loop {
-        let r = sys_read(f as u64, buf[n..].as_mut_ptr(), (buf.len() - n) as u64);
+        let r = sys_read(f as u64, &mut buf[n..]);
         if r <= 0 {
             break;
         }

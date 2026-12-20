@@ -54,17 +54,17 @@ fn pipe_alone() -> u64 {
     {
         return 1;
     }
-    sys_write(p[1] as u64, b"left".as_ptr(), 4);
+    sys_write(p[1] as u64, b"left");
     sys_close(p[1] as u64);
     let r = proc_reopen(p[0], O_RDONLY);
     if r < 0 {
         return 2;
     }
     let mut b = [0u8; 8];
-    if sys_read(r as u64, b.as_mut_ptr(), 8) != 4 {
+    if sys_read(r as u64, &mut b) != 4 {
         return 3;
     }
-    if sys_read(r as u64, b.as_mut_ptr(), 8) != 0 {
+    if sys_read(r as u64, &mut b) != 0 {
         return 4;
     }
     if sys_pipe2(p.as_mut_ptr(), 0) != 0 {
@@ -78,7 +78,7 @@ fn pipe_alone() -> u64 {
     if w < 0 {
         return 7;
     }
-    if sys_write(w as u64, b"x".as_ptr(), 1) != EPIPE {
+    if sys_write(w as u64, b"x") != EPIPE {
         return 8;
     }
     0
@@ -218,10 +218,10 @@ fn socket() -> R {
 
 /// `w` writes into the pipe whose read end is `rd`: one byte arrives
 fn flows(w: i64, rd: i32, c: u8) -> R {
-    let n = sys_write(w as u64, [c].as_ptr(), 1);
+    let n = sys_write(w as u64, &[c]);
     check(b"write", n == 1, n)?;
     let mut b = [0u8; 1];
-    let n = sys_read(rd as u64, b.as_mut_ptr(), 1);
+    let n = sys_read(rd as u64, &mut b);
     check(b"same pipe", n == 1 && b[0] == c, n)
 }
 

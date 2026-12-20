@@ -62,18 +62,14 @@ fn test_stdout_pipe() {
             sys_exit(2);
         }
         sys_close(p[1] as u64);
-        let n = sys_write(1, b"to-pipe".as_ptr(), 7);
+        let n = sys_write(1, b"to-pipe");
         sys_exit(if n == 7 { 0 } else { 3 });
     }
     sys_close(p[1] as u64);
     let mut buf = [0u8; 16];
     let mut len = 0usize;
     loop {
-        let n = sys_read(
-            p[0] as u64,
-            buf[len..].as_mut_ptr(),
-            (buf.len() - len) as u64,
-        );
+        let n = sys_read(p[0] as u64, &mut buf[len..]);
         if n <= 0 {
             break;
         }
@@ -96,18 +92,18 @@ fn test_stdin_pipe() {
         if sys_pipe(p.as_mut_ptr()) != 0 {
             return 2;
         }
-        sys_write(p[1] as u64, b"abc".as_ptr(), 3);
+        sys_write(p[1] as u64, b"abc");
         sys_close(p[1] as u64);
         if sys_dup3(p[0], 0, 0) != 0 {
             return 3;
         }
         let mut buf = [0u8; 8];
-        let n = sys_read(0, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(0, &mut buf);
         if n != 3 || &buf[..3] != b"abc" {
             return 4;
         }
         // Write end closed: EOF next
-        if sys_read(0, buf.as_mut_ptr(), buf.len() as u64) != 0 {
+        if sys_read(0, &mut buf) != 0 {
             return 5;
         }
         0
@@ -120,7 +116,7 @@ fn test_close_stdout() {
         if sys_close(1) != 0 {
             return 2;
         }
-        if sys_write(1, b"x".as_ptr(), 1) != EBADF {
+        if sys_write(1, b"x") != EBADF {
             return 3;
         }
         // A second close of the same fd fails too

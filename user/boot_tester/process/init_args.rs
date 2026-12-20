@@ -19,7 +19,7 @@ fn check(name: &[u8], path: &CStr, want: &[u8]) {
     let mut buf = [0u8; 256];
     let fd = sys_open(path, O_RDONLY, 0);
     let n = if fd >= 0 {
-        let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(fd as u64, &mut buf);
         sys_close(fd as u64);
         n
     } else {

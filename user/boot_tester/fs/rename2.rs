@@ -189,7 +189,7 @@ fn named(prefix: &[u8], c: u8, n: usize) -> Path {
 /// The cwd is `want`
 fn cwd_is(want: &CStr) -> bool {
     let mut b = [0u8; 128];
-    let r = sys_getcwd(b.as_mut_ptr(), b.len());
+    let r = sys_getcwd(&mut b);
     r > 0 && b.starts_with(want.to_bytes_with_nul())
 }
 
@@ -202,7 +202,7 @@ fn long_names() {
     let l = named(b"/tmp/rn2/", b'x', 60);
     let m = named(b"/tmp/rn2/", b'y', 45);
     let mut home = [0u8; 256];
-    let saved = sys_getcwd(home.as_mut_ptr(), home.len()) > 0;
+    let saved = sys_getcwd(&mut home) > 0;
     sys_mkdir(s, 0o755);
     sys_mkdir(&m, 0o755);
     touch(f);

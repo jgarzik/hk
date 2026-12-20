@@ -118,7 +118,7 @@ pub fn coldplug_modules() {
             }
             let mut dbuf = [0u8; 2048];
             loop {
-                let r = sys_getdents64(fd as u64, dbuf.as_mut_ptr(), dbuf.len() as u64);
+                let r = sys_getdents64(fd as u64, &mut dbuf);
                 if r <= 0 {
                     break;
                 }
@@ -244,7 +244,7 @@ pub fn read_file(path: &CStr, buf: &mut [u8]) -> i64 {
     }
     let mut n = 0;
     while n < buf.len() {
-        let r = sys_read(fd as u64, buf[n..].as_mut_ptr(), (buf.len() - n) as u64);
+        let r = sys_read(fd as u64, &mut buf[n..]);
         if r <= 0 {
             break;
         }
@@ -397,7 +397,7 @@ pub fn print(s: &[u8]) {
         // load+store, not fetch_add: RMW atomics on aarch64 need libc's getauxval
         FAIL_COUNT.store(FAIL_COUNT.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     }
-    sys_write(STDOUT, s.as_ptr(), s.len() as u64);
+    sys_write(STDOUT, s);
 }
 
 /// Print a byte slice followed by newline
@@ -417,13 +417,13 @@ pub fn print_num(n: i64) {
         print_num(n / 10);
     }
     let digit = b'0' + (n % 10) as u8;
-    sys_write(STDOUT, &digit as *const u8, 1);
+    sys_write(STDOUT, &digit);
 }
 
 /// Print a NUL-terminated C string (stops at first NUL byte)
 pub fn print_cstr(s: &[u8]) {
     let len = s.iter().position(|&b| b == 0).unwrap_or(s.len());
-    sys_write(STDOUT, s.as_ptr(), len as u64);
+    sys_write(STDOUT, &s[..len]);
 }
 
 /// Check if slice starts with prefix

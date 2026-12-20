@@ -300,7 +300,7 @@ fn test_trunc_race() {
             close(c);
             let r = trunc_reader(s, k == 2);
             let b = r.to_ne_bytes();
-            hk_syscall::sys_write(p[1] as u64, b.as_ptr(), 8);
+            hk_syscall::sys_write(p[1] as u64, &b[..8]);
             sys_exit(if r < 0 { 1 } else { 0 });
         }
     }
@@ -321,7 +321,7 @@ fn test_trunc_race() {
     let mut total = 0i64;
     for _ in 0..3 {
         let mut b = [0u8; 8];
-        if hk_syscall::sys_read(p[0] as u64, b.as_mut_ptr(), 8) == 8 {
+        if hk_syscall::sys_read(p[0] as u64, &mut b) == 8 {
             total += i64::from_ne_bytes(b).max(0);
         }
     }

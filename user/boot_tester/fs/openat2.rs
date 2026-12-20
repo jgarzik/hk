@@ -68,7 +68,7 @@ fn open2(dfd: i32, p: &CStr, flags: u64, mode: u64, resolve: u64) -> i64 {
     b[..8].copy_from_slice(&flags.to_ne_bytes());
     b[8..16].copy_from_slice(&mode.to_ne_bytes());
     b[16..].copy_from_slice(&resolve.to_ne_bytes());
-    sys_openat2(dfd, p, b.as_ptr(), HOW)
+    sys_openat2(dfd, p, &b)
 }
 
 /// openat2 of "." from `dfd` with an O_RDONLY open_how of `size` bytes
@@ -81,7 +81,7 @@ fn sized(dfd: i32, size: usize, misalign: usize, extra: Option<usize>) -> i64 {
     if let Some(at) = extra {
         s[at] = 0x5a;
     }
-    let r = sys_openat2(dfd, c".", s.as_ptr(), size);
+    let r = sys_openat2(dfd, c".", &s[..size]);
     if r >= 0 {
         sys_close(r as u64);
     }
@@ -104,7 +104,7 @@ fn sizes(dfd: i32) -> R {
         }
     }
     let big = [0u8; 4097];
-    let r = sys_openat2(dfd, c".", big.as_ptr(), 4097);
+    let r = sys_openat2(dfd, c".", &big);
     check(b"over a page", r == E2BIG, r)
 }
 

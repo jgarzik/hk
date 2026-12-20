@@ -240,7 +240,7 @@ fn maps(f: &mut dyn FnMut(u64, u64, &[u8])) {
     }
     let mut len = 0;
     while len < buf.len() {
-        let n = sys_read(fd as u64, buf[len..].as_mut_ptr(), (buf.len() - len) as u64);
+        let n = sys_read(fd as u64, &mut buf[len..]);
         if n <= 0 {
             break;
         }

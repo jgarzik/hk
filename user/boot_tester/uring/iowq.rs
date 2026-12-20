@@ -66,7 +66,7 @@ fn writer(fd: i32, ms: u64, data: &'static [u8]) -> Result<i64, (&'static [u8], 
     let pid = sys_fork();
     if pid == 0 {
         msleep(ms);
-        sys_write(fd as u64, data.as_ptr(), data.len() as u64);
+        sys_write(fd as u64, data);
         sys_exit(0);
     }
     check(b"fork", pid > 0, pid)?;
@@ -165,7 +165,7 @@ fn async_child(rd: i32, wr: i32) -> u64 {
     }
     msleep(100);
     let during = threads();
-    sys_write(wr as u64, b"x".as_ptr(), 1);
+    sys_write(wr as u64, b"x");
     if wait(&r, 1) != 0 {
         return 3;
     }
@@ -318,7 +318,7 @@ fn fixed_pages() -> R {
     let fd = fd as i32;
     let res = (|| {
         let data = [0x5au8; 4096];
-        let w = sys_write(fd as u64, data.as_ptr(), 4096);
+        let w = sys_write(fd as u64, &data);
         check(b"write", w == 4096, w)?;
         let mut r = Ring::simple(4).map_err(|e| (&b"ring"[..], e))?;
         let b = Buf::new(4096)?;

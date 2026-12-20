@@ -337,11 +337,7 @@ fn read_file(path: &CStr, buf: &mut [u8]) -> usize {
     }
     let mut total = 0;
     loop {
-        let n = sys_read(
-            fd as u64,
-            buf[total..].as_mut_ptr(),
-            (buf.len() - total) as u64,
-        );
+        let n = sys_read(fd as u64, &mut buf[total..]);
         if n <= 0 {
             break;
         }
@@ -413,7 +409,7 @@ fn test_rt_dev_fault(fd: i32) {
     const N: &[u8] = b"IOC_ROUTE_DEV_FAULT";
     const PATH: &CStr = c"/tmp/rt_dev_name";
     let f = sys_open(PATH, O_RDWR | O_CREAT | O_TRUNC, 0o600);
-    sys_write(f as u64, b"lo\0".as_ptr(), 3);
+    sys_write(f as u64, b"lo\0");
     let m = sys_mmap(0, 4096, PROT_READ, MAP_PRIVATE, f as i32, 0);
     sys_close(f as u64);
     sys_unlink(PATH);

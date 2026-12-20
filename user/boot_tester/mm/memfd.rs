@@ -77,14 +77,14 @@ fn create() {
         fl,
     );
     let mut name = [0u8; 64];
-    let n = sys_readlink(&fd_path(fd), name.as_mut_ptr(), 64);
+    let n = sys_readlink(&fd_path(fd), &mut name);
     t.ok(
         b"name",
         &name[..n.max(0) as usize] == b"/memfd:test (deleted)",
         n,
     );
     t.eq(b"mode", mode(fd), 0o100777);
-    t.eq(b"write", sys_write(fd as u64, b"abc".as_ptr(), 3), 3);
+    t.eq(b"write", sys_write(fd as u64, b"abc"), 3);
     sys_close(fd as u64);
 
     let fd = sys_memfd_create(c"nx", MFD_NOEXEC_SEAL);
@@ -180,7 +180,7 @@ fn seals() {
     t.eq(b"read-only add", add(ro, GROW), EPERM);
     sys_close(ro as u64);
     let buf = [7u8; 8192];
-    t.eq(b"fill", sys_write(fd as u64, buf.as_ptr(), 8192), 8192);
+    t.eq(b"fill", sys_write(fd as u64, &buf), 8192);
     t.eq(b"shrink", add(fd, SHRINK), 0);
     t.eq(b"shrunk", sys_ftruncate(fd as i32, 4096), EPERM);
     t.eq(b"grown", sys_ftruncate(fd as i32, 12288), 0);
@@ -188,7 +188,7 @@ fn seals() {
     t.eq(b"truncate up", sys_ftruncate(fd as i32, 16384), EPERM);
     t.eq(
         b"write past",
-        sys_pwrite64(fd as i32, buf.as_ptr(), 1, 12288),
+        sys_pwrite64(fd as i32, &buf[..1], 12288),
         EPERM,
     );
     t.eq(
@@ -196,11 +196,7 @@ fn seals() {
         sys_fallocate(fd as i32, 0, 12288, 4096),
         EPERM,
     );
-    t.eq(
-        b"write inside",
-        sys_pwrite64(fd as i32, buf.as_ptr(), 1, 0),
-        1,
-    );
+    t.eq(b"write inside", sys_pwrite64(fd as i32, &buf[..1], 0), 1);
 
     let m = map(fd, rw, MAP_SHARED);
     t.ok(b"map", m > 0, m);
@@ -215,7 +211,7 @@ fn seals() {
     t.eq(b"write seal", add(fd, WRITE), 0);
     t.eq(
         b"write sealed",
-        sys_pwrite64(fd as i32, buf.as_ptr(), 1, 0),
+        sys_pwrite64(fd as i32, &buf[..1], 0),
         EPERM,
     );
     t.eq(b"map shared rw", map(fd, rw, MAP_SHARED), EPERM);
@@ -241,11 +237,7 @@ fn seals() {
         unsafe { (m as *mut u8).write_volatile(5) };
         sys_munmap(m as u64, 4096);
     }
-    t.eq(
-        b"future write",
-        sys_write(fd as u64, buf.as_ptr(), 1),
-        EPERM,
-    );
+    t.eq(b"future write", sys_write(fd as u64, &buf[..1]), EPERM);
     t.eq(b"future map", map(fd, rw, MAP_SHARED), EPERM);
     sys_close(fd as u64);
 
@@ -269,7 +261,7 @@ fn set_noexec(v: &[u8]) -> i64 {
     if fd < 0 {
         return fd;
     }
-    let r = sys_write(fd as u64, v.as_ptr(), v.len() as u64);
+    let r = sys_write(fd as u64, v);
     sys_close(fd as u64);
     r.min(0)
 }

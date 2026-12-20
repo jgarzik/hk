@@ -53,7 +53,7 @@ static HFD: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-
 
 extern "C" fn note_usr1(_: i32) {
     let fd = HFD.load(core::sync::atomic::Ordering::Relaxed);
-    sys_write(fd as u64, b"h".as_ptr(), 1);
+    sys_write(fd as u64, b"h");
 }
 
 /// A child with a SIGUSR1 handler is seized by a sibling tracer, which
@@ -209,25 +209,25 @@ fn close(fds: &[[i32; 2]]) {
 }
 
 fn put(fd: i32, v: i64) {
-    sys_write(fd as u64, (&v as *const i64).cast(), 8);
+    sys_write(fd as u64, &v);
 }
 
 /// The next value on `fd`, -1 at EOF
 fn get(fd: i32) -> i64 {
     let mut v = 0i64;
-    if sys_read(fd as u64, (&mut v as *mut i64).cast(), 8) != 8 {
+    if sys_read(fd as u64, &mut v) != 8 {
         return -1;
     }
     v
 }
 
 fn go(fd: i32) {
-    sys_write(fd as u64, b"x".as_ptr(), 1);
+    sys_write(fd as u64, b"x");
 }
 
 fn wait_go(fd: i32) {
     let mut b = [0u8; 1];
-    sys_read(fd as u64, b.as_mut_ptr(), 1);
+    sys_read(fd as u64, &mut b);
 }
 
 fn block_chld() {

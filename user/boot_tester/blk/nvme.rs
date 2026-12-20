@@ -91,7 +91,7 @@ fn verify_sector0_and_vfat() -> Result<(), (&'static [u8], i64)> {
         return Err((b"open nvme0n1 ro", fd));
     }
     let mut sec0 = [0u8; 512];
-    let n = sys_pread64(fd as i32, sec0.as_mut_ptr(), 512, 0);
+    let n = sys_pread64(fd as i32, &mut sec0, 0);
     let _ = sys_close(fd as u64);
     if n != 512 || sec0[510] != 0x55 || sec0[511] != 0xAA || !contains(&sec0, b"VFAT_TEST") {
         return Err((b"nvme MBR/FAT32 sector0", n));
@@ -125,14 +125,14 @@ fn rw_roundtrip(fd: i32, off: i64, len: usize, seed: u8) -> Result<(), (&'static
     let mut orig = [0u8; MAX_LEN];
     let mut buf = [0u8; MAX_LEN];
 
-    let r0 = sys_pread64(fd, orig.as_mut_ptr(), len as u64, off);
+    let r0 = sys_pread64(fd, &mut orig[..len], off);
     if r0 != len as i64 {
         return Err((b"pread orig", r0));
     }
     for (i, b) in buf[..len].iter_mut().enumerate() {
         *b = ((i * 13).wrapping_add(usize::from(seed)) & 0xff) as u8;
     }
-    let w = sys_pwrite64(fd, buf.as_ptr(), len as u64, off);
+    let w = sys_pwrite64(fd, &buf[..len], off);
     if w != len as i64 {
         return Err((b"pwrite pattern", w));
     }
@@ -143,7 +143,7 @@ fn rw_roundtrip(fd: i32, off: i64, len: usize, seed: u8) -> Result<(), (&'static
 
     // Overwrite `buf` with readback and verify every byte matches the pattern.
     buf[..len].fill(0);
-    let r1 = sys_pread64(fd, buf.as_mut_ptr(), len as u64, off);
+    let r1 = sys_pread64(fd, &mut buf[..len], off);
     if r1 != len as i64 {
         return Err((b"pread verify", r1));
     }
@@ -155,7 +155,7 @@ fn rw_roundtrip(fd: i32, off: i64, len: usize, seed: u8) -> Result<(), (&'static
     }
 
     // Restore original snapshot contents and flush.
-    let w2 = sys_pwrite64(fd, orig.as_ptr(), len as u64, off);
+    let w2 = sys_pwrite64(fd, &orig[..len], off);
     if w2 != len as i64 {
         return Err((b"restore orig", w2));
     }
@@ -227,7 +227,7 @@ fn verify_module_lifecycle() -> Result<(), (&'static [u8], i64)> {
         return Err((b"open nvme0n1 after reload", fd));
     }
     let mut sec = [0u8; 512];
-    let nr = sys_pread64(fd as i32, sec.as_mut_ptr(), 512, 0);
+    let nr = sys_pread64(fd as i32, &mut sec, 0);
     let _ = sys_close(fd as u64);
     if nr != 512 || sec[510] != 0x55 || sec[511] != 0xAA {
         return Err((b"read nvme0n1 sector0 after reload", nr));
@@ -278,7 +278,7 @@ fn reader(sector: i64) -> ! {
             continue;
         }
         loop {
-            let n = sys_pread64(fd as i32, page.0.as_mut_ptr(), 4096, sector * 4096);
+            let n = sys_pread64(fd as i32, &mut page.0[..4096], sector * 4096);
             if n < 0 {
                 break;
             }

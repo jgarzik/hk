@@ -142,7 +142,7 @@ fn fdinfo_pid(fd: i32) -> i64 {
         return -1000;
     }
     let mut buf = [0u8; 512];
-    let n = sys_read(f as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_read(f as u64, &mut buf);
     close(f);
     if n <= 0 {
         return -1000;
@@ -243,12 +243,12 @@ fn test_pidfd_child() {
     if pid == 0 {
         send(a, b"c", 0);
         let mut c = [0u8; 1];
-        sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+        sys_read(p[0] as u64, &mut c);
         sys_exit(0);
     }
     let fd = recv_pidfd(b);
     pidfd_is(&mut t, fd, pid);
-    sys_write(p[1] as u64, b"x".as_ptr(), 1);
+    sys_write(p[1] as u64, b"x");
     let mut st = 0;
     sys_wait4(pid, &mut st, 0, 0);
     for f in [a, b, p[0], p[1]] {

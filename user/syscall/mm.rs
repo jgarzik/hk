@@ -1,7 +1,7 @@
 //! Memory management and NUMA policy
 
 use crate::arch::*;
-use crate::types::*;
+use crate::buf::{IoIn, IoOut, Remote};
 use core::ffi::CStr;
 
 /// membarrier command constants
@@ -181,69 +181,50 @@ pub fn sys_membarrier(cmd: i32, flags: u32, cpu_id: i32) -> i64 {
     unsafe { syscall!(SYS_MEMBARRIER, cmd, flags, cpu_id) }
 }
 
-/// process_vm_readv - Read from another process's memory
-///
-/// # Arguments
-/// * `pid` - Target process ID
-/// * `local_iov` - Pointer to local iovec array (destination buffers)
-/// * `liovcnt` - Number of local iovecs
-/// * `remote_iov` - Pointer to remote iovec array (source addresses in target)
-/// * `riovcnt` - Number of remote iovecs
-/// * `flags` - Reserved (must be 0)
-///
-/// # Returns
-/// Total bytes read on success, negative error code on failure
+/// process_vm_readv: `remote` of process `pid` into `local`; `flags` must be 0
 #[inline(always)]
 pub fn sys_process_vm_readv(
     pid: i32,
-    local_iov: *const IoVec,
-    liovcnt: u64,
-    remote_iov: *const IoVec,
-    riovcnt: u64,
+    local: &mut [IoOut<'_>],
+    remote: &[Remote],
     flags: u64,
 ) -> i64 {
+    // SAFETY: `Dst`'s contract covers the memory passed
     unsafe {
         syscall!(
             SYS_PROCESS_VM_READV,
             pid,
-            local_iov,
-            liovcnt,
-            remote_iov,
-            riovcnt,
+            local.as_mut_ptr(),
+            local.len(),
+            remote.as_ptr(),
+            remote.len(),
             flags
         )
     }
 }
 
-/// process_vm_writev - Write to another process's memory
+/// process_vm_writev: `local` into `remote` of process `pid`; `flags` must
+/// be 0
 ///
-/// # Arguments
-/// * `pid` - Target process ID
-/// * `local_iov` - Pointer to local iovec array (source buffers)
-/// * `liovcnt` - Number of local iovecs
-/// * `remote_iov` - Pointer to remote iovec array (destination addresses in target)
-/// * `riovcnt` - Number of remote iovecs
-/// * `flags` - Reserved (must be 0)
-///
-/// # Returns
-/// Total bytes written on success, negative error code on failure
+/// # Safety
+/// If `pid` shares this process's memory, no reference to the bytes of
+/// `remote` exists, and the bytes written are valid for what is there.
 #[inline(always)]
-pub fn sys_process_vm_writev(
+pub unsafe fn sys_process_vm_writev(
     pid: i32,
-    local_iov: *const IoVec,
-    liovcnt: u64,
-    remote_iov: *const IoVec,
-    riovcnt: u64,
+    local: &[IoIn<'_>],
+    remote: &[Remote],
     flags: u64,
 ) -> i64 {
+    // SAFETY: `Src`'s contract covers the memory passed, the caller's the remote side
     unsafe {
         syscall!(
             SYS_PROCESS_VM_WRITEV,
             pid,
-            local_iov,
-            liovcnt,
-            remote_iov,
-            riovcnt,
+            local.as_ptr(),
+            local.len(),
+            remote.as_ptr(),
+            remote.len(),
             flags
         )
     }

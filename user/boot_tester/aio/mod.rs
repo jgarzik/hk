@@ -238,7 +238,7 @@ pub fn set_sysctl(name: &[u8], v: i64) -> i64 {
             break;
         }
     }
-    let r = sys_write(fd as u64, s[i..].as_ptr(), (s.len() - i) as u64);
+    let r = sys_write(fd as u64, &s[i..]);
     sys_close(fd as u64);
     r
 }

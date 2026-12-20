@@ -36,7 +36,7 @@ use hk_syscall::{
 
 /// Print a string to stdout
 fn print(s: &[u8]) {
-    sys_write(1, s.as_ptr(), s.len() as u64);
+    sys_write(1, s);
 }
 
 /// Print a string followed by newline
@@ -56,7 +56,7 @@ fn print_num(n: i64) {
         print_num(n / 10);
     }
     let digit = b'0' + (n % 10) as u8;
-    sys_write(1, &digit as *const u8, 1);
+    sys_write(1, &digit);
 }
 
 /// Process entry: pass the initial stack pointer (argc, argv...) on
@@ -540,7 +540,7 @@ fn stackvma_check() -> ! {
     }
     let mut n = 0usize;
     loop {
-        let r = hk_syscall::sys_read(fd as u64, buf[n..].as_mut_ptr(), (buf.len() - n) as u64);
+        let r = hk_syscall::sys_read(fd as u64, &mut buf[n..]);
         if r <= 0 {
             break;
         }
@@ -581,7 +581,7 @@ fn stackvma_check() -> ! {
 /// exe mode: /proc/self/exe is the executed file
 fn exe_check() -> ! {
     let mut buf = [0u8; 64];
-    let n = sys_readlink(c"/proc/self/exe", buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_readlink(c"/proc/self/exe", &mut buf);
     let want = b"/bin/boot_tester2";
     // byte loop: a slice compare becomes a bcmp call (no libc here)
     let ok = n == want.len() as i64
@@ -729,14 +729,14 @@ extern "C" fn rust_start(sp: *const u64) -> ! {
             // getpid and gettid, to fd 3 (exec from a thread: both are
             // the old leader's pid)
             let ids = [sys_getpid(), hk_syscall::sys_gettid()];
-            sys_write(3, ids.as_ptr() as *const u8, 16);
+            sys_write(3, &ids);
             sys_exit(0);
         }
         b"fpzero" => fpzero(),
         b"chldsig" => chldsig(),
         b"sigexec" => sigexec(),
         b"sleep" => {
-            sys_write(3, b"r".as_ptr(), 1);
+            sys_write(3, b"r");
             loop {
                 sys_pause();
             }

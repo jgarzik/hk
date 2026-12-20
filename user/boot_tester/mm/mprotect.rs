@@ -47,7 +47,7 @@ use crate::harness::report_code;
 use crate::signal::fault_signals::{After, MAGIC1, MAGIC2, fault_seen, install, reset, run_fault};
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, MREMAP_DONTUNMAP, MREMAP_FIXED, MREMAP_MAYMOVE, O_RDONLY,
-    PROT_NONE, PROT_READ, PROT_WRITE, SIGSEGV, sys_close, sys_exit, sys_fork, sys_madvise,
+    PROT_NONE, PROT_READ, PROT_WRITE, SIGSEGV, Span, sys_close, sys_exit, sys_fork, sys_madvise,
     sys_mincore, sys_mmap, sys_mprotect, sys_mremap, sys_munmap, sys_open, sys_pipe, sys_read,
     sys_wait4, sys_write,
 };
@@ -192,7 +192,7 @@ fn maps_perm(addr: u64) -> Option<[u8; 4]> {
     }
     let mut len = 0;
     while len < buf.len() {
-        let n = sys_read(fd as u64, buf[len..].as_mut_ptr(), (buf.len() - len) as u64);
+        let n = sys_read(fd as u64, &mut buf[len..]);
         if n <= 0 {
             break;
         }
@@ -395,9 +395,12 @@ fn kernel_denied(addr: u64, ok: u64) -> bool {
         return false;
     }
     let (r, w) = (fds[0] as u64, fds[1] as u64);
-    let denied = sys_write(w, addr as *const u8, 8) == EFAULT
-        && sys_write(w, ok as *const u8, 8) == 8
-        && sys_read(r, addr as *mut u8, 8) == EFAULT;
+    // SAFETY: words of the test's mappings, with no reference to them; the
+    // kernel refuses what their protection denies
+    let word = |at: u64| unsafe { Span::new(at as *mut u8, 8) };
+    let denied = sys_write(w, word(addr)) == EFAULT
+        && sys_write(w, word(ok)) == 8
+        && sys_read(r, word(addr)) == EFAULT;
     sys_close(r);
     sys_close(w);
     denied
@@ -522,7 +525,7 @@ fn protnone_writeonly() {
     if pid == 0 {
         // Keeps the pages shared until the parent is done
         let mut b = [0u8; 1];
-        sys_read(r, b.as_mut_ptr(), 1);
+        sys_read(r, &mut b);
         sys_exit(if intact(p, 3 * PAGE, 0, 0) { 0 } else { 1 });
     }
     let code = if pid < 0 {
@@ -536,7 +539,7 @@ fn protnone_writeonly() {
     } else {
         0
     };
-    sys_write(w, b"x".as_ptr(), 1);
+    sys_write(w, b"x");
     let mut st = 0i32;
     let code = if pid > 0 && (sys_wait4(pid, &mut st, 0, 0) != pid || st != 0) && code == 0 {
         4

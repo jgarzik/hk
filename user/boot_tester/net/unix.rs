@@ -1011,7 +1011,7 @@ fn test_dgram_queue() {
     let mut t = T::new(b"UNIX_DGRAM_QUEUE");
     let f = sys_open(c"/proc/sys/net/unix/max_dgram_qlen", O_RDONLY, 0) as i32;
     let mut v = [0u8; 8];
-    let n = sys_read(f as u64, v.as_mut_ptr(), 8);
+    let n = sys_read(f as u64, &mut v);
     close(f);
     t.ok(b"max_dgram_qlen 10", n == 3 && &v[..3] == b"10\n", n);
     let sa = sun_abs(b"hk-ux-q");
@@ -1227,7 +1227,7 @@ fn test_scm_rights() {
     sys_pipe(p.as_mut_ptr());
     t.eq(b"send", send_fds(a, b"f", &[p[0]]), 1);
     close(p[0]);
-    sys_write(p[1] as u64, b"hello".as_ptr(), 5);
+    sys_write(p[1] as u64, b"hello");
     let mut buf = [0u8; 8];
     let mut ctl = [0u8; 64];
     let (r, fl, clen) = recv_msg(b, &mut buf, &mut ctl, 0);
@@ -1240,7 +1240,7 @@ fn test_scm_rights() {
     );
     t.eq(b"no cloexec", sys_fcntl(fd, F_GETFD, 0), 0);
     let mut data = [0u8; 8];
-    t.eq(b"read pipe", sys_read(fd as u64, data.as_mut_ptr(), 8), 5);
+    t.eq(b"read pipe", sys_read(fd as u64, &mut data), 5);
     t.ok(b"pipe data", &data[..5] == b"hello", data[0] as i64);
     send_fds(a, b"g", &[p[1]]);
     let (_, _, clen) = recv_msg(b, &mut buf, &mut ctl, MSG_CMSG_CLOEXEC);
@@ -1302,7 +1302,7 @@ fn test_ctrunc() {
         }
         close(p[0]);
         close(fd);
-        let w = sys_write(p[1] as u64, b"z".as_ptr(), 1);
+        let w = sys_write(p[1] as u64, b"z");
         sys_exit(if w == EPIPE { 0 } else { 5 });
     }
     t.eq(b"child", wait_status(pid) as i64, 0);
@@ -1702,7 +1702,7 @@ fn test_proc() {
     let mut buf = [0u8; 8192];
     let mut n = 0;
     loop {
-        let r = sys_read(f as u64, buf[n..].as_mut_ptr(), (buf.len() - n) as u64);
+        let r = sys_read(f as u64, &mut buf[n..]);
         if r <= 0 || n + r as usize >= buf.len() {
             break;
         }
@@ -1757,7 +1757,7 @@ fn test_proc_big() {
     let buf = &mut [0u8; 32768];
     let mut n = 0;
     loop {
-        let r = sys_read(f as u64, buf[n..].as_mut_ptr(), (buf.len() - n) as u64);
+        let r = sys_read(f as u64, &mut buf[n..]);
         if r <= 0 {
             break;
         }

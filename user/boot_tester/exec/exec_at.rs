@@ -101,7 +101,7 @@ fn noexec_child(sock: i32) -> u64 {
     }
     let path = c"/tmp/nxfd/prog";
     let w = sys_open(path, O_CREAT | O_WRONLY, 0o755);
-    if w < 0 || sys_write(w as u64, b"\x7fELF".as_ptr(), 4) != 4 {
+    if w < 0 || sys_write(w as u64, b"\x7fELF") != 4 {
         return 3;
     }
     sys_close(w as u64);

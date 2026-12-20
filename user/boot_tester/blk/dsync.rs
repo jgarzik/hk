@@ -8,8 +8,7 @@
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, read_file};
 use hk_syscall::{
-    IoVec, O_RDONLY, O_RDWR, sys_close, sys_ioctl, sys_open, sys_pread64, sys_pwrite64,
-    sys_pwritev2,
+    IoIn, O_RDONLY, O_RDWR, sys_close, sys_ioctl, sys_open, sys_pread64, sys_pwrite64, sys_pwritev2,
 };
 
 const O_DSYNC: u32 = 0o10000;
@@ -47,15 +46,15 @@ fn dsync_range() -> R {
     let plain = open_dev(&p3, O_RDWR);
     let ds = open_dev(&p3, O_RDWR | O_DSYNC);
     check(b"open", plain >= 0 && ds >= 0, plain.min(ds))?;
-    let wa = sys_pwrite64(plain as i32, MSG[0].as_ptr(), 8, A);
-    let wb = sys_pwrite64(ds as i32, MSG[1].as_ptr(), 8, B);
+    let wa = sys_pwrite64(plain as i32, MSG[0], A);
+    let wb = sys_pwrite64(ds as i32, MSG[1], B);
     let disk = open_dev(&vda, O_RDONLY);
     let (mut a, mut b) = ([0u8; 8], [0u8; 8]);
-    sys_pread64(disk as i32, a.as_mut_ptr(), 8, start * 512 + A);
-    sys_pread64(disk as i32, b.as_mut_ptr(), 8, start * 512 + B);
+    sys_pread64(disk as i32, &mut a[..8], start * 512 + A);
+    sys_pread64(disk as i32, &mut b[..8], start * 512 + B);
     sys_close(disk as u64);
     for off in [A, B] {
-        sys_pwrite64(ds as i32, pat(off).as_ptr(), 8, off);
+        sys_pwrite64(ds as i32, &pat(off), off);
     }
     let disk = open_dev(&vda, O_RDONLY);
     sys_ioctl(disk as i32, BLKFLSBUF, 0);
@@ -112,13 +111,10 @@ fn dsync() -> R {
         plain >= 0 && ds >= 0 && sy >= 0,
         plain.min(ds).min(sy),
     )?;
-    let w = |fd: i64, i: usize| sys_pwrite64(fd as i32, MSG[i].as_ptr(), 8, OFF[i]);
+    let w = |fd: i64, i: usize| sys_pwrite64(fd as i32, MSG[i], OFF[i]);
     let v = |i: usize, flags: i32| {
-        let iov = IoVec {
-            iov_base: MSG[i].as_ptr(),
-            iov_len: 8,
-        };
-        sys_pwritev2(plain as i32, &iov, 1, OFF[i], flags)
+        let iov = [IoIn::new(MSG[i])];
+        sys_pwritev2(plain as i32, &iov, OFF[i], flags)
     };
     // The RWF writes first: a sync writes back every dirty page of the
     // device, the earlier writes' too
@@ -128,12 +124,12 @@ fn dsync() -> R {
     let disk = open_dev(&vda, O_RDONLY);
     let mut got = [[0u8; 8]; 4];
     for (i, g) in got.iter_mut().enumerate() {
-        sys_pread64(disk as i32, g.as_mut_ptr(), 8, start * 512 + OFF[i]);
+        sys_pread64(disk as i32, &mut g[..8], start * 512 + OFF[i]);
     }
     sys_close(disk as u64);
     // Put the pattern back, and drop the disk's now stale cache
     for &off in &OFF {
-        sys_pwrite64(ds as i32, pat(off).as_ptr(), 8, off);
+        sys_pwrite64(ds as i32, &pat(off), off);
     }
     let disk = open_dev(&vda, O_RDONLY);
     sys_ioctl(disk as i32, BLKFLSBUF, 0);

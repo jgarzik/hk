@@ -225,7 +225,7 @@ fn paging() -> bool {
 /// Read one id from `fd`, 0 on error
 fn read_id(fd: i32) -> u64 {
     let mut b = [0u8; 8];
-    if sys_read(fd as u64, b.as_mut_ptr(), 8) != 8 {
+    if sys_read(fd as u64, &mut b) != 8 {
         return 0;
     }
     u64::from_ne_bytes(b)
@@ -256,9 +256,9 @@ fn active_child() -> u8 {
         // It sees its own new namespace listed
         let seen = id != 0 && uts_listed(id);
         let v = if seen { id } else { 0 };
-        sys_write(up[1] as u64, v.to_ne_bytes().as_ptr(), 8);
+        sys_write(up[1] as u64, &v.to_ne_bytes());
         let mut x = 0u8;
-        sys_read(down[0] as u64, &mut x, 1);
+        sys_read(down[0] as u64, &mut x);
         sys_exit(0);
     }
     sys_close(up[1] as u64);

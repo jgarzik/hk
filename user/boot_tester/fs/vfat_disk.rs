@@ -107,7 +107,7 @@ impl Fat {
             return None;
         }
         let mut b = [0u8; 512];
-        if sys_pread64(fd as i32, b.as_mut_ptr(), 512, 0) != 512 {
+        if sys_pread64(fd as i32, &mut b, 0) != 512 {
             sys_close(fd as u64);
             return None;
         }
@@ -126,7 +126,7 @@ impl Fat {
     }
 
     fn read(&self, off: u64, buf: &mut [u8]) -> bool {
-        sys_pread64(self.fd, buf.as_mut_ptr(), buf.len() as u64, off as i64) == buf.len() as i64
+        sys_pread64(self.fd, &mut *buf, off as i64) == buf.len() as i64
     }
 
     /// Byte offset of cluster `c`
@@ -324,7 +324,7 @@ fn poke(dev: &CStr, off: u64, buf: &[u8]) -> bool {
     if fd < 0 {
         return false;
     }
-    let n = sys_pwrite64(fd as i32, buf.as_ptr(), buf.len() as u64, off as i64);
+    let n = sys_pwrite64(fd as i32, buf, off as i64);
     sys_close(fd as u64);
     n == buf.len() as i64
 }
@@ -411,7 +411,7 @@ fn dir_nomem(dev: &CStr) {
     if t.ok(b"create PAD", p >= 0, p) {
         let buf = [0x5au8; 4096];
         for _ in 0..8 {
-            sys_write(p as u64, buf.as_ptr(), buf.len() as u64);
+            sys_write(p as u64, &buf);
         }
         sys_close(p as u64);
     }
@@ -498,7 +498,7 @@ fn times(dev: &CStr) {
     let fd = sys_open(f, O_CREAT | O_WRONLY, 0o644);
     t.ok(b"create", fd >= 0, fd);
     if fd >= 0 {
-        sys_write(fd as u64, b"x".as_ptr(), 1);
+        sys_write(fd as u64, b"x");
         sys_close(fd as u64);
     }
     let [a, m, c] = stimes(f);
@@ -570,7 +570,7 @@ fn atime_ro(dev: &CStr) {
     let fd = sys_open(r, O_CREAT | O_WRONLY, 0o644);
     t.ok(b"create", fd >= 0, fd);
     if fd >= 0 {
-        sys_write(fd as u64, b"data".as_ptr(), 4);
+        sys_write(fd as u64, b"data");
         sys_close(fd as u64);
     }
     let ts = [
@@ -602,7 +602,7 @@ fn atime_ro(dev: &CStr) {
     t.ok(b"open ro", fd >= 0, fd);
     if fd >= 0 {
         let mut b = [0u8; 8];
-        let n = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
+        let n = sys_read(fd as u64, &mut b);
         t.eq(b"read", n, 4);
         sys_close(fd as u64);
     }
@@ -658,7 +658,7 @@ fn unlink_race(dev: &CStr) {
             let mut b = [0u8; 4];
             while sh[2].load(Ordering::Acquire) != n {
                 if fd >= 0 {
-                    sys_pread64(fd as i32, b.as_mut_ptr(), 4, 0);
+                    sys_pread64(fd as i32, &mut b, 0);
                 }
             }
             if fd >= 0 {
@@ -672,7 +672,7 @@ fn unlink_race(dev: &CStr) {
         let u = race_path(n);
         let fd = sys_open(&u, O_CREAT | O_WRONLY, 0o644);
         if fd >= 0 {
-            sys_write(fd as u64, b"data".as_ptr(), 4);
+            sys_write(fd as u64, b"data");
             sys_close(fd as u64);
         }
         sh[0].store(n, Ordering::Release);
@@ -882,7 +882,7 @@ const OLD_FAT: (i64, i64) = (2 << 11 | 40 << 5, 37 << 9 | 7 << 5 | 14);
 /// 02:40:00 UTC, synced (fsync on `fd`): the entry holds that time
 fn old_synced(t: &mut T, dev: &CStr, fd: i32, f: &CStr, short: &[u8; 11]) {
     let page = [b'a'; 4096];
-    t.eq(b"fill", sys_pwrite64(fd, page.as_ptr(), 4096, 0), 4096);
+    t.eq(b"fill", sys_pwrite64(fd, &page, 0), 4096);
     t.eq(b"utimensat old", utimes(f, 1_500_000_000), 0);
     t.eq(b"fsync old", sys_fsync(fd), 0);
     let got = disk_time(dev, short);
@@ -892,7 +892,7 @@ fn old_synced(t: &mut T, dev: &CStr, fd: i32, f: &CStr, short: &[u8; 11]) {
 /// Overwrite `fd`'s first bytes in place: no size or cluster change,
 /// only the times (now, unlike the entry's 2017)
 fn overwrite(t: &mut T, fd: i32) {
-    t.eq(b"overwrite", sys_pwrite64(fd, b"bb".as_ptr(), 2, 0), 2);
+    t.eq(b"overwrite", sys_pwrite64(fd, b"bb", 0), 2);
 }
 
 /// VFAT_FDATASYNC_TIMES on FD in the root, mounted tz=UTC
@@ -1033,7 +1033,7 @@ fn sysctl_swap(p: &CStr, v: &[u8], old: &mut [u8; 16]) -> i64 {
     let n = crate::helpers::read_file(p, old);
     let fd = sys_open(p, O_WRONLY, 0);
     if fd >= 0 {
-        sys_write(fd as u64, v.as_ptr(), v.len() as u64);
+        sys_write(fd as u64, v);
         sys_close(fd as u64);
     }
     n
@@ -1062,13 +1062,13 @@ fn dirty_expire(dev: &CStr) {
     t.ok(b"create", fd >= 0, fd);
     sys_sync();
     t.eq(b"empty on disk", disk_size(dev, short), 0);
-    t.eq(b"write", sys_pwrite64(fd as i32, b"x".as_ptr(), 1, 0), 1);
+    t.eq(b"write", sys_pwrite64(fd as i32, b"x", 0), 1);
     let mut got = -1;
     for _ in 0..100 {
         // SYNC_FILE_RANGE_WAIT_BEFORE | WRITE | WAIT_AFTER: the pages
         // only, the inode stays dirty
         sys_sync_file_range(fd as i32, 0, 0, 7);
-        sys_pwrite64(fd as i32, b"y".as_ptr(), 1, 0);
+        sys_pwrite64(fd as i32, b"y", 0);
         crate::helpers::msleep(100);
         got = disk_size(dev, short);
         if got == 1 {

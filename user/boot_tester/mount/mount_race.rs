@@ -76,7 +76,7 @@ fn remount_ro_busy() -> i64 {
     if remount(A, MS_RDONLY) != EBUSY {
         return 2;
     }
-    if rdonly(A) || sys_write(w as u64, b"x".as_ptr(), 1) != 1 {
+    if rdonly(A) || sys_write(w as u64, b"x") != 1 {
         return 3;
     }
     // Only B's own writers matter to a read-only bind remount of A

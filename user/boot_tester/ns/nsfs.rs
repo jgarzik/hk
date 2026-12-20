@@ -141,12 +141,11 @@ fn pinned_task(up: [i32; 2], down: [i32; 2]) -> i64 {
     if c == 0 {
         sys_close(up[0] as u64);
         sys_close(down[1] as u64);
-        let ok = sys_unshare(CLONE_NEWUTS | CLONE_NEWNET) == 0
-            && sys_sethostname(b"nsfspin".as_ptr(), 7) == 0;
-        sys_write(up[1] as u64, b"x".as_ptr(), u64::from(ok));
+        let ok = sys_unshare(CLONE_NEWUTS | CLONE_NEWNET) == 0 && sys_sethostname(b"nsfspin") == 0;
+        sys_write(up[1] as u64, &b"x"[..usize::from(ok)]);
         sys_close(up[1] as u64);
         let mut x = 0u8;
-        sys_read(down[0] as u64, &mut x, 1);
+        sys_read(down[0] as u64, &mut x);
         sys_exit(0);
     }
     c
@@ -174,7 +173,7 @@ fn pin_child() -> u8 {
     sys_close(up[1] as u64);
     sys_close(down[0] as u64);
     let mut x = 0u8;
-    if c < 0 || sys_read(up[0] as u64, &mut x, 1) != 1 {
+    if c < 0 || sys_read(up[0] as u64, &mut x) != 1 {
         return 103;
     }
     let link = pid_path(b"/proc/", c, b"/ns/uts");
@@ -227,7 +226,7 @@ fn pidfd_child() -> u8 {
     sys_close(up[1] as u64);
     sys_close(down[0] as u64);
     let mut x = 0u8;
-    if c < 0 || sys_read(up[0] as u64, &mut x, 1) != 1 {
+    if c < 0 || sys_read(up[0] as u64, &mut x) != 1 {
         return 101;
     }
     let net = ns_link(&pid_path(b"/proc/", c, b"/ns/net"), b"net");
@@ -329,9 +328,9 @@ fn ioctl_grandchild(user: u64, up: [i32; 2], down: [i32; 2]) -> ! {
         owner_uid(u) == 65534,
         nsio(pid, NS_GET_PARENT) == EPERM,
     ]);
-    sys_write(up[1] as u64, b"x".as_ptr(), 1);
+    sys_write(up[1] as u64, b"x");
     let mut x = 0u8;
-    sys_read(down[0] as u64, &mut x, 1);
+    sys_read(down[0] as u64, &mut x);
     sys_exit(u64::from(code));
 }
 
@@ -353,7 +352,7 @@ fn child_ns_ioctls(user: u64) -> u8 {
     sys_close(up[1] as u64);
     sys_close(down[0] as u64);
     let mut x = 0u8;
-    if c < 0 || sys_read(up[0] as u64, &mut x, 1) != 1 {
+    if c < 0 || sys_read(up[0] as u64, &mut x) != 1 {
         return 52;
     }
     let u = sys_open(&pid_path(b"/proc/", c, b"/ns/user"), O_RDONLY, 0);
@@ -508,15 +507,15 @@ fn xlate_child() -> u8 {
         } else {
             r == ENOTTY
         };
-        sys_write(up[1] as u64, b"x".as_ptr(), 1);
+        sys_write(up[1] as u64, b"x");
         let mut x = 0u8;
-        sys_read(down[0] as u64, &mut x, 1);
+        sys_read(down[0] as u64, &mut x);
         sys_exit(u64::from(!ok));
     }
     sys_close(up[1] as u64);
     sys_close(down[0] as u64);
     let mut x = 0u8;
-    if c < 0 || sys_read(up[0] as u64, &mut x, 1) != 1 {
+    if c < 0 || sys_read(up[0] as u64, &mut x) != 1 {
         return 52;
     }
     let p = sys_open(&pid_path(b"/proc/", c, b"/ns/pid"), O_RDONLY, 0);
@@ -561,11 +560,7 @@ fn mountinfo_has(ty: &[u8], inum: u64) -> bool {
     let mut buf = [0u8; 4096];
     let (mut have, mut found) = (0usize, false);
     loop {
-        let n = sys_read(
-            fd as u64,
-            buf[have..].as_mut_ptr(),
-            (buf.len() - have) as u64,
-        );
+        let n = sys_read(fd as u64, &mut buf[have..]);
         if n <= 0 {
             break;
         }

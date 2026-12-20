@@ -17,9 +17,9 @@ use crate::blk::dsync::p3_start;
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, linux_at_least};
 use hk_syscall::{
-    IoVec, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_RDONLY, O_RDWR, PROT_READ, PROT_WRITE,
-    sys_close, sys_mmap, sys_munmap, sys_open, sys_pread64, sys_preadv, sys_preadv2, sys_pwrite64,
-    sys_pwritev, sys_pwritev2,
+    IoIn, IoOut, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_RDONLY, O_RDWR, PROT_READ, PROT_WRITE,
+    Span, sys_close, sys_mmap, sys_munmap, sys_open, sys_pread64, sys_preadv, sys_preadv2,
+    sys_pwrite64, sys_pwritev, sys_pwritev2,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
@@ -114,6 +114,14 @@ impl Buf {
         (self.at + off) as *mut u8
     }
 
+    /// `n` bytes at `off` for the kernel
+    fn span(&self, off: u64, n: u64) -> Span {
+        assert!(off + n <= self.len);
+        // SAFETY: inside the live mapping; callers drop what `bytes` gave
+        // them before they pass the same bytes to a call
+        unsafe { Span::new(self.ptr(off), n as usize) }
+    }
+
     fn bytes(&self, off: u64, n: u64) -> &mut [u8] {
         // SAFETY: inside the mapping, which lives as long as `self`
         unsafe { core::slice::from_raw_parts_mut(self.ptr(off), n as usize) }
@@ -155,22 +163,23 @@ fn same(what: &'static [u8], a: &[u8], b: &[u8]) -> R {
 }
 
 fn pread(fd: i32, p: *mut u8, n: u64, off: u64) -> i64 {
-    sys_pread64(fd, p, n, off as i64)
+    // SAFETY: callers pass part of a live `Buf`, or an address the kernel
+    // refuses
+    let buf = unsafe { Span::new(p, n as usize) };
+    sys_pread64(fd, buf, off as i64)
 }
 
 fn pwrite(fd: i32, p: *const u8, n: u64, off: u64) -> i64 {
-    sys_pwrite64(fd, p, n, off as i64)
+    // SAFETY: as in `pread`; a write only reads it
+    let buf = unsafe { Span::new(p.cast_mut(), n as usize) };
+    sys_pwrite64(fd, buf, off as i64)
 }
 
-fn rw2(fd: i32, p: *const u8, n: u64, off: u64, flags: i32, write: bool) -> i64 {
-    let iov = IoVec {
-        iov_base: p,
-        iov_len: n as usize,
-    };
+fn rw2(fd: i32, buf: Span, off: u64, flags: i32, write: bool) -> i64 {
     if write {
-        sys_pwritev2(fd, &iov, 1, off as i64, flags)
+        sys_pwritev2(fd, &[IoIn::new(buf)], off as i64, flags)
     } else {
-        sys_preadv2(fd, &iov, 1, off as i64, flags)
+        sys_preadv2(fd, &mut [IoOut::new(buf)], off as i64, flags)
     }
 }
 
@@ -336,58 +345,34 @@ fn readv(f: &Fds) -> R {
     ];
     const TOTAL: u64 = 10240;
     let a = Buf::new(8 * PAGE)?;
-    let iov = SEGS.map(|(o, n)| IoVec {
-        iov_base: a.ptr(o),
-        iov_len: n as usize,
-    });
-    let n = sys_preadv(f.d, iov.as_ptr(), 5, (RD + PAGE) as i64);
+    let n = sys_preadv(
+        f.d,
+        &mut SEGS.map(|(o, n)| IoOut::new(a.span(o, n))),
+        (RD + PAGE) as i64,
+    );
     check(b"preadv", n == TOTAL as i64, n)?;
     let mut at = RD + PAGE;
     for (o, len) in SEGS {
         is_pat(b"preadv data", a.bytes(o, len), at)?;
         at += len;
     }
-    let bad = [
-        IoVec {
-            iov_base: a.ptr(0),
-            iov_len: 600,
-        },
-        IoVec {
-            iov_base: a.ptr(PAGE),
-            iov_len: 424,
-        },
-    ];
-    let n = sys_preadv(f.d, bad.as_ptr(), 2, RD as i64);
+    let mut bad = [IoOut::new(a.span(0, 600)), IoOut::new(a.span(PAGE, 424))];
+    let n = sys_preadv(f.d, &mut bad, RD as i64);
     check(b"segment len", n == EINVAL, n)?;
-    let bad = [
-        IoVec {
-            iov_base: a.ptr(0),
-            iov_len: 512,
-        },
-        IoVec {
-            iov_base: a.ptr(PAGE + 256),
-            iov_len: 512,
-        },
+    let mut bad = [
+        IoOut::new(a.span(0, 512)),
+        IoOut::new(a.span(PAGE + 256, 512)),
     ];
-    let n = sys_preadv(f.d, bad.as_ptr(), 2, RD as i64);
+    let n = sys_preadv(f.d, &mut bad, RD as i64);
     check(b"segment address", n == EINVAL, n)?;
     // An empty segment between two full ones is skipped, whatever its
     // address
-    let gap = [
-        IoVec {
-            iov_base: a.ptr(0),
-            iov_len: PAGE as usize,
-        },
-        IoVec {
-            iov_base: a.ptr(PAGE + 1),
-            iov_len: 0,
-        },
-        IoVec {
-            iov_base: a.ptr(2 * PAGE),
-            iov_len: PAGE as usize,
-        },
+    let mut gap = [
+        IoOut::new(a.span(0, PAGE)),
+        IoOut::new(a.span(PAGE + 1, 0)),
+        IoOut::new(a.span(2 * PAGE, PAGE)),
     ];
-    let n = sys_preadv(f.d, gap.as_ptr(), 3, RD as i64);
+    let n = sys_preadv(f.d, &mut gap, RD as i64);
     // Before 6.18 every segment's address was checked up front
     // (bdev_iter_is_aligned), the empty one's too
     if linux_at_least(6, 18) {
@@ -400,7 +385,7 @@ fn readv(f: &Fds) -> R {
     for (i, (o, len)) in SEGS.into_iter().enumerate() {
         fill_data(a.bytes(o, len), i as u8 * 17 + 1);
     }
-    let w = sys_pwritev(f.d, iov.as_ptr(), 5, WR as i64);
+    let w = sys_pwritev(f.d, &SEGS.map(|(o, n)| IoIn::new(a.span(o, n))), WR as i64);
     check(b"pwritev", w == TOTAL as i64, w)?;
     let c = Buf::new(3 * PAGE)?;
     let n = pread(f.d, c.ptr(0), TOTAL, WR);
@@ -447,7 +432,7 @@ fn fault(f: &Fds) -> R {
 /// is done first.
 fn nowait(f: &Fds) -> R {
     let a = Buf::new(PAGE)?;
-    let r = rw2(f.d, a.ptr(0), PAGE, RD + MIB, RWF_NOWAIT, false);
+    let r = rw2(f.d, a.span(0, PAGE), RD + MIB, RWF_NOWAIT, false);
     check(b"clean read", r == PAGE as i64, r)?;
     is_pat(b"clean read data", a.bytes(0, PAGE), RD + MIB)?;
     // Dirty in the cache: the read would write it back first
@@ -456,39 +441,39 @@ fn nowait(f: &Fds) -> R {
     let w = pwrite(f.b, a.ptr(0), PAGE, off);
     check(b"dirty it", w == PAGE as i64, w)?;
     let c = Buf::new(PAGE)?;
-    let r = rw2(f.d, c.ptr(0), PAGE, off, RWF_NOWAIT, false);
+    let r = rw2(f.d, c.span(0, PAGE), off, RWF_NOWAIT, false);
     check(b"dirty read", r == EAGAIN, r)?;
-    let r = rw2(f.d, c.ptr(0), PAGE, off, 0, false);
+    let r = rw2(f.d, c.span(0, PAGE), off, 0, false);
     check(b"read", r == PAGE as i64, r)?;
     same(b"read data", c.bytes(0, PAGE), a.bytes(0, PAGE))?;
     // Cached (clean): the write would drop it first
     let off2 = WR + 5 * 65536;
     let n = pread(f.b, c.ptr(0), PAGE, off2);
     check(b"cache it", n == PAGE as i64, n)?;
-    let r = rw2(f.d, a.ptr(0), PAGE, off2, RWF_NOWAIT, true);
+    let r = rw2(f.d, a.span(0, PAGE), off2, RWF_NOWAIT, true);
     check(b"cached write", r == EAGAIN, r)?;
     restore(f, off, 2 * 65536)?;
     // Nothing cached any more: a direct write goes ahead
     fill_pat(a.bytes(0, PAGE), off2);
-    let r = rw2(f.d, a.ptr(0), PAGE, off2, RWF_NOWAIT, true);
+    let r = rw2(f.d, a.span(0, PAGE), off2, RWF_NOWAIT, true);
     check(b"uncached write", r == PAGE as i64, r)?;
     // More than one bio's worth
     let big = Buf::new(4 * MIB)?;
-    let r = rw2(f.d, big.ptr(0), 4 * MIB, 0, RWF_NOWAIT, false);
+    let r = rw2(f.d, big.span(0, 4 * MIB), 0, RWF_NOWAIT, false);
     check(b"large read", r == EAGAIN, r)?;
     // Buffered
-    let r = rw2(f.b, a.ptr(0), PAGE, off2, RWF_NOWAIT, true);
+    let r = rw2(f.b, a.span(0, PAGE), off2, RWF_NOWAIT, true);
     check(b"buffered write", r == EOPNOTSUPP, r)?;
     let n = pread(f.b, c.ptr(0), PAGE, 3 * MIB);
     check(b"cache read", n == PAGE as i64, n)?;
-    let r = rw2(f.b, c.ptr(0), PAGE, 3 * MIB, RWF_NOWAIT, false);
+    let r = rw2(f.b, c.span(0, PAGE), 3 * MIB, RWF_NOWAIT, false);
     check(b"buffered cached read", r == PAGE as i64, r)?;
     is_pat(b"buffered cached data", c.bytes(0, PAGE), 3 * MIB)?;
     // Uncached: Linux starts readahead (filemap_get_pages calls
     // page_cache_sync_ra before its NOWAIT check) and goes ahead if the
     // page came in meanwhile, so either outcome is Linux's
     let off3 = 6 * MIB + MIB / 2;
-    let r = rw2(f.b, c.ptr(0), PAGE, off3, RWF_NOWAIT, false);
+    let r = rw2(f.b, c.span(0, PAGE), off3, RWF_NOWAIT, false);
     if r == PAGE as i64 {
         return is_pat(b"buffered uncached data", c.bytes(0, PAGE), off3);
     }
@@ -546,7 +531,7 @@ fn sync_writes(f: &Fds, ds: i32, disk: i32, base: u64) -> R {
     fill_data(a.bytes(0, 2 * PAGE), 0x6d);
     let w = pwrite(ds, a.ptr(0), PAGE, off);
     check(b"O_DSYNC", w == PAGE as i64, w)?;
-    let r = rw2(f.d, a.ptr(PAGE), PAGE, off + PAGE, RWF_DSYNC, true);
+    let r = rw2(f.d, a.span(PAGE, PAGE), off + PAGE, RWF_DSYNC, true);
     check(b"RWF_DSYNC", r == PAGE as i64, r)?;
     let c = Buf::new(2 * PAGE)?;
     let n = pread(disk, c.ptr(0), 2 * PAGE, base + off);

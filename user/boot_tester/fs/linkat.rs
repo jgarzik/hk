@@ -208,7 +208,7 @@ fn race_unlink() {
     touch(R);
     let fd = sys_open(R, O_RDWR, 0) as i32;
     let pat = [0x5au8; 512];
-    sys_pwrite64(fd, pat.as_ptr(), pat.len() as u64, 0);
+    sys_pwrite64(fd, &pat, 0);
     let ino = st(R, true).0;
     let mut pids = [0i64; 2];
     for (k, name) in [R, E].iter().enumerate() {
@@ -236,7 +236,7 @@ fn race_unlink() {
     let mut s = Stat::default();
     sys_fstat(fd, &mut s);
     let mut back = [0u8; 512];
-    let n = sys_pread64(fd, back.as_mut_ptr(), back.len() as u64, 0);
+    let n = sys_pread64(fd, &mut back, 0);
     sys_close(fd as u64);
     let ok = bad == 0 && s.st_nlink as u64 == names && n == 512 && back == pat;
     verdict(

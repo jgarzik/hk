@@ -69,7 +69,7 @@ fn test_connected() {
     let r = hk_syscall::sys_getpeername(c, &mut s as *mut SockAddrIn as *mut u8, &mut len);
     t.ok(b"getpeername", r == 0 && u16::from_be(s.sin_port) == ps, r);
     t.eq(b"send", send(c, b"one", 0), 3);
-    t.eq(b"write", sys_write(c as u64, b"two".as_ptr(), 3), 3);
+    t.eq(b"write", sys_write(c as u64, b"two"), 3);
     let mut buf = [0u8; 8];
     t.eq(b"srv recv 1", recv(srv, &mut buf, 0), 3);
     t.eq(b"srv recv 2", recv(srv, &mut buf, 0), 3);
@@ -77,7 +77,7 @@ fn test_connected() {
     let (x, _) = udp_lo();
     send_to(x, b"stray", LO, pc, 0);
     send_to(srv, b"reply", LO, pc, 0);
-    let n = sys_read(c as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let n = sys_read(c as u64, &mut buf);
     t.ok(b"read reply", n == 5 && &buf[..5] == b"reply", n);
     t.eq(b"no stray", recv(c, &mut buf, MSG_DONTWAIT), EAGAIN);
     for f in [srv, c, x] {

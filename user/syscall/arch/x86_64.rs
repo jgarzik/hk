@@ -1,6 +1,7 @@
 //! x86-64: the syscall instruction, numbers, structures that differ, and
 //! the calls only this architecture has or makes by a legacy number
 
+use crate::buf::Dst;
 use crate::types::*;
 use core::ffi::CStr;
 
@@ -441,8 +442,10 @@ pub fn sys_dup2(oldfd: i32, newfd: i32) -> i64 {
 
 /// Legacy getdents (struct linux_dirent; x86-64 only)
 #[inline(always)]
-pub fn sys_getdents(fd: u64, dirp: *mut u8, count: u64) -> i64 {
-    unsafe { syscall!(SYS_GETDENTS, fd, dirp, count) }
+pub fn sys_getdents(fd: u64, dirp: impl Dst) -> i64 {
+    let (ptr, len) = dirp.raw();
+    // SAFETY: `Dst`'s contract covers the memory passed
+    unsafe { syscall!(SYS_GETDENTS, fd, ptr, len) }
 }
 
 #[inline(always)]
@@ -466,8 +469,10 @@ pub fn sys_symlink(target: &CStr, linkpath: &CStr) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_readlink(pathname: &CStr, buf: *mut u8, bufsiz: u64) -> i64 {
-    unsafe { syscall!(SYS_READLINK, pathname, buf, bufsiz) }
+pub fn sys_readlink(pathname: &CStr, buf: impl Dst) -> i64 {
+    let (ptr, len) = buf.raw();
+    // SAFETY: `Dst`'s contract covers the memory passed; the names are C strings
+    unsafe { syscall!(SYS_READLINK, pathname, ptr, len) }
 }
 
 #[inline(always)]

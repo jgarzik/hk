@@ -34,7 +34,7 @@ use crate::helpers::{print, print_num, println};
 use crate::path::{Padded, Path};
 use core::ffi::CStr;
 use hk_syscall::{
-    MqAttr, O_CREAT, O_EXCL, O_NONBLOCK, O_RDWR, sys_close, sys_mq_getsetattr, sys_mq_open,
+    MqAttr, O_CREAT, O_EXCL, O_NONBLOCK, O_RDWR, Span, sys_close, sys_mq_getsetattr, sys_mq_open,
     sys_mq_timedreceive, sys_mq_timedsend, sys_mq_unlink, sys_read, sys_write,
 };
 
@@ -84,12 +84,18 @@ fn test_mq_len_unsigned() {
     let flags = O_RDWR as i32 | O_CREAT as i32 | O_NONBLOCK as i32;
     let fd = sys_mq_open(name, flags, 0o600, &attr) as i32;
     let b = [0u8; 8];
-    let s = sys_mq_timedsend(fd, b.as_ptr(), usize::MAX, 0, core::ptr::null());
+    // SAFETY: longer than a message may be: refused before it is read
+    let s = sys_mq_timedsend(
+        fd,
+        unsafe { Span::new(b.as_ptr().cast_mut(), usize::MAX) },
+        0,
+        core::ptr::null(),
+    );
     let mut rb = [0u8; 64];
+    // SAFETY: a message has at most the 64 bytes of `rb`
     let r = sys_mq_timedreceive(
         fd,
-        rb.as_mut_ptr(),
-        usize::MAX,
+        unsafe { Span::new(rb.as_mut_ptr(), usize::MAX) },
         core::ptr::null_mut(),
         core::ptr::null(),
     );
@@ -285,7 +291,7 @@ fn test_mq_notify_thread() {
 
     // Status read reports NOTIFY:2 and SIGNO:0 (Linux mqueue_read_file).
     let mut sbuf = [0u8; 128];
-    let sn = sys_read(fd as u64, sbuf.as_mut_ptr(), sbuf.len() as u64);
+    let sn = sys_read(fd as u64, &mut sbuf);
     let stxt = if sn > 0 { &sbuf[..sn as usize] } else { &[] };
     t.ok(
         b"status notify=2",
@@ -296,7 +302,7 @@ fn test_mq_notify_thread() {
     // Send into empty queue -> netlink receives 32-byte cookie with byte[31] == NOTIFY_WOKENUP.
     t.eq(
         b"send msg",
-        sys_mq_timedsend(fd, b"hi".as_ptr(), 2, 0, core::ptr::null()),
+        sys_mq_timedsend(fd, b"hi", 0, core::ptr::null()),
         0,
     );
     let mut rbuf = [0u8; 64];
@@ -318,13 +324,7 @@ fn test_mq_notify_thread() {
     let mut mbuf = [0u8; 64];
     t.eq(
         b"drain",
-        sys_mq_timedreceive(
-            fd,
-            mbuf.as_mut_ptr(),
-            mbuf.len(),
-            core::ptr::null_mut(),
-            core::ptr::null(),
-        ),
+        sys_mq_timedreceive(fd, &mut mbuf, core::ptr::null_mut(), core::ptr::null()),
         2,
     );
 
@@ -422,7 +422,7 @@ fn test_mq_notify_thread() {
     );
     t.eq(
         b"send with filter",
-        sys_mq_timedsend(fd, b"go".as_ptr(), 2, 0, core::ptr::null()),
+        sys_mq_timedsend(fd, b"go", 0, core::ptr::null()),
         0,
     );
     let rnf = sys_recvfrom(
@@ -446,13 +446,7 @@ fn test_mq_notify_thread() {
         &zero as *const i32 as *const u8,
         4,
     );
-    let _ = sys_mq_timedreceive(
-        fd,
-        mbuf.as_mut_ptr(),
-        mbuf.len(),
-        core::ptr::null_mut(),
-        core::ptr::null(),
-    );
+    let _ = sys_mq_timedreceive(fd, &mut mbuf, core::ptr::null_mut(), core::ptr::null());
 
     // Full netlink buffer at registration time blocks until room is freed
     // (Linux do_mq_notify -> netlink_attachskb), never losing the cookie.
@@ -520,7 +514,7 @@ fn test_mq_notify_thread() {
     t.eq(b"drain child", i64::from(dst), 0);
     t.eq(
         b"send after full",
-        sys_mq_timedsend(fd, b"ok".as_ptr(), 2, 0, core::ptr::null()),
+        sys_mq_timedsend(fd, b"ok", 0, core::ptr::null()),
         0,
     );
     let rnb = sys_recvfrom(
@@ -758,7 +752,7 @@ fn test_mq_send_receive() {
     }
 
     // Send message
-    let ret = sys_mq_timedsend(fd as i32, msg.as_ptr(), msg.len(), 0, core::ptr::null());
+    let ret = sys_mq_timedsend(fd as i32, msg, 0, core::ptr::null());
     if ret != 0 {
         print(b"MQ_SEND_RECEIVE:FAIL: send returned ");
         print_num(ret);
@@ -770,13 +764,7 @@ fn test_mq_send_receive() {
     // Receive message
     let mut buf = [0u8; 256];
     let mut prio: u32 = 0;
-    let ret = sys_mq_timedreceive(
-        fd as i32,
-        buf.as_mut_ptr(),
-        buf.len(),
-        &mut prio,
-        core::ptr::null(),
-    );
+    let ret = sys_mq_timedreceive(fd as i32, &mut buf, &mut prio, core::ptr::null());
     if ret < 0 {
         print(b"MQ_SEND_RECEIVE:FAIL: receive returned ");
         print_num(ret);
@@ -813,13 +801,7 @@ fn test_mq_priority_ordering() {
     }
 
     // Send low priority first
-    let ret = sys_mq_timedsend(
-        fd as i32,
-        msg_lo.as_ptr(),
-        msg_lo.len(),
-        1,
-        core::ptr::null(),
-    );
+    let ret = sys_mq_timedsend(fd as i32, msg_lo, 1, core::ptr::null());
     if ret != 0 {
         print(b"MQ_PRIORITY:FAIL: send low returned ");
         print_num(ret);
@@ -829,13 +811,7 @@ fn test_mq_priority_ordering() {
     }
 
     // Send high priority second
-    let ret = sys_mq_timedsend(
-        fd as i32,
-        msg_hi.as_ptr(),
-        msg_hi.len(),
-        10,
-        core::ptr::null(),
-    );
+    let ret = sys_mq_timedsend(fd as i32, msg_hi, 10, core::ptr::null());
     if ret != 0 {
         print(b"MQ_PRIORITY:FAIL: send high returned ");
         print_num(ret);
@@ -847,13 +823,7 @@ fn test_mq_priority_ordering() {
     // Receive - should get high priority first
     let mut buf = [0u8; 256];
     let mut prio: u32 = 0;
-    let ret = sys_mq_timedreceive(
-        fd as i32,
-        buf.as_mut_ptr(),
-        buf.len(),
-        &mut prio,
-        core::ptr::null(),
-    );
+    let ret = sys_mq_timedreceive(fd as i32, &mut buf, &mut prio, core::ptr::null());
     if ret < 0 {
         print(b"MQ_PRIORITY:FAIL: receive returned ");
         print_num(ret);
@@ -878,7 +848,7 @@ fn test_mq_priority_ordering() {
 /// order received, or the failing call's result
 fn mq_round(fd: i32, sends: &[(u32, u8)], out: &mut [u8]) -> Result<(), i64> {
     for &(prio, tag) in sends {
-        let r = sys_mq_timedsend(fd, &tag, 1, prio, core::ptr::null());
+        let r = sys_mq_timedsend(fd, &tag, prio, core::ptr::null());
         if r != 0 {
             return Err(r);
         }
@@ -886,13 +856,7 @@ fn mq_round(fd: i32, sends: &[(u32, u8)], out: &mut [u8]) -> Result<(), i64> {
     for slot in out.iter_mut() {
         let mut prio = 0u32;
         let mut buf = [0u8; 16];
-        let r = sys_mq_timedreceive(
-            fd,
-            buf.as_mut_ptr(),
-            buf.len(),
-            &mut prio,
-            core::ptr::null(),
-        );
+        let r = sys_mq_timedreceive(fd, &mut buf, &mut prio, core::ptr::null());
         if r != 1 {
             return Err(r);
         }
@@ -951,13 +915,7 @@ fn test_mq_nonblock_eagain() {
     // Try to receive from empty queue - should return EAGAIN
     let mut buf = [0u8; 256];
     let mut prio: u32 = 0;
-    let ret = sys_mq_timedreceive(
-        fd as i32,
-        buf.as_mut_ptr(),
-        buf.len(),
-        &mut prio,
-        core::ptr::null(),
-    );
+    let ret = sys_mq_timedreceive(fd as i32, &mut buf, &mut prio, core::ptr::null());
     if ret == EAGAIN {
         pass(b"MQ_NONBLOCK");
     } else {
@@ -1024,13 +982,7 @@ fn test_mq_close_fd() {
     // Try to use closed fd - should return EBADF
     let mut buf = [0u8; 256];
     let mut prio: u32 = 0;
-    let ret = sys_mq_timedreceive(
-        fd as i32,
-        buf.as_mut_ptr(),
-        buf.len(),
-        &mut prio,
-        core::ptr::null(),
-    );
+    let ret = sys_mq_timedreceive(fd as i32, &mut buf, &mut prio, core::ptr::null());
     if ret == EBADF {
         pass(b"MQ_CLOSE_FD");
     } else {
@@ -1056,7 +1008,7 @@ fn test_mq_emsgsize() {
 
     // Try to send message larger than max
     let msg = b"This message is way too long for the queue!";
-    let ret = sys_mq_timedsend(fd as i32, msg.as_ptr(), msg.len(), 0, core::ptr::null());
+    let ret = sys_mq_timedsend(fd as i32, msg, 0, core::ptr::null());
     if ret == EMSGSIZE {
         pass(b"MQ_EMSGSIZE");
     } else {
@@ -1134,10 +1086,10 @@ fn test_mq_read_status() {
     let name = c"hk_mq_status";
     let fd = sys_mq_open(name, (O_CREAT | O_RDWR) as i32, 0o600, core::ptr::null()) as i32;
     let msg = *b"hello";
-    sys_mq_timedsend(fd, msg.as_ptr(), msg.len(), 0, core::ptr::null());
+    sys_mq_timedsend(fd, &msg, 0, core::ptr::null());
     let mut buf = [0u8; 128];
-    let n = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
-    let w = sys_write(fd as u64, msg.as_ptr(), msg.len() as u64);
+    let n = sys_read(fd as u64, &mut buf);
+    let w = sys_write(fd as u64, &msg);
     let mut attr = MqAttr::default();
     sys_mq_getsetattr(fd, core::ptr::null(), &mut attr);
     sys_close(fd as u64);

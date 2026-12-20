@@ -15,9 +15,9 @@
 use crate::harness::fail_num;
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    IoVec, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_close, sys_getsockopt, sys_ioctl,
-    sys_mincore, sys_mmap, sys_munmap, sys_pipe, sys_readv, sys_socketpair, sys_vmsplice,
-    sys_write, sys_writev,
+    IoIn, IoOut, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, SYS_READV, Span, sys_close,
+    sys_getsockopt, sys_ioctl, sys_mincore, sys_mmap, sys_munmap, sys_pipe, sys_readv,
+    sys_socketpair, sys_vmsplice, sys_write, sys_writev, syscall6,
 };
 
 const EFAULT: i64 = -14;
@@ -52,22 +52,14 @@ fn test_iov_negative_len(bad: u64) {
     let step = if sys_pipe(p.as_mut_ptr()) != 0 {
         1
     } else {
-        let one = [IoVec {
-            iov_base: buf.as_ptr(),
-            iov_len: neg,
-        }];
-        let two = [
-            IoVec {
-                iov_base: bad as *const u8,
-                iov_len: 4,
-            },
-            IoVec {
-                iov_base: buf.as_ptr(),
-                iov_len: neg,
-            },
-        ];
-        let r1 = sys_writev(p[1] as u64, one.as_ptr(), 1);
-        let r2 = sys_writev(p[1] as u64, two.as_ptr(), 2);
+        // SAFETY: the kernel refuses the length before it reads anything
+        let neg = unsafe { Span::new(buf.as_ptr().cast_mut(), neg) };
+        // SAFETY: not mapped: the kernel refuses it
+        let gone = unsafe { Span::new(bad as *mut u8, 4) };
+        let one = [IoIn::new(neg)];
+        let two = [IoIn::new(gone), IoIn::new(neg)];
+        let r1 = sys_writev(p[1] as u64, &one);
+        let r2 = sys_writev(p[1] as u64, &two);
         sys_close(p[0] as u64);
         sys_close(p[1] as u64);
         if r1 != EINVAL {
@@ -117,7 +109,7 @@ fn test_unaligned() {
     } else if ty != SOCK_STREAM || len != 4 {
         1
     } else {
-        sys_write(sv[1] as u64, b"abc".as_ptr(), 3);
+        sys_write(sv[1] as u64, b"abc");
         let r = sys_ioctl(sv[0], FIONREAD, p);
         // SAFETY: as above
         let n = unsafe { core::ptr::read_unaligned(p as *const i32) };
@@ -185,12 +177,12 @@ fn test_readv_bad_base(bad: u64) {
         println(b"READV_BAD_IOV_BASE_EFAULT:FAIL pipe");
         return;
     };
-    sys_write(fds[1] as u64, b"data".as_ptr(), 4);
-    let iov = IoVec {
-        iov_base: bad as *const u8,
-        iov_len: 4,
-    };
-    let r = sys_readv(fds[0] as u64, &iov, 1);
+    sys_write(fds[1] as u64, b"data");
+    let mut iov = [IoOut::new(
+        // SAFETY: not mapped: the kernel refuses it
+        unsafe { Span::new(bad as *mut u8, 4) },
+    )];
+    let r = sys_readv(fds[0] as u64, &mut iov);
     close_pipe(fds);
     report(b"READV_BAD_IOV_BASE_EFAULT", r);
 }
@@ -201,11 +193,11 @@ fn test_writev_bad_base(bad: u64) {
         println(b"WRITEV_BAD_IOV_BASE_EFAULT:FAIL pipe");
         return;
     };
-    let iov = IoVec {
-        iov_base: bad as *const u8,
-        iov_len: 4,
-    };
-    let r = sys_writev(fds[1] as u64, &iov, 1);
+    let iov = [IoIn::new(
+        // SAFETY: not mapped: the kernel refuses it
+        unsafe { Span::new(bad as *mut u8, 4) },
+    )];
+    let r = sys_writev(fds[1] as u64, &iov);
     close_pipe(fds);
     report(b"WRITEV_BAD_IOV_BASE_EFAULT", r);
 }
@@ -216,8 +208,9 @@ fn test_readv_bad_iov_array(bad: u64) {
         println(b"READV_BAD_IOV_ARRAY_EFAULT:FAIL pipe");
         return;
     };
-    sys_write(fds[1] as u64, b"data".as_ptr(), 4);
-    let r = sys_readv(fds[0] as u64, bad as *const IoVec, 1);
+    sys_write(fds[1] as u64, b"data");
+    // SAFETY: the vector is not mapped: the kernel refuses it
+    let r = unsafe { syscall6(SYS_READV, fds[0] as u64, bad, 1, 0, 0, 0) };
     close_pipe(fds);
     report(b"READV_BAD_IOV_ARRAY_EFAULT", r);
 }
@@ -230,19 +223,16 @@ fn test_readv_empty_kernel_seg() {
         println(b"READV_EMPTY_KERNEL_SEG_EFAULT:FAIL pipe");
         return;
     };
-    sys_write(fds[1] as u64, b"data".as_ptr(), 4);
+    sys_write(fds[1] as u64, b"data");
     let mut buf = [0u8; 4];
-    let iov = [
-        IoVec {
-            iov_base: buf.as_mut_ptr(),
-            iov_len: 4,
-        },
-        IoVec {
-            iov_base: 0xffff_8000_0000_0000u64 as *const u8,
-            iov_len: 0,
-        },
+    let mut iov = [
+        IoOut::new(&mut buf),
+        IoOut::new(
+            // SAFETY: empty, and a kernel address, which the kernel refuses
+            unsafe { Span::new(0xffff_8000_0000_0000u64 as *mut u8, 0) },
+        ),
     ];
-    let r = sys_readv(fds[0] as u64, iov.as_ptr(), 2);
+    let r = sys_readv(fds[0] as u64, &mut iov);
     close_pipe(fds);
     report(b"READV_EMPTY_KERNEL_SEG_EFAULT", r);
 }
@@ -253,11 +243,11 @@ fn test_vmsplice_bad_base(bad: u64) {
         println(b"VMSPLICE_BAD_IOV_BASE_EFAULT:FAIL pipe");
         return;
     };
-    let iov = IoVec {
-        iov_base: bad as *const u8,
-        iov_len: 4,
-    };
-    let r = sys_vmsplice(fds[1], &iov, 1, 0);
+    let iov = [IoIn::new(
+        // SAFETY: not mapped: the kernel refuses it
+        unsafe { Span::new(bad as *mut u8, 4) },
+    )];
+    let r = sys_vmsplice(fds[1], &iov, 0);
     close_pipe(fds);
     report(b"VMSPLICE_BAD_IOV_BASE_EFAULT", r);
 }

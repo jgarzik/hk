@@ -767,9 +767,9 @@ fn check_hung(fd: i32) -> R {
         i64::from(pfd.revents),
     )?;
     let mut buf = [0u8; 8];
-    let rr = sys_read(fd as u64, buf.as_mut_ptr(), buf.len() as u64);
+    let rr = sys_read(fd as u64, &mut buf);
     check(b"read eof", rr == 0, rr)?;
-    let wr = sys_write(fd as u64, b"x".as_ptr(), 1);
+    let wr = sys_write(fd as u64, b"x");
     check(b"write eio", wr == EIO, wr)?;
     Ok(())
 }

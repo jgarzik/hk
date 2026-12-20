@@ -86,7 +86,7 @@ fn test_uname() {
 /// sethostname() - set hostname
 fn test_sethostname() {
     let hostname = b"testhost";
-    let ret = sys_sethostname(hostname.as_ptr(), hostname.len() as u64);
+    let ret = sys_sethostname(hostname);
     if ret != 0 {
         print(b"SETHOSTNAME:FAIL: sethostname() returned ");
         print_num(ret);
@@ -112,7 +112,7 @@ fn test_sethostname() {
 /// setdomainname() - set domain name
 fn test_setdomainname() {
     let domain = b"testdomain";
-    let ret = sys_setdomainname(domain.as_ptr(), domain.len() as u64);
+    let ret = sys_setdomainname(domain);
     if ret != 0 {
         print(b"SETDOMAINNAME:FAIL: setdomainname() returned ");
         print_num(ret);
@@ -139,7 +139,7 @@ fn test_setdomainname() {
 fn test_sethostname_einval() {
     // 65 bytes is > 64 (max length)
     let long_name = [b'x'; 65];
-    let ret = sys_sethostname(long_name.as_ptr(), 65);
+    let ret = sys_sethostname(&long_name);
     if ret == -22 {
         // EINVAL
         pass(b"SETHOSTNAME_EINVAL");
@@ -353,7 +353,7 @@ fn test_loadavg() {
         return;
     }
     let mut b = [0u8; 128];
-    let n = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
+    let n = sys_read(fd as u64, &mut b);
     sys_close(fd as u64);
     let b = &b[..n.max(0) as usize];
     let mut i = 0;

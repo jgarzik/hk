@@ -248,8 +248,8 @@ fn veth(_name: &'static [u8]) -> bool {
         if sys_unshare(CLONE_NEWNET) != 0 {
             sys_exit(1);
         }
-        sys_write(up[1] as u64, &b, 1);
-        sys_read(go[0] as u64, &mut b, 1);
+        sys_write(up[1] as u64, &b);
+        sys_read(go[0] as u64, &mut b);
         if !set_up(b"nb1\0", B) {
             sys_exit(1);
         }
@@ -258,11 +258,11 @@ fn veth(_name: &'static [u8]) -> bool {
         sys_listen(l, 8);
         serve(l);
     }
-    sys_read(up[0] as u64, &mut b, 1);
+    sys_read(up[0] as u64, &mut b);
     let made = Nl::open()
         .is_some_and(|mut nl| create_veth_req(&mut nl, b"nb0\0", b"nb1\0", Some(pid as u32)) == 0);
     let ok = made && set_up(b"nb0\0", A);
-    sys_write(go[1] as u64, &b, 1);
+    sys_write(go[1] as u64, &b);
     if ok {
         client([b"veth bulk", b"veth rr"], B, PORT);
     }

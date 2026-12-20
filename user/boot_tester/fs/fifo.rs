@@ -25,9 +25,9 @@
 use crate::harness::report_step;
 use core::ffi::CStr;
 use hk_syscall::{
-    O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY, PollFd, Stat, Timespec, sys_close, sys_exit, sys_fork,
-    sys_lseek, sys_mknod, sys_nanosleep, sys_open, sys_poll, sys_read, sys_stat, sys_unlink,
-    sys_wait4, sys_write,
+    IoIn, IoOut, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY, PollFd, Stat, Timespec, sys_close,
+    sys_exit, sys_fork, sys_lseek, sys_mknod, sys_nanosleep, sys_open, sys_poll, sys_read,
+    sys_stat, sys_unlink, sys_wait4, sys_write,
 };
 
 const PATH: &CStr = c"/fifo_test";
@@ -92,12 +92,12 @@ fn nonblock() {
         return report_step(n, 3);
     }
     let mut buf = [0u8; 16];
-    let ok = sys_write(w as u64, b"hello".as_ptr(), 5) == 5
-        && sys_read(r as u64, buf.as_mut_ptr(), 16) == 5
+    let ok = sys_write(w as u64, b"hello") == 5
+        && sys_read(r as u64, &mut buf) == 5
         && &buf[..5] == b"hello";
     let seek = sys_lseek(r as i32, 0, 0);
     close(w);
-    let eof = sys_read(r as u64, buf.as_mut_ptr(), 16);
+    let eof = sys_read(r as u64, &mut buf);
     close(r);
     let step = if !ok {
         4
@@ -118,7 +118,7 @@ fn blocking() {
         // Blocks until the parent opens for writing
         let r = open(O_RDONLY);
         let mut b = [0u8; 4];
-        let got = sys_read(r as u64, b.as_mut_ptr(), 4);
+        let got = sys_read(r as u64, &mut b);
         sys_exit(if got == 1 && b[0] == b'x' { 0 } else { 1 });
     }
     let ts = Timespec {
@@ -127,7 +127,7 @@ fn blocking() {
     };
     sys_nanosleep(&ts, core::ptr::null_mut());
     let w = open(O_WRONLY);
-    let wrote = sys_write(w as u64, b"x".as_ptr(), 1);
+    let wrote = sys_write(w as u64, b"x");
     let mut st = 0i32;
     sys_wait4(pid, &mut st, 0, 0);
     close(w);
@@ -146,13 +146,13 @@ fn blocking() {
 fn rdwr() {
     let n = b"FIFO_RDWR";
     let fd = open(O_RDWR | O_NONBLOCK);
-    if fd < 0 || sys_write(fd as u64, b"abc".as_ptr(), 3) != 3 {
+    if fd < 0 || sys_write(fd as u64, b"abc") != 3 {
         return report_step(n, 1);
     }
     close(fd);
     let fd = open(O_RDWR | O_NONBLOCK);
     let mut b = [0u8; 4];
-    let r = sys_read(fd as u64, b.as_mut_ptr(), 4);
+    let r = sys_read(fd as u64, &mut b);
     close(fd);
     report_step(n, if r == EAGAIN { 0 } else { 2 });
 }
@@ -201,7 +201,7 @@ fn pollhup_present() {
 }
 
 fn splice() {
-    use hk_syscall::{IoVec, sys_kill, sys_pipe2, sys_preadv2, sys_splice, sys_tee};
+    use hk_syscall::{sys_kill, sys_pipe2, sys_preadv2, sys_splice, sys_tee};
     const EBADF: i64 = -9;
     const RWF_NOWAIT: i32 = 8;
     let n = b"FIFO_SPLICE";
@@ -214,17 +214,17 @@ fn splice() {
     let null = core::ptr::null_mut();
     let mut b = [0u8; 8];
     let mut step = 0;
-    sys_write(f as u64, b"abc".as_ptr(), 3);
+    sys_write(f as u64, b"abc");
     if sys_splice(f as i32, null, p[1], null, 3, 0) != 3
-        || sys_read(p[0] as u64, b.as_mut_ptr(), 8) != 3
+        || sys_read(p[0] as u64, &mut b) != 3
         || &b[..3] != b"abc"
     {
         step = 2;
     }
-    sys_write(p[1] as u64, b"xyz".as_ptr(), 3);
+    sys_write(p[1] as u64, b"xyz");
     if step == 0
         && (sys_tee(p[0], f as i32, 3, 0) != 3
-            || sys_read(f as u64, b.as_mut_ptr(), 8) != 3
+            || sys_read(f as u64, &mut b) != 3
             || &b[..3] != b"xyz")
     {
         step = 3;
@@ -242,11 +242,8 @@ fn splice() {
     if pid == 0 {
         let fd = open(O_RDWR);
         let mut c = [0u8; 4];
-        let iov = IoVec {
-            iov_base: c.as_mut_ptr(),
-            iov_len: 4,
-        };
-        let got = sys_preadv2(fd as i32, &iov, 1, -1, RWF_NOWAIT);
+        let mut iov = [IoOut::new(&mut c)];
+        let got = sys_preadv2(fd as i32, &mut iov, -1, RWF_NOWAIT);
         // EOPNOTSUPP
         sys_exit(if got == -95 { 0 } else { 1 });
     }
@@ -269,7 +266,7 @@ fn splice() {
 }
 
 fn rdonly_inject() {
-    use hk_syscall::{IoVec, sys_sendfile, sys_vmsplice};
+    use hk_syscall::{sys_sendfile, sys_vmsplice};
     const EBADF: i64 = -9;
     const SPLICE_F_NONBLOCK: u32 = 2;
     let n = b"FIFO_RDONLY_INJECT";
@@ -284,13 +281,10 @@ fn rdonly_inject() {
     }
     let sf = sys_sendfile(r as i32, src as i32, core::ptr::null_mut(), 4);
     let data = b"evil";
-    let iov = IoVec {
-        iov_base: data.as_ptr(),
-        iov_len: 4,
-    };
-    sys_vmsplice(r as i32, &iov, 1, SPLICE_F_NONBLOCK);
+    let iov = [IoIn::new(data)];
+    sys_vmsplice(r as i32, &iov, SPLICE_F_NONBLOCK);
     let mut b = [0u8; 16];
-    let got = sys_read(rw as u64, b.as_mut_ptr(), 16);
+    let got = sys_read(rw as u64, &mut b);
     close(src);
     close(r);
     close(rw);

@@ -121,7 +121,7 @@ fn test_poll_subms() {
 fn ready_pipe() -> [i32; 2] {
     let mut p = [0i32; 2];
     sys_pipe2(p.as_mut_ptr(), 0);
-    sys_write(p[1] as u64, b"x".as_ptr(), 1);
+    sys_write(p[1] as u64, b"x");
     p
 }
 
@@ -217,7 +217,7 @@ fn rt_sleeper(rel: i64, step: &dyn Fn() -> i64) -> i64 {
         } else {
             -1
         };
-        sys_write(p[1] as u64, &el as *const i64 as *const u8, 8);
+        sys_write(p[1] as u64, &el);
         sys_exit(0);
     }
     // Let the child block first
@@ -227,7 +227,7 @@ fn rt_sleeper(rel: i64, step: &dyn Fn() -> i64) -> i64 {
         return -2;
     }
     let mut el = -1i64;
-    sys_read(p[0] as u64, &mut el as *mut i64 as *mut u8, 8);
+    sys_read(p[0] as u64, &mut el);
     let mut st = 0;
     sys_wait4(pid, &mut st, 0, 0);
     sys_close(p[0] as u64);

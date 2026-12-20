@@ -1,6 +1,7 @@
 //! aarch64: the syscall instruction, numbers, structures that differ, and
 //! what it has in place of the legacy calls it lacks
 
+use crate::buf::Dst;
 use crate::*;
 use core::ffi::CStr;
 use core::ptr;
@@ -484,8 +485,8 @@ pub fn sys_symlink(target: &CStr, linkpath: &CStr) -> i64 {
 
 /// readlink(pathname, buf, bufsiz) - compatibility wrapper
 #[inline(always)]
-pub fn sys_readlink(pathname: &CStr, buf: *mut u8, bufsiz: u64) -> i64 {
-    sys_readlinkat(AT_FDCWD, pathname, buf, bufsiz)
+pub fn sys_readlink(pathname: &CStr, buf: impl Dst) -> i64 {
+    sys_readlinkat(AT_FDCWD, pathname, buf)
 }
 
 /// link(oldpath, newpath) - compatibility wrapper

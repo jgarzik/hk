@@ -17,8 +17,8 @@ use crate::helpers::{print, println};
 use crate::mm::fork_mm::{join, spawn_thread};
 use core::sync::atomic::{AtomicI64, Ordering};
 use hk_syscall::{
-    IoVec, sys_close, sys_exit, sys_fork, sys_pause, sys_pipe2, sys_prctl, sys_process_vm_readv,
-    sys_ptrace, sys_read, sys_setresgid, sys_setresuid, sys_wait4, sys_write,
+    IoOut, Remote, sys_close, sys_exit, sys_fork, sys_pause, sys_pipe2, sys_prctl,
+    sys_process_vm_readv, sys_ptrace, sys_read, sys_setresgid, sys_setresuid, sys_wait4, sys_write,
 };
 
 const PTRACE_ATTACH: i64 = 16;
@@ -48,7 +48,7 @@ fn kcmp_pidfd_perm() {
     if target == 0 {
         sys_close(p[1] as u64);
         let mut c = [0u8; 1];
-        sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+        sys_read(p[0] as u64, &mut c);
         sys_exit(0);
     }
     let prober = sys_fork();
@@ -160,13 +160,13 @@ fn target(uid: u32, dumpable: u64) -> i64 {
     if pid == 0 {
         drop_to(uid);
         sys_prctl(PR_SET_DUMPABLE, dumpable, 0, 0, 0);
-        sys_write(ready[1] as u64, b"x".as_ptr(), 1);
+        sys_write(ready[1] as u64, b"x");
         loop {
             sys_pause();
         }
     }
     let mut b = [0u8; 1];
-    sys_read(ready[0] as u64, b.as_mut_ptr(), 1);
+    sys_read(ready[0] as u64, &mut b);
     sys_close(ready[0] as u64);
     sys_close(ready[1] as u64);
     pid
@@ -195,15 +195,12 @@ fn other_uid() -> i32 {
 /// are EPERM, 2/3 if they disagree
 fn attempt(pid: i64) -> u64 {
     let mut buf = [0u8; 8];
-    let local = IoVec {
-        iov_base: buf.as_mut_ptr(),
-        iov_len: 8,
-    };
-    let remote = IoVec {
-        iov_base: SECRET.as_ptr(),
-        iov_len: 8,
-    };
-    let vm = sys_process_vm_readv(pid as i32, &local, 1, &remote, 1, 0);
+    let mut local = [IoOut::new(&mut buf)];
+    let remote = [Remote {
+        addr: SECRET.as_ptr() as u64,
+        len: 8,
+    }];
+    let vm = sys_process_vm_readv(pid as i32, &mut local, &remote, 0);
     let at = sys_ptrace(PTRACE_ATTACH, pid, 0, 0);
     if at == 0 {
         sys_ptrace(PTRACE_DETACH, pid, 0, 0);

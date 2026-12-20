@@ -8,8 +8,8 @@
 use crate::harness::pass;
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    sys_close, sys_exit, sys_fork, sys_geteuid, sys_open, sys_read, sys_setresuid, sys_setuid,
-    sys_wait4,
+    Span, sys_close, sys_exit, sys_fork, sys_geteuid, sys_open, sys_read, sys_setresuid,
+    sys_setuid, sys_wait4,
 };
 
 const EFAULT: i64 = 14;
@@ -52,7 +52,8 @@ fn test_gs_load_keeps_creds() {
             sys_exit(4);
         }
         load_gs_user_ds();
-        if sys_read(fd as u64, UNMAPPED as *mut u8, 16) != -EFAULT {
+        // SAFETY: nothing is mapped there: the kernel refuses it
+        if sys_read(fd as u64, unsafe { Span::new(UNMAPPED as *mut u8, 16) }) != -EFAULT {
             sys_exit(5);
         }
         sys_close(fd as u64);

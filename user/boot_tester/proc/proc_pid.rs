@@ -147,7 +147,7 @@ fn slurp(path: &CStr, buf: &mut [u8]) -> i64 {
     }
     let mut len = 0;
     while len < buf.len() {
-        let n = sys_read(fd as u64, buf[len..].as_mut_ptr(), (buf.len() - len) as u64);
+        let n = sys_read(fd as u64, &mut buf[len..]);
         if n < 0 {
             sys_close(fd as u64);
             return n;
@@ -315,7 +315,7 @@ fn spawn_sleeper(uid: Option<u32>) -> i64 {
         sys_exit(99);
     }
     let mut b = [0u8; 1];
-    sys_read(p[0] as u64, b.as_mut_ptr(), 1);
+    sys_read(p[0] as u64, &mut b);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
     pid

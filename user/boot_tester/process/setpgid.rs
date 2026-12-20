@@ -75,7 +75,7 @@ fn child() {
         // Not our child: the parent
         let other = sys_setpgid(sys_getppid() as u64, sys_getppid() as u64);
         let mut c = [0u8; 1];
-        sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+        sys_read(p[0] as u64, &mut c);
         sys_exit(if other == ESRCH { 0 } else { 1 });
     }
     sys_close(p[0] as u64);
@@ -111,7 +111,7 @@ fn child_exec() {
     sys_close(p[1] as u64);
     // EOF once the exec closed the write end
     let mut c = [0u8; 1];
-    let eof = sys_read(p[0] as u64, c.as_mut_ptr(), 1);
+    let eof = sys_read(p[0] as u64, &mut c);
     sys_close(p[0] as u64);
     let r = sys_setpgid(pid as u64, pid as u64);
     sys_kill(pid, 9);

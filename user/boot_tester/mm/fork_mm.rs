@@ -88,13 +88,13 @@ use crate::harness::report_code;
 use crate::helpers::{host_mode, print, print_num, println};
 use crate::mm::mm_life::meminfo;
 use hk_syscall::{
-    IPC_CREAT, IPC_PRIVATE, IPC_RMID, IPC_STAT, IoVec, MADV_DONTFORK, MADV_DONTNEED, MADV_REMOVE,
-    MADV_WIPEONFORK, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_MAYMOVE, O_CREAT, O_RDONLY,
-    O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE, Timespec, sys_close, sys_exit, sys_fork, sys_ftruncate,
-    sys_madvise, sys_mmap, sys_mprotect, sys_mremap, sys_munmap, sys_nanosleep, sys_open, sys_pipe,
-    sys_pread64, sys_process_vm_readv, sys_process_vm_writev, sys_pwrite64, sys_read,
-    sys_sched_yield, sys_setresuid, sys_shmat, sys_shmctl, sys_shmdt, sys_shmget, sys_unlink,
-    sys_wait4, sys_write,
+    IPC_CREAT, IPC_PRIVATE, IPC_RMID, IPC_STAT, IoIn, IoOut, MADV_DONTFORK, MADV_DONTNEED,
+    MADV_REMOVE, MADV_WIPEONFORK, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_MAYMOVE, O_CREAT,
+    O_RDONLY, O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE, Remote, Span, Timespec, sys_close, sys_exit,
+    sys_fork, sys_ftruncate, sys_madvise, sys_mmap, sys_mprotect, sys_mremap, sys_munmap,
+    sys_nanosleep, sys_open, sys_pipe, sys_pread64, sys_process_vm_readv, sys_process_vm_writev,
+    sys_pwrite64, sys_read, sys_sched_yield, sys_setresuid, sys_shmat, sys_shmctl, sys_shmdt,
+    sys_shmget, sys_unlink, sys_wait4, sys_write,
 };
 
 const MADV_HUGEPAGE: i32 = 14;
@@ -158,12 +158,12 @@ fn pipe() -> (u64, u64) {
 }
 
 fn send(fd: u64) {
-    sys_write(fd, b"x".as_ptr(), 1);
+    sys_write(fd, b"x");
 }
 
 fn recv(fd: u64) {
     let mut b = 0u8;
-    sys_read(fd, &mut b, 1);
+    sys_read(fd, &mut b);
 }
 
 /// Reap `pid`: its exit code, 0x100 + signal if killed, -1 on error
@@ -362,15 +362,15 @@ fn private_sees_write() -> i64 {
             return 1;
         }
         let v = PARENT;
-        sys_pwrite64(fd, (&v as *const u64).cast(), 8, 8);
+        sys_pwrite64(fd, &v, 8);
         if get(p + 8) != PARENT {
             return 2;
         }
         put(p + 16, BEFORE);
         let w = 0x5555u64;
-        sys_pwrite64(fd, (&w as *const u64).cast(), 8, 8);
+        sys_pwrite64(fd, &w, 8);
         let mut f = 0u64;
-        sys_pread64(fd, (&mut f as *mut u64).cast(), 8, 16);
+        sys_pread64(fd, &mut f, 16);
         if get(p + 8) != PARENT || f != 0 { 3 } else { 0 }
     })();
     unmap_file(fd, p, 2 * PAGE);
@@ -432,12 +432,12 @@ fn trunc_shared(fd: i32, p: u64) -> i64 {
 fn file_coherent(fd: i32, p: u64) -> i64 {
     put(p + 16, BEFORE);
     let mut v = 0u64;
-    sys_pread64(fd, (&mut v as *mut u64).cast(), 8, 16);
+    sys_pread64(fd, &mut v, 16);
     if v != BEFORE {
         return 1;
     }
     let w = PARENT;
-    sys_pwrite64(fd, (&w as *const u64).cast(), 8, PAGE as i64 + 24);
+    sys_pwrite64(fd, &w, PAGE as i64 + 24);
     if get(p + PAGE + 24) != PARENT {
         return 2;
     }
@@ -483,7 +483,7 @@ fn file_private_rdonly() -> i64 {
         } else {
             put(pv as u64 + 40, CHILD);
             let mut v = 0u64;
-            sys_pread64(fd, (&mut v as *mut u64).cast(), 8, 40);
+            sys_pread64(fd, &mut v, 40);
             if v != BEFORE || get(sh as u64 + 40) != BEFORE {
                 code = 4;
             }
@@ -672,15 +672,13 @@ fn remote_write_cow() {
             sys_exit(if get(p + 8) == CHILD { 0 } else { 1 });
         }
         let v = CHILD;
-        let local = IoVec {
-            iov_base: (&v as *const u64).cast(),
-            iov_len: 8,
-        };
-        let remote = IoVec {
-            iov_base: (p + 8) as *const u8,
-            iov_len: 8,
-        };
-        let n = sys_process_vm_writev(pid as i32, &local, 1, &remote, 1, 0);
+        let local = [IoIn::new(&v)];
+        let remote = [Remote {
+            addr: p + 8,
+            len: 8,
+        }];
+        // SAFETY: the memory of a child, not shared with it
+        let n = unsafe { sys_process_vm_writev(pid as i32, &local, &remote, 0) };
         send(from_parent);
         let r = reap(pid);
         sys_close(to_child);
@@ -714,10 +712,7 @@ fn parked_child(prot: u32, flags: u32) -> (i64, u64, u64) {
 
 fn remote_write_perm() {
     let v = CHILD;
-    let local = IoVec {
-        iov_base: (&v as *const u64).cast(),
-        iov_len: 8,
-    };
+    let local = [IoIn::new(&v)];
     // Another user's process: EPERM
     let (pid, p, rel) = parked_child(RW, MAP_PRIVATE);
     let w = sys_fork();
@@ -725,11 +720,9 @@ fn remote_write_perm() {
         if sys_setresuid(65534, 65534, 65534) != 0 {
             sys_exit(9);
         }
-        let remote = IoVec {
-            iov_base: p as *const u8,
-            iov_len: 8,
-        };
-        let n = sys_process_vm_writev(pid as i32, &local, 1, &remote, 1, 0);
+        let remote = [Remote { addr: p, len: 8 }];
+        // SAFETY: the memory of a child, not shared with it
+        let n = unsafe { sys_process_vm_writev(pid as i32, &local, &remote, 0) };
         sys_exit(if n == -1 { 0 } else { 1 });
     }
     let r = reap(w);
@@ -743,11 +736,9 @@ fn remote_write_perm() {
     );
     // A read-only shared mapping: EFAULT
     let (pid, p, rel) = parked_child(PROT_READ, MAP_SHARED);
-    let remote = IoVec {
-        iov_base: p as *const u8,
-        iov_len: 8,
-    };
-    let n = sys_process_vm_writev(pid as i32, &local, 1, &remote, 1, 0);
+    let remote = [Remote { addr: p, len: 8 }];
+    // SAFETY: the memory of a child, not shared with it
+    let n = unsafe { sys_process_vm_writev(pid as i32, &local, &remote, 0) };
     send(rel);
     sys_close(rel);
     let r2 = reap(pid);
@@ -767,19 +758,13 @@ fn remote_bounds() {
     // Mapped here only after the fork: unmapped in the child
     let hole = map(PAGE, MAP_PRIVATE);
     let mut buf = [0u8; 16];
-    let local = IoVec {
-        iov_base: buf.as_mut_ptr(),
-        iov_len: 16,
-    };
-    let rw = |addr: u64, write: bool| -> i64 {
-        let remote = IoVec {
-            iov_base: addr as *const u8,
-            iov_len: 16,
-        };
+    let mut rw = |addr: u64, write: bool| -> i64 {
+        let remote = [Remote { addr, len: 16 }];
         if write {
-            sys_process_vm_writev(pid as i32, &local, 1, &remote, 1, 0)
+            // SAFETY: the memory of a child, not shared with it
+            unsafe { sys_process_vm_writev(pid as i32, &[IoIn::new(&buf)], &remote, 0) }
         } else {
-            sys_process_vm_readv(pid as i32, &local, 1, &remote, 1, 0)
+            sys_process_vm_readv(pid as i32, &mut [IoOut::new(&mut buf)], &remote, 0)
         }
     };
     let mut code = 0;
@@ -808,24 +793,19 @@ fn remote_bounds() {
         sys_exit(if ok { 0 } else { 1 });
     }
     let mut got = [0u8; 16];
-    let lg = IoVec {
-        iov_base: got.as_mut_ptr(),
-        iov_len: 16,
-    };
-    let rem = IoVec {
-        iov_base: (q + PAGE - 8) as *const u8,
-        iov_len: 16,
-    };
-    let n = sys_process_vm_readv(pid2 as i32, &lg, 1, &rem, 1, 0);
+    let mut lg = [IoOut::new(&mut got)];
+    let rem = [Remote {
+        addr: q + PAGE - 8,
+        len: 16,
+    }];
+    let n = sys_process_vm_readv(pid2 as i32, &mut lg, &rem, 0);
     if code == 0 && (n != 16 || (0..16).any(|i| got[i] != i as u8 + 1)) {
         code = 10;
     }
     let put16: [u8; 16] = core::array::from_fn(|i| 0x40 + i as u8);
-    let lp = IoVec {
-        iov_base: put16.as_ptr(),
-        iov_len: 16,
-    };
-    if code == 0 && sys_process_vm_writev(pid2 as i32, &lp, 1, &rem, 1, 0) != 16 {
+    let lp = [IoIn::new(&put16)];
+    // SAFETY: the memory of a child, not shared with it
+    if code == 0 && unsafe { sys_process_vm_writev(pid2 as i32, &lp, &rem, 0) } != 16 {
         code = 11;
     }
     send(from_parent);
@@ -1014,12 +994,12 @@ fn shm_rmid_exit() {
         }
         let ok = meminfo(b"MemFree:") < before - (SIZE as i64 >> 10) + tol;
         sys_shmctl(id, IPC_RMID, 0);
-        sys_write(from_child, (&id as *const i32).cast(), 4);
+        sys_write(from_child, &id);
         // Exit still attached: the exit's detach destroys it
         sys_exit(if ok { 0 } else { 2 });
     }
     let mut id = -1i32;
-    sys_read(to_parent, (&mut id as *mut i32).cast(), 4);
+    sys_read(to_parent, &mut id);
     let mut code = reap(pid);
     if code == 0 && nattch(id) != -22 {
         code = 3;
@@ -1476,14 +1456,14 @@ fn trunc_round(fd: i32, p: u64, round: u64, pipe: [i32; 2]) -> i64 {
     let pid = sys_fork();
     if pid == 0 {
         let mut b = [0u8; 1];
-        sys_read(pipe[0] as u64, b.as_mut_ptr(), 1);
+        sys_read(pipe[0] as u64, &mut b);
         get(p + PAGE + 8);
         sys_exit(0);
     }
     while TRUNC_DONE.load(Ordering::Acquire) != round {
         core::hint::spin_loop();
     }
-    sys_write(pipe[1] as u64, b"x".as_ptr(), 1);
+    sys_write(pipe[1] as u64, b"x");
     let r = reap(pid);
     if r == 0x100 + SIGBUS {
         0
@@ -1632,7 +1612,11 @@ fn writable_pages(base: u64) -> i64 {
     for pg in 0..MP_PAGES {
         // On EFAULT the byte stays in the pipe (at most MP_PAGES pile up)
         send(w);
-        if sys_read(r, (base + pg * PAGE + 8) as *mut u8, 1) != -14 {
+        // SAFETY: a read-only page, which the kernel refuses to write
+        if sys_read(r, unsafe {
+            Span::new((base + pg * PAGE + 8) as *mut u8, 1)
+        }) != -14
+        {
             bad += 1;
         }
     }

@@ -38,7 +38,7 @@ enum Want {
 pub fn run_tests() {
     // An executable file that is not ELF, for ELF_EXEC_BAD_INTERP
     let fd = sys_open(BAD_INTERP, O_WRONLY | O_CREAT | O_TRUNC, 0o755);
-    sys_write(fd as u64, [b'x'; 128].as_ptr(), 128);
+    sys_write(fd as u64, &[b'x'; 128]);
     sys_close(fd as u64);
     // Interpreters that cannot be placed
     write_interp(HUGE_INTERP, |f| {
@@ -129,12 +129,11 @@ fn large_files() {
 fn check_big(name: &[u8], head: &[u8], want: Want) {
     static ZERO: [u8; 65536] = [0; 65536];
     let fd = sys_open(PATH, O_WRONLY | O_CREAT | O_TRUNC, 0o755);
-    let mut ok =
-        fd >= 0 && sys_write(fd as u64, head.as_ptr(), head.len() as u64) == head.len() as i64;
+    let mut ok = fd >= 0 && sys_write(fd as u64, head) == head.len() as i64;
     let mut left = BIG - head.len();
     while ok && left > 0 {
         let n = left.min(ZERO.len());
-        ok = sys_write(fd as u64, ZERO.as_ptr(), n as u64) == n as i64;
+        ok = sys_write(fd as u64, &ZERO[..n]) == n as i64;
         left -= n;
     }
     if fd >= 0 {
@@ -217,7 +216,7 @@ fn write_interp(path: &CStr, mutate: fn(&mut [u8])) {
     valid(&mut f);
     mutate(&mut f);
     let fd = sys_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o755);
-    sys_write(fd as u64, f.as_ptr(), LEN as u64);
+    sys_write(fd as u64, &f);
     sys_close(fd as u64);
 }
 
@@ -243,7 +242,7 @@ fn with_interp(f: &mut [u8], path: &CStr) -> usize {
 /// Write `img` as an executable, exec it in a child and compare
 fn check(name: &[u8], img: &[u8], want: Want) {
     let fd = sys_open(PATH, O_WRONLY | O_CREAT | O_TRUNC, 0o755);
-    if fd < 0 || sys_write(fd as u64, img.as_ptr(), img.len() as u64) != img.len() as i64 {
+    if fd < 0 || sys_write(fd as u64, img) != img.len() as i64 {
         print(name);
         println(b":FAIL write");
         return;

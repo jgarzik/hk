@@ -10,12 +10,12 @@
 use crate::harness::pass;
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    FdSet, GETALL, GETVAL, IPC_CREAT, IPC_PRIVATE, IPC_RMID, IPC_STAT, IoVec, O_NONBLOCK, O_RDONLY,
-    POLLIN, POLLNVAL, POLLOUT, PollFd, SETALL, SETVAL, Sembuf, Semid64Ds, Timespec, Timeval,
-    sys_clock_gettime, sys_close, sys_msgctl, sys_msgget, sys_msgrcv, sys_msgsnd, sys_open,
-    sys_pipe, sys_pipe2, sys_poll, sys_read, sys_select, sys_semctl, sys_semget, sys_semop,
-    sys_semtimedop, sys_sendfile, sys_shmat, sys_shmctl, sys_shmdt, sys_shmget, sys_splice,
-    sys_tee, sys_vmsplice, sys_write,
+    FdSet, GETALL, GETVAL, IPC_CREAT, IPC_PRIVATE, IPC_RMID, IPC_STAT, IoIn, IoOut, O_NONBLOCK,
+    O_RDONLY, POLLIN, POLLNVAL, POLLOUT, PollFd, SETALL, SETVAL, Sembuf, Semid64Ds, Span, Timespec,
+    Timeval, sys_clock_gettime, sys_close, sys_msgctl, sys_msgget, sys_msgrcv, sys_msgsnd,
+    sys_open, sys_pipe, sys_pipe2, sys_poll, sys_read, sys_select, sys_semctl, sys_semget,
+    sys_semop, sys_semtimedop, sys_sendfile, sys_shmat, sys_shmctl, sys_shmdt, sys_shmget,
+    sys_splice, sys_tee, sys_vmsplice, sys_vmsplice_read, sys_write,
 };
 use hk_syscall::{O_CREAT, O_RDWR, O_TRUNC, sys_pread64, sys_unlink};
 
@@ -110,7 +110,7 @@ fn test_pipe_read_write() {
 
     // Write "hello" to the pipe
     let msg = b"hello";
-    let written = sys_write(write_fd as u64, msg.as_ptr(), msg.len() as u64);
+    let written = sys_write(write_fd as u64, msg);
 
     print(b"write() returned ");
     print_num(written);
@@ -124,7 +124,7 @@ fn test_pipe_read_write() {
 
     // Read it back
     let mut buf: [u8; 16] = [0; 16];
-    let read_bytes = sys_read(read_fd as u64, buf.as_mut_ptr(), 16);
+    let read_bytes = sys_read(read_fd as u64, &mut buf);
 
     print(b"read() returned ");
     print_num(read_bytes);
@@ -161,10 +161,11 @@ fn test_pipe_read_edges() {
     }
     let (r, w) = (fds[0] as u64, fds[1] as u64);
     let mut buf = [0u8; 8];
-    let zero = sys_read(r, buf.as_mut_ptr(), 0);
-    let wrote = sys_write(w, b"abc".as_ptr(), 3);
-    let fault = sys_read(r, 8 as *mut u8, 3);
-    let got = sys_read(r, buf.as_mut_ptr(), 8);
+    let zero = sys_read(r, &mut buf[..0]);
+    let wrote = sys_write(w, b"abc");
+    // SAFETY: nothing is mapped there: the kernel refuses it
+    let fault = sys_read(r, unsafe { Span::new(8 as *mut u8, 3) });
+    let got = sys_read(r, &mut buf);
     sys_close(r);
     sys_close(w);
     print(b"zero-read=");
@@ -195,7 +196,7 @@ fn test_poll_data_ready() {
 
     // Write data to pipe
     let msg = b"x";
-    sys_write(write_fd as u64, msg.as_ptr(), 1);
+    sys_write(write_fd as u64, &msg[..1]);
 
     // Poll for read readiness with timeout 0 (immediate)
     let mut fds = [PollFd::new(read_fd, POLLIN)];
@@ -315,7 +316,7 @@ fn test_select_data_ready() {
 
     // Write data to pipe
     let msg = b"x";
-    sys_write(write_fd as u64, msg.as_ptr(), 1);
+    sys_write(write_fd as u64, &msg[..1]);
 
     // Set up fd_set for read_fd
     let mut readfds = FdSet::new();
@@ -797,7 +798,7 @@ fn test_splice_pipe_to_pipe() {
 
     // Write data to source pipe
     let msg = b"splice!";
-    let written = sys_write(src_pipe[1] as u64, msg.as_ptr(), msg.len() as u64);
+    let written = sys_write(src_pipe[1] as u64, msg);
     if written != msg.len() as i64 {
         sys_close(src_pipe[0] as u64);
         sys_close(src_pipe[1] as u64);
@@ -823,7 +824,7 @@ fn test_splice_pipe_to_pipe() {
     if spliced == msg.len() as i64 {
         // Read from destination and verify
         let mut buf = [0u8; 16];
-        let read = sys_read(dst_pipe[0] as u64, buf.as_mut_ptr(), 16);
+        let read = sys_read(dst_pipe[0] as u64, &mut buf);
         if read == msg.len() as i64 && &buf[..msg.len()] == msg {
             println(b" SPLICE_P2P:OK");
         } else {
@@ -847,16 +848,16 @@ fn test_splice_pipe_to_pipe() {
 fn test_splice_provenance() {
     let path = c"/tmp/splice_prov";
     let f = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
-    sys_write(f as u64, [b'A'; 64].as_ptr(), 64);
+    sys_write(f as u64, &[b'A'; 64]);
     let mut p = [0i32; 2];
     sys_pipe(p.as_mut_ptr());
     let mut off: i64 = 0;
     let s = sys_splice(f, &mut off, p[1], core::ptr::null_mut(), 8, 0);
-    let w = sys_write(p[1] as u64, b"XXXXXXXX".as_ptr(), 8);
+    let w = sys_write(p[1] as u64, b"XXXXXXXX");
     let mut b = [0u8; 64];
-    let r = sys_pread64(f, b.as_mut_ptr(), 64, 0);
+    let r = sys_pread64(f, &mut b, 0);
     let mut q = [0u8; 16];
-    let n = sys_read(p[0] as u64, q.as_mut_ptr(), 16);
+    let n = sys_read(p[0] as u64, &mut q);
     for fd in [f, p[0], p[1]] {
         sys_close(fd as u64);
     }
@@ -921,7 +922,7 @@ fn test_tee_pipe_to_pipe() {
 
     // Write data to source pipe
     let msg = b"tee!";
-    let written = sys_write(src_pipe[1] as u64, msg.as_ptr(), msg.len() as u64);
+    let written = sys_write(src_pipe[1] as u64, msg);
     if written != msg.len() as i64 {
         sys_close(src_pipe[0] as u64);
         sys_close(src_pipe[1] as u64);
@@ -940,11 +941,11 @@ fn test_tee_pipe_to_pipe() {
     if teed == msg.len() as i64 {
         // Read from destination
         let mut buf = [0u8; 16];
-        let read = sys_read(dst_pipe[0] as u64, buf.as_mut_ptr(), 16);
+        let read = sys_read(dst_pipe[0] as u64, &mut buf);
 
         // Also verify source still has data (tee doesn't consume)
         let mut src_buf = [0u8; 16];
-        let src_read = sys_read(src_pipe[0] as u64, src_buf.as_mut_ptr(), 16);
+        let src_read = sys_read(src_pipe[0] as u64, &mut src_buf);
 
         if read == msg.len() as i64 && src_read == msg.len() as i64 {
             println(b" TEE_P2P:OK");
@@ -972,7 +973,7 @@ fn test_tee_invalid_same_pipe() {
 
     // Write some data
     let msg = b"x";
-    sys_write(pipefd[1] as u64, msg.as_ptr(), 1);
+    sys_write(pipefd[1] as u64, &msg[..1]);
 
     // Tee to same pipe should fail
     let ret = sys_tee(pipefd[0], pipefd[1], 1, 0);
@@ -1001,13 +1002,10 @@ fn test_vmsplice_to_pipe() {
 
     // Prepare user buffer
     let msg = b"vmsplice!";
-    let iov = IoVec {
-        iov_base: msg.as_ptr(),
-        iov_len: msg.len(),
-    };
+    let iov = [IoIn::new(msg)];
 
     // vmsplice user memory into pipe
-    let spliced = sys_vmsplice(pipefd[1], &iov as *const IoVec, 1, 0);
+    let spliced = sys_vmsplice(pipefd[1], &iov, 0);
 
     print(b"vmsplice() returned ");
     print_num(spliced);
@@ -1015,7 +1013,7 @@ fn test_vmsplice_to_pipe() {
     if spliced == msg.len() as i64 {
         // Read from pipe and verify
         let mut buf = [0u8; 16];
-        let read = sys_read(pipefd[0] as u64, buf.as_mut_ptr(), 16);
+        let read = sys_read(pipefd[0] as u64, &mut buf);
         if read == msg.len() as i64 && &buf[..msg.len()] == msg {
             println(b" VMSPLICE:OK");
         } else {
@@ -1044,23 +1042,31 @@ fn test_vmsplice_from_pipe() {
         return;
     }
     let mut buf = [0u8; 16];
-    let iov = IoVec {
-        iov_base: buf.as_mut_ptr(),
-        iov_len: buf.len(),
-    };
-    sys_write(p[1] as u64, b"hello".as_ptr(), 5);
-    t.eq(b"read", sys_vmsplice(p[0], &iov, 1, 0), 5);
+    sys_write(p[1] as u64, b"hello");
+    t.eq(
+        b"read",
+        sys_vmsplice_read(p[0], &mut [IoOut::new(&mut buf)], 0),
+        5,
+    );
     t.ok(b"data", &buf[..5] == b"hello", 0);
     t.eq(
         b"empty",
-        sys_vmsplice(p[0], &iov, 1, SPLICE_F_NONBLOCK),
+        sys_vmsplice_read(p[0], &mut [IoOut::new(&mut buf)], SPLICE_F_NONBLOCK),
         EAGAIN,
     );
     sys_close(p[1] as u64);
-    t.eq(b"eof", sys_vmsplice(p[0], &iov, 1, 0), 0);
+    t.eq(
+        b"eof",
+        sys_vmsplice_read(p[0], &mut [IoOut::new(&mut buf)], 0),
+        0,
+    );
     sys_close(p[0] as u64);
     let f = sys_open(c"/test.txt", hk_syscall::O_RDONLY, 0);
-    t.eq(b"not a pipe", sys_vmsplice(f as i32, &iov, 1, 0), EBADF);
+    t.eq(
+        b"not a pipe",
+        sys_vmsplice_read(f as i32, &mut [IoOut::new(&mut buf)], 0),
+        EBADF,
+    );
     sys_close(f as u64);
     t.done();
 }
@@ -1093,7 +1099,7 @@ fn test_sendfile_to_pipe() {
     if sent > 0 {
         // Read from pipe and verify
         let mut buf = [0u8; 32];
-        let read = sys_read(pipefd[0] as u64, buf.as_mut_ptr(), 32);
+        let read = sys_read(pipefd[0] as u64, &mut buf);
         if read == sent {
             println(b" SENDFILE_PIPE:OK");
         } else {
@@ -1129,7 +1135,7 @@ fn test_sendfile_invalid_pipe_input() {
     }
 
     // Write some data to source pipe
-    sys_write(pipefd[1] as u64, b"x".as_ptr(), 1);
+    sys_write(pipefd[1] as u64, b"x");
 
     // sendfile with pipe as input should return EINVAL
     let ret = sys_sendfile(dst_pipe[1], pipefd[0], core::ptr::null_mut(), 1);

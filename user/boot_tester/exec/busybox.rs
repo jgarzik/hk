@@ -124,7 +124,7 @@ pub fn spawn_prog(prog: Prog, args: &[&CStr], stdin: &[u8]) -> Option<Child> {
     // exits on its peer's EOF, and a child that saw the EOF first
     // would never send its input
     if !stdin.is_empty() {
-        sys_write(inp[1] as u64, stdin.as_ptr(), stdin.len() as u64);
+        sys_write(inp[1] as u64, stdin);
     }
     sys_close(inp[1] as u64);
     let pid = sys_fork();
@@ -198,9 +198,9 @@ fn collect(r: &mut Run, fd: i32, pid: i64, timeout_ms: i64) -> bool {
         }
         let room = OUT_MAX - r.len;
         let n = if room > 0 {
-            sys_read(fd as u64, r.out[r.len..].as_mut_ptr(), room as u64)
+            sys_read(fd as u64, &mut r.out[r.len..][..room])
         } else {
-            sys_read(fd as u64, scratch.as_mut_ptr(), scratch.len() as u64)
+            sys_read(fd as u64, &mut scratch)
         };
         if n <= 0 {
             return false;
@@ -418,7 +418,7 @@ fn replies(fd: i32) -> Replies {
     let mut r = Replies::default();
     let mut b = [0u8; 1024];
     loop {
-        let n = sys_read(fd as u64, b.as_mut_ptr(), b.len() as u64);
+        let n = sys_read(fd as u64, &mut b);
         if n < 28 {
             return r;
         }

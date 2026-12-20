@@ -234,23 +234,23 @@ fn subreaper_thread() -> i32 {
         if gc == 0 {
             // Once the middle process is gone, report the new parent
             let mut c = [0u8; 1];
-            sys_read(go[0] as u64, c.as_mut_ptr(), 1);
+            sys_read(go[0] as u64, &mut c);
             let v = [sys_getppid()];
-            sys_write(p[1] as u64, v.as_ptr() as *const u8, 8);
+            sys_write(p[1] as u64, &v);
             sys_exit(7);
         }
         // Not inherited (Linux copy_signal: is_child_subreaper is not)
         let v = [gc, i64::from(subreaper())];
-        sys_write(p[1] as u64, v.as_ptr() as *const u8, 16);
+        sys_write(p[1] as u64, &v);
         sys_exit(0);
     }
     let mut v = [0i64; 2];
-    sys_read(p[0] as u64, v.as_mut_ptr() as *mut u8, 16);
+    sys_read(p[0] as u64, &mut v);
     let mut st = 0;
     sys_wait4(child, &mut st, 0, 0);
-    sys_write(go[1] as u64, b"g".as_ptr(), 1);
+    sys_write(go[1] as u64, b"g");
     let mut ppid = [0i64; 1];
-    let n = sys_read(p[0] as u64, ppid.as_mut_ptr() as *mut u8, 8);
+    let n = sys_read(p[0] as u64, &mut ppid);
     let w = sys_wait4(v[0], &mut st, 0, 0);
     for fd in [p[0], p[1], go[0], go[1]] {
         sys_close(fd as u64);

@@ -120,12 +120,12 @@ fn v3_bytes(effective: bool, perm: u32, inh: u32, rootid: u32) -> [u8; 24] {
 
 fn set_fcap_v2(path: &CStr, effective: bool, perm: u32, inh: u32) -> i64 {
     let b = v2_bytes(effective, perm, inh);
-    sys_setxattr(path, XATTR_CAPS, b.as_ptr(), b.len(), 0)
+    sys_setxattr(path, XATTR_CAPS, &b, 0)
 }
 
 fn set_fcap_v3(path: &CStr, effective: bool, perm: u32, inh: u32, rootid: u32) -> i64 {
     let b = v3_bytes(effective, perm, inh, rootid);
-    sys_setxattr(path, XATTR_CAPS, b.as_ptr(), b.len(), 0)
+    sys_setxattr(path, XATTR_CAPS, &b, 0)
 }
 
 fn wait_exit(pid: i64) -> i32 {
@@ -187,20 +187,20 @@ fn test_xattr_perm() -> i32 {
 
     // Malformed security.capability -> EINVAL (even as root)
     let bad = [0u8; 8];
-    if sys_setxattr(XATTR_FILE, XATTR_CAPS, bad.as_ptr(), bad.len(), 0) != EINVAL {
+    if sys_setxattr(XATTR_FILE, XATTR_CAPS, &bad, 0) != EINVAL {
         return 2;
     }
     // v1 (12 bytes) is rejected on setxattr -> EINVAL
     let mut v1 = [0u8; 12];
     v1[0..4].copy_from_slice(&0x0100_0001u32.to_le_bytes());
-    if sys_setxattr(XATTR_FILE, XATTR_CAPS, v1.as_ptr(), v1.len(), 0) != EINVAL {
+    if sys_setxattr(XATTR_FILE, XATTR_CAPS, &v1, 0) != EINVAL {
         return 3;
     }
     // Root can set security.test and trusted.test on tmpfs
-    if sys_setxattr(XATTR_FILE, c"security.test", b"ok".as_ptr(), 2, 0) != 0 {
+    if sys_setxattr(XATTR_FILE, c"security.test", b"ok", 0) != 0 {
         return 4;
     }
-    if sys_setxattr(XATTR_FILE, c"trusted.test", b"secret".as_ptr(), 6, 0) != 0 {
+    if sys_setxattr(XATTR_FILE, c"trusted.test", b"secret", 0) != 0 {
         return 5;
     }
     if set_fcap_v2(XATTR_FILE, true, CAP_NET_RAW_BIT, 0) != 0 {
@@ -208,7 +208,7 @@ fn test_xattr_perm() -> i32 {
     }
     // Root listxattr sees both security.test and trusted.test
     let mut list = [0u8; 256];
-    let n = sys_listxattr(XATTR_FILE, list.as_mut_ptr(), list.len());
+    let n = sys_listxattr(XATTR_FILE, &mut list);
     if n <= 0
         || !contains_name(&list[..n as usize], b"security.test")
         || !contains_name(&list[..n as usize], b"trusted.test")
@@ -230,26 +230,26 @@ fn test_xattr_perm() -> i32 {
             sys_exit(12);
         }
         // Unprivileged set of security.test / trusted.test -> EPERM
-        if sys_setxattr(XATTR_FILE, c"security.test", b"no".as_ptr(), 2, 0) != EPERM {
+        if sys_setxattr(XATTR_FILE, c"security.test", b"no", 0) != EPERM {
             sys_exit(13);
         }
-        if sys_setxattr(XATTR_FILE, c"trusted.test", b"no".as_ptr(), 2, 0) != EPERM {
+        if sys_setxattr(XATTR_FILE, c"trusted.test", b"no", 0) != EPERM {
             sys_exit(14);
         }
         // Unprivileged can read security.test and security.capability,
         // gets ENODATA for trusted.test, and listxattr omits trusted.test
         let mut val = [0u8; 32];
-        if sys_getxattr(XATTR_FILE, c"security.test", val.as_mut_ptr(), val.len()) != 2 {
+        if sys_getxattr(XATTR_FILE, c"security.test", &mut val) != 2 {
             sys_exit(15);
         }
-        if sys_getxattr(XATTR_FILE, XATTR_CAPS, val.as_mut_ptr(), val.len()) < 20 {
+        if sys_getxattr(XATTR_FILE, XATTR_CAPS, &mut val) < 20 {
             sys_exit(16);
         }
-        if sys_getxattr(XATTR_FILE, c"trusted.test", val.as_mut_ptr(), val.len()) != ENODATA {
+        if sys_getxattr(XATTR_FILE, c"trusted.test", &mut val) != ENODATA {
             sys_exit(17);
         }
         let mut ulist = [0u8; 256];
-        let un = sys_listxattr(XATTR_FILE, ulist.as_mut_ptr(), ulist.len());
+        let un = sys_listxattr(XATTR_FILE, &mut ulist);
         if un <= 0
             || !contains_name(&ulist[..un as usize], b"security.test")
             || contains_name(&ulist[..un as usize], b"trusted.test")
@@ -309,13 +309,13 @@ fn test_kill_on_write_and_chown() -> i32 {
     if fd < 0 {
         return 1;
     }
-    let w = sys_write(fd as u64, b"x".as_ptr(), 1);
+    let w = sys_write(fd as u64, b"x");
     sys_close(fd as u64);
     if w != 1 {
         return 2;
     }
     let mut buf = [0u8; 32];
-    if sys_getxattr(BIN_KILL, XATTR_CAPS, buf.as_mut_ptr(), 32) != ENODATA {
+    if sys_getxattr(BIN_KILL, XATTR_CAPS, &mut buf) != ENODATA {
         return 3;
     }
     // Re-apply fcap, then chown (even as root!) strips security.capability
@@ -325,7 +325,7 @@ fn test_kill_on_write_and_chown() -> i32 {
     if sys_chown(BIN_KILL, 0, 0) != 0 {
         return 5;
     }
-    if sys_getxattr(BIN_KILL, XATTR_CAPS, buf.as_mut_ptr(), 32) != ENODATA {
+    if sys_getxattr(BIN_KILL, XATTR_CAPS, &mut buf) != ENODATA {
         return 6;
     }
     0
@@ -344,12 +344,12 @@ fn copy_exe(path: &CStr, mode: u32) -> bool {
     let mut buf = [0u8; 4096];
     let mut ok = true;
     loop {
-        let n = sys_read(src as u64, buf.as_mut_ptr(), buf.len() as u64);
+        let n = sys_read(src as u64, &mut buf);
         if n <= 0 {
             ok &= n == 0;
             break;
         }
-        ok &= sys_write(dst as u64, buf.as_ptr(), n as u64) == n;
+        ok &= sys_write(dst as u64, &buf[..n as usize]) == n;
     }
     sys_close(src as u64);
     sys_close(dst as u64);

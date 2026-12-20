@@ -21,7 +21,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::harness::T;
 use crate::mm::fork_mm::{join, spawn_thread};
 use hk_syscall::{
-    MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_CREAT, O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE,
+    MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_CREAT, O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE, Span,
     sys_close, sys_exit, sys_fork, sys_kill, sys_lseek, sys_mincore, sys_mmap, sys_mprotect,
     sys_munmap, sys_open, sys_read, sys_sched_yield, sys_unlink, sys_wait4, sys_write,
 };
@@ -111,7 +111,8 @@ fn relocker(p: &Progress, i: usize, fd: u64, buf: u64) -> ! {
     loop {
         p.step(i, || {
             sys_lseek(fd as i32, 0, SEEK_SET);
-            sys_read(fd, buf as *mut u8, CHUNK);
+            // SAFETY: the caller's mapping, private to each process
+            sys_read(fd, unsafe { Span::new(buf as *mut u8, CHUNK as usize) });
         });
     }
 }
@@ -147,7 +148,8 @@ fn test_mutex_handoff() {
     let p = unsafe { &*(shared as *const Progress) };
     p.limit.store(u64::MAX, Ordering::Relaxed);
     let (fd, buf) = (fd as u64, buf as u64);
-    let w = sys_write(fd, buf as *const u8, CHUNK);
+    // SAFETY: the test's own mapping, with no reference to it
+    let w = sys_write(fd, unsafe { Span::new(buf as *mut u8, CHUNK as usize) });
     t.eq(b"fill", w, CHUNK as i64);
     let mut pids = [0i64; LOCKERS];
     for (i, pid) in pids.iter_mut().enumerate() {

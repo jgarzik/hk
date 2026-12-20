@@ -115,17 +115,13 @@ fn limits() {
     let fd = sys_open(c"/tmp/tmpfs_lim/f", O_CREAT | O_RDWR, 0o644);
     t.ok(b"open", fd >= 0, fd);
     let buf = [0x5au8; 3 * 4096];
-    t.eq(
-        b"short write",
-        sys_write(fd as u64, buf.as_ptr(), 3 * 4096),
-        2 * 4096,
-    );
-    t.eq(b"full write", sys_write(fd as u64, buf.as_ptr(), 1), ENOSPC);
+    t.eq(b"short write", sys_write(fd as u64, &buf), 2 * 4096);
+    t.eq(b"full write", sys_write(fd as u64, &buf[..1]), ENOSPC);
     t.eq(b"bfree full", statfs().f_bfree, 0);
     // A hole reads as zeros without needing a page
     t.eq(b"truncate up", sys_ftruncate(fd as i32, 65536), 0);
     let mut rd = [1u8; 4096];
-    let n = sys_pread64(fd as i32, rd.as_mut_ptr(), 4096, 40960);
+    let n = sys_pread64(fd as i32, &mut rd, 40960);
     t.ok(b"hole read", n == 4096 && rd.iter().all(|&b| b == 0), n);
     sys_close(fd as u64);
 
@@ -161,11 +157,7 @@ fn remount() {
     }
     let fd = sys_open(c"/tmp/tmpfs_lim/f", O_CREAT | O_RDWR, 0o644);
     let buf = [0x5au8; 2 * 4096];
-    t.eq(
-        b"fill",
-        sys_write(fd as u64, buf.as_ptr(), 2 * 4096),
-        2 * 4096,
-    );
+    t.eq(b"fill", sys_write(fd as u64, &buf), 2 * 4096);
     let re = |opts: &[u8]| sys_mount(None, MP, None, MS_REMOUNT, opts.as_ptr() as u64);
     t.eq(b"grow", re(b"size=16k\0"), 0);
     let st = statfs();
@@ -176,11 +168,7 @@ fn remount() {
     t.eq(b"inodes below use", re(b"nr_inodes=1\0"), EINVAL);
     t.eq(b"inodes", re(b"nr_inodes=2\0"), 0);
     t.eq(b"f_ffree", statfs().f_ffree, 0);
-    t.eq(
-        b"more",
-        sys_write(fd as u64, buf.as_ptr(), 2 * 4096),
-        2 * 4096,
-    );
+    t.eq(b"more", sys_write(fd as u64, &buf), 2 * 4096);
     t.eq(
         b"falloc full",
         sys_fallocate(fd as i32, 0, 16384, 4096),
@@ -262,7 +250,7 @@ fn rootfs() {
             sys_fallocate(fd as i32, 0, 0, 4096),
             EOPNOTSUPP,
         );
-        let x = hk_syscall::sys_fsetxattr(fd as i32, c"user.x", b"v".as_ptr(), 1, 0);
+        let x = hk_syscall::sys_fsetxattr(fd as i32, c"user.x", b"v", 0);
         t.eq(b"ramfs setxattr", x, EOPNOTSUPP);
         sys_close(fd as u64);
         sys_unlink(c"/tmp/tmpfs_lim/f");
@@ -378,10 +366,10 @@ fn tmpfile() {
     sys_fstat(fd as i32, &mut s);
     t.eq(b"nlink", s.st_nlink as i64, 0);
     t.eq(b"mode", i64::from(s.st_mode), 0o100600);
-    t.eq(b"write", sys_write(fd as u64, b"hello".as_ptr(), 5), 5);
+    t.eq(b"write", sys_write(fd as u64, b"hello"), 5);
     let mut buf = [0u8; 128];
     let lp: Path = Path::new().add(b"/proc/self/fd/").add(fd);
-    let r = sys_readlink(&lp, buf.as_mut_ptr(), 128);
+    let r = sys_readlink(&lp, &mut buf);
     let name = &buf[..r.max(0) as usize];
     t.ok(
         b"fd link",
@@ -397,7 +385,7 @@ fn tmpfile() {
     t.eq(b"linked nlink", s.st_nlink as i64, 1);
     let rfd = sys_open(named, O_RDONLY, 0);
     let mut rb = [0u8; 8];
-    t.eq(b"content", sys_read(rfd as u64, rb.as_mut_ptr(), 8), 5);
+    t.eq(b"content", sys_read(rfd as u64, &mut rb), 5);
     t.ok(b"bytes", &rb[..5] == b"hello", 0);
     sys_close(rfd as u64);
     sys_unlink(named);
@@ -443,7 +431,7 @@ fn madv_remove() {
     let path = c"/tmp/madv_rm";
     let fd = sys_open(path, O_CREAT | O_RDWR, 0o644);
     let buf = [b'A'; 8192];
-    t.eq(b"write", sys_write(fd as u64, buf.as_ptr(), 8192), 8192);
+    t.eq(b"write", sys_write(fd as u64, &buf), 8192);
     let m = sys_mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd as i32, 0);
     if !t.ok(b"mmap", m > 0, m) {
         return t.done();
@@ -459,7 +447,7 @@ fn madv_remove() {
     t.eq(b"hole mapped", i64::from(a), 0);
     t.eq(b"next page", i64::from(b), i64::from(b'A'));
     let mut rd = [1u8; 1];
-    sys_pread64(fd as i32, rd.as_mut_ptr(), 1, 0);
+    sys_pread64(fd as i32, &mut rd, 0);
     t.eq(b"hole read", i64::from(rd[0]), 0);
     let mut s = Stat::default();
     sys_stat(path, &mut s);
@@ -473,7 +461,7 @@ fn madv_remove() {
         0,
     ) {
         let fd = sys_open(c"/tmp/tmpfs_lim/r", O_CREAT | O_RDWR, 0o644);
-        sys_write(fd as u64, buf.as_ptr(), 4096);
+        sys_write(fd as u64, &buf[..4096]);
         let m = sys_mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd as i32, 0);
         t.eq(
             b"ramfs remove",

@@ -16,7 +16,7 @@ use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
     CLOCK_MONOTONIC, CLONE_VM, FUTEX_WAIT, FUTEX_WAKE, P_PID, PollFd, SA_RESTART, SA_RESTORER,
-    SIG_DFL, SIG_SETMASK, SIG_UNBLOCK, SIGALRM, SIGCHLD, SIGKILL, SIGUSR1, SigInfo, Timespec,
+    SIG_DFL, SIG_SETMASK, SIG_UNBLOCK, SIGALRM, SIGCHLD, SIGKILL, SIGUSR1, SigInfo, Span, Timespec,
     Zeroable, sys_clock_gettime, sys_clone, sys_close, sys_exit, sys_fork, sys_futex, sys_kill,
     sys_nanosleep, sys_pause, sys_pipe, sys_poll, sys_read, sys_rt_sigaction, sys_rt_sigprocmask,
     sys_rt_sigsuspend, sys_wait4, sys_waitid, sys_write,
@@ -269,7 +269,7 @@ fn test_pipe_read_eintr() {
     let pid = sys_fork();
     if pid == 0 {
         let mut b = [0u8; 1];
-        let r = sys_read(fds[0] as u64, b.as_mut_ptr(), 1);
+        let r = sys_read(fds[0] as u64, &mut b);
         let ran = HANDLER_RUNS.load(Ordering::Relaxed);
         sys_exit(if r == EINTR && ran == 1 {
             0
@@ -286,7 +286,7 @@ fn test_pipe_read_eintr() {
     let mut st = reap_within(pid, 3000);
     if st.is_none() {
         // Unblock a child that never noticed the signal, so it can report
-        sys_write(fds[1] as u64, b"x".as_ptr(), 1);
+        sys_write(fds[1] as u64, b"x");
         st = reap_within(pid, 3000);
         if st.is_none() {
             kill_and_reap(pid);
@@ -320,7 +320,7 @@ fn test_pipe_read_restart() {
     let pid = sys_fork();
     if pid == 0 {
         let mut b = [0u8; 1];
-        let r = sys_read(fds[0] as u64, b.as_mut_ptr(), 1);
+        let r = sys_read(fds[0] as u64, &mut b);
         let t_read = now_ms();
         let ran = HANDLER_RUNS.load(Ordering::Relaxed);
         let t_handler = HANDLER_TIME_MS.load(Ordering::Relaxed);
@@ -337,7 +337,7 @@ fn test_pipe_read_restart() {
     sleep_ms(150);
     sys_kill(pid, SIGALRM);
     sleep_ms(300);
-    sys_write(fds[1] as u64, b"x".as_ptr(), 1);
+    sys_write(fds[1] as u64, b"x");
     let st = reap_within(pid, 3000);
     if st.is_none() {
         kill_and_reap(pid);
@@ -487,10 +487,10 @@ fn test_pipe_wake_stress() {
         if pid == 0 {
             let mut b = [0u8; 1];
             for _ in 0..PIPE_ROUNDS {
-                if sys_read(to_child[k][0] as u64, b.as_mut_ptr(), 1) != 1 {
+                if sys_read(to_child[k][0] as u64, &mut b) != 1 {
                     sys_exit(2);
                 }
-                if sys_write(to_parent[k][1] as u64, b.as_ptr(), 1) != 1 {
+                if sys_write(to_parent[k][1] as u64, &b) != 1 {
                     sys_exit(3);
                 }
             }
@@ -501,7 +501,7 @@ fn test_pipe_wake_stress() {
     let mut failed_round: i64 = -1;
     'rounds: for round in 0..PIPE_ROUNDS {
         for fds in &to_child {
-            sys_write(fds[1] as u64, b"p".as_ptr(), 1);
+            sys_write(fds[1] as u64, b"p");
         }
         for fds in &to_parent {
             let mut pfd = PollFd {
@@ -510,7 +510,7 @@ fn test_pipe_wake_stress() {
                 revents: 0,
             };
             let mut b = [0u8; 1];
-            if sys_poll(&mut pfd, 1, 3000) != 1 || sys_read(fds[0] as u64, b.as_mut_ptr(), 1) != 1 {
+            if sys_poll(&mut pfd, 1, 3000) != 1 || sys_read(fds[0] as u64, &mut b) != 1 {
                 failed_round = round as i64;
                 break 'rounds;
             }
@@ -769,7 +769,8 @@ fn test_kernel_pointer_efault() {
         println(b"UACCESS_KERNEL_PTR_EFAULT:FAIL pipe");
         return;
     }
-    let r = sys_write(fds[1] as u64, KADDR as *const u8, 16);
+    // SAFETY: a kernel address, which the kernel refuses
+    let r = sys_write(fds[1] as u64, unsafe { Span::new(KADDR as *mut u8, 16) });
     sys_close(fds[0] as u64);
     sys_close(fds[1] as u64);
     if r == -14 {
@@ -800,7 +801,7 @@ fn test_timerfd_huge_values() {
     }
     let fd = fd as i32;
     let mut count = [0u8; 8];
-    let read_count = |buf: &mut [u8; 8]| sys_read(fd as u64, buf.as_mut_ptr(), 8);
+    let read_count = |buf: &mut [u8; 8]| sys_read(fd as u64, &mut buf[..8]);
 
     // Huge interval: one expiry, then effectively never
     let spec = ITimerSpec {
@@ -961,7 +962,7 @@ static mut WAKE_FD: i32 = -1;
 static mut WAKE_ID: i32 = -1;
 
 fn write_wake_fd() {
-    sys_write(unsafe { WAKE_FD } as u64, b"x".as_ptr(), 1);
+    sys_write(unsafe { WAKE_FD } as u64, b"x");
 }
 
 /// epoll_wait(-1) sleeps until another process makes a fd readable
@@ -1051,7 +1052,7 @@ fn test_mq_timeout() {
     }
     let mut buf = [0u8; 8192];
     let t0 = now_ms();
-    let r = sys_mq_timedreceive(fd, buf.as_mut_ptr(), buf.len(), core::ptr::null_mut(), &abs);
+    let r = sys_mq_timedreceive(fd, &mut buf, core::ptr::null_mut(), &abs);
     check_elapsed(b"TIMING_MQ_TIMEOUT", r, -110, now_ms() - t0);
     sys_close(fd as u64);
     sys_mq_unlink(name);

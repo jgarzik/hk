@@ -7,8 +7,8 @@ use crate::helpers::{print, print_num, println};
 use crate::mm::fork_mm::{join, spawn_thread};
 use core::sync::atomic::{AtomicI64, Ordering};
 use hk_syscall::{
-    IoVec, sys_exit, sys_fork, sys_getpid, sys_prctl, sys_process_vm_readv, sys_process_vm_writev,
-    sys_setresgid, sys_setresuid, sys_wait4,
+    IoIn, IoOut, Remote, SYS_PROCESS_VM_READV, Span, sys_exit, sys_fork, sys_getpid, sys_prctl,
+    sys_process_vm_readv, sys_process_vm_writev, sys_setresgid, sys_setresuid, sys_wait4, syscall6,
 };
 
 const ESRCH: i64 = -3;
@@ -38,15 +38,12 @@ static mut SIB_CTID: u32 = 0;
 /// Thread body: read the process's own memory by pid
 extern "C" fn sib_reader(_: u64) -> ! {
     let mut dest = [0u8; 8];
-    let local = IoVec {
-        iov_base: dest.as_mut_ptr() as *const u8,
-        iov_len: 8,
-    };
-    let remote = IoVec {
-        iov_base: SIB_DATA.as_ptr(),
-        iov_len: 8,
-    };
-    let r = sys_process_vm_readv(sys_getpid() as i32, &local, 1, &remote, 1, 0);
+    let mut local = [IoOut::new(&mut dest)];
+    let remote = [Remote {
+        addr: SIB_DATA.as_ptr() as u64,
+        len: 8,
+    }];
+    let r = sys_process_vm_readv(sys_getpid() as i32, &mut local, &remote, 0);
     let ok = r == 8 && dest == SIB_DATA;
     SIB_RESULT.store(if ok { 1 } else { r.min(-1) }, Ordering::Relaxed);
     sys_exit(0)
@@ -96,17 +93,14 @@ fn test_process_vm_readv_self() {
     // Destination buffer
     let mut dest: [u8; 16] = [0; 16];
 
-    let local_iov = IoVec {
-        iov_base: dest.as_mut_ptr() as *const u8,
-        iov_len: 16,
-    };
-    let remote_iov = IoVec {
-        iov_base: source.as_ptr(),
-        iov_len: 16,
-    };
+    let mut local_iov = [IoOut::new(&mut dest)];
+    let remote_iov = [Remote {
+        addr: source.as_ptr() as u64,
+        len: 16,
+    }];
 
     let pid = sys_getpid() as i32;
-    let ret = sys_process_vm_readv(pid, &local_iov, 1, &remote_iov, 1, 0);
+    let ret = sys_process_vm_readv(pid, &mut local_iov, &remote_iov, 0);
 
     if ret == 16 && dest == source {
         println(b"PASS");
@@ -134,17 +128,15 @@ fn test_process_vm_writev_self() {
     // Destination buffer (initially zeros)
     let mut dest: [u8; 16] = [0; 16];
 
-    let local_iov = IoVec {
-        iov_base: source.as_ptr(),
-        iov_len: 16,
-    };
-    let remote_iov = IoVec {
-        iov_base: dest.as_mut_ptr() as *const u8,
-        iov_len: 16,
-    };
+    let local_iov = [IoIn::new(&source)];
+    let remote_iov = [Remote {
+        addr: dest.as_mut_ptr() as u64,
+        len: 16,
+    }];
 
     let pid = sys_getpid() as i32;
-    let ret = sys_process_vm_writev(pid, &local_iov, 1, &remote_iov, 1, 0);
+    // SAFETY: `dest` is not used before the call returns
+    let ret = unsafe { sys_process_vm_writev(pid, &local_iov, &remote_iov, 0) };
 
     if ret == 16 && dest == source {
         println(b"PASS");
@@ -165,17 +157,14 @@ fn test_process_vm_invalid_pid() {
     print(b"  process_vm_readv invalid PID: ");
 
     let mut dest: [u8; 8] = [0; 8];
-    let local_iov = IoVec {
-        iov_base: dest.as_mut_ptr() as *const u8,
-        iov_len: 8,
-    };
-    let remote_iov = IoVec {
-        iov_base: 0x1000 as *const u8,
-        iov_len: 8,
-    };
+    let mut local_iov = [IoOut::new(&mut dest)];
+    let remote_iov = [Remote {
+        addr: 0x1000,
+        len: 8,
+    }];
 
     // Use an absurdly high PID that shouldn't exist
-    let ret = sys_process_vm_readv(99999999, &local_iov, 1, &remote_iov, 1, 0);
+    let ret = sys_process_vm_readv(99999999, &mut local_iov, &remote_iov, 0);
 
     if ret == ESRCH {
         println(b"PASS");
@@ -195,18 +184,15 @@ fn test_process_vm_invalid_flags() {
     let mut dest: [u8; 8] = [0; 8];
     let source: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
-    let local_iov = IoVec {
-        iov_base: dest.as_mut_ptr() as *const u8,
-        iov_len: 8,
-    };
-    let remote_iov = IoVec {
-        iov_base: source.as_ptr(),
-        iov_len: 8,
-    };
+    let mut local_iov = [IoOut::new(&mut dest)];
+    let remote_iov = [Remote {
+        addr: source.as_ptr() as u64,
+        len: 8,
+    }];
 
     let pid = sys_getpid() as i32;
     // Use non-zero flags (should fail)
-    let ret = sys_process_vm_readv(pid, &local_iov, 1, &remote_iov, 1, 1);
+    let ret = sys_process_vm_readv(pid, &mut local_iov, &remote_iov, 1);
 
     if ret == EINVAL {
         println(b"PASS");
@@ -223,17 +209,11 @@ fn test_process_vm_invalid_flags() {
 fn test_process_vm_zero_iovecs() {
     print(b"  process_vm_readv zero iovecs: ");
 
-    let local_iov = IoVec {
-        iov_base: core::ptr::null(),
-        iov_len: 0,
-    };
-    let remote_iov = IoVec {
-        iov_base: core::ptr::null(),
-        iov_len: 0,
-    };
+    let mut local = [IoOut::new(None::<&mut [u8]>)];
+    let remote = [Remote { addr: 0, len: 0 }];
 
     let pid = sys_getpid() as i32;
-    let ret = sys_process_vm_readv(pid, &local_iov, 0, &remote_iov, 0, 0);
+    let ret = sys_process_vm_readv(pid, &mut local[..0], &remote[..0], 0);
 
     if ret == 0 {
         println(b"PASS");
@@ -252,26 +232,47 @@ fn test_process_vm_iov_limits() {
     let mut t = T::new(b"PROCESS_VM_IOV_LIMITS");
     let src: [u8; 8] = *b"iovlimit";
     let mut dst = [0u8; 8];
-    let iov = |p: *const u8, n: usize| IoVec {
-        iov_base: p,
-        iov_len: n,
+    let remote = |len| Remote {
+        addr: src.as_ptr() as u64,
+        len,
     };
-    let local = iov(dst.as_mut_ptr(), 8);
-    let remote = iov(src.as_ptr(), 8);
     let neg = 1usize << 63;
     let me = sys_getpid() as i32;
-    let r = sys_process_vm_readv(me, &iov(dst.as_mut_ptr(), neg), 1, &remote, 1, 0);
+    // SAFETY: the kernel refuses the length before it writes anything
+    let long = unsafe { Span::new(dst.as_mut_ptr(), neg) };
+    let r = sys_process_vm_readv(me, &mut [IoOut::new(long)], &[remote(8)], 0);
     t.eq(b"negative local len", r, EINVAL);
-    let r = sys_process_vm_readv(me, &local, 1, &iov(src.as_ptr(), neg), 1, 0);
+    let r = sys_process_vm_readv(me, &mut [IoOut::new(&mut dst)], &[remote(neg)], 0);
     t.eq(b"negative remote len", r, EINVAL);
-    let r = sys_process_vm_writev(me, &local, 1, &iov(dst.as_mut_ptr(), neg), 1, 0);
+    let to = Remote {
+        addr: dst.as_mut_ptr() as u64,
+        len: neg,
+    };
+    // SAFETY: the kernel refuses the length before it writes anything
+    let r = unsafe { sys_process_vm_writev(me, &[IoIn::new(&dst)], &[to], 0) };
     t.eq(b"writev negative remote len", r, EINVAL);
-    let r = sys_process_vm_readv(me, &local, 1, &remote, 1025, 0);
-    t.eq(b"remote count past IOV_MAX", r, EINVAL);
-    let r = sys_process_vm_readv(me, &local, (1 << 32) + 1, &remote, 1, 0);
-    t.eq(b"local count 2^32 + 1", r, 8);
+    // Counts no slice has
+    let mut readv = |liovcnt: u64, riovcnt: u64| {
+        let mut local = [IoOut::new(&mut dst)];
+        let (l, r) = (local.as_mut_ptr() as u64, [remote(8)]);
+        // SAFETY: one live element each: of a larger count the kernel takes
+        // the low 32 bits (local) or refuses it before it reads the vector
+        unsafe {
+            syscall6(
+                SYS_PROCESS_VM_READV,
+                me as u64,
+                l,
+                liovcnt,
+                r.as_ptr() as u64,
+                riovcnt,
+                0,
+            )
+        }
+    };
+    t.eq(b"remote count past IOV_MAX", readv(1, 1025), EINVAL);
+    t.eq(b"local count 2^32 + 1", readv((1 << 32) + 1, 1), 8);
     t.ok(b"bytes copied", dst == src, 0);
-    let r = sys_process_vm_readv(99999999, &local, 1, &iov(src.as_ptr(), 0), 1, 0);
+    let r = sys_process_vm_readv(99999999, &mut [IoOut::new(&mut dst)], &[remote(0)], 0);
     t.eq(b"no remote byte, no such pid", r, 0);
     t.done();
 }

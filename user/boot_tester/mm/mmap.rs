@@ -15,10 +15,11 @@ use hk_syscall::{
     MADV_WILLNEED, MADV_WIPEONFORK, MAP_ANONYMOUS, MAP_DENYWRITE, MAP_EXECUTABLE, MAP_FIXED,
     MAP_FIXED_NOREPLACE, MAP_GROWSDOWN, MAP_LOCKED, MAP_NONBLOCK, MAP_POPULATE, MAP_PRIVATE,
     MAP_SHARED, MAP_STACK, MCL_CURRENT, MCL_ONFAULT, MLOCK_ONFAULT, MREMAP_FIXED, MREMAP_MAYMOVE,
-    MS_ASYNC, MS_SYNC, O_DIRECTORY, PROT_GROWSDOWN, PROT_GROWSUP, PROT_READ, PROT_WRITE, Timespec,
-    UtsName, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_madvise, sys_mincore, sys_mlock,
-    sys_mlock2, sys_mlockall, sys_mmap, sys_mprotect, sys_mremap, sys_msync, sys_munlock,
-    sys_munlockall, sys_munmap, sys_open, sys_pipe2, sys_read, sys_uname, sys_wait4, sys_write,
+    MS_ASYNC, MS_SYNC, O_DIRECTORY, PROT_GROWSDOWN, PROT_GROWSUP, PROT_READ, PROT_WRITE, Span,
+    Timespec, UtsName, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_madvise, sys_mincore,
+    sys_mlock, sys_mlock2, sys_mlockall, sys_mmap, sys_mprotect, sys_mremap, sys_msync,
+    sys_munlock, sys_munlockall, sys_munmap, sys_open, sys_pipe2, sys_read, sys_uname, sys_wait4,
+    sys_write,
 };
 
 /// Run all mmap tests
@@ -2144,7 +2145,8 @@ fn test_uaccess_demand_fault() {
         return;
     }
     let buf = base + 4096 - 5;
-    let n = sys_read(fd as u64, buf as *mut u8, 17);
+    // SAFETY: the test's own mapping, with no reference to it
+    let n = sys_read(fd as u64, unsafe { Span::new(buf as *mut u8, 17) });
     sys_close(fd as u64);
     let got = unsafe { core::slice::from_raw_parts(buf as *const u8, 17) };
     // clock_gettime / uname into further untouched pages
@@ -2180,9 +2182,11 @@ fn test_uaccess_efault() {
         println(b"UACCESS_EFAULT:FAIL open");
         return;
     }
-    let r = sys_read(fd as u64, base as *mut u8, 17);
+    // SAFETY: unmapped above: the kernel refuses it
+    let r = sys_read(fd as u64, unsafe { Span::new(base as *mut u8, 17) });
     sys_close(fd as u64);
-    let w = sys_write(1, base as *const u8, 4);
+    // SAFETY: as above
+    let w = sys_write(1, unsafe { Span::new(base as *mut u8, 4) });
     if r == -14 && w == -14 {
         pass(b"UACCESS_EFAULT");
     } else {
@@ -2207,7 +2211,8 @@ fn test_uaccess_cow_child() {
     let pid = sys_fork();
     if pid == 0 {
         let fd = sys_open(c"/test.txt", 0, 0);
-        let n = sys_read(fd as u64, p, 17);
+        // SAFETY: the test's own mapping, with no reference to it
+        let n = sys_read(fd as u64, unsafe { Span::new(p, 17) });
         let ok = n == 17 && unsafe { *p } == b'H';
         sys_exit(if ok { 0 } else { 1 });
     }
