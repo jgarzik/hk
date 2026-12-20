@@ -764,6 +764,19 @@ impl Fib {
         })
     }
 
+    /// A route goes through gateway `gw` on `dev` (Linux
+    /// ip_fib_check_default, whose fib_nh_head hk lacks: it looks
+    /// through the tables; redirects on a medium that is not shared
+    /// only)
+    pub fn is_gateway(&self, gw: Ipv4Addr, dev: &NetDevice) -> bool {
+        let g = crate::sync::rcu::read_lock();
+        self.entries(&g).any(|e| {
+            e.nexthops
+                .iter()
+                .any(|n| n.gateway == Some(gw) && n.oif() == dev.ifindex() && !n.is_dead())
+        })
+    }
+
     /// A route of type `rtype` was added by request (Linux
     /// inet_rtm_newroute): its type counts, not its table
     pub fn user_route(&self, rtype: u8) {

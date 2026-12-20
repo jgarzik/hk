@@ -1181,13 +1181,11 @@ fn queue_rcv_one(net: &crate::net::NetNamespace, s: &UdpSock, mut skb: SkBuff) {
 /// that sent it gets the error queued (IP_RECVERR) and/or as its pending
 /// error; without IP_RECVERR only hard errors on connected sockets count
 ///
-/// A path MTU is remembered before a socket is looked for (Linux
-/// udp_err_update_exception): whether one is learned must not tell an
-/// off-path sender which port is in use.
+/// A path MTU or a redirect is remembered before a socket is looked for
+/// (Linux udp_err_update_exception): whether one is learned must not tell
+/// an off-path sender which port is in use.
 pub fn udp_err(net: &crate::net::NetNamespace, e: &crate::net::icmp::IcmpErr<'_>) {
-    if e.frag_needed() {
-        crate::net::icmp::update_pmtu(net, e);
-    }
+    crate::net::icmp::update_route(net, e);
     let l4 = e.l4();
     let (sport, dport) = (
         u16::from_be_bytes([l4[0], l4[1]]),
@@ -1205,8 +1203,9 @@ pub fn udp_err(net: &crate::net::NetNamespace, e: &crate::net::icmp::IcmpErr<'_>
         net.mib.icmp.inc(ICMP_MIB_INERRORS);
         return;
     };
-    if e.frag_needed() {
-        s.inet.update_pmtu(&s.sk, e);
+    s.inet.update_route(&s.sk, e);
+    if e.redirect() {
+        return;
     }
     let Some((err, hard)) = e.errno(s.inet.pmtudisc()) else {
         return;

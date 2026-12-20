@@ -197,12 +197,12 @@ impl Inet {
         !matches!(self.pmtudisc(), pmtu::INTERFACE | pmtu::OMIT)
     }
 
-    /// Frag needed for a packet of the datagram or raw socket `sk`:
-    /// remember the smaller path MTU of its route to the quoted
-    /// destination (Linux ipv4_sk_update_pmtu; with no route cached,
-    /// always its __ipv4_sk_update_pmtu)
-    pub fn update_pmtu(&self, sk: &Sock, e: &IcmpErr<'_>) {
-        if !self.accept_pmtu() {
+    /// Frag needed or a redirect for a packet of the datagram or raw
+    /// socket `sk`: teach its route to the quoted destination (Linux
+    /// ipv4_sk_update_pmtu, ipv4_sk_redirect; with no route cached,
+    /// always its __ipv4_sk_update_pmtu); nothing for another error
+    pub fn update_route(&self, sk: &Sock, e: &IcmpErr<'_>) {
+        if !(e.redirect() || e.frag_needed() && self.accept_pmtu()) {
             return;
         }
         // Linux __build_flow_key
@@ -213,10 +213,7 @@ impl Inet {
         };
         let mut k = sk.out_key(proto, 0, 0);
         k.tos = self.tos() & 0xfc;
-        let (daddr, saddr) = (e.inner_daddr(), e.inner_saddr());
-        if let Ok(rt) = route::output_key(&sk.net, daddr, saddr, sk.bound_dev_if(), &k) {
-            route::update_pmtu(&sk.net, &rt, e.info);
-        }
+        route::learn(&sk.net, e, sk.bound_dev_if(), &k);
     }
 
     /// It may bind an address that is not local (Linux

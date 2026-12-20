@@ -188,6 +188,17 @@ pub fn forward(dev: &NetDevice) -> bool {
     dev.in_dev().cnf.get(ci::FORWARDING) != 0
 }
 
+/// Linux IN_DEV_RX_REDIRECTS: a router believes redirects only if both
+/// "all" and `dev` say so, a host if either does
+pub fn rx_redirects(net: &NetNamespace, dev: &NetDevice) -> bool {
+    let cnf = &dev.in_dev().cnf;
+    if forward(dev) {
+        andconf(net, cnf, ci::ACCEPT_REDIRECTS)
+    } else {
+        orconf(net, cnf, ci::ACCEPT_REDIRECTS)
+    }
+}
+
 /// Linux IN_DEV_PROXY_ARP
 pub fn proxy_arp(net: &NetNamespace, dev: &NetDevice) -> bool {
     orconf(net, &dev.in_dev().cnf, ci::PROXY_ARP)

@@ -631,11 +631,10 @@ pub fn ping_err(net: &NetNamespace, e: &IcmpErr<'_>) {
     let Some(s) = ping_lookup(net, ident, e.rx.daddr, e.rx.ifindex) else {
         return;
     };
-    if e.frag_needed() {
-        s.inet.update_pmtu(&s.sk, e);
-    }
-    // Source quench is no error, but ping wants to see it
-    let r = if e.ty == icmp_type::SOURCE_QUENCH {
+    s.inet.update_route(&s.sk, e);
+    // Source quench and redirects are no errors, but ping wants to see
+    // them
+    let r = if e.ty == icmp_type::SOURCE_QUENCH || e.redirect() {
         Some((KernelError::RemoteIo, false))
     } else {
         e.errno(s.inet.pmtudisc())

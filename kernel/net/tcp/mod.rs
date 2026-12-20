@@ -2512,6 +2512,11 @@ fn send_reset(net: &NetNamespace, t: &Tuple, r: &Seg, skb: &SkBuff) {
     net.mib.tcp.inc(TCP_MIB_OUTRSTS);
 }
 
+/// A listener's child in its handshake (Linux: a request sock)
+fn is_req(g: &Inner) -> bool {
+    g.parent.is_some() && g.cb.state == TcpState::SynReceived && !g.cb.tfo
+}
+
 /// An ICMP error quoting one of our segments (Linux tcp_v4_err)
 pub fn tcp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
     let l4 = e.l4();
@@ -2534,6 +2539,9 @@ pub fn tcp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
             return;
         }
     };
+    if e.redirect() {
+        return s.redirected(seq, e);
+    }
     // Frag needed teaches the route even for a socket that does no path
     // MTU discovery (IP_PMTUDISC_DONT)
     let Some((err, _)) = e.errno(pmtu::WANT) else {
@@ -2560,6 +2568,39 @@ pub fn tcp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
 }
 
 impl TcpSock {
+    /// A redirect about segment `seq`, no error (Linux tcp_v4_err's
+    /// do_redirect): the route learns it once `slock` is dropped, as the
+    /// socket caches none. Nothing while a task owns the socket, nor
+    /// for a request (tcp_req_err).
+    fn redirected(&self, seq: u32, e: &IcmpErr<'_>) {
+        let mut b = self.lock.bh_lock();
+        let ours = match self.bh_get(&mut b) {
+            Some(g) => self.err_fits(g, seq) && !is_req(g),
+            None => {
+                self.sk.net.mib.net.inc(LINUX_MIB_LOCKDROPPEDICMPS);
+                false
+            }
+        };
+        drop(b);
+        if ours {
+            self.inet.update_route(&self.sk, e);
+        }
+    }
+
+    /// An error quoting `seq` is about a segment in flight; one outside
+    /// the window is counted
+    fn err_fits(&self, g: &Inner, seq: u32) -> bool {
+        // Nothing sent yet: no error is about it
+        if g.cb.state == TcpState::Closed || g.cb.defer_connect {
+            return false;
+        }
+        let ok = g.cb.state == TcpState::Listen || cb::between(seq, g.cb.snd_una, g.cb.snd_max);
+        if !ok {
+            self.sk.net.mib.net.inc(LINUX_MIB_OUTOFWINDOWICMPS);
+        }
+        ok
+    }
+
     /// tcp_v4_err on an unowned socket (`slock` held): true if the
     /// handshake failed with `err`, what `e` means here
     fn err_rcv(
@@ -2571,18 +2612,12 @@ impl TcpSock {
         recverr: bool,
         out: &mut Out,
     ) -> bool {
-        // Nothing sent yet: no error is about it
-        if g.cb.state == TcpState::Closed || g.cb.defer_connect {
-            return false;
-        }
-        if g.cb.state != TcpState::Listen && !cb::between(seq, g.cb.snd_una, g.cb.snd_max) {
-            self.sk.net.mib.net.inc(LINUX_MIB_OUTOFWINDOWICMPS);
+        if !self.err_fits(g, seq) {
             return false;
         }
         if e.frag_needed() {
             // Nothing for a request (Linux tcp_req_err)
-            let req = g.parent.is_some() && g.cb.state == TcpState::SynReceived && !g.cb.tfo;
-            if !req && self.inet.accept_pmtu() {
+            if !is_req(g) && self.inet.accept_pmtu() {
                 self.mtu_reduced(g, e.info, now_ms(), out);
             }
             return false;

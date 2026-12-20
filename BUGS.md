@@ -188,8 +188,7 @@ proven for tcp_conn_request's last quarter of tcp_max_syn_backlog
 without SYN cookies (tcp_peer_is_proven), so it drops every new
 request there.
 Of the net.ipv4.conf.* attributes (`net/inet/devconf.rs`) these are kept
-and shown only: accept_redirects and secure_redirects (a received ICMP
-redirect is ignored), arp_filter / announce / ignore / accept / notify,
+and shown only: arp_filter / announce / ignore / accept / notify,
 drop_gratuitous_arp, drop_unicast_in_l2_multicast, bootp_relay, tag, the
 IGMP knobs, disable_xfrm / disable_policy. Of the neighbour sysctls
 (`net/core/neigh_sysctl.rs`) anycast_delay and gc_interval are kept only.

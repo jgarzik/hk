@@ -6,8 +6,9 @@
 //! error messages (destination unreachable, time exceeded, parameter
 //! problem) are matched to the socket that sent the offending packet
 //! (`IcmpErr` -> raw, UDP, ping, TCP).
-//! Frag-needed lowers the destination's path MTU once the quoted packet's
-//! protocol took it for a packet of ours (`update_pmtu`).
+//! Frag needed and redirects teach the destination's route a path MTU or
+//! a gateway once the quoted packet's protocol took it for a packet of
+//! ours (`update_route`).
 //!
 //! Send: `icmp_send` builds errors about a received or locally queued
 //! packet with Linux's guards (never about ICMP errors, broadcasts,
@@ -318,7 +319,8 @@ pub fn icmp_rcv(mut skb: SkBuff) {
         icmp_type::DEST_UNREACH
         | icmp_type::TIME_EXCEEDED
         | icmp_type::PARAMETERPROB
-        | icmp_type::SOURCE_QUENCH => {
+        | icmp_type::SOURCE_QUENCH
+        | icmp_type::REDIRECT => {
             // The quoted packet is read in one piece
             if skb.linearize() {
                 icmp_unreach(&net, &skb);
@@ -451,7 +453,8 @@ fn icmp_reply(
 pub struct IcmpErr<'a> {
     pub ty: u8,
     pub code: u8,
-    /// Frag needed: next-hop MTU; parameter problem: pointer; else 0
+    /// Frag needed: next-hop MTU; parameter problem: pointer;
+    /// redirect: the gateway; else 0
     pub info: u32,
     pub inner: &'a [u8],
     /// Sender of the ICMP message (the offender)
@@ -489,6 +492,11 @@ impl IcmpErr<'_> {
         self.ty == icmp_type::DEST_UNREACH && self.code == code::FRAG_NEEDED
     }
 
+    /// A better way for the quoted packet
+    pub fn redirect(&self) -> bool {
+        self.ty == icmp_type::REDIRECT
+    }
+
     /// errno and hard/soft classification shared by the datagram
     /// protocols (Linux udp_err / ping_err switch; frag needed is hard
     /// unless the socket does IP_PMTUDISC_DONT, which ignores it: None)
@@ -508,7 +516,8 @@ impl IcmpErr<'_> {
     }
 }
 
-/// An error message arrived (Linux icmp_unreach + icmp_socket_deliver)
+/// An error message arrived (Linux icmp_unreach, icmp_redirect +
+/// icmp_socket_deliver)
 fn icmp_unreach(net: &NetNamespace, skb: &SkBuff) {
     let d = skb.data();
     let inner = &d[ICMP_HLEN..];
@@ -526,6 +535,7 @@ fn icmp_unreach(net: &NetNamespace, skb: &SkBuff) {
         // of it
         (icmp_type::TIME_EXCEEDED, code::EXC_FRAGTIME) => return,
         (icmp_type::PARAMETERPROB, _) => u32::from(d[4]),
+        (icmp_type::REDIRECT, _) => u32::from_be_bytes([d[4], d[5], d[6], d[7]]),
         _ => 0,
     };
     // So is one too short for the protocols, or of the protocol whose
@@ -552,20 +562,22 @@ fn icmp_unreach(net: &NetNamespace, skb: &SkBuff) {
     deliver_err(net, &e);
 }
 
-/// Frag needed for a packet no socket vouches for: remember the smaller
-/// path MTU of the route the packet had (Linux ipv4_update_pmtu). The
-/// error handlers of the protocols call it, or `Inet::update_pmtu` for a
-/// socket's packet: a message nobody claims must change nothing.
-pub fn update_pmtu(net: &NetNamespace, e: &IcmpErr<'_>) {
+/// Frag needed or a redirect for a packet no socket vouches for: teach
+/// the route the packet had (Linux ipv4_update_pmtu, ipv4_redirect);
+/// nothing for another error. The error handlers of the protocols call
+/// it, or `Inet::update_route` for a socket's packet: a message nobody
+/// claims must change nothing.
+pub fn update_route(net: &NetNamespace, e: &IcmpErr<'_>) {
+    if !e.frag_needed() && !e.redirect() {
+        return;
+    }
     let k = route::OutKey {
         tos: e.inner[1],
         proto: e.proto(),
         ..Default::default()
     };
     // No route with a source that is not ours
-    if let Ok(rt) = route::output_key(net, e.inner_daddr(), e.inner_saddr(), 0, &k) {
-        route::update_pmtu(net, &rt, e.info);
-    }
+    route::learn(net, e, 0, &k);
 }
 
 /// An ICMP error quoting an ICMP message (Linux icmp_err): an echo reply
@@ -573,8 +585,8 @@ pub fn update_pmtu(net: &NetNamespace, e: &IcmpErr<'_>) {
 fn icmp_err(net: &NetNamespace, e: &IcmpErr<'_>) {
     if e.l4()[0] != icmp_type::ECHO_REPLY {
         crate::net::ping::ping_err(net, e);
-    } else if e.frag_needed() {
-        update_pmtu(net, e);
+    } else {
+        update_route(net, e);
     }
 }
 

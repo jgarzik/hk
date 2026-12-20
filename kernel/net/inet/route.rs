@@ -18,8 +18,10 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
+use crate::net::icmp::IcmpErr;
+use crate::net::inet::devconf::{ci, orconf, rx_redirects};
 use crate::net::inet::fib::{FibEntry, FlowKey, RouteType};
-use crate::net::inet::ifaddr::{RT_SCOPE_LINK, inet_select_addr, ip_dev_find};
+use crate::net::inet::ifaddr::{RT_SCOPE_LINK, inet_addr_onlink, inet_select_addr, ip_dev_find};
 use crate::net::inet::nexthop::SelectedNh;
 use crate::net::ipv4::Ipv4Addr;
 use crate::sync::rcu::RcuHead;
@@ -118,6 +120,26 @@ pub struct OutKey {
     pub anysrc: bool,
 }
 
+impl OutKey {
+    /// The flow from `saddr` to `daddr` through `oif` a lookup of ours
+    /// sees
+    pub fn flow(&self, daddr: Ipv4Addr, saddr: Ipv4Addr, oif: u32) -> FlowKey {
+        FlowKey {
+            daddr,
+            saddr,
+            oif,
+            iif: LOOPBACK_IFINDEX,
+            tos: self.tos,
+            mark: self.mark,
+            uid: self.uid,
+            proto: self.proto,
+            sport: self.sport,
+            dport: self.dport,
+            ..Default::default()
+        }
+    }
+}
+
 /// Route a locally generated packet of no socket (`output_key` with
 /// zero mark, uid and ports)
 pub fn output(
@@ -153,9 +175,15 @@ pub fn bind_exception(net: &NetNamespace, rt: &mut Rtable) {
     let Some(ex) = &rt.nh_exceptions else {
         return;
     };
-    if let Some(m) = ex.find(rt.daddr, fnhe_genid(net)) {
+    let Some(known) = ex.find(rt.daddr, fnhe_genid(net)) else {
+        return;
+    };
+    if let Some(m) = known.pmtu {
         rt.mtu = rt.mtu.min(m.mtu);
         rt.mtu_locked = m.locked;
+    }
+    if known.gw.is_some() {
+        rt.gateway = known.gw;
     }
 }
 
@@ -215,19 +243,7 @@ fn output_fib(
         }
         return make(lo()?, daddr, saddr, None, 0);
     }
-    let key = FlowKey {
-        daddr,
-        saddr,
-        oif,
-        iif: LOOPBACK_IFINDEX,
-        tos: k.tos,
-        mark: k.mark,
-        uid: k.uid,
-        proto: k.proto,
-        sport: k.sport,
-        dport: k.dport,
-        ..Default::default()
-    };
+    let key = k.flow(daddr, saddr, oif);
     let res = match net.fib.lookup(&key) {
         Ok(r) => r,
         Err(e) => {
@@ -340,6 +356,8 @@ fn make(
 /// ip_rt_min_pmtu / ip_rt_mtu_expires
 const MIN_PMTU: u32 = 552;
 const PMTU_EXPIRES: u64 = 600_000;
+/// ip_rt_gc_timeout: how long a redirect is believed
+const GC_TIMEOUT: u64 = 300_000;
 
 /// Exception chains per nexthop, and the depth past which the oldest
 /// is reused (Linux FNHE_HASH_SHIFT, FNHE_RECLAIM_DEPTH)
@@ -360,12 +378,14 @@ unsafe impl crate::sync::UniqueOwner for FnheLock {}
 static FNHE_LOCK: crate::sync::spin::Mutex<FnheLock> = crate::sync::spin::Mutex::new(FnheLock(()));
 
 /// A learned exception for one destination through a nexthop (Linux
-/// struct fib_nh_exception, its PMTU part). Peer-driven (ICMP frag
-/// needed), so bounded per chain; it expires after 10 minutes.
+/// struct fib_nh_exception). Peer-driven (ICMP frag needed, redirects),
+/// so bounded per chain; it expires after 10 minutes, 5 for a redirect.
 pub struct FibNhException {
     daddr: Ipv4Addr,
     /// Generation it was learned in (Linux fnhe_genid), under FNHE_LOCK
     genid: AtomicU32,
+    /// Gateway a redirect named, 0 = none (Linux fnhe_gw)
+    gw: AtomicU32,
     /// Path MTU, 0 = none (Linux fnhe_pmtu, READ_ONCE by readers)
     pmtu: AtomicU32,
     /// It is ip_rt_min_pmtu, the path's being less (fnhe_mtu_locked)
@@ -389,6 +409,13 @@ type FnheChain = RcuHList<FnheLink, FnheLock>;
 pub struct Pmtu {
     pub mtu: u32,
     pub locked: bool,
+}
+
+/// What is known of one destination (Linux fnhe_gw, fnhe_pmtu)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Learned {
+    pub gw: Option<Ipv4Addr>,
+    pub pmtu: Option<Pmtu>,
 }
 
 /// A nexthop's exceptions (Linux nhc_exceptions): the chains, allocated
@@ -427,11 +454,10 @@ impl NhExceptions {
         Some(self.0.call_once(|| h))
     }
 
-    /// The valid path MTU learned towards `daddr` in generation
-    /// `genid`, if any: an expired exception is deleted (Linux
-    /// find_exception), one of an older generation reset
-    /// (rt_bind_exception)
-    pub fn find(&self, daddr: Ipv4Addr, genid: u32) -> Option<Pmtu> {
+    /// What was learned of `daddr` in generation `genid`, if anything:
+    /// an expired exception is deleted (Linux find_exception), one of an
+    /// older generation reset (rt_bind_exception)
+    pub fn find(&self, daddr: Ipv4Addr, genid: u32) -> Option<Learned> {
         let chain = self.chain(daddr)?;
         let now = crate::net::neigh::now_ms();
         {
@@ -442,7 +468,11 @@ impl NhExceptions {
                 if e.genid.load(Relaxed) == genid {
                     let mtu = e.pmtu.load(Relaxed);
                     let locked = e.mtu_locked.load(Relaxed);
-                    return (mtu != 0).then_some(Pmtu { mtu, locked });
+                    let gw = Ipv4Addr(e.gw.load(Relaxed));
+                    return Some(Learned {
+                        gw: (!gw.is_unspecified()).then_some(gw),
+                        pmtu: (mtu != 0).then_some(Pmtu { mtu, locked }),
+                    });
                 }
                 drop(g);
                 self.reset_stale(daddr, genid);
@@ -454,8 +484,8 @@ impl NhExceptions {
     }
 
     /// Reset the exception for `daddr` if it is of a generation other
-    /// than `genid` (Linux rt_bind_exception under fnhe_lock: no path
-    /// MTU, no expiry, the current generation)
+    /// than `genid` (Linux rt_bind_exception under fnhe_lock: no
+    /// gateway, no path MTU, no expiry, the current generation)
     fn reset_stale(&self, daddr: Ipv4Addr, genid: u32) {
         let Some(chain) = self.chain(daddr) else {
             return;
@@ -465,6 +495,7 @@ impl NhExceptions {
             && e.genid.load(Relaxed) != genid
         {
             e.genid.store(genid, Relaxed);
+            e.gw.store(0, Relaxed);
             e.pmtu.store(0, Relaxed);
             e.expires.store(0, Relaxed);
             e.mtu_locked.store(false, Relaxed);
@@ -505,12 +536,12 @@ impl NhExceptions {
         }
     }
 
-    /// Record path MTU `pmtu` towards `daddr` until `expires`, in
+    /// Record what `new` says of `daddr` until `expires`, in
     /// generation `genid` (Linux update_or_create_fnhe): an existing
     /// exception is updated in place; a new one is allocated GFP_ATOMIC
     /// under the lock, the oldest of a chain past its (randomized)
     /// depth removed first. No memory: nothing is learned.
-    fn update(&self, daddr: Ipv4Addr, pmtu: Pmtu, expires: u64, genid: u32) {
+    fn update(&self, daddr: Ipv4Addr, new: Learned, expires: u64, genid: u32) {
         let now = crate::net::neigh::now_ms();
         let mut o = FNHE_LOCK.lock();
         let Some(chains) = self.chains(&o) else {
@@ -524,8 +555,13 @@ impl NhExceptions {
             .find(|e| e.daddr == daddr)
         {
             e.genid.store(genid, Relaxed);
-            e.pmtu.store(pmtu.mtu, Relaxed);
-            e.mtu_locked.store(pmtu.locked, Relaxed);
+            if let Some(gw) = new.gw {
+                e.gw.store(gw.0, Relaxed);
+            }
+            if let Some(p) = new.pmtu {
+                e.pmtu.store(p.mtu, Relaxed);
+                e.mtu_locked.store(p.locked, Relaxed);
+            }
             e.expires.store(expires.max(1), Relaxed);
             e.stamp.store(now, Relaxed);
             return;
@@ -540,8 +576,9 @@ impl NhExceptions {
         let e = FibNhException {
             daddr,
             genid: AtomicU32::new(genid),
-            pmtu: AtomicU32::new(pmtu.mtu),
-            mtu_locked: AtomicBool::new(pmtu.locked),
+            gw: AtomicU32::new(new.gw.unwrap_or_default().0),
+            pmtu: AtomicU32::new(new.pmtu.map_or(0, |p| p.mtu)),
+            mtu_locked: AtomicBool::new(new.pmtu.is_some_and(|p| p.locked)),
             expires: AtomicU64::new(expires.max(1)),
             stamp: AtomicU64::new(now),
             link: HNode::new(),
@@ -577,19 +614,107 @@ pub fn update_pmtu(net: &NetNamespace, rt: &Rtable, mtu: u32) {
         return;
     }
     let locked = mtu < MIN_PMTU;
-    let pmtu = Pmtu {
-        mtu: if locked { rt.mtu.min(MIN_PMTU) } else { mtu },
-        locked,
+    let new = Learned {
+        gw: None,
+        pmtu: Some(Pmtu {
+            mtu: if locked { rt.mtu.min(MIN_PMTU) } else { mtu },
+            locked,
+        }),
     };
     let expires = crate::net::neigh::now_ms() + PMTU_EXPIRES;
     let genid = fnhe_genid(net);
     if let Some(fi) = &rt.fi
         && fi.nh_count() > 1
     {
-        fi.for_each_nh_exceptions(|ex| ex.update(rt.daddr, pmtu, expires, genid));
+        fi.for_each_nh_exceptions(|ex| ex.update(rt.daddr, new, expires, genid));
     } else if let Some(ex) = &rt.nh_exceptions {
-        ex.update(rt.daddr, pmtu, expires, genid);
+        ex.update(rt.daddr, new, expires, genid);
     }
+}
+
+/// Teach the route of the packet `e` quotes, sent through `oif` (0:
+/// any) with `k` (Linux __ipv4_sk_update_pmtu, __ipv4_sk_redirect and
+/// their socketless forms)
+pub fn learn(net: &NetNamespace, e: &IcmpErr<'_>, oif: u32, k: &OutKey) {
+    let (daddr, saddr) = (e.inner_daddr(), e.inner_saddr());
+    // No route with a source that is not ours
+    let Ok(rt) = output_key(net, daddr, saddr, oif, k) else {
+        return;
+    };
+    if e.redirect() {
+        do_redirect(net, &rt, &k.flow(daddr, saddr, oif), e);
+    } else {
+        update_pmtu(net, &rt, e.info);
+    }
+}
+
+/// A redirect for the packets `key` routes by `rt` (Linux
+/// __ip_do_redirect): `from`, received on `dev`, says that `gw` is the
+/// better way. Believed from the present gateway alone, of a gateway
+/// that may be one, and once its link address is known.
+pub fn do_redirect(net: &NetNamespace, rt: &Rtable, key: &FlowKey, e: &IcmpErr<'_>) {
+    // Net, net and TOS, host, host and TOS
+    if e.code & 7 > 3 || rt.gateway != Some(e.from) {
+        return;
+    }
+    let Some(dev) = net.dev_get_by_index(e.rx.ifindex) else {
+        return;
+    };
+    let gw = Ipv4Addr(e.info);
+    if !redirect_ok(net, &dev, gw, e.from) {
+        if orconf(net, &dev.in_dev().cnf, ci::LOG_MARTIANS) && crate::net::net_ratelimit() {
+            crate::printkln!(
+                "IPv4: Redirect from {} on {} about {} ignored; advised path = {} -> {}",
+                e.from,
+                dev.name(),
+                gw,
+                e.inner_saddr(),
+                e.inner_daddr()
+            );
+        }
+        return;
+    }
+    let tbl = crate::net::arp::arp_tbl();
+    let Ok(n) = tbl.create(&rt.dev, &crate::net::neigh::key4(gw), false) else {
+        return;
+    };
+    if n.state() & crate::net::neigh::nud::VALID == 0 {
+        // Ask; the next redirect will find it known
+        tbl.event_send(&n);
+        return;
+    }
+    let Ok(res) = net.fib.lookup(key) else {
+        return;
+    };
+    let res = net.fib.select_default(res, key);
+    if let Ok(nh) = res.select_nh(key, net.hash_mix) {
+        let new = Learned {
+            gw: Some(gw),
+            pmtu: None,
+        };
+        let expires = crate::net::neigh::now_ms() + GC_TIMEOUT;
+        nh.exceptions
+            .update(key.daddr, new, expires, fnhe_genid(net));
+    }
+}
+
+/// May `dev` be redirected from gateway `old` to `gw` (Linux
+/// __ip_do_redirect's reject_redirect)?
+fn redirect_ok(net: &NetNamespace, dev: &NetDevice, gw: Ipv4Addr, old: Ipv4Addr) -> bool {
+    let cnf = &dev.in_dev().cnf;
+    if gw == old
+        || !rx_redirects(net, dev)
+        || gw.is_multicast()
+        || gw.is_broadcast()
+        || gw.is_unspecified()
+    {
+        return false;
+    }
+    if orconf(net, cnf, ci::SHARED_MEDIA) {
+        return net.fib.addr_type(gw) == RouteType::Unicast;
+    }
+    inet_addr_onlink(dev, gw, old)
+        && (!orconf(net, cnf, ci::SECURE_REDIRECTS) || net.fib.is_gateway(gw, dev))
 }
 
 /// The current exception generation (Linux fnhe_genid)
@@ -622,6 +747,42 @@ mod tests {
         Pmtu { mtu, locked: false }
     }
 
+    fn pm(m: Pmtu) -> Learned {
+        Learned {
+            gw: None,
+            pmtu: Some(m),
+        }
+    }
+
+    fn found(nh: &NhExceptions, d: Ipv4Addr, genid: u32) -> Option<Pmtu> {
+        nh.find(d, genid).and_then(|l| l.pmtu)
+    }
+
+    /// A gateway and a path MTU are learned each by itself and forgotten
+    /// together
+    #[test]
+    fn redirected_exception() {
+        let nh = NhExceptions::default();
+        let (d, gw) = (ip(192, 0, 2, 1), ip(192, 0, 2, 254));
+        let later = crate::net::neigh::now_ms() + 60_000;
+        let to = Learned {
+            gw: Some(gw),
+            pmtu: None,
+        };
+        nh.update(d, pm(m(1400)), later, 0);
+        nh.update(d, to, later, 0);
+        let both = Learned {
+            gw: Some(gw),
+            pmtu: Some(m(1400)),
+        };
+        assert_eq!(nh.find(d, 0), Some(both));
+        nh.update(d, pm(m(1300)), later, 0);
+        assert_eq!(nh.find(d, 0).unwrap().gw, Some(gw));
+        // Another generation
+        assert_eq!(nh.find(d, 1), None);
+        assert_eq!(nh.find(d, 1), Some(Learned::default()));
+    }
+
     /// The device's MTU changed (Linux fnhe_update_pmtu): a path MTU
     /// above it comes down, one equal to the old MTU follows, a smaller
     /// one stays; a locked one is replaced only by a smaller MTU
@@ -636,18 +797,18 @@ mod tests {
             mtu: 552,
             locked: true,
         };
-        nh.update(a, m(1400), later, 0);
-        nh.update(b, m(1000), later, 0);
-        nh.update(c, locked, later, 0);
+        nh.update(a, pm(m(1400)), later, 0);
+        nh.update(b, pm(m(1000)), later, 0);
+        nh.update(c, pm(locked), later, 0);
         nh.update_mtu(1300, 1500);
-        assert_eq!(nh.find(a, 0), Some(m(1300)));
-        assert_eq!(nh.find(b, 0), Some(m(1000)));
+        assert_eq!(found(&nh, a, 0), Some(m(1300)));
+        assert_eq!(found(&nh, b, 0), Some(m(1000)));
         nh.update_mtu(1500, 1300);
-        assert_eq!(nh.find(a, 0), Some(m(1500)));
-        assert_eq!(nh.find(b, 0), Some(m(1000)));
-        assert_eq!(nh.find(c, 0), Some(locked));
+        assert_eq!(found(&nh, a, 0), Some(m(1500)));
+        assert_eq!(found(&nh, b, 0), Some(m(1000)));
+        assert_eq!(found(&nh, c, 0), Some(locked));
         nh.update_mtu(500, 1500);
-        assert_eq!(nh.find(c, 0), Some(m(500)));
+        assert_eq!(found(&nh, c, 0), Some(m(500)));
     }
 
     /// An exception is found until deleted, updated in place, and a
@@ -656,15 +817,15 @@ mod tests {
     fn exceptions() {
         let nh = NhExceptions::default();
         let d = ip(192, 0, 2, 1);
-        assert_eq!(nh.find(d, 0), None);
+        assert_eq!(found(&nh, d, 0), None);
         let later = crate::net::neigh::now_ms() + 60_000;
-        nh.update(d, m(1400), later, 0);
-        assert_eq!(nh.find(d, 0), Some(m(1400)));
-        nh.update(d, m(1300), later, 0);
-        assert_eq!(nh.find(d, 0), Some(m(1300)));
+        nh.update(d, pm(m(1400)), later, 0);
+        assert_eq!(found(&nh, d, 0), Some(m(1400)));
+        nh.update(d, pm(m(1300)), later, 0);
+        assert_eq!(found(&nh, d, 0), Some(m(1300)));
         // Deleted (as an expired one is)
         nh.del(d);
-        assert_eq!(nh.find(d, 0), None);
+        assert_eq!(found(&nh, d, 0), None);
         // Destinations on one chain (same hash) reuse the oldest
         let h = fnhe_hashfun(d);
         let same: alloc::vec::Vec<Ipv4Addr> = (0..u32::MAX)
@@ -673,13 +834,13 @@ mod tests {
             .take(3 * FNHE_RECLAIM_DEPTH)
             .collect();
         for a in &same {
-            nh.update(*a, m(1000), later, 0);
+            nh.update(*a, pm(m(1000)), later, 0);
         }
         let g = crate::sync::rcu::read_lock();
         let depth = nh.chain(d).unwrap().iter(&g).count();
         assert!(depth <= 2 * FNHE_RECLAIM_DEPTH, "depth {depth}");
         drop(g);
-        assert_eq!(nh.find(*same.last().unwrap(), 0), Some(m(1000)));
+        assert_eq!(found(&nh, *same.last().unwrap(), 0), Some(m(1000)));
     }
 
     /// After a flush (a new generation) an exception counts as reset:
@@ -689,15 +850,15 @@ mod tests {
         let nh = NhExceptions::default();
         let d = ip(198, 51, 100, 9);
         let later = crate::net::neigh::now_ms() + 60_000;
-        nh.update(d, m(1280), later, 4);
-        assert_eq!(nh.find(d, 4), Some(m(1280)));
-        assert_eq!(nh.find(d, 5), None);
-        assert_eq!(nh.find(d, 5), None);
-        assert_eq!(nh.find(d, 4), None);
+        nh.update(d, pm(m(1280)), later, 4);
+        assert_eq!(found(&nh, d, 4), Some(m(1280)));
+        assert_eq!(found(&nh, d, 5), None);
+        assert_eq!(found(&nh, d, 5), None);
+        assert_eq!(found(&nh, d, 4), None);
         let g = crate::sync::rcu::read_lock();
         assert_eq!(nh.chain(d).unwrap().iter(&g).count(), 1);
         drop(g);
-        nh.update(d, m(1300), later, 5);
-        assert_eq!(nh.find(d, 5), Some(m(1300)));
+        nh.update(d, pm(m(1300)), later, 5);
+        assert_eq!(found(&nh, d, 5), Some(m(1300)));
     }
 }
