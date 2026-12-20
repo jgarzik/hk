@@ -558,8 +558,13 @@ impl PageGuard {
     /// Zero `[off, off + len)` of this locked page using volatile stores
     /// (safe even while user mappings may read the page; Linux
     /// `folio_zero_range`). Panics if the range exceeds `PAGE_SIZE`.
+    ///
+    /// # Safety
+    /// `self` must guard a live, pinned user/page-cache RAM frame meant to be
+    /// written (not slab, page-table, kernel data, or unmapped physical memory),
+    /// since [`PageGuard::lock`] accepts any raw `PhysAddr`.
     #[inline]
-    pub fn zero_range(&self, off: usize, len: usize) {
+    pub unsafe fn zero_range(&self, off: usize, len: usize) {
         assert!(
             off.checked_add(len)
                 .is_some_and(|end| end <= 1 << PAGE_SHIFT),
@@ -568,25 +573,33 @@ impl PageGuard {
         if len == 0 {
             return;
         }
-        // SAFETY: `self` proves `PG_locked` is held on a live RAM frame and
-        // `[off, off + len)` was bounds-checked against `PAGE_SIZE`.
+        // SAFETY: `self` holds `PG_locked`, `[off, off + len)` was bounds-checked
+        // against `PAGE_SIZE`, and the caller guarantees this is a writable RAM frame.
         unsafe { zero_frame_racy(self.phys, off, len) };
     }
 
     /// Zero this entire locked page (`[0, PAGE_SIZE)`).
+    ///
+    /// # Safety
+    /// Same as [`Self::zero_range`].
     #[inline]
-    pub fn zero_all(&self) {
-        self.zero_range(0, 1 << PAGE_SHIFT);
+    pub unsafe fn zero_all(&self) {
+        // SAFETY: caller contract; full page range is in bounds.
+        unsafe { self.zero_range(0, 1 << PAGE_SHIFT) };
     }
 
     /// Zero `[from, PAGE_SIZE)` of this locked page.
+    ///
+    /// # Safety
+    /// Same as [`Self::zero_range`].
     #[inline]
-    pub fn zero_from(&self, from: usize) {
+    pub unsafe fn zero_from(&self, from: usize) {
         assert!(
             from <= 1 << PAGE_SHIFT,
             "PageGuard::zero_from out of bounds: from={from}"
         );
-        self.zero_range(from, (1 << PAGE_SHIFT) - from);
+        // SAFETY: caller contract; `[from, PAGE_SIZE)` is in bounds.
+        unsafe { self.zero_range(from, (1 << PAGE_SHIFT) - from) };
     }
 
     /// Transfer ownership of `PG_locked` (e.g., to a caller expecting a locked

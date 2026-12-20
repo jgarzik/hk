@@ -159,7 +159,8 @@ pub fn mpage_read_folio(inode: &Inode, page: PageGuard, get_block: GetBlock) {
     };
     let blkbits = inode.blkbits();
     if first_hole != PAGE_SIZE >> blkbits {
-        page.zero_range(first_hole << blkbits, PAGE_SIZE - (first_hole << blkbits));
+        // SAFETY: `page` is a pinned, locked page-cache frame for `inode`.
+        unsafe { page.zero_range(first_hole << blkbits, PAGE_SIZE - (first_hole << blkbits)) };
     }
     match run {
         Some(r) => {
@@ -324,7 +325,8 @@ pub fn mpage_write_folio(
         // The page straddles i_size: zeroed past it on each and every
         // write, as it may be mmapped
         let length = (i_size - pos) as usize;
-        page.zero_range(length, PAGE_SIZE - length);
+        // SAFETY: `page` is a pinned, locked page-cache frame for `inode`.
+        unsafe { page.zero_range(length, PAGE_SIZE - length) };
     }
     let w = WriteIo {
         phys,

@@ -141,12 +141,12 @@ pub trait Aops: Sync {
         dirty_folio(m, phys);
     }
 
-    /// Bytes [offset, offset + len) of the locked page `phys`, which has
+    /// Bytes [offset, offset + len) of the locked `page`, which has
     /// private data, are being truncated (Linux ->invalidate_folio):
     /// the private data must stop referring to them, and goes if the
     /// whole page does. Default: nothing (no private data).
-    fn invalidate_folio(&self, m: &AddressSpace, phys: u64, offset: usize, len: usize) {
-        let _ = (m, phys, offset, len);
+    fn invalidate_folio(&self, m: &AddressSpace, page: &PageGuard, offset: usize, len: usize) {
+        let _ = (m, page, offset, len);
     }
 
     /// Release the private data of the locked page `phys`, so the page
@@ -182,7 +182,8 @@ struct NoAops;
 
 impl Aops for NoAops {
     fn read_folio(&self, _inode: &Inode, page: PageGuard, _index: u64) -> Result<(), KernelError> {
-        page.zero_all();
+        // SAFETY: `page` is a pinned, locked page-cache frame owned by the mapping.
+        unsafe { page.zero_all() };
         set_uptodate(page.phys_u64());
         Ok(())
     }
@@ -618,20 +619,21 @@ pub fn filemap_release_folio(m: &AddressSpace, phys: u64) -> bool {
 
 /// Bytes [offset, offset + len) of the locked page are truncated
 /// (Linux folio_invalidate)
-fn folio_invalidate(m: &AddressSpace, phys: u64, offset: usize, len: usize) {
-    m.aops().invalidate_folio(m, phys, offset, len);
+fn folio_invalidate(m: &AddressSpace, page: &PageGuard, offset: usize, len: usize) {
+    m.aops().invalidate_folio(m, page, offset, len);
 }
 
-/// Truncate the locked page `phys` out of `m` (Linux
+/// Truncate the locked `guard` out of `m` (Linux
 /// truncate_inode_folio: truncate_cleanup_folio, then
 /// filemap_remove_folio): its private data invalidated whole first; a
 /// page whose data stays busy leaves the cache with it
-fn truncate_folio(m: &AddressSpace, phys: u64) {
+fn truncate_folio(m: &AddressSpace, guard: &PageGuard) {
+    let phys = guard.phys_u64();
     if page(phys).mapping.load(Ordering::Acquire) != m.key() {
         return;
     }
     if folio_private(phys).is_some() {
-        folio_invalidate(m, phys, 0, PAGE_SIZE);
+        folio_invalidate(m, guard, 0, PAGE_SIZE);
     }
     remove(m, phys);
 }
@@ -1014,7 +1016,7 @@ fn truncate_pages(m: &AddressSpace, from: u64, last: u64) {
                 let guard = PageGuard::lock(PhysAddr::new(phys));
                 let still_ours = page(phys).mapping.load(Ordering::Acquire) == m.key();
                 if still_ours {
-                    truncate_folio(m, phys);
+                    truncate_folio(m, &guard);
                 }
                 drop(guard);
                 put_page(phys);
@@ -1578,8 +1580,11 @@ pub fn simple_write_begin(inode: &Inode, pos: u64, len: usize) -> Result<PageGua
     let page = grab(inode.i_mapping(), pos / PAGE_SIZE as u64)?;
     if !uptodate(page.phys_u64()) && len != PAGE_SIZE {
         let from = (pos % PAGE_SIZE as u64) as usize;
-        page.zero_range(0, from);
-        page.zero_from(from + len);
+        // SAFETY: `page` is a pinned, locked page-cache frame from `grab`.
+        unsafe {
+            page.zero_range(0, from);
+            page.zero_from(from + len);
+        }
     }
     Ok(page)
 }
@@ -1598,7 +1603,8 @@ pub fn simple_write_end(
     if !uptodate(phys) {
         if copied < len {
             let from = (pos % PAGE_SIZE as u64) as usize;
-            page.zero_range(from + copied, len - copied);
+            // SAFETY: `page` is a pinned, locked page-cache frame from `write_begin`.
+            unsafe { page.zero_range(from + copied, len - copied) };
         }
         set_uptodate(phys);
     }
@@ -1783,7 +1789,8 @@ pub fn grab_nowait(inode: &Inode, at: u64, n: usize) -> Result<PageGuard, Kernel
         return Err(KernelError::WouldBlock);
     }
     if !uptodate(phys) && index * PAGE_SIZE as u64 >= inode.get_size() {
-        guard.zero_all();
+        // SAFETY: `guard` is a pinned, locked page-cache frame looked up in `m`.
+        unsafe { guard.zero_all() };
         set_uptodate(phys);
     }
     Ok(guard)
@@ -1914,12 +1921,13 @@ pub fn truncate_pagecache(inode: &Inode, size: u64) {
     {
         let guard = PageGuard::lock(PhysAddr::new(phys));
         if uptodate(phys) {
-            guard.zero_from(off);
+            // SAFETY: `guard` is a pinned, locked page-cache frame from `m`.
+            unsafe { guard.zero_from(off) };
         }
         // Linux truncate_inode_partial_folio: the private data past the
         // size goes too
         if page(phys).mapping.load(Ordering::Acquire) == m.key() && folio_private(phys).is_some() {
-            folio_invalidate(m, phys, off, PAGE_SIZE - off);
+            folio_invalidate(m, &guard, off, PAGE_SIZE - off);
         }
         drop(guard);
         put_page(phys);
@@ -1949,7 +1957,8 @@ pub fn punch_range(inode: &Inode, start: u64, end: u64) {
         }) {
             let guard = PageGuard::lock(PhysAddr::new(phys));
             if uptodate(phys) {
-                guard.zero_range(from as usize, (to - from) as usize);
+                // SAFETY: `guard` is a pinned, locked page-cache frame from `m`.
+                unsafe { guard.zero_range(from as usize, (to - from) as usize) };
             }
             drop(guard);
             put_page(phys);
@@ -2008,7 +2017,8 @@ fn falloc_page(m: &AddressSpace, index: u64) -> Result<(), KernelError> {
     };
     let phys = guard.phys_u64();
     if old.is_some() && !uptodate(phys) {
-        guard.zero_all();
+        // SAFETY: `guard` is a pinned, locked page-cache frame from `m`.
+        unsafe { guard.zero_all() };
         set_uptodate(phys);
     }
     drop(guard);

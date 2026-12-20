@@ -62,7 +62,8 @@ impl Aops for RamfsAops {
         page: crate::mm::page::PageGuard,
         _index: u64,
     ) -> Result<(), KernelError> {
-        page.zero_all();
+        // SAFETY: `page` is a pinned, locked page-cache frame for this ramfs inode.
+        unsafe { page.zero_all() };
         filemap::set_uptodate(page.phys_u64());
         Ok(())
     }

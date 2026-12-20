@@ -63,11 +63,12 @@ infallible, so each one is investigated, not written off.
 
 Remaining raw-pointer/integer patterns that still need a safe wrapper:
 
-- **Frames:** an owned / PTL-held frame borrow type in place of the
-  `mm/page.rs` `frame_bytes` unsafe fn (callers: pipe, fault, iov_iter,
-  fs_bridge) and raw-bio `zero_frame_racy` (`block/dio.rs`,
-  `fs/pageio/buffer.rs` `guard_bio_eod`). Locked page-cache pages now
-  carry `PageGuard` with safe `zero_range`/`zero_all`/`zero_from`.
+- **Frames:** an owned / page-locked / PTL-held typed folio handle in place
+  of raw `PhysAddr` in `mm/page.rs` (`frame_bytes`, `zero_frame_racy`, and
+  `PageGuard::zero_range`/`zero_all`/`zero_from`, which remain `unsafe`
+  because safe `PageGuard::lock` accepts any `PhysAddr` rather than proving
+  a pinned writable page-cache frame; callers: pipe, fault, iov_iter,
+  fs_bridge, filemap, buffer, mpage, `block/dio.rs`).
 - **Lists:** an intrusive `CursorMut` for the walk-and-remove loops
   (futex, waitqueue, sched, percpu).
 - **Callbacks:** smp calls with a plain `usize` (`smp_call_function_many`

@@ -499,8 +499,14 @@ impl Aops for BdevAops {
     }
 
     /// Linux block_invalidate_folio
-    fn invalidate_folio(&self, m: &filemap::AddressSpace, phys: u64, offset: usize, len: usize) {
-        buffer::block_invalidate_folio(m, phys, offset, len);
+    fn invalidate_folio(
+        &self,
+        m: &filemap::AddressSpace,
+        page: &crate::mm::page::PageGuard,
+        offset: usize,
+        len: usize,
+    ) {
+        buffer::block_invalidate_folio(m, page, offset, len);
     }
 }
 

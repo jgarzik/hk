@@ -448,6 +448,15 @@ fn do_huge_anon(mm: &Mm, t: PgTables<'_>, addr: u64, area: &Area) -> bool {
     true
 }
 
+/// Resolved page for a non-swap fault: physical frame with a PTE reference,
+/// optional page-cache lock guard (held across PTE install), and whether it
+/// must be mapped read-only (write-protect).
+struct FaultPage {
+    phys: u64,
+    guard: Option<super::page::PageGuard>,
+    wp: bool,
+}
+
 /// The page to map at `addr` of a VMA with no page there yet, with a
 /// reference for the new PTE: the page cache's for a file that maps its
 /// cache (tmpfs files of shared anonymous memory and SysV shm included,
@@ -458,15 +467,6 @@ fn do_huge_anon(mm: &Mm, t: PgTables<'_>, addr: u64, area: &Area) -> bool {
 /// once mapped) and whether it must be mapped read-only (a private
 /// mapping's page-cache page: a write copies it, Linux do_read_fault).
 /// `major` as in `fault`.
-/// Resolved page for a non-swap fault: physical frame with a PTE reference,
-/// optional page-cache lock guard (held across PTE install), and whether it
-/// must be mapped read-only (write-protect).
-struct FaultPage {
-    phys: u64,
-    guard: Option<super::page::PageGuard>,
-    wp: bool,
-}
-
 fn fault_page(
     addr: u64,
     area: &Area,

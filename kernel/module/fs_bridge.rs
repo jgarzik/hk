@@ -505,8 +505,14 @@ impl Aops for ModuleFs {
         written
     }
 
-    fn invalidate_folio(&self, m: &AddressSpace, phys: u64, offset: usize, length: usize) {
-        buffer::block_invalidate_folio(m, phys, offset, length);
+    fn invalidate_folio(
+        &self,
+        m: &AddressSpace,
+        page: &crate::mm::page::PageGuard,
+        offset: usize,
+        length: usize,
+    ) {
+        buffer::block_invalidate_folio(m, page, offset, length);
     }
 
     fn release_folio(&self, m: &AddressSpace, phys: u64) -> bool {
