@@ -478,6 +478,10 @@ pub fn exit_participate() {
         let gone = core::mem::take(&mut s.pending);
         let notify =
             s.jobctl & STOP_PENDING != 0 && g.as_mut().is_some_and(|g| participate(g, &mut s));
+        // Unconditionally clear trap/pending bits and wake any tracer stuck
+        // in `wait_trapping()` even when `STOP_PENDING == 0` (P2-27).
+        s.jobctl &= !PENDING_MASK;
+        clear_trapping(&mut s);
         (notify, gone)
     };
     // Dropped before the parent's notice, which takes its siglock

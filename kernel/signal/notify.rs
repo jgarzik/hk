@@ -321,7 +321,7 @@ fn chld_notice(table: &GlobalTaskTable, tid: Tid, ns: &crate::ns::PidNamespace) 
     // do_notify_parent: task_cputime + signal->utime/stime)
     let mut c = crate::task::cputime::task_cputime(t.task);
     if let Some(s) = t.task.cpu_group() {
-        c = c + s.dead_times();
+        c = c + s.dead_times(table);
     }
     let (utime, stime) = (c.utime, c.stime);
     let (code, st) = chld_code(status);

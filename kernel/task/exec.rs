@@ -1219,10 +1219,9 @@ fn de_thread(me: &crate::task::Task) -> KernelResult<()> {
         return Ok(());
     };
     if exec_waits(me) {
-        if !sig.start_exec(me) {
+        if !crate::signal::start_exec_and_zap(me, &sig) {
             return Err(KernelError::WouldBlock);
         }
-        crate::signal::zap_group_others(me);
         // Woken by each release of one of its threads and by its
         // leader's exit (Linux de_thread: TASK_KILLABLE until
         // notify_count drops, wake_up_process(sig->group_exec_task)
@@ -1238,7 +1237,7 @@ fn de_thread(me: &crate::task::Task) -> KernelResult<()> {
             schedule();
         };
         set_current_state(SleepState::Running);
-        sig.end_exec(me);
+        crate::signal::end_exec(me, &sig);
         r?;
     }
     // Released after TASKLIST: the old leader and exited threads

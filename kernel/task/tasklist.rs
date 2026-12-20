@@ -658,7 +658,7 @@ impl GlobalTaskTable {
             let mut g = crate::signal::SigGuard::lock(&h);
             self.unlink_thread(&t, &mut g);
             if let Some(s) = t.cpu_group() {
-                s.add_dead_times(crate::task::cputime::task_cputime(&t));
+                s.add_dead_times(self, crate::task::cputime::task_cputime(&t));
             }
             h.leave(&t, None, self, &g);
         }

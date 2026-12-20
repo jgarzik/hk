@@ -1017,10 +1017,19 @@ pub(crate) fn create_umh_task(
 
     let pgrp = crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, 0);
     let session = crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, 0);
-    TASKLIST.write().insert(task.clone());
-    if let Err(e) = crate::signal::init_umh_signal(&task, sighand, [pgrp, session]) {
-        TASKLIST.write().remove(tid);
-        return Err(e);
+    // Preallocate SignalStruct before TASKLIST.write() so `task` is inserted
+    // and given its sighand/SignalStruct atomically (never visible half-built).
+    let sig_struct = crate::signal::SignalStruct::alloc()?;
+    {
+        let mut table = TASKLIST.write();
+        table.insert(task.clone());
+        crate::signal::init_umh_signal_locked(
+            &mut table,
+            &task,
+            sighand,
+            sig_struct,
+            [pgrp, session],
+        );
     }
     attach_asleep(&task);
     new_pid.attached();
@@ -2060,7 +2069,7 @@ pub fn scheduler_tick() {
         } else {
             &s.sys_ticks
         };
-        ctr.fetch_add(1, Ordering::Relaxed);
+        crate::sync::Sole::sole_add(ctr, 1);
     }
     let resched = match me.se.class() {
         Class::Stop => false,
@@ -2404,7 +2413,7 @@ pub type Times = (u64, u64);
 /// wait_task_continued)
 pub fn rusage_both(table: &GlobalTaskTable, pid: Pid) -> Times {
     let ((u, s), sig) = crate::task::cputime::group_adjusted(table, pid);
-    let (cu, cs) = sig.map_or((0, 0), |g| g.child_times());
+    let (cu, cs) = sig.map_or((0, 0), |g| g.child_times(table));
     (u.saturating_add(cu), s.saturating_add(cs))
 }
 
@@ -2414,7 +2423,7 @@ pub fn children_times() -> (u64, u64) {
     table
         .view(&current())
         .and_then(|t| t.signal().cloned())
-        .map_or((0, 0), |s| s.child_times())
+        .map_or((0, 0), |s| s.child_times(&table))
 }
 
 /// Task `t`'s CPU affinity mask; None once it is reaped

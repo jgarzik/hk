@@ -187,7 +187,7 @@ fn wait_zombie(table: &mut GlobalTaskTable, w: &Wait) -> Option<(WaitReport, Unh
     }
     // The reaper's cutime/cstime
     if let Some(s) = current().cpu_group().cloned() {
-        s.add_child_times((report.2, report.3));
+        s.add_child_times(table, (report.2, report.3));
     }
     let gone = reap_locked(table, tid);
     Some((
@@ -216,7 +216,7 @@ fn zombie_report(table: &GlobalTaskTable, z: &TaskView<'_>) -> WaitReport {
     if z.leader
         && let Some(s) = z.signal()
     {
-        let (cu, cs) = s.child_times();
+        let (cu, cs) = s.child_times(table);
         utime = utime.saturating_add(cu);
         stime = stime.saturating_add(cs);
     }

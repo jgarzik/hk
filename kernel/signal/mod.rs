@@ -736,14 +736,14 @@ impl GroupPending {
     /// delayed stop signals, as they would pending
     fn delay(&self, sig: Signal) {
         for d in self.multiprocess.iter() {
-            let mut s = SigSet(d.signal.load(Ordering::Relaxed));
+            let mut s = d.signal.get();
             if sig == SIGCONT {
                 s = s.subtract(&STOP_SIGNALS);
             } else if sig.kernel_stop() {
                 s.remove(SIGCONT);
             }
             s.add(sig);
-            d.signal.store(s.0, Ordering::Relaxed);
+            d.signal.set(s);
         }
     }
 }
@@ -752,9 +752,13 @@ impl GroupPending {
 /// on its group's `GroupPending.multiprocess`
 struct DelayNode {
     /// Changed under the group's `SignalStruct.shared`
-    signal: AtomicU64,
+    signal: core::cell::Cell<SigSet>,
     link: crate::util::list::Link,
 }
+
+// SAFETY: `DelayNode` is private to `signal` and `signal` is only read or
+// written while holding the owning group's `SignalStruct.shared` (`siglock`).
+unsafe impl Sync for DelayNode {}
 
 crate::adapter!(DelayLink, DelayNode, link);
 
@@ -784,7 +788,7 @@ impl ForkDelay {
         let mut gp = grp.shared(&g);
         // SAFETY: linked by fork_signals_begin, still (`group` was set)
         unsafe { gp.multiprocess.remove(&raw const *self.node) };
-        SigSet(self.node.signal.load(Ordering::Relaxed))
+        self.node.signal.get()
     }
 }
 
@@ -802,7 +806,7 @@ impl Drop for ForkDelay {
 /// and the signal comes before the fork. ENOMEM.
 pub fn fork_signals_begin(me: &Task, thread: bool) -> KernelResult<ForkDelay> {
     let node = crate::util::kalloc::try_box(DelayNode {
-        signal: AtomicU64::new(0),
+        signal: core::cell::Cell::new(SigSet::EMPTY),
         link: crate::util::list::Link::new(),
     })?;
     let mut d = ForkDelay { group: None, node };
@@ -1032,37 +1036,37 @@ pub fn init_task_signal(
 }
 
 /// Initialize signal handlers and `SignalStruct` for a kernel usermode helper
-/// process (fallible, killable, not `SIGNAL_UNKILLABLE`).
-pub fn init_umh_signal(
+/// process under an existing `TASKLIST` write hold, so concurrent walkers
+/// never observe a half-initialized `UserProcess` without `sighand`.
+pub fn init_umh_signal_locked(
+    table: &mut crate::task::tasklist::GlobalTaskTable,
     t: &Task,
     sighand: Arc<SigHand>,
+    s: Arc<SignalStruct>,
     pids: [Option<Arc<crate::task::pid::Pid>>; 2],
-) -> Result<(), crate::util::error::KernelError> {
-    let s = SignalStruct::alloc()?;
+) {
     let state = TaskSignalState::new();
-    let mut table = TASKLIST.write();
     if table.view(t).is_some() {
-        sighand.get(&mut table);
+        sighand.get(table);
         let mut g = SigGuard::lock(&sighand);
-        s.set_owner(&mut table, &mut g, &sighand);
+        s.set_owner(table, &mut g, &sighand);
         let me = crate::task::tasklist::task_ref(t);
-        s.threads.access_mut(&mut table, &mut g).push_back(me);
+        s.threads.access_mut(table, &mut g).push_back(me);
         t.sig.set_owner(&mut g, &sighand);
         *sig_of(t, &g) = state;
         t.set_sigpending(false);
         drop(g);
-        t.sighand.replace(Some(sighand), &mut table).defer_put();
+        t.sighand.replace(Some(sighand), table).defer_put();
     }
     let pid = table.view(t).and_then(|v| v.thread_pid());
-    s.set_leader_pid(&mut table, pid);
+    s.set_leader_pid(table, pid);
     if table.view(t).is_some() {
         let [pg, ses] = pids;
-        s.pgrp.replace(pg, &mut table).defer_put();
-        s.session.replace(ses, &mut table).defer_put();
+        s.pgrp.replace(pg, table).defer_put();
+        s.session.replace(ses, table).defer_put();
         t.set_cpu_group(&s);
         table.attach_pids(t);
     }
-    Ok(())
 }
 
 /// Task `t`'s signal handlers, read under RCU (Linux
@@ -2443,18 +2447,30 @@ fn zap_threads(g: &SigGuard<'_>, s: &SignalStruct, except: Option<&Task>) {
     drop(j);
 }
 
-/// [`zap_threads`] of task `t`'s group but `except`, under its table's
-/// siglock (Linux do_group_exit, de_thread: siglock alone)
-fn zap_group(t: &Task, except: Option<&Task>) {
+/// Atomically mark `t`'s exec in `s.group_exit` and SIGKILL every other
+/// thread of `t`'s group under one `siglock` hold (Linux `de_thread`),
+/// preventing a racing group-exit or stop signal from landing in between.
+/// Returns `false` if the group is already exiting or another thread is
+/// exec'ing.
+pub fn start_exec_and_zap(t: &Task, s: &SignalStruct) -> bool {
     let rcu = crate::sync::rcu::read_lock();
-    if let (Some(g), Some(s)) = (lock_task_sighand(t, &rcu), t.cpu_group()) {
-        zap_threads(&g, s, except);
+    let Some(g) = lock_task_sighand(t, &rcu) else {
+        return false;
+    };
+    if !s.start_exec_locked(&g, t) {
+        return false;
     }
+    zap_threads(&g, s, Some(t));
+    true
 }
 
-/// SIGKILL every other thread of task `t`'s group (exec's de_thread)
-pub fn zap_group_others(t: &Task) {
-    zap_group(t, Some(t));
+/// Clear `t`'s exec marker from `s.group_exit` under `siglock` (unless a
+/// fatal signal took over).
+pub fn end_exec(t: &Task, s: &SignalStruct) {
+    let rcu = crate::sync::rcu::read_lock();
+    if let Some(g) = lock_task_sighand(t, &rcu) {
+        s.end_exec_locked(&g, t);
+    }
 }
 
 /// Queue SIGKILL for `t` under its table's siglock `g` (Linux sigaddset SIGKILL,
@@ -2854,10 +2870,11 @@ pub struct SignalStruct {
     /// CPU time (ns) of the group's threads already gone (Linux
     /// signal->utime, stime, sum_sched_runtime): added when one leaves
     /// the group, under TASKLIST's write lock; read under its read lock
-    dead_times: [AtomicU64; 3],
+    dead_times: crate::task::TableCell<crate::task::cputime::TaskCputime>,
     /// CPU time (ns) of reaped children and theirs (Linux
-    /// signal->cutime/cstime)
-    child_times: [AtomicU64; 2],
+    /// signal->cutime/cstime): updated under TASKLIST's write lock and
+    /// read under its read lock
+    child_times: crate::task::TableCell<(u64, u64)>,
     /// Process CPU timers' state (Linux signal->cputimer)
     pub cputimer: crate::time::cpu_timer::GroupCputimer,
     /// The group's utime/stime last reported, adjusted (Linux
@@ -2931,7 +2948,10 @@ pub enum GroupExit {
 }
 
 /// A thread group's exec_update_lock held for reading, until dropped
-pub struct ExecUpdateRead(Option<Arc<SignalStruct>>);
+pub struct ExecUpdateRead(
+    Option<Arc<SignalStruct>>,
+    core::marker::PhantomData<*const ()>,
+);
 
 impl ExecUpdateRead {
     /// Take task `t`'s (none once it is reaped or for a task without a
@@ -2941,7 +2961,7 @@ impl ExecUpdateRead {
         if let Some(s) = &s {
             s.exec_update.down_read();
         }
-        Self(s)
+        Self(s, core::marker::PhantomData)
     }
 }
 
@@ -2961,16 +2981,16 @@ impl CredGuard {
         let Some(s) = &self.0 else {
             return f();
         };
-        s.exec_update.down_write();
-        let r = f();
-        // SAFETY: taken just above by this task
-        unsafe { s.exec_update.up_write() };
-        r
+        let _g = s.exec_update.write();
+        f()
     }
 }
 
 /// A thread group's cred_guard_mutex, held until dropped
-pub struct CredGuard(Option<Arc<SignalStruct>>);
+pub struct CredGuard(
+    Option<Arc<SignalStruct>>,
+    core::marker::PhantomData<*const ()>,
+);
 
 impl CredGuard {
     /// Take task `t`'s (none once it is reaped or for a task without a
@@ -2986,7 +3006,7 @@ impl CredGuard {
                 .lock_raw_interruptible()
                 .map_err(|_| crate::util::error::KernelError::RestartNoIntr)?;
         }
-        Ok(Self(s))
+        Ok(Self(s, core::marker::PhantomData))
     }
 }
 
@@ -3081,8 +3101,8 @@ impl SignalStruct {
             session: crate::sync::rcu::RcuLockedArc::none(),
             wait_chldexit: crate::sync::waitqueue::WaitQueue::new(),
             live: AtomicU32::new(1),
-            dead_times: [const { AtomicU64::new(0) }; 3],
-            child_times: [AtomicU64::new(0), AtomicU64::new(0)],
+            dead_times: crate::task::TableCell::new(crate::task::cputime::TaskCputime::default()),
+            child_times: crate::task::TableCell::new((0, 0)),
             cputimer: crate::time::cpu_timer::GroupCputimer::new(),
             prev_cputime: crate::task::cputime::PrevCputime::new(),
             shared: crate::sync::InstanceCell::new(GroupPending::new()),
@@ -3099,7 +3119,7 @@ impl SignalStruct {
 
     /// Current `oom_score_adj` (Linux signal->oom_score_adj, in -1000..=1000)
     pub fn oom_score_adj(&self) -> i16 {
-        (self.oom_score_adj.load(Ordering::Acquire) & 0xffff) as u16 as i16
+        (self.oom_score_adj.load(Ordering::Relaxed) & 0xffff) as u16 as i16
     }
 
     /// Record `mm` as this thread group's OOM-victim address space
@@ -3127,7 +3147,7 @@ impl SignalStruct {
         if !(-1000..=1000).contains(&val) {
             return Err(crate::util::error::KernelError::InvalidArgument);
         }
-        let mut cur = self.oom_score_adj.load(Ordering::Acquire);
+        let mut cur = self.oom_score_adj.load(Ordering::Relaxed);
         loop {
             let min = ((cur >> 16) & 0xffff) as u16 as i16;
             if val < min && !privileged {
@@ -3138,8 +3158,8 @@ impl SignalStruct {
             match self.oom_score_adj.compare_exchange_weak(
                 cur,
                 next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
             ) {
                 Ok(_) => return Ok(()),
                 Err(v) => cur = v,
@@ -3150,8 +3170,8 @@ impl SignalStruct {
     /// Inherit `(oom_score_adj, oom_score_adj_min)` from parent on fork
     pub fn inherit_oom(&self, parent: &Self) {
         self.oom_score_adj.store(
-            parent.oom_score_adj.load(Ordering::Acquire),
-            Ordering::Release,
+            parent.oom_score_adj.load(Ordering::Relaxed),
+            Ordering::Relaxed,
         );
     }
 
@@ -3250,37 +3270,39 @@ impl SignalStruct {
     }
 
     /// A thread leaving the group takes its CPU time here (Linux
-    /// __exit_signal), TASKLIST held for writing: the only writer, so a
-    /// load and a store
-    pub fn add_dead_times(&self, t: crate::task::cputime::TaskCputime) {
-        use crate::sync::Sole;
-        self.dead_times[0].sole_add(t.utime);
-        self.dead_times[1].sole_add(t.stime);
-        self.dead_times[2].sole_add(t.sum_exec_runtime);
+    /// __exit_signal), TASKLIST held for writing.
+    pub fn add_dead_times(
+        &self,
+        table: &mut crate::task::tasklist::GlobalTaskTable,
+        t: crate::task::cputime::TaskCputime,
+    ) {
+        let d = self.dead_times.access_mut(table);
+        *d = *d + t;
     }
 
-    /// The CPU time of the group's threads already gone
-    pub fn dead_times(&self) -> crate::task::cputime::TaskCputime {
-        crate::task::cputime::TaskCputime {
-            utime: self.dead_times[0].load(Ordering::Relaxed),
-            stime: self.dead_times[1].load(Ordering::Relaxed),
-            sum_exec_runtime: self.dead_times[2].load(Ordering::Relaxed),
-        }
+    /// The CPU time of the group's threads already gone (TASKLIST held)
+    pub fn dead_times(
+        &self,
+        table: &crate::task::tasklist::GlobalTaskTable,
+    ) -> crate::task::cputime::TaskCputime {
+        *self.dead_times.access(table)
     }
 
     /// A reaped child's own and its children's (utime, stime) (Linux
-    /// wait_task_zombie: psig->cutime += ...)
-    pub fn add_child_times(&self, (u, s): (u64, u64)) {
-        self.child_times[0].fetch_add(u, Ordering::Relaxed);
-        self.child_times[1].fetch_add(s, Ordering::Relaxed);
+    /// wait_task_zombie: psig->cutime += ...), TASKLIST held for writing.
+    pub fn add_child_times(
+        &self,
+        table: &mut crate::task::tasklist::GlobalTaskTable,
+        (u, s): (u64, u64),
+    ) {
+        let c = self.child_times.access_mut(table);
+        c.0 = c.0.wrapping_add(u);
+        c.1 = c.1.wrapping_add(s);
     }
 
-    /// (cutime, cstime)
-    pub fn child_times(&self) -> (u64, u64) {
-        (
-            self.child_times[0].load(Ordering::Relaxed),
-            self.child_times[1].load(Ordering::Relaxed),
-        )
+    /// (cutime, cstime), TASKLIST held
+    pub fn child_times(&self, table: &crate::task::tasklist::GlobalTaskTable) -> (u64, u64) {
+        *self.child_times.access(table)
     }
 
     /// Its threads that have not started exiting, the caller included if
@@ -3349,17 +3371,21 @@ impl SignalStruct {
         }
     }
 
-    /// Start task `t`'s exec ending the other threads (de_thread): false
-    /// if the group is exiting or another thread is exec'ing
-    pub fn start_exec(&self, t: &Task) -> bool {
+    /// Start task `t`'s exec ending the other threads (de_thread) under its
+    /// table's siglock `g`: false if the group is exiting or another thread is
+    /// exec'ing.
+    fn start_exec_locked(&self, g: &SigGuard<'_>, t: &Task) -> bool {
+        let _ = self.threads(g);
         let v = GROUP_EXEC | t.tid();
         self.group_exit
             .compare_exchange(0, v, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
-    /// Task `t`'s de_thread is over (unless a fatal signal took over)
-    pub fn end_exec(&self, t: &Task) {
+    /// Task `t`'s de_thread is over (unless a fatal signal took over), under
+    /// its table's siglock `g`.
+    fn end_exec_locked(&self, g: &SigGuard<'_>, t: &Task) {
+        let _ = self.threads(g);
         let _ = self.group_exit.compare_exchange(
             GROUP_EXEC | t.tid(),
             0,
