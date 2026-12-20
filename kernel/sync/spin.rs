@@ -143,15 +143,17 @@ impl<T: ?Sized> Mutex<T> {
     #[inline]
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
         let id = addr(self);
-        enter(id, self.class, false);
+        preempt_disable();
         if self.lock.try_lock() {
+            #[cfg(feature = "lockdep")]
+            super::lockdep::acquire(id, self.class, core::panic::Location::caller(), false);
             Some(MutexGuard {
                 id,
                 m: self,
                 _not_send: PhantomData,
             })
         } else {
-            leave(id);
+            preempt_enable();
             None
         }
     }
@@ -301,15 +303,17 @@ impl<T: ?Sized> RwLock<T> {
     #[inline]
     pub fn try_read(&self) -> Option<RwLockReadGuard<'_, T>> {
         let id = addr(self);
-        enter(id, self.class, false);
+        preempt_disable();
         if self.lock.try_read() {
+            #[cfg(feature = "lockdep")]
+            super::lockdep::acquire(id, self.class, core::panic::Location::caller(), false);
             Some(RwLockReadGuard {
                 id,
                 l: self,
                 _not_send: PhantomData,
             })
         } else {
-            leave(id);
+            preempt_enable();
             None
         }
     }
@@ -318,15 +322,17 @@ impl<T: ?Sized> RwLock<T> {
     #[inline]
     pub fn try_write(&self) -> Option<RwLockWriteGuard<'_, T>> {
         let id = addr(self);
-        enter(id, self.class, false);
+        preempt_disable();
         if self.lock.try_write() {
+            #[cfg(feature = "lockdep")]
+            super::lockdep::acquire(id, self.class, core::panic::Location::caller(), false);
             Some(RwLockWriteGuard {
                 id,
                 l: self,
                 _not_send: PhantomData,
             })
         } else {
-            leave(id);
+            preempt_enable();
             None
         }
     }

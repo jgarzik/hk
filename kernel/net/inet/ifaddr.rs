@@ -192,12 +192,15 @@ impl InIfaddr {
 
     /// An unlinked copy, to build a changed address from
     pub fn dup(&self) -> Self {
-        let m = *self.meta.read();
+        let (m, flags) = {
+            let g = self.meta.read();
+            (*g, self.flags())
+        };
         let mut n = Self::new(self.local, self.prefixlen, m.label.as_str());
         n.address = self.address;
         n.broadcast = self.broadcast;
         n.scope = self.scope;
-        n.set_flags(self.flags());
+        n.set_flags(flags);
         *n.meta.get_mut() = m;
         n
     }
@@ -264,10 +267,13 @@ impl InIfaddr {
     /// in centiseconds (1/100 s since boot) for `IFA_CACHEINFO`
     /// (Linux `inet_fill_ifaddr` -> `put_cacheinfo`).
     pub fn cacheinfo(&self) -> (u32, u32, u32, u32) {
-        let m = *self.meta.read();
+        let (m, flags) = {
+            let g = self.meta.read();
+            (*g, self.flags())
+        };
         let tstamp = m.tstamp_ms;
         let cstamp = m.cstamp_ms;
-        if self.flags() & IFA_F_PERMANENT != 0 {
+        if flags & IFA_F_PERMANENT != 0 {
             return (
                 INFINITY_LIFE_TIME,
                 INFINITY_LIFE_TIME,
@@ -300,8 +306,10 @@ impl InIfaddr {
     /// Milliseconds until this address next needs a lifetime event (deprecation
     /// or expiry), or `None` if permanent / infinite.
     fn next_event_ms(&self, now: u64) -> Option<u64> {
-        let m = *self.meta.read();
-        let flags = self.flags();
+        let (m, flags) = {
+            let g = self.meta.read();
+            (*g, self.flags())
+        };
         if flags & IFA_F_PERMANENT != 0 {
             return None;
         }
