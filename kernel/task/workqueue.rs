@@ -559,18 +559,18 @@ impl Workqueue {
     ///
     /// Returns true if the work was queued, false if it was already pending.
     pub fn queue_work(&'static self, work: Arc<IrqSpinlock<Work>>) -> bool {
-        // Try to mark as pending
-        {
-            let mut w = work.lock();
-            if !w.try_set_pending() {
-                return false; // Already pending
-            }
-            w.wq = Some(self);
-        }
-
-        // Add to pending queue
+        // Lock `self.inner` before `work` (matching `queue_delayed_work`,
+        // `insert_barrier`, and `take`) so `WORK_PENDING` is never visible
+        // to `flush_work()` before `work` is linked onto `inner.pending`.
         {
             let mut inner = self.inner.lock();
+            {
+                let mut w = work.lock();
+                if !w.try_set_pending() {
+                    return false; // Already pending
+                }
+                w.wq = Some(self);
+            }
             inner.pending.push(Item::Work(work));
             inner.has_work = true;
         }
