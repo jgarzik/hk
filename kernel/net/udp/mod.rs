@@ -166,8 +166,6 @@ pub struct UdpSock {
     encap_type: AtomicU16,
     /// Connected (Linux TCP_ESTABLISHED state for datagram sockets)
     connected: AtomicBool,
-    /// SO_PEEK_OFF is set (Linux peeking_with_offset)
-    peeking_with_offset: AtomicBool,
     rxq: UdpRxq,
     /// Link on its port's hash slot (Linux sk_node)
     link: NullsLink,
@@ -201,7 +199,6 @@ pub fn create() -> Result<Arc<dyn ProtoOps>, KernelError> {
         gso_size: AtomicU16::new(0),
         encap_type: AtomicU16::new(0),
         connected: AtomicBool::new(false),
-        peeking_with_offset: AtomicBool::new(false),
         rxq: UdpRxq::default(),
         link: NullsLink::new(),
         link2: NullsLink::new(),
@@ -1089,10 +1086,8 @@ impl ProtoOps for UdpSock {
             self.sk.net.mib.udp.inc(f);
         }
         // Linux skb_consume_udp: the peek offset moves past what a peek
-        // returned, back by what a read consumed
-        if let Ok(n) = r
-            && self.peeking_with_offset.load(Ordering::Relaxed)
-        {
+        // returned, back by what a read consumed (no-op when SO_PEEK_OFF < 0)
+        if let Ok(n) = r {
             let n = n as i32;
             self.sk.peek_offset_bwd(if peeking { -n } else { n });
         }
@@ -1101,8 +1096,8 @@ impl ProtoOps for UdpSock {
 
     /// Linux sk_set_peek_off via udp_set_peek_off
     fn set_peek_off(&self, val: i32) -> Option<Result<(), KernelError>> {
+        let _g = self.op.lock();
         self.sk.set_peek_off(val);
-        self.peeking_with_offset.store(val >= 0, Ordering::Relaxed);
         Some(Ok(()))
     }
 
@@ -1202,7 +1197,7 @@ fn queue_rcv_one(net: &crate::net::NetNamespace, s: &UdpSock, mut skb: SkBuff) {
     // Linux udp_queue_rcv_one_skb -> sk_filter_trim_cap(sk, skb, sizeof(udphdr)):
     // filter sees the UDP header at offset 0 and never trims below UDP_HLEN;
     // drops jump to `drop:` which increments UDP_MIB_INERRORS and sk_drops.
-    if s.sk.filter.read().is_some() {
+    if s.sk.has_filter() {
         if skb.unpull(UDP_HLEN).is_none() {
             net.mib.udp.inc(UDP_MIB_INERRORS);
             s.sk.drops.fetch_add(1, Ordering::Relaxed);

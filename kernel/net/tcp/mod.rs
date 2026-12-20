@@ -1046,7 +1046,7 @@ impl TcpSock {
         skb: &mut SkBuff,
         dev: Option<&Arc<crate::net::device::NetDevice>>,
     ) -> bool {
-        if self.sk.filter.read().is_none() || skb.len() < 20 {
+        if !self.sk.has_filter() || skb.len() < 20 {
             return true;
         }
         let doff = (((skb.head()[12] >> 4) as usize) * 4)
@@ -3293,8 +3293,9 @@ impl ProtoOps for TcpSock {
         tcp_recvmsg(self, m, flags)
     }
 
-    /// SO_PEEK_OFF (Linux inet_stream_ops: sk_set_peek_off, no lock)
+    /// SO_PEEK_OFF (Linux tcp_set_peek_off under lock_sock)
     fn set_peek_off(&self, val: i32) -> Option<Result<(), KernelError>> {
+        let _g = self.lock_sock();
         self.sk.set_peek_off(val);
         Some(Ok(()))
     }
@@ -3316,14 +3317,18 @@ impl ProtoOps for TcpSock {
 impl TcpSock {
     /// SOL_IP setsockopt (Linux `do_ip_setsockopt` + `icsk_sync_mss` on `IP_OPTIONS`)
     fn set_ip_opt(&self, opt: i32, v: OptIn) -> Result<(), KernelError> {
-        self.inet.setsockopt(&self.sk, opt, v)?;
         if opt == af_inet::IP_OPTIONS {
-            let ext = self.inet.options().map_or(0, |o| u32::from(o.m.optlen));
+            // Parse outside the socket lock (usercopy), then install
+            // `inet.opt` and `cb.ext_hdr_len` atomically inside `step`.
+            let o = af_inet::parse_ip_options(&self.sk.net, v)?;
+            let ext = u32::from(o.m.optlen);
             self.step(|g, _| {
+                self.inet.set_options(Some(o));
                 g.cb.set_ext_hdr_len(ext);
             });
+            return Ok(());
         }
-        Ok(())
+        self.inet.setsockopt(&self.sk, opt, v)
     }
 
     /// IPPROTO_TCP setsockopt (Linux do_tcp_setsockopt)
@@ -3511,11 +3516,13 @@ impl TcpSock {
     }
 
     /// SO_KEEPALIVE: the generic flag plus the keepalive timer (Linux
-    /// sk_setsockopt -> tcp_set_keepalive)
+    /// sk_setsockopt -> tcp_set_keepalive), updated atomically inside `step`.
     fn set_keepalive(&self, v: OptIn) -> Result<(), KernelError> {
-        crate::net::socket::sock_setsockopt(self, SO_KEEPALIVE, v)?;
-        let on = self.sk.flag(sf::KEEPALIVE);
-        self.step(|g, _| g.cb.set_keepalive(on, now_ms()));
+        let on = v.int()? != 0;
+        self.step(|g, _| {
+            self.sk.set_flag(sf::KEEPALIVE, on);
+            g.cb.set_keepalive(on, now_ms());
+        });
         Ok(())
     }
 

@@ -392,7 +392,7 @@ impl PacketSock {
         let mut snap = data.len();
         // The filter is cloned out and run with no lock held (an `if let`
         // scrutinee's guard would live across the run)
-        let filter = self.sk.filter.read().clone();
+        let filter = self.sk.filter_clone();
         if let Some(f) = filter {
             let res = f.run(&t.filter_ctx(data, proto));
             if res == 0 {

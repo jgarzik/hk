@@ -668,16 +668,16 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
         if sk_is_tcp(sk) && !cap(crate::task::CAP_NET_ADMIN) {
             return Err(KernelError::NotPermitted);
         }
-        let locked = sk.flag(sf::FILTER_LOCKED);
+        let locked = sk.filter_locked();
         let f = try_arc(crate::net::filter::read_fprog(v, locked)?)?;
         let old = {
             let mut slot = sk.filter.write();
-            if sk.flag(sf::FILTER_LOCKED) {
+            if slot.locked {
                 drop(slot);
                 drop(f);
                 return Err(KernelError::NotPermitted);
             }
-            slot.replace(f)
+            slot.prog.replace(f)
         };
         drop(old);
         return Ok(());
@@ -686,10 +686,10 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
         let _ = v.int()?;
         let old = {
             let mut slot = sk.filter.write();
-            if sk.flag(sf::FILTER_LOCKED) {
+            if slot.locked {
                 return Err(KernelError::NotPermitted);
             }
-            slot.take()
+            slot.prog.take()
         };
         if old.is_none() {
             return Err(KernelError::NotFound);
@@ -703,7 +703,7 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
             if v.len != 4 {
                 return Err(KernelError::InvalidArgument);
             }
-            if sk.flag(sf::FILTER_LOCKED) {
+            if sk.filter_locked() {
                 return Err(KernelError::NotPermitted);
             }
             let (prog, prog_type) = crate::bpf::fd::get_bpf_prog_info_from_fd(val)?;
@@ -713,21 +713,16 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
             let f = try_arc(crate::net::filter::Filter::from_ebpf(prog))?;
             let old = {
                 let mut slot = sk.filter.write();
-                if sk.flag(sf::FILTER_LOCKED) {
+                if slot.locked {
                     drop(slot);
                     drop(f);
                     return Err(KernelError::NotPermitted);
                 }
-                slot.replace(f)
+                slot.prog.replace(f)
             };
             drop(old);
         }
-        SO_LOCK_FILTER => {
-            if val == 0 && sk.flag(sf::FILTER_LOCKED) {
-                return Err(KernelError::NotPermitted);
-            }
-            sk.set_flag(sf::FILTER_LOCKED, val != 0);
-        }
+        SO_LOCK_FILTER => sk.lock_filter(val != 0)?,
         SO_DEBUG => {
             if val != 0 && !cap(crate::task::CAP_NET_ADMIN) {
                 return Err(KernelError::PermissionDenied);
@@ -886,7 +881,7 @@ pub fn sock_get_filter(
     val: crate::uaccess::UserPtr<u8>,
     in_len: usize,
 ) -> Result<usize, KernelError> {
-    let filter = s.sk().filter.read().clone();
+    let filter = s.sk().filter_clone();
     let Some(f) = filter else {
         return Ok(0);
     };
@@ -942,7 +937,7 @@ pub fn sock_getsockopt(s: &dyn ProtoOps, opt: i32) -> Result<OptOut, KernelError
         // Linux sock_getsockopt: only with a set_peek_off
         SO_PEEK_OFF if s.has_set_peek_off() => int(sk.peek_off.load(Ordering::Relaxed)),
         SO_PEEK_OFF => Err(KernelError::OperationNotSupported),
-        SO_LOCK_FILTER => int(i32::from(sk.flag(sf::FILTER_LOCKED))),
+        SO_LOCK_FILTER => int(i32::from(sk.filter_locked())),
         SO_COOKIE => Ok(OptOut::Bytes(
             sk.ino.load(Ordering::Acquire).to_ne_bytes().to_vec(),
         )),

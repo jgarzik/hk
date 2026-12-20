@@ -1269,9 +1269,9 @@ impl ProtoOps for UnixSock {
         Ok(())
     }
 
-    /// Linux sk_set_peek_off (unix_stream_ops, unix_dgram_ops,
-    /// unix_seqpacket_ops)
+    /// Linux unix_set_peek_off: serialize with readers under `iolock`
     fn set_peek_off(&self, val: i32) -> Option<Result<(), KernelError>> {
+        let _g = self.iolock.lock();
         self.sk.set_peek_off(val);
         Some(Ok(()))
     }

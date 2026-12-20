@@ -28,7 +28,7 @@ use crate::io::poll::{
     POLLERR, POLLIN, POLLOUT, POLLPRI, POLLRDBAND, POLLRDNORM, POLLWRBAND, POLLWRNORM,
 };
 use crate::net::NetRef;
-use crate::net::skb::{SkBuff, SkbCb, SkbQueue};
+use crate::net::skb::{SkBuff, SkbCb, SkbHead};
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::Cred;
 use crate::util::error::KernelError;
@@ -70,10 +70,35 @@ pub mod sf {
     pub const PASSPIDFD: u32 = 1 << 16;
     /// SO_SNDBUF was set (Linux SOCK_SNDBUF_LOCK in sk_userlocks)
     pub const SNDBUF_LOCK: u32 = 1 << 17;
-    /// SO_LOCK_FILTER (Linux SOCK_FILTER_LOCKED)
-    pub const FILTER_LOCKED: u32 = 1 << 18;
     /// SO_PASSRIGHTS cleared (Linux sk_scm_rights, which starts set)
     pub const NO_RIGHTS: u32 = 1 << 19;
+}
+
+/// Classic/eBPF socket filter slot protected by `Sock.filter` (Linux
+/// `sk->sk_filter` + `SOCK_FILTER_LOCKED`). Keeping `locked` inside the
+/// filter write lock prevents check-then-act races between `SO_LOCK_FILTER`
+/// and `SO_ATTACH_FILTER`/`SO_DETACH_FILTER`/`SO_ATTACH_BPF`.
+#[derive(Clone, Default)]
+pub struct FilterSlot {
+    pub prog: Option<Arc<crate::net::filter::Filter>>,
+    pub locked: bool,
+}
+
+/// Extended error queue (`IP_RECVERR` / `MSG_ERRQUEUE`) and its memory
+/// charge, serialized under one spinlock so the `rcvbuf` limit check and
+/// charge update are atomic.
+struct ErrQueue {
+    q: SkbHead<Box<SkBuff>>,
+    mem: usize,
+}
+
+impl ErrQueue {
+    const fn new() -> Self {
+        Self {
+            q: SkbHead::new(),
+            mem: 0,
+        }
+    }
 }
 
 /// sock_extended_err origins (SO_EE_ORIGIN_*)
@@ -190,8 +215,7 @@ pub struct Sock {
     pub mode: AtomicU16,
     /// Error queue (IP_RECVERR, MSG_ERRQUEUE; Linux sk_error_queue)
     /// and its memory charge
-    errq: SkbQueue<Box<SkBuff>>,
-    errmem: AtomicUsize,
+    errq: crate::sync::spin::Mutex<ErrQueue>,
     /// O_ASYNC files of the socket (Linux socket_wq.fasync_list)
     pub fasync: FasyncList,
     /// The socket file's owner (F_SETOWN; Linux sk->sk_socket->file's
@@ -205,10 +229,11 @@ pub struct Sock {
     /// SO_PEEK_OFF: where the next MSG_PEEK reads from, -1 when off
     /// (Linux sk_peek_off; READ_ONCE/WRITE_ONCE, no lock)
     pub peek_off: AtomicI32,
-    /// Classic BPF socket filter (Linux sk->sk_filter, SO_ATTACH_FILTER).
-    /// Spin RwLock leaf: readers clone the `Arc` and drop the guard before
-    /// executing the filter; writers drop the replaced `Arc` after unlock.
-    pub filter: crate::sync::spin::RwLock<Option<Arc<crate::net::filter::Filter>>>,
+    /// Classic/eBPF socket filter and `SO_LOCK_FILTER` state (Linux
+    /// `sk->sk_filter` + `SOCK_FILTER_LOCKED`). Spin RwLock leaf: readers
+    /// clone the `Arc` and drop the guard before executing the filter;
+    /// writers drop the replaced `Arc` after unlock.
+    pub filter: crate::sync::spin::RwLock<FilterSlot>,
 }
 
 /// `Sock.inuse`: not counted yet, counted, counted no more (for good)
@@ -302,14 +327,16 @@ impl Sock {
             drops: AtomicU32::new(0),
             ino: AtomicU64::new(0),
             mode: AtomicU16::new(super::socket::SOCK_MODE),
-            errq: SkbQueue::new(),
-            errmem: AtomicUsize::new(0),
+            errq: crate::sync::spin::Mutex::new(ErrQueue::new()),
             fasync: FasyncList::new(),
             fown: spin::Once::new(),
             wq_flags: AtomicU32::new(0),
             inuse: AtomicU8::new(INUSE_NOT_YET),
             peek_off: AtomicI32::new(-1),
-            filter: crate::sync::spin::RwLock::new(None),
+            filter: crate::sync::spin::RwLock::new(FilterSlot {
+                prog: None,
+                locked: false,
+            }),
         }
     }
 
@@ -354,6 +381,35 @@ impl Sock {
         s
     }
 
+    /// Clone the attached socket filter, if any, without holding the lock
+    /// across filter execution.
+    pub fn filter_clone(&self) -> Option<Arc<crate::net::filter::Filter>> {
+        self.filter.read().prog.clone()
+    }
+
+    /// Whether a socket filter is currently attached.
+    pub fn has_filter(&self) -> bool {
+        self.filter.read().prog.is_some()
+    }
+
+    /// Whether `SO_LOCK_FILTER` has locked this socket's filter.
+    pub fn filter_locked(&self) -> bool {
+        self.filter.read().locked
+    }
+
+    /// `SO_LOCK_FILTER`: once locked, unlocking returns `EPERM` and
+    /// concurrent calls cannot clear the lock bit.
+    pub fn lock_filter(&self, lock: bool) -> Result<(), KernelError> {
+        let mut slot = self.filter.write();
+        if !lock && slot.locked {
+            return Err(KernelError::NotPermitted);
+        }
+        if lock {
+            slot.locked = true;
+        }
+        Ok(())
+    }
+
     /// Run any attached classic or eBPF socket filter (`SO_ATTACH_FILTER` /
     /// `SO_ATTACH_BPF`) against `skb` (Linux `sk_filter_trim_cap`): returns
     /// `false` to drop (`res == 0`), otherwise trims `skb` to `max(cap, res)`
@@ -364,7 +420,7 @@ impl Sock {
         cap: usize,
         protocol: u16,
     ) -> bool {
-        let filter = self.filter.read().clone();
+        let filter = self.filter_clone();
         let Some(f) = filter else {
             return true;
         };
@@ -456,13 +512,15 @@ impl Sock {
     }
 
     /// `n` bytes were consumed: an enabled offset moves back by them,
-    /// not below 0 (Linux sk_peek_offset_bwd)
+    /// not below 0 (Linux sk_peek_offset_bwd). Uses CAS so a concurrent
+    /// `SO_PEEK_OFF(-1)` cannot be clobbered and concurrent UDP `recvmsg`
+    /// calls do not lose updates.
     pub fn peek_offset_bwd(&self, n: i32) {
-        let off = self.peek_off.load(Ordering::Relaxed);
-        if off >= 0 {
-            self.peek_off
-                .store(off.wrapping_sub(n).max(0), Ordering::Relaxed);
-        }
+        let _ = self
+            .peek_off
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |off| {
+                (off >= 0).then(|| off.wrapping_sub(n).max(0))
+            });
     }
 
     /// `n` bytes were peeked: an enabled offset moves past them (Linux
@@ -492,7 +550,7 @@ impl Sock {
     /// POLLERR condition (Linux datagram_poll): a pending error or a
     /// queued extended error
     pub fn err_pending(&self) -> bool {
-        self.has_err() || !self.errq.is_empty()
+        self.has_err() || !self.errq.lock().q.is_empty()
     }
 
     /// Queue an extended error, an skb built by the caller with
@@ -500,11 +558,17 @@ impl Sock {
     /// exceed the receive buffer
     pub fn queue_err(&self, skb: Box<SkBuff>) -> bool {
         let ts = skb.truesize();
-        if self.errmem.load(Ordering::Acquire) + ts >= self.rcvbuf() as usize {
-            return false;
+        let rcvbuf = self.rcvbuf() as usize;
+        {
+            let mut eq = self.errq.lock();
+            if eq.mem + ts >= rcvbuf {
+                drop(eq);
+                drop(skb);
+                return false;
+            }
+            eq.mem += ts;
+            eq.q.push_back(skb);
         }
-        self.errmem.fetch_add(ts, Ordering::AcqRel);
-        self.errq.lock().push_back(skb);
         self.error_report();
         true
     }
@@ -514,15 +578,15 @@ impl Sock {
     /// when the taken one was an ICMP error and no other follows
     pub fn dequeue_err(&self) -> Option<Box<SkBuff>> {
         let (skb, next) = {
-            let mut q = self.errq.lock();
-            let skb = q.pop_front()?;
-            let next = q.front().map(|n| {
+            let mut eq = self.errq.lock();
+            let skb = eq.q.pop_front()?;
+            eq.mem = eq.mem.saturating_sub(skb.truesize());
+            let next = eq.q.front().map(|n| {
                 let e = exterr(n);
                 (e.origin, e.errno)
             });
             (skb, next)
         };
-        self.errmem.fetch_sub(skb.truesize(), Ordering::AcqRel);
         match next {
             Some((EE_ORIGIN_ICMP, errno)) => self.store_err(errno),
             _ if exterr(&skb).origin == EE_ORIGIN_ICMP => self.store_err(0),
@@ -537,9 +601,12 @@ impl Sock {
     /// Drop all queued extended errors (close), uncharging exactly what
     /// was taken; they are freed after the queue lock
     pub fn purge_err(&self) {
-        let q = self.errq.purge();
-        let n: usize = q.iter().map(SkBuff::truesize).sum();
-        self.errmem.fetch_sub(n, Ordering::AcqRel);
+        let q = {
+            let mut eq = self.errq.lock();
+            eq.mem = 0;
+            core::mem::take(&mut eq.q)
+        };
+        drop(q);
     }
 
     /// Take the pending error (Linux sock_error)
