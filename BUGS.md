@@ -15,14 +15,14 @@ infallible, so each one is investigated, not written off.
   (`LINUX_RELEASE=resolute ./tools/linux-boot-tester.sh`); passes on 6.8
   and hk. Likely the boot's poll queues or the 7.0 IOPOLL rules.
 - **AF_UNIX GC leaks `mixed_lowpoint` on the reference kernel**
-  (`user/boot_tester/net/unix_gc.rs`): Ubuntu's 6.8 kernel carries the
+  (`user/boot_tester/net/unix/gc.rs`): Ubuntu's 6.8 kernel carries the
   graph collector (4090fa373f0e, v6.10) without 4a4263dfeaba
   ("af_unix: Unify scc_index when finalising SCC in
   __unix_walk_scc()"), so a component with two back edges is never
   freed there; hk has the fix. The test skips that one check on the
   host; drop the skip once the reference kernels carry the fix.
 - **Stale per-CPU `tcp_tw_isn` on the reference kernel**
-  (`user/boot_tester/net/tcp_listen.rs`): Ubuntu's 6.8 kernel keeps the
+  (`user/boot_tester/net/tcp/listen.rs`): Ubuntu's 6.8 kernel keeps the
   TIME_WAIT-derived ISN per CPU (41eecbd712b7, v6.10) without
   1bbf0ced1d9d ("tcp: fix stale per-CPU tcp_tw_isn leak enabling ISN
   prediction"): a value left by a dropped SYN makes a later SYN look
@@ -748,7 +748,7 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
 
 ## Path MTU search ends early on a busy machine
 
-TCP_MTU_PROBE (`user/boot_tester/net/tcp_mtu.rs`) fails now and then with
+TCP_MTU_PROBE (`user/boot_tester/net/tcp/mtu.rs`) fails now and then with
 "mss after got 1121" on an emulated CPU: seen on x86-64 in CI and on
 arm64 in `make check-stress`. The path takes 1232. The search of
 `kernel/net/tcp/mtup.rs` ends at 1121 only if the probe of 1129 bytes is
@@ -1260,7 +1260,7 @@ Tag = roadmap phase (doc/ROADMAP.md).
 12. **FORK_PGRP_SIGNAL flake** (hk x86, once in three local `check`
     runs): `FORK_PGRP_SIGNAL:FAIL got 11`: in round 1 a child forked
     before the group's SIGUSR1 showed pending in its parent did not
-    get it (`user/boot_tester/signal/fork_delay.rs` `round`). The
+    get it (`user/boot_tester/signal/delivery/fork_delay.rs` `round`). The
     paths match Linux: a fork's multiprocess delay is linked under the
     parent's siglock (`signal::fork_signals_begin`), a group kill
     walks the group under TASKLIST read (`pgrp_send`), and the child
@@ -1273,14 +1273,14 @@ Tag = roadmap phase (doc/ROADMAP.md).
     `FD_ALLOC_SCALE:FAIL 5`: the batch of dup()s at ~33000 descriptors
     took 4x or more the batch at ~2000 on the reference Linux; uncached
     reruns pass. The ratio of two wall-clock timings
-    (`user/boot_tester/io/fd_scale.rs` `batch_ns`, best of three) is
+    (`user/boot_tester/io/fd/scale.rs` `batch_ns`, best of three) is
     taken minutes apart in time and absorbs host contention; interleave
     the low and high batches, or compare more tries.
 
 15. **CPU_ACCT_USER flake** (hk arm64 under TCG, seen once, in a gate
     with another run on the host): `CPU_ACCT_USER:FAIL got 96`: of
     about 200 ms spinning in user mode, 96 counted as user time, 100
-    wanted (`user/boot_tester/proc/cpu_acct.rs` `user`). Cause
+    wanted (`user/boot_tester/proc/system/cpu_acct.rs` `user`). Cause
     unproven. The split is the exact runtime scaled by the ticks of the
     process's whole life (`task/cputime.rs` `cputime_adjust`, as
     Linux), so ticks that a busy host delays or merges leave part of

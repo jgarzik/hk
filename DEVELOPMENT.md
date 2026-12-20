@@ -261,28 +261,52 @@ The default QEMU setup:
   it. Override with `QEMU_CPU`, e.g. `make check QEMU_CPU=qemu64` or
   `make check-arm QEMU_CPU=cortex-a72` (no SMAP/PAN).
 
-### Boot test
-
-A successful boot shows `BOOT_COMPLETE` in the serial log. The `make check` and `make check-arm` targets automatically verify this.
-
 ## Testing
 
-### Boot tests (primary testing method)
+### Where a test belongs
 
-The kernel includes a comprehensive boot_tester that runs syscall and subsystem tests during boot:
+| Behavior | Owner | Run |
+|---|---|---|
+| Algorithms and internal invariants | Kernel or module unit tests | `make test`, `make test-arm` |
+| Checks requiring a live kernel | Subsystem self-tests and `kernel/selftest.rs` | `make check`, `make check-arm` |
+| Observable syscall and device behavior | `user/boot_tester/` | hk and reference Linux boots on both architectures |
+| Debian workload compatibility | `tools/debian/` | `make check-debian`, `make check-debian-arm` |
+| Host harness behavior | `tools/tests/test_*.py` | `make test-debian` |
 
-```bash
-make check          # Build x86-64 + run boot tests
-make check-arm      # Build aarch64 + run boot tests
-```
+Keep small unit tests in a private `#[cfg(test)] mod tests` beside their
+implementation. For larger groups, use `#[cfg(test)] mod tests;` and split
+by behavior inside that module. The TCP tests share a simulated network
+and clock. Boot self-tests run with real interrupts and kernel threads.
+Keep checks that must complete before userspace synchronous.
 
-Tests live in `user/boot_tester/<subsys>/*.rs`, one directory per
-subsystem (`arch`, `exec`, `fs`, `io`, `ipc`, `mm`, `net`, `proc`,
-`process`, `signal`, `time`), each declaring its suites in its `mod.rs`;
-`main.rs::run_all_tests` calls every suite, in order. Shared helpers
-are in `helpers.rs`, the verdict printers in `harness.rs`.
+### Differential boot tests
 
-A successful boot shows all tests passing and ends with `BOOT_COMPLETE`.
+Both kernels run `boot_tester` as PID 1 in QEMU. Run `make check` and
+`make check-linux` for the x86-64 pair on an x86 host, and `make check-arm`
+and `make check-linux-arm` for the arm64 pair. Linux defines the expected
+ABI. Never invoke the init binary as a host test program.
+
+Extend the module that owns the behavior. For a TCP listen regression,
+start with `net/tcp/listen.rs`. For a new suite, declare a private module
+and call it in the nearest `mod.rs`. Keep the top-level runner focused on
+boot phases. Group variations in a table with distinct verdict names.
+Split broad suites by behavior and keep helpers local until shared.
+
+- Use `harness::verdict` for a single check, `check` and `report_r` for
+  fallible steps, and `T` when cleanup must run after an assertion.
+- Use `harness::isolated` when a test changes inherited process state
+  such as a signal mask. Keep init-specific checks in PID 1. Document
+  dependencies at the call site, such as checking eth0 before assigning
+  addresses. Forking alone does not isolate network or filesystem state.
+- Reuse `helpers/` for environment detection, device setup, output and
+  child cleanup. Gate a check only on a real ABI, hardware or execution
+  difference. Explain skips in the serial log.
+- For moves, compare fresh Linux logs using `tools/bt-names.sh` as
+  described above. For intentional reordering, sort the output for each
+  log before comparing. Preserve multiplicity and explain any changes.
+
+An hk boot needs `BOOT_COMPLETE` followed by shutdown. The shared validator
+also rejects any failure, panic or busy-inode warning in the log.
 
 ### Kernel and module unit tests
 
@@ -341,7 +365,9 @@ hk/
 │   ├── syscall/         # Per-arch raw syscall wrappers
 │   └── rootfs/          # /etc files staged into initramfs
 ├── boot/                # GRUB configuration (x86-64; machines/ per MACHINE=)
-├── tools/               # Gate, module packaging, disk, Debian, Linux scripts
+├── tools/               # Gate, module packaging, disk and Linux scripts
+│   ├── debian/          # Workload builders, boots and comparisons
+│   └── tests/           # Host harness regression tests
 ├── doc/                 # Architecture, locking, unsafe, syscall, roadmap docs
 └── target/              # Unified build output (kernel, modules, user, QEMU)
 ```
