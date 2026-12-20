@@ -110,9 +110,7 @@ disk first (blkg_conf_open_bdev: ENODEV otherwise).
 
 Listed because real traffic reaches them: TCP has no delivery rate sampling (Linux
 tcp_rate.c; only the rate sample's prior_delivered, for RACK's
-reordering window), RACK checks every skb of the retransmit queue
-(Linux walks tsorted_sent_queue in send order and stops early), no
-CUBIC module parameters
+reordering window), no CUBIC module parameters
 (/sys/module/tcp_cubic/parameters: Linux's defaults are constants).
 Fast Open lacks the route metric RTAX_FASTOPEN_NO_COOKIE (hk routes
 carry no metrics), TCP_INFO's tcpi_fastopen_client_fail, and a

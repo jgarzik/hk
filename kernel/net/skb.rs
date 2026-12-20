@@ -125,6 +125,10 @@ pub struct SkBuff {
     /// has an owner it waits on this host (Linux skb->fclone and
     /// fclone_ref); not cloned
     pub(super) fclone: Option<Arc<()>>,
+    /// On a TCP socket's retransmit queue, its place by send time, if on
+    /// that list (Linux skb->tcp_tsorted_anchor, `net/tcp/tsorted.rs`);
+    /// not cloned
+    pub sent: Option<SentLink>,
     /// Arrival time, CLOCK_REALTIME ns (Linux skb->tstamp, a ktime_t;
     /// 0: not stamped yet, the receiving socket stamps it as it queues);
     /// of an skb TCP sent, when it last went out, monotonic ns (Linux
@@ -694,6 +698,7 @@ impl SkBuff {
             sk: None,
             destructor: None,
             fclone: None,
+            sent: None,
             tstamp: self.tstamp,
             dropcount: self.dropcount,
             peeked: core::sync::atomic::AtomicBool::new(false),
@@ -752,6 +757,13 @@ pub struct TcpSkbCb {
     /// A sent skb's scoreboard tags (Linux sacked: TCPCB_SACKED_ACKED,
     /// _SACKED_RETRANS, _LOST, _EVER_RETRANS)
     pub sacked: u8,
+}
+
+/// The sent skbs before and after one, by their `seq`
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SentLink {
+    pub prev: Option<u32>,
+    pub next: Option<u32>,
 }
 
 impl TcpSkbCb {

@@ -73,6 +73,7 @@ pub mod table;
 mod tests;
 pub mod timer;
 pub mod timewait;
+mod tsorted;
 pub mod tsq;
 
 use alloc::boxed::Box;

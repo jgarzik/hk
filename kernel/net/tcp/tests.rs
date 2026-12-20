@@ -23,6 +23,7 @@ mod drop;
 mod fastopen;
 mod mtup;
 mod req;
+mod tsorted;
 mod tsq;
 
 /// A segment as the wire sees it: header fields and payload
@@ -272,6 +273,7 @@ impl Pair {
 
     /// Put `out`'s segments on the wire (from a if `from_a`)
     fn take(&mut self, from_a: bool, out: Out) {
+        tsorted::check(if from_a { &mut self.a } else { &mut self.b });
         for s in wire(&out) {
             let to_b = from_a;
             let i = self.count[!to_b as usize];

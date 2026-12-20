@@ -1081,6 +1081,8 @@ pub struct TcpCb {
     pub(super) wq: SkbHead<Box<SkBuff>>,
     /// Sent, unacknowledged segments by sequence (Linux tcp_rtx_queue)
     pub(super) rtx: SkbTree,
+    /// The same skbs by send time (Linux tsorted_sent_queue)
+    pub(super) sent: super::tsorted::Sent,
     /// End of the data queued (Linux write_seq; the FIN is after it)
     pub(super) write_seq: u32,
     /// Linux sk_sndbuf: the send buffer, in skb truesize (the socket's
@@ -1414,6 +1416,7 @@ impl TcpCb {
             max_wnd: Default::default(),
             wq: Default::default(),
             rtx: Default::default(),
+            sent: Default::default(),
             write_seq: Default::default(),
             sndbuf: 128 * 1024,
             wmem_queued: 0,
@@ -2353,6 +2356,7 @@ impl TcpCb {
     fn purge_wq(&mut self) {
         self.wq = SkbHead::new();
         self.rtx = SkbTree::new();
+        self.sent = Default::default();
         self.wmem_queued = 0;
         // Linux tcp_write_queue_purge + tcp_clear_all_retrans_hints
         self.packets_out = 0;

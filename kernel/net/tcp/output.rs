@@ -335,6 +335,7 @@ impl TcpCb {
         self.packets_out += 1;
         self.rtx
             .insert_by(skb, |a, b| before(a.tcp().seq, b.tcp().seq));
+        self.sent_move_tail(self.snd_nxt);
         let next = self.snd_nxt.wrapping_add(len);
         self.snd_nxt = next;
         self.snd_max = next;
@@ -792,6 +793,7 @@ impl TcpCb {
         }
         self.rtx
             .insert_by(skb, |a, b| before(a.tcp().seq, b.tcp().seq));
+        self.sent_move_tail(seq);
         Ok(())
     }
 
@@ -896,8 +898,10 @@ impl TcpCb {
             self.adjust_pcount(tags, diff);
         }
         self.wmem_queued += HEAD_TRUESIZE;
+        let cut = rest.tcp().seq;
         self.rtx
             .insert_by(rest, |a, b| before(a.tcp().seq, b.tcp().seq));
+        self.sent_add_after(seq, cut);
         true
     }
 
@@ -925,6 +929,7 @@ impl TcpCb {
             Some((t.seq, old - t.pcount(), k))
         })??;
         self.wmem_queued = self.wmem_queued.saturating_sub(k);
+        self.sent_moved(new);
         if self.highest_sack == Some(seq) {
             self.highest_sack = Some(new);
         }
@@ -954,6 +959,7 @@ impl TcpCb {
             return false;
         }
         let nt = next.tcp();
+        self.sent_gone(next.sent.take());
         self.rtx_with(seq, |h| {
             h.set_truesize(h.truesize() + len);
             let t = h.tcp_mut();
@@ -1099,6 +1105,9 @@ impl TcpCb {
                 s.tstamp = ns as i64;
             }
         });
+        if r.is_ok() {
+            self.sent_move_tail(seq);
+        }
         r.map(|()| seq)
     }
 

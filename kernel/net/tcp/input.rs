@@ -1128,7 +1128,8 @@ impl TcpCb {
             if self.rtx_hint == Some(t.seq) {
                 self.rtx_hint = None;
             }
-            if let Some(skb) = self.rtx.pop_first() {
+            if let Some(mut skb) = self.rtx.pop_first() {
+                self.sent_gone(skb.sent.take());
                 self.wmem_free(skb);
             }
             if self.highest_sack == Some(t.seq) {

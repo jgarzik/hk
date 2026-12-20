@@ -1084,30 +1084,27 @@ impl TcpCb {
     /// Linux tcp_rack_detect_loss: a packet sent before the most
     /// recently s/acked one and not s/acked within RTT + the reordering
     /// window is lost. Returns the longest wait left for the others, us
-    /// (Linux walks tsorted_sent_queue in send order and stops at the
-    /// first sent later; hk checks every skb of the queue: the same set)
     fn rack_detect_loss(&mut self) -> u64 {
         let reo_wnd = self.rack_reo_wnd();
         let mut wait = 0;
-        let mut cur = self.rtx_head();
+        let mut cur = self.sent_first();
         while let Some(seq) = cur {
-            cur = self.rtx_next(seq);
-            let Some((t, tx)) = self.rtx_with(seq, |s| (s.tcp(), skb_mstamp_us(s))) else {
+            let Some((t, tx, link)) = self.rtx_with(seq, |s| (s.tcp(), skb_mstamp_us(s), s.sent))
+            else {
                 break;
             };
-            if t.sacked & tag::SACKED_ACKED != 0 {
-                continue;
-            }
+            cur = link.and_then(|l| l.next);
             // Marked lost, not yet retransmitted
             if t.sacked & tag::LOST != 0 && t.sacked & tag::SACKED_RETRANS == 0 {
                 continue;
             }
             if !super::sack::sent_after(self.rack.mstamp, tx, self.rack.end_seq, t.end_seq) {
-                continue;
+                break;
             }
             let left = self.rack_skb_timeout(tx, reo_wnd);
             if left <= 0 {
                 self.mark_skb_lost(seq);
+                self.sent_del(seq);
             } else {
                 wait = wait.max(left as u64);
             }

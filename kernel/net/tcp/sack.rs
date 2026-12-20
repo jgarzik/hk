@@ -578,6 +578,7 @@ impl TcpCb {
             }
             self.rtx
                 .insert_by(s, |a, b| before(a.tcp().seq, b.tcp().seq));
+            self.sent_moved(new_seq);
             if self.highest_sack == Some(skb) {
                 self.highest_sack = Some(new_seq);
             }
@@ -588,6 +589,7 @@ impl TcpCb {
             return Some(false);
         }
         // Whole skb eaten
+        self.sent_gone(s.sent.take());
         if self.rtx_hint == Some(skb) {
             self.rtx_hint = Some(prev);
         }
@@ -752,6 +754,9 @@ impl TcpCb {
                 let sacked = self.sacktag_one(st, t.sacked, t.seq, t.end_seq, dup, t.pcount(), tx);
                 self.rtx_with(cur, |s| s.tcp_mut().sacked = sacked);
                 self.rate_skb_delivered(st, cur);
+                if sacked & tag::SACKED_ACKED != 0 {
+                    self.sent_del(cur);
+                }
                 if !before(t.seq, self.highest_sack_seq()) {
                     self.advance_highest_sack(cur);
                 }
