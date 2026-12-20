@@ -359,9 +359,9 @@ impl CharDevice for GfxCharDevice {
         Err(KernelError::OperationNotSupported)
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         let (drv, fid) = Self::bound_file(file).ok_or(KernelError::NoDeviceOrAddress)?;
-        ioctl::dispatch_ioctl(drv, fid, cmd, arg).map_err(|e| e.into())
+        ioctl::dispatch_ioctl(drv, fid, cmd.raw(), arg).map_err(|e| e.into())
     }
 
     /// Readable only with a DRM event queued (Linux drm_poll); no

@@ -23,10 +23,13 @@ use crate::util::kalloc::try_arc;
 
 /// Linux `include/uapi/linux/rtc.h` ioctl numbers
 pub mod ioc {
+    use super::RtcTime;
+    use crate::fs::IoctlCmd;
+
     /// `_IOR('p', 0x09, struct rtc_time)`
-    pub const RTC_RD_TIME: u32 = 0x8024_7009;
+    pub const RTC_RD_TIME: IoctlCmd = IoctlCmd::ior::<RtcTime>(b'p', 0x09);
     /// `_IOW('p', 0x0a, struct rtc_time)`
-    pub const RTC_SET_TIME: u32 = 0x4024_700a;
+    pub const RTC_SET_TIME: IoctlCmd = IoctlCmd::iow::<RtcTime>(b'p', 0x0a);
 }
 
 /// Linux `struct rtc_time` (36 bytes)
@@ -214,7 +217,7 @@ impl CharDevice for RtcCharDev {
         Err(KernelError::OperationNotSupported)
     }
 
-    fn ioctl(&self, _file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, _file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         match cmd {
             ioc::RTC_RD_TIME => {
                 let secs = self.ops.read_time()?;
@@ -362,8 +365,10 @@ mod tests {
     #[test]
     fn rtc_time_conversions_and_abi() {
         assert_eq!(core::mem::size_of::<RtcTime>(), 36);
-        assert_eq!((ioc::RTC_RD_TIME >> 16) & 0x3FFF, 36);
-        assert_eq!((ioc::RTC_SET_TIME >> 16) & 0x3FFF, 36);
+        assert_eq!(ioc::RTC_RD_TIME.size(), 36);
+        assert_eq!(ioc::RTC_SET_TIME.size(), 36);
+        assert_eq!(ioc::RTC_RD_TIME.raw(), 0x8024_7009);
+        assert_eq!(ioc::RTC_SET_TIME.raw(), 0x4024_700a);
 
         let epoch = unix_to_rtc_time(0);
         assert_eq!(

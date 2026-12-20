@@ -453,9 +453,9 @@ impl FileOps for SockFile {
         s.poll()
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         let s = sock_of(file).ok_or(KernelError::NotSocket)?;
-        sock_ioctl(&*s, file, cmd, arg)
+        sock_ioctl(&*s, file, cmd.raw(), arg)
     }
 
     fn release(&self, file: &File) -> Result<(), KernelError> {
@@ -515,7 +515,7 @@ impl FileOps for SockFile {
 }
 
 /// ioctl constants
-pub const FIONREAD: u32 = 0x541B;
+pub const FIONREAD: u32 = crate::fs::ioctl::FIONREAD.raw();
 pub const SIOCINQ: u32 = FIONREAD;
 pub const SIOCOUTQ: u32 = 0x5411;
 const FIOSETOWN: u32 = 0x8901;

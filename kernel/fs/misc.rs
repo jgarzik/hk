@@ -448,13 +448,9 @@ pub fn sys_pivot_root(new_root_ptr: UserPtr<u8>, put_old_ptr: UserPtr<u8>) -> Ke
 /// # Returns
 /// The command's value (0 for most)
 pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KernelResult<i64> {
-    // Generic ioctl constants (work on any fd)
-    const FIONBIO: u32 = 0x5421; // Set/clear non-blocking mode
-    const FIOASYNC: u32 = 0x5452; // Enable async I/O notification
-    const FIOCLEX: u32 = 0x5451; // Set close-on-exec flag
-    const FIONCLEX: u32 = 0x5450; // Clear close-on-exec flag
-    use crate::fs::file::FIONREAD;
+    use crate::fs::ioctl::{FIOASYNC, FIOCLEX, FIONBIO, FIONCLEX, FIONREAD, IoctlCmd};
 
+    let cmd = IoctlCmd::from_raw(cmd);
     let file = fget(fd)?;
 
     // Handle generic ioctls first (work on any fd type)
@@ -501,7 +497,7 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KernelResult<i64> {
         FIONREAD => {
             if let Some(i) = file.get_inode().filter(|i| i.mode().is_file()) {
                 let n = i.get_size() as i64 - file.get_pos() as i64;
-                return crate::fs::file::put_fionread(arg, n);
+                return crate::fs::ioctl::put_fionread(arg, n);
             }
         }
         _ => {} // Fall through to device-specific handling
@@ -524,7 +520,7 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KernelResult<i64> {
             Some(crate::fs::inode::FileType::Directory) => "dir",
             _ => "other",
         };
-        crate::trace::compat::ioctl(kind, cmd, e.errno());
+        crate::trace::compat::ioctl(kind, cmd.raw(), e.errno());
     }
     res
 }

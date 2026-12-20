@@ -1022,7 +1022,7 @@ impl FileOps for PipeReadFileOps {
         self
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         pipe_ioctl(file, cmd, arg)
     }
 
@@ -1093,7 +1093,7 @@ impl FileOps for PipeWriteFileOps {
         self
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         pipe_ioctl(file, cmd, arg)
     }
 
@@ -1157,12 +1157,12 @@ impl FileOps for PipeWriteFileOps {
 
 /// FIONREAD: the bytes buffered, under the pipe's lock (Linux
 /// pipe_ioctl); anything else ENOTTY
-fn pipe_ioctl(file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
-    if cmd != crate::fs::file::FIONREAD {
+fn pipe_ioctl(file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
+    if cmd != crate::fs::ioctl::FIONREAD {
         return Err(KernelError::NotTty);
     }
     let n = pipe_of(file)?.lock().bytes_available();
-    crate::fs::file::put_fionread(arg, n as i64)
+    crate::fs::ioctl::put_fionread(arg, n as i64)
 }
 
 /// The pipe behind a pipe file or an open FIFO
@@ -1211,7 +1211,7 @@ impl FileOps for FifoFileOps {
         self
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         pipe_ioctl(file, cmd, arg)
     }
 

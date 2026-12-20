@@ -3133,7 +3133,7 @@ impl FileOps for ModCharFileOps {
         }
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         let st = file
             .private_ref::<ModCharFile>()
             .ok_or(KernelError::BadFd)?;
@@ -3146,7 +3146,7 @@ impl FileOps for ModCharFileOps {
             ioctl_fn(
                 st.cdev.ops.ctx,
                 core::ptr::from_ref(file).cast::<HkFile>(),
-                cmd,
+                cmd.raw(),
                 arg,
                 &raw mut ret,
             )

@@ -811,7 +811,7 @@ impl FileOps for BlockFileOps {
         }
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
-        blkdev_ioctl(file, cmd, arg)
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
+        blkdev_ioctl(file, cmd.raw(), arg)
     }
 }

@@ -15,6 +15,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::fs::File;
 use crate::fs::chardev::{CharDevice, register_misc_device};
 use crate::fs::flags::O_NONBLOCK;
+use crate::fs::ioctl::{IocDir, IoctlCmd};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
 use crate::sync::IrqSpinlock;
@@ -40,26 +41,6 @@ const UINPUT_MINOR: u16 = 223;
 const UINPUT_VERSION: u32 = 5;
 const UINPUT_MAX_NAME_SIZE: usize = 80;
 const FEEDBACK_RING_CAP: usize = 32;
-
-const IOC_WRITE: u32 = 1;
-const IOC_READ: u32 = 2;
-
-#[inline]
-fn ioc_dir(cmd: u32) -> u32 {
-    (cmd >> 30) & 0x3
-}
-#[inline]
-fn ioc_size(cmd: u32) -> usize {
-    ((cmd >> 16) & 0x3fff) as usize
-}
-#[inline]
-fn ioc_type(cmd: u32) -> u8 {
-    ((cmd >> 8) & 0xff) as u8
-}
-#[inline]
-fn ioc_nr(cmd: u32) -> u8 {
-    (cmd & 0xff) as u8
-}
 
 /// Linux `struct uinput_setup` (92 bytes).
 #[repr(C)]
@@ -394,16 +375,16 @@ impl CharDevice for UinputCharDevice {
         mask
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         let Some(uf) = file.private_arc::<UinputFile>() else {
             return Err(KernelError::NoDevice);
         };
-        if ioc_type(cmd) != b'U' {
+        if cmd.ty() != b'U' {
             return Err(KernelError::NotTty);
         }
-        let nr = ioc_nr(cmd);
-        let dir = ioc_dir(cmd);
-        let size = ioc_size(cmd);
+        let nr = cmd.nr();
+        let dir = cmd.dir();
+        let size = cmd.size();
 
         match (nr, dir) {
             // UI_DEV_CREATE
@@ -442,7 +423,7 @@ impl CharDevice for UinputCharDevice {
                 Ok(0)
             }
             // UI_DEV_SETUP
-            (3, IOC_WRITE) => {
+            (3, IocDir::Write) => {
                 let setup: UinputSetup = get_user(arg)?;
                 let name = cstr_from_buf(&setup.name);
                 if name.is_empty() {
@@ -458,7 +439,7 @@ impl CharDevice for UinputCharDevice {
                 Ok(0)
             }
             // UI_ABS_SETUP
-            (4, IOC_WRITE) => {
+            (4, IocDir::Write) => {
                 let setup: UinputAbsSetup = get_user(arg)?;
                 let code = usize::from(setup.code);
                 if code >= ABS_CNT {
@@ -474,7 +455,7 @@ impl CharDevice for UinputCharDevice {
                 Ok(0)
             }
             // UI_GET_SYSNAME(len)
-            (44, IOC_READ) => {
+            (44, IocDir::Read) => {
                 let sysname = {
                     let st = uf.state.lock();
                     if st.phase != UinputPhase::Created {
@@ -498,12 +479,12 @@ impl CharDevice for UinputCharDevice {
                 Ok(to_copy as i64)
             }
             // UI_GET_VERSION
-            (45, IOC_READ) => {
+            (45, IocDir::Read) => {
                 put_user(arg, UINPUT_VERSION)?;
                 Ok(0)
             }
             // UI_SET_EVBIT .. UI_SET_PROPBIT (arg is bit number by value, except UI_SET_PHYS)
-            (100, IOC_WRITE) => {
+            (100, IocDir::Write) => {
                 let bit = arg as usize;
                 if bit > EV_MAX || bit >= EV_CNT {
                     return Err(KernelError::InvalidArgument);
@@ -515,7 +496,7 @@ impl CharDevice for UinputCharDevice {
                 st.caps.evbit.set(bit);
                 Ok(0)
             }
-            (101, IOC_WRITE) => {
+            (101, IocDir::Write) => {
                 let bit = arg as usize;
                 if bit >= KEY_CNT {
                     return Err(KernelError::InvalidArgument);
@@ -527,7 +508,7 @@ impl CharDevice for UinputCharDevice {
                 st.caps.keybit.set(bit);
                 Ok(0)
             }
-            (102, IOC_WRITE) => {
+            (102, IocDir::Write) => {
                 let bit = arg as usize;
                 if bit >= REL_CNT {
                     return Err(KernelError::InvalidArgument);
@@ -539,7 +520,7 @@ impl CharDevice for UinputCharDevice {
                 st.caps.relbit.set(bit);
                 Ok(0)
             }
-            (103, IOC_WRITE) => {
+            (103, IocDir::Write) => {
                 let bit = arg as usize;
                 if bit >= ABS_CNT {
                     return Err(KernelError::InvalidArgument);
@@ -551,7 +532,7 @@ impl CharDevice for UinputCharDevice {
                 st.caps.absbit.set(bit);
                 Ok(0)
             }
-            (104, IOC_WRITE) => {
+            (104, IocDir::Write) => {
                 let bit = arg as usize;
                 if bit >= MSC_CNT {
                     return Err(KernelError::InvalidArgument);
@@ -563,7 +544,7 @@ impl CharDevice for UinputCharDevice {
                 st.caps.mscbit.set(bit);
                 Ok(0)
             }
-            (105, IOC_WRITE) => {
+            (105, IocDir::Write) => {
                 let bit = arg as usize;
                 if bit >= LED_CNT {
                     return Err(KernelError::InvalidArgument);
@@ -575,7 +556,7 @@ impl CharDevice for UinputCharDevice {
                 st.caps.ledbit.set(bit);
                 Ok(0)
             }
-            (106, IOC_WRITE) => {
+            (106, IocDir::Write) => {
                 let bit = arg as usize;
                 if bit >= SND_CNT {
                     return Err(KernelError::InvalidArgument);
@@ -587,7 +568,7 @@ impl CharDevice for UinputCharDevice {
                 st.caps.sndbit.set(bit);
                 Ok(0)
             }
-            (107, IOC_WRITE) => {
+            (107, IocDir::Write) => {
                 // UI_SET_FFBIT: accepted as no-op (no force feedback effects yet)
                 let st = uf.state.lock();
                 if st.phase == UinputPhase::Created {
@@ -595,7 +576,7 @@ impl CharDevice for UinputCharDevice {
                 }
                 Ok(0)
             }
-            (108, IOC_WRITE) => {
+            (108, IocDir::Write) => {
                 // UI_SET_PHYS: arg is a user NUL-terminated string pointer
                 let mut buf = [0u8; 128];
                 let mut len = 0usize;
@@ -614,7 +595,7 @@ impl CharDevice for UinputCharDevice {
                 st.phys = String::from_utf8_lossy(&buf[..len]).into_owned();
                 Ok(0)
             }
-            (109, IOC_WRITE) => {
+            (109, IocDir::Write) => {
                 let bit = arg as usize;
                 if bit >= SW_CNT {
                     return Err(KernelError::InvalidArgument);
@@ -626,7 +607,7 @@ impl CharDevice for UinputCharDevice {
                 st.caps.swbit.set(bit);
                 Ok(0)
             }
-            (110, IOC_WRITE) => {
+            (110, IocDir::Write) => {
                 let bit = arg as usize;
                 if bit >= INPUT_PROP_CNT {
                     return Err(KernelError::InvalidArgument);

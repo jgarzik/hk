@@ -30,6 +30,7 @@ pub mod fhandle;
 pub mod flock;
 pub mod icache;
 pub mod io;
+pub mod ioctl;
 pub mod iov;
 pub mod iov_iter;
 pub mod libfs;
@@ -69,6 +70,7 @@ pub use fsstruct::{FsStruct, exit_task_fs, get_task_fs, init_task_fs};
 pub use inode::{
     DevId, DeviceType, FileType, Gid, Inode, InodeAttr, InodeMode, InodeOps, InodeRef, Uid,
 };
+pub use ioctl::IoctlCmd;
 pub use mount::{Mount, do_umount, follow_mount, umount_flags};
 pub use namei::{LookupFlags, lookup_one, lookup_path, lookup_path_at, lookup_path_flags};
 pub use pageio::blkdev_ops::BLOCK_FILE_OPS;

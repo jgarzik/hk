@@ -461,7 +461,7 @@ pub trait FileOps: Send + Sync {
     /// Device/file-specific ioctl (Linux f_op->unlocked_ioctl), reached
     /// by `sys_ioctl` after the generic FIO* commands for files that are
     /// not block or character devices (e.g. sockets). Default: ENOTTY.
-    fn ioctl(&self, _file: &File, _cmd: u32, _arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, _file: &File, _cmd: super::IoctlCmd, _arg: u64) -> Result<i64, KernelError> {
         Err(KernelError::NotTty)
     }
 
@@ -1620,14 +1620,7 @@ pub fn generic_write_sync(
     Ok(n)
 }
 
-/// FIONREAD (Linux ioctl number): bytes ready to read
-pub const FIONREAD: u32 = 0x541B;
-
-/// Answer FIONREAD with `n` as the user's int (Linux put_user to an
-/// `int __user *`, truncating)
-pub fn put_fionread(arg: u64, n: i64) -> Result<i64, KernelError> {
-    crate::uaccess::ioctl_read(arg, || Ok(n as i32))
-}
+pub use super::ioctl::{FIONREAD, put_fionread};
 
 /// The operations of a path-only (O_PATH) file (Linux do_dentry_open's
 /// empty_fops): none, as no I/O reaches it
@@ -1819,7 +1812,7 @@ impl FileOps for CharDevFileOps {
         Self::dev(file)?.llseek(file, offset, whence)
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: super::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         Self::dev(file)?.ioctl(file, cmd, arg)
     }
 

@@ -84,7 +84,7 @@ pub const TIOCGSOFTCAR: u32 = 0x5419;
 /// Set software carrier flag
 pub const TIOCSSOFTCAR: u32 = 0x541A;
 /// Get number of bytes in input queue
-pub const FIONREAD: u32 = 0x541B;
+pub const FIONREAD: u32 = crate::fs::ioctl::FIONREAD.raw();
 /// Alias for FIONREAD
 pub const TIOCINQ: u32 = FIONREAD;
 /// Get serial port settings (struct serial_struct)
@@ -102,7 +102,7 @@ pub const TCSBRKP: u32 = 0x5425;
 /// Get session ID
 pub const TIOCGSID: u32 = 0x5429;
 /// Set/clear non-blocking I/O
-pub const FIONBIO: u32 = 0x5421;
+pub const FIONBIO: u32 = crate::fs::ioctl::FIONBIO.raw();
 /// Send break
 pub const TIOCSBRK: u32 = 0x5427;
 /// Clear break

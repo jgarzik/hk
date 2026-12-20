@@ -233,7 +233,12 @@ pub trait CharDevice: Send + Sync {
     }
 
     /// Device-specific control operations
-    fn ioctl(&self, _file: &File, _cmd: u32, _arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(
+        &self,
+        _file: &File,
+        _cmd: crate::fs::IoctlCmd,
+        _arg: u64,
+    ) -> Result<i64, KernelError> {
         Err(KernelError::NotTty)
     }
 

@@ -1500,15 +1500,16 @@ impl CharDevice for Tty {
 
     /// A hung up file: ENOTTY for TIOCSPGRP, else EIO (Linux
     /// hung_up_tty_ioctl)
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
+        let raw = cmd.raw();
         if tty_hung_up_p(file) {
-            return Err(if cmd == ioctl::TIOCSPGRP {
+            return Err(if raw == ioctl::TIOCSPGRP {
                 KernelError::NotTty
             } else {
                 KernelError::Io
             });
         }
-        ioctl::tty_ioctl(self, file, cmd, arg)
+        ioctl::tty_ioctl(self, file, raw, arg)
     }
 
     /// A hung up file: ENOTTY (Linux hung_up_tty_fasync)
@@ -1697,7 +1698,7 @@ impl CharDevice for TtyChar {
         CharDevice::write(self.0, file, from)
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         CharDevice::ioctl(self.0, file, cmd, arg)
     }
 
@@ -1816,7 +1817,7 @@ impl CharDevice for TtyCharDyn {
         CharDevice::write(&*self.0, file, from)
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         CharDevice::ioctl(&*self.0, file, cmd, arg)
     }
 

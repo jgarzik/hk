@@ -689,9 +689,9 @@ impl FileOps for AutofsFileOps {
         Ok(())
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         let sbi = sbi_of_file(file)?;
-        autofs_root_ioctl(file, &sbi, cmd, arg)
+        autofs_root_ioctl(file, &sbi, cmd.raw(), arg)
     }
 }
 
@@ -1123,8 +1123,8 @@ impl CharDevice for AutofsDevCharDevice {
         Err(KernelError::InvalidArgument)
     }
 
-    fn ioctl(&self, _file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
-        autofs_dev_ioctl(cmd, arg)
+    fn ioctl(&self, _file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
+        autofs_dev_ioctl(cmd.raw(), arg)
     }
 }
 

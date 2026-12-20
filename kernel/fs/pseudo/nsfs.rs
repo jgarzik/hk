@@ -32,6 +32,8 @@ use crate::ns::{MntNamespace, Namespace, NsRef};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 
+use crate::fs::ioctl::{IocDir, IoctlCmd};
+
 /// The nsfs ioctls (Linux uapi nsfs.h: _IO(NSIO, n), _IOR(NSIO, n,
 /// type))
 const NS_GET_USERNS: u32 = 0xb701;
@@ -46,17 +48,17 @@ const NS_GET_TGID_IN_PIDNS: u32 = 0x8004_b709;
 const NS_GET_ID: u32 = 0x8008_b70d;
 /// The extensible ones, by number: _IOR with any size from
 /// MNT_NS_INFO_SIZE_VER0 up (Linux extensible_ioctl_valid)
-const NS_MNT_GET_INFO_NR: u32 = 10;
-const NS_MNT_GET_NEXT_NR: u32 = 11;
-const NS_MNT_GET_PREV_NR: u32 = 12;
+const NS_MNT_GET_INFO_NR: u8 = 10;
+const NS_MNT_GET_NEXT_NR: u8 = 11;
+const NS_MNT_GET_PREV_NR: u8 = 12;
 /// struct mnt_ns_info's first published size
 const MNT_NS_INFO_SIZE_VER0: usize = 16;
 
 /// An extensible NSIO read ioctl numbered `nr` of at least
 /// MNT_NS_INFO_SIZE_VER0 bytes: its size, None for another command
-fn extensible(cmd: u32, nr: u32) -> Option<usize> {
-    let size = ((cmd >> 16) & 0x3fff) as usize;
-    let ok = cmd >> 30 == 2 && (cmd >> 8) & 0xff == 0xb7 && cmd & 0xff == nr;
+fn extensible(cmd: IoctlCmd, nr: u8) -> Option<usize> {
+    let ok = cmd.dir() == IocDir::Read && cmd.ty() == 0xb7 && cmd.nr() == nr;
+    let size = cmd.size();
     (ok && size >= MNT_NS_INFO_SIZE_VER0).then_some(size)
 }
 
@@ -159,7 +161,7 @@ impl FileOps for NsFileOps {
     /// mnt_ns_info, NS_MNT_GET_NEXT/PREV the next or previous one
     /// (EPERM unless the caller may see all namespaces). ENOTTY
     /// otherwise.
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         let ns = file
             .get_inode()
             .and_then(|i| get_proc_ns(&i))
@@ -185,7 +187,8 @@ impl FileOps for NsFileOps {
             };
             return mnt_ns_adjoined_fd(m, prev.is_some(), arg, usize);
         }
-        match cmd {
+        let raw = cmd.raw();
+        match raw {
             NS_GET_USERNS => open_related_ns(ns_get_owner(&ns)?),
             NS_GET_PARENT => open_related_ns(match &ns {
                 NsRef::User(_) => ns_get_owner(&ns)?,
@@ -204,9 +207,9 @@ impl FileOps for NsFileOps {
             NS_GET_PID_FROM_PIDNS
             | NS_GET_TGID_FROM_PIDNS
             | NS_GET_PID_IN_PIDNS
-            | NS_GET_TGID_IN_PIDNS => pidns_ioctl(&ns, cmd, arg),
+            | NS_GET_TGID_IN_PIDNS => pidns_ioctl(&ns, raw, arg),
             NS_GET_MNTNS_ID | NS_GET_ID => {
-                if cmd == NS_GET_MNTNS_ID && !matches!(ns, NsRef::Mnt(_)) {
+                if raw == NS_GET_MNTNS_ID && !matches!(ns, NsRef::Mnt(_)) {
                     return Err(KernelError::InvalidArgument);
                 }
                 crate::uaccess::ioctl_read(arg, || Ok(ns.common().ns_id))
