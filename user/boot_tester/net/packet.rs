@@ -8,9 +8,9 @@
 //! busybox udhcpc does).
 
 use hk_syscall::{
-    AF_INET, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, sys_bind, sys_exit, sys_fork, sys_getpeername,
-    sys_getsockname, sys_getsockopt, sys_ioctl, sys_recvfrom, sys_sendto, sys_setresuid,
-    sys_setsockopt, sys_shutdown, sys_socket, sys_wait4,
+    AF_INET, SIOCGIFFLAGS, SIOCGIFINDEX, SIOCSIFFLAGS, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, sys_bind,
+    sys_exit, sys_fork, sys_getpeername, sys_getsockname, sys_getsockopt, sys_ioctl, sys_recvfrom,
+    sys_sendto, sys_setresuid, sys_setsockopt, sys_shutdown, sys_socket, sys_wait4,
 };
 
 use crate::harness::{T, fail_num, pass};
@@ -152,11 +152,10 @@ fn sockname(fd: i32) -> (i64, u32, Sll) {
 
 /// Interface index by name (SIOCGIFINDEX)
 pub fn ifindex(name: &[u8]) -> i32 {
-    const SIOCGIFINDEX: u64 = 0x8933;
     let mut ifr = [0u8; 40];
     ifr[..name.len()].copy_from_slice(name);
     let fd = udp();
-    sys_ioctl(fd, SIOCGIFINDEX, ifr.as_mut_ptr() as u64);
+    sys_ioctl(fd, SIOCGIFINDEX, &mut ifr);
     close(fd);
     i32::from_ne_bytes([ifr[16], ifr[17], ifr[18], ifr[19]])
 }
@@ -208,17 +207,15 @@ pub fn test_frame(out: &mut [u8], tag: u8, len: usize) -> &[u8] {
 
 /// lo up or down (SIOCSIFFLAGS)
 fn set_lo(up: bool) -> i64 {
-    const SIOCGIFFLAGS: u64 = 0x8913;
-    const SIOCSIFFLAGS: u64 = 0x8914;
     let mut ifr = [0u8; 40];
     ifr[..2].copy_from_slice(b"lo");
     let fd = udp();
-    let mut r = sys_ioctl(fd, SIOCGIFFLAGS, ifr.as_mut_ptr() as u64);
+    let mut r = sys_ioctl(fd, SIOCGIFFLAGS, &mut ifr);
     if r == 0 {
         let f = u16::from_ne_bytes([ifr[16], ifr[17]]);
         let f = if up { f | 1 } else { f & !1 };
         ifr[16..18].copy_from_slice(&f.to_ne_bytes());
-        r = sys_ioctl(fd, SIOCSIFFLAGS, ifr.as_mut_ptr() as u64);
+        r = sys_ioctl(fd, SIOCSIFFLAGS, &mut ifr);
     }
     close(fd);
     r

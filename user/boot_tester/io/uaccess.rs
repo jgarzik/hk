@@ -15,9 +15,9 @@
 use crate::harness::fail_num;
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    IoIn, IoOut, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, SYS_MINCORE, SYS_READV, Span,
-    sys_close, sys_getsockopt, sys_ioctl, sys_mmap, sys_munmap, sys_pipe, sys_readv,
-    sys_socketpair, sys_vmsplice, sys_write, sys_writev, syscall6,
+    FIONREAD, IoIn, IoOut, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, SYS_IOCTL,
+    SYS_MINCORE, SYS_READV, Span, sys_close, sys_getsockopt, sys_mmap, sys_munmap, sys_pipe,
+    sys_readv, sys_socketpair, sys_vmsplice, sys_write, sys_writev, syscall6,
 };
 
 const EFAULT: i64 = -14;
@@ -83,7 +83,6 @@ fn test_unaligned() {
     const SOCK_STREAM: i32 = 1;
     const SOL_SOCKET: i32 = 1;
     const SO_TYPE: i32 = 3;
-    const FIONREAD: u64 = 0x541B;
     let mut buf = [0u8; 16];
     // 1 past a 4-byte boundary inside `buf`
     let p = ((buf.as_mut_ptr() as u64 + 3) & !3) + 1;
@@ -110,7 +109,8 @@ fn test_unaligned() {
         1
     } else {
         sys_write(sv[1] as u64, b"abc");
-        let r = sys_ioctl(sv[0], FIONREAD, p);
+        // SAFETY: as above
+        let r = unsafe { syscall6(SYS_IOCTL, sv[0] as u64, FIONREAD.nr(), p, 0, 0, 0) };
         // SAFETY: as above
         let n = unsafe { core::ptr::read_unaligned(p as *const i32) };
         if r != 0 {

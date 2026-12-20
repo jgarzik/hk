@@ -9,12 +9,10 @@ use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev};
 use core::ffi::CStr;
 use hk_syscall::{
-    O_EXCL, O_RDONLY, O_RDWR, sys_close, sys_ioctl, sys_mkdir, sys_mount, sys_open, sys_rmdir,
-    sys_umount2,
+    BLKBSZGET, BLKBSZSET, O_EXCL, O_RDONLY, O_RDWR, sys_close, sys_ioctl, sys_mkdir, sys_mount,
+    sys_open, sys_rmdir, sys_umount2,
 };
 
-const BLKBSZGET: u64 = 0x8008_1270;
-const BLKBSZSET: u64 = 0x4008_1271;
 const EBUSY: i64 = -16;
 const MNT: &CStr = c"/tmp/bdev_excl";
 
@@ -45,12 +43,12 @@ fn mount(d: &BlkDev) -> i64 {
 
 fn bsz(fd: i64) -> i32 {
     let mut v = 0i32;
-    sys_ioctl(fd as i32, BLKBSZGET, &mut v as *mut i32 as u64);
+    sys_ioctl(fd as i32, BLKBSZGET, &mut v);
     v
 }
 
 fn set_bsz(fd: i64, v: i32) -> i64 {
-    sys_ioctl(fd as i32, BLKBSZSET, &v as *const i32 as u64)
+    sys_ioctl(fd as i32, BLKBSZSET, &v)
 }
 
 /// While mounted: BLKBSZSET and an O_EXCL open are EBUSY

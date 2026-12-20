@@ -223,7 +223,7 @@ fn test_epoll_et_key() {
 
 fn fionread(fd: i32) -> i64 {
     let mut n = -1i32;
-    let r = sys_ioctl(fd, FIONREAD as u64, &mut n as *mut i32 as u64);
+    let r = sys_ioctl(fd, FIONREAD, &mut n);
     if r < 0 { r } else { n as i64 }
 }
 

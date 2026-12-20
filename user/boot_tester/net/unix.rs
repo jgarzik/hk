@@ -7,14 +7,14 @@
 
 use crate::path::Path;
 use hk_syscall::{
-    AF_UNIX, EPOLL_CTL_ADD, EPOLLET, EPOLLOUT, EpollEvent, F_GETFD, FIONREAD, IoVec, MsgHdr,
-    O_RDONLY, SHUT_RD, SHUT_WR, SIG_DFL, SIG_IGN, SIGPIPE, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK,
-    SOCK_STREAM, Stat, sys_accept, sys_bind, sys_chmod, sys_connect, sys_epoll_create1,
-    sys_epoll_ctl, sys_epoll_wait, sys_exit, sys_fcntl, sys_fork, sys_getpeername, sys_getpid,
-    sys_getsockname, sys_ioctl, sys_listen, sys_mkdir, sys_mknod, sys_mount, sys_open, sys_pipe,
-    sys_read, sys_recvfrom, sys_rmdir, sys_rt_sigaction, sys_sendmsg, sys_sendto, sys_setgroups,
-    sys_setresgid, sys_setresuid, sys_shutdown, sys_socket, sys_socketpair, sys_stat, sys_umask,
-    sys_umount2, sys_unlink, sys_wait4, sys_write,
+    AF_UNIX, Cmd, EPOLL_CTL_ADD, EPOLLET, EPOLLOUT, EpollEvent, F_GETFD, FIONREAD, IoVec, MsgHdr,
+    O_RDONLY, Out, SHUT_RD, SHUT_WR, SIG_DFL, SIG_IGN, SIGPIPE, SIOCOUTQ, SOCK_CLOEXEC, SOCK_DGRAM,
+    SOCK_NONBLOCK, SOCK_STREAM, Stat, sys_accept, sys_bind, sys_chmod, sys_connect,
+    sys_epoll_create1, sys_epoll_ctl, sys_epoll_wait, sys_exit, sys_fcntl, sys_fork,
+    sys_getpeername, sys_getpid, sys_getsockname, sys_ioctl, sys_listen, sys_mkdir, sys_mknod,
+    sys_mount, sys_open, sys_pipe, sys_read, sys_recvfrom, sys_rmdir, sys_rt_sigaction,
+    sys_sendmsg, sys_sendto, sys_setgroups, sys_setresgid, sys_setresuid, sys_shutdown, sys_socket,
+    sys_socketpair, sys_stat, sys_umask, sys_umount2, sys_unlink, sys_wait4, sys_write,
 };
 
 use crate::harness::T;
@@ -27,7 +27,6 @@ const SO_PEERGROUPS: i32 = 59;
 const SCM_RIGHTS: i32 = 1;
 const SCM_CREDENTIALS: i32 = 2;
 const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
-const SIOCOUTQ: u64 = 0x5411;
 const S_IFMT: u32 = 0o170000;
 const S_IFSOCK: u32 = 0o140000;
 const POLLIN: i16 = 0x1;
@@ -211,9 +210,9 @@ pub fn got_fds(ctl: &[u8], len: usize) -> (i32, usize) {
     }
 }
 
-fn ioctl_int(fd: i32, req: u64) -> (i64, i32) {
+fn ioctl_int(fd: i32, req: Cmd<Out<i32>>) -> (i64, i32) {
     let mut v: i32 = -1;
-    let r = sys_ioctl(fd, req, &mut v as *mut i32 as u64);
+    let r = sys_ioctl(fd, req, &mut v);
     (r, v)
 }
 
@@ -750,7 +749,7 @@ fn test_peek_waitall() {
     let (a, b) = pair(SOCK_STREAM);
     send(a, b"hello", 0);
     let mut buf = [0u8; 16];
-    t.eq(b"FIONREAD", ioctl_int(b, FIONREAD as u64).1 as i64, 5);
+    t.eq(b"FIONREAD", ioctl_int(b, FIONREAD).1 as i64, 5);
     t.eq(b"peek", recv(b, &mut buf, MSG_PEEK), 5);
     t.eq(b"still there", recv(b, &mut buf, 0), 5);
     t.eq(b"DONTWAIT", recv(b, &mut buf, MSG_DONTWAIT), EAGAIN);
@@ -787,7 +786,7 @@ fn test_stream_peek() {
     buf.fill(0);
     t.eq(b"peek rest", recv(b, &mut buf, MSG_PEEK), 6);
     t.ok(b"peek rest data", &buf[..6] == b"bcdefg", buf[0] as i64);
-    t.eq(b"FIONREAD", ioctl_int(b, FIONREAD as u64).1 as i64, 6);
+    t.eq(b"FIONREAD", ioctl_int(b, FIONREAD).1 as i64, 6);
     buf.fill(0);
     t.eq(b"read rest", recv(b, &mut buf, 0), 6);
     t.ok(b"read data", &buf[..6] == b"bcdefg", buf[0] as i64);
@@ -903,7 +902,7 @@ fn test_sndbuf() {
         ioctl_int(a, SIOCOUTQ).1 as i64 >= total,
         ioctl_int(a, SIOCOUTQ).1 as i64,
     );
-    t.eq(b"FIONREAD", ioctl_int(b, FIONREAD as u64).1 as i64, total);
+    t.eq(b"FIONREAD", ioctl_int(b, FIONREAD).1 as i64, total);
     t.eq(b"not writable", poll1(a, POLLOUT, 0).0, 0);
     let mut buf = [0u8; 2048];
     while recv(b, &mut buf, 0) > 0 {}
@@ -912,11 +911,7 @@ fn test_sndbuf() {
     let ln = ux(SOCK_STREAM);
     ubind(ln, &sun_abs(b"hk-ux-sndbuf"));
     sys_listen(ln, 1);
-    t.eq(
-        b"listener SIOCINQ",
-        ioctl_int(ln, FIONREAD as u64).0,
-        EINVAL,
-    );
+    t.eq(b"listener SIOCINQ", ioctl_int(ln, FIONREAD).0, EINVAL);
     for f in [a, b, ln] {
         close(f);
     }
@@ -935,11 +930,7 @@ fn test_dgram() {
         sys_sendto(c, m.as_ptr(), m.len(), 0, sa.b.as_ptr(), sa.len);
     }
     let mut buf = [0u8; 16];
-    t.eq(
-        b"FIONREAD first",
-        ioctl_int(srv, FIONREAD as u64).1 as i64,
-        1,
-    );
+    t.eq(b"FIONREAD first", ioctl_int(srv, FIONREAD).1 as i64, 1);
     for want in 1..=3 {
         t.eq(b"boundary", recv(srv, &mut buf, 0), want);
     }
@@ -1125,7 +1116,7 @@ fn test_seqpacket() {
         send(c, m, 0);
     }
     let mut buf = [0u8; 16];
-    t.eq(b"FIONREAD sum", ioctl_int(s, FIONREAD as u64).1 as i64, 6);
+    t.eq(b"FIONREAD sum", ioctl_int(s, FIONREAD).1 as i64, 6);
     for want in 1..=3 {
         t.eq(b"boundary", recv(s, &mut buf, 0), want);
     }

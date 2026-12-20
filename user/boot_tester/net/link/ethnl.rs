@@ -12,7 +12,7 @@
 //! - NET_SYSCTL_BOUNDS, PROC_ROUTE_METRIC.
 
 use core::ffi::CStr;
-use hk_syscall::{AF_INET, SOCK_DGRAM, sys_close, sys_ioctl, sys_socket};
+use hk_syscall::{AF_INET, Deep, IfReq, SOCK_DGRAM, cmds, sys_close, sys_ioctl_deep, sys_socket};
 
 use crate::harness::T;
 use crate::helpers::host_mode;
@@ -24,7 +24,12 @@ use crate::net::rtnl_ack::in_netns;
 use crate::net::vdev::{create_dummy_req, create_veth_req};
 use crate::proc::sysctl::{read_file, write_file};
 
-const SIOCETHTOOL: u64 = 0x8946;
+// SAFETY: numbers and arguments as in Linux include/uapi/linux/sockios.h
+cmds! {
+    unsafe {
+        SIOCETHTOOL = 0x8946 => Deep<IfReq>;
+    }
+}
 const ETHTOOL_GMSGLVL: u32 = 0x7;
 const ETHTOOL_GLINK: u32 = 0xa;
 const ETHTOOL_GSTATS: u32 = 0x1d;
@@ -73,7 +78,8 @@ fn ioctl(name: &[u8], data: &mut [u8]) -> i64 {
     let mut ifr = [0u8; 40];
     ifr[..name.len()].copy_from_slice(name);
     ifr[16..24].copy_from_slice(&(data.as_mut_ptr() as u64).to_ne_bytes());
-    let r = sys_ioctl(fd, SIOCETHTOOL, ifr.as_mut_ptr() as u64);
+    // SAFETY: `data` is as long as its ethtool command says
+    let r = unsafe { sys_ioctl_deep(fd, SIOCETHTOOL, &mut ifr) };
     sys_close(fd as u64);
     r
 }

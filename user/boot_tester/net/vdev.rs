@@ -13,9 +13,10 @@
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
-    AF_INET, CLONE_NEWNET, O_RDONLY, SOCK_DGRAM, SOCK_STREAM, sys_accept, sys_bind, sys_close,
-    sys_connect, sys_exit, sys_finit_module, sys_fork, sys_ioctl, sys_listen, sys_open, sys_pipe2,
-    sys_read, sys_recvfrom, sys_sendto, sys_socket, sys_unshare, sys_wait4, sys_write,
+    AF_INET, CLONE_NEWNET, O_RDONLY, Out, SIOCGIFADDR, SOCK_DGRAM, SOCK_STREAM, cmds, sys_accept,
+    sys_bind, sys_close, sys_connect, sys_exit, sys_finit_module, sys_fork, sys_ioctl, sys_listen,
+    sys_open, sys_pipe2, sys_read, sys_recvfrom, sys_sendto, sys_socket, sys_unshare, sys_wait4,
+    sys_write,
 };
 
 use crate::harness::T;
@@ -33,7 +34,6 @@ const IFLA_LINKMODE: u16 = 17;
 const IFLA_LINKINFO: u16 = 18;
 const IFLA_GROUP: u16 = 27;
 const IFA_LABEL: u16 = 3;
-const SIOCGIFADDR: u64 = 0x8915;
 
 const IF_OPER_UNKNOWN: u8 = 0;
 const IF_OPER_DOWN: u8 = 2;
@@ -44,7 +44,12 @@ const IF_LINK_MODE_DEFAULT: u8 = 0;
 const IF_LINK_MODE_DORMANT: u8 = 1;
 const IFLA_NET_NS_PID: u16 = 19;
 const IFLA_NET_NS_FD: u16 = 28;
-const SIOCSIFNAME: u64 = 0x8923;
+// SAFETY: numbers and arguments as in Linux include/uapi/linux/sockios.h
+cmds! {
+    unsafe {
+        SIOCSIFNAME = 0x8923 => Out<[u8; 40]>;
+    }
+}
 const AF_NETLINK: i32 = 16;
 const NETLINK_KOBJECT_UEVENT: i32 = 15;
 const MSG_DONTWAIT: i32 = 0x40;
@@ -719,7 +724,7 @@ fn rename_link_ioctl(old_name: &[u8], new_name: &[u8]) -> i64 {
     ifr[..on].copy_from_slice(&old_name[..on]);
     let nn = new_name.len().min(15);
     ifr[16..16 + nn].copy_from_slice(&new_name[..nn]);
-    let ret = sys_ioctl(s, SIOCSIFNAME, ifr.as_mut_ptr() as u64);
+    let ret = sys_ioctl(s, SIOCSIFNAME, &mut ifr);
     let _ = sys_close(s as u64);
     ret
 }
@@ -1471,7 +1476,7 @@ fn test_create_del_edges(name: &'static [u8]) -> bool {
         let check_gifaddr = |nm: &[u8], want: [u8; 4]| -> bool {
             let mut ifr = [0u8; 40];
             ifr[..nm.len()].copy_from_slice(nm);
-            sys_ioctl(ioc, SIOCGIFADDR, ifr.as_mut_ptr() as u64) == 0 && ifr[20..24] == want
+            sys_ioctl(ioc, SIOCGIFADDR, &mut ifr) == 0 && ifr[20..24] == want
         };
         t.ok(b"gifaddr rn_b", check_gifaddr(b"rn_b", [10, 230, 0, 1]), 0);
         t.ok(

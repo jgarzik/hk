@@ -14,9 +14,9 @@
 //!   bytes > 0, no errors)
 
 use hk_syscall::{
-    AF_INET, CLONE_NEWNET, O_RDONLY, POLLIN, PollFd, SOCK_DGRAM, SockAddrIn, htonl, htons,
-    make_ipv4, sys_bind, sys_close, sys_exit, sys_fork, sys_open, sys_poll, sys_read, sys_recvfrom,
-    sys_sendto, sys_socket, sys_unshare, sys_wait4,
+    AF_INET, CLONE_NEWNET, O_RDONLY, POLLIN, PollFd, SIOCGIFHWADDR, SIOCGIFNAME, SOCK_DGRAM,
+    SockAddrIn, htonl, htons, make_ipv4, sys_bind, sys_close, sys_exit, sys_fork, sys_open,
+    sys_poll, sys_read, sys_recvfrom, sys_sendto, sys_socket, sys_unshare, sys_wait4,
 };
 
 use crate::harness::{fail_num, pass};
@@ -276,11 +276,10 @@ fn dns_query(id: u16, out: &mut [u8; 64]) -> usize {
 
 /// Interface name of index `idx` (SIOCGIFNAME)
 fn ifname(idx: u32, out: &mut [u8; 16]) -> usize {
-    const SIOCGIFNAME: u64 = 0x8910;
     let mut ifr = [0u8; 40];
     ifr[16..20].copy_from_slice(&idx.to_ne_bytes());
     let fd = sys_socket(AF_INET, SOCK_DGRAM, 0);
-    let r = sys_ioctl(fd as i32, SIOCGIFNAME, ifr.as_mut_ptr() as u64);
+    let r = sys_ioctl(fd as i32, SIOCGIFNAME, &mut ifr);
     sys_close(fd as u64);
     if r != 0 {
         return 0;
@@ -433,11 +432,10 @@ fn test_eth0_dns_connected() {
 
 /// MAC of interface `name` (SIOCGIFHWADDR), or None
 fn hwaddr(name: &[u8]) -> Option<[u8; 6]> {
-    const SIOCGIFHWADDR: u64 = 0x8927;
     let mut ifr = [0u8; 40];
     ifr[..name.len()].copy_from_slice(name);
     let fd = sys_socket(AF_INET, SOCK_DGRAM, 0);
-    let r = sys_ioctl(fd as i32, SIOCGIFHWADDR, ifr.as_mut_ptr() as u64);
+    let r = sys_ioctl(fd as i32, SIOCGIFHWADDR, &mut ifr);
     sys_close(fd as u64);
     if r != 0 {
         return None;

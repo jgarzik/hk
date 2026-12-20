@@ -15,15 +15,15 @@ use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
     __O_TMPFILE, AF_UNIX, AT_FDCWD, Cmd, EpollEvent, F_DUPFD, F_DUPFD_CLOEXEC, F_GET_SEALS,
-    F_GETFD, F_GETFL, F_GETLK, F_GETOWN, F_GETSIG, F_SETFD, F_SETFL, F_SETLK, F_SETOWN, Flock, Int,
-    LinuxStatFs, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_NOFOLLOW, O_PATH, O_RDONLY, O_RDWR, O_TRUNC,
-    O_WRONLY, PollFd, SOCK_STREAM, Stat, sys_close, sys_dup, sys_epoll_create1, sys_epoll_ctl,
-    sys_execveat, sys_exit, sys_fchdir, sys_fchmod, sys_fchmodat2, sys_fchown, sys_fchownat,
-    sys_fcntl, sys_fgetxattr, sys_flock, sys_fork, sys_fstat, sys_fstatat, sys_fstatfs, sys_fsync,
-    sys_ftruncate, sys_getdents64, sys_ioctl, sys_linkat, sys_lseek, sys_lstat, sys_mkdir,
-    sys_mknod, sys_mmap, sys_mount, sys_open, sys_openat, sys_poll, sys_read, sys_readlinkat,
-    sys_rmdir, sys_setuid, sys_socketpair, sys_stat, sys_symlink, sys_umount2, sys_unlink,
-    sys_wait4, sys_write,
+    F_GETFD, F_GETFL, F_GETLK, F_GETOWN, F_GETSIG, F_SETFD, F_SETFL, F_SETLK, F_SETOWN, FIONREAD,
+    Flock, Int, LinuxStatFs, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_NOFOLLOW, O_PATH, O_RDONLY, O_RDWR,
+    O_TRUNC, O_WRONLY, PollFd, SOCK_STREAM, Stat, sys_close, sys_dup, sys_epoll_create1,
+    sys_epoll_ctl, sys_execveat, sys_exit, sys_fchdir, sys_fchmod, sys_fchmodat2, sys_fchown,
+    sys_fchownat, sys_fcntl, sys_fgetxattr, sys_flock, sys_fork, sys_fstat, sys_fstatat,
+    sys_fstatfs, sys_fsync, sys_ftruncate, sys_getdents64, sys_ioctl, sys_linkat, sys_lseek,
+    sys_lstat, sys_mkdir, sys_mknod, sys_mmap, sys_mount, sys_open, sys_openat, sys_poll, sys_read,
+    sys_readlinkat, sys_rmdir, sys_setuid, sys_socketpair, sys_stat, sys_symlink, sys_umount2,
+    sys_unlink, sys_wait4, sys_write,
 };
 
 const EBADF: i64 = -9;
@@ -38,7 +38,6 @@ const S_IFREG: u32 = 0o100000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFIFO: u32 = 0o010000;
 const F_WRLCK: i16 = 1;
-const FIONREAD: u64 = 0x541B;
 const POLLNVAL: i16 = 0x20;
 const LOCK_SH: i32 = 1;
 const EPOLL_CTL_ADD: i32 = 1;
@@ -255,7 +254,7 @@ fn io_steps(fd: i32) -> R {
     let r = sys_mmap(0, 4096, 1, 2, fd, 0);
     check(b"mmap", r == EBADF, r)?;
     let mut n = 0i32;
-    let r = sys_ioctl(fd, FIONREAD, &mut n as *mut i32 as u64);
+    let r = sys_ioctl(fd, FIONREAD, &mut n);
     check(b"ioctl", r == EBADF, r)?;
     let r = sys_fsync(fd);
     check(b"fsync", r == EBADF, r)?;

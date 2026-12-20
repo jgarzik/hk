@@ -21,22 +21,28 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::harness::{R, check, report_r};
 use crate::io::nonblock::sigaction;
 use hk_syscall::{
-    LinuxStatFs, O_RDONLY, O_RDWR, POLLHUP, POLLIN, PollFd, sys_close, sys_exit, sys_fork,
-    sys_getdents64, sys_ioctl, sys_mkdir, sys_mount, sys_open, sys_pipe, sys_poll, sys_read,
-    sys_rmdir, sys_setsid, sys_statfs, sys_umount2, sys_wait4, sys_write,
+    In, Int, LinuxStatFs, O_RDONLY, O_RDWR, Out, POLLHUP, POLLIN, PollFd, cmds, sys_close,
+    sys_exit, sys_fork, sys_getdents64, sys_ioctl, sys_mkdir, sys_mount, sys_open, sys_pipe,
+    sys_poll, sys_read, sys_rmdir, sys_setsid, sys_statfs, sys_umount2, sys_wait4, sys_write,
 };
 
 const O_NOCTTY: u32 = 0o400;
 const DEVPTS_SUPER_MAGIC: i64 = 0x1cd1;
 
-const TCGETS: u64 = 0x5401;
-const TCSETS: u64 = 0x5402;
-const TIOCGWINSZ: u64 = 0x5413;
-const TIOCSWINSZ: u64 = 0x5414;
-const TIOCGPTN: u64 = 0x8004_5430;
-const TIOCSPTLCK: u64 = 0x4004_5431;
-const TIOCGPTLCK: u64 = 0x8004_5439;
-const TIOCGPTPEER: u64 = 0x5441;
+// SAFETY: numbers and arguments as in Linux include/uapi/asm-
+// generic/ioctls.h
+cmds! {
+    unsafe {
+        TCGETS = 0x5401 => Out<[u8; 36]>;
+        TCSETS = 0x5402 => In<[u8; 36]>;
+        TIOCGWINSZ = 0x5413 => Out<[u16; 4]>;
+        TIOCSWINSZ = 0x5414 => In<[u16; 4]>;
+        TIOCGPTN = 0x8004_5430 => Out<u32>;
+        TIOCSPTLCK = 0x4004_5431 => In<i32>;
+        TIOCGPTLCK = 0x8004_5439 => Out<i32>;
+        TIOCGPTPEER = 0x5441 => Int;
+    }
+}
 
 const ENOENT: i64 = -2;
 const EINTR: i64 = -4;
@@ -135,13 +141,13 @@ pub(super) fn open_pty_pair() -> Result<(u64, u64, u32), i64> {
         return Err(m);
     }
     let mut idx: u32 = u32::MAX;
-    let r = sys_ioctl(m as i32, TIOCGPTN, (&raw mut idx) as u64);
+    let r = sys_ioctl(m as i32, TIOCGPTN, &mut idx);
     if r < 0 {
         sys_close(m as u64);
         return Err(r);
     }
     let unlock: i32 = 0;
-    let r = sys_ioctl(m as i32, TIOCSPTLCK, (&raw const unlock) as u64);
+    let r = sys_ioctl(m as i32, TIOCSPTLCK, &unlock);
     if r < 0 {
         sys_close(m as u64);
         return Err(r);
@@ -222,11 +228,11 @@ fn test_devpts() -> R {
         check(b"open ptmx", master >= 0, master)?;
 
         let mut idx: u32 = 99;
-        let r = sys_ioctl(master as i32, TIOCGPTN, (&raw mut idx) as u64);
+        let r = sys_ioctl(master as i32, TIOCGPTN, &mut idx);
         check(b"TIOCGPTN", r == 0 && idx == 0, idx as i64)?;
 
         let mut locked: i32 = -1;
-        let r = sys_ioctl(master as i32, TIOCGPTLCK, (&raw mut locked) as u64);
+        let r = sys_ioctl(master as i32, TIOCGPTLCK, &mut locked);
         check(b"TIOCGPTLCK initial", r == 0 && locked == 1, locked as i64)?;
 
         // Slave open and TIOCGPTPEER must fail with EIO while locked
@@ -237,9 +243,9 @@ fn test_devpts() -> R {
 
         // Unlock
         let zero: i32 = 0;
-        let r = sys_ioctl(master as i32, TIOCSPTLCK, (&raw const zero) as u64);
+        let r = sys_ioctl(master as i32, TIOCSPTLCK, &zero);
         check(b"TIOCSPTLCK(0)", r == 0, r)?;
-        let r = sys_ioctl(master as i32, TIOCGPTLCK, (&raw mut locked) as u64);
+        let r = sys_ioctl(master as i32, TIOCGPTLCK, &mut locked);
         check(b"TIOCGPTLCK unlocked", r == 0 && locked == 0, locked as i64)?;
 
         // Directory listing contains "ptmx" and "0"
@@ -358,7 +364,7 @@ fn test_ntty_raw() -> R {
 
     let res = (|| -> R {
         let mut t = [0u8; T_SIZE];
-        let r = sys_ioctl(s as i32, TCGETS, t.as_mut_ptr() as u64);
+        let r = sys_ioctl(s as i32, TCGETS, &mut t);
         check(b"TCGETS", r == 0, r)?;
 
         // Raw mode, VMIN=3, VTIME=0
@@ -370,7 +376,7 @@ fn test_ntty_raw() -> R {
         set_u32(&mut t, C_LFLAG, lflag);
         t[C_CC + VMIN] = 3;
         t[C_CC + VTIME] = 0;
-        let r = sys_ioctl(s as i32, TCSETS, t.as_ptr() as u64);
+        let r = sys_ioctl(s as i32, TCSETS, &t);
         check(b"TCSETS raw vmin=3", r == 0, r)?;
 
         // Write 2 bytes: below VMIN=3 so poll must not report readable yet
@@ -403,7 +409,7 @@ fn test_ntty_raw() -> R {
         // VMIN=0, VTIME=1 (100ms): read with no input times out and returns 0
         t[C_CC + VMIN] = 0;
         t[C_CC + VTIME] = 1;
-        let r = sys_ioctl(s as i32, TCSETS, t.as_ptr() as u64);
+        let r = sys_ioctl(s as i32, TCSETS, &t);
         check(b"TCSETS vmin=0 vtime=1", r == 0, r)?;
         let mut tbuf = [0u8; 8];
         let tn = sys_read(s, &mut tbuf);
@@ -421,10 +427,10 @@ fn test_ntty_isig() -> R {
     let m = sys_open(c"/dev/ptmx", O_RDWR | O_NOCTTY, 0);
     check(b"open ptmx", m >= 0, m)?;
     let mut idx: u32 = 0;
-    let r = sys_ioctl(m as i32, TIOCGPTN, (&raw mut idx) as u64);
+    let r = sys_ioctl(m as i32, TIOCGPTN, &mut idx);
     check(b"TIOCGPTN", r == 0, r)?;
     let zero: i32 = 0;
-    let r = sys_ioctl(m as i32, TIOCSPTLCK, (&raw const zero) as u64);
+    let r = sys_ioctl(m as i32, TIOCSPTLCK, &zero);
     check(b"TIOCSPTLCK", r == 0, r)?;
 
     let mut pfd = [0i32; 2];
@@ -495,10 +501,10 @@ fn test_winsz_close() -> R {
         let m = sys_open(c"/dev/ptmx", O_RDWR | O_NOCTTY, 0);
         check(b"open ptmx winsz", m >= 0, m)?;
         let mut idx: u32 = 0;
-        let r = sys_ioctl(m as i32, TIOCGPTN, (&raw mut idx) as u64);
+        let r = sys_ioctl(m as i32, TIOCGPTN, &mut idx);
         check(b"TIOCGPTN winsz", r == 0, r)?;
         let zero: i32 = 0;
-        let r = sys_ioctl(m as i32, TIOCSPTLCK, (&raw const zero) as u64);
+        let r = sys_ioctl(m as i32, TIOCSPTLCK, &zero);
         check(b"TIOCSPTLCK winsz", r == 0, r)?;
 
         let mut pfd = [0i32; 2];
@@ -530,7 +536,7 @@ fn test_winsz_close() -> R {
             };
             let _ = sys_poll(core::slice::from_mut(&mut dummy), 1000);
             let mut ws = [0u16; 4];
-            let gr = sys_ioctl(s as i32, TIOCGWINSZ, ws.as_mut_ptr() as u64);
+            let gr = sys_ioctl(s as i32, TIOCGWINSZ, &mut ws);
             sys_close(s as u64);
             if gr == 0 && SIG_COUNT.load(Ordering::Relaxed) >= 1 && ws[0] == 40 && ws[1] == 120 {
                 sys_exit(0);
@@ -544,7 +550,7 @@ fn test_winsz_close() -> R {
         sys_close(pfd[0] as u64);
 
         let ws: [u16; 4] = [40, 120, 0, 0];
-        let sr = sys_ioctl(m as i32, TIOCSWINSZ, ws.as_ptr() as u64);
+        let sr = sys_ioctl(m as i32, TIOCSWINSZ, &ws);
         let mut status: i32 = 0;
         let wr = sys_wait4(pid, Some(&mut status), 0, None);
         sys_close(m as u64);
@@ -614,7 +620,7 @@ fn test_winsz_close() -> R {
         let m2 = sys_open(c"/dev/ptmx", O_RDWR | O_NOCTTY, 0);
         let mut idx2: u32 = u32::MAX;
         if m2 >= 0 {
-            let _ = sys_ioctl(m2 as i32, TIOCGPTN, (&raw mut idx2) as u64);
+            let _ = sys_ioctl(m2 as i32, TIOCGPTN, &mut idx2);
             sys_close(m2 as u64);
         }
         sys_close(s);
@@ -637,10 +643,10 @@ fn test_winsz_close() -> R {
         let m = sys_open(c"/dev/ptmx", O_RDWR | O_NOCTTY, 0);
         check(b"open ptmx leader-exit", m >= 0, m)?;
         let mut idx: u32 = 0;
-        let r = sys_ioctl(m as i32, TIOCGPTN, (&raw mut idx) as u64);
+        let r = sys_ioctl(m as i32, TIOCGPTN, &mut idx);
         check(b"TIOCGPTN leader-exit", r == 0, r)?;
         let zero: i32 = 0;
-        let r = sys_ioctl(m as i32, TIOCSPTLCK, (&raw const zero) as u64);
+        let r = sys_ioctl(m as i32, TIOCSPTLCK, &zero);
         check(b"TIOCSPTLCK leader-exit", r == 0, r)?;
 
         let pid = sys_fork();

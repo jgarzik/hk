@@ -66,28 +66,35 @@ use crate::helpers::{host_mode, print, println, skip};
 use crate::io::nonblock::{on_sig, sigaction};
 use core::ffi::CStr;
 use hk_syscall::{
-    CLOCK_MONOTONIC, F_GETFL, F_SETFL, F_SETOWN, F_SETSIG, ITimerVal, O_NONBLOCK, O_RDWR, O_WRONLY,
-    POLLIN, PollFd, SIG_DFL, Span, Timespec, Timeval, sys_clock_gettime, sys_close, sys_exit,
-    sys_fork, sys_ioctl, sys_kill, sys_open, sys_poll, sys_read, sys_rt_sigpending,
-    sys_rt_sigprocmask, sys_setitimer, sys_setsid, sys_vhangup, sys_wait4, sys_write,
+    CLOCK_MONOTONIC, F_GETFL, F_SETFL, F_SETOWN, F_SETSIG, ITimerVal, In, Int, O_NONBLOCK, O_RDWR,
+    O_WRONLY, Out, POLLIN, PollFd, SIG_DFL, SYS_IOCTL, Span, TCFLSH, TCSBRK, TIOCNOTTY, Timespec,
+    Timeval, cmds, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_ioctl, sys_kill, sys_open,
+    sys_poll, sys_read, sys_rt_sigpending, sys_rt_sigprocmask, sys_setitimer, sys_setsid,
+    sys_vhangup, sys_wait4, sys_write, syscall6,
 };
 use hk_syscall::{SigInfo, Zeroable, sys_fcntl, sys_getpid, sys_rt_sigtimedwait};
 use hk_syscall::{sys_getppid, sys_pipe};
 
 const O_NOCTTY: u32 = 0o400;
-const TCGETS: u64 = 0x5401;
-const TIOCGWINSZ: u64 = 0x5413;
-const TIOCSWINSZ: u64 = 0x5414;
-const TCSBRK: u64 = 0x5409;
-const TIOCNOTTY: u64 = 0x5422;
-const TIOCOUTQ: u64 = 0x5411;
-const TCXONC: u64 = 0x540A;
+// SAFETY: numbers and arguments as in Linux include/uapi/asm-
+// generic/ioctls.h
+cmds! {
+    unsafe {
+        TCGETS = 0x5401 => Out<[u8; 64]>;
+        TIOCGWINSZ = 0x5413 => Out<[u16; 4]>;
+        TIOCSWINSZ = 0x5414 => In<[u16; 4]>;
+        TIOCOUTQ = 0x5411 => Out<i32>;
+        TCXONC = 0x540A => Int;
+        TIOCGSERIAL = 0x541E => Out<[u8; 72]>;
+        TIOCSSERIAL = 0x541F => In<[u8; 72]>;
+        TIOCSPGRP = 0x5410 => In<i32>;
+    }
+}
 const TCOOFF: u64 = 0;
 const TCOON: u64 = 1;
 const TCIOFF: u64 = 2;
 const TCION: u64 = 3;
 const EINVAL: i64 = -22;
-const TCFLSH: u64 = 0x540B;
 const TCOFLUSH: u64 = 1;
 const O_ASYNC: u64 = 0o20000;
 const SIGRT: u32 = 41;
@@ -128,7 +135,7 @@ pub fn run_tests() {
 /// Bytes queued for the console's UART
 fn outq(fd: i32) -> i64 {
     let mut n = -1i32;
-    let r = sys_ioctl(fd, TIOCOUTQ, (&raw mut n) as u64);
+    let r = sys_ioctl(fd, TIOCOUTQ, &mut n);
     if r < 0 { r } else { i64::from(n) }
 }
 
@@ -337,8 +344,6 @@ fn test_last_close() {
     report_r(NAME, r);
 }
 
-const TIOCGSERIAL: u64 = 0x541E;
-const TIOCSSERIAL: u64 = 0x541F;
 /// struct serial_struct (Linux uapi/linux/serial.h, 64-bit)
 const SS_SIZE: usize = 72;
 const SS_TYPE: usize = 0;
@@ -407,30 +412,30 @@ fn serial_unprivileged() -> i32 {
     }
     let fd = fd as i32;
     let mut ss = [0u8; SS_SIZE];
-    if sys_ioctl(fd, TIOCGSERIAL, ss.as_mut_ptr() as u64) != 0 {
+    if sys_ioctl(fd, TIOCGSERIAL, &mut ss) != 0 {
         return 13;
     }
     let orig = ss;
     let mut w = ss;
     ss_set16(&mut w, SS_CLOSING_WAIT, 100);
-    if sys_ioctl(fd, TIOCSSERIAL, w.as_ptr() as u64) != EPERM {
+    if sys_ioctl(fd, TIOCSSERIAL, &w) != EPERM {
         return 14;
     }
     let mut w = ss;
     ss_set(&mut w, SS_FLAGS, ss_get(&ss, SS_FLAGS) ^ ASYNC_SKIP_TEST);
-    if sys_ioctl(fd, TIOCSSERIAL, w.as_ptr() as u64) != EPERM {
+    if sys_ioctl(fd, TIOCSSERIAL, &w) != EPERM {
         return 15;
     }
     let mut w = ss;
     ss_set(&mut w, SS_FLAGS, ss_get(&ss, SS_FLAGS) | ASYNC_LOW_LATENCY);
     ss_set(&mut w, SS_DIVISOR, 3);
-    if sys_ioctl(fd, TIOCSSERIAL, w.as_ptr() as u64) != 0 {
+    if sys_ioctl(fd, TIOCSSERIAL, &w) != 0 {
         return 16;
     }
     let mut got = [0u8; SS_SIZE];
-    sys_ioctl(fd, TIOCGSERIAL, got.as_mut_ptr() as u64);
+    sys_ioctl(fd, TIOCGSERIAL, &mut got);
     let set = ss_get(&got, SS_FLAGS) & ASYNC_LOW_LATENCY != 0 && ss_get(&got, SS_DIVISOR) == 3;
-    sys_ioctl(fd, TIOCSSERIAL, orig.as_ptr() as u64);
+    sys_ioctl(fd, TIOCSSERIAL, &orig);
     sys_close(fd as u64);
     if set { 0 } else { 17 }
 }
@@ -444,7 +449,7 @@ fn test_serial_info() {
     }
     let fd = fd as i32;
     let mut ss = [0u8; SS_SIZE];
-    let g = sys_ioctl(fd, TIOCGSERIAL, ss.as_mut_ptr() as u64);
+    let g = sys_ioctl(fd, TIOCGSERIAL, &mut ss);
     let orig = ss;
     // PORT_16550A ttyS1 at 0x2f8, BASE_BAUD; PORT_AMBA at 0x9000000,
     // the 24 MHz APB clock
@@ -457,16 +462,16 @@ fn test_serial_info() {
     let mut w = ss;
     ss_set16(&mut w, SS_CLOSE_DELAY, 10);
     ss_set16(&mut w, SS_CLOSING_WAIT, ASYNC_CLOSING_WAIT_NONE);
-    let s1 = sys_ioctl(fd, TIOCSSERIAL, w.as_ptr() as u64);
+    let s1 = sys_ioctl(fd, TIOCSSERIAL, &w);
     let mut got = [0u8; SS_SIZE];
-    sys_ioctl(fd, TIOCGSERIAL, got.as_mut_ptr() as u64);
+    sys_ioctl(fd, TIOCGSERIAL, &mut got);
     let mut slow = got;
     ss_set(&mut slow, SS_BAUD, 4800);
-    let s2 = sys_ioctl(fd, TIOCSSERIAL, slow.as_ptr() as u64);
+    let s2 = sys_ioctl(fd, TIOCSSERIAL, &slow);
     let child = in_child(serial_unprivileged);
-    let s3 = sys_ioctl(fd, TIOCSSERIAL, orig.as_ptr() as u64);
+    let s3 = sys_ioctl(fd, TIOCSSERIAL, &orig);
     let mut back = [0u8; SS_SIZE];
-    sys_ioctl(fd, TIOCGSERIAL, back.as_mut_ptr() as u64);
+    sys_ioctl(fd, TIOCGSERIAL, &mut back);
     sys_close(fd as u64);
     let r = check(b"tiocgserial", g == 0, g)
         .and_then(|()| {
@@ -558,7 +563,7 @@ fn test_serial_move() {
     }
     let fd = fd as i32;
     let mut orig = [0u8; SS_SIZE];
-    let g = sys_ioctl(fd, TIOCGSERIAL, orig.as_mut_ptr() as u64);
+    let g = sys_ioctl(fd, TIOCGSERIAL, &mut orig);
     let at = |port: u32| {
         let mut w = orig;
         ss_set(&mut w, SS_PORT, port);
@@ -566,7 +571,7 @@ fn test_serial_move() {
     };
     let port_now = || {
         let mut ss = [0u8; SS_SIZE];
-        sys_ioctl(fd, TIOCGSERIAL, ss.as_mut_ptr() as u64);
+        sys_ioctl(fd, TIOCGSERIAL, &mut ss);
         i64::from(ss_get(&ss, SS_PORT))
     };
     let mut t = [0u8; 64];
@@ -574,27 +579,27 @@ fn test_serial_move() {
     // A second open: only the sole user may move it
     let fd2 = sys_open(path, flags, 0);
     let w = at(0x3e8);
-    let shared = sys_ioctl(fd, TIOCSSERIAL, w.as_ptr() as u64);
+    let shared = sys_ioctl(fd, TIOCSSERIAL, &w);
     if fd2 >= 0 {
         sys_close(fd2 as u64);
     }
     // port_high: the address's high half (Linux HIGH_BITS_OFFSET)
     let mut high = orig;
     ss_set(&mut high, SS_PORT_HIGH, 1);
-    let above = sys_ioctl(fd, TIOCSSERIAL, high.as_ptr() as u64);
+    let above = sys_ioctl(fd, TIOCSSERIAL, &high);
     let p0 = port_now();
     // No UART at 0x3e8
-    let nouart = sys_ioctl(fd, TIOCSSERIAL, w.as_ptr() as u64);
+    let nouart = sys_ioctl(fd, TIOCSSERIAL, &w);
     let p1 = port_now();
     let wr1 = sys_write(fd as u64, &x[..1]);
-    let tc1 = sys_ioctl(fd, TCGETS, t.as_mut_ptr() as u64);
+    let tc1 = sys_ioctl(fd, TCGETS, &mut t);
     let moved = ioports_has(b"03e8-03ef : serial") && !ioports_has(b"02f8-02ff : serial");
     // ttyS0's registers
     let w = at(0x3f8);
-    let taken = sys_ioctl(fd, TIOCSSERIAL, w.as_ptr() as u64);
+    let taken = sys_ioctl(fd, TIOCSSERIAL, &w);
     let p2 = port_now();
     // Home again: up, the tty's I/O error stays
-    let back = sys_ioctl(fd, TIOCSSERIAL, orig.as_ptr() as u64);
+    let back = sys_ioctl(fd, TIOCSSERIAL, &orig);
     let wr2 = sys_write(fd as u64, &x[..1]);
     let home = ioports_has(b"02f8-02ff : serial") && !ioports_has(b"03e8-03ef : serial");
     sys_close(fd as u64);
@@ -602,7 +607,7 @@ fn test_serial_move() {
     let (wr3, tc3) = if fd >= 0 {
         let r = (
             sys_write(fd as u64, &x[..1]),
-            sys_ioctl(fd as i32, TCGETS, t.as_mut_ptr() as u64),
+            sys_ioctl(fd as i32, TCGETS, &mut t),
         );
         sys_close(fd as u64);
         r
@@ -629,7 +634,6 @@ fn test_serial_move() {
     report_r(NAME, r);
 }
 
-const TIOCSPGRP: u64 = 0x5410;
 const ENOTTY: i64 = -25;
 const SIG_BLOCK: i32 = 0;
 
@@ -686,11 +690,11 @@ fn hangup_child() -> i32 {
         return 7;
     }
     let mut t = [0u8; 64];
-    if sys_ioctl(fd, TCGETS, t.as_mut_ptr() as u64) != EIO {
+    if sys_ioctl(fd, TCGETS, &mut t) != EIO {
         return 8;
     }
     let pg = 1i32;
-    if sys_ioctl(fd, TIOCSPGRP, &pg as *const i32 as u64) != ENOTTY {
+    if sys_ioctl(fd, TIOCSPGRP, &pg) != ENOTTY {
         return 9;
     }
     if sys_fcntl(fd2, F_GETFL, 0) as u64 & O_ASYNC != 0 {
@@ -707,7 +711,7 @@ fn hangup_child() -> i32 {
         return 13;
     }
     let fd3 = sys_open(serial_port_path(), O_RDWR | O_NOCTTY | O_NONBLOCK, 0);
-    if fd3 < 0 || sys_ioctl(fd3 as i32, TCGETS, t.as_mut_ptr() as u64) != 0 {
+    if fd3 < 0 || sys_ioctl(fd3 as i32, TCGETS, &mut t) != 0 {
         return 14;
     }
     0
@@ -994,11 +998,13 @@ fn test_ioctl_efault() {
     let fd = fd as i32;
     // Null and an unmapped address
     let r = [
-        sys_ioctl(fd, TIOCGWINSZ, 0),
-        sys_ioctl(fd, TIOCGWINSZ, 8),
-        sys_ioctl(fd, TIOCSWINSZ, 8),
-        sys_ioctl(fd, TCGETS, 8),
-    ];
+        (TIOCGWINSZ.nr(), 0),
+        (TIOCGWINSZ.nr(), 8),
+        (TIOCSWINSZ.nr(), 8),
+        (TCGETS.nr(), 8),
+    ]
+    // SAFETY: nothing is mapped there for the kernel to write
+    .map(|(nr, p)| unsafe { syscall6(SYS_IOCTL, fd as u64, nr, p, 0, 0, 0) });
     sys_close(fd as u64);
     let bad = r.iter().copied().find(|&e| e != EFAULT);
     report(b"TTY_IOCTL_EFAULT", bad.is_none(), bad.unwrap_or(0));
@@ -1035,15 +1041,15 @@ fn test_sigwinch() {
         let block = set | 1 << (SIGHUP - 1) | 1 << (SIGCONT - 1);
         sys_rt_sigprocmask(0, &block as *const u64 as u64, 0, 8);
         let mut ws = [0u16; 4];
-        if sys_ioctl(fd, TIOCGWINSZ, ws.as_mut_ptr() as u64) != 0 {
+        if sys_ioctl(fd, TIOCGWINSZ, &mut ws) != 0 {
             return 3;
         }
         let old = ws;
         ws[0] = ws[0].wrapping_add(1);
-        let r = sys_ioctl(fd, TIOCSWINSZ, ws.as_ptr() as u64);
+        let r = sys_ioctl(fd, TIOCSWINSZ, &ws);
         let mut pending: u64 = 0;
         sys_rt_sigpending(&mut pending as *mut u64 as u64, 8);
-        sys_ioctl(fd, TIOCSWINSZ, old.as_ptr() as u64);
+        sys_ioctl(fd, TIOCSWINSZ, &old);
         sys_ioctl(fd, TIOCNOTTY, 0);
         if r != 0 {
             4

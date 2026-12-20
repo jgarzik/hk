@@ -1,7 +1,8 @@
 //! NETLINK_GENERIC (nlctrl) and ethtool generic netlink family (hk and Linux)
 
 use hk_syscall::{
-    AF_INET, SOCK_DGRAM, sys_bind, sys_close, sys_ioctl, sys_recvfrom, sys_sendto, sys_socket,
+    AF_INET, SIOCGIFFLAGS, SIOCGIFNAME, SOCK_DGRAM, sys_bind, sys_close, sys_ioctl, sys_recvfrom,
+    sys_sendto, sys_socket,
 };
 
 use crate::harness::T;
@@ -40,8 +41,6 @@ const ETHTOOL_A_LINKSTATE_LINK: u16 = 2;
 const ETHTOOL_A_FEATURES_HW: u16 = 2;
 const ETHTOOL_A_RINGS_RX_MAX: u16 = 2;
 
-const SIOCGIFNAME: u64 = 0x8910;
-const SIOCGIFFLAGS: u64 = 0x8913;
 const IFF_LOOPBACK: u16 = 0x8;
 
 const ENOENT: i32 = -2;
@@ -224,13 +223,13 @@ fn find_ether() -> ([u8; 16], usize) {
     for idx in 1..16i32 {
         let mut ifr = [0u8; 40];
         ifr[16..20].copy_from_slice(&idx.to_ne_bytes());
-        if sys_ioctl(fd, SIOCGIFNAME, ifr.as_mut_ptr() as u64) != 0 {
+        if sys_ioctl(fd, SIOCGIFNAME, &mut ifr) != 0 {
             continue;
         }
         let len = ifr[..16].iter().position(|&b| b == 0).unwrap_or(16);
         let mut fl = [0u8; 40];
         fl[..len].copy_from_slice(&ifr[..len]);
-        if sys_ioctl(fd, SIOCGIFFLAGS, fl.as_mut_ptr() as u64) != 0 {
+        if sys_ioctl(fd, SIOCGIFFLAGS, &mut fl) != 0 {
             continue;
         }
         let flags = u16::from_ne_bytes([fl[16], fl[17]]);

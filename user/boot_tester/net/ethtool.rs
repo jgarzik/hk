@@ -1,15 +1,21 @@
 //! SIOCETHTOOL, SIOC[GS]IFTXQLEN, and /proc/net/fib_trie (hk and Linux)
 
-use hk_syscall::{AF_INET, SOCK_DGRAM, sys_close, sys_ioctl, sys_socket};
+use hk_syscall::{
+    AF_INET, Deep, IfReq, Out, SIOCGIFFLAGS, SIOCGIFNAME, SOCK_DGRAM, cmds, sys_close, sys_ioctl,
+    sys_ioctl_deep, sys_socket,
+};
 
 use crate::harness::T;
 use crate::helpers::{host_mode, println, read_file};
 
-const SIOCGIFNAME: u64 = 0x8910;
-const SIOCGIFFLAGS: u64 = 0x8913;
-const SIOCGIFTXQLEN: u64 = 0x8942;
-const SIOCSIFTXQLEN: u64 = 0x8943;
-const SIOCETHTOOL: u64 = 0x8946;
+// SAFETY: numbers and arguments as in Linux include/uapi/linux/sockios.h
+cmds! {
+    unsafe {
+        SIOCGIFTXQLEN = 0x8942 => Out<[u8; 40]>;
+        SIOCSIFTXQLEN = 0x8943 => Out<[u8; 40]>;
+        SIOCETHTOOL = 0x8946 => Deep<IfReq>;
+    }
+}
 
 const IFF_LOOPBACK: u16 = 0x8;
 
@@ -45,19 +51,20 @@ fn eth_ioctl(fd: i32, name: &[u8], data: &mut [u8]) -> i64 {
     let mut ifr = ifr_with_name(name);
     let ptr = data.as_mut_ptr() as u64;
     ifr[16..24].copy_from_slice(&ptr.to_ne_bytes());
-    sys_ioctl(fd, SIOCETHTOOL, ifr.as_mut_ptr() as u64)
+    // SAFETY: `data` is as long as its ethtool command says
+    unsafe { sys_ioctl_deep(fd, SIOCETHTOOL, &mut ifr) }
 }
 
 fn find_ether(fd: i32) -> ([u8; 16], usize) {
     for idx in 1..16i32 {
         let mut ifr = [0u8; 40];
         ifr[16..20].copy_from_slice(&idx.to_ne_bytes());
-        if sys_ioctl(fd, SIOCGIFNAME, ifr.as_mut_ptr() as u64) != 0 {
+        if sys_ioctl(fd, SIOCGIFNAME, &mut ifr) != 0 {
             continue;
         }
         let len = ifr[..16].iter().position(|&b| b == 0).unwrap_or(16);
         let mut fl = ifr_with_name(&ifr[..len]);
-        if sys_ioctl(fd, SIOCGIFFLAGS, fl.as_mut_ptr() as u64) != 0 {
+        if sys_ioctl(fd, SIOCGIFFLAGS, &mut fl) != 0 {
             continue;
         }
         let flags = u16::from_ne_bytes([fl[16], fl[17]]);
@@ -266,18 +273,18 @@ pub fn run_tests() {
 
     // 3. SIOCGIFTXQLEN / SIOCSIFTXQLEN on lo
     let mut ifr = ifr_with_name(b"lo");
-    let r = sys_ioctl(fd, SIOCGIFTXQLEN, ifr.as_mut_ptr() as u64);
+    let r = sys_ioctl(fd, SIOCGIFTXQLEN, &mut ifr);
     let orig_q = i32::from_ne_bytes([ifr[16], ifr[17], ifr[18], ifr[19]]);
     t.ok(b"siocgiftxqlen", r == 0 && orig_q >= 0, r);
 
     ifr[16..20].copy_from_slice(&512i32.to_ne_bytes());
     t.eq(
         b"siocsiftxqlen_set",
-        sys_ioctl(fd, SIOCSIFTXQLEN, ifr.as_mut_ptr() as u64),
+        sys_ioctl(fd, SIOCSIFTXQLEN, &mut ifr),
         0,
     );
     ifr[16..20].fill(0);
-    let r = sys_ioctl(fd, SIOCGIFTXQLEN, ifr.as_mut_ptr() as u64);
+    let r = sys_ioctl(fd, SIOCGIFTXQLEN, &mut ifr);
     let new_q = i32::from_ne_bytes([ifr[16], ifr[17], ifr[18], ifr[19]]);
     t.ok(
         b"siocgiftxqlen_verify",
@@ -289,13 +296,13 @@ pub fn run_tests() {
     ifr[16..20].copy_from_slice(&(-1i32).to_ne_bytes());
     t.eq(
         b"siocsiftxqlen_neg",
-        sys_ioctl(fd, SIOCSIFTXQLEN, ifr.as_mut_ptr() as u64),
+        sys_ioctl(fd, SIOCSIFTXQLEN, &mut ifr),
         EINVAL,
     );
 
     // Above S16_MAX -> ERANGE (a 6.8 kernel takes it)
     ifr[16..20].copy_from_slice(&0x8000i32.to_ne_bytes());
-    let r = sys_ioctl(fd, SIOCSIFTXQLEN, ifr.as_mut_ptr() as u64);
+    let r = sys_ioctl(fd, SIOCSIFTXQLEN, &mut ifr);
     t.ok(
         b"siocsiftxqlen_long",
         r == ERANGE || (host_mode() && r == 0),
@@ -304,7 +311,7 @@ pub fn run_tests() {
 
     // Restore original txqlen
     ifr[16..20].copy_from_slice(&orig_q.to_ne_bytes());
-    let _ = sys_ioctl(fd, SIOCSIFTXQLEN, ifr.as_mut_ptr() as u64);
+    let _ = sys_ioctl(fd, SIOCSIFTXQLEN, &mut ifr);
 
     // 4. /proc/net/fib_trie & /proc/net/fib_triestat
     let mut buf = [0u8; 4096];

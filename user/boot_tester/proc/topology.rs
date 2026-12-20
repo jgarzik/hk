@@ -13,9 +13,10 @@
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
-    O_NONBLOCK, O_RDONLY, O_RDWR, POLLOUT, PollFd, Stat, sys_close, sys_delete_module, sys_ioctl,
-    sys_lseek, sys_mkdir, sys_mount, sys_open, sys_poll, sys_pread64, sys_read, sys_readlink,
-    sys_rmdir, sys_stat, sys_umount2,
+    Deep, Int, O_NONBLOCK, O_RDONLY, O_RDWR, Out, POLLOUT, PollFd, SYS_IOCTL, Stat, cmds,
+    sys_close, sys_delete_module, sys_ioctl, sys_ioctl_deep, sys_lseek, sys_mkdir, sys_mount,
+    sys_open, sys_poll, sys_pread64, sys_read, sys_readlink, sys_rmdir, sys_stat, sys_umount2,
+    syscall6,
 };
 
 use crate::harness::{fail_why, pass};
@@ -246,10 +247,23 @@ fn test_bus_scsi() {
 // T1: /dev/sgN and /dev/sda SG_IO passthrough
 // ============================================================================
 
-const SG_GET_SCSI_ID: u64 = 0x2276;
-const SG_GET_SG_TABLESIZE: u64 = 0x227F;
-const SG_GET_VERSION_NUM: u64 = 0x2282;
-const SG_IO: u64 = 0x2285;
+// SAFETY: numbers and arguments as in Linux include/uapi/scsi/sg.h,
+// linux/usbdevice_fs.h, linux/rtc.h
+cmds! {
+    unsafe {
+        SG_GET_SCSI_ID = 0x2276 => Out<SgScsiId>;
+        SG_GET_SG_TABLESIZE = 0x227F => Out<i32>;
+        SG_GET_VERSION_NUM = 0x2282 => Out<i32>;
+        SG_IO = 0x2285 => Deep<SgIoHdr>;
+        USBDEVFS_CONTROL = 0xC018_5500 => Deep<UsbdevfsCtrlTransfer>;
+        USBDEVFS_SUBMITURB = 0x8038_550A => Deep<UsbdevfsUrb>;
+        USBDEVFS_REAPURB = 0x4008_550C => Out<u64>;
+        USBDEVFS_CONNECTINFO = 0x4008_5511 => Out<UsbdevfsConnectInfo>;
+        USBDEVFS_GET_CAPABILITIES = 0x8004_551A => Out<u32>;
+        USBDEVFS_GET_SPEED = 0x0000_551F => Int;
+        RTC_RD_TIME = 0x8024_7009 => Out<RtcTime>;
+    }
+}
 const SG_DXFER_NONE: i32 = -1;
 const SG_DXFER_FROM_DEV: i32 = -3;
 
@@ -317,7 +331,9 @@ fn sg_inquiry(fd: i32, out: &mut [u8; 36]) -> Result<(), (&'static [u8], i64)> {
         timeout: 5000,
         ..Default::default()
     };
-    let r = sys_ioctl(fd, SG_IO, &mut hdr as *mut SgIoHdr as u64);
+    // SAFETY: every address in the header is 0 or that of a live buffer as long
+    // as the header says
+    let r = unsafe { sys_ioctl_deep(fd, SG_IO, &mut hdr) };
     if r != 0 {
         return Err((b"SG_IO INQUIRY ioctl", r));
     }
@@ -373,7 +389,7 @@ fn test_scsi_sg_io() {
     }
     let r = (|| -> Result<(), (&'static [u8], i64)> {
         let mut ver: i32 = 0;
-        let r = sys_ioctl(fd as i32, SG_GET_VERSION_NUM, &mut ver as *mut i32 as u64);
+        let r = sys_ioctl(fd as i32, SG_GET_VERSION_NUM, &mut ver);
         if r != 0 || ver < 30000 {
             return Err((
                 b"SG_GET_VERSION_NUM",
@@ -381,12 +397,12 @@ fn test_scsi_sg_io() {
             ));
         }
         let mut sid = SgScsiId::default();
-        let r = sys_ioctl(fd as i32, SG_GET_SCSI_ID, &mut sid as *mut SgScsiId as u64);
+        let r = sys_ioctl(fd as i32, SG_GET_SCSI_ID, &mut sid);
         if r != 0 || sid.host_no < 0 || sid.scsi_type != 0 || sid.lun != 0 {
             return Err((b"SG_GET_SCSI_ID", r));
         }
         let mut tbl: i32 = 0;
-        let r = sys_ioctl(fd as i32, SG_GET_SG_TABLESIZE, &mut tbl as *mut i32 as u64);
+        let r = sys_ioctl(fd as i32, SG_GET_SG_TABLESIZE, &mut tbl);
         if r != 0 || tbl <= 0 {
             return Err((
                 b"SG_GET_SG_TABLESIZE",
@@ -426,7 +442,9 @@ fn test_scsi_sg_io() {
             timeout: 5000,
             ..Default::default()
         };
-        let r = sys_ioctl(fd as i32, SG_IO, &mut hdr as *mut SgIoHdr as u64);
+        // SAFETY: every address in the header is 0 or that of a live buffer as long
+        // as the header says
+        let r = unsafe { sys_ioctl_deep(fd as i32, SG_IO, &mut hdr) };
         if r != 0 || hdr.status != 0 || sg_a != inq[..16] || sg_b != inq[16..36] {
             return Err((b"SG_IO scatter-gather INQUIRY", r));
         }
@@ -446,7 +464,9 @@ fn test_scsi_sg_io() {
             timeout: 5000,
             ..Default::default()
         };
-        let r = sys_ioctl(fd as i32, SG_IO, &mut hdr as *mut SgIoHdr as u64);
+        // SAFETY: every address in the header is 0 or that of a live buffer as long
+        // as the header says
+        let r = unsafe { sys_ioctl_deep(fd as i32, SG_IO, &mut hdr) };
         let last_lba = u32::from_be_bytes([cap[0], cap[1], cap[2], cap[3]]);
         let blk_sz = u32::from_be_bytes([cap[4], cap[5], cap[6], cap[7]]);
         if r != 0 || hdr.status != 0 || last_lba == 0 || blk_sz != 512 {
@@ -469,7 +489,9 @@ fn test_scsi_sg_io() {
             timeout: 5000,
             ..Default::default()
         };
-        let r = sys_ioctl(fd as i32, SG_IO, &mut hdr as *mut SgIoHdr as u64);
+        // SAFETY: every address in the header is 0 or that of a live buffer as long
+        // as the header says
+        let r = unsafe { sys_ioctl_deep(fd as i32, SG_IO, &mut hdr) };
         if r != 0 {
             return Err((b"SG_IO invalid CDB ioctl", r));
         }
@@ -611,12 +633,6 @@ fn test_usb_topology() {
 // T2: usbfs (/dev/bus/usb/BBB/DDD, read/lseek, sync CONTROL, async URB + poll)
 // ============================================================================
 
-const USBDEVFS_CONTROL: u64 = 0xC018_5500;
-const USBDEVFS_SUBMITURB: u64 = 0x8038_550A;
-const USBDEVFS_REAPURB: u64 = 0x4008_550C;
-const USBDEVFS_CONNECTINFO: u64 = 0x4008_5511;
-const USBDEVFS_GET_CAPABILITIES: u64 = 0x8004_551A;
-const USBDEVFS_GET_SPEED: u64 = 0x0000_551F;
 const USBDEVFS_URB_TYPE_CONTROL: u8 = 2;
 
 #[repr(C)]
@@ -702,20 +718,12 @@ fn exercise_usbfs_node(
 
         // 2. GET_CAPABILITIES, CONNECTINFO, GET_SPEED
         let mut caps: u32 = 0;
-        let rc = sys_ioctl(
-            fd as i32,
-            USBDEVFS_GET_CAPABILITIES,
-            &mut caps as *mut u32 as u64,
-        );
+        let rc = sys_ioctl(fd as i32, USBDEVFS_GET_CAPABILITIES, &mut caps);
         if rc != 0 || caps == 0 {
             return Err((b"GET_CAPABILITIES", rc));
         }
         let mut ci = UsbdevfsConnectInfo::default();
-        let rc = sys_ioctl(
-            fd as i32,
-            USBDEVFS_CONNECTINFO,
-            &mut ci as *mut UsbdevfsConnectInfo as u64,
-        );
+        let rc = sys_ioctl(fd as i32, USBDEVFS_CONNECTINFO, &mut ci);
         if rc != 0 || ci.devnum != want_dev {
             return Err((
                 b"CONNECTINFO",
@@ -739,11 +747,8 @@ fn exercise_usbfs_node(
             _pad: 0,
             data: ctrl_buf.as_mut_ptr() as u64,
         };
-        let rc = sys_ioctl(
-            fd as i32,
-            USBDEVFS_CONTROL,
-            &mut ctrl as *mut UsbdevfsCtrlTransfer as u64,
-        );
+        // SAFETY: `data` holds `w_length` bytes
+        let rc = unsafe { sys_ioctl_deep(fd as i32, USBDEVFS_CONTROL, &mut ctrl) };
         if rc != 18 || ctrl_buf != raw[..18] {
             return Err((b"USBDEVFS_CONTROL", rc));
         }
@@ -765,8 +770,20 @@ fn exercise_usbfs_node(
             usercontext: 0x1234_5678,
             ..Default::default()
         };
-        let urb_ptr = &mut urb as *mut UsbdevfsUrb as u64;
-        let rc = sys_ioctl(fd as i32, USBDEVFS_SUBMITURB, urb_ptr);
+        let urb_ptr = &raw mut urb as u64;
+        // SAFETY: `urb` and its buffer live until the URB is reaped; the
+        // kernel writes to them in USBDEVFS_REAPURB only
+        let rc = unsafe {
+            syscall6(
+                SYS_IOCTL,
+                fd as u64,
+                USBDEVFS_SUBMITURB.nr(),
+                urb_ptr,
+                0,
+                0,
+                0,
+            )
+        };
         if rc != 0 {
             return Err((b"USBDEVFS_SUBMITURB", rc));
         }
@@ -782,7 +799,7 @@ fn exercise_usbfs_node(
         }
 
         let mut reaped: u64 = 0;
-        let rc = sys_ioctl(fd as i32, USBDEVFS_REAPURB, &mut reaped as *mut u64 as u64);
+        let rc = sys_ioctl(fd as i32, USBDEVFS_REAPURB, &mut reaped);
         if rc != 0 || reaped != urb_ptr {
             return Err((b"USBDEVFS_REAPURB", rc));
         }
@@ -958,8 +975,6 @@ fn test_bus_amba() {
 // T3: /sys/class/rtc/rtc0 + /dev/rtc0 (RTC_RD_TIME)
 // ============================================================================
 
-const RTC_RD_TIME: u64 = 0x8024_7009;
-
 #[repr(C)]
 #[derive(Default)]
 struct RtcTime {
@@ -1031,7 +1046,7 @@ fn test_rtc_class() {
         return fail_why(N, b"open /dev/rtc0", fd);
     }
     let mut tm = RtcTime::default();
-    let r = sys_ioctl(fd as i32, RTC_RD_TIME, &mut tm as *mut RtcTime as u64);
+    let r = sys_ioctl(fd as i32, RTC_RD_TIME, &mut tm);
     sys_close(fd as u64);
     if r != 0 {
         return fail_why(N, b"RTC_RD_TIME", r);

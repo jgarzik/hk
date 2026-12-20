@@ -14,9 +14,9 @@
 use crate::helpers::{find_blkdev, print, print_num, println, read_file};
 use core::ffi::CStr;
 use hk_syscall::{
-    IoIn, IoOut, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC,
-    O_WRONLY, PROT_READ, PROT_WRITE, Span, Timespec, sys_clock_gettime, sys_close, sys_exit,
-    sys_fork, sys_fsync, sys_ioctl, sys_mkdir, sys_mmap, sys_mount, sys_munmap, sys_open,
+    BLKFLSBUF, IoIn, IoOut, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_CREAT, O_RDONLY, O_RDWR,
+    O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, Span, Timespec, sys_clock_gettime, sys_close,
+    sys_exit, sys_fork, sys_fsync, sys_ioctl, sys_mkdir, sys_mmap, sys_mount, sys_munmap, sys_open,
     sys_pipe2, sys_pread64, sys_preadv2, sys_pwrite64, sys_pwritev2, sys_read, sys_rmdir,
     sys_umount2, sys_unlink, sys_wait4, sys_write,
 };
@@ -25,7 +25,6 @@ const O_DIRECT: u32 = hk_syscall::O_DIRECT;
 const RWF_HIPRI: i32 = 0x01;
 const RWF_DSYNC: i32 = 0x02;
 const CLOCK_MONOTONIC: i32 = 1;
-const BLKFLSBUF: u64 = 0x1261;
 const MIB: u64 = 1 << 20;
 /// Bytes read sequentially per run (vda3 is 16 MiB)
 const SEQ: u64 = 8 * MIB;

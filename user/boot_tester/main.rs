@@ -29,12 +29,10 @@ use core::ffi::c_void;
 use core::panic::PanicInfo;
 
 use hk_syscall::{
-    LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, sys_exit, sys_exit_group,
-    sys_getpid, sys_ioctl, sys_reboot,
+    LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, TCSBRK, sys_exit,
+    sys_exit_group, sys_getpid, sys_ioctl, sys_reboot,
 };
 
-/// tcdrain is TCSBRK with a nonzero argument
-const TCSBRK: u64 = 0x5409;
 use helpers::{
     dev_setup, fail_count, fs_setup, host_mode, init_host_mode, loopback_up, print, print_num,
     println,

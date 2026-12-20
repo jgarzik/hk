@@ -7,9 +7,9 @@
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
-    LinuxStatFs, O_DIRECTORY, O_RDONLY, O_WRONLY, Stat, sys_bind, sys_chmod, sys_chown, sys_close,
-    sys_getdents64, sys_lseek, sys_open, sys_read, sys_readlink, sys_sendto, sys_socket, sys_stat,
-    sys_statfs, sys_write,
+    LinuxStatFs, O_DIRECTORY, O_RDONLY, O_WRONLY, SIOCGIFFLAGS, SIOCSIFFLAGS, Stat, sys_bind,
+    sys_chmod, sys_chown, sys_close, sys_getdents64, sys_lseek, sys_open, sys_read, sys_readlink,
+    sys_sendto, sys_socket, sys_stat, sys_statfs, sys_write,
 };
 
 use crate::harness::{fail_why, pass};
@@ -1293,20 +1293,18 @@ fn test_unbind_blk() {
 /// eth0's administrative flags (SIOCGIFFLAGS) or a negative errno
 fn eth0_flags(set: Option<u16>) -> i64 {
     use hk_syscall::{sys_ioctl, sys_socket};
-    const SIOCGIFFLAGS: u64 = 0x8913;
-    const SIOCSIFFLAGS: u64 = 0x8914;
     let fd = sys_socket(2, 2, 0);
     if fd < 0 {
         return fd;
     }
     let mut ifr = [0u8; 40];
     ifr[..4].copy_from_slice(b"eth0");
-    let mut r = sys_ioctl(fd as i32, SIOCGIFFLAGS, ifr.as_mut_ptr() as u64);
+    let mut r = sys_ioctl(fd as i32, SIOCGIFFLAGS, &mut ifr);
     if r == 0
         && let Some(f) = set
     {
         ifr[16..18].copy_from_slice(&f.to_ne_bytes());
-        r = sys_ioctl(fd as i32, SIOCSIFFLAGS, ifr.as_mut_ptr() as u64);
+        r = sys_ioctl(fd as i32, SIOCSIFFLAGS, &mut ifr);
     }
     sys_close(fd as u64);
     if r < 0 {

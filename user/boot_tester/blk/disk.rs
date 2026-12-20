@@ -14,19 +14,11 @@ use crate::helpers::{
 };
 use core::ffi::CStr;
 use hk_syscall::{
-    O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, Stat, sys_close, sys_fstat, sys_fsync, sys_ioctl,
-    sys_lseek, sys_mkdir, sys_mount, sys_open, sys_pread64, sys_pwrite64, sys_read, sys_rename,
-    sys_stat, sys_swapoff, sys_swapon, sys_umount2, sys_unlink,
+    BLKBSZGET, BLKBSZSET, BLKGETSIZE, BLKGETSIZE64, BLKPBSZGET, BLKROGET, BLKRRPART, BLKSSZGET,
+    Cmd, In, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, Out, Stat, sys_close, sys_fstat,
+    sys_fsync, sys_ioctl, sys_lseek, sys_mkdir, sys_mount, sys_open, sys_pread64, sys_pwrite64,
+    sys_read, sys_rename, sys_stat, sys_swapoff, sys_swapon, sys_umount2, sys_unlink,
 };
-
-const BLKROGET: u64 = 0x125e;
-const BLKRRPART: u64 = 0x125f;
-const BLKGETSIZE: u64 = 0x1260;
-const BLKSSZGET: u64 = 0x1268;
-const BLKBSZGET: u64 = 0x8008_1270;
-const BLKBSZSET: u64 = 0x4008_1271;
-const BLKGETSIZE64: u64 = 0x8008_1272;
-const BLKPBSZGET: u64 = 0x127b;
 
 const EINVAL: i64 = -22;
 const EIO: i64 = -5;
@@ -194,18 +186,18 @@ fn fat_boot(p1: &BlkDev) {
     verdict(b"BLK_FAT_SIGNATURE", ok, n);
 }
 
-fn get_u64(fd: i32, cmd: u64) -> (i64, u64) {
+fn get_u64(fd: i32, cmd: Cmd<Out<u64>>) -> (i64, u64) {
     let mut v = 0u64;
-    (sys_ioctl(fd, cmd, &mut v as *mut u64 as u64), v)
+    (sys_ioctl(fd, cmd, &mut v), v)
 }
 
-fn get_int(fd: i32, cmd: u64) -> (i64, i32) {
+fn get_int(fd: i32, cmd: Cmd<Out<i32>>) -> (i64, i32) {
     let mut v = 0i32;
-    (sys_ioctl(fd, cmd, &mut v as *mut i32 as u64), v)
+    (sys_ioctl(fd, cmd, &mut v), v)
 }
 
-fn set_int(fd: i32, cmd: u64, v: i32) -> i64 {
-    sys_ioctl(fd, cmd, &v as *const i32 as u64)
+fn set_int(fd: i32, cmd: Cmd<In<i32>>, v: i32) -> i64 {
+    sys_ioctl(fd, cmd, &v)
 }
 
 /// Sizes, block sizes, read-only flag; BLKBSZSET within 512..64K (the

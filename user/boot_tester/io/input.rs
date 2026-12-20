@@ -7,9 +7,11 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use hk_syscall::{
-    O_NONBLOCK, O_RDWR, POLLERR, POLLHUP, POLLIN, PollFd, SA_RESTORER, SIG_SETMASK, SIG_UNBLOCK,
-    Timespec, sys_close, sys_delete_module, sys_ioctl, sys_nanosleep, sys_open, sys_poll, sys_read,
-    sys_reboot_ret, sys_rt_sigaction, sys_rt_sigprocmask, sys_write,
+    Cmd, Deep, In, Int, KDGKBMODE, Name, O_NONBLOCK, O_RDWR, Out, POLLERR, POLLHUP, POLLIN, PollFd,
+    SA_RESTORER, SIG_SETMASK, SIG_UNBLOCK, TCFLSH, Timespec, UI_DEV_CREATE, UI_DEV_DESTROY,
+    UI_SET_EVBIT, VT_ACTIVATE, VT_WAITACTIVE, cmds, sys_close, sys_delete_module, sys_ioctl,
+    sys_ioctl_deep, sys_nanosleep, sys_open, sys_poll, sys_read, sys_reboot_ret, sys_rt_sigaction,
+    sys_rt_sigprocmask, sys_write,
 };
 
 use crate::harness::{R, check, report_r};
@@ -32,10 +34,42 @@ const SND_BELL: u16 = 1;
 const SND_TONE: u16 = 2;
 const BUS_VIRTUAL: u16 = 0x06;
 const CLOCK_MONOTONIC: i32 = 1;
-#[cfg(target_arch = "x86_64")]
-const KDGETKEYCODE: u64 = 0x4B4C;
-#[cfg(target_arch = "x86_64")]
-const KDSETKEYCODE: u64 = 0x4B4D;
+// SAFETY: numbers and arguments as in Linux include/uapi/linux/kd.h,
+// linux/uinput.h, linux/input.h, asm-generic/ioctls.h, linux/vt.h
+cmds! {
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        KDGETKEYCODE = 0x4B4C => Out<KbKeycode>;
+        #[cfg(target_arch = "x86_64")]
+        KDSETKEYCODE = 0x4B4D => In<KbKeycode>;
+        UI_DEV_SETUP = iow(b'U', 3, size_of::<UinputSetup>()) => In<UinputSetup>;
+        UI_GET_VERSION = ior(b'U', 45, 4) => Out<u32>;
+        UI_SET_KEYBIT = iow(b'U', 101, 4) => Int;
+        UI_SET_LEDBIT = iow(b'U', 105, 4) => Int;
+        UI_SET_PHYS = iow(b'U', 108, 8) => Name;
+        EVIOCGVERSION = ior(b'E', 0x01, 4) => Out<i32>;
+        EVIOCGID = ior(b'E', 0x02, size_of::<InputId>()) => Out<InputId>;
+        EVIOCGRAB = iow(b'E', 0x90, 4) => Int;
+        EVIOCREVOKE = iow(b'E', 0x91, 4) => Int;
+        EVIOCSMASK = iow(b'E', 0x93, size_of::<InputMask>()) => Deep<InputMask>;
+        EVIOCSCLOCKID = iow(b'E', 0xa0, 4) => In<i32>;
+        TCGETS = 0x5401 => Out<Termios>;
+        TCSETS = 0x5402 => In<Termios>;
+        KDGETLED = 0x4B31 => Out<u8>;
+        KDSETLED = 0x4B32 => Int;
+        KDSKBMODE = 0x4B45 => Int;
+        KDGKBENT = 0x4B46 => Out<KbEntry>;
+        KDSKBENT = 0x4B47 => In<KbEntry>;
+        KDGKBSENT = 0x4B48 => Out<KbSEntry>;
+        KDSKBSENT = 0x4B49 => In<KbSEntry>;
+        KDKBDREP = 0x4B52 => Out<KbdRepeat>;
+        KDGKBMETA = 0x4B62 => Out<i32>;
+        KDSKBMETA = 0x4B63 => Int;
+        KDGKBLED = 0x4B64 => Out<u8>;
+        KDGKBDIACRUC = 0x4BFA => Out<KbDiacrsUc>;
+        VT_GETSTATE = 0x5603 => Out<VtStat>;
+    }
+}
 
 const ENOENT: i64 = -2;
 const EAGAIN: i64 = -11;
@@ -46,9 +80,6 @@ const ENODEV: i64 = -19;
 const fn ioc(dir: u64, ty: u8, nr: u8, size: usize) -> u64 {
     (dir << 30) | ((size as u64) << 16) | ((ty as u64) << 8) | (nr as u64)
 }
-const fn io(ty: u8, nr: u8) -> u64 {
-    ioc(0, ty, nr, 0)
-}
 const fn iow(ty: u8, nr: u8, size: usize) -> u64 {
     ioc(1, ty, nr, size)
 }
@@ -56,21 +87,16 @@ const fn ior(ty: u8, nr: u8, size: usize) -> u64 {
     ioc(2, ty, nr, size)
 }
 
-const UI_DEV_CREATE: u64 = io(b'U', 1);
-const UI_DEV_DESTROY: u64 = io(b'U', 2);
-const UI_DEV_SETUP: u64 = iow(b'U', 3, size_of::<UinputSetup>());
-const UI_GET_VERSION: u64 = ior(b'U', 45, 4);
-const UI_SET_EVBIT: u64 = iow(b'U', 100, 4);
-const UI_SET_KEYBIT: u64 = iow(b'U', 101, 4);
-const UI_SET_LEDBIT: u64 = iow(b'U', 105, 4);
-const UI_SET_PHYS: u64 = iow(b'U', 108, 8);
-
-const EVIOCGVERSION: u64 = ior(b'E', 0x01, 4);
-const EVIOCGID: u64 = ior(b'E', 0x02, size_of::<InputId>());
-const EVIOCGRAB: u64 = iow(b'E', 0x90, 4);
-const EVIOCREVOKE: u64 = iow(b'E', 0x91, 4);
-const EVIOCSMASK: u64 = iow(b'E', 0x93, size_of::<InputMask>());
-const EVIOCSCLOCKID: u64 = iow(b'E', 0xa0, 4);
+/// A command that reads out N bytes: its number holds the buffer's size.
+/// EVIOCGNAME, GPHYS, GKEY, GLED and GBIT, and UI_GET_SYSNAME
+const fn sized<const N: usize>(ty: u8, nr: u8) -> Cmd<Out<[u8; N]>> {
+    assert!(matches!(
+        (ty, nr),
+        (b'E', 0x06 | 0x07 | 0x18 | 0x19 | 0x20..=0x3f) | (b'U', 44)
+    ));
+    // SAFETY: these write at most the size in their number
+    unsafe { Cmd::new(ior(ty, nr, N)) }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -134,11 +160,7 @@ fn find_evdev_by_name(target: &[u8]) -> Option<i64> {
             continue;
         }
         let mut nbuf = [0u8; 64];
-        let r = sys_ioctl(
-            fd as i32,
-            ior(b'E', 0x06, nbuf.len()),
-            nbuf.as_mut_ptr() as u64,
-        );
+        let r = sys_ioctl(fd as i32, sized(b'E', 0x06), &mut nbuf);
         if r > 0 {
             let slen = nbuf.iter().position(|&b| b == 0).unwrap_or(nbuf.len());
             if &nbuf[..slen] == target {
@@ -160,7 +182,7 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
     let res = (|| -> R {
         // 1. UI_GET_VERSION >= 5
         let mut ver: u32 = 0;
-        let r = sys_ioctl(ufd as i32, UI_GET_VERSION, (&raw mut ver) as u64);
+        let r = sys_ioctl(ufd as i32, UI_GET_VERSION, &mut ver);
         check(b"ui_ver", r == 0 && ver >= 5, i64::from(ver))?;
 
         // 2. Configure capabilities + phys + UI_DEV_SETUP + UI_DEV_CREATE
@@ -194,12 +216,8 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
             sys_ioctl(ufd as i32, UI_SET_LEDBIT, u64::from(LED_CAPSL)) == 0,
             0,
         )?;
-        let phys = b"hk/test0\0";
-        check(
-            b"ui_phys",
-            sys_ioctl(ufd as i32, UI_SET_PHYS, phys.as_ptr() as u64) == 0,
-            0,
-        )?;
+        let phys = c"hk/test0";
+        check(b"ui_phys", sys_ioctl(ufd as i32, UI_SET_PHYS, phys) == 0, 0)?;
 
         let mut setup = UinputSetup {
             id: InputId {
@@ -213,18 +231,14 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         };
         let dev_name = b"hk-uinput-test";
         setup.name[..dev_name.len()].copy_from_slice(dev_name);
-        let r = sys_ioctl(ufd as i32, UI_DEV_SETUP, (&raw const setup) as u64);
+        let r = sys_ioctl(ufd as i32, UI_DEV_SETUP, &setup);
         check(b"ui_setup", r == 0, r)?;
         let r = sys_ioctl(ufd as i32, UI_DEV_CREATE, 0);
         check(b"ui_create", r == 0, r)?;
 
         // 3. UI_GET_SYSNAME -> "inputN"
         let mut sysn = [0u8; 32];
-        let r = sys_ioctl(
-            ufd as i32,
-            ior(b'U', 44, sysn.len()),
-            sysn.as_mut_ptr() as u64,
-        );
+        let r = sys_ioctl(ufd as i32, sized(b'U', 44), &mut sysn);
         check(b"ui_sysname", r > 5 && &sysn[..5] == b"input", r)?;
 
         // 4. Find the matching /dev/input/eventN (retry briefly on Linux udev/devtmpfs)
@@ -247,35 +261,23 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         let inner_res = (|| -> R {
             // 5. EVIOCGVERSION, EVIOCGID, EVIOCGPHYS, EVIOCGBIT
             let mut ev_ver: i32 = 0;
-            let r = sys_ioctl(ev1 as i32, EVIOCGVERSION, (&raw mut ev_ver) as u64);
+            let r = sys_ioctl(ev1 as i32, EVIOCGVERSION, &mut ev_ver);
             check(b"ev_ver", r == 0 && ev_ver == 0x010001, i64::from(ev_ver))?;
 
             let mut gid = InputId::default();
-            let r = sys_ioctl(ev1 as i32, EVIOCGID, (&raw mut gid) as u64);
+            let r = sys_ioctl(ev1 as i32, EVIOCGID, &mut gid);
             check(b"ev_id", r == 0 && gid == setup.id, r)?;
 
             let mut pbuf = [0u8; 32];
-            let r = sys_ioctl(
-                ev1 as i32,
-                ior(b'E', 0x07, pbuf.len()),
-                pbuf.as_mut_ptr() as u64,
-            );
+            let r = sys_ioctl(ev1 as i32, sized(b'E', 0x07), &mut pbuf);
             check(b"ev_phys", r >= 9 && &pbuf[..8] == b"hk/test0", r)?;
 
             let mut evbits = [0u8; 8];
-            let r = sys_ioctl(
-                ev1 as i32,
-                ior(b'E', 0x20, evbits.len()),
-                evbits.as_mut_ptr() as u64,
-            );
+            let r = sys_ioctl(ev1 as i32, sized(b'E', 0x20), &mut evbits);
             check(b"ev_bit_key", r > 0 && (evbits[0] & (1 << EV_KEY)) != 0, r)?;
 
             let mut keybits = [0u8; 96];
-            let r = sys_ioctl(
-                ev1 as i32,
-                ior(b'E', 0x20 + EV_KEY as u8, keybits.len()),
-                keybits.as_mut_ptr() as u64,
-            );
+            let r = sys_ioctl(ev1 as i32, sized(b'E', 0x20 + EV_KEY as u8), &mut keybits);
             check(
                 b"ev_keybit_a",
                 r > 0 && (keybits[(KEY_A / 8) as usize] & (1 << (KEY_A % 8))) != 0,
@@ -284,7 +286,7 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
 
             // 6. EVIOCSCLOCKID(CLOCK_MONOTONIC)
             let clk = CLOCK_MONOTONIC;
-            let r = sys_ioctl(ev1 as i32, EVIOCSCLOCKID, (&raw const clk) as u64);
+            let r = sys_ioctl(ev1 as i32, EVIOCSCLOCKID, &clk);
             check(b"ev_sclockid", r == 0, r)?;
 
             // 7. Emit KEY_A press + SYN_REPORT -> poll + read + EVIOCGKEY
@@ -318,11 +320,7 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
             )?;
 
             let mut gkey = [0u8; 96];
-            let r = sys_ioctl(
-                ev1 as i32,
-                ior(b'E', 0x18, gkey.len()),
-                gkey.as_mut_ptr() as u64,
-            );
+            let r = sys_ioctl(ev1 as i32, sized(b'E', 0x18), &mut gkey);
             check(
                 b"ev_gkey_down",
                 r > 0 && (gkey[(KEY_A / 8) as usize] & (1 << (KEY_A % 8))) != 0,
@@ -365,12 +363,13 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
             // 9. EVIOCSMASK: filter out KEY_B, verify KEY_B suppressed, restore mask
             let mut mask_bits = [0xffu8; 96];
             mask_bits[(KEY_B / 8) as usize] &= !(1 << (KEY_B % 8));
-            let m = InputMask {
+            let mut m = InputMask {
                 type_: u32::from(EV_KEY),
                 codes_size: mask_bits.len() as u32,
                 codes_ptr: mask_bits.as_ptr() as u64,
             };
-            let r = sys_ioctl(ev1 as i32, EVIOCSMASK, (&raw const m) as u64);
+            // SAFETY: the mask is `codes_size` bytes long
+            let r = unsafe { sys_ioctl_deep(ev1 as i32, EVIOCSMASK, &mut m) };
             check(b"ev_smask", r == 0, r)?;
             emit(ufd, EV_KEY, KEY_B, 1)?;
             emit(ufd, EV_SYN, SYN_REPORT, 0)?;
@@ -388,12 +387,13 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
             }
             check(b"ev_mask_filtered", !masked_saw_b, 0)?;
             mask_bits[(KEY_B / 8) as usize] |= 1 << (KEY_B % 8);
-            let m2 = InputMask {
+            let mut m2 = InputMask {
                 type_: u32::from(EV_KEY),
                 codes_size: mask_bits.len() as u32,
                 codes_ptr: mask_bits.as_ptr() as u64,
             };
-            let _ = sys_ioctl(ev1 as i32, EVIOCSMASK, (&raw const m2) as u64);
+            // SAFETY: the mask is `codes_size` bytes long
+            let _ = unsafe { sys_ioctl_deep(ev1 as i32, EVIOCSMASK, &mut m2) };
 
             // 10. EVIOCGRAB + EVIOCREVOKE with second client fd
             let Some(ev2) = find_evdev_by_name(dev_name) else {
@@ -437,11 +437,7 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
                 let wn = sys_write(ev1 as u64, &led_ev);
                 check(b"ev_write_led", wn == size_of::<InputEvent>() as i64, wn)?;
                 let mut gled = [0u8; 8];
-                let r = sys_ioctl(
-                    ev1 as i32,
-                    ior(b'E', 0x19, gled.len()),
-                    gled.as_mut_ptr() as u64,
-                );
+                let r = sys_ioctl(ev1 as i32, sized(b'E', 0x19), &mut gled);
                 check(
                     b"ev_gled",
                     r > 0 && (gled[0] & (1 << LED_CAPSL)) != 0,
@@ -575,7 +571,7 @@ fn test_atkbd_diff() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
                 scancode: 0x1e,
                 keycode: 0,
             };
-            let rc = sys_ioctl(tfd as i32, KDGETKEYCODE, (&raw mut kc) as u64);
+            let rc = sys_ioctl(tfd as i32, KDGETKEYCODE, &mut kc);
             check(
                 b"kdgetkeycode_a",
                 rc == 0 && kc.keycode == u32::from(KEY_A),
@@ -586,18 +582,18 @@ fn test_atkbd_diff() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
                 scancode: 0x1e,
                 keycode: u32::from(KEY_B),
             };
-            let rc = sys_ioctl(tfd as i32, KDSETKEYCODE, (&raw const set_b) as u64);
+            let rc = sys_ioctl(tfd as i32, KDSETKEYCODE, &set_b);
             check(b"kdsetkeycode_b", rc == 0, rc)?;
             let mut check_kc = KbKeycode {
                 scancode: 0x1e,
                 keycode: 0,
             };
-            let rc = sys_ioctl(tfd as i32, KDGETKEYCODE, (&raw mut check_kc) as u64);
+            let rc = sys_ioctl(tfd as i32, KDGETKEYCODE, &mut check_kc);
             let restore = KbKeycode {
                 scancode: 0x1e,
                 keycode: u32::from(KEY_A),
             };
-            let _ = sys_ioctl(tfd as i32, KDSETKEYCODE, (&raw const restore) as u64);
+            let _ = sys_ioctl(tfd as i32, KDSETKEYCODE, &restore);
             check(
                 b"kdgetkeycode_b",
                 rc == 0 && check_kc.keycode == u32::from(KEY_B),
@@ -619,11 +615,7 @@ fn find_evdev_by_prefix(prefix: &[u8]) -> Option<i64> {
             continue;
         }
         let mut nbuf = [0u8; 64];
-        let r = sys_ioctl(
-            fd as i32,
-            ior(b'E', 0x06, nbuf.len()),
-            nbuf.as_mut_ptr() as u64,
-        );
+        let r = sys_ioctl(fd as i32, sized(b'E', 0x06), &mut nbuf);
         if r > 0 {
             let slen = nbuf.iter().position(|&b| b == 0).unwrap_or(nbuf.len());
             if slen >= prefix.len() && &nbuf[..prefix.len()] == prefix {
@@ -637,18 +629,10 @@ fn find_evdev_by_prefix(prefix: &[u8]) -> Option<i64> {
 
 fn check_kbd_evdev_caps(fd: i64, tag: &'static [u8]) -> R {
     let mut evbits = [0u8; 8];
-    let r = sys_ioctl(
-        fd as i32,
-        ior(b'E', 0x20, evbits.len()),
-        evbits.as_mut_ptr() as u64,
-    );
+    let r = sys_ioctl(fd as i32, sized(b'E', 0x20), &mut evbits);
     check(tag, r >= 0 && (evbits[0] & (1 << EV_KEY)) != 0, r)?;
     let mut keybits = [0u8; 96];
-    let r = sys_ioctl(
-        fd as i32,
-        ior(b'E', 0x20 + EV_KEY as u8, keybits.len()),
-        keybits.as_mut_ptr() as u64,
-    );
+    let r = sys_ioctl(fd as i32, sized(b'E', 0x20 + EV_KEY as u8), &mut keybits);
     let has_a = (keybits[(KEY_A as usize) / 8] & (1 << ((KEY_A as usize) % 8))) != 0;
     let has_enter = (keybits[(KEY_ENTER as usize) / 8] & (1 << ((KEY_ENTER as usize) % 8))) != 0;
     check(tag, r >= 0 && has_a && has_enter, r)
@@ -724,15 +708,11 @@ fn test_hw_input_drivers() -> Result<Option<&'static [u8]>, (&'static [u8], i64)
             find_evdev_by_name(b"PC Speaker").ok_or((b"pcspkr_evdev_missing".as_slice(), 0))?;
         let mut evbits = [0u8; 8];
         let mut sndbits = [0u8; 8];
-        let r1 = sys_ioctl(
-            spk_fd as i32,
-            ior(b'E', 0x20, evbits.len()),
-            evbits.as_mut_ptr() as u64,
-        );
+        let r1 = sys_ioctl(spk_fd as i32, sized(b'E', 0x20), &mut evbits);
         let r2 = sys_ioctl(
             spk_fd as i32,
-            ior(b'E', 0x20 + EV_SND as u8, sndbits.len()),
-            sndbits.as_mut_ptr() as u64,
+            sized(b'E', 0x20 + EV_SND as u8),
+            &mut sndbits,
         );
         let _ = sys_close(spk_fd as u64);
         let has_ev_snd = (evbits[(EV_SND as usize) / 8] & (1 << ((EV_SND as usize) % 8))) != 0;
@@ -764,26 +744,7 @@ fn test_hw_input_drivers() -> Result<Option<&'static [u8]>, (&'static [u8], i64)
 // =============================================================================
 
 const O_NOCTTY: u32 = 0o400;
-const TCGETS: u64 = 0x5401;
-const TCSETS: u64 = 0x5402;
-const TCFLSH: u64 = 0x540B;
 const TCIFLUSH: u64 = 0;
-const KDGETLED: u64 = 0x4B31;
-const KDSETLED: u64 = 0x4B32;
-const KDGKBMODE: u64 = 0x4B44;
-const KDSKBMODE: u64 = 0x4B45;
-const KDGKBENT: u64 = 0x4B46;
-const KDSKBENT: u64 = 0x4B47;
-const KDGKBSENT: u64 = 0x4B48;
-const KDSKBSENT: u64 = 0x4B49;
-const KDKBDREP: u64 = 0x4B52;
-const KDGKBMETA: u64 = 0x4B62;
-const KDSKBMETA: u64 = 0x4B63;
-const KDGKBLED: u64 = 0x4B64;
-const KDGKBDIACRUC: u64 = 0x4BFA;
-const VT_GETSTATE: u64 = 0x5603;
-const VT_ACTIVATE: u64 = 0x5606;
-const VT_WAITACTIVE: u64 = 0x5607;
 
 const K_RAW: u64 = 0;
 const K_MEDIUMRAW: u64 = 2;
@@ -935,8 +896,7 @@ fn wait_vt_active(tfd: i64, tag: &'static [u8], expected: u16) -> R {
         tv_nsec: 10_000_000,
     };
     for _ in 0..50 {
-        if sys_ioctl(tfd as i32, VT_GETSTATE, (&raw mut st) as u64) == 0 && st.v_active == expected
-        {
+        if sys_ioctl(tfd as i32, VT_GETSTATE, &mut st) == 0 && st.v_active == expected {
             return Ok(());
         }
         let _ = sys_nanosleep(&ts, None);
@@ -984,7 +944,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         c_line: 0,
         c_cc: [0; 19],
     };
-    let r = sys_ioctl(tfd as i32, TCGETS, (&raw mut orig_tio) as u64);
+    let r = sys_ioctl(tfd as i32, TCGETS, &mut orig_tio);
     if r < 0 {
         let _ = sys_close(tfd2 as u64);
         let _ = sys_close(tfd as u64);
@@ -1000,7 +960,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         raw_tio.c_cc[5] = 0; // VTIME
         check(
             b"kbd_tcsets",
-            sys_ioctl(tfd as i32, TCSETS, (&raw const raw_tio) as u64) == 0,
+            sys_ioctl(tfd as i32, TCSETS, &raw_tio) == 0,
             0,
         )?;
         check(b"kbd_act1", sys_ioctl(tfd as i32, VT_ACTIVATE, 1) == 0, 0)?;
@@ -1070,7 +1030,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         setup.name[..nm.len()].copy_from_slice(nm);
         check(
             b"kbd_ui_setup",
-            sys_ioctl(ufd as i32, UI_DEV_SETUP, (&raw const setup) as u64) == 0,
+            sys_ioctl(ufd as i32, UI_DEV_SETUP, &setup) == 0,
             0,
         )?;
         check(
@@ -1094,12 +1054,12 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         let mut kbled: u8 = 0;
         check(
             b"kbd_gkbled",
-            sys_ioctl(tfd as i32, KDGKBLED, (&raw mut kbled) as u64) == 0 && (kbled & 4) != 0,
+            sys_ioctl(tfd as i32, KDGKBLED, &mut kbled) == 0 && (kbled & 4) != 0,
             i64::from(kbled),
         )?;
         let mut led: u8 = 0;
         for _ in 0..10 {
-            if sys_ioctl(tfd as i32, KDGETLED, (&raw mut led) as u64) == 0 && (led & 4) != 0 {
+            if sys_ioctl(tfd as i32, KDGETLED, &mut led) == 0 && (led & 4) != 0 {
                 break;
             }
             let ts = Timespec {
@@ -1113,7 +1073,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         // KDSETLED override to LED_NUM (2), then restore LED_SHOW_FLAGS (0xff)
         check(b"kbd_setled", sys_ioctl(tfd as i32, KDSETLED, 2) == 0, 0)?;
         for _ in 0..10 {
-            if sys_ioctl(tfd as i32, KDGETLED, (&raw mut led) as u64) == 0 && led == 2 {
+            if sys_ioctl(tfd as i32, KDGETLED, &mut led) == 0 && led == 2 {
                 break;
             }
             let ts = Timespec {
@@ -1129,7 +1089,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
             0,
         )?;
         for _ in 0..10 {
-            if sys_ioctl(tfd as i32, KDGETLED, (&raw mut led) as u64) == 0 && (led & 4) != 0 {
+            if sys_ioctl(tfd as i32, KDGETLED, &mut led) == 0 && (led & 4) != 0 {
                 break;
             }
             let ts = Timespec {
@@ -1145,7 +1105,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         press_key(ufd, KEY_CAPSLOCK)?;
         check(
             b"kbd_gkbled_off",
-            sys_ioctl(tfd as i32, KDGKBLED, (&raw mut kbled) as u64) == 0 && (kbled & 4) == 0,
+            sys_ioctl(tfd as i32, KDGKBLED, &mut kbled) == 0 && (kbled & 4) == 0,
             i64::from(kbled),
         )?;
         press_key(ufd, KEY_A)?;
@@ -1162,8 +1122,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         let mut meta: i32 = 0;
         check(
             b"kbd_gkbmeta",
-            sys_ioctl(tfd as i32, KDGKBMETA, (&raw mut meta) as u64) == 0
-                && meta == K_ESCPREFIX as i32,
+            sys_ioctl(tfd as i32, KDGKBMETA, &mut meta) == 0 && meta == K_ESCPREFIX as i32,
             i64::from(meta),
         )?;
         emit(ufd, EV_KEY, KEY_LEFTALT, 1)?;
@@ -1205,7 +1164,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         };
         check(
             b"kbd_gkbent",
-            sys_ioctl(tfd as i32, KDGKBENT, (&raw mut kbe) as u64) == 0 && kbe.kb_value == 0x0b61,
+            sys_ioctl(tfd as i32, KDGKBENT, &mut kbe) == 0 && kbe.kb_value == 0x0b61,
             i64::from(kbe.kb_value),
         )?;
 
@@ -1215,8 +1174,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         };
         check(
             b"kbd_gkbdiacruc",
-            sys_ioctl(tfd as i32, KDGKBDIACRUC, (&raw mut diacrs) as u64) == 0
-                && diacrs.kb_cnt == 68,
+            sys_ioctl(tfd as i32, KDGKBDIACRUC, &mut diacrs) == 0 && diacrs.kb_cnt == 68,
             i64::from(diacrs.kb_cnt),
         )?;
 
@@ -1228,7 +1186,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         };
         check(
             b"kbd_gkbent_x",
-            sys_ioctl(tfd as i32, KDGKBENT, (&raw mut orig_x) as u64) == 0,
+            sys_ioctl(tfd as i32, KDGKBENT, &mut orig_x) == 0,
             0,
         )?;
         let set_dgrave = KbEntry {
@@ -1238,13 +1196,13 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         };
         check(
             b"kbd_skbent_dgrave",
-            sys_ioctl(tfd as i32, KDSKBENT, (&raw const set_dgrave) as u64) == 0,
+            sys_ioctl(tfd as i32, KDSKBENT, &set_dgrave) == 0,
             0,
         )?;
         press_key(ufd, KEY_X)?;
         press_key(ufd, KEY_A)?;
         let diacr_res = read_tty_exact(tfd, b"kbd_diacr_a", &[0xc3, 0xa0]);
-        let _ = sys_ioctl(tfd as i32, KDSKBENT, (&raw const orig_x) as u64);
+        let _ = sys_ioctl(tfd as i32, KDSKBENT, &orig_x);
         diacr_res?;
 
         // Function string roundtrip
@@ -1254,7 +1212,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         };
         check(
             b"kbd_gkbsent",
-            sys_ioctl(tfd as i32, KDGKBSENT, (&raw mut orig_f1) as u64) == 0
+            sys_ioctl(tfd as i32, KDGKBSENT, &mut orig_f1) == 0
                 && &orig_f1.kb_string[..5] == b"\x1b[[A\0",
             0,
         )?;
@@ -1265,12 +1223,12 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         custom_f1.kb_string[..5].copy_from_slice(b"TEST\0");
         check(
             b"kbd_skbsent",
-            sys_ioctl(tfd as i32, KDSKBSENT, (&raw const custom_f1) as u64) == 0,
+            sys_ioctl(tfd as i32, KDSKBSENT, &custom_f1) == 0,
             0,
         )?;
         press_key(ufd, KEY_F1)?;
         let fn_res = read_tty_exact(tfd, b"kbd_f1_custom", b"TEST");
-        let _ = sys_ioctl(tfd as i32, KDSKBSENT, (&raw const orig_f1) as u64);
+        let _ = sys_ioctl(tfd as i32, KDSKBSENT, &orig_f1);
         fn_res?;
 
         // KDKBDREP read current repeat settings
@@ -1280,9 +1238,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         };
         check(
             b"kbd_rep_get",
-            sys_ioctl(tfd as i32, KDKBDREP, (&raw mut rep) as u64) == 0
-                && rep.delay > 0
-                && rep.period > 0,
+            sys_ioctl(tfd as i32, KDKBDREP, &mut rep) == 0 && rep.delay > 0 && rep.period > 0,
             i64::from(rep.delay),
         )?;
 
@@ -1325,8 +1281,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         let mut kbmode: i32 = -1;
         check(
             b"kbd_gkbmode_uni",
-            sys_ioctl(tfd as i32, KDGKBMODE, (&raw mut kbmode) as u64) == 0
-                && kbmode == K_UNICODE as i32,
+            sys_ioctl(tfd as i32, KDGKBMODE, &mut kbmode) == 0 && kbmode == K_UNICODE as i32,
             i64::from(kbmode),
         )?;
 
@@ -1415,7 +1370,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
 
     let _ = sys_ioctl(tfd as i32, KDSKBMODE, K_UNICODE);
     let _ = sys_ioctl(tfd as i32, KDSKBMETA, K_ESCPREFIX);
-    let _ = sys_ioctl(tfd as i32, TCSETS, (&raw const orig_tio) as u64);
+    let _ = sys_ioctl(tfd as i32, TCSETS, &orig_tio);
     let _ = sys_ioctl(ufd as i32, UI_DEV_DESTROY, 0);
     let _ = sys_close(tfd2 as u64);
     let _ = sys_close(tfd as u64);

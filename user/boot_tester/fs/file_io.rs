@@ -40,9 +40,9 @@
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    AT_EMPTY_PATH, AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, FIOCLEX, FIONBIO,
-    FIONCLEX, IoIn, IoOut, LinuxStatFs, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_CREAT,
-    O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, PROC_SUPER_MAGIC, PROT_READ, STATX_BASIC_STATS,
+    AT_EMPTY_PATH, AT_FDCWD, Cmd, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, FIOCLEX,
+    FIONBIO, FIONCLEX, Int, IoIn, IoOut, LinuxStatFs, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED,
+    O_CREAT, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, PROC_SUPER_MAGIC, PROT_READ, STATX_BASIC_STATS,
     SYS_FSTAT, SYS_FSTATFS, SYS_READV, Span, Statx, sys_close, sys_fcntl, sys_fstatfs,
     sys_ftruncate, sys_getrandom, sys_ioctl, sys_lseek, sys_mmap, sys_munmap, sys_open, sys_pipe2,
     sys_pread64, sys_preadv, sys_preadv2, sys_pwrite64, sys_pwritev, sys_pwritev2, sys_read,
@@ -812,7 +812,9 @@ fn test_getrandom_stream() {
 /// ioctl() with invalid fd returns -EBADF
 fn test_ioctl_ebadf() {
     // Use a clearly invalid fd
-    let ret = sys_ioctl(9999, 0, 0);
+    // SAFETY: there is no command 0
+    let none: Cmd<Int> = unsafe { Cmd::new(0) };
+    let ret = sys_ioctl(9999, none, 0);
     if ret == -9 {
         // EBADF = 9
         pass(b"IOCTL_EBADF");
@@ -832,7 +834,9 @@ fn test_ioctl_enotty() {
     }
 
     // ioctl on regular file should return ENOTTY
-    let ret = sys_ioctl(fd as i32, 0, 0);
+    // SAFETY: there is no command 0
+    let none: Cmd<Int> = unsafe { Cmd::new(0) };
+    let ret = sys_ioctl(fd as i32, none, 0);
     sys_close(fd as u64);
 
     if ret == -25 {
@@ -1379,7 +1383,7 @@ fn test_ioctl_fionbio() {
 
     // Set non-blocking mode via FIONBIO
     let enable: i32 = 1;
-    let ret = sys_ioctl(pipefd[0], FIONBIO as u64, &enable as *const i32 as u64);
+    let ret = sys_ioctl(pipefd[0], FIONBIO, &enable);
     if ret != 0 {
         sys_close(pipefd[0] as u64);
         sys_close(pipefd[1] as u64);
@@ -1393,7 +1397,7 @@ fn test_ioctl_fionbio() {
 
     // Clear non-blocking mode
     let disable: i32 = 0;
-    let ret = sys_ioctl(pipefd[0], FIONBIO as u64, &disable as *const i32 as u64);
+    let ret = sys_ioctl(pipefd[0], FIONBIO, &disable);
 
     // Verify O_NONBLOCK is cleared
     let final_flags = sys_fcntl(pipefd[0], F_GETFL, 0); // F_GETFL = 3
@@ -1429,7 +1433,7 @@ fn test_ioctl_fioclex() {
     let initially_cloexec = (flags1 as u64 & FD_CLOEXEC) != 0;
 
     // Set close-on-exec via FIOCLEX
-    let ret = sys_ioctl(fd as i32, FIOCLEX as u64, 0);
+    let ret = sys_ioctl(fd as i32, FIOCLEX, 0);
     if ret != 0 {
         sys_close(fd as u64);
         fail_num(b"IOCTL_FIOCLEX:FAIL: ioctl(FIOCLEX) returned ", ret);
@@ -1441,7 +1445,7 @@ fn test_ioctl_fioclex() {
     let has_cloexec = (flags2 as u64 & FD_CLOEXEC) != 0;
 
     // Clear close-on-exec via FIONCLEX
-    let ret = sys_ioctl(fd as i32, FIONCLEX as u64, 0);
+    let ret = sys_ioctl(fd as i32, FIONCLEX, 0);
     if ret != 0 {
         sys_close(fd as u64);
         fail_num(b"IOCTL_FIOCLEX:FAIL: ioctl(FIONCLEX) returned ", ret);

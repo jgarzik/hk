@@ -252,12 +252,12 @@ fn test_fioasync() {
     let p = pipe();
     sys_fcntl(p[0], F_SETOWN, sys_getpid() as u64);
     let on = 1i32;
-    let ioc = sys_ioctl(p[0], FIOASYNC as u64, &on as *const i32 as u64);
+    let ioc = sys_ioctl(p[0], FIOASYNC, &on);
     let flag = sys_fcntl(p[0], F_GETFL, 0) as u64 & O_ASYNC;
     sys_write(p[1] as u64, b"x");
     let got = take(SIGIO);
     let off = 0i32;
-    let ioc2 = sys_ioctl(p[0], FIOASYNC as u64, &off as *const i32 as u64);
+    let ioc2 = sys_ioctl(p[0], FIOASYNC, &off);
     let flag2 = sys_fcntl(p[0], F_GETFL, 0) as u64 & O_ASYNC;
     sys_write(p[1] as u64, b"x");
     let none = take(SIGIO);
@@ -846,7 +846,7 @@ fn tty_child() -> i32 {
         return 30;
     }
     let on = 1i32;
-    if sys_ioctl(fd, FIOASYNC as u64, &on as *const i32 as u64) != 0 {
+    if sys_ioctl(fd, FIOASYNC, &on) != 0 {
         return 31;
     }
     if sys_fcntl(fd, F_GETFL, 0) as u64 & O_ASYNC == 0 {
@@ -857,7 +857,7 @@ fn tty_child() -> i32 {
         return 33;
     }
     let off = 0i32;
-    sys_ioctl(fd, FIOASYNC as u64, &off as *const i32 as u64);
+    sys_ioctl(fd, FIOASYNC, &off);
     if sys_fcntl(fd, F_GETFL, 0) as u64 & O_ASYNC != 0 {
         return 34;
     }
@@ -893,7 +893,7 @@ fn test_notify() {
 fn test_no_fasync() {
     let fd = sys_open(c"/tmp/sigio_file", O_RDWR | O_CREAT, 0o644) as i32;
     let on = 1i32;
-    let ioc = sys_ioctl(fd, FIOASYNC as u64, &on as *const i32 as u64);
+    let ioc = sys_ioctl(fd, FIOASYNC, &on);
     let fl = sys_fcntl(fd, F_GETFL, 0) as u64;
     let set = sys_fcntl(fd, F_SETFL, fl | O_ASYNC);
     let after = sys_fcntl(fd, F_GETFL, 0) as u64 & O_ASYNC;

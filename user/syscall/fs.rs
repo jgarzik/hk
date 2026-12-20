@@ -342,7 +342,7 @@ pub fn sys_fanotify_mark(
     unsafe { syscall!(SYS_FANOTIFY_MARK, fd, flags, mask, dirfd, pathname) }
 }
 
-/// readahead(fd, offset, count) - initiate file readahead
+/// fadvise64(fd, offset, len, advice) - say how the file will be read
 #[inline(always)]
 pub fn sys_fadvise64(fd: i32, offset: i64, len: i64, advice: i32) -> i64 {
     unsafe { syscall!(SYS_FADVISE64, fd, offset, len, advice) }
@@ -352,6 +352,8 @@ pub fn sys_sync_file_range(fd: i32, offset: i64, nbytes: i64, flags: u32) -> i64
     unsafe { syscall!(SYS_SYNC_FILE_RANGE, fd, offset, nbytes, flags) }
 }
 
+/// readahead(fd, offset, count) - initiate file readahead
+#[inline(always)]
 pub fn sys_readahead(fd: i32, offset: i64, count: usize) -> i64 {
     unsafe { syscall!(SYS_READAHEAD, fd, offset, count) }
 }

@@ -8,14 +8,14 @@
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, read_file};
 use hk_syscall::{
-    IoIn, O_RDONLY, O_RDWR, sys_close, sys_ioctl, sys_open, sys_pread64, sys_pwrite64, sys_pwritev2,
+    BLKFLSBUF, IoIn, O_RDONLY, O_RDWR, sys_close, sys_ioctl, sys_open, sys_pread64, sys_pwrite64,
+    sys_pwritev2,
 };
 
 const O_DSYNC: u32 = 0o10000;
 const __O_SYNC: u32 = 0o4000000;
 const RWF_DSYNC: i32 = 2;
 const RWF_SYNC: i32 = 4;
-const BLKFLSBUF: u64 = 0x1261;
 /// Offsets in vda3 (16 MiB) no other test touches
 const OFF: [i64; 4] = [
     12 << 20,

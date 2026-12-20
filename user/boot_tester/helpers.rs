@@ -5,10 +5,10 @@ use core::ffi::CStr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use hk_syscall::{
-    AF_INET, O_DIRECTORY, O_RDONLY, SIGKILL, SOCK_DGRAM, Timespec, UtsName, Zeroable, sys_close,
-    sys_execve, sys_exit, sys_finit_module, sys_fork, sys_getdents64, sys_ioctl, sys_kill,
-    sys_mkdir, sys_mount, sys_nanosleep, sys_open, sys_read, sys_socket, sys_uname, sys_wait4,
-    sys_write,
+    AF_INET, O_DIRECTORY, O_RDONLY, SIGKILL, SIOCGIFFLAGS, SIOCSIFFLAGS, SOCK_DGRAM, Timespec,
+    UtsName, Zeroable, sys_close, sys_execve, sys_exit, sys_finit_module, sys_fork, sys_getdents64,
+    sys_ioctl, sys_kill, sys_mkdir, sys_mount, sys_nanosleep, sys_open, sys_read, sys_socket,
+    sys_uname, sys_wait4, sys_write,
 };
 
 pub const STDOUT: u64 = 1;
@@ -325,8 +325,6 @@ pub fn dev_minor(dev: u64) -> u32 {
 
 /// Bring up `lo` (both kernels start it down; up assigns 127.0.0.1/8)
 pub fn loopback_up() {
-    const SIOCGIFFLAGS: u64 = 0x8913;
-    const SIOCSIFFLAGS: u64 = 0x8914;
     const IFF_UP: u16 = 0x1;
 
     // struct ifreq: char ifr_name[16]; union { short ifr_flags; ... } (24 bytes)
@@ -336,11 +334,10 @@ pub fn loopback_up() {
     if fd < 0 {
         return;
     }
-    let ifr_ptr = ifr.as_mut_ptr() as u64;
-    if sys_ioctl(fd as i32, SIOCGIFFLAGS, ifr_ptr) == 0 {
+    if sys_ioctl(fd as i32, SIOCGIFFLAGS, &mut ifr) == 0 {
         let flags = u16::from_ne_bytes([ifr[16], ifr[17]]) | IFF_UP;
         ifr[16..18].copy_from_slice(&flags.to_ne_bytes());
-        sys_ioctl(fd as i32, SIOCSIFFLAGS, ifr_ptr);
+        sys_ioctl(fd as i32, SIOCSIFFLAGS, &mut ifr);
     }
     sys_close(fd as u64);
 }

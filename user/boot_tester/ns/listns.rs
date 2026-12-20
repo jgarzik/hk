@@ -25,9 +25,9 @@ use crate::harness::verdict_detail;
 use crate::helpers::{linux_at_least, skip};
 use core::ffi::CStr;
 use hk_syscall::{
-    CLONE_NEWIPC, CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWUTS, O_RDONLY, sys_close, sys_exit,
-    sys_fork, sys_listns, sys_open, sys_pipe, sys_read, sys_setgid, sys_setuid, sys_unshare,
-    sys_wait4, sys_write,
+    CLONE_NEWIPC, CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWUTS, NS_GET_ID, O_RDONLY, sys_close,
+    sys_exit, sys_fork, sys_listns, sys_open, sys_pipe, sys_read, sys_setgid, sys_setuid,
+    sys_unshare, sys_wait4, sys_write,
 };
 
 const EINVAL: i64 = -22;
@@ -36,7 +36,6 @@ const EFAULT: i64 = -14;
 const ENOENT: i64 = -2;
 const EOVERFLOW: i64 = -75;
 const EOPNOTSUPP: i64 = -95;
-const NS_GET_ID: u64 = 0x8008_b70d;
 const LISTNS_CURRENT_USER: u64 = u64::MAX;
 const CLONE_NEWCGROUP: u64 = 0x0200_0000;
 const CLONE_NEWPID: u64 = 0x2000_0000;
@@ -113,7 +112,7 @@ fn ascending(ids: &[u64]) -> bool {
 /// NS_GET_ID of `fd`, 0 on error
 fn fd_id(fd: i64) -> u64 {
     let mut id = 0u64;
-    if hk_syscall::sys_ioctl(fd as i32, NS_GET_ID, (&raw mut id) as u64) != 0 {
+    if hk_syscall::sys_ioctl(fd as i32, NS_GET_ID, &mut id) != 0 {
         return 0;
     }
     id

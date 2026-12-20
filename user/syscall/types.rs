@@ -1097,17 +1097,6 @@ pub struct SignalfdSiginfo {
 // Generic ioctl constants
 // ============================================================================
 
-/// Set non-blocking mode
-pub const FIONBIO: u32 = 0x5421;
-/// Enable async I/O
-pub const FIOASYNC: u32 = 0x5452;
-/// Set close-on-exec
-pub const FIOCLEX: u32 = 0x5451;
-/// Clear close-on-exec
-pub const FIONCLEX: u32 = 0x5450;
-/// Get bytes available to read
-pub const FIONREAD: u32 = 0x541B;
-
 // ============================================================================
 // prctl constants (Section 10.4)
 // ============================================================================

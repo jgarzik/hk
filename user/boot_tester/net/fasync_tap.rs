@@ -16,8 +16,8 @@
 use crate::harness::T;
 use crate::net::sk::{LO, bind, close, connect, port, send, tcp};
 use hk_syscall::{
-    F_GETFL, F_SETFL, F_SETOWN, SOCK_RAW, SigInfo, Zeroable, sys_bind, sys_close, sys_exit,
-    sys_fcntl, sys_fork, sys_getpid, sys_ioctl, sys_listen, sys_pipe2, sys_read,
+    F_GETFL, F_SETFL, F_SETOWN, SIOCGIFINDEX, SOCK_RAW, SigInfo, Zeroable, sys_bind, sys_close,
+    sys_exit, sys_fcntl, sys_fork, sys_getpid, sys_ioctl, sys_listen, sys_pipe2, sys_read,
     sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_setpgid, sys_socket, sys_wait4, sys_write,
 };
 
@@ -39,7 +39,7 @@ fn lo_index() -> i32 {
     let mut ifr = [0u8; 40];
     ifr[..2].copy_from_slice(b"lo");
     let u = sys_socket(2, 2, 0) as i32;
-    sys_ioctl(u, 0x8933, ifr.as_mut_ptr() as u64);
+    sys_ioctl(u, SIOCGIFINDEX, &mut ifr);
     sys_close(u as u64);
     i32::from_ne_bytes([ifr[16], ifr[17], ifr[18], ifr[19]])
 }

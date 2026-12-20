@@ -4,7 +4,7 @@
 //! af_unix/msg_oob.c, the cases where v6.8 and current Linux agree).
 
 use hk_syscall::{
-    F_SETOWN, IoVec, MsgHdr, SOCK_DGRAM, SOCK_STREAM, sys_fcntl, sys_getpid, sys_ioctl,
+    F_SETOWN, IoVec, MsgHdr, Out, SOCK_DGRAM, SOCK_STREAM, cmds, sys_fcntl, sys_getpid, sys_ioctl,
     sys_recvmsg, sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask,
 };
 
@@ -12,7 +12,12 @@ use crate::harness::T;
 use crate::net::sk::*;
 use crate::net::unix::pair;
 
-const SIOCATMARK: u64 = 0x8905;
+// SAFETY: numbers and arguments as in Linux include/uapi/linux/sockios.h
+cmds! {
+    unsafe {
+        SIOCATMARK = 0x8905 => Out<i32>;
+    }
+}
 const SO_OOBINLINE: i32 = 10;
 const POLLPRI: i16 = 0x2;
 const SIGURG: i32 = 23;
@@ -31,7 +36,7 @@ pub fn run_tests() {
 
 fn atmark(fd: i32) -> i64 {
     let mut v: i32 = -1;
-    let r = sys_ioctl(fd, SIOCATMARK, &mut v as *mut i32 as u64);
+    let r = sys_ioctl(fd, SIOCATMARK, &mut v);
     if r < 0 { r } else { v as i64 }
 }
 
@@ -97,7 +102,7 @@ fn test_oob_basic() {
 
 fn ioctl_fionread(fd: i32) -> i64 {
     let mut v: i32 = -1;
-    let r = sys_ioctl(fd, hk_syscall::FIONREAD as u64, &mut v as *mut i32 as u64);
+    let r = sys_ioctl(fd, hk_syscall::FIONREAD, &mut v);
     if r < 0 { r } else { v as i64 }
 }
 

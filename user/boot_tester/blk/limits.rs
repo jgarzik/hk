@@ -10,21 +10,25 @@ use crate::harness::verdict;
 use crate::helpers::{BlkDev, find_blkdev, print, print_num, println, read_file};
 use core::ffi::CStr;
 use hk_syscall::{
-    O_RDONLY, O_RDWR, sys_close, sys_exit, sys_fork, sys_ioctl, sys_open, sys_pread64,
-    sys_pwrite64, sys_setuid, sys_wait4,
+    BLKPBSZGET, BLKROGET, BLKROSET, Cmd, In, O_RDONLY, O_RDWR, Out, SYS_IOCTL, cmds, sys_close,
+    sys_exit, sys_fork, sys_ioctl, sys_open, sys_pread64, sys_pwrite64, sys_setuid, sys_wait4,
+    syscall6,
 };
 
-const HDIO_GETGEO: u64 = 0x0301;
-const BLKROSET: u64 = 0x125d;
-const BLKROGET: u64 = 0x125e;
-const BLKSECTGET: u64 = 0x1267;
-const BLKIOMIN: u64 = 0x1278;
-const BLKIOOPT: u64 = 0x1279;
-const BLKALIGNOFF: u64 = 0x127a;
-const BLKPBSZGET: u64 = 0x127b;
-const BLKGETDISKSEQ: u64 = 0x8008_1280;
-const BLKGETZONESZ: u64 = 0x8004_1284;
-const BLKGETNRZONES: u64 = 0x8004_1285;
+// SAFETY: numbers and arguments as in Linux include/uapi/linux/hdreg.h,
+// linux/fs.h
+cmds! {
+    unsafe {
+        HDIO_GETGEO = 0x0301 => Out<[u8; 16]>;
+        BLKSECTGET = 0x1267 => Out<[u8; 4]>;
+        BLKIOMIN = 0x1278 => Out<i32>;
+        BLKIOOPT = 0x1279 => Out<i32>;
+        BLKALIGNOFF = 0x127a => Out<i32>;
+        BLKGETDISKSEQ = 0x8008_1280 => Out<u64>;
+        BLKGETZONESZ = 0x8004_1284 => Out<u32>;
+        BLKGETNRZONES = 0x8004_1285 => Out<u32>;
+    }
+}
 
 const EPERM: i64 = -1;
 const EACCES: i64 = -13;
@@ -38,13 +42,13 @@ fn open_dev(d: &BlkDev, flags: u32) -> i32 {
     sys_open(&d.path(), flags, 0) as i32
 }
 
-fn get_int(fd: i32, cmd: u64) -> (i64, i32) {
+fn get_int(fd: i32, cmd: Cmd<Out<i32>>) -> (i64, i32) {
     let mut v = 0i32;
-    (sys_ioctl(fd, cmd, &mut v as *mut i32 as u64), v)
+    (sys_ioctl(fd, cmd, &mut v), v)
 }
 
-fn set_int(fd: i32, cmd: u64, v: i32) -> i64 {
-    sys_ioctl(fd, cmd, &v as *const i32 as u64)
+fn set_int(fd: i32, cmd: Cmd<In<i32>>, v: i32) -> i64 {
+    sys_ioctl(fd, cmd, &v)
 }
 
 /// A decimal sysfs value; -1 if unreadable
@@ -128,7 +132,7 @@ fn alignment(w: i32, p: i32) {
 /// keep their value
 fn sectget(w: i32) {
     let mut v = [0xffu8; 4];
-    let r = sys_ioctl(w, BLKSECTGET, v.as_mut_ptr() as u64);
+    let r = sys_ioctl(w, BLKSECTGET, &mut v);
     let got = u16::from_ne_bytes([v[0], v[1]]);
     let kb = sys_num(c"/sys/block/vda/queue/max_sectors_kb");
     let ok = r == 0 && kb > 0 && i64::from(got) == (kb * 2).min(65535) && v[2..] == [0xff; 2];
@@ -147,7 +151,7 @@ struct Geo {
 
 fn getgeo(fd: i32) -> Geo {
     let mut b = [0xaau8; 16];
-    let r = sys_ioctl(fd, HDIO_GETGEO, b.as_mut_ptr() as u64);
+    let r = sys_ioctl(fd, HDIO_GETGEO, &mut b);
     let mut s = [0u8; 8];
     s.copy_from_slice(&b[8..]);
     Geo {
@@ -194,7 +198,8 @@ fn geometry(w: i32, p: i32) {
         ok,
         if pg.r != 0 { pg.r } else { pg.start as i64 },
     );
-    let r = sys_ioctl(w, HDIO_GETGEO, 0);
+    // SAFETY: nothing is mapped there for the kernel to write
+    let r = unsafe { syscall6(SYS_IOCTL, w as u64, HDIO_GETGEO.nr(), 0, 0, 0, 0) };
     verdict(b"BLK_GETGEO_NULL", r == EINVAL, r);
 }
 
@@ -236,12 +241,12 @@ fn roset_unprivileged(p: i32) -> i64 {
 fn diskseq_zones(w: i32, p: i32) {
     let mut sw = 0u64;
     let mut sp = 0u64;
-    let r1 = sys_ioctl(w, BLKGETDISKSEQ, &mut sw as *mut u64 as u64);
-    let r2 = sys_ioctl(p, BLKGETDISKSEQ, &mut sp as *mut u64 as u64);
+    let r1 = sys_ioctl(w, BLKGETDISKSEQ, &mut sw);
+    let r2 = sys_ioctl(p, BLKGETDISKSEQ, &mut sp);
     let mut zsz = u32::MAX;
     let mut nrz = u32::MAX;
-    let r3 = sys_ioctl(w, BLKGETZONESZ, &mut zsz as *mut u32 as u64);
-    let r4 = sys_ioctl(w, BLKGETNRZONES, &mut nrz as *mut u32 as u64);
+    let r3 = sys_ioctl(w, BLKGETZONESZ, &mut zsz);
+    let r4 = sys_ioctl(w, BLKGETNRZONES, &mut nrz);
     let ok = r1 == 0 && r2 == 0 && sw > 0 && sw == sp && r3 == 0 && r4 == 0 && zsz == 0 && nrz == 0;
     verdict(
         b"BLK_DISKSEQ_ZONES",
@@ -278,7 +283,8 @@ fn roset(w: i32, p: i32) {
     let (_, back) = get_int(p, BLKROGET);
     let ok = r == 0 && ro == 1 && wr == EPERM && c == 0 && back == 0;
     verdict(b"BLK_ROSET_DISK", ok, if r != 0 { r } else { wr });
-    let r = sys_ioctl(p, BLKROSET, 0);
+    // SAFETY: the kernel only reads the integer
+    let r = unsafe { syscall6(SYS_IOCTL, p as u64, BLKROSET.nr(), 0, 0, 0, 0) };
     verdict(b"BLK_ROSET_NULL", r == EFAULT, r);
     let r = roset_unprivileged(p);
     let (_, ro) = get_int(p, BLKROGET);

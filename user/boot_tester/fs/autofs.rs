@@ -10,25 +10,30 @@ const AUTOFS_TYPE_DIRECT: u32 = 2;
 const AUTOFS_PTYPE_MISSING_INDIRECT: i32 = 3;
 const AUTOFS_PTYPE_MISSING_DIRECT: i32 = 5;
 
-const AUTOFS_IOC_READY: u64 = 0x9360;
-const AUTOFS_IOC_FAIL: u64 = 0x9361;
-const AUTOFS_IOC_EXPIRE_MULTI: u64 = 0x4004_9366;
+// SAFETY: numbers and arguments as in Linux include/uapi/linux/auto_fs.h and
+// auto_dev-ioctl.h
+cmds! {
+    unsafe {
+        AUTOFS_IOC_READY = 0x9360 => Int;
+        AUTOFS_IOC_FAIL = 0x9361 => Int;
+        AUTOFS_IOC_EXPIRE_MULTI = 0x4004_9366 => In<u32>;
+        AUTOFS_DEV_IOCTL_VERSION = 0xc018_9371 => Out<AutofsDevIoctlBuf>;
+        AUTOFS_DEV_IOCTL_PROTOVER = 0xc018_9372 => Out<AutofsDevIoctlBuf>;
+        AUTOFS_DEV_IOCTL_PROTOSUBVER = 0xc018_9373 => Out<AutofsDevIoctlBuf>;
+        AUTOFS_DEV_IOCTL_OPENMOUNT = 0xc018_9374 => Out<AutofsDevIoctlBuf>;
+        AUTOFS_DEV_IOCTL_CLOSEMOUNT = 0xc018_9375 => Out<AutofsDevIoctlBuf>;
+        AUTOFS_DEV_IOCTL_READY = 0xc018_9376 => Out<AutofsDevIoctlBuf>;
+        AUTOFS_DEV_IOCTL_FAIL = 0xc018_9377 => Out<AutofsDevIoctlBuf>;
+        AUTOFS_DEV_IOCTL_TIMEOUT = 0xc018_937a => Out<AutofsDevIoctlBuf>;
+        AUTOFS_DEV_IOCTL_ASKUMOUNT = 0xc018_937d => Out<AutofsDevIoctlBuf>;
+        AUTOFS_DEV_IOCTL_ISMOUNTPOINT = 0xc018_937e => Out<AutofsDevIoctlBuf>;
+    }
+}
 const AUTOFS_EXP_IMMEDIATE: u32 = 1;
 const AUTOFS_PTYPE_EXPIRE_INDIRECT: i32 = 4;
 const EACCES: i32 = 13;
 const EXDEV: i32 = 18;
 const RESOLVE_NO_XDEV: u64 = 0x01;
-
-const AUTOFS_DEV_IOCTL_VERSION: u64 = 0xc018_9371;
-const AUTOFS_DEV_IOCTL_PROTOVER: u64 = 0xc018_9372;
-const AUTOFS_DEV_IOCTL_PROTOSUBVER: u64 = 0xc018_9373;
-const AUTOFS_DEV_IOCTL_OPENMOUNT: u64 = 0xc018_9374;
-const AUTOFS_DEV_IOCTL_CLOSEMOUNT: u64 = 0xc018_9375;
-const AUTOFS_DEV_IOCTL_READY: u64 = 0xc018_9376;
-const AUTOFS_DEV_IOCTL_FAIL: u64 = 0xc018_9377;
-const AUTOFS_DEV_IOCTL_TIMEOUT: u64 = 0xc018_937a;
-const AUTOFS_DEV_IOCTL_ASKUMOUNT: u64 = 0xc018_937d;
-const AUTOFS_DEV_IOCTL_ISMOUNTPOINT: u64 = 0xc018_937e;
 
 const ENOENT: i32 = 2;
 const MNT_DETACH: u64 = 2;
@@ -64,6 +69,8 @@ struct AutofsDevIoctlBuf {
 
 impl AutofsDevIoctlBuf {
     fn new(ioctlfd: i32, path: &[u8]) -> Self {
+        // `size` tells the kernel how much to read
+        assert!(path.len() < 128);
         let mut s = Self {
             ver_major: 1,
             ver_minor: 0,
@@ -79,7 +86,7 @@ impl AutofsDevIoctlBuf {
             path: [0; 128],
         };
         if !path.is_empty() {
-            let n = path.len().min(127);
+            let n = path.len();
             s.path[..n].copy_from_slice(&path[..n]);
             s.path[n] = 0;
         }
@@ -190,11 +197,7 @@ pub fn run_tests() {
         return;
     }
     let mut ver = AutofsDevIoctlBuf::new(-1, b"");
-    let r = sys_ioctl(
-        devfd,
-        AUTOFS_DEV_IOCTL_VERSION,
-        (&mut ver as *mut AutofsDevIoctlBuf) as u64,
-    );
+    let r = sys_ioctl(devfd, AUTOFS_DEV_IOCTL_VERSION, &mut ver);
     if r != 0 || ver.ver_major != 1 || ver.ver_minor < 1 {
         sys_close(devfd as u64);
         fail(b"AUTOFS_DEV", b"version", r);
@@ -251,11 +254,7 @@ pub fn run_tests() {
     // OPENMOUNT + PROTOVER + PROTOSUBVER + TIMEOUT + ISMOUNTPOINT + ASKUMOUNT
     let mut om = AutofsDevIoctlBuf::new(-1, b"/tmp/auto_dir");
     om.arg0 = st.st_dev as u32;
-    let r = sys_ioctl(
-        devfd,
-        AUTOFS_DEV_IOCTL_OPENMOUNT,
-        (&mut om as *mut AutofsDevIoctlBuf) as u64,
-    );
+    let r = sys_ioctl(devfd, AUTOFS_DEV_IOCTL_OPENMOUNT, &mut om);
     if r != 0 || om.ioctlfd < 0 {
         fail(b"AUTOFS_DIRECT", b"openmount", r);
         return;
@@ -263,61 +262,34 @@ pub fn run_tests() {
     let ioctlfd = om.ioctlfd;
 
     let mut pv = AutofsDevIoctlBuf::new(ioctlfd, b"");
-    if sys_ioctl(
-        devfd,
-        AUTOFS_DEV_IOCTL_PROTOVER,
-        (&mut pv as *mut AutofsDevIoctlBuf) as u64,
-    ) != 0
-        || pv.arg0 != 5
-    {
+    if sys_ioctl(devfd, AUTOFS_DEV_IOCTL_PROTOVER, &mut pv) != 0 || pv.arg0 != 5 {
         fail(b"AUTOFS_DIRECT", b"protover", pv.arg0 as i64);
         return;
     }
 
     let mut psv = AutofsDevIoctlBuf::new(ioctlfd, b"");
-    if sys_ioctl(
-        devfd,
-        AUTOFS_DEV_IOCTL_PROTOSUBVER,
-        (&mut psv as *mut AutofsDevIoctlBuf) as u64,
-    ) != 0
-        || psv.arg0 < 2
-    {
+    if sys_ioctl(devfd, AUTOFS_DEV_IOCTL_PROTOSUBVER, &mut psv) != 0 || psv.arg0 < 2 {
         fail(b"AUTOFS_DIRECT", b"protosubver", psv.arg0 as i64);
         return;
     }
 
     let mut tmo = AutofsDevIoctlBuf::new(ioctlfd, b"");
     tmo.arg0 = 60;
-    if sys_ioctl(
-        devfd,
-        AUTOFS_DEV_IOCTL_TIMEOUT,
-        (&mut tmo as *mut AutofsDevIoctlBuf) as u64,
-    ) != 0
-    {
+    if sys_ioctl(devfd, AUTOFS_DEV_IOCTL_TIMEOUT, &mut tmo) != 0 {
         fail(b"AUTOFS_DIRECT", b"timeout", -1);
         return;
     }
 
     let mut imp = AutofsDevIoctlBuf::new(-1, b"/tmp/auto_dir");
     imp.arg0 = AUTOFS_TYPE_DIRECT;
-    let ir = sys_ioctl(
-        devfd,
-        AUTOFS_DEV_IOCTL_ISMOUNTPOINT,
-        (&mut imp as *mut AutofsDevIoctlBuf) as u64,
-    );
+    let ir = sys_ioctl(devfd, AUTOFS_DEV_IOCTL_ISMOUNTPOINT, &mut imp);
     if ir != 1 || imp.arg1 != AUTOFS_SUPER_MAGIC {
         fail(b"AUTOFS_DIRECT", b"ismountpoint", ir);
         return;
     }
 
     let mut ask = AutofsDevIoctlBuf::new(ioctlfd, b"");
-    if sys_ioctl(
-        devfd,
-        AUTOFS_DEV_IOCTL_ASKUMOUNT,
-        (&mut ask as *mut AutofsDevIoctlBuf) as u64,
-    ) != 0
-        || ask.arg0 != 1
-    {
+    if sys_ioctl(devfd, AUTOFS_DEV_IOCTL_ASKUMOUNT, &mut ask) != 0 || ask.arg0 != 1 {
         fail(b"AUTOFS_DIRECT", b"askumount", ask.arg0 as i64);
         return;
     }
@@ -369,19 +341,11 @@ pub fn run_tests() {
     }
     let mut rdy = AutofsDevIoctlBuf::new(ioctlfd, b"");
     rdy.arg0 = pkt.wait_queue_token;
-    let rr = sys_ioctl(
-        devfd,
-        AUTOFS_DEV_IOCTL_READY,
-        (&mut rdy as *mut AutofsDevIoctlBuf) as u64,
-    );
+    let rr = sys_ioctl(devfd, AUTOFS_DEV_IOCTL_READY, &mut rdy);
     let child_ec = wait_child(pid);
 
     let mut cm = AutofsDevIoctlBuf::new(ioctlfd, b"");
-    let _ = sys_ioctl(
-        devfd,
-        AUTOFS_DEV_IOCTL_CLOSEMOUNT,
-        (&mut cm as *mut AutofsDevIoctlBuf) as u64,
-    );
+    let _ = sys_ioctl(devfd, AUTOFS_DEV_IOCTL_CLOSEMOUNT, &mut cm);
     sys_close(pipefd[0] as u64);
     let _ = sys_umount2(c"/tmp/auto_dir", MNT_DETACH);
     let _ = sys_umount2(c"/tmp/auto_dir", MNT_DETACH);
@@ -418,11 +382,7 @@ pub fn run_tests() {
     let _ = sys_stat(c"/tmp/auto_fail", &mut st2);
     let mut om2 = AutofsDevIoctlBuf::new(-1, b"/tmp/auto_fail");
     om2.arg0 = st2.st_dev as u32;
-    let _ = sys_ioctl(
-        devfd,
-        AUTOFS_DEV_IOCTL_OPENMOUNT,
-        (&mut om2 as *mut AutofsDevIoctlBuf) as u64,
-    );
+    let _ = sys_ioctl(devfd, AUTOFS_DEV_IOCTL_OPENMOUNT, &mut om2);
 
     let pid2 = sys_fork();
     if pid2 == 0 {
@@ -435,18 +395,10 @@ pub fn run_tests() {
     let mut fl = AutofsDevIoctlBuf::new(om2.ioctlfd, b"");
     fl.arg0 = pkt2.wait_queue_token;
     fl.arg1 = (-ENOENT) as u32;
-    let _ = sys_ioctl(
-        devfd,
-        AUTOFS_DEV_IOCTL_FAIL,
-        (&mut fl as *mut AutofsDevIoctlBuf) as u64,
-    );
+    let _ = sys_ioctl(devfd, AUTOFS_DEV_IOCTL_FAIL, &mut fl);
     let ec2 = wait_child(pid2);
     let mut cm2 = AutofsDevIoctlBuf::new(om2.ioctlfd, b"");
-    let _ = sys_ioctl(
-        devfd,
-        AUTOFS_DEV_IOCTL_CLOSEMOUNT,
-        (&mut cm2 as *mut AutofsDevIoctlBuf) as u64,
-    );
+    let _ = sys_ioctl(devfd, AUTOFS_DEV_IOCTL_CLOSEMOUNT, &mut cm2);
     sys_close(p2[0] as u64);
     let _ = sys_umount2(c"/tmp/auto_fail", MNT_DETACH);
     let _ = sys_rmdir(c"/tmp/auto_fail");
@@ -589,11 +541,7 @@ pub fn run_tests() {
     let pid_exp = sys_fork();
     if pid_exp == 0 {
         let how: u32 = AUTOFS_EXP_IMMEDIATE;
-        let er = sys_ioctl(
-            dirfd as i32,
-            AUTOFS_IOC_EXPIRE_MULTI,
-            (&how as *const u32) as u64,
-        );
+        let er = sys_ioctl(dirfd as i32, AUTOFS_IOC_EXPIRE_MULTI, &how);
         sys_exit(if er == 0 { 0 } else { 40 });
     }
     let rd_exp = read_exact(p3[0], &mut pkt_bytes);

@@ -172,7 +172,7 @@ fn test_slow_reader() {
     msleep(400);
     // Little got through while nobody read
     let mut q = 0i32;
-    hk_syscall::sys_ioctl(s, 0x541B /* FIONREAD */, &mut q as *mut i32 as u64);
+    hk_syscall::sys_ioctl(s, FIONREAD, &mut q);
     t.ok(b"queued while stalled", q > 0 && q <= 64 * 1024, q as i64);
     let (n, bad, _) = recv_pat(s, 3, LEN, 1000);
     t.eq(b"got", n as i64, LEN as i64);
@@ -355,7 +355,7 @@ fn poll_info(fd: i32, done: i32) -> bool {
             return false;
         }
         let mut q = 0i32;
-        if sys_ioctl(fd, FIONREAD as u64, &mut q as *mut i32 as u64) != 0 || q < 0 {
+        if sys_ioctl(fd, FIONREAD, &mut q) != 0 || q < 0 {
             return false;
         }
         if poll1(done, POLLIN, 0).1 != 0 {

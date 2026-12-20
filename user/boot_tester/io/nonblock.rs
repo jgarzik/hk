@@ -8,20 +8,17 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use hk_syscall::{
-    AF_INET, F_GETFD, F_GETFL, F_SETFL, O_NONBLOCK, SA_RESTART, SA_RESTORER, SHUT_WR, SIG_DFL,
-    SIG_IGN, SIGPIPE, SIGUSR1, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, sys_accept,
-    sys_accept4, sys_exit, sys_fcntl, sys_fork, sys_getppid, sys_ioctl, sys_kill, sys_listen,
-    sys_pipe, sys_read, sys_rt_sigaction, sys_setsockopt, sys_shutdown, sys_socket, sys_socketpair,
-    sys_wait4, sys_write,
+    AF_INET, F_GETFD, F_GETFL, F_SETFL, FIONBIO, FIONREAD, O_NONBLOCK, SA_RESTART, SA_RESTORER,
+    SHUT_WR, SIG_DFL, SIG_IGN, SIGPIPE, SIGUSR1, SIOCOUTQ, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK,
+    SOCK_STREAM, sys_accept, sys_accept4, sys_exit, sys_fcntl, sys_fork, sys_getppid, sys_ioctl,
+    sys_kill, sys_listen, sys_pipe, sys_read, sys_rt_sigaction, sys_setsockopt, sys_shutdown,
+    sys_socket, sys_socketpair, sys_wait4, sys_write,
 };
 
 use crate::harness::T;
 use crate::helpers::msleep;
 use crate::net::sk::*;
 
-const FIONBIO: u64 = 0x5421;
-const FIONREAD: u64 = 0x541B;
-const SIOCOUTQ: u64 = 0x5411;
 const POLLIN: i16 = 1;
 const POLLOUT: i16 = 4;
 const POLLRDHUP: i16 = 0x2000;
@@ -66,11 +63,7 @@ fn test_fionbio() {
     let mut t = T::new(b"NONBLOCK_FIONBIO");
     let (fd, _) = udp_lo();
     let one = 1i32;
-    t.eq(
-        b"ioctl",
-        sys_ioctl(fd, FIONBIO, &one as *const i32 as u64),
-        0,
-    );
+    t.eq(b"ioctl", sys_ioctl(fd, FIONBIO, &one), 0);
     t.ok(
         b"F_GETFL",
         sys_fcntl(fd, F_GETFL, 0) & O_NONBLOCK as i64 != 0,
@@ -211,20 +204,16 @@ fn test_fionread() {
     send_to(a, &[1u8; 10], LO, pb, 0);
     send_to(a, &[2u8; 20], LO, pb, 0);
     let mut v = -1i32;
-    t.eq(
-        b"ioctl",
-        sys_ioctl(b, FIONREAD, &mut v as *mut i32 as u64),
-        0,
-    );
+    t.eq(b"ioctl", sys_ioctl(b, FIONREAD, &mut v), 0);
     t.eq(b"udp first", v as i64, 10);
-    sys_ioctl(a, SIOCOUTQ, &mut v as *mut i32 as u64);
+    sys_ioctl(a, SIOCOUTQ, &mut v);
     t.eq(b"outq", v as i64, 0);
     close(a);
     close(b);
     let (l, c, s) = tcp_pair();
     send(c, b"0123456", 0);
     msleep(50);
-    sys_ioctl(s, FIONREAD, &mut v as *mut i32 as u64);
+    sys_ioctl(s, FIONREAD, &mut v);
     t.eq(b"tcp bytes", v as i64, 7);
     for f in [l, c, s] {
         close(f);

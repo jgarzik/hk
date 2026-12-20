@@ -6,8 +6,8 @@
 
 use crate::path::Path;
 use hk_syscall::{
-    AF_UNIX, F_GETFD, F_GETFL, O_PATH, Stat, sys_bind, sys_fstat, sys_ioctl, sys_socket, sys_stat,
-    sys_unlink,
+    AF_UNIX, F_GETFD, F_GETFL, Int, O_PATH, Stat, cmds, sys_bind, sys_fstat, sys_ioctl, sys_socket,
+    sys_stat, sys_unlink,
 };
 use hk_syscall::{
     O_RDONLY, SOCK_DGRAM, SOCK_STREAM, sys_exit, sys_fcntl, sys_fork, sys_getpid, sys_open,
@@ -28,7 +28,12 @@ const SO_PEERPIDFD: i32 = 77;
 const SCM_PIDFD: i32 = 4;
 const SCM_CREDENTIALS: i32 = 2;
 const SO_PASSCRED: i32 = 16;
-const SIOCUNIXFILE: u64 = 0x89E0;
+// SAFETY: numbers and arguments as in Linux include/uapi/linux/sockios.h
+cmds! {
+    unsafe {
+        SIOCUNIXFILE = 0x89E0 => Int;
+    }
+}
 
 pub fn run_tests() {
     crate::helpers::println(b"=== AF_UNIX option Tests ===");

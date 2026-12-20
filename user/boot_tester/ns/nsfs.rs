@@ -34,10 +34,10 @@ use crate::helpers::linux_at_least;
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
-    CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS, F_GETFD, O_CREAT,
-    O_RDONLY, O_WRONLY, UtsName, sys_close, sys_exit, sys_fork, sys_getpid, sys_mkdir, sys_mount,
-    sys_open, sys_pipe, sys_read, sys_sethostname, sys_setns, sys_uname, sys_unshare, sys_wait4,
-    sys_write,
+    CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS, Cmd, F_GETFD, Int,
+    NS_GET_ID, O_CREAT, O_RDONLY, O_WRONLY, Out, UtsName, cmds, sys_close, sys_exit, sys_fork,
+    sys_getpid, sys_mkdir, sys_mount, sys_open, sys_pipe, sys_read, sys_sethostname, sys_setns,
+    sys_uname, sys_unshare, sys_wait4, sys_write,
 };
 
 const EINVAL: i64 = -22;
@@ -254,15 +254,28 @@ fn pidfd_child() -> u8 {
     }
 }
 
-const NS_GET_USERNS: u64 = 0xb701;
-const NS_GET_PARENT: u64 = 0xb702;
-const NS_GET_NSTYPE: u64 = 0xb703;
-const NS_GET_OWNER_UID: u64 = 0xb704;
+// SAFETY: numbers and arguments as in Linux include/uapi/linux/nsfs.h
+cmds! {
+    unsafe {
+        NS_GET_USERNS = 0xb701 => Int;
+        NS_GET_PARENT = 0xb702 => Int;
+        NS_GET_NSTYPE = 0xb703 => Int;
+        NS_GET_OWNER_UID = 0xb704 => Out<u32>;
+        NS_GET_MNTNS_ID = 0x8008_b705 => Out<u64>;
+        NS_GET_PID_FROM_PIDNS = 0x8004_b706 => Int;
+        NS_GET_TGID_FROM_PIDNS = 0x8004_b707 => Int;
+        NS_GET_PID_IN_PIDNS = 0x8004_b708 => Int;
+        NS_GET_TGID_IN_PIDNS = 0x8004_b709 => Int;
+        NS_MNT_GET_INFO = 0x8010_b70a => Out<[u64; 2]>;
+        NS_MNT_GET_NEXT = 0x8010_b70b => Out<[u64; 2]>;
+        NS_MNT_GET_PREV = 0x8010_b70c => Out<[u64; 2]>;
+    }
+}
 const EPERM: i64 = -1;
 const ENOTTY: i64 = -25;
 
 /// ioctl(2) on a namespace file with no argument
-fn nsio(fd: i64, cmd: u64) -> i64 {
+fn nsio(fd: i64, cmd: Cmd<Int>) -> i64 {
     hk_syscall::sys_ioctl(fd as i32, cmd, 0)
 }
 
@@ -274,7 +287,7 @@ fn ino(fd: i64) -> u64 {
 /// NS_GET_OWNER_UID of `fd`: the uid, or the error
 fn owner_uid(fd: i64) -> i64 {
     let mut uid = u32::MAX;
-    let r = hk_syscall::sys_ioctl(fd as i32, NS_GET_OWNER_UID, (&raw mut uid) as u64);
+    let r = hk_syscall::sys_ioctl(fd as i32, NS_GET_OWNER_UID, &mut uid);
     if r < 0 { r } else { i64::from(uid) }
 }
 
@@ -284,6 +297,8 @@ fn ioctl_child() -> u8 {
     let uts = sys_open(c"/proc/self/ns/uts", O_RDONLY, 0);
     let pid = sys_open(c"/proc/self/ns/pid", O_RDONLY, 0);
     let u = nsio(uts, NS_GET_USERNS);
+    // SAFETY: nsfs has no such command
+    let unknown: Cmd<Int> = unsafe { Cmd::new(0xb7ff) };
     let steps = [
         user != 0 && uts >= 0 && pid >= 0,
         nsio(uts, NS_GET_NSTYPE) == CLONE_NEWUTS as i64,
@@ -297,7 +312,7 @@ fn ioctl_child() -> u8 {
         nsio(uts, NS_GET_PARENT) == EINVAL,
         owner_uid(uts) == EINVAL,
         owner_uid(u) == 0,
-        nsio(uts, 0xb7ff) == ENOTTY,
+        nsio(uts, unknown) == ENOTTY,
     ];
     let bad = first_bad(&steps);
     if bad != 0 {
@@ -377,21 +392,12 @@ fn child_ns_ioctls(user: u64) -> u8 {
     }
 }
 
-const NS_GET_MNTNS_ID: u64 = 0x8008_b705;
-const NS_GET_PID_FROM_PIDNS: u64 = 0x8004_b706;
-const NS_GET_TGID_FROM_PIDNS: u64 = 0x8004_b707;
-const NS_GET_PID_IN_PIDNS: u64 = 0x8004_b708;
-const NS_GET_TGID_IN_PIDNS: u64 = 0x8004_b709;
-const NS_MNT_GET_INFO: u64 = 0x8010_b70a;
-const NS_MNT_GET_NEXT: u64 = 0x8010_b70b;
-const NS_MNT_GET_PREV: u64 = 0x8010_b70c;
-const NS_GET_ID: u64 = 0x8008_b70d;
 const ENOENT: i64 = -2;
 
 /// An id ioctl's u64 result, or the error
-fn get_id(fd: i64, cmd: u64) -> Result<u64, i64> {
+fn get_id(fd: i64, cmd: Cmd<Out<u64>>) -> Result<u64, i64> {
     let mut id = 0u64;
-    match hk_syscall::sys_ioctl(fd as i32, cmd, (&raw mut id) as u64) {
+    match hk_syscall::sys_ioctl(fd as i32, cmd, &mut id) {
         0 => Ok(id),
         r => Err(r),
     }
@@ -399,9 +405,9 @@ fn get_id(fd: i64, cmd: u64) -> Result<u64, i64> {
 
 /// struct mnt_ns_info (size, nr_mounts, mnt_ns_id) an NS_MNT_GET_*
 /// ioctl fills, with its return
-fn mnt_info(fd: i64, cmd: u64) -> (i64, [u32; 2], u64) {
+fn mnt_info(fd: i64, cmd: Cmd<Out<[u64; 2]>>) -> (i64, [u32; 2], u64) {
     let mut b = [0u64; 2];
-    let r = hk_syscall::sys_ioctl(fd as i32, cmd, b.as_mut_ptr() as u64);
+    let r = hk_syscall::sys_ioctl(fd as i32, cmd, &mut b);
     (r, [b[0] as u32, (b[0] >> 32) as u32], b[1])
 }
 
@@ -521,9 +527,9 @@ fn xlate_child() -> u8 {
     }
     let p = sys_open(&pid_path(b"/proc/", c, b"/ns/pid"), O_RDONLY, 0);
     let uts = sys_open(c"/proc/self/ns/uts", O_RDONLY, 0);
-    let io = |fd: i64, cmd: u64, arg: i64| hk_syscall::sys_ioctl(fd as i32, cmd, arg as u64);
+    let io = |fd: i64, cmd: Cmd<Int>, arg: i64| hk_syscall::sys_ioctl(fd as i32, cmd, arg as u64);
     let me = sys_getpid();
-    let checks: [(i64, u64, i64, i64); 7] = [
+    let checks: [(i64, Cmd<Int>, i64, i64); 7] = [
         (p, NS_GET_PID_IN_PIDNS, c, 1),
         (p, NS_GET_TGID_IN_PIDNS, c, 1),
         (p, NS_GET_PID_FROM_PIDNS, 1, c),

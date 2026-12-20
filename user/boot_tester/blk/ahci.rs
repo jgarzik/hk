@@ -14,9 +14,9 @@
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
-    O_RDONLY, O_RDWR, Stat, Timespec, sys_close, sys_delete_module, sys_finit_module, sys_fsync,
-    sys_ioctl, sys_mkdir, sys_mount, sys_nanosleep, sys_open, sys_pread64, sys_pwrite64,
-    sys_readlink, sys_rmdir, sys_stat, sys_umount2,
+    Deep, O_RDONLY, O_RDWR, Stat, Timespec, cmds, sys_close, sys_delete_module, sys_finit_module,
+    sys_fsync, sys_ioctl_deep, sys_mkdir, sys_mount, sys_nanosleep, sys_open, sys_pread64,
+    sys_pwrite64, sys_readlink, sys_rmdir, sys_stat, sys_umount2,
 };
 
 use crate::harness::{fail_why, pass};
@@ -27,7 +27,12 @@ const DT_LNK: u8 = 10;
 const EAGAIN: i64 = 11;
 const MS_RDONLY: u64 = 1;
 
-const SG_IO: u64 = 0x2285;
+// SAFETY: numbers and arguments as in Linux include/uapi/scsi/sg.h
+cmds! {
+    unsafe {
+        SG_IO = 0x2285 => Deep<SgIoHdr>;
+    }
+}
 const SG_DXFER_NONE: i32 = -1;
 const SG_DXFER_FROM_DEV: i32 = -3;
 
@@ -158,7 +163,9 @@ fn sg_exec(
         timeout: 5000,
         ..Default::default()
     };
-    let r = sys_ioctl(fd, SG_IO, &raw mut hdr as u64);
+    // SAFETY: every address in the header is 0 or that of a live buffer as long
+    // as the header says
+    let r = unsafe { sys_ioctl_deep(fd, SG_IO, &mut hdr) };
     if r != 0 {
         return Err(r);
     }

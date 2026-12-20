@@ -10,13 +10,10 @@ use crate::blk::dsync::pat;
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev};
 use hk_syscall::{
-    MAP_ANONYMOUS, MAP_PRIVATE, O_DIRECT, O_RDONLY, O_RDWR, PROT_READ, PROT_WRITE, Span, sys_close,
-    sys_fsync, sys_ioctl, sys_mmap, sys_munmap, sys_open, sys_pread64, sys_pwrite64,
+    BLKBSZGET, BLKBSZSET, BLKFLSBUF, MAP_ANONYMOUS, MAP_PRIVATE, O_DIRECT, O_RDONLY, O_RDWR,
+    PROT_READ, PROT_WRITE, Span, sys_close, sys_fsync, sys_ioctl, sys_mmap, sys_munmap, sys_open,
+    sys_pread64, sys_pwrite64,
 };
-
-const BLKBSZGET: u64 = 0x8008_1270;
-const BLKBSZSET: u64 = 0x4008_1271;
-const BLKFLSBUF: u64 = 0x1261;
 
 /// A range of vda3 (16 MiB) no other test touches
 const BASE: i64 = (13 << 20) + 262144;
@@ -45,12 +42,12 @@ fn open_dev(d: &BlkDev, flags: u32) -> i64 {
 
 fn bsz(fd: i64) -> i32 {
     let mut v = 0i32;
-    sys_ioctl(fd as i32, BLKBSZGET, &mut v as *mut i32 as u64);
+    sys_ioctl(fd as i32, BLKBSZGET, &mut v);
     v
 }
 
 fn set_bsz(fd: i64, v: i32) -> i64 {
-    sys_ioctl(fd as i32, BLKBSZSET, &v as *const i32 as u64)
+    sys_ioctl(fd as i32, BLKBSZSET, &v)
 }
 
 /// What the range holds after `WRITES`

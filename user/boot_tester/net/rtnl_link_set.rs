@@ -14,7 +14,7 @@
 //!   (netif_set_gso_max_size); a GSO size of MAX_TCP_HEADER or less is
 //!   ERANGE (ifla_policy)
 
-use hk_syscall::{SOCK_DGRAM, sys_close, sys_ioctl, sys_socket};
+use hk_syscall::{Int, SOCK_DGRAM, cmds, sys_close, sys_ioctl, sys_socket};
 
 use crate::harness::T;
 use crate::helpers::host_mode;
@@ -70,7 +70,12 @@ pub fn add_dummy(nl: &mut Nl) -> Option<u32> {
 /// not to a group's; its carrier follows IFLA_CARRIER
 fn address(name: &'static [u8]) -> bool {
     const IFLA_CARRIER: u16 = 33;
-    const SIOCSIFHWADDR: u64 = 0x8924;
+    // SAFETY: numbers and arguments as in Linux include/uapi/linux/sockios.h
+    cmds! {
+        unsafe {
+            SIOCSIFHWADDR = 0x8924 => Int;
+        }
+    }
     const EADDRNOTAVAIL: i64 = -99;
     let mut t = T::new(name);
     let Some(mut nl) = Nl::open() else {

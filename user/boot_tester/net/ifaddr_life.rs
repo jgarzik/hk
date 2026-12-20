@@ -11,7 +11,9 @@
 //!   the subnet route's `RTA_PREFSRC`).
 
 use core::ffi::CStr;
-use hk_syscall::{O_WRONLY, SOCK_DGRAM, sys_close, sys_ioctl, sys_open, sys_socket, sys_write};
+use hk_syscall::{
+    O_WRONLY, SIOCSIFADDR, SOCK_DGRAM, sys_close, sys_ioctl, sys_open, sys_socket, sys_write,
+};
 
 use crate::harness::T;
 use crate::net::nl::*;
@@ -27,7 +29,6 @@ const IFF_UP: u32 = 1 << 0;
 const IFA_BROADCAST: u16 = 4;
 const IFA_CACHEINFO: u16 = 6;
 const IFA_FLAGS: u16 = 8;
-const SIOCSIFADDR: u64 = 0x8916;
 const RT_TABLE_LOCAL: u8 = 255;
 const RTN_BROADCAST: u8 = 3;
 
@@ -317,11 +318,7 @@ fn test_cacheinfo(name: &'static [u8]) -> bool {
         ifr[0..5].copy_from_slice(b"life0");
         ifr[16..18].copy_from_slice(&(u16::from(AF_INET)).to_ne_bytes());
         ifr[20..24].copy_from_slice(&ip_static);
-        t.eq(
-            b"siocsifaddr",
-            sys_ioctl(ioc, SIOCSIFADDR, ifr.as_mut_ptr() as u64),
-            0,
-        );
+        t.eq(b"siocsifaddr", sys_ioctl(ioc, SIOCSIFADDR, &mut ifr), 0);
         let _ = sys_close(ioc as u64);
     }
     if let Some(e) = find_addr(&mut nl, idx, ip_static) {

@@ -3,12 +3,11 @@
 //! intact by default (IP_PMTUDISC_WANT), EMSGSIZE with DF modes;
 //! IP_MTU of a connected socket.
 
-use hk_syscall::{AF_INET, SOCK_DGRAM, sys_ioctl, sys_socket};
+use hk_syscall::{AF_INET, SIOCSIFMTU, SOCK_DGRAM, sys_ioctl, sys_socket};
 
 use crate::harness::T;
 use crate::net::sk::*;
 
-const SIOCSIFMTU: u64 = 0x8922;
 const IP_MTU_DISCOVER: i32 = 10;
 const IP_MTU: i32 = 14;
 const IP_PMTUDISC_DONT: i32 = 0;
@@ -34,7 +33,7 @@ pub fn set_mtu(name: &[u8], mtu: i32) -> i64 {
     ifr[..name.len()].copy_from_slice(name);
     ifr[16..20].copy_from_slice(&mtu.to_ne_bytes());
     let fd = sys_socket(AF_INET, SOCK_DGRAM, 0);
-    let r = sys_ioctl(fd as i32, SIOCSIFMTU, ifr.as_mut_ptr() as u64);
+    let r = sys_ioctl(fd as i32, SIOCSIFMTU, &mut ifr);
     close(fd as i32);
     r
 }

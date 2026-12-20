@@ -3,7 +3,7 @@
 use crate::arch::*;
 use crate::arg::{list_mut, words};
 use crate::buf::{Dst, IoIn, IoOut, Src};
-use crate::cmd::{Cmd, Kind};
+use crate::cmd::{Cmd, Deep, Kind};
 use crate::types::*;
 
 #[inline(always)]
@@ -127,8 +127,20 @@ pub fn sys_fcntl<K: Kind>(fd: i32, cmd: Cmd<K>, arg: K::Arg<'_>) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_ioctl(fd: i32, request: u64, arg: u64) -> i64 {
-    unsafe { syscall!(SYS_IOCTL, fd, request, arg) }
+pub fn sys_ioctl<K: Kind>(fd: i32, cmd: Cmd<K>, arg: K::Arg<'_>) -> i64 {
+    // SAFETY: the argument the command takes (`Cmd::new`)
+    unsafe { syscall!(SYS_IOCTL, fd, cmd.nr(), K::reg(arg)) }
+}
+
+/// ioctl with a structure that points to more memory
+///
+/// # Safety
+/// The memory `arg` points to is as large as `arg` says and stays valid, with
+/// no reference to what the kernel writes, until the kernel is done with it.
+#[inline(always)]
+pub unsafe fn sys_ioctl_deep<T>(fd: i32, cmd: Cmd<Deep<T>>, arg: &mut T) -> i64 {
+    // SAFETY: the caller's
+    unsafe { syscall!(SYS_IOCTL, fd, cmd.nr(), arg) }
 }
 
 /// dup(oldfd)
