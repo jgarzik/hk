@@ -127,8 +127,8 @@ This hard split serves three purposes:
 ### Enforcing the boundary in tree
 
 The versioned `#[repr(C)]` kernel/driver ABI (`kernel/module/drv_abi.rs`,
-`kernel/module/drv_exports.rs`, `kernel/module/drv_extra_exports.rs`) and
-`no_std` driver SDK (`modules/hk_mod/`) separate `kernel/` and `modules/`
+`kernel/module/drv_exports/`) and `no_std` driver SDK (`modules/hk_mod/`)
+separate `kernel/` and `modules/`
 into independent Cargo workspaces with zero crate dependency from `modules/`
 on `hk-kernel`. All hardware and on-disk filesystem drivers—block (`brd`,
 `virtio_blk`, `nvme`), network (`e1000`, `e1000e`, `r8169`,

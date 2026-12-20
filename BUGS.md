@@ -464,7 +464,7 @@ EPERM).
 ## Before user namespaces grant capabilities
 
 **Location**: `task/mod.rs` (`capable`), `fs/dac.rs`, `ns/mod.rs`,
-`fs/mount.rs`, `fs/pnode.rs`, `fs/fhandle.rs`, `net/netlink/rtnetlink.rs`
+`fs/mount/`, `fs/pnode.rs`, `fs/fhandle.rs`, `net/netlink/rtnetlink.rs`
 
 Safe today only because a user namespace grants no capabilities. First:
 - each `capable()` becomes Linux's `ns_capable(<owner>->user_ns)` (or
@@ -609,7 +609,7 @@ hub6, where Linux moves the port (uart_change_port).
 
 ## Mount flag gaps
 
-**Location**: `fs/misc.rs` sys_mount/sys_umount2, `fs/mount.rs`
+**Location**: `fs/misc.rs` sys_mount/sys_umount2, `fs/mount/`
 
 Accepted without effect: MS_SILENT, MS_MANDLOCK, MS_POSIXACL,
 MS_I_VERSION, MS_LAZYTIME. Mount options are
@@ -627,7 +627,7 @@ NS_MNT_GET_INFO's nr_mounts is a walk of its tree under NAMESPACE_SEM
 
 ## nullfs gaps
 
-**Location**: `fs/nullfs.rs`, `fs/mount.rs` init_mount_tree,
+**Location**: `fs/nullfs.rs`, `fs/mount/tree.rs` init_mount_tree,
 `fs/fsstruct.rs` KTHREAD_FS
 
 The nullfs root (Linux 7.0), the kernel threads' private nullfs (7.3)
@@ -961,7 +961,7 @@ QEMU's xHCI hides all of them.
 
 ## Module loading and unloading gaps
 
-**Location**: `kernel/module/loader.rs`, `kernel/module/drv_exports.rs`
+**Location**: `kernel/module/loader.rs`, `kernel/module/drv_exports/`
 
 - A module that needs a symbol of one whose init still runs fails to load
   at once (`find_symbol` sees only live modules: ENOENT). Linux
