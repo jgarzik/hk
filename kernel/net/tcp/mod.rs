@@ -1214,7 +1214,7 @@ impl TcpSock {
                 return;
             };
             // Linux inet_csk_reqsk_queue_is_full, sk_acceptq_is_full
-            (i64::from(qlen) >= i64::from(q.backlog), q.full())
+            (i64::from(qlen) > i64::from(q.backlog), q.full())
         };
         let mut want_cookie = false;
         if (syncookies == 2 || reqq_full) && isn == 0 {

@@ -243,8 +243,8 @@ fn test_syncookie() {
         b"TCPReqQFullDoCookies",
     ];
     let before = names.map(tcpext);
-    let (l, pl) = listener(1);
-    // One request fills the SYN queue of backlog 1
+    let (l, pl) = listener(0);
+    // One request fills the SYN queue of backlog 0
     t.eq(b"syn", peer.send_full((P1, pl), Y, 0, SYN, &[], &[]), 40);
     let (f, _, _) = got(peer.next_from_to(pl, P1, 1000));
     t.eq(b"syn-ack", f, i64::from(SYN | ACK));
