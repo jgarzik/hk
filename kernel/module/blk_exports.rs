@@ -76,19 +76,10 @@ fn bh_into_raw(bh: BhRef) -> *mut HkBh {
 // ============================================================================
 
 /// Allocate a sleeping kernel mutex (`sync::Mutex<()>`).
-/// Distinct `class_id` values map to distinct lockdep classes.
+/// `class_key` is a per-site lockdep class key hashed by the calling module.
 #[unsafe(no_mangle)]
-pub extern "C" fn hk_sleep_mutex_new(class_id: u32) -> *mut HkSleepMutex {
-    let m = match class_id & 7 {
-        0 => SleepMutex::new(()),
-        1 => SleepMutex::new(()),
-        2 => SleepMutex::new(()),
-        3 => SleepMutex::new(()),
-        4 => SleepMutex::new(()),
-        5 => SleepMutex::new(()),
-        6 => SleepMutex::new(()),
-        _ => SleepMutex::new(()),
-    };
+pub extern "C" fn hk_sleep_mutex_new(class_key: u64) -> *mut HkSleepMutex {
+    let m = SleepMutex::new_with_class((), crate::sync::lockdep::Class::from_module(class_key));
     match crate::util::kalloc::try_box(m) {
         Ok(b) => Box::into_raw(b).cast::<HkSleepMutex>(),
         Err(_) => core::ptr::null_mut(),
@@ -135,19 +126,10 @@ pub unsafe extern "C" fn hk_sleep_mutex_free(m: *mut HkSleepMutex) {
 export_symbol!(hk_sleep_mutex_free);
 
 /// Allocate a kernel spinlock (`sync::spin::Mutex<()>`, tracked by lockdep).
-/// Distinct `class_id` values map to distinct lockdep classes.
+/// `class_key` is a per-site lockdep class key hashed by the calling module.
 #[unsafe(no_mangle)]
-pub extern "C" fn hk_spin_lock_new(class_id: u32) -> *mut HkSpinLock {
-    let m = match class_id & 7 {
-        0 => SpinMutex::new(()),
-        1 => SpinMutex::new(()),
-        2 => SpinMutex::new(()),
-        3 => SpinMutex::new(()),
-        4 => SpinMutex::new(()),
-        5 => SpinMutex::new(()),
-        6 => SpinMutex::new(()),
-        _ => SpinMutex::new(()),
-    };
+pub extern "C" fn hk_spin_lock_new(class_key: u64) -> *mut HkSpinLock {
+    let m = SpinMutex::new_with_class((), crate::sync::lockdep::Class::from_module(class_key));
     match crate::util::kalloc::try_box(m) {
         Ok(b) => Box::into_raw(b).cast::<HkSpinLock>(),
         Err(_) => core::ptr::null_mut(),

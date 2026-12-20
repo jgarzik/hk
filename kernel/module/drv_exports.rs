@@ -253,18 +253,10 @@ export_symbol!(hk_module_put);
 // ============================================================================
 
 /// Allocate a kernel IRQ-safe spinlock (`IrqSpinlock<()>`).
+/// `class_key` is a per-site lockdep class key hashed by the calling module.
 #[unsafe(no_mangle)]
-pub extern "C" fn hk_irq_lock_new(class_id: u32) -> *mut HkIrqSpinLock {
-    let l = match class_id & 7 {
-        0 => IrqSpinlock::new(()),
-        1 => IrqSpinlock::new(()),
-        2 => IrqSpinlock::new(()),
-        3 => IrqSpinlock::new(()),
-        4 => IrqSpinlock::new(()),
-        5 => IrqSpinlock::new(()),
-        6 => IrqSpinlock::new(()),
-        _ => IrqSpinlock::new(()),
-    };
+pub extern "C" fn hk_irq_lock_new(class_key: u64) -> *mut HkIrqSpinLock {
+    let l = IrqSpinlock::new_with_class((), crate::sync::lockdep::Class::from_module(class_key));
     match try_box(l) {
         Ok(b) => Box::into_raw(b).cast::<HkIrqSpinLock>(),
         Err(_) => core::ptr::null_mut(),
@@ -308,18 +300,10 @@ pub unsafe extern "C" fn hk_irq_lock_free(l: *mut HkIrqSpinLock) {
 export_symbol!(hk_irq_lock_free);
 
 /// Allocate a sleeping reader/writer semaphore (`RwSem<()>`).
+/// `class_key` is a per-site lockdep class key hashed by the calling module.
 #[unsafe(no_mangle)]
-pub extern "C" fn hk_rwsem_new(class_id: u32) -> *mut HkRwSem {
-    let r = match class_id & 7 {
-        0 => RwSem::new(()),
-        1 => RwSem::new(()),
-        2 => RwSem::new(()),
-        3 => RwSem::new(()),
-        4 => RwSem::new(()),
-        5 => RwSem::new(()),
-        6 => RwSem::new(()),
-        _ => RwSem::new(()),
-    };
+pub extern "C" fn hk_rwsem_new(class_key: u64) -> *mut HkRwSem {
+    let r = RwSem::new_with_class((), crate::sync::lockdep::Class::from_module(class_key));
     match try_box(r) {
         Ok(b) => Box::into_raw(b).cast::<HkRwSem>(),
         Err(_) => core::ptr::null_mut(),

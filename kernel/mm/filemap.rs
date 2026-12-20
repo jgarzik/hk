@@ -226,7 +226,6 @@ pub struct AddressSpace {
 }
 
 impl AddressSpace {
-    #[track_caller]
     pub fn new() -> Self {
         Self {
             i_pages: Mutex::new(XArray::new()),

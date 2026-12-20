@@ -729,7 +729,10 @@ pub mod imp {
             ports: SpinLock::try_new(Vec::new(), 1)?,
             port_data: SpinLock::try_new(Vec::new(), 1)?,
             disconnecting: AtomicBool::new(false),
-            state: SleepMutex::try_new(HubState { children }, 1)?,
+            // Key each hub's state mutex by USB topology tier (0 = root hub,
+            // 1+ = external hubs) so parent-hub scan probing a child hub does
+            // not alias with child-hub teardown under its interface device lock.
+            state: SleepMutex::try_new(HubState { children }, u32::from(hub_node.topo.tier))?,
             work: SpinLock::try_new(None, 1)?,
             int_urb: SpinLock::try_new(None, 1)?,
         })?;

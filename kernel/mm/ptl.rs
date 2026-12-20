@@ -68,7 +68,7 @@ pub fn table_lock(table: u64) -> PteLock {
     #[cfg(feature = "lockdep")]
     crate::sync::lockdep::acquire(
         core::ptr::from_ref(word) as usize,
-        class(),
+        crate::sync::lockdep::Class::Kernel(class()),
         core::panic::Location::caller(),
         true,
     );

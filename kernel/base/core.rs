@@ -159,6 +159,11 @@ static DEVICES_LIST: SpinMutex<crate::util::list::ArcList<DevKset>> =
 pub struct Device {
     name: RwLock<Arc<str>>,
     parent: Option<Arc<Device>>,
+    /// Depth in the device hierarchy (0 for root devices), used to give
+    /// `Device.lock` a per-bus/class/depth lockdep class so parent->child
+    /// locking across subsystem locks (RTNL, Disk.open_mutex, USB/SCSI)
+    /// does not alias into a single class.
+    depth: u8,
     pub bus: Option<&'static BusType>,
     pub class: Option<&'static Class>,
     pub devt: Option<DevId>,
@@ -547,9 +552,33 @@ impl Device {
 /// Create and register a device (Linux device_create)
 pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
     let attrs_dyn = info.attrs_dyn;
+    let depth = info.parent.map_or(0, |p| p.depth.saturating_add(1));
+    let lock_key = {
+        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(depth);
+        if let Some(b) = info.bus {
+            for &byte in b.name.as_bytes() {
+                h = (h ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        h = (h ^ 0xff).wrapping_mul(0x100_0000_01b3);
+        if let Some(c) = info.class {
+            for &byte in c.name.as_bytes() {
+                h = (h ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        h = (h ^ 0xfe).wrapping_mul(0x100_0000_01b3);
+        let dt = info.devtype.or(info.devtype_owned.as_deref());
+        if let Some(dt) = dt {
+            for &byte in dt.as_bytes() {
+                h = (h ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        h
+    };
     let d = try_arc_cyclic(|me| Device {
         name: RwLock::new(Arc::from(info.name.as_str())),
         parent: info.parent.cloned(),
+        depth,
         bus: info.bus,
         class: info.class,
         devt: info.devt,
@@ -562,7 +591,10 @@ pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
         ns: AtomicU64::new(info.ns),
         dir: info.dir,
         kobj: Once::new(),
-        lock: Mutex::new(false),
+        lock: Mutex::new_with_class(
+            false,
+            crate::sync::lockdep::Class::from_named("dev", lock_key),
+        ),
         added: SpinMutex::new(Added::default()),
         driver: RwLock::new(None),
         bound: SpinMutex::new(None),

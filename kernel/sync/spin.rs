@@ -15,8 +15,7 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 
-#[cfg(feature = "lockdep")]
-use core::panic::Location;
+use super::lockdep::Class;
 
 #[cfg(not(test))]
 use crate::arch::{preempt_disable, preempt_enable};
@@ -27,20 +26,9 @@ fn preempt_disable() {}
 #[cfg(test)]
 fn preempt_enable() {}
 
-/// Lock class: where the lock was created (lockdep builds; nothing
-/// otherwise)
-#[cfg(feature = "lockdep")]
-type Class = &'static Location<'static>;
-#[cfg(not(feature = "lockdep"))]
-#[derive(Clone, Copy)]
-struct Class;
-
 #[track_caller]
 const fn class() -> Class {
-    #[cfg(feature = "lockdep")]
-    return Location::caller();
-    #[cfg(not(feature = "lockdep"))]
-    Class
+    Class::caller()
 }
 
 /// Before taking lock `id` of `class`: preemption off, then lockdep
@@ -51,7 +39,7 @@ const fn class() -> Class {
 fn enter(id: usize, class: Class, check: bool) {
     preempt_disable();
     #[cfg(feature = "lockdep")]
-    super::lockdep::acquire(id, class, Location::caller(), check);
+    super::lockdep::acquire(id, class, core::panic::Location::caller(), check);
 }
 
 /// After releasing lock `id` (or failing to take it)
@@ -118,6 +106,15 @@ impl<T> Mutex<T> {
     pub const fn new(v: T) -> Self {
         Self {
             class: class(),
+            lock: super::qspinlock::QSpinLock::new(),
+            data: core::cell::UnsafeCell::new(v),
+        }
+    }
+
+    /// Create a spin mutex with an explicit lockdep class (for `.ko` FFI).
+    pub const fn new_with_class(v: T, class: Class) -> Self {
+        Self {
+            class,
             lock: super::qspinlock::QSpinLock::new(),
             data: core::cell::UnsafeCell::new(v),
         }

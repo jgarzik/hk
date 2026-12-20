@@ -1065,6 +1065,9 @@ pub struct Task {
     /// The rest, under TASKLIST (None only for the boot task, which
     /// is never in the table)
     inner: TableCell<Option<TaskInner>>,
+    /// Per-task lockdep held sleeping-lock stack (zero-sized without `lockdep`)
+    #[cfg_attr(not(feature = "lockdep"), expect(dead_code))]
+    pub(crate) lockdep_sleep: crate::sync::lockdep::SleepStack,
 }
 
 crate::rcu_head!(Task, rcu);
@@ -1778,6 +1781,7 @@ impl Task {
             thread_pid: crate::sync::rcu::RcuLockedArc::new(ids.thread_pid),
             ptrace: AtomicU32::new(0),
             inner: TableCell::new(Some(inner)),
+            lockdep_sleep: crate::sync::lockdep::SleepStack::new(),
         }
     }
 
@@ -1856,6 +1860,7 @@ impl Task {
             thread_pid: crate::sync::rcu::RcuLockedArc::none(),
             ptrace: AtomicU32::new(0),
             inner: TableCell::new(None),
+            lockdep_sleep: crate::sync::lockdep::SleepStack::new(),
         }
     }
 

@@ -31,9 +31,21 @@ use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 
 use crate::net::skb::{SkBuff, SkbHead};
+use crate::sync::lockdep::{self, Class};
 use crate::sync::spin::{Mutex, MutexGuard};
 use crate::sync::waitqueue::{Relock, WaitQueue};
 use crate::util::scope::ScopeGuard;
+
+/// Construct `SockLock`'s internal spinlock `slock` with a dedicated
+/// lockdep class distinct from the sleeping owner class.
+fn new_slock() -> Mutex<Slock> {
+    Mutex::new(Slock {
+        owned: false,
+        backlog: SkbHead::new(),
+        len: 0,
+        deferred: 0,
+    })
+}
 
 /// What a protocol does when its socket is released
 pub trait SockHooks<T> {
@@ -66,6 +78,8 @@ struct Slock {
 /// `SockGuard` that set `owned`) or by a holder of `slock` that saw
 /// `owned` false (a `BhGuard`'s `get`).
 pub struct SockLock<T> {
+    /// Lockdep class of the sleeping owner level (caller of `SockLock::new`).
+    class: Class,
     slock: Mutex<Slock>,
     /// Lockers waiting for the owner (Linux sk_lock.wq)
     wq: WaitQueue,
@@ -79,27 +93,29 @@ unsafe impl<T: Send> Send for SockLock<T> {}
 unsafe impl<T: Send> Sync for SockLock<T> {}
 
 impl<T> SockLock<T> {
-    /// An unowned lock; `slock`'s lockdep class is the caller's
-    /// location
+    /// An unowned lock; owner's lockdep class is the caller's location.
     #[track_caller]
     pub fn new(v: T) -> Self {
         Self {
-            slock: Mutex::new(Slock {
-                owned: false,
-                backlog: SkbHead::new(),
-                len: 0,
-                deferred: 0,
-            }),
+            class: Class::caller(),
+            slock: new_slock(),
             wq: WaitQueue::new(),
             data: UnsafeCell::new(v),
         }
+    }
+
+    fn owner_id(&self) -> usize {
+        core::ptr::from_ref(self).cast::<u8>() as usize
     }
 
     /// Become the owner (Linux lock_sock): sleep while another owns it
     #[track_caller]
     pub fn lock<'a, H: SockHooks<T>>(&'a self, hooks: &'a H) -> SockGuard<'a, T, H> {
         crate::sync::might_sleep();
+        let at = core::panic::Location::caller();
+        lockdep::sleep_check(self.owner_id(), self.class, 0, at);
         self.acquire();
+        lockdep::sleep_push(self.owner_id(), self.class, 0, at);
         SockGuard {
             lock: self,
             hooks,
@@ -171,6 +187,7 @@ impl<T> SockLock<T> {
         s.owned = false;
         self.wq.wake_one();
         drop(s);
+        lockdep::sleep_release(self.owner_id());
     }
 
     /// Take `slock` (Linux bh_lock_sock)
@@ -215,14 +232,20 @@ impl<T, H: SockHooks<T>> SockGuard<'_, T, H> {
 impl<T, H: SockHooks<T>> Relock for SockGuard<'_, T, H> {
     /// Release, run `f` (a sleep), become the owner again (Linux
     /// sk_wait_event's release_sock / lock_sock)
+    #[track_caller]
     fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
         let lock = self.lock;
+        let at = core::panic::Location::caller();
         // SAFETY: this guard owns the lock (`&mut self`: no borrow of the
         // data); `relock` owns it again before the guard is used
         unsafe { lock.release(self.hooks) };
         // Owned again however `f` ends, unwinding included (host tests
         // unwind), so the guard never releases twice
-        let relock = ScopeGuard::new(|()| lock.acquire());
+        let relock = ScopeGuard::new(|()| {
+            lockdep::sleep_check(lock.owner_id(), lock.class, 0, at);
+            lock.acquire();
+            lockdep::sleep_push(lock.owner_id(), lock.class, 0, at);
+        });
         let r = f();
         drop(relock);
         r

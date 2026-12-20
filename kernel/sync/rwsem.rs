@@ -34,11 +34,12 @@
 //! pairs serve callers that lock and unlock in different scopes.
 
 use core::cell::UnsafeCell;
-use core::marker::PhantomPinned;
+use core::marker::{PhantomData, PhantomPinned};
 use core::ops::{Deref, DerefMut};
 use core::pin::{Pin, pin};
 use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
+use super::lockdep::{self, Class};
 use super::sched::{
     WakeQ, can_sleep, current_rt, get_ticks, schedule, set_current_state, signal_pending_state,
     waiter_ref, waiter_task,
@@ -174,6 +175,12 @@ fn is_first(l: &WaitList, w: &Waiter) -> bool {
     l.front() == Some(&raw const *w)
 }
 
+/// Construct `RwSem`'s internal leaf wait-list spinlock with its own
+/// dedicated lockdep class (never colliding with the owning `RwSem`'s class).
+const fn new_wait() -> spin::Mutex<WaitList> {
+    spin::Mutex::new(List::new())
+}
+
 /// Sleeping reader/writer lock over a `T`
 ///
 /// # Invariants
@@ -183,6 +190,7 @@ fn is_first(l: &WaitList, w: &Waiter) -> bool {
 /// the wait lock (Linux keeps the same rules). A reader's bias may sit
 /// in the count for a moment while it fails: it then takes it out.
 pub struct RwSem<T: ?Sized = ()> {
+    class: Class,
     count: AtomicI64,
     wait: spin::Mutex<WaitList>,
     data: UnsafeCell<T>,
@@ -202,19 +210,33 @@ impl<T: Default> Default for RwSem<T> {
 }
 
 impl<T> RwSem<T> {
-    /// New unlocked semaphore guarding `v`; its wait lock's lockdep
-    /// class is the caller's location
+    /// New unlocked semaphore guarding `v`; its lockdep class is the
+    /// caller's location.
     #[track_caller]
     pub const fn new(v: T) -> Self {
         Self {
+            class: Class::caller(),
             count: AtomicI64::new(0),
-            wait: spin::Mutex::new(List::new()),
+            wait: new_wait(),
+            data: UnsafeCell::new(v),
+        }
+    }
+
+    /// New unlocked semaphore with an explicit lockdep class (`.ko` FFI).
+    pub const fn new_with_class(v: T, class: Class) -> Self {
+        Self {
+            class,
+            count: AtomicI64::new(0),
+            wait: new_wait(),
             data: UnsafeCell::new(v),
         }
     }
 }
 
 impl<T: ?Sized> RwSem<T> {
+    fn addr(&self) -> usize {
+        core::ptr::from_ref(self).cast::<u8>() as usize
+    }
     /// Add `v` to the count (Linux atomic_long_add_return); the new count
     fn add(&self, v: i64, o: Ordering) -> i64 {
         self.count.fetch_add(v, o).wrapping_add(v)
@@ -596,8 +618,18 @@ impl<T: ?Sized> RwSem<T> {
     /// Shared acquire (Linux down_read)
     #[track_caller]
     pub fn down_read(&self) {
+        self.down_read_nested(0);
+    }
+
+    /// Shared acquire with an explicit lockdep nesting subclass
+    /// (Linux `down_read_nested`).
+    #[track_caller]
+    pub fn down_read_nested(&self, subclass: u8) {
         might_sleep();
+        let at = core::panic::Location::caller();
+        lockdep::sleep_check(self.addr(), self.class, subclass, at);
         let _ = self.lock_read(SleepState::Uninterruptible);
+        lockdep::sleep_push(self.addr(), self.class, subclass, at);
     }
 
     /// Release a shared hold (Linux up_read): the last reader wakes the
@@ -606,6 +638,7 @@ impl<T: ?Sized> RwSem<T> {
     /// # Safety
     /// The caller must hold the semaphore shared.
     pub unsafe fn up_read(&self) {
+        lockdep::sleep_release(self.addr());
         let c = self.add(-READER_BIAS, Ordering::Release);
         if c & (LOCK_MASK | WAITERS) == WAITERS {
             self.wake();
@@ -615,8 +648,18 @@ impl<T: ?Sized> RwSem<T> {
     /// Exclusive acquire (Linux down_write)
     #[track_caller]
     pub fn down_write(&self) {
+        self.down_write_nested(0);
+    }
+
+    /// Exclusive acquire with an explicit lockdep nesting subclass
+    /// (Linux `down_write_nested`).
+    #[track_caller]
+    pub fn down_write_nested(&self, subclass: u8) {
         might_sleep();
+        let at = core::panic::Location::caller();
+        lockdep::sleep_check(self.addr(), self.class, subclass, at);
         let _ = self.lock_write(SleepState::Uninterruptible);
+        lockdep::sleep_push(self.addr(), self.class, subclass, at);
     }
 
     /// Release an exclusive hold (Linux up_write): wake the front waiter
@@ -624,6 +667,7 @@ impl<T: ?Sized> RwSem<T> {
     /// # Safety
     /// The caller must hold the semaphore exclusively.
     pub unsafe fn up_write(&self) {
+        lockdep::sleep_release(self.addr());
         let old = self.count.fetch_sub(WRITER_LOCKED, Ordering::Release);
         if old & WAITERS != 0 {
             self.wake();
@@ -633,15 +677,43 @@ impl<T: ?Sized> RwSem<T> {
     /// Shared hold (Linux down_read)
     #[track_caller]
     pub fn read(&self) -> RwSemReadGuard<'_, T> {
-        self.down_read();
-        RwSemReadGuard { s: self }
+        self.down_read_nested(0);
+        RwSemReadGuard {
+            s: self,
+            _not_send: PhantomData,
+        }
+    }
+
+    /// Shared hold with an explicit lockdep nesting subclass
+    /// (Linux `down_read_nested`).
+    #[track_caller]
+    pub fn read_nested(&self, subclass: u8) -> RwSemReadGuard<'_, T> {
+        self.down_read_nested(subclass);
+        RwSemReadGuard {
+            s: self,
+            _not_send: PhantomData,
+        }
     }
 
     /// Exclusive hold (Linux down_write)
     #[track_caller]
     pub fn write(&self) -> RwSemWriteGuard<'_, T> {
-        self.down_write();
-        RwSemWriteGuard { s: self }
+        self.down_write_nested(0);
+        RwSemWriteGuard {
+            s: self,
+            _not_send: PhantomData,
+        }
+    }
+
+    /// Exclusive hold with an explicit lockdep nesting subclass
+    /// (Linux `down_write_nested`).
+    #[track_caller]
+    pub fn write_nested(&self, subclass: u8) -> RwSemWriteGuard<'_, T> {
+        self.down_write_nested(subclass);
+        RwSemWriteGuard {
+            s: self,
+            _not_send: PhantomData,
+        }
     }
 
     /// Shared hold, or EINTR once SIGKILL is pending (Linux
@@ -649,8 +721,14 @@ impl<T: ?Sized> RwSem<T> {
     #[track_caller]
     pub fn read_killable(&self) -> Result<RwSemReadGuard<'_, T>, KernelError> {
         might_sleep();
+        let at = core::panic::Location::caller();
+        lockdep::sleep_check(self.addr(), self.class, 0, at);
         self.lock_read(SleepState::Killable)?;
-        Ok(RwSemReadGuard { s: self })
+        lockdep::sleep_push(self.addr(), self.class, 0, at);
+        Ok(RwSemReadGuard {
+            s: self,
+            _not_send: PhantomData,
+        })
     }
 
     /// Exclusive hold, or EINTR once SIGKILL is pending (Linux
@@ -658,8 +736,14 @@ impl<T: ?Sized> RwSem<T> {
     #[track_caller]
     pub fn write_killable(&self) -> Result<RwSemWriteGuard<'_, T>, KernelError> {
         might_sleep();
+        let at = core::panic::Location::caller();
+        lockdep::sleep_check(self.addr(), self.class, 0, at);
         self.lock_write(SleepState::Killable)?;
-        Ok(RwSemWriteGuard { s: self })
+        lockdep::sleep_push(self.addr(), self.class, 0, at);
+        Ok(RwSemWriteGuard {
+            s: self,
+            _not_send: PhantomData,
+        })
     }
 
     /// Shared hold, or EINTR once a signal is pending (Linux
@@ -667,8 +751,14 @@ impl<T: ?Sized> RwSem<T> {
     #[track_caller]
     pub fn read_interruptible(&self) -> Result<RwSemReadGuard<'_, T>, KernelError> {
         might_sleep();
+        let at = core::panic::Location::caller();
+        lockdep::sleep_check(self.addr(), self.class, 0, at);
         self.lock_read(SleepState::Interruptible)?;
-        Ok(RwSemReadGuard { s: self })
+        lockdep::sleep_push(self.addr(), self.class, 0, at);
+        Ok(RwSemReadGuard {
+            s: self,
+            _not_send: PhantomData,
+        })
     }
 
     /// Exclusive hold, or EINTR once a signal is pending (Linux
@@ -676,20 +766,40 @@ impl<T: ?Sized> RwSem<T> {
     #[track_caller]
     pub fn write_interruptible(&self) -> Result<RwSemWriteGuard<'_, T>, KernelError> {
         might_sleep();
+        let at = core::panic::Location::caller();
+        lockdep::sleep_check(self.addr(), self.class, 0, at);
         self.lock_write(SleepState::Interruptible)?;
-        Ok(RwSemWriteGuard { s: self })
+        lockdep::sleep_push(self.addr(), self.class, 0, at);
+        Ok(RwSemWriteGuard {
+            s: self,
+            _not_send: PhantomData,
+        })
     }
 
     /// Shared hold if no writer holds or waits and nobody queues,
     /// without sleeping (Linux down_read_trylock)
+    #[track_caller]
     pub fn try_read(&self) -> Option<RwSemReadGuard<'_, T>> {
-        self.read_trylock().then(|| RwSemReadGuard { s: self })
+        self.read_trylock().then(|| {
+            lockdep::sleep_push(self.addr(), self.class, 0, core::panic::Location::caller());
+            RwSemReadGuard {
+                s: self,
+                _not_send: PhantomData,
+            }
+        })
     }
 
     /// Exclusive hold if free and nobody queues, without sleeping (Linux
     /// down_write_trylock)
+    #[track_caller]
     pub fn try_write(&self) -> Option<RwSemWriteGuard<'_, T>> {
-        self.write_trylock().then(|| RwSemWriteGuard { s: self })
+        self.write_trylock().then(|| {
+            lockdep::sleep_push(self.addr(), self.class, 0, core::panic::Location::caller());
+            RwSemWriteGuard {
+                s: self,
+                _not_send: PhantomData,
+            }
+        })
     }
 
     /// The data, through exclusive ownership (no locking)
@@ -704,10 +814,15 @@ impl<T: ?Sized> RwSem<T> {
     }
 }
 
-/// A shared hold of a `RwSem`, released on drop
+/// A shared hold of a `RwSem`, released on drop. `!Send` so the acquiring
+/// task always releases its own hold.
 pub struct RwSemReadGuard<'a, T: ?Sized> {
     s: &'a RwSem<T>,
+    _not_send: PhantomData<*const ()>,
 }
+
+// SAFETY: sharing the guard shares `&T`: Sync only for T: Sync.
+unsafe impl<T: ?Sized + Sync> Sync for RwSemReadGuard<'_, T> {}
 
 impl<T: ?Sized> Deref for RwSemReadGuard<'_, T> {
     type Target = T;
@@ -724,10 +839,15 @@ impl<T: ?Sized> Drop for RwSemReadGuard<'_, T> {
     }
 }
 
-/// The exclusive hold of a `RwSem`, released on drop
+/// The exclusive hold of a `RwSem`, released on drop. `!Send` so the
+/// acquiring task always releases its own hold.
 pub struct RwSemWriteGuard<'a, T: ?Sized> {
     s: &'a RwSem<T>,
+    _not_send: PhantomData<*const ()>,
 }
+
+// SAFETY: sharing the guard shares `&T`: Sync only for T: Sync.
+unsafe impl<T: ?Sized + Sync> Sync for RwSemWriteGuard<'_, T> {}
 
 impl<T: ?Sized> Deref for RwSemWriteGuard<'_, T> {
     type Target = T;
@@ -761,7 +881,10 @@ impl<T: ?Sized> RwSem<T> {
     /// The caller holds the semaphore exclusively through a leaked guard
     /// and hands that hold to the one returned.
     pub unsafe fn write_held(&self) -> RwSemWriteGuard<'_, T> {
-        RwSemWriteGuard { s: self }
+        RwSemWriteGuard {
+            s: self,
+            _not_send: PhantomData,
+        }
     }
 }
 
