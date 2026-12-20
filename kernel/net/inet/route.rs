@@ -12,7 +12,7 @@
 //! cache, there is no cached route to expire (Linux rt_genid).
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use crate::mm::page_alloc::Gfp;
@@ -28,11 +28,13 @@ use crate::sync::rcu::RcuHead;
 use crate::util::error::KernelError;
 use crate::util::rcuhlist::{HNode, RcuHList};
 
-/// An output route (Linux struct rtable)
+/// An output route (Linux struct rtable), for the call that looked it
+/// up: it holds its device, whose unregistration waits for it, so
+/// whatever outlives the call keeps a [`HeldRt`] instead
 #[derive(Clone)]
-pub struct Rtable {
+pub struct Rtable<D = Arc<NetDevice>, F = Arc<FibEntry>> {
     /// Output device (`lo` for local destinations)
-    pub dev: Arc<NetDevice>,
+    pub dev: D,
     /// Local, broadcast, multicast or unicast
     pub rtype: RouteType,
     /// Source address to use (may be unspecified if no address exists)
@@ -51,7 +53,7 @@ pub struct Rtable {
     pub mtu_locked: bool,
     /// The route it came from (Linux the fib_info its nexthop is in),
     /// for a unicast route out of the FIB
-    pub fi: Option<Arc<FibEntry>>,
+    pub fi: Option<F>,
     /// Exception table of the selected nexthop (PMTU)
     pub nh_exceptions: Option<Arc<NhExceptions>>,
 }
@@ -77,6 +79,83 @@ impl Rtable {
     /// Next hop to resolve on the link
     pub fn nexthop(&self) -> Ipv4Addr {
         self.gateway.unwrap_or(self.daddr)
+    }
+
+    /// The route to keep past this call (Linux dst_hold)
+    pub fn hold(&self) -> HeldRt {
+        let dev = HeldDev {
+            dev: Arc::downgrade(&self.dev),
+            genid: self.dev.in_dev().genid(),
+        };
+        // Linux __mkroute_output: no fib_info for a broadcast, nor for
+        // a multicast by a route that is not a multicast one
+        let cached = |f: &&Arc<FibEntry>| match self.rtype {
+            RouteType::Broadcast => false,
+            RouteType::Multicast => f.dst_len >= 4,
+            _ => true,
+        };
+        let fi = self.fi.as_ref().filter(cached).map(Arc::downgrade);
+        HeldRt(self.with(dev, fi))
+    }
+}
+
+impl<D, F> Rtable<D, F> {
+    /// This route with its references replaced
+    fn with<D2, F2>(&self, dev: D2, fi: Option<F2>) -> Rtable<D2, F2> {
+        Rtable {
+            dev,
+            rtype: self.rtype,
+            saddr: self.saddr,
+            daddr: self.daddr,
+            gateway: self.gateway,
+            table: self.table,
+            mtu: self.mtu,
+            mtu_locked: self.mtu_locked,
+            fi,
+            nh_exceptions: self.nh_exceptions.clone(),
+        }
+    }
+}
+
+/// A held route's device, as it was registered then
+struct HeldDev {
+    dev: Weak<NetDevice>,
+    /// `InDevice::genid` at that time
+    genid: u32,
+}
+
+/// A route kept for as long as user space or a queue likes (Linux a dst
+/// with a reference: inet->cork.base.dst, skb->_skb_refdst). It holds
+/// neither its device nor its route (whose nexthops hold theirs), so it
+/// keeps no device from going. Linux's dst has its device replaced by
+/// blackhole_netdev when that is unregistered or moved away
+/// (rt_flush_dev) and when its route is freed (dst_dev_put), each of
+/// which visits the routes; here the holder finds out as it uses the
+/// route ([`HeldRt::get`]). Linux shares a fib_info between like routes,
+/// so there the route lasts until the last of them is gone.
+pub struct HeldRt(Rtable<HeldDev, Weak<FibEntry>>);
+
+impl HeldRt {
+    /// Destination (or first hop) it was looked up for
+    pub fn daddr(&self) -> Ipv4Addr {
+        self.0.daddr
+    }
+
+    /// The route, to send a packet of `net` by now; None once its device
+    /// or route is gone: the packet is dropped, which its sender is not
+    /// told (Linux dst_discard_out, blackhole_netdev_xmit)
+    pub fn get(&self, net: &NetNamespace) -> Option<Rtable> {
+        let h = &self.0.dev;
+        let dev = h.dev.upgrade()?;
+        let i = dev.in_dev();
+        if !i.is_on() || i.genid() != h.genid || !dev.net_is(net) {
+            return None;
+        }
+        let fi = match &self.0.fi {
+            Some(f) => Some(f.upgrade()?),
+            None => None,
+        };
+        Some(self.0.with(dev, fi))
     }
 }
 

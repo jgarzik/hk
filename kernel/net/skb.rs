@@ -94,7 +94,7 @@ pub struct SkBuff {
     pub ip_forwarded: bool,
     /// The route out of lo we pass it on by: it comes back with it
     /// (Linux: its dst, which lo leaves on the skb)
-    pub ip_dst: Option<Arc<crate::net::inet::route::Rtable>>,
+    pub ip_dst: Option<Arc<crate::net::inet::route::HeldRt>>,
     /// Received IP header TTL and TOS (for IP_RECVTTL / IP_RECVTOS)
     pub ip_ttl: u8,
     pub ip_tos: u8,

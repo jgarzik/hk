@@ -110,6 +110,8 @@ struct Dgram {
     gso: u16,
     mark: u32,
     priority: u32,
+    /// The MTU it is made for (Linux cork->fragsize)
+    fragsize: usize,
     /// Built by MSG_MORE or UDP_CORK sends
     corked: bool,
 }
@@ -121,7 +123,7 @@ struct Dgram {
 /// socket's when it is sent, as Linux udp_send_skb and __ip_make_skb
 /// read them.
 struct Cork {
-    rt: route::Rtable,
+    rt: route::HeldRt,
     dport: u16,
     /// Linux cork->tos (the socket's or the IP_TOS cmsg's)
     tos: u8,
@@ -408,6 +410,24 @@ impl UdpSock {
         }
     }
 
+    /// May `len` bytes go out as `d` says (Linux udp_send_skb's checks
+    /// of a GSO datagram)?
+    fn gso_ok(&self, d: &Dgram, len: usize) -> Result<(), KernelError> {
+        let gso = usize::from(d.gso);
+        if gso == 0 {
+            return Ok(());
+        }
+        let hlen = ipv4::IP_HLEN_MIN + UDP_HLEN;
+        if hlen + len.min(gso) > d.fragsize {
+            return Err(KernelError::MessageTooLong);
+        }
+        // Segments need their checksums
+        if len > gso * UDP_MAX_SEGMENTS || self.sk.flag(sf::NO_CHECK) {
+            return Err(KernelError::InvalidArgument);
+        }
+        Ok(())
+    }
+
     /// Send `data` as a datagram, or with `gso` as datagrams of `gso`
     /// bytes in one GSO skb (Linux udp_send_skb), counting it once; EMSGSIZE
     /// past the MTU also queued with IP_RECVERR (Linux __ip_append_data)
@@ -418,20 +438,7 @@ impl UdpSock {
         data: &[u8],
         p: IpParams,
     ) -> Result<(), KernelError> {
-        let gso = usize::from(d.gso);
-        if gso != 0 {
-            let hlen = ipv4::IP_HLEN_MIN + UDP_HLEN;
-            if hlen + data.len().min(gso) > p.mtu(rt) {
-                return Err(KernelError::MessageTooLong);
-            }
-            if data.len() > gso * UDP_MAX_SEGMENTS {
-                return Err(KernelError::InvalidArgument);
-            }
-            // Linux udp_send_skb: segments need their checksums
-            if self.sk.flag(sf::NO_CHECK) {
-                return Err(KernelError::InvalidArgument);
-            }
-        }
+        self.gso_ok(&d, data.len())?;
         let mib = &self.sk.net.mib;
         let r = self.xmit(rt, d, data, p);
         match r {
@@ -486,7 +493,7 @@ impl UdpSock {
         };
         let max = if now.may_frag() { 0xffff } else { mtu };
         if c.len + ulen > max - ipv4::IP_HLEN_MIN {
-            let daddr = c.rt.daddr;
+            let daddr = c.rt.daddr();
             self.flush(g);
             let e = KernelError::MessageTooLong;
             let dport = self.inet.get().dport;
@@ -524,9 +531,18 @@ impl UdpSock {
             gso: c.gso,
             mark: c.mark,
             priority: c.priority,
+            fragsize: c.fragsize,
             corked: true,
         };
-        self.send_out(&c.rt, d, &c.data, p)
+        let Some(rt) = c.rt.get(&self.sk.net) else {
+            // Linux udp_send_skb: sent, as far as it knows
+            self.gso_ok(&d, c.data.len())?;
+            let mib = &self.sk.net.mib;
+            mib.ip.inc(IPSTATS_MIB_OUTREQUESTS);
+            mib.udp.inc(UDP_MIB_OUTDATAGRAMS);
+            return Ok(());
+        };
+        self.send_out(&rt, d, &c.data, p)
     }
 
     /// Drop the corked datagram (Linux udp_flush_pending_frames)
@@ -1016,6 +1032,7 @@ impl ProtoOps for UdpSock {
                 gso,
                 mark: c.sockc.mark,
                 priority: c.sockc.priority,
+                fragsize: p.mtu(&rt),
                 corked: false,
             };
             self.send_out(&rt, d, &data, p)?;
@@ -1032,7 +1049,7 @@ impl ProtoOps for UdpSock {
         }
         *g = Some(Cork {
             fragsize: now.mtu(&rt),
-            rt,
+            rt: rt.hold(),
             dport,
             tos: c.tos.unwrap_or(self.inet.tos()),
             ttl: c.ttl,

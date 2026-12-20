@@ -379,6 +379,10 @@ pub struct InDevice {
     /// (Linux dev->ip_ptr NULL). Written under RTNL; a reader may act
     /// on the old value as one of Linux's on the old in_device.
     off: AtomicBool,
+    /// How many times IPv4 was put on the device: a route held since
+    /// before the last one is dead (`route::HeldRt`; Linux finds those
+    /// in rt_flush_dev). Written under RTNL while `off`.
+    genid: AtomicU32,
 
     /// The device is in the all-hosts group (ip_mc_up); under RTNL
     all_hosts: AtomicBool,
@@ -396,6 +400,7 @@ impl Default for InDevice {
             arp_parms: crate::net::neigh::NeighParms::arp_default(),
             sysctl: crate::sync::spin::Mutex::new(None),
             off: AtomicBool::new(false),
+            genid: AtomicU32::new(0),
             all_hosts: AtomicBool::new(false),
         }
     }
@@ -413,13 +418,20 @@ impl InDevice {
             self.arp_parms.copy_from(&tbl.parms);
         }
         self.sysctl_register(name);
+        self.genid.fetch_add(1, Ordering::Relaxed);
         // Last, as Linux sets ip_ptr: packets may come in from now on
+        // (Release: who sees it on sees the new `genid`)
         self.off.store(false, Ordering::Release);
     }
 
     /// The device does IPv4 (Linux __in_dev_get_rcu(dev) != NULL)
     pub fn is_on(&self) -> bool {
         !self.off.load(Ordering::Acquire)
+    }
+
+    /// Which time it is that IPv4 is on the device
+    pub fn genid(&self) -> u32 {
+        self.genid.load(Ordering::Relaxed)
     }
 
     /// Register its net/ipv4/{conf,neigh}/`name` directories (Linux

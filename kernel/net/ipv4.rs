@@ -332,9 +332,13 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
     };
     let mut rt = if looped {
         Route::Broadcast
-    } else if let Some(rt) = dst {
-        // Around until its TTL is spent, whatever becomes of the route
-        Route::Forward(Arc::unwrap_or_clone(rt), false)
+    } else if let Some(dst) = dst {
+        // Around until its TTL is spent, or lo or the route is gone
+        // (Linux dst_discard)
+        match dst.get(&net) {
+            Some(rt) => Route::Forward(rt, false),
+            None => Route::Drop,
+        }
     } else if dev.is_loopback() {
         match loopback(&net, saddr, daddr) {
             Some(r) => r,

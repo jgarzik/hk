@@ -43,7 +43,7 @@ use crate::net::icmp::{self, IcmpErr, icmp_type};
 use crate::net::inet::fib::RouteType;
 use crate::net::inet::route;
 use crate::net::ipv4::{self, IP_HLEN_MIN, IPPROTO_ICMP, Ipv4Addr, ip_checksum, pmtu};
-use crate::net::mib::IPSTATS_MIB_OUTDISCARDS;
+use crate::net::mib::{IPSTATS_MIB_OUTDISCARDS, IPSTATS_MIB_OUTREQUESTS};
 use crate::net::msg::{MSG_CONFIRM, MSG_ERRQUEUE, MSG_MORE, MSG_OOB, MSG_PROBE, RecvMsg, SendMsg};
 use crate::net::skb::SkBuff;
 use crate::net::sock::{SHUTDOWN_MASK, Sock, sf};
@@ -64,7 +64,7 @@ const IPPROTO_MAX: i32 = 263;
 /// sk_write_queue it fills): the first send's route and parameters, the
 /// payload of every send until one comes without MSG_MORE
 struct Cork {
-    rt: route::Rtable,
+    rt: route::HeldRt,
     tos: u8,
     ttl: Option<u8>,
     mark: u32,
@@ -229,7 +229,7 @@ impl RawSock {
         let max = if now.may_frag() { 0xffff } else { c.fragsize };
         let hlen = IP_HLEN_MIN + c.opt.map_or(0, |o| usize::from(o.opt.m.optlen));
         if c.data.len() + data.len() > max - hlen {
-            let (daddr, mtu) = (c.rt.daddr, c.fragsize as u32);
+            let (daddr, mtu) = (c.rt.daddr(), c.fragsize as u32);
             *g = None;
             let e = KernelError::MessageTooLong;
             let dport = self.inet.get().dport;
@@ -252,25 +252,29 @@ impl RawSock {
     fn push(&self, c: Cork) -> Result<(), KernelError> {
         // Linux ip_append_data's error path, then ip_send_skb's
         let mib = &self.sk.net.mib;
+        let Some(rt) = c.rt.get(&self.sk.net) else {
+            mib.ip.inc(IPSTATS_MIB_OUTREQUESTS);
+            return Ok(());
+        };
         let nobufs = || {
             mib.out_discard();
             KernelError::NoBufferSpace
         };
         let mut skb = SkBuff::alloc_tx(c.data.len(), Gfp::KERNEL).ok_or_else(nobufs)?;
         skb.put_slice(&c.data).ok_or_else(nobufs)?;
-        skb.saddr = Some(c.rt.saddr);
-        skb.daddr = Some(c.rt.daddr);
+        skb.saddr = Some(rt.saddr);
+        skb.daddr = Some(rt.daddr);
         (skb.mark, skb.priority) = (c.mark, c.priority);
         let mut p = self.inet.params();
         p.tos = c.tos;
         p.ttl = c.ttl.unwrap_or(p.ttl);
         p.confirm = c.confirm;
         p.opt = c.opt;
-        match ipv4::ip_send_rt(&self.sk.net, &c.rt, skb, self.num as u8, p) {
+        match ipv4::ip_send_rt(&self.sk.net, &rt, skb, self.num as u8, p) {
             Err(KernelError::MessageTooLong) => {
                 let e = KernelError::MessageTooLong;
                 let dport = self.inet.get().dport;
-                af_inet::ip_local_error(&self.sk, &self.inet, e, c.rt.daddr, dport, c.rt.mtu);
+                af_inet::ip_local_error(&self.sk, &self.inet, e, rt.daddr, dport, rt.mtu);
                 Err(e)
             }
             r => r.or_else(|e| {
@@ -586,7 +590,7 @@ impl ProtoOps for RawSock {
         };
         let new = || Cork {
             fragsize: now.mtu(&rt),
-            rt,
+            rt: rt.hold(),
             tos,
             ttl: c.ttl,
             mark: c.sockc.mark,

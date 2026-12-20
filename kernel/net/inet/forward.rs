@@ -116,7 +116,7 @@ pub fn ip_forward(net: &NetNamespace, mut skb: Box<SkBuff>, rt: &Rtable, redirec
     skb.tstamp = 0;
     skb.ip_forwarded = true;
     if rt.dev.is_loopback() {
-        let Ok(dst) = try_arc_gfp(rt.clone(), Gfp::ATOMIC) else {
+        let Ok(dst) = try_arc_gfp(rt.hold(), Gfp::ATOMIC) else {
             return;
         };
         skb.ip_dst = Some(dst);

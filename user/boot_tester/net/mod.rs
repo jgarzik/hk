@@ -2,6 +2,7 @@
 
 pub mod bench;
 pub mod bpf;
+pub mod dev_gone;
 pub mod disconnect;
 pub mod ethtool;
 pub mod fasync_tap;
