@@ -6,14 +6,15 @@
 
 use crate::path::Path;
 use hk_syscall::{
-    AF_UNIX, F_GETFD, F_GETFL, Int, O_PATH, Stat, cmds, sys_bind, sys_fstat, sys_ioctl, sys_socket,
-    sys_stat, sys_unlink,
+    AF_UNIX, F_GETFD, F_GETFL, Int, O_PATH, SO_PASSCRED, SO_PASSPIDFD, SO_PEEK_OFF, SO_PEERPIDFD,
+    SO_RCVTIMEO, SO_SNDBUF, SO_SNDTIMEO, SOL_SOCKET, Stat, cmds, sys_bind, sys_fstat, sys_ioctl,
+    sys_socket, sys_stat, sys_unlink,
 };
 use hk_syscall::{
     O_RDONLY, SOCK_DGRAM, SOCK_STREAM, sys_exit, sys_fcntl, sys_fork, sys_getpid, sys_open,
     sys_pidfd_send_signal, sys_pipe, sys_read, sys_setsockopt, sys_wait4, sys_write,
 };
-use hk_syscall::{sys_dup, sys_fchmod, sys_getsockopt, sys_umask};
+use hk_syscall::{sys_dup, sys_fchmod, sys_umask};
 
 use crate::harness::T;
 use crate::helpers::msleep;
@@ -22,12 +23,8 @@ use crate::net::sk::*;
 use crate::net::unix::{pair, send_cmsg};
 
 const SOCK_SEQPACKET: i32 = 5;
-const SO_PEEK_OFF: i32 = 42;
-const SO_PASSPIDFD: i32 = 76;
-const SO_PEERPIDFD: i32 = 77;
 const SCM_PIDFD: i32 = 4;
 const SCM_CREDENTIALS: i32 = 2;
-const SO_PASSCRED: i32 = 16;
 // SAFETY: numbers and arguments as in Linux include/uapi/linux/sockios.h
 cmds! {
     unsafe Ioctl {
@@ -56,7 +53,7 @@ fn recveq(fd: i32, len: usize, flags: i32, want: &[u8]) -> bool {
 }
 
 fn peek_off(fd: i32) -> i64 {
-    let (r, v) = getint(fd, SOL_SOCKET, SO_PEEK_OFF);
+    let (r, v) = getint(fd, SO_PEEK_OFF);
     if r < 0 { r } else { v as i64 }
 }
 
@@ -70,7 +67,7 @@ fn test_peek_off(ty: i32) {
     });
     let (a, b) = pair(ty);
     t.eq(b"default off", peek_off(b), -1);
-    t.eq(b"set", setint(b, SOL_SOCKET, SO_PEEK_OFF, 0), 0);
+    t.eq(b"set", setint(b, SO_PEEK_OFF, 0), 0);
     t.eq(b"get", peek_off(b), 0);
     // single_chunk
     send(a, b"aaaabbbb", 0);
@@ -112,7 +109,7 @@ fn test_peek_off(ty: i32) {
     t.eq(b"overlap off 0", peek_off(b), 0);
     // An offset past the queue: nothing to peek
     send(a, b"cc", 0);
-    setint(b, SOL_SOCKET, SO_PEEK_OFF, 2);
+    setint(b, SO_PEEK_OFF, 2);
     let mut buf = [0u8; 8];
     t.eq(
         b"peek past end",
@@ -123,14 +120,14 @@ fn test_peek_off(ty: i32) {
         // A blocking peek there waits for a new message, not spinning
         // on the queued one (Linux __skb_wait_for_more_packets)
         let tv: [i64; 2] = [0, 50_000];
-        sys_setsockopt(b, SOL_SOCKET, SO_RCVTIMEO, tv.as_ptr() as *const u8, 16);
+        sys_setsockopt(b, SO_RCVTIMEO, &tv);
         t.eq(
             b"blocking peek past end",
             recv(b, &mut buf, MSG_PEEK),
             EAGAIN,
         );
         let zero: [i64; 2] = [0, 0];
-        sys_setsockopt(b, SOL_SOCKET, SO_RCVTIMEO, zero.as_ptr() as *const u8, 16);
+        sys_setsockopt(b, SO_RCVTIMEO, &zero);
     }
     t.ok(b"read after", recveq(b, 8, 0, b"cc"), 0);
     close(a);
@@ -207,29 +204,30 @@ fn test_pidfd() {
     let mut t = T::new(b"UNIX_PIDFD");
     let me = sys_getpid();
     let (a, b) = pair(SOCK_STREAM);
-    t.eq(b"off", getint(b, SOL_SOCKET, SO_PASSPIDFD).1 as i64, 0);
-    t.eq(b"set", setint(b, SOL_SOCKET, SO_PASSPIDFD, 1), 0);
-    t.eq(b"on", getint(b, SOL_SOCKET, SO_PASSPIDFD).1 as i64, 1);
+    t.eq(b"off", getint(b, SO_PASSPIDFD).1 as i64, 0);
+    t.eq(b"set", setint(b, SO_PASSPIDFD, 1), 0);
+    t.eq(b"on", getint(b, SO_PASSPIDFD).1 as i64, 1);
     send(a, b"x", 0);
     let fd = recv_pidfd(b);
     pidfd_is(&mut t, fd, me);
     // Without the option, none
     send(b, b"y", 0);
     t.eq(b"none unasked", recv_pidfd(a), -1000);
-    let (r, fd) = getint(a, SOL_SOCKET, SO_PEERPIDFD);
+    let (r, fd) = getint(a, SO_PEERPIDFD);
     t.eq(b"SO_PEERPIDFD", r, 0);
     pidfd_is(&mut t, fd as i64, me);
     // A fault copying the number out installs nothing (put_unused_fd)
     let free = sys_dup(0);
     close(free as i32);
     let mut len = 4u32;
-    let bad = sys_getsockopt(a, SOL_SOCKET, SO_PEERPIDFD, 1 as *mut u8, &mut len);
+    // SAFETY: 1 is no mapped address; the length is ours
+    let bad = unsafe { raw_getsockopt(a, SO_PEERPIDFD, 1, &raw mut len as u64) };
     t.eq(b"SO_PEERPIDFD fault", bad, EFAULT);
     let next = sys_dup(0);
     t.eq(b"no fd left", next, free);
     close(next as i32);
     let u = udp();
-    t.eq(b"udp", getint(u, SOL_SOCKET, SO_PEERPIDFD).0, -61);
+    t.eq(b"udp", getint(u, SO_PEERPIDFD).0, -61);
     for f in [a, b, u] {
         close(f);
     }
@@ -240,7 +238,7 @@ fn test_pidfd() {
 fn test_pidfd_child() {
     let mut t = T::new(b"UNIX_PIDFD_CHILD");
     let (a, b) = pair(SOCK_DGRAM);
-    setint(b, SOL_SOCKET, SO_PASSPIDFD, 1);
+    setint(b, SO_PASSPIDFD, 1);
     let mut p = [0i32; 2];
     sys_pipe(&mut p);
     let pid = sys_fork();
@@ -278,7 +276,7 @@ fn test_unixfile() {
     let s = sys_socket(AF_UNIX, SOCK_STREAM, 0) as i32;
     t.eq(b"unbound", sys_ioctl(s, SIOCUNIXFILE, 0), -2);
     let (a, len) = sun(path.to_bytes());
-    t.eq(b"bind", sys_bind(s, a.as_ptr(), len), 0);
+    t.eq(b"bind", sys_bind(s, &a[..len as usize]), 0);
     let fd = sys_ioctl(s, SIOCUNIXFILE, 0);
     t.ok(b"open", fd >= 0, fd);
     if fd >= 0 {
@@ -302,7 +300,7 @@ fn test_unixfile() {
     let mut b = [0u8; 110];
     b[..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
     b[3..8].copy_from_slice(b"uxuf!");
-    sys_bind(d, b.as_ptr(), 8);
+    sys_bind(d, &b[..8]);
     t.eq(b"abstract", sys_ioctl(d, SIOCUNIXFILE, 0), -2);
     close(d);
     close(s);
@@ -315,8 +313,8 @@ fn test_unixfile() {
 fn test_creds_long() {
     let mut t = T::new(b"UNIX_CREDS_LONG");
     let (a, b) = pair(SOCK_STREAM);
-    setint(a, SOL_SOCKET, SO_SNDBUF, 32768);
-    setint(b, SOL_SOCKET, SO_PASSCRED, 1);
+    setint(a, SO_SNDBUF, 32768);
+    setint(b, SO_PASSCRED, 1);
     // 65536 / 2 - 64 bytes go in the first buffer
     let buf = rxbuf();
     let mut cred = [0u8; 12];
@@ -346,9 +344,9 @@ fn test_sndtimeo() {
     const ROUNDS: usize = 4;
     let mut t = T::new(b"UNIX_SNDTIMEO_STREAM");
     let (a, b) = pair(SOCK_STREAM);
-    setint(a, SOL_SOCKET, SO_SNDBUF, 4096);
+    setint(a, SO_SNDBUF, 4096);
     let tv: [i64; 2] = [1, 0];
-    sys_setsockopt(a, SOL_SOCKET, SO_SNDTIMEO, tv.as_ptr() as *const u8, 16);
+    sys_setsockopt(a, SO_SNDTIMEO, &tv);
     // What fits without a reader
     let buf = rxbuf();
     let mut fit = 0;
@@ -410,7 +408,7 @@ fn test_bind_mode() {
         if let Some(m) = mode {
             t.eq(b"fchmod", sys_fchmod(s, m), 0);
         }
-        t.eq(b"bind", sys_bind(s, a.as_ptr(), len), 0);
+        t.eq(b"bind", sys_bind(s, &a[..len as usize]), 0);
         let mut st = Stat::default();
         t.eq(b"stat", sys_stat(path, &mut st), 0);
         t.eq(b"mode", st.st_mode as i64, 0o140000 | want);

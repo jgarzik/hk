@@ -20,6 +20,7 @@
 use crate::harness::T;
 use crate::net::nl::*;
 use crate::net::rtnl_ack::in_netns;
+use hk_syscall::{IP_MTU, IP_TOS};
 
 const RTM_SETLINK: u16 = 19;
 pub const RTM_NEWNEXTHOP: u16 = 104;
@@ -806,9 +807,6 @@ fn test_routing_edges(name: &'static [u8]) -> bool {
         SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, sys_bind, sys_close, sys_connect,
         sys_getsockname, sys_getsockopt, sys_sendto, sys_setsockopt, sys_socket,
     };
-    const SOL_IP: i32 = 0;
-    const IP_TOS: i32 = 1;
-    const IP_MTU: i32 = 14;
     const IPPROTO_ICMP: i32 = 1;
     const RTM_NEWRULE: u16 = 32;
     const FRA_TABLE: u16 = 15;
@@ -926,13 +924,13 @@ fn test_routing_edges(name: &'static [u8]) -> bool {
     let u = sys_socket(i32::from(AF_INET), SOCK_DGRAM, 0) as i32;
     t.eq(
         b"udp setsockopt tos",
-        sys_setsockopt(u, SOL_IP, IP_TOS, &tos_val as *const i32 as *const u8, 4),
+        sys_setsockopt(u, IP_TOS, &tos_val),
         0,
     );
-    t.eq(b"udp connect tos", sys_connect(u, dst_tos.as_ptr(), 16), 0);
+    t.eq(b"udp connect tos", sys_connect(u, &dst_tos[..16]), 0);
     let mut got_sa = [0u8; 16];
     let mut got_len = 16u32;
-    let _ = sys_getsockname(u, got_sa.as_mut_ptr(), &mut got_len);
+    let _ = sys_getsockname(u, &mut got_sa, &mut got_len);
     t.ok(
         b"udp tos src d1",
         got_sa[4..8] == [10, 225, 0, 1],
@@ -943,13 +941,13 @@ fn test_routing_edges(name: &'static [u8]) -> bool {
     let tc = sys_socket(i32::from(AF_INET), SOCK_STREAM | SOCK_NONBLOCK, 0) as i32;
     t.eq(
         b"tcp setsockopt tos",
-        sys_setsockopt(tc, SOL_IP, IP_TOS, &tos_val as *const i32 as *const u8, 4),
+        sys_setsockopt(tc, IP_TOS, &tos_val),
         0,
     );
-    let cr = sys_connect(tc, dst_tos.as_ptr(), 16);
+    let cr = sys_connect(tc, &dst_tos[..16]);
     t.ok(b"tcp connect inprog", cr == 0 || cr == -115, cr);
     got_len = 16;
-    let _ = sys_getsockname(tc, got_sa.as_mut_ptr(), &mut got_len);
+    let _ = sys_getsockname(tc, &mut got_sa, &mut got_len);
     t.ok(
         b"tcp tos src d1",
         got_sa[4..8] == [10, 225, 0, 1],
@@ -972,11 +970,11 @@ fn test_routing_edges(name: &'static [u8]) -> bool {
     let u0 = sys_socket(i32::from(AF_INET), SOCK_DGRAM, 0) as i32;
     let bsa = mk_sa(me_ip, 0);
     let dsa = mk_sa(dst_pmtu, 4000);
-    t.eq(b"pmtu bind", sys_bind(u0, bsa.as_ptr(), 16), 0);
-    t.eq(b"pmtu conn", sys_connect(u0, dsa.as_ptr(), 16), 0);
+    t.eq(b"pmtu bind", sys_bind(u0, &bsa[..16]), 0);
+    t.eq(b"pmtu conn", sys_connect(u0, &dsa[..16]), 0);
     let mut bname = [0u8; 16];
     let mut blen = 16u32;
-    let _ = sys_getsockname(u0, bname.as_mut_ptr(), &mut blen);
+    let _ = sys_getsockname(u0, &mut bname, &mut blen);
     let sport0 = u16::from_be_bytes([bname[2], bname[3]]);
 
     // Inject ICMP Dest Unreach / Frag Needed (MTU=1280) for (me_ip:sport0 -> dst_pmtu:4000).
@@ -1004,7 +1002,7 @@ fn test_routing_edges(name: &'static [u8]) -> bool {
     let me_sa = mk_sa(me_ip, 0);
     t.eq(
         b"inject frag_needed",
-        sys_sendto(raw, icmp.as_ptr(), icmp.len(), 0, me_sa.as_ptr(), 16),
+        sys_sendto(raw, &icmp, 0, &me_sa[..16]),
         icmp.len() as i64,
     );
     let _ = sys_close(raw as u64);
@@ -1014,7 +1012,7 @@ fn test_routing_edges(name: &'static [u8]) -> bool {
     let get_mtu = |fd: i32| -> i32 {
         let mut v = 0i32;
         let mut l = 4u32;
-        let _ = sys_getsockopt(fd, SOL_IP, IP_MTU, &mut v as *mut i32 as *mut u8, &mut l);
+        let _ = sys_getsockopt(fd, IP_MTU, &mut v, &mut l);
         v
     };
     let mut learned = 0;
@@ -1037,10 +1035,10 @@ fn test_routing_edges(name: &'static [u8]) -> bool {
             let ux = sys_socket(i32::from(AF_INET), SOCK_DGRAM, 0) as i32;
             if *src != [0, 0, 0, 0] {
                 let ssa = mk_sa(*src, 0);
-                let _ = sys_bind(ux, ssa.as_ptr(), 16);
+                let _ = sys_bind(ux, &ssa[..16]);
             }
             let dx = mk_sa(dst_pmtu, 4001 + (idx_s as u16) * 10 + p);
-            if sys_connect(ux, dx.as_ptr(), 16) == 0 && get_mtu(ux) != 1280 {
+            if sys_connect(ux, &dx[..16]) == 0 && get_mtu(ux) != 1280 {
                 all_1280 = false;
             }
             let _ = sys_close(ux as u64);

@@ -15,8 +15,8 @@ use core::ffi::CStr;
 use hk_syscall::{
     AF_INET, CLONE_NEWNET, O_RDONLY, Out, SIOCGIFADDR, SOCK_DGRAM, SOCK_STREAM, cmds, sys_accept,
     sys_bind, sys_close, sys_connect, sys_exit, sys_finit_module, sys_fork, sys_ioctl, sys_listen,
-    sys_open, sys_pipe2, sys_read, sys_recvfrom, sys_sendto, sys_socket, sys_unshare, sys_wait4,
-    sys_write,
+    sys_open, sys_pipe2, sys_read, sys_recv, sys_recvfrom, sys_send, sys_sendto, sys_socket,
+    sys_unshare, sys_wait4, sys_write,
 };
 
 use crate::harness::T;
@@ -507,12 +507,12 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
         // Start UDP and TCP echo servers on 10.201.0.2.
         let us = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
         let usa = ipv4_sa([10, 201, 0, 2], 7777);
-        if us < 0 || sys_bind(us, usa.as_ptr(), 16) != 0 {
+        if us < 0 || sys_bind(us, &usa[..16]) != 0 {
             sys_exit(6);
         }
         let ts = sys_socket(AF_INET, SOCK_STREAM, 0) as i32;
         let tsa = ipv4_sa([10, 201, 0, 2], 7778);
-        if ts < 0 || sys_bind(ts, tsa.as_ptr(), 16) != 0 || sys_listen(ts, 4) != 0 {
+        if ts < 0 || sys_bind(ts, &tsa[..16]) != 0 || sys_listen(ts, 4) != 0 {
             sys_exit(7);
         }
         let _ = sys_write(p_srv[1] as u64, b"R");
@@ -521,37 +521,23 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
         let mut ubuf = [0u8; 32];
         let mut peer_sa = [0u8; 16];
         let mut peer_len = 16u32;
-        let un = sys_recvfrom(
-            us,
-            ubuf.as_mut_ptr(),
-            ubuf.len(),
-            0,
-            peer_sa.as_mut_ptr(),
-            &mut peer_len,
-        );
+        let un = sys_recvfrom(us, &mut ubuf, 0, &mut peer_sa, &mut peer_len);
         if un != 10 || &ubuf[..10] != b"hello veth" {
             sys_exit(8);
         }
-        let _ = sys_sendto(us, b"ack veth".as_ptr(), 8, 0, peer_sa.as_ptr(), peer_len);
+        let _ = sys_sendto(us, b"ack veth", 0, &peer_sa[..peer_len as usize]);
 
         // Echo one TCP payload.
-        let acc = sys_accept(ts, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+        let acc = sys_accept(ts) as i32;
         if acc < 0 {
             sys_exit(9);
         }
         let mut tbuf = [0u8; 32];
-        let tn = sys_recvfrom(
-            acc,
-            tbuf.as_mut_ptr(),
-            tbuf.len(),
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
+        let tn = sys_recv(acc, &mut tbuf, 0);
         if tn != 13 || &tbuf[..13] != b"tcp-over-veth" {
             sys_exit(10);
         }
-        let _ = sys_sendto(acc, tbuf.as_ptr(), 13, 0, core::ptr::null(), 0);
+        let _ = sys_send(acc, &tbuf[..13], 0);
 
         let _ = sys_read(p_done[0] as u64, &mut b);
         let _ = sys_close(acc as u64);
@@ -594,18 +580,11 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
         let udst = ipv4_sa([10, 201, 0, 2], 7777);
         t.eq(
             b"udp send",
-            sys_sendto(ucli, b"hello veth".as_ptr(), 10, 0, udst.as_ptr(), 16),
+            sys_sendto(ucli, b"hello veth", 0, &udst[..16]),
             10,
         );
         let mut rbuf = [0u8; 32];
-        let rn = sys_recvfrom(
-            ucli,
-            rbuf.as_mut_ptr(),
-            rbuf.len(),
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
+        let rn = sys_recv(ucli, &mut rbuf, 0);
         t.eq(b"udp echo len", rn, 8);
         t.ok(b"udp echo data", rn == 8 && &rbuf[..8] == b"ack veth", rn);
         let _ = sys_close(ucli as u64);
@@ -613,20 +592,9 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
         // TCP exchange across veth pair.
         let tcli = sys_socket(AF_INET, SOCK_STREAM, 0) as i32;
         let tdst = ipv4_sa([10, 201, 0, 2], 7778);
-        t.eq(b"tcp connect", sys_connect(tcli, tdst.as_ptr(), 16), 0);
-        t.eq(
-            b"tcp send",
-            sys_sendto(tcli, b"tcp-over-veth".as_ptr(), 13, 0, core::ptr::null(), 0),
-            13,
-        );
-        let tn = sys_recvfrom(
-            tcli,
-            rbuf.as_mut_ptr(),
-            rbuf.len(),
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
+        t.eq(b"tcp connect", sys_connect(tcli, &tdst[..16]), 0);
+        t.eq(b"tcp send", sys_send(tcli, b"tcp-over-veth", 0), 13);
+        let tn = sys_recv(tcli, &mut rbuf, 0);
         t.eq(b"tcp echo len", tn, 13);
         t.ok(
             b"tcp echo data",
@@ -845,7 +813,7 @@ fn test_rename_sysfs_uevent() {
     let mut sa = [0u8; 12];
     sa[0..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
     sa[8..12].copy_from_slice(&1u32.to_ne_bytes()); // group 1
-    t.eq(b"uev bind", sys_bind(uev, sa.as_ptr(), 12), 0);
+    t.eq(b"uev bind", sys_bind(uev, &sa), 0);
 
     t.eq(b"create", create_dummy_req(&mut nl, b"dumsys0\0"), 0);
     if let Ok(q0) = get_link_by_name(&mut nl, b"dumsys0\0") {
@@ -856,15 +824,7 @@ fn test_rename_sysfs_uevent() {
         );
         // Drain any "add" uevents before renaming.
         let mut ubuf = [0u8; 2048];
-        while sys_recvfrom(
-            uev,
-            ubuf.as_mut_ptr(),
-            ubuf.len(),
-            MSG_DONTWAIT,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        ) > 0
-        {}
+        while sys_recv(uev, &mut ubuf, MSG_DONTWAIT) > 0 {}
 
         t.eq(
             b"rename",
@@ -884,14 +844,7 @@ fn test_rename_sysfs_uevent() {
 
         let mut saw_move = false;
         for _ in 0..16 {
-            let n = sys_recvfrom(
-                uev,
-                ubuf.as_mut_ptr(),
-                ubuf.len(),
-                MSG_DONTWAIT,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-            );
+            let n = sys_recv(uev, &mut ubuf, MSG_DONTWAIT);
             if n <= 0 {
                 break;
             }
@@ -975,7 +928,7 @@ fn test_move_netns(name: &'static [u8]) -> bool {
         }
         let us = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
         let usa = ipv4_sa([10, 202, 0, 2], 7780);
-        if us < 0 || sys_bind(us, usa.as_ptr(), 16) != 0 {
+        if us < 0 || sys_bind(us, &usa[..16]) != 0 {
             sys_exit(8);
         }
         let _ = sys_write(p_srv[1] as u64, b"R");
@@ -983,18 +936,11 @@ fn test_move_netns(name: &'static [u8]) -> bool {
         let mut ubuf = [0u8; 32];
         let mut psa = [0u8; 16];
         let mut plen = 16u32;
-        let un = sys_recvfrom(
-            us,
-            ubuf.as_mut_ptr(),
-            ubuf.len(),
-            0,
-            psa.as_mut_ptr(),
-            &mut plen,
-        );
+        let un = sys_recvfrom(us, &mut ubuf, 0, &mut psa, &mut plen);
         if un != 9 || &ubuf[..9] != b"moved-pkt" {
             sys_exit(9);
         }
-        let _ = sys_sendto(us, b"moved-ack".as_ptr(), 9, 0, psa.as_ptr(), plen);
+        let _ = sys_sendto(us, b"moved-ack", 0, &psa[..plen as usize]);
         let _ = sys_read(p_done[0] as u64, &mut b);
         let _ = sys_close(us as u64);
         sys_exit(0);
@@ -1086,18 +1032,11 @@ fn test_move_netns(name: &'static [u8]) -> bool {
             let dst = ipv4_sa([10, 202, 0, 2], 7780);
             t.eq(
                 b"udp send",
-                sys_sendto(ucli, b"moved-pkt".as_ptr(), 9, 0, dst.as_ptr(), 16),
+                sys_sendto(ucli, b"moved-pkt", 0, &dst[..16]),
                 9,
             );
             let mut rbuf = [0u8; 32];
-            let rn = sys_recvfrom(
-                ucli,
-                rbuf.as_mut_ptr(),
-                rbuf.len(),
-                0,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-            );
+            let rn = sys_recv(ucli, &mut rbuf, 0);
             t.eq(b"udp ack len", rn, 9);
             t.ok(b"udp ack data", rn == 9 && &rbuf[..9] == b"moved-ack", rn);
             let _ = sys_close(ucli as u64);
@@ -1774,7 +1713,7 @@ fn test_move_sysfs_uevent() {
     let mut usa = [0u8; 12];
     usa[0..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
     usa[8..12].copy_from_slice(&1u32.to_ne_bytes()); // group 1
-    t.eq(b"uev old bind", sys_bind(uev_old, usa.as_ptr(), 12), 0);
+    t.eq(b"uev old bind", sys_bind(uev_old, &usa), 0);
 
     let mut p_ready = [-1i32; 2];
     let mut p_go = [-1i32; 2];
@@ -1790,7 +1729,7 @@ fn test_move_sysfs_uevent() {
             sys_exit(2);
         }
         let uev_new = sys_socket(AF_NETLINK, SOCK_DGRAM, NETLINK_KOBJECT_UEVENT) as i32;
-        if uev_new < 0 || sys_bind(uev_new, usa.as_ptr(), 12) != 0 {
+        if uev_new < 0 || sys_bind(uev_new, &usa) != 0 {
             sys_exit(3);
         }
         let _ = sys_write(p_ready[1] as u64, b"R");
@@ -1799,14 +1738,7 @@ fn test_move_sysfs_uevent() {
         let mut ubuf = [0u8; 1024];
         let mut saw_add = false;
         for _ in 0..32 {
-            let n = sys_recvfrom(
-                uev_new,
-                ubuf.as_mut_ptr(),
-                ubuf.len(),
-                MSG_DONTWAIT,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-            );
+            let n = sys_recv(uev_new, &mut ubuf, MSG_DONTWAIT);
             if n <= 0 {
                 break;
             }
@@ -1843,14 +1775,7 @@ fn test_move_sysfs_uevent() {
     let mut ubuf = [0u8; 1024];
     let mut saw_remove = false;
     for _ in 0..32 {
-        let n = sys_recvfrom(
-            uev_old,
-            ubuf.as_mut_ptr(),
-            ubuf.len(),
-            MSG_DONTWAIT,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
+        let n = sys_recv(uev_old, &mut ubuf, MSG_DONTWAIT);
         if n <= 0 {
             break;
         }

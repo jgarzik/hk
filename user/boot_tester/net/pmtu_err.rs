@@ -15,7 +15,9 @@
 //! - PMTU_ICMP: so do a ping socket's request and an echo reply, which
 //!   only the kernel sends (Linux icmp_err)
 
-use hk_syscall::{AF_INET, SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, sys_socket};
+use hk_syscall::{
+    AF_INET, IP_MTU, IP_MTU_DISCOVER, SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, sys_socket,
+};
 
 use crate::harness::T;
 use crate::net::icmp::{echo, ping_socket};
@@ -30,8 +32,6 @@ use crate::proc::sysctl::write_file;
 const ME: [u8; 4] = [10, 77, 0, 1];
 const PORT: u16 = 7700;
 const IFF_NOARP: u32 = 1 << 7;
-const IP_MTU_DISCOVER: i32 = 10;
-const IP_MTU: i32 = 14;
 const PMTUDISC_DONT: i32 = 0;
 const PMTUDISC_INTERFACE: i32 = 4;
 const PMTUDISC_OMIT: i32 = 5;
@@ -79,7 +79,7 @@ impl Net {
         let wire = bound(SOCK_RAW, ETH_P_ALL, b as i32);
         let icmp = raw(ICMP);
         // Being of ICMP, it would itself take errors that quote ICMP
-        setint(icmp, SOL_IP, IP_MTU_DISCOVER, PMTUDISC_OMIT);
+        setint(icmp, IP_MTU_DISCOVER, PMTUDISC_OMIT);
         t.ok(b"sockets", wire >= 0 && icmp >= 0, 0);
         (!t.failed()).then_some(Self { wire, icmp })
     }
@@ -114,7 +114,7 @@ impl Net {
     fn connecting(&self, dst: [u8; 4], disc: Option<i32>) -> (i32, u16, Option<u32>) {
         let fd = sys_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) as i32;
         if let Some(d) = disc {
-            setint(fd, SOL_IP, IP_MTU_DISCOVER, d);
+            setint(fd, IP_MTU_DISCOVER, d);
         }
         connect(fd, dst, PORT);
         let mut b = [0u8; 256];
@@ -141,7 +141,7 @@ fn raw(proto: u8) -> i32 {
 fn path_mtu(dst: [u8; 4]) -> i64 {
     let fd = udp();
     connect(fd, dst, PORT);
-    let m = getint(fd, SOL_IP, IP_MTU).1;
+    let m = getint(fd, IP_MTU).1;
     close(fd);
     i64::from(m)
 }
@@ -230,7 +230,7 @@ fn raw_errs(name: &'static [u8]) -> bool {
         return false;
     };
     let r = raw(EXP);
-    setint(r, SOL_IP, IP_MTU_DISCOVER, PMTUDISC_OMIT);
+    setint(r, IP_MTU_DISCOVER, PMTUDISC_OMIT);
     n.needed(EXP, peer(30), [0; 8]);
     msleep(50);
     t.eq(b"OMIT", path_mtu(peer(30)), DEV_MTU);

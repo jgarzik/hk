@@ -16,12 +16,15 @@
 //!   join and left out of a bind
 
 use core::ffi::CStr;
-use core::ptr::null_mut;
+use hk_syscall::Opt;
+use hk_syscall::{IoIn, MsgOut};
 
 use hk_syscall::{
-    IoVec, MqAttr, MsgHdr, SOCK_RAW, SigEvent, SigVal, sys_bind, sys_close, sys_connect, sys_exit,
-    sys_fork, sys_getsockname, sys_getsockopt, sys_kill, sys_mq_notify, sys_mq_open, sys_mq_unlink,
-    sys_recvfrom, sys_sendmsg, sys_sendto, sys_setsockopt, sys_socket, sys_wait4,
+    MqAttr, NETLINK_ADD_MEMBERSHIP, NETLINK_LIST_MEMBERSHIPS, NETLINK_LISTEN_ALL_NSID,
+    NETLINK_NO_ENOBUFS, SO_RCVBUF, SOCK_RAW, SigEvent, SigVal, sys_bind, sys_close, sys_connect,
+    sys_exit, sys_fork, sys_getsockname, sys_getsockopt, sys_kill, sys_mq_notify, sys_mq_open,
+    sys_mq_unlink, sys_recv, sys_recvfrom, sys_sendmsg, sys_sendto, sys_setsockopt, sys_socket,
+    sys_wait4,
 };
 
 use crate::harness::{T, fail_why};
@@ -30,10 +33,6 @@ use crate::net::nl::*;
 
 const NETLINK_USERSOCK: i32 = 2;
 const NETLINK_GENERIC: i32 = 16;
-const NETLINK_LIST_MEMBERSHIPS: i32 = 9;
-const NETLINK_LISTEN_ALL_NSID: i32 = 8;
-const SOL_SOCKET: i32 = 1;
-const SO_RCVBUF: i32 = 8;
 const MSG_OOB: i32 = 1;
 const MSG_DONTWAIT: i32 = 0x40;
 const SIGKILL: u32 = 9;
@@ -67,44 +66,30 @@ fn sock(proto: i32) -> i32 {
 fn bound(proto: i32) -> i32 {
     let fd = sock(proto);
     let any = nladdr(0, 0);
-    sys_bind(fd, any.as_ptr(), 12);
+    sys_bind(fd, &any);
     fd
 }
 
 fn port(fd: i32) -> u32 {
     let mut a = [0u8; 12];
     let mut len = 12u32;
-    sys_getsockname(fd, a.as_mut_ptr(), &mut len);
+    sys_getsockname(fd, &mut a, &mut len);
     u32::from_ne_bytes([a[4], a[5], a[6], a[7]])
 }
 
-fn opt(fd: i32, o: i32, v: i32) -> i64 {
-    sys_setsockopt(fd, SOL_NETLINK, o, (&raw const v).cast(), 4)
+fn opt(fd: i32, o: Opt, v: i32) -> i64 {
+    sys_setsockopt(fd, o, &v)
 }
 
 /// Send `data` to (`pid`, `groups`) without waiting
 fn send(fd: i32, data: &[u8], pid: u32, groups: u32) -> i64 {
     let dst = nladdr(pid, groups);
-    sys_sendto(
-        fd,
-        data.as_ptr(),
-        data.len(),
-        MSG_DONTWAIT,
-        dst.as_ptr(),
-        12,
-    )
+    sys_sendto(fd, data, MSG_DONTWAIT, &dst)
 }
 
 /// Receive without waiting
 fn recv(fd: i32, buf: &mut [u8]) -> i64 {
-    sys_recvfrom(
-        fd,
-        buf.as_mut_ptr(),
-        buf.len(),
-        MSG_DONTWAIT,
-        null_mut(),
-        null_mut(),
-    )
+    sys_recv(fd, &mut *buf, MSG_DONTWAIT)
 }
 
 /// One SIGEV_THREAD registration whose cookie is charged to netlink
@@ -152,7 +137,7 @@ fn kill(pid: i64) {
 }
 
 fn rcvbuf(fd: i32, v: i32) {
-    sys_setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (&raw const v).cast(), 4);
+    sys_setsockopt(fd, SO_RCVBUF, &v);
 }
 
 /// Overrun a socket while its queue is empty: cookies of mqueue
@@ -201,7 +186,7 @@ fn member_unbound() {
     t.eq(b"join", opt(fd, NETLINK_ADD_MEMBERSHIP, RTNLGRP_LINK), 0);
     t.eq(b"port", i64::from(port(fd)), 0);
     let a = nladdr(0x7a5a_5a5a, 0);
-    t.eq(b"bind", sys_bind(fd, a.as_ptr(), 12), 0);
+    t.eq(b"bind", sys_bind(fd, &a), 0);
     t.eq(b"bound port", i64::from(port(fd)), 0x7a5a_5a5a);
     sys_close(fd as u64);
     t.done();
@@ -211,12 +196,12 @@ fn connected() {
     let mut t = T::new(b"NL_CONNECTED");
     let [rx, peer, other] = [0; 3].map(|_| bound(NETLINK_USERSOCK));
     let to = nladdr(port(peer), 0);
-    t.eq(b"connect", sys_connect(rx, to.as_ptr(), 12), 0);
+    t.eq(b"connect", sys_connect(rx, &to), 0);
     t.eq(b"peer", send(peer, &[1; 16], port(rx), 0), 16);
     t.eq(b"other", send(other, &[2; 16], port(rx), 0), ECONNREFUSED);
     // AF_UNSPEC disconnects
     let unspec = [0u8; 12];
-    t.eq(b"disconnect", sys_connect(rx, unspec.as_ptr(), 12), 0);
+    t.eq(b"disconnect", sys_connect(rx, &unspec), 0);
     t.eq(b"other again", send(other, &[3; 16], port(rx), 0), 16);
     let mut b = [0u8; 16];
     t.eq(b"first", recv(rx, &mut b), 16);
@@ -232,17 +217,11 @@ fn connected() {
 /// sendmsg of 16 bytes to the kernel with one SCM_RIGHTS descriptor
 fn send_rights(fd: i32) -> i64 {
     let data = [0u8; 16];
-    let mut iov = IoVec {
-        iov_base: data.as_ptr(),
-        iov_len: data.len(),
-    };
+    let iov = [IoIn::new(&data)];
     // struct cmsghdr: len 20, SOL_SOCKET, SCM_RIGHTS; the descriptor
     let mut ctl = [0u32; 6];
     (ctl[0], ctl[2], ctl[3], ctl[4]) = (20, 1, 1, fd as u32);
-    let mut msg = MsgHdr::new(&mut iov, 1);
-    msg.msg_control = ctl.as_mut_ptr().cast();
-    msg.msg_controllen = 24;
-    sys_sendmsg(fd, &msg, 0)
+    sys_sendmsg(fd, &MsgOut::new(&iov).control(&ctl), 0)
 }
 
 fn send_checks() {
@@ -250,18 +229,11 @@ fn send_checks() {
     let fd = bound(NETLINK_ROUTE);
     let k = nladdr(0, 0);
     let mut b = [0u8; 16];
-    let r = sys_sendto(fd, b.as_ptr(), 16, MSG_OOB, k.as_ptr(), 12);
+    let r = sys_sendto(fd, &b, MSG_OOB, &k);
     t.eq(b"send oob", r, EOPNOTSUPP);
-    let r = sys_recvfrom(
-        fd,
-        b.as_mut_ptr(),
-        16,
-        MSG_OOB | MSG_DONTWAIT,
-        null_mut(),
-        null_mut(),
-    );
+    let r = sys_recv(fd, &mut b, MSG_OOB | MSG_DONTWAIT);
     t.eq(b"recv oob", r, EOPNOTSUPP);
-    let r = sys_sendto(fd, b.as_ptr(), 0, 0, k.as_ptr(), 12);
+    let r = sys_sendto(fd, &b[..0], 0, &k);
     t.eq(b"empty", r, ENODATA);
     t.eq(b"rights", send_rights(fd), EINVAL);
     sys_close(fd as u64);
@@ -304,14 +276,7 @@ fn mcast_port() {
     // Both copies name the group
     let mut b = [0u8; 16];
     let (mut a, mut alen) = ([0u8; 12], 12u32);
-    let r = sys_recvfrom(
-        named,
-        b.as_mut_ptr(),
-        16,
-        MSG_DONTWAIT,
-        a.as_mut_ptr(),
-        &mut alen,
-    );
+    let r = sys_recvfrom(named, &mut b, MSG_DONTWAIT, &mut a, &mut alen);
     t.eq(b"named gets it", r, 16);
     let g = u32::from_ne_bytes([a[8], a[9], a[10], a[11]]);
     t.eq(b"group", i64::from(g), i64::from(BIT));
@@ -357,13 +322,7 @@ fn ack_control() {
 /// Groups 1..=32 `fd` is a member of
 fn members(fd: i32) -> u32 {
     let (mut g, mut len) = ([0u32; 16], 64u32);
-    sys_getsockopt(
-        fd,
-        SOL_NETLINK,
-        NETLINK_LIST_MEMBERSHIPS,
-        g.as_mut_ptr().cast(),
-        &mut len,
-    );
+    sys_getsockopt(fd, NETLINK_LIST_MEMBERSHIPS, &mut g, &mut len);
     g[0]
 }
 
@@ -389,7 +348,7 @@ fn genl_group() {
     let fd = sock(NETLINK_GENERIC);
     let (ctrl, free) = (1u32 << (CTRL - 1), 1u32 << (free - 1));
     let a = nladdr(0, ctrl | free);
-    t.eq(b"bind", sys_bind(fd, a.as_ptr(), 12), 0);
+    t.eq(b"bind", sys_bind(fd, &a), 0);
     t.eq(b"members", i64::from(members(fd)), i64::from(ctrl));
     sys_close(fd as u64);
     t.done();

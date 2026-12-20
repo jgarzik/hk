@@ -48,8 +48,9 @@
 
 use core::ffi::CStr;
 use hk_syscall::{
-    AF_INET, SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, sys_accept, sys_getsockopt, sys_listen,
-    sys_setsockopt, sys_socket,
+    AF_INET, IPPROTO_TCP, SO_LINGER, SO_RCVTIMEO, SO_SNDBUF, SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM,
+    TCP_DEFER_ACCEPT, TCP_FASTOPEN, TCP_FASTOPEN_CONNECT, TCP_FASTOPEN_KEY, TCP_INFO, TCP_MAXSEG,
+    sys_accept, sys_getsockopt, sys_listen, sys_setsockopt, sys_socket,
 };
 
 use crate::harness::T;
@@ -60,9 +61,6 @@ use crate::net::tcp_synrecv::{ACK, FIN, PEER_PORT, Peer, RST, SYN, VOID, got};
 use crate::proc::sysctl::{read_file, reads, write_file};
 
 const NETSTAT: &CStr = c"/proc/net/netstat";
-const TCP_MAXSEG: i32 = 2;
-const TCP_DEFER_ACCEPT: i32 = 9;
-const TCP_FASTOPEN: i32 = 23;
 
 pub fn run_tests() {
     crate::helpers::println(b"=== TCP Listener Tests ===");
@@ -104,7 +102,7 @@ fn tcpext(name: &[u8]) -> i64 {
 /// peer after its route is gone
 fn abort(fd: i32) {
     let linger0 = [1i32, 0];
-    sys_setsockopt(fd, SOL_SOCKET, SO_LINGER, linger0.as_ptr().cast(), 8);
+    sys_setsockopt(fd, SO_LINGER, &linger0);
     close(fd);
 }
 
@@ -133,7 +131,7 @@ fn accept_in(l: i32, ms: i32) -> i32 {
     if poll1(l, 1, ms).0 != 1 {
         return -1;
     }
-    sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32
+    sys_accept(l) as i32
 }
 
 /// The descriptor comes first (Linux __sys_accept4_file): at the limit
@@ -149,11 +147,11 @@ fn test_accept_emfile() {
     let mut old = hk_syscall::RLimit::new(0, 0);
     hk_syscall::sys_getrlimit(RLIMIT_NOFILE, &mut old);
     let low = hk_syscall::RLimit::new(next as u64, old.rlim_max);
-    let acc = || sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut());
+    let acc = || sys_accept(l);
     t.eq(b"limit", hk_syscall::sys_setrlimit(RLIMIT_NOFILE, &low), 0);
     // Nothing is queued: without the limit this would block
     let tv = [1i64, 0];
-    hk_syscall::sys_setsockopt(l, SOL_SOCKET, SO_RCVTIMEO, tv.as_ptr() as *const u8, 16);
+    hk_syscall::sys_setsockopt(l, SO_RCVTIMEO, &tv);
     t.eq(b"empty", acc(), -24);
     t.eq(b"connect", connect(c, LO, p), 0);
     t.eq(b"send", send(c, b"hi", 0), 2);
@@ -262,7 +260,7 @@ fn test_syncookie() {
     let a = accept_in(l, 1000);
     t.ok(b"accept", a >= 0, i64::from(a));
     // The cookie's MSS (1460) less the timestamp option
-    t.eq(b"mss", getint(a, IPPROTO_TCP, TCP_MAXSEG).1.into(), 1448);
+    t.eq(b"mss", getint(a, TCP_MAXSEG).1.into(), 1448);
     let mut b = [0u8; 8];
     t.eq(b"data", recv(a, &mut b, MSG_DONTWAIT), 5);
     t.ok(b"data bytes", &b[..5] == b"hello", 0);
@@ -350,7 +348,7 @@ fn test_defer_accept() {
     let l = tcp();
     bind(l, LO, 0);
     let pl = port(l);
-    t.eq(b"defer", setint(l, IPPROTO_TCP, TCP_DEFER_ACCEPT, 5), 0);
+    t.eq(b"defer", setint(l, TCP_DEFER_ACCEPT, 5), 0);
     sys_listen(l, 8);
     let drops = tcpext(b"TCPDeferAcceptDrop");
     t.eq(b"syn", peer.send(pl, Y, 0, SYN), 40);
@@ -375,11 +373,7 @@ fn test_defer_accept() {
     close(l);
     // A connecting socket with it delays the handshake's last ACK
     let c = sys_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) as i32;
-    t.eq(
-        b"client defer",
-        setint(c, IPPROTO_TCP, TCP_DEFER_ACCEPT, 1),
-        0,
-    );
+    t.eq(b"client defer", setint(c, TCP_DEFER_ACCEPT, 1), 0);
     bind(c, LO, 0);
     t.eq(b"connect", connect(c, VOID, PEER_PORT), EINPROGRESS);
     let pc = port(c);
@@ -420,7 +414,7 @@ fn test_fastopen_server() {
     let l = tcp();
     bind(l, LO, 0);
     let pl = port(l);
-    t.eq(b"TCP_FASTOPEN", setint(l, IPPROTO_TCP, TCP_FASTOPEN, 5), 0);
+    t.eq(b"TCP_FASTOPEN", setint(l, TCP_FASTOPEN, 5), 0);
     sys_listen(l, 8);
     // A cookie request
     peer.send_full(P1, pl, Y, 0, SYN, &[34, 2, 1, 1], &[]);
@@ -448,7 +442,7 @@ fn test_fastopen_server() {
     let a = accept_in(l, 1000);
     t.ok(b"accept", a >= 0, i64::from(a));
     // Its send buffer as tcp_init_transfer tuned it at creation
-    let tfo_snd = getint(a, SOL_SOCKET, SO_SNDBUF).1;
+    let tfo_snd = getint(a, SO_SNDBUF).1;
     let mut b = [0u8; 8];
     t.eq(b"recv", recv(a, &mut b, MSG_DONTWAIT), 5);
     t.ok(b"bytes", &b[..5] == b"hello", 0);
@@ -480,7 +474,7 @@ fn test_fastopen_server() {
     // Fast Open child's (same MSS and window)
     if handshake(&mut t, &peer, pl, Y + 100).is_some() {
         let c = accept_in(l, 1000);
-        let snd = getint(c, SOL_SOCKET, SO_SNDBUF).1;
+        let snd = getint(c, SO_SNDBUF).1;
         t.ok(b"tuned sndbuf", snd == tfo_snd, i64::from(tfo_snd));
         abort(c);
     }
@@ -496,30 +490,29 @@ fn test_fastopen_server() {
 
 fn test_fastopen_keys() {
     const KEY: &CStr = c"/proc/sys/net/ipv4/tcp_fastopen_key";
-    const TCP_FASTOPEN_KEY: i32 = 33;
     let mut t = T::new(b"TCP_FASTOPEN_KEYS");
     let s = tcp();
     let mut k = [0u8; 32];
     for (i, b) in k.iter_mut().enumerate() {
         *b = i as u8;
     }
-    let r = sys_setsockopt(s, IPPROTO_TCP, TCP_FASTOPEN_KEY, k.as_ptr(), 32);
+    let r = sys_setsockopt(s, TCP_FASTOPEN_KEY, &k);
     t.eq(b"set", r, 0);
     t.eq(
         b"bad len",
-        sys_setsockopt(s, IPPROTO_TCP, TCP_FASTOPEN_KEY, k.as_ptr(), 20),
+        sys_setsockopt(s, TCP_FASTOPEN_KEY, &k[..20]),
         EINVAL,
     );
     let mut g = [0u8; 40];
     let mut len = g.len() as u32;
-    let r = sys_getsockopt(s, IPPROTO_TCP, TCP_FASTOPEN_KEY, g.as_mut_ptr(), &mut len);
+    let r = sys_getsockopt(s, TCP_FASTOPEN_KEY, &mut g, &mut len);
     t.ok(b"get", r == 0 && len == 32 && g[..32] == k, i64::from(len));
     close(s);
     // A socket without keys reads none, never its namespace's (Linux
     // tcp_fastopen_get_cipher with the socket)
     let s = tcp();
     let mut len = g.len() as u32;
-    let r = sys_getsockopt(s, IPPROTO_TCP, TCP_FASTOPEN_KEY, g.as_mut_ptr(), &mut len);
+    let r = sys_getsockopt(s, TCP_FASTOPEN_KEY, &mut g, &mut len);
     t.ok(b"no keys", r == 0 && len == 0, i64::from(len));
     close(s);
     let mut old = [0u8; 128];
@@ -538,7 +531,6 @@ fn test_fastopen_keys() {
 fn test_fastopen_client() {
     const TFO: &CStr = c"/proc/sys/net/ipv4/tcp_fastopen";
     const MSG_FASTOPEN: i32 = 0x2000_0000;
-    const TCP_FASTOPEN_CONNECT: i32 = 30;
     let mut t = T::new(b"TCP_FASTOPEN_CLIENT");
     t.ok(
         b"blackhole default",
@@ -562,7 +554,7 @@ fn test_fastopen_client() {
     let l = tcp();
     bind(l, LO, 0);
     let pl = port(l);
-    setint(l, IPPROTO_TCP, TCP_FASTOPEN, 5);
+    setint(l, TCP_FASTOPEN, 5);
     sys_listen(l, 8);
     let mut b = [0u8; 8];
     // First: a cookie request, the data after the handshake
@@ -592,11 +584,7 @@ fn test_fastopen_client() {
     // TCP_FASTOPEN_CONNECT: connect returns at once, the write sends
     // the SYN with its data
     let c = tcp();
-    t.eq(
-        b"fastopen_connect",
-        setint(c, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, 1),
-        0,
-    );
+    t.eq(b"fastopen_connect", setint(c, TCP_FASTOPEN_CONNECT, 1), 0);
     t.eq(b"connect", connect(c, LO, pl), 0);
     t.ok(b"writable", poll1(c, 4, 0).1 & 4 != 0, 0);
     t.eq(b"write", send(c, b"x", 0), 1);
@@ -640,8 +628,6 @@ fn answers(r: i32, port: u16) -> i64 {
 
 fn test_fastopen_deferred() {
     const TFO: &CStr = c"/proc/sys/net/ipv4/tcp_fastopen";
-    const TCP_FASTOPEN_CONNECT: i32 = 30;
-    const TCP_INFO: i32 = 11;
     const SYN_SENT: i64 = 2;
     let mut t = T::new(b"TCP_FASTOPEN_DEFERRED");
     let mut old = [0u8; 16];
@@ -654,16 +640,16 @@ fn test_fastopen_deferred() {
     let l = tcp();
     bind(l, LO, 0);
     let pl = port(l);
-    setint(l, IPPROTO_TCP, TCP_FASTOPEN, 5);
+    setint(l, TCP_FASTOPEN, 5);
     sys_listen(l, 8);
     let c = tcp();
-    setint(c, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, 1);
+    setint(c, TCP_FASTOPEN_CONNECT, 1);
     t.eq(b"connect", connect(c, LO, pl), 0);
     let pc = port(c);
     let state = || {
         let mut b = [0u8; 8];
         let mut len = 8u32;
-        sys_getsockopt(c, IPPROTO_TCP, TCP_INFO, b.as_mut_ptr(), &mut len);
+        sys_getsockopt(c, TCP_INFO, &mut b, &mut len);
         i64::from(b[0])
     };
     t.eq(b"deferred", state(), SYN_SENT);

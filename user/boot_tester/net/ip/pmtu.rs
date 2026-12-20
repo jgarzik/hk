@@ -2,9 +2,9 @@
 
 use super::*;
 use crate::net::rtnl_ack::in_netns;
-use crate::net::sk::{self, SOL_IP, bind, close, getint};
+use crate::net::sk::{self, bind, close, getint};
+use hk_syscall::IP_MTU;
 
-const IP_MTU: i32 = 14;
 /// ip_rt_min_pmtu
 const MIN_PMTU: i64 = 552;
 
@@ -18,7 +18,7 @@ pub fn run_tests() {
 fn path_mtu() -> i64 {
     let fd = sk::udp();
     sk::connect(fd, PEER, 6604);
-    let m = getint(fd, SOL_IP, IP_MTU).1;
+    let m = getint(fd, IP_MTU).1;
     close(fd);
     i64::from(m)
 }
@@ -119,7 +119,7 @@ fn local(name: &'static [u8]) -> bool {
     let fd = sk::udp();
     t.eq(b"bind", bind(fd, ME, 0), 0);
     t.eq(b"connect", sk::connect(fd, ME, 6604), 0);
-    let m = |fd| i64::from(getint(fd, SOL_IP, IP_MTU).1);
+    let m = |fd| i64::from(getint(fd, IP_MTU).1);
     t.eq(b"before", m(fd), 65535);
     let (mut b, mut p) = ([0u8; 64], [0u8; 96]);
     let k = icmp_err((3, 4), [0, 0, 5, 0x78], sk::port(fd), (ME, 6604), &mut b);

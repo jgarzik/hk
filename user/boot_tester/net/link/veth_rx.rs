@@ -2,23 +2,21 @@
 //! __dev_forward_skb): nothing over the peer's MTU gets through, and the
 //! packet mark does not leave the namespace
 
+use hk_syscall::sys_attach_filter;
 use hk_syscall::{
-    CLONE_NEWNET, sys_close, sys_exit, sys_fork, sys_pipe2, sys_read, sys_setsockopt, sys_unshare,
-    sys_write,
+    CLONE_NEWNET, SO_MARK, sys_close, sys_exit, sys_fork, sys_pipe2, sys_read, sys_setsockopt,
+    sys_unshare, sys_write,
 };
 
 use super::{index, set_flags};
 use crate::harness::T;
 use crate::net::nl::*;
-use crate::net::packet::{ETH_P_TEST, Sll, bound, find, fprog, sendto_ll, test_frame};
+use crate::net::packet::{ETH_P_TEST, Sll, bound, find, insns, sendto_ll, test_frame};
 use crate::net::rtnl_ack::in_netns;
 use crate::net::tcp_xfer::wait_child;
 use crate::net::vdev::create_veth_req;
 
 const IFLA_STATS: u16 = 7;
-const SOL_SOCKET: i32 = 1;
-const SO_MARK: i32 = 36;
-const SO_ATTACH_FILTER: i32 = 26;
 const SOCK_RAW: i32 = 3;
 
 pub fn run_tests() {
@@ -125,26 +123,23 @@ fn mark(name: &'static [u8]) -> bool {
 /// A packet socket on link `idx` that passes frames marked `want`
 fn filtered(idx: u32, want: u32) -> i32 {
     let fd = bound(SOCK_RAW, ETH_P_TEST, idx as i32);
-    let mut ins = [0u8; 128];
-    let p = fprog(
-        &[
-            // ld [SKF_AD_OFF + SKF_AD_MARK]
-            (0x20, 0, 0, 0xffff_f000 + 20),
-            (0x15, 0, 1, want),
-            (0x06, 0, 0, 0xffff),
-            (0x06, 0, 0, 0),
-        ],
-        &mut ins,
-    );
-    sys_setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, p.as_ptr(), 16);
+
+    let p = insns([
+        // ld [SKF_AD_OFF + SKF_AD_MARK]
+        (0x20, 0, 0, 0xffff_f000 + 20),
+        (0x15, 0, 1, want),
+        (0x06, 0, 0, 0xffff),
+        (0x06, 0, 0, 0),
+    ]);
+    sys_attach_filter(fd, &p);
     fd
 }
 
 /// Send a test frame marked `mark` on link `idx`
 fn send_marked(idx: u32, mark: u32) {
     let tx = bound(SOCK_RAW, ETH_P_TEST, idx as i32);
-    let m = core::ptr::from_ref(&mark).cast();
-    sys_setsockopt(tx, SOL_SOCKET, SO_MARK, m, 4);
+
+    sys_setsockopt(tx, SO_MARK, &mark);
     let mut f = [0u8; 64];
     let to = Sll::new(ETH_P_TEST, idx as i32);
     sendto_ll(tx, test_frame(&mut f, 9, 60), &to, 20);

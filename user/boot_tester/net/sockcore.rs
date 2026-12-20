@@ -6,11 +6,15 @@
 //! parity), nonblocking connect with SO_ERROR.
 
 use crate::path::Path;
+use hk_syscall::SYS_SOCKETPAIR;
 use hk_syscall::{
-    AF_INET, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, SockAddrIn, Stat, sys_accept, sys_bind,
-    sys_close, sys_connect, sys_exit, sys_fork, sys_fstat, sys_getpeername, sys_getsockname,
-    sys_getsockopt, sys_listen, sys_lseek, sys_pipe, sys_readlink, sys_recvfrom, sys_recvmsg,
-    sys_sendmsg, sys_sendto, sys_setresuid, sys_setsockopt, sys_socket, sys_socketpair, sys_wait4,
+    AF_INET, SO_ERROR, SO_REUSEADDR, SO_REUSEPORT, SO_TYPE, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM,
+    Stat, TCP_INFO, sys_accept, sys_bind, sys_close, sys_connect, sys_exit, sys_fork, sys_fstat,
+    sys_getpeername, sys_getsockname, sys_getsockopt, sys_listen, sys_lseek, sys_pipe,
+    sys_readlink, sys_sendto, sys_setresuid, sys_setsockopt, sys_socket, sys_socketpair, sys_wait4,
+};
+use hk_syscall::{
+    SYS_GETPEERNAME, SYS_GETSOCKNAME, SYS_RECVMSG, SYS_SENDMSG, Span, sys_recv, syscall6,
 };
 
 use crate::harness::T;
@@ -128,11 +132,10 @@ fn test_create_errors() {
         sys_socketpair(AF_INET, SOCK_STREAM, 0, &mut sv),
         EOPNOTSUPP,
     );
-    t.eq(
-        b"socketpair EFAULT",
-        sys_socketpair(AF_INET, SOCK_DGRAM, 0, BAD as *mut [i32; 2]),
-        EFAULT,
-    );
+    let (inet, dgram) = (AF_INET as u64, SOCK_DGRAM as u64);
+    // SAFETY: nothing is mapped at `BAD`
+    let r = unsafe { syscall6(SYS_SOCKETPAIR, inet, dgram, 0, BAD, 0, 0) };
+    t.eq(b"socketpair EFAULT", r, EFAULT);
     t.done();
 }
 
@@ -143,26 +146,21 @@ fn test_not_socket() {
     sys_pipe(&mut p);
     let mut a = sin(ANY, 0);
     let mut len = 16u32;
-    let ap = &mut a as *mut SockAddrIn as *mut u8;
     t.eq(
         b"getsockname pipe",
-        sys_getsockname(p[0], ap, &mut len),
+        sys_getsockname(p[0], &mut a, &mut len),
         ENOTSOCK,
     );
     t.eq(b"bind pipe", bind(p[0], LO, 0), ENOTSOCK);
     t.eq(
         b"getsockname badfd",
-        sys_getsockname(999, ap, &mut len),
+        sys_getsockname(999, &mut a, &mut len),
         EBADF,
     );
     let fd = udp();
     t.eq(b"lseek", sys_lseek(fd, 0, 0), ESPIPE);
     t.eq(b"listen udp", sys_listen(fd, 1), EOPNOTSUPP);
-    t.eq(
-        b"accept udp",
-        sys_accept(fd, core::ptr::null_mut(), core::ptr::null_mut()),
-        EOPNOTSUPP,
-    );
+    t.eq(b"accept udp", sys_accept(fd), EOPNOTSUPP);
     close(fd);
     close(p[0]);
     close(p[1]);
@@ -173,70 +171,52 @@ fn test_not_socket() {
 fn test_efault() {
     let mut t = T::new(b"SOCKCORE_EFAULT");
     let (fd, port) = udp_lo();
-    let b = BAD as *mut u8;
+    let b = bad_span(16);
     let mut len = 16u32;
-    t.eq(b"bind", sys_bind(fd, b, 16), EFAULT);
-    t.eq(b"connect", sys_connect(fd, b, 16), EFAULT);
+    // SAFETY: nothing is mapped at `BAD`
+    let name = |nr| unsafe { syscall6(nr, fd as u64, BAD, BAD, 0, 0, 0) };
+    t.eq(b"bind", sys_bind(fd, b), EFAULT);
+    t.eq(b"connect", sys_connect(fd, b), EFAULT);
     t.eq(
         b"sendto buf",
-        sys_sendto(fd, b, 8, 0, sa(&sin(LO, port)), 16),
+        sys_sendto(fd, bad_span(8), 0, &sin(LO, port)),
         EFAULT,
     );
-    t.eq(
-        b"sendto addr",
-        sys_sendto(fd, b"x".as_ptr(), 1, 0, b, 16),
-        EFAULT,
-    );
+    t.eq(b"sendto addr", sys_sendto(fd, b"x", 0, b), EFAULT);
     t.eq(
         b"getsockname addr",
         sys_getsockname(fd, b, &mut len),
         EFAULT,
     );
-    t.eq(
-        b"getsockname len",
-        sys_getsockname(fd, b, BAD as *mut u32),
-        EFAULT,
-    );
+    t.eq(b"getsockname len", name(SYS_GETSOCKNAME), EFAULT);
     // Unconnected: getname fails before the user length is read
-    t.eq(
-        b"getpeername len",
-        sys_getpeername(fd, b, BAD as *mut u32),
-        ENOTCONN,
-    );
-    let v = 1i32;
+    t.eq(b"getpeername len", name(SYS_GETPEERNAME), ENOTCONN);
+    let mut v = 1i32;
+
     t.eq(
         b"setsockopt",
-        sys_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, b, 4),
+        sys_setsockopt(fd, SO_REUSEADDR, bad_span(4)),
         EFAULT,
     );
     let mut l4 = 4u32;
     t.eq(
         b"getsockopt val",
-        sys_getsockopt(fd, SOL_SOCKET, SO_TYPE, b, &mut l4),
+        sys_getsockopt(fd, SO_TYPE, bad_span(4), &mut l4),
         EFAULT,
     );
-    t.eq(
-        b"getsockopt len",
-        sys_getsockopt(
-            fd,
-            SOL_SOCKET,
-            SO_TYPE,
-            &v as *const i32 as *mut u8,
-            BAD as *mut u32,
-        ),
-        EFAULT,
-    );
-    t.eq(b"sendmsg", sys_sendmsg(fd, BAD as *const _, 0), EFAULT);
-    t.eq(b"recvmsg", sys_recvmsg(fd, BAD as *mut _, 0), EFAULT);
+    // SAFETY: `v` is ours, and no length is mapped at `BAD`
+    let r = unsafe { raw_getsockopt(fd, SO_TYPE, &raw mut v as u64, BAD) };
+    t.eq(b"getsockopt len", r, EFAULT);
+    // SAFETY: as above
+    let msg = |nr| unsafe { syscall6(nr, fd as u64, BAD, 0, 0, 0, 0) };
+    t.eq(b"sendmsg", msg(SYS_SENDMSG), EFAULT);
+    t.eq(b"recvmsg", msg(SYS_RECVMSG), EFAULT);
     // A fault copying the datagram out consumes it (Linux udp_recvmsg)
     send_to(fd, b"lost", LO, port, 0);
     // (an unmapped address inside user space: access_ok passes)
-    let hole = 0x4000_0000_0000u64 as *mut u8;
-    t.eq(
-        b"recvfrom buf",
-        sys_recvfrom(fd, hole, 8, 0, core::ptr::null_mut(), core::ptr::null_mut()),
-        EFAULT,
-    );
+    // SAFETY: nothing is mapped there
+    let hole = unsafe { Span::new(0x4000_0000_0000u64 as *mut u8, 8) };
+    t.eq(b"recvfrom buf", sys_recv(fd, hole, 0), EFAULT);
     let mut buf = [0u8; 8];
     t.eq(
         b"datagram consumed",
@@ -256,12 +236,11 @@ fn test_names() {
     t.ok(b"unbound name", a == ANY && p == 0, p as i64);
     let mut s = sin(ANY, 0);
     let mut len = 16u32;
-    let sp = &mut s as *mut SockAddrIn as *mut u8;
-    t.eq(b"no peer", sys_getpeername(fd, sp, &mut len), ENOTCONN);
+    t.eq(b"no peer", sys_getpeername(fd, &mut s, &mut len), ENOTCONN);
     bind(fd, LO, 0);
     let mut short = [0xffu8; 16];
     let mut l = 4u32;
-    let r = sys_getsockname(fd, short.as_mut_ptr(), &mut l);
+    let r = sys_getsockname(fd, &mut short, &mut l);
     t.ok(
         b"short addrlen",
         r == 0 && l == 16 && short[4] == 0xff && short[0] == 2,
@@ -287,14 +266,14 @@ fn test_tcp_bind_rules() {
     close(a);
     close(b);
     let (c, d) = (tcp(), tcp());
-    setint(c, SOL_SOCKET, SO_REUSEADDR, 1);
-    setint(d, SOL_SOCKET, SO_REUSEADDR, 1);
+    setint(c, SO_REUSEADDR, 1);
+    setint(d, SO_REUSEADDR, 1);
     t.eq(b"reuse c", bind(c, LO, p), 0);
     t.eq(b"reuse d", bind(d, LO, p), 0);
     t.eq(b"listen c", sys_listen(c, 1), 0);
     t.eq(b"listen d", sys_listen(d, 1), EADDRINUSE);
     let e = tcp();
-    setint(e, SOL_SOCKET, SO_REUSEADDR, 1);
+    setint(e, SO_REUSEADDR, 1);
     t.eq(b"reuse vs listener", bind(e, LO, p), EADDRINUSE);
     close(c);
     close(d);
@@ -347,14 +326,14 @@ static mut SHARED_PORT: u16 = 0;
 fn test_reuseport_owner() {
     let mut t = T::new(b"SOCKCORE_REUSEPORT_UID");
     let (a, u) = (tcp(), udp());
-    setint(a, SOL_SOCKET, SO_REUSEPORT, 1);
-    setint(u, SOL_SOCKET, SO_REUSEPORT, 1);
+    setint(a, SO_REUSEPORT, 1);
+    setint(u, SO_REUSEPORT, 1);
     bind(a, LO, 0);
     let p = port(a);
     t.eq(b"udp bind", bind(u, LO, p), 0);
     let (b, v) = (tcp(), udp());
-    setint(b, SOL_SOCKET, SO_REUSEPORT, 1);
-    setint(v, SOL_SOCKET, SO_REUSEPORT, 1);
+    setint(b, SO_REUSEPORT, 1);
+    setint(v, SO_REUSEPORT, 1);
     t.eq(b"same uid tcp", bind(b, LO, p), 0);
     t.eq(b"same uid udp", bind(v, LO, p), 0);
     close(b);
@@ -363,8 +342,8 @@ fn test_reuseport_owner() {
     fn child() -> u64 {
         let p = unsafe { SHARED_PORT };
         let (x, y) = (tcp(), udp());
-        setint(x, SOL_SOCKET, SO_REUSEPORT, 1);
-        setint(y, SOL_SOCKET, SO_REUSEPORT, 1);
+        setint(x, SO_REUSEPORT, 1);
+        setint(y, SO_REUSEPORT, 1);
         if bind(x, LO, p) != EADDRINUSE {
             return 1;
         }
@@ -388,14 +367,14 @@ fn test_unique_tuple() {
     sys_listen(l, 4);
     let lp = port(l);
     let (a, b) = (tcp(), tcp());
-    setint(a, SOL_SOCKET, SO_REUSEADDR, 1);
-    setint(b, SOL_SOCKET, SO_REUSEADDR, 1);
+    setint(a, SO_REUSEADDR, 1);
+    setint(b, SO_REUSEADDR, 1);
     bind(a, LO, 0);
     let p = port(a);
     t.eq(b"bind b", bind(b, LO, p), 0);
     t.eq(b"connect a", connect(a, LO, lp), 0);
     t.eq(b"connect b", connect(b, LO, lp), EADDRNOTAVAIL);
-    let c = sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+    let c = sys_accept(l) as i32;
     t.ok(b"accept", c >= 0, c as i64);
     for f in [a, b, c, l] {
         close(f);
@@ -447,15 +426,11 @@ fn test_nonblock_refused() {
     if r == EINPROGRESS {
         let (pr, ev) = poll1(fd, 4 /* POLLOUT */, 5000);
         t.ok(b"poll", pr == 1 && ev & 4 != 0, ev as i64);
-        let err = getint(fd, SOL_SOCKET, SO_ERROR).1 as i64;
+        let err = getint(fd, SO_ERROR).1 as i64;
         if !t.eq(b"SO_ERROR", err, -ECONNREFUSED) {
             refused_diag(fd, dead, ev);
         }
-        t.eq(
-            b"SO_ERROR cleared",
-            getint(fd, SOL_SOCKET, SO_ERROR).1 as i64,
-            0,
-        );
+        t.eq(b"SO_ERROR cleared", getint(fd, SO_ERROR).1 as i64, 0);
     }
     close(fd);
     let b = tcp();
@@ -477,17 +452,11 @@ fn refused_diag(fd: i32, dead: u16, ev: i16) {
     };
     let mut info = [0u8; 8];
     let mut len = 8u32;
-    sys_getsockopt(
-        fd,
-        6,  /* IPPROTO_TCP */
-        11, /* TCP_INFO */
-        info.as_mut_ptr(),
-        &mut len,
-    );
+    sys_getsockopt(fd, TCP_INFO, &mut info, &mut len);
     let lp = port(fd);
     let mut ra = sin(ANY, 0);
     let mut rlen = 16u32;
-    sys_getpeername(fd, &mut ra as *mut SockAddrIn as *mut u8, &mut rlen);
+    sys_getpeername(fd, &mut ra, &mut rlen);
     print(b"  poll ev, tcp state, dead port, local port, peer port:");
     for n in [
         ev as i64,
@@ -563,7 +532,7 @@ fn test_churn() {
     for _ in 0..1000 {
         let c = tcp();
         let r = connect(c, LO, fixed);
-        let a = sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+        let a = sys_accept(l) as i32;
         if !t.eq(b"pair connect", r, 0) || !t.ok(b"pair accept", a >= 0, a as i64) {
             close(c);
             break;

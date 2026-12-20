@@ -14,16 +14,18 @@
 
 use core::ffi::CStr;
 use hk_syscall::{
-    AF_UNIX, O_RDONLY, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, Stat, sys_bind, sys_close, sys_connect,
-    sys_finit_module, sys_fstat, sys_listen, sys_open, sys_setsockopt, sys_socket, sys_stat,
-    sys_unlink,
+    AF_UNIX, IP_TOS, NETLINK_ADD_MEMBERSHIP, NETLINK_PKTINFO, O_RDONLY, PACKET_ADD_MEMBERSHIP,
+    PACKET_AUXDATA, PACKET_RX_RING, SO_REUSEADDR, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, Stat,
+    sys_bind, sys_close, sys_connect, sys_finit_module, sys_fstat, sys_listen, sys_open,
+    sys_setsockopt, sys_socket, sys_stat, sys_unlink,
 };
+use hk_syscall::{BPF_K, BPF_RET, bpf_stmt, sys_attach_filter};
 
 use crate::harness::T;
 use crate::helpers::{host_mode, println, skip};
 use crate::net::nl::*;
 use crate::net::rtnl_ack::in_netns;
-use crate::net::sk::{self, LO, SO_REUSEADDR, SOL_SOCKET};
+use crate::net::sk::{self, LO};
 use crate::net::unix;
 
 const NETLINK_SOCK_DIAG: i32 = 4;
@@ -257,7 +259,7 @@ fn tcp_one(name: &'static [u8]) -> bool {
     };
     let (l, lp) = listener();
     let c = sk::tcp();
-    sk::setint(c, sk::SOL_IP, sk::IP_TOS, 0x10);
+    sk::setint(c, IP_TOS, 0x10);
     t.eq(b"connect", sk::connect(c, LO, lp), 0);
     let cp = sk::port(c);
     let bit = |a: u16| 1u8 << (a - 1);
@@ -419,9 +421,9 @@ fn unix_one(name: &'static [u8]) -> bool {
     sa[2..].copy_from_slice(NAME_NUL);
     let l = sys_socket(AF_UNIX, SOCK_STREAM, 0) as i32;
     let c = sys_socket(AF_UNIX, SOCK_STREAM, 0) as i32;
-    t.eq(b"bind", sys_bind(l, sa.as_ptr(), sa.len() as u32), 0);
+    t.eq(b"bind", sys_bind(l, &sa), 0);
     sys_listen(l, 5);
-    t.eq(b"connect", sys_connect(c, sa.as_ptr(), sa.len() as u32), 0);
+    t.eq(b"connect", sys_connect(c, &sa), 0);
     let mut st = Stat::default();
     sys_stat(PATH, &mut st);
     let e = one(&mut nl, &mut unix_req(ino(l), show, ANY_COOKIE), &mut |m| {
@@ -456,42 +458,27 @@ fn show_req(family: i32, protocol: u8, show: u32) -> Req {
 
 fn packet(name: &'static [u8]) -> bool {
     const HDR: usize = 16;
-    const SOL_PACKET: i32 = 263;
-    const PACKET_ADD_MEMBERSHIP: i32 = 1;
-    const PACKET_RX_RING: i32 = 5;
-    const PACKET_AUXDATA: i32 = 8;
-    const SO_ATTACH_FILTER: i32 = 26;
     let mut t = T::new(name);
     let Some(mut nl) = setup() else {
         return false;
     };
     let s = sys_socket(AF_PACKET, SOCK_DGRAM, 0x0008) as i32;
-    sk::setint(s, SOL_PACKET, PACKET_AUXDATA, 1);
+    sk::setint(s, PACKET_AUXDATA, 1);
     // ifindex 1, PACKET_MR_PROMISC
     let mreq: [u32; 4] = [1, 1, 0, 0];
-    let p = (&raw const mreq).cast();
+
     t.eq(
         b"member",
-        sys_setsockopt(s, SOL_PACKET, PACKET_ADD_MEMBERSHIP, p, 16),
+        sys_setsockopt(s, PACKET_ADD_MEMBERSHIP, &mreq),
         0,
     );
     // Two blocks of two frames
     let ring: [u32; 4] = [4096, 2, 2048, 4];
-    let p = (&raw const ring).cast();
-    t.eq(
-        b"ring",
-        sys_setsockopt(s, SOL_PACKET, PACKET_RX_RING, p, 16),
-        0,
-    );
+
+    t.eq(b"ring", sys_setsockopt(s, PACKET_RX_RING, &ring), 0);
     // ret #77
-    let insn = [0x06u8, 0, 0, 0, 77, 0, 0, 0];
-    let prog: [u64; 2] = [1, insn.as_ptr() as u64];
-    let p = (&raw const prog).cast();
-    t.eq(
-        b"filter",
-        sys_setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, p, 16),
-        0,
-    );
+    let prog = [bpf_stmt(BPF_RET | BPF_K, 77)];
+    t.eq(b"filter", sys_attach_filter(s, &prog), 0);
     let n = nl.dump(&mut show_req(AF_PACKET, 0, 0x3f), &mut |m| {
         t.eq(b"type", m.body[1].into(), SOCK_DGRAM.into());
         t.eq(
@@ -515,7 +502,11 @@ fn packet(name: &'static [u8]) -> bool {
         t.ok(b"no tx ring", m.attr(HDR, 3).is_none(), 0);
         t.eq(b"uid", m.attr_u32(HDR, 5).map_or(-1, i64::from), 0);
         t.ok(b"mem", m.attr(HDR, 6).is_some_and(|b| b.len() == 36), 0);
-        t.ok(b"program", m.attr(HDR, 7) == Some(&insn[..]), 0);
+        t.ok(
+            b"program",
+            m.attr(HDR, 7) == Some(&[6, 0, 0, 0, 77, 0, 0, 0][..]),
+            0,
+        );
     });
     t.eq(b"sockets", n.into(), 1);
     let n = nl.dump(&mut show_req(AF_PACKET, 3, 0), &mut |_| {});
@@ -535,12 +526,8 @@ fn netlink(name: &'static [u8]) -> bool {
     };
     // A member of group 3 that never gets a port id
     let s = sys_socket(AF_NETLINK, SOCK_RAW, NETLINK_USERSOCK) as i32;
-    t.eq(
-        b"join",
-        sk::setint(s, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, 3),
-        0,
-    );
-    sk::setint(s, SOL_NETLINK, NETLINK_PKTINFO, 1);
+    t.eq(b"join", sk::setint(s, NETLINK_ADD_MEMBERSHIP, 3), 0);
+    sk::setint(s, NETLINK_PKTINFO, 1);
     let mut seen = 0;
     nl.dump(&mut show_req(AF_NETLINK, 2, 0xb), &mut |m| {
         if m.u32_at(16) != ino(s) {
@@ -580,7 +567,7 @@ fn many(name: &'static [u8]) -> bool {
         if s < 0 {
             break;
         }
-        sk::setint(s, SOL_SOCKET, SO_REUSEADDR, 1);
+        sk::setint(s, SO_REUSEADDR, 1);
         *p = (port, 0);
         made += 1;
     }

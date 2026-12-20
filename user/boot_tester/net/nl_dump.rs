@@ -12,7 +12,8 @@
 //! - NL_DUMP_TOOBIG: an object larger than a part ends the dump with
 //!   EMSGSIZE in NLMSG_DONE; a reader with a larger buffer gets it all
 
-use hk_syscall::{sys_recvfrom, sys_sendto, sys_setsockopt};
+use hk_syscall::{BPF_K, BPF_RET, bpf_stmt, sys_attach_filter};
+use hk_syscall::{NETLINK_ADD_MEMBERSHIP, sys_recv, sys_sendto, sys_setsockopt};
 
 use crate::harness::T;
 use crate::helpers::{host_mode, println};
@@ -228,42 +229,17 @@ fn tables(name: &'static [u8]) -> bool {
 }
 
 fn filter(name: &'static [u8]) -> bool {
-    const SOL_SOCKET: i32 = 1;
-    const SO_ATTACH_FILTER: i32 = 26;
-    /// struct sock_fprog on 64-bit: the length, then the pointer
-    #[repr(C)]
-    struct Fprog {
-        len: u16,
-        filter: *const [u8; 8],
-    }
     let mut t = T::new(name);
     let Some(mut nl) = Nl::open() else {
         return false;
     };
     // BPF_RET | BPF_K, 0: drop everything
-    let insn = [0x06u8, 0, 0, 0, 0, 0, 0, 0];
-    let prog = Fprog {
-        len: 1,
-        filter: &insn,
-    };
-    let r = sys_setsockopt(
-        nl.fd,
-        SOL_SOCKET,
-        SO_ATTACH_FILTER,
-        (&raw const prog).cast(),
-        size_of::<Fprog>() as u32,
-    );
+    let prog = [bpf_stmt(BPF_RET | BPF_K, 0)];
+    let r = sys_attach_filter(nl.fd, &prog);
     t.eq(b"attach", r, 0);
     nl.send(&mut Req::new(RTM_GETLINK, NLM_F_DUMP, &ifinfo(0, 0, 0)));
     let buf = rxbuf();
-    let n = sys_recvfrom(
-        nl.fd,
-        buf.as_mut_ptr(),
-        buf.len(),
-        MSG_DONTWAIT,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-    );
+    let n = sys_recv(nl.fd, &mut *buf, MSG_DONTWAIT);
     t.eq(b"nothing passes", n, EAGAIN);
     !t.failed()
 }
@@ -304,7 +280,7 @@ fn big_req(nl: &mut Nl, head: &mut Req, ty: u16, n: u32, rec: &dyn Fn(u32) -> [u
     let len = at + alen;
     buf[..4].copy_from_slice(&(len as u32).to_ne_bytes());
     let k = nladdr(0, 0);
-    sys_sendto(nl.fd, buf.as_ptr(), len, 0, k.as_ptr(), 12);
+    sys_sendto(nl.fd, &buf[..len as usize], 0, &k);
     nl.wait_ack(1).into()
 }
 
@@ -454,7 +430,7 @@ fn no_attribute_holds(t: &mut T, cfg: &mut Nl) {
     let g = RTNLGRP_IPV4_ROUTE;
     t.eq(
         b"join",
-        sys_setsockopt(nl.fd, 270, 1, (&raw const g).cast(), 4),
+        sys_setsockopt(nl.fd, NETLINK_ADD_MEMBERSHIP, &g),
         0,
     );
     let mut r = big_route();

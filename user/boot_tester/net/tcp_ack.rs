@@ -32,7 +32,7 @@ pub fn run_tests() {
 /// End `fd` with a RST: nothing is resent to the played peer later
 fn abort(fd: i32) {
     let linger0 = [1i32, 0];
-    sys_setsockopt(fd, SOL_SOCKET, SO_LINGER, linger0.as_ptr().cast(), 8);
+    sys_setsockopt(fd, SO_LINGER, &linger0);
     close(fd);
 }
 
@@ -51,7 +51,7 @@ fn test_fin_delack() {
     t.eq(b"syn-ack", f, i64::from(SYN | ACK));
     t.eq(b"ack", peer.send(pl, Y + 1, s + 1, ACK), 40);
     t.eq(b"ready", poll1(l, 1, 1000).0, 1);
-    let a = sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+    let a = sys_accept(l) as i32;
     // The first data is ACKed at once, and sets the delay
     peer.send_full(PEER_PORT, pl, Y + 1, s + 1, ACK | PSH, &[], b"hi");
     let (f, _, ack) = got(peer.from(pl, 1000));

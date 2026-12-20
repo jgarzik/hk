@@ -15,6 +15,7 @@ use crate::helpers::msleep;
 use crate::net::sk::*;
 use crate::proc::sysctl::{read_file, write_file};
 use core::ffi::CStr;
+use hk_syscall::SO_RCVBUFFORCE;
 
 const PATH: &CStr = c"/proc/sys/net/ipv4/udp_mem";
 const SOCKS: usize = 4;
@@ -112,7 +113,7 @@ fn test_sockstat() {
     let mut rx = [-1i32; SOCKS];
     for fd in rx.iter_mut() {
         let (s, _) = udp_lo();
-        t.eq(b"rcvbuf", setint(s, SOL_SOCKET, SO_RCVBUFFORCE, 4 << 20), 0);
+        t.eq(b"rcvbuf", setint(s, SO_RCVBUFFORCE, 4 << 20), 0);
         *fd = s;
     }
     let tx = udp();

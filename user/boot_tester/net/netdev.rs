@@ -16,7 +16,7 @@
 use hk_syscall::{
     AF_INET, CLONE_NEWNET, O_RDONLY, POLLIN, PollFd, SIOCGIFHWADDR, SIOCGIFNAME, SOCK_DGRAM,
     SockAddrIn, htonl, htons, make_ipv4, sys_bind, sys_close, sys_exit, sys_fork, sys_open,
-    sys_poll, sys_read, sys_recvfrom, sys_sendto, sys_socket, sys_unshare, sys_wait4,
+    sys_poll, sys_read, sys_recv, sys_sendto, sys_socket, sys_unshare, sys_wait4,
 };
 
 use crate::harness::{fail_num, pass};
@@ -155,31 +155,16 @@ fn test_lo_counters() {
     }
     let fd = fd as i32;
     let addr = sockaddr(127, 0, 0, 1, PORT);
-    let alen = core::mem::size_of::<SockAddrIn>() as u32;
-    if sys_bind(fd, &addr as *const SockAddrIn as *const u8, alen) != 0 {
+    if sys_bind(fd, &addr) != 0 {
         sys_close(fd as u64);
         println(b"LO_COUNTERS:FAIL bind");
         return;
     }
     let msg = b"lo counter probe";
-    let sent = sys_sendto(
-        fd,
-        msg.as_ptr(),
-        msg.len(),
-        0,
-        &addr as *const SockAddrIn as *const u8,
-        alen,
-    );
+    let sent = sys_sendto(fd, msg, 0, &addr);
     let mut rbuf = [0u8; 64];
     let got = if wait_readable(fd, 5000) {
-        sys_recvfrom(
-            fd,
-            rbuf.as_mut_ptr(),
-            rbuf.len(),
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        )
+        sys_recv(fd, &mut rbuf, 0)
     } else {
         -11
     };
@@ -318,7 +303,6 @@ fn test_eth0_dns() {
     }
     let fd = fd as i32;
     let server = sockaddr(10, 0, 2, 3, 53);
-    let alen = core::mem::size_of::<SockAddrIn>() as u32;
     let mut q = [0u8; 64];
     let mut reply = [0u8; 512];
     let mut got = -1i64;
@@ -326,28 +310,14 @@ fn test_eth0_dns() {
     // A few tries: the first query also waits for ARP resolution
     for _ in 0..3 {
         let qlen = dns_query(id, &mut q);
-        let s = sys_sendto(
-            fd,
-            q.as_ptr(),
-            qlen,
-            0,
-            &server as *const SockAddrIn as *const u8,
-            alen,
-        );
+        let s = sys_sendto(fd, &q[..qlen as usize], 0, &server);
         if s != qlen as i64 {
             fail_num(b"ETH0_DNS:FAIL sendto ", s);
             sys_close(fd as u64);
             return;
         }
         if wait_readable(fd, 3000) {
-            got = sys_recvfrom(
-                fd,
-                reply.as_mut_ptr(),
-                reply.len(),
-                0,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-            );
+            got = sys_recv(fd, &mut reply, 0);
             if got >= 12 && u16::from_be_bytes([reply[0], reply[1]]) == id {
                 break;
             }
@@ -401,7 +371,7 @@ fn test_eth0_dns_connected() {
     t.eq(b"connect", connect(fd, [10, 0, 2, 3], 53), 0);
     let (ip, p) = name(fd);
     t.ok(b"source", ip == [10, 0, 2, 15] && p != 0, ip[3] as i64);
-    setint(fd, SOL_IP, IP_PKTINFO, 1);
+    setint(fd, IP_PKTINFO, 1);
     let mut q = [0u8; 64];
     let mut id = 0x5a17u16;
     let mut ok = false;
@@ -417,7 +387,7 @@ fn test_eth0_dns_connected() {
             let (n, _, cl) = recv_msg(fd, &mut reply, &mut ctl, MSG_DONTWAIT);
             if n >= 12 && u16::from_be_bytes([reply[0], reply[1]]) == id && reply[2] & 0x80 != 0 {
                 ok = true;
-                ifidx = cmsg_find(&ctl, cl, SOL_IP, IP_PKTINFO)
+                ifidx = cmsg_find(&ctl, cl, SOL_IP, IP_PKTINFO.name())
                     .map_or(0, |d| i32::from_ne_bytes([d[0], d[1], d[2], d[3]]));
                 break;
             }

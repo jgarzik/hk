@@ -10,6 +10,7 @@
 //!   checks nor tells).
 
 use core::ffi::CStr;
+use hk_syscall::NETLINK_ADD_MEMBERSHIP;
 use hk_syscall::{O_WRONLY, sys_close, sys_open, sys_setsockopt, sys_write};
 
 use crate::harness::T;
@@ -152,10 +153,14 @@ fn events(name: &'static [u8]) -> bool {
         t.ok(b"open", false, 0);
         return false;
     };
-    // SOL_NETLINK, NETLINK_ADD_MEMBERSHIP
+
     let group = GROUP;
-    let g = (&raw const group).cast::<u8>();
-    t.eq(b"join", sys_setsockopt(ev.fd, 270, 1, g, 4), 0);
+
+    t.eq(
+        b"join",
+        sys_setsockopt(ev.fd, NETLINK_ADD_MEMBERSHIP, &group),
+        0,
+    );
     write(RP, b"0");
     while event(&ev, 0).is_some() {}
     t.eq(b"write", write(RP, b"1"), 1);

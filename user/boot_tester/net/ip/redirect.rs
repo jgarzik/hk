@@ -247,11 +247,7 @@ fn sockets(name: &'static [u8]) -> bool {
     let Some((w, fd, port)) = host(&mut t) else {
         return false;
     };
-    t.eq(
-        b"IP_RECVERR",
-        sk::setint(fd, sk::SOL_IP, sk::IP_RECVERR, 1),
-        0,
-    );
+    t.eq(b"IP_RECVERR", sk::setint(fd, sk::IP_RECVERR, 1), 0);
     redirect(&w, R1, R2, 1, port ^ 1);
     t.ok(b"no socket", goes_to(&w, fd, R2_MAC), 0);
     redirect(&w, R2, R1, 1, port);
@@ -315,11 +311,7 @@ fn tcp(name: &'static [u8]) -> bool {
     tcp_redirect(&w, R1, R2, &l4);
     let again = next_syn(&w, 8000);
     t.ok(b"by R2", again.is_some_and(|a| a.0 == R2_MAC), 0);
-    t.eq(
-        b"no error",
-        i64::from(sk::getint(s, sk::SOL_SOCKET, sk::SO_ERROR).1),
-        0,
-    );
+    t.eq(b"no error", i64::from(sk::getint(s, sk::SO_ERROR).1), 0);
     close(s);
     close(fd);
     !t.failed()

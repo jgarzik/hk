@@ -20,6 +20,7 @@
 //!   its entries but not the device-less one (arp_ifdown ->
 //!   pneigh_ifdown)
 
+use hk_syscall::NETLINK_ADD_MEMBERSHIP;
 use hk_syscall::sys_setsockopt;
 
 use crate::harness::T;
@@ -128,13 +129,7 @@ fn next_about(nl: &Nl, ip: [u8; 4], ms: i32) -> Option<Nd> {
 fn subscriber() -> Option<Nl> {
     let nl = Nl::open()?;
     let g = RTNLGRP_NEIGH;
-    let r = sys_setsockopt(
-        nl.fd,
-        SOL_NETLINK,
-        NETLINK_ADD_MEMBERSHIP,
-        &g as *const i32 as *const u8,
-        4,
-    );
+    let r = sys_setsockopt(nl.fd, NETLINK_ADD_MEMBERSHIP, &g);
     (r == 0).then_some(nl)
 }
 

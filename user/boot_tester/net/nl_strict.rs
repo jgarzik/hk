@@ -6,6 +6,7 @@
 //! - NL_LINK_FILTER: IFLA_MASTER and IFLA_INFO_KIND, strict or not; a
 //!   namespace id that names none
 
+use hk_syscall::NETLINK_GET_STRICT_CHK;
 use hk_syscall::sys_setsockopt;
 
 use crate::harness::T;
@@ -13,8 +14,6 @@ use crate::helpers::println;
 use crate::net::nl::*;
 use crate::net::rtnl_ack::in_netns;
 
-const SOL_NETLINK: i32 = 270;
-const NETLINK_GET_STRICT_CHK: i32 = 12;
 const NLM_F_DUMP_FILTERED: u16 = 0x20;
 const IFLA_MASTER: u16 = 10;
 const IFLA_LINKINFO: u16 = 18;
@@ -36,8 +35,8 @@ pub fn run_tests() {
 
 fn strict(nl: &Nl) -> i64 {
     let one = 1i32;
-    let p = (&raw const one).cast();
-    sys_setsockopt(nl.fd, SOL_NETLINK, NETLINK_GET_STRICT_CHK, p, 4)
+
+    sys_setsockopt(nl.fd, NETLINK_GET_STRICT_CHK, &one)
 }
 
 /// Dump by `r`: the messages, and how many `is` does not hold for

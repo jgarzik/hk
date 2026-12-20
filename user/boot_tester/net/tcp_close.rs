@@ -6,8 +6,8 @@
 use core::sync::atomic::{AtomicI32, Ordering};
 
 use hk_syscall::{
-    F_DUPFD, sys_clone, sys_close, sys_exit, sys_fcntl, sys_fork, sys_listen, sys_pipe, sys_read,
-    sys_write,
+    F_DUPFD, SO_ERROR, SO_LINGER, SO_RCVBUF, SO_SNDBUF, SO_TYPE, sys_clone, sys_close, sys_exit,
+    sys_fcntl, sys_fork, sys_listen, sys_pipe, sys_read, sys_write,
 };
 
 use crate::harness::T;
@@ -92,7 +92,7 @@ fn test_reset_poll_err() {
         sh[0].store(r, Ordering::Release);
         wait(2, r);
         let lg = [1i32, 0];
-        hk_syscall::sys_setsockopt(s, SOL_SOCKET, SO_LINGER, lg.as_ptr() as *const u8, 8);
+        hk_syscall::sys_setsockopt(s, SO_LINGER, &lg);
         close(s);
         wait(4, r);
         let e = sh[3].load(Ordering::Acquire);
@@ -101,11 +101,7 @@ fn test_reset_poll_err() {
             bad += 1;
             ev = e;
         }
-        t.eq(
-            b"SO_ERROR",
-            getint(c, SOL_SOCKET, SO_ERROR).1 as i64,
-            -ECONNRESET,
-        );
+        t.eq(b"SO_ERROR", getint(c, SO_ERROR).1 as i64, -ECONNRESET);
         close(c);
     }
     wait_child(pid);
@@ -118,7 +114,7 @@ fn test_reset_poll_err() {
 /// A listener whose connections get a small receive buffer
 fn small_listener() -> i32 {
     let l = tcp();
-    setint(l, SOL_SOCKET, SO_RCVBUF, 4096);
+    setint(l, SO_RCVBUF, 4096);
     bind(l, LO, 0);
     sys_listen(l, 4);
     l
@@ -128,7 +124,7 @@ fn small_listener() -> i32 {
 /// so FIN waits behind unacknowledged data; SO_LINGER {1, LINGER_S}
 fn stuck_client(l: i32) -> i32 {
     let c = tcp();
-    setint(c, SOL_SOCKET, SO_SNDBUF, 4096);
+    setint(c, SO_SNDBUF, 4096);
     set_timeo(c, 10_000);
     connect(c, LO, port(l));
     let buf = [0x5au8; 1024];
@@ -137,7 +133,7 @@ fn stuck_client(l: i32) -> i32 {
     // Let the window close (the last segments reach the peer)
     msleep(50);
     let lg = [1i32, LINGER_S];
-    hk_syscall::sys_setsockopt(c, SOL_SOCKET, SO_LINGER, lg.as_ptr() as *const u8, 8);
+    hk_syscall::sys_setsockopt(c, SO_LINGER, &lg);
     c
 }
 
@@ -213,11 +209,7 @@ fn test_dup2_linger() {
     t.ok(b"dup2", r >= 0 && r as i32 == c, r);
     t.eq(b"sibling not blocked", st as i64, 0);
     t.ok(b"lingered", ms >= 3000 && ms < 15_000, ms as i64);
-    t.eq(
-        b"not a socket now",
-        getint(c, SOL_SOCKET, SO_TYPE).0,
-        ENOTSOCK,
-    );
+    t.eq(b"not a socket now", getint(c, SO_TYPE).0, ENOTSOCK);
     close(c);
     close(q[0]);
     close(q[1]);
@@ -263,9 +255,9 @@ fn test_linger_forever() {
     sys_listen(l, 1);
     let c = tcp();
     t.eq(b"connect", connect(c, LO, port(l)), 0);
-    let s = hk_syscall::sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+    let s = hk_syscall::sys_accept(l) as i32;
     let v = [1i32, -1];
-    let r = hk_syscall::sys_setsockopt(c, SOL_SOCKET, SO_LINGER, v.as_ptr() as *const u8, 8);
+    let r = hk_syscall::sys_setsockopt(c, SO_LINGER, &v);
     t.eq(b"set", r, 0);
     t.eq(b"send", send(c, b"abc", 0), 3);
     close(c);

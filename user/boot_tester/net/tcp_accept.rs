@@ -29,16 +29,15 @@ pub fn run_tests() {
     let a = sin(LO, port(l));
     nomem(T::new(b"ACCEPT_NOMEM_TCP"), fd, l, || {
         let c = tcp();
-        (c, hk_syscall::sys_connect(c, sa(&a), 16))
+        (c, hk_syscall::sys_connect(c, &a))
     });
     // An abstract address: no file to remove
     let un = *b"\x01\x00\0hk-accept-nomem";
-    let len = un.len() as u32;
     let l = sys_socket(1, SOCK_STREAM, 0) as i32;
-    hk_syscall::sys_bind(l, un.as_ptr(), len);
+    hk_syscall::sys_bind(l, &un);
     nomem(T::new(b"ACCEPT_NOMEM_UNIX"), fd, l, || {
         let c = sys_socket(1, SOCK_STREAM, 0) as i32;
-        (c, hk_syscall::sys_connect(c, un.as_ptr(), len))
+        (c, hk_syscall::sys_connect(c, &un))
     });
     drop(reach);
     close(fd);
@@ -58,7 +57,7 @@ fn nomem(mut t: T, fd: i32, l: i32, dial: impl Fn() -> (i32, i64)) {
             break;
         }
         set(fd, nth);
-        s = sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut());
+        s = sys_accept(l);
         set(fd, 0);
         t.ok(b"accept", s >= 0 || s == -12, s);
         nth += 1;

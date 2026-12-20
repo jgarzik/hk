@@ -2,20 +2,19 @@
 //! the packet sockets' memberships (Linux dev->gflags and
 //! dev->promiscuity); /sys flags show the device's own flags
 
-use hk_syscall::{sys_close, sys_setsockopt};
+use hk_syscall::Opt;
+use hk_syscall::{PACKET_ADD_MEMBERSHIP, PACKET_DROP_MEMBERSHIP, sys_close, sys_setsockopt};
 
 use super::{drain, index, link_u32, listener, set_flags};
 use crate::harness::T;
 use crate::net::nl::*;
-use crate::net::packet::{ETH_P_ALL, SOL_PACKET, bound};
+use crate::net::packet::{ETH_P_ALL, bound};
 use crate::net::rtnl_ack::in_netns;
 use crate::net::vdev::{create_dummy_req, get_link_by_name};
 
 const IFF_PROMISC: u32 = 1 << 8;
 const IFF_ALLMULTI: u32 = 1 << 9;
 const IFLA_PROMISCUITY: u16 = 30;
-const PACKET_ADD_MEMBERSHIP: i32 = 1;
-const PACKET_DROP_MEMBERSHIP: i32 = 2;
 const PACKET_MR_PROMISC: u16 = 1;
 
 pub fn run_tests() {
@@ -23,11 +22,11 @@ pub fn run_tests() {
     test_sysfs_flags();
 }
 
-fn member(fd: i32, opt: i32, idx: u32) -> i64 {
+fn member(fd: i32, opt: Opt, idx: u32) -> i64 {
     let mut m = [0u8; 16];
     m[..4].copy_from_slice(&idx.to_ne_bytes());
     m[4..6].copy_from_slice(&PACKET_MR_PROMISC.to_ne_bytes());
-    sys_setsockopt(fd, SOL_PACKET, opt, m.as_ptr(), 16)
+    sys_setsockopt(fd, opt, &m)
 }
 
 fn promisc(name: &'static [u8]) -> bool {

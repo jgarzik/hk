@@ -5,8 +5,9 @@
 //! sending, receiving and asking for TCP_INFO / SIOCINQ all at once.
 
 use hk_syscall::{
-    FIONREAD, POLLIN, SHUT_WR, sys_accept, sys_exit, sys_fork, sys_getsockopt, sys_ioctl,
-    sys_listen, sys_pipe, sys_setsockopt, sys_shutdown, sys_wait4,
+    FIONREAD, POLLIN, SHUT_WR, SO_RCVBUF, SO_RCVTIMEO, SO_SNDTIMEO, TCP_INFO, sys_accept, sys_exit,
+    sys_fork, sys_getsockopt, sys_ioctl, sys_listen, sys_pipe, sys_setsockopt, sys_shutdown,
+    sys_wait4,
 };
 
 use crate::harness::T;
@@ -31,7 +32,7 @@ pub fn run_tests() {
 pub fn set_timeo(fd: i32, ms: u64) {
     let tv = [(ms / 1000) as i64, ((ms % 1000) * 1000) as i64];
     for opt in [SO_RCVTIMEO, SO_SNDTIMEO] {
-        sys_setsockopt(fd, SOL_SOCKET, opt, tv.as_ptr() as *const u8, 16);
+        sys_setsockopt(fd, opt, &tv);
     }
 }
 
@@ -99,7 +100,7 @@ pub fn listener(n: i32) -> (i32, u16) {
 }
 
 pub fn accept(l: i32) -> i32 {
-    sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32
+    sys_accept(l) as i32
 }
 
 pub fn wait_child(pid: i64) -> i32 {
@@ -153,7 +154,7 @@ fn test_slow_reader() {
     let mut t = T::new(b"TCP_ZERO_WINDOW");
     const LEN: usize = 300 * 1024;
     let l = tcp();
-    setint(l, SOL_SOCKET, SO_RCVBUF, 4096);
+    setint(l, SO_RCVBUF, 4096);
     bind(l, LO, 0);
     sys_listen(l, 4);
     let p = port(l);
@@ -229,14 +230,7 @@ fn test_waitall() {
     let mut b = [0u8; 8];
     t.eq(b"peek", recv(s, &mut b, MSG_PEEK), 3);
     // A faulting copy leaves the data queued
-    let r = hk_syscall::sys_recvfrom(
-        s,
-        BAD as *mut u8,
-        8,
-        0,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-    );
+    let r = hk_syscall::sys_recv(s, bad_span(8), 0);
     t.eq(b"efault", r, EFAULT);
     t.eq(b"peek again", recv(s, &mut b, MSG_PEEK), 3);
     t.eq(b"read", recv(s, &mut b, 0), 3);
@@ -343,15 +337,7 @@ fn poll_info(fd: i32, done: i32) -> bool {
     loop {
         let mut b = [0u8; 256];
         let mut len = b.len() as u32;
-        if sys_getsockopt(
-            fd,
-            IPPROTO_TCP,
-            11, /* TCP_INFO */
-            b.as_mut_ptr(),
-            &mut len,
-        ) != 0
-            || len == 0
-        {
+        if sys_getsockopt(fd, TCP_INFO, &mut b, &mut len) != 0 || len == 0 {
             return false;
         }
         let mut q = 0i32;

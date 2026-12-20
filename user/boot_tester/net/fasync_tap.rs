@@ -56,10 +56,7 @@ fn armed_tap(owner: i64) -> i64 {
     sll[0..2].copy_from_slice(&(AF_PACKET as u16).to_ne_bytes());
     sll[2..4].copy_from_slice(&ETH_P_ALL.to_be_bytes());
     sll[4..8].copy_from_slice(&lo_index().to_ne_bytes());
-    let steps = [
-        sys_bind(p, sll.as_ptr(), 20),
-        sys_fcntl(p, F_SETOWN, owner as u64),
-    ];
+    let steps = [sys_bind(p, &sll), sys_fcntl(p, F_SETOWN, owner as u64)];
     if let Some(&e) = steps.iter().find(|&&r| r < 0) {
         sys_close(p as u64);
         return e;

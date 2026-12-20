@@ -4,9 +4,10 @@
 //! af_unix/msg_oob.c, the cases where v6.8 and current Linux agree).
 
 use hk_syscall::{
-    F_SETOWN, IoVec, MsgHdr, Out, SOCK_DGRAM, SOCK_STREAM, cmds, sys_fcntl, sys_getpid, sys_ioctl,
+    F_SETOWN, Out, SO_OOBINLINE, SOCK_DGRAM, SOCK_STREAM, cmds, sys_fcntl, sys_getpid, sys_ioctl,
     sys_recvmsg, sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask,
 };
+use hk_syscall::{IoOut, MsgIn};
 
 use crate::harness::T;
 use crate::net::sk::*;
@@ -18,7 +19,6 @@ cmds! {
         SIOCATMARK = 0x8905 => Out<i32>;
     }
 }
-const SO_OOBINLINE: i32 = 10;
 const POLLPRI: i16 = 0x2;
 const SIGURG: i32 = 23;
 const SIG_BLOCK: i32 = 0;
@@ -42,13 +42,10 @@ fn atmark(fd: i32) -> i64 {
 
 /// recvmsg into `buf`: (return, msg_flags)
 fn recv_flags(fd: i32, buf: &mut [u8], flags: i32) -> (i64, i32) {
-    let mut iov = IoVec {
-        iov_base: buf.as_mut_ptr(),
-        iov_len: buf.len(),
-    };
-    let mut m = MsgHdr::new(&mut iov, 1);
+    let iov = [IoOut::new(buf)];
+    let mut m = MsgIn::new(&iov);
     let r = sys_recvmsg(fd, &mut m, flags);
-    (r, m.msg_flags)
+    (r, m.flags())
 }
 
 fn has_pri(fd: i32) -> bool {
@@ -136,7 +133,7 @@ fn test_oob_inline() {
     let mut t = T::new(b"UNIX_OOB_INLINE");
     let (a, b) = pair(SOCK_STREAM);
     let mut buf = [0u8; 16];
-    t.eq(b"set", setint(b, SOL_SOCKET, SO_OOBINLINE, 1), 0);
+    t.eq(b"set", setint(b, SO_OOBINLINE, 1), 0);
     send(a, b"ab", MSG_OOB);
     t.eq(b"MSG_OOB inline", recv(b, &mut buf, MSG_OOB), EINVAL);
     t.eq(b"to mark", recv(b, &mut buf, 0), 1);

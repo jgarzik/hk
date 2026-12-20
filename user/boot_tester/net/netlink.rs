@@ -16,12 +16,19 @@
 //! - NL_NETNS_ADDR_EXIT: namespaces with addresses, created and left
 //!   many times, leave none of them local in the initial namespace
 
+use crate::net::sk::no_opt;
 use hk_syscall::{
-    _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, IoVec, MsgHdr, SOCK_DGRAM, SOCK_RAW,
-    SOCK_STREAM, sys_bind, sys_capget, sys_capset, sys_close, sys_exit, sys_fork, sys_getpid,
-    sys_getsockname, sys_getsockopt, sys_pidfd_getfd, sys_pidfd_open, sys_pipe2, sys_read,
-    sys_recvfrom, sys_recvmsg, sys_sendmsg, sys_sendto, sys_setsockopt, sys_socket, sys_wait4,
-    sys_write,
+    _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, NETLINK_ADD_MEMBERSHIP,
+    NETLINK_CAP_ACK, NETLINK_DROP_MEMBERSHIP, NETLINK_EXT_ACK, NETLINK_GET_STRICT_CHK,
+    NETLINK_NO_ENOBUFS, NETLINK_PKTINFO, SO_DETACH_FILTER, SO_LOCK_FILTER, SO_PASSCRED, SO_RCVBUF,
+    SO_SNDTIMEO, SO_TYPE, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, SOL_NETLINK, sys_bind, sys_capget,
+    sys_capset, sys_close, sys_exit, sys_fork, sys_getpid, sys_getsockname, sys_getsockopt,
+    sys_pidfd_getfd, sys_pidfd_open, sys_pipe2, sys_read, sys_recv, sys_recvmsg, sys_sendmsg,
+    sys_sendto, sys_setsockopt, sys_socket, sys_wait4, sys_write,
+};
+use hk_syscall::{
+    BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, IoIn, IoOut, MsgIn, MsgOut, Opt,
+    Span, bpf_jump, bpf_stmt, sys_attach_filter,
 };
 
 use crate::harness::{fail_why, pass};
@@ -37,8 +44,6 @@ const EINVAL: i32 = -22;
 const EBUSY: i32 = -16;
 const EAGAIN: i32 = -11;
 const ENOBUFS: i32 = -105;
-const SOL_SOCKET: i32 = 1;
-const SO_RCVBUF: i32 = 8;
 const MSG_DONTWAIT: i32 = 0x40;
 const EMSGSIZE: i32 = -90;
 const ENOPROTOOPT: i32 = -92;
@@ -119,7 +124,7 @@ fn test_socket() {
 fn sockname(fd: i32) -> (u16, u32, u32) {
     let mut a = [0u8; 12];
     let mut len: u32 = 12;
-    sys_getsockname(fd, a.as_mut_ptr(), &mut len);
+    sys_getsockname(fd, &mut a, &mut len);
     (
         u16::from_ne_bytes([a[0], a[1]]),
         u32::from_ne_bytes([a[4], a[5], a[6], a[7]]),
@@ -136,7 +141,7 @@ fn test_autobind_pidns() {
     if y == 0 {
         let fd = sys_socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE) as i32;
         let any = nladdr(0, 0);
-        let r = sys_bind(fd, any.as_ptr(), 12);
+        let r = sys_bind(fd, &any);
         let port = sockname(fd).1;
         let step = [fd >= 0, r == 0, sys_getpid() == 1, port == 1]
             .iter()
@@ -173,8 +178,8 @@ fn test_autobind() {
         return fail_why(N, b"unbound getsockname pid", pid as i64);
     }
     let any = nladdr(0, 0);
-    sys_bind(a, any.as_ptr(), 12);
-    sys_bind(b, any.as_ptr(), 12);
+    sys_bind(a, &any);
+    sys_bind(b, &any);
     let pa = sockname(a).1;
     let pb = sockname(b).1;
     if pa != sys_getpid() as u32 {
@@ -187,10 +192,10 @@ fn test_autobind() {
     }
     // Rebinding to another pid; taking a used pid; short address
     let other = nladdr(pa.wrapping_add(7777), 0);
-    let r = sys_bind(a, other.as_ptr(), 12) as i32;
+    let r = sys_bind(a, &other) as i32;
     let taken = nladdr(pa, 0);
-    let r2 = sys_bind(c, taken.as_ptr(), 12) as i32;
-    let r3 = sys_bind(c, any.as_ptr(), 8) as i32;
+    let r2 = sys_bind(c, &taken) as i32;
+    let r3 = sys_bind(c, &any[..8]) as i32;
     done();
     if expect(N, b"rebind", r, EINVAL)
         && expect(N, b"pid in use", r2, EADDRINUSE)
@@ -759,15 +764,9 @@ fn test_notify() {
     // Groups by bind (IFADDR; rebinding a bound socket must name its own
     // port id) and by setsockopt (LINK)
     let g = nladdr(sockname(mon.fd).1, RTMGRP_IPV4_IFADDR);
-    let r1 = sys_bind(mon.fd, g.as_ptr(), 12);
+    let r1 = sys_bind(mon.fd, &g);
     let one = RTNLGRP_LINK;
-    let r2 = sys_setsockopt(
-        mon.fd,
-        SOL_NETLINK,
-        NETLINK_ADD_MEMBERSHIP,
-        &one as *const i32 as *const u8,
-        4,
-    );
+    let r2 = sys_setsockopt(mon.fd, NETLINK_ADD_MEMBERSHIP, &one);
     if r1 != 0 || r2 != 0 || sockname(mon.fd).2 & RTMGRP_IPV4_IFADDR == 0 {
         return fail_why(N, b"subscribe", r1 | r2);
     }
@@ -824,13 +823,10 @@ fn wait_notify(mon: &Nl, ty: u16, index: u32) -> bool {
 }
 
 fn recvmsg(fd: i32, buf: &mut [u8], flags: i32) -> (i64, i32) {
-    let mut iov = IoVec {
-        iov_base: buf.as_mut_ptr(),
-        iov_len: buf.len(),
-    };
-    let mut msg = MsgHdr::new(&mut iov, 1);
+    let iov = [IoOut::new(buf)];
+    let mut msg = MsgIn::new(&iov);
     let r = sys_recvmsg(fd, &mut msg, flags);
-    (r, msg.msg_flags)
+    (r, msg.flags())
 }
 
 fn test_peek_trunc() {
@@ -900,10 +896,10 @@ fn test_peek_dump() {
     pass(N);
 }
 
-fn getopt(fd: i32, level: i32, opt: i32) -> (i64, i32) {
+fn getopt(fd: i32, opt: Opt) -> (i64, i32) {
     let mut v: i32 = -1;
     let mut len: u32 = 4;
-    let r = sys_getsockopt(fd, level, opt, &mut v as *mut i32 as *mut u8, &mut len);
+    let r = sys_getsockopt(fd, opt, &mut v, &mut len);
     (r, v)
 }
 
@@ -913,7 +909,7 @@ fn test_sockopt() {
         return fail_why(N, b"open", 0);
     };
     let one: i32 = 1;
-    let p1 = &one as *const i32 as *const u8;
+
     for o in [
         NETLINK_EXT_ACK,
         NETLINK_GET_STRICT_CHK,
@@ -921,34 +917,30 @@ fn test_sockopt() {
         NETLINK_NO_ENOBUFS,
         NETLINK_PKTINFO,
     ] {
-        let r = sys_setsockopt(nl.fd, SOL_NETLINK, o, p1, 4);
-        let (g, v) = getopt(nl.fd, SOL_NETLINK, o);
+        let r = sys_setsockopt(nl.fd, o, &one);
+        let (g, v) = getopt(nl.fd, o);
         if r != 0 || g != 0 || v != 1 {
-            return fail_why(N, b"option", o as i64);
+            return fail_why(N, b"option", o.name().into());
         }
     }
     let sz: i32 = 32768;
-    sys_setsockopt(nl.fd, 1, 8, &sz as *const i32 as *const u8, 4); // SO_RCVBUF
-    let (_, v) = getopt(nl.fd, 1, 8);
+    sys_setsockopt(nl.fd, SO_RCVBUF, &sz);
+
+    let (_, v) = getopt(nl.fd, SO_RCVBUF);
     if v != 65536 {
         return fail_why(N, b"SO_RCVBUF doubled", v as i64);
     }
     let zero: i32 = 0;
-    let r = sys_setsockopt(
-        nl.fd,
-        SOL_NETLINK,
-        NETLINK_ADD_MEMBERSHIP,
-        &zero as *const i32 as *const u8,
-        4,
-    ) as i32;
+    let r = sys_setsockopt(nl.fd, NETLINK_ADD_MEMBERSHIP, &zero) as i32;
     if !expect(N, b"group 0", r, EINVAL) {
         return;
     }
-    let r = sys_setsockopt(nl.fd, SOL_NETLINK, 99, p1, 4) as i32;
+    let r = sys_setsockopt(nl.fd, no_opt(SOL_NETLINK, 99), &one) as i32;
     if !expect(N, b"unknown option", r, ENOPROTOOPT) {
         return;
     }
-    let (_, ty) = getopt(nl.fd, 1, 3); // SO_TYPE
+    let (_, ty) = getopt(nl.fd, SO_TYPE);
+
     if ty != SOCK_RAW {
         return fail_why(N, b"SO_TYPE", ty as i64);
     }
@@ -961,13 +953,7 @@ fn test_strict_dump() {
         return fail_why(N, b"open", 0);
     };
     let one: i32 = 1;
-    sys_setsockopt(
-        nl.fd,
-        SOL_NETLINK,
-        NETLINK_GET_STRICT_CHK,
-        &one as *const i32 as *const u8,
-        4,
-    );
+    sys_setsockopt(nl.fd, NETLINK_GET_STRICT_CHK, &one);
     let (mut other, mut lo, mut filtered) = (0, 0, true);
     let mut r = Req::new(RTM_GETADDR, 0, &ifaddr(AF_INET, 0, 1));
     let n = nl.dump(&mut r, &mut |m| {
@@ -1082,9 +1068,8 @@ fn test_eperm() {
     pass(N);
 }
 
-fn sendmsg_iov(fd: i32, iov: &mut [IoVec]) -> i32 {
-    let msg = MsgHdr::new(iov.as_mut_ptr(), iov.len());
-    sys_sendmsg(fd, &msg, 0) as i32
+fn sendmsg_iov(fd: i32, iov: &[IoIn]) -> i32 {
+    sys_sendmsg(fd, &MsgOut::new(iov), 0) as i32
 }
 
 /// Hostile lengths: huge iov_len (EFAULT), totals above sndbuf - 32
@@ -1096,42 +1081,26 @@ fn test_overflow() {
         return fail_why(N, b"open", 0);
     };
     let buf = rxbuf();
-    let p = buf.as_ptr();
-    let mut huge = [
-        IoVec {
-            iov_base: p,
-            iov_len: 16,
-        },
-        IoVec {
-            iov_base: p,
-            iov_len: usize::MAX / 2,
-        },
-    ];
-    if !expect(N, b"huge iov_len", sendmsg_iov(nl.fd, &mut huge), EFAULT) {
+    let p = buf.as_mut_ptr();
+    // SAFETY: the kernel refuses the length before it reads there
+    let long = |len| unsafe { Span::new(p, len) };
+    let huge = [IoIn::new(&buf[..16]), IoIn::new(long(usize::MAX / 2))];
+    if !expect(N, b"huge iov_len", sendmsg_iov(nl.fd, &huge), EFAULT) {
         return;
     }
     // 10 x 32 KB = 320 KB > default sndbuf (212992)
-    let mut big = [IoVec {
-        iov_base: p,
-        iov_len: buf.len(),
-    }; 10];
-    if !expect(N, b"total > sndbuf", sendmsg_iov(nl.fd, &mut big), EMSGSIZE) {
+    let big = [IoIn::new(&*buf); 10];
+    if !expect(N, b"total > sndbuf", sendmsg_iov(nl.fd, &big), EMSGSIZE) {
         return;
     }
     let k = nladdr(0, 0);
-    let r = sys_sendto(nl.fd, p, usize::MAX, 0, k.as_ptr(), 12) as i32;
+    let r = sys_sendto(nl.fd, long(usize::MAX), 0, &k) as i32;
     if !expect(N, b"sendto len max", r, EMSGSIZE) {
         return;
     }
-    // 1025 segments (zero length) inside the 32 KB receive buffer
-    let many = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut IoVec, 1025) };
-    for v in many.iter_mut() {
-        *v = IoVec {
-            iov_base: p,
-            iov_len: 0,
-        };
-    }
-    if !expect(N, b"iovlen 1025", sendmsg_iov(nl.fd, many), EMSGSIZE) {
+    // 1025 segments of no length
+    let many = [IoIn::new(&buf[..0]); 1025];
+    if !expect(N, b"iovlen 1025", sendmsg_iov(nl.fd, &many), EMSGSIZE) {
         return;
     }
     pass(N);
@@ -1140,7 +1109,7 @@ fn test_overflow() {
 /// Smallest receive buffer (SO_RCVBUF 0 -> SOCK_MIN_RCVBUF)
 fn tiny_rcvbuf(fd: i32) {
     let v: i32 = 0;
-    sys_setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &v as *const i32 as *const u8, 4);
+    sys_setsockopt(fd, SO_RCVBUF, &v);
 }
 
 const N_ROUTES: u32 = 400;
@@ -1276,14 +1245,7 @@ fn drain(fd: i32) -> (bool, i32) {
     let mut first = true;
     let (mut enobufs, mut msgs) = (false, 0);
     loop {
-        let r = sys_recvfrom(
-            fd,
-            buf.as_mut_ptr(),
-            buf.len(),
-            MSG_DONTWAIT,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        ) as i32;
+        let r = sys_recv(fd, &mut *buf, MSG_DONTWAIT) as i32;
         if r == ENOBUFS && first {
             enobufs = true;
         } else if r == EAGAIN {
@@ -1308,21 +1270,9 @@ fn test_overrun() {
     let g: i32 = RTNLGRP_LINK;
     for fd in [mon.fd, quiet.fd] {
         tiny_rcvbuf(fd);
-        sys_setsockopt(
-            fd,
-            SOL_NETLINK,
-            NETLINK_ADD_MEMBERSHIP,
-            &g as *const i32 as *const u8,
-            4,
-        );
+        sys_setsockopt(fd, NETLINK_ADD_MEMBERSHIP, &g);
     }
-    sys_setsockopt(
-        quiet.fd,
-        SOL_NETLINK,
-        NETLINK_NO_ENOBUFS,
-        &one as *const i32 as *const u8,
-        4,
-    );
+    sys_setsockopt(quiet.fd, NETLINK_NO_ENOBUFS, &one);
     for i in 0..10 {
         let r = lo_mtu(&mut cfg, if i % 2 == 0 { 65535 } else { 65536 });
         if r != 0 {
@@ -1469,17 +1419,16 @@ fn test_deputy() {
 fn test_dead_receiver() {
     const N: &[u8] = b"NL_DEAD_RECEIVER";
     const ECONNREFUSED: i32 = -111;
-    const SO_SNDTIMEO: i32 = 21;
     let rx = sys_socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE) as i32;
     let tx = sys_socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE) as i32;
     tiny_rcvbuf(rx);
     let any = nladdr(0, 0);
-    sys_bind(rx, any.as_ptr(), 12);
-    sys_bind(tx, any.as_ptr(), 12);
+    sys_bind(rx, &any);
+    sys_bind(tx, &any);
     let (_, port, _) = sockname(rx);
     // A missed wakeup ends in EAGAIN after 5 s instead of hanging
     let tv = [5i64, 0];
-    sys_setsockopt(tx, SOL_SOCKET, SO_SNDTIMEO, tv.as_ptr() as *const u8, 16);
+    sys_setsockopt(tx, SO_SNDTIMEO, &tv);
     let pid = sys_fork();
     if pid == 0 {
         // Holds the last reference once the parent closed its copy
@@ -1493,7 +1442,7 @@ fn test_dead_receiver() {
     let t0 = crate::net::sk::now_ms();
     let mut r = 0;
     for _ in 0..1000 {
-        r = sys_sendto(tx, msg.as_ptr(), msg.len(), 0, dst.as_ptr(), 12) as i32;
+        r = sys_sendto(tx, &msg, 0, &dst) as i32;
         if r < 0 {
             break;
         }
@@ -1515,20 +1464,11 @@ fn test_dead_receiver() {
 /// tgid and ids (Linux netlink_recvmsg -> scm_recv)
 fn test_passcred() {
     const N: &[u8] = b"NL_PASSCRED";
-    const SO_PASSCRED: i32 = 16;
     let (Some(mut a), Some(b)) = (Nl::open(), Nl::open()) else {
         return fail_why(N, b"open", 0);
     };
     let one: i32 = 1;
-    let on = |fd: i32| {
-        sys_setsockopt(
-            fd,
-            SOL_SOCKET,
-            SO_PASSCRED,
-            &one as *const i32 as *const u8,
-            4,
-        )
-    };
+    let on = |fd: i32| sys_setsockopt(fd, SO_PASSCRED, &one);
     if on(a.fd) != 0 || on(b.fd) != 0 {
         return fail_why(N, b"setsockopt", 0);
     }
@@ -1542,7 +1482,7 @@ fn test_passcred() {
     }
     let dst = nladdr(sockname(b.fd).1, 0);
     let msg = [0u8; 16];
-    sys_sendto(a.fd, msg.as_ptr(), msg.len(), 0, dst.as_ptr(), 12);
+    sys_sendto(a.fd, &msg, 0, &dst);
     let (n, c) = recv_creds(b.fd, buf);
     let me = sys_getpid() as i32;
     match c {
@@ -1557,9 +1497,6 @@ fn test_passcred() {
 fn test_uevent_bpf() {
     const N: &[u8] = b"NL_UEVENT_BPF";
     const NETLINK_KOBJECT_UEVENT: i32 = 15;
-    const SO_ATTACH_FILTER: i32 = 26;
-    const SO_DETACH_FILTER: i32 = 27;
-    const SO_LOCK_FILTER: i32 = 44;
     const UDEV_GROUP: u32 = 2; // bit 1 -> group 2 (UDEV_MONITOR_UDEV)
 
     let rx = sys_socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT) as i32;
@@ -1575,7 +1512,7 @@ fn test_uevent_bpf() {
     }
 
     let rx_addr = nladdr(0, UDEV_GROUP);
-    let r = sys_bind(rx, rx_addr.as_ptr(), rx_addr.len() as u32) as i32;
+    let r = sys_bind(rx, &rx_addr) as i32;
     if r != 0 {
         sys_close(rx as u64);
         sys_close(tx as u64);
@@ -1583,24 +1520,13 @@ fn test_uevent_bpf() {
     }
 
     // Classic BPF: LD W ABS 0; JEQ K 0xfeedcafe (jt=0, jf=1); RET K 0xffffffff; RET K 0
-    let mut insns = [0u8; 32];
-    let put = |buf: &mut [u8], i: usize, code: u16, jt: u8, jf: u8, k: u32| {
-        let o = i * 8;
-        buf[o..o + 2].copy_from_slice(&code.to_ne_bytes());
-        buf[o + 2] = jt;
-        buf[o + 3] = jf;
-        buf[o + 4..o + 8].copy_from_slice(&k.to_ne_bytes());
-    };
-    put(&mut insns, 0, 0x20, 0, 0, 0); // BPF_LD | BPF_W | BPF_ABS, 0
-    put(&mut insns, 1, 0x15, 0, 1, 0xfeed_cafe); // BPF_JMP | BPF_JEQ | BPF_K
-    put(&mut insns, 2, 0x06, 0, 0, 0xffff_ffff); // BPF_RET | BPF_K
-    put(&mut insns, 3, 0x06, 0, 0, 0); // BPF_RET | BPF_K
-
-    let mut fprog = [0u8; 16];
-    fprog[0..2].copy_from_slice(&4u16.to_ne_bytes());
-    fprog[8..16].copy_from_slice(&(insns.as_ptr() as u64).to_ne_bytes());
-
-    let r = sys_setsockopt(rx, SOL_SOCKET, SO_ATTACH_FILTER, fprog.as_ptr(), 16) as i32;
+    let filter = [
+        bpf_stmt(BPF_LD | BPF_W | BPF_ABS, 0),
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, 0xfeed_cafe, 0, 1),
+        bpf_stmt(BPF_RET | BPF_K, 0xffff_ffff),
+        bpf_stmt(BPF_RET | BPF_K, 0),
+    ];
+    let r = sys_attach_filter(rx, &filter) as i32;
     if r != 0 {
         sys_close(rx as u64);
         sys_close(tx as u64);
@@ -1611,16 +1537,9 @@ fn test_uevent_bpf() {
     let dst = nladdr(0, UDEV_GROUP);
     let mut bad_msg = [0u8; 24];
     bad_msg[0..4].copy_from_slice(&0x1122_3344u32.to_be_bytes());
-    let s1 = sys_sendto(tx, bad_msg.as_ptr(), bad_msg.len(), 0, dst.as_ptr(), 12) as i32;
+    let s1 = sys_sendto(tx, &bad_msg, 0, &dst) as i32;
     let mut buf = [0u8; 64];
-    let g1 = sys_recvfrom(
-        rx,
-        buf.as_mut_ptr(),
-        buf.len(),
-        MSG_DONTWAIT,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-    ) as i32;
+    let g1 = sys_recv(rx, &mut buf, MSG_DONTWAIT) as i32;
     if s1 != 24 || g1 != EAGAIN {
         sys_close(rx as u64);
         sys_close(tx as u64);
@@ -1631,15 +1550,8 @@ fn test_uevent_bpf() {
     let mut good_msg = [0u8; 24];
     good_msg[0..4].copy_from_slice(&0xfeed_cafeu32.to_be_bytes());
     good_msg[4..8].copy_from_slice(b"udev");
-    let s2 = sys_sendto(tx, good_msg.as_ptr(), good_msg.len(), 0, dst.as_ptr(), 12) as i32;
-    let g2 = sys_recvfrom(
-        rx,
-        buf.as_mut_ptr(),
-        buf.len(),
-        MSG_DONTWAIT,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-    ) as i32;
+    let s2 = sys_sendto(tx, &good_msg, 0, &dst) as i32;
+    let g2 = sys_recv(rx, &mut buf, MSG_DONTWAIT) as i32;
     if s2 != 24 || g2 != 24 || &buf[4..8] != b"udev" {
         sys_close(rx as u64);
         sys_close(tx as u64);
@@ -1647,26 +1559,15 @@ fn test_uevent_bpf() {
     }
 
     // Truncating filter: RET K 12
-    let mut insns2 = [0u8; 8];
-    put(&mut insns2, 0, 0x06, 0, 0, 12);
-    let mut fprog2 = [0u8; 16];
-    fprog2[0..2].copy_from_slice(&1u16.to_ne_bytes());
-    fprog2[8..16].copy_from_slice(&(insns2.as_ptr() as u64).to_ne_bytes());
-    let r = sys_setsockopt(rx, SOL_SOCKET, SO_ATTACH_FILTER, fprog2.as_ptr(), 16) as i32;
+    let trunc = [bpf_stmt(BPF_RET | BPF_K, 12)];
+    let r = sys_attach_filter(rx, &trunc) as i32;
     if r != 0 {
         sys_close(rx as u64);
         sys_close(tx as u64);
         return fail_why(N, b"attach_trunc", r as i64);
     }
-    sys_sendto(tx, bad_msg.as_ptr(), bad_msg.len(), 0, dst.as_ptr(), 12);
-    let g3 = sys_recvfrom(
-        rx,
-        buf.as_mut_ptr(),
-        buf.len(),
-        MSG_DONTWAIT,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-    ) as i32;
+    sys_sendto(tx, &bad_msg, 0, &dst);
+    let g3 = sys_recv(rx, &mut buf, MSG_DONTWAIT) as i32;
     if g3 != 12 {
         sys_close(rx as u64);
         sys_close(tx as u64);
@@ -1674,7 +1575,7 @@ fn test_uevent_bpf() {
     }
 
     // SO_DETACH_FILTER with optlen < 4 must return EINVAL (Linux sk_setsockopt)
-    let bad_det = sys_setsockopt(rx, SOL_SOCKET, SO_DETACH_FILTER, core::ptr::null(), 0) as i32;
+    let bad_det = sys_setsockopt(rx, SO_DETACH_FILTER, None::<&[u8]>) as i32;
     if bad_det != EINVAL {
         sys_close(rx as u64);
         sys_close(tx as u64);
@@ -1683,27 +1584,14 @@ fn test_uevent_bpf() {
 
     // Detach filter: full message now arrives
     let zero = 0i32;
-    let r = sys_setsockopt(
-        rx,
-        SOL_SOCKET,
-        SO_DETACH_FILTER,
-        &zero as *const i32 as *const u8,
-        4,
-    ) as i32;
+    let r = sys_setsockopt(rx, SO_DETACH_FILTER, &zero) as i32;
     if r != 0 {
         sys_close(rx as u64);
         sys_close(tx as u64);
         return fail_why(N, b"detach", r as i64);
     }
-    sys_sendto(tx, bad_msg.as_ptr(), bad_msg.len(), 0, dst.as_ptr(), 12);
-    let g4 = sys_recvfrom(
-        rx,
-        buf.as_mut_ptr(),
-        buf.len(),
-        MSG_DONTWAIT,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-    ) as i32;
+    sys_sendto(tx, &bad_msg, 0, &dst);
+    let g4 = sys_recv(rx, &mut buf, MSG_DONTWAIT) as i32;
     if g4 != 24 {
         sys_close(rx as u64);
         sys_close(tx as u64);
@@ -1712,23 +1600,11 @@ fn test_uevent_bpf() {
 
     // SO_LOCK_FILTER prevents re-attaching
     let one = 1i32;
-    let r = sys_setsockopt(
-        rx,
-        SOL_SOCKET,
-        SO_LOCK_FILTER,
-        &one as *const i32 as *const u8,
-        4,
-    ) as i32;
-    let r2 = sys_setsockopt(rx, SOL_SOCKET, SO_ATTACH_FILTER, fprog.as_ptr(), 16) as i32;
+    let r = sys_setsockopt(rx, SO_LOCK_FILTER, &one) as i32;
+    let r2 = sys_attach_filter(rx, &filter) as i32;
     let mut got_lock = 0i32;
     let mut olen = 4u32;
-    let r3 = sys_getsockopt(
-        rx,
-        SOL_SOCKET,
-        SO_LOCK_FILTER,
-        &mut got_lock as *mut i32 as *mut u8,
-        &mut olen,
-    ) as i32;
+    let r3 = sys_getsockopt(rx, SO_LOCK_FILTER, &mut got_lock, &mut olen) as i32;
     sys_close(rx as u64);
     sys_close(tx as u64);
     if r != 0 || r2 != EPERM || r3 != 0 || got_lock != 1 {
@@ -1742,7 +1618,6 @@ fn test_uevent_bpf() {
 fn test_usersock_perms() {
     const N: &[u8] = b"NL_USERSOCK_PERMS";
     const NETLINK_USERSOCK: i32 = 2;
-    const NETLINK_DROP_MEMBERSHIP: i32 = 2;
     let pid = sys_fork();
     if pid == 0 {
         if !drop_caps() {
@@ -1754,68 +1629,37 @@ fn test_usersock_perms() {
             sys_exit(3);
         }
         let z = nladdr(0, 0);
-        if sys_bind(a, z.as_ptr(), z.len() as u32) != 0 {
+        if sys_bind(a, &z) != 0 {
             sys_exit(4);
         }
         let (_, pid_a, _) = sockname(a);
         // Unprivileged multicast bind & ADD_MEMBERSHIP on USERSOCK -> EPERM.
         let g1 = nladdr(0, 1);
-        if sys_bind(b, g1.as_ptr(), g1.len() as u32) as i32 != EPERM {
+        if sys_bind(b, &g1) as i32 != EPERM {
             sys_exit(5);
         }
         let grp: u32 = 1;
-        if sys_setsockopt(
-            b,
-            SOL_NETLINK,
-            NETLINK_ADD_MEMBERSHIP,
-            &grp as *const u32 as *const u8,
-            4,
-        ) as i32
-            != EPERM
-        {
+        if sys_setsockopt(b, NETLINK_ADD_MEMBERSHIP, &grp) as i32 != EPERM {
             sys_exit(6);
         }
-        if sys_setsockopt(
-            b,
-            SOL_NETLINK,
-            NETLINK_DROP_MEMBERSHIP,
-            &grp as *const u32 as *const u8,
-            4,
-        ) as i32
-            != EPERM
-        {
+        if sys_setsockopt(b, NETLINK_DROP_MEMBERSHIP, &grp) as i32 != EPERM {
             sys_exit(14);
         }
         // Unprivileged unicast send & connect on USERSOCK -> allowed!
-        if sys_bind(b, z.as_ptr(), z.len() as u32) != 0 {
+        if sys_bind(b, &z) != 0 {
             sys_exit(7);
         }
         let dst = nladdr(pid_a, 0);
         let msg = b"hello-usersock";
-        if sys_sendto(
-            b,
-            msg.as_ptr(),
-            msg.len(),
-            0,
-            dst.as_ptr(),
-            dst.len() as u32,
-        ) != msg.len() as i64
-        {
+        if sys_sendto(b, msg, 0, &dst) != msg.len() as i64 {
             sys_exit(8);
         }
         let mut buf = [0u8; 32];
-        let n = sys_recvfrom(
-            a,
-            buf.as_mut_ptr(),
-            buf.len(),
-            MSG_DONTWAIT,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
+        let n = sys_recv(a, &mut buf, MSG_DONTWAIT);
         if n != msg.len() as i64 || &buf[..msg.len()] != msg {
             sys_exit(9);
         }
-        if hk_syscall::sys_connect(b, dst.as_ptr(), dst.len() as u32) != 0 {
+        if hk_syscall::sys_connect(b, &dst) != 0 {
             sys_exit(10);
         }
         // Contrast: NETLINK_ROUTE allows non-root multicast bind, refuses non-root unicast send.
@@ -1824,21 +1668,12 @@ fn test_usersock_perms() {
         if r1 < 0 || r2 < 0 {
             sys_exit(11);
         }
-        if sys_bind(r1, g1.as_ptr(), g1.len() as u32) != 0 {
+        if sys_bind(r1, &g1) != 0 {
             sys_exit(12);
         }
         let (_, pid_r1, _) = sockname(r1);
         let rdst = nladdr(pid_r1, 0);
-        if sys_sendto(
-            r2,
-            msg.as_ptr(),
-            msg.len(),
-            0,
-            rdst.as_ptr(),
-            rdst.len() as u32,
-        ) as i32
-            != EPERM
-        {
+        if sys_sendto(r2, msg, 0, &rdst) as i32 != EPERM {
             sys_exit(13);
         }
         sys_exit(0);

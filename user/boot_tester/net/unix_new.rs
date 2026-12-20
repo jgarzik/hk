@@ -6,13 +6,11 @@ use crate::harness::T;
 use crate::helpers::{host_mode, println, skip};
 use crate::net::sk::*;
 use crate::net::unix::{pair, send_fds};
-use hk_syscall::{SOCK_DGRAM, SOCK_STREAM};
+use hk_syscall::Opt;
+use hk_syscall::{SO_INQ, SO_PASSRIGHTS, SO_RIGHTS_NOTRUNC, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET};
 
 const SOCK_SEQPACKET: i32 = 5;
-const SO_PASSRIGHTS: i32 = 83;
-const SO_INQ: i32 = 84;
-const SCM_INQ: i32 = SO_INQ;
-const SO_RIGHTS_NOTRUNC: i32 = 85;
+const SCM_INQ: i32 = SO_INQ.name();
 const SCM_RIGHTS: i32 = 1;
 const MSG_OOB: i32 = 1;
 
@@ -25,8 +23,8 @@ pub fn run_tests() {
 
 /// The running kernel does not know `opt` (only a reference one may
 /// not)
-fn missing(name: &[u8], fd: i32, opt: i32) -> bool {
-    let no = host_mode() && setint(fd, SOL_SOCKET, opt, 1) == ENOPROTOOPT;
+fn missing(name: &[u8], fd: i32, opt: Opt) -> bool {
+    let no = host_mode() && setint(fd, opt, 1) == ENOPROTOOPT;
     if no {
         skip(name, b"newer than this kernel");
     }
@@ -48,14 +46,10 @@ fn test_passrights() {
     let mut t = T::new(N);
     for ty in [SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET] {
         let (a, b) = pair(ty);
-        let on = getint(b, SOL_SOCKET, SO_PASSRIGHTS);
+        let on = getint(b, SO_PASSRIGHTS);
         t.ok(b"on at first", on.0 == 0 && on.1 == 1, on.0);
-        t.eq(b"off", setint(b, SOL_SOCKET, SO_PASSRIGHTS, 0), 0);
-        t.eq(
-            b"reads off",
-            getint(b, SOL_SOCKET, SO_PASSRIGHTS).1.into(),
-            0,
-        );
+        t.eq(b"off", setint(b, SO_PASSRIGHTS, 0), 0);
+        t.eq(b"reads off", getint(b, SO_PASSRIGHTS).1.into(), 0);
         t.eq(b"refused", send_fds(a, b"x", &[0]), EPERM);
         t.eq(b"data", send(a, b"y", 0), 1);
         let mut buf = [0u8; 4];
@@ -63,22 +57,14 @@ fn test_passrights() {
         t.eq(b"its byte", buf[0].into(), b'y'.into());
         // The other direction is the other end's option
         t.eq(b"back", send_fds(b, b"z", &[0]), 1);
-        setint(b, SOL_SOCKET, SO_PASSRIGHTS, 7);
+        setint(b, SO_PASSRIGHTS, 7);
         t.eq(b"on again", send_fds(a, b"x", &[0]), 1);
         close(a);
         close(b);
     }
     let u = udp();
-    t.eq(
-        b"udp set",
-        setint(u, SOL_SOCKET, SO_PASSRIGHTS, 1),
-        EOPNOTSUPP,
-    );
-    t.eq(
-        b"udp get",
-        getint(u, SOL_SOCKET, SO_PASSRIGHTS).0,
-        EOPNOTSUPP,
-    );
+    t.eq(b"udp set", setint(u, SO_PASSRIGHTS, 1), EOPNOTSUPP);
+    t.eq(b"udp get", getint(u, SO_PASSRIGHTS).0, EOPNOTSUPP);
     close(u);
     t.done();
 }
@@ -107,10 +93,10 @@ fn test_inq() {
         return;
     }
     let mut t = T::new(N);
-    setint(b, SOL_SOCKET, SO_INQ, 0);
+    setint(b, SO_INQ, 0);
     send(a, b"0123456789", 0);
     t.eq(b"unasked", read_inq(b, 1, 0), -1000);
-    t.eq(b"set", setint(b, SOL_SOCKET, SO_INQ, 1), 0);
+    t.eq(b"set", setint(b, SO_INQ, 1), 0);
     t.eq(b"left", read_inq(b, 4, 0), 5);
     t.eq(b"peek", read_inq(b, 4, MSG_PEEK), 5);
     t.eq(b"nothing left", read_inq(b, 16, 0), 0);
@@ -120,11 +106,11 @@ fn test_inq() {
     close(a);
     t.eq(b"rest", read_inq(b, 4, 0), 0);
     t.eq(b"end", read_inq(b, 4, 0), 0);
-    t.eq(b"bad value", setint(b, SOL_SOCKET, SO_INQ, 2), EINVAL);
-    t.eq(b"write only", getint(b, SOL_SOCKET, SO_INQ).0, ENOPROTOOPT);
+    t.eq(b"bad value", setint(b, SO_INQ, 2), EINVAL);
+    t.eq(b"write only", getint(b, SO_INQ).0, ENOPROTOOPT);
     close(b);
     let (a, b) = pair(SOCK_DGRAM);
-    t.eq(b"datagrams", setint(b, SOL_SOCKET, SO_INQ, 1), ENOPROTOOPT);
+    t.eq(b"datagrams", setint(b, SO_INQ, 1), ENOPROTOOPT);
     close(a);
     close(b);
     t.done();
@@ -141,7 +127,7 @@ fn test_notrunc() {
         return;
     }
     let mut t = T::new(N);
-    t.eq(b"set", setint(b, SOL_SOCKET, SO_RIGHTS_NOTRUNC, 1), 0);
+    t.eq(b"set", setint(b, SO_RIGHTS_NOTRUNC, 1), 0);
     t.eq(b"send", send_fds(a, b"x", &[a, b]), 1);
     let mut buf = [0u8; 4];
     let mut ctl = [0u8; 64];
@@ -151,16 +137,8 @@ fn test_notrunc() {
     for f in fds.unwrap_or_default().chunks_exact(4) {
         close(i32::from_ne_bytes([f[0], f[1], f[2], f[3]]));
     }
-    t.eq(
-        b"bad value",
-        setint(b, SOL_SOCKET, SO_RIGHTS_NOTRUNC, -1),
-        EINVAL,
-    );
-    t.eq(
-        b"write only",
-        getint(b, SOL_SOCKET, SO_RIGHTS_NOTRUNC).0,
-        ENOPROTOOPT,
-    );
+    t.eq(b"bad value", setint(b, SO_RIGHTS_NOTRUNC, -1), EINVAL);
+    t.eq(b"write only", getint(b, SO_RIGHTS_NOTRUNC).0, ENOPROTOOPT);
     close(a);
     close(b);
     t.done();

@@ -1,12 +1,14 @@
 //! What the host takes from the wire and how it answers
 
-use hk_syscall::{AF_INET, sys_socket};
+use hk_syscall::{
+    AF_INET, IP_MTU, IP_RECVERR, IP_RECVTOS, SO_BINDTOIFINDEX, SO_BROADCAST, SOL_IP, sys_socket,
+};
 
 use super::*;
 use crate::net::neigh_nl;
 use crate::net::packet::recv_ll;
 use crate::net::rtnl_ack::in_netns;
-use crate::net::sk::{self, ANY, SOL_IP, SOL_SOCKET, bind, close, cmsg_find, setint};
+use crate::net::sk::{self, ANY, bind, close, cmsg_find, setint};
 use crate::net::snmp::{Mib, SNMP};
 
 pub fn run_tests() {
@@ -44,14 +46,10 @@ fn bcast_self(name: &'static [u8]) -> bool {
     };
     let rx = udp_on(6600);
     let tx = sk::udp();
-    t.eq(
-        b"SO_BROADCAST",
-        setint(tx, SOL_SOCKET, sk::SO_BROADCAST, 1),
-        0,
-    );
+    t.eq(b"SO_BROADCAST", setint(tx, SO_BROADCAST, 1), 0);
     t.eq(
         b"device",
-        setint(tx, SOL_SOCKET, 62, w.host as i32), // SO_BINDTOIFINDEX
+        setint(tx, SO_BINDTOIFINDEX, w.host as i32), // SO_BINDTOIFINDEX
         0,
     );
     let tap = bound(SOCK_RAW, ETH_P_IP, w.host as i32);
@@ -165,7 +163,7 @@ fn ee_info(name: &'static [u8]) -> bool {
     let fd = sk::udp();
     bind(fd, ME, 0);
     t.eq(b"connect", sk::connect(fd, PEER, 6602), 0);
-    t.eq(b"IP_RECVERR", setint(fd, SOL_IP, sk::IP_RECVERR, 1), 0);
+    t.eq(b"IP_RECVERR", setint(fd, IP_RECVERR, 1), 0);
     let port = sk::port(fd);
     let mut b = [0u8; 64];
     let cases = [
@@ -205,7 +203,6 @@ fn ee_info(name: &'static [u8]) -> bool {
 /// icmp_socket_deliver, CVE-2026-46266; a reference kernel may be older)
 fn err_proto_raw(name: &'static [u8]) -> bool {
     const IPPROTO_RAW: u8 = 255;
-    const IP_MTU: i32 = 14;
     const EAGAIN: i64 = -11;
     let mut t = T::new(name);
     let Some(w) = Wire::new(&mut t) else {
@@ -213,7 +210,7 @@ fn err_proto_raw(name: &'static [u8]) -> bool {
     };
     let fd = sys_socket(AF_INET, SOCK_RAW, i32::from(IPPROTO_RAW)) as i32;
     t.ok(b"socket", fd >= 0, i64::from(fd));
-    t.eq(b"IP_RECVERR", setint(fd, SOL_IP, sk::IP_RECVERR, 1), 0);
+    t.eq(b"IP_RECVERR", setint(fd, IP_RECVERR, 1), 0);
     let errors = || Mib::read(SNMP).map_or(-1, |m| m.val(b"Icmp", b"InErrors"));
     let before = errors();
     for (tc, rest) in [((3, 1), [0; 4]), ((3, 4), [0, 0, 3, 0xe8])] {
@@ -243,7 +240,7 @@ fn err_proto_raw(name: &'static [u8]) -> bool {
     t.eq(b"InErrors", errors() - before, 2);
     let fd = sk::udp();
     sk::connect(fd, PEER, 6604);
-    let mtu = sk::getint(fd, SOL_IP, IP_MTU).1;
+    let mtu = sk::getint(fd, IP_MTU).1;
     t.eq(b"path MTU", i64::from(mtu), 1500);
     close(fd);
     !t.failed()
@@ -258,7 +255,7 @@ fn frag_ecn(name: &'static [u8]) -> bool {
         return false;
     };
     let rx = udp_on(6603);
-    t.eq(b"IP_RECVTOS", setint(rx, SOL_IP, sk::IP_RECVTOS, 1), 0);
+    t.eq(b"IP_RECVTOS", setint(rx, IP_RECVTOS, 1), 0);
     let mut u = [0u8; 32];
     udp_dgram(1, 6603, &[5; 24], &mut u);
     // First fragment's TOS, second's, the whole's (-1: dropped)
@@ -284,7 +281,7 @@ fn frag_ecn(name: &'static [u8]) -> bool {
         let (mut buf, mut ctl) = ([0u8; 64], [0u8; 64]);
         sk::poll1(rx, 1, if want < 0 { 200 } else { 1000 });
         let (r, _, cl) = sk::recv_msg(rx, &mut buf, &mut ctl, sk::MSG_DONTWAIT);
-        let tos = cmsg_find(&ctl, cl, SOL_IP, sk::IP_TOS).map_or(-2, |c| i64::from(c[0]));
+        let tos = cmsg_find(&ctl, cl, SOL_IP, sk::IP_TOS.name()).map_or(-2, |c| i64::from(c[0]));
         t.eq(b"TOS", if r == 24 { tos } else { -1 }, want);
     }
     close(rx);

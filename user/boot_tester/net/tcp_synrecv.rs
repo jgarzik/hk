@@ -22,8 +22,8 @@
 //!   unaccepted connection resets it (inet_child_forget): ECONNRESET
 
 use hk_syscall::{
-    AF_INET, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, sys_bind, sys_getsockopt,
-    sys_listen, sys_recvfrom, sys_setsockopt, sys_socket,
+    AF_INET, SO_LINGER, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, TCP_INFO, sys_bind,
+    sys_getsockopt, sys_listen, sys_recv, sys_setsockopt, sys_socket,
 };
 
 use crate::harness::T;
@@ -114,7 +114,7 @@ impl Peer {
         sll[0..2].copy_from_slice(&(AF_PACKET as u16).to_ne_bytes());
         sll[2..4].copy_from_slice(&ETH_P_IP.to_be_bytes());
         sll[4..8].copy_from_slice(&(lo as i32).to_ne_bytes());
-        let b = sys_bind(cap, sll.as_ptr(), 20);
+        let b = sys_bind(cap, &sll);
         let p = Self {
             nl,
             lo,
@@ -188,14 +188,7 @@ impl Peer {
             if left == 0 || poll1(self.cap, 1, left as i32).0 != 1 {
                 return None;
             }
-            let n = sys_recvfrom(
-                self.cap,
-                b.as_mut_ptr(),
-                b.len(),
-                MSG_DONTWAIT,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-            );
+            let n = sys_recv(self.cap, &mut b, MSG_DONTWAIT);
             if let Some(s) = parse(&b[..n.max(0) as usize])
                 && s.saddr == LO
                 && s.sport == port
@@ -280,7 +273,7 @@ pub(crate) fn tcp_csum(src: &[u8], dst: &[u8], seg: &[u8]) -> u16 {
 pub(crate) fn tcp_state(fd: i32) -> i64 {
     let mut b = [0u8; 8];
     let mut len = b.len() as u32;
-    sys_getsockopt(fd, IPPROTO_TCP, 11, b.as_mut_ptr(), &mut len);
+    sys_getsockopt(fd, TCP_INFO, &mut b, &mut len);
     i64::from(b[0])
 }
 
@@ -363,7 +356,7 @@ fn test_simopen_synack() {
     // Aborted, not closed: an orphan would resend its FIN to the played
     // peer after its route is gone
     let linger0 = [1i32, 0];
-    sys_setsockopt(a, SOL_SOCKET, SO_LINGER, linger0.as_ptr().cast(), 8);
+    sys_setsockopt(a, SO_LINGER, &linger0);
     close(a);
     t.done();
 }

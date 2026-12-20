@@ -5,8 +5,8 @@
 use crate::harness::pass;
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    AF_INET, SOCK_STREAM, SockAddrIn, htonl, htons, make_ipv4, sys_accept, sys_bind, sys_close,
-    sys_connect, sys_fork, sys_listen, sys_recvfrom, sys_sendto, sys_socket, sys_wait4,
+    AF_INET, SOCK_STREAM, SockAddrIn, htonl, htons, make_ipv4, sys_accept_from, sys_bind,
+    sys_close, sys_connect, sys_fork, sys_listen, sys_recv, sys_send, sys_socket, sys_wait4,
 };
 
 /// Run all TCP tests
@@ -34,11 +34,7 @@ fn test_tcp_loopback() {
     // Bind to loopback:9999
     let port: u16 = 9999;
     let addr = SockAddrIn::new(AF_INET as u16, htons(port), htonl(make_ipv4(127, 0, 0, 1)));
-    let ret = sys_bind(
-        server_fd as i32,
-        &addr as *const SockAddrIn as *const u8,
-        core::mem::size_of::<SockAddrIn>() as u32,
-    );
+    let ret = sys_bind(server_fd as i32, &addr);
     if ret != 0 {
         print(b"bind() failed: ");
         print_num(ret);
@@ -89,11 +85,7 @@ fn run_tcp_server(server_fd: i64) {
     let mut client_addr = SockAddrIn::new(0, 0, 0);
     let mut addrlen: u32 = core::mem::size_of::<SockAddrIn>() as u32;
 
-    let conn_fd = sys_accept(
-        server_fd as i32,
-        &mut client_addr as *mut SockAddrIn as *mut u8,
-        &mut addrlen,
-    );
+    let conn_fd = sys_accept_from(server_fd as i32, &mut client_addr, &mut addrlen);
 
     if conn_fd < 0 {
         print(b"accept() failed: ");
@@ -108,14 +100,7 @@ fn run_tcp_server(server_fd: i64) {
 
     // Receive data from client
     let mut buf = [0u8; 64];
-    let n = sys_recvfrom(
-        conn_fd as i32,
-        buf.as_mut_ptr(),
-        buf.len(),
-        0,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-    );
+    let n = sys_recv(conn_fd as i32, &mut buf, 0);
 
     if n > 0 {
         print(b"SERVER: received ");
@@ -134,14 +119,7 @@ fn run_tcp_server(server_fd: i64) {
 
         // Send response
         let response = b"Hello from server";
-        let sent = sys_sendto(
-            conn_fd as i32,
-            response.as_ptr(),
-            response.len(),
-            0,
-            core::ptr::null(),
-            0,
-        );
+        let sent = sys_send(conn_fd as i32, response, 0);
 
         if sent as usize == response.len() {
             print(b"SERVER: sent ");
@@ -181,11 +159,7 @@ fn run_tcp_client(port: u16) {
     // Connect to server
     let server_addr = SockAddrIn::new(AF_INET as u16, htons(port), htonl(make_ipv4(127, 0, 0, 1)));
 
-    let ret = sys_connect(
-        client_fd as i32,
-        &server_addr as *const SockAddrIn as *const u8,
-        core::mem::size_of::<SockAddrIn>() as u32,
-    );
+    let ret = sys_connect(client_fd as i32, &server_addr);
 
     if ret != 0 {
         print(b"CLIENT: connect() failed: ");
@@ -200,14 +174,7 @@ fn run_tcp_client(port: u16) {
 
     // Send data
     let msg = b"Hello from client";
-    let sent = sys_sendto(
-        client_fd as i32,
-        msg.as_ptr(),
-        msg.len(),
-        0,
-        core::ptr::null(),
-        0,
-    );
+    let sent = sys_send(client_fd as i32, msg, 0);
 
     if sent as usize != msg.len() {
         print(b"CLIENT: sendto() failed: ");
@@ -224,14 +191,7 @@ fn run_tcp_client(port: u16) {
 
     // Receive response
     let mut buf = [0u8; 64];
-    let n = sys_recvfrom(
-        client_fd as i32,
-        buf.as_mut_ptr(),
-        buf.len(),
-        0,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-    );
+    let n = sys_recv(client_fd as i32, &mut buf, 0);
 
     if n > 0 {
         print(b"CLIENT: received ");

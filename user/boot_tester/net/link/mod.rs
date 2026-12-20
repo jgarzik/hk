@@ -1,7 +1,7 @@
 //! Network device tests: flags and promiscuity, the order and content of
 //! link announcements, carrier changes, frames between veth ends
 
-use hk_syscall::{sys_recvfrom, sys_setsockopt};
+use hk_syscall::{NETLINK_ADD_MEMBERSHIP, sys_recv, sys_setsockopt};
 
 use crate::net::nl::*;
 
@@ -26,13 +26,7 @@ pub fn run_tests() {
 fn listener(groups: &[i32]) -> Option<Nl> {
     let nl = Nl::open()?;
     for g in groups {
-        let r = sys_setsockopt(
-            nl.fd,
-            SOL_NETLINK,
-            NETLINK_ADD_MEMBERSHIP,
-            core::ptr::from_ref(g).cast(),
-            4,
-        );
+        let r = sys_setsockopt(nl.fd, NETLINK_ADD_MEMBERSHIP, g);
         if r != 0 {
             return None;
         }
@@ -44,14 +38,7 @@ fn listener(groups: &[i32]) -> Option<Nl> {
 fn drain(nl: &Nl, quiet: i32, f: &mut dyn FnMut(&Msg)) {
     while wait_readable(nl.fd, quiet) {
         let buf = rxbuf();
-        let n = sys_recvfrom(
-            nl.fd,
-            buf.as_mut_ptr(),
-            buf.len(),
-            MSG_DONTWAIT,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
+        let n = sys_recv(nl.fd, &mut *buf, MSG_DONTWAIT);
         if n <= 0 {
             return;
         }

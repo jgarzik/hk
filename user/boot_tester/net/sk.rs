@@ -3,47 +3,23 @@
 
 #![allow(dead_code)]
 
+// The options, for the tests that import this module whole
 use hk_syscall::{
-    AF_INET, CLOCK_MONOTONIC, IoVec, MsgHdr, PollFd, SOCK_DGRAM, SOCK_STREAM, SockAddrIn, Timespec,
-    sys_bind, sys_clock_gettime, sys_close, sys_connect, sys_getsockname, sys_getsockopt, sys_poll,
-    sys_recvfrom, sys_recvmsg, sys_sendto, sys_setsockopt, sys_socket,
+    AF_INET, CLOCK_MONOTONIC, PollFd, SOCK_DGRAM, SOCK_STREAM, SockAddrIn, Timespec, sys_bind,
+    sys_clock_gettime, sys_close, sys_connect, sys_getsockname, sys_getsockopt, sys_poll, sys_recv,
+    sys_recvfrom, sys_recvmsg, sys_send, sys_sendto, sys_setsockopt, sys_socket,
 };
+pub use hk_syscall::{
+    IP_PKTINFO, IP_RECVERR, IP_RECVTOS, IP_RECVTTL, IP_TOS, IP_TTL, IPPROTO_TCP, SO_ACCEPTCONN,
+    SO_BINDTODEVICE, SO_BROADCAST, SO_DOMAIN, SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_PROTOCOL,
+    SO_RCVBUF, SO_RCVBUFFORCE, SO_RCVLOWAT, SO_RCVTIMEO, SO_REUSEADDR, SO_REUSEPORT, SO_RXQ_OVFL,
+    SO_SNDBUF, SO_SNDLOWAT, SO_SNDTIMEO, SO_TIMESTAMP, SO_TYPE, SOL_IP, SOL_SOCKET, SOL_UDP,
+};
+use hk_syscall::{IoOut, MsgIn, Opt, SYS_GETSOCKOPT, SYS_SETSOCKOPT, Span, syscall6};
+use hk_syscall::{SOL_NETLINK, SOL_RAW};
 
 pub const LO: [u8; 4] = [127, 0, 0, 1];
 pub const ANY: [u8; 4] = [0, 0, 0, 0];
-
-pub const SOL_SOCKET: i32 = 1;
-pub const SOL_IP: i32 = 0;
-pub const IPPROTO_TCP: i32 = 6;
-pub const SOL_UDP: i32 = 17;
-
-pub const SO_REUSEADDR: i32 = 2;
-pub const SO_TYPE: i32 = 3;
-pub const SO_ERROR: i32 = 4;
-pub const SO_BROADCAST: i32 = 6;
-pub const SO_SNDBUF: i32 = 7;
-pub const SO_RCVBUF: i32 = 8;
-pub const SO_KEEPALIVE: i32 = 9;
-pub const SO_LINGER: i32 = 13;
-pub const SO_REUSEPORT: i32 = 15;
-pub const SO_RCVLOWAT: i32 = 18;
-pub const SO_SNDLOWAT: i32 = 19;
-pub const SO_RCVTIMEO: i32 = 20;
-pub const SO_SNDTIMEO: i32 = 21;
-pub const SO_BINDTODEVICE: i32 = 25;
-pub const SO_TIMESTAMP: i32 = 29;
-pub const SO_ACCEPTCONN: i32 = 30;
-pub const SO_RCVBUFFORCE: i32 = 33;
-pub const SO_PROTOCOL: i32 = 38;
-pub const SO_DOMAIN: i32 = 39;
-pub const SO_RXQ_OVFL: i32 = 40;
-
-pub const IP_TOS: i32 = 1;
-pub const IP_TTL: i32 = 2;
-pub const IP_PKTINFO: i32 = 8;
-pub const IP_RECVERR: i32 = 11;
-pub const IP_RECVTTL: i32 = 12;
-pub const IP_RECVTOS: i32 = 13;
 
 pub const MSG_OOB: i32 = 0x01;
 pub const MSG_PEEK: i32 = 0x02;
@@ -91,10 +67,6 @@ pub fn sin(ip: [u8; 4], port: u16) -> SockAddrIn {
     SockAddrIn::new(AF_INET as u16, port.to_be(), u32::from_ne_bytes(ip))
 }
 
-pub fn sa(a: &SockAddrIn) -> *const u8 {
-    a as *const SockAddrIn as *const u8
-}
-
 pub fn udp() -> i32 {
     sys_socket(AF_INET, SOCK_DGRAM, 0) as i32
 }
@@ -110,18 +82,18 @@ pub fn close(fd: i32) {
 }
 
 pub fn bind(fd: i32, ip: [u8; 4], port: u16) -> i64 {
-    sys_bind(fd, sa(&sin(ip, port)), 16)
+    sys_bind(fd, &sin(ip, port))
 }
 
 pub fn connect(fd: i32, ip: [u8; 4], port: u16) -> i64 {
-    sys_connect(fd, sa(&sin(ip, port)), 16)
+    sys_connect(fd, &sin(ip, port))
 }
 
 /// Local (address, port) of `fd`
 pub fn name(fd: i32) -> ([u8; 4], u16) {
     let mut a = sin(ANY, 0);
     let mut len = 16u32;
-    sys_getsockname(fd, &mut a as *mut SockAddrIn as *mut u8, &mut len);
+    sys_getsockname(fd, &mut a, &mut len);
     (a.sin_addr.to_ne_bytes(), u16::from_be(a.sin_port))
 }
 
@@ -129,63 +101,81 @@ pub fn port(fd: i32) -> u16 {
     name(fd).1
 }
 
-pub fn setint(fd: i32, level: i32, opt: i32, v: i32) -> i64 {
-    sys_setsockopt(fd, level, opt, &v as *const i32 as *const u8, 4)
+pub fn setint(fd: i32, opt: Opt, v: i32) -> i64 {
+    sys_setsockopt(fd, opt, &v)
+}
+
+/// `len` bytes at [`BAD`]
+pub fn bad_span(len: usize) -> Span {
+    assert!(len < 4096 - BAD as usize);
+    // SAFETY: nothing is mapped in the first page
+    unsafe { Span::new(BAD as *mut u8, len) }
+}
+
+/// An option Linux does not have
+pub fn no_opt(level: i32, name: i32) -> Opt {
+    let none = [(level, 999), (12345, name), (SOL_NETLINK, 99), (SOL_RAW, 2)];
+    assert!(none.contains(&(level, name)));
+    // SAFETY: refused before its value is looked at
+    unsafe { Opt::new(level, name) }
+}
+
+/// setsockopt by address
+///
+/// # Safety
+/// `val` is an address the kernel refuses, or has `len` readable bytes,
+/// where any address it follows is such an address too.
+pub unsafe fn raw_setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> i64 {
+    let (fd, level, name) = (fd as u64, level as u64, name as u64);
+    // SAFETY: the caller's
+    unsafe { syscall6(SYS_SETSOCKOPT, fd, level, name, val, len.into(), 0) }
+}
+
+/// getsockopt by addresses
+///
+/// # Safety
+/// `len` is the address of a writable length or one the kernel refuses;
+/// `val` one it refuses, or has that many writable bytes.
+pub unsafe fn raw_getsockopt(fd: i32, opt: Opt, val: u64, len: u64) -> i64 {
+    let (level, name) = (opt.level() as u64, opt.name() as u64);
+    // SAFETY: the caller's
+    unsafe { syscall6(SYS_GETSOCKOPT, fd as u64, level, name, val, len, 0) }
 }
 
 /// (return, value) of an int option
-pub fn getint(fd: i32, level: i32, opt: i32) -> (i64, i32) {
+pub fn getint(fd: i32, opt: Opt) -> (i64, i32) {
     let mut v: i32 = -12345;
     let mut len = 4u32;
-    let r = sys_getsockopt(fd, level, opt, &mut v as *mut i32 as *mut u8, &mut len);
+    let r = sys_getsockopt(fd, opt, &mut v, &mut len);
     (r, v)
 }
 
 pub fn send_to(fd: i32, data: &[u8], ip: [u8; 4], port: u16, flags: i32) -> i64 {
-    sys_sendto(fd, data.as_ptr(), data.len(), flags, sa(&sin(ip, port)), 16)
+    sys_sendto(fd, data, flags, &sin(ip, port))
 }
 
 pub fn send(fd: i32, data: &[u8], flags: i32) -> i64 {
-    sys_sendto(fd, data.as_ptr(), data.len(), flags, core::ptr::null(), 0)
+    sys_send(fd, data, flags)
 }
 
 pub fn recv(fd: i32, buf: &mut [u8], flags: i32) -> i64 {
-    sys_recvfrom(
-        fd,
-        buf.as_mut_ptr(),
-        buf.len(),
-        flags,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-    )
+    sys_recv(fd, &mut *buf, flags)
 }
 
 /// recvfrom with the source: (return, address, port)
 pub fn recv_from(fd: i32, buf: &mut [u8], flags: i32) -> (i64, [u8; 4], u16) {
     let mut a = sin(ANY, 0);
     let mut len = 16u32;
-    let r = sys_recvfrom(
-        fd,
-        buf.as_mut_ptr(),
-        buf.len(),
-        flags,
-        &mut a as *mut SockAddrIn as *mut u8,
-        &mut len,
-    );
+    let r = sys_recvfrom(fd, &mut *buf, flags, &mut a, &mut len);
     (r, a.sin_addr.to_ne_bytes(), u16::from_be(a.sin_port))
 }
 
 /// recvmsg with a control buffer: (return, msg_flags, control length)
 pub fn recv_msg(fd: i32, buf: &mut [u8], ctl: &mut [u8], flags: i32) -> (i64, i32, usize) {
-    let mut iov = IoVec {
-        iov_base: buf.as_mut_ptr(),
-        iov_len: buf.len(),
-    };
-    let mut m = MsgHdr::new(&mut iov, 1);
-    m.msg_control = ctl.as_mut_ptr();
-    m.msg_controllen = ctl.len();
+    let iov = [IoOut::new(buf)];
+    let mut m = MsgIn::new(&iov).control(ctl);
     let r = sys_recvmsg(fd, &mut m, flags);
-    (r, m.msg_flags, m.msg_controllen)
+    (r, m.flags(), m.control_len())
 }
 
 /// Find control message (level, type) in `ctl[..len]`: its data

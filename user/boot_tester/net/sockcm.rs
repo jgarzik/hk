@@ -3,18 +3,16 @@
 //! priority IP_TOS gives a socket
 
 use hk_syscall::{
-    AF_INET, IoVec, MsgHdr, SOCK_RAW, sys_exit, sys_fork, sys_sendmsg, sys_setresuid, sys_socket,
-    sys_wait4,
+    AF_INET, IP_TOS, SO_MARK, SO_PRIORITY, SO_TIMESTAMPING, SOCK_RAW, SOL_SOCKET, sys_exit,
+    sys_fork, sys_sendmsg, sys_setresuid, sys_socket, sys_wait4,
 };
+use hk_syscall::{IoIn, MsgOut};
 
 use crate::harness::T;
 use crate::helpers::{host_mode, linux_at_least};
 use crate::net::packet::{ETH_P_TEST, bound, ifindex, test_frame};
 use crate::net::sk::*;
 
-const SO_PRIORITY: i32 = 12;
-const SO_MARK: i32 = 36;
-const SO_TIMESTAMPING: i32 = 37;
 const SCM_RIGHTS: i32 = 1;
 
 pub fn run_tests() {
@@ -27,25 +25,16 @@ pub fn run_tests() {
 /// Send `data` to 127.0.0.1:`port` (None: no address) with one control
 /// message of `d`
 fn send_cm(fd: i32, data: &[u8], port: Option<u16>, ty: i32, d: &[u8]) -> i64 {
-    #[repr(align(8))]
-    struct Ctl([u8; 32]);
-    let mut c = Ctl([0; 32]);
-    c.0[..8].copy_from_slice(&(16 + d.len()).to_ne_bytes());
-    c.0[8..12].copy_from_slice(&SOL_SOCKET.to_ne_bytes());
-    c.0[12..16].copy_from_slice(&ty.to_ne_bytes());
-    c.0[16..16 + d.len()].copy_from_slice(d);
-    let mut io = IoVec {
-        iov_base: data.as_ptr(),
-        iov_len: data.len(),
-    };
-    let mut m = MsgHdr::new(&mut io, 1);
-    let mut to = sin(LO, port.unwrap_or(0));
-    if port.is_some() {
-        m.msg_name = &mut to;
-        m.msg_namelen = 16;
-    }
-    m.msg_control = c.0.as_mut_ptr();
-    m.msg_controllen = 16 + (d.len() + 7) / 8 * 8;
+    let mut c = [0u8; 32];
+    c[..8].copy_from_slice(&(16 + d.len()).to_ne_bytes());
+    c[8..12].copy_from_slice(&SOL_SOCKET.to_ne_bytes());
+    c[12..16].copy_from_slice(&ty.to_ne_bytes());
+    c[16..16 + d.len()].copy_from_slice(d);
+    let io = [IoIn::new(data)];
+    let to = port.map(|p| sin(LO, p));
+    let m = MsgOut::new(&io)
+        .name(to.as_ref())
+        .control(&c[..16 + (d.len() + 7) / 8 * 8]);
     sys_sendmsg(fd, &m, 0)
 }
 
@@ -66,16 +55,21 @@ fn test_cmsg() {
             t.eq(why, send_cm(fd, data, port, ty, d), want);
         };
         let n = data.len() as i64;
-        go(b"mark", SO_MARK, &one, n);
-        go(b"short mark", SO_MARK, &one[..2], EINVAL);
+        go(b"mark", SO_MARK.name(), &one, n);
+        go(b"short mark", SO_MARK.name(), &one[..2], EINVAL);
         // A control message since Linux 6.14
         if !host_mode() || linux_at_least(6, 14) {
-            go(b"priority", SO_PRIORITY, &one, n);
-            go(b"long priority", SO_PRIORITY, &[0; 8], EINVAL);
+            go(b"priority", SO_PRIORITY.name(), &one, n);
+            go(b"long priority", SO_PRIORITY.name(), &[0; 8], EINVAL);
         }
         go(b"rights", SCM_RIGHTS, &one, n);
-        go(b"stamp tx", SO_TIMESTAMPING, &2u32.to_ne_bytes(), n);
-        go(b"stamp rx", SO_TIMESTAMPING, &8u32.to_ne_bytes(), EINVAL);
+        go(b"stamp tx", SO_TIMESTAMPING.name(), &2u32.to_ne_bytes(), n);
+        go(
+            b"stamp rx",
+            SO_TIMESTAMPING.name(),
+            &8u32.to_ne_bytes(),
+            EINVAL,
+        );
         go(b"unknown", 99, &one, EINVAL);
     }
     close(u);
@@ -91,7 +85,7 @@ fn test_mark_perm() {
     if pid == 0 {
         let (u, p) = udp_lo();
         sys_setresuid(1000, 1000, 1000);
-        let r = send_cm(u, b"x", Some(p), SO_MARK, &1u32.to_ne_bytes());
+        let r = send_cm(u, b"x", Some(p), SO_MARK.name(), &1u32.to_ne_bytes());
         sys_exit((-r) as u64);
     }
     let mut st = 0;
@@ -105,12 +99,8 @@ fn test_tos_priority() {
     let mut t = T::new(b"IP_TOS_PRIORITY");
     let fd = udp();
     for (tos, prio) in [(0x10, 6), (0x08, 2), (0x02, 0), (0, 0)] {
-        t.eq(b"set", setint(fd, SOL_IP, IP_TOS, tos), 0);
-        t.eq(
-            b"priority",
-            getint(fd, SOL_SOCKET, SO_PRIORITY).1 as i64,
-            prio,
-        );
+        t.eq(b"set", setint(fd, IP_TOS, tos), 0);
+        t.eq(b"priority", getint(fd, SO_PRIORITY).1 as i64, prio);
     }
     close(fd);
     t.done();

@@ -7,9 +7,9 @@
 use crate::path::Path;
 use core::ffi::CStr;
 use hk_syscall::{
-    LinuxStatFs, O_DIRECTORY, O_RDONLY, O_WRONLY, SIOCGIFFLAGS, SIOCSIFFLAGS, Stat, sys_bind,
-    sys_chmod, sys_chown, sys_close, sys_getdents64, sys_lseek, sys_open, sys_read, sys_readlink,
-    sys_sendto, sys_socket, sys_stat, sys_statfs, sys_write,
+    LinuxStatFs, O_DIRECTORY, O_RDONLY, O_WRONLY, SIOCGIFFLAGS, SIOCSIFFLAGS, SO_PASSCRED, Stat,
+    sys_bind, sys_chmod, sys_chown, sys_close, sys_getdents64, sys_lseek, sys_open, sys_read,
+    sys_readlink, sys_recv, sys_send, sys_sendto, sys_socket, sys_stat, sys_statfs, sys_write,
 };
 
 use crate::harness::{fail_why, pass};
@@ -282,8 +282,8 @@ fn uevent_sock() -> Option<i32> {
     let fd = fd as i32;
     let a = nladdr(0, 1);
     let one: i32 = 1;
-    let pc = sys_setsockopt(fd, 1, 16, &one as *const i32 as *const u8, 4);
-    if sys_bind(fd, a.as_ptr(), 12) != 0 || pc != 0 {
+    let pc = sys_setsockopt(fd, SO_PASSCRED, &one);
+    if sys_bind(fd, &a) != 0 || pc != 0 {
         sys_close(fd as u64);
         return None;
     }
@@ -343,7 +343,7 @@ fn exact_vars(m: &[u8], want: &[&[u8]]) -> Option<u64> {
 /// Send `payload` to the kernel (port 0) on a fresh uevent socket as
 /// one request asking for an ACK; the ACK's error (or -1000)
 fn uevent_send(payload: &[u8]) -> i64 {
-    use hk_syscall::{SOCK_DGRAM, sys_recvfrom};
+    use hk_syscall::SOCK_DGRAM;
     let fd = sys_socket(16, SOCK_DGRAM, NETLINK_KOBJECT_UEVENT);
     if fd < 0 {
         return -1000;
@@ -358,16 +358,9 @@ fn uevent_send(payload: &[u8]) -> i64 {
     m[16..len].copy_from_slice(payload);
     let a = nladdr(0, 0);
     let mut r = -1000;
-    if sys_sendto(fd, m.as_ptr(), len, 0, a.as_ptr(), 12) == len as i64 {
+    if sys_sendto(fd, &m[..len as usize], 0, &a) == len as i64 {
         let mut b = [0u8; 256];
-        let n = sys_recvfrom(
-            fd,
-            b.as_mut_ptr(),
-            b.len(),
-            0x40,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
+        let n = sys_recv(fd, &mut b, 0x40);
         if n >= 20 && u16::from_ne_bytes([b[4], b[5]]) == 2 {
             r = i64::from(i32::from_ne_bytes([b[16], b[17], b[18], b[19]]));
         }
@@ -1571,7 +1564,7 @@ fn hold_eth0(ifindex: u32) -> Result<i32, (&'static [u8], i64)> {
     sll[..2].copy_from_slice(&AF_PACKET.to_ne_bytes());
     sll[2..4].copy_from_slice(&ETH_P_ALL.to_be_bytes());
     sll[4..8].copy_from_slice(&(ifindex as i32).to_ne_bytes());
-    let r = sys_bind(fd as i32, sll.as_ptr(), sll.len() as u32);
+    let r = sys_bind(fd as i32, &sll);
     if r != 0 {
         sys_close(fd as u64);
         return Err((b"packet bind", r));
@@ -1585,7 +1578,7 @@ fn hold_eth0(ifindex: u32) -> Result<i32, (&'static [u8], i64)> {
 fn released(fd: i32) -> Result<(), (&'static [u8], i64)> {
     const ENXIO: i64 = -6;
     let frame = [0u8; 60];
-    let r = sys_sendto(fd, frame.as_ptr(), frame.len(), 0, core::ptr::null(), 0);
+    let r = sys_send(fd, &frame, 0);
     sys_close(fd as u64);
     if r != ENXIO {
         return Err((b"packet send after unbind", r));

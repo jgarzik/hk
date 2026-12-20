@@ -7,8 +7,9 @@
 //! keeps its cycle alive.
 
 use hk_syscall::{
-    AF_UNIX, CLONE_NEWNET, O_RDONLY, SOCK_DGRAM, SOCK_STREAM, sys_bind, sys_connect, sys_exit,
-    sys_fork, sys_getsockname, sys_listen, sys_open, sys_read, sys_socket, sys_unshare, sys_wait4,
+    AF_UNIX, CLONE_NEWNET, O_RDONLY, SOCK_DGRAM, SOCK_STREAM, SOL_SOCKET, sys_bind, sys_connect,
+    sys_exit, sys_fork, sys_getsockname, sys_listen, sys_open, sys_read, sys_socket, sys_unshare,
+    sys_wait4,
 };
 
 use crate::harness::T;
@@ -127,13 +128,13 @@ fn create(v: &Variant, n: usize, fd: &mut [i32; 32]) {
         }
         let l = sys_socket(AF_UNIX, SOCK_STREAM, 0) as i32;
         let fam = (AF_UNIX as u16).to_ne_bytes();
-        sys_bind(l, fam.as_ptr(), 2);
+        sys_bind(l, &fam[..2]);
         sys_listen(l, -1);
         let mut addr = [0u8; 110];
         let mut len = 110u32;
-        sys_getsockname(l, addr.as_mut_ptr(), &mut len);
+        sys_getsockname(l, &mut addr, &mut len);
         let c = sys_socket(AF_UNIX, SOCK_STREAM, 0) as i32;
-        sys_connect(c, addr.as_ptr(), len);
+        sys_connect(c, &addr[..len as usize]);
         fd[2 * i] = l;
         fd[2 * i + 1] = c;
     }

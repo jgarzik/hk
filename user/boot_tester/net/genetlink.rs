@@ -1,7 +1,7 @@
 //! NETLINK_GENERIC (nlctrl) and ethtool generic netlink family (hk and Linux)
 
 use hk_syscall::{
-    AF_INET, SIOCGIFFLAGS, SIOCGIFNAME, SOCK_DGRAM, sys_bind, sys_close, sys_ioctl, sys_recvfrom,
+    AF_INET, SIOCGIFFLAGS, SIOCGIFNAME, SOCK_DGRAM, sys_bind, sys_close, sys_ioctl, sys_recv,
     sys_sendto, sys_socket,
 };
 
@@ -103,7 +103,7 @@ pub fn genl_open() -> i32 {
     }
     let mut sa = [0u8; 12];
     sa[0..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
-    if sys_bind(fd, sa.as_ptr(), sa.len() as u32) != 0 {
+    if sys_bind(fd, &sa) != 0 {
         sys_close(fd as u64);
         return -1;
     }
@@ -113,14 +113,7 @@ pub fn genl_open() -> i32 {
 pub fn genl_send(fd: i32, data: &[u8]) -> i64 {
     let mut sa = [0u8; 12];
     sa[0..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
-    sys_sendto(
-        fd,
-        data.as_ptr(),
-        data.len(),
-        0,
-        sa.as_ptr(),
-        sa.len() as u32,
-    )
+    sys_sendto(fd, data, 0, &sa)
 }
 
 pub fn for_each_attr(b: &[u8], mut f: impl FnMut(u16, &[u8])) {
@@ -139,14 +132,7 @@ pub fn for_each_attr(b: &[u8], mut f: impl FnMut(u16, &[u8])) {
 /// Read single unicast reply or NLMSG_ERROR
 pub fn genl_recv_one(fd: i32, mut on_msg: impl FnMut(u8, &[u8])) -> Result<bool, i32> {
     let buf = rxbuf();
-    let n = sys_recvfrom(
-        fd,
-        buf.as_mut_ptr(),
-        buf.len(),
-        0,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-    );
+    let n = sys_recv(fd, &mut *buf, 0);
     if n <= 0 {
         return Err(n as i32);
     }
@@ -177,14 +163,7 @@ pub fn genl_recv_dump(fd: i32, mut on_msg: impl FnMut(u8, &[u8])) -> Result<usiz
     let mut count = 0usize;
     let buf = rxbuf();
     loop {
-        let n = sys_recvfrom(
-            fd,
-            buf.as_mut_ptr(),
-            buf.len(),
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
+        let n = sys_recv(fd, &mut *buf, 0);
         if n <= 0 {
             return Err(n as i32);
         }

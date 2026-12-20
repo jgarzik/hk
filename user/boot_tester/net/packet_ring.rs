@@ -7,29 +7,22 @@
 //! status handshake, poll), a full ring's drops with TP_STATUS_LOSING
 //! and PACKET_COPY_THRESH's queued copy.
 
+use hk_syscall::Opt;
 use hk_syscall::{
-    MAP_SHARED, POLLIN, POLLOUT, PROT_READ, PROT_WRITE, SOCK_DGRAM, SOCK_RAW, sys_exit, sys_fork,
-    sys_getsockopt, sys_mmap, sys_munmap, sys_recvfrom, sys_setsockopt, sys_wait4,
+    MAP_SHARED, PACKET_COPY_THRESH, PACKET_HDRLEN, PACKET_LOSS, PACKET_RESERVE, PACKET_RX_RING,
+    PACKET_STATISTICS, PACKET_TIMESTAMP, PACKET_TX_HAS_OFF, PACKET_TX_RING, PACKET_VERSION, POLLIN,
+    POLLOUT, PROT_READ, PROT_WRITE, SOCK_DGRAM, SOCK_RAW, sys_exit, sys_fork, sys_getsockopt,
+    sys_mmap, sys_munmap, sys_recvfrom, sys_setsockopt, sys_wait4,
 };
 
 use crate::harness::T;
 use crate::helpers::println;
 use crate::net::nl::msleep;
 use crate::net::packet::{
-    AF_PACKET, ETH_P_ALL, ETH_P_TEST, PACKET_HOST, PACKET_STATISTICS, SOL_PACKET, Sll, ifindex,
-    pbind, psock, sendto_ll, test_frame,
+    AF_PACKET, ETH_P_ALL, ETH_P_TEST, PACKET_HOST, Sll, ifindex, pbind, psock, sendto_ll,
+    test_frame,
 };
 use crate::net::sk::*;
-
-pub const PACKET_RX_RING: i32 = 5;
-pub const PACKET_COPY_THRESH: i32 = 7;
-pub const PACKET_VERSION: i32 = 10;
-pub const PACKET_HDRLEN: i32 = 11;
-pub const PACKET_RESERVE: i32 = 12;
-pub const PACKET_TX_RING: i32 = 13;
-pub const PACKET_LOSS: i32 = 14;
-pub const PACKET_TIMESTAMP: i32 = 17;
-pub const PACKET_TX_HAS_OFF: i32 = 19;
 
 pub const TPACKET_V1: i32 = 0;
 pub const TPACKET_V2: i32 = 1;
@@ -68,10 +61,12 @@ pub fn run_tests() {
 }
 
 /// setsockopt(PACKET_RX_RING etc.) with a tpacket_req
-pub fn ring_req(fd: i32, opt: i32, w: &[u32], len: u32) -> i64 {
-    let mut b = [0u32; 8];
-    b[..w.len()].copy_from_slice(w);
-    sys_setsockopt(fd, SOL_PACKET, opt, b.as_ptr() as *const u8, len)
+pub fn ring_req(fd: i32, opt: Opt, w: &[u32], len: usize) -> i64 {
+    let mut b = [0u8; 32];
+    for (b, w) in b.chunks_exact_mut(4).zip(w) {
+        b.copy_from_slice(&w.to_ne_bytes());
+    }
+    sys_setsockopt(fd, opt, &b[..len])
 }
 
 /// mmap(fd) shared read-write at offset `off`
@@ -151,13 +146,7 @@ fn sll_at(a: u64) -> Sll {
 pub fn stats(fd: i32) -> (u32, u32) {
     let mut st = [0u32; 3];
     let mut len = 12u32;
-    sys_getsockopt(
-        fd,
-        SOL_PACKET,
-        PACKET_STATISTICS,
-        st.as_mut_ptr() as *mut u8,
-        &mut len,
-    );
+    sys_getsockopt(fd, PACKET_STATISTICS, &mut st, &mut len);
     (st[0], st[1])
 }
 
@@ -165,13 +154,7 @@ pub fn stats(fd: i32) -> (u32, u32) {
 fn hdrlen(fd: i32, v: i32, len: u32) -> (i64, i32) {
     let mut b = [v, 0];
     let mut l = len;
-    let r = sys_getsockopt(
-        fd,
-        SOL_PACKET,
-        PACKET_HDRLEN,
-        b.as_mut_ptr() as *mut u8,
-        &mut l,
-    );
+    let r = sys_getsockopt(fd, PACKET_HDRLEN, &mut b, &mut l);
     (r, b[0])
 }
 
@@ -185,103 +168,49 @@ fn test_opts() {
     t.eq(b"hdrlen long buf", hdrlen(fd, 1, 8).1 as i64, 32);
     t.eq(b"hdrlen v4", hdrlen(fd, 3, 4).0, EINVAL);
     t.eq(b"hdrlen short", hdrlen(fd, 1, 2).0, EINVAL);
-    t.eq(
-        b"version default",
-        getint(fd, SOL_PACKET, PACKET_VERSION).1 as i64,
-        0,
-    );
-    t.eq(
-        b"version 3",
-        setint(fd, SOL_PACKET, PACKET_VERSION, 3),
-        EINVAL,
-    );
+    t.eq(b"version default", getint(fd, PACKET_VERSION).1 as i64, 0);
+    t.eq(b"version 3", setint(fd, PACKET_VERSION, 3), EINVAL);
     let v = [1i32, 0];
     t.eq(
         b"version optlen",
-        sys_setsockopt(fd, SOL_PACKET, PACKET_VERSION, v.as_ptr() as *const u8, 8),
+        sys_setsockopt(fd, PACKET_VERSION, &v),
         EINVAL,
     );
-    t.eq(b"version 2", setint(fd, SOL_PACKET, PACKET_VERSION, 1), 0);
-    t.eq(
-        b"version get",
-        getint(fd, SOL_PACKET, PACKET_VERSION).1 as i64,
-        1,
-    );
-    t.eq(
-        b"reserve neg",
-        setint(fd, SOL_PACKET, PACKET_RESERVE, -1),
-        EINVAL,
-    );
-    t.eq(b"reserve", setint(fd, SOL_PACKET, PACKET_RESERVE, 64), 0);
-    t.eq(
-        b"reserve get",
-        getint(fd, SOL_PACKET, PACKET_RESERVE).1 as i64,
-        64,
-    );
-    t.eq(b"loss", setint(fd, SOL_PACKET, PACKET_LOSS, 1), 0);
-    t.eq(b"loss get", getint(fd, SOL_PACKET, PACKET_LOSS).1 as i64, 1);
-    t.eq(b"timestamp", setint(fd, SOL_PACKET, PACKET_TIMESTAMP, 3), 0);
-    t.eq(
-        b"timestamp get",
-        getint(fd, SOL_PACKET, PACKET_TIMESTAMP).1 as i64,
-        3,
-    );
+    t.eq(b"version 2", setint(fd, PACKET_VERSION, 1), 0);
+    t.eq(b"version get", getint(fd, PACKET_VERSION).1 as i64, 1);
+    t.eq(b"reserve neg", setint(fd, PACKET_RESERVE, -1), EINVAL);
+    t.eq(b"reserve", setint(fd, PACKET_RESERVE, 64), 0);
+    t.eq(b"reserve get", getint(fd, PACKET_RESERVE).1 as i64, 64);
+    t.eq(b"loss", setint(fd, PACKET_LOSS, 1), 0);
+    t.eq(b"loss get", getint(fd, PACKET_LOSS).1 as i64, 1);
+    t.eq(b"timestamp", setint(fd, PACKET_TIMESTAMP, 3), 0);
+    t.eq(b"timestamp get", getint(fd, PACKET_TIMESTAMP).1 as i64, 3);
     t.eq(
         b"copy_thresh optlen",
-        sys_setsockopt(
-            fd,
-            SOL_PACKET,
-            PACKET_COPY_THRESH,
-            v.as_ptr() as *const u8,
-            2,
-        ),
+        sys_setsockopt(fd, PACKET_COPY_THRESH, &[0u8; 2]),
         EINVAL,
     );
-    t.eq(
-        b"copy_thresh",
-        setint(fd, SOL_PACKET, PACKET_COPY_THRESH, 1),
-        0,
-    );
-    t.eq(
-        b"tx_has_off",
-        setint(fd, SOL_PACKET, PACKET_TX_HAS_OFF, 1),
-        0,
-    );
-    t.eq(
-        b"tx_has_off get",
-        getint(fd, SOL_PACKET, PACKET_TX_HAS_OFF).1 as i64,
-        1,
-    );
+    t.eq(b"copy_thresh", setint(fd, PACKET_COPY_THRESH, 1), 0);
+    t.eq(b"tx_has_off", setint(fd, PACKET_TX_HAS_OFF, 1), 0);
+    t.eq(b"tx_has_off get", getint(fd, PACKET_TX_HAS_OFF).1 as i64, 1);
     // 64 reserved bytes still fit a 2048-byte frame
     t.eq(
         b"ring",
         ring_req(fd, PACKET_RX_RING, &[4096, 1, 2048, 2], 16),
         0,
     );
-    t.eq(
-        b"busy version",
-        setint(fd, SOL_PACKET, PACKET_VERSION, 0),
-        EBUSY,
-    );
-    t.eq(
-        b"busy reserve",
-        setint(fd, SOL_PACKET, PACKET_RESERVE, 0),
-        EBUSY,
-    );
-    t.eq(b"busy loss", setint(fd, SOL_PACKET, PACKET_LOSS, 0), EBUSY);
+    t.eq(b"busy version", setint(fd, PACKET_VERSION, 0), EBUSY);
+    t.eq(b"busy reserve", setint(fd, PACKET_RESERVE, 0), EBUSY);
+    t.eq(b"busy loss", setint(fd, PACKET_LOSS, 0), EBUSY);
     t.eq(
         b"busy ring",
         ring_req(fd, PACKET_RX_RING, &[4096, 1, 2048, 2], 16),
         EBUSY,
     );
-    t.eq(
-        b"tx_has_off ignored",
-        setint(fd, SOL_PACKET, PACKET_TX_HAS_OFF, 0),
-        0,
-    );
+    t.eq(b"tx_has_off ignored", setint(fd, PACKET_TX_HAS_OFF, 0), 0);
     t.eq(
         b"tx_has_off kept",
-        getint(fd, SOL_PACKET, PACKET_TX_HAS_OFF).1 as i64,
+        getint(fd, PACKET_TX_HAS_OFF).1 as i64,
         1,
     );
     t.eq(
@@ -289,11 +218,7 @@ fn test_opts() {
         ring_req(fd, PACKET_RX_RING, &[0, 0, 0, 0], 16),
         0,
     );
-    t.eq(
-        b"version again",
-        setint(fd, SOL_PACKET, PACKET_VERSION, 0),
-        0,
-    );
+    t.eq(b"version again", setint(fd, PACKET_VERSION, 0), 0);
     close(fd);
     t.done();
 }
@@ -302,7 +227,7 @@ fn test_opts() {
 fn test_req_errors() {
     let mut t = T::new(b"PACKET_RING_REQ");
     let fd = psock(SOCK_RAW, 0);
-    let r = |w: &[u32], len: u32| ring_req(fd, PACKET_RX_RING, w, len);
+    let r = |w: &[u32], len: usize| ring_req(fd, PACKET_RX_RING, w, len);
     t.eq(b"short", r(&[4096, 1, 2048, 2], 8), EINVAL);
     t.eq(b"block not page", r(&[4000, 1, 2000, 2], 16), EINVAL);
     t.eq(
@@ -371,7 +296,7 @@ fn test_rx(lo: i32, ver: i32, ty: i32, name: &'static [u8]) {
     let mut t = T::new(name);
     let rx = psock(ty, ETH_P_TEST);
     pbind(rx, ETH_P_TEST, lo);
-    t.eq(b"version", setint(rx, SOL_PACKET, PACKET_VERSION, ver), 0);
+    t.eq(b"version", setint(rx, PACKET_VERSION, ver), 0);
     t.eq(
         b"ring",
         ring_req(rx, PACKET_RX_RING, &[4096, 2, 2048, 4], 16),
@@ -453,7 +378,7 @@ fn test_full(lo: i32) {
     let mut t = T::new(b"PACKET_RING_FULL");
     let rx = psock(SOCK_RAW, ETH_P_TEST);
     pbind(rx, ETH_P_TEST, lo);
-    setint(rx, SOL_PACKET, PACKET_VERSION, TPACKET_V2);
+    setint(rx, PACKET_VERSION, TPACKET_V2);
     t.eq(
         b"ring",
         ring_req(rx, PACKET_RX_RING, &[4096, 1, 1024, 4], 16),
@@ -517,8 +442,8 @@ fn test_copy_thresh(lo: i32) {
     let mut t = T::new(b"PACKET_RING_COPY");
     let rx = psock(SOCK_RAW, ETH_P_TEST);
     pbind(rx, ETH_P_TEST, lo);
-    setint(rx, SOL_PACKET, PACKET_VERSION, TPACKET_V2);
-    t.eq(b"thresh", setint(rx, SOL_PACKET, PACKET_COPY_THRESH, 1), 0);
+    setint(rx, PACKET_VERSION, TPACKET_V2);
+    t.eq(b"thresh", setint(rx, PACKET_COPY_THRESH, 1), 0);
     t.eq(
         b"ring",
         ring_req(rx, PACKET_RX_RING, &[4096, 1, 128, 32], 16),
@@ -549,14 +474,7 @@ fn test_copy_thresh(lo: i32) {
     t.eq(b"tp_mac", mac as i64, 66);
     let mut a = [0u8; 20];
     let mut alen = 20u32;
-    let n = sys_recvfrom(
-        rx,
-        buf.as_mut_ptr(),
-        buf.len(),
-        MSG_DONTWAIT,
-        a.as_mut_ptr(),
-        &mut alen,
-    );
+    let n = sys_recvfrom(rx, &mut buf, MSG_DONTWAIT, &mut a, &mut alen);
     t.eq(b"whole copy", n, 200);
     t.eq(b"copy tag", buf[14] as i64, 0x79);
     let s = Sll::parse(&a);
@@ -589,12 +507,12 @@ fn tx_fill(f: u64, ver: i32, off: u64, len: usize, tag: u8) {
 }
 
 /// A TX ring socket on lo with `opts` set first: (fd, ring base)
-fn tx_sock(lo: i32, ver: i32, opts: &[(i32, i32)]) -> (i32, u64) {
+fn tx_sock(lo: i32, ver: i32, opts: &[(Opt, i32)]) -> (i32, u64) {
     let tx = psock(SOCK_RAW, 0);
     pbind(tx, ETH_P_TEST, lo);
-    setint(tx, SOL_PACKET, PACKET_VERSION, ver);
+    setint(tx, PACKET_VERSION, ver);
     for &(o, v) in opts {
-        setint(tx, SOL_PACKET, o, v);
+        setint(tx, o, v);
     }
     ring_req(tx, PACKET_TX_RING, &[4096, 1, 2048, 2], 16);
     let m = map(tx, 4096, 0);
@@ -707,7 +625,7 @@ fn test_rx_tx_map(lo: i32) {
     let mut t = T::new(b"PACKET_RING_RXTX");
     let fd = psock(SOCK_RAW, ETH_P_TEST);
     pbind(fd, ETH_P_TEST, lo);
-    setint(fd, SOL_PACKET, PACKET_VERSION, TPACKET_V2);
+    setint(fd, PACKET_VERSION, TPACKET_V2);
     t.eq(
         b"rx",
         ring_req(fd, PACKET_RX_RING, &[4096, 1, 2048, 2], 16),
@@ -738,13 +656,7 @@ fn test_rx_tx_map(lo: i32) {
 fn stats3(fd: i32) -> (u32, u32, u32, u32) {
     let mut st = [0u32; 3];
     let mut len = 12u32;
-    sys_getsockopt(
-        fd,
-        SOL_PACKET,
-        PACKET_STATISTICS,
-        st.as_mut_ptr() as *mut u8,
-        &mut len,
-    );
+    sys_getsockopt(fd, PACKET_STATISTICS, &mut st, &mut len);
     (len, st[0], st[1], st[2])
 }
 
@@ -752,7 +664,7 @@ fn stats3(fd: i32) -> (u32, u32, u32, u32) {
 fn v3_sock(lo: i32, nr: u32, tov: u32) -> (i32, u64) {
     let rx = psock(SOCK_RAW, ETH_P_TEST);
     pbind(rx, ETH_P_TEST, lo);
-    setint(rx, SOL_PACKET, PACKET_VERSION, TPACKET_V3);
+    setint(rx, PACKET_VERSION, TPACKET_V3);
     ring_req(rx, PACKET_RX_RING, &[4096, nr, 2048, nr * 2, tov, 0, 0], 28);
     let m = map(rx, 4096 * nr as u64, 0);
     (rx, if m > 0 { m as u64 } else { 0 })
@@ -775,7 +687,7 @@ fn wait_block(b: u64, ms: u64) -> bool {
 fn test_v3_rx(lo: i32) {
     let mut t = T::new(b"PACKET_RING_V3_RX");
     let fd = psock(SOCK_RAW, 0);
-    setint(fd, SOL_PACKET, PACKET_VERSION, TPACKET_V3);
+    setint(fd, PACKET_VERSION, TPACKET_V3);
     t.eq(
         b"req short",
         ring_req(fd, PACKET_RX_RING, &[4096, 1, 2048, 2], 16),
@@ -903,7 +815,7 @@ fn test_v3_tx(lo: i32) {
     pbind(rx, ETH_P_TEST, lo);
     let tx = psock(SOCK_RAW, 0);
     pbind(tx, ETH_P_TEST, lo);
-    setint(tx, SOL_PACKET, PACKET_VERSION, TPACKET_V3);
+    setint(tx, PACKET_VERSION, TPACKET_V3);
     t.eq(
         b"block options",
         ring_req(tx, PACKET_TX_RING, &[4096, 1, 2048, 2, 10, 0, 0], 28),
@@ -948,7 +860,7 @@ fn test_big_block(lo: i32) {
     const BS: u32 = 8 << 20;
     let rx = psock(SOCK_RAW, ETH_P_TEST);
     pbind(rx, ETH_P_TEST, lo);
-    setint(rx, SOL_PACKET, PACKET_VERSION, TPACKET_V2);
+    setint(rx, PACKET_VERSION, TPACKET_V2);
     t.eq(
         b"ring",
         ring_req(rx, PACKET_RX_RING, &[BS, 1, 2048, BS / 2048], 16),

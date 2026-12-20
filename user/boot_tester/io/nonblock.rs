@@ -9,10 +9,10 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use hk_syscall::{
     AF_INET, F_GETFD, F_GETFL, F_SETFL, FIONBIO, FIONREAD, O_NONBLOCK, SA_RESTART, SA_RESTORER,
-    SHUT_WR, SIG_DFL, SIG_IGN, SIGPIPE, SIGUSR1, SIOCOUTQ, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK,
-    SOCK_STREAM, sys_accept, sys_accept4, sys_exit, sys_fcntl, sys_fork, sys_getppid, sys_ioctl,
-    sys_kill, sys_listen, sys_pipe, sys_read, sys_rt_sigaction, sys_setsockopt, sys_shutdown,
-    sys_socket, sys_socketpair, sys_wait4, sys_write,
+    SHUT_WR, SIG_DFL, SIG_IGN, SIGPIPE, SIGUSR1, SIOCOUTQ, SO_ERROR, SO_RCVTIMEO, SOCK_CLOEXEC,
+    SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, sys_accept, sys_accept4, sys_exit, sys_fcntl, sys_fork,
+    sys_getppid, sys_ioctl, sys_kill, sys_listen, sys_pipe, sys_read, sys_rt_sigaction,
+    sys_setsockopt, sys_shutdown, sys_socket, sys_socketpair, sys_wait4, sys_write,
 };
 
 use crate::harness::T;
@@ -91,7 +91,7 @@ fn test_sock_nonblock() {
 
 fn set_timeo(fd: i32, ms: u64) {
     let tv = [(ms / 1000) as i64, ((ms % 1000) * 1000) as i64];
-    sys_setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, tv.as_ptr() as *const u8, 16);
+    sys_setsockopt(fd, SO_RCVTIMEO, &tv);
 }
 
 /// SO_RCVTIMEO: a blocking recv gives up with EAGAIN after ~300 ms
@@ -228,7 +228,7 @@ fn tcp_pair() -> (i32, i32, i32) {
     sys_listen(l, 4);
     let c = tcp();
     connect(c, LO, port(l));
-    let s = sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+    let s = sys_accept(l) as i32;
     (l, c, s)
 }
 
@@ -264,27 +264,14 @@ fn test_tcp_accept() {
     let l = sys_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) as i32;
     bind(l, LO, 0);
     sys_listen(l, 4);
-    t.eq(
-        b"EAGAIN",
-        sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()),
-        EAGAIN,
-    );
+    t.eq(b"EAGAIN", sys_accept(l), EAGAIN);
     t.eq(b"poll idle", poll1(l, POLLIN, 0).0, 0);
     let c = tcp();
     connect(c, LO, port(l));
     let (n, ev) = poll1(l, POLLIN, 2000);
     t.ok(b"poll ready", n == 1 && ev & POLLIN != 0, ev as i64);
-    t.eq(
-        b"accept4 bad flags",
-        sys_accept4(l, core::ptr::null_mut(), core::ptr::null_mut(), 1),
-        EINVAL,
-    );
-    let s = sys_accept4(
-        l,
-        core::ptr::null_mut(),
-        core::ptr::null_mut(),
-        SOCK_NONBLOCK | SOCK_CLOEXEC,
-    ) as i32;
+    t.eq(b"accept4 bad flags", sys_accept4(l, 1), EINVAL);
+    let s = sys_accept4(l, SOCK_NONBLOCK | SOCK_CLOEXEC) as i32;
     t.ok(b"accept4", s >= 0, s as i64);
     t.ok(
         b"new O_NONBLOCK",
@@ -362,7 +349,7 @@ fn test_tcp_nb_connect() {
     t.ok(b"connect", r == 0 || r == EINPROGRESS, r);
     let (n, ev) = poll1(c, POLLOUT, 2000);
     t.ok(b"pollout", n == 1 && ev & POLLOUT != 0, ev as i64);
-    t.eq(b"SO_ERROR", getint(c, SOL_SOCKET, SO_ERROR).1 as i64, 0);
+    t.eq(b"SO_ERROR", getint(c, SO_ERROR).1 as i64, 0);
     // Linux SS_CONNECTING: the next connect reports success, then EISCONN
     if r == EINPROGRESS {
         t.eq(b"completion", connect(c, LO, port(l)), 0);
@@ -415,10 +402,7 @@ fn eof_pair(k: usize, l: i32) -> (i32, i32) {
         _ => {
             let c = tcp();
             connect(c, LO, port(l));
-            (
-                sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32,
-                c,
-            )
+            (sys_accept(l) as i32, c)
         }
     }
 }

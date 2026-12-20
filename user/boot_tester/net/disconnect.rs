@@ -3,7 +3,10 @@
 //! device go, a raw socket hears nothing more, and a peer with port 0
 //! is no peer
 
-use hk_syscall::{AF_INET, SOCK_RAW, sys_connect, sys_getpeername, sys_getsockopt, sys_setsockopt};
+use hk_syscall::{
+    AF_INET, SO_BINDTODEVICE, SOCK_RAW, sys_connect, sys_getpeername, sys_getsockopt,
+    sys_setsockopt,
+};
 
 use crate::harness::T;
 use crate::net::sk::*;
@@ -19,27 +22,27 @@ fn raw() -> i32 {
 }
 
 pub fn disconnect(fd: i32) -> i64 {
-    sys_connect(fd, sa(&hk_syscall::SockAddrIn::new(0, 0, 0)), 16)
+    sys_connect(fd, &hk_syscall::SockAddrIn::new(0, 0, 0))
 }
 
 /// The length of SO_BINDTODEVICE's name
 pub fn dev_len(fd: i32) -> i64 {
     let mut b = [0u8; 16];
     let mut len = 16u32;
-    match sys_getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, b.as_mut_ptr(), &mut len) {
+    match sys_getsockopt(fd, SO_BINDTODEVICE, &mut b, &mut len) {
         0 => len as i64,
         e => e,
     }
 }
 
 pub fn bind_lo_dev(fd: i32) -> i64 {
-    sys_setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, b"lo\0".as_ptr(), 3)
+    sys_setsockopt(fd, SO_BINDTODEVICE, b"lo\0")
 }
 
 fn peername(fd: i32) -> i64 {
     let mut b = [0u8; 16];
     let mut len = 16u32;
-    sys_getpeername(fd, b.as_mut_ptr(), &mut len)
+    sys_getpeername(fd, &mut b, &mut len)
 }
 
 fn test_raw() {

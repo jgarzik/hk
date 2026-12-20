@@ -7,23 +7,21 @@
 //! head, PACKET_QDISC_BYPASS.
 
 use core::ffi::CStr;
-use hk_syscall::{SOCK_DGRAM, SOCK_RAW, sys_sendto, sys_setsockopt, sys_write};
+use hk_syscall::{
+    PACKET_AUXDATA, PACKET_QDISC_BYPASS, PACKET_RX_RING, PACKET_VERSION, PACKET_VNET_HDR,
+    PACKET_VNET_HDR_SZ, SOCK_DGRAM, SOCK_RAW, SOL_PACKET, UDP_SEGMENT, sys_sendto, sys_setsockopt,
+    sys_write,
+};
 
 use crate::harness::T;
 use crate::helpers::println;
 use crate::net::packet::{
-    ETH_P_ALL, ETH_P_IP, ETH_P_TEST, PACKET_AUXDATA, SOL_PACKET, Sll, find, ifindex, pbind, psock,
-    test_frame,
+    ETH_P_ALL, ETH_P_IP, ETH_P_TEST, Sll, find, ifindex, pbind, psock, test_frame,
 };
-use crate::net::packet_ring::{
-    PACKET_RX_RING, PACKET_VERSION, TP_STATUS_USER, TPACKET_V2, map, rd8, rd16, rd32, ring_req,
-};
+use crate::net::packet_ring::{TP_STATUS_USER, TPACKET_V2, map, rd8, rd16, rd32, ring_req};
 use crate::net::sk::*;
 use crate::proc::sysctl::write_file;
 
-pub const PACKET_VNET_HDR: i32 = 15;
-pub const PACKET_QDISC_BYPASS: i32 = 20;
-pub const PACKET_VNET_HDR_SZ: i32 = 24;
 const EBUSY: i64 = -16;
 
 pub fn run_tests() {
@@ -55,7 +53,7 @@ fn snd(fd: i32, lo: i32, hdr: &[u8], frame: &[u8]) -> i64 {
     b[..hdr.len()].copy_from_slice(hdr);
     b[hdr.len()..hdr.len() + frame.len()].copy_from_slice(frame);
     let a = Sll::new(ETH_P_TEST, lo).bytes();
-    sys_sendto(fd, b.as_ptr(), hdr.len() + frame.len(), 0, a.as_ptr(), 20)
+    sys_sendto(fd, &b[..hdr.len() + frame.len() as usize], 0, &a[..20])
 }
 
 /// An Ethernet + IPv4 + UDP test frame of 60 bytes (EtherType IPv4 is
@@ -73,61 +71,35 @@ fn udp_frame(out: &mut [u8; 64], tag: u8) -> &[u8] {
 fn test_opts() {
     let mut t = T::new(b"PACKET_VNET_OPTS");
     let d = psock(SOCK_DGRAM, 0);
-    t.eq(b"dgram", setint(d, SOL_PACKET, PACKET_VNET_HDR, 1), EINVAL);
+    t.eq(b"dgram", setint(d, PACKET_VNET_HDR, 1), EINVAL);
     close(d);
     let fd = psock(SOCK_RAW, 0);
-    let v = [1i32];
+
     t.eq(
         b"optlen",
-        sys_setsockopt(fd, SOL_PACKET, PACKET_VNET_HDR, v.as_ptr() as *const u8, 2),
+        sys_setsockopt(fd, PACKET_VNET_HDR, &1u16),
         EINVAL,
     );
-    t.eq(b"on", setint(fd, SOL_PACKET, PACKET_VNET_HDR, 1), 0);
-    t.eq(b"get", getint(fd, SOL_PACKET, PACKET_VNET_HDR).1 as i64, 1);
-    t.eq(
-        b"get sz",
-        getint(fd, SOL_PACKET, PACKET_VNET_HDR_SZ).1 as i64,
-        10,
-    );
-    t.eq(b"sz 12", setint(fd, SOL_PACKET, PACKET_VNET_HDR_SZ, 12), 0);
-    t.eq(
-        b"get 12",
-        getint(fd, SOL_PACKET, PACKET_VNET_HDR_SZ).1 as i64,
-        12,
-    );
-    t.eq(
-        b"sz 11",
-        setint(fd, SOL_PACKET, PACKET_VNET_HDR_SZ, 11),
-        EINVAL,
-    );
-    t.eq(b"off", setint(fd, SOL_PACKET, PACKET_VNET_HDR, 0), 0);
-    t.eq(
-        b"get off",
-        getint(fd, SOL_PACKET, PACKET_VNET_HDR_SZ).1 as i64,
-        0,
-    );
+    t.eq(b"on", setint(fd, PACKET_VNET_HDR, 1), 0);
+    t.eq(b"get", getint(fd, PACKET_VNET_HDR).1 as i64, 1);
+    t.eq(b"get sz", getint(fd, PACKET_VNET_HDR_SZ).1 as i64, 10);
+    t.eq(b"sz 12", setint(fd, PACKET_VNET_HDR_SZ, 12), 0);
+    t.eq(b"get 12", getint(fd, PACKET_VNET_HDR_SZ).1 as i64, 12);
+    t.eq(b"sz 11", setint(fd, PACKET_VNET_HDR_SZ, 11), EINVAL);
+    t.eq(b"off", setint(fd, PACKET_VNET_HDR, 0), 0);
+    t.eq(b"get off", getint(fd, PACKET_VNET_HDR_SZ).1 as i64, 0);
     t.eq(
         b"ring",
         ring_req(fd, PACKET_RX_RING, &[4096, 1, 2048, 2], 16),
         0,
     );
-    t.eq(b"busy", setint(fd, SOL_PACKET, PACKET_VNET_HDR, 1), EBUSY);
-    t.eq(b"bypass", setint(fd, SOL_PACKET, PACKET_QDISC_BYPASS, 1), 0);
-    t.eq(
-        b"bypass get",
-        getint(fd, SOL_PACKET, PACKET_QDISC_BYPASS).1 as i64,
-        1,
-    );
+    t.eq(b"busy", setint(fd, PACKET_VNET_HDR, 1), EBUSY);
+    t.eq(b"bypass", setint(fd, PACKET_QDISC_BYPASS, 1), 0);
+    t.eq(b"bypass get", getint(fd, PACKET_QDISC_BYPASS).1 as i64, 1);
     let w = [1i32, 0];
     t.eq(
         b"bypass optlen",
-        sys_setsockopt(
-            fd,
-            SOL_PACKET,
-            PACKET_QDISC_BYPASS,
-            w.as_ptr() as *const u8,
-            8,
-        ),
+        sys_setsockopt(fd, PACKET_QDISC_BYPASS, &w),
         EINVAL,
     );
     close(fd);
@@ -140,7 +112,7 @@ fn test_snd(lo: i32) {
     let rx = psock(SOCK_RAW, ETH_P_TEST);
     pbind(rx, ETH_P_TEST, lo);
     let tx = psock(SOCK_RAW, 0);
-    t.eq(b"vnet", setint(tx, SOL_PACKET, PACKET_VNET_HDR, 1), 0);
+    t.eq(b"vnet", setint(tx, PACKET_VNET_HDR, 1), 0);
     let mut f = [0u8; 64];
     let mut buf = [0u8; 256];
     t.eq(
@@ -186,11 +158,7 @@ fn test_snd(lo: i32) {
     poll1(rx, 1, 2000);
     let n = recv(rx, &mut buf, MSG_DONTWAIT);
     t.ok(b"csum frame", n == 60 && buf[15] == 0xa2, n);
-    t.eq(
-        b"12-byte header",
-        setint(tx, SOL_PACKET, PACKET_VNET_HDR_SZ, 12),
-        0,
-    );
+    t.eq(b"12-byte header", setint(tx, PACKET_VNET_HDR_SZ, 12), 0);
     let mut h12 = [0u8; 12];
     h12[..10].copy_from_slice(&vh(0, 0, 0, 0, 0, 0));
     t.eq(
@@ -221,12 +189,12 @@ fn test_rcv(lo: i32) {
     let mut t = T::new(b"PACKET_VNET_RCV");
     let rx = psock(SOCK_RAW, ETH_P_TEST);
     pbind(rx, ETH_P_TEST, lo);
-    t.eq(b"vnet", setint(rx, SOL_PACKET, PACKET_VNET_HDR, 1), 0);
+    t.eq(b"vnet", setint(rx, PACKET_VNET_HDR, 1), 0);
     let tx = psock(SOCK_RAW, 0);
     let mut f = [0u8; 64];
     let a = Sll::new(ETH_P_TEST, lo).bytes();
     let fr = udp_frame(&mut f, 0xb1);
-    sys_sendto(tx, fr.as_ptr(), fr.len(), 0, a.as_ptr(), 20);
+    sys_sendto(tx, fr, 0, &a[..20]);
     poll1(rx, 1, 2000);
     let mut buf = [0u8; 256];
     let n = recv(rx, &mut buf, MSG_DONTWAIT);
@@ -236,7 +204,7 @@ fn test_rcv(lo: i32) {
     t.eq(b"hdr_len", u16::from_le_bytes([buf[2], buf[3]]) as i64, 0);
     t.eq(b"tag", buf[10 + 15] as i64, 0xb1);
     let fr = udp_frame(&mut f, 0xb2);
-    sys_sendto(tx, fr.as_ptr(), fr.len(), 0, a.as_ptr(), 20);
+    sys_sendto(tx, fr, 0, &a[..20]);
     poll1(rx, 1, 2000);
     let mut small = [0u8; 4];
     t.eq(b"short buffer", recv(rx, &mut small, MSG_DONTWAIT), EINVAL);
@@ -244,8 +212,8 @@ fn test_rcv(lo: i32) {
 
     let rx = psock(SOCK_RAW, ETH_P_TEST);
     pbind(rx, ETH_P_TEST, lo);
-    setint(rx, SOL_PACKET, PACKET_VNET_HDR, 1);
-    setint(rx, SOL_PACKET, PACKET_VERSION, TPACKET_V2);
+    setint(rx, PACKET_VNET_HDR, 1);
+    setint(rx, PACKET_VERSION, TPACKET_V2);
     t.eq(
         b"ring",
         ring_req(rx, PACKET_RX_RING, &[4096, 1, 2048, 2], 16),
@@ -256,7 +224,7 @@ fn test_rcv(lo: i32) {
     if m > 0 {
         let base = m as u64;
         let fr = udp_frame(&mut f, 0xb3);
-        sys_sendto(tx, fr.as_ptr(), fr.len(), 0, a.as_ptr(), 20);
+        sys_sendto(tx, fr, 0, &a[..20]);
         let end = now_ms() + 2000;
         while rd32(base) as u64 & TP_STATUS_USER == 0 && now_ms() < end {
             crate::net::nl::msleep(10);
@@ -283,7 +251,7 @@ fn aux_status(fd: i32, pred: &dyn Fn(&[u8]) -> bool) -> Option<u32> {
         poll1(fd, 1, 200);
         let (n, _, clen) = recv_msg(fd, &mut buf, &mut ctl, MSG_DONTWAIT);
         if n > 0 && pred(&buf[..n as usize]) {
-            let aux = cmsg_find(&ctl, clen, SOL_PACKET, PACKET_AUXDATA)?;
+            let aux = cmsg_find(&ctl, clen, SOL_PACKET, PACKET_AUXDATA.name())?;
             return Some(u32::from_ne_bytes([aux[0], aux[1], aux[2], aux[3]]));
         }
     }
@@ -298,10 +266,10 @@ fn test_csum(lo: i32) {
     let mut t = T::new(b"PACKET_CSUM_STATUS");
     let all = psock(SOCK_RAW, ETH_P_ALL);
     pbind(all, ETH_P_ALL, lo);
-    t.eq(b"auxdata", setint(all, SOL_PACKET, PACKET_AUXDATA, 1), 0);
+    t.eq(b"auxdata", setint(all, PACKET_AUXDATA, 1), 0);
     let v = psock(SOCK_RAW, ETH_P_IP);
     pbind(v, ETH_P_IP, lo);
-    t.eq(b"vnet", setint(v, SOL_PACKET, PACKET_VNET_HDR, 1), 0);
+    t.eq(b"vnet", setint(v, PACKET_VNET_HDR, 1), 0);
     let (u, port) = udp_lo();
     t.eq(b"udp send", send_to(u, b"csum", LO, port, 0), 4);
     let is_udp = |f: &[u8]| {
@@ -373,7 +341,7 @@ fn test_csum(lo: i32) {
     let mut f = [0u8; 64];
     let fr = test_frame(&mut f, 0xd1, 60);
     let a = Sll::new(ETH_P_TEST, lo).bytes();
-    sys_sendto(tx, fr.as_ptr(), fr.len(), 0, a.as_ptr(), 20);
+    sys_sendto(tx, fr, 0, &a[..20]);
     let st = aux_status(all, &|f: &[u8]| f.len() == 60 && f[14] == 0xd1);
     t.ok(
         b"frame no csum bits",
@@ -442,15 +410,15 @@ fn test_gso(lo: i32) {
     }
     let tap = psock(SOCK_RAW, ETH_P_IP);
     pbind(tap, ETH_P_IP, lo);
-    t.eq(b"vnet rx", setint(tap, SOL_PACKET, PACKET_VNET_HDR, 1), 0);
+    t.eq(b"vnet rx", setint(tap, PACKET_VNET_HDR, 1), 0);
     let tx = psock(SOCK_RAW, 0);
-    t.eq(b"vnet tx", setint(tx, SOL_PACKET, PACKET_VNET_HDR, 1), 0);
+    t.eq(b"vnet tx", setint(tx, PACKET_VNET_HDR, 1), 0);
     let (u, port) = udp_lo();
     let mut b = [0u8; 2600];
     b[..10].copy_from_slice(&vh(1, 5, 42, 1000, 34, 6));
     let len = 10 + gso_frame(&mut b[10..], port, 2500);
     let a = Sll::new(ETH_P_IP, lo).bytes();
-    let send = |b: &[u8]| sys_sendto(tx, b.as_ptr(), len, 0, a.as_ptr(), 20);
+    let send = |b: &[u8]| sys_sendto(tx, &b[..len as usize], 0, &a[..20]);
     t.eq(b"send", send(&b), len as i64);
     let mut got = [0u8; 2600];
     for (k, want) in [1000usize, 1000, 500].into_iter().enumerate() {
@@ -495,19 +463,17 @@ fn test_gso(lo: i32) {
 /// behind the headers, whole and described, with and without a
 /// virtio_net_hdr
 fn test_paged(lo: i32) {
-    const SOL_UDP: i32 = 17;
-    const UDP_SEGMENT: i32 = 103;
     let mut t = T::new(b"PACKET_GSO_PAGED");
     let data: [u8; 2500] = core::array::from_fn(|i| (i % 251) as u8);
     for hdr in [0usize, 10] {
         let tap = psock(SOCK_RAW, ETH_P_IP);
         pbind(tap, ETH_P_IP, lo);
         if hdr != 0 {
-            t.eq(b"vnet", setint(tap, SOL_PACKET, PACKET_VNET_HDR, 1), 0);
+            t.eq(b"vnet", setint(tap, PACKET_VNET_HDR, 1), 0);
         }
         let (a, _) = udp_lo();
         let (b, port) = udp_lo();
-        t.eq(b"segment", setint(a, SOL_UDP, UDP_SEGMENT, 1000), 0);
+        t.eq(b"segment", setint(a, UDP_SEGMENT, 1000), 0);
         t.eq(b"send", send_to(a, &data, LO, port, 0), 2500);
         let mut got = [0u8; 2600];
         let hit = find(tap, &mut got, 2000, &|f: &[u8], _: &Sll| {

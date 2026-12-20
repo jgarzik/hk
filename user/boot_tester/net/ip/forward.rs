@@ -2,12 +2,12 @@
 //! other (10.67.0.0/24), each with its wire
 
 use core::ffi::CStr;
-use hk_syscall::sys_setsockopt;
+use hk_syscall::{PACKET_VNET_HDR, sys_setsockopt};
 
 use super::*;
 use crate::net::fib_rules::{FRA_IIFNAME, frh, rule_req};
-use crate::net::packet::{SOL_PACKET, psock};
-use crate::net::packet_vnet::{PACKET_VNET_HDR, vh};
+use crate::net::packet::psock;
+use crate::net::packet_vnet::vh;
 use crate::net::rtnl_ack::in_netns;
 use crate::net::sk::{self, bind, close};
 use crate::net::snmp::{Mib, SNMP};
@@ -268,7 +268,7 @@ fn gso(name: &'static [u8]) -> bool {
     };
     t.eq(b"mtu", set_mtu(&mut r.b.nl, r.b.host, 1000), 0);
     let tx = psock(SOCK_RAW, 0);
-    t.eq(b"vnet", sk::setint(tx, SOL_PACKET, PACKET_VNET_HDR, 1), 0);
+    t.eq(b"vnet", sk::setint(tx, PACKET_VNET_HDR, 1), 0);
     let (mut f, mut q) = ([0u8; 1500], [0u8; 1500]);
     f[10..16].copy_from_slice(&r.a.mac);
     f[16..22].copy_from_slice(&PEER_MAC);
@@ -697,13 +697,9 @@ fn bc_forwarding(name: &'static [u8]) -> bool {
     // this namespace as well and takes the broadcast for itself
     let on = |t: &mut T, dev: &[u8]| {
         let fd = sk::udp();
-        let r = sys_setsockopt(fd, sk::SOL_SOCKET, sk::SO_BINDTODEVICE, dev.as_ptr(), 4);
+        let r = sys_setsockopt(fd, sk::SO_BINDTODEVICE, dev);
         t.eq(b"device", r, 0);
-        t.eq(
-            b"reuse",
-            sk::setint(fd, sk::SOL_SOCKET, sk::SO_REUSEADDR, 1),
-            0,
-        );
+        t.eq(b"reuse", sk::setint(fd, sk::SO_REUSEADDR, 1), 0);
         t.eq(b"bind", bind(fd, sk::ANY, 6700), 0);
         fd
     };
@@ -730,7 +726,7 @@ fn bc_forwarding(name: &'static [u8]) -> bool {
     }
     t.ok(b"to all", f[..6] == [0xff; 6], i64::from(f[0]));
     t.eq(b"TTL", i64::from(f[14 + 8]), 63);
-    let r = sk::setint(far, sk::SOL_SOCKET, sk::SO_BROADCAST, 1);
+    let r = sk::setint(far, sk::SO_BROADCAST, 1);
     t.eq(b"SO_BROADCAST", r, 0);
     t.eq(b"send", sk::send_to(far, b"all", far_all, 6700, 0), 3);
     sk::poll1(far, 1, 1000);

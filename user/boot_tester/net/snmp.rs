@@ -19,7 +19,7 @@
 
 use core::ffi::CStr;
 use hk_syscall::{
-    CLONE_NEWNET, sys_exit, sys_fork, sys_pipe2, sys_read, sys_readlink, sys_setsockopt,
+    CLONE_NEWNET, SO_LINGER, sys_exit, sys_fork, sys_pipe2, sys_read, sys_readlink, sys_setsockopt,
     sys_unshare, sys_write,
 };
 
@@ -409,11 +409,7 @@ fn netns_tcp_reset() {
     set_timeo(l, 10_000);
     let s = accept(l);
     let lg = [1i32, 0];
-    t.eq(
-        b"linger",
-        sys_setsockopt(s, SOL_SOCKET, SO_LINGER, lg.as_ptr() as *const u8, 8),
-        0,
-    );
+    t.eq(b"linger", sys_setsockopt(s, SO_LINGER, &lg), 0);
     close(s);
     let mut buf = [0u8; 4];
     t.ok(b"reset", recv(c, &mut buf, 0) < 0, 0);

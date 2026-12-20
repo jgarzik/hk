@@ -8,9 +8,10 @@
 //! under spinlocks along the way.)
 
 use hk_syscall::{
-    AF_UNIX, IoVec, MsgHdr, SOCK_DGRAM, sys_accept, sys_exit, sys_fork, sys_kill, sys_listen,
-    sys_pipe, sys_recvmsg, sys_setsockopt, sys_socketpair, sys_wait4,
+    AF_UNIX, SO_LINGER, SOCK_DGRAM, sys_accept, sys_exit, sys_fork, sys_kill, sys_listen, sys_pipe,
+    sys_recvmsg, sys_setsockopt, sys_socketpair, sys_wait4,
 };
+use hk_syscall::{IoOut, MsgIn};
 
 use crate::harness::T;
 use crate::net::nl::{Nl, addr, first_ether, msleep, net_setup_eth0, route, set_link_up};
@@ -84,7 +85,7 @@ fn tcp_lo_once(l: i32, port: u16, i: u32) -> i32 {
         close(c);
         return 1;
     }
-    let s = sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+    let s = sys_accept(l) as i32;
     if s < 0 {
         close(c);
         return 1;
@@ -99,7 +100,7 @@ fn tcp_lo_once(l: i32, port: u16, i: u32) -> i32 {
         && r[0] == i as u8;
     let lg = [1i32, (i % 2) as i32];
     if i % 3 == 0 {
-        sys_setsockopt(c, SOL_SOCKET, SO_LINGER, lg.as_ptr() as *const u8, 8);
+        sys_setsockopt(c, SO_LINGER, &lg);
     }
     close(c);
     close(s);
@@ -223,15 +224,12 @@ fn w_unix(until: u64) -> i32 {
         if i % 2 == 0 {
             let mut b = [0u8; 4];
             let mut ctl = [0u8; 128];
-            let mut iov = IoVec {
-                iov_base: b.as_mut_ptr(),
-                iov_len: 4,
-            };
-            let mut m = MsgHdr::new(&mut iov, 1);
-            m.msg_control = ctl.as_mut_ptr();
-            m.msg_controllen = ctl.len();
-            if sys_recvmsg(sv[1], &mut m, 0) > 0 {
-                let (fd, n) = crate::net::unix::got_fds(&ctl, m.msg_controllen);
+            let iov = [IoOut::new(&mut b)];
+            let mut m = MsgIn::new(&iov).control(&mut ctl);
+            let n = sys_recvmsg(sv[1], &mut m, 0);
+            let len = m.control_len();
+            if n > 0 {
+                let (fd, n) = crate::net::unix::got_fds(&ctl, len);
                 for k in 0..n as i32 {
                     close(fd + k);
                 }
@@ -288,7 +286,7 @@ fn test_trunc_race() {
     let c = tcp();
     set_timeo(c, 10_000);
     connect(c, LO, port);
-    let s = sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+    let s = sys_accept(l) as i32;
     set_timeo(s, 2000);
     // Each reader's byte count comes back through a pipe
     let mut p = [-1i32; 2];

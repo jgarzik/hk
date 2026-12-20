@@ -20,11 +20,12 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
+use hk_syscall::Opt;
 use hk_syscall::{
     AF_INET, BPF_ANY, BPF_MAP_CREATE, BPF_MAP_DELETE_ELEM, BPF_MAP_GET_NEXT_KEY,
     BPF_MAP_LOOKUP_ELEM, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_HASH, BPF_MAP_UPDATE_ELEM, BPF_PROG_LOAD,
-    BPF_PROG_TYPE_SOCKET_FILTER, SOCK_DGRAM, sys_bind, sys_bpf, sys_close, sys_getsockname,
-    sys_recvfrom, sys_sendto, sys_setsockopt, sys_socket,
+    BPF_PROG_TYPE_SOCKET_FILTER, SO_ATTACH_BPF, SO_MARK, SO_PRIORITY, SOCK_DGRAM, sys_bind,
+    sys_bpf, sys_close, sys_getsockname, sys_recv, sys_sendto, sys_setsockopt, sys_socket,
 };
 
 /// Map creation attribute structure
@@ -122,11 +123,6 @@ const BPF_FUNC_KTIME_GET_NS: i32 = 5;
 const BPF_FUNC_GET_PRANDOM_U32: i32 = 7;
 const BPF_FUNC_GET_SMP_PROCESSOR_ID: i32 = 8;
 const BPF_FUNC_SKB_LOAD_BYTES: i32 = 26;
-
-const SOL_SOCKET: i32 = 1;
-const SO_PRIORITY: i32 = 12;
-const SO_MARK: i32 = 36;
-const SO_ATTACH_BPF: i32 = 50;
 
 /// Run all BPF tests
 pub fn run_tests() {
@@ -827,16 +823,16 @@ fn udp_loopback_pair() -> (i32, i32, [u8; 16]) {
     let rx = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
     let tx = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
     let sa = lo_sockaddr(0);
-    sys_bind(rx, sa.as_ptr(), 16);
+    sys_bind(rx, &sa);
     let mut bound = [0u8; 16];
     let mut blen = 16u32;
-    sys_getsockname(rx, bound.as_mut_ptr(), &mut blen);
+    sys_getsockname(rx, &mut bound, &mut blen);
     let port = u16::from_be_bytes([bound[2], bound[3]]);
     (rx, tx, lo_sockaddr(port))
 }
 
-fn set_sock_int(fd: i32, opt: i32, val: i32) -> i64 {
-    sys_setsockopt(fd, SOL_SOCKET, opt, &val as *const i32 as *const u8, 4)
+fn set_sock_int(fd: i32, opt: Opt, val: i32) -> i64 {
+    sys_setsockopt(fd, opt, &val)
 }
 
 /// Live SO_ATTACH_BPF socket filter using BPF_PSEUDO_MAP_FD + map helpers
@@ -1103,40 +1099,10 @@ fn test_prog_map_ops() {
     sys_close(pfd as u64);
 
     let mut rbuf = [0u8; 32];
-    t.eq(
-        b"send 1",
-        sys_sendto(tx, b"ABCD".as_ptr(), 4, 0, dst.as_ptr(), 16),
-        4,
-    );
-    t.eq(
-        b"recv 1",
-        sys_recvfrom(
-            rx,
-            rbuf.as_mut_ptr(),
-            32,
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        ),
-        4,
-    );
-    t.eq(
-        b"send 2",
-        sys_sendto(tx, b"WXYZ".as_ptr(), 4, 0, dst.as_ptr(), 16),
-        4,
-    );
-    t.eq(
-        b"recv 2",
-        sys_recvfrom(
-            rx,
-            rbuf.as_mut_ptr(),
-            32,
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        ),
-        4,
-    );
+    t.eq(b"send 1", sys_sendto(tx, b"ABCD", 0, &dst[..16]), 4);
+    t.eq(b"recv 1", sys_recv(rx, &mut rbuf, 0), 4);
+    t.eq(b"send 2", sys_sendto(tx, b"WXYZ", 0, &dst[..16]), 4);
+    t.eq(b"recv 2", sys_recv(rx, &mut rbuf, 0), 4);
 
     t.eq(
         b"arr[0] count",
@@ -1165,23 +1131,8 @@ fn test_prog_map_ops() {
     );
 
     // Send "DEL!" to trigger bpf_map_delete_elem(hash, &42)
-    t.eq(
-        b"send del",
-        sys_sendto(tx, b"DEL!".as_ptr(), 4, 0, dst.as_ptr(), 16),
-        4,
-    );
-    t.eq(
-        b"recv del",
-        sys_recvfrom(
-            rx,
-            rbuf.as_mut_ptr(),
-            32,
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        ),
-        4,
-    );
+    t.eq(b"send del", sys_sendto(tx, b"DEL!", 0, &dst[..16]), 4);
+    t.eq(b"recv del", sys_recv(rx, &mut rbuf, 0), 4);
     t.eq(
         b"arr[0] after del",
         map_lookup_u64(arr_fd, 0).unwrap_or(999) as i64,
@@ -1232,23 +1183,8 @@ fn test_prog_map_ops() {
         0,
     );
     sys_close(pfd2 as u64);
-    t.eq(
-        b"send ephem",
-        sys_sendto(tx2, b"ok".as_ptr(), 2, 0, dst2.as_ptr(), 16),
-        2,
-    );
-    t.eq(
-        b"recv ephem",
-        sys_recvfrom(
-            rx2,
-            rbuf.as_mut_ptr(),
-            32,
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        ),
-        2,
-    );
+    t.eq(b"send ephem", sys_sendto(tx2, b"ok", 0, &dst2[..16]), 2);
+    t.eq(b"recv ephem", sys_recv(rx2, &mut rbuf, 0), 2);
 
     for fd in [rx, tx, rx2, tx2, arr_fd as i32, hash_fd as i32] {
         if fd >= 0 {
@@ -1526,23 +1462,8 @@ fn test_sk_buff_ctx() {
     sys_close(pfd as u64);
 
     let mut rbuf = [0u8; 32];
-    t.eq(
-        b"send",
-        sys_sendto(tx, b"hello".as_ptr(), 5, 0, dst.as_ptr(), 16),
-        5,
-    );
-    t.eq(
-        b"recv",
-        sys_recvfrom(
-            rx,
-            rbuf.as_mut_ptr(),
-            32,
-            0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        ),
-        5,
-    );
+    t.eq(b"send", sys_sendto(tx, b"hello", 0, &dst[..16]), 5);
+    t.eq(b"recv", sys_recv(rx, &mut rbuf, 0), 5);
 
     let key = 0u32;
     let mut obs = [0u32; 16];

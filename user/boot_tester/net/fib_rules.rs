@@ -17,7 +17,10 @@
 //!   families' rules are ignored); a strict dump with a non-zero table
 //!   in the header is EINVAL
 
-use hk_syscall::{CLONE_NEWNET, sys_exit, sys_fork, sys_setsockopt, sys_unshare};
+use hk_syscall::{
+    CLONE_NEWNET, NETLINK_ADD_MEMBERSHIP, NETLINK_GET_STRICT_CHK, SO_MARK, sys_exit, sys_fork,
+    sys_setsockopt, sys_unshare,
+};
 
 use crate::harness::{T, fail_num, pass};
 use crate::helpers::{host_mode, println, skip};
@@ -127,8 +130,8 @@ fn rule_dump() -> bool {
     t.eq(b"unspec rule differs", bad as i64, 0);
     // Strict checking: only the family may be set
     let one: i32 = 1;
-    let p1 = &one as *const i32 as *const u8;
-    sys_setsockopt(nl.fd, SOL_NETLINK, NETLINK_GET_STRICT_CHK, p1, 4);
+
+    sys_setsockopt(nl.fd, NETLINK_GET_STRICT_CHK, &one);
     let hdr = [AF_INET, 0, 0, 0, RT_TABLE_MAIN, 0, 0, 0, 0, 0, 0, 0];
     let mut r = Req::new(RTM_GETRULE, 0, &hdr);
     let n = nl.dump(&mut r, &mut |_| {});
@@ -276,8 +279,8 @@ fn rule_engine(name: &'static [u8]) -> bool {
         return false;
     };
     let g = RTNLGRP_IPV4_RULE;
-    let p = &g as *const i32 as *const u8;
-    let r = sys_setsockopt(sub.fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, p, 4);
+
+    let r = sys_setsockopt(sub.fd, NETLINK_ADD_MEMBERSHIP, &g);
     t.eq(b"subscribe", r, 0);
     t.eq(b"lo up", i64::from(set_link_up(&mut nl, 1, true)), 0);
     let ip = [10, 20, 0, 1];
@@ -463,7 +466,7 @@ fn udp_src(dst: [u8; 4], mark: u32) -> [u8; 4] {
     let fd = udp();
     if mark != 0 {
         let m = mark as i32;
-        sys_setsockopt(fd, 1, 36, &m as *const i32 as *const u8, 4);
+        sys_setsockopt(fd, SO_MARK, &m);
     }
     let src = if connect(fd, dst, 9) == 0 {
         name(fd).0

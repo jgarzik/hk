@@ -6,8 +6,9 @@ use core::ffi::CStr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use hk_syscall::{
-    AF_INET, SHUT_WR, SOCK_NONBLOCK, SOCK_STREAM, sys_exit, sys_fork, sys_getsockopt, sys_listen,
-    sys_setsockopt, sys_shutdown, sys_socket,
+    AF_INET, SHUT_WR, SO_ERROR, SO_LINGER, SO_RCVBUF, SO_REUSEADDR, SO_SNDTIMEO, SOCK_NONBLOCK,
+    SOCK_STREAM, TCP_INFO, sys_exit, sys_fork, sys_getsockopt, sys_listen, sys_setsockopt,
+    sys_shutdown, sys_socket,
 };
 
 use crate::harness::T;
@@ -91,7 +92,7 @@ fn nb_tcp() -> i32 {
 /// Connected per poll + SO_ERROR (non-blocking connect finished well)
 fn connected(fd: i32) -> bool {
     let (n, ev) = poll1(fd, POLLOUT, 0);
-    n == 1 && ev & POLLOUT != 0 && getint(fd, SOL_SOCKET, SO_ERROR).1 == 0
+    n == 1 && ev & POLLOUT != 0 && getint(fd, SO_ERROR).1 == 0
 }
 
 /// listen(fd, 1) queues at most backlog + 1 completed connections; the
@@ -181,13 +182,7 @@ fn test_rst_unread() {
 fn tcp_state(fd: i32) -> u8 {
     let mut b = [0u8; 8];
     let mut len = b.len() as u32;
-    sys_getsockopt(
-        fd,
-        IPPROTO_TCP,
-        11, /* TCP_INFO */
-        b.as_mut_ptr(),
-        &mut len,
-    );
+    sys_getsockopt(fd, TCP_INFO, &mut b, &mut len);
     b[0]
 }
 
@@ -199,7 +194,7 @@ fn test_rst_unread_last_ack() {
     let mut t = T::new(b"TCP_RST_UNREAD_LAST_ACK");
     let (l, p) = listener(4);
     let c = tcp();
-    setint(c, SOL_SOCKET, SO_RCVBUF, 4096);
+    setint(c, SO_RCVBUF, 4096);
     set_timeo(c, 10_000);
     connect(c, LO, p);
     let s = accept(l);
@@ -223,11 +218,7 @@ fn test_rst_unread_last_ack() {
     // POLLERR | POLLHUP come with the RST, whatever is asked for
     let (n, _) = poll1(c, 0, 2000);
     t.eq(b"reset seen", n, 1);
-    t.eq(
-        b"ECONNRESET",
-        i64::from(getint(c, SOL_SOCKET, SO_ERROR).1),
-        -ECONNRESET,
-    );
+    t.eq(b"ECONNRESET", i64::from(getint(c, SO_ERROR).1), -ECONNRESET);
     close(c);
     close(l);
     t.done();
@@ -242,11 +233,7 @@ fn test_linger0() {
     connect(c, LO, p);
     let s = accept(l);
     let lg = [1i32, 0];
-    t.eq(
-        b"setsockopt",
-        sys_setsockopt(s, SOL_SOCKET, SO_LINGER, lg.as_ptr() as *const u8, 8),
-        0,
-    );
+    t.eq(b"setsockopt", sys_setsockopt(s, SO_LINGER, &lg), 0);
     close(s);
     let mut b = [0u8; 4];
     t.eq(b"reset", recv(c, &mut b, 0), ECONNRESET);
@@ -261,7 +248,7 @@ fn test_linger0() {
 fn test_time_wait_bind() {
     let mut t = T::new(b"TCP_TIME_WAIT_BIND");
     let l = tcp();
-    setint(l, SOL_SOCKET, SO_REUSEADDR, 1);
+    setint(l, SO_REUSEADDR, 1);
     bind(l, LO, 0);
     sys_listen(l, 4);
     let p = port(l);
@@ -279,7 +266,7 @@ fn test_time_wait_bind() {
     t.eq(b"bind without REUSEADDR", bind(n, LO, p), EADDRINUSE);
     close(n);
     let r = tcp();
-    setint(r, SOL_SOCKET, SO_REUSEADDR, 1);
+    setint(r, SO_REUSEADDR, 1);
     t.eq(b"bind with REUSEADDR", bind(r, LO, p), 0);
     t.eq(b"listen", sys_listen(r, 4), 0);
     // And it takes connections
@@ -311,7 +298,7 @@ fn listen_rounds(sh: &[AtomicU32; 4], me: usize, p: u16) -> (u32, u32) {
     let (mut both, mut none) = (0, 0);
     for i in 0..ROUNDS {
         let s = tcp();
-        setint(s, SOL_SOCKET, SO_REUSEADDR, 1);
+        setint(s, SO_REUSEADDR, 1);
         let b = bind(s, LO, p);
         step(steps, me, 3 * i + 1);
         let l = if b == 0 { sys_listen(s, 1) } else { b };
@@ -456,7 +443,7 @@ fn test_eth0_refused() {
     if r == EINPROGRESS {
         let (n, ev) = poll1(fd, POLLOUT, 5000);
         if n == 1 {
-            let e = getint(fd, SOL_SOCKET, SO_ERROR).1 as i64;
+            let e = getint(fd, SO_ERROR).1 as i64;
             let ok = e == -ECONNREFUSED || e == -ETIMEDOUT;
             if !t.ok(b"refused", ok, e) {
                 // Intermittent (BUGS.md): refused is
@@ -576,7 +563,7 @@ fn test_connect_states() {
     let c = tcp();
     let snd = |fd: i32, ms: i64| {
         let tv = [ms / 1000, ms % 1000 * 1000];
-        sys_setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, tv.as_ptr() as *const u8, 16);
+        sys_setsockopt(fd, SO_SNDTIMEO, &tv);
     };
     snd(c, 100);
     t.eq(b"timed out", connect(c, LO, p), EINPROGRESS);
@@ -589,7 +576,7 @@ fn test_connect_states() {
     // Reset: still SS_CONNECTED
     let s = accept(l);
     let lg = [1i32, 0];
-    sys_setsockopt(s, SOL_SOCKET, SO_LINGER, lg.as_ptr() as *const u8, 8);
+    sys_setsockopt(s, SO_LINGER, &lg);
     close(s);
     poll1(c, 0, 2000);
     t.eq(b"after a reset", connect(c, LO, p), EISCONN);
@@ -635,11 +622,7 @@ fn test_recv_after_fin() {
     t.ok(b"reset", poll1(c, 0, 2000).1 & POLLHUP != 0, 0);
     let mut b = [0u8; 4];
     t.eq(b"recv", recv(c, &mut b, 0), 0);
-    t.eq(
-        b"SO_ERROR",
-        getint(c, SOL_SOCKET, SO_ERROR).1 as i64,
-        -EPIPE,
-    );
+    t.eq(b"SO_ERROR", getint(c, SO_ERROR).1 as i64, -EPIPE);
     close(c);
     close(l);
     t.done();
@@ -670,7 +653,7 @@ fn test_time_wait_reuse() {
     let base = free_pair();
     let bound = |port: u16| {
         let c = tcp();
-        setint(c, SOL_SOCKET, SO_REUSEADDR, 1);
+        setint(c, SO_REUSEADDR, 1);
         (c, bind(c, LO, port))
     };
     let (c, r) = bound(base + 1);

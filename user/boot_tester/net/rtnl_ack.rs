@@ -18,7 +18,11 @@
 //!   its header ends with NLMSG_DONE carrying the error and the
 //!   message; without NETLINK_EXT_ACK no TLVs
 
-use hk_syscall::{CLONE_NEWNET, sys_exit, sys_fork, sys_setsockopt, sys_unshare};
+use hk_syscall::Opt;
+use hk_syscall::{
+    CLONE_NEWNET, NETLINK_ADD_MEMBERSHIP, NETLINK_CAP_ACK, NETLINK_EXT_ACK, NETLINK_GET_STRICT_CHK,
+    sys_exit, sys_fork, sys_setsockopt, sys_unshare,
+};
 
 use crate::harness::{T, fail_num, pass};
 use crate::helpers::{host_mode, println, skip};
@@ -27,7 +31,7 @@ use crate::net::tcp_xfer::wait_child;
 
 const NLM_F_ECHO: u16 = 0x08;
 const NLM_F_ACK_TLVS: u16 = 0x200;
-const NETLINK_ADD: i32 = NETLINK_ADD_MEMBERSHIP;
+const NETLINK_ADD: Opt = NETLINK_ADD_MEMBERSHIP;
 const RTNLGRP_IPV4_IFADDR: i32 = 5;
 const NLMSGERR_ATTR_MSG: u16 = 1;
 const NLMSGERR_ATTR_OFFS: u16 = 2;
@@ -67,8 +71,8 @@ pub fn in_netns(name: &'static [u8], f: fn(&'static [u8]) -> bool) {
     }
 }
 
-fn setsockopt_int(fd: i32, opt: i32, v: i32) -> i64 {
-    sys_setsockopt(fd, SOL_NETLINK, opt, &v as *const i32 as *const u8, 4)
+fn setsockopt_int(fd: i32, opt: Opt, v: i32) -> i64 {
+    sys_setsockopt(fd, opt, &v)
 }
 
 /// What one request brought back up to its ACK

@@ -12,8 +12,8 @@
 //! Only when the kernel command line has `hk.bench` (`make check BENCH=1`).
 
 use hk_syscall::{
-    AF_INET, CLONE_NEWNET, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_exit, sys_fork,
-    sys_kill, sys_listen, sys_mmap, sys_pipe, sys_read, sys_unshare, sys_write,
+    AF_INET, CLONE_NEWNET, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, TCP_NODELAY,
+    sys_exit, sys_fork, sys_kill, sys_listen, sys_mmap, sys_pipe, sys_read, sys_unshare, sys_write,
 };
 
 use crate::blk::dio_bench::{now_ns, wanted};
@@ -25,7 +25,6 @@ use crate::net::tcp_xfer::{accept, listener, set_timeo, wait_child};
 use crate::net::vdev::{create_veth_req, get_link_by_name};
 
 const ECHO: [u8; 4] = [10, 0, 2, 100];
-const TCP_NODELAY: i32 = 1;
 const SIGKILL: u32 = 9;
 const IFF_UP: u32 = 1;
 const CHUNK: usize = 64 * 1024;
@@ -121,7 +120,7 @@ fn serve(l: i32) -> ! {
         if c < 0 {
             sys_exit(1);
         }
-        setint(c, IPPROTO_TCP, TCP_NODELAY, 1);
+        setint(c, TCP_NODELAY, 1);
         let mut mode = [0u8; 1];
         recv(c, &mut mode, 0);
         loop {
@@ -140,7 +139,7 @@ fn dial(ip: [u8; 4], port: u16) -> Option<i32> {
         let c = tcp();
         set_timeo(c, 10_000);
         if connect(c, ip, port) == 0 {
-            setint(c, IPPROTO_TCP, TCP_NODELAY, 1);
+            setint(c, TCP_NODELAY, 1);
             return Some(c);
         }
         close(c);

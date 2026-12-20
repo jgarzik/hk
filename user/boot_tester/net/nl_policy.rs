@@ -8,15 +8,14 @@
 //!   policy
 //! - GENL_POLICY: CTRL_CMD_GETPOLICY
 
-use hk_syscall::{SOCK_RAW, sys_setsockopt, sys_socket};
+use hk_syscall::Opt;
+use hk_syscall::{NETLINK_EXT_ACK, NETLINK_GET_STRICT_CHK, SOCK_RAW, sys_setsockopt, sys_socket};
 
 use crate::harness::T;
 use crate::helpers::println;
 use crate::net::nl::*;
 use crate::net::rtnl_ack::in_netns;
 
-const SOL_NETLINK: i32 = 270;
-const NETLINK_EXT_ACK: i32 = 11;
 const NETLINK_GENERIC: i32 = 16;
 const RTM_SETLINK: u16 = 19;
 const NLA_F_NESTED: u16 = 1 << 15;
@@ -72,9 +71,9 @@ pub fn run_tests() {
     in_netns(b"GENL_POLICY", genl_policy);
 }
 
-fn opt(nl: &Nl, opt: i32) {
+fn opt(nl: &Nl, opt: Opt) {
     let one = 1i32;
-    sys_setsockopt(nl.fd, SOL_NETLINK, opt, (&raw const one).cast(), 4);
+    sys_setsockopt(nl.fd, opt, &one);
 }
 
 /// A nest's or an attribute's bytes as a message without a header
@@ -225,13 +224,7 @@ fn getlink_strict(name: &'static [u8]) -> bool {
     let Some(nl2) = Nl::open() else {
         return false;
     };
-    sys_setsockopt(
-        nl2.fd,
-        SOL_NETLINK,
-        NETLINK_GET_STRICT_CHK,
-        (&raw const one).cast(),
-        4,
-    );
+    sys_setsockopt(nl2.fd, NETLINK_GET_STRICT_CHK, &one);
     nl = nl2;
     let mut get = |r: &mut Req| err(&mut nl, r, &mut any).0;
     t.eq(b"type", get(&mut typed()), EINVAL);

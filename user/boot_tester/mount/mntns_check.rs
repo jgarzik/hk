@@ -22,9 +22,10 @@ use crate::helpers::{print, print_num, println};
 use core::ffi::CStr;
 use hk_syscall::{
     _LINUX_CAPABILITY_VERSION_3, AF_INET, CLONE_NEWNS, CLONE_NEWUSER, CapUserData, CapUserHeader,
-    O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, SOCK_DGRAM, Stat, sys_capset, sys_close, sys_exit,
-    sys_fchdir, sys_fork, sys_fstatat, sys_mkdir, sys_mount, sys_open, sys_pipe, sys_read,
-    sys_rmdir, sys_setsockopt, sys_socket, sys_umount2, sys_unshare, sys_wait4, sys_write,
+    O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR, SO_PRIORITY, SOCK_DGRAM, Stat, sys_capset, sys_close,
+    sys_exit, sys_fchdir, sys_fork, sys_fstatat, sys_mkdir, sys_mount, sys_open, sys_pipe,
+    sys_read, sys_rmdir, sys_setsockopt, sys_socket, sys_umount2, sys_unshare, sys_wait4,
+    sys_write,
 };
 
 const MS_RDONLY: u64 = 1;
@@ -339,14 +340,6 @@ fn caps(low: u32) -> bool {
 
 /// setsockopt(SO_PRIORITY, 7)
 fn set_prio(s: i32) -> i64 {
-    const SOL_SOCKET: i32 = 1;
-    const SO_PRIORITY: i32 = 12;
     let prio = 7i32;
-    sys_setsockopt(
-        s,
-        SOL_SOCKET,
-        SO_PRIORITY,
-        (&raw const prio).cast::<u8>(),
-        4,
-    )
+    sys_setsockopt(s, SO_PRIORITY, &prio)
 }

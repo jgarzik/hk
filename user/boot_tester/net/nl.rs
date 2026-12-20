@@ -4,21 +4,15 @@
 //! add default via 10.0.2.2` on both hk and Linux.
 
 use core::ptr::addr_of_mut;
+use hk_syscall::{IoOut, MsgIn};
 
 use hk_syscall::{
     POLLIN, PollFd, SOCK_CLOEXEC, SOCK_RAW, Timespec, sys_bind, sys_close, sys_nanosleep, sys_poll,
-    sys_recvfrom, sys_sendto, sys_socket,
+    sys_recv, sys_sendto, sys_socket,
 };
 
 pub const AF_NETLINK: i32 = 16;
 pub const NETLINK_ROUTE: i32 = 0;
-pub const SOL_NETLINK: i32 = 270;
-pub const NETLINK_ADD_MEMBERSHIP: i32 = 1;
-pub const NETLINK_PKTINFO: i32 = 3;
-pub const NETLINK_NO_ENOBUFS: i32 = 5;
-pub const NETLINK_CAP_ACK: i32 = 10;
-pub const NETLINK_EXT_ACK: i32 = 11;
-pub const NETLINK_GET_STRICT_CHK: i32 = 12;
 
 pub const NLMSG_ERROR: u16 = 2;
 pub const NLMSG_DONE: u16 = 3;
@@ -263,7 +257,7 @@ impl Nl {
             return None;
         }
         let addr = nladdr(0, 0);
-        if sys_bind(fd as i32, addr.as_ptr(), 12) != 0 {
+        if sys_bind(fd as i32, &addr) != 0 {
             sys_close(fd as u64);
             return None;
         }
@@ -284,7 +278,7 @@ impl Nl {
         let seq = self.seq;
         let b = req.bytes(seq);
         let k = nladdr(0, 0);
-        sys_sendto(self.fd, b.as_ptr(), b.len(), 0, k.as_ptr(), 12);
+        sys_sendto(self.fd, b, 0, &k);
         seq
     }
 
@@ -293,14 +287,7 @@ impl Nl {
         if !wait_readable(self.fd, 5000) {
             return -11;
         }
-        sys_recvfrom(
-            self.fd,
-            buf.as_mut_ptr(),
-            buf.len(),
-            flags,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        )
+        sys_recv(self.fd, &mut *buf, flags)
     }
 
     /// Send with NLM_F_ACK and return the NLMSG_ERROR code (0 = ACK),
@@ -548,20 +535,15 @@ pub fn recv_creds(fd: i32, buf: &mut [u8]) -> (i64, Option<Ucred>) {
     if !wait_readable(fd, 5000) {
         return (-11, None);
     }
-    let mut iov = hk_syscall::IoVec {
-        iov_base: buf.as_mut_ptr(),
-        iov_len: buf.len(),
-    };
-    let mut ctl = [0u64; 16];
-    let mut msg = hk_syscall::MsgHdr::new(&mut iov, 1);
-    msg.msg_control = ctl.as_mut_ptr() as *mut u8;
-    msg.msg_controllen = core::mem::size_of_val(&ctl);
+    let iov = [IoOut::new(buf)];
+    let mut ctl = [0u8; 128];
+    let mut msg = MsgIn::new(&iov).control(&mut ctl);
     let n = hk_syscall::sys_recvmsg(fd, &mut msg, 0);
     if n < 0 {
         return (n, None);
     }
-    // SAFETY: ctl is plain bytes of the size given to the kernel
-    let c = unsafe { core::slice::from_raw_parts(ctl.as_ptr() as *const u8, msg.msg_controllen) };
+    let len = msg.control_len();
+    let c = &ctl[..len];
     let w = |o: usize| u32::from_ne_bytes([c[o], c[o + 1], c[o + 2], c[o + 3]]);
     let mut off = 0;
     while off + 16 <= c.len() {

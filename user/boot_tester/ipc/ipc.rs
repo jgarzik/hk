@@ -10,14 +10,15 @@
 use crate::harness::pass;
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
-    FdSet, GETALL, IPC_CREAT, IPC_NOWAIT, IPC_PRIVATE, IoIn, IoOut, O_NONBLOCK, O_RDONLY, POLLIN,
-    POLLNVAL, POLLOUT, PollFd, SETALL, SYS_MSGRCV, SYS_MSGSND, SYS_SEMCTL, Sembuf, Semid64Ds, Span,
-    Timespec, Timeval, msg, sem, shm, sys_clock_gettime, sys_close, sys_msgctl, sys_msgget,
-    sys_msgrcv, sys_msgsnd, sys_open, sys_pipe, sys_pipe2, sys_poll, sys_read, sys_select,
-    sys_semctl, sys_semctl_getall, sys_semctl_setall, sys_semget, sys_semop, sys_semtimedop,
-    sys_sendfile, sys_shmat, sys_shmctl, sys_shmdt, sys_shmget, sys_splice, sys_tee, sys_vmsplice,
-    sys_vmsplice_read, sys_write, syscall6,
+    FdSet, GETALL, IPC_CREAT, IPC_PRIVATE, IoIn, IoOut, O_NONBLOCK, O_RDONLY, POLLIN, POLLNVAL,
+    POLLOUT, PollFd, SETALL, SYS_SEMCTL, Sembuf, Semid64Ds, Span, Timespec, Timeval, msg, sem, shm,
+    sys_clock_gettime, sys_close, sys_msgctl, sys_msgget, sys_msgrcv, sys_msgsnd, sys_open,
+    sys_pipe, sys_pipe2, sys_poll, sys_read, sys_select, sys_semctl, sys_semctl_getall,
+    sys_semctl_setall, sys_semget, sys_semop, sys_semtimedop, sys_sendfile, sys_shmat, sys_shmctl,
+    sys_shmdt, sys_shmget, sys_splice, sys_tee, sys_vmsplice, sys_vmsplice_read, sys_write,
+    syscall6,
 };
+use hk_syscall::{IPC_NOWAIT, SYS_MSGRCV, SYS_MSGSND};
 use hk_syscall::{O_CREAT, O_RDWR, O_TRUNC, sys_pread64, sys_unlink};
 
 /// Run all IPC tests

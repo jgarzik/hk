@@ -5,6 +5,7 @@
 //! connected member.
 
 use hk_syscall::SockAddrIn;
+use hk_syscall::{SO_INCOMING_CPU, SO_REUSEADDR, SO_REUSEPORT, UDP_SEGMENT};
 
 use crate::arch::fpu::{cpus, pin};
 use crate::harness::T;
@@ -34,7 +35,7 @@ fn free_port() -> u16 {
 /// A UDP socket with SO_REUSEADDR bound to `ip`:`p`, and the result
 fn reuse_bind(ip: [u8; 4], p: u16) -> (i32, i64) {
     let s = udp();
-    setint(s, SOL_SOCKET, SO_REUSEADDR, 1);
+    setint(s, SO_REUSEADDR, 1);
     (s, bind(s, ip, p))
 }
 
@@ -127,11 +128,7 @@ fn test_rehash() {
     send_byte(2, LO, p);
     t.ok(b"stranger filtered", quiet(a), 0);
     let unspec = SockAddrIn::new(0, 0, 0);
-    t.eq(
-        b"disconnect",
-        hk_syscall::sys_connect(a, sa(&unspec), 16),
-        0,
-    );
+    t.eq(b"disconnect", hk_syscall::sys_connect(a, &unspec), 0);
     t.ok(b"address reset", name(a) == (ANY, p), i64::from(name(a).1));
     send_byte(3, [127, 0, 0, 7], p);
     t.eq(b"wildcard again", recv1(a), 3);
@@ -173,7 +170,7 @@ fn test_reuseport_connected() {
     let mut g = [-1i32; 4];
     for fd in g.iter_mut() {
         let s = udp();
-        setint(s, SOL_SOCKET, SO_REUSEPORT, 1);
+        setint(s, SO_REUSEPORT, 1);
         t.eq(b"join", bind(s, LO, p), 0);
         *fd = s;
     }
@@ -212,14 +209,12 @@ fn test_reuseport_connected() {
     t.done();
 }
 
-const SO_INCOMING_CPU: i32 = 49;
-
 fn set_cpu(fd: i32, cpu: i32) -> i64 {
-    setint(fd, SOL_SOCKET, SO_INCOMING_CPU, cpu)
+    setint(fd, SO_INCOMING_CPU, cpu)
 }
 
 fn get_cpu(fd: i32) -> i64 {
-    i64::from(getint(fd, SOL_SOCKET, SO_INCOMING_CPU).1)
+    i64::from(getint(fd, SO_INCOMING_CPU).1)
 }
 
 /// SO_INCOMING_CPU: none at first; a connected socket shows the CPU its
@@ -272,7 +267,7 @@ fn test_reuseport_cpu() {
     let mut g = [-1i32; 4];
     for (i, fd) in g.iter_mut().enumerate() {
         *fd = udp();
-        setint(*fd, SOL_SOCKET, SO_REUSEPORT, 1);
+        setint(*fd, SO_REUSEPORT, 1);
         // Half of them name it before they join
         if i % 2 == 0 {
             t.eq(b"name", set_cpu(*fd, i as i32), 0);
@@ -339,15 +334,14 @@ fn test_hash4() {
         t.eq(b"own peer", recv1(fd), i as i64);
     }
     // One send of several datagrams goes to the same socket
-    const UDP_SEGMENT: i32 = 103;
     let (fd, peer) = s[1];
-    t.eq(b"segment", setint(peer, SOL_UDP, UDP_SEGMENT, 100), 0);
+    t.eq(b"segment", setint(peer, UDP_SEGMENT, 100), 0);
     t.eq(b"send", send_to(peer, &[7; 250], LO, p, 0), 250);
     let mut b = [0u8; 300];
     for n in [100, 100, 50] {
         t.eq(b"part", recv(fd, &mut b, MSG_DONTWAIT), n);
     }
-    t.eq(b"segment off", setint(peer, SOL_UDP, UDP_SEGMENT, 0), 0);
+    t.eq(b"segment off", setint(peer, UDP_SEGMENT, 0), 0);
     t.ok(b"wildcard quiet", quiet(any), 0);
     // Connected elsewhere, its address unchanged
     let (fd, old) = s[0];
@@ -364,7 +358,7 @@ fn test_hash4() {
     close(x);
     // Disconnected: bound to an address and a port it keeps both
     let unspec = SockAddrIn::new(0, 0, 0);
-    let r = hk_syscall::sys_connect(fd, sa(&unspec), 16);
+    let r = hk_syscall::sys_connect(fd, &unspec);
     t.eq(b"disconnect", r, 0);
     t.ok(b"name kept", name(fd) == (LO, p), i64::from(name(fd).1));
     send_to(new, &[92], LO, p, 0);
@@ -400,7 +394,7 @@ fn test_hash4_auto() {
         t.eq(b"from peer", recv1(a), i64::from(i));
         send_to(other, &[i], LO, p, 0);
         t.ok(b"stranger", quiet(a), 0);
-        let r = hk_syscall::sys_connect(a, sa(&unspec), 16);
+        let r = hk_syscall::sys_connect(a, &unspec);
         t.eq(b"disconnect", r, 0);
         t.ok(b"no name", name(a) == (ANY, 0), i64::from(name(a).1));
         // The port is free again

@@ -197,7 +197,7 @@ fn tw_port(l: &[u8]) -> Option<u16> {
 fn listener() -> i32 {
     let l = tcp();
     let a = crate::net::sk::sin([127, 0, 0, 1], 0);
-    sys_bind(l, crate::net::sk::sa(&a), 16);
+    sys_bind(l, &a);
     sys_listen(l, 64);
     l
 }

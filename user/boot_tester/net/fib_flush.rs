@@ -7,6 +7,7 @@
 //! Runs after the netlink tests, with the Ethernet link down and
 //! without addresses, and leaves it so.
 
+use hk_syscall::NETLINK_ADD_MEMBERSHIP;
 use hk_syscall::sys_setsockopt;
 
 use crate::harness::{fail_why, pass};
@@ -170,13 +171,7 @@ fn test_prefsrc() {
             return Err((b"routes before deladdr", n as i64));
         }
         let g = RTNLGRP_IPV4_ROUTE;
-        let r = sys_setsockopt(
-            mon.fd,
-            SOL_NETLINK,
-            NETLINK_ADD_MEMBERSHIP,
-            &g as *const i32 as *const u8,
-            4,
-        );
+        let r = sys_setsockopt(mon.fd, NETLINK_ADD_MEMBERSHIP, &g);
         if r != 0 {
             return Err((b"subscribe", r));
         }

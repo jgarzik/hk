@@ -48,8 +48,8 @@ use crate::io::nonblock::{on_sig, sigaction};
 use hk_syscall::{
     AF_INET, AF_UNIX, F_GETFL, F_GETOWN, F_GETOWN_EX, F_SETFL, F_SETOWN, F_SETOWN_EX, F_SETSIG,
     FIOASYNC, FOwnerEx, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC, PTRACE_TRACEME, SIG_DFL, SIGUSR1,
-    SOCK_STREAM, SigInfo, SockAddrIn, Zeroable, htonl, make_ipv4, sys_accept, sys_bind, sys_close,
-    sys_connect, sys_dup, sys_exit, sys_fanotify_init, sys_fcntl, sys_fork, sys_getpid,
+    SO_ERROR, SOCK_STREAM, SigInfo, SockAddrIn, Zeroable, htonl, make_ipv4, sys_accept, sys_bind,
+    sys_close, sys_connect, sys_dup, sys_exit, sys_fanotify_init, sys_fcntl, sys_fork, sys_getpid,
     sys_getppid, sys_getsockname, sys_gettid, sys_inotify_init1, sys_ioctl, sys_listen, sys_mknod,
     sys_open, sys_pipe2, sys_read, sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_setpgid,
     sys_setresuid, sys_setsid, sys_socket, sys_socketpair, sys_splice, sys_tkill, sys_unlink,
@@ -685,15 +685,15 @@ fn test_tcp() {
     let l = sys_socket(AF_INET, SOCK_STREAM, 0) as i32;
     let mut a = SockAddrIn::new(AF_INET as u16, 0, htonl(make_ipv4(127, 0, 0, 1)));
     let alen = core::mem::size_of::<SockAddrIn>() as u32;
-    sys_bind(l, &a as *const SockAddrIn as *const u8, alen);
+    sys_bind(l, &a);
     sys_listen(l, 4);
     let mut n = alen;
-    sys_getsockname(l, &mut a as *mut SockAddrIn as *mut u8, &mut n);
+    sys_getsockname(l, &mut a, &mut n);
     arm_rt(l);
     let c = sys_socket(AF_INET, SOCK_STREAM, 0) as i32;
     set_nonblock(c);
     arm_rt(c);
-    sys_connect(c, &a as *const SockAddrIn as *const u8, alen);
+    sys_connect(c, &a);
     // Either order: the listener's POLL_IN, the client's POLL_OUT
     let mut lis = false;
     let mut conn = false;
@@ -715,7 +715,7 @@ fn test_tcp() {
             break;
         }
     }
-    let s = sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+    let s = sys_accept(l) as i32;
     arm_rt(s);
     sys_write(c as u64, b"x");
     let data = wait_from(s, POLL_IN);
@@ -736,8 +736,6 @@ fn test_tcp() {
     );
 }
 
-const SOL_SOCKET: i32 = 1;
-const SO_ERROR: i32 = 4;
 const AF_UNSPEC: u16 = 0;
 const POLL_ERR: i32 = 4;
 const POLLERR: i64 = 8;
@@ -747,13 +745,7 @@ const ECONNRESET: i64 = 104;
 fn so_error(fd: i32) -> i64 {
     let mut v = 0i32;
     let mut n = 4u32;
-    let r = sys_getsockopt(
-        fd,
-        SOL_SOCKET,
-        SO_ERROR,
-        &mut v as *mut i32 as *mut u8,
-        &mut n,
-    );
+    let r = sys_getsockopt(fd, SO_ERROR, &mut v, &mut n);
     if r < 0 { r } else { v as i64 }
 }
 
@@ -777,13 +769,13 @@ fn test_tcp_disconnect() {
     let l = sys_socket(AF_INET, SOCK_STREAM, 0) as i32;
     let mut a = SockAddrIn::new(AF_INET as u16, 0, htonl(make_ipv4(127, 0, 0, 1)));
     let alen = core::mem::size_of::<SockAddrIn>() as u32;
-    sys_bind(l, &a as *const SockAddrIn as *const u8, alen);
+    sys_bind(l, &a);
     sys_listen(l, 4);
     let mut n = alen;
-    sys_getsockname(l, &mut a as *mut SockAddrIn as *mut u8, &mut n);
+    sys_getsockname(l, &mut a, &mut n);
     let c = sys_socket(AF_INET, SOCK_STREAM, 0) as i32;
-    let conn = sys_connect(c, &a as *const SockAddrIn as *const u8, alen);
-    let s = sys_accept(l, core::ptr::null_mut(), core::ptr::null_mut()) as i32;
+    let conn = sys_connect(c, &a);
+    let s = sys_accept(l) as i32;
     arm_rt(l);
     arm_rt(c);
     drain_sig(SIGRT);
@@ -791,7 +783,7 @@ fn test_tcp_disconnect() {
     let (lcode, lband, lfd) = next_rt();
     let lerr = so_error(l);
     let none = SockAddrIn::new(AF_UNSPEC, 0, 0);
-    let unspec = sys_connect(c, &none as *const SockAddrIn as *const u8, alen);
+    let unspec = sys_connect(c, &none);
     let (ccode, cband, cfd) = next_rt();
     let cerr = so_error(c);
     let extra = take(SIGRT);

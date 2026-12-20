@@ -35,15 +35,16 @@
 use crate::harness::report_step;
 use crate::helpers::println;
 use crate::mm::fork_mm::{join, spawn_thread};
-use crate::net::sk::{SOL_SOCKET, cmsg_find, recv_msg, send, setint};
+use crate::net::sk::{cmsg_find, recv_msg, send, setint};
 use crate::net::unix::send_cmsg;
 use core::sync::atomic::{AtomicI32, Ordering};
 use hk_syscall::{
-    AF_UNIX, CLONE_CHILD_SETTID, CLONE_NEWPID, CLONE_PARENT_SETTID, CloneArgs, P_PID, SOCK_DGRAM,
-    SigInfo, Timespec, WEXITED, Zeroable, sys_clone, sys_clone3, sys_exit, sys_fork, sys_getpgid,
-    sys_getpid, sys_getppid, sys_getsid, sys_getsockopt, sys_gettid, sys_kill, sys_pipe2, sys_read,
-    sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_setpgid, sys_setsid, sys_socketpair, sys_tgkill,
-    sys_unshare, sys_wait4, sys_waitid, sys_write,
+    AF_UNIX, CLONE_CHILD_SETTID, CLONE_NEWPID, CLONE_PARENT_SETTID, CloneArgs, P_PID, SO_PASSCRED,
+    SO_PEERCRED, SOCK_DGRAM, SOL_SOCKET, SigInfo, Timespec, WEXITED, Zeroable, sys_clone,
+    sys_clone3, sys_exit, sys_fork, sys_getpgid, sys_getpid, sys_getppid, sys_getsid,
+    sys_getsockopt, sys_gettid, sys_kill, sys_pipe2, sys_read, sys_rt_sigprocmask,
+    sys_rt_sigtimedwait, sys_setpgid, sys_setsid, sys_socketpair, sys_tgkill, sys_unshare,
+    sys_wait4, sys_waitid, sys_write,
 };
 
 const SIGCHLD: u64 = 17;
@@ -53,8 +54,6 @@ const ESRCH: i64 = -3;
 const ECHILD: i64 = -10;
 const EEXIST: i64 = -17;
 const EINVAL: i64 = -22;
-const SO_PASSCRED: i32 = 16;
-const SO_PEERCRED: i32 = 17;
 const SCM_CREDENTIALS: i32 = 2;
 
 pub fn run_tests() {
@@ -397,7 +396,7 @@ fn cred_pid(ctl: &[u8], len: usize) -> Option<i32> {
 fn peer_pid(fd: i32) -> i64 {
     let mut b = [0u8; 12];
     let mut len = 12u32;
-    let r = sys_getsockopt(fd, SOL_SOCKET, SO_PEERCRED, b.as_mut_ptr(), &mut len);
+    let r = sys_getsockopt(fd, SO_PEERCRED, &mut b, &mut len);
     if r != 0 {
         return r;
     }
@@ -418,8 +417,8 @@ fn scm() -> i32 {
     if sys_socketpair(AF_UNIX, SOCK_DGRAM, 0, unsafe { &mut *(&raw mut PAIR) }) != 0 {
         return 20;
     }
-    setint(pair_fd(0), SOL_SOCKET, SO_PASSCRED, 1);
-    setint(pair_fd(1), SOL_SOCKET, SO_PASSCRED, 1);
+    setint(pair_fd(0), SO_PASSCRED, 1);
+    setint(pair_fd(1), SO_PASSCRED, 1);
     let y = ns_child(|| {
         let b = pair_fd(1);
         let peer = peer_pid(b);

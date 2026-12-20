@@ -5,8 +5,8 @@
 
 use core::ffi::CStr;
 use hk_syscall::{
-    AF_INET, CLONE_NEWNET, SOCK_RAW, sys_exit, sys_fork, sys_getsockopt, sys_setresuid,
-    sys_setsockopt, sys_socket, sys_unshare, sys_wait4,
+    AF_INET, CLONE_NEWNET, ICMP_FILTER, IP_HDRINCL, SOCK_RAW, SOL_RAW, sys_exit, sys_fork,
+    sys_getsockopt, sys_setresuid, sys_setsockopt, sys_socket, sys_unshare, sys_wait4,
 };
 
 use crate::harness::T;
@@ -16,9 +16,6 @@ use crate::net::sk::*;
 const IPPROTO_ICMP: i32 = 1;
 const IPPROTO_UDP: i32 = 17;
 const IPPROTO_RAW: i32 = 255;
-const SOL_RAW: i32 = 255;
-const ICMP_FILTER: i32 = 1;
-const IP_HDRINCL: i32 = 3;
 
 pub fn run_tests() {
     crate::helpers::println(b"=== Raw Socket Tests ===");
@@ -159,21 +156,13 @@ fn test_create() {
     let fd = raw(IPPROTO_ICMP);
     t.ok(b"icmp", fd >= 0, fd as i64);
     t.eq(b"port", port(fd) as i64, IPPROTO_ICMP as i64);
-    t.eq(b"hdrincl off", getint(fd, SOL_IP, IP_HDRINCL).1 as i64, 0);
+    t.eq(b"hdrincl off", getint(fd, IP_HDRINCL).1 as i64, 0);
     close(fd);
     let r = raw(IPPROTO_RAW);
-    t.eq(
-        b"IPPROTO_RAW hdrincl",
-        getint(r, SOL_IP, IP_HDRINCL).1 as i64,
-        1,
-    );
+    t.eq(b"IPPROTO_RAW hdrincl", getint(r, IP_HDRINCL).1 as i64, 1);
     close(r);
     let u = udp();
-    t.eq(
-        b"udp hdrincl",
-        setint(u, SOL_IP, IP_HDRINCL, 1),
-        ENOPROTOOPT,
-    );
+    t.eq(b"udp hdrincl", setint(u, IP_HDRINCL, 1), ENOPROTOOPT);
     close(u);
     let pid = sys_fork();
     if pid == 0 {
@@ -238,25 +227,13 @@ fn test_icmp_filter() {
     let mut t = T::new(b"RAW_ICMP_FILTER");
     let fd = raw(IPPROTO_ICMP);
     let mask: u32 = !1; // only echo replies (type 0)
-    let r = sys_setsockopt(
-        fd,
-        SOL_RAW,
-        ICMP_FILTER,
-        &mask as *const u32 as *const u8,
-        4,
-    );
+    let r = sys_setsockopt(fd, ICMP_FILTER, &mask);
     t.eq(b"set", r, 0);
     let mut got: u32 = 0;
     let mut len = 4u32;
-    let r = sys_getsockopt(
-        fd,
-        SOL_RAW,
-        ICMP_FILTER,
-        &mut got as *mut u32 as *mut u8,
-        &mut len,
-    );
+    let r = sys_getsockopt(fd, ICMP_FILTER, &mut got, &mut len);
     t.ok(b"get", r == 0 && got == mask && len == 4, got as i64);
-    t.eq(b"unknown", setint(fd, SOL_RAW, 2, 0), ENOPROTOOPT);
+    t.eq(b"unknown", setint(fd, no_opt(SOL_RAW, 2), 0), ENOPROTOOPT);
     let mut req = [0u8; 32];
     let n = echo_req(&mut req, 0x5252);
     send_to(fd, &req[..n], LO, 0, 0);
@@ -265,7 +242,7 @@ fn test_icmp_filter() {
     let ihl = ((buf[0] & 0xf) * 4) as usize;
     t.ok(b"only reply", r > 0 && buf[ihl] == 0, buf[ihl] as i64);
     let u = raw(IPPROTO_UDP);
-    t.eq(b"non-icmp", setint(u, SOL_RAW, ICMP_FILTER, 0), EOPNOTSUPP);
+    t.eq(b"non-icmp", setint(u, ICMP_FILTER, 0), EOPNOTSUPP);
     close(u);
     close(fd);
     t.done();

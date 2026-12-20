@@ -14,10 +14,11 @@
 
 use crate::harness::fail_num;
 use crate::helpers::{print, print_num, println};
+use hk_syscall::SYS_GETSOCKOPT;
 use hk_syscall::{
-    FIONREAD, IoIn, IoOut, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, SYS_IOCTL,
-    SYS_MINCORE, SYS_READV, Span, sys_close, sys_getsockopt, sys_mmap, sys_munmap, sys_pipe,
-    sys_readv, sys_socketpair, sys_vmsplice, sys_write, sys_writev, syscall6,
+    FIONREAD, IoIn, IoOut, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, SO_TYPE, SYS_IOCTL,
+    SYS_MINCORE, SYS_READV, Span, sys_close, sys_mmap, sys_munmap, sys_pipe, sys_readv,
+    sys_socketpair, sys_vmsplice, sys_write, sys_writev, syscall6,
 };
 
 const EFAULT: i64 = -14;
@@ -81,8 +82,6 @@ fn test_iov_negative_len(bad: u64) {
 fn test_unaligned() {
     const AF_UNIX: i32 = 1;
     const SOCK_STREAM: i32 = 1;
-    const SOL_SOCKET: i32 = 1;
-    const SO_TYPE: i32 = 3;
     let mut buf = [0u8; 16];
     // 1 past a 4-byte boundary inside `buf`
     let p = ((buf.as_mut_ptr() as u64 + 3) & !3) + 1;
@@ -94,13 +93,10 @@ fn test_unaligned() {
     // SAFETY: `p` and the 3 bytes after it lie inside `buf`
     unsafe { core::ptr::write_unaligned(p as *mut u32, 4) };
     let mut ty = 0i32;
-    let r = sys_getsockopt(
-        sv[0],
-        SOL_SOCKET,
-        SO_TYPE,
-        &mut ty as *mut i32 as *mut u8,
-        p as *mut u32,
-    );
+    let (level, name) = (SO_TYPE.level() as u64, SO_TYPE.name() as u64);
+    let val = &raw mut ty as u64;
+    // SAFETY: as above, and `ty` has the 4 bytes that the length there says
+    let r = unsafe { syscall6(SYS_GETSOCKOPT, sv[0] as u64, level, name, val, p, 0) };
     // SAFETY: as above
     let len = unsafe { core::ptr::read_unaligned(p as *const u32) };
     let step = if r != 0 {

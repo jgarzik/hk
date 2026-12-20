@@ -17,16 +17,14 @@ use core::ffi::CStr;
 use hk_syscall::{
     AF_UNIX, EFD_NONBLOCK, EFD_SEMAPHORE, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLLET, EPOLLIN,
     EpollEvent, FIONREAD, FdSet, IN_CREATE, IN_NONBLOCK, O_CREAT, O_DIRECTORY, O_NONBLOCK,
-    O_RDONLY, O_RDWR, POLLIN, POLLOUT, PollFd, SOCK_STREAM, Timeval, sys_close, sys_epoll_create1,
-    sys_epoll_ctl, sys_epoll_wait, sys_eventfd2, sys_inotify_add_watch, sys_inotify_init1,
-    sys_inotify_rm_watch, sys_ioctl, sys_lseek, sys_mknod, sys_open, sys_pipe2, sys_poll, sys_read,
-    sys_select, sys_setsockopt, sys_socketpair, sys_unlink, sys_write,
+    O_RDONLY, O_RDWR, POLLIN, POLLOUT, PollFd, SO_SNDBUF, SOCK_STREAM, Timeval, sys_close,
+    sys_epoll_create1, sys_epoll_ctl, sys_epoll_wait, sys_eventfd2, sys_inotify_add_watch,
+    sys_inotify_init1, sys_inotify_rm_watch, sys_ioctl, sys_lseek, sys_mknod, sys_open, sys_pipe2,
+    sys_poll, sys_read, sys_select, sys_setsockopt, sys_socketpair, sys_unlink, sys_write,
 };
 
 const EPERM: i64 = -1;
 const ENOTTY: i64 = -25;
-const SOL_SOCKET: i32 = 1;
-const SO_SNDBUF: i32 = 7;
 
 pub fn run_tests() {
     test_epoll_eperm();
@@ -189,13 +187,7 @@ fn et_sndbuf() -> (i64, i64) {
     add(ep, sv[0], EPOLLIN | EPOLLET);
     let first = wait0(ep);
     let v: i32 = 65536;
-    sys_setsockopt(
-        sv[0],
-        SOL_SOCKET,
-        SO_SNDBUF,
-        &v as *const i32 as *const u8,
-        4,
-    );
+    sys_setsockopt(sv[0], SO_SNDBUF, &v);
     let second = wait0(ep);
     sys_close(ep as u64);
     sys_close(sv[0] as u64);
