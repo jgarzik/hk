@@ -279,13 +279,17 @@ pub fn might_alloc_fail(size: usize, align: usize) {
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     const REPORTS: u32 = 8;
     static REPORTED: AtomicU32 = AtomicU32::new(0);
-    /// A report in progress: one the printing makes is not reported
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    if BUSY.swap(true, Ordering::Acquire) {
+    // Per-CPU re-entrancy guard (Rule 6: a report in progress on one CPU
+    // must not suppress reports on other CPUs).
+    crate::percpu! {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+    }
+    let busy = BUSY.this();
+    if busy.swap(true, Ordering::Acquire) {
         return;
     }
     if REPORTED.fetch_add(1, Ordering::Relaxed) >= REPORTS {
-        BUSY.store(false, Ordering::Release);
+        busy.store(false, Ordering::Release);
         return;
     }
     crate::printkln!(
@@ -298,7 +302,7 @@ pub fn might_alloc_fail(size: usize, align: usize) {
         crate::task::percpu::current_tid()
     );
     CurrentArch::dump_stack();
-    BUSY.store(false, Ordering::Release);
+    busy.store(false, Ordering::Release);
 }
 
 #[cfg(not(any(feature = "lockdep", test)))]

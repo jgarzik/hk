@@ -240,7 +240,11 @@ fn grace_period() {
     {
         let mut n = NODE.lock();
         *n = ONLINE.snapshot();
-        GP_SEQ.fetch_add(1, Ordering::Release);
+        // Single writer (`rcu_gp` under `NODE`): plain load + Release store.
+        GP_SEQ.store(
+            GP_SEQ.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Release,
+        );
     }
     fence(Ordering::SeqCst);
     GP_KICK.wait_event(|| NODE.lock().is_empty());
@@ -249,7 +253,10 @@ fn grace_period() {
     fence(Ordering::SeqCst);
     {
         let _n = NODE.lock();
-        GP_SEQ.fetch_add(1, Ordering::Release);
+        GP_SEQ.store(
+            GP_SEQ.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Release,
+        );
     }
     GP_DONE.wake_all();
 }
@@ -761,6 +768,9 @@ struct CbList {
     head: *mut RcuHead,
     tail: *mut RcuHead,
     pending: usize,
+    /// The latest grace period this CPU asked `rcu_gp` for (Linux
+    /// rdp->gp_seq_needed), protected solely by `RcuData.cbs`
+    needed: u64,
 }
 
 // SAFETY: the heads are reached only under the list's lock
@@ -774,10 +784,6 @@ struct RcuData {
     /// The grace period the first callback waits for (u64::MAX: none),
     /// written under `cbs`, read by the clock interrupt
     next_gp: AtomicU64,
-    /// The latest grace period this CPU asked `rcu_gp` for (Linux
-    /// rdp->gp_seq_needed), under `cbs`: a callback that needs no later
-    /// one asks nothing
-    needed: AtomicU64,
     /// `rcuc/N` waits here
     wq: WaitQueue,
 }
@@ -788,9 +794,9 @@ crate::percpu! {
         head: core::ptr::null_mut(),
         tail: core::ptr::null_mut(),
         pending: 0,
+        needed: 0,
     }),
     next_gp: AtomicU64::new(u64::MAX),
-    needed: AtomicU64::new(0),
     wq: WaitQueue::new(),
 };
 }
@@ -894,9 +900,9 @@ pub unsafe fn call_rcu(h: &RcuHead, func: RcuFn, arg: *const ()) {
         }
         // Linux rcu_start_this_gp: nothing to ask if this CPU asked for
         // this grace period (or a later one) already
-        let ask = d.needed.load(Ordering::Relaxed) < want;
+        let ask = l.needed < want;
         if ask {
-            d.needed.store(want, Ordering::Relaxed);
+            l.needed = want;
         }
         (want, ask)
     };
@@ -1192,7 +1198,11 @@ fn barrier_entrain(cpu: u32) {
 }
 
 /// Wait until every callback queued before this call has run (Linux
-/// rcu_barrier); thread context, may sleep
+/// rcu_barrier); thread context, may sleep.
+///
+/// Single-wave semantics (matching Linux): callbacks that re-queue
+/// themselves via `call_rcu` (including multi-queued `put_rcu` objects
+/// with `n > 1` pending waves) run their next wave after this barrier.
 pub fn rcu_barrier() {
     crate::sync::might_sleep();
     let _m = BARRIER_MUTEX.lock();
@@ -1322,6 +1332,7 @@ mod tests {
             head: core::ptr::null_mut(),
             tail: core::ptr::null_mut(),
             pending: 0,
+            needed: 0,
         };
         for h in &hs {
             // SAFETY: claimed, alive for the test

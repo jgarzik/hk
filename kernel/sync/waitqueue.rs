@@ -69,7 +69,7 @@ pub trait Relock {
 
 use core::marker::PhantomPinned;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::sync::IrqSpinlock;
 use crate::task::Task;
@@ -107,8 +107,9 @@ pub struct WaitEntry {
     link: Link,
     /// The waiting task (the entry is unlinked before it can go away)
     task: *const Task,
-    /// WQ_EXCLUSIVE | WQ_AUTOREMOVE
-    flags: AtomicU8,
+    /// WQ_EXCLUSIVE | WQ_AUTOREMOVE | WQ_ONCE; accessed solely under the
+    /// owning queue's lock (`Cell`, Rule 1).
+    flags: core::cell::Cell<u8>,
     /// Called by wakers instead of waking `task`
     func: Option<WakeFn>,
     /// The wake function's data
@@ -136,7 +137,7 @@ impl WaitEntry {
         Self {
             link: Link::new(),
             task: &raw const *current(),
-            flags: AtomicU8::new(0),
+            flags: core::cell::Cell::new(0),
             func,
             private,
             wq: AtomicPtr::new(core::ptr::null_mut()),
@@ -235,7 +236,7 @@ impl WaitQueue {
         if w.is_queued() {
             return;
         }
-        w.flags.store(flags, Ordering::Relaxed);
+        w.flags.set(flags);
         let p = &raw const *w;
         // SAFETY: pinned, on no list, unlinked before it goes (Drop)
         unsafe {
@@ -515,7 +516,12 @@ impl WaitQueue {
         self.wait_ctx(
             guard,
             cond,
-            |g, t| g.unlocked(|| schedule_timeout(t)),
+            |g, t| {
+                g.unlocked(|| {
+                    crate::sync::might_sleep();
+                    schedule_timeout(t)
+                })
+            },
             MAX_SCHEDULE_TIMEOUT,
             SleepState::Interruptible,
             false,
@@ -608,7 +614,7 @@ impl WaitQueue {
             cur = unsafe { list.next(p) };
             // SAFETY: linked entries are live (module docs)
             let e = unsafe { &*p };
-            let flags = e.flags.load(Ordering::Relaxed);
+            let flags = e.flags.get();
             if flags & WQ_ONCE != 0 {
                 // SAFETY: on this list; unlinked before invoking the
                 // callback so concurrent relinks see `is_queued() == false`

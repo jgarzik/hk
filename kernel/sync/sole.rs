@@ -102,6 +102,11 @@ impl Word for bool {
 impl Word for Option<u64> {
     #[inline]
     fn pack(self) -> u64 {
+        debug_assert_ne!(
+            self,
+            Some(u64::MAX),
+            "SoleCell<Option<u64>> reserves u64::MAX for None"
+        );
         self.unwrap_or(u64::MAX)
     }
 

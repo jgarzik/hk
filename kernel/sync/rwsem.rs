@@ -114,8 +114,8 @@ struct Waiter {
     /// RT task: may ask for a handoff at once
     rt: bool,
     /// This waiter's wait set `HANDOFF` (Linux waiter->handoff_set);
-    /// changed under the wait lock
-    handoff_set: AtomicBool,
+    /// changed and read exclusively under the wait lock (`Cell`, Rule 1).
+    handoff_set: core::cell::Cell<bool>,
     /// A reader granted the lock and unlinked by its waker (Linux
     /// waiter->task cleared)
     granted: AtomicBool,
@@ -146,7 +146,7 @@ impl Waiter {
             kind,
             timeout: now + RWSEM_WAIT_TIMEOUT,
             rt,
-            handoff_set: AtomicBool::new(false),
+            handoff_set: core::cell::Cell::new(false),
             granted: AtomicBool::new(false),
             _pin: PhantomPinned,
         }
@@ -336,7 +336,7 @@ impl<T: ?Sized> RwSem<T> {
                     if old & HANDOFF == 0 {
                         adj -= HANDOFF;
                     }
-                    front.handoff_set.store(true, Ordering::Relaxed);
+                    front.handoff_set.set(true);
                 }
                 self.count.fetch_sub(adj, Ordering::AcqRel);
                 return;
@@ -408,7 +408,7 @@ impl<T: ?Sized> RwSem<T> {
         let mut c = self.count.load(Ordering::Relaxed);
         let new = loop {
             let handoff = c & HANDOFF != 0;
-            if handoff && front.handoff_set.load(Ordering::Relaxed) && !is_first(l, w) {
+            if handoff && front.handoff_set.get() && !is_first(l, w) {
                 return false;
             }
             let mut new = c;
@@ -433,10 +433,13 @@ impl<T: ?Sized> RwSem<T> {
             }
         };
         if new & HANDOFF != 0 {
-            front.handoff_set.store(true, Ordering::Relaxed);
+            front.handoff_set.set(true);
             return false;
         }
-        self.del_waiter(l, w);
+        // SAFETY: `w` is queued on `l`; when `l.len() == 1` the CAS above
+        // already cleared `WAITERS` and `HANDOFF`, so no redundant `fetch_and`
+        // is needed.
+        unsafe { l.remove(w) };
         true
     }
 
@@ -1030,7 +1033,7 @@ mod tests {
         assert!(!try_write_lock(&s, &w, T0 + RWSEM_WAIT_TIMEOUT));
         assert_eq!(count(&s) & HANDOFF, 0, "handoff before the timeout");
         assert!(!try_write_lock(&s, &w, LATE));
-        assert!(count(&s) & HANDOFF != 0 && w.handoff_set.load(Ordering::Relaxed));
+        assert!(count(&s) & HANDOFF != 0 && w.handoff_set.get());
         s.count.fetch_sub(READER_BIAS, Ordering::Relaxed);
         let c = s.add(READER_BIAS, Ordering::Relaxed);
         assert!(!s.read_steal(c), "stole past a handoff");
@@ -1084,7 +1087,7 @@ mod tests {
         assert_eq!(count(&s), WRITER_LOCKED | WAITERS);
         assert!(mark_wake(&s, Wake::Any, LATE).is_empty());
         assert_eq!(count(&s), WRITER_LOCKED | WAITERS | HANDOFF);
-        assert!(r.handoff_set.load(Ordering::Relaxed));
+        assert!(r.handoff_set.get());
         // The writer waiter may not take it although it is next
         s.count.fetch_sub(WRITER_LOCKED, Ordering::Relaxed);
         assert!(!try_write_lock(&s, &w, LATE));

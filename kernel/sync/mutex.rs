@@ -312,20 +312,21 @@ impl<T> Mutex<T> {
         }
         self.add_waiter(&mut list, w.as_ref());
         set_current_state(state);
-        let r = loop {
-            if self.trylock(me) {
-                break Ok(());
-            }
-            if signal_pending_state(state) {
-                break Err(KernelError::Interrupted);
-            }
-            drop(list);
-            schedule();
-            list = self.wait.lock();
-            set_current_state(state);
-            let first = list.front() == Some(&raw const *w);
-            if self.trylock_common(me, first) {
-                break Ok(());
+        let r = if self.trylock(me) {
+            Ok(())
+        } else {
+            loop {
+                if signal_pending_state(state) {
+                    break Err(KernelError::Interrupted);
+                }
+                drop(list);
+                schedule();
+                list = self.wait.lock();
+                set_current_state(state);
+                let first = list.front() == Some(&raw const *w);
+                if self.trylock_common(me, first) {
+                    break Ok(());
+                }
             }
         };
         set_current_state(SleepState::Running);
