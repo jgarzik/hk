@@ -278,8 +278,14 @@ pub fn stream(len: usize, mut out: impl FnMut(usize, &[u8]) -> bool) -> usize {
 /// add_device_randomness / write to /dev/random): never credited as
 /// entropy, but they change every later key
 pub fn add_device_randomness(data: &[u8]) {
-    // One block per lock hold: a big write does not keep IRQs off long
-    for chunk in data.chunks(32) {
+    if data.is_empty() {
+        return;
+    }
+    // One block per lock hold: a big write does not keep IRQs off long.
+    // Bump GENERATION inside BASE.lock() on the final chunk so it stays
+    // serialized with reseed() and concurrent callers.
+    let nchunks = data.len().div_ceil(32);
+    for (idx, chunk) in data.chunks(32).enumerate() {
         let mut base = BASE.lock();
         let mut key = base.key;
         for (i, b) in chunk.iter().enumerate() {
@@ -289,10 +295,12 @@ pub fn add_device_randomness(data: &[u8]) {
         base.key.copy_from_slice(&blk[..8]);
         wipe(&mut blk);
         wipe(&mut key);
+        if idx + 1 == nchunks {
+            // CPUs take a fresh key from the new base
+            let g = GENERATION.load(Ordering::Relaxed).wrapping_add(1).max(1);
+            GENERATION.store(g, Ordering::Release);
+        }
     }
-    // CPUs take a fresh key from the new base
-    let g = GENERATION.load(Ordering::Relaxed).wrapping_add(1).max(1);
-    GENERATION.store(g, Ordering::Release);
 }
 
 /// Seed the base CRNG (boot, after the clocks)

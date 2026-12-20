@@ -602,10 +602,13 @@ pub fn register_dynamic_console(
 pub unsafe fn unregister_dynamic_console(ptr: *const dyn ConsoleDriver) {
     // SAFETY: `ptr` is live until reclaimed below.
     let name = unsafe { (*ptr).name() };
-    let _ = unregister_console(name);
-    // SAFETY: `unregister_console` removed `ptr` under `OUTPUT_LOCK` +
-    // `CONSOLE_REGISTRY` and drained all in-flight `tick()` snapshots.
-    unsafe { drop(Box::from_raw(ptr.cast_mut())) };
+    // Only free `ptr` if `unregister_console` actually removed it from
+    // `CONSOLE_REGISTRY` (during oops `OUTPUT_LOCK` may be unavailable).
+    if unregister_console(name) {
+        // SAFETY: `unregister_console` removed `ptr` under `OUTPUT_LOCK` +
+        // `CONSOLE_REGISTRY` and drained all in-flight `tick()` snapshots.
+        unsafe { drop(Box::from_raw(ptr.cast_mut())) };
+    }
 }
 
 /// Write `data` (at ring position `next_seq`) to all enabled consoles.
@@ -647,9 +650,10 @@ static KICK_PENDING: AtomicBool = AtomicBool::new(false);
 /// included): the next scheduler tick kicks the enabled consoles
 /// (`ConsoleDriver::kick`).
 pub fn console_defer_kick() {
-    if !KICK_PENDING.load(Ordering::Relaxed) {
-        KICK_PENDING.store(true, Ordering::Release);
-    }
+    // Unconditional Release store pairs with tick()'s AcqRel swap so a
+    // concurrent tick() draining an empty FIFO cannot strand newly
+    // queued bytes.
+    KICK_PENDING.store(true, Ordering::Release);
 }
 
 /// Kick the consoles if a write asked for it (scheduler tick: interrupt
@@ -709,9 +713,13 @@ pub fn has_console() -> bool {
     CONSOLE_REGISTRY.lock().has_console()
 }
 
-/// Get primary console name (if any)
-pub fn primary_console_name() -> Option<&'static str> {
-    CONSOLE_REGISTRY.lock().primary().map(|c| c.name())
+/// Get primary console name (if any); owned copy so dynamic console
+/// unregistration cannot leave a dangling `&'static str`.
+pub fn primary_console_name() -> Option<alloc::string::String> {
+    CONSOLE_REGISTRY
+        .lock()
+        .primary()
+        .map(|c| alloc::string::String::from(c.name()))
 }
 
 /// Early boot console (`CON_BOOT`) registered only when `earlycon` or

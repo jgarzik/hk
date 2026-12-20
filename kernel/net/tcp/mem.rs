@@ -131,7 +131,8 @@ pub fn rsv() -> isize {
 
 /// Add `amt` quanta (Linux sk_memory_allocated_add)
 pub fn add(amt: usize) {
-    let v = FW_ALLOC.this_add_return(amt as i64) as isize;
+    // SAFETY: FW_ALLOC slots are only mutated by their owning CPU.
+    let v = unsafe { FW_ALLOC.this_add_return(amt as i64) } as isize;
     if v >= rsv() {
         drain();
     }
@@ -139,7 +140,8 @@ pub fn add(amt: usize) {
 
 /// Give back `amt` quanta (Linux sk_memory_allocated_sub)
 pub fn sub(amt: usize) {
-    let v = FW_ALLOC.this_add_return(-(amt as i64)) as isize;
+    // SAFETY: FW_ALLOC slots are only mutated by their owning CPU.
+    let v = unsafe { FW_ALLOC.this_add_return(-(amt as i64)) } as isize;
     if v <= -rsv() {
         drain();
     }
@@ -242,14 +244,16 @@ pub struct Orphan(());
 
 impl Orphan {
     pub fn new() -> Self {
-        ORPHANS.this_add(1);
+        // SAFETY: ORPHANS slots are only mutated by their owning CPU.
+        unsafe { ORPHANS.this_add(1) };
         Self(())
     }
 }
 
 impl Drop for Orphan {
     fn drop(&mut self) {
-        ORPHANS.this_add(-1);
+        // SAFETY: ORPHANS slots are only mutated by their owning CPU.
+        unsafe { ORPHANS.this_add(-1) };
     }
 }
 
