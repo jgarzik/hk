@@ -67,9 +67,24 @@ pub enum ScsiDeviceState {
     Block = 7,
 }
 
+/// What a command is for, which decides in what states it is sent
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmdClass {
+    /// I/O, and all that users send
+    Normal,
+    /// Puts the device in a safe state as it goes away or rests (Linux
+    /// BLK_MQ_REQ_PM): goes also to a device under removal
+    Pm,
+}
+
 impl ScsiDeviceState {
-    pub fn accepts_io(self) -> bool {
-        matches!(self, Self::Running)
+    /// A command of `class` may be sent (Linux scsi_device_state_check)
+    pub fn accepts(self, class: CmdClass) -> bool {
+        match self {
+            Self::Created | Self::Running => true,
+            Self::Cancel | Self::Quiesce => class == CmdClass::Pm,
+            Self::Offline | Self::TransportOffline | Self::Del | Self::Block => false,
+        }
     }
 
     /// Neither gone nor given up (Linux scsi_device_online)
@@ -144,5 +159,24 @@ mod tests {
         assert!(!device_state_legal(D::Cancel, D::Running));
         assert!(!device_state_legal(D::Running, D::Del));
         assert!(device_state_legal(D::Offline, D::Running));
+    }
+
+    /// A removal (Cancel) stops I/O and lets the last cache flush by
+    #[test]
+    fn what_a_state_lets_by() {
+        use CmdClass::{Normal, Pm};
+        use ScsiDeviceState::*;
+        for (st, normal, pm) in [
+            (Created, true, true),
+            (Running, true, true),
+            (Cancel, false, true),
+            (Quiesce, false, true),
+            (Del, false, false),
+            (Offline, false, false),
+            (TransportOffline, false, false),
+            (Block, false, false),
+        ] {
+            assert_eq!((st.accepts(Normal), st.accepts(Pm)), (normal, pm), "{st:?}");
+        }
     }
 }

@@ -7,6 +7,7 @@
 //! `SG_GET_SCSI_ID`, ...) are `ioctl.rs`'s.
 
 use crate::cache::Answer;
+use crate::state::CmdClass;
 use hk_scsi_abi::{HkScsiCompletion, host_status, parse_sense_hdr, sam_status, sense_key};
 
 /// The transport's errors (errno values)
@@ -49,6 +50,17 @@ enum Kind {
     Io,
     /// The same of a removable disk
     RemovableIo,
+    /// The cache flush before the disk goes away
+    Shutdown,
+}
+
+impl Kind {
+    fn class(self) -> CmdClass {
+        match self {
+            Self::Shutdown => CmdClass::Pm,
+            Self::Probe | Self::Query | Self::Io | Self::RemovableIo => CmdClass::Normal,
+        }
+    }
 }
 
 /// Whether a command is sent again
@@ -70,20 +82,27 @@ const QUEUE_DELAY_MS: u64 = 3;
 /// Whether a command that ended in `r` is sent again (Linux
 /// scsi_decide_disposition and scsi_io_completion_action with
 /// SD_MAX_RETRIES; a probe: sd_spinup_disk's and read_capacity_10's
-/// failure_definitions; a query: scsi_mode_sense's). Never to what may be
-/// another medium
+/// failure_definitions; a query: scsi_mode_sense's; a shutdown:
+/// sd_sync_cache's, whatever the failure). Never to what may be another
+/// medium
 fn retry(r: &Outcome, kind: Kind) -> Retry {
     let io = matches!(kind, Kind::Io | Kind::RemovableIo);
     use Retry::{Later, Times};
     const PROBE: u32 = 3;
     const ON_RESET: u32 = 10;
+    const SHUTDOWN: u32 = 3;
     let c = match r {
+        Err(EIO | ETIMEDOUT) if kind == Kind::Shutdown => return Times(SHUTDOWN),
         // The transport failed once and was reset (DID_ERROR)
         Err(EIO) => return Times(SD_MAX_RETRIES),
         Err(ETIMEDOUT) if io => return Times(SD_MAX_RETRIES),
         Err(_) => return Times(0),
         Ok(c) => c,
     };
+    let busy = matches!(c.sam_status, sam_status::BUSY | sam_status::TASK_SET_FULL);
+    if kind == Kind::Shutdown && !busy {
+        return Times(if c.is_good() { 0 } else { SHUTDOWN });
+    }
     match c.host_status {
         host_status::DID_OK => {}
         host_status::DID_ERROR
@@ -188,8 +207,8 @@ pub(crate) mod ko {
     use hk_scsi_abi::{Capacity, Cdb, ModeSense, capacity_10, capacity_16, device_type};
 
     use super::{
-        Kind, Outcome, QUEUE_DELAY_MS, Retry, SD_MAX_RETRIES, Spin, answer, media_changed,
-        no_medium, retry, spin, validate_geometry,
+        CmdClass, Kind, Outcome, QUEUE_DELAY_MS, Retry, SD_MAX_RETRIES, Spin, answer,
+        media_changed, no_medium, retry, spin, validate_geometry,
     };
     use crate::Index;
     use crate::bus::sdev_from_hk_device;
@@ -214,7 +233,7 @@ pub(crate) mod ko {
         let end = monotonic_ns() + wait_ns;
         let mut sent = 0;
         loop {
-            let r = sdev.execute_cmd(cmd);
+            let r = sdev.execute_cmd(cmd, kind.class());
             if monotonic_ns() >= end {
                 return r;
             }
@@ -423,7 +442,7 @@ pub(crate) mod ko {
                 let mut changed = changed.lock();
                 let mut r = Err(EIO);
                 for _ in 0..SD_MAX_RETRIES {
-                    r = self.sdev.execute_cmd(&tur);
+                    r = self.sdev.execute_cmd(&tur, CmdClass::Normal);
                     let again = media_changed(&r);
                     *changed |= again;
                     if !again && r.is_ok() {
@@ -497,6 +516,33 @@ pub(crate) mod ko {
             let cmd = ScsiCmd::no_data(Cdb::synchronize_cache_10(), 60000);
             self.io(&cmd, true)?;
             Ok(())
+        }
+
+        /// Flush the cache before the disk goes away: no I/O is sent any
+        /// more, and nobody is told of a failure but the log (Linux
+        /// sd_shutdown, sd_sync_cache)
+        fn shutdown(&self, dev_name: &str, disk_name: &str) {
+            if !self.cache().wce || !self.sdev.state().online() {
+                return;
+            }
+            hk_mod::printkln!("sd {}: [{}] Synchronizing SCSI cache", dev_name, disk_name);
+            let cmd = ScsiCmd::no_data(Cdb::synchronize_cache_10(), 60000);
+            let flush = || run(&self.sdev, &cmd, Kind::Shutdown);
+            let r = match &self.changed {
+                None => flush(),
+                Some(changed) => with_memalloc_noio(|| {
+                    let _g = changed.lock();
+                    flush()
+                }),
+            };
+            // Without a medium there was nothing to flush
+            if !no_medium(&r) && good(r).is_err() {
+                hk_mod::printkln!(
+                    "sd {}: [{}] Synchronize Cache(10) failed",
+                    dev_name,
+                    disk_name
+                );
+            }
         }
 
         fn do_bio(&self, bio: &BioRef) -> ModResult<()> {
@@ -825,7 +871,7 @@ pub(crate) mod ko {
         if !bound.is_null() {
             // SAFETY: `bound` is a live `BoundSd`.
             let b = unsafe { &*bound.cast::<BoundSd>() };
-            let _ = b.scsi_disk.sync_cache();
+            b.scsi_disk.shutdown(&b.dev_name, &b.disk_name);
         }
     }
 
@@ -835,8 +881,9 @@ pub(crate) mod ko {
         if !bound.is_null() {
             // SAFETY: `bound` is a live `BoundSd` exclusively unbinding.
             let b = unsafe { &mut *bound.cast::<BoundSd>() };
-            let pages = b.disk_reg.take().map_or(0, DiskRegistration::del);
             b.disk_cls.del();
+            let pages = b.disk_reg.take().map_or(0, DiskRegistration::del);
+            b.scsi_disk.shutdown(&b.dev_name, &b.disk_name);
             hk_mod::printkln!(
                 "sd {}: {} removed ({} cached pages freed)",
                 b.dev_name,
@@ -997,6 +1044,33 @@ mod tests {
         assert_eq!(answer(&Err(EIO)), Answer::Failed);
         assert_eq!(answer(&host(host_status::DID_OK)), Answer::Good);
         assert_eq!(answer(&host(host_status::DID_ERROR)), Answer::Failed);
+    }
+
+    /// The last flush is sent again whatever it failed with, but not to a
+    /// device that is gone
+    #[test]
+    fn the_last_flush() {
+        use Retry::{Later, Times};
+        use sense_key::*;
+        let k = Kind::Shutdown;
+        assert_eq!(k.class(), CmdClass::Pm);
+        assert_eq!(Kind::Io.class(), CmdClass::Normal);
+        assert_eq!(retry(&host(host_status::DID_OK), k), Times(0));
+        assert_eq!(retry(&Err(-19), k), Times(0));
+        for r in [
+            Err(EIO),
+            Err(ETIMEDOUT),
+            host(host_status::DID_BAD_TARGET),
+            sense(UNIT_ATTENTION, 0x29, 0),
+            sense(ILLEGAL_REQUEST, 0x20, 0),
+        ] {
+            assert_eq!(retry(&r, k), Times(3));
+        }
+        let busy = Ok(HkScsiCompletion {
+            sam_status: sam_status::BUSY,
+            ..HkScsiCompletion::default()
+        });
+        assert_eq!(retry(&busy, k), Later);
     }
 
     /// A busy disk is waited for, not asked again at once

@@ -27,6 +27,8 @@ use crate::cmd::ScsiCmd;
 use crate::device::ScsiDevice;
 #[cfg(not(test))]
 use crate::perm::allowed;
+#[cfg(not(test))]
+use crate::state::CmdClass;
 
 /// Which commands SG_IO sends
 #[cfg(not(test))]
@@ -273,7 +275,7 @@ fn do_sg_io(sdev: &ScsiDevice, filter: Filter, arg: u64) -> ModResult<i64> {
     };
 
     let start_ns = monotonic_ns();
-    let result = sdev.execute_cmd(&cmd);
+    let result = sdev.execute_cmd(&cmd, CmdClass::Normal);
     let elapsed_ms = ((monotonic_ns().saturating_sub(start_ns)) / 1_000_000) as u32;
 
     let comp = match result {

@@ -7,12 +7,13 @@
 //!   through a disk, a partition and an sg node, by how each was opened
 //! - SCSI_CACHE_TYPE: what the disks' caching mode pages say is what sysfs
 //!   shows and what the block layer goes by (the USB disks too)
+//! - SCSI_REMOVE_FLUSH: a disk that is removed gets its write cache flushed
 
 use core::ffi::CStr;
 use hk_syscall::{
-    BLKRRPART, O_RDONLY, O_RDWR, O_WRONLY, sys_close, sys_delete_module, sys_exit, sys_fork,
-    sys_fsync, sys_ioctl, sys_open, sys_pipe, sys_pread64, sys_pwrite64, sys_read, sys_setresuid,
-    sys_wait4, sys_write,
+    Anon, BLKRRPART, O_RDONLY, O_RDWR, O_WRONLY, SYSLOG_ACTION_READ_ALL, sys_close,
+    sys_delete_module, sys_exit, sys_fork, sys_fsync, sys_ioctl, sys_open, sys_pipe, sys_pread64,
+    sys_pwrite64, sys_read, sys_setresuid, sys_syslog, sys_wait4, sys_write,
 };
 
 use super::ahci::{SG_DXFER_NONE, ahci_disk, load_ahci, path, sg_exec, unload_ahci};
@@ -285,13 +286,56 @@ fn cache_type() -> R {
     check(b"as many disks", queues == disks, queues)
 }
 
+/// Write `mark` to the kernel's log and run `f`: whether the log after it
+/// has a disk's last flush, and one that failed
+fn flushes(mark: &[u8], f: impl FnOnce() -> R) -> Result<(bool, bool), (&'static [u8], i64)> {
+    let has = |hay: &[u8], s: &[u8]| hay.windows(s.len()).rposition(|w| w == s);
+    let w = store(c"/dev/kmsg", mark);
+    check(b"write kmsg", w == mark.len() as i64, w)?;
+    f()?;
+    let mut mem = Anon::new(1 << 17).map_err(|e| (&b"mmap"[..], e))?;
+    let log = mem.bytes_mut(0, 1 << 17);
+    let n = sys_syslog(SYSLOG_ACTION_READ_ALL, &mut *log);
+    check(b"read the log", n > 0, n)?;
+    let log = &log[..n as usize];
+    let at = has(log, mark.trim_ascii_end()).ok_or((&b"mark not in the log"[..], n))?;
+    let log = &log[at..];
+    Ok((
+        has(log, b"Synchronizing SCSI cache").is_some(),
+        has(log, b"Synchronize Cache(10) failed").is_some(),
+    ))
+}
+
+fn remove_flush() -> R {
+    let d = ahci_disk().ok_or((&b"no ahci disk"[..], 0))?;
+    let attr = path(&[b"/sys/block/", d.sd.bytes(), b"/device/delete"]);
+    let (sent, failed) = flushes(b"hk scsi delete\n", || {
+        let r = store(&attr, b"1\n");
+        check(b"delete", r == 2, r)
+    })?;
+    check(b"flush at delete", sent && !failed, i64::from(failed))?;
+    if host_mode() {
+        // Linux's libata detaches the disk before its module goes, and the
+        // flush fails
+        return Ok(());
+    }
+    let scan = path(&[b"/sys/class/scsi_host/", d.host.bytes(), b"/scan"]);
+    check(b"a disk after a rescan", rescan(&scan).is_some(), 0)?;
+    let (sent, failed) = flushes(b"hk scsi unload\n", || {
+        unload_ahci();
+        Ok(())
+    })?;
+    check(b"flush at unload", sent && !failed, i64::from(failed))
+}
+
 /// A test's name, and what it does with ahci loaded
 type Test = (&'static [u8], fn() -> R);
 
-const TESTS: [Test; 3] = [
+const TESTS: [Test; 4] = [
     (b"SCSI_DELETE_RACE", delete_race),
     (b"SCSI_CMD_ALLOWED", cmd_allowed),
     (b"SCSI_CACHE_TYPE", cache_type),
+    (b"SCSI_REMOVE_FLUSH", remove_flush),
 ];
 
 pub fn run_tests() {

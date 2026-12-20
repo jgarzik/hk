@@ -15,7 +15,7 @@ use crate::cmd::ScsiCmd;
 use crate::host::ScsiHostDev;
 use crate::reports_reset;
 use crate::sg::ko::{self as sg, SgAttachment};
-use crate::state::{ScsiDeviceState, device_state_legal};
+use crate::state::{CmdClass, ScsiDeviceState, device_state_legal};
 
 pub(crate) struct ScsiTarget {
     pub(crate) dev: DeviceRef,
@@ -112,7 +112,7 @@ impl ScsiDevice {
     }
 
     pub fn accepts_io(&self) -> bool {
-        self.state().accepts_io()
+        self.state().accepts(CmdClass::Normal)
     }
 
     pub fn queue_depth(&self) -> u32 {
@@ -127,8 +127,8 @@ impl ScsiDevice {
         self.timeout_secs.store(secs, Ordering::Release);
     }
 
-    pub fn execute_cmd(&self, cmd: &ScsiCmd<'_>) -> ModResult<HkScsiCompletion> {
-        if !self.accepts_io() {
+    pub fn execute_cmd(&self, cmd: &ScsiCmd<'_>, class: CmdClass) -> ModResult<HkScsiCompletion> {
+        if !self.state().accepts(class) {
             return Err(ENODEV);
         }
         self.iorequest_cnt.fetch_add(1, Ordering::Relaxed);
