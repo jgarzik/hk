@@ -1298,39 +1298,74 @@ fn exec_file<FA>(
 where
     FA: FrameAlloc<PhysAddr = u64>,
 {
-    // Linux prepare_bprm_creds: the thread group's cred_guard_mutex from
-    // the first credential check until the new image is in place, so
-    // ptrace attach and mm_access never see the new mm with the old
-    // dumpability or the reverse; dropped on every error return
     let guard = crate::signal::CredGuard::lock(&percpu::current())?;
-    // Linux check_unsafe_exec: detect CLONE_FS sharing outside our
-    // thread group and block racing CLONE_FS clones until de_thread
     let (unsafe_share, in_exec) = check_unsafe_fs();
     crate::task::nproc_exec_check()?;
     let pathname = &path[..];
     let file = open(pathname)?;
     let (file, argv) = resolve_scripts(file, argv, pathname, path_inaccessible)?;
-    // No writer while it runs, and none now (Linux do_open_execat ->
-    // exe_file_deny_write_access): ETXTBSY if open for writing
     let exe_file = DenyWrite::new(&file)?;
-    // To the least loaded CPU while the footprint is small (Linux
-    // bprm_execve -> sched_exec)
     percpu::sched_exec();
 
-    // The file is read where needed: headers now, segments as they load
-    let image = FileImage::new(&file)?;
+    let loaded = load_exec_image(&file, pathname, &argv, &envp, unsafe_share, frame_alloc)?;
 
-    // Parse ELF
+    // Point of no return (Linux begin_new_exec): failures below kill the
+    // process instead of returning to the old image.
+    let exec_event = begin_new_exec_state(in_exec, loaded.ident.secure)?;
+    install_exec_vmas(
+        &loaded.mm,
+        exe_file,
+        loaded.start_brk,
+        loaded.code,
+        loaded.args,
+        loaded.vmas,
+    );
+
+    // exec_replace_image never returns: free everything owned here first.
+    let LoadedExec {
+        mm,
+        entry_point,
+        user_sp,
+        ident,
+        ..
+    } = loaded;
+    drop(file);
+    drop(argv);
+    drop(envp);
+    drop(path);
+
+    crate::task::ptrace::exec_event_arm(exec_event);
+    exec_replace_image(mm, entry_point, user_sp, ident, guard, syscall_nr);
+}
+
+struct LoadedExec {
+    mm: crate::mm::MmRef,
+    entry_point: u64,
+    user_sp: u64,
+    start_brk: u64,
+    code: MmLayout,
+    args: MmLayout,
+    vmas: Vec<crate::mm::Vma>,
+    ident: ExecIdentity,
+}
+
+/// Parse the executable and optional PT_INTERP, load segments into a fresh
+/// address space, apply static PIE relocations, and build the initial user
+/// stack and VMA list (all before the point of no return).
+fn load_exec_image<FA: FrameAlloc<PhysAddr = u64>>(
+    file: &FileRef,
+    pathname: &[u8],
+    argv: &ArgStrings,
+    envp: &ArgStrings,
+    unsafe_share: bool,
+    frame_alloc: &mut FA,
+) -> KernelResult<LoadedExec> {
+    let image = FileImage::new(file)?;
     let elf = ElfExecutable::parse(&image)?;
-    // Dynamically linked: the program interpreter (Linux
-    // load_elf_binary): ENOENT if missing (open_exec), ELIBBAD if it is
-    // not an ELF file for this machine
     let interp_file = match &elf.interp {
         Some(i) => Some(kernel_open_exec(i)?),
         None => None,
     };
-    // Denied while it loads (Linux open_exec of the interpreter,
-    // allowed again once it is loaded)
     let _interp_deny = interp_file.as_ref().map(DenyWrite::new).transpose()?;
     let Ok(interp_image) = interp_file.as_deref().map(FileImage::new).transpose() else {
         return Err(KernelError::LibBad);
@@ -1339,23 +1374,13 @@ where
         return Err(KernelError::LibBad);
     };
 
-    // The new image's creds from the executable (Linux
-    // `bprm_creds_from_file` in `begin_new_exec`): staged before stack
-    // setup so RLIMIT_STACK clamping and auxv see them, published inside
-    // `exec_replace_image` under `exec_update_lock` after `exec_mmap`;
-    // `file` is the script's interpreter after `resolve_scripts`, never
-    // the PT_INTERP loader
-    let staged = exec_creds(&file, unsafe_share)?;
-
-    // PIE images load at ELF_ET_DYN_BASE (aligned to their segments),
-    // ET_EXEC at their link address
+    let staged = exec_creds(file, unsafe_share)?;
     let base_addr = if elf.is_pie {
         ELF_ET_DYN_BASE & !(elf.align.max(PAGE_SIZE) - 1)
     } else {
         0
     };
-    // The stack VMA's bottom: the image must stay below it
-    let stack = StackSize::new(&argv, &envp, pathname, staged.secure);
+    let stack = StackSize::new(argv, envp, pathname, staged.secure);
     check_segments(&elf, base_addr, stack.bottom())?;
     let interp_base = match &interp {
         Some(ie) => interp_base(ie, &elf, base_addr)?,
@@ -1364,33 +1389,19 @@ where
     if let Some(ie) = &interp {
         check_segments(ie, interp_base, stack.bottom())?;
     }
-    // With an interpreter the program starts there; it finds the
-    // program's own entry in AT_ENTRY
     let entry_point = match &interp {
         Some(ie) => ie.entry + interp_base,
         None => elf.entry + base_addr,
     };
 
-    // Create new page table for the process
     let Some(mut new_page_table) = ArchPageTable::new_user(frame_alloc) else {
         return Err(KernelError::OutOfMemory);
     };
-
-    // Link the kernel half (x86; arm64 keeps the kernel in TTBR1)
     new_page_table.copy_kernel_mappings();
-
-    // The new address space owns the table from here: an error below
-    // drops it, freeing whatever was loaded (Linux bprm->mm)
     let mm = crate::mm::mm_alloc(new_page_table.root_table_phys());
 
-    // Load ELF segments and get the end address for brk initialization
-    // The image is mapped from the page cache (Linux elf_map: private
-    // file mappings, the text shared by every process running it) when
-    // its filesystem maps its cache and the kernel writes nothing into
-    // it: a static PIE without an interpreter is relocated here, so its
-    // pages are private copies made now
     let maps = |f: &File| f.get_inode().is_some_and(|i| i.i_op().maps_cache());
-    let exe_map = (maps(&file) && !(elf.is_pie && interp.is_none())).then_some(&file);
+    let exe_map = (maps(file) && !(elf.is_pie && interp.is_none())).then_some(file);
     let interp_map = interp_file.as_ref().filter(|f| maps(f));
     let segments_end = load_elf_segments(
         &elf,
@@ -1400,7 +1411,6 @@ where
         base_addr,
         exe_map.is_some(),
     )?;
-
     if let (Some(ie), Some(iimg)) = (&interp, &interp_image) {
         load_elf_segments(
             ie,
@@ -1411,15 +1421,10 @@ where
             interp_map.is_some(),
         )?;
     }
-
-    // A static PIE's relocations (hk's boot programs need them; glibc's
-    // relocate themselves, idempotently). Never with an interpreter: it
-    // relocates itself and the program (Linux applies none at all).
     if elf.is_pie && interp.is_none() {
         apply_relocations(&elf, &image, base_addr, &new_page_table);
     }
 
-    // Set up user stack with argv, envp and the auxiliary vector
     let info = ExecInfo {
         entry: elf.entry + base_addr,
         base: interp_base,
@@ -1434,17 +1439,7 @@ where
         cred: &staged.cred,
         secure: staged.secure,
     };
-    let args = setup_user_stack(
-        &mut new_page_table,
-        frame_alloc,
-        &argv,
-        &envp,
-        &info,
-        &stack,
-    )?;
-    // The new image's VMAs, then the signal page in the free space they
-    // leave (Linux arch_setup_additional_pages: get_unmapped_area and a
-    // special mapping once the image and stack are in place)
+    let args = setup_user_stack(&mut new_page_table, frame_alloc, argv, envp, &info, &stack)?;
     let mut vmas = image_vmas(&elf, base_addr, stack.bottom(), exe_map);
     if let Some(ie) = &interp {
         vmas.extend(segment_vmas(ie, interp_base, interp_map));
@@ -1452,120 +1447,90 @@ where
     if let Some(v) = map_sigpage(&mut new_page_table, frame_alloc, &vmas)? {
         vmas.push(v);
     }
+    let start_brk = segments_end
+        .checked_next_multiple_of(PAGE_SIZE)
+        .unwrap_or(crate::mm::TASK_SIZE);
+    let code = image_layout(&elf, base_addr);
     let user_sp = args.start_stack;
+    let ident = exec_identity(pathname, file, staged);
 
-    let ident = exec_identity(pathname, &file, staged);
+    Ok(LoadedExec {
+        mm,
+        entry_point,
+        user_sp,
+        start_brk,
+        code,
+        args,
+        vmas,
+        ident,
+    })
+}
 
-    // The point of no return (Linux begin_new_exec sets
-    // point_of_no_return before de_thread): from here a failure kills
-    // the process instead of returning to the old image
-
-    // A tracer's report of the exec, due on the new image's first
-    // return to user mode, names the thread as it was (Linux
-    // exec_binprm: old_vpid before de_thread)
+/// Tear down the old image's threads, signals, keyrings, thread state, and
+/// close-on-exec descriptors (Linux `begin_new_exec` / `setup_new_exec`).
+fn begin_new_exec_state(
+    in_exec: Option<crate::fs::fsstruct::InExecGuard>,
+    secure: bool,
+) -> KernelResult<u64> {
     let exec_event = crate::task::ptrace::exec_event_begin();
-    // The other threads end before the new image starts (Linux
-    // begin_new_exec -> de_thread)
     if let Err(e) = de_thread(&percpu::current()) {
         exec_fatal();
         return Err(e);
     }
-    // Linux begin_new_exec: current->fs->in_exec = 0 right after de_thread
     drop(in_exec);
-    // Its io_uring requests end before the new image (Linux
-    // begin_new_exec: io_uring_task_cancel)
     crate::io::io_uring::task_cancel(true);
-    // Handlers, alternate stack and timers of the old image go
     if let Err(e) = crate::signal::exec_signals() {
         exec_fatal();
         return Err(e);
     }
-
-    // Clamp RLIMIT_STACK soft limit to _STK_LIM on secureexec (Linux
-    // begin_new_exec / finalize_exec)
-    if ident.secure
+    if secure
         && let Some(sig) = crate::signal::get_task_signal_struct(&percpu::current())
         && let Some(r) = sig.get_rlimit(crate::task::rlimit::RLIMIT_STACK)
         && r.rlim_cur > STK_LIM
     {
         sig.set_rlimit_cur(crate::task::rlimit::RLIMIT_STACK, STK_LIM);
     }
-
-    // Now we need to update the current task and switch to the new address space
-
-    // The thread and process keyrings are not for the new image (Linux
-    // prepare_exec_creds)
     crate::keys::keyring::exec_keyrings(&percpu::current());
-
-    // What the process registered before (an mq_notify) is not for the
-    // new image (Linux setup_new_exec: self_exec_id++); after de_thread
-    // the caller leads the process
     if let Ok(nr) = u32::try_from(percpu::current_pid())
         && let Some(p) = crate::task::pid::find_pid(&crate::ns::INIT_PID_NS, nr)
     {
         p.exec_done();
     }
-
-    // Linux begin_new_exec clears PF_FORKNOEXEC before it closes the
-    // close-on-exec descriptors: whoever sees one of them close (EOF on
-    // a pipe) sees the exec, and its setpgid is EACCES
     percpu::current().clear_flag(crate::task::pf::FORKNOEXEC);
-    // The new image's thread state (Linux flush_thread): arm64 zero
-    // FP/SIMD registers
     crate::arch::flush_thread();
-
-    // Private fd table without the close-on-exec descriptors (Linux
-    // begin_new_exec: unshare_files, then do_close_on_exec)
     if let Err(e) = crate::task::fdtable::exec_task_fd() {
         exec_fatal();
         return Err(e);
     }
+    Ok(exec_event)
+}
 
-    // Initialize brk for the new process
-    // Calculate page-aligned start_brk (end of loaded segments, rounded up)
-    // (segments end below TASK_SIZE: check_segments)
-    let start_brk = segments_end
-        .checked_next_multiple_of(PAGE_SIZE)
-        .unwrap_or(crate::mm::TASK_SIZE);
-
-    // The new image's VMAs
-    {
-        let mut m = mm.mmap_write();
-        m.set_brk(start_brk);
-        m.set_exe(exe_file);
-        let code = image_layout(&elf, base_addr);
-        m.set_args(MmLayout {
-            start_code: code.start_code,
-            end_code: code.end_code,
-            start_data: code.start_data,
-            end_data: code.end_data,
-            ..args
-        });
-        for vma in vmas {
-            if vma.flags & crate::mm::VM_SIGPAGE != 0 {
-                mm.set_sigpage(vma.start);
-            }
-            // Counted in total_vm as every mapping (Linux: vm_mmap of
-            // each segment, the stack's in __bprm_mm_init), so
-            // RLIMIT_AS sees the image and the stack
-            m.add_total_vm(vma.size() / crate::mm::PAGE_SIZE);
-            m.insert_vma(vma);
+/// Record the new executable's brk, exe file, code/arg layout, and VMAs on `mm`.
+fn install_exec_vmas(
+    mm: &crate::mm::Mm,
+    exe_file: DenyWrite,
+    start_brk: u64,
+    code: MmLayout,
+    args: MmLayout,
+    vmas: Vec<crate::mm::Vma>,
+) {
+    let mut m = mm.mmap_write();
+    m.set_brk(start_brk);
+    m.set_exe(exe_file);
+    m.set_args(MmLayout {
+        start_code: code.start_code,
+        end_code: code.end_code,
+        start_data: code.start_data,
+        end_data: code.end_data,
+        ..args
+    });
+    for vma in vmas {
+        if vma.flags & crate::mm::VM_SIGPAGE != 0 {
+            mm.set_sigpage(vma.start);
         }
+        m.add_total_vm(vma.size() / crate::mm::PAGE_SIZE);
+        m.insert_vma(vma);
     }
-
-    // exec_replace_image never returns: free everything owned here first
-    // (the file image alone is megabytes of heap)
-    drop(elf);
-    drop(interp);
-    drop(interp_file);
-    drop(file);
-    drop(argv);
-    drop(envp);
-    drop(path);
-
-    // Switch to the new address space and jump to user mode
-    crate::task::ptrace::exec_event_arm(exec_event);
-    exec_replace_image(mm, entry_point, user_sp, ident, guard, syscall_nr);
 }
 
 /// sys_execve - execute a program
