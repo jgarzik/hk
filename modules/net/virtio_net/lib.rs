@@ -872,125 +872,92 @@ mod driver {
         }
     }
 
-    /// # Safety
-    /// Virtio bus calls `probe` with live `dev` and `vdev`.
-    pub unsafe extern "C" fn vn_probe(
-        _ctx: *mut c_void,
-        dev: *const HkDevice,
-        vdev_raw: *const HkVirtioDev,
-        bound_out: *mut *mut c_void,
-    ) -> i32 {
-        let slot = match try_box(MaybeUninit::<VirtioNetBound>::uninit()) {
-            Ok(s) => s,
-            Err(e) => return e,
-        };
-        let netdev_slot = match SpinLock::try_new(None, 4) {
-            Ok(l) => l,
-            Err(e) => return e,
-        };
-        let rx_lock = match SpinLock::try_new(None, 5) {
-            Ok(l) => l,
-            Err(e) => return e,
-        };
-        let tx_lock = match SpinLock::try_new(None, 6) {
-            Ok(l) => l,
-            Err(e) => return e,
-        };
-        let nd_weak_lock = match SpinLock::try_new(None, 7) {
-            Ok(l) => l,
-            Err(e) => return e,
-        };
-        // SAFETY: `dev` is a live `Arc<Device>`.
-        let Some(dev_ref) = (unsafe { DeviceRef::from_borrowed_raw(dev) }) else {
-            return ENODEV;
-        };
-        // SAFETY: `vdev_raw` is a live `HkVirtioDev`.
-        let Some(vdev) = (unsafe { VirtioDevRef::from_borrowed_raw(vdev_raw) }) else {
-            return ENODEV;
-        };
+    /// What a probe has set up, taken down again when it is dropped armed:
+    /// the device is reset, then its vectors, rings and NAPI are freed
+    struct Undo<'a> {
+        /// None once the probe got through
+        vdev: Option<&'a VirtioDevRef>,
+        device: Option<Arc<VirtioNet>>,
+    }
 
-        let cvq_lock = match SleepMutex::try_new(None, 8) {
-            Ok(l) => l,
-            Err(e) => return e,
-        };
-        let addr = read_mac(&vdev);
-        let mac = addr.bytes();
-        let (rx, tx) = match setup_queues(&vdev) {
-            Ok(q) => q,
-            Err(e) => {
-                let _ = vdev.reset();
-                vdev.free_irq();
-                return e;
+    impl Drop for Undo<'_> {
+        fn drop(&mut self) {
+            let Some(vdev) = self.vdev else {
+                return;
+            };
+            let _ = vdev.reset();
+            vdev.free_irq();
+            if let Some(d) = &self.device {
+                virtnet_del_vqs(d);
             }
-        };
-        let rx_ring_num = u32::from(rx.vq.num());
-        let tx_ring_num = u32::from(tx.vq.num());
-        let rx_cb = rx.vq.cb();
-        let tx_cb = tx.vq.cb();
-        let device = match try_arc(VirtioNet {
+        }
+    }
+
+    /// The driver's state around the device's queues
+    fn new_device(vdev: &VirtioDevRef) -> ModResult<Arc<VirtioNet>> {
+        let rx_lock = SpinLock::try_new(None, 5)?;
+        let tx_lock = SpinLock::try_new(None, 6)?;
+        let nd_weak_lock = SpinLock::try_new(None, 7)?;
+        let cvq_lock = SleepMutex::try_new(None, 8)?;
+        let (rx, tx) = setup_queues(vdev)?;
+        let device = try_arc(VirtioNet {
             vdev: vdev.clone(),
             rx: rx_lock,
             tx: tx_lock,
             cvq: cvq_lock,
-            rx_cb,
-            tx_cb,
+            rx_cb: rx.vq.cb(),
+            tx_cb: tx.vq.cb(),
             napi: AtomicPtr::new(core::ptr::null_mut()),
             netdev: nd_weak_lock,
             config_pending: AtomicBool::new(false),
-            rx_ring_num,
-            tx_ring_num,
+            rx_ring_num: u32::from(rx.vq.num()),
+            tx_ring_num: u32::from(tx.vq.num()),
             speed: AtomicU32::new(ethtool::SPEED_UNKNOWN),
             duplex: AtomicU8::new(ethtool::DUPLEX_UNKNOWN),
             dma_mask: vdev.dma_mask(),
-        }) {
-            Ok(a) => a,
+        });
+        match device {
+            Ok(d) => {
+                *d.rx.lock() = Some(rx);
+                *d.tx.lock() = Some(tx);
+                Ok(d)
+            }
             Err(e) => {
                 let pools = (rx.pool, tx.slots, tx.bufs);
                 if vdev.del_vqs([rx.vq, tx.vq]).is_err() {
                     core::mem::forget(pools);
                 }
-                vdev.free_irq();
-                return e;
-            }
-        };
-        *device.rx.lock() = Some(rx);
-        *device.tx.lock() = Some(tx);
-        match setup_cvq(&vdev) {
-            Ok(q) => *device.cvq.lock() = q,
-            Err(e) => {
-                virtnet_del_vqs(&device);
-                return e;
+                Err(e)
             }
         }
+    }
+
+    /// Linux virtnet_probe
+    fn probe(dev: &DeviceRef, vdev: &VirtioDevRef) -> ModResult<VirtioNetBound> {
+        let netdev_slot = SpinLock::try_new(None, 4)?;
+        let addr = read_mac(vdev);
+        let mac = addr.bytes();
+        let mut undo = Undo {
+            vdev: Some(vdev),
+            device: None,
+        };
+        let device = new_device(vdev)?;
+        undo.device = Some(Arc::clone(&device));
+        *device.cvq.lock() = setup_cvq(vdev)?;
 
         let weak_dev = Arc::downgrade(&device);
-        let napi_box = match NapiHandle::create(NAPI_POLL_WEIGHT, move |budget| {
+        let napi = NapiHandle::create(NAPI_POLL_WEIGHT, move |budget| {
             weak_dev.upgrade().map_or(0, |d| d.poll(budget))
-        })
-        .and_then(try_box)
-        {
-            Ok(b) => b,
-            Err(e) => {
-                virtnet_del_vqs(&device);
-                vdev.free_irq();
-                return e;
-            }
-        };
+        })?;
         device
             .napi
-            .store(Box::into_raw(napi_box), Ordering::Release);
+            .store(Box::into_raw(try_box(napi)?), Ordering::Release);
 
-        let irq = match vdev.request_irq(VnIrq {
-            dev: Arc::clone(&device),
-        }) {
-            Ok(irq) => irq,
-            Err(e) => {
-                printkln!("virtio-net: no IRQ ({})", e);
-                virtnet_del_vqs(&device);
-                vdev.free_irq();
-                return e;
-            }
-        };
+        let irq = vdev
+            .request_irq(VnIrq {
+                dev: Arc::clone(&device),
+            })
+            .inspect_err(|e| printkln!("virtio-net: no IRQ ({})", e))?;
         vdev.ready();
         if let Some(rx) = device.rx.lock().as_mut() {
             rx.vq.kick();
@@ -1018,17 +985,9 @@ mod driver {
             set_channels: Some(vn_set_channels),
         };
         // SAFETY: `ops` callbacks match `VirtioNet`; `register_raw` drops `ctx` on failure.
-        let netdev = match unsafe {
-            NetDevRegistration::register_raw("eth%d", addr, Some(&dev_ref), false, ops)
-        } {
-            Ok(nd) => nd,
-            Err(e) => {
-                let _ = vdev.reset();
-                vdev.free_irq();
-                virtnet_del_vqs(&device);
-                return e;
-            }
-        };
+        let netdev =
+            unsafe { NetDevRegistration::register_raw("eth%d", addr, Some(dev), false, ops) }?;
+        undo.vdev = None;
 
         printkln!(
             "virtio-net: {} MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} {} link {}",
@@ -1047,15 +1006,38 @@ mod driver {
             if device.link_up() { "up" } else { "down" }
         );
         *netdev_slot.lock() = Some(netdev);
-        let boxed = Box::write(
-            slot,
-            VirtioNetBound {
-                netdev: netdev_slot,
-                device,
-            },
-        );
+        Ok(VirtioNetBound {
+            netdev: netdev_slot,
+            device,
+        })
+    }
+
+    /// # Safety
+    /// Virtio bus calls `probe` with live `dev` and `vdev`.
+    pub unsafe extern "C" fn vn_probe(
+        _ctx: *mut c_void,
+        dev: *const HkDevice,
+        vdev_raw: *const HkVirtioDev,
+        bound_out: *mut *mut c_void,
+    ) -> i32 {
+        let slot = match try_box(MaybeUninit::<VirtioNetBound>::uninit()) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        // SAFETY: `dev` is a live `Arc<Device>`.
+        let Some(dev_ref) = (unsafe { DeviceRef::from_borrowed_raw(dev) }) else {
+            return ENODEV;
+        };
+        // SAFETY: `vdev_raw` is a live `HkVirtioDev`.
+        let Some(vdev) = (unsafe { VirtioDevRef::from_borrowed_raw(vdev_raw) }) else {
+            return ENODEV;
+        };
+        let bound = match probe(&dev_ref, &vdev) {
+            Ok(b) => Box::write(slot, b),
+            Err(e) => return e,
+        };
         // SAFETY: `bound_out` is a valid writable output pointer.
-        unsafe { *bound_out = Box::into_raw(boxed).cast::<c_void>() };
+        unsafe { *bound_out = Box::into_raw(bound).cast::<c_void>() };
         0
     }
 
