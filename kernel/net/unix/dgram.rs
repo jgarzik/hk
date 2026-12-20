@@ -471,17 +471,15 @@ fn deliver(
     Ok(if flags & MSG_TRUNC != 0 { n } else { size })
 }
 
-/// A wakeup on the peer's `peer_wait` reached our `peer_wake` entry
-/// (Linux unix_dgram_peer_wake_relay): under that queue's lock, which
-/// unlinks the entry (it returns true); wake our pollers
-pub fn peer_wake_relay(e: &WaitEntry, _mode: WakeMode, key: usize) -> bool {
-    // SAFETY: `private` is the socket embedding `e` (UnixSock::new),
-    // alive while its entry is linked: its drop unlinks it first under
-    // this queue's lock, which the waker holds
-    let u = unsafe { &*(e.private as *const UnixSock) };
-    u.peer_wake_to.store(0, Ordering::Release);
-    u.sk.wq.wake_poll(key as u32);
-    true
+impl crate::sync::waitqueue::WaitHandler for UnixSock {
+    /// A wakeup on the peer's `peer_wait` reached our `peer_wake` entry
+    /// (Linux unix_dgram_peer_wake_relay): under that queue's lock, which
+    /// unlinks the entry (it returns true); wake our pollers
+    fn wake(&self, _e: &WaitEntry, _mode: WakeMode, key: usize) -> bool {
+        self.peer_wake_to.store(0, Ordering::Release);
+        self.sk.wq.wake_poll(key as u32);
+        true
+    }
 }
 
 /// Linux unix_dgram_peer_wake_connect: link our `peer_wake` once on

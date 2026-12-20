@@ -712,7 +712,7 @@ mod tests {
         let mut l = BioList::new();
         for _ in 0..2 {
             let mut b = bio(false);
-            b.end_io = Some(done);
+            b.end_io = Some(crate::block::blkdev::BioEndIo::from_fn(done));
             assert!(mq.get_rq(&mut b));
             l.push(b);
         }
@@ -772,7 +772,7 @@ mod tests {
         let mq = BlkMq::new(alloc::vec![Box::new(ops) as Box<dyn MqOps>]).unwrap();
         for _ in 0..2 {
             let mut b = bio(false);
-            b.end_io = Some(done);
+            b.end_io = Some(crate::block::blkdev::BioEndIo::from_fn(done));
             mq.submit(b);
         }
         // One started, one refused and waiting

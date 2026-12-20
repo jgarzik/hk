@@ -116,7 +116,7 @@ impl Drop for CtxRef {
 /// once the ring holds that many (`key`), or at any wakeup without a
 /// count (key 0: the context's end)
 fn aio_wake(e: &WaitEntry, mode: WakeMode, key: usize) -> bool {
-    if key != 0 && key < e.private {
+    if key != 0 && key < e.data() {
         return false;
     }
     // SAFETY: `e` is stack-pinned in `getevents` on the waiting task and

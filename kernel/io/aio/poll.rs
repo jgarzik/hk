@@ -42,18 +42,19 @@ pub struct AioRegs {
     reg: Option<(*const WaitQueue, Pin<Box<WaitEntry>>)>,
     /// What the queue lives in, besides the file (a signalfd's SigHand)
     owners: Vec<Arc<dyn core::any::Any + Send + Sync>>,
-    /// The request the entry wakes (its address)
-    me: usize,
+    /// The request the entry wakes
+    me: *const Kiocb,
     /// A second queue, or no memory for the entry
     error: Option<KernelError>,
 }
 
 // SAFETY: the queue pointer is followed only while the request holds
-// the queue's file or owner (`owners`), under `PollIocb.reg`
+// the queue's file or owner (`owners`), under `PollIocb.reg`, and `me`
+// points to the owning `Kiocb` kept alive while registered.
 unsafe impl Send for AioRegs {}
 
 impl AioRegs {
-    fn new(me: usize) -> Self {
+    fn new(me: *const Kiocb) -> Self {
         Self {
             reg: None,
             owners: Vec::new(),
@@ -69,7 +70,11 @@ impl AioRegs {
             self.error = Some(KernelError::InvalidArgument);
             return;
         }
-        let Ok(e) = try_box(WaitEntry::with_func(Some(aio_poll_wake), self.me)) else {
+        // SAFETY: `self.me` is the `Kiocb` owning this `PollIocb.reg`, which
+        // keeps itself alive via `PollIocb.me` until `reg.remove()` unlinks
+        // this entry.
+        let entry = unsafe { WaitEntry::for_handler::<Kiocb>(self.me) };
+        let Ok(e) = try_box(entry) else {
             self.error = Some(KernelError::OutOfMemory);
             return;
         };
@@ -124,7 +129,7 @@ impl PollIocb {
         let w = me.clone();
         Self {
             events,
-            reg: Mutex::new(AioRegs::new(Weak::as_ptr(me) as usize)),
+            reg: Mutex::new(AioRegs::new(Weak::as_ptr(me))),
             st: IrqSpinlock::new(PollSt::default()),
             me: crate::sync::spin::Mutex::new(None),
             work: arc_nofail(IrqSpinlock::new(Work::new(move || {
@@ -163,23 +168,21 @@ fn poll_of(k: &Kiocb) -> &PollIocb {
     }
 }
 
-/// A wakeup on the polled file's queue (Linux aio_poll_wake), under the
-/// queue's lock, possibly in an interrupt handler
-fn aio_poll_wake(e: &WaitEntry, _mode: WakeMode, key: usize) -> bool {
-    // SAFETY: `private` is the request whose `reg` holds this entry; the
-    // entry leaves the queue before the request completes, and the
-    // request keeps itself alive until then (`PollIocb.me`)
-    let k = unsafe { &*(e.private as *const Kiocb) };
-    let Op::Poll(p) = k.op() else {
-        return false;
-    };
-    // Keyed wakeups: only the events it waits for (Linux key_to_poll)
-    let mask = key as u32;
-    if mask != 0 && mask & p.events == 0 {
-        return false;
+impl crate::sync::waitqueue::WaitHandler for Kiocb {
+    /// A wakeup on the polled file's queue (Linux aio_poll_wake), under the
+    /// queue's lock, possibly in an interrupt handler
+    fn wake(&self, _e: &WaitEntry, _mode: WakeMode, key: usize) -> bool {
+        let Op::Poll(p) = self.op() else {
+            return false;
+        };
+        // Keyed wakeups: only the events it waits for (Linux key_to_poll)
+        let mask = key as u32;
+        if mask != 0 && mask & p.events == 0 {
+            return false;
+        }
+        p.schedule();
+        true
     }
-    p.schedule();
-    true
 }
 
 /// The poll work (Linux aio_poll_complete_work): poll again; not ready

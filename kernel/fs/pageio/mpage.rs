@@ -69,13 +69,11 @@ unsafe fn submit(
     run: &Run,
     blkbits: u32,
     op: BioOp,
-    end_io: fn(Box<Bio>),
-    private: usize,
+    end_io: crate::block::blkdev::BioEndIo,
 ) {
     let mut bio = Bio::new(op, run.first_block << (blkbits - SECTOR_SHIFT));
     bio.add_seg(phys, 0, run.blocks << blkbits);
     bio.end_io = Some(end_io);
-    bio.private = private;
     // SAFETY: the bio's page is locked for the I/O (contract above)
     unsafe { guard_bio_eod(&run.bdev, &mut bio) };
     submit_bio(&run.bdev, bio);
@@ -83,10 +81,14 @@ unsafe fn submit(
 
 /// I/O completion of a read (Linux mpage_read_end_io): the page's read
 /// ends, uptodate if it worked
-fn mpage_read_end_io(bio: Box<Bio>) {
-    let (phys, ok) = (bio.private as u64, bio.status.is_ok());
-    drop(bio);
-    folio_end_read(phys, ok);
+struct MpageReadEndIo;
+
+impl crate::block::blkdev::BioU64Cb for MpageReadEndIo {
+    fn complete(bio: Box<Bio>, phys: u64) {
+        let ok = bio.status.is_ok();
+        drop(bio);
+        folio_end_read(phys, ok);
+    }
 }
 
 /// Map the blocks of page `phys` below the size, without allocating
@@ -174,8 +176,7 @@ pub fn mpage_read_folio(inode: &Inode, phys: u64, get_block: GetBlock) {
                 &r,
                 blkbits,
                 BioOp::Read,
-                mpage_read_end_io,
-                phys as usize,
+                crate::block::blkdev::BioEndIo::from_u64::<MpageReadEndIo>(phys),
             )
         },
         // All holes
@@ -199,16 +200,17 @@ struct WriteIo {
 /// writeback ends, the error kept for the writer, which returns it to
 /// ->writepage's caller (that records it on the mapping: Linux
 /// mapping_set_error here)
-fn mpage_write_end_io(bio: Box<Bio>) {
-    // SAFETY: `submit`'s private is the writer's `WriteIo`, alive until
-    // the writeback ends below (`mpage_write_folio` waits for that)
-    let w = unsafe { &*(bio.private as *const WriteIo) };
-    if bio.status.is_err() {
-        w.failed.store(true, Ordering::Relaxed);
+struct MpageWriteEndIo;
+
+impl crate::block::blkdev::BioRefCb<WriteIo> for MpageWriteEndIo {
+    fn complete(bio: Box<Bio>, w: &WriteIo) {
+        if bio.status.is_err() {
+            w.failed.store(true, Ordering::Relaxed);
+        }
+        drop(bio);
+        let phys = w.phys;
+        folio_end_writeback(phys);
     }
-    drop(bio);
-    let phys = w.phys;
-    folio_end_writeback(phys);
 }
 
 /// The disk run of a page whose buffers are all mapped, dirty and
@@ -332,18 +334,12 @@ pub fn mpage_write_folio(inode: &Inode, phys: u64, get_block: GetBlock) -> Resul
     unsafe { clean_buffers(phys, run.blocks) };
     debug_assert!(!filemap::writeback(phys));
     folio_start_writeback(phys);
-    let private = core::ptr::from_ref(&w) as usize;
-    // SAFETY: the locked page (the caller's), kept locked across the
-    // wait below
+    // SAFETY: `w` lives on this stack frame until `folio_wait_writeback`
+    // returns, and `phys` stays locked across the wait.
     unsafe {
-        submit(
-            phys,
-            &run,
-            inode.blkbits(),
-            BioOp::Write,
-            mpage_write_end_io,
-            private,
-        )
+        let end_io =
+            crate::block::blkdev::BioEndIo::from_ref::<MpageWriteEndIo, WriteIo>(&raw const w);
+        submit(phys, &run, inode.blkbits(), BioOp::Write, end_io);
     };
     folio_wait_writeback(phys);
     if w.failed.load(Ordering::Relaxed) {

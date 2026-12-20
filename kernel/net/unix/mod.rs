@@ -558,7 +558,9 @@ impl UnixSock {
     fn new(net: NetRef, stype: i32) -> Result<Arc<Self>, KernelError> {
         let qlen = net.sysctl.unix_max_dgram_qlen.load(Ordering::Relaxed) as u32;
         let s = try_arc_cyclic(|me| Self {
-            peer_wake: WaitEntry::with_func(Some(dgram::peer_wake_relay), me.as_ptr() as usize),
+            // SAFETY: `peer_wake` is embedded inside `UnixSock`, whose `Drop`
+            // unlinks it under the peer's queue lock before deallocation.
+            peer_wake: unsafe { WaitEntry::for_handler::<Self>(me.as_ptr()) },
             sk: Sock::new(net, AF_UNIX, stype, 0),
             me: me.clone(),
             st: Mutex::new(None),

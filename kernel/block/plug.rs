@@ -340,10 +340,10 @@ mod tests {
         }
         let q = queue(1024, 32);
         let mut rq = bio(0, 1);
-        rq.end_io = Some(done);
+        rq.end_io = Some(crate::block::blkdev::BioEndIo::from_fn(done));
         for s in [8, 16] {
             let mut b = bio(s, 1);
-            b.end_io = Some(done);
+            b.end_io = Some(crate::block::blkdev::BioEndIo::from_fn(done));
             assert!(merge(&q, &mut rq, b).is_ok());
         }
         rq.status = Err(crate::util::error::KernelError::Io);
@@ -351,9 +351,9 @@ mod tests {
         assert_eq!(ENDED.load(Ordering::Relaxed), 3);
         // bio_io_error too (Linux blk_mq_end_request with an error)
         let mut rq = bio(0, 1);
-        rq.end_io = Some(done);
+        rq.end_io = Some(crate::block::blkdev::BioEndIo::from_fn(done));
         let mut b = bio(8, 1);
-        b.end_io = Some(done);
+        b.end_io = Some(crate::block::blkdev::BioEndIo::from_fn(done));
         assert!(merge(&q, &mut rq, b).is_ok());
         crate::block::blkdev::bio_io_error(rq, crate::util::error::KernelError::Io);
         assert_eq!(ENDED.load(Ordering::Relaxed), 5);

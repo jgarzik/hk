@@ -45,14 +45,13 @@ use crate::mm::gup::{PageSeg, PinnedPages};
 use crate::mm::page::zero_frame_racy;
 use crate::sync::completion::Completion;
 use crate::util::error::KernelError;
-use crate::util::kalloc::try_box as box_try;
 use crate::util::kmem::KVec;
 use crate::util::seg::{step_back, trim_tail};
 use crate::util::smallvec::SmallVec;
 
 use super::blkdev::{
-    Bio, BioFlags, BioOp, BioSeg, BioSegs, BlockDevice, EndIo, QueueLimits, SECTOR_SHIFT,
-    submit_bio,
+    Bio, BioArcCb, BioEndIo, BioFlags, BioOp, BioRefCb, BioSeg, BioSegs, BlockDevice, QueueLimits,
+    SECTOR_SHIFT, submit_bio,
 };
 
 /// Most pages one bio carries (Linux BIO_MAX_VECS)
@@ -410,7 +409,7 @@ impl<'a> Dio<'a> {
                 return Err(KernelError::WouldBlock);
             }
             bio.flags = self.bflags;
-            (bio.end_io, bio.private) = w.get();
+            bio.end_io = Some(w.get());
             submit_bio(self.b, bio);
             at.advance(map, n);
             sent += n;
@@ -422,9 +421,8 @@ impl<'a> Dio<'a> {
 /// What the bios of one I/O count down, synchronous (`DioWait`) or not
 /// (`AsyncWait`)
 trait BioCount {
-    /// A bio is about to be submitted: the end_io and private word that
-    /// count it down
-    fn get(&self) -> (Option<EndIo>, usize);
+    /// A bio is about to be submitted: the typed completion that counts it down
+    fn get(&self) -> BioEndIo;
     /// Keep `e` if it is the first error
     fn fail(&self, e: KernelError);
 }
@@ -440,10 +438,26 @@ struct DioWait {
     done: Completion,
 }
 
+struct DioEndIo;
+
+impl BioRefCb<DioWait> for DioEndIo {
+    /// end_io of a direct I/O's bios (hardirq for virtio-blk: atomics, the
+    /// heap and `Completion::complete` only)
+    fn complete(bio: Box<Bio>, w: &DioWait) {
+        if let Err(e) = bio.status {
+            w.fail(e);
+        }
+        drop(bio);
+        w.put();
+    }
+}
+
 impl BioCount for DioWait {
-    fn get(&self) -> (Option<EndIo>, usize) {
+    fn get(&self) -> BioEndIo {
         self.left.fetch_add(1, Ordering::Relaxed);
-        (Some(dio_endio), core::ptr::from_ref(self) as usize)
+        // SAFETY: `self` lives on the submitter's stack until `finish()`
+        // observes `left` reaching 0 via `DioEndIo`.
+        unsafe { BioEndIo::from_ref::<DioEndIo, DioWait>(self) }
     }
 
     fn fail(&self, e: KernelError) {
@@ -483,19 +497,6 @@ impl DioWait {
     }
 }
 
-/// end_io of a direct I/O's bios (hardirq for virtio-blk: atomics, the
-/// heap and `Completion::complete` only)
-fn dio_endio(bio: Box<Bio>) {
-    // SAFETY: `send` set `private` to the I/O's DioWait, which stays on
-    // the submitter's stack until `finish` sees this bio's `put`
-    let w = unsafe { &*(bio.private as *const DioWait) };
-    if let Err(e) = bio.status {
-        w.fail(e);
-    }
-    drop(bio);
-    w.put();
-}
-
 // ============================================================================
 // Asynchronous direct I/O (Linux __blkdev_direct_IO_async, and
 // __blkdev_direct_IO with an async kiocb)
@@ -520,20 +521,31 @@ pub unsafe trait AsyncIo: Send + Sync {
 }
 
 /// What the bios of one asynchronous I/O count down (Linux struct
-/// blkdev_dio of an async kiocb): on the heap, freed by the last end
+/// blkdev_dio of an async kiocb): `Arc`-owned, completed when the last
+/// reference drops via [`async_put`].
 struct AsyncWait {
-    /// Bios in flight, plus one the submitter holds until it is done
-    left: AtomicU32,
     err: AtomicI32,
-    /// Bytes the bios carry (set before the submitter's count goes)
+    /// Bytes the bios carry (set before the submitter's reference goes)
     bytes: AtomicUsize,
     io: Arc<dyn AsyncIo>,
 }
 
-impl BioCount for AsyncWait {
-    fn get(&self) -> (Option<EndIo>, usize) {
-        self.left.fetch_add(1, Ordering::Relaxed);
-        (Some(async_endio), core::ptr::from_ref(self) as usize)
+struct AsyncEndIo;
+
+impl BioArcCb<AsyncWait> for AsyncEndIo {
+    /// end_io of an asynchronous I/O's bios (hardirq for virtio-blk)
+    fn complete(bio: Box<Bio>, w: Arc<AsyncWait>) {
+        if let Err(e) = bio.status {
+            w.fail(e);
+        }
+        drop(bio);
+        async_put(w);
+    }
+}
+
+impl BioCount for Arc<AsyncWait> {
+    fn get(&self) -> BioEndIo {
+        BioEndIo::from_arc::<AsyncEndIo, AsyncWait>(self.clone())
     }
 
     fn fail(&self, e: KernelError) {
@@ -543,40 +555,17 @@ impl BioCount for AsyncWait {
     }
 }
 
-/// Drop one count of the AsyncWait at `p`; the last ends the I/O
-/// (`AsyncIo::complete`) and frees it
-///
-/// # Safety
-/// `p` came from `Box::into_raw` in `submit_async` and the caller holds
-/// one of its counts, given up here.
-unsafe fn async_put(p: *const AsyncWait) {
-    // SAFETY: live while the caller holds a count (the contract)
-    let w = unsafe { &*p };
-    if w.left.fetch_sub(1, Ordering::AcqRel) != 1 {
+/// Release one reference to `AsyncWait`; the last ends the I/O
+/// (`AsyncIo::complete`) and frees it.
+fn async_put(w: Arc<AsyncWait>) {
+    let Some(w) = Arc::into_inner(w) else {
         return;
-    }
-    // SAFETY: the last count: nothing else uses it; from Box::into_raw
-    let w = unsafe { Box::from_raw(p.cast_mut()) };
+    };
     let res = match w.err.load(Ordering::Acquire) {
         0 => Ok(w.bytes.load(Ordering::Relaxed)),
         e => Err(KernelError::from_errno(e).unwrap_or(KernelError::Io)),
     };
-    let AsyncWait { io, .. } = *w;
-    io.complete(res);
-}
-
-/// end_io of an asynchronous I/O's bios (hardirq for virtio-blk)
-fn async_endio(bio: Box<Bio>) {
-    let p = bio.private as *const AsyncWait;
-    // SAFETY: `submit_async` set `private` to the I/O's AsyncWait and
-    // took a count for this bio, which this end gives up
-    let w = unsafe { &*p };
-    if let Err(e) = bio.status {
-        w.fail(e);
-    }
-    drop(bio);
-    // SAFETY: as above: this bio's count
-    unsafe { async_put(p) };
+    w.io.complete(res);
 }
 
 /// The pieces' memory is aligned to `mask` + 1 (Linux: every iovec's
@@ -649,27 +638,17 @@ pub fn submit_async_map(
         io.segs()
     };
     let d = Dio::new_rw(b, write, flags);
-    let w = Box::into_raw(box_try(AsyncWait {
-        left: AtomicU32::new(1),
+    let w = crate::util::kalloc::try_arc(AsyncWait {
         err: AtomicI32::new(0),
         bytes: AtomicUsize::new(0),
         io: io.clone(),
-    })?);
-    // SAFETY: live until the submitter's count goes, below
-    let wr = unsafe { &*w };
-    let r = super::plug::blk_plug(|| d.send(segs, map, &mut MapPos::default(), wr));
+    })?;
+    let r = super::plug::blk_plug(|| d.send(segs, map, &mut MapPos::default(), &w));
     match r {
-        Err(e) => {
-            // Nothing sent: ours alone
-            // SAFETY: from Box::into_raw above, no bio holds it
-            drop(unsafe { Box::from_raw(w) });
-            Err(e)
-        }
+        Err(e) => Err(e),
         Ok(n) => {
-            // SAFETY: live: the submitter's count is still held
-            unsafe { &*w }.bytes.store(n, Ordering::Relaxed);
-            // SAFETY: the submitter's count, given up
-            unsafe { async_put(w) };
+            w.bytes.store(n, Ordering::Relaxed);
+            async_put(w);
             Ok(())
         }
     }

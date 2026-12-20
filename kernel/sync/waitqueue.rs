@@ -94,6 +94,12 @@ pub const WQ_ONCE: u8 = 4;
 /// queue lock with the wake mode and key; true if it woke its waiter
 pub type WakeFn = fn(&WaitEntry, WakeMode, usize) -> bool;
 
+/// Typed wakeup handler borrowing `&Self` from a [`WaitEntry`] created with
+/// [`WaitEntry::for_handler`].
+pub trait WaitHandler: Sync + Sized + 'static {
+    fn wake(&self, e: &WaitEntry, mode: WakeMode, key: usize) -> bool;
+}
+
 /// A task's registration on one wait queue (Linux `wait_queue_entry`)
 ///
 /// Pin it (on the stack: `pin!(WaitEntry::new())`) before linking it.
@@ -111,8 +117,9 @@ pub struct WaitEntry {
     flags: core::cell::Cell<u8>,
     /// Called by wakers instead of waking `task`
     func: Option<WakeFn>,
-    /// The wake function's data
-    pub private: usize,
+    /// The wake function's opaque data (either plain numeric data for
+    /// [`WaitEntry::with_func`] or a typed `*const T` for [`WaitEntry::for_handler`]).
+    data: usize,
     /// The queue it is on (null: none); written under that queue's lock
     wq: AtomicPtr<WaitQueue>,
     _pin: PhantomPinned,
@@ -133,17 +140,38 @@ impl WaitEntry {
         Self::with_func(None, 0)
     }
 
-    /// An entry whose wakeups call `func` (with `private` as its data)
-    pub fn with_func(func: Option<WakeFn>, private: usize) -> Self {
+    /// An entry whose wakeups call `func` with plain numeric `data`
+    pub fn with_func(func: Option<WakeFn>, data: usize) -> Self {
         Self {
             link: Link::new(),
             task: &raw const *current(),
             flags: core::cell::Cell::new(0),
             func,
-            private,
+            data,
             wq: AtomicPtr::new(core::ptr::null_mut()),
             _pin: PhantomPinned,
         }
+    }
+
+    /// An entry whose wakeups invoke `<T as WaitHandler>::wake` on `owner`.
+    ///
+    /// # Safety
+    /// `owner` must remain valid and immutable for `&T` for as long as this
+    /// `WaitEntry` can be linked on any `WaitQueue`.
+    pub unsafe fn for_handler<T: WaitHandler>(owner: *const T) -> Self {
+        fn trampoline<T: WaitHandler>(e: &WaitEntry, mode: WakeMode, key: usize) -> bool {
+            // SAFETY: caller of `for_handler` guarantees `e.data` points to a
+            // live `T` while this entry is linked on a `WaitQueue`.
+            let owner = unsafe { &*(e.data as *const T) };
+            owner.wake(e, mode, key)
+        }
+        Self::with_func(Some(trampoline::<T>), owner.addr())
+    }
+
+    /// Plain numeric data passed to [`WaitEntry::with_func`].
+    #[inline]
+    pub fn data(&self) -> usize {
+        self.data
     }
 
     /// The waiting task

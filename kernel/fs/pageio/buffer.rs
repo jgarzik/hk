@@ -556,8 +556,8 @@ pub(crate) fn folio_wait_writeback(phys: u64) {
 // Bio submission and completion (Linux bh_submit, bh_end_*)
 // ============================================================================
 
-/// What a buffer's bio ends with: called in its completion (hardirq)
-type BhEndIo = fn(Box<Bio>);
+/// Buffer completion handler type (Linux `bh_end_io_t`).
+pub trait BhEndIo: crate::block::blkdev::BioRefCb<BufferHead> {}
 
 /// Cut a bio that runs past the end of its device to the device's end
 /// (Linux guard_bio_eod, bio_truncate): a read's part past it zeroed
@@ -585,10 +585,10 @@ pub(crate) unsafe fn guard_bio_eod(bdev: &BlockDevice, bio: &mut Bio) {
 }
 
 /// Start I/O on the locked, mapped buffer (Linux __bh_submit): its
-/// block in one bio, `end_io` called in the completion. The device is
+/// block in one bio, `C::complete` called in the completion. The device is
 /// the caller's to keep until then (a mounted filesystem's, or one the
 /// caller holds while it waits).
-pub fn bh_submit(bh: &BufferHead, op: BioOp, end_io: BhEndIo) {
+pub fn bh_submit<C: BhEndIo>(bh: &BufferHead, op: BioOp) {
     assert!(
         bh.locked() && bh.mapped(),
         "bh_submit: unlocked or unmapped buffer"
@@ -600,8 +600,9 @@ pub fn bh_submit(bh: &BufferHead, op: BioOp, end_io: BhEndIo) {
     let sector = bh.blocknr().wrapping_mul(bh.size() as u64 >> SECTOR_SHIFT);
     let mut bio = Bio::new(op, sector);
     bio.add_seg(bh.folio(), bh.offset(), bh.size());
-    bio.end_io = Some(end_io);
-    bio.private = core::ptr::from_ref(bh).addr();
+    // SAFETY: `bh` is locked (checked above), so it stays alive until `C`
+    // unlocks it on completion.
+    bio.end_io = Some(unsafe { crate::block::blkdev::BioEndIo::from_ref::<C, BufferHead>(bh) });
     // A removed device's buffer fails (Linux: the dead disk's bio ends
     // with an error)
     let Some(bdev) = bh.bdev() else {
@@ -610,17 +611,6 @@ pub fn bh_submit(bh: &BufferHead, op: BioOp, end_io: BhEndIo) {
     // SAFETY: the bio carries the locked buffer `bh`, on its page
     unsafe { guard_bio_eod(&bdev, &mut bio) };
     submit_bio(&bdev, bio);
-}
-
-/// The buffer a `bh_submit` bio carried, and whether it worked (Linux
-/// bio_endio_bh); the bio is freed
-fn bio_endio_bh<'a>(bio: Box<Bio>) -> (&'a BufferHead, bool) {
-    let ok = bio.status.is_ok();
-    let p = bio.private as *const BufferHead;
-    drop(bio);
-    // SAFETY: `bh_submit` put the locked buffer there; a locked buffer
-    // is busy, so alive until the end handler unlocks it
-    (unsafe { &*p }, ok)
 }
 
 /// "Buffer I/O error on dev ..." (Linux buffer_io_error), rate
@@ -666,22 +656,36 @@ pub fn end_buffer_read_sync(bh: &BufferHead, uptodate: bool) {
 }
 
 /// End of a read (Linux bh_end_read)
-fn bh_end_read(bio: Box<Bio>) {
-    let (bh, ok) = bio_endio_bh(bio);
-    end_buffer_read_sync(bh, ok);
+struct BhEndRead;
+
+impl BhEndIo for BhEndRead {}
+
+impl crate::block::blkdev::BioRefCb<BufferHead> for BhEndRead {
+    fn complete(bio: Box<Bio>, bh: &BufferHead) {
+        let ok = bio.status.is_ok();
+        drop(bio);
+        end_buffer_read_sync(bh, ok);
+    }
 }
 
 /// End of a write (Linux bh_end_write)
-fn bh_end_write(bio: Box<Bio>) {
-    let (bh, ok) = bio_endio_bh(bio);
-    if ok {
-        bh.set_uptodate();
-    } else {
-        buffer_io_error(bh, ", lost sync page write");
-        mark_buffer_write_io_error(bh);
-        bh.clear_uptodate();
+struct BhEndWrite;
+
+impl BhEndIo for BhEndWrite {}
+
+impl crate::block::blkdev::BioRefCb<BufferHead> for BhEndWrite {
+    fn complete(bio: Box<Bio>, bh: &BufferHead) {
+        let ok = bio.status.is_ok();
+        drop(bio);
+        if ok {
+            bh.set_uptodate();
+        } else {
+            buffer_io_error(bh, ", lost sync page write");
+            mark_buffer_write_io_error(bh);
+            bh.clear_uptodate();
+        }
+        unlock_buffer(bh);
     }
-    unlock_buffer(bh);
 }
 
 /// End of one of a page's async reads (Linux end_buffer_async_read):
@@ -731,15 +735,33 @@ fn end_buffer_async_read(bh: &BufferHead, uptodate: bool) {
 
 /// Completion of `block_read_full_folio`'s reads (Linux
 /// bh_end_async_read)
-fn bh_end_async_read(bio: Box<Bio>) {
-    let (bh, ok) = bio_endio_bh(bio);
-    end_buffer_async_read(bh, ok);
+struct BhEndAsyncRead;
+
+impl BhEndIo for BhEndAsyncRead {}
+
+impl crate::block::blkdev::BioRefCb<BufferHead> for BhEndAsyncRead {
+    fn complete(bio: Box<Bio>, bh: &BufferHead) {
+        let ok = bio.status.is_ok();
+        drop(bio);
+        end_buffer_async_read(bh, ok);
+    }
 }
 
 /// Completion of a page's async writes (Linux bh_end_async_write): the
 /// last one ends the page's writeback
-fn bh_end_async_write(bio: Box<Bio>) {
-    let (bh, ok) = bio_endio_bh(bio);
+struct BhEndAsyncWrite;
+
+impl BhEndIo for BhEndAsyncWrite {}
+
+impl crate::block::blkdev::BioRefCb<BufferHead> for BhEndAsyncWrite {
+    fn complete(bio: Box<Bio>, bh: &BufferHead) {
+        let ok = bio.status.is_ok();
+        drop(bio);
+        end_buffer_async_write(bh, ok);
+    }
+}
+
+fn end_buffer_async_write(bh: &BufferHead, ok: bool) {
     debug_assert!(bh.test(BH_ASYNC_WRITE));
     let folio = bh.folio();
     if ok {
@@ -1192,7 +1214,7 @@ pub fn bdev_getblk(bdev: &Arc<BlockDevice>, block: u64, size: usize) -> Result<B
 /// (EIO if it failed)
 pub fn bh_read_locked(bh: &BufferHead, wait: bool) -> Result<(), KernelError> {
     assert!(bh.locked());
-    bh_submit(bh, BioOp::Read, bh_end_read);
+    bh_submit::<BhEndRead>(bh, BioOp::Read);
     if wait {
         wait_on_buffer(bh);
         if !bh.uptodate() {
@@ -1227,7 +1249,7 @@ fn bread_slow(bh: BhRef) -> Result<BhRef, KernelError> {
         unlock_buffer(&bh);
         return Ok(bh);
     }
-    bh_submit(&bh, BioOp::Read, bh_end_read);
+    bh_submit::<BhEndRead>(&bh, BioOp::Read);
     wait_on_buffer(&bh);
     if bh.uptodate() {
         Ok(bh)
@@ -1353,7 +1375,7 @@ pub fn write_dirty_buffer(bh: &BufferHead) {
         unlock_buffer(bh);
         return;
     }
-    bh_submit(bh, BioOp::Write, bh_end_write);
+    bh_submit::<BhEndWrite>(bh, BioOp::Write);
 }
 
 /// Write the buffer if dirty and wait (Linux __sync_dirty_buffer,
@@ -1369,7 +1391,7 @@ pub fn sync_dirty_buffer(bh: &BhRef) -> Result<(), KernelError> {
         unlock_buffer(bh);
         return Err(KernelError::Io);
     }
-    bh_submit(bh, BioOp::Write, bh_end_write);
+    bh_submit::<BhEndWrite>(bh, BioOp::Write);
     wait_on_buffer(bh);
     if !bh.uptodate() {
         return Err(KernelError::Io);
@@ -1566,12 +1588,12 @@ pub fn block_read_full_folio(inode: &Inode, phys: u64, get_block: GetBlock) {
         // the page lock keeps new async reads out meanwhile
         bh.set(BH_ASYNC_READ);
         if let Some(p) = prev {
-            bh_submit(p, BioOp::Read, bh_end_async_read);
+            bh_submit::<BhEndAsyncRead>(p, BioOp::Read);
         }
         prev = Some(bh);
     }
     match prev {
-        Some(p) => bh_submit(p, BioOp::Read, bh_end_async_read),
+        Some(p) => bh_submit::<BhEndAsyncRead>(p, BioOp::Read),
         // Every buffer uptodate, or get_block failed: no completion will
         // end the read
         None => folio_end_read(phys, !page_error),
@@ -1637,7 +1659,7 @@ pub fn block_write_full_folio_locked(
     for &p in &sent[..nr] {
         // SAFETY: a buffer of the locked page's ring (the page stays
         // locked here, so the ring stays)
-        bh_submit(unsafe { &*p }, BioOp::Write, bh_end_async_write);
+        bh_submit::<BhEndAsyncWrite>(unsafe { &*p }, BioOp::Write);
     }
     if nr == 0 {
         // The page was dirty but its buffers clean: written by hand

@@ -134,7 +134,9 @@ impl EpRegs {
         if self.failed || self.entries.iter().any(|(q, _)| core::ptr::eq(*q, wq)) {
             return;
         }
-        let func = WaitEntry::with_func(Some(ep_poll_callback), self.item as usize);
+        // SAFETY: `self.item` lives in the epoll item map and `unregister()`
+        // removes all `regs` entries before the item is dropped.
+        let func = unsafe { WaitEntry::for_handler::<EpItem>(self.item) };
         let room = crate::util::kmem::try_reserve(&mut self.entries, 1);
         let Ok(e) = room.and_then(|()| crate::util::kalloc::try_box(func)) else {
             self.failed = true;
@@ -224,44 +226,44 @@ impl EpItem {
     }
 }
 
-/// A wakeup on one of an item's queues (Linux ep_poll_callback): under
-/// that queue's lock, possibly in an interrupt; queues the item and
-/// wakes the epoll's waiters
-fn ep_poll_callback(e: &WaitEntry, _mode: WakeMode, key: usize) -> bool {
-    // SAFETY: the entry lives in its item's `regs` and is unregistered
-    // before the item goes; the epoll outlives its registered entries
-    let item = unsafe { &*(e.private as *const EpItem) };
-    // SAFETY: as above: the epoll unregisters its items before it goes
-    let ep = unsafe { &*item.ep_raw };
-    let events = item.events.load(Ordering::Acquire);
-    // A wakeup that names its events and none this item waits for is
-    // not one (Linux: pollflags && !(pollflags & epi->event.events))
-    if item.dead.load(Ordering::Acquire)
-        || events & !EP_PRIVATE_BITS == 0
-        || (key != 0 && key as u32 & events == 0)
-    {
-        return false;
-    }
-    let queued = {
-        let mut rdl = ep.lock.lock();
-        if item.rdlink.is_linked() {
-            false
-        } else {
-            // SAFETY: the item is alive while its entries are registered
-            // (the map's Arc goes only after they are removed)
-            let arc = unsafe {
-                Arc::increment_strong_count(item);
-                Arc::from_raw(item)
-            };
-            rdl.push_back(arc);
-            true
+impl crate::sync::waitqueue::WaitHandler for EpItem {
+    /// A wakeup on one of an item's queues (Linux ep_poll_callback): under
+    /// that queue's lock, possibly in an interrupt; queues the item and
+    /// wakes the epoll's waiters
+    fn wake(&self, _e: &WaitEntry, _mode: WakeMode, key: usize) -> bool {
+        let item = self;
+        // SAFETY: the epoll unregisters its items before it goes
+        let ep = unsafe { &*item.ep_raw };
+        let events = item.events.load(Ordering::Acquire);
+        // A wakeup that names its events and none this item waits for is
+        // not one (Linux: pollflags && !(pollflags & epi->event.events))
+        if item.dead.load(Ordering::Acquire)
+            || events & !EP_PRIVATE_BITS == 0
+            || (key != 0 && key as u32 & events == 0)
+        {
+            return false;
         }
-    };
-    if queued {
-        ep.wq.wake_all();
-        ep.poll_wq.wake_poll(u32::from(POLLIN));
+        let queued = {
+            let mut rdl = ep.lock.lock();
+            if item.rdlink.is_linked() {
+                false
+            } else {
+                // SAFETY: the item is alive while its entries are registered
+                // (the map's Arc goes only after they are removed)
+                let arc = unsafe {
+                    Arc::increment_strong_count(item);
+                    Arc::from_raw(item)
+                };
+                rdl.push_back(arc);
+                true
+            }
+        };
+        if queued {
+            ep.wq.wake_all();
+            ep.poll_wq.wake_poll(u32::from(POLLIN));
+        }
+        true
     }
-    true
 }
 
 // ============================================================================
