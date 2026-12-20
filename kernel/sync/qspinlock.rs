@@ -325,16 +325,24 @@ impl QSpinLock {
         let (nodes, cpu) = this_nodes();
         let head = &nodes[0];
         // This CPU's nesting level: only it (and its nested contexts,
-        // which restore it) changes the count
+        // which restore it) changes the count. Compiler barriers keep
+        // node init and lock handoff inside the count increment/decrement
+        // so an IRQ taking a nested lock cannot reuse this slot early
+        // (Linux barrier() in queued_spin_lock_slowpath).
         let idx = head.count.load(Ordering::Relaxed);
         head.count.store(idx + 1, Ordering::Relaxed);
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        let release_slot = |head: &QNode, idx: u32| {
+            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+            head.count.store(idx, Ordering::Relaxed);
+        };
         if idx as usize >= MAX_NODES {
             // Nested past the nodes (Linux lock_no_node): spin on trylock
             let mut spins = 0u32;
             while !self.try_lock() {
                 spin_wait(&mut spins);
             }
-            head.count.store(idx, Ordering::Relaxed);
+            release_slot(head, idx);
             return;
         }
         let tail = encode_tail(cpu, idx);
@@ -344,7 +352,7 @@ impl QSpinLock {
 
         // The node set up may have taken a while: try once more
         if self.try_lock() {
-            head.count.store(idx, Ordering::Relaxed);
+            release_slot(head, idx);
             return;
         }
         // Linux smp_wmb(): the node's fields before its publication
@@ -376,7 +384,7 @@ impl QSpinLock {
                 .compare_exchange(val, LOCKED_VAL, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
         {
-            head.count.store(idx, Ordering::Relaxed);
+            release_slot(head, idx);
             return;
         }
         // Others queued behind: take the lock, then hand the head on
@@ -397,7 +405,7 @@ impl QSpinLock {
         let n = unsafe { &*next };
         // Linux arch_mcs_spin_unlock_contended: smp_store_release
         n.locked.store(1, Ordering::Release);
-        head.count.store(idx, Ordering::Relaxed);
+        release_slot(head, idx);
     }
 }
 
