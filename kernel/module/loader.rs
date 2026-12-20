@@ -317,13 +317,26 @@ pub fn load_module(elf_bytes: &[u8], uargs: &str, flags: u32) -> Result<(), Kern
     drop(lock);
 
     let tid = crate::task::percpu::current_tid();
-    let _ = kmem::grow_locked(
+    if let Err(e) = kmem::grow_locked(
         || LOADING.lock(),
         |g| &mut **g,
         |mut l| {
             l.push((tid, m.clone()));
         },
-    );
+    ) {
+        // Never run `init_fn` unpinned (`current_loading_module() == None`):
+        // roll back module registration and fail `load_module` with ENOMEM.
+        let _lock = MODULE_MUTEX.lock();
+        m.state.store(STATE_GOING, Ordering::SeqCst);
+        remove_sysfs(&m);
+        {
+            let mut list = MODULES.write();
+            if let Some(pos) = list.iter().position(|x| Arc::ptr_eq(x, &m)) {
+                list.remove(pos);
+            }
+        }
+        return Err(e);
+    }
     let init_rc = match init_fn {
         Some(f) => f(),
         None => 0,
@@ -346,6 +359,11 @@ pub fn load_module(elf_bytes: &[u8], uargs: &str, flags: u32) -> Result<(), Kern
             }
         }
         drop(lock);
+        // Wait for any transient `ModuleRef` taken during failed `init()` to
+        // settle so `ModMemory` teardown happens here in thread context.
+        while m.refcnt.load(Ordering::Acquire) > 0 || Arc::strong_count(&m) > 1 {
+            crate::task::percpu::yield_now();
+        }
         // Dropping `m` releases all `ModuleRef`s in `m.deps` and frees `ModMemory`.
         return Err(KernelError::from_errno(init_rc.unsigned_abs() as i32)
             .unwrap_or(KernelError::InvalidArgument));
@@ -411,6 +429,13 @@ pub fn delete_module(name: &str, _flags: u32) -> Result<(), KernelError> {
         }
     }
     drop(lock);
+    // Wait until every in-flight `ModuleRef::drop` (which decrements `refcnt`
+    // before dropping its `Arc<Module>`) releases its `Arc`, guaranteeing
+    // `delete_module` itself performs the final `ModMemory::drop` + TLB
+    // shootdown in sleepable thread context.
+    while Arc::strong_count(&m) > 1 {
+        crate::task::percpu::yield_now();
+    }
     // Dropping `m` here drops `m.deps` (releasing dependency refcnts and Arcs)
     // and drops `ModMemory`, unmapping and freeing all regions.
     Ok(())

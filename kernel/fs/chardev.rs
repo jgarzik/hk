@@ -151,6 +151,13 @@ pub trait CharDevice: Send + Sync {
         Ok(())
     }
 
+    /// Bind this exact `Arc<dyn CharDevice>` to `file` during `open()` right
+    /// after pinning `owner()` into `file.mod_ref`, before `f_op.open()`
+    /// runs (avoids a second registry lookup that could race module reuse).
+    fn prepare_file(self: Arc<Self>, _file: &File) -> Result<(), KernelError> {
+        Ok(())
+    }
+
     /// Last close of `file` (Linux f_op->release)
     fn release(&self, _file: &File) {}
 

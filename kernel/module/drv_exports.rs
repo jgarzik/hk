@@ -2995,25 +2995,20 @@ impl FileOps for ModCharFileOps {
     }
 
     fn open(&self, file: &File) -> Result<(), KernelError> {
-        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-        let cdev_dyn = chardev::get_chardev(inode.rdev).ok_or(KernelError::NoDeviceOrAddress)?;
-        // Downcast via `owner_mod_cdev` — look up in our typed map or store directly.
-        // We keep a parallel typed lookup via `MOD_CHARDEVS`? Even cleaner: check
-        // `fops` doesn't need downcast if `open` uses `MOD_CHARDEVS` keyed by `DevId`!
-        let _ = cdev_dyn;
-        let cdev = MOD_CHARDEVS
-            .read()
-            .get(&inode.rdev)
-            .cloned()
+        // Bound directly by `ModCharDev::prepare_file` from the exact
+        // `CharDevice` whose module `open.rs` pinned into `file.mod_ref`
+        // (no second `MOD_CHARDEVS` lookup that could race `(major, minor)` reuse).
+        let state = file
+            .private_arc::<ModCharFile>()
             .ok_or(KernelError::NoDeviceOrAddress)?;
-        let state = try_arc(ModCharFile {
-            cdev: cdev.clone(),
-            priv_ptr: AtomicPtr::new(core::ptr::null_mut()),
-        })?;
-        file.private.call_once(|| state);
-        if let Some(open_fn) = cdev.ops.open {
+        if let Some(open_fn) = state.cdev.ops.open {
             // SAFETY: `file` is valid for the duration of `open_fn`.
-            let rc = unsafe { open_fn(cdev.ops.ctx, core::ptr::from_ref(file).cast::<HkFile>()) };
+            let rc = unsafe {
+                open_fn(
+                    state.cdev.ops.ctx,
+                    core::ptr::from_ref(file).cast::<HkFile>(),
+                )
+            };
             if rc != 0 {
                 return Err(errno_to_err(rc));
             }
@@ -3207,6 +3202,15 @@ impl CharDevice for ModCharDev {
         self.owner.clone()
     }
 
+    fn prepare_file(self: Arc<Self>, file: &File) -> Result<(), KernelError> {
+        let state = try_arc(ModCharFile {
+            cdev: self,
+            priv_ptr: AtomicPtr::new(core::ptr::null_mut()),
+        })?;
+        file.private.call_once(|| state);
+        Ok(())
+    }
+
     fn read(&self, _file: &File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {
         Err(KernelError::OperationNotSupported)
     }
@@ -3264,7 +3268,8 @@ pub unsafe extern "C" fn hk_register_chardev(
         map.insert(devt, cdev.clone());
     }
     if let Err(e) = chardev::register_chardev(devt, cdev) {
-        MOD_CHARDEVS.write().remove(&devt);
+        let removed = MOD_CHARDEVS.write().remove(&devt);
+        drop(removed);
         return e.to_errno_neg();
     }
     0
@@ -3275,7 +3280,8 @@ export_symbol!(hk_register_chardev);
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_unregister_chardev(major: u16, minor: u16) {
     let devt = DevId::new(major, minor);
-    MOD_CHARDEVS.write().remove(&devt);
+    let removed = MOD_CHARDEVS.write().remove(&devt);
+    drop(removed);
     chardev::unregister_chardev(devt);
 }
 export_symbol!(hk_unregister_chardev);

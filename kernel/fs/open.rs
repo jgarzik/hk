@@ -571,6 +571,7 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
 
     // Get the file operations based on inode type
     let mut mod_ref: Option<crate::module::ModuleRef> = None;
+    let mut bound_cdev: Option<alloc::sync::Arc<dyn crate::fs::chardev::CharDevice>> = None;
     let f_op: &'static dyn super::FileOps = if inode.mode().is_blkdev() {
         &super::BLOCK_FILE_OPS
     } else if inode.mode().is_fifo() {
@@ -581,9 +582,12 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
             mod_ref =
                 Some(crate::module::try_module_get(&m).ok_or(KernelError::NoDeviceOrAddress)?);
         }
-        cdev.as_ref()
+        let ops = cdev
+            .as_ref()
             .and_then(|d| d.fops())
-            .unwrap_or(&super::CHAR_FILE_OPS)
+            .unwrap_or(&super::CHAR_FILE_OPS);
+        bound_cdev = cdev;
+        ops
     } else {
         dentry
             .superblock()
@@ -593,6 +597,9 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
 
     File::try_alloc_with(dentry, Some(path.mnt.clone()), flags, f_op, |file| {
         file.mod_ref = mod_ref;
+        if let Some(cdev) = bound_cdev {
+            cdev.prepare_file(file)?;
+        }
         if flags & O_ACCMODE != O_RDONLY {
             file.write_access = w;
             file.i_write = iw;
