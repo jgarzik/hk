@@ -35,7 +35,7 @@ use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering, Ordering::Rel
 
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
-use crate::net::inet::devconf::ci;
+use crate::net::inet::devconf::{self, ci};
 use crate::net::inet::fib::{self, RouteType};
 use crate::net::inet::netconf;
 use crate::net::ipv4::Ipv4Addr;
@@ -506,6 +506,70 @@ pub fn inet_addr_onlink(dev: &NetDevice, a: Ipv4Addr, b: Ipv4Addr) -> bool {
         .any(|ifa| ifa.matches(a) && (b.is_unspecified() || ifa.matches(b)))
 }
 
+/// Our address `local` (0: any) of scope `scope` or wider, on `dev` (None:
+/// on any device) with `dst`, unless that is 0, in its subnet (Linux
+/// inet_confirm_addr)
+pub fn inet_confirm_addr(
+    net: &NetNamespace,
+    dev: Option<&NetDevice>,
+    dst: Ipv4Addr,
+    local: Ipv4Addr,
+    scope: u8,
+) -> Option<Ipv4Addr> {
+    let g = crate::sync::rcu::read_lock();
+    match dev {
+        Some(d) => confirm_addr_indev(d, &g, dst, local, scope),
+        None => net
+            .devices_rcu(&g)
+            .find_map(|d| confirm_addr_indev(d, &g, dst, local, scope)),
+    }
+}
+
+/// Linux confirm_addr_indev: an address that fits and one whose subnet
+/// does are looked for in one walk
+fn confirm_addr_indev(
+    dev: &NetDevice,
+    g: &crate::sync::rcu::RcuReadGuard,
+    dst: Ipv4Addr,
+    local: Ipv4Addr,
+    scope: u8,
+) -> Option<Ipv4Addr> {
+    let localnet = dev.in_dev().cnf.get(ci::ROUTE_LOCALNET) != 0;
+    let floor = if localnet {
+        RT_SCOPE_LINK
+    } else {
+        RT_SCOPE_HOST
+    };
+    let (any_local, any_dst) = (local.is_unspecified(), dst.is_unspecified());
+    let (mut addr, mut same) = (None, false);
+    for ifa in dev.in_dev().addrs(g) {
+        let fits = ifa.scope.min(floor) <= scope;
+        if addr.is_none() && (any_local || local == ifa.local) && fits {
+            addr = Some(ifa.local);
+            if same {
+                break;
+            }
+        }
+        if same {
+            continue;
+        }
+        same = (any_local || ifa.matches(local)) && (any_dst || ifa.matches(dst));
+        let Some(a) = addr.filter(|_| same) else {
+            continue;
+        };
+        // Is the address chosen in dst's subnet? If not, this one is
+        if !any_local || any_dst || ifa.matches(a) {
+            break;
+        }
+        if fits {
+            addr = Some(ifa.local);
+            break;
+        }
+        same = false;
+    }
+    addr.filter(|_| same)
+}
+
 /// Device owning local address `addr` (Linux __ip_dev_find, by the
 /// address hash under RCU)
 pub fn ip_dev_find(net: &NetNamespace, addr: Ipv4Addr) -> Option<Arc<NetDevice>> {
@@ -769,8 +833,8 @@ pub fn devconf_setall(dev: &NetDevice) {
 
 /// Device came up (Linux inetdev_event/fib_netdev_event NETDEV_UP): `lo`
 /// has its settings marked its own (`devconf_setall`) and gets
-/// 127.0.0.1/8 if it has no address; every address's routes are
-/// (re)installed
+/// 127.0.0.1/8 if it has no address; the link is told of the addresses
+/// with arp_notify; every address's routes are (re)installed
 pub fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     if dev.is_loopback() {
         devconf_setall(dev);
@@ -780,12 +844,22 @@ pub fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
         ifa.scope = RT_SCOPE_HOST;
         let _ = inet_insert_ifa(rtnl, net, dev, ifa, NlInfo::default(), None);
     }
+    arp_notify(rtnl, net, dev);
     // Each route insert takes RTNL-side locks: a reference per address
     for ifa in dev.in_dev().ifa_list.snapshot() {
         fib::fib_add_ifaddr(rtnl, net, dev, &ifa);
     }
     fib::fib_sync_up(rtnl, net, dev);
     addr_genid_bump(net);
+}
+
+/// `dev` came up or has another MAC address: with arp_notify its link
+/// hears of its addresses (Linux inetdev_event NETDEV_UP,
+/// NETDEV_CHANGEADDR)
+pub fn arp_notify(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+    if devconf::maxconf(net, &dev.in_dev().cnf, ci::ARP_NOTIFY) != 0 {
+        crate::net::arp::send_gratuitous_arp(rtnl, dev);
+    }
 }
 
 /// Device went down (Linux fib_netdev_event NETDEV_DOWN): routes through

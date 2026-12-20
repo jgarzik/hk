@@ -18,7 +18,7 @@ use crate::net::inet::fib::RouteType;
 use crate::net::inet::frag::Defrag;
 use crate::net::inet::route::{self, OutKey};
 use crate::net::inet::rt_input::{self, InKey, Input};
-use crate::net::inet::{forward, options};
+use crate::net::inet::{devconf, forward, options};
 use crate::net::mib::*;
 use crate::net::skb::SkBuff;
 use crate::net::tcp;
@@ -357,6 +357,22 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
             skb.len(),
         );
     }
+    // RFC 1122 3.3.6: a unicast address in a link-layer broadcast
+    let l2_mcast = matches!(
+        skb.pkt_type,
+        ethernet::PktType::Broadcast | ethernet::PktType::Multicast
+    );
+    if l2_mcast
+        && !skb.ip_bcast
+        && !bc_forward
+        && devconf::orconf(
+            &net,
+            &dev.in_dev().cnf,
+            devconf::ci::DROP_UNICAST_IN_L2_MULTICAST,
+        )
+    {
+        return;
+    }
     match rt {
         Route::Forward(rt, redirect) => {
             return forward::ip_forward(&net, skb, &rt, redirect);
@@ -542,7 +558,7 @@ fn param_prob(net: &NetNamespace, skb: &mut SkBuff, at: u8) {
 /// hop, whose route replaces `rt` (Linux ip_options_rcv_srr). Whether
 /// to go on.
 fn ip_rcv_srr(net: &NetNamespace, key: &InKey<'_>, skb: &mut SkBuff, rt: &mut Route) -> bool {
-    use crate::net::inet::devconf::{self, ci};
+    use devconf::ci;
     let cnf = &key.dev.in_dev().cnf;
     if !devconf::andconf(net, cnf, ci::ACCEPT_SOURCE_ROUTE) {
         if devconf::orconf(net, cnf, ci::LOG_MARTIANS) && crate::net::net_ratelimit() {

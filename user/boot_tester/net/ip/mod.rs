@@ -11,6 +11,7 @@ use crate::net::packet::{ETH_P_ALL, PACKET_OUTGOING, Sll, bound, find, sendto_ll
 use crate::net::raw::csum;
 use crate::net::vdev::create_veth_req;
 
+mod arp;
 mod fib;
 mod forward;
 mod input;
@@ -33,6 +34,7 @@ pub fn run_tests() {
     input::run_tests();
     pmtu::run_tests();
     fib::run_tests();
+    arp::run_tests();
     forward::run_tests();
     redirect::run_tests();
 }

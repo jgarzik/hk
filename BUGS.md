@@ -188,10 +188,9 @@ proven for tcp_conn_request's last quarter of tcp_max_syn_backlog
 without SYN cookies (tcp_peer_is_proven), so it drops every new
 request there.
 Of the net.ipv4.conf.* attributes (`net/inet/devconf.rs`) these are kept
-and shown only: arp_filter / announce / ignore / accept / notify,
-drop_gratuitous_arp, drop_unicast_in_l2_multicast, bootp_relay, tag, the
-IGMP knobs, disable_xfrm / disable_policy. Of the neighbour sysctls
-(`net/core/neigh_sysctl.rs`) anycast_delay and gc_interval are kept only.
+and shown only: bootp_relay, tag, the IGMP knobs, disable_xfrm /
+disable_policy. Of the neighbour sysctls (`net/core/neigh_sysctl.rs`)
+interval_probe_time_ms is kept only (Linux: for NTF_MANAGED entries).
 IPv4 forwarding (`net/inet/forward.rs`) has no multicast routing
 (ip_mr_input; mc_forwarding reads 0) and no IP_ROUTER_ALERT sockets
 (ip_call_ra_chain: such packets are forwarded like others). Its limits are

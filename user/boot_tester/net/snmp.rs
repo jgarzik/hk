@@ -30,7 +30,7 @@ use crate::net::tcp_xfer::{accept, listener, set_timeo, wait_child};
 use crate::ns::pid_path;
 
 pub const SNMP: &CStr = c"/proc/net/snmp";
-const NETSTAT: &CStr = c"/proc/net/netstat";
+pub const NETSTAT: &CStr = c"/proc/net/netstat";
 const ECONNREFUSED: i64 = -111;
 
 pub fn run_tests() {

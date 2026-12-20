@@ -292,7 +292,7 @@ fn frag_ecn(name: &'static [u8]) -> bool {
 }
 
 /// An ARP packet's variable parts: operation, hardware type
-fn arp(op: u8, hrd: u8, sha: [u8; 6], sip: [u8; 4], tha: [u8; 6], tip: [u8; 4]) -> [u8; 28] {
+pub fn arp(op: u8, hrd: u8, sha: [u8; 6], sip: [u8; 4], tha: [u8; 6], tip: [u8; 4]) -> [u8; 28] {
     let mut p = [0u8; 28];
     p[..8].copy_from_slice(&[0, hrd, 8, 0, 6, 4, 0, op]);
     p[8..14].copy_from_slice(&sha);
@@ -303,7 +303,7 @@ fn arp(op: u8, hrd: u8, sha: [u8; 6], sip: [u8; 4], tha: [u8; 6], tip: [u8; 4]) 
 }
 
 /// Wait until the entry for `ip` has the address `ll`
-fn has_ll(w: &mut Wire, ip: [u8; 4], ll: [u8; 6]) -> bool {
+pub fn has_ll(w: &mut Wire, ip: [u8; 4], ll: [u8; 6]) -> bool {
     for _ in 0..50 {
         if neigh_nl::get(&mut w.nl, w.host, 0, ip).is_ok_and(|n| n.ll == Some(ll)) {
             return true;

@@ -19,13 +19,20 @@ use core::fmt::Write;
 use crate::net::NetNamespace;
 use crate::net::device::{NetDevice, flags};
 use crate::net::ethernet::{self, ETH_ALEN, ETH_BROADCAST, ETH_HLEN, EtherType, PktType};
+use crate::net::inet::devconf::{self, ci};
 use crate::net::inet::fib::RouteType;
-use crate::net::inet::ifaddr::{RT_SCOPE_LINK, inet_select_addr};
+use crate::net::inet::ifaddr::{
+    RT_SCOPE_HOST, RT_SCOPE_LINK, inet_addr_onlink, inet_confirm_addr, inet_select_addr,
+};
+use crate::net::inet::route::{self, OutKey, Rtable};
+use crate::net::inet::rt_input::{self, InKey, Input};
 use crate::net::ipv4::{self, Ipv4Addr};
+use crate::net::mib::LINUX_MIB_ARPFILTER;
 use crate::net::neigh::{
     self, HASH_RND, Key, Lladdr, NeighCb, NeighOps, NeighTable, Neighbour, nud, upd,
 };
 use crate::net::pneigh::PneighEntry;
+use crate::net::rtnl::RtnlGuard;
 use crate::net::skb::SkBuff;
 
 /// ARP hardware type: Ethernet
@@ -98,75 +105,6 @@ impl ArpHdr {
     }
 }
 
-/// What to do with a received ARP packet (Linux arp_process with
-/// arp_accept=0, arp_ignore=0, route_localnet=0)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArpAction {
-    /// Ignore it (reason, for debugging)
-    Drop(&'static str),
-    /// Another host claims one of our addresses: log, ignore
-    Conflict,
-    /// Duplicate address probe (sender 0.0.0.0) for our address: reply,
-    /// learn nothing
-    ProbeReply,
-    /// Request for one of our addresses: create/update the sender's
-    /// entry, reply
-    Reply,
-    /// Request for an address we answer for (Linux arp_process's
-    /// forwarding branch: proxy_arp, a proxy entry): create/update the
-    /// sender's entry, reply now or after the proxy delay
-    Proxy,
-    /// Anything else: update an existing entry for the sender only
-    Update,
-}
-
-/// Decide how to handle an ARP packet from `sip`/`sha` for `tip`
-/// received on a device with MAC `our_mac`. `addr_type` classifies
-/// addresses in the device's namespace; `proxy` says whether a request
-/// for another address is answered for it (`arp_fwd`). Entries are
-/// only *created* for requests addressed to us, so unsolicited replies
-/// and gratuitous ARP cannot poison the cache.
-pub fn classify(
-    op: u16,
-    sip: Ipv4Addr,
-    sha: &[u8; ETH_ALEN],
-    tip: Ipv4Addr,
-    our_mac: &[u8; ETH_ALEN],
-    addr_type: impl Fn(Ipv4Addr) -> RouteType,
-    proxy: impl FnOnce() -> bool,
-) -> ArpAction {
-    if op != ARPOP_REQUEST && op != ARPOP_REPLY {
-        return ArpAction::Drop("unknown op");
-    }
-    if tip.is_multicast() || tip.is_loopback() {
-        return ArpAction::Drop("bad target");
-    }
-    let tip_local = addr_type(tip) == RouteType::Local;
-    if sip.is_unspecified() {
-        return if op == ARPOP_REQUEST && tip_local {
-            ArpAction::ProbeReply
-        } else {
-            ArpAction::Drop("zero sender")
-        };
-    }
-    if sip.is_multicast() || sip.is_broadcast() || sip.is_loopback() {
-        return ArpAction::Drop("martian sender");
-    }
-    match addr_type(sip) {
-        RouteType::Local if sha != our_mac => return ArpAction::Conflict,
-        RouteType::Local => return ArpAction::Drop("own packet"),
-        RouteType::Broadcast => return ArpAction::Drop("broadcast sender"),
-        _ => {}
-    }
-    if op == ARPOP_REQUEST && tip_local {
-        ArpAction::Reply
-    } else if op == ARPOP_REQUEST && proxy() {
-        ArpAction::Proxy
-    } else {
-        ArpAction::Update
-    }
-}
-
 /// Linux arp_fwd_proxy: proxy_arp on the receiving device, the route
 /// out another one, and (medium_id set) a different medium there;
 /// `imi`/`omi` the in and out devices' medium_id
@@ -187,30 +125,23 @@ fn fwd_pvlan(pvlan: bool, same_dev: bool, sip: Ipv4Addr, tip: Ipv4Addr) -> bool 
     same_dev && sip != tip && pvlan
 }
 
-/// A request for `tip` from `sip` received on `dev` is answered for
-/// it (Linux arp_process's IN_DEV_FORWARD branch: the forwarding
-/// route is unicast, and proxy_arp, proxy_arp_pvlan or a proxy entry
-/// for `tip` holds)
-fn arp_fwd(net: &NetNamespace, dev: &Arc<NetDevice>, sip: Ipv4Addr, tip: Ipv4Addr) -> bool {
-    use crate::net::inet::devconf::{self, ci};
-    use crate::net::inet::rt_input;
-    if !devconf::forward(dev) {
+/// A request for `tip` from `sip` received on `dev`, whose input route
+/// `rt` passes through us, is answered for it (Linux arp_process's
+/// IN_DEV_FORWARD branch: proxy_arp, proxy_arp_pvlan or a proxy entry
+/// for `tip`)
+fn arp_fwd(
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    rt: &Rtable,
+    sip: Ipv4Addr,
+    tip: Ipv4Addr,
+) -> bool {
+    if !devconf::forward(dev) || rt.rtype != RouteType::Unicast {
         return false;
     }
-    let key = rt_input::InKey {
-        dev,
-        saddr: sip,
-        daddr: tip,
-        k: Default::default(),
-        ip: false,
-    };
-    let rt_input::Input::Forward(rt, _) = rt_input::input(net, &key) else {
-        return false;
-    };
-    let out = rt.dev;
-    let same = Arc::ptr_eq(&out, dev);
+    let same = Arc::ptr_eq(&rt.dev, dev);
     let cnf = &dev.in_dev().cnf;
-    let omi = out.in_dev().cnf.get(ci::MEDIUM_ID);
+    let omi = rt.dev.in_dev().cnf.get(ci::MEDIUM_ID);
     fwd_proxy(
         devconf::proxy_arp(net, dev),
         same,
@@ -240,6 +171,54 @@ fn arp_constructor(dev: &NetDevice, key: &neigh::Key) -> (u8, Option<Lladdr>) {
         _ => None,
     };
     (ty as u8, ha)
+}
+
+/// What arp_ignore `mode` asks of the address `tip` a request from
+/// `sip` is for: None, nothing; else it must be on the device asked
+/// (`true`) or any, in `sip`'s subnet unless that is 0, and of no
+/// narrower a scope
+fn ignore_rule(mode: i32, sip: Ipv4Addr) -> Option<(bool, Ipv4Addr, u8)> {
+    match mode {
+        1 => Some((true, Ipv4Addr(0), RT_SCOPE_HOST)),
+        2 => Some((true, sip, RT_SCOPE_HOST)),
+        3 => Some((false, Ipv4Addr(0), RT_SCOPE_LINK)),
+        _ => None,
+    }
+}
+
+/// A request for our address `tip` gets no answer on `dev` (Linux
+/// arp_ignore)
+fn arp_ignore(net: &NetNamespace, dev: &NetDevice, sip: Ipv4Addr, tip: Ipv4Addr) -> bool {
+    let mode = devconf::maxconf(net, &dev.in_dev().cnf, ci::ARP_IGNORE);
+    if mode == 8 {
+        return true;
+    }
+    ignore_rule(mode, sip).is_some_and(|(here, dst, scope)| {
+        inet_confirm_addr(net, here.then_some(dev), dst, tip, scope).is_none()
+    })
+}
+
+/// An unsolicited ARP from `sip` may make an entry (Linux arp_accept)
+fn arp_accept(net: &NetNamespace, dev: &NetDevice, sip: Ipv4Addr) -> bool {
+    match devconf::maxconf(net, &dev.in_dev().cnf, ci::ARP_ACCEPT) {
+        1 => true,
+        // Only from a subnet of the device
+        2 => inet_confirm_addr(net, Some(dev), sip, Ipv4Addr(0), RT_SCOPE_LINK).is_some(),
+        _ => false,
+    }
+}
+
+/// We would send to `sip` from `tip` by another device than `dev`, or
+/// not at all: let that one answer (Linux arp_filter)
+fn arp_filter(net: &NetNamespace, dev: &Arc<NetDevice>, sip: Ipv4Addr, tip: Ipv4Addr) -> bool {
+    let Ok(rt) = route::output_key(net, sip, tip, 0, &OutKey::default()) else {
+        return true;
+    };
+    let other = !Arc::ptr_eq(&rt.dev, dev);
+    if other {
+        net.mib.net.inc(LINUX_MIB_ARPFILTER);
+    }
+    other
 }
 
 /// The ARP table hooks
@@ -287,141 +266,177 @@ fn arp_hash(key: &Key, dev: &NetDevice, rnd: &[u32; HASH_RND]) -> u32 {
     (k ^ hp).wrapping_mul(rnd[0])
 }
 
-/// Receive an ARP packet (EtherType 0x0806 handler; thread context)
-///
-/// Uses the receiving device's namespace.
-pub fn arp_rcv(skb: alloc::boxed::Box<SkBuff>) {
+/// Receive an ARP packet (EtherType 0x0806 handler; thread context;
+/// Linux arp_rcv)
+pub fn arp_rcv(skb: Box<SkBuff>) {
+    let noarp = |d: &Arc<NetDevice>| d.admin_flags() & flags::IFF_NOARP != 0;
+    if skb.dev.as_ref().is_none_or(noarp)
+        || matches!(skb.pkt_type, PktType::OtherHost | PktType::Loopback)
+    {
+        return;
+    }
     arp_process(skb);
 }
 
+/// An Ethernet/IPv4 request or reply
+fn arp_parse(skb: &SkBuff) -> Option<ArpHdr> {
+    let h = <ArpHdr as crate::util::pod::FromBytes>::read_from(skb.head())?;
+    let ok = matches!(h.hardware_type(), ARPHRD_ETHER | ARPHRD_IEEE802)
+        && h.protocol_type() == 0x0800
+        && h.ar_hln == 6
+        && h.ar_pln == 4
+        && matches!(h.operation(), ARPOP_REQUEST | ARPOP_REPLY);
+    ok.then_some(h)
+}
+
 /// Handle a received or proxy-queued ARP packet (Linux arp_process,
-/// parp_redo for a queued one)
+/// parp_redo for a queued one): requests for us and for those we are a
+/// proxy of are answered and their senders remembered; everything else
+/// only updates what we know, unless arp_accept says to believe it.
 fn arp_process(mut skb: Box<SkBuff>) {
     if !skb.may_pull(ARP_HLEN) {
         return;
     }
-    let Some(hdr) = <ArpHdr as crate::util::pod::FromBytes>::read_from(skb.head()) else {
+    let (Some(h), Some(net), Some(dev)) = (arp_parse(&skb), skb.net(), skb.dev.clone()) else {
         return;
     };
-    if !matches!(hdr.hardware_type(), ARPHRD_ETHER | ARPHRD_IEEE802)
-        || hdr.protocol_type() != 0x0800
-    {
+    let (sip, sha, tip) = (h.sender_ip(), h.ar_sha, h.target_ip());
+    let request = h.operation() == ARPOP_REQUEST;
+    let on = |i| devconf::orconf(&net, &dev.in_dev().cnf, i);
+    if tip.is_multicast() || (tip.is_loopback() && !on(ci::ROUTE_LOCALNET)) {
         return;
     }
-    if hdr.ar_hln != 6 || hdr.ar_pln != 4 {
+    if sip == tip && on(ci::DROP_GRATUITOUS_ARP) {
         return;
     }
-    let (Some(ns), Some(dev)) = (skb.net(), skb.dev.as_ref()) else {
-        return;
-    };
-    let (sip, sha, tip) = (hdr.sender_ip(), hdr.ar_sha, hdr.target_ip());
-    let op = hdr.operation();
-    let act = classify(
-        op,
-        sip,
-        &sha,
-        tip,
-        &dev.mac(),
-        |a| ns.fib.addr_type(a),
-        || arp_fwd(&ns, dev, sip, tip),
-    );
-    match act {
-        ArpAction::Drop(_) => {}
-        ArpAction::Conflict => conflict(sip, &sha),
-        ArpAction::ProbeReply => send_arp_reply(dev, tip, sip, &sha),
-        ArpAction::Reply => {
-            neigh_event_ns(dev, sip, sha);
-            send_arp_reply(dev, tip, sip, &sha);
+    if sip.is_unspecified() {
+        // Duplicate address detection (RFC 2131): answered, not learned
+        if request
+            && net.fib.addr_type(tip) == RouteType::Local
+            && !arp_ignore(&net, &dev, sip, tip)
+        {
+            send_arp_reply(&dev, tip, sip, &sha);
         }
-        ArpAction::Proxy => {
-            neigh_event_ns(dev, sip, sha);
-            // Linux: at once for a request back from the queue, one to
-            // us alone, or without a delay; else after it
-            let p = &dev.in_dev().arp_parms;
-            if NeighCb::locally_enqueued(&skb)
-                || skb.pkt_type == PktType::Host
-                || p.get(neigh::var::PROXY_DELAY) == 0
-            {
-                send_arp_reply(dev, tip, sip, &sha);
-            } else {
-                let dev = dev.clone();
-                drop(ns);
-                arp_tbl().pneigh_enqueue(&dev.in_dev().arp_parms, skb);
+        return;
+    }
+    if request {
+        let key = InKey {
+            dev: &dev,
+            saddr: sip,
+            daddr: tip,
+            k: OutKey::default(),
+            ip: false,
+        };
+        match rt_input::input(&net, &key) {
+            Input::Local(_) => {
+                if !arp_ignore(&net, &dev, sip, tip)
+                    && !(on(ci::ARPFILTER) && arp_filter(&net, &dev, sip, tip))
+                    && neigh_event_ns(&dev, sip, sha)
+                {
+                    send_arp_reply(&dev, tip, sip, &sha);
+                }
+                return;
             }
+            Input::Forward(rt, _) if arp_fwd(&net, &dev, &rt, sip, tip) => {
+                return arp_proxy(&dev, skb, sip, sha, tip);
+            }
+            _ => {}
         }
-        ArpAction::Update => {
-            let tbl = arp_tbl();
-            let Some(n) = tbl.lookup(dev, &neigh::key4(sip)) else {
+    }
+    arp_update(&net, &dev, &h, skb.pkt_type == PktType::Host);
+}
+
+/// Answer for another host: at once a request back from the queue, one
+/// to us alone, or without a delay; else after it
+fn arp_proxy(dev: &Arc<NetDevice>, skb: Box<SkBuff>, sip: Ipv4Addr, sha: Lladdr, tip: Ipv4Addr) {
+    neigh_event_ns(dev, sip, sha);
+    let p = &dev.in_dev().arp_parms;
+    if NeighCb::locally_enqueued(&skb)
+        || skb.pkt_type == PktType::Host
+        || p.get(neigh::var::PROXY_DELAY) == 0
+    {
+        send_arp_reply(dev, tip, sip, &sha);
+    } else {
+        arp_tbl().pneigh_enqueue(p, skb);
+    }
+}
+
+/// What the packet says of its sender (Linux arp_process, "Update our
+/// ARP tables"); `host`: it was sent to us alone
+fn arp_update(net: &NetNamespace, dev: &Arc<NetDevice>, h: &ArpHdr, host: bool) {
+    let tbl = arp_tbl();
+    let sip = h.sender_ip();
+    let reply = h.operation() == ARPOP_REPLY;
+    let known = tbl.lookup(dev, &neigh::key4(sip));
+    let accept = arp_accept(net, dev, sip);
+    if known.is_none() && !accept {
+        return;
+    }
+    let unicast = net.fib.addr_type(sip) == RouteType::Unicast;
+    let garp = is_garp(h) && unicast;
+    let n = match known {
+        Some(n) => n,
+        None if garp || (reply && unicast) => {
+            let Ok(n) = tbl.create(dev, &neigh::key4(sip), false) else {
                 return;
             };
-            // Only a unicast reply to us confirms reachability
-            let state = if op == ARPOP_REPLY && skb.pkt_type == PktType::Host {
-                nud::REACHABLE
-            } else {
-                nud::STALE
-            };
-            let garp = is_garp(&hdr);
-            let flags = if garp || tbl.may_override(&n) {
-                upd::OVERRIDE
-            } else {
-                0
-            };
-            let _ = tbl.update(&n, Some(sha), state, flags, 0);
+            n
         }
-    }
+        None => return,
+    };
+    // Only a unicast reply to us confirms reachability
+    let state = if reply && host {
+        nud::REACHABLE
+    } else {
+        nud::STALE
+    };
+    // The first of several replies in a row counts: the fastest proxy
+    let flags = if garp || tbl.may_override(&n) {
+        upd::OVERRIDE
+    } else {
+        0
+    };
+    let _ = tbl.update(&n, Some(h.ar_sha), state, flags, 0);
 }
 
 /// Gratuitous ARP: a sender announcing its own address, which replaces
 /// the known one even within locktime; a reply must also name the
-/// sender as its target (Linux arp_is_garp; the caller found the
-/// address unicast)
+/// sender as its target (Linux arp_is_garp, but for the address type)
 fn is_garp(h: &ArpHdr) -> bool {
     h.ar_sip == h.ar_tip && (h.operation() != ARPOP_REPLY || h.ar_tha == h.ar_sha)
 }
 
 /// The requester's entry, STALE with its address (Linux
-/// neigh_event_ns)
-fn neigh_event_ns(dev: &Arc<NetDevice>, sip: Ipv4Addr, sha: Lladdr) {
+/// neigh_event_ns); false if there can be none
+fn neigh_event_ns(dev: &Arc<NetDevice>, sip: Ipv4Addr, sha: Lladdr) -> bool {
     let tbl = arp_tbl();
-    if let Ok(n) = tbl.create(dev, &neigh::key4(sip), false) {
-        let _ = tbl.update(&n, Some(sha), nud::STALE, upd::OVERRIDE, 0);
-    }
+    let Ok(n) = tbl.create(dev, &neigh::key4(sip), false) else {
+        return false;
+    };
+    let _ = tbl.update(&n, Some(sha), nud::STALE, upd::OVERRIDE, 0);
+    true
 }
 
-/// Log a host claiming one of our addresses (rate limited)
-fn conflict(sip: Ipv4Addr, sha: &[u8; ETH_ALEN]) {
-    static LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-    let now = crate::time::current_ticks();
-    let last = LAST.load(core::sync::atomic::Ordering::Relaxed);
-    if last != 0 && now.wrapping_sub(last) < 500 {
-        return;
-    }
-    LAST.store(now, core::sync::atomic::Ordering::Relaxed);
-    crate::printkln!(
-        "arp: {} claimed by {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, ignored",
-        sip,
-        sha[0],
-        sha[1],
-        sha[2],
-        sha[3],
-        sha[4],
-        sha[5]
-    );
-}
-
-/// Send an ARP request for `n` (Linux arp_solicit, arp_announce = 0):
-/// the queued packet's source if it is ours, else the device address
-/// facing the target; unicast to `dst` when re-probing a known entry
+/// Send an ARP request for `n` (Linux arp_solicit): from the queued
+/// packet's source if it is ours and arp_announce lets it be told,
+/// else from the device's address facing the target; unicast to `dst`
+/// when re-probing a known entry
 fn arp_solicit(n: &Neighbour, dst: Option<Lladdr>, hint: Option<Key>) {
     let Some(net) = n.dev.net() else {
         return;
     };
     let target = n.key4();
-    let hint = hint.map(|k| Ipv4Addr::from_be_bytes([k[0], k[1], k[2], k[3]]));
-    let saddr = match hint {
-        Some(a) if net.fib.addr_type(a) == RouteType::Local => a,
-        _ => inet_select_addr(&net, &n.dev, target, RT_SCOPE_LINK).unwrap_or_default(),
+    let tell = |a: &Ipv4Addr| {
+        let mode = devconf::maxconf(&net, &n.dev.in_dev().cnf, ci::ARP_ANNOUNCE);
+        mode != 2
+            && net.fib.addr_type(*a) == RouteType::Local
+            && (mode != 1 || inet_addr_onlink(&n.dev, target, *a))
     };
+    let saddr = hint
+        .map(|k| Ipv4Addr::from_be_bytes([k[0], k[1], k[2], k[3]]))
+        .filter(tell)
+        .or_else(|| inet_select_addr(&net, &n.dev, target, RT_SCOPE_LINK))
+        .unwrap_or_default();
     send_arp(&n.dev, ARPOP_REQUEST, saddr, target, dst.as_ref(), None);
 }
 
@@ -454,6 +469,15 @@ fn send_arp(
     ethernet::eth_header(&mut skb, dst, &dev.mac(), EtherType::Arp);
     skb.dev = Some(dev.clone());
     let _ = crate::net::dev::dev_queue_xmit(skb);
+}
+
+/// Tell the link of every address of `dev` (Linux
+/// inetdev_send_gratuitous_arp); RTNL held
+pub fn send_gratuitous_arp(_rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
+    // Transmitting may take references: a snapshot, not RCU
+    for ifa in dev.in_dev().ifa_list.snapshot() {
+        send_arp(dev, ARPOP_REQUEST, ifa.local, ifa.local, None, None);
+    }
 }
 
 /// Send an ARP reply claiming `our_ip`
@@ -567,52 +591,8 @@ pub fn output(
 mod tests {
     use super::*;
 
-    const OUR: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
-    const PEER: [u8; 6] = [0x52, 0x55, 0x0a, 0, 2, 2];
-
     fn ip(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
         Ipv4Addr::new(a, b, c, d)
-    }
-
-    fn atype(a: Ipv4Addr) -> RouteType {
-        if a == ip(10, 0, 2, 15) {
-            RouteType::Local
-        } else if a == ip(10, 0, 2, 255) {
-            RouteType::Broadcast
-        } else {
-            RouteType::Unicast
-        }
-    }
-
-    fn c(op: u16, sip: Ipv4Addr, sha: [u8; 6], tip: Ipv4Addr) -> ArpAction {
-        classify(op, sip, &sha, tip, &OUR, atype, || false)
-    }
-
-    /// A request for an address we proxy is answered; nothing else is
-    /// (Linux arp_process: only requests reach the forwarding branch)
-    #[test]
-    fn proxy_requests_only() {
-        let (gw, other) = (ip(10, 0, 2, 2), ip(10, 0, 3, 7));
-        let p = |op| classify(op, gw, &PEER, other, &OUR, atype, || true);
-        assert_eq!(p(ARPOP_REQUEST), ArpAction::Proxy);
-        assert_eq!(p(ARPOP_REPLY), ArpAction::Update);
-        // Our own address is answered as ours, the proxy test not run
-        let me = ip(10, 0, 2, 15);
-        let mine = classify(ARPOP_REQUEST, gw, &PEER, me, &OUR, atype, || {
-            panic!("proxy asked for a local address")
-        });
-        assert_eq!(mine, ArpAction::Reply);
-        // Martian senders never reach it
-        let m = classify(
-            ARPOP_REQUEST,
-            ip(224, 0, 0, 1),
-            &PEER,
-            other,
-            &OUR,
-            atype,
-            || true,
-        );
-        assert!(matches!(m, ArpAction::Drop(_)));
     }
 
     /// Linux arp_fwd_proxy and arp_fwd_pvlan
@@ -632,61 +612,16 @@ mod tests {
         assert!(!fwd_pvlan(false, true, a, b));
     }
 
+    /// Linux arp_ignore's modes, the reserved ones as 0
     #[test]
-    fn creates_only_for_requests_to_us() {
-        let (gw, me) = (ip(10, 0, 2, 2), ip(10, 0, 2, 15));
-        assert_eq!(c(ARPOP_REQUEST, gw, PEER, me), ArpAction::Reply);
-        // Unsolicited reply / gratuitous ARP / request for someone else:
-        // update only
-        assert_eq!(c(ARPOP_REPLY, gw, PEER, me), ArpAction::Update);
-        assert_eq!(c(ARPOP_REQUEST, gw, PEER, gw), ArpAction::Update);
-        assert_eq!(
-            c(ARPOP_REQUEST, gw, PEER, ip(10, 0, 2, 3)),
-            ArpAction::Update
-        );
-    }
-
-    #[test]
-    fn spoofing_and_martians() {
-        let me = ip(10, 0, 2, 15);
-        assert_eq!(c(ARPOP_REPLY, me, PEER, me), ArpAction::Conflict);
-        assert!(matches!(c(ARPOP_REPLY, me, OUR, me), ArpAction::Drop(_)));
-        for bad in [
-            ip(255, 255, 255, 255),
-            ip(224, 0, 0, 1),
-            ip(127, 0, 0, 1),
-            ip(10, 0, 2, 255),
-        ] {
-            assert!(
-                matches!(c(ARPOP_REQUEST, bad, PEER, me), ArpAction::Drop(_)),
-                "{bad}"
-            );
+    fn ignore_rules() {
+        let sip = ip(10, 0, 2, 2);
+        let any = Ipv4Addr(0);
+        assert_eq!(ignore_rule(1, sip), Some((true, any, RT_SCOPE_HOST)));
+        assert_eq!(ignore_rule(2, sip), Some((true, sip, RT_SCOPE_HOST)));
+        assert_eq!(ignore_rule(3, sip), Some((false, any, RT_SCOPE_LINK)));
+        for m in [0, 4, 5, 6, 7, 9, -1] {
+            assert_eq!(ignore_rule(m, sip), None, "{m}");
         }
-        assert!(matches!(
-            c(ARPOP_REQUEST, ip(10, 0, 2, 2), PEER, ip(127, 0, 0, 1)),
-            ArpAction::Drop(_)
-        ));
-        // A group address as the sender's MAC is fine (Microsoft NLB)
-        assert_eq!(
-            c(ARPOP_REQUEST, ip(10, 0, 2, 2), [3, 0xbf, 1, 2, 3, 4], me),
-            ArpAction::Reply
-        );
-        assert!(matches!(
-            c(3, ip(10, 0, 2, 2), PEER, me),
-            ArpAction::Drop(_)
-        ));
-    }
-
-    #[test]
-    fn duplicate_address_probe() {
-        let me = ip(10, 0, 2, 15);
-        assert_eq!(
-            c(ARPOP_REQUEST, ip(0, 0, 0, 0), PEER, me),
-            ArpAction::ProbeReply
-        );
-        assert!(matches!(
-            c(ARPOP_REQUEST, ip(0, 0, 0, 0), PEER, ip(10, 0, 2, 9)),
-            ArpAction::Drop(_)
-        ));
     }
 }

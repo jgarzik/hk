@@ -16,8 +16,8 @@ use crate::proc::sysctl::write_file;
 
 const NETSTAT: &CStr = c"/proc/net/netstat";
 /// The router's address on the second network, and a host there
-const ME2: [u8; 4] = [10, 67, 0, 1];
-const FAR: [u8; 4] = [10, 67, 0, 2];
+pub const ME2: [u8; 4] = [10, 67, 0, 1];
+pub const FAR: [u8; 4] = [10, 67, 0, 2];
 const TIME_EXCEEDED: u8 = 11;
 const UNREACH: u8 = 3;
 const PARAMETERPROB: u8 = 12;
