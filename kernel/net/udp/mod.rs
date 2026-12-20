@@ -696,7 +696,7 @@ pub fn send_err(e: KernelError, recverr: bool) -> Option<KernelError> {
 }
 
 /// Per-message parameters from sendmsg control data (Linux
-/// ip_cmsg_send: IP_RETOPTS, IP_PKTINFO, IP_TTL, IP_TOS, and
+/// ip_cmsg_send: IP_RETOPTS, IP_PKTINFO, IP_TTL, IP_TOS, IP_PROTOCOL, and
 /// __sock_cmsg_send's SO_MARK and SO_PRIORITY)
 #[derive(Default)]
 pub struct TxCmsg {
@@ -704,6 +704,9 @@ pub struct TxCmsg {
     pub saddr: Ipv4Addr,
     pub ttl: Option<u8>,
     pub tos: Option<u8>,
+    /// IP_PROTOCOL: what an IP_HDRINCL packet is routed as (Linux
+    /// ipc->protocol, of no use to the others)
+    pub protocol: Option<u8>,
     /// SO_MARK and SO_PRIORITY (Linux ipc->sockc)
     pub sockc: SockCm,
     /// IP_RETOPTS: options for this datagram (Linux ipc->opt)
@@ -734,12 +737,10 @@ pub fn tx_cmsgs(sk: &Sock, c: &[u8]) -> Result<TxCmsg, KernelError> {
         if level != SOL_IP {
             continue;
         }
-        let int = || -> Result<i32, KernelError> {
-            match d.len() {
-                4 => Ok(i32::from_ne_bytes([d[0], d[1], d[2], d[3]])),
-                1 => Ok(i32::from(d[0])),
-                _ => Err(KernelError::InvalidArgument),
-            }
+        // An int from `min` to 255
+        let int = |min| match <[u8; 4]>::try_from(d).map(i32::from_ne_bytes) {
+            Ok(v) if (min..=255).contains(&v) => Ok(v as u8),
+            _ => Err(KernelError::InvalidArgument),
         };
         match ty {
             // Linux ip_cmsg_send: at most 40 bytes of it
@@ -755,20 +756,15 @@ pub fn tx_cmsgs(sk: &Sock, c: &[u8]) -> Result<TxCmsg, KernelError> {
                 t.saddr = Ipv4Addr::from_be_bytes([d[4], d[5], d[6], d[7]]);
             }
             IP_TTL => {
-                let v = int()?;
-                if !(1..=255).contains(&v) {
-                    return Err(KernelError::InvalidArgument);
-                }
-                t.ttl = Some(v as u8);
+                t.ttl = Some(int(1)?);
             }
             IP_TOS => {
-                let v = int()?;
-                if !(0..=255).contains(&v) {
-                    return Err(KernelError::InvalidArgument);
-                }
-                t.tos = Some(v as u8);
-                t.sockc.priority = rt_tos2priority(v as u8);
+                // Or a byte
+                let v = if let [v] = d { *v } else { int(0)? };
+                t.tos = Some(v);
+                t.sockc.priority = rt_tos2priority(v);
             }
+            af_inet::IP_PROTOCOL => t.protocol = Some(int(1)?),
             _ => return Err(KernelError::InvalidArgument),
         }
     }

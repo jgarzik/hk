@@ -56,6 +56,7 @@ pub const IP_FREEBIND: i32 = 15;
 pub const IP_BIND_ADDRESS_NO_PORT: i32 = 24;
 pub const IP_MULTICAST_TTL: i32 = 33;
 pub const IP_MULTICAST_LOOP: i32 = 34;
+pub const IP_PROTOCOL: i32 = 52;
 
 /// sizeof(struct sockaddr_in)
 pub const SIN_LEN: usize = 16;
@@ -376,6 +377,9 @@ impl Inet {
             IP_TRANSPARENT => i32::from(self.flag(ipf::TRANSPARENT)),
             IP_RECVOPTS => i32::from(self.flag(ipf::RECVOPTS)),
             IP_RETOPTS => i32::from(self.flag(ipf::RETOPTS)),
+            // Linux: inet_num, which is the local port but for a raw
+            // socket (`raw`)
+            IP_PROTOCOL => i32::from(self.get().sport),
             // Linux: the options as given (ip_options_undo), cut to the
             // buffer
             IP_OPTIONS => {

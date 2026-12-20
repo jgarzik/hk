@@ -465,6 +465,7 @@ opts! {
         IP_MTU = 14;
         IP_FREEBIND = 15;
         IP_TRANSPARENT = 19;
+        IP_PROTOCOL = 52;
     }
 }
 

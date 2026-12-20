@@ -443,6 +443,7 @@ fn rule_engine(name: &'static [u8]) -> bool {
 /// NL_RULE_SOCKET, in a new network namespace
 fn run_socket_tests() {
     crate::net::rtnl_ack::in_netns(b"NL_RULE_SOCKET", rule_socket);
+    crate::net::rtnl_ack::in_netns(b"NL_RULE_IPPROTO", rule_ipproto);
 }
 
 /// A route `dst/plen` through lo in `table` preferring source `src`
@@ -475,6 +476,57 @@ fn udp_src(dst: [u8; 4], mark: u32) -> [u8; 4] {
     };
     close(fd);
     src
+}
+
+/// The protocol rules see of a raw send: the socket's, but with
+/// IP_HDRINCL IPPROTO_RAW or an IP_PROTOCOL control message's (Linux
+/// raw_sendmsg)
+fn rule_ipproto(name: &'static [u8]) -> bool {
+    use crate::net::{sk, sockcm::send_cm_to};
+    use hk_syscall::{IP_HDRINCL, IP_PROTOCOL, IP_TTL, SOCK_RAW, SOL_IP, sys_socket};
+    const FRA_IP_PROTO: u16 = 22;
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        t.ok(b"open", false, 0);
+        return false;
+    };
+    let a = [10, 60, 0, 1];
+    t.eq(b"lo up", i64::from(set_link_up(&mut nl, 1, true)), 0);
+    let r = addr(&mut nl, true, 1, a, 32, NLM_F_CREATE);
+    t.eq(b"addr", i64::from(r), 0);
+    t.eq(b"route", src_route(&mut nl, [10, 70, 0, 0], 24, 254, a), 0);
+    let to = sk::sin([10, 70, 0, 5], 0);
+    let fd = sys_socket(i32::from(AF_INET), SOCK_RAW, 253) as i32;
+    let mut pkt = [0u8; 20];
+    (pkt[0], pkt[8], pkt[9]) = (0x45, 1, 253);
+    pkt[16..20].copy_from_slice(&[10, 70, 0, 5]);
+    // No packet is of protocol `proto` to a rule; then each is
+    for (pref, proto, own, hdr, hdr17) in [
+        (100, 17u8, 20, 20, EACCES),
+        (101, 255, 20, EACCES, EACCES),
+        (102, 253, EACCES, EACCES, EACCES),
+    ] {
+        let ce = NLM_F_CREATE | NLM_F_EXCL;
+        let f = |r: &mut Req| {
+            r.attr(FRA_IP_PROTO, &[proto]);
+        };
+        let mut r = rule_req(RTM_NEWRULE, ce, frh(0, 0, 0, FR_ACT_PROHIBIT), pref, &f);
+        t.eq(b"rule", i64::from(nl.ack(&mut r)), 0);
+        let mut go = |why: &[u8], hdrincl, ty, v: i32, want| {
+            t.eq(b"hdrincl", sk::setint(fd, IP_HDRINCL, hdrincl), 0);
+            let d = v.to_ne_bytes();
+            let r = send_cm_to(fd, &pkt, Some(to), (SOL_IP, ty), &d);
+            t.eq(why, r, want);
+        };
+        let (p, ttl) = (IP_PROTOCOL.name(), IP_TTL.name());
+        go(b"own", 0, ttl, 1, own);
+        go(b"own with message", 0, p, 17, own);
+        go(b"header", 1, ttl, 1, hdr);
+        go(b"header with message", 1, p, 17, hdr17);
+        go(b"header of another", 1, p, 18, 20);
+    }
+    sk::close(fd);
+    !t.failed()
 }
 
 /// Policy routing of a socket's traffic: an fwmark rule takes the

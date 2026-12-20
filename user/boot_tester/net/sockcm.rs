@@ -1,12 +1,13 @@
 //! SOL_SOCKET control messages of a send (hk and Linux
 //! __sock_cmsg_send) on UDP, raw and AF_PACKET sockets, and the
-//! priority IP_TOS gives a socket
+//! priority IP_TOS gives a socket; SOL_IP ones (ip_cmsg_send), and
+//! IP_PROTOCOL as an option
 
 use hk_syscall::{
     AF_INET, IP_TOS, SO_MARK, SO_PRIORITY, SO_TIMESTAMPING, SOCK_RAW, SOL_SOCKET, sys_exit,
     sys_fork, sys_sendmsg, sys_setresuid, sys_socket, sys_wait4,
 };
-use hk_syscall::{IoIn, MsgOut};
+use hk_syscall::{IP_PROTOCOL, IP_TTL, IoIn, MsgOut, SOL_IP, SockAddrIn};
 
 use crate::harness::T;
 use crate::helpers::{host_mode, linux_at_least};
@@ -20,18 +21,30 @@ pub fn run_tests() {
     test_cmsg();
     test_mark_perm();
     test_tos_priority();
+    test_ip_cmsg();
+    test_ip_protocol();
 }
 
-/// Send `data` to 127.0.0.1:`port` (None: no address) with one control
-/// message of `d`
+/// Send `data` to 127.0.0.1:`port` (None: no address) with one
+/// SOL_SOCKET control message of `d`
 fn send_cm(fd: i32, data: &[u8], port: Option<u16>, ty: i32, d: &[u8]) -> i64 {
+    send_cm_to(fd, data, port.map(|p| sin(LO, p)), (SOL_SOCKET, ty), d)
+}
+
+/// Send `data` to `to` with one control message of `d`
+pub fn send_cm_to(
+    fd: i32,
+    data: &[u8],
+    to: Option<SockAddrIn>,
+    (level, ty): (i32, i32),
+    d: &[u8],
+) -> i64 {
     let mut c = [0u8; 32];
     c[..8].copy_from_slice(&(16 + d.len()).to_ne_bytes());
-    c[8..12].copy_from_slice(&SOL_SOCKET.to_ne_bytes());
+    c[8..12].copy_from_slice(&level.to_ne_bytes());
     c[12..16].copy_from_slice(&ty.to_ne_bytes());
     c[16..16 + d.len()].copy_from_slice(d);
     let io = [IoIn::new(data)];
-    let to = port.map(|p| sin(LO, p));
     let m = MsgOut::new(&io)
         .name(to.as_ref())
         .control(&c[..16 + d.len().div_ceil(8) * 8]);
@@ -103,5 +116,48 @@ fn test_tos_priority() {
         t.eq(b"priority", i64::from(getint(fd, SO_PRIORITY).1), prio);
     }
     close(fd);
+    t.done();
+}
+
+/// Linux ip_cmsg_send: IP_TTL and IP_PROTOCOL are an int from 1 to 255,
+/// IP_TOS an int or a byte
+fn test_ip_cmsg() {
+    let mut t = T::new(b"SEND_SOL_IP_CMSG");
+    let (u, p) = udp_lo();
+    let mut go = |why: &[u8], ty, d: &[u8], want| {
+        let r = send_cm_to(u, b"x", Some(sin(LO, p)), (SOL_IP, ty), d);
+        t.eq(why, r, want);
+    };
+    for ty in [IP_TTL.name(), IP_PROTOCOL.name()] {
+        for (v, want) in [(0, EINVAL), (1, 1), (255, 1), (256, EINVAL), (-1, EINVAL)] {
+            go(b"int", ty, &i32::to_ne_bytes(v), want);
+        }
+        go(b"byte", ty, &[17], EINVAL);
+        go(b"long", ty, &[1; 8], EINVAL);
+    }
+    let ty = IP_TOS.name();
+    for (v, want) in [(0, 1), (255, 1), (256, EINVAL)] {
+        go(b"tos", ty, &i32::to_ne_bytes(v), want);
+    }
+    go(b"tos byte", ty, &[8], 1);
+    go(b"tos short", ty, &[8; 2], EINVAL);
+    close(u);
+    t.done();
+}
+
+/// Linux do_ip_getsockopt: IP_PROTOCOL is inet_num, a raw socket's
+/// protocol and another's local port; it cannot be set
+fn test_ip_protocol() {
+    let mut t = T::new(b"IP_PROTOCOL");
+    let r = sys_socket(AF_INET, SOCK_RAW, 253) as i32;
+    let (u, p) = udp_lo();
+    let (n, s) = (udp(), tcp());
+    for (fd, want) in [(r, 253), (u, i32::from(p)), (n, 0), (s, 0)] {
+        let (e, v) = getint(fd, IP_PROTOCOL);
+        t.eq(b"get", e, 0);
+        t.eq(b"value", i64::from(v), i64::from(want));
+        t.eq(b"set", setint(fd, IP_PROTOCOL, 17), -92);
+        close(fd);
+    }
     t.done();
 }

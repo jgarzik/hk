@@ -166,6 +166,13 @@ impl RawSock {
         Ok(Ipv4Addr::from_be_bytes([a[4], a[5], a[6], a[7]]))
     }
 
+    /// The protocol its packets are routed as (Linux sk_protocol)
+    fn proto(&self) -> u8 {
+        u8::try_from(self.sk.protocol).unwrap_or(0)
+    }
+
+    /// The route of a send as `proto`, which has no ports (Linux
+    /// raw_sendmsg's flowi4_init_output)
     fn route(
         &self,
         daddr: Ipv4Addr,
@@ -173,10 +180,8 @@ impl RawSock {
         oif: u32,
         tos: u8,
         mark: u32,
+        proto: u8,
     ) -> Result<route::Rtable, KernelError> {
-        // Linux raw_sendmsg's flowi4_init_output: the socket's
-        // protocol, no ports
-        let proto = u8::try_from(self.sk.protocol).unwrap_or(0);
         let mut k = self.sk.out_key(proto, 0, 0);
         (k.tos, k.mark) = (tos & 0xfc, mark);
         k.anysrc = self.inet.anysrc();
@@ -429,6 +434,7 @@ impl ProtoOps for RawSock {
             self.sk.bound_dev_if(),
             self.inet.tos(),
             self.sk.mark.load(Ordering::Relaxed),
+            self.proto(),
         )?;
         let mut s = self.inet.addr.lock();
         if s.saddr.is_unspecified() {
@@ -515,6 +521,8 @@ impl ProtoOps for RawSock {
             SOL_RAW => Some(Ok(OptOut::Bytes(
                 self.filter.load(Ordering::Relaxed).to_ne_bytes().to_vec(),
             ))),
+            // Linux inet_num
+            SOL_IP if opt == af_inet::IP_PROTOCOL => Some(Ok(OptOut::Int(i32::from(self.num)))),
             SOL_IP => Some(self.inet.getsockopt(opt)),
             _ => Some(Err(KernelError::OperationNotSupported)),
         }
@@ -553,7 +561,13 @@ impl ProtoOps for RawSock {
         let opt = c.opt(&self.inet, daddr);
         let hop = ipv4::TxOpt::first_hop(&opt, daddr);
         let tos = c.tos.unwrap_or_else(|| self.inet.tos());
-        let rt = self.route(hop, saddr, oif, tos, c.sockc.mark)?;
+        // An IP_HDRINCL packet may be of any protocol
+        let proto = if hdrincl {
+            c.protocol.unwrap_or(ipv4::IPPROTO_RAW)
+        } else {
+            self.proto()
+        };
+        let rt = self.route(hop, saddr, oif, tos, c.sockc.mark, proto)?;
         // Linux raw_sendmsg's do_confirm: fl4.daddr, the first hop
         if flags & MSG_CONFIRM != 0 && flags & MSG_PROBE != 0 {
             route::confirm_neigh(&rt, hop);
