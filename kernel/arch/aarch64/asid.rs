@@ -23,13 +23,18 @@
 //! Generic over the ASID count so that the host unit tests (`make
 //! test-arm`) can run it with a small ASID space.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::sync::IrqSpinlock;
 use crate::util::cpumask::NR_CPUS;
 
 /// Largest supported ASID space (16-bit ASIDs)
 const MAX_ASIDS: usize = 1 << 16;
+
+/// Cache-line padded active ASID slot per CPU to avoid false sharing
+/// on `switch_mm`.
+#[repr(align(64))]
+struct ActiveSlot(AtomicU64);
 
 struct Inner {
     /// ASIDs handed out in the current generation (bit 0 never: the
@@ -40,6 +45,9 @@ struct Inner {
     /// Per CPU: the ASID kept for a CPU that did not switch since the
     /// last rollover (its `active` entry was 0)
     reserved: [u64; NR_CPUS],
+    /// Per CPU: flush the TLB before the next switch (rollover); only
+    /// accessed under `AsidAlloc.inner`
+    flush_pending: [bool; NR_CPUS],
 }
 
 /// An ASID allocator (one per machine)
@@ -49,9 +57,7 @@ pub struct AsidAlloc {
     /// Current generation (multiples of the ASID count)
     generation: AtomicU64,
     /// Per CPU: `generation | asid` running there, 0 during a rollover
-    active: [AtomicU64; NR_CPUS],
-    /// Per CPU: flush the TLB before the next switch (rollover)
-    flush_pending: [AtomicBool; NR_CPUS],
+    active: [ActiveSlot; NR_CPUS],
     inner: IrqSpinlock<Inner>,
 }
 
@@ -61,12 +67,12 @@ impl AsidAlloc {
         Self {
             bits: AtomicU64::new(bits as u64),
             generation: AtomicU64::new(1 << bits),
-            active: [const { AtomicU64::new(0) }; NR_CPUS],
-            flush_pending: [const { AtomicBool::new(false) }; NR_CPUS],
+            active: [const { ActiveSlot(AtomicU64::new(0)) }; NR_CPUS],
             inner: IrqSpinlock::new(Inner {
                 map: [0; MAX_ASIDS / 64],
                 cur_idx: 1,
                 reserved: [0; NR_CPUS],
+                flush_pending: [false; NR_CPUS],
             }),
         }
     }
@@ -92,7 +98,7 @@ impl AsidAlloc {
 
     /// `id` belongs to the current generation
     fn gen_match(&self, id: u64) -> bool {
-        (id ^ self.generation.load(Ordering::Relaxed)) >> self.bits() == 0
+        (id ^ self.generation.load(Ordering::Acquire)) >> self.bits() == 0
     }
 
     /// The ASID for the address space with context `id` about to run on
@@ -100,12 +106,17 @@ impl AsidAlloc {
     /// this CPU must flush its whole TLB first (a rollover happened).
     pub fn switch(&self, cpu: u32, id: &AtomicU64) -> (u64, bool) {
         let c = cpu as usize;
-        let cur = id.load(Ordering::Relaxed);
-        let old_active = self.active[c].load(Ordering::Relaxed);
+        // Acquire pairs with slow-path Release stores to `id` and
+        // `generation` after `flush_context` clears `active[*]`, so a
+        // CPU seeing a post-rollover `id`/`generation` also sees
+        // `active[c] == 0` and takes the slow path to flush its TLB.
+        let cur = id.load(Ordering::Acquire);
+        let old_active = self.active[c].0.load(Ordering::Relaxed);
         if old_active != 0
             && self.gen_match(cur)
             && self.active[c]
-                .compare_exchange(old_active, cur, Ordering::Relaxed, Ordering::Relaxed)
+                .0
+                .compare_exchange(old_active, cur, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
         {
             return (self.asid(cur), false);
@@ -114,10 +125,10 @@ impl AsidAlloc {
         let mut cur = id.load(Ordering::Relaxed);
         if !self.gen_match(cur) {
             cur = self.new_context(&mut inner, cur);
-            id.store(cur, Ordering::Relaxed);
+            id.store(cur, Ordering::Release);
         }
-        let flush = self.flush_pending[c].swap(false, Ordering::Relaxed);
-        self.active[c].store(cur, Ordering::Relaxed);
+        let flush = core::mem::replace(&mut inner.flush_pending[c], false);
+        self.active[c].0.store(cur, Ordering::Release);
         (self.asid(cur), flush)
     }
 
@@ -139,11 +150,13 @@ impl AsidAlloc {
         let asid = match find_zero(&inner.map, inner.cur_idx, self.count()) {
             Some(a) => a,
             None => {
-                generation = self
-                    .generation
-                    .fetch_add(self.count() as u64, Ordering::Relaxed)
-                    + self.count() as u64;
+                let next_gen = generation + self.count() as u64;
+                // Clear all `active[*]` before publishing `next_gen` with
+                // Release so fast-path readers cannot match the new
+                // generation while observing a stale non-zero `active[c]`.
                 self.flush_context(inner);
+                self.generation.store(next_gen, Ordering::Release);
+                generation = next_gen;
                 find_zero(&inner.map, 1, self.count()).expect("no ASID after rollover")
             }
         };
@@ -163,7 +176,7 @@ impl AsidAlloc {
         );
         inner.map.fill(0);
         for c in 0..NR_CPUS {
-            let mut asid = self.active[c].swap(0, Ordering::Relaxed);
+            let mut asid = self.active[c].0.swap(0, Ordering::AcqRel);
             // A CPU that did not switch since the last rollover runs
             // the address space it reserved then
             if asid == 0 {
@@ -173,9 +186,7 @@ impl AsidAlloc {
             inner.reserved[c] = asid;
         }
         // Bit 0 (the kernel's ASID) may be marked by an idle CPU: harmless
-        for f in &self.flush_pending {
-            f.store(true, Ordering::Relaxed);
-        }
+        inner.flush_pending.fill(true);
     }
 
     /// A CPU holding `old` reserved now holds `new` (same ASID, current
