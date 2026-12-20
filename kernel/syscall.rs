@@ -2,8 +2,14 @@
 //! sys_call_table): [`Sys`] names a call, each arch maps its numbers
 //! to it (`arch::*::syscall::sys_of`).
 
+use crate::task::Fd;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, SysRet};
+
+#[inline]
+fn fd(raw: u64) -> Fd {
+    Fd::from_raw(raw as i32)
+}
 
 /// A system call, independent of its per-arch number
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -363,7 +369,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
                 .ret() as u64
         }
         Sys::Clone3 => crate::task::syscall::sys_clone3(UserPtr::new(a[0]), a[1]).ret() as u64,
-        Sys::Close => crate::fs::syscall::sys_close(a[0] as i32).ret() as u64,
+        Sys::Close => crate::fs::syscall::sys_close(fd(a[0])).ret() as u64,
         Sys::CloseRange => {
             crate::fs::syscall::sys_close_range(a[0] as u32, a[1] as u32, a[2] as u32).ret() as u64
         }
@@ -371,28 +377,23 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             crate::net::syscall::sys_connect(a[0] as i32, UserPtr::new(a[1]), a[2]).ret() as u64
         }
         Sys::CopyFileRange => crate::fs::splice::sys_copy_file_range(
-            a[0] as i32,
+            fd(a[0]),
             UserPtr::new(a[1]),
-            a[2] as i32,
+            fd(a[2]),
             UserPtr::new(a[3]),
             a[4],
             a[5] as u32,
         )
         .ret() as u64,
-        Sys::Dup => crate::fs::syscall::sys_dup(a[0] as i32).ret() as u64,
-        Sys::Dup3 => {
-            crate::fs::syscall::sys_dup3(a[0] as i32, a[1] as i32, a[2] as u32).ret() as u64
-        }
+        Sys::Dup => crate::fs::syscall::sys_dup(fd(a[0])).ret() as u64,
+        Sys::Dup3 => crate::fs::syscall::sys_dup3(fd(a[0]), fd(a[1]), a[2] as u32).ret() as u64,
         Sys::EpollCreate1 => crate::io::epoll::sys_epoll_create1(a[0] as i32).ret() as u64,
-        Sys::EpollCtl => crate::io::epoll::sys_epoll_ctl(
-            a[0] as i32,
-            a[1] as i32,
-            a[2] as i32,
-            UserPtr::new(a[3]),
-        )
-        .ret() as u64,
+        Sys::EpollCtl => {
+            crate::io::epoll::sys_epoll_ctl(fd(a[0]), a[1] as i32, fd(a[2]), UserPtr::new(a[3]))
+                .ret() as u64
+        }
         Sys::EpollPwait => crate::io::epoll::sys_epoll_pwait(
-            a[0] as i32,
+            fd(a[0]),
             UserPtr::new(a[1]),
             a[2] as i32,
             a[3] as i32,
@@ -401,7 +402,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         )
         .ret() as u64,
         Sys::EpollPwait2 => crate::io::epoll::sys_epoll_pwait2(
-            a[0] as i32,
+            fd(a[0]),
             UserPtr::new(a[1]),
             a[2] as i32,
             UserPtr::new(a[3]),
@@ -440,26 +441,26 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         )
         .ret() as u64,
         Sys::Fadvise64 => {
-            crate::fs::syscall::sys_fadvise64(a[0] as i32, a[1] as i64, a[2] as i64, a[3] as i32)
-                .ret() as u64
+            crate::fs::syscall::sys_fadvise64(fd(a[0]), a[1] as i64, a[2] as i64, a[3] as i32).ret()
+                as u64
         }
         Sys::Fallocate => {
-            crate::fs::misc::sys_fallocate(a[0] as i32, a[1] as i32, a[2] as i64, a[3] as i64).ret()
+            crate::fs::misc::sys_fallocate(fd(a[0]), a[1] as i32, a[2] as i64, a[3] as i64).ret()
                 as u64
         }
         Sys::FanotifyInit => {
             crate::io::fanotify::sys_fanotify_init(a[0] as u32, a[1] as u32).ret() as u64
         }
         Sys::FanotifyMark => crate::io::fanotify::sys_fanotify_mark(
-            a[0] as i32,
+            fd(a[0]),
             a[1] as u32,
             a[2],
             a[3] as i32,
             UserPtr::new(a[4]),
         )
         .ret() as u64,
-        Sys::Fchdir => crate::fs::syscall::sys_fchdir(a[0] as i32).ret() as u64,
-        Sys::Fchmod => crate::fs::syscall::sys_fchmod(a[0] as i32, a[1] as u32).ret() as u64,
+        Sys::Fchdir => crate::fs::syscall::sys_fchdir(fd(a[0])).ret() as u64,
+        Sys::Fchmod => crate::fs::syscall::sys_fchmod(fd(a[0]), a[1] as u32).ret() as u64,
         Sys::Fchmodat => crate::fs::syscall::sys_fchmodat(
             a[0] as i32,
             UserPtr::new(a[1]),
@@ -475,7 +476,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         )
         .ret() as u64,
         Sys::Fchown => {
-            crate::fs::syscall::sys_fchown(a[0] as i32, a[1] as u32, a[2] as u32).ret() as u64
+            crate::fs::syscall::sys_fchown(fd(a[0]), a[1] as u32, a[2] as u32).ret() as u64
         }
         Sys::Fchownat => crate::fs::syscall::sys_fchownat(
             a[0] as i32,
@@ -485,36 +486,34 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             a[4] as i32,
         )
         .ret() as u64,
-        Sys::Fcntl => crate::fs::syscall::sys_fcntl(a[0] as i32, a[1] as i32, a[2]).ret() as u64,
-        Sys::Fdatasync => crate::fs::syscall::sys_fdatasync(a[0] as i32).ret() as u64,
+        Sys::Fcntl => crate::fs::syscall::sys_fcntl(fd(a[0]), a[1] as i32, a[2]).ret() as u64,
+        Sys::Fdatasync => crate::fs::syscall::sys_fdatasync(fd(a[0])).ret() as u64,
         Sys::Fgetxattr => crate::fs::syscall::sys_fgetxattr(
-            a[0] as i32,
+            fd(a[0]),
             UserPtr::new(a[1]),
             UserPtr::new(a[2]),
             a[3],
         )
         .ret() as u64,
         Sys::Flistxattr => {
-            crate::fs::syscall::sys_flistxattr(a[0] as i32, UserPtr::new(a[1]), a[2]).ret() as u64
+            crate::fs::syscall::sys_flistxattr(fd(a[0]), UserPtr::new(a[1]), a[2]).ret() as u64
         }
-        Sys::Flock => crate::fs::flock::sys_flock(a[0] as i32, a[1] as i32).ret() as u64,
+        Sys::Flock => crate::fs::flock::sys_flock(fd(a[0]), a[1] as i32).ret() as u64,
         Sys::Fremovexattr => {
-            crate::fs::syscall::sys_fremovexattr(a[0] as i32, UserPtr::new(a[1])).ret() as u64
+            crate::fs::syscall::sys_fremovexattr(fd(a[0]), UserPtr::new(a[1])).ret() as u64
         }
         Sys::Fsetxattr => crate::fs::syscall::sys_fsetxattr(
-            a[0] as i32,
+            fd(a[0]),
             UserPtr::new(a[1]),
             UserPtr::new(a[2]),
             a[3],
             a[4] as i32,
         )
         .ret() as u64,
-        Sys::Fstat => crate::fs::syscall::sys_fstat(a[0] as i32, UserPtr::new(a[1])).ret() as u64,
-        Sys::Fstatfs => {
-            crate::fs::syscall::sys_fstatfs(a[0] as i32, UserPtr::new(a[1])).ret() as u64
-        }
-        Sys::Fsync => crate::fs::syscall::sys_fsync(a[0] as i32).ret() as u64,
-        Sys::Ftruncate => crate::fs::syscall::sys_ftruncate(a[0] as i32, a[1] as i64).ret() as u64,
+        Sys::Fstat => crate::fs::syscall::sys_fstat(fd(a[0]), UserPtr::new(a[1])).ret() as u64,
+        Sys::Fstatfs => crate::fs::syscall::sys_fstatfs(fd(a[0]), UserPtr::new(a[1])).ret() as u64,
+        Sys::Fsync => crate::fs::syscall::sys_fsync(fd(a[0])).ret() as u64,
+        Sys::Ftruncate => crate::fs::syscall::sys_ftruncate(fd(a[0]), a[1] as i64).ret() as u64,
         Sys::Futex => crate::task::futex::sys_futex(
             UserPtr::new(a[0]),
             a[1] as u32,
@@ -540,7 +539,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         .ret() as u64,
         Sys::Getcwd => crate::fs::syscall::sys_getcwd(UserPtr::new(a[0]), a[1]).ret() as u64,
         Sys::Getdents64 => {
-            crate::fs::syscall::sys_getdents64(a[0] as i32, UserPtr::new(a[1]), a[2]).ret() as u64
+            crate::fs::syscall::sys_getdents64(fd(a[0]), UserPtr::new(a[1]), a[2]).ret() as u64
         }
         Sys::Getegid => {
             crate::task::syscall::sys_getegid(crate::task::percpu::current_cred().egid).ret() as u64
@@ -580,7 +579,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         )
         .ret() as u64,
         Sys::FinitModule => {
-            crate::module::syscall::sys_finit_module(a[0] as i32, UserPtr::new(a[1]), a[2] as u32)
+            crate::module::syscall::sys_finit_module(fd(a[0]), UserPtr::new(a[1]), a[2] as u32)
                 .ret() as u64
         }
         Sys::DeleteModule => {
@@ -651,14 +650,14 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         )
         .ret() as u64,
         Sys::InotifyAddWatch => {
-            crate::io::inotify::sys_inotify_add_watch(a[0] as i32, UserPtr::new(a[1]), a[2] as u32)
+            crate::io::inotify::sys_inotify_add_watch(fd(a[0]), UserPtr::new(a[1]), a[2] as u32)
                 .ret() as u64
         }
         Sys::InotifyInit1 => crate::io::inotify::sys_inotify_init1(a[0] as i32).ret() as u64,
         Sys::InotifyRmWatch => {
-            crate::io::inotify::sys_inotify_rm_watch(a[0] as i32, a[1] as i32).ret() as u64
+            crate::io::inotify::sys_inotify_rm_watch(fd(a[0]), a[1] as i32).ret() as u64
         }
-        Sys::Ioctl => crate::fs::syscall::sys_ioctl(a[0] as i32, a[1] as u32, a[2]).ret() as u64,
+        Sys::Ioctl => crate::fs::syscall::sys_ioctl(fd(a[0]), a[1] as u32, a[2]).ret() as u64,
         Sys::IoprioGet => {
             crate::task::syscall::sys_ioprio_get(a[0] as i32, a[1] as i32).ret() as u64
         }
@@ -735,7 +734,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
                 as u64
         }
         Sys::Lseek => {
-            crate::fs::syscall::sys_lseek(a[0] as i32, a[1] as i64, a[2] as i32).ret() as u64
+            crate::fs::syscall::sys_lseek(fd(a[0]), a[1] as i64, a[2] as i32).ret() as u64
         }
         Sys::Lsetxattr => crate::fs::syscall::sys_lsetxattr(
             UserPtr::new(a[0]),
@@ -801,10 +800,10 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         .ret() as u64,
         Sys::Mprotect => crate::mm::syscall::sys_mprotect(a[0], a[1], a[2] as u32).ret() as u64,
         Sys::MqGetsetattr => {
-            crate::ipc::sys_mq_getsetattr(a[0] as i32, UserPtr::new(a[1]), UserPtr::new(a[2])).ret()
+            crate::ipc::sys_mq_getsetattr(fd(a[0]), UserPtr::new(a[1]), UserPtr::new(a[2])).ret()
                 as u64
         }
-        Sys::MqNotify => crate::ipc::sys_mq_notify(a[0] as i32, UserPtr::new(a[1])).ret() as u64,
+        Sys::MqNotify => crate::ipc::sys_mq_notify(fd(a[0]), UserPtr::new(a[1])).ret() as u64,
         Sys::MqOpen => crate::ipc::sys_mq_open(
             UserPtr::new(a[0]),
             a[1] as i32,
@@ -813,7 +812,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         )
         .ret() as u64,
         Sys::MqTimedreceive => crate::ipc::sys_mq_timedreceive(
-            a[0] as i32,
+            fd(a[0]),
             UserPtr::new(a[1]),
             a[2] as usize,
             UserPtr::new(a[3]),
@@ -821,7 +820,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         )
         .ret() as u64,
         Sys::MqTimedsend => crate::ipc::sys_mq_timedsend(
-            a[0] as i32,
+            fd(a[0]),
             UserPtr::new(a[1]),
             a[2] as usize,
             a[3] as u32,
@@ -888,14 +887,13 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         Sys::PerfEventOpen => KernelError::OperationNotSupported.sysret() as u64,
         Sys::Personality => crate::task::syscall::sys_personality(a[0] as u32).ret() as u64,
         Sys::PidfdGetfd => {
-            crate::task::syscall::sys_pidfd_getfd(a[0] as i32, a[1] as i32, a[2] as u32).ret()
-                as u64
+            crate::task::syscall::sys_pidfd_getfd(fd(a[0]), fd(a[1]), a[2] as u32).ret() as u64
         }
         Sys::PidfdOpen => {
             crate::task::syscall::sys_pidfd_open(i64::from(a[0] as i32), a[1] as u32).ret() as u64
         }
         Sys::PidfdSendSignal => crate::task::syscall::sys_pidfd_send_signal(
-            a[0] as i32,
+            fd(a[0]),
             a[1] as i32,
             UserPtr::new(a[2]),
             a[3] as u32,
@@ -918,18 +916,15 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             crate::task::syscall::sys_prctl(a[0] as i32, a[1], a[2], a[3], a[4]).ret() as u64
         }
         Sys::Pread64 => {
-            crate::fs::syscall::sys_pread64(a[0] as i32, UserPtr::new(a[1]), a[2], a[3] as i64)
+            crate::fs::syscall::sys_pread64(fd(a[0]), UserPtr::new(a[1]), a[2], a[3] as i64).ret()
+                as u64
+        }
+        Sys::Preadv => {
+            crate::fs::syscall::sys_preadv(fd(a[0]), UserPtr::new(a[1]), a[2] as i32, a[3] as i64)
                 .ret() as u64
         }
-        Sys::Preadv => crate::fs::syscall::sys_preadv(
-            a[0] as i32,
-            UserPtr::new(a[1]),
-            a[2] as i32,
-            a[3] as i64,
-        )
-        .ret() as u64,
         Sys::Preadv2 => crate::fs::syscall::sys_preadv2(
-            a[0] as i32,
+            fd(a[0]),
             UserPtr::new(a[1]),
             a[2] as i32,
             a[3] as i64,
@@ -975,29 +970,24 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
                 as u64
         }
         Sys::Pwrite64 => {
-            crate::fs::syscall::sys_pwrite64(a[0] as i32, UserPtr::new(a[1]), a[2], a[3] as i64)
+            crate::fs::syscall::sys_pwrite64(fd(a[0]), UserPtr::new(a[1]), a[2], a[3] as i64).ret()
+                as u64
+        }
+        Sys::Pwritev => {
+            crate::fs::syscall::sys_pwritev(fd(a[0]), UserPtr::new(a[1]), a[2] as i32, a[3] as i64)
                 .ret() as u64
         }
-        Sys::Pwritev => crate::fs::syscall::sys_pwritev(
-            a[0] as i32,
-            UserPtr::new(a[1]),
-            a[2] as i32,
-            a[3] as i64,
-        )
-        .ret() as u64,
         Sys::Pwritev2 => crate::fs::syscall::sys_pwritev2(
-            a[0] as i32,
+            fd(a[0]),
             UserPtr::new(a[1]),
             a[2] as i32,
             a[3] as i64,
             a[5] as i32,
         )
         .ret() as u64,
-        Sys::Read => {
-            crate::fs::syscall::sys_read(a[0] as i32, UserPtr::new(a[1]), a[2]).ret() as u64
-        }
+        Sys::Read => crate::fs::syscall::sys_read(fd(a[0]), UserPtr::new(a[1]), a[2]).ret() as u64,
         Sys::Readahead => {
-            crate::fs::syscall::sys_readahead(a[0] as i32, a[1] as i64, a[2] as usize).ret() as u64
+            crate::fs::syscall::sys_readahead(fd(a[0]), a[1] as i64, a[2] as usize).ret() as u64
         }
         Sys::Readlinkat => crate::fs::syscall::sys_readlinkat(
             a[0] as i32,
@@ -1007,7 +997,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         )
         .ret() as u64,
         Sys::Readv => {
-            crate::fs::syscall::sys_readv(a[0] as i32, UserPtr::new(a[1]), a[2] as i32).ret() as u64
+            crate::fs::syscall::sys_readv(fd(a[0]), UserPtr::new(a[1]), a[2] as i32).ret() as u64
         }
         Sys::Reboot => {
             crate::power::sys_reboot(a[0] as u32, a[1] as u32, a[2] as u32, a[3]).ret() as u64
@@ -1152,13 +1142,10 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             UserPtr::new(a[3]),
         )
         .ret() as u64,
-        Sys::Sendfile => crate::fs::splice::sys_sendfile64(
-            a[0] as i32,
-            a[1] as i32,
-            UserPtr::new(a[2]),
-            a[3] as usize,
-        )
-        .ret() as u64,
+        Sys::Sendfile => {
+            crate::fs::splice::sys_sendfile64(fd(a[0]), fd(a[1]), UserPtr::new(a[2]), a[3] as usize)
+                .ret() as u64
+        }
         Sys::Sendmmsg => crate::net::syscall::sys_sendmmsg(
             a[0] as i32,
             UserPtr::new(a[1]),
@@ -1204,7 +1191,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             UserPtr::new(a[2]),
         )
         .ret() as u64,
-        Sys::Setns => crate::ns::sys_setns(a[0] as i32, a[1] as i32).ret() as u64,
+        Sys::Setns => crate::ns::sys_setns(fd(a[0]), a[1] as i32).ret() as u64,
         Sys::Listns => crate::ns::listns::sys_listns(a[0], a[1], a[2], a[3] as u32).ret() as u64,
         Sys::OpenTree => {
             crate::fs::mount_api::sys_open_tree(a[0] as i32, UserPtr::new(a[1]), a[2] as u32).ret()
@@ -1222,7 +1209,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             crate::fs::mount_api::sys_fsopen(UserPtr::new(a[0]), a[1] as u32).ret() as u64
         }
         Sys::Fsconfig => crate::fs::mount_api::sys_fsconfig(
-            a[0] as i32,
+            fd(a[0]),
             a[1] as u32,
             UserPtr::new(a[2]),
             UserPtr::new(a[3]),
@@ -1230,7 +1217,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         )
         .ret() as u64,
         Sys::Fsmount => {
-            crate::fs::mount_api::sys_fsmount(a[0] as i32, a[1] as u32, a[2] as u32).ret() as u64
+            crate::fs::mount_api::sys_fsmount(fd(a[0]), a[1] as u32, a[2] as u32).ret() as u64
         }
         Sys::Fspick => {
             crate::fs::mount_api::sys_fspick(a[0] as i32, UserPtr::new(a[1]), a[2] as u32).ret()
@@ -1363,9 +1350,9 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         )
         .ret() as u64,
         Sys::Splice => crate::fs::splice::sys_splice(
-            a[0] as i32,
+            fd(a[0]),
             UserPtr::new(a[1]),
-            a[2] as i32,
+            fd(a[2]),
             UserPtr::new(a[3]),
             a[4] as usize,
             a[5] as u32,
@@ -1389,22 +1376,18 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
                 .ret() as u64
         }
         Sys::Sync => crate::fs::syscall::sys_sync().ret() as u64,
-        Sys::Syncfs => crate::fs::syscall::sys_syncfs(a[0] as i32).ret() as u64,
-        Sys::SyncFileRange => crate::fs::syscall::sys_sync_file_range(
-            a[0] as i32,
-            a[1] as i64,
-            a[2] as i64,
-            a[3] as u32,
-        )
-        .ret() as u64,
+        Sys::Syncfs => crate::fs::syscall::sys_syncfs(fd(a[0])).ret() as u64,
+        Sys::SyncFileRange => {
+            crate::fs::syscall::sys_sync_file_range(fd(a[0]), a[1] as i64, a[2] as i64, a[3] as u32)
+                .ret() as u64
+        }
         Sys::Sysinfo => crate::task::syscall::sys_sysinfo(UserPtr::new(a[0])).ret() as u64,
         Sys::Syslog => {
             crate::task::syscall::sys_syslog(a[0] as i32, UserPtr::new(a[1]), a[2] as i32).ret()
                 as u64
         }
         Sys::Tee => {
-            crate::fs::splice::sys_tee(a[0] as i32, a[1] as i32, a[2] as usize, a[3] as u32).ret()
-                as u64
+            crate::fs::splice::sys_tee(fd(a[0]), fd(a[1]), a[2] as usize, a[3] as u32).ret() as u64
         }
         Sys::Tgkill => crate::signal::syscall::sys_tgkill(
             i64::from(a[0] as i32),
@@ -1416,11 +1399,11 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             crate::time::time_syscall::sys_timerfd_create(a[0] as i32, a[1] as i32).ret() as u64
         }
         Sys::TimerfdGettime => {
-            crate::time::time_syscall::sys_timerfd_gettime(a[0] as i32, UserPtr::new(a[1])).ret()
+            crate::time::time_syscall::sys_timerfd_gettime(fd(a[0]), UserPtr::new(a[1])).ret()
                 as u64
         }
         Sys::TimerfdSettime => crate::time::time_syscall::sys_timerfd_settime(
-            a[0] as i32,
+            fd(a[0]),
             a[1] as i32,
             UserPtr::new(a[2]),
             UserPtr::new(a[3]),
@@ -1473,7 +1456,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         .ret() as u64,
         Sys::Vhangup => crate::tty::sys_vhangup().ret() as u64,
         Sys::Vmsplice => crate::fs::splice::sys_vmsplice(
-            a[0] as i32,
+            fd(a[0]),
             UserPtr::new(a[1]),
             a[2] as usize,
             a[3] as u32,
@@ -1495,9 +1478,10 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         )
         .ret() as u64,
         Sys::Write => {
-            crate::fs::syscall::sys_write(a[0] as i32, UserPtr::new(a[1]), a[2]).ret() as u64
+            crate::fs::syscall::sys_write(fd(a[0]), UserPtr::new(a[1]), a[2]).ret() as u64
         }
-        Sys::Writev => crate::fs::syscall::sys_writev(a[0] as i32, UserPtr::new(a[1]), a[2] as i32)
-            .ret() as u64,
+        Sys::Writev => {
+            crate::fs::syscall::sys_writev(fd(a[0]), UserPtr::new(a[1]), a[2] as i32).ret() as u64
+        }
     }
 }

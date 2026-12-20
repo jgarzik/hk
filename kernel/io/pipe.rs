@@ -199,7 +199,7 @@ impl PipePage {
     #[expect(clippy::mut_from_ref)]
     pub unsafe fn bytes(&self) -> &mut [u8] {
         // SAFETY: the page's own frame; the caller's contract
-        unsafe { crate::mm::page::frame_bytes(self.frame) }
+        unsafe { crate::mm::page::frame_bytes(crate::mm::PhysAddr::new(self.frame)) }
     }
 }
 
@@ -773,14 +773,16 @@ impl Pipe {
         }
     }
 
-    /// A read end is open (exact under `inner`, a snapshot without)
+    /// A read end is open (exact under `inner`, Release/Acquire paired with
+    /// `PipeGuard::count` so lockless `poll()` observes prior ring updates)
     pub fn has_readers(&self) -> bool {
-        self.readers.load(Ordering::Relaxed) > 0
+        self.readers.load(Ordering::Acquire) > 0
     }
 
-    /// A write end is open (exact under `inner`, a snapshot without)
+    /// A write end is open (exact under `inner`, Release/Acquire paired with
+    /// `PipeGuard::count` so lockless `poll()` observes prior ring updates)
     pub fn has_writers(&self) -> bool {
-        self.writers.load(Ordering::Relaxed) > 0
+        self.writers.load(Ordering::Acquire) > 0
     }
 
     /// Wake readers' waits and polls (rd_wait with EPOLLIN | EPOLLRDNORM)
@@ -877,9 +879,12 @@ impl PipeGuard<'_> {
 
     /// Change one of the pipe's counts (`readers`, `writers`,
     /// `r_counter`, `w_counter`) by `d`: under `inner` (this guard), so a
-    /// load and a store
+    /// plain load and Release store (paired with Acquire in `has_writers` /
+    /// `has_readers` so `poll()` never observes closed writers ahead of the
+    /// data they wrote before closing).
     fn count(&self, c: &AtomicU32, d: i32) {
-        crate::sync::Sole::sole_add(c, d as u32);
+        let next = c.load(Ordering::Relaxed).wrapping_add(d as u32);
+        c.store(next, Ordering::Release);
     }
 }
 
@@ -1017,7 +1022,7 @@ impl FileOps for PipeReadFileOps {
         self
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         pipe_ioctl(file, cmd, arg)
     }
 
@@ -1044,13 +1049,17 @@ impl FileOps for PipeReadFileOps {
             poll_table.poll_wait(&pipe.wait_queue);
         }
 
-        // Lockless, like Linux pipe_poll (epoll polls under a spin lock)
+        // Lockless, like Linux pipe_poll (epoll polls under a spin lock).
+        // Load `writers` (Acquire) BEFORE `ring_empty()` (Acquire) so on
+        // weak-memory CPUs (ARM64) a writer's data written before closing
+        // cannot be missed if we observe `!has_writers`.
+        let has_writers = pipe.has_writers();
         let mut mask = 0u16;
         if !pipe.ring_empty() {
             mask |= POLLIN | POLLRDNORM;
         }
         // Write end closed: EOF once drained
-        if !pipe.has_writers() && mask == 0 {
+        if !has_writers && mask == 0 {
             mask |= POLLHUP;
         }
         mask
@@ -1084,7 +1093,7 @@ impl FileOps for PipeWriteFileOps {
         self
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         pipe_ioctl(file, cmd, arg)
     }
 
@@ -1148,12 +1157,12 @@ impl FileOps for PipeWriteFileOps {
 
 /// FIONREAD: the bytes buffered, under the pipe's lock (Linux
 /// pipe_ioctl); anything else ENOTTY
-fn pipe_ioctl(file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
-    if cmd != crate::fs::file::FIONREAD {
+fn pipe_ioctl(file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
+    if cmd != crate::fs::ioctl::FIONREAD {
         return Err(KernelError::NotTty);
     }
     let n = pipe_of(file)?.lock().bytes_available();
-    crate::fs::file::put_fionread(arg, n as i64)
+    crate::fs::ioctl::put_fionread(arg, n as i64)
 }
 
 /// The pipe behind a pipe file or an open FIFO
@@ -1202,7 +1211,7 @@ impl FileOps for FifoFileOps {
         self
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         pipe_ioctl(file, cmd, arg)
     }
 
@@ -1367,10 +1376,12 @@ impl FileOps for FifoFileOps {
         let mode = file.get_flags() & flags::O_ACCMODE;
         let mut mask = 0u16;
         if mode != flags::O_WRONLY {
+            let has_writers = pipe.has_writers();
+            let w_counter = pipe.w_counter.load(Ordering::Acquire);
             if !pipe.ring_empty() {
                 mask |= POLLIN | POLLRDNORM;
             }
-            if !pipe.has_writers() && pipe.w_counter.load(Ordering::Acquire) != f.w_version {
+            if !has_writers && w_counter != f.w_version {
                 mask |= POLLHUP;
             }
         }

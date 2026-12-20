@@ -26,7 +26,7 @@ use crate::util::error::{KernelError, KernelResult};
 
 /// The socket behind `fd`: EBADF, or ENOTSOCK for other files
 fn sockfd(fd: i32) -> KernelResult<(FileRef, Arc<dyn ProtoOps>)> {
-    let file = fget(fd)?;
+    let file = fget(crate::task::Fd::from_raw(fd))?;
     let s = sock_of(&file).ok_or(KernelError::NotSocket)?;
     Ok((file, s))
 }
@@ -37,7 +37,7 @@ fn fd_flags(cloexec: bool) -> u32 {
 }
 
 /// Install `file` in a new descriptor, close-on-exec if `cloexec`
-pub fn fd_install(file: FileRef, cloexec: bool) -> KernelResult<i32> {
+pub fn fd_install(file: FileRef, cloexec: bool) -> KernelResult<crate::task::Fd> {
     crate::fs::io::fd_install(file, fd_flags(cloexec))
 }
 
@@ -50,7 +50,7 @@ fn type_flags(f: i32) -> KernelResult<(bool, bool)> {
 }
 
 /// socket(domain, type, protocol)
-pub fn sys_socket(domain: i32, stype: i32, protocol: i32) -> KernelResult<i32> {
+pub fn sys_socket(domain: i32, stype: i32, protocol: i32) -> KernelResult<crate::task::Fd> {
     let (nb, cloexec) = type_flags(stype & !SOCK_TYPE_MASK)?;
     let s = create_logged(domain, stype & SOCK_TYPE_MASK, protocol)?;
     fd_install(sock_alloc_file(s, nb)?, cloexec)
@@ -99,7 +99,7 @@ pub fn sys_socketpair(
     let fl = fd_flags(cloexec);
     let fd1 = crate::fs::io::get_unused_fd_flags(fl)?;
     let fd2 = crate::fs::io::get_unused_fd_flags(fl)?;
-    sv.write(&[fd1.fd(), fd2.fd()])?;
+    sv.write(&[fd1.fd().raw(), fd2.fd().raw()])?;
     fd1.install(fa);
     fd2.install(fb);
     Ok(())
@@ -164,7 +164,7 @@ pub fn sys_accept4(
             .map_err(|_| KernelError::ConnectionAborted)?;
         addr_out(addr, lenp, &a)?;
     }
-    Ok(newfd.install(newfile))
+    Ok(newfd.install(newfile).raw())
 }
 
 /// getsockname(fd, addr, addrlen)

@@ -33,7 +33,7 @@ use alloc::vec::Vec;
 
 use crate::sync::RwSem;
 use crate::sync::spin::RwLock;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::mm::filemap::{self, Aops};
 
@@ -59,7 +59,7 @@ impl Aops for RamfsAops {
     fn read_folio(&self, _inode: &Inode, phys: u64, _index: u64) -> Result<(), KernelError> {
         filemap::zero_page(phys, 0);
         filemap::set_uptodate(phys);
-        crate::mm::page::unlock_page(phys);
+        crate::mm::page::unlock_page(crate::mm::PhysAddr::new(phys));
         Ok(())
     }
 
@@ -159,20 +159,19 @@ pub struct RamfsInodeData {
     /// Children (for directories) - maps name to inode
     pub children: RwSem<Children>,
 
-    /// Extended attributes (name -> value)
+    /// Extended attributes (name -> value) and charged byte total
     pub xattrs: Xattrs,
 
     /// The superblock's xattr space this inode's attributes are charged
-    /// to (set by the first charge) and how much they hold, returned
-    /// when the inode is freed (Linux shmem_evict_inode)
+    /// to (set by the first charge), returned when the inode is freed
+    /// (Linux shmem_evict_inode)
     xattr_pool: spin::Once<Arc<tmpfs::Acct>>,
-    xattr_bytes: AtomicU64,
 }
 
 impl Drop for RamfsInodeData {
     fn drop(&mut self) {
         if let Some(pool) = self.xattr_pool.get() {
-            pool.give_ispace(*self.xattr_bytes.get_mut());
+            pool.give_ispace(self.xattrs.bytes_mut());
         }
     }
 }
@@ -183,28 +182,50 @@ struct Xattr {
     value: Vec<u8>,
 }
 
+#[derive(Default)]
+struct XattrsInner {
+    entries: Vec<Xattr>,
+    /// Total charged xattr space accounted to `xattr_pool`, updated under the
+    /// `Xattrs` write lock with `saturating_sub` (safe across `nr_inodes=0`).
+    bytes: u64,
+}
+
 /// An inode's extended attributes, sorted by name (Linux simple_xattrs:
 /// an rbtree by name). Everything an attribute needs is allocated
 /// before the spin lock (Linux simple_xattr_alloc), and the list grows
 /// with it released (`kmem::spare`): nothing allocates under it.
 #[derive(Default)]
-pub struct Xattrs(RwLock<Vec<Xattr>>);
+pub struct Xattrs(RwLock<XattrsInner>);
 
 impl Xattrs {
     fn find(v: &[Xattr], name: &[u8]) -> Result<usize, usize> {
         v.binary_search_by(|x| x.name.as_slice().cmp(name))
     }
 
+    fn bytes_mut(&mut self) -> u64 {
+        self.0.get_mut().bytes
+    }
+
     /// `f` on the value of `name`, if it has one
     fn get<R>(&self, name: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-        let v = self.0.read();
-        Self::find(&v, name).ok().map(|i| f(&v[i].value))
+        let inner = self.0.read();
+        Self::find(&inner.entries, name)
+            .ok()
+            .map(|i| f(&inner.entries[i].value))
     }
 
     /// Set `name` to `value` (a copy the caller made): EEXIST with
     /// XATTR_CREATE if it has one, ENODATA with XATTR_REPLACE if not,
-    /// ENOMEM; the value replaced (Linux simple_xattr_set)
-    fn set(&self, name: &[u8], value: Vec<u8>, flags: u32) -> Result<Option<Vec<u8>>, KernelError> {
+    /// ENOMEM; the value replaced (Linux simple_xattr_set). When `charged` is
+    /// true, updates `bytes` atomically under the write lock.
+    fn set(
+        &self,
+        name: &[u8],
+        value: Vec<u8>,
+        flags: u32,
+        charged: bool,
+        need: u64,
+    ) -> Result<Option<Vec<u8>>, KernelError> {
         let new = Xattr {
             name: crate::util::kmem::try_to_vec(name)?,
             value,
@@ -212,30 +233,46 @@ impl Xattrs {
         // Whatever is left of `new` and the replaced value are freed
         // after the guard (declared later, dropped first)
         loop {
-            let mut v = self.0.write();
-            match Self::find(&v, name) {
+            let mut inner = self.0.write();
+            match Self::find(&inner.entries, name) {
                 Ok(_) if flags & XATTR_CREATE != 0 => return Err(KernelError::AlreadyExists),
                 Err(_) if flags & XATTR_REPLACE != 0 => return Err(KernelError::NoData),
-                Ok(i) => return Ok(Some(core::mem::replace(&mut v[i].value, new.value))),
-                Err(i) if v.len() < v.capacity() => {
-                    v.insert(i, new);
+                Ok(i) => {
+                    let old = core::mem::replace(&mut inner.entries[i].value, new.value);
+                    if charged {
+                        let back = xattr_space(name, old.len());
+                        inner.bytes = inner.bytes.saturating_add(need).saturating_sub(back);
+                    }
+                    return Ok(Some(old));
+                }
+                Err(i) if inner.entries.len() < inner.entries.capacity() => {
+                    inner.entries.insert(i, new);
+                    if charged {
+                        inner.bytes = inner.bytes.saturating_add(need);
+                    }
                     return Ok(None);
                 }
                 Err(_) => {}
             }
-            let cap = v.capacity();
-            drop(v);
+            let cap = inner.entries.capacity();
+            drop(inner);
             let bigger = crate::util::kmem::spare(cap)?;
-            let old = crate::util::kmem::adopt(&mut self.0.write(), bigger);
+            let old = crate::util::kmem::adopt(&mut self.0.write().entries, bigger);
             drop(old);
         }
     }
 
-    /// Remove `name`: its value, ENODATA if it has none
-    fn remove(&self, name: &[u8]) -> Result<Xattr, KernelError> {
-        let mut v = self.0.write();
-        let i = Self::find(&v, name).map_err(|_| KernelError::NoData)?;
-        Ok(v.remove(i))
+    /// Remove `name`: its value, ENODATA if it has none; when `charged` is
+    /// true, subtracts its space with `saturating_sub` under the write lock.
+    fn remove(&self, name: &[u8], charged: bool) -> Result<Xattr, KernelError> {
+        let mut inner = self.0.write();
+        let i = Self::find(&inner.entries, name).map_err(|_| KernelError::NoData)?;
+        let old = inner.entries.remove(i);
+        if charged {
+            let n = xattr_space(name, old.value.len());
+            inner.bytes = inner.bytes.saturating_sub(n);
+        }
+        Ok(old)
     }
 
     /// The names, each NUL-terminated, into `list` (Linux
@@ -243,7 +280,8 @@ impl Xattrs {
     /// length, ERANGE if `list` is too short. `trusted.*` entries are
     /// omitted unless `show_trusted` (caller holds `CAP_SYS_ADMIN`).
     fn list(&self, list: &mut [u8], show_trusted: bool) -> Result<usize, KernelError> {
-        let v = self.0.read();
+        let inner = self.0.read();
+        let v = &inner.entries;
         let visible = |x: &&Xattr| show_trusted || !x.name.starts_with(b"trusted.");
         let total: usize = v.iter().filter(visible).map(|x| x.name.len() + 1).sum();
         if list.is_empty() {
@@ -343,7 +381,6 @@ impl RamfsInodeData {
             children: RwSem::new(Children::new()),
             xattrs: Xattrs::default(),
             xattr_pool: spin::Once::new(),
-            xattr_bytes: AtomicU64::new(0),
         }
     }
 
@@ -353,7 +390,6 @@ impl RamfsInodeData {
             children: RwSem::new(Children::new()),
             xattrs: Xattrs::default(),
             xattr_pool: spin::Once::new(),
-            xattr_bytes: AtomicU64::new(0),
         }
     }
 
@@ -521,25 +557,25 @@ impl RamfsInodeOps {
             } else if noreplace && target_exists {
                 return Err(KernelError::AlreadyExists);
             } else {
-                // Remove old entry
-                children.remove(old_name);
-
-                // If target exists, handle replacement
-                if let Some(old_target) = children.remove(new_name) {
-                    // If replacing a directory, it must be empty
-                    if old_target.mode().is_dir() {
-                        let target_private = old_target.get_private().ok_or(KernelError::Io)?;
-                        let target_data = target_private
-                            .as_ref()
-                            .as_any()
-                            .downcast_ref::<RamfsInodeData>()
-                            .ok_or(KernelError::Io)?;
-                        if !target_data.children.read().is_empty() {
-                            // Restore the source
-                            children.insert(FileName::from(old_name), source_inode);
-                            return Err(KernelError::DirectoryNotEmpty);
-                        }
+                // Validate non-empty target directory BEFORE mutating `children`
+                // so an ENOTEMPTY or Io error never drops `old_target`.
+                if let Some(old_target) = children.get(new_name)
+                    && old_target.mode().is_dir()
+                {
+                    let target_private = old_target.get_private().ok_or(KernelError::Io)?;
+                    let target_data = target_private
+                        .as_ref()
+                        .as_any()
+                        .downcast_ref::<RamfsInodeData>()
+                        .ok_or(KernelError::Io)?;
+                    if !target_data.children.read().is_empty() {
+                        return Err(KernelError::DirectoryNotEmpty);
                     }
+                }
+
+                // Remove old entry and replace target (if any)
+                children.remove(old_name);
+                if let Some(old_target) = children.remove(new_name) {
                     drop_link(&old_target);
                 }
 
@@ -986,16 +1022,12 @@ impl InodeOps for RamfsInodeOps {
             p.take_ispace(need)?;
             ramfs_data.xattr_pool.call_once(|| p.clone());
         }
-        let r = ramfs_data.xattrs.set(name, v, flags);
+        let r = ramfs_data.xattrs.set(name, v, flags, pool.is_some(), need);
         let back = match &r {
             Ok(old) => old.as_ref().map_or(0, |o| xattr_space(name, o.len())),
             Err(_) => need,
         };
         if let Some(p) = &pool {
-            if r.is_ok() {
-                ramfs_data.xattr_bytes.fetch_add(need, Ordering::Relaxed);
-                ramfs_data.xattr_bytes.fetch_sub(back, Ordering::Relaxed);
-            }
             p.give_ispace(back);
         }
         r.map(|_| ())
@@ -1030,10 +1062,10 @@ impl InodeOps for RamfsInodeOps {
             .downcast_ref::<RamfsInodeData>()
             .ok_or(KernelError::Io)?;
 
-        let old = ramfs_data.xattrs.remove(name)?;
-        if let Some(p) = ramfs_data.xattr_pool.get() {
+        let pool = ramfs_data.xattr_pool.get();
+        let old = ramfs_data.xattrs.remove(name, pool.is_some())?;
+        if let Some(p) = pool {
             let n = xattr_space(name, old.value.len());
-            ramfs_data.xattr_bytes.fetch_sub(n, Ordering::Relaxed);
             p.give_ispace(n);
         }
         Ok(())
@@ -1102,8 +1134,9 @@ impl FileOps for RamfsFileOps {
         Ok(n)
     }
 
-    /// Linux generic_perform_write; the VFS holds i_rwsem. Out of
-    /// memory after some bytes is a short write. No RWF_NOWAIT.
+    /// Linux generic_file_write_iter; takes i_rwsem via
+    /// `generic_file_write_iter`. Out of memory after some bytes is a
+    /// short write. No RWF_NOWAIT.
     fn write_iter(
         &self,
         file: &File,
@@ -1114,13 +1147,9 @@ impl FileOps for RamfsFileOps {
         if flags.nowait() {
             return Err(KernelError::OperationNotSupported);
         }
-        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-        let pos = at.unwrap_or_else(|| file.get_pos());
-        let n = filemap::write_iter(&inode, from, pos).map_err(page_err)?;
-        if at.is_none() {
-            file.advance_pos(n as u64);
-        }
-        Ok(n)
+        crate::fs::file::generic_file_write_iter(file, from, at, flags, |inode, from, pos| {
+            filemap::write_iter(inode, from, pos).map_err(page_err)
+        })
     }
 
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
@@ -1272,6 +1301,7 @@ pub static RAMFS_TYPE: FileSystemType = FileSystemType {
     mount: ramfs_mount,
     kill_sb: ramfs_kill_sb,
     file_ops: &RAMFS_FILE_OPS,
+    owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
 };

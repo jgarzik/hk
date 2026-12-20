@@ -24,13 +24,21 @@ use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, box_nofail, try_box_array};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::ns::{Namespace, PidNamespace};
+use crate::sync::LockedBy;
 use crate::sync::spin::Mutex;
 use crate::task::tasklist::GlobalTaskTable;
 use crate::task::tasklist::{PgrpLink, SessionLink};
 use crate::util::rcuhlist::RcuHListBare;
+
+/// Owner token for `PIDMAP_LOCK` (`LockedBy` proof for `Pid.hashed`,
+/// `Pid.hash_ref`, and `PidNamespace.alloc`).
+pub struct PidMapTable(());
+
+// SAFETY: only the single static `PIDMAP_LOCK` holds a `PidMapTable`.
+unsafe impl crate::sync::UniqueOwner for PidMapTable {}
 
 /// Ids per bitmap page (Linux BITS_PER_PAGE)
 const PER_PAGE: u32 = 4096 * 8;
@@ -152,13 +160,13 @@ pub struct Pid {
     /// Its numbers are hashed and taken, and it holds an active
     /// reference to the namespace it was made in (Linux alloc_pid's
     /// ns_ref_active_get): from alloc until the last task leaves it
-    /// (`release_numbers`, Linux free_pid) or it is dropped; changed
-    /// under PIDMAP_LOCK, which orders it
-    hashed: AtomicBool,
+    /// (`release_numbers`, Linux free_pid) or it is dropped; protected by
+    /// `PIDMAP_LOCK`.
+    hashed: LockedBy<bool, PidMapTable>,
     /// The hash holds a reference to it (one, taken as it is hashed:
     /// Linux alloc_pid's count), dropped through `put_rcu` once it is
-    /// unhashed (`release_numbers`); under PIDMAP_LOCK
-    hash_ref: AtomicBool,
+    /// unhashed (`release_numbers`); protected by `PIDMAP_LOCK`.
+    hash_ref: LockedBy<bool, PidMapTable>,
     /// References dropped a grace period late (Linux delayed_put_pid):
     /// a process's group or session link, read by RCU readers of
     /// `SignalStruct.pgrp`/`session`, and the hash's own once it is unhashed,
@@ -404,9 +412,9 @@ const BUCKETS: usize = 4096;
 static HASH: [AtomicPtr<UPid>; BUCKETS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; BUCKETS];
 
-/// Protects the hash chains (Linux pidmap_lock; spin leaf, thread
-/// context, nothing allocates under it)
-static PIDMAP_LOCK: Mutex<()> = Mutex::new(());
+/// Protects the hash chains and `PidMapTable`-owned state (Linux
+/// pidmap_lock; spin leaf, thread context, nothing allocates under it).
+static PIDMAP_LOCK: Mutex<PidMapTable> = Mutex::new(PidMapTable(()));
 
 fn bucket(ns: &PidNamespace, nr: u32) -> &'static AtomicPtr<UPid> {
     let h = (core::ptr::from_ref::<PidNamespace>(ns) as usize >> 4)
@@ -476,39 +484,58 @@ pub fn alloc_pid_nr(ns: &Arc<PidNamespace>, set_tid: &[u32]) -> Result<Arc<Pid>,
             pid: AtomicPtr::new(core::ptr::null_mut()),
         });
     }
-    if let Err(e) = admit(&numbers) {
-        free_numbers(&numbers);
-        return Err(e);
-    }
-    // It holds its namespace active until its numbers go back (Linux
-    // alloc_pid: ns_ref_active_get, put by free_pid)
-    ns.active_get();
-    TOTAL_FORKS.fetch_add(1, Ordering::Relaxed);
-    // Counted now: on failure the unbuilt Pid's Drop uncounts it, puts
-    // that active reference and gives its numbers back (it was never
-    // hashed)
-    let pid = crate::util::kalloc::try_arc_with(|| Pid {
-        level: numbers.len() as u32 - 1,
-        numbers: numbers.into_boxed_slice(),
-        task: crate::sync::rcu::RcuPtr::null(),
-        pgrp: RcuHListBare::new(),
-        session: RcuHListBare::new(),
-        wait_pidfd: crate::sync::waitqueue::WaitQueue::new(),
-        exec_gen: AtomicU64::new(0),
-        hashed: AtomicBool::new(true),
-        hash_ref: AtomicBool::new(false),
-        puts: crate::sync::rcu::RcuPuts::new(),
-    })?;
-    let _g = PIDMAP_LOCK.lock();
-    // The hash's reference, given back by `release_numbers`
-    let _ = Arc::into_raw(pid.clone());
-    pid.hash_ref.store(true, Ordering::Relaxed);
-    for u in pid.numbers.iter() {
-        u.pid.store(Arc::as_ptr(&pid).cast_mut(), Ordering::Relaxed);
-        let b = bucket(&u.ns, u.nr);
-        u.next.store(b.load(Ordering::Relaxed), Ordering::Relaxed);
-        // Published whole to RCU walkers (Linux hlist_add_head_rcu)
-        b.store(core::ptr::from_ref::<UPid>(u).cast_mut(), Ordering::Release);
+    // Allocate `Arc<Pid>` BEFORE admitting/counting in `PidNamespace.alloc`
+    // or taking `ns.active_get()`, so an OOM here only frees bitmap bits
+    // and never leaks `PidNamespace.alloc` or active refs (P2-20).
+    let mut numbers = Some(numbers);
+    let pid = match crate::util::kalloc::try_arc_with(|| {
+        let nums = numbers
+            .take()
+            .expect("alloc_pid_nr: numbers")
+            .into_boxed_slice();
+        Pid {
+            level: nums.len() as u32 - 1,
+            numbers: nums,
+            task: crate::sync::rcu::RcuPtr::null(),
+            pgrp: RcuHListBare::new(),
+            session: RcuHListBare::new(),
+            wait_pidfd: crate::sync::waitqueue::WaitQueue::new(),
+            exec_gen: AtomicU64::new(0),
+            hashed: LockedBy::new(false),
+            hash_ref: LockedBy::new(false),
+            puts: crate::sync::rcu::RcuPuts::new(),
+        }
+    }) {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(nums) = numbers.take() {
+                free_numbers(&nums);
+            }
+            return Err(e);
+        }
+    };
+    {
+        let mut g = PIDMAP_LOCK.lock();
+        if let Err(e) = admit_locked(&pid.numbers, &mut g) {
+            drop(g);
+            free_numbers(&pid.numbers);
+            return Err(e);
+        }
+        // It holds its namespace active until its numbers go back (Linux
+        // alloc_pid: ns_ref_active_get, put by free_pid)
+        ns.active_get();
+        TOTAL_FORKS.fetch_add(1, Ordering::Relaxed);
+        *pid.hashed.access_mut(&mut g) = true;
+        // The hash's reference, given back by `release_numbers`
+        let _ = Arc::into_raw(pid.clone());
+        *pid.hash_ref.access_mut(&mut g) = true;
+        for u in pid.numbers.iter() {
+            u.pid.store(Arc::as_ptr(&pid).cast_mut(), Ordering::Relaxed);
+            let b = bucket(&u.ns, u.nr);
+            u.next.store(b.load(Ordering::Relaxed), Ordering::Relaxed);
+            // Published whole to RCU walkers (Linux hlist_add_head_rcu)
+            b.store(core::ptr::from_ref::<UPid>(u).cast_mut(), Ordering::Release);
+        }
     }
     Ok(pid)
 }
@@ -544,8 +571,8 @@ impl Drop for NewPid {
 /// so numbering starts over at 1 and the next fork makes init (Linux
 /// alloc_pid: idr_set_cursor(0) while pid_allocated == PIDNS_ADDING)
 fn retry_init(ns: &PidNamespace) {
-    let _g = PIDMAP_LOCK.lock();
-    if ns.alloc.load(Ordering::Relaxed) == crate::ns::pid::NS_ADDING {
+    let g = PIDMAP_LOCK.lock();
+    if *ns.alloc.access(&g) == crate::ns::pid::NS_ADDING {
         ns.map.last.store(0, Ordering::Relaxed);
     }
 }
@@ -554,27 +581,30 @@ fn retry_init(ns: &PidNamespace) {
 /// pidmap_lock): EINVAL if a namespace with no init yet would get a
 /// number other than 1 (pid 1 is made first), ENOMEM if one takes no
 /// new pids (its init died: PIDNS_ADDING cleared)
-fn admit(numbers: &[UPid]) -> Result<(), KernelError> {
+fn admit_locked(numbers: &[UPid], g: &mut PidMapTable) -> Result<(), KernelError> {
     use crate::ns::pid::{NS_ADDING, NS_INIT};
-    let _g = PIDMAP_LOCK.lock();
-    let state = |u: &UPid| u.ns.alloc.load(Ordering::Relaxed);
-    if numbers.iter().any(|u| u.nr != 1 && state(u) & NS_INIT == 0) {
+    if numbers
+        .iter()
+        .any(|u| u.nr != 1 && *u.ns.alloc.access(g) & NS_INIT == 0)
+    {
         return Err(KernelError::InvalidArgument);
     }
-    if numbers.iter().any(|u| state(u) & NS_ADDING == 0) {
+    if numbers
+        .iter()
+        .any(|u| *u.ns.alloc.access(g) & NS_ADDING == 0)
+    {
         return Err(KernelError::OutOfMemory);
     }
     for u in numbers {
-        u.ns.alloc.fetch_add(1, Ordering::Relaxed);
+        *u.ns.alloc.access_mut(g) += 1;
     }
     Ok(())
 }
 
 /// No more pids in `ns` (Linux disable_pid_allocation): its init died
 pub fn disable_pid_allocation(ns: &PidNamespace) {
-    let _g = PIDMAP_LOCK.lock();
-    ns.alloc
-        .fetch_and(!crate::ns::pid::NS_ADDING, Ordering::Relaxed);
+    let mut g = PIDMAP_LOCK.lock();
+    *ns.alloc.access_mut(&mut g) &= !crate::ns::pid::NS_ADDING;
 }
 
 /// `ns` and every namespace above it still take new pids (Linux
@@ -582,10 +612,10 @@ pub fn disable_pid_allocation(ns: &PidNamespace) {
 /// task joins, so a zap that disabled allocation sees the task or the
 /// fork fails)
 pub fn ns_adding(ns: &PidNamespace) -> bool {
-    let _g = PIDMAP_LOCK.lock();
+    let g = PIDMAP_LOCK.lock();
     let mut n = Some(ns);
     while let Some(cur) = n {
-        if cur.alloc.load(Ordering::Relaxed) & crate::ns::pid::NS_ADDING == 0 {
+        if *cur.alloc.access(&g) & crate::ns::pid::NS_ADDING == 0 {
             return false;
         }
         n = cur.parent.as_deref();
@@ -595,30 +625,31 @@ pub fn ns_adding(ns: &PidNamespace) -> bool {
 
 /// The count of pids numbered in `ns` (Linux pid_allocated)
 pub fn ns_pids(ns: &PidNamespace) -> u32 {
-    let _g = PIDMAP_LOCK.lock();
-    ns.alloc.load(Ordering::Relaxed) & crate::ns::pid::NS_PIDS
+    let g = PIDMAP_LOCK.lock();
+    *ns.alloc.access(&g) & crate::ns::pid::NS_PIDS
 }
 
 /// `ns` has had its init (Linux child_reaper set): a number other than
 /// 1 may be made there
 pub fn ns_has_init(ns: &PidNamespace) -> bool {
-    let _g = PIDMAP_LOCK.lock();
-    ns.alloc.load(Ordering::Relaxed) & crate::ns::pid::NS_INIT != 0
+    let g = PIDMAP_LOCK.lock();
+    *ns.alloc.access(&g) & crate::ns::pid::NS_INIT != 0
 }
 
 /// `ns`'s init joined the task list (Linux copy_process sets
 /// child_reaper)
 pub fn set_ns_init(ns: &PidNamespace) {
-    let _g = PIDMAP_LOCK.lock();
-    ns.alloc
-        .fetch_or(crate::ns::pid::NS_INIT, Ordering::Relaxed);
+    let mut g = PIDMAP_LOCK.lock();
+    *ns.alloc.access_mut(&mut g) |= crate::ns::pid::NS_INIT;
 }
 
 /// One pid fewer in `ns` (PIDMAP_LOCK held): true if it is dying and
 /// down to its init's pids (Linux free_pid: pid_allocated 2 or 1)
-fn uncount(ns: &PidNamespace) -> bool {
+fn uncount(ns: &PidNamespace, g: &mut PidMapTable) -> bool {
     use crate::ns::pid::{NS_ADDING, NS_PIDS};
-    let old = ns.alloc.fetch_sub(1, Ordering::Relaxed);
+    let slot = ns.alloc.access_mut(g);
+    let old = *slot;
+    *slot = old - 1;
     old & NS_ADDING == 0 && (old & NS_PIDS) <= 3
 }
 
@@ -639,8 +670,8 @@ pub static INIT_STRUCT_PID: spin::Lazy<Arc<Pid>> = spin::Lazy::new(|| {
         session: RcuHListBare::new(),
         wait_pidfd: crate::sync::waitqueue::WaitQueue::new(),
         exec_gen: AtomicU64::new(0),
-        hashed: AtomicBool::new(false),
-        hash_ref: AtomicBool::new(false),
+        hashed: LockedBy::new(false),
+        hash_ref: LockedBy::new(false),
         puts: crate::sync::rcu::RcuPuts::new(),
     })
 });
@@ -788,13 +819,13 @@ impl Pid {
         let mut zapping = 0u64;
         let hash_ref;
         {
-            let _g = PIDMAP_LOCK.lock();
-            if !self.hashed.swap(false, Ordering::Relaxed) {
+            let mut g = PIDMAP_LOCK.lock();
+            if !core::mem::replace(self.hashed.access_mut(&mut g), false) {
                 return 0;
             }
-            hash_ref = self.hash_ref.swap(false, Ordering::Relaxed);
+            hash_ref = core::mem::replace(self.hash_ref.access_mut(&mut g), false);
             for (l, u) in self.numbers.iter().enumerate() {
-                zapping |= u64::from(uncount(&u.ns)) << l;
+                zapping |= u64::from(uncount(&u.ns, &mut g)) << l;
                 let b = bucket(&u.ns, u.nr);
                 let me = core::ptr::from_ref::<UPid>(u).cast_mut();
                 let mut link = b;
@@ -853,8 +884,12 @@ impl Drop for Pid {
     /// Give its numbers back if it never got into the hash
     /// (`alloc_pid_nr` failing to make its `Arc`); a hashed one is
     /// dropped only after `release_numbers`, the hash holding a
-    /// reference until then
+    /// reference until then. Fast-path skips `PIDMAP_LOCK` when already
+    /// unhashed (P2-22).
     fn drop(&mut self) {
+        if !*self.hashed.get_mut() {
+            return;
+        }
         self.release_unlocked();
     }
 }

@@ -287,7 +287,16 @@ pub fn console_line(text: &[u8]) {
 
 /// Buffer in the byte ring and emit to enabled consoles (OUTPUT_LOCK held)
 fn console_write_locked(bytes: &[u8]) {
-    let next_seq = {
+    let next_seq = if oops_in_progress() {
+        // Panic path: PRINTK may be held without OUTPUT_LOCK (e.g. stats());
+        // never block waiting for it during an oops.
+        if let Some(mut buf) = PRINTK.try_lock() {
+            buf.write_bytes(bytes);
+            buf.next_seq()
+        } else {
+            0
+        }
+    } else {
         let mut buf = PRINTK.lock();
         buf.write_bytes(bytes);
         buf.next_seq()
@@ -397,8 +406,14 @@ macro_rules! printkln {
     }};
 }
 
-/// Get printk buffer statistics
+/// Get printk buffer statistics (non-blocking during oops)
 pub fn stats() -> (usize, usize, bool) {
+    if oops_in_progress() {
+        let Some(buf) = PRINTK.try_lock() else {
+            return (0, PRINTK_BUFFER_SIZE, false);
+        };
+        return (buf.available(), PRINTK_BUFFER_SIZE, buf.has_overflow());
+    }
     let buf = PRINTK.lock();
     (buf.available(), PRINTK_BUFFER_SIZE, buf.has_overflow())
 }

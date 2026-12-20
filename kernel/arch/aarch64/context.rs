@@ -8,7 +8,6 @@
 //!
 //! TLS (Thread Local Storage) handling follows the Linux kernel pattern:
 //! save/restore TPIDR_EL0 in Rust before calling the pure-asm switch.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use super::percpu::write_tpidr_el0;
 
@@ -146,6 +145,7 @@ extern "C" fn finish_context_switch() {
 /// Called when a kernel thread returns (should not normally happen)
 extern "C" fn kernel_thread_exit(_status: i64) {
     loop {
+        // SAFETY: `wfi` halts the CPU until the next interrupt.
         unsafe {
             ::core::arch::asm!("wfi");
         }
@@ -205,6 +205,8 @@ pub unsafe fn context_switch(
     // Load next task's user TLS register (TPIDR_EL0)
     write_tpidr_el0(next_tls);
 
+    // SAFETY: caller guarantees `old_ctx`, `new_ctx`, and `new_kstack` are
+    // valid, TTBR0 is switched, and interrupts are disabled.
     unsafe {
         __switch_to_asm(old_ctx, new_ctx, new_kstack);
     }
@@ -226,6 +228,9 @@ pub unsafe fn context_switch_first(
     // Load next task's user TLS register (TPIDR_EL0)
     write_tpidr_el0(next_tls);
 
+    // SAFETY: caller guarantees `new_ctx` and `new_kstack` are valid, TTBR0 is
+    // switched, and interrupts are disabled; `__switch_to_asm_first` does not
+    // return.
     unsafe {
         __switch_to_asm_first(new_ctx, new_kstack);
         // The above never returns

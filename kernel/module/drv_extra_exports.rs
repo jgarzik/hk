@@ -1672,11 +1672,17 @@ pub unsafe extern "C" fn hk_netdev_register(
         // SAFETY: `dev` is a live `Arc<NetDevice>` for the duration of `post_alloc`.
         let rc = unsafe { post(ops_val.ctx, Arc::as_ptr(&dev).cast::<HkNetDev>()) };
         if rc != 0 {
+            // Release RTNL before `dev` drops so `ops.drop_ctx` never runs
+            // while holding global RTNL.
+            drop(rtnl);
+            drop(dev);
             set_err(err_out, errno_to_err(rc));
             return core::ptr::null_mut();
         }
     }
     if let Err(e) = NetDevice::init_restart(&dev) {
+        drop(rtnl);
+        drop(dev);
         set_err(err_out, e);
         return core::ptr::null_mut();
     }
@@ -2204,7 +2210,10 @@ struct ModInputBuilder {
 struct ModInputHandle {
     dev: Arc<InputDev>,
     mod_ops: Option<Arc<ModInputDevOps>>,
-    unregistered: core::sync::atomic::AtomicBool,
+    /// Serializes unregister + `ops.detach()` so concurrent `hk_input_unregister`
+    /// waits until teardown finishes instead of returning early while `drop_ctx`
+    /// is still running.
+    unregistered: crate::sync::Mutex<bool>,
 }
 
 /// Allocate an input device configuration builder before registration.
@@ -2463,7 +2472,7 @@ fn build_input_handle(
     let handle = try_box(ModInputHandle {
         dev: Arc::clone(&dev),
         mod_ops,
-        unregistered: core::sync::atomic::AtomicBool::new(false),
+        unregistered: crate::sync::Mutex::new(false),
     })?;
     Ok((dev, handle))
 }
@@ -2515,15 +2524,15 @@ pub unsafe extern "C" fn hk_input_unregister(dev: *const HkInputDev) {
     }
     // SAFETY: caller contract.
     let h = unsafe { &*dev.cast::<ModInputHandle>() };
-    if h.unregistered
-        .swap(true, core::sync::atomic::Ordering::AcqRel)
-    {
+    let mut done = h.unregistered.lock();
+    if *done {
         return;
     }
     input_unregister_device(&h.dev);
     if let Some(ref ops) = h.mod_ops {
         ops.detach(&h.dev);
     }
+    *done = true;
 }
 export_symbol!(hk_input_unregister);
 
@@ -2537,13 +2546,14 @@ pub unsafe extern "C" fn hk_input_put(dev: *mut HkInputDev) {
     if !dev.is_null() {
         // SAFETY: caller contract.
         let h = unsafe { Box::from_raw(dev.cast::<ModInputHandle>()) };
-        if !h
-            .unregistered
-            .swap(true, core::sync::atomic::Ordering::AcqRel)
         {
-            input_unregister_device(&h.dev);
-            if let Some(ref ops) = h.mod_ops {
-                ops.detach(&h.dev);
+            let mut done = h.unregistered.lock();
+            if !*done {
+                input_unregister_device(&h.dev);
+                if let Some(ref ops) = h.mod_ops {
+                    ops.detach(&h.dev);
+                }
+                *done = true;
             }
         }
         drop(h);

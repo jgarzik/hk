@@ -204,12 +204,16 @@ impl AutofsSbInfo {
     }
 
     fn set_catatonic(&self) {
-        self.catatonic.store(true, Ordering::Release);
-        let waiters = {
+        // Lock order: `state -> pipe`, keeping `catatonic` and `pipe`
+        // consistent with `AUTOFS_DEV_IOCTL_SETPIPEFD` and dropping the
+        // old `FileRef` after unlocking.
+        let (waiters, old_pipe) = {
             let mut st = self.state.lock();
-            core::mem::take(&mut st.waiters)
+            self.catatonic.store(true, Ordering::Release);
+            let old_pipe = self.pipe.lock().take();
+            (core::mem::take(&mut st.waiters), old_pipe)
         };
-        *self.pipe.lock() = None;
+        drop(old_pipe);
         for w in waiters {
             w.status
                 .store(-KernelError::NotFound.errno(), Ordering::Release);
@@ -374,10 +378,9 @@ enum AutofsInodeData {
         /// before `autofs_d_manage` wakes the daemon (avoids sleeping under `i_rwsem`).
         pending: AtomicBool,
         /// Per-dentry requester credentials (Linux `autofs_info.{uid, gid}`),
-        /// recorded when an automount wait is triggered on this entry.
-        req_uid: AtomicU32,
-        req_gid: AtomicU32,
-        req_set: AtomicBool,
+        /// recorded atomically under a leaf spin lock when an automount wait is
+        /// triggered on this entry.
+        requester: crate::sync::spin::Mutex<Option<(u32, u32)>>,
     },
     Symlink(Vec<u8>),
 }
@@ -424,39 +427,23 @@ fn new_dir_data(pending: bool) -> AutofsInodeData {
     AutofsInodeData::Dir {
         children: Mutex::new(BTreeMap::new()),
         pending: AtomicBool::new(pending),
-        req_uid: AtomicU32::new(u32::MAX),
-        req_gid: AtomicU32::new(u32::MAX),
-        req_set: AtomicBool::new(false),
+        requester: crate::sync::spin::Mutex::new(None),
     }
 }
 
 fn dir_set_requester(inode: &Inode, uid: u32, gid: u32) {
     if let Some(p) = inode.get_private()
-        && let Some(AutofsInodeData::Dir {
-            req_uid,
-            req_gid,
-            req_set,
-            ..
-        }) = p.as_any().downcast_ref::<AutofsInodeData>()
+        && let Some(AutofsInodeData::Dir { requester, .. }) =
+            p.as_any().downcast_ref::<AutofsInodeData>()
     {
-        req_uid.store(uid, Ordering::Relaxed);
-        req_gid.store(gid, Ordering::Relaxed);
-        req_set.store(true, Ordering::Release);
+        *requester.lock() = Some((uid, gid));
     }
 }
 
 fn dir_get_requester(inode: &Inode) -> Option<(u32, u32)> {
     let p = inode.get_private()?;
     match p.as_any().downcast_ref::<AutofsInodeData>() {
-        Some(AutofsInodeData::Dir {
-            req_uid,
-            req_gid,
-            req_set,
-            ..
-        }) if req_set.load(Ordering::Acquire) => Some((
-            req_uid.load(Ordering::Relaxed),
-            req_gid.load(Ordering::Relaxed),
-        )),
+        Some(AutofsInodeData::Dir { requester, .. }) => *requester.lock(),
         _ => None,
     }
 }
@@ -702,9 +689,9 @@ impl FileOps for AutofsFileOps {
         Ok(())
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         let sbi = sbi_of_file(file)?;
-        autofs_root_ioctl(file, &sbi, cmd, arg)
+        autofs_root_ioctl(file, &sbi, cmd.raw(), arg)
     }
 }
 
@@ -1043,7 +1030,7 @@ fn fill_super(
     let pipefd = opts.pipefd.ok_or(KernelError::InvalidArgument)?;
     let pipe_file = match fd_file {
         Some((n, f)) if n == pipefd => f.clone(),
-        _ => fget(pipefd)?,
+        _ => fget(crate::task::Fd::from_raw(pipefd))?,
     };
 
     let (maj, min) = sb.dev_major_minor();
@@ -1112,6 +1099,7 @@ pub static AUTOFS_TYPE: FileSystemType = FileSystemType {
     mount: autofs_mount,
     kill_sb: autofs_kill_sb,
     file_ops: &AUTOFS_FILE_OPS,
+    owner: None,
     next: FsNext::new(None),
     fs_supers: FsSupers::new(WeakList::new()),
 };
@@ -1135,8 +1123,8 @@ impl CharDevice for AutofsDevCharDevice {
         Err(KernelError::InvalidArgument)
     }
 
-    fn ioctl(&self, _file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
-        autofs_dev_ioctl(cmd, arg)
+    fn ioctl(&self, _file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
+        autofs_dev_ioctl(cmd.raw(), arg)
     }
 }
 
@@ -1171,7 +1159,8 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
         }
     }
 
-    let mut opened_fd: Option<i32> = None;
+    let mut opened_fd: Option<crate::task::Fd> = None;
+    let ioctlfd = crate::task::Fd::from_raw(hdr.ioctlfd);
     let ret: i64 = match cmd {
         AUTOFS_DEV_IOCTL_VERSION => {
             hdr.ver_major = AUTOFS_DEV_IOCTL_VERSION_MAJOR;
@@ -1179,13 +1168,13 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
             0
         }
         AUTOFS_DEV_IOCTL_PROTOVER => {
-            let f = fget(hdr.ioctlfd)?;
+            let f = fget(ioctlfd)?;
             let sbi = sbi_of_file(&f)?;
             hdr.arg0 = sbi.state.lock().version;
             0
         }
         AUTOFS_DEV_IOCTL_PROTOSUBVER => {
-            let f = fget(hdr.ioctlfd)?;
+            let f = fget(ioctlfd)?;
             let sbi = sbi_of_file(&f)?;
             hdr.arg0 = sbi.state.lock().sub_version;
             0
@@ -1197,22 +1186,22 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
             let fl = fflags::O_RDONLY | fflags::O_DIRECTORY | fflags::O_CLOEXEC;
             let file = File::try_alloc(dentry, Some(mnt), fl, &AUTOFS_FILE_OPS)?;
             let fd = fd_install(file, fflags::O_CLOEXEC)?;
-            hdr.ioctlfd = fd;
+            hdr.ioctlfd = fd.raw();
             opened_fd = Some(fd);
             0
         }
         AUTOFS_DEV_IOCTL_CLOSEMOUNT => {
-            sys_close(hdr.ioctlfd)?;
+            sys_close(ioctlfd)?;
             0
         }
         AUTOFS_DEV_IOCTL_READY => {
-            let f = fget(hdr.ioctlfd)?;
+            let f = fget(ioctlfd)?;
             let sbi = sbi_of_file(&f)?;
             sbi.complete_waiter(hdr.arg0, 0)?;
             0
         }
         AUTOFS_DEV_IOCTL_FAIL => {
-            let f = fget(hdr.ioctlfd)?;
+            let f = fget(ioctlfd)?;
             let sbi = sbi_of_file(&f)?;
             let status = if hdr.arg1 == 0 {
                 -KernelError::NotFound.errno()
@@ -1223,27 +1212,31 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
             0
         }
         AUTOFS_DEV_IOCTL_SETPIPEFD => {
-            let f = fget(hdr.ioctlfd)?;
+            let f = fget(ioctlfd)?;
             let sbi = sbi_of_file(&f)?;
             let new_pipefd = hdr.arg0 as i32;
-            let new_pipe = fget(new_pipefd)?;
-            *sbi.pipe.lock() = Some(new_pipe);
-            {
+            let new_pipe = fget(crate::task::Fd::from_raw(new_pipefd))?;
+            // Serialize with `set_catatonic()` under `state -> pipe` and
+            // drop any replaced `FileRef` outside the locks.
+            let old_pipe = {
                 let mut st = sbi.state.lock();
                 st.pipefd = new_pipefd;
-            }
-            sbi.oz_pgrp.store(current_pgid_vnr(), Ordering::Release);
-            sbi.catatonic.store(false, Ordering::Release);
+                let old = sbi.pipe.lock().replace(new_pipe);
+                sbi.oz_pgrp.store(current_pgid_vnr(), Ordering::Release);
+                sbi.catatonic.store(false, Ordering::Release);
+                old
+            };
+            drop(old_pipe);
             0
         }
         AUTOFS_DEV_IOCTL_CATATONIC => {
-            let f = fget(hdr.ioctlfd)?;
+            let f = fget(ioctlfd)?;
             let sbi = sbi_of_file(&f)?;
             sbi.set_catatonic();
             0
         }
         AUTOFS_DEV_IOCTL_TIMEOUT => {
-            let f = fget(hdr.ioctlfd)?;
+            let f = fget(ioctlfd)?;
             let sbi = sbi_of_file(&f)?;
             let new_t = u64::from(hdr.arg0) | (u64::from(hdr.arg1) << 32);
             let old_t = {
@@ -1257,7 +1250,7 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
             0
         }
         AUTOFS_DEV_IOCTL_REQUESTER => {
-            let f = fget(hdr.ioctlfd)?;
+            let f = fget(ioctlfd)?;
             let _sbi = sbi_of_file(&f)?;
             hdr.arg0 = u32::MAX;
             hdr.arg1 = u32::MAX;
@@ -1267,13 +1260,13 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
             0
         }
         AUTOFS_DEV_IOCTL_EXPIRE => {
-            let f = fget(hdr.ioctlfd)?;
+            let f = fget(ioctlfd)?;
             let sbi = sbi_of_file(&f)?;
             autofs_do_expire(&f, &sbi, hdr.arg0)?;
             0
         }
         AUTOFS_DEV_IOCTL_ASKUMOUNT => {
-            let f = fget(hdr.ioctlfd)?;
+            let f = fget(ioctlfd)?;
             let _sbi = sbi_of_file(&f)?;
             let may_umount = f.mnt().map_or(1, |m| u32::from(!m.has_any_children()));
             hdr.arg0 = may_umount;

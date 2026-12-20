@@ -15,6 +15,7 @@
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
+use crate::mm::PhysAddr;
 use crate::mm::anon_vma::{AnonVma, Avc};
 use crate::mm::page::phys_to_page;
 use crate::mm::pgtable::PteTable;
@@ -22,7 +23,7 @@ use crate::mm::pgtable::PteTable;
 /// A PTE now maps the new anonymous page `phys` of `anon_vma` at the
 /// linear index `index` (Linux folio_add_new_anon_rmap)
 pub fn page_add_anon_rmap(phys: u64, anon_vma: &Arc<AnonVma>, index: u64) {
-    if let Some(page) = phys_to_page(phys) {
+    if let Some(page) = phys_to_page(PhysAddr::new(phys)) {
         page.set_anon_mapping(anon_vma);
         page.index.store(index, Ordering::Relaxed);
         page.inc_mapcount();
@@ -33,7 +34,7 @@ pub fn page_add_anon_rmap(phys: u64, anon_vma: &Arc<AnonVma>, index: u64) {
 /// cache's, a driver's, or one only its page table knows (Linux
 /// folio_add_file_rmap_pte)
 pub fn page_add_file_rmap(phys: u64) {
-    if let Some(page) = phys_to_page(phys) {
+    if let Some(page) = phys_to_page(PhysAddr::new(phys)) {
         page.inc_mapcount();
     }
 }
@@ -41,7 +42,7 @@ pub fn page_add_file_rmap(phys: u64) {
 /// A PTE stopped mapping `phys` (Linux folio_remove_rmap_pte): an
 /// anonymous page's mapping stays until the page is freed
 pub fn page_remove_rmap(phys: u64) {
-    if let Some(page) = phys_to_page(phys) {
+    if let Some(page) = phys_to_page(PhysAddr::new(phys)) {
         page.dec_mapcount();
     }
 }
@@ -59,7 +60,7 @@ type RmapOne<'f> = dyn FnMut(&Arc<crate::mm::Mm>, &Avc, u64, &PteTable<'_>, u64)
 /// freed). Sleeps (the chain lock): thread context, no spinlock held.
 pub fn rmap_walk(phys: u64, f: &mut RmapOne<'_>) -> bool {
     use crate::arch::paging;
-    let Some(pg) = phys_to_page(phys).filter(|p| p.is_anon()) else {
+    let Some(pg) = phys_to_page(PhysAddr::new(phys)).filter(|p| p.is_anon()) else {
         return true;
     };
     let Some(av) = pg.get_anon_vma() else {
@@ -116,7 +117,7 @@ pub fn try_to_unmap(phys: u64, e: crate::mm::SwapEntry) -> bool {
             return true;
         }
         // No longer mapped: a swap-in decides again whose it is
-        if let Some(pg) = phys_to_page(phys) {
+        if let Some(pg) = phys_to_page(PhysAddr::new(phys)) {
             pg.clear_flag(crate::mm::page::PG_ANON_EXCL);
         }
         crate::mm::tlb::flush_tlb_page(mm, addr);
@@ -126,7 +127,7 @@ pub fn try_to_unmap(phys: u64, e: crate::mm::SwapEntry) -> bool {
         crate::FRAME_ALLOCATOR.decref(phys);
         true
     });
-    phys_to_page(phys).is_some_and(|p| p.mapcount() == 0)
+    phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.mapcount() == 0)
 }
 
 /// Atomically clear the accessed/young bit on PTE `p` mapping `phys` (PTE lock

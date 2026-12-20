@@ -81,7 +81,8 @@ pub(crate) fn inode_into_raw(inode: InodeRef) -> *mut HkInode {
 pub(crate) struct ModuleSbData {
     pub(crate) fs: &'static ModuleFs,
     pub(crate) sb: Weak<SuperBlock>,
-    data: SpinMutex<(*mut c_void, Option<extern "C" fn(*mut c_void)>)>,
+    /// Set once during `fill_super`, read lock-free on every VFS op.
+    data: spin::Once<(*mut c_void, Option<extern "C" fn(*mut c_void)>)>,
     /// Pins the owning `.ko` module so `delete_module` returns `EWOULDBLOCK`
     /// while any superblock of this filesystem is mounted.
     _mod_ref: Option<ModuleRef>,
@@ -103,19 +104,20 @@ impl SuperBlockData for ModuleSbData {}
 
 impl ModuleSbData {
     pub(crate) fn set_data(&self, ptr: *mut c_void, drop_fn: Option<extern "C" fn(*mut c_void)>) {
-        let mut g = self.data.lock();
-        *g = (ptr, drop_fn);
+        self.data.call_once(|| (ptr, drop_fn));
     }
 
     pub(crate) fn get_data(&self) -> *mut c_void {
-        self.data.lock().0
+        self.data
+            .get()
+            .map_or(core::ptr::null_mut(), |&(ptr, _)| ptr)
     }
 }
 
 impl Drop for ModuleSbData {
     fn drop(&mut self) {
-        let (ptr, drop_fn) = *self.data.get_mut();
-        if !ptr.is_null()
+        if let Some(&(ptr, drop_fn)) = self.data.get()
+            && !ptr.is_null()
             && let Some(f) = drop_fn
         {
             f(ptr);
@@ -427,8 +429,9 @@ impl Aops for ModuleFs {
 
     fn read_folio(&self, inode: &Inode, phys: u64, index: u64) -> Result<(), KernelError> {
         if let Some(f) = self.ops.read_inline_page {
+            let pa = crate::mm::PhysAddr::new(phys);
             // SAFETY: `phys` is a locked page owned by the page cache for the duration of `read_folio`.
-            let buf = unsafe { crate::mm::page::frame_bytes(phys) };
+            let buf = unsafe { crate::mm::page::frame_bytes(pa) };
             buf.fill(0);
             let rc = f(
                 core::ptr::from_ref(inode).cast::<HkInode>(),
@@ -438,11 +441,11 @@ impl Aops for ModuleFs {
             );
             if rc > 0 {
                 filemap::set_uptodate(phys);
-                crate::mm::page::unlock_page(phys);
+                crate::mm::page::unlock_page(pa);
                 return Ok(());
             }
             if rc < 0 {
-                crate::mm::page::unlock_page(phys);
+                crate::mm::page::unlock_page(pa);
                 return errno_to_result(rc);
             }
         }
@@ -1125,21 +1128,17 @@ impl FileOps for ModuleFs {
         if flags.nowait() {
             return Err(KernelError::OperationNotSupported);
         }
-        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-        let pos = at.unwrap_or_else(|| file.get_pos());
-        let n = if self.ops.can_odirect != 0
-            && flags.contains(RwFlags::DIRECT)
-            && from.pinnable()
-            && !from.is_empty()
-        {
-            fs_dio::write(self, &inode, from, pos)?
-        } else {
-            self.buffered_write(&inode, from, pos)?
-        };
-        if at.is_none() {
-            file.advance_pos(n as u64);
-        }
-        Ok(n)
+        crate::fs::file::generic_file_write_iter(file, from, at, flags, |inode, from, pos| {
+            if self.ops.can_odirect != 0
+                && flags.contains(RwFlags::DIRECT)
+                && from.pinnable()
+                && !from.is_empty()
+            {
+                fs_dio::write(self, inode, from, pos)
+            } else {
+                self.buffered_write(inode, from, pos)
+            }
+        })
     }
 
     fn fsync(&self, file: &File, start: u64, end: u64, datasync: bool) -> Result<(), KernelError> {
@@ -1204,7 +1203,7 @@ fn mod_fs_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
         let sb_data = try_arc(ModuleSbData {
             fs,
             sb: Arc::downgrade(sb),
-            data: SpinMutex::new((core::ptr::null_mut(), None)),
+            data: spin::Once::new(),
             _mod_ref: mod_ref_opt.take(),
         })?;
         sb.set_fs_info(FsInfo::new(sb_data)?);
@@ -1267,6 +1266,7 @@ pub(crate) fn register_mod_fs(ops: HkFsOps) -> Result<*mut ModuleFs, KernelError
         mount: mod_fs_mount,
         kill_sb: kill_block_super,
         file_ops: mfs_ref,
+        owner: mfs_ref.owner.clone(),
         next: FsNext::new(None),
         fs_supers: FsSupers::new(WeakList::new()),
     }) {

@@ -206,49 +206,61 @@ impl Timerfd {
     /// # Returns
     /// Previous timer value
     pub fn settime(self: &Arc<Self>, new_value: &ITimerSpec, flags: i32) -> ITimerSpec {
-        // Cancel the existing timer, waiting out its callback (it takes
-        // `inner`)
-        self.timer.cancel_sync();
-        self.setup_cancel(flags);
-        let mut inner = self.inner.lock();
+        // Cancel any armed timer under `inner.lock()` via try_cancel,
+        // retrying after `cancel_sync()` if its callback is running
+        // (Linux do_timerfd_settime). Fold `setup_cancel` into the same
+        // lock hold so no racing reader/settime can observe split state.
+        let (old_value, link_cancel) = loop {
+            let mut inner = self.inner.lock();
+            if self.timer.try_cancel().is_none() {
+                drop(inner);
+                self.timer.cancel_sync();
+                continue;
+            }
+            let link_cancel = Self::setup_cancel_locked(&mut inner, flags);
 
-        // Save old value
-        let old_value = self.get_current_value_locked(&inner);
+            // Save old value
+            let old_value = self.get_current_value_locked(&inner);
 
-        // Reset ticks
-        inner.ticks = 0;
-        inner.expired = false;
-        inner.settime_flags = flags;
-        inner.moffs = Some(crate::time::real_offset());
+            // Reset ticks
+            inner.ticks = 0;
+            inner.expired = false;
+            inner.settime_flags = flags;
+            inner.moffs = Some(crate::time::real_offset());
 
-        // Check if disarming
-        if new_value.is_disarmed() {
-            inner.expires_ns = 0;
-            inner.interval_ns = 0;
-            return old_value;
-        }
+            // Check if disarming
+            if new_value.is_disarmed() {
+                inner.expires_ns = 0;
+                inner.interval_ns = 0;
+                break (old_value, link_cancel);
+            }
 
-        // Calculate expiration time
-        let value_ns = new_value.value_to_ns();
-        inner.interval_ns = new_value.interval_to_ns();
+            // Calculate expiration time
+            let value_ns = new_value.value_to_ns();
+            inner.interval_ns = new_value.interval_to_ns();
 
-        let (expires_ns, clock) = if flags & tfd_timer_flags::TFD_TIMER_ABSTIME != 0 {
-            // Absolute, kept on its clock: a realtime one follows
-            // clock_settime
-            (value_ns, clock_of(inner.clockid))
-        } else {
-            // Relative time (saturates: a huge value never fires)
-            let now = crate::time::monotonic_ns();
-            (
-                crate::time::deadline_after(now, value_ns),
-                HrClock::Monotonic,
-            )
+            let (expires_ns, clock) = if flags & tfd_timer_flags::TFD_TIMER_ABSTIME != 0 {
+                // Absolute, kept on its clock: a realtime one follows
+                // clock_settime
+                (value_ns, clock_of(inner.clockid))
+            } else {
+                // Relative time (saturates: a huge value never fires)
+                let now = crate::time::monotonic_ns();
+                (
+                    crate::time::deadline_after(now, value_ns),
+                    HrClock::Monotonic,
+                )
+            };
+
+            inner.expires_ns = expires_ns;
+            inner.clock = clock;
+            self.timer().start(expires_ns, clock);
+
+            break (old_value, link_cancel);
         };
-
-        inner.expires_ns = expires_ns;
-        inner.clock = clock;
-        self.timer().start(expires_ns, clock);
-
+        if link_cancel {
+            CANCEL_LIST.push_back(self.clone());
+        }
         old_value
     }
 
@@ -384,21 +396,15 @@ impl Timerfd {
     /// cancel-on-set is turned off again is skipped by
     /// `clock_was_set` (`might_cancel`), so a second settime never
     /// re-links an entry still in its grace period.
-    fn setup_cancel(self: &Arc<Self>, flags: i32) {
+    fn setup_cancel_locked(inner: &mut TimerfdInner, flags: i32) -> bool {
         use tfd_timer_flags::{TFD_TIMER_ABSTIME, TFD_TIMER_CANCEL_ON_SET};
-        let link = {
-            let mut inner = self.inner.lock();
-            let want = flags & TFD_TIMER_ABSTIME != 0
-                && flags & TFD_TIMER_CANCEL_ON_SET != 0
-                && clock_of(inner.clockid) == HrClock::Realtime;
-            inner.might_cancel = want;
-            let link = want && !inner.listed;
-            inner.listed |= want;
-            link
-        };
-        if link {
-            CANCEL_LIST.push_back(self.clone());
-        }
+        let want = flags & TFD_TIMER_ABSTIME != 0
+            && flags & TFD_TIMER_CANCEL_ON_SET != 0
+            && clock_of(inner.clockid) == HrClock::Realtime;
+        inner.might_cancel = want;
+        let link = want && !inner.listed;
+        inner.listed |= want;
+        link
     }
 
     /// The realtime clock was set (`clock_was_set`)

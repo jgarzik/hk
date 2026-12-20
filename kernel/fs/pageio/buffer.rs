@@ -57,6 +57,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering, fence};
 use crate::block::blkdev::{Bio, BioOp, BlockDevice, SECTOR_SHIFT, bio_io_error, submit_bio};
 use crate::fs::inode::Inode;
 use crate::fs::superblock::SuperBlock;
+use crate::mm::PhysAddr;
 use crate::mm::filemap::{self, AddressSpace, PAGE_SIZE};
 use crate::mm::page::zero_frame_racy;
 use crate::sync::IrqSpinlock;
@@ -335,14 +336,26 @@ impl BufferHead {
         assert!(off.checked_add(dst.len()).is_some_and(|e| e <= self.size()));
         // SAFETY: the page is held by the ring (type invariant) while
         // the buffer lives; the range lies in the buffer, inside the page
-        unsafe { crate::mm::page::copy_from_frame_racy(dst, self.b_folio, self.offset() + off) };
+        unsafe {
+            crate::mm::page::copy_from_frame_racy(
+                dst,
+                PhysAddr::new(self.b_folio),
+                self.offset() + off,
+            )
+        };
     }
 
     /// Copy `src` into its data at byte `off`
     pub fn write_data(&self, off: usize, src: &[u8]) {
         assert!(off.checked_add(src.len()).is_some_and(|e| e <= self.size()));
         // SAFETY: as `read_data`; page-cache data, not kernel memory
-        unsafe { crate::mm::page::copy_to_frame_racy(self.b_folio, self.offset() + off, src) };
+        unsafe {
+            crate::mm::page::copy_to_frame_racy(
+                PhysAddr::new(self.b_folio),
+                self.offset() + off,
+                src,
+            )
+        };
     }
 }
 
@@ -529,7 +542,7 @@ pub(crate) fn folio_end_read(phys: u64, uptodate: bool) {
     if uptodate {
         filemap::set_uptodate(phys);
     }
-    crate::mm::page::unlock_page(phys);
+    crate::mm::page::unlock_page(PhysAddr::new(phys));
 }
 
 /// The locked page `phys` goes under writeback (Linux
@@ -556,8 +569,8 @@ pub(crate) fn folio_wait_writeback(phys: u64) {
 // Bio submission and completion (Linux bh_submit, bh_end_*)
 // ============================================================================
 
-/// What a buffer's bio ends with: called in its completion (hardirq)
-type BhEndIo = fn(Box<Bio>);
+/// Buffer completion handler type (Linux `bh_end_io_t`).
+pub trait BhEndIo: crate::block::blkdev::BioRefCb<BufferHead> {}
 
 /// Cut a bio that runs past the end of its device to the device's end
 /// (Linux guard_bio_eod, bio_truncate): a read's part past it zeroed
@@ -579,16 +592,16 @@ pub(crate) unsafe fn guard_bio_eod(bdev: &BlockDevice, bio: &mut Bio) {
     if bio.op == BioOp::Read {
         // SAFETY: the read's page, held for it (contract above); the
         // segment's tail lies in it
-        unsafe { zero_frame_racy(seg.frame, seg.offset + keep, seg.len - keep) };
+        unsafe { zero_frame_racy(PhysAddr::new(seg.frame), seg.offset + keep, seg.len - keep) };
     }
     seg.len = keep;
 }
 
 /// Start I/O on the locked, mapped buffer (Linux __bh_submit): its
-/// block in one bio, `end_io` called in the completion. The device is
+/// block in one bio, `C::complete` called in the completion. The device is
 /// the caller's to keep until then (a mounted filesystem's, or one the
 /// caller holds while it waits).
-pub fn bh_submit(bh: &BufferHead, op: BioOp, end_io: BhEndIo) {
+pub fn bh_submit<C: BhEndIo>(bh: &BufferHead, op: BioOp) {
     assert!(
         bh.locked() && bh.mapped(),
         "bh_submit: unlocked or unmapped buffer"
@@ -600,8 +613,9 @@ pub fn bh_submit(bh: &BufferHead, op: BioOp, end_io: BhEndIo) {
     let sector = bh.blocknr().wrapping_mul(bh.size() as u64 >> SECTOR_SHIFT);
     let mut bio = Bio::new(op, sector);
     bio.add_seg(bh.folio(), bh.offset(), bh.size());
-    bio.end_io = Some(end_io);
-    bio.private = core::ptr::from_ref(bh).addr();
+    // SAFETY: `bh` is locked (checked above), so it stays alive until `C`
+    // unlocks it on completion.
+    bio.end_io = Some(unsafe { crate::block::blkdev::BioEndIo::from_ref::<C, BufferHead>(bh) });
     // A removed device's buffer fails (Linux: the dead disk's bio ends
     // with an error)
     let Some(bdev) = bh.bdev() else {
@@ -610,17 +624,6 @@ pub fn bh_submit(bh: &BufferHead, op: BioOp, end_io: BhEndIo) {
     // SAFETY: the bio carries the locked buffer `bh`, on its page
     unsafe { guard_bio_eod(&bdev, &mut bio) };
     submit_bio(&bdev, bio);
-}
-
-/// The buffer a `bh_submit` bio carried, and whether it worked (Linux
-/// bio_endio_bh); the bio is freed
-fn bio_endio_bh<'a>(bio: Box<Bio>) -> (&'a BufferHead, bool) {
-    let ok = bio.status.is_ok();
-    let p = bio.private as *const BufferHead;
-    drop(bio);
-    // SAFETY: `bh_submit` put the locked buffer there; a locked buffer
-    // is busy, so alive until the end handler unlocks it
-    (unsafe { &*p }, ok)
 }
 
 /// "Buffer I/O error on dev ..." (Linux buffer_io_error), rate
@@ -666,22 +669,36 @@ pub fn end_buffer_read_sync(bh: &BufferHead, uptodate: bool) {
 }
 
 /// End of a read (Linux bh_end_read)
-fn bh_end_read(bio: Box<Bio>) {
-    let (bh, ok) = bio_endio_bh(bio);
-    end_buffer_read_sync(bh, ok);
+struct BhEndRead;
+
+impl BhEndIo for BhEndRead {}
+
+impl crate::block::blkdev::BioRefCb<BufferHead> for BhEndRead {
+    fn complete(bio: Box<Bio>, bh: &BufferHead) {
+        let ok = bio.status.is_ok();
+        drop(bio);
+        end_buffer_read_sync(bh, ok);
+    }
 }
 
 /// End of a write (Linux bh_end_write)
-fn bh_end_write(bio: Box<Bio>) {
-    let (bh, ok) = bio_endio_bh(bio);
-    if ok {
-        bh.set_uptodate();
-    } else {
-        buffer_io_error(bh, ", lost sync page write");
-        mark_buffer_write_io_error(bh);
-        bh.clear_uptodate();
+struct BhEndWrite;
+
+impl BhEndIo for BhEndWrite {}
+
+impl crate::block::blkdev::BioRefCb<BufferHead> for BhEndWrite {
+    fn complete(bio: Box<Bio>, bh: &BufferHead) {
+        let ok = bio.status.is_ok();
+        drop(bio);
+        if ok {
+            bh.set_uptodate();
+        } else {
+            buffer_io_error(bh, ", lost sync page write");
+            mark_buffer_write_io_error(bh);
+            bh.clear_uptodate();
+        }
+        unlock_buffer(bh);
     }
-    unlock_buffer(bh);
 }
 
 /// End of one of a page's async reads (Linux end_buffer_async_read):
@@ -699,10 +716,10 @@ fn end_buffer_async_read(bh: &BufferHead, uptodate: bool) {
     // SAFETY: as above
     let first = unsafe { folio_buffers(folio) }.expect("async read of a page without buffers");
     let mut folio_uptodate = true;
-    {
+    let still_in_flight = {
         let _g = first.b_uptodate_lock.lock();
         bh.clear(BH_ASYNC_READ);
-        unlock_buffer(bh);
+        let mut pending = false;
         let mut tmp = bh;
         loop {
             if !tmp.uptodate() {
@@ -710,28 +727,54 @@ fn end_buffer_async_read(bh: &BufferHead, uptodate: bool) {
             }
             if tmp.test(BH_ASYNC_READ) {
                 debug_assert!(tmp.locked());
-                return;
+                pending = true;
+                break;
             }
             tmp = tmp.next();
             if core::ptr::eq(tmp, bh) {
                 break;
             }
         }
+        pending
+    };
+    // Unlock the buffer outside `b_uptodate_lock` (keeping `b_uptodate_lock`
+    // a pure leaf IrqSpinlock; `BH_LOCK` keeps `bh` alive until cleared here,
+    // and `unlock_buffer` does not touch `bh` after clearing `BH_LOCK`).
+    unlock_buffer(bh);
+    if !still_in_flight {
+        folio_end_read(folio, folio_uptodate);
     }
-    folio_end_read(folio, folio_uptodate);
 }
 
 /// Completion of `block_read_full_folio`'s reads (Linux
 /// bh_end_async_read)
-fn bh_end_async_read(bio: Box<Bio>) {
-    let (bh, ok) = bio_endio_bh(bio);
-    end_buffer_async_read(bh, ok);
+struct BhEndAsyncRead;
+
+impl BhEndIo for BhEndAsyncRead {}
+
+impl crate::block::blkdev::BioRefCb<BufferHead> for BhEndAsyncRead {
+    fn complete(bio: Box<Bio>, bh: &BufferHead) {
+        let ok = bio.status.is_ok();
+        drop(bio);
+        end_buffer_async_read(bh, ok);
+    }
 }
 
 /// Completion of a page's async writes (Linux bh_end_async_write): the
 /// last one ends the page's writeback
-fn bh_end_async_write(bio: Box<Bio>) {
-    let (bh, ok) = bio_endio_bh(bio);
+struct BhEndAsyncWrite;
+
+impl BhEndIo for BhEndAsyncWrite {}
+
+impl crate::block::blkdev::BioRefCb<BufferHead> for BhEndAsyncWrite {
+    fn complete(bio: Box<Bio>, bh: &BufferHead) {
+        let ok = bio.status.is_ok();
+        drop(bio);
+        end_buffer_async_write(bh, ok);
+    }
+}
+
+fn end_buffer_async_write(bh: &BufferHead, ok: bool) {
     debug_assert!(bh.test(BH_ASYNC_WRITE));
     let folio = bh.folio();
     if ok {
@@ -745,20 +788,25 @@ fn bh_end_async_write(bio: Box<Bio>) {
     // hk's ->writepage waits), so its ring stays
     // SAFETY: as above
     let first = unsafe { folio_buffers(folio) }.expect("async write of a page without buffers");
-    {
+    let still_in_flight = {
         let _g = first.b_uptodate_lock.lock();
         bh.clear(BH_ASYNC_WRITE);
-        unlock_buffer(bh);
+        let mut pending = false;
         let mut tmp = bh.next();
         while !core::ptr::eq(tmp, bh) {
             if tmp.test(BH_ASYNC_WRITE) {
                 debug_assert!(tmp.locked());
-                return;
+                pending = true;
+                break;
             }
             tmp = tmp.next();
         }
+        pending
+    };
+    unlock_buffer(bh);
+    if !still_in_flight {
+        folio_end_writeback(folio);
     }
-    folio_end_writeback(folio);
 }
 
 /// A write of the buffer failed (Linux mark_buffer_write_io_error):
@@ -941,7 +989,7 @@ unsafe fn create_empty_buffers<'a>(
 /// # Safety
 /// The caller holds the page lock for `'a`.
 unsafe fn folio_create_buffers<'a>(inode: &Inode, phys: u64, b_state: u32) -> &'a BufferHead {
-    assert!(crate::mm::page::phys_to_page(phys).is_some_and(|p| p.is_locked()));
+    assert!(crate::mm::page::phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.is_locked()));
     // SAFETY: the caller holds the page lock
     if let Some(h) = unsafe { folio_buffers(phys) } {
         return h;
@@ -1031,7 +1079,7 @@ fn grow_dev_folio(
             None => r = Err(KernelError::OutOfMemory),
         },
     }
-    crate::mm::page::unlock_page(phys);
+    crate::mm::page::unlock_page(PhysAddr::new(phys));
     filemap::put_page(phys);
     r.map(|()| block < end_block)
 }
@@ -1093,12 +1141,12 @@ fn find_get_block_slow(bdev: &BlockDevice, block: u64, atomic: bool) -> Option<B
     let found = {
         let _g = atomic.then(|| m.i_private_lock.lock());
         if !atomic {
-            crate::mm::page::lock_page(phys);
+            crate::mm::page::lock_page(PhysAddr::new(phys));
         }
         // SAFETY: under the page lock or `i_private_lock`
         let r = unsafe { folio_buffers(phys) }.and_then(|h| ring_find(bdev, inode, h, block));
         if !atomic {
-            crate::mm::page::unlock_page(phys);
+            crate::mm::page::unlock_page(PhysAddr::new(phys));
         }
         r
     };
@@ -1179,7 +1227,7 @@ pub fn bdev_getblk(bdev: &Arc<BlockDevice>, block: u64, size: usize) -> Result<B
 /// (EIO if it failed)
 pub fn bh_read_locked(bh: &BufferHead, wait: bool) -> Result<(), KernelError> {
     assert!(bh.locked());
-    bh_submit(bh, BioOp::Read, bh_end_read);
+    bh_submit::<BhEndRead>(bh, BioOp::Read);
     if wait {
         wait_on_buffer(bh);
         if !bh.uptodate() {
@@ -1214,7 +1262,7 @@ fn bread_slow(bh: BhRef) -> Result<BhRef, KernelError> {
         unlock_buffer(&bh);
         return Ok(bh);
     }
-    bh_submit(&bh, BioOp::Read, bh_end_read);
+    bh_submit::<BhEndRead>(&bh, BioOp::Read);
     wait_on_buffer(&bh);
     if bh.uptodate() {
         Ok(bh)
@@ -1296,17 +1344,15 @@ pub fn mark_buffer_dirty(bh: &BufferHead) {
         if filemap::test_set_page_dirty(phys) {
             return;
         }
-        let host = {
-            let g = crate::sync::rcu::read_lock();
-            filemap::folio_mapping(phys, &g).and_then(|m| {
-                filemap::account_dirtied(m, phys);
-                filemap::host_igrab(m)
-            })
-        };
-        // Outside the RCU read section: the reference's drop may be the
-        // inode's last
-        if let Some(i) = host {
-            crate::fs::pageio::fs_writeback::mark_inode_dirty_pages(&i);
+        // Dirty `&Inode` directly under RCU without taking/dropping an
+        // `InodeRef` (Linux `__mark_inode_dirty`) so `mark_buffer_dirty`
+        // truly never sleeps.
+        let g = crate::sync::rcu::read_lock();
+        if let Some(m) = filemap::folio_mapping(phys, &g) {
+            filemap::account_dirtied(m, phys);
+            if let Some(inode) = filemap::host_inode(m) {
+                crate::fs::pageio::fs_writeback::mark_inode_dirty_pages(inode);
+            }
         }
     }
 }
@@ -1342,7 +1388,7 @@ pub fn write_dirty_buffer(bh: &BufferHead) {
         unlock_buffer(bh);
         return;
     }
-    bh_submit(bh, BioOp::Write, bh_end_write);
+    bh_submit::<BhEndWrite>(bh, BioOp::Write);
 }
 
 /// Write the buffer if dirty and wait (Linux __sync_dirty_buffer,
@@ -1358,7 +1404,7 @@ pub fn sync_dirty_buffer(bh: &BhRef) -> Result<(), KernelError> {
         unlock_buffer(bh);
         return Err(KernelError::Io);
     }
-    bh_submit(bh, BioOp::Write, bh_end_write);
+    bh_submit::<BhEndWrite>(bh, BioOp::Write);
     wait_on_buffer(bh);
     if !bh.uptodate() {
         return Err(KernelError::Io);
@@ -1432,7 +1478,9 @@ fn drop_buffers(phys: u64, head: &BufferHead) -> bool {
 /// try_to_free_buffers); a page all of whose buffers were clean comes
 /// clean too. `m`: its mapping (None: removed from it). Never sleeps.
 pub fn try_to_free_buffers(m: Option<&AddressSpace>, phys: u64) -> bool {
-    debug_assert!(crate::mm::page::phys_to_page(phys).is_some_and(|p| p.is_locked()));
+    debug_assert!(
+        crate::mm::page::phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.is_locked())
+    );
     if filemap::writeback(phys) {
         return false;
     }
@@ -1478,7 +1526,7 @@ pub fn clean_bdev_aliases(bdev: &BlockDevice, block: u64, len: u64) {
             return;
         };
         if filemap::folio_private(phys).is_some() {
-            crate::mm::page::lock_page(phys);
+            crate::mm::page::lock_page(PhysAddr::new(phys));
             // Rechecked under the page lock, which pins the buffers
             // SAFETY: under the page lock
             if let Some(head) = unsafe { folio_buffers(phys) } {
@@ -1494,7 +1542,7 @@ pub fn clean_bdev_aliases(bdev: &BlockDevice, block: u64, len: u64) {
                     bh.clear(BH_REQ);
                 }
             }
-            crate::mm::page::unlock_page(phys);
+            crate::mm::page::unlock_page(PhysAddr::new(phys));
         }
         filemap::put_page(phys);
         index = i + 1;
@@ -1535,7 +1583,7 @@ pub fn block_read_full_folio(inode: &Inode, phys: u64, get_block: GetBlock) {
             if !bh.mapped() {
                 // SAFETY: the locked page (the caller's); the buffer
                 // lies in it
-                unsafe { zero_frame_racy(phys, bh.offset(), bh.size()) };
+                unsafe { zero_frame_racy(PhysAddr::new(phys), bh.offset(), bh.size()) };
                 if !err {
                     bh.set_uptodate();
                 }
@@ -1555,12 +1603,12 @@ pub fn block_read_full_folio(inode: &Inode, phys: u64, get_block: GetBlock) {
         // the page lock keeps new async reads out meanwhile
         bh.set(BH_ASYNC_READ);
         if let Some(p) = prev {
-            bh_submit(p, BioOp::Read, bh_end_async_read);
+            bh_submit::<BhEndAsyncRead>(p, BioOp::Read);
         }
         prev = Some(bh);
     }
     match prev {
-        Some(p) => bh_submit(p, BioOp::Read, bh_end_async_read),
+        Some(p) => bh_submit::<BhEndAsyncRead>(p, BioOp::Read),
         // Every buffer uptodate, or get_block failed: no completion will
         // end the read
         None => folio_end_read(phys, !page_error),
@@ -1626,7 +1674,7 @@ pub fn block_write_full_folio_locked(
     for &p in &sent[..nr] {
         // SAFETY: a buffer of the locked page's ring (the page stays
         // locked here, so the ring stays)
-        bh_submit(unsafe { &*p }, BioOp::Write, bh_end_async_write);
+        bh_submit::<BhEndAsyncWrite>(unsafe { &*p }, BioOp::Write);
     }
     if nr == 0 {
         // The page was dirty but its buffers clean: written by hand
@@ -1692,7 +1740,7 @@ pub fn block_write_full_folio(
     // SAFETY: the locked page (the caller's); its tail past the size
     unsafe {
         zero_frame_racy(
-            phys,
+            PhysAddr::new(phys),
             (size - pos) as usize,
             PAGE_SIZE - (size - pos) as usize,
         )
@@ -1724,7 +1772,7 @@ pub fn folio_zero_new_buffers(phys: u64, from: usize, to: usize) {
                 let (s, e) = (from.max(block_start), to.min(block_end));
                 // SAFETY: the locked page (the caller's); the range
                 // lies in its buffer
-                unsafe { zero_frame_racy(phys, s, e - s) };
+                unsafe { zero_frame_racy(PhysAddr::new(phys), s, e - s) };
                 bh.set_uptodate();
             }
             bh.clear(BH_NEW);
@@ -1742,11 +1790,11 @@ pub fn folio_zero_new_buffers(phys: u64, from: usize, to: usize) {
 unsafe fn zero_segments(phys: u64, s1: usize, e1: usize, s2: usize, e2: usize) {
     if e1 > s1 {
         // SAFETY: the locked page; the range lies in it (contract)
-        unsafe { zero_frame_racy(phys, s1, e1 - s1) };
+        unsafe { zero_frame_racy(PhysAddr::new(phys), s1, e1 - s1) };
     }
     if e2 > s2 {
         // SAFETY: as above
-        unsafe { zero_frame_racy(phys, s2, e2 - s2) };
+        unsafe { zero_frame_racy(PhysAddr::new(phys), s2, e2 - s2) };
     }
 }
 
@@ -1873,7 +1921,7 @@ pub fn block_write_begin(
     let index = pos / PAGE_SIZE as u64;
     let phys = filemap::grab(inode.i_mapping(), index)?;
     if let Err(e) = block_write_begin_int(inode, phys, pos, len, get_block) {
-        crate::mm::page::unlock_page(phys);
+        crate::mm::page::unlock_page(PhysAddr::new(phys));
         filemap::put_page(phys);
         return Err(e);
     }
@@ -1908,7 +1956,7 @@ pub fn generic_write_end(inode: &Inode, pos: u64, len: usize, copied: usize, phy
     if grown {
         inode.set_size(pos + copied as u64);
     }
-    crate::mm::page::unlock_page(phys);
+    crate::mm::page::unlock_page(PhysAddr::new(phys));
     filemap::put_page(phys);
     if grown {
         crate::fs::pageio::fs_writeback::mark_inode_dirty(inode);
@@ -1931,7 +1979,7 @@ fn cont_zero(inode: &Inode, pos: u64, len: usize) -> Result<(), KernelError> {
     let a = inode.i_mapping().aops();
     let phys = a.write_begin(inode, pos, len)?;
     // SAFETY: ->write_begin returned it locked; `len` stays in the page
-    unsafe { zero_frame_racy(phys, (pos % PAGE_SIZE as u64) as usize, len) };
+    unsafe { zero_frame_racy(PhysAddr::new(phys), (pos % PAGE_SIZE as u64) as usize, len) };
     let n = a.write_end(inode, pos, len, len, phys);
     // Linux BUG_ON(err != len): a whole copy is always committed
     debug_assert_eq!(n, len);
@@ -2029,11 +2077,11 @@ pub fn block_truncate_page(
         }
         // SAFETY: `grab` returned it locked, held until the unlock below;
         // the block's tail lies in it
-        unsafe { zero_frame_racy(phys, offset, blocksize - length) };
+        unsafe { zero_frame_racy(PhysAddr::new(phys), offset, blocksize - length) };
         mark_buffer_dirty(bh);
         Ok(())
     })();
-    crate::mm::page::unlock_page(phys);
+    crate::mm::page::unlock_page(PhysAddr::new(phys));
     filemap::put_page(phys);
     r
 }
@@ -2218,16 +2266,22 @@ unsafe fn assoc_bh<'a>(l: *mut AssocLink) -> &'a BufferHead {
     unsafe { &*l.cast::<u8>().sub(off).cast::<BufferHead>() }
 }
 
+/// Mutable list state protected by [`MappingMetadataBhs::lock`].
+struct MmbInner {
+    list: AssocHead,
+    /// A buffer was ever on it: its drop waits a grace period
+    used: bool,
+}
+
 /// Buffers of the block device a mapping's fsync must write (an
 /// inode's indirect blocks; Linux struct mapping_metadata_bhs)
 ///
 /// # Invariants
-/// `list` holds every buffer whose `b_mmb` is this value, except those
+/// `inner.list` holds every buffer whose `b_mmb` is this value, except those
 /// a running `mmb_sync` holds on its own list; all of them change under
 /// `lock` (a spin lock, Linux mmb->lock): `i_private_lock` -> it.
 pub struct MappingMetadataBhs {
-    lock: crate::sync::spin::Mutex<()>,
-    list: AssocHead,
+    lock: crate::sync::spin::Mutex<MmbInner>,
     /// The `wb_err` of the mapping whose fsync writes them, where a write
     /// error goes (Linux mmb->mapping's): the only part of the mapping
     /// a completion touches, valid after the mapping's drop (`new`)
@@ -2239,12 +2293,10 @@ pub struct MappingMetadataBhs {
     /// an owning reference's last drop would run `Drop for SuperBlock`,
     /// which may sleep (see `Dentry.sb`)
     sb: Weak<SuperBlock>,
-    /// A buffer was ever on it: its drop waits a grace period
-    used: core::sync::atomic::AtomicBool,
 }
 
-// SAFETY: the links are atomics changed only under `lock`; `wb_err`
-// is an atomic (Sync) read only while its memory is allocated (`new`)
+// SAFETY: `MmbInner` is protected by `lock`; `wb_err` is an atomic (`Sync`)
+// read only while its memory is allocated (`new`).
 unsafe impl Send for MappingMetadataBhs {}
 // SAFETY: as above
 unsafe impl Sync for MappingMetadataBhs {}
@@ -2264,11 +2316,12 @@ impl MappingMetadataBhs {
         const { assert!(!core::mem::needs_drop::<crate::util::errseq::ErrSeq>()) };
         let sb = mapping.host_sb().unwrap_or_default();
         Self {
-            lock: crate::sync::spin::Mutex::new(()),
-            list: AssocHead::new(),
+            lock: crate::sync::spin::Mutex::new(MmbInner {
+                list: AssocHead::new(),
+                used: false,
+            }),
             wb_err: &raw const mapping.wb_err,
             sb,
-            used: core::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -2281,7 +2334,7 @@ impl MappingMetadataBhs {
     /// A grace period has passed since the list was last emptied
     /// (`mmb_invalidate`), and no buffer went on it since.
     pub unsafe fn rcu_passed(&self) {
-        self.used.store(false, Ordering::Relaxed);
+        self.lock.lock().used = false;
     }
 }
 
@@ -2291,7 +2344,7 @@ impl Drop for MappingMetadataBhs {
     /// superblock `Weak` go (Linux: the inode holding it is freed by RCU)
     fn drop(&mut self) {
         mmb_invalidate(self);
-        if self.used.load(Ordering::Relaxed) {
+        if self.lock.get_mut().used {
             crate::sync::rcu::synchronize();
         }
     }
@@ -2329,7 +2382,7 @@ fn remove_assoc_queue(bh: &BufferHead) {
 
 /// Buffers are on the list (Linux mmb_has_buffers)
 pub fn mmb_has_buffers(mmb: &MappingMetadataBhs) -> bool {
-    !mmb.list.is_empty()
+    !mmb.lock.lock().list.is_empty()
 }
 
 /// Mark `bh` dirty and put it on `mmb`, for its mapping's fsync (Linux
@@ -2345,7 +2398,7 @@ pub unsafe fn mmb_mark_buffer_dirty(bh: &BufferHead, mmb: &MappingMetadataBhs) {
     if !bh.b_mmb.load(Ordering::Acquire).is_null() {
         return;
     }
-    let _l = mmb.lock.lock();
+    let mut inner = mmb.lock.lock();
     // A corrupted filesystem's multiply claimed block: keep its list
     let me = core::ptr::from_ref(mmb).cast_mut();
     if bh
@@ -2355,20 +2408,17 @@ pub unsafe fn mmb_mark_buffer_dirty(bh: &BufferHead, mmb: &MappingMetadataBhs) {
     {
         return;
     }
-    mmb.used.store(true, Ordering::Relaxed);
+    inner.used = true;
     // SAFETY: under the list's lock, `bh` on no list (b_mmb was null);
     // the list stays put while it holds buffers (the caller's contract)
-    unsafe { mmb.list.add_tail(&bh.b_assoc_buffers) };
+    unsafe { inner.list.add_tail(&bh.b_assoc_buffers) };
 }
 
 /// Drop every buffer from the list, dirty or not (Linux
 /// mmb_invalidate): an inode going away
 pub fn mmb_invalidate(mmb: &MappingMetadataBhs) {
-    if !mmb_has_buffers(mmb) {
-        return;
-    }
-    let _l = mmb.lock.lock();
-    while let Some(l) = core::ptr::NonNull::new(mmb.list.first.load(Ordering::Relaxed)) {
+    let inner = mmb.lock.lock();
+    while let Some(l) = core::ptr::NonNull::new(inner.list.first.load(Ordering::Relaxed)) {
         // SAFETY: a link of the list, under its lock: a live buffer
         // (listed buffers are never freed: drop_buffers unlinks first)
         let bh = unsafe { assoc_bh(l.as_ptr()) };
@@ -2389,7 +2439,7 @@ pub fn mmb_sync(mmb: &MappingMetadataBhs) -> Result<(), KernelError> {
     let me = core::ptr::from_ref(mmb).cast_mut();
     crate::block::plug::blk_plug(|| {
         let mut l = mmb.lock.lock();
-        while let Some(p) = core::ptr::NonNull::new(mmb.list.first.load(Ordering::Relaxed)) {
+        while let Some(p) = core::ptr::NonNull::new(l.list.first.load(Ordering::Relaxed)) {
             // SAFETY: a link of the list under its lock: a live buffer
             let bh = unsafe { assoc_bh(p.as_ptr()) };
             // SAFETY: under its lock, on it
@@ -2425,7 +2475,7 @@ pub fn mmb_sync(mmb: &MappingMetadataBhs) -> Result<(), KernelError> {
         fence(Ordering::SeqCst);
         if r.dirty() {
             // SAFETY: under its lock, `r` on no list
-            unsafe { mmb.list.add(&r.b_assoc_buffers) };
+            unsafe { l.list.add(&r.b_assoc_buffers) };
             r.b_mmb.store(me, Ordering::Release);
         }
         drop(l);

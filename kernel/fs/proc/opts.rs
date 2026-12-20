@@ -5,7 +5,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::fs::Inode;
 use crate::fs::superblock::{SuperBlock, SuperBlockData};
@@ -22,18 +22,36 @@ const HIDEPID_INVISIBLE: u8 = 2;
 /// Only processes the caller may ptrace-read (HIDEPID_NOT_PTRACEABLE)
 const HIDEPID_NOT_PTRACEABLE: u8 = 4;
 
+/// Bit layout for `ProcOpts.packed`:
+/// - bits 0..32: `gid: u32`
+/// - bits 32..40: `hidepid: u8`
+/// - bit 40: `pidonly: bool`
+const HIDEPID_SHIFT: u32 = 32;
+const PIDONLY_BIT: u64 = 1 << 40;
+
+#[inline]
+const fn pack_opts(gid: u32, hidepid: u8, pidonly: bool) -> u64 {
+    (gid as u64) | ((hidepid as u64) << HIDEPID_SHIFT) | if pidonly { PIDONLY_BIT } else { 0 }
+}
+
+#[inline]
+const fn unpack_opts(raw: u64) -> (u32, u8, bool) {
+    (
+        raw as u32,
+        ((raw >> HIDEPID_SHIFT) & 0xff) as u8,
+        (raw & PIDONLY_BIT) != 0,
+    )
+}
+
 /// One procfs superblock's options (Linux proc_fs_info)
 pub struct ProcOpts {
     /// The pid namespace whose processes it shows, numbered as there
     /// (Linux proc_fs_info.pid_ns: the mounter's active one); fixed at
     /// mount, read with no lock
     pid_ns: Arc<PidNamespace>,
-    hidepid: AtomicU8,
-    /// Members of this group see every process (Linux pid_gid; 0 by
-    /// default, as Linux GLOBAL_ROOT_GID)
-    gid: AtomicU32,
-    /// subset=pid: only the process directories and self
-    pidonly: AtomicBool,
+    /// Packed `(gid, hidepid, pidonly)` so remount updates and readers observe
+    /// a coherent snapshot in a single atomic load/CAS.
+    packed: core::sync::atomic::AtomicU64,
 }
 
 impl SuperBlockData for ProcOpts {}
@@ -93,9 +111,7 @@ impl ProcOpts {
     pub fn new(data: &[u8]) -> Result<Self, KernelError> {
         let o = Self {
             pid_ns: crate::task::pid::get_current_pid_ns(),
-            hidepid: AtomicU8::new(HIDEPID_OFF),
-            gid: AtomicU32::new(0),
-            pidonly: AtomicBool::new(false),
+            packed: core::sync::atomic::AtomicU64::new(pack_opts(0, HIDEPID_OFF, false)),
         };
         o.apply(data)?;
         Ok(o)
@@ -105,16 +121,22 @@ impl ProcOpts {
     /// the rest stays; nothing changes on an error
     pub fn apply(&self, data: &[u8]) -> Result<(), KernelError> {
         let p = parse(data)?;
-        if let Some(h) = p.hidepid {
-            self.hidepid.store(h, Ordering::Relaxed);
+        let mut cur = self.packed.load(Ordering::Relaxed);
+        loop {
+            let (gid, hidepid, pidonly) = unpack_opts(cur);
+            let next = pack_opts(
+                p.gid.unwrap_or(gid),
+                p.hidepid.unwrap_or(hidepid),
+                p.pidonly.unwrap_or(pidonly),
+            );
+            match self
+                .packed
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(v) => cur = v,
+            }
         }
-        if let Some(g) = p.gid {
-            self.gid.store(g, Ordering::Relaxed);
-        }
-        if let Some(b) = p.pidonly {
-            self.pidonly.store(b, Ordering::Relaxed);
-        }
-        Ok(())
     }
 
     /// The pid namespace it shows, borrowed
@@ -124,21 +146,19 @@ impl ProcOpts {
 
     /// subset=pid is set
     pub fn pidonly(&self) -> bool {
-        self.pidonly.load(Ordering::Relaxed)
+        unpack_opts(self.packed.load(Ordering::Relaxed)).2
     }
 
     /// Linux has_pid_permissions: may the caller see process `pid` at
     /// hidepid level `min` (NO_ACCESS for its files, INVISIBLE for
-    /// lookup and readdir)
-    fn allows(&self, t: &Task, min: u8) -> bool {
-        let h = self.hidepid.load(Ordering::Relaxed);
+    /// lookup and readdir), evaluated against one coherent snapshot.
+    fn allows_snap(t: &Task, gid: u32, h: u8, min: u8) -> bool {
         if h == HIDEPID_NOT_PTRACEABLE {
             return crate::task::ptrace::may_access_task(t, true);
         }
         if h < min {
             return true;
         }
-        let gid = self.gid.load(Ordering::Relaxed);
         if crate::fs::dac::in_group(&crate::fs::dac::cred(), gid) {
             return true;
         }
@@ -147,16 +167,18 @@ impl ProcOpts {
 
     /// The process shows in lookup and readdir
     pub fn visible(&self, t: &Task) -> bool {
-        self.allows(t, HIDEPID_INVISIBLE)
+        let (gid, h, _) = unpack_opts(self.packed.load(Ordering::Relaxed));
+        Self::allows_snap(t, gid, h, HIDEPID_INVISIBLE)
     }
 
     /// Linux proc_pid_permission: a process directory the options hide
     /// is ENOENT (invisible) or EPERM
     pub fn pid_permission(&self, t: &Task) -> Result<(), KernelError> {
-        if self.allows(t, HIDEPID_NO_ACCESS) {
+        let (gid, h, _) = unpack_opts(self.packed.load(Ordering::Relaxed));
+        if Self::allows_snap(t, gid, h, HIDEPID_NO_ACCESS) {
             return Ok(());
         }
-        if self.hidepid.load(Ordering::Relaxed) == HIDEPID_INVISIBLE {
+        if h == HIDEPID_INVISIBLE {
             return Err(KernelError::NotFound);
         }
         Err(KernelError::NotPermitted)
@@ -165,12 +187,12 @@ impl ProcOpts {
     /// Linux proc_show_options: gid, hidepid, subset
     pub fn show(&self, out: &mut Vec<u8>) {
         use alloc::fmt::Write;
+        let (gid, h, pidonly) = unpack_opts(self.packed.load(Ordering::Relaxed));
         let mut s = alloc::string::String::new();
-        let gid = self.gid.load(Ordering::Relaxed);
         if gid != 0 {
             let _ = write!(s, ",gid={gid}");
         }
-        let name = match self.hidepid.load(Ordering::Relaxed) {
+        let name = match h {
             HIDEPID_NO_ACCESS => "noaccess",
             HIDEPID_INVISIBLE => "invisible",
             HIDEPID_NOT_PTRACEABLE => "ptraceable",
@@ -179,7 +201,7 @@ impl ProcOpts {
         if !name.is_empty() {
             let _ = write!(s, ",hidepid={name}");
         }
-        if self.pidonly() {
+        if pidonly {
             s.push_str(",subset=pid");
         }
         out.extend_from_slice(s.as_bytes());

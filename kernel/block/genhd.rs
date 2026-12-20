@@ -252,11 +252,16 @@ pub fn add_disk(
         disk.capacity(),
         disk.name.clone(),
     )?)?;
-    bdev_add(&mut disk.open_mutex.lock(), &whole)?;
-    bdev_device_add(&whole, parent);
-    if disk.minors > 1 {
+    // Hold `open_mutex` across whole-disk registration, devtmpfs/uevent
+    // creation, and initial partition scan so no opener can race
+    // `scan_partitions` (Linux `device_add_disk`).
+    {
         let mut st = disk.open_mutex.lock();
-        scan_partitions(&mut st, &whole);
+        bdev_add(&mut st, &whole)?;
+        bdev_device_add(&whole, parent);
+        if disk.minors > 1 {
+            scan_partitions(&mut st, &whole);
+        }
     }
     Ok(whole)
 }

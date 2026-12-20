@@ -31,7 +31,7 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
@@ -99,6 +99,20 @@ impl core::fmt::Debug for IfaLabel {
     }
 }
 
+/// Mutable non-TX metadata of an [`InIfaddr`], updated under RTNL and read
+/// coherently under the per-address leaf spin `RwLock` (avoids 5-field
+/// lifetime tearing across `cacheinfo`, `next_event_ms`, and `dup`).
+#[derive(Clone, Copy)]
+struct IfaMeta {
+    label: IfaLabel,
+    rt_priority: u32,
+    proto: u8,
+    valid_lft: u32,
+    prefered_lft: u32,
+    cstamp_ms: u64,
+    tstamp_ms: u64,
+}
+
 /// One IPv4 address on a device (Linux struct in_ifaddr). Built
 /// unlinked, then given to `inet_insert_ifa`, which shares it.
 pub struct InIfaddr {
@@ -110,24 +124,13 @@ pub struct InIfaddr {
     pub prefixlen: u8,
     /// Broadcast address (unspecified = none)
     pub broadcast: Ipv4Addr,
-    /// Label (device name, or "eth0:1" style alias); leaf lock, written under RTNL
-    label: crate::sync::spin::RwLock<IfaLabel>,
     /// Scope (RT_SCOPE_*)
     pub scope: u8,
-    /// IFA_F_* flags (Linux ifa_flags, READ_ONCE by readers)
+    /// IFA_F_* flags (Linux ifa_flags, READ_ONCE by lock-free RCU readers)
     flags: AtomicU32,
-    /// Metric of the prefix route
-    rt_priority: AtomicU32,
-    /// Originating protocol (IFA_PROTO)
-    proto: AtomicU8,
-    /// Valid lifetime in seconds (`INFINITY_LIFE_TIME` = permanent)
-    valid_lft: AtomicU32,
-    /// Preferred lifetime in seconds (`INFINITY_LIFE_TIME` = infinite)
-    prefered_lft: AtomicU32,
-    /// Creation timestamp (monotonic ms)
-    cstamp_ms: AtomicU64,
-    /// Last update timestamp (monotonic ms)
-    tstamp_ms: AtomicU64,
+    /// Label, prefix-route priority, originating protocol, and lifetime
+    /// timestamps (all read/written coherently under leaf spin `RwLock`).
+    meta: crate::sync::spin::RwLock<IfaMeta>,
     /// The device it is on (Linux ifa_dev), set when inserted
     dev: Weak<NetDevice>,
     /// Its device's namespace (`NetNamespace::id`), the hash key's half
@@ -153,15 +156,17 @@ impl InIfaddr {
             address: local,
             prefixlen,
             broadcast: Ipv4Addr(0),
-            label: crate::sync::spin::RwLock::new(IfaLabel::new(label)),
             scope: RT_SCOPE_UNIVERSE,
             flags: AtomicU32::new(IFA_F_PERMANENT),
-            rt_priority: AtomicU32::new(0),
-            proto: AtomicU8::new(0),
-            valid_lft: AtomicU32::new(INFINITY_LIFE_TIME),
-            prefered_lft: AtomicU32::new(INFINITY_LIFE_TIME),
-            cstamp_ms: AtomicU64::new(now),
-            tstamp_ms: AtomicU64::new(now),
+            meta: crate::sync::spin::RwLock::new(IfaMeta {
+                label: IfaLabel::new(label),
+                rt_priority: 0,
+                proto: 0,
+                valid_lft: INFINITY_LIFE_TIME,
+                prefered_lft: INFINITY_LIFE_TIME,
+                cstamp_ms: now,
+                tstamp_ms: now,
+            }),
             dev: Weak::new(),
             net_id: 0,
             ifa_link: Link::new(),
@@ -170,35 +175,33 @@ impl InIfaddr {
         }
     }
 
-    /// Current label copy (lock-free after 16-byte copy under leaf read lock).
+    /// Current label copy (under leaf read lock).
     pub fn label(&self) -> IfaLabel {
-        *self.label.read()
+        self.meta.read().label
     }
 
     /// Set label before insertion on an unlinked `InIfaddr`.
     pub fn init_label(&mut self, label: IfaLabel) {
-        *self.label.get_mut() = label;
+        self.meta.get_mut().label = label;
     }
 
     /// Update label under RTNL (Linux `inetdev_changename`).
     pub fn set_label(&self, _rtnl: &RtnlGuard, label: IfaLabel) {
-        *self.label.write() = label;
+        self.meta.write().label = label;
     }
 
     /// An unlinked copy, to build a changed address from
     pub fn dup(&self) -> Self {
-        let label = self.label();
-        let mut n = Self::new(self.local, self.prefixlen, label.as_str());
+        let (m, flags) = {
+            let g = self.meta.read();
+            (*g, self.flags())
+        };
+        let mut n = Self::new(self.local, self.prefixlen, m.label.as_str());
         n.address = self.address;
         n.broadcast = self.broadcast;
         n.scope = self.scope;
-        n.set_flags(self.flags());
-        n.set_rt_priority(self.rt_priority());
-        n.set_proto(self.proto());
-        n.valid_lft.store(self.valid_lft(), Relaxed);
-        n.prefered_lft.store(self.prefered_lft(), Relaxed);
-        n.cstamp_ms.store(self.cstamp_ms.load(Relaxed), Relaxed);
-        n.tstamp_ms.store(self.tstamp_ms.load(Relaxed), Relaxed);
+        n.set_flags(flags);
+        *n.meta.get_mut() = m;
         n
     }
 
@@ -213,28 +216,28 @@ impl InIfaddr {
 
     /// Metric of the prefix route
     pub fn rt_priority(&self) -> u32 {
-        self.rt_priority.load(Relaxed)
+        self.meta.read().rt_priority
     }
 
     pub fn set_rt_priority(&self, v: u32) {
-        self.rt_priority.store(v, Relaxed);
+        self.meta.write().rt_priority = v;
     }
 
     /// Originating protocol (IFA_PROTO)
     pub fn proto(&self) -> u8 {
-        self.proto.load(Relaxed)
+        self.meta.read().proto
     }
 
     pub fn set_proto(&self, v: u8) {
-        self.proto.store(v, Relaxed);
+        self.meta.write().proto = v;
     }
 
     pub fn valid_lft(&self) -> u32 {
-        self.valid_lft.load(Relaxed)
+        self.meta.read().valid_lft
     }
 
     pub fn prefered_lft(&self) -> u32 {
-        self.prefered_lft.load(Relaxed)
+        self.meta.read().prefered_lft
     }
 
     /// Set preferred and valid lifetimes in seconds (Linux `set_ifa_lifetime`):
@@ -242,20 +245,21 @@ impl InIfaddr {
     /// `valid == INFINITY_LIFE_TIME`, sets `IFA_F_DEPRECATED` if `prefered == 0`,
     /// and updates `tstamp` (preserving `cstamp` when already non-zero).
     pub fn set_lifetime(&self, prefered: u32, valid: u32) {
+        let mut m = self.meta.write();
         let mut f = self.flags() & !(IFA_F_PERMANENT | IFA_F_DEPRECATED);
-        self.valid_lft.store(valid, Relaxed);
+        m.valid_lft = valid;
         if valid == INFINITY_LIFE_TIME {
             f |= IFA_F_PERMANENT;
         }
-        self.prefered_lft.store(prefered, Relaxed);
+        m.prefered_lft = prefered;
         if prefered == 0 {
             f |= IFA_F_DEPRECATED;
         }
         self.set_flags(f);
         let now = now_ms();
-        self.tstamp_ms.store(now, Relaxed);
-        if self.cstamp_ms.load(Relaxed) == 0 {
-            self.cstamp_ms.store(now, Relaxed);
+        m.tstamp_ms = now;
+        if m.cstamp_ms == 0 {
+            m.cstamp_ms = now;
         }
     }
 
@@ -263,9 +267,13 @@ impl InIfaddr {
     /// in centiseconds (1/100 s since boot) for `IFA_CACHEINFO`
     /// (Linux `inet_fill_ifaddr` -> `put_cacheinfo`).
     pub fn cacheinfo(&self) -> (u32, u32, u32, u32) {
-        let tstamp = self.tstamp_ms.load(Relaxed);
-        let cstamp = self.cstamp_ms.load(Relaxed);
-        if self.flags() & IFA_F_PERMANENT != 0 {
+        let (m, flags) = {
+            let g = self.meta.read();
+            (*g, self.flags())
+        };
+        let tstamp = m.tstamp_ms;
+        let cstamp = m.cstamp_ms;
+        if flags & IFA_F_PERMANENT != 0 {
             return (
                 INFINITY_LIFE_TIME,
                 INFINITY_LIFE_TIME,
@@ -275,8 +283,8 @@ impl InIfaddr {
         }
         let now = now_ms();
         let elapsed_s = (now.saturating_sub(tstamp) / 1000).min(u64::from(u32::MAX)) as u32;
-        let pref = self.prefered_lft();
-        let valid = self.valid_lft();
+        let pref = m.prefered_lft;
+        let valid = m.valid_lft;
         let pref_rem = if pref == INFINITY_LIFE_TIME {
             INFINITY_LIFE_TIME
         } else {
@@ -298,14 +306,16 @@ impl InIfaddr {
     /// Milliseconds until this address next needs a lifetime event (deprecation
     /// or expiry), or `None` if permanent / infinite.
     fn next_event_ms(&self, now: u64) -> Option<u64> {
-        let flags = self.flags();
+        let (m, flags) = {
+            let g = self.meta.read();
+            (*g, self.flags())
+        };
         if flags & IFA_F_PERMANENT != 0 {
             return None;
         }
-        let tstamp = self.tstamp_ms.load(Relaxed);
-        let age = now.saturating_sub(tstamp);
-        let valid = self.valid_lft();
-        let pref = self.prefered_lft();
+        let age = now.saturating_sub(m.tstamp_ms);
+        let valid = m.valid_lft;
+        let pref = m.prefered_lft;
         let mut soonest: Option<u64> = None;
         if valid != INFINITY_LIFE_TIME {
             let rem = u64::from(valid).saturating_mul(1000).saturating_sub(age);
@@ -384,8 +394,8 @@ pub struct InDevice {
     /// in rt_flush_dev). Written under RTNL while `off`.
     genid: AtomicU32,
 
-    /// The device is in the all-hosts group (ip_mc_up); under RTNL
-    all_hosts: AtomicBool,
+    /// The device is in the all-hosts group (ip_mc_up); serialized by RTNL
+    all_hosts: crate::sync::spin::Mutex<bool>,
 }
 
 /// The least MTU IPv4 works on a device with (Linux IPV4_MIN_MTU,
@@ -401,7 +411,7 @@ impl Default for InDevice {
             sysctl: crate::sync::spin::Mutex::new(None),
             off: AtomicBool::new(false),
             genid: AtomicU32::new(0),
-            all_hosts: AtomicBool::new(false),
+            all_hosts: crate::sync::spin::Mutex::new(false),
         }
     }
 }
@@ -450,7 +460,8 @@ impl InDevice {
     /// Take its directories back (Linux devinet_sysctl_unregister):
     /// their lookups and open files are ENOENT from now on
     pub fn sysctl_unregister(&self) {
-        if let Some(o) = self.sysctl.lock().take() {
+        let old = self.sysctl.lock().take();
+        if let Some(o) = old {
             o.start_unregistering();
         }
     }
@@ -680,9 +691,10 @@ pub fn inet_insert_ifa(
     Ok(())
 }
 
-/// The addresses of `net` changed (Linux fib_inetaddr_event)
+/// The addresses of `net` changed (Linux fib_inetaddr_event; single writer under RTNL)
 fn addr_genid_bump(net: &NetNamespace) {
-    net.dev_addr_genid.fetch_add(1, Ordering::Release);
+    let next = net.dev_addr_genid.load(Ordering::Relaxed).wrapping_add(1);
+    net.dev_addr_genid.store(next, Ordering::Release);
 }
 
 /// The change count of `net`'s addresses and devices, never 0 (Linux
@@ -916,16 +928,20 @@ const ALL_HOSTS_MAC: [u8; 6] = [0x01, 0x00, 0x5e, 0, 0, 1];
 /// ip_mc_inc_group of IGMP_ALL_HOSTS), if it has an address for it
 /// (arp_mc_map: lo does not)
 fn ip_mc_up(rtnl: &RtnlGuard, dev: &NetDevice) {
-    if dev.is_loopback() || dev.in_dev().all_hosts.load(Ordering::Relaxed) {
+    if dev.is_loopback() || *dev.in_dev().all_hosts.lock() {
         return;
     }
     let on = dev.mc_change(rtnl, ALL_HOSTS_MAC, true).is_ok();
-    dev.in_dev().all_hosts.store(on, Ordering::Relaxed);
+    *dev.in_dev().all_hosts.lock() = on;
 }
 
 /// Leave it again (Linux ip_mc_down)
 fn ip_mc_down(rtnl: &RtnlGuard, dev: &NetDevice) {
-    if dev.in_dev().all_hosts.swap(false, Ordering::Relaxed) {
+    let was_on = {
+        let mut g = dev.in_dev().all_hosts.lock();
+        core::mem::replace(&mut *g, false)
+    };
+    if was_on {
         let _ = dev.mc_change(rtnl, ALL_HOSTS_MAC, false);
     }
 }
@@ -1085,9 +1101,10 @@ fn check_lifetimes() {
                 if flags & IFA_F_PERMANENT != 0 {
                     continue;
                 }
-                let age = now.saturating_sub(ifa.tstamp_ms.load(Relaxed));
-                let valid = ifa.valid_lft();
-                let pref = ifa.prefered_lft();
+                let (age, valid, pref) = {
+                    let m = *ifa.meta.read();
+                    (now.saturating_sub(m.tstamp_ms), m.valid_lft, m.prefered_lft)
+                };
                 if valid != INFINITY_LIFE_TIME && age >= u64::from(valid).saturating_mul(1000) {
                     inet_del_ifa(&r, &net, &dev, &ifa, NlInfo::default());
                     continue;

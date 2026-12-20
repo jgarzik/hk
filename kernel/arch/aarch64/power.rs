@@ -2,7 +2,6 @@
 //!
 //! Provides shutdown, reboot, and halt functionality for aarch64.
 //! Uses PSCI (Power State Coordination Interface) for power control.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 /// PSCI function IDs (SMCCC compliant)
 pub mod psci {
@@ -23,6 +22,8 @@ pub mod psci {
 /// Query PSCI version to test if PSCI is working
 pub fn psci_version() -> u32 {
     let result: u32;
+    // SAFETY: SMCCC `PSCI_VERSION` via `hvc #0` is a read-only firmware query;
+    // clobbered registers x0-x3 are declared.
     unsafe {
         core::arch::asm!(
             "mov x0, {func}",
@@ -52,6 +53,8 @@ pub fn psci_version() -> u32 {
 /// with the MMU off, and `context_id` what that code expects in x0.
 pub unsafe fn psci_cpu_on(target_mpidr: u64, entry_point: u64, context_id: u64) -> i64 {
     let result: i64;
+    // SAFETY: caller guarantees `entry_point` and `context_id` are valid for
+    // starting `target_mpidr` with MMU off via SMCCC `CPU_ON_64`.
     unsafe {
         core::arch::asm!(
             "mov x0, {func}",
@@ -75,6 +78,7 @@ pub unsafe fn psci_cpu_on(target_mpidr: u64, entry_point: u64, context_id: u64) 
 /// Shutdown the system using PSCI
 pub fn shutdown() -> ! {
     crate::printkln!("System shutdown via PSCI");
+    // SAFETY: SMCCC `SYSTEM_OFF` requests immediate firmware power-off.
     unsafe {
         core::arch::asm!(
             "mov x0, {func}",
@@ -85,6 +89,7 @@ pub fn shutdown() -> ! {
     }
     // If PSCI fails, loop forever
     loop {
+        // SAFETY: `wfi` halts the CPU while waiting for power-off.
         unsafe {
             core::arch::asm!("wfi");
         }
@@ -94,6 +99,7 @@ pub fn shutdown() -> ! {
 /// Reboot the system using PSCI
 pub fn reboot() -> ! {
     crate::printkln!("System reboot via PSCI");
+    // SAFETY: SMCCC `SYSTEM_RESET` requests immediate firmware reboot.
     unsafe {
         core::arch::asm!(
             "mov x0, {func}",
@@ -104,6 +110,7 @@ pub fn reboot() -> ! {
     }
     // If PSCI fails, loop forever
     loop {
+        // SAFETY: `wfi` halts the CPU while waiting for reset.
         unsafe {
             core::arch::asm!("wfi");
         }
@@ -114,6 +121,7 @@ pub fn reboot() -> ! {
 pub fn halt() -> ! {
     crate::printkln!("System halt");
     loop {
+        // SAFETY: `wfi` halts the CPU permanently.
         unsafe {
             core::arch::asm!("wfi");
         }

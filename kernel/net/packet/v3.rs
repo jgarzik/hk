@@ -89,6 +89,11 @@ pub struct Kbdq {
     prev: usize,
     /// Where the next packet goes in the current block
     nxt_offset: usize,
+    /// Kernel-owned packet count and block length for the active block
+    /// (mirrors `BD_NUM_PKTS` / `BD_LEN` so user-writable mmap memory is
+    /// never trusted for `wait_fill` or offset math).
+    num_pkts: u32,
+    blk_len: u32,
     /// Retire timeout (Linux retire_blk_tov)
     tov_ms: u32,
 }
@@ -172,6 +177,8 @@ impl Kbdq {
             knxt_seq_num: 1,
             prev: 0,
             nxt_offset: 0,
+            num_pkts: 0,
+            blk_len: 0,
             tov_ms,
         }
     }
@@ -207,7 +214,9 @@ impl PacketSock {
         k.knxt_seq_num += 1;
         b.write::<u32>(BD_NUM_PKTS, 0);
         let pp = k.plus_priv();
-        b.write::<u32>(BD_LEN, pp as u32);
+        k.num_pkts = 0;
+        k.blk_len = pp as u32;
+        b.write::<u32>(BD_LEN, k.blk_len);
         let (sec, nsec) = now_ts();
         b.write::<u32>(BD_TS_FIRST, sec);
         b.write::<u32>(BD_TS_FIRST + 4, nsec);
@@ -230,7 +239,7 @@ impl PacketSock {
             status |= TP_STATUS_LOSING;
         }
         b.write::<u32>(k.prev, 0);
-        let (sec, nsec) = if b.read::<u32>(BD_NUM_PKTS) != 0 {
+        let (sec, nsec) = if k.num_pkts != 0 {
             (b.read::<u32>(k.prev + 4), b.read::<u32>(k.prev + 8))
         } else {
             now_ts()
@@ -256,9 +265,9 @@ impl PacketSock {
     fn retire_current(&self, k: &mut Kbdq, ring: &PgRing, stat: u32) {
         let b = blk(ring, k.kactive_blk_num);
         if blk_status(b) == TP_STATUS_KERNEL {
-            if stat & TP_STATUS_BLK_TMO == 0 {
-                Self::wait_fill(ring);
-            }
+            // Always wait for in-progress fills before closing a block so
+            // a timeout retirement can never close a block mid-copy.
+            Self::wait_fill(ring);
             self.close_block(k, ring, stat);
         }
     }
@@ -284,8 +293,10 @@ impl PacketSock {
         b.write::<u32>(curr, l as u32);
         k.prev = curr;
         k.nxt_offset += l;
-        b.write::<u32>(BD_LEN, b.read::<u32>(BD_LEN).wrapping_add(l as u32));
-        b.write::<u32>(BD_NUM_PKTS, b.read::<u32>(BD_NUM_PKTS).wrapping_add(1));
+        k.blk_len = k.blk_len.wrapping_add(l as u32);
+        k.num_pkts = k.num_pkts.wrapping_add(1);
+        b.write::<u32>(BD_LEN, k.blk_len);
+        b.write::<u32>(BD_NUM_PKTS, k.num_pkts);
         ring.fill.fetch_add(1, Ordering::AcqRel);
         // hv1: tp_padding, no VLAN tag (tp_status AVAILABLE), rxhash
         b.write::<u16>(curr + 38, 0);
@@ -466,12 +477,12 @@ impl PacketSock {
             return;
         };
         let b = blk(&ring, k.kactive_blk_num);
-        if b.read::<u32>(BD_NUM_PKTS) != 0 {
+        if k.num_pkts != 0 {
             Self::wait_fill(&ring);
         }
         if k.last_kactive_blk_num == k.kactive_blk_num {
             if !k.frozen {
-                if b.read::<u32>(BD_NUM_PKTS) != 0 {
+                if k.num_pkts != 0 {
                     self.retire_current(k, &ring, TP_STATUS_BLK_TMO);
                     if self.dispatch_next(k, &ring).is_some() {
                         return;

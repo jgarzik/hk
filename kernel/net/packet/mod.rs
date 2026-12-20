@@ -102,6 +102,9 @@ mod pf {
     pub const TP_LOSS: u32 = 1 << 7;
     /// Short of room, skipped by rollover (Linux PACKET_SOCK_PRESSURE)
     pub const PRESSURE: u32 = 1 << 8;
+    /// Member of a fanout group (mirror of `fanout.is_some()`, changed
+    /// under `FANOUT` + `bind_lock`; read lock-free in `wants()`).
+    pub const FANOUT: u32 = 1 << 10;
     /// PACKET_QDISC_BYPASS (Linux PACKET_SOCK_QDISC_BYPASS: hk has no
     /// qdisc, dev_queue_xmit already goes straight to the driver as
     /// Linux packet_direct_xmit)
@@ -184,10 +187,8 @@ pub struct PacketSock {
     tx: crate::sync::spin::Mutex<tx::TxRing>,
     /// TX ring frames sent and not yet freed (Linux tx_ring's
     /// pending_refcnt, per CPU there: one counter per socket here, hit
-    /// once per frame each way), their completions (Linux
-    /// po->skb_completion's count and wait queue)
+    /// once per frame each way), and wait queue woken when it reaches 0
     tx_pending: AtomicU32,
-    tx_done: AtomicU32,
     tx_wq: crate::sync::waitqueue::WaitQueue,
     /// Its own `Arc`, weakly (a fanout group's member list holds it)
     me: spin::Once<alloc::sync::Weak<PacketSock>>,
@@ -245,7 +246,6 @@ pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelErro
         rx: crate::sync::spin::Mutex::new(ring::RxRing::default()),
         tx: crate::sync::spin::Mutex::new(tx::TxRing::default()),
         tx_pending: AtomicU32::new(0),
-        tx_done: AtomicU32::new(0),
         tx_wq: crate::sync::waitqueue::WaitQueue::new(),
         me: spin::Once::new(),
         fanout: crate::sync::spin::Mutex::new(None),
@@ -348,7 +348,9 @@ impl PacketSock {
     /// Hook the socket on the tap (Linux __register_prot_hook)
     fn register_hook(&self, _g: &BindGuard<'_>) {
         if !self.flag(pf::RUNNING) {
-            if let Some(f) = self.fanout.lock().clone() {
+            // Release `self.fanout` before `fanout_link` (`Fanout.arr.write()`).
+            let f = self.fanout.lock().clone();
+            if let Some(f) = f {
                 self.fanout_link(&f);
             }
             self.set_flag(pf::RUNNING, true);
@@ -357,10 +359,12 @@ impl PacketSock {
 
     /// Clear RUNNING, out of the fanout group if in one
     fn unhook(&self) {
-        if self.flag(pf::RUNNING)
-            && let Some(f) = self.fanout.lock().clone()
-        {
-            self.fanout_unlink(&f);
+        if self.flag(pf::RUNNING) {
+            // Release `self.fanout` before `fanout_unlink` (`Fanout.arr.write()`).
+            let f = self.fanout.lock().clone();
+            if let Some(f) = f {
+                self.fanout_unlink(&f);
+            }
         }
         self.set_flag(pf::RUNNING, false);
     }
@@ -422,13 +426,16 @@ impl PacketSock {
         proto: u16,
     ) -> Result<(), KernelError> {
         let _sk = self.sk_lock.lock();
+        // Declared before `g` so any looked-up NetDevice drops after
+        // `bind_lock` is released.
+        let dev: Option<Arc<NetDevice>>;
         let mut g = self.bind_lock.lock();
         let (cur, cur_if) = self.bound();
         let proto = if proto != 0 { proto } else { cur };
         if self.fanout.lock().is_some() {
             return Err(KernelError::InvalidArgument);
         }
-        let dev = lookup()?;
+        dev = lookup()?;
         let new_if = dev.as_ref().map_or(0, |d| d.ifindex() as i32);
         // Linux compares po->prot_hook.dev, none once unlisted
         let need_rehook = cur != proto || cur_if.max(0) != new_if;

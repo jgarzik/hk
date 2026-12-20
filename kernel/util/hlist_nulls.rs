@@ -516,7 +516,7 @@ impl<A: NullsAdapter> NullsUnlinked<A> {
 
 impl<A: NullsAdapter> NullsUnlinked<A>
 where
-    A::Item: HasRcuPuts + Send + Sync,
+    A::Item: HasRcuPuts + Send + Sync + 'static,
 {
     /// Drop the reference a grace period from now without waiting
     /// (`rcu::put_rcu`): any context. The entry may be hashed again

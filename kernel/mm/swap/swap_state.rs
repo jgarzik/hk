@@ -25,7 +25,7 @@ use super::swapfile::{
 };
 use crate::FRAME_ALLOCATOR;
 use crate::mm::fault::VmFault;
-use crate::mm::page::{PG_SWAPCACHE, lock_page, phys_to_page, trylock_page, unlock_page};
+use crate::mm::page::{PG_SWAPCACHE, PageGuard, phys_to_page};
 use crate::util::error::KernelError;
 
 /// The swap-cache page of `e`, with a reference (Linux
@@ -39,7 +39,7 @@ pub fn lookup(e: SwapEntry) -> Option<u64> {
 
 /// The page holds `e` in the swap cache
 fn holds(phys: u64, e: SwapEntry) -> bool {
-    phys_to_page(phys)
+    phys_to_page(crate::mm::PhysAddr::new(phys))
         .is_some_and(|pg| pg.is_swapcache() && pg.private.load(Ordering::Relaxed) == e.raw())
 }
 
@@ -47,7 +47,10 @@ fn holds(phys: u64, e: SwapEntry) -> bool {
 /// already counts SWAP_HAS_CACHE (Linux add_to_swap_cache); the cache
 /// takes a page reference. False if out of memory for index nodes.
 pub fn add(e: SwapEntry, phys: u64) -> bool {
-    let (Some(si), Some(pg)) = (get_swap_device(e), phys_to_page(phys)) else {
+    let (Some(si), Some(pg)) = (
+        get_swap_device(e),
+        phys_to_page(crate::mm::PhysAddr::new(phys)),
+    ) else {
         return false;
     };
     if !FRAME_ALLOCATOR.incref(phys) {
@@ -83,7 +86,7 @@ pub fn delete(e: SwapEntry, phys: u64) {
         debug_assert_eq!(old, phys);
         si.cached.fetch_sub(1, Ordering::Relaxed);
     }
-    if let Some(pg) = phys_to_page(phys) {
+    if let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(phys)) {
         unhash(pg);
     }
     swapcache_clear(e);
@@ -96,7 +99,10 @@ pub fn delete(e: SwapEntry, phys: u64) {
 /// cache lock, so no lookup can take a reference meanwhile). The caller
 /// frees the frozen page. False if someone else holds a reference.
 pub fn delete_frozen(e: SwapEntry, phys: u64, expected: u32) -> bool {
-    let (Some(si), Some(pg)) = (get_swap_device(e), phys_to_page(phys)) else {
+    let (Some(si), Some(pg)) = (
+        get_swap_device(e),
+        phys_to_page(crate::mm::PhysAddr::new(phys)),
+    ) else {
         return false;
     };
     {
@@ -118,7 +124,7 @@ pub fn delete_frozen(e: SwapEntry, phys: u64, expected: u32) -> bool {
 
 /// The swap entry of a swap-cache page
 pub fn entry_of(phys: u64) -> Option<SwapEntry> {
-    let pg = phys_to_page(phys)?;
+    let pg = phys_to_page(crate::mm::PhysAddr::new(phys))?;
     pg.is_swapcache()
         .then(|| SwapEntry::from_raw(pg.private.load(Ordering::Relaxed)))
 }
@@ -139,10 +145,10 @@ pub fn try_free_swap(phys: u64) -> bool {
 /// free_swap_cache): drop it from the swap cache if nothing else needs
 /// it there. Never sleeps (trylock).
 pub fn free_swap_cache(phys: u64) {
-    let unmapped = phys_to_page(phys).is_some_and(|pg| pg.is_swapcache() && pg.mapcount() == 0);
-    if unmapped && trylock_page(phys) {
+    let pa = crate::mm::PhysAddr::new(phys);
+    let unmapped = phys_to_page(pa).is_some_and(|pg| pg.is_swapcache() && pg.mapcount() == 0);
+    if unmapped && let Some(_guard) = PageGuard::try_lock(pa) {
         try_free_swap(phys);
-        unlock_page(phys);
     }
 }
 
@@ -153,12 +159,12 @@ pub fn try_reclaim_swap(e: SwapEntry) {
     let Some(phys) = lookup(e) else {
         return;
     };
-    if trylock_page(phys) {
-        let unmapped = phys_to_page(phys).is_some_and(|pg| pg.mapcount() == 0);
+    let pa = crate::mm::PhysAddr::new(phys);
+    if let Some(_guard) = PageGuard::try_lock(pa) {
+        let unmapped = phys_to_page(pa).is_some_and(|pg| pg.mapcount() == 0);
         if unmapped && holds(phys, e) {
             try_free_swap(phys);
         }
-        unlock_page(phys);
     }
     FRAME_ALLOCATOR.decref(phys);
 }
@@ -172,11 +178,12 @@ pub fn try_reclaim_swap(e: SwapEntry) {
 pub fn read_swap_page(e: SwapEntry, major: &mut bool) -> Result<u64, VmFault> {
     loop {
         if let Some(phys) = lookup(e) {
-            lock_page(phys);
+            let guard = PageGuard::lock(crate::mm::PhysAddr::new(phys));
             if holds(phys, e) {
+                guard.disarm();
                 return Ok(phys);
             }
-            unlock_page(phys);
+            drop(guard);
             FRAME_ALLOCATOR.decref(phys);
             continue;
         }
@@ -210,10 +217,10 @@ fn read_new(e: SwapEntry) -> Result<u64, VmFault> {
         swapcache_clear(e);
         return Err(VmFault::Oom);
     };
-    let locked = trylock_page(phys);
-    debug_assert!(locked);
+    let pa = crate::mm::PhysAddr::new(phys);
+    let guard = PageGuard::try_lock(pa).expect("freshly allocated page unlocked");
     if !add(e, phys) {
-        unlock_page(phys);
+        drop(guard);
         FRAME_ALLOCATOR.decref(phys);
         swapcache_clear(e);
         return Err(VmFault::Oom);
@@ -222,17 +229,18 @@ fn read_new(e: SwapEntry) -> Result<u64, VmFault> {
     super::swapfile::swap_wait(e).wake_all();
     if swap_read_page(e, phys).is_err() {
         delete(e, phys);
-        unlock_page(phys);
+        drop(guard);
         FRAME_ALLOCATOR.decref(phys);
         return Err(VmFault::Bus);
     }
     // Mark swap-backed BEFORE adding to the LRU (Linux folio_set_swapbacked in
     // __read_swap_cache_async): `PG_ANON` is not set until `map_swap_page` runs,
     // so without `PG_SWAPBACKED` this page would land on `InactiveFile`.
-    if let Some(pg) = phys_to_page(phys) {
+    if let Some(pg) = phys_to_page(pa) {
         pg.set_flag(crate::mm::page::PG_SWAPBACKED);
     }
     super::lru::lru_add(phys);
+    guard.disarm();
     Ok(phys)
 }
 
@@ -317,11 +325,12 @@ fn drop_cache(si: &SwapInfo) {
         from = off + 1;
         let e = SwapEntry::new(si.swap_type, off);
         if let Some(phys) = lookup(e) {
-            lock_page(phys);
-            if holds(phys, e) {
-                try_free_swap(phys);
+            {
+                let _guard = PageGuard::lock(crate::mm::PhysAddr::new(phys));
+                if holds(phys, e) {
+                    try_free_swap(phys);
+                }
             }
-            unlock_page(phys);
             FRAME_ALLOCATOR.decref(phys);
         }
     }

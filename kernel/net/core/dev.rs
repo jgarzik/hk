@@ -703,8 +703,10 @@ pub fn netif_receive_skb(mut skb: Box<SkBuff>) {
     let Some(dev) = skb.dev.clone() else {
         return;
     };
-    // This CPU's softnet (Linux __this_cpu_inc(softnet_data.processed))
-    crate::sync::Sole::sole_add(&this_softnet().processed, 1);
+    // This CPU's softnet (Linux __this_cpu_inc(softnet_data.processed));
+    // use atomic fetch_add because preemptible softnet/N can be preempted
+    // by netif_rx_flush_local() on the same CPU.
+    this_softnet().processed.fetch_add(1, Ordering::Relaxed);
     if !dev.is_up() {
         // Closed device (a frame raced with dev_close)
         dev.stats.inc_rx_dropped();

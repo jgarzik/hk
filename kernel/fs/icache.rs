@@ -282,11 +282,13 @@ pub fn rehash(inode: &InodeRef, hashval: u64) {
     if inode.superblock().is_none() {
         return;
     }
+    // Resolve bucket (which may lazily allocate TABLE via GFP_KERNEL) BEFORE
+    // acquiring `INODE_HASH_LOCK` spinlock.
+    let b = bucket(inode.sb_ptr(), hashval);
     let mut l = INODE_HASH_LOCK.lock();
     if inode.i_hash_node.is_linked() {
         unhash_locked(&mut l, inode);
     }
-    let b = bucket(inode.sb_ptr(), hashval);
     hash_locked(&mut l, b, inode, hashval);
 }
 
@@ -354,6 +356,7 @@ mod tests {
         mount,
         kill_sb: kill_anon_super,
         file_ops: &crate::fs::RAMFS_FILE_OPS,
+        owner: None,
         next: FsNext::new(None),
         fs_supers: FsSupers::new(crate::util::list::WeakList::new()),
     };

@@ -73,9 +73,9 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsiz
 use self::attr::NlBuf;
 use crate::mm::page_alloc::Gfp;
 use crate::net::skb::{SkBuff, SkbCb, SkbQueue};
-use crate::sync::UniqueOwner;
 use crate::sync::rcu::RcuPuts;
 use crate::sync::spin::Mutex;
+use crate::sync::{LockedBy, UniqueOwner};
 use crate::util::kalloc::try_arc_gfp;
 use crate::util::rcuhlist::{HNode, RcuHList};
 
@@ -351,8 +351,8 @@ pub struct NlSock {
     /// Common state (type SOCK_RAW or SOCK_DGRAM: same behavior)
     pub sk: Sock,
     proto: &'static NlProto,
+    /// Non-zero once bound and hashed on `NL_TABLE` (0 = unbound).
     portid: AtomicU32,
-    bound: AtomicBool,
     /// Subscribed groups: bit g-1 for group g
     groups: AtomicU64,
     /// Destination (portid, group) of a connected socket (Linux
@@ -389,13 +389,11 @@ pub struct NlSock {
     /// On its namespace's multicast list of its protocol (Linux
     /// sk_bind_node) while it subscribes to any group; written under
     /// `NL_TABLE.lock`. It rejoins only a grace period after it left
-    /// (`mc_left` leaves so far, `mc_settled` of them a grace period
-    /// old; both under `NL_TABLE.lock`): a broadcast walking under RCU
-    /// may stand on it, and back at the chain's head it would lead that
-    /// walk over sockets it already served
+    /// (`(left, settled)` under `NL_TABLE.lock`): a broadcast walking
+    /// under RCU may stand on it, and back at the chain's head it would
+    /// lead that walk over sockets it already served
     mc_node: HNode,
-    mc_left: AtomicU32,
-    mc_settled: AtomicU32,
+    mc_gen: LockedBy<(u32, u32), NlLocked>,
     me: Weak<NlSock>,
 }
 
@@ -521,7 +519,6 @@ impl NlSock {
             sk: Sock::new(net, AF_NETLINK as u16, stype, protocol),
             proto,
             portid: AtomicU32::new(0),
-            bound: AtomicBool::new(false),
             groups: AtomicU64::new(0),
             dst: Mutex::new(None),
             rxq: SkbQueue::new(),
@@ -537,8 +534,7 @@ impl NlSock {
             node: HNode::new(),
             rcu: RcuPuts::new(),
             mc_node: HNode::new(),
-            mc_left: AtomicU32::new(0),
-            mc_settled: AtomicU32::new(0),
+            mc_gen: LockedBy::new((0, 0)),
             me: me.clone(),
         })
     }
@@ -614,7 +610,7 @@ impl NlSock {
         if groups != 0 && !self.may_recv_mc() {
             return Err(KernelError::NotPermitted);
         }
-        if self.bound.load(Ordering::Acquire) {
+        if self.portid() != 0 {
             if portid != self.portid() {
                 return Err(KernelError::InvalidArgument);
             }
@@ -651,8 +647,9 @@ impl NlSock {
     /// the publication happen under the table lock, so two binds of one
     /// socket cannot both insert). EBUSY if it got bound meanwhile.
     fn insert(self: &Arc<Self>, portid: u32) -> Result<(), KernelError> {
+        debug_assert!(portid != 0);
         let mut o = NL_TABLE.lock.lock();
-        if self.bound.load(Ordering::Acquire) {
+        if self.portid.load(Ordering::Acquire) != 0 {
             return Err(KernelError::Busy);
         }
         let (net, proto) = (&*self.sk.net, self.sk.protocol);
@@ -660,9 +657,11 @@ impl NlSock {
         if chain.iter_locked(&o).any(|x| x.is(net, proto, portid)) {
             return Err(KernelError::AddressInUse);
         }
-        self.portid.store(portid, Ordering::Release);
+        // Publish on the chain first, then release-store non-zero `portid`
+        // so any concurrent `bind()` observing `portid != 0` sees the
+        // hashed socket.
         chain.add_head(self.clone(), &mut o);
-        self.bound.store(true, Ordering::Release);
+        self.portid.store(portid, Ordering::Release);
         Ok(())
     }
 
@@ -684,20 +683,24 @@ impl NlSock {
             let list = self.sk.net.nl.mc(self.sk.protocol);
             let want = self.groups_all() != 0 && !self.dead.load(Ordering::Acquire);
             if want && !self.mc_node.is_hashed() {
-                let left = self.mc_left.load(Ordering::Relaxed);
-                if self.mc_settled.load(Ordering::Relaxed) != left {
+                let (left, settled) = *self.mc_gen.access(&o);
+                if settled != left {
                     drop(o);
                     crate::sync::rcu::synchronize();
-                    // The leaves up to `left` are a grace period old; a
-                    // later one is not, and is looked at again
-                    let _o = NL_TABLE.lock.lock();
-                    self.mc_settled.store(left, Ordering::Relaxed);
+                    // Advance `settled` monotonically: a slower caller
+                    // must not regress it past a newer grace period
+                    // observed by a concurrent thread.
+                    let mut o = NL_TABLE.lock.lock();
+                    let (_, settled) = self.mc_gen.access_mut(&mut o);
+                    if settled.wrapping_sub(left).cast_signed() < 0 {
+                        *settled = left;
+                    }
                     continue;
                 }
                 list.add_head(self.clone(), &mut o);
             } else if !want && let Some(u) = list.del_init(self, &mut o) {
-                let n = self.mc_left.load(Ordering::Relaxed).wrapping_add(1);
-                self.mc_left.store(n, Ordering::Relaxed);
+                let (left, _) = self.mc_gen.access_mut(&mut o);
+                *left = left.wrapping_add(1);
                 u.defer_put();
             }
             return;
@@ -707,14 +710,23 @@ impl NlSock {
     /// Linux netlink_autobind: the caller's tgid as its pid namespace
     /// numbers it (task_tgid_vnr) first, then unique negative ids
     pub fn autobind(self: &Arc<Self>) -> Result<(), KernelError> {
-        if self.bound.load(Ordering::Acquire) {
+        if self.portid() != 0 {
             return Ok(());
         }
+        let next_rover = || loop {
+            let r = ROVER.fetch_sub(1, Ordering::Relaxed) as u32;
+            if r != 0 {
+                return r;
+            }
+        };
         let mut id = crate::task::pid::vnr(crate::task::percpu::current_pid());
+        if id == 0 {
+            id = next_rover();
+        }
         loop {
             match self.insert(id) {
                 Err(KernelError::AddressInUse) => {
-                    id = ROVER.fetch_sub(1, Ordering::Relaxed) as u32;
+                    id = next_rover();
                 }
                 // Bound by a concurrent bind/autobind
                 Err(KernelError::Busy) => return Ok(()),
@@ -1315,8 +1327,9 @@ impl NlSock {
     /// netlink_remove); references go a grace period later
     fn unhash(&self) {
         let mut o = NL_TABLE.lock.lock();
-        if self.bound.load(Ordering::Acquire) {
-            let chain = slot(&self.sk.net, self.sk.protocol, self.portid());
+        let portid = self.portid();
+        if portid != 0 {
+            let chain = slot(&self.sk.net, self.sk.protocol, portid);
             if let Some(u) = chain.del_init(self, &mut o) {
                 u.defer_put();
             }
@@ -1399,7 +1412,7 @@ impl Drop for AttachedCookie {
 /// (Linux `netlink_getsockbyfd`): `-EBADF` if bad fd, `-ENOTSOCK` if not
 /// a socket, `-EINVAL` if not `AF_NETLINK`.
 pub fn getsockbyfd(fd: i32) -> Result<Arc<NlSock>, KernelError> {
-    let file = crate::fs::io::fget(fd)?;
+    let file = crate::fs::io::fget(crate::task::Fd::from_raw(fd))?;
     let sock = crate::net::socket::sock_of(&file).ok_or(KernelError::NotSocket)?;
     let nl = sock
         .as_any()

@@ -134,7 +134,9 @@ impl EpRegs {
         if self.failed || self.entries.iter().any(|(q, _)| core::ptr::eq(*q, wq)) {
             return;
         }
-        let func = WaitEntry::with_func(Some(ep_poll_callback), self.item as usize);
+        // SAFETY: `self.item` lives in the epoll item map and `unregister()`
+        // removes all `regs` entries before the item is dropped.
+        let func = unsafe { WaitEntry::for_handler::<EpItem>(self.item) };
         let room = crate::util::kmem::try_reserve(&mut self.entries, 1);
         let Ok(e) = room.and_then(|()| crate::util::kalloc::try_box(func)) else {
             self.failed = true;
@@ -224,44 +226,44 @@ impl EpItem {
     }
 }
 
-/// A wakeup on one of an item's queues (Linux ep_poll_callback): under
-/// that queue's lock, possibly in an interrupt; queues the item and
-/// wakes the epoll's waiters
-fn ep_poll_callback(e: &WaitEntry, _mode: WakeMode, key: usize) -> bool {
-    // SAFETY: the entry lives in its item's `regs` and is unregistered
-    // before the item goes; the epoll outlives its registered entries
-    let item = unsafe { &*(e.private as *const EpItem) };
-    // SAFETY: as above: the epoll unregisters its items before it goes
-    let ep = unsafe { &*item.ep_raw };
-    let events = item.events.load(Ordering::Acquire);
-    // A wakeup that names its events and none this item waits for is
-    // not one (Linux: pollflags && !(pollflags & epi->event.events))
-    if item.dead.load(Ordering::Acquire)
-        || events & !EP_PRIVATE_BITS == 0
-        || (key != 0 && key as u32 & events == 0)
-    {
-        return false;
-    }
-    let queued = {
-        let mut rdl = ep.lock.lock();
-        if item.rdlink.is_linked() {
-            false
-        } else {
-            // SAFETY: the item is alive while its entries are registered
-            // (the map's Arc goes only after they are removed)
-            let arc = unsafe {
-                Arc::increment_strong_count(item);
-                Arc::from_raw(item)
-            };
-            rdl.push_back(arc);
-            true
+impl crate::sync::waitqueue::WaitHandler for EpItem {
+    /// A wakeup on one of an item's queues (Linux ep_poll_callback): under
+    /// that queue's lock, possibly in an interrupt; queues the item and
+    /// wakes the epoll's waiters
+    fn wake(&self, _e: &WaitEntry, _mode: WakeMode, key: usize) -> bool {
+        let item = self;
+        // SAFETY: the epoll unregisters its items before it goes
+        let ep = unsafe { &*item.ep_raw };
+        let events = item.events.load(Ordering::Acquire);
+        // A wakeup that names its events and none this item waits for is
+        // not one (Linux: pollflags && !(pollflags & epi->event.events))
+        if item.dead.load(Ordering::Acquire)
+            || events & !EP_PRIVATE_BITS == 0
+            || (key != 0 && key as u32 & events == 0)
+        {
+            return false;
         }
-    };
-    if queued {
-        ep.wq.wake_all();
-        ep.poll_wq.wake_poll(u32::from(POLLIN));
+        let queued = {
+            let mut rdl = ep.lock.lock();
+            if item.rdlink.is_linked() {
+                false
+            } else {
+                // SAFETY: the item is alive while its entries are registered
+                // (the map's Arc goes only after they are removed)
+                let arc = unsafe {
+                    Arc::increment_strong_count(item);
+                    Arc::from_raw(item)
+                };
+                rdl.push_back(arc);
+                true
+            }
+        };
+        if queued {
+            ep.wq.wake_all();
+            ep.poll_wq.wake_poll(u32::from(POLLIN));
+        }
+        true
     }
-    true
 }
 
 // ============================================================================
@@ -612,22 +614,35 @@ fn f_ep_off(item: &EpItem) -> Option<Arc<EpItem>> {
     f_ep_del(&f, item)
 }
 
-impl Drop for Eventpoll {
-    /// The epoll file's last close (Linux ep_free): every item goes,
-    /// unregistered before the ready list is emptied (no callback can
-    /// queue one after); all are released with no lock held. Nothing
-    /// else reaches the map or the ready list (`&mut`), but a callback
-    /// may run on an item until it is unregistered
-    fn drop(&mut self) {
-        let items = core::mem::take(self.mtx.get_mut());
+impl Eventpoll {
+    /// Unregister every watched item and drain the ready list via `&self`
+    /// under `self.mtx` / `self.lock` (Linux `ep_clear_and_put`), called from
+    /// `EpollFileOps::release()` before `&mut self` in `Drop` so concurrent
+    /// `ep_poll_callback(&*item.ep_raw)` calls never alias `&mut Eventpoll`.
+    fn clear(&self) {
+        let items = {
+            let mut m = self.mtx.lock();
+            core::mem::take(&mut *m)
+        };
         for item in items.values() {
             item.unregister();
             let off = f_ep_off(item);
             drop(off);
         }
-        let ready = core::mem::take(self.lock.get_mut());
+        let ready = {
+            let mut r = self.lock.lock();
+            core::mem::take(&mut *r)
+        };
         drop(ready);
         drop(items);
+    }
+}
+
+impl Drop for Eventpoll {
+    /// Safety fallback if dropped without `EpollFileOps::release()` (e.g.
+    /// unit tests or early `create_epoll_file` OOM before `File` wraps it).
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -756,12 +771,16 @@ impl FileOps for EpollFileOps {
         ep.poll(pt)
     }
 
-    /// The epoll file's release: the loop check no longer reaches it
-    /// through its epoll (Linux ep_eventpoll_release clears the epoll)
+    /// The epoll file's release: unlink from loop check and clear all watched
+    /// items on `&Eventpoll` before the last `Arc<Eventpoll>` drops (Linux
+    /// `ep_eventpoll_release` -> `ep_clear_and_put`).
     fn release(&self, file: &File) -> Result<(), KernelError> {
         if let Some(ep) = file.private_ref::<Eventpoll>() {
-            let _nest = EPNESTED.lock();
-            ep.file.store(core::ptr::null_mut(), Ordering::Relaxed);
+            {
+                let _nest = EPNESTED.lock();
+                ep.file.store(core::ptr::null_mut(), Ordering::Relaxed);
+            }
+            ep.clear();
         }
         Ok(())
     }
@@ -796,7 +815,7 @@ pub fn get_eventpoll(file: &File) -> Option<Arc<Eventpoll>> {
 // ============================================================================
 
 /// sys_epoll_create(size): size is ignored but must be positive
-pub fn sys_epoll_create(size: i32) -> KernelResult<i32> {
+pub fn sys_epoll_create(size: i32) -> KernelResult<Fd> {
     if size <= 0 {
         return Err(KernelError::InvalidArgument);
     }
@@ -804,7 +823,7 @@ pub fn sys_epoll_create(size: i32) -> KernelResult<i32> {
 }
 
 /// sys_epoll_create1(flags): EPOLL_CLOEXEC or 0
-pub fn sys_epoll_create1(eflags: i32) -> KernelResult<i32> {
+pub fn sys_epoll_create1(eflags: i32) -> KernelResult<Fd> {
     if eflags & !EPOLL_CLOEXEC != 0 {
         return Err(KernelError::InvalidArgument);
     }
@@ -819,9 +838,9 @@ pub fn sys_epoll_create1(eflags: i32) -> KernelResult<i32> {
 
 /// sys_epoll_ctl(epfd, op, fd, event) (Linux do_epoll_ctl)
 pub fn sys_epoll_ctl(
-    epfd: i32,
+    epfd: Fd,
     op: i32,
-    fd: i32,
+    fd: Fd,
     event_ptr: UserPtr<EpollEvent>,
 ) -> KernelResult<()> {
     // The event is read first (Linux copy_from_user before fdget)
@@ -874,16 +893,16 @@ pub fn sys_epoll_ctl(
     // The operation under ep->mtx (Linux do_epoll_ctl)
     let mut items = ep.mtx.lock();
     match op {
-        EPOLL_CTL_ADD => ep.insert(&mut items, fd as Fd, &tf, &ev),
-        EPOLL_CTL_MOD => ep.modify(&items, fd as Fd, &tf, &ev),
-        EPOLL_CTL_DEL => ep.delete(&mut items, fd as Fd, &tf),
+        EPOLL_CTL_ADD => ep.insert(&mut items, fd, &tf, &ev),
+        EPOLL_CTL_MOD => ep.modify(&items, fd, &tf, &ev),
+        EPOLL_CTL_DEL => ep.delete(&mut items, fd, &tf),
         _ => Err(KernelError::InvalidArgument),
     }
 }
 
 /// sys_epoll_wait(epfd, events, maxevents, timeout)
 pub fn sys_epoll_wait(
-    epfd: i32,
+    epfd: Fd,
     events_ptr: UserPtr<EpollEvent>,
     maxevents: i32,
     timeout: i32,
@@ -895,7 +914,7 @@ pub fn sys_epoll_wait(
 /// the wait, kept for the delivery of a signal that ends it with EINTR
 /// (Linux do_epoll_pwait)
 pub fn sys_epoll_pwait(
-    epfd: i32,
+    epfd: Fd,
     events_ptr: UserPtr<EpollEvent>,
     maxevents: i32,
     timeout: i32,
@@ -907,7 +926,7 @@ pub fn sys_epoll_pwait(
 }
 
 fn do_epoll_pwait(
-    epfd: i32,
+    epfd: Fd,
     events_ptr: UserPtr<EpollEvent>,
     maxevents: i32,
     deadline: Deadline,
@@ -923,7 +942,7 @@ fn do_epoll_pwait(
 /// Wait on `epfd` and copy the events out as they are found (Linux
 /// do_epoll_wait / ep_send_events): no kernel buffer of maxevents
 fn do_epoll_wait(
-    epfd: i32,
+    epfd: Fd,
     events_ptr: UserPtr<EpollEvent>,
     maxevents: i32,
     deadline: Deadline,
@@ -946,7 +965,7 @@ fn do_epoll_wait(
 /// sys_epoll_pwait2: as epoll_pwait with a struct timespec timeout
 /// (NULL waits forever; ns precision, Linux ep_timeout_to_timespec)
 pub fn sys_epoll_pwait2(
-    epfd: i32,
+    epfd: Fd,
     events_ptr: UserPtr<EpollEvent>,
     maxevents: i32,
     timeout_ptr: UserPtr<crate::time::time_syscall::LinuxTimespec>,

@@ -153,26 +153,28 @@ impl ModRegion {
     /// # Safety
     /// Nothing may execute or reference `[base, base + mapped * PAGE_SIZE)`.
     unsafe fn unmap_and_free(base: u64, mapped: usize, reserved: usize) {
-        let mut frames = alloc::vec::Vec::new();
-        let _ = frames.try_reserve(mapped);
-        for i in 0..mapped {
-            let va = base + i as u64 * PAGE_SIZE;
-            // SAFETY: caller guarantees no active references to this region.
-            if let Some(pa) = unsafe { vunmap_page(va) } {
-                if frames.len() < frames.capacity() {
-                    frames.push(pa);
-                } else {
-                    // Fallback: flush now before freeing this frame.
-                    flush_tlb_kernel_range(va, va + PAGE_SIZE);
-                    crate::FRAME_ALLOCATOR.free_pages(pa, 0);
+        // Unmap and free in fixed stack batches (zero heap allocation so
+        // `ModRegion::drop` never allocates GFP_KERNEL during teardown).
+        const BATCH: usize = 64;
+        let mut frames = [0u64; BATCH];
+        let mut i = 0usize;
+        while i < mapped {
+            let chunk_start = base + i as u64 * PAGE_SIZE;
+            let mut n = 0usize;
+            while n < BATCH && i < mapped {
+                let va = base + i as u64 * PAGE_SIZE;
+                // SAFETY: caller guarantees no active references to this region.
+                if let Some(pa) = unsafe { vunmap_page(va) } {
+                    frames[n] = pa;
+                    n += 1;
                 }
+                i += 1;
             }
-        }
-        if mapped > 0 {
-            flush_tlb_kernel_range(base, base + mapped as u64 * PAGE_SIZE);
-        }
-        for pa in frames {
-            crate::FRAME_ALLOCATOR.free_pages(pa, 0);
+            let chunk_end = base + i as u64 * PAGE_SIZE;
+            flush_tlb_kernel_range(chunk_start, chunk_end);
+            for &pa in &frames[..n] {
+                crate::FRAME_ALLOCATOR.free_pages(pa, 0);
+            }
         }
         AREA.lock().put(va_page(base), reserved);
     }

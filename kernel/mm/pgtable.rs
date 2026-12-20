@@ -346,7 +346,9 @@ impl Pmd<'_> {
 
     /// The page of the table holding it (deposits: `huge_page`)
     pub(super) fn table_page(&self) -> &'static Page {
-        let table = virt_to_phys(core::ptr::from_ref(self.slot).addr() as u64 & !0xfff);
+        let table = crate::mm::PhysAddr::new(virt_to_phys(
+            core::ptr::from_ref(self.slot).addr() as u64 & !0xfff,
+        ));
         phys_to_page(table).expect("page table outside RAM")
     }
 

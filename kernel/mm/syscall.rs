@@ -167,7 +167,7 @@ pub fn sys_mmap(
 
     // Get file if not anonymous
     let file: Option<FileRef> = if !is_anonymous {
-        Some(crate::fs::io::fget(fd)?)
+        Some(crate::fs::io::fget(crate::task::Fd::from_raw(fd))?)
     } else {
         None
     };
@@ -223,6 +223,20 @@ pub fn do_mmap(
     {
         f.accessed(&i);
     }
+
+    // A shared mapping of /dev/zero is shared anonymous memory (Linux
+    // mmap_zero -> shmem_zero_setup). Set up the tmpfs backing file BEFORE
+    // acquiring `mmap_lock (write)` so neither creation nor error-path
+    // teardown (`File::drop -> iput -> evict_inode`) can run under `mmap_lock`.
+    let file = file.filter(|f| !(is_shared && crate::fs::chardev::maps_shared_anon(f)));
+    let (file, offset) = if file.is_none() && is_shared {
+        let f = crate::fs::ramfs::tmpfs::shmem_kernel_file_setup(b"dev/zero", length)?;
+        (Some(f), 0)
+    } else {
+        (file, offset)
+    };
+    // Keep any `FileRef` alive past `mm_guard` drop on error return.
+    let backing_file = file;
 
     // Every user task has an address space; kernel threads have none
     let mm = crate::task::percpu::current()
@@ -287,22 +301,17 @@ pub fn do_mmap(
         return Err(KernelError::OutOfMemory);
     }
 
-    // A shared mapping of /dev/zero is shared anonymous memory (Linux
-    // mmap_zero -> shmem_zero_setup)
-    let file = file.filter(|f| !(is_shared && crate::fs::chardev::maps_shared_anon(f)));
     // The VMA's flags are built, never copied from the caller's (Linux
     // calc_vm_flag_bits): the sharing type here, the VM_* bits below,
     // so no mmap flag a caller sets can stand for kernel state
     let share = if is_shared { MAP_SHARED } else { MAP_PRIVATE };
-    // Create VMA
-    let driver = file.as_ref().is_some_and(|f| f.f_op.maps_driver_pages(f));
-    let mut vma = if let Some(f) = file {
+    // Create VMA (clone `backing_file` so `backing_file` keeps a ref alive
+    // until after `mm_guard` drops even if VMA setup errors out).
+    let driver = backing_file
+        .as_ref()
+        .is_some_and(|f| f.f_op.maps_driver_pages(f));
+    let mut vma = if let Some(f) = backing_file.clone() {
         Vma::new_file(map_addr, map_addr + length, prot, share, f, offset)
-    } else if is_shared {
-        // Shared anonymous memory is a file of its size on the kernel's
-        // tmpfs (Linux shmem_zero_setup: "/dev/zero (deleted)")
-        let f = crate::fs::ramfs::tmpfs::shmem_kernel_file_setup(b"dev/zero", length)?;
-        Vma::new_file(map_addr, map_addr + length, prot, share, f, 0)
     } else {
         // Private anonymous memory, with an anon_vma for the reverse map
         let mut v = Vma::new(map_addr, map_addr + length, prot, share | MAP_ANONYMOUS);

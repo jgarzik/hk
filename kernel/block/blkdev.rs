@@ -33,17 +33,17 @@
 //! - `end_io` runs in the completion context, possibly hardirq: it may
 //!   only use IRQ-safe operations (atomics, `Completion::complete`, wait
 //!   queue wakeups); it must not sleep or take a `Mutex`/`RwLock`.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync::IrqSpinlock;
 use crate::sync::completion::Completion;
+use crate::sync::waitqueue::WaitQueue;
 
 pub use crate::fs::chardev::{DevId, DevMajor, DevMinor};
 use crate::mm::writeback::{BdiWriteback, bdi_register, bdi_unregister};
@@ -178,9 +178,132 @@ pub const BIO_INLINE_VECS: usize = 4;
 /// A bio's segments
 pub type BioSegs = SmallVec<BioSeg, BIO_INLINE_VECS>;
 
-/// Completion callback; called once with the finished bio, possibly in
-/// hardirq context (module docs)
-pub type EndIo = fn(Box<Bio>);
+/// Typed completion handler paired with a borrowed `&T` context.
+pub trait BioRefCb<T: Sync>: 'static {
+    fn complete(bio: Box<Bio>, ctx: &T);
+}
+
+/// Typed completion handler paired with an owned `Box<T>` context.
+pub trait BioBoxCb<T: Send>: 'static {
+    fn complete(bio: Box<Bio>, ctx: Box<T>);
+}
+
+/// Typed completion handler paired with an owned `Arc<T>` context.
+pub trait BioArcCb<T: Send + Sync>: 'static {
+    fn complete(bio: Box<Bio>, ctx: Arc<T>);
+}
+
+/// Typed completion handler paired with a plain `u64` value (for example a
+/// physical frame address).
+pub trait BioU64Cb: 'static {
+    fn complete(bio: Box<Bio>, val: u64);
+}
+
+/// Typed bio completion callback paired with its payload (Linux `bi_end_io` +
+/// `bi_private`).
+///
+/// Stored inline as two machine words with no heap allocation, and intentionally
+/// neither `Copy` nor `Clone` so owned (`Box`/`Arc`) payloads complete at most
+/// once while preventing untyped `usize` pointer casts at completion sites.
+pub struct BioEndIo {
+    func: unsafe fn(Box<Bio>, usize),
+    data: usize,
+}
+
+impl BioEndIo {
+    /// Completion callback taking no context payload.
+    pub fn from_fn(f: fn(Box<Bio>)) -> Self {
+        /// # Safety
+        /// `data` is a `fn(Box<Bio>)` pointer stored by [`BioEndIo::from_fn`].
+        unsafe fn call_fn(bio: Box<Bio>, data: usize) {
+            // SAFETY: `data` was converted from `fn(Box<Bio>)` in `from_fn`.
+            let f: fn(Box<Bio>) = unsafe { core::mem::transmute(data) };
+            f(bio);
+        }
+        Self {
+            func: call_fn,
+            data: f as usize,
+        }
+    }
+
+    /// Completion callback borrowing `&T` until the bio completes.
+    ///
+    /// # Safety
+    /// `ctx` must remain valid and immutable for `&T` until completion finishes.
+    pub unsafe fn from_ref<C: BioRefCb<T>, T: Sync>(ctx: *const T) -> Self {
+        /// # Safety
+        /// `data` is the valid `*const T` address exposed by [`BioEndIo::from_ref`].
+        unsafe fn call_ref<C: BioRefCb<T>, T: Sync>(bio: Box<Bio>, data: usize) {
+            // SAFETY: caller of `from_ref` guarantees `data` was exposed from
+            // a live `*const T` that remains valid until completion returns.
+            let ctx = unsafe { &*core::ptr::with_exposed_provenance::<T>(data) };
+            C::complete(bio, ctx);
+        }
+        Self {
+            func: call_ref::<C, T>,
+            data: ctx.expose_provenance(),
+        }
+    }
+
+    /// Completion callback taking exclusive ownership of `Box<T>`.
+    pub fn from_box<C: BioBoxCb<T>, T: Send>(ctx: Box<T>) -> Self {
+        /// # Safety
+        /// `data` is the owned `Box::into_raw` address exposed by
+        /// [`BioEndIo::from_box`].
+        unsafe fn call_box<C: BioBoxCb<T>, T: Send>(bio: Box<Bio>, data: usize) {
+            // SAFETY: `from_box` transferred unique ownership via `Box::into_raw`
+            // with exposed provenance and `BioEndIo` is non-Copy so this runs once.
+            let ctx = unsafe { Box::from_raw(core::ptr::with_exposed_provenance_mut::<T>(data)) };
+            C::complete(bio, ctx);
+        }
+        Self {
+            func: call_box::<C, T>,
+            data: Box::into_raw(ctx).expose_provenance(),
+        }
+    }
+
+    /// Completion callback taking ownership of one `Arc<T>` strong reference.
+    pub fn from_arc<C: BioArcCb<T>, T: Send + Sync>(ctx: Arc<T>) -> Self {
+        /// # Safety
+        /// `data` is the owned `Arc::into_raw` address exposed by
+        /// [`BioEndIo::from_arc`].
+        unsafe fn call_arc<C: BioArcCb<T>, T: Send + Sync>(bio: Box<Bio>, data: usize) {
+            // SAFETY: `from_arc` transferred one strong reference via
+            // `Arc::into_raw` with exposed provenance and `BioEndIo` is non-Copy.
+            let ctx = unsafe { Arc::from_raw(core::ptr::with_exposed_provenance::<T>(data)) };
+            C::complete(bio, ctx);
+        }
+        Self {
+            func: call_arc::<C, T>,
+            data: Arc::into_raw(ctx).expose_provenance(),
+        }
+    }
+
+    /// Completion callback carrying a plain `u64` value.
+    pub fn from_u64<C: BioU64Cb>(val: u64) -> Self {
+        /// # Safety
+        /// `data` holds the `u64` value stored by [`BioEndIo::from_u64`].
+        unsafe fn call_u64<C: BioU64Cb>(bio: Box<Bio>, data: usize) {
+            C::complete(bio, data as u64);
+        }
+        Self {
+            func: call_u64::<C>,
+            data: val as usize,
+        }
+    }
+
+    /// Invoke the completion callback, consuming `self`.
+    ///
+    /// # Safety
+    /// Any borrowed reference passed to [`BioEndIo::from_ref`] must still be
+    /// live for the duration of this call.
+    #[inline]
+    pub unsafe fn call(self, bio: Box<Bio>) {
+        // SAFETY: `self` is consumed once (non-Copy) and caller guarantees any
+        // borrowed context remains live across the callback.
+        unsafe { (self.func)(bio, self.data) }
+    }
+}
 
 /// A block I/O request: one contiguous sector range, scatter/gather
 /// memory (Linux struct bio)
@@ -193,9 +316,8 @@ pub struct Bio {
     pub segs: BioSegs,
     /// Result, set by the driver before `bio_endio` (Linux bi_status)
     pub status: Result<(), KernelError>,
-    pub end_io: Option<EndIo>,
-    /// For the owner of `end_io` (Linux bi_private)
-    pub private: usize,
+    /// Typed completion callback and payload (Linux `bi_end_io` + `bi_private`)
+    pub end_io: Option<BioEndIo>,
     /// Bios merged behind this one into one request (Linux rq->bio
     /// chain): each ends on its own when the request does
     /// (`bio_endio`); blk-mq only
@@ -225,7 +347,6 @@ impl Bio {
             segs: BioSegs::new(),
             status: Ok(()),
             end_io: None,
-            private: 0,
             merged: BioList::new(),
             merged_sectors: 0,
             merged_segs: 0,
@@ -318,8 +439,12 @@ pub fn bio_endio(mut bio: Box<Bio>) {
     // The head ends as a lone bio
     bio.merged_sectors = 0;
     bio.merged_segs = 0;
-    match bio.end_io {
-        Some(f) => f(bio),
+    match bio.end_io.take() {
+        Some(cb) => {
+            // SAFETY: `bio.end_io` is consumed once here; any borrowed
+            // completion context outlives bio completion by submission contract.
+            unsafe { cb.call(bio) };
+        }
         None => drop(bio),
     }
 }
@@ -337,7 +462,8 @@ pub struct BioList {
     tail: *mut Bio,
 }
 
-// The raw tail points into the list's own boxes
+// SAFETY: `BioList` uniquely owns its boxed `Bio` nodes, and `tail` only
+// points to the last `Bio` owned by this list (or null when empty).
 unsafe impl Send for BioList {}
 
 impl Default for BioList {
@@ -364,6 +490,8 @@ impl BioList {
         if self.tail.is_null() {
             self.head = Some(bio);
         } else {
+            // SAFETY: non-null `self.tail` points to the live tail `Bio`
+            // owned by `self`, and `&mut self` grants exclusive access.
             unsafe { (*self.tail).next = Some(bio) };
         }
         self.tail = p;
@@ -558,6 +686,14 @@ pub struct RequestQueue {
     cache: AtomicU8,
     /// Post-flush state per hardware queue
     fqs: Vec<FlushQueue>,
+    /// Queue is draining for removal (Linux `QUEUE_FLAG_DYING`): bio-based
+    /// queues and post-flush paths reject new submissions once set.
+    dying: AtomicBool,
+    /// In-flight bio-based queue submissions (`q_usage_counter` for `Bio`
+    /// queues so `del_gendisk` waits out active `submit_bio` calls).
+    in_flight: AtomicUsize,
+    /// Woken when `in_flight` or `fqs` drain to idle.
+    drain_wq: WaitQueue,
 }
 
 impl RequestQueue {
@@ -568,6 +704,9 @@ impl RequestQueue {
             kind: QueueKind::Bio(driver),
             cache: AtomicU8::new(cache as u8),
             fqs: flush_queues(1),
+            dying: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
+            drain_wq: WaitQueue::new(),
         }
     }
 
@@ -584,6 +723,9 @@ impl RequestQueue {
             kind: QueueKind::Mq(mq),
             cache: AtomicU8::new(cache as u8),
             fqs,
+            dying: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
+            drain_wq: WaitQueue::new(),
         }
     }
 
@@ -624,19 +766,33 @@ impl RequestQueue {
     }
 
     /// The disk is going away: nothing more is started (Linux
-    /// blk_queue_start_drain); bio-based drivers track nothing
+    /// blk_queue_start_drain) for both blk-mq and bio-based queues.
     pub(super) fn start_drain(&self) {
+        self.dying.store(true, Ordering::SeqCst);
         if let QueueKind::Mq(m) = &self.kind {
             m.start_drain();
         }
     }
 
+    fn fqs_idle(&self) -> bool {
+        self.fqs.iter().all(|fq| {
+            let st = fq.0.lock();
+            st.data_in_flight == 0
+                && st.pending.is_empty()
+                && st.running.is_empty()
+                && st.flush.is_some()
+        })
+    }
+
     /// Wait for what was started before `start_drain` (Linux
-    /// blk_mq_freeze_queue_wait)
+    /// blk_mq_freeze_queue_wait): drains blk-mq, bio-based in-flight
+    /// submissions, and parked FUA post-flush queues.
     pub(super) fn drain(&self) {
         if let QueueKind::Mq(m) = &self.kind {
             m.drain();
         }
+        self.drain_wq
+            .wait_event(|| self.in_flight.load(Ordering::Acquire) == 0 && self.fqs_idle());
     }
 
     /// Pass `bio` to the driver; a flush without a write cache completes
@@ -680,7 +836,19 @@ impl RequestQueue {
 
     fn dispatch(&self, bio: Box<Bio>) {
         match &self.kind {
-            QueueKind::Bio(d) => d.submit_bio(bio),
+            QueueKind::Bio(d) => {
+                self.in_flight.fetch_add(1, Ordering::SeqCst);
+                if self.dying.load(Ordering::SeqCst) {
+                    if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        self.drain_wq.wake_all();
+                    }
+                    return bio_io_error(bio, KernelError::NoDevice);
+                }
+                d.submit_bio(bio);
+                if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    self.drain_wq.wake_all();
+                }
+            }
             QueueKind::Mq(m) => m.submit(bio),
         }
     }
@@ -759,8 +927,9 @@ impl FqState {
         self.running = core::mem::take(&mut self.pending);
         let mut f = self.flush.take()?;
         f.status = Ok(());
-        f.end_io = Some(fq_flush_done);
-        f.private = core::ptr::from_ref(fq) as usize;
+        // SAFETY: `fq` lives in `RequestQueue.fqs`, which outlives every
+        // bio submitted to it (including this shared flush).
+        f.end_io = Some(unsafe { BioEndIo::from_ref::<FqFlushDone, FlushQueue>(fq) });
         f.plug_q = q;
         Some(f)
     }
@@ -792,14 +961,21 @@ impl RequestQueue {
             .map_or(0, BlkMq::this_hctx)
             .min(self.fqs.len() - 1);
         let seq = box_nofail(FlushSeq {
-            end_io: bio.end_io.take(),
-            private: bio.private,
+            saved: bio.end_io.take(),
             q: core::ptr::from_ref(self) as usize,
             h,
         });
-        bio.end_io = Some(flushseq_data_done);
-        bio.private = Box::into_raw(seq) as usize;
-        self.fqs[h].0.lock().data_in_flight += 1;
+        {
+            let mut st = self.fqs[h].0.lock();
+            if self.dying.load(Ordering::Acquire) {
+                drop(st);
+                bio.status = Err(KernelError::NoDevice);
+                bio.end_io = seq.saved;
+                return bio_endio(bio);
+            }
+            st.data_in_flight += 1;
+        }
+        bio.end_io = Some(BioEndIo::from_box::<FlushDataDone, FlushSeq>(seq));
         self.dispatch(bio);
     }
 }
@@ -807,76 +983,98 @@ impl RequestQueue {
 /// A FUA write's sequence, owned by the write until it ends
 struct FlushSeq {
     /// The write's own completion, restored before it runs
-    end_io: Option<EndIo>,
-    private: usize,
+    saved: Option<BioEndIo>,
     /// Address of its queue (which outlives it) and its flush queue
     /// there
     q: usize,
     h: usize,
 }
 
-/// The data of a post-flush write is done (any context): a failed write
-/// ends now, a good one waits for the next flush (Linux
-/// mq_flush_data_end_io, blk_flush_complete_seq)
-fn flushseq_data_done(bio: Box<Bio>) {
-    // SAFETY: `postflush` made `private` a leaked FlushSeq, owned by this
-    // write until it ends
-    let (q, h) = unsafe {
-        let seq = &*(bio.private as *const FlushSeq);
-        (seq.q, seq.h)
-    };
-    // SAFETY: the queue outlives its bios (FlushSeq.q)
-    let rq = unsafe { &*(q as *const RequestQueue) };
-    let fq = &rq.fqs[h];
-    let failed = bio.status.is_err();
-    let (f, bio) = {
-        let mut st = fq.0.lock();
-        st.data_in_flight -= 1;
-        let bio = if failed {
-            Some(bio)
-        } else {
-            if st.pending.is_empty() {
-                st.since = crate::time::monotonic_ns();
-            }
-            st.pending.push(bio);
-            None
+struct FlushDataDone;
+
+impl BioBoxCb<FlushSeq> for FlushDataDone {
+    /// The data of a post-flush write is done (any context): a failed write
+    /// ends now, a good one waits for the next flush (Linux
+    /// mq_flush_data_end_io, blk_flush_complete_seq)
+    fn complete(mut bio: Box<Bio>, seq: Box<FlushSeq>) {
+        let (q, h) = (seq.q, seq.h);
+        // SAFETY: the queue outlives its bios (FlushSeq.q)
+        let rq = unsafe { &*(q as *const RequestQueue) };
+        let fq = &rq.fqs[h];
+        let failed = bio.status.is_err();
+        let (f, done_bio, fq_idle) = {
+            let mut st = fq.0.lock();
+            st.data_in_flight -= 1;
+            let done_bio = if failed {
+                bio.end_io = seq.saved;
+                Some(bio)
+            } else {
+                bio.end_io = Some(BioEndIo::from_box::<FlushPostDone, FlushSeq>(seq));
+                if st.pending.is_empty() {
+                    st.since = crate::time::monotonic_ns();
+                }
+                st.pending.push(bio);
+                None
+            };
+            let f = st.kick(fq, q);
+            let fq_idle = st.data_in_flight == 0
+                && st.pending.is_empty()
+                && st.running.is_empty()
+                && st.flush.is_some();
+            (f, done_bio, fq_idle)
         };
-        (st.kick(fq, q), bio)
-    };
-    send_flush(f);
-    if let Some(bio) = bio {
-        flushseq_end(bio);
+        send_flush(f);
+        if let Some(bio) = done_bio {
+            bio_endio(bio);
+        }
+        if fq_idle && rq.dying.load(Ordering::Acquire) {
+            rq.drain_wq.wake_all();
+        }
     }
 }
 
-/// A shared flush is done (any context): the writes it served end, with
-/// its error if any, and the next goes out if writes wait (Linux
-/// flush_end_io)
-fn fq_flush_done(f: Box<Bio>) {
-    // SAFETY: `kick` made `private` the flush queue, in its queue
-    let fq = unsafe { &*(f.private as *const FlushQueue) };
-    let (status, q) = (f.status, f.plug_q);
-    let (mut done, next) = {
-        let mut st = fq.0.lock();
-        st.flush = Some(f);
-        let done = core::mem::take(&mut st.running);
-        (done, st.kick(fq, q))
-    };
-    send_flush(next);
-    while let Some(mut bio) = done.pop() {
-        bio.status = status;
-        flushseq_end(bio);
+struct FlushPostDone;
+
+impl BioBoxCb<FlushSeq> for FlushPostDone {
+    /// Give the write its own completion back and run it
+    fn complete(mut bio: Box<Bio>, seq: Box<FlushSeq>) {
+        bio.end_io = seq.saved;
+        bio_endio(bio);
     }
 }
 
-/// Give the write its own completion back and run it
-fn flushseq_end(mut bio: Box<Bio>) {
-    // SAFETY: `postflush` made `private` the leaked sequence, which ends
-    // with the write here
-    let seq = unsafe { Box::from_raw(bio.private as *mut FlushSeq) };
-    bio.end_io = seq.end_io;
-    bio.private = seq.private;
-    bio_endio(bio);
+struct FqFlushDone;
+
+impl BioRefCb<FlushQueue> for FqFlushDone {
+    /// A shared flush is done (any context): the writes it served end, with
+    /// its error if any, and the next goes out if writes wait (Linux
+    /// flush_end_io)
+    fn complete(f: Box<Bio>, fq: &FlushQueue) {
+        let (status, q) = (f.status, f.plug_q);
+        let (mut done, next, fq_idle) = {
+            let mut st = fq.0.lock();
+            st.flush = Some(f);
+            let done = core::mem::take(&mut st.running);
+            let next = st.kick(fq, q);
+            let fq_idle = st.data_in_flight == 0
+                && st.pending.is_empty()
+                && st.running.is_empty()
+                && st.flush.is_some();
+            (done, next, fq_idle)
+        };
+        send_flush(next);
+        while let Some(mut bio) = done.pop() {
+            bio.status = status;
+            bio_endio(bio);
+        }
+        if fq_idle {
+            // SAFETY: `q` outlives its flush queues (`FlushSeq.q` / `kick`).
+            let rq = unsafe { &*(q as *const RequestQueue) };
+            if rq.dying.load(Ordering::Acquire) {
+                rq.drain_wq.wake_all();
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -892,6 +1090,9 @@ pub(super) struct OpenState {
     pub(super) total_openers: usize,
     /// Module reference held while `total_openers > 0`
     pub(super) mod_ref: Option<crate::module::ModuleRef>,
+    /// Per-partition opener counts indexed by `partno` (Linux `bd_openers`),
+    /// exclusively accessed under `Disk.open_mutex`.
+    pub(super) part_openers: Box<[u32]>,
     /// Its block devices by partition number, the whole disk at 0, one
     /// slot per minor (Linux disk->part_tbl); each holds a reference
     pub(super) part_tbl: Box<[Option<Arc<BlockDevice>>]>,
@@ -1038,7 +1239,9 @@ impl Disk {
         ro: bool,
     ) -> Result<Arc<Self>, KernelError> {
         let dev = DevId::new(major, first_minor);
-        let part_tbl = crate::util::kmem::try_vec(usize::from(minors.max(1)), None)?;
+        let slots = usize::from(minors.max(1));
+        let part_tbl = crate::util::kmem::try_vec(slots, None)?;
+        let part_openers = crate::util::kmem::try_vec(slots, 0u32)?;
         let claims = super::claim::Claims::new(usize::from(minors))?;
         let bdi = bdi_register(dev);
         let wb = bdi.clone();
@@ -1056,6 +1259,7 @@ impl Disk {
                 open_partitions: 0,
                 total_openers: 0,
                 mod_ref: None,
+                part_openers: part_openers.into_boxed_slice(),
                 part_tbl: part_tbl.into_boxed_slice(),
             }),
             claims: crate::sync::LockedBy::new(claims),
@@ -1122,9 +1326,6 @@ pub struct BlockDevice {
     pub part_uuid: Option<String>,
     /// GPT partition volume name (`PARTNAME`), if any.
     pub part_volname: Option<String>,
-    /// Open files (Linux bd_openers): changed only under the disk's
-    /// `open_mutex`, an atomic because it lives here, as in Linux
-    openers: AtomicU32,
     /// Removed (hot unplug or partition rescan): I/O fails
     dead: AtomicBool,
     /// A partition's BLKROSET flag (Linux BD_READ_ONLY; the whole
@@ -1176,7 +1377,6 @@ impl BlockDevice {
             name,
             part_uuid,
             part_volname,
-            openers: AtomicU32::new(0),
             dead: AtomicBool::new(false),
             read_only: AtomicBool::new(false),
             ro_warned: AtomicBool::new(false),
@@ -1328,7 +1528,10 @@ impl BlockDevice {
             }
         }
         st.total_openers += 1;
-        if self.openers.fetch_add(1, Ordering::Relaxed) == 0 {
+        let idx = usize::from(self.partno);
+        let prev = st.part_openers[idx];
+        st.part_openers[idx] = prev + 1;
+        if prev == 0 {
             self.init_block_size();
             if self.partno != 0 {
                 st.open_partitions += 1;
@@ -1365,7 +1568,10 @@ impl BlockDevice {
             if let Some(h) = holder {
                 claim::end(self, h);
             }
-            if self.openers.fetch_sub(1, Ordering::Relaxed) == 1 {
+            let idx = usize::from(self.partno);
+            let prev = st.part_openers[idx];
+            st.part_openers[idx] = prev.saturating_sub(1);
+            if prev == 1 {
                 let _ = sync_blockdev(self);
                 kill_bdev(self);
                 if self.partno != 0 {
@@ -1555,12 +1761,15 @@ struct Waiter {
     bio: AtomicPtr<Bio>,
 }
 
-/// `end_io` of `submit_bio_wait`: hand the bio back, then wake (hardirq
-/// safe; after `complete` the waiter may return, so nothing follows)
-fn wait_endio(bio: Box<Bio>) {
-    let w = unsafe { &*(bio.private as *const Waiter) };
-    w.bio.store(Box::into_raw(bio), Ordering::Release);
-    w.done.complete();
+struct WaitEndIo;
+
+impl BioRefCb<Waiter> for WaitEndIo {
+    /// `end_io` of `submit_bio_wait`: hand the bio back, then wake (hardirq
+    /// safe; after `complete` the waiter may return, so nothing follows)
+    fn complete(bio: Box<Bio>, w: &Waiter) {
+        w.bio.store(Box::into_raw(bio), Ordering::Release);
+        w.done.complete();
+    }
 }
 
 /// Submit and sleep until done (Linux submit_bio_wait); returns the bio
@@ -1573,10 +1782,13 @@ pub fn submit_bio_wait(
         done: Completion::new(),
         bio: AtomicPtr::new(core::ptr::null_mut()),
     };
-    bio.end_io = Some(wait_endio);
-    bio.private = &raw const w as usize;
+    // SAFETY: `w` lives on this stack frame until `w.done.wait()` completes.
+    bio.end_io = Some(unsafe { BioEndIo::from_ref::<WaitEndIo, Waiter>(&raw const w) });
     submit_bio(bdev, bio);
     w.done.wait();
+    // SAFETY: `WaitEndIo` stored the owned `Box::into_raw(bio)` with
+    // Release ordering before calling `w.done.complete()`, and `wait()`
+    // synchronizes with it.
     let mut bio = unsafe { Box::from_raw(w.bio.load(Ordering::Acquire)) };
     bio.end_io = None;
     let st = bio.status;
@@ -1605,17 +1817,23 @@ impl Bounce {
     }
 
     fn ptr(&self, off: usize) -> *mut u8 {
+        // SAFETY: `self.0[off / PAGE]` is an owned physical frame mapped in
+        // the kernel direct map, and `off % PAGE < PAGE` stays in bounds.
         unsafe { crate::arch::phys_to_virt(self.0[off / PAGE]).add(off % PAGE) }
     }
 
     fn copy_in(&self, src: &[u8]) {
         for (i, c) in src.chunks(PAGE).enumerate() {
+            // SAFETY: `c.len() <= PAGE` and `self.0[i]` is a uniquely owned
+            // page frame disjoint from `src`.
             unsafe { core::ptr::copy_nonoverlapping(c.as_ptr(), self.ptr(i * PAGE), c.len()) };
         }
     }
 
     fn copy_out(&self, dst: &mut [u8]) {
         for (i, c) in dst.chunks_mut(PAGE).enumerate() {
+            // SAFETY: `c.len() <= PAGE` and `self.0[i]` is a uniquely owned
+            // page frame disjoint from `dst`.
             unsafe { core::ptr::copy_nonoverlapping(self.ptr(i * PAGE), c.as_mut_ptr(), c.len()) };
         }
     }
@@ -1921,11 +2139,15 @@ mod tests {
     /// The owner's view of a completion: (calls, last status)
     static DONE: Mutex<(u32, Option<Result<(), KernelError>>)> = Mutex::new((0, None));
 
-    fn owner_done(bio: Box<Bio>) {
-        assert_eq!(bio.private, 77);
-        let mut d = DONE.lock();
-        d.0 += 1;
-        d.1 = Some(bio.status);
+    struct OwnerDone;
+
+    impl BioU64Cb for OwnerDone {
+        fn complete(bio: Box<Bio>, tag: u64) {
+            assert_eq!(tag, 77);
+            let mut d = DONE.lock();
+            d.0 += 1;
+            d.1 = Some(bio.status);
+        }
     }
 
     /// One FUA write through a queue: what the driver saw and what the
@@ -1945,8 +2167,7 @@ mod tests {
         *DONE.lock() = (0, None);
         let mut b = Bio::new(BioOp::Write, 8);
         b.flags = BioFlags::FUA;
-        b.end_io = Some(owner_done);
-        b.private = 77;
+        b.end_io = Some(BioEndIo::from_u64::<OwnerDone>(77));
         q.submit(b);
         let log = drv.log.lock().clone();
         (log, *DONE.lock())
@@ -2008,7 +2229,7 @@ mod tests {
         let write = |sector| {
             let mut b = Bio::new(BioOp::Write, sector);
             b.flags = BioFlags::FUA;
-            b.end_io = Some(owner_seen);
+            b.end_io = Some(BioEndIo::from_fn(owner_seen));
             q.submit(b);
         };
         // End the held bio for `sector` (a flush is at sector 0)

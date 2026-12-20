@@ -110,7 +110,7 @@ fn group_cputime(table: &GlobalTaskTable, pid: Pid) -> (TaskCputime, Option<Arc<
         sum = sum + task_cputime(t.task);
     }
     match sig {
-        Some(s) => (sum + s.dead_times(), Some(s)),
+        Some(s) => (sum + s.dead_times(table), Some(s)),
         None => (sum, None),
     }
 }

@@ -186,6 +186,60 @@ impl FrameAllocator {
     }
 
     // =========================================================================
+    // Typed PhysAddr wrappers
+    // =========================================================================
+
+    /// Allocate a kernel frame as a typed [`PhysAddr`](crate::mm::PhysAddr).
+    #[inline]
+    #[track_caller]
+    pub fn alloc_phys(&self) -> Option<crate::mm::PhysAddr> {
+        self.alloc().map(crate::mm::PhysAddr::new)
+    }
+
+    /// Allocate a frame with `gfp` as a typed [`PhysAddr`](crate::mm::PhysAddr).
+    #[inline]
+    #[track_caller]
+    pub fn alloc_phys_gfp(&self, gfp: Gfp) -> Option<crate::mm::PhysAddr> {
+        self.alloc_gfp(gfp).map(crate::mm::PhysAddr::new)
+    }
+
+    /// Free a frame by typed [`PhysAddr`](crate::mm::PhysAddr).
+    #[inline]
+    pub fn free_phys(&self, frame: crate::mm::PhysAddr) {
+        self.free(frame.as_u64());
+    }
+
+    /// Free a refcount-frozen frame by typed [`PhysAddr`](crate::mm::PhysAddr).
+    #[inline]
+    pub fn free_frozen_phys(&self, frame: crate::mm::PhysAddr) {
+        self.free_frozen(frame.as_u64());
+    }
+
+    /// Increment refcount unless zero, by typed [`PhysAddr`](crate::mm::PhysAddr).
+    #[inline]
+    pub fn incref_phys(&self, frame: crate::mm::PhysAddr) -> bool {
+        self.incref(frame.as_u64())
+    }
+
+    /// Decrement refcount (returning true if freed), by typed [`PhysAddr`](crate::mm::PhysAddr).
+    #[inline]
+    pub fn decref_phys(&self, frame: crate::mm::PhysAddr) -> bool {
+        self.decref(frame.as_u64())
+    }
+
+    /// Drop `n` references at once, by typed [`PhysAddr`](crate::mm::PhysAddr).
+    #[inline]
+    pub fn put_refs_phys(&self, frame: crate::mm::PhysAddr, n: u32) -> bool {
+        self.put_refs(frame.as_u64(), n)
+    }
+
+    /// Return the frame's refcount, by typed [`PhysAddr`](crate::mm::PhysAddr).
+    #[inline]
+    pub fn refcount_phys(&self, frame: crate::mm::PhysAddr) -> u32 {
+        self.refcount(frame.as_u64())
+    }
+
+    // =========================================================================
     // Huge Page Support (2MB = 512 frames)
     // =========================================================================
 

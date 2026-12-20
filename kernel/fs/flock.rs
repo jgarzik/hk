@@ -252,7 +252,7 @@ impl Clone for FileLock {
 /// * EBADF: fd is not an open file descriptor
 /// * EINVAL: operation is invalid
 /// * EWOULDBLOCK: LOCK_NB was specified and lock is held by another
-pub fn sys_flock(fd: i32, operation: i32) -> KernelResult<()> {
+pub fn sys_flock(fd: crate::task::Fd, operation: i32) -> KernelResult<()> {
     // Validate operation - must be exactly one of SH, EX, or UN, with optional NB
     let lock_op = operation & !LOCK_NB;
     let nonblock = operation & LOCK_NB != 0;

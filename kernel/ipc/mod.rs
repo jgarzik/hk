@@ -16,9 +16,10 @@
 //!
 //! Lock ordering (outermost to innermost):
 //! ```text
-//! IpcIds.inner (RwLock) - protects ID table
-//!   └─ KernIpcPerm.lock (Mutex) - protects object state
-//!       └─ Per-object data locks (e.g., message queues)
+//! IpcIds.rwsem (RwSem) - serializes ipcget, IPC_RMID, IPC_SET
+//!   └─ IpcIds.inner (RwLock) - protects ID and key tables
+//!       └─ Per-object locks (MsgQueue.q, ShmidKernel.state, SemArray.global)
+//!           └─ KernIpcPerm.lock (Mutex leaf) - protects permissions/ownership
 //! ```
 //!
 //! ## References
@@ -97,8 +98,6 @@ pub struct IpcNamespace {
     pub msg_ctlmax: u32, // Max message size (MSGMAX)
     pub msg_ctlmnb: u32, // Max bytes in queue (MSGMNB)
     pub msg_ctlmni: u32, // Max queues (MSGMNI)
-    pub msg_bytes: AtomicU64,
-    pub msg_hdrs: AtomicU64,
 
     // Shared memory limits
     pub shm_ctlmax: usize, // Max segment size (SHMMAX)
@@ -134,8 +133,6 @@ impl IpcNamespace {
             msg_ctlmax: 8192,  // MSGMAX
             msg_ctlmnb: 16384, // MSGMNB
             msg_ctlmni: 32000, // MSGMNI
-            msg_bytes: AtomicU64::new(0),
-            msg_hdrs: AtomicU64::new(0),
 
             // Shared memory defaults
             shm_ctlmax: usize::MAX - (1 << 24), // SHMMAX
@@ -163,8 +160,6 @@ impl IpcNamespace {
             msg_ctlmax: self.msg_ctlmax,
             msg_ctlmnb: self.msg_ctlmnb,
             msg_ctlmni: self.msg_ctlmni,
-            msg_bytes: AtomicU64::new(0),
-            msg_hdrs: AtomicU64::new(0),
             shm_ctlmax: self.shm_ctlmax,
             shm_ctlall: self.shm_ctlall,
             shm_tot: AtomicU64::new(0),

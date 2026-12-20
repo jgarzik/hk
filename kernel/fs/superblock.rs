@@ -292,6 +292,10 @@ pub struct FileSystemType {
     /// Default file operations for files on this filesystem
     pub file_ops: &'static dyn FileOps,
 
+    /// Owning loadable module, if registered dynamically (`None` for
+    /// built-in filesystems; Linux `file_system_type.owner`).
+    pub owner: Option<Arc<crate::module::Module>>,
+
     /// The next registered type (Linux file_system_type.next, under
     /// file_systems_lock): `FsNext::new(None)`
     pub next: FsNext,
@@ -1641,29 +1645,71 @@ pub fn unregister_filesystem(fs_type: &'static FileSystemType) -> Result<(), Ker
     Err(KernelError::InvalidArgument)
 }
 
-/// Find a filesystem type by name (Linux get_fs_type)
-pub fn find_filesystem(name: &str) -> Option<&'static FileSystemType> {
-    types(&FILE_SYSTEMS.read()).find(|t| t.name == name)
+/// A looked-up filesystem type pinned against module unload (Linux
+/// `get_fs_type` / `put_filesystem`).
+pub struct FsTypeRef {
+    ft: &'static FileSystemType,
+    _owner: Option<crate::module::ModuleRef>,
+}
+
+impl FsTypeRef {
+    /// Wrap a filesystem type whose lifetime is already pinned by an active
+    /// mount or built-in static storage (e.g., `fspick(2)`).
+    pub fn from_pinned(ft: &'static FileSystemType) -> Self {
+        Self { ft, _owner: None }
+    }
+
+    /// Borrow the underlying `&'static FileSystemType` while this ref is live.
+    pub fn as_type(&self) -> &'static FileSystemType {
+        self.ft
+    }
+}
+
+impl core::ops::Deref for FsTypeRef {
+    type Target = FileSystemType;
+
+    fn deref(&self) -> &Self::Target {
+        self.ft
+    }
+}
+
+/// Find a filesystem type by name and pin its owning module under
+/// `FILE_SYSTEMS.read()` (Linux `get_fs_type`).
+pub fn find_filesystem(name: &str) -> Option<FsTypeRef> {
+    let list = FILE_SYSTEMS.read();
+    let ft = types(&list).find(|t| t.name == name)?;
+    let owner = match &ft.owner {
+        Some(m) => Some(crate::module::try_module_get(m)?),
+        None => None,
+    };
+    Some(FsTypeRef { ft, _owner: owner })
 }
 
 /// Format `/proc/filesystems` (Linux fs/filesystems.c filesystems_proc_show)
 pub fn proc_filesystems() -> alloc::vec::Vec<u8> {
     use core::fmt::Write;
-    // Snapshot under the spin RwLock without allocating, then format unlocked.
+    // Copy names into stack buffers under FILE_SYSTEMS.read() so a
+    // concurrent unregister_mod_fs cannot free ft.name after unlock.
     const MAX_FS: usize = 32;
-    let mut snap: [Option<(&'static str, u32)>; MAX_FS] = [None; MAX_FS];
+    const MAX_NAME: usize = 64;
+    let mut snap: [([u8; MAX_NAME], usize, u32); MAX_FS] = [([0u8; MAX_NAME], 0, 0); MAX_FS];
     let mut n = 0usize;
     {
         let list = FILE_SYSTEMS.read();
         for t in types(&list) {
             if n < MAX_FS {
-                snap[n] = Some((t.name, t.fs_flags));
+                let bytes = t.name.as_bytes();
+                let len = bytes.len().min(MAX_NAME);
+                snap[n].0[..len].copy_from_slice(&bytes[..len]);
+                snap[n].1 = len;
+                snap[n].2 = t.fs_flags;
                 n += 1;
             }
         }
     }
     let mut out = alloc::string::String::new();
-    for (name, flags) in snap[..n].iter().copied().flatten() {
+    for (buf, len, flags) in &snap[..n] {
+        let name = core::str::from_utf8(&buf[..*len]).unwrap_or("");
         let prefix = if flags & fs_flags::FS_REQUIRES_DEV == 0 {
             "nodev"
         } else {
@@ -1767,6 +1813,7 @@ mod tests {
         mount: t1_mount,
         kill_sb: kill_anon_super,
         file_ops: &crate::fs::RAMFS_FILE_OPS,
+        owner: None,
         next: FsNext::new(None),
         fs_supers: FsSupers::new(WeakList::new()),
     };
@@ -1796,6 +1843,7 @@ mod tests {
         mount: t2_mount,
         kill_sb: kill_anon_super,
         file_ops: &crate::fs::RAMFS_FILE_OPS,
+        owner: None,
         next: FsNext::new(None),
         fs_supers: FsSupers::new(WeakList::new()),
     };
@@ -1828,6 +1876,7 @@ mod tests {
         mount: t3_mount,
         kill_sb: kill_anon_super,
         file_ops: &crate::fs::RAMFS_FILE_OPS,
+        owner: None,
         next: FsNext::new(None),
         fs_supers: FsSupers::new(WeakList::new()),
     };
@@ -1871,6 +1920,7 @@ mod tests {
         mount: t4_mount,
         kill_sb: t4_kill_sb,
         file_ops: &crate::fs::RAMFS_FILE_OPS,
+        owner: None,
         next: FsNext::new(None),
         fs_supers: FsSupers::new(WeakList::new()),
     };
@@ -1944,6 +1994,7 @@ mod tests {
         mount: t5_mount,
         kill_sb: kill_anon_super,
         file_ops: &crate::fs::RAMFS_FILE_OPS,
+        owner: None,
         next: FsNext::new(None),
         fs_supers: FsSupers::new(WeakList::new()),
     };
@@ -1994,6 +2045,7 @@ mod tests {
         mount: t6_mount,
         kill_sb: kill_anon_super,
         file_ops: &crate::fs::RAMFS_FILE_OPS,
+        owner: None,
         next: FsNext::new(None),
         fs_supers: FsSupers::new(WeakList::new()),
     };

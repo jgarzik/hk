@@ -222,6 +222,10 @@ pub fn synchronize() {
         STARTED.load(Ordering::Acquire),
         "synchronize_rcu before rcu_gp"
     );
+    // The caller's unlink must be visible before sampling GP_SEQ so a
+    // grace period already in flight cannot finish without ordering
+    // readers against the unlink (Linux smp_mb in synchronize_rcu).
+    fence(Ordering::SeqCst);
     let want = snap(GP_SEQ.load(Ordering::Acquire));
     GP_REQ.fetch_max(want, Ordering::SeqCst);
     GP_KICK.wake_all();
@@ -236,7 +240,11 @@ fn grace_period() {
     {
         let mut n = NODE.lock();
         *n = ONLINE.snapshot();
-        GP_SEQ.fetch_add(1, Ordering::Release);
+        // Single writer (`rcu_gp` under `NODE`): plain load + Release store.
+        GP_SEQ.store(
+            GP_SEQ.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Release,
+        );
     }
     fence(Ordering::SeqCst);
     GP_KICK.wait_event(|| NODE.lock().is_empty());
@@ -245,7 +253,10 @@ fn grace_period() {
     fence(Ordering::SeqCst);
     {
         let _n = NODE.lock();
-        GP_SEQ.fetch_add(1, Ordering::Release);
+        GP_SEQ.store(
+            GP_SEQ.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Release,
+        );
     }
     GP_DONE.wake_all();
 }
@@ -356,7 +367,7 @@ impl<T> Drop for RcuArc<T> {
 #[must_use]
 pub struct RcuRetired<T>(Option<Arc<T>>);
 
-impl<T: HasRcuHead + Send + Sync> RcuRetired<T> {
+impl<T: HasRcuHead + Send + Sync + 'static> RcuRetired<T> {
     /// Release it after a grace period without waiting for one (Linux
     /// kfree_rcu instead of synchronize_rcu + kfree): the drop runs in
     /// `rcuc/N` ([`kfree_rcu`]'s rules)
@@ -367,7 +378,7 @@ impl<T: HasRcuHead + Send + Sync> RcuRetired<T> {
     }
 }
 
-impl<T: HasRcuPuts + Send + Sync> RcuRetired<T> {
+impl<T: HasRcuPuts + Send + Sync + 'static> RcuRetired<T> {
     /// Release it after a grace period without waiting, for an object
     /// whose references may be retired several times within one grace
     /// period ([`put_rcu`]'s rules)
@@ -757,6 +768,9 @@ struct CbList {
     head: *mut RcuHead,
     tail: *mut RcuHead,
     pending: usize,
+    /// The latest grace period this CPU asked `rcu_gp` for (Linux
+    /// rdp->gp_seq_needed), protected solely by `RcuData.cbs`
+    needed: u64,
 }
 
 // SAFETY: the heads are reached only under the list's lock
@@ -770,10 +784,6 @@ struct RcuData {
     /// The grace period the first callback waits for (u64::MAX: none),
     /// written under `cbs`, read by the clock interrupt
     next_gp: AtomicU64,
-    /// The latest grace period this CPU asked `rcu_gp` for (Linux
-    /// rdp->gp_seq_needed), under `cbs`: a callback that needs no later
-    /// one asks nothing
-    needed: AtomicU64,
     /// `rcuc/N` waits here
     wq: WaitQueue,
 }
@@ -784,9 +794,9 @@ crate::percpu! {
         head: core::ptr::null_mut(),
         tail: core::ptr::null_mut(),
         pending: 0,
+        needed: 0,
     }),
     next_gp: AtomicU64::new(u64::MAX),
-    needed: AtomicU64::new(0),
     wq: WaitQueue::new(),
 };
 }
@@ -853,6 +863,41 @@ impl CbList {
     }
 }
 
+/// Queue a leaked `Box<T>` (whose embedded `RcuHead` is at `h`) to be
+/// reclaimed after an RCU grace period, or free it immediately during
+/// single-CPU early boot when RCU is not yet running.
+///
+/// Takes `h` as a raw pointer rather than `&RcuHead` so the synchronous
+/// fallback (`!can_queue()`) does not deallocate behind a live shared
+/// reference parameter.
+///
+/// # Safety
+/// `ptr` came from `Box::into_raw`, is owned exclusively by this call, and
+/// `h` points to an `RcuHead` embedded inside `*ptr` (not already queued on
+/// an RCU list). No references to `*ptr` may be live when this function is
+/// called. `T`'s `Drop` implementation must be safe to run in `rcuc/N` with
+/// preemption off.
+pub unsafe fn call_rcu_box<T: Send + 'static>(h: *const RcuHead, ptr: core::ptr::NonNull<T>) {
+    /// # Safety
+    /// `p` is the raw `Box<T>` pointer queued by `call_rcu_box`, freed once.
+    unsafe fn drop_boxed<T>(p: *const ()) {
+        // SAFETY: `p` came from `call_rcu_box`'s `Box::into_raw` and is freed
+        // once after the grace period (or immediately when RCU is not active).
+        drop(unsafe { alloc::boxed::Box::from_raw(p.cast::<T>().cast_mut()) });
+    }
+    let raw = ptr.as_ptr().cast_const().cast::<()>();
+    if can_queue() {
+        // SAFETY: caller guarantees `h` points to a valid `RcuHead` inside
+        // `*ptr` that stays alive until `drop_boxed` runs, and `T::drop` is
+        // safe in `rcuc/N`.
+        unsafe { call_rcu(&*h, drop_boxed::<T>, raw) };
+    } else {
+        // SAFETY: RCU is not yet active (single CPU, no concurrent readers),
+        // and no reference into `*ptr` is live.
+        unsafe { drop_boxed::<T>(raw) };
+    }
+}
+
 /// Queue `func(arg)` to run after a grace period (Linux call_rcu):
 /// `arg` is a reference to the object `h` is embedded in, which `func`
 /// releases. Any context; never sleeps, never allocates. Panics if `h`
@@ -890,9 +935,9 @@ pub unsafe fn call_rcu(h: &RcuHead, func: RcuFn, arg: *const ()) {
         }
         // Linux rcu_start_this_gp: nothing to ask if this CPU asked for
         // this grace period (or a later one) already
-        let ask = d.needed.load(Ordering::Relaxed) < want;
+        let ask = l.needed < want;
         if ask {
-            d.needed.store(want, Ordering::Relaxed);
+            l.needed = want;
         }
         (want, ask)
     };
@@ -918,7 +963,7 @@ pub fn can_queue() -> bool {
 /// kfree_rcu): its readers may still hold `&T` under a guard. The drop
 /// runs in `rcuc/N`, preemption off: it must not sleep, and allocates
 /// only with a GFP named.
-pub fn kfree_rcu<T: HasRcuHead + Send + Sync>(a: Arc<T>) {
+pub fn kfree_rcu<T: HasRcuHead + Send + Sync + 'static>(a: Arc<T>) {
     /// The reference queued, dropped
     ///
     /// # Safety
@@ -1010,7 +1055,7 @@ macro_rules! rcu_puts {
 /// in the k-th callback, queued after the k-th was handed over. The
 /// drop runs in `rcuc/N`, preemption off: the object's last drop must
 /// not sleep, and allocates only with a GFP named.
-pub fn put_rcu<T: HasRcuPuts + Send + Sync>(a: Arc<T>) {
+pub fn put_rcu<T: HasRcuPuts + Send + Sync + 'static>(a: Arc<T>) {
     let h = core::ptr::from_ref(a.rcu_puts());
     // INVARIANT: leaked here, counted below
     let p = Arc::into_raw(a).cast::<()>();
@@ -1030,7 +1075,7 @@ pub fn put_rcu<T: HasRcuPuts + Send + Sync>(a: Arc<T>) {
 /// # Safety
 /// `p` is an `Arc::into_raw` of a `T` counted in its `RcuPuts`, a grace
 /// period after the head was queued.
-unsafe fn puts_cb<T: HasRcuPuts + Send + Sync>(p: *const ()) {
+unsafe fn puts_cb<T: HasRcuPuts + Send + Sync + 'static>(p: *const ()) {
     let t = p.cast::<T>();
     // SAFETY: a counted reference (the caller's) keeps it until the
     // drop below
@@ -1188,7 +1233,11 @@ fn barrier_entrain(cpu: u32) {
 }
 
 /// Wait until every callback queued before this call has run (Linux
-/// rcu_barrier); thread context, may sleep
+/// rcu_barrier); thread context, may sleep.
+///
+/// Single-wave semantics (matching Linux): callbacks that re-queue
+/// themselves via `call_rcu` (including multi-queued `put_rcu` objects
+/// with `n > 1` pending waves) run their next wave after this barrier.
 pub fn rcu_barrier() {
     crate::sync::might_sleep();
     let _m = BARRIER_MUTEX.lock();
@@ -1318,6 +1367,7 @@ mod tests {
             head: core::ptr::null_mut(),
             tail: core::ptr::null_mut(),
             pending: 0,
+            needed: 0,
         };
         for h in &hs {
             // SAFETY: claimed, alive for the test

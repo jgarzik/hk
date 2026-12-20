@@ -1125,7 +1125,7 @@ fn create_dummy(
     let dev = crate::net::vdev::new_dummy(name, mac)?;
     apply_create_attrs(r, tnet, &dev, a, ext)?;
     tnet.passive()
-        .register_device_at(Arc::clone(&dev), ifm.index)?;
+        .register_device_at(r, Arc::clone(&dev), ifm.index)?;
     configure_created_link(r, tnet, &dev, ifm, nl)
         .inspect_err(|_| rtnl::unregister_netdevice(r, &dev))
 }
@@ -1243,10 +1243,10 @@ fn create_veth(
     // primary's requested ifindex -> EBUSY, Linux veth_newlink err_register_dev).
     peer_net
         .passive()
-        .register_device_at(Arc::clone(&peer), peer_ifm.index)?;
+        .register_device_at(r, Arc::clone(&peer), peer_ifm.index)?;
     if let Err(e) = tnet
         .passive()
-        .register_device_at(Arc::clone(&dev), ifm.index)
+        .register_device_at(r, Arc::clone(&dev), ifm.index)
     {
         let _ = dev.detach_peer();
         let _ = peer.detach_peer();

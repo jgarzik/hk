@@ -112,6 +112,7 @@ const fn with_d_op(
             mount: pseudo_mount,
             kill_sb: crate::fs::superblock::kill_anon_super,
             file_ops,
+            owner: None,
             next: crate::fs::superblock::FsNext::new(None),
             fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
         },

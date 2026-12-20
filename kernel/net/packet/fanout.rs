@@ -316,7 +316,10 @@ pub fn deliver(net: &Arc<crate::net::NetNamespace>, t: &Tap<'_>, proto: u16) {
         if !f.wants(t, proto) {
             continue;
         }
-        let whole = if f.has_flag(FLAG_DEFRAG) {
+        // Skip IPv4 reassembly on outgoing taps so transmitting socket locks
+        // never nest `InetPeerBase.tree`, `FragQueue.st`, `FRAG_TABLE`, or
+        // timer locks under RCU.
+        let whole = if f.has_flag(FLAG_DEFRAG) && t.pkt_type != PktType::Outgoing {
             check_defrag(net, t, proto)
         } else {
             Whole::AsIs
@@ -359,10 +362,13 @@ impl PacketSock {
 
     /// Out of them (Linux __fanout_unlink), `bind_lock` held
     pub(super) fn fanout_unlink(&self, f: &Fanout) {
-        let mut arr = f.arr.write();
-        if let Some(i) = arr.iter().position(|m| m.id() == self.id()) {
-            arr.swap_remove(i);
-        }
+        let removed = {
+            let mut arr = f.arr.write();
+            arr.iter()
+                .position(|m| m.id() == self.id())
+                .map(|i| arr.swap_remove(i))
+        };
+        drop(removed);
     }
 }
 
@@ -445,6 +451,7 @@ pub fn add(s: &PacketSock, id: u16, type_flags: u16, max: u32) -> Result<(), Ker
             let refs = f.sk_ref.load(Ordering::Relaxed);
             if refs < f.max_num_members {
                 *s.fanout.lock() = Some(f.clone());
+                s.set_flag(pf::FANOUT, true);
                 *s.rollover.lock() = rollover;
                 f.sk_ref.store(refs + 1, Ordering::Relaxed);
                 if s.flag(pf::RUNNING) {
@@ -517,15 +524,18 @@ pub fn release(s: &PacketSock) {
     let Some(f) = s.fanout.lock().take() else {
         return;
     };
+    s.set_flag(pf::FANOUT, false);
     if f.sk_ref.fetch_sub(1, Ordering::Relaxed) == 1 {
         s.sk.net
             .packet
             .fanouts
             .write()
             .retain(|g| !Arc::ptr_eq(g, &f));
-        f.bpf.write().take();
+        let old_bpf = f.bpf.write().take();
+        drop(old_bpf);
     }
-    s.rollover.lock().take();
+    let old_rollover = s.rollover.lock().take();
+    drop(old_rollover);
 }
 
 /// PACKET_FANOUT: an int (id, type and flags) or a struct fanout_args
@@ -557,22 +567,24 @@ pub fn set_data(s: &PacketSock, v: OptIn) -> Result<(), KernelError> {
         .ok_or(KernelError::InvalidArgument)?;
     match f.ty {
         PACKET_FANOUT_CBPF => {
-            let locked = s.sk.flag(crate::net::sock::sf::FILTER_LOCKED);
+            let locked = s.sk.filter_locked();
             if locked {
                 return Err(KernelError::NotPermitted);
             }
             let prog = crate::net::filter::read_fprog(v, locked)?;
-            *f.bpf.write() = Some(try_arc(prog)?);
+            let filter = try_arc(prog)?;
+            let old = f.bpf.write().replace(filter);
+            drop(old);
             Ok(())
         }
         PACKET_FANOUT_EBPF => {
-            if s.sk.flag(crate::net::sock::sf::FILTER_LOCKED) {
+            if s.sk.filter_locked() {
                 return Err(KernelError::NotPermitted);
             }
             if v.len != 4 {
                 return Err(KernelError::InvalidArgument);
             }
-            let fd = v.int()?;
+            let fd = crate::task::Fd::from_raw(v.int()?);
             let (prog, prog_type) = crate::bpf::fd::get_bpf_prog_info_from_fd(fd)?;
             if prog_type != crate::bpf::syscall::BPF_PROG_TYPE_SOCKET_FILTER {
                 return Err(KernelError::InvalidArgument);

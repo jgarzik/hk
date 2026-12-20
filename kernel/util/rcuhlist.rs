@@ -494,7 +494,7 @@ impl<A: HAdapter> RcuHRef<A> {
 
 impl<A: HAdapter> RcuHRef<A>
 where
-    A::Item: HasRcuHead + Send + Sync,
+    A::Item: HasRcuHead + Send + Sync + 'static,
 {
     /// Release the reference after a grace period without waiting
     /// (Linux kfree_rcu): any context. Its drop runs in `rcuc/N` (the
@@ -510,7 +510,7 @@ where
 
 impl<A: HAdapter> RcuHRef<A>
 where
-    A::Item: HasRcuPuts + Send + Sync,
+    A::Item: HasRcuPuts + Send + Sync + 'static,
 {
     /// As [`defer`](Self::defer), for an entry that may leave chains
     /// again within one grace period (a socket unhashed, rehashed and

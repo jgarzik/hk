@@ -268,8 +268,7 @@ fn tioclinux(tty: &Tty, arg: u64) -> Result<i64, KernelError> {
             let fg = FG_CONSOLE.load(Ordering::Acquire);
             let vc = VC_TABLE.lock()[fg].clone();
             if let Some(vc) = vc {
-                // SAFETY: `CONSOLE_SEM` is held.
-                let sw = unsafe { vc.ctl() }.sw;
+                let sw = vc.ctl(&g).sw;
                 let st = vc.draw.lock();
                 sw.con_scrolldelta(&st, lines);
             }
@@ -472,12 +471,11 @@ pub fn vt_ioctl(
         TIOCLINUX => tioclinux(tty, arg),
         VT_GETMODE => {
             let mode = {
-                let _g = CONSOLE_SEM.lock();
+                let g = CONSOLE_SEM.lock();
                 let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
                     return Err(KernelError::NoDeviceOrAddress);
                 };
-                // SAFETY: `CONSOLE_SEM` is held.
-                unsafe { vc.ctl() }.vt_mode
+                vc.ctl(&g).vt_mode
             };
             put_user(arg, mode)?;
             Ok(0)
@@ -493,12 +491,11 @@ pub fn vt_ioctl(
             mode.frsig = 0;
             let pid = current_task_pid();
             {
-                let _g = CONSOLE_SEM.lock();
+                let mut g = CONSOLE_SEM.lock();
                 let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
                     return Err(KernelError::NoDeviceOrAddress);
                 };
-                // SAFETY: `CONSOLE_SEM` is held.
-                let ctl = unsafe { vc.ctl_mut() };
+                let ctl = vc.ctl_mut(&mut g);
                 ctl.vt_mode = mode;
                 ctl.vt_pid = pid;
                 ctl.vt_newvt = None;
@@ -582,8 +579,7 @@ pub fn vt_ioctl(
             {
                 let mut g = CONSOLE_SEM.lock();
                 let nvc = vc_allocate_locked(target, &mut g)?;
-                // SAFETY: `CONSOLE_SEM` is held.
-                let ctl = unsafe { nvc.ctl_mut() };
+                let ctl = nvc.ctl_mut(&mut g);
                 ctl.vt_mode = vsa.mode;
                 ctl.vt_pid = pid;
                 ctl.vt_newvt = None;

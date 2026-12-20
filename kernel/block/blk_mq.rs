@@ -103,21 +103,31 @@ pub trait MqOps: Send {
     fn into_any(self: Box<Self>) -> Box<dyn core::any::Any + Send>;
 }
 
+/// Cache-line-aligned wrapper preventing false sharing across per-CPU /
+/// per-hctx slots in `BlkMq` (`ctxs`, `hctxs`, `rqs`, `polls`).
+#[repr(align(64))]
+struct CacheAligned<T>(T);
+
+impl<T> core::ops::Deref for CacheAligned<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 struct HwState {
     /// Bios taken from the software queues, not yet started
     dispatch: BioList,
     /// The driver's queue; None once released
     ops: Option<Box<dyn MqOps>>,
-    /// The disk is going away: nothing more is started (Linux
-    /// QUEUE_FLAG_DYING with the queue frozen)
-    dying: bool,
 }
 
 impl HwState {
     /// Start what fits; failed bios go to `done`. True if it stopped for
     /// `Queued::Resource`: the queue must run again after a while.
-    fn dispatch(&mut self, done: &mut BioList) -> bool {
-        let Some(ops) = self.ops.as_mut().filter(|_| !self.dying) else {
+    fn dispatch(&mut self, dying: bool, done: &mut BioList) -> bool {
+        let Some(ops) = self.ops.as_mut().filter(|_| !dying) else {
             while let Some(mut b) = self.dispatch.pop() {
                 b.status = Err(KernelError::Io);
                 done.push(b);
@@ -152,12 +162,11 @@ impl HwState {
 }
 
 /// A hardware queue over the driver queue `ops`
-fn hw_state(ops: Box<dyn MqOps>) -> IrqSpinlock<HwState> {
-    IrqSpinlock::new(HwState {
+fn hw_state(ops: Box<dyn MqOps>) -> CacheAligned<IrqSpinlock<HwState>> {
+    CacheAligned(IrqSpinlock::new(HwState {
         dispatch: BioList::new(),
         ops: Some(ops),
-        dying: false,
-    })
+    }))
 }
 
 /// End every request of `l` (no queue lock held): how many
@@ -172,9 +181,9 @@ fn end_all(l: &mut BioList) -> usize {
 
 /// The software and hardware queues of one request queue
 pub struct BlkMq {
-    ctxs: Vec<IrqSpinlock<BioList>>,
+    ctxs: Vec<CacheAligned<IrqSpinlock<BioList>>>,
     /// Never empty (`new` refuses that): `map` divides by its length
-    hctxs: Vec<IrqSpinlock<HwState>>,
+    hctxs: Vec<CacheAligned<IrqSpinlock<HwState>>>,
     /// Per hardware queue, a bit per software queue mapped to it with
     /// bios pending (bit `cpu - ` its group's first CPU; Linux
     /// hctx->ctx_map)
@@ -184,19 +193,20 @@ pub struct BlkMq {
     /// Per hardware queue, requests taken and not yet ended (Linux tags
     /// in use: a lock-free count, as Linux's sbitmap), and the driver's
     /// depth; a NOWAIT bio finding them all taken ends with EAGAIN
-    rqs: Vec<AtomicUsize>,
+    rqs: Vec<CacheAligned<AtomicUsize>>,
     depth: Vec<usize>,
     /// Per hardware queue, its kblockd runs (Linux hctx->run_work)
     runs: Vec<HctxRun>,
     /// These queues, for the delayed runs (set by `with_polls`)
     me: Arc<spin::Once<Weak<BlkMq>>>,
     /// `start_drain` was called: the request that brings a hardware
-    /// queue's count to 0 wakes `drained` (set once)
+    /// queue's count to 0 wakes `drained` (set once), and `dispatch`
+    /// fails pending bios with EIO
     dying: AtomicBool,
     /// Poll queues (Linux HCTX_TYPE_POLL): no interrupt; a polled bio
     /// goes straight to one (by CPU, no software queue), and its end is
     /// found by `poll_queues`
-    polls: Vec<IrqSpinlock<HwState>>,
+    polls: Vec<CacheAligned<IrqSpinlock<HwState>>>,
     /// Polled requests not yet ended
     poll_rqs: AtomicUsize,
 }
@@ -294,7 +304,7 @@ impl BlkMq {
         ops: Vec<Box<dyn MqOps>>,
         polls: Vec<Box<dyn MqOps>>,
     ) -> Result<Arc<Self>, KernelError> {
-        if ops.is_empty() {
+        if ops.is_empty() || ops.len() > crate::util::cpumask::NR_CPUS {
             return Err(KernelError::InvalidArgument);
         }
         let n = crate::cpu::nr_cpu_ids() as usize;
@@ -308,9 +318,14 @@ impl BlkMq {
             runs: runs.into_vec(),
             me,
             dying: AtomicBool::new(false),
-            rqs: ops.iter().map(|_| AtomicUsize::new(0)).collect(),
+            rqs: ops
+                .iter()
+                .map(|_| CacheAligned(AtomicUsize::new(0)))
+                .collect(),
             depth: ops.iter().map(|o| o.depth().max(1)).collect(),
-            ctxs: (0..n).map(|_| IrqSpinlock::new(BioList::new())).collect(),
+            ctxs: (0..n)
+                .map(|_| CacheAligned(IrqSpinlock::new(BioList::new())))
+                .collect(),
             ctx_maps: (0..ops.len())
                 .map(|_| (0..words).map(|_| AtomicU64::new(0)).collect())
                 .collect(),
@@ -343,7 +358,7 @@ impl BlkMq {
             let mut hw = self.polls[h].lock();
             hw.dispatch.push(bio);
             // One with no room goes when its poller reaps the queue
-            hw.dispatch(&mut failed);
+            hw.dispatch(self.dying.load(Ordering::Acquire), &mut failed);
         }
         let n = end_all(&mut failed);
         self.put_polled(n);
@@ -361,7 +376,7 @@ impl BlkMq {
                 if let Some(ops) = hw.ops.as_mut() {
                     ops.complete(&mut done);
                 }
-                hw.dispatch(&mut done);
+                hw.dispatch(self.dying.load(Ordering::Acquire), &mut done);
             }
             n += end_all(&mut done);
         }
@@ -547,7 +562,7 @@ impl BlkMq {
         let again = {
             let mut hw = self.hctxs[h].lock();
             hw.dispatch.append(&mut batch);
-            hw.dispatch(&mut failed)
+            hw.dispatch(self.dying.load(Ordering::Acquire), &mut failed)
         };
         if again {
             self.run_delayed(h);
@@ -571,7 +586,7 @@ impl BlkMq {
                 done.push(b);
                 n += 1;
             }
-            n > 0 && hw.dispatch(&mut done)
+            n > 0 && hw.dispatch(self.dying.load(Ordering::Acquire), &mut done)
         };
         if again {
             self.run_delayed(h);
@@ -593,12 +608,8 @@ impl BlkMq {
     /// EIO (Linux blk_queue_start_drain on a dead disk)
     pub fn start_drain(&self) {
         self.dying.store(true, Ordering::Release);
-        for (h, hctx) in self.hctxs.iter().enumerate() {
-            hctx.lock().dying = true;
+        for h in 0..self.hctxs.len() {
             self.run(h);
-        }
-        for q in &self.polls {
-            q.lock().dying = true;
         }
         self.poll_queues();
     }
@@ -701,7 +712,7 @@ mod tests {
         let mut l = BioList::new();
         for _ in 0..2 {
             let mut b = bio(false);
-            b.end_io = Some(done);
+            b.end_io = Some(crate::block::blkdev::BioEndIo::from_fn(done));
             assert!(mq.get_rq(&mut b));
             l.push(b);
         }
@@ -761,7 +772,7 @@ mod tests {
         let mq = BlkMq::new(alloc::vec![Box::new(ops) as Box<dyn MqOps>]).unwrap();
         for _ in 0..2 {
             let mut b = bio(false);
-            b.end_io = Some(done);
+            b.end_io = Some(crate::block::blkdev::BioEndIo::from_fn(done));
             mq.submit(b);
         }
         // One started, one refused and waiting
@@ -814,10 +825,10 @@ mod tests {
         let mut done = BioList::new();
         let mut hw = m.hctxs[0].lock();
         hw.dispatch.push(b);
-        assert!(hw.dispatch(&mut done) && !hw.dispatch.is_empty());
-        assert!(hw.dispatch(&mut done) && done.is_empty());
+        assert!(hw.dispatch(false, &mut done) && !hw.dispatch.is_empty());
+        assert!(hw.dispatch(false, &mut done) && done.is_empty());
         // There now is: the next run takes it off the list
-        assert!(!hw.dispatch(&mut done) && hw.dispatch.is_empty());
+        assert!(!hw.dispatch(false, &mut done) && hw.dispatch.is_empty());
         drop(hw);
         let n = end_all(&mut done);
         m.put_rqs(0, n);
@@ -825,7 +836,7 @@ mod tests {
         let m = mq(Box::new(Full) as Box<dyn MqOps>);
         let mut hw = m.hctxs[0].lock();
         hw.dispatch.push(bio(false));
-        assert!(!hw.dispatch(&mut done) && !hw.dispatch.is_empty());
+        assert!(!hw.dispatch(false, &mut done) && !hw.dispatch.is_empty());
         hw.dispatch.pop();
     }
 

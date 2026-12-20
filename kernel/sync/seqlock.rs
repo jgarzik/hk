@@ -6,6 +6,7 @@
 //! (Linux read_seqlock_excl). Thread context; not for
 //! IRQ handlers (as Linux's mount_lock and rename_lock).
 
+use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 
 use crate::sync::spin::{Mutex, MutexGuard};
@@ -17,9 +18,10 @@ pub struct SeqCount {
 }
 
 /// A write section of a `SeqCount` (Linux write_seqcount_begin ..
-/// write_seqcount_end)
+/// write_seqcount_end). `!Send` so the write section ends on the
+/// acquiring thread under its serializing lock.
 #[must_use]
-pub struct SeqCountGuard<'a>(&'a SeqCount);
+pub struct SeqCountGuard<'a>(&'a SeqCount, PhantomData<*const ()>);
 
 impl SeqCount {
     pub const fn new() -> Self {
@@ -31,12 +33,16 @@ impl SeqCount {
     /// Begin a write, under the writers' lock (Linux
     /// write_seqcount_begin): the counter goes odd before any of the
     /// writer's stores (smp_wmb after the increment)
-    pub fn write(&self) -> SeqCountGuard<'_> {
+    ///
+    /// # Safety
+    /// Caller must hold the lock that serializes all writers of this
+    /// `SeqCount` for the entire lifetime of the returned guard.
+    pub unsafe fn write(&self) -> SeqCountGuard<'_> {
         // Its writers are serialized by their lock: a plain increment
         // (Linux s->sequence++), no locked RMW
         self.bump(1, Ordering::Relaxed);
         fence(Ordering::Release);
-        SeqCountGuard(self)
+        SeqCountGuard(self, PhantomData)
     }
 
     /// Add `n` as the one writer (under the writers' lock): a load and
@@ -49,7 +55,11 @@ impl SeqCount {
     /// Make every read begun before now repeat, without a write section
     /// (Linux write_seqcount_invalidate: smp_wmb, then +2), under the
     /// writers' lock: the writer's earlier stores come first
-    pub fn invalidate(&self) {
+    ///
+    /// # Safety
+    /// Caller must hold the lock that serializes all writers of this
+    /// `SeqCount`.
+    pub unsafe fn invalidate(&self) {
         fence(Ordering::Release);
         self.bump(2, Ordering::Relaxed);
     }
@@ -129,10 +139,17 @@ impl<T> SeqLock<T> {
     /// Take the write side (Linux write_seqlock)
     pub fn write(&self) -> SeqWriteGuard<'_, T> {
         let g = self.lock.lock();
-        SeqWriteGuard {
-            _c: self.seq.write(),
-            g,
-        }
+        // SAFETY: `g` holds `self.lock`, serializing all writers of `self.seq`
+        let c = unsafe { self.seq.write() };
+        SeqWriteGuard { _c: c, g }
+    }
+
+    /// Invalidate concurrent lockless readers without holding a write
+    /// section (Linux write_seqlock + write_seqcount_invalidate).
+    pub fn invalidate(&self) {
+        let _g = self.lock.lock();
+        // SAFETY: `_g` holds `self.lock`, serializing all writers of `self.seq`
+        unsafe { self.seq.invalidate() };
     }
 
     /// A locking read: no writer, nor another locking reader, while

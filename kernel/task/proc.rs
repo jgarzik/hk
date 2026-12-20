@@ -228,25 +228,41 @@ pub fn sys_wait4(
         .cloned()
         .ok_or(KernelError::NoChild)?;
     let wq = &sig.wait_chldexit;
+    enum Wait4Hit {
+        None,
+        Report {
+            pid: i64,
+            status: i32,
+            utime: u64,
+            stime: u64,
+        },
+    }
     let w = core::pin::pin!(WaitEntry::new());
-    let result = loop {
+    let hit = loop {
         wq.prepare_to_wait(w.as_ref(), SleepState::Interruptible);
 
         // A tracee's ptrace stop: (code << 8) | 0x7f (Linux
         // wait_task_stopped)
         if let Some((tid, code, (utime, stime))) = super::exit::wait_traced(current_pid, pid, false)
         {
-            let st = ((code as i32) << 8) | 0x7f;
-            let r = put_status(wstatus, st).and_then(|()| put_times(rusage, utime, stime));
-            break r.map(|()| tid as i64);
+            break Ok(Wait4Hit::Report {
+                pid: tid as i64,
+                status: ((code as i32) << 8) | 0x7f,
+                utime,
+                stime,
+            });
         }
         if let Some((child_pid, wait_status, utime, stime)) =
             super::exit::reap_zombie_child_times(current_pid, pid, options)
         {
             // The zombie holds the Linux wait status word; the child's
             // and its children's CPU time (Linux getrusage(RUSAGE_BOTH))
-            let r = put_status(wstatus, wait_status).and_then(|()| put_times(rusage, utime, stime));
-            break r.map(|()| child_pid as i64);
+            break Ok(Wait4Hit::Report {
+                pid: child_pid as i64,
+                status: wait_status,
+                utime,
+                stime,
+            });
         }
         // A group stop (WUNTRACED): (sig << 8) | 0x7f; a continue
         // (WCONTINUED): 0xffff; the child's CPU time either way (Linux
@@ -255,12 +271,16 @@ pub fn sys_wait4(
         if let Some((tid, r, _, (utime, stime))) =
             super::exit::wait_jobctl(current_pid, pid, options)
         {
-            let st = match r {
+            let status = match r {
                 super::exit::JobReport::Stopped(code) => ((code as i32) << 8) | 0x7f,
                 super::exit::JobReport::Continued => 0xffff,
             };
-            let r = put_status(wstatus, st).and_then(|()| put_times(rusage, utime, stime));
-            break r.map(|()| tid as i64);
+            break Ok(Wait4Hit::Report {
+                pid: tid as i64,
+                status,
+                utime,
+                stime,
+            });
         }
 
         // No zombie child found - check if we have any children at all
@@ -272,7 +292,7 @@ pub fn sys_wait4(
 
         // If WNOHANG, return 0 (no child ready)
         if options & WNOHANG != 0 {
-            break Ok(0);
+            break Ok(Wait4Hit::None);
         }
 
         if signal_pending() {
@@ -280,8 +300,21 @@ pub fn sys_wait4(
         }
         schedule();
     };
+    // Finish wait (back to Running & unqueued) BEFORE faulting usercopy.
     wq.finish_wait(w.as_ref());
-    result
+    match hit? {
+        Wait4Hit::None => Ok(0),
+        Wait4Hit::Report {
+            pid,
+            status,
+            utime,
+            stime,
+        } => {
+            put_status(wstatus, status)?;
+            put_times(rusage, utime, stime)?;
+            Ok(pid)
+        }
+    }
 }
 
 /// Store wait4's status word, if asked for
@@ -409,7 +442,7 @@ pub fn sys_waitid(
         }
         P_PIDFD => {
             // id is a file descriptor - get the PID from the pidfd
-            let file = crate::fs::io::fget(id as i32)?;
+            let file = crate::fs::io::fget(super::Fd::from_raw(id as i32))?;
             // not a pidfd: EBADF
             let pid = crate::task::pidfd::get_pidfd_pid(&file).ok_or(KernelError::BadFd)?;
             nohang |= file.get_flags() & crate::fs::file::flags::O_NONBLOCK != 0;
@@ -444,8 +477,7 @@ pub fn sys_waitid(
             super::exit::wait_traced(current_pid, wait_pid, wnowait)
         {
             let info = chld_info(si_code::CLD_TRAPPED, tid as i32, code as i32);
-            let r = put_times(rusage, utime, stime).and_then(|()| put_waitid_info(infop, &info));
-            break r.map(|()| 0);
+            break Ok(Some((info, utime, stime)));
         }
 
         // Reap a zombie child (with WNOWAIT, only report it); only for
@@ -466,8 +498,7 @@ pub fn sys_waitid(
                 (si_code::CLD_KILLED, termsig)
             };
             let info = chld_info(code, child_pid as i32, status);
-            let r = put_times(rusage, utime, stime).and_then(|()| put_waitid_info(infop, &info));
-            break r.map(|()| 0);
+            break Ok(Some((info, utime, stime)));
         }
         // A group stop (CLD_STOPPED, its signal) or continue
         // (CLD_CONTINUED, SIGCONT) with the child's uid, and its CPU
@@ -490,8 +521,7 @@ pub fn sys_waitid(
                 stime: 0,
             };
             let info = crate::signal::SigInfo::new(crate::signal::SIGCHLD, code, fields);
-            let r = put_times(rusage, utime, stime).and_then(|()| put_waitid_info(infop, &info));
-            break r.map(|()| 0);
+            break Ok(Some((info, utime, stime)));
         }
 
         // No zombie child found - check if we have any children at all
@@ -504,13 +534,7 @@ pub fn sys_waitid(
         // If WNOHANG, return 0 with a zeroed siginfo (si_pid 0: no
         // child); EAGAIN for a non-blocking pidfd without WNOHANG
         if nohang {
-            if let Err(e) = put_waitid_info(infop, &SigInfo::default()) {
-                break Err(e);
-            }
-            if options & WNOHANG == 0 {
-                break Err(KernelError::WouldBlock);
-            }
-            break Ok(0);
+            break Ok(None);
         }
 
         if signal_pending() {
@@ -518,8 +542,22 @@ pub fn sys_waitid(
         }
         schedule();
     };
+    // Finish wait (back to Running & unqueued) BEFORE faulting usercopy.
     wq.finish_wait(w.as_ref());
-    result
+    match result? {
+        Some((info, utime, stime)) => {
+            put_times(rusage, utime, stime)?;
+            put_waitid_info(infop, &info)?;
+            Ok(0)
+        }
+        None => {
+            put_waitid_info(infop, &SigInfo::default())?;
+            if options & WNOHANG == 0 {
+                return Err(KernelError::WouldBlock);
+            }
+            Ok(0)
+        }
+    }
 }
 
 /// sys_set_tid_address - Set pointer for thread ID clearing on exit

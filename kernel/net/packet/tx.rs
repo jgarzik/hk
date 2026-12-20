@@ -179,19 +179,16 @@ pub fn tpacket_snd(s: &PacketSock, m: &SendMsg<'_>, flags: i32) -> Result<usize,
     let mut len_sum: usize = 0;
     // Frames that added no bytes: skipped ones, empty ones
     let mut empty = 0;
-    s.tx_done.store(0, Ordering::Release);
     loop {
         let Some(head) = s.tx_current(&ring, TP_STATUS_SEND_REQUEST) else {
             if need_wait && s.tx_pending.load(Ordering::Acquire) != 0 {
                 // Linux wait_for_completion_interruptible_timeout on
-                // po->skb_completion
-                let consume = || {
-                    s.tx_done
-                        .try_update(Ordering::AcqRel, Ordering::Acquire, |d| d.checked_sub(1))
-                        .is_ok()
-                        || s.tx_pending.load(Ordering::Acquire) == 0
-                };
-                match crate::net::sock::wait_on(&s.tx_wq, timeo, consume) {
+                // po->skb_completion: wait until all in-flight frames
+                // finish (`TxDone::drop` wakes `tx_wq` when `tx_pending`
+                // reaches 0).
+                match crate::net::sock::wait_on(&s.tx_wq, timeo, || {
+                    s.tx_pending.load(Ordering::Acquire) == 0
+                }) {
                     Ok(left) => timeo = left,
                     Err(KernelError::WouldBlock) => return Err(KernelError::TimedOut),
                     Err(_) => return Err(KernelError::RestartSys),
@@ -317,7 +314,6 @@ impl Drop for TxDone {
             left
         };
         if left == 0 {
-            s.tx_done.fetch_add(1, Ordering::AcqRel);
             s.tx_wq.wake_all();
         }
     }

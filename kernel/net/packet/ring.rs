@@ -646,7 +646,8 @@ pub fn mmap_hold(s: &PacketSock, len: u64) -> Result<Option<VmHold>, KernelError
 /// transmit ring's (Linux packet_mmap)
 pub fn map_page(s: &PacketSock, idx: u64) -> Option<u64> {
     let mut idx = idx;
-    if let Some(r) = s.rx.lock().ring.clone() {
+    let rx = s.rx.lock().ring.clone();
+    if let Some(r) = rx {
         if idx < r.pg.pages() as u64 {
             return r.pg.map_page(idx);
         }

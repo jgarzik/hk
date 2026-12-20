@@ -301,8 +301,15 @@ impl NetNamespace {
     }
 
     /// List `ns`, in the namespace tree with `nodes`, and give it its
-    /// loopback device `lo`
+    /// loopback device `lo`. Register `lo` and publish `ns.loopback` BEFORE
+    /// inserting `ns` into `NET_NAMESPACE_LIST` / `NS_TREE` so concurrent
+    /// walkers never observe a namespace without its loopback device.
     fn attach(ns: Arc<Self>, lo: Arc<NetDevice>, nodes: super::tree::Nodes) -> NetRef {
+        // Loopback device: ifindex 1, down and without addresses until
+        // brought up (then 127.0.0.1/8, like Linux); namespace not yet visible.
+        let _ = ns.register_device_inner(Arc::clone(&lo), 0);
+        *ns.loopback.write() = Some(lo);
+
         let ns = NetRef::first(ns);
         // Linux setup_net: ns_tree_add_raw and list_add_tail_rcu under
         // net_rwsem (write); `cleanup_net` unlists it
@@ -310,11 +317,6 @@ impl NetNamespace {
         super::tree::add(&super::NsRef::Net(ns.clone()), nodes);
         l.push(Arc::downgrade(ns.passive()));
         drop(l);
-
-        // Loopback device: ifindex 1, down and without addresses until
-        // brought up (then 127.0.0.1/8, like Linux)
-        ns.passive().register_device(Arc::clone(&lo));
-        *ns.loopback.write() = Some(lo);
 
         ns
     }
@@ -402,13 +404,15 @@ impl NetNamespace {
 
     /// Register a network device in this namespace: assign the next
     /// ifindex and set the device's netns (Linux register_netdevice:
-    /// RTNL held, or the namespace not yet listed); readers see it at
-    /// once (list_add_tail_rcu)
-    /// Register a network device in this namespace, honoring an optional
-    /// requested `want_idx` (`0` = allocate next unused in `1..=i32::MAX`;
-    /// non-zero returns `-EINVAL` if `> i32::MAX` or `-EBUSY` if already in
-    /// use, matching Linux `register_netdevice`).
-    pub fn register_device_at(
+    /// Allocate the next ifindex (called under RTNL or before `ns` is published).
+    fn next_ifindex_raw(&self) -> u32 {
+        let raw = self.next_ifindex.load(Ordering::Relaxed);
+        self.next_ifindex
+            .store(raw.wrapping_add(1), Ordering::Relaxed);
+        raw
+    }
+
+    fn register_device_inner(
         self: &Arc<Self>,
         dev: Arc<NetDevice>,
         want_idx: u32,
@@ -423,7 +427,7 @@ impl NetNamespace {
             want_idx
         } else {
             loop {
-                let raw = self.next_ifindex.fetch_add(1, Ordering::Relaxed);
+                let raw = self.next_ifindex_raw();
                 let candidate = raw & (i32::MAX as u32);
                 if candidate > 0 && self.dev_get_by_index(candidate).is_none() {
                     break candidate;
@@ -435,7 +439,7 @@ impl NetNamespace {
         // Linux inetdev_init from the NETDEV_REGISTER notifier
         dev.in_dev().init(self, &dev.name());
         crate::net::inet::netconf::notify_new(self, &dev);
-        self.list_device(dev.clone());
+        self.list_device_inner(dev.clone());
         // NETDEV_REGISTER: rules naming it take its index (Linux
         // fib_rules_event's attach_rules)
         self.fib.rules.attach(&dev);
@@ -446,18 +450,35 @@ impl NetNamespace {
         Ok(())
     }
 
-    pub fn register_device(self: &Arc<Self>, dev: Arc<NetDevice>) {
-        let _ = self.register_device_at(dev, 0);
+    /// Register a network device in this namespace under RTNL, honoring an
+    /// optional requested `want_idx` (`0` = allocate next unused in
+    /// `1..=i32::MAX`; non-zero returns `-EINVAL` if `> i32::MAX` or `-EBUSY`
+    /// if already in use, matching Linux `register_netdevice`).
+    pub fn register_device_at(
+        self: &Arc<Self>,
+        _rtnl: &crate::net::rtnl::RtnlGuard,
+        dev: Arc<NetDevice>,
+        want_idx: u32,
+    ) -> Result<(), KernelError> {
+        self.register_device_inner(dev, want_idx)
+    }
+
+    pub fn register_device(
+        self: &Arc<Self>,
+        rtnl: &crate::net::rtnl::RtnlGuard,
+        dev: Arc<NetDevice>,
+    ) {
+        let _ = self.register_device_at(rtnl, dev, 0);
     }
 
     /// Reserve `prefer` ifindex in this namespace if free, otherwise allocate
     /// the next unused ifindex in `1..=i32::MAX` (Linux `dev_index_reserve`).
-    pub fn alloc_ifindex_prefer(&self, prefer: u32) -> u32 {
+    pub fn alloc_ifindex_prefer(&self, _rtnl: &crate::net::rtnl::RtnlGuard, prefer: u32) -> u32 {
         if prefer > 0 && prefer <= i32::MAX as u32 && self.dev_get_by_index(prefer).is_none() {
             return prefer;
         }
         loop {
-            let raw = self.next_ifindex.fetch_add(1, Ordering::Relaxed);
+            let raw = self.next_ifindex_raw();
             let idx = raw & (i32::MAX as u32);
             if idx > 0 && self.dev_get_by_index(idx).is_none() {
                 return idx;
@@ -465,12 +486,16 @@ impl NetNamespace {
         }
     }
 
-    /// Link a device, its ifindex set, into this namespace's device list
-    /// (Linux list_netdevice; RTNL held, or the namespace not yet listed)
-    pub fn list_device(&self, dev: Arc<NetDevice>) {
+    fn list_device_inner(&self, dev: Arc<NetDevice>) {
         let idx = dev.ifindex();
         self.devices.insert_before(dev, |d| d.ifindex() > idx);
         self.dev_base_seq_inc();
+    }
+
+    /// Link a device, its ifindex set, into this namespace's device list
+    /// (Linux list_netdevice; RTNL held)
+    pub fn list_device(&self, _rtnl: &crate::net::rtnl::RtnlGuard, dev: Arc<NetDevice>) {
+        self.list_device_inner(dev);
     }
 
     /// Linux dev_base_seq_inc: 0 would mean "not counted"
@@ -487,7 +512,7 @@ impl NetNamespace {
     /// unlist_netdevice, then synchronize_net; RTNL held by
     /// `net::unregister_netdevice`): no lookup finds it again, and no
     /// reader still walks over it on return; its ifindex is never reused
-    pub fn unlist_device(&self, dev: &NetDevice) {
+    pub fn unlist_device(&self, _rtnl: &crate::net::rtnl::RtnlGuard, dev: &NetDevice) {
         let gone = self.devices.remove_first(|d| core::ptr::eq(d, dev));
         self.dev_base_seq_inc();
         drop(gone);
@@ -649,8 +674,9 @@ fn cleanup_net() {
         crate::net::rtnl::netns_exit(net);
         // Linux ipv4_frags_exit_net
         crate::net::inet::frag::net_exit(net);
-        // Linux loopback_net_exit
-        *net.loopback.write() = None;
+        // Linux loopback_net_exit: drop `Arc<NetDevice>` outside spinlock
+        let lo = net.loopback.write().take();
+        drop(lo);
     }
     crate::net::tcp::table::twsk_purge(&nets);
     crate::net::tcp::metrics::flush(&nets);
@@ -690,7 +716,7 @@ pub fn get_net_ns_by_pid(pid: u32) -> Result<NetRef, KernelError> {
 /// get_net_ns_by_fd): EBADF for a bad fd, EINVAL for any other file
 pub fn get_net_ns_by_fd(fd: u32) -> Result<NetRef, KernelError> {
     use crate::fs::pseudo::nsfs;
-    let file = crate::fs::io::fget(fd.cast_signed())?;
+    let file = crate::fs::io::fget(crate::task::Fd::from_raw(fd.cast_signed()))?;
     if nsfs::proc_ns_file(&file)
         && let Some(super::NsRef::Net(n)) = file.get_inode().and_then(|i| nsfs::get_proc_ns(&i))
     {

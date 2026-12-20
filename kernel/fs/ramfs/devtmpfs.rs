@@ -44,6 +44,7 @@ static INTERNAL_TYPE: FileSystemType = FileSystemType {
     mount: crate::fs::ramfs::tmpfs::tmpfs_mount,
     kill_sb: crate::fs::superblock::kill_anon_super,
     file_ops: &super::TMPFS_FILE_OPS,
+    owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
 };
@@ -67,6 +68,7 @@ pub static DEVTMPFS_TYPE: FileSystemType = FileSystemType {
     mount,
     kill_sb: crate::fs::superblock::kill_anon_super,
     file_ops: &super::TMPFS_FILE_OPS,
+    owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
 };

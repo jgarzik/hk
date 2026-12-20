@@ -20,8 +20,14 @@ use alloc::vec::Vec;
 use crate::sync::spin::RwLock;
 use crate::util::error::KernelError;
 
-/// Linux IORESOURCE_BUSY: a driver drives this range
-const BUSY: u32 = 1 << 31;
+bitflags::bitflags! {
+    /// I/O resource flags (Linux `IORESOURCE_*`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct ResourceFlags: u32 {
+        /// Linux `IORESOURCE_BUSY`: a driver drives this range.
+        const BUSY = 1 << 31;
+    }
+}
 
 /// One range (Linux struct resource: child and sibling links, so
 /// inserting and removing under the lock only relinks)
@@ -29,7 +35,7 @@ struct Resource {
     start: u64,
     end: u64,
     name: &'static str,
-    flags: u32,
+    flags: ResourceFlags,
     /// First sub-range; they are disjoint and by start
     child: Option<Box<Resource>>,
     /// Next range at this level
@@ -42,7 +48,7 @@ impl Resource {
             start: 0,
             end,
             name,
-            flags: 0,
+            flags: ResourceFlags::empty(),
             child: None,
             sibling: None,
         }
@@ -64,7 +70,7 @@ impl Resource {
             }
             if c.start <= new.end {
                 // Overlaps `c`: only a container that holds it takes it
-                if c.flags & BUSY != 0 || c.start > new.start || new.end > c.end {
+                if c.flags.contains(ResourceFlags::BUSY) || c.start > new.start || new.end > c.end {
                     return Err(new);
                 }
                 into = true;
@@ -98,7 +104,7 @@ impl Resource {
         let (mut at, mut exact) = (0, false);
         let mut cur = self.child.as_deref();
         while let Some(c) = cur {
-            if c.start == start && c.end == end && c.flags & BUSY != 0 {
+            if c.start == start && c.end == end && c.flags.contains(ResourceFlags::BUSY) {
                 exact = true;
                 break;
             }
@@ -178,7 +184,7 @@ pub fn request_region(start: u64, n: u64, name: &'static str) -> Result<(), Kern
         start,
         end: start + n - 1,
         name,
-        flags: BUSY,
+        flags: ResourceFlags::BUSY,
         child: None,
         sibling: None,
     })?;
@@ -230,7 +236,7 @@ pub fn proc_ioports(file: &crate::fs::File) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    fn res(start: u64, end: u64, flags: u32) -> Box<Resource> {
+    fn res(start: u64, end: u64, flags: ResourceFlags) -> Box<Resource> {
         Box::new(Resource {
             start,
             end,
@@ -256,15 +262,21 @@ mod tests {
     #[test]
     fn insert_and_release() {
         let mut root = Resource::root("io", 0xffff);
-        assert!(root.insert(res(0x3f8, 0x3ff, BUSY)).is_ok());
-        assert!(root.insert(res(0x3f0, 0x3f8, BUSY)).is_err());
-        assert!(root.insert(res(0x2f8, 0x2ff, BUSY)).is_ok());
-        assert!(root.insert(res(0x1000, 0x1fff, 0)).is_ok());
+        assert!(root.insert(res(0x3f8, 0x3ff, ResourceFlags::BUSY)).is_ok());
+        assert!(root.insert(res(0x3f0, 0x3f8, ResourceFlags::BUSY)).is_err());
+        assert!(root.insert(res(0x2f8, 0x2ff, ResourceFlags::BUSY)).is_ok());
+        assert!(
+            root.insert(res(0x1000, 0x1fff, ResourceFlags::empty()))
+                .is_ok()
+        );
         assert_eq!(starts(&root), [0x2f8, 0x3f8, 0x1000]);
-        assert!(root.insert(res(0x1100, 0x110f, BUSY)).is_ok());
+        assert!(
+            root.insert(res(0x1100, 0x110f, ResourceFlags::BUSY))
+                .is_ok()
+        );
         assert_eq!(starts(&root), [0x2f8, 0x3f8, 0x1000]);
         assert!(root.remove(0x3f8, 0x3ff).is_some());
-        assert!(root.insert(res(0x3f0, 0x3f8, BUSY)).is_ok());
+        assert!(root.insert(res(0x3f0, 0x3f8, ResourceFlags::BUSY)).is_ok());
         assert!(root.remove(0x1100, 0x110f).is_some());
         assert!(root.remove(0x1100, 0x110f).is_none());
     }

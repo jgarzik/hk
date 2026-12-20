@@ -20,7 +20,6 @@
 //!
 //! XSAVE/XRSTOR (standard format) are used when the CPU supports them, with
 //! XCR0 = x87 | SSE (| AVX); otherwise FXSAVE/FXRSTOR (x87 + SSE only).
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -87,15 +86,19 @@ static INIT_AREA: FpuArea = FpuArea::init();
 
 fn read_cr4() -> u64 {
     let v: u64;
+    // SAFETY: reading CR4 in ring 0 has no side effects.
     unsafe { core::arch::asm!("mov {}, cr4", out(reg) v, options(nomem, nostack)) };
     v
 }
 
 fn write_cr4(v: u64) {
+    // SAFETY: caller sets only supported FP/SIMD/XSAVE enable bits in CR4.
     unsafe { core::arch::asm!("mov cr4, {}", in(reg) v, options(nostack)) };
 }
 
 fn xsetbv(xcr0: u64) {
+    // SAFETY: CR4.OSXSAVE is enabled and `xcr0` contains only CPUID-supported
+    // feature bits.
     unsafe {
         core::arch::asm!(
             "xsetbv",
@@ -111,6 +114,8 @@ fn xsetbv(xcr0: u64) {
 /// XCR0). The BSP (`bsp == true`) also probes the features and save size
 /// used everywhere; APs must run this after the BSP did.
 pub fn init_cpu(bsp: bool) {
+    // SAFETY: clearing CR0.EM/TS and setting CR0.MP enables native x87/SSE in
+    // ring 0 during CPU initialization.
     unsafe {
         let mut cr0: u64;
         core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
@@ -153,6 +158,7 @@ pub fn init_cpu(bsp: bool) {
     } else {
         write_cr4(cr4);
     }
+    // SAFETY: x87 FPU is enabled above; `fninit` resets x87 control/tag state.
     unsafe { core::arch::asm!("fninit", options(nomem, nostack)) };
     restore(&INIT_AREA);
 }
@@ -180,12 +186,14 @@ pub fn xstate_size() -> usize {
 /// Save this CPU's FP/SIMD registers into `area`
 #[inline]
 pub fn save(area: &mut FpuArea) {
+    // SAFETY: `FpuArea` is 64-byte aligned and uniquely borrowed via `&mut`.
     unsafe { save_raw(area) }
 }
 
 /// Load the FP/SIMD registers from `area` (a kernel-produced or validated image)
 #[inline]
 pub fn restore(area: &FpuArea) {
+    // SAFETY: `FpuArea` is 64-byte aligned and contains a valid FP/SIMD image.
     unsafe { restore_raw(area) }
 }
 
@@ -196,6 +204,8 @@ pub fn restore(area: &FpuArea) {
 #[inline]
 pub unsafe fn save_raw(area: *mut FpuArea) {
     let p = area.cast::<u8>();
+    // SAFETY: caller guarantees `area` is writable for `size_of::<FpuArea>()`
+    // bytes and 64-byte aligned; XSAVE/FXSAVE support was configured in `init_cpu`.
     unsafe {
         if use_xsave() {
             // XSAVE writes only XSTATE_BV of the header: XCOMP_BV and the
@@ -222,6 +232,8 @@ pub unsafe fn save_raw(area: *mut FpuArea) {
 #[inline]
 pub unsafe fn restore_raw(area: *const FpuArea) {
     let p = area.cast::<u8>();
+    // SAFETY: caller guarantees `area` points to a valid, 64-byte-aligned
+    // FP/SIMD image compatible with the active XSAVE/FXSAVE mode.
     unsafe {
         if use_xsave() {
             core::arch::asm!(

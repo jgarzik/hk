@@ -299,6 +299,9 @@ impl FileOps for DebugfsFops {
         if rw.nowait() {
             return Err(KernelError::OperationNotSupported);
         }
+        if from.is_empty() {
+            return Ok(0);
+        }
         let f = fops(file).ok_or(KernelError::IsDirectory)?;
         let mut pos = at.unwrap_or_else(|| file.get_pos());
         let n = f.write(from, &mut pos)?;
@@ -493,6 +496,7 @@ pub static DEBUGFS_TYPE: FileSystemType = FileSystemType {
     mount,
     kill_sb,
     file_ops: &DEBUGFS_FOPS,
+    owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
 };

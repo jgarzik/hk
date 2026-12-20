@@ -166,9 +166,43 @@ struct Link {
 struct Deferred {
     link: crate::util::list::Link,
     op: opreq::OpReq,
+    /// Snapshot of the submitter's io-wq at submission time (never
+    /// re-fetched post-exec)
+    wq: Arc<iowq::IoWq>,
     /// It is itself an IOSQE_IO_DRAIN request: it runs alone, after
     /// everything before it, and before everything after it
     drain: bool,
+}
+
+/// Holds `IoRing.submit` during a submission batch and allows temporarily
+/// releasing it around blocking linked chain members (`chain_inline`) so
+/// concurrent submissions and `io-wq` workers cannot deadlock on `submit`.
+struct SubmitGuard<'a> {
+    ring: &'a IoRing,
+    guard: Option<crate::sync::MutexGuard<'a, Submit>>,
+}
+
+impl<'a> SubmitGuard<'a> {
+    fn lock(ring: &'a IoRing) -> Self {
+        Self {
+            ring,
+            guard: Some(ring.submit.lock()),
+        }
+    }
+
+    fn get(&mut self) -> &mut Submit {
+        self.guard.as_mut().expect("SubmitGuard locked")
+    }
+
+    fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        if let Some(g) = self.guard.take() {
+            self.ring.rings.set_sq_head(g.sq_head);
+            drop(g);
+        }
+        let r = f();
+        self.guard = Some(self.ring.submit.lock());
+        r
+    }
 }
 
 crate::adapter!(DeferredLink, Deferred, link);
@@ -276,14 +310,14 @@ impl IoRing {
     /// SQE is dropped (sq_dropped) and ends the batch; so does an SQE
     /// that fails before it runs, counted.
     fn submit(self: &Arc<Self>, nr: u32) -> u32 {
-        let mut s = self.submit.lock();
-        let ready = self.rings.sq_tail().wrapping_sub(s.sq_head);
+        let mut sg = SubmitGuard::lock(self);
+        let ready = self.rings.sq_tail().wrapping_sub(sg.get().sq_head);
         let n = nr.min(ready.min(self.rings.sq_entries()));
         let mut link = Link::default();
         let mut done = 0;
         for _ in 0..n {
-            let slot = s.sq_head;
-            s.sq_head = slot.wrapping_add(1);
+            let slot = sg.get().sq_head;
+            sg.get().sq_head = slot.wrapping_add(1);
             let i = self.rings.sq_index(slot);
             if i >= self.rings.sq_entries() {
                 self.rings.inc_dropped();
@@ -291,7 +325,7 @@ impl IoRing {
             }
             let sqe = self.rings.sqe(i);
             done += 1;
-            if !self.submit_sqe(&mut s, &sqe, &mut link) {
+            if !self.submit_sqe(&mut sg, &sqe, &mut link) {
                 break;
             }
             // A batch is up to 32768 SQEs, each of which may walk the
@@ -305,11 +339,11 @@ impl IoRing {
             if l.failed {
                 self.fail_chain(&l.sqes);
             } else {
-                self.chain(&mut s, l.sqes);
+                self.chain(&mut sg, l.sqes);
             }
         }
         // The SQEs are copied: their slots are user space's again
-        self.rings.set_sq_head(s.sq_head);
+        self.rings.set_sq_head(sg.get().sq_head);
         done
     }
 
@@ -318,7 +352,12 @@ impl IoRing {
     /// batch. A chain's members are gathered and run together (`chain`);
     /// a drain, and what follows it while one is held back, waits on the
     /// defer list for the requests before it (Linux io_drain_req).
-    fn submit_sqe(self: &Arc<Self>, s: &mut Submit, raw: &IoUringSqe, link: &mut Link) -> bool {
+    fn submit_sqe(
+        self: &Arc<Self>,
+        sg: &mut SubmitGuard<'_>,
+        raw: &IoUringSqe,
+        link: &mut Link,
+    ) -> bool {
         let linked = raw.flags & (IOSQE_IO_LINK | IOSQE_IO_HARDLINK) != 0;
         // Linux io_init_req: the checks, then the opcode's prep, which
         // copies what it needs of user memory now (IORING_FEAT_SUBMIT_STABLE)
@@ -364,7 +403,7 @@ impl IoRing {
                 if l.failed {
                     self.fail_chain(&l.sqes);
                 } else {
-                    self.chain(s, l.sqes);
+                    self.chain(sg, l.sqes);
                 }
                 // The batch ends at a failed SQE (Linux: the chain's
                 // last member failed its init)
@@ -374,10 +413,10 @@ impl IoRing {
         }
         let sqe = &mut sqe;
         let drain = sqe.flags & IOSQE_IO_DRAIN != 0;
-        if (drain || !self.defer.lock().is_empty()) && self.defer_sqe(s, sqe, drain) {
+        if (drain || !self.defer.lock().is_empty()) && self.defer_sqe(sg.get(), sqe, drain) {
             return true;
         }
-        if let Some(res) = self.issue(s, sqe) {
+        if let Some(res) = self.issue(sg.get(), sqe) {
             let res = res.unwrap_or_else(KernelError::to_errno_neg);
             if sqe.flags & IOSQE_CQE_SKIP_SUCCESS == 0 || res < 0 {
                 self.post_cqe(sqe.user_data, res, 0);
@@ -435,10 +474,11 @@ impl IoRing {
     /// Run a link chain (Linux IOSQE_IO_LINK): its members in order, in a
     /// worker; with an operation that needs the submission state (the
     /// poll/timeout bookkeeping) it runs here instead
-    fn chain(self: &Arc<Self>, s: &mut Submit, mut sqes: KVec<opreq::Sqe>) {
+    fn chain(self: &Arc<Self>, sg: &mut SubmitGuard<'_>, mut sqes: KVec<opreq::Sqe>) {
         if sqes.iter().any(|q| needs_submit(q.opcode)) {
-            return self.chain_inline(s, &mut sqes);
+            return self.chain_inline(sg, &mut sqes);
         }
+        let s = sg.get();
         let mut c = match KVec::try_with_capacity(sqes.len()) {
             Ok(c) => c,
             Err(e) => return self.fail_all(&sqes, e),
@@ -462,8 +502,10 @@ impl IoRing {
         }
     }
 
-    /// A chain run in io_uring_enter, its members to their ends in order
-    fn chain_inline(self: &Arc<Self>, s: &mut Submit, sqes: &mut [opreq::Sqe]) {
+    /// A chain run in io_uring_enter, its members to their ends in order.
+    /// Releases `IoRing.submit` around blocking operations so concurrent
+    /// submitters and `io-wq` workers cannot deadlock on `submit`.
+    fn chain_inline(self: &Arc<Self>, sg: &mut SubmitGuard<'_>, sqes: &mut [opreq::Sqe]) {
         let mut failed = false;
         for q in sqes {
             crate::task::percpu::cond_resched();
@@ -473,15 +515,14 @@ impl IoRing {
                 // It arms nothing (BUGS "io_uring gaps")
                 Ok(0)
             } else if ops::how(q.opcode) == ops::How::Inline {
-                ops::issue(self, s, q).unwrap_or(Err(KernelError::InvalidArgument))
+                ops::issue(self, sg.get(), q).unwrap_or(Err(KernelError::InvalidArgument))
             } else {
                 // Anything else to its end, here (a read or write: a short
-                // one breaks the chain)
-                match self.prep(s, q) {
+                // one breaks the chain), with `IoRing.submit` dropped while
+                // blocking.
+                match self.prep(sg.get(), q) {
                     Ok(o) => {
-                        // The submission lock is held here (Linux
-                        // io_ring_submit_lock: not taken again)
-                        failed = o.run_linked(Some(&mut *s));
+                        failed = sg.unlocked(|| o.run_linked(None));
                         continue;
                     }
                     Err(e) => Err(e),
@@ -523,22 +564,33 @@ impl IoRing {
                 return false;
             }
         }
-        let o = match self.prep(s, sqe) {
+        let mut o = match self.prep(s, sqe) {
             Ok(o) => o,
             Err(e) => {
                 self.post_cqe(sqe.user_data, e.to_errno_neg(), 0);
                 return true;
             }
         };
-        // Made in the owner now: the flush may come from anywhere
-        if let Err(e) = o.tctx().io_wq() {
+        // Snapshot the submitter's io-wq and register this ring on its Tctx
+        // now so `Tctx::cancel` on exit/exec cancels this deferred entry and
+        // never dispatches it onto a post-exec io-wq.
+        let wq = match o.tctx().io_wq() {
+            Ok(wq) => wq,
+            Err(e) => {
+                self.post_cqe(sqe.user_data, e.to_errno_neg(), 0);
+                return true;
+            }
+        };
+        if let Err(e) = o.tctx().note_deferred(self) {
             self.post_cqe(sqe.user_data, e.to_errno_neg(), 0);
             return true;
         }
+        o.count_tctx();
         let user_data = sqe.user_data;
         match crate::util::kalloc::try_box(Deferred {
             link: crate::util::list::Link::new(),
             op: o,
+            wq,
             drain,
         }) {
             Ok(d) => self.defer.lock().push_back(d),
@@ -552,22 +604,49 @@ impl IoRing {
         true
     }
 
+    /// Cancel all deferred entries owned by `tctx` (called during exit/exec).
+    pub(super) fn cancel_tctx_deferred(&self, tctx: &tctx::Tctx) {
+        let mut canceled = crate::util::list::BoxList::<DeferredLink>::new();
+        {
+            let mut d = self.defer.lock();
+            let mut keep = crate::util::list::BoxList::<DeferredLink>::new();
+            while let Some(item) = d.pop_front() {
+                if core::ptr::eq(Arc::as_ptr(item.op.tctx()), tctx) {
+                    canceled.push_back(item);
+                } else {
+                    keep.push_back(item);
+                }
+            }
+            *d = keep;
+        }
+        let had = !canceled.is_empty();
+        while let Some(item) = canceled.pop_front() {
+            item.op.cancel();
+        }
+        if had {
+            self.flush_defer();
+        }
+    }
+
     /// With nothing in flight, queue what the defer list holds up to the
     /// next drain: a drain alone, else every request before the next one
-    /// (Linux io_queue_deferred)
+    /// (Linux io_queue_deferred). Increments `self.inflight` under
+    /// `self.defer.lock()` so concurrent submissions cannot bypass an
+    /// active drain.
     fn flush_defer(&self) {
         let first = {
             let mut d = self.defer.lock();
             if self.inflight.load(Ordering::Acquire) != 0 {
                 return;
             }
-            match d.pop_front() {
-                Some(f) => f,
-                None => return,
-            }
+            let Some(mut f) = d.pop_front() else {
+                return;
+            };
+            f.op.count_ring();
+            f
         };
         let drain = first.drain;
-        self.queue_deferred(first.op);
+        self.queue_deferred(first.op, first.wq);
         if drain {
             return;
         }
@@ -578,21 +657,21 @@ impl IoRing {
                 if d.iter().next().is_none_or(|f| f.drain) {
                     return;
                 }
-                d.pop_front()
+                d.pop_front().map(|mut n| {
+                    n.op.count_ring();
+                    n
+                })
             };
             if let Some(n) = next {
-                self.queue_deferred(n.op);
+                self.queue_deferred(n.op, n.wq);
             }
         }
     }
 
-    /// Queue a held-back request on its submitter's io-wq
-    fn queue_deferred(&self, mut o: opreq::OpReq) {
+    /// Queue a held-back request on its captured io-wq
+    fn queue_deferred(&self, mut o: opreq::OpReq, wq: Arc<iowq::IoWq>) {
         let unbound = o.unbound();
         o.count();
-        let Some(wq) = o.tctx().io_wq_get() else {
-            return o.cancel();
-        };
         // A failed box drops the request: its CQE is lost (no memory)
         if let Ok(w) = iowq::Work::new(iowq::WorkKind::Op(o)) {
             wq.queue(w, unbound);
@@ -619,7 +698,7 @@ impl IoRing {
             let fixed = s.files.as_ref().and_then(|f| f.get(sqe.fd as u32 as usize));
             return fixed.cloned().flatten().ok_or(KernelError::BadFd);
         }
-        crate::fs::io::fget(sqe.fd).map_err(|_| KernelError::BadFd)
+        crate::fs::io::fget(crate::task::Fd::from_raw(sqe.fd)).map_err(|_| KernelError::BadFd)
     }
 
     /// Post a CQE (Linux io_post_aux_cqe / io_req_complete_post): into
@@ -736,7 +815,7 @@ impl IoRing {
                 let slot = if fd == -1 {
                     None
                 } else {
-                    Some(reg_file(t.get(fd))?)
+                    Some(reg_file(t.get(crate::task::Fd::from_raw(fd)))?)
                 };
                 // Capacity is reserved; this cannot fail
                 let _ = files.try_push(slot);
@@ -815,7 +894,7 @@ impl IoRing {
             }
             let _ = old.try_push(gone);
             if fd != -1 {
-                match reg_file(t.get(fd)) {
+                match reg_file(t.get(crate::task::Fd::from_raw(fd))) {
                     Ok(f) => {
                         reg[offset + i] = Some(f);
                         // Linux io_file_bitmap_set
@@ -1017,7 +1096,10 @@ fn ring_sizes(entries: u32, p: &IoUringParams) -> KernelResult<(u32, u32)> {
 
 /// io_uring_setup(entries, params): a new io_uring's fd, its sizes,
 /// features and ring offsets written to `params` (Linux io_uring_setup)
-pub fn sys_io_uring_setup(entries: u32, params_ptr: UserPtr<IoUringParams>) -> KernelResult<i32> {
+pub fn sys_io_uring_setup(
+    entries: u32,
+    params_ptr: UserPtr<IoUringParams>,
+) -> KernelResult<crate::task::Fd> {
     let mut p = params_ptr.read()?;
     if p.resv.iter().any(|&r| r != 0) || p.flags & !SETUP_FLAGS != 0 {
         return Err(KernelError::InvalidArgument);
@@ -1063,19 +1145,15 @@ pub fn sys_io_uring_enter(
         }
     }
     if flags & IORING_ENTER_GETEVENTS != 0 {
+        let consume_drop = ret == 0;
         let r = wait::get_ext_arg(flags, argp, argsz).and_then(|ext| {
             if ring.iopoll {
-                ring.iopoll_check(min_complete)
+                ring.iopoll_check(min_complete, consume_drop)
             } else {
-                ring.cq_wait(min_complete, &ext)
+                ring.cq_wait(min_complete, &ext, consume_drop)
             }
         });
         if ret == 0 {
-            // Told once: the drop is reported (Linux clears
-            // IO_CHECK_CQ_DROPPED_BIT on returning EBADR)
-            if r == Err(KernelError::BadRequest) {
-                ring.dropped.store(false, Ordering::Release);
-            }
             r?;
         }
     }
@@ -1085,7 +1163,7 @@ pub fn sys_io_uring_enter(
 /// The io_uring open at `fd`: EBADF for no file, EOPNOTSUPP for another
 /// kind (Linux io_uring_ctx_get_file)
 fn ring_of(fd: u32) -> KernelResult<Arc<IoRing>> {
-    let file = crate::fs::io::fget(fd as i32)?;
+    let file = crate::fs::io::fget(crate::task::Fd::from_raw(fd as i32))?;
     get_io_uring(&file).ok_or(KernelError::OperationNotSupported)
 }
 

@@ -453,9 +453,9 @@ impl FileOps for SockFile {
         s.poll()
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         let s = sock_of(file).ok_or(KernelError::NotSocket)?;
-        sock_ioctl(&*s, file, cmd, arg)
+        sock_ioctl(&*s, file, cmd.raw(), arg)
     }
 
     fn release(&self, file: &File) -> Result<(), KernelError> {
@@ -515,7 +515,7 @@ impl FileOps for SockFile {
 }
 
 /// ioctl constants
-pub const FIONREAD: u32 = 0x541B;
+pub const FIONREAD: u32 = crate::fs::ioctl::FIONREAD.raw();
 pub const SIOCINQ: u32 = FIONREAD;
 pub const SIOCOUTQ: u32 = 0x5411;
 const FIOSETOWN: u32 = 0x8901;
@@ -668,16 +668,16 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
         if sk_is_tcp(sk) && !cap(crate::task::CAP_NET_ADMIN) {
             return Err(KernelError::NotPermitted);
         }
-        let locked = sk.flag(sf::FILTER_LOCKED);
+        let locked = sk.filter_locked();
         let f = try_arc(crate::net::filter::read_fprog(v, locked)?)?;
         let old = {
             let mut slot = sk.filter.write();
-            if sk.flag(sf::FILTER_LOCKED) {
+            if slot.locked {
                 drop(slot);
                 drop(f);
                 return Err(KernelError::NotPermitted);
             }
-            slot.replace(f)
+            slot.prog.replace(f)
         };
         drop(old);
         return Ok(());
@@ -686,10 +686,10 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
         let _ = v.int()?;
         let old = {
             let mut slot = sk.filter.write();
-            if sk.flag(sf::FILTER_LOCKED) {
+            if slot.locked {
                 return Err(KernelError::NotPermitted);
             }
-            slot.take()
+            slot.prog.take()
         };
         if old.is_none() {
             return Err(KernelError::NotFound);
@@ -703,31 +703,27 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
             if v.len != 4 {
                 return Err(KernelError::InvalidArgument);
             }
-            if sk.flag(sf::FILTER_LOCKED) {
+            if sk.filter_locked() {
                 return Err(KernelError::NotPermitted);
             }
-            let (prog, prog_type) = crate::bpf::fd::get_bpf_prog_info_from_fd(val)?;
+            let (prog, prog_type) =
+                crate::bpf::fd::get_bpf_prog_info_from_fd(crate::task::Fd::from_raw(val))?;
             if prog_type != crate::bpf::syscall::BPF_PROG_TYPE_SOCKET_FILTER {
                 return Err(KernelError::InvalidArgument);
             }
             let f = try_arc(crate::net::filter::Filter::from_ebpf(prog))?;
             let old = {
                 let mut slot = sk.filter.write();
-                if sk.flag(sf::FILTER_LOCKED) {
+                if slot.locked {
                     drop(slot);
                     drop(f);
                     return Err(KernelError::NotPermitted);
                 }
-                slot.replace(f)
+                slot.prog.replace(f)
             };
             drop(old);
         }
-        SO_LOCK_FILTER => {
-            if val == 0 && sk.flag(sf::FILTER_LOCKED) {
-                return Err(KernelError::NotPermitted);
-            }
-            sk.set_flag(sf::FILTER_LOCKED, val != 0);
-        }
+        SO_LOCK_FILTER => sk.lock_filter(val != 0)?,
         SO_DEBUG => {
             if val != 0 && !cap(crate::task::CAP_NET_ADMIN) {
                 return Err(KernelError::PermissionDenied);
@@ -792,11 +788,9 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
                 .unwrap_or(Err(KernelError::OperationNotSupported));
         }
         // One state in two units (Linux sock_set_timestamp); switching
-        // either off ends both
+        // either off ends both atomically in one `fetch_update`.
         SO_TIMESTAMP_OLD | SO_TIMESTAMPNS_OLD => {
-            let ns = opt == SO_TIMESTAMPNS_OLD;
-            sk.set_flag(sf::TIMESTAMPNS, val != 0 && ns);
-            sk.set_flag(sf::TIMESTAMP, val != 0 && !ns);
+            sk.set_timestamp_flag(opt == SO_TIMESTAMPNS_OLD, val != 0);
         }
         o => {
             let f = bool_opt(o).ok_or(KernelError::NoProtocolOption)?;
@@ -862,16 +856,16 @@ fn bindtodevice(sk: &Sock, v: OptIn) -> Result<(), KernelError> {
 }
 
 fn bind_ifindex(sk: &Sock, idx: i32) -> Result<(), KernelError> {
-    if sk.bound_dev_if() != 0 && !cap(crate::task::CAP_NET_RAW) {
-        return Err(KernelError::NotPermitted);
-    }
     if idx < 0 {
         return Err(KernelError::InvalidArgument);
     }
     if idx != 0 && sk.net.dev_get_by_index(idx as u32).is_none() {
         return Err(KernelError::NoDevice);
     }
-    sk.set_bound_dev_if(idx as u32);
+    let privileged = cap(crate::task::CAP_NET_RAW);
+    if !sk.try_set_bound_dev_if(idx as u32, privileged) {
+        return Err(KernelError::NotPermitted);
+    }
     Ok(())
 }
 
@@ -886,7 +880,7 @@ pub fn sock_get_filter(
     val: crate::uaccess::UserPtr<u8>,
     in_len: usize,
 ) -> Result<usize, KernelError> {
-    let filter = s.sk().filter.read().clone();
+    let filter = s.sk().filter_clone();
     let Some(f) = filter else {
         return Ok(0);
     };
@@ -942,7 +936,7 @@ pub fn sock_getsockopt(s: &dyn ProtoOps, opt: i32) -> Result<OptOut, KernelError
         // Linux sock_getsockopt: only with a set_peek_off
         SO_PEEK_OFF if s.has_set_peek_off() => int(sk.peek_off.load(Ordering::Relaxed)),
         SO_PEEK_OFF => Err(KernelError::OperationNotSupported),
-        SO_LOCK_FILTER => int(i32::from(sk.flag(sf::FILTER_LOCKED))),
+        SO_LOCK_FILTER => int(i32::from(sk.filter_locked())),
         SO_COOKIE => Ok(OptOut::Bytes(
             sk.ino.load(Ordering::Acquire).to_ne_bytes().to_vec(),
         )),
@@ -995,7 +989,7 @@ pub fn put_opt(
 ) -> Result<(), KernelError> {
     let b = match out {
         OptOut::Fd(fd, file) => {
-            put_opt(OptOut::Int(fd.fd()), val, lenp, len)?;
+            put_opt(OptOut::Int(fd.fd().raw()), val, lenp, len)?;
             fd.install(file);
             return Ok(());
         }

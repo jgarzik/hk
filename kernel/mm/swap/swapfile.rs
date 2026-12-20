@@ -455,14 +455,17 @@ impl SwapInfo {
         self.flags.load(Ordering::Acquire) & SWP_WRITEOK != 0
     }
 
-    /// Set or clear SWP_WRITEOK under `map` (alloc_slot checks it there)
+    /// Set or clear SWP_WRITEOK under `map` (alloc_slot checks it there).
+    /// Single writer under `SWAP_INFO.write()` + `self.map` (Rule 10).
     fn set_writeok(&self, on: bool) {
         let _m = self.map.lock();
-        if on {
-            self.flags.fetch_or(SWP_WRITEOK, Ordering::AcqRel);
+        let cur = self.flags.load(Ordering::Relaxed);
+        let next = if on {
+            cur | SWP_WRITEOK
         } else {
-            self.flags.fetch_and(!SWP_WRITEOK, Ordering::AcqRel);
-        }
+            cur & !SWP_WRITEOK
+        };
+        self.flags.store(next, Ordering::Release);
     }
 
     /// Take a free slot, its count SWAP_HAS_CACHE (Linux
@@ -516,9 +519,9 @@ impl SwapInfo {
         Some(new)
     }
 
-    /// Account `n` slots taken (or given back)
+    /// Account `n` slots taken (or given back) under `self.map` (Rule 10).
     fn used(&self, n: i64) {
-        self.inuse.fetch_add(n as u64, Ordering::Relaxed);
+        crate::sync::Sole::sole_add(&self.inuse, n as u64);
         TOTAL_SWAP_USED.fetch_add(n as u64, Ordering::Relaxed);
     }
 
@@ -816,7 +819,7 @@ fn read_header(inode: &Inode, hdr: &mut [u8]) -> Result<(), KernelError> {
     assert!(hdr.len() <= PAGE_SIZE);
     // SAFETY: a page-cache page our reference keeps allocated; `hdr`
     // is at most a page
-    unsafe { crate::mm::page::copy_from_frame_racy(hdr, phys, 0) };
+    unsafe { crate::mm::page::copy_from_frame_racy(hdr, crate::mm::PhysAddr::new(phys), 0) };
     crate::mm::filemap::put_page(phys);
     Ok(())
 }
@@ -1006,7 +1009,7 @@ pub fn sys_swapon(path: UserPtr<u8>, swap_flags: i32) -> KernelResult<()> {
         let mut t = SWAP_INFO.write();
         t.dev[swap_type as usize] = Some(si);
         t.rebuild_avail();
-        TOTAL_SWAP_PAGES.fetch_add(max - 1, Ordering::Relaxed);
+        crate::sync::Sole::sole_add(&TOTAL_SWAP_PAGES, max - 1);
     }
     ty.keep();
     drop(lock);
@@ -1035,7 +1038,7 @@ fn swapoff_find(inode: &Inode) -> Option<Arc<SwapInfo>> {
         .clone();
     si.set_writeok(false);
     tbl.rebuild_avail();
-    TOTAL_SWAP_PAGES.fetch_sub(si.max - 1, Ordering::Relaxed);
+    crate::sync::Sole::sole_add(&TOTAL_SWAP_PAGES, (si.max - 1).wrapping_neg());
     Some(si)
 }
 
@@ -1046,7 +1049,7 @@ fn reinsert_swap_info(si: &SwapInfo) {
     let mut tbl = SWAP_INFO.write();
     si.set_writeok(true);
     tbl.rebuild_avail();
-    TOTAL_SWAP_PAGES.fetch_add(si.max - 1, Ordering::Relaxed);
+    crate::sync::Sole::sole_add(&TOTAL_SWAP_PAGES, si.max - 1);
 }
 
 /// swapoff(2): bring every page of a swap area back into memory and

@@ -37,7 +37,7 @@ pub fn sys_chdir(path_ptr: UserPtr<u8>) -> KernelResult<()> {
 }
 
 /// sys_fchdir - change working directory via file descriptor
-pub fn sys_fchdir(fd: i32) -> KernelResult<()> {
+pub fn sys_fchdir(fd: crate::task::Fd) -> KernelResult<()> {
     let file = fget_raw(fd)?;
     may_chdir(&file.dentry)?;
     if let Some(fs) = current_fs()

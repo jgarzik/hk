@@ -299,12 +299,8 @@ impl Inet {
         match opt {
             // Linux do_ip_setsockopt: at most 40 bytes, ip_options_get
             IP_OPTIONS => {
-                if v.len > crate::net::inet::options::MAX_OPTLEN {
-                    return Err(KernelError::InvalidArgument);
-                }
-                let user = v.bytes(crate::net::inet::options::MAX_OPTLEN)?;
-                let o = options_get(&sk.net, &user)?;
-                *self.opt.lock() = Some(o);
+                let o = parse_ip_options(&sk.net, v)?;
+                self.set_options(Some(o));
             }
             // Linux do_ip_setsockopt: turning it on needs CAP_NET_RAW or
             // CAP_NET_ADMIN
@@ -322,11 +318,16 @@ impl Inet {
             IP_HDRINCL if sk.stype != SOCK_RAW => return Err(KernelError::NoProtocolOption),
             IP_HDRINCL => self.set_hdrincl(v.int_or_byte()? != 0),
             IP_TOS => {
-                let mut t = v.int_or_byte()? as u8;
-                if sk.stype == SOCK_STREAM {
+                let raw = v.int_or_byte()? as u8;
+                // Serialize `self.tos` and `sk.priority` under leaf `self.addr`
+                // so concurrent IP_TOS calls cannot leave them out of sync.
+                let _g = self.addr.lock();
+                let t = if sk.stype == SOCK_STREAM {
                     // ECN bits belong to TCP
-                    t = (t & !3) | (self.tos() & 3);
-                }
+                    (raw & !3) | (self.tos() & 3)
+                } else {
+                    raw
+                };
                 // Linux __ip_sock_set_tos
                 if self.tos.swap(t, Ordering::AcqRel) != t {
                     sk.priority.store(rt_tos2priority(t), Ordering::Release);
@@ -514,6 +515,19 @@ pub fn sin_parse(a: &[u8], unspec_ok: bool) -> Result<(Ipv4Addr, u16), KernelErr
     let port = u16::from_be_bytes([a[2], a[3]]);
     let addr = Ipv4Addr::from_be_bytes([a[4], a[5], a[6], a[7]]);
     Ok((addr, port))
+}
+
+/// Parse user-supplied `IP_OPTIONS` bytes (Linux `ip_options_get_from_user`)
+/// without holding a socket lock so usercopy stays outside spin/socket locks.
+pub fn parse_ip_options(
+    net: &crate::net::NetNamespace,
+    v: OptIn,
+) -> Result<crate::net::inet::options::IpOptions, KernelError> {
+    if v.len > crate::net::inet::options::MAX_OPTLEN {
+        return Err(KernelError::InvalidArgument);
+    }
+    let user = v.bytes(crate::net::inet::options::MAX_OPTLEN)?;
+    options_get(net, &user)
 }
 
 /// A sender's options from `user` bytes in `net` (Linux

@@ -34,6 +34,7 @@ use core::ops::{Deref, DerefMut};
 use core::pin::{Pin, pin};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use super::lockdep::{self, Class};
 use super::sched::{
     WakeQ, can_sleep, current_owner, schedule, set_current_state, signal_pending_state, waiter_ref,
     waiter_task,
@@ -96,6 +97,12 @@ impl Waiter {
 
 type WaitList = List<WaiterAdapter>;
 
+/// Construct `Mutex`'s internal leaf wait-list spinlock with its own
+/// dedicated lockdep class (never colliding with the owning `Mutex`'s class).
+const fn new_wait() -> spin::Mutex<WaitList> {
+    spin::Mutex::new(List::new())
+}
+
 /// Sleeping mutual-exclusion lock
 ///
 /// # Invariants
@@ -106,6 +113,7 @@ type WaitList = List<WaiterAdapter>;
 /// only then; both change under the wait lock, `HANDOFF` also by the
 /// first waiter's CAS.
 pub struct Mutex<T> {
+    class: Class,
     owner: AtomicU64,
     wait: spin::Mutex<WaitList>,
     data: UnsafeCell<T>,
@@ -126,13 +134,23 @@ fn me() -> u64 {
 }
 
 impl<T> Mutex<T> {
-    /// New unlocked mutex; its wait lock's lockdep class is the
-    /// caller's location
+    /// New unlocked mutex; its lockdep class is the caller's location.
     #[track_caller]
     pub const fn new(v: T) -> Self {
         Self {
+            class: Class::caller(),
             owner: AtomicU64::new(0),
-            wait: spin::Mutex::new(List::new()),
+            wait: new_wait(),
+            data: UnsafeCell::new(v),
+        }
+    }
+
+    /// New unlocked mutex with an explicit lockdep class (`.ko` FFI).
+    pub const fn new_with_class(v: T, class: Class) -> Self {
+        Self {
+            class,
+            owner: AtomicU64::new(0),
+            wait: new_wait(),
             data: UnsafeCell::new(v),
         }
     }
@@ -148,10 +166,15 @@ impl<T> Mutex<T> {
         // SAFETY: `p` is valid for writes and unshared (caller contract).
         // `UnsafeCell::raw_get` avoids creating any reference to uninitialized `T`.
         unsafe {
+            (&raw mut (*p).class).write(Class::caller());
             (&raw mut (*p).owner).write(AtomicU64::new(0));
-            (&raw mut (*p).wait).write(spin::Mutex::new(List::new()));
+            (&raw mut (*p).wait).write(new_wait());
             init_data(UnsafeCell::raw_get(&raw const (*p).data));
         }
+    }
+
+    fn addr(&self) -> usize {
+        core::ptr::from_ref(self).cast::<u8>() as usize
     }
 
     /// The data, through exclusive access (no lock needed)
@@ -240,7 +263,7 @@ impl<T> Mutex<T> {
     /// Acquire without a guard (pair with `unlock_raw`)
     #[track_caller]
     pub fn lock_raw(&self) {
-        let r = self.lock_wait(SleepState::Uninterruptible);
+        let r = self.lock_wait(SleepState::Uninterruptible, 0);
         debug_assert!(r.is_ok());
     }
 
@@ -248,29 +271,35 @@ impl<T> Mutex<T> {
     /// contended (pair with `unlock_raw`; Linux mutex_lock_interruptible)
     #[track_caller]
     pub fn lock_raw_interruptible(&self) -> Result<(), KernelError> {
-        self.lock_wait(SleepState::Interruptible)
+        self.lock_wait(SleepState::Interruptible, 0)
     }
 
     /// Acquire, sleeping in `state` while contended (Linux
     /// __mutex_lock_common): EINTR if that sleep ends on a signal
     #[track_caller]
-    fn lock_wait(&self, state: SleepState) -> Result<(), KernelError> {
+    fn lock_wait(&self, state: SleepState, subclass: u8) -> Result<(), KernelError> {
         might_sleep();
+        let at = core::panic::Location::caller();
+        lockdep::sleep_check(self.addr(), self.class, subclass, at);
         let me = me();
         debug_assert!(
             me == NO_TASK || owner_of(self.owner.load(Ordering::Relaxed)) != me,
             "recursive mutex lock"
         );
-        if self.trylock(me) {
-            return Ok(());
-        }
-        if !can_sleep() {
+        let r = if self.trylock(me) {
+            Ok(())
+        } else if !can_sleep() {
             while !self.trylock(me) {
                 core::hint::spin_loop();
             }
-            return Ok(());
+            Ok(())
+        } else {
+            self.lock_slow(me, state)
+        };
+        if r.is_ok() {
+            lockdep::sleep_push(self.addr(), self.class, subclass, at);
         }
-        self.lock_slow(me, state)
+        r
     }
 
     /// Queue and sleep until the lock is taken or handed over, or a
@@ -283,20 +312,21 @@ impl<T> Mutex<T> {
         }
         self.add_waiter(&mut list, w.as_ref());
         set_current_state(state);
-        let r = loop {
-            if self.trylock(me) {
-                break Ok(());
-            }
-            if signal_pending_state(state) {
-                break Err(KernelError::Interrupted);
-            }
-            drop(list);
-            schedule();
-            list = self.wait.lock();
-            set_current_state(state);
-            let first = list.front() == Some(&raw const *w);
-            if self.trylock_common(me, first) {
-                break Ok(());
+        let r = if self.trylock(me) {
+            Ok(())
+        } else {
+            loop {
+                if signal_pending_state(state) {
+                    break Err(KernelError::Interrupted);
+                }
+                drop(list);
+                schedule();
+                list = self.wait.lock();
+                set_current_state(state);
+                let first = list.front() == Some(&raw const *w);
+                if self.trylock_common(me, first) {
+                    break Ok(());
+                }
             }
         };
         set_current_state(SleepState::Running);
@@ -309,6 +339,7 @@ impl<T> Mutex<T> {
     /// # Safety
     /// The caller must hold the lock.
     pub unsafe fn unlock_raw(&self) {
+        lockdep::sleep_release(self.addr());
         self.unlock_as(me());
     }
 
@@ -378,11 +409,23 @@ impl<T> Mutex<T> {
         }
     }
 
+    /// Acquire with an explicit lockdep nesting subclass (Linux
+    /// `mutex_lock_nested`).
+    #[track_caller]
+    pub fn lock_nested(&self, subclass: u8) -> MutexGuard<'_, T> {
+        let r = self.lock_wait(SleepState::Uninterruptible, subclass);
+        debug_assert!(r.is_ok());
+        MutexGuard {
+            m: self,
+            _not_send: PhantomData,
+        }
+    }
+
     /// Acquire, or give up with EINTR if a signal is pending while
     /// contended (Linux mutex_lock_interruptible)
     #[track_caller]
     pub fn lock_interruptible(&self) -> Result<MutexGuard<'_, T>, KernelError> {
-        self.lock_wait(SleepState::Interruptible)?;
+        self.lock_wait(SleepState::Interruptible, 0)?;
         Ok(MutexGuard {
             m: self,
             _not_send: PhantomData,
@@ -393,7 +436,7 @@ impl<T> Mutex<T> {
     /// contended (Linux mutex_lock_killable)
     #[track_caller]
     pub fn lock_killable(&self) -> Result<MutexGuard<'_, T>, KernelError> {
-        self.lock_wait(SleepState::Killable)?;
+        self.lock_wait(SleepState::Killable, 0)?;
         Ok(MutexGuard {
             m: self,
             _not_send: PhantomData,
@@ -401,10 +444,14 @@ impl<T> Mutex<T> {
     }
 
     /// Acquire if free, without sleeping (Linux mutex_trylock)
+    #[track_caller]
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
-        self.trylock(me()).then(|| MutexGuard {
-            m: self,
-            _not_send: PhantomData,
+        self.trylock(me()).then(|| {
+            lockdep::sleep_push(self.addr(), self.class, 0, core::panic::Location::caller());
+            MutexGuard {
+                m: self,
+                _not_send: PhantomData,
+            }
         })
     }
 }

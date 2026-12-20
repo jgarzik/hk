@@ -581,7 +581,8 @@ fn pl011_irq(_irq: u32) -> IrqReturn {
         let dcd_lost = UART.uart.locked_dcd(|dcd_en| {
             UART.write_reg(regs::ICR, int::DCD);
             let now = UART.read_reg(regs::FR) & fr::DCD != 0;
-            let prev = UART.old_dcd.swap(now, Ordering::Relaxed);
+            let prev = UART.old_dcd.load(Ordering::Relaxed);
+            UART.old_dcd.store(now, Ordering::Relaxed);
             dcd_en && prev && !now
         });
         if dcd_lost {

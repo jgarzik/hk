@@ -22,13 +22,13 @@ pub fn sys_sync() -> KernelResult<()> {
 pub const LLONG_MAX: u64 = i64::MAX as u64;
 
 /// fsync(2) (Linux do_fsync: vfs_fsync with datasync 0)
-pub fn sys_fsync(fd: i32) -> KernelResult<()> {
+pub fn sys_fsync(fd: crate::task::Fd) -> KernelResult<()> {
     vfs_fsync(&*fget(fd)?, false)
 }
 
 /// fdatasync(2) (Linux do_fsync: vfs_fsync with datasync 1): the data
 /// and only the metadata needed to read it back
-pub fn sys_fdatasync(fd: i32) -> KernelResult<()> {
+pub fn sys_fdatasync(fd: crate::task::Fd) -> KernelResult<()> {
     vfs_fsync(&*fget(fd)?, true)
 }
 
@@ -54,7 +54,7 @@ pub fn vfs_fsync(file: &crate::fs::file::File, datasync: bool) -> KernelResult<(
 /// its dirty inodes, then its device's cache; a write error is EIO, as
 /// is a writeback error of the filesystem since this file last looked,
 /// once (Linux s_wb_err against f_sb_err)
-pub fn sys_syncfs(fd: i32) -> KernelResult<()> {
+pub fn sys_syncfs(fd: crate::task::Fd) -> KernelResult<()> {
     let file = fget(fd)?;
     let Some(inode) = file.get_inode() else {
         return Ok(());
@@ -117,7 +117,12 @@ fn page_range(offset: u64, nbytes: u64) -> (u64, u64) {
 /// writeback error of the file's mapping since it last looked, once
 /// (Linux file_fdatawait_range). No metadata and no disk flush, as on
 /// Linux.
-pub fn sys_sync_file_range(fd: i32, offset: i64, nbytes: i64, flags: u32) -> KernelResult<()> {
+pub fn sys_sync_file_range(
+    fd: crate::task::Fd,
+    offset: i64,
+    nbytes: i64,
+    flags: u32,
+) -> KernelResult<()> {
     let all = SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER;
     if flags & !all != 0 || offset < 0 || nbytes < 0 || offset.checked_add(nbytes).is_none() {
         return Err(KernelError::InvalidArgument);
@@ -169,7 +174,7 @@ fn willneed(inode: &Inode, first: u64, last: u64) {
 /// the cache, DONTNEED writes back and drops its whole pages that no one
 /// maps; the access-pattern hints are accepted (hk has no readahead
 /// window to tune). A pipe is ESPIPE.
-pub fn sys_fadvise64(fd: i32, offset: i64, len: i64, advice: i32) -> KernelResult<()> {
+pub fn sys_fadvise64(fd: crate::task::Fd, offset: i64, len: i64, advice: i32) -> KernelResult<()> {
     let file = fget(fd)?;
     let inode = file.get_inode();
     if inode.as_ref().is_none_or(|i| i.mode().is_fifo()) {
@@ -205,7 +210,7 @@ pub fn sys_fadvise64(fd: i32, offset: i64, len: i64, advice: i32) -> KernelResul
 
 /// readahead(2) (Linux ksys_readahead): a regular file or block device
 /// open for reading; reads the range into the cache (WILLNEED)
-pub fn sys_readahead(fd: i32, offset: i64, count: usize) -> KernelResult<()> {
+pub fn sys_readahead(fd: crate::task::Fd, offset: i64, count: usize) -> KernelResult<()> {
     let file = fget(fd)?;
     if !file.is_readable() {
         return Err(KernelError::BadFd);

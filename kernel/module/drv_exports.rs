@@ -253,18 +253,10 @@ export_symbol!(hk_module_put);
 // ============================================================================
 
 /// Allocate a kernel IRQ-safe spinlock (`IrqSpinlock<()>`).
+/// `class_key` is a per-site lockdep class key hashed by the calling module.
 #[unsafe(no_mangle)]
-pub extern "C" fn hk_irq_lock_new(class_id: u32) -> *mut HkIrqSpinLock {
-    let l = match class_id & 7 {
-        0 => IrqSpinlock::new(()),
-        1 => IrqSpinlock::new(()),
-        2 => IrqSpinlock::new(()),
-        3 => IrqSpinlock::new(()),
-        4 => IrqSpinlock::new(()),
-        5 => IrqSpinlock::new(()),
-        6 => IrqSpinlock::new(()),
-        _ => IrqSpinlock::new(()),
-    };
+pub extern "C" fn hk_irq_lock_new(class_key: u64) -> *mut HkIrqSpinLock {
+    let l = IrqSpinlock::new_with_class((), crate::sync::lockdep::Class::from_module(class_key));
     match try_box(l) {
         Ok(b) => Box::into_raw(b).cast::<HkIrqSpinLock>(),
         Err(_) => core::ptr::null_mut(),
@@ -308,18 +300,10 @@ pub unsafe extern "C" fn hk_irq_lock_free(l: *mut HkIrqSpinLock) {
 export_symbol!(hk_irq_lock_free);
 
 /// Allocate a sleeping reader/writer semaphore (`RwSem<()>`).
+/// `class_key` is a per-site lockdep class key hashed by the calling module.
 #[unsafe(no_mangle)]
-pub extern "C" fn hk_rwsem_new(class_id: u32) -> *mut HkRwSem {
-    let r = match class_id & 7 {
-        0 => RwSem::new(()),
-        1 => RwSem::new(()),
-        2 => RwSem::new(()),
-        3 => RwSem::new(()),
-        4 => RwSem::new(()),
-        5 => RwSem::new(()),
-        6 => RwSem::new(()),
-        _ => RwSem::new(()),
-    };
+pub extern "C" fn hk_rwsem_new(class_key: u64) -> *mut HkRwSem {
+    let r = RwSem::new_with_class((), crate::sync::lockdep::Class::from_module(class_key));
     match try_box(r) {
         Ok(b) => Box::into_raw(b).cast::<HkRwSem>(),
         Err(_) => core::ptr::null_mut(),
@@ -819,6 +803,34 @@ pub unsafe extern "C" fn hk_delayed_work_cancel(
     q.cancel_delayed_work(&borrowed)
 }
 export_symbol!(hk_delayed_work_cancel);
+
+/// Cancel `dw` on `wq` (or `SYSTEM_WQ` when null) and wait for any active
+/// callback execution to finish (`cancel_delayed_work_sync`).
+///
+/// # Safety
+/// `wq` must be null or a valid `*mut HkWorkqueue`; `dw` must be valid;
+/// must be called in sleepable thread context outside `wq`'s own worker.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_delayed_work_cancel_sync(
+    wq: *mut HkWorkqueue,
+    dw: *const HkDelayedWork,
+) -> bool {
+    if dw.is_null() {
+        return false;
+    }
+    let q: &'static Workqueue = if wq.is_null() {
+        &SYSTEM_WQ
+    } else {
+        // SAFETY: caller contract.
+        unsafe { &*wq.cast::<Workqueue>() }
+    };
+    // SAFETY: borrow `Arc` without altering refcount.
+    let borrowed = core::mem::ManuallyDrop::new(unsafe {
+        Arc::from_raw(dw.cast::<IrqSpinlock<DelayedWork>>())
+    });
+    q.cancel_delayed_work_sync(&borrowed)
+}
+export_symbol!(hk_delayed_work_cancel_sync);
 
 /// Release a `DelayedWork` handle returned by `hk_delayed_work_new`.
 ///
@@ -2995,25 +3007,20 @@ impl FileOps for ModCharFileOps {
     }
 
     fn open(&self, file: &File) -> Result<(), KernelError> {
-        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-        let cdev_dyn = chardev::get_chardev(inode.rdev).ok_or(KernelError::NoDeviceOrAddress)?;
-        // Downcast via `owner_mod_cdev` — look up in our typed map or store directly.
-        // We keep a parallel typed lookup via `MOD_CHARDEVS`? Even cleaner: check
-        // `fops` doesn't need downcast if `open` uses `MOD_CHARDEVS` keyed by `DevId`!
-        let _ = cdev_dyn;
-        let cdev = MOD_CHARDEVS
-            .read()
-            .get(&inode.rdev)
-            .cloned()
+        // Bound directly by `ModCharDev::prepare_file` from the exact
+        // `CharDevice` whose module `open.rs` pinned into `file.mod_ref`
+        // (no second `MOD_CHARDEVS` lookup that could race `(major, minor)` reuse).
+        let state = file
+            .private_arc::<ModCharFile>()
             .ok_or(KernelError::NoDeviceOrAddress)?;
-        let state = try_arc(ModCharFile {
-            cdev: cdev.clone(),
-            priv_ptr: AtomicPtr::new(core::ptr::null_mut()),
-        })?;
-        file.private.call_once(|| state);
-        if let Some(open_fn) = cdev.ops.open {
+        if let Some(open_fn) = state.cdev.ops.open {
             // SAFETY: `file` is valid for the duration of `open_fn`.
-            let rc = unsafe { open_fn(cdev.ops.ctx, core::ptr::from_ref(file).cast::<HkFile>()) };
+            let rc = unsafe {
+                open_fn(
+                    state.cdev.ops.ctx,
+                    core::ptr::from_ref(file).cast::<HkFile>(),
+                )
+            };
             if rc != 0 {
                 return Err(errno_to_err(rc));
             }
@@ -3126,7 +3133,7 @@ impl FileOps for ModCharFileOps {
         }
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         let st = file
             .private_ref::<ModCharFile>()
             .ok_or(KernelError::BadFd)?;
@@ -3139,7 +3146,7 @@ impl FileOps for ModCharFileOps {
             ioctl_fn(
                 st.cdev.ops.ctx,
                 core::ptr::from_ref(file).cast::<HkFile>(),
-                cmd,
+                cmd.raw(),
                 arg,
                 &raw mut ret,
             )
@@ -3207,6 +3214,15 @@ impl CharDevice for ModCharDev {
         self.owner.clone()
     }
 
+    fn prepare_file(self: Arc<Self>, file: &File) -> Result<(), KernelError> {
+        let state = try_arc(ModCharFile {
+            cdev: self,
+            priv_ptr: AtomicPtr::new(core::ptr::null_mut()),
+        })?;
+        file.private.call_once(|| state);
+        Ok(())
+    }
+
     fn read(&self, _file: &File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {
         Err(KernelError::OperationNotSupported)
     }
@@ -3264,7 +3280,8 @@ pub unsafe extern "C" fn hk_register_chardev(
         map.insert(devt, cdev.clone());
     }
     if let Err(e) = chardev::register_chardev(devt, cdev) {
-        MOD_CHARDEVS.write().remove(&devt);
+        let removed = MOD_CHARDEVS.write().remove(&devt);
+        drop(removed);
         return e.to_errno_neg();
     }
     0
@@ -3275,7 +3292,8 @@ export_symbol!(hk_register_chardev);
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_unregister_chardev(major: u16, minor: u16) {
     let devt = DevId::new(major, minor);
-    MOD_CHARDEVS.write().remove(&devt);
+    let removed = MOD_CHARDEVS.write().remove(&devt);
+    drop(removed);
     chardev::unregister_chardev(devt);
 }
 export_symbol!(hk_unregister_chardev);

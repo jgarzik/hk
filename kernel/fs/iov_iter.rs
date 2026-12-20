@@ -250,7 +250,11 @@ impl<'a> Pieces<'a> {
 
     /// Up to `len` bytes, a piece at a time: `f(phys, off, n, done)`
     /// copies `n` bytes at `off` of frame `phys`; the bytes stepped over
-    fn step(&mut self, len: usize, f: &mut dyn FnMut(u64, usize, usize, usize)) -> usize {
+    fn step(
+        &mut self,
+        len: usize,
+        f: &mut dyn FnMut(crate::mm::PhysAddr, usize, usize, usize),
+    ) -> usize {
         let mut done = 0;
         while done < len && self.left > 0 {
             let s = self.segs[self.i];
@@ -469,7 +473,7 @@ impl<'a> IovDest<'a> {
     ) -> Result<usize, KernelError> {
         // SAFETY: the caller's contract; read only, as the frame's
         // other readers
-        let bytes: &[u8] = unsafe { crate::mm::page::frame_bytes(phys) };
+        let bytes: &[u8] = unsafe { crate::mm::page::frame_bytes(crate::mm::PhysAddr::new(phys)) };
         self.copy_to(&bytes[off..off + n])
     }
 
@@ -651,7 +655,7 @@ impl<'a> IovSource<'a> {
     /// no reference to its bytes.
     pub unsafe fn copy_to_page_nofault(&mut self, phys: u64, off: usize, n: usize) -> usize {
         // SAFETY: the caller's contract
-        let bytes = unsafe { crate::mm::page::frame_bytes(phys) };
+        let bytes = unsafe { crate::mm::page::frame_bytes(crate::mm::PhysAddr::new(phys)) };
         self.copy_from_nofault(&mut bytes[off..off + n])
     }
 

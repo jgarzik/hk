@@ -328,19 +328,19 @@ impl<F: RcuRef> FdTable<F> {
 
     /// A reference to the file at `fd` (Linux files_lookup_fd_locked)
     pub fn get(&self, fd: Fd) -> Option<F> {
-        self.fdt.fd.get(usize::try_from(fd).ok()?)
+        self.fdt.fd.get(fd.index()?)
     }
 
     /// A file is installed at `fd`
     pub fn is_valid(&self, fd: Fd) -> bool {
-        usize::try_from(fd).is_ok_and(|i| self.fdt.fd.is_some(i))
+        fd.index().is_some_and(|i| self.fdt.fd.is_some(i))
     }
 
     /// The descriptor flags of `fd`: FD_CLOEXEC or 0 (Linux
     /// get_close_on_exec)
     pub fn get_fd_flags(&self, fd: Fd) -> u32 {
-        match usize::try_from(fd) {
-            Ok(i) if i < self.max_fds() && test_bit(self.fdt.cloexec(), i) => FD_CLOEXEC,
+        match fd.index() {
+            Some(i) if i < self.max_fds() && test_bit(self.fdt.cloexec(), i) => FD_CLOEXEC,
             _ => 0,
         }
     }
@@ -348,14 +348,17 @@ impl<F: RcuRef> FdTable<F> {
     /// Set the descriptor flags of `fd` (only FD_CLOEXEC is one, Linux
     /// set_close_on_exec); false if no file is installed there
     pub fn set_fd_flags(&mut self, fd: Fd, flags: u32) -> bool {
-        if !self.is_valid(fd) {
+        let Some(i) = fd.index() else {
+            return false;
+        };
+        if !self.fdt.fd.is_some(i) {
             return false;
         }
         let (_, ce, _) = self.fdt.bits_mut();
         if flags & FD_CLOEXEC != 0 {
-            set(ce, fd as usize);
+            set(ce, i);
         } else {
-            clear(ce, fd as usize);
+            clear(ce, i);
         }
         true
     }
@@ -381,7 +384,7 @@ impl<F: RcuRef> FdTable<F> {
         }
         self.fdt.set_open(fd, flags & FD_CLOEXEC != 0);
         // fd < max_fds <= fs.nr_open <= i32::MAX
-        Ok(Slot::Fd(fd as Fd))
+        Ok(Slot::Fd(Fd::from_raw(fd as i32)))
     }
 
     /// Whether descriptor `nr` needs a bigger table (Linux expand_files'
@@ -418,7 +421,7 @@ impl<F: RcuRef> FdTable<F> {
 
     /// Put `file` in the reserved descriptor `fd` (Linux fd_install)
     pub fn install(&mut self, fd: Fd, file: F) {
-        let i = fd as usize;
+        let i = fd.index().expect("install: negative fd");
         // A kernel bug otherwise: fd is not reserved, or already holds a
         // file (Linux VFS_BUG_ON)
         assert!(self.fdt.is_open(i) && !self.fdt.fd.is_some(i));
@@ -428,7 +431,7 @@ impl<F: RcuRef> FdTable<F> {
     /// Release the reserved or closed descriptor `fd` (Linux
     /// __put_unused_fd)
     pub fn put_unused(&mut self, fd: Fd) {
-        let i = fd as usize;
+        let i = fd.index().expect("put_unused: negative fd");
         self.fdt.clear_open(i);
         self.next_fd = self.next_fd.min(i);
     }
@@ -437,7 +440,7 @@ impl<F: RcuRef> FdTable<F> {
     /// releasing the file after the unlock (Linux file_close_fd_locked);
     /// None (EBADF) if no file is installed there, a reservation too
     pub fn close_fd(&mut self, fd: Fd) -> Option<F> {
-        let i = usize::try_from(fd).ok().filter(|&i| i < self.max_fds())?;
+        let i = fd.index().filter(|&i| i < self.max_fds())?;
         let f = self.fdt.fd.replace(i, None)?;
         self.put_unused(fd);
         Some(f)
@@ -466,7 +469,7 @@ impl<F: RcuRef> FdTable<F> {
             if fd > end {
                 return None;
             }
-            if let Some(f) = self.close_fd(fd as Fd) {
+            if let Some(f) = self.close_fd(Fd::from_raw(fd as i32)) {
                 return Some((fd, f));
             }
             fd += 1;
@@ -483,7 +486,7 @@ impl<F: RcuRef> FdTable<F> {
         }
         let (_, ce, _) = self.fdt.bits_mut();
         clear(ce, fd);
-        Some((fd, self.close_fd(fd as Fd)))
+        Some((fd, self.close_fd(Fd::from_raw(fd as i32))))
     }
 
     /// Set close-on-exec on `lo..=hi`, open or not (Linux __range_cloexec)
@@ -504,7 +507,7 @@ impl<F: RcuRef> FdTable<F> {
                 return None;
             }
             if self.fdt.fd.is_some(fd) {
-                return Some(fd as Fd);
+                return Some(Fd::from_raw(fd as i32));
             }
             fd += 1;
         }
@@ -604,16 +607,16 @@ mod tests {
         let mut t = table();
         let f = Arc::new(7u32);
         for want in 0..10_000 {
-            assert_eq!(add(&mut t, 0, 0, u64::MAX, &f), Ok(want));
+            assert_eq!(add(&mut t, 0, 0, u64::MAX, &f), Ok(Fd::from_raw(want)));
         }
         assert_eq!(t.max_fds(), 16384);
         assert_eq!(t.count(), 10_000);
-        assert!(t.close_fd(4096).is_some());
-        assert_eq!(add(&mut t, 0, 0, u64::MAX, &f), Ok(4096));
-        assert!(t.close_fd(63).is_some());
-        assert!(t.close_fd(4096).is_some());
-        assert_eq!(add(&mut t, 64, 0, u64::MAX, &f), Ok(4096));
-        assert_eq!(add(&mut t, 0, 0, u64::MAX, &f), Ok(63));
+        assert!(t.close_fd(Fd::from_raw(4096)).is_some());
+        assert_eq!(add(&mut t, 0, 0, u64::MAX, &f), Ok(Fd::from_raw(4096)));
+        assert!(t.close_fd(Fd::from_raw(63)).is_some());
+        assert!(t.close_fd(Fd::from_raw(4096)).is_some());
+        assert_eq!(add(&mut t, 64, 0, u64::MAX, &f), Ok(Fd::from_raw(4096)));
+        assert_eq!(add(&mut t, 0, 0, u64::MAX, &f), Ok(Fd::from_raw(63)));
         // Growth kept every file
         assert_eq!(Arc::strong_count(&f), 10_001);
     }
@@ -635,21 +638,21 @@ mod tests {
     fn limit_and_hint() {
         let mut t = table();
         let f = Arc::new(1u32);
-        assert_eq!(add(&mut t, 0, 0, 3, &f), Ok(0));
-        assert_eq!(add(&mut t, 0, 0, 3, &f), Ok(1));
+        assert_eq!(add(&mut t, 0, 0, 3, &f), Ok(Fd::from_raw(0)));
+        assert_eq!(add(&mut t, 0, 0, 3, &f), Ok(Fd::from_raw(1)));
         assert_eq!(
             add(&mut t, 10, 0, 3, &f),
             Err(KernelError::ProcessFileLimit)
         );
-        assert_eq!(add(&mut t, 10, 0, 100, &f), Ok(10));
-        assert_eq!(add(&mut t, 0, 0, 100, &f), Ok(2));
+        assert_eq!(add(&mut t, 10, 0, 100, &f), Ok(Fd::from_raw(10)));
+        assert_eq!(add(&mut t, 0, 0, 100, &f), Ok(Fd::from_raw(2)));
         assert_eq!(add(&mut t, 0, 0, 3, &f), Err(KernelError::ProcessFileLimit));
-        t.close_fd(1);
-        assert_eq!(add(&mut t, 0, 0, 3, &f), Ok(1));
-        assert!(!t.is_valid(3) && t.is_valid(10));
-        assert_eq!(add(&mut t, 0, 0, 100, &f), Ok(3));
+        t.close_fd(Fd::from_raw(1));
+        assert_eq!(add(&mut t, 0, 0, 3, &f), Ok(Fd::from_raw(1)));
+        assert!(!t.is_valid(Fd::from_raw(3)) && t.is_valid(Fd::from_raw(10)));
+        assert_eq!(add(&mut t, 0, 0, 100, &f), Ok(Fd::from_raw(3)));
         // Past the table: grows to the start descriptor
-        assert_eq!(add(&mut t, 5000, 0, u64::MAX, &f), Ok(5000));
+        assert_eq!(add(&mut t, 5000, 0, u64::MAX, &f), Ok(Fd::from_raw(5000)));
         assert_eq!(t.max_fds(), 8192);
     }
 
@@ -661,7 +664,7 @@ mod tests {
         for _ in 0..(71 * 64) {
             add(&mut t, 0, 0, u64::MAX, &f).unwrap();
         }
-        t.close_fd(3);
+        t.close_fd(Fd::from_raw(3));
         assert_eq!(t.fdt.find_next_fd(5), 71 * 64);
         assert_eq!(t.fdt.find_next_fd(0), 3);
     }
@@ -672,24 +675,26 @@ mod tests {
     fn reserved() {
         let mut t = table();
         let f = Arc::new(0u32);
-        assert_eq!(t.alloc_fd(0, 0, u64::MAX), Ok(Slot::Fd(0)));
-        assert!(t.get(0).is_none() && !t.is_valid(0));
-        assert!(t.close_fd(0).is_none());
+        let fd0 = Fd::from_raw(0);
+        let fd1 = Fd::from_raw(1);
+        assert_eq!(t.alloc_fd(0, 0, u64::MAX), Ok(Slot::Fd(fd0)));
+        assert!(t.get(fd0).is_none() && !t.is_valid(fd0));
+        assert!(t.close_fd(fd0).is_none());
         assert!(matches!(
             t.dup2(0, TRef(f.clone()), 0),
             Err(KernelError::Busy)
         ));
-        assert_eq!(add(&mut t, 0, 0, u64::MAX, &f), Ok(1));
+        assert_eq!(add(&mut t, 0, 0, u64::MAX, &f), Ok(fd1));
         let c = t.dup_into(Fdt::alloc(t.sane_size()).unwrap());
-        assert!(c.is_valid(1) && !c.fdt.is_open(0));
+        assert!(c.is_valid(fd1) && !c.fdt.is_open(0));
         assert!(t.close_next(0, 100).is_some_and(|(fd, _)| fd == 1));
         assert!(t.close_next(0, 100).is_none());
-        t.install(0, TRef(f.clone()));
-        assert!(t.is_valid(0));
-        assert!(t.close_fd(0).is_some());
-        assert_eq!(t.alloc_fd(0, 0, u64::MAX), Ok(Slot::Fd(0)));
-        t.put_unused(0);
-        assert_eq!(t.alloc_fd(0, 0, u64::MAX), Ok(Slot::Fd(0)));
+        t.install(fd0, TRef(f.clone()));
+        assert!(t.is_valid(fd0));
+        assert!(t.close_fd(fd0).is_some());
+        assert_eq!(t.alloc_fd(0, 0, u64::MAX), Ok(Slot::Fd(fd0)));
+        t.put_unused(fd0);
+        assert_eq!(t.alloc_fd(0, 0, u64::MAX), Ok(Slot::Fd(fd0)));
     }
 
     /// The table keeps its bitmaps in step through every path
@@ -698,19 +703,19 @@ mod tests {
         let mut t = table();
         let f = Arc::new(7u32);
         for want in 0..200 {
-            assert_eq!(add(&mut t, 0, 0, u64::MAX, &f), Ok(want));
+            assert_eq!(add(&mut t, 0, 0, u64::MAX, &f), Ok(Fd::from_raw(want)));
         }
         for fd in 10..=19 {
             assert!(t.close_next(fd, 19).is_some());
         }
-        assert_eq!(add(&mut t, 0, 0, u64::MAX, &f), Ok(10));
-        assert!(t.close_fd(5).is_some());
-        assert_eq!(add(&mut t, 3, 0, u64::MAX, &f), Ok(5));
+        assert_eq!(add(&mut t, 0, 0, u64::MAX, &f), Ok(Fd::from_raw(10)));
+        assert!(t.close_fd(Fd::from_raw(5)).is_some());
+        assert_eq!(add(&mut t, 3, 0, u64::MAX, &f), Ok(Fd::from_raw(5)));
         // dup2 over an open descriptor hands the old file back
         assert!(t.dup2(11, TRef(f.clone()), FD_CLOEXEC).unwrap().is_none());
-        assert_eq!(t.get_fd_flags(11), FD_CLOEXEC);
+        assert_eq!(t.get_fd_flags(Fd::from_raw(11)), FD_CLOEXEC);
         assert!(t.dup2(11, TRef(f.clone()), 0).unwrap().is_some());
-        assert_eq!(t.get_fd_flags(11), 0);
+        assert_eq!(t.get_fd_flags(Fd::from_raw(11)), 0);
         grow(&mut t, 300);
         assert!(t.dup2(300, TRef(f.clone()), 0).unwrap().is_none());
         assert_eq!(t.max_fds(), 512);
@@ -718,8 +723,8 @@ mod tests {
         assert_eq!(c.count(), t.count());
         assert_eq!(c.max_fds(), 512);
         t.range_cloexec(150, 199);
-        assert_eq!(t.get_fd_flags(150), FD_CLOEXEC);
-        assert_eq!(t.get_fd_flags(149), 0);
+        assert_eq!(t.get_fd_flags(Fd::from_raw(150)), FD_CLOEXEC);
+        assert_eq!(t.get_fd_flags(Fd::from_raw(149)), 0);
         let mut closed = 0;
         let mut fd = 0;
         while let Some((n, file)) = t.take_cloexec(fd) {
@@ -728,8 +733,8 @@ mod tests {
         }
         // 150..=199 had files; the rest of the range was not open
         assert_eq!(closed, 50);
-        assert_eq!(add(&mut t, 100, 0, u64::MAX, &f), Ok(150));
-        assert_eq!(t.next_installed(151), Some(300));
+        assert_eq!(add(&mut t, 100, 0, u64::MAX, &f), Ok(Fd::from_raw(150)));
+        assert_eq!(t.next_installed(151), Some(Fd::from_raw(300)));
         let mut fd = 0;
         while let Some((n, _)) = t.close_next(fd, usize::MAX) {
             fd = n + 1;
@@ -737,7 +742,7 @@ mod tests {
         assert_eq!(t.count(), 0);
         assert_eq!(t.next_installed(0), None);
         assert_eq!(t.sane_size(), NR_OPEN_DEFAULT);
-        assert_eq!(add(&mut t, 0, 0, u64::MAX, &f), Ok(0));
+        assert_eq!(add(&mut t, 0, 0, u64::MAX, &f), Ok(Fd::from_raw(0)));
         drop((t, c));
         assert_eq!(Arc::strong_count(&f), 1);
     }
@@ -753,18 +758,22 @@ mod tests {
             x ^= x >> 7;
             x ^= x << 17;
             let fd = (x % 9000) as usize;
+            let fd_n = Fd::from_raw(fd as i32);
             if x & (1 << 40) != 0 {
                 grow(&mut t, fd);
-                if !t.is_valid(fd as Fd) {
+                if !t.is_valid(fd_n) {
                     assert!(t.dup2(fd, TRef(f.clone()), 0).unwrap().is_none());
                 }
             } else {
-                t.close_fd(fd as Fd);
+                t.close_fd(fd_n);
             }
             let start = ((x >> 20) % 9100) as usize;
             let want = slow(&t, start);
             if x & (1 << 41) != 0 {
-                assert_eq!(add(&mut t, start, 0, u64::MAX, &f), Ok(want as Fd));
+                assert_eq!(
+                    add(&mut t, start, 0, u64::MAX, &f),
+                    Ok(Fd::from_raw(want as i32))
+                );
             } else if start < t.max_fds() {
                 assert_eq!(t.fdt.find_next_fd(start), slow(&t, start));
             }

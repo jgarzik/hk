@@ -8,7 +8,6 @@
 //! - Each CPU only modifies its own run queue
 //! - Run queue lock must be held with IRQs disabled
 //! - Context switch happens with the run queue lock held
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use crate::util::kalloc::{arc_nofail, box_nofail, try_arc};
 use ::core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -1017,10 +1016,19 @@ pub(crate) fn create_umh_task(
 
     let pgrp = crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, 0);
     let session = crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, 0);
-    TASKLIST.write().insert(task.clone());
-    if let Err(e) = crate::signal::init_umh_signal(&task, sighand, [pgrp, session]) {
-        TASKLIST.write().remove(tid);
-        return Err(e);
+    // Preallocate SignalStruct before TASKLIST.write() so `task` is inserted
+    // and given its sighand/SignalStruct atomically (never visible half-built).
+    let sig_struct = crate::signal::SignalStruct::alloc()?;
+    {
+        let mut table = TASKLIST.write();
+        table.insert(task.clone());
+        crate::signal::init_umh_signal_locked(
+            &mut table,
+            &task,
+            sighand,
+            sig_struct,
+            [pgrp, session],
+        );
     }
     attach_asleep(&task);
     new_pid.attached();
@@ -1198,6 +1206,9 @@ pub(super) fn do_task_dead(dead_mm: Option<Arc<crate::mm::Mm>>) -> ! {
     core::mem::forget(rq);
 
     // Switch to next task - never returns
+    // SAFETY: interrupts are off (rq lock held across the switch), `next`
+    // is a runnable task owned by this run queue with a valid context and
+    // kernel stack, and `finish_task_switch` will release the rq lock.
     unsafe {
         switch_mm(next_mm);
         CurrentArch::context_switch_first((*next).se.ctx(), next_kstack, next_tls, next_gs);
@@ -2060,7 +2071,7 @@ pub fn scheduler_tick() {
         } else {
             &s.sys_ticks
         };
-        ctr.fetch_add(1, Ordering::Relaxed);
+        crate::sync::Sole::sole_add(ctr, 1);
     }
     let resched = match me.se.class() {
         Class::Stop => false,
@@ -2404,7 +2415,7 @@ pub type Times = (u64, u64);
 /// wait_task_continued)
 pub fn rusage_both(table: &GlobalTaskTable, pid: Pid) -> Times {
     let ((u, s), sig) = crate::task::cputime::group_adjusted(table, pid);
-    let (cu, cs) = sig.map_or((0, 0), |g| g.child_times());
+    let (cu, cs) = sig.map_or((0, 0), |g| g.child_times(table));
     (u.saturating_add(cu), s.saturating_add(cs))
 }
 
@@ -2414,7 +2425,7 @@ pub fn children_times() -> (u64, u64) {
     table
         .view(&current())
         .and_then(|t| t.signal().cloned())
-        .map_or((0, 0), |s| s.child_times())
+        .map_or((0, 0), |s| s.child_times(&table))
 }
 
 /// Task `t`'s CPU affinity mask; None once it is reaped
@@ -2428,6 +2439,19 @@ fn esrch_if_reaped(t: &Task) -> KernelResult<()> {
     match TASKLIST.read().view(t) {
         Some(_) => Ok(()),
         None => Err(KernelError::NoProcess),
+    }
+}
+
+/// Update this CPU's cached `curr_mm` and `membarrier_state` after
+/// `exec_replace_image` switches away from the old `Mm` (Linux
+/// `membarrier_exec_mmap`).
+pub fn membarrier_exec_mm(mm: &crate::mm::Mm) {
+    if let Some(s) = current_percpu_sched() {
+        s.curr_mm
+            .store(core::ptr::from_ref(mm).addr(), Ordering::SeqCst);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let st = mm.membarrier_state().load(Ordering::Relaxed);
+        s.membarrier_state.store(st, Ordering::Relaxed);
     }
 }
 
@@ -2478,20 +2502,19 @@ pub fn set_task_scheduler(task: &Task, policy: i32, rt_priority: i32) -> KernelR
     if matches!(task.se.class(), Class::Stop | Class::Idle) {
         return Err(KernelError::InvalidArgument);
     }
-    // Nothing changes (Linux __sched_setscheduler: same policy and
-    // priority only updates reset-on-fork)
-    if base_policy == task.se.policy() && rt_priority == i32::from(task.se.rt_priority()) {
-        task.se.set_reset_on_fork(reset_on_fork);
-        return Ok(());
-    }
-    let static_prio = task.se.static_prio();
+    // Check current policy/priority, read `static_prio`, and update
+    // `reset_on_fork` inside `change_class` under `pi_lock` + `rq.lock`
+    // so concurrent `set_task_nice` updates are never clobbered.
     change_class(task, |se| {
-        se.set_params(
-            policy_class(base_policy),
-            base_policy,
-            static_prio,
-            rt_priority as u8,
-        );
+        if base_policy != se.policy() || rt_priority != i32::from(se.rt_priority()) {
+            let static_prio = se.static_prio();
+            se.set_params(
+                policy_class(base_policy),
+                base_policy,
+                static_prio,
+                rt_priority as u8,
+            );
+        }
         se.set_reset_on_fork(reset_on_fork);
     });
     Ok(())
@@ -2613,6 +2636,9 @@ pub fn try_schedule() {
     // releases it (finish_context_switch or its own guard). Dropping it
     // here left the per-CPU preempt count at -1 after that release.
     core::mem::forget(rq); // context_switch_first never returns
+    // SAFETY: interrupts are off (rq lock held across the switch), `next`
+    // is a runnable task owned by this run queue with a valid context and
+    // kernel stack, and the incoming task releases the rq lock.
     unsafe {
         switch_mm(next_mm);
         CurrentArch::context_switch_first((*next).se.ctx(), next_kstack, next_tls, next_gs);

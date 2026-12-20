@@ -113,13 +113,13 @@ pub struct SkBuff {
     pub dst_pending_confirm: bool,
     /// The received IP header's compiled options (Linux IPCB(skb)->opt)
     pub ip_opt: crate::net::inet::options::OptMeta,
+    /// Run when the skb is freed or orphaned, before `sk` goes (Linux
+    /// another skb->destructor: a TX ring frame's completion); declared
+    /// before `sk` so Rust drops it first; not cloned
+    pub destructor: Option<Box<dyn SkbDestructor>>,
     /// The socket that sent it and its charge, given back when the skb
     /// is freed or orphaned (Linux skb->sk with sock_wfree); not cloned
     pub sk: Option<crate::net::wmem::Charge>,
-    /// Run when the skb is freed or orphaned, before `sk` goes (Linux
-    /// another skb->destructor: a TX ring frame's completion); not
-    /// cloned
-    pub destructor: Option<Box<dyn SkbDestructor>>,
     /// Shared by an skb on a retransmit queue and its transmit copies,
     /// where it moves into their charge (`set_owner_w`): while a copy
     /// has an owner it waits on this host (Linux skb->fclone and

@@ -304,7 +304,10 @@ pub struct UnixSock {
     /// (`find_bsd`) and under `st` (accept)
     path: Mutex<Option<Path>>,
     iolock: SMutex<()>,
-    bindlock: SMutex<()>,
+    /// Serializes bind/autobind and owns this socket's table bucket
+    /// hash (Linux `sk_hash`; also the `BSD` bucket index when bound to
+    /// a filesystem path).
+    bindlock: SMutex<u32>,
     /// Writers waiting for room in our queue, connectors waiting for
     /// the backlog (Linux peer_wait)
     peer_wait: WaitQueue,
@@ -334,10 +337,6 @@ pub struct UnixSock {
     node: Link,
     /// Link on a `BSD` bucket while bound to a path (Linux sk_bind_node)
     bind_node: Link,
-    /// Our table bucket (Linux sk_hash): changes under the old and new
-    /// buckets' locks; a filesystem binding's `BSD` bucket is its inode
-    /// number's
-    hash: AtomicU32,
 }
 
 impl Drop for UnixSock {
@@ -345,8 +344,9 @@ impl Drop for UnixSock {
     /// file) leaves the tables first: they hold it weakly and walkers
     /// read linked sockets (WeakList's contract)
     fn drop(&mut self) {
-        self.sk.net.unix.remove(self);
-        self.unhash_bsd();
+        let hash = *self.bindlock.get_mut();
+        self.sk.net.unix.remove(self, hash);
+        self.unhash_bsd(hash);
     }
 }
 
@@ -429,18 +429,19 @@ impl UnixTable {
     /// Linux unix_insert_unbound_socket (from unix_create1)
     fn insert_unbound(&self, s: &Arc<UnixSock>) {
         let h = unbound_hash(s);
-        s.hash.store(h, Ordering::Relaxed);
+        let mut hash = s.bindlock.lock();
+        *hash = h;
         self.bucket(h).lock().push_front(s);
     }
 
     /// Linux unix_remove_socket (release, or the drop of a socket never
     /// released): off its bucket if still on it
-    fn remove(&self, s: &UnixSock) {
-        let mut b = self.bucket(s.hash.load(Ordering::Relaxed)).lock();
+    fn remove(&self, s: &UnixSock, hash: u32) {
+        let mut b = self.bucket(hash).lock();
         if s.node.is_linked() {
             // SAFETY: a linked `node` is on the bucket `hash` names,
-            // which changes only under that bucket's lock (and the new
-            // one's), held here
+            // which changes only under `bindlock` and that bucket's
+            // lock (held here or exclusive in `Drop`).
             drop(unsafe { b.remove(s) });
         }
     }
@@ -481,8 +482,9 @@ impl UnixTable {
         addr: Arc<UnixAddr>,
         new: u32,
         check: bool,
+        cur_hash: &mut u32,
     ) -> Result<(), (KernelError, Arc<UnixAddr>)> {
-        let old = s.hash.load(Ordering::Relaxed);
+        let old = *cur_hash;
         let (mut a, mut b) = self.lock2(old, new);
         let (go, gn) = match &mut b {
             None => (None, &mut a),
@@ -500,7 +502,7 @@ impl UnixTable {
             drop(unsafe { gold.remove(s) });
         }
         *s.addr.write() = Some(addr);
-        s.hash.store(new, Ordering::Relaxed);
+        *cur_hash = new;
         gn.push_front(s);
         Ok(())
     }
@@ -556,7 +558,9 @@ impl UnixSock {
     fn new(net: NetRef, stype: i32) -> Result<Arc<Self>, KernelError> {
         let qlen = net.sysctl.unix_max_dgram_qlen.load(Ordering::Relaxed) as u32;
         let s = try_arc_cyclic(|me| Self {
-            peer_wake: WaitEntry::with_func(Some(dgram::peer_wake_relay), me.as_ptr() as usize),
+            // SAFETY: `peer_wake` is embedded inside `UnixSock`, whose `Drop`
+            // unlinks it under the peer's queue lock before deallocation.
+            peer_wake: unsafe { WaitEntry::for_handler::<Self>(me.as_ptr()) },
             sk: Sock::new(net, AF_UNIX, stype, 0),
             me: me.clone(),
             st: Mutex::new(None),
@@ -567,7 +571,7 @@ impl UnixSock {
             addr: RwLock::new(None),
             path: Mutex::new(None),
             iolock: SMutex::new(()),
-            bindlock: SMutex::new(()),
+            bindlock: SMutex::new(0),
             peer_wait: WaitQueue::new(),
             relay: Mutex::new(()),
             peer_wake_to: AtomicUsize::new(0),
@@ -581,7 +585,6 @@ impl UnixSock {
             nr_unix_fds: gc::GcCell::new(0),
             node: Link::new(),
             bind_node: Link::new(),
-            hash: AtomicU32::new(0),
         })?;
         s.sk.net.unix.insert_unbound(&s);
         Ok(s)
@@ -760,7 +763,7 @@ impl UnixSock {
                 return Err(e);
             }
         };
-        let b = self.bindlock.lock();
+        let mut b = self.bindlock.lock();
         let Some(ino) = ino.filter(|_| self.addr().is_none()) else {
             // Unlinked after bindlock is dropped (Linux out_unlink: the
             // parent's i_rwsem is never taken under bindlock)
@@ -770,7 +773,11 @@ impl UnixSock {
         };
         let me = self.arc();
         *self.path.lock() = Some(p);
-        let _ = self.sk.net.unix.set_addr(&me, addr, bsd_hash(ino), false);
+        let _ = self
+            .sk
+            .net
+            .unix
+            .set_addr(&me, addr, bsd_hash(ino), false, &mut b);
         insert_bsd(&me, ino);
         Ok(())
     }
@@ -780,14 +787,14 @@ impl UnixSock {
     fn bind_abstract(&self, name: Vec<u8>) -> Result<(), KernelError> {
         let hash = abstract_hash(&name, self.sk.stype);
         let addr = try_arc(UnixAddr { name })?;
-        let _b = self.bindlock.lock();
+        let mut b = self.bindlock.lock();
         if self.addr().is_some() {
             return Err(KernelError::InvalidArgument);
         }
         self.sk
             .net
             .unix
-            .set_addr(&self.arc(), addr, hash, true)
+            .set_addr(&self.arc(), addr, hash, true, &mut b)
             .map_err(|(e, _)| e)
     }
 
@@ -795,7 +802,7 @@ impl UnixSock {
     /// ENOSPC when all 2^20 are taken. The address is made once, before
     /// any lock, and its name rewritten for each try.
     pub fn autobind(&self) -> Result<(), KernelError> {
-        let _b = self.bindlock.lock();
+        let mut b = self.bindlock.lock();
         if self.addr().is_some() {
             return Ok(());
         }
@@ -811,7 +818,7 @@ impl UnixSock {
             let a = Arc::get_mut(&mut addr).ok_or(KernelError::Busy)?;
             hex5(&mut a.name[SUN_PATH + 1..], n);
             let hash = abstract_hash(&a.name, self.sk.stype);
-            match self.sk.net.unix.set_addr(&me, addr, hash, true) {
+            match self.sk.net.unix.set_addr(&me, addr, hash, true, &mut b) {
                 Ok(()) => return Ok(()),
                 Err((_, a)) if n != last => addr = a,
                 Err(_) => return Err(KernelError::NoSpace),
@@ -835,8 +842,11 @@ impl UnixSock {
     /// embryo), drop our queue (a listener's pending connections are
     /// released as embryos)
     fn release_sock(&self, embryo: bool) {
-        self.sk.net.unix.remove(self);
-        self.unhash_bsd();
+        {
+            let hash = self.bindlock.lock();
+            self.sk.net.unix.remove(self, *hash);
+            self.unhash_bsd(*hash);
+        }
         // The path taken under the state lock as Linux (off its bucket
         // now, so no lookup reads it), put last (unix_release_sock's
         // path_put)
@@ -904,11 +914,11 @@ impl UnixSock {
     }
 
     /// Linux unix_remove_bsd_socket
-    fn unhash_bsd(&self) {
+    fn unhash_bsd(&self, hash: u32) {
         if !self.bind_node.is_linked() {
             return;
         }
-        let mut b = BSD[self.hash.load(Ordering::Relaxed) as usize].lock();
+        let mut b = BSD[hash as usize].lock();
         if self.bind_node.is_linked() {
             // SAFETY: a linked `bind_node` is on the `BSD` bucket of its
             // inode number, which is our `hash` (set before the insert,
@@ -1024,7 +1034,7 @@ impl UnixSock {
         let p = self.path.lock().clone();
         let p = p.ok_or(KernelError::NotFound)?;
         let f = crate::fs::open::file_open_root(&p, crate::fs::flags::O_PATH)?;
-        crate::net::syscall::fd_install(f, true)
+        crate::net::syscall::fd_install(f, true).map(crate::task::Fd::raw)
     }
 
     /// Linux unix_inq_len: EINVAL on a listener; a stream's unread
@@ -1269,9 +1279,9 @@ impl ProtoOps for UnixSock {
         Ok(())
     }
 
-    /// Linux sk_set_peek_off (unix_stream_ops, unix_dgram_ops,
-    /// unix_seqpacket_ops)
+    /// Linux unix_set_peek_off: serialize with readers under `iolock`
     fn set_peek_off(&self, val: i32) -> Option<Result<(), KernelError>> {
+        let _g = self.iolock.lock();
         self.sk.set_peek_off(val);
         Some(Ok(()))
     }

@@ -13,7 +13,6 @@
 //! A vmalloc block is not physically contiguous: heap memory handed to
 //! a device must come from the DMA API (`hw::dma` asserts), or from
 //! [`kzalloc`], which has no fallback (skb heads and fragments).
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use crate::sync::IrqSpinlock;
 use ::core::alloc::{GlobalAlloc, Layout};
@@ -87,6 +86,9 @@ impl HeapAllocator {
 
         // Create initial free block spanning entire heap
         let block = start as *mut Block;
+        // SAFETY: caller guarantees `[start, start + size)` is valid,
+        // writable, and exclusively owned by this allocator; `start` is
+        // aligned to `GRAIN` (>= align_of::<Block>()).
         unsafe {
             (*block).size = size;
             (*block).next = None;
@@ -113,6 +115,9 @@ const fn round_up(n: usize, a: usize) -> usize {
     (n + a - 1) & !(a - 1)
 }
 
+// SAFETY: `HeapAllocator` serializes all free-list accesses with an
+// `IrqSpinlock`, returns properly aligned non-overlapping blocks from its
+// owned arena, and returns null on OOM.
 unsafe impl GlobalAlloc for HeapAllocator {
     /// First fit over an address-ordered free list; a block is split
     /// only if the remainder can hold a header and a minimal block,
@@ -124,6 +129,10 @@ unsafe impl GlobalAlloc for HeapAllocator {
         let mut prev: Option<*mut Block> = None;
         let mut current = inner.free_list;
         while let Some(block) = current {
+            // SAFETY: every node on `inner.free_list` is a `GRAIN`-aligned
+            // free `Block` inside the owned arena, exclusively accessed
+            // under `self.inner`; split remainders and back-pointers stay
+            // within `[start, start + bsize)`.
             unsafe {
                 let start = block as usize;
                 let bsize = (*block).size;
@@ -163,6 +172,9 @@ unsafe impl GlobalAlloc for HeapAllocator {
             return;
         }
         let mut inner = self.inner.lock();
+        // SAFETY: `ptr` was returned by `Self::alloc`, which stored the
+        // `Block` start address immediately before `ptr`; `self.inner`
+        // serializes free-list traversal and adjacent-block coalescing.
         unsafe {
             let start = *((ptr as usize - core::mem::size_of::<usize>()) as *const usize);
             let block = start as *mut Block;
@@ -195,6 +207,8 @@ unsafe impl GlobalAlloc for HeapAllocator {
     }
 }
 
+// SAFETY: all mutable allocator state is protected by `self.inner`
+// (`IrqSpinlock`).
 unsafe impl Sync for HeapAllocator {}
 
 /// Boot arena size: what boot allocates before the page allocator is up
@@ -313,6 +327,9 @@ pub unsafe fn kfree(p: core::ptr::NonNull<u8>, size: usize) {
     }
 }
 
+// SAFETY: `KernelAlloc` delegates to synchronized allocators (boot arena,
+// slab, or vmalloc) and routes `dealloc`/`realloc` to the allocator that
+// owns `ptr`.
 unsafe impl GlobalAlloc for KernelAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // A block `util::kalloc` reserved for this allocation
@@ -323,12 +340,15 @@ unsafe impl GlobalAlloc for KernelAlloc {
         if self.slab.load(core::sync::atomic::Ordering::Acquire) {
             kvmalloc(layout)
         } else {
+            // SAFETY: `self.arena()` initializes the boot arena once before
+            // delegating to `HeapAllocator::alloc`.
             unsafe { self.arena().alloc(layout) }
         }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if in_arena(ptr) {
+            // SAFETY: `in_arena(ptr)` guarantees `ptr` came from `self.arena`.
             unsafe { self.arena.dealloc(ptr, layout) };
         } else if crate::mm::vmalloc::contains(ptr as u64) {
             // SAFETY: `ptr` came from `kvmalloc(layout)`, whose vmalloc
@@ -372,11 +392,13 @@ mod tests {
     fn frees_coalesce() {
         let mut arena = Box::new(Arena([0; 64 * 1024]));
         let h = HeapAllocator::new();
+        // SAFETY: `arena` is 16-byte aligned, writable, and outlives `h`.
         unsafe { h.init(arena.0.as_mut_ptr() as usize, arena.0.len()) };
         let big = Layout::from_size_align(60 * 1024, 8).unwrap();
         let mut ptrs = std::vec::Vec::new();
         for i in 0..200 {
             let l = Layout::from_size_align(16 + (i % 7) * 40, 8 << (i % 3)).unwrap();
+            // SAFETY: `h` was initialized above with valid memory.
             let p = unsafe { h.alloc(l) };
             assert!(!p.is_null());
             assert_eq!(p as usize % l.align(), 0);
@@ -385,13 +407,17 @@ mod tests {
         // Free in an interleaved order, then the whole arena is one block
         for (i, (p, l)) in ptrs.iter().enumerate().filter(|(i, _)| i % 2 == 0) {
             let _ = i;
+            // SAFETY: `(p, l)` was allocated from `h` above and freed once.
             unsafe { h.dealloc(*p, *l) };
         }
         for (p, l) in ptrs.iter().skip(1).step_by(2) {
+            // SAFETY: `(p, l)` was allocated from `h` above and freed once.
             unsafe { h.dealloc(*p, *l) };
         }
+        // SAFETY: `h` is initialized and all prior blocks were freed.
         let p = unsafe { h.alloc(big) };
         assert!(!p.is_null());
+        // SAFETY: `p` was allocated from `h` with layout `big` above.
         unsafe { h.dealloc(p, big) };
     }
 }

@@ -1,7 +1,6 @@
 //! AArch64 architecture support
 //!
 //! This module provides aarch64-specific implementations for the kernel.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 extern crate alloc;
 
@@ -190,11 +189,17 @@ impl CpuOps for Aarch64Arch {
 
     #[inline]
     fn enable_and_halt() {
-        // Enable interrupts and wait for interrupt atomically
+        // WFI wakes on any pending IRQ even with DAIF.I set (Linux
+        // cpu_do_idle): execute `dsb sy; wfi` while IRQs are still masked
+        // so a reschedule SGI arriving before `wfi` cannot race and leave
+        // the CPU asleep until the next tick, then unmask IRQs to take it.
+        // SAFETY: `dsb sy; wfi; msr daifclr, #2` is the architectural idle
+        // sequence at EL1; IRQs are masked on entry and unmasked after wake.
         unsafe {
             asm!(
-                "msr daifclr, #2", // Clear I bit (enable IRQ)
+                "dsb sy",
                 "wfi",
+                "msr daifclr, #2", // Clear I bit (enable IRQ)
                 options(nostack)
             );
         }
@@ -314,6 +319,7 @@ impl TimekeeperOps for Aarch64Arch {
     fn init_clock_source() -> Option<Self::ClockSource> {
         // Read counter frequency from CNTFRQ_EL0
         let freq: u64;
+        // SAFETY: `cntfrq_el0` is a read-only architectural register.
         unsafe {
             asm!("mrs {}, cntfrq_el0", out(reg) freq);
         }
@@ -326,6 +332,7 @@ impl TimekeeperOps for Aarch64Arch {
 
     fn read_cycles() -> u64 {
         let count: u64;
+        // SAFETY: `isb` + reading `cntpct_el0` is a pure counter read.
         unsafe {
             // isb: not before earlier instructions (Linux
             // arch_timer_read_counter)
@@ -464,6 +471,9 @@ impl UserModeOps for Aarch64Arch {
         cpu::disable_interrupts();
         // SAFETY: the frame above, this task's
         crate::entry::exit_to_user_mode(unsafe { crate::arch::UserFrame::from_ptr(regs) });
+        // SAFETY: `regs` points to the initialized `Aarch64TrapFrame` at the
+        // top of this task's kernel stack; masking DAIF and branching to
+        // `ret_to_user` enters EL0t and never returns.
         unsafe {
             asm!(
                 // Exec runs with interrupts on: masked for the return
@@ -564,6 +574,7 @@ impl ContextOps for Aarch64Arch {
         next_tls: u64,
         _next_gs: u64,
     ) {
+        // SAFETY: caller upholds `ContextOps::context_switch` invariants.
         unsafe {
             context::context_switch(old_ctx, new_ctx, new_kstack, next_tls);
         }
@@ -575,6 +586,7 @@ impl ContextOps for Aarch64Arch {
         next_tls: u64,
         _next_gs: u64,
     ) -> ! {
+        // SAFETY: caller upholds `ContextOps::context_switch_first` invariants.
         unsafe {
             context::context_switch_first(new_ctx, new_kstack, next_tls);
         }

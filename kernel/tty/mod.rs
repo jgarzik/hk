@@ -1381,8 +1381,11 @@ impl Tty {
     pub fn hangup(&self, exit_session: bool) {
         let mut f = self.files.lock();
         // Not open (Linux: no tty_struct to hang up), or hung up and
-        // not opened since (TTY_HUPPED)
+        // not opened since (TTY_HUPPED). Still detach any session ctty so
+        // tearing down a dynamic tty (`hk_tty_destroy`) never leaks a
+        // zombie `SignalStruct.ctty` reference pinning the owning module.
         if f.list.is_empty() || f.hupped {
+            jobctrl::detach_session(self);
             return;
         }
         self.hupping.store(true, Ordering::Release);
@@ -1497,15 +1500,16 @@ impl CharDevice for Tty {
 
     /// A hung up file: ENOTTY for TIOCSPGRP, else EIO (Linux
     /// hung_up_tty_ioctl)
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
+        let raw = cmd.raw();
         if tty_hung_up_p(file) {
-            return Err(if cmd == ioctl::TIOCSPGRP {
+            return Err(if raw == ioctl::TIOCSPGRP {
                 KernelError::NotTty
             } else {
                 KernelError::Io
             });
         }
-        ioctl::tty_ioctl(self, file, cmd, arg)
+        ioctl::tty_ioctl(self, file, raw, arg)
     }
 
     /// A hung up file: ENOTTY (Linux hung_up_tty_fasync)
@@ -1694,7 +1698,7 @@ impl CharDevice for TtyChar {
         CharDevice::write(self.0, file, from)
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         CharDevice::ioctl(self.0, file, cmd, arg)
     }
 
@@ -1813,7 +1817,7 @@ impl CharDevice for TtyCharDyn {
         CharDevice::write(&*self.0, file, from)
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         CharDevice::ioctl(&*self.0, file, cmd, arg)
     }
 

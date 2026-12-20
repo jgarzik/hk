@@ -63,7 +63,8 @@ fn limit(i: usize) -> usize {
 
 /// Add `amt` pages (Linux sk_memory_allocated_add)
 fn add(amt: usize) {
-    let v = FW_ALLOC.this_add_return(amt as i64) as isize;
+    // SAFETY: FW_ALLOC slots are only mutated by their owning CPU.
+    let v = unsafe { FW_ALLOC.this_add_return(amt as i64) } as isize;
     if v >= crate::net::tcp::mem::rsv() {
         drain();
     }
@@ -71,7 +72,8 @@ fn add(amt: usize) {
 
 /// Give back `amt` pages (Linux sk_memory_allocated_sub)
 fn sub(amt: usize) {
-    let v = FW_ALLOC.this_add_return(-(amt as i64)) as isize;
+    // SAFETY: FW_ALLOC slots are only mutated by their owning CPU.
+    let v = unsafe { FW_ALLOC.this_add_return(-(amt as i64)) } as isize;
     if v <= -crate::net::tcp::mem::rsv() {
         drain();
     }

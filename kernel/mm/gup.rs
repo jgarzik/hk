@@ -51,14 +51,14 @@ pub fn maybe_dma_pinned(phys: u64) -> bool {
 
 /// Drop one pin of the page at `phys` (Linux unpin_user_page); the last
 /// reference frees it. Atomics and the page allocator only: any context.
-fn unpin_page(phys: u64) {
-    FRAME_ALLOCATOR.put_refs(phys, GUP_PIN_COUNTING_BIAS);
+fn unpin_page(phys: crate::mm::PhysAddr) {
+    FRAME_ALLOCATOR.put_refs_phys(phys, GUP_PIN_COUNTING_BIAS);
 }
 
 /// `len` bytes at `off` in the page at `phys` (Linux bio_vec)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PageSeg {
-    pub phys: u64,
+    pub phys: crate::mm::PhysAddr,
     pub off: u32,
     pub len: u32,
 }
@@ -141,7 +141,7 @@ impl Drop for PinnedPages {
         }
         for s in self.segs.iter() {
             if self.dirty {
-                super::filemap::folio_mark_dirty_lock(s.phys);
+                super::filemap::folio_mark_dirty_lock(s.phys.as_u64());
             }
             unpin_page(s.phys);
         }
@@ -229,7 +229,7 @@ pub fn repin(
         if (s.off as usize | s.len as usize) & mem_mask != 0 {
             return Err(KernelError::InvalidArgument);
         }
-        if !FRAME_ALLOCATOR.get_refs(s.phys, GUP_PIN_COUNTING_BIAS) {
+        if !FRAME_ALLOCATOR.get_refs(s.phys.as_u64(), GUP_PIN_COUNTING_BIAS) {
             return Err(KernelError::OutOfMemory);
         }
         // Room was reserved for `n` pages: no allocation
@@ -309,7 +309,7 @@ pub fn user_page_phys(addr: u64) -> Result<u64, KernelError> {
 /// What pinning one page found
 enum Follow {
     /// Pinned: its frame
-    Pinned(u64),
+    Pinned(crate::mm::PhysAddr),
     /// No usable entry: fault the page in for this access, then retry
     Fault(Access),
     /// A private anonymous page still shared copy-on-write, pinned for
@@ -350,7 +350,8 @@ fn follow_pin(
         return Ok(Follow::Fault(access));
     }
     let phys = paging::pte_addr(pte);
-    let pg = super::page::phys_to_page(phys)
+    let pa = crate::mm::PhysAddr::new(phys);
+    let pg = super::page::phys_to_page(pa)
         .filter(|_| super::remote::ordinary(phys))
         .ok_or(KernelError::BadAddress)?;
     let private = !vma.is_shared();
@@ -366,7 +367,7 @@ fn follow_pin(
     if private && writable {
         pg.set_anon_exclusive();
     }
-    Ok(Follow::Pinned(phys))
+    Ok(Follow::Pinned(pa))
 }
 
 /// Fault page `addr` of `mm` in (the mmap_lock not held); EINTR on a

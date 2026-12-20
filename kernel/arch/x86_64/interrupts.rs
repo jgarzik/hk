@@ -1,7 +1,6 @@
 //! Interrupt Descriptor Table (IDT) and interrupt handling
 //!
 //! Sets up the IDT with exception handlers and IRQ handlers.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use ::core::mem::size_of;
 use ::core::sync::atomic::{AtomicU64, Ordering};
@@ -300,6 +299,8 @@ pub fn load_idt() {
 /// Enable interrupts
 #[inline]
 pub fn enable() {
+    // SAFETY: `sti` enables maskable interrupts in ring 0; omitting `nomem`
+    // acts as a compiler barrier.
     unsafe {
         ::core::arch::asm!("sti", options(nostack));
     }
@@ -391,12 +392,16 @@ fn handle_msi(irq: u32) {
 fn math_error_code(vector: u64) -> i32 {
     let err: u32 = if vector == 19 {
         let mut mxcsr: u32 = 0;
+        // SAFETY: `stmxcsr` stores the MXCSR register into the aligned local
+        // `mxcsr` variable (SSE is enabled in `fpu::init_cpu`).
         unsafe {
             ::core::arch::asm!("stmxcsr [{}]", in(reg) &raw mut mxcsr, options(nostack));
         }
         (mxcsr & 0x3f) & !((mxcsr >> 7) & 0x3f)
     } else {
         let (mut cwd, mut swd): (u16, u16) = (0, 0);
+        // SAFETY: `fnstcw`/`fnstsw` store x87 control/status words into valid
+        // local variables without raising pending exceptions.
         unsafe {
             ::core::arch::asm!(
                 "fnstcw [{}]",
@@ -461,6 +466,8 @@ fn handle_exception(uframe: &UserFrame, vector: u64) {
 
     // Read CR2 for page faults
     let cr2: u64;
+    // SAFETY: reading CR2 in ring 0 returns the faulting linear address with
+    // no side effects.
     unsafe {
         ::core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
     }

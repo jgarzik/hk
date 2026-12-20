@@ -328,9 +328,11 @@ pub trait FileOps: Send + Sync {
     }
 
     /// Write from `from` at `at`, or at the file position (advancing it)
-    /// when None (Linux f_op->write_iter); `File::write_iter` has taken
-    /// i_rwsem, applied O_APPEND and the size limits. Default: EINVAL
-    /// (no write), ESPIPE positioned.
+    /// when None (Linux f_op->write_iter). Storage/page-cache filesystems
+    /// wrap their write path with [`generic_file_write_iter`] to take
+    /// `i_rwsem` and apply `O_APPEND`/size checks; virtual filesystems
+    /// run without `i_rwsem` (Linux `vfs_write`). Default: EINVAL (no
+    /// write), ESPIPE positioned.
     fn write_iter(
         &self,
         file: &File,
@@ -459,7 +461,7 @@ pub trait FileOps: Send + Sync {
     /// Device/file-specific ioctl (Linux f_op->unlocked_ioctl), reached
     /// by `sys_ioctl` after the generic FIO* commands for files that are
     /// not block or character devices (e.g. sockets). Default: ENOTTY.
-    fn ioctl(&self, _file: &File, _cmd: u32, _arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, _file: &File, _cmd: super::IoctlCmd, _arg: u64) -> Result<i64, KernelError> {
         Err(KernelError::NotTty)
     }
 
@@ -815,6 +817,21 @@ impl File {
             .store(RwFlags::from_file(*guard).bits(), Ordering::Relaxed);
     }
 
+    /// Atomically update `O_NONBLOCK` on this open file description and return
+    /// whether `O_NONBLOCK` was previously set (used by `mq_getsetattr`).
+    pub fn swap_nonblock(&self, on: bool) -> bool {
+        let mut guard = self.f_lock.lock();
+        let was = (*guard & flags::O_NONBLOCK) != 0;
+        if on {
+            *guard |= flags::O_NONBLOCK;
+        } else {
+            *guard &= !flags::O_NONBLOCK;
+        }
+        self.f_iocb
+            .store(RwFlags::from_file(*guard).bits(), Ordering::Relaxed);
+        was
+    }
+
     /// The file's I/O flags (Linux f_iocb_flags)
     #[inline]
     pub fn iocb_flags(&self) -> RwFlags {
@@ -967,10 +984,11 @@ impl File {
     /// written under the inode's
     /// i_rwsem, held across all chunks: in append mode (`append`:
     /// RWF_APPEND / RWF_NOAPPEND, None = the file's O_APPEND) the data
-    /// goes to the current end of file, also for pwrite (Linux), and
-    /// position, data and new size change atomically with respect to
-    /// other writers and truncate. A short chunk ends the write; an
-    /// error after some bytes were written returns their count (Linux).
+    /// Write `from` through `f_op->write_iter` (Linux `vfs_write`).
+    /// Does not acquire `i_rwsem`; regular storage filesystems use
+    /// [`generic_file_write_iter`] so virtual filesystems (`tracefs`,
+    /// `kernfs`, `procfs`, `cgroupfs`, `debugfs`) do not nest subsystem
+    /// locks under `i_rwsem`.
     pub fn write_iter(
         &self,
         from: &mut IovSource<'_>,
@@ -981,45 +999,11 @@ impl File {
         if !self.is_writable() {
             return Err(KernelError::PermissionDenied);
         }
-        let flags = flags | self.iocb_flags();
-        let inode = match self.get_inode() {
-            Some(i) if i.mode().is_file() => i,
-            _ => return self.f_op.write_iter(self, from, at, flags),
-        };
-        let append = append.unwrap_or(flags.contains(RwFlags::APPEND));
-        let lock = inode.lock();
-        let (pos, n) = (|| {
-            // An active swap file (Linux generic_write_checks:
-            // IS_SWAPFILE), checked under i_rwsem: swapon sets it there
-            if inode.is_swapfile() {
-                return Err(KernelError::TextBusy);
-            }
-            let at = match (append, at) {
-                (true, None) => {
-                    self.set_pos(inode.get_size());
-                    None
-                }
-                (true, Some(_)) => Some(inode.get_size()),
-                (false, at) => at,
-            };
-            let pos = at.unwrap_or_else(|| self.get_pos());
-            // A zero-length write checks nothing (Linux: count 0 returns
-            // before generic_write_checks)
-            if from.is_empty() {
-                return Ok((pos, 0));
-            }
-            from.truncate(inode.write_limit(pos, from.len())?);
-            // file_modified: set-id bits go unless CAP_FSETID, then
-            // mtime and ctime, before the data
-            super::dac::remove_privs(&inode);
-            inode.file_update_time();
-            self.f_op
-                .write_iter(self, from, at, flags)
-                .map(|n| (pos, n))
-        })()?;
-        drop(lock);
-        // After i_rwsem is released
-        generic_write_sync(self, pos, n, flags)
+        let mut flags = flags | self.iocb_flags();
+        if let Some(a) = append {
+            flags.set(RwFlags::APPEND, a);
+        }
+        self.f_op.write_iter(self, from, at, flags)
     }
 
     /// Seek
@@ -1558,13 +1542,11 @@ fn fput_deferred(f: Last) {
 /// `cb` is the `f_task_work` of a file whose release (`Last`) was handed
 /// to the list it came off.
 unsafe fn ____fput(cb: *const CallbackHead) {
-    let off = core::mem::offset_of!(File, f_task_work);
-    // SAFETY: the caller's contract: `cb` is inside a File, and its
-    // release is ours
-    let f = unsafe { cb.cast::<u8>().sub(off).cast::<File>().cast_mut() };
+    // SAFETY: caller guarantees `cb` is `File.f_task_work` and transfers
+    // ownership of the file's final release (`Last`).
+    let f = unsafe { CallbackHead::owner::<File>(cb, core::mem::offset_of!(File, f_task_work)) };
     // INVARIANT: the release the list held
-    // SAFETY: inside a file, not null
-    release(Last(unsafe { core::ptr::NonNull::new_unchecked(f) }));
+    release(Last(f));
 }
 
 /// Files whose release waits for the system workqueue (Linux
@@ -1638,14 +1620,7 @@ pub fn generic_write_sync(
     Ok(n)
 }
 
-/// FIONREAD (Linux ioctl number): bytes ready to read
-pub const FIONREAD: u32 = 0x541B;
-
-/// Answer FIONREAD with `n` as the user's int (Linux put_user to an
-/// `int __user *`, truncating)
-pub fn put_fionread(arg: u64, n: i64) -> Result<i64, KernelError> {
-    crate::uaccess::ioctl_read(arg, || Ok(n as i32))
-}
+pub use super::ioctl::{FIONREAD, put_fionread};
 
 /// The operations of a path-only (O_PATH) file (Linux do_dentry_open's
 /// empty_fops): none, as no I/O reaches it
@@ -1690,6 +1665,58 @@ impl FileOps for NullFileOps {
     fn poll(&self, _file: &File, _pt: Option<&mut PollTable<'_>>) -> u16 {
         POLLERR
     }
+}
+
+/// Generic regular-file write under `inode.i_rwsem` (Linux
+/// `generic_file_write_iter`). Enforces `IS_SWAPFILE`, `O_APPEND` /
+/// `RWF_APPEND`, zero-length short-circuit, `RLIMIT_FSIZE` / `s_maxbytes`,
+/// and `file_modified` (set-id bits + mtime/ctime) while holding exclusive
+/// `i_rwsem`, advances file position for non-positional writes, drops
+/// `i_rwsem`, then runs `generic_write_sync`.
+pub fn generic_file_write_iter(
+    file: &File,
+    from: &mut IovSource<'_>,
+    at: Option<u64>,
+    flags: RwFlags,
+    write_body: impl FnOnce(&InodeRef, &mut IovSource<'_>, u64) -> Result<usize, KernelError>,
+) -> Result<usize, KernelError> {
+    let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+    let append = flags.contains(RwFlags::APPEND);
+    let lock = inode.lock();
+    let (pos, n) = (|| {
+        // An active swap file (Linux generic_write_checks:
+        // IS_SWAPFILE), checked under i_rwsem: swapon sets it there
+        if inode.is_swapfile() {
+            return Err(KernelError::TextBusy);
+        }
+        let pos = if append {
+            let end = inode.get_size();
+            if at.is_none() {
+                file.set_pos(end);
+            }
+            end
+        } else {
+            at.unwrap_or_else(|| file.get_pos())
+        };
+        // A zero-length write checks nothing (Linux: count 0 returns
+        // before generic_write_checks)
+        if from.is_empty() {
+            return Ok((pos, 0));
+        }
+        from.truncate(inode.write_limit(pos, from.len())?);
+        // file_modified: set-id bits go unless CAP_FSETID, then
+        // mtime and ctime, before the data
+        super::dac::remove_privs(&inode);
+        inode.file_update_time();
+        let n = write_body(&inode, from, pos)?;
+        if at.is_none() {
+            file.advance_pos(n as u64);
+        }
+        Ok((pos, n))
+    })()?;
+    drop(lock);
+    // After i_rwsem is released
+    generic_write_sync(file, pos, n, flags)
 }
 
 /// Static null file ops
@@ -1785,7 +1812,7 @@ impl FileOps for CharDevFileOps {
         Self::dev(file)?.llseek(file, offset, whence)
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: super::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         Self::dev(file)?.ioctl(file, cmd, arg)
     }
 

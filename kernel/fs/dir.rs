@@ -96,12 +96,12 @@ fn put_dirent(buf: &mut Vec<u8>, limit: usize, e: &DirEntry, d_off: u64, fmt: Fm
 /// iterate_dir): resumes at the file position, which ends up just past
 /// the last entry returned (the d_off cookie); 0 at the end. EINVAL if
 /// `count` cannot hold the next entry.
-pub fn sys_getdents64(fd: i32, dirp: UserPtr<u8>, count: u64) -> KernelResult<usize> {
+pub fn sys_getdents64(fd: crate::task::Fd, dirp: UserPtr<u8>, count: u64) -> KernelResult<usize> {
     getdents(fd, dirp, count, Fmt::Dirent64)
 }
 
 /// sys_getdents - legacy getdents with struct linux_dirent (x86-64)
-pub fn sys_getdents(fd: i32, dirp: UserPtr<u8>, count: u64) -> KernelResult<usize> {
+pub fn sys_getdents(fd: crate::task::Fd, dirp: UserPtr<u8>, count: u64) -> KernelResult<usize> {
     getdents(fd, dirp, count, Fmt::Dirent)
 }
 
@@ -109,7 +109,7 @@ pub fn sys_getdents(fd: i32, dirp: UserPtr<u8>, count: u64) -> KernelResult<usiz
 /// (spinlocks in hk), so records are gathered into a kernel buffer of
 /// at most GETDENTS_CHUNK bytes and copied to user space only after
 /// `readdir` returned and every lock is dropped.
-fn getdents(fd: i32, dirp: UserPtr<u8>, count: u64, fmt: Fmt) -> KernelResult<usize> {
+fn getdents(fd: crate::task::Fd, dirp: UserPtr<u8>, count: u64, fmt: Fmt) -> KernelResult<usize> {
     // count is an unsigned int (Linux getdents64): the high bits of the
     // register are not part of it
     let count = core::cmp::min(count as u32 as usize, MAX_RW_COUNT);

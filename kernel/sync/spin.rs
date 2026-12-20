@@ -15,8 +15,7 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 
-#[cfg(feature = "lockdep")]
-use core::panic::Location;
+use super::lockdep::Class;
 
 #[cfg(not(test))]
 use crate::arch::{preempt_disable, preempt_enable};
@@ -27,20 +26,9 @@ fn preempt_disable() {}
 #[cfg(test)]
 fn preempt_enable() {}
 
-/// Lock class: where the lock was created (lockdep builds; nothing
-/// otherwise)
-#[cfg(feature = "lockdep")]
-type Class = &'static Location<'static>;
-#[cfg(not(feature = "lockdep"))]
-#[derive(Clone, Copy)]
-struct Class;
-
 #[track_caller]
 const fn class() -> Class {
-    #[cfg(feature = "lockdep")]
-    return Location::caller();
-    #[cfg(not(feature = "lockdep"))]
-    Class
+    Class::caller()
 }
 
 /// Before taking lock `id` of `class`: preemption off, then lockdep
@@ -51,7 +39,7 @@ const fn class() -> Class {
 fn enter(id: usize, class: Class, check: bool) {
     preempt_disable();
     #[cfg(feature = "lockdep")]
-    super::lockdep::acquire(id, class, Location::caller(), check);
+    super::lockdep::acquire(id, class, core::panic::Location::caller(), check);
 }
 
 /// After releasing lock `id` (or failing to take it)
@@ -123,6 +111,15 @@ impl<T> Mutex<T> {
         }
     }
 
+    /// Create a spin mutex with an explicit lockdep class (for `.ko` FFI).
+    pub const fn new_with_class(v: T, class: Class) -> Self {
+        Self {
+            class,
+            lock: super::qspinlock::QSpinLock::new(),
+            data: core::cell::UnsafeCell::new(v),
+        }
+    }
+
     pub fn into_inner(self) -> T {
         self.data.into_inner()
     }
@@ -146,15 +143,17 @@ impl<T: ?Sized> Mutex<T> {
     #[inline]
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
         let id = addr(self);
-        enter(id, self.class, false);
+        preempt_disable();
         if self.lock.try_lock() {
+            #[cfg(feature = "lockdep")]
+            super::lockdep::acquire(id, self.class, core::panic::Location::caller(), false);
             Some(MutexGuard {
                 id,
                 m: self,
                 _not_send: PhantomData,
             })
         } else {
-            leave(id);
+            preempt_enable();
             None
         }
     }
@@ -304,15 +303,17 @@ impl<T: ?Sized> RwLock<T> {
     #[inline]
     pub fn try_read(&self) -> Option<RwLockReadGuard<'_, T>> {
         let id = addr(self);
-        enter(id, self.class, false);
+        preempt_disable();
         if self.lock.try_read() {
+            #[cfg(feature = "lockdep")]
+            super::lockdep::acquire(id, self.class, core::panic::Location::caller(), false);
             Some(RwLockReadGuard {
                 id,
                 l: self,
                 _not_send: PhantomData,
             })
         } else {
-            leave(id);
+            preempt_enable();
             None
         }
     }
@@ -321,15 +322,17 @@ impl<T: ?Sized> RwLock<T> {
     #[inline]
     pub fn try_write(&self) -> Option<RwLockWriteGuard<'_, T>> {
         let id = addr(self);
-        enter(id, self.class, false);
+        preempt_disable();
         if self.lock.try_write() {
+            #[cfg(feature = "lockdep")]
+            super::lockdep::acquire(id, self.class, core::panic::Location::caller(), false);
             Some(RwLockWriteGuard {
                 id,
                 l: self,
                 _not_send: PhantomData,
             })
         } else {
-            leave(id);
+            preempt_enable();
             None
         }
     }

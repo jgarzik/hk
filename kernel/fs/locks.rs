@@ -89,14 +89,15 @@ impl FileLockCtx {
 /// Linux MAX_DEADLK_ITERATIONS
 const MAX_DEADLK_ITERATIONS: usize = 10;
 
-/// Waiting POSIX lock owners and the owner each waits on (Linux
-/// blocked_hash, linking the waiter's preallocated request): an rbtree
-/// whose node the waiter allocates before taking the lock
-static BLOCKED: Mutex<RbTree<u64, u64>> = Mutex::new(RbTree::new());
+/// Waiting POSIX lock threads keyed by waiter TID (`tid -> (owner, blocker)`),
+/// so sibling threads in a `CLONE_FILES` process (sharing `owner`) never
+/// overwrite or delete each other's deadlock-detection edges.
+static BLOCKED: Mutex<RbTree<u64, (u64, u64)>> = Mutex::new(RbTree::new());
 
-/// Record that `owner` waits on `blocker`, unless that closes a cycle
-/// (Linux posix_locks_deadlock): EDEADLK then
-pub fn block_on(owner: u64, blocker: u64) -> Result<(), KernelError> {
+/// Record that thread `tid` (owning locks under `owner`) waits on `blocker`,
+/// unless that closes a cycle across any waiting thread of `blocker`
+/// (Linux posix_locks_deadlock): EDEADLK then.
+pub fn block_on(tid: u64, owner: u64, blocker: u64) -> Result<(), KernelError> {
     let node = RbTreeNodeReservation::new()?;
     let replaced = {
         let mut b = BLOCKED.lock();
@@ -105,21 +106,22 @@ pub fn block_on(owner: u64, blocker: u64) -> Result<(), KernelError> {
             if at == owner {
                 return Err(KernelError::Deadlock);
             }
-            match b.get(&at) {
-                Some(&next) => at = next,
+            // Follow any waiter belonging to owner `at`
+            match b.iter().find_map(|(_, &(o, blk))| (o == at).then_some(blk)) {
+                Some(next) => at = next,
                 None => break,
             }
         }
-        b.insert(node.into_node(owner, blocker))
+        b.insert(node.into_node(tid, (owner, blocker)))
     };
     // Freed after the lock
     drop(replaced);
     Ok(())
 }
 
-/// `owner` no longer waits
-pub fn unblock(owner: u64) {
+/// Thread `tid` no longer waits
+pub fn unblock(tid: u64) {
     // Its node is freed after the lock
-    let node = BLOCKED.lock().remove_node(&owner);
+    let node = BLOCKED.lock().remove_node(&tid);
     drop(node);
 }

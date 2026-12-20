@@ -38,7 +38,7 @@ impl ArchCtx {
     /// TLBI operand bits of the ASID (bits 63:48); ASID 0 before the
     /// first run, which tags no user entry
     fn asid(&self) -> u64 {
-        ASIDS.asid(self.id.load(Ordering::Relaxed)) << 48
+        ASIDS.asid(self.id.load(Ordering::Acquire)) << 48
     }
 }
 
@@ -128,9 +128,12 @@ pub fn flush_mm_range(ctx: &ArchCtx, start: u64, end: u64, shift: u32, tables: b
         flush_mm(ctx);
         return true;
     }
+    // Full inner-shareable barrier: order prior PTE stores before
+    // loading `ctx.asid()` so a concurrent ASID rollover on another CPU
+    // either observes the updated PTE or we broadcast the new ASID.
+    // SAFETY: memory barrier only
+    unsafe { asm!("dsb ish", options(nostack)) };
     let asid = ctx.asid();
-    // SAFETY: TLB maintenance only; PTE stores complete first
-    unsafe { asm!("dsb ishst", options(nostack)) };
     let mut va = start & !((1 << shift) - 1);
     while va < end {
         let op = asid | tlbi_va(va);
@@ -152,14 +155,18 @@ pub fn flush_mm_range(ctx: &ArchCtx, start: u64, end: u64, shift: u32, tables: b
 /// Broadcast-invalidate every user translation of an address space (its
 /// ASID; Linux flush_tlb_mm)
 fn flush_mm(ctx: &ArchCtx) {
+    // Full inner-shareable barrier before reading ASID so prior PTE
+    // stores complete before sampling the current generation/ASID.
+    // SAFETY: memory barrier only
+    unsafe { asm!("dsb ish", options(nostack)) };
+    let asid = ctx.asid();
     // SAFETY: TLB maintenance only
     unsafe {
         asm!(
-            "dsb ishst",
             "tlbi aside1is, {}",
             "dsb ish",
             "isb",
-            in(reg) ctx.asid(),
+            in(reg) asid,
             options(nostack)
         )
     };

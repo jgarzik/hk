@@ -97,6 +97,7 @@ pub fn notify_parent_cldstop(
             info,
             super::PidType::Tgid,
             false,
+            false,
             &mut gone,
         );
     }
@@ -285,7 +286,15 @@ pub fn notify(table: &GlobalTaskTable, z: Zombie) -> Told {
         // the last thread's release sends its leader's notice with its
         // own pid already detached)
         let info = SendInfo::Notice(info.with_sig(sig));
-        let _ = super::send_task_in(&r.to, sig, info, super::PidType::Tgid, false, &mut gone);
+        let _ = super::send_task_in(
+            &r.to,
+            sig,
+            info,
+            super::PidType::Tgid,
+            false,
+            false,
+            &mut gone,
+        );
     }
     // Linux do_notify_parent: __wake_up_parent, autoreap or not
     wake_up_parent(&r.to);
@@ -312,7 +321,7 @@ fn chld_notice(table: &GlobalTaskTable, tid: Tid, ns: &crate::ns::PidNamespace) 
     // do_notify_parent: task_cputime + signal->utime/stime)
     let mut c = crate::task::cputime::task_cputime(t.task);
     if let Some(s) = t.task.cpu_group() {
-        c = c + s.dead_times();
+        c = c + s.dead_times(table);
     }
     let (utime, stime) = (c.utime, c.stime);
     let (code, st) = chld_code(status);

@@ -602,26 +602,54 @@ pub fn register_dynamic_console(
 pub unsafe fn unregister_dynamic_console(ptr: *const dyn ConsoleDriver) {
     // SAFETY: `ptr` is live until reclaimed below.
     let name = unsafe { (*ptr).name() };
-    let _ = unregister_console(name);
-    // SAFETY: `unregister_console` removed `ptr` under `OUTPUT_LOCK` +
-    // `CONSOLE_REGISTRY` and drained all in-flight `tick()` snapshots.
-    unsafe { drop(Box::from_raw(ptr.cast_mut())) };
+    let res = crate::printk::with_output_lock(|| {
+        let con = CONSOLE_REGISTRY.lock().find(name);
+        if let Some(c) = con {
+            c.flush();
+        }
+        CONSOLE_REGISTRY.lock().unregister(name)
+    });
+    // Free `ptr` whenever `OUTPUT_LOCK` succeeded (whether `ptr` was removed
+    // from `CONSOLE_REGISTRY` or was never registered into it, e.g. a module
+    // tty not named on `console=`). During oops (`None`), leak rather than UAF.
+    if let Some(removed) = res {
+        if removed {
+            while IN_TICK.load(Ordering::Acquire) != 0 {
+                core::hint::spin_loop();
+            }
+            crate::tty::console_active_changed();
+        }
+        // SAFETY: `ptr` is no longer in `CONSOLE_REGISTRY` and any in-flight
+        // `tick()` snapshot has drained.
+        unsafe { drop(Box::from_raw(ptr.cast_mut())) };
+    }
 }
 
 /// Write `data` (at ring position `next_seq`) to all enabled consoles.
 /// Called from `printk` with `OUTPUT_LOCK` held.
 pub(crate) fn console_write_at(data: &[u8], next_seq: u64) {
+    let oops = crate::printk::oops_in_progress();
     let snapshot = {
-        let mut registry = CONSOLE_REGISTRY.lock();
+        let mut registry = if oops {
+            // Panic path: CONSOLE_REGISTRY is acquired without OUTPUT_LOCK
+            // by tick()/proc_consoles()/etc.; never block on it during oops.
+            let Some(reg) = CONSOLE_REGISTRY.try_lock() else {
+                CurrentArch::early_write(data);
+                crate::tty::vt::console::console_flush_on_panic(data);
+                return;
+            };
+            reg
+        } else {
+            CONSOLE_REGISTRY.lock()
+        };
         if !registry.has_console() {
             // Panic before any console registered: fall back to direct early UART
-            if crate::printk::oops_in_progress() {
+            if oops {
                 CurrentArch::early_write(data);
             }
             return;
         }
-        let include_replaying = crate::printk::oops_in_progress();
-        registry.snapshot_and_advance(next_seq, include_replaying)
+        registry.snapshot_and_advance(next_seq, oops)
     };
 
     for console in snapshot.into_iter().flatten() {
@@ -636,9 +664,10 @@ static KICK_PENDING: AtomicBool = AtomicBool::new(false);
 /// included): the next scheduler tick kicks the enabled consoles
 /// (`ConsoleDriver::kick`).
 pub fn console_defer_kick() {
-    if !KICK_PENDING.load(Ordering::Relaxed) {
-        KICK_PENDING.store(true, Ordering::Release);
-    }
+    // Unconditional Release store pairs with tick()'s AcqRel swap so a
+    // concurrent tick() draining an empty FIFO cannot strand newly
+    // queued bytes.
+    KICK_PENDING.store(true, Ordering::Release);
 }
 
 /// Kick the consoles if a write asked for it (scheduler tick: interrupt
@@ -698,9 +727,13 @@ pub fn has_console() -> bool {
     CONSOLE_REGISTRY.lock().has_console()
 }
 
-/// Get primary console name (if any)
-pub fn primary_console_name() -> Option<&'static str> {
-    CONSOLE_REGISTRY.lock().primary().map(|c| c.name())
+/// Get primary console name (if any); owned copy so dynamic console
+/// unregistration cannot leave a dangling `&'static str`.
+pub fn primary_console_name() -> Option<alloc::string::String> {
+    CONSOLE_REGISTRY
+        .lock()
+        .primary()
+        .map(|c| alloc::string::String::from(c.name()))
 }
 
 /// Early boot console (`CON_BOOT`) registered only when `earlycon` or

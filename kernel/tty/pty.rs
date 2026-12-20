@@ -25,7 +25,6 @@ use spin::Once;
 use crate::fs::chardev::{CharDevice, DevId, major};
 use crate::fs::flags::O_CLOEXEC;
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::fs::superblock::SuperBlock;
 use crate::fs::{File, Path};
 use crate::io::poll::PollTable;
 use crate::sync::Mutex;
@@ -45,7 +44,7 @@ pub struct PtyPair {
     /// Linux TTY_PTY_LOCK: starts locked until TIOCSPTLCK(0) (unlockpt)
     locked: AtomicBool,
     master_closed: AtomicBool,
-    sb: Weak<SuperBlock>,
+    pool: Weak<crate::fs::devpts::PtsIda>,
     /// Slave `(mnt, dentry)` path; keeps the devpts mount active while master
     /// is open and is dropped synchronously in master `post_close` (Linux
     /// `pts_mount` / `devpts_mntput`).
@@ -56,7 +55,7 @@ pub struct PtyPair {
 
 impl Drop for PtyPair {
     fn drop(&mut self) {
-        crate::fs::devpts::pty_free_index(&self.sb, self.index);
+        crate::fs::devpts::pty_free_index(&self.pool, self.index);
     }
 }
 
@@ -303,21 +302,20 @@ impl CharDevice for PtmxCharDevice {
 
     fn open(&self, file: &File) -> Result<(), KernelError> {
         let (mnt, sb) = crate::fs::devpts::resolve_sb(file)?;
-        let idx = crate::fs::devpts::pty_alloc_index(&sb)?;
-        let sb_weak = Arc::downgrade(&sb);
+        let (idx, pool) = crate::fs::devpts::pty_alloc_index(&sb)?;
         // Once `pair` is built, its `Drop` owns freeing `idx`.
         let pair = match try_arc(PtyPair {
             index: idx,
             locked: AtomicBool::new(true),
             master_closed: AtomicBool::new(false),
-            sb: sb_weak.clone(),
+            pool: pool.clone(),
             peer_path: Mutex::new(None),
             master: Once::new(),
             slave: Once::new(),
         }) {
             Ok(p) => p,
             Err(e) => {
-                crate::fs::devpts::pty_free_index(&sb_weak, idx);
+                crate::fs::devpts::pty_free_index(&pool, idx);
                 return Err(e);
             }
         };
@@ -389,7 +387,7 @@ impl CharDevice for PtmxCharDevice {
         CharDevice::write(&*tty, file, from)
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         let tty = Redirect::tty(file)?;
         CharDevice::ioctl(&*tty, file, cmd, arg)
     }
@@ -445,7 +443,7 @@ impl CharDevice for PtsCharDevice {
         CharDevice::write(&*tty, file, from)
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         let tty = Redirect::tty(file)?;
         CharDevice::ioctl(&*tty, file, cmd, arg)
     }

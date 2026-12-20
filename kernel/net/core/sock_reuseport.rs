@@ -121,13 +121,13 @@ fn members<S>(cap: usize) -> Result<Arc<Members<S>>, KernelError> {
 /// A member's group (Linux sk_reuseport_cb), none while in no group
 pub struct ReuseCb<S>(RcuLockedArc<Group<S>, ReuseLocked>);
 
-impl<S: HasRcuPuts + ProtoOps> Default for ReuseCb<S> {
+impl<S: HasRcuPuts + ProtoOps + 'static> Default for ReuseCb<S> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<S: HasRcuPuts + ProtoOps> ReuseCb<S> {
+impl<S: HasRcuPuts + ProtoOps + 'static> ReuseCb<S> {
     pub const fn new() -> Self {
         Self(RcuLockedArc::none())
     }

@@ -407,6 +407,71 @@ impl<A: Adapter> List<A> {
             _l: PhantomData,
         }
     }
+
+    /// Mutable cursor starting at the front, for safe traversal and O(1)
+    /// removal while walking (Linux `list_for_each_entry_safe`).
+    pub fn cursor_front_mut(&mut self) -> CursorMut<'_, A> {
+        let cur = self.head;
+        CursorMut { list: self, cur }
+    }
+}
+
+/// A mutable cursor over a [`List`], supporting safe traversal and O(1)
+/// unlinking of the current entry while advancing to its successor.
+///
+/// # Invariants
+/// `cur` is either null (past the end) or a live link currently on `list`.
+pub struct CursorMut<'a, A: Adapter> {
+    list: &'a mut List<A>,
+    cur: *mut Link,
+}
+
+impl<A: Adapter> CursorMut<'_, A> {
+    /// Borrow the current entry, if not past the end.
+    ///
+    /// The returned reference borrows `&self`, so the caller cannot advance
+    /// or remove the entry while holding it.
+    pub fn current(&self) -> Option<&A::Item> {
+        if self.cur.is_null() {
+            return None;
+        }
+        // SAFETY: `cur` is a live link on `self.list` (cursor and list invariants).
+        Some(unsafe { &*A::item(self.cur) })
+    }
+
+    /// Advance to the next entry without removing the current one.
+    pub fn move_next(&mut self) {
+        if !self.cur.is_null() {
+            // SAFETY: `cur` is a live link on `self.list`.
+            self.cur = unsafe { (*self.cur).next.load(Relaxed) };
+        }
+    }
+
+    /// Unlink the current entry, advance to its successor, and return its raw
+    /// pointer (as [`List::pop_front`]).
+    pub fn remove_current(&mut self) -> Option<*const A::Item> {
+        if self.cur.is_null() {
+            return None;
+        }
+        // SAFETY: `cur` is a live link on `self.list`; read its item and
+        // successor before unlinking.
+        let item = unsafe { A::item(self.cur) };
+        // SAFETY: `cur` is a live link on `self.list`.
+        self.cur = unsafe { (*self.cur).next.load(Relaxed) };
+        // SAFETY: `item` is currently on `self.list`.
+        unsafe { self.list.remove(item) };
+        Some(item)
+    }
+
+    /// Reset the cursor back to the front of the list.
+    pub fn reset(&mut self) {
+        self.cur = self.list.head;
+    }
+
+    /// True when the underlying list has no remaining entries.
+    pub fn is_list_empty(&self) -> bool {
+        self.list.is_empty()
+    }
 }
 
 /// Iterator over a [`List`]'s items
@@ -1455,5 +1520,39 @@ mod tests {
         unsafe { l.push_back(&e) };
         assert_eq!(l.iter().map(|n| n.v).collect::<Vec<_>>(), [1, 2, 3, 5]);
         while l.pop_front().is_some() {}
+    }
+
+    #[test]
+    fn cursor_front_mut_remove_and_reset() {
+        let n = |v| Node {
+            v,
+            link: Link::new(),
+        };
+        let (a, b, c, d) = (n(1), n(2), n(3), n(4));
+        let mut l: List<NodeA> = List::new();
+        unsafe {
+            l.push_back(&a);
+            l.push_back(&b);
+            l.push_back(&c);
+            l.push_back(&d);
+        }
+        let mut removed = Vec::new();
+        let mut cur = l.cursor_front_mut();
+        while let Some(item) = cur.current() {
+            if item.v % 2 == 0 {
+                let p = cur.remove_current().expect("current item");
+                removed.push(unsafe { (*p).v });
+            } else {
+                cur.move_next();
+            }
+        }
+        assert_eq!(removed, [2, 4]);
+        assert!(!cur.is_list_empty());
+        cur.reset();
+        assert_eq!(cur.current().map(|x| x.v), Some(1));
+        while cur.remove_current().is_some() {}
+        assert!(cur.is_list_empty());
+        assert!(cur.current().is_none());
+        assert!(cur.remove_current().is_none());
     }
 }

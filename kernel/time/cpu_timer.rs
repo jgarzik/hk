@@ -110,7 +110,7 @@ impl GroupCputimer {
     /// A thread of the group got `delta` ns of user time (Linux
     /// account_group_user_time)
     pub fn account_user_time(&self, delta: u64) {
-        if self.active.load(Ordering::Relaxed) {
+        if self.active.load(Ordering::Acquire) {
             self.sums[0].fetch_add(delta, Ordering::Relaxed);
         }
     }
@@ -118,7 +118,7 @@ impl GroupCputimer {
     /// A thread of the group got `delta` ns of system time (Linux
     /// account_group_system_time)
     pub fn account_system_time(&self, delta: u64) {
-        if self.active.load(Ordering::Relaxed) {
+        if self.active.load(Ordering::Acquire) {
             self.sums[1].fetch_add(delta, Ordering::Relaxed);
         }
     }
@@ -126,7 +126,7 @@ impl GroupCputimer {
     /// A thread of the group was charged `delta` ns of runtime (Linux
     /// account_group_exec_runtime)
     pub fn account_exec_runtime(&self, delta: u64) {
-        if self.active.load(Ordering::Relaxed) {
+        if self.active.load(Ordering::Acquire) {
             self.sums[2].fetch_add(delta, Ordering::Relaxed);
         }
     }
@@ -145,9 +145,10 @@ impl GroupCputimer {
     /// as every start and stop, so the load-then-stores cannot race
     fn start(&self, now: TaskCputime) {
         if !self.active.load(Ordering::Acquire) {
-            self.sums[0].store(now.utime, Ordering::Relaxed);
-            self.sums[1].store(now.stime, Ordering::Relaxed);
-            self.sums[2].store(now.sum_exec_runtime, Ordering::Relaxed);
+            // `fetch_max` ensures concurrent late adds never step backward.
+            self.sums[0].fetch_max(now.utime, Ordering::Relaxed);
+            self.sums[1].fetch_max(now.stime, Ordering::Relaxed);
+            self.sums[2].fetch_max(now.sum_exec_runtime, Ordering::Relaxed);
             self.active.store(true, Ordering::Release);
         }
     }
@@ -159,9 +160,12 @@ impl GroupCputimer {
         }
     }
 
-    /// Lower the cached expiry of `s` to `at`
+    /// Lower the cached expiry of `s` to `at` (serialized by `posix_timers`).
     fn arm(&self, s: Sample, at: u64) {
-        self.next[s as usize].fetch_min(at, Ordering::Relaxed);
+        let slot = &self.next[s as usize];
+        if at < slot.load(Ordering::Relaxed) {
+            slot.store(at, Ordering::Relaxed);
+        }
     }
 
     /// Past a process expiry
@@ -249,7 +253,10 @@ pub fn arm(clock: CpuClock, at: u64) {
                 return;
             };
             let _reg = g.posix_timers.lock();
-            t.cpu_next[clock.sample as usize].fetch_min(at, Ordering::Relaxed);
+            let slot = &t.cpu_next[clock.sample as usize];
+            if at < slot.load(Ordering::Relaxed) {
+                slot.store(at, Ordering::Relaxed);
+            }
         }
         None => {
             if let Some(g) = crate::signal::current_signal() {

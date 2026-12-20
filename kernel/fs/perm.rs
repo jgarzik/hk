@@ -124,12 +124,12 @@ pub fn sys_chmod(pathname: UserPtr<u8>, mode: u32) -> KernelResult<()> {
 }
 
 /// Path of an open fd
-fn fd_path(fd: i32) -> KernelResult<Path> {
+fn fd_path(fd: crate::task::Fd) -> KernelResult<Path> {
     fget(fd)?.f_path().ok_or(KernelError::BadFd)
 }
 
 /// sys_fchmod - change file permissions by fd
-pub fn sys_fchmod(fd: i32, mode: u32) -> KernelResult<()> {
+pub fn sys_fchmod(fd: crate::task::Fd, mode: u32) -> KernelResult<()> {
     dac::chmod(&fd_path(fd)?, (mode & 0o7777) as u16)
 }
 
@@ -171,7 +171,7 @@ pub fn sys_lchown(pathname: UserPtr<u8>, owner: u32, group: u32) -> KernelResult
 }
 
 /// sys_fchown - change file ownership by fd
-pub fn sys_fchown(fd: i32, owner: u32, group: u32) -> KernelResult<()> {
+pub fn sys_fchown(fd: crate::task::Fd, owner: u32, group: u32) -> KernelResult<()> {
     dac::chown(&fd_path(fd)?, id(owner), id(group))
 }
 
@@ -237,7 +237,7 @@ fn do_utimes(
         if dirfd == AT_FDCWD {
             return Err(KernelError::InvalidArgument);
         }
-        fd_path(dirfd)?
+        fd_path(crate::task::Fd::from_raw(dirfd))?
     } else {
         resolve(dirfd, pathname, flags, true)?
     };

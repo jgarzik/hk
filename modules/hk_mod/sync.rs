@@ -24,11 +24,27 @@ unsafe impl<T: Send> Send for SleepMutex<T> {}
 // SAFETY: `SleepMutex` serializes access across threads.
 unsafe impl<T: Send> Sync for SleepMutex<T> {}
 
+/// Hash the caller's source location and `class_id` into a per-site lockdep
+/// class key so distinct `.ko` locks never alias across modules and the kernel
+/// never retains pointers into `.ko` `.rodata` past `rmmod`.
+#[track_caller]
+fn mod_class_key(class_id: u32) -> u64 {
+    let loc = core::panic::Location::caller();
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in loc.file().bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    h = (h ^ u64::from(loc.line())).wrapping_mul(0x100_0000_01b3);
+    h = (h ^ u64::from(loc.column())).wrapping_mul(0x100_0000_01b3);
+    h ^ u64::from(class_id)
+}
+
 impl<T> SleepMutex<T> {
-    /// Allocate a kernel sleeping mutex with lockdep class `class_id` (0..7).
+    /// Allocate a kernel sleeping mutex with a per-site lockdep class key.
+    #[track_caller]
     pub fn try_new(val: T, class_id: u32) -> ModResult<Self> {
-        // SAFETY: `hk_sleep_mutex_new` is safe for any `class_id`.
-        let raw = unsafe { hk_sleep_mutex_new(class_id) };
+        // SAFETY: `hk_sleep_mutex_new` is safe for any key.
+        let raw = unsafe { hk_sleep_mutex_new(mod_class_key(class_id)) };
         if raw.is_null() {
             return Err(ENOMEM);
         }
@@ -94,10 +110,11 @@ unsafe impl<T: Send> Send for SpinLock<T> {}
 unsafe impl<T: Send> Sync for SpinLock<T> {}
 
 impl<T> SpinLock<T> {
-    /// Allocate a kernel spinlock with lockdep class `class_id` (0..7).
+    /// Allocate a kernel spinlock with a per-site lockdep class key.
+    #[track_caller]
     pub fn try_new(val: T, class_id: u32) -> ModResult<Self> {
-        // SAFETY: `hk_spin_lock_new` is safe for any `class_id`.
-        let raw = unsafe { hk_spin_lock_new(class_id) };
+        // SAFETY: `hk_spin_lock_new` is safe for any key.
+        let raw = unsafe { hk_spin_lock_new(mod_class_key(class_id)) };
         if raw.is_null() {
             return Err(ENOMEM);
         }
@@ -288,10 +305,11 @@ unsafe impl<T: Send> Send for IrqSpinlock<T> {}
 unsafe impl<T: Send> Sync for IrqSpinlock<T> {}
 
 impl<T> IrqSpinlock<T> {
-    /// Allocate an IRQ-safe spinlock with lockdep class `class_id` (0..7).
+    /// Allocate an IRQ-safe spinlock with a per-site lockdep class key.
+    #[track_caller]
     pub fn try_new(val: T, class_id: u32) -> ModResult<Self> {
-        // SAFETY: `hk_irq_lock_new` is safe for any `class_id`.
-        let raw = unsafe { hk_irq_lock_new(class_id) };
+        // SAFETY: `hk_irq_lock_new` is safe for any key.
+        let raw = unsafe { hk_irq_lock_new(mod_class_key(class_id)) };
         if raw.is_null() {
             return Err(ENOMEM);
         }
@@ -359,9 +377,10 @@ unsafe impl<T: Send> Send for RwSem<T> {}
 unsafe impl<T: Send + Sync> Sync for RwSem<T> {}
 
 impl<T> RwSem<T> {
+    #[track_caller]
     pub fn try_new(val: T, class_id: u32) -> ModResult<Self> {
-        // SAFETY: `hk_rwsem_new` is safe for any `class_id`.
-        let raw = unsafe { hk_rwsem_new(class_id) };
+        // SAFETY: `hk_rwsem_new` is safe for any key.
+        let raw = unsafe { hk_rwsem_new(mod_class_key(class_id)) };
         if raw.is_null() {
             return Err(ENOMEM);
         }

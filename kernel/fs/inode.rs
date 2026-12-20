@@ -1256,16 +1256,18 @@ impl Inode {
         );
     }
 
-    /// Set `bits` of `i_state`, under `i_lock` (`l`)
+    /// Set `bits` of `i_state`, under `i_lock` (`l`): single writer (Rule 10)
     pub(super) fn set_state(&self, l: &ILocked, bits: u32) {
         self.assert_locked(l);
-        self.i_state.fetch_or(bits, Ordering::Release);
+        let next = self.i_state.load(Ordering::Relaxed) | bits;
+        self.i_state.store(next, Ordering::Release);
     }
 
-    /// Clear `bits` of `i_state`, under `i_lock` (`l`)
+    /// Clear `bits` of `i_state`, under `i_lock` (`l`): single writer (Rule 10)
     pub(super) fn clear_state(&self, l: &ILocked, bits: u32) {
         self.assert_locked(l);
-        self.i_state.fetch_and(!bits, Ordering::Release);
+        let next = self.i_state.load(Ordering::Relaxed) & !bits;
+        self.i_state.store(next, Ordering::Release);
     }
 
     /// The address of `i_state`, keying its waiters' queue (Linux
@@ -1865,14 +1867,25 @@ impl Inode {
     /// truncate, attribute changes; held until the guard drops. For two
     /// directories (rename) use `lock_rename`.
     #[inline]
+    #[track_caller]
     pub fn lock(&self) -> InodeLock<'_> {
         self.i_rwsem.down_write();
+        InodeLock(self)
+    }
+
+    /// Take i_rwsem for writing with a lockdep nesting subclass
+    /// (Linux `inode_lock_nested`).
+    #[inline]
+    #[track_caller]
+    pub fn lock_nested(&self, subclass: u8) -> InodeLock<'_> {
+        self.i_rwsem.down_write_nested(subclass);
         InodeLock(self)
     }
 
     /// Take i_rwsem shared (Linux inode_lock_shared): lookup and readdir
     /// exclude directory changes but not each other
     #[inline]
+    #[track_caller]
     pub fn lock_shared(&self) -> InodeLockShared<'_> {
         self.i_rwsem.down_read();
         InodeLockShared(self)
@@ -2022,6 +2035,7 @@ pub struct InodeWrite(InodeRef);
 impl InodeRef {
     /// As [`Inode::lock`], the guard owning a reference to the inode (for
     /// an inode looked up while locking, as `lock_rename` does)
+    #[track_caller]
     pub fn lock_arc(&self) -> InodeLockArc {
         self.i_rwsem.down_write();
         InodeLockArc(self.clone())

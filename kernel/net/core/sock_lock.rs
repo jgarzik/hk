@@ -31,19 +31,39 @@ use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 
 use crate::net::skb::{SkBuff, SkbHead};
+use crate::sync::lockdep::{self, Class};
 use crate::sync::spin::{Mutex, MutexGuard};
 use crate::sync::waitqueue::{Relock, WaitQueue};
 use crate::util::scope::ScopeGuard;
+
+/// Construct `SockLock`'s internal spinlock `slock` with a dedicated
+/// lockdep class distinct from the sleeping owner class.
+fn new_slock() -> Mutex<Slock> {
+    Mutex::new(Slock {
+        owned: false,
+        backlog: SkbHead::new(),
+        len: 0,
+        deferred: Deferred::default(),
+    })
+}
+
+/// Deferred work snapshot passed to [`SockHooks::release_cb`] under `slock`.
+#[derive(Clone, Copy, Default)]
+pub struct Deferred {
+    pub flags: u32,
+    pub mtu_info: u32,
+    pub err_soft: i32,
+}
 
 /// What a protocol does when its socket is released
 pub trait SockHooks<T> {
     /// An skb that waited in the backlog (Linux sk_backlog_rcv); the
     /// socket is owned, `slock` dropped
     fn backlog_rcv(&self, t: &mut T, skb: Box<SkBuff>);
-    /// Work deferred while owned, `flags` (Linux sk_prot->release_cb;
+    /// Work deferred while owned (`d`, Linux sk_prot->release_cb;
     /// called on every release, also with no flags); owned, under
     /// `slock`
-    fn release_cb(&self, t: &mut T, flags: u32);
+    fn release_cb(&self, t: &mut T, d: Deferred);
 }
 
 /// What `slock` protects
@@ -55,8 +75,9 @@ struct Slock {
     /// Truesize queued since the backlog was last empty (Linux
     /// sk_backlog.len: zeroed only once a release found it empty)
     len: usize,
-    /// Linux sk_tsq_flags TCP_*_DEFERRED
-    deferred: u32,
+    /// Deferred work flags and associated ICMP payload (Linux sk_tsq_flags,
+    /// tp->mtu_info, sk_err_soft), written and consumed under `slock`.
+    deferred: Deferred,
 }
 
 /// A socket lock over the protocol state `T`
@@ -66,6 +87,8 @@ struct Slock {
 /// `SockGuard` that set `owned`) or by a holder of `slock` that saw
 /// `owned` false (a `BhGuard`'s `get`).
 pub struct SockLock<T> {
+    /// Lockdep class of the sleeping owner level (caller of `SockLock::new`).
+    class: Class,
     slock: Mutex<Slock>,
     /// Lockers waiting for the owner (Linux sk_lock.wq)
     wq: WaitQueue,
@@ -79,27 +102,29 @@ unsafe impl<T: Send> Send for SockLock<T> {}
 unsafe impl<T: Send> Sync for SockLock<T> {}
 
 impl<T> SockLock<T> {
-    /// An unowned lock; `slock`'s lockdep class is the caller's
-    /// location
+    /// An unowned lock; owner's lockdep class is the caller's location.
     #[track_caller]
     pub fn new(v: T) -> Self {
         Self {
-            slock: Mutex::new(Slock {
-                owned: false,
-                backlog: SkbHead::new(),
-                len: 0,
-                deferred: 0,
-            }),
+            class: Class::caller(),
+            slock: new_slock(),
             wq: WaitQueue::new(),
             data: UnsafeCell::new(v),
         }
+    }
+
+    fn owner_id(&self) -> usize {
+        core::ptr::from_ref(self).cast::<u8>() as usize
     }
 
     /// Become the owner (Linux lock_sock): sleep while another owns it
     #[track_caller]
     pub fn lock<'a, H: SockHooks<T>>(&'a self, hooks: &'a H) -> SockGuard<'a, T, H> {
         crate::sync::might_sleep();
+        let at = core::panic::Location::caller();
+        lockdep::sleep_check(self.owner_id(), self.class, 0, at);
         self.acquire();
+        lockdep::sleep_push(self.owner_id(), self.class, 0, at);
         SockGuard {
             lock: self,
             hooks,
@@ -153,10 +178,10 @@ impl<T> SockLock<T> {
         // Zeroed only here: a flooding producer cannot keep the owner
         // looping (Linux __release_sock)
         s.len = 0;
-        let flags = core::mem::take(&mut s.deferred);
+        let deferred = core::mem::take(&mut s.deferred);
         // SAFETY: as above; `slock` held, so no input, timer or error
         // adds work until the caller lets it go
-        hooks.release_cb(unsafe { &mut *self.data.get() }, flags);
+        hooks.release_cb(unsafe { &mut *self.data.get() }, deferred);
         s
     }
 
@@ -171,6 +196,7 @@ impl<T> SockLock<T> {
         s.owned = false;
         self.wq.wake_one();
         drop(s);
+        lockdep::sleep_release(self.owner_id());
     }
 
     /// Take `slock` (Linux bh_lock_sock)
@@ -215,14 +241,20 @@ impl<T, H: SockHooks<T>> SockGuard<'_, T, H> {
 impl<T, H: SockHooks<T>> Relock for SockGuard<'_, T, H> {
     /// Release, run `f` (a sleep), become the owner again (Linux
     /// sk_wait_event's release_sock / lock_sock)
+    #[track_caller]
     fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
         let lock = self.lock;
+        let at = core::panic::Location::caller();
         // SAFETY: this guard owns the lock (`&mut self`: no borrow of the
         // data); `relock` owns it again before the guard is used
         unsafe { lock.release(self.hooks) };
         // Owned again however `f` ends, unwinding included (host tests
         // unwind), so the guard never releases twice
-        let relock = ScopeGuard::new(|()| lock.acquire());
+        let relock = ScopeGuard::new(|()| {
+            lockdep::sleep_check(lock.owner_id(), lock.class, 0, at);
+            lock.acquire();
+            lockdep::sleep_push(lock.owner_id(), lock.class, 0, at);
+        });
         let r = f();
         drop(relock);
         r
@@ -302,6 +334,18 @@ impl<T> BhGuard<'_, T> {
     /// Leave `flag` for the owner's release (Linux test_and_set_bit on
     /// sk_tsq_flags)
     pub fn defer(&mut self, flag: u32) {
-        self.s.deferred |= flag;
+        self.s.deferred.flags |= flag;
+    }
+
+    /// Record deferred PMTU value under `slock` alongside `flag`.
+    pub fn defer_mtu(&mut self, flag: u32, info: u32) {
+        self.s.deferred.mtu_info = info;
+        self.s.deferred.flags |= flag;
+    }
+
+    /// Record deferred ICMP soft error under `slock` alongside `flag`.
+    pub fn defer_err(&mut self, flag: u32, err: i32) {
+        self.s.deferred.err_soft = err;
+        self.s.deferred.flags |= flag;
     }
 }

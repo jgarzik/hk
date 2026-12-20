@@ -15,9 +15,7 @@ const GFX_IOCTL_BASE: u8 = b'd';
 
 /// Build a DRM _IOWR ioctl number
 const fn gfx_iowr<T>(nr: u8) -> u32 {
-    // _IOWR('d', nr, type) - direction bits 3 (read/write)
-    let size = size_of::<T>() as u32;
-    (3 << 30) | ((GFX_IOCTL_BASE as u32) << 8) | (nr as u32) | (size << 16)
+    crate::fs::IoctlCmd::iowr::<T>(GFX_IOCTL_BASE, nr).raw()
 }
 
 // DRM ioctl command numbers (Linux ABI)

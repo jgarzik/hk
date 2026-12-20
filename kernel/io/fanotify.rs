@@ -488,10 +488,12 @@ impl FileOps for FanotifyFileOps {
     }
 
     /// FIONREAD: the bytes a read would return now (Linux fanotify_ioctl)
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         let g = file.private_ref::<Fanotify>().ok_or(KernelError::BadFd)?;
         match cmd {
-            crate::fs::file::FIONREAD => crate::fs::file::put_fionread(arg, g.queued_size() as i64),
+            crate::fs::ioctl::FIONREAD => {
+                crate::fs::ioctl::put_fionread(arg, g.queued_size() as i64)
+            }
             _ => Err(KernelError::NotTty),
         }
     }
@@ -552,7 +554,7 @@ pub fn get_fanotify(file: &File) -> Option<Arc<Fanotify>> {
 // =============================================================================
 
 /// sys_fanotify_init(flags, event_f_flags) - create fanotify instance
-pub fn sys_fanotify_init(init_flags: u32, event_f_flags: u32) -> KernelResult<i32> {
+pub fn sys_fanotify_init(init_flags: u32, event_f_flags: u32) -> KernelResult<crate::task::Fd> {
     use crate::io::pipe::FD_CLOEXEC;
 
     // Validate init_flags
@@ -603,7 +605,7 @@ pub fn sys_fanotify_init(init_flags: u32, event_f_flags: u32) -> KernelResult<i3
 
 /// sys_fanotify_mark(fd, flags, mask, dirfd, pathname) - add/remove/flush marks
 pub fn sys_fanotify_mark(
-    fd: i32,
+    fd: crate::task::Fd,
     mark_flags: u32,
     mask: u64,
     dirfd: i32,
@@ -659,7 +661,7 @@ pub fn sys_fanotify_mark(
     // No pathname: dirfd's own file (Linux fanotify_find_path: fdget,
     // so a path-only descriptor or AT_FDCWD is EBADF)
     let dentry = if pathname.is_null() {
-        let f = fget(dirfd)?;
+        let f = fget(crate::task::Fd::from_raw(dirfd))?;
         f.f_path().ok_or(KernelError::BadFd)?.dentry.clone()
     } else {
         mark_lookup(pathname, dirfd, mark_flags)?
@@ -713,7 +715,7 @@ fn mark_lookup(
         // AT_FDCWD
         crate::task::percpu::current_cwd()
     } else {
-        crate::fs::io::fget_raw(dirfd)?.f_path()
+        crate::fs::io::fget_raw(crate::task::Fd::from_raw(dirfd))?.f_path()
     };
     // Set up lookup flags
     let mut lookup_flags = LookupFlags::open();

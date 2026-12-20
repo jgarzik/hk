@@ -62,7 +62,9 @@ pub fn unbound(op: u8) -> bool {
 pub fn issue(r: &IoRing, s: &mut Submit, sqe: &IoUringSqe) -> Option<KernelResult<i32>> {
     Some(match sqe.opcode {
         IORING_OP_NOP => Ok(0),
-        IORING_OP_CLOSE => crate::fs::syscall::sys_close(sqe.fd).map(|()| 0),
+        IORING_OP_CLOSE => {
+            crate::fs::open::close_deferred(crate::task::Fd::from_raw(sqe.fd)).map(|()| 0)
+        }
         IORING_OP_POLL_ADD => poll_add(r, s, sqe),
         IORING_OP_POLL_REMOVE | IORING_OP_TIMEOUT_REMOVE => remove(r, s, sqe),
         IORING_OP_TIMEOUT => timeout(r, s, sqe),
@@ -82,7 +84,9 @@ pub fn try_nowait(sqe: &IoUringSqe) -> KernelResult<i32> {
 pub fn run_blocking(sqe: &IoUringSqe) -> KernelResult<i32> {
     match sqe.opcode {
         IORING_OP_NOP => Ok(0),
-        IORING_OP_CLOSE => crate::fs::syscall::sys_close(sqe.fd).map(|()| 0),
+        IORING_OP_CLOSE => {
+            crate::fs::syscall::sys_close(crate::task::Fd::from_raw(sqe.fd)).map(|()| 0)
+        }
         IORING_OP_FSYNC => fsync(sqe),
         IORING_OP_STATX => crate::fs::syscall::sys_statx(
             sqe.fd,
@@ -93,7 +97,8 @@ pub fn run_blocking(sqe: &IoUringSqe) -> KernelResult<i32> {
         )
         .map(|()| 0),
         IORING_OP_FTRUNCATE => {
-            crate::fs::syscall::sys_ftruncate(sqe.fd, sqe.off as i64).map(|()| 0)
+            crate::fs::syscall::sys_ftruncate(crate::task::Fd::from_raw(sqe.fd), sqe.off as i64)
+                .map(|()| 0)
         }
         // Valid inside a chain; it arms nothing (BUGS "io_uring gaps")
         IORING_OP_LINK_TIMEOUT => Ok(0),
@@ -154,7 +159,7 @@ fn open_prep(sqe: &IoUringSqe) -> KernelResult<OpenArgs> {
 pub fn open(r: &IoRing, a: &OpenArgs, held: Option<&mut Submit>) -> KernelResult<i32> {
     use crate::fs::open::{open_file, open_install};
     if a.slot == 0 {
-        return open_install(a.dfd, &a.name, &a.how, a.nofile);
+        return open_install(a.dfd, &a.name, &a.how, a.nofile).map(crate::task::Fd::raw);
     }
     let file = open_file(a.dfd, &a.name, &a.how)?;
     match held {
@@ -181,7 +186,7 @@ fn fsync(sqe: &IoUringSqe) -> KernelResult<i32> {
     {
         return Err(KernelError::InvalidArgument);
     }
-    let file = crate::fs::io::fget(sqe.fd)?;
+    let file = crate::fs::io::fget(crate::task::Fd::from_raw(sqe.fd))?;
     // loff_t end = off + len; end > 0 ? end : LLONG_MAX
     let end = match (sqe.off as i64).checked_add(i64::from(sqe.len)) {
         Some(e) if e > 0 => e as u64,

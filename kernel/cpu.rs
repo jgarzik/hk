@@ -77,7 +77,13 @@ unsafe impl<T: Sync> Sync for PerCpu<T> {}
 #[cfg(not(test))]
 impl<T> PerCpu<T> {
     /// The template (see [`percpu!`](crate::percpu))
-    pub const fn new(init: T) -> Self {
+    ///
+    /// # Safety
+    /// The returned `PerCpu<T>` must live in the `.data..percpu` linker
+    /// section (constructed only by [`percpu!`](crate::percpu)) so adding
+    /// `OFFSETS[cpu]` yields that CPU's valid per-CPU copy.
+    #[doc(hidden)]
+    pub const unsafe fn new(init: T) -> Self {
         Self(core::cell::UnsafeCell::new(init))
     }
 
@@ -100,6 +106,7 @@ impl<T> PerCpu<T> {
     #[inline]
     pub fn this(&self) -> &T {
         let off = OFFSETS[this_id() as usize].load(Ordering::Relaxed);
+        debug_assert_ne!(off, 0, "percpu: this() called before setup_boot_area()");
         let p = (self.0.get() as usize).wrapping_add(off) as *const T;
         // SAFETY: as `slot`: the calling CPU runs, so its area was made
         // (and published to it) before it started
@@ -147,7 +154,11 @@ macro_rules! percpu {
     ($(#[$m:meta])* $vis:vis static $name:ident: $t:ty = $init:expr;) => {
         $(#[$m])*
         #[unsafe(link_section = ".data..percpu")]
-        $vis static $name: $crate::cpu::PerCpu<$t> = $crate::cpu::PerCpu::new($init);
+        $vis static $name: $crate::cpu::PerCpu<$t> = {
+            let init: $t = $init;
+            // SAFETY: placed in `.data..percpu` via `link_section`.
+            unsafe { $crate::cpu::PerCpu::new(init) }
+        };
     };
 }
 
@@ -338,18 +349,28 @@ impl<T: LocalWord> PerCpu<T> {
     /// Add `v` to the calling CPU's word (Linux this_cpu_add); a CPU with
     /// no per-CPU data yet (the boot CPU early) adds atomically to CPU
     /// 0's
+    ///
+    /// # Safety
+    /// No other CPU may concurrently mutate this `PerCpu`'s slot for the
+    /// calling CPU (remote CPUs may only read it atomically).
     #[inline]
-    pub fn this_add(&self, v: i64) {
-        self.this_add_return(v);
+    pub unsafe fn this_add(&self, v: i64) {
+        // SAFETY: caller guarantees no concurrent remote writer
+        unsafe { self.this_add_return(v) };
     }
 
     /// [`this_add`](Self::this_add), the word's new value (Linux
     /// this_cpu_add_return)
+    ///
+    /// # Safety
+    /// No other CPU may concurrently mutate this `PerCpu`'s slot for the
+    /// calling CPU (remote CPUs may only read it atomically).
     #[inline]
-    pub fn this_add_return(&self, v: i64) -> i64 {
+    pub unsafe fn this_add_return(&self, v: i64) -> i64 {
         match try_this_id() {
             // SAFETY: a static per-CPU variable's word of the calling
-            // CPU, which only it writes; nothing schedules before the add
+            // CPU, which only it writes (caller's contract); nothing
+            // schedules before the add
             Some(c) => unsafe { self.get(c).local_add_return(v) },
             None => self.get(0).atomic_add_return(v),
         }

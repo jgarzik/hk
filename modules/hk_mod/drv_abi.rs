@@ -896,12 +896,12 @@ unsafe extern "C" {
     pub fn hk_module_put(r: *mut HkModRef);
 
     // Sync, wait queues, completions
-    pub fn hk_irq_lock_new(class_id: u32) -> *mut HkIrqSpinLock;
+    pub fn hk_irq_lock_new(class_key: u64) -> *mut HkIrqSpinLock;
     pub fn hk_irq_lock_acquire(l: *mut HkIrqSpinLock) -> u64;
     pub fn hk_irq_lock_release(l: *mut HkIrqSpinLock, irq_flags: u64);
     pub fn hk_irq_lock_free(l: *mut HkIrqSpinLock);
 
-    pub fn hk_rwsem_new(class_id: u32) -> *mut HkRwSem;
+    pub fn hk_rwsem_new(class_key: u64) -> *mut HkRwSem;
     pub fn hk_rwsem_down_read(r: *mut HkRwSem);
     pub fn hk_rwsem_up_read(r: *mut HkRwSem);
     pub fn hk_rwsem_down_write(r: *mut HkRwSem);
@@ -964,6 +964,7 @@ unsafe extern "C" {
         delay_ms: u64,
     ) -> bool;
     pub fn hk_delayed_work_cancel(wq: *mut HkWorkqueue, dw: *const HkDelayedWork) -> bool;
+    pub fn hk_delayed_work_cancel_sync(wq: *mut HkWorkqueue, dw: *const HkDelayedWork) -> bool;
     pub fn hk_delayed_work_free(dw: *mut HkDelayedWork);
 
     pub fn hk_timer_new(

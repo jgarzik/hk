@@ -468,12 +468,12 @@ impl HkFsOps {
 
 unsafe extern "C" {
     // --- Locks, time, credentials ---
-    pub fn hk_sleep_mutex_new(class_id: u32) -> *mut HkSleepMutex;
+    pub fn hk_sleep_mutex_new(class_key: u64) -> *mut HkSleepMutex;
     pub fn hk_sleep_mutex_free(m: *mut HkSleepMutex);
     pub fn hk_sleep_mutex_lock(m: *const HkSleepMutex);
     pub fn hk_sleep_mutex_unlock(m: *const HkSleepMutex);
 
-    pub fn hk_spin_lock_new(class_id: u32) -> *mut HkSpinLock;
+    pub fn hk_spin_lock_new(class_key: u64) -> *mut HkSpinLock;
     pub fn hk_spin_lock_free(l: *mut HkSpinLock);
     pub fn hk_spin_lock_acquire(l: *const HkSpinLock);
     pub fn hk_spin_lock_release(l: *const HkSpinLock);

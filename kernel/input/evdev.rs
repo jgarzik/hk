@@ -16,6 +16,7 @@ use crate::base::{Device, DeviceInfo, device_create};
 use crate::fs::File;
 use crate::fs::chardev::{CharDevice, DevId, major, register_chardev};
 use crate::fs::flags::O_NONBLOCK;
+use crate::fs::ioctl::{IocDir, IoctlCmd};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
 use crate::sync::IrqSpinlock;
@@ -48,26 +49,6 @@ const CLIENT_RING_CAP: usize = 64;
 const CLOCK_REALTIME: i32 = 0;
 const CLOCK_MONOTONIC: i32 = 1;
 const CLOCK_BOOTTIME: i32 = 7;
-
-const IOC_WRITE: u32 = 1;
-const IOC_READ: u32 = 2;
-
-#[inline]
-fn ioc_dir(cmd: u32) -> u32 {
-    (cmd >> 30) & 0x3
-}
-#[inline]
-fn ioc_size(cmd: u32) -> usize {
-    ((cmd >> 16) & 0x3fff) as usize
-}
-#[inline]
-fn ioc_type(cmd: u32) -> u8 {
-    ((cmd >> 8) & 0xff) as u8
-}
-#[inline]
-fn ioc_nr(cmd: u32) -> u8 {
-    (cmd & 0xff) as u8
-}
 
 /// Sample `(tv_sec, tv_usec)` for the client's selected clock ID.
 fn sample_timestamp(clk_type: u8) -> (i64, i64) {
@@ -502,7 +483,7 @@ impl CharDevice for EvdevSlotCharDevice {
         mask
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         let Some(client) = file.private_arc::<EvdevClient>() else {
             return Err(KernelError::NoDevice);
         };
@@ -555,28 +536,28 @@ fn bits_to_user<const W: usize>(
     Ok(n as i64)
 }
 
-fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: u32, arg: u64) -> Result<i64, KernelError> {
-    if ioc_type(cmd) != b'E' {
+fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: IoctlCmd, arg: u64) -> Result<i64, KernelError> {
+    if cmd.ty() != b'E' {
         return Err(KernelError::NotTty);
     }
-    let nr = ioc_nr(cmd);
-    let dir = ioc_dir(cmd);
-    let size = ioc_size(cmd);
+    let nr = cmd.nr();
+    let dir = cmd.dir();
+    let size = cmd.size();
     let dev = &client.evdev.dev;
 
     match (nr, dir) {
         // EVIOCGVERSION
-        (0x01, IOC_READ) => {
+        (0x01, IocDir::Read) => {
             put_user(arg, EV_VERSION)?;
             Ok(0)
         }
         // EVIOCGID
-        (0x02, IOC_READ) => {
+        (0x02, IocDir::Read) => {
             put_user(arg, dev.id)?;
             Ok(0)
         }
         // EVIOCGREP
-        (0x03, IOC_READ) => {
+        (0x03, IocDir::Read) => {
             let rep = {
                 let st = dev.event_lock.lock();
                 if !st.caps.evbit.test(usize::from(EV_REP)) {
@@ -588,7 +569,7 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: u32, arg: u64) -> Result<i64, Ker
             Ok(0)
         }
         // EVIOCSREP
-        (0x03, IOC_WRITE) => {
+        (0x03, IocDir::Write) => {
             let rep: [u32; 2] = get_user(arg)?;
             {
                 let mut st = dev.event_lock.lock();
@@ -600,7 +581,7 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: u32, arg: u64) -> Result<i64, Ker
             Ok(0)
         }
         // EVIOCGKEYCODE / EVIOCGKEYCODE_V2
-        (0x04, IOC_READ) => {
+        (0x04, IocDir::Read) => {
             if size == 8 {
                 let pair: [u32; 2] = get_user(arg)?;
                 let mut ke = InputKeymapEntry {
@@ -624,7 +605,7 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: u32, arg: u64) -> Result<i64, Ker
             }
         }
         // EVIOCSKEYCODE / EVIOCSKEYCODE_V2
-        (0x04, IOC_WRITE) => {
+        (0x04, IocDir::Write) => {
             if size == 8 {
                 let pair: [u32; 2] = get_user(arg)?;
                 let mut ke = InputKeymapEntry {
@@ -646,32 +627,32 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: u32, arg: u64) -> Result<i64, Ker
             }
         }
         // EVIOCGNAME / EVIOCGPHYS / EVIOCGUNIQ / EVIOCGPROP
-        (0x06, IOC_READ) => str_to_user(&dev.name, arg, size),
-        (0x07, IOC_READ) => str_to_user(&dev.phys, arg, size),
-        (0x08, IOC_READ) => str_to_user(&dev.uniq, arg, size),
-        (0x09, IOC_READ) => {
+        (0x06, IocDir::Read) => str_to_user(&dev.name, arg, size),
+        (0x07, IocDir::Read) => str_to_user(&dev.phys, arg, size),
+        (0x08, IocDir::Read) => str_to_user(&dev.uniq, arg, size),
+        (0x09, IocDir::Read) => {
             let prop = dev.event_lock.lock().caps.propbit;
             bits_to_user(&prop, INPUT_PROP_CNT, arg, size)
         }
         // EVIOCGKEY / EVIOCGLED / EVIOCGSND / EVIOCGSW
-        (0x18, IOC_READ) => {
+        (0x18, IocDir::Read) => {
             let bm = dev.event_lock.lock().key;
             bits_to_user(&bm, KEY_CNT, arg, size)
         }
-        (0x19, IOC_READ) => {
+        (0x19, IocDir::Read) => {
             let bm = dev.event_lock.lock().led;
             bits_to_user(&bm, LED_CNT, arg, size)
         }
-        (0x1a, IOC_READ) => {
+        (0x1a, IocDir::Read) => {
             let bm = dev.event_lock.lock().snd;
             bits_to_user(&bm, SND_CNT, arg, size)
         }
-        (0x1b, IOC_READ) => {
+        (0x1b, IocDir::Read) => {
             let bm = dev.event_lock.lock().sw;
             bits_to_user(&bm, SW_CNT, arg, size)
         }
         // EVIOCGBIT(ev, len)
-        (0x20..=0x3f, IOC_READ) => {
+        (0x20..=0x3f, IocDir::Read) => {
             let ev = u16::from(nr - 0x20);
             let caps = dev.event_lock.lock().caps.clone();
             match ev {
@@ -690,7 +671,7 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: u32, arg: u64) -> Result<i64, Ker
             }
         }
         // EVIOCGABS(abs)
-        (0x40..=0x7f, IOC_READ) => {
+        (0x40..=0x7f, IocDir::Read) => {
             let abs = usize::from(nr - 0x40);
             let info = dev
                 .event_lock
@@ -702,7 +683,7 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: u32, arg: u64) -> Result<i64, Ker
             Ok(0)
         }
         // EVIOCSABS(abs)
-        (0xc0..=0xff, IOC_WRITE) => {
+        (0xc0..=0xff, IocDir::Write) => {
             let abs = usize::from(nr - 0xc0);
             let info: InputAbsInfo = get_user(arg)?;
             let mut st = dev.event_lock.lock();
@@ -713,7 +694,7 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: u32, arg: u64) -> Result<i64, Ker
             Ok(0)
         }
         // EVIOCGRAB
-        (0x90, IOC_WRITE) => {
+        (0x90, IocDir::Write) => {
             let _m = client.evdev.mutex.lock();
             let Some(handle) = client.evdev.upgrade_handle() else {
                 return Err(KernelError::NoDevice);
@@ -754,7 +735,7 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: u32, arg: u64) -> Result<i64, Ker
             }
         }
         // EVIOCREVOKE
-        (0x91, IOC_WRITE) => {
+        (0x91, IocDir::Write) => {
             if arg != 0 {
                 return Err(KernelError::InvalidArgument);
             }
@@ -776,7 +757,7 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: u32, arg: u64) -> Result<i64, Ker
             Ok(0)
         }
         // EVIOCGMASK
-        (0x92, IOC_READ) => {
+        (0x92, IocDir::Read) => {
             let mask: InputMask = get_user(arg)?;
             if mask.type_ > EV_MAX as u32 {
                 return Err(KernelError::InvalidArgument);
@@ -818,7 +799,7 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: u32, arg: u64) -> Result<i64, Ker
             Ok(0)
         }
         // EVIOCSMASK
-        (0x93, IOC_WRITE) => {
+        (0x93, IocDir::Write) => {
             let mask: InputMask = get_user(arg)?;
             if mask.type_ > EV_MAX as u32 {
                 return Err(KernelError::InvalidArgument);
@@ -844,7 +825,7 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: u32, arg: u64) -> Result<i64, Ker
             Ok(0)
         }
         // EVIOCSCLOCKID
-        (0xa0, IOC_WRITE) => {
+        (0xa0, IocDir::Write) => {
             let clk: i32 = get_user(arg)?;
             if clk != CLOCK_REALTIME && clk != CLOCK_MONOTONIC && clk != CLOCK_BOOTTIME {
                 return Err(KernelError::InvalidArgument);

@@ -101,11 +101,15 @@ fn system_totalpages() -> u64 {
 /// `pthread_exit()` remain visible to OOM scoring.
 #[cfg(not(test))]
 fn task_live_mm(t: &Task, allow_exiting: bool) -> Option<Arc<Mm>> {
+    // Check `mm.users() != 0` directly without calling `mmget_not_zero()`:
+    // dropping an `MmRef` here (under `OOM_LOCK`, and under caller's
+    // `mmap_lock` during memcg OOM) would synchronously run `exit_mmap`
+    // if the victim exited concurrently, causing an AB-BA deadlock.
     if (allow_exiting || !t.has_flag(crate::task::pf::EXITING))
         && let Some(mm) = t.task_lock().mm().map(|m| m.arc().clone())
-        && let Some(live) = crate::mm::mmget_not_zero(&mm)
+        && mm.users() != 0
     {
-        return Some(live.arc().clone());
+        return Some(mm);
     }
     let siblings = crate::task::tasklist::GlobalTaskTable::collect_threads(t.pid, |_, v| {
         if v.task.tid() == t.tid() {
@@ -118,9 +122,9 @@ fn task_live_mm(t: &Task, allow_exiting: bool) -> Option<Arc<Mm>> {
     });
     for sib in siblings {
         if let Some(mm) = sib.task_lock().mm().map(|m| m.arc().clone())
-            && let Some(live) = crate::mm::mmget_not_zero(&mm)
+            && mm.users() != 0
         {
-            return Some(live.arc().clone());
+            return Some(mm);
         }
     }
     None

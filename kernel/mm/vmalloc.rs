@@ -385,7 +385,7 @@ impl VmUser {
                 return None;
             };
             // SAFETY: a fresh frame of ours, not yet shared
-            unsafe { crate::mm::page::clear_page(pa) };
+            unsafe { crate::mm::page::clear_page(crate::mm::PhysAddr::new(pa)) };
             // SAFETY: a fresh frame, ours, handed to the area
             if !unsafe { v.area.map(i, pa) } {
                 crate::FRAME_ALLOCATOR.free(pa);

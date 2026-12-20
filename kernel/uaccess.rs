@@ -33,15 +33,15 @@ use crate::util::pod::{FromBytes, IntoBytes};
 /// p->pagefault_disabled), so it follows the task to whatever CPU it
 /// runs on.
 pub fn pagefault_disable() {
-    crate::task::percpu::current()
-        .pagefault_disabled
-        .fetch_add(1, Ordering::Relaxed);
+    let c = &crate::task::percpu::current().pagefault_disabled;
+    // `pagefault_disabled` is only mutated by `current()` itself.
+    crate::sync::Sole::sole_add(c, 1);
 }
 
 pub fn pagefault_enable() {
-    crate::task::percpu::current()
-        .pagefault_disabled
-        .fetch_sub(1, Ordering::Relaxed);
+    let c = &crate::task::percpu::current().pagefault_disabled;
+    // `pagefault_disabled` is only mutated by `current()` itself.
+    crate::sync::Sole::sole_add(c, u32::MAX);
 }
 
 /// Faults on user addresses must not be resolved here

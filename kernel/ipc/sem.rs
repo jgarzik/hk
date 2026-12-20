@@ -244,8 +244,8 @@ pub struct SemArray {
     /// Complex mode (Linux use_global_lock): written under `global`,
     /// read by the single-operation fast path without it
     use_global_lock: AtomicU32,
-    /// Namespace reference
-    ns: Arc<IpcNamespace>,
+    /// Weak namespace reference (avoids `IpcNamespace <-> SemArray` Arc cycle)
+    ns: alloc::sync::Weak<IpcNamespace>,
 }
 
 /// A pending list: one semaphore's or the array's
@@ -301,9 +301,10 @@ impl<'a> SemLock<'a> {
     /// `un`'s adjustment of semaphore `n` (Linux un->semadj[n]), under
     /// that semaphore's lock as its value is
     fn adj<'s>(&'s mut self, un: &'s SemUndo, n: usize) -> &'s mut i16 {
-        self.covering(n);
-        // SAFETY: as in `sem`: semaphore n is locked for this context
-        // alone, and `&mut self` makes the reference unique
+        let arr = self.covering(n);
+        debug_assert!(core::ptr::eq(un.sma.as_ptr(), arr));
+        // SAFETY: as in `sem`: semaphore n of `un`'s owning array is locked
+        // for this context alone, and `&mut self` makes the reference unique
         unsafe { &mut *un.semadj[n].get() }
     }
 
@@ -385,9 +386,10 @@ impl Drop for SemLock<'_> {
         if g.complex_count != 0 {
             return;
         }
-        while let Some(q) = g.pending_alter.pop_front() {
-            // SAFETY: a queued entry is live (see `SemQueue`)
-            let n = unsafe { &*q }.sops[0].sem_num as usize;
+        let mut cur = g.pending_alter.cursor_front_mut();
+        while let Some(q_ref) = cur.current() {
+            let n = q_ref.sops[0].sem_num as usize;
+            let q = cur.remove_current().expect("cursor at current");
             // SAFETY: complex mode, under the global lock (as `sem`)
             let s = unsafe { &mut *arr.sems[n].data.get() };
             // SAFETY: live, and just taken off its only list
@@ -496,21 +498,16 @@ fn unlinked(l: &mut SemLock<'_>, q: &SemQueue) {
 fn wake_const_ops(l: &mut SemLock<'_>, at: Pending, wq: &mut WakeQ) -> bool {
     let mut list = l.take(at, false);
     let mut done = false;
-    let mut cur = list.front();
-    while let Some(p) = cur {
-        // SAFETY: `p` is on `list`; its successor is read before it may
-        // leave
-        cur = unsafe { list.next(p) };
-        // SAFETY: a linked entry is live (see `SemQueue`)
-        let q = unsafe { &*p };
+    let mut cur = list.cursor_front_mut();
+    while let Some(q) = cur.current() {
         let r = retry(l, q);
         if r == Ok(Semop::Blocks) {
+            cur.move_next();
             continue;
         }
-        // SAFETY: on `list`
-        unsafe { list.remove(p) };
         unlinked(l, q);
         done |= r.is_ok();
+        let p = cur.remove_current().expect("cursor at current");
         // SAFETY: just unlinked, under the locks
         unsafe { complete(p, r.map(|_| ()), wq) };
     }
@@ -544,41 +541,35 @@ fn do_smart_wakeup_zero(l: &mut SemLock<'_>, sops: Option<&[Sembuf]>, wq: &mut W
 /// array's list has entries (check_restart)
 fn update_queue(l: &mut SemLock<'_>, at: Pending, wq: &mut WakeQ) {
     let mut list = l.take(at, true);
-    'again: loop {
-        let mut cur = list.front();
-        while let Some(p) = cur {
-            // A semaphore at zero lets no decrement through (and single
-            // increments never wait)
-            if let Pending::Sem(n) = at
-                && l.sem(n).val == 0
-            {
-                break 'again;
-            }
-            // SAFETY: `p` is on `list`; its successor is read before it
-            // may leave
-            cur = unsafe { list.next(p) };
-            // SAFETY: a linked entry is live (see `SemQueue`)
-            let q = unsafe { &*p };
-            let r = retry(l, q);
-            if r == Ok(Semop::Blocks) {
-                continue;
-            }
-            // SAFETY: on `list`
-            unsafe { list.remove(p) };
-            unlinked(l, q);
-            let mut restart = false;
-            if r.is_ok() {
-                do_smart_wakeup_zero(l, Some(&q.sops), wq);
-                restart = q.sops.len() > 1 || matches!(at, Pending::Array) && !list.is_empty();
-            }
-            // SAFETY: just unlinked, under the locks; `q` is not used
-            // after this
-            unsafe { complete(p, r.map(|_| ()), wq) };
-            if restart {
-                continue 'again;
-            }
+    let mut cur = list.cursor_front_mut();
+    while let Some(q) = cur.current() {
+        // A semaphore at zero lets no decrement through (and single
+        // increments never wait)
+        if let Pending::Sem(n) = at
+            && l.sem(n).val == 0
+        {
+            break;
         }
-        break;
+        let r = retry(l, q);
+        if r == Ok(Semop::Blocks) {
+            cur.move_next();
+            continue;
+        }
+        unlinked(l, q);
+        let multi = q.sops.len() > 1;
+        if r.is_ok() {
+            // `list` is taken out of `l` and `do_smart_wakeup_zero` only
+            // touches `pending_const` lists, never `at`'s alter list.
+            do_smart_wakeup_zero(l, Some(&q.sops), wq);
+        }
+        let p = cur.remove_current().expect("cursor at current");
+        let restart = r.is_ok() && (multi || matches!(at, Pending::Array) && !cur.is_list_empty());
+        // SAFETY: just unlinked, under the locks; `q` is not used
+        // after this
+        unsafe { complete(p, r.map(|_| ()), wq) };
+        if restart {
+            cur.reset();
+        }
     }
     l.put(at, true, list);
 }
@@ -681,7 +672,7 @@ impl SemArray {
                 list_id: ArcList::new(),
             }),
             use_global_lock: AtomicU32::new(0),
-            ns,
+            ns: Arc::downgrade(&ns),
         })
     }
 
@@ -777,31 +768,55 @@ impl IpcObject for SemArray {
     fn destroy(&self) {
         let mut wq = WakeQ::new();
         let mut dead = ArcList::<UndoIdA>::new();
-        {
-            let mut l = self.lock_all();
-            let g = l.global().expect("complex mode");
-            while let Some(un) = g.list_id.pop_front() {
-                un.unlink_proc();
-                dead.push_back(un);
-            }
-            g.complex_count = 0;
-            let eidrm = Err(KernelError::IdentifierRemoved);
-            let lists = (0..self.nsems as usize)
-                .map(Pending::Sem)
-                .chain([Pending::Array]);
-            for at in lists {
-                for alter in [true, false] {
-                    let list = l.list(at, alter).expect("complex mode");
-                    while let Some(q) = list.pop_front() {
-                        // SAFETY: just unlinked, under the locks
-                        unsafe { complete(q, eidrm, &mut wq) };
+        // Drain undo structures in bounded stack batches so any upgraded
+        // `Arc<SemUndoList>` is always dropped outside `SemArray.global`
+        // without allocating under the spinlock.
+        loop {
+            let mut ulps: [Option<Arc<SemUndoList>>; 16] = [const { None }; 16];
+            let mut n_ulps = 0usize;
+            let more = {
+                let mut l = self.lock_all();
+                let g = l.global().expect("complex mode");
+                while n_ulps < ulps.len() {
+                    let Some(un) = g.list_id.pop_front() else {
+                        break;
+                    };
+                    if let Some(ulp) = un.unlink_proc() {
+                        ulps[n_ulps] = Some(ulp);
+                        n_ulps += 1;
                     }
+                    dead.push_back(un);
                 }
+                if !g.list_id.is_empty() {
+                    true
+                } else {
+                    g.complex_count = 0;
+                    let eidrm = Err(KernelError::IdentifierRemoved);
+                    let lists = (0..self.nsems as usize)
+                        .map(Pending::Sem)
+                        .chain([Pending::Array]);
+                    for at in lists {
+                        for alter in [true, false] {
+                            let list = l.list(at, alter).expect("complex mode");
+                            while let Some(q) = list.pop_front() {
+                                // SAFETY: just unlinked, under the locks
+                                unsafe { complete(q, eidrm, &mut wq) };
+                            }
+                        }
+                    }
+                    false
+                }
+            };
+            drop(ulps);
+            if !more {
+                break;
             }
         }
         drop(dead);
         wq.wake();
-        self.ns.used_sems.fetch_sub(self.nsems, Ordering::Relaxed);
+        if let Some(ns) = self.ns.upgrade() {
+            ns.used_sems.fetch_sub(self.nsems, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1314,18 +1329,21 @@ crate::adapter!(UndoIdA, SemUndo, list_id);
 impl SemUndo {
     /// Off its undo list (freeary): the list's lock nests inside the
     /// array's global lock, which the caller holds with the entry just
-    /// taken off `list_id`
-    fn unlink_proc(&self) {
+    /// taken off `list_id`. Returns the upgraded `Arc<SemUndoList>` so the
+    /// caller drops it after releasing `SemArray.global`.
+    fn unlink_proc(&self) -> Option<Arc<SemUndoList>> {
         let Some(ulp) = self.ulp.upgrade() else {
             // The list is being freed: its drop takes the entry off
             self.semid.store(-1, Ordering::Relaxed);
-            return;
+            return None;
         };
         let mut lp = ulp.list_proc.lock();
         self.semid.store(-1, Ordering::Relaxed);
         // SAFETY: on its undo list while it was on `list_id` (both
         // change together) and the list is alive
         drop(unsafe { lp.remove(self) });
+        drop(lp);
+        Some(ulp)
     }
 
     fn semid(&self) -> i32 {
@@ -1366,9 +1384,7 @@ fn lookup_undo(
     semid: i32,
     sma: &Arc<SemArray>,
 ) -> Option<Arc<SemUndo>> {
-    let un: *const SemUndo = list.iter().find(|u| u.is(semid, sma))?;
-    // SAFETY: found on `list`, which holds a reference to it
-    let un = unsafe { list.remove(&*un) };
+    let un = list.remove_first(|u| u.is(semid, sma))?;
     list.push_front(un.clone());
     Some(un)
 }
@@ -1497,18 +1513,20 @@ pub fn exit_sem(t: &Task) {
             drop(un);
             continue;
         };
-        // Removed (IPC_RMID): freeary takes the entry off (Linux:
-        // continue)
+        // Removed (IPC_RMID): avoid hammering `sma.lock_all()` while
+        // `destroy()` is acquiring it to unlink `un` from `ulp.list_proc`.
+        if sma.perm().is_deleted() {
+            crate::task::percpu::yield_now();
+            continue;
+        }
         let Ok(mut l) = sma.lock_valid() else {
+            crate::task::percpu::yield_now();
             continue;
         };
         let mut lp = ulp.list_proc.lock();
-        let un: *const SemUndo = match lp.iter().find(|u| u.is(semid, &sma)) {
-            Some(un) => un,
-            None => continue,
+        let Some(un) = lp.remove_first(|u| u.is(semid, &sma)) else {
+            continue;
         };
-        // SAFETY: found on the undo list, which holds a reference
-        let un = unsafe { lp.remove(&*un) };
         drop(lp);
         let g = l.global().expect("complex mode");
         // SAFETY: on `list_id` while it was on the undo list (both

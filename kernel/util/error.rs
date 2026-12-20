@@ -384,6 +384,13 @@ impl SysRet for KernelResult<i32> {
     }
 }
 
+impl SysRet for KernelResult<crate::task::Fd> {
+    #[inline]
+    fn ret(self) -> i64 {
+        self.map_or_else(KernelError::sysret, i64::from)
+    }
+}
+
 impl SysRet for KernelResult<u32> {
     #[inline]
     fn ret(self) -> i64 {

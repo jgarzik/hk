@@ -252,9 +252,9 @@ fn write_back_offset(
 /// # Returns
 /// Number of bytes transferred, or negative errno
 pub fn sys_splice(
-    fd_in: i32,
+    fd_in: crate::task::Fd,
     off_in: UserPtr<i64>,
-    fd_out: i32,
+    fd_out: crate::task::Fd,
     off_out: UserPtr<i64>,
     len: usize,
     flags: u32,
@@ -604,7 +604,12 @@ fn pipe_page(gfp: Gfp) -> Option<Arc<PipePage>> {
 ///
 /// # Returns
 /// Number of bytes duplicated, or negative errno
-pub fn sys_tee(fd_in: i32, fd_out: i32, len: usize, flags: u32) -> KernelResult<usize> {
+pub fn sys_tee(
+    fd_in: crate::task::Fd,
+    fd_out: crate::task::Fd,
+    len: usize,
+    flags: u32,
+) -> KernelResult<usize> {
     if len == 0 {
         return Ok(0);
     }
@@ -651,7 +656,7 @@ pub fn sys_tee(fd_in: i32, fd_out: i32, len: usize, flags: u32) -> KernelResult<
 /// # Returns
 /// Number of bytes spliced, or negative errno
 pub fn sys_vmsplice(
-    fd: i32,
+    fd: crate::task::Fd,
     iov: UserPtr<IoVec>,
     nr_segs: usize,
     flags: u32,
@@ -742,8 +747,8 @@ fn page_from_user(addr: u64, len: u64) -> KernelResult<PipeBuffer> {
 /// # Returns
 /// Number of bytes sent, or negative errno
 pub fn sys_sendfile64(
-    out_fd: i32,
-    in_fd: i32,
+    out_fd: crate::task::Fd,
+    in_fd: crate::task::Fd,
     offset: UserPtr<i64>,
     count: usize,
 ) -> KernelResult<usize> {
@@ -755,7 +760,12 @@ pub fn sys_sendfile64(
 /// Linux do_sendfile: `count` bytes of `in_fd` at `pos` (None: its
 /// position) to `out_fd`, cut to MAX_RW_COUNT and to the smaller
 /// s_maxbytes of the two files (EOVERFLOW at or past it)
-fn do_sendfile(out_fd: i32, in_fd: i32, pos: Option<u64>, count: usize) -> KernelResult<usize> {
+fn do_sendfile(
+    out_fd: crate::task::Fd,
+    in_fd: crate::task::Fd,
+    pos: Option<u64>,
+    count: usize,
+) -> KernelResult<usize> {
     let in_file = fget(in_fd)?;
     if !in_file.is_readable() {
         return Err(KernelError::BadFd);
@@ -857,9 +867,9 @@ fn do_sendfile_to_file(
 /// ETXTBSY (swap files), EOVERFLOW (an offset plus the length wraps),
 /// EFBIG (output limits).
 pub fn sys_copy_file_range(
-    fd_in: i32,
+    fd_in: crate::task::Fd,
     off_in: UserPtr<i64>,
-    fd_out: i32,
+    fd_out: crate::task::Fd,
     off_out: UserPtr<i64>,
     len: u64,
     flags: u32,

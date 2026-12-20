@@ -1,7 +1,6 @@
 //! execve implementation
 //!
 //! Replaces the current process image with a new program.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use crate::arch::ArchPageTable;
 use crate::fs::FileRef;
@@ -374,6 +373,8 @@ fn setup_user_stack<FA: FrameAlloc<PhysAddr = u64>>(
     for i in 0..mapped {
         let va = map_bottom + (i as u64 * PAGE_SIZE);
         let frame = user_frame()?;
+        // SAFETY: `frame` is a newly allocated physical page mapped in the
+        // kernel direct map with no other references yet.
         unsafe {
             ::core::ptr::write_bytes(crate::arch::phys_to_virt(frame), 0, PAGE_SIZE as usize);
         }
@@ -846,6 +847,9 @@ fn apply_relocations(
         let value = (base_addr as i64).wrapping_add(reloc.addend) as u64;
 
         if let Some(phys) = page_table.translate(target_vaddr) {
+            // SAFETY: `target_vaddr` is 8-byte aligned and translated to a
+            // newly allocated page owned exclusively by the not-yet-running
+            // exec address space.
             unsafe {
                 let ptr = phys_to_virt(phys).cast::<u64>();
                 core::ptr::write_volatile(ptr, value);
@@ -1219,10 +1223,9 @@ fn de_thread(me: &crate::task::Task) -> KernelResult<()> {
         return Ok(());
     };
     if exec_waits(me) {
-        if !sig.start_exec(me) {
+        if !crate::signal::start_exec_and_zap(me, &sig) {
             return Err(KernelError::WouldBlock);
         }
-        crate::signal::zap_group_others(me);
         // Woken by each release of one of its threads and by its
         // leader's exit (Linux de_thread: TASK_KILLABLE until
         // notify_count drops, wake_up_process(sig->group_exec_task)
@@ -1238,7 +1241,7 @@ fn de_thread(me: &crate::task::Task) -> KernelResult<()> {
             schedule();
         };
         set_current_state(SleepState::Running);
-        sig.end_exec(me);
+        crate::signal::end_exec(me, &sig);
         r?;
     }
     // Released after TASKLIST: the old leader and exited threads
@@ -1616,7 +1619,7 @@ pub fn sys_execveat(
     let inaccessible = via_fd
         && crate::fs::syscall::current_fd_table()
             .lock()
-            .get_fd_flags(dirfd)
+            .get_fd_flags(super::Fd::from_raw(dirfd))
             & crate::io::pipe::FD_CLOEXEC
             != 0;
     let mut open = |_: &[u8]| exec_lookup(dirfd, &path, flags).and_then(crate::fs::open_exec);
@@ -1951,6 +1954,9 @@ pub fn exec_replace_image(
     // Leave the old tables before releasing them: their frames may be
     // reused at once by another CPU
     crate::mm::tlb::switch_mm(Some(&new));
+    // Refresh this CPU's membarrier cache for the new mm before dropping
+    // the old mm (Linux membarrier_exec_mmap).
+    crate::task::percpu::membarrier_exec_mm(&new);
     drop(new);
     drop(old);
     // Wake a waiting vfork parent only after switching away from its mm
@@ -1966,6 +1972,8 @@ pub fn exec_replace_image(
 
     // Jump to user mode at the new entry point
     // This function never returns
+    // SAFETY: the new address space, entry point, user stack, and kernel
+    // stack top are fully initialized and all locks/guards were dropped.
     unsafe {
         CurrentArch::jump_to_user(entry_point, user_sp, kstack_top, syscall_nr);
     }

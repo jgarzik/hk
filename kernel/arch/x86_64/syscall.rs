@@ -7,7 +7,6 @@
 //!
 //! The SYS_* constants are x86-64 Linux ABI specific. Other architectures
 //! (e.g., aarch64) have different syscall numbers.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use crate::syscall::Sys;
 use crate::uaccess::UserPtr;
@@ -768,6 +767,7 @@ const SYSCALL_FLAG_MASK: u64 = 0x25_7fd5;
 /// Initialize syscall/sysret mechanism
 pub fn init() {
     // Enable SYSCALL instruction by setting EFER.SCE
+    // SAFETY: x86-64 supports `MSR_EFER`; setting `EFER_SCE` enables `syscall`/`sysret`.
     unsafe {
         let efer = rdmsr(MSR_EFER);
         wrmsr(MSR_EFER, efer | EFER_SCE);
@@ -788,6 +788,8 @@ pub fn init() {
     // SFMASK: flags to clear on syscall
     let sfmask = SYSCALL_FLAG_MASK;
 
+    // SAFETY: `star`, `lstar`, and `sfmask` hold valid GDT selectors, the
+    // kernel `syscall_entry` symbol, and architectural RFLAGS mask bits.
     unsafe {
         wrmsr(MSR_STAR, star);
         wrmsr(MSR_LSTAR, lstar);
@@ -825,10 +827,14 @@ pub fn x86_64_syscall_dispatch(
             crate::fs::syscall::sys_chown(UserPtr::new(args[0]), args[1] as u32, args[2] as u32)
                 .ret() as u64
         }
-        SYS_DUP2 => crate::fs::syscall::sys_dup2(args[0] as i32, args[1] as i32).ret() as u64,
+        SYS_DUP2 => crate::fs::syscall::sys_dup2(
+            crate::task::Fd::from_raw(args[0] as i32),
+            crate::task::Fd::from_raw(args[1] as i32),
+        )
+        .ret() as u64,
         SYS_EPOLL_CREATE => crate::io::epoll::sys_epoll_create(args[0] as i32).ret() as u64,
         SYS_EPOLL_WAIT => crate::io::epoll::sys_epoll_wait(
-            args[0] as i32,
+            crate::task::Fd::from_raw(args[0] as i32),
             crate::uaccess::UserPtr::new(args[1]),
             args[2] as i32,
             args[3] as i32,
@@ -837,10 +843,12 @@ pub fn x86_64_syscall_dispatch(
         // eventfd2 without flags
         SYS_EVENTFD => crate::time::time_syscall::sys_eventfd2(args[0] as u32, 0).ret() as u64,
         SYS_FORK => crate::task::syscall::sys_fork().ret() as u64,
-        SYS_GETDENTS => {
-            crate::fs::syscall::sys_getdents(args[0] as i32, UserPtr::new(args[1]), args[2]).ret()
-                as u64
-        }
+        SYS_GETDENTS => crate::fs::syscall::sys_getdents(
+            crate::task::Fd::from_raw(args[0] as i32),
+            UserPtr::new(args[1]),
+            args[2],
+        )
+        .ret() as u64,
         SYS_GETPGRP => crate::task::syscall::sys_getpgid(0).ret() as u64,
         SYS_INOTIFY_INIT => crate::io::inotify::sys_inotify_init().ret() as u64,
         SYS_IOPERM => super::process::sys_ioperm(args[0], args[1], args[2] as i32).ret() as u64,

@@ -468,7 +468,7 @@ pub(crate) fn cloexec(on: bool) -> u32 {
 }
 
 /// timerfd_create(clockid, flags): the new descriptor
-pub fn sys_timerfd_create(clockid: i32, flags: i32) -> KernelResult<i32> {
+pub fn sys_timerfd_create(clockid: i32, flags: i32) -> KernelResult<crate::task::Fd> {
     // Linux timerfd_create: realtime, monotonic, boottime and the two
     // alarm clocks (CAP_WAKE_ALARM, else EPERM)
     match clockid {
@@ -489,7 +489,7 @@ pub fn sys_timerfd_create(clockid: i32, flags: i32) -> KernelResult<i32> {
 
 /// timerfd_settime(fd, flags, new_value, old_value)
 pub fn sys_timerfd_settime(
-    fd: i32,
+    fd: crate::task::Fd,
     flags: i32,
     new_value: UserPtr<ITimerSpec>,
     old_value: UserPtr<ITimerSpec>,
@@ -513,7 +513,10 @@ pub fn sys_timerfd_settime(
 }
 
 /// timerfd_gettime(fd, curr_value)
-pub fn sys_timerfd_gettime(fd: i32, curr_value: UserPtr<ITimerSpec>) -> KernelResult<()> {
+pub fn sys_timerfd_gettime(
+    fd: crate::task::Fd,
+    curr_value: UserPtr<ITimerSpec>,
+) -> KernelResult<()> {
     if !user_ok(curr_value) {
         return Err(KernelError::BadAddress);
     }
@@ -527,7 +530,7 @@ pub fn sys_timerfd_gettime(fd: i32, curr_value: UserPtr<ITimerSpec>) -> KernelRe
 // ============================================================================
 
 /// eventfd2(initval, flags): the new descriptor
-pub fn sys_eventfd2(initval: u32, flags: i32) -> KernelResult<i32> {
+pub fn sys_eventfd2(initval: u32, flags: i32) -> KernelResult<crate::task::Fd> {
     let valid_flags = efd_flags::EFD_CLOEXEC | efd_flags::EFD_NONBLOCK | efd_flags::EFD_SEMAPHORE;
     if flags & !valid_flags != 0 {
         return Err(KernelError::InvalidArgument);

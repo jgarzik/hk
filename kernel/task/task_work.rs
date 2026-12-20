@@ -64,6 +64,31 @@ impl CallbackHead {
         // SAFETY: the caller's contract is the function's
         unsafe { func(cb) }
     }
+
+    /// Recover the enclosing owner pointer from an embedded `CallbackHead`
+    /// at byte offset `offset` (Linux `container_of`).
+    ///
+    /// # Safety
+    /// `cb` must be the embedded `CallbackHead` at byte offset `offset` inside
+    /// a live allocation of `T`.
+    #[inline]
+    pub unsafe fn owner<T>(cb: *const CallbackHead, offset: usize) -> core::ptr::NonNull<T> {
+        // SAFETY: caller guarantees `cb` is at byte offset `offset` in a live `T`.
+        unsafe { crate::util::container_of(cb.cast::<u8>(), offset) }
+    }
+
+    /// Recover the enclosing `Arc<T>` whose raw reference was handed to the
+    /// callback list via `Arc::into_raw`.
+    ///
+    /// # Safety
+    /// `cb` must be the embedded `CallbackHead` at byte offset `offset` inside
+    /// a live `T` whose single `Arc::into_raw` reference is transferred here.
+    #[inline]
+    pub unsafe fn owner_arc<T>(cb: *const CallbackHead, offset: usize) -> Arc<T> {
+        // SAFETY: caller transfers ownership of one `Arc<T>` raw pointer
+        // corresponding to the enclosing `T` recovered at `offset`.
+        unsafe { Arc::from_raw(Self::owner::<T>(cb, offset).as_ptr()) }
+    }
 }
 
 /// How a task is told of queued work (Linux enum task_work_notify_mode)

@@ -20,6 +20,7 @@ use crate::sync::spin::Mutex;
 use crate::sync::{RwSem, RwSemReadGuard, RwSemWriteGuard};
 use crate::util::error::{KernelError, KernelResult};
 
+pub mod addr;
 pub mod anon_vma;
 #[cfg(feature = "mmcheck")]
 pub mod check;
@@ -61,6 +62,7 @@ pub mod vmstat;
 pub mod writeback;
 pub mod xarray;
 
+pub use addr::{Pfn, PhysAddr};
 pub use swap::swap_entry::SwapEntry;
 pub use swap::swapfile::{SWAP_FLAG_DISCARD, SWAP_FLAG_PREFER, sys_swapoff, sys_swapon};
 
@@ -302,6 +304,58 @@ impl MmStruct {
             i.i_mapping()
                 .i_mmap
                 .update(self.pgd, old_start, |c| *c = new);
+        }
+    }
+
+    /// Atomically update rmap / `i_mmap` for a VMA split (`v` shrunk,
+    /// `new_vma` inserted) under a single write lock per tree.
+    fn relink_split(&self, v: &Vma, new_vma: &Vma) {
+        if v.anon_vma.is_some() || !v.anon_vma_ancestors.is_empty() {
+            let updated = avc_of(&self.owner, self.pgd, v);
+            let inserted = avc_of(&self.owner, self.pgd, new_vma);
+            anon_vma::AnonVma::split_vma(
+                &v.anon_vma_ancestors,
+                v.anon_vma.as_ref(),
+                self.pgd,
+                v.start,
+                &updated,
+                &inserted,
+            );
+        }
+        if let Some(i) = v.inode() {
+            if new_vma.shared_maywrite() {
+                i.i_mapping().allow_writable();
+            }
+            let updated = file_avc_of(&self.owner, self.pgd, v);
+            let inserted = file_avc_of(&self.owner, self.pgd, new_vma);
+            i.i_mapping()
+                .i_mmap
+                .split(self.pgd, v.start, updated, inserted);
+        }
+    }
+
+    /// Atomically update rmap / `i_mmap` for a VMA merge (`kept` expanded,
+    /// `removed` dropped) under a single write lock per tree.
+    fn relink_merge(&self, kept: &Vma, removed: &Vma) {
+        if kept.anon_vma.is_some() || !kept.anon_vma_ancestors.is_empty() {
+            let updated = avc_of(&self.owner, self.pgd, kept);
+            anon_vma::AnonVma::merge_vma(
+                &kept.anon_vma_ancestors,
+                kept.anon_vma.as_ref(),
+                self.pgd,
+                kept.start,
+                &updated,
+                removed.start,
+            );
+        }
+        if let Some(i) = kept.inode() {
+            if removed.shared_maywrite() {
+                i.i_mapping().unmap_writable();
+            }
+            let updated = file_avc_of(&self.owner, self.pgd, kept);
+            i.i_mapping()
+                .i_mmap
+                .merge(self.pgd, kept.start, updated, removed.start);
         }
     }
 
@@ -821,12 +875,10 @@ impl MmStruct {
             new_vma.offset += split_addr - vma.start;
         }
 
-        // Truncate original VMA to end at split point
-        self.set_end(vma_idx, split_addr);
-
-        // Insert new VMA after the original
-        // (VMA list remains sorted since new_vma.start > vmas[vma_idx].start)
-        self.link(&new_vma);
+        // Truncate original VMA and link the split sibling atomically under
+        // rmap / i_mmap write locks so concurrent walks never miss a range.
+        self.vmas[vma_idx].end = split_addr;
+        self.relink_split(&self.vmas[vma_idx], &new_vma);
         self.vmas.insert(vma_idx + 1, new_vma);
 
         Some(vma_idx + 1)
@@ -845,11 +897,10 @@ impl MmStruct {
             return false;
         }
         if self.vmas[idx].can_merge_with(&self.vmas[idx + 1]) {
-            // Remove second VMA (no accounting change - same total memory)
+            // Remove second VMA and extend first atomically in rmap / i_mmap
             let next = self.vmas.remove(idx + 1);
-            self.unlink(&next);
-            // Extend first VMA to cover second
-            self.set_end(idx, next.end);
+            self.vmas[idx].end = next.end;
+            self.relink_merge(&self.vmas[idx], &next);
             return true;
         }
         false
@@ -864,11 +915,10 @@ impl MmStruct {
             return false;
         }
         if self.vmas[idx - 1].can_merge_with(&self.vmas[idx]) {
-            // Remove this VMA (no accounting change - same total memory)
+            // Remove this VMA and extend previous atomically in rmap / i_mmap
             let cur = self.vmas.remove(idx);
-            self.unlink(&cur);
-            // Extend previous VMA to cover this one
-            self.set_end(idx - 1, cur.end);
+            self.vmas[idx - 1].end = cur.end;
+            self.relink_merge(&self.vmas[idx - 1], &cur);
             return true;
         }
         false

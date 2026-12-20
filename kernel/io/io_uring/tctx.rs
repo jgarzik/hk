@@ -44,6 +44,9 @@ pub struct Tctx {
     /// and walked by the cancel's polls, thread context (Linux keeps
     /// tctx->xa changed only by its task); -> `IoRing.poll_files`
     polled: crate::sync::Mutex<KVec<Weak<IoRing>>>,
+    /// Rings where this task has (or had) deferred (`IOSQE_IO_DRAIN`)
+    /// requests so `cancel` can drain and cancel them on exit/exec.
+    deferred: crate::sync::Mutex<KVec<Weak<IoRing>>>,
     /// Its io-wq, made by its first request that needs one and gone at
     /// exit or exec (Linux tctx->io_wq, tctx->in_cancel)
     io_wq: WqSlot<IoWq>,
@@ -144,6 +147,7 @@ impl Tctx {
             inflight: AtomicU32::new(0),
             idle: WaitQueue::new(),
             polled: crate::sync::Mutex::new(KVec::new()),
+            deferred: crate::sync::Mutex::new(KVec::new()),
             io_wq: WqSlot::new(),
         })?;
         // Named weakly: a queued callback never keeps the context alive
@@ -204,6 +208,21 @@ impl Tctx {
         note_live(&mut self.polled.lock(), r)
     }
 
+    /// Note that the task has deferred (`IOSQE_IO_DRAIN`) requests on `r`
+    pub fn note_deferred(&self, r: &Arc<IoRing>) -> KernelResult<()> {
+        note_live(&mut self.deferred.lock(), r)
+    }
+
+    /// Cancel any deferred requests owned by this task across rings it
+    /// submitted to (prevents pre-exec deferred requests surviving exec)
+    fn cancel_deferred(&self) {
+        let mut l = self.deferred.lock();
+        prune(&mut l);
+        for r in l.iter().filter_map(Weak::upgrade) {
+            r.cancel_tctx_deferred(self);
+        }
+    }
+
     /// Poll the IOPOLL rings the task issued on, once; rings gone are
     /// dropped from the list
     fn poll_rings(&self) {
@@ -226,6 +245,7 @@ impl Tctx {
         if let Some(wq) = self.io_wq.cancel_start() {
             wq.cancel();
         }
+        self.cancel_deferred();
         loop {
             task_work_run();
             self.poll_rings();

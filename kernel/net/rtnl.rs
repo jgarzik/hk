@@ -190,7 +190,7 @@ pub fn unregister_netdevice(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
     }
     let peer = dev.detach_peer();
     dev_close(rtnl, &net, dev);
-    net.unlist_device(dev);
+    net.unlist_device(rtnl, dev);
     dev.detach_ops(rtnl);
     netdev_unregister_notify(rtnl, &net, dev);
     rtnetlink::notify_dellink(&net, dev);
@@ -514,11 +514,11 @@ pub fn dev_change_net_namespace(
         return Err(KernelError::AlreadyExists);
     };
 
-    let new_ifindex = target.alloc_ifindex_prefer(dev.ifindex());
+    let new_ifindex = target.alloc_ifindex_prefer(rtnl, dev.ifindex());
 
     // Close device and flush all old-namespace state.
     dev_close(rtnl, &old_net, dev);
-    old_net.unlist_device(dev);
+    old_net.unlist_device(rtnl, dev);
     netdev_unregister_notify(rtnl, &old_net, dev);
     rtnetlink::notify_dellink(&old_net, dev);
 
@@ -531,7 +531,7 @@ pub fn dev_change_net_namespace(
     dev.set_net(target, new_ifindex);
     dev.in_dev().init(target, &new_name);
     crate::net::inet::netconf::notify_new(target, dev);
-    target.list_device(Arc::clone(dev));
+    target.list_device(rtnl, Arc::clone(dev));
     target.fib.rules.attach(dev);
     // Retag sysfs entries and emit "add" uevent in the target namespace.
     let _ = crate::net::sysfs::netdev_rename_kobject(dev, &new_name, target.id);

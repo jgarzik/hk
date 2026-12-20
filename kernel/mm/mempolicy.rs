@@ -594,7 +594,7 @@ fn do_mbind(
 fn target_nodes(pol: Option<&Mempolicy>) -> u64 {
     match pol {
         Some(p) if p.mode != MPOL_LOCAL => p.nodes,
-        _ => 1u64 << NUMA_TOPOLOGY.lock().cpu_to_node(crate::cpu::this_id()),
+        _ => 1u64 << crate::mm::numa::current_cpu_node(),
     }
 }
 
@@ -654,7 +654,7 @@ impl Queue {
     /// The page at `phys` (Linux queue_folio_required and the checks
     /// after it); Err stops the walk (MPOL_MF_STRICT alone)
     fn page(&mut self, phys: u64) -> Result<(), ()> {
-        if crate::mm::page::phys_to_page(phys).is_none() {
+        if crate::mm::page::phys_to_page(crate::mm::PhysAddr::new(phys)).is_none() {
             return Ok(());
         }
         let node = crate::mm::numa::node_of(&self.spans, phys / PAGE_SIZE);

@@ -429,7 +429,7 @@ impl Aops for BdevAops {
     /// unread (EIO)
     fn read_folio(&self, inode: &Inode, phys: u64, _index: u64) -> Result<(), KernelError> {
         if let Err(e) = inode_bdev(inode) {
-            crate::mm::page::unlock_page(phys);
+            crate::mm::page::unlock_page(crate::mm::PhysAddr::new(phys));
             return Err(e);
         }
         buffer::block_read_full_folio(inode, phys, blkdev_get_block);
@@ -454,7 +454,7 @@ impl Aops for BdevAops {
     /// takes nothing); the device's size is fixed
     fn write_end(&self, _inode: &Inode, pos: u64, len: usize, copied: usize, phys: u64) -> usize {
         let n = buffer::block_write_end(phys, pos, len, copied);
-        crate::mm::page::unlock_page(phys);
+        crate::mm::page::unlock_page(crate::mm::PhysAddr::new(phys));
         filemap::put_page(phys);
         n
     }
@@ -465,7 +465,7 @@ impl Aops for BdevAops {
     fn write_begin_nowait(&self, inode: &Inode, pos: u64, len: usize) -> Result<u64, KernelError> {
         let phys = filemap::grab_nowait(inode, pos, len)?;
         if let Err(e) = buffer::block_write_begin_int(inode, phys, pos, len, blkdev_get_block) {
-            crate::mm::page::unlock_page(phys);
+            crate::mm::page::unlock_page(crate::mm::PhysAddr::new(phys));
             filemap::put_page(phys);
             return Err(e);
         }
@@ -811,7 +811,7 @@ impl FileOps for BlockFileOps {
         }
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
-        blkdev_ioctl(file, cmd, arg)
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
+        blkdev_ioctl(file, cmd.raw(), arg)
     }
 }

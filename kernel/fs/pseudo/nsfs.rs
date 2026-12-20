@@ -32,6 +32,8 @@ use crate::ns::{MntNamespace, Namespace, NsRef};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 
+use crate::fs::ioctl::{IocDir, IoctlCmd};
+
 /// The nsfs ioctls (Linux uapi nsfs.h: _IO(NSIO, n), _IOR(NSIO, n,
 /// type))
 const NS_GET_USERNS: u32 = 0xb701;
@@ -46,17 +48,17 @@ const NS_GET_TGID_IN_PIDNS: u32 = 0x8004_b709;
 const NS_GET_ID: u32 = 0x8008_b70d;
 /// The extensible ones, by number: _IOR with any size from
 /// MNT_NS_INFO_SIZE_VER0 up (Linux extensible_ioctl_valid)
-const NS_MNT_GET_INFO_NR: u32 = 10;
-const NS_MNT_GET_NEXT_NR: u32 = 11;
-const NS_MNT_GET_PREV_NR: u32 = 12;
+const NS_MNT_GET_INFO_NR: u8 = 10;
+const NS_MNT_GET_NEXT_NR: u8 = 11;
+const NS_MNT_GET_PREV_NR: u8 = 12;
 /// struct mnt_ns_info's first published size
 const MNT_NS_INFO_SIZE_VER0: usize = 16;
 
 /// An extensible NSIO read ioctl numbered `nr` of at least
 /// MNT_NS_INFO_SIZE_VER0 bytes: its size, None for another command
-fn extensible(cmd: u32, nr: u32) -> Option<usize> {
-    let size = ((cmd >> 16) & 0x3fff) as usize;
-    let ok = cmd >> 30 == 2 && (cmd >> 8) & 0xff == 0xb7 && cmd & 0xff == nr;
+fn extensible(cmd: IoctlCmd, nr: u8) -> Option<usize> {
+    let ok = cmd.dir() == IocDir::Read && cmd.ty() == 0xb7 && cmd.nr() == nr;
+    let size = cmd.size();
     (ok && size >= MNT_NS_INFO_SIZE_VER0).then_some(size)
 }
 
@@ -159,7 +161,7 @@ impl FileOps for NsFileOps {
     /// mnt_ns_info, NS_MNT_GET_NEXT/PREV the next or previous one
     /// (EPERM unless the caller may see all namespaces). ENOTTY
     /// otherwise.
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         let ns = file
             .get_inode()
             .and_then(|i| get_proc_ns(&i))
@@ -185,7 +187,8 @@ impl FileOps for NsFileOps {
             };
             return mnt_ns_adjoined_fd(m, prev.is_some(), arg, usize);
         }
-        match cmd {
+        let raw = cmd.raw();
+        match raw {
             NS_GET_USERNS => open_related_ns(ns_get_owner(&ns)?),
             NS_GET_PARENT => open_related_ns(match &ns {
                 NsRef::User(_) => ns_get_owner(&ns)?,
@@ -204,9 +207,9 @@ impl FileOps for NsFileOps {
             NS_GET_PID_FROM_PIDNS
             | NS_GET_TGID_FROM_PIDNS
             | NS_GET_PID_IN_PIDNS
-            | NS_GET_TGID_IN_PIDNS => pidns_ioctl(&ns, cmd, arg),
+            | NS_GET_TGID_IN_PIDNS => pidns_ioctl(&ns, raw, arg),
             NS_GET_MNTNS_ID | NS_GET_ID => {
-                if cmd == NS_GET_MNTNS_ID && !matches!(ns, NsRef::Mnt(_)) {
+                if raw == NS_GET_MNTNS_ID && !matches!(ns, NsRef::Mnt(_)) {
                     return Err(KernelError::InvalidArgument);
                 }
                 crate::uaccess::ioctl_read(arg, || Ok(ns.common().ns_id))
@@ -367,19 +370,21 @@ fn ns_prune_dentry(d: &Dentry) {
             .compare_exchange(me, null_mut(), Ordering::AcqRel, Ordering::Relaxed);
 }
 
-/// The stashed dentry of `ns`, a new reference, if one lives (Linux
-/// path_from_stashed's fast path)
-fn stashed(ns: &NsRef) -> Option<DentryRef> {
+/// The stashed dentry of `ns`, a new reference if live, else the raw pointer
+/// observed (null or a dying dentry whose last reference already dropped) so
+/// `ns_get_path` can replace a dying stash directly with one CAS (Linux
+/// `stash_dentry`).
+fn stashed(ns: &NsRef) -> Result<DentryRef, *mut Dentry> {
     let _g = crate::sync::rcu::read_lock();
     let d = ns.common().stashed.load(Ordering::Acquire);
     if d.is_null() {
-        return None;
+        return Err(null_mut());
     }
     // SAFETY: a stashed dentry is cleared from the stash by its kill
     // (`ns_prune_dentry`) before its memory's grace period starts, and
     // this read guard was taken before the load, so the memory is live;
     // `try_get` refuses one whose last reference went
-    DentryRef::try_get(unsafe { &*d })
+    DentryRef::try_get(unsafe { &*d }).ok_or(d)
 }
 
 /// The file of `ns` (Linux ns_get_path): its stashed dentry, or a new
@@ -388,39 +393,42 @@ fn stashed(ns: &NsRef) -> Option<DentryRef> {
 /// mount. ENOMEM.
 pub fn ns_get_path(ns: NsRef) -> Result<Path, KernelError> {
     let mnt = NSFS.mnt()?;
+    let mut old = match stashed(&ns) {
+        Ok(d) => return Ok(Path::new(mnt, d)),
+        Err(ptr) => ptr,
+    };
+    let inum = ns.inum();
+    let inode = Inode::alloc(Inode::new(
+        u64::from(inum),
+        InodeMode::regular(0o444),
+        0,
+        0,
+        0,
+        crate::time::TIMEKEEPER.current_time(),
+        Some(&mnt.sb),
+        &NULL_INODE_OPS,
+    ))?;
+    let name = alloc::format!("{}:[{inum}]", ns.name());
+    inode.set_private(try_arc(NsInode::new(ns.clone()))?);
+    let d = DentryRef::new(Dentry::new_pseudo(name.as_bytes(), inode, &mnt.sb)?)?;
+    let me = DentryRef::as_ptr(&d).cast_mut();
     loop {
-        if let Some(d) = stashed(&ns) {
-            return Ok(Path::new(mnt, d));
-        }
-        let inum = ns.inum();
-        let inode = Inode::alloc(Inode::new(
-            u64::from(inum),
-            InodeMode::regular(0o444),
-            0,
-            0,
-            0,
-            crate::time::TIMEKEEPER.current_time(),
-            Some(&mnt.sb),
-            &NULL_INODE_OPS,
-        ))?;
-        let name = alloc::format!("{}:[{inum}]", ns.name());
-        inode.set_private(try_arc(NsInode::new(ns.clone()))?);
-        let d = DentryRef::new(Dentry::new_pseudo(name.as_bytes(), inode, &mnt.sb)?)?;
-        let me = DentryRef::as_ptr(&d).cast_mut();
-        match ns.common().stashed.compare_exchange(
-            null_mut(),
-            me,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+        match ns
+            .common()
+            .stashed
+            .compare_exchange(old, me, Ordering::AcqRel, Ordering::Acquire)
+        {
             Ok(_) => return Ok(Path::new(mnt, d)),
-            // Another made one first, or a dead one is still stashed
-            // until its kill clears it (Linux -EAGAIN, retried): ours
-            // was never stashed, so its kill leaves the stash alone
-            Err(_) => {
-                drop(d);
-                core::hint::spin_loop();
-            }
+            // Another thread updated the stash concurrently: try grabbing the
+            // new live entry, or retry CAS against the newly observed dead/null
+            // pointer reusing our already-allocated `d`.
+            Err(_) => match stashed(&ns) {
+                Ok(live) => {
+                    drop(d);
+                    return Ok(Path::new(mnt, live));
+                }
+                Err(cur) => old = cur,
+            },
         }
     }
 }

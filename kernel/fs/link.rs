@@ -477,6 +477,19 @@ fn rename_locked(old: Side<'_>, new: Side<'_>, flags: u32) -> Result<(), KernelE
         },
     };
 
+    // Enforce directory/non-directory replacement rules before locking child
+    // inodes (Linux vfs_rename): guarantees `dead` (directory) and `nondirs`
+    // are mutually exclusive, preventing a non-dir -> dir i_rwsem inversion
+    // against unlink/link's dir -> non-dir order.
+    if !exchange && let Some(d) = &dinode {
+        if is_dir && !d.mode().is_dir() {
+            return Err(KernelError::NotDirectory);
+        }
+        if !is_dir && d.mode().is_dir() {
+            return Err(KernelError::IsDirectory);
+        }
+    }
+
     // The link counts that change, under their inodes' locks (Linux
     // lock_two_nondirectories); a directory being replaced is locked
     // too (Linux vfs_rename), so a mount on it is either seen here or

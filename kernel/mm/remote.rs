@@ -249,9 +249,10 @@ fn write_tracked(
     .unwrap_or(Ok(Wrote::Absent));
     if let Some(p) = page {
         if let Some(inode) = vma.inode() {
-            crate::mm::page::lock_page(p);
+            let pa = crate::mm::PhysAddr::new(p);
+            crate::mm::page::lock_page(pa);
             crate::mm::filemap::dirty_page(inode.i_mapping(), p);
-            crate::mm::page::unlock_page(p);
+            crate::mm::page::unlock_page(pa);
         }
         crate::mm::filemap::put_page(p);
     }
@@ -272,7 +273,7 @@ fn exclusive(pte: u64) -> bool {
     let phys = paging::pte_addr(pte);
     (paging::pte_present(pte) || paging::pte_protnone(pte))
         && (paging::pte_write(pte)
-            || crate::mm::page::reusable(phys)
+            || crate::mm::page::reusable(crate::mm::PhysAddr::new(phys))
             || (!paging::pte_cow(pte) && crate::FRAME_ALLOCATOR.refcount(phys) == 1))
 }
 

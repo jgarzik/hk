@@ -23,14 +23,16 @@
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering, fence};
 
 use crate::arch::{CurrentArch, HaltOps, PerCpuOps};
-use crate::sync::{local_irq_restore, local_irq_save};
+use crate::sync::local_irq_guard;
 use alloc::boxed::Box;
 use spin::Once;
 
 use crate::cpu::{nr_cpu_ids, this_id};
 use crate::util::cpumask::{CpuMask, CpuSet};
 
-/// One call (Linux call_single_data)
+/// One call (Linux call_single_data); cache-line aligned so broadcast IPIs
+/// to adjacent target CPUs do not false-share in `CFD`.
+#[repr(align(64))]
 struct Csd {
     /// Next queued call (the queue is a singly linked list)
     next: AtomicPtr<Csd>,
@@ -162,9 +164,8 @@ pub fn smp_call_function_many(mask: &CpuSet, func: fn(usize), info: usize, wait:
 /// on_each_cpu)
 pub fn on_each_cpu(func: fn(usize), info: usize) {
     smp_call_function_many(&ACTIVE.snapshot(), func, info, true);
-    let irq = local_irq_save();
+    let _irq = local_irq_guard();
     func(info);
-    local_irq_restore(irq);
 }
 
 /// Run `func(info)` on each active CPU for which `cond(cpu, info)`
@@ -179,9 +180,8 @@ pub fn on_each_cpu_cond(cond: fn(u32, usize) -> bool, func: fn(usize), info: usi
     }
     smp_call_function_many(&mask, func, info, true);
     if mask.test(this_id()) {
-        let irq = local_irq_save();
+        let _irq = local_irq_guard();
         func(info);
-        local_irq_restore(irq);
     }
 }
 
@@ -260,9 +260,12 @@ fn csd_wait(csd: &Csd, me: u32, cpu: u32) {
 /// handler may otherwise run calls concurrently on this CPU)
 fn poll(me: u32) {
     if !QUEUE.get(me).load(Ordering::Relaxed).is_null() {
-        let irq = local_irq_save();
+        let _irq = local_irq_guard();
+        // Run callbacks under lockdep's IRQ context so a callback taking a
+        // non-IRQ spinlock cannot evade lockdep when serviced via `poll()`.
+        crate::sync::lockdep::irq_enter();
+        let _irq_ctx = crate::util::scope::ScopeGuard::new(|()| crate::sync::lockdep::irq_exit());
         run_queue(me);
-        local_irq_restore(irq);
     }
 }
 

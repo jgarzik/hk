@@ -97,8 +97,9 @@ pub struct OpReq {
     /// The submitter's credentials at submission, which the worker runs
     /// it with (Linux io_prep_async_work: req->creds, REQ_F_CREDS)
     creds: Arc<Cred>,
-    /// Counted in flight (`count`), given back at the drop
-    counted: bool,
+    /// Counted in flight on `ring` / `tctx`, given back at Drop
+    counted_ring: bool,
+    counted_tctx: bool,
 }
 
 impl OpReq {
@@ -111,17 +112,33 @@ impl OpReq {
             sqe,
             body,
             creds: current().cred_arc(),
-            counted: false,
+            counted_ring: false,
+            counted_tctx: false,
         }
     }
 
-    /// In flight from now on (queued)
-    pub fn count(&mut self) {
-        if !self.counted {
-            self.counted = true;
-            self.ring.inflight_get();
+    /// Count against the submitter's `Tctx` (e.g. when queued onto
+    /// `IoRing.defer` so `Tctx::cancel` on exit/exec waits for or cancels it)
+    pub fn count_tctx(&mut self) {
+        if !self.counted_tctx {
+            self.counted_tctx = true;
             self.tctx.get();
         }
+    }
+
+    /// Count against `IoRing.inflight` (once released from `defer` or
+    /// directly dispatched)
+    pub fn count_ring(&mut self) {
+        if !self.counted_ring {
+            self.counted_ring = true;
+            self.ring.inflight_get();
+        }
+    }
+
+    /// In flight from now on (queued on both ring and task context)
+    pub fn count(&mut self) {
+        self.count_ring();
+        self.count_tctx();
     }
 
     /// The task context it counts on
@@ -189,8 +206,10 @@ impl OpReq {
 
 impl Drop for OpReq {
     fn drop(&mut self) {
-        if self.counted {
+        if self.counted_tctx {
             self.tctx.put();
+        }
+        if self.counted_ring {
             self.ring.inflight_put();
         }
     }

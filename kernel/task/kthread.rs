@@ -199,8 +199,11 @@ pub fn kthread_park(k: &KThread) {
         .wait_event(|| k.parked.load(Ordering::Acquire) || k.exited.load(Ordering::Acquire));
 }
 
-/// Let a parked thread continue
+/// Let a parked thread continue (Linux `__kthread_unpark`): clear `parked`
+/// before waking so an immediate subsequent `kthread_park` cannot observe
+/// stale `parked == true`.
 pub fn kthread_unpark(k: &KThread) {
+    k.parked.store(false, Ordering::Release);
     k.should_park.store(false, Ordering::Release);
     k.wake();
 }

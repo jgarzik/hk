@@ -1,42 +1,122 @@
-//! Lockdep-lite (feature `lockdep`; Linux lockdep / might_sleep, much
-//! reduced)
+//! Lockdep (feature `lockdep`; Linux lockdep / might_sleep)
 //!
 //! Checks, reported once each as `LOCKDEP:FAIL ...` on the console (the
 //! boot tests fail on it):
 //! - sleeping in atomic context: `might_sleep()` (sleeping locks,
 //!   `schedule`, wait queues, socket waits, user copies) with a tracked
-//!   spin lock held, a raised preempt count or interrupts disabled;
-//! - lock order: classes (the source location of a lock's `new()`, like
-//!   Linux's static lock_class_key) form A -> B edges when B is taken
-//!   while A is held; taking B under A after A was seen under B reports
-//!   both orders (direct inversions only, no transitive cycles; nesting
-//!   within one class is not checked);
-//! - a tracked (non-IRQ-safe) spin lock taken in interrupt context;
-//! - interrupts enabled with an `IrqSpinlock` held (Linux lockdep's
-//!   inconsistent lock state): a guard released out of nesting order
-//!   restores the outer interrupt state while an inner lock is held,
-//!   and an interrupt that takes that lock spins forever on its CPU.
+//!   spin lock held, a raised preempt count, interrupt context, or
+//!   interrupts disabled;
+//! - lock order & transitive cycles: classes (source location of a lock's
+//!   `new()`, or per-site module key, plus optional nesting subclass) form
+//!   directed A -> B edges when B is taken while A is held across spin,
+//!   IRQ-safe spin, and per-task sleeping locks (`Mutex`, `RwSem`,
+//!   `SockLock`). On every newly observed edge A -> B, a BFS checks
+//!   whether A is already reachable from B and reports the full cycle;
+//! - recursive acquisition of the same lock instance (spin, IRQ-safe spin,
+//!   queued rwlock recursive read, or sleeping lock);
+//! - a non-IRQ-safe spin lock taken in interrupt context;
+//! - interrupts enabled with an `IrqSpinlock`/`IrqRwLock` held (guard
+//!   released out of nesting order, or `local_irq_restore` enabling IRQs);
+//! - a heap allocation in atomic context with no GFP named (`might_alloc`),
+//!   once per site, attributed to the exact innermost atomic lock.
 //!
-//! - a heap allocation in atomic context with no GFP named
-//!   (`might_alloc`, Linux might_alloc), once per site, as
-//!   `MIGHT_ALLOC:FAIL LOCKDEP:ATOMIC_ALLOC` with the lock that made it
-//!   atomic (builds without the feature report the first eight as
-//!   `MIGHT_ALLOC:FAIL`, `sync::might_alloc_fail`).
-//!
-//! State: a per-CPU stack of held tracked locks (the kernel is not
-//! preemptive and a task never sleeps holding one, so per-CPU equals
-//! per-task) and a global fixed-size edge table under an untracked
-//! spin lock. Nothing allocates. Without the feature every hook is an
-//! empty inline function.
+//! State:
+//! - per-CPU stack of held atomic locks (`spin::Mutex`, `spin::RwLock`,
+//!   `IrqSpinlock`, `IrqRwLock`), updated with interrupts masked;
+//! - per-`Task` stack of held sleeping locks (`sync::Mutex`, `sync::RwSem`,
+//!   `SockLock`);
+//! - global fixed-size adjacency-list graph under an untracked raw IRQ
+//!   spinlock (`RawIrqLock`). Nothing allocates. Without the `lockdep`
+//!   feature every hook is an empty inline function and `Class`/`SleepStack`
+//!   are zero-sized.
 
 #[cfg(feature = "lockdep")]
 pub use imp::{
     acquire, irq_enter, irq_exit, irqs_off, irqs_on, irqsafe_acquire, irqsafe_release, might_alloc,
-    might_sleep, rcu_lock, rcu_unlock, release,
+    might_sleep, rcu_lock, rcu_unlock, release, sleep_check, sleep_push, sleep_release, summary,
 };
 
 /// Where a lock or interrupt state was taken
 pub type Loc = &'static core::panic::Location<'static>;
+
+/// Lockdep class identifier (zero-sized without `feature = "lockdep"`).
+#[cfg(feature = "lockdep")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Class {
+    /// Kernel lock created at `Loc` (`#[track_caller]`).
+    Kernel(Loc),
+    /// Out-of-tree `.ko` module lock keyed by a hash of its creation site
+    /// and class ID (never borrows `.ko` `.rodata` across `rmmod`).
+    Module(u64),
+    /// Named dynamic class (e.g. per-bus/class/depth `Device.lock`).
+    Named(&'static str, u64),
+}
+
+#[cfg(not(feature = "lockdep"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Class;
+
+impl Class {
+    /// Construct a lock class from the caller's source location.
+    #[track_caller]
+    #[inline(always)]
+    pub const fn caller() -> Self {
+        #[cfg(feature = "lockdep")]
+        return Self::Kernel(core::panic::Location::caller());
+        #[cfg(not(feature = "lockdep"))]
+        Self
+    }
+
+    /// Construct a lock class for a `.ko` module lock from its unique key.
+    #[inline(always)]
+    pub const fn from_module(key: u64) -> Self {
+        #[cfg(feature = "lockdep")]
+        return Self::Module(key);
+        #[cfg(not(feature = "lockdep"))]
+        {
+            let _ = key;
+            Self
+        }
+    }
+
+    /// Construct a named dynamic lock class (e.g. `Device.lock` keyed by
+    /// bus/class and hierarchy depth).
+    #[inline(always)]
+    pub const fn from_named(name: &'static str, key: u64) -> Self {
+        #[cfg(feature = "lockdep")]
+        return Self::Named(name, key);
+        #[cfg(not(feature = "lockdep"))]
+        {
+            let _ = (name, key);
+            Self
+        }
+    }
+}
+
+#[cfg(feature = "lockdep")]
+impl core::fmt::Display for Class {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::Kernel(l) => write!(f, "{}", l),
+            Self::Module(k) => write!(f, "mod:{:#018x}", k),
+            Self::Named(n, k) => write!(f, "{}:{}", n, k),
+        }
+    }
+}
+
+#[cfg(feature = "lockdep")]
+pub use imp::SleepStack;
+
+/// Per-task held sleeping-lock stack (zero-sized without `feature = "lockdep"`).
+#[cfg(not(feature = "lockdep"))]
+pub struct SleepStack;
+
+#[cfg(not(feature = "lockdep"))]
+impl SleepStack {
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 /// Interrupt handler entry/exit (no-ops without `lockdep`)
 #[cfg(not(feature = "lockdep"))]
@@ -47,15 +127,27 @@ pub fn irq_enter() {}
 #[inline(always)]
 pub fn irq_exit() {}
 
-/// An `IrqSpinlock` was taken at `at` / is being released (no-ops
-/// without `lockdep`)
+/// An `IrqSpinlock`/`IrqRwLock` was taken / released (no-ops without `lockdep`)
 #[cfg(not(feature = "lockdep"))]
 #[inline(always)]
-pub fn irqsafe_acquire(_at: Loc) {}
+pub fn irqsafe_acquire(_id: usize, _class: Class, _at: Loc, _check: bool) {}
 
 #[cfg(not(feature = "lockdep"))]
 #[inline(always)]
-pub fn irqsafe_release(_lock: usize, _enables: bool) {}
+pub fn irqsafe_release(_id: usize, _enables: bool) {}
+
+/// Sleeping-lock hooks (no-ops without `lockdep`)
+#[cfg(not(feature = "lockdep"))]
+#[inline(always)]
+pub fn sleep_check(_id: usize, _class: Class, _subclass: u8, _at: Loc) {}
+
+#[cfg(not(feature = "lockdep"))]
+#[inline(always)]
+pub fn sleep_push(_id: usize, _class: Class, _subclass: u8, _at: Loc) {}
+
+#[cfg(not(feature = "lockdep"))]
+#[inline(always)]
+pub fn sleep_release(_id: usize) {}
 
 /// Sleeping is about to be possible here (no-op without `lockdep`)
 #[cfg(not(feature = "lockdep"))]
@@ -84,13 +176,7 @@ pub fn rcu_unlock() {}
 
 /// The heap is about to allocate `size` bytes: in atomic context it
 /// must have named a GFP (Linux might_alloc -> might_sleep_if, built
-/// with CONFIG_DEBUG_ATOMIC_SLEEP). Cheapest test first: an allocation
-/// with preemption and interrupts on stops at it. Not checked in an
-/// interrupt handler (implicitly GFP_ATOMIC), where a GFP was named
-/// (`util::kalloc::with_gfp`), within reclaim (PF_MEMALLOC), in a task
-/// that cannot sleep (idle, boot), or outside Scheduling and Running
-/// (`system_state`, as Linux's __might_resched). Host unit tests have
-/// no CPU state to check.
+/// with CONFIG_DEBUG_ATOMIC_SLEEP).
 #[cfg(not(feature = "lockdep"))]
 #[inline(always)]
 pub fn might_alloc(size: usize, align: usize) {
@@ -117,30 +203,192 @@ pub fn might_alloc(size: usize, align: usize) {
 
 #[cfg(feature = "lockdep")]
 mod imp {
-    use core::cell::Cell;
+    use core::cell::{Cell, UnsafeCell};
+    use core::ops::{Deref, DerefMut};
     use core::panic::Location;
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-    use super::Loc;
-    use crate::sync::IrqSpinlock;
+    use super::{Class, Loc};
+    use crate::sync::irqflags::{self, Raw};
+    use crate::sync::qspinlock::QSpinLock;
 
-    /// Held tracked locks per CPU
-    const DEPTH: usize = 48;
-    /// Order edges (open addressing)
-    const EDGES: usize = 4096;
-    /// Distinct reports
+    /// Held atomic locks per CPU
+    const DEPTH: usize = 32;
+    /// Held sleeping locks per task
+    const SLEEP_DEPTH: usize = 24;
+    /// Distinct lock classes tracked in the global graph
+    const MAX_CLASSES: usize = 2048;
+    const CLASS_HT: usize = 4096;
+    /// Distinct directed order edges tracked in the global graph
+    const MAX_EDGES: usize = 8192;
+    const EDGE_HT: usize = 16384;
+    /// Distinct deduped reports
     const REPORTS: usize = 256;
+    /// Max hops printed for a transitive cycle
+    const MAX_CYCLE_HOPS: usize = 8;
+    const NONE: u16 = u16::MAX;
+
+    /// Distinct dedup tag constants so report classes never collide.
+    const TAG_IRQ_CONTEXT: u64 = 1;
+    const TAG_RECURSION: u64 = 2;
+    const TAG_MIGHT_SLEEP: u64 = 3;
+    const TAG_IRQS_ON: u64 = 4;
+    const TAG_IRQSAFE_REL: u64 = 5;
+    const TAG_ORDER: u64 = 6;
+
+    fn mix_tag(k: u64, tag: u64) -> u64 {
+        k.rotate_left(7) ^ tag.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+
+    fn loc_key(l: Loc) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for b in l.file().bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+        h ^ (u64::from(l.line()) << 20) ^ u64::from(l.column())
+    }
+
+    fn class_key(class: Class, subclass: u8) -> u64 {
+        let base = match class {
+            Class::Kernel(l) => loc_key(l),
+            Class::Module(k) => k ^ 0x4d4f_4455_4c45_0001u64,
+            Class::Named(n, k) => {
+                let mut h = 0xcbf2_9ce4_8422_2325u64 ^ 0x4e41_4d45_4400_0002u64;
+                for b in n.bytes() {
+                    h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+                }
+                h.rotate_left(17) ^ k
+            }
+        };
+        if subclass == 0 {
+            base
+        } else {
+            base.rotate_left(13) ^ u64::from(subclass).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        }
+    }
+
+    /// Untracked IRQ-safe spinlock for lockdep's own `GRAPH` so lockdep
+    /// never recurses into itself.
+    struct RawIrqLock<T> {
+        lock: QSpinLock,
+        data: UnsafeCell<T>,
+    }
+
+    // SAFETY: `RawIrqLock` provides mutual exclusion via `QSpinLock` + IRQs off.
+    unsafe impl<T: Send> Sync for RawIrqLock<T> {}
+
+    impl<T> RawIrqLock<T> {
+        const fn new(data: T) -> Self {
+            Self {
+                lock: QSpinLock::new(),
+                data: UnsafeCell::new(data),
+            }
+        }
+
+        fn lock(&self) -> RawIrqGuard<'_, T> {
+            let irq = irqflags::save();
+            self.lock.lock();
+            RawIrqGuard { lock: self, irq }
+        }
+    }
+
+    struct RawIrqGuard<'a, T> {
+        lock: &'a RawIrqLock<T>,
+        irq: Raw,
+    }
+
+    impl<T> Deref for RawIrqGuard<'_, T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            // SAFETY: `RawIrqLock` is held exclusively.
+            unsafe { &*self.lock.data.get() }
+        }
+    }
+
+    impl<T> DerefMut for RawIrqGuard<'_, T> {
+        fn deref_mut(&mut self) -> &mut T {
+            // SAFETY: `RawIrqLock` is held exclusively.
+            unsafe { &mut *self.lock.data.get() }
+        }
+    }
+
+    impl<T> Drop for RawIrqGuard<'_, T> {
+        fn drop(&mut self) {
+            // SAFETY: this guard holds `self.lock.lock`.
+            unsafe { self.lock.lock.unlock() };
+            irqflags::restore(self.irq);
+        }
+    }
 
     #[derive(Clone, Copy)]
     struct HeldLock {
         id: usize,
-        class: Loc,
+        class: Class,
+        subclass: u8,
         at: Loc,
+        irqsafe: bool,
     }
 
-    /// A CPU's lockdep state: `Cell`s, because the same CPU re-enters
-    /// it (an interrupt arriving mid-update, the `IrqSpinlock` of the
-    /// graph taken while a slot is in use), so no `&mut` to it may exist
+    /// Per-task stack of held sleeping locks (`sync::Mutex`, `sync::RwSem`,
+    /// `SockLock`). Only ever touched by the task itself while running in
+    /// thread context (never from IRQ context or another CPU).
+    pub struct SleepStack {
+        held: [Cell<Option<HeldLock>>; SLEEP_DEPTH],
+        depth: Cell<usize>,
+    }
+
+    // SAFETY: Each `Task` executes on at most one CPU at a time, and
+    // `SleepStack` is only accessed by the currently executing task in
+    // thread context.
+    unsafe impl Sync for SleepStack {}
+
+    impl SleepStack {
+        pub const fn new() -> Self {
+            Self {
+                held: [const { Cell::new(None) }; SLEEP_DEPTH],
+                depth: Cell::new(0),
+            }
+        }
+
+        fn find_id(&self, id: usize) -> Option<HeldLock> {
+            let n = self.depth.get().min(SLEEP_DEPTH);
+            for cell in &self.held[..n] {
+                if let Some(h) = cell.get()
+                    && h.id == id
+                {
+                    return Some(h);
+                }
+            }
+            None
+        }
+
+        fn push(&self, h: HeldLock) {
+            let d = self.depth.get();
+            if d < SLEEP_DEPTH {
+                self.held[d].set(Some(h));
+                self.depth.set(d + 1);
+            }
+        }
+
+        fn pop(&self, id: usize) {
+            let n = self.depth.get().min(SLEEP_DEPTH);
+            let Some(i) = (0..n)
+                .rev()
+                .find(|&i| self.held[i].get().is_some_and(|h| h.id == id))
+            else {
+                return;
+            };
+            for j in i..n - 1 {
+                self.held[j].set(self.held[j + 1].get());
+            }
+            self.held[n - 1].set(None);
+            self.depth.set(n - 1);
+        }
+    }
+
+    /// A CPU's lockdep state for atomic locks, IRQ nesting, and RCU.
+    /// `held`, `depth`, and `irqsafe` are always updated with raw IRQs
+    /// masked so an arriving interrupt cannot tear an in-progress update.
     struct Cpu {
         held: [Cell<Option<HeldLock>>; DEPTH],
         depth: Cell<usize>,
@@ -148,77 +396,115 @@ mod imp {
         busy: Cell<bool>,
         /// Interrupt handler nesting
         irq: Cell<u32>,
-        /// `IrqSpinlock`s held (a lock held across a context switch
-        /// counts on the CPU, which the task switched to releases it on)
+        /// Number of `IrqSpinlock`/`IrqRwLock` entries currently held
         irqsafe: Cell<u32>,
-        /// Where the held `IrqSpinlock`s were taken, by nesting depth
-        /// (report only: the innermost locates an atomic allocation,
-        /// as Linux's preempt_disable_ip does; nested deeper than the
-        /// table, the eighth)
-        irqsafe_at: [Cell<Option<Loc>>; IRQSAFE_AT],
         /// The `local_irq_save` that turned interrupts off (report only)
         irqoff_at: Cell<Option<Loc>>,
-        /// RCU read-side nesting and where the outermost began (report
-        /// only; Linux rcu_lock_map)
+        /// RCU read-side nesting and where the outermost began (report only)
         rcu: Cell<u32>,
         rcu_at: Cell<Option<Loc>>,
     }
 
-    /// `IrqSpinlock` nesting depths whose sites are kept
-    const IRQSAFE_AT: usize = 8;
-
     struct Slot(Cpu);
-    // SAFETY: each CPU touches only its own slot (`PerCpu::this`; the
-    // kernel switches tasks only at points that hold no slot reference)
+    // SAFETY: each CPU touches only its own slot (`PerCpu::this`) with
+    // raw IRQs masked around stack updates.
     unsafe impl Sync for Slot {}
 
     crate::percpu! {
         static CPUS: Slot = Slot(Cpu {
-        held: [const { Cell::new(None) }; DEPTH],
-        depth: Cell::new(0),
-        busy: Cell::new(false),
-        irq: Cell::new(0),
-        irqsafe: Cell::new(0),
-        irqsafe_at: [const { Cell::new(None) }; IRQSAFE_AT],
-        irqoff_at: Cell::new(None),
-        rcu: Cell::new(0),
-        rcu_at: Cell::new(None),
-    });
+            held: [const { Cell::new(None) }; DEPTH],
+            depth: Cell::new(0),
+            busy: Cell::new(false),
+            irq: Cell::new(0),
+            irqsafe: Cell::new(0),
+            irqoff_at: Cell::new(None),
+            rcu: Cell::new(0),
+            rcu_at: Cell::new(None),
+        });
     }
 
     #[derive(Clone, Copy)]
     struct Edge {
-        a: u64,
-        b: u64,
-        /// Where a and b were taken when the edge was first seen
+        from: u16,
+        to: u16,
+        next: u16,
         at_a: Loc,
         at_b: Loc,
     }
 
-    struct Graph {
-        edges: [Option<Edge>; EDGES],
-        used: usize,
-        reported: [u64; REPORTS],
-        nreported: usize,
+    #[derive(Clone, Copy)]
+    struct CycleHop {
+        from_class: Class,
+        from_sub: u8,
+        to_class: Class,
+        to_sub: u8,
+        at_a: Loc,
+        at_b: Loc,
     }
 
-    static GRAPH: IrqSpinlock<Graph> = IrqSpinlock::new(Graph {
-        edges: [None; EDGES],
+    #[derive(Clone, Copy)]
+    struct CyclePath {
+        /// Existing path edges from `new_to` back to `new_from`
+        hops: [Option<CycleHop>; MAX_CYCLE_HOPS],
+        len: usize,
+        truncated: bool,
+    }
+
+    impl CyclePath {
+        const EMPTY: Self = Self {
+            hops: [None; MAX_CYCLE_HOPS],
+            len: 0,
+            truncated: false,
+        };
+    }
+
+    struct Graph {
+        class_keys: [u64; MAX_CLASSES],
+        class_meta: [Option<(Class, u8)>; MAX_CLASSES],
+        class_ht: [u16; CLASS_HT],
+        head: [u16; MAX_CLASSES],
+        nclasses: usize,
+
+        edges: [Option<Edge>; MAX_EDGES],
+        edge_ht: [u16; EDGE_HT],
+        used: usize,
+
+        reported: [u64; REPORTS],
+        nreported: usize,
+
+        /// BFS scratch (used only under `GRAPH` lock; keeps kernel stack tiny)
+        bfs_vis: [u64; MAX_CLASSES / 64],
+        bfs_q: [u16; MAX_CLASSES],
+        bfs_prev_edge: [u16; MAX_CLASSES],
+        bfs_prev_node: [u16; MAX_CLASSES],
+        /// Last cycle reconstructed by `bfs_path` (read on cold report path)
+        last_cycle: CyclePath,
+    }
+
+    static GRAPH: RawIrqLock<Graph> = RawIrqLock::new(Graph {
+        class_keys: [0; MAX_CLASSES],
+        class_meta: [None; MAX_CLASSES],
+        class_ht: [NONE; CLASS_HT],
+        head: [NONE; MAX_CLASSES],
+        nclasses: 0,
+        edges: [None; MAX_EDGES],
+        edge_ht: [NONE; EDGE_HT],
         used: 0,
         reported: [0; REPORTS],
         nreported: 0,
+        bfs_vis: [0; MAX_CLASSES / 64],
+        bfs_q: [0; MAX_CLASSES],
+        bfs_prev_edge: [NONE; MAX_CLASSES],
+        bfs_prev_node: [NONE; MAX_CLASSES],
+        last_cycle: CyclePath::EMPTY,
     });
+
     static FULL: AtomicBool = AtomicBool::new(false);
-    /// Reports printed (for the summary line)
     static NREPORTS: AtomicU32 = AtomicU32::new(0);
-    /// Distinct sites heap allocations were made at in atomic context
     static NATOMIC: AtomicU32 = AtomicU32::new(0);
-    /// Their keys, apart from the report table (`Graph.reported`): the
-    /// audit list cannot use up the room real reports need
     static ATOMIC_SEEN: [core::sync::atomic::AtomicU64; 2048] =
         [const { core::sync::atomic::AtomicU64::new(0) }; 2048];
 
-    /// First time `k` (nonzero) is seen in ATOMIC_SEEN; false once full
     fn atomic_first(k: u64) -> bool {
         let n = ATOMIC_SEEN.len();
         for i in 0..n {
@@ -232,61 +518,359 @@ mod imp {
         false
     }
 
+    /// This CPU's lockdep slot once per-CPU data is live.
     fn cpu() -> Option<&'static Cpu> {
+        crate::cpu::try_this_id()?;
         Some(&CPUS.this().0)
     }
 
+    /// Current task's sleeping-lock stack (only in thread context once a
+    /// real task is running on this CPU).
+    fn current_sleep_stack() -> Option<&'static SleepStack> {
+        #[cfg(not(test))]
+        {
+            use crate::arch::{CurrentArch, PerCpuOps};
+            crate::cpu::try_this_id()?;
+            let p = CurrentArch::current_task_ptr() as *const crate::task::Task;
+            if p.is_null() {
+                return None;
+            }
+            // SAFETY: non-null `current_task_ptr` is the task currently
+            // running on this CPU in thread context.
+            Some(unsafe { &(*p).lockdep_sleep })
+        }
+        #[cfg(test)]
+        {
+            None
+        }
+    }
+
     impl Cpu {
-        /// The held locks, oldest first
-        fn held(&self) -> impl Iterator<Item = HeldLock> + '_ {
-            self.held[..self.depth.get().min(DEPTH)]
-                .iter()
-                .filter_map(Cell::get)
+        /// Check `id` recursion and record edges against `c.held` (and
+        /// optionally `ss.held`) under `GRAPH`'s `RawIrqLock` (IRQs masked,
+        /// zero stack snapshot arrays).
+        #[inline(never)]
+        fn check_and_record(
+            c: &Cpu,
+            ss: Option<&SleepStack>,
+            id: usize,
+            class: Class,
+            subclass: u8,
+            at: Loc,
+            check_cpu: bool,
+        ) {
+            let mut rec: Option<Loc> = None;
+            let mut bad: Option<HeldLock> = None;
+            {
+                let mut g = GRAPH.lock();
+                if check_cpu {
+                    let n = c.depth.get().min(DEPTH);
+                    for cell in &c.held[..n] {
+                        if let Some(h) = cell.get()
+                            && h.id == id
+                        {
+                            rec = Some(h.at);
+                            break;
+                        }
+                    }
+                }
+                if rec.is_none()
+                    && let Some(ss) = ss
+                    && let Some(h) = ss.find_id(id)
+                {
+                    rec = Some(h.at);
+                }
+                if let Some(v) = g.intern(class, subclass) {
+                    if check_cpu {
+                        let n = c.depth.get().min(DEPTH);
+                        for cell in &c.held[..n] {
+                            if let Some(h) = cell.get() {
+                                Self::edge_one(&mut g, h, v, class, subclass, at, &mut bad);
+                            }
+                        }
+                    }
+                    if let Some(ss) = ss {
+                        let sn = ss.depth.get().min(SLEEP_DEPTH);
+                        for cell in &ss.held[..sn] {
+                            if let Some(h) = cell.get() {
+                                Self::edge_one(&mut g, h, v, class, subclass, at, &mut bad);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(held_at) = rec {
+                report_recursion(c, class, subclass, at, held_at);
+            }
+            if let Some(h) = bad {
+                report_cycle_from_graph(c, h, class, subclass, at);
+            }
+        }
+
+        #[inline]
+        fn edge_one(
+            g: &mut Graph,
+            h: HeldLock,
+            v: u16,
+            class: Class,
+            subclass: u8,
+            at: Loc,
+            bad: &mut Option<HeldLock>,
+        ) {
+            let Some(u) = g.intern(h.class, h.subclass) else {
+                return;
+            };
+            if u == v || g.find_edge(u, v).is_some() {
+                return;
+            }
+            if g.bfs_path(v, u) {
+                if bad.is_none() {
+                    let a_key = class_key(h.class, h.subclass);
+                    let b_key = class_key(class, subclass);
+                    let rk = mix_tag(a_key.rotate_left(1) ^ b_key, TAG_ORDER);
+                    if g.first(rk) {
+                        g.save_cycle(v, u);
+                        *bad = Some(h);
+                    }
+                }
+            } else {
+                g.insert_edge(u, v, h.at, at);
+            }
+        }
+
+        fn innermost(&self) -> Option<HeldLock> {
+            let f = irqflags::save();
+            let n = self.depth.get().min(DEPTH);
+            let inner = n.checked_sub(1).and_then(|i| self.held[i].get());
+            irqflags::restore(f);
+            inner
+        }
+
+        /// Snapshot currently held atomic locks with raw IRQs masked (cold
+        /// report path only).
+        #[cold]
+        #[inline(never)]
+        fn snapshot(&self) -> ([Option<HeldLock>; DEPTH], usize) {
+            let f = irqflags::save();
+            let n = self.depth.get().min(DEPTH);
+            let arr = core::array::from_fn(|i| if i < n { self.held[i].get() } else { None });
+            irqflags::restore(f);
+            (arr, n)
+        }
+
+        fn push_held(&self, h: HeldLock) {
+            let f = irqflags::save();
+            let d = self.depth.get();
+            if d < DEPTH {
+                self.held[d].set(Some(h));
+                self.depth.set(d + 1);
+            }
+            if h.irqsafe {
+                self.irqsafe.set(self.irqsafe.get() + 1);
+            }
+            irqflags::restore(f);
+        }
+
+        fn pop_held(&self, id: usize, irqsafe: bool) -> (Option<HeldLock>, u32) {
+            let f = irqflags::save();
+            let n = self.depth.get().min(DEPTH);
+            let mut popped = None;
+            if let Some(i) = (0..n)
+                .rev()
+                .find(|&i| self.held[i].get().is_some_and(|h| h.id == id))
+            {
+                popped = self.held[i].get();
+                for j in i..n - 1 {
+                    self.held[j].set(self.held[j + 1].get());
+                }
+                self.held[n - 1].set(None);
+                self.depth.set(n - 1);
+            }
+            let rem_irqsafe = if irqsafe {
+                let rem = self.irqsafe.get().saturating_sub(1);
+                self.irqsafe.set(rem);
+                rem
+            } else {
+                self.irqsafe.get()
+            };
+            irqflags::restore(f);
+            (popped, rem_irqsafe)
         }
     }
 
-    fn key(l: Loc) -> u64 {
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for b in l.file().bytes() {
-            h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
-        }
-        h ^ (u64::from(l.line()) << 20) ^ u64::from(l.column())
+    fn edge_hash(u: u16, v: u16) -> usize {
+        let w = (u64::from(u) << 16) | u64::from(v);
+        (w.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 50) as usize & (EDGE_HT - 1)
     }
 
-    fn slot(a: u64, b: u64) -> usize {
-        ((a.rotate_left(17) ^ b).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 51) as usize % EDGES
+    fn class_hash(k: u64) -> usize {
+        (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize & (CLASS_HT - 1)
     }
 
     impl Graph {
-        fn find(&self, a: u64, b: u64) -> Option<Edge> {
-            let mut i = slot(a, b);
-            for _ in 0..EDGES {
-                match self.edges[i] {
-                    None => return None,
-                    Some(e) if e.a == a && e.b == b => return Some(e),
-                    _ => i = (i + 1) % EDGES,
+        fn intern(&mut self, class: Class, subclass: u8) -> Option<u16> {
+            let k = class_key(class, subclass);
+            let mut i = class_hash(k);
+            for _ in 0..CLASS_HT {
+                let idx = self.class_ht[i];
+                if idx == NONE {
+                    if self.nclasses >= MAX_CLASSES {
+                        FULL.store(true, Ordering::Relaxed);
+                        return None;
+                    }
+                    let id = self.nclasses as u16;
+                    self.nclasses += 1;
+                    self.class_keys[id as usize] = k;
+                    self.class_meta[id as usize] = Some((class, subclass));
+                    self.head[id as usize] = NONE;
+                    self.class_ht[i] = id;
+                    return Some(id);
                 }
+                if self.class_keys[idx as usize] == k {
+                    return Some(idx);
+                }
+                i = (i + 1) & (CLASS_HT - 1);
+            }
+            FULL.store(true, Ordering::Relaxed);
+            None
+        }
+
+        fn find_edge(&self, u: u16, v: u16) -> Option<u16> {
+            let mut i = edge_hash(u, v);
+            for _ in 0..EDGE_HT {
+                let idx = self.edge_ht[i];
+                if idx == NONE {
+                    return None;
+                }
+                if let Some(e) = self.edges[idx as usize]
+                    && e.from == u
+                    && e.to == v
+                {
+                    return Some(idx);
+                }
+                i = (i + 1) & (EDGE_HT - 1);
             }
             None
         }
 
-        fn add(&mut self, e: Edge) {
-            if self.used >= EDGES * 3 / 4 {
+        fn insert_edge(&mut self, u: u16, v: u16, at_a: Loc, at_b: Loc) {
+            if self.used >= MAX_EDGES {
                 FULL.store(true, Ordering::Relaxed);
                 return;
             }
-            let mut i = slot(e.a, e.b);
-            loop {
-                match self.edges[i] {
-                    None => {
-                        self.edges[i] = Some(e);
-                        self.used += 1;
-                        return;
+            let mut i = edge_hash(u, v);
+            for _ in 0..EDGE_HT {
+                let idx = self.edge_ht[i];
+                if idx == NONE {
+                    let eidx = self.used as u16;
+                    self.used += 1;
+                    self.edges[eidx as usize] = Some(Edge {
+                        from: u,
+                        to: v,
+                        next: self.head[u as usize],
+                        at_a,
+                        at_b,
+                    });
+                    self.head[u as usize] = eidx;
+                    self.edge_ht[i] = eidx;
+                    return;
+                }
+                if let Some(e) = self.edges[idx as usize]
+                    && e.from == u
+                    && e.to == v
+                {
+                    return;
+                }
+                i = (i + 1) & (EDGE_HT - 1);
+            }
+            FULL.store(true, Ordering::Relaxed);
+        }
+
+        /// BFS from `start` checking whether `target` is reachable via
+        /// existing edges (populates `bfs_prev_*` for `save_cycle`).
+        #[cold]
+        #[inline(never)]
+        fn bfs_path(&mut self, start: u16, target: u16) -> bool {
+            self.bfs_vis.fill(0);
+            let mut qh = 0usize;
+            let mut qt = 0usize;
+            let s = start as usize;
+            self.bfs_vis[s >> 6] |= 1u64 << (s & 63);
+            self.bfs_prev_edge[s] = NONE;
+            self.bfs_prev_node[s] = NONE;
+            self.bfs_q[qt] = start;
+            qt += 1;
+
+            while qh < qt {
+                let cur = self.bfs_q[qh];
+                qh += 1;
+                let mut eidx = self.head[cur as usize];
+                while eidx != NONE {
+                    let Some(e) = self.edges[eidx as usize] else {
+                        break;
+                    };
+                    let nxt = e.to as usize;
+                    if (self.bfs_vis[nxt >> 6] & (1u64 << (nxt & 63))) == 0 {
+                        self.bfs_vis[nxt >> 6] |= 1u64 << (nxt & 63);
+                        self.bfs_prev_edge[nxt] = eidx;
+                        self.bfs_prev_node[nxt] = cur;
+                        if e.to == target {
+                            return true;
+                        }
+                        if qt < MAX_CLASSES {
+                            self.bfs_q[qt] = e.to;
+                            qt += 1;
+                        }
                     }
-                    Some(x) if x.a == e.a && x.b == e.b => return,
-                    _ => i = (i + 1) % EDGES,
+                    eidx = e.next;
                 }
             }
+            false
+        }
+
+        /// Reconstruct the shortest path `start -> ... -> target` into
+        /// `self.last_cycle` after `bfs_path(start, target)` returned `true`.
+        #[cold]
+        #[inline(never)]
+        fn save_cycle(&mut self, start: u16, target: u16) {
+            let mut rev = [None; MAX_CYCLE_HOPS];
+            let mut n = 0usize;
+            let mut truncated = false;
+            let mut cur = target;
+            while cur != start {
+                let eidx = self.bfs_prev_edge[cur as usize];
+                let prev = self.bfs_prev_node[cur as usize];
+                if eidx == NONE || prev == NONE {
+                    break;
+                }
+                if n < MAX_CYCLE_HOPS {
+                    if let Some(e) = self.edges[eidx as usize]
+                        && let (Some((fc, fs)), Some((tc, ts))) = (
+                            self.class_meta[e.from as usize],
+                            self.class_meta[e.to as usize],
+                        )
+                    {
+                        rev[n] = Some(CycleHop {
+                            from_class: fc,
+                            from_sub: fs,
+                            to_class: tc,
+                            to_sub: ts,
+                            at_a: e.at_a,
+                            at_b: e.at_b,
+                        });
+                        n += 1;
+                    }
+                } else {
+                    truncated = true;
+                }
+                cur = prev;
+            }
+            self.last_cycle = CyclePath::EMPTY;
+            for i in 0..n {
+                self.last_cycle.hops[i] = rev[n - 1 - i];
+            }
+            self.last_cycle.len = n;
+            self.last_cycle.truncated = truncated;
         }
 
         /// First time for report `k`
@@ -307,32 +891,21 @@ mod imp {
         c.busy.set(false);
     }
 
-    /// Before taking tracked lock `id` of `class` at `at` (`check`:
-    /// a blocking acquisition, which records order edges)
-    pub fn acquire(id: usize, class: Loc, at: Loc, check: bool) {
-        let Some(c) = cpu() else {
-            return;
-        };
-        if c.busy.get() {
-            return;
-        }
-        if c.irq.get() > 0 {
-            irq_report(c, class, at);
-        }
-        if check {
-            recursion(c, id, class, at);
-            order(c, class, at);
-        }
-        let d = c.depth.get();
-        if d < DEPTH {
-            c.held[d].set(Some(HeldLock { id, class, at }));
-            c.depth.set(d + 1);
+    fn fmt_sub(sub: u8) -> &'static str {
+        match sub {
+            0 => "",
+            1 => "/1",
+            2 => "/2",
+            3 => "/3",
+            _ => "/N",
         }
     }
 
-    fn irq_report(c: &Cpu, class: Loc, at: Loc) {
-        let first = GRAPH.lock().first(key(class) ^ 0x1);
-        if first {
+    #[cold]
+    #[inline(never)]
+    fn report_irq_context(c: &Cpu, class: Class, at: Loc) {
+        let k = mix_tag(class_key(class, 0), TAG_IRQ_CONTEXT);
+        if GRAPH.lock().first(k) {
             report(c, || {
                 crate::printkln!(
                     "LOCKDEP:FAIL non-IRQ-safe spin lock {} taken in interrupt context at {}",
@@ -343,88 +916,202 @@ mod imp {
         }
     }
 
-    /// Report taking lock `id` while this CPU holds it already: a
-    /// spin lock deadlocks at once, a queued rwlock's read as soon as a
-    /// writer waits between the two (Linux lockdep's recursive read of a
-    /// non-recursive rwlock); once per lock class
-    fn recursion(c: &Cpu, id: usize, class: Loc, at: Loc) {
-        let Some(h) = c.held().find(|h| h.id == id) else {
+    #[cold]
+    #[inline(never)]
+    fn report_recursion(c: &Cpu, class: Class, subclass: u8, at: Loc, held_at: Loc) {
+        let k = mix_tag(class_key(class, subclass), TAG_RECURSION);
+        if GRAPH.lock().first(k) {
+            report(c, || {
+                crate::printkln!(
+                    "LOCKDEP:FAIL lock {}{} taken again at {} (held since {})",
+                    class,
+                    fmt_sub(subclass),
+                    at,
+                    held_at
+                );
+            });
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_cycle_from_graph(c: &Cpu, h: HeldLock, class: Class, subclass: u8, at: Loc) {
+        let path = GRAPH.lock().last_cycle;
+        report(c, || {
+            crate::printkln!(
+                "LOCKDEP:FAIL lock order cycle: {}{} (taken at {}) held while taking {}{} at {}:",
+                h.class,
+                fmt_sub(h.subclass),
+                h.at,
+                class,
+                fmt_sub(subclass),
+                at,
+            );
+            for hop in path.hops[..path.len].iter().flatten() {
+                crate::printkln!(
+                    "LOCKDEP:   existing edge {}{} (at {}) -> {}{} (at {})",
+                    hop.from_class,
+                    fmt_sub(hop.from_sub),
+                    hop.at_a,
+                    hop.to_class,
+                    fmt_sub(hop.to_sub),
+                    hop.at_b,
+                );
+            }
+            if path.truncated {
+                crate::printkln!("LOCKDEP:   ... (cycle longer than {} hops)", MAX_CYCLE_HOPS);
+            }
+        });
+    }
+
+    /// Before taking a non-IRQ-safe tracked spinlock (`spin::Mutex`,
+    /// `spin::RwLock`, `hlist_bl`).
+    pub fn acquire(id: usize, class: Class, at: Loc, check: bool) {
+        let Some(c) = cpu() else {
             return;
         };
-        if GRAPH.lock().first(key(class) ^ 0x2) {
-            report(c, || {
-                crate::printkln!(
-                    "LOCKDEP:FAIL lock {} taken again at {} (held since {})",
-                    class,
-                    at,
-                    h.at
-                );
-            });
+        if c.busy.get() {
+            return;
         }
+        let in_irq = c.irq.get() > 0 || crate::sync::in_interrupt();
+        if in_irq {
+            report_irq_context(c, class, at);
+        }
+        if check {
+            let ss = if !in_irq { current_sleep_stack() } else { None };
+            Cpu::check_and_record(c, ss, id, class, 0, at, true);
+        }
+        c.push_held(HeldLock {
+            id,
+            class,
+            subclass: 0,
+            at,
+            irqsafe: false,
+        });
     }
 
-    /// Record held -> `class` edges; report an inverse edge
-    fn order(c: &Cpu, class: Loc, at: Loc) {
-        let b = key(class);
-        let mut bad: Option<(HeldLock, Edge)> = None;
-        {
-            let mut g = GRAPH.lock();
-            for h in c.held() {
-                let a = key(h.class);
-                if a == b {
-                    continue;
-                }
-                if g.find(a, b).is_none() {
-                    g.add(Edge {
-                        a,
-                        b,
-                        at_a: h.at,
-                        at_b: at,
-                    });
-                }
-                if bad.is_none()
-                    && let Some(inv) = g.find(b, a)
-                    && g.first(a.rotate_left(1) ^ b)
-                {
-                    bad = Some((h, inv));
-                }
-            }
-        }
-        if let Some((h, inv)) = bad {
-            report(c, || {
-                crate::printkln!(
-                    "LOCKDEP:FAIL lock order inversion: {} (taken at {}) held while taking {} at {}; \
-                     earlier the reverse order: {} taken at {} held while taking {} at {}",
-                    h.class,
-                    h.at,
-                    class,
-                    at,
-                    class,
-                    inv.at_a,
-                    h.class,
-                    inv.at_b
-                );
-            });
-        }
-    }
-
-    /// After releasing tracked lock `id`
+    /// After releasing a non-IRQ-safe tracked spinlock.
     pub fn release(id: usize) {
         let Some(c) = cpu() else {
             return;
         };
-        let n = c.depth.get().min(DEPTH);
-        let Some(i) = (0..n)
-            .rev()
-            .find(|&i| c.held[i].get().is_some_and(|h| h.id == id))
-        else {
+        if c.busy.get() {
+            return;
+        }
+        c.pop_held(id, false);
+    }
+
+    /// Before (blocking) or after (trylock) taking an `IrqSpinlock`/`IrqRwLock`.
+    pub fn irqsafe_acquire(id: usize, class: Class, at: Loc, check: bool) {
+        let Some(c) = cpu() else {
             return;
         };
-        for j in i..n - 1 {
-            c.held[j].set(c.held[j + 1].get());
+        if c.busy.get() {
+            return;
         }
-        c.held[n - 1].set(None);
-        c.depth.set(n - 1);
+        let in_irq = c.irq.get() > 0 || crate::sync::in_interrupt();
+        if check {
+            let ss = if !in_irq { current_sleep_stack() } else { None };
+            Cpu::check_and_record(c, ss, id, class, 0, at, true);
+        }
+        c.push_held(HeldLock {
+            id,
+            class,
+            subclass: 0,
+            at,
+            irqsafe: true,
+        });
+    }
+
+    /// `IrqSpinlock`/`IrqRwLock` `id` was released, interrupts still off;
+    /// `enables`: its guard will turn them back on, which another held
+    /// IRQ-safe lock forbids.
+    pub fn irqsafe_release(id: usize, enables: bool) {
+        let Some(c) = cpu() else {
+            return;
+        };
+        if c.busy.get() {
+            return;
+        }
+        let (popped, held) = c.pop_held(id, true);
+        if !enables || held == 0 {
+            return;
+        }
+        let site_key = popped.map_or(id as u64, |h| class_key(h.class, 0));
+        if GRAPH.lock().first(mix_tag(site_key, TAG_IRQSAFE_REL)) {
+            report(c, || {
+                if let Some(h) = popped {
+                    crate::printkln!(
+                        "LOCKDEP:FAIL interrupts enabled with {} IRQ-safe spin lock(s) held: \
+                         releasing {} (taken at {}) out of order (tid {})",
+                        held,
+                        h.class,
+                        h.at,
+                        crate::task::percpu::current_tid()
+                    );
+                } else {
+                    crate::printkln!(
+                        "LOCKDEP:FAIL interrupts enabled with {} IRQ-safe spin lock(s) held: \
+                         releasing {:#x} out of order (tid {})",
+                        held,
+                        id,
+                        crate::task::percpu::current_tid()
+                    );
+                }
+            });
+        }
+    }
+
+    /// Check recursion and lock order BEFORE blocking on a sleeping lock
+    /// (`sync::Mutex`, `sync::RwSem`, `SockLock`).
+    pub fn sleep_check(id: usize, class: Class, subclass: u8, at: Loc) {
+        let Some(c) = cpu() else {
+            return;
+        };
+        if c.busy.get() || c.irq.get() > 0 || crate::sync::in_interrupt() {
+            return;
+        }
+        let Some(ss) = current_sleep_stack() else {
+            return;
+        };
+        if ss.depth.get() == 0 {
+            return;
+        }
+        Cpu::check_and_record(c, Some(ss), id, class, subclass, at, false);
+    }
+
+    /// Record a sleeping lock as held by the current task after acquiring it.
+    pub fn sleep_push(id: usize, class: Class, subclass: u8, at: Loc) {
+        let Some(c) = cpu() else {
+            return;
+        };
+        if c.busy.get() || c.irq.get() > 0 || crate::sync::in_interrupt() {
+            return;
+        }
+        let Some(ss) = current_sleep_stack() else {
+            return;
+        };
+        ss.push(HeldLock {
+            id,
+            class,
+            subclass,
+            at,
+            irqsafe: false,
+        });
+    }
+
+    /// Remove a sleeping lock from the current task's held stack on release.
+    pub fn sleep_release(id: usize) {
+        let Some(c) = cpu() else {
+            return;
+        };
+        if c.busy.get() || c.irq.get() > 0 || crate::sync::in_interrupt() {
+            return;
+        }
+        let Some(ss) = current_sleep_stack() else {
+            return;
+        };
+        ss.pop(id);
     }
 
     /// Interrupt handler entry (generic tick and device IRQ dispatch)
@@ -440,36 +1127,16 @@ mod imp {
         }
     }
 
-    /// This CPU's slot once its per-CPU data exists (an AP coming up
-    /// takes `IrqSpinlock`s before; they are not counted)
-    fn this_cpu() -> Option<&'static Cpu> {
-        crate::cpu::try_this_id()?;
-        cpu()
-    }
-
-    /// An `IrqSpinlock` was taken at `at` (interrupts off)
-    pub fn irqsafe_acquire(at: Loc) {
-        if let Some(c) = this_cpu() {
-            let n = c.irqsafe.get();
-            // Past the table the held sites are kept: a report names the
-            // eighth lock, which is held, not a released deeper one
-            if let Some(slot) = c.irqsafe_at.get(n as usize) {
-                slot.set(Some(at));
-            }
-            c.irqsafe.set(n + 1);
-        }
-    }
-
     /// `local_irq_save` at `at` turned interrupts off
     pub fn irqs_off(at: Loc) {
-        if let Some(c) = this_cpu() {
+        if let Some(c) = cpu() {
             c.irqoff_at.set(Some(at));
         }
     }
 
     /// An RCU read-side section was entered at `at`
     pub fn rcu_lock(at: Loc) {
-        if let Some(c) = this_cpu() {
+        if let Some(c) = cpu() {
             let n = c.rcu.get();
             if n == 0 {
                 c.rcu_at.set(Some(at));
@@ -480,7 +1147,7 @@ mod imp {
 
     /// An RCU read-side section was left
     pub fn rcu_unlock() {
-        if let Some(c) = this_cpu() {
+        if let Some(c) = cpu() {
             let n = c.rcu.get().saturating_sub(1);
             c.rcu.set(n);
             if n == 0 {
@@ -490,43 +1157,36 @@ mod imp {
     }
 
     /// A `local_irq_restore` turned interrupts back on
+    #[track_caller]
     pub fn irqs_on() {
-        if let Some(c) = this_cpu() {
+        if let Some(c) = cpu() {
             c.irqoff_at.set(None);
+            let held = c.irqsafe.get();
+            if held > 0 && !c.busy.get() {
+                let at = Location::caller();
+                if GRAPH.lock().first(mix_tag(loc_key(at), TAG_IRQS_ON)) {
+                    report(c, || {
+                        crate::printkln!(
+                            "LOCKDEP:FAIL local_irq_restore enabled interrupts at {} \
+                             with {} IRQ-safe spin lock(s) held (tid {})",
+                            at,
+                            held,
+                            crate::task::percpu::current_tid()
+                        );
+                    });
+                }
+            }
         }
-    }
-
-    /// `IrqSpinlock` `lock` was released, interrupts still off; `enables`:
-    /// its guard turns them back on, which another one held forbids
-    pub fn irqsafe_release(lock: usize, enables: bool) {
-        static REPORTED: AtomicBool = AtomicBool::new(false);
-        let Some(c) = this_cpu() else {
-            return;
-        };
-        let held = c.irqsafe.get().saturating_sub(1);
-        c.irqsafe.set(held);
-        if !enables || held == 0 || c.busy.get() || REPORTED.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        report(c, || {
-            crate::printkln!(
-                "LOCKDEP:FAIL interrupts enabled with {} IRQ-safe spin lock(s) held: \
-                 releasing {:#x} out of order (tid {})",
-                held,
-                lock,
-                crate::task::percpu::current_tid()
-            );
-        });
     }
 
     #[cold]
     #[inline(never)]
     fn might_sleep_report(c: &Cpu, at: Loc, depth: usize, pc: u32, irq: u32, irqs_off: bool) {
-        let first = GRAPH.lock().first(key(at) ^ 0x2);
+        let first = GRAPH.lock().first(mix_tag(loc_key(at), TAG_MIGHT_SLEEP));
         if !first {
             return;
         }
-        let held: [Option<HeldLock>; DEPTH] = core::array::from_fn(|i| c.held[i].get());
+        let (held, n) = c.snapshot();
         report(c, || {
             crate::printkln!(
                 "LOCKDEP:FAIL sleeping function called from atomic context at {} \
@@ -538,18 +1198,16 @@ mod imp {
                 irqs_off,
                 crate::task::percpu::current_tid()
             );
-            for h in held[..depth].iter().flatten() {
+            for h in held[..n].iter().flatten() {
                 crate::printkln!("LOCKDEP:   held {} taken at {}", h.class, h.at);
             }
         });
     }
 
-    /// Linux might_sleep: no spinlock may be held (tracked spin locks, or
-    /// any `IrqSpinlock` / preemption disable via the preempt count)
+    /// Linux might_sleep: no spinlock may be held (tracked spin locks,
+    /// IRQ-safe locks, preemption disable, interrupt context, or IRQs off).
     #[track_caller]
     pub fn might_sleep() {
-        // An interrupt handler whatever task it interrupted, the idle
-        // task included (as in `sync::might_sleep`)
         let task = crate::task::percpu::can_sleep() || crate::sync::in_interrupt();
         if !task || !crate::system_state::checks_apply() {
             return;
@@ -558,12 +1216,9 @@ mod imp {
             return;
         };
         let pc = crate::arch::preempt_count();
-        // Syscalls and faults run with interrupts on: sleeping with them
-        // off (and no spinlock owning them) is a bug (Linux might_sleep's
-        // irqs_disabled check)
         let irqs_off = crate::sync::irqs_disabled();
         let depth = c.depth.get().min(DEPTH);
-        let irq = c.irq.get();
+        let irq = c.irq.get() + u32::from(crate::sync::in_interrupt());
         if c.busy.get() || (depth == 0 && pc == 0 && irq == 0 && !irqs_off) {
             return;
         }
@@ -571,20 +1226,11 @@ mod imp {
     }
 
     /// The heap is about to allocate `size` bytes with no GFP named:
-    /// implicitly GFP_KERNEL, which atomic context (a spin lock of any
-    /// kind, preemption or interrupts off) may not use (Linux
-    /// might_alloc -> might_sleep_if). Not checked where the call named
-    /// a GFP (`util::kalloc::with_gfp`), in an interrupt handler
-    /// (implicitly GFP_ATOMIC), within reclaim (PF_MEMALLOC), or while
-    /// booting or shutting down (`system_state`, as Linux's
-    /// __might_resched).
-    /// Reported once per site as `MIGHT_ALLOC:FAIL LOCKDEP:ATOMIC_ALLOC`
-    /// (the boot tests fail on it): the innermost `IrqSpinlock` taken,
-    /// else the innermost tracked spin lock, else the RCU read-side
-    /// section, else where interrupts went off.
+    /// attributed to the exact innermost atomic lock on the unified per-CPU
+    /// stack, else RCU read-side, else `local_irq_save`.
     pub fn might_alloc(size: usize, align: usize) {
         use crate::arch::{CurrentArch, PerCpuOps};
-        let Some(c) = this_cpu() else {
+        let Some(c) = cpu() else {
             return;
         };
         let depth = c.depth.get().min(DEPTH);
@@ -603,34 +1249,30 @@ mod imp {
         {
             return;
         }
-        let n = c.irqsafe.get() as usize;
-        let irqsafe = n
-            .checked_sub(1)
-            .and_then(|i| c.irqsafe_at[i.min(IRQSAFE_AT - 1)].get());
-        let spin = depth.checked_sub(1).and_then(|i| c.held[i].get());
+        let inner = c.innermost();
         let irqoff = if off { c.irqoff_at.get() } else { None };
         let rcu = c.rcu_at.get();
-        let k = irqsafe
-            .map(|l| key(l) ^ 0x10)
-            .or(spin.map(|h| key(h.class) ^ 0x11))
-            .or(rcu.map(|l| key(l) ^ 0x14))
-            .or(irqoff.map(|l| key(l) ^ 0x12))
+        let k = inner
+            .map(|h| {
+                let tag = if h.irqsafe { 0x10 } else { 0x11 };
+                class_key(h.class, 0) ^ tag
+            })
+            .or(rcu.map(|l| loc_key(l) ^ 0x14))
+            .or(irqoff.map(|l| loc_key(l) ^ 0x12))
             .unwrap_or(0x13 ^ (u64::from(pc) << 8));
         if !atomic_first(k | 1) {
             return;
         }
-        might_alloc_report(c, size, align, irqsafe, spin, rcu, irqoff, pc);
+        might_alloc_report(c, size, align, inner, rcu, irqoff, pc);
     }
 
     #[cold]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     fn might_alloc_report(
         c: &Cpu,
         size: usize,
         align: usize,
-        irqsafe: Option<Loc>,
-        spin: Option<HeldLock>,
+        inner: Option<HeldLock>,
         rcu: Option<Loc>,
         irqoff: Option<Loc>,
         pc: u32,
@@ -639,13 +1281,12 @@ mod imp {
         NATOMIC.fetch_add(1, Ordering::Relaxed);
         crate::printkln!(
             "MIGHT_ALLOC:FAIL LOCKDEP:ATOMIC_ALLOC heap allocation of {} (align {}) in atomic context: \
-             IRQ-safe lock taken at {}; spin lock {} taken at {}; rcu at {}; \
-             irqs off at {}; preempt count {}, tid {}",
+             innermost {} lock {} taken at {}; rcu at {}; irqs off at {}; preempt count {}, tid {}",
             size,
             align,
-            Site(irqsafe),
-            Site(spin.map(|h| h.class)),
-            Site(spin.map(|h| h.at)),
+            inner.map_or("none", |h| if h.irqsafe { "irq" } else { "spin" }),
+            ClassSite(inner.map(|h| h.class)),
+            Site(inner.map(|h| h.at)),
             Site(rcu),
             Site(irqoff),
             pc,
@@ -654,7 +1295,6 @@ mod imp {
         c.busy.set(false);
     }
 
-    /// A location, or "-"
     struct Site(Option<Loc>);
 
     impl core::fmt::Display for Site {
@@ -666,14 +1306,27 @@ mod imp {
         }
     }
 
+    struct ClassSite(Option<Class>);
+
+    impl core::fmt::Display for ClassSite {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self.0 {
+                Some(c) => write!(f, "{}", c),
+                None => f.write_str("-"),
+            }
+        }
+    }
+
     /// Summary (shutdown): reports and edge-table use
     pub fn summary() {
-        // Read under the graph lock, print after (printing may take
-        // tracked locks, which take the graph lock)
-        let used = GRAPH.lock().used;
+        let (used, classes) = {
+            let g = GRAPH.lock();
+            (g.used, g.nclasses)
+        };
         crate::printkln!(
-            "lockdep: {} reports, {} order edges, {} atomic allocation sites{}",
+            "lockdep: {} reports, {} classes, {} order edges, {} atomic allocation sites{}",
             NREPORTS.load(Ordering::Relaxed),
+            classes,
             used,
             NATOMIC.load(Ordering::Relaxed),
             if FULL.load(Ordering::Relaxed) {
@@ -683,7 +1336,54 @@ mod imp {
             }
         );
     }
-}
 
-#[cfg(feature = "lockdep")]
-pub use imp::summary;
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn graph_detects_direct_and_transitive_cycles() {
+            let mut g = Graph {
+                class_keys: [0; MAX_CLASSES],
+                class_meta: [None; MAX_CLASSES],
+                class_ht: [NONE; CLASS_HT],
+                head: [NONE; MAX_CLASSES],
+                nclasses: 0,
+                edges: [None; MAX_EDGES],
+                edge_ht: [NONE; EDGE_HT],
+                used: 0,
+                reported: [0; REPORTS],
+                nreported: 0,
+                bfs_vis: [0; MAX_CLASSES / 64],
+                bfs_q: [0; MAX_CLASSES],
+                bfs_prev_edge: [NONE; MAX_CLASSES],
+                bfs_prev_node: [NONE; MAX_CLASSES],
+                last_cycle: CyclePath::EMPTY,
+            };
+            let loc = Location::caller();
+            let a = g.intern(Class::Module(1), 0).unwrap();
+            let b = g.intern(Class::Module(2), 0).unwrap();
+            let c = g.intern(Class::Module(3), 0).unwrap();
+
+            // A -> B -> C is acyclic
+            assert!(!g.bfs_path(b, a));
+            g.insert_edge(a, b, loc, loc);
+            assert!(!g.bfs_path(c, b));
+            g.insert_edge(b, c, loc, loc);
+
+            // Direct inversion B -> A detected
+            assert!(g.bfs_path(a, b));
+            g.save_cycle(a, b);
+            assert_eq!(g.last_cycle.len, 1);
+
+            // Transitive cycle C -> A detected (via A -> B -> C)
+            assert!(g.bfs_path(a, c));
+            g.save_cycle(a, c);
+            assert_eq!(g.last_cycle.len, 2);
+            assert_eq!(g.last_cycle.hops[0].unwrap().from_class, Class::Module(1));
+            assert_eq!(g.last_cycle.hops[0].unwrap().to_class, Class::Module(2));
+            assert_eq!(g.last_cycle.hops[1].unwrap().from_class, Class::Module(2));
+            assert_eq!(g.last_cycle.hops[1].unwrap().to_class, Class::Module(3));
+        }
+    }
+}

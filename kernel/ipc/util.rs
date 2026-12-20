@@ -8,8 +8,7 @@
 use crate::sync::spin::{Mutex, RwLock};
 use crate::util::rbtree::{RbTree, RbTreeNode, RbTreeNodeReservation};
 use alloc::sync::Arc;
-use core::ops::Deref;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ipc::{IPC_CREAT, IPC_EXCL, IPC_PRIVATE};
 use crate::util::error::{KernelError, KernelResult};
@@ -65,8 +64,6 @@ pub struct KernIpcPerm {
     pub cuid: u32,
     /// Creator GID (immutable after creation)
     pub cgid: u32,
-    /// Reference count (lock-free)
-    pub refcount: AtomicU32,
 }
 
 impl KernIpcPerm {
@@ -87,7 +84,6 @@ impl KernIpcPerm {
             key: core::sync::atomic::AtomicI32::new(key),
             cuid: uid,
             cgid: gid,
-            refcount: AtomicU32::new(1),
         }
     }
 
@@ -95,33 +91,6 @@ impl KernIpcPerm {
     /// creator, or CAP_SYS_ADMIN (Linux ipcctl_obtain_check)
     pub fn is_owner(inner: &KernIpcPermMutable, perm_cuid: u32, uid: u32) -> bool {
         uid == inner.uid || uid == perm_cuid || crate::task::capable(crate::task::CAP_SYS_ADMIN)
-    }
-
-    /// Increment reference count
-    ///
-    /// Returns false if object is being deleted (refcount was 0)
-    pub fn get_ref(&self) -> bool {
-        loop {
-            let current = self.refcount.load(Ordering::Acquire);
-            if current == 0 {
-                return false;
-            }
-            if self
-                .refcount
-                .compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return true;
-            }
-        }
-    }
-
-    /// Decrement reference count
-    ///
-    /// Returns true if this was the last reference
-    pub fn put_ref(&self) -> bool {
-        let prev = self.refcount.fetch_sub(1, Ordering::AcqRel);
-        prev == 1
     }
 
     /// The key (IPC_PRIVATE after `IpcIds::set_key_private`)
@@ -170,26 +139,6 @@ pub trait IpcObject: Send + Sync {
 
     /// Called when object should be freed
     fn destroy(&self);
-}
-
-/// Counted reference to an IPC object, returned by `IpcIds` lookups
-///
-/// Holds one `perm.get_ref()` reference, released by `put_ref()` on drop,
-/// so every exit path (including `?`) balances the refcount.
-pub struct IpcRef<T: IpcObject>(Arc<T>);
-
-impl<T: IpcObject> Deref for IpcRef<T> {
-    type Target = Arc<T>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl<T: IpcObject> Drop for IpcRef<T> {
-    fn drop(&mut self) {
-        self.0.perm().put_ref();
-    }
 }
 
 // ============================================================================
@@ -325,7 +274,7 @@ impl<T: IpcObject> IpcIds<T> {
     }
 
     /// Look up object by ID
-    pub fn find_by_id(&self, id: i32) -> Option<IpcRef<T>> {
+    pub fn find_by_id(&self, id: i32) -> Option<Arc<T>> {
         let inner = self.inner.read();
         let idx = (id as u32) & (IPCMNI - 1);
         let seq = ((id as u32) >> IPCMNI_SEQ_SHIFT) & (IPCMNI_SEQ_MAX - 1);
@@ -333,15 +282,15 @@ impl<T: IpcObject> IpcIds<T> {
         if let Some(obj) = inner.entries.get(&idx) {
             let perm = obj.perm();
             let cur = perm.lock.lock().seq;
-            if cur == seq && !perm.is_deleted() && perm.get_ref() {
-                return Some(IpcRef(obj.clone()));
+            if cur == seq && !perm.is_deleted() {
+                return Some(obj.clone());
             }
         }
         None
     }
 
     /// Look up object by key
-    pub fn find_by_key(&self, key: i32) -> Option<IpcRef<T>> {
+    pub fn find_by_key(&self, key: i32) -> Option<Arc<T>> {
         if key == IPC_PRIVATE {
             return None;
         }
@@ -350,9 +299,8 @@ impl<T: IpcObject> IpcIds<T> {
         if let Some(&idx) = inner.key_map.get(&key)
             && let Some(obj) = inner.entries.get(&idx)
             && !obj.perm().is_deleted()
-            && obj.perm().get_ref()
         {
-            return Some(IpcRef(obj.clone()));
+            return Some(obj.clone());
         }
         None
     }
@@ -365,11 +313,17 @@ impl<T: IpcObject> IpcIds<T> {
         Some(entry.to_key_value().1)
     }
 
-    /// Take index `id`'s entry and key off the table
-    fn unlink(&self, id: i32) -> Option<IdsRemoved<T>> {
+    /// Take index `id`'s entry and key off the table (optionally requiring
+    /// `Arc::ptr_eq` against `expected` inside the same write lock hold).
+    fn unlink_if(&self, id: i32, expected: Option<&Arc<T>>) -> Option<IdsRemoved<T>> {
         let mut inner = self.inner.write();
         let idx = (id as u32) & (IPCMNI - 1);
         let obj = inner.entries.get(&idx)?;
+        if let Some(exp) = expected
+            && !Arc::ptr_eq(obj, exp)
+        {
+            return None;
+        }
         let key = obj.perm().key();
         obj.perm().mark_deleted();
         let key = (key != IPC_PRIVATE)
@@ -380,19 +334,17 @@ impl<T: IpcObject> IpcIds<T> {
         Some((entry, key))
     }
 
+    /// Take index `id`'s entry and key off the table
+    fn unlink(&self, id: i32) -> Option<IdsRemoved<T>> {
+        self.unlink_if(id, None)
+    }
+
     /// Remove `obj` (id `id`) if it is still the one in the table (a
-    /// removed shm segment's last detach)
+    /// removed shm segment's last detach), checking `Arc::ptr_eq` atomically
+    /// inside `inner.write()`.
     pub fn remove_obj(&self, id: i32, obj: &Arc<T>) {
-        let idx = (id as u32) & (IPCMNI - 1);
-        let same = self
-            .inner
-            .read()
-            .entries
-            .get(&idx)
-            .is_some_and(|o| Arc::ptr_eq(o, obj));
-        if same {
-            self.remove(id);
-        }
+        let gone = self.unlink_if(id, Some(obj));
+        drop(gone);
     }
 
     /// Drop `obj`'s key so lookups by key miss it while it stays found
@@ -410,13 +362,13 @@ impl<T: IpcObject> IpcIds<T> {
 
     /// The object at table index `idx` and its id (SHM_STAT; Linux
     /// ipc_obtain_object_idr)
-    pub fn find_by_idx(&self, idx: i32) -> Option<(IpcRef<T>, i32)> {
+    pub fn find_by_idx(&self, idx: i32) -> Option<(Arc<T>, i32)> {
         let idx = u32::try_from(idx).ok().filter(|&i| i < IPCMNI)?;
         let inner = self.inner.read();
         let obj = inner.entries.get(&idx)?;
         let perm = obj.perm();
         let id = perm.lock.lock().id;
-        (!perm.is_deleted() && perm.get_ref()).then(|| (IpcRef(obj.clone()), id))
+        (!perm.is_deleted()).then(|| (obj.clone(), id))
     }
 
     /// The highest index in use, -1 if none (Linux ipc_get_maxidx)

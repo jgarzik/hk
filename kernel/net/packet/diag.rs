@@ -208,7 +208,7 @@ impl PacketSock {
             let _ = nb.put(PACKET_DIAG_FILTER, &[]);
             return Ok(());
         }
-        let f = self.sk.filter.read().clone();
+        let f = self.sk.filter_clone();
         let Some(insns) = f.as_ref().and_then(|f| f.orig_insns()) else {
             return Ok(());
         };

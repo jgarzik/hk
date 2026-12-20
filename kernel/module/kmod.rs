@@ -107,7 +107,7 @@ pub fn request_module(name: &str) -> KernelResult<()> {
         match KMOD_CONCURRENT.compare_exchange_weak(
             cur,
             cur + 1,
-            Ordering::AcqRel,
+            Ordering::Relaxed,
             Ordering::Relaxed,
         ) {
             Ok(_) => break,
@@ -117,7 +117,7 @@ pub fn request_module(name: &str) -> KernelResult<()> {
     struct Guard;
     impl Drop for Guard {
         fn drop(&mut self) {
-            KMOD_CONCURRENT.fetch_sub(1, Ordering::AcqRel);
+            KMOD_CONCURRENT.fetch_sub(1, Ordering::Relaxed);
         }
     }
     let _guard = Guard;

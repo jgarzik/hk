@@ -929,14 +929,8 @@ pub struct Vc {
     /// True once bound to a `Tty` (used by `vt_in_use`).
     pub bound: AtomicBool,
     /// Control state protected by `CONSOLE_SEM` (never locked from IRQ).
-    ctl: core::cell::UnsafeCell<VcCtl>,
+    ctl: crate::sync::LockedBy<VcCtl, super::VtGlobal>,
 }
-
-// SAFETY: `ctl` is only accessed while holding `CONSOLE_SEM`; all other fields
-// use internal synchronization (`IrqSpinlock` / atomics).
-unsafe impl Send for Vc {}
-// SAFETY: same as Send.
-unsafe impl Sync for Vc {}
 
 impl Vc {
     /// Allocate a new VC with renderer `sw`.
@@ -957,7 +951,7 @@ impl Vc {
             draw: IrqSpinlock::new(state),
             kd_mode: AtomicU8::new(KD_TEXT),
             bound: AtomicBool::new(false),
-            ctl: core::cell::UnsafeCell::new(VcCtl {
+            ctl: crate::sync::LockedBy::new(VcCtl {
                 vt_mode: VtMode::default(),
                 vt_pid: None,
                 vt_newvt: None,
@@ -966,25 +960,16 @@ impl Vc {
         })
     }
 
-    /// Access `VcCtl` while holding `CONSOLE_SEM`.
-    ///
-    /// # Safety
-    /// Caller must hold `CONSOLE_SEM`.
+    /// Access `VcCtl` while holding `CONSOLE_SEM` (proven by `&VtGlobal`).
     #[inline]
-    pub unsafe fn ctl(&self) -> &VcCtl {
-        // SAFETY: serialized by `CONSOLE_SEM`.
-        unsafe { &*self.ctl.get() }
+    pub fn ctl<'a>(&'a self, g: &'a super::VtGlobal) -> &'a VcCtl {
+        self.ctl.access(g)
     }
 
-    /// Mutably access `VcCtl` while holding `CONSOLE_SEM`.
-    ///
-    /// # Safety
-    /// Caller must hold `CONSOLE_SEM`.
+    /// Mutably access `VcCtl` while holding `CONSOLE_SEM` (proven by `&mut VtGlobal`).
     #[inline]
-    #[allow(clippy::mut_from_ref)]
-    pub unsafe fn ctl_mut(&self) -> &mut VcCtl {
-        // SAFETY: serialized by `CONSOLE_SEM`.
-        unsafe { &mut *self.ctl.get() }
+    pub fn ctl_mut<'a>(&'a self, g: &'a mut super::VtGlobal) -> &'a mut VcCtl {
+        self.ctl.access_mut(g)
     }
 }
 

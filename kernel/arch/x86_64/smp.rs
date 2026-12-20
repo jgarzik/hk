@@ -3,7 +3,6 @@
 //! This module handles bringing up Application Processors (APs) on an SMP system.
 //! The Bootstrap Processor (BSP) uses INIT-SIPI-SIPI to wake each AP, which then
 //! executes a trampoline to transition from real mode to long mode.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use ::core::sync::atomic::{AtomicU32, Ordering};
 
@@ -105,6 +104,9 @@ pub fn init<F: FrameAlloc<PhysAddr = u64>>(cpus: &[HwCpuId], frame_alloc: &mut F
         let stack_top = stack_base + AP_STACK_SIZE as u64;
 
         // Set up trampoline data for this AP
+        // SAFETY: BSP brings up APs sequentially; the trampoline page at
+        // `TRAMPOLINE_ADDR` was copied before this loop and is mapped in the
+        // direct map, and no AP is reading these fields until `start_ap`.
         unsafe {
             let start = &raw const __trampoline_start as usize;
             let pml4_offset = &raw const __ap_data_pml4 as usize - start;
@@ -150,6 +152,8 @@ fn allocate_ap_stack<F: FrameAlloc<PhysAddr = u64>>(frame_alloc: &mut F) -> u64 
         return 0;
     };
     let base = phys_to_virt(phys);
+    // SAFETY: `phys` is a freshly allocated contiguous `AP_STACK_SIZE` region
+    // mapped in the direct map with no other aliases.
     unsafe { core::ptr::write_bytes(base, 0, AP_STACK_SIZE) };
     base as u64
 }
@@ -245,6 +249,7 @@ fn read_pit_count() -> u16 {
 fn get_ticks() -> u64 {
     // Use a simple TSC-based tick count
     // This is not precise but good enough for timeouts
+    // SAFETY: `rdtsc` reads the timestamp counter with no memory side effects.
     unsafe {
         let mut low: u32;
         let mut high: u32;
@@ -261,6 +266,9 @@ fn get_ticks() -> u64 {
 
 /// Copy trampoline code to low memory
 fn copy_trampoline() {
+    // SAFETY: `__trampoline_start..__trampoline_end` is the linked AP boot
+    // trampoline blob (< 4 KiB) copied once by the BSP to low memory at
+    // `TRAMPOLINE_ADDR` (0x8000) before starting any AP.
     unsafe {
         let start = &raw const __trampoline_start;
         let end = &raw const __trampoline_end;
@@ -287,18 +295,21 @@ pub fn enable_ap_scheduling() {
 #[unsafe(no_mangle)]
 pub extern "C" fn ap_entry(boot_cpu_id: u32, apic_id: u32) -> ! {
     // Leave the trampoline table (with its low identity map)
+    // SAFETY: `swapper_phys()` is the permanent kernel PML4 mapping all
+    // kernel text, data, stacks, and direct map needed by this AP.
     unsafe {
         core::arch::asm!("mov cr3, {}", in(reg) crate::mm::swapper::swapper_phys(), options(nostack));
     }
+
+    // Set up per-CPU GS base BEFORE loading GDT/IDT so any early exception,
+    // panic, or printk sees a valid `MSR_GS_BASE` while `PERCPU_UP == true`.
+    let cpu_id = percpu::init_ap(apic_id as u8);
+    debug_assert_eq!(cpu_id, boot_cpu_id);
 
     // Its own GDT and TSS (the AP runs on the trampoline's minimal
     // GDT), then the shared IDT
     cpu::load_tables(boot_cpu_id);
     super::interrupts::load_idt();
-
-    // Per-CPU data next: everything after it may use cpu::this_id()
-    let cpu_id = percpu::init_ap(apic_id as u8);
-    debug_assert_eq!(cpu_id, boot_cpu_id);
 
     // Same FP/SIMD and PAT setup as the BSP (CR4.OSXSAVE/XCR0 and IA32_PAT are per CPU)
     super::fpu::init_cpu(false);
@@ -347,6 +358,7 @@ fn ap_idle_loop() -> ! {
         crate::task::percpu::try_schedule();
 
         // If no task was scheduled, wait for next interrupt
+        // SAFETY: `hlt` halts this AP in ring 0 until an interrupt arrives.
         unsafe {
             ::core::arch::asm!("hlt", options(nostack));
         }

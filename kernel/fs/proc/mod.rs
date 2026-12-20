@@ -825,7 +825,8 @@ fn revalidate_ref(inode: &Inode) -> bool {
         return false;
     };
     if let Some(fd) = fd {
-        let Some(file) = task_files(&t).and_then(|f| f.lock().get(fd)) else {
+        let Some(file) = task_files(&t).and_then(|f| f.lock().get(crate::task::Fd::from_raw(fd)))
+        else {
             return false;
         };
         fd_update_inode(inode, &file);
@@ -1277,7 +1278,10 @@ fn create_self_link(parent: &Inode) -> Result<InodeRef, KernelError> {
 fn fd_link(pid: &ProcPid, fd: i32) -> Result<Vec<u8>, KernelError> {
     let t = link_task(pid)?;
     let table = task_files(&t).ok_or(KernelError::NotFound)?;
-    let file = table.lock().get(fd).ok_or(KernelError::NotFound)?;
+    let file = table
+        .lock()
+        .get(crate::task::Fd::from_raw(fd))
+        .ok_or(KernelError::NotFound)?;
     let inode = file.get_inode().ok_or(KernelError::NotFound)?;
     // A pipe, socket, anonymous or namespace file: its pseudo fs's name
     // for it (Linux d_dname); a file of no filesystem (an mqueue) by
@@ -1304,7 +1308,10 @@ fn fd_link(pid: &ProcPid, fd: i32) -> Result<Vec<u8>, KernelError> {
 fn fd_jump(pid: &ProcPid, fd: i32) -> Result<crate::fs::Path, KernelError> {
     let t = link_task(pid)?;
     let table = task_files(&t).ok_or(KernelError::NotFound)?;
-    let file = table.lock().get(fd).ok_or(KernelError::NotFound)?;
+    let file = table
+        .lock()
+        .get(crate::task::Fd::from_raw(fd))
+        .ok_or(KernelError::NotFound)?;
     file.f_path().ok_or(KernelError::NotFound)
 }
 
@@ -1322,7 +1329,7 @@ fn lookup_pid_fd_entry(dir: &Inode, p: &ProcPid, name: &str) -> Result<InodeRef,
 
     // The file at the fd, if any
     let file = task_files(&t)
-        .and_then(|f| f.lock().get(fd))
+        .and_then(|f| f.lock().get(crate::task::Fd::from_raw(fd)))
         .ok_or(KernelError::NotFound)?;
 
     // Create symlink inode for /proc/<pid>/fd/<n>
@@ -1372,7 +1379,8 @@ fn lookup_pid_fdinfo_entry(dir: &Inode, p: &ProcPid, name: &str) -> Result<Inode
     }
 
     // Verify the FD exists for this task
-    let fd_exists = task_files(&t).is_some_and(|f| f.lock().get(fd).is_some());
+    let fd_exists =
+        task_files(&t).is_some_and(|f| f.lock().get(crate::task::Fd::from_raw(fd)).is_some());
     if !fd_exists {
         return Err(KernelError::NotFound);
     }
@@ -1402,6 +1410,7 @@ fn gen_fdinfo_content(t: &TaskRef, fd: i32, ns: &PidNamespace) -> Vec<u8> {
     let Some(table) = task_files(t) else {
         return Vec::new();
     };
+    let fd = crate::task::Fd::from_raw(fd);
     let (file, cloexec) = {
         let t = table.lock();
         match t.get(fd) {
@@ -2203,6 +2212,9 @@ impl FileOps for ProcfsFileOps {
         if rw.nowait() {
             return Err(KernelError::OperationNotSupported);
         }
+        if from.is_empty() {
+            return Ok(0);
+        }
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         if let Some((p, kind)) = pid_rw_of(&inode) {
             let pos = at.unwrap_or_else(|| file.get_pos());
@@ -2557,17 +2569,18 @@ fn readdir_emit_fd_entries(
     // One descriptor per table lock hold, emitted after it (Linux
     // proc_readfd_common: fget_task_next)
     let fds = core::iter::successors(files.lock().next_installed(0), |&fd| {
-        files.lock().next_installed(fd as usize + 1)
+        files.lock().next_installed(fd.index()? + 1)
     });
 
     // Emit all FD symlinks
     for fd in fds {
+        let n = fd.raw() as u64;
         let name = alloc::format!("{}", fd);
         // Position fd + 2, after "." and ".." (Linux proc_readfd_common)
         let should_continue = ctx.emit_at(
-            fd as u64 + 2,
+            n + 2,
             DirEntry {
-                ino: pid_ino(pid, FD_INO + fd as u64),
+                ino: pid_ino(pid, FD_INO + n),
                 file_type: FileType::Symlink,
                 name: Vec::from(name.as_bytes()),
             },
@@ -2598,17 +2611,18 @@ fn readdir_emit_fdinfo_entries(
     // One descriptor per table lock hold, emitted after it (Linux
     // proc_readfd_common: fget_task_next)
     let fds = core::iter::successors(files.lock().next_installed(0), |&fd| {
-        files.lock().next_installed(fd as usize + 1)
+        files.lock().next_installed(fd.index()? + 1)
     });
 
     // Emit all fdinfo files
     for fd in fds {
+        let n = fd.raw() as u64;
         let name = alloc::format!("{}", fd);
         // Position fd + 2, after "." and ".." (Linux proc_readfd_common)
         let should_continue = ctx.emit_at(
-            fd as u64 + 2,
+            n + 2,
             DirEntry {
-                ino: pid_ino(pid, FDINFO_INO + fd as u64),
+                ino: pid_ino(pid, FDINFO_INO + n),
                 file_type: FileType::Regular,
                 name: Vec::from(name.as_bytes()),
             },
@@ -3191,6 +3205,7 @@ pub static PROCFS_TYPE: FileSystemType = FileSystemType {
     mount: procfs_mount,
     kill_sb: proc_kill_sb,
     file_ops: &PROCFS_FILE_OPS,
+    owner: None,
     next: crate::fs::superblock::FsNext::new(None),
     fs_supers: crate::fs::superblock::FsSupers::new(crate::util::list::WeakList::new()),
 };

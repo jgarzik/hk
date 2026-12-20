@@ -2,7 +2,6 @@
 //! and kernel/pid.c's task lookups): `TASKLIST` over every task, the
 //! locked views of a task's `TaskInner`, and find_task_by_vpid and
 //! friends.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use super::percpu::INIT_TASK;
 use crate::ns::Namespace;
@@ -497,6 +496,8 @@ impl GlobalTaskTable {
             return;
         };
         let pi = self.inner_mut_of(&parent);
+        // SAFETY: `in_children` was true under `TASKLIST` write lock, so
+        // `child` is linked on its real parent's `children` list.
         drop(unsafe { pi.children.remove(child) });
     }
 
@@ -658,7 +659,7 @@ impl GlobalTaskTable {
             let mut g = crate::signal::SigGuard::lock(&h);
             self.unlink_thread(&t, &mut g);
             if let Some(s) = t.cpu_group() {
-                s.add_dead_times(crate::task::cputime::task_cputime(&t));
+                s.add_dead_times(self, crate::task::cputime::task_cputime(&t));
             }
             h.leave(&t, None, self, &g);
         }

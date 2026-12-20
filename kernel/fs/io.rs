@@ -10,12 +10,13 @@ use super::iov_iter::{IovDest, IovSource};
 
 use super::iov::IoVec;
 use super::syscall::{MAX_RW_COUNT, current_fd_table};
+use crate::task::Fd;
 use crate::task::fdtable::UnusedFd;
 
 /// The current task's file at `fd`, or EBADF, a path-only (O_PATH)
 /// one included (Linux fget/fdget): the fd table lock is dropped before
 /// return
-pub fn fget(fd: i32) -> Result<FileRef, KernelError> {
+pub fn fget(fd: Fd) -> Result<FileRef, KernelError> {
     fget_raw(fd).and_then(|f| {
         if f.is_path() {
             Err(KernelError::BadFd)
@@ -27,7 +28,7 @@ pub fn fget(fd: i32) -> Result<FileRef, KernelError> {
 
 /// As `fget`, a path-only file too (Linux fget_raw/fdget_raw): for the
 /// calls that only need where the file is (fstat, fstatfs, fchdir)
-pub fn fget_raw(fd: i32) -> Result<FileRef, KernelError> {
+pub fn fget_raw(fd: Fd) -> Result<FileRef, KernelError> {
     current_fd_table().lock().get(fd).ok_or(KernelError::BadFd)
 }
 
@@ -47,7 +48,7 @@ pub fn get_unused_fd_nofile(flags: u32, nofile: u64) -> Result<UnusedFd, KernelE
 /// Install `file` at the current task's lowest free descriptor with fd
 /// flags `flags` (Linux get_unused_fd_flags + fd_install): EMFILE past
 /// RLIMIT_NOFILE, ENOMEM if the table cannot grow
-pub fn fd_install(file: FileRef, flags: u32) -> Result<i32, KernelError> {
+pub fn fd_install(file: FileRef, flags: u32) -> Result<Fd, KernelError> {
     Ok(get_unused_fd_flags(flags)?.install(file))
 }
 
@@ -120,7 +121,7 @@ fn rw_err(e: KernelError, at: Option<u64>, flags: RwFlags) -> KernelError {
 /// read is 0 once the file is known readable, before the flags or the
 /// file's read are looked at
 pub fn do_readv(
-    fd: i32,
+    fd: Fd,
     segs: &[IoVec],
     at: Option<u64>,
     flags: RwFlags,
@@ -146,7 +147,7 @@ pub fn do_readv(
 /// (under f_pos_lock) when None (Linux vfs_write, vfs_writev); `append`
 /// as for `File::write_at`; `vectored` as for `do_readv`
 pub fn do_writev(
-    fd: i32,
+    fd: Fd,
     segs: &[IoVec],
     at: Option<u64>,
     flags: RwFlags,
@@ -188,12 +189,12 @@ pub(super) fn pos_arg(offset: i64) -> KernelResult<u64> {
 }
 
 /// sys_read - read from a file descriptor
-pub fn sys_read(fd: i32, buf: UserPtr<u8>, count: u64) -> KernelResult<usize> {
+pub fn sys_read(fd: Fd, buf: UserPtr<u8>, count: u64) -> KernelResult<usize> {
     do_readv(fd, &import_ubuf(buf, count)?, None, RwFlags::empty(), false)
 }
 
 /// sys_write - write to a file descriptor
-pub fn sys_write(fd: i32, buf: UserPtr<u8>, count: u64) -> KernelResult<usize> {
+pub fn sys_write(fd: Fd, buf: UserPtr<u8>, count: u64) -> KernelResult<usize> {
     do_writev(
         fd,
         &import_ubuf(buf, count)?,
@@ -205,7 +206,7 @@ pub fn sys_write(fd: i32, buf: UserPtr<u8>, count: u64) -> KernelResult<usize> {
 }
 
 /// sys_pread64 - read at an offset without moving the file position
-pub fn sys_pread64(fd: i32, buf: UserPtr<u8>, count: u64, offset: i64) -> KernelResult<usize> {
+pub fn sys_pread64(fd: Fd, buf: UserPtr<u8>, count: u64, offset: i64) -> KernelResult<usize> {
     let at = pos_arg(offset)?;
     do_readv(
         fd,
@@ -218,7 +219,7 @@ pub fn sys_pread64(fd: i32, buf: UserPtr<u8>, count: u64, offset: i64) -> Kernel
 
 /// sys_pwrite64 - write at an offset without moving the file position
 /// (an O_APPEND file still appends, like Linux)
-pub fn sys_pwrite64(fd: i32, buf: UserPtr<u8>, count: u64, offset: i64) -> KernelResult<usize> {
+pub fn sys_pwrite64(fd: Fd, buf: UserPtr<u8>, count: u64, offset: i64) -> KernelResult<usize> {
     let at = pos_arg(offset)?;
     do_writev(
         fd,
@@ -231,7 +232,7 @@ pub fn sys_pwrite64(fd: i32, buf: UserPtr<u8>, count: u64, offset: i64) -> Kerne
 }
 
 /// sys_lseek - reposition the file offset (under f_pos_lock)
-pub fn sys_lseek(fd: i32, offset: i64, whence: i32) -> KernelResult<u64> {
+pub fn sys_lseek(fd: Fd, offset: i64, whence: i32) -> KernelResult<u64> {
     let file = fget(fd)?;
     let _pos = file.pos_lock();
     file.lseek(offset, whence).map_err(|e| match e {

@@ -81,7 +81,7 @@ impl PacketSock {
     /// as sock_queue_rcv_skb (the socket filter, SO_RCVBUF)
     pub(super) fn rcv_spkt(&self, t: &Tap<'_>, proto: u16) {
         let mut snap = t.frame.len();
-        let filter = self.sk.filter.read().clone();
+        let filter = self.sk.filter_clone();
         if let Some(f) = filter {
             let res = f.run(&t.filter_ctx(t.frame, proto));
             if res == 0 {

@@ -10,7 +10,6 @@
 //!
 //! TLS (Thread Local Storage) handling follows the Linux kernel pattern:
 //! save/restore FS base in Rust before calling the pure-asm switch.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use super::fpu::{self, FpuArea};
 use super::percpu::{write_fs_base, write_user_gsbase};
@@ -100,6 +99,9 @@ impl TaskContext {
     ///   [stack_top - 56] = r15 (0)  <-- RSP points here
     pub fn new_kernel_thread(entry: usize, stack_top: u64) -> Self {
         // Build the stack frame that __switch_to_asm expects
+        // SAFETY: `stack_top` is the top of a newly allocated, 16-byte-aligned
+        // kernel stack owned exclusively by the not-yet-running thread, with
+        // well over 56 bytes below `stack_top`.
         unsafe {
             let stack = stack_top as *mut u64;
             // Write return address (popped last by `ret`)
@@ -161,6 +163,7 @@ extern "C" fn finish_context_switch() {
 extern "C" fn kernel_thread_exit(_status: i64) {
     // Kernel threads should never return - halt if they do
     loop {
+        // SAFETY: `hlt` halts this CPU in ring 0 until an interrupt arrives.
         unsafe {
             ::core::arch::asm!("hlt");
         }
@@ -228,6 +231,9 @@ impl TaskContext {
     /// RSP will point to kstack_with_trapframe (the FP state)
     pub fn new_clone_child(kstack_with_trapframe: u64) -> Self {
         // Build the stack frame that __switch_to_asm expects
+        // SAFETY: `kstack_with_trapframe` sits below the child's saved FP
+        // state on its newly allocated kernel stack, with at least 56 bytes
+        // of writable stack space below it.
         unsafe {
             let frame_base = kstack_with_trapframe as *mut u64;
             // Write return address (popped last by `ret`)
@@ -291,6 +297,9 @@ pub unsafe fn context_switch(
     // touches them: soft-float) are kept in `fpu_area` on its own kernel
     // stack and reloaded when it is switched back in.
     let mut fpu_area = core::mem::MaybeUninit::<FpuArea>::uninit();
+    // SAFETY: caller guarantees `old_ctx`, `new_ctx`, and `new_kstack` are
+    // valid, CR3 is switched, and interrupts are off; `fpu_area` is 64-byte
+    // aligned on this task's kernel stack and remains live across the switch.
     unsafe {
         fpu::save_raw(fpu_area.as_mut_ptr());
         let prev_sp_ptr = &raw mut (*old_ctx).rsp;
@@ -322,6 +331,8 @@ pub unsafe fn context_switch_first(
     // - Loading next task's RSP
     // - Setting the kernel stack of entries from user mode
     // - Restoring callee-saved registers from the new stack
+    // SAFETY: caller guarantees `new_ctx` and `new_kstack` are valid, CR3 is
+    // switched, and interrupts are off; `__switch_to_asm_first` does not return.
     unsafe {
         let next_sp = (*new_ctx).rsp;
         __switch_to_asm_first(next_sp, new_kstack);
@@ -368,6 +379,7 @@ impl ContextOps for X86_64Arch {
         next_tls: u64,
         next_gs: u64,
     ) {
+        // SAFETY: caller upholds `ContextOps::context_switch` invariants.
         unsafe {
             context_switch(old_ctx, new_ctx, new_kstack, next_tls, next_gs);
         }
@@ -379,6 +391,8 @@ impl ContextOps for X86_64Arch {
         next_tls: u64,
         next_gs: u64,
     ) -> ! {
+        // SAFETY: caller upholds `ContextOps::context_switch_first` invariants;
+        // `context_switch_first` never returns.
         unsafe {
             context_switch_first(new_ctx, new_kstack, next_tls, next_gs);
             // The above never returns, but we need to satisfy the type system

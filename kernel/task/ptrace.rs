@@ -225,8 +225,8 @@ fn ptrace_check_attach(task: &TaskRef) -> KernelResult<Frozen> {
         }
         s.jobctl |= PTRACE_FROZEN;
     }
-    let frozen = Frozen(task.clone());
-    if !percpu::wait_task_inactive(&frozen.0) {
+    let frozen = Frozen(Some(task.clone()));
+    if !percpu::wait_task_inactive(frozen.0.as_ref().expect("frozen")) {
         return Err(KernelError::NoProcess);
     }
     Ok(frozen)
@@ -236,23 +236,33 @@ fn ptrace_check_attach(task: &TaskRef) -> KernelResult<Frozen> {
 /// JOBCTL_PTRACE_FROZEN, set by ptrace_check_attach); dropped at the
 /// end of the request, it lets go (Linux ptrace_unfreeze_traced): a
 /// SIGKILL that came meanwhile ends the stop and wakes it, under its
-/// Task.sig
-struct Frozen(TaskRef);
+/// Task.sig. Call `disarm()` when the request itself consumes/resumes
+/// the stop so `Drop` cannot race a subsequent re-attach or re-freeze.
+struct Frozen(Option<TaskRef>);
+
+impl Frozen {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for Frozen {
     fn drop(&mut self) {
-        // Linux ptrace_unfreeze_traced: nothing once released
-        let rcu = crate::sync::rcu::read_lock();
-        let Some(g) = signal::lock_task_sighand(&self.0, &rcu) else {
+        let Some(ref task) = self.0 else {
             return;
         };
-        let mut s = signal::sig_of(&self.0, &g);
+        // Linux ptrace_unfreeze_traced: nothing once released
+        let rcu = crate::sync::rcu::read_lock();
+        let Some(g) = signal::lock_task_sighand(task, &rcu) else {
+            return;
+        };
+        let mut s = signal::sig_of(task, &g);
         s.jobctl &= !PTRACE_FROZEN;
         if s.fatal_pending() {
             s.end_trace_stop();
             // Also ends a sleep a SIGKILL could not (ptrace_stop sleeps
             // uninterruptibly while frozen with one pending)
-            percpu::try_to_wake_up(&self.0, percpu::WakeMode::Any);
+            percpu::try_to_wake_up(task, percpu::WakeMode::Any);
         }
     }
 }
@@ -400,6 +410,7 @@ fn ptrace_attach(target_pid: Pid) -> KernelResult<i64> {
     };
     drop(old_cred);
     drop(gone);
+    drop(_guard);
     wait_trapping(&task);
     Ok(0)
 }
@@ -476,6 +487,7 @@ fn ptrace_seize(target_pid: Pid, options: u32) -> KernelResult<i64> {
         old
     };
     drop(old_cred);
+    drop(_guard);
 
     // Don't send SIGSTOP - tracee continues running
     wait_trapping(&task);
@@ -494,7 +506,7 @@ fn ptrace_detach(target_pid: Pid, signal: u32) -> KernelResult<i64> {
     let task = tracee(target_pid)?;
 
     // Verify we are the tracer
-    let _frozen = ptrace_check_attach(&task)?;
+    let frozen = ptrace_check_attach(&task)?;
     let sig = resume_sig(u64::from(signal))?;
 
     // The trap flag off while the tracee is held in its stop, before it
@@ -509,11 +521,14 @@ fn ptrace_detach(target_pid: Pid, signal: u32) -> KernelResult<i64> {
         {
             let rcu = crate::sync::rcu::read_lock();
             if let Some(g) = signal::lock_task_sighand(t.task, &rcu) {
-                signal::sig_of(t.task, &g).ptrace_code = sig.map_or(0, Signal::nr);
+                let mut s = signal::sig_of(t.task, &g);
+                s.jobctl &= !PTRACE_FROZEN;
+                s.ptrace_code = sig.map_or(0, Signal::nr);
             }
         }
         ptrace_unlink(&mut t)
     };
+    frozen.disarm();
     drop(old_cred);
     Ok(0)
 }
@@ -556,7 +571,7 @@ fn ptrace_resume(target_pid: Pid, request: i64, signal: u64) -> KernelResult<i64
     let task = tracee(target_pid)?;
 
     // Verify we are the tracer and tracee is stopped
-    let _frozen = ptrace_check_attach(&task)?;
+    let frozen = ptrace_check_attach(&task)?;
     let sig = resume_sig(signal)?;
 
     {
@@ -594,6 +609,7 @@ fn ptrace_resume(target_pid: Pid, request: i64, signal: u64) -> KernelResult<i64
     }
 
     ptrace_wake(&task, sig);
+    frozen.disarm();
     Ok(0)
 }
 
@@ -663,7 +679,7 @@ fn ptrace_interrupt(target_pid: Pid) -> KernelResult<i64> {
 /// and in such a trap. Set under the tracee's Task.sig.
 fn ptrace_listen(target_pid: Pid) -> KernelResult<i64> {
     let task = tracee(target_pid)?;
-    let _frozen = ptrace_check_attach(&task)?;
+    let frozen = ptrace_check_attach(&task)?;
     let table = TASKLIST.read();
     let v = table.view(&task).ok_or(KernelError::NoProcess)?;
     if v.task.ptrace() & PT_SEIZED == 0 {
@@ -677,10 +693,15 @@ fn ptrace_listen(target_pid: Pid) -> KernelResult<i64> {
     if !event_stop {
         return Err(KernelError::Io);
     }
+    s.jobctl &= !PTRACE_FROZEN;
     s.jobctl |= LISTENING;
     if s.jobctl & TRAP_NOTIFY != 0 {
         signal::stop::ptrace_signal_wake_up(&task, &mut s, true);
     }
+    drop(s);
+    drop(g);
+    drop(table);
+    frozen.disarm();
     Ok(0)
 }
 

@@ -44,7 +44,7 @@ impl CharDevice for TtyCharDevice {
         CharDevice::write(&*tty, file, from)
     }
 
-    fn ioctl(&self, file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         let tty = Redirect::tty(file)?;
         CharDevice::ioctl(&*tty, file, cmd, arg)
     }

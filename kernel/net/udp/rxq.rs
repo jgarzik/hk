@@ -95,10 +95,19 @@ impl UdpRxq {
             return Err(QueueErr::NoMem);
         };
         let mut st = self.st.lock();
+        // Re-check SO_RCVBUF under `self.st` so concurrent enqueues cannot
+        // both pass the unlocked fast-path check and overflow rcvbuf.
+        let rmem = self.rmem();
+        let rcvbuf = sk.rcvbuf() as usize;
+        if rmem + size > rcvbuf && (rcvbuf > (i32::MAX >> 1) as usize || rmem != 0) {
+            drop(st);
+            sk.drops.fetch_add(1, Ordering::Relaxed);
+            return Err(QueueErr::RcvBuf);
+        }
         // Linux udp_rmem_schedule
         if size > st.fwd {
             let amt = mem::pages(size - st.fwd);
-            if !mem::raise(amt, self.rmem(), rmem_min) {
+            if !mem::raise(amt, rmem, rmem_min) {
                 drop(st);
                 sk.drops.fetch_add(1, Ordering::Relaxed);
                 return Err(QueueErr::NoMem);

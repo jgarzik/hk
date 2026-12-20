@@ -16,6 +16,7 @@ use super::posix_lock::{
     Flock, ofd_getlk, ofd_setlk, ofd_setlkw, posix_getlk, posix_setlk, posix_setlkw,
 };
 use super::syscall::{current_fd_table, get_nofile_limit};
+use crate::task::Fd;
 use crate::task::fdtable::UnusedFd;
 
 // =============================================================================
@@ -82,7 +83,7 @@ fn do_truncate(inode: &super::InodeRef, length: u64, times: bool) -> KernelResul
 /// * `fd` - File descriptor (must be open for writing)
 /// * `length` - New file length
 ///
-pub fn sys_ftruncate(fd: i32, length: i64) -> KernelResult<()> {
+pub fn sys_ftruncate(fd: Fd, length: i64) -> KernelResult<()> {
     if length < 0 {
         return Err(KernelError::InvalidArgument);
     }
@@ -142,7 +143,7 @@ pub fn sys_truncate(path_ptr: UserPtr<u8>, length: i64) -> KernelResult<()> {
 ///
 /// # Returns
 /// The new file descriptor
-pub fn sys_dup(oldfd: i32) -> KernelResult<i32> {
+pub fn sys_dup(oldfd: Fd) -> KernelResult<Fd> {
     // Linux ksys_dup: fget_raw, then get_unused_fd_flags + fd_install
     let file = super::io::fget_raw(oldfd)?;
     super::io::fd_install(file, 0)
@@ -159,7 +160,7 @@ pub fn sys_dup(oldfd: i32) -> KernelResult<i32> {
 ///
 /// # Returns
 /// newfd
-pub fn sys_dup2(oldfd: i32, newfd: i32) -> KernelResult<i32> {
+pub fn sys_dup2(oldfd: Fd, newfd: Fd) -> KernelResult<Fd> {
     // If oldfd == newfd, just verify oldfd is valid
     if oldfd == newfd {
         return if current_fd_table().lock().is_valid(oldfd) {
@@ -183,7 +184,7 @@ pub fn sys_dup2(oldfd: i32, newfd: i32) -> KernelResult<i32> {
 ///
 /// # Returns
 /// newfd
-pub fn sys_dup3(oldfd: i32, newfd: i32, flags: u32) -> KernelResult<i32> {
+pub fn sys_dup3(oldfd: Fd, newfd: Fd, flags: u32) -> KernelResult<Fd> {
     // Only O_CLOEXEC is valid for dup3; dup3 requires oldfd != newfd
     // (unlike dup2)
     if flags & !super::file::flags::O_CLOEXEC != 0 || oldfd == newfd {
@@ -200,13 +201,13 @@ pub fn sys_dup3(oldfd: i32, newfd: i32, flags: u32) -> KernelResult<i32> {
 /// Make `newfd` a copy of `oldfd` (Linux ksys_dup3 + do_dup2): a newfd
 /// at or past RLIMIT_NOFILE or fs.nr_open is EBADF, and every check,
 /// including room for newfd, comes before newfd is closed
-fn dup_to(oldfd: i32, newfd: i32, fd_flags: u32) -> KernelResult<i32> {
+fn dup_to(oldfd: Fd, newfd: Fd, fd_flags: u32) -> KernelResult<Fd> {
     let nofile = get_nofile_limit();
     // Linux takes newfd unsigned: a negative one is past any limit
-    if u64::from(newfd as u32) >= nofile {
+    if u64::from(newfd.raw() as u32) >= nofile {
         return Err(KernelError::BadFd);
     }
-    current_fd_table().dup3(oldfd, newfd as u32 as usize, fd_flags)?;
+    current_fd_table().dup3(oldfd, newfd.raw() as u32 as usize, fd_flags)?;
     Ok(newfd)
 }
 
@@ -271,7 +272,7 @@ pub fn sys_pipe2(pipefd: UserPtr<[i32; 2]>, flags: u32) -> KernelResult<()> {
     };
     let fdr = super::io::get_unused_fd_flags(fd_flags)?;
     let fdw = super::io::get_unused_fd_flags(fd_flags)?;
-    pipefd.write(&[fdr.fd(), fdw.fd()])?;
+    pipefd.write(&[fdr.fd().raw(), fdw.fd().raw()])?;
     fdr.install(read_file);
     fdw.install(write_file);
     Ok(())
@@ -313,7 +314,7 @@ mod fcntl_cmd {
 /// early, so that range is unlocked now; the process's other locks
 /// stay (Linux fcntl_setlk rechecks with files_lookup_fd and sets
 /// F_UNLCK over the same, already resolved, region)
-fn setlk_recheck(fd: i32, file: &crate::fs::FileRef, flock: &Flock, range: (u64, u64)) {
+fn setlk_recheck(fd: Fd, file: &crate::fs::FileRef, flock: &Flock, range: (u64, u64)) {
     use crate::fs::posix_lock::{F_UNLCK, posix_unlock};
     let same = current_fd_table()
         .lock()
@@ -339,7 +340,7 @@ fn path_cmd(cmd: i32) -> bool {
 /// * F_GETFL: file status flags
 /// * F_GETOWN: the owner (a process group negative)
 /// * others: 0
-pub fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> KernelResult<i64> {
+pub fn sys_fcntl(fd: Fd, cmd: i32, arg: u64) -> KernelResult<i64> {
     use fcntl_cmd::*;
 
     let fd_table = current_fd_table();
@@ -383,7 +384,7 @@ pub fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> KernelResult<i64> {
         F_GETFL => Ok(i64::from(file.get_flags())),
 
         F_SETFL => {
-            setfl(fd, &file, arg as u32)?;
+            setfl(fd.raw(), &file, arg as u32)?;
             Ok(0)
         }
 

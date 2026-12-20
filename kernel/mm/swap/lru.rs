@@ -71,7 +71,7 @@ pub struct Lruvec {
 pub static LRUVEC: Lruvec = Lruvec::new();
 
 fn page(pfn: u64) -> &'static Page {
-    pfn_to_page(pfn)
+    pfn_to_page(crate::mm::Pfn::new(pfn))
 }
 
 #[inline]
@@ -135,7 +135,8 @@ impl Lruvec {
         } else {
             pg.clear_flag(PG_ACTIVE);
         }
-        self.nr[i][ZoneType::of(pfn) as usize].fetch_add(1, Ordering::Relaxed);
+        // Under `self.lock`: single writer (Rule 10)
+        crate::sync::Sole::sole_add(&self.nr[i][ZoneType::of(pfn) as usize], 1);
     }
 
     /// Unlink `pfn` from its list (Linux lruvec_del_folio), lock held
@@ -157,7 +158,8 @@ impl Lruvec {
         pg.next.store(0, Ordering::Relaxed);
         pg.prev.store(0, Ordering::Relaxed);
         pg.clear_flag(PG_LRU | PG_ACTIVE | PG_LRU_ANON);
-        self.nr[i][ZoneType::of(pfn) as usize].fetch_sub(1, Ordering::Relaxed);
+        // Under `self.lock`: single writer (Rule 10)
+        crate::sync::Sole::sole_add(&self.nr[i][ZoneType::of(pfn) as usize], usize::MAX);
     }
 
     /// Pages on list `l`
@@ -232,7 +234,7 @@ fn add_all(pfns: &[u64]) {
 /// file) onto the LRU through this CPU's batch (Linux folio_add_lru); huge
 /// pages stay off (not reclaimed whole).
 pub fn lru_add(phys: u64) {
-    let Some(pg) = phys_to_page(phys) else {
+    let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(phys)) else {
         return;
     };
     if pg.is_on_lru() || pg.flags.load(Ordering::Relaxed) & crate::mm::page::PG_HEAD != 0 {
@@ -269,7 +271,7 @@ pub fn lru_add_file(phys: u64) {
 /// - inactive + referenced -> promote to active list, clear `PG_REFERENCED`
 /// - active -> set `PG_REFERENCED`
 pub fn mark_page_accessed(phys: u64) {
-    let Some(pg) = phys_to_page(phys) else {
+    let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(phys)) else {
         return;
     };
     if !pg.is_active() {
@@ -338,7 +340,7 @@ pub fn page_freed(pfn: u64) {
 /// (Linux folio_isolate_lru); false if not on a list (or being freed)
 pub fn isolate(phys: u64) -> bool {
     let pfn = phys >> 12;
-    if !phys_to_page(phys).is_some_and(|p| p.is_on_lru()) {
+    if !phys_to_page(crate::mm::PhysAddr::new(phys)).is_some_and(|p| p.is_on_lru()) {
         return false;
     }
     let mut ls = LRUVEC.lock.lock();
@@ -382,11 +384,13 @@ impl Lruvec {
         mut pred: impl FnMut(u64) -> bool,
     ) {
         let mut ls = self.lock.lock();
+        // Never grow `out` under the IrqSpinlock: bound by pre-reserved capacity.
+        let limit = nr.min(out.capacity());
         // Never further than the pages here now: skipped ones move in front
         let mut skip = self.len(l).min(MAX_SKIPPED);
         let mut cur = ls.tail[l as usize];
         let mut scanned = 0;
-        while cur != 0 && out.len() < nr && scanned < 4 * nr {
+        while cur != 0 && out.len() < limit && scanned < 4 * nr {
             let pfn = cur - 1;
             cur = page(pfn).prev.load(Ordering::Relaxed);
             if ZoneType::of(pfn) > highest {
@@ -453,7 +457,13 @@ pub fn selftest() -> Option<&'static str> {
 pub fn putback(phys: u64, l: Lru, tail: bool) {
     {
         let mut ls = LRUVEC.lock.lock();
-        LRUVEC.add(&mut ls, phys >> 12, l, tail);
+        let pfn = phys >> 12;
+        if let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(phys)) {
+            debug_assert!(!pg.is_on_lru(), "lru::putback on page already on LRU");
+            if !pg.is_on_lru() {
+                LRUVEC.add(&mut ls, pfn, l, tail);
+            }
+        }
     }
     FRAME_ALLOCATOR.decref(phys);
 }
@@ -461,7 +471,7 @@ pub fn putback(phys: u64, l: Lru, tail: bool) {
 /// Move an LRU page to the tail of its inactive list, next for reclaim
 /// (Linux folio_deactivate, MADV_COLD)
 pub fn deactivate(phys: u64) {
-    let Some(pg) = phys_to_page(phys) else {
+    let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(phys)) else {
         return;
     };
     if isolate(phys) {

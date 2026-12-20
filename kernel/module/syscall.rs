@@ -32,7 +32,7 @@ pub fn sys_init_module(uimg: UserPtr<u8>, len: usize, uargs: UserPtr<u8>) -> Ker
 }
 
 /// `finit_module(fd, param_values, flags)`
-pub fn sys_finit_module(fd: i32, uargs: UserPtr<u8>, flags: u32) -> KernelResult<()> {
+pub fn sys_finit_module(fd: crate::task::Fd, uargs: UserPtr<u8>, flags: u32) -> KernelResult<()> {
     if !crate::task::capable(crate::task::CAP_SYS_MODULE) {
         return Err(KernelError::NotPermitted);
     }

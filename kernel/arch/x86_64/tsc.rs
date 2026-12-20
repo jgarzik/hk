@@ -3,7 +3,6 @@
 //! The TSC is a 64-bit register present in all x86-64 processors that counts
 //! CPU cycles. On modern processors with invariant TSC, it runs at a constant
 //! rate regardless of CPU frequency changes, making it ideal for timekeeping.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use super::io;
 use crate::printkln;
@@ -40,6 +39,8 @@ impl TscClockSource {
     pub fn read_tsc() -> u64 {
         let low: u32;
         let high: u32;
+        // SAFETY: `lfence; rdtsc` is an architectural timestamp counter read
+        // with no memory side effects.
         unsafe {
             // lfence: not before earlier loads (Linux rdtsc_ordered), so
             // a timekeeper read never sees a count older than its base

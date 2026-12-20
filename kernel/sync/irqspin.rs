@@ -14,6 +14,7 @@ use ::core::marker::PhantomData;
 use ::core::ops::{Deref, DerefMut};
 
 use super::irqflags::{self, Raw};
+use super::lockdep::Class;
 
 #[cfg(not(test))]
 use crate::arch as percpu;
@@ -35,6 +36,7 @@ mod percpu {
 ///
 /// Based on Linux's raw_spinlock with IRQ disable (spin_lock_irqsave).
 pub struct IrqSpinlock<T> {
+    class: Class,
     /// A queued spin lock (Linux raw_spinlock_t on qspinlock)
     lock: super::qspinlock::QSpinLock,
     data: UnsafeCell<T>,
@@ -48,8 +50,19 @@ unsafe impl<T: Send> Sync for IrqSpinlock<T> {}
 
 impl<T> IrqSpinlock<T> {
     /// Create a new IRQ-safe spinlock
+    #[track_caller]
     pub const fn new(data: T) -> Self {
         Self {
+            class: Class::caller(),
+            lock: super::qspinlock::QSpinLock::new(),
+            data: UnsafeCell::new(data),
+        }
+    }
+
+    /// Create an IRQ-safe spinlock with an explicit lockdep class (`.ko` FFI).
+    pub const fn new_with_class(data: T, class: Class) -> Self {
+        Self {
+            class,
             lock: super::qspinlock::QSpinLock::new(),
             data: UnsafeCell::new(data),
         }
@@ -61,13 +74,19 @@ impl<T> IrqSpinlock<T> {
     /// # Safety
     /// `p` must be valid for writes and unshared, and `init_data` must
     /// completely initialize the `T` at the pointer it is given.
+    #[track_caller]
     pub unsafe fn init_at(p: *mut Self, init_data: impl FnOnce(*mut T)) {
         // SAFETY: `p` is valid for writes and unshared (caller contract).
         // `UnsafeCell::raw_get` avoids creating any reference to uninitialized `T`.
         unsafe {
+            (&raw mut (*p).class).write(Class::caller());
             (&raw mut (*p).lock).write(super::qspinlock::QSpinLock::new());
             init_data(UnsafeCell::raw_get(&raw const (*p).data));
         }
+    }
+
+    fn addr(&self) -> usize {
+        core::ptr::from_ref(self).cast::<u8>() as usize
     }
 
     /// The data, through exclusive access (no lock needed)
@@ -94,8 +113,13 @@ impl<T> IrqSpinlock<T> {
     pub fn lock(&self) -> IrqSpinlockGuard<'_, T> {
         let irq_state = irqflags::save();
         percpu::preempt_disable();
+        crate::sync::lockdep::irqsafe_acquire(
+            self.addr(),
+            self.class,
+            ::core::panic::Location::caller(),
+            true,
+        );
         self.lock.lock();
-        crate::sync::lockdep::irqsafe_acquire(::core::panic::Location::caller());
         IrqSpinlockGuard {
             lock: self,
             irq_state,
@@ -113,7 +137,12 @@ impl<T> IrqSpinlock<T> {
         let irq_state = irqflags::save();
         percpu::preempt_disable();
         if self.lock.try_lock() {
-            crate::sync::lockdep::irqsafe_acquire(::core::panic::Location::caller());
+            crate::sync::lockdep::irqsafe_acquire(
+                self.addr(),
+                self.class,
+                ::core::panic::Location::caller(),
+                false,
+            );
             Some(IrqSpinlockGuard {
                 lock: self,
                 irq_state,
@@ -149,8 +178,13 @@ impl<T> IrqSpinlock<T> {
     pub fn lock_raw(&self) -> u64 {
         let irq_state = irqflags::save();
         percpu::preempt_disable();
+        crate::sync::lockdep::irqsafe_acquire(
+            self.addr(),
+            self.class,
+            ::core::panic::Location::caller(),
+            true,
+        );
         self.lock.lock();
-        crate::sync::lockdep::irqsafe_acquire(::core::panic::Location::caller());
         irqflags::raw_to_u64(irq_state)
     }
 
@@ -265,6 +299,7 @@ impl<T> Drop for IrqSpinlockGuard<'_, T> {
 /// preempt count while held, so it may be taken from interrupt and
 /// thread context alike. Ordered like [`IrqSpinlock`].
 pub struct IrqRwLock<T> {
+    class: Class,
     /// A queued reader-writer lock (Linux rwlock_t on qrwlock)
     lock: super::qrwlock::QRwLock,
     data: UnsafeCell<T>,
@@ -276,8 +311,10 @@ unsafe impl<T: Send + Sync> Sync for IrqRwLock<T> {}
 unsafe impl<T: Send> Send for IrqRwLock<T> {}
 
 impl<T> IrqRwLock<T> {
+    #[track_caller]
     pub const fn new(data: T) -> Self {
         Self {
+            class: Class::caller(),
             lock: super::qrwlock::QRwLock::new(),
             data: UnsafeCell::new(data),
         }
@@ -294,8 +331,13 @@ impl<T> IrqRwLock<T> {
     pub fn read(&self) -> IrqRwReadGuard<'_, T> {
         let irq_state = irqflags::save();
         percpu::preempt_disable();
+        crate::sync::lockdep::irqsafe_acquire(
+            self.addr(),
+            self.class,
+            ::core::panic::Location::caller(),
+            true,
+        );
         self.lock.read_lock();
-        crate::sync::lockdep::irqsafe_acquire(::core::panic::Location::caller());
         IrqRwReadGuard {
             l: self,
             irq_state,
@@ -309,8 +351,13 @@ impl<T> IrqRwLock<T> {
     pub fn write(&self) -> IrqRwWriteGuard<'_, T> {
         let irq_state = irqflags::save();
         percpu::preempt_disable();
+        crate::sync::lockdep::irqsafe_acquire(
+            self.addr(),
+            self.class,
+            ::core::panic::Location::caller(),
+            true,
+        );
         self.lock.write_lock();
-        crate::sync::lockdep::irqsafe_acquire(::core::panic::Location::caller());
         IrqRwWriteGuard {
             l: self,
             irq_state,
@@ -324,6 +371,7 @@ impl<T> IrqRwLock<T> {
 }
 
 impl<T: Default> Default for IrqRwLock<T> {
+    #[track_caller]
     fn default() -> Self {
         Self::new(T::default())
     }
@@ -342,6 +390,11 @@ pub struct IrqRwWriteGuard<'a, T> {
     irq_state: Raw,
     _not_send: PhantomData<*const ()>,
 }
+
+// SAFETY: sharing the guard shares `&T`: Sync only for T: Sync.
+unsafe impl<T: Sync> Sync for IrqRwReadGuard<'_, T> {}
+// SAFETY: sharing the guard shares `&T`: Sync only for T: Sync.
+unsafe impl<T: Sync> Sync for IrqRwWriteGuard<'_, T> {}
 
 impl<T> Deref for IrqRwReadGuard<'_, T> {
     type Target = T;

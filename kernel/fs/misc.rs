@@ -349,7 +349,7 @@ fn new_mount(
         sb_flags |= super::superblock::SB_RDONLY;
     }
     let fc = super::superblock::FsContext {
-        fs_type,
+        fs_type: fs_type.as_type(),
         sb_flags,
         source,
         data,
@@ -447,14 +447,10 @@ pub fn sys_pivot_root(new_root_ptr: UserPtr<u8>, put_old_ptr: UserPtr<u8>) -> Ke
 ///
 /// # Returns
 /// The command's value (0 for most)
-pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KernelResult<i64> {
-    // Generic ioctl constants (work on any fd)
-    const FIONBIO: u32 = 0x5421; // Set/clear non-blocking mode
-    const FIOASYNC: u32 = 0x5452; // Enable async I/O notification
-    const FIOCLEX: u32 = 0x5451; // Set close-on-exec flag
-    const FIONCLEX: u32 = 0x5450; // Clear close-on-exec flag
-    use crate::fs::file::FIONREAD;
+pub fn sys_ioctl(fd: crate::task::Fd, cmd: u32, arg: u64) -> KernelResult<i64> {
+    use crate::fs::ioctl::{FIOASYNC, FIOCLEX, FIONBIO, FIONCLEX, FIONREAD, IoctlCmd};
 
+    let cmd = IoctlCmd::from_raw(cmd);
     let file = fget(fd)?;
 
     // Handle generic ioctls first (work on any fd type)
@@ -479,7 +475,7 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KernelResult<i64> {
                 if on == async_now {
                     return Ok(());
                 }
-                file.fasync(fd, on).ok_or(KernelError::NotTty)??;
+                file.fasync(fd.raw(), on).ok_or(KernelError::NotTty)??;
                 Ok(())
             });
         }
@@ -501,7 +497,7 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KernelResult<i64> {
         FIONREAD => {
             if let Some(i) = file.get_inode().filter(|i| i.mode().is_file()) {
                 let n = i.get_size() as i64 - file.get_pos() as i64;
-                return crate::fs::file::put_fionread(arg, n);
+                return crate::fs::ioctl::put_fionread(arg, n);
             }
         }
         _ => {} // Fall through to device-specific handling
@@ -524,7 +520,7 @@ pub fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> KernelResult<i64> {
             Some(crate::fs::inode::FileType::Directory) => "dir",
             _ => "other",
         };
-        crate::trace::compat::ioctl(kind, cmd, e.errno());
+        crate::trace::compat::ioctl(kind, cmd.raw(), e.errno());
     }
     res
 }
@@ -684,7 +680,7 @@ fn do_setxattr(
 
 /// sys_fsetxattr - set an extended attribute value on a file descriptor
 pub fn sys_fsetxattr(
-    fd: i32,
+    fd: crate::task::Fd,
     name_ptr: UserPtr<u8>,
     value_ptr: UserPtr<u8>,
     size: u64,
@@ -792,7 +788,7 @@ fn do_getxattr(
 
 /// sys_fgetxattr - get an extended attribute value from a file descriptor
 pub fn sys_fgetxattr(
-    fd: i32,
+    fd: crate::task::Fd,
     name_ptr: UserPtr<u8>,
     value_ptr: UserPtr<u8>,
     size: u64,
@@ -860,7 +856,11 @@ fn do_listxattr(
 }
 
 /// sys_flistxattr - list extended attribute names from a file descriptor
-pub fn sys_flistxattr(fd: i32, list_ptr: UserPtr<u8>, size: u64) -> KernelResult<usize> {
+pub fn sys_flistxattr(
+    fd: crate::task::Fd,
+    list_ptr: UserPtr<u8>,
+    size: u64,
+) -> KernelResult<usize> {
     let inode = fget(fd)?.get_inode().ok_or(KernelError::BadFd)?;
     listxattr_inode(&inode, list_ptr, size)
 }
@@ -900,7 +900,7 @@ fn do_removexattr(path_ptr: UserPtr<u8>, name_ptr: UserPtr<u8>, follow: bool) ->
 }
 
 /// sys_fremovexattr - remove an extended attribute from a file descriptor
-pub fn sys_fremovexattr(fd: i32, name_ptr: UserPtr<u8>) -> KernelResult<()> {
+pub fn sys_fremovexattr(fd: crate::task::Fd, name_ptr: UserPtr<u8>) -> KernelResult<()> {
     let file = fget(fd)?;
     let name = xattr_name(name_ptr)?;
     let inode = file.get_inode().ok_or(KernelError::BadFd)?;
@@ -957,7 +957,7 @@ pub mod falloc_mode {
 ///
 /// Linux ksys_fallocate + vfs_fallocate: the argument and file checks in
 /// Linux's order, then the filesystem's op under i_rwsem
-pub fn sys_fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> KernelResult<()> {
+pub fn sys_fallocate(fd: crate::task::Fd, mode: i32, offset: i64, len: i64) -> KernelResult<()> {
     let file = fget(fd)?;
     vfs_fallocate(&file, mode, offset, len)
 }

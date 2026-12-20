@@ -334,9 +334,9 @@ impl Drop for Slot<'_> {
 
 /// The operation of `iocb` at user address `obj` (Linux __io_submit_one)
 fn submit_op(ctx: &Arc<Kioctx>, iocb: &Iocb, obj: u64) -> KernelResult<()> {
-    let file = crate::fs::io::fget(iocb.aio_fildes as i32)?;
+    let file = crate::fs::io::fget(crate::task::Fd::from_raw(iocb.aio_fildes as i32))?;
     let eventfd = if iocb.aio_flags & IOCB_FLAG_RESFD != 0 {
-        let f = crate::fs::io::fget(iocb.aio_resfd as i32)?;
+        let f = crate::fs::io::fget(crate::task::Fd::from_raw(iocb.aio_resfd as i32))?;
         Some(crate::io::eventfd::get_eventfd(&f).ok_or(KernelError::InvalidArgument)?)
     } else {
         None

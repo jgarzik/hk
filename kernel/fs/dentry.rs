@@ -38,23 +38,37 @@ use crate::sync::{SeqCount, SeqCountGuard};
 use crate::util::error::KernelError;
 use crate::util::list::{ListPtr, RefPtr};
 
-/// `Dentry.d_flags` bit: a mountpoint exists for it (Linux
-/// DCACHE_MOUNTED, set and cleared with its struct mountpoint under
-/// MOUNT_LOCK): a hint for the walk; which mount covers it is the
-/// namespace's business
-const DCACHE_MOUNTED: u32 = 1 << 16;
-/// Managed transit hook (`d_op->d_manage`, Linux DCACHE_MANAGE_TRANSIT).
-const DCACHE_MANAGE_TRANSIT: u32 = 1 << 17;
-/// Automount point (`d_op->d_automount`, Linux DCACHE_NEED_AUTOMOUNT).
-const DCACHE_NEED_AUTOMOUNT: u32 = 1 << 18;
-/// Nothing may be mounted on it any more (Linux DCACHE_CANT_MOUNT): its
-/// name was removed
-const DCACHE_CANT_MOUNT: u32 = 1 << 8;
-/// A directory reader's place among its parent's children (Linux
-/// DCACHE_DENTRY_CURSOR): never hashed and never positive, on the
-/// children list only between readdir calls; every walk of a children
-/// list steps over it
-const DCACHE_DENTRY_CURSOR: u32 = 1 << 25;
+bitflags::bitflags! {
+    /// `Dentry.d_flags` bits (Linux `DCACHE_*`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct DcacheFlags: u32 {
+        /// Nothing may be mounted on it any more (Linux `DCACHE_CANT_MOUNT`):
+        /// its name was removed.
+        const CANT_MOUNT = 1 << 8;
+        /// A mountpoint exists for it (Linux `DCACHE_MOUNTED`, set and cleared
+        /// with its struct mountpoint under `MOUNT_LOCK`): a hint for the walk;
+        /// which mount covers it is the namespace's business.
+        const MOUNTED = 1 << 16;
+        /// Managed transit hook (`d_op->d_manage`, Linux `DCACHE_MANAGE_TRANSIT`).
+        const MANAGE_TRANSIT = 1 << 17;
+        /// Automount point (`d_op->d_automount`, Linux `DCACHE_NEED_AUTOMOUNT`).
+        const NEED_AUTOMOUNT = 1 << 18;
+        /// A directory reader's place among its parent's children (Linux
+        /// `DCACHE_DENTRY_CURSOR`): never hashed and never positive, on the
+        /// children list only between readdir calls; every walk of a children
+        /// list steps over it.
+        const DENTRY_CURSOR = 1 << 25;
+    }
+
+    /// `Dentry.d_lru_flags` bits (independent of `d_flags`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct DentryLruFlags: u8 {
+        /// Currently linked on `DENTRY_LRU` (Linux `DCACHE_LRU_LIST`).
+        const LIST = 1 << 0;
+        /// Looked up again while unused (Linux `DCACHE_REFERENCED`).
+        const REFERENCED = 1 << 1;
+    }
+}
 
 /// The dcache's tree shape (Linux rename_lock): held for writing by
 /// d_move / d_exchange, which bumps its sequence; for reading by
@@ -81,11 +95,6 @@ crate::owned_adapter!(SibAdapter, Dentry, d_sib, d_sib_owner);
 crate::adapter!(HashAdapter, Dentry, d_hash);
 crate::adapter!(pub AliasA, Dentry, d_alias);
 crate::adapter!(LruAdapter, Dentry, d_lru);
-
-/// `Dentry.d_lru_flags` bit: currently linked on `DENTRY_LRU` (Linux DCACHE_LRU_LIST)
-const LRU_LIST: u8 = 1 << 0;
-/// `Dentry.d_lru_flags` bit: looked up again while unused (Linux DCACHE_REFERENCED)
-const LRU_REFERENCED: u8 = 1 << 1;
 
 /// Global unused-dentry LRU (Linux `s_dentry_lru`): oldest at the front,
 /// newest at the back. Holds raw pointers (no reference); every dentry is
@@ -328,7 +337,8 @@ fn hash_out(p: &mut DentryInner, d: &Dentry) -> Option<DentryRef> {
 /// reference, None (and nothing changed) if it was not there.
 fn __d_drop(p: &mut DentryInner, d: &Dentry, _dl: &mut DentryInner) -> Option<DentryRef> {
     let r = hash_out(p, d)?;
-    d.d_seq.invalidate();
+    // SAFETY: `_dl` holds `d.d_lock` for writing, serializing `d.d_seq` writers.
+    unsafe { d.d_seq.invalidate() };
     Some(r)
 }
 
@@ -630,11 +640,14 @@ impl Dentry {
             d_inode: AtomicPtr::new(
                 inode.map_or(core::ptr::null_mut(), |i| InodeRef::into_raw(i).cast_mut()),
             ),
-            d_flags: AtomicU32::new(if d_op.is_some_and(|o| o.d_manage.is_some()) {
-                DCACHE_MANAGE_TRANSIT
-            } else {
-                0
-            }),
+            d_flags: AtomicU32::new(
+                if d_op.is_some_and(|o| o.d_manage.is_some()) {
+                    DcacheFlags::MANAGE_TRANSIT
+                } else {
+                    DcacheFlags::empty()
+                }
+                .bits(),
+            ),
             d_sib: Link::new(),
             d_sib_owner: Owner::new(),
             d_hash: Link::new(),
@@ -767,6 +780,10 @@ impl Dentry {
     /// two dentries
     pub fn add(parent: &DentryRef, d: DentryRef, inode: Option<InodeRef>) -> DentryRef {
         let name = d.name();
+        // Hoist any replaced negative dentry & tree ref outside `al` (`i_lock`)
+        // and `p` (`parent.d_lock`) so `dentry_kill` never runs under spinlocks.
+        let mut drop_c: Option<DentryRef> = None;
+        let mut drop_old: Option<DentryRef> = None;
         // The inode's alias lock first (Linux d_add: i_lock, then d_lock)
         let i = inode.clone();
         let mut al = i.as_ref().map(|i| i.i_lock.lock());
@@ -794,7 +811,8 @@ impl Dentry {
             }
             let old = __d_drop(&mut p, &c, &mut ci);
             drop(ci);
-            drop(old);
+            drop_old = old;
+            drop_c = Some(c);
         }
         // Linux __d_add: the inode set inside a d_seq write section,
         // then hashed, under the dentry's d_lock
@@ -809,6 +827,10 @@ impl Dentry {
         d.set_parent(&dl, parent.clone());
         hash_in(parent, &mut p, &d, &name);
         drop(dl);
+        drop(p);
+        drop(al);
+        drop(drop_old);
+        drop(drop_c);
         d
     }
 
@@ -915,7 +937,7 @@ impl Dentry {
         if DentryRef::count(&c) <= held + TREE_REFS + 1 {
             // Negative in place: a name made there later may be mounted
             // on again (Linux d_delete clears DCACHE_CANT_MOUNT)
-            c.set_flag(&mut cl, DCACHE_CANT_MOUNT, false);
+            c.set_flag(&mut cl, DcacheFlags::CANT_MOUNT, false);
             // Linux dentry_unlink_inode: inside a d_seq write section
             let s = c.seq_write(&mut cl);
             let i = c.take_inode(&mut cl);
@@ -982,19 +1004,34 @@ impl Dentry {
         self.d_unhashed() && !self.parent_ptr().is_null()
     }
 
-    /// A `d_flags` bit, read with no lock (Linux READ_ONCE(d_flags)):
-    /// what an RCU walk reads, confirmed by `d_seq`
-    fn flag(&self, f: u32) -> bool {
-        self.d_flags.load(Ordering::Acquire) & f != 0
+    /// Any of the `d_flags` bits in `f`, read with no lock (Linux
+    /// READ_ONCE(d_flags)): what an RCU walk reads, confirmed by `d_seq`
+    fn flag(&self, f: DcacheFlags) -> bool {
+        DcacheFlags::from_bits_truncate(self.d_flags.load(Ordering::Acquire)).intersects(f)
     }
 
-    /// Set or clear a `d_flags` bit under this dentry's d_lock held for
+    /// Set or clear `d_flags` bits under this dentry's d_lock held for
     /// writing (`_dl`, the bits' one writer lock: a plain store, as
     /// Linux changes d_flags under d_lock)
-    fn set_flag(&self, _dl: &mut DentryInner, f: u32, on: bool) {
-        let v = self.d_flags.load(Relaxed);
-        let v = if on { v | f } else { v & !f };
-        self.d_flags.store(v, Ordering::Release);
+    fn set_flag(&self, _dl: &mut DentryInner, f: DcacheFlags, on: bool) {
+        let mut v = DcacheFlags::from_bits_truncate(self.d_flags.load(Relaxed));
+        v.set(f, on);
+        self.d_flags.store(v.bits(), Ordering::Release);
+    }
+
+    #[inline]
+    fn lru_flags(&self, ord: Ordering) -> DentryLruFlags {
+        DentryLruFlags::from_bits_truncate(self.d_lru_flags.load(ord))
+    }
+
+    #[inline]
+    fn set_lru_flags(&self, f: DentryLruFlags, ord: Ordering) {
+        self.d_lru_flags.fetch_or(f.bits(), ord);
+    }
+
+    #[inline]
+    fn clear_lru_flags(&self, f: DentryLruFlags, ord: Ordering) -> DentryLruFlags {
+        DentryLruFlags::from_bits_truncate(self.d_lru_flags.fetch_and(!f.bits(), ord))
     }
 
     /// Begin reading what an RCU walk reads of it (Linux
@@ -1014,7 +1051,8 @@ impl Dentry {
     /// write_seqcount_begin(&dentry->d_seq)), under this dentry's d_lock
     /// held for writing (`_dl`, its writers' lock)
     fn seq_write(&self, _dl: &mut DentryInner) -> SeqCountGuard<'_> {
-        self.d_seq.write()
+        // SAFETY: `_dl` holds `self.d_lock` for writing, serializing `d_seq`.
+        unsafe { self.d_seq.write() }
     }
 
     /// A reference to the parent (Linux dget_parent): taken under the
@@ -1066,20 +1104,20 @@ impl Dentry {
 
     /// Some mount, in some namespace, sits on this dentry
     pub fn is_mountpoint(&self) -> bool {
-        self.flag(DCACHE_MOUNTED)
+        self.flag(DcacheFlags::MOUNTED)
     }
 
     /// True if this dentry has managed transit / automount hooks
-    /// (`DCACHE_MANAGE_TRANSIT` | `DCACHE_NEED_AUTOMOUNT`).
+    /// (`DcacheFlags::MANAGE_TRANSIT` | `DcacheFlags::NEED_AUTOMOUNT`).
     pub fn is_managed(&self) -> bool {
-        self.flag(DCACHE_MANAGE_TRANSIT | DCACHE_NEED_AUTOMOUNT)
+        self.flag(DcacheFlags::MANAGE_TRANSIT | DcacheFlags::NEED_AUTOMOUNT)
     }
 
     /// Set or clear managed transit / automount flags on this dentry.
     pub fn set_managed(&self, transit: bool, automount: bool) {
         let mut l = self.d_lock.write();
-        self.set_flag(&mut l, DCACHE_MANAGE_TRANSIT, transit);
-        self.set_flag(&mut l, DCACHE_NEED_AUTOMOUNT, automount);
+        self.set_flag(&mut l, DcacheFlags::MANAGE_TRANSIT, transit);
+        self.set_flag(&mut l, DcacheFlags::NEED_AUTOMOUNT, automount);
     }
 
     /// Return the `d_manage` callback if present on this dentry's `DentryOps`.
@@ -1090,18 +1128,18 @@ impl Dentry {
     /// Mark it a mountpoint or not (Linux d_set_mounted, clearing
     /// DCACHE_MOUNTED); under MOUNT_LOCK, with its mountpoint
     pub fn set_mounted(&self, on: bool) {
-        self.set_flag(&mut self.d_lock.write(), DCACHE_MOUNTED, on);
+        self.set_flag(&mut self.d_lock.write(), DcacheFlags::MOUNTED, on);
     }
 
     /// Its name was removed (rmdir, unlink, a rename over it): nothing
     /// may be mounted on it from now on (Linux dont_mount, under d_lock)
     pub fn dont_mount(&self) {
-        self.set_flag(&mut self.d_lock.write(), DCACHE_CANT_MOUNT, true);
+        self.set_flag(&mut self.d_lock.write(), DcacheFlags::CANT_MOUNT, true);
     }
 
     /// Nothing may be mounted on it (Linux cant_mount)
     pub fn cant_mount(&self) -> bool {
-        self.flag(DCACHE_CANT_MOUNT)
+        self.flag(DcacheFlags::CANT_MOUNT)
     }
 
     /// Get the superblock this dentry belongs to
@@ -1138,7 +1176,7 @@ impl Dentry {
             parent.d_op,
         ))?;
         let mut dl = d.d_lock.write();
-        d.set_flag(&mut dl, DCACHE_DENTRY_CURSOR, true);
+        d.set_flag(&mut dl, DcacheFlags::DENTRY_CURSOR, true);
         d.set_parent(&dl, parent.clone());
         drop(dl);
         Ok(d)
@@ -1146,7 +1184,7 @@ impl Dentry {
 
     /// A cursor (Linux DCACHE_DENTRY_CURSOR)
     fn is_cursor(&self) -> bool {
-        self.flag(DCACHE_DENTRY_CURSOR)
+        self.flag(DcacheFlags::DENTRY_CURSOR)
     }
 
     /// Linux scan_positives: the `count`th (from 1) positive child,
@@ -1441,7 +1479,8 @@ impl DentryRef {
     /// one); ENOMEM
     pub fn new(d: Dentry) -> Result<Self, KernelError> {
         let b = crate::util::kalloc::try_box(d)?;
-        NR_DENTRY.this_add(1);
+        // SAFETY: NR_DENTRY slots are only mutated by their owning CPU.
+        unsafe { NR_DENTRY.this_add(1) };
         let r = Self(NonNull::from(Box::leak(b)));
         // A positive one joins its inode's aliases (Linux d_instantiate)
         if let Some(i) = r.get_inode() {
@@ -1606,8 +1645,8 @@ impl Dentry {
     /// on `DENTRY_LRU`, Linux `DCACHE_REFERENCED`).
     #[inline]
     fn mark_lru_referenced(&self) {
-        if self.d_lru_flags.load(Relaxed) & LRU_LIST != 0 {
-            self.d_lru_flags.fetch_or(LRU_REFERENCED, Relaxed);
+        if self.lru_flags(Relaxed).contains(DentryLruFlags::LIST) {
+            self.set_lru_flags(DentryLruFlags::REFERENCED, Relaxed);
         }
     }
 
@@ -1621,20 +1660,22 @@ impl Dentry {
 /// Add an unused retained dentry to the back of `DENTRY_LRU` (Linux
 /// `d_lru_add`). Caller still holds a live `DentryRef` on `d`.
 fn d_lru_add(d: &Dentry) {
-    if d.d_unhashed() || d.is_cursor() || d.flag(DCACHE_MOUNTED) {
+    if d.d_unhashed() || d.is_cursor() || d.flag(DcacheFlags::MOUNTED) {
         return;
     }
     // Fast path (Linux retain_dentry / d_lru_add): if already on DENTRY_LRU,
     // return lock-free without touching `d.sb` or the global DENTRY_LRU
-    // spinlock. (Lookup hits already set LRU_REFERENCED via
+    // spinlock. (Lookup hits already set DentryLruFlags::REFERENCED via
     // `mark_lru_referenced`; we must NOT re-set it here or `shrink_dcache_lru`
-    // dropping its own ref after clearing LRU_REFERENCED would re-arm it.)
+    // dropping its own ref after clearing REFERENCED would re-arm it.)
     // Safe against racing `shrink_dcache_lru` because the shrinker calls
-    // `DentryRef::try_get(d)` BEFORE clearing `LRU_LIST`: if we see
-    // `LRU_LIST != 0` here, the shrinker holds a live `DentryRef` and will
+    // `DentryRef::try_get(d)` BEFORE clearing `LIST`: if we see
+    // `LIST` set here, the shrinker holds a live `DentryRef` and will
     // either prune `d` or drop the last ref (re-entering `d_lru_add` with
-    // `LRU_LIST == 0`).
-    if d.d_lru_flags.load(Ordering::Acquire) & LRU_LIST != 0 {
+    // `LIST` clear).
+    if d.lru_flags(Ordering::Acquire)
+        .contains(DentryLruFlags::LIST)
+    {
         return;
     }
     if !d.is_negative() && d.sb.upgrade().is_some_and(|s| s.s_op.d_persistent()) {
@@ -1646,13 +1687,16 @@ fn d_lru_add(d: &Dentry) {
         // under `DENTRY_LRU` in `dentry_kill` before being freed; `!is_linked`
         // guarantees it is on no list.
         unsafe { lru.list.push_back(core::ptr::from_ref(d)) };
-        d.d_lru_flags.fetch_or(LRU_LIST, Ordering::Release);
+        d.set_lru_flags(DentryLruFlags::LIST, Ordering::Release);
     }
 }
 
 /// Remove `d` from `DENTRY_LRU` if currently linked (Linux `d_lru_del`).
 fn d_lru_del(d: &Dentry) {
-    if d.d_lru_flags.load(Ordering::Acquire) & LRU_LIST == 0 {
+    if !d
+        .lru_flags(Ordering::Acquire)
+        .contains(DentryLruFlags::LIST)
+    {
         return;
     }
     let mut lru = DENTRY_LRU.lock();
@@ -1660,8 +1704,10 @@ fn d_lru_del(d: &Dentry) {
         // SAFETY: `d` is linked on `lru.list` and we hold `DENTRY_LRU`.
         unsafe { lru.list.remove(d) };
     }
-    d.d_lru_flags
-        .fetch_and(!(LRU_LIST | LRU_REFERENCED), Ordering::Release);
+    d.clear_lru_flags(
+        DentryLruFlags::LIST | DentryLruFlags::REFERENCED,
+        Ordering::Release,
+    );
 }
 
 /// The caller is the last holder of `d`, hashed, which its filesystem
@@ -1690,7 +1736,8 @@ unsafe fn dentry_kill(d: NonNull<Dentry>) -> Option<NonNull<Dentry>> {
     // SAFETY: live until the free queued below runs
     let r = unsafe { d.as_ref() };
     d_lru_del(r);
-    NR_DENTRY.this_add(-1);
+    // SAFETY: NR_DENTRY slots are only mutated by their owning CPU.
+    unsafe { NR_DENTRY.this_add(-1) };
     if let Some(prune) = r.d_op.and_then(|o| o.d_prune) {
         prune(r);
     }
@@ -1711,28 +1758,18 @@ unsafe fn dentry_kill(d: NonNull<Dentry>) -> Option<NonNull<Dentry>> {
     }
     // The parent's reference is ours now; the pointer stays
     let parent = NonNull::new(r.parent_ptr().cast_mut());
-    let p = d.as_ptr().cast_const().cast::<()>();
-    if crate::sync::rcu::can_queue() {
-        // SAFETY: `d_rcu` is in the dentry, which nothing frees before
-        // `d_free` runs; `d_free` only drops the box it is given, which
-        // may happen in any context
-        unsafe { crate::sync::rcu::call_rcu(&r.d_rcu, d_free, p) };
-    } else {
-        // SAFETY: no reader can stand on it (one CPU, no RCU yet)
-        unsafe { d_free(p) };
+    // End shared borrow `r` before passing raw `d_rcu` pointer so
+    // `call_rcu_box`'s synchronous early-boot fallback never frees behind a
+    // live `&Dentry` or `&RcuHead`.
+    let _ = r;
+    // SAFETY: `d` is the leaked `Box<Dentry>` from `DentryRef::new`, `d_rcu`
+    // is embedded in it, no reference into `*d` remains live, and dropping
+    // `Dentry` only frees its name and box (safe in `rcuc/N`).
+    unsafe {
+        let rcu = &raw const (*d.as_ptr()).d_rcu;
+        crate::sync::rcu::call_rcu_box(rcu, d);
     }
     parent
-}
-
-/// Free a killed dentry's memory (Linux __d_free): its name and the
-/// box
-///
-/// # Safety
-/// `p` is a killed dentry (`dentry_kill`), freed once, a grace period
-/// after its kill (no RCU reader still on it).
-unsafe fn d_free(p: *const ()) {
-    // SAFETY: the box `DentryRef::new` leaked, taken back once
-    drop(unsafe { Box::from_raw(p.cast::<Dentry>().cast_mut()) });
 }
 
 /// /proc/sys/fs/dentry-state (Linux: nr_dentry, nr_unused, age_limit,
@@ -1763,7 +1800,7 @@ fn prune_one(parent: &DentryRef, d: &DentryRef, keep: bool) -> bool {
     let mut di = d.d_lock.write();
     let unused = DentryRef::count(d) == TREE_REFS + 1
         && di.children.is_empty()
-        && !d.flag(DCACHE_MOUNTED)
+        && !d.flag(DcacheFlags::MOUNTED)
         && !(keep && !d.is_negative());
     if !unused {
         return false;
@@ -1998,7 +2035,7 @@ fn shrink_dcache_lru(budget: usize, may_io: bool) -> usize {
                 // fast-path `LRU_LIST == 0` check while we dereference `d`.
                 let d = unsafe { &*ptr };
                 let got = DentryRef::try_get(d);
-                d.d_lru_flags.fetch_and(!LRU_LIST, Ordering::Release);
+                d.clear_lru_flags(DentryLruFlags::LIST, Ordering::Release);
                 if let Some(r) = got {
                     batch[n] = Some(r);
                     n += 1;
@@ -2016,7 +2053,9 @@ fn shrink_dcache_lru(budget: usize, may_io: bool) -> usize {
             };
             // Second-chance aging: a lookup hit since entering the LRU
             // rotates the dentry to the back instead of evicting it.
-            if d.d_lru_flags.fetch_and(!LRU_REFERENCED, Relaxed) & LRU_REFERENCED != 0 {
+            if d.clear_lru_flags(DentryLruFlags::REFERENCED, Relaxed)
+                .contains(DentryLruFlags::REFERENCED)
+            {
                 if DentryRef::count(&d) == TREE_REFS + 1 && !d.d_unhashed() {
                     d_lru_add(&d);
                 }

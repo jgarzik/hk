@@ -19,10 +19,11 @@
 //! mark), then remove it from the table (`IpcIds.inner`) after releasing
 //! it; a detach may run under the mm lock (both are leaves below it).
 
+use crate::sync::spin::Mutex;
 use crate::util::kalloc::try_arc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::ipc::util::{
     IPC_PERM_READ, IPC_PERM_WRITE, IpcObject, IpcOps, KernIpcPerm, ipc_checkperm, ipcget,
@@ -79,32 +80,39 @@ pub const SHMMIN: usize = 1;
 // Shared Memory Segment
 // ============================================================================
 
+/// Mutable accounting state of a shared memory segment, protected by
+/// `ShmidKernel.state` (ordered above `KernIpcPerm.lock`, matching `MsgQueue.q`).
+pub struct ShmState {
+    /// Number of current attaches
+    pub nattch: u32,
+    /// Last attach time
+    pub atim: i64,
+    /// Last detach time
+    pub dtim: i64,
+    /// Last change time
+    pub ctim: i64,
+    /// Last operation PID
+    pub lpid: i32,
+    /// Destroyed (namespace totals given back): at most once
+    destroyed: bool,
+}
+
 /// Kernel shared memory segment
 pub struct ShmidKernel {
     /// IPC permissions and ID
     pub perm: KernIpcPerm,
     /// Size in bytes
     pub segsz: usize,
-    /// Number of current attaches
-    pub nattch: AtomicU32,
-    /// Last attach time
-    pub atim: AtomicI64,
-    /// Last detach time
-    pub dtim: AtomicI64,
-    /// Last change time
-    pub ctim: AtomicI64,
     /// Creator PID
     pub cpid: i32,
-    /// Last operation PID
-    pub lpid: AtomicI32,
+    /// Mutable segment metadata (attach count, timestamps, lpid, destroyed)
+    pub state: Mutex<ShmState>,
     /// The segment's file on the kernel's tmpfs (its pages)
     pub file: crate::fs::FileRef,
     /// That file's inode (its resident pages, read under the table lock)
     inode: crate::fs::InodeRef,
-    /// Destroyed (namespace totals given back): at most once
-    destroyed: AtomicBool,
-    /// Namespace this segment belongs to
-    ns: Arc<IpcNamespace>,
+    /// Weak namespace reference (avoids `IpcNamespace <-> ShmidKernel` Arc cycle)
+    ns: alloc::sync::Weak<IpcNamespace>,
 }
 
 impl ShmidKernel {
@@ -122,30 +130,37 @@ impl ShmidKernel {
         try_arc(Self {
             perm: KernIpcPerm::new(key, mode),
             segsz: size,
-            nattch: AtomicU32::new(0),
-            atim: AtomicI64::new(0),
-            dtim: AtomicI64::new(0),
-            ctim: AtomicI64::new(now),
             cpid: pid,
-            lpid: AtomicI32::new(pid),
+            state: Mutex::new(ShmState {
+                nattch: 0,
+                atim: 0,
+                dtim: 0,
+                ctim: now,
+                lpid: pid,
+                destroyed: false,
+            }),
             file,
             inode,
-            destroyed: AtomicBool::new(false),
-            ns,
+            ns: Arc::downgrade(&ns),
         })
     }
 
-    /// Fill shmid64_ds structure for IPC_STAT
+    /// Fill shmid64_ds structure for IPC_STAT: coherent snapshot under `state`
+    /// -> `perm.lock` so multi-field readers never observe torn state.
     pub fn fill_shmid64_ds(&self, ds: &mut Shmid64Ds) {
+        let st = self.state.lock();
         self.perm.fill_ipc64_perm(&mut ds.shm_perm);
         ds.shm_segsz = self.segsz;
-        ds.shm_atime = self.atim.load(Ordering::Relaxed);
-        ds.shm_dtime = self.dtim.load(Ordering::Relaxed);
-        ds.shm_ctime = self.ctim.load(Ordering::Relaxed);
+        ds.shm_atime = st.atim;
+        ds.shm_dtime = st.dtim;
+        ds.shm_ctime = st.ctim;
+        let lpid = st.lpid;
+        let nattch = st.nattch;
+        drop(st);
         // In the caller's namespace (Linux shm: pid_vnr)
         ds.shm_cpid = crate::task::pid::vnr(self.cpid as u64) as i32;
-        ds.shm_lpid = crate::task::pid::vnr(self.lpid.load(Ordering::Relaxed) as u64) as i32;
-        ds.shm_nattch = u64::from(self.nattch.load(Ordering::Relaxed));
+        ds.shm_lpid = crate::task::pid::vnr(lpid as u64) as i32;
+        ds.shm_nattch = u64::from(nattch);
         ds.__unused4 = 0;
         ds.__unused5 = 0;
     }
@@ -159,11 +174,17 @@ impl IpcObject for ShmidKernel {
     /// Linux shm_destroy: once removed (IPC_RMID) and detached. The
     /// pages go with the last reference to the segment's file.
     fn destroy(&self) {
-        if self.destroyed.swap(true, Ordering::AcqRel) {
-            return;
+        {
+            let mut st = self.state.lock();
+            if st.destroyed {
+                return;
+            }
+            st.destroyed = true;
         }
         let pages = self.segsz.div_ceil(PAGE_SIZE) as u64;
-        self.ns.shm_tot.fetch_sub(pages, Ordering::Relaxed);
+        if let Some(ns) = self.ns.upgrade() {
+            ns.shm_tot.fetch_sub(pages, Ordering::Relaxed);
+        }
     }
 }
 
@@ -193,16 +214,19 @@ impl ShmAttach {
     /// removed id. A removed segment still attached (SHM_DEST) may be
     /// attached again, as Linux.
     fn attach_live(seg: Arc<ShmidKernel>, rdonly: bool) -> Option<Self> {
+        let now = current_time_secs();
+        let pid = current_pid() as i32;
         {
+            let mut st = seg.state.lock();
             let _l = seg.perm().lock.lock();
             if seg.perm().is_deleted() {
                 return None;
             }
-            seg.nattch.fetch_add(1, Ordering::Relaxed);
+            st.nattch += 1;
+            st.atim = now;
+            st.lpid = pid;
         }
-        let a = Self { seg, rdonly };
-        a.touch();
-        Some(a)
+        Some(Self { seg, rdonly })
     }
 
     /// Attached read-only (SHM_RDONLY)
@@ -214,29 +238,24 @@ impl ShmAttach {
     pub fn same(&self, other: &ShmAttach) -> bool {
         Arc::ptr_eq(&self.seg, &other.seg)
     }
-
-    /// Linux shm_open: attach time, last pid
-    fn touch(&self) {
-        let shp = self.shm();
-        shp.atim.store(current_time_secs(), Ordering::Relaxed);
-        shp.lpid.store(current_pid() as i32, Ordering::Relaxed);
-    }
 }
 
 impl Clone for ShmAttach {
     /// Another VMA of an attachment (fork, split): the segment is
     /// attached, so it is not destroyed
     fn clone(&self) -> Self {
+        let now = current_time_secs();
+        let pid = current_pid() as i32;
         {
-            let _l = self.seg.perm().lock.lock();
-            self.seg.nattch.fetch_add(1, Ordering::Relaxed);
+            let mut st = self.seg.state.lock();
+            st.nattch += 1;
+            st.atim = now;
+            st.lpid = pid;
         }
-        let a = Self {
+        Self {
             seg: self.seg.clone(),
             rdonly: self.rdonly,
-        };
-        a.touch();
-        a
+        }
     }
 }
 
@@ -246,19 +265,24 @@ impl Drop for ShmAttach {
     /// its table and destroys it
     fn drop(&mut self) {
         let shp = self.shm();
-        shp.dtim.store(current_time_secs(), Ordering::Relaxed);
-        shp.lpid.store(current_pid() as i32, Ordering::Relaxed);
+        let now = current_time_secs();
+        let pid = current_pid() as i32;
         let last = {
+            let mut st = shp.state.lock();
             let p = shp.perm().lock.lock();
-            let n = shp.nattch.fetch_sub(1, Ordering::Relaxed) - 1;
-            let last = n == 0 && p.mode & SHM_DEST != 0;
+            st.dtim = now;
+            st.lpid = pid;
+            st.nattch -= 1;
+            let last = st.nattch == 0 && p.mode & SHM_DEST != 0;
             if last {
                 shp.perm().mark_deleted();
             }
             last.then_some(p.id)
         };
         if let Some(id) = last {
-            shp.ns.shm_ids().remove_obj(id, &self.seg);
+            if let Some(ns) = shp.ns.upgrade() {
+                ns.shm_ids().remove_obj(id, &self.seg);
+            }
             self.seg.destroy();
         }
     }
@@ -356,14 +380,16 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
     let mut mm_guard = mm
         .mmap_write_killable()
         .map_err(|_| KernelError::Interrupted)?;
-    let addr = if shmaddr == 0 {
+    let (addr, attach) = if shmaddr == 0 {
         // RLIMIT_AS, as for any mapping (Linux may_expand_vm)
         if !mm_guard.may_expand(size, 0) {
             return Err(KernelError::OutOfMemory);
         }
-        mm_guard
+        let free = mm_guard
             .find_free_area(size)
-            .ok_or(KernelError::OutOfMemory)?
+            .ok_or(KernelError::OutOfMemory)?;
+        let att = ShmAttach::attach_live(shm_obj, shmflg & SHM_RDONLY != 0).ok_or(einval)?;
+        (free, att)
     } else {
         let aligned = if shmflg & SHM_RND != 0 {
             shmaddr & !(PAGE_SIZE as u64 - 1)
@@ -389,12 +415,15 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
         if !mm_guard.may_expand(size, old) {
             return Err(KernelError::OutOfMemory);
         }
+        // Confirm the segment is still live before unmapping any existing
+        // SHM_REMAP range so an EINVAL failure never destroys caller VMAs.
+        let att = ShmAttach::attach_live(shm_obj, shmflg & SHM_RDONLY != 0).ok_or(einval)?;
         if old != 0 {
             // SHM_REMAP: unmap what was there (dropped after unlocking)
             replaced =
                 crate::mm::syscall::munmap_locked(&mut mm_guard, &mm, aligned, aligned + size);
         }
-        aligned
+        (aligned, att)
     };
     let prot = if shmflg & SHM_RDONLY != 0 {
         VMA_PROT_READ
@@ -404,8 +433,7 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
     // A mapping of the segment's file (Linux shm_mmap)
     let flags = MAP_SHARED | VM_SHARED | VM_SHM;
     let mut vma = Vma::new_file(addr, addr + size, prot, flags, file, 0);
-    vma.shm =
-        Some(ShmAttach::attach_live((*shm_obj).clone(), shmflg & SHM_RDONLY != 0).ok_or(einval)?);
+    vma.shm = Some(attach);
     mm_guard.insert_vma(vma);
     mm_guard.add_total_vm(size / PAGE_SIZE as u64);
     drop(mm_guard);
@@ -520,8 +548,10 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
             // Must be owner or have CAP_SYS_ADMIN; only uid, gid, mode
             // change
             let uid = crate::task::percpu::current_cred().euid;
+            let now = current_time_secs();
             let perm = shm.perm();
             {
+                let mut st = shm.state.lock();
                 let mut p = perm.lock.lock();
                 if !KernIpcPerm::is_owner(&p, perm.cuid, uid) {
                     return Err(KernelError::NotPermitted);
@@ -530,8 +560,8 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
                 p.gid = ds.shm_perm.gid;
                 // SHM_DEST stays (Linux: only S_IRWXUGO change)
                 p.mode = (p.mode & !0o777) | (ds.shm_perm.mode & 0o777);
+                st.ctim = now;
             }
-            shm.ctim.store(current_time_secs(), Ordering::Relaxed);
 
             Ok(0)
         }
@@ -552,12 +582,13 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
 
             // Linux do_shm_rmid: attached, it becomes SHM_DEST without a
             // key and the last detach destroys it; else it goes now.
-            // Decided under the perm lock, where attach and detach count.
+            // Decided under state -> perm lock, where attach and detach count.
             let now = {
+                let st = shm.state.lock();
                 let mut p = perm.lock.lock();
                 if p.mode & SHM_DEST != 0 {
                     false
-                } else if shm.nattch.load(Ordering::Relaxed) > 0 {
+                } else if st.nattch > 0 {
                     p.mode |= SHM_DEST;
                     false
                 } else {
@@ -674,9 +705,12 @@ pub fn proc_sysvipc_shm() -> Vec<u8> {
     // The segments taken in one walk of the table, printed after it
     for (s, id) in ids.snapshot().unwrap_or_default() {
         let p = s.perm();
-        let (uid, gid, mode) = {
+        let (uid, gid, mode, lpid, nattch, atim, dtim, ctim) = {
+            let st = s.state.lock();
             let l = p.lock.lock();
-            (l.uid, l.gid, l.mode)
+            (
+                l.uid, l.gid, l.mode, st.lpid, st.nattch, st.atim, st.dtim, st.ctim,
+            )
         };
         let vnr = |pid: i32| crate::task::pid::vnr(pid as u64) as i32;
         let _ = writeln!(
@@ -687,15 +721,15 @@ pub fn proc_sysvipc_shm() -> Vec<u8> {
             mode,
             s.segsz,
             vnr(s.cpid),
-            vnr(s.lpid.load(Ordering::Relaxed)),
-            s.nattch.load(Ordering::Relaxed),
+            vnr(lpid),
+            nattch,
             uid,
             gid,
             p.cuid,
             p.cgid,
-            s.atim.load(Ordering::Relaxed),
-            s.dtim.load(Ordering::Relaxed),
-            s.ctim.load(Ordering::Relaxed),
+            atim,
+            dtim,
+            ctim,
             rss(&s) * PAGE_SIZE as u64,
             swp(&s) * PAGE_SIZE as u64
         );

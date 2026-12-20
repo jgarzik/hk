@@ -226,13 +226,13 @@ impl SchedEntity {
 
     #[inline]
     pub fn on_rq(&self) -> bool {
-        self.on_rq.load(Ordering::SeqCst)
+        self.on_rq.load(Ordering::Acquire)
     }
 
     /// Under the rq lock
     #[inline]
     pub fn set_on_rq(&self, v: bool) {
-        self.on_rq.store(v, Ordering::SeqCst);
+        self.on_rq.store(v, Ordering::Release);
     }
 
     /// Running, or not yet switched away from (Acquire: what the task

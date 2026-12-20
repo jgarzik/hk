@@ -4,10 +4,10 @@ use alloc::boxed::Box;
 use core::ffi::c_void;
 
 use crate::drv_abi::{
-    HkDelayedWork, HkTimer, HkWork, HkWorkqueue, hk_delayed_work_cancel, hk_delayed_work_free,
-    hk_delayed_work_mod_ms, hk_delayed_work_new, hk_timer_del_sync, hk_timer_free, hk_timer_mod_ms,
-    hk_timer_new, hk_work_flush, hk_work_free, hk_work_new, hk_work_queue, hk_workqueue_create,
-    hk_workqueue_destroy, hk_workqueue_flush,
+    HkDelayedWork, HkTimer, HkWork, HkWorkqueue, hk_delayed_work_cancel,
+    hk_delayed_work_cancel_sync, hk_delayed_work_free, hk_delayed_work_mod_ms, hk_delayed_work_new,
+    hk_timer_del_sync, hk_timer_free, hk_timer_mod_ms, hk_timer_new, hk_work_flush, hk_work_free,
+    hk_work_new, hk_work_queue, hk_workqueue_create, hk_workqueue_destroy, hk_workqueue_flush,
 };
 use crate::err::{ENOMEM, ModResult};
 use crate::try_box;
@@ -49,12 +49,11 @@ impl Workqueue {
         unsafe { hk_delayed_work_cancel(self.raw, dw.raw) }
     }
 
-    /// Take `dw` back, or wait until its run ends (Linux
-    /// cancel_delayed_work_sync), with everything else queued here. Sleeps
+    /// Take `dw` back, or wait until its active run ends (Linux
+    /// `cancel_delayed_work_sync`). Sleeps.
     pub fn cancel_delayed_sync(&self, dw: &DelayedWork) -> bool {
-        let was = self.cancel_delayed(dw);
-        self.flush();
-        was
+        // SAFETY: `self.raw` and `dw.raw` are live handles.
+        unsafe { hk_delayed_work_cancel_sync(self.raw, dw.raw) }
     }
 
     pub fn flush(&self) {
@@ -168,6 +167,12 @@ impl DelayedWork {
     pub fn cancel_system(&self) -> bool {
         // SAFETY: null workqueue selects `SYSTEM_WQ`.
         unsafe { hk_delayed_work_cancel(core::ptr::null_mut(), self.raw) }
+    }
+
+    /// Cancel on `SYSTEM_WQ` and wait for any active callback to finish.
+    pub fn cancel_system_sync(&self) -> bool {
+        // SAFETY: null workqueue selects `SYSTEM_WQ`.
+        unsafe { hk_delayed_work_cancel_sync(core::ptr::null_mut(), self.raw) }
     }
 }
 

@@ -26,7 +26,6 @@
 //! each sent to in place, as Linux send_sigio: nothing else allocates.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::fs::File;
 use crate::io::poll::{
@@ -308,25 +307,19 @@ static FASYNC_LOCK: Mutex<()> = Mutex::new(());
 /// changed under `FASYNC_LOCK` ([`fasync_helper`])
 pub struct FasyncList {
     list: RcuList<FaList>,
-    /// `list` is not empty: written under `FASYNC_LOCK`, read lock-free
-    /// so a wakeup with nobody armed (nearly all) costs one load (Linux
-    /// kill_fasync's unlocked `*fp` test); a racing add may be missed,
-    /// as in Linux
-    armed: AtomicBool,
 }
 
 impl FasyncList {
     pub const fn new() -> Self {
         Self {
             list: RcuList::new(),
-            armed: AtomicBool::new(false),
         }
     }
 
     /// Some file is on the list (Linux sock_flag(SOCK_FASYNC) for a
-    /// socket's)
+    /// socket's): lock-free check directly on `RcuList::is_empty()`.
     pub fn armed(&self) -> bool {
-        self.armed.load(Ordering::Acquire)
+        !self.list.is_empty()
     }
 }
 
@@ -361,7 +354,6 @@ pub fn fasync_helper(
     }
     drop(g);
     list.list.push_back(new);
-    list.armed.store(true, Ordering::Release);
     *fl |= crate::fs::file::flags::O_ASYNC;
     Ok(true)
 }
@@ -376,11 +368,23 @@ fn fasync_remove(list: &FasyncList, file: &File) -> bool {
     let gone = {
         let mut fl = file.f_lock();
         let _l = FASYNC_LOCK.lock();
-        let Some(e) = list.list.remove_first(|e| e.is(&owner)) else {
+        // Resolve the matching entry pointer under RCU BEFORE taking
+        // `RcuList.ends` (leaf) so `e.fa.read()` never nests inside `ends`.
+        // `FASYNC_LOCK` serializes all list mutations.
+        let found: Option<*const Fasync> = {
+            let g = crate::sync::rcu::read_lock();
+            list.list
+                .iter(&g)
+                .find(|e| e.is(&owner))
+                .map(core::ptr::from_ref)
+        };
+        let Some(target_ptr) = found else {
+            return false;
+        };
+        let Some(e) = list.list.remove_first(|e| core::ptr::eq(e, target_ptr)) else {
             return false;
         };
         let target = e.item().fa.write().take();
-        list.armed.store(!list.list.is_empty(), Ordering::Release);
         *fl &= !crate::fs::file::flags::O_ASYNC;
         (e, target)
     };

@@ -32,7 +32,6 @@
 //! unlock(bucket)
 //! sleep
 //! ```
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -184,6 +183,8 @@ pub struct FutexQ {
 // SAFETY: the fields shared with wakers are used under the bucket lock
 // or through atomics (see above)
 unsafe impl Sync for FutexQ {}
+// SAFETY: an unlinked `FutexQ` is never dereferenced by another thread,
+// and once linked it is pinned on the waiter's stack until unlinked.
 unsafe impl Send for FutexQ {}
 
 crate::adapter!(QAdapter, FutexQ, link);
@@ -1212,7 +1213,6 @@ pub fn sys_futex_waitv(
 /// this CPU's. hk hashes futexes in one table, so the node picks no
 /// bucket; only the word is observable.
 fn futex_node(uaddr: u64, flags: u32) -> KernelResult<()> {
-    use crate::mm::numa::NUMA_TOPOLOGY;
     if flags & futex2::NUMA == 0 {
         return Ok(());
     }
@@ -1222,7 +1222,7 @@ fn futex_node(uaddr: u64, flags: u32) -> KernelResult<()> {
     let naddr = uaddr + 4;
     let mut node = get_user::<u32>(naddr)?;
     if node != FUTEX_NO_NODE {
-        return match NUMA_TOPOLOGY.lock().node_online(node) {
+        return match crate::mm::numa::node_is_online(node) {
             true => Ok(()),
             false => Err(KernelError::InvalidArgument),
         };
@@ -1231,7 +1231,7 @@ fn futex_node(uaddr: u64, flags: u32) -> KernelResult<()> {
         node = futex_mpol(uaddr)?;
     }
     if node == FUTEX_NO_NODE {
-        node = NUMA_TOPOLOGY.lock().cpu_to_node(crate::cpu::this_id());
+        node = crate::mm::numa::current_cpu_node();
     }
     Ok(crate::uaccess::put_user::<u32>(naddr, node)?)
 }
@@ -1286,11 +1286,23 @@ fn futex_wait_multiple(
         // SAFETY: the slice is not moved until dropped (Drop dequeues)
         let pinned = |i: usize| unsafe { Pin::new_unchecked(&qs[i]) };
 
-        // Queue on each futex in turn; a value mismatch or fault drops
-        // `qs`, dequeuing those already queued
+        // Queue on each futex in turn; on a value mismatch or fault, unqueue
+        // those already queued and return the index of any already-consumed
+        // wakeup instead of discarding it.
         for (i, e) in entries.iter().enumerate() {
             let bucket = futex_bucket(&qs[i].key());
-            queue_if(bucket, pinned(i), e.uaddr, e.val)?;
+            if let Err(err) = queue_if(bucket, pinned(i), e.uaddr, e.val) {
+                let mut woken_index: i32 = -1;
+                for (j, q) in qs[..i].iter().enumerate() {
+                    if !q.unqueue() && woken_index < 0 {
+                        woken_index = j as i32;
+                    }
+                }
+                if woken_index >= 0 {
+                    return Ok(woken_index);
+                }
+                return Err(err);
+            }
         }
 
         let why = futex_sleep(|| qs.iter().all(|q| q.queued()), timeout_ns, use_realtime);

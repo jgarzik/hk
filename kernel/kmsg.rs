@@ -473,29 +473,44 @@ pub fn syslog_read_all(len: usize, clear: bool) -> Vec<u8> {
     out
 }
 
+/// Serializes concurrent `syslog(2)` `SYSLOG_ACTION_READ` callers (Linux
+/// `syslog_lock`) so readers cannot duplicate records or regress
+/// `syslog_partial`.
+static SYSLOG_READ_LOCK: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+
 /// syslog(2) READ: records not yet read this way, as many whole ones as
 /// fit; when not even the first does, as much of it as fits, the rest
 /// on the next READ (Linux syslog_print, syslog_partial). Waits for a
 /// record if there are none.
 pub fn syslog_read(len: usize) -> Result<Vec<u8>, KernelError> {
-    WAITERS.wait_event_interruptible(|| {
-        let log = LOG.lock();
-        valid(&log.buf, log.syslog).0 < log.buf.next_seq()
-    })?;
-    let (seq, part) = {
-        let l = LOG.lock();
-        (l.syslog.0, l.syslog_partial)
-    };
-    let (snap, start) = snapshot(|l| l.syslog);
-    // A record overwritten meanwhile starts its successor from the top
-    let skip = if start.0 == seq { part } else { 0 };
-    let (out, end, part) = syslog_take(&snap, start, skip, len);
-    let mut log = LOG.lock();
-    if log.syslog.0 <= end.0 {
-        log.syslog = end;
-        log.syslog_partial = part;
+    loop {
+        WAITERS.wait_event_interruptible(|| {
+            let log = LOG.lock();
+            valid(&log.buf, log.syslog).0 < log.buf.next_seq()
+        })?;
+        let _guard = SYSLOG_READ_LOCK.lock();
+        let (seq, part, has_data) = {
+            let l = LOG.lock();
+            (
+                l.syslog.0,
+                l.syslog_partial,
+                valid(&l.buf, l.syslog).0 < l.buf.next_seq(),
+            )
+        };
+        if !has_data {
+            continue;
+        }
+        let (snap, start) = snapshot(|l| l.syslog);
+        // A record overwritten meanwhile starts its successor from the top
+        let skip = if start.0 == seq { part } else { 0 };
+        let (out, end, part) = syslog_take(&snap, start, skip, len);
+        let mut log = LOG.lock();
+        if log.syslog.0 <= end.0 {
+            log.syslog = end;
+            log.syslog_partial = part;
+        }
+        return Ok(out);
     }
-    Ok(out)
 }
 
 /// READ's records from `start`, the first `skip` bytes of the first

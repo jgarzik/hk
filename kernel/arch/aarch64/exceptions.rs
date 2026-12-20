@@ -1,7 +1,6 @@
 //! AArch64 Exception Handling
 //!
 //! This module contains exception handlers for synchronous exceptions and IRQs.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use crate::printkln;
 use core::arch::asm;
@@ -32,6 +31,8 @@ unsafe extern "C" {
 ///
 /// Installs the exception vector table by writing its address to VBAR_EL1.
 pub fn init() {
+    // SAFETY: `exception_vectors` is the 2 KiB-aligned EL1 vector table in
+    // `vectors.S`; writing `vbar_el1` followed by `isb` activates it.
     unsafe {
         let vbar = &raw const exception_vectors as u64;
         asm!(
@@ -57,6 +58,8 @@ extern "C" fn handle_el1_sync(frame: &mut Aarch64TrapFrame, esr: u64) {
         EC_DABORT_SAME => {
             // Data abort in kernel - read FAR_EL1 for fault address
             let far: u64;
+            // SAFETY: reading `far_el1` in a data abort handler returns the
+            // faulting virtual address without side effects.
             unsafe {
                 asm!("mrs {}, far_el1", out(reg) far, options(nostack, nomem));
             }
@@ -88,6 +91,8 @@ extern "C" fn handle_el1_sync(frame: &mut Aarch64TrapFrame, esr: u64) {
         }
         EC_IABORT_SAME => {
             let far: u64;
+            // SAFETY: reading `far_el1` in an instruction abort handler
+            // returns the faulting virtual address without side effects.
             unsafe {
                 asm!("mrs {}, far_el1", out(reg) far, options(nostack, nomem));
             }
@@ -163,7 +168,7 @@ fn show_pte(addr: u64) {
     printkln!("[{addr:016x}] {name} table {table:#x} (TTBR {ttbr:#x})");
     for (level, shift) in [39, 30, 21, 12].into_iter().enumerate() {
         // A damaged entry must not lead the walk out of RAM
-        if !crate::mm::page::pfn_valid(table >> 12) {
+        if !crate::mm::page::pfn_valid(crate::mm::PhysAddr::new(table).pfn()) {
             printkln!("  L{level}: table {table:#x} is not RAM");
             return;
         }
@@ -315,6 +320,8 @@ extern "C" fn handle_el0_sync(frame: &UserFrame, esr: u64) {
         }
         EC_DABORT_LOWER => {
             let far: u64;
+            // SAFETY: reading `far_el1` in an EL0 data abort handler returns
+            // the faulting virtual address without side effects.
             unsafe {
                 asm!("mrs {}, far_el1", out(reg) far, options(nostack, nomem));
             }
@@ -333,6 +340,8 @@ extern "C" fn handle_el0_sync(frame: &UserFrame, esr: u64) {
         }
         EC_IABORT_LOWER => {
             let far: u64;
+            // SAFETY: reading `far_el1` in an EL0 instruction abort handler
+            // returns the faulting virtual address without side effects.
             unsafe {
                 asm!("mrs {}, far_el1", out(reg) far, options(nostack, nomem));
             }

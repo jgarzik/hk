@@ -1068,7 +1068,7 @@ pub fn sys_capset(header: UserPtr<CapUserHeader>, data: UserPtr<CapUserData>) ->
 /// * -ESRCH: No such process
 /// * -ENOENT: `pid` is a thread that does not lead its process, and no
 ///   PIDFD_THREAD
-pub fn sys_pidfd_open(pid: i64, flags: u32) -> KernelResult<i32> {
+pub fn sys_pidfd_open(pid: i64, flags: u32) -> KernelResult<super::Fd> {
     use crate::task::pidfd::pidfd_flags::{PIDFD_NONBLOCK, PIDFD_THREAD};
     if flags & !(PIDFD_NONBLOCK | PIDFD_THREAD) != 0 || pid <= 0 {
         return Err(KernelError::InvalidArgument);
@@ -1094,7 +1094,7 @@ pub fn sys_pidfd_open(pid: i64, flags: u32) -> KernelResult<i32> {
 /// * -EINVAL: Invalid signal number or flags
 /// * -ESRCH: Process no longer exists
 pub fn sys_pidfd_send_signal(
-    pidfd: i32,
+    pidfd: super::Fd,
     sig: i32,
     info: UserPtr<crate::signal::SigInfo>,
     flags: u32,
@@ -1207,7 +1207,11 @@ fn pidfd_info(
 ///
 /// # Permission Model
 /// Simplified PTRACE_MODE_ATTACH: allow if caller has CAP_SYS_PTRACE or same euid.
-pub fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> KernelResult<i32> {
+pub fn sys_pidfd_getfd(
+    pidfd: super::Fd,
+    targetfd: super::Fd,
+    flags: u32,
+) -> KernelResult<super::Fd> {
     // Validate flags (must be 0)
     if flags != 0 {
         return Err(KernelError::InvalidArgument);
@@ -1222,7 +1226,7 @@ pub fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> KernelResult<i3
 /// File `targetfd` of the process `pidfd_file` refers to (Linux
 /// __pidfd_fget): looked up under that process's exec_update read lock,
 /// with PTRACE_MODE_ATTACH_REALCREDS access
-fn pidfd_fget(pidfd_file: &File, targetfd: i32) -> KernelResult<FileRef> {
+fn pidfd_fget(pidfd_file: &File, targetfd: super::Fd) -> KernelResult<FileRef> {
     // The pidfd's process itself, while it is still there
     let target = crate::task::pidfd::pidfd_task(pidfd_file)?;
 

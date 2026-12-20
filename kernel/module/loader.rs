@@ -47,11 +47,11 @@ pub fn init() {
 }
 
 pub fn modules_disabled() -> bool {
-    MODULES_DISABLED.load(Ordering::Acquire)
+    MODULES_DISABLED.load(Ordering::Relaxed)
 }
 
 pub fn set_modules_disabled() {
-    MODULES_DISABLED.store(true, Ordering::Release);
+    MODULES_DISABLED.store(true, Ordering::Relaxed);
 }
 
 /// Result of resolving an exported symbol from kernel or a loaded module.
@@ -317,13 +317,26 @@ pub fn load_module(elf_bytes: &[u8], uargs: &str, flags: u32) -> Result<(), Kern
     drop(lock);
 
     let tid = crate::task::percpu::current_tid();
-    let _ = kmem::grow_locked(
+    if let Err(e) = kmem::grow_locked(
         || LOADING.lock(),
         |g| &mut **g,
         |mut l| {
             l.push((tid, m.clone()));
         },
-    );
+    ) {
+        // Never run `init_fn` unpinned (`current_loading_module() == None`):
+        // roll back module registration and fail `load_module` with ENOMEM.
+        let _lock = MODULE_MUTEX.lock();
+        m.state.store(STATE_GOING, Ordering::SeqCst);
+        remove_sysfs(&m);
+        {
+            let mut list = MODULES.write();
+            if let Some(pos) = list.iter().position(|x| Arc::ptr_eq(x, &m)) {
+                list.remove(pos);
+            }
+        }
+        return Err(e);
+    }
     let init_rc = match init_fn {
         Some(f) => f(),
         None => 0,
@@ -346,6 +359,12 @@ pub fn load_module(elf_bytes: &[u8], uargs: &str, flags: u32) -> Result<(), Kern
             }
         }
         drop(lock);
+        // Wait for any transient `ModuleRef` taken during failed `init()` to
+        // release, plus an RCU grace period for any RCU-protected readers.
+        while m.refcnt.load(Ordering::Acquire) > 0 {
+            crate::task::percpu::yield_now();
+        }
+        crate::sync::rcu::synchronize();
         // Dropping `m` releases all `ModuleRef`s in `m.deps` and frees `ModMemory`.
         return Err(KernelError::from_errno(init_rc.unsigned_abs() as i32)
             .unwrap_or(KernelError::InvalidArgument));
@@ -411,6 +430,12 @@ pub fn delete_module(name: &str, _flags: u32) -> Result<(), KernelError> {
         }
     }
     drop(lock);
+    // Wait an RCU grace period so any concurrent `MODULES` / RCU readers
+    // finish releasing transient `Arc<Module>` references before returning.
+    // Long-lived `owner: Arc<Module>` pins (e.g. an open hot-unplugged
+    // chardev/tty) keep `ModMemory` mapped until their own release in thread
+    // context, and `ModRegion::drop` performs zero heap allocations.
+    crate::sync::rcu::synchronize();
     // Dropping `m` here drops `m.deps` (releasing dependency refcnts and Arcs)
     // and drops `ModMemory`, unmapping and freeing all regions.
     Ok(())

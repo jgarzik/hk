@@ -690,8 +690,57 @@ impl Default for PrctlState {
     }
 }
 
-/// File descriptor number type
-pub type Fd = i32;
+/// File descriptor number newtype (prevents mixing descriptors with counts,
+/// flags, or errno values).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Fd(i32);
+
+impl Fd {
+    /// Wrap a raw ABI file descriptor number (converted at the syscall or
+    /// user-struct boundary; may be negative, e.g. `AT_FDCWD` or an invalid
+    /// descriptor rejected with `EBADF`).
+    #[inline]
+    pub const fn from_raw(raw: i32) -> Self {
+        Self(raw)
+    }
+
+    /// Return the raw ABI `i32` descriptor number.
+    #[inline]
+    pub const fn raw(self) -> i32 {
+        self.0
+    }
+
+    /// Non-negative descriptor table index, or `None` if negative.
+    #[inline]
+    pub const fn index(self) -> Option<usize> {
+        if self.0 >= 0 {
+            Some(self.0 as usize)
+        } else {
+            None
+        }
+    }
+}
+
+impl core::fmt::Display for Fd {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl From<Fd> for i32 {
+    #[inline]
+    fn from(fd: Fd) -> i32 {
+        fd.0
+    }
+}
+
+impl From<Fd> for i64 {
+    #[inline]
+    fn from(fd: Fd) -> i64 {
+        i64::from(fd.0)
+    }
+}
 
 /// Close-on-exec flag for file descriptors
 ///
@@ -740,6 +789,10 @@ pub mod pf {
     /// A cgroup v2 `memory.max` charge failed on this task; prevents
     /// `pagefault_out_of_memory()` from escalating to system-wide OOM
     pub const MEMCG_OOM: u32 = 0x0040_0000;
+    /// Currently inside `mm::fault::handle_mm_fault`: memcg charge breaches
+    /// defer OOM kill/wait to `pagefault_out_of_memory()` after `mmap_lock`
+    /// is released (Linux `mem_cgroup_oom_synchronize`).
+    pub const IN_PAGEFAULT: u32 = 0x0080_0000;
 }
 
 /// An io thread's function and its argument (`fork::create_io_thread`)
@@ -1061,6 +1114,9 @@ pub struct Task {
     /// The rest, under TASKLIST (None only for the boot task, which
     /// is never in the table)
     inner: TableCell<Option<TaskInner>>,
+    /// Per-task lockdep held sleeping-lock stack (zero-sized without `lockdep`)
+    #[cfg_attr(not(feature = "lockdep"), expect(dead_code))]
+    pub(crate) lockdep_sleep: crate::sync::lockdep::SleepStack,
 }
 
 crate::rcu_head!(Task, rcu);
@@ -1567,12 +1623,12 @@ impl TaskLock<'_> {
     /// before it first runs, replaces an owner field (one load and
     /// compare: a violation would free what the task is using)
     fn owner_check(&self) {
-        let me = crate::task::percpu::current_tid();
+        let me = crate::task::percpu::current();
         assert!(
-            self.task.tid() == me || !self.task.started.load(Ordering::Acquire),
+            me.is(self.task) || !self.task.started.load(Ordering::Acquire),
             "owner field of task {} changed by task {}",
             self.task.tid(),
-            me
+            me.tid()
         );
     }
 
@@ -1774,6 +1830,7 @@ impl Task {
             thread_pid: crate::sync::rcu::RcuLockedArc::new(ids.thread_pid),
             ptrace: AtomicU32::new(0),
             inner: TableCell::new(Some(inner)),
+            lockdep_sleep: crate::sync::lockdep::SleepStack::new(),
         }
     }
 
@@ -1852,6 +1909,7 @@ impl Task {
             thread_pid: crate::sync::rcu::RcuLockedArc::none(),
             ptrace: AtomicU32::new(0),
             inner: TableCell::new(None),
+            lockdep_sleep: crate::sync::lockdep::SleepStack::new(),
         }
     }
 
@@ -2895,7 +2953,7 @@ pub fn cgroup_from_fd(fd: i32) -> KernelResult<Arc<crate::cgroup::Cgroup>> {
     use crate::cgroup::cgroupfs::CgroupfsInodeData;
     let file = percpu::current()
         .files()
-        .and_then(|t| t.lock().get(fd))
+        .and_then(|t| t.lock().get(Fd::from_raw(fd)))
         .ok_or(KernelError::BadFd)?;
     let private = file
         .get_inode()

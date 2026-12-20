@@ -158,6 +158,16 @@ impl MountRef {
         Some(Self(p))
     }
 
+    /// Like [`MountRef::try_get_mnt`], when the caller already holds
+    /// `MOUNT_LOCK` and therefore must not re-acquire it.
+    pub(super) fn try_get_mnt_locked(a: &Mount, _ml: &super::mount::MntHash) -> Option<Self> {
+        if a.doomed.load(Ordering::Acquire) {
+            return None;
+        }
+        a.pcp_add(1);
+        Some(Self(NonNull::from(a)))
+    }
+
     /// A reference to `m`, reached under an RCU read guard with
     /// MOUNT_LOCK's sequence `seq` sampled before (Linux
     /// __legitimize_mnt): the add first, then the sequence. Unmoved, no
@@ -357,10 +367,11 @@ fn mntput_deferred(m: Arc<Mount>) {
 /// `cb` is the `mnt_task_work` of a mount whose `Arc` was handed to the
 /// list it came off (`Arc::into_raw`).
 pub(super) unsafe fn __cleanup_mnt(cb: *const CallbackHead) {
-    let off = core::mem::offset_of!(Mount, mnt_task_work);
-    // SAFETY: the caller's contract: `cb` is inside a Mount, and its
-    // `Arc` is ours
-    let m = unsafe { Arc::from_raw(cb.cast::<u8>().sub(off).cast::<Mount>()) };
+    // SAFETY: caller guarantees `cb` is `Mount.mnt_task_work` and transfers
+    // ownership of the mount's `Arc`.
+    let m = unsafe {
+        CallbackHead::owner_arc::<Mount>(cb, core::mem::offset_of!(Mount, mnt_task_work))
+    };
     crate::sync::might_sleep();
     // SAFETY: the mount is doomed (`put_slow`): no reference exists or
     // can be made, and this runs once per mount

@@ -368,7 +368,7 @@ impl PacketSock {
     /// only go to ptype_all, never back to their sender)
     fn wants(&self, t: &Tap<'_>, proto: u16) -> bool {
         // A fanout member's frames come through its group
-        if !self.flag(pf::RUNNING) || self.fanout.lock().is_some() {
+        if !self.flag(pf::RUNNING) || self.flag(pf::FANOUT) {
             return false;
         }
         let (num, ifindex) = self.bound();
@@ -392,7 +392,7 @@ impl PacketSock {
         let mut snap = data.len();
         // The filter is cloned out and run with no lock held (an `if let`
         // scrutinee's guard would live across the run)
-        let filter = self.sk.filter.read().clone();
+        let filter = self.sk.filter_clone();
         if let Some(f) = filter {
             let res = f.run(&t.filter_ctx(data, proto));
             if res == 0 {

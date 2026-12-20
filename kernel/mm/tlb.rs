@@ -33,7 +33,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use super::Mm;
 use crate::arch::{CurrentArch, paging};
 use crate::cpu::this_id;
-use crate::sync::{local_irq_restore, local_irq_save};
+use crate::sync::local_irq_guard;
 use crate::util::cpumask::CpuMask;
 
 use crate::arch::tlb as arch;
@@ -139,11 +139,12 @@ pub fn flush_tlb_mm_range(mm: &Mm, start: u64, end: u64, stride_shift: u32, free
         new_gen,
     };
     let cpu = this_id();
-    let irq = local_irq_save();
-    if ctx.cpumask.test(cpu) {
-        flush_func(&info);
+    {
+        let _irq = local_irq_guard();
+        if ctx.cpumask.test(cpu) {
+            flush_func(&info);
+        }
     }
-    local_irq_restore(irq);
     // The other CPUs that have it loaded (Linux native_flush_tlb_multi);
     // `info` stays alive: the call waits for all of them
     let mut others = ctx.cpumask.snapshot();
@@ -224,9 +225,8 @@ fn flush_func(f: &FlushInfo) {
 /// This CPU starts taking flush IPIs (`smp::set_active`): drop what it
 /// may have cached before, which a kernel-range flush did not reach
 pub fn cpu_active() {
-    let irq = local_irq_save();
+    let _irq = local_irq_guard();
     arch::local_flush_all();
-    local_irq_restore(irq);
 }
 
 /// Switch this CPU to the address space `next` (None: the kernel's
@@ -234,9 +234,8 @@ pub fn cpu_active() {
 /// scheduler before a context switch and by exec; interrupts are
 /// disabled for the switch.
 pub fn switch_mm(next: Option<&Mm>) {
-    let irq = local_irq_save();
+    let _irq = local_irq_guard();
     switch_mm_irqs_off(next);
-    local_irq_restore(irq);
 }
 
 fn switch_mm_irqs_off(next: Option<&Mm>) {

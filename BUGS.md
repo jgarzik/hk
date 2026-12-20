@@ -746,6 +746,23 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
   eventfd, buffer updates or tags (IORING_REGISTER_BUFFERS2,
   BUFFERS_UPDATE)
 
+## Path MTU search ends early on a busy machine
+
+TCP_MTU_PROBE (`user/boot_tester/net/tcp_mtu.rs`) fails now and then with
+"mss after got 1121" on an emulated CPU: seen on x86-64 in CI and on
+arm64 in `make check-stress`. The path takes 1232. The search of
+`kernel/net/tcp/mtup.rs` ends at 1121 only if the probe of 1129 bytes is
+judged lost (`mtup_failed`) though the path takes it. Whether it was
+dropped or overtaken by the segments behind it is unknown.
+
+The test alone, looped with the VM held to two host CPUs, passes on hk
+and on Linux. Linux counts a reordering there once in a while, so
+segments can overtake each other on veth there too. Next: keep the last
+sends and ACKs of a connection with their CPUs, print them when such a
+probe is judged lost, and look for a D-SACK (TCPDSACKRecv), which shows
+that it did arrive. If it was overtaken, Linux gives up the probe as
+well, and the test must allow for that.
+
 ## No Spectre v1 clamp on user-indexed tables
 
 **Location**: `bpf/interp.rs`, `net/inet/` (fib lookup, ICMP type
