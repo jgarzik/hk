@@ -138,11 +138,8 @@ pub fn unreach_err(code: u8) -> (crate::util::error::KernelError, bool) {
     }
 }
 
-// ============================================================================
-// Rate limiting (pure token buckets + per-namespace state)
-// ============================================================================
-
-/// Global credit (Linux net->ipv4.icmp_global_credit and _stamp), ms
+/// Global rate-limit credit (Linux net->ipv4.icmp_global_credit and _stamp),
+/// in ms.
 #[derive(Debug, Default)]
 pub struct Global {
     credit: AtomicI64,
@@ -262,10 +259,6 @@ fn xrlim_allow(
     net.icmp.consume();
     true
 }
-
-// ============================================================================
-// Receive
-// ============================================================================
 
 /// Receive an ICMP packet (from ip_local_deliver; thread context; the
 /// receiving device's namespace), counted as Linux icmp_rcv does
@@ -600,10 +593,6 @@ fn deliver_err(net: &NetNamespace, e: &IcmpErr<'_>) {
         _ => {}
     }
 }
-
-// ============================================================================
-// Send errors
-// ============================================================================
 
 /// The packet an error is about (Linux skb_in of icmp_send)
 pub struct Offender<'a> {

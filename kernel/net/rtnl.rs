@@ -12,10 +12,9 @@
 //! context only, never taken from the receive path (softnet) or IRQ
 //! context, and never while any spinlock is held. It is the OUTERMOST
 //! network lock: RTNL -> device address lists -> FIB tables -> ARP ->
-//! netlink socket queues. Holders may sleep (user copies such as the
-//! SIOCADDRT device name, driver open/stop waiting for NAPI) but never
-//! take a socket lock (`sk_lock`) and never wait for packets. Read-only
-//! users (dumps, route lookups, /proc) do not take it.
+//! netlink socket queues. Holders may sleep (e.g. driver open/stop waiting
+//! for NAPI) but never take a socket lock (`sk_lock`) and never wait for
+//! packets. Read-only users (dumps, route lookups, /proc) do not take it.
 //!
 //! Releasing RTNL runs the unregistration todo list (Linux rtnl_unlock
 //! -> netdev_run_todo): the devices unregistered under that hold are
@@ -340,7 +339,8 @@ fn now_ms() -> u64 {
 /// loopback its namespace's.
 pub fn netns_exit(net: &Arc<crate::net::NetNamespace>) {
     let mut devs = net.devices();
-    // Registration order puts lo first; move it last without a 4 KiB stable sort.
+    // Registration order puts lo first; move it last without a 4 KiB stable
+    // sort.
     if let Some(pos) = devs.iter().position(|d| d.is_loopback()) {
         let lo = devs.remove(pos);
         devs.push(lo);
@@ -471,8 +471,8 @@ pub fn dev_change_name(
 /// `__dev_change_net_namespace`, RTNL held): refuses netns-immutable devices
 /// (`lo` -> `EINVAL`), resolves name conflicts via `pat` (or `EEXIST`), closes
 /// and flushes old-netns addresses/routes/ARP/packet-sockets, moves the device
-/// and sysfs entries (emitting `RTM_DELLINK` in old netns, `"move"` uevent and
-/// `RTM_NEWLINK` in target netns).
+/// and sysfs entries (emitting `RTM_DELLINK` and `"remove"` uevent in the old
+/// netns, `"add"` uevent and `RTM_NEWLINK` in the target netns).
 pub fn dev_change_net_namespace(
     rtnl: &RtnlGuard,
     dev: &Arc<NetDevice>,
@@ -522,8 +522,8 @@ pub fn dev_change_net_namespace(
     netdev_unregister_notify(rtnl, &old_net, dev);
     rtnetlink::notify_dellink(&old_net, dev);
 
-    // Emit "remove" uevent while old name, ifindex, and namespace tag are intact
-    // (Linux __dev_change_net_namespace -> kobject_uevent(KOBJ_REMOVE)).
+    // Emit "remove" uevent while old name, ifindex, and namespace tag are
+    // intact (Linux __dev_change_net_namespace -> kobject_uevent(KOBJ_REMOVE)).
     crate::net::sysfs::netdev_uevent_remove(dev);
 
     // Move identity to target namespace and re-register protocol & sysfs state.

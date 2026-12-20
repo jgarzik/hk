@@ -1,14 +1,13 @@
 //! Address Resolution Protocol (Linux net/ipv4/arp.c)
 //!
-//! ARP is the IPv4 user of the generic neighbour table
-//! (`net::neigh`): each namespace has an `arp` table with `ARP_OPS`
-//! (solicit = ARP request, output = Ethernet transmit of an IPv4
-//! packet, error report = ICMP host unreachable to the sender). This
-//! module parses and answers ARP packets and feeds the table.
+//! ARP is the IPv4 user of the generic neighbour table (`net::neigh`) with
+//! `ARP_OPS` (solicit = ARP request, output = Ethernet transmit of an IPv4
+//! packet, error report = ICMP host unreachable to the sender). This module
+//! parses and answers ARP packets and feeds the table.
 //!
-//! One table serves every namespace (Linux arp_tbl): entries are keyed
-//! by device; netlink dumps show the reader's namespace, /proc/net/arp
-//! the namespace of the /proc/<pid>/net it is read through.
+//! One table serves every namespace (Linux arp_tbl): entries are keyed by
+//! device; netlink dumps show the reader's namespace, `/proc/net/arp` the
+//! namespace of the `/proc/<pid>/net` it is read through.
 
 use crate::mm::page_alloc::Gfp;
 use alloc::boxed::Box;
@@ -35,40 +34,28 @@ use crate::net::pneigh::PneighEntry;
 use crate::net::rtnl::RtnlGuard;
 use crate::net::skb::SkBuff;
 
-/// ARP hardware type: Ethernet
 pub const ARPHRD_ETHER: u16 = 1;
-/// ARP hardware type: IEEE 802.2, taken as Ethernet
+/// IEEE 802.2 hardware type, treated as Ethernet.
 const ARPHRD_IEEE802: u16 = 6;
 
-/// ARP operation: Request
 pub const ARPOP_REQUEST: u16 = 1;
-/// ARP operation: Reply
 pub const ARPOP_REPLY: u16 = 2;
 
-/// ARP header size (for Ethernet/IPv4)
+/// Ethernet/IPv4 ARP header size in bytes.
 pub const ARP_HLEN: usize = 28;
 
-/// ARP header structure (Ethernet/IPv4)
+/// Ethernet/IPv4 ARP header (big-endian fields).
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct ArpHdr {
-    /// Hardware type (ARPHRD_ETHER = 1)
     pub ar_hrd: [u8; 2],
-    /// Protocol type (ETH_P_IP = 0x0800)
     pub ar_pro: [u8; 2],
-    /// Hardware address length (6 for Ethernet)
     pub ar_hln: u8,
-    /// Protocol address length (4 for IPv4)
     pub ar_pln: u8,
-    /// Operation (ARPOP_REQUEST or ARPOP_REPLY)
     pub ar_op: [u8; 2],
-    /// Sender hardware address
     pub ar_sha: [u8; ETH_ALEN],
-    /// Sender protocol address
     pub ar_sip: [u8; 4],
-    /// Target hardware address
     pub ar_tha: [u8; ETH_ALEN],
-    /// Target protocol address
     pub ar_tip: [u8; 4],
 }
 crate::pod!(ArpHdr {

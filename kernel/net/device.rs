@@ -1,7 +1,4 @@
-//! Network Device Abstraction
-//!
-//! This module defines the `NetDevice` trait and related types for
-//! network interface management.
+//! Network device abstraction (`NetDevice`, `NetDeviceOps`, and related types).
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -102,22 +99,15 @@ pub mod addr_assign {
 pub const ARPHRD_ETHER: u16 = 1;
 pub const ARPHRD_LOOPBACK: u16 = 772;
 
-/// Network device operations trait
-///
-/// Device drivers implement this trait to provide hardware-specific
-/// functionality.
+/// Network device operations implemented by drivers (Linux `net_device_ops`).
 pub trait NetDeviceOps: Send + Sync {
-    /// Transmit a packet
-    ///
-    /// Takes ownership of the skb, and counts it once sent
-    /// (`NetDeviceStats::tx_sent`). Returns Ok(()) on success or
-    /// error if transmission failed.
+    /// Transmit a packet, taking ownership of `skb` and counting it once sent
+    /// (`NetDeviceStats::tx_sent`).
     fn xmit(&self, skb: Box<SkBuff>) -> Result<(), KernelError>;
 
-    /// Get the hardware MAC address
     fn mac_address(&self) -> [u8; 6];
 
-    /// Initial Maximum Transmission Unit (default: 1500)
+    /// Initial MTU (default: 1500)
     fn mtu(&self) -> u32 {
         1500
     }
@@ -145,7 +135,6 @@ pub trait NetDeviceOps: Send + Sync {
         Ok(())
     }
 
-    /// Stop the interface
     fn stop(&self, _dev: &NetDevice) -> Result<(), KernelError> {
         Ok(())
     }
@@ -722,12 +711,10 @@ impl NetDevice {
         self.link_mode.swap(mode, Ordering::AcqRel) != mode
     }
 
-    /// Physical link state
     pub fn carrier_ok(&self) -> bool {
         self.carrier.load(Ordering::Acquire)
     }
 
-    /// Number of carrier transitions
     pub fn carrier_changes(&self) -> u32 {
         self.carrier_changes.load(Ordering::Relaxed)
     }
@@ -751,7 +738,6 @@ impl NetDevice {
         self.txqlen.store(q, Ordering::Relaxed);
     }
 
-    /// Hardware broadcast address
     pub fn broadcast(&self) -> [u8; 6] {
         let b = self.broadcast.load(Ordering::Relaxed).to_le_bytes();
         [b[0], b[1], b[2], b[3], b[4], b[5]]
@@ -762,7 +748,6 @@ impl NetDevice {
         self.broadcast.store(mac_word(b), Ordering::Relaxed);
     }
 
-    /// The alias, if set
     pub fn ifalias(&self) -> Option<Arc<str>> {
         self.ifalias.read().clone()
     }
@@ -805,7 +790,6 @@ impl NetDevice {
         }
     }
 
-    /// Get interface name
     pub fn name(&self) -> Arc<str> {
         self.name.read().clone()
     }
@@ -822,12 +806,10 @@ impl NetDevice {
         drop(old);
     }
 
-    /// Ethtool metadata for this device
     pub fn ethtool_info(&self) -> crate::net::ethtool::EthtoolInfo {
         self.ops().map(|ops| ops.ethtool_info()).unwrap_or_default()
     }
 
-    /// Have the driver change its settings
     pub fn ethtool_set(
         &self,
         _rtnl: &crate::net::rtnl::RtnlGuard,
@@ -836,7 +818,6 @@ impl NetDevice {
         self.ops().ok_or(KernelError::NoDevice)?.ethtool_set(set)
     }
 
-    /// Get MAC address
     pub fn mac(&self) -> [u8; 6] {
         let b = self.mac.load(Ordering::Relaxed).to_le_bytes();
         [b[0], b[1], b[2], b[3], b[4], b[5]]
@@ -870,12 +851,10 @@ impl NetDevice {
         self.perm_mac.get().copied().unwrap_or_default()
     }
 
-    /// Link-layer description (type, broadcast, txqlen)
     pub fn link(&self) -> &LinkInfo {
         &self.link
     }
 
-    /// Get MTU
     pub fn mtu(&self) -> u32 {
         self.mtu.load(Ordering::Acquire)
     }
@@ -938,12 +917,10 @@ impl NetDevice {
         }
     }
 
-    /// Check if interface is administratively up
     pub fn is_up(&self) -> bool {
         self.admin_flags() & flags::IFF_UP != 0
     }
 
-    /// Loopback device
     pub fn is_loopback(&self) -> bool {
         self.admin_flags() & flags::IFF_LOOPBACK != 0
     }

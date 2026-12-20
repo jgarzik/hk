@@ -45,8 +45,7 @@ use crate::net::ipv4::Ipv4Addr;
 /// Standard headroom to reserve for headers
 pub const NET_SKB_PAD: usize = 64;
 
-/// Maximum packet size we'll allocate
-/// Largest buffer: a 64 KB IP datagram plus headroom (loopback MTU)
+/// Largest buffer: a 64 KB IP datagram plus headroom (loopback MTU).
 pub const MAX_SKB_SIZE: usize = 65536 + 512;
 
 /// Headroom of a transmitted skb: Ethernet (14) + IP (20-60) + TCP
@@ -70,17 +69,12 @@ pub struct SkBuff {
     /// count their header room, then the payload copied in
     truesize: usize,
 
-    // Protocol information
     /// EtherType (set by eth_type_trans)
     pub protocol: EtherType,
     /// IP protocol number (set by IP layer)
     pub ip_protocol: u8,
-
-    // Device reference
     /// Source/destination device
     pub dev: Option<Arc<NetDevice>>,
-
-    // IP addresses (set by IP layer for routing)
     pub saddr: Option<Ipv4Addr>,
     pub daddr: Option<Ipv4Addr>,
 
@@ -245,7 +239,7 @@ impl SkBuff {
     }
 
     /// An skb without a head, for fragments only: a send queue's, whose
-    /// headers go into each transmitted copy ([`share_frags`](Self::share_frags)).
+    /// headers go into each transmitted copy ([`Self::share_frags`]).
     /// Charged nothing but itself.
     pub fn paged(gfp: Gfp) -> Option<Box<Self>> {
         let skb = Self {
@@ -803,12 +797,11 @@ pub struct Sacks {
 }
 
 impl Sacks {
-    /// The blocks present
     pub fn blocks(&self) -> &[(u32, u32)] {
         &self.b[..usize::from(self.n).min(NUM_SACKS)]
     }
 
-    /// Append a block; false if full
+    /// Append a block; returns false if full (`NUM_SACKS`).
     pub fn push(&mut self, blk: (u32, u32)) -> bool {
         let i = usize::from(self.n);
         if i >= NUM_SACKS {
@@ -843,7 +836,6 @@ impl SkBuff {
         }
     }
 
-    /// Set TCP's control block
     #[inline]
     pub fn set_tcp(&mut self, t: TcpSkbCb) {
         self.cb = SkbCb::Tcp(t);
@@ -994,7 +986,6 @@ mod tests {
         assert_eq!(skb.len(), 0);
         assert!(skb.headroom() >= 64);
 
-        // Add some data
         let buf = skb.put(100).unwrap();
         buf.fill(0xAB);
         assert_eq!(skb.len(), 100);
@@ -1004,16 +995,12 @@ mod tests {
     #[test]
     fn test_push_and_pull() {
         let mut skb = SkBuff::alloc(64, 1500, Gfp::KERNEL).unwrap();
-
-        // Add payload
         skb.put(100);
 
-        // Push header
         let hdr = skb.push(14).unwrap();
         hdr.fill(0xCD);
         assert_eq!(skb.len(), 114);
 
-        // Pull header
         let pulled = skb.pull(14).unwrap();
         assert_eq!(pulled[0], 0xCD);
         assert_eq!(skb.len(), 100);
@@ -1145,7 +1132,8 @@ mod tests {
         s.put(32).unwrap();
         s.mark_network_header();
         s.ip_opt.optlen = 12;
-        assert!(s.trim(8).is_some()); // 24 bytes < 20 + 12
+        // 24 bytes < 20 + 12
+        assert!(s.trim(8).is_some());
         assert_eq!(s.ip_opt.optlen, 0);
     }
 }
