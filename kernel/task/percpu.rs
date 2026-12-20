@@ -8,7 +8,6 @@
 //! - Each CPU only modifies its own run queue
 //! - Run queue lock must be held with IRQs disabled
 //! - Context switch happens with the run queue lock held
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use crate::util::kalloc::{arc_nofail, box_nofail, try_arc};
 use ::core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -1207,6 +1206,9 @@ pub(super) fn do_task_dead(dead_mm: Option<Arc<crate::mm::Mm>>) -> ! {
     core::mem::forget(rq);
 
     // Switch to next task - never returns
+    // SAFETY: interrupts are off (rq lock held across the switch), `next`
+    // is a runnable task owned by this run queue with a valid context and
+    // kernel stack, and `finish_task_switch` will release the rq lock.
     unsafe {
         switch_mm(next_mm);
         CurrentArch::context_switch_first((*next).se.ctx(), next_kstack, next_tls, next_gs);
@@ -2634,6 +2636,9 @@ pub fn try_schedule() {
     // releases it (finish_context_switch or its own guard). Dropping it
     // here left the per-CPU preempt count at -1 after that release.
     core::mem::forget(rq); // context_switch_first never returns
+    // SAFETY: interrupts are off (rq lock held across the switch), `next`
+    // is a runnable task owned by this run queue with a valid context and
+    // kernel stack, and the incoming task releases the rq lock.
     unsafe {
         switch_mm(next_mm);
         CurrentArch::context_switch_first((*next).se.ctx(), next_kstack, next_tls, next_gs);

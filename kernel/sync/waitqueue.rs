@@ -57,7 +57,6 @@
 //! else nests inside it, but what an entry's wake function takes (an
 //! IrqSpinlock leaf). Never call a `wait*` function while holding a
 //! spinlock, and never wake while holding this CPU's run-queue lock.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 /// A lock guard that can let its lock go for a while (the waits that
 /// take a guard: [`WaitQueue::wait_event_interruptible_locked`])
@@ -122,6 +121,8 @@ pub struct WaitEntry {
 // SAFETY: the links and `task` are only followed under the owning
 // queue's lock (type invariant)
 unsafe impl Sync for WaitEntry {}
+// SAFETY: an unlinked `WaitEntry` holds only raw pointers never
+// dereferenced until linked under a queue lock; once linked it is pinned.
 unsafe impl Send for WaitEntry {}
 
 crate::adapter!(EntryAdapter, WaitEntry, link);

@@ -33,7 +33,6 @@
 //! - `end_io` runs in the completion context, possibly hardirq: it may
 //!   only use IRQ-safe operations (atomics, `Completion::complete`, wait
 //!   queue wakeups); it must not sleep or take a `Mutex`/`RwLock`.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -338,7 +337,8 @@ pub struct BioList {
     tail: *mut Bio,
 }
 
-// The raw tail points into the list's own boxes
+// SAFETY: `BioList` uniquely owns its boxed `Bio` nodes, and `tail` only
+// points to the last `Bio` owned by this list (or null when empty).
 unsafe impl Send for BioList {}
 
 impl Default for BioList {
@@ -365,6 +365,8 @@ impl BioList {
         if self.tail.is_null() {
             self.head = Some(bio);
         } else {
+            // SAFETY: non-null `self.tail` points to the live tail `Bio`
+            // owned by `self`, and `&mut self` grants exclusive access.
             unsafe { (*self.tail).next = Some(bio) };
         }
         self.tail = p;
@@ -1635,6 +1637,9 @@ struct Waiter {
 /// `end_io` of `submit_bio_wait`: hand the bio back, then wake (hardirq
 /// safe; after `complete` the waiter may return, so nothing follows)
 fn wait_endio(bio: Box<Bio>) {
+    // SAFETY: `submit_bio_wait` sets `bio.private` to `&w` on its stack
+    // and blocks on `w.done.wait()` until `complete()` below runs, so `w`
+    // outlives this callback.
     let w = unsafe { &*(bio.private as *const Waiter) };
     w.bio.store(Box::into_raw(bio), Ordering::Release);
     w.done.complete();
@@ -1654,6 +1659,9 @@ pub fn submit_bio_wait(
     bio.private = &raw const w as usize;
     submit_bio(bdev, bio);
     w.done.wait();
+    // SAFETY: `wait_endio` stored the owned `Box::into_raw(bio)` with
+    // Release ordering before calling `w.done.complete()`, and `wait()`
+    // synchronizes with it.
     let mut bio = unsafe { Box::from_raw(w.bio.load(Ordering::Acquire)) };
     bio.end_io = None;
     let st = bio.status;
@@ -1682,17 +1690,23 @@ impl Bounce {
     }
 
     fn ptr(&self, off: usize) -> *mut u8 {
+        // SAFETY: `self.0[off / PAGE]` is an owned physical frame mapped in
+        // the kernel direct map, and `off % PAGE < PAGE` stays in bounds.
         unsafe { crate::arch::phys_to_virt(self.0[off / PAGE]).add(off % PAGE) }
     }
 
     fn copy_in(&self, src: &[u8]) {
         for (i, c) in src.chunks(PAGE).enumerate() {
+            // SAFETY: `c.len() <= PAGE` and `self.0[i]` is a uniquely owned
+            // page frame disjoint from `src`.
             unsafe { core::ptr::copy_nonoverlapping(c.as_ptr(), self.ptr(i * PAGE), c.len()) };
         }
     }
 
     fn copy_out(&self, dst: &mut [u8]) {
         for (i, c) in dst.chunks_mut(PAGE).enumerate() {
+            // SAFETY: `c.len() <= PAGE` and `self.0[i]` is a uniquely owned
+            // page frame disjoint from `dst`.
             unsafe { core::ptr::copy_nonoverlapping(self.ptr(i * PAGE), c.as_mut_ptr(), c.len()) };
         }
     }

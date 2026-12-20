@@ -3,7 +3,6 @@
 //! NS16550A-compatible UART driver implementing TtyDriver.
 //!
 //! This provides the hardware interface for serial ports like /dev/ttyS0.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use crate::console::register_console;
 use crate::irq::{IrqRegistration, IrqReturn};
@@ -212,6 +211,8 @@ impl SerialTty {
         // Calculate divisor: 115200 base clock / baud_rate
         let divisor = 115200 / baud_rate;
 
+        // SAFETY: all offsets are standard 8250/16550 UART registers (0..8)
+        // within this serial port's claimed I/O port range.
         unsafe {
             // Disable interrupts
             self.outb(regs::IER, 0x00);
@@ -239,6 +240,7 @@ impl SerialTty {
 
     /// Write a byte (polled, waits for TX ready)
     fn write_byte(&self, byte: u8) {
+        // SAFETY: LSR and THR are valid registers of this UART's port range.
         unsafe {
             // Wait for transmit buffer empty
             while self.inb(regs::LSR) & lsr::THRE == 0 {
@@ -251,6 +253,7 @@ impl SerialTty {
 
     /// Read a byte if available
     fn read_byte(&self) -> Option<u8> {
+        // SAFETY: LSR and RBR are valid registers of this UART's port range.
         unsafe { (self.inb(regs::LSR) & lsr::DR != 0).then(|| self.inb(regs::RBR)) }
     }
 
@@ -286,6 +289,7 @@ impl SerialTty {
 
     /// Wait for transmitter to be completely empty (all bytes sent)
     fn flush(&self) {
+        // SAFETY: LSR is a valid register of this UART's port range.
         unsafe {
             // Wait for TEMT (Transmitter Empty) - both THR and shift register empty
             while self.inb(regs::LSR) & lsr::TEMT == 0 {
@@ -330,6 +334,8 @@ impl SerialTty {
     /// `offset` is a register of this UART's port range.
     #[inline]
     unsafe fn outb(&self, offset: u16, value: u8) {
+        // SAFETY: caller guarantees `offset` is a register of this UART's
+        // port range; `out dx, al` performs a single byte port write.
         unsafe {
             core::arch::asm!(
                 "out dx, al",
@@ -347,6 +353,8 @@ impl SerialTty {
     #[inline]
     unsafe fn inb(&self, offset: u16) -> u8 {
         let value: u8;
+        // SAFETY: caller guarantees `offset` is a register of this UART's
+        // port range; `in al, dx` performs a single byte port read.
         unsafe {
             core::arch::asm!(
                 "in al, dx",

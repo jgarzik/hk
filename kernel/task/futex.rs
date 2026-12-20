@@ -32,7 +32,6 @@
 //! unlock(bucket)
 //! sleep
 //! ```
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -184,6 +183,8 @@ pub struct FutexQ {
 // SAFETY: the fields shared with wakers are used under the bucket lock
 // or through atomics (see above)
 unsafe impl Sync for FutexQ {}
+// SAFETY: an unlinked `FutexQ` is never dereferenced by another thread,
+// and once linked it is pinned on the waiter's stack until unlinked.
 unsafe impl Send for FutexQ {}
 
 crate::adapter!(QAdapter, FutexQ, link);
