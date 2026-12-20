@@ -16,8 +16,6 @@ use crate::net::tcp::reqsk::Parent;
 use super::*;
 
 impl TcpSock {
-    // --- listener ---------------------------------------------------------------
-
     pub(super) fn acceptq_full(&self) -> bool {
         self.queue.lock().as_ref().is_some_and(|q| q.full())
     }
@@ -123,7 +121,8 @@ impl TcpSock {
         }
         // Linux: "Without syncookies last quarter of backlog is filled
         // with destinations, proven to be alive" (tcp_peer_is_proven:
-        // hk keeps no tcp_metrics, so no peer is proven)
+        // hk's metrics cache tracks Fast Open cookies only, so no peer
+        // is proven)
         let max = self
             .sk
             .net

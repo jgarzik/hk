@@ -13,13 +13,14 @@
 //!
 //! ## Timers (thread context only)
 //!
-//! A connection has Linux's three timers, embedded in its socket
+//! A connection has Linux's four timers, embedded in its socket
 //! (`time::timer::ArcTimer`: a pending one holds a reference to the
 //! socket, Linux sk_reset_timer): the retransmit timer (RTO and the
 //! zero-window probe, icsk_retransmit_timer), the delayed ACK timer
-//! (icsk_delack_timer) and the keepalive timer (keepalive and an
-//! orphan's FIN_WAIT_2, sk_timer); a TIME_WAIT entry has one. They run
-//! in `ktimers/N` and take the socket's `slock`: unowned, the control
+//! (icsk_delack_timer), the keepalive timer (keepalive and an orphan's
+//! FIN_WAIT_2, sk_timer), and the compressed ACK timer
+//! (compressed_ack_timer); a TIME_WAIT entry has one. They run in
+//! `ktimers/N` and take the socket's `slock`: unowned, the control
 //! block's due work runs at once; owned by a socket call, it is left to
 //! the owner's release (Linux TCP_WRITE_TIMER_DEFERRED). After each step
 //! the socket re-arms them for the control block's deadlines
@@ -573,8 +574,6 @@ impl TcpCb {
         let remaining = (ut as i64 - elapsed as i64).max(TIMEOUT_MIN as i64) as u64;
         remaining.min(when)
     }
-
-    // --- keepalive ------------------------------------------------------------
 
     /// TCP_KEEPIDLE / TCP_KEEPINTVL in ms, TCP_KEEPCNT
     pub(super) fn keep_idle(&self) -> u64 {

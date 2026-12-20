@@ -3,9 +3,10 @@
 //! - `cb`, `input`, `output`, `ack`, `timer`, `cong`: the I/O-free
 //!   control block (state machine, queues, options, delayed ACK, RTO,
 //!   keepalive, congestion) and the wire format.
-//! - this file: the socket (`TcpSock`, ProtoOps, IPPROTO_TCP options),
-//!   segment demux (`tcp_rcv`), listeners and their queues, ICMP errors
-//!   (`tcp_err`).
+//! - this file: `TcpSock`, segment demux (`tcp_rcv`), ICMP errors
+//!   (`tcp_err`), and timer dispatch; `ops` (ProtoOps, sendmsg/recvmsg,
+//!   IPPROTO_TCP options), `connect` (active open, Fast Open client),
+//!   and `listen` (passive open, SYN cookies, Fast Open server).
 //! - `req`, `reqsk`: a listener's connection requests until their
 //!   handshake completes; `syncookies`: those it keeps nothing of.
 //! - `info`: TCP_INFO and /proc/net/tcp.
@@ -20,12 +21,12 @@
 //! recvmsg copies straight from the receive queue to user memory and
 //! sendmsg straight into the send queue, releasing it only while
 //! asleep (Linux sk_wait_event). Segment input (softnet), timers
-//! (`ktimers/N`, embedded: `timer.rs`) and ICMP errors take its `slock` (Linux bh_lock_sock):
-//! if nobody owns the socket they run at once under it (Linux
-//! tcp_v4_do_rcv), else input waits in the backlog (Linux
-//! tcp_add_backlog) and timers and errors leave deferred flags; the
-//! owner's release runs both (`SockHooks`: `backlog_rcv`, `release_cb`,
-//! Linux tcp_release_cb) before it lets go.
+//! (`ktimers/N`, embedded: `timer.rs`) and ICMP errors take its `slock`
+//! (Linux bh_lock_sock): if nobody owns the socket they run at once
+//! under it (Linux tcp_v4_do_rcv), else input waits in the backlog
+//! (Linux tcp_add_backlog) and timers and errors leave deferred flags;
+//! the owner's release runs both (`SockHooks`: `backlog_rcv`,
+//! `release_cb`, Linux tcp_release_cb) before it lets go.
 //!
 //! A locked step's `Out` is applied before the step ends, like Linux
 //! transmitting under the socket lock: segments are transmitted (so
@@ -37,16 +38,17 @@
 //! block's own `cb::Live` cells, stored where they change and read with
 //! no lock (`TcpSock.live`; Linux get_tcp4_sock's racy reads). Wakeups,
 //! SIGIO included, run in the step: from the owner, or under `slock`
-//! (unowned input, timers and errors; `release_cb`), as Linux. Transmitting never re-enters a socket lock: `lo`
-//! queues to the receive backlog and `netif_rx_flush_local` runs only
-//! with no lock held.
+//! (unowned input, timers and errors; `release_cb`), as Linux.
+//! Transmitting never re-enters a socket lock: `lo` queues to the
+//! receive backlog and `netif_rx_flush_local` runs only with no lock
+//! held.
 //!
-//! Order: `TcpSock.lock` owner (sleeping) -> its `slock` (one
-//! socket's at a time: a listener's SYN path takes none, its new child
-//! is set up under the child's own) -> `ReqSock.st` -> tables (`bhash` -> `ehash`,
-//! `lhash`) -> `Inet.addr` ->
-//! `TcpSock.queue` (listener accept queue, leaf) -> the
-//! timer bases (the socket's timers); and either -> FIB / neighbour / device TX (transmit).
+//! Order: `TcpSock.lock` owner (sleeping) -> its `slock` (one socket's
+//! at a time: a listener's SYN path takes none, its new child is set up
+//! under the child's own) -> `ReqSock.st` -> tables (`bhash` -> `ehash`,
+//! `lhash`) -> `Inet.addr` -> `TcpSock.queue` (listener accept queue,
+//! leaf) -> the timer bases (the socket's timers); and either -> FIB /
+//! neighbour / device TX (transmit).
 
 pub mod ack;
 pub mod buf;
@@ -281,7 +283,6 @@ impl Snap {
     }
 }
 
-/// A TCP socket
 pub struct TcpSock {
     pub sk: Sock,
     pub inet: Inet,
@@ -306,9 +307,10 @@ pub struct TcpSock {
     tsq_flags: AtomicU32,
     tsq_link: Link,
     /// The retransmit, delayed ACK, keepalive and compressed ACK timers
-    /// (`timer::RTX`, `DELACK`, `KEEPALIVE`, `COMPRESSED`; Linux icsk_retransmit_timer,
-    /// icsk_delack_timer, sk_timer), armed by `sync_timers` under the
-    /// socket lock
+    /// (`timer::RTX`, `DELACK`, `KEEPALIVE`, `COMPRESSED`; Linux
+    /// icsk_retransmit_timer, icsk_delack_timer, sk_timer,
+    /// compressed_ack_timer), armed by `sync_timers` under the socket
+    /// lock
     timers: [ArcTimer<TcpSock>; 4],
     /// Its lhash chain link (its ehash entry is `Inner.eh`), its bhash
     /// owner link (sk_bind_node) and whether it took the port with
@@ -316,9 +318,9 @@ pub struct TcpSock {
     lh_link: NullsLink,
     bind_link: Link,
     by_bind: AtomicBool,
-    /// The tables' references, dropped a grace period after unhashing
     /// Counted in its namespace's INUSE_TCP (`table::tcp_inuse`)
     pub(super) inuse: AtomicBool,
+    /// The tables' references, dropped a grace period after unhashing
     rcu_puts: RcuPuts,
     /// A child's place on its listener's accept queue
     accept_link: Link,
@@ -737,8 +739,6 @@ impl TcpSock {
         self.sk.bound_dev_if()
     }
 
-    // --- after a control block step -----------------------------------------
-
     /// Bookkeeping under the lock after `cb` produced `out`: TIME_WAIT
     /// hand-over, leaving the tables, the Fast Open queue, timers
     fn post(&self, g: &mut Inner, out: &mut Out) {
@@ -1018,10 +1018,9 @@ impl TcpSock {
         })
     }
 
-    // --- segment input --------------------------------------------------------
-
-    /// Run attached cBPF/eBPF filter on a TCP segment with `dev` visible to
-    /// `SKF_AD_IFINDEX` / `__sk_buff.ifindex` (Linux `tcp_v4_rcv` -> `tcp_filter()`).
+    /// Run attached cBPF/eBPF filter on a TCP segment with `dev`
+    /// visible to `SKF_AD_IFINDEX` / `__sk_buff.ifindex` (Linux
+    /// `tcp_v4_rcv` -> `tcp_filter()`).
     fn tcp_filter(
         &self,
         skb: &mut SkBuff,
@@ -1215,10 +1214,6 @@ impl SockHooks<Inner> for TcpSock {
         self.finish(g, &mut out);
     }
 }
-
-// ============================================================================
-// Segment demux (Linux tcp_v4_rcv)
-// ============================================================================
 
 /// The tuple (local first) of a received segment with header `s`
 fn tuple_of(skb: &SkBuff, s: &Seg) -> Option<Tuple> {

@@ -31,10 +31,6 @@ use crate::util::list::OwnedList;
 
 use super::*;
 
-// ============================================================================
-// recvmsg / sendmsg
-// ============================================================================
-
 /// Linux tcp_recvmsg
 pub(super) fn tcp_recvmsg(
     s: &TcpSock,
@@ -409,10 +405,6 @@ pub(super) fn sendmsg_locked(
         Ok(()) => Ok(sent),
     }
 }
-
-// ============================================================================
-// ProtoOps
-// ============================================================================
 
 impl crate::net::wmem::SkbSock for TcpSock {
     fn sk(&self) -> &Sock {
@@ -826,7 +818,8 @@ impl ProtoOps for TcpSock {
 }
 
 impl TcpSock {
-    /// SOL_IP setsockopt (Linux `do_ip_setsockopt` + `icsk_sync_mss` on `IP_OPTIONS`)
+    /// SOL_IP setsockopt (Linux `do_ip_setsockopt` + `icsk_sync_mss` on
+    /// `IP_OPTIONS`)
     pub(super) fn set_ip_opt(&self, opt: i32, v: OptIn) -> Result<(), KernelError> {
         if opt == af_inet::IP_OPTIONS {
             // Parse outside the socket lock (usercopy), then install

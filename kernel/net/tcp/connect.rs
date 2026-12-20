@@ -64,8 +64,6 @@ impl TcpSock {
         }
     }
 
-    // --- user calls -----------------------------------------------------------
-
     /// Begin a connection to `daddr:dport`, the socket locked (Linux
     /// tcp_v4_connect: route, local address and port, ISN, SYN_SENT;
     /// the SYN follows from `connect_syn` or a Fast Open sendmsg)
@@ -100,8 +98,9 @@ impl TcpSock {
                 rport: dport,
             };
             let range = self.sk.net.port_range.get();
-            // Pre-allocate both `Eh` and `Box<TcpCb>` before touching the hash/bind
-            // tables or mutating `self.inet.addr` so OOM leaves socket state untouched.
+            // Pre-allocate both `Eh` and `Box<TcpCb>` before touching
+            // the hash/bind tables or mutating `self.inet.addr` so OOM
+            // leaves socket state untouched.
             let eh = table::Eh::new(&self.sk.net, Ent::Sk(me.clone()), Gfp::KERNEL)?;
             let cb_slot = crate::util::kalloc::try_box_uninit::<TcpCb>()?;
             let (t, reuse) = self.sk.net.tcp.connect(&me, &eh, want, range)?;
@@ -432,13 +431,6 @@ impl TcpSock {
             || self.sk.shutdown() & SEND_SHUTDOWN != 0
     }
 
-    /// The queues of a listener that stopped listening (Linux
-    /// inet_csk_listen_stop): children not yet accepted are aborted, a
-    /// RST to each peer (inet_child_forget -> tcp_disconnect); requests
-    /// (children in SYN_RECEIVED) are left alone: each is dropped
-    /// silently when its timer fires, or when a segment comes, which is
-    /// then looked up again (`req_dead`; Linux reqsk_timer_handler,
-    /// tcp_v4_rcv)
     /// Take the listener's queues away (it stops listening): its ready
     /// count goes to 0 with them, under `queue`
     pub(super) fn take_queue(&self) -> Option<Accept> {
@@ -447,6 +439,12 @@ impl TcpSock {
         g.take()
     }
 
+    /// The queues of a listener that stopped listening (Linux
+    /// inet_csk_listen_stop): children not yet accepted are aborted, a
+    /// RST to each peer (inet_child_forget -> tcp_disconnect); requests
+    /// (children in SYN_RECEIVED) are left alone: each is dropped
+    /// silently when its timer fires, or when a segment comes, which is
+    /// then looked up again (Linux reqsk_timer_handler, tcp_v4_rcv)
     pub(super) fn listen_stop(&self, mut q: Accept) {
         while let Some(c) = q.ready.pop_front() {
             // Unaccepted, so never owned (Linux WARN_ON

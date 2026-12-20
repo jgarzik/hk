@@ -113,8 +113,9 @@ pub fn active_disable(net: &crate::net::NetNamespace, now: u64) {
 }
 
 /// Linux tcp_fastopen_active_should_disable: still within the pause,
-/// the timeout doubling with each (up to 2^6 times); past it, Some(())
-/// asks the connection to check for success (syn_fastopen_ch)
+/// the timeout doubling with each (up to 2^6 times); past it,
+/// `(false, true)` asks the connection to check for success
+/// (syn_fastopen_ch)
 pub fn active_should_disable(net: &crate::net::NetNamespace, now: u64) -> (bool, bool) {
     use core::sync::atomic::Ordering;
     let t = net
