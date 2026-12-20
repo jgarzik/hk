@@ -405,11 +405,13 @@ fn stalled_reads(rx: i32) -> u64 {
 
 /// The cookies of `charger` come back as messages when it dies; reading
 /// them makes room and the first dump goes on. True if its links came.
+/// Linux 6.8 as Ubuntu patched it tries once too early, with a message
+/// left to read: ENOBUFS, and it goes on after the next read.
 fn dump_resumes(rx: i32) -> bool {
     let buf = &mut *rxbuf();
     for _ in 0..200 {
         let n = recv(rx, buf);
-        if n < 0 {
+        if n < 0 && n != ENOBUFS {
             return false;
         }
         let mut link = false;

@@ -508,7 +508,8 @@ impl NetDeviceOps for LoopbackOps {
     fn xmit(&self, mut skb: alloc::boxed::Box<crate::net::skb::SkBuff>) -> Result<(), KernelError> {
         // Linux loopback_xmit: skb_orphan (a TX ring frame completes)
         skb.orphan();
-        let len = skb.len();
+        // Linux: skb->len once eth_type_trans took the Ethernet header off
+        let len = skb.len().saturating_sub(crate::net::ethernet::ETH_HLEN);
         let dev = skb.dev.clone().ok_or(KernelError::NoDevice)?;
         // Sent and received, or neither (Linux dev_lstats_add)
         if crate::net::dev::netif_rx(skb) {

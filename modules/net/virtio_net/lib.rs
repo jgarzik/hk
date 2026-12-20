@@ -910,7 +910,9 @@ mod driver {
         }
     }
 
-    /// The driver's state around the device's queues
+    /// The driver's state around the device's queues. Not inlined: its
+    /// large frame is gone before the registration goes deep
+    #[inline(never)]
     fn new_device(vdev: &VirtioDevRef) -> ModResult<Arc<VirtioNet>> {
         let rx_lock = SpinLock::try_new(None, 5)?;
         let tx_lock = SpinLock::try_new(None, 6)?;

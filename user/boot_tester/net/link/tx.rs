@@ -53,7 +53,8 @@ fn send(nl: &mut Nl, idx: u32, n: u32, len: usize) -> (i64, u32, u32) {
     (r, after.0 - before.0, after.1 - before.1)
 }
 
-/// lo, dummy and veth count each frame with its length
+/// dummy and veth count each frame with its length, lo without its
+/// Ethernet header
 fn count(name: &'static [u8]) -> bool {
     let mut t = T::new(name);
     let Some(mut nl) = Nl::open() else {
@@ -67,7 +68,7 @@ fn count(name: &'static [u8]) -> bool {
         let i = index(&mut nl, dev);
         t.eq(b"up", set_flags(&mut nl, i, IFF_UP, IFF_UP), 0);
     }
-    for dev in [&b"tc0\0"[..], b"tc1\0", b"lo\0"] {
+    for (dev, len) in [(&b"tc0\0"[..], 100), (b"tc1\0", 100), (b"lo\0", 86)] {
         let i = index(&mut nl, dev);
         // Linux's IPv6 may send of its own accord: not every time
         let (r, packets, bytes) = (0..5)
@@ -76,7 +77,7 @@ fn count(name: &'static [u8]) -> bool {
             .unwrap_or_default();
         t.eq(b"sent", r, 100);
         t.eq(b"packets", i64::from(packets), 3);
-        t.eq(b"bytes", i64::from(bytes), 300);
+        t.eq(b"bytes", i64::from(bytes), 3 * len);
     }
     !t.failed()
 }
