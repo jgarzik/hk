@@ -153,7 +153,7 @@ fn put(a: u64, v: u64) {
 /// A pipe: (read end, write end)
 fn pipe() -> (u64, u64) {
     let mut fds = [0i32; 2];
-    sys_pipe(fds.as_mut_ptr());
+    sys_pipe(&mut fds);
     (fds[0] as u64, fds[1] as u64)
 }
 
@@ -169,7 +169,7 @@ fn recv(fd: u64) {
 /// Reap `pid`: its exit code, 0x100 + signal if killed, -1 on error
 fn reap(pid: i64) -> i64 {
     let mut st = 0i32;
-    if pid <= 0 || sys_wait4(pid, &mut st, 0, 0) != pid {
+    if pid <= 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid {
         return -1;
     }
     if st & 0x7f != 0 {
@@ -968,7 +968,7 @@ fn settle() {
         tv_sec: 0,
         tv_nsec: 20_000_000,
     };
-    sys_nanosleep(&ts, core::ptr::null_mut());
+    sys_nanosleep(&ts, None);
 }
 
 fn shm_rmid_exit() {
@@ -1479,7 +1479,7 @@ fn trunc_fork_race() {
         return;
     };
     let mut pipe = [0i32; 2];
-    sys_pipe(pipe.as_mut_ptr());
+    sys_pipe(&mut pipe);
     TRUNC_FD.store(fd as u64, Ordering::Relaxed);
     TRUNC_GO.store(0, Ordering::Relaxed);
     TRUNC_DONE.store(0, Ordering::Relaxed);

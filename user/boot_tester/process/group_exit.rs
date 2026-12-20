@@ -79,9 +79,9 @@ fn pipes() -> Pipes {
         block: [0; 2],
         tids: [0; 2],
     };
-    sys_pipe2(p.hold.as_mut_ptr(), O_NONBLOCK);
-    sys_pipe2(p.block.as_mut_ptr(), 0);
-    sys_pipe2(p.tids.as_mut_ptr(), 0);
+    sys_pipe2(&mut p.hold, O_NONBLOCK);
+    sys_pipe2(&mut p.block, 0);
+    sys_pipe2(&mut p.tids, 0);
     p
 }
 
@@ -119,7 +119,7 @@ fn reap(pid: i64, p: &Pipes) -> (Option<i32>, bool) {
     let mut st = 0i32;
     let mut got = None;
     for _ in 0..500 {
-        if sys_wait4(pid, &mut st, WNOHANG, 0) == pid {
+        if sys_wait4(pid, Some(&mut st), WNOHANG, None) == pid {
             got = Some(st);
             break;
         }
@@ -129,7 +129,7 @@ fn reap(pid: i64, p: &Pipes) -> (Option<i32>, bool) {
     let gone = sys_read(p.hold[0] as u64, &mut c) == 0;
     if got.is_none() {
         sys_kill(pid, SIGKILL);
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
     }
     for fd in [p.hold[0], p.block[0], p.block[1]] {
         sys_close(fd as u64);
@@ -196,7 +196,7 @@ fn test_leader_delay() {
     parent_side(&p);
     sleep_ms(100);
     let mut st = 0i32;
-    let early = sys_wait4(pid, &mut st, WNOHANG, 0);
+    let early = sys_wait4(pid, Some(&mut st), WNOHANG, None);
     sys_write(p.block[1] as u64, b"x");
     let (st, gone) = reap(pid, &p);
     verdict(
@@ -252,7 +252,7 @@ fn test_kill_dead_group() {
         sleep_ms(200);
         let k = if kill { sys_kill(pid, SIGKILL) } else { 0 };
         let mut st = 0i32;
-        let w = sys_wait4(pid, &mut st, 0, 0);
+        let w = sys_wait4(pid, Some(&mut st), 0, None);
         got[i] = if k != 0 || w != pid { -1 } else { st as i64 };
     }
     verdict(b"GROUP_LAST_THREAD_STATUS", got[0] == 5 << 8, got[0]);
@@ -279,7 +279,7 @@ fn test_notice_unseen_sender() {
             });
         }
         let mut st = 0i32;
-        sys_wait4(s, &mut st, 0, 0);
+        sys_wait4(s, Some(&mut st), 0, None);
         verdict(name, st == 0, (st >> 8) as i64);
     }
 }
@@ -295,7 +295,7 @@ fn in_pidns(f: fn() -> u64) -> u64 {
         sys_exit_group(f());
     }
     let mut st = 0i32;
-    if sys_wait4(p, &mut st, 0, 0) != p {
+    if sys_wait4(p, Some(&mut st), 0, None) != p {
         return 10;
     }
     (st >> 8) as u64
@@ -327,7 +327,7 @@ fn notice_steps() -> u64 {
         8,
     );
     let mut st = 0i32;
-    let w = sys_wait4(pid, &mut st, 0, 0);
+    let w = sys_wait4(pid, Some(&mut st), 0, None);
     if r != SIGCHLD as i64 {
         1
     } else if i.si_code != CLD_EXITED || i.si_status != if linux_at_least(6, 15) { 5 } else { 3 } {
@@ -404,9 +404,9 @@ fn peek_zombie(tid: i64) -> bool {
         let r = sys_waitid(
             P_PID,
             tid as u64,
-            &mut info,
+            Some(&mut info),
             WEXITED | WNOWAIT | WNOHANG | WALL,
-            0,
+            None,
         );
         if r < 0 {
             return false;
@@ -456,7 +456,7 @@ fn test_exec_traced_sibling() {
     let mut st = -1i32;
     let mut r = 0;
     for _ in 0..500 {
-        r = sys_wait4(tids[0], &mut st, WNOHANG | WALL, 0);
+        r = sys_wait4(tids[0], Some(&mut st), WNOHANG | WALL, None);
         if r != 0 {
             break;
         }
@@ -606,7 +606,7 @@ fn notice_loop() -> u64 {
             notice_child(i);
         }
         let mut st = 0i32;
-        sys_wait4(c, &mut st, WALL, 0);
+        sys_wait4(c, Some(&mut st), WALL, None);
         let n = rt_drain();
         if n != 1 {
             code = 1 + 2 * (i as u64 % 120) + u64::from(n > 1);
@@ -639,6 +639,6 @@ fn test_notify_once() {
         sys_exit_group(notice_loop());
     }
     let mut st = -1i32;
-    sys_wait4(p, &mut st, 0, 0);
+    sys_wait4(p, Some(&mut st), 0, None);
     verdict(b"GROUP_NOTIFY_ONCE", st == 0, st as i64);
 }

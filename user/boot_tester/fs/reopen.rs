@@ -49,9 +49,7 @@ fn pipe_alone() -> u64 {
     sys_rt_sigprocmask(SIG_BLOCK, &raw const blocked as u64, 0, 8);
     let mut it = ITimerVal::default();
     it.it_value.tv_sec = 5;
-    if sys_setitimer(0, &raw const it, core::ptr::null_mut()) != 0
-        || sys_pipe2(p.as_mut_ptr(), 0) != 0
-    {
+    if sys_setitimer(0, Some(&it), None) != 0 || sys_pipe2(&mut p, 0) != 0 {
         return 1;
     }
     sys_write(p[1] as u64, b"left");
@@ -67,7 +65,7 @@ fn pipe_alone() -> u64 {
     if sys_read(r as u64, &mut b) != 0 {
         return 4;
     }
-    if sys_pipe2(p.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut p, 0) != 0 {
         return 5;
     }
     sys_close(p[0] as u64);
@@ -120,7 +118,7 @@ fn child(f: fn() -> u64) -> R {
         sys_exit(f());
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     check(b"child step", st == 0, i64::from(st >> 8))
 }
 
@@ -163,7 +161,7 @@ fn magic(fd: i32) -> i64 {
 /// fstatfs of each names its pseudo filesystem
 fn fstatfs() -> R {
     let mut p = [0i32; 2];
-    let r = sys_pipe2(p.as_mut_ptr(), 0);
+    let r = sys_pipe2(&mut p, 0);
     check(b"pipe", r == 0, r)?;
     let pm = magic(p[0]);
     sys_close(p[0] as u64);
@@ -228,7 +226,7 @@ fn flows(w: i64, rd: i32, c: u8) -> R {
 /// Each end of a pipe opened again through /proc joins the same pipe
 fn pipe_proc() -> R {
     let mut p = [0i32; 2];
-    let r = sys_pipe2(p.as_mut_ptr(), 0);
+    let r = sys_pipe2(&mut p, 0);
     check(b"pipe", r == 0, r)?;
     let w = proc_reopen(p[1], O_WRONLY);
     let rd = proc_reopen(p[0], O_RDONLY);
@@ -247,7 +245,7 @@ fn pipe_proc() -> R {
 /// The write end opened again with O_EMPTYPATH (Linux 7.2) joins it
 fn pipe_emptypath() -> R {
     let mut p = [0i32; 2];
-    let r = sys_pipe2(p.as_mut_ptr(), 0);
+    let r = sys_pipe2(&mut p, 0);
     check(b"pipe", r == 0, r)?;
     let w = sys_openat(p[1], c"", O_WRONLY | O_EMPTYPATH, 0);
     let r = if linux_at_least(7, 2) {

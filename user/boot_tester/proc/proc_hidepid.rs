@@ -108,7 +108,7 @@ fn as_user(gid: u32, f: fn() -> i32) -> i64 {
         sys_exit(f() as u64);
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     i64::from((st >> 8) & 0xff)
 }
 

@@ -117,7 +117,7 @@ fn test_singlestep() {
     t.ok(b"each step moves", moved, 0);
     sys_kill(pid, SIGKILL);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.done();
 }
 
@@ -216,7 +216,7 @@ fn test_poke_text() {
         }
         sys_ptrace(PTRACE_CONT, pid, 0, SIGSEGV as u64);
         let mut st = 0i32;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         if st & 0x7f != SIGSEGV {
             return 8;
         }
@@ -225,7 +225,7 @@ fn test_poke_text() {
     if step != 0 {
         sys_kill(pid, SIGKILL);
         let mut st = 0i32;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
     }
     t.eq(b"step", step, 0);
     t.done();
@@ -237,7 +237,7 @@ fn stop_sig_within(pid: i64) -> i32 {
     const WNOHANG: i32 = 1;
     let mut st = 0i32;
     for _ in 0..200 {
-        match sys_wait4(pid, &mut st, WNOHANG, 0) {
+        match sys_wait4(pid, Some(&mut st), WNOHANG, None) {
             0 => crate::helpers::sleep_ms(10),
             r if r == pid && st & 0xff == 0x7f => return (st >> 8) & 0xff,
             r if r == pid => return -st,
@@ -259,7 +259,7 @@ fn traced_child() -> ! {
 /// wait4 for `pid`: the stop signal of a stop, else -(status)
 fn stop_sig(pid: i64) -> i32 {
     let mut st = 0i32;
-    if sys_wait4(pid, &mut st, 0, 0) != pid {
+    if sys_wait4(pid, Some(&mut st), 0, None) != pid {
         return -1000;
     }
     if st & 0xff == 0x7f {
@@ -293,7 +293,7 @@ fn test_syscall_stop() {
     );
     sys_ptrace(PTRACE_CONT, pid, 0, 0);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"exit status", ((st >> 8) & 0xff) as i64, want);
     t.done();
 }
@@ -383,7 +383,7 @@ fn test_syscall_info() {
     );
 
     sys_kill(pid, SIGKILL);
-    sys_wait4(pid, core::ptr::null_mut(), 0, 0);
+    sys_wait4(pid, None, 0, None);
     t.done();
 }
 
@@ -424,7 +424,7 @@ fn test_stop_kill() {
     t.eq(b"stop", stop_sig(pid) as i64, SIGSTOP as i64);
     sys_kill(pid, SIGKILL);
     let mut st = 0i32;
-    t.eq(b"wait", sys_wait4(pid, &mut st, 0, 0), pid);
+    t.eq(b"wait", sys_wait4(pid, Some(&mut st), 0, None), pid);
     t.eq(b"killed", (st & 0x7f) as i64, SIGKILL as i64);
     t.done();
 }
@@ -490,7 +490,7 @@ extern "C" fn sipid_tracer(arg: u64) -> ! {
     let mut code = 0u64;
     if sys_ptrace(PTRACE_ATTACH, pid, 0, 0) != 0 {
         code = 1;
-    } else if sys_wait4(pid, &mut st, WALL, 0) != pid || st & 0xff != 0x7f {
+    } else if sys_wait4(pid, Some(&mut st), WALL, None) != pid || st & 0xff != 0x7f {
         code = 2;
     } else if sys_ptrace(PTRACE_CONT, pid, 0, 10) != 0 {
         code = 3;
@@ -516,7 +516,7 @@ extern "C" fn sipid_tracer(arg: u64) -> ! {
 /// tracer thread's tid; 5: it was the process's pid)
 fn sipid_process() -> ! {
     let mut p = [0i32; 2];
-    if hk_syscall::sys_pipe2(p.as_mut_ptr(), 0) != 0 {
+    if hk_syscall::sys_pipe2(&mut p, 0) != 0 {
         sys_exit(10);
     }
     let c = sys_fork();
@@ -537,7 +537,7 @@ fn sipid_process() -> ! {
     }
     let code = SIPID.load(core::sync::atomic::Ordering::SeqCst);
     let mut st = 0i32;
-    sys_wait4(c, &mut st, 0, 0);
+    sys_wait4(c, Some(&mut st), 0, None);
     sys_exit(code as u64);
 }
 
@@ -548,7 +548,7 @@ fn test_tracer_sipid() {
         sipid_process();
     }
     let mut st = 0i32;
-    t.eq(b"wait", sys_wait4(pid, &mut st, 0, 0), pid);
+    t.eq(b"wait", sys_wait4(pid, Some(&mut st), 0, None), pid);
     t.eq(b"status", st as i64, 0);
     t.done();
 }
@@ -589,7 +589,7 @@ fn peek_tracer() -> ! {
         }
         sys_kill(pid, SIGKILL);
         let mut st = 0i32;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
     }
     sys_exit(bad);
 }
@@ -601,7 +601,7 @@ fn test_peek_dumpable() {
         peek_tracer();
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"tracer status", st as i64, 0);
     t.done();
 }
@@ -622,12 +622,12 @@ fn test_unknown_request() {
         sys_exit(0);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.ok(b"stopped", st & 0xff == 0x7f, i64::from(st));
     t.eq(b"untraced", sys_ptrace(UNKNOWN, 1, 0, 0), ESRCH);
     t.eq(b"stopped tracee", sys_ptrace(UNKNOWN, pid, 0, 0), EIO);
     sys_kill(pid, SIGKILL);
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.done();
 }
 
@@ -649,7 +649,7 @@ fn test_resume_sig_eio() {
     // Still stopped: this resume takes it
     t.eq(b"cont 0", sys_ptrace(PTRACE_CONT, pid, 0, 0), 0);
     let mut st = 0i32;
-    t.eq(b"wait", sys_wait4(pid, &mut st, 0, 0), pid);
+    t.eq(b"wait", sys_wait4(pid, Some(&mut st), 0, None), pid);
     t.eq(b"exit 0", i64::from(st), 0);
     t.done();
 }

@@ -180,7 +180,7 @@ fn in_netns(f: fn() -> u64) -> i64 {
         sys_exit(f());
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     i64::from(st)
 }
 

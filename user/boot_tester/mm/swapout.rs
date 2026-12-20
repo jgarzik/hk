@@ -60,7 +60,7 @@ fn writeback_settle() {
         if proc_kb(c"/proc/meminfo", b"Writeback:") <= 0 {
             return;
         }
-        hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+        hk_syscall::sys_nanosleep(&ts, None);
     }
 }
 
@@ -399,7 +399,7 @@ fn fork_reads(p: u64) {
         });
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     // The part the child wrote (the rest stays swapped out for mremap)
     let bad = check(p, MIB, 1);
     verdict(b"SWAPOUT_FORK", st == 0 && bad.is_none(), st as i64);
@@ -478,13 +478,13 @@ fn wait_bounded(pid: i64, secs: u64) -> i32 {
     };
     let mut st = 0i32;
     for _ in 0..secs * 10 {
-        if sys_wait4(pid, &mut st, 1, 0) == pid {
+        if sys_wait4(pid, Some(&mut st), 1, None) == pid {
             return st;
         }
-        hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+        hk_syscall::sys_nanosleep(&ts, None);
     }
     hk_syscall::sys_kill(pid, hk_syscall::SIGKILL);
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     -1
 }
 
@@ -497,7 +497,7 @@ fn protnone_after_swapoff(q: u64) {
         sys_exit(if v == 0 { 3 } else { 4 });
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     sys_mprotect(q, MIB, PROT_READ);
     let bad = check(q, MIB, 4);
     sys_munmap(q, MIB);

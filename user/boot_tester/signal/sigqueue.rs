@@ -355,7 +355,7 @@ fn test_kill_info() {
     }
     sys_kill(child, SIGUSR1);
     let mut status = 0i32;
-    sys_wait4(child, &mut status, 0, 0);
+    sys_wait4(child, Some(&mut status), 0, None);
     setmask(old);
     if status == 0 {
         pass(b"SIGQUEUE_KILL_INFO");
@@ -374,7 +374,7 @@ fn test_sigchld_exit() {
     let mut info = SigInfo::zeroed();
     let r = wait_sig(bit(SIGCHLD), 10, &mut info);
     let mut status = 0i32;
-    sys_wait4(child, &mut status, 0, 0);
+    sys_wait4(child, Some(&mut status), 0, None);
     setmask(old);
     if r == SIGCHLD as i64
         && info.si_code == CLD_EXITED
@@ -556,7 +556,7 @@ fn test_trapped_info() {
     let r = wait_sig(bit(SIGCHLD), 10, &mut info);
     sys_kill(child, SIGKILL);
     let mut st = 0i32;
-    sys_wait4(child, &mut st, 0, 0);
+    sys_wait4(child, Some(&mut st), 0, None);
     // The kill's SIGCHLD, if any, is not this test's
     let mut rest = SigInfo::zeroed();
     wait_sig(bit(SIGCHLD), 0, &mut rest);
@@ -610,7 +610,7 @@ fn test_sigchld_at_reap() {
             }
             sys_kill(child, SIGKILL);
             let mut st = 0i32;
-            sys_wait4(child, &mut st, 0, 0);
+            sys_wait4(child, Some(&mut st), 0, None);
             if wait_sig(bit(SIGCHLD), 0, &mut info) != SIGCHLD as i64 {
                 missed[traced as usize] += 1;
             }
@@ -708,7 +708,7 @@ fn test_ignore_flush_no_leader() {
         sys_exit(0);
     }
     let mut st = 0i32;
-    sys_wait4(child, &mut st, 0, 0);
+    sys_wait4(child, Some(&mut st), 0, None);
     if st == 0 {
         pass(b"SIGQUEUE_IGN_FLUSH_NO_LEADER");
     } else {
@@ -741,7 +741,7 @@ extern "C" fn group_waiter(_: u64) -> ! {
             tv_sec: 0,
             tv_nsec: 10_000_000,
         };
-        hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+        hk_syscall::sys_nanosleep(&ts, None);
     }
     sys_exit(0)
 }
@@ -783,7 +783,7 @@ fn test_group_thread() {
         hk_syscall::sys_exit_group(if ok { 0 } else { 1 });
     }
     let mut st = 0i32;
-    sys_wait4(child, &mut st, 0, 0);
+    sys_wait4(child, Some(&mut st), 0, None);
     if st == 0 {
         pass(b"SIGQUEUE_GROUP_THREAD");
     } else {
@@ -800,7 +800,7 @@ fn ts(sec: i64, nsec: i64) -> hk_syscall::Timespec {
 
 fn sleep_ms(ms: i64) {
     let t = ts(ms / 1000, (ms % 1000) * 1_000_000);
-    hk_syscall::sys_nanosleep(&t, core::ptr::null_mut());
+    hk_syscall::sys_nanosleep(&t, None);
 }
 
 /// timer_create on CLOCK_MONOTONIC signalling `sig` with `value` (as
@@ -814,7 +814,7 @@ fn timer(sig: u32, value: i32, notify: i32, tid: i32) -> i32 {
         ..SigEvent::default()
     };
     let mut id = -1i32;
-    let r = hk_syscall::sys_timer_create(1, &sev, &mut id);
+    let r = hk_syscall::sys_timer_create(1, Some(&sev), &mut id);
     if r < 0 { r as i32 } else { id }
 }
 
@@ -823,7 +823,7 @@ fn arm(id: i32, value_ms: i64, interval_ms: i64) {
         it_interval: ts(0, interval_ms * 1_000_000),
         it_value: ts(0, value_ms * 1_000_000),
     };
-    hk_syscall::sys_timer_settime(id, 0, &spec, core::ptr::null_mut());
+    hk_syscall::sys_timer_settime(id, 0, &spec, None);
 }
 
 /// si_tid (offset 16) and si_overrun (20) of a timer's siginfo
@@ -999,7 +999,7 @@ fn sigcont_pipe() -> [i32; 2] {
     const F_SETSIG: i32 = 10;
     const O_ASYNC: u64 = 0o20000;
     let mut p = [-1i32; 2];
-    hk_syscall::sys_pipe2(p.as_mut_ptr(), 0);
+    hk_syscall::sys_pipe2(&mut p, 0);
     hk_syscall::sys_fcntl(p[0], F_SETOWN, sys_getpid() as u64);
     hk_syscall::sys_fcntl(p[0], F_SETSIG, 18);
     hk_syscall::sys_fcntl(p[0], F_SETFL, O_ASYNC);
@@ -1069,7 +1069,7 @@ fn test_itimer_real() {
         it_interval: tv(10_000),
         it_value: tv(10_000),
     };
-    hk_syscall::sys_setitimer(0, &it, core::ptr::null_mut());
+    hk_syscall::sys_setitimer(0, Some(&it), None);
     let mut a = SigInfo::zeroed();
     let ra = wait_sig(bit(SIGALRM), 2, &mut a);
     let mut b = SigInfo::zeroed();
@@ -1078,7 +1078,7 @@ fn test_itimer_real() {
         it_interval: tv(0),
         it_value: tv(0),
     };
-    hk_syscall::sys_setitimer(0, &off, core::ptr::null_mut());
+    hk_syscall::sys_setitimer(0, Some(&off), None);
     let mut c = SigInfo::zeroed();
     wait_sig(bit(SIGALRM), 0, &mut c);
     setmask(old);
@@ -1102,7 +1102,7 @@ fn child_exits_wait() -> (i64, i64) {
         sys_exit(3);
     }
     let mut st = 0i32;
-    (c, sys_wait4(c, &mut st, 0, 0))
+    (c, sys_wait4(c, Some(&mut st), 0, None))
 }
 
 /// SIGCHLD ignored: the child is gone without a zombie (ECHILD); with
@@ -1155,7 +1155,7 @@ fn test_autoreap() {
 fn test_pdeath() {
     const PR_SET_PDEATHSIG: i32 = 1;
     let mut fds = [0i32; 2];
-    hk_syscall::sys_pipe(fds.as_mut_ptr());
+    hk_syscall::sys_pipe(&mut fds);
     let old = block(bit(SIGUSR1));
     let a = sys_fork();
     if a == 0 {
@@ -1177,12 +1177,12 @@ fn test_pdeath() {
         sys_exit(0);
     }
     let mut st = 0i32;
-    sys_wait4(a, &mut st, 0, 0);
+    sys_wait4(a, Some(&mut st), 0, None);
     let mut buf = [0u8; 4];
     hk_syscall::sys_read(fds[0] as u64, &mut buf);
     let b = i64::from(u32::from_ne_bytes(buf));
     let mut sb = -1i32;
-    let w = sys_wait4(b, &mut sb, 0, 0);
+    let w = sys_wait4(b, Some(&mut sb), 0, None);
     sys_close(fds[0] as u64);
     sys_close(fds[1] as u64);
     setmask(old);
@@ -1231,7 +1231,7 @@ fn test_no_restorer() {
         sys_exit(if ok { 0 } else { 1 });
     }
     let mut st = 0i32;
-    sys_wait4(c, &mut st, 0, 0);
+    sys_wait4(c, Some(&mut st), 0, None);
     if st == 0 {
         pass(b"SIGQUEUE_NO_RESTORER");
     } else {
@@ -1278,7 +1278,7 @@ fn test_timer_gone() {
         hk_syscall::sys_exit_group(if ok { 0 } else { 1 });
     }
     let mut st = 0i32;
-    sys_wait4(c, &mut st, 0, 0);
+    sys_wait4(c, Some(&mut st), 0, None);
     if st == 0 {
         pass(b"SIGQUEUE_TIMER_GONE");
     } else {
@@ -1309,7 +1309,7 @@ fn test_exit_signal_exec() {
         sys_exit(99);
     }
     let mut st = 0i32;
-    sys_wait4(p, &mut st, 0, 0);
+    sys_wait4(p, Some(&mut st), 0, None);
     let got = (st >> 8) & 0xff;
     if st & 0x7f == 0 && got == SIGCHLD as i32 {
         pass(b"SIGQUEUE_EXIT_SIGNAL_EXEC");
@@ -1323,7 +1323,7 @@ fn test_exit_signal_exec() {
 fn test_exit_signal_reparent() {
     let old = block(bit(SIGCHLD) | bit(SIGUSR1));
     let mut fds = [0i32; 2];
-    hk_syscall::sys_pipe(fds.as_mut_ptr());
+    hk_syscall::sys_pipe(&mut fds);
     let p = sys_fork();
     if p == 0 {
         let c = usr1_child(300);
@@ -1332,7 +1332,7 @@ fn test_exit_signal_reparent() {
         sys_exit(0);
     }
     let mut st = 0i32;
-    sys_wait4(p, &mut st, 0, 0);
+    sys_wait4(p, Some(&mut st), 0, None);
     let mut buf = [0u8; 4];
     hk_syscall::sys_read(fds[0] as u64, &mut buf);
     let c = i64::from(u32::from_ne_bytes(buf));
@@ -1347,7 +1347,7 @@ fn test_exit_signal_reparent() {
         }
     }
     let mut sc = 0i32;
-    sys_wait4(c, &mut sc, 0x4000_0000, 0);
+    sys_wait4(c, Some(&mut sc), 0x4000_0000, None);
     let mut rest = SigInfo::zeroed();
     while wait_sig(bit(SIGCHLD) | bit(SIGUSR1), 0, &mut rest) > 0 {}
     sys_close(fds[0] as u64);
@@ -1384,7 +1384,7 @@ fn test_exit_signal_traced() {
         hk_syscall::sys_exit_group(exit_signal_traced() as u64);
     }
     let mut st = 0i32;
-    sys_wait4(s, &mut st, 0, 0);
+    sys_wait4(s, Some(&mut st), 0, None);
     if st == 0 {
         pass(b"SIGQUEUE_EXIT_SIGNAL_TRACED");
     } else {
@@ -1400,8 +1400,8 @@ fn exit_signal_traced() -> i32 {
     block(bit(SIGCHLD) | bit(SIGUSR1));
     let mut seized = [0i32; 2];
     let mut go = [0i32; 2];
-    hk_syscall::sys_pipe2(seized.as_mut_ptr(), 0);
-    hk_syscall::sys_pipe2(go.as_mut_ptr(), 0);
+    hk_syscall::sys_pipe2(&mut seized, 0);
+    hk_syscall::sys_pipe2(&mut go, 0);
     let c = hk_syscall::sys_clone(SIGUSR1 as u64, 0, 0, 0, 0);
     if c == 0 {
         let mut b = [0u8; 1];
@@ -1429,7 +1429,7 @@ fn exit_signal_traced() -> i32 {
     let mut i2 = SigInfo::zeroed();
     let second = wait_sig(bit(SIGCHLD) | bit(SIGUSR1), 5, &mut i2);
     let mut st = 0i32;
-    let r = sys_wait4(c, &mut st, WALL, 0);
+    let r = sys_wait4(c, Some(&mut st), WALL, None);
     if first != SIGCHLD as i64 || i.si_pid as i64 != c {
         return (2 << 6) | (first as i32 & 0x3f);
     }
@@ -1482,7 +1482,7 @@ fn test_ptrace_siginfo() {
         });
     }
     let mut st = 0i32;
-    sys_wait4(c, &mut st, 0, 0);
+    sys_wait4(c, Some(&mut st), 0, None);
     let stopped = st & 0xff == 0x7f && (st >> 8) & 0xff == SIGUSR1 as i32;
     let mut info = SigInfo::zeroed();
     let g = sys_ptrace(PTRACE_GETSIGINFO, c, 0, &mut info as *mut SigInfo as u64);
@@ -1504,7 +1504,7 @@ fn test_ptrace_siginfo() {
     let s = sys_ptrace(PTRACE_SETSIGINFO, c, 0, &info as *const SigInfo as u64);
     sys_ptrace(PTRACE_CONT, c, 0, SIGUSR1 as u64);
     let mut st2 = 0i32;
-    sys_wait4(c, &mut st2, 0, 0);
+    sys_wait4(c, Some(&mut st2), 0, None);
     if stopped && got && peeked && s == 0 && st2 == 0 {
         pass(b"SIGQUEUE_PTRACE_SIGINFO");
     } else {
@@ -1561,13 +1561,13 @@ fn test_exec_signals() {
             },
         };
         block(bit(14));
-        hk_syscall::sys_setitimer(0, &it, core::ptr::null_mut());
+        hk_syscall::sys_setitimer(0, Some(&it), None);
         let argv = [c"boot_tester2", c"sigexec"];
         hk_syscall::sys_execve(c"/bin/boot_tester2", &argv, &[]);
         sys_exit(99);
     }
     let mut st = 0i32;
-    sys_wait4(c, &mut st, 0, 0);
+    sys_wait4(c, Some(&mut st), 0, None);
     if st == 0 {
         pass(b"SIGQUEUE_EXEC");
     } else {
@@ -1631,7 +1631,7 @@ fn test_exec_shared_sighand() {
     );
     let mut st = -1i32;
     if c > 0 {
-        sys_wait4(c, &mut st, 0, 0);
+        sys_wait4(c, Some(&mut st), 0, None);
     }
     sys_rt_sigaction(SIGUSR1, old.as_ptr() as u64, 0, 8);
     if c > 0 && st == 0 && now[0] == act[0] {
@@ -1680,9 +1680,9 @@ fn test_reparent_traced_zombie() {
         let mut up = [0i32; 2];
         let mut go = [0i32; 2];
         let mut cgo = [0i32; 2];
-        hk_syscall::sys_pipe2(up.as_mut_ptr(), 0);
-        hk_syscall::sys_pipe2(go.as_mut_ptr(), 0);
-        hk_syscall::sys_pipe2(cgo.as_mut_ptr(), 0);
+        hk_syscall::sys_pipe2(&mut up, 0);
+        hk_syscall::sys_pipe2(&mut go, 0);
+        hk_syscall::sys_pipe2(&mut cgo, 0);
         let c = sys_fork();
         if c == 0 {
             let g = sys_fork();
@@ -1714,18 +1714,18 @@ fn test_reparent_traced_zombie() {
         wait_sig(bit(SIGCHLD), 1, &mut i);
         hk_syscall::sys_write(cgo[1] as u64, b"x");
         let mut st = 0i32;
-        sys_wait4(c, &mut st, 0, 0);
+        sys_wait4(c, Some(&mut st), 0, None);
         let mut i = SigInfo::zeroed();
         let r = wait_sig(bit(SIGCHLD), 1, &mut i);
         if r != SIGCHLD as i64 || i.si_pid as i64 != c {
             hk_syscall::sys_exit_group(3);
         }
-        let r = sys_wait4(g, &mut st, WNOHANG | WALL, 0);
+        let r = sys_wait4(g, Some(&mut st), WNOHANG | WALL, None);
         let code = if r == g && st == 5 << 8 { 0 } else { 4 };
         hk_syscall::sys_exit_group(code);
     }
     let mut st = 0i32;
-    sys_wait4(s, &mut st, 0, 0);
+    sys_wait4(s, Some(&mut st), 0, None);
     if st == 0 {
         pass(b"SIGQUEUE_REPARENT_TRACED_ZOMBIE");
     } else {

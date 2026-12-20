@@ -116,7 +116,7 @@ fn sleep_ms(ms: u64) {
         tv_sec: (ms / 1000) as i64,
         tv_nsec: ((ms % 1000) * 1_000_000) as i64,
     };
-    sys_nanosleep(&req, core::ptr::null_mut());
+    sys_nanosleep(&req, None);
 }
 
 /// Handler bookkeeping (per process: each forked child has its own copy)
@@ -153,7 +153,7 @@ fn reap_within(pid: i64, ms: u64) -> Option<i32> {
     let start = now_ms();
     loop {
         let mut status: i32 = 0;
-        let r = sys_wait4(pid, &mut status, WNOHANG, 0);
+        let r = sys_wait4(pid, Some(&mut status), WNOHANG, None);
         if r == pid {
             return Some(status);
         }
@@ -229,14 +229,14 @@ fn test_nanosleep_timeout() {
         tv_nsec: 300_000_000,
     };
     let t0 = now_ms();
-    let r = sys_nanosleep(&req, core::ptr::null_mut());
+    let r = sys_nanosleep(&req, None);
     check_elapsed(b"TIMING_NANOSLEEP_300MS", r, 0, now_ms() - t0);
 }
 
 /// poll() on a pipe that never becomes readable times out after ~300 ms
 fn test_poll_pipe_timeout() {
     let mut fds = [0i32; 2];
-    if sys_pipe(fds.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut fds) != 0 {
         println(b"TIMING_POLL_PIPE_300MS:FAIL pipe");
         return;
     }
@@ -260,7 +260,7 @@ fn test_poll_pipe_timeout() {
 /// SA_RESTART): read returns -EINTR after the handler ran.
 fn test_pipe_read_eintr() {
     let mut fds = [0i32; 2];
-    if sys_pipe(fds.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut fds) != 0 {
         println(b"SIGNAL_PIPE_READ_EINTR:FAIL pipe");
         return;
     }
@@ -310,7 +310,7 @@ fn test_pipe_read_eintr() {
 /// the read restarts and returns the data written ~300 ms later.
 fn test_pipe_read_restart() {
     let mut fds = [0i32; 2];
-    if sys_pipe(fds.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut fds) != 0 {
         println(b"SIGNAL_PIPE_READ_SA_RESTART:FAIL pipe");
         return;
     }
@@ -437,7 +437,7 @@ fn test_waitid_cld_killed() {
     let mut got = false;
     while now_ms() - start < 3000 {
         info = SigInfo::zeroed();
-        let r = sys_waitid(P_PID, pid as u64, &mut info, WEXITED | WNOHANG, 0);
+        let r = sys_waitid(P_PID, pid as u64, Some(&mut info), WEXITED | WNOHANG, None);
         if r == 0 && info.si_pid as i64 == pid {
             got = true;
             break;
@@ -477,7 +477,7 @@ fn test_pipe_wake_stress() {
     let mut to_parent = [[0i32; 2]; PIPE_CHILDREN];
     let mut pids = [0i64; PIPE_CHILDREN];
     for k in 0..PIPE_CHILDREN {
-        if sys_pipe(to_child[k].as_mut_ptr()) != 0 || sys_pipe(to_parent[k].as_mut_ptr()) != 0 {
+        if sys_pipe(&mut to_child[k]) != 0 || sys_pipe(&mut to_parent[k]) != 0 {
             println(b"WAKE_STRESS_PIPE:FAIL pipe");
             return;
         }
@@ -765,7 +765,7 @@ fn test_user_fault_kills() {
 fn test_kernel_pointer_efault() {
     const KADDR: u64 = crate::mm::layout::KERNEL_ADDR;
     let mut fds = [0i32; 2];
-    if sys_pipe(fds.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut fds) != 0 {
         println(b"UACCESS_KERNEL_PTR_EFAULT:FAIL pipe");
         return;
     }
@@ -814,7 +814,7 @@ fn test_timerfd_huge_values() {
             tv_nsec: 1_000_000,
         },
     };
-    let r_set = sys_timerfd_settime(fd, 0, &spec, core::ptr::null_mut());
+    let r_set = sys_timerfd_settime(fd, 0, &spec, None);
     sleep_ms(50);
     let r1 = read_count(&mut count);
     let n1 = u64::from_ne_bytes(count);
@@ -846,7 +846,7 @@ fn test_timerfd_huge_values() {
             tv_nsec: 0,
         },
     };
-    let r_set = sys_timerfd_settime(fd, 0, &spec, core::ptr::null_mut());
+    let r_set = sys_timerfd_settime(fd, 0, &spec, None);
     sleep_ms(20);
     let r = read_count(&mut count);
     print(b"TIMERFD_HUGE_VALUE");
@@ -871,7 +871,7 @@ fn test_timerfd_huge_values() {
             tv_nsec: 0,
         },
     };
-    let r = sys_timerfd_settime(fd, 0, &spec, core::ptr::null_mut());
+    let r = sys_timerfd_settime(fd, 0, &spec, None);
     print(b"TIMERFD_NEGATIVE_EINVAL");
     if r == -22 {
         println(b":OK");
@@ -890,7 +890,7 @@ fn test_posix_timer_huge_values() {
     };
     let sev = SigEvent::none();
     let mut id: i32 = 0;
-    if sys_timer_create(CLOCK_MONOTONIC, &sev, &mut id) != 0 {
+    if sys_timer_create(CLOCK_MONOTONIC, Some(&sev), &mut id) != 0 {
         println(b"POSIX_TIMER_HUGE_INTERVAL:FAIL timer_create");
         return;
     }
@@ -904,7 +904,7 @@ fn test_posix_timer_huge_values() {
             tv_nsec: 1_000_000,
         },
     };
-    let r_set = sys_timer_settime(id, 0, &spec, core::ptr::null_mut());
+    let r_set = sys_timer_settime(id, 0, &spec, None);
     sleep_ms(50);
     let mut cur = ITimerSpec {
         it_interval: Timespec {
@@ -927,7 +927,7 @@ fn test_posix_timer_huge_values() {
             tv_nsec: 0,
         },
     };
-    let r_neg = sys_timer_settime(id, 0, &bad, core::ptr::null_mut());
+    let r_neg = sys_timer_settime(id, 0, &bad, None);
     sys_timer_delete(id);
     print(b"POSIX_TIMER_HUGE_INTERVAL");
     if r_set == 0 && r_get == 0 && r_neg == -22 {
@@ -969,7 +969,7 @@ fn write_wake_fd() {
 fn test_epoll_block() {
     const N: &[u8] = b"TIMING_EPOLL_BLOCK";
     let mut p = [0i32; 2];
-    sys_pipe(p.as_mut_ptr());
+    sys_pipe(&mut p);
     let ep = sys_epoll_create1(0) as i32;
     let ev = EpollEvent::new(EPOLLIN, 7);
     sys_epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev);

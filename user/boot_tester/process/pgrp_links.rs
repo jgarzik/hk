@@ -71,7 +71,7 @@ pub fn run_tests() {
         sys_exit(child() as u64);
     }
     let mut st = 0i32;
-    let r = sys_wait4(pid, &mut st, 0, 0);
+    let r = sys_wait4(pid, Some(&mut st), 0, None);
     let fails = if r == pid && st & 0x7f == 0 {
         (st >> 8) & 0xff
     } else {
@@ -133,7 +133,7 @@ fn catch_usr1() -> bool {
 /// The forked child: the failed checks as a bit mask
 fn child() -> u32 {
     let mut wake = [0i32; 2];
-    if !catch_usr1() || sys_pipe2(wake.as_mut_ptr(), 0) != 0 {
+    if !catch_usr1() || sys_pipe2(&mut wake, 0) != 0 {
         return 0xff;
     }
     WAKE_FD.store(wake[0] as i64, Ordering::SeqCst);
@@ -202,7 +202,7 @@ fn kill_once(me: i64) -> bool {
 fn setsid_eperm(me: i64) -> bool {
     let mut hold = [0i32; 2];
     let mut ready = [0i32; 2];
-    if sys_pipe2(hold.as_mut_ptr(), 0) != 0 || sys_pipe2(ready.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut hold, 0) != 0 || sys_pipe2(&mut ready, 0) != 0 {
         return false;
     }
     // Y stays in group `me` until `hold` closes
@@ -232,8 +232,8 @@ fn setsid_eperm(me: i64) -> bool {
         sys_close(fd as u64);
     }
     let mut st = 0;
-    sys_wait4(y, &mut st, 0, 0);
-    sys_wait4(z, &mut st, 0, 0);
+    sys_wait4(y, Some(&mut st), 0, None);
+    sys_wait4(z, Some(&mut st), 0, None);
     moved && eperm == EPERM && sys_setsid() == me && sys_setsid() == EPERM
 }
 

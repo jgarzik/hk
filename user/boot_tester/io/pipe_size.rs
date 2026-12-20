@@ -46,7 +46,7 @@ pub fn run_tests() {
 /// Run `f` on a fresh nonblocking pipe, closed after it
 fn with_pipe(f: fn(i32, i32) -> R) -> R {
     let mut fds = [0i32; 2];
-    let r = sys_pipe2(fds.as_mut_ptr(), O_NONBLOCK);
+    let r = sys_pipe2(&mut fds, O_NONBLOCK);
     check(b"pipe2", r == 0, r)?;
     let r = f(fds[0], fds[1]);
     sys_close(fds[0] as u64);
@@ -146,7 +146,7 @@ fn max_steps() -> R {
         sys_exit(unprivileged() as u64);
     }
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     check(b"unprivileged", ws == 0, i64::from(ws >> 8))
 }
 
@@ -158,15 +158,15 @@ fn unprivileged() -> u8 {
         pid: 0,
     };
     let mut d = [CapUserData::default(); 2];
-    if sys_capget(&mut h, d.as_mut_ptr()) != 0 {
+    if sys_capget(&mut h, Some(&mut d)) != 0 {
         return 1;
     }
     d[0].effective &= !(1 << CAP_SYS_RESOURCE);
-    if sys_capset(&h, d.as_ptr()) != 0 {
+    if sys_capset(&h, &d) != 0 {
         return 2;
     }
     let mut fds = [0i32; 2];
-    if sys_pipe2(fds.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut fds, 0) != 0 {
         return 3;
     }
     if set(fds[1], 2 << 20) != EPERM {
@@ -191,7 +191,7 @@ fn user_pages() -> R {
         sys_exit(limited() as u64);
     }
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     write_file(SOFT, b"16384\n");
     write_file(HARD, b"0\n");
     check(b"limited user", ws == 0, i64::from(ws >> 8))
@@ -209,7 +209,7 @@ fn limited() -> u8 {
         return 1;
     }
     let mut p = [[0i32; 2]; 3];
-    if sys_pipe2(p[0].as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut p[0], 0) != 0 {
         return 2;
     }
     if get(p[0][0]) != 8192 {
@@ -222,10 +222,10 @@ fn limited() -> u8 {
         return 5;
     }
     // 1 + 2 slots: within the hard limit; then 5 is past it
-    if sys_pipe2(p[1].as_mut_ptr(), 0) != 0 || get(p[1][0]) != 8192 {
+    if sys_pipe2(&mut p[1], 0) != 0 || get(p[1][0]) != 8192 {
         return 6;
     }
-    if sys_pipe2(p[2].as_mut_ptr(), 0) != ENFILE {
+    if sys_pipe2(&mut p[2], 0) != ENFILE {
         return 7;
     }
     0

@@ -55,7 +55,7 @@ pub(crate) fn reap(pids: &[i64]) -> (bool, i32) {
                 continue;
             }
             let mut st = 0i32;
-            if sys_wait4(p, &mut st, WNOHANG, 0) == p {
+            if sys_wait4(p, Some(&mut st), WNOHANG, None) == p {
                 done[i] = true;
                 left -= 1;
                 if st != 0 && worst == 0 {
@@ -69,7 +69,7 @@ pub(crate) fn reap(pids: &[i64]) -> (bool, i32) {
         if !done[i] {
             sys_kill(p, SIGKILL);
             let mut st = 0i32;
-            sys_wait4(p, &mut st, 0, 0);
+            sys_wait4(p, Some(&mut st), 0, None);
         }
     }
     (left == 0, worst)
@@ -292,7 +292,7 @@ fn test_trunc_race() {
     set_timeo(s, 2000);
     // Each reader's byte count comes back through a pipe
     let mut p = [-1i32; 2];
-    sys_pipe(p.as_mut_ptr());
+    sys_pipe(&mut p);
     let mut pids = [0i64; 3];
     for (k, pid) in pids.iter_mut().enumerate() {
         *pid = sys_fork();

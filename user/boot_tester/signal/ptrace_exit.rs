@@ -82,7 +82,7 @@ fn exit_keeps(waited: bool) -> i32 {
         sys_exit_group(stop_and_leave(c, waited) as u64);
     }
     let mut st = 0i32;
-    sys_wait4(r, &mut st, WALL, 0);
+    sys_wait4(r, Some(&mut st), WALL, None);
     let res = if st != 0 {
         10 + (st >> 8)
     } else {
@@ -111,7 +111,8 @@ fn stop_and_leave(c: i64, waited: bool) -> i32 {
     }
     if waited {
         let mut st = 0i32;
-        let ok = sys_wait4(c, &mut st, WALL, 0) == c && st == ((SIGUSR1 as i32) << 8) | 0x7f;
+        let ok =
+            sys_wait4(c, Some(&mut st), WALL, None) == c && st == ((SIGUSR1 as i32) << 8) | 0x7f;
         return if ok { 0 } else { 2 };
     }
     for _ in 0..500 {
@@ -159,7 +160,7 @@ fn exitkill() -> i32 {
     }
     let c = get(up[0]);
     let mut st = 0i32;
-    sys_wait4(h, &mut st, 0, 0);
+    sys_wait4(h, Some(&mut st), 0, None);
     close(&[up]);
     if c <= 0 {
         // -1: no word came; else the seize failed for child -c
@@ -197,7 +198,7 @@ extern "C" fn read_exit5(fd: u64) -> ! {
 
 fn pipe() -> [i32; 2] {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     p
 }
 
@@ -300,7 +301,7 @@ fn reap_within(pid: i64, flags: i32) -> (i64, i32) {
     let mut st = 0i32;
     let mut r = 0;
     for _ in 0..500 {
-        r = sys_wait4(pid, &mut st, WNOHANG | flags, 0);
+        r = sys_wait4(pid, Some(&mut st), WNOHANG | flags, None);
         if r != 0 {
             break;
         }
@@ -315,7 +316,7 @@ fn kill_reap(pid: i64) {
     sys_kill(pid, SIGKILL);
     let mut st = 0i32;
     for _ in 0..100 {
-        if sys_wait4(-1, &mut st, WNOHANG | WALL, 0) < 0 {
+        if sys_wait4(-1, Some(&mut st), WNOHANG | WALL, None) < 0 {
             break;
         }
         sleep_ms(10);
@@ -337,7 +338,7 @@ fn in_child(name: &[u8], f: fn() -> i32) {
         sys_exit_group(f() as u64);
     }
     let mut st = 0i32;
-    sys_wait4(s, &mut st, 0, 0);
+    sys_wait4(s, Some(&mut st), 0, None);
     verdict(name, st == 0, (st >> 8) as i64);
 }
 
@@ -392,10 +393,10 @@ fn reap_steps(c: i64, t: i64, a: [i32; 2], b: [i32; 2]) -> i32 {
         return 3;
     }
     // Its leader waits for its release
-    if sys_wait4(c, &mut st, WNOHANG, 0) != 0 {
+    if sys_wait4(c, Some(&mut st), WNOHANG, None) != 0 {
         return 4;
     }
-    if sys_wait4(t, &mut st, WNOHANG, 0) != t || st != 5 << 8 {
+    if sys_wait4(t, Some(&mut st), WNOHANG, None) != t || st != 5 << 8 {
         return 5;
     }
     // The release tells the leader's parent, which reaps it
@@ -404,7 +405,7 @@ fn reap_steps(c: i64, t: i64, a: [i32; 2], b: [i32; 2]) -> i32 {
     }
     // The group's status: its last thread's (Linux
     // synchronize_group_exit)
-    if sys_wait4(c, &mut st, WNOHANG, 0) != c || st != 5 << 8 {
+    if sys_wait4(c, Some(&mut st), WNOHANG, None) != c || st != 5 << 8 {
         return 7;
     }
     0
@@ -429,12 +430,12 @@ fn tracer_exits() -> i32 {
     let (c, t) = (get(ids[0]), get(ids[0]));
     close(&[a, b, up, ids]);
     let mut st = 0i32;
-    sys_wait4(r, &mut st, WALL, 0);
+    sys_wait4(r, Some(&mut st), WALL, None);
     let res = if st != 0 {
         10 + (st >> 8)
     } else if !chld_from(c) {
         20
-    } else if sys_wait4(c, &mut st, WNOHANG, 0) != c || st != 3 << 8 {
+    } else if sys_wait4(c, Some(&mut st), WNOHANG, None) != c || st != 3 << 8 {
         21
     } else if sys_tgkill(c, t, 0) != ESRCH {
         22
@@ -490,7 +491,7 @@ fn hidden_until(exits: bool) -> i32 {
         kill_reap(c);
         sys_kill(r, SIGKILL);
     }
-    sys_wait4(r, &mut st, WALL, 0);
+    sys_wait4(r, Some(&mut st), WALL, None);
     close(&[gc, cmd, up]);
     match (res, st) {
         (0, 0) => 0,
@@ -510,7 +511,7 @@ fn hidden_steps(c: i64, gc: [i32; 2], cmd: [i32; 2], up: [i32; 2]) -> i32 {
     }
     // The tracer's zombie: no notice here, and not reapable yet
     sleep_ms(20);
-    if sys_wait4(c, &mut st, WNOHANG, 0) != 0 {
+    if sys_wait4(c, Some(&mut st), WNOHANG, None) != 0 {
         return 3;
     }
     if chld_pending(c) {
@@ -520,7 +521,7 @@ fn hidden_steps(c: i64, gc: [i32; 2], cmd: [i32; 2], up: [i32; 2]) -> i32 {
     if !chld_from(c) {
         return 5;
     }
-    if sys_wait4(c, &mut st, WNOHANG, 0) != c || st != 7 << 8 {
+    if sys_wait4(c, Some(&mut st), WNOHANG, None) != c || st != 7 << 8 {
         return 6;
     }
     0
@@ -568,14 +569,20 @@ fn exit_ignored_zombie() -> i32 {
         }
         // Its zombie, left in place (a tracee's exit is not autoreaped)
         let mut info = SigInfo::zeroed();
-        let r = sys_waitid(P_PID, child as u64, &mut info, WEXITED | WNOWAIT, 0);
+        let r = sys_waitid(
+            P_PID,
+            child as u64,
+            Some(&mut info),
+            WEXITED | WNOWAIT,
+            None,
+        );
         sys_exit(if r == 0 { 0 } else { 1 });
     }
     let mut st = 0i32;
-    if sys_wait4(tracer, &mut st, 0, 0) != tracer || st != 0 {
+    if sys_wait4(tracer, Some(&mut st), 0, None) != tracer || st != 0 {
         return 2;
     }
-    match sys_wait4(-1, &mut st, 0, 0) {
+    match sys_wait4(-1, Some(&mut st), 0, None) {
         ECHILD => 0,
         _ => 3,
     }

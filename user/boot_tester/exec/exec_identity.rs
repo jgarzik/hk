@@ -118,7 +118,7 @@ fn probe_exec(prog: &CStr) -> ! {
     sys_setresgid(UID, UID, UID);
     sys_setresuid(UID, UID, UID);
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     let pid = sys_fork();
     if pid == 0 {
         sys_dup3(p[1], 3, 0);
@@ -143,7 +143,7 @@ fn probe_exec(prog: &CStr) -> ! {
     }
     sys_kill(pid, SIGKILL);
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let code = match (r == 1, maps, environ, at == 0) {
         (true, true, true, true) => 0,
         (true, false, false, false) => 1,
@@ -173,7 +173,7 @@ fn in_child(f: fn() -> !) -> i32 {
         f();
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     st
 }
 
@@ -195,7 +195,7 @@ fn comm_fork() -> ! {
         sys_exit(if ok { 0 } else { 1 });
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     sys_exit(((st >> 8) & 0xff) as u64);
 }
 
@@ -207,7 +207,7 @@ fn dumpable_fork() -> ! {
         sys_exit(sys_prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) as u64);
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     sys_exit(((st >> 8) & 0xff) as u64);
 }
 

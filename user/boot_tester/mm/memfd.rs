@@ -126,7 +126,7 @@ fn create() {
         sys_exit(code);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"owner", i64::from((st >> 8) & 0xff), 0);
     // No hugetlbfs in hk (Linux hugetlb_file_setup without it: ENOSYS)
     if !crate::helpers::host_mode() {
@@ -295,11 +295,11 @@ fn noexec_sysctl() {
             sys_exit(code);
         }
         let mut st = 0i32;
-        sys_wait4(c, &mut st, 0, 0);
+        sys_wait4(c, Some(&mut st), 0, None);
         sys_exit(((st >> 8) & 0xff) as u64);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"child", i64::from((st >> 8) & 0xff), 0);
     let n = read_file(c"/proc/sys/vm/memfd_noexec", &mut b);
     t.ok(b"boot ns", n == 2 && &b[..2] == b"0\n", n);

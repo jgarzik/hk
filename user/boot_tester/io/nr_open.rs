@@ -23,7 +23,6 @@
 use crate::harness::report_step;
 use crate::proc::sysctl::{read_file, write_file};
 use core::ffi::CStr;
-use core::ptr;
 use hk_syscall::{
     O_RDONLY, RLIM_INFINITY, RLIMIT_NOFILE, RLimit, sys_close, sys_dup3, sys_exit, sys_fcntl,
     sys_fork, sys_getrlimit, sys_open, sys_prlimit64, sys_setrlimit, sys_wait4,
@@ -81,7 +80,7 @@ fn default() -> i64 {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    if sys_prlimit64(1, RLIMIT_NOFILE, ptr::null(), &mut r) != 0 {
+    if sys_prlimit64(1, RLIMIT_NOFILE, None, Some(&mut r)) != 0 {
         return 2;
     }
     if r.rlim_cur != 1024 || r.rlim_max != 4096 {
@@ -122,7 +121,7 @@ fn rlimit() -> i64 {
         1
     } else if set_nofile(1024, RLIM_INFINITY) != EPERM {
         2
-    } else if sys_prlimit64(0, RLIMIT_NOFILE, &over, ptr::null_mut()) != EPERM {
+    } else if sys_prlimit64(0, RLIMIT_NOFILE, Some(&over), None) != EPERM {
         3
     } else if set_nofile(DEFAULT, DEFAULT) != 0 {
         4
@@ -227,7 +226,7 @@ fn in_child(check: fn() -> i32) -> i32 {
         sys_exit(check() as u64);
     }
     let mut st = 0;
-    if pid < 0 || sys_wait4(pid, &mut st, 0, 0) != pid || st & 0x7f != 0 {
+    if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid || st & 0x7f != 0 {
         return -1;
     }
     (st >> 8) & 0xff

@@ -56,7 +56,7 @@ fn test_signalfd_fork() {
         sys_exit(if n == 128 && signo == SIGUSR1 { 0 } else { 1 });
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let mut info = [0u8; 128];
     let mine = sys_read(fd as u64, &mut info);
     sys_close(fd as u64);

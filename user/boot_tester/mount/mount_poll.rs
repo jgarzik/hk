@@ -44,7 +44,7 @@ pub fn run_tests() {
 /// namespace and root the open took, not the task)
 fn reaped_child() -> i64 {
     let (mut go, mut ready) = ([0i32; 2], [0i32; 2]);
-    if sys_pipe(go.as_mut_ptr()) != 0 || sys_pipe(ready.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut go) != 0 || sys_pipe(&mut ready) != 0 {
         return 1;
     }
     // Made before the fork: the child mounts on it
@@ -67,7 +67,7 @@ fn reaped_child() -> i64 {
     let fd = sys_open(&p, O_RDONLY, 0) as i32;
     sys_write(go[1] as u64, b"g");
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     if fd < 0 {
         return 3;
     }
@@ -143,7 +143,7 @@ fn in_child(f: fn() -> i64) -> R {
     }
     check(b"fork", pid > 0, pid)?;
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     check(b"child step", ws == 0, i64::from(ws >> 8))
 }
 
@@ -226,7 +226,7 @@ fn other_ns_mounts() -> i64 {
         sys_exit(if ok { 0 } else { 1 });
     }
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     i64::from(ws)
 }
 
@@ -242,11 +242,11 @@ fn mount_wakes(fd: i32) -> i16 {
             tv_sec: 0,
             tv_nsec: 100_000_000,
         };
-        hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+        hk_syscall::sys_nanosleep(&ts, None);
         sys_exit(if tmpfs(DIR) == 0 { 0 } else { 1 });
     }
     let r = poll_for(fd, POLLPRI, 10_000);
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     if ws != 0 { -2 } else { r }
 }

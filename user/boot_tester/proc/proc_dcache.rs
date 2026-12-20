@@ -93,7 +93,7 @@ fn flush_detach() -> R {
     }
     check(b"fork", pid > 0, pid)?;
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     check(b"child step", ws == 0, i64::from(ws >> 8))
 }
 
@@ -131,7 +131,7 @@ fn flush_detach_child() -> u64 {
     let on = r == 0 && mounted(b" hkflushsrc ");
     sys_kill(pid, SIGKILL);
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     sys_close(w as u64);
     if !on {
         return 2;
@@ -161,7 +161,7 @@ fn proc_path(n: i64, rest: &[u8]) -> Path {
 /// A child that waits until its stdin pipe closes or it is killed
 fn waiting_child() -> (i64, i32) {
     let mut fds = [0i32; 2];
-    sys_pipe2(fds.as_mut_ptr(), 0);
+    sys_pipe2(&mut fds, 0);
     let pid = sys_fork();
     if pid == 0 {
         sys_close(fds[1] as u64);
@@ -181,7 +181,7 @@ fn pid_gone() -> R {
     let alive = stat(&dir).is_ok() && stat(&status).is_ok();
     sys_kill(pid, SIGKILL);
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     sys_close(w as u64);
     check(b"alive", alive, -1)?;
     check(b"dir gone", stat(&dir).err() == Some(ENOENT), -1)?;
@@ -198,7 +198,7 @@ fn open_reaped() -> R {
     let dir = sys_open(&proc_path(pid, b""), O_RDONLY | O_DIRECTORY, 0);
     sys_kill(pid, SIGKILL);
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     sys_close(w as u64);
     let mut buf = [0u8; 256];
     let r1 = sys_read(status as u64, &mut buf);
@@ -240,8 +240,8 @@ fn fd_closed() -> R {
 /// once it is not, checked afresh on every lookup
 fn owner_refresh() -> R {
     let (mut go, mut done) = ([0i32; 2], [0i32; 2]);
-    sys_pipe2(go.as_mut_ptr(), 0);
-    sys_pipe2(done.as_mut_ptr(), 0);
+    sys_pipe2(&mut go, 0);
+    sys_pipe2(&mut done, 0);
     let pid = sys_fork();
     if pid == 0 {
         let mut b = [0u8; 1];
@@ -264,7 +264,7 @@ fn owner_refresh() -> R {
     let after = stat(&env).map_or(-1, |s| s.st_uid as i64);
     sys_write(go[1] as u64, b"g");
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     for f in [go[0], go[1], done[0], done[1]] {
         sys_close(f as u64);
     }

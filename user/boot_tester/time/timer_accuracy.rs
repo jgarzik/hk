@@ -67,11 +67,11 @@ fn test_accuracy() {
     let mut t = T::new(b"TIMER_ACCURACY");
     let ns = |d: i64| {
         let r = ts(d);
-        sys_nanosleep(&r, core::ptr::null_mut());
+        sys_nanosleep(&r, None);
     };
     let abs = |d: i64| {
         let r = ts(clock_ns(CLOCK_MONOTONIC) + d);
-        sys_clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &r, core::ptr::null_mut());
+        sys_clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &r, None);
     };
     let ppoll = |d: i64| {
         let r = ts(d);
@@ -120,7 +120,7 @@ fn test_poll_subms() {
 /// A pipe with a byte ready to read
 fn ready_pipe() -> [i32; 2] {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     sys_write(p[1] as u64, b"x");
     p
 }
@@ -201,17 +201,12 @@ fn step_rt(delta: i64) -> i64 {
 /// `step` in the parent, then return that elapsed time (-1 on error)
 fn rt_sleeper(rel: i64, step: &dyn Fn() -> i64) -> i64 {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     let deadline = ts(clock_ns(CLOCK_REALTIME) + rel);
     let pid = sys_fork();
     if pid == 0 {
         let start = clock_ns(CLOCK_MONOTONIC);
-        let r = sys_clock_nanosleep(
-            CLOCK_REALTIME,
-            TIMER_ABSTIME,
-            &deadline,
-            core::ptr::null_mut(),
-        );
+        let r = sys_clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &deadline, None);
         let el = if r == 0 {
             (clock_ns(CLOCK_MONOTONIC) - start) / 1_000_000
         } else {
@@ -222,14 +217,14 @@ fn rt_sleeper(rel: i64, step: &dyn Fn() -> i64) -> i64 {
     }
     // Let the child block first
     let nap = ts(100_000_000);
-    sys_nanosleep(&nap, core::ptr::null_mut());
+    sys_nanosleep(&nap, None);
     if step() != 0 {
         return -2;
     }
     let mut el = -1i64;
     sys_read(p[0] as u64, &mut el);
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
     el

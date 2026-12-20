@@ -83,7 +83,7 @@ fn stops(c: i64, want: i32) -> bool {
 fn quiet(c: i64) -> bool {
     sleep_ms(50);
     let mut st = 0i32;
-    sys_wait4(c, &mut st, WNOHANG, 0) == 0
+    sys_wait4(c, Some(&mut st), WNOHANG, None) == 0
 }
 
 /// The stopped tracee's siginfo: (si_signo, si_code), or the error

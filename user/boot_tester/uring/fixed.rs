@@ -258,7 +258,7 @@ fn child(name: &[u8], f: fn() -> i64) {
         sys_exit(f() as u64);
     }
     let mut st = 0;
-    let w = sys_wait4(pid, &mut st, 0, 0);
+    let w = sys_wait4(pid, Some(&mut st), 0, None);
     let code = if pid < 0 || w != pid {
         -1
     } else {

@@ -539,7 +539,7 @@ fn owner() {
         hk_syscall::sys_exit(code);
     }
     let mut st = 0i32;
-    hk_syscall::sys_wait4(pid, &mut st, 0, 0);
+    hk_syscall::sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"child", i64::from((st >> 8) & 0xff), 0);
     t.done();
 }

@@ -188,7 +188,7 @@ fn test_getown_unset() {
 fn test_setown_session_pid() {
     const NAME: &[u8] = b"FCNTL_OWNER_SESSION_PID";
     let mut ready = [0i32; 2];
-    if sys_pipe2(ready.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut ready, 0) != 0 {
         fail_num(b"FCNTL_OWNER_SESSION_PID:FAIL: pipe2 ", -1);
         return;
     }
@@ -209,7 +209,7 @@ fn test_setown_session_pid() {
     let mut c = 0i32;
     let got = sys_read(ready[0] as u64, &mut c);
     let mut st = 0;
-    sys_wait4(p, &mut st, 0, 0);
+    sys_wait4(p, Some(&mut st), 0, None);
     sys_close(ready[0] as u64);
     sys_close(ready[1] as u64);
     if got != 4 {

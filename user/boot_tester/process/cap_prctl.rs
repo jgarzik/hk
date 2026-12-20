@@ -72,7 +72,7 @@ fn in_child(f: fn() -> i32) -> i32 {
 
 fn wait_exit(pid: i64) -> i32 {
     let mut st = 0i32;
-    if pid < 0 || sys_wait4(pid, &mut st, 0, 0) != pid {
+    if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid {
         return -1;
     }
     if st & 0x7f == 0 {
@@ -94,7 +94,7 @@ fn get_caps() -> Option<[CapUserData; 2]> {
         pid: 0,
     };
     let mut data = [CapUserData::default(); 2];
-    (sys_capget(&mut hdr, data.as_mut_ptr()) == 0).then_some(data)
+    (sys_capget(&mut hdr, Some(&mut data)) == 0).then_some(data)
 }
 
 fn set_caps(data: &[CapUserData; 2]) -> i64 {
@@ -102,7 +102,7 @@ fn set_caps(data: &[CapUserData; 2]) -> i64 {
         version: _LINUX_CAPABILITY_VERSION_3,
         pid: 0,
     };
-    sys_capset(&hdr, data.as_ptr())
+    sys_capset(&hdr, &data)
 }
 
 fn make_suid_copy() -> bool {

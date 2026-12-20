@@ -107,7 +107,7 @@ fn unshare(base: i32, private: bool) {
         sys_exit(if r == 0 && !open(120) { 0 } else { 1 });
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let mine = sys_fcntl(120, F_GETFD, 0);
     let (name, ok): (&[u8], bool) = if private {
         (b"CLOSE_RANGE_UNSHARE", st == 0 && mine == 0)

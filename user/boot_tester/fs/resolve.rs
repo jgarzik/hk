@@ -363,7 +363,7 @@ fn magic_xdev(rootfd: i32, proc: i32) -> R {
 /// (pipefs, nsfs): EXDEV
 fn magic_pseudo(proc: i32) -> R {
     let mut p = [0i32; 2];
-    let r = sys_pipe2(p.as_mut_ptr(), 0);
+    let r = sys_pipe2(&mut p, 0);
     check(b"pipe", r == 0, r)?;
     let name: Path = Path::new().add(b"self/fd/").add(i64::from(p[0]));
     let rp = open2(proc, &name, u64::from(O_PATH), 0, NO_XDEV);

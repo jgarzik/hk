@@ -148,7 +148,7 @@ fn charger(nl: i32) -> i64 {
 
 fn kill(pid: i64) {
     sys_kill(pid, SIGKILL);
-    sys_wait4(pid, null_mut(), 0, 0);
+    sys_wait4(pid, None, 0, None);
 }
 
 fn rcvbuf(fd: i32, v: i32) {
@@ -280,7 +280,7 @@ fn listen_all_perm() {
         sys_exit(opt(fd, NETLINK_LISTEN_ALL_NSID, 1).unsigned_abs());
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"no capability", -i64::from(st >> 8 & 0xff), EPERM);
     sys_close(fd as u64);
     t.done();

@@ -291,7 +291,7 @@ fn in_child(name: &[u8], f: fn() -> u64) {
         return;
     }
     let mut status: i32 = 0;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
     if status & 0x7f != 0 {
         print(name);
         fail_num(b":FAIL: child killed by signal ", (status & 0x7f) as i64);
@@ -321,7 +321,7 @@ fn in_traced_child(name: &[u8], f: fn() -> u64) {
     }
     let mut status: i32 = 0;
     loop {
-        sys_wait4(pid, &mut status, 0, 0);
+        sys_wait4(pid, Some(&mut status), 0, None);
         if status & 0xff != 0x7f {
             break;
         }
@@ -513,7 +513,7 @@ fn expect_killed(name: &[u8], prep: fn() -> bool) {
         return;
     }
     let mut status: i32 = 0;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
     print(name);
     if status & 0x7f == SIGSEGV as i32 {
         println(b":OK");
@@ -583,7 +583,7 @@ fn bad_iret() {
         sys_exit(1); // not reached: the sigreturn goes to the bad RIP
     }
     let mut status: i32 = 0;
-    let r = sys_wait4(pid, &mut status, 0, 0);
+    let r = sys_wait4(pid, Some(&mut status), 0, None);
     if r == pid && status & 0x7f == SIGSEGV as i32 {
         pass(b"BAD_IRET");
     } else {
@@ -627,7 +627,7 @@ fn df_entry() {
         sys_exit(if ok { 0 } else { 1 });
     }
     let mut status: i32 = 0;
-    let r = sys_wait4(pid, &mut status, 0, 0);
+    let r = sys_wait4(pid, Some(&mut status), 0, None);
     if r == pid && status == 0 {
         pass(b"DF_ENTRY");
     } else {

@@ -61,7 +61,7 @@ pub fn run_tests() {
         sys_exit(child());
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     // Exit code: one bit per failed check; 0x80 setup failed
     let bits = if st & 0x7f != 0 {
         0xff

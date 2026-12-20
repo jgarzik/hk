@@ -78,7 +78,7 @@ fn noexec_fd() {
     let (n, _, clen) = recv_msg(sv[0], &mut buf, &mut ctl, 0);
     let (fd, _) = got_fds(&ctl, clen);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     sys_close(sv[0] as u64);
     if n != 1 || fd < 0 {
         verdict_detail(name, false, -100 - ((st >> 8) & 0xff) as i64);
@@ -122,7 +122,7 @@ fn check(name: &[u8], dirfd: i32, path: &CStr, flags: i32, errno: i64) {
         sys_exit((-r) as u64 & 0xff);
     }
     let mut st = 0i32;
-    if pid < 0 || sys_wait4(pid, &mut st, 0, 0) != pid {
+    if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid {
         verdict_detail(name, false, pid);
         return;
     }

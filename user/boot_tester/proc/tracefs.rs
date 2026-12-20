@@ -428,7 +428,7 @@ fn chown_as(uid: u32, gid: u32, to: u32) -> i64 {
         sys_exit((-r) as u64 & 0xff);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     -i64::from((st >> 8) & 0xff)
 }
 

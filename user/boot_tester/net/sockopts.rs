@@ -78,7 +78,7 @@ fn test_transparent() {
         sys_exit(if on == EPERM && off == 0 { 0 } else { 1 });
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"unprivileged", st as i64, 0);
     t.done();
 }
@@ -224,7 +224,7 @@ fn test_bufs() {
         );
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"force unprivileged", st as i64, 0);
     t.done();
 }

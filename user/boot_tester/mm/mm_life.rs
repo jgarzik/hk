@@ -73,7 +73,7 @@ pub const SI_FREERAM: usize = 40;
 /// A sysinfo RAM field (SI_TOTALRAM, SI_FREERAM) in bytes, 0 on error
 pub fn sysinfo_ram(off: usize) -> u64 {
     let mut si = [0u8; 112];
-    if hk_syscall::sys_sysinfo(si.as_mut_ptr()) != 0 {
+    if hk_syscall::sys_sysinfo(&mut si) != 0 {
         return 0;
     }
     let v = u64::from_ne_bytes(si[off..off + 8].try_into().unwrap());
@@ -205,7 +205,7 @@ fn settle() {
         tv_sec: 0,
         tv_nsec: 20_000_000,
     };
-    sys_nanosleep(&ts, core::ptr::null_mut());
+    sys_nanosleep(&ts, None);
     let p = sys_mmap(
         0,
         PAGE,
@@ -228,7 +228,7 @@ fn settle() {
 fn reap_ok(pid: i64) -> bool {
     let mut st = 0i32;
     let w = if pid > 0 {
-        sys_wait4(pid, &mut st, 0, 0)
+        sys_wait4(pid, Some(&mut st), 0, None)
     } else {
         pid
     };
@@ -429,7 +429,7 @@ fn maps_after_exit() {
             tv_sec: 30,
             tv_nsec: 0,
         };
-        sys_nanosleep(&ts, core::ptr::null_mut());
+        sys_nanosleep(&ts, None);
         sys_exit(0);
     }
     let path = proc_path(pid, b"maps");
@@ -439,9 +439,9 @@ fn maps_after_exit() {
     let live = read();
     sys_kill(pid, SIGKILL);
     let mut info = SigInfo::zeroed();
-    sys_waitid(P_PID, pid as u64, &mut info, WEXITED | WNOWAIT, 0);
+    sys_waitid(P_PID, pid as u64, Some(&mut info), WEXITED | WNOWAIT, None);
     let zombie = read();
-    sys_wait4(pid, core::ptr::null_mut(), 0, 0);
+    sys_wait4(pid, None, 0, None);
     let reaped = read();
     sys_close(fd as u64);
     let bad = match () {
@@ -676,7 +676,7 @@ fn fork_exec_objects() {
     let mut orig = [0u64; 16];
     let len = sys_sched_getaffinity(0, core::mem::size_of_val(&orig), orig.as_mut_ptr());
     let mut cpu = 0u32;
-    let pinned = len > 0 && sys_getcpu(&mut cpu, core::ptr::null_mut()) >= 0 && {
+    let pinned = len > 0 && sys_getcpu(Some(&mut cpu), None) >= 0 && {
         let mut one = [0u64; 16];
         one[(cpu / 64) as usize % 16] = 1 << (cpu % 64);
         sys_sched_setaffinity(0, core::mem::size_of_val(&one), one.as_ptr()) == 0

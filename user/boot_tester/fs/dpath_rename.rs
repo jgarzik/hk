@@ -120,7 +120,7 @@ fn race(t: &mut T) {
     }
     sh.stop.store(1, Ordering::Release);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"walker status", i64::from(st), 0);
     t.ok(b"rename into itself EINVAL", einval, 0);
     t.ok(

@@ -16,15 +16,16 @@ use hk_syscall::sys_time;
 use hk_syscall::{ARCH_GET_FS, ARCH_SET_FS, sys_arch_prctl};
 use hk_syscall::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, CLONE_CHILD_SETTID, CLONE_PARENT_SETTID, CLONE_VM,
-    IOPRIO_CLASS_BE, IOPRIO_WHO_PROCESS, P_ALL, P_PID, PRIO_PROCESS, SCHED_NORMAL, SchedParam,
-    SigInfo, Timespec, WEXITED, ioprio_prio_value, sys_brk, sys_clock_getres, sys_clock_nanosleep,
-    sys_clone, sys_execve, sys_exit, sys_fork, sys_getcpu, sys_getegid, sys_geteuid, sys_getgid,
-    sys_getpgid, sys_getpid, sys_getppid, sys_getpriority, sys_getresgid, sys_getresuid,
-    sys_getrusage, sys_getsid, sys_gettid, sys_getuid, sys_ioprio_get, sys_ioprio_set,
-    sys_nanosleep, sys_prctl, sys_sched_getaffinity, sys_sched_getparam, sys_sched_getscheduler,
-    sys_sched_rr_get_interval, sys_sched_setaffinity, sys_set_tid_address, sys_setfsgid,
-    sys_setfsuid, sys_setgid, sys_setpriority, sys_setregid, sys_setresgid, sys_setresuid,
-    sys_setreuid, sys_setsid, sys_setuid, sys_sysinfo, sys_vfork, sys_wait4, sys_waitid,
+    IOPRIO_CLASS_BE, IOPRIO_WHO_PROCESS, P_ALL, P_PID, PRIO_PROCESS, RUsage, SCHED_NORMAL,
+    SchedParam, SigInfo, Timespec, Timeval, WEXITED, ioprio_prio_value, sys_brk, sys_clock_getres,
+    sys_clock_nanosleep, sys_clone, sys_execve, sys_exit, sys_fork, sys_getcpu, sys_getegid,
+    sys_geteuid, sys_getgid, sys_getpgid, sys_getpid, sys_getppid, sys_getpriority, sys_getresgid,
+    sys_getresuid, sys_getrusage, sys_getsid, sys_gettid, sys_getuid, sys_ioprio_get,
+    sys_ioprio_set, sys_nanosleep, sys_prctl, sys_sched_getaffinity, sys_sched_getparam,
+    sys_sched_getscheduler, sys_sched_rr_get_interval, sys_sched_setaffinity, sys_set_tid_address,
+    sys_setfsgid, sys_setfsuid, sys_setgid, sys_setpriority, sys_setregid, sys_setresgid,
+    sys_setresuid, sys_setreuid, sys_setsid, sys_setuid, sys_sysinfo, sys_vfork, sys_wait4,
+    sys_waitid,
 };
 
 /// Run all process tests
@@ -116,7 +117,7 @@ fn test_nanosleep() {
         tv_sec: 0,
         tv_nsec: 100_000_000, // 100ms
     };
-    let ret = sys_nanosleep(&req, core::ptr::null_mut());
+    let ret = sys_nanosleep(&req, None);
     if ret == 0 {
         pass(b"NANOSLEEP");
     } else {
@@ -131,7 +132,7 @@ fn test_clock_nanosleep() {
         tv_sec: 0,
         tv_nsec: 100_000_000, // 100ms
     };
-    let ret = sys_clock_nanosleep(CLOCK_MONOTONIC, 0, &req, core::ptr::null_mut());
+    let ret = sys_clock_nanosleep(CLOCK_MONOTONIC, 0, &req, None);
     if ret == 0 {
         pass(b"CLOCK_NANOSLEEP");
     } else {
@@ -289,8 +290,8 @@ fn test_clone() {
         // No exit signal makes this a "clone" child: plain wait4 must not
         // see it (ECHILD), only __WALL/__WCLONE (Linux eligible_child)
         let mut wstatus: i32 = 0;
-        let plain = sys_wait4(clone_ret, &mut wstatus, WNOHANG, 0);
-        let wait_ret = sys_wait4(clone_ret, &mut wstatus, WALL, 0);
+        let plain = sys_wait4(clone_ret, Some(&mut wstatus), WNOHANG, None);
+        let wait_ret = sys_wait4(clone_ret, Some(&mut wstatus), WALL, None);
         print(b"Parent: plain wait4() returned ");
         print_num(plain);
         print(b", wait4(__WALL) returned ");
@@ -341,7 +342,7 @@ fn test_clone_settid() {
     }
 
     let mut wstatus: i32 = 0;
-    let wait_ret = sys_wait4(ret, &mut wstatus, 0, 0);
+    let wait_ret = sys_wait4(ret, Some(&mut wstatus), 0, None);
     let ptid = unsafe { core::ptr::read_volatile(ptid_ptr) };
     let child_code = (wstatus >> 8) & 0xff;
     if wait_ret != ret {
@@ -381,7 +382,7 @@ fn test_fork() {
         print_num(fork_ret);
 
         let mut wstatus: i32 = 0;
-        let wait_ret = sys_wait4(fork_ret, &mut wstatus, 0, 0);
+        let wait_ret = sys_wait4(fork_ret, Some(&mut wstatus), 0, None);
         print(b"Parent: wait4() returned ");
         print_num(wait_ret);
         print(b", wstatus=");
@@ -417,7 +418,7 @@ fn test_fork_memory_isolation() {
     } else {
         // Parent - wait for child
         let mut wstatus: i32 = 0;
-        sys_wait4(fork_ret2, &mut wstatus, 0, 0);
+        sys_wait4(fork_ret2, Some(&mut wstatus), 0, None);
 
         let parent_val = unsafe { core::ptr::read_volatile(fork_test_var_ptr) };
         print(b"Parent: FORK_TEST_VAR = ");
@@ -447,7 +448,7 @@ fn test_vfork() {
         print_num(vfork_ret);
 
         let mut wstatus: i32 = 0;
-        let wait_ret = sys_wait4(vfork_ret, &mut wstatus, 0, 0);
+        let wait_ret = sys_wait4(vfork_ret, Some(&mut wstatus), 0, None);
         print(b"Parent: wait4() returned ");
         print_num(wait_ret);
         print(b", wstatus=");
@@ -482,13 +483,13 @@ fn test_waitid() {
 
         // 5th arg: struct rusage * (144 bytes). Pre-fill with a poison
         // pattern; the kernel must overwrite it with the child's usage.
-        let mut ru = [0xAAu8; 144];
+        let mut ru = RUsage::filled(i64::from_ne_bytes([0xaa; 8]));
         let waitid_ret = sys_waitid(
             P_PID,
             fork_ret3 as u64,
-            &mut info,
+            Some(&mut info),
             WEXITED,
-            ru.as_mut_ptr() as u64,
+            Some(&mut ru),
         );
         print(b"Parent: waitid() returned ");
         print_num(waitid_ret);
@@ -501,12 +502,8 @@ fn test_waitid() {
 
             // ru_utime.tv_usec (offset 8) and ru_stime.tv_usec (offset 24)
             // must be valid microsecond values, not the poison pattern.
-            let rd = |off: usize| {
-                let mut b = [0u8; 8];
-                b.copy_from_slice(&ru[off..off + 8]);
-                i64::from_ne_bytes(b)
-            };
-            let ru_ok = (0..1_000_000).contains(&rd(8)) && (0..1_000_000).contains(&rd(24));
+            let usec = |t: &Timeval| (0..1_000_000).contains(&t.tv_usec);
+            let ru_ok = usec(&ru.ru_utime) && usec(&ru.ru_stime);
             if !ru_ok {
                 println(b"  rusage not filled");
             }
@@ -536,7 +533,7 @@ fn test_waitid_pall() {
         // Parent - use waitid with P_ALL
         let mut info = SigInfo::zeroed();
 
-        let waitid_ret = sys_waitid(P_ALL, 0, &mut info, WEXITED, 0);
+        let waitid_ret = sys_waitid(P_ALL, 0, Some(&mut info), WEXITED, None);
         print(b"Parent: waitid(P_ALL) returned ");
         print_num(waitid_ret);
 
@@ -566,10 +563,10 @@ fn test_waitid_wnowait() {
         sys_exit(21);
     }
     let mut info = SigInfo::zeroed();
-    let peek = sys_waitid(P_PID, pid as u64, &mut info, WEXITED | WNOWAIT, 0);
+    let peek = sys_waitid(P_PID, pid as u64, Some(&mut info), WEXITED | WNOWAIT, None);
     let seen = (info.si_pid, info.si_status);
     let mut st = 0i32;
-    let reaped = sys_wait4(pid, &mut st, 0, 0);
+    let reaped = sys_wait4(pid, Some(&mut st), 0, None);
     let ok = pid > 0 && peek == 0 && seen == (pid as i32, 21) && reaped == pid && st == 21 << 8;
     println(if ok {
         b"WAITID_WNOWAIT:OK"
@@ -581,7 +578,7 @@ fn test_waitid_wnowait() {
 /// wait4 takes no waitid-only flags: WNOWAIT is EINVAL
 fn test_wait4_wnowait_einval() {
     const WNOWAIT: i32 = 0x0100_0000;
-    let r = sys_wait4(-1, core::ptr::null_mut(), WNOWAIT, 0);
+    let r = sys_wait4(-1, None, WNOWAIT, None);
     println(if r == -22 {
         b"WAIT4_WNOWAIT_EINVAL:OK"
     } else {
@@ -616,7 +613,7 @@ fn test_execve() {
         print_num(fork_ret5);
 
         let mut wstatus: i32 = 0;
-        let wait_ret = sys_wait4(fork_ret5, &mut wstatus, 0, 0);
+        let wait_ret = sys_wait4(fork_ret5, Some(&mut wstatus), 0, None);
         print(b"Parent: wait4() returned ");
         print_num(wait_ret);
         print(b", wstatus=");
@@ -694,7 +691,7 @@ fn test_clock_getres() {
     };
 
     // Test CLOCK_REALTIME
-    let ret = sys_clock_getres(CLOCK_REALTIME, &mut ts);
+    let ret = sys_clock_getres(CLOCK_REALTIME, Some(&mut ts));
     if ret != 0 || ts.tv_sec != 0 || ts.tv_nsec != 1 {
         println(b"CLOCK_GETRES_REALTIME:FAIL");
         return;
@@ -702,7 +699,7 @@ fn test_clock_getres() {
     pass(b"CLOCK_GETRES_REALTIME");
 
     // Test CLOCK_MONOTONIC
-    let ret = sys_clock_getres(CLOCK_MONOTONIC, &mut ts);
+    let ret = sys_clock_getres(CLOCK_MONOTONIC, Some(&mut ts));
     if ret == 0 && ts.tv_sec == 0 && ts.tv_nsec == 1 {
         pass(b"CLOCK_GETRES_MONOTONIC");
     } else {
@@ -710,7 +707,7 @@ fn test_clock_getres() {
     }
 
     // Test NULL pointer (should succeed per POSIX - validates clock ID only)
-    let ret = sys_clock_getres(CLOCK_REALTIME, core::ptr::null_mut());
+    let ret = sys_clock_getres(CLOCK_REALTIME, None);
     if ret == 0 {
         pass(b"CLOCK_GETRES_NULL");
     } else {
@@ -718,7 +715,7 @@ fn test_clock_getres() {
     }
 
     // Test invalid clock ID
-    let ret = sys_clock_getres(999, &mut ts);
+    let ret = sys_clock_getres(999, Some(&mut ts));
     if ret == -22 {
         // -EINVAL
         pass(b"CLOCK_GETRES_EINVAL");
@@ -731,7 +728,7 @@ fn test_clock_getres() {
 #[cfg(target_arch = "x86_64")]
 fn test_time() {
     // Test with NULL pointer (just returns time)
-    let ret = sys_time(core::ptr::null_mut());
+    let ret = sys_time(None);
     // Time should be positive and reasonable (after year 2020: > 1577836800)
     if ret > 1577836800 {
         pass(b"TIME");
@@ -746,7 +743,7 @@ fn test_getcpu() {
     let mut node: u32 = 0xFFFFFFFF;
 
     // Test with both pointers
-    let ret = sys_getcpu(&mut cpu, &mut node);
+    let ret = sys_getcpu(Some(&mut cpu), Some(&mut node));
     // The node is the one whose cpulist holds the cpu
     if ret == 0 && cpu_in_node(cpu, node) {
         pass(b"GETCPU");
@@ -785,7 +782,7 @@ fn cpu_in_node(cpu: u32, node: u32) -> bool {
 /// getcpu syscall with NULL pointers
 fn test_getcpu_null() {
     // Test with NULL pointers (should succeed per Linux API)
-    let ret = sys_getcpu(core::ptr::null_mut(), core::ptr::null_mut());
+    let ret = sys_getcpu(None, None);
     if ret == 0 {
         pass(b"GETCPU_NULL");
     } else {
@@ -863,7 +860,7 @@ fn test_setpriority_perm() {
         sys_exit(bad);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st == 0 {
         pass(b"SETPRIORITY_PERM");
     } else {
@@ -920,7 +917,7 @@ fn test_setuid() {
     } else {
         // Parent - wait for child
         let mut wstatus: i32 = 0;
-        sys_wait4(pid, &mut wstatus, 0, 0);
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
 
         let exit_status = (wstatus >> 8) & 0xff;
         if exit_status == 0 {
@@ -965,7 +962,7 @@ fn test_setgid() {
     } else {
         // Parent - wait for child
         let mut wstatus: i32 = 0;
-        sys_wait4(pid, &mut wstatus, 0, 0);
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
 
         let exit_status = (wstatus >> 8) & 0xff;
         if exit_status == 0 {
@@ -1057,7 +1054,7 @@ fn test_setresuid() {
     } else {
         // Parent - wait for child
         let mut wstatus: i32 = 0;
-        sys_wait4(pid, &mut wstatus, 0, 0);
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
 
         let exit_status = (wstatus >> 8) & 0xff;
         if exit_status == 0 {
@@ -1103,7 +1100,7 @@ fn test_setresgid() {
     } else {
         // Parent - wait for child
         let mut wstatus: i32 = 0;
-        sys_wait4(pid, &mut wstatus, 0, 0);
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
 
         let exit_status = (wstatus >> 8) & 0xff;
         if exit_status == 0 {
@@ -1150,7 +1147,7 @@ fn test_setreuid() {
     } else {
         // Parent - wait for child
         let mut wstatus: i32 = 0;
-        sys_wait4(pid, &mut wstatus, 0, 0);
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
 
         let exit_status = (wstatus >> 8) & 0xff;
         if exit_status == 0 {
@@ -1197,7 +1194,7 @@ fn test_setregid() {
     } else {
         // Parent - wait for child
         let mut wstatus: i32 = 0;
-        sys_wait4(pid, &mut wstatus, 0, 0);
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
 
         let exit_status = (wstatus >> 8) & 0xff;
         if exit_status == 0 {
@@ -1217,7 +1214,7 @@ fn in_child(f: fn()) {
         sys_exit(0);
     }
     let mut status: i32 = 0;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
 }
 
 /// setfsuid syscall - set filesystem UID
@@ -1309,8 +1306,8 @@ fn setfsgid_body() {
 /// - offset 108: [4 bytes implicit padding]
 #[inline(never)]
 fn test_sysinfo() {
-    let mut buffer: [u8; 128] = [0; 128];
-    let ret = sys_sysinfo(buffer.as_mut_ptr());
+    let mut buffer = [0u8; 112];
+    let ret = sys_sysinfo(&mut buffer);
     if ret != 0 {
         println(b"SYSINFO:FAIL ret");
         return;
@@ -1345,29 +1342,17 @@ fn test_sysinfo() {
 const RUSAGE_SELF: i32 = 0;
 
 /// getrusage syscall - get resource usage (RUSAGE_SELF)
-///
-/// Linux rusage struct layout (144 bytes):
-/// - offset 0: ru_utime.tv_sec (i64)
-/// - offset 8: ru_utime.tv_usec (i64)
-/// - offset 16: ru_stime.tv_sec (i64)
-/// - offset 24: ru_stime.tv_usec (i64)
-/// - offset 32-136: various i64 resource counters (14 fields)
 #[inline(never)]
 fn test_getrusage() {
-    // Use raw buffer of 160 bytes (more than 144 needed)
-    let mut buffer: [u8; 160] = [0xff; 160]; // init to 0xff so we can detect changes
+    let mut ru = RUsage::filled(-1); // so that we can detect changes
 
-    let ret = sys_getrusage(RUSAGE_SELF, buffer.as_mut_ptr());
+    let ret = sys_getrusage(RUSAGE_SELF, &mut ru);
     if ret != 0 {
         fail_num(b"GETRUSAGE:FAIL ret=", ret);
         return;
     }
 
-    // Verify ru_utime.tv_sec (i64 at offset 0) is >= 0
-    let utime_sec = i64::from_ne_bytes([
-        buffer[0], buffer[1], buffer[2], buffer[3], buffer[4], buffer[5], buffer[6], buffer[7],
-    ]);
-    if utime_sec < 0 {
+    if ru.ru_utime.tv_sec < 0 {
         println(b"GETRUSAGE:FAIL utime");
         return;
     }
@@ -1378,10 +1363,10 @@ fn test_getrusage() {
 /// getrusage syscall - test EINVAL for invalid who
 #[inline(never)]
 fn test_getrusage_einval() {
-    let mut buffer: [u8; 160] = [0; 160];
+    let mut ru = RUsage::filled(0);
 
     // Invalid who value (not 0, -1, or 1)
-    let ret = sys_getrusage(99, buffer.as_mut_ptr());
+    let ret = sys_getrusage(99, &mut ru);
     if ret != -22 {
         // -22 = -EINVAL
         fail_num(b"GETRUSAGE_EINVAL:FAIL expected -22 got=", ret);
@@ -1405,33 +1390,16 @@ fn test_getrusage_times() {
     }
 
     // Get rusage
-    let mut buffer: [u8; 160] = [0xff; 160];
-    let ret = sys_getrusage(RUSAGE_SELF, buffer.as_mut_ptr());
+    let mut ru = RUsage::filled(-1);
+    let ret = sys_getrusage(RUSAGE_SELF, &mut ru);
     if ret != 0 {
         fail_num(b"GETRUSAGE_TIMES:FAIL ret=", ret);
         return;
     }
 
-    // Extract utime.tv_sec, utime.tv_usec, stime.tv_sec, stime.tv_usec
-    let utime_sec = i64::from_ne_bytes([
-        buffer[0], buffer[1], buffer[2], buffer[3], buffer[4], buffer[5], buffer[6], buffer[7],
-    ]);
-    let utime_usec = i64::from_ne_bytes([
-        buffer[8], buffer[9], buffer[10], buffer[11], buffer[12], buffer[13], buffer[14],
-        buffer[15],
-    ]);
-    let stime_sec = i64::from_ne_bytes([
-        buffer[16], buffer[17], buffer[18], buffer[19], buffer[20], buffer[21], buffer[22],
-        buffer[23],
-    ]);
-    let stime_usec = i64::from_ne_bytes([
-        buffer[24], buffer[25], buffer[26], buffer[27], buffer[28], buffer[29], buffer[30],
-        buffer[31],
-    ]);
-
     // Calculate total time in microseconds
-    let utime_total = utime_sec * 1_000_000 + utime_usec;
-    let stime_total = stime_sec * 1_000_000 + stime_usec;
+    let utime_total = ru.ru_utime.tv_sec * 1_000_000 + ru.ru_utime.tv_usec;
+    let stime_total = ru.ru_stime.tv_sec * 1_000_000 + ru.ru_stime.tv_usec;
     let total = utime_total + stime_total;
 
     // After doing work, total time should be > 0

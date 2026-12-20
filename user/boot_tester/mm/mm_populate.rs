@@ -82,7 +82,7 @@ fn killable() {
     }
     let len = ((free_kb as u64 * 1024 / 2).min(1 << 30)) & !(PAGE - 1);
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     // Calibrate: a full mlock of `len`
     let pid = sys_fork();
     if pid == 0 {
@@ -91,7 +91,7 @@ fn killable() {
     let mut ms = [0i64; 1];
     let n = sys_read(p[0] as u64, &mut ms);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let full = ms[0];
     if n != 8 || st != 0 {
         sys_close(p[0] as u64);
@@ -113,10 +113,10 @@ fn killable() {
         tv_sec: wait / 1000,
         tv_nsec: (wait % 1000) * 1_000_000,
     };
-    sys_nanosleep(&ts, core::ptr::null_mut());
+    sys_nanosleep(&ts, None);
     let t0 = now_ms();
     sys_kill(pid, SIGKILL);
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let took = (now_ms() - t0) as i64;
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);

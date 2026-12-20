@@ -152,7 +152,7 @@ fn run(path: &CStr, mode: &CStr, no_new_privs: bool) -> i32 {
         sys_exit(0x80 | (-r) as u64 & 0x7f);
     }
     let mut st = 0i32;
-    if sys_wait4(pid, &mut st, 0, 0) != pid {
+    if sys_wait4(pid, Some(&mut st), 0, None) != pid {
         return -1;
     }
     if st & 0x7f == 0 {
@@ -165,7 +165,7 @@ fn run(path: &CStr, mode: &CStr, no_new_privs: bool) -> i32 {
 /// Wait for `pid` and return its exit code (or -1 on signal/wait error)
 fn wait_exit(pid: i64) -> i32 {
     let mut st = 0i32;
-    if pid < 0 || sys_wait4(pid, &mut st, 0, 0) != pid {
+    if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid {
         return -1;
     }
     if st & 0x7f == 0 {
@@ -211,12 +211,12 @@ fn plain_drops_caps_and_keepcaps() -> i32 {
             pid: 0,
         };
         let mut data = [CapUserData::default(); 2];
-        if sys_capget(&mut hdr, data.as_mut_ptr()) != 0 {
+        if sys_capget(&mut hdr, Some(&mut data)) != 0 {
             sys_exit(91);
         }
         // Raise CAP_NET_RAW (bit 13) in effective while keeping permitted
         data[0].effective = data[0].permitted & (1 << 13);
-        if sys_capset(&hdr, data.as_ptr()) != 0 {
+        if sys_capset(&hdr, &data) != 0 {
             sys_exit(92);
         }
         exec_mode(PLAIN, c"idkeepcaps");
@@ -235,12 +235,12 @@ fn root_nnp_no_regain_caps() -> i32 {
             pid: 0,
         };
         let mut data = [CapUserData::default(); 2];
-        if sys_capget(&mut hdr, data.as_mut_ptr()) != 0 {
+        if sys_capget(&mut hdr, Some(&mut data)) != 0 {
             sys_exit(90);
         }
         data[0].permitted &= !CAP_SYS_ADMIN_BIT;
         data[0].effective &= !CAP_SYS_ADMIN_BIT;
-        if sys_capset(&hdr, data.as_ptr()) != 0 {
+        if sys_capset(&hdr, &data) != 0 {
             sys_exit(91);
         }
         if sys_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
@@ -342,7 +342,7 @@ fn ptrace_unpriv_downgrades() -> i32 {
     }
     loop {
         let mut st = 0i32;
-        if sys_wait4(pid, &mut st, 0, 0) != pid {
+        if sys_wait4(pid, Some(&mut st), 0, None) != pid {
             return -1;
         }
         if st & 0x7f == 0 {
@@ -365,7 +365,7 @@ fn ptrace_unpriv_downgrades() -> i32 {
 /// exec keeps euid=0
 fn ptrace_priv_preserves() -> i32 {
     let mut p = [0i32; 2];
-    if sys_pipe2(p.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut p, 0) != 0 {
         return 90;
     }
     let pid = sys_fork();
@@ -395,7 +395,7 @@ fn ptrace_priv_preserves() -> i32 {
         return 92;
     }
     let mut st = 0i32;
-    if sys_wait4(pid, &mut st, 0, 0) != pid || st & 0xff != 0x7f {
+    if sys_wait4(pid, Some(&mut st), 0, None) != pid || st & 0xff != 0x7f {
         sys_close(p[1] as u64);
         return 93;
     }
@@ -405,7 +405,7 @@ fn ptrace_priv_preserves() -> i32 {
         return 94;
     }
     loop {
-        if sys_wait4(pid, &mut st, 0, 0) != pid {
+        if sys_wait4(pid, Some(&mut st), 0, None) != pid {
             return -1;
         }
         if st & 0x7f == 0 {

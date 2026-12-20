@@ -506,12 +506,14 @@ pub fn sys_lchown(pathname: &CStr, owner: u32, group: u32) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_stat(pathname: &CStr, statbuf: *mut Stat) -> i64 {
+pub fn sys_stat(pathname: &CStr, statbuf: &mut Stat) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_STAT, pathname, statbuf) }
 }
 
 #[inline(always)]
-pub fn sys_lstat(pathname: &CStr, statbuf: *mut Stat) -> i64 {
+pub fn sys_lstat(pathname: &CStr, statbuf: &mut Stat) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_LSTAT, pathname, statbuf) }
 }
 
@@ -557,7 +559,8 @@ pub fn sys_pause() -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_time(tloc: *mut i64) -> i64 {
+pub fn sys_time(tloc: Option<&mut i64>) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_TIME, tloc) }
 }
 
@@ -586,7 +589,8 @@ pub fn sys_epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeou
 }
 
 #[inline(always)]
-pub fn sys_pipe(pipefd: *mut i32) -> i64 {
+pub fn sys_pipe(pipefd: &mut [i32; 2]) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_PIPE, pipefd) }
 }
 

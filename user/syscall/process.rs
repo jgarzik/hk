@@ -111,12 +111,25 @@ pub fn sys_exit_group(status: u64) -> ! {
 }
 
 #[inline(always)]
-pub fn sys_wait4(pid: i64, wstatus: *mut i32, options: i32, rusage: u64) -> i64 {
+pub fn sys_wait4(
+    pid: i64,
+    wstatus: Option<&mut i32>,
+    options: i32,
+    rusage: Option<&mut RUsage>,
+) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_WAIT4, pid, wstatus, options, rusage) }
 }
 
 #[inline(always)]
-pub fn sys_waitid(idtype: i32, id: u64, infop: *mut SigInfo, options: i32, rusage: u64) -> i64 {
+pub fn sys_waitid(
+    idtype: i32,
+    id: u64,
+    infop: Option<&mut SigInfo>,
+    options: i32,
+    rusage: Option<&mut RUsage>,
+) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_WAITID, idtype, id, infop, options, rusage) }
 }
 
@@ -151,12 +164,14 @@ pub fn sys_setgid(gid: u32) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_getresuid(ruid: *mut u32, euid: *mut u32, suid: *mut u32) -> i64 {
+pub fn sys_getresuid(ruid: &mut u32, euid: &mut u32, suid: &mut u32) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_GETRESUID, ruid, euid, suid) }
 }
 
 #[inline(always)]
-pub fn sys_getresgid(rgid: *mut u32, egid: *mut u32, sgid: *mut u32) -> i64 {
+pub fn sys_getresgid(rgid: &mut u32, egid: &mut u32, sgid: &mut u32) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_GETRESGID, rgid, egid, sgid) }
 }
 
@@ -230,7 +245,8 @@ pub fn sys_set_tid_address(tidptr: *mut i32) -> i64 {
 ///
 /// For version 3, datap must point to an array of 2 CapUserData structs.
 #[inline(always)]
-pub fn sys_capget(hdrp: *mut CapUserHeader, datap: *mut CapUserData) -> i64 {
+pub fn sys_capget(hdrp: &mut CapUserHeader, datap: Option<&mut [CapUserData; 2]>) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_CAPGET, hdrp, datap) }
 }
 
@@ -241,7 +257,8 @@ pub fn sys_capget(hdrp: *mut CapUserHeader, datap: *mut CapUserData) -> i64 {
 ///
 /// For version 3, datap must point to an array of 2 CapUserData structs.
 #[inline(always)]
-pub fn sys_capset(hdrp: *const CapUserHeader, datap: *const CapUserData) -> i64 {
+pub fn sys_capset(hdrp: &CapUserHeader, datap: &[CapUserData; 2]) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_CAPSET, hdrp, datap) }
 }
 

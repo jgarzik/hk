@@ -388,7 +388,7 @@ fn test_ping_group() {
             sys_exit(if fd >= 0 { 0 } else { (-fd) as u64 });
         }
         let mut st = 0;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         (st >> 8) & 0xff
     }
     t.eq(b"gid 100 outside", child(b"0 0") as i64, 13);
@@ -511,7 +511,7 @@ fn test_ping_netns_exit() {
             sys_exit(0);
         }
         let mut status = 0;
-        sys_wait4(pid, &mut status, 0, 0);
+        sys_wait4(pid, Some(&mut status), 0, None);
         if !t.ok(b"child", status == 0, i64::from(status) << 8 | round) {
             break;
         }

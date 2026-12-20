@@ -45,11 +45,11 @@ fn wait_pgrp() {
         sys_exit(4);
     }
     let mut st = 0i32;
-    let w0 = sys_wait4(0, &mut st, 0, 0);
+    let w0 = sys_wait4(0, Some(&mut st), 0, None);
     let st0 = st;
-    let wa = sys_wait4(-a, &mut st, 0, 0);
+    let wa = sys_wait4(-a, Some(&mut st), 0, None);
     let sta = st;
-    let none = sys_wait4(0, &mut st, 0, 0);
+    let none = sys_wait4(0, Some(&mut st), 0, None);
     report_step(
         b"WAIT_PGRP",
         if moved != 0 {
@@ -68,7 +68,7 @@ fn wait_pgrp() {
 
 fn child() {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     let pid = sys_fork();
     if pid == 0 {
         sys_close(p[1] as u64);
@@ -91,7 +91,7 @@ fn child() {
     };
     sys_close(p[1] as u64);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     report_step(
         b"SETPGID_CHILD",
         if step == 0 && st != 0 { 4 } else { step },
@@ -100,7 +100,7 @@ fn child() {
 
 fn child_exec() {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), O_CLOEXEC);
+    sys_pipe2(&mut p, O_CLOEXEC);
     let pid = sys_fork();
     if pid == 0 {
         sys_close(p[0] as u64);
@@ -116,7 +116,7 @@ fn child_exec() {
     let r = sys_setpgid(pid as u64, pid as u64);
     sys_kill(pid, 9);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     report_step(
         b"SETPGID_CHILD_EXEC",
         if eof != 0 {

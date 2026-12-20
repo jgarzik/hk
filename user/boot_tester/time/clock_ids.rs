@@ -78,7 +78,7 @@ fn res(id: i32) -> Result<i64, i64> {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    match sys_clock_getres(id, &mut ts) {
+    match sys_clock_getres(id, Some(&mut ts)) {
         0 => Ok(ts.tv_sec * SEC + ts.tv_nsec as i64),
         e => Err(e),
     }
@@ -178,7 +178,7 @@ fn cpu() {
     let other_thread = now(cpuclock(pid, true));
     sys_kill(pid, SIGKILL as u32);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if other.is_err() {
         return report(n, b"other process clock", other.unwrap_err());
     }
@@ -212,7 +212,7 @@ extern "C" fn own_tid_thread(_: u64) -> ! {
     // clock_gettime maps the own tid to the process; clock_getres does
     // not (Linux lookup_task without gettime): EINVAL
     let r = match now(clock) {
-        Ok(_) if sys_clock_getres(clock, &mut res) == EINVAL => 0,
+        Ok(_) if sys_clock_getres(clock, Some(&mut res)) == EINVAL => 0,
         Ok(_) => -2000,
         Err(e) => e,
     };
@@ -248,19 +248,19 @@ fn sleep() {
     let n = b"CLOCK_IDS_SLEEP";
     let start = now(MONOTONIC).unwrap_or(0);
     let req = ts(10_000_000);
-    let r = sys_clock_nanosleep(BOOTTIME, 0, &req, core::ptr::null_mut());
+    let r = sys_clock_nanosleep(BOOTTIME, 0, &req, None);
     if r != 0 || now(MONOTONIC).unwrap_or(0) - start < 10_000_000 {
         return report(n, b"boottime", r);
     }
     let until = now(TAI).unwrap_or(0) + 10_000_000;
     let req = ts(until);
-    let r = sys_clock_nanosleep(TAI, TIMER_ABSTIME, &req, core::ptr::null_mut());
+    let r = sys_clock_nanosleep(TAI, TIMER_ABSTIME, &req, None);
     if r != 0 || now(TAI).unwrap_or(0) < until {
         return report(n, b"tai", r);
     }
     for id in [RAW, MONOTONIC_COARSE, REALTIME_COARSE] {
         let req = ts(1_000_000);
-        let r = sys_clock_nanosleep(id, 0, &req, core::ptr::null_mut());
+        let r = sys_clock_nanosleep(id, 0, &req, None);
         if r != EOPNOTSUPP {
             return report(n, b"not EOPNOTSUPP", id as i64);
         }
@@ -284,7 +284,7 @@ fn timers() {
         },
         it_value: ts(5_000_000),
     };
-    let set = sys_timerfd_settime(fd as i32, 0, &spec, core::ptr::null_mut());
+    let set = sys_timerfd_settime(fd as i32, 0, &spec, None);
     let mut exp = [0u8; 8];
     let got = sys_read(fd as u64, &mut exp);
     sys_close(fd as u64);
@@ -299,14 +299,14 @@ fn timers() {
             ..SigEvent::default()
         };
         let mut id = 0i32;
-        let r = sys_timer_create(BOOTTIME, &sev, &mut id);
+        let r = sys_timer_create(BOOTTIME, Some(&sev), &mut id);
         if r == 0 {
             sys_timer_delete(id);
         }
         sys_exit((-r) as u64 & 0xff);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st != 0 {
         return report(n, b"timer_create boottime", (st >> 8) as i64);
     }

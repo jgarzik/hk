@@ -155,9 +155,10 @@ pub fn sys_fchmodat2(dirfd: i32, pathname: &CStr, mode: u32, flags: i32) -> i64 
 pub fn sys_utimensat(
     dirfd: i32,
     pathname: Option<&CStr>,
-    times: *const Timespec,
+    times: Option<&[Timespec; 2]>,
     flags: i32,
 ) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_UTIMENSAT, dirfd, pathname, times, flags) }
 }
 
@@ -191,7 +192,8 @@ pub fn sys_getcwd(buf: impl Dst) -> i64 {
 
 /// fstat(fd, statbuf)
 #[inline(always)]
-pub fn sys_fstat(fd: i32, statbuf: *mut Stat) -> i64 {
+pub fn sys_fstat(fd: i32, statbuf: &mut Stat) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_FSTAT, fd, statbuf) }
 }
 
@@ -206,17 +208,20 @@ pub fn sys_fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_statfs(pathname: &CStr, buf: *mut LinuxStatFs) -> i64 {
+pub fn sys_statfs(pathname: &CStr, buf: &mut LinuxStatFs) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_STATFS, pathname, buf) }
 }
 
 #[inline(always)]
-pub fn sys_fstatfs(fd: i32, buf: *mut LinuxStatFs) -> i64 {
+pub fn sys_fstatfs(fd: i32, buf: &mut LinuxStatFs) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_FSTATFS, fd, buf) }
 }
 
 #[inline(always)]
-pub fn sys_statx(dirfd: i32, pathname: &CStr, flags: i32, mask: u32, buf: *mut Statx) -> i64 {
+pub fn sys_statx(dirfd: i32, pathname: &CStr, flags: i32, mask: u32, buf: &mut Statx) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_STATX, dirfd, pathname, flags, mask, buf) }
 }
 
@@ -350,7 +355,8 @@ pub fn sys_readahead(fd: i32, offset: i64, count: usize) -> i64 {
 
 /// newfstatat(dirfd, pathname, statbuf, flags)
 #[inline(always)]
-pub fn sys_fstatat(dirfd: i32, pathname: &CStr, statbuf: *mut Stat, flags: i32) -> i64 {
+pub fn sys_fstatat(dirfd: i32, pathname: &CStr, statbuf: &mut Stat, flags: i32) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_NEWFSTATAT, dirfd, pathname, statbuf, flags) }
 }
 

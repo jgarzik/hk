@@ -223,7 +223,7 @@ fn fionread(fd: i32) -> i64 {
 
 fn fionread_pipe() -> i64 {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     sys_write(p[1] as u64, b"hello");
     let n = fionread(p[0]);
     sys_close(p[0] as u64);

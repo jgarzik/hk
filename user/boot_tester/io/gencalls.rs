@@ -37,10 +37,10 @@ fn int_args() {
         sys_exit(3);
     }
     let mut st = 0i32;
-    let w = sys_wait4(MINUS_ONE_32, &mut st, 0, 0);
+    let w = sys_wait4(MINUS_ONE_32, Some(&mut st), 0, None);
     if w != pid {
         // Reap it anyway
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         verdict_detail(b"GEN_INT_ARGS", false, w);
         return;
     }
@@ -84,7 +84,7 @@ fn execveat() {
         sys_exit((-r) as u64 & 0x7f | 0x80);
     }
     let mut st = 0i32;
-    if pid < 0 || sys_wait4(pid, &mut st, 0, 0) != pid {
+    if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid {
         verdict_detail(b"GEN_EXECVEAT", false, pid);
         return;
     }

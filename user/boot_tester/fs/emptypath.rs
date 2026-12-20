@@ -115,7 +115,7 @@ fn perm() -> R {
         });
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     check(b"child step", st == 0, i64::from(st >> 8))
 }
 

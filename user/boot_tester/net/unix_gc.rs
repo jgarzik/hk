@@ -32,7 +32,7 @@ pub fn run_tests() {
         sys_exit(0);
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let code = (st >> 8) & 0xff;
     if code == 2 && host_mode() {
         skip(b"UNIX_GC", b"unshare(CLONE_NEWNET) not permitted");
@@ -109,7 +109,7 @@ fn settle(want: i64) -> i64 {
             tv_sec: 0,
             tv_nsec: 50_000_000,
         };
-        hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+        hk_syscall::sys_nanosleep(&ts, None);
         c = count();
     }
     c

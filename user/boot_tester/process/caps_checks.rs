@@ -62,7 +62,8 @@ pub fn run_tests() {
     report(b"NS_CAPS_KEPT", in_child(ns_kept));
     report(b"PRLIMIT_PERM", prlimit_perm());
     report(b"RLIMIT_RAISE_RACE", rlimit_raise_race());
-    let r = hk_syscall::sys_setrlimit(9999, core::ptr::null());
+    // SAFETY: the kernel refuses to read NULL
+    let r = unsafe { hk_syscall::syscall6(hk_syscall::SYS_SETRLIMIT, 9999, 0, 0, 0, 0, 0) };
     report(b"SETRLIMIT_EFAULT_FIRST", (r != -14) as u64);
     report(b"IPC_CAPS", ipc_caps());
     report(b"KEYS_NO_ROOT_BYPASS", in_child(keys_no_root_bypass));
@@ -97,7 +98,7 @@ fn in_child(f: fn() -> u64) -> u64 {
         sys_exit(f());
     }
     let mut ws = 0;
-    if pid < 0 || sys_wait4(pid, &mut ws, 0, 0) != pid {
+    if pid < 0 || sys_wait4(pid, Some(&mut ws), 0, None) != pid {
         return 100;
     }
     if ws & 0x7f != 0 {
@@ -115,12 +116,12 @@ fn set_effective(caps: u32) -> bool {
         pid: 0,
     };
     let mut d = [CapUserData::default(); 2];
-    if sys_capget(&mut h, d.as_mut_ptr()) != 0 {
+    if sys_capget(&mut h, Some(&mut d)) != 0 {
         return false;
     }
     d[0].effective = caps;
     d[1].effective = 0;
-    sys_capset(&h, d.as_ptr()) == 0
+    sys_capset(&h, &d) == 0
 }
 
 /// Root minus CAP_SETUID and CAP_SETGID
@@ -214,7 +215,7 @@ fn prlimit_get(pid: i64) -> i64 {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    hk_syscall::sys_prlimit64(pid as i32, RLIMIT_NOFILE, core::ptr::null(), &mut old)
+    hk_syscall::sys_prlimit64(pid as i32, RLIMIT_NOFILE, None, Some(&mut old))
 }
 
 /// A child that sleeps until killed
@@ -231,7 +232,7 @@ fn sleeper() -> i64 {
 fn reap(pid: i64) {
     hk_syscall::sys_kill(pid, 9);
     let mut ws = 0;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
 }
 
 /// An unprivileged process without CAP_KILL cannot signal a process it
@@ -264,7 +265,7 @@ fn signal_perm() -> u64 {
         sys_exit(code);
     }
     let mut st = 0i32;
-    sys_wait4(att, &mut st, 0, 0);
+    sys_wait4(att, Some(&mut st), 0, None);
     reap(victim);
     if st & 0x7f != 0 {
         return 80;
@@ -285,7 +286,7 @@ fn prlimit_user(root_task: i64) -> u64 {
         rlim_cur: 64,
         rlim_max: 64,
     };
-    let r = hk_syscall::sys_prlimit64(mine as i32, RLIMIT_NOFILE, &new, core::ptr::null_mut());
+    let r = hk_syscall::sys_prlimit64(mine as i32, RLIMIT_NOFILE, Some(&new), None);
     reap(mine);
     if r != 0 {
         return 3;
@@ -300,7 +301,7 @@ fn prlimit_perm() -> u64 {
         sys_exit(prlimit_user(root_task));
     }
     let mut ws = 0;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     let step = if ws & 0x7f != 0 {
         101
     } else {
@@ -404,7 +405,7 @@ fn in_child_with(f: impl Fn() -> u64) -> u64 {
         sys_exit(f());
     }
     let mut ws = 0;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     if ws & 0x7f != 0 {
         101
     } else {
@@ -558,7 +559,7 @@ fn key_fork_keyrings() -> u64 {
         sys_exit(0);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st & 0x7f != 0 {
         return 80;
     }
@@ -606,7 +607,7 @@ fn key_quota() -> u64 {
         sys_exit(5);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st & 0x7f != 0 {
         return 80;
     }
@@ -638,7 +639,7 @@ fn key_update_quota() -> u64 {
                 if *k != EDQUOT {
                     break;
                 }
-                hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+                hk_syscall::sys_nanosleep(&ts, None);
             }
             if *k <= 0 {
                 sys_exit(3);
@@ -661,7 +662,7 @@ fn key_update_quota() -> u64 {
         sys_exit(5);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st & 0x7f != 0 {
         return 80;
     }
@@ -712,12 +713,12 @@ fn key_gc() -> u64 {
             if add(i) > 0 {
                 sys_exit(0);
             }
-            hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+            hk_syscall::sys_nanosleep(&ts, None);
         }
         sys_exit(6);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st & 0x7f != 0 {
         return 80;
     }
@@ -772,7 +773,7 @@ fn key_link_perm() -> u64 {
         sys_exit(if r == EACCES { 0 } else { 4 });
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st & 0x7f != 0 {
         return 80;
     }
@@ -865,7 +866,7 @@ fn clone3_error_no_leak() -> u64 {
     }
     // Nothing to wait for
     let mut ws = 0;
-    if hk_syscall::sys_wait4(-1, &mut ws, 1, 0) != -10 {
+    if hk_syscall::sys_wait4(-1, Some(&mut ws), 1, None) != -10 {
         return 4;
     }
     // The flag combination is EINVAL before any capability check

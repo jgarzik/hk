@@ -391,7 +391,7 @@ fn denied(addr: u64) -> bool {
 /// pipe, and read() into it from the pipe (holding a word from `ok`)
 fn kernel_denied(addr: u64, ok: u64) -> bool {
     let mut fds = [0i32; 2];
-    if sys_pipe(fds.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut fds) != 0 {
         return false;
     }
     let (r, w) = (fds[0] as u64, fds[1] as u64);
@@ -499,7 +499,7 @@ fn protnone_fork() {
             sys_exit(protnone_child(p));
         }
         let mut st = 0i32;
-        if pid < 0 || sys_wait4(pid, &mut st, 0, 0) != pid || st != 0 {
+        if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid || st != 0 {
             code = 10 + ((st >> 8) & 0xff) as i64;
         } else if !denied(p + PAGE) {
             code = 2;
@@ -517,7 +517,7 @@ fn protnone_writeonly() {
         return report_code(NAME, -1);
     };
     let mut fds = [0i32; 2];
-    if sys_pipe(fds.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut fds) != 0 {
         return report_code(NAME, -2);
     }
     let (r, w) = (fds[0] as u64, fds[1] as u64);
@@ -541,7 +541,8 @@ fn protnone_writeonly() {
     };
     sys_write(w, b"x");
     let mut st = 0i32;
-    let code = if pid > 0 && (sys_wait4(pid, &mut st, 0, 0) != pid || st != 0) && code == 0 {
+    let code = if pid > 0 && (sys_wait4(pid, Some(&mut st), 0, None) != pid || st != 0) && code == 0
+    {
         4
     } else {
         code

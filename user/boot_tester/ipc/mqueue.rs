@@ -160,7 +160,7 @@ fn test_mq_rlimit() {
         hk_syscall::sys_exit(mq_rlimit_child() as u64);
     }
     let mut st = 0i32;
-    hk_syscall::sys_wait4(pid, &mut st, 0, 0);
+    hk_syscall::sys_wait4(pid, Some(&mut st), 0, None);
     crate::harness::report_step(
         b"MQ_RLIMIT",
         i64::from(st >> 8) + i64::from(st & 0x7f) * 100,
@@ -358,7 +358,7 @@ fn test_mq_notify_thread() {
         hk_syscall::sys_exit(if r == 0 { 0 } else { 1 });
     }
     let mut st = 0i32;
-    hk_syscall::sys_wait4(pid, &mut st, 0, 0);
+    hk_syscall::sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"child exit", i64::from(st), 0);
     let rn3 = sys_recvfrom(
         nl,
@@ -490,7 +490,7 @@ fn test_mq_notify_thread() {
             tv_sec: 0,
             tv_nsec: 30_000_000,
         };
-        let _ = hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+        let _ = hk_syscall::sys_nanosleep(&ts, None);
         let mut dbuf = [0u8; 512];
         while sys_recvfrom(
             nl2,
@@ -510,7 +510,7 @@ fn test_mq_notify_thread() {
         0,
     );
     let mut dst = 0i32;
-    hk_syscall::sys_wait4(dpid, &mut dst, 0, 0);
+    hk_syscall::sys_wait4(dpid, Some(&mut dst), 0, None);
     t.eq(b"drain child", i64::from(dst), 0);
     t.eq(
         b"send after full",
@@ -553,7 +553,7 @@ fn test_mq_notify_owner_exit() {
         hk_syscall::sys_exit(if notify_none(fd) == 0 { 0 } else { 1 });
     }
     let mut st = 0i32;
-    hk_syscall::sys_wait4(pid, &mut st, 0, 0);
+    hk_syscall::sys_wait4(pid, Some(&mut st), 0, None);
     let r = notify_none(fd);
     if st == 0 && r == 0 {
         pass(b"MQ_NOTIFY_OWNER_EXIT");

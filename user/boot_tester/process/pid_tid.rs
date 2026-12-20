@@ -38,7 +38,7 @@ fn leader() {
 /// The child sends its getpid and gettid
 fn fork_ids() {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     let ret = sys_fork();
     if ret == 0 {
         let ids = [sys_getpid(), sys_gettid()];
@@ -50,7 +50,7 @@ fn fork_ids() {
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
     let mut st = 0;
-    sys_wait4(ret, &mut st, 0, 0);
+    sys_wait4(ret, Some(&mut st), 0, None);
     verdict(
         b"PID_TID_FORK",
         n == 16 && ids[0] == ret && ids[1] == ret,
@@ -149,8 +149,8 @@ extern "C" fn exec_ids(_: u64) -> ! {
 fn exec_thread() {
     let mut p = [0i32; 2];
     let mut block = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
-    sys_pipe2(block.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
+    sys_pipe2(&mut block, 0);
     let pid = sys_fork();
     if pid == 0 {
         sys_dup3(p[1], 3, 0);
@@ -169,7 +169,7 @@ fn exec_thread() {
     let n = sys_read(p[0] as u64, &mut ids);
     sys_close(p[0] as u64);
     let mut st = 0;
-    let w = sys_wait4(pid, &mut st, 0, 0);
+    let w = sys_wait4(pid, Some(&mut st), 0, None);
     verdict(
         b"PID_TID_EXEC_THREAD",
         n == 16 && ids[0] == pid && ids[1] == pid && w == pid,
@@ -185,8 +185,8 @@ fn reparent() {
     sys_prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
     let mut p = [0i32; 2];
     let mut go = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
-    sys_pipe2(go.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
+    sys_pipe2(&mut go, 0);
     let child = sys_fork();
     if child == 0 {
         let gc = sys_fork();
@@ -205,11 +205,11 @@ fn reparent() {
     let mut gc = [0i64; 1];
     sys_read(p[0] as u64, &mut gc);
     let mut st = 0;
-    sys_wait4(child, &mut st, 0, 0);
+    sys_wait4(child, Some(&mut st), 0, None);
     sys_write(go[1] as u64, b"g");
     let mut ppid = [0i64; 1];
     let n = sys_read(p[0] as u64, &mut ppid);
-    let w = sys_wait4(gc[0], &mut st, 0, 0);
+    let w = sys_wait4(gc[0], Some(&mut st), 0, None);
     sys_prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0);
     for fd in [p[0], p[1], go[0], go[1]] {
         sys_close(fd as u64);
@@ -243,9 +243,9 @@ fn reparent_thread() {
     let me = sys_getpid();
     sys_prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
     let (mut p, mut go, mut cx) = ([0i32; 2], [0i32; 2], [0i32; 2]);
-    sys_pipe2(p.as_mut_ptr(), 0);
-    sys_pipe2(go.as_mut_ptr(), 0);
-    sys_pipe2(cx.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
+    sys_pipe2(&mut go, 0);
+    sys_pipe2(&mut cx, 0);
     let child = sys_fork();
     if child == 0 {
         if sys_fork() == 0 {
@@ -260,11 +260,11 @@ fn reparent_thread() {
     sys_read(p[0] as u64, &mut gc);
     sys_write(cx[1] as u64, b"x");
     let mut st = 0;
-    sys_wait4(child, &mut st, 0, 0);
+    sys_wait4(child, Some(&mut st), 0, None);
     sys_write(go[1] as u64, b"g");
     let mut ppid = [0i64; 1];
     let n = sys_read(p[0] as u64, &mut ppid);
-    let w = sys_wait4(gc[0], &mut st, 0, 0);
+    let w = sys_wait4(gc[0], Some(&mut st), 0, None);
     sys_prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0);
     for fd in [p[0], p[1], go[0], go[1], cx[0], cx[1]] {
         sys_close(fd as u64);
@@ -280,7 +280,7 @@ fn reparent_thread() {
 /// waits on a pipe nobody writes until that thread ends the process
 fn orphan(out: i32, go: i32) -> ! {
     let mut hold = [0i32; 2];
-    sys_pipe2(hold.as_mut_ptr(), 0);
+    sys_pipe2(&mut hold, 0);
     let top = unsafe { (&raw mut RSTACK as *mut u8).add(16384) as u64 };
     let arg = ((go as u64) << 32) | out as u64;
     let tid = unsafe { spawn_thread(top, report_ppid, arg, &raw mut RCTID) };

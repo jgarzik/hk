@@ -185,7 +185,7 @@ fn fork_race(fd: i32) -> R {
             unsafe { core::ptr::write_volatile(at as *mut u64, i) };
         }
         let mut st = 0i32;
-        if pid < 0 || sys_wait4(pid, &mut st, 0, 0) != pid || st != 0 {
+        if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid || st != 0 {
             child_bad = if pid < 0 {
                 pid
             } else {

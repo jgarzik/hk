@@ -120,7 +120,7 @@ fn touch_free() {
         sys_exit(toucher(before));
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     // Everything comes back (within 8MB on hk: other activity, per-CPU
     // lists; Linux also keeps more on its per-CPU lists and caches)
     let slack = if host_mode() { 32 * MB } else { 8 * MB };

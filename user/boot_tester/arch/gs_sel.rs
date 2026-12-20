@@ -67,7 +67,7 @@ fn test_gs_load_keeps_creds() {
         sys_exit(0);
     }
     let mut status: i32 = 0;
-    let r = sys_wait4(pid, &mut status, 0, 0);
+    let r = sys_wait4(pid, Some(&mut status), 0, None);
     if r == pid && status == 0 {
         pass(b"GS_SELECTOR_CREDS");
     } else {

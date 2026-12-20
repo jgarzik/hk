@@ -34,7 +34,7 @@ fn ts() -> Timespec {
 }
 
 fn sleep_wait(_: i32) {
-    sys_nanosleep(&ts(), core::ptr::null_mut());
+    sys_nanosleep(&ts(), None);
 }
 
 fn futex_wait(_: i32) {
@@ -55,7 +55,7 @@ fn futex_wait(_: i32) {
 fn test_stop() {
     let mut t = T::new(b"RESTART_AFTER_STOP");
     let mut p = [-1i32; 2];
-    sys_pipe(p.as_mut_ptr());
+    sys_pipe(&mut p);
     let waits: [(&[u8], fn(i32)); 3] = [
         (b"poll", poll_wait),
         (b"nanosleep", sleep_wait),
@@ -87,7 +87,7 @@ fn test_stop() {
             STOP_MS * 3 / 4
         };
         let mut st = 0;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         let ms = u64::from(st as u32 >> 8 & 0xff) * 50;
         t.ok(
             why,
@@ -105,7 +105,7 @@ fn test_revents() {
     const SIGALRM: u32 = 14;
     let mut t = T::new(b"POLL_EINTR_REVENTS");
     let mut p = [-1i32; 2];
-    sys_pipe(p.as_mut_ptr());
+    sys_pipe(&mut p);
     crate::time::timing::set_handler(SIGALRM, 0);
     let tv = |us| hk_syscall::ITimerVal {
         it_interval: Default::default(),
@@ -114,7 +114,7 @@ fn test_revents() {
             tv_usec: us,
         },
     };
-    hk_syscall::sys_setitimer(hk_syscall::ITIMER_REAL, &tv(100_000), core::ptr::null_mut());
+    hk_syscall::sys_setitimer(hk_syscall::ITIMER_REAL, Some(&tv(100_000)), None);
     let mut fds = [PollFd::new(p[0], 1), PollFd::new(p[0], 1)];
     fds[0].revents = 0x7f;
     fds[1].revents = 0x7f;

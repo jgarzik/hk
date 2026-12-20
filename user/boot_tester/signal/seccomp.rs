@@ -130,7 +130,7 @@ fn child(f: fn() -> u64) -> i32 {
         sys_exit(f());
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     st
 }
 
@@ -538,7 +538,7 @@ extern "C" fn tsync_after_leader(_: u64) -> ! {
         tv_sec: 0,
         tv_nsec: 50_000_000,
     };
-    hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+    hk_syscall::sys_nanosleep(&ts, None);
     let prog = [ins(RET_K, 0, 0, RET_ALLOW)];
     let r = load(&prog, SECCOMP_FILTER_FLAG_TSYNC);
     ZOMBIE_RESULT.store(r, Ordering::Release);

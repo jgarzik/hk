@@ -367,7 +367,7 @@ fn redirty(d: &BlkDev) -> R {
     });
     hk_syscall::sys_kill(pid, 9);
     let mut st = 0;
-    hk_syscall::sys_wait4(pid, &mut st, 0, 0);
+    hk_syscall::sys_wait4(pid, Some(&mut st), 0, None);
     // The pattern back
     let back = with_fd(d, O_RDWR | O_DIRECT, |fd| {
         let b = Buf::new(4096)?;

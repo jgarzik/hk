@@ -60,7 +60,7 @@ fn mq_cycle() -> i64 {
 /// One pipe, opened and closed; the errno on failure
 fn pipe_cycle() -> i64 {
     let mut fds = [0i32; 2];
-    let r = sys_pipe2(fds.as_mut_ptr(), O_CLOEXEC);
+    let r = sys_pipe2(&mut fds, O_CLOEXEC);
     if r < 0 {
         return r;
     }

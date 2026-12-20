@@ -61,7 +61,7 @@ fn settle() {
         tv_sec: 0,
         tv_nsec: 50_000_000,
     };
-    sys_nanosleep(&ts, core::ptr::null_mut());
+    sys_nanosleep(&ts, None);
 }
 
 /// A child sends each signal to pid 1; its exit status is the first
@@ -77,7 +77,7 @@ fn send_to_init(sigs: &[u32]) -> i32 {
         sys_exit(0);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     st
 }
 

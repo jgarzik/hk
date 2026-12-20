@@ -130,7 +130,7 @@ fn set_fcap_v3(path: &CStr, effective: bool, perm: u32, inh: u32, rootid: u32) -
 
 fn wait_exit(pid: i64) -> i32 {
     let mut st = 0i32;
-    if pid < 0 || sys_wait4(pid, &mut st, 0, 0) != pid {
+    if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid {
         return -1;
     }
     if st & 0x7f == 0 {
@@ -155,11 +155,11 @@ fn run_as_user(path: &CStr, mode: &CStr, nnp: bool, with_inh: bool) -> i32 {
                 pid: 0,
             };
             let mut data = [CapUserData::default(); 2];
-            if sys_capget(&mut hdr, data.as_mut_ptr()) != 0 {
+            if sys_capget(&mut hdr, Some(&mut data)) != 0 {
                 sys_exit(88);
             }
             data[0].inheritable |= CAP_NET_RAW_BIT;
-            if sys_capset(&hdr, data.as_ptr()) != 0 {
+            if sys_capset(&hdr, &data) != 0 {
                 sys_exit(89);
             }
         }

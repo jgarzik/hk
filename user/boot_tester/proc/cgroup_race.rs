@@ -210,7 +210,7 @@ fn procs_pidns() -> i64 {
             sys_exit(step);
         }
         let mut ws = 0;
-        sys_wait4(pid, &mut ws, 0, 0);
+        sys_wait4(pid, Some(&mut ws), 0, None);
         if ws & 0x7f != 0 {
             5
         } else {
@@ -293,7 +293,7 @@ fn clone_into(name: &[u8]) -> i64 {
     sys_close(fd as u64);
     if r > 0 {
         let mut ws = 0;
-        sys_wait4(r, &mut ws, 0, 0);
+        sys_wait4(r, Some(&mut ws), 0, None);
     }
     r
 }
@@ -402,7 +402,7 @@ fn cpu_max_rw() -> i64 {
             }
         }
         let mut st = 0;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         bad
     })();
     write_file(CG, b"cpu.max", b"max 100000");
@@ -490,7 +490,7 @@ fn reap(pid: i64) {
     if pid > 0 {
         sys_kill(pid, 9);
         let mut ws = 0;
-        sys_wait4(pid, &mut ws, 0, 0);
+        sys_wait4(pid, Some(&mut ws), 0, None);
     }
 }
 
@@ -502,7 +502,7 @@ fn in_child(f: impl Fn() -> i64) -> i64 {
         hk_syscall::sys_exit_group(f() as u64);
     }
     let mut ws = 0;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     if ws & 0x7f != 0 {
         101
     } else {
@@ -559,7 +559,7 @@ fn pids_into_cgroup() -> i64 {
     sys_close(fd as u64);
     let verdict = if r > 0 {
         let mut ws = 0;
-        sys_wait4(r, &mut ws, 0, 0);
+        sys_wait4(r, Some(&mut ws), 0, None);
         1
     } else if r != EAGAIN {
         2
@@ -639,7 +639,7 @@ fn pids_max_race() -> i64 {
         sh[0].store(1, Ordering::Release);
         for pid in f {
             let mut ws = 0;
-            sys_wait4(pid, &mut ws, 0, 0);
+            sys_wait4(pid, Some(&mut ws), 0, None);
         }
         if f.iter().any(|&p| p <= 0) {
             return 2;
@@ -679,7 +679,7 @@ fn pids_exit_reap() -> i64 {
             }
             // Polled, so a reap can come the moment it is a zombie
             let mut ws = 0;
-            while sys_wait4(pid, &mut ws, WNOHANG, 0) == 0 {}
+            while sys_wait4(pid, Some(&mut ws), WNOHANG, None) == 0 {}
         }
         0
     });
@@ -709,7 +709,7 @@ fn clone3_into(fd: i64) -> i64 {
     }
     if r > 0 {
         let mut ws = 0;
-        sys_wait4(r, &mut ws, 0, 0);
+        sys_wait4(r, Some(&mut ws), 0, None);
     }
     r
 }
@@ -782,7 +782,7 @@ fn cgroup_rmdir_race() -> i64 {
         let joined = sh[1].load(Ordering::Acquire) == 1;
         sh[2].store(1, Ordering::Release);
         let mut ws = 0;
-        sys_wait4(child, &mut ws, 0, 0);
+        sys_wait4(child, Some(&mut ws), 0, None);
         if joined && rm == 0 {
             bad = round as i64;
             break;
@@ -881,7 +881,7 @@ extern "C" fn mover_thread(_: u64) -> ! {
         tv_sec: 0,
         tv_nsec: 50_000_000,
     };
-    hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+    hk_syscall::sys_nanosleep(&ts, None);
     let mut d = [0u8; 12];
     let mut k = d.len();
     let mut v = pid;
@@ -915,7 +915,7 @@ fn procs_exited_leader() -> i64 {
         sys_exit(0);
     }
     let mut ws = 0;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     let current = read_num(cg, b"pids.current");
     let rm = sys_rmdir(&path(cg, b""));
     if ws != 0 {

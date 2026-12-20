@@ -74,7 +74,7 @@ pub fn run_tests() {
 /// Test basic pipe creation
 fn test_pipe_basic() {
     let mut pipefd: [i32; 2] = [0, 0];
-    let ret = sys_pipe(pipefd.as_mut_ptr());
+    let ret = sys_pipe(&mut pipefd);
 
     print(b"pipe() returned ");
     print_num(ret);
@@ -97,7 +97,7 @@ fn test_pipe_basic() {
 /// Test pipe read/write
 fn test_pipe_read_write() {
     let mut pipefd: [i32; 2] = [0, 0];
-    let ret = sys_pipe(pipefd.as_mut_ptr());
+    let ret = sys_pipe(&mut pipefd);
     if ret != 0 {
         print(b"pipe() failed with ");
         print_num(ret);
@@ -155,7 +155,7 @@ fn test_pipe_read_write() {
 /// leaves the data in the pipe
 fn test_pipe_read_edges() {
     let mut fds: [i32; 2] = [0, 0];
-    if sys_pipe2(fds.as_mut_ptr(), O_NONBLOCK) != 0 {
+    if sys_pipe2(&mut fds, O_NONBLOCK) != 0 {
         println(b"PIPE_READ_EDGES:FAIL");
         return;
     }
@@ -185,7 +185,7 @@ fn test_pipe_read_edges() {
 /// Test poll with data ready
 fn test_poll_data_ready() {
     let mut pipefd: [i32; 2] = [0, 0];
-    if sys_pipe(pipefd.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut pipefd) != 0 {
         println(b"pipe() failed");
         println(b"POLL_DATA:FAIL");
         return;
@@ -221,7 +221,7 @@ fn test_poll_data_ready() {
 /// Test poll with no data (should timeout)
 fn test_poll_no_data() {
     let mut pipefd: [i32; 2] = [0, 0];
-    if sys_pipe(pipefd.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut pipefd) != 0 {
         println(b"pipe() failed");
         println(b"POLL_TIMEOUT:FAIL");
         return;
@@ -273,7 +273,7 @@ fn test_poll_invalid_fd() {
 /// Test poll for write readiness on pipe
 fn test_poll_write_ready() {
     let mut pipefd: [i32; 2] = [0, 0];
-    if sys_pipe(pipefd.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut pipefd) != 0 {
         println(b"pipe() failed");
         println(b"POLL_WRITE:FAIL");
         return;
@@ -305,7 +305,7 @@ fn test_poll_write_ready() {
 /// Test select with data ready
 fn test_select_data_ready() {
     let mut pipefd: [i32; 2] = [0, 0];
-    if sys_pipe(pipefd.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut pipefd) != 0 {
         println(b"pipe() failed");
         println(b"SELECT_DATA:FAIL");
         return;
@@ -356,7 +356,7 @@ fn test_select_data_ready() {
 /// Test select with no data
 fn test_select_no_data() {
     let mut pipefd: [i32; 2] = [0, 0];
-    if sys_pipe(pipefd.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut pipefd) != 0 {
         println(b"pipe() failed");
         println(b"SELECT_TIMEOUT:FAIL");
         return;
@@ -782,14 +782,14 @@ fn test_msgctl_rmid() {
 fn test_splice_pipe_to_pipe() {
     // Create source pipe
     let mut src_pipe: [i32; 2] = [0, 0];
-    if sys_pipe(src_pipe.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut src_pipe) != 0 {
         println(b"SPLICE_P2P:FAIL (src pipe)");
         return;
     }
 
     // Create destination pipe
     let mut dst_pipe: [i32; 2] = [0, 0];
-    if sys_pipe(dst_pipe.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut dst_pipe) != 0 {
         sys_close(src_pipe[0] as u64);
         sys_close(src_pipe[1] as u64);
         println(b"SPLICE_P2P:FAIL (dst pipe)");
@@ -809,14 +809,7 @@ fn test_splice_pipe_to_pipe() {
     }
 
     // Splice from source to destination
-    let spliced = sys_splice(
-        src_pipe[0],
-        core::ptr::null_mut(),
-        dst_pipe[1],
-        core::ptr::null_mut(),
-        msg.len(),
-        0,
-    );
+    let spliced = sys_splice(src_pipe[0], None, dst_pipe[1], None, msg.len(), 0);
 
     print(b"splice(p2p) returned ");
     print_num(spliced);
@@ -850,9 +843,9 @@ fn test_splice_provenance() {
     let f = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
     sys_write(f as u64, &[b'A'; 64]);
     let mut p = [0i32; 2];
-    sys_pipe(p.as_mut_ptr());
+    sys_pipe(&mut p);
     let mut off: i64 = 0;
-    let s = sys_splice(f, &mut off, p[1], core::ptr::null_mut(), 8, 0);
+    let s = sys_splice(f, Some(&mut off), p[1], None, 8, 0);
     let w = sys_write(p[1] as u64, b"XXXXXXXX");
     let mut b = [0u8; 64];
     let r = sys_pread64(f, &mut b, 0);
@@ -882,14 +875,7 @@ fn test_splice_provenance() {
 
 fn test_splice_invalid_no_pipe() {
     // splice with invalid fd should fail
-    let ret = sys_splice(
-        9999,
-        core::ptr::null_mut(),
-        9998,
-        core::ptr::null_mut(),
-        100,
-        0,
-    );
+    let ret = sys_splice(9999, None, 9998, None, 100, 0);
 
     print(b"splice(no pipe) returned ");
     print_num(ret);
@@ -906,14 +892,14 @@ fn test_splice_invalid_no_pipe() {
 fn test_tee_pipe_to_pipe() {
     // Create source pipe
     let mut src_pipe: [i32; 2] = [0, 0];
-    if sys_pipe(src_pipe.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut src_pipe) != 0 {
         println(b"TEE_P2P:FAIL (src pipe)");
         return;
     }
 
     // Create destination pipe
     let mut dst_pipe: [i32; 2] = [0, 0];
-    if sys_pipe(dst_pipe.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut dst_pipe) != 0 {
         sys_close(src_pipe[0] as u64);
         sys_close(src_pipe[1] as u64);
         println(b"TEE_P2P:FAIL (dst pipe)");
@@ -966,7 +952,7 @@ fn test_tee_pipe_to_pipe() {
 /// Test that tee to the same pipe returns EINVAL
 fn test_tee_invalid_same_pipe() {
     let mut pipefd: [i32; 2] = [0, 0];
-    if sys_pipe(pipefd.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut pipefd) != 0 {
         println(b"TEE_SAME:FAIL (pipe)");
         return;
     }
@@ -995,7 +981,7 @@ fn test_tee_invalid_same_pipe() {
 /// Test vmsplice to write user memory into pipe
 fn test_vmsplice_to_pipe() {
     let mut pipefd: [i32; 2] = [0, 0];
-    if sys_pipe(pipefd.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut pipefd) != 0 {
         println(b"VMSPLICE:FAIL (pipe)");
         return;
     }
@@ -1037,7 +1023,7 @@ fn test_vmsplice_from_pipe() {
     const EBADF: i64 = -9;
     let mut t = crate::harness::T::new(b"VMSPLICE_FROM_PIPE");
     let mut p: [i32; 2] = [0, 0];
-    if !t.eq(b"pipe", sys_pipe(p.as_mut_ptr()), 0) {
+    if !t.eq(b"pipe", sys_pipe(&mut p), 0) {
         t.done();
         return;
     }
@@ -1084,14 +1070,14 @@ fn test_sendfile_to_pipe() {
 
     // Create destination pipe
     let mut pipefd: [i32; 2] = [0, 0];
-    if sys_pipe(pipefd.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut pipefd) != 0 {
         sys_close(fd as u64);
         println(b"SENDFILE_PIPE:FAIL (pipe)");
         return;
     }
 
     // Sendfile from file to pipe
-    let sent = sys_sendfile(pipefd[1], fd as i32, core::ptr::null_mut(), 17);
+    let sent = sys_sendfile(pipefd[1], fd as i32, None, 17);
 
     print(b"sendfile(file->pipe) returned ");
     print_num(sent);
@@ -1120,14 +1106,14 @@ fn test_sendfile_to_pipe() {
 fn test_sendfile_invalid_pipe_input() {
     // Create a pipe
     let mut pipefd: [i32; 2] = [0, 0];
-    if sys_pipe(pipefd.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut pipefd) != 0 {
         println(b"SENDFILE_INV:FAIL (pipe)");
         return;
     }
 
     // Create another pipe as destination
     let mut dst_pipe: [i32; 2] = [0, 0];
-    if sys_pipe(dst_pipe.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut dst_pipe) != 0 {
         sys_close(pipefd[0] as u64);
         sys_close(pipefd[1] as u64);
         println(b"SENDFILE_INV:FAIL (dst pipe)");
@@ -1138,7 +1124,7 @@ fn test_sendfile_invalid_pipe_input() {
     sys_write(pipefd[1] as u64, b"x");
 
     // sendfile with pipe as input should return EINVAL
-    let ret = sys_sendfile(dst_pipe[1], pipefd[0], core::ptr::null_mut(), 1);
+    let ret = sys_sendfile(dst_pipe[1], pipefd[0], None, 1);
 
     print(b"sendfile(pipe input) returned ");
     print_num(ret);

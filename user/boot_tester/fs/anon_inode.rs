@@ -134,7 +134,7 @@ fn anon_shared() {
 fn pipe_ino() {
     let mut a = [0i32; 2];
     let mut b = [0i32; 2];
-    if sys_pipe2(a.as_mut_ptr(), 0) != 0 || sys_pipe2(b.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut a, 0) != 0 || sys_pipe2(&mut b, 0) != 0 {
         println(b"PIPE_INO:FAIL pipe2");
         return;
     }
@@ -183,7 +183,7 @@ fn anon_setattr() {
     let fd = sys_eventfd2(0, 0);
     let a = sys_fchmod(fd as i32, 0o644);
     let b = sys_fchown(fd as i32, u32::MAX, u32::MAX);
-    let c = sys_utimensat(fd as i32, None, core::ptr::null(), 0);
+    let c = sys_utimensat(fd as i32, None, None, 0);
     let mut st = Stat::default();
     sys_fstat(fd as i32, &mut st);
     sys_close(fd as u64);
@@ -215,7 +215,7 @@ fn pause() {
         tv_sec: 0,
         tv_nsec: 30_000_000,
     };
-    sys_nanosleep(&ts, core::ptr::null_mut());
+    sys_nanosleep(&ts, None);
 }
 
 fn chmod_ctime() {

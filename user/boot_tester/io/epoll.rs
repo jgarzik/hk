@@ -101,7 +101,7 @@ fn test_epoll_add_del() {
 
     // Create a pipe
     let mut pipefd = [0i32; 2];
-    let ret = sys_pipe2(pipefd.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut pipefd, 0);
     if ret < 0 {
         print(b"EPOLL_ADD_DEL:FAIL: pipe2 returned ");
         print_num(ret);
@@ -149,7 +149,7 @@ fn test_epoll_wait_pipe() {
     }
 
     let mut pipefd = [0i32; 2];
-    let ret = sys_pipe2(pipefd.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut pipefd, 0);
     if ret < 0 {
         print(b"EPOLL_WAIT_PIPE:FAIL: pipe2 returned ");
         print_num(ret);
@@ -376,7 +376,7 @@ fn test_epoll_modify() {
     }
 
     let mut pipefd = [0i32; 2];
-    let ret = sys_pipe2(pipefd.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut pipefd, 0);
     if ret < 0 {
         print(b"EPOLL_MODIFY:FAIL: pipe2 returned ");
         print_num(ret);
@@ -561,7 +561,7 @@ fn test_epoll_pwait2_with_data() {
     }
 
     let mut pipefd = [0i32; 2];
-    let ret = sys_pipe2(pipefd.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut pipefd, 0);
     if ret < 0 {
         fail_num(b"EPOLL_PWAIT2_DATA:FAIL: pipe2 returned ", ret);
         sys_close(epfd as u64);
@@ -631,7 +631,7 @@ fn test_epoll_close_eof() {
     let step = (|| {
         let epfd = sys_epoll_create1(0) as i32;
         let mut p = [0i32; 2];
-        if epfd < 0 || sys_pipe2(p.as_mut_ptr(), O_NONBLOCK) < 0 {
+        if epfd < 0 || sys_pipe2(&mut p, O_NONBLOCK) < 0 {
             return 1;
         }
         let ev = EpollEvent::new(EPOLLOUT, 1);
@@ -703,7 +703,7 @@ fn test_epoll_et_rearm() {
     let step = (|| {
         let epfd = sys_epoll_create1(0) as i32;
         let mut p = [0i32; 2];
-        if epfd < 0 || sys_pipe2(p.as_mut_ptr(), 0) < 0 {
+        if epfd < 0 || sys_pipe2(&mut p, 0) < 0 {
             return 1;
         }
         let ev = EpollEvent::new(EPOLLIN | EPOLLET, 7);
@@ -773,7 +773,7 @@ fn test_epoll_hup_events0() {
     let step = (|| {
         let epfd = sys_epoll_create1(0) as i32;
         let mut p = [0i32; 2];
-        if epfd < 0 || sys_pipe2(p.as_mut_ptr(), 0) < 0 {
+        if epfd < 0 || sys_pipe2(&mut p, 0) < 0 {
             return 1;
         }
         let ev = EpollEvent::new(0, 5);
@@ -800,7 +800,7 @@ fn test_epoll_et_partial_read() {
     let step = (|| {
         let epfd = sys_epoll_create1(0) as i32;
         let mut p = [0i32; 2];
-        if epfd < 0 || sys_pipe2(p.as_mut_ptr(), 0) < 0 {
+        if epfd < 0 || sys_pipe2(&mut p, 0) < 0 {
             return 1;
         }
         let ev = EpollEvent::new(EPOLLIN | EPOLLET, 6);
@@ -842,7 +842,7 @@ fn et_waiter(epfd: i32) -> i64 {
 /// The exit code of child `pid`, -1 if it did not exit
 fn exit_code(pid: i64) -> i32 {
     let mut st = 0i32;
-    if pid <= 0 || hk_syscall::sys_wait4(pid, &mut st, 0, 0) != pid || st & 0x7f != 0 {
+    if pid <= 0 || hk_syscall::sys_wait4(pid, Some(&mut st), 0, None) != pid || st & 0x7f != 0 {
         return -1;
     }
     (st >> 8) & 0xff
@@ -855,7 +855,7 @@ fn test_epoll_et_two_waiters() {
     let step = (|| {
         let epfd = sys_epoll_create1(0) as i32;
         let mut p = [0i32; 2];
-        if epfd < 0 || sys_pipe2(p.as_mut_ptr(), 0) < 0 {
+        if epfd < 0 || sys_pipe2(&mut p, 0) < 0 {
             return 1;
         }
         let ev = EpollEvent::new(EPOLLIN | EPOLLET, 9);

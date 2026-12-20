@@ -60,7 +60,7 @@ fn spec(value: i64, interval: i64) -> ITimerSpec {
 
 fn sleep_ns(ns: i64) {
     let r = ts(ns);
-    sys_nanosleep(&r, core::ptr::null_mut());
+    sys_nanosleep(&r, None);
 }
 
 /// Read a timerfd's expiration count (or a negative errno)
@@ -76,7 +76,7 @@ fn test_timerfd_abstime_rt() {
     t.ok(b"create", fd >= 0, fd);
     let start = clock_ns(CLOCK_MONOTONIC);
     let s = spec(clock_ns(CLOCK_REALTIME) + 50_000_000, 0);
-    let r = sys_timerfd_settime(fd as i32, TFD_TIMER_ABSTIME, &s, core::ptr::null_mut());
+    let r = sys_timerfd_settime(fd as i32, TFD_TIMER_ABSTIME, &s, None);
     t.eq(b"settime", r, 0);
     t.eq(b"read", tfd_read(fd), 1);
     let el = clock_ns(CLOCK_MONOTONIC) - start;
@@ -92,7 +92,7 @@ fn test_timerfd_cancel_on_set() {
     let flags = TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET;
     t.eq(
         b"settime",
-        sys_timerfd_settime(fd as i32, flags, &s, core::ptr::null_mut()),
+        sys_timerfd_settime(fd as i32, flags, &s, None),
         0,
     );
     t.eq(b"read before", tfd_read(fd), EAGAIN);
@@ -123,7 +123,7 @@ fn test_timerfd_cancel_toggle() {
     let fd = sys_timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK);
     let set = |flags| {
         let s = spec(clock_ns(CLOCK_REALTIME) + 60_000_000_000, 0);
-        sys_timerfd_settime(fd as i32, flags, &s, core::ptr::null_mut())
+        sys_timerfd_settime(fd as i32, flags, &s, None)
     };
     let cancel = TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET;
     t.eq(b"settime cancel", set(cancel), 0);
@@ -142,11 +142,7 @@ fn test_timerfd_periodic_count() {
     let fd = sys_timerfd_create(CLOCK_MONOTONIC, 0);
     let s = spec(10_000_000, 10_000_000);
     let start = clock_ns(CLOCK_MONOTONIC);
-    t.eq(
-        b"settime",
-        sys_timerfd_settime(fd as i32, 0, &s, core::ptr::null_mut()),
-        0,
-    );
+    t.eq(b"settime", sys_timerfd_settime(fd as i32, 0, &s, None), 0);
     sleep_ns(200_000_000);
     let n = tfd_read(fd);
     let want = (clock_ns(CLOCK_MONOTONIC) - start) / 10_000_000;
@@ -164,13 +160,13 @@ fn test_posix_timer_abstime_rt() {
     let mut id = -1i32;
     t.eq(
         b"create",
-        sys_timer_create(CLOCK_REALTIME, &sev, &mut id),
+        sys_timer_create(CLOCK_REALTIME, Some(&sev), &mut id),
         0,
     );
     let s = spec(clock_ns(CLOCK_REALTIME) + 100_000_000, 0);
     t.eq(
         b"settime",
-        sys_timer_settime(id, TIMER_ABSTIME, &s, core::ptr::null_mut()),
+        sys_timer_settime(id, TIMER_ABSTIME, &s, None),
         0,
     );
     let mut cur = spec(0, 0);
@@ -191,7 +187,7 @@ fn test_timer_tiny_period() {
     let s = spec(1, 1);
     t.eq(
         b"timerfd settime",
-        sys_timerfd_settime(fd as i32, 0, &s, core::ptr::null_mut()),
+        sys_timerfd_settime(fd as i32, 0, &s, None),
         0,
     );
     let sev = SigEvent {
@@ -201,14 +197,10 @@ fn test_timer_tiny_period() {
     let mut id = -1i32;
     t.eq(
         b"timer_create",
-        sys_timer_create(CLOCK_MONOTONIC, &sev, &mut id),
+        sys_timer_create(CLOCK_MONOTONIC, Some(&sev), &mut id),
         0,
     );
-    t.eq(
-        b"timer settime",
-        sys_timer_settime(id, 0, &s, core::ptr::null_mut()),
-        0,
-    );
+    t.eq(b"timer settime", sys_timer_settime(id, 0, &s, None), 0);
     // Every CPU's tasks still run: a short sleep is not held up
     let start = clock_ns(CLOCK_MONOTONIC);
     sleep_ns(20_000_000);

@@ -511,12 +511,12 @@ pub fn sys_lchown(pathname: &CStr, owner: u32, group: u32) -> i64 {
 }
 
 /// stat(pathname, statbuf) - compatibility wrapper
-pub fn sys_stat(pathname: &CStr, statbuf: *mut Stat) -> i64 {
+pub fn sys_stat(pathname: &CStr, statbuf: &mut Stat) -> i64 {
     sys_fstatat(AT_FDCWD, pathname, statbuf, 0)
 }
 
 /// lstat(pathname, statbuf) - compatibility wrapper
-pub fn sys_lstat(pathname: &CStr, statbuf: *mut Stat) -> i64 {
+pub fn sys_lstat(pathname: &CStr, statbuf: &mut Stat) -> i64 {
     sys_fstatat(AT_FDCWD, pathname, statbuf, AT_SYMLINK_NOFOLLOW)
 }
 
@@ -527,7 +527,7 @@ pub fn sys_rename(oldpath: &CStr, newpath: &CStr) -> i64 {
 
 /// sys_pipe - wrapper that calls pipe2 with flags=0
 #[inline(always)]
-pub fn sys_pipe(pipefd: *mut i32) -> i64 {
+pub fn sys_pipe(pipefd: &mut [i32; 2]) -> i64 {
     sys_pipe2(pipefd, 0)
 }
 

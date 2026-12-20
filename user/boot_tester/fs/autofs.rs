@@ -170,7 +170,7 @@ fn ensure_autofs_loaded() -> i32 {
 fn wait_child(pid: i64) -> i32 {
     let mut st = 0i32;
     loop {
-        let r = sys_wait4(pid, &mut st, 0, 0);
+        let r = sys_wait4(pid, Some(&mut st), 0, None);
         if r == -4 {
             continue;
         }
@@ -209,7 +209,7 @@ pub fn run_tests() {
     // 2. Direct automount + AT_NO_AUTOMOUNT + /dev/autofs ioctls + trigger/READY
     let _ = sys_mkdir(c"/tmp/auto_dir", 0o755);
     let mut pipefd = [0i32; 2];
-    if sys_pipe2(pipefd.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut pipefd, 0) != 0 {
         sys_close(devfd as u64);
         fail(b"AUTOFS_DIRECT", b"pipe2", -1);
         return;
@@ -396,7 +396,7 @@ pub fn run_tests() {
     // 3. Direct automount FAIL path (daemon replies FAIL -> waiter gets ENOENT)
     let _ = sys_mkdir(c"/tmp/auto_fail", 0o755);
     let mut p2 = [0i32; 2];
-    if sys_pipe2(p2.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut p2, 0) != 0 {
         fail(b"AUTOFS_DIRECT_DENY", b"pipe2", -1);
         return;
     }
@@ -459,7 +459,7 @@ pub fn run_tests() {
     // 4. Indirect automount + AUTOFS_IOC_READY on root dir fd
     let _ = sys_mkdir(c"/tmp/auto_ind", 0o755);
     let mut p3 = [0i32; 2];
-    if sys_pipe2(p3.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut p3, 0) != 0 {
         fail(b"AUTOFS_INDIRECT", b"pipe2", -1);
         return;
     }

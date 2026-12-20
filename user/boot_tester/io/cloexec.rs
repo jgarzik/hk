@@ -68,7 +68,7 @@ fn test_exec(name: &[u8], shared: bool) {
         exec_fdcheck();
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let mine = if shared {
         sys_fcntl(10, F_GETFD, 0)
     } else {

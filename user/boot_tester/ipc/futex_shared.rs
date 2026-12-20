@@ -182,7 +182,7 @@ fn shared_moved() {
     }
     let woke = wake_shared(w as *mut u32);
     let mut st = 0i32;
-    let waited = sys_wait4(pid, &mut st, 0, 0);
+    let waited = sys_wait4(pid, Some(&mut st), 0, None);
     sys_munmap(w as u64, PAGE);
     let code = (st >> 8) & 0xff;
     report(
@@ -225,7 +225,7 @@ fn private_split() {
         sleep_ms(10);
     }
     let mut st = 0i32;
-    let waited = sys_wait4(pid, &mut st, 0, 0);
+    let waited = sys_wait4(pid, Some(&mut st), 0, None);
     sys_munmap(w as u64, PAGE);
     let code = (st >> 8) & 0xff;
     report(

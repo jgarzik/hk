@@ -470,10 +470,10 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
     let mut p_go = [0i32; 2];
     let mut p_srv = [0i32; 2];
     let mut p_done = [0i32; 2];
-    if sys_pipe2(p_ready.as_mut_ptr(), 0) != 0
-        || sys_pipe2(p_go.as_mut_ptr(), 0) != 0
-        || sys_pipe2(p_srv.as_mut_ptr(), 0) != 0
-        || sys_pipe2(p_done.as_mut_ptr(), 0) != 0
+    if sys_pipe2(&mut p_ready, 0) != 0
+        || sys_pipe2(&mut p_go, 0) != 0
+        || sys_pipe2(&mut p_srv, 0) != 0
+        || sys_pipe2(&mut p_done, 0) != 0
     {
         t.ok(b"pipe", false, 0);
         return false;
@@ -633,7 +633,7 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
         // Let child exit so its netns tears down, then verify vx0 disappears too.
         let _ = sys_write(p_done[1] as u64, b"D");
         let mut st = 0i32;
-        let _ = sys_wait4(pid, &mut st, 0, 0);
+        let _ = sys_wait4(pid, Some(&mut st), 0, None);
         t.eq(b"child exit", st as i64, 0);
 
         // Wait up to 2s for async netns cleanup workqueue to delete vx0.
@@ -649,7 +649,7 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
     } else {
         let _ = sys_write(p_go[1] as u64, &[0u8]);
         let mut st = 0i32;
-        let _ = sys_wait4(pid, &mut st, 0, 0);
+        let _ = sys_wait4(pid, Some(&mut st), 0, None);
         t.ok(b"nl open", false, 0);
     }
 
@@ -925,10 +925,10 @@ fn test_move_netns(name: &'static [u8]) -> bool {
     let mut p_moved = [0i32; 2];
     let mut p_srv = [0i32; 2];
     let mut p_done = [0i32; 2];
-    if sys_pipe2(p_ready.as_mut_ptr(), 0) != 0
-        || sys_pipe2(p_moved.as_mut_ptr(), 0) != 0
-        || sys_pipe2(p_srv.as_mut_ptr(), 0) != 0
-        || sys_pipe2(p_done.as_mut_ptr(), 0) != 0
+    if sys_pipe2(&mut p_ready, 0) != 0
+        || sys_pipe2(&mut p_moved, 0) != 0
+        || sys_pipe2(&mut p_srv, 0) != 0
+        || sys_pipe2(&mut p_done, 0) != 0
     {
         t.ok(b"pipe", false, 0);
         return false;
@@ -1112,7 +1112,7 @@ fn test_move_netns(name: &'static [u8]) -> bool {
 
     let _ = sys_write(p_done[1] as u64, b"D");
     let mut st = 0i32;
-    let _ = sys_wait4(pid, &mut st, 0, 0);
+    let _ = sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"child exit", st as i64, 0);
 
     for f in [
@@ -1537,8 +1537,8 @@ fn test_create_del_edges(name: &'static [u8]) -> bool {
     // Unnamed veth created with IFLA_NET_NS_PID puts BOTH ends in target netns.
     let mut p_ready = [-1i32; 2];
     let mut p_go = [-1i32; 2];
-    t.eq(b"pipe1", sys_pipe2(p_ready.as_mut_ptr(), 0), 0);
-    t.eq(b"pipe2", sys_pipe2(p_go.as_mut_ptr(), 0), 0);
+    t.eq(b"pipe1", sys_pipe2(&mut p_ready, 0), 0);
+    t.eq(b"pipe2", sys_pipe2(&mut p_go, 0), 0);
     let cpid = sys_fork();
     if cpid == 0 {
         let _ = sys_close(p_ready[0] as u64);
@@ -1585,7 +1585,7 @@ fn test_create_del_edges(name: &'static [u8]) -> bool {
     );
     let _ = sys_write(p_go[1] as u64, b"G");
     let mut st = 0i32;
-    let _ = sys_wait4(cpid, &mut st, 0, 0);
+    let _ = sys_wait4(cpid, Some(&mut st), 0, None);
     t.eq(b"uv_ns child ok", i64::from(st), 0);
     let _ = sys_close(p_ready[0] as u64);
     let _ = sys_close(p_go[1] as u64);
@@ -1773,8 +1773,8 @@ fn test_move_sysfs_uevent() {
 
     let mut p_ready = [-1i32; 2];
     let mut p_go = [-1i32; 2];
-    t.eq(b"pipe1", sys_pipe2(p_ready.as_mut_ptr(), 0), 0);
-    t.eq(b"pipe2", sys_pipe2(p_go.as_mut_ptr(), 0), 0);
+    t.eq(b"pipe1", sys_pipe2(&mut p_ready, 0), 0);
+    t.eq(b"pipe2", sys_pipe2(&mut p_go, 0), 0);
 
     let cpid = sys_fork();
     if cpid == 0 {
@@ -1861,7 +1861,7 @@ fn test_move_sysfs_uevent() {
 
     let _ = sys_write(p_go[1] as u64, b"G");
     let mut st = 0i32;
-    let _ = sys_wait4(cpid, &mut st, 0, 0);
+    let _ = sys_wait4(cpid, Some(&mut st), 0, None);
     t.eq(b"new netns add uevent", i64::from(st), 0);
 
     let _ = sys_close(uev_old as u64);

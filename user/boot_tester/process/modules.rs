@@ -64,7 +64,7 @@ fn test_syscall_errors() -> R {
         sys_exit(0);
     }
     let mut status: i32 = 0;
-    let w = sys_wait4(pid, &mut status, 0, 0);
+    let w = sys_wait4(pid, Some(&mut status), 0, None);
     check(b"wait4", w == pid, w)?;
     check(b"unpriv_eperm", status == 0, status as i64)?;
 
@@ -207,7 +207,7 @@ fn test_hk_ko_lifecycle() -> R {
         sys_exit(127);
     }
     let mut st: i32 = 0;
-    let _ = sys_wait4(pid, &mut st as *mut i32, 0, 0);
+    let _ = sys_wait4(pid, Some(&mut st), 0, None);
     check(b"modprobe_dep_status", st == 0, i64::from(st))?;
     let n = read_file(c"/proc/modules", &mut buf);
     check(

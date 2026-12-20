@@ -104,7 +104,7 @@ pub fn accept(l: i32) -> i32 {
 
 pub fn wait_child(pid: i64) -> i32 {
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     st
 }
 
@@ -382,7 +382,7 @@ fn test_lock_sock_concurrent() {
     let s = accept(l);
     set_timeo(s, 20_000);
     let mut pipe = [-1i32; 2];
-    sys_pipe(pipe.as_mut_ptr());
+    sys_pipe(&mut pipe);
     // Data workers first (reaped first), then the pollers
     let mut pids = [0i64; 6];
     for (i, pid) in pids.iter_mut().enumerate() {

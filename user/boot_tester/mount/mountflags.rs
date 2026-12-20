@@ -78,7 +78,7 @@ fn test_ro_ops() {
         (b"chown", sys_chown(c"/tmp/mnt_rops/f", 0, 0)),
         (
             b"utimens",
-            sys_utimensat(AT_FDCWD, Some(c"/tmp/mnt_rops/f"), core::ptr::null(), 0),
+            sys_utimensat(AT_FDCWD, Some(c"/tmp/mnt_rops/f"), None, 0),
         ),
         (
             b"setxattr",
@@ -265,7 +265,7 @@ fn test_noexec_fd_passed() {
     }
     sys_write(sv[0] as u64, b"x");
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     f += chk(n, b"child", st as i64, 0);
     sys_close(sv[0] as u64);
     sys_close(sv[1] as u64);
@@ -326,7 +326,7 @@ fn test_eperm() {
         sys_exit(f as u64);
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     sys_rmdir(c"/tmp/mnt_perm");
     if st == 0 {
         pass(b"MOUNT_EPERM");
@@ -409,7 +409,7 @@ fn exec_status(path: &CStr) -> i64 {
         sys_exit((-r) as u64);
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     ((st >> 8) & 0xff) as i64
 }
 
@@ -573,7 +573,7 @@ fn protected_follow() -> i64 {
         sys_exit(o.unsigned_abs() & 0xff);
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     set(b"0");
     -i64::from((st >> 8) & 0xff)
 }

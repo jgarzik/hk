@@ -69,7 +69,7 @@ fn test_ptrace_regs() {
         sys_exit(0);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let mut regs = [0u64; 27];
     let mut r = sys_ptrace(GETREGS, pid, 0, regs.as_mut_ptr() as u64);
     let mut bad = (r != 0) as i64;
@@ -95,7 +95,7 @@ fn test_ptrace_regs() {
         bad += 1000;
     }
     sys_kill(pid, 9);
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     verdict(b"TLS_PTRACE_RANGE", bad == 0 && st & 0x7f == 9, bad);
 }
 
@@ -111,7 +111,7 @@ fn test_clone_settls() {
             }
             if pid > 0 {
                 let mut st = 0i32;
-                sys_wait4(pid, &mut st, 0, 0);
+                sys_wait4(pid, Some(&mut st), 0, None);
             }
             if pid != -1 {
                 bad += 1;
@@ -129,7 +129,7 @@ fn test_clone_settls() {
             sys_exit((t != V) as u64);
         }
         let mut st = 0i32;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         verdict(b"TLS_CLONE_RANGE", pid > 0 && st == 0, st as i64);
     }
 }

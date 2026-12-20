@@ -121,7 +121,7 @@ fn argc0(name: &[u8], array: bool) {
         sys_exit((-r) as u64 & 0xff);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     print(name);
     if st & 0x7f == 0 && (st >> 8) & 0xff == 123 {
         println(b":OK");
@@ -150,7 +150,7 @@ fn case_rl(name: &[u8], want: i64, setup: fn(), build: fn(&mut [*const u8]) -> u
         sys_exit((-r) as u64 & 0xff);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     print(name);
     if st & 0x7f == 0 && i64::from((st >> 8) & 0xff) == want {
         println(b":OK");

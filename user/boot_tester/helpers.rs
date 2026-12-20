@@ -79,7 +79,7 @@ pub fn run_modprobe(arg: &CStr) -> bool {
         sys_exit(127);
     }
     let mut st: i32 = 0;
-    let _ = sys_wait4(pid, &mut st as *mut i32, 0, 0);
+    let _ = sys_wait4(pid, Some(&mut st), 0, None);
     st == 0
 }
 
@@ -230,7 +230,7 @@ pub fn wait_usb_disks() -> bool {
         if there(c"/dev/sda") && there(c"/dev/sdb") && there(c"/dev/sg1") {
             return true;
         }
-        hk_syscall::sys_nanosleep(&tick, core::ptr::null_mut());
+        hk_syscall::sys_nanosleep(&tick, None);
     }
     false
 }
@@ -486,7 +486,7 @@ pub fn freeswap_within(want: i64, tol: i64) -> Result<i64, i64> {
         if (got - want).abs() <= tol {
             return Ok(got);
         }
-        hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+        hk_syscall::sys_nanosleep(&ts, None);
     }
     Err(got)
 }
@@ -497,7 +497,7 @@ pub fn msleep(ms: u64) {
         tv_sec: (ms / 1000) as i64,
         tv_nsec: ((ms % 1000) * 1_000_000) as i64,
     };
-    sys_nanosleep(&ts, core::ptr::null_mut());
+    sys_nanosleep(&ts, None);
 }
 
 /// Sleep `ms` milliseconds
@@ -506,12 +506,12 @@ pub fn sleep_ms(ms: i64) {
         tv_sec: ms / 1000,
         tv_nsec: (ms % 1000) * 1_000_000,
     };
-    sys_nanosleep(&ts, core::ptr::null_mut());
+    sys_nanosleep(&ts, None);
 }
 
 /// SIGKILL `pid` and reap it
 pub fn reap(pid: i64) {
     sys_kill(pid, SIGKILL);
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
 }

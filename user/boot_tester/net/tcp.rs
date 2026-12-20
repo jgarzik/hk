@@ -77,7 +77,7 @@ fn test_tcp_loopback() {
 
         // Wait for child
         let mut status: i32 = 0;
-        sys_wait4(-1, &mut status, 0, 0);
+        sys_wait4(-1, Some(&mut status), 0, None);
 
         pass(b"TCP_LOOPBACK");
     }

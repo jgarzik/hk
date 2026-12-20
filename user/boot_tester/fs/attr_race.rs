@@ -108,7 +108,7 @@ fn chmod_chown_race() -> R {
             }
         }
         let mut ws = 0;
-        sys_wait4(pid, &mut ws, 0, 0);
+        sys_wait4(pid, Some(&mut ws), 0, None);
         check(b"child", ws == 0, (ws >> 8) as i64)?;
         check(b"setuid root", bad.is_none(), bad.unwrap_or(0) as i64)
     })();
@@ -152,7 +152,7 @@ fn size_publish() -> R {
         }
     }
     let mut ws = 0;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     sys_close(rd as u64);
     sys_close(fd as u64);
     sys_unlink(SIZE_FILE);
@@ -197,7 +197,7 @@ fn fallocate_modes() -> R {
         sys_close(rd as u64);
         check(b"read-only", r == -9, r)?;
         let mut p = [0i32; 2];
-        hk_syscall::sys_pipe2(p.as_mut_ptr(), 0);
+        hk_syscall::sys_pipe2(&mut p, 0);
         let r = f(p[1] as i64, 0, 0, 1);
         sys_close(p[0] as u64);
         sys_close(p[1] as u64);
@@ -269,7 +269,7 @@ fn fallocate_race() -> R {
         hk_syscall::sys_fallocate(fd as i32, 0, 0, (size + CHUNK as u64) as i64);
     }
     let mut ws = 0;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     sys_close(fd as u64);
     sys_unlink(FALLOC_FILE);
     check(b"size went back", bad.is_none(), bad.unwrap_or(0))

@@ -156,7 +156,7 @@ fn test_write_limits(prefix: &CStr, fs_name: &[u8]) {
             hk_syscall::sys_exit(6);
         }
         let mut st = 0i32;
-        hk_syscall::sys_wait4(pid, &mut st, 0, 0);
+        hk_syscall::sys_wait4(pid, Some(&mut st), 0, None);
         if st & 0x7f != SIGXFSZ {
             return 10 + ((st >> 8) & 0xff) as i64;
         }
@@ -173,7 +173,7 @@ fn test_write_limits(prefix: &CStr, fs_name: &[u8]) {
             hk_syscall::sys_exit(7);
         }
         let mut st = 0i32;
-        hk_syscall::sys_wait4(pid, &mut st, 0, 0);
+        hk_syscall::sys_wait4(pid, Some(&mut st), 0, None);
         if st & 0x7f != SIGXFSZ {
             return 30 + ((st >> 8) & 0xff) as i64;
         }

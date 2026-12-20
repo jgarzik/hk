@@ -141,7 +141,7 @@ fn remount_ro_race() -> i64 {
         sys_sched_yield();
     }
     let mut ws = 0;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     let bad = sh[1].load(Ordering::Relaxed) as i64;
     sys_munmap(p as u64, 4096);
     sys_close(keep as u64);

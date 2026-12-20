@@ -139,7 +139,7 @@ fn in_children(f: fn(usize, &[AtomicI32]), out: &[AtomicI32]) -> bool {
     let mut ok = true;
     for p in pids {
         let mut ws = 0;
-        ok &= p > 0 && sys_wait4(p, &mut ws, 0, 0) == p && ws == 0;
+        ok &= p > 0 && sys_wait4(p, Some(&mut ws), 0, None) == p && ws == 0;
     }
     ok
 }
@@ -380,7 +380,7 @@ fn sem_getall_sum() -> R {
     }
     for p in pids {
         let mut ws = 0;
-        sys_wait4(p, &mut ws, 0, 0);
+        sys_wait4(p, Some(&mut ws), 0, None);
     }
     unshare(sh);
     check(b"sum", bad.is_none(), bad.unwrap_or(0) as i64)
@@ -398,7 +398,7 @@ fn sem_undo(child: fn(i32) -> u64, want: i64) -> R {
         sys_exit(child(set.0));
     }
     let mut ws = 0;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     check(b"child", ws == 0, (ws >> 8) as i64)?;
     check(b"value", set.get(0) == want, set.get(0))
 }
@@ -420,7 +420,7 @@ fn undo_sysvsem_child(id: i32) -> u64 {
         return 2;
     }
     let mut ws = 0;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     if ws != 0 {
         return 3;
     }
@@ -449,7 +449,7 @@ fn sem_undo_unshare_ipc() -> R {
     let v = set.get(0);
     flag[0].store(2, Ordering::Release);
     let mut ws = 0;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     unshare(flag);
     check(b"semop and unshare", ok, 0)?;
     check(b"undone at unshare", v == 0, v)
@@ -462,7 +462,7 @@ fn sem_clone_newipc_sysvsem() -> R {
     }
     if r > 0 {
         let mut ws = 0;
-        sys_wait4(r, &mut ws, 0, 0);
+        sys_wait4(r, Some(&mut ws), 0, None);
     }
     check(b"EINVAL", r == EINVAL, r)
 }
@@ -536,11 +536,11 @@ fn sem_undo_wake() -> R {
             tv_sec: 0,
             tv_nsec: 5_000_000,
         };
-        hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+        hk_syscall::sys_nanosleep(&ts, None);
     }
     let r = set.op(&[Sembuf::new(0, 1, 0)]);
     let mut ws = 0;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     check(b"up", r == 0, r)?;
     check(b"child", ws == 0, (ws >> 8) as i64)?;
     // Taken by the child, given back by its exit
@@ -574,7 +574,7 @@ fn sem_ncnt() -> R {
             tv_sec: 0,
             tv_nsec: 5_000_000,
         };
-        hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+        hk_syscall::sys_nanosleep(&ts, None);
     }
     let r = (|| {
         check(b"ncnt 0", cnt(GETNCNT, 0) == 1, cnt(GETNCNT, 0))?;
@@ -587,7 +587,7 @@ fn sem_ncnt() -> R {
     let mut ok = true;
     for p in [a, b] {
         let mut ws = 0;
-        ok &= sys_wait4(p, &mut ws, 0, 0) == p && ws == 0;
+        ok &= sys_wait4(p, Some(&mut ws), 0, None) == p && ws == 0;
     }
     r?;
     check(b"EIDRM", ok, 0)
@@ -711,7 +711,7 @@ fn msgctl_qbytes() -> R {
         sys_exit(qbytes_child());
     }
     let mut ws = 0;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     check(b"step", ws == 0, (ws >> 8) as i64)
 }
 
@@ -763,7 +763,7 @@ fn msg_stat_stress() -> R {
     }
     for p in pids {
         let mut ws = 0;
-        sys_wait4(p, &mut ws, 0, 0);
+        sys_wait4(p, Some(&mut ws), 0, None);
     }
     let failed = (1..3)
         .map(|i| sh[i].load(Ordering::Relaxed))

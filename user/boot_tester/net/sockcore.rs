@@ -140,7 +140,7 @@ fn test_create_errors() {
 fn test_not_socket() {
     let mut t = T::new(b"SOCKCORE_ENOTSOCK");
     let mut p = [0i32; 2];
-    sys_pipe(p.as_mut_ptr());
+    sys_pipe(&mut p);
     let mut a = sin(ANY, 0);
     let mut len = 16u32;
     let ap = &mut a as *mut SockAddrIn as *mut u8;
@@ -314,7 +314,7 @@ fn as_nobody(f: fn() -> u64) -> i32 {
         sys_exit(f());
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     st
 }
 

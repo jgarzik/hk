@@ -158,7 +158,7 @@ fn exec_still_works() {
         sys_exit(127);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     print(b"ELF_EXEC_AFTER_LARGE");
     if st == 0 {
         println(b":OK");
@@ -260,7 +260,7 @@ fn run(name: &[u8], want: Want) {
         sys_exit((-r) as u64 & 0xff);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     sys_unlink(PATH);
     let exited = st & 0x7f == 0;
     let code = ((st >> 8) & 0xff) as i64;

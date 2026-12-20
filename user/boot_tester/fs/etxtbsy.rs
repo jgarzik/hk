@@ -49,7 +49,7 @@ fn exe_exit() {
         sys_unlink(exe);
         sys_kill(pid, SIGKILL);
         let mut st = 0i32;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         w = sys_open(alias, O_WRONLY, 0);
         if w >= 0 {
             sys_close(w as u64);
@@ -98,7 +98,7 @@ fn copy(src: &CStr, dst: &CStr) -> bool {
 /// fd 3) when this returns
 fn spawn_sleeper(path: &CStr) -> i64 {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     let pid = sys_fork();
     if pid == 0 {
         sys_dup3(p[1], 3, 0);
@@ -173,7 +173,7 @@ fn exec_writer() {
         sys_exit(if r == ETXTBSY { 42 } else { 1 });
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     sys_close(dst as u64);
     sys_unlink(path);
     let code = (st >> 8) & 0xff;

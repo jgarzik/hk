@@ -47,7 +47,7 @@ fn expect(name: &[u8], f: fn() -> i64, want: i64) {
         sys_exit(f() as u64 & 0xff);
     }
     let mut st = 0i32;
-    let ok = pid > 0 && sys_wait4(pid, &mut st, 0, 0) == pid && {
+    let ok = pid > 0 && sys_wait4(pid, Some(&mut st), 0, None) == pid && {
         let sig = (st & 0x7f) as i64;
         if want == SIGSEGV {
             sig == SIGSEGV
@@ -150,7 +150,7 @@ fn cow_churn() -> i64 {
             put(a + i * PAGE, round);
         }
         let mut st = 0i32;
-        if sys_wait4(pid, &mut st, 0, 0) != pid || st != 0 {
+        if sys_wait4(pid, Some(&mut st), 0, None) != pid || st != 0 {
             return 2;
         }
         for i in 0..n {
@@ -236,7 +236,7 @@ fn exec_cow() -> i64 {
         sys_exit(call(a) as u64);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st & 0x7f != 0 {
         return 109;
     }

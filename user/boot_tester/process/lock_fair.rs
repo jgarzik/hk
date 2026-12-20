@@ -170,7 +170,7 @@ fn test_mutex_handoff() {
         if pid > 0 {
             sys_kill(pid, SIGKILL);
             let mut st = 0i32;
-            sys_wait4(pid, &mut st, 0, 0);
+            sys_wait4(pid, Some(&mut st), 0, None);
         }
     }
     sys_close(fd);

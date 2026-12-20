@@ -92,7 +92,7 @@ fn in_child(f: fn() -> u64) -> i64 {
         sys_exit(f());
     }
     let mut st = 0i32;
-    if pid < 0 || sys_wait4(pid, &mut st, 0, 0) != pid {
+    if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid {
         return -1;
     }
     if st & 0x7f != 0 {
@@ -355,7 +355,7 @@ fn pipe_hog() -> u64 {
     let mut full = false;
     for _ in 0..pipes {
         let mut fds = [0i32; 2];
-        if sys_pipe2(fds.as_mut_ptr(), O_NONBLOCK) < 0 {
+        if sys_pipe2(&mut fds, O_NONBLOCK) < 0 {
             full = true;
             break;
         }
@@ -422,7 +422,7 @@ fn settle() {
         tv_sec: 0,
         tv_nsec: 20_000_000,
     };
-    sys_nanosleep(&ts, core::ptr::null_mut());
+    sys_nanosleep(&ts, None);
 }
 
 fn fault_kill(name: &[u8], f: fn() -> u64) {

@@ -21,7 +21,6 @@ use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
 use crate::mm::fork_mm::spawn_thread;
 use core::ffi::CStr;
-use core::ptr;
 use hk_syscall::{
     O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, Timespec, sys_acct, sys_close, sys_exit_group, sys_fork,
     sys_getpid, sys_nanosleep, sys_open, sys_read, sys_unlink, sys_wait4,
@@ -72,7 +71,7 @@ fn records(path: &CStr) -> ([(u32, u32); 16], usize) {
 /// Reap `pid`: its exit code, 200 if the wait fails or a signal killed it
 fn reap(pid: i64) -> i64 {
     let mut st = 0;
-    if pid <= 0 || sys_wait4(pid, &mut st, 0, 0) != pid || st & 0x7f != 0 {
+    if pid <= 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid || st & 0x7f != 0 {
         return 200;
     }
     i64::from((st >> 8) & 0xff)
@@ -145,7 +144,7 @@ extern "C" fn sleeper(_: u64) -> ! {
         tv_nsec: 0,
     };
     loop {
-        sys_nanosleep(&ts, ptr::null_mut());
+        sys_nanosleep(&ts, None);
     }
 }
 
@@ -174,7 +173,7 @@ fn test_acct_group_once() {
             tv_sec: 0,
             tv_nsec: 20_000_000,
         };
-        sys_nanosleep(&ts, ptr::null_mut());
+        sys_nanosleep(&ts, None);
         sys_exit_group(0);
     }
     let other = sys_fork();
@@ -182,8 +181,8 @@ fn test_acct_group_once() {
         sys_exit_group(0);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
-    sys_wait4(other, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
+    sys_wait4(other, Some(&mut st), 0, None);
     sys_acct(None);
     // acct_v3 records: ac_pid at byte 16 of each 64
     let mut buf = [0u8; 4096];
@@ -261,13 +260,13 @@ fn test_acct_asu() {
         sys_exit_group(0);
     }
     let mut st = 0i32;
-    sys_wait4(plain, &mut st, 0, 0);
+    sys_wait4(plain, Some(&mut st), 0, None);
     let privileged = sys_fork();
     if privileged == 0 {
         hk_syscall::sys_setuid(0);
         sys_exit_group(0);
     }
-    sys_wait4(privileged, &mut st, 0, 0);
+    sys_wait4(privileged, Some(&mut st), 0, None);
     // Root, but nothing it does needs a capability: ids set to what they
     // are, a limit lowered (Linux asks only when a change needs it)
     let unneeded = sys_fork();
@@ -281,7 +280,7 @@ fn test_acct_asu() {
         hk_syscall::sys_setrlimit(7, &low); // RLIMIT_NOFILE
         sys_exit_group(0);
     }
-    sys_wait4(unneeded, &mut st, 0, 0);
+    sys_wait4(unneeded, Some(&mut st), 0, None);
     sys_acct(None);
     let mut buf = [0u8; 512];
     let fd = sys_open(path, O_RDONLY, 0);

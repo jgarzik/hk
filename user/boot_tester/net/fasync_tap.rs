@@ -153,7 +153,7 @@ fn tap_kill() {
         sys_exit(2);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     // Killed by SIGIO (WIFSIGNALED, WTERMSIG)
     t.eq(b"killed by SIGIO", i64::from(st & 0x7f), i64::from(SIGIO));
     t.done();
@@ -166,7 +166,7 @@ fn tap_pgrp() {
         sys_exit(pgrp_leader() as u64);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"group", i64::from(st), 0);
     t.done();
 }
@@ -178,7 +178,7 @@ fn pgrp_leader() -> i32 {
     sys_setpgid(0, 0);
     block_sigio();
     let mut fds = [0i32; 2];
-    if sys_pipe2(fds.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut fds, 0) != 0 {
         return 1;
     }
     let child = sys_fork();
@@ -201,7 +201,7 @@ fn pgrp_leader() -> i32 {
     let mine = take_sigio(1) == i64::from(SIGIO);
     sys_write(fds[1] as u64, b"x");
     let mut st = 0i32;
-    sys_wait4(child, &mut st, 0, 0);
+    sys_wait4(child, Some(&mut st), 0, None);
     sys_close(p as u64);
     if !mine {
         return 4;

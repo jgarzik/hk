@@ -238,7 +238,7 @@ fn test_netdev_down() {
         sys_exit(0);
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let code = (st >> 8) & 0xff;
     if st & 0x7f == 0 && code == 0 {
         pass(b"PACKET_NETDEV_DOWN_NETNS");
@@ -290,7 +290,7 @@ fn netdev_down(lo: i32) {
     sys_setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, tv.as_ptr() as *const u8, 16);
     t.eq(b"blocked recv", recv(fd, &mut buf, 0), ENETDOWN);
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"downer", st as i64, 0);
     close(tx);
     close(idle);
@@ -333,7 +333,7 @@ fn test_create() {
         });
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"unprivileged", st as i64, 0);
     t.done();
 }

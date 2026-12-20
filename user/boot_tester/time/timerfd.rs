@@ -93,7 +93,7 @@ fn test_timerfd_settime_and_gettime() {
     };
     let mut old_value = ITimerSpec::default();
 
-    let ret = sys_timerfd_settime(fd as i32, 0, &new_value, &mut old_value);
+    let ret = sys_timerfd_settime(fd as i32, 0, &new_value, Some(&mut old_value));
     if ret != 0 {
         print(b"TIMERFD_SETTIME:FAIL: settime returned ");
         print_num(ret);
@@ -142,7 +142,7 @@ fn test_timerfd_disarm() {
             tv_nsec: 0,
         },
     };
-    let arm_ret = sys_timerfd_settime(fd as i32, 0, &arm_value, core::ptr::null_mut());
+    let arm_ret = sys_timerfd_settime(fd as i32, 0, &arm_value, None);
     // Ensure the arm syscall is fully complete before proceeding
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 
@@ -165,7 +165,7 @@ fn test_timerfd_disarm() {
         },
     };
     let mut old_value = ITimerSpec::default();
-    let ret = sys_timerfd_settime(fd as i32, 0, &disarm_value, &mut old_value);
+    let ret = sys_timerfd_settime(fd as i32, 0, &disarm_value, Some(&mut old_value));
     if ret != 0 {
         print(b"TIMERFD_DISARM:FAIL: settime returned ");
         print_num(ret);
@@ -217,7 +217,7 @@ fn test_timerfd_nonblock_eagain() {
             tv_nsec: 0,
         },
     };
-    sys_timerfd_settime(fd as i32, 0, &new_value, core::ptr::null_mut());
+    sys_timerfd_settime(fd as i32, 0, &new_value, None);
 
     // Try to read - should return EAGAIN (-11) since timer hasn't expired
     let mut buf = [0u8; 8];

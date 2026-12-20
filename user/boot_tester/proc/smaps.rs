@@ -69,8 +69,8 @@ fn poke(addr: u64) {
 /// first page and waits for the pipe to close
 fn shared_with_child(t: &mut T, p: u64, buf: &mut [u8]) {
     let (mut go, mut done) = ([0i32; 2], [0i32; 2]);
-    t.eq(b"pipe", sys_pipe2(go.as_mut_ptr(), 0), 0);
-    t.eq(b"pipe", sys_pipe2(done.as_mut_ptr(), 0), 0);
+    t.eq(b"pipe", sys_pipe2(&mut go, 0), 0);
+    t.eq(b"pipe", sys_pipe2(&mut done, 0), 0);
     let pid = sys_fork();
     if pid == 0 {
         sys_close(go[1] as u64);
@@ -90,7 +90,7 @@ fn shared_with_child(t: &mut T, p: u64, buf: &mut [u8]) {
     for fd in [go[0], go[1], done[0], done[1]] {
         sys_close(fd as u64);
     }
-    sys_wait4(pid, core::ptr::null_mut(), 0, 0);
+    sys_wait4(pid, None, 0, None);
 }
 
 fn test_smaps(buf: &mut [u8]) {
@@ -157,18 +157,17 @@ fn file_page(t: &mut T, name: &CStr, buf: &mut [u8]) {
     private(t, buf);
 
     let mut pipe = [0i32; 2];
-    sys_pipe2(pipe.as_mut_ptr(), 0);
+    sys_pipe2(&mut pipe, 0);
     let mut off = 0i64;
-    let null = core::ptr::null_mut();
-    let n = sys_splice(fd as i32, &mut off, pipe[1], null, PAGE as usize, 0);
+    let n = sys_splice(fd as i32, Some(&mut off), pipe[1], None, PAGE as usize, 0);
     t.eq(b"splice", n, PAGE as i64);
     private(t, buf);
     sys_close(pipe[0] as u64);
     sys_close(pipe[1] as u64);
 
     let (mut go, mut done) = ([0i32; 2], [0i32; 2]);
-    sys_pipe2(go.as_mut_ptr(), 0);
-    sys_pipe2(done.as_mut_ptr(), 0);
+    sys_pipe2(&mut go, 0);
+    sys_pipe2(&mut done, 0);
     let pid = sys_fork();
     if pid == 0 {
         sys_close(go[1] as u64);
@@ -188,7 +187,7 @@ fn file_page(t: &mut T, name: &CStr, buf: &mut [u8]) {
     for fd in [go[0], go[1], done[0], done[1]] {
         sys_close(fd as u64);
     }
-    sys_wait4(pid, core::ptr::null_mut(), 0, 0);
+    sys_wait4(pid, None, 0, None);
     // The child's mapping is gone
     private(t, buf);
     sys_munmap(p, PAGE);

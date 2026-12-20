@@ -60,7 +60,7 @@ fn test_chmod() {
         } else {
             // Verify with stat
             let mut statbuf = Stat::default();
-            let ret = sys_stat(chmod_test_file, &mut statbuf as *mut Stat);
+            let ret = sys_stat(chmod_test_file, &mut statbuf);
             if ret != 0 {
                 print(b"CHMOD:FAIL: stat returned ");
                 print_num(ret);
@@ -96,7 +96,7 @@ fn test_fchmod() {
         } else {
             // Verify with stat
             let mut statbuf = Stat::default();
-            let ret = sys_stat(fchmod_test_file, &mut statbuf as *mut Stat);
+            let ret = sys_stat(fchmod_test_file, &mut statbuf);
             if ret != 0 {
                 print(b"FCHMOD:FAIL: stat returned ");
                 print_num(ret);
@@ -144,7 +144,7 @@ fn test_chown() {
         } else {
             // Verify with stat
             let mut stat_buf = Stat::default();
-            let ret = sys_stat(chown_test_file, &mut stat_buf as *mut Stat);
+            let ret = sys_stat(chown_test_file, &mut stat_buf);
             if ret != 0 {
                 print(b"CHOWN:FAIL: stat returned ");
                 print_num(ret);
@@ -174,7 +174,7 @@ fn test_fchown() {
         } else {
             // Verify with stat
             let mut stat_buf = Stat::default();
-            let ret = sys_stat(fchown_test_file, &mut stat_buf as *mut Stat);
+            let ret = sys_stat(fchown_test_file, &mut stat_buf);
             if ret != 0 {
                 print(b"FCHOWN:FAIL: stat returned ");
                 print_num(ret);
@@ -225,7 +225,7 @@ fn test_lchown() {
             } else {
                 // Use lstat to check symlink ownership
                 let mut stat_buf = Stat::default();
-                let ret = sys_lstat(lchown_link, &mut stat_buf as *mut Stat);
+                let ret = sys_lstat(lchown_link, &mut stat_buf);
                 if ret != 0 {
                     print(b"LCHOWN:FAIL: lstat returned ");
                     print_num(ret);
@@ -261,7 +261,7 @@ fn test_chown_minus1() {
             print_num(ret);
         } else {
             let mut stat_buf = Stat::default();
-            let ret = sys_stat(chown_minus1_file, &mut stat_buf as *mut Stat);
+            let ret = sys_stat(chown_minus1_file, &mut stat_buf);
             if ret != 0 {
                 print(b"CHOWN_MINUS1:FAIL: stat returned ");
                 print_num(ret);
@@ -319,7 +319,7 @@ fn test_utimensat() {
                 tv_nsec: 500000,
             }, // mtime
         ];
-        let ret = sys_utimensat(-100, Some(utimensat_file), times.as_ptr(), 0);
+        let ret = sys_utimensat(-100, Some(utimensat_file), Some(&times), 0);
         if ret < 0 {
             print(b"UTIMENSAT:FAIL: set times failed: ");
             print_num(ret);
@@ -335,13 +335,13 @@ fn test_utimensat() {
                     tv_nsec: UTIME_OMIT,
                 }, // mtime = unchanged
             ];
-            let ret2 = sys_utimensat(-100, Some(utimensat_file), times_now.as_ptr(), 0);
+            let ret2 = sys_utimensat(-100, Some(utimensat_file), Some(&times_now), 0);
             if ret2 < 0 {
                 print(b"UTIMENSAT:FAIL: UTIME_NOW failed: ");
                 print_num(ret2);
             } else {
                 // NULL times should set both to current time
-                let ret3 = sys_utimensat(-100, Some(utimensat_file), core::ptr::null(), 0);
+                let ret3 = sys_utimensat(-100, Some(utimensat_file), None, 0);
                 if ret3 < 0 {
                     print(b"UTIMENSAT:FAIL: NULL times failed: ");
                     print_num(ret3);
@@ -381,7 +381,7 @@ fn test_fchmodat2() {
 
     // Verify with stat
     let mut statbuf = Stat::default();
-    let ret = sys_stat(fchmodat2_file, &mut statbuf as *mut Stat);
+    let ret = sys_stat(fchmodat2_file, &mut statbuf);
     if ret != 0 {
         print(b"FCHMODAT2:FAIL: stat returned ");
         print_num(ret);
@@ -476,7 +476,7 @@ fn test_chroot() {
         sys_exit(0);
     }
     let mut status: i32 = 0;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
     let code = (status >> 8) & 0xff;
     if pid > 0 && status & 0x7f == 0 && code == 0 {
         pass(b"CHROOT");

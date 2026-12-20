@@ -36,7 +36,7 @@ fn in_child(name: &[u8], f: fn() -> u64) {
         sys_exit(f());
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let step = if st & 0x7f == 0 {
         (st >> 8) & 0xff
     } else {
@@ -77,7 +77,7 @@ fn set_get() -> u64 {
         sys_exit(if ok { 0 } else { 1 });
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st != 0 {
         return 6;
     }
@@ -148,7 +148,7 @@ fn run(f: fn() -> u64) -> i64 {
         sys_exit(f());
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st & 0x7f == 0 {
         ((st >> 8) & 0xff) as i64
     } else {

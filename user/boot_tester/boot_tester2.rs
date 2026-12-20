@@ -289,10 +289,8 @@ fn id_check(
     const AT_SECURE: u64 = 23;
     let mut u = [0u32; 3];
     let mut g = [0u32; 3];
-    let (up, gp) = (u.as_mut_ptr(), g.as_mut_ptr());
-    if sys_getresuid(up, unsafe { up.add(1) }, unsafe { up.add(2) }) != 0
-        || sys_getresgid(gp, unsafe { gp.add(1) }, unsafe { gp.add(2) }) != 0
-    {
+    let ([ur, ue, us], [gr, ge, gs]) = (&mut u, &mut g);
+    if sys_getresuid(ur, ue, us) != 0 || sys_getresgid(gr, ge, gs) != 0 {
         sys_exit(5);
     }
     if u != want_u {
@@ -317,7 +315,7 @@ fn id_check(
         pid: 0,
     };
     let mut data = [CapUserData::default(); 2];
-    if sys_capget(&mut hdr, data.as_mut_ptr()) != 0 {
+    if sys_capget(&mut hdr, Some(&mut data)) != 0 {
         sys_exit(6);
     }
     let has_eff = data[0].effective != 0 || data[1].effective != 0;
@@ -365,7 +363,7 @@ fn id_root_nnp_check() -> ! {
         pid: 0,
     };
     let mut data = [CapUserData::default(); 2];
-    if sys_capget(&mut hdr, data.as_mut_ptr()) != 0 {
+    if sys_capget(&mut hdr, Some(&mut data)) != 0 {
         sys_exit(6);
     }
     if data[0].permitted & CAP_SYS_ADMIN_BIT != 0 || data[0].effective & CAP_SYS_ADMIN_BIT != 0 {
@@ -399,7 +397,7 @@ fn cap_amb_check(sp: *const u64) -> ! {
         pid: 0,
     };
     let mut data = [CapUserData::default(); 2];
-    if sys_capget(&mut hdr, data.as_mut_ptr()) != 0 {
+    if sys_capget(&mut hdr, Some(&mut data)) != 0 {
         sys_exit(2);
     }
     if data[0].effective != MASK
@@ -425,7 +423,7 @@ fn cap_noroot_check() -> ! {
         pid: 0,
     };
     let mut data = [CapUserData::default(); 2];
-    if sys_capget(&mut hdr, data.as_mut_ptr()) != 0 {
+    if sys_capget(&mut hdr, Some(&mut data)) != 0 {
         sys_exit(2);
     }
     if data[0].effective != 0
@@ -444,8 +442,8 @@ fn fcap_check(sp: *const u64, want_euid: u32, want_eff: u32, want_perm: u32) -> 
     const PR_GET_DUMPABLE: i32 = 3;
     const AT_SECURE: u64 = 23;
     let mut u = [0u32; 3];
-    let up = u.as_mut_ptr();
-    if sys_getresuid(up, unsafe { up.add(1) }, unsafe { up.add(2) }) != 0 {
+    let [ur, ue, us] = &mut u;
+    if sys_getresuid(ur, ue, us) != 0 {
         sys_exit(1);
     }
     if u != [1000, want_euid, want_euid] {
@@ -462,7 +460,7 @@ fn fcap_check(sp: *const u64, want_euid: u32, want_eff: u32, want_perm: u32) -> 
         pid: 0,
     };
     let mut data = [CapUserData::default(); 2];
-    if sys_capget(&mut hdr, data.as_mut_ptr()) != 0 {
+    if sys_capget(&mut hdr, Some(&mut data)) != 0 {
         sys_exit(5);
     }
     if data[0].effective != want_eff
@@ -491,7 +489,7 @@ fn cap_bsetdrop_check() -> ! {
         pid: 0,
     };
     let mut data = [CapUserData::default(); 2];
-    if sys_capget(&mut hdr, data.as_mut_ptr()) != 0 {
+    if sys_capget(&mut hdr, Some(&mut data)) != 0 {
         sys_exit(2);
     }
     if data[0].effective & CAP_NET_RAW_BIT != 0 || data[0].permitted & CAP_NET_RAW_BIT != 0 {
@@ -664,7 +662,7 @@ fn chldsig() -> ! {
     let r = hk_syscall::sys_rt_sigtimedwait(&mask as *const u64 as u64, 0, ts.as_ptr() as u64, 8);
     let mut st = 0i32;
     // __WALL: a non-SIGCHLD child too
-    hk_syscall::sys_wait4(-1, &mut st, 0x4000_0000, 0);
+    hk_syscall::sys_wait4(-1, Some(&mut st), 0x4000_0000, None);
     sys_exit(r.max(0) as u64)
 }
 

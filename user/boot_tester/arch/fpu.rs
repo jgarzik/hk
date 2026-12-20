@@ -456,7 +456,7 @@ fn pingpong_side(tag: u64, first_write: bool, rfd: u64, wfd: u64) -> u64 {
 fn test_fpu_ctxsw() {
     let mut p2c = [0i32; 2];
     let mut c2p = [0i32; 2];
-    if sys_pipe(p2c.as_mut_ptr()) != 0 || sys_pipe(c2p.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut p2c) != 0 || sys_pipe(&mut c2p) != 0 {
         println(b"FPU_CTXSW:FAIL: pipe");
         return;
     }
@@ -474,7 +474,7 @@ fn test_fpu_ctxsw() {
         sys_close(fd as u64);
     }
     let mut status: i32 = 0;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
     let child_bad = if status & 0x7f == 0 {
         ((status >> 8) & 0xff) as u64
     } else {
@@ -513,7 +513,7 @@ pub fn pin(mask: u64) -> bool {
 /// The exit status of child `pid` (255 if it did not exit)
 fn reap(pid: i64) -> u64 {
     let mut status: i32 = 0;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
     if status & 0x7f == 0 {
         ((status >> 8) & 0xff) as u64
     } else {
@@ -713,7 +713,7 @@ fn test_fpu_fork() {
         return;
     }
     let mut status: i32 = 0;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
     let child_bad = if status & 0x7f == 0 {
         (status >> 8) & 0xff
     } else {
@@ -866,7 +866,7 @@ fn test_fpu_signal_badframe() {
         return;
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st & 0x7f == 11 {
         pass(b"FPU_SIGNAL_BADFRAME");
     } else if st == 77 << 8 {

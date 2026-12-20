@@ -85,7 +85,7 @@ pub fn run_tests() {
         sys_exit(child() as u64);
     }
     let mut st = 0i32;
-    let r = sys_wait4(pid, &mut st, 0, 0);
+    let r = sys_wait4(pid, Some(&mut st), 0, None);
     let fails = if r == pid && st & 0x7f == 0 {
         (st >> 8) & 0xff
     } else {
@@ -167,7 +167,7 @@ fn send(fd: i64, flags: u32) -> i64 {
 /// The forked child: the failed checks as a bit mask
 fn child() -> u32 {
     let mut wake = [0i32; 2];
-    if !catch_usr1() || sys_pipe2(wake.as_mut_ptr(), 0) != 0 || sys_setpgid(0, 0) != 0 {
+    if !catch_usr1() || sys_pipe2(&mut wake, 0) != 0 || sys_setpgid(0, 0) != 0 {
         return 0xff;
     }
     let me = sys_gettid();
@@ -208,14 +208,7 @@ fn child() -> u32 {
     if !pgrp_ok {
         fails |= 1 << 4;
     }
-    if sys_waitid(
-        P_PIDFD,
-        fd as u64,
-        core::ptr::null_mut(),
-        WEXITED | WNOHANG,
-        0,
-    ) != ECHILD
-    {
+    if sys_waitid(P_PIDFD, fd as u64, None, WEXITED | WNOHANG, None) != ECHILD {
         fails |= 1 << 5;
     }
     sys_write(wake[1] as u64, b"x");

@@ -30,7 +30,7 @@ pub fn run_tests() {
         sys_exit_group(run() as u64);
     }
     let mut st = 0i32;
-    sys_wait4(c, &mut st, 0, 0);
+    sys_wait4(c, Some(&mut st), 0, None);
     verdict(b"FORK_PGRP_SIGNAL", st == 0, (st >> 8) as i64);
 }
 
@@ -43,7 +43,7 @@ fn sleep_us(us: i64) {
         tv_sec: us / 1_000_000,
         tv_nsec: (us % 1_000_000) * 1000,
     };
-    sys_nanosleep(&t, core::ptr::null_mut());
+    sys_nanosleep(&t, None);
 }
 
 fn pending() -> u64 {
@@ -137,12 +137,12 @@ fn round(r: usize) -> Result<bool, i32> {
     }
     // The sender's kill is over: every child it reached has the signal
     let mut st = 0i32;
-    sys_wait4(sender, &mut st, 0, 0);
+    sys_wait4(sender, Some(&mut st), 0, None);
     let mut got = [false; MAX_KIDS];
     let mut status = [0i32; MAX_KIDS];
     for (k, &c) in kids[..n].iter().enumerate() {
         sys_kill(c, SIGUSR2);
-        sys_wait4(c, &mut st, 0, 0);
+        sys_wait4(c, Some(&mut st), 0, None);
         got[k] = st == 1 << 8;
         status[k] = st;
     }

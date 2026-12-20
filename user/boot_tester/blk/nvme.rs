@@ -328,12 +328,12 @@ fn rebind(dev: &[u8]) -> Result<(), (&'static [u8], i64)> {
             tv_sec: 0,
             tv_nsec: 5_000_000,
         };
-        sys_nanosleep(&t, core::ptr::null_mut());
+        sys_nanosleep(&t, None);
     }
     for p in pids {
         sys_kill(p, SIGKILL);
         let mut st = 0i32;
-        sys_wait4(p, &mut st, 0, 0);
+        sys_wait4(p, Some(&mut st), 0, None);
         if st & 0x7f == 0 && res.is_ok() {
             res = Err((b"reader exit", i64::from(st >> 8)));
         }

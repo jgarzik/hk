@@ -58,7 +58,7 @@ fn zombie_sigblk() {
         sys_exit(0);
     }
     let mut info = SigInfo::zeroed();
-    sys_waitid(P_PID, pid as u64, &mut info, WEXITED | WNOWAIT, 0);
+    sys_waitid(P_PID, pid as u64, Some(&mut info), WEXITED | WNOWAIT, None);
     let mut buf = [0u8; 4096];
     let n = slurp(&proc_path(pid, b"status"), &mut buf);
     let line = |key: &[u8]| {
@@ -90,7 +90,7 @@ fn zombie_sigign() {
     }
     // Zombie: waitid WNOWAIT leaves it unreaped
     let mut info = SigInfo::zeroed();
-    sys_waitid(P_PID, pid as u64, &mut info, WEXITED | WNOWAIT, 0);
+    sys_waitid(P_PID, pid as u64, Some(&mut info), WEXITED | WNOWAIT, None);
     let mut buf = [0u8; 4096];
     let n = slurp(&proc_path(pid, b"status"), &mut buf);
     let ign = if n > 0 {
@@ -135,7 +135,7 @@ fn comm_raw() {
         sys_exit(0);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     verdict(b"PROC_COMM_RAW", st == 0, (st >> 8) as i64);
 }
 
@@ -301,7 +301,7 @@ fn status_self() {
 /// environment, ready (it wrote to fd 3) when this returns
 fn spawn_sleeper(uid: Option<u32>) -> i64 {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     let pid = sys_fork();
     if pid == 0 {
         if let Some(u) = uid {
@@ -347,7 +347,7 @@ fn exec_child() {
             tv_sec: 0,
             tv_nsec: 10_000_000,
         };
-        hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+        hk_syscall::sys_nanosleep(&ts, None);
     }
     verdict(b"PROC_PID_STAT_CHILD", ok, n);
     reap(pid);
@@ -375,7 +375,7 @@ fn environ_perm() {
             });
         }
         let mut st = 0;
-        sys_wait4(c, &mut st, 0, 0);
+        sys_wait4(c, Some(&mut st), 0, None);
         (st >> 8) & 0xff
     };
     let same = as_uid(UID, b"environ");

@@ -64,7 +64,7 @@ pub fn in_child(f: fn() -> u8) -> i64 {
         sys_exit(u64::from(f()));
     }
     let mut ws = 0i32;
-    if pid < 0 || sys_wait4(pid, &mut ws, 0, 0) != pid {
+    if pid < 0 || sys_wait4(pid, Some(&mut ws), 0, None) != pid {
         return 200;
     }
     if ws & 0x7f != 0 {

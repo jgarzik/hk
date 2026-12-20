@@ -484,7 +484,7 @@ fn fid() -> R {
         check(b"fid open", r == ESTALE, r)?;
         // A pipe (pipefs has no export operations either)
         let mut p = [0i32; 2];
-        check(b"pipe", sys_pipe2(p.as_mut_ptr(), 0) == 0, 0)?;
+        check(b"pipe", sys_pipe2(&mut p, 0) == 0, 0)?;
         let mut ph = Fh::new(MAX_HANDLE_SZ);
         let r1 = n2h(p[0], c"", &mut ph, &mut id, AT_EMPTY_PATH);
         let r2 = n2h(p[0], c"", &mut ph, &mut id, AT_EMPTY_PATH | AT_HANDLE_FID);
@@ -518,11 +518,11 @@ fn drop_dac_read_search() -> bool {
         pid: 0,
     };
     let mut d = [CapUserData::default(); 2];
-    if sys_capget(&mut h, d.as_mut_ptr()) != 0 {
+    if sys_capget(&mut h, Some(&mut d)) != 0 {
         return false;
     }
     d[0].effective &= !(1 << CAP_DAC_READ_SEARCH);
-    sys_capset(&h, d.as_ptr()) == 0
+    sys_capset(&h, &d) == 0
 }
 
 /// Without CAP_DAC_READ_SEARCH: EPERM (in a child)
@@ -552,7 +552,7 @@ fn perm() -> R {
         sys_exit(code);
     }
     let mut status = 0i32;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
     let code = (status >> 8) & 0xff;
     check(b"child", status & 0x7f == 0 && code == 0, i64::from(status))
 }

@@ -36,7 +36,7 @@ fn in_child(f: impl FnOnce() -> !) -> i32 {
         f();
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     st
 }
 
@@ -107,7 +107,7 @@ fn test_fork_tls() {
             sys_exit(if tls_ok() { 0 } else { 1 });
         }
         let mut st = 0i32;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         sys_exit(if st == 0 { 0 } else { 2 });
     });
     verdict(b"FORK_INHERITS_TLS", st == 0, (st >> 8) as i64);
@@ -143,7 +143,7 @@ fn test_tls_switch() {
             tv_nsec: 2_000_000,
         };
         for _ in 0..30 {
-            hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+            hk_syscall::sys_nanosleep(&ts, None);
             if tls_word() != want {
                 sys_exit(1);
             }
@@ -159,8 +159,8 @@ fn test_tls_switch() {
         run(&raw const TLS_B as u64);
     }
     let (mut sa, mut sb) = (0i32, 0i32);
-    sys_wait4(a, &mut sa, 0, 0);
-    sys_wait4(b, &mut sb, 0, 0);
+    sys_wait4(a, Some(&mut sa), 0, None);
+    sys_wait4(b, Some(&mut sb), 0, None);
     verdict(b"TLS_SURVIVES_SWITCH", sa == 0 && sb == 0, (sa | sb) as i64);
 }
 
@@ -206,7 +206,7 @@ fn test_itimer_real() {
         it_interval: tv(0, 0),
         it_value: tv(0, 200_000),
     };
-    let r = sys_setitimer(ITIMER_REAL, &it, core::ptr::null_mut());
+    let r = sys_setitimer(ITIMER_REAL, Some(&it), None);
     let mut cur = ITimerVal::default();
     sys_getitimer(ITIMER_REAL, &mut cur);
     let left = cur.it_value.tv_sec * 1_000_000 + cur.it_value.tv_usec;
@@ -214,7 +214,7 @@ fn test_itimer_real() {
     let mut after = ITimerVal::default();
     sys_getitimer(ITIMER_REAL, &mut after);
     let idle = after.it_value.tv_sec == 0 && after.it_value.tv_usec == 0;
-    let bad = sys_setitimer(7, &it, core::ptr::null_mut());
+    let bad = sys_setitimer(7, Some(&it), None);
     block_alrm(SIG_UNBLOCK);
     let ok = r == 0 && left > 0 && left <= 200_000 && fired && idle && bad == -22;
     verdict(b"ITIMER_REAL", ok, left);
@@ -234,7 +234,7 @@ fn test_itimer_fork() {
     };
     let mut armed = 0;
     for which in [ITIMER_REAL, 1, 2] {
-        armed |= sys_setitimer(which, &it, core::ptr::null_mut());
+        armed |= sys_setitimer(which, Some(&it), None);
     }
     let st = in_child(|| {
         let mut bad = 0;
@@ -253,7 +253,7 @@ fn test_itimer_fork() {
     sys_getitimer(ITIMER_REAL, &mut left);
     let off = ITimerVal::default();
     for which in [ITIMER_REAL, 1, 2] {
-        sys_setitimer(which, &off, core::ptr::null_mut());
+        sys_setitimer(which, Some(&off), None);
     }
     let ok = armed == 0 && st == 0 && left.it_value.tv_sec > 0;
     verdict(b"ITIMER_FORK", ok, (st >> 8) as i64);

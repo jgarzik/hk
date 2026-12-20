@@ -288,11 +288,11 @@ fn drop_sys_admin() -> i32 {
         pid: 0,
     };
     let mut d = [CapUserData::default(); 2];
-    if sys_capget(&mut h, d.as_mut_ptr()) != 0 {
+    if sys_capget(&mut h, Some(&mut d)) != 0 {
         return 1;
     }
     d[0].effective &= !(1 << CAP_SYS_ADMIN);
-    if sys_capset(&h, d.as_ptr()) != 0 {
+    if sys_capset(&h, &d) != 0 {
         return 2;
     }
     0
@@ -415,12 +415,12 @@ fn drop_lck_caps() -> i32 {
         pid: 0,
     };
     let mut d = [CapUserData::default(); 2];
-    if sys_capget(&mut h, d.as_mut_ptr()) != 0 {
+    if sys_capget(&mut h, Some(&mut d)) != 0 {
         return 1;
     }
     d[0].effective &= !(1 << CAP_SYS_ADMIN);
     d[1].effective &= !(1 << (CAP_CHECKPOINT_RESTORE - 32));
-    if sys_capset(&h, d.as_ptr()) != 0 {
+    if sys_capset(&h, &d) != 0 {
         return 2;
     }
     0

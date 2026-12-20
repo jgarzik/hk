@@ -125,11 +125,11 @@ fn blocking() {
         tv_sec: 0,
         tv_nsec: 50_000_000,
     };
-    sys_nanosleep(&ts, core::ptr::null_mut());
+    sys_nanosleep(&ts, None);
     let w = open(O_WRONLY);
     let wrote = sys_write(w as u64, b"x");
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     close(w);
     report_step(
         n,
@@ -207,15 +207,14 @@ fn splice() {
     let n = b"FIFO_SPLICE";
     let f = open(O_RDWR | O_NONBLOCK);
     let mut p = [0i32; 2];
-    if f < 0 || sys_pipe2(p.as_mut_ptr(), 0) != 0 {
+    if f < 0 || sys_pipe2(&mut p, 0) != 0 {
         close(f);
         return report_step(n, 1);
     }
-    let null = core::ptr::null_mut();
     let mut b = [0u8; 8];
     let mut step = 0;
     sys_write(f as u64, b"abc");
-    if sys_splice(f as i32, null, p[1], null, 3, 0) != 3
+    if sys_splice(f as i32, None, p[1], None, 3, 0) != 3
         || sys_read(p[0] as u64, &mut b) != 3
         || &b[..3] != b"abc"
     {
@@ -230,7 +229,7 @@ fn splice() {
         step = 3;
     }
     let r = open(O_RDONLY | O_NONBLOCK);
-    if step == 0 && sys_splice(p[0], null, r as i32, null, 3, 0) != EBADF {
+    if step == 0 && sys_splice(p[0], None, r as i32, None, 3, 0) != EBADF {
         step = 4;
     }
     close(r);
@@ -251,11 +250,11 @@ fn splice() {
         tv_sec: 2,
         tv_nsec: 0,
     };
-    sys_nanosleep(&ts, core::ptr::null_mut());
+    sys_nanosleep(&ts, None);
     let mut st = 0i32;
-    if sys_wait4(pid, &mut st, 1, 0) != pid {
+    if sys_wait4(pid, Some(&mut st), 1, None) != pid {
         sys_kill(pid, 9);
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         if step == 0 {
             step = 5;
         }
@@ -279,7 +278,7 @@ fn rdonly_inject() {
         close(src);
         return report_step(n, 1);
     }
-    let sf = sys_sendfile(r as i32, src as i32, core::ptr::null_mut(), 4);
+    let sf = sys_sendfile(r as i32, src as i32, None, 4);
     let data = b"evil";
     let iov = [IoIn::new(data)];
     sys_vmsplice(r as i32, &iov, SPLICE_F_NONBLOCK);

@@ -239,7 +239,7 @@ fn parallel(fd: i32, r: Run, procs: u64) -> i64 {
         0,
     );
     let mut pfd = [0i32; 2];
-    if ends <= 0 || sys_pipe2(pfd.as_mut_ptr(), 0) < 0 {
+    if ends <= 0 || sys_pipe2(&mut pfd, 0) < 0 {
         return -1;
     }
     let ends = ends as u64;
@@ -258,7 +258,7 @@ fn parallel(fd: i32, r: Run, procs: u64) -> i64 {
     let mut ok = true;
     for &pid in pids.iter().take(procs as usize) {
         let mut st = 0i32;
-        ok &= pid > 0 && sys_wait4(pid, &mut st, 0, 0) == pid && st == 0;
+        ok &= pid > 0 && sys_wait4(pid, Some(&mut st), 0, None) == pid && st == 0;
     }
     sys_close(pfd[1] as u64);
     let mut last = 0;

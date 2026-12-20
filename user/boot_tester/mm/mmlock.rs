@@ -105,7 +105,7 @@ fn test_ticks_long_syscall() {
     for i in (0..LEN).step_by(PAGE as usize) {
         put(buf + i, 1);
     }
-    let t0 = sys_times(core::ptr::null_mut());
+    let t0 = sys_times(None);
     let m0 = mono_ms();
     let mut n = 0;
     while n < 4 || mono_ms() - m0 < 200 {
@@ -118,7 +118,7 @@ fn test_ticks_long_syscall() {
             break;
         }
     }
-    let ticks_ms = (sys_times(core::ptr::null_mut()) - t0) * 10;
+    let ticks_ms = (sys_times(None) - t0) * 10;
     let mono = mono_ms() - m0;
     sys_close(fd as u64);
     sys_munmap(buf, LEN);
@@ -225,7 +225,7 @@ extern "C" fn blocked_reader(_: u64) -> ! {
 /// and the next access faults (SIGSEGV)
 fn test_shootdown_blocked_reader() {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     let pid = sys_fork();
     if pid == 0 {
         sys_close(p[1] as u64);
@@ -246,7 +246,7 @@ fn test_shootdown_blocked_reader() {
     }
     sys_close(p[0] as u64);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     // The reader died with the process (SIGSEGV kills the group)
     sys_close(p[1] as u64);
     verdict(
@@ -296,7 +296,7 @@ extern "C" fn fault_churn(base: u64) -> ! {
 /// readers and writers): it dies promptly
 fn test_kill_mmap_storm() {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     let pid = sys_fork();
     if pid == 0 {
         let base = map(256 * PAGE, RW);
@@ -323,7 +323,7 @@ fn test_kill_mmap_storm() {
     // Under TCG, 4 threads churning 4 MiB mmap/munmap + fault storms can take
     // slightly over 5 s for zap_other_threads + exit_mmap teardown.
     while mono_ms() - t0 < 15_000 {
-        r = sys_wait4(pid, &mut st, WNOHANG, 0);
+        r = sys_wait4(pid, Some(&mut st), WNOHANG, None);
         if r != 0 {
             break;
         }
@@ -331,7 +331,7 @@ fn test_kill_mmap_storm() {
     }
     if r == 0 {
         // Still alive: reap it anyway so the suite goes on
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
     }
     verdict(
         b"MMLOCK_KILL",
@@ -377,7 +377,7 @@ fn test_remote_cow_race() {
         sys_exit(cow_race_child());
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let mut back = [0u8; PAGE as usize];
     let fd = sys_open(COW_FILE, O_RDONLY, 0);
     let n = sys_pread64(fd as i32, &mut back[..PAGE as usize], 0);

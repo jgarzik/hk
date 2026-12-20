@@ -70,7 +70,7 @@ fn test_low_eperm() {
         sys_exit(if r == -1 { 0 } else { 101 });
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     verdict(b"LAYOUT_MAP_FIXED_LOW_EPERM", st == 0, st as i64);
 }
 
@@ -154,6 +154,6 @@ fn test_kernel_read_sigsegv() {
         sys_exit(v as u64 & 0x7f);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     verdict(b"LAYOUT_KERNEL_READ_SIGSEGV", st & 0x7f == 11, st as i64);
 }

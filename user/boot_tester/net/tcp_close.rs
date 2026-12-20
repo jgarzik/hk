@@ -177,7 +177,7 @@ fn sibling(go: i32) -> i64 {
 fn with_sibling(release: impl FnOnce(i32) -> i64) -> (i64, u64, i32, i32) {
     let (l, c, s) = stuck_conn();
     let mut p = [-1i32; 2];
-    sys_pipe(p.as_mut_ptr());
+    sys_pipe(&mut p);
     let pid = sibling(p[0]);
     sys_write(p[1] as u64, b"g");
     let t0 = now_ms();
@@ -208,7 +208,7 @@ fn test_close_linger() {
 fn test_dup2_linger() {
     let mut t = T::new(b"TCP_DUP2_LINGER_SIBLING");
     let mut q = [-1i32; 2];
-    sys_pipe(q.as_mut_ptr());
+    sys_pipe(&mut q);
     let (r, ms, st, c) = with_sibling(|c| dup2(q[0], c));
     t.ok(b"dup2", r >= 0 && r as i32 == c, r);
     t.eq(b"sibling not blocked", st as i64, 0);
@@ -230,7 +230,7 @@ fn test_exit_linger() {
     let mut t = T::new(b"TCP_EXIT_NO_LINGER");
     let l = small_listener();
     let mut p = [-1i32; 2];
-    sys_pipe(p.as_mut_ptr());
+    sys_pipe(&mut p);
     let pid = sys_fork();
     if pid == 0 {
         let _c = stuck_client(l);
@@ -287,7 +287,7 @@ fn test_linger_not_orphan() {
     };
     let mut t = T::new(b"TCP_LINGER_NOT_ORPHAN");
     let mut p = [-1i32; 2];
-    sys_pipe(p.as_mut_ptr());
+    sys_pipe(&mut p);
     let pid = sys_fork();
     if pid == 0 {
         let (_l, c, _s) = stuck_conn();

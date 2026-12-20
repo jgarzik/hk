@@ -26,17 +26,9 @@ use crate::harness::verdict;
 use crate::mm::fork_mm::{join, spawn_thread};
 use crate::path::Path;
 use core::sync::atomic::{AtomicU32, Ordering};
-use hk_syscall::{Timespec, Timeval, sys_clock_gettime, sys_getrusage, sys_nanosleep};
+use hk_syscall::{RUsage, Timespec, Timeval, sys_clock_gettime, sys_getrusage, sys_nanosleep};
 
 /// struct rusage: the two times, then 14 longs
-#[repr(C)]
-#[derive(Default)]
-struct Rusage {
-    ru_utime: Timeval,
-    ru_stime: Timeval,
-    rest: [i64; 14],
-}
-
 const RUSAGE_SELF: i32 = 0;
 const MS: i64 = 1_000_000;
 
@@ -157,11 +149,11 @@ fn stat_children_ticks() -> i64 {
 
 fn children() {
     use hk_syscall::{sys_exit, sys_fork, sys_times, sys_wait4};
-    let mut base = Rusage::default();
-    sys_getrusage(-1, &mut base as *mut Rusage as *mut u8);
+    let mut base = RUsage::filled(0);
+    sys_getrusage(-1, &mut base);
     let base_ms = ms_of(&base.ru_utime) + ms_of(&base.ru_stime);
     let mut tb = [0i64; 4];
-    sys_times(tb.as_mut_ptr() as *mut u8);
+    sys_times(Some(&mut tb));
     let base_stat = stat_children_ticks();
     let pid = sys_fork();
     if pid == 0 {
@@ -169,14 +161,14 @@ fn children() {
         sys_exit(0);
     }
     let mut st = 0i32;
-    let mut ru = Rusage::default();
-    sys_wait4(pid, &mut st, 0, &mut ru as *mut Rusage as u64);
+    let mut ru = RUsage::filled(0);
+    sys_wait4(pid, Some(&mut st), 0, Some(&mut ru));
     let waited = ms_of(&ru.ru_utime) + ms_of(&ru.ru_stime);
-    let mut ch = Rusage::default();
-    sys_getrusage(-1, &mut ch as *mut Rusage as *mut u8);
+    let mut ch = RUsage::filled(0);
+    sys_getrusage(-1, &mut ch);
     let children = ms_of(&ch.ru_utime) + ms_of(&ch.ru_stime) - base_ms;
     let mut t = [0i64; 4];
-    sys_times(t.as_mut_ptr() as *mut u8);
+    sys_times(Some(&mut t));
     let ticks = t[2] + t[3] - tb[2] - tb[3];
     let stat = stat_children_ticks() - base_stat;
     let step = if waited < 180 {
@@ -222,13 +214,13 @@ fn nap(ms: i64) {
         tv_sec: ms / 1000,
         tv_nsec: (ms % 1000) * MS,
     };
-    sys_nanosleep(&ts, core::ptr::null_mut());
+    sys_nanosleep(&ts, None);
 }
 
 /// System time so far, in ms
 fn stime_ms() -> i64 {
-    let mut ru = Rusage::default();
-    sys_getrusage(RUSAGE_SELF, &mut ru as *mut Rusage as *mut u8);
+    let mut ru = RUsage::filled(0);
+    sys_getrusage(RUSAGE_SELF, &mut ru);
     ru.ru_stime.tv_sec * 1000 + ru.ru_stime.tv_usec / 1000
 }
 
@@ -241,8 +233,8 @@ fn sleep() {
 
 /// User time so far, in ms
 fn utime_ms() -> i64 {
-    let mut ru = Rusage::default();
-    sys_getrusage(RUSAGE_SELF, &mut ru as *mut Rusage as *mut u8);
+    let mut ru = RUsage::filled(0);
+    sys_getrusage(RUSAGE_SELF, &mut ru);
     ru.ru_utime.tv_sec * 1000 + ru.ru_utime.tv_usec / 1000
 }
 

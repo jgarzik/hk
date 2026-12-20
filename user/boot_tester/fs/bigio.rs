@@ -105,7 +105,7 @@ fn as_nobody(f: fn() -> i32) -> i32 {
         sys_exit(f() as u64);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     hk_syscall::sys_rmdir(RDIR);
     st
 }
@@ -189,7 +189,7 @@ fn test_ramfs_full() {
             sys_exit(7);
         }
         let mut st = 0i32;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         if pid < 0 || st != 7 << 8 {
             return 4;
         }
@@ -223,7 +223,7 @@ fn in_child(f: fn()) {
         sys_exit(0);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
 }
 
 /// Anonymous read-write mapping of `len` bytes (None on failure)
@@ -321,7 +321,7 @@ fn test_pipe() {
     const NAME: &[u8] = b"BIGIO_PIPE";
     const LEN: usize = 300 * 1024;
     let mut fds = [0i32; 2];
-    if sys_pipe(fds.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut fds) != 0 {
         return verdict(NAME, b"pipe", -1);
     }
     let pid = sys_fork();
@@ -351,7 +351,7 @@ fn test_pipe() {
     }
     sys_close(fds[0] as u64);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if got != LEN {
         verdict(NAME, b"bytes", got as i64)
     } else if let Some(i) = bad {
@@ -371,7 +371,7 @@ fn test_blocked_reads() {
     let mut pipes = [[0i32; 2]; N];
     let mut pids = [0i64; N];
     for i in 0..N {
-        if sys_pipe(pipes[i].as_mut_ptr()) != 0 {
+        if sys_pipe(&mut pipes[i]) != 0 {
             return verdict(NAME, b"pipe", i as i64);
         }
         let pid = sys_fork();
@@ -391,7 +391,7 @@ fn test_blocked_reads() {
     let mut failed = 0;
     for &pid in &pids {
         let mut st = 0i32;
-        if sys_wait4(pid, &mut st, 0, 0) != pid || st != 0 {
+        if sys_wait4(pid, Some(&mut st), 0, None) != pid || st != 0 {
             failed += 1;
         }
     }

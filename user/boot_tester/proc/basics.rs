@@ -237,13 +237,13 @@ fn test_proc_login() {
             sys_exit(0);
         }
         let mut gst = 0i32;
-        if sys_wait4(gc, &mut gst, 0, 0) != gc || gst != 0 {
+        if sys_wait4(gc, Some(&mut gst), 0, None) != gc || gst != 0 {
             sys_exit(32);
         }
         sys_exit(0);
     }
     let mut st = 0i32;
-    let wr = sys_wait4(pid, &mut st, 0, 0);
+    let wr = sys_wait4(pid, Some(&mut st), 0, None);
     t.ok(
         b"loginuid_and_oom_adj",
         wr == pid && st == 0,

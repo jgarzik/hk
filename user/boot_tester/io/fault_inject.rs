@@ -235,7 +235,7 @@ fn socketpair() -> i64 {
 
 fn pipe2() -> i64 {
     let mut p = [0i32; 2];
-    let r = sys_pipe2(p.as_mut_ptr(), 0);
+    let r = sys_pipe2(&mut p, 0);
     if r < 0 { r } else { pack(p[0], p[1]) }
 }
 
@@ -310,7 +310,7 @@ fn fork() -> i64 {
     }
     if pid > 0 {
         let mut st = 0;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
     }
     pid
 }

@@ -29,7 +29,7 @@ pub fn run_tests() {
             sys_exit(round() as u64);
         }
         let mut st = 0;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         if st != 0 {
             bad = st as i64;
             break;
@@ -66,7 +66,7 @@ fn round() -> i64 {
         }
     }
     let mut cst = 0;
-    sys_wait4(pid, &mut cst, 0, 0);
+    sys_wait4(pid, Some(&mut cst), 0, None);
     if r == 0 && cst != 0 { 2 } else { r }
 }
 

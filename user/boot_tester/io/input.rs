@@ -238,7 +238,7 @@ fn test_input_core() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
             if evfd_opt.is_some() {
                 break;
             }
-            let _ = sys_nanosleep(&raw const ts, core::ptr::null_mut());
+            let _ = sys_nanosleep(&ts, None);
         }
         let Some(ev1) = evfd_opt else {
             return Err((b"find_evdev", -1));
@@ -939,7 +939,7 @@ fn wait_vt_active(tfd: i64, tag: &'static [u8], expected: u16) -> R {
         {
             return Ok(());
         }
-        let _ = sys_nanosleep(&raw const ts, core::ptr::null_mut());
+        let _ = sys_nanosleep(&ts, None);
     }
     Err((tag, i64::from(st.v_active)))
 }
@@ -1015,7 +1015,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
             tv_sec: 0,
             tv_nsec: 30_000_000,
         };
-        let _ = sys_nanosleep(&raw const settle, core::ptr::null_mut());
+        let _ = sys_nanosleep(&settle, None);
         let _ = sys_ioctl(tfd as i32, TCFLSH, TCIFLUSH);
         drain_tty(tfd);
 
@@ -1106,7 +1106,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
                 tv_sec: 0,
                 tv_nsec: 10_000_000,
             };
-            let _ = sys_nanosleep(&raw const ts, core::ptr::null_mut());
+            let _ = sys_nanosleep(&ts, None);
         }
         check(b"kbd_getled", (led & 4) != 0, i64::from(led))?;
 
@@ -1120,7 +1120,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
                 tv_sec: 0,
                 tv_nsec: 10_000_000,
             };
-            let _ = sys_nanosleep(&raw const ts, core::ptr::null_mut());
+            let _ = sys_nanosleep(&ts, None);
         }
         check(b"kbd_getled_ovr", led == 2, i64::from(led))?;
         check(
@@ -1136,7 +1136,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
                 tv_sec: 0,
                 tv_nsec: 10_000_000,
             };
-            let _ = sys_nanosleep(&raw const ts, core::ptr::null_mut());
+            let _ = sys_nanosleep(&ts, None);
         }
         check(b"kbd_getled_rst", (led & 4) != 0, i64::from(led))?;
 
@@ -1397,7 +1397,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
                 if CAD_SIGINT_HITS.load(Ordering::Relaxed) > 0 {
                     break;
                 }
-                let _ = sys_nanosleep(&raw const ts, core::ptr::null_mut());
+                let _ = sys_nanosleep(&ts, None);
             }
             let hits = CAD_SIGINT_HITS.load(Ordering::Relaxed);
             check(b"kbd_cad_sigint", hits >= 1, i64::from(hits))

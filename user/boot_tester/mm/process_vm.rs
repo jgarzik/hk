@@ -75,7 +75,7 @@ fn test_process_vm_sibling() {
         });
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     print(b"PROCESS_VM_SIBLING");
     if st == 0 {
         println(b":OK");

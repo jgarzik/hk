@@ -313,7 +313,7 @@ fn child_check_sighand(expected: u64) -> ! {
 /// Wait for `pid` and return its exit code (or -1 if not reaped)
 fn wait_exit_code(pid: i64) -> i64 {
     let mut wstatus: i32 = 0;
-    if sys_wait4(pid, &mut wstatus, 0, 0) != pid {
+    if sys_wait4(pid, Some(&mut wstatus), 0, None) != pid {
         return -1;
     }
     ((wstatus >> 8) & 0xFF) as i64
@@ -550,7 +550,7 @@ fn test_sigqueueinfo_eperm() {
 
     // To another process: EPERM. Child blocks on a pipe until we close it.
     let mut fds = [0i32; 2];
-    sys_pipe(fds.as_mut_ptr());
+    sys_pipe(&mut fds);
     let child = sys_fork();
     if child == 0 {
         sys_close(fds[1] as u64);
@@ -562,7 +562,7 @@ fn test_sigqueueinfo_eperm() {
     let other_ret = sys_rt_sigqueueinfo(child, SIGUSR1, &info as *const SigInfo as u64);
     sys_close(fds[1] as u64);
     let mut status = 0i32;
-    sys_wait4(child, &mut status, 0, 0);
+    sys_wait4(child, Some(&mut status), 0, None);
 
     if self_ret == 0 && other_ret == -1 {
         pass(b"SIGQUEUEINFO_EPERM");
@@ -737,7 +737,7 @@ fn test_kill_pgrp_neg() {
 fn test_sigpipe_broken_pipe() {
     // Create a pipe
     let mut pipefd: [i32; 2] = [0, 0];
-    let ret = sys_pipe(pipefd.as_mut_ptr());
+    let ret = sys_pipe(&mut pipefd);
     if ret != 0 {
         print(b"SIGPIPE_PIPE:FAIL: pipe() failed, ret = ");
         print_num(ret);

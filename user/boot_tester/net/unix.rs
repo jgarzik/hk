@@ -220,7 +220,7 @@ fn ioctl_int(fd: i32, req: u64) -> (i64, i32) {
 
 fn wait_status(pid: i64) -> i32 {
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     st
 }
 
@@ -280,7 +280,7 @@ fn msleep(ms: u64) {
         tv_sec: 0,
         tv_nsec: (ms * 1_000_000) as i64,
     };
-    hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+    hk_syscall::sys_nanosleep(&ts, None);
 }
 
 // ---------------------------------------------------------------------------
@@ -725,7 +725,7 @@ fn test_stream_coalesce() {
     let mut buf = [0u8; 64];
     t.eq(b"joined", recv(b, &mut buf, 0), 6);
     let mut p = [0i32; 2];
-    sys_pipe(p.as_mut_ptr());
+    sys_pipe(&mut p);
     send(a, b"aaa", 0);
     t.eq(b"send fds", send_fds(a, b"bbb", &[p[0]]), 3);
     send(a, b"ccc", 0);
@@ -805,7 +805,7 @@ fn test_stream_peek_fds() {
     let mut t = T::new(b"UNIX_STREAM_PEEK_FDS");
     let (a, b) = pair(SOCK_STREAM);
     let mut p = [0i32; 2];
-    sys_pipe(p.as_mut_ptr());
+    sys_pipe(&mut p);
     t.eq(b"send fds", send_fds(a, b"aa", &[p[0]]), 2);
     send(a, b"bb", 0);
     let mut buf = [0u8; 16];
@@ -1224,7 +1224,7 @@ fn test_scm_rights() {
     let mut t = T::new(b"UNIX_SCM_RIGHTS");
     let (a, b) = pair(SOCK_DGRAM);
     let mut p = [0i32; 2];
-    sys_pipe(p.as_mut_ptr());
+    sys_pipe(&mut p);
     t.eq(b"send", send_fds(a, b"f", &[p[0]]), 1);
     close(p[0]);
     sys_write(p[1] as u64, b"hello");
@@ -1280,7 +1280,7 @@ fn test_ctrunc() {
         sigpipe(SIG_IGN);
         let (a, b) = pair(SOCK_STREAM);
         let mut p = [0i32; 2];
-        sys_pipe(p.as_mut_ptr());
+        sys_pipe(&mut p);
         if send_fds(a, b"x", &[p[0], p[0], p[0]]) != 1 {
             sys_exit(1);
         }

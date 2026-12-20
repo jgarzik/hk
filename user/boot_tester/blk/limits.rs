@@ -222,7 +222,7 @@ fn roset_unprivileged(p: i32) -> i64 {
         sys_exit((-r).clamp(0, 255) as u64);
     }
     let mut st = 0i32;
-    if pid < 0 || sys_wait4(pid, &mut st, 0, 0) != pid {
+    if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid {
         return pid.min(-1000);
     }
     -i64::from((st >> 8) & 0xff)

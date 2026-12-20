@@ -37,7 +37,7 @@ fn test_adjtimex_maxerror_grows() {
         tv_sec: 2,
         tv_nsec: 200_000_000,
     };
-    hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+    hk_syscall::sys_nanosleep(&ts, None);
     let mut txc2 = Timex::default();
     sys_adjtimex(&mut txc2);
     let m = txc2.maxerror;
@@ -215,7 +215,7 @@ fn test_adjtimex_offset() {
     let mut ok = true;
     for pid in kids {
         let mut ws = 0;
-        ok &= hk_syscall::sys_wait4(pid, &mut ws, 0, 0) == pid && ws == 0;
+        ok &= hk_syscall::sys_wait4(pid, Some(&mut ws), 0, None) == pid && ws == 0;
     }
     let moved = real_minus_mono() - before;
     set_offset(-2);

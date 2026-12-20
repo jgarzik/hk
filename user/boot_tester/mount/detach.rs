@@ -41,8 +41,8 @@ pub fn run_tests() {
     }
     let mut up = [0i32; 2];
     let mut down = [0i32; 2];
-    sys_pipe(up.as_mut_ptr());
-    sys_pipe(down.as_mut_ptr());
+    sys_pipe(&mut up);
+    sys_pipe(&mut down);
     let pid = sys_fork();
     if pid == 0 {
         sys_exit(child(up[1], down[0]));
@@ -54,7 +54,7 @@ pub fn run_tests() {
     let rn = sys_rename(SRC, REPL);
     sys_write(down[1] as u64, b"g");
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let code = if ready { (st >> 8) as i64 } else { -1 };
     for fd in [up[0], up[1], down[0], down[1]] {
         sys_close(fd as u64);

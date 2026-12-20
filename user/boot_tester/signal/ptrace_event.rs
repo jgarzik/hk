@@ -196,7 +196,7 @@ fn exec_syscall() -> i64 {
 /// The traced child's own child exits 5; it reaps it: 0 if that worked
 fn reap_kid(g: i64) -> ! {
     let mut st = 0i32;
-    let r = sys_wait4(g, &mut st, WALL, 0);
+    let r = sys_wait4(g, Some(&mut st), WALL, None);
     sys_exit(if r == g && st == 5 << 8 { 0 } else { 9 })
 }
 
@@ -359,7 +359,7 @@ fn seccomp_skip() -> i64 {
 /// Wait for `pid` (any kind of child): its status, or -1
 fn wait(pid: i64) -> i32 {
     let mut st = 0i32;
-    if sys_wait4(pid, &mut st, WALL, 0) != pid {
+    if sys_wait4(pid, Some(&mut st), WALL, None) != pid {
         return -1;
     }
     st

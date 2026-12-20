@@ -65,7 +65,7 @@ fn run(path: &CStr, fd: i32) -> i32 {
         sys_exit(0x80 | (-r) as u64 & 0x7f);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st & 0x7f == 0 { (st >> 8) & 0xff } else { -1 }
 }
 

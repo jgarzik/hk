@@ -347,7 +347,7 @@ fn test_mmap_rules() {
         sys_exit(0);
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     teardown(&mut t, b"busy after fork", EBUSY);
     t.eq(b"split", sys_munmap(m as u64 + 4096, 4096), 0);
     teardown(&mut t, b"busy half", EBUSY);

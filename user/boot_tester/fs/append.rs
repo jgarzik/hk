@@ -90,8 +90,8 @@ fn test_append_race() {
         appender(path, b'B');
     }
     let (mut sa, mut sb) = (0, 0);
-    sys_wait4(a, &mut sa, 0, 0);
-    sys_wait4(b, &mut sb, 0, 0);
+    sys_wait4(a, Some(&mut sa), 0, None);
+    sys_wait4(b, Some(&mut sb), 0, None);
     let size = size_of(fd);
     let mut bad = 0i64;
     let mut count = [0usize; 2];
@@ -153,8 +153,8 @@ fn test_faulting_writer() {
         appender(path, b'B');
     }
     let (mut sa, mut sb) = (0, 0);
-    sys_wait4(a, &mut sa, 0, 0);
-    sys_wait4(b, &mut sb, 0, 0);
+    sys_wait4(a, Some(&mut sa), 0, None);
+    sys_wait4(b, Some(&mut sb), 0, None);
     let size = size_of(fd);
     let (mut pos, mut recs, mut blocks, mut bad) = (0i64, 0, 0, 0);
     let mut rec = [0u8; REC];
@@ -240,7 +240,7 @@ fn test_shared_pos() {
     sys_close(fd as u64);
     let fd = sys_open(path, O_RDONLY, 0);
     let mut p = [0i32; 2];
-    sys_pipe(p.as_mut_ptr());
+    sys_pipe(&mut p);
     let pid = sys_fork();
     if pid == 0 {
         let r = reader(fd);
@@ -252,7 +252,7 @@ fn test_shared_pos() {
     let mut out = [0u8; 16];
     sys_read(p[0] as u64, &mut out);
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
     sys_close(fd as u64);

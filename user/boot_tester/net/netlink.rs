@@ -145,7 +145,7 @@ fn test_autobind_pidns() {
         sys_exit(step as u64);
     }
     let mut st = 0;
-    let w = sys_wait4(y, &mut st, 0, 0);
+    let w = sys_wait4(y, Some(&mut st), 0, None);
     // The failed step, 100 + a killing signal, 99 if the wait failed
     let step = if w != y {
         99
@@ -364,7 +364,7 @@ fn test_netns_addr_exit() {
             sys_exit(netns_with_addr());
         }
         let mut st = 0;
-        if pid < 0 || sys_wait4(pid, &mut st, 0, 0) != pid {
+        if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid {
             return fail_why(N, b"fork/wait", pid);
         }
         if st != 0 {
@@ -1050,12 +1050,12 @@ fn set_eff(on: bool) -> bool {
         pid: 0,
     };
     let mut d = [CapUserData::default(); 2];
-    if sys_capget(&mut h, d.as_mut_ptr()) != 0 {
+    if sys_capget(&mut h, Some(&mut d)) != 0 {
         return false;
     }
     d[0].effective = if on { d[0].permitted } else { 0 };
     d[1].effective = if on { d[1].permitted } else { 0 };
-    sys_capset(&h, d.as_ptr()) == 0
+    sys_capset(&h, &d) == 0
 }
 
 fn test_eperm() {
@@ -1074,7 +1074,7 @@ fn test_eperm() {
         sys_exit(if e == EPERM && n >= 1 { 0 } else { 4 });
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let code = (st >> 8) & 0xff;
     if st & 0x7f != 0 || code != 0 {
         return fail_why(N, b"child code", code as i64);
@@ -1404,7 +1404,7 @@ fn test_deputy() {
     const N: &[u8] = b"NL_DEPUTY";
     let mut p = [0i32; 2];
     let mut q = [0i32; 2];
-    if sys_pipe2(p.as_mut_ptr(), 0) != 0 || sys_pipe2(q.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut p, 0) != 0 || sys_pipe2(&mut q, 0) != 0 {
         return fail_why(N, b"pipe", 0);
     }
     let pid = sys_fork();
@@ -1434,7 +1434,7 @@ fn test_deputy() {
     };
     sys_write(q[1] as u64, b"x");
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     for f in [p[0], p[1], q[0], q[1], pidfd, fd] {
         if f >= 0 {
             sys_close(f as u64);
@@ -1455,7 +1455,7 @@ fn test_deputy() {
         let s = newaddr_on(nl.fd, false);
         sys_exit(if w == EPERM && s == EPERM { 0 } else { 4 });
     }
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let code = (st >> 8) & 0xff;
     if st & 0x7f != 0 || code != 0 {
         return fail_why(N, b"regained caps / sender, code", code as i64);
@@ -1500,7 +1500,7 @@ fn test_dead_receiver() {
     }
     let ms = crate::net::sk::now_ms() - t0;
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     sys_close(tx as u64);
     if r != ECONNREFUSED {
         return fail_why(N, b"send", r as i64);
@@ -1844,7 +1844,7 @@ fn test_usersock_perms() {
         sys_exit(0);
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let code = (st >> 8) & 0xff;
     if st & 0x7f != 0 || code != 0 {
         return fail_why(N, b"child code", code as i64);

@@ -39,7 +39,7 @@ fn clone_try(flags: u64) -> i64 {
     }
     if r > 0 {
         let mut st = 0i32;
-        sys_wait4(r, &mut st, 0x4000_0000, 0); // __WALL
+        sys_wait4(r, Some(&mut st), 0x4000_0000, None); // __WALL
     }
     r
 }
@@ -172,7 +172,7 @@ fn test_clone3_big_struct() {
         sys_exit(0);
     }
     let mut st = 0i32;
-    let zero_tail_ok = pid > 0 && sys_wait4(pid, &mut st, 0, 0) == pid;
+    let zero_tail_ok = pid > 0 && sys_wait4(pid, Some(&mut st), 0, None) == pid;
     a[12] = 1;
     let tail = sys_clone3(a.as_ptr().cast(), 104);
     if tail == 0 {

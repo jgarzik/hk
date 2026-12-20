@@ -111,10 +111,10 @@ pub fn spawn(args: &[&CStr], stdin: &[u8]) -> Option<Child> {
 pub fn spawn_prog(prog: Prog, args: &[&CStr], stdin: &[u8]) -> Option<Child> {
     let mut outp = [0i32; 2];
     let mut inp = [0i32; 2];
-    if sys_pipe2(outp.as_mut_ptr(), O_CLOEXEC) < 0 {
+    if sys_pipe2(&mut outp, O_CLOEXEC) < 0 {
         return None;
     }
-    if sys_pipe2(inp.as_mut_ptr(), O_CLOEXEC) < 0 {
+    if sys_pipe2(&mut inp, O_CLOEXEC) < 0 {
         sys_close(outp[0] as u64);
         sys_close(outp[1] as u64);
         return None;
@@ -151,7 +151,7 @@ pub fn finish(c: Child, timeout_ms: i64) -> Run {
     let killed = collect(&mut r, c.fd, c.pid, timeout_ms);
     sys_close(c.fd as u64);
     let mut st = 0i32;
-    sys_wait4(c.pid, &mut st, 0, 0);
+    sys_wait4(c.pid, Some(&mut st), 0, None);
     r.status = if killed { -1 } else { st };
     r
 }

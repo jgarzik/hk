@@ -576,7 +576,7 @@ fn test_udp_loopback() {
             tv_sec: 0,
             tv_nsec: 10_000_000,
         }; // 10ms
-        sys_nanosleep(&delay, core::ptr::null_mut());
+        sys_nanosleep(&delay, None);
 
         // Receive data from client
         let mut buf = [0u8; 64];
@@ -613,7 +613,7 @@ fn test_udp_loopback() {
 
         // Wait for child and check status
         let mut status: i32 = 0;
-        sys_wait4(-1, &mut status, 0, 0);
+        sys_wait4(-1, Some(&mut status), 0, None);
 
         if (status >> 8) == 0 {
             pass(b"UDP_LOOPBACK");

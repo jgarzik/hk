@@ -139,6 +139,31 @@ pub struct IoVec {
 // Signal structures
 // ============================================================================
 
+/// `struct rusage`
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RUsage {
+    pub ru_utime: Timeval,
+    pub ru_stime: Timeval,
+    /// `ru_maxrss` to `ru_nivcsw`
+    pub rest: [i64; 14],
+}
+
+impl RUsage {
+    /// Every field `v`
+    pub const fn filled(v: i64) -> Self {
+        let t = Timeval {
+            tv_sec: v,
+            tv_usec: v,
+        };
+        Self {
+            ru_utime: t,
+            ru_stime: t,
+            rest: [v; 14],
+        }
+    }
+}
+
 /// siginfo_t structure for waitid (simplified)
 #[repr(C)]
 pub struct SigInfo {

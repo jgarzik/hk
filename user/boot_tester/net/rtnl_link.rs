@@ -65,7 +65,7 @@ fn test_netns() {
     };
     let mut ready = [0i32; 2];
     let mut stop = [0i32; 2];
-    if sys_pipe2(ready.as_mut_ptr(), 0) != 0 || sys_pipe2(stop.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut ready, 0) != 0 || sys_pipe2(&mut stop, 0) != 0 {
         t.ok(b"pipe", false, 0);
         return t.done();
     }
@@ -130,7 +130,7 @@ fn test_netns() {
     );
     sys_write(stop[1] as u64, b"x");
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     for f in [ready[0], ready[1], stop[0], stop[1], nsfd] {
         if f >= 0 {
             sys_close(f as u64);

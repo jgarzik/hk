@@ -808,7 +808,7 @@ fn test_growsdown_moved_pgoff() {
         sys_exit(2);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st & 0x7f == 11 {
         pass(b"MMAP_GROWSDOWN_MOVED_PGOFF");
     } else {
@@ -2150,11 +2150,13 @@ fn test_uaccess_demand_fault() {
     sys_close(fd as u64);
     let got = unsafe { core::slice::from_raw_parts(buf as *const u8, 17) };
     // clock_gettime / uname into further untouched pages
-    let ts = (base + 2 * 4096) as *mut Timespec;
+    // SAFETY: zeroed pages of the mapping, used through these only
+    let ts = unsafe { &mut *((base + 2 * 4096) as *mut Timespec) };
     let r1 = sys_clock_gettime(1, ts);
-    let uts = (base + 3 * 4096 - 64) as *mut UtsName; // crosses into page 3
+    // SAFETY: as above; it crosses into page 3
+    let uts = unsafe { &mut *((base + 3 * 4096 - 64) as *mut UtsName) };
     let r2 = sys_uname(uts);
-    let sysname_ok = unsafe { (*uts).sysname[0] != 0 };
+    let sysname_ok = uts.sysname[0] != 0;
     if n == 17 && got == b"Hello from ramfs!" && r1 == 0 && r2 == 0 && sysname_ok {
         pass(b"UACCESS_DEMAND_FAULT");
     } else {
@@ -2217,7 +2219,7 @@ fn test_uaccess_cow_child() {
         sys_exit(if ok { 0 } else { 1 });
     }
     let mut status: i32 = 0;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
     let parent_ok = unsafe { *p == b'A' && *p.add(16) == b'A' };
     if pid > 0 && status == 0 && parent_ok {
         pass(b"UACCESS_COW");
@@ -2256,7 +2258,7 @@ fn test_mmap_nodev() {
         }
     }
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     let r = sys_mmap(0, 4096, PROT_READ, MAP_PRIVATE, p[0], 0);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);

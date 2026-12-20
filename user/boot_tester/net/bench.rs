@@ -240,7 +240,7 @@ fn veth(_name: &'static [u8]) -> bool {
     const B: [u8; 4] = [10, 77, 0, 2];
     const PORT: u16 = 5001;
     let (mut up, mut go, mut b) = ([0i32; 2], [0i32; 2], 0u8);
-    if sys_pipe(up.as_mut_ptr()) != 0 || sys_pipe(go.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut up) != 0 || sys_pipe(&mut go) != 0 {
         return false;
     }
     let pid = sys_fork();

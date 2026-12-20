@@ -51,6 +51,36 @@ impl Arg for Option<&CStr> {
     }
 }
 
+impl<T> Arg for &T {
+    #[inline(always)]
+    fn reg(self) -> u64 {
+        ptr::from_ref(self).reg()
+    }
+}
+
+impl<T> Arg for &mut T {
+    #[inline(always)]
+    fn reg(self) -> u64 {
+        ptr::from_mut(self).reg()
+    }
+}
+
+/// NULL for `None`
+impl<T> Arg for Option<&T> {
+    #[inline(always)]
+    fn reg(self) -> u64 {
+        self.map_or(ptr::null(), ptr::from_ref).reg()
+    }
+}
+
+/// NULL for `None`
+impl<T> Arg for Option<&mut T> {
+    #[inline(always)]
+    fn reg(self) -> u64 {
+        self.map_or(ptr::null_mut(), ptr::from_mut).reg()
+    }
+}
+
 /// `syscall6` with up to six arguments of any `Arg` type, the rest zero
 macro_rules! syscall {
     ($nr:expr) => { syscall!(@ $nr, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) };

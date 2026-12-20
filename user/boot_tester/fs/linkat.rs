@@ -136,11 +136,11 @@ fn drop_dac_read_search() -> bool {
         pid: 0,
     };
     let mut d = [CapUserData::default(); 2];
-    if sys_capget(&mut h, d.as_mut_ptr()) != 0 {
+    if sys_capget(&mut h, Some(&mut d)) != 0 {
         return false;
     }
     d[0].effective &= !(1 << CAP_DAC_READ_SEARCH);
-    sys_capset(&h, d.as_ptr()) == 0
+    sys_capset(&h, &d) == 0
 }
 
 /// Without CAP_DAC_READ_SEARCH, AT_EMPTY_PATH on a descriptor opened
@@ -174,7 +174,7 @@ fn empty_nocap() {
         });
     }
     let mut status = 0;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
     sys_close(fd as u64);
     let ok = status == 0 && st(NAMES[3], true).0 == ENOENT;
     verdict(b"LINKAT_EMPTY_PATH_NOCAP", ok, status as i64);
@@ -201,7 +201,7 @@ fn race_unlink() {
         pid: 0,
     };
     let mut d = [CapUserData::default(); 2];
-    if sys_capget(&mut h, d.as_mut_ptr()) != 0 || d[0].effective & (1 << CAP_DAC_READ_SEARCH) == 0 {
+    if sys_capget(&mut h, Some(&mut d)) != 0 || d[0].effective & (1 << CAP_DAC_READ_SEARCH) == 0 {
         crate::helpers::skip(b"LINKAT_RACE_UNLINK", b"no CAP_DAC_READ_SEARCH");
         return;
     }
@@ -228,7 +228,7 @@ fn race_unlink() {
     let mut bad = 0;
     for pid in pids {
         let mut st = 0;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         bad |= st;
     }
     // Leave at most the names that exist, then compare

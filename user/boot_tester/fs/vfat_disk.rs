@@ -527,11 +527,7 @@ fn times(dev: &CStr) {
             tv_nsec: 700_000_000,
         },
     ];
-    t.eq(
-        b"utimensat",
-        sys_utimensat(-100, Some(f), ts.as_ptr(), 0),
-        0,
-    );
+    t.eq(b"utimensat", sys_utimensat(-100, Some(f), Some(&ts), 0), 0);
     let set = [(1_599_955_200, 0), (1_500_000_000, 0), (1_500_000_000, 0)];
     let got = stimes(f);
     t.ok(b"utimensat truncated", got == set, got[1].0);
@@ -583,11 +579,7 @@ fn atime_ro(dev: &CStr) {
             tv_nsec: UTIME_OMIT,
         },
     ];
-    t.eq(
-        b"utimensat",
-        sys_utimensat(-100, Some(r), ts.as_ptr(), 0),
-        0,
-    );
+    t.eq(b"utimensat", sys_utimensat(-100, Some(r), Some(&ts), 0), 0);
     let remount = |f: u64| {
         sys_mount(
             Some(dev),
@@ -683,7 +675,7 @@ fn unlink_race(dev: &CStr) {
         wait_for(&sh[3], n);
     }
     let mut ws = 0;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     t.eq(b"child", ws as i64, 0);
     sys_munmap(p as u64, 4096);
     t.eq(b"umount", sys_umount2(MNT, 0), 0);
@@ -843,11 +835,7 @@ fn fsync_times(dev: &CStr) {
             tv_nsec: 0,
         },
     ];
-    t.eq(
-        b"utimensat",
-        sys_utimensat(-100, Some(f), ts.as_ptr(), 0),
-        0,
-    );
+    t.eq(b"utimensat", sys_utimensat(-100, Some(f), Some(&ts), 0), 0);
     if fd >= 0 {
         t.eq(b"fsync", sys_fsync(fd as i32), 0);
         sys_close(fd as u64);
@@ -976,7 +964,7 @@ fn utimes(p: &CStr, s: i64) -> i64 {
             tv_nsec: 0,
         },
     ];
-    sys_utimensat(-100, Some(p), ts.as_ptr(), 0)
+    sys_utimensat(-100, Some(p), Some(&ts), 0)
 }
 
 /// The (time, date) of root entry `short` on the device

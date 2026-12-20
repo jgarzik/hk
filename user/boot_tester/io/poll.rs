@@ -40,7 +40,7 @@ fn in_child_nfds() -> i64 {
         hk_syscall::sys_exit(nfds_check() as u64);
     }
     let mut st = 0i32;
-    hk_syscall::sys_wait4(pid, &mut st, 0, 0);
+    hk_syscall::sys_wait4(pid, Some(&mut st), 0, None);
     if st & 0x7f != 0 {
         80
     } else {
@@ -115,7 +115,7 @@ fn report_nfds(step: i64) {
 fn test_poll_pipe_readable() {
     // Create pipe
     let mut pipefd = [0i32; 2];
-    let ret = sys_pipe2(pipefd.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut pipefd, 0);
     if ret < 0 {
         fail_num(b"POLL_PIPE_READ:FAIL pipe2 returned ", ret);
         return;
@@ -153,7 +153,7 @@ fn test_poll_pipe_readable() {
 fn test_poll_timeout_zero() {
     // Create pipe (no data written, so not readable)
     let mut pipefd = [0i32; 2];
-    let ret = sys_pipe2(pipefd.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut pipefd, 0);
     if ret < 0 {
         fail_num(b"POLL_TIMEOUT_ZERO:FAIL pipe2 returned ", ret);
         return;
@@ -195,7 +195,7 @@ fn test_poll_bad_fd() {
 fn test_poll_write_ready() {
     // Create pipe
     let mut pipefd = [0i32; 2];
-    let ret = sys_pipe2(pipefd.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut pipefd, 0);
     if ret < 0 {
         fail_num(b"POLL_WRITE_READY:FAIL pipe2 returned ", ret);
         return;
@@ -223,7 +223,7 @@ fn test_poll_write_ready() {
 fn test_select_pipe_readable() {
     // Create pipe
     let mut pipefd = [0i32; 2];
-    let ret = sys_pipe2(pipefd.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut pipefd, 0);
     if ret < 0 {
         fail_num(b"SELECT_PIPE_READ:FAIL pipe2 returned ", ret);
         return;
@@ -279,7 +279,7 @@ fn test_select_pipe_readable() {
 fn test_select_timeout_zero() {
     // Create pipe (no data)
     let mut pipefd = [0i32; 2];
-    let ret = sys_pipe2(pipefd.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut pipefd, 0);
     if ret < 0 {
         fail_num(b"SELECT_TIMEOUT_ZERO:FAIL pipe2 returned ", ret);
         return;
@@ -316,7 +316,7 @@ fn test_select_timeout_zero() {
 fn test_ppoll_null_sigmask() {
     // Create pipe and write data
     let mut pipefd = [0i32; 2];
-    let ret = sys_pipe2(pipefd.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut pipefd, 0);
     if ret < 0 {
         fail_num(b"PPOLL_NULL_SIGMASK:FAIL pipe2 returned ", ret);
         return;
@@ -351,7 +351,7 @@ fn test_ppoll_null_sigmask() {
 fn test_ppoll_with_timeout() {
     // Create pipe (no data)
     let mut pipefd = [0i32; 2];
-    let ret = sys_pipe2(pipefd.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut pipefd, 0);
     if ret < 0 {
         fail_num(b"PPOLL_TIMEOUT:FAIL pipe2 returned ", ret);
         return;
@@ -380,7 +380,7 @@ fn test_ppoll_with_timeout() {
 fn test_pselect6_null_sigmask() {
     // Create pipe and write data
     let mut pipefd = [0i32; 2];
-    let ret = sys_pipe2(pipefd.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut pipefd, 0);
     if ret < 0 {
         fail_num(b"PSELECT6_NULL_SIGMASK:FAIL pipe2 returned ", ret);
         return;
@@ -471,7 +471,7 @@ fn test_select_sets() {
     };
     for (end, n, set) in [(0, 1, 1), (1, 2, 3)] {
         let mut p = [-1i32; 2];
-        sys_pipe2(p.as_mut_ptr(), 0);
+        sys_pipe2(&mut p, 0);
         sys_close(p[1 - end] as u64);
         let (got, sets) = sel(p[end]);
         t.eq(b"sets", sets, set);

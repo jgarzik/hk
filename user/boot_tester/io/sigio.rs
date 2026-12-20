@@ -184,7 +184,7 @@ fn in_child(f: fn() -> i32) -> i64 {
         return -1;
     }
     let mut st = 0i32;
-    if sys_wait4(pid, &mut st, 0, 0) != pid || st & 0x7f != 0 {
+    if sys_wait4(pid, Some(&mut st), 0, None) != pid || st & 0x7f != 0 {
         return -1;
     }
     ((st >> 8) & 0xff) as i64
@@ -192,7 +192,7 @@ fn in_child(f: fn() -> i32) -> i64 {
 
 fn pipe() -> [i32; 2] {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     p
 }
 
@@ -377,7 +377,7 @@ fn test_read_eintr() {
     let mut b = [0u8; 1];
     let intr = sys_read(p[0] as u64, &mut b);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     // SIGIO pending while the read slept: 1 yes, 0 no
     let asleep = if st & 0x7f == 0 {
         ((st >> 8) & 0xff) as i64
@@ -416,15 +416,14 @@ fn test_read_eintr() {
 /// POLL_OUT, splicing the rest (the buffer freed) does
 fn test_splice_out() {
     const PATH: &CStr = c"/tmp/sigio_splice";
-    let null = core::ptr::null_mut();
     let old = block(bit(SIGIO));
     let p = pipe();
     let out = sys_open(PATH, O_CREAT | O_RDWR | O_TRUNC, 0o600) as i32;
     arm(p[1]);
     sys_write(p[1] as u64, b"abcdefgh");
-    let half = sys_splice(p[0], null, out, null, 4, 0);
+    let half = sys_splice(p[0], None, out, None, 4, 0);
     let none = take(SIGIO);
-    let rest = sys_splice(p[0], null, out, null, 4, 0);
+    let rest = sys_splice(p[0], None, out, None, 4, 0);
     let got = take(SIGIO);
     sys_close(out as u64);
     sys_unlink(PATH);
@@ -529,7 +528,7 @@ fn pgrp_leader() -> i32 {
     sys_write(p[1] as u64, b"x");
     let mine = take(SIGIO);
     let mut st = 0i32;
-    if sys_wait4(pid, &mut st, 0, 0) != pid || st != 0 {
+    if sys_wait4(pid, Some(&mut st), 0, None) != pid || st != 0 {
         return 13;
     }
     if mine != SIGIO as i64 {
@@ -569,7 +568,7 @@ fn perm_setter() -> i32 {
     sys_write(p[1] as u64, b"x");
     sys_write(go[1] as u64, b"g");
     let mut st = 0i32;
-    if sys_wait4(pid, &mut st, 0, 0) != pid || st != 0 {
+    if sys_wait4(pid, Some(&mut st), 0, None) != pid || st != 0 {
         return 22;
     }
     if arm_to(p[0], sys_getpid()) != 0 {
@@ -1011,7 +1010,7 @@ fn pgrp_kill_traced(pg: i64) -> ! {
 fn killed_by(pid: i64) -> i64 {
     let mut st = 0i32;
     for _ in 0..500 {
-        let r = sys_wait4(pid, &mut st, WNOHANG, 0);
+        let r = sys_wait4(pid, Some(&mut st), WNOHANG, None);
         if r == pid {
             return if st & 0x7f != 0 {
                 (st & 0x7f) as i64
@@ -1053,7 +1052,7 @@ fn test_pgrp_kill() {
     }
     sys_setpgid(tr as u64, l as u64);
     let mut st = 0i32;
-    let w = sys_wait4(tr, &mut st, 0, 0);
+    let w = sys_wait4(tr, Some(&mut st), 0, None);
     let stop = if w == tr {
         ((st >> 8) & 0xff) as i64
     } else {

@@ -194,7 +194,7 @@ fn test_perm() {
         sys_exit(0);
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"child", st as i64, 0);
     t.done();
 }
@@ -216,12 +216,12 @@ fn test_perm_net_admin() {
             pid: 0,
         };
         let mut d = [CapUserData::default(); 2];
-        if sys_capget(&mut h, d.as_mut_ptr()) != 0 {
+        if sys_capget(&mut h, Some(&mut d)) != 0 {
             sys_exit(91);
         }
         d[0].effective = 1 << CAP_NET_ADMIN;
         d[1].effective = 0;
-        if sys_capset(&h, d.as_ptr()) != 0 {
+        if sys_capset(&h, &d) != 0 {
             sys_exit(92);
         }
         let w = sys_open(MIN_FREE, O_WRONLY, 0);
@@ -236,7 +236,7 @@ fn test_perm_net_admin() {
         sys_exit(0);
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"child", st as i64, 0);
     t.done();
 }
@@ -340,7 +340,7 @@ fn in_child(name: &'static [u8], f: fn() -> u64) {
         sys_exit(f());
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st == 2 << 8 && crate::helpers::host_mode() {
         crate::helpers::skip(name, b"unshare(CLONE_NEWNET) not permitted");
         return;
@@ -633,7 +633,7 @@ fn test_proc_pid_userns_comm() {
             sys_exit(0);
         }
         let mut nst = 0;
-        sys_wait4(nested, &mut nst, 0, 0);
+        sys_wait4(nested, Some(&mut nst), 0, None);
         if nst != 0 {
             return 22;
         }

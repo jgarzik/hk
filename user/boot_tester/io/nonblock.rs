@@ -182,7 +182,7 @@ fn recv_with_signal(flags: u64, timeo_ms: u64) -> i64 {
     let mut buf = [0u8; 8];
     let r = recv(fd, &mut buf, 0);
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     sigaction(SIGUSR1, SIG_DFL, 0);
     close(fd);
     r
@@ -266,7 +266,7 @@ fn test_epipe() {
         sys_exit(3);
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"killed by SIGPIPE", (st & 0x7f) as i64, SIGPIPE as i64);
     t.done();
 }
@@ -336,7 +336,7 @@ fn test_tcp_recv_flags() {
     let n = recv(s, &mut buf[..12], MSG_WAITALL);
     t.ok(b"waitall", n == 12 && &buf[..12] == b"0123456789ab", n);
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     for f in [l, c, s] {
         close(f);
     }
@@ -418,7 +418,7 @@ fn eof_pair(k: usize, l: i32) -> (i32, i32) {
     let mut p = [0i32; 2];
     match k {
         0 => {
-            sys_pipe(p.as_mut_ptr());
+            sys_pipe(&mut p);
             (p[0], p[1])
         }
         1 => {
@@ -441,7 +441,7 @@ fn eof_pair(k: usize, l: i32) -> (i32, i32) {
 fn eof_round(k: usize, l: i32) -> i64 {
     let (r, w) = eof_pair(k, l);
     let mut go = [0i32; 2];
-    sys_pipe(go.as_mut_ptr());
+    sys_pipe(&mut go);
     let pid = sys_fork();
     if pid == 0 {
         close(r);
@@ -475,6 +475,6 @@ fn eof_round(k: usize, l: i32) -> i64 {
     }
     close(go[1]);
     close(r);
-    sys_wait4(pid as i64, core::ptr::null_mut(), 0, 0);
+    sys_wait4(pid as i64, None, 0, None);
     got
 }

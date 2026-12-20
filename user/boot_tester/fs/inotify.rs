@@ -177,7 +177,7 @@ fn mntns_exit(fd: i32, mp: &CStr) -> crate::harness::R {
         hk_syscall::sys_exit(step);
     }
     let mut st = 0i32;
-    hk_syscall::sys_wait4(pid, &mut st, 0, 0);
+    hk_syscall::sys_wait4(pid, Some(&mut st), 0, None);
     check(b"child", st == 0, i64::from(st >> 8))?;
     let (ev, n) = events(fd);
     let ev = &ev[..n];
@@ -313,7 +313,7 @@ fn test_inotify_max_user_watches() {
         hk_syscall::sys_exit(max_watches_child() as u64);
     }
     let mut st = 0i32;
-    hk_syscall::sys_wait4(pid, &mut st, 0, 0);
+    hk_syscall::sys_wait4(pid, Some(&mut st), 0, None);
     write_str(MAX_WATCHES, &old[..n as usize]);
     for d in WDIRS {
         hk_syscall::sys_rmdir(d);

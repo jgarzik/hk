@@ -205,7 +205,7 @@ fn isolated(name: &[u8], f: fn()) {
     }
     let mut st = 0i32;
     let r = loop {
-        let r = sys_wait4(pid, &mut st, 0, 0);
+        let r = sys_wait4(pid, Some(&mut st), 0, None);
         if r != EINTR {
             break r;
         }

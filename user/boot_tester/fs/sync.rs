@@ -84,7 +84,7 @@ fn file_and_pipe() -> (i32, i32) {
     let buf = [7u8; 8192];
     sys_pwrite64(fd, &buf, 0);
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     hk_syscall::sys_close(p[1] as u64);
     (fd, p[0])
 }
@@ -410,13 +410,13 @@ fn test_membarrier_reg() {
             sys_exit(if r == all { 0 } else { 1 });
         }
         let mut st = 0i32;
-        sys_wait4(c, &mut st, 0, 0);
+        sys_wait4(c, Some(&mut st), 0, None);
         t.eq(b"fork inherits", st as i64, 0);
         t.done();
         sys_exit((fail_count() - before).min(255) as u64);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     add_fails(((st >> 8) & 0xff) as u32);
 }
 

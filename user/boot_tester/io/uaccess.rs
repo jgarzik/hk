@@ -49,7 +49,7 @@ fn test_iov_negative_len(bad: u64) {
     let mut p = [0i32; 2];
     let buf = [0u8; 4];
     let neg = 1usize << 63;
-    let step = if sys_pipe(p.as_mut_ptr()) != 0 {
+    let step = if sys_pipe(&mut p) != 0 {
         1
     } else {
         // SAFETY: the kernel refuses the length before it reads anything
@@ -160,7 +160,7 @@ fn report(name: &[u8], r: i64) {
 
 fn pipe() -> Option<[i32; 2]> {
     let mut fds = [0i32; 2];
-    if sys_pipe(fds.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut fds) != 0 {
         return None;
     }
     Some(fds)

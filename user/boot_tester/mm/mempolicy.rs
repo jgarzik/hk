@@ -429,11 +429,11 @@ fn test_migrate_pages_perm() {
         };
         sys_kill(child, 9);
         let mut st = 0i32;
-        sys_wait4(child, &mut st, 0, 0);
+        sys_wait4(child, Some(&mut st), 0, None);
         sys_exit(code);
     }
     let mut st = 0i32;
-    sys_wait4(prober, &mut st, 0, 0);
+    sys_wait4(prober, Some(&mut st), 0, None);
     print(b"MIGRATE_PAGES_PERM");
     if st == 0 {
         println(b":OK");
@@ -661,7 +661,7 @@ fn fork_inherits() -> R {
     }
     check(b"fork", pid > 0, pid)?;
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     check(b"child", st == 0, i64::from(st))?;
     is_pol(MPOL_INTERLEAVE, 1)
 }
@@ -883,7 +883,7 @@ fn mbind_fork() -> R {
         }
         check(b"fork", pid > 0, pid)?;
         let mut st = 0i32;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         check(b"child", st == 0, i64::from(st))
     })
 }

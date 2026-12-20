@@ -123,7 +123,7 @@ fn child(f: fn() -> u64) -> R {
         sys_exit(f());
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     check(b"child step", st == 0, i64::from(st >> 8))
 }
 
@@ -323,7 +323,7 @@ fn fifo() -> R {
     }
     for _ in 0..200 {
         let mut st = 0i32;
-        if sys_wait4(pid, &mut st, 1, 0) == pid {
+        if sys_wait4(pid, Some(&mut st), 1, None) == pid {
             return check(b"child", st == 0, i64::from(st >> 8));
         }
         msleep(10);
@@ -403,7 +403,7 @@ fn dirfd_steps(dfd: i32) -> R {
         sys_exit(u64::from(!ok));
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     check(b"fchdir", st == 0, i64::from(st))?;
     let d = sys_dup(dfd);
     check(b"dup", d >= 0, d)?;
@@ -422,7 +422,7 @@ fn run_fd(fd: i32) -> i64 {
         sys_exit((-r) as u64 & 0xff);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st & 0x7f == 0 {
         i64::from((st >> 8) & 0xff)
     } else {

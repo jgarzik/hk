@@ -50,7 +50,7 @@ fn wait_past_old() {
             tv_sec: rem_ns / 1_000_000_000,
             tv_nsec: rem_ns % 1_000_000_000,
         };
-        sys_nanosleep(&sleep, core::ptr::null_mut());
+        sys_nanosleep(&sleep, None);
     }
 }
 
@@ -87,7 +87,7 @@ fn set_times(p: &CStr, a: i64, m: i64) {
             tv_nsec: 0,
         },
     ];
-    sys_utimensat(AT_FDCWD, Some(p), t.as_ptr(), 0x100);
+    sys_utimensat(AT_FDCWD, Some(p), Some(&t), 0x100);
 }
 
 /// mtime moved off OLD and equals ctime (both from one clock read)
@@ -161,7 +161,7 @@ fn tick() {
         tv_sec: 0,
         tv_nsec: 20_000_000,
     };
-    sys_nanosleep(&t, core::ptr::null_mut());
+    sys_nanosleep(&t, None);
 }
 
 /// `op` on directory `d` (reset to OLD first) touched it

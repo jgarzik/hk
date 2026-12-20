@@ -823,7 +823,7 @@ fn writer_ends(p: i64, read_first: bool) -> i64 {
         hk_syscall::sys_exit(0);
     }
     let mut st = 0i32;
-    hk_syscall::sys_wait4(pid, &mut st, 0, 0);
+    hk_syscall::sys_wait4(pid, Some(&mut st), 0, None);
     if st & 0x7f != 0 {
         0x100 + i64::from(st & 0x7f)
     } else {
@@ -846,7 +846,7 @@ fn swapfile_map(rw: i32, early: i64, early_ro: i64) -> [i64; 5] {
     let src = sys_open(c"/mnt/vd1/CFR.SRC", O_RDWR | O_CREAT, 0o600) as i32;
     sys_pwrite64(src, b"y", 0);
     let mut off: u64 = 8192;
-    let c = hk_syscall::sys_copy_file_range(src, core::ptr::null_mut(), rw, &mut off, 1, 0);
+    let c = hk_syscall::sys_copy_file_range(src, None, rw, Some(&mut off), 1, 0);
     sys_close(src as u64);
     sys_unlink(c"/mnt/vd1/CFR.SRC");
     let mut child = -1;

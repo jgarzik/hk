@@ -83,20 +83,19 @@ fn close(fd: i32) {
 
 fn pipe() -> [i32; 2] {
     let mut p = [-1i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     p
 }
 
 fn pipe_file_short() {
     let mut t = T::new(b"SPLICE_PIPE_FILE_SHORT");
-    let null = core::ptr::null_mut();
     let p = pipe();
     let out = file(DST, b"", 0);
     sys_write(p[1] as u64, b"ABCDEFGH");
     close(p[1]);
-    t.eq(b"first", sys_splice(p[0], null, out, null, 3, 0), 3);
+    t.eq(b"first", sys_splice(p[0], None, out, None, 3, 0), 3);
     // The writer is gone: the rest, then EOF
-    t.eq(b"second", sys_splice(p[0], null, out, null, 100, 0), 5);
+    t.eq(b"second", sys_splice(p[0], None, out, None, 100, 0), 5);
     let mut buf = [0u8; 16];
     let n = sys_pread64(out, &mut buf, 0);
     t.ok(b"file", n == 8 && &buf[..8] == b"ABCDEFGH", n);
@@ -107,29 +106,28 @@ fn pipe_file_short() {
 
 fn splice_args() {
     let mut t = T::new(b"SPLICE_ARGS");
-    let null = core::ptr::null_mut();
     let a = pipe();
     let b = pipe();
     sys_write(a[1] as u64, b"xyz");
     t.eq(
         b"flags",
-        sys_splice(a[0], null, b[1], null, 1, 0x10),
+        sys_splice(a[0], None, b[1], None, 1, 0x10),
         EINVAL,
     );
     let mut off: i64 = 0;
     t.eq(
         b"p2p offset",
-        sys_splice(a[0], &mut off, b[1], null, 1, 0),
+        sys_splice(a[0], Some(&mut off), b[1], None, 1, 0),
         ESPIPE,
     );
     let app = file(DST, b"", O_APPEND);
-    t.eq(b"append", sys_splice(a[0], null, app, null, 1, 0), EINVAL);
+    t.eq(b"append", sys_splice(a[0], None, app, None, 1, 0), EINVAL);
     close(app);
     let out = file(DST, b"", 0);
     let mut far: i64 = i64::MAX - 1;
     t.eq(
         b"far out",
-        sys_splice(a[0], null, out, &mut far, 3, 0),
+        sys_splice(a[0], None, out, Some(&mut far), 3, 0),
         EINVAL,
     );
     close(out);
@@ -137,7 +135,7 @@ fn splice_args() {
     let mut far: i64 = i64::MAX - 1;
     t.eq(
         b"far in",
-        sys_splice(src, &mut far, b[1], null, 3, 0),
+        sys_splice(src, Some(&mut far), b[1], None, 3, 0),
         EINVAL,
     );
     close(src);
@@ -149,17 +147,13 @@ fn splice_args() {
 
 fn sendfile_args() {
     let mut t = T::new(b"SENDFILE_ARGS");
-    t.eq(
-        b"zero count",
-        sys_sendfile(-1, -1, core::ptr::null_mut(), 0),
-        EBADF,
-    );
+    t.eq(b"zero count", sys_sendfile(-1, -1, None, 0), EBADF);
     let src = file(SRC, b"data", 0);
     let out = file(DST, b"", 0);
     let mut far: i64 = i64::MAX - 1;
-    t.eq(b"far", sys_sendfile(out, src, &mut far, 10), EINVAL);
+    t.eq(b"far", sys_sendfile(out, src, Some(&mut far), 10), EINVAL);
     let mut off: i64 = 1;
-    t.eq(b"ok", sys_sendfile(out, src, &mut off, 10), 3);
+    t.eq(b"ok", sys_sendfile(out, src, Some(&mut off), 10), 3);
     t.eq(b"offset", off, 4);
     close(src);
     close(out);
@@ -192,7 +186,7 @@ fn sendfile_short() {
     let (mut sent, mut seen, mut wrong, mut full) = (0usize, 0usize, 0i64, 0);
     while seen < LEN && wrong == 0 {
         // An odd length: the last part of a call is no whole page
-        let n = sys_sendfile(sv[0], src, core::ptr::null_mut(), 100_001);
+        let n = sys_sendfile(sv[0], src, None, 100_001);
         if n > 0 {
             sent += n as usize;
             continue;
@@ -260,10 +254,9 @@ fn vmsplice_iov() {
 
 fn copy_file_range_args() {
     let mut t = T::new(b"COPY_FILE_RANGE_ARGS");
-    let null = core::ptr::null_mut();
     t.eq(
         b"zero len",
-        sys_copy_file_range(-1, null, -1, null, 0, 0),
+        sys_copy_file_range(-1, None, -1, None, 0, 0),
         EBADF,
     );
     let src = file(SRC, b"0123456789", 0);
@@ -271,26 +264,26 @@ fn copy_file_range_args() {
     let mut neg = (-100i64) as u64;
     t.eq(
         b"neg off",
-        sys_copy_file_range(src, &mut neg, out, null, 4, 0),
+        sys_copy_file_range(src, Some(&mut neg), out, None, 4, 0),
         EINVAL,
     );
     let app = file(DST, b"", O_APPEND);
     t.eq(
         b"append",
-        sys_copy_file_range(src, null, app, null, 4, 0),
+        sys_copy_file_range(src, None, app, None, 4, 0),
         EBADF,
     );
     close(app);
     let (mut i, mut o) = (0u64, 2u64);
     t.eq(
         b"overlap",
-        sys_copy_file_range(src, &mut i, src, &mut o, 4, 0),
+        sys_copy_file_range(src, Some(&mut i), src, Some(&mut o), 4, 0),
         EINVAL,
     );
     let (mut i, mut o) = (6u64, 0u64);
     t.eq(
         b"ok",
-        sys_copy_file_range(src, &mut i, out, &mut o, 100, 0),
+        sys_copy_file_range(src, Some(&mut i), out, Some(&mut o), 100, 0),
         4,
     );
     t.ok(b"offsets", i == 10 && o == 4, (i * 100 + o) as i64);
@@ -308,7 +301,7 @@ fn later(fd: i32, drain: bool) -> i64 {
             tv_sec: 0,
             tv_nsec: 50_000_000,
         };
-        sys_nanosleep(&ts, core::ptr::null_mut());
+        sys_nanosleep(&ts, None);
         let mut buf = [0u8; 4096];
         if drain {
             sys_read(fd as u64, &mut buf);
@@ -322,7 +315,7 @@ fn later(fd: i32, drain: bool) -> i64 {
 
 fn reap(pid: i64) {
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
 }
 
 /// A pipe whose buffer is full (page writes until EAGAIN)
@@ -344,16 +337,15 @@ fn sigpipe(handler: u64) {
 
 fn splice_wait() {
     let mut t = T::new(b"SPLICE_WAIT");
-    let null = core::ptr::null_mut();
     // Empty pipe, writer open: the data comes after the call started
     let p = pipe();
     let out = file(DST, b"", 0);
     let pid = later(p[1], false);
-    t.eq(b"pipe->file", sys_splice(p[0], null, out, null, 16, 0), 2);
+    t.eq(b"pipe->file", sys_splice(p[0], None, out, None, 16, 0), 2);
     reap(pid);
     let q = pipe();
     let pid = later(p[1], false);
-    t.eq(b"pipe->pipe", sys_splice(p[0], null, q[1], null, 16, 0), 2);
+    t.eq(b"pipe->pipe", sys_splice(p[0], None, q[1], None, 16, 0), 2);
     reap(pid);
     let pid = later(p[1], false);
     t.eq(b"tee", sys_tee(p[0], q[1], 16, 0), 2);
@@ -371,7 +363,7 @@ fn splice_wait() {
     close(q[1]);
     t.eq(
         b"pipe->pipe nb eof",
-        sys_splice(q[0], null, p[1], null, 16, SPLICE_F_NONBLOCK),
+        sys_splice(q[0], None, p[1], None, 16, SPLICE_F_NONBLOCK),
         0,
     );
     close(q[0]);
@@ -379,21 +371,21 @@ fn splice_wait() {
     let src = file(SRC, b"0123456789abcdef", 0);
     let f = full_pipe();
     let pid = later(f[0], true);
-    t.eq(b"file->pipe", sys_splice(src, null, f[1], null, 16, 0), 16);
+    t.eq(b"file->pipe", sys_splice(src, None, f[1], None, 16, 0), 16);
     reap(pid);
     // No reader: EPIPE
     close(f[0]);
     sigpipe(SIG_IGN);
-    let off = &mut 0i64 as *mut i64;
+    let mut off = 0i64;
     t.eq(
         b"file->pipe epipe",
-        sys_splice(src, off, f[1], null, 16, 0),
+        sys_splice(src, Some(&mut off), f[1], None, 16, 0),
         EPIPE,
     );
     sys_write(p[1] as u64, b"Z");
     t.eq(
         b"pipe->pipe epipe",
-        sys_splice(p[0], null, f[1], null, 16, SPLICE_F_NONBLOCK),
+        sys_splice(p[0], None, f[1], None, 16, SPLICE_F_NONBLOCK),
         EPIPE,
     );
     sigpipe(SIG_DFL);
@@ -466,11 +458,10 @@ fn pages_after_write(p: [i32; 2]) -> i64 {
 
 fn splice_merge() {
     let mut t = T::new(b"SPLICE_MERGE");
-    let null = core::ptr::null_mut();
     let src = file(SRC, b"0123456789abcdef", 0);
     let p = pipe();
-    let off = &mut 0i64 as *mut i64;
-    sys_splice(src, off, p[1], null, 16, 0);
+    let mut off = 0i64;
+    sys_splice(src, Some(&mut off), p[1], None, 16, 0);
     t.eq(b"file->pipe", pages_after_write(p), 14);
     close(src);
     // Written (mergeable) buffers in `p`, moved or linked into `q`
@@ -479,10 +470,10 @@ fn splice_merge() {
     sys_tee(p[0], q[1], 2, 0);
     t.eq(b"tee", pages_after_write(q), 14);
     let q = pipe();
-    sys_splice(p[0], null, q[1], null, 1, 0);
+    sys_splice(p[0], None, q[1], None, 1, 0);
     t.eq(b"partial move", pages_after_write(q), 14);
     let q = pipe();
-    sys_splice(p[0], null, q[1], null, 1, 0);
+    sys_splice(p[0], None, q[1], None, 1, 0);
     t.eq(b"whole move", pages_after_write(q), 15);
     close(p[0]);
     close(p[1]);

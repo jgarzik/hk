@@ -24,7 +24,7 @@ struct Pipe([i32; 2]);
 impl Pipe {
     fn new(flags: u32) -> Result<Self, (&'static [u8], i64)> {
         let mut fds = [0i32; 2];
-        let r = sys_pipe2(fds.as_mut_ptr(), flags);
+        let r = sys_pipe2(&mut fds, flags);
         check(b"pipe2", r == 0, r)?;
         Ok(Self(fds))
     }

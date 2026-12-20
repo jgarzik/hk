@@ -392,7 +392,7 @@ pub fn msleep(ms: i64) {
         tv_sec: ms / 1000,
         tv_nsec: (ms % 1000) * 1_000_000,
     };
-    sys_nanosleep(&req, core::ptr::null_mut());
+    sys_nanosleep(&req, None);
 }
 
 pub fn wait_readable(fd: i32, ms: i32) -> bool {

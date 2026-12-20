@@ -42,11 +42,11 @@ use crate::helpers::{print, print_num, println};
 use hk_syscall::{
     AT_EMPTY_PATH, AT_FDCWD, FIOCLEX, FIONBIO, FIONCLEX, IoIn, IoOut, LinuxStatFs, MAP_ANONYMOUS,
     MAP_PRIVATE, MAP_SHARED, O_CREAT, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, PROC_SUPER_MAGIC,
-    PROT_READ, STATX_BASIC_STATS, SYS_READV, Span, Stat, Statx, sys_close, sys_fcntl, sys_fstat,
-    sys_fstatfs, sys_ftruncate, sys_getrandom, sys_ioctl, sys_lseek, sys_mmap, sys_munmap,
-    sys_open, sys_pipe2, sys_pread64, sys_preadv, sys_preadv2, sys_pwrite64, sys_pwritev,
-    sys_pwritev2, sys_read, sys_readv, sys_statfs, sys_statx, sys_unlink, sys_write, sys_writev,
-    syscall6,
+    PROT_READ, STATX_BASIC_STATS, SYS_FSTAT, SYS_FSTATFS, SYS_READV, Span, Statx, sys_close,
+    sys_fcntl, sys_fstatfs, sys_ftruncate, sys_getrandom, sys_ioctl, sys_lseek, sys_mmap,
+    sys_munmap, sys_open, sys_pipe2, sys_pread64, sys_preadv, sys_preadv2, sys_pwrite64,
+    sys_pwritev, sys_pwritev2, sys_read, sys_readv, sys_statfs, sys_statx, sys_unlink, sys_write,
+    sys_writev, syscall6,
 };
 
 // RWF flags for preadv2/pwritev2
@@ -1122,7 +1122,7 @@ fn test_preadv2_rwf_nowait() {
 fn test_preadv2_rwf_nowait_pipe_eagain() {
     // Create a pipe
     let mut pipefds = [0i32; 2];
-    let ret = sys_pipe2(pipefds.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut pipefds, 0);
     if ret < 0 {
         fail_num(b"PREADV2_NOWAIT_PIPE:FAIL: pipe2 failed: ", ret);
         return;
@@ -1265,8 +1265,9 @@ fn test_fstatfs() {
 /// EFAULT (Linux newfstat/fstatfs: vfs_fstat/fd_statfs, then the copy)
 fn test_fstat_ebadf_first() {
     let bad = usize::MAX & !0xfff;
-    let r1 = sys_fstat(-1, bad as *mut Stat);
-    let r2 = sys_fstatfs(-1, bad as *mut LinuxStatFs);
+    // SAFETY: a kernel address, which the kernel refuses
+    let call = |nr| unsafe { syscall6(nr, -1i64 as u64, bad as u64, 0, 0, 0, 0) };
+    let (r1, r2) = (call(SYS_FSTAT), call(SYS_FSTATFS));
     if r1 != -9 {
         fail_num(b"FSTAT_EBADF_FIRST:FAIL: fstat got ", r1);
     } else if r2 != -9 {
@@ -1365,7 +1366,7 @@ fn test_statx_at_empty_path() {
 fn test_ioctl_fionbio() {
     // Create a pipe to test on (pipes support non-blocking mode)
     let mut pipefd: [i32; 2] = [0; 2];
-    let ret = sys_pipe2(pipefd.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut pipefd, 0);
     if ret < 0 {
         fail_num(b"IOCTL_FIONBIO:FAIL: pipe2 returned ", ret);
         return;
@@ -1420,7 +1421,7 @@ fn test_ioctl_fionbio() {
 fn test_ioctl_fioclex() {
     // Create a pipe to test on (avoids file system dependencies)
     let mut pipefd: [i32; 2] = [0; 2];
-    let ret = sys_pipe2(pipefd.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut pipefd, 0);
     if ret < 0 {
         fail_num(b"IOCTL_FIOCLEX:FAIL: pipe2 returned ", ret);
         return;
@@ -1619,7 +1620,7 @@ fn test_rw_straddle() {
         sys_lseek(fd, 0, 0);
         w = sys_write(fd as u64, half);
         let mut pfd = [0i32; 2];
-        if sys_pipe2(pfd.as_mut_ptr(), 0) == 0 {
+        if sys_pipe2(&mut pfd, 0) == 0 {
             sys_write(pfd[1] as u64, &fill[..4096]);
             pr = sys_read(pfd[0] as u64, half);
             let mut good = [0u8; 4096];
@@ -1721,7 +1722,7 @@ fn test_rwf_nowait_streams() {
 /// dpkg tries SEEK_CUR before draining padding from a pipe.
 fn pipe_seek() {
     let mut fds = [0i32; 2];
-    let ret = sys_pipe2(fds.as_mut_ptr(), 0);
+    let ret = sys_pipe2(&mut fds, 0);
     if ret != 0 {
         return fail_num(b"PIPE_SEEK:FAIL: pipe2 ", ret);
     }

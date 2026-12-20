@@ -60,7 +60,8 @@ pub fn sys_delete_module(name: &CStr, flags: u32) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_uname(buf: *mut UtsName) -> i64 {
+pub fn sys_uname(buf: &mut UtsName) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_UNAME, buf) }
 }
 
@@ -94,7 +95,8 @@ pub fn sys_reboot(magic1: u64, magic2: u64, cmd: u64) -> ! {
 }
 
 #[inline(always)]
-pub fn sys_sysinfo(info: *mut u8) -> i64 {
+pub fn sys_sysinfo(info: &mut [u8; 112]) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_SYSINFO, info) }
 }
 

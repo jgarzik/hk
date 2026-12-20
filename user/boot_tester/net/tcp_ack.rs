@@ -98,7 +98,7 @@ fn test_write_pending() {
     );
     peer.send(pc, S + 1, iss + 3, ACK);
     let mut st = -1;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"sent", st.into(), 0);
     abort(c);
     t.done();

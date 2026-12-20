@@ -18,8 +18,8 @@
 use crate::harness::{T, fail_num, pass};
 use crate::helpers::{print, print_cstr, print_num, println, starts_with};
 use hk_syscall::{
-    Timespec, UtsName, sys_clock_gettime, sys_clock_settime, sys_sched_getaffinity,
-    sys_sched_setaffinity, sys_setdomainname, sys_sethostname, sys_times, sys_uname,
+    SYS_TIMES, Timespec, UtsName, sys_clock_gettime, sys_clock_settime, sys_sched_getaffinity,
+    sys_sched_setaffinity, sys_setdomainname, sys_sethostname, sys_times, sys_uname, syscall6,
 };
 use hk_syscall::{Timeval, sys_gettimeofday, sys_settimeofday};
 
@@ -58,7 +58,7 @@ pub fn run_tests() {
 /// uname() - get system identification
 fn test_uname() {
     let mut uts = UtsName::default();
-    let ret = sys_uname(&mut uts as *mut UtsName);
+    let ret = sys_uname(&mut uts);
     if ret != 0 {
         print(b"UNAME:FAIL: uname() returned ");
         print_num(ret);
@@ -93,7 +93,7 @@ fn test_sethostname() {
     } else {
         // Verify via uname
         let mut uts2 = UtsName::default();
-        let ret2 = sys_uname(&mut uts2 as *mut UtsName);
+        let ret2 = sys_uname(&mut uts2);
         if ret2 != 0 {
             print(b"SETHOSTNAME:FAIL: uname() returned ");
             print_num(ret2);
@@ -119,7 +119,7 @@ fn test_setdomainname() {
     } else {
         // Verify via uname
         let mut uts3 = UtsName::default();
-        let ret3 = sys_uname(&mut uts3 as *mut UtsName);
+        let ret3 = sys_uname(&mut uts3);
         if ret3 != 0 {
             print(b"SETDOMAINNAME:FAIL: uname() returned ");
             print_num(ret3);
@@ -333,7 +333,7 @@ fn test_uptime() {
         tv_sec: 0,
         tv_nsec: 500_000_000,
     };
-    sys_nanosleep(&half, core::ptr::null_mut());
+    sys_nanosleep(&half, None);
     let (up2, idle2) = read().unwrap_or((0, 0));
     t.ok(b"uptime rose by", up2 >= up + 50, up2 as i64 - up as i64);
     t.ok(b"idle rose by", idle2 > idle, idle2 as i64 - idle as i64);
@@ -376,11 +376,12 @@ fn test_loadavg() {
     t.ok(b"format", ok, n);
     t.ok(b"running", run >= 1 && run <= total, run as i64);
     t.ok(b"last pid", last > 0, last as i64);
-    let mut si = [0u64; 16];
-    t.eq(b"sysinfo", sys_sysinfo(si.as_mut_ptr() as *mut u8), 0);
+    let mut si = [0u8; 112];
+    t.eq(b"sysinfo", sys_sysinfo(&mut si), 0);
     // Same averages: each sysinfo load, in hundredths, within 1 of the file
     for (k, l) in loads.iter().enumerate() {
-        let h = (si[1 + k] * 100) >> 16;
+        let load = u64::from_ne_bytes(si[8 + 8 * k..][..8].try_into().unwrap());
+        let h = (load * 100) >> 16;
         t.ok(b"sysinfo load", h.abs_diff(*l) <= 1, h as i64);
     }
     t.done();
@@ -393,7 +394,7 @@ fn test_settimeofday_basic() {
         tv_sec: 0,
         tv_usec: 0,
     };
-    let ret = sys_gettimeofday(&mut tv_before, core::ptr::null_mut());
+    let ret = sys_gettimeofday(Some(&mut tv_before), None);
     if ret != 0 {
         print(b"SETTIMEOFDAY:FAIL: gettimeofday() returned ");
         print_num(ret);
@@ -405,7 +406,7 @@ fn test_settimeofday_basic() {
         tv_sec: tv_before.tv_sec + 200,
         tv_usec: 0,
     };
-    let ret = sys_settimeofday(&new_time, core::ptr::null());
+    let ret = sys_settimeofday(Some(&new_time), None);
     if ret != 0 {
         print(b"SETTIMEOFDAY:FAIL: settimeofday() returned ");
         print_num(ret);
@@ -417,7 +418,7 @@ fn test_settimeofday_basic() {
         tv_sec: 0,
         tv_usec: 0,
     };
-    let ret = sys_gettimeofday(&mut tv_after, core::ptr::null_mut());
+    let ret = sys_gettimeofday(Some(&mut tv_after), None);
     if ret != 0 {
         print(b"SETTIMEOFDAY:FAIL: gettimeofday() after set returned ");
         print_num(ret);
@@ -440,7 +441,7 @@ fn test_settimeofday_invalid_usec() {
         tv_sec: 1000,
         tv_usec: 1_000_000,
     }; // usec out of range
-    let ret = sys_settimeofday(&tv, core::ptr::null());
+    let ret = sys_settimeofday(Some(&tv), None);
     if ret == -22 {
         // EINVAL
         pass(b"SETTIMEOFDAY_INVALID_USEC");
@@ -454,9 +455,10 @@ fn test_settimeofday_invalid_usec() {
 /// EFAULT for a bad buffer
 fn test_times() {
     let mut tms = [0i64; 4];
-    let a = sys_times(core::ptr::null_mut());
-    let b = sys_times(tms.as_mut_ptr() as *mut u8);
-    let bad = sys_times(8 as *mut u8);
+    let a = sys_times(None);
+    let b = sys_times(Some(&mut tms));
+    // SAFETY: nothing is mapped there: the kernel refuses it
+    let bad = unsafe { syscall6(SYS_TIMES, 8, 0, 0, 0, 0, 0) };
     print(b"TIMES_BASIC");
     if b >= a && tms.iter().all(|&t| t >= 0) && bad == -14 {
         println(b":OK");

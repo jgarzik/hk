@@ -411,7 +411,7 @@ fn test_uevent_input() {
         hk_syscall::sys_exit(if r == -1 { 0 } else { 1 });
     }
     let mut st = 0;
-    hk_syscall::sys_wait4(pid, &mut st, 0, 0);
+    hk_syscall::sys_wait4(pid, Some(&mut st), 0, None);
     if st != 0 {
         return fail_why(N, b"unprivileged", i64::from(st));
     }
@@ -1017,7 +1017,7 @@ fn test_net() {
         sys_exit(code);
     }
     let mut st: i32 = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let code = (st >> 8) & 0xff;
     if st & 0x7f != 0 || code != 0 {
         return fail_why(N, b"netns child", code as i64);
@@ -1410,7 +1410,7 @@ fn test_unbind_net() {
         if up {
             break;
         }
-        hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+        hk_syscall::sys_nanosleep(&ts, None);
     }
     let r = eth0_flags(Some(flags as u16));
     if !up {
@@ -1854,7 +1854,7 @@ fn usb_unbind_pending_scan(intf: &[u8]) -> Result<(), (&'static [u8], i64)> {
         tv_sec: 1,
         tv_nsec: 500_000_000,
     };
-    hk_syscall::sys_nanosleep(&t, core::ptr::null_mut());
+    hk_syscall::sys_nanosleep(&t, None);
     if stat(c"/sys/block/sda").is_ok() {
         return Err((b"pending scan: disk of an unbound device", 0));
     }

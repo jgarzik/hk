@@ -540,7 +540,7 @@ fn wait_ahci_sg() -> Option<Path> {
         {
             return Some(sg);
         }
-        sys_nanosleep(&tick, core::ptr::null_mut());
+        sys_nanosleep(&tick, None);
     }
     None
 }

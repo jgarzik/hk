@@ -229,7 +229,7 @@ fn test_epoll_pwait_restore() {
 fn test_ppoll_restore() {
     const T: &[u8] = b"PPOLL_SIGMASK_RESTORE";
     let mut fds = [0i32; 2];
-    if sys_pipe(fds.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut fds) != 0 {
         fail(T, b"pipe ", -1);
         return;
     }

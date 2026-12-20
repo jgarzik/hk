@@ -103,7 +103,7 @@ fn test_pidfd_poll_group() {
         sys_exit_group(poll_group() as u64);
     }
     let mut st = 0i32;
-    sys_wait4(h, &mut st, 0, 0);
+    sys_wait4(h, Some(&mut st), 0, None);
     verdict(b"PIDFD_POLL_GROUP", st == 0, i64::from(st));
 }
 
@@ -117,9 +117,9 @@ fn poll_group() -> i32 {
     let mut tids = [0i32; 2];
     let mut block = [0i32; 2];
     let mut lead = [0i32; 2];
-    sys_pipe2(tids.as_mut_ptr(), 0);
-    sys_pipe2(block.as_mut_ptr(), 0);
-    sys_pipe2(lead.as_mut_ptr(), 0);
+    sys_pipe2(&mut tids, 0);
+    sys_pipe2(&mut block, 0);
+    sys_pipe2(&mut lead, 0);
     let c = sys_fork();
     if c == 0 {
         let t = [start(exit3_after, block[0] as u64)];
@@ -142,14 +142,14 @@ fn poll_group() -> i32 {
         2
     } else {
         let mut st = 0i32;
-        let w = sys_wait4(t[0], &mut st, WALL, 0);
+        let w = sys_wait4(t[0], Some(&mut st), WALL, None);
         let ev = poll_in(pidfd, 2000);
         if w != t[0] {
             3
         } else if ev & POLLIN == 0 || ev & POLLHUP != 0 {
             4
         } else {
-            sys_wait4(c, &mut st, 0, 0);
+            sys_wait4(c, Some(&mut st), 0, None);
             let ev = poll_in(pidfd, 0);
             // POLLHUP for a reaped process since Linux 6.9
             let hup = !linux_at_least(6, 9) || ev & POLLHUP != 0;
@@ -159,8 +159,8 @@ fn poll_group() -> i32 {
     if r != 0 {
         // The traced thread first: the child is not reaped before it
         hk_syscall::sys_kill(c, 9);
-        sys_wait4(t[0], core::ptr::null_mut(), WALL, 0);
-        sys_wait4(c, core::ptr::null_mut(), 0, 0);
+        sys_wait4(t[0], None, WALL, None);
+        sys_wait4(c, None, 0, None);
     }
     r
 }
@@ -179,7 +179,7 @@ fn test_pidfd_open_thread() {
     let h = sys_fork();
     if h == 0 {
         let mut go = [0i32; 2];
-        sys_pipe2(go.as_mut_ptr(), 0);
+        sys_pipe2(&mut go, 0);
         let t = start(exit_after, go[0] as u64);
         let r = sys_pidfd_open(t as i32, 0);
         sys_write(go[1] as u64, b"x");
@@ -188,7 +188,7 @@ fn test_pidfd_open_thread() {
         sys_exit_group(if t > 0 && r == want { 0 } else { 1 });
     }
     let mut st = 0i32;
-    sys_wait4(h, &mut st, 0, 0);
+    sys_wait4(h, Some(&mut st), 0, None);
     verdict(b"PIDFD_OPEN_THREAD", st == 0, i64::from(st));
 }
 
@@ -236,7 +236,7 @@ fn test_pidfd_emfile() {
         });
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     verdict(b"PIDFD_EMFILE", st == 0, i64::from(st >> 8));
 }
 
@@ -332,7 +332,7 @@ fn test_pidfd_poll_exit() {
     if pidfd < 0 {
         fail_num(b"PIDFD_POLL:FAIL: pidfd_open returned ", pidfd);
         // Reap the child
-        sys_wait4(-1, core::ptr::null_mut(), 0, 0);
+        sys_wait4(-1, None, 0, None);
         return;
     }
 
@@ -347,14 +347,14 @@ fn test_pidfd_poll_exit() {
     if ret < 0 {
         fail_num(b"PIDFD_POLL:FAIL: poll returned ", ret);
         sys_close(pidfd as u64);
-        sys_wait4(-1, core::ptr::null_mut(), 0, 0);
+        sys_wait4(-1, None, 0, None);
         return;
     }
 
     if ret == 0 {
         println(b"PIDFD_POLL:FAIL: poll timed out");
         sys_close(pidfd as u64);
-        sys_wait4(-1, core::ptr::null_mut(), 0, 0);
+        sys_wait4(-1, None, 0, None);
         return;
     }
 
@@ -364,13 +364,13 @@ fn test_pidfd_poll_exit() {
             fds[0].revents as i64,
         );
         sys_close(pidfd as u64);
-        sys_wait4(-1, core::ptr::null_mut(), 0, 0);
+        sys_wait4(-1, None, 0, None);
         return;
     }
 
     sys_close(pidfd as u64);
     // Reap the child
-    sys_wait4(-1, core::ptr::null_mut(), 0, 0);
+    sys_wait4(-1, None, 0, None);
     pass(b"PIDFD_POLL");
 }
 
@@ -384,7 +384,7 @@ fn test_pidfd_poll_autoreap() {
         sys_exit_group(autoreap_poll() as u64);
     }
     let mut st = 0i32;
-    sys_wait4(h, &mut st, 0, 0);
+    sys_wait4(h, Some(&mut st), 0, None);
     verdict(b"PIDFD_POLL_AUTOREAP", st == 0, i64::from(st));
 }
 
@@ -396,7 +396,7 @@ fn autoreap_poll() -> i32 {
     let ign: [u64; 4] = [SIG_IGN, 0, 0, 0];
     sys_rt_sigaction(SIGCHLD, ign.as_ptr() as u64, 0, 8);
     let mut go = [0i32; 2];
-    sys_pipe2(go.as_mut_ptr(), 0);
+    sys_pipe2(&mut go, 0);
     let c = sys_fork();
     if c == 0 {
         // Exit once the parent closes the pipe
@@ -494,20 +494,20 @@ fn test_waitid_p_pidfd() {
     if pidfd < 0 {
         fail_num(b"WAITID_PIDFD:FAIL: pidfd_open returned ", pidfd);
         // Reap the child with wait4 as fallback
-        sys_wait4(-1, core::ptr::null_mut(), 0, 0);
+        sys_wait4(-1, None, 0, None);
         return;
     }
 
     // Use waitid with P_PIDFD
     let mut info = SigInfo::zeroed();
-    let ret = sys_waitid(P_PIDFD, pidfd as u64, &mut info, WEXITED, 0);
+    let ret = sys_waitid(P_PIDFD, pidfd as u64, Some(&mut info), WEXITED, None);
 
     sys_close(pidfd as u64);
 
     if ret < 0 {
         fail_num(b"WAITID_PIDFD:FAIL: waitid returned ", ret);
         // Try to reap with wait4 as fallback
-        sys_wait4(-1, core::ptr::null_mut(), 0, 0);
+        sys_wait4(-1, None, 0, None);
         return;
     }
 
@@ -550,21 +550,27 @@ fn test_waitid_pidfd_nonblock() {
     let fd = sys_pidfd_open(pid as i32, O_NONBLOCK);
     if fd < 0 {
         sys_kill(pid, SIGKILL);
-        sys_wait4(pid, core::ptr::null_mut(), 0, 0);
+        sys_wait4(pid, None, 0, None);
         fail_num(b"WAITID_PIDFD_NONBLOCK:FAIL pidfd_open ", fd);
         return;
     }
     let mut info = siginfo();
-    let busy = sys_waitid(P_PIDFD, fd as u64, &mut info, WEXITED, 0);
+    let busy = sys_waitid(P_PIDFD, fd as u64, Some(&mut info), WEXITED, None);
     let mut nohang_info = siginfo();
     nohang_info.si_pid = -1;
-    let nohang = sys_waitid(P_PIDFD, fd as u64, &mut nohang_info, WEXITED | WNOHANG, 0);
+    let nohang = sys_waitid(
+        P_PIDFD,
+        fd as u64,
+        Some(&mut nohang_info),
+        WEXITED | WNOHANG,
+        None,
+    );
     sys_kill(pid, SIGKILL);
     // EAGAIN until it is a zombie
     let mut dead_info = siginfo();
     let mut dead = EAGAIN;
     for _ in 0..1000 {
-        dead = sys_waitid(P_PIDFD, fd as u64, &mut dead_info, WEXITED, 0);
+        dead = sys_waitid(P_PIDFD, fd as u64, Some(&mut dead_info), WEXITED, None);
         if dead != EAGAIN {
             break;
         }
@@ -576,7 +582,7 @@ fn test_waitid_pidfd_nonblock() {
         dead = 0;
         dead_info.si_pid = pid as i32;
     } else if dead == EAGAIN {
-        sys_wait4(pid, core::ptr::null_mut(), 0, 0);
+        sys_wait4(pid, None, 0, None);
     }
     if busy != EAGAIN {
         fail_num(b"WAITID_PIDFD_NONBLOCK:FAIL running: waitid ", busy);
@@ -605,7 +611,7 @@ fn test_clone_pidfd_legacy() {
         sys_exit(0);
     }
     if r > 0 {
-        sys_wait4(r, core::ptr::null_mut(), 0, 0);
+        sys_wait4(r, None, 0, None);
     }
     let mut pidfd: i32 = -1;
     let pid = sys_clone(CLONE_PIDFD | SIGCHLD, 0, (&raw mut pidfd) as u64, 0, 0);
@@ -623,9 +629,9 @@ fn test_clone_pidfd_legacy() {
     };
     let mut info = siginfo();
     let w = if pidfd >= 0 {
-        sys_waitid(P_PIDFD, pidfd as u64, &mut info, WEXITED, 0)
+        sys_waitid(P_PIDFD, pidfd as u64, Some(&mut info), WEXITED, None)
     } else {
-        sys_wait4(pid, core::ptr::null_mut(), 0, 0)
+        sys_wait4(pid, None, 0, None)
     };
     if pidfd >= 0 {
         sys_close(pidfd as u64);
@@ -660,7 +666,7 @@ fn test_clone_pidfd_efault() {
         sys_exit(clone_pidfd_efault() as u64);
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let step = if st & 0x7f != 0 {
         100
     } else {
@@ -698,8 +704,8 @@ fn clone_pidfd_efault() -> i32 {
     if null == 0 {
         sys_exit(0);
     }
-    let none = sys_wait4(-1, core::ptr::null_mut(), WNOHANG, 0);
-    while sys_wait4(-1, core::ptr::null_mut(), 0, 0) > 0 {}
+    let none = sys_wait4(-1, None, WNOHANG, None);
+    while sys_wait4(-1, None, 0, None) > 0 {}
     if bad != EFAULT {
         1
     } else if null != EFAULT {

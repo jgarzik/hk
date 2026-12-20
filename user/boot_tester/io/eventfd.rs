@@ -300,7 +300,7 @@ fn after_delay(fd: i64, f: fn(i64) -> bool) -> i64 {
             tv_sec: 0,
             tv_nsec: 20_000_000,
         };
-        sys_nanosleep(&ts, core::ptr::null_mut());
+        sys_nanosleep(&ts, None);
         sys_exit(if f(fd) { 0 } else { 1 });
     }
     pid
@@ -308,7 +308,7 @@ fn after_delay(fd: i64, f: fn(i64) -> bool) -> i64 {
 
 fn reaped_ok(pid: i64) -> bool {
     let mut status = 0i32;
-    sys_wait4(pid, &mut status, 0, 0) == pid && status == 0
+    sys_wait4(pid, Some(&mut status), 0, None) == pid && status == 0
 }
 
 /// A read of an empty eventfd sleeps until another process writes

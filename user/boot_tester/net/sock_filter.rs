@@ -195,7 +195,7 @@ fn sleep_ms(ms: u64) {
         tv_sec: (ms / 1000) as i64,
         tv_nsec: ((ms % 1000) * 1_000_000) as i64,
     };
-    let _ = sys_nanosleep(&ts, core::ptr::null_mut());
+    let _ = sys_nanosleep(&ts, None);
 }
 
 fn close_fd(fd: i32) {
@@ -728,7 +728,7 @@ fn test_unix_filter() {
     t.eq(b"rebind rename", sys_rename(p2, p1), 0);
     close_fd(rx1);
     let mut st = 0i32;
-    let _ = sys_wait4(pid, &mut st, 0, 0);
+    let _ = sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"rebind child", i64::from(st), 0);
 
     let nr = sys_recvfrom(
@@ -1099,7 +1099,7 @@ fn test_unpriv_filter() {
     }
     if t.ok(b"fork", pid > 0, pid) {
         let mut st = 0;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         t.eq(b"wrong answers", i64::from(st), 0);
     }
     t.done();

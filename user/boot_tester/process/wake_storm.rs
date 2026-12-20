@@ -40,7 +40,7 @@ fn reap_all(pids: &[i64], ms: i64) -> usize {
     while now_ms() < end && done.iter().take(pids.len()).any(|d| !d) {
         for (i, &p) in pids.iter().enumerate() {
             let mut st = 0i32;
-            if !done[i] && sys_wait4(p, &mut st, WNOHANG, 0) == p {
+            if !done[i] && sys_wait4(p, Some(&mut st), WNOHANG, None) == p {
                 done[i] = true;
                 ok += (st == 0) as usize;
             }
@@ -49,13 +49,13 @@ fn reap_all(pids: &[i64], ms: i64) -> usize {
             tv_sec: 0,
             tv_nsec: 1_000_000,
         };
-        hk_syscall::sys_nanosleep(&nap, core::ptr::null_mut());
+        hk_syscall::sys_nanosleep(&nap, None);
     }
     for (i, &p) in pids.iter().enumerate() {
         if !done[i] {
             sys_kill(p, 9);
             let mut st = 0i32;
-            sys_wait4(p, &mut st, 0, 0);
+            sys_wait4(p, Some(&mut st), 0, None);
         }
     }
     ok
@@ -119,8 +119,8 @@ fn test_futex_storm() {
 fn test_pipe_storm() {
     let mut t = T::new(b"WAKE_STORM_PIPE");
     let (mut a, mut b) = ([0i32; 2], [0i32; 2]);
-    sys_pipe2(a.as_mut_ptr(), 0);
-    sys_pipe2(b.as_mut_ptr(), 0);
+    sys_pipe2(&mut a, 0);
+    sys_pipe2(&mut b, 0);
     let n = 5000;
     let pid = sys_fork();
     if pid == 0 {

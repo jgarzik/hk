@@ -84,7 +84,7 @@ fn loop_child() -> u8 {
         return 100;
     }
     let (mut up, mut down) = ([0i32; 2], [0i32; 2]);
-    if sys_pipe(up.as_mut_ptr()) != 0 || sys_pipe(down.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut up) != 0 || sys_pipe(&mut down) != 0 {
         return 101;
     }
     let c = newer_ns(up, down);
@@ -106,7 +106,7 @@ fn loop_child() -> u8 {
         sys_exit(u64::from(!left_out));
     }
     let mut ws = 0;
-    let copy_ok = d > 0 && sys_wait4(d, &mut ws, 0, 0) == d && ws == 0;
+    let copy_ok = d > 0 && sys_wait4(d, Some(&mut ws), 0, None) == d && ws == 0;
     // A recursive bind copies it
     let rbind = bind(c"/tmp/nsl", c"/tmp/nsl3", MS_REC);
     // /tmp/nsl2 a peer of /tmp/nsl: what is mounted in one propagates
@@ -126,7 +126,7 @@ fn loop_child() -> u8 {
         net != 0 && ino(c"/tmp/nsl2/g") == net,
     ];
     sys_close(down[1] as u64);
-    sys_wait4(c, &mut ws, 0, 0);
+    sys_wait4(c, Some(&mut ws), 0, None);
     first_bad(&steps)
 }
 
@@ -145,11 +145,11 @@ fn proc_in_userns(want: i64) -> bool {
             sys_exit(u64::from(got != want));
         }
         let mut ws = 0;
-        let ok = r > 0 && sys_wait4(r, &mut ws, 0, 0) == r && ws == 0;
+        let ok = r > 0 && sys_wait4(r, Some(&mut ws), 0, None) == r && ws == 0;
         sys_exit(u64::from(!ok));
     }
     let mut ws = 0;
-    q > 0 && sys_wait4(q, &mut ws, 0, 0) == q && ws == 0
+    q > 0 && sys_wait4(q, Some(&mut ws), 0, None) == q && ws == 0
 }
 
 /// Child of MOUNT_TOO_REVEALING

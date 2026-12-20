@@ -277,7 +277,7 @@ fn test_lock_exec() {
     let fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0o644);
     sys_close(fd as u64);
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), O_CLOEXEC);
+    sys_pipe2(&mut p, O_CLOEXEC);
     let pid = sys_fork();
     if pid == 0 {
         sys_close(p[0] as u64);
@@ -296,7 +296,7 @@ fn test_lock_exec() {
     let (ty, owner) = getlk(path);
     sys_kill(pid, 9);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if eof == 0 && ty == F_WRLCK && owner as i64 == pid {
         pass(b"POSIX_LOCK_EXEC");
     } else {
@@ -313,8 +313,8 @@ fn test_lock_close_any() {
     sys_close(fd as u64);
     let mut ready = [0i32; 2];
     let mut done = [0i32; 2];
-    sys_pipe2(ready.as_mut_ptr(), 0);
-    sys_pipe2(done.as_mut_ptr(), 0);
+    sys_pipe2(&mut ready, 0);
+    sys_pipe2(&mut done, 0);
     let pid = sys_fork();
     if pid == 0 {
         let fd1 = sys_open(path, O_RDWR, 0);
@@ -331,7 +331,7 @@ fn test_lock_close_any() {
     let (ty, _) = getlk(path);
     sys_write(done[1] as u64, b"x");
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     for f in [ready[0], ready[1], done[0], done[1]] {
         sys_close(f as u64);
     }
@@ -356,7 +356,7 @@ fn sleep_ms(ms: i64) {
         tv_sec: 0,
         tv_nsec: ms * 1_000_000,
     };
-    hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+    hk_syscall::sys_nanosleep(&ts, None);
 }
 
 fn wrlck(fd: i32, cmd: i32, start: i64) -> i64 {
@@ -410,7 +410,7 @@ fn test_blocking() {
     let waited = now_ms() - t0;
     sys_flock(fd, LOCK_UN);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     verdict(b"FLOCK_BLOCK", r == 0 && waited >= 100, r, waited);
 
     // F_SETLKW: the same with a byte-range lock
@@ -424,7 +424,7 @@ fn test_blocking() {
     let t0 = now_ms();
     let r = wrlck(fd, F_SETLKW, 0);
     let waited = now_ms() - t0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     verdict(b"SETLKW_BLOCK", r == 0 && waited >= 100, r, waited);
     let mut un = Flock {
         l_type: F_UNLCK,
@@ -441,7 +441,7 @@ fn test_blocking() {
     // up (the child exits, releasing byte 1)
     wrlck(fd, F_SETLK, 0);
     let mut p = [0i32; 2];
-    hk_syscall::sys_pipe2(p.as_mut_ptr(), 0);
+    hk_syscall::sys_pipe2(&mut p, 0);
     let pid = sys_fork();
     if pid == 0 {
         wrlck(fd, F_SETLK, 1);
@@ -454,7 +454,7 @@ fn test_blocking() {
     sleep_ms(100);
     let dl = wrlck(fd, F_SETLKW, 1);
     sys_fcntl(fd, F_SETLK, &mut un as *mut Flock as u64);
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
     sys_close(fd as u64);
@@ -468,15 +468,15 @@ fn test_blocking() {
 /// refused attempt does not wake the other waiter. Their CPU time while
 /// the holder keeps the lock 300 ms stays far below that.
 fn test_contended_waiters() {
-    use hk_syscall::{sys_exit, sys_fork, sys_getrusage, sys_wait4};
+    use hk_syscall::{RUsage, sys_exit, sys_fork, sys_getrusage, sys_wait4};
     let path = c"/tmp/posix_contend_test";
     let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
-    // struct rusage: ru_utime, ru_stime (timeval) first; children's
-    // totals so far, subtracted below
+    // The children's totals so far, subtracted below
     let cpu = || {
-        let mut ru = [0i64; 18];
-        sys_getrusage(-1, ru.as_mut_ptr() as *mut u8);
-        (ru[0] + ru[2]) * 1000 + (ru[1] + ru[3]) / 1000
+        let mut ru = RUsage::filled(0);
+        sys_getrusage(-1, &mut ru);
+        let (u, s) = (&ru.ru_utime, &ru.ru_stime);
+        (u.tv_sec + s.tv_sec) * 1000 + (u.tv_usec + s.tv_usec) / 1000
     };
     let before = cpu();
     let holder = sys_fork();
@@ -497,7 +497,7 @@ fn test_contended_waiters() {
     let mut st = 0i32;
     let mut bad = 0;
     for p in [holder, pids[0], pids[1]] {
-        sys_wait4(p, &mut st, 0, 0);
+        sys_wait4(p, Some(&mut st), 0, None);
         bad += ((st >> 8) & 0xff) as i64;
     }
     let cpu_ms = cpu() - before;
@@ -521,7 +521,7 @@ fn test_flock_upgrade() {
     let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
     sys_flock(fd, LOCK_SH);
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     let pid = sys_fork();
     if pid == 0 {
         let c = sys_open(path, O_RDWR, 0) as i32;
@@ -542,7 +542,7 @@ fn test_flock_upgrade() {
     }
     sys_flock(fd, LOCK_UN);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
     sys_close(fd as u64);
@@ -605,7 +605,7 @@ fn test_lock_clone_files() {
         sys_exit(if wrlock(fd) == 0 { 0 } else { 1 });
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     ok &= st == 0;
     let me = sys_getpid();
     let other = sys_fork();
@@ -618,7 +618,7 @@ fn test_lock_clone_files() {
         });
     }
     let mut st2 = 0i32;
-    sys_wait4(other, &mut st2, 0, 0);
+    sys_wait4(other, Some(&mut st2), 0, None);
     ok &= st2 == 0;
     sys_close(fd as u64);
     hk_syscall::sys_unlink(path);
@@ -659,7 +659,7 @@ fn test_lock_unshare() {
             sys_exit(if l == 0 && u == 0 { 0 } else { 1 });
         }
         let mut st = 0i32;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         st
     };
     let a = child(true);
@@ -781,7 +781,7 @@ fn test_ofd_locks() {
     sleep_ms(30);
     sys_close(fd1_dup as u64);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     sys_close(fd2 as u64);
     sys_unlink(path);
     if st != 0 {

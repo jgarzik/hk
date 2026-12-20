@@ -56,7 +56,7 @@ fn in_child(name: &[u8], f: fn() -> i32) {
         sys_exit(f() as u64);
     }
     let mut ws: i32 = 0;
-    if pid < 0 || sys_wait4(pid, &mut ws, 0, 0) != pid {
+    if pid < 0 || sys_wait4(pid, Some(&mut ws), 0, None) != pid {
         fail_num(b":FAIL fork/wait ", pid);
         return;
     }
@@ -189,7 +189,7 @@ fn test_unshare_newuts() {
     } else {
         // Parent: wait for child
         let mut wstatus: i32 = 0;
-        sys_wait4(pid, &mut wstatus, 0, 0);
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
 
         let exit_status = (wstatus >> 8) & 0xff;
         if exit_status == 0 {
@@ -268,7 +268,7 @@ fn ns_links() -> i32 {
         sys_exit(ok.iter().position(|o| !o).map_or(0, |i| 11 + i as u64));
     }
     let mut ws = 0;
-    if c < 0 || sys_wait4(c, &mut ws, 0, 0) != c {
+    if c < 0 || sys_wait4(c, Some(&mut ws), 0, None) != c {
         return 4;
     }
     if ws != 0 {
@@ -303,7 +303,7 @@ fn test_unshare_newnet() {
     } else {
         // Parent: wait for child
         let mut wstatus: i32 = 0;
-        sys_wait4(pid, &mut wstatus, 0, 0);
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
 
         let exit_status = (wstatus >> 8) & 0xff;
         if exit_status == 0 {
@@ -334,7 +334,7 @@ fn test_unshare_newpid() {
     } else {
         // Parent: wait for child
         let mut wstatus: i32 = 0;
-        sys_wait4(pid, &mut wstatus, 0, 0);
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
 
         let exit_status = (wstatus >> 8) & 0xff;
         if exit_status == 0 {
@@ -362,7 +362,7 @@ fn pidns_depth() -> i32 {
         }
         if pid > 0 {
             let mut ws: i32 = 0;
-            if sys_wait4(pid, &mut ws, 0, 0) != pid || ws & 0x7f != 0 {
+            if sys_wait4(pid, Some(&mut ws), 0, None) != pid || ws & 0x7f != 0 {
                 return 51;
             }
             return (ws >> 8) & 0xff;
@@ -394,7 +394,7 @@ fn test_unshare_newuser() {
     } else {
         // Parent: wait for child
         let mut wstatus: i32 = 0;
-        sys_wait4(pid, &mut wstatus, 0, 0);
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
 
         let exit_status = (wstatus >> 8) & 0xff;
         if exit_status == 0 {
@@ -493,7 +493,7 @@ fn test_unshare_newns() {
     } else {
         // Parent: wait for child
         let mut wstatus: i32 = 0;
-        sys_wait4(pid, &mut wstatus, 0, 0);
+        sys_wait4(pid, Some(&mut wstatus), 0, None);
 
         let exit_status = (wstatus >> 8) & 0xff;
         if exit_status == 0 {

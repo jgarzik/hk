@@ -382,7 +382,7 @@ fn fork() -> R {
     }
     check(b"fork", pid > 0, pid)?;
     let mut st = -1i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     check(b"fork child inherits", st == 0, st as i64)?;
     vfork_child();
     let saw = unsafe { core::ptr::read_volatile(&raw const CHILD_SAW) };
@@ -409,7 +409,7 @@ fn vfork_child() {
     }
     if c > 0 {
         let mut st = 0i32;
-        sys_wait4(c, &mut st, 0, 0);
+        sys_wait4(c, Some(&mut st), 0, None);
     }
 }
 
@@ -464,7 +464,7 @@ fn overflow() -> R {
     }
     check(b"fork", pid > 0, pid)?;
     let mut st = -1i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     check(b"not killed", st & 0x7f == 0, (st & 0x7f) as i64)?;
     check(b"exit code", st == 0, ((st >> 8) & 0xff) as i64)
 }

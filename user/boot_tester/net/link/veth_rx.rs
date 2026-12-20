@@ -87,8 +87,8 @@ fn mark(name: &'static [u8]) -> bool {
     t.eq(b"same ns", marked(&mut nl, None, 7), 1);
     t.eq(b"same ns, no 0", marked(&mut nl, None, 0), 0);
     let (mut up, mut go) = ([0i32; 2], [0i32; 2]);
-    sys_pipe2(up.as_mut_ptr(), 0);
-    sys_pipe2(go.as_mut_ptr(), 0);
+    sys_pipe2(&mut up, 0);
+    sys_pipe2(&mut go, 0);
     let pid = sys_fork();
     if pid == 0 {
         let mut b = [0u8; 1];

@@ -530,7 +530,7 @@ fn test_proc_pid_net() {
     t.ok(b"readlink", n == 8 && &l[..8] == b"self/net", n);
     let mut ready = [0i32; 2];
     let mut done = [0i32; 2];
-    if sys_pipe2(ready.as_mut_ptr(), 0) != 0 || sys_pipe2(done.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut ready, 0) != 0 || sys_pipe2(&mut done, 0) != 0 {
         println(b"PROC_PID_NET:FAIL pipe");
         return;
     }

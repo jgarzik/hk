@@ -398,11 +398,11 @@ fn serial_unprivileged() -> i32 {
         pid: 0,
     };
     let mut d = [CapUserData::default(); 2];
-    if sys_capget(&mut h, d.as_mut_ptr()) != 0 {
+    if sys_capget(&mut h, Some(&mut d)) != 0 {
         return 10;
     }
     d[0].effective &= !(1 << CAP_SYS_ADMIN);
-    if sys_capset(&h, d.as_ptr()) != 0 {
+    if sys_capset(&h, &d) != 0 {
         return 11;
     }
     let fd = sys_open(serial_port_path(), O_RDWR | O_NOCTTY | O_NONBLOCK, 0);
@@ -733,7 +733,7 @@ fn hangup_exit_leader(res: i32) -> i32 {
         return 2;
     }
     let mut ready = [0i32; 2];
-    if sys_pipe(ready.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut ready) != 0 {
         return 3;
     }
     let leader = sys_getpid();
@@ -775,7 +775,7 @@ fn hangup_exit_leader(res: i32) -> i32 {
 fn test_hangup_exit() {
     const NAME: &[u8] = b"TTY_HANGUP_EXIT";
     let mut res = [0i32; 2];
-    if sys_pipe(res.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut res) != 0 {
         return report(NAME, false, -1);
     }
     let pid = sys_fork();
@@ -785,13 +785,13 @@ fn test_hangup_exit() {
     }
     sys_close(res[1] as u64);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let mut out = [0u8; 5];
     let n = sys_read(res[0] as u64, &mut out);
     sys_close(res[0] as u64);
     if n == 5 {
         let member = i32::from_ne_bytes([out[0], out[1], out[2], out[3]]);
-        sys_wait4(member as i64, &mut st, 0, 0);
+        sys_wait4(member as i64, Some(&mut st), 0, None);
     }
     let r = check(b"leader", st & 0x7f == 0, i64::from(st))
         .and_then(|()| check(b"report", n == 5, n))
@@ -817,7 +817,7 @@ fn ctty_proc_child() -> i32 {
     block_hup_cont();
     sys_setsid();
     let mut go = [0i32; 2];
-    if sys_pipe(go.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut go) != 0 {
         return 2;
     }
     let early = sys_fork();
@@ -835,7 +835,7 @@ fn ctty_proc_child() -> i32 {
     }
     sys_write(go[1] as u64, b"g");
     let mut st = 0i32;
-    sys_wait4(early, &mut st, 0, 0);
+    sys_wait4(early, Some(&mut st), 0, None);
     if st != 0 {
         return 4;
     }
@@ -875,7 +875,7 @@ fn old_pgrp_leader(res: i32) -> i32 {
     sys_setsid();
     let fd = open_ctty();
     let (mut ready, mut hung) = ([0i32; 2], [0i32; 2]);
-    if fd < 0 || sys_pipe(ready.as_mut_ptr()) != 0 || sys_pipe(hung.as_mut_ptr()) != 0 {
+    if fd < 0 || sys_pipe(&mut ready) != 0 || sys_pipe(&mut hung) != 0 {
         return 2;
     }
     let leader = sys_getpid();
@@ -931,7 +931,7 @@ fn old_pgrp_leader(res: i32) -> i32 {
 fn test_old_pgrp() {
     const NAME: &[u8] = b"TTY_OLD_PGRP";
     let mut res = [0i32; 2];
-    if sys_pipe(res.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut res) != 0 {
         return report(NAME, false, -1);
     }
     let pid = sys_fork();
@@ -941,14 +941,14 @@ fn test_old_pgrp() {
     }
     sys_close(res[1] as u64);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let mut out = [0u8; 5];
     let n = sys_read(res[0] as u64, &mut out);
     sys_close(res[0] as u64);
     if n == 5 {
         let m = i32::from_ne_bytes([out[0], out[1], out[2], out[3]]);
         let mut st2 = 0i32;
-        sys_wait4(m as i64, &mut st2, 0, 0);
+        sys_wait4(m as i64, Some(&mut st2), 0, None);
     }
     let r = check(b"leader", st == 0, i64::from(st))
         .and_then(|()| check(b"report", n == 5, n))
@@ -975,7 +975,7 @@ pub(super) fn in_child(f: fn() -> i32) -> i64 {
         return -1;
     }
     let mut st = 0i32;
-    if sys_wait4(pid, &mut st, 0, 0) != pid || st & 0x7f != 0 {
+    if sys_wait4(pid, Some(&mut st), 0, None) != pid || st & 0x7f != 0 {
         return -1;
     }
     ((st >> 8) & 0xff) as i64
@@ -1163,7 +1163,7 @@ fn test_write_atomic() {
     let mut st = 0i32;
     if pid > 0 {
         sys_kill(pid, SIGKILL);
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
     }
     sys_close(fd as u64);
     sys_close(nb as u64);
@@ -1183,7 +1183,7 @@ fn alarm(sec: i64) {
             tv_usec: 0,
         },
     };
-    sys_setitimer(0, &it, core::ptr::null_mut());
+    sys_setitimer(0, Some(&it), None);
 }
 
 /// The Linux reference's arm64 PL011 (QEMU output to a file, no input)

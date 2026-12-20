@@ -182,7 +182,7 @@ fn cancel() -> R {
 
 fn poll() -> R {
     let mut p = [0i32; 2];
-    let n = sys_pipe2(p.as_mut_ptr(), 0);
+    let n = sys_pipe2(&mut p, 0);
     check(b"pipe", n == 0, n)?;
     let r = (|| {
         let c = Ctx::new(8)?;
@@ -281,7 +281,7 @@ fn timed(c: &Ctx, ms: i64, mask: u64, sz: u64) -> (i64, u32) {
             tv_usec: 50_000,
         },
     };
-    sys_setitimer(ITIMER_REAL, &it, core::ptr::null_mut());
+    sys_setitimer(ITIMER_REAL, Some(&it), None);
     let ts = Timespec {
         tv_sec: ms / 1000,
         tv_nsec: (ms % 1000) * 1_000_000,
@@ -300,7 +300,7 @@ fn timed(c: &Ctx, ms: i64, mask: u64, sz: u64) -> (i64, u32) {
         &sig as *const AioSigset as u64,
     );
     let off = ITimerVal::default();
-    sys_setitimer(ITIMER_REAL, &off, core::ptr::null_mut());
+    sys_setitimer(ITIMER_REAL, Some(&off), None);
     let caught = CAUGHT.load(Ordering::Relaxed);
     catch(false);
     (n, caught)

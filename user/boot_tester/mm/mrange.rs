@@ -282,7 +282,7 @@ fn child(f: &dyn Fn() -> bool) -> i64 {
         sys_exit(if f() { 0 } else { 1 });
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st & 0x7f != 0 {
         1000 + (st & 0x7f) as i64
     } else {

@@ -14,8 +14,9 @@
 use crate::harness::{pass, verdict};
 use crate::helpers::{print, print_num};
 use hk_syscall::{
-    CLOCK_MONOTONIC, CLOCK_REALTIME, ITimerSpec, Timespec, sys_exit, sys_fork, sys_timer_create,
-    sys_timer_delete, sys_timer_getoverrun, sys_timer_gettime, sys_timer_settime, sys_wait4,
+    CLOCK_MONOTONIC, CLOCK_REALTIME, ITimerSpec, SYS_TIMER_CREATE, Timespec, sys_exit, sys_fork,
+    sys_timer_create, sys_timer_delete, sys_timer_getoverrun, sys_timer_gettime, sys_timer_settime,
+    sys_wait4, syscall6,
 };
 
 /// Run all POSIX timer tests
@@ -41,14 +42,17 @@ fn test_timer_create_efault() {
     if pid == 0 {
         let mut bad = 0u64;
         // NULL, then an unmapped address
-        if sys_timer_create(CLOCK_MONOTONIC, core::ptr::null(), core::ptr::null_mut()) != -14 {
+        // SAFETY: the kernel refuses to store the id at either address
+        let create =
+            |id: u64| unsafe { syscall6(SYS_TIMER_CREATE, CLOCK_MONOTONIC as u64, 0, id, 0, 0, 0) };
+        if create(0) != -14 {
             bad |= 1;
         }
-        if sys_timer_create(CLOCK_MONOTONIC, core::ptr::null(), 8 as *mut i32) != -14 {
+        if create(8) != -14 {
             bad |= 2;
         }
         let mut id: i32 = -1;
-        if sys_timer_create(CLOCK_MONOTONIC, core::ptr::null(), &mut id) != 0 || id != 2 {
+        if sys_timer_create(CLOCK_MONOTONIC, None, &mut id) != 0 || id != 2 {
             bad |= 4;
         }
         if sys_timer_delete(0) != -22 || sys_timer_delete(1) != -22 {
@@ -64,14 +68,14 @@ fn test_timer_create_efault() {
         sys_exit(bad);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     verdict(b"TIMER_CREATE_EFAULT", st == 0, (st >> 8) as i64);
 }
 
 /// Test timer_create with CLOCK_MONOTONIC
 fn test_timer_create_monotonic() {
     let mut timerid: i32 = -1;
-    let ret = sys_timer_create(CLOCK_MONOTONIC, core::ptr::null(), &mut timerid);
+    let ret = sys_timer_create(CLOCK_MONOTONIC, None, &mut timerid);
     if ret < 0 {
         print(b"TIMER_CREATE_MONOTONIC:FAIL: returned ");
         print_num(ret);
@@ -98,7 +102,7 @@ fn test_timer_create_monotonic() {
 /// Test timer_create with CLOCK_REALTIME
 fn test_timer_create_realtime() {
     let mut timerid: i32 = -1;
-    let ret = sys_timer_create(CLOCK_REALTIME, core::ptr::null(), &mut timerid);
+    let ret = sys_timer_create(CLOCK_REALTIME, None, &mut timerid);
     if ret < 0 {
         print(b"TIMER_CREATE_REALTIME:FAIL: returned ");
         print_num(ret);
@@ -112,7 +116,7 @@ fn test_timer_create_realtime() {
 /// Test timer_create with invalid clockid returns EINVAL
 fn test_timer_create_invalid_clock() {
     let mut timerid: i32 = -1;
-    let ret = sys_timer_create(99, core::ptr::null(), &mut timerid); // Invalid clock ID
+    let ret = sys_timer_create(99, None, &mut timerid); // Invalid clock ID
     if ret == -22 {
         // EINVAL
         pass(b"TIMER_CREATE_INVALID");
@@ -125,7 +129,7 @@ fn test_timer_create_invalid_clock() {
 /// Test timer_settime and timer_gettime
 fn test_timer_settime_and_gettime() {
     let mut timerid: i32 = -1;
-    let ret = sys_timer_create(CLOCK_MONOTONIC, core::ptr::null(), &mut timerid);
+    let ret = sys_timer_create(CLOCK_MONOTONIC, None, &mut timerid);
     if ret < 0 {
         print(b"TIMER_SETTIME:FAIL: create returned ");
         print_num(ret);
@@ -145,7 +149,7 @@ fn test_timer_settime_and_gettime() {
     };
     let mut old_value = ITimerSpec::default();
 
-    let ret = sys_timer_settime(timerid, 0, &new_value, &mut old_value);
+    let ret = sys_timer_settime(timerid, 0, &new_value, Some(&mut old_value));
     if ret != 0 {
         print(b"TIMER_SETTIME:FAIL: settime returned ");
         print_num(ret);
@@ -177,7 +181,7 @@ fn test_timer_settime_and_gettime() {
 /// Test timer disarm (set it_value to 0)
 fn test_timer_disarm() {
     let mut timerid: i32 = -1;
-    let ret = sys_timer_create(CLOCK_MONOTONIC, core::ptr::null(), &mut timerid);
+    let ret = sys_timer_create(CLOCK_MONOTONIC, None, &mut timerid);
     if ret < 0 {
         print(b"TIMER_DISARM:FAIL: create returned ");
         print_num(ret);
@@ -195,7 +199,7 @@ fn test_timer_disarm() {
             tv_nsec: 0,
         },
     };
-    let arm_ret = sys_timer_settime(timerid, 0, &arm_value, core::ptr::null_mut());
+    let arm_ret = sys_timer_settime(timerid, 0, &arm_value, None);
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 
     if arm_ret != 0 {
@@ -217,7 +221,7 @@ fn test_timer_disarm() {
         },
     };
     let mut old_value = ITimerSpec::default();
-    let ret = sys_timer_settime(timerid, 0, &disarm_value, &mut old_value);
+    let ret = sys_timer_settime(timerid, 0, &disarm_value, Some(&mut old_value));
     if ret != 0 {
         print(b"TIMER_DISARM:FAIL: settime returned ");
         print_num(ret);
@@ -252,7 +256,7 @@ fn test_timer_disarm() {
 /// Test timer_delete
 fn test_timer_delete() {
     let mut timerid: i32 = -1;
-    let ret = sys_timer_create(CLOCK_MONOTONIC, core::ptr::null(), &mut timerid);
+    let ret = sys_timer_create(CLOCK_MONOTONIC, None, &mut timerid);
     if ret < 0 {
         print(b"TIMER_DELETE:FAIL: create returned ");
         print_num(ret);
@@ -270,7 +274,7 @@ fn test_timer_delete() {
             tv_nsec: 0,
         },
     };
-    sys_timer_settime(timerid, 0, &new_value, core::ptr::null_mut());
+    sys_timer_settime(timerid, 0, &new_value, None);
 
     // Delete the timer
     let del_ret = sys_timer_delete(timerid);
@@ -295,7 +299,7 @@ fn test_timer_delete() {
 /// Test timer_getoverrun returns 0 initially
 fn test_timer_getoverrun_initial() {
     let mut timerid: i32 = -1;
-    let ret = sys_timer_create(CLOCK_MONOTONIC, core::ptr::null(), &mut timerid);
+    let ret = sys_timer_create(CLOCK_MONOTONIC, None, &mut timerid);
     if ret < 0 {
         print(b"TIMER_GETOVERRUN:FAIL: create returned ");
         print_num(ret);
@@ -320,9 +324,9 @@ fn test_timer_create_multiple() {
     let mut timerid2: i32 = -1;
     let mut timerid3: i32 = -1;
 
-    let ret1 = sys_timer_create(CLOCK_MONOTONIC, core::ptr::null(), &mut timerid1);
-    let ret2 = sys_timer_create(CLOCK_MONOTONIC, core::ptr::null(), &mut timerid2);
-    let ret3 = sys_timer_create(CLOCK_MONOTONIC, core::ptr::null(), &mut timerid3);
+    let ret1 = sys_timer_create(CLOCK_MONOTONIC, None, &mut timerid1);
+    let ret2 = sys_timer_create(CLOCK_MONOTONIC, None, &mut timerid2);
+    let ret3 = sys_timer_create(CLOCK_MONOTONIC, None, &mut timerid3);
 
     if ret1 < 0 || ret2 < 0 || ret3 < 0 {
         print(b"TIMER_CREATE_MULTIPLE:FAIL: create returned ");
@@ -354,7 +358,7 @@ fn test_timer_create_multiple() {
 /// Test timer_settime returns old value correctly
 fn test_timer_settime_old_value() {
     let mut timerid: i32 = -1;
-    let ret = sys_timer_create(CLOCK_MONOTONIC, core::ptr::null(), &mut timerid);
+    let ret = sys_timer_create(CLOCK_MONOTONIC, None, &mut timerid);
     if ret < 0 {
         print(b"TIMER_SETTIME_OLD:FAIL: create returned ");
         print_num(ret);
@@ -372,7 +376,7 @@ fn test_timer_settime_old_value() {
             tv_nsec: 0,
         },
     };
-    sys_timer_settime(timerid, 0, &first_value, core::ptr::null_mut());
+    sys_timer_settime(timerid, 0, &first_value, None);
 
     // Re-arm for 10 seconds and capture old value
     let second_value = ITimerSpec {
@@ -386,7 +390,7 @@ fn test_timer_settime_old_value() {
         },
     };
     let mut old_value = ITimerSpec::default();
-    let ret = sys_timer_settime(timerid, 0, &second_value, &mut old_value);
+    let ret = sys_timer_settime(timerid, 0, &second_value, Some(&mut old_value));
 
     if ret != 0 {
         print(b"TIMER_SETTIME_OLD:FAIL: settime returned ");

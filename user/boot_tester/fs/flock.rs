@@ -309,14 +309,7 @@ fn test_copy_file_range_basic() {
     }
 
     // Copy data using copy_file_range (NULL offsets = use file positions)
-    let ret = sys_copy_file_range(
-        src_fd as i32,
-        core::ptr::null_mut(),
-        dst_fd as i32,
-        core::ptr::null_mut(),
-        test_data.len(),
-        0,
-    );
+    let ret = sys_copy_file_range(src_fd as i32, None, dst_fd as i32, None, test_data.len(), 0);
 
     if ret < 0 {
         print(b"COPY_FILE_RANGE_BASIC:FAIL: copy_file_range returned ");
@@ -396,9 +389,9 @@ fn test_copy_file_range_with_offsets() {
     let mut off_out: u64 = 0;
     let ret = sys_copy_file_range(
         src_fd as i32,
-        &mut off_in as *mut u64,
+        Some(&mut off_in),
         dst_fd as i32,
-        &mut off_out as *mut u64,
+        Some(&mut off_out),
         8,
         0,
     );
@@ -454,14 +447,7 @@ fn test_copy_file_range_with_offsets() {
 
 /// Test copy_file_range returns EBADF for invalid fd
 fn test_copy_file_range_ebadf() {
-    let ret = sys_copy_file_range(
-        9999,
-        core::ptr::null_mut(),
-        9998,
-        core::ptr::null_mut(),
-        100,
-        0,
-    );
+    let ret = sys_copy_file_range(9999, None, 9998, None, 100, 0);
     if ret == EBADF {
         pass(b"COPY_FILE_RANGE_EBADF");
     } else {
@@ -483,7 +469,7 @@ fn test_flock_release_exit() {
         });
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     let fd = sys_open(path, O_RDWR | O_CREAT, 0o644);
     let r = sys_flock(fd as i32, LOCK_EX | LOCK_NB);
     sys_close(fd as u64);
@@ -518,7 +504,7 @@ fn test_flock_ofd() {
         });
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     sys_flock(fd as i32, LOCK_UN);
     sys_close(fd as u64);
     if st == 0 {

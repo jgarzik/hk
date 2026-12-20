@@ -26,7 +26,7 @@ fn in_child(name: &[u8], f: fn() -> u64) {
         sys_exit(f());
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     verdict(name, st == 0, st as i64);
 }
 
@@ -51,7 +51,7 @@ fn test_console_fds() {
 /// write(1) after dup2(pipe, 1) lands in the pipe, not on the console
 fn test_stdout_pipe() {
     let mut p = [0i32; 2];
-    if sys_pipe(p.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut p) != 0 {
         verdict(b"STDIO_STDOUT_PIPE", false, -1);
         return;
     }
@@ -77,7 +77,7 @@ fn test_stdout_pipe() {
     }
     sys_close(p[0] as u64);
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     verdict(
         b"STDIO_STDOUT_PIPE",
         st == 0 && &buf[..len] == b"to-pipe",
@@ -89,7 +89,7 @@ fn test_stdout_pipe() {
 fn test_stdin_pipe() {
     in_child(b"STDIO_STDIN_PIPE", || {
         let mut p = [0i32; 2];
-        if sys_pipe(p.as_mut_ptr()) != 0 {
+        if sys_pipe(&mut p) != 0 {
             return 2;
         }
         sys_write(p[1] as u64, b"abc");

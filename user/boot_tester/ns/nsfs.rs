@@ -122,7 +122,7 @@ fn inode_child() -> u8 {
         sys_exit(u64::from(!ok));
     }
     let mut ws = 0;
-    if c < 0 || sys_wait4(c, &mut ws, 0, 0) != c || ws != 0 {
+    if c < 0 || sys_wait4(c, Some(&mut ws), 0, None) != c || ws != 0 {
         return 1;
     }
     0
@@ -166,7 +166,7 @@ fn pin_child() -> u8 {
     let fd = sys_open(f, O_CREAT | O_WRONLY, 0o644);
     sys_close(fd as u64);
     let (mut up, mut down) = ([0i32; 2], [0i32; 2]);
-    if fd < 0 || sys_pipe(up.as_mut_ptr()) != 0 || sys_pipe(down.as_mut_ptr()) != 0 {
+    if fd < 0 || sys_pipe(&mut up) != 0 || sys_pipe(&mut down) != 0 {
         return 102;
     }
     let c = pinned_task(up, down);
@@ -183,7 +183,7 @@ fn pin_child() -> u8 {
     // The last task in the namespace exits and is reaped
     sys_close(down[1] as u64);
     let mut ws = 0;
-    let reaped = sys_wait4(c, &mut ws, 0, 0) == c;
+    let reaped = sys_wait4(c, Some(&mut ws), 0, None) == c;
     let st = stat(f);
     // The fd still joins it, in a child (this task stays put)
     let g = sys_fork();
@@ -194,7 +194,7 @@ fn pin_child() -> u8 {
         sys_exit(u64::from(!ok));
     }
     let mut gs = 0;
-    let fd_ok = g > 0 && sys_wait4(g, &mut gs, 0, 0) == g && gs == 0;
+    let fd_ok = g > 0 && sys_wait4(g, Some(&mut gs), 0, None) == g && gs == 0;
     let held_ino = fstat(held).map_or(0, |s| s.st_ino);
     sys_close(held as u64);
     // The bind mount alone holds it now
@@ -219,7 +219,7 @@ fn pin_child() -> u8 {
 /// Child of NSFS_PIDFD
 fn pidfd_child() -> u8 {
     let (mut up, mut down) = ([0i32; 2], [0i32; 2]);
-    if sys_pipe(up.as_mut_ptr()) != 0 || sys_pipe(down.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut up) != 0 || sys_pipe(&mut down) != 0 {
         return 100;
     }
     let c = pinned_task(up, down);
@@ -242,7 +242,7 @@ fn pidfd_child() -> u8 {
     ];
     sys_close(down[1] as u64);
     let mut ws = 0;
-    let reaped = sys_wait4(c, &mut ws, 0, 0) == c;
+    let reaped = sys_wait4(c, Some(&mut ws), 0, None) == c;
     let bad = first_bad(&steps1);
     if bad != 0 {
         return bad;
@@ -342,7 +342,7 @@ fn child_ns_ioctls(user: u64) -> u8 {
         return 50;
     }
     let (mut up, mut down) = ([0i32; 2], [0i32; 2]);
-    if sys_pipe(up.as_mut_ptr()) != 0 || sys_pipe(down.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut up) != 0 || sys_pipe(&mut down) != 0 {
         return 51;
     }
     let c = sys_fork();
@@ -366,7 +366,7 @@ fn child_ns_ioctls(user: u64) -> u8 {
     ];
     sys_close(down[1] as u64);
     let mut ws = 0;
-    if sys_wait4(c, &mut ws, 0, 0) != c {
+    if sys_wait4(c, Some(&mut ws), 0, None) != c {
         return 53;
     }
     match first_bad(&steps) {
@@ -493,7 +493,7 @@ fn xlate_child() -> u8 {
         return 50;
     }
     let (mut up, mut down) = ([0i32; 2], [0i32; 2]);
-    if sys_pipe(up.as_mut_ptr()) != 0 || sys_pipe(down.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut up) != 0 || sys_pipe(&mut down) != 0 {
         return 51;
     }
     let c = sys_fork();
@@ -539,7 +539,7 @@ fn xlate_child() -> u8 {
     }
     sys_close(down[1] as u64);
     let mut ws = 0;
-    steps[7] = sys_wait4(c, &mut ws, 0, 0) == c && ws == 0;
+    steps[7] = sys_wait4(c, Some(&mut ws), 0, None) == c && ws == 0;
     match first_bad(&[p >= 0 && uts >= 0]) {
         0 => first_bad(&steps),
         n => 60 + n,

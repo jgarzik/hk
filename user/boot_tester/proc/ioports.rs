@@ -67,11 +67,11 @@ fn unprivileged() -> i64 {
             pid: 0,
         };
         let mut d = [CapUserData::default(); 2];
-        if sys_capget(&mut h, d.as_mut_ptr()) != 0 {
+        if sys_capget(&mut h, Some(&mut d)) != 0 {
             sys_exit(1);
         }
         d[0].effective &= !(1 << CAP_SYS_ADMIN);
-        if sys_capset(&h, d.as_ptr()) != 0 {
+        if sys_capset(&h, &d) != 0 {
             sys_exit(2);
         }
         let mut buf = [0u8; 4096];
@@ -96,6 +96,6 @@ fn unprivileged() -> i64 {
     }
     sys_close(early as u64);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st == 0 { 0 } else { 10 + i64::from(st >> 8) }
 }

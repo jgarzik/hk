@@ -56,7 +56,7 @@ pub fn run_tests() {
 /// A pipe: (read end, write end)
 fn pipe() -> Result<(i32, i32), (&'static [u8], i64)> {
     let mut p = [0i32; 2];
-    let n = sys_pipe2(p.as_mut_ptr(), 0);
+    let n = sys_pipe2(&mut p, 0);
     check(b"pipe2", n == 0, n)?;
     Ok((p[0], p[1]))
 }
@@ -75,7 +75,7 @@ fn writer(fd: i32, ms: u64, data: &'static [u8]) -> Result<i64, (&'static [u8], 
 
 fn reap(pid: i64) {
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
 }
 
 /// Wait up to 2 s for `n` CQEs
@@ -186,7 +186,7 @@ fn async_worker() -> R {
         sys_exit(async_child(rd, wr));
     }
     let mut st = 0;
-    let w = sys_wait4(pid, &mut st, 0, 0);
+    let w = sys_wait4(pid, Some(&mut st), 0, None);
     sys_close(rd as u64);
     sys_close(wr as u64);
     check(b"fork", pid > 0 && w == pid, pid)?;
@@ -222,7 +222,7 @@ fn punt_exit() -> R {
         check(b"fork", pid > 0, pid)?;
         let mut st = 0;
         for _ in 0..300 {
-            if sys_wait4(pid, &mut st, 1, 0) == pid {
+            if sys_wait4(pid, Some(&mut st), 1, None) == pid {
                 return check(b"child status", st >> 8 == 0, i64::from(st >> 8));
             }
             msleep(10);
@@ -419,7 +419,7 @@ fn worker_cred() -> R {
         }
         check(b"fork", pid > 0, pid)?;
         let mut st = 0;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         check(b"child", st >> 8 == 0, i64::from(st >> 8))
     })();
     sys_unlink(CRED_OPEN);

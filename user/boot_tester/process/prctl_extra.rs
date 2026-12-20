@@ -205,7 +205,7 @@ fn test_child_subreaper_thread() {
         sys_exit(subreaper_thread() as u64);
     }
     let mut st = 0i32;
-    sys_wait4(h, &mut st, 0, 0);
+    sys_wait4(h, Some(&mut st), 0, None);
     verdict(b"SUBREAPER_THREAD", st == 0, i64::from(st));
 }
 
@@ -226,8 +226,8 @@ fn subreaper_thread() -> i32 {
     }
     let mut p = [0i32; 2];
     let mut go = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
-    sys_pipe2(go.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
+    sys_pipe2(&mut go, 0);
     let child = sys_fork();
     if child == 0 {
         let gc = sys_fork();
@@ -247,11 +247,11 @@ fn subreaper_thread() -> i32 {
     let mut v = [0i64; 2];
     sys_read(p[0] as u64, &mut v);
     let mut st = 0;
-    sys_wait4(child, &mut st, 0, 0);
+    sys_wait4(child, Some(&mut st), 0, None);
     sys_write(go[1] as u64, b"g");
     let mut ppid = [0i64; 1];
     let n = sys_read(p[0] as u64, &mut ppid);
-    let w = sys_wait4(v[0], &mut st, 0, 0);
+    let w = sys_wait4(v[0], Some(&mut st), 0, None);
     for fd in [p[0], p[1], go[0], go[1]] {
         sys_close(fd as u64);
     }
@@ -345,7 +345,7 @@ fn test_io_flusher() {
         sys_exit(get() as u64);
     }
     let mut status = 0i32;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
     let code = i64::from((status >> 8) & 0xff);
     verdict(b"PRCTL_IO_FLUSHER_FORK", pid > 0 && code == 1, code);
     sys_prctl(PR_SET_IO_FLUSHER, 0, 0, 0, 0);

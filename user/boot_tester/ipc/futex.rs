@@ -397,9 +397,9 @@ fn test_futex_waitv_numa() {
         // The node of the CPU before and after: the task may migrate
         let (mut before, mut after) = (0u32, 0u32);
         let mut f = NumaFutex([42, u32::MAX]);
-        sys_getcpu(ptr::null_mut(), &mut before);
+        sys_getcpu(None, Some(&mut before));
         let ret = waitv_numa(f.0.as_mut_ptr() as u64, flags);
-        sys_getcpu(ptr::null_mut(), &mut after);
+        sys_getcpu(None, Some(&mut after));
         // SAFETY: the kernel wrote the node word during the call
         let got = unsafe { ptr::read_volatile(&f.0[1]) };
         if ret == -11 && (got == before || got == after) {

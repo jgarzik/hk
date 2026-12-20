@@ -428,7 +428,7 @@ fn test_ntty_isig() -> R {
     check(b"TIOCSPTLCK", r == 0, r)?;
 
     let mut pfd = [0i32; 2];
-    let pr = sys_pipe(pfd.as_mut_ptr());
+    let pr = sys_pipe(&mut pfd);
     check(b"pipe", pr == 0, pr)?;
 
     let pid = sys_fork();
@@ -474,7 +474,7 @@ fn test_ntty_isig() -> R {
     // Send VINTR (Ctrl-C) from master
     let w = sys_write(m as u64, b"\x03");
     let mut status: i32 = 0;
-    let wr = sys_wait4(pid, &mut status, 0, 0);
+    let wr = sys_wait4(pid, Some(&mut status), 0, None);
     sys_close(m as u64);
 
     check(b"child ready", rn == 1, rn)?;
@@ -502,7 +502,7 @@ fn test_winsz_close() -> R {
         check(b"TIOCSPTLCK winsz", r == 0, r)?;
 
         let mut pfd = [0i32; 2];
-        let pr = sys_pipe(pfd.as_mut_ptr());
+        let pr = sys_pipe(&mut pfd);
         check(b"pipe winsz", pr == 0, pr)?;
 
         let pid = sys_fork();
@@ -546,7 +546,7 @@ fn test_winsz_close() -> R {
         let ws: [u16; 4] = [40, 120, 0, 0];
         let sr = sys_ioctl(m as i32, TIOCSWINSZ, ws.as_ptr() as u64);
         let mut status: i32 = 0;
-        let wr = sys_wait4(pid, &mut status, 0, 0);
+        let wr = sys_wait4(pid, Some(&mut status), 0, None);
         sys_close(m as u64);
 
         check(b"TIOCSWINSZ", rn == 1 && sr == 0, sr)?;
@@ -660,7 +660,7 @@ fn test_winsz_close() -> R {
             sys_exit(0);
         }
         let mut status: i32 = 0;
-        let wr = sys_wait4(pid, &mut status, 0, 0);
+        let wr = sys_wait4(pid, Some(&mut status), 0, None);
         let mut pfd = PollFd {
             fd: m as i32,
             events: POLLIN,

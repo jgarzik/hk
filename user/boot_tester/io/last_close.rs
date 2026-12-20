@@ -48,7 +48,7 @@ impl<const N: usize> Fds<N> {
 
 fn pipe() -> Result<Fds<2>, (&'static [u8], i64)> {
     let mut p = [0i32; 2];
-    let r = sys_pipe2(p.as_mut_ptr(), O_NONBLOCK);
+    let r = sys_pipe2(&mut p, O_NONBLOCK);
     check(b"pipe2", r == 0, r)?;
     Ok(Fds(p))
 }
@@ -78,7 +78,7 @@ fn pipe_eof() -> R {
     check(b"fork", pid > 0, pid)?;
     p.close(1);
     let mut st = 0i32;
-    let w = sys_wait4(pid, &mut st, 0, 0);
+    let w = sys_wait4(pid, Some(&mut st), 0, None);
     check(b"wait4", w == pid, w)?;
     let n = read1(p.0[0]);
     check(b"eof after exit", n == 0, n)

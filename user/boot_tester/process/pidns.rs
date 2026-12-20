@@ -37,6 +37,7 @@ use crate::helpers::println;
 use crate::mm::fork_mm::{join, spawn_thread};
 use crate::net::sk::{SOL_SOCKET, cmsg_find, recv_msg, send, setint};
 use crate::net::unix::send_cmsg;
+use core::sync::atomic::{AtomicI32, Ordering};
 use hk_syscall::{
     AF_UNIX, CLONE_CHILD_SETTID, CLONE_NEWPID, CLONE_PARENT_SETTID, CloneArgs, P_PID, SOCK_DGRAM,
     SigInfo, Timespec, WEXITED, Zeroable, sys_clone, sys_clone3, sys_exit, sys_fork, sys_getpgid,
@@ -86,7 +87,7 @@ pub(super) fn outer(name: &[u8], f: fn() -> i32) {
 /// fails
 pub(super) fn status(pid: i64) -> i64 {
     let mut st = 0;
-    if pid <= 0 || sys_wait4(pid, &mut st, 0, 0) != pid {
+    if pid <= 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid {
         return 200;
     }
     if st & 0x7f != 0 {
@@ -275,16 +276,39 @@ fn kill() -> i32 {
     })) as i32
 }
 
+/// A pipe whose ends the children of a fork find in their copy of it
+pub struct ForkPipe([AtomicI32; 2]);
+
+impl ForkPipe {
+    pub const fn new() -> Self {
+        Self([const { AtomicI32::new(-1) }; 2])
+    }
+
+    /// pipe2, before the children that use it exist
+    pub fn open(&self, flags: u32) -> i64 {
+        let mut fds = [-1; 2];
+        let r = sys_pipe2(&mut fds, flags);
+        for (end, fd) in self.0.iter().zip(fds) {
+            end.store(fd, Ordering::Relaxed);
+        }
+        r
+    }
+
+    /// The read end (0) or the write end (1)
+    pub fn fd(&self, i: usize) -> u64 {
+        self.0[i].load(Ordering::Relaxed) as u64
+    }
+}
+
 /// X's pipe, for Y
-static mut PIPE: [i32; 2] = [-1, -1];
+static PIPE: ForkPipe = ForkPipe::new();
 
 fn pipe_fd(i: usize) -> u64 {
-    // SAFETY: written by X before its child exists
-    unsafe { core::ptr::read_volatile(&raw const PIPE)[i] as u64 }
+    PIPE.fd(i)
 }
 
 fn siginfo() -> i32 {
-    if sys_pipe2((&raw mut PIPE).cast::<i32>(), 0) != 0 {
+    if PIPE.open(0) != 0 {
         return 20;
     }
     block(SIGCHLD as u32);
@@ -315,19 +339,19 @@ fn wait() -> i32 {
         let c = child(|| 7);
         let (r, info) = take(SIGCHLD as u32);
         let mut st = 0;
-        let w = sys_wait4(-1, &mut st, 0, 0);
+        let w = sys_wait4(-1, Some(&mut st), 0, None);
         let c2 = child(|| 0);
         let mut wi = SigInfo::zeroed();
-        let wr = sys_waitid(P_PID, c2 as u64, &mut wi, WEXITED, 0);
+        let wr = sys_waitid(P_PID, c2 as u64, Some(&mut wi), WEXITED, None);
         let c3 = child(|| 0);
-        let w3 = sys_wait4(c3, core::ptr::null_mut(), 0, 0);
+        let w3 = sys_wait4(c3, None, 0, None);
         let ok = [
             c == 2,
             r == SIGCHLD as i64 && info.si_pid == 2 && info.si_status == 7,
             w == 2 && (st >> 8) & 0xff == 7,
             c2 == 3 && wr == 0 && wi.si_pid == 3,
             c3 == 4 && w3 == 4,
-            sys_wait4(outer_pid(), core::ptr::null_mut(), 0, 0) == ECHILD,
+            sys_wait4(outer_pid(), None, 0, None) == ECHILD,
         ];
         first_fail(&ok)
     })) as i32
@@ -335,7 +359,7 @@ fn wait() -> i32 {
 
 fn pgrp() -> i32 {
     set_outer();
-    if sys_pipe2((&raw mut PIPE).cast::<i32>(), 0) != 0 {
+    if PIPE.open(0) != 0 {
         return 20;
     }
     status(ns_child(|| {

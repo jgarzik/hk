@@ -147,7 +147,7 @@ fn exit(d: &BlkDev) -> R {
     check(b"fork", pid > 0, pid)?;
     let mut st = 0;
     for _ in 0..500 {
-        if sys_wait4(pid, &mut st, 1, 0) == pid {
+        if sys_wait4(pid, Some(&mut st), 1, None) == pid {
             check(b"child status", st >> 8 == 0, i64::from(st >> 8))?;
             let nr = sysctl(b"aio-nr");
             return check(b"aio-nr back", nr == base, nr);
@@ -155,7 +155,7 @@ fn exit(d: &BlkDev) -> R {
         msleep(10);
     }
     sys_kill(pid, 9);
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     check(b"child never reaped", false, 0)
 }
 
@@ -213,7 +213,7 @@ fn fork() -> R {
     }
     check(b"fork", pid > 0, pid)?;
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     check(b"child", st >> 8 == 0, i64::from(st >> 8))?;
     let fd = tmp_file(FORKFILE)?;
     let r = (|| {

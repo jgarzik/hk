@@ -26,7 +26,7 @@ pub fn run_tests() {
         sys_exit(chain() as u64);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     report_step(
         b"DEEP_CHAIN",
         i64::from(st >> 8) + i64::from(st & 0x7f) * 100,

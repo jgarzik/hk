@@ -34,9 +34,9 @@ use crate::helpers::sleep_ms;
 use crate::path::Path;
 use crate::signal::ptrace_exit::stat_state;
 use hk_syscall::{
-    P_PID, SigInfo, Zeroable, sys_close, sys_exit, sys_exit_group, sys_fork, sys_kill, sys_pipe2,
-    sys_ptrace, sys_read, sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_setpgid, sys_setsid,
-    sys_wait4, sys_waitid, sys_write,
+    P_PID, RUsage, SigInfo, Zeroable, sys_close, sys_exit, sys_exit_group, sys_fork, sys_kill,
+    sys_pipe2, sys_ptrace, sys_read, sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_setpgid,
+    sys_setsid, sys_wait4, sys_waitid, sys_write,
 };
 
 const SIGKILL: u32 = 9;
@@ -75,7 +75,7 @@ pub(crate) fn in_child(name: &[u8], f: fn() -> i32) {
         sys_exit_group(f() as u64);
     }
     let mut st = 0i32;
-    sys_wait4(s, &mut st, 0, 0);
+    sys_wait4(s, Some(&mut st), 0, None);
     verdict(name, st == 0, (st >> 8) as i64);
 }
 
@@ -93,7 +93,7 @@ extern "C" fn idle(_: u64) -> ! {
 
 fn pipe() -> [i32; 2] {
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     p
 }
 
@@ -196,7 +196,7 @@ fn report_chld(c: i64, got: Option<(i32, i32, i64)>) {
 /// comes fails instead of hanging: its result (0: none yet)
 pub(crate) fn wait_within(pid: i64, st: &mut i32, flags: i32) -> i64 {
     for _ in 0..500 {
-        let r = sys_wait4(pid, st, flags | WNOHANG, 0);
+        let r = sys_wait4(pid, Some(&mut *st), flags | WNOHANG, None);
         if r != 0 {
             return r;
         }
@@ -208,7 +208,7 @@ pub(crate) fn wait_within(pid: i64, st: &mut i32, flags: i32) -> i64 {
 pub(crate) fn kill_reap(pid: i64) {
     sys_kill(pid, SIGKILL);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
 }
 
 fn stop_cont() -> i32 {
@@ -238,7 +238,7 @@ fn stop_cont_steps(c: i64, tids: &[i64; 3]) -> i32 {
         return 3;
     }
     // Reported once
-    if sys_wait4(c, &mut st, WUNTRACED | WNOHANG, 0) != 0 {
+    if sys_wait4(c, Some(&mut st), WUNTRACED | WNOHANG, None) != 0 {
         return 4;
     }
     sys_kill(c, SIGCONT);
@@ -251,7 +251,7 @@ fn stop_cont_steps(c: i64, tids: &[i64; 3]) -> i32 {
     if !all_threads(c, tids, false) {
         return 7;
     }
-    if sys_wait4(c, &mut st, WCONTINUED | WUNTRACED | WNOHANG, 0) != 0 {
+    if sys_wait4(c, Some(&mut st), WCONTINUED | WUNTRACED | WNOHANG, None) != 0 {
         return 8;
     }
     0
@@ -268,7 +268,7 @@ fn waitid_steps() -> i32 {
 /// si_uid)
 fn waitid(c: i64, options: i32) -> (i64, i32, i32, i64, u32) {
     let mut i = SigInfo::zeroed();
-    let r = sys_waitid(P_PID, c as u64, &mut i, options, 0);
+    let r = sys_waitid(P_PID, c as u64, Some(&mut i), options, None);
     (r, i.si_code, i.si_status, i.si_pid as i64, i.si_uid)
 }
 
@@ -301,29 +301,15 @@ fn waitid_body(c: i64, tids: &[i64; 3]) -> i32 {
 }
 
 /// struct rusage: the two times (struct timeval), then 14 longs
-#[repr(C)]
-struct Rusage {
-    times: [i64; 4],
-    rest: [i64; 14],
-}
-
-impl Rusage {
-    /// Every field -1, as no kernel writes it
-    fn poisoned() -> Self {
-        Self {
-            times: [-1; 4],
-            rest: [-1; 14],
-        }
+/// user + system time in ms, None if any field is still -1, as no kernel
+/// writes it
+fn cpu_ms(ru: &RUsage) -> Option<i64> {
+    let (u, s) = (&ru.ru_utime, &ru.ru_stime);
+    let times = [u.tv_sec, u.tv_usec, s.tv_sec, s.tv_usec];
+    if times.iter().chain(ru.rest.iter()).any(|&v| v < 0) {
+        return None;
     }
-
-    /// user + system time in ms, None if any field was left unwritten
-    fn cpu_ms(&self) -> Option<i64> {
-        let t = &self.times;
-        if t.iter().chain(self.rest.iter()).any(|&v| v < 0) {
-            return None;
-        }
-        Some((t[0] + t[2]) * 1000 + (t[1] + t[3]) / 1000)
-    }
+    Some((u.tv_sec + s.tv_sec) * 1000 + (u.tv_usec + s.tv_usec) / 1000)
 }
 
 /// The calling process's CPU time in ms
@@ -360,12 +346,12 @@ fn rusage() -> i32 {
 /// time the child burned before stopping
 fn rusage_steps(c: i64) -> i32 {
     const WSTOPPED: i32 = 2;
-    let burned = |ru: &Rusage| ru.cpu_ms().is_some_and(|ms| ms >= BURN_MS * 8 / 10);
+    let burned = |ru: &RUsage| cpu_ms(ru).is_some_and(|ms| ms >= BURN_MS * 8 / 10);
     let mut st = 0i32;
-    let mut ru = Rusage::poisoned();
+    let mut ru = RUsage::filled(-1);
     let mut got = 0;
     for _ in 0..500 {
-        got = sys_wait4(c, &mut st, WUNTRACED | WNOHANG, &raw mut ru as u64);
+        got = sys_wait4(c, Some(&mut st), WUNTRACED | WNOHANG, Some(&mut ru));
         if got != 0 {
             break;
         }
@@ -378,9 +364,9 @@ fn rusage_steps(c: i64) -> i32 {
         return 2;
     }
     sys_kill(c, SIGCONT);
-    let mut ru = Rusage::poisoned();
+    let mut ru = RUsage::filled(-1);
     for _ in 0..500 {
-        got = sys_wait4(c, &mut st, WCONTINUED | WNOHANG, &raw mut ru as u64);
+        got = sys_wait4(c, Some(&mut st), WCONTINUED | WNOHANG, Some(&mut ru));
         if got != 0 {
             break;
         }
@@ -393,9 +379,9 @@ fn rusage_steps(c: i64) -> i32 {
         return 4;
     }
     sys_kill(c, SIGSTOP);
-    let mut ru = Rusage::poisoned();
+    let mut ru = RUsage::filled(-1);
     let mut i = SigInfo::zeroed();
-    if sys_waitid(P_PID, c as u64, &mut i, WSTOPPED, &raw mut ru as u64) != 0
+    if sys_waitid(P_PID, c as u64, Some(&mut i), WSTOPPED, Some(&mut ru)) != 0
         || i.si_code != CLD_STOPPED
     {
         return 5;
@@ -415,7 +401,7 @@ fn orphan_tstp() -> i32 {
     let (c, tids) = spawn_three();
     sys_kill(c, SIGTSTP);
     sleep_ms(100);
-    let ignored = sys_wait4(c, &mut st, WUNTRACED | WNOHANG, 0) == 0
+    let ignored = sys_wait4(c, Some(&mut st), WUNTRACED | WNOHANG, None) == 0
         && tids.iter().all(|&t| thread_state(c, t) != b'T');
     kill_reap(c);
     if !ignored {
@@ -530,7 +516,7 @@ fn attach_exit() -> i32 {
         sys_exit_group(2);
     }
     let mut st = 0i32;
-    sys_wait4(t, &mut st, 0x4000_0000, 0);
+    sys_wait4(t, Some(&mut st), 0x4000_0000, None);
     let r = if st != 0 {
         10 + (st >> 8)
     } else if wait_within(c, &mut st, WUNTRACED) != c || st != STOPPED_SIGSTOP {

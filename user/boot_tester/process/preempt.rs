@@ -345,13 +345,13 @@ fn test_sched_prio_fields() {
             sys_exit(if ok { 0 } else { 1 });
         }
         let mut st = 0i32;
-        sys_wait4(c, &mut st, 0, 0);
+        sys_wait4(c, Some(&mut st), 0, None);
         t.eq(b"reset child", st as i64, 0);
         t.done();
         sys_exit(0);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
 }
 
 /// SCHED_PERM: without CAP_SYS_NICE (uid 1000) an rt policy needs
@@ -379,7 +379,7 @@ fn test_sched_perm() {
         sys_exit(0);
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
 }
 
 /// A child pinned to `cpu`, SCHED_FIFO at `prio` if nonzero, counting in
@@ -453,7 +453,7 @@ fn test_rt_fifo() {
     let o1 = at(0);
     let f = at(1);
     let mut st = 0i32;
-    sys_wait4(fifo, &mut st, 0, 0);
+    sys_wait4(fifo, Some(&mut st), 0, None);
     sleep_ms(20);
     let s0 = at(0);
     sleep_ms(150);
@@ -473,8 +473,8 @@ fn test_rt_fifo() {
     let b = spinner(cpu, 10, unsafe { c.add(3) }, 50);
     sleep_ms(100);
     let (ca, cb) = (at(2), at(3));
-    sys_wait4(a, &mut st, 0, 0);
-    sys_wait4(b, &mut st, 0, 0);
+    sys_wait4(a, Some(&mut st), 0, None);
+    sys_wait4(b, Some(&mut st), 0, None);
     t.ok(b"first ran", ca > 0, ca as i64);
     t.eq(b"no time slice", cb as i64, 0);
     sys_sched_setaffinity(0, len as usize, all.as_ptr());
@@ -515,7 +515,7 @@ fn test_balance() {
             sys_sched_setaffinity(0, 8, &first);
             loop {
                 let mut cpu = 0u32;
-                sys_getcpu(&mut cpu, core::ptr::null_mut());
+                sys_getcpu(Some(&mut cpu), None);
                 // SAFETY: as above
                 unsafe { slots.add(i).write_volatile(cpu) };
             }
@@ -555,7 +555,7 @@ fn test_balance() {
 /// The CPU the caller runs on
 fn getcpu() -> i64 {
     let mut cpu = 0u32;
-    let r = sys_getcpu(&mut cpu, core::ptr::null_mut());
+    let r = sys_getcpu(Some(&mut cpu), None);
     if r < 0 { r } else { cpu as i64 }
 }
 
@@ -584,7 +584,7 @@ fn test_affinity_migrate() {
     let last = 63 - cpus.leading_zeros();
     if cpus.count_ones() >= 2 {
         let mut fds = [0i32; 2];
-        sys_pipe2(fds.as_mut_ptr(), 0);
+        sys_pipe2(&mut fds, 0);
         let child = sys_fork();
         if child == 0 {
             let first = 1u64 << cpus.trailing_zeros();
@@ -598,7 +598,7 @@ fn test_affinity_migrate() {
         t.eq(b"pin child", sys_sched_setaffinity(child, 8, &m), 0);
         sys_write(fds[1] as u64, b"x");
         let mut st = 0i32;
-        sys_wait4(child, &mut st, 0, 0);
+        sys_wait4(child, Some(&mut st), 0, None);
         t.eq(b"child woke on", ((st >> 8) & 0xff) as i64, last as i64);
         sys_close(fds[0] as u64);
         sys_close(fds[1] as u64);
@@ -647,7 +647,7 @@ fn test_smp_spread() {
         if *pid == 0 {
             loop {
                 let mut cpu = 0u32;
-                sys_getcpu(&mut cpu, core::ptr::null_mut());
+                sys_getcpu(Some(&mut cpu), None);
                 // SAFETY: as above
                 unsafe { slots.add(i).write_volatile(cpu) };
             }
@@ -700,7 +700,7 @@ fn wait_for(pid: i64, ms: i64) -> Option<i32> {
     let end = now_ms() + ms;
     loop {
         let mut status: i32 = 0;
-        if sys_wait4(pid, &mut status, WNOHANG, 0) == pid {
+        if sys_wait4(pid, Some(&mut status), WNOHANG, None) == pid {
             return Some(status);
         }
         if now_ms() > end {
@@ -714,7 +714,7 @@ fn wait_for(pid: i64, ms: i64) -> Option<i32> {
 fn reap(pid: i64) {
     sys_kill(pid, SIGKILL);
     let mut status: i32 = 0;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
 }
 
 /// SIGKILL_SPIN: a spinning child dies of SIGKILL within 2s

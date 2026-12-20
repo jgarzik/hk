@@ -290,7 +290,7 @@ fn redirty(d: &BlkDev) -> R {
     });
     sys_kill(pid, 9);
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     // The pattern back
     let fd = open(d, hk_syscall::O_RDWR | O_DIRECT)?;
     let b = Buf::new(PAGE)?;

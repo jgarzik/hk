@@ -490,7 +490,7 @@ fn test_errors(fd: i32, eth: &Ifr) {
         });
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     if st != 0 {
         return fail_why(N, b"EPERM child status", st as i64);
     }

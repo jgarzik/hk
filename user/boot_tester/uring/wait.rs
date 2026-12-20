@@ -95,7 +95,7 @@ fn ring() -> Result<Ring, (&'static [u8], i64)> {
 
 fn reap(pid: i64) {
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
 }
 
 fn wake() -> R {
@@ -189,7 +189,7 @@ fn signalled(ms: i64, mask: u64) -> Result<(i64, u32), (&'static [u8], i64)> {
             tv_usec: 50_000,
         },
     };
-    let t = sys_setitimer(ITIMER_REAL, &it, core::ptr::null_mut());
+    let t = sys_setitimer(ITIMER_REAL, Some(&it), None);
     let n = wait_ext(&r, 1, ms, mask);
     let caught = CAUGHT.load(Ordering::Relaxed);
     catch(false);

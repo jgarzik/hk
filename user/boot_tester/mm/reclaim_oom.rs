@@ -127,7 +127,7 @@ fn sleep_ms(ms: i64) {
         tv_sec: ms / 1000,
         tv_nsec: (ms % 1000) * 1_000_000,
     };
-    hk_syscall::sys_nanosleep(&ts, core::ptr::null_mut());
+    hk_syscall::sys_nanosleep(&ts, None);
 }
 
 fn reclaim_lru_meminfo() {
@@ -233,7 +233,7 @@ fn exec_one(path: &CStr, arg1: Option<&CStr>) -> bool {
         return false;
     }
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0) == pid && st == 0
+    sys_wait4(pid, Some(&mut st), 0, None) == pid && st == 0
 }
 
 fn slab_fork_exec_1000() {
@@ -294,7 +294,7 @@ fn oom_proc_score() {
     // (~666 for adj=0, small RSS), then set -1000 and verify it drops to 0.
     let mut p_ready = [0i32; 2];
     let mut p_go = [0i32; 2];
-    if sys_pipe2(p_ready.as_mut_ptr(), 0) != 0 || sys_pipe2(p_go.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut p_ready, 0) != 0 || sys_pipe2(&mut p_go, 0) != 0 {
         verdict_detail(b"OOM_PROC_SCORE", false, -1);
         return;
     }
@@ -341,7 +341,7 @@ fn oom_proc_score() {
     sys_close(p_ready[0] as u64);
     sys_close(p_go[1] as u64);
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
 
     verdict_detail(b"OOM_PROC_SCORE", ok, default_score * 10000 + child_score);
 }
@@ -433,7 +433,7 @@ fn oom_cgroup_score_adj() {
 
     let mut p_ready = [0i32; 2];
     let mut p_done = [0i32; 2];
-    if sys_pipe2(p_ready.as_mut_ptr(), 0) != 0 || sys_pipe2(p_done.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut p_ready, 0) != 0 || sys_pipe2(&mut p_done, 0) != 0 {
         let _ = sys_rmdir(cg);
         verdict_detail(b"OOM_CGROUP_SCORE_ADJ", false, -3);
         return;
@@ -479,7 +479,7 @@ fn oom_cgroup_score_adj() {
     }
 
     let mut st_vic = 0i32;
-    sys_wait4(pid_vic, &mut st_vic, 0, 0);
+    sys_wait4(pid_vic, Some(&mut st_vic), 0, None);
 
     // Release protected child
     let g = 1u8;
@@ -490,7 +490,7 @@ fn oom_cgroup_score_adj() {
     sys_close(p_done[1] as u64);
 
     let mut st_prot = 0i32;
-    sys_wait4(pid_prot, &mut st_prot, 0, 0);
+    sys_wait4(pid_prot, Some(&mut st_prot), 0, None);
 
     let mut evbuf = [0u8; 256];
     let en = read_small(events_f, &mut evbuf);
@@ -538,7 +538,7 @@ fn oom_cgroup_biggest() {
 
     let mut p_ready = [0i32; 2];
     let mut p_done = [0i32; 2];
-    if sys_pipe2(p_ready.as_mut_ptr(), 0) != 0 || sys_pipe2(p_done.as_mut_ptr(), 0) != 0 {
+    if sys_pipe2(&mut p_ready, 0) != 0 || sys_pipe2(&mut p_done, 0) != 0 {
         let _ = sys_rmdir(cg);
         verdict_detail(b"OOM_CGROUP_BIGGEST", false, -3);
         return;
@@ -580,7 +580,7 @@ fn oom_cgroup_biggest() {
     }
 
     let mut st_big = 0i32;
-    sys_wait4(pid_big, &mut st_big, 0, 0);
+    sys_wait4(pid_big, Some(&mut st_big), 0, None);
 
     let g = 1u8;
     sys_write(p_done[1] as u64, &g);
@@ -590,7 +590,7 @@ fn oom_cgroup_biggest() {
     sys_close(p_done[1] as u64);
 
     let mut st_small = 0i32;
-    sys_wait4(pid_small, &mut st_small, 0, 0);
+    sys_wait4(pid_small, Some(&mut st_small), 0, None);
 
     // Wait briefly for exited pages to uncharge
     sleep_ms(50);
@@ -636,9 +636,9 @@ fn oom_cgroup_remote_victim() {
     let mut p_ready = [0i32; 2];
     let mut p_go = [0i32; 2];
     let mut p_done = [0i32; 2];
-    if sys_pipe2(p_ready.as_mut_ptr(), 0) != 0
-        || sys_pipe2(p_go.as_mut_ptr(), 0) != 0
-        || sys_pipe2(p_done.as_mut_ptr(), 0) != 0
+    if sys_pipe2(&mut p_ready, 0) != 0
+        || sys_pipe2(&mut p_go, 0) != 0
+        || sys_pipe2(&mut p_done, 0) != 0
     {
         let _ = sys_rmdir(cg);
         verdict_detail(b"OOM_CGROUP_REMOTE_VICTIM", false, -3);
@@ -734,15 +734,15 @@ fn oom_cgroup_remote_victim() {
     sys_close(p_go[1] as u64);
 
     let mut st_faulter = 0i32;
-    sys_wait4(pid_faulter, &mut st_faulter, 0, 0);
+    sys_wait4(pid_faulter, Some(&mut st_faulter), 0, None);
 
     let mut st_victim = 0i32;
-    sys_wait4(pid_victim, &mut st_victim, 0, 0);
+    sys_wait4(pid_victim, Some(&mut st_victim), 0, None);
 
     // Release bystander (closing p_done[1] wakes it)
     sys_close(p_done[1] as u64);
     let mut st_bystander = 0i32;
-    sys_wait4(pid_bystander, &mut st_bystander, 0, 0);
+    sys_wait4(pid_bystander, Some(&mut st_bystander), 0, None);
 
     let _ = sys_rmdir(cg);
 
@@ -798,7 +798,7 @@ fn oom_cgroup_inherited_limit() {
     }
 
     let mut st = 0i32;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
 
     let _ = sys_rmdir(child_cg);
     let _ = sys_rmdir(parent_cg);

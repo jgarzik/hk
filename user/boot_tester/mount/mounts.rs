@@ -152,7 +152,7 @@ fn unshare_umount_ops(ui: &CStr) -> R {
         sys_exit(code);
     }
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     check(b"child", ws == 0, (ws >> 8) as i64)?;
     check(b"still mounted here", dev(c"/tmp/ui/f").is_ok(), -1)
 }
@@ -269,7 +269,7 @@ fn dotdot_root_overmount() -> R {
         sys_exit(overmount_child() as u64);
     }
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     sys_unlink(c"/tmp/om/under");
     sys_rmdir(c"/tmp/om");
     check(b"child", ws == 0, (ws >> 8) as i64)
@@ -615,7 +615,7 @@ fn pivot_real() -> R {
         sys_exit(pivot_child() as u64);
     }
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     check(b"child", ws == 0, (ws >> 8) as i64)
 }
 
@@ -665,7 +665,7 @@ fn pivot_dot_dot() -> R {
         sys_exit(pivot_dot_dot_child() as u64);
     }
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     check(b"child", ws == 0, (ws >> 8) as i64)
 }
 
@@ -776,8 +776,8 @@ fn busy_cwd() -> R {
         return Err((b"mount", -1));
     }
     let (mut go, mut ready) = ([0i32; 2], [0i32; 2]);
-    sys_pipe2(go.as_mut_ptr(), 0);
-    sys_pipe2(ready.as_mut_ptr(), 0);
+    sys_pipe2(&mut go, 0);
+    sys_pipe2(&mut ready, 0);
     let pid = sys_fork();
     if pid == 0 {
         let mut b = [0u8; 1];
@@ -791,7 +791,7 @@ fn busy_cwd() -> R {
     let busy = sys_umount2(d, 0);
     sys_write(go[1] as u64, b"g");
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     for f in [go[0], go[1], ready[0], ready[1]] {
         sys_close(f as u64);
     }

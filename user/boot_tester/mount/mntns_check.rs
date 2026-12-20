@@ -68,7 +68,7 @@ fn in_child(f: fn() -> u8) -> R {
     }
     check(b"fork", pid > 0, pid)?;
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     check(b"child step", ws == 0, i64::from(ws >> 8))
 }
 
@@ -183,7 +183,7 @@ fn propagated_child() -> u8 {
         return 103;
     }
     let (mut ready, mut go) = ([0i32; 2], [0i32; 2]);
-    if sys_pipe(ready.as_mut_ptr()) != 0 || sys_pipe(go.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut ready) != 0 || sys_pipe(&mut go) != 0 {
         return 104;
     }
     let pid = sys_fork();
@@ -204,7 +204,7 @@ fn propagated_child() -> u8 {
     let bound = sys_mount(Some(c"/tmp/mt"), c"/tmp/mp/t", None, MS_BIND | MS_REC, 0);
     sys_write(go[1] as u64, b"g");
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     if bound != 0 {
         return 105;
     }
@@ -275,7 +275,7 @@ fn test_foreign_mount() {
     }
     sys_close(fd as u64);
     let mut status = 0i32;
-    sys_wait4(child, &mut status, 0, 0);
+    sys_wait4(child, Some(&mut status), 0, None);
     // The parent's mount is still there, with its file
     let still = sys_open(c"/tmp/mntns_a/marker", O_RDONLY, 0);
     if still >= 0 {
@@ -317,7 +317,7 @@ fn test_prio_net_raw() {
         sys_exit(if set_prio(s) == -1 { 0 } else { 3 });
     }
     let mut status = 0i32;
-    sys_wait4(child, &mut status, 0, 0);
+    sys_wait4(child, Some(&mut status), 0, None);
     if status == 0 {
         pass(b"SO_PRIORITY_NET_RAW");
     } else {
@@ -334,7 +334,7 @@ fn caps(low: u32) -> bool {
     let mut data = [CapUserData::default(); 2];
     data[0].effective = low;
     data[0].permitted = low;
-    sys_capset(&hdr, data.as_ptr()) == 0
+    sys_capset(&hdr, &data) == 0
 }
 
 /// setsockopt(SO_PRIORITY, 7)

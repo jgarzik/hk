@@ -242,7 +242,7 @@ fn test_netns_proc_net_dev() {
         sys_exit(if ok { 0 } else { 4 });
     }
     let mut status: i32 = 0;
-    sys_wait4(pid, &mut status, 0, 0);
+    sys_wait4(pid, Some(&mut status), 0, None);
     let code = (status >> 8) & 0xff;
     if status & 0x7f == 0 && code == 0 {
         pass(b"NETNS_PROC_NET_DEV");

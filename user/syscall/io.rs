@@ -205,7 +205,8 @@ pub fn sys_epoll_pwait2(
 }
 
 #[inline(always)]
-pub fn sys_pipe2(pipefd: *mut i32, flags: u32) -> i64 {
+pub fn sys_pipe2(pipefd: &mut [i32; 2], flags: u32) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_PIPE2, pipefd, flags) }
 }
 
@@ -243,19 +244,21 @@ pub fn sys_pselect6(
 }
 
 #[inline(always)]
-pub fn sys_sendfile(out_fd: i32, in_fd: i32, offset: *mut i64, count: usize) -> i64 {
+pub fn sys_sendfile(out_fd: i32, in_fd: i32, offset: Option<&mut i64>, count: usize) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_SENDFILE, out_fd, in_fd, offset, count) }
 }
 
 #[inline(always)]
 pub fn sys_splice(
     fd_in: i32,
-    off_in: *mut i64,
+    off_in: Option<&mut i64>,
     fd_out: i32,
-    off_out: *mut i64,
+    off_out: Option<&mut i64>,
     len: usize,
     flags: u32,
 ) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe { syscall!(SYS_SPLICE, fd_in, off_in, fd_out, off_out, len, flags) }
 }
 
@@ -281,12 +284,13 @@ pub fn sys_vmsplice_read(fd: i32, iov: &mut [IoOut<'_>], flags: u32) -> i64 {
 #[inline(always)]
 pub fn sys_copy_file_range(
     fd_in: i32,
-    off_in: *mut u64,
+    off_in: Option<&mut u64>,
     fd_out: i32,
-    off_out: *mut u64,
+    off_out: Option<&mut u64>,
     len: usize,
     flags: u32,
 ) -> i64 {
+    // SAFETY: live references to what the kernel reads and writes
     unsafe {
         syscall!(
             SYS_COPY_FILE_RANGE,

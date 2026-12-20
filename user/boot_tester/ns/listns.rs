@@ -241,7 +241,7 @@ fn uts_listed(id: u64) -> bool {
 /// while an fd to its namespace file is open, gone after
 fn active_child() -> u8 {
     let (mut up, mut down) = ([0i32; 2], [0i32; 2]);
-    if sys_pipe(up.as_mut_ptr()) != 0 || sys_pipe(down.as_mut_ptr()) != 0 {
+    if sys_pipe(&mut up) != 0 || sys_pipe(&mut down) != 0 {
         return 100;
     }
     let c = sys_fork();
@@ -272,7 +272,7 @@ fn active_child() -> u8 {
     // The child exits and is reaped: the fd alone holds it active
     sys_close(down[1] as u64);
     let mut ws = 0;
-    let reaped = sys_wait4(c, &mut ws, 0, 0) == c;
+    let reaped = sys_wait4(c, Some(&mut ws), 0, None) == c;
     let pinned = uts_listed(id);
     let same = fd_id(held) == id;
     sys_close(held as u64);

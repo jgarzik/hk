@@ -4,7 +4,6 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
-use core::ptr;
 use hk_syscall::{
     RLIM_INFINITY, RLIM_NLIMITS, RLIMIT_MEMLOCK, RLIMIT_NOFILE, RLIMIT_STACK, RLimit,
     sys_getrlimit, sys_prlimit64, sys_setrlimit,
@@ -199,7 +198,7 @@ fn test_prlimit64_get_only() {
     };
 
     // pid=0 means current process, new_rlim=NULL means get only
-    let ret = sys_prlimit64(0, RLIMIT_STACK, ptr::null(), &mut old_rlim);
+    let ret = sys_prlimit64(0, RLIMIT_STACK, None, Some(&mut old_rlim));
 
     if ret != 0 {
         fail_num(b"PRLIMIT64_GET:FAIL ret=", ret);
@@ -223,7 +222,7 @@ fn test_prlimit64_set_only() {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    sys_prlimit64(0, RLIMIT_MEMLOCK, ptr::null(), &mut old_rlim);
+    sys_prlimit64(0, RLIMIT_MEMLOCK, None, Some(&mut old_rlim));
 
     // Set new limits (lower soft by 1 if possible)
     let new_soft = if old_rlim.rlim_cur > 0 {
@@ -237,12 +236,12 @@ fn test_prlimit64_set_only() {
     };
 
     // Set only (old_rlim = NULL)
-    let ret = sys_prlimit64(0, RLIMIT_MEMLOCK, &new_rlim, ptr::null_mut());
+    let ret = sys_prlimit64(0, RLIMIT_MEMLOCK, Some(&new_rlim), None);
 
     if ret != 0 {
         fail_num(b"PRLIMIT64_SET:FAIL ret=", ret);
         // Restore
-        sys_prlimit64(0, RLIMIT_MEMLOCK, &old_rlim, ptr::null_mut());
+        sys_prlimit64(0, RLIMIT_MEMLOCK, Some(&old_rlim), None);
         return;
     }
 
@@ -251,11 +250,11 @@ fn test_prlimit64_set_only() {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    sys_prlimit64(0, RLIMIT_MEMLOCK, ptr::null(), &mut verify);
+    sys_prlimit64(0, RLIMIT_MEMLOCK, None, Some(&mut verify));
 
     if verify.rlim_cur == new_soft {
         // Restore
-        sys_prlimit64(0, RLIMIT_MEMLOCK, &old_rlim, ptr::null_mut());
+        sys_prlimit64(0, RLIMIT_MEMLOCK, Some(&old_rlim), None);
         pass(b"PRLIMIT64_SET");
     } else {
         fail_num(b"PRLIMIT64_SET:FAIL verify cur=", verify.rlim_cur as i64);
@@ -269,7 +268,7 @@ fn test_prlimit64_get_and_set() {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    sys_prlimit64(0, RLIMIT_NOFILE, ptr::null(), &mut orig_rlim);
+    sys_prlimit64(0, RLIMIT_NOFILE, None, Some(&mut orig_rlim));
 
     // Set new and get old atomically
     let new_soft = if orig_rlim.rlim_cur > 1 {
@@ -286,7 +285,7 @@ fn test_prlimit64_get_and_set() {
         rlim_max: 0,
     };
 
-    let ret = sys_prlimit64(0, RLIMIT_NOFILE, &new_rlim, &mut old_rlim);
+    let ret = sys_prlimit64(0, RLIMIT_NOFILE, Some(&new_rlim), Some(&mut old_rlim));
 
     if ret != 0 {
         fail_num(b"PRLIMIT64_BOTH:FAIL ret=", ret);
@@ -298,12 +297,12 @@ fn test_prlimit64_get_and_set() {
         print(b"PRLIMIT64_BOTH:FAIL old_cur mismatch");
         println(b"");
         // Restore
-        sys_prlimit64(0, RLIMIT_NOFILE, &orig_rlim, ptr::null_mut());
+        sys_prlimit64(0, RLIMIT_NOFILE, Some(&orig_rlim), None);
         return;
     }
 
     // Restore and verify
-    sys_prlimit64(0, RLIMIT_NOFILE, &orig_rlim, ptr::null_mut());
+    sys_prlimit64(0, RLIMIT_NOFILE, Some(&orig_rlim), None);
     pass(b"PRLIMIT64_BOTH");
 }
 
@@ -319,10 +318,10 @@ fn test_prlimit64_self_pid_zero() {
     };
 
     // Get with pid=0
-    let ret0 = sys_prlimit64(0, RLIMIT_NOFILE, ptr::null(), &mut rlim0);
+    let ret0 = sys_prlimit64(0, RLIMIT_NOFILE, None, Some(&mut rlim0));
 
     // Get with explicit pid=1 (our pid is 1 for init)
-    let ret1 = sys_prlimit64(1, RLIMIT_NOFILE, ptr::null(), &mut rlim1);
+    let ret1 = sys_prlimit64(1, RLIMIT_NOFILE, None, Some(&mut rlim1));
 
     if ret0 != 0 || ret1 != 0 {
         print(b"PRLIMIT64_SELF:FAIL ret0=");

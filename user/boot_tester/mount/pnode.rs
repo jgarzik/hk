@@ -73,7 +73,7 @@ fn unshare_userns() -> R {
         }
         check(b"fork", pid > 0, pid)?;
         let mut st: i32 = 0;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         let code = (st >> 8) & 0xff;
         check(b"slave copy", st & 0x7f == 0 && code == 0, code as i64)
     })();
@@ -432,7 +432,7 @@ fn unshare_unbindable() -> R {
             sys_exit(code);
         }
         let mut st = 0i32;
-        sys_wait4(pid, &mut st, 0, 0);
+        sys_wait4(pid, Some(&mut st), 0, None);
         check(b"child", st == 0, (st >> 8) as i64)
     })();
     sys_umount2(c"/tmp/puu_b", 0);
@@ -462,7 +462,7 @@ fn unshare_peer() -> R {
             sys_exit(code);
         }
         let mut ws = 0i32;
-        sys_wait4(pid, &mut ws, 0, 0);
+        sys_wait4(pid, Some(&mut ws), 0, None);
         check(b"child", ws == 0, (ws >> 8) as i64)?;
         check(b"seen here", mounted(c"/tmp/pn/c", d), -1)?;
         check(b"umount", sys_umount2(c"/tmp/pn/c", 0) == 0, -1)?;
@@ -601,8 +601,8 @@ fn propagate_from() -> R {
             -1,
         )?;
         let (mut ready, mut go) = ([0i32; 2], [0i32; 2]);
-        check(b"pipes", sys_pipe(ready.as_mut_ptr()) == 0, -1)?;
-        check(b"pipes", sys_pipe(go.as_mut_ptr()) == 0, -1)?;
+        check(b"pipes", sys_pipe(&mut ready) == 0, -1)?;
+        check(b"pipes", sys_pipe(&mut go) == 0, -1)?;
         let pid = sys_fork();
         if pid == 0 {
             let ok = sys_chroot(c"/tmp/pf/vis") == 0;
@@ -621,7 +621,7 @@ fn propagate_from() -> R {
         );
         sys_write(go[1] as u64, b"g");
         let mut ws = 0i32;
-        sys_wait4(pid, &mut ws, 0, 0);
+        sys_wait4(pid, Some(&mut ws), 0, None);
         for fd in [ready[0], ready[1], go[0], go[1]] {
             sys_close(fd as u64);
         }
@@ -666,6 +666,6 @@ fn pivot_shared() -> R {
         sys_exit(code);
     }
     let mut ws = 0i32;
-    sys_wait4(pid, &mut ws, 0, 0);
+    sys_wait4(pid, Some(&mut ws), 0, None);
     check(b"child", ws == 0, (ws >> 8) as i64)
 }

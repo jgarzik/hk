@@ -21,12 +21,13 @@
 
 use super::pidns::{child, first_fail, ns_child, outer, status};
 use crate::helpers::{msleep, println};
+use crate::process::pidns::ForkPipe;
 use crate::signal::signals::restorer_addr;
 use hk_syscall::{
     CLONE_NEWPID, CloneArgs, LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
     O_NONBLOCK, SA_RESTART, SA_RESTORER, SIGKILL, SIGTERM, sys_clone3, sys_close, sys_exit,
-    sys_fork, sys_getpid, sys_getppid, sys_kill, sys_pipe2, sys_read, sys_reboot_ret,
-    sys_rt_sigaction, sys_rt_sigpending, sys_unshare, sys_wait4, sys_write,
+    sys_fork, sys_getpid, sys_getppid, sys_kill, sys_read, sys_reboot_ret, sys_rt_sigaction,
+    sys_rt_sigpending, sys_unshare, sys_wait4, sys_write,
 };
 
 const SIGCHLD: u64 = 17;
@@ -60,7 +61,7 @@ fn reaper() -> i32 {
         let a = child(|| i32::from(child(orphan) != 3));
         let sa = status(a);
         let mut st = -1;
-        let w = sys_wait4(-1, &mut st, 0, 0);
+        let w = sys_wait4(-1, Some(&mut st), 0, None);
         first_fail(&[a == 2, sa == 0, w == 3, st == 0])
     })) as i32
 }
@@ -77,15 +78,14 @@ fn orphan() -> i32 {
 }
 
 /// X's pipe: [0] X reads (nonblocking), [1] the namespace holds
-static mut HOLD: [i32; 2] = [-1, -1];
+static HOLD: ForkPipe = ForkPipe::new();
 
 fn hold_fd(i: usize) -> u64 {
-    // SAFETY: written by X before its children exist
-    unsafe { core::ptr::read_volatile(&raw const HOLD)[i] as u64 }
+    HOLD.fd(i)
 }
 
 fn init_exit() -> i32 {
-    if sys_pipe2((&raw mut HOLD).cast::<i32>(), O_NONBLOCK) != 0 {
+    if HOLD.open(O_NONBLOCK) != 0 {
         return 20;
     }
     let y = ns_child(|| {
@@ -164,17 +164,15 @@ fn set_term(handled: bool) {
 }
 
 /// Y to X, X to Y
-static mut UP: [i32; 2] = [-1, -1];
-static mut DOWN: [i32; 2] = [-1, -1];
+static UP: ForkPipe = ForkPipe::new();
+static DOWN: ForkPipe = ForkPipe::new();
 
 fn up(i: usize) -> u64 {
-    // SAFETY: written by X before its child exists
-    unsafe { core::ptr::read_volatile(&raw const UP)[i] as u64 }
+    UP.fd(i)
 }
 
 fn down(i: usize) -> u64 {
-    // SAFETY: as above
-    unsafe { core::ptr::read_volatile(&raw const DOWN)[i] as u64 }
+    DOWN.fd(i)
 }
 
 /// Y: signals from inside, then from X
@@ -206,9 +204,7 @@ fn signalled_init() -> i32 {
 }
 
 fn init_signal() -> i32 {
-    if sys_pipe2((&raw mut UP).cast::<i32>(), 0) != 0
-        || sys_pipe2((&raw mut DOWN).cast::<i32>(), 0) != 0
-    {
+    if UP.open(0) != 0 || DOWN.open(0) != 0 {
         return 20;
     }
     let y = ns_child(signalled_init);
@@ -249,11 +245,10 @@ fn clone_tid(flags: u64, nr: i32) -> i64 {
 }
 
 /// X's pipe, held by the namespace's init until X writes
-static mut GATE: [i32; 2] = [-1, -1];
+static GATE: ForkPipe = ForkPipe::new();
 
 fn gate(i: usize) -> u64 {
-    // SAFETY: written by X before its children exist
-    unsafe { core::ptr::read_volatile(&raw const GATE)[i] as u64 }
+    GATE.fd(i)
 }
 
 fn set_tid_1() -> i32 {
@@ -265,7 +260,7 @@ fn set_tid_1() -> i32 {
         status(two);
     }
     // After unshare, the namespace has no init until its first child
-    if sys_unshare(CLONE_NEWPID) != 0 || sys_pipe2((&raw mut GATE).cast::<i32>(), 0) != 0 {
+    if sys_unshare(CLONE_NEWPID) != 0 || GATE.open(0) != 0 {
         return 20;
     }
     let early = clone_tid(0, 3);

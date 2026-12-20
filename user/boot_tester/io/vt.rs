@@ -405,7 +405,7 @@ fn sleep_ms(ms: i64) {
         tv_sec: ms / 1000,
         tv_nsec: (ms % 1000) * 1_000_000,
     };
-    let _ = sys_nanosleep(&raw const ts, core::ptr::null_mut());
+    let _ = sys_nanosleep(&ts, None);
 }
 
 #[repr(C)]
@@ -655,7 +655,7 @@ fn read_tty_resp(fd: i64, dst: &mut [u8]) -> usize {
                 break;
             }
         } else {
-            let _ = sys_nanosleep(&raw const ts, core::ptr::null_mut());
+            let _ = sys_nanosleep(&ts, None);
         }
     }
     got
@@ -925,7 +925,7 @@ fn test_vt_switch() -> R {
             }
         }
         let mut wst: i32 = 0;
-        let _ = sys_wait4(pid, &mut wst, 0, 0);
+        let _ = sys_wait4(pid, Some(&mut wst), 0, None);
         check(
             b"sw_waitevent",
             r == 0 && ev.event == VT_EVENT_SWITCH && ev.oldev == 3 && ev.newev == 4,
@@ -1089,7 +1089,7 @@ fn test_vt_switch() -> R {
             sys_exit(0);
         }
         let mut cwst: i32 = 0;
-        let _ = sys_wait4(cpid, &mut cwst, 0, 0);
+        let _ = sys_wait4(cpid, Some(&mut cwst), 0, None);
         // Switching to tty2 triggers acqsig to dead pid -> kernel resets tty2 to VT_AUTO + KD_TEXT
         let r = sys_ioctl(fd0 as i32, VT_ACTIVATE, 2);
         check(b"sw_dead_act2", r == 0, r)?;
@@ -1978,7 +1978,7 @@ fn test_virtio_gpu() -> R {
                         tv_sec: 0,
                         tv_nsec: 10_000_000,
                     };
-                    let _ = sys_nanosleep(&ts, core::ptr::null_mut());
+                    let _ = sys_nanosleep(&ts, None);
                 }
                 check(b"vgpu_kd_text_restores_scanout", restored, 0)?;
 

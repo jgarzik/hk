@@ -83,7 +83,7 @@ fn chk(name: &[u8], why: &[u8], got: i64, want: i64) -> u64 {
 
 fn wait_ok(name: &[u8], pid: i64) {
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     print(name);
     if st == 0 {
         println(b":OK");
@@ -394,31 +394,26 @@ fn t_utimes(n: &[u8]) -> u64 {
     f += chk(
         n,
         b"explicit",
-        sys_utimensat(AT_FDCWD, Some(rw), set.as_ptr(), 0),
+        sys_utimensat(AT_FDCWD, Some(rw), Some(&set), 0),
         EPERM,
     );
-    f += chk(
-        n,
-        b"null rw",
-        sys_utimensat(AT_FDCWD, Some(rw), core::ptr::null(), 0),
-        0,
-    );
+    f += chk(n, b"null rw", sys_utimensat(AT_FDCWD, Some(rw), None, 0), 0);
     f += chk(
         n,
         b"now rw",
-        sys_utimensat(AT_FDCWD, Some(rw), now.as_ptr(), 0),
+        sys_utimensat(AT_FDCWD, Some(rw), Some(&now), 0),
         0,
     );
     f += chk(
         n,
         b"null ro",
-        sys_utimensat(AT_FDCWD, Some(ro), core::ptr::null(), 0),
+        sys_utimensat(AT_FDCWD, Some(ro), None, 0),
         EACCES,
     );
     f += chk(
         n,
         b"omit",
-        sys_utimensat(AT_FDCWD, Some(ro), omit.as_ptr(), 0),
+        sys_utimensat(AT_FDCWD, Some(ro), Some(&omit), 0),
         0,
     );
     f

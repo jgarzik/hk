@@ -42,7 +42,7 @@ fn kcmp_pidfd_perm() {
     const KCMP_FILE: i32 = 0;
     const KCMP_VM: i32 = 1;
     let mut p = [0i32; 2];
-    sys_pipe2(p.as_mut_ptr(), 0);
+    sys_pipe2(&mut p, 0);
     // A root process that waits
     let target = sys_fork();
     if target == 0 {
@@ -76,11 +76,11 @@ fn kcmp_pidfd_perm() {
         });
     }
     let mut st = 0i32;
-    sys_wait4(prober, &mut st, 0, 0);
+    sys_wait4(prober, Some(&mut st), 0, None);
     sys_close(p[1] as u64);
     sys_close(p[0] as u64);
     let mut t = 0i32;
-    sys_wait4(target, &mut t, 0, 0);
+    sys_wait4(target, Some(&mut t), 0, None);
     print(b"KCMP_PIDFD_GETFD_PERM");
     if st == 0 {
         println(b":OK");
@@ -147,7 +147,7 @@ fn in_prober(f: fn(u64) -> u64, arg: u64) -> i32 {
         sys_exit(f(arg));
     }
     let mut st = 0;
-    sys_wait4(pid, &mut st, 0, 0);
+    sys_wait4(pid, Some(&mut st), 0, None);
     st
 }
 
@@ -155,7 +155,7 @@ fn in_prober(f: fn(u64) -> u64, arg: u64) -> i32 {
 /// `dumpable` and blocks; it is ready when this returns
 fn target(uid: u32, dumpable: u64) -> i64 {
     let mut ready = [0i32; 2];
-    sys_pipe2(ready.as_mut_ptr(), 0);
+    sys_pipe2(&mut ready, 0);
     let pid = sys_fork();
     if pid == 0 {
         drop_to(uid);

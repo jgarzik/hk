@@ -71,7 +71,7 @@ fn iopoll_exit(d: &BlkDev) -> R {
     let mut st = 0;
     // Up to 5 s for it to be reaped
     for _ in 0..500 {
-        let w = sys_wait4(pid, &mut st, 1, 0); // WNOHANG
+        let w = sys_wait4(pid, Some(&mut st), 1, None); // WNOHANG
         if w == pid {
             return check(b"child status", st >> 8 == 0, i64::from(st >> 8));
         }

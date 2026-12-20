@@ -71,7 +71,7 @@ fn round() -> i64 {
     let t0 = now_ms();
     let mut st = 0i32;
     loop {
-        let w = sys_wait4(pid, &mut st, WNOHANG, 0);
+        let w = sys_wait4(pid, Some(&mut st), WNOHANG, None);
         if w == pid {
             break;
         }
@@ -87,7 +87,7 @@ fn round() -> i64 {
             tv_sec: 0,
             tv_nsec: 10_000_000,
         };
-        sys_nanosleep(&ts, core::ptr::null_mut());
+        sys_nanosleep(&ts, None);
     }
     if st != 0 { 4 } else { 0 }
 }
