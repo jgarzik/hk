@@ -220,8 +220,9 @@ pub trait ProtoOps: Send + Sync {
     }
 }
 
-/// Inode private data: the protocol socket (Linux SOCKET_I)
-struct SockInode(Arc<dyn ProtoOps>);
+/// Inode private data: the protocol socket (Linux SOCKET_I), once it
+/// has one (Linux sock->sk is NULL until sock_graft)
+struct SockInode(spin::Once<Arc<dyn ProtoOps>>);
 
 impl AsAny for SockInode {
     fn as_any(&self) -> &dyn Any {
@@ -269,49 +270,71 @@ pub fn sock_of(file: &File) -> Option<Arc<dyn ProtoOps>> {
 
 fn inode_sock(inode: &Inode) -> Option<Arc<dyn ProtoOps>> {
     let p = inode.get_private()?;
-    Some(p.as_any().downcast_ref::<SockInode>()?.0.clone())
+    p.as_any().downcast_ref::<SockInode>()?.0.get().cloned()
+}
+
+/// A new sockfs file without a protocol socket yet (Linux sock_alloc,
+/// sock_alloc_file); dropped so, it releases nothing
+pub struct NewSock {
+    file: FileRef,
+    inode: InodeRef,
+    /// The file's owner, shared with the socket for SIGURG (Linux
+    /// sk_send_sigurg reaches it through sk->sk_socket->file)
+    fown: Arc<crate::io::fasync::FOwner>,
+}
+
+impl NewSock {
+    pub fn alloc(nonblock: bool) -> Result<Self, KernelError> {
+        let cred = crate::task::current_cred();
+        let inode = Inode::alloc(Inode::new(
+            crate::fs::anon_inodes::get_next_ino(),
+            InodeMode::socket(SOCK_MODE),
+            cred.fsuid,
+            cred.fsgid,
+            0,
+            crate::time::TIMEKEEPER.current_time(),
+            Some(&crate::fs::pseudo::SOCKFS.sb()?),
+            &SockInodeOps,
+        ))?;
+        let fown = try_arc(crate::io::fasync::FOwner::default())?;
+        inode.set_private(try_arc(SockInode(spin::Once::new()))?);
+        // On sockfs (Linux sock_alloc_file: alloc_file_pseudo, dname
+        // "socket:[ino]")
+        let path = crate::fs::pseudo::SOCKFS.path("", inode.clone())?;
+        let (mnt, dentry) = path.into_parts();
+        let mut flags = fflags::O_RDWR;
+        if nonblock {
+            flags |= fflags::O_NONBLOCK;
+        }
+        let file = File::try_alloc(dentry, Some(mnt), flags, &SOCK_FOPS)?;
+        file.f_owner.call_once(|| fown.clone());
+        Ok(Self { file, inode, fown })
+    }
+
+    /// Tie `sock` to the file, whose last close releases it (Linux
+    /// sock_graft)
+    pub fn graft(self, sock: Arc<dyn ProtoOps>) -> FileRef {
+        sock.sk().ino.store(self.inode.ino, Ordering::Release);
+        sock.sk().fown.call_once(|| self.fown);
+        if let Some(p) = self.inode.get_private()
+            && let Some(i) = p.as_any().downcast_ref::<SockInode>()
+        {
+            i.0.call_once(|| sock);
+        }
+        self.file
+    }
 }
 
 /// Wrap a protocol socket in a new sockfs file (Linux sock_alloc_file:
 /// on failure the socket is released)
 pub fn sock_alloc_file(sock: Arc<dyn ProtoOps>, nonblock: bool) -> Result<FileRef, KernelError> {
-    let r = sock_file(sock.clone(), nonblock);
-    if r.is_err() {
-        sock.release();
+    match NewSock::alloc(nonblock) {
+        Ok(n) => Ok(n.graft(sock)),
+        Err(e) => {
+            sock.release();
+            Err(e)
+        }
     }
-    r
-}
-
-fn sock_file(sock: Arc<dyn ProtoOps>, nonblock: bool) -> Result<FileRef, KernelError> {
-    let ino = crate::fs::anon_inodes::get_next_ino();
-    sock.sk().ino.store(ino, Ordering::Release);
-    let cred = &sock.sk().cred;
-    let now = crate::time::TIMEKEEPER.current_time();
-    let inode = Inode::alloc(Inode::new(
-        ino,
-        InodeMode::socket(SOCK_MODE),
-        cred.fsuid,
-        cred.fsgid,
-        0,
-        now,
-        Some(&crate::fs::pseudo::SOCKFS.sb()?),
-        &SockInodeOps,
-    ))?;
-    // The file's owner, shared with the socket for SIGURG (Linux
-    // sk_send_sigurg reaches it through sk->sk_socket->file)
-    let fown = try_arc(crate::io::fasync::FOwner::default())?;
-    sock.sk().fown.call_once(|| fown.clone());
-    inode.set_private(try_arc(SockInode(sock))?);
-    // On sockfs (Linux sock_alloc_file: alloc_file_pseudo, dname
-    // "socket:[ino]")
-    let (mnt, dentry) = crate::fs::pseudo::SOCKFS.path("", inode)?.into_parts();
-    let mut flags = fflags::O_RDWR;
-    if nonblock {
-        flags |= fflags::O_NONBLOCK;
-    }
-    let f = File::try_alloc(dentry, Some(mnt), flags, &SOCK_FOPS)?;
-    f.f_owner.call_once(|| fown);
-    Ok(f)
 }
 
 /// Create a protocol socket (Linux __sock_create)

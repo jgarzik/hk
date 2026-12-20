@@ -240,12 +240,6 @@ Routing:
   or inner headers too with fib_multipath_hash_policy (hk has neither
   sysctl).
 
-Sockets and poll:
-- accept() at the system's file limit (ENFILE), or without memory for
-  the file, drops the connection (`syscall.rs sys_accept4`: Linux
-  do_accept allocates the file before it takes a connection; hk's
-  `sock_alloc_file` wants the socket).
-
 TCP (`net/tcp/`):
 - A segment or window probe that the device queue drops is not noticed:
   Linux tcp_transmit_skb reduces cwnd (tcp_enter_cwr), and the
@@ -259,6 +253,11 @@ Netlink (`net/netlink/`):
 - A new link is announced before and after its flags. A veth whose peer
   is asked to be up is created (Linux: ENOTCONN, the peer being opened
   before the pair is tied, `create_veth`).
+
+Files (`fs/file.rs`):
+- fs.file-max is kept and shown only: hk does not count its open files,
+  so nothing fails with ENFILE (Linux alloc_empty_file, for callers
+  without CAP_SYS_ADMIN), and /proc/sys/fs/file-nr is missing.
 
 Sockets (`net/socket.rs`, `net/sock.rs`):
 - fchown of a socket does not change the uid its routes are looked up

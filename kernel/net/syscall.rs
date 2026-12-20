@@ -17,8 +17,8 @@ use crate::net::msg::{
     MSG_WAITFORONE, MsgHdr, RecvMsg, SendMsg, Src, UserMsgHdr, addr_in, addr_out,
 };
 use crate::net::socket::{
-    OptIn, ProtoOps, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_TYPE_MASK, SOL_SOCKET, file_nb, put_opt,
-    sock_alloc_file, sock_create, sock_getsockopt, sock_of, sock_sendmsg, sock_setsockopt,
+    NewSock, OptIn, ProtoOps, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_TYPE_MASK, SOL_SOCKET, file_nb,
+    put_opt, sock_alloc_file, sock_create, sock_getsockopt, sock_of, sock_sendmsg, sock_setsockopt,
 };
 use crate::time::time_syscall::LinuxTimespec;
 use crate::uaccess::{UserPtr, copy_to_user};
@@ -141,7 +141,8 @@ pub fn sys_accept(fd: i32, addr: UserPtr<u8>, lenp: UserPtr<u32>) -> KernelResul
 }
 
 /// accept4(fd, addr, addrlen, flags) (Linux __sys_accept4_file: the
-/// descriptor first, so the limit costs no connection; do_accept: a
+/// descriptor first, so the limit costs no connection; do_accept: the
+/// file next, so neither does a lack of memory for it; a
 /// fault copying the peer address drops the new connection and returns
 /// EFAULT)
 pub fn sys_accept4(
@@ -154,11 +155,13 @@ pub fn sys_accept4(
     let (file, s) = sockfd(fd)?;
     let nb = file_nb(&file, 0) & MSG_DONTWAIT != 0;
     let newfd = crate::fs::io::get_unused_fd_flags(fd_flags(cloexec))?;
+    let newsock = NewSock::alloc(nb_new)?;
     let child = s.accept(nb)?;
-    let peer = child.getname(true);
-    let newfile = sock_alloc_file(child, nb_new)?;
+    let newfile = newsock.graft(child.clone());
     if !addr.is_null() {
-        let a = peer.map_err(|_| KernelError::ConnectionAborted)?;
+        let a = child
+            .getname(true)
+            .map_err(|_| KernelError::ConnectionAborted)?;
         addr_out(addr, lenp, &a)?;
     }
     Ok(newfd.install(newfile))
