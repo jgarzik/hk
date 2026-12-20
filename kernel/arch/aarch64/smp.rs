@@ -1,7 +1,6 @@
 //! AArch64 SMP initialization
 //!
 //! Uses PSCI CPU_ON to bring up Application Processors.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -67,6 +66,7 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
 
     // Get BSP kernel stack (from current SP, rounded to stack top)
     let bsp_stack: u64;
+    // SAFETY: reading `sp` has no side effects.
     unsafe {
         core::arch::asm!("mov {}, sp", out(reg) bsp_stack);
     }
@@ -189,6 +189,7 @@ fn set_overflow_stack(cpu: u32, s: crate::mm::vmstack::VmStack) {
 fn wait_for_ap(timeout_ms: u32) -> bool {
     // Read counter frequency directly from CNTFRQ_EL0
     let freq: u64;
+    // SAFETY: `cntfrq_el0` is a read-only architectural timer frequency register.
     unsafe {
         core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq);
     }
@@ -199,6 +200,7 @@ fn wait_for_ap(timeout_ms: u32) -> bool {
 
     // Read starting counter value
     let start: u64;
+    // SAFETY: `cntpct_el0` is a read-only physical counter register.
     unsafe {
         core::arch::asm!("mrs {}, cntpct_el0", out(reg) start);
     }
@@ -211,6 +213,7 @@ fn wait_for_ap(timeout_ms: u32) -> bool {
 
         // Check for timeout
         let now: u64;
+        // SAFETY: `cntpct_el0` is a read-only physical counter register.
         unsafe {
             core::arch::asm!("mrs {}, cntpct_el0", out(reg) now);
         }
@@ -219,6 +222,7 @@ fn wait_for_ap(timeout_ms: u32) -> bool {
         }
 
         // Wait for event (AP sends SEV after setting AP_READY)
+        // SAFETY: `wfe` suspends the core until an event or interrupt arrives.
         unsafe {
             core::arch::asm!("wfe", options(nostack));
         }
@@ -237,6 +241,8 @@ pub fn enable_ap_scheduling() {
 extern "C" fn ap_rust_entry(boot_data_phys: u64) -> ! {
     // Off the boot identity map; the boot data is in the image
     super::kmap::drop_idmap();
+    // SAFETY: `boot_data_phys` is the physical address of this AP's static
+    // `AP_BOOT_DATA` slot populated by the BSP before `psci_cpu_on`.
     let boot_data = unsafe { &*(super::kmap::kimage_va(boot_data_phys) as *const ApBootData) };
 
     // Initialize per-CPU data
@@ -258,6 +264,7 @@ extern "C" fn ap_rust_entry(boot_data_phys: u64) -> ! {
     // Signal ready to BSP
     AP_READY.store(1, Ordering::SeqCst);
     // Ensure the store is visible to other CPUs
+    // SAFETY: `dsb sy; sev` orders the ready store and wakes the BSP from `wfe`.
     unsafe {
         core::arch::asm!("dsb sy", "sev", options(nostack));
     }
@@ -289,6 +296,7 @@ fn ap_idle_loop() -> ! {
         crate::task::percpu::try_schedule();
 
         // Wait for next interrupt
+        // SAFETY: `wfi` halts this AP until the next interrupt arrives.
         unsafe {
             core::arch::asm!("wfi", options(nostack));
         }

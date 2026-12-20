@@ -6,7 +6,6 @@
 //! ARM requires explicit cache maintenance:
 //! - Before DMA from device (FromDevice): Invalidate cache so CPU reads fresh data
 //! - Before DMA to device (ToDevice): Clean cache so device sees CPU writes
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use core::arch::asm;
 
@@ -23,6 +22,8 @@ const CACHE_LINE_SIZE: usize = 64;
 /// Uses DC CVAC (Clean by Virtual Address to Point of Coherency).
 #[inline(always)]
 fn dc_cvac(addr: u64) {
+    // SAFETY: `dc cvac` cleans the cache line covering `addr` to the Point of
+    // Coherency without modifying architectural memory state.
     unsafe {
         asm!(
             "dc cvac, {0}",
@@ -42,6 +43,8 @@ fn dc_cvac(addr: u64) {
 /// For safety, we use CIVAC (Clean and Invalidate) which handles dirty lines.
 #[inline(always)]
 fn dc_civac(addr: u64) {
+    // SAFETY: `dc civac` cleans and invalidates the cache line covering `addr`
+    // to the Point of Coherency; caller ensures `addr` is mapped.
     unsafe {
         asm!(
             "dc civac, {0}",
@@ -56,6 +59,7 @@ fn dc_civac(addr: u64) {
 /// Ensures all cache maintenance operations complete before continuing.
 #[inline(always)]
 fn dsb_sy() {
+    // SAFETY: `dsb sy` is an architectural full-system data barrier.
     unsafe {
         asm!("dsb sy", options(nostack, preserves_flags));
     }

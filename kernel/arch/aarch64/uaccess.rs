@@ -3,7 +3,6 @@
 //! Provides safe user-space memory access with PAN (Privileged Access Never)
 //! protection. On ARMv8.1+, PAN prevents kernel from accidentally accessing
 //! user memory without explicit permission.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -101,12 +100,16 @@ impl UaccessArch for Aarch64Uaccess {
     /// Fault-tolerant copy; returns the number of bytes NOT copied
     #[inline(always)]
     unsafe fn copy_user_raw(dst: *mut u8, src: *const u8, len: usize) -> usize {
+        // SAFETY: caller upholds `UaccessArch::copy_user_raw` (user-side
+        // pointer validated, kernel-side valid for `len` bytes, PAN cleared).
         unsafe { hk_copy_user(dst, src, len) }
     }
 
     /// LL/SC on the user word (Linux futex_atomic_cmpxchg_inatomic)
     #[inline(always)]
     unsafe fn cmpxchg_user_raw(uaddr: *mut u32, old: u32, new: u32, cur: *mut u32) -> i32 {
+        // SAFETY: caller upholds `UaccessArch::cmpxchg_user_raw` (`uaddr`
+        // validated and 4-byte aligned, `cur` valid writable `u32`, PAN cleared).
         unsafe { hk_cmpxchg_user(uaddr, old, new, cur) }
     }
 

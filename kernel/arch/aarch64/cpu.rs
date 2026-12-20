@@ -2,7 +2,6 @@
 //!
 //! Handles early CPU setup including exception level detection,
 //! feature verification, and basic CPU configuration.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use core::arch::asm;
 
@@ -20,6 +19,7 @@ pub enum ExceptionLevel {
 /// Read the current exception level
 pub fn current_el() -> ExceptionLevel {
     let el: u64;
+    // SAFETY: reading `CurrentEL` is always valid at EL1+.
     unsafe {
         asm!("mrs {}, CurrentEL", out(reg) el);
     }
@@ -49,6 +49,7 @@ pub fn read_midr() -> u64 {
 /// Returns the CPU's affinity values used to identify it in SMP systems.
 fn read_mpidr() -> u64 {
     let mpidr: u64;
+    // SAFETY: reading `mpidr_el1` is always valid at EL1.
     unsafe {
         asm!("mrs {}, mpidr_el1", out(reg) mpidr);
     }
@@ -75,6 +76,8 @@ pub fn init() {
 
     // Enable floating point and SIMD (NEON)
     // CPACR_EL1.FPEN = 0b11 (bits [21:20])
+    // SAFETY: kernel runs at EL1 during early CPU init; enabling FPEN unlocks
+    // FP/SIMD access and `isb` synchronizes the register write.
     unsafe {
         let mut cpacr: u64;
         asm!("mrs {}, cpacr_el1", out(reg) cpacr);
@@ -93,6 +96,7 @@ pub fn init() {
 /// Halt the CPU until an interrupt arrives
 #[inline]
 pub fn halt() {
+    // SAFETY: `wfi` halts the core until an interrupt arrives.
     unsafe {
         asm!("wfi", options(nostack));
     }
@@ -101,6 +105,8 @@ pub fn halt() {
 /// Enable interrupts (clear DAIF.I bit)
 #[inline]
 pub fn enable_interrupts() {
+    // SAFETY: clearing `DAIF.I` enables IRQs at EL1; no `nomem` acts as a
+    // compiler barrier.
     unsafe {
         asm!("msr daifclr, #2", options(nostack));
     }
@@ -109,6 +115,8 @@ pub fn enable_interrupts() {
 /// Disable interrupts (set DAIF.I bit)
 #[inline]
 pub fn disable_interrupts() {
+    // SAFETY: setting `DAIF.I` masks IRQs at EL1; no `nomem` acts as a
+    // compiler barrier.
     unsafe {
         asm!("msr daifset, #2", options(nostack));
     }
@@ -128,6 +136,7 @@ pub fn elf_hwcap() -> u64 {
     const CRC32: u64 = 1 << 7;
     const ATOMICS: u64 = 1 << 8;
     let isar0: u64;
+    // SAFETY: reading `id_aa64isar0_el1` is a pure feature-register read at EL1.
     unsafe {
         core::arch::asm!("mrs {}, id_aa64isar0_el1", out(reg) isar0, options(nomem, nostack))
     };

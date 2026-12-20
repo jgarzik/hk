@@ -8,7 +8,6 @@
 //! - CNTP_CTL_EL0: Physical timer control
 //! - CNTP_TVAL_EL0: Physical timer value (countdown)
 //! - CNTP_CVAL_EL0: Physical timer compare value (absolute)
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use crate::printkln;
 use core::arch::asm;
@@ -27,6 +26,7 @@ static TICKS_PER_MS: AtomicU64 = AtomicU64::new(0);
 #[inline]
 pub fn read_frequency() -> u64 {
     let freq: u64;
+    // SAFETY: `cntfrq_el0` is a read-only architectural timer frequency register.
     unsafe {
         asm!(
             "mrs {}, cntfrq_el0",
@@ -40,6 +40,7 @@ pub fn read_frequency() -> u64 {
 /// Write CNTP_CTL_EL0
 #[inline]
 fn write_ctl(val: u64) {
+    // SAFETY: `cntp_ctl_el0` controls this CPU's EL1 physical generic timer.
     unsafe {
         asm!(
             "msr cntp_ctl_el0, {}",
@@ -52,6 +53,7 @@ fn write_ctl(val: u64) {
 /// Write CNTP_TVAL_EL0 (countdown timer value)
 #[inline]
 fn write_tval(val: u64) {
+    // SAFETY: `cntp_tval_el0` programs this CPU's physical timer countdown.
     unsafe {
         asm!(
             "msr cntp_tval_el0, {}",
@@ -65,6 +67,7 @@ fn write_tval(val: u64) {
 #[inline]
 fn read_cntpct() -> u64 {
     let v: u64;
+    // SAFETY: `isb` + reading `cntpct_el0` is a pure physical counter read.
     unsafe {
         asm!(
             "isb",
@@ -79,6 +82,7 @@ fn read_cntpct() -> u64 {
 /// Write CNTP_CVAL_EL0 (absolute compare value)
 #[inline]
 fn write_cval(val: u64) {
+    // SAFETY: `cntp_cval_el0` sets this CPU's physical timer compare value.
     unsafe {
         asm!(
             "msr cntp_cval_el0, {}",

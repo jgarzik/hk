@@ -2,7 +2,6 @@
 //!
 //! This module provides per-CPU data storage accessed via the TPIDR_EL1 register.
 //! Each CPU has its own `PerCpu` structure containing CPU-local state.
-#![expect(clippy::undocumented_unsafe_blocks)] // TODO(unsafe): SAFETY comments (doc/UNSAFE.md)
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -158,6 +157,7 @@ unsafe fn set_tpidr_el1(addr: u64) {
 #[inline]
 pub fn read_tpidr_el1() -> u64 {
     let val: u64;
+    // SAFETY: reading `tpidr_el1` is a pure per-CPU register read at EL1.
     unsafe {
         asm!(
             "mrs {}, tpidr_el1",
@@ -171,6 +171,7 @@ pub fn read_tpidr_el1() -> u64 {
 /// Set the TPIDR_EL0 register (user TLS pointer)
 #[inline]
 pub fn write_tpidr_el0(value: u64) {
+    // SAFETY: `tpidr_el0` holds the current task's user-space TLS pointer.
     unsafe {
         asm!(
             "msr tpidr_el0, {}",
@@ -197,6 +198,7 @@ pub fn write_user_gsbase(_addr: u64) {}
 #[inline]
 pub fn read_tpidr_el0() -> u64 {
     let val: u64;
+    // SAFETY: reading `tpidr_el0` is a pure register read at EL1.
     unsafe {
         asm!(
             "mrs {}, tpidr_el0",
