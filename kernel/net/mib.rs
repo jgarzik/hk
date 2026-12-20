@@ -40,7 +40,8 @@ impl<const N: usize> Mib<N> {
         let n = crate::cpu::nr_possible() as usize;
         let mut v = crate::util::kmem::KVec::<Part<N>>::try_with_capacity(n)?.into_vec();
         // SAFETY: `Part<N>` wraps `[AtomicU64; N]`, whose all-zero bytes are
-        // a valid `AtomicU64::new(0)` representation, and `v` has capacity >= n.
+        // a valid `AtomicU64::new(0)` representation, and `v` has capacity
+        // >= `n`.
         unsafe {
             core::ptr::write_bytes(v.as_mut_ptr(), 0, n);
             v.set_len(n);

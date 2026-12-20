@@ -22,8 +22,8 @@
 //! user-to-user unicast waits for room or fails with EAGAIN. Dumps are
 //! resumable (Linux netlink_dump): a `DumpCb` fills NLM_F_MULTI parts,
 //! the first at request time, later ones as recvmsg drains the queue to
-//! half of rcvbuf; NLMSG_DONE ends it. A part takes less than a page, or as much
-//! as the largest buffer the socket was read with (up to 32 KiB). A
+//! half of rcvbuf; NLMSG_DONE ends it. A part takes less than a page, or as
+//! much as the largest buffer the socket was read with (up to 32 KiB). A
 //! cursor is the key of the next object, so that entries removed or
 //! added meanwhile neither hide nor repeat others; where the table
 //! counts its changes, a part after one carries NLM_F_DUMP_INTR. A
