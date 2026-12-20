@@ -363,8 +363,13 @@ impl<T, B: InstanceLock> InstanceCell<T, B> {
     pub fn borrow<'a>(&'a self, g: &'a InstanceGuard<'_, B>) -> InstanceRef<'a, T> {
         use core::sync::atomic::Ordering;
         self.check(g);
-        let n = self.borrow.fetch_add(1, Ordering::Acquire);
-        assert!(n >= 0, "InstanceCell: borrowed mutably");
+        let ok = self
+            .borrow
+            .try_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+                (0..isize::MAX).contains(&n).then_some(n + 1)
+            })
+            .is_ok();
+        assert!(ok, "InstanceCell: borrowed mutably");
         // INVARIANT: counted as one more shared borrow, made under the
         // owner's lock (`g`, borrowed for 'a)
         InstanceRef {
@@ -397,20 +402,34 @@ impl<T, B: InstanceLock> InstanceCell<T, B> {
 
     /// Hand the cell to instance `new`, under the current owner's guard
     /// (any guard while it has none); panics for another instance's
-    /// guard
+    /// guard or if two threads race to claim an unowned cell
     pub fn set_owner(&self, g: &mut InstanceGuard<'_, B>, new: &B) {
         use core::sync::atomic::Ordering;
         let o = self.owner.load(Ordering::Acquire);
+        let new_ptr = core::ptr::from_ref(new).cast_mut();
+        if o.is_null() {
+            debug_assert_eq!(self.borrow.load(Ordering::Relaxed), 0);
+            let claimed = self
+                .owner
+                .compare_exchange(
+                    core::ptr::null_mut(),
+                    new_ptr,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                )
+                .is_ok();
+            assert!(claimed, "InstanceCell: raced claiming unowned cell");
+            return;
+        }
         assert!(
-            o.is_null() || core::ptr::eq(o, g.owner()),
+            core::ptr::eq(o, g.owner()),
             "InstanceCell: not the owner's lock"
         );
         // INVARIANT: the old owner's guard is borrowed mutably, so no
         // borrow made under it is live, and no other thread holds that
         // lock
         debug_assert_eq!(self.borrow.load(Ordering::Relaxed), 0);
-        self.owner
-            .store(core::ptr::from_ref(new).cast_mut(), Ordering::Release);
+        self.owner.store(new_ptr, Ordering::Release);
     }
 
     /// The data, writable, through exclusive access to the cell (the
@@ -647,6 +666,26 @@ mod tests {
         a.set_owner(&mut gx, &x);
         let _r = a.borrow(&gx);
         let _w = a.borrow_mut(&gx);
+    }
+
+    #[test]
+    fn instance_cell_borrow_while_mut_preserves_exclusive_state() {
+        extern crate std;
+        let x = inst();
+        let a = InstanceCell::<u32, Inst>::new(1);
+        let mut gx = InstanceGuard::lock(&x);
+        a.set_owner(&mut gx, &x);
+        let _w = a.borrow_mut(&gx);
+        // Panicking shared borrow must NOT corrupt borrow count from -1 to 0
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = a.borrow(&gx);
+        }));
+        assert!(r.is_err());
+        // A second mutable borrow must still panic instead of aliasing `_w`
+        let r2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = a.borrow_mut(&gx);
+        }));
+        assert!(r2.is_err());
     }
 
     #[test]
