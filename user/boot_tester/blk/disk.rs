@@ -109,9 +109,8 @@ fn cache(p3: &BlkDev) {
     let p = vm.mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, b, OFF);
     let mut ok = w == 8 && p > 0;
     if p > 0 {
-        let m = unsafe { core::slice::from_raw_parts_mut(p as *mut u8, 4096) };
-        ok &= &m[..8] == b"coherent";
-        m[100..104].copy_from_slice(b"mmap");
+        ok &= vm.is(p as u64, b"coherent");
+        vm.write(p as u64 + 100, b"mmap");
         vm.munmap(p as u64, 4096);
     }
     let mut got = [0u8; 4];
@@ -142,7 +141,7 @@ fn names(d: &Disk) {
             .iter()
             .enumerate()
             .all(|(i, p)| p.major == d.whole.major && p.minor == d.whole.minor + 1 + i as u32);
-    verdict(b"BLK_PARTITIONS", ok, d.p3.minor as i64);
+    verdict(b"BLK_PARTITIONS", ok, i64::from(d.p3.minor));
 }
 
 /// devtmpfs nodes are block devices whose st_rdev is the dev_t of
@@ -214,10 +213,10 @@ fn ioctls(p3: &BlkDev) {
     let (r2, psz) = get_int(fd, BLKPBSZGET);
     let (r3, ro) = get_int(fd, BLKROGET);
     let ok = r1 == 0 && r2 == 0 && r3 == 0 && ssz == 512 && psz == 512 && ro == 0;
-    verdict(b"BLK_SSZ_PBSZ_RO", ok, (ssz + psz + ro) as i64);
+    verdict(b"BLK_SSZ_PBSZ_RO", ok, i64::from(ssz + psz + ro));
     // Initial soft block size: largest power of two <= 4096 dividing the size
     let (r, bsz) = get_int(fd, BLKBSZGET);
-    verdict(b"BLK_BSZGET", r == 0 && bsz == 4096, bsz as i64);
+    verdict(b"BLK_BSZGET", r == 0 && bsz == 4096, i64::from(bsz));
     let a = set_int(fd, BLKBSZSET, 1024);
     let (_, now) = get_int(fd, BLKBSZGET);
     let b = set_int(fd, BLKBSZSET, 3000);
@@ -226,7 +225,7 @@ fn ioctls(p3: &BlkDev) {
     let d = set_int(fd, BLKBSZSET, 128 * 1024);
     let e = set_int(fd, BLKBSZSET, 256);
     let ok = a == 0 && now == 1024 && b == EINVAL && c == big && d == EINVAL && e == EINVAL;
-    verdict(b"BLK_BSZSET", ok, if a != 0 { a } else { now as i64 });
+    verdict(b"BLK_BSZSET", ok, if a != 0 { a } else { i64::from(now) });
     // BLKRRPART is for whole disks
     let r = sys_ioctl(fd, BLKRRPART, 0);
     verdict(b"BLK_RRPART_PART", r == EINVAL, r);
@@ -412,7 +411,7 @@ fn vfat(d: &Disk) {
     verdict(
         b"BLK_VFAT_WRITE",
         ok && n == 7,
-        if fd < 0 { fd as i64 } else { n },
+        if fd < 0 { i64::from(fd) } else { n },
     );
     // A mounted partition is open (Linux: the mount opens the device):
     // a rescan of its disk is EBUSY
@@ -455,7 +454,7 @@ fn vfat_blksize() {
         let mut stx = Statx::default();
         let x = sys_statx(AT_FDCWD, path, 0, 0x7ff, &mut stx);
         ok &= r == 0 && x == 0 && st.st_blksize == 512 && stx.stx_blksize == 512;
-        got = if r != 0 { r } else { st.st_blksize as i64 };
+        got = if r != 0 { r } else { st.blksize() };
     }
     verdict(b"VFAT_BLKSIZE", ok, got);
 }
@@ -471,7 +470,7 @@ fn vfat_blocks() {
     let blocks = |fd| {
         let mut st = Stat::default();
         sys_fstat(fd, &mut st);
-        st.st_blocks as i64
+        st.st_blocks
     };
     let buf = [7u8; 1000];
     let w = sys_pwrite64(fd, &buf, 0);
@@ -523,7 +522,7 @@ fn vfat_remount(p1: &BlkDev) {
         print(b"VFAT_REMOUNT_DATA: bad at ");
         print_num(bad.map_or(-1, |i| i as i64));
         print(b" byte ");
-        print_num(bad.map_or(-1, |i| b[i] as i64));
+        print_num(bad.map_or(-1, |i| i64::from(b[i])));
         println(b"");
     }
     verdict(b"VFAT_REMOUNT_DATA", ok && u == 0, n);
@@ -613,7 +612,16 @@ fn vfat_names(p1: &BlkDev) {
     let ok = fd >= 0 && listed && bad == -22 && undec == -22 && dot >= 0 && undotted == 0;
     if !ok || r2 != 0 || !cp {
         print(b"VFAT_UTF8_NAME: fd/listed/bad/undec/dot/undotted/cp ");
-        for v in [fd, listed as i64, bad, undec, dot, undotted, r2, cp as i64] {
+        for v in [
+            fd,
+            i64::from(listed),
+            bad,
+            undec,
+            dot,
+            undotted,
+            r2,
+            i64::from(cp),
+        ] {
             print_num(v);
             print(b" ");
         }
@@ -644,10 +652,10 @@ fn vfat_opts(p1: &BlkDev) {
         print(b"VFAT_MOUNT_OPTS: r/uid/gid/fmode/dmode ");
         for v in [
             r,
-            f.st_uid as i64,
-            f.st_gid as i64,
-            f.st_mode as i64,
-            d.st_mode as i64,
+            i64::from(f.st_uid),
+            i64::from(f.st_gid),
+            i64::from(f.st_mode),
+            i64::from(d.st_mode),
         ] {
             print_num(v);
             print(b" ");
@@ -882,16 +890,16 @@ fn vfat_mmap_write() {
     let m = vm.mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     let mut ok = fd >= 0 && w == 4096 && t == 0 && m > 0;
     if m > 0 {
-        let v = unsafe { core::slice::from_raw_parts_mut(m as *mut u8, 8192) };
-        ok &= v[10] == b'w' && v[5000] == 0;
-        v[4096..4100].copy_from_slice(b"mmap");
+        let v = m as u64;
+        ok &= vm.is(v + 10, b"w") && vm.is(v + 5000, &[0]);
+        vm.write(v + 4096, b"mmap");
         sys_pwrite64(fd, b"W", 11);
-        ok &= v[11] == b'W';
+        ok &= vm.is(v + 11, b"W");
         // Written back (and write-protected): a write through the
         // mapping now must dirty the page again (Linux folio_mkclean)
         ok &= sys_fsync(fd) == 0;
-        v[4096..4100].copy_from_slice(b"MMAP");
-        vm.munmap(m as u64, 8192);
+        vm.write(v + 4096, b"MMAP");
+        vm.munmap(v, 8192);
         // Read-only, read, then made writable by mprotect: the store
         // must still dirty the page (Linux vma_wants_writenotify keeps
         // the entry read-only until a write fault). Written back first,
@@ -899,11 +907,11 @@ fn vfat_mmap_write() {
         ok &= sys_fsync(fd) == 0;
         let r = vm.mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 4096);
         if r > 0 {
-            let w = unsafe { core::slice::from_raw_parts_mut(r as *mut u8, 4096) };
-            ok &= w[0] == b'M';
-            ok &= vm.mprotect(r as u64, 4096, PROT_READ | PROT_WRITE) == 0;
-            w[100..104].copy_from_slice(b"MPRO");
-            vm.munmap(r as u64, 4096);
+            let w = r as u64;
+            ok &= vm.is(w, b"M");
+            ok &= vm.mprotect(w, 4096, PROT_READ | PROT_WRITE) == 0;
+            vm.write(w + 100, b"MPRO");
+            vm.munmap(w, 4096);
         } else {
             ok = false;
         }

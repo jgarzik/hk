@@ -69,7 +69,7 @@ fn now(id: i32) -> Result<i64, i64> {
         tv_nsec: 0,
     };
     match sys_clock_gettime(id, &mut ts) {
-        0 => Ok(ts.tv_sec * SEC + ts.tv_nsec as i64),
+        0 => Ok(ts.tv_sec * SEC + ts.tv_nsec),
         e => Err(e),
     }
 }
@@ -80,7 +80,7 @@ fn res(id: i32) -> Result<i64, i64> {
         tv_nsec: 0,
     };
     match sys_clock_getres(id, Some(&mut ts)) {
-        0 => Ok(ts.tv_sec * SEC + ts.tv_nsec as i64),
+        0 => Ok(ts.tv_sec * SEC + ts.tv_nsec),
         e => Err(e),
     }
 }
@@ -103,21 +103,21 @@ fn get() {
     ];
     for id in hres {
         if now(id).is_err() {
-            return report(n, b"gettime", id as i64);
+            return report(n, b"gettime", i64::from(id));
         }
         if res(id) != Ok(1) {
-            return report(n, b"hres getres", id as i64);
+            return report(n, b"hres getres", i64::from(id));
         }
     }
     for id in [REALTIME_COARSE, MONOTONIC_COARSE] {
         let r = res(id).unwrap_or(0);
         if now(id).is_err() || !(1_000..=100_000_000).contains(&r) {
-            return report(n, b"coarse", id as i64);
+            return report(n, b"coarse", i64::from(id));
         }
     }
     for id in [10, 12] {
         if now(id) != Err(EINVAL) || res(id) != Err(EINVAL) {
-            return report(n, b"bad id not EINVAL", id as i64);
+            return report(n, b"bad id not EINVAL", i64::from(id));
         }
     }
     report(n, b"", 0);
@@ -128,7 +128,7 @@ fn order() {
     let mono = now(MONOTONIC).unwrap_or(0);
     let boot = now(BOOTTIME).unwrap_or(0);
     if boot < mono {
-        return report(n, b"boottime < monotonic", (mono - boot) as i64);
+        return report(n, b"boottime < monotonic", mono - boot);
     }
     let raw = now(RAW).unwrap_or(0);
     if (raw - now(MONOTONIC).unwrap_or(0)).abs() > SEC {
@@ -138,7 +138,7 @@ fn order() {
         let c = now(coarse).unwrap_or(i64::MAX);
         let f = now(fine).unwrap_or(0);
         if c > f {
-            return report(n, b"coarse ahead", coarse as i64);
+            return report(n, b"coarse ahead", i64::from(coarse));
         }
     }
     let rt = now(REALTIME).unwrap_or(0);
@@ -146,7 +146,7 @@ fn order() {
     let off = tai - rt;
     let secs = (off + SEC / 2) / SEC;
     if !(0..=40).contains(&secs) || (off - secs * SEC).abs() > SEC / 10 {
-        return report(n, b"tai offset", off as i64);
+        return report(n, b"tai offset", off);
     }
     report(n, b"", 0);
 }
@@ -160,7 +160,7 @@ fn cpu() {
     }
     let after = now(PROCESS_CPU).unwrap_or(0);
     if after <= before {
-        return report(n, b"process clock did not grow", (after - before) as i64);
+        return report(n, b"process clock did not grow", after - before);
     }
     if now(THREAD_CPU).unwrap_or(i64::MAX) > now(PROCESS_CPU).unwrap_or(0) {
         return report(n, b"thread past process", 0);
@@ -180,8 +180,8 @@ fn cpu() {
     sys_kill(pid, SIGKILL as u32);
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);
-    if other.is_err() {
-        return report(n, b"other process clock", other.unwrap_err());
+    if let Err(e) = other {
+        return report(n, b"other process clock", e);
     }
     if other_thread != Err(EINVAL) {
         return report(n, b"other thread clock", 0);
@@ -230,8 +230,8 @@ fn own_tid_clock() -> i64 {
 
 fn ts(ns: i64) -> Timespec {
     Timespec {
-        tv_sec: (ns / SEC) as i64,
-        tv_nsec: (ns % SEC) as i64,
+        tv_sec: (ns / SEC),
+        tv_nsec: (ns % SEC),
     }
 }
 
@@ -253,7 +253,7 @@ fn sleep() {
         let req = ts(1_000_000);
         let r = sys_clock_nanosleep(id, 0, &req, None);
         if r != EOPNOTSUPP {
-            return report(n, b"not EOPNOTSUPP", id as i64);
+            return report(n, b"not EOPNOTSUPP", i64::from(id));
         }
     }
     report(n, b"", 0);
@@ -299,7 +299,7 @@ fn timers() {
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);
     if st != 0 {
-        return report(n, b"timer_create boottime", (st >> 8) as i64);
+        return report(n, b"timer_create boottime", i64::from(st >> 8));
     }
     report(n, b"", 0);
 }

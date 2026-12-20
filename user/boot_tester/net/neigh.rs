@@ -74,7 +74,7 @@ pub fn ndmsg(family: u8, ifindex: u32, state: u16) -> [u8; 12] {
 pub fn neigh_state(nl: &mut Nl, ifindex: u32, ip: [u8; 4]) -> Option<(u16, Option<[u8; 6]>)> {
     let mut out = None;
     let mut r = Req::new(RTM_GETNEIGH, 0, &ndmsg(AF_INET, 0, 0));
-    nl.dump(&mut r, &mut |m: &Msg| {
+    nl.dump(&mut r, &mut |m: &Msg<'_>| {
         if m.ty != RTM_NEWNEIGH || m.body.len() < 12 || m.body[0] != AF_INET {
             return;
         }
@@ -127,7 +127,7 @@ fn test_gateway(idx: u32) {
         msleep(50);
     }
     let (s, ll) = st.unwrap_or((0, None));
-    t.ok(b"resolved", s & NUD_RESOLVED != 0, s as i64);
+    t.ok(b"resolved", s & NUD_RESOLVED != 0, i64::from(s));
     t.ok(b"lladdr", ll.is_some(), 0);
     let mut buf = [0u8; 2048];
     let n = read_file(c"/proc/net/arp", &mut buf);
@@ -157,7 +157,7 @@ fn test_failed(idx: u32) {
     let start = now_ms();
     poke(UNUSED);
     let s0 = neigh_state(&mut nl, idx, UNUSED).map_or(0, |s| s.0);
-    t.ok(b"incomplete", s0 == NUD_INCOMPLETE, s0 as i64);
+    t.ok(b"incomplete", s0 == NUD_INCOMPLETE, i64::from(s0));
     let mut s = s0;
     while now_ms() - start < 8000 {
         s = neigh_state(&mut nl, idx, UNUSED).map_or(0, |s| s.0);
@@ -167,7 +167,7 @@ fn test_failed(idx: u32) {
         msleep(100);
     }
     let el = (now_ms() - start) as i64;
-    t.ok(b"failed", s == NUD_FAILED, s as i64);
+    t.ok(b"failed", s == NUD_FAILED, i64::from(s));
     t.ok(b"after ~3 s", (2500..6000).contains(&el), el);
     t.done();
 }
@@ -189,7 +189,7 @@ fn test_admin(idx: u32) {
         if ll {
             r.attr(NDA_LLADDR, &mac);
         }
-        nl.ack(&mut r) as i64
+        i64::from(nl.ack(&mut r))
     };
     let ce = NLM_F_CREATE | NLM_F_EXCL;
     t.eq(b"no dst", add(&mut nl, idx, ce, false, true), EINVAL);
@@ -207,7 +207,7 @@ fn test_admin(idx: u32) {
     t.ok(
         b"permanent",
         st == Some((NUD_PERMANENT, Some(mac))),
-        st.map_or(-1, |s| s.0 as i64),
+        st.map_or(-1, |s| i64::from(s.0)),
     );
     // A single-entry RTM_GETNEIGH
     let mut r = Req::new(RTM_GETNEIGH, 0, &ndmsg(AF_INET, idx, 0));
@@ -223,7 +223,7 @@ fn test_admin(idx: u32) {
             }
         });
     }
-    t.eq(b"get", got as i64, NUD_PERMANENT as i64);
+    t.eq(b"get", i64::from(got), i64::from(NUD_PERMANENT));
     let mut abuf = [0u8; 2048];
     let n = read_file(c"/proc/net/arp", &mut abuf);
     let line = arp_line(&abuf[..n.max(0) as usize], b"10.0.2.99");
@@ -235,7 +235,7 @@ fn test_admin(idx: u32) {
     let del = |nl: &mut Nl| -> i64 {
         let mut r = Req::new(RTM_DELNEIGH, 0, &ndmsg(AF_INET, idx, 0));
         r.attr(NDA_DST, &ip);
-        nl.ack(&mut r) as i64
+        i64::from(nl.ack(&mut r))
     };
     t.eq(b"del", del(&mut nl), 0);
     t.eq(b"del again", del(&mut nl), ENOENT);
@@ -353,7 +353,7 @@ fn test_flags(idx: u32) {
 fn neigh_confirmed(nl: &mut Nl, ifindex: u32, ip: [u8; 4]) -> Option<u32> {
     let mut out = None;
     let mut r = Req::new(RTM_GETNEIGH, 0, &ndmsg(AF_INET, 0, 0));
-    nl.dump(&mut r, &mut |m: &Msg| {
+    nl.dump(&mut r, &mut |m: &Msg<'_>| {
         if m.ty != RTM_NEWNEIGH || m.body.len() < 12 || m.body[0] != AF_INET {
             return;
         }
@@ -373,7 +373,7 @@ fn add_stale(nl: &mut Nl, ifindex: u32, ip: [u8; 4]) -> i64 {
     );
     r.attr(NDA_DST, &ip);
     r.attr(NDA_LLADDR, &[0x02, 0, 0, 0, 0, ip[3]]);
-    nl.ack(&mut r) as i64
+    i64::from(nl.ack(&mut r))
 }
 
 fn del_neigh(nl: &mut Nl, ifindex: u32, ip: [u8; 4]) {
@@ -426,7 +426,7 @@ fn test_confirm(idx: u32) {
     t.ok(b"udp confirmed", fresh(a), a);
     close(fd);
     let raw = hk_syscall::sys_socket(2, SOCK_RAW, IPPROTO_RAW_TEST) as i32;
-    t.ok(b"raw", raw >= 0, raw as i64);
+    t.ok(b"raw", raw >= 0, i64::from(raw));
     let a = age(&mut nl, ips[2]);
     t.ok(b"raw before", old(a), a);
     t.eq(
@@ -491,10 +491,10 @@ fn proxied(eth: u32, ip: [u8; 4]) -> bool {
 
 fn conf_put(dev: &[u8], name: &[u8], v: &[u8]) -> i64 {
     let p: Path = Path::new()
-        .add(b"/proc/sys/net/ipv4/conf/")
-        .add(dev)
-        .add(b"/")
-        .add(name);
+        .with(b"/proc/sys/net/ipv4/conf/")
+        .with(dev)
+        .with(b"/")
+        .with(name);
     crate::proc::sysctl::write_file(&p, v)
 }
 
@@ -516,7 +516,7 @@ fn test_proxy(idx: u32) {
     t.eq(b"proxy_arp", conf_put(b"eth0", b"proxy_arp", b"1"), 1);
     t.eq(
         b"route",
-        route(&mut nl, true, a, 32, [0; 4], lo, ce) as i64,
+        i64::from(route(&mut nl, true, a, 32, [0; 4], lo, ce)),
         0,
     );
     t.ok(b"proxy_arp answered", proxied(idx, a), 0);
@@ -532,7 +532,7 @@ fn test_proxy(idx: u32) {
     t.eq(b"proxy_arp again", conf_put(b"eth0", b"proxy_arp", b"1"), 1);
     t.eq(
         b"route c",
-        route(&mut nl, true, c, 32, [0; 4], lo, ce) as i64,
+        i64::from(route(&mut nl, true, c, 32, [0; 4], lo, ce)),
         0,
     );
     t.ok(b"not forwarding", !proxied(idx, c), 0);
@@ -580,7 +580,7 @@ fn proc_many() -> (i64, u32) {
 fn dump_many(nl: &mut Nl, ifindex: u32) -> (u32, i32) {
     let mut seen = 0;
     let mut r = Req::new(RTM_GETNEIGH, 0, &ndmsg(AF_INET, 0, 0));
-    let rc = nl.dump(&mut r, &mut |m: &Msg| {
+    let rc = nl.dump(&mut r, &mut |m: &Msg<'_>| {
         if m.ty != RTM_NEWNEIGH || m.body.len() < 12 || m.u32_at(4) != ifindex {
             return;
         }
@@ -616,11 +616,11 @@ fn test_many(idx: u32) {
     }
     t.eq(b"added", bad, 0);
     let (seen, rc) = dump_many(&mut nl, idx);
-    t.eq(b"dumped", seen as i64, MANY as i64);
-    t.ok(b"dump done", rc >= MANY as i32, rc as i64);
+    t.eq(b"dumped", i64::from(seen), i64::from(MANY));
+    t.ok(b"dump done", rc >= MANY as i32, i64::from(rc));
     let (len, lines) = proc_many();
     t.ok(b"proc > page", len > 4096, len);
-    t.eq(b"proc lines", lines as i64, MANY as i64);
+    t.eq(b"proc lines", i64::from(lines), i64::from(MANY));
     let mut bad = 0;
     for i in 0..MANY {
         let mut r = Req::new(RTM_DELNEIGH, 0, &ndmsg(AF_INET, idx, 0));
@@ -630,7 +630,7 @@ fn test_many(idx: u32) {
         }
     }
     t.eq(b"deleted", bad, 0);
-    t.eq(b"gone", dump_many(&mut nl, idx).0 as i64, 0);
-    t.eq(b"proc gone", proc_many().1 as i64, 0);
+    t.eq(b"gone", i64::from(dump_many(&mut nl, idx).0), 0);
+    t.eq(b"proc gone", i64::from(proc_many().1), 0);
     t.done();
 }

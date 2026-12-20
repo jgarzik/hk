@@ -32,6 +32,9 @@ use hk_syscall::{
 /// Most failure points one call is tried with
 const MAX_NTH: u32 = 400;
 
+/// A name, the call, and what undoes its success
+type Case = (&'static [u8], fn() -> i64, fn(i64));
+
 pub fn run_tests() {
     knobs();
     let path = c"/proc/self/fail-nth";
@@ -42,7 +45,7 @@ pub fn run_tests() {
     }
     let fd = fd as i32;
     let reach = Reach::new(false);
-    let calls: [(&[u8], fn() -> i64, fn(i64)); 10] = [
+    let calls: [Case; 10] = [
         (b"SOCKETPAIR", socketpair, close_pair),
         (b"SOCKET_INET", || sys_socket(2, 1, 0), close_one),
         (b"PIPE2", pipe2, close_pair),

@@ -146,7 +146,7 @@ fn test_ramfs_unlink() {
         3 => b"memory grew",
         _ => b"child",
     };
-    verdict(b"BIGIO_RAMFS_UNLINK", why, st as i64);
+    verdict(b"BIGIO_RAMFS_UNLINK", why, i64::from(st));
 }
 
 /// Filling the root fails cleanly with ENOSPC (the rootfs tmpfs is
@@ -213,7 +213,7 @@ fn test_ramfs_full() {
         5 => b"space not reusable",
         _ => b"child",
     };
-    verdict(b"BIGIO_RAMFS_FULL", why, st as i64);
+    verdict(b"BIGIO_RAMFS_FULL", why, i64::from(st));
 }
 
 /// Run `f` in a child process and wait for it
@@ -363,7 +363,7 @@ fn test_pipe() {
     } else if let Some(i) = bad {
         verdict(NAME, b"data", i as i64)
     } else if st != 0 {
-        verdict(NAME, b"writer status", st as i64)
+        verdict(NAME, b"writer status", i64::from(st))
     } else {
         verdict(NAME, b"", 0)
     }

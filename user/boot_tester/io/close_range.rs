@@ -19,7 +19,7 @@ const EBADF: i64 = -9;
 pub fn run_tests() {
     let base = sys_open(c"/", O_RDONLY, 0) as i32;
     if base < 0 {
-        verdict(b"CLOSE_RANGE_OPEN", false, base as i64);
+        verdict(b"CLOSE_RANGE_OPEN", false, i64::from(base));
         return;
     }
     einval();
@@ -114,6 +114,6 @@ fn unshare(base: i32, private: bool) {
     } else {
         (b"CLOSE_RANGE_SHARED", st == 0 && mine == EBADF)
     };
-    verdict(name, ok, (st as i64) * 1000 + mine);
+    verdict(name, ok, i64::from(st) * 1000 + mine);
     sys_close_range(120, 120, 0);
 }

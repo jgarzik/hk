@@ -49,9 +49,10 @@ use crate::helpers::{print, print_num, println};
 use core::sync::atomic::AtomicPtr;
 #[cfg(target_arch = "x86_64")]
 use core::sync::atomic::AtomicU8;
+use core::sync::atomic::AtomicU64;
 use core::sync::atomic::Ordering;
+use hk_syscall::Map;
 use hk_syscall::SigAction;
-use hk_syscall::Space;
 use hk_syscall::{
     CLOCK_MONOTONIC, MAP_ANONYMOUS, MAP_SHARED, PROT_READ, PROT_WRITE, SIGKILL, SIGUSR1, Timespec,
     sys_clock_gettime, sys_exit, sys_fork, sys_getcpu, sys_kill, sys_rt_sigaction,
@@ -78,6 +79,22 @@ pub fn run_tests() {
     test_async_sig_regs();
 }
 
+/// A page a test shares with its children, for counters
+fn shared() -> Result<Map, i64> {
+    Map::new(
+        4096,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_ANONYMOUS,
+        -1,
+        0,
+    )
+}
+
+/// One more in `counter`, which only the caller writes
+fn bump(counter: &AtomicU64) {
+    counter.store(counter.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+}
+
 /// RT_THROTTLE: see the module doc. The spinner gives up after 3 s, so
 /// a kernel without throttling fails the test instead of hanging
 fn test_rt_throttle() {
@@ -91,9 +108,9 @@ fn test_rt_throttle() {
     let mut all = [0u64; 16];
     let len = sys_sched_getaffinity(0, &mut all);
     sys_sched_setaffinity(0, &(1u64 << cpu));
-    let mut counter = 0u64;
+    let counter = AtomicU64::new(0);
     let t0 = now_ms();
-    let fifo = spinner(cpu as u32, 10, &mut counter, 3000);
+    let fifo = spinner(cpu as u32, 10, &counter, 3000);
     // The spinner takes this CPU once pinned there; this task, fair,
     // runs again when the spinner is throttled
     sleep_ms(20);
@@ -106,7 +123,6 @@ fn test_rt_throttle() {
 
 /// RT_PLACE: see the module doc (Linux select_task_rq_rt)
 fn test_rt_place() {
-    let mut vm = Space::new();
     use crate::harness::T;
     use hk_syscall::{SchedParam, sys_sched_setscheduler};
     let mut t = T::new(b"RT_PLACE");
@@ -117,23 +133,19 @@ fn test_rt_place() {
         println(b"RT_PLACE:SKIP (2 to 8 CPUs)");
         return;
     }
-    let page = vm.mmap(
-        0,
-        4096,
-        PROT_READ | PROT_WRITE,
-        MAP_SHARED | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    if !t.ok(b"mmap", page >= 0, page) {
-        t.done();
-        return;
-    }
-    let c = page as *mut u64;
+    let page = match shared() {
+        Ok(page) => page,
+        Err(e) => {
+            t.ok(b"mmap", false, e);
+            t.done();
+            return;
+        }
+    };
     let x = cpus.trailing_zeros();
-    // SAFETY: counters of the shared page: 0 its progress, 2 ready, 8..
-    // the spinners'
-    let at = |i: usize| unsafe { c.add(i).read_volatile() };
+    // Counters of the shared page: 0 its progress, 2 ready, 8.. the
+    // spinners'
+    let c = |i: usize| page.long(8 * i as u64);
+    let at = |i: usize| c(i).load(Ordering::Relaxed);
     // The FIFO 10 task: on CPU x, then allowed everywhere; it sleeps
     // past the spinners' start, so its wakeup finds x running FIFO 20
     let task = sys_fork();
@@ -142,12 +154,10 @@ fn test_rt_place() {
         sys_sched_setaffinity(0, &m);
         sys_sched_setscheduler(0, 1, &SchedParam { sched_priority: 10 });
         sys_sched_setaffinity(0, &all[..len as usize / 8]);
-        // SAFETY: counter 2 of the shared page: ready
-        unsafe { c.add(2).write_volatile(1) };
+        c(2).store(1, Ordering::Relaxed);
         sleep_ms(3000);
         loop {
-            // SAFETY: counter 0 of the shared page
-            unsafe { c.write_volatile(c.read_volatile() + 1) };
+            bump(c(0));
         }
     }
     // Its mask widened before anything occupies x
@@ -166,16 +176,14 @@ fn test_rt_place() {
     // its FIFO 20 one, which turns FIFO while it runs there (nothing
     // else switches on x afterwards: the wakeup must see its new class)
     for cpu in (0..64u32).filter(|&c| c != x && cpus & (1 << c) != 0) {
-        // SAFETY: counters 8.. of the shared page
-        pids[n] = spinner(cpu, 0, unsafe { c.add(8 + n) }, 0);
+        pids[n] = spinner(cpu, 0, c(8 + n), 0);
         n += 1;
     }
     let started = |n: usize| (0..n).all(|i| at(8 + i) > 0);
     while !started(n) && now_ms() - t0 < 1500 {
         sleep_ms(10);
     }
-    // SAFETY: counters 8.. of the shared page
-    pids[n] = spinner(x, 20, unsafe { c.add(8 + n) }, 0);
+    pids[n] = spinner(x, 20, c(8 + n), 0);
     n += 1;
     while !started(n) && now_ms() - t0 < 2600 {
         sleep_ms(10);
@@ -194,7 +202,6 @@ fn test_rt_place() {
     for pid in pids.iter().take(n) {
         reap(*pid);
     }
-    vm.munmap(page as u64, 4096);
     if !settled {
         println(b"RT_PLACE:SKIP (spinners slow to start)");
         return;
@@ -293,7 +300,7 @@ fn stat_sched() -> [i64; 4] {
             Some(b'-') => (true, &f[1..]),
             _ => (false, f),
         };
-        let v = d.iter().fold(0i64, |a, &c| a * 10 + (c - b'0') as i64);
+        let v = d.iter().fold(0i64, |a, &c| a * 10 + i64::from(c - b'0'));
         out[slot] = if neg { -v } else { v };
     }
     out
@@ -322,11 +329,11 @@ fn test_sched_prio_fields() {
         t.eq(
             b"getscheduler",
             sys_sched_getscheduler(0),
-            SCHED_FIFO as i64,
+            i64::from(SCHED_FIFO),
         );
         let mut q = SchedParam { sched_priority: 0 };
         sys_sched_getparam(0, &mut q);
-        t.eq(b"getparam", q.sched_priority as i64, 10);
+        t.eq(b"getparam", i64::from(q.sched_priority), 10);
         let s = stat_sched();
         t.eq(b"stat fifo prio", s[0], -11);
         t.eq(b"stat fifo nice", s[1], 5);
@@ -343,17 +350,17 @@ fn test_sched_prio_fields() {
         t.eq(
             b"getscheduler reset",
             sys_sched_getscheduler(0),
-            (SCHED_FIFO | RESET_ON_FORK) as i64,
+            i64::from(SCHED_FIFO | RESET_ON_FORK),
         );
         let c = sys_fork();
         if c == 0 {
             let s = stat_sched();
-            let ok = sys_sched_getscheduler(0) == SCHED_OTHER as i64 && s[0] == 20 && s[1] == 0;
+            let ok = sys_sched_getscheduler(0) == i64::from(SCHED_OTHER) && s[0] == 20 && s[1] == 0;
             sys_exit(if ok { 0 } else { 1 });
         }
         let mut st = 0i32;
         sys_wait4(c, Some(&mut st), 0, None);
-        t.eq(b"reset child", st as i64, 0);
+        t.eq(b"reset child", i64::from(st), 0);
         t.done();
         sys_exit(0);
     }
@@ -391,7 +398,7 @@ fn test_sched_perm() {
 
 /// A child pinned to `cpu`, SCHED_FIFO at `prio` if nonzero, counting in
 /// `counter` for `ms` (forever if 0), then exiting
-fn spinner(cpu: u32, prio: i32, counter: *mut u64, ms: i64) -> i64 {
+fn spinner(cpu: u32, prio: i32, counter: &AtomicU64, ms: i64) -> i64 {
     use hk_syscall::{SchedParam, sys_sched_setscheduler};
     let pid = sys_fork();
     if pid == 0 {
@@ -408,8 +415,7 @@ fn spinner(cpu: u32, prio: i32, counter: *mut u64, ms: i64) -> i64 {
         }
         let end = now_ms() + ms;
         loop {
-            // SAFETY: the shared page the parent mapped
-            unsafe { counter.write_volatile(counter.read_volatile() + 1) };
+            bump(counter);
             if ms != 0 && now_ms() >= end {
                 sys_exit(0);
             }
@@ -422,26 +428,19 @@ fn spinner(cpu: u32, prio: i32, counter: *mut u64, ms: i64) -> i64 {
 /// throttles rt tasks to 95% of each second, so no throttling within
 /// the window)
 fn test_rt_fifo() {
-    let mut vm = Space::new();
     use crate::harness::T;
     let mut t = T::new(b"RT_FIFO");
-    let page = vm.mmap(
-        0,
-        4096,
-        PROT_READ | PROT_WRITE,
-        MAP_SHARED | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    if !t.ok(b"mmap", page >= 0, page) {
-        t.done();
-        return;
-    }
-    let c = page as *mut u64;
+    let page = match shared() {
+        Ok(page) => page,
+        Err(e) => {
+            t.ok(b"mmap", false, e);
+            t.done();
+            return;
+        }
+    };
     let mut all = [0u64; 16];
     let len = sys_sched_getaffinity(0, &mut all);
     if all[0].count_ones() < 2 {
-        vm.munmap(page as u64, 4096);
         println(b"RT_FIFO:SKIP (needs 2 CPUs)");
         return;
     }
@@ -449,11 +448,11 @@ fn test_rt_fifo() {
     // This task measures from another CPU (behind the FIFO spinner it
     // would not run until that ends)
     sys_sched_setaffinity(0, &(1u64 << all[0].trailing_zeros()));
-    // SAFETY: counters 0..3 of the shared page
-    let at = |i: usize| unsafe { c.add(i).read_volatile() };
-    let other = spinner(cpu, 0, c, 0);
+    let c = |i: usize| page.long(8 * i as u64);
+    let at = |i: usize| c(i).load(Ordering::Relaxed);
+    let other = spinner(cpu, 0, c(0), 0);
     sleep_ms(50);
-    let fifo = spinner(cpu, 10, unsafe { c.add(1) }, 300);
+    let fifo = spinner(cpu, 10, c(1), 300);
     // Let the FIFO spinner start, then measure the other one during it
     sleep_ms(50);
     let o0 = at(0);
@@ -476,9 +475,9 @@ fn test_rt_fifo() {
     );
     // Two FIFO tasks of one priority on one CPU: the second waits for
     // the first to finish
-    let a = spinner(cpu, 10, unsafe { c.add(2) }, 300);
+    let a = spinner(cpu, 10, c(2), 300);
     sleep_ms(50);
-    let b = spinner(cpu, 10, unsafe { c.add(3) }, 50);
+    let b = spinner(cpu, 10, c(3), 50);
     sleep_ms(100);
     let (ca, cb) = (at(2), at(3));
     sys_wait4(a, Some(&mut st), 0, None);
@@ -486,47 +485,37 @@ fn test_rt_fifo() {
     t.ok(b"first ran", ca > 0, ca as i64);
     t.eq(b"no time slice", cb as i64, 0);
     sys_sched_setaffinity(0, &all[..len as usize / 8]);
-    vm.munmap(page as u64, 4096);
     t.done();
 }
 
 /// BALANCE: see the module doc (Linux sched_balance_rq)
 fn test_balance() {
-    let mut vm = Space::new();
     let ncpu = ncpus_allowed();
     if ncpu < 2 {
         println(b"BALANCE:SKIP (one CPU)");
         return;
     }
     let n = ncpu.clamp(2, 4) as usize;
-    let page = vm.mmap(
-        0,
-        4096,
-        PROT_READ | PROT_WRITE,
-        MAP_SHARED | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    if page < 0 {
-        fail_num(b"BALANCE:FAIL mmap ", page);
-        return;
-    }
-    let slots = page as *mut u32;
+    let page = match shared() {
+        Ok(page) => page,
+        Err(e) => {
+            fail_num(b"BALANCE:FAIL mmap ", e);
+            return;
+        }
+    };
     let mut all = [0u64; 16];
     let len = sys_sched_getaffinity(0, &mut all);
     let first = 1u64 << all[0].trailing_zeros();
     let mut pids = [0i64; 4];
     for (i, pid) in pids.iter_mut().enumerate().take(n) {
-        // SAFETY: slot i of the shared page
-        unsafe { slots.add(i).write_volatile(u32::MAX) };
+        page.word(4 * i as u64).store(u32::MAX, Ordering::Relaxed);
         *pid = sys_fork();
         if *pid == 0 {
             sys_sched_setaffinity(0, &first);
             loop {
                 let mut cpu = 0u32;
                 sys_getcpu(Some(&mut cpu), None);
-                // SAFETY: as above
-                unsafe { slots.add(i).write_volatile(cpu) };
+                page.word(4 * i as u64).store(cpu, Ordering::Relaxed);
             }
         }
     }
@@ -540,8 +529,7 @@ fn test_balance() {
         sleep_ms(50);
         seen = 0;
         for i in 0..n {
-            // SAFETY: as above
-            let cpu = unsafe { slots.add(i).read_volatile() };
+            let cpu = page.word(4 * i as u64).load(Ordering::Relaxed);
             if cpu < 64 {
                 seen |= 1 << cpu;
             }
@@ -553,7 +541,6 @@ fn test_balance() {
     for pid in pids.iter().take(n) {
         reap(*pid);
     }
-    vm.munmap(page as u64, 4096);
     if seen.count_ones() >= 2 {
         pass(b"BALANCE");
     } else {
@@ -565,7 +552,7 @@ fn test_balance() {
 fn getcpu() -> i64 {
     let mut cpu = 0u32;
     let r = sys_getcpu(Some(&mut cpu), None);
-    if r < 0 { r } else { cpu as i64 }
+    if r < 0 { r } else { i64::from(cpu) }
 }
 
 /// AFFINITY_MIGRATE: sched_setaffinity moves a running task before it
@@ -587,7 +574,7 @@ fn test_affinity_migrate() {
         }
         let m = 1u64 << cpu;
         t.eq(b"setaffinity", sys_sched_setaffinity(0, &m), 0);
-        t.eq(b"runs on the cpu", getcpu(), cpu as i64);
+        t.eq(b"runs on the cpu", getcpu(), i64::from(cpu));
     }
     sys_sched_setaffinity(0, &orig[..len as usize / 8]);
     let last = 63 - cpus.leading_zeros();
@@ -608,7 +595,11 @@ fn test_affinity_migrate() {
         sys_write(fds[1] as u64, b"x");
         let mut st = 0i32;
         sys_wait4(child, Some(&mut st), 0, None);
-        t.eq(b"child woke on", ((st >> 8) & 0xff) as i64, last as i64);
+        t.eq(
+            b"child woke on",
+            i64::from((st >> 8) & 0xff),
+            i64::from(last),
+        );
         sys_close(fds[0] as u64);
         sys_close(fds[1] as u64);
     }
@@ -629,45 +620,36 @@ pub fn ncpus_allowed() -> u32 {
 /// (fork places a child on the least loaded CPU, Linux
 /// sched_balance_find_dst_cpu); each publishes the CPU it runs on
 fn test_smp_spread() {
-    let mut vm = Space::new();
     let ncpu = ncpus_allowed();
     if ncpu < 2 {
         println(b"SMP_SPREAD:SKIP (one CPU)");
         return;
     }
     let n = ncpu.min(4) as usize;
-    let page = vm.mmap(
-        0,
-        4096,
-        PROT_READ | PROT_WRITE,
-        MAP_SHARED | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    if page < 0 {
-        fail_num(b"SMP_SPREAD:FAIL mmap ", page);
-        return;
-    }
-    let slots = page as *mut u32;
+    let page = match shared() {
+        Ok(page) => page,
+        Err(e) => {
+            fail_num(b"SMP_SPREAD:FAIL mmap ", e);
+            return;
+        }
+    };
     let mut pids = [0i64; 4];
     for (i, pid) in pids.iter_mut().enumerate().take(n) {
-        // SAFETY: slot i of the shared page; u32::MAX = not yet running
-        unsafe { slots.add(i).write_volatile(u32::MAX) };
+        // u32::MAX: not yet running
+        page.word(4 * i as u64).store(u32::MAX, Ordering::Relaxed);
         *pid = sys_fork();
         if *pid == 0 {
             loop {
                 let mut cpu = 0u32;
                 sys_getcpu(Some(&mut cpu), None);
-                // SAFETY: as above
-                unsafe { slots.add(i).write_volatile(cpu) };
+                page.word(4 * i as u64).store(cpu, Ordering::Relaxed);
             }
         }
     }
     sleep_ms(300);
     let mut seen = 0u64;
     for i in 0..n {
-        // SAFETY: as above
-        let cpu = unsafe { slots.add(i).read_volatile() };
+        let cpu = page.word(4 * i as u64).load(Ordering::Relaxed);
         if cpu < 64 {
             seen |= 1 << cpu;
         }
@@ -675,7 +657,6 @@ fn test_smp_spread() {
     for pid in pids.iter().take(n) {
         reap(*pid);
     }
-    vm.munmap(page as u64, 4096);
     if seen.count_ones() >= 2 {
         pass(b"SMP_SPREAD");
     } else {
@@ -739,7 +720,7 @@ fn test_sigkill_spin() {
     match wait_for(pid, 2000) {
         Some(st) if st & 0x7f == SIGKILL as i32 => println(b"SIGKILL_SPIN:OK"),
         Some(st) => {
-            fail_num(b"SIGKILL_SPIN:FAIL status ", st as i64);
+            fail_num(b"SIGKILL_SPIN:FAIL status ", i64::from(st));
         }
         None => {
             print(b"SIGKILL_SPIN:FAIL still running after ");
@@ -751,14 +732,13 @@ fn test_sigkill_spin() {
 }
 
 /// A child pinned to CPU 0 counting in `counter` forever
-fn counter_child(counter: *mut u64) -> i64 {
+fn counter_child(counter: &AtomicU64) -> i64 {
     let pid = sys_fork();
     if pid == 0 {
         let mask: u64 = 1;
         sys_sched_setaffinity(0, &mask);
         loop {
-            // SAFETY: the shared page the parent mapped
-            unsafe { counter.write_volatile(counter.read_volatile() + 1) };
+            bump(counter);
         }
     }
     pid
@@ -767,23 +747,15 @@ fn counter_child(counter: *mut u64) -> i64 {
 /// TIMESLICE: two pinned spinners share their CPU, and a sleeper still
 /// wakes up in time
 fn test_timeslice() {
-    let mut vm = Space::new();
-    let page = vm.mmap(
-        0,
-        4096,
-        PROT_READ | PROT_WRITE,
-        MAP_SHARED | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    if page < 0 {
-        fail_num(b"TIMESLICE:FAIL mmap ", page);
-        return;
-    }
-    let counters = page as *mut u64;
-    let a = counter_child(counters);
-    // SAFETY: the second counter of the page
-    let b = counter_child(unsafe { counters.add(1) });
+    let page = match shared() {
+        Ok(page) => page,
+        Err(e) => {
+            fail_num(b"TIMESLICE:FAIL mmap ", e);
+            return;
+        }
+    };
+    let a = counter_child(page.long(0));
+    let b = counter_child(page.long(8));
 
     // Both started; a short sleep must not take long with them spinning
     sleep_ms(20);
@@ -791,11 +763,10 @@ fn test_timeslice() {
     sleep_ms(20);
     let slept = now_ms() - t0;
     sleep_ms(260);
-    // SAFETY: the page mapped above
-    let (ca, cb) = unsafe { (counters.read_volatile(), counters.add(1).read_volatile()) };
+    let count = |off| page.long(off).load(Ordering::Relaxed);
+    let (ca, cb) = (count(0), count(8));
     reap(a);
     reap(b);
-    vm.munmap(page as u64, 4096);
 
     let (lo, hi) = (ca.min(cb), ca.max(cb));
     if lo == 0 || hi / lo > 10 || slept > 1000 {
@@ -1039,7 +1010,7 @@ fn test_async_sig_regs() {
         Some(0) => println(b"ASYNC_SIG_REGS:OK"),
         Some(st) => {
             // exit code i + 1: register i lost its value
-            fail_num(b"ASYNC_SIG_REGS:FAIL status ", st as i64);
+            fail_num(b"ASYNC_SIG_REGS:FAIL status ", i64::from(st));
         }
         None => {
             println(b"ASYNC_SIG_REGS:FAIL the handler never ran");

@@ -181,7 +181,7 @@ fn create_tmpfs_mnt(src: &CStr, attr_flags: u32) -> Result<i32, i64> {
 }
 
 fn write_file(path: &CStr, data: &[u8]) -> i64 {
-    let fd = sys_open(path, (O_CREAT | O_WRONLY | O_TRUNC) as u32, 0o644);
+    let fd = sys_open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o644);
     if fd < 0 {
         return fd;
     }
@@ -191,7 +191,7 @@ fn write_file(path: &CStr, data: &[u8]) -> i64 {
 }
 
 fn read_file(path: &CStr, out: &mut [u8]) -> i64 {
-    let fd = sys_open(path, O_RDONLY as u32, 0);
+    let fd = sys_open(path, O_RDONLY, 0);
     if fd < 0 {
         return fd;
     }
@@ -558,7 +558,7 @@ pub fn run_tests() {
             return;
         }
     };
-    let ufile = sys_openat(ufd, c"under", (O_CREAT | O_WRONLY | O_TRUNC) as u32, 0o644);
+    let ufile = sys_openat(ufd, c"under", O_CREAT | O_WRONLY | O_TRUNC, 0o644);
     if ufile >= 0 {
         sys_write(ufile as u64, b"beneath");
         sys_close(ufile as u64);

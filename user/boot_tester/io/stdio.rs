@@ -27,7 +27,7 @@ fn in_child(name: &[u8], f: fn() -> u64) {
     }
     let mut st = 0;
     sys_wait4(pid, Some(&mut st), 0, None);
-    verdict(name, st == 0, st as i64);
+    verdict(name, st == 0, i64::from(st));
 }
 
 /// init's 0/1/2 are the console character device
@@ -42,7 +42,7 @@ fn test_console_fds() {
         let r = sys_fstat(fd, &mut st);
         if r != 0 || st.st_mode & S_IFMT != S_IFCHR {
             ok = false;
-            got = if r != 0 { r } else { st.st_mode as i64 };
+            got = if r != 0 { r } else { i64::from(st.st_mode) };
         }
     }
     verdict(b"STDIO_CONSOLE_FDS", ok, got);

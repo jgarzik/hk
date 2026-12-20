@@ -92,7 +92,7 @@ fn test_personality_set() {
 
     // Verify it's set
     let new = sys_personality(PERSONALITY_QUERY);
-    if new == PER_LINUX as i64 {
+    if new == i64::from(PER_LINUX) {
         pass(b"PERSONALITY_SET");
     } else {
         print(b"PERSONALITY_SET:FAIL: new personality is ");

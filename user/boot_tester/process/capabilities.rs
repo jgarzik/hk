@@ -71,14 +71,14 @@ fn test_reboot_needs_cap() {
     let pid = sys_fork();
     if pid == 0 {
         let ok = drop_cap(CAP_SYS_BOOT) && reboot() == EPERM;
-        sys_exit(!ok as u64);
+        sys_exit(u64::from(!ok));
     }
     let mut status = 0;
     sys_wait4(pid, Some(&mut status), 0, None);
     if pid > 0 && status == 0 {
         pass(b"REBOOT_NEEDS_CAP");
     } else {
-        fail_num(b"REBOOT_NEEDS_CAP:FAIL: status ", status as i64);
+        fail_num(b"REBOOT_NEEDS_CAP:FAIL: status ", i64::from(status));
     }
 }
 
@@ -108,13 +108,13 @@ fn test_capget_self() {
             pass(b"CAPGET_SELF");
         } else {
             print(b"CAPGET_SELF:FAIL: expected full caps, got eff=");
-            print_num(eff_low as i64);
+            print_num(i64::from(eff_low));
             print(b"/");
-            print_num(eff_high as i64);
+            print_num(i64::from(eff_high));
             print(b" perm=");
-            print_num(perm_low as i64);
+            print_num(i64::from(perm_low));
             print(b"/");
-            print_num(perm_high as i64);
+            print_num(i64::from(perm_high));
             println(b"");
         }
     }
@@ -154,7 +154,7 @@ fn test_capget_invalid_version() {
         print(b"CAPGET_INVALID_VERSION:FAIL: ret=");
         print_num(ret);
         print(b" version=");
-        print_num(header.version as i64);
+        print_num(i64::from(header.version));
         println(b"");
     }
 }

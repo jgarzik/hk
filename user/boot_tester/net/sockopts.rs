@@ -45,10 +45,10 @@ const FOREIGN: [u8; 4] = [10, 99, 99, 1];
 fn test_transparent() {
     let mut t = T::new(b"SOCKOPT_TRANSPARENT");
     let u = udp();
-    t.eq(b"default", getint(u, IP_TRANSPARENT).1 as i64, 0);
+    t.eq(b"default", i64::from(getint(u, IP_TRANSPARENT).1), 0);
     t.eq(b"foreign bind", bind(u, FOREIGN, 0), EADDRNOTAVAIL);
     t.eq(b"set", setint(u, IP_TRANSPARENT, 1), 0);
-    t.eq(b"get", getint(u, IP_TRANSPARENT).1 as i64, 1);
+    t.eq(b"get", i64::from(getint(u, IP_TRANSPARENT).1), 1);
     t.eq(b"bind", bind(u, FOREIGN, 0), 0);
     let (r, rp) = udp_lo();
     t.eq(b"send", send_to(u, b"tp", LO, rp, 0), 2);
@@ -82,7 +82,7 @@ fn test_transparent() {
     }
     let mut st = 0;
     sys_wait4(pid, Some(&mut st), 0, None);
-    t.eq(b"unprivileged", st as i64, 0);
+    t.eq(b"unprivileged", i64::from(st), 0);
     t.done();
 }
 
@@ -131,7 +131,7 @@ fn test_unknown() {
         ENOPROTOOPT,
     );
     t.eq(b"SO_SNDLOWAT set", setint(u, SO_SNDLOWAT, 1), ENOPROTOOPT);
-    t.eq(b"SO_SNDLOWAT get", getint(u, SO_SNDLOWAT).1 as i64, 1);
+    t.eq(b"SO_SNDLOWAT get", i64::from(getint(u, SO_SNDLOWAT).1), 1);
     close(u);
     close(c);
     t.done();
@@ -158,7 +158,7 @@ fn test_lengths() {
     t.ok(
         b"get short",
         r == 0 && len == 2 && out[0] == 2 && out[2] == 0xff,
-        len as i64,
+        i64::from(len),
     );
     let mut neg = u32::MAX;
     let (at, len_at) = (&raw mut out as u64, &raw mut neg as u64);
@@ -181,21 +181,25 @@ fn test_bufs() {
     };
     let fd = udp();
     setint(fd, SO_RCVBUF, 4096);
-    t.eq(b"rcvbuf doubled", getint(fd, SO_RCVBUF).1 as i64, 8192);
+    t.eq(b"rcvbuf doubled", i64::from(getint(fd, SO_RCVBUF).1), 8192);
     setint(fd, SO_SNDBUF, 20000);
-    t.eq(b"sndbuf doubled", getint(fd, SO_SNDBUF).1 as i64, 40000);
+    t.eq(b"sndbuf doubled", i64::from(getint(fd, SO_SNDBUF).1), 40000);
     setint(fd, SO_RCVBUF, 0);
     let min = getint(fd, SO_RCVBUF).1;
-    t.ok(b"rcvbuf floor", (2048..5000).contains(&min), min as i64);
+    t.ok(b"rcvbuf floor", (2048..5000).contains(&min), i64::from(min));
     setint(fd, SO_SNDBUF, 0);
     let smin = getint(fd, SO_SNDBUF).1;
-    t.ok(b"sndbuf floor", (2048..10000).contains(&smin), smin as i64);
+    t.ok(
+        b"sndbuf floor",
+        (2048..10000).contains(&smin),
+        i64::from(smin),
+    );
     setint(fd, SO_RCVBUF, i32::MAX);
-    t.eq(b"rcvbuf cap", getint(fd, SO_RCVBUF).1 as i64, cap);
+    t.eq(b"rcvbuf cap", i64::from(getint(fd, SO_RCVBUF).1), cap);
     setint(fd, SO_RCVBUF, -1);
-    t.eq(b"rcvbuf negative", getint(fd, SO_RCVBUF).1 as i64, cap);
+    t.eq(b"rcvbuf negative", i64::from(getint(fd, SO_RCVBUF).1), cap);
     t.eq(b"force as root", setint(fd, SO_RCVBUFFORCE, 1 << 20), 0);
-    t.eq(b"force value", getint(fd, SO_RCVBUF).1 as i64, 2 << 20);
+    t.eq(b"force value", i64::from(getint(fd, SO_RCVBUF).1), 2 << 20);
     close(fd);
     let pid = sys_fork();
     if pid == 0 {
@@ -209,7 +213,7 @@ fn test_bufs() {
     }
     let mut st = 0;
     sys_wait4(pid, Some(&mut st), 0, None);
-    t.eq(b"force unprivileged", st as i64, 0);
+    t.eq(b"force unprivileged", i64::from(st), 0);
     t.done();
 }
 
@@ -217,15 +221,15 @@ fn test_bufs() {
 fn test_identity() {
     let mut t = T::new(b"SOCKOPT_IDENTITY");
     let (u, c) = (udp(), tcp());
-    t.eq(b"udp type", getint(u, SO_TYPE).1 as i64, 2);
-    t.eq(b"udp domain", getint(u, SO_DOMAIN).1 as i64, 2);
-    t.eq(b"udp protocol", getint(u, SO_PROTOCOL).1 as i64, 17);
-    t.eq(b"tcp protocol", getint(c, SO_PROTOCOL).1 as i64, 6);
-    t.eq(b"error", getint(u, SO_ERROR).1 as i64, 0);
-    t.eq(b"acceptconn 0", getint(c, SO_ACCEPTCONN).1 as i64, 0);
+    t.eq(b"udp type", i64::from(getint(u, SO_TYPE).1), 2);
+    t.eq(b"udp domain", i64::from(getint(u, SO_DOMAIN).1), 2);
+    t.eq(b"udp protocol", i64::from(getint(u, SO_PROTOCOL).1), 17);
+    t.eq(b"tcp protocol", i64::from(getint(c, SO_PROTOCOL).1), 6);
+    t.eq(b"error", i64::from(getint(u, SO_ERROR).1), 0);
+    t.eq(b"acceptconn 0", i64::from(getint(c, SO_ACCEPTCONN).1), 0);
     bind(c, LO, 0);
     sys_listen(c, 1);
-    t.eq(b"acceptconn 1", getint(c, SO_ACCEPTCONN).1 as i64, 1);
+    t.eq(b"acceptconn 1", i64::from(getint(c, SO_ACCEPTCONN).1), 1);
     t.eq(b"set SO_TYPE", setint(u, SO_TYPE, 1), ENOPROTOOPT);
     close(u);
     close(c);
@@ -244,9 +248,9 @@ fn test_bools() {
         SO_TIMESTAMP,
     ] {
         t.eq(b"set", setint(fd, opt, 5), 0);
-        t.eq(b"get on", getint(fd, opt).1 as i64, 1);
+        t.eq(b"get on", i64::from(getint(fd, opt).1), 1);
         setint(fd, opt, 0);
-        t.eq(b"get off", getint(fd, opt).1 as i64, 0);
+        t.eq(b"get off", i64::from(getint(fd, opt).1), 0);
     }
     close(fd);
     t.done();
@@ -261,7 +265,7 @@ fn test_linger() {
     let mut out = [0i32; 2];
     let mut len = 8u32;
     sys_getsockopt(fd, SO_LINGER, &mut out, &mut len);
-    t.ok(b"get", out == [1, 7] && len == 8, out[1] as i64);
+    t.ok(b"get", out == [1, 7] && len == 8, i64::from(out[1]));
     t.eq(b"short", sys_setsockopt(fd, SO_LINGER, &l[..1]), EINVAL);
     close(fd);
     t.done();
@@ -279,8 +283,8 @@ fn test_linger_off() {
     let mut len = 8u32;
 
     t.eq(b"get", sys_getsockopt(fd, SO_LINGER, &mut out, &mut len), 0);
-    t.eq(b"off", out[0] as i64, 0);
-    t.eq(b"time", out[1] as i64, 7);
+    t.eq(b"off", i64::from(out[0]), 0);
+    t.eq(b"time", i64::from(out[1]), 7);
     close(fd);
     t.done();
 }
@@ -343,7 +347,7 @@ fn test_bindtodevice() {
     t.ok(
         b"get",
         r == 0 && &out[..3] == b"lo\0" && len == 3,
-        len as i64,
+        i64::from(len),
     );
     let fd2 = udp();
     t.eq(
@@ -360,19 +364,19 @@ fn test_bindtodevice() {
 fn test_ip_opts() {
     let mut t = T::new(b"SOCKOPT_IP");
     let fd = udp();
-    t.eq(b"ttl default", getint(fd, IP_TTL).1 as i64, 64);
+    t.eq(b"ttl default", i64::from(getint(fd, IP_TTL).1), 64);
     let b7 = 7u8;
     t.eq(b"ttl byte", sys_setsockopt(fd, IP_TTL, &b7), 0);
-    t.eq(b"ttl byte get", getint(fd, IP_TTL).1 as i64, 7);
+    t.eq(b"ttl byte get", i64::from(getint(fd, IP_TTL).1), 7);
     t.eq(b"ttl -1", setint(fd, IP_TTL, -1), 0);
-    t.eq(b"ttl reset", getint(fd, IP_TTL).1 as i64, 64);
+    t.eq(b"ttl reset", i64::from(getint(fd, IP_TTL).1), 64);
     t.eq(b"ttl 0", setint(fd, IP_TTL, 0), EINVAL);
     setint(fd, IP_TOS, 0x28);
-    t.eq(b"tos", getint(fd, IP_TOS).1 as i64, 0x28);
+    t.eq(b"tos", i64::from(getint(fd, IP_TOS).1), 0x28);
     setint(fd, IP_PKTINFO, 1);
-    t.eq(b"pktinfo", getint(fd, IP_PKTINFO).1 as i64, 1);
+    t.eq(b"pktinfo", i64::from(getint(fd, IP_PKTINFO).1), 1);
     setint(fd, IP_RECVERR, 1);
-    t.eq(b"recverr", getint(fd, IP_RECVERR).1 as i64, 1);
+    t.eq(b"recverr", i64::from(getint(fd, IP_RECVERR).1), 1);
     close(fd);
     t.done();
 }
@@ -382,10 +386,10 @@ fn test_tcp_opts() {
     let mut t = T::new(b"SOCKOPT_TCP");
     let fd = tcp();
     t.eq(b"nodelay", setint(fd, TCP_NODELAY, 9), 0);
-    t.eq(b"nodelay get", getint(fd, TCP_NODELAY).1 as i64, 1);
+    t.eq(b"nodelay get", i64::from(getint(fd, TCP_NODELAY).1), 1);
     t.eq(b"keepidle 0", setint(fd, TCP_KEEPIDLE, 0), EINVAL);
     t.eq(b"keepidle", setint(fd, TCP_KEEPIDLE, 30), 0);
-    t.eq(b"keepidle get", getint(fd, TCP_KEEPIDLE).1 as i64, 30);
+    t.eq(b"keepidle get", i64::from(getint(fd, TCP_KEEPIDLE).1), 30);
     t.eq(b"keepcnt 128", setint(fd, TCP_KEEPCNT, 128), EINVAL);
     close(fd);
     t.done();

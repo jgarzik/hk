@@ -69,7 +69,7 @@ fn test_timer_create_efault() {
     }
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);
-    verdict(b"TIMER_CREATE_EFAULT", st == 0, (st >> 8) as i64);
+    verdict(b"TIMER_CREATE_EFAULT", st == 0, i64::from(st >> 8));
 }
 
 /// Test timer_create with CLOCK_MONOTONIC
@@ -84,7 +84,7 @@ fn test_timer_create_monotonic() {
 
     if timerid < 0 {
         print(b"TIMER_CREATE_MONOTONIC:FAIL: invalid timerid ");
-        print_num(timerid as i64);
+        print_num(i64::from(timerid));
         return;
     }
 
@@ -343,11 +343,11 @@ fn test_timer_create_multiple() {
         pass(b"TIMER_CREATE_MULTIPLE");
     } else {
         print(b"TIMER_CREATE_MULTIPLE:FAIL: duplicate timer IDs ");
-        print_num(timerid1 as i64);
+        print_num(i64::from(timerid1));
         print(b", ");
-        print_num(timerid2 as i64);
+        print_num(i64::from(timerid2));
         print(b", ");
-        print_num(timerid3 as i64);
+        print_num(i64::from(timerid3));
     }
 
     sys_timer_delete(timerid1);

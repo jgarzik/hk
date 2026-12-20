@@ -54,9 +54,13 @@ fn test_fstat() {
     let (a, b) = (udp(), tcp());
     let (r, mode, ia) = ino(a);
     t.eq(b"fstat", r, 0);
-    t.eq(b"S_IFSOCK", (mode & S_IFMT) as i64, S_IFSOCK as i64);
+    t.eq(b"S_IFSOCK", i64::from(mode & S_IFMT), i64::from(S_IFSOCK));
     let (_, mode_b, ib) = ino(b);
-    t.eq(b"tcp S_IFSOCK", (mode_b & S_IFMT) as i64, S_IFSOCK as i64);
+    t.eq(
+        b"tcp S_IFSOCK",
+        i64::from(mode_b & S_IFMT),
+        i64::from(S_IFSOCK),
+    );
     t.ok(b"inode numbers", ia != 0 && ib != 0 && ia != ib, ia as i64);
     close(a);
     close(b);
@@ -68,7 +72,7 @@ fn test_proc_fd() {
     let mut t = T::new(b"SOCKCORE_PROC_FD");
     let fd = udp();
     let (_, _, i) = ino(fd);
-    let path: Path = Path::new().add(b"/proc/self/fd/").add(fd);
+    let path: Path = Path::new().with(b"/proc/self/fd/").with(fd);
     let mut buf = [0u8; 64];
     let r = sys_readlink(&path, &mut buf);
     let mut want = [0u8; 40];
@@ -235,7 +239,7 @@ fn test_names() {
     let mut t = T::new(b"SOCKCORE_NAMES");
     let fd = udp();
     let (a, p) = name(fd);
-    t.ok(b"unbound name", a == ANY && p == 0, p as i64);
+    t.ok(b"unbound name", a == ANY && p == 0, i64::from(p));
     let mut s = sin(ANY, 0);
     let mut len = 16u32;
     t.eq(b"no peer", sys_getpeername(fd, &mut s, &mut len), ENOTCONN);
@@ -246,7 +250,7 @@ fn test_names() {
     t.ok(
         b"short addrlen",
         r == 0 && l == 16 && short[4] == 0xff && short[0] == 2,
-        l as i64,
+        i64::from(l),
     );
     close(fd);
     t.done();
@@ -318,7 +322,7 @@ fn test_privileged_port() {
         }
         0
     }
-    t.eq(b"child", as_nobody(child) as i64, 0);
+    t.eq(b"child", i64::from(as_nobody(child)), 0);
     t.done();
 }
 
@@ -354,7 +358,7 @@ fn test_reuseport_owner() {
         }
         0
     }
-    t.eq(b"other uid", as_nobody(child) as i64, 0);
+    t.eq(b"other uid", i64::from(as_nobody(child)), 0);
     close(a);
     close(u);
     t.done();
@@ -377,7 +381,7 @@ fn test_unique_tuple() {
     t.eq(b"connect a", connect(a, LO, lp), 0);
     t.eq(b"connect b", connect(b, LO, lp), EADDRNOTAVAIL);
     let c = sys_accept(l) as i32;
-    t.ok(b"accept", c >= 0, c as i64);
+    t.ok(b"accept", c >= 0, i64::from(c));
     for f in [a, b, c, l] {
         close(f);
     }
@@ -393,19 +397,20 @@ fn test_port_parity() {
     bind(l, LO, 0);
     t.eq(b"listen", sys_listen(l, 16), 0);
     let lp = port(l);
-    t.ok(b"listener odd", lp % 2 == 1, lp as i64);
+    t.ok(b"listener odd", lp % 2 == 1, i64::from(lp));
     let mut fds = [0i32; 16];
-    for i in 0..8 {
-        fds[i] = tcp();
-        bind(fds[i], LO, 0);
-        let p = port(fds[i]);
-        t.ok(b"bind odd", p % 2 == 1, p as i64);
+    let (bound, connected) = fds.split_at_mut(8);
+    for fd in bound {
+        *fd = tcp();
+        bind(*fd, LO, 0);
+        let p = port(*fd);
+        t.ok(b"bind odd", p % 2 == 1, i64::from(p));
     }
-    for i in 8..16 {
-        fds[i] = tcp();
-        t.eq(b"connect", connect(fds[i], LO, lp), 0);
-        let p = port(fds[i]);
-        t.ok(b"connect even", p % 2 == 0, p as i64);
+    for fd in connected {
+        *fd = tcp();
+        t.eq(b"connect", connect(*fd, LO, lp), 0);
+        let p = port(*fd);
+        t.ok(b"connect even", p.is_multiple_of(2), i64::from(p));
     }
     for f in fds {
         close(f);
@@ -427,12 +432,12 @@ fn test_nonblock_refused() {
     t.ok(b"connect", r == EINPROGRESS || r == ECONNREFUSED, r);
     if r == EINPROGRESS {
         let (pr, ev) = poll1(fd, 4 /* POLLOUT */, 5000);
-        t.ok(b"poll", pr == 1 && ev & 4 != 0, ev as i64);
-        let err = getint(fd, SO_ERROR).1 as i64;
+        t.ok(b"poll", pr == 1 && ev & 4 != 0, i64::from(ev));
+        let err = i64::from(getint(fd, SO_ERROR).1);
         if !t.eq(b"SO_ERROR", err, -ECONNREFUSED) {
             refused_diag(fd, dead, ev);
         }
-        t.eq(b"SO_ERROR cleared", getint(fd, SO_ERROR).1 as i64, 0);
+        t.eq(b"SO_ERROR cleared", i64::from(getint(fd, SO_ERROR).1), 0);
     }
     close(fd);
     let b = tcp();
@@ -461,11 +466,11 @@ fn refused_diag(fd: i32, dead: u16, ev: i16) {
     sys_getpeername(fd, &mut ra, &mut rlen);
     print(b"  poll ev, tcp state, dead port, local port, peer port:");
     for n in [
-        ev as i64,
-        info[0] as i64,
-        dead as i64,
-        lp as i64,
-        u16::from_be(ra.sin_port) as i64,
+        i64::from(ev),
+        i64::from(info[0]),
+        i64::from(dead),
+        i64::from(lp),
+        i64::from(u16::from_be(ra.sin_port)),
     ] {
         num(n);
     }
@@ -534,7 +539,7 @@ fn test_churn() {
         let c = tcp();
         let r = connect(c, LO, fixed);
         let a = sys_accept(l) as i32;
-        if !t.eq(b"pair connect", r, 0) || !t.ok(b"pair accept", a >= 0, a as i64) {
+        if !t.eq(b"pair connect", r, 0) || !t.ok(b"pair accept", a >= 0, i64::from(a)) {
             close(c);
             break;
         }

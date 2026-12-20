@@ -115,7 +115,7 @@ fn spawn_sleeper(path: &CStr) -> i64 {
 
 /// /proc/<pid>/maps
 fn proc_maps(pid: i64) -> Path {
-    Path::new().add(b"/proc/").add(pid).add(b"/maps")
+    Path::new().with(b"/proc/").with(pid).with(b"/maps")
 }
 
 fn verdict(name: &[u8], ok: bool, got: [i64; 4]) {
@@ -180,6 +180,6 @@ fn exec_writer() {
     verdict(
         b"ETXTBSY_EXEC",
         src >= 0 && off > 0 && code == 42,
-        [src, off, code as i64, 0],
+        [src, off, i64::from(code), 0],
     );
 }

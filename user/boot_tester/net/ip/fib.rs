@@ -38,7 +38,7 @@ fn gw_of(nl: &mut Nl, dst: [u8; 4], tos: u8) -> i64 {
 }
 
 /// What `f` makes of the route to `dst` with `tos`, an error as it is
-fn get_route(nl: &mut Nl, dst: [u8; 4], tos: u8, f: &dyn Fn(&Msg) -> i64) -> i64 {
+fn get_route(nl: &mut Nl, dst: [u8; 4], tos: u8, f: &dyn Fn(&Msg<'_>) -> i64) -> i64 {
     let mut h = rtmsg(32, 0, 0, 0, 0);
     h[3] = tos;
     let mut r = Req::new(RTM_GETROUTE, 0, &h);
@@ -243,13 +243,13 @@ fn linkdown_local(name: &'static [u8]) -> bool {
     for (i, a) in [ME, ADDED].into_iter().enumerate() {
         let (mut net, mut bcast, mut peer) = (a, a, a);
         (net[3], bcast[3], peer[3]) = (0, 255, 9);
-        let rtype = |m: &Msg| i64::from(m.body[7]);
+        let rtype = |m: &Msg<'_>| i64::from(m.body[7]);
         let r = get_route(&mut w.nl, a, 0, &rtype);
         t.eq(b"own address is local", r, i64::from(RTN_LOCAL));
         let fd = sk::udp();
         t.eq(b"bind", sk::bind(fd, a, 6610 + i as u16), 0);
         sys_close(fd as u64);
-        let oif = |m: &Msg| m.attr(12, RTA_OIF).map_or(0, |o| i64::from(o[0]));
+        let oif = |m: &Msg<'_>| m.attr(12, RTA_OIF).map_or(0, |o| i64::from(o[0]));
         let r = get_route(&mut w.nl, peer, 0, &oif);
         t.eq(b"others by the default route", r, i64::from(d as u8));
         t.eq(b"net", flags_of(&mut w.nl, net) & 0xff, DOWN);
@@ -290,7 +290,7 @@ fn mpath_devdel(name: &'static [u8]) -> bool {
     set_flags(&mut w.nl, d, IFF_UP, IFF_UP);
     let net = [172, 31, 4, 0];
     let mut hops = [0u8; 16];
-    for (h, oif) in hops.chunks_exact_mut(8).zip([w.host, d]) {
+    for (h, oif) in hops.as_chunks_mut::<8>().0.iter_mut().zip([w.host, d]) {
         h[..2].copy_from_slice(&8u16.to_ne_bytes());
         h[4..8].copy_from_slice(&oif.to_ne_bytes());
     }

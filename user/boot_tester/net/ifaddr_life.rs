@@ -162,12 +162,13 @@ fn get_route_prefsrc(nl: &mut Nl, dst: [u8; 4]) -> Option<[u8; 4]> {
     let mut out = None;
     if n > 0 {
         each_msg(&buf[..n as usize], &mut |m| {
-            if m.seq == seq && m.ty == RTM_NEWROUTE && m.body.len() >= 12 {
-                if let Some(p) = m.attr(12, RTA_PREFSRC) {
-                    if p.len() >= 4 {
-                        out = Some([p[0], p[1], p[2], p[3]]);
-                    }
-                }
+            if m.seq == seq
+                && m.ty == RTM_NEWROUTE
+                && m.body.len() >= 12
+                && let Some(p) = m.attr(12, RTA_PREFSRC)
+                && p.len() >= 4
+            {
+                out = Some([p[0], p[1], p[2], p[3]]);
             }
         });
     }
@@ -219,15 +220,19 @@ fn test_cacheinfo(name: &'static [u8]) -> bool {
         t.ok(
             b"starts deprecated",
             (e.flags & IFA_F_DEPRECATED) != 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
         t.ok(
             b"not permanent",
             (e.flags & IFA_F_PERMANENT) == 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
-        t.eq(b"pref 0", e.pref as i64, 0);
-        t.ok(b"valid <= 30", e.valid > 0 && e.valid <= 30, e.valid as i64);
+        t.eq(b"pref 0", i64::from(e.pref), 0);
+        t.ok(
+            b"valid <= 30",
+            e.valid > 0 && e.valid <= 30,
+            i64::from(e.valid),
+        );
     } else {
         t.ok(b"find dep", false, 0);
     }
@@ -248,14 +253,18 @@ fn test_cacheinfo(name: &'static [u8]) -> bool {
         t.ok(
             b"now permanent",
             (e.flags & IFA_F_PERMANENT) != 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
         t.ok(
             b"not deprecated",
             (e.flags & IFA_F_DEPRECATED) == 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
-        t.eq(b"valid inf", e.valid as i64, INFINITY_LIFE_TIME as i64);
+        t.eq(
+            b"valid inf",
+            i64::from(e.valid),
+            i64::from(INFINITY_LIFE_TIME),
+        );
     } else {
         t.ok(b"find inf", false, 0);
     }
@@ -271,14 +280,14 @@ fn test_cacheinfo(name: &'static [u8]) -> bool {
         t.ok(
             b"temp !perm",
             (e.flags & IFA_F_PERMANENT) == 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
         t.ok(
             b"temp !dep initially",
             (e.flags & IFA_F_DEPRECATED) == 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
-        t.ok(b"temp valid <= 2", e.valid <= 2, e.valid as i64);
+        t.ok(b"temp valid <= 2", e.valid <= 2, i64::from(e.valid));
     } else {
         t.ok(b"find temp", false, 0);
     }
@@ -325,17 +334,17 @@ fn test_cacheinfo(name: &'static [u8]) -> bool {
         t.ok(
             b"siocsifaddr perm",
             (e.flags & IFA_F_PERMANENT) != 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
         t.eq(
             b"siocsifaddr pref inf",
-            e.pref as i64,
-            INFINITY_LIFE_TIME as i64,
+            i64::from(e.pref),
+            i64::from(INFINITY_LIFE_TIME),
         );
         t.eq(
             b"siocsifaddr valid inf",
-            e.valid as i64,
-            INFINITY_LIFE_TIME as i64,
+            i64::from(e.valid),
+            i64::from(INFINITY_LIFE_TIME),
         );
     } else {
         t.ok(b"siocsifaddr found", false, 0);
@@ -378,12 +387,12 @@ fn test_promote(name: &'static [u8]) -> bool {
         t.ok(
             b"p0 primary",
             (p.flags & IFA_F_SECONDARY) == 0,
-            p.flags as i64,
+            i64::from(p.flags),
         );
         t.ok(
             b"s0a secondary",
             (s.flags & IFA_F_SECONDARY) != 0,
-            s.flags as i64,
+            i64::from(s.flags),
         );
     }
     t.eq(
@@ -483,7 +492,7 @@ fn test_promote(name: &'static [u8]) -> bool {
         t.ok(
             b"s1a promoted",
             (e.flags & IFA_F_SECONDARY) == 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
     } else {
         t.ok(b"s1a kept", false, 0);
@@ -492,7 +501,7 @@ fn test_promote(name: &'static [u8]) -> bool {
         t.ok(
             b"s1b still sec",
             (e.flags & IFA_F_SECONDARY) != 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
     } else {
         t.ok(b"s1b kept", false, 0);
@@ -513,7 +522,7 @@ fn test_promote(name: &'static [u8]) -> bool {
         t.ok(
             b"s1b promoted",
             (e.flags & IFA_F_SECONDARY) == 0,
-            e.flags as i64,
+            i64::from(e.flags),
         );
     } else {
         t.ok(b"s1b kept 2", false, 0);

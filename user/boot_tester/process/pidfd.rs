@@ -355,7 +355,7 @@ fn test_pidfd_poll_exit() {
     if fds[0].revents & POLLIN == 0 {
         fail_num(
             b"PIDFD_POLL:FAIL: POLLIN not set, revents=",
-            fds[0].revents as i64,
+            i64::from(fds[0].revents),
         );
         sys_close(pidfd as u64);
         sys_wait4(-1, None, 0, None);
@@ -430,10 +430,10 @@ fn test_pidfd_fdinfo() {
 
     // Build path: /proc/<pid>/fdinfo/<fd>
     let path: Path = Path::new()
-        .add(b"/proc/")
-        .add(pid)
-        .add(b"/fdinfo/")
-        .add(pidfd);
+        .with(b"/proc/")
+        .with(pid)
+        .with(b"/fdinfo/")
+        .with(pidfd);
 
     // Open and read the fdinfo file
     let fd = sys_open(&path, 0, 0);
@@ -507,7 +507,7 @@ fn test_waitid_p_pidfd() {
     // Check that si_pid matches child_pid
     if info.si_pid != child_pid as i32 {
         print(b"WAITID_PIDFD:FAIL: si_pid=");
-        print_num(info.si_pid as i64);
+        print_num(i64::from(info.si_pid));
         print(b" expected ");
         print_num(child_pid);
         println(b"");
@@ -688,7 +688,7 @@ fn clone_pidfd_efault() -> i32 {
         sys_exit(0);
     }
     let args = CloneArgs::new(CLONE_PIDFD, SIGCHLD);
-    let null = sys_clone3(&args, core::mem::size_of::<CloneArgs>());
+    let null = sys_clone3(&args, core::mem::size_of::<CloneArgs<'_>>());
     if null == 0 {
         sys_exit(0);
     }

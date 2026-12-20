@@ -87,11 +87,11 @@ fn inner(b: Option<&[u8]>) -> Msg<'_> {
     }
 }
 
-fn val(m: &Msg, ty: u16) -> i64 {
+fn val(m: &Msg<'_>, ty: u16) -> i64 {
     m.attr_u32(0, ty).map_or(-1, i64::from)
 }
 
-fn val64(m: &Msg, ty: u16) -> i64 {
+fn val64(m: &Msg<'_>, ty: u16) -> i64 {
     m.attr(0, ty)
         .and_then(|b| b.try_into().ok())
         .map_or(-1, i64::from_ne_bytes)
@@ -99,7 +99,7 @@ fn val64(m: &Msg, ty: u16) -> i64 {
 
 /// Send `r`: its error, the offset of the bad attribute (-1: none), and
 /// the policy it failed to `f`
-fn err(nl: &mut Nl, r: &mut Req, f: &mut dyn FnMut(&Msg)) -> (i64, i64) {
+fn err(nl: &mut Nl, r: &mut Req, f: &mut dyn FnMut(&Msg<'_>)) -> (i64, i64) {
     r.set_flags(r.flags() | NLM_F_ACK);
     let seq = nl.send(r);
     let buf = &mut *rxbuf();
@@ -123,7 +123,7 @@ fn err(nl: &mut Nl, r: &mut Req, f: &mut dyn FnMut(&Msg)) -> (i64, i64) {
 }
 
 /// No one minds the policy
-fn any(_: &Msg) {}
+fn any(_: &Msg<'_>) {}
 
 /// struct ifinfomsg of link `index` and type `ty`
 fn ifinfo(ty: u16, index: i32) -> [u8; 16] {

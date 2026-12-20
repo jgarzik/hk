@@ -183,7 +183,7 @@ fn exchange_dirs() {
 
 /// `prefix` and `n` bytes `c`
 fn named(prefix: &[u8], c: u8, n: usize) -> Path {
-    (0..n).fold(Path::new().add(prefix), |p, _| p.add(&[c]))
+    (0..n).fold(Path::new().with(prefix), |p, _| p.with(&[c]))
 }
 
 /// The cwd is `want`

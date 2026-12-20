@@ -105,11 +105,11 @@ impl Peer {
             lo,
             NLM_F_CREATE | NLM_F_EXCL,
         );
-        if !t.eq(b"route add", r as i64, 0) {
+        if !t.eq(b"route add", i64::from(r), 0) {
             return None;
         }
         let raw = sys_socket(AF_INET, SOCK_RAW, IPPROTO_RAW) as i32;
-        let cap = sys_socket(AF_PACKET, SOCK_DGRAM, ETH_P_IP.to_be() as i32) as i32;
+        let cap = sys_socket(AF_PACKET, SOCK_DGRAM, i32::from(ETH_P_IP.to_be())) as i32;
         let mut sll = [0u8; 20];
         sll[0..2].copy_from_slice(&(AF_PACKET as u16).to_ne_bytes());
         sll[2..4].copy_from_slice(&ETH_P_IP.to_be_bytes());
@@ -130,17 +130,15 @@ impl Peer {
 
     /// Send a segment VOID:PEER_PORT -> 127.0.0.1:`dport` (no options)
     pub(crate) fn send(&self, dport: u16, seq: u32, ack: u32, flags: u8) -> i64 {
-        self.send_full(PEER_PORT, dport, seq, ack, flags, &[], &[])
+        self.send_full((PEER_PORT, dport), seq, ack, flags, &[], &[])
     }
 
-    /// [`Peer::send`] from port `sport`, with TCP options `opts` (padded
+    /// [`Peer::send`] between any ports, with TCP options `opts` (padded
     /// by the caller to a multiple of 4) and payload `data`; the IP
     /// length on success
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_full(
         &self,
-        sport: u16,
-        dport: u16,
+        (sport, dport): (u16, u16),
         seq: u32,
         ack: u32,
         flags: u8,
@@ -150,7 +148,7 @@ impl Peer {
         let mut p = [0u8; 1500];
         let hl = 20 + opts.len();
         let n = 20 + hl + data.len();
-        if opts.len() % 4 != 0 || hl > 60 || n > p.len() {
+        if !opts.len().is_multiple_of(4) || hl > 60 || n > p.len() {
             return -1;
         }
         p[..20].copy_from_slice(&[
@@ -174,13 +172,13 @@ impl Peer {
     }
 
     /// The next segment within `ms` from 127.0.0.1:`port` to the peer
-    pub(crate) fn from(&self, port: u16, ms: u64) -> Option<Seg> {
-        self.from_to(port, PEER_PORT, ms)
+    pub(crate) fn next_from(&self, port: u16, ms: u64) -> Option<Seg> {
+        self.next_from_to(port, PEER_PORT, ms)
     }
 
     /// The next segment within `ms` from 127.0.0.1:`port` to the
     /// peer's port `pport`
-    pub(crate) fn from_to(&self, port: u16, pport: u16, ms: u64) -> Option<Seg> {
+    pub(crate) fn next_from_to(&self, port: u16, pport: u16, ms: u64) -> Option<Seg> {
         let end = now_ms() + ms;
         let mut b = [0u8; 256];
         loop {
@@ -293,11 +291,11 @@ fn test_simopen_close() {
     bind(a, LO, 0);
     let pa = port(a);
     t.eq(b"connect", connect(a, VOID, PEER_PORT), EINPROGRESS);
-    let (f, iss, _) = got(peer.from(pa, 1000));
+    let (f, iss, _) = got(peer.next_from(pa, 1000));
     t.eq(b"syn", f, i64::from(SYN));
     // Crossed SYNs: SYN_RECEIVED, a SYN-ACK
     t.eq(b"peer syn", peer.send(pa, Y, 0, SYN), 40);
-    let (f, seq, ack) = got(peer.from(pa, 1000));
+    let (f, seq, ack) = got(peer.next_from(pa, 1000));
     t.ok(
         b"syn-ack",
         f == i64::from(SYN | ACK) && seq == iss && ack == Y + 1,
@@ -305,12 +303,16 @@ fn test_simopen_close() {
     );
     t.eq(b"syn_recv", tcp_state(a), SYN_RECV);
     close(a);
-    let (f, seq, ack) = got(peer.from(pa, 1000));
+    let (f, seq, ack) = got(peer.next_from(pa, 1000));
     t.eq(b"close sends fin", f, i64::from(FIN | ACK));
-    t.ok(b"fin numbers", seq == iss + 1 && ack == Y + 1, seq as i64);
+    t.ok(
+        b"fin numbers",
+        seq == iss + 1 && ack == Y + 1,
+        i64::from(seq),
+    );
     // FIN_WAIT_1 with the SYN-ACK unacknowledged: the timeout resends
     // the SYN-ACK
-    let (f, seq, ack) = got(peer.from(pa, 5000));
+    let (f, seq, ack) = got(peer.next_from(pa, 5000));
     t.ok(
         b"syn-ack again",
         f == i64::from(SYN | ACK) && seq == iss && ack == Y + 1,
@@ -319,7 +321,7 @@ fn test_simopen_close() {
     // SYN and FIN acknowledged, then the peer's FIN: TIME_WAIT's ACK
     t.eq(b"peer ack", peer.send(pa, Y + 1, iss + 2, ACK), 40);
     t.eq(b"peer fin", peer.send(pa, Y + 1, iss + 2, FIN | ACK), 40);
-    let (f, seq, ack) = got(peer.from(pa, 1000));
+    let (f, seq, ack) = got(peer.next_from(pa, 1000));
     t.ok(
         b"fin acked",
         f == i64::from(ACK) && seq == iss + 2 && ack == Y + 2,
@@ -339,13 +341,13 @@ fn test_simopen_synack() {
     bind(a, LO, 0);
     let pa = port(a);
     t.eq(b"connect", connect(a, VOID, PEER_PORT), EINPROGRESS);
-    let (f, iss, _) = got(peer.from(pa, 1000));
+    let (f, iss, _) = got(peer.next_from(pa, 1000));
     t.eq(b"syn", f, i64::from(SYN));
     t.eq(b"peer syn", peer.send(pa, Y, 0, SYN), 40);
-    let (f, _, _) = got(peer.from(pa, 1000));
+    let (f, _, _) = got(peer.next_from(pa, 1000));
     t.eq(b"syn-ack", f, i64::from(SYN | ACK));
     t.eq(b"peer syn-ack", peer.send(pa, Y, iss + 1, SYN | ACK), 40);
-    let (f, seq, ack) = got(peer.from(pa, 1000));
+    let (f, seq, ack) = got(peer.next_from(pa, 1000));
     t.ok(
         b"acked",
         f == i64::from(ACK) && seq == iss + 1 && ack == Y + 1,
@@ -372,16 +374,16 @@ fn test_listen_close_req() {
     let pl = port(l);
     t.eq(b"listen", sys_listen(l, 8), 0);
     t.eq(b"peer syn", peer.send(pl, Y, 0, SYN), 40);
-    let (f, s, ack) = got(peer.from(pl, 1000));
+    let (f, s, ack) = got(peer.next_from(pl, 1000));
     t.ok(b"syn-ack", f == i64::from(SYN | ACK) && ack == Y + 1, f);
     // Neither a RST at close nor a SYN-ACK resent after it
     close(l);
-    t.eq(b"silent", got(peer.from(pl, 1500)).0, -1);
+    t.eq(b"silent", got(peer.next_from(pl, 1500)).0, -1);
     // The request is gone: the completing ACK finds no socket
     t.eq(b"peer ack", peer.send(pl, Y + 1, s + 1, ACK), 40);
-    let (f, seq, _) = got(peer.from(pl, 1000));
+    let (f, seq, _) = got(peer.next_from(pl, 1000));
     t.eq(b"reset", f, i64::from(RST));
-    t.ok(b"reset seq", seq == s + 1, seq as i64);
+    t.ok(b"reset seq", seq == s + 1, i64::from(seq));
     t.done();
 }
 
@@ -396,7 +398,11 @@ fn test_listen_close_rebind() {
     let pl = port(l);
     t.eq(b"listen", sys_listen(l, 8), 0);
     t.eq(b"peer syn", peer.send(pl, Y, 0, SYN), 40);
-    t.eq(b"syn-ack", got(peer.from(pl, 1000)).0, i64::from(SYN | ACK));
+    t.eq(
+        b"syn-ack",
+        got(peer.next_from(pl, 1000)).0,
+        i64::from(SYN | ACK),
+    );
     close(l);
     let n = tcp();
     t.eq(b"rebind", bind(n, LO, pl), 0);

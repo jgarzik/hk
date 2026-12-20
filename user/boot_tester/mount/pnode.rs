@@ -75,7 +75,7 @@ fn unshare_userns() -> R {
         let mut st: i32 = 0;
         sys_wait4(pid, Some(&mut st), 0, None);
         let code = (st >> 8) & 0xff;
-        check(b"slave copy", st & 0x7f == 0 && code == 0, code as i64)
+        check(b"slave copy", st & 0x7f == 0 && code == 0, i64::from(code))
     })();
     sys_umount2(c"/tmp/uu_a", MNT_DETACH);
     rmdirs(&dirs);
@@ -292,7 +292,7 @@ fn opt_in(file: &CStr, mp: &[u8], key: &[u8]) -> u64 {
         if f.len() > key.len() && f.starts_with(key) && f[key.len()] == b':' {
             let mut v = 0u64;
             for &c in &f[key.len() + 1..] {
-                v = v * 10 + (c - b'0') as u64;
+                v = v * 10 + u64::from(c - b'0');
             }
             return v;
         }
@@ -433,7 +433,7 @@ fn unshare_unbindable() -> R {
         }
         let mut st = 0i32;
         sys_wait4(pid, Some(&mut st), 0, None);
-        check(b"child", st == 0, (st >> 8) as i64)
+        check(b"child", st == 0, i64::from(st >> 8))
     })();
     sys_umount2(c"/tmp/puu_b", 0);
     sys_umount2(c"/tmp/puu_a", 0);
@@ -463,7 +463,7 @@ fn unshare_peer() -> R {
         }
         let mut ws = 0i32;
         sys_wait4(pid, Some(&mut ws), 0, None);
-        check(b"child", ws == 0, (ws >> 8) as i64)?;
+        check(b"child", ws == 0, i64::from(ws >> 8))?;
         check(b"seen here", mounted(c"/tmp/pn/c", d), -1)?;
         check(b"umount", sys_umount2(c"/tmp/pn/c", 0) == 0, -1)?;
         check(b"gone", dev(c"/tmp/pn/c/x") == Err(ENOENT), -1)
@@ -557,7 +557,7 @@ fn unbind_then_shared() -> R {
 
 /// /proc/<pid>/mountinfo
 fn mountinfo_of(pid: i64) -> Path {
-    Path::new().add(b"/proc/").add(pid).add(b"/mountinfo")
+    Path::new().with(b"/proc/").with(pid).with(b"/mountinfo")
 }
 
 /// A slave whose master group has no member under the reader's root
@@ -606,7 +606,7 @@ fn propagate_from() -> R {
         let pid = sys_fork();
         if pid == 0 {
             let ok = sys_chroot(c"/tmp/pf/vis") == 0;
-            sys_write(ready[1] as u64, &[ok as u8]);
+            sys_write(ready[1] as u64, &[u8::from(ok)]);
             let mut b = [0u8; 1];
             sys_read(go[0] as u64, &mut b);
             sys_exit(0);
@@ -667,5 +667,5 @@ fn pivot_shared() -> R {
     }
     let mut ws = 0i32;
     sys_wait4(pid, Some(&mut ws), 0, None);
-    check(b"child", ws == 0, (ws >> 8) as i64)
+    check(b"child", ws == 0, i64::from(ws >> 8))
 }

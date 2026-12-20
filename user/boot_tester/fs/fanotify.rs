@@ -66,7 +66,7 @@ fn test_fanotify_mark_args() {
     );
     let fo = FAN_MARK_FLUSH | FAN_MARK_ONLYDIR;
     t.eq(b"flush flags", mark(9999, fo, 0, AT_FDCWD, None), EINVAL);
-    let fd = sys_fanotify_init(0, O_RDONLY as u32);
+    let fd = sys_fanotify_init(0, O_RDONLY);
     if !t.ok(b"init", fd >= 0, fd) {
         t.done();
         return;
@@ -108,7 +108,7 @@ fn test_fanotify_mark_args() {
 
 /// Test basic fanotify_init creation
 fn test_fanotify_init() {
-    let fd = sys_fanotify_init(0, O_RDONLY as u32);
+    let fd = sys_fanotify_init(0, O_RDONLY);
     if fd < 0 {
         fail_num(b"FANOTIFY_INIT:FAIL: returned ", fd);
         return;
@@ -126,7 +126,7 @@ fn test_fanotify_init() {
 /// Test fanotify_init with flags
 fn test_fanotify_init_flags() {
     // Test with FAN_NONBLOCK
-    let fd = sys_fanotify_init(FAN_NONBLOCK, O_RDONLY as u32);
+    let fd = sys_fanotify_init(FAN_NONBLOCK, O_RDONLY);
     if fd < 0 {
         fail_num(b"FANOTIFY_INIT_FLAGS:FAIL: NONBLOCK returned ", fd);
         return;
@@ -134,7 +134,7 @@ fn test_fanotify_init_flags() {
     sys_close(fd as u64);
 
     // Test with FAN_CLOEXEC
-    let fd = sys_fanotify_init(FAN_CLOEXEC, O_RDONLY as u32);
+    let fd = sys_fanotify_init(FAN_CLOEXEC, O_RDONLY);
     if fd < 0 {
         fail_num(b"FANOTIFY_INIT_FLAGS:FAIL: CLOEXEC returned ", fd);
         return;
@@ -142,7 +142,7 @@ fn test_fanotify_init_flags() {
     sys_close(fd as u64);
 
     // Test with both flags
-    let fd = sys_fanotify_init(FAN_NONBLOCK | FAN_CLOEXEC, O_RDONLY as u32);
+    let fd = sys_fanotify_init(FAN_NONBLOCK | FAN_CLOEXEC, O_RDONLY);
     if fd < 0 {
         fail_num(b"FANOTIFY_INIT_FLAGS:FAIL: both flags returned ", fd);
         return;
@@ -154,7 +154,7 @@ fn test_fanotify_init_flags() {
 
 /// Test fanotify_mark on an inode
 fn test_fanotify_mark_inode() {
-    let fd = sys_fanotify_init(0, O_RDONLY as u32);
+    let fd = sys_fanotify_init(0, O_RDONLY);
     if fd < 0 {
         fail_num(b"FANOTIFY_MARK_INODE:FAIL: init returned ", fd);
         return;
@@ -192,7 +192,7 @@ fn test_fanotify_mark_invalid_fd() {
 /// Test fanotify_init with invalid flags
 fn test_fanotify_init_invalid_flags() {
     // Test with completely invalid flags (should fail)
-    let fd = sys_fanotify_init(0x80000000, O_RDONLY as u32);
+    let fd = sys_fanotify_init(0x80000000, O_RDONLY);
     if fd >= 0 {
         sys_close(fd as u64);
         println(b"FANOTIFY_INIT_INVALID:FAIL: invalid flags should fail");

@@ -170,7 +170,7 @@ fn get_race() -> R {
         check(b"children", ran, 0)?;
         for k in 0..KEYS {
             let first = ids[k].load(Ordering::Relaxed);
-            check(b"semget", first >= 0, first as i64)?;
+            check(b"semget", first >= 0, i64::from(first))?;
             for i in 1..PROCS {
                 let id = ids[i * KEYS + k].load(Ordering::Relaxed);
                 check(b"same id", id == first, k as i64)?;
@@ -187,7 +187,7 @@ fn get_race() -> R {
     let r = (|| {
         check(b"excl children", ran, 0)?;
         for k in 0..KEYS {
-            let rs = (0..PROCS).map(|i| res[i * KEYS + k].load(Ordering::Relaxed) as i64);
+            let rs = (0..PROCS).map(|i| i64::from(res[i * KEYS + k].load(Ordering::Relaxed)));
             let won = rs.clone().filter(|&r| r >= 0).count();
             let lost = rs.filter(|&r| r == EEXIST).count();
             check(b"one creator", won == 1, won as i64)?;
@@ -245,7 +245,7 @@ impl Set {
         sys_semctl(self.0, num, sem::GETVAL, 0)
     }
     fn op(&self, sops: &[Sembuf]) -> i64 {
-        sys_semop(self.0, &sops)
+        sys_semop(self.0, sops)
     }
 }
 
@@ -266,7 +266,7 @@ fn mono_ms() -> i64 {
 
 fn sem_dupsop() -> R {
     let set = Set::new(1);
-    check(b"semget", set.0 >= 0, set.0 as i64)?;
+    check(b"semget", set.0 >= 0, i64::from(set.0))?;
     set.set(0, 1);
     let nw = IPC_NOWAIT as i16;
     let r = set.op(&[Sembuf::new(0, -1, nw), Sembuf::new(0, -1, nw)]);
@@ -279,7 +279,7 @@ fn sem_dupsop() -> R {
 
 fn sem_nowait_per_op() -> R {
     let set = Set::new(2);
-    check(b"semget", set.0 >= 0, set.0 as i64)?;
+    check(b"semget", set.0 >= 0, i64::from(set.0))?;
     // sem 0 is 0: its -1 blocks; IPC_NOWAIT is only on sem 1's +1
     let sops = [Sembuf::new(0, -1, 0), Sembuf::new(1, 1, IPC_NOWAIT as i16)];
     let ts = Timespec {
@@ -323,13 +323,13 @@ fn mutex_child(i: usize, out: &[AtomicI32]) {
 
 fn sem_mutex_stress() -> R {
     let set = Set::new(1);
-    check(b"semget", set.0 >= 0, set.0 as i64)?;
+    check(b"semget", set.0 >= 0, i64::from(set.0))?;
     set.set(0, 1);
     let sh_map = shared(2 + PROCS);
     let sh = sh_map.ints(0, 2 + PROCS);
     sh[0].store(set.0, Ordering::Relaxed);
     let ran = in_children(mutex_child, sh);
-    let count = sh[1].load(Ordering::Relaxed) as i64;
+    let count = i64::from(sh[1].load(Ordering::Relaxed));
     let failed = (0..PROCS).any(|i| sh[2 + i].load(Ordering::Relaxed) != 0);
     sh_map.unmap();
     check(b"children", ran && !failed, 0)?;
@@ -341,7 +341,7 @@ const UNITS: i32 = 100;
 
 fn transfer_child(i: usize, out: &[AtomicI32]) {
     let id = out[0].load(Ordering::Relaxed);
-    let (a, b) = if i % 2 == 0 { (0, 1) } else { (1, 0) };
+    let (a, b) = if i.is_multiple_of(2) { (0, 1) } else { (1, 0) };
     let mv = [Sembuf::new(a, -1, IPC_NOWAIT as i16), Sembuf::new(b, 1, 0)];
     for _ in 0..ROUNDS {
         sys_semop(id, &mv);
@@ -350,7 +350,7 @@ fn transfer_child(i: usize, out: &[AtomicI32]) {
 
 fn sem_getall_sum() -> R {
     let set = Set::new(2);
-    check(b"semget", set.0 >= 0, set.0 as i64)?;
+    check(b"semget", set.0 >= 0, i64::from(set.0))?;
     set.set(0, UNITS as u64);
     let sh_map = shared(1);
     let sh = sh_map.ints(0, 1);
@@ -368,7 +368,7 @@ fn sem_getall_sum() -> R {
         let mut v = [0u16; 2];
         // SAFETY: the set has two semaphores
         unsafe { sys_semctl_getall(set.0, &mut v) };
-        let sum = v[0] as i32 + v[1] as i32;
+        let sum = i32::from(v[0]) + i32::from(v[1]);
         if sum != UNITS {
             bad = Some(sum);
             break;
@@ -379,7 +379,7 @@ fn sem_getall_sum() -> R {
         sys_wait4(p, Some(&mut ws), 0, None);
     }
     sh_map.unmap();
-    check(b"sum", bad.is_none(), bad.unwrap_or(0) as i64)
+    check(b"sum", bad.is_none(), i64::from(bad.unwrap_or(0)))
 }
 
 const UNDO: i16 = hk_syscall::SEM_UNDO;
@@ -388,20 +388,20 @@ const UNDO: i16 = hk_syscall::SEM_UNDO;
 /// expect the semaphore at `want` after its exit undo
 fn sem_undo(child: fn(i32) -> u64, want: i64) -> R {
     let set = Set::new(1);
-    check(b"semget", set.0 >= 0, set.0 as i64)?;
+    check(b"semget", set.0 >= 0, i64::from(set.0))?;
     let pid = sys_fork();
     if pid == 0 {
         sys_exit(child(set.0));
     }
     let mut ws = 0;
     sys_wait4(pid, Some(&mut ws), 0, None);
-    check(b"child", ws == 0, (ws >> 8) as i64)?;
+    check(b"child", ws == 0, i64::from(ws >> 8))?;
     check(b"value", set.get(0) == want, set.get(0))
 }
 
 fn undo_exit_child(id: i32) -> u64 {
     let op = [Sembuf::new(0, 3, UNDO)];
-    (sys_semop(id, &op) != 0) as u64
+    u64::from(sys_semop(id, &op) != 0)
 }
 
 /// The middle process: its CLONE_SYSVSEM child's +3 stays after that
@@ -410,7 +410,7 @@ fn undo_sysvsem_child(id: i32) -> u64 {
     let pid = sys_clone(SIGCHLD | CLONE_SYSVSEM, None, None);
     if pid == 0 {
         let op = [Sembuf::new(0, 3, UNDO)];
-        sys_exit((sys_semop(id, &op) != 0) as u64);
+        sys_exit(u64::from(sys_semop(id, &op) != 0));
     }
     if pid < 0 {
         return 2;
@@ -420,13 +420,13 @@ fn undo_sysvsem_child(id: i32) -> u64 {
     if ws != 0 {
         return 3;
     }
-    (sys_semctl(id, 0, sem::GETVAL, 0) != 3) as u64 * 4
+    u64::from(sys_semctl(id, 0, sem::GETVAL, 0) != 3) * 4
 }
 
 /// A child's +3 is undone by its unshare(CLONE_NEWIPC), while it lives
 fn sem_undo_unshare_ipc() -> R {
     let set = Set::new(1);
-    check(b"semget", set.0 >= 0, set.0 as i64)?;
+    check(b"semget", set.0 >= 0, i64::from(set.0))?;
     let flag_map = shared(1);
     let flag = flag_map.ints(0, 1);
     let pid = sys_fork();
@@ -469,7 +469,7 @@ fn undo_setval_child(id: i32) -> u64 {
     if sys_semop(id, &op) != 0 {
         return 1;
     }
-    (sys_semctl(id, 0, sem::SETVAL, 5) != 0) as u64 * 2
+    u64::from(sys_semctl(id, 0, sem::SETVAL, 5) != 0) * 2
 }
 
 fn undo_erange_child(id: i32) -> u64 {
@@ -489,7 +489,7 @@ fn undo_erange_child(id: i32) -> u64 {
     }
     // The failed semop changed nothing: value 1; the exit adds -32768
     // and clamps at 0
-    (sys_semctl(id, 0, sem::GETVAL, 0) != 1) as u64 * 4
+    u64::from(sys_semctl(id, 0, sem::GETVAL, 0) != 1) * 4
 }
 
 fn undo_rmid_child(id: i32) -> u64 {
@@ -521,11 +521,11 @@ fn undo_rmid_child(id: i32) -> u64 {
 
 fn sem_undo_wake() -> R {
     let set = Set::new(1);
-    check(b"semget", set.0 >= 0, set.0 as i64)?;
+    check(b"semget", set.0 >= 0, i64::from(set.0))?;
     let pid = sys_fork();
     if pid == 0 {
         let down = [Sembuf::new(0, -1, UNDO)];
-        sys_exit((timed(set.0, &down) != 0) as u64);
+        sys_exit(u64::from(timed(set.0, &down) != 0));
     }
     let t0 = mono_ms();
     while sys_semctl(set.0, 0, sem::GETNCNT, 0) != 1 && mono_ms() - t0 < 2000 {
@@ -539,7 +539,7 @@ fn sem_undo_wake() -> R {
     let mut ws = 0;
     sys_wait4(pid, Some(&mut ws), 0, None);
     check(b"up", r == 0, r)?;
-    check(b"child", ws == 0, (ws >> 8) as i64)?;
+    check(b"child", ws == 0, i64::from(ws >> 8))?;
     // Taken by the child, given back by its exit
     check(b"value", set.get(0) == 1, set.get(0))
 }
@@ -553,7 +553,7 @@ fn ncnt_child(id: i32, num: u16, sem_op: i16) -> ! {
 
 fn sem_ncnt() -> R {
     let set = Set::new(2);
-    check(b"semget", set.0 >= 0, set.0 as i64)?;
+    check(b"semget", set.0 >= 0, i64::from(set.0))?;
     set.set(1, 1);
     let a = sys_fork();
     if a == 0 {
@@ -601,7 +601,7 @@ fn timed(id: i32, sops: &[Sembuf]) -> i64 {
         tv_sec: 2,
         tv_nsec: 0,
     };
-    sys_semtimedop(id, &sops, &ts)
+    sys_semtimedop(id, sops, &ts)
 }
 
 /// Children 0 and 1: semaphore 0 as a mutex around out[1]; children 2
@@ -635,16 +635,16 @@ fn mixed_child(i: usize, out: &[AtomicI32]) {
 
 fn sem_mixed_stress() -> R {
     let set = Set::new(4);
-    check(b"semget", set.0 >= 0, set.0 as i64)?;
+    check(b"semget", set.0 >= 0, i64::from(set.0))?;
     set.set(0, 1);
     set.set(2, 50);
     let sh_map = shared(2 + PROCS);
     let sh = sh_map.ints(0, 2 + PROCS);
     sh[0].store(set.0, Ordering::Relaxed);
     let ran = in_children(mixed_child, sh);
-    let count = sh[1].load(Ordering::Relaxed) as i64;
+    let count = i64::from(sh[1].load(Ordering::Relaxed));
     let failed = (0..PROCS)
-        .map(|i| sh[2 + i].load(Ordering::Relaxed) as i64)
+        .map(|i| i64::from(sh[2 + i].load(Ordering::Relaxed)))
         .find(|&r| r != 0);
     sh_map.unmap();
     check(b"children", ran, 0)?;
@@ -714,7 +714,7 @@ fn msgctl_qbytes() -> R {
     }
     let mut ws = 0;
     sys_wait4(pid, Some(&mut ws), 0, None);
-    check(b"step", ws == 0, (ws >> 8) as i64)
+    check(b"step", ws == 0, i64::from(ws >> 8))
 }
 
 const MSG_SIZE: usize = 32;
@@ -738,7 +738,7 @@ fn msg_child(i: usize, out: &[AtomicI32]) {
 
 fn msg_stat_stress() -> R {
     let id = sys_msgget(IPC_PRIVATE, IPC_CREAT | 0o600) as i32;
-    check(b"msgget", id >= 0, id as i64)?;
+    check(b"msgget", id >= 0, i64::from(id))?;
     let sh_map = shared(3);
     let sh = sh_map.ints(0, 3);
     sh[0].store(id, Ordering::Relaxed);
@@ -773,6 +773,10 @@ fn msg_stat_stress() -> R {
         .find(|&r| r != 0);
     sh_map.unmap();
     sys_msgctl(id, msg::IPC_RMID, 0);
-    check(b"children", failed.is_none(), failed.unwrap_or(0) as i64)?;
+    check(
+        b"children",
+        failed.is_none(),
+        i64::from(failed.unwrap_or(0)),
+    )?;
     check(b"snapshot", bad.is_none(), bad.unwrap_or(0))
 }

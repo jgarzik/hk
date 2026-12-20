@@ -2,8 +2,8 @@
 //! - T1: SCSI midlayer (`/sys/bus/scsi`, `/sys/class/scsi_{host,disk,generic}`,
 //!   `/sys/block/sdX/device` topology) and `/dev/sgN` + `/dev/sdX` `SG_IO`
 //!   (flat, scatter-gather, `CHECK CONDITION` sense return).
-//! - T2: Dual xHCI root hubs (`1d6b:0002` + `1d6b:0003`), USB `"hub"` driver
-//!   + port devices + external hub (`B-P.P` / route strings) + SCSI I/O
+//! - T2: Dual xHCI root hubs (`1d6b:0002` + `1d6b:0003`), USB `"hub"` driver +
+//!   port devices + external hub (`B-P.P` / route strings) + SCSI I/O
 //!   through an external hub, and full `usbfs` (`/dev/bus/usb/BBB/DDD` char
 //!   major 189, `read()`/`lseek()`, sync `USBDEVFS_CONTROL`, async
 //!   `USBDEVFS_SUBMITURB` + `poll(POLLOUT)` + `USBDEVFS_REAPURB`).
@@ -74,7 +74,7 @@ impl Names {
 }
 
 fn path(parts: &[&[u8]]) -> Path<256> {
-    parts.iter().fold(Path::new(), |p, part| p.add(*part))
+    parts.iter().fold(Path::new(), |p, part| p.with(*part))
 }
 
 fn stat(p: &CStr) -> Result<Stat, i64> {
@@ -320,7 +320,7 @@ fn sg_inquiry(fd: i32, out: &mut [u8; 36]) -> Result<(), (&'static [u8], i64)> {
     let cdb: [u8; 6] = [0x12, 0, 0, 0, 36, 0];
     let mut sense = [0u8; 32];
     let mut hdr = SgIoHdr {
-        interface_id: b'S' as i32,
+        interface_id: i32::from(b'S'),
         dxfer_direction: SG_DXFER_FROM_DEV,
         cmd_len: 6,
         mx_sb_len: sense.len() as u8,
@@ -364,7 +364,7 @@ fn sg_path_for_blk(blk: &[u8]) -> Option<Path> {
     if !base.starts_with(b"sg") || base.len() > 16 {
         return None;
     }
-    Some(Path::new().add(b"/dev/").add(base))
+    Some(Path::new().with(b"/dev/").with(base))
 }
 
 fn test_scsi_sg_io() {
@@ -430,7 +430,7 @@ fn test_scsi_sg_io() {
         let cdb_inq: [u8; 6] = [0x12, 0, 0, 0, 36, 0];
         let mut sense = [0u8; 32];
         let mut hdr = SgIoHdr {
-            interface_id: b'S' as i32,
+            interface_id: i32::from(b'S'),
             dxfer_direction: SG_DXFER_FROM_DEV,
             cmd_len: 6,
             mx_sb_len: sense.len() as u8,
@@ -453,7 +453,7 @@ fn test_scsi_sg_io() {
         let cdb_cap: [u8; 10] = [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let mut cap = [0u8; 8];
         let mut hdr = SgIoHdr {
-            interface_id: b'S' as i32,
+            interface_id: i32::from(b'S'),
             dxfer_direction: SG_DXFER_FROM_DEV,
             cmd_len: 10,
             mx_sb_len: sense.len() as u8,
@@ -478,7 +478,7 @@ fn test_scsi_sg_io() {
         let cdb_bad: [u8; 6] = [0xFF, 0, 0, 0, 0, 0];
         sense.fill(0);
         let mut hdr = SgIoHdr {
-            interface_id: b'S' as i32,
+            interface_id: i32::from(b'S'),
             dxfer_direction: SG_DXFER_NONE,
             cmd_len: 6,
             mx_sb_len: sense.len() as u8,
@@ -896,7 +896,7 @@ fn test_bus_amba() {
     const N: &[u8] = b"SYSFS_BUS_AMBA";
     #[cfg(not(target_arch = "aarch64"))]
     {
-        return crate::helpers::skip(N, b"ARM PrimeCell AMBA bus is aarch64-only");
+        crate::helpers::skip(N, b"ARM PrimeCell AMBA bus is aarch64-only")
     }
     #[cfg(target_arch = "aarch64")]
     {

@@ -29,7 +29,7 @@ pub fn run_tests() {
 
 /// fdinfo's flags of descriptor `fd`
 pub fn fdinfo_flags(fd: i64) -> Option<u64> {
-    let path: Path = Path::new().add(b"/proc/self/fdinfo/").add(fd);
+    let path: Path = Path::new().with(b"/proc/self/fdinfo/").with(fd);
     let mut buf = [0u8; 512];
     let n = slurp_pub(&path, &mut buf);
     field(&buf[..n], b"flags").and_then(octal)

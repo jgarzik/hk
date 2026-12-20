@@ -12,14 +12,6 @@ use hk_syscall::{
 };
 use hk_syscall::{IoIn, IoOut, MsgIn, MsgOut, Span};
 
-/// Socket level constants
-/// Socket option constants
-#[allow(dead_code)]
-#[allow(dead_code)]
-#[allow(dead_code)]
-#[allow(dead_code)]
-/// TCP option constants
-
 /// Linger structure for SO_LINGER option
 #[repr(C)]
 struct Linger {
@@ -177,7 +169,7 @@ fn test_getsockname() {
     print_num(ret);
     print(b", port=");
     // Convert back from network order
-    print_num(u16::from_be(out_addr.sin_port) as i64);
+    print_num(i64::from(u16::from_be(out_addr.sin_port)));
 
     sys_close(fd as u64);
 
@@ -338,7 +330,7 @@ fn test_udp_bind() {
 
     let bound_port = u16::from_be(out_addr.sin_port);
     print(b", getsockname port=");
-    print_num(bound_port as i64);
+    print_num(i64::from(bound_port));
 
     sys_close(fd as u64);
 
@@ -358,9 +350,9 @@ fn test_socketpair() {
     print(b"socketpair(AF_INET, SOCK_DGRAM) returned ");
     print_num(ret);
     print(b", fds=[");
-    print_num(sv[0] as i64);
+    print_num(i64::from(sv[0]));
     print(b",");
-    print_num(sv[1] as i64);
+    print_num(i64::from(sv[1]));
     print(b"]");
 
     // AF_INET has no socket pairs (Linux sock_no_socketpair; Linux has
@@ -384,7 +376,7 @@ fn test_sendmsg_recvmsg() {
     }
 
     // Prepare a message with iovec
-    let data: [u8; 5] = [b'H', b'e', b'l', b'l', b'o'];
+    let data: [u8; 5] = *b"Hello";
     let iov = [IoIn::new(&data)];
     let msg = MsgOut::new(&iov);
 
@@ -625,7 +617,7 @@ fn test_getsockopt_roundtrip() {
     print(b"getsockopt(SO_REUSEADDR) returned ");
     print_num(ret2);
     print(b", value=");
-    print_num(get_val as i64);
+    print_num(i64::from(get_val));
 
     sys_close(fd as u64);
 
@@ -652,7 +644,7 @@ fn test_getsockopt_so_type() {
     print(b"getsockopt(SO_TYPE) for TCP returned ");
     print_num(ret);
     print(b", type=");
-    print_num(sock_type as i64);
+    print_num(i64::from(sock_type));
 
     sys_close(tcp_fd as u64);
 
@@ -679,7 +671,7 @@ fn test_getsockopt_so_domain() {
     print(b"getsockopt(SO_DOMAIN) returned ");
     print_num(ret);
     print(b", domain=");
-    print_num(domain as i64);
+    print_num(i64::from(domain));
 
     sys_close(fd as u64);
 
@@ -706,7 +698,7 @@ fn test_getsockopt_so_protocol() {
     print(b"getsockopt(SO_PROTOCOL) returned ");
     print_num(ret);
     print(b", protocol=");
-    print_num(protocol as i64);
+    print_num(i64::from(protocol));
 
     sys_close(fd as u64);
 
@@ -749,7 +741,7 @@ fn test_sockopt_broadcast() {
     print(b", get=");
     print_num(ret2);
     print(b", value=");
-    print_num(get_val as i64);
+    print_num(i64::from(get_val));
 
     sys_close(fd as u64);
 
@@ -792,9 +784,9 @@ fn test_sockopt_linger() {
     let ret2 = sys_getsockopt(fd as i32, SO_LINGER, &mut get_linger, &mut optlen);
 
     print(b"SO_LINGER: onoff=");
-    print_num(get_linger.l_onoff as i64);
+    print_num(i64::from(get_linger.l_onoff));
     print(b", linger=");
-    print_num(get_linger.l_linger as i64);
+    print_num(i64::from(get_linger.l_linger));
 
     sys_close(fd as u64);
 
@@ -838,11 +830,11 @@ fn test_tcp_keepalive_options() {
     sys_getsockopt(fd as i32, TCP_KEEPCNT, &mut get_cnt, &mut optlen);
 
     print(b"TCP keepalive: idle=");
-    print_num(get_idle as i64);
+    print_num(i64::from(get_idle));
     print(b", intvl=");
-    print_num(get_intvl as i64);
+    print_num(i64::from(get_intvl));
     print(b", cnt=");
-    print_num(get_cnt as i64);
+    print_num(i64::from(get_cnt));
 
     sys_close(fd as u64);
 

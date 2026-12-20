@@ -138,18 +138,18 @@ fn test_basic() {
     // Directory link count: subdirectories + 2
     let mut subdirs = 0;
     each_entry(c"/sys/kernel", &mut |_, ty| {
-        subdirs += (ty == DT_DIR) as i64
+        subdirs += i64::from(ty == DT_DIR)
     });
     match stat(c"/sys/kernel") {
-        Ok(st) if st.st_nlink as i64 == subdirs + 2 => {}
-        Ok(st) => return fail_why(N, b"nlink", st.st_nlink as i64),
+        Ok(st) if st.nlink() as i64 == subdirs + 2 => {}
+        Ok(st) => return fail_why(N, b"nlink", st.nlink() as i64),
         Err(e) => return fail_why(N, b"stat /sys/kernel", e),
     }
     // Attributes: regular, mode 0444, size 4096
     let path = c"/sys/kernel/uevent_seqnum";
     match stat(path) {
         Ok(st) if st.st_mode == S_IFREG | 0o444 && st.st_size == 4096 => {}
-        Ok(st) => return fail_why(N, b"attr mode", st.st_mode as i64),
+        Ok(st) => return fail_why(N, b"attr mode", i64::from(st.st_mode)),
         Err(e) => return fail_why(N, b"stat attr", e),
     }
     if let Err((why, v)) = attr_reads(path) {
@@ -324,7 +324,7 @@ fn vars(m: &[u8]) -> impl Iterator<Item = &[u8]> {
 fn num(d: &[u8]) -> u64 {
     d.iter()
         .take_while(|d| d.is_ascii_digit())
-        .fold(0u64, |a, &d| a * 10 + (d - b'0') as u64)
+        .fold(0u64, |a, &d| a * 10 + u64::from(d - b'0'))
 }
 
 /// The variables after the header are exactly `want`, then SEQNUM;
@@ -358,7 +358,7 @@ fn uevent_send(payload: &[u8]) -> i64 {
     m[16..len].copy_from_slice(payload);
     let a = nladdr(0, 0);
     let mut r = -1000;
-    if sys_sendto(fd, &m[..len as usize], 0, &a) == len as i64 {
+    if sys_sendto(fd, &m[..len], 0, &a) == len as i64 {
         let mut b = [0u8; 256];
         let n = sys_recv(fd, &mut b, 0x40);
         if n >= 20 && u16::from_ne_bytes([b[4], b[5]]) == 2 {
@@ -442,7 +442,7 @@ fn test_uevent_synth() {
             return Err((&b"variables"[..], n as i64));
         };
         if cred != (0, 0, 0) {
-            return Err((&b"creds pid"[..], cred.0 as i64));
+            return Err((&b"creds pid"[..], i64::from(cred.0)));
         }
         let mut b = [0u8; 32];
         let k = read_file(c"/sys/kernel/uevent_seqnum", &mut b);
@@ -524,7 +524,7 @@ impl Names {
 
 /// `parts` joined
 fn path(parts: &[&[u8]]) -> Path<256> {
-    parts.iter().fold(Path::new(), |p, part| p.add(*part))
+    parts.iter().fold(Path::new(), |p, part| p.with(*part))
 }
 
 fn mode_of(p: &CStr) -> u32 {
@@ -608,9 +608,9 @@ fn hex_attr(b: &[u8], digits: usize) -> Option<u32> {
 }
 
 fn upper_hex(v: u32, digits: usize, out: &mut [u8]) {
-    for i in 0..digits {
+    for (i, o) in out[..digits].iter_mut().enumerate() {
         let d = (v >> (4 * (digits - 1 - i))) & 0xf;
-        out[i] = b"0123456789ABCDEF"[d as usize];
+        *o = b"0123456789ABCDEF"[d as usize];
     }
 }
 
@@ -720,7 +720,7 @@ fn test_bus_virtio() {
         if !has {
             return fail_why(N, b"uevent MODALIAS", i as i64);
         }
-        bound += stat(&path(&[base, d, b"/driver"])).is_ok() as i64;
+        bound += i64::from(stat(&path(&[base, d, b"/driver"])).is_ok());
     }
     if bound == 0 && !host_mode() {
         return fail_why(N, b"no bound virtio device", 0);
@@ -833,9 +833,9 @@ fn hex4(b: &[u8]) -> Option<u32> {
 /// `%x` of `v`, into `out`: its length
 fn lower_hex(v: u32, out: &mut [u8; 8]) -> usize {
     let digits = (1..8).find(|&d| v >> (4 * d) == 0).unwrap_or(8);
-    for i in 0..digits {
+    for (i, o) in out[..digits].iter_mut().enumerate() {
         let d = (v >> (4 * (digits - 1 - i))) & 0xf;
-        out[i] = b"0123456789abcdef"[d as usize];
+        *o = b"0123456789abcdef"[d as usize];
     }
     digits
 }
@@ -1013,7 +1013,7 @@ fn test_net() {
     sys_wait4(pid, Some(&mut st), 0, None);
     let code = (st >> 8) & 0xff;
     if st & 0x7f != 0 || code != 0 {
-        return fail_why(N, b"netns child", code as i64);
+        return fail_why(N, b"netns child", i64::from(code));
     }
     pass(N);
 }
@@ -1071,7 +1071,7 @@ fn test_cpu() {
     let aff_n: u32 = aff.iter().map(|w| w.count_ones()).sum();
     let on_n: u32 = online.iter().map(|w| w.count_ones()).sum();
     if on_n != aff_n || (0..4).any(|i| online[i] & !possible[i] != 0) {
-        return fail_why(N, b"online vs affinity/possible", on_n as i64);
+        return fail_why(N, b"online vs affinity/possible", i64::from(on_n));
     }
     match stat(c"/sys/devices/system/cpu/cpu0") {
         Ok(st) if st.st_mode & S_IFMT == S_IFDIR => {}
@@ -1303,7 +1303,7 @@ fn eth0_flags(set: Option<u16>) -> i64 {
     if r < 0 {
         r
     } else {
-        u16::from_ne_bytes([ifr[16], ifr[17]]) as i64
+        i64::from(u16::from_ne_bytes([ifr[16], ifr[17]]))
     }
 }
 
@@ -1737,7 +1737,7 @@ fn usb_unbind_rebind<'a>(
         return Err((b"unbind write", 0));
     }
     for (i, (a, t)) in down.iter().enumerate() {
-        if !wait_event(fd, a, tail(*t)) {
+        if !wait_event(fd, a, tail(t)) {
             return Err((b"unbind event", i as i64));
         }
     }
@@ -1754,7 +1754,7 @@ fn usb_unbind_rebind<'a>(
         return Err((b"bind write", 0));
     }
     for (i, (a, t)) in up.iter().enumerate() {
-        if !wait_event(fd, a, tail(*t)) {
+        if !wait_event(fd, a, tail(t)) {
             return Err((b"bind event", i as i64));
         }
     }

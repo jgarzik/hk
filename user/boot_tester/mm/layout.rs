@@ -6,6 +6,7 @@ use crate::harness::verdict;
 use crate::helpers::{host_mode, print, println, skip};
 use hk_syscall::Heap;
 use hk_syscall::Space;
+use hk_syscall::load;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, O_RDONLY, PROT_READ, PROT_WRITE,
     sys_close, sys_exit, sys_fork, sys_open, sys_read, sys_setuid, sys_wait4,
@@ -50,12 +51,9 @@ fn test_fixed(vm: &mut Space, name: &[u8], addr: u64) {
         verdict(name, false, r);
         return;
     }
-    let p = addr as *mut u64;
-    unsafe {
-        p.write_volatile(0x1234_5678);
-        p.add(512).write_volatile(0x9abc);
-    }
-    let ok = unsafe { p.read_volatile() == 0x1234_5678 && p.add(512).read_volatile() == 0x9abc };
+    vm.put::<u64>(addr, 0x1234_5678);
+    vm.put::<u64>(addr + 4096, 0x9abc);
+    let ok = vm.get::<u64>(addr) == 0x1234_5678 && vm.get::<u64>(addr + 4096) == 0x9abc;
     vm.munmap(addr, 8192);
     verdict(name, ok, r);
 }
@@ -74,7 +72,7 @@ fn test_low_eperm() {
     }
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);
-    verdict(b"LAYOUT_MAP_FIXED_LOW_EPERM", st == 0, st as i64);
+    verdict(b"LAYOUT_MAP_FIXED_LOW_EPERM", st == 0, i64::from(st));
 }
 
 /// mmap without a hint goes top-down, high above the program break
@@ -104,7 +102,7 @@ fn hex(s: &[u8]) -> Option<u64> {
             b'a'..=b'f' => c - b'a' + 10,
             _ => return None,
         };
-        v = v.checked_mul(16)? + d as u64;
+        v = v.checked_mul(16)? + u64::from(d);
     }
     (!s.is_empty()).then_some(v)
 }
@@ -154,10 +152,14 @@ fn test_maps() {
 fn test_kernel_read_sigsegv() {
     let pid = sys_fork();
     if pid == 0 {
-        let v = unsafe { (KERNEL_ADDR as *const u64).read_volatile() };
-        sys_exit(v as u64 & 0x7f);
+        let v = load(KERNEL_ADDR);
+        sys_exit(v & 0x7f);
     }
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);
-    verdict(b"LAYOUT_KERNEL_READ_SIGSEGV", st & 0x7f == 11, st as i64);
+    verdict(
+        b"LAYOUT_KERNEL_READ_SIGSEGV",
+        st & 0x7f == 11,
+        i64::from(st),
+    );
 }

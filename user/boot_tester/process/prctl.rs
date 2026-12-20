@@ -113,11 +113,11 @@ fn test_prctl_name_truncation() {
 fn test_prctl_dumpable() {
     // Get default dumpable value (should be SUID_DUMP_USER = 1)
     let ret = sys_prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
-    if ret != SUID_DUMP_USER as i64 {
+    if ret != i64::from(SUID_DUMP_USER) {
         print(b"PRCTL_DUMPABLE:FAIL: default is ");
         print_num(ret);
         print(b", expected ");
-        print_num(SUID_DUMP_USER as i64);
+        print_num(i64::from(SUID_DUMP_USER));
         return;
     }
 
@@ -131,7 +131,7 @@ fn test_prctl_dumpable() {
 
     // Verify it was set
     let ret = sys_prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
-    if ret != SUID_DUMP_DISABLE as i64 {
+    if ret != i64::from(SUID_DUMP_DISABLE) {
         print(b"PRCTL_DUMPABLE:FAIL: get after set DISABLE returned ");
         print_num(ret);
         return;

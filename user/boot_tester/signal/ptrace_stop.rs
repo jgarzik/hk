@@ -93,11 +93,15 @@ fn test_singlestep() {
     if pid == 0 {
         step_child();
     }
-    t.eq(b"sigstop stop", stop_sig(pid) as i64, SIGSTOP as i64);
+    t.eq(
+        b"sigstop stop",
+        i64::from(stop_sig(pid)),
+        i64::from(SIGSTOP),
+    );
     let mut addrs = [0u64; 8];
     for a in addrs.iter_mut() {
         if !t.eq(b"step", sys_ptrace(PTRACE_SINGLESTEP, pid, 0, 0), 0)
-            || !t.eq(b"trap stop", stop_sig_within(pid) as i64, SIGTRAP)
+            || !t.eq(b"trap stop", i64::from(stop_sig_within(pid)), SIGTRAP)
         {
             break;
         }
@@ -273,26 +277,38 @@ fn test_syscall_stop() {
     if pid == 0 {
         traced_child();
     }
-    t.eq(b"sigstop stop", stop_sig(pid) as i64, SIGSTOP as i64);
+    t.eq(
+        b"sigstop stop",
+        i64::from(stop_sig(pid)),
+        i64::from(SIGSTOP),
+    );
     let opt = sys_ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACESYSGOOD);
     t.eq(b"setoptions", opt, 0);
     // getppid entry: the tracer turns it into getpid (x86-64)
     t.eq(b"resume", sys_ptrace(PTRACE_SYSCALL, pid, 0, 0), 0);
-    t.eq(b"entry stop", stop_sig(pid) as i64, SYSGOOD_TRAP as i64);
+    t.eq(
+        b"entry stop",
+        i64::from(stop_sig(pid)),
+        i64::from(SYSGOOD_TRAP),
+    );
     let want = change_syscall(&mut t, pid);
     sys_ptrace(PTRACE_SYSCALL, pid, 0, 0);
-    t.eq(b"exit stop", stop_sig(pid) as i64, SYSGOOD_TRAP as i64);
+    t.eq(
+        b"exit stop",
+        i64::from(stop_sig(pid)),
+        i64::from(SYSGOOD_TRAP),
+    );
     // exit's entry stop, then it runs
     sys_ptrace(PTRACE_SYSCALL, pid, 0, 0);
     t.eq(
         b"exit entry stop",
-        stop_sig(pid) as i64,
-        SYSGOOD_TRAP as i64,
+        i64::from(stop_sig(pid)),
+        i64::from(SYSGOOD_TRAP),
     );
     sys_ptrace(PTRACE_CONT, pid, 0, 0);
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);
-    t.eq(b"exit status", ((st >> 8) & 0xff) as i64, want);
+    t.eq(b"exit status", i64::from((st >> 8) & 0xff), want);
     t.done();
 }
 
@@ -326,7 +342,11 @@ fn test_syscall_info() {
         let n = unsafe { sys_ptrace_raw(GET_SYSCALL_INFO, pid, size, b.as_mut_ptr() as u64) };
         (n, b)
     };
-    t.eq(b"sigstop stop", stop_sig(pid) as i64, SIGSTOP as i64);
+    t.eq(
+        b"sigstop stop",
+        i64::from(stop_sig(pid)),
+        i64::from(SIGSTOP),
+    );
     sys_ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACESYSGOOD);
     let (n, v) = info(88);
     t.eq(b"signal stop's size", n, 24);
@@ -337,7 +357,11 @@ fn test_syscall_info() {
     );
 
     sys_ptrace(PTRACE_SYSCALL, pid, 0, 0);
-    t.eq(b"entry stop", stop_sig(pid) as i64, SYSGOOD_TRAP as i64);
+    t.eq(
+        b"entry stop",
+        i64::from(stop_sig(pid)),
+        i64::from(SYSGOOD_TRAP),
+    );
     let (n, v) = info(88);
     t.eq(b"entry size", n, 80);
     t.eq(b"entry kind", (v[0] & 0xff) as i64, 1);
@@ -370,7 +394,11 @@ fn test_syscall_info() {
     t.ok(b"sp", regs[sp] == v[2] && v[2] != 0, v[2] as i64);
 
     sys_ptrace(PTRACE_SYSCALL, pid, 0, 0);
-    t.eq(b"exit stop", stop_sig(pid) as i64, SYSGOOD_TRAP as i64);
+    t.eq(
+        b"exit stop",
+        i64::from(stop_sig(pid)),
+        i64::from(SYSGOOD_TRAP),
+    );
     let (n, v) = info(88);
     t.eq(b"exit size", n, 33);
     t.eq(b"exit kind", (v[0] & 0xff) as i64, 2);
@@ -413,11 +441,11 @@ fn test_stop_kill() {
     if pid == 0 {
         traced_child();
     }
-    t.eq(b"stop", stop_sig(pid) as i64, SIGSTOP as i64);
+    t.eq(b"stop", i64::from(stop_sig(pid)), i64::from(SIGSTOP));
     sys_kill(pid, SIGKILL);
     let mut st = 0i32;
     t.eq(b"wait", sys_wait4(pid, Some(&mut st), 0, None), pid);
-    t.eq(b"killed", (st & 0x7f) as i64, SIGKILL as i64);
+    t.eq(b"killed", i64::from(st & 0x7f), i64::from(SIGKILL));
     t.done();
 }
 
@@ -457,7 +485,7 @@ fn sipid_tracee(ready: i32) -> ! {
 /// tracer as it takes the signal); its exit code is the check
 extern "C" fn sipid_tracer(arg: u64) -> ! {
     const WALL: i32 = 0x4000_0000;
-    let (pid, rd) = ((arg >> 32) as i64, (arg & 0xffff_ffff) as u64);
+    let (pid, rd) = ((arg >> 32) as i64, (arg & 0xffff_ffff));
     let mut st = 0i32;
     let mut code = 0u64;
     if sys_ptrace(PTRACE_ATTACH, pid, 0, 0) != 0 {
@@ -518,7 +546,7 @@ fn test_tracer_sipid() {
     }
     let mut st = 0i32;
     t.eq(b"wait", sys_wait4(pid, Some(&mut st), 0, None), pid);
-    t.eq(b"status", st as i64, 0);
+    t.eq(b"status", i64::from(st), 0);
     t.done();
 }
 
@@ -542,7 +570,7 @@ fn peek_tracer() -> ! {
         }
         stop_sig(pid);
         let mut word = 0u64;
-        let r = sys_ptrace(PTRACE_PEEKDATA, pid, &MAGIC as *const u64 as u64, &mut word);
+        let r = sys_ptrace(PTRACE_PEEKDATA, pid, &raw const MAGIC as u64, &mut word);
         if dumpable == 1 && (r != 0 || word != MAGIC) {
             bad |= 1;
         }
@@ -564,7 +592,7 @@ fn test_peek_dumpable() {
     }
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);
-    t.eq(b"tracer status", st as i64, 0);
+    t.eq(b"tracer status", i64::from(st), 0);
     t.done();
 }
 
@@ -603,7 +631,7 @@ fn test_resume_sig_eio() {
         sys_kill(sys_getpid(), SIGSTOP);
         sys_exit(0);
     }
-    t.eq(b"stop", stop_sig(pid) as i64, SIGSTOP as i64);
+    t.eq(b"stop", i64::from(stop_sig(pid)), i64::from(SIGSTOP));
     t.eq(b"cont 99", sys_ptrace(PTRACE_CONT, pid, 0, 99), EIO);
     t.eq(b"cont 1<<32", sys_ptrace(PTRACE_CONT, pid, 0, 1 << 32), EIO);
     t.eq(b"syscall 65", sys_ptrace(PTRACE_SYSCALL, pid, 0, 65), EIO);

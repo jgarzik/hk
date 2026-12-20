@@ -111,8 +111,8 @@ fn chmod_chown_race() -> R {
         }
         let mut ws = 0;
         sys_wait4(pid, Some(&mut ws), 0, None);
-        check(b"child", ws == 0, (ws >> 8) as i64)?;
-        check(b"setuid root", bad.is_none(), bad.unwrap_or(0) as i64)
+        check(b"child", ws == 0, i64::from(ws >> 8))?;
+        check(b"setuid root", bad.is_none(), i64::from(bad.unwrap_or(0)))
     })();
     vm.munmap(p as u64, 4096);
     sys_unlink(FILE);
@@ -200,7 +200,7 @@ fn fallocate_modes() -> R {
         check(b"read-only", r == -9, r)?;
         let mut p = [0i32; 2];
         hk_syscall::sys_pipe2(&mut p, 0);
-        let r = f(p[1] as i64, 0, 0, 1);
+        let r = f(i64::from(p[1]), 0, 0, 1);
         sys_close(p[0] as u64);
         sys_close(p[1] as u64);
         check(b"pipe", r == -29, r)

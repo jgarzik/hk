@@ -267,7 +267,7 @@ fn test_eventfd_poll() {
 
     if fds[0].revents & POLLIN == 0 {
         print(b"EVENTFD_POLL:FAIL: POLLIN not set, revents=");
-        print_num(fds[0].revents as i64);
+        print_num(i64::from(fds[0].revents));
         sys_close(fd as u64);
         return;
     }

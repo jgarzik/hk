@@ -54,7 +54,7 @@ fn recveq(fd: i32, len: usize, flags: i32, want: &[u8]) -> bool {
 
 fn peek_off(fd: i32) -> i64 {
     let (r, v) = getint(fd, SO_PEEK_OFF);
-    if r < 0 { r } else { v as i64 }
+    if r < 0 { r } else { i64::from(v) }
 }
 
 /// so_peek_off.c single_chunk, two_chunks and two_chunks_overlap: each
@@ -137,7 +137,7 @@ fn test_peek_off(ty: i32) {
 
 /// The `Pid:` of a pidfd's /proc/self/fdinfo (-1000 if unreadable)
 fn fdinfo_pid(fd: i32) -> i64 {
-    let path: Path = Path::new().add(b"/proc/self/fdinfo/").add(fd);
+    let path: Path = Path::new().with(b"/proc/self/fdinfo/").with(fd);
     let f = sys_open(&path, O_RDONLY, 0) as i32;
     if f < 0 {
         return -1000;
@@ -176,7 +176,7 @@ fn recv_pidfd(fd: i32) -> i64 {
         return r;
     }
     match cmsg_find(&ctl, clen, SOL_SOCKET, SCM_PIDFD) {
-        Some(d) if d.len() >= 4 => i32::from_ne_bytes(d[..4].try_into().unwrap()) as i64,
+        Some(d) if d.len() >= 4 => i64::from(i32::from_ne_bytes(d[..4].try_into().unwrap())),
         _ => -1000,
     }
 }
@@ -204,9 +204,9 @@ fn test_pidfd() {
     let mut t = T::new(b"UNIX_PIDFD");
     let me = sys_getpid();
     let (a, b) = pair(SOCK_STREAM);
-    t.eq(b"off", getint(b, SO_PASSPIDFD).1 as i64, 0);
+    t.eq(b"off", i64::from(getint(b, SO_PASSPIDFD).1), 0);
     t.eq(b"set", setint(b, SO_PASSPIDFD, 1), 0);
-    t.eq(b"on", getint(b, SO_PASSPIDFD).1 as i64, 1);
+    t.eq(b"on", i64::from(getint(b, SO_PASSPIDFD).1), 1);
     send(a, b"x", 0);
     let fd = recv_pidfd(b);
     pidfd_is(&mut t, fd, me);
@@ -215,7 +215,7 @@ fn test_pidfd() {
     t.eq(b"none unasked", recv_pidfd(a), -1000);
     let (r, fd) = getint(a, SO_PEERPIDFD);
     t.eq(b"SO_PEERPIDFD", r, 0);
-    pidfd_is(&mut t, fd as i64, me);
+    pidfd_is(&mut t, i64::from(fd), me);
     // A fault copying the number out installs nothing (put_unused_fd)
     let free = sys_dup(0);
     close(free as i32);
@@ -291,7 +291,7 @@ fn test_unixfile() {
         t.ok(
             b"socket inode",
             st.st_mode & 0o170000 == 0o140000 && st.st_ino == st2.st_ino,
-            st.st_mode as i64,
+            i64::from(st.st_mode),
         );
         close(fd);
     }
@@ -411,7 +411,7 @@ fn test_bind_mode() {
         t.eq(b"bind", sys_bind(s, &a[..len as usize]), 0);
         let mut st = Stat::default();
         t.eq(b"stat", sys_stat(path, &mut st), 0);
-        t.eq(b"mode", st.st_mode as i64, 0o140000 | want);
+        t.eq(b"mode", i64::from(st.st_mode), 0o140000 | want);
         close(s);
     }
     sys_unlink(path);

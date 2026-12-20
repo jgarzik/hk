@@ -1,8 +1,6 @@
 //! Socket test helpers (shared by udp, sockopts, nonblock, sockcore):
 //! IPv4 addresses, option access, polling, timing, verdict printing.
 
-#![allow(dead_code)]
-
 // The options, for the tests that import this module whole
 use hk_syscall::{
     AF_INET, CLOCK_MONOTONIC, PollFd, SOCK_DGRAM, SOCK_STREAM, SockAddrIn, Timespec, sys_bind,

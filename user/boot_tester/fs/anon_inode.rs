@@ -51,7 +51,7 @@ fn fmt_num(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
 
 /// readlink("/proc/self/fd/<fd>") into `out`; length or -errno
 fn fd_link(fd: i64, out: &mut [u8; 64]) -> i64 {
-    let path: Path = Path::new().add(b"/proc/self/fd/").add(fd);
+    let path: Path = Path::new().with(b"/proc/self/fd/").with(fd);
     sys_readlink(&path, &mut *out)
 }
 
@@ -126,7 +126,7 @@ fn anon_shared() {
     if ok && first.st_mode == 0o600 {
         pass(b"ANON_INODE_SHARED");
     } else {
-        fail_num(b"ANON_INODE_SHARED:FAIL mode ", first.st_mode as i64);
+        fail_num(b"ANON_INODE_SHARED:FAIL mode ", i64::from(first.st_mode));
     }
     close_all(&fds);
 }
@@ -151,14 +151,19 @@ fn pipe_ino() {
     let wl = pre.len() + d.len() + 1;
     want[wl - 1] = b']';
     let mut got = [0u8; 64];
-    let n = fd_link(a[0] as i64, &mut got);
+    let n = fd_link(i64::from(a[0]), &mut got);
     let ok = sa.st_ino != 0
         && sa.st_ino == sa1.st_ino
         && sa.st_ino != sb.st_ino
         && sa.st_mode & S_IFMT == S_IFIFO
         && n == wl as i64
         && got[..wl] == want[..wl];
-    close_all(&[a[0] as i64, a[1] as i64, b[0] as i64, b[1] as i64]);
+    close_all(&[
+        i64::from(a[0]),
+        i64::from(a[1]),
+        i64::from(b[0]),
+        i64::from(b[1]),
+    ]);
     if ok {
         pass(b"PIPE_INO");
     } else {
@@ -206,7 +211,7 @@ fn ctime_ns(path: &CStr) -> i64 {
     if sys_stat(path, &mut st) != 0 {
         return -1;
     }
-    st.st_ctime * 1_000_000_000 + st.st_ctime_nsec as i64
+    st.st_ctime * 1_000_000_000 + st.st_ctime_nsec
 }
 
 /// Sleep past the coarse clock tick Linux timestamps use

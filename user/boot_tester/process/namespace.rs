@@ -66,9 +66,9 @@ fn in_child(name: &[u8], f: fn() -> i32) {
     } else {
         print(b":FAIL step ");
         print_num(if ws & 0x7f != 0 {
-            -(ws as i64 & 0x7f)
+            -(i64::from(ws) & 0x7f)
         } else {
-            st as i64
+            i64::from(st)
         });
         println(b"");
     }
@@ -195,7 +195,7 @@ fn test_unshare_newuts() {
         if exit_status == 0 {
             pass(b"UNSHARE_NEWUTS");
         } else {
-            fail_num(b"UNSHARE_NEWUTS:FAIL exit_status=", exit_status as i64);
+            fail_num(b"UNSHARE_NEWUTS:FAIL exit_status=", i64::from(exit_status));
         }
     }
 }
@@ -309,7 +309,7 @@ fn test_unshare_newnet() {
         if exit_status == 0 {
             pass(b"UNSHARE_NEWNET");
         } else {
-            fail_num(b"UNSHARE_NEWNET:FAIL exit_status=", exit_status as i64);
+            fail_num(b"UNSHARE_NEWNET:FAIL exit_status=", i64::from(exit_status));
         }
     }
 }
@@ -340,7 +340,7 @@ fn test_unshare_newpid() {
         if exit_status == 0 {
             pass(b"UNSHARE_NEWPID");
         } else {
-            fail_num(b"UNSHARE_NEWPID:FAIL exit_status=", exit_status as i64);
+            fail_num(b"UNSHARE_NEWPID:FAIL exit_status=", i64::from(exit_status));
         }
     }
 }
@@ -400,7 +400,7 @@ fn test_unshare_newuser() {
         if exit_status == 0 {
             pass(b"UNSHARE_NEWUSER");
         } else {
-            fail_num(b"UNSHARE_NEWUSER:FAIL exit_status=", exit_status as i64);
+            fail_num(b"UNSHARE_NEWUSER:FAIL exit_status=", i64::from(exit_status));
         }
     }
 }
@@ -426,7 +426,7 @@ fn test_setns_uts() {
     let my_pid = sys_getpid();
 
     // Build path: /proc/<pid>/ns/uts
-    let path: Path = Path::new().add(b"/proc/").add(my_pid).add(b"/ns/uts");
+    let path: Path = Path::new().with(b"/proc/").with(my_pid).with(b"/ns/uts");
 
     // Try to open our own namespace file
     let fd = sys_open(&path, O_RDONLY, 0);
@@ -466,9 +466,9 @@ fn test_setns_uts() {
         pass(b"SETNS_UTS");
     } else {
         print(b"SETNS_UTS:FAIL hostname changed after setns to self, before[0]=");
-        print_num(uts_before.nodename[0] as i64);
+        print_num(i64::from(uts_before.nodename[0]));
         print(b" after[0]=");
-        print_num(uts_after.nodename[0] as i64);
+        print_num(i64::from(uts_after.nodename[0]));
         println(b"");
     }
 }
@@ -499,7 +499,7 @@ fn test_unshare_newns() {
         if exit_status == 0 {
             pass(b"UNSHARE_NEWNS");
         } else {
-            fail_num(b"UNSHARE_NEWNS:FAIL exit_status=", exit_status as i64);
+            fail_num(b"UNSHARE_NEWNS:FAIL exit_status=", i64::from(exit_status));
         }
     }
 }

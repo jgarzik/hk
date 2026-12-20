@@ -135,7 +135,7 @@ fn shared_alias() {
     }
     let woke = wake_shared(b.word(0));
     let joined = join();
-    let res = ALIAS_RES.load(Ordering::SeqCst) as i32 as i64;
+    let res = i64::from(ALIAS_RES.load(Ordering::SeqCst) as i32);
     if !joined {
         // The waiter still uses it
         a.leak();
@@ -183,7 +183,7 @@ fn shared_moved() {
     report(
         NAME,
         woke == 1 && waited == pid && st & 0x7f == 0 && code == 0,
-        if woke != 1 { woke } else { code as i64 },
+        if woke != 1 { woke } else { i64::from(code) },
     );
 }
 
@@ -219,7 +219,7 @@ fn private_split() {
     report(
         NAME,
         woke == 0 && waited == pid && st & 0x7f == 0 && code == 0,
-        if woke != 0 { woke } else { code as i64 },
+        if woke != 0 { woke } else { i64::from(code) },
     );
 }
 
@@ -274,7 +274,7 @@ fn set_robust(list: u64, pending: u64) {
         .store(pending, Ordering::Relaxed);
     // SAFETY: the head and the one entry its addresses lead to are static,
     // and the entry's word atomic
-    unsafe { sys_set_robust_list(&ROBUST_HEAD, RobustListHead::SIZE) };
+    unsafe { sys_set_robust_list(&raw const ROBUST_HEAD, RobustListHead::SIZE) };
 }
 
 fn head_at() -> u64 {

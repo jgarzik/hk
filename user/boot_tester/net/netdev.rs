@@ -61,9 +61,8 @@ fn read_proc_net_dev(buf: &mut [u8]) -> i64 {
 /// compressed)
 fn dev_counters(text: &[u8], name: &[u8]) -> Option<[u64; 16]> {
     for line in text.split(|&b| b == b'\n') {
-        let colon = match line.iter().position(|&b| b == b':') {
-            Some(c) => c,
-            None => continue,
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
         };
         let ifname = trim(&line[..colon]);
         if ifname != name {
@@ -83,12 +82,12 @@ fn dev_counters(text: &[u8], name: &[u8]) -> Option<[u64; 16]> {
                 if !c.is_ascii_digit() {
                     return None;
                 }
-                v = v * 10 + (c - b'0') as u64;
+                v = v * 10 + u64::from(c - b'0');
             }
             vals[n] = v;
             n += 1;
         }
-        return if n == 16 { Some(vals) } else { None };
+        return (n == 16).then_some(vals);
     }
     None
 }
@@ -238,7 +237,7 @@ fn test_netns_proc_net_dev() {
             b"unshare(CLONE_NEWNET) not permitted",
         );
     } else {
-        fail_num(b"NETNS_PROC_NET_DEV:FAIL code=", code as i64);
+        fail_num(b"NETNS_PROC_NET_DEV:FAIL code=", i64::from(code));
     }
 }
 
@@ -310,7 +309,7 @@ fn test_eth0_dns() {
     // A few tries: the first query also waits for ARP resolution
     for _ in 0..3 {
         let qlen = dns_query(id, &mut q);
-        let s = sys_sendto(fd, &q[..qlen as usize], 0, &server);
+        let s = sys_sendto(fd, &q[..qlen], 0, &server);
         if s != qlen as i64 {
             fail_num(b"ETH0_DNS:FAIL sendto ", s);
             sys_close(fd as u64);
@@ -342,7 +341,7 @@ fn test_eth0_dns() {
         print(b"eth: DNS reply ");
         print_num(got);
         print(b" bytes, rcode=");
-        print_num((reply[3] & 0x0f) as i64);
+        print_num(i64::from(reply[3] & 0x0f));
         print(b", eth0 rx+");
         print_num(rx as i64);
         print(b" tx+");
@@ -370,7 +369,7 @@ fn test_eth0_dns_connected() {
     let fd = udp();
     t.eq(b"connect", connect(fd, [10, 0, 2, 3], 53), 0);
     let (ip, p) = name(fd);
-    t.ok(b"source", ip == [10, 0, 2, 15] && p != 0, ip[3] as i64);
+    t.ok(b"source", ip == [10, 0, 2, 15] && p != 0, i64::from(ip[3]));
     setint(fd, IP_PKTINFO, 1);
     let mut q = [0u8; 64];
     let mut id = 0x5a17u16;
@@ -395,7 +394,7 @@ fn test_eth0_dns_connected() {
         id = id.wrapping_add(1);
     }
     t.ok(b"reply", ok, 0);
-    t.ok(b"pktinfo ifindex", !ok || ifidx > 1, ifidx as i64);
+    t.ok(b"pktinfo ifindex", !ok || ifidx > 1, i64::from(ifidx));
     close(fd);
     t.done();
 }
@@ -437,10 +436,10 @@ fn test_eth0_nic() {
     };
     let want = IFF_UP | IFF_RUNNING | IFF_LOWER_UP;
     if link.flags & want != want || link.operstate != IF_OPER_UP {
-        return fail(b"link flags", link.flags as i64);
+        return fail(b"link flags", i64::from(link.flags));
     }
     if link.mtu != 1500 {
-        return fail(b"mtu", link.mtu as i64);
+        return fail(b"mtu", i64::from(link.mtu));
     }
     // QEMU's default NIC address (both kernels, both NIC models)
     if hwaddr(name) != Some([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]) {

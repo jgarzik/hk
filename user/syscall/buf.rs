@@ -25,6 +25,13 @@ unsafe impl<T: Pod> Pod for [T] {}
 // SAFETY: as above
 unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}
 
+/// The value whose bytes `b` starts with; panics if there are too few
+pub fn from_bytes<T: Pod>(b: &[u8]) -> T {
+    assert!(b.len() >= size_of::<T>());
+    // SAFETY: as many bytes as a `T` has, and any are one
+    unsafe { b.as_ptr().cast::<T>().read_unaligned() }
+}
+
 /// The size of the field `_f` selects, which must be plain itself
 #[doc(hidden)]
 pub const fn pod_field<S, F: Pod>(_f: fn(&S) -> &F) -> usize {

@@ -47,8 +47,11 @@ use hk_syscall::{
     sys_io_uring_enter, sys_lseek, sys_memfd_create, sys_write,
 };
 
+/// A test and its name
+type Case = (&'static [u8], fn() -> R);
+
 pub fn run_tests() {
-    let cases: [(&[u8], fn() -> R); 11] = [
+    let cases: [Case; 11] = [
         (b"IO_URING_MMAP", mmap),
         (b"IO_URING_NOP", nop),
         (b"IO_URING_READ", read),

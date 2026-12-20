@@ -58,7 +58,7 @@ fn nl_send_req(fd: i32, ty: u16, flags: u16, seq: u32, payload: &[u8]) -> i64 {
     buf[16..len].copy_from_slice(payload);
     let mut sa = [0u8; 12];
     sa[0..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
-    sys_sendto(fd, &buf[..len as usize], 0, &sa)
+    sys_sendto(fd, &buf[..len], 0, &sa)
 }
 
 /// Read all messages of a dump or a single NLMSG_ERROR reply; calls `on_msg`
@@ -128,7 +128,7 @@ pub fn run_tests() {
     let mut t = T::new(b"NET_SOCK_DIAG");
     let nl = nl_open();
     if nl < 0 {
-        t.ok(b"open_sock_diag", false, nl as i64);
+        t.ok(b"open_sock_diag", false, i64::from(nl));
         t.done();
         return;
     }
@@ -139,8 +139,8 @@ pub fn run_tests() {
     seq += 1;
     t.eq(
         b"bad_type_einval",
-        nl_read_dump(nl, |_, _| {}).err().unwrap_or(0) as i64,
-        EINVAL as i64,
+        i64::from(nl_read_dump(nl, |_, _| {}).err().unwrap_or(0)),
+        i64::from(EINVAL),
     );
 
     nl_send_req(
@@ -153,8 +153,8 @@ pub fn run_tests() {
     seq += 1;
     t.eq(
         b"bad_family_einval",
-        nl_read_dump(nl, |_, _| {}).err().unwrap_or(0) as i64,
-        EINVAL as i64,
+        i64::from(nl_read_dump(nl, |_, _| {}).err().unwrap_or(0)),
+        i64::from(EINVAL),
     );
 
     nl_send_req(
@@ -167,8 +167,8 @@ pub fn run_tests() {
     seq += 1;
     t.eq(
         b"unreg_family_enoent",
-        nl_read_dump(nl, |_, _| {}).err().unwrap_or(0) as i64,
-        ENOENT as i64,
+        i64::from(nl_read_dump(nl, |_, _| {}).err().unwrap_or(0)),
+        i64::from(ENOENT),
     );
 
     // 2. AF_INET TCP listener dump
@@ -197,7 +197,7 @@ pub fn run_tests() {
         Err(ENOENT) if host_mode() => true,
         Err(_) => false,
     };
-    t.ok(b"inet_tcp_dump", tcp_ok, r.err().unwrap_or(0) as i64);
+    t.ok(b"inet_tcp_dump", tcp_ok, i64::from(r.err().unwrap_or(0)));
     sys_close(tcp_fd as u64);
 
     // 3. AF_INET UDP bound dump
@@ -225,7 +225,7 @@ pub fn run_tests() {
         Err(ENOENT) if host_mode() => true,
         Err(_) => false,
     };
-    t.ok(b"inet_udp_dump", udp_ok, r.err().unwrap_or(0) as i64);
+    t.ok(b"inet_udp_dump", udp_ok, i64::from(r.err().unwrap_or(0)));
     sys_close(udp_fd as u64);
 
     // 4. AF_UNIX bound abstract socket dump + UNIX_DIAG_NAME
@@ -234,7 +234,7 @@ pub fn run_tests() {
     ux_sa[0..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
     let abs_name = b"\0hk-diag-unix";
     ux_sa[2..2 + abs_name.len()].copy_from_slice(abs_name);
-    let _ = sys_bind(ux_fd, &ux_sa[..2 + abs_name.len() as usize]);
+    let _ = sys_bind(ux_fd, &ux_sa[..2 + abs_name.len()]);
     let _ = sys_listen(ux_fd, 4);
 
     let mut ureq = [0u8; 24];
@@ -272,7 +272,7 @@ pub fn run_tests() {
         Err(ENOENT) if host_mode() => true,
         Err(_) => false,
     };
-    t.ok(b"unix_dump", ux_ok, r.err().unwrap_or(0) as i64);
+    t.ok(b"unix_dump", ux_ok, i64::from(r.err().unwrap_or(0)));
     sys_close(ux_fd as u64);
 
     // 5. AF_PACKET dump
@@ -294,7 +294,7 @@ pub fn run_tests() {
         Err(ENOENT) if host_mode() => true,
         Err(_) => false,
     };
-    t.ok(b"packet_dump", pkt_ok, r.err().unwrap_or(0) as i64);
+    t.ok(b"packet_dump", pkt_ok, i64::from(r.err().unwrap_or(0)));
     if pkt_fd >= 0 {
         sys_close(pkt_fd as u64);
     }
@@ -321,7 +321,7 @@ pub fn run_tests() {
         Err(ENOENT) if host_mode() => true,
         Err(_) => false,
     };
-    t.ok(b"netlink_dump", nl_ok, r.err().unwrap_or(0) as i64);
+    t.ok(b"netlink_dump", nl_ok, i64::from(r.err().unwrap_or(0)));
 
     sys_close(nl as u64);
     t.done();

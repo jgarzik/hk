@@ -64,7 +64,7 @@ fn test_signalfd_fork() {
         pass(b"SIGNALFD_FORK");
     } else {
         print(b"SIGNALFD_FORK:FAIL status ");
-        print_num(st as i64);
+        print_num(i64::from(st));
         print(b" parent read ");
         print_num(mine);
         println(b"");
@@ -179,9 +179,9 @@ fn test_signalfd_read() {
     let signo = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
     if signo != SIGUSR1 {
         print(b"SIGNALFD_READ:FAIL: expected signal ");
-        print_num(SIGUSR1 as i64);
+        print_num(i64::from(SIGUSR1));
         print(b", got ");
-        print_num(signo as i64);
+        print_num(i64::from(signo));
         return;
     }
 
@@ -218,7 +218,7 @@ fn test_signalfd_poll() {
         print(b"SIGNALFD_POLL:FAIL: poll with no signal returned ");
         print_num(ret);
         print(b", revents=");
-        print_num(pfd.revents as i64);
+        print_num(i64::from(pfd.revents));
         sys_close(fd as u64);
         return;
     }
@@ -246,7 +246,7 @@ fn test_signalfd_poll() {
 
     if (pfd.revents & POLLIN) == 0 {
         print(b"SIGNALFD_POLL:FAIL: revents missing POLLIN, got ");
-        print_num(pfd.revents as i64);
+        print_num(i64::from(pfd.revents));
         sys_close(fd as u64);
         return;
     }

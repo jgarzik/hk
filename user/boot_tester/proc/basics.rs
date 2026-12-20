@@ -1,8 +1,8 @@
 //! Basic /proc files, kernel sysctls, and uname release format (hk and Linux):
 //!
 //! - PROC_BASICS: /proc/filesystems, /proc/stat, /proc/consoles,
-//!   /proc/modules, /proc/sys/kernel/pid_max (read + range-checked write
-//!   + restore), /proc/sys/kernel/random/poolsize, and Linux-form
+//!   /proc/modules, /proc/sys/kernel/pid_max (read + range-checked write +
+//!   restore), /proc/sys/kernel/random/poolsize, and Linux-form
 //!   major.minor.patch uname release.
 
 use crate::harness::T;
@@ -247,7 +247,7 @@ fn test_proc_login() {
     t.ok(
         b"loginuid_and_oom_adj",
         wr == pid && st == 0,
-        (st >> 8) as i64,
+        i64::from(st >> 8),
     );
 
     t.done();

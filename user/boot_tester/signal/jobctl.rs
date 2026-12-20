@@ -79,7 +79,7 @@ pub(crate) fn in_child(name: &[u8], f: fn() -> i32) {
     }
     let mut st = 0i32;
     sys_wait4(s, Some(&mut st), 0, None);
-    verdict(name, st == 0, (st >> 8) as i64);
+    verdict(name, st == 0, i64::from(st >> 8));
 }
 
 static THREADS: [Thread; 2] = [const { Thread::new() }; 2];
@@ -124,11 +124,11 @@ fn thread_state(pid: i64, tid: i64) -> u8 {
         return stat_state(pid);
     }
     let path: Path = Path::new()
-        .add(b"/proc/")
-        .add(pid)
-        .add(b"/task/")
-        .add(tid)
-        .add(b"/stat");
+        .with(b"/proc/")
+        .with(pid)
+        .with(b"/task/")
+        .with(tid)
+        .with(b"/stat");
     let mut b = [0u8; 128];
     let r = crate::helpers::read_file(&path, &mut b);
     if r <= 0 {
@@ -164,7 +164,7 @@ fn take_chld() -> Option<(i32, i32, i64)> {
     };
     let mut i = SigInfo::zeroed();
     let r = sys_rt_sigtimedwait(&m, Some(&mut i), Some(&ts));
-    (r == SIGCHLD as i64).then_some((i.si_code, i.si_status, i.si_pid as i64))
+    (r == i64::from(SIGCHLD)).then_some((i.si_code, i.si_status, i64::from(i.si_pid)))
 }
 
 /// Print the SIGCHLD `got` for child `c` where another was due
@@ -176,9 +176,9 @@ fn report_chld(c: i64, got: Option<(i32, i32, i64)>) {
         None => print(b": none within 5 s"),
         Some((code, status, pid)) => {
             print(b": code ");
-            print_num(code as i64);
+            print_num(i64::from(code));
             print(b" status ");
-            print_num(status as i64);
+            print_num(i64::from(status));
             print(b" pid ");
             print_num(pid);
         }
@@ -263,7 +263,7 @@ fn waitid_steps() -> i32 {
 fn waitid(c: i64, options: i32) -> (i64, i32, i32, i64, u32) {
     let mut i = SigInfo::zeroed();
     let r = sys_waitid(P_PID, c as u64, Some(&mut i), options, None);
-    (r, i.si_code, i.si_status, i.si_pid as i64, i.si_uid)
+    (r, i.si_code, i.si_status, i64::from(i.si_pid), i.si_uid)
 }
 
 fn waitid_body(c: i64, tids: &[i64; 3]) -> i32 {
@@ -458,7 +458,7 @@ fn ptrace_gstop(seize: bool) -> i32 {
     if sys_ptrace(PTRACE_GETSIGINFO, c, 0, &mut si) != 0 {
         return step(3);
     }
-    sys_ptrace(PTRACE_CONT, c, 0, SIGSTOP as u64);
+    sys_ptrace(PTRACE_CONT, c, 0, u64::from(SIGSTOP));
     let want = if seize {
         ((SIGSTOP as i32 | (EVENT_STOP << 8)) << 8) | 0x7f
     } else {

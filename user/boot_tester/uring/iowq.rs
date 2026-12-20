@@ -40,8 +40,11 @@ const IOSQE_IO_LINK: u8 = 1 << 2;
 const IOSQE_ASYNC: u8 = 1 << 4;
 const EACCES: i64 = -13;
 
+/// A test and its name
+type Case = (&'static [u8], fn() -> R);
+
 pub fn run_tests() {
-    let cases: [(&[u8], fn() -> R); 7] = [
+    let cases: [Case; 7] = [
         (b"IO_URING_PUNT_PIPE", punt_pipe),
         (b"IO_URING_ASYNC_WORKER", async_worker),
         (b"IO_URING_PUNT_EXIT", punt_exit),

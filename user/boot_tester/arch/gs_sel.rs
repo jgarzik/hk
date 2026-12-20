@@ -74,7 +74,7 @@ fn test_gs_load_keeps_creds() {
         print(b"GS_SELECTOR_CREDS:FAIL: wait ");
         print_num(r);
         print(b" status ");
-        print_num(status as i64);
+        print_num(i64::from(status));
         println(b"");
     }
 }

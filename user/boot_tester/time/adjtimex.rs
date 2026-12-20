@@ -119,13 +119,13 @@ fn test_adjtimex_unsync() {
     let ret = sys_adjtimex(&mut txc);
 
     // Initially clock should be unsynchronized
-    if ret == TIME_ERROR as i64 && (txc.status & STA_UNSYNC != 0) {
+    if ret == i64::from(TIME_ERROR) && (txc.status & STA_UNSYNC != 0) {
         pass(b"ADJTIMEX_UNSYNC");
     } else {
         print(b"ADJTIMEX_UNSYNC:FAIL: ret=");
         print_num(ret);
         print(b" status=");
-        print_num(txc.status as i64);
+        print_num(i64::from(txc.status));
         println(b"");
     }
 }
@@ -208,7 +208,7 @@ fn test_adjtimex_offset() {
         let pid = hk_syscall::sys_fork();
         if pid == 0 {
             let r = set_offset(1);
-            hk_syscall::sys_exit((r < 0) as u64);
+            hk_syscall::sys_exit(u64::from(r < 0));
         }
         pid
     });

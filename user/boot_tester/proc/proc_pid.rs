@@ -75,7 +75,7 @@ fn zombie_sigblk() {
     verdict(
         b"PROC_ZOMBIE_SIGBLK",
         blk & bit != 0 && shd & bit != 0,
-        ((blk & bit != 0) as i64) | (((shd & bit != 0) as i64) << 1),
+        i64::from(blk & bit != 0) | (i64::from(shd & bit != 0) << 1),
     );
 }
 
@@ -111,7 +111,7 @@ fn zombie_sigign() {
 fn hex(s: &[u8]) -> u64 {
     let mut v = 0u64;
     for &c in s.iter().take_while(|c| c.is_ascii_hexdigit()) {
-        v = v * 16 + (c as char).to_digit(16).unwrap_or(0) as u64;
+        v = v * 16 + u64::from((c as char).to_digit(16).unwrap_or(0));
     }
     v
 }
@@ -136,7 +136,7 @@ fn comm_raw() {
     }
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);
-    verdict(b"PROC_COMM_RAW", st == 0, (st >> 8) as i64);
+    verdict(b"PROC_COMM_RAW", st == 0, i64::from(st >> 8));
 }
 
 /// Read a whole file into `buf`: its length, or the open/read errno
@@ -169,7 +169,7 @@ fn num(s: &[u8]) -> i64 {
     };
     let mut v = 0i64;
     for &c in s.iter().take_while(|c| c.is_ascii_digit()) {
-        v = v * 10 + (c - b'0') as i64;
+        v = v * 10 + i64::from(c - b'0');
     }
     if neg { -v } else { v }
 }
@@ -206,7 +206,7 @@ fn stat_self() {
     let comm_ok = close > open && text[open + 1..close] == comm[..cn];
     // Fields after ") ": state is field 3
     let rest = &text[(close + 2).min(text.len())..];
-    let f: alloc_free::Fields = alloc_free::split(rest);
+    let f: alloc_free::Fields<'_> = alloc_free::split(rest);
     let field = |k: usize| f.get(k - 3);
     let mut bad = 0;
     let checks: [(bool, i64); 9] = [
@@ -382,6 +382,6 @@ fn environ_perm() {
     verdict(
         b"PROC_PID_ENVIRON_PERM",
         ok,
-        (same * 100 + other * 10 + cmd) as i64,
+        i64::from(same * 100 + other * 10 + cmd),
     );
 }

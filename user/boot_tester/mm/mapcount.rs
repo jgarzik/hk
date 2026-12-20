@@ -25,7 +25,7 @@ fn read_limit() -> i64 {
     b[..n as usize]
         .iter()
         .take_while(|c| c.is_ascii_digit())
-        .fold(0, |v, &c| v * 10 + (c - b'0') as i64)
+        .fold(0, |v, &c| v * 10 + i64::from(c - b'0'))
 }
 
 fn write_limit(v: i64) -> bool {

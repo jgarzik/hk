@@ -337,7 +337,7 @@ impl Nl {
 
     /// Dump: calls `f` for every reply message of the request; returns
     /// the message count, a negative errno, or -10000 without DONE
-    pub fn dump(&mut self, req: &mut Req, f: &mut dyn FnMut(&Msg)) -> i32 {
+    pub fn dump(&mut self, req: &mut Req, f: &mut dyn FnMut(&Msg<'_>)) -> i32 {
         req.set_flags(req.flags() | NLM_F_DUMP);
         let seq = self.send(req);
         let mut count = 0;
@@ -413,7 +413,7 @@ pub struct Link {
     pub mtu: u32,
 }
 
-pub fn link_of(m: &Msg) -> Link {
+pub fn link_of(m: &Msg<'_>) -> Link {
     Link {
         ltype: u16::from_ne_bytes([m.body[2], m.body[3]]),
         index: m.u32_at(4),

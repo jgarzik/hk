@@ -143,7 +143,7 @@ fn report_child(name: &[u8], status: Option<i32>, codes: &[(i32, &[u8])]) {
     match status {
         None => println(b":FAIL child did not finish (blocked/lost wakeup)"),
         Some(st) if st & 0x7f != 0 => {
-            fail_num(b":FAIL child killed by signal ", (st & 0x7f) as i64);
+            fail_num(b":FAIL child killed by signal ", i64::from(st & 0x7f));
         }
         Some(st) => {
             let code = (st >> 8) & 0xff;
@@ -152,7 +152,7 @@ fn report_child(name: &[u8], status: Option<i32>, codes: &[(i32, &[u8])]) {
                 return;
             }
             print(b":FAIL child exit ");
-            print_num(code as i64);
+            print_num(i64::from(code));
             for (c, what) in codes {
                 if *c == code {
                     print(b" (");
@@ -382,7 +382,7 @@ fn test_sigsuspend_sigkill() {
         Some(s) if s & 0x7f == SIGKILL as i32 => println(b":OK"),
         Some(s) => {
             print(b":FAIL wstatus=");
-            print_num(s as i64);
+            print_num(i64::from(s));
             println(b" (want WIFSIGNALED, WTERMSIG=9)");
         }
         None => println(b":FAIL child not reaped (SIGKILL did not wake sigsuspend)"),
@@ -405,7 +405,7 @@ fn test_waitid_cld_killed() {
     while now_ms() - start < 3000 {
         info = SigInfo::zeroed();
         let r = sys_waitid(P_PID, pid as u64, Some(&mut info), WEXITED | WNOHANG, None);
-        if r == 0 && info.si_pid as i64 == pid {
+        if r == 0 && i64::from(info.si_pid) == pid {
             got = true;
             break;
         }
@@ -422,9 +422,9 @@ fn test_waitid_cld_killed() {
         println(b":OK");
     } else {
         print(b":FAIL si_code=");
-        print_num(info.si_code as i64);
+        print_num(i64::from(info.si_code));
         print(b" si_status=");
-        print_num(info.si_status as i64);
+        print_num(i64::from(info.si_status));
         println(b" (want CLD_KILLED=2, 9)");
     }
 }
@@ -602,6 +602,7 @@ fn test_futex_wake_stress() {
 /// place a signal frame and must kill the task with SIGSEGV (not panic).
 #[cfg(target_arch = "x86_64")]
 fn kill_self_with_tiny_stack(pid: i64) -> ! {
+    // SAFETY: never returns, so the stack pointer is not used again
     unsafe {
         core::arch::asm!(
             "mov rsp, 64",
@@ -609,7 +610,7 @@ fn kill_self_with_tiny_stack(pid: i64) -> ! {
             "ud2",
             in("rax") 62u64, // kill
             in("rdi") pid,
-            in("rsi") SIGUSR1 as u64,
+            in("rsi") u64::from(SIGUSR1),
             options(noreturn)
         )
     }
@@ -617,6 +618,7 @@ fn kill_self_with_tiny_stack(pid: i64) -> ! {
 
 #[cfg(target_arch = "aarch64")]
 fn kill_self_with_tiny_stack(pid: i64) -> ! {
+    // SAFETY: never returns, so the stack pointer is not used again
     unsafe {
         core::arch::asm!(
             "mov x9, 64",
@@ -625,7 +627,7 @@ fn kill_self_with_tiny_stack(pid: i64) -> ! {
             "brk 0",
             in("x8") 129u64, // kill
             in("x0") pid,
-            in("x1") SIGUSR1 as u64,
+            in("x1") u64::from(SIGUSR1),
             options(noreturn)
         )
     }
@@ -634,11 +636,13 @@ fn kill_self_with_tiny_stack(pid: i64) -> ! {
 /// rt_sigreturn with SP = 64: no readable frame, Linux badframe -> SIGSEGV
 #[cfg(target_arch = "x86_64")]
 fn sigreturn_with_tiny_stack() -> ! {
+    // SAFETY: never returns, so the stack pointer is not used again
     unsafe { core::arch::asm!("mov rsp, 64", "syscall", "ud2", in("rax") 15u64, options(noreturn)) }
 }
 
 #[cfg(target_arch = "aarch64")]
 fn sigreturn_with_tiny_stack() -> ! {
+    // SAFETY: never returns, so the stack pointer is not used again
     unsafe {
         core::arch::asm!(
             "mov x9, 64",
@@ -662,9 +666,9 @@ fn expect_killed_by(name: &[u8], pid: i64, sig: i32) {
         Some(s) if s & 0x7f == sig => println(b":OK"),
         Some(s) => {
             print(b":FAIL wstatus=");
-            print_num(s as i64);
+            print_num(i64::from(s));
             print(b" (want WTERMSIG=");
-            print_num(sig as i64);
+            print_num(i64::from(sig));
             println(b")");
         }
         None => {
@@ -699,6 +703,7 @@ fn test_sigreturn_bad_frame() {
 fn test_user_fault_kills() {
     let pid = sys_fork();
     if pid == 0 {
+        // SAFETY: the instruction ends the process
         unsafe {
             #[cfg(target_arch = "x86_64")]
             core::arch::asm!("ud2", options(noreturn));
@@ -960,7 +965,7 @@ fn test_sigtimedwait_block() {
     let _ = reap_within(pid, 5000);
     sys_rt_sigprocmask(SIG_SETMASK, Some(&old), None);
     print(b"TIMING_SIGTIMEDWAIT_BLOCK");
-    if r == SIGUSR1 as i64 {
+    if r == i64::from(SIGUSR1) {
         println(b":OK");
     } else {
         fail_num(b":FAIL ret=", r);
@@ -973,7 +978,7 @@ fn test_mq_timeout() {
     let name = c"hk_timing_mq";
     let fd = sys_mq_open(name, (O_CREAT | O_RDWR) as i32, 0o600, None) as i32;
     if fd < 0 {
-        fail_num(b"TIMING_MQ_TIMEOUT:FAIL mq_open ", fd as i64);
+        fail_num(b"TIMING_MQ_TIMEOUT:FAIL mq_open ", i64::from(fd));
         return;
     }
     let mut now = Timespec {

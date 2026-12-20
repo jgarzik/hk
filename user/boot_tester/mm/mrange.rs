@@ -65,6 +65,7 @@
 
 use crate::harness::report_code;
 use crate::helpers::{print, print_num, println};
+use hk_syscall::Anon;
 use hk_syscall::Heap;
 use hk_syscall::Space;
 use hk_syscall::{
@@ -232,7 +233,7 @@ fn hex(s: &[u8]) -> (u64, usize) {
             b'a'..=b'f' => c - b'a' + 10,
             _ => break,
         };
-        v = (v << 4) | d as u64;
+        v = (v << 4) | u64::from(d);
         n += 1;
     }
     (v, n)
@@ -266,7 +267,7 @@ fn maps(f: &mut dyn FnMut(u64, u64, &[u8])) {
 /// Number of /proc/self/maps lines (VMAs) meeting [lo, hi)
 fn vmas(lo: u64, hi: u64) -> i64 {
     let mut n = 0;
-    maps(&mut |s, e, _| n += (s < hi && e > lo) as i64);
+    maps(&mut |s, e, _| n += i64::from(s < hi && e > lo));
     n
 }
 
@@ -291,9 +292,9 @@ fn child(f: &dyn Fn() -> bool) -> i64 {
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);
     if st & 0x7f != 0 {
-        1000 + (st & 0x7f) as i64
+        1000 + i64::from(st & 0x7f)
     } else {
-        ((st >> 8) & 0xff) as i64
+        i64::from((st >> 8) & 0xff)
     }
 }
 
@@ -313,7 +314,7 @@ fn madv_args() {
     };
     let t = top();
     let hi = t + (1 << 28);
-    let n = MADV_NORMAL as i64;
+    let n = i64::from(MADV_NORMAL);
     let cases = [
         (a + 1, P, n, EINVAL),
         (a + 1, 0, n, EINVAL),
@@ -328,19 +329,19 @@ fn madv_args() {
         (LAST, P, n, EINVAL),
         (LAST, 0, n, 0),
         (hi, P, n, ENOMEM),
-        (hi, P, MADV_DONTNEED as i64, ENOMEM),
-        (t, P, MADV_DONTNEED as i64, ENOMEM),
+        (hi, P, i64::from(MADV_DONTNEED), ENOMEM),
+        (t, P, i64::from(MADV_DONTNEED), ENOMEM),
         (t - P, 2 * P, n, ENOMEM),
         (a - P, P, n, ENOMEM),
         (a - P, 2 * P, n, ENOMEM),
         (a, 5 * P, n, ENOMEM),
-        (a + 4 * P, P, MADV_DONTNEED as i64, ENOMEM),
+        (a + 4 * P, P, i64::from(MADV_DONTNEED), ENOMEM),
         (a, 4 * P, n, 0),
-        (a, 4 * P - 1, MADV_RANDOM as i64, 0),
+        (a, 4 * P - 1, i64::from(MADV_RANDOM), 0),
         (a, 4 * P, n, 0),
-        (a, 4 * P, MADV_WILLNEED as i64, 0),
-        (a, 4 * P, MADV_COLD as i64, 0),
-        (a, 4 * P, MADV_PAGEOUT as i64, 0),
+        (a, 4 * P, i64::from(MADV_WILLNEED), 0),
+        (a, 4 * P, i64::from(MADV_COLD), 0),
+        (a, 4 * P, i64::from(MADV_PAGEOUT), 0),
     ];
     let mut code = table(&mut vm, NAME, &cases, |vm, a, n, v| madv(vm, a, n, v));
     if code == 0 && !intact(&vm, a, 4 * P) {
@@ -366,7 +367,7 @@ fn madv_holes() {
 
 /// [b, b + 2P) and [b + 3P, b + 5P) mapped and filled
 fn madv_holes_on(vm: &Space, b: u64) -> i64 {
-    if madv(vm, b, 5 * P, MADV_DONTNEED as i64) != ENOMEM {
+    if madv(vm, b, 5 * P, i64::from(MADV_DONTNEED)) != ENOMEM {
         return 1;
     }
     if !zeroed(vm, b, 2 * P) || !zeroed(vm, b + 3 * P, 2 * P) || mapped(b + 2 * P) {
@@ -377,7 +378,7 @@ fn madv_holes_on(vm: &Space, b: u64) -> i64 {
     }
     fill(vm, b, 2 * P);
     fill(vm, b + 3 * P, 2 * P);
-    if madv(vm, b + P, 3 * P, MADV_DONTFORK as i64) != ENOMEM || vmas(b, b + 5 * P) != 4 {
+    if madv(vm, b + P, 3 * P, i64::from(MADV_DONTFORK)) != ENOMEM || vmas(b, b + 5 * P) != 4 {
         return 4;
     }
     let seen = || {
@@ -389,13 +390,13 @@ fn madv_holes_on(vm: &Space, b: u64) -> i64 {
     if child(&seen) != 0 {
         return 5;
     }
-    if madv(vm, b, 5 * P, MADV_DOFORK as i64) != ENOMEM || vmas(b, b + 5 * P) != 2 {
+    if madv(vm, b, 5 * P, i64::from(MADV_DOFORK)) != ENOMEM || vmas(b, b + 5 * P) != 2 {
         return 6;
     }
-    if madv(vm, b + 2 * P, P, MADV_NORMAL as i64) != ENOMEM {
+    if madv(vm, b + 2 * P, P, i64::from(MADV_NORMAL)) != ENOMEM {
         return 7;
     }
-    if madv(vm, b + 2 * P, 2 * P, MADV_DONTNEED as i64) != ENOMEM {
+    if madv(vm, b + 2 * P, 2 * P, i64::from(MADV_DONTNEED)) != ENOMEM {
         return 8;
     }
     if get(vm, b + 3 * P) != 0 || !intact(vm, b + 4 * P, P) || !intact(vm, b, 2 * P) {
@@ -418,10 +419,10 @@ fn madv_split() {
 /// `a`: four filled pages, one VMA
 fn madv_split_on(vm: &Space, a: u64) -> i64 {
     let lines = || vmas(a, a + 4 * P);
-    if madv(vm, a + P, P, MADV_DONTFORK as i64) != 0 || lines() != 3 {
+    if madv(vm, a + P, P, i64::from(MADV_DONTFORK)) != 0 || lines() != 3 {
         return 1;
     }
-    if madv(vm, a + 2 * P, P, MADV_WIPEONFORK as i64) != 0 || lines() != 4 {
+    if madv(vm, a + 2 * P, P, i64::from(MADV_WIPEONFORK)) != 0 || lines() != 4 {
         return 2;
     }
     let seen = || {
@@ -433,27 +434,27 @@ fn madv_split_on(vm: &Space, a: u64) -> i64 {
     if child(&seen) != 0 {
         return 3;
     }
-    if madv(vm, a, 4 * P, MADV_DOFORK as i64) != 0 || lines() != 3 {
+    if madv(vm, a, 4 * P, i64::from(MADV_DOFORK)) != 0 || lines() != 3 {
         return 4;
     }
-    if madv(vm, a, 4 * P, MADV_KEEPONFORK as i64) != 0 || lines() != 1 {
+    if madv(vm, a, 4 * P, i64::from(MADV_KEEPONFORK)) != 0 || lines() != 1 {
         return 5;
     }
     let whole = || intact(vm, a, 4 * P);
     if child(&whole) != 0 || !whole() {
         return 6;
     }
-    if madv(vm, a + 3 * P, P, MADV_DONTDUMP as i64) != 0 || lines() != 2 {
+    if madv(vm, a + 3 * P, P, i64::from(MADV_DONTDUMP)) != 0 || lines() != 2 {
         return 7;
     }
-    if madv(vm, a, 4 * P, MADV_DODUMP as i64) != 0 || lines() != 1 {
+    if madv(vm, a, 4 * P, i64::from(MADV_DODUMP)) != 0 || lines() != 1 {
         return 8;
     }
     // Nothing changes: no split
-    if madv(vm, a + P, P, MADV_NORMAL as i64) != 0 || lines() != 1 {
+    if madv(vm, a + P, P, i64::from(MADV_NORMAL)) != 0 || lines() != 1 {
         return 9;
     }
-    if madv(vm, a + P, 2 * P, MADV_DONTNEED as i64) != 0 || lines() != 1 {
+    if madv(vm, a + P, 2 * P, i64::from(MADV_DONTNEED)) != 0 || lines() != 1 {
         return 10;
     }
     if !intact(vm, a, P) || !zeroed(vm, a + P, 2 * P) || !intact(vm, a + 3 * P, P) {
@@ -481,14 +482,14 @@ fn madv_locked() {
     };
     let l = c + P;
     let cases = [
-        (l, P, MADV_DONTNEED as i64, EINVAL),
-        (l, P, MADV_FREE as i64, EINVAL),
-        (l, P, MADV_COLD as i64, EINVAL),
-        (l, P, MADV_PAGEOUT as i64, EINVAL),
-        (l, P, MADV_REMOVE as i64, EINVAL),
-        (l, P, MADV_NORMAL as i64, 0),
-        (l, P, MADV_WILLNEED as i64, 0),
-        (c, 2 * P, MADV_DONTNEED as i64, EINVAL),
+        (l, P, i64::from(MADV_DONTNEED), EINVAL),
+        (l, P, i64::from(MADV_FREE), EINVAL),
+        (l, P, i64::from(MADV_COLD), EINVAL),
+        (l, P, i64::from(MADV_PAGEOUT), EINVAL),
+        (l, P, i64::from(MADV_REMOVE), EINVAL),
+        (l, P, i64::from(MADV_NORMAL), 0),
+        (l, P, i64::from(MADV_WILLNEED), 0),
+        (c, 2 * P, i64::from(MADV_DONTNEED), EINVAL),
     ];
     let mut code = table(&mut vm, NAME, &cases, |vm, a, n, v| madv(vm, a, n, v));
     // The unlocked page was emptied before the walk met the locked one
@@ -497,7 +498,7 @@ fn madv_locked() {
     }
     if code == 0
         && (sys_munlock(l, P) != 0
-            || madv(&vm, l, P, MADV_DONTNEED as i64) != 0
+            || madv(&vm, l, P, i64::from(MADV_DONTNEED)) != 0
             || get(&vm, l) != 0)
     {
         code = 101;
@@ -507,7 +508,7 @@ fn madv_locked() {
         code = match locked_pair(&mut vm, 0) {
             // Locked first: the walk stops before the second page
             Some(d) => {
-                let r = if madv(&vm, d, 2 * P, MADV_DONTNEED as i64) != EINVAL
+                let r = if madv(&vm, d, 2 * P, i64::from(MADV_DONTNEED)) != EINVAL
                     || !intact(&vm, d, 2 * P)
                 {
                     102
@@ -544,20 +545,20 @@ fn madv_shared() {
 /// [s shared][s + P private], both anonymous
 fn madv_shared_on(vm: &Space, s: u64) -> i64 {
     fill(vm, s, 2 * P);
-    if madv(vm, s, 2 * P, MADV_REMOVE as i64) != EINVAL {
+    if madv(vm, s, 2 * P, i64::from(MADV_REMOVE)) != EINVAL {
         return 1;
     }
     if get(vm, s) != 0 || !intact(vm, s + P, P) {
         return 2;
     }
     fill(vm, s, P);
-    if madv(vm, s, P, MADV_FREE as i64) != EINVAL || !intact(vm, s, P) {
+    if madv(vm, s, P, i64::from(MADV_FREE)) != EINVAL || !intact(vm, s, P) {
         return 3;
     }
-    if madv(vm, s, 2 * P, MADV_FREE as i64) != EINVAL || !intact(vm, s, 2 * P) {
+    if madv(vm, s, 2 * P, i64::from(MADV_FREE)) != EINVAL || !intact(vm, s, 2 * P) {
         return 4;
     }
-    if madv(vm, s + P, P, MADV_FREE as i64) != 0 {
+    if madv(vm, s + P, P, i64::from(MADV_FREE)) != 0 {
         return 5;
     }
     0
@@ -569,7 +570,7 @@ fn madv_shared_on(vm: &Space, s: u64) -> i64 {
 
 /// The page at `p` is locked: MADV_COLD refuses locked memory
 fn locked(vm: &Space, p: u64) -> bool {
-    madv(vm, p, P, MADV_COLD as i64) == EINVAL
+    madv(vm, p, P, i64::from(MADV_COLD)) == EINVAL
 }
 
 /// The pages of [a, a + n pages) locked as `want` says, page by page
@@ -855,7 +856,7 @@ fn munmap_args() {
 
 fn brk_args() {
     const NAME: &[u8] = b"BRK_ARGS";
-    report_code(NAME, child(&|| brk_child() == 0) as i64);
+    report_code(NAME, child(&|| brk_child() == 0));
 }
 
 /// `x` rounded up to a page
@@ -965,8 +966,8 @@ fn mprotect_args() {
 fn mprotect_on(vm: &mut Space, a: u64, b: u64) -> i64 {
     let t = top();
     let hi = t + (1 << 28);
-    let r = PROT_READ as i64;
-    let rw = RW as i64;
+    let r = i64::from(PROT_READ);
+    let rw = i64::from(RW);
     let cases = [
         (a + 1, P, r, EINVAL),
         (a + 1, 0, r, EINVAL),
@@ -1042,7 +1043,11 @@ fn msync_args() {
 fn msync_on(vm: &mut Space, a: u64, b: u64) -> i64 {
     let t = top();
     let hi = t + (1 << 28);
-    let (asy, syn, inv) = (MS_ASYNC as i64, MS_SYNC as i64, MS_INVALIDATE as i64);
+    let (asy, syn, inv) = (
+        i64::from(MS_ASYNC),
+        i64::from(MS_SYNC),
+        i64::from(MS_INVALIDATE),
+    );
     let cases = [
         (a + 1, P, asy, EINVAL),
         (a, P, 8, EINVAL),
@@ -1153,18 +1158,18 @@ fn mincore_on(vm: &mut Space, a: u64) -> i64 {
 fn mincore_big() -> i64 {
     let mut vm = Space::new();
     const N: u64 = 5000;
-    let vb = vm.mmap(0, 2 * P, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let vb = Anon::new(2 * P as usize);
     let m = vm.mmap(0, N * P, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if vb < 0 || m < 0 {
+    let (Ok(mut vb), 0..) = (vb, m) else {
         return 300;
-    }
-    let (vb, m) = (vb as u64, m as u64);
+    };
+    let m = m as u64;
     let mut code = 0;
     if vm.madvise(m, N * P, MADV_NOHUGEPAGE) != 0 {
         code = 301;
     }
     put(&vm, m + 4500 * P, 1);
-    let v = unsafe { core::slice::from_raw_parts_mut(vb as *mut u8, 2 * P as usize) };
+    let v = vb.bytes_mut(0, 2 * P as usize);
     v.fill(0xaa);
     if code == 0 && sys_mincore(m, N * P - 1, &mut *v) != 0 {
         code = 302;
@@ -1178,13 +1183,12 @@ fn mincore_big() -> i64 {
         code = 303;
     }
     vm.munmap(m, N * P);
-    vm.munmap(vb, 2 * P);
     code
 }
 
 fn sparse_populate() {
     const NAME: &[u8] = b"SPARSE_POPULATE";
-    report_code(NAME, child(&|| sparse_child() == 0) as i64);
+    report_code(NAME, child(&|| sparse_child() == 0));
 }
 
 /// In a child (mlockall locks it all): [p] 64GB hole [q]

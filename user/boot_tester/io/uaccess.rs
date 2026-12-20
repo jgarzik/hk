@@ -26,12 +26,9 @@ const EFAULT: i64 = -14;
 const PAGE: u64 = 4096;
 
 pub fn run_tests() {
-    let bad = match unmapped_page() {
-        Some(a) => a,
-        None => {
-            println(b"UACCESS_SETUP:FAIL mmap/munmap");
-            return;
-        }
+    let Some(bad) = unmapped_page() else {
+        println(b"UACCESS_SETUP:FAIL mmap/munmap");
+        return;
     };
     test_readv_bad_base(bad);
     test_writev_bad_base(bad);

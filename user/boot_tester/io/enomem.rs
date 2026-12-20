@@ -40,11 +40,11 @@ pub fn run_tests() {
     t.ok(b"process_vm_readv", (65536..=GIB as i64).contains(&r), r);
     // SAFETY: the copy landed in our mapping
     let first = unsafe { *(buf as *const u8) };
-    t.eq(b"copied byte", first as i64, 0x5a);
+    t.eq(b"copied byte", i64::from(first), 0x5a);
     // listxattr with a 1 GiB buffer: a size (maybe 0) or an error
     // SAFETY: the test's own mapping, with no reference to it
     let r = sys_listxattr(c"/", unsafe { Span::new(buf as *mut u8, GIB as usize) });
-    t.ok(b"listxattr", r >= -95 && r < 65536, r);
+    t.ok(b"listxattr", (-95..65536).contains(&r), r);
     vm.munmap(buf as u64, GIB);
     t.done();
 }

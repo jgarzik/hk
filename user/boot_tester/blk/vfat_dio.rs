@@ -72,7 +72,7 @@ fn mount(p1: &BlkDev) -> i64 {
 
 /// /tmp/vfat_dio/<name>
 fn path(name: &[u8]) -> Path {
-    Path::new().add(MNT).add(b"/").add(name)
+    Path::new().with(MNT).with(b"/").with(name)
 }
 
 fn open(name: &[u8], flags: u32) -> i32 {
@@ -108,7 +108,7 @@ fn tagged(b: &[u8], kind: u8, first: u32) -> bool {
 /// A new file `name` of `data`, written through the cache and fsynced
 fn put(name: &[u8], data: &[u8]) -> R {
     let fd = open(name, O_RDWR | O_CREAT | O_TRUNC);
-    check(b"create", fd >= 0, fd as i64)?;
+    check(b"create", fd >= 0, i64::from(fd))?;
     let w = sys_pwrite64(fd, data, 0);
     let s = sys_fsync(fd);
     sys_close(fd as u64);
@@ -127,7 +127,7 @@ fn size_of(fd: i32) -> i64 {
 fn scan(p1: &BlkDev, buf: &mut Buf, kind: u8, out: &mut [i64]) -> R {
     out.fill(-1);
     let fd = sys_open(&p1.path(), O_RDWR | O_DIRECT, 0) as i32;
-    check(b"open vda1", fd >= 0, fd as i64)?;
+    check(b"open vda1", fd >= 0, i64::from(fd))?;
     let mut off = 0;
     while off < PART {
         let n = sys_pread64(fd, buf.bytes_mut(0, MIB), off as i64);
@@ -154,7 +154,7 @@ fn scan(p1: &BlkDev, buf: &mut Buf, kind: u8, out: &mut [i64]) -> R {
 fn poke(p1: &BlkDev, buf: &mut Buf, off: i64, kind: u8, idx: u32) -> R {
     tag(buf.bytes_mut(0, UNIT), kind, idx);
     let fd = sys_open(&p1.path(), O_RDWR | O_DIRECT, 0) as i32;
-    check(b"open vda1", fd >= 0, fd as i64)?;
+    check(b"open vda1", fd >= 0, i64::from(fd))?;
     let w = sys_pwrite64(fd, buf.bytes(0, UNIT), off);
     sys_close(fd as u64);
     check(b"poke", w == UNIT as i64, w)
@@ -168,7 +168,7 @@ fn align() -> R {
     tag_all(b.bytes_mut(0, 8192), b'A', 0);
     put(b"ALIGN.BIN", b.bytes(0, 8192))?;
     let fd = open(b"ALIGN.BIN", O_RDWR | O_DIRECT);
-    check(b"open", fd >= 0, fd as i64)?;
+    check(b"open", fd >= 0, i64::from(fd))?;
     let r = align_fd(fd, &mut b);
     sys_close(fd as u64);
     sys_unlink(&path(b"ALIGN.BIN"));
@@ -230,7 +230,7 @@ fn eof() -> R {
     tag_all(b.bytes_mut(0, 1024), b'E', 0);
     put(b"EOF.BIN", b.bytes(0, 1000))?;
     let fd = open(b"EOF.BIN", O_RDWR | O_DIRECT);
-    check(b"open", fd >= 0, fd as i64)?;
+    check(b"open", fd >= 0, i64::from(fd))?;
     let r = (|| {
         let mut got = Buf::new(8192)?;
         let n = sys_pread64(fd, got.bytes_mut(0, 4096), 0);
@@ -261,7 +261,7 @@ fn write_disk(p1: &BlkDev) -> R {
     let bf = open(b"WDISK.BIN", O_RDWR);
     let df = open(b"WDISK.BIN", O_RDWR | O_DIRECT);
     let r = (|| {
-        check(b"open", bf >= 0 && df >= 0, bf.min(df) as i64)?;
+        check(b"open", bf >= 0 && df >= 0, i64::from(bf.min(df)))?;
         let mut got = Buf::new(N * UNIT)?;
         let n = sys_pread64(bf, got.bytes_mut(0, N * UNIT), 0);
         check(b"cache it", n == (N * UNIT) as i64, n)?;
@@ -294,7 +294,7 @@ fn read_disk(p1: &BlkDev) -> R {
     let bf = open(b"RDISK.BIN", O_RDWR);
     let df = open(b"RDISK.BIN", O_RDWR | O_DIRECT);
     let r = (|| {
-        check(b"open", bf >= 0 && df >= 0, bf.min(df) as i64)?;
+        check(b"open", bf >= 0 && df >= 0, i64::from(bf.min(df)))?;
         let n = sys_pread64(bf, b.bytes_mut(0, LEN), 0);
         check(b"cache it", n == LEN as i64, n)?;
         let mut offs = Buf::new(N * 8)?;
@@ -337,7 +337,7 @@ fn frag(p1: &BlkDev) -> R {
     let mut b = Buf::new(MIB)?;
     let fa = open(b"FRAGA.BIN", O_RDWR | O_CREAT | O_TRUNC);
     let fb = open(b"FRAGB.BIN", O_RDWR | O_CREAT | O_TRUNC);
-    check(b"create", fa >= 0 && fb >= 0, fa.min(fb) as i64)?;
+    check(b"create", fa >= 0 && fb >= 0, i64::from(fa.min(fb)))?;
     let mut ok = true;
     for i in 0..N {
         tag(b.bytes_mut(0, UNIT), b'F', i as u32);
@@ -364,7 +364,7 @@ fn frag(p1: &BlkDev) -> R {
         check(b"cache it", n == (N * UNIT) as i64, n)?;
         poke(p1, &mut b, at[9], b'Z', 9)?;
         let df = open(b"FRAGA.BIN", O_RDWR | O_DIRECT);
-        check(b"open", df >= 0, df as i64)?;
+        check(b"open", df >= 0, i64::from(df))?;
         b.bytes_mut(0, N * UNIT).fill(0);
         let n = sys_pread64(df, b.bytes_mut(0, N * UNIT), 0);
         let m = sys_pread64(df, b.bytes_mut(N * UNIT, 4096), 7 * UNIT as i64);
@@ -398,7 +398,7 @@ fn eof_tail() -> R {
     b.bytes_mut(0, 2048).fill(b'X');
     put(b"TAIL.BIN", b.bytes(0, 2048))?;
     let fd = open(b"TAIL.BIN", O_RDWR);
-    check(b"open", fd >= 0, fd as i64)?;
+    check(b"open", fd >= 0, i64::from(fd))?;
     // The last block keeps its cluster and the old bytes past 1100
     let t = sys_ftruncate(fd, 1100);
     b.bytes_mut(0, 50).fill(b'Y');
@@ -408,7 +408,7 @@ fn eof_tail() -> R {
         check(b"truncate", t == 0, t)?;
         check(b"write", w == 50, w)?;
         let df = open(b"TAIL.BIN", O_RDWR | O_DIRECT);
-        check(b"open direct", df >= 0, df as i64)?;
+        check(b"open direct", df >= 0, i64::from(df))?;
         b.bytes_mut(0, 4096).fill(0xEE);
         let n = sys_pread64(df, b.bytes_mut(0, 1536), 0);
         sys_close(df as u64);
@@ -437,7 +437,7 @@ fn write_short() -> R {
     b.bytes_mut(0, 8192).fill(b'S');
     put(b"SHORT.BIN", b.bytes(0, 8192))?;
     let fd = open(b"SHORT.BIN", O_RDWR);
-    check(b"open", fd >= 0, fd as i64)?;
+    check(b"open", fd >= 0, i64::from(fd))?;
     let blocks = |fd| {
         let mut st = Stat::default();
         sys_fstat(fd, &mut st);
@@ -580,7 +580,7 @@ fn hole(p1: &BlkDev) -> R {
     put(b"HOLE.BIN", &[])?;
     let r = entry_size(p1, NAME, 4096).and_then(|()| {
         let fd = open(b"HOLE.BIN", O_RDWR | O_DIRECT);
-        check(b"open", fd >= 0, fd as i64)?;
+        check(b"open", fd >= 0, i64::from(fd))?;
         let mut b = Buf::new(4096)?;
         b.bytes_mut(0, 4096).fill(0xa5);
         let n = sys_pread64(fd, b.bytes_mut(0, 4096), 0);
@@ -611,7 +611,7 @@ fn entry_size(p1: &BlkDev, name: &[u8; 11], size: u32) -> R {
 fn poke_entry(p1: &BlkDev, name: &[u8; 11], size: u32) -> R {
     let mut buf = Buf::new(MIB)?;
     let fd = sys_open(&p1.path(), O_RDWR | O_DIRECT, 0) as i32;
-    check(b"open vda1", fd >= 0, fd as i64)?;
+    check(b"open vda1", fd >= 0, i64::from(fd))?;
     let r = (|| {
         let mut off = 0;
         while off < PART {
@@ -649,7 +649,7 @@ fn partial_wb(p1: &BlkDev) -> R {
     put(b"PARTWB.BIN", b.bytes(0, N * UNIT))?;
     let fd = open(b"PARTWB.BIN", O_RDWR);
     let r = (|| {
-        check(b"open", fd >= 0, fd as i64)?;
+        check(b"open", fd >= 0, i64::from(fd))?;
         let mut at = [0i64; N];
         scan(p1, &mut b, b'P', &mut at)?;
         let missing = at.iter().filter(|&&o| o < 0).count();

@@ -59,7 +59,7 @@ fn test_getrlimit_all_resources() {
         let ret = sys_getrlimit(resource, &mut rlim);
         if ret != 0 {
             print(b"GETRLIMIT_ALL:FAIL resource=");
-            print_num(resource as i64);
+            print_num(i64::from(resource));
             print(b" ret=");
             print_num(ret);
             println(b"");

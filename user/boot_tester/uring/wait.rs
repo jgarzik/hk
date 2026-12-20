@@ -29,8 +29,11 @@ const EINTR: i64 = -4;
 const EINVAL: i64 = -22;
 const ETIME: i64 = -62;
 
+/// A test and its name
+type Case = (&'static [u8], fn() -> R);
+
 pub fn run_tests() {
-    let cases: [(&[u8], fn() -> R); 5] = [
+    let cases: [Case; 5] = [
         (b"IO_URING_WAIT_WAKE", wake),
         (b"IO_URING_WAIT_TIMEOUT", timeout),
         (b"IO_URING_WAIT_ARGSZ", argsz),

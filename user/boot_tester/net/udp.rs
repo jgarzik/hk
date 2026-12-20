@@ -66,7 +66,7 @@ fn test_connected() {
     let c = udp();
     t.eq(b"connect", connect(c, LO, ps), 0);
     let (ip, pc) = name(c);
-    t.ok(b"autobound source", ip == LO && pc != 0, pc as i64);
+    t.ok(b"autobound source", ip == LO && pc != 0, i64::from(pc));
     let mut s = sin(ANY, 0);
     let mut len = 16u32;
     let r = hk_syscall::sys_getpeername(c, &mut s, &mut len);
@@ -315,13 +315,13 @@ fn test_ephemeral() {
     t.ok(
         b"range",
         seen.iter().all(|&p| (32768..=60999).contains(&p)),
-        seen[0] as i64,
+        i64::from(seen[0]),
     );
     let (r, pr) = udp_lo();
     let fd = udp();
     send_to(fd, b"x", LO, pr, 0);
     let p = port(fd);
-    t.ok(b"autobind", (32768..=60999).contains(&p), p as i64);
+    t.ok(b"autobind", (32768..=60999).contains(&p), i64::from(p));
     close(fd);
     close(r);
     t.done();
@@ -350,7 +350,7 @@ fn test_rcvbuf_drops() {
     let (n, _, cl) = recv_msg(b, &mut buf, &mut ctl, MSG_DONTWAIT);
     let drops = cmsg_find(&ctl, cl, SOL_SOCKET, SO_RXQ_OVFL.name())
         .map_or(0, |d| u32::from_ne_bytes([d[0], d[1], d[2], d[3]]));
-    t.ok(b"rxq_ovfl", n == 1000 && drops > 0, drops as i64);
+    t.ok(b"rxq_ovfl", n == 1000 && drops > 0, i64::from(drops));
     close(a);
     close(b);
     t.done();
@@ -374,13 +374,13 @@ fn test_pktinfo() {
     );
     if let Some(d) = info {
         let idx = i32::from_ne_bytes([d[0], d[1], d[2], d[3]]);
-        t.ok(b"ifindex", idx == 1, idx as i64);
-        t.ok(b"addrs", d[4..8] == LO && d[8..12] == LO, d[4] as i64);
+        t.ok(b"ifindex", idx == 1, i64::from(idx));
+        t.ok(b"addrs", d[4..8] == LO && d[8..12] == LO, i64::from(d[4]));
     }
     // No room for the control message: MSG_CTRUNC
     send_to(a, b"hi", LO, pb, 0);
     let (_, fl, cl) = recv_msg(b, &mut buf, &mut ctl[..8], 0);
-    t.ok(b"ctrunc", fl & MSG_CTRUNC != 0 && cl == 0, fl as i64);
+    t.ok(b"ctrunc", fl & MSG_CTRUNC != 0 && cl == 0, i64::from(fl));
     close(a);
     close(b);
     t.done();
@@ -393,7 +393,7 @@ fn test_ttl_tos() {
     let (b, pb) = udp_lo();
     t.eq(b"IP_TTL", setint(a, IP_TTL, 33), 0);
     t.eq(b"IP_TOS", setint(a, IP_TOS, 0x10), 0);
-    t.eq(b"get IP_TTL", getint(a, IP_TTL).1 as i64, 33);
+    t.eq(b"get IP_TTL", i64::from(getint(a, IP_TTL).1), 33);
     t.eq(b"bad TTL", setint(a, IP_TTL, 256), EINVAL);
     setint(b, IP_RECVTTL, 1);
     setint(b, IP_RECVTOS, 1);
@@ -403,9 +403,9 @@ fn test_ttl_tos() {
     let (_, _, cl) = recv_msg(b, &mut buf, &mut ctl, 0);
     let ttl = cmsg_find(&ctl, cl, SOL_IP, IP_TTL.name())
         .map_or(-1, |d| i32::from_ne_bytes([d[0], d[1], d[2], d[3]]));
-    let tos = cmsg_find(&ctl, cl, SOL_IP, IP_TOS.name()).map_or(-1, |d| d[0] as i32);
-    t.eq(b"ttl", ttl as i64, 33);
-    t.eq(b"tos", tos as i64, 0x10);
+    let tos = cmsg_find(&ctl, cl, SOL_IP, IP_TOS.name()).map_or(-1, |d| i32::from(d[0]));
+    t.eq(b"ttl", i64::from(ttl), 33);
+    t.eq(b"tos", i64::from(tos), 0x10);
     close(a);
     close(b);
     t.done();
@@ -445,7 +445,7 @@ fn test_broadcast() {
     t.eq(b"SO_BROADCAST", setint(s, SO_BROADCAST, 1), 0);
     t.eq(b"sendto", send_to(s, b"b", bc, pr, 0), 1);
     let (n, ev) = poll1(r, 1, 2000);
-    t.ok(b"received", n == 1 && ev & 1 != 0, ev as i64);
+    t.ok(b"received", n == 1 && ev & 1 != 0, i64::from(ev));
     close(r);
     close(s);
     t.done();
@@ -496,7 +496,7 @@ fn test_poll_epoll() {
     let (a, _) = udp_lo();
     let (b, pb) = udp_lo();
     let (n, ev) = poll1(b, 1 | 4, 0);
-    t.ok(b"idle", n == 1 && ev == 4, ev as i64);
+    t.ok(b"idle", n == 1 && ev == 4, i64::from(ev));
     let ep = sys_epoll_create1(0) as i32;
     let e = EpollEvent::new(EPOLLIN, 1);
     sys_epoll_ctl(ep, EPOLL_CTL_ADD, b, Some(&e));
@@ -505,7 +505,7 @@ fn test_poll_epoll() {
     send_to(a, b"x", LO, pb, 0);
     t.eq(b"epoll ready", sys_epoll_wait(ep, &mut out, 2000), 1);
     let (n, ev) = poll1(b, 1, 0);
-    t.ok(b"pollin", n == 1 && ev & 1 != 0, ev as i64);
+    t.ok(b"pollin", n == 1 && ev & 1 != 0, i64::from(ev));
     sys_close(ep as u64);
     close(a);
     close(b);
@@ -521,7 +521,7 @@ fn test_shut_rd() {
     connect(c, LO, ps);
     t.eq(b"shutdown", sys_shutdown(c, SHUT_RD), 0);
     let (_, ev) = poll1(c, 1 | 0x2000, 0);
-    t.ok(b"poll", ev & 1 != 0 && ev & 0x2000 != 0, ev as i64);
+    t.ok(b"poll", ev & 1 != 0 && ev & 0x2000 != 0, i64::from(ev));
     let mut buf = [0u8; 4];
     t.eq(b"recv", recv(c, &mut buf, 0), 0);
     t.eq(b"recv nonblock", recv(c, &mut buf, MSG_DONTWAIT), EAGAIN);
@@ -595,13 +595,13 @@ fn test_src_spoof() {
     if let Some(nl) = nl.as_mut() {
         t.eq(
             b"add addr",
-            addr(nl, true, 1, x, 32, 0x400 | 0x200) as i64,
+            i64::from(addr(nl, true, 1, x, 32, 0x400 | 0x200)),
             0,
         );
         let c = udp();
         t.eq(b"bind", bind(c, x, 0), 0);
         t.eq(b"send bound", send_to(c, b"y", LO, pb, 0), 1);
-        t.eq(b"del addr", addr(nl, false, 1, x, 32, 0) as i64, 0);
+        t.eq(b"del addr", i64::from(addr(nl, false, 1, x, 32, 0)), 0);
         t.eq(b"send deleted", send_to(c, b"y", LO, pb, 0), ENETUNREACH);
         close(c);
     }
@@ -619,7 +619,7 @@ fn test_peek_off() {
     let mut t = T::new(b"UDP_PEEK_OFF");
     let (a, _) = udp_lo();
     let (b, pb) = udp_lo();
-    t.eq(b"default", getint(b, SO_PEEK_OFF).1 as i64, -1);
+    t.eq(b"default", i64::from(getint(b, SO_PEEK_OFF).1), -1);
     t.eq(b"set", setint(b, SO_PEEK_OFF, 0), 0);
     send_to(a, b"abcd", LO, pb, 0);
     send_to(a, b"efgh", LO, pb, 0);
@@ -634,14 +634,14 @@ fn test_peek_off() {
     peek(b"ab", &mut t);
     peek(b"cd", &mut t);
     peek(b"ef", &mut t);
-    t.eq(b"advanced", getint(b, SO_PEEK_OFF).1 as i64, 6);
+    t.eq(b"advanced", i64::from(getint(b, SO_PEEK_OFF).1), 6);
     let mut big = [0u8; 8];
     let n = recv(b, &mut big, MSG_DONTWAIT);
     t.ok(b"read whole", n == 4 && &big[..4] == b"abcd", n);
-    t.eq(b"moved back", getint(b, SO_PEEK_OFF).1 as i64, 2);
+    t.eq(b"moved back", i64::from(getint(b, SO_PEEK_OFF).1), 2);
     peek(b"gh", &mut t);
     t.eq(b"off", setint(b, SO_PEEK_OFF, -1), 0);
-    t.eq(b"read off", getint(b, SO_PEEK_OFF).1 as i64, -1);
+    t.eq(b"read off", i64::from(getint(b, SO_PEEK_OFF).1), -1);
     peek(b"ef", &mut t);
     let r = hk_syscall::sys_socket(hk_syscall::AF_INET, hk_syscall::SOCK_RAW, 17) as i32;
     if r >= 0 {

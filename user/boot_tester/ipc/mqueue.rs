@@ -21,8 +21,8 @@
 //!   close), so the parent may register (no EBUSY)
 //! - MQ_LEN_UNSIGNED: message lengths compare as size_t: a send of
 //!   SIZE_MAX bytes is EMSGSIZE, a receive into SIZE_MAX bytes is not
-//! - MQ_RLIMIT: a queue charges its creator's real uid maxmsg * (msgsize
-//!   + overhead) bytes against RLIMIT_MSGQUEUE (EMFILE past it), and an
+//! - MQ_RLIMIT: a queue charges its creator's real uid maxmsg * (msgsize +
+//!   overhead) bytes against RLIMIT_MSGQUEUE (EMFILE past it), and an
 //!   unprivileged user meets queues_max (ENOSPC) (Linux
 //!   mqueue_get_inode, mqueue_create_attr)
 //! - MQ_NOTIFY_SIGNO: SIGEV_SIGNAL needs a signal, 1.._NSIG (EINVAL;
@@ -50,10 +50,6 @@ const EACCES: i64 = -13;
 const EMSGSIZE: i64 = -90;
 
 // Access modes for future tests
-#[allow(dead_code)]
-const O_RDONLY: i32 = 0;
-#[allow(dead_code)]
-const O_WRONLY: i32 = 1;
 
 /// Run all mqueue tests
 pub fn run_tests() {
@@ -134,7 +130,7 @@ fn mq_rlimit_child() -> i64 {
     sys_close(a as u64);
     // queues_max (256 in the namespace): tiny queues until refused
     let attr = MqAttr::new(1, 1);
-    let name = |i: u32| -> Path { Path::new().add(b"mq_rl_").add(Padded(i, 3)) };
+    let name = |i: u32| -> Path { Path::new().with(b"mq_rl_").with(Padded(i, 3)) };
     let mut first_err = 0;
     let mut made = 0;
     for i in 0..300u32 {
@@ -460,7 +456,7 @@ fn test_mq_notify_owner_exit() {
         pass(b"MQ_NOTIFY_OWNER_EXIT");
     } else {
         print(b"MQ_NOTIFY_OWNER_EXIT:FAIL child status ");
-        print_num(st as i64);
+        print_num(i64::from(st));
         print(b" parent ");
         print_num(r);
         println(b"");
@@ -487,7 +483,7 @@ fn test_mq_attr_limits() {
         sys_close(r as u64);
         sys_mq_unlink(name);
     }
-    if r == EINVAL as i64 {
+    if r == EINVAL {
         pass(b"MQ_MSGSIZE_LIMIT");
     } else {
         fail_num(b"MQ_MSGSIZE_LIMIT:FAIL r=", r);
@@ -738,7 +734,7 @@ fn test_mq_priority_ordering() {
         pass(b"MQ_PRIORITY");
     } else {
         print(b"MQ_PRIORITY:FAIL: expected prio=10, got ");
-        print_num(prio as i64);
+        print_num(i64::from(prio));
     }
 
     sys_close(fd as u64);
@@ -770,7 +766,7 @@ fn mq_fifo() -> R {
     let name = c"hk_mq_fifo";
     let attr = MqAttr::new(10, 16);
     let fd = sys_mq_open(name, (O_CREAT | O_RDWR) as i32, 0o600, Some(&attr)) as i32;
-    check(b"open", fd >= 0, fd as i64)?;
+    check(b"open", fd >= 0, i64::from(fd))?;
     let sends = [
         (3, b'a'),
         (1, b'b'),
@@ -790,9 +786,9 @@ fn mq_fifo() -> R {
     sys_close(fd as u64);
     sys_mq_unlink(name);
     check(b"round 1", r1.is_ok(), r1.err().unwrap_or(0))?;
-    check(b"order 1", &first == b"acefbd", first[0] as i64)?;
+    check(b"order 1", &first == b"acefbd", i64::from(first[0]))?;
     check(b"round 2", r2.is_ok(), r2.err().unwrap_or(0))?;
-    check(b"order 2", &again == b"wxzy", again[0] as i64)
+    check(b"order 2", &again == b"wxzy", i64::from(again[0]))
 }
 
 /// Test mq_nonblock returns EAGAIN on empty queue
@@ -950,7 +946,7 @@ fn test_mq_name_slash() {
 /// A name longer than NAME_MAX is ENAMETOOLONG for mq_open and
 /// mq_unlink (Linux: getname, then the lookup in the mqueue root)
 fn test_mq_name_toolong() {
-    let name = (0..300).fold(Path::<301>::new(), |n, _| n.add(b"q"));
+    let name = (0..300).fold(Path::<301>::new(), |n, _| n.with(b"q"));
     let name = &*name;
     let attr = MqAttr {
         mq_flags: 0,

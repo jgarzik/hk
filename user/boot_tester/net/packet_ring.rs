@@ -65,7 +65,7 @@ pub fn run_tests() {
 /// setsockopt(PACKET_RX_RING etc.) with a tpacket_req
 pub fn ring_req(fd: i32, opt: Opt, w: &[u32], len: usize) -> i64 {
     let mut b = [0u8; 32];
-    for (b, w) in b.chunks_exact_mut(4).zip(w) {
+    for (b, w) in b.as_chunks_mut::<4>().0.iter_mut().zip(w) {
         b.copy_from_slice(&w.to_ne_bytes());
     }
     sys_setsockopt(fd, opt, &b[..len])
@@ -101,7 +101,7 @@ fn status(vm: &Space, f: u64, ver: i32) -> u64 {
     if ver == TPACKET_V1 {
         vm.get::<u64>(f)
     } else {
-        rd32(vm, f) as u64
+        u64::from(rd32(vm, f))
     }
 }
 
@@ -174,13 +174,17 @@ fn hdrlen(fd: i32, v: i32, len: u32) -> (i64, i32) {
 fn test_opts() {
     let mut t = T::new(b"PACKET_RING_OPTS");
     let fd = psock(SOCK_RAW, 0);
-    t.eq(b"hdrlen v1", hdrlen(fd, 0, 4).1 as i64, 32);
-    t.eq(b"hdrlen v2", hdrlen(fd, 1, 4).1 as i64, 32);
-    t.eq(b"hdrlen v3", hdrlen(fd, 2, 4).1 as i64, 48);
-    t.eq(b"hdrlen long buf", hdrlen(fd, 1, 8).1 as i64, 32);
+    t.eq(b"hdrlen v1", i64::from(hdrlen(fd, 0, 4).1), 32);
+    t.eq(b"hdrlen v2", i64::from(hdrlen(fd, 1, 4).1), 32);
+    t.eq(b"hdrlen v3", i64::from(hdrlen(fd, 2, 4).1), 48);
+    t.eq(b"hdrlen long buf", i64::from(hdrlen(fd, 1, 8).1), 32);
     t.eq(b"hdrlen v4", hdrlen(fd, 3, 4).0, EINVAL);
     t.eq(b"hdrlen short", hdrlen(fd, 1, 2).0, EINVAL);
-    t.eq(b"version default", getint(fd, PACKET_VERSION).1 as i64, 0);
+    t.eq(
+        b"version default",
+        i64::from(getint(fd, PACKET_VERSION).1),
+        0,
+    );
     t.eq(b"version 3", setint(fd, PACKET_VERSION, 3), EINVAL);
     let v = [1i32, 0];
     t.eq(
@@ -189,14 +193,18 @@ fn test_opts() {
         EINVAL,
     );
     t.eq(b"version 2", setint(fd, PACKET_VERSION, 1), 0);
-    t.eq(b"version get", getint(fd, PACKET_VERSION).1 as i64, 1);
+    t.eq(b"version get", i64::from(getint(fd, PACKET_VERSION).1), 1);
     t.eq(b"reserve neg", setint(fd, PACKET_RESERVE, -1), EINVAL);
     t.eq(b"reserve", setint(fd, PACKET_RESERVE, 64), 0);
-    t.eq(b"reserve get", getint(fd, PACKET_RESERVE).1 as i64, 64);
+    t.eq(b"reserve get", i64::from(getint(fd, PACKET_RESERVE).1), 64);
     t.eq(b"loss", setint(fd, PACKET_LOSS, 1), 0);
-    t.eq(b"loss get", getint(fd, PACKET_LOSS).1 as i64, 1);
+    t.eq(b"loss get", i64::from(getint(fd, PACKET_LOSS).1), 1);
     t.eq(b"timestamp", setint(fd, PACKET_TIMESTAMP, 3), 0);
-    t.eq(b"timestamp get", getint(fd, PACKET_TIMESTAMP).1 as i64, 3);
+    t.eq(
+        b"timestamp get",
+        i64::from(getint(fd, PACKET_TIMESTAMP).1),
+        3,
+    );
     t.eq(
         b"copy_thresh optlen",
         sys_setsockopt(fd, PACKET_COPY_THRESH, &[0u8; 2]),
@@ -204,7 +212,11 @@ fn test_opts() {
     );
     t.eq(b"copy_thresh", setint(fd, PACKET_COPY_THRESH, 1), 0);
     t.eq(b"tx_has_off", setint(fd, PACKET_TX_HAS_OFF, 1), 0);
-    t.eq(b"tx_has_off get", getint(fd, PACKET_TX_HAS_OFF).1 as i64, 1);
+    t.eq(
+        b"tx_has_off get",
+        i64::from(getint(fd, PACKET_TX_HAS_OFF).1),
+        1,
+    );
     // 64 reserved bytes still fit a 2048-byte frame
     t.eq(
         b"ring",
@@ -222,7 +234,7 @@ fn test_opts() {
     t.eq(b"tx_has_off ignored", setint(fd, PACKET_TX_HAS_OFF, 0), 0);
     t.eq(
         b"tx_has_off kept",
-        getint(fd, PACKET_TX_HAS_OFF).1 as i64,
+        i64::from(getint(fd, PACKET_TX_HAS_OFF).1),
         1,
     );
     t.eq(
@@ -338,7 +350,7 @@ fn test_rx(lo: i32, ver: i32, ty: i32, name: &'static [u8]) {
         );
     }
     t.ok(b"filled", wait_user(&vm, f(2), ver, 3000), 0);
-    t.eq(b"pollin", poll1(rx, POLLIN, 0).1 as i64 & 1, 1);
+    t.eq(b"pollin", i64::from(poll1(rx, POLLIN, 0).1) & 1, 1);
     // SOCK_RAW: the frame from the link header, its network header at
     // TPACKET_ALIGN(hdrlen + 16) = 80; SOCK_DGRAM: both at
     // TPACKET_ALIGN(hdrlen) + 16 = 80
@@ -352,34 +364,46 @@ fn test_rx(lo: i32, ver: i32, ty: i32, name: &'static [u8]) {
             status(&vm, a, ver) as i64,
         );
         let (l, snap, m, n) = hdr(&vm, a, ver);
-        t.eq(b"tp_len", l as i64, len as i64);
-        t.eq(b"tp_snaplen", snap as i64, len as i64);
-        t.eq(b"tp_mac", m as i64, mac);
-        t.eq(b"tp_net", n as i64, net);
+        t.eq(b"tp_len", i64::from(l), i64::from(len));
+        t.eq(b"tp_snaplen", i64::from(snap), i64::from(len));
+        t.eq(b"tp_mac", i64::from(m), mac);
+        t.eq(b"tp_net", i64::from(n), net);
         let tag = if ty == SOCK_RAW {
-            rd8(&vm, a + m as u64 + 14)
+            rd8(&vm, a + u64::from(m) + 14)
         } else {
-            rd8(&vm, a + n as u64)
+            rd8(&vm, a + u64::from(n))
         };
-        t.eq(b"order", tag as i64, 0x60 + i as i64);
+        t.eq(b"order", i64::from(tag), 0x60 + i as i64);
         let s = sll_at(&vm, a + 32);
-        t.eq(b"sll_family", rd16(&vm, a + 32) as i64, AF_PACKET as i64);
-        t.eq(b"sll_protocol", s.protocol as i64, ETH_P_TEST as i64);
-        t.eq(b"sll_ifindex", s.ifindex as i64, lo as i64);
-        t.eq(b"sll_hatype", s.hatype as i64, ARPHRD_LOOPBACK as i64);
-        t.eq(b"sll_pkttype", s.pkttype as i64, PACKET_HOST as i64);
-        t.eq(b"sll_halen", s.halen as i64, 6);
+        t.eq(
+            b"sll_family",
+            i64::from(rd16(&vm, a + 32)),
+            i64::from(AF_PACKET),
+        );
+        t.eq(
+            b"sll_protocol",
+            i64::from(s.protocol),
+            i64::from(ETH_P_TEST),
+        );
+        t.eq(b"sll_ifindex", i64::from(s.ifindex), i64::from(lo));
+        t.eq(
+            b"sll_hatype",
+            i64::from(s.hatype),
+            i64::from(ARPHRD_LOOPBACK),
+        );
+        t.eq(b"sll_pkttype", i64::from(s.pkttype), i64::from(PACKET_HOST));
+        t.eq(b"sll_halen", i64::from(s.halen), 6);
         let sec = if ver == TPACKET_V1 {
             rd32(&vm, a + 20)
         } else {
             rd32(&vm, a + 16)
         };
-        t.ok(b"tp_sec", sec > 0, sec as i64);
+        t.ok(b"tp_sec", sec > 0, i64::from(sec));
         release(&vm, a, ver);
     }
     t.eq(b"given back", poll1(rx, POLLIN, 0).0, 0);
     t.eq(b"no copy queued", recv(rx, &mut buf, MSG_DONTWAIT), EAGAIN);
-    t.eq(b"stats", stats(rx).0 as i64, 3);
+    t.eq(b"stats", i64::from(stats(rx).0), 3);
     vm.munmap(base, 8192);
     close(tx);
     close(rx);
@@ -422,20 +446,20 @@ fn test_full(lo: i32) {
             (status(&vm, f(i), TPACKET_V2) & TP_STATUS_LOSING) as i64,
             0,
         );
-        t.eq(b"first four", rd8(&vm, f(i) + 66 + 14) as i64, i as i64);
+        t.eq(b"first four", i64::from(rd8(&vm, f(i) + 66 + 14)), i as i64);
     }
     release(&vm, f(0), TPACKET_V2);
     sendto_ll(tx, test_frame(&mut buf, 0x77, 60), &to, 20);
     t.ok(b"refilled", wait_user(&vm, f(0), TPACKET_V2, 3000), 0);
-    t.eq(b"next", rd8(&vm, f(0) + 66 + 14) as i64, 0x77);
+    t.eq(b"next", i64::from(rd8(&vm, f(0) + 66 + 14)), 0x77);
     t.ok(
         b"losing",
         status(&vm, f(0), TPACKET_V2) & TP_STATUS_LOSING != 0,
         status(&vm, f(0), TPACKET_V2) as i64,
     );
     let (p, d) = stats(rx);
-    t.eq(b"drops", d as i64, 2);
-    t.eq(b"packets", p as i64, 7);
+    t.eq(b"drops", i64::from(d), 2);
+    t.eq(b"packets", i64::from(p), 7);
     release(&vm, f(1), TPACKET_V2);
     sendto_ll(tx, test_frame(&mut buf, 0x78, 60), &to, 20);
     t.ok(b"refilled 2", wait_user(&vm, f(1), TPACKET_V2, 3000), 0);
@@ -485,18 +509,22 @@ fn test_copy_thresh(lo: i32) {
     let st = status(&vm, base, TPACKET_V2);
     t.ok(b"copy", st & TP_STATUS_COPY != 0, st as i64);
     let (l, snap, mac, _) = hdr(&vm, base, TPACKET_V2);
-    t.eq(b"tp_len", l as i64, 200);
-    t.eq(b"tp_snaplen", snap as i64, 128 - 66);
-    t.eq(b"tp_mac", mac as i64, 66);
+    t.eq(b"tp_len", i64::from(l), 200);
+    t.eq(b"tp_snaplen", i64::from(snap), 128 - 66);
+    t.eq(b"tp_mac", i64::from(mac), 66);
     let mut a = [0u8; 20];
     let mut alen = 20u32;
     let n = sys_recvfrom(rx, &mut buf, MSG_DONTWAIT, &mut a, &mut alen);
     t.eq(b"whole copy", n, 200);
-    t.eq(b"copy tag", buf[14] as i64, 0x79);
+    t.eq(b"copy tag", i64::from(buf[14]), 0x79);
     let s = Sll::parse(&a);
-    t.eq(b"copy protocol", s.protocol as i64, ETH_P_TEST as i64);
-    t.eq(b"copy ifindex", s.ifindex as i64, 0);
-    t.eq(b"copy halen", s.halen as i64, 0);
+    t.eq(
+        b"copy protocol",
+        i64::from(s.protocol),
+        i64::from(ETH_P_TEST),
+    );
+    t.eq(b"copy ifindex", i64::from(s.ifindex), 0);
+    t.eq(b"copy halen", i64::from(s.halen), 0);
     vm.munmap(base, 4096);
     close(tx);
     close(rx);
@@ -516,7 +544,7 @@ fn tx_fill(vm: &Space, f: u64, ver: i32, off: u64, len: usize, tag: u8) {
         wr32(vm, f + 4, len as u32);
     }
     if ver == TPACKET_V1 {
-        wr64(vm, f, TP_STATUS_SEND_REQUEST as u64);
+        wr64(vm, f, u64::from(TP_STATUS_SEND_REQUEST));
     } else {
         wr32(vm, f, TP_STATUS_SEND_REQUEST);
     }
@@ -575,8 +603,8 @@ fn test_tx(lo: i32, ver: i32, name: &'static [u8]) {
     t.eq(b"nothing", send(tx, &[], 0), 0);
     t.eq(
         b"pollout",
-        poll1(tx, POLLOUT, 0).1 as i64 & POLLOUT as i64,
-        POLLOUT as i64,
+        i64::from(poll1(tx, POLLOUT, 0).1) & i64::from(POLLOUT),
+        i64::from(POLLOUT),
     );
     vm.munmap(base, 4096);
     close(tx);
@@ -668,7 +696,7 @@ fn test_rx_tx_map(lo: i32) {
         t.eq(b"send", send(fd, &[], 0), 60);
         // Its own frame comes back in through lo into the receive ring
         t.ok(b"looped", wait_user(&vm, base, TPACKET_V2, 2000), 0);
-        t.eq(b"tag", rd8(&vm, base + 66 + 14) as i64, 0x88);
+        t.eq(b"tag", i64::from(rd8(&vm, base + 66 + 14)), 0x88);
         vm.munmap(base, 12288);
     }
     close(fd);
@@ -689,7 +717,7 @@ fn v3_sock(vm: &mut Space, lo: i32, nr: u32, tov: u32) -> (i32, u64) {
     pbind(rx, ETH_P_TEST, lo);
     setint(rx, PACKET_VERSION, TPACKET_V3);
     ring_req(rx, PACKET_RX_RING, &[4096, nr, 2048, nr * 2, tov, 0, 0], 28);
-    let m = map(vm, rx, 4096 * nr as u64, 0);
+    let m = map(vm, rx, 4096 * u64::from(nr), 0);
     (rx, if m > 0 { m as u64 } else { 0 })
 }
 
@@ -741,7 +769,7 @@ fn v3_tmo(name: &'static [u8]) -> bool {
     for i in 0..4u8 {
         let start = now_ms();
         sendto_ll(tx, test_frame(&mut f, i, 60), &Sll::new(ETH_P_TEST, a), 20);
-        t.eq(b"retired", i64::from(poll1(rx, POLLIN, 3000).0), 1);
+        t.eq(b"retired", poll1(rx, POLLIN, 3000).0, 1);
         // The first block was opened before its packet came
         if i > 0 {
             least = least.min(now_ms() - start);
@@ -791,30 +819,38 @@ fn test_v3_rx(lo: i32) {
         );
     }
     t.ok(b"retired", wait_block(&vm, base, 3000), 0);
-    t.eq(b"pollin", poll1(rx, POLLIN, 0).1 as i64 & 1, 1);
+    t.eq(b"pollin", i64::from(poll1(rx, POLLIN, 0).1) & 1, 1);
     let st = rd32(&vm, base + 8);
-    t.ok(b"BLK_TMO", st & TP_STATUS_BLK_TMO != 0, st as i64);
-    t.eq(b"version", rd32(&vm, base) as i64, TPACKET_V3 as i64);
-    t.eq(b"offset_to_priv", rd32(&vm, base + 4) as i64, 48);
-    t.eq(b"num_pkts", rd32(&vm, base + 12) as i64, 3);
-    t.eq(b"offset_to_first_pkt", rd32(&vm, base + 16) as i64, 48);
+    t.ok(b"BLK_TMO", st & TP_STATUS_BLK_TMO != 0, i64::from(st));
+    t.eq(
+        b"version",
+        i64::from(rd32(&vm, base)),
+        i64::from(TPACKET_V3),
+    );
+    t.eq(b"offset_to_priv", i64::from(rd32(&vm, base + 4)), 48);
+    t.eq(b"num_pkts", i64::from(rd32(&vm, base + 12)), 3);
+    t.eq(b"offset_to_first_pkt", i64::from(rd32(&vm, base + 16)), 48);
     t.eq(b"seq_num", vm.get::<u64>(base + 24) as i64, 1);
     let mut p = base + 48;
     for i in 0..3u64 {
         let len = 60 + i as u32;
-        t.eq(b"tp_len", rd32(&vm, p + 16) as i64, len as i64);
-        t.eq(b"tp_snaplen", rd32(&vm, p + 12) as i64, len as i64);
+        t.eq(b"tp_len", i64::from(rd32(&vm, p + 16)), i64::from(len));
+        t.eq(b"tp_snaplen", i64::from(rd32(&vm, p + 12)), i64::from(len));
         // TPACKET_ALIGN(68 + 16) = 96, the MAC header 14 before
-        t.eq(b"tp_mac", rd16(&vm, p + 24) as i64, 82);
-        t.eq(b"tp_net", rd16(&vm, p + 26) as i64, 96);
-        t.eq(b"tag", rd8(&vm, p + 82 + 14) as i64, 0x90 + i as i64);
+        t.eq(b"tp_mac", i64::from(rd16(&vm, p + 24)), 82);
+        t.eq(b"tp_net", i64::from(rd16(&vm, p + 26)), 96);
+        t.eq(b"tag", i64::from(rd8(&vm, p + 82 + 14)), 0x90 + i as i64);
         let s = sll_at(&vm, p + 48);
-        t.eq(b"sll_ifindex", s.ifindex as i64, lo as i64);
-        t.eq(b"sll_protocol", s.protocol as i64, ETH_P_TEST as i64);
-        let next = rd32(&vm, p) as u64;
+        t.eq(b"sll_ifindex", i64::from(s.ifindex), i64::from(lo));
+        t.eq(
+            b"sll_protocol",
+            i64::from(s.protocol),
+            i64::from(ETH_P_TEST),
+        );
+        let next = u64::from(rd32(&vm, p));
         if i < 2 {
             t.eq(b"next aligned", next as i64 % 8, 0);
-            t.ok(b"next", next >= 82 + len as u64, next as i64);
+            t.ok(b"next", next >= 82 + u64::from(len), next as i64);
         } else {
             t.eq(b"last next", next as i64, 0);
         }
@@ -822,10 +858,10 @@ fn test_v3_rx(lo: i32) {
     }
     wr32(&vm, base + 8, 0);
     let (len, packets, drops, freeze) = stats3(rx);
-    t.eq(b"stats v3 len", len as i64, 12);
-    t.eq(b"packets", packets as i64, 3);
-    t.eq(b"drops", drops as i64, 0);
-    t.eq(b"freeze", freeze as i64, 0);
+    t.eq(b"stats v3 len", i64::from(len), 12);
+    t.eq(b"packets", i64::from(packets), 3);
+    t.eq(b"drops", i64::from(drops), 0);
+    t.eq(b"freeze", i64::from(freeze), 0);
     vm.munmap(base, 4 * 4096);
     close(tx);
     close(rx);
@@ -854,23 +890,27 @@ fn test_v3_full(lo: i32) {
     }
     t.ok(b"block 0", wait_block(&vm, base, 2000), 0);
     t.ok(b"block 1", wait_block(&vm, base + 4096, 2000), 0);
-    t.eq(b"closed, not timed out", rd32(&vm, base + 8) as i64, 1);
-    t.eq(b"block 1 status", rd32(&vm, base + 4096 + 8) as i64, 1);
-    t.eq(b"block 0 pkts", rd32(&vm, base + 12) as i64, 3);
-    t.eq(b"block 1 pkts", rd32(&vm, base + 4096 + 12) as i64, 3);
+    t.eq(b"closed, not timed out", i64::from(rd32(&vm, base + 8)), 1);
+    t.eq(b"block 1 status", i64::from(rd32(&vm, base + 4096 + 8)), 1);
+    t.eq(b"block 0 pkts", i64::from(rd32(&vm, base + 12)), 3);
+    t.eq(b"block 1 pkts", i64::from(rd32(&vm, base + 4096 + 12)), 3);
     t.eq(
         b"block 1 first",
-        rd8(&vm, base + 4096 + 48 + 82 + 14) as i64,
+        i64::from(rd8(&vm, base + 4096 + 48 + 82 + 14)),
         3,
     );
     let (_, packets, drops, freeze) = stats3(rx);
-    t.eq(b"packets", packets as i64, 7);
-    t.eq(b"drops", drops as i64, 1);
-    t.eq(b"freeze", freeze as i64, 1);
+    t.eq(b"packets", i64::from(packets), 7);
+    t.eq(b"drops", i64::from(drops), 1);
+    t.eq(b"freeze", i64::from(freeze), 1);
     wr32(&vm, base + 8, 0);
     sendto_ll(tx, test_frame(&mut buf, 0x55, 100), &to, 20);
     t.ok(b"thawed", wait_block(&vm, base, 3000), 0);
-    t.eq(b"after thaw", rd8(&vm, base + 48 + 82 + 14) as i64, 0x55);
+    t.eq(
+        b"after thaw",
+        i64::from(rd8(&vm, base + 48 + 82 + 14)),
+        0x55,
+    );
     t.eq(b"seq", vm.get::<u64>(base + 24) as i64, 3);
     vm.munmap(base, 2 * 4096);
     close(tx);
@@ -911,7 +951,7 @@ fn test_v3_tx(lo: i32) {
         wr32(&vm, f + 16, 64);
         wr32(&vm, f + 20, TP_STATUS_SEND_REQUEST);
         t.eq(b"send", send(tx, &[], 0), 64);
-        t.eq(b"available", rd32(&vm, f + 20) as i64, 0);
+        t.eq(b"available", i64::from(rd32(&vm, f + 20)), 0);
         t.eq(b"received", rx_tag(rx, 0x99), 64);
         wr32(&vm, f + 2048, 8);
         wr32(&vm, f + 2048 + 16, 64);
@@ -939,7 +979,7 @@ fn test_big_block(lo: i32) {
         ring_req(rx, PACKET_RX_RING, &[BS, 1, 2048, BS / 2048], 16),
         0,
     );
-    let m = map(&mut vm, rx, BS as u64, 0);
+    let m = map(&mut vm, rx, u64::from(BS), 0);
     t.ok(b"map", m > 0, m);
     if m > 0 {
         let base = m as u64;
@@ -952,10 +992,14 @@ fn test_big_block(lo: i32) {
             20,
         );
         t.ok(b"filled", wait_user(&vm, base, TPACKET_V2, 3000), 0);
-        t.eq(b"tag", rd8(&vm, base + 66 + 14) as i64, 0x6a);
+        t.eq(b"tag", i64::from(rd8(&vm, base + 66 + 14)), 0x6a);
         // The last frame, deep in the block, is the kernel's and zeroed
-        t.eq(b"last frame", rd32(&vm, base + BS as u64 - 2048) as i64, 0);
-        vm.munmap(base, BS as u64);
+        t.eq(
+            b"last frame",
+            i64::from(rd32(&vm, base + u64::from(BS) - 2048)),
+            0,
+        );
+        vm.munmap(base, u64::from(BS));
         close(tx);
     }
     close(rx);

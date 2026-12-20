@@ -34,7 +34,7 @@ pub fn run_tests() {
     if st == 0 {
         println(b":OK");
     } else {
-        fail_num(b":FAIL status ", st as i64);
+        fail_num(b":FAIL status ", i64::from(st));
     }
 }
 

@@ -35,6 +35,9 @@ enum Want {
     Runs(i64),
 }
 
+/// A name, what makes the file, and its fate
+type Case = (&'static [u8], fn(&mut [u8]) -> usize, Want);
+
 pub fn run_tests() {
     // An executable file that is not ELF, for ELF_EXEC_BAD_INTERP
     let fd = sys_open(BAD_INTERP, O_WRONLY | O_CREAT | O_TRUNC, 0o755);
@@ -46,7 +49,7 @@ pub fn run_tests() {
         set64(f, 64 + 40, 0x7fff_ffff_0000); // p_memsz
     });
     write_interp(FIXED_INTERP, |_| {}); // ET_EXEC at the program's address
-    let cases: [(&[u8], fn(&mut [u8]) -> usize, Want); 12] = [
+    let cases: [Case; 12] = [
         (b"ELF_EXEC_TRUNCATED", |_| 20, Want::Errno(8)),
         (
             b"ELF_EXEC_BAD_MACHINE",
@@ -163,7 +166,7 @@ fn exec_still_works() {
     if st == 0 {
         println(b":OK");
     } else {
-        fail_num(b":FAIL wstatus=", st as i64);
+        fail_num(b":FAIL wstatus=", i64::from(st));
     }
 }
 
@@ -263,7 +266,7 @@ fn run(name: &[u8], want: Want) {
     sys_wait4(pid, Some(&mut st), 0, None);
     sys_unlink(PATH);
     let exited = st & 0x7f == 0;
-    let code = ((st >> 8) & 0xff) as i64;
+    let code = i64::from((st >> 8) & 0xff);
     let ok = match want {
         Want::Errno(e) | Want::Runs(e) => exited && code == e,
         Want::Fatal(e) => (exited && code == e) || st & 0x7f == 11,
@@ -273,7 +276,7 @@ fn run(name: &[u8], want: Want) {
     if ok {
         println(b":OK");
     } else {
-        fail_num(b":FAIL wstatus=", st as i64);
+        fail_num(b":FAIL wstatus=", i64::from(st));
     }
 }
 

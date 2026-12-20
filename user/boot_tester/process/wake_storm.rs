@@ -44,7 +44,7 @@ fn reap_all(pids: &[i64], ms: i64) -> usize {
             let mut st = 0i32;
             if !done[i] && sys_wait4(p, Some(&mut st), WNOHANG, None) == p {
                 done[i] = true;
-                ok += (st == 0) as usize;
+                ok += usize::from(st == 0);
             }
         }
         let nap = Timespec {

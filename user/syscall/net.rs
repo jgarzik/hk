@@ -328,13 +328,13 @@ impl<'a> MsgIn<'a> {
 }
 
 #[inline(always)]
-pub fn sys_sendmsg(fd: i32, msg: &MsgOut, flags: i32) -> i64 {
+pub fn sys_sendmsg(fd: i32, msg: &MsgOut<'_>, flags: i32) -> i64 {
     // SAFETY: reads what `msg` borrows
     unsafe { syscall!(SYS_SENDMSG, fd, msg, flags) }
 }
 
 #[inline(always)]
-pub fn sys_recvmsg(fd: i32, msg: &mut MsgIn, flags: i32) -> i64 {
+pub fn sys_recvmsg(fd: i32, msg: &mut MsgIn<'_>, flags: i32) -> i64 {
     msg.check();
     // SAFETY: writes what `msg` borrows, within the lengths there
     unsafe { syscall!(SYS_RECVMSG, fd, msg, flags) }
@@ -367,7 +367,7 @@ impl<'a> MMsgIn<'a> {
 #[inline(always)]
 pub fn sys_recvmmsg(
     fd: i32,
-    msgs: &mut [MMsgIn],
+    msgs: &mut [MMsgIn<'_>],
     flags: i32,
     timeout: Option<&mut Timespec>,
 ) -> i64 {

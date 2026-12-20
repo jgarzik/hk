@@ -192,7 +192,7 @@ fn test_epoll_wait_pipe() {
     // Check EPOLLIN is set
     if events[0].events & EPOLLIN == 0 {
         print(b"EPOLL_WAIT_PIPE:FAIL: EPOLLIN not set, events=");
-        print_num(events[0].events as i64);
+        print_num(i64::from(events[0].events));
         sys_close(epfd as u64);
         sys_close(pipefd[0] as u64);
         sys_close(pipefd[1] as u64);
@@ -343,7 +343,7 @@ fn test_epoll_event_pad_zero() {
         print(b"EPOLL_EVENT_PAD_ZERO:FAIL: ret=");
         print_num(ret);
         print(b" pad=");
-        print_num(pad as i64);
+        print_num(i64::from(pad));
         println(b"");
     }
 }

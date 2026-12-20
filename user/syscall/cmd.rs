@@ -118,9 +118,11 @@ pub struct Deep<T>(PhantomData<T>);
 #[macro_export]
 macro_rules! cmds {
     (unsafe $call:ident { $($(#[$m:meta])* $n:ident = $nr:expr => $k:ty;)* }) => {
-        $($(#[$m])* pub const $n: $crate::$call<$k> =
+        $($(#[$m])* pub const $n: $crate::$call<$k> = {
+            let nr = $nr;
             // SAFETY: the caller's, at the list
-            unsafe { $crate::$call::new($nr) };)*
+            unsafe { $crate::$call::new(nr) }
+        };)*
     };
 }
 

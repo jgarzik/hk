@@ -23,6 +23,9 @@ const PAGE: u64 = 4096;
 /// Pages of vda3 these tests write (9 MiB + 448 KiB on), put back after
 const OFF: u64 = (9 << 20) + 7 * 65536;
 
+/// A test and its name
+type Case = (&'static [u8], fn(&Space, u64) -> R);
+
 pub fn run_tests() {
     let mut vm = Space::new();
     let Some(p3) = find_blkdev(b"vd", 16384) else {
@@ -31,7 +34,7 @@ pub fn run_tests() {
     };
     let b = open(&p3, O_RDWR);
     let d = open(&p3, O_RDWR | O_DIRECT);
-    let cases: [(&[u8], fn(&Space, u64) -> R); 2] = [
+    let cases: [Case; 2] = [
         (b"BLK_MMAP_MPROTECT", mprotect_rw),
         (b"BLK_MMAP_PROCESS_VM", process_vm),
     ];

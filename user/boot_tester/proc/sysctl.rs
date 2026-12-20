@@ -118,7 +118,7 @@ fn test_port_range() {
         t.ok(
             b"udp port in range",
             r == 0 && (40000..=40003).contains(&p),
-            p as i64,
+            i64::from(p),
         );
     }
     // The range is exhausted for a fifth socket on the same address
@@ -131,7 +131,11 @@ fn test_port_range() {
     let c = tcp();
     t.eq(b"tcp bind", bind(c, LO, 0), 0);
     let p = port(c);
-    t.ok(b"tcp port in range", (40000..=40003).contains(&p), p as i64);
+    t.ok(
+        b"tcp port in range",
+        (40000..=40003).contains(&p),
+        i64::from(p),
+    );
     close(c);
     t.eq(b"restore", write_file(PORTS, b"32768 60999"), 11);
     t.done();
@@ -195,7 +199,7 @@ fn test_perm() {
     }
     let mut st = 0;
     sys_wait4(pid, Some(&mut st), 0, None);
-    t.eq(b"child", st as i64, 0);
+    t.eq(b"child", i64::from(st), 0);
     t.done();
 }
 
@@ -237,15 +241,15 @@ fn test_perm_net_admin() {
     }
     let mut st = 0;
     sys_wait4(pid, Some(&mut st), 0, None);
-    t.eq(b"child", st as i64, 0);
+    t.eq(b"child", i64::from(st), 0);
     t.done();
 }
 
 /// Upper-case hex of `v` in `w` digits
 fn hex(v: u64, w: usize, out: &mut [u8]) {
-    for i in 0..w {
+    for (i, o) in out[..w].iter_mut().enumerate() {
         let d = ((v >> (4 * (w - 1 - i))) & 0xf) as u8;
-        out[i] = if d < 10 { b'0' + d } else { b'A' + d - 10 };
+        *o = if d < 10 { b'0' + d } else { b'A' + d - 10 };
     }
 }
 
@@ -287,12 +291,12 @@ fn test_proc_net_udp() {
     );
     let find = |port: u16| {
         let mut key = *b"0100007F:0000";
-        hex(port as u64, 4, &mut key[9..]);
+        hex(u64::from(port), 4, &mut key[9..]);
         text.split(|&c| c == b'\n')
-            .find(|l| l.len() > 20 && &l[7..20] == &key[..])
+            .find(|l| l.len() > 20 && l[7..20] == key[..])
     };
     let la = find(pa);
-    t.ok(b"a listed", la.is_some(), pa as i64);
+    t.ok(b"a listed", la.is_some(), i64::from(pa));
     if let Some(l) = la {
         t.ok(
             b"a unconnected",
@@ -303,18 +307,18 @@ fn test_proc_net_udp() {
         let k = dec(st.st_ino, &mut d);
         let has = l
             .windows(k + 2)
-            .any(|w| w[0] == b' ' && &w[1..k + 1] == &d[..k] && w[k + 1] == b' ');
+            .any(|w| w[0] == b' ' && w[1..k + 1] == d[..k] && w[k + 1] == b' ');
         t.ok(b"inode", has, st.st_ino as i64);
         t.eq(b"width", l.len() as i64, 127);
     }
     let lb = find(pb);
-    t.ok(b"b listed", lb.is_some(), pb as i64);
+    t.ok(b"b listed", lb.is_some(), i64::from(pb));
     if let Some(l) = lb {
         let mut rem = *b"0100007F:0000";
-        hex(pa as u64, 4, &mut rem[9..]);
+        hex(u64::from(pa), 4, &mut rem[9..]);
         t.ok(
             b"b connected",
-            &l[21..34] == &rem[..] && &l[35..37] == b"01",
+            l[21..34] == rem[..] && &l[35..37] == b"01",
             0,
         );
     }
@@ -323,7 +327,7 @@ fn test_proc_net_udp() {
     let n = read_file(c"/proc/net/udp", &mut buf);
     let text = &buf[..n.max(0) as usize];
     let mut key = *b"0100007F:0000";
-    hex(pa as u64, 4, &mut key[9..]);
+    hex(u64::from(pa), 4, &mut key[9..]);
     let gone = !text.windows(13).any(|w| w == &key[..]);
     t.ok(b"gone after close", gone, 0);
     t.done();
@@ -345,7 +349,7 @@ fn in_child(name: &'static [u8], f: fn() -> u64) {
         crate::helpers::skip(name, b"unshare(CLONE_NEWNET) not permitted");
         return;
     }
-    t.eq(b"child", st as i64, 0);
+    t.eq(b"child", i64::from(st), 0);
     t.done();
 }
 

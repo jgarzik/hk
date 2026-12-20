@@ -142,7 +142,7 @@ fn test_lo_2mb() {
         t.eq(b"server last", last, 0);
     }
     t.eq(b"server sent", send_pat(s, 2, 2 * MB), (2 * MB) as i64);
-    t.eq(b"client status", wait_child(pid) as i64, 0);
+    t.eq(b"client status", i64::from(wait_child(pid)), 0);
     close(s);
     close(l);
     t.done();
@@ -175,11 +175,15 @@ fn test_slow_reader() {
     // Little got through while nobody read
     let mut q = 0i32;
     hk_syscall::sys_ioctl(s, FIONREAD, &mut q);
-    t.ok(b"queued while stalled", q > 0 && q <= 64 * 1024, q as i64);
+    t.ok(
+        b"queued while stalled",
+        q > 0 && q <= 64 * 1024,
+        i64::from(q),
+    );
     let (n, bad, _) = recv_pat(s, 3, LEN, 1000);
     t.eq(b"got", n as i64, LEN as i64);
     t.eq(b"data", bad, -1);
-    t.eq(b"sender status", wait_child(pid) as i64, 0);
+    t.eq(b"sender status", i64::from(wait_child(pid)), 0);
     close(s);
     close(l);
     t.done();
@@ -236,7 +240,7 @@ fn test_waitall() {
     t.eq(b"peek again", recv(s, &mut b, MSG_PEEK), 3);
     t.eq(b"read", recv(s, &mut b, 0), 3);
     t.ok(b"bytes", &b[..3] == b"xyz", 0);
-    t.eq(b"child", wait_child(pid) as i64, 0);
+    t.eq(b"child", i64::from(wait_child(pid)), 0);
     close(s);
     close(l);
     t.done();
@@ -249,15 +253,15 @@ fn test_many() {
     let (l, p) = listener(64);
     let mut c = [-1i32; N];
     let mut s = [-1i32; N];
-    for i in 0..N {
-        c[i] = tcp();
-        if !t.eq(b"connect", connect(c[i], LO, p), 0) {
+    for c in &mut c {
+        *c = tcp();
+        if !t.eq(b"connect", connect(*c, LO, p), 0) {
             break;
         }
     }
     for i in 0..N {
         s[i] = accept(l);
-        if !t.ok(b"accept", s[i] >= 0, s[i] as i64) {
+        if !t.ok(b"accept", s[i] >= 0, i64::from(s[i])) {
             break;
         }
         set_timeo(s[i], 10_000);
@@ -311,7 +315,7 @@ fn test_echo_2mb() {
     t.eq(b"echoed", n as i64, (2 * MB) as i64);
     t.eq(b"data", bad, -1);
     t.eq(b"eof", last, 0);
-    t.eq(b"sender", wait_child(pid) as i64, 0);
+    t.eq(b"sender", i64::from(wait_child(pid)), 0);
     close(fd);
     t.done();
 }
@@ -384,9 +388,9 @@ fn test_lock_sock_concurrent() {
     close(pipe[1]);
     let (poll_done, poll_st) = crate::net::net_stress::reap(&pids[4..]);
     t.ok(b"data workers finished", data_done, 0);
-    t.eq(b"data worker status", data_st as i64, 0);
+    t.eq(b"data worker status", i64::from(data_st), 0);
     t.ok(b"pollers finished", poll_done, 0);
-    t.eq(b"poller status", poll_st as i64, 0);
+    t.eq(b"poller status", i64::from(poll_st), 0);
     for fd in [c, s, l, pipe[0]] {
         close(fd);
     }

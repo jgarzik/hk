@@ -162,7 +162,7 @@ fn test_getlk_no_conflict() {
     if flock.l_type != F_UNLCK {
         fail_num(
             b"POSIX_GETLK:FAIL: expected l_type=F_UNLCK, got ",
-            flock.l_type as i64,
+            i64::from(flock.l_type),
         );
         sys_close(fd as u64);
         return;
@@ -285,10 +285,10 @@ fn test_lock_exec() {
     sys_kill(pid, 9);
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);
-    if eof == 0 && ty == F_WRLCK && owner as i64 == pid {
+    if eof == 0 && ty == F_WRLCK && i64::from(owner) == pid {
         pass(b"POSIX_LOCK_EXEC");
     } else {
-        fail_num(b"POSIX_LOCK_EXEC:FAIL l_type ", ty as i64);
+        fail_num(b"POSIX_LOCK_EXEC:FAIL l_type ", i64::from(ty));
     }
 }
 
@@ -326,7 +326,7 @@ fn test_lock_close_any() {
     if st == 0 && ty == F_UNLCK {
         pass(b"POSIX_LOCK_CLOSE_ANY");
     } else {
-        fail_num(b"POSIX_LOCK_CLOSE_ANY:FAIL l_type ", ty as i64);
+        fail_num(b"POSIX_LOCK_CLOSE_ANY:FAIL l_type ", i64::from(ty));
     }
 }
 
@@ -449,7 +449,7 @@ fn test_blocking() {
     hk_syscall::sys_unlink(path);
     let child = (st >> 8) & 0xff;
     let ok = (dl == -35 && child == 0) || (dl == 0 && child == 35);
-    verdict(b"SETLKW_EDEADLK", ok, dl, child as i64);
+    verdict(b"SETLKW_EDEADLK", ok, dl, i64::from(child));
 }
 
 /// Two F_SETLKW waiters behind one holder sleep (no busy retry): a
@@ -486,7 +486,7 @@ fn test_contended_waiters() {
     let mut bad = 0;
     for p in [holder, pids[0], pids[1]] {
         sys_wait4(p, Some(&mut st), 0, None);
-        bad += ((st >> 8) & 0xff) as i64;
+        bad += i64::from((st >> 8) & 0xff);
     }
     let cpu_ms = cpu() - before;
     sys_close(fd as u64);
@@ -535,7 +535,7 @@ fn test_flock_upgrade() {
     sys_close(p[1] as u64);
     sys_close(fd as u64);
     hk_syscall::sys_unlink(path);
-    verdict(b"FLOCK_UPGRADE", got == 0 && st == 0, got, st as i64);
+    verdict(b"FLOCK_UPGRADE", got == 0 && st == 0, got, i64::from(st));
 }
 
 /// Lock ranges past OFFSET_MAX are EOVERFLOW, ones reaching below 0
@@ -692,7 +692,7 @@ fn test_ofd_locks() {
     let fd1 = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
     let fd2 = sys_open(path, O_RDWR, 0) as i32;
     if fd1 < 0 || fd2 < 0 {
-        return crate::harness::fail_why(N, b"open", fd1 as i64);
+        return crate::harness::fail_why(N, b"open", i64::from(fd1));
     }
 
     // 1. l_pid != 0 must fail with EINVAL
@@ -741,7 +741,7 @@ fn test_ofd_locks() {
         sys_close(fd1 as u64);
         sys_close(fd2 as u64);
         sys_unlink(path);
-        return crate::harness::fail_why(N, b"getlk_pid", probe.l_pid as i64);
+        return crate::harness::fail_why(N, b"getlk_pid", i64::from(probe.l_pid));
     }
 
     // 4. dup(fd1) shares OFD: closing fd1 keeps lock held until fd1_dup closes
@@ -770,7 +770,7 @@ fn test_ofd_locks() {
     sys_close(fd2 as u64);
     sys_unlink(path);
     if st != 0 {
-        return crate::harness::fail_why(N, b"setlkw_child", st as i64);
+        return crate::harness::fail_why(N, b"setlkw_child", i64::from(st));
     }
     pass(N);
 }

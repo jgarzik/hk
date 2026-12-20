@@ -127,14 +127,14 @@ fn pairs_ok(m: &Mib) -> Result<i64, i64> {
         let vtag = &v[..v.iter().position(|&b| b == b':').unwrap_or(0)];
         let names = words(h).count();
         if tag.is_empty() || vtag != tag || names == 0 || words(v).count() != names {
-            return Err(n as i64);
+            return Err(i64::from(n));
         }
         if words(v).any(|w| num(w).is_none()) {
-            return Err(n as i64);
+            return Err(i64::from(n));
         }
         n += 1;
     }
-    Ok(n as i64)
+    Ok(i64::from(n))
 }
 
 /// Every name of `names` is a field of row `tag`
@@ -317,7 +317,7 @@ fn test_snmp_netns() {
     } else if code == 2 && host_mode() {
         skip(b"SNMP_NETNS", b"unshare(CLONE_NEWNET) not permitted");
     } else {
-        fail_num(b"SNMP_NETNS:FAIL status=", st as i64);
+        fail_num(b"SNMP_NETNS:FAIL status=", i64::from(st));
     }
 }
 
@@ -358,7 +358,7 @@ fn netns_tcp() {
     t.eq(b"connect", connect(c, LO, p), 0);
     set_timeo(l, 10_000);
     let s = accept(l);
-    t.ok(b"accept", s >= 0, s as i64);
+    t.ok(b"accept", s >= 0, i64::from(s));
     set_timeo(s, 10_000);
     // Both ends established (the passive one once its ACK is in)
     let Some((b, _)) = settle(|m, _| m.val(b"Tcp", b"CurrEstab") >= 2) else {

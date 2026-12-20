@@ -52,7 +52,7 @@ fn blocked_dfl() {
     if st == 0 {
         println(b":OK");
     } else {
-        fail_num(b":FAIL kill step ", (st >> 8) as i64);
+        fail_num(b":FAIL kill step ", i64::from(st >> 8));
     }
 }
 
@@ -89,7 +89,7 @@ fn unkillable() {
     if st == 0 {
         println(b":OK");
     } else {
-        fail_num(b":FAIL kill step ", (st >> 8) as i64);
+        fail_num(b":FAIL kill step ", i64::from(st >> 8));
     }
 }
 
@@ -106,6 +106,6 @@ fn handled() {
     if st == 0 && got == 1 {
         println(b":OK");
     } else {
-        fail_num(b":FAIL got ", got as i64);
+        fail_num(b":FAIL got ", i64::from(got));
     }
 }

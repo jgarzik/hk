@@ -18,6 +18,7 @@ pub fn sys_mq_open(name: &CStr, oflag: i32, mode: u32, attr: Option<&MqAttr>) ->
 /// mq_unlink(name)
 #[inline(always)]
 pub fn sys_mq_unlink(name: &CStr) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_MQ_UNLINK, name) }
 }
 
@@ -62,6 +63,7 @@ pub fn sys_mq_getsetattr(
 
 #[inline(always)]
 pub fn sys_shmget(key: i32, size: usize, shmflg: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_SHMGET, key, size, shmflg) }
 }
 
@@ -73,6 +75,7 @@ pub fn sys_shmctl<K: Kind>(shmid: i32, cmd: Shmctl<K>, arg: K::Arg<'_>) -> i64 {
 
 #[inline(always)]
 pub fn sys_semget(key: i32, nsems: i32, semflg: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_SEMGET, key, nsems, semflg) }
 }
 
@@ -116,6 +119,7 @@ pub unsafe fn sys_semctl_setall(semid: i32, vals: &[u16]) -> i64 {
 
 #[inline(always)]
 pub fn sys_msgget(key: i32, msgflg: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_MSGGET, key, msgflg) }
 }
 

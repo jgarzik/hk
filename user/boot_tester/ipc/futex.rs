@@ -122,7 +122,7 @@ fn test_set_robust_list() {
     let robust_head = RobustListHead::new(0);
 
     // SAFETY: an empty list, replaced below before the head dies
-    let ret = unsafe { sys_set_robust_list(&robust_head, RobustListHead::SIZE) };
+    let ret = unsafe { sys_set_robust_list(&raw const robust_head, RobustListHead::SIZE) };
 
     if ret == 0 {
         pass(b"SET_ROBUST_LIST");
@@ -142,7 +142,7 @@ fn test_set_robust_list_einval() {
 
     // Use wrong size
     // SAFETY: refused for its size
-    let ret = unsafe { sys_set_robust_list(&robust_head, 1) };
+    let ret = unsafe { sys_set_robust_list(&raw const robust_head, 1) };
 
     if ret == -22 {
         // EINVAL
@@ -158,7 +158,7 @@ fn test_get_robust_list() {
     // First set a robust list so we can get it
     let robust_head = RobustListHead::new(0);
     // SAFETY: an empty list, replaced below before the head dies
-    let _ = unsafe { sys_set_robust_list(&robust_head, RobustListHead::SIZE) };
+    let _ = unsafe { sys_set_robust_list(&raw const robust_head, RobustListHead::SIZE) };
 
     // Now get it
     let mut head_ptr = 0u64;
@@ -369,7 +369,7 @@ fn test_futex_waitv_numa() {
             print(b":FAIL: ret ");
             print_num(ret);
             print(b" node ");
-            print_num(got as i64);
+            print_num(i64::from(got));
             println(b"");
         }
     };

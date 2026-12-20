@@ -49,7 +49,7 @@ fn parse(b: &[u8]) -> Option<[u64; 3]> {
         if f.is_empty() || !f.iter().all(u8::is_ascii_digit) {
             return None;
         }
-        *x = f.iter().fold(0, |a, &d| a * 10 + (d - b'0') as u64);
+        *x = f.iter().fold(0, |a, &d| a * 10 + u64::from(d - b'0'));
     }
     it.next().is_none().then_some(v)
 }
@@ -99,7 +99,7 @@ fn test_netns() {
             2
         });
     }
-    t.eq(b"child", wait_child(pid) as i64, 0);
+    t.eq(b"child", i64::from(wait_child(pid)), 0);
     let mut after = [0u8; 96];
     let m = read_file(PATH, &mut after);
     t.ok(
@@ -136,7 +136,7 @@ fn test_pressure() {
     }
     for (i, &pid) in pids.iter().enumerate() {
         let st = wait_child(pid);
-        if !t.eq(b"pair status", st as i64, 0) {
+        if !t.eq(b"pair status", i64::from(st), 0) {
             t.eq(b"pair", i as i64, -1);
         }
     }

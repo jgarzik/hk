@@ -81,7 +81,7 @@ pub fn run_tests() {
     } else if code == 2 && host_mode() {
         skip(b"ICMP_TS_NETNS", b"unshare(CLONE_NEWNET) not permitted");
     } else {
-        fail_num(b"ICMP_TS_NETNS:FAIL status=", st as i64);
+        fail_num(b"ICMP_TS_NETNS:FAIL status=", i64::from(st));
     }
 }
 
@@ -93,7 +93,7 @@ fn netns_tests() -> bool {
     };
     let fd = sys_socket(AF_INET, SOCK_RAW, IPPROTO_ICMP) as i32;
     if fd < 0 {
-        fail_num(b"ICMP_TS:FAIL socket", fd as i64);
+        fail_num(b"ICMP_TS:FAIL socket", i64::from(fd));
         return false;
     }
     let ok = test_reply(fd) & test_short(fd);
@@ -285,10 +285,10 @@ fn test_reply(fd: i32) -> bool {
     }
     let m = &m[..len];
     t.eq(b"length", len as i64, 20);
-    t.eq(b"code", m[1] as i64, 0);
-    t.eq(b"checksum", csum(m) as i64, 0);
-    t.eq(b"originate", field(m, 0) as i64, ORIG as i64);
-    let (rx, tx) = (field(m, 1) as i64, field(m, 2) as i64);
+    t.eq(b"code", i64::from(m[1]), 0);
+    t.eq(b"checksum", i64::from(csum(m)), 0);
+    t.eq(b"originate", i64::from(field(m, 0)), i64::from(ORIG));
+    let (rx, tx) = (i64::from(field(m, 1)), i64::from(field(m, 2)));
     t.eq(b"transmit != receive", tx, rx);
     t.ok(b"receive out of day", rx < DAY_MS, rx);
     // Within the clock_gettime window (1 s slack each way, midnight

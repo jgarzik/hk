@@ -215,7 +215,7 @@ fn procs_pidns() -> i64 {
         if ws & 0x7f != 0 {
             5
         } else {
-            (ws >> 8) as i64 & 0xff
+            i64::from(ws >> 8) & 0xff
         }
     });
     // Undo a move of the wrong process (the global init is this one)
@@ -269,7 +269,7 @@ fn read_max_event(name: &[u8], file: &[u8]) -> i64 {
     };
     let mut v = 0i64;
     for &c in rest.iter().take_while(|c| c.is_ascii_digit()) {
-        v = v * 10 + (c - b'0') as i64;
+        v = v * 10 + i64::from(c - b'0');
     }
     v
 }
@@ -282,7 +282,7 @@ fn clone_into(name: &[u8]) -> i64 {
         return fd;
     }
     let args = CloneArgs::new(0x2_0000_0000, 17).cgroup(fd as u64);
-    let r = sys_clone3(&args, core::mem::size_of::<CloneArgs>());
+    let r = sys_clone3(&args, core::mem::size_of::<CloneArgs<'_>>());
     if r == 0 {
         sys_exit(0);
     }
@@ -411,10 +411,10 @@ fn path(name: &[u8], file: &[u8]) -> Path {
     // No trailing slash
     let sep: &[u8] = if file.is_empty() { b"" } else { b"/" };
     Path::new()
-        .add(b"/sys/fs/cgroup/")
-        .add(name)
-        .add(sep)
-        .add(file)
+        .with(b"/sys/fs/cgroup/")
+        .with(name)
+        .with(sep)
+        .with(file)
 }
 
 fn write_file(name: &[u8], file: &[u8], data: &[u8]) -> i64 {
@@ -440,7 +440,7 @@ fn read_num(name: &[u8], file: &[u8]) -> i64 {
         if !c.is_ascii_digit() {
             break;
         }
-        v = v * 10 + (c - b'0') as i64;
+        v = v * 10 + i64::from(c - b'0');
     }
     v
 }
@@ -502,7 +502,7 @@ fn in_child(f: impl Fn() -> i64) -> i64 {
     if ws & 0x7f != 0 {
         101
     } else {
-        (ws >> 8) as i64 & 0xff
+        i64::from(ws >> 8) & 0xff
     }
 }
 
@@ -543,7 +543,7 @@ fn pids_into_cgroup() -> i64 {
         return 91;
     }
     let args = CloneArgs::new(0x2_0000_0000, 17).cgroup(fd as u64);
-    let r = sys_clone3(&args, core::mem::size_of::<CloneArgs>());
+    let r = sys_clone3(&args, core::mem::size_of::<CloneArgs<'_>>());
     if r == 0 {
         sys_exit(0);
     }
@@ -627,7 +627,8 @@ fn pids_max_race() -> i64 {
         if f.iter().any(|&p| p <= 0) {
             return 2;
         }
-        let total = sh[1].load(Ordering::Acquire) as i64 + sh[2].load(Ordering::Acquire) as i64;
+        let total =
+            i64::from(sh[1].load(Ordering::Acquire)) + i64::from(sh[2].load(Ordering::Acquire));
         if total != RACE_MAX - 3 {
             return 10 + total;
         }
@@ -681,7 +682,7 @@ fn pids_exit_reap() -> i64 {
 
 fn clone3_into(fd: i64) -> i64 {
     let args = CloneArgs::new(0x2_0000_0000, 17).cgroup(fd as u64);
-    let r = sys_clone3(&args, core::mem::size_of::<CloneArgs>());
+    let r = sys_clone3(&args, core::mem::size_of::<CloneArgs<'_>>());
     if r == 0 {
         sys_exit(0);
     }
@@ -754,7 +755,7 @@ fn cgroup_rmdir_race() -> i64 {
         let mut ws = 0;
         sys_wait4(child, Some(&mut ws), 0, None);
         if joined && rm == 0 {
-            bad = round as i64;
+            bad = i64::from(round);
             break;
         }
         if rm != 0 {
@@ -777,9 +778,9 @@ extern "C" fn idle_thread(_: u64) -> ! {
 /// "<file> of /proc/self/task/<tid>" names cgroup `pl_tg`
 fn in_tg_cgroup(tid: i64) -> bool {
     let p: Path = Path::new()
-        .add(b"/proc/self/task/")
-        .add(tid)
-        .add(b"/cgroup");
+        .with(b"/proc/self/task/")
+        .with(tid)
+        .with(b"/cgroup");
     let fd = sys_open(&p, O_RDONLY, 0);
     if fd < 0 {
         return false;
@@ -854,7 +855,7 @@ extern "C" fn mover_thread(_: u64) -> ! {
         }
     }
     let ok = write_file(b"pl_lead", b"cgroup.procs", &d[k..]) > 0;
-    hk_syscall::sys_exit_group(!ok as u64)
+    hk_syscall::sys_exit_group(u64::from(!ok))
 }
 
 fn procs_exited_leader() -> i64 {

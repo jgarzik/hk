@@ -64,7 +64,7 @@ fn test_rule_dump() {
     } else if code == 2 && host_mode() {
         skip(b"NL_RULE_DUMP", b"unshare(CLONE_NEWNET) not permitted");
     } else if code != 1 {
-        fail_num(b"NL_RULE_DUMP:FAIL status=", st as i64);
+        fail_num(b"NL_RULE_DUMP:FAIL status=", i64::from(st));
     }
 }
 
@@ -121,11 +121,11 @@ fn rule_dump() -> bool {
         return false;
     };
     let (n, seen, bad) = dump(&mut nl, AF_INET);
-    t.eq(b"inet dump", n as i64, 3);
+    t.eq(b"inet dump", i64::from(n), 3);
     t.eq(b"inet rules", seen as i64, 3);
     t.eq(b"inet rule differs", bad as i64, 0);
     let (n, seen, bad) = dump(&mut nl, AF_UNSPEC);
-    t.ok(b"unspec dump", n >= 3, n as i64);
+    t.ok(b"unspec dump", n >= 3, i64::from(n));
     t.eq(b"unspec inet rules", seen as i64, 3);
     t.eq(b"unspec rule differs", bad as i64, 0);
     // Strict checking: only the family may be set
@@ -135,9 +135,9 @@ fn rule_dump() -> bool {
     let hdr = [AF_INET, 0, 0, 0, RT_TABLE_MAIN, 0, 0, 0, 0, 0, 0, 0];
     let mut r = Req::new(RTM_GETRULE, 0, &hdr);
     let n = nl.dump(&mut r, &mut |_| {});
-    t.eq(b"strict table", n as i64, EINVAL);
+    t.eq(b"strict table", i64::from(n), EINVAL);
     let (n, seen, _) = dump(&mut nl, AF_INET);
-    t.eq(b"strict dump", n as i64, 3);
+    t.eq(b"strict dump", i64::from(n), 3);
     t.eq(b"strict rules", seen as i64, 3);
     // The parent reports success
     !t.failed()

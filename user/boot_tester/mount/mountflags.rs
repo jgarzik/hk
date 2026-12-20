@@ -172,7 +172,7 @@ fn test_noexec_mmap() {
     let r = vm.mmap(0, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd as i32, 0);
     f += chk(n, b"mmap exec", r, EPERM);
     let a = vm.mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd as i32, 0);
-    f += chk(n, b"mmap read", (a > 0) as i64, 1);
+    f += chk(n, b"mmap read", i64::from(a > 0), 1);
     if a > 0 {
         f += chk(
             n,
@@ -258,7 +258,7 @@ fn test_noexec_fd_passed() {
     let mut ctl = [0u8; 64];
     let (r, _, clen) = recv_msg(sv[0], &mut buf, &mut ctl, 0);
     let (fd, _) = got_fds(&ctl, clen);
-    let mut f = chk(n, b"recv fd", (r == 1 && fd >= 0) as i64, 1);
+    let mut f = chk(n, b"recv fd", i64::from(r == 1 && fd >= 0), 1);
     if fd >= 0 {
         let m = vm.mmap(0, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
         f += chk(n, b"mmap exec", m, EPERM);
@@ -270,7 +270,7 @@ fn test_noexec_fd_passed() {
     sys_write(sv[0] as u64, b"x");
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);
-    f += chk(n, b"child", st as i64, 0);
+    f += chk(n, b"child", i64::from(st), 0);
     sys_close(sv[0] as u64);
     sys_close(sv[1] as u64);
     sys_rmdir(mp);
@@ -327,7 +327,7 @@ fn test_eperm() {
         let n = b"MOUNT_EPERM";
         let mut f = chk(n, b"mount", ramfs(c"/tmp/mnt_perm", 0), EPERM);
         f += chk(n, b"umount", sys_umount2(c"/proc", 0), EPERM);
-        sys_exit(f as u64);
+        sys_exit(u64::from(f));
     }
     let mut st = 0;
     sys_wait4(pid, Some(&mut st), 0, None);
@@ -369,7 +369,7 @@ fn test_rdonly() {
     f += chk(n, b"remount rw", remount(mp, 0), 0);
     f += chk(n, b"statfs rw", st_flags(mp) & ST_RDONLY, 0);
     let c = sys_open(c"/tmp/mnt_ro/new", O_CREAT | O_WRONLY, 0o644);
-    f += chk(n, b"create rw", (c >= 0) as i64, 1);
+    f += chk(n, b"create rw", i64::from(c >= 0), 1);
     sys_close(c as u64);
     sys_unlink(c"/tmp/mnt_ro/new");
     sys_unlink(c"/tmp/mnt_ro/f");
@@ -414,7 +414,7 @@ fn exec_status(path: &CStr) -> i64 {
     }
     let mut st = 0;
     sys_wait4(pid, Some(&mut st), 0, None);
-    ((st >> 8) & 0xff) as i64
+    i64::from((st >> 8) & 0xff)
 }
 
 /// MS_NOEXEC: execve EACCES; after remount without it the binary runs
@@ -424,7 +424,7 @@ fn test_noexec() {
     let exe = c"/tmp/mnt_nx/prog";
     sys_mkdir(mp, 0o755);
     let mut f = chk(n, b"mount", ramfs(mp, 0), 0);
-    f += chk(n, b"copy", copy_exe(exe) as i64, 1);
+    f += chk(n, b"copy", i64::from(copy_exe(exe)), 1);
     f += chk(n, b"remount noexec", remount(mp, MS_NOEXEC), 0);
     f += chk(n, b"statfs", st_flags(mp) & ST_NOEXEC, ST_NOEXEC);
     f += chk(n, b"exec noexec", exec_status(exe), -EACCES);
@@ -454,7 +454,7 @@ fn test_nodev() {
     f += chk(n, b"open nodev", sys_open(dev, O_WRONLY, 0), EACCES);
     f += chk(n, b"remount dev", remount(mp, 0), 0);
     let fd = sys_open(dev, O_WRONLY, 0);
-    f += chk(n, b"open dev", (fd >= 0) as i64, 1);
+    f += chk(n, b"open dev", i64::from(fd >= 0), 1);
     sys_close(fd as u64);
     sys_unlink(dev);
     sys_umount2(mp, 0);

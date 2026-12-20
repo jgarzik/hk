@@ -133,7 +133,7 @@ fn inet_id(
 }
 
 /// A request without NLM_F_DUMP: `f` on its answer; 0 or the error
-fn one(nl: &mut Nl, r: &mut Req, f: &mut dyn FnMut(&Msg)) -> i32 {
+fn one(nl: &mut Nl, r: &mut Req, f: &mut dyn FnMut(&Msg<'_>)) -> i32 {
     let seq = nl.send(r);
     let buf = &mut *rxbuf();
     let n = nl.recv(buf, 0);
@@ -152,7 +152,7 @@ fn one(nl: &mut Nl, r: &mut Req, f: &mut dyn FnMut(&Msg)) -> i32 {
     code
 }
 
-fn sport(m: &Msg) -> u16 {
+fn sport(m: &Msg<'_>) -> u16 {
     u16::from_be_bytes([m.body[4], m.body[5]])
 }
 

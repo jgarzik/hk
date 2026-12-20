@@ -39,7 +39,7 @@ pub fn run_tests() {
         skip(b"UNIX_GC", b"unshare(CLONE_NEWNET) not permitted");
     } else if st != 0 {
         let mut t = T::new(b"UNIX_GC");
-        t.eq(b"child status", st as i64, 0);
+        t.eq(b"child status", i64::from(st), 0);
         t.done();
     }
 }
@@ -83,7 +83,7 @@ const VARIANTS: [Variant; 4] = [
 fn count() -> i64 {
     let f = sys_open(c"/proc/net/unix", O_RDONLY, 0) as i32;
     if f < 0 {
-        return f as i64;
+        return i64::from(f);
     }
     let mut buf = [0u8; 16384];
     let mut n = 0;

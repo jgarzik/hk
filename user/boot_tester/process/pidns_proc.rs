@@ -92,7 +92,7 @@ fn ns_init(f: fn(i64) -> i32) -> i32 {
 
 /// `MP` joined with `rest`
 fn mp(rest: &[u8]) -> Path {
-    Path::new().add(MP).add(rest)
+    Path::new().with(MP).with(rest)
 }
 
 /// The contents of file `path` (empty if it cannot be read)
@@ -273,8 +273,8 @@ fn pidfd_fdinfo(_z: i64) -> i32 {
         return 20;
     }
     // "/self/fdinfo/<fd>"
-    let rest = Path::<32>::new().add(b"/self/fdinfo/").add(fd);
-    let outer = Path::<40>::new().add(b"/proc").add(rest.bytes());
+    let rest = Path::<32>::new().with(b"/self/fdinfo/").with(fd);
+    let outer = Path::<40>::new().with(b"/proc").with(rest.bytes());
     let mut b = [0u8; 1024];
     let n = read(&outer, &mut b);
     let o = &b[..n];

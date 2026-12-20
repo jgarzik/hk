@@ -111,7 +111,7 @@ fn test_sack() {
         crate::helpers::skip(b"TCP_SACK", b"unshare(CLONE_NEWNET) not permitted");
         return;
     }
-    t.eq(b"netns child", st as i64, 0);
+    t.eq(b"netns child", i64::from(st), 0);
     t.ok(b"init tcp_sack", reads(TCP_SACK, b"1\n"), 0);
     t.ok(b"init tcp_dsack", reads(TCP_DSACK, b"1\n"), 0);
     t.done();
@@ -156,7 +156,7 @@ fn tcp_info(fd: i32) -> Info {
 fn test_opts() {
     let mut t = T::new(b"TCP_OPT_ROUNDTRIP");
     let fd = tcp();
-    let get = |opt| getint(fd, opt).1 as i64;
+    let get = |opt| i64::from(getint(fd, opt).1);
     t.eq(b"nodelay default", get(TCP_NODELAY), 0);
     setint(fd, TCP_NODELAY, 1);
     t.eq(b"nodelay", get(TCP_NODELAY), 1);
@@ -201,11 +201,15 @@ fn test_opts() {
     setint(fd, TCP_NOTSENT_LOWAT, 16384);
     t.eq(b"notsent_lowat", get(TCP_NOTSENT_LOWAT), 16384);
     t.eq(b"so_keepalive", setint(fd, SO_KEEPALIVE, 1), 0);
-    t.eq(b"so_keepalive get", getint(fd, SO_KEEPALIVE).1 as i64, 1);
+    t.eq(
+        b"so_keepalive get",
+        i64::from(getint(fd, SO_KEEPALIVE).1),
+        1,
+    );
     // TCP_INFO of an unconnected socket: TCP_CLOSE, Linux's size
     let i = tcp_info(fd);
-    t.ok(b"info len", i.len >= 104, i.len as i64);
-    t.eq(b"info state", i.state as i64, 7);
+    t.ok(b"info len", i.len >= 104, i64::from(i.len));
+    t.eq(b"info state", i64::from(i.state), 7);
     close(fd);
     t.done();
 }
@@ -229,8 +233,8 @@ fn test_congestion() {
     let fd = tcp();
     let (r, b, len) = get_ca(fd);
     t.eq(b"get", r, 0);
-    t.eq(b"len", len as i64, 16);
-    t.ok(b"cubic default", &b[..6] == b"cubic\0", b[0] as i64);
+    t.eq(b"len", i64::from(len), 16);
+    t.ok(b"cubic default", &b[..6] == b"cubic\0", i64::from(b[0]));
     t.eq(b"reno", set_ca(fd, b"reno"), 0);
     t.ok(b"reno back", &get_ca(fd).1[..5] == b"reno\0", 0);
     t.eq(b"cubic", set_ca(fd, b"cubic"), 0);
@@ -291,7 +295,7 @@ fn test_congestion_allowed() {
         }
         sys_exit(0);
     }
-    t.eq(b"unprivileged", wait_child(pid) as i64, 0);
+    t.eq(b"unprivileged", i64::from(wait_child(pid)), 0);
     let st = ca_default_child();
     if st == 2 << 8 && crate::helpers::host_mode() {
         crate::helpers::skip(
@@ -299,7 +303,7 @@ fn test_congestion_allowed() {
             b"unshare(CLONE_NEWNET) not permitted",
         );
     } else {
-        t.eq(b"netns default", st as i64, 0);
+        t.eq(b"netns default", i64::from(st), 0);
     }
     // Privileged: restricted ones too
     let fd = tcp();
@@ -341,35 +345,35 @@ fn test_lo_4mb_info() {
     t.eq(b"got", n as i64, (4 * MB) as i64);
     t.eq(b"data", bad, -1);
     let i = tcp_info(s);
-    t.eq(b"state", i.state as i64, 1);
+    t.eq(b"state", i64::from(i.state), 1);
     t.ok(
         b"wscale opt",
         i.options & TCPI_OPT_WSCALE != 0,
-        i.options as i64,
+        i64::from(i.options),
     );
     t.ok(
         b"ts opt",
         i.options & TCPI_OPT_TIMESTAMPS != 0,
-        i.options as i64,
+        i64::from(i.options),
     );
-    t.ok(b"snd_wscale", i.snd_wscale > 0, i.snd_wscale as i64);
-    t.ok(b"rcv_wscale", i.rcv_wscale > 0, i.rcv_wscale as i64);
+    t.ok(b"snd_wscale", i.snd_wscale > 0, i64::from(i.snd_wscale));
+    t.ok(b"rcv_wscale", i.rcv_wscale > 0, i64::from(i.rcv_wscale));
     t.ok(
         b"snd_mss",
         i.snd_mss > 0 && i.snd_mss <= 65535,
-        i.snd_mss as i64,
+        i64::from(i.snd_mss),
     );
-    t.ok(b"rcv_mss", i.rcv_mss > 0, i.rcv_mss as i64);
-    t.ok(b"advmss", i.advmss >= i.snd_mss, i.advmss as i64);
+    t.ok(b"rcv_mss", i.rcv_mss > 0, i64::from(i.rcv_mss));
+    t.ok(b"advmss", i.advmss >= i.snd_mss, i64::from(i.advmss));
     t.ok(
         b"rto",
         i.rto >= 200_000 && i.rto <= 120_000_000,
-        i.rto as i64,
+        i64::from(i.rto),
     );
-    t.ok(b"rtt", i.rtt < 5_000_000, i.rtt as i64);
-    t.ok(b"cwnd", i.snd_cwnd > 0, i.snd_cwnd as i64);
+    t.ok(b"rtt", i.rtt < 5_000_000, i64::from(i.rtt));
+    t.ok(b"cwnd", i.snd_cwnd > 0, i64::from(i.snd_cwnd));
     sys_shutdown(s, SHUT_WR);
-    t.eq(b"client", wait_child(pid) as i64, 0);
+    t.eq(b"client", i64::from(wait_child(pid)), 0);
     close(s);
     close(l);
     t.done();
@@ -384,9 +388,9 @@ fn test_maxseg_conn() {
     setint(c, TCP_MAXSEG, 1000);
     t.eq(b"connect", connect(c, LO, p), 0);
     let s = accept(l);
-    t.eq(b"client mss", getint(c, TCP_MAXSEG).1 as i64, 988);
-    t.eq(b"server mss", getint(s, TCP_MAXSEG).1 as i64, 988);
-    t.eq(b"info snd_mss", tcp_info(s).snd_mss as i64, 988);
+    t.eq(b"client mss", i64::from(getint(c, TCP_MAXSEG).1), 988);
+    t.eq(b"server mss", i64::from(getint(s, TCP_MAXSEG).1), 988);
+    t.eq(b"info snd_mss", i64::from(tcp_info(s).snd_mss), 988);
     // Data still flows in 988-byte pieces
     set_timeo(s, 10_000);
     set_timeo(c, 10_000);
@@ -426,13 +430,11 @@ fn test_cork_more() {
     t.done();
 }
 
-/// /proc/net/tcp at this point of the suite: about 3200 TIME_WAIT
-/// entries of the earlier tests (as on Linux), 150 bytes each
 /// Hex digits of `v` (`w` wide) into `out`
 fn hex(v: u32, w: usize, out: &mut [u8]) {
-    for i in 0..w {
+    for (i, o) in out[..w].iter_mut().enumerate() {
         let d = ((v >> (4 * (w - 1 - i))) & 15) as u8;
-        out[i] = if d < 10 { b'0' + d } else { b'A' + d - 10 };
+        *o = if d < 10 { b'0' + d } else { b'A' + d - 10 };
     }
 }
 
@@ -462,9 +464,9 @@ fn test_proc_net_tcp() {
         0,
     );
     let mut lo = *b"0100007F:0000";
-    hex(p as u32, 4, &mut lo[9..]);
+    hex(u32::from(p), 4, &mut lo[9..]);
     let mut lc = *b"0100007F:0000";
-    hex(cp as u32, 4, &mut lc[9..]);
+    hex(u32::from(cp), 4, &mut lc[9..]);
     let mut lst = *b"0100007F:0000 00000000:0000 0A ";
     lst[..13].copy_from_slice(&lo);
     t.ok(b"listener", has_line(text, &[&lst]), 0);
@@ -553,7 +555,7 @@ fn test_echo_4mb() {
     t.eq(b"echoed", n as i64, (4 * MB) as i64);
     t.eq(b"data", bad, -1);
     t.eq(b"eof", last, 0);
-    t.eq(b"sender", wait_child(pid) as i64, 0);
+    t.eq(b"sender", i64::from(wait_child(pid)), 0);
     close(fd);
     t.done();
 }
@@ -608,7 +610,7 @@ fn test_keepalive_dead_peer() {
     setint(fd, TCP_KEEPIDLE, 1);
     setint(fd, TCP_KEEPINTVL, 1);
     setint(fd, TCP_KEEPCNT, 2);
-    t.eq(b"blackhole", blackhole(&mut nl, true, ECHO) as i64, 0);
+    t.eq(b"blackhole", i64::from(blackhole(&mut nl, true, ECHO)), 0);
     let t0 = now_ms();
     let r = recv(fd, &mut b, 0);
     let dt = now_ms() - t0;
@@ -618,7 +620,11 @@ fn test_keepalive_dead_peer() {
         (1500..20_000).contains(&dt),
         dt as i64,
     );
-    t.eq(b"unblackhole", blackhole(&mut nl, false, ECHO) as i64, 0);
+    t.eq(
+        b"unblackhole",
+        i64::from(blackhole(&mut nl, false, ECHO)),
+        0,
+    );
     close(fd);
     t.done();
 }

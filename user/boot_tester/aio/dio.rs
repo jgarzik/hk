@@ -73,11 +73,7 @@ fn check_events(ev: &[IoEvent], cbs: &[Iocb], want: i64, seen: &mut [bool]) -> R
         let i = e.data as usize;
         check(b"event data", i < cbs.len() && !seen[i], e.data as i64)?;
         seen[i] = true;
-        check(
-            b"event obj",
-            e.obj == &cbs[i] as *const Iocb as u64,
-            i as i64,
-        )?;
+        check(b"event obj", e.obj == &raw const cbs[i] as u64, i as i64)?;
         check(b"event res", e.res == want, e.res)?;
     }
     Ok(())
@@ -169,8 +165,8 @@ fn rw(d: &BlkDev) -> R {
         for (k, v) in b.bytes_mut(0, QD * PAGE).iter_mut().enumerate() {
             *v = pat(WR + k as u64);
         }
-        let mut pages = b.bytes(0, QD * PAGE).chunks_exact(PAGE);
-        let iov: [[IoIn; 2]; QD] = core::array::from_fn(|_| {
+        let mut pages = b.bytes(0, QD * PAGE).as_chunks::<PAGE>().0.iter();
+        let iov: [[IoIn<'_>; 2]; QD] = core::array::from_fn(|_| {
             let (a, b) = pages.next().expect("QD pages").split_at(1024);
             [IoIn::new(a), IoIn::new(b)]
         });
@@ -374,7 +370,7 @@ fn vfat_io() -> R {
         check_events(&ev, &cbs, PAGE as i64, &mut seen)?;
         let mut st = hk_syscall::Stat::default();
         check(b"fstat", hk_syscall::sys_fstat(fd, &mut st) == 0, 0)?;
-        let ns = st.st_mtime_nsec as i64;
+        let ns = st.st_mtime_nsec;
         check(b"mtime 2 s", ns == 0 && st.st_mtime % 2 == 0, ns)?;
         // Read back by AIO
         let mut back = Buf::new(LEN + PAGE)?;

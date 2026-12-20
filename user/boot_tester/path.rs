@@ -24,8 +24,7 @@ impl<const N: usize> Path<N> {
 
     /// This string with `piece` after it; panics if it does not fit or
     /// holds a NUL
-    #[must_use]
-    pub fn add(mut self, piece: impl Piece) -> Self {
+    pub fn with(mut self, piece: impl Piece) -> Self {
         piece.put(&mut |b| {
             assert!(!b.contains(&0) && self.len + b.len() < N);
             self.buf[self.len..self.len + b.len()].copy_from_slice(b);

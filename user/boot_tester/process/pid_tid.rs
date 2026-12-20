@@ -78,7 +78,7 @@ extern "C" fn record(_: u64) -> ! {
 
 /// /proc/self/task/<tid>
 fn task_path(tid: i64) -> Path {
-    Path::new().add(b"/proc/self/task/").add(tid)
+    Path::new().with(b"/proc/self/task/").with(tid)
 }
 
 /// clone's return, CLONE_PARENT_SETTID's word and the thread's gettid
@@ -98,7 +98,7 @@ fn thread_ids() {
     }
     GO.store(1, Ordering::Release);
     let joined = tid > 0 && THREAD.join();
-    let ptid = PTID.load(Ordering::Acquire) as i64;
+    let ptid = i64::from(PTID.load(Ordering::Acquire));
     let seen = SEEN.load(Ordering::Acquire);
     let ok = tid > 0 && joined && ptid == tid && seen == tid && tid != sys_getpid() && listed;
     verdict(b"PID_TID_THREAD", ok, tid);
@@ -107,7 +107,7 @@ fn thread_ids() {
 /// /proc/self/task/<tid>/`file` of thread `tid` into
 /// `out`: bytes read or a negative errno
 fn read_task(tid: i64, file: &[u8], out: &mut [u8]) -> i64 {
-    crate::helpers::read_file(&task_path(tid).add(b"/").add(file), out)
+    crate::helpers::read_file(&task_path(tid).with(b"/").with(file), out)
 }
 
 /// Thread `tid`'s task/<tid> files describe that thread, not the

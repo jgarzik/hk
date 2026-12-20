@@ -392,13 +392,25 @@ pub struct Stat {
     pub _pad2: i32,
     pub st_blocks: i64,
     pub st_atime: i64,
-    pub st_atime_nsec: u64,
+    pub st_atime_nsec: i64,
     pub st_mtime: i64,
-    pub st_mtime_nsec: u64,
+    pub st_mtime_nsec: i64,
     pub st_ctime: i64,
-    pub st_ctime_nsec: u64,
+    pub st_ctime_nsec: i64,
     pub _unused4: u32,
     pub _unused5: u32,
+}
+
+impl Stat {
+    /// `st_nlink`, whose width the architectures do not share
+    pub fn nlink(&self) -> u64 {
+        u64::from(self.st_nlink)
+    }
+
+    /// `st_blksize`, as [`Self::nlink`]
+    pub fn blksize(&self) -> i64 {
+        i64::from(self.st_blksize)
+    }
 }
 
 pub const O_DIRECTORY: u32 = 0o40000;

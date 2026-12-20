@@ -149,8 +149,8 @@ fn map_update(fd: i64, key: u32, value: u64, flags: u64) -> i64 {
     let mut attr = MapElemAttr {
         map_fd: fd as u32,
         _pad0: 0,
-        key: &key as *const _ as u64,
-        value: &value as *const _ as u64,
+        key: &raw const key as u64,
+        value: &raw const value as u64,
         flags,
     };
     // SAFETY: the key and the value are live and as large as the map's
@@ -363,8 +363,8 @@ fn test_hash_map_ops() {
     let mut update_attr = MapElemAttr {
         map_fd: map_fd as u32,
         _pad0: 0,
-        key: &key as *const _ as u64,
-        value: &value as *const _ as u64,
+        key: &raw const key as u64,
+        value: &raw const value as u64,
         flags: BPF_ANY,
     };
 
@@ -383,8 +383,8 @@ fn test_hash_map_ops() {
     let mut lookup_attr = MapElemAttr {
         map_fd: map_fd as u32,
         _pad0: 0,
-        key: &key as *const _ as u64,
-        value: &mut read_value as *mut _ as u64,
+        key: &raw const key as u64,
+        value: &raw mut read_value as u64,
         flags: 0,
     };
 
@@ -409,7 +409,7 @@ fn test_hash_map_ops() {
     let mut delete_attr = MapElemAttr {
         map_fd: map_fd as u32,
         _pad0: 0,
-        key: &key as *const _ as u64,
+        key: &raw const key as u64,
         value: 0,
         flags: 0,
     };
@@ -465,8 +465,8 @@ fn test_array_map_ops() {
     let mut update_attr = MapElemAttr {
         map_fd: map_fd as u32,
         _pad0: 0,
-        key: &key as *const _ as u64,
-        value: &value as *const _ as u64,
+        key: &raw const key as u64,
+        value: &raw const value as u64,
         flags: BPF_ANY,
     };
 
@@ -485,8 +485,8 @@ fn test_array_map_ops() {
     let mut lookup_attr = MapElemAttr {
         map_fd: map_fd as u32,
         _pad0: 0,
-        key: &key as *const _ as u64,
-        value: &mut read_value as *mut _ as u64,
+        key: &raw const key as u64,
+        value: &raw mut read_value as u64,
         flags: 0,
     };
 
@@ -512,8 +512,8 @@ fn test_array_map_ops() {
     let mut bad_lookup_attr = MapElemAttr {
         map_fd: map_fd as u32,
         _pad0: 0,
-        key: &bad_key as *const _ as u64,
-        value: &mut read_value as *mut _ as u64,
+        key: &raw const bad_key as u64,
+        value: &raw mut read_value as u64,
         flags: 0,
     };
 
@@ -559,8 +559,8 @@ fn test_map_iteration() {
         let mut update_attr = MapElemAttr {
             map_fd: map_fd as u32,
             _pad0: 0,
-            key: &key as *const _ as u64,
-            value: &value as *const _ as u64,
+            key: &raw const key as u64,
+            value: &raw const value as u64,
             flags: BPF_ANY,
         };
 
@@ -581,7 +581,7 @@ fn test_map_iteration() {
         map_fd: map_fd as u32,
         _pad0: 0,
         key: 0, // NULL for first key
-        value: &mut next_key as *mut _ as u64,
+        value: &raw mut next_key as u64,
         flags: 0,
     };
 
@@ -603,8 +603,8 @@ fn test_map_iteration() {
         let mut next_attr = MapElemAttr {
             map_fd: map_fd as u32,
             _pad0: 0,
-            key: &current_key as *const _ as u64,
-            value: &mut next_key as *mut _ as u64,
+            key: &raw const current_key as u64,
+            value: &raw mut next_key as u64,
             flags: 0,
         };
 
@@ -755,8 +755,8 @@ fn test_invalid_fd() {
     let mut lookup_attr = MapElemAttr {
         map_fd: 9999, // Invalid fd
         _pad0: 0,
-        key: &key as *const _ as u64,
-        value: &mut value as *mut _ as u64,
+        key: &raw const key as u64,
+        value: &raw mut value as u64,
         flags: 0,
     };
 
@@ -804,8 +804,8 @@ fn map_lookup_u64(fd: i64, key: u32) -> Result<u64, i64> {
     let mut attr = MapElemAttr {
         map_fd: fd as u32,
         _pad0: 0,
-        key: &key as *const _ as u64,
-        value: &mut val as *mut _ as u64,
+        key: &raw const key as u64,
+        value: &raw mut val as u64,
         flags: 0,
     };
     // SAFETY: the key and the value are live and as large as the map's
@@ -866,7 +866,7 @@ fn test_prog_map_ops() {
     let mut del_attr = MapElemAttr {
         map_fd: arr_fd as u32,
         _pad0: 0,
-        key: &zero_k as *const _ as u64,
+        key: &raw const zero_k as u64,
         value: 0,
         flags: 0,
     };
@@ -958,7 +958,7 @@ fn test_prog_map_ops() {
         0,
         6,
         0,
-        BPF_ADD as i32,
+        i32::from(BPF_ADD),
     ));
 
     // 3. skb_load_bytes(r9, 8, fp-24, 4) -> hash[42] update or delete
@@ -1472,7 +1472,7 @@ fn test_sk_buff_ctx() {
     let mut attr = MapElemAttr {
         map_fd: obs_fd as u32,
         _pad0: 0,
-        key: &key as *const _ as u64,
+        key: &raw const key as u64,
         value: obs.as_mut_ptr() as u64,
         flags: 0,
     };

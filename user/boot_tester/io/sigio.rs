@@ -176,7 +176,7 @@ fn in_child(f: fn() -> i32) -> i64 {
     if sys_wait4(pid, Some(&mut st), 0, None) != pid || st & 0x7f != 0 {
         return -1;
     }
-    ((st >> 8) & 0xff) as i64
+    i64::from((st >> 8) & 0xff)
 }
 
 fn pipe() -> [i32; 2] {
@@ -199,7 +199,7 @@ fn test_pipe_sigio() {
     let got = take_wait(SIGIO, 2);
     close2(p);
     setmask(old);
-    let ok = armed == 0 && flag != 0 && got == SIGIO as i64;
+    let ok = armed == 0 && flag != 0 && got == i64::from(SIGIO);
     report(
         b"SIGIO_PIPE",
         ok,
@@ -213,17 +213,17 @@ fn test_setsig_info() {
     let old = block(bit(SIGRT) | bit(SIGIO));
     let p = pipe();
     arm(p[0]);
-    let set = sys_fcntl(p[0], F_SETSIG, SIGRT as u64);
+    let set = sys_fcntl(p[0], F_SETSIG, u64::from(SIGRT));
     sys_write(p[1] as u64, b"x");
     let mut info = SigInfo::zeroed();
     let got = wait_sig(bit(SIGRT), 2, &mut info);
     let plain = take(SIGIO);
     close2(p);
     setmask(old);
-    let band = info.si_pid as i64;
+    let band = i64::from(info.si_pid);
     let fd = info.si_status;
     let ok = set == 0
-        && got == SIGRT as i64
+        && got == i64::from(SIGRT)
         && info.si_code == POLL_IN
         && band == 0x41
         && fd == p[0]
@@ -233,9 +233,9 @@ fn test_setsig_info() {
         ok,
         &[
             (b"got", got),
-            (b"code", info.si_code as i64),
+            (b"code", i64::from(info.si_code)),
             (b"band", band),
-            (b"fd", fd as i64),
+            (b"fd", i64::from(fd)),
             (b"plain", plain),
         ],
     );
@@ -258,7 +258,7 @@ fn test_fioasync() {
     let none = take(SIGIO);
     close2(p);
     setmask(old);
-    let ok = ioc == 0 && flag != 0 && got == SIGIO as i64 && ioc2 == 0 && flag2 == 0;
+    let ok = ioc == 0 && flag != 0 && got == i64::from(SIGIO) && ioc2 == 0 && flag2 == 0;
     let ok = ok && none == EAGAIN;
     report(
         b"SIGIO_FIOASYNC",
@@ -279,7 +279,7 @@ fn test_writer() {
     let old = block(bit(SIGRT) | bit(SIGIO));
     let p = pipe();
     arm(p[1]);
-    sys_fcntl(p[1], F_SETSIG, SIGRT as u64);
+    sys_fcntl(p[1], F_SETSIG, u64::from(SIGRT));
     sys_write(p[1] as u64, b"x");
     let mut b = [0u8; 1];
     sys_read(p[0] as u64, &mut b);
@@ -287,15 +287,15 @@ fn test_writer() {
     let got = wait_sig(bit(SIGRT), 2, &mut info);
     close2(p);
     setmask(old);
-    let band = info.si_pid as i64;
+    let band = i64::from(info.si_pid);
     // POLLOUT | POLLWRNORM | POLLWRBAND
-    let ok = got == SIGRT as i64 && info.si_code == POLL_OUT && band == 0x304;
+    let ok = got == i64::from(SIGRT) && info.si_code == POLL_OUT && band == 0x304;
     report(
         b"SIGIO_WRITER",
         ok,
         &[
             (b"got", got),
-            (b"code", info.si_code as i64),
+            (b"code", i64::from(info.si_code)),
             (b"band", band),
         ],
     );
@@ -307,7 +307,7 @@ static READER: AtomicI64 = AtomicI64::new(0);
 /// `sig` pending, process-wide or for its main thread, in
 /// /proc/`pid`/status (ShdPnd, SigPnd); None if unreadable
 fn proc_pending(pid: i64, sig: u32) -> Option<bool> {
-    let path: Path = Path::new().add(b"/proc/").add(pid).add(b"/status");
+    let path: Path = Path::new().with(b"/proc/").with(pid).with(b"/status");
     let mut buf = [0u8; 2048];
     let len = crate::helpers::read_file(&path, &mut buf);
     if len <= 0 {
@@ -324,7 +324,7 @@ fn proc_pending(pid: i64, sig: u32) -> Option<bool> {
         };
         let mut set = 0u64;
         for &c in hex.iter().filter(|c| c.is_ascii_hexdigit()) {
-            set = set << 4 | (c as char).to_digit(16).unwrap_or(0) as u64;
+            set = set << 4 | u64::from((c as char).to_digit(16).unwrap_or(0));
         }
         pending |= set & bit(sig) != 0;
         seen += 1;
@@ -369,25 +369,25 @@ fn test_read_eintr() {
     sys_wait4(pid, Some(&mut st), 0, None);
     // SIGIO pending while the read slept: 1 yes, 0 no
     let asleep = if st & 0x7f == 0 {
-        ((st >> 8) & 0xff) as i64
+        i64::from((st >> 8) & 0xff)
     } else {
         -1
     };
     sigaction(SIGUSR1, SigAction::DFL.with(SA_RESTORER));
     let after = take(SIGIO);
     let fl = sys_fcntl(p[0], F_GETFL, 0) as u64;
-    sys_fcntl(p[0], F_SETFL, fl | O_NONBLOCK as u64);
+    sys_fcntl(p[0], F_SETFL, fl | u64::from(O_NONBLOCK));
     let again = sys_read(p[0] as u64, &mut b);
     let got = take(SIGIO);
     close2(p);
     setmask(old);
     let same = match asleep {
         0 => after == EAGAIN,
-        1 => after == SIGIO as i64,
+        1 => after == i64::from(SIGIO),
         _ => false,
     };
     let ok = pid > 0 && intr == EINTR && same && again == EAGAIN;
-    let ok = ok && got == SIGIO as i64;
+    let ok = ok && got == i64::from(SIGIO);
     report(
         b"SIGIO_READ_EINTR",
         ok,
@@ -418,12 +418,12 @@ fn test_splice_out() {
     sys_unlink(PATH);
     close2(p);
     setmask(old);
-    let ok = out >= 0 && half == 4 && none == EAGAIN && rest == 4 && got == SIGIO as i64;
+    let ok = out >= 0 && half == 4 && none == EAGAIN && rest == 4 && got == i64::from(SIGIO);
     report(
         b"SIGIO_SPLICE_OUT",
         ok,
         &[
-            (b"out", out as i64),
+            (b"out", i64::from(out)),
             (b"half", half),
             (b"none", none),
             (b"rest", rest),
@@ -444,7 +444,7 @@ fn test_fifo() {
     sys_close(fd as u64);
     sys_unlink(PATH);
     setmask(old);
-    let ok = mk == 0 && armed == 0 && got == SIGIO as i64;
+    let ok = mk == 0 && armed == 0 && got == i64::from(SIGIO);
     report(
         b"SIGIO_FIFO",
         ok,
@@ -459,7 +459,7 @@ fn test_close() {
     let old = block(bit(SIGRT) | bit(SIGIO) | bit(SIGPIPE));
     let p = pipe();
     arm(p[0]);
-    sys_fcntl(p[0], F_SETSIG, SIGRT as u64);
+    sys_fcntl(p[0], F_SETSIG, u64::from(SIGRT));
     let d = sys_dup(p[0]);
     sys_close(p[0] as u64);
     sys_write(p[1] as u64, b"x");
@@ -473,13 +473,13 @@ fn test_close() {
     sys_close(p[1] as u64);
     setmask(old);
     let fd = info.si_status;
-    let ok = got == SIGRT as i64 && fd == p[0] && after == EAGAIN && plain == EAGAIN;
+    let ok = got == i64::from(SIGRT) && fd == p[0] && after == EAGAIN && plain == EAGAIN;
     report(
         b"SIGIO_CLOSE",
         ok,
         &[
             (b"got", got),
-            (b"fd", fd as i64),
+            (b"fd", i64::from(fd)),
             (b"after", after),
             (b"plain", plain),
         ],
@@ -488,7 +488,7 @@ fn test_close() {
 
 /// The group's other member: SIGIO arrives (exit 0)
 fn pgrp_member() -> i32 {
-    if take_wait(SIGIO, 3) == SIGIO as i64 {
+    if take_wait(SIGIO, 3) == i64::from(SIGIO) {
         0
     } else {
         1
@@ -520,7 +520,7 @@ fn pgrp_leader() -> i32 {
     if sys_wait4(pid, Some(&mut st), 0, None) != pid || st != 0 {
         return 13;
     }
-    if mine != SIGIO as i64 {
+    if mine != i64::from(SIGIO) {
         return 14;
     }
     0
@@ -564,7 +564,7 @@ fn perm_setter() -> i32 {
         return 23;
     }
     sys_write(p[1] as u64, b"x");
-    if take(SIGIO) != SIGIO as i64 {
+    if take(SIGIO) != i64::from(SIGIO) {
         return 24;
     }
     0
@@ -587,19 +587,19 @@ fn test_socket_sigio() {
     setmask(old);
     report(
         b"SIGIO_SOCKET",
-        armed == 0 && got == SIGIO as i64,
+        armed == 0 && got == i64::from(SIGIO),
         &[(b"armed", armed), (b"got", got)],
     );
 }
 
 /// Every queued `sig` taken (0 left)
 fn drain_sig(sig: u32) {
-    while take(sig) == sig as i64 {}
+    while take(sig) == i64::from(sig) {}
 }
 
 fn set_nonblock(fd: i32) {
     let fl = sys_fcntl(fd, F_GETFL, 0) as u64;
-    sys_fcntl(fd, F_SETFL, fl | O_NONBLOCK as u64);
+    sys_fcntl(fd, F_SETFL, fl | u64::from(O_NONBLOCK));
 }
 
 /// A reader freeing room raises no POLL_OUT until a send hit a full
@@ -609,7 +609,7 @@ fn test_sock_out() {
     let mut sv = [0i32; 2];
     sys_socketpair(AF_UNIX, SOCK_STREAM, 0, &mut sv);
     arm(sv[0]);
-    sys_fcntl(sv[0], F_SETSIG, SIGRT as u64);
+    sys_fcntl(sv[0], F_SETSIG, u64::from(SIGRT));
     let mut buf = [0u8; 1024];
     sys_write(sv[0] as u64, &buf[..1]);
     sys_read(sv[1] as u64, &mut buf[..1]);
@@ -630,10 +630,10 @@ fn test_sock_out() {
     sys_close(sv[0] as u64);
     sys_close(sv[1] as u64);
     setmask(old);
-    let band = info.si_pid as i64;
+    let band = i64::from(info.si_pid);
     let ok = early == EAGAIN
         && full == EAGAIN
-        && got == SIGRT as i64
+        && got == i64::from(SIGRT)
         && info.si_code == POLL_OUT
         && band == 0x304
         && info.si_status == sv[0];
@@ -644,7 +644,7 @@ fn test_sock_out() {
             (b"early", early),
             (b"full", full),
             (b"got", got),
-            (b"code", info.si_code as i64),
+            (b"code", i64::from(info.si_code)),
             (b"band", band),
         ],
     );
@@ -660,7 +660,7 @@ fn wait_from(fd: i32, code: i32) -> bool {
         };
         let m = bit(SIGRT);
         let r = sys_rt_sigtimedwait(&m, Some(&mut info), Some(&ts));
-        if r == SIGRT as i64 && info.si_status == fd && info.si_code == code {
+        if r == i64::from(SIGRT) && info.si_status == fd && info.si_code == code {
             return true;
         }
     }
@@ -670,7 +670,7 @@ fn wait_from(fd: i32, code: i32) -> bool {
 /// O_ASYNC with SIGRT
 fn arm_rt(fd: i32) {
     arm(fd);
-    sys_fcntl(fd, F_SETSIG, SIGRT as u64);
+    sys_fcntl(fd, F_SETSIG, u64::from(SIGRT));
 }
 
 fn test_tcp() {
@@ -698,7 +698,7 @@ fn test_tcp() {
         };
         let m = bit(SIGRT);
         let r = sys_rt_sigtimedwait(&m, Some(&mut info), Some(&ts));
-        if r == SIGRT as i64 {
+        if r == i64::from(SIGRT) {
             lis |= info.si_status == l && info.si_code == POLL_IN;
             conn |= info.si_status == c && info.si_code == POLL_OUT;
         }
@@ -720,9 +720,9 @@ fn test_tcp() {
         b"SIGIO_TCP",
         lis && conn && data,
         &[
-            (b"listener", lis as i64),
-            (b"connect", conn as i64),
-            (b"data", data as i64),
+            (b"listener", i64::from(lis)),
+            (b"connect", i64::from(conn)),
+            (b"data", i64::from(data)),
         ],
     );
 }
@@ -737,7 +737,7 @@ fn so_error(fd: i32) -> i64 {
     let mut v = 0i32;
     let mut n = 4u32;
     let r = sys_getsockopt(fd, SO_ERROR, &mut v, &mut n);
-    if r < 0 { r } else { v as i64 }
+    if r < 0 { r } else { i64::from(v) }
 }
 
 /// The next SIGRT within 2 s as (si_code, si_band, si_fd), or (-errno,
@@ -745,12 +745,12 @@ fn so_error(fd: i32) -> i64 {
 fn next_rt() -> (i64, i64, i64) {
     let mut info = SigInfo::zeroed();
     let r = wait_sig(bit(SIGRT), 2, &mut info);
-    if r != SIGRT as i64 {
+    if r != i64::from(SIGRT) {
         return (r, 0, 0);
     }
     // si_band (a long) shares si_pid's offset; si_fd is si_status's
-    let band = info.si_pid as i64;
-    (info.si_code as i64, band, info.si_status as i64)
+    let band = i64::from(info.si_pid);
+    (i64::from(info.si_code), band, i64::from(info.si_status))
 }
 
 /// Linux tcp_disconnect ends with sk_error_report whatever the state:
@@ -786,10 +786,10 @@ fn test_tcp_disconnect() {
     let ok = conn == 0
         && s >= 0
         && shut == 0
-        && (lcode, lband, lfd) == (POLL_ERR as i64, POLLERR, l as i64)
+        && (lcode, lband, lfd) == (i64::from(POLL_ERR), POLLERR, i64::from(l))
         && lerr == 0
         && unspec == 0
-        && (ccode, cband, cfd) == (POLL_ERR as i64, POLLERR, c as i64)
+        && (ccode, cband, cfd) == (i64::from(POLL_ERR), POLLERR, i64::from(c))
         && cerr == ECONNRESET
         && extra == EAGAIN;
     report(
@@ -868,7 +868,7 @@ fn test_notify() {
     report(
         b"SIGIO_NOTIFY",
         ino && !fan,
-        &[(b"inotify", ino as i64), (b"fanotify", fan as i64)],
+        &[(b"inotify", i64::from(ino)), (b"fanotify", i64::from(fan))],
     );
 }
 
@@ -908,8 +908,8 @@ fn test_owner_ex() {
         &[
             (b"set", r),
             (b"get", g),
-            (b"kind", get.kind as i64),
-            (b"pid", get.pid as i64),
+            (b"kind", i64::from(get.kind)),
+            (b"pid", i64::from(get.pid)),
         ],
     );
 }
@@ -935,7 +935,7 @@ fn pgrp_kill_leader(go: [i32; 2]) -> i32 {
     setmask(0);
     let me = sys_getpid();
     let p = pipe();
-    if arm_to(p[0], -me) != 0 || sys_fcntl(p[0], F_SETSIG, SIGTERM as u64) != 0 {
+    if arm_to(p[0], -me) != 0 || sys_fcntl(p[0], F_SETSIG, u64::from(SIGTERM)) != 0 {
         return 51;
     }
     let mut b = [0u8; 1];
@@ -976,9 +976,9 @@ fn killed_by(pid: i64) -> i64 {
         let r = sys_wait4(pid, Some(&mut st), WNOHANG, None);
         if r == pid {
             return if st & 0x7f != 0 {
-                (st & 0x7f) as i64
+                i64::from(st & 0x7f)
             } else {
-                -(st as i64)
+                -i64::from(st)
             };
         }
         if r < 0 {
@@ -1017,23 +1017,23 @@ fn test_pgrp_kill() {
     let mut st = 0i32;
     let w = sys_wait4(tr, Some(&mut st), 0, None);
     let stop = if w == tr {
-        ((st >> 8) & 0xff) as i64
+        i64::from((st >> 8) & 0xff)
     } else {
         w
     };
-    t.eq(b"stop", stop, SIGSTOP as i64);
+    t.eq(b"stop", stop, i64::from(SIGSTOP));
     let mut b = [0u8; 1];
     t.eq(b"ready", sys_read(ready[0] as u64, &mut b), 1);
     sys_write(go[1] as u64, b"g");
     let mk = killed_by(m);
-    t.eq(b"threads", mk, SIGTERM as i64);
+    t.eq(b"threads", mk, i64::from(SIGTERM));
     let state = crate::signal::ptrace_exit::stat_state(tr);
-    t.eq(b"traced", state as i64, b't' as i64);
+    t.eq(b"traced", i64::from(state), i64::from(b't'));
     t.eq(b"kill", sys_kill(-l, SIGKILL), 0);
     let tk = killed_by(tr);
-    t.eq(b"traced killed", tk, SIGKILL as i64);
+    t.eq(b"traced killed", tk, i64::from(SIGKILL));
     let lk = killed_by(l);
-    t.eq(b"leader", lk, SIGTERM as i64);
+    t.eq(b"leader", lk, i64::from(SIGTERM));
     // What a failed run left
     for (p, k) in [(l, lk), (m, mk), (tr, tk)] {
         if k < 0 {

@@ -55,7 +55,7 @@ pub fn run_tests() {
     sys_write(down[1] as u64, b"g");
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);
-    let code = if ready { (st >> 8) as i64 } else { -1 };
+    let code = if ready { i64::from(st >> 8) } else { -1 };
     for fd in [up[0], up[1], down[0], down[1]] {
         sys_close(fd as u64);
     }

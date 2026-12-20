@@ -259,7 +259,7 @@ fn dotdot(t: &mut T, dev: &CStr) {
 fn links(p: &CStr) -> i64 {
     let mut st = Stat::default();
     if sys_stat(p, &mut st) == 0 {
-        st.st_nlink as i64
+        st.nlink() as i64
     } else {
         -1
     }
@@ -465,9 +465,9 @@ fn stimes(p: &CStr) -> [(i64, i64); 3] {
     let mut st = Stat::default();
     sys_stat(p, &mut st);
     [
-        (st.st_atime, st.st_atime_nsec as i64),
-        (st.st_mtime, st.st_mtime_nsec as i64),
-        (st.st_ctime, st.st_ctime_nsec as i64),
+        (st.st_atime, st.st_atime_nsec),
+        (st.st_mtime, st.st_mtime_nsec),
+        (st.st_ctime, st.st_ctime_nsec),
     ]
 }
 
@@ -606,7 +606,7 @@ const RACE_ROUNDS: i32 = 200;
 
 /// The path of round `n`'s file, /tmp/vdk/U<n>
 fn race_path(n: i32) -> Path {
-    Path::new().add(b"/tmp/vdk/U").add(n)
+    Path::new().with(b"/tmp/vdk/U").with(n)
 }
 
 /// Spin (yielding) until `w` reads `v`
@@ -671,7 +671,7 @@ fn unlink_race(dev: &CStr) {
     }
     let mut ws = 0;
     sys_wait4(pid, Some(&mut ws), 0, None);
-    t.eq(b"child", ws as i64, 0);
+    t.eq(b"child", i64::from(ws), 0);
     vm.munmap(p as u64, 4096);
     t.eq(b"umount", sys_umount2(MNT, 0), 0);
     t.eq(b"remount", mount(dev), 0);
@@ -693,7 +693,7 @@ fn unlink_race(dev: &CStr) {
 
 /// `/tmp/vdk/GD/F<n>` (8.3 upper case: one slot on Linux and hk)
 fn grow_path(n: u64) -> Path {
-    Path::new().add(b"/tmp/vdk/GD/F").add(n)
+    Path::new().with(b"/tmp/vdk/GD/F").with(n)
 }
 
 /// VFAT_DIR_GROW: GD's first cluster filled but for 2 slots, then a
@@ -738,7 +738,7 @@ fn dir_grow(dev: &CStr) {
 
 /// `/tmp/vdk/HD/F<n>` (one slot, as `grow_path`)
 fn hole_path(n: u64) -> Path {
-    Path::new().add(b"/tmp/vdk/HD/F").add(n)
+    Path::new().with(b"/tmp/vdk/HD/F").with(n)
 }
 
 /// VFAT_HOLE_REUSE: HD's first cluster filled but for its last slot

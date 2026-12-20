@@ -26,16 +26,19 @@ pub fn sys_getrusage(who: i32, usage: &mut RUsage) -> i64 {
 
 #[inline(always)]
 pub fn sys_getpriority(which: i32, who: u64) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_GETPRIORITY, which, who) }
 }
 
 #[inline(always)]
 pub fn sys_setpriority(which: i32, who: u64, niceval: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_SETPRIORITY, which, who, niceval) }
 }
 
 #[inline(always)]
 pub fn sys_sched_getscheduler(pid: i64) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_SCHED_GETSCHEDULER, pid) }
 }
 
@@ -79,11 +82,13 @@ pub fn sys_sched_rr_get_interval(pid: i64, tp: &mut Timespec) -> i64 {
 
 #[inline(always)]
 pub fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_IOPRIO_SET, which, who, ioprio) }
 }
 
 #[inline(always)]
 pub fn sys_ioprio_get(which: i32, who: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_IOPRIO_GET, which, who) }
 }
 
@@ -113,5 +118,6 @@ pub fn sys_prlimit64(
 /// sched_yield()
 #[inline(always)]
 pub fn sys_sched_yield() -> i64 {
+    // SAFETY: takes no arguments
     unsafe { syscall!(SYS_SCHED_YIELD) }
 }

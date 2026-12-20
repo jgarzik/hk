@@ -35,8 +35,12 @@ fn spkt_addr(dev: &[u8], proto: u16) -> [u8; 18] {
 fn test_spkt() {
     let mut t = T::new(b"PACKET_SOCK_PACKET");
     let fd = psock(SOCK_PACKET, ETH_P_ALL);
-    t.ok(b"create", fd >= 0, fd as i64);
-    t.eq(b"SO_TYPE", getint(fd, SO_TYPE).1 as i64, SOCK_PACKET as i64);
+    t.ok(b"create", fd >= 0, i64::from(fd));
+    t.eq(
+        b"SO_TYPE",
+        i64::from(getint(fd, SO_TYPE).1),
+        i64::from(SOCK_PACKET),
+    );
     let a = spkt_addr(b"lo", 0);
     t.eq(b"bind len", sys_bind(fd, &a), EINVAL);
     let bad = spkt_addr(b"nosuchdev0", 0);
@@ -45,13 +49,13 @@ fn test_spkt() {
     let mut n = [0u8; 32];
     let mut nl = 32u32;
     t.eq(b"getsockname", sys_getsockname(fd, &mut n, &mut nl), 0);
-    t.eq(b"name len", nl as i64, 16);
+    t.eq(b"name len", i64::from(nl), 16);
     t.eq(
         b"name family",
-        u16::from_ne_bytes([n[0], n[1]]) as i64,
-        AF_PACKET as i64,
+        i64::from(u16::from_ne_bytes([n[0], n[1]])),
+        i64::from(AF_PACKET),
     );
-    t.ok(b"name device", &n[2..5] == b"lo\0", n[2] as i64);
+    t.ok(b"name device", &n[2..5] == b"lo\0", i64::from(n[2]));
     t.eq(b"setsockopt", setint(fd, PACKET_AUXDATA, 1), EOPNOTSUPP);
     let mut v = [0u8; 4];
     let mut vl = 4u32;
@@ -86,17 +90,17 @@ fn test_spkt() {
     }
     match got {
         Some((al, a)) => {
-            t.eq(b"addr len", al as i64, 18);
+            t.eq(b"addr len", i64::from(al), 18);
             t.eq(
                 b"spkt_family",
-                u16::from_ne_bytes([a[0], a[1]]) as i64,
-                ARPHRD_LOOPBACK as i64,
+                i64::from(u16::from_ne_bytes([a[0], a[1]])),
+                i64::from(ARPHRD_LOOPBACK),
             );
-            t.ok(b"spkt_device", &a[2..5] == b"lo\0", a[2] as i64);
+            t.ok(b"spkt_device", &a[2..5] == b"lo\0", i64::from(a[2]));
             t.eq(
                 b"spkt_protocol",
-                u16::from_be_bytes([a[16], a[17]]) as i64,
-                ETH_P_TEST as i64,
+                i64::from(u16::from_be_bytes([a[16], a[17]])),
+                i64::from(ETH_P_TEST),
             );
         }
         None => {

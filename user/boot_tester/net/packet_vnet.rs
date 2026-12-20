@@ -54,7 +54,7 @@ fn snd(fd: i32, lo: i32, hdr: &[u8], frame: &[u8]) -> i64 {
     b[..hdr.len()].copy_from_slice(hdr);
     b[hdr.len()..hdr.len() + frame.len()].copy_from_slice(frame);
     let a = Sll::new(ETH_P_TEST, lo).bytes();
-    sys_sendto(fd, &b[..hdr.len() + frame.len() as usize], 0, &a[..20])
+    sys_sendto(fd, &b[..hdr.len() + frame.len()], 0, &a[..20])
 }
 
 /// An Ethernet + IPv4 + UDP test frame of 60 bytes (EtherType IPv4 is
@@ -82,13 +82,13 @@ fn test_opts() {
         EINVAL,
     );
     t.eq(b"on", setint(fd, PACKET_VNET_HDR, 1), 0);
-    t.eq(b"get", getint(fd, PACKET_VNET_HDR).1 as i64, 1);
-    t.eq(b"get sz", getint(fd, PACKET_VNET_HDR_SZ).1 as i64, 10);
+    t.eq(b"get", i64::from(getint(fd, PACKET_VNET_HDR).1), 1);
+    t.eq(b"get sz", i64::from(getint(fd, PACKET_VNET_HDR_SZ).1), 10);
     t.eq(b"sz 12", setint(fd, PACKET_VNET_HDR_SZ, 12), 0);
-    t.eq(b"get 12", getint(fd, PACKET_VNET_HDR_SZ).1 as i64, 12);
+    t.eq(b"get 12", i64::from(getint(fd, PACKET_VNET_HDR_SZ).1), 12);
     t.eq(b"sz 11", setint(fd, PACKET_VNET_HDR_SZ, 11), EINVAL);
     t.eq(b"off", setint(fd, PACKET_VNET_HDR, 0), 0);
-    t.eq(b"get off", getint(fd, PACKET_VNET_HDR_SZ).1 as i64, 0);
+    t.eq(b"get off", i64::from(getint(fd, PACKET_VNET_HDR_SZ).1), 0);
     t.eq(
         b"ring",
         ring_req(fd, PACKET_RX_RING, &[4096, 1, 2048, 2], 16),
@@ -96,7 +96,11 @@ fn test_opts() {
     );
     t.eq(b"busy", setint(fd, PACKET_VNET_HDR, 1), EBUSY);
     t.eq(b"bypass", setint(fd, PACKET_QDISC_BYPASS, 1), 0);
-    t.eq(b"bypass get", getint(fd, PACKET_QDISC_BYPASS).1 as i64, 1);
+    t.eq(
+        b"bypass get",
+        i64::from(getint(fd, PACKET_QDISC_BYPASS).1),
+        1,
+    );
     let w = [1i32, 0];
     t.eq(
         b"bypass optlen",
@@ -124,7 +128,7 @@ fn test_snd(lo: i32) {
     poll1(rx, 1, 2000);
     let n = recv(rx, &mut buf, MSG_DONTWAIT);
     t.eq(b"frame only", n, 60);
-    t.eq(b"tag", buf[15] as i64, 0xa1);
+    t.eq(b"tag", i64::from(buf[15]), 0xa1);
     t.eq(b"short", snd(tx, lo, &[0u8; 5], &[]), EINVAL);
     t.eq(
         b"hdr_len past",
@@ -201,10 +205,14 @@ fn test_rcv(lo: i32) {
     let mut buf = [0u8; 256];
     let n = recv(rx, &mut buf, MSG_DONTWAIT);
     t.eq(b"header + frame", n, 70);
-    t.eq(b"no csum flags", buf[0] as i64, 0);
-    t.eq(b"gso none", buf[1] as i64, 0);
-    t.eq(b"hdr_len", u16::from_le_bytes([buf[2], buf[3]]) as i64, 0);
-    t.eq(b"tag", buf[10 + 15] as i64, 0xb1);
+    t.eq(b"no csum flags", i64::from(buf[0]), 0);
+    t.eq(b"gso none", i64::from(buf[1]), 0);
+    t.eq(
+        b"hdr_len",
+        i64::from(u16::from_le_bytes([buf[2], buf[3]])),
+        0,
+    );
+    t.eq(b"tag", i64::from(buf[10 + 15]), 0xb1);
     let fr = udp_frame(&mut f, 0xb2);
     sys_sendto(tx, fr, 0, &a[..20]);
     poll1(rx, 1, 2000);
@@ -228,14 +236,14 @@ fn test_rcv(lo: i32) {
         let fr = udp_frame(&mut f, 0xb3);
         sys_sendto(tx, fr, 0, &a[..20]);
         let end = now_ms() + 2000;
-        while rd32(&vm, base) as u64 & TP_STATUS_USER == 0 && now_ms() < end {
+        while u64::from(rd32(&vm, base)) & TP_STATUS_USER == 0 && now_ms() < end {
             crate::net::nl::msleep(10);
         }
         // TPACKET_ALIGN(52 + 16) + 10 = 90, the MAC header 14 before
-        t.eq(b"tp_net", rd16(&vm, base + 14) as i64, 90);
-        t.eq(b"tp_mac", rd16(&vm, base + 12) as i64, 76);
-        t.eq(b"tag", rd8(&vm, base + 76 + 15) as i64, 0xb3);
-        t.eq(b"gso none", rd8(&vm, base + 76 - 10 + 1) as i64, 0);
+        t.eq(b"tp_net", i64::from(rd16(&vm, base + 14)), 90);
+        t.eq(b"tp_mac", i64::from(rd16(&vm, base + 12)), 76);
+        t.eq(b"tag", i64::from(rd8(&vm, base + 76 + 15)), 0xb3);
+        t.eq(b"gso none", i64::from(rd8(&vm, base + 76 - 10 + 1)), 0);
         vm.munmap(base, 4096);
     }
     close(tx);
@@ -284,18 +292,18 @@ fn test_csum(lo: i32) {
     t.ok(
         b"udp outgoing notready",
         out.is_some_and(|s| s & 8 != 0),
-        out.unwrap_or(0) as i64,
+        i64::from(out.unwrap_or(0)),
     );
     let inc = aux_status(all, &is_udp);
     t.ok(
         b"udp incoming notready",
         inc.is_some_and(|s| s & 8 != 0),
-        inc.unwrap_or(0) as i64,
+        i64::from(inc.unwrap_or(0)),
     );
     t.ok(
         b"udp not valid",
         inc.is_some_and(|s| s & 0x80 == 0),
-        inc.unwrap_or(0) as i64,
+        i64::from(inc.unwrap_or(0)),
     );
     let mut buf = [0u8; 256];
     let hit = find(v, &mut buf, 2000, &|f: &[u8], _: &Sll| {
@@ -303,15 +311,15 @@ fn test_csum(lo: i32) {
     });
     t.ok(b"vnet udp", hit.is_some(), 0);
     if hit.is_some() {
-        t.eq(b"needs csum", buf[0] as i64, 1);
+        t.eq(b"needs csum", i64::from(buf[0]), 1);
         t.eq(
             b"csum_start",
-            u16::from_le_bytes([buf[6], buf[7]]) as i64,
+            i64::from(u16::from_le_bytes([buf[6], buf[7]])),
             34,
         );
         t.eq(
             b"csum_offset",
-            u16::from_le_bytes([buf[8], buf[9]]) as i64,
+            i64::from(u16::from_le_bytes([buf[8], buf[9]])),
             6,
         );
     }
@@ -339,13 +347,13 @@ fn test_csum(lo: i32) {
     t.ok(
         b"tcp outgoing notready",
         out.is_some_and(|s| s & 8 != 0),
-        out.unwrap_or(0) as i64,
+        i64::from(out.unwrap_or(0)),
     );
     let inc = aux_status(all, &is_tcp);
     t.ok(
         b"tcp incoming notready",
         inc.is_some_and(|s| s & 8 != 0),
-        inc.unwrap_or(0) as i64,
+        i64::from(inc.unwrap_or(0)),
     );
     close(c);
     close(l);
@@ -358,7 +366,7 @@ fn test_csum(lo: i32) {
     t.ok(
         b"frame no csum bits",
         st.is_some_and(|s| s & 0x88 == 0),
-        st.unwrap_or(0) as i64,
+        i64::from(st.unwrap_or(0)),
     );
     close(tx);
     close(u);
@@ -430,7 +438,7 @@ fn test_gso(lo: i32) {
     b[..10].copy_from_slice(&vh(1, 5, 42, 1000, 34, 6));
     let len = 10 + gso_frame(&mut b[10..], port, 2500);
     let a = Sll::new(ETH_P_IP, lo).bytes();
-    let send = |b: &[u8]| sys_sendto(tx, &b[..len as usize], 0, &a[..20]);
+    let send = |b: &[u8]| sys_sendto(tx, &b[..len], 0, &a[..20]);
     t.eq(b"send", send(&b), len as i64);
     let mut got = [0u8; 2600];
     for (k, want) in [1000usize, 1000, 500].into_iter().enumerate() {
@@ -448,14 +456,18 @@ fn test_gso(lo: i32) {
     });
     t.ok(b"tap whole", hit.is_some(), 0);
     if hit.is_some() {
-        t.eq(b"gso type", got[1] as i64, 5);
+        t.eq(b"gso type", i64::from(got[1]), 5);
         t.eq(
             b"gso size",
-            u16::from_le_bytes([got[4], got[5]]) as i64,
+            i64::from(u16::from_le_bytes([got[4], got[5]])),
             1000,
         );
-        t.eq(b"needs csum", got[0] as i64, 1);
-        t.eq(b"start", u16::from_le_bytes([got[6], got[7]]) as i64, 34);
+        t.eq(b"needs csum", i64::from(got[0]), 1);
+        t.eq(
+            b"start",
+            i64::from(u16::from_le_bytes([got[6], got[7]])),
+            34,
+        );
     }
     // An IP header length of 60 puts the UDP header elsewhere than
     // csum_start says: dropped by the segmentation code or the receiver

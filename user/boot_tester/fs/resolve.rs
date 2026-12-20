@@ -102,7 +102,7 @@ fn run(rootfd: i32) {
 
 /// /tmp/rs/root/<p>
 fn at(p: &[u8]) -> Path {
-    Path::new().add(ROOT).add(b"/").add(p)
+    Path::new().with(ROOT).with(b"/").with(p)
 }
 
 fn setup() -> R {
@@ -350,7 +350,7 @@ fn magic_xdev(rootfd: i32, proc: i32) -> R {
         check(b"magic to /", r == EXDEV, r)?;
     }
     let hard = sys_dup(proc);
-    let name: Path = Path::new().add(b"self/fd/").add(hard);
+    let name: Path = Path::new().with(b"self/fd/").with(hard);
     let fd = open2(proc, &name, u64::from(O_PATH), 0, NO_XDEV);
     sys_close(hard as u64);
     check(b"magic in /proc", fd >= 0, fd)?;
@@ -365,7 +365,7 @@ fn magic_pseudo(proc: i32) -> R {
     let mut p = [0i32; 2];
     let r = sys_pipe2(&mut p, 0);
     check(b"pipe", r == 0, r)?;
-    let name: Path = Path::new().add(b"self/fd/").add(i64::from(p[0]));
+    let name: Path = Path::new().with(b"self/fd/").with(i64::from(p[0]));
     let rp = open2(proc, &name, u64::from(O_PATH), 0, NO_XDEV);
     let rn = open2(proc, c"self/ns/net", u64::from(O_PATH), 0, NO_XDEV);
     for fd in [rp, rn, i64::from(p[0]), i64::from(p[1])] {
@@ -403,7 +403,7 @@ fn no_magiclinks(rootfd: i32) -> R {
         NO_MAGICLINKS,
     );
     check(b"O_NOFOLLOW", fd >= 0, fd)?;
-    let p: Path = Path::new().add(b"/proc/").add(sys_getpid()).add(b"/exe");
+    let p: Path = Path::new().with(b"/proc/").with(sys_getpid()).with(b"/exe");
     let mut st = Stat::default();
     let link = sys_open(&p, O_PATH | O_NOFOLLOW, 0);
     sys_fstat(link as i32, &mut st);

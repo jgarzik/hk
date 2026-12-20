@@ -397,7 +397,7 @@ fn sleep_ms(ms: i64) {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Termios {
     c_iflag: u32,
     c_oflag: u32,
@@ -405,19 +405,6 @@ struct Termios {
     c_lflag: u32,
     c_line: u8,
     c_cc: [u8; 19],
-}
-
-impl Default for Termios {
-    fn default() -> Self {
-        Self {
-            c_iflag: 0,
-            c_oflag: 0,
-            c_cflag: 0,
-            c_lflag: 0,
-            c_line: 0,
-            c_cc: [0; 19],
-        }
-    }
 }
 
 const KB_101: u8 = 0x02;
@@ -885,8 +872,8 @@ fn test_vt_switch() -> R {
         let n = read_tty0_active(act, &mut abuf)?;
         check(b"sw_active_tty3", &abuf[..n] == b"tty3\n", n as i64)?;
 
-        // SAFETY: this subcommand reads no more than the two bytes
         let mut fg_sub = [12u8, 0]; // TIOCL_GETFGCONSOLE
+        // SAFETY: this subcommand reads no more than the two bytes
         let fg = unsafe { sys_ioctl_deep(fd0 as i32, TIOCLINUX, &mut fg_sub) };
         check(b"sw_tiocl_fg", fg == 2, fg)?;
 
@@ -988,11 +975,8 @@ fn test_vt_switch() -> R {
         sleep_ms(30);
         let mut fg_sub3 = [12u8, 0];
         // SAFETY: this subcommand reads no more than the two bytes
-        check(
-            b"sw_proc_stayed1",
-            unsafe { sys_ioctl_deep(fd0 as i32, TIOCLINUX, &mut fg_sub3) } == 0,
-            0,
-        )?;
+        let r = unsafe { sys_ioctl_deep(fd0 as i32, TIOCLINUX, &mut fg_sub3) };
+        check(b"sw_proc_stayed1", r == 0, 0)?;
 
         // Request switch to tty2 again -> allow (VT_RELDISP(1))
         let prev_rel = VT_REL_HITS.load(Ordering::Relaxed);
@@ -1148,12 +1132,12 @@ fn test_vt_switch() -> R {
         check(b"sw_disalloc1_busy", r == EBUSY, r)?;
 
         // 10. TIOCLINUX kmsg_redirect set/get/restore
-        // SAFETY: this subcommand reads no more than the two bytes
         let mut km_set = [11u8, 2u8]; // TIOCL_SETKMSGREDIRECT -> VC 2
+        // SAFETY: this subcommand reads no more than the two bytes
         let r = unsafe { sys_ioctl_deep(fd0 as i32, TIOCLINUX, &mut km_set) };
         check(b"sw_kmsg_set", r == 0, r)?;
-        // SAFETY: this subcommand reads no more than the two bytes
         let mut km_get = [17u8, 0]; // TIOCL_GETKMSGREDIRECT
+        // SAFETY: this subcommand reads no more than the two bytes
         let r = unsafe { sys_ioctl_deep(fd0 as i32, TIOCLINUX, &mut km_get) };
         check(
             b"sw_kmsg_get",
@@ -2245,11 +2229,8 @@ fn test_simpledrm() -> R {
         );
         check(b"simpledrm_mmap", addr > 0, addr)?;
         let map_res: R = (|| {
-            let ptr = addr as *mut u32;
-            unsafe {
-                core::ptr::write_volatile(ptr, 0x0011_88FF);
-                core::ptr::write_volatile(ptr.add(63), 0x00FF_4422);
-            }
+            vm.put::<u32>(addr as u64, 0x0011_88FF);
+            vm.put::<u32>(addr as u64 + 63 * 4, 0x00FF_4422);
 
             let mut fb = DrmModeFbCmd {
                 fb_id: 0,

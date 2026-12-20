@@ -273,14 +273,13 @@ fn child_check_sighand(expected: u64) -> ! {
 
     let sigact_ret = sys_rt_sigaction(SIGUSR1, None, Some(&mut child_action));
 
-    // Force a volatile read from memory
-    let handler_val = unsafe { core::ptr::read_volatile(&child_action.handler()) };
+    let handler_val = child_action.handler();
 
     if sigact_ret == 0 && handler_val == expected {
         sys_exit(0);
     } else {
         // Exit with a nonzero code derived from the handler (never 0)
-        let handler_low = (handler_val & 0x7F) as u64;
+        let handler_low = handler_val & 0x7F;
         sys_exit(handler_low | 0x80);
     }
 }
@@ -291,7 +290,7 @@ fn wait_exit_code(pid: i64) -> i64 {
     if sys_wait4(pid, Some(&mut wstatus), 0, None) != pid {
         return -1;
     }
-    ((wstatus >> 8) & 0xFF) as i64
+    i64::from((wstatus >> 8) & 0xFF)
 }
 
 /// Test: CLONE_CLEAR_SIGHAND - reset signal handlers after clone
@@ -315,7 +314,7 @@ fn test_clone_clear_sighand() {
     }
 
     // 1) Legacy clone(): upper 32 flag bits are ignored -> handler inherited
-    let ret = sys_clone(SIGCHLD as u64 | CLONE_CLEAR_SIGHAND, None, None);
+    let ret = sys_clone(u64::from(SIGCHLD) | CLONE_CLEAR_SIGHAND, None, None);
     if ret == 0 {
         child_check_sighand(custom_handler);
     }
@@ -336,7 +335,7 @@ fn test_clone_clear_sighand() {
     }
 
     // 2) clone3(): CLONE_CLEAR_SIGHAND resets handlers to SIG_DFL in child
-    let args = CloneArgs::new(CLONE_CLEAR_SIGHAND, SIGCHLD as u64);
+    let args = CloneArgs::new(CLONE_CLEAR_SIGHAND, u64::from(SIGCHLD));
     let ret = sys_clone3(&args, CLONE_ARGS_SIZE_VER0);
     if ret == 0 {
         child_check_sighand(SIG_DFL);
@@ -395,7 +394,7 @@ fn test_sigaltstack() {
     // Old stack should be disabled (SS_DISABLE flag set)
     if old_stack.ss_flags & SS_DISABLE == 0 {
         print(b"SIGALTSTACK:FAIL: expected SS_DISABLE in old_stack, got flags = ");
-        print_num(old_stack.ss_flags as i64);
+        print_num(i64::from(old_stack.ss_flags));
         return;
     }
 
@@ -792,7 +791,7 @@ fn test_signal_handler_invocation() {
         pass(b"SIGHANDLER_INVOKE");
     } else if invoked {
         print(b"SIGHANDLER_INVOKE:FAIL: handler invoked but signo wrong, got ");
-        print_num(signo as i64);
+        print_num(i64::from(signo));
     } else {
         println(b"SIGHANDLER_INVOKE:FAIL: handler not invoked");
     }

@@ -22,22 +22,33 @@ pub fn sys_read(fd: u64, buf: impl Dst) -> i64 {
 
 #[inline(always)]
 pub fn sys_close(fd: u64) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_CLOSE, fd) }
 }
 
 /// close_range(fd, max_fd, flags)
 #[inline(always)]
 pub fn sys_close_range(fd: u32, max_fd: u32, flags: u32) -> i64 {
-    unsafe { syscall!(SYS_CLOSE_RANGE, fd as u64, max_fd as u64, flags as u64) }
+    // SAFETY: takes numbers only
+    unsafe {
+        syscall!(
+            SYS_CLOSE_RANGE,
+            u64::from(fd),
+            u64::from(max_fd),
+            u64::from(flags)
+        )
+    }
 }
 
 #[inline(always)]
 pub fn sys_dup3(oldfd: i32, newfd: i32, flags: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_DUP3, oldfd, newfd, flags) }
 }
 
 #[inline(always)]
 pub fn sys_lseek(fd: i32, offset: i64, whence: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_LSEEK, fd, offset, whence) }
 }
 
@@ -146,12 +157,14 @@ pub unsafe fn sys_ioctl_deep<T>(fd: i32, cmd: Ioctl<Deep<T>>, arg: &mut T) -> i6
 /// dup(oldfd)
 #[inline(always)]
 pub fn sys_dup(oldfd: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_DUP, oldfd) }
 }
 
 /// eventfd2(initval, flags) - create eventfd with flags
 #[inline(always)]
 pub fn sys_eventfd2(initval: u32, flags: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_EVENTFD2, initval, flags) }
 }
 
@@ -165,6 +178,7 @@ pub fn sys_signalfd4(fd: i32, mask: &u64, sizemask: usize, flags: i32) -> i64 {
 /// epoll_create1(flags) - create an epoll instance with flags (EPOLL_CLOEXEC)
 #[inline(always)]
 pub fn sys_epoll_create1(flags: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_EPOLL_CREATE1, flags) }
 }
 
@@ -285,6 +299,7 @@ pub fn sys_splice(
 
 #[inline(always)]
 pub fn sys_tee(fd_in: i32, fd_out: i32, len: usize, flags: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_TEE, fd_in, fd_out, len, flags) }
 }
 

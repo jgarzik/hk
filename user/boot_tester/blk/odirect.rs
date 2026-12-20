@@ -143,7 +143,7 @@ fn memfd_rules() -> R {
     let m = sys_memfd_create(c"odir", 0);
     check(b"memfd", m >= 0, m)?;
     let r = setfl_direct(m);
-    let p: Path = Path::new().add(b"/proc/self/fd/").add(m);
+    let p: Path = Path::new().with(b"/proc/self/fd/").with(m);
     let re = try_open(&p, O_RDWR | O_DIRECT);
     sys_close(m as u64);
     check(b"memfd setfl", r == Err(EINVAL), r.unwrap_or_else(|e| e))?;

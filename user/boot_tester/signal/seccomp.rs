@@ -112,7 +112,7 @@ fn report(name: &[u8], ok: bool, st: i32) {
     if ok {
         println(b":OK");
     } else {
-        fail_num(b":FAIL status ", st as i64);
+        fail_num(b":FAIL status ", i64::from(st));
     }
 }
 
@@ -185,12 +185,12 @@ fn flags() {
         GO.store(1, Ordering::Release);
         THREAD.join();
         match () {
-            _ if tid <= 0 => 3,
-            _ if esrch != ESRCH => 4,
-            _ if pair != EINVAL => 5,
-            _ if killable != EINVAL => 6,
-            _ if spec != 0 => 7,
-            _ => 0,
+            () if tid <= 0 => 3,
+            () if esrch != ESRCH => 4,
+            () if pair != EINVAL => 5,
+            () if killable != EINVAL => 6,
+            () if spec != 0 => 7,
+            () => 0,
         }
     });
     t.eq(b"thread flags", i64::from((st >> 8) & 0xff), 0);
@@ -223,6 +223,7 @@ fn action_avail() {
     let bad = usize::MAX & !0xfff;
     t.eq(
         b"fault",
+        // SAFETY: only reads, and the address is the kernel's, so refused
         unsafe {
             syscall6(
                 SYS_SECCOMP,

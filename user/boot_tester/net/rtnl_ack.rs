@@ -246,7 +246,7 @@ impl ErrMsg {
 }
 
 /// The TLVs after an NLMSG_ERROR body of `hdr` bytes
-fn err_tlvs(m: &Msg, hdr: usize, e: &mut ErrMsg) {
+fn err_tlvs(m: &Msg<'_>, hdr: usize, e: &mut ErrMsg) {
     if let Some(s) = m.attr_str(hdr, NLMSGERR_ATTR_MSG) {
         let n = s.len().min(e.msg.len());
         e.msg[..n].copy_from_slice(&s[..n]);

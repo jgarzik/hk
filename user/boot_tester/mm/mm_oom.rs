@@ -97,9 +97,9 @@ fn in_child(f: fn() -> u64) -> i64 {
         return -1;
     }
     if st & 0x7f != 0 {
-        return 0x100 + (st & 0x7f) as i64;
+        return 0x100 + i64::from(st & 0x7f);
     }
-    ((st >> 8) & 0xff) as i64
+    i64::from((st >> 8) & 0xff)
 }
 
 /// Parse a hex number at the start of `s`; (value, bytes used)
@@ -112,7 +112,7 @@ fn hex(s: &[u8]) -> (u64, usize) {
             b'a'..=b'f' => b - b'a' + 10,
             _ => break,
         };
-        v = v * 16 + d as u64;
+        v = v * 16 + u64::from(d);
         n += 1;
     }
     (v, n)
@@ -256,9 +256,9 @@ fn rlimit_as_shm_child() -> u64 {
     }
     sys_shmctl(id as i32, shm::IPC_RMID, 0);
     match () {
-        _ if !ok => 2,
-        _ if r != a => 3,
-        _ => 0,
+        () if !ok => 2,
+        () if r != a => 3,
+        () => 0,
     }
 }
 
@@ -403,7 +403,7 @@ fn read_int(path: &CStr) -> i64 {
         if !b.is_ascii_digit() {
             break;
         }
-        v = v.max(0) * 10 + (b - b'0') as i64;
+        v = v.max(0) * 10 + i64::from(b - b'0');
     }
     v
 }
@@ -443,7 +443,7 @@ fn fault_kill(name: &[u8], f: fn() -> u64) {
     settle();
     let before = meminfo(b"MemFree:");
     let r = in_child(f);
-    if r != 0x100 + SIGKILL as i64 && r != 0x80 {
+    if r != 0x100 + i64::from(SIGKILL) && r != 0x80 {
         verdict_detail(name, false, r);
         return;
     }

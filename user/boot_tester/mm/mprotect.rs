@@ -182,7 +182,7 @@ fn hex(s: &[u8]) -> (u64, usize) {
     let mut v = 0u64;
     let mut n = 0;
     while let Some(d) = s.get(n).and_then(|&c| (c as char).to_digit(16)) {
-        v = v << 4 | d as u64;
+        v = v << 4 | u64::from(d);
         n += 1;
     }
     (v, n)
@@ -513,7 +513,7 @@ fn protnone_fork() {
         }
         let mut st = 0i32;
         if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid || st != 0 {
-            code = 10 + ((st >> 8) & 0xff) as i64;
+            code = 10 + i64::from((st >> 8) & 0xff);
         } else if !denied(p + PAGE) {
             code = 2;
         } else if vm.mprotect(p, 3 * PAGE, RW) != 0 || !intact(&vm, p, 3 * PAGE, 0, 0) {

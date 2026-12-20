@@ -71,7 +71,7 @@ fn test_chmod() {
                     pass(b"CHMOD");
                 } else {
                     print(b"CHMOD:FAIL: expected mode 0755, got ");
-                    print_num(perm as i64);
+                    print_num(i64::from(perm));
                 }
             }
         }
@@ -107,7 +107,7 @@ fn test_fchmod() {
                     pass(b"FCHMOD");
                 } else {
                     print(b"FCHMOD:FAIL: expected mode 0700, got ");
-                    print_num(perm as i64);
+                    print_num(i64::from(perm));
                 }
             }
         }
@@ -152,9 +152,9 @@ fn test_chown() {
                 pass(b"CHOWN");
             } else {
                 print(b"CHOWN:FAIL: expected uid=1000 gid=1000, got uid=");
-                print_num(stat_buf.st_uid as i64);
+                print_num(i64::from(stat_buf.st_uid));
                 print(b" gid=");
-                print_num(stat_buf.st_gid as i64);
+                print_num(i64::from(stat_buf.st_gid));
             }
         }
         sys_unlink(chown_test_file);
@@ -182,9 +182,9 @@ fn test_fchown() {
                 pass(b"FCHOWN");
             } else {
                 print(b"FCHOWN:FAIL: expected uid=2000 gid=2000, got uid=");
-                print_num(stat_buf.st_uid as i64);
+                print_num(i64::from(stat_buf.st_uid));
                 print(b" gid=");
-                print_num(stat_buf.st_gid as i64);
+                print_num(i64::from(stat_buf.st_gid));
             }
         }
         sys_close(fd as u64);
@@ -233,9 +233,9 @@ fn test_lchown() {
                     pass(b"LCHOWN");
                 } else {
                     print(b"LCHOWN:FAIL: expected uid=3000 gid=3000, got uid=");
-                    print_num(stat_buf.st_uid as i64);
+                    print_num(i64::from(stat_buf.st_uid));
                     print(b" gid=");
-                    print_num(stat_buf.st_gid as i64);
+                    print_num(i64::from(stat_buf.st_gid));
                 }
             }
             sys_unlink(lchown_link);
@@ -269,9 +269,9 @@ fn test_chown_minus1() {
                 pass(b"CHOWN_MINUS1");
             } else {
                 print(b"CHOWN_MINUS1:FAIL: expected uid=150 gid=200, got uid=");
-                print_num(stat_buf.st_uid as i64);
+                print_num(i64::from(stat_buf.st_uid));
                 print(b" gid=");
-                print_num(stat_buf.st_gid as i64);
+                print_num(i64::from(stat_buf.st_gid));
             }
         }
         sys_unlink(chown_minus1_file);
@@ -391,7 +391,7 @@ fn test_fchmodat2() {
             pass(b"FCHMODAT2");
         } else {
             print(b"FCHMODAT2:FAIL: expected 0755, got ");
-            print_num(perm as i64);
+            print_num(i64::from(perm));
         }
     }
     sys_unlink(fchmodat2_file);
@@ -482,7 +482,7 @@ fn test_chroot() {
         pass(b"CHROOT");
     } else {
         print(b"CHROOT:FAIL: child exit code ");
-        print_num(code as i64);
+        print_num(i64::from(code));
         println(b" (1=EPERM 2=error 3=not confined 4=cwd 5=/.. 6=getcwd)");
     }
 }

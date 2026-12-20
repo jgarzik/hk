@@ -54,13 +54,13 @@ fn join(fd: i32, id: u16, type_flags: u16) -> i64 {
     setint(
         fd,
         PACKET_FANOUT,
-        (id as u32 | (type_flags as u32) << 16) as i32,
+        (u32::from(id) | u32::from(type_flags) << 16) as i32,
     )
 }
 
 /// setsockopt(PACKET_FANOUT) with struct fanout_args
 fn join_max(fd: i32, id: u16, type_flags: u16, max: u32) -> i64 {
-    let a = [(id as u32 | (type_flags as u32) << 16), max];
+    let a = [(u32::from(id) | u32::from(type_flags) << 16), max];
     sys_setsockopt(fd, PACKET_FANOUT, &a)
 }
 
@@ -115,8 +115,8 @@ fn test_rules(lo: i32) {
     t.eq(b"join", join_max(a, 0x4b00, LB, 1), 0);
     t.eq(
         b"get",
-        getint(a, PACKET_FANOUT).1 as i64,
-        0x4b00 | (LB as i64) << 16,
+        i64::from(getint(a, PACKET_FANOUT).1),
+        0x4b00 | i64::from(LB) << 16,
     );
     t.eq(b"again", join(a, 0x4b00, LB), EALREADY);
     t.eq(b"bind in group", pbind(a, ETH_P_TEST, 0), EINVAL);
@@ -131,15 +131,15 @@ fn test_rules(lo: i32) {
     t.eq(b"unique with id", join(b, 1, LB | FLAG_UNIQUEID), EINVAL);
     t.eq(b"unique", join(b, 0, LB | FLAG_UNIQUEID), 0);
     let g = getint(b, PACKET_FANOUT).1 as u32;
-    t.eq(b"unique type, no flag", (g >> 16) as i64, LB as i64);
-    t.ok(b"unique id", g & 0xffff != 0x4b00, g as i64);
+    t.eq(b"unique type, no flag", i64::from(g >> 16), i64::from(LB));
+    t.ok(b"unique id", g & 0xffff != 0x4b00, i64::from(g));
     let r = member(lo);
     t.eq(b"rollover", join(r, 0x4b01, LB | FLAG_ROLLOVER), 0);
     let mut st = [0u64; 3];
     let mut len = 24u32;
     let n = sys_getsockopt(r, PACKET_ROLLOVER_STATS, &mut st, &mut len);
     t.eq(b"rollover stats", n, 0);
-    t.eq(b"rollover stats len", len as i64, 24);
+    t.eq(b"rollover stats len", i64::from(len), 24);
     // PACKET_FANOUT_EBPF: an fd that is no BPF program
     let e = member(lo);
     t.eq(b"ebpf", join(e, 0x4b02, EBPF), 0);
@@ -252,7 +252,7 @@ fn fragment(off: u16, n: usize, more: bool, out: &mut [u8; 64]) -> usize {
     out.fill(0);
     out[12..14].copy_from_slice(&[8, 0]);
     let h = &mut out[14..];
-    let fo = off / 8 | if more { 0x2000 } else { 0 };
+    let fo = (off / 8) | if more { 0x2000 } else { 0 };
     h[0] = 0x45;
     h[3] = 20 + n as u8;
     h[4..6].copy_from_slice(&[0x4b, 0x17]);

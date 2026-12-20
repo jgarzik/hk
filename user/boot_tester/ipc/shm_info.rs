@@ -131,7 +131,7 @@ fn info() {
     let head = b"       key      shmid perms                  size  cpid  lpid nattch";
     t.ok(b"sysvipc header", buf[..n].starts_with(head), n as i64);
     let mut want = [0u8; 64];
-    let mut e = put_num(&mut want, 0, key as i64, 10);
+    let mut e = put_num(&mut want, 0, i64::from(key), 10);
     want[e] = b' ';
     e = put_num(&mut want, e + 1, i64::from(id), 10);
     want[e..e + 2].copy_from_slice(b"  ");

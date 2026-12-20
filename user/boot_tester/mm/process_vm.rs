@@ -72,7 +72,7 @@ fn test_process_vm_sibling() {
     if st == 0 {
         println(b":OK");
     } else {
-        fail_num(b":FAIL ", (st >> 8) as i64);
+        fail_num(b":FAIL ", i64::from(st >> 8));
     }
 }
 

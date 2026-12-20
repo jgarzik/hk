@@ -24,10 +24,12 @@
 #![no_std]
 #![no_main]
 
+mod mem;
+
 use core::cell::UnsafeCell;
-use core::ffi::c_void;
 use core::panic::PanicInfo;
-use hk_syscall::{SigAction, Timespec};
+use core::{ptr, slice};
+use hk_syscall::{SigAction, Timespec, load};
 
 use hk_syscall::{
     _LINUX_CAPABILITY_VERSION_3, CapUserData, CapUserHeader, F_GETFD, PR_CAP_AMBIENT,
@@ -62,7 +64,10 @@ fn print_num(n: i64) {
     sys_write(1, &digit);
 }
 
-/// Process entry: pass the initial stack pointer (argc, argv...) on
+/// The program's entry point
+///
+/// # Safety
+/// Only the kernel starts it, with the initial stack.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
@@ -80,6 +85,10 @@ pub unsafe extern "C" fn _start() -> ! {
     )
 }
 
+/// The program's entry point
+///
+/// # Safety
+/// Only the kernel starts it, with the initial stack.
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
@@ -118,20 +127,66 @@ pub unsafe extern "C" fn _start() -> ! {
     )
 }
 
-/// argv[1] as bytes (without NUL), if present
-fn arg1(sp: *const u64) -> &'static [u8] {
-    unsafe {
-        if *sp < 2 {
-            return b"";
+/// The vectors the kernel put on the initial stack (Linux
+/// create_elf_tables): argc, argv and NULL, envp and NULL, auxv
+#[derive(Clone, Copy)]
+struct Start {
+    /// The initial stack pointer
+    sp: u64,
+    argv: &'static [u64],
+    /// Keys and values, without the final AT_NULL
+    auxv: &'static [[u64; 2]],
+}
+
+impl Start {
+    /// # Safety
+    /// `sp` is the stack pointer this program was started with, and nothing
+    /// has written what is above it.
+    unsafe fn new(sp: *const u64) -> Self {
+        // SAFETY: the caller's: argc is there
+        let argc = unsafe { sp.read() } as usize;
+        // SAFETY: as above: `argc` pointers follow
+        let argv = unsafe { slice::from_raw_parts(sp.add(1), argc) };
+        let mut p = sp.wrapping_add(1 + argc + 1);
+        // SAFETY: envp, whose NULL has not been passed yet
+        while unsafe { p.read() } != 0 {
+            p = p.wrapping_add(1);
         }
-        let p = *sp.add(2) as *const u8;
-        // volatile: a plain loop becomes a strlen call (no libc here)
+        let aux = p.wrapping_add(1).cast::<[u64; 2]>();
         let mut n = 0;
-        while n < 64 && core::ptr::read_volatile(p.add(n)) != 0 {
+        // SAFETY: auxv, whose AT_NULL has not been passed yet
+        while unsafe { aux.add(n).read() }[0] != 0 {
             n += 1;
         }
-        core::slice::from_raw_parts(p, n)
+        // SAFETY: the entries just read
+        let auxv = unsafe { slice::from_raw_parts(aux, n) };
+        Self {
+            sp: sp as u64,
+            argv,
+            auxv,
+        }
     }
+
+    /// argv[1], if present
+    fn arg1(&self) -> &'static [u8] {
+        let Some(&p) = self.argv.get(1) else {
+            return b"";
+        };
+        let n = (0..64).find(|&i| byte(p + i) == 0).unwrap_or(64);
+        // SAFETY: `n` bytes of the string were just read; nothing writes it
+        unsafe { slice::from_raw_parts(ptr::with_exposed_provenance(p as usize), n as usize) }
+    }
+
+    /// Value of auxv entry `key`, if present
+    fn aux(&self, key: u64) -> Option<u64> {
+        self.auxv.iter().find(|e| e[0] == key).map(|e| e[1])
+    }
+}
+
+/// The byte at `p`; a signal if it cannot be read
+fn byte(p: u64) -> u8 {
+    let off = p % 8;
+    (load(p - off) >> (8 * off)) as u8
 }
 
 /// fdcheck mode: fd 10 must be gone after exec, fd 11 must remain
@@ -148,34 +203,14 @@ fn fdcheck() -> ! {
 
 /// NUL-terminated string at `p` equals `want`
 fn cstr_is(p: u64, want: &[u8]) -> bool {
-    if p == 0 {
-        return false;
-    }
-    let p = p as *const u8;
-    for (i, &c) in want.iter().chain(&[0]).enumerate() {
-        if unsafe { core::ptr::read_volatile(p.add(i)) } != c {
-            return false;
-        }
-    }
-    true
-}
-
-/// Value of auxv entry `key`, if present
-fn aux(auxv: *const u64, key: u64) -> Option<u64> {
-    let mut p = auxv;
-    unsafe {
-        while *p != 0 {
-            if *p == key {
-                return Some(*p.add(1));
-            }
-            p = p.add(2);
-        }
-    }
-    None
+    p != 0
+        && (p..)
+            .zip(want.iter().chain(&[0]))
+            .all(|(p, &c)| byte(p) == c)
 }
 
 /// auxv mode: check the initial process stack (Linux create_elf_tables)
-fn auxv_check(sp: *const u64) -> ! {
+fn auxv_check(start: &Start) -> ! {
     const AT_PHDR: u64 = 3;
     const AT_PHENT: u64 = 4;
     const AT_PHNUM: u64 = 5;
@@ -199,17 +234,10 @@ fn auxv_check(sp: *const u64) -> ! {
     const PLATFORM: &[u8] = b"aarch64";
 
     // The ABI's initial stack pointer is 16-byte aligned
-    if sp as u64 % 16 != 0 {
+    if !start.sp.is_multiple_of(16) {
         sys_exit(10);
     }
-    let argc = unsafe { *sp } as usize;
-    let envp = unsafe { sp.add(1 + argc + 1) };
-    let mut p = envp;
-    while unsafe { *p } != 0 {
-        p = unsafe { p.add(1) };
-    }
-    let auxv = unsafe { p.add(1) };
-    let get = |k| aux(auxv, k).unwrap_or(u64::MAX);
+    let get = |k| auxv_value(start, k);
     if get(AT_PAGESZ) != 4096 {
         sys_exit(11);
     }
@@ -221,15 +249,13 @@ fn auxv_check(sp: *const u64) -> ! {
     }
     // AT_PHDR points at this program's headers: one of them is PT_LOAD
     let phdr = get(AT_PHDR);
-    let has_load = phdr != u64::MAX
-        && (0..get(AT_PHNUM))
-            .any(|i| unsafe { core::ptr::read_volatile((phdr + i * 56) as *const u32) == PT_LOAD });
+    let has_load =
+        phdr != u64::MAX && (0..get(AT_PHNUM)).any(|i| load(phdr + i * 56) as u32 == PT_LOAD);
     if !has_load {
         sys_exit(14);
     }
     let r = get(AT_RANDOM);
-    let bytes = unsafe { core::ptr::read_unaligned(r as *const u128) };
-    if r == u64::MAX || bytes == 0 {
+    if r == u64::MAX || load(r) | load(r + 8) == 0 {
         sys_exit(15);
     }
     let ids = [
@@ -247,13 +273,13 @@ fn auxv_check(sp: *const u64) -> ! {
     if !cstr_is(get(AT_PLATFORM), PLATFORM) {
         sys_exit(18);
     }
-    if aux(auxv, AT_HWCAP).is_none() {
+    if start.aux(AT_HWCAP).is_none() {
         sys_exit(19);
     }
     // Both arches report AT_HWCAP2 (possibly 0) and the minimum signal
     // stack: frame plus FPU state (varies with the XSAVE features the
     // kernel enables: about 1.7KB with AVX), at most 64KB
-    if aux(auxv, AT_HWCAP2).is_none() {
+    if start.aux(AT_HWCAP2).is_none() {
         sys_exit(20);
     }
     if !(1024..=65536).contains(&get(AT_MINSIGSTKSZ)) {
@@ -263,20 +289,15 @@ fn auxv_check(sp: *const u64) -> ! {
 }
 
 /// Value of auxv `key` on the initial stack (see `auxv_check`)
-fn auxv_value(sp: *const u64, key: u64) -> u64 {
-    let argc = unsafe { *sp } as usize;
-    let mut p = unsafe { sp.add(1 + argc + 1) };
-    while unsafe { *p } != 0 {
-        p = unsafe { p.add(1) };
-    }
-    aux(unsafe { p.add(1) }, key).unwrap_or(u64::MAX)
+fn auxv_value(start: &Start, key: u64) -> u64 {
+    start.aux(key).unwrap_or(u64::MAX)
 }
 
 /// set-id modes: check res ids, auxv (AT_UID/AT_EUID/AT_GID/AT_EGID,
 /// AT_SECURE), dumpability and capabilities; exit 0, else 1..=7 for the
 /// failed group
 fn id_check(
-    sp: *const u64,
+    start: &Start,
     want_u: [u32; 3],
     want_g: [u32; 3],
     secure: u64,
@@ -300,11 +321,11 @@ fn id_check(
     if g != want_g {
         sys_exit(2);
     }
-    if auxv_value(sp, AT_SECURE) != secure
-        || auxv_value(sp, AT_UID) != u64::from(want_u[0])
-        || auxv_value(sp, AT_EUID) != u64::from(want_u[1])
-        || auxv_value(sp, AT_GID) != u64::from(want_g[0])
-        || auxv_value(sp, AT_EGID) != u64::from(want_g[1])
+    if auxv_value(start, AT_SECURE) != secure
+        || auxv_value(start, AT_UID) != u64::from(want_u[0])
+        || auxv_value(start, AT_EUID) != u64::from(want_u[1])
+        || auxv_value(start, AT_GID) != u64::from(want_g[0])
+        || auxv_value(start, AT_EGID) != u64::from(want_g[1])
     {
         sys_exit(3);
     }
@@ -330,7 +351,7 @@ fn id_check(
 /// Setuid-root exec hardening check: personality PER_CLEAR_ON_SETID
 /// cleared, RLIMIT_STACK clamped to 8 MiB, pdeath_signal cleared,
 /// PR_GET_KEEPCAPS cleared, plus standard idroot invariants
-fn id_hardened_check(sp: *const u64) -> ! {
+fn id_hardened_check(start: &Start) -> ! {
     const RLIMIT_STACK: u32 = 3;
     const STK_LIM: u64 = 8 << 20;
     const PER_CLEAR_ON_SETID: u32 = 0x0040_0000 | 0x0004_0000 | 0x0020_0000 | 0x0010_0000;
@@ -350,7 +371,7 @@ fn id_hardened_check(sp: *const u64) -> ! {
     if sys_prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) != 0 {
         sys_exit(13);
     }
-    id_check(sp, [1000, 0, 0], [1000, 1000, 1000], 1, 0, true);
+    id_check(start, [1000, 0, 0], [1000, 1000, 1000], 1, 0, true);
 }
 
 /// Plain exec with no_new_privs as root after dropping CAP_SYS_ADMIN:
@@ -372,21 +393,21 @@ fn id_root_nnp_check() -> ! {
 }
 
 /// Plain exec verifying PR_GET_KEEPCAPS was cleared
-fn id_keepcaps_check(sp: *const u64) -> ! {
+fn id_keepcaps_check(start: &Start) -> ! {
     if sys_prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) != 0 {
         sys_exit(13);
     }
-    id_check(sp, [1000, 1000, 1000], [1000, 1000, 1000], 0, 1, false);
+    id_check(start, [1000, 1000, 1000], [1000, 1000, 1000], 0, 1, false);
 }
 
 /// Ambient capability exec check: non-root uid 1000 with CAP_NET_RAW
 /// (bit 13) preserved in effective, permitted, inheritable and ambient
-fn cap_amb_check(sp: *const u64) -> ! {
+fn cap_amb_check(start: &Start) -> ! {
     const AT_SECURE: u64 = 23;
     const PR_CAP_AMBIENT_IS_SET: u64 = 1;
     const CAP_NET_RAW: u64 = 13;
     const MASK: u32 = 1 << 13;
-    if auxv_value(sp, AT_SECURE) != 0 {
+    if auxv_value(start, AT_SECURE) != 0 {
         sys_exit(1);
     }
     let mut hdr = CapUserHeader {
@@ -435,7 +456,7 @@ fn cap_noroot_check() -> ! {
 
 /// File-capability exec check: checks uid/euid, AT_SECURE=1, dumpable=0,
 /// and exact effective/permitted low capability masks
-fn fcap_check(sp: *const u64, want_euid: u32, want_eff: u32, want_perm: u32) -> ! {
+fn fcap_check(start: &Start, want_euid: u32, want_eff: u32, want_perm: u32) -> ! {
     const AT_SECURE: u64 = 23;
     let mut u = [0u32; 3];
     let [ur, ue, us] = &mut u;
@@ -445,7 +466,7 @@ fn fcap_check(sp: *const u64, want_euid: u32, want_eff: u32, want_perm: u32) -> 
     if u != [1000, want_euid, want_euid] {
         sys_exit(2);
     }
-    if auxv_value(sp, AT_SECURE) != 1 {
+    if auxv_value(start, AT_SECURE) != 1 {
         sys_exit(3);
     }
     if sys_prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0 {
@@ -500,8 +521,8 @@ fn cap_bsetdrop_check() -> ! {
 /// (Linux setup_arg_pages): a page 64KB below the initial stack pointer
 /// (inside Linux's 128KB stack_expand) is not resident until touched;
 /// touching 2MB below it grows the stack
-fn stack_check(sp: *const u64) -> ! {
-    let probe = (sp as u64 & !4095) - 64 * 1024;
+fn stack_check(start: &Start) -> ! {
+    let probe = (start.sp & !4095) - 64 * 1024;
     let mut vec = [0u8; 1];
     if hk_syscall::sys_mincore(probe, 4096, &mut vec) != 0 {
         sys_exit(1);
@@ -509,11 +530,14 @@ fn stack_check(sp: *const u64) -> ! {
     if vec[0] & 1 != 0 {
         sys_exit(2);
     }
-    let mut a = sp as u64 & !4095;
+    let mut a = start.sp & !4095;
     let low = a - 2 * 1024 * 1024;
     while a > low {
         a -= 4096;
-        unsafe { core::ptr::write_volatile(a as *mut u8, 1) };
+        let p = ptr::with_exposed_provenance_mut::<u8>(a as usize);
+        // SAFETY: the stack grows down to it, and it is more than a page
+        // below what this function and its callers have on the stack
+        unsafe { p.write_volatile(1) };
     }
     if hk_syscall::sys_mincore(probe, 4096, &mut vec) != 0 || vec[0] & 1 == 0 {
         sys_exit(3);
@@ -546,13 +570,7 @@ fn stackvma_check() -> ! {
         sys_exit(2);
     }
     for line in buf[..n].split(|&c| c == b'\n') {
-        // byte loop: a slice compare becomes a bcmp call (no libc here)
-        let tag = b"[stack]";
-        let stack = line.len() >= tag.len()
-            && (0..tag.len()).all(|i| unsafe {
-                core::ptr::read_volatile(&line[line.len() - tag.len() + i])
-            } == tag[i]);
-        if !stack {
+        if !line.ends_with(b"[stack]") {
             continue;
         }
         let mut v = [0u64; 2];
@@ -575,9 +593,7 @@ fn exe_check() -> ! {
     let mut buf = [0u8; 64];
     let n = sys_readlink(c"/proc/self/exe", &mut buf);
     let want = b"/bin/boot_tester2";
-    // byte loop: a slice compare becomes a bcmp call (no libc here)
-    let ok = n == want.len() as i64
-        && (0..want.len()).all(|i| unsafe { core::ptr::read_volatile(&buf[i]) } == want[i]);
+    let ok = n == want.len() as i64 && buf.starts_with(want);
     sys_exit(if ok { 0 } else { 1 });
 }
 
@@ -696,32 +712,35 @@ fn fpzero() -> ! {
 extern "C" fn rust_start(sp: *const u64) -> ! {
     // An exec with no arguments still passes argv[0] "" (Linux
     // do_execveat_common)
-    if unsafe { *sp } == 0 {
+    // SAFETY: `_start` passes the initial stack pointer, and this is the
+    // first use of it
+    let start = &unsafe { Start::new(sp) };
+    if start.argv.is_empty() {
         sys_exit(7);
     }
-    match arg1(sp) {
+    match start.arg1() {
         b"fdcheck" => fdcheck(),
-        b"auxv" => auxv_check(sp),
-        b"stack" => stack_check(sp),
+        b"auxv" => auxv_check(start),
+        b"stack" => stack_check(start),
         b"stackvma" => stackvma_check(),
         b"exe" => exe_check(),
         b"comm" => comm_check(),
         b"dumpable" => sys_exit(sys_prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) as u64),
-        b"idroot" => id_check(sp, [1000, 0, 0], [1000, 1000, 1000], 1, 0, true),
-        b"idboth" => id_check(sp, [1000, 0, 0], [1000, 1234, 1234], 1, 0, true),
-        b"idgroup" => id_check(sp, [1000, 1000, 1000], [1000, 1234, 1234], 1, 0, false),
-        b"idplain" => id_check(sp, [1000, 1000, 1000], [1000, 1000, 1000], 0, 1, false),
-        b"idnonroot" => id_check(sp, [1000, 2000, 2000], [1000, 1000, 1000], 1, 0, false),
-        b"iddowngraded" => id_check(sp, [1000, 1000, 1000], [1000, 1000, 1000], 1, 1, false),
-        b"idhardened" => id_hardened_check(sp),
+        b"idroot" => id_check(start, [1000, 0, 0], [1000, 1000, 1000], 1, 0, true),
+        b"idboth" => id_check(start, [1000, 0, 0], [1000, 1234, 1234], 1, 0, true),
+        b"idgroup" => id_check(start, [1000, 1000, 1000], [1000, 1234, 1234], 1, 0, false),
+        b"idplain" => id_check(start, [1000, 1000, 1000], [1000, 1000, 1000], 0, 1, false),
+        b"idnonroot" => id_check(start, [1000, 2000, 2000], [1000, 1000, 1000], 1, 0, false),
+        b"iddowngraded" => id_check(start, [1000, 1000, 1000], [1000, 1000, 1000], 1, 1, false),
+        b"idhardened" => id_hardened_check(start),
         b"idrootnnp" => id_root_nnp_check(),
-        b"idkeepcaps" => id_keepcaps_check(sp),
-        b"capamb" => cap_amb_check(sp),
+        b"idkeepcaps" => id_keepcaps_check(start),
+        b"capamb" => cap_amb_check(start),
         b"capnoroot" => cap_noroot_check(),
         b"capbsetdrop" => cap_bsetdrop_check(),
-        b"fcap_eff" => fcap_check(sp, 1000, 1 << 13, 1 << 13),
-        b"fcap_perm" => fcap_check(sp, 1000, 0, 1 << 13),
-        b"fcap_suid_mix" => fcap_check(sp, 0, 1 << 13, 1 << 13),
+        b"fcap_eff" => fcap_check(start, 1000, 1 << 13, 1 << 13),
+        b"fcap_perm" => fcap_check(start, 1000, 0, 1 << 13),
+        b"fcap_suid_mix" => fcap_check(start, 0, 1 << 13, 1 << 13),
         b"ids" => {
             // getpid and gettid, to fd 3 (exec from a thread: both are
             // the old leader's pid)
@@ -762,35 +781,7 @@ extern "C" fn rust_start(sp: *const u64) -> ! {
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
+fn panic(_info: &PanicInfo<'_>) -> ! {
     println(b"PANIC in boot_tester2!");
     sys_exit(1);
-}
-
-// Compiler intrinsics required for no_std
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memset(dest: *mut c_void, c: i32, n: usize) -> *mut c_void {
-    let d = dest as *mut u8;
-    unsafe {
-        let mut i = 0;
-        while i < n {
-            *d.add(i) = c as u8;
-            i += 1;
-        }
-    }
-    dest
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memcpy(dest: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
-    let d = dest as *mut u8;
-    let s = src as *const u8;
-    unsafe {
-        let mut i = 0;
-        while i < n {
-            *d.add(i) = *s.add(i);
-            i += 1;
-        }
-    }
-    dest
 }

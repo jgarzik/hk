@@ -144,7 +144,7 @@ fn remount_ro_race() -> i64 {
     }
     let mut ws = 0;
     sys_wait4(pid, Some(&mut ws), 0, None);
-    let bad = sh[1].load(Ordering::Relaxed) as i64;
+    let bad = i64::from(sh[1].load(Ordering::Relaxed));
     vm.munmap(p as u64, 4096);
     sys_close(keep as u64);
     sys_unlink(c"/tmp/rmro/keep");

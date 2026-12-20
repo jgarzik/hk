@@ -127,30 +127,28 @@ fn test_xattr_name_range() {
     if m > 0 {
         let base = m as usize;
         vm.munmap(base as u64 + 4096, 4096);
-        // SAFETY: the first page is mapped read-write and only this
-        // function uses it
-        let page = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, 4096) };
-        page.fill(b'a');
-        page[..5].copy_from_slice(b"user.");
+        let page = base as u64;
+        vm.fill(page, 4096, b'a');
+        vm.write(page, b"user.");
         // Not every name here is a string: the wrapper cannot take them
-        let set = |name: *const u8| {
+        let set = |name: u64| {
             let (path, value) = (path.as_ptr() as u64, b"v".as_ptr() as u64);
             // SAFETY: setxattr only reads, and the kernel checks the name
-            unsafe { syscall6(SYS_SETXATTR, path, name as u64, value, 1, 0, 0) }
+            unsafe { syscall6(SYS_SETXATTR, path, name, value, 1, 0, 0) }
         };
         // 256 bytes and a NUL
-        page[256] = 0;
-        t.eq(b"256+nul", set(page.as_ptr()), ERANGE);
+        vm.write(page + 256, &[0]);
+        t.eq(b"256+nul", set(page), ERANGE);
         // 255 bytes and a NUL: the longest name
-        page[255] = 0;
-        t.eq(b"255", set(page.as_ptr()), 0);
-        t.eq(b"empty", set(b"\0".as_ptr()), ERANGE);
+        vm.write(page + 255, &[0]);
+        t.eq(b"255", set(page), 0);
+        t.eq(b"empty", set(c"".as_ptr() as u64), ERANGE);
         // 256 unterminated bytes up to the unmapped page
-        page[4096 - 256..4096 - 251].copy_from_slice(b"user.");
-        t.eq(b"256 at end", set(page[4096 - 256..].as_ptr()), ERANGE);
+        vm.write(page + 4096 - 256, b"user.");
+        t.eq(b"256 at end", set(page + 4096 - 256), ERANGE);
         // 100 unterminated bytes up to the unmapped page
-        page[4096 - 100..4096 - 95].copy_from_slice(b"user.");
-        t.eq(b"100 at end", set(page[4096 - 100..].as_ptr()), EFAULT);
+        vm.write(page + 4096 - 100, b"user.");
+        t.eq(b"100 at end", set(page + 4096 - 100), EFAULT);
         vm.munmap(base as u64, 4096);
     }
     if fd >= 0 {
@@ -181,7 +179,7 @@ fn test_xattr_space() {
     let val = vm.mmap(0, VAL as u64, 3, 0x22, -1, 0);
     // SAFETY: that mapping, or a kernel address if it failed (refused)
     let value = unsafe { Span::new(val as *mut u8, VAL) };
-    let name = |i: usize| -> Path { Path::new().add(b"user.sp").add(Padded(i as u32, 4)) };
+    let name = |i: usize| -> Path { Path::new().with(b"user.sp").with(Padded(i as u32, 4)) };
     let (mut made, mut last) = (0, 0);
     while made < MAX && mounted == 0 && fd >= 0 && val > 0 {
         last = sys_fsetxattr(fd, &name(made), value, 0);

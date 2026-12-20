@@ -274,13 +274,13 @@ fn big_req(nl: &mut Nl, head: &mut Req, ty: u16, n: u32, rec: &dyn Fn(u32) -> [u
     let alen = 4 + 8 * n as usize;
     buf[at..at + 2].copy_from_slice(&(alen as u16).to_ne_bytes());
     buf[at + 2..at + 4].copy_from_slice(&ty.to_ne_bytes());
-    for (i, r) in (0..n).zip(buf[at + 4..].chunks_exact_mut(8)) {
+    for (i, r) in (0..n).zip(buf[at + 4..].as_chunks_mut::<8>().0) {
         r.copy_from_slice(&rec(i));
     }
     let len = at + alen;
     buf[..4].copy_from_slice(&(len as u32).to_ne_bytes());
     let k = nladdr(0, 0);
-    sys_sendto(nl.fd, &buf[..len as usize], 0, &k);
+    sys_sendto(nl.fd, &buf[..len], 0, &k);
     nl.wait_ack(1).into()
 }
 

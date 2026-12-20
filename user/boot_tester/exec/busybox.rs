@@ -218,7 +218,7 @@ fn report(name: &[u8], pass: bool, r: &Run) {
         println(b":OK");
         return;
     }
-    fail_num(b":FAIL status=", r.status as i64);
+    fail_num(b":FAIL status=", i64::from(r.status));
     print(b"  output: ");
     println(r.output());
 }

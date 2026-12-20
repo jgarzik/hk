@@ -75,7 +75,7 @@ const LINKS: [(&[u8], &[u8]); 8] = [
 
 /// st_dev and st_ino of /proc/<pid>/ns/<name>, (0, 0) on error
 fn ns_id(pid: i64, name: &[u8]) -> (u64, u64) {
-    let p = pid_path(b"/proc/", pid, b"/ns/").add(name);
+    let p = pid_path(b"/proc/", pid, b"/ns/").with(name);
     stat(&p).map_or((0, 0), |s| (s.st_dev, s.st_ino))
 }
 
@@ -84,7 +84,7 @@ fn inode_child() -> u8 {
     let mut dev = 0;
     for (k, (name, real)) in LINKS.iter().enumerate() {
         let step = 10 * (k as u8 + 1);
-        let p: Path = Path::new().add(b"/proc/self/ns/").add(*name);
+        let p: Path = Path::new().with(b"/proc/self/ns/").with(*name);
         let p = &*p;
         let inum = ns_link(p, real);
         let Some(st) = stat(p) else { return step };
@@ -557,7 +557,7 @@ fn xlate_child() -> u8 {
 /// /proc/self/mountinfo names a mount's root "<ty>:[<inum>]" (Linux
 /// nsfs_show_path), anywhere in the file however long it is
 fn mountinfo_has(ty: &[u8], inum: u64) -> bool {
-    let needle = Path::<64>::new().add(ty).add(b":[").add(inum).add(b"]");
+    let needle = Path::<64>::new().with(ty).with(b":[").with(inum).with(b"]");
     let needle = needle.bytes();
     let fd = sys_open(c"/proc/self/mountinfo", O_RDONLY, 0);
     if fd < 0 {

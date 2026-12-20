@@ -57,7 +57,7 @@ const LEN: usize = 11 + 2 * DEPTH + 1;
 /// /tmp/dr/p/a/d/.../d (`p`) or /tmp/dr/q/b/d/.../d
 fn chain(p: bool) -> Path<LEN> {
     let top = if p { b"/tmp/dr/p/a" } else { b"/tmp/dr/q/b" };
-    (0..DEPTH).fold(Path::new().add(top), |c, _| c.add(b"/d"))
+    (0..DEPTH).fold(Path::new().with(top), |c, _| c.with(b"/d"))
 }
 
 pub fn run_tests() {
@@ -76,9 +76,9 @@ pub fn run_tests() {
         race(&mut t);
     }
     // Bottom up, from whichever name the top has now
-    let top: Path<LEN> = Path::new().add(b"/tmp/dr/p/a");
+    let top: Path<LEN> = Path::new().with(b"/tmp/dr/p/a");
     for depth in (1..=DEPTH).rev() {
-        sys_rmdir(&(0..depth).fold(top, |p, _| p.add(b"/d")));
+        sys_rmdir(&(0..depth).fold(top, |p, _| p.with(b"/d")));
     }
     for d in [c"/tmp/dr/p/a", c"/tmp/dr/p", c"/tmp/dr/q", c"/tmp/dr"] {
         sys_rmdir(d);

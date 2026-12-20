@@ -163,19 +163,19 @@ pub fn get_link_by_name(nl: &mut Nl, name_nul: &[u8]) -> Result<LinkQuery, i32> 
                     .and_then(|b| b.first().copied())
                     .unwrap_or(0);
                 let mut mac = [0u8; 6];
-                if let Some(a) = m.attr(16, IFLA_ADDRESS) {
-                    if a.len() >= 6 {
-                        mac.copy_from_slice(&a[..6]);
-                    }
+                if let Some(a) = m.attr(16, IFLA_ADDRESS)
+                    && a.len() >= 6
+                {
+                    mac.copy_from_slice(&a[..6]);
                 }
                 let mut kind = [0u8; 16];
                 let mut kind_len = 0;
-                if let Some(li) = m.attr(16, IFLA_LINKINFO) {
-                    if let Some(k) = find_nested_attr(li, IFLA_INFO_KIND) {
-                        let l = k.iter().position(|&c| c == 0).unwrap_or(k.len()).min(16);
-                        kind[..l].copy_from_slice(&k[..l]);
-                        kind_len = l;
-                    }
+                if let Some(li) = m.attr(16, IFLA_LINKINFO)
+                    && let Some(k) = find_nested_attr(li, IFLA_INFO_KIND)
+                {
+                    let l = k.iter().position(|&c| c == 0).unwrap_or(k.len()).min(16);
+                    kind[..l].copy_from_slice(&k[..l]);
+                    kind_len = l;
                 }
                 out = Some(LinkQuery {
                     ifindex,
@@ -239,7 +239,7 @@ fn read_sysfs_u32(path_nul: &CStr) -> Option<u32> {
     let mut any = false;
     for &b in &buf[..n as usize] {
         if b.is_ascii_digit() {
-            val = val * 10 + (b - b'0') as u32;
+            val = val * 10 + u32::from(b - b'0');
             any = true;
         } else {
             break;
@@ -297,8 +297,8 @@ fn test_dummy(name: &'static [u8]) -> bool {
     // Verify RTM_GETLINK attributes.
     match get_link_by_name(&mut nl, b"dummy0\0") {
         Ok(q) => {
-            t.ok(b"ifindex > 1", q.ifindex > 1, q.ifindex as i64);
-            t.eq(b"mtu 9000", q.mtu as i64, 9000);
+            t.ok(b"ifindex > 1", q.ifindex > 1, i64::from(q.ifindex));
+            t.eq(b"mtu 9000", i64::from(q.mtu), 9000);
             t.ok(b"mac match", q.mac == mac, 0);
             t.ok(
                 b"kind dummy",
@@ -308,7 +308,7 @@ fn test_dummy(name: &'static [u8]) -> bool {
             t.ok(
                 b"flags noarp|bcast",
                 (q.flags & (IFF_NOARP | IFF_BROADCAST)) == (IFF_NOARP | IFF_BROADCAST),
-                q.flags as i64,
+                i64::from(q.flags),
             );
             t.eq(b"up", set_link_up(&mut nl, q.ifindex, true), 0);
             if let Ok(q2) = get_link_by_name(&mut nl, b"dummy0\0") {
@@ -316,7 +316,7 @@ fn test_dummy(name: &'static [u8]) -> bool {
                     b"up flags",
                     (q2.flags & (IFF_UP | IFF_RUNNING | IFF_LOWER_UP))
                         == (IFF_UP | IFF_RUNNING | IFF_LOWER_UP),
-                    q2.flags as i64,
+                    i64::from(q2.flags),
                 );
             } else {
                 t.ok(b"get up", false, 0);
@@ -332,7 +332,7 @@ fn test_dummy(name: &'static [u8]) -> bool {
             );
         }
         Err(e) => {
-            t.ok(b"get dummy0", false, e as i64);
+            t.ok(b"get dummy0", false, i64::from(e));
         }
     }
 
@@ -399,8 +399,16 @@ fn test_veth_basic(name: &'static [u8]) -> bool {
             &q1.kind[..q1.kind_len] == b"veth",
             q1.kind_len as i64,
         );
-        t.eq(b"iflink0 == idx1", q0.iflink as i64, q1.ifindex as i64);
-        t.eq(b"iflink1 == idx0", q1.iflink as i64, q0.ifindex as i64);
+        t.eq(
+            b"iflink0 == idx1",
+            i64::from(q0.iflink),
+            i64::from(q1.ifindex),
+        );
+        t.eq(
+            b"iflink1 == idx0",
+            i64::from(q1.iflink),
+            i64::from(q0.ifindex),
+        );
 
         // Carrier starts off when only one end is UP, turns on when both are UP.
         t.eq(b"up0", set_link_up(&mut nl, q0.ifindex, true), 0);
@@ -408,7 +416,7 @@ fn test_veth_basic(name: &'static [u8]) -> bool {
             t.ok(
                 b"veth0 no carrier yet",
                 (a.flags & IFF_LOWER_UP) == 0,
-                a.flags as i64,
+                i64::from(a.flags),
             );
         }
         // Linkwatch sets the operational state, some time after.
@@ -421,13 +429,13 @@ fn test_veth_basic(name: &'static [u8]) -> bool {
                 b"veth0 carrier on",
                 (a.flags & (IFF_UP | IFF_LOWER_UP | IFF_RUNNING))
                     == (IFF_UP | IFF_LOWER_UP | IFF_RUNNING),
-                a.flags as i64,
+                i64::from(a.flags),
             );
             t.ok(
                 b"veth1 carrier on",
                 (b.flags & (IFF_UP | IFF_LOWER_UP | IFF_RUNNING))
                     == (IFF_UP | IFF_LOWER_UP | IFF_RUNNING),
-                b.flags as i64,
+                i64::from(b.flags),
             );
         }
         // Bringing veth1 down drops carrier on veth0 too.
@@ -436,7 +444,7 @@ fn test_veth_basic(name: &'static [u8]) -> bool {
             t.ok(
                 b"veth0 carrier off",
                 (a.flags & IFF_LOWER_UP) == 0,
-                a.flags as i64,
+                i64::from(a.flags),
             );
         }
 
@@ -607,7 +615,7 @@ fn test_veth_xfer(name: &'static [u8]) -> bool {
         let _ = sys_write(p_done[1] as u64, b"D");
         let mut st = 0i32;
         let _ = sys_wait4(pid, Some(&mut st), 0, None);
-        t.eq(b"child exit", st as i64, 0);
+        t.eq(b"child exit", i64::from(st), 0);
 
         // Wait up to 2s for async netns cleanup workqueue to delete vx0.
         let mut gone = false;
@@ -653,12 +661,12 @@ fn test_veth_sysfs() {
         t.eq(
             b"sysfs iflink0",
             read_sysfs_u32(c"/sys/class/net/vs0/iflink").map_or(-1, i64::from),
-            q1.ifindex as i64,
+            i64::from(q1.ifindex),
         );
         t.eq(
             b"sysfs iflink1",
             read_sysfs_u32(c"/sys/class/net/vs1/iflink").map_or(-1, i64::from),
-            q0.ifindex as i64,
+            i64::from(q0.ifindex),
         );
         t.eq(b"del", del_link_by_index(&mut nl, q0.ifindex), 0);
     } else {
@@ -685,7 +693,7 @@ fn rename_link_nl(nl: &mut Nl, idx: u32, new_name_nul: &[u8]) -> i64 {
 fn rename_link_ioctl(old_name: &[u8], new_name: &[u8]) -> i64 {
     let s = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
     if s < 0 {
-        return s as i64;
+        return i64::from(s);
     }
     let mut ifr = [0u8; 40];
     let on = old_name.len().min(15);
@@ -735,7 +743,11 @@ fn test_rename(name: &'static [u8]) -> bool {
         ENODEV,
     );
     if let Ok(q1) = get_link_by_name(&mut nl, b"dum_ren1\0") {
-        t.eq(b"same ifindex", q1.ifindex as i64, q0.ifindex as i64);
+        t.eq(
+            b"same ifindex",
+            i64::from(q1.ifindex),
+            i64::from(q0.ifindex),
+        );
     } else {
         t.ok(b"get1", false, 0);
     }
@@ -758,8 +770,12 @@ fn test_rename(name: &'static [u8]) -> bool {
         0,
     );
     if let Ok(q2) = get_link_by_name(&mut nl, b"dum_ren2\0") {
-        t.eq(b"up same ifindex", q2.ifindex as i64, q0.ifindex as i64);
-        t.ok(b"still up", (q2.flags & IFF_UP) != 0, q2.flags as i64);
+        t.eq(
+            b"up same ifindex",
+            i64::from(q2.ifindex),
+            i64::from(q0.ifindex),
+        );
+        t.ok(b"still up", (q2.flags & IFF_UP) != 0, i64::from(q2.flags));
     } else {
         t.ok(b"get2", false, 0);
     }
@@ -772,7 +788,11 @@ fn test_rename(name: &'static [u8]) -> bool {
         0,
     );
     if let Ok(q3) = get_link_by_name(&mut nl, b"dum_ren3\0") {
-        t.eq(b"ioctl same ifindex", q3.ifindex as i64, q0.ifindex as i64);
+        t.eq(
+            b"ioctl same ifindex",
+            i64::from(q3.ifindex),
+            i64::from(q0.ifindex),
+        );
     } else {
         t.ok(b"get3", false, 0);
     }
@@ -809,7 +829,7 @@ fn test_rename_sysfs_uevent() {
         return t.done();
     };
     let uev = sys_socket(AF_NETLINK, SOCK_DGRAM, NETLINK_KOBJECT_UEVENT) as i32;
-    t.ok(b"uev sock", uev >= 0, uev as i64);
+    t.ok(b"uev sock", uev >= 0, i64::from(uev));
     let mut sa = [0u8; 12];
     sa[0..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
     sa[8..12].copy_from_slice(&1u32.to_ne_bytes()); // group 1
@@ -820,7 +840,7 @@ fn test_rename_sysfs_uevent() {
         t.eq(
             b"sysfs old",
             read_sysfs_u32(c"/sys/class/net/dumsys0/ifindex").map_or(-1, i64::from),
-            q0.ifindex as i64,
+            i64::from(q0.ifindex),
         );
         // Drain any "add" uevents before renaming.
         let mut ubuf = [0u8; 2048];
@@ -839,7 +859,7 @@ fn test_rename_sysfs_uevent() {
         t.eq(
             b"sysfs new",
             read_sysfs_u32(c"/sys/class/net/dumsys1/ifindex").map_or(-1, i64::from),
-            q0.ifindex as i64,
+            i64::from(q0.ifindex),
         );
 
         let mut saw_move = false;
@@ -870,7 +890,7 @@ fn test_rename_sysfs_uevent() {
 }
 
 fn fmt_ns_path(pid: i64) -> Path {
-    Path::new().add(b"/proc/").add(pid).add(b"/ns/net")
+    Path::new().with(b"/proc/").with(pid).with(b"/ns/net")
 }
 
 /// Move an existing `veth` end into a child netns via `IFLA_NET_NS_FD` +
@@ -961,7 +981,7 @@ fn test_move_netns(name: &'static [u8]) -> bool {
         t.eq(b"create clash0", create_dummy_req(&mut nl, b"clash0\0"), 0);
 
         let nsfd = sys_open(&fmt_ns_path(pid), O_RDONLY, 0) as i32;
-        t.ok(b"open nsfd", nsfd >= 0, nsfd as i64);
+        t.ok(b"open nsfd", nsfd >= 0, i64::from(nsfd));
 
         if let (Ok(q0), Ok(q1), Ok(qd), Ok(qc)) = (
             get_link_by_name(&mut nl, b"mv0\0"),
@@ -1057,7 +1077,7 @@ fn test_move_netns(name: &'static [u8]) -> bool {
     let _ = sys_write(p_done[1] as u64, b"D");
     let mut st = 0i32;
     let _ = sys_wait4(pid, Some(&mut st), 0, None);
-    t.eq(b"child exit", st as i64, 0);
+    t.eq(b"child exit", i64::from(st), 0);
 
     for f in [
         p_ready[0], p_ready[1], p_moved[0], p_moved[1], p_srv[0], p_srv[1], p_done[0], p_done[1],
@@ -1103,11 +1123,15 @@ fn test_operstate(name: &'static [u8]) -> bool {
         t.ok(b"get", false, 0);
         return false;
     };
-    t.eq(b"down op0", q0.operstate as i64, IF_OPER_DOWN as i64);
+    t.eq(
+        b"down op0",
+        i64::from(q0.operstate),
+        i64::from(IF_OPER_DOWN),
+    );
     t.eq(
         b"default lm0",
-        q0.link_mode as i64,
-        IF_LINK_MODE_DEFAULT as i64,
+        i64::from(q0.link_mode),
+        i64::from(IF_LINK_MODE_DEFAULT),
     );
 
     // Put op0 in IF_LINK_MODE_DORMANT.
@@ -1117,8 +1141,8 @@ fn test_operstate(name: &'static [u8]) -> bool {
     if let Ok(q) = get_link_by_name(&mut nl, b"op0\0") {
         t.eq(
             b"lm0 == dormant",
-            q.link_mode as i64,
-            IF_LINK_MODE_DORMANT as i64,
+            i64::from(q.link_mode),
+            i64::from(IF_LINK_MODE_DORMANT),
         );
     }
 
@@ -1127,13 +1151,13 @@ fn test_operstate(name: &'static [u8]) -> bool {
     if let Some(q) = wait_operstate(&mut nl, b"op0\0", IF_OPER_LOWERLAYERDOWN) {
         t.eq(
             b"op0 lowerlayerdown",
-            q.operstate as i64,
-            IF_OPER_LOWERLAYERDOWN as i64,
+            i64::from(q.operstate),
+            i64::from(IF_OPER_LOWERLAYERDOWN),
         );
         t.ok(
             b"op0 not running",
             (q.flags & IFF_RUNNING) == 0,
-            q.flags as i64,
+            i64::from(q.flags),
         );
     } else {
         t.ok(b"wait lowerlayerdown", false, 0);
@@ -1142,22 +1166,30 @@ fn test_operstate(name: &'static [u8]) -> bool {
     // Bring op1 UP -> op1 becomes UP+RUNNING, op0 becomes DORMANT+!RUNNING.
     t.eq(b"up op1", set_link_up(&mut nl, q1.ifindex, true), 0);
     if let Some(q) = wait_operstate(&mut nl, b"op1\0", IF_OPER_UP) {
-        t.eq(b"op1 up", q.operstate as i64, IF_OPER_UP as i64);
-        t.ok(b"op1 running", (q.flags & IFF_RUNNING) != 0, q.flags as i64);
+        t.eq(b"op1 up", i64::from(q.operstate), i64::from(IF_OPER_UP));
+        t.ok(
+            b"op1 running",
+            (q.flags & IFF_RUNNING) != 0,
+            i64::from(q.flags),
+        );
     } else {
         t.ok(b"wait op1 up", false, 0);
     }
     if let Some(q) = wait_operstate(&mut nl, b"op0\0", IF_OPER_DORMANT) {
-        t.eq(b"op0 dormant", q.operstate as i64, IF_OPER_DORMANT as i64);
+        t.eq(
+            b"op0 dormant",
+            i64::from(q.operstate),
+            i64::from(IF_OPER_DORMANT),
+        );
         t.ok(
             b"op0 lower_up",
             (q.flags & IFF_LOWER_UP) != 0,
-            q.flags as i64,
+            i64::from(q.flags),
         );
         t.ok(
             b"op0 dormant !running",
             (q.flags & IFF_RUNNING) == 0,
-            q.flags as i64,
+            i64::from(q.flags),
         );
     } else {
         t.ok(b"wait op0 dormant", false, 0);
@@ -1168,11 +1200,15 @@ fn test_operstate(name: &'static [u8]) -> bool {
     r.attr(IFLA_OPERSTATE, &[IF_OPER_UP]);
     t.eq(b"set operstate up", i64::from(nl.ack(&mut r)), 0);
     if let Ok(q) = get_link_by_name(&mut nl, b"op0\0") {
-        t.eq(b"op0 promoted up", q.operstate as i64, IF_OPER_UP as i64);
+        t.eq(
+            b"op0 promoted up",
+            i64::from(q.operstate),
+            i64::from(IF_OPER_UP),
+        );
         t.ok(
             b"op0 now running",
             (q.flags & IFF_RUNNING) != 0,
-            q.flags as i64,
+            i64::from(q.flags),
         );
     }
 
@@ -1183,13 +1219,13 @@ fn test_operstate(name: &'static [u8]) -> bool {
     if let Ok(q) = get_link_by_name(&mut nl, b"op0\0") {
         t.eq(
             b"op0 back dormant",
-            q.operstate as i64,
-            IF_OPER_DORMANT as i64,
+            i64::from(q.operstate),
+            i64::from(IF_OPER_DORMANT),
         );
         t.ok(
             b"op0 running off",
             (q.flags & IFF_RUNNING) == 0,
-            q.flags as i64,
+            i64::from(q.flags),
         );
     }
 
@@ -1215,8 +1251,8 @@ fn test_operstate_sysfs() {
         if let Ok(qu) = get_link_by_name(&mut nl, b"dop0\0") {
             t.eq(
                 b"dummy up unknown",
-                qu.operstate as i64,
-                IF_OPER_UNKNOWN as i64,
+                i64::from(qu.operstate),
+                i64::from(IF_OPER_UNKNOWN),
             );
         }
         let mut r = Req::new(RTM_SETLINK, 0, &ifinfo(q.ifindex, 0, 0));

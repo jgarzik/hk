@@ -107,7 +107,7 @@ fn test_list_proc_dir() {
                 let reclen = reclen_lo | (reclen_hi << 8);
 
                 // Validate reclen
-                if reclen < 20 || reclen > 256 || offset + reclen > total {
+                if !(20..=256).contains(&reclen) || offset + reclen > total {
                     break;
                 }
 

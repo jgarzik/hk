@@ -88,5 +88,5 @@ fn execveat() {
         verdict_detail(b"GEN_EXECVEAT", false, pid);
         return;
     }
-    verdict_detail(b"GEN_EXECVEAT", st == 0, st as i64);
+    verdict_detail(b"GEN_EXECVEAT", st == 0, i64::from(st));
 }

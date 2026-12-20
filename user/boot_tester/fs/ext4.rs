@@ -248,7 +248,7 @@ fn test_links() -> R {
     check(b"stat_a", sys_stat(c"/tmp/ext4_ro/hard_a", &mut sa) == 0, 0)?;
     check(b"stat_b", sys_stat(c"/tmp/ext4_ro/hard_b", &mut sb) == 0, 0)?;
     check(b"hard_ino", sa.st_ino == sb.st_ino, sa.st_ino as i64)?;
-    check(b"hard_nlink", sa.st_nlink == 2, sa.st_nlink as i64)?;
+    check(b"hard_nlink", sa.st_nlink == 2, sa.nlink() as i64)?;
     Ok(())
 }
 
@@ -488,7 +488,7 @@ fn test_rw_dirs() -> R {
     check(
         b"nlink2",
         sys_stat(c"/tmp/ext4_ro/rwdir/hlink", &mut st) == 0 && st.st_nlink == 2,
-        st.st_nlink as i64,
+        st.nlink() as i64,
     )?;
     check(
         b"unlink_orig",
@@ -498,7 +498,7 @@ fn test_rw_dirs() -> R {
     check(
         b"nlink1",
         sys_stat(c"/tmp/ext4_ro/rwdir/hlink", &mut st) == 0 && st.st_nlink == 1,
-        st.st_nlink as i64,
+        st.nlink() as i64,
     )?;
 
     // Fast + slow symlinks + FIFO mknod
@@ -642,12 +642,12 @@ fn test_rw_orphan() -> R {
     check(
         b"orphan_ino_freed",
         s_after.f_ffree > s_before.f_ffree,
-        (s_after.f_ffree - s_before.f_ffree) as i64,
+        s_after.f_ffree - s_before.f_ffree,
     )?;
     check(
         b"orphan_blk_freed",
         s_after.f_bfree >= s_before.f_bfree + 4,
-        (s_after.f_bfree - s_before.f_bfree) as i64,
+        s_after.f_bfree - s_before.f_bfree,
     )?;
     Ok(())
 }
@@ -758,8 +758,8 @@ fn test_jbd2_replay() -> R {
         )?;
         let bs = 1024u64 << u32::from_le_bytes([sb[0x18], sb[0x19], sb[0x1a], sb[0x1b]]);
         let ipg = u32::from_le_bytes([sb[0x28], sb[0x29], sb[0x2a], sb[0x2b]]);
-        let inode_size = u16::from_le_bytes([sb[0x58], sb[0x59]]) as u64;
-        let desc_size = u16::from_le_bytes([sb[0xfe], sb[0xff]]) as u64;
+        let inode_size = u64::from(u16::from_le_bytes([sb[0x58], sb[0x59]]));
+        let desc_size = u64::from(u16::from_le_bytes([sb[0xfe], sb[0xff]]));
         check(
             b"sb_4k",
             bs == 4096 && inode_size >= 128 && desc_size >= 64,

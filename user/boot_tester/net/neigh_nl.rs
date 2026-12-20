@@ -78,7 +78,7 @@ pub struct Nd {
     pub proto: Option<u8>,
 }
 
-fn nd_of(m: &Msg) -> Nd {
+fn nd_of(m: &Msg<'_>) -> Nd {
     Nd {
         ty: m.ty,
         ifindex: m.u32_at(4),
@@ -93,7 +93,7 @@ fn nd_of(m: &Msg) -> Nd {
     }
 }
 
-fn is_neigh(m: &Msg, ip: [u8; 4]) -> bool {
+fn is_neigh(m: &Msg<'_>, ip: [u8; 4]) -> bool {
     matches!(m.ty, RTM_NEWNEIGH | RTM_DELNEIGH)
         && m.body.len() >= 12
         && m.body[0] == AF_INET

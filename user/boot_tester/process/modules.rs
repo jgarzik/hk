@@ -66,7 +66,7 @@ fn test_syscall_errors() -> R {
     let mut status: i32 = 0;
     let w = sys_wait4(pid, Some(&mut status), 0, None);
     check(b"wait4", w == pid, w)?;
-    check(b"unpriv_eperm", status == 0, status as i64)?;
+    check(b"unpriv_eperm", status == 0, i64::from(status))?;
 
     // /proc/sys/kernel/modprobe exists and is non-empty on both hk and Linux.
     let mut mp = [0u8; 256];
@@ -112,7 +112,7 @@ fn test_hk_ko_lifecycle() -> R {
         let ap = arch_pos.unwrap();
         let orig_a = img[ap];
         img[ap] ^= 0x01;
-        let r = sys_init_module(&img[..len as usize], c"");
+        let r = sys_init_module(&img[..len], c"");
         img[ap] = orig_a;
         check(b"bad_vermagic_enoexec", r == -ENOEXEC, r)?;
     } else {
@@ -125,7 +125,7 @@ fn test_hk_ko_lifecycle() -> R {
         check(b"crc_off", pos >= 8, pos as i64)?;
         let crc_off = pos - 8;
         img[crc_off] ^= 0xff;
-        let r = sys_init_module(&img[..len as usize], c"");
+        let r = sys_init_module(&img[..len], c"");
         img[crc_off] ^= 0xff;
         check(b"bad_crc_enoexec", r == -ENOEXEC, r)?;
     } else {
@@ -182,7 +182,7 @@ fn test_hk_ko_lifecycle() -> R {
     check(b"unload_dep", r == 0, r)?;
 
     // 7. Reload dep via init_module(2) from memory buffer and unload again.
-    let r = sys_init_module(&img[..len as usize], c"");
+    let r = sys_init_module(&img[..len], c"");
     check(b"reload_init_module", r == 0, r)?;
     let r = sys_delete_module(c"hk_modtest_dep", 0);
     check(b"unload_reloaded", r == 0, r)?;

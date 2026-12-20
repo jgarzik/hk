@@ -51,7 +51,7 @@ pub fn run_tests() {
 
 /// /proc/self/fd/<fd>
 fn fd_path(fd: i64) -> Path {
-    Path::new().add(b"/proc/self/fd/").add(fd)
+    Path::new().with(b"/proc/self/fd/").with(fd)
 }
 
 fn mode(fd: i64) -> i64 {
@@ -97,7 +97,7 @@ fn create() {
     let both = MFD_EXEC | MFD_NOEXEC_SEAL;
     t.eq(b"exec+noexec", sys_memfd_create(c"x", both), EINVAL);
     t.eq(b"bad flag", sys_memfd_create(c"x", 0x100), EINVAL);
-    let long = |n: usize| (0..n).fold(Path::<251>::new(), |p, _| p.add(b"a"));
+    let long = |n: usize| (0..n).fold(Path::<251>::new(), |p, _| p.with(b"a"));
     t.eq(b"name 250", sys_memfd_create(&long(250), 0), EINVAL);
     let fd = sys_memfd_create(&long(249), 0);
     t.ok(b"name 249", fd >= 0, fd);

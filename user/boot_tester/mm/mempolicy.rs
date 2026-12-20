@@ -6,7 +6,6 @@
 use crate::harness::{R, check, report_r};
 use crate::helpers::{linux_at_least, print, print_num, println};
 use hk_syscall::Heap;
-#[allow(unused_imports)]
 use hk_syscall::Space;
 use hk_syscall::{
     PR_SET_DUMPABLE, sys_get_mempolicy, sys_mbind, sys_migrate_pages, sys_move_pages,
@@ -15,22 +14,15 @@ use hk_syscall::{
 
 // Policy modes
 const MPOL_DEFAULT: i32 = 0;
-#[allow(dead_code)]
 const MPOL_PREFERRED: i32 = 1;
-#[allow(dead_code)]
 const MPOL_BIND: i32 = 2;
-#[allow(dead_code)]
 const MPOL_INTERLEAVE: i32 = 3;
 const MPOL_LOCAL: i32 = 4;
 
 // mmap constants
-#[allow(dead_code)]
 const PROT_READ: u32 = 1;
-#[allow(dead_code)]
 const PROT_WRITE: u32 = 2;
-#[allow(dead_code)]
 const MAP_PRIVATE: u32 = 0x02;
-#[allow(dead_code)]
 const MAP_ANONYMOUS: u32 = 0x20;
 
 /// Run all mempolicy tests
@@ -66,7 +58,6 @@ pub fn run_tests() {
 }
 
 /// Test: Get default memory policy
-#[allow(dead_code)]
 fn test_get_mempolicy_default() {
     print(b"  get_mempolicy default: ");
 
@@ -79,13 +70,12 @@ fn test_get_mempolicy_default() {
         print(b"FAIL (ret=");
         print_num(ret);
         print(b", policy=");
-        print_num(policy as i64);
+        print_num(i64::from(policy));
         println(b")");
     }
 }
 
 /// Test: Set policy to MPOL_DEFAULT
-#[allow(dead_code)]
 fn test_set_mempolicy_default() {
     print(b"  set_mempolicy DEFAULT: ");
 
@@ -101,7 +91,6 @@ fn test_set_mempolicy_default() {
 }
 
 /// Test: Set policy to MPOL_LOCAL
-#[allow(dead_code)]
 fn test_set_mempolicy_local() {
     print(b"  set_mempolicy LOCAL: ");
 
@@ -117,7 +106,6 @@ fn test_set_mempolicy_local() {
 }
 
 /// Test: Set policy to MPOL_BIND with node 0
-#[allow(dead_code)]
 fn test_set_mempolicy_bind_node0() {
     print(b"  set_mempolicy BIND node0: ");
 
@@ -135,7 +123,6 @@ fn test_set_mempolicy_bind_node0() {
 }
 
 /// Test: mbind on anonymous mapping
-#[allow(dead_code)]
 fn test_mbind_anonymous() {
     let mut vm = Space::new();
     print(b"  mbind anonymous: ");
@@ -181,7 +168,6 @@ fn test_mbind_anonymous() {
 }
 
 /// Test: Get mempolicy with nodemask output
-#[allow(dead_code)]
 fn test_get_mempolicy_nodemask() {
     print(b"  get_mempolicy nodemask: ");
 
@@ -209,7 +195,6 @@ fn test_get_mempolicy_nodemask() {
 }
 
 /// Test: migrate_pages on current process
-#[allow(dead_code)]
 fn test_migrate_pages_self() {
     print(b"  migrate_pages self: ");
 
@@ -229,7 +214,6 @@ fn test_migrate_pages_self() {
 }
 
 /// Test: migrate_pages with NULL masks (should work)
-#[allow(dead_code)]
 fn test_migrate_pages_null_masks() {
     print(b"  migrate_pages null masks: ");
 
@@ -246,7 +230,6 @@ fn test_migrate_pages_null_masks() {
 }
 
 /// Test: move_pages query mode (nodes=NULL)
-#[allow(dead_code)]
 fn test_move_pages_query() {
     let mut vm = Space::new();
     print(b"  move_pages query: ");
@@ -291,13 +274,12 @@ fn test_move_pages_query() {
         print(b"FAIL (ret=");
         print_num(ret);
         print(b", status=");
-        print_num(status[0] as i64);
+        print_num(i64::from(status[0]));
         println(b")");
     }
 }
 
 /// Test: move_pages to node 0 (should succeed)
-#[allow(dead_code)]
 fn test_move_pages_node0() {
     let mut vm = Space::new();
     print(b"  move_pages node0: ");
@@ -335,13 +317,12 @@ fn test_move_pages_node0() {
         print(b"FAIL (ret=");
         print_num(ret);
         print(b", status=");
-        print_num(status[0] as i64);
+        print_num(i64::from(status[0]));
         println(b")");
     }
 }
 
 /// Test: move_pages to non-existent node (should fail per-page)
-#[allow(dead_code)]
 fn test_move_pages_invalid_node() {
     let mut vm = Space::new();
     print(b"  move_pages invalid node: ");
@@ -380,7 +361,7 @@ fn test_move_pages_invalid_node() {
         print(b"FAIL (ret=");
         print_num(ret);
         print(b", status=");
-        print_num(status[0] as i64);
+        print_num(i64::from(status[0]));
         println(b")");
     }
 }
@@ -412,7 +393,7 @@ fn test_migrate_pages_perm() {
         let node0: u64 = 1;
         let mask = Some(&[node0][..]);
         let word = 0u64;
-        let pages: [u64; 1] = [&word as *const u64 as u64];
+        let pages: [u64; 1] = [&raw const word as u64];
         let mut status: [i32; 1] = [0];
         let mut move_query =
             |pid: i64, n: usize| sys_move_pages(pid, &pages[..n], None, &mut status, 0);

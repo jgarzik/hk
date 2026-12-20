@@ -309,7 +309,7 @@ fn errno_child() -> u8 {
     let mut ids = [0u64; 4];
     let p = ids.as_mut_ptr() as u64;
     let ok = req(0, 0, 0);
-    let at = |r: &NsIdReq| (r as *const NsIdReq) as u64;
+    let at = |r: &NsIdReq| core::ptr::from_ref(r) as u64;
     let with = |f: fn(&mut NsIdReq)| {
         let mut r = req(0, 0, 0);
         f(&mut r);

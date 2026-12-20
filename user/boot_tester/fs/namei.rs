@@ -102,7 +102,7 @@ fn check_empty() -> R {
 
 fn check_toolong() -> R {
     // PATH_MAX bytes and no NUL among them; then one 256-byte component
-    let p = &*(0..4096).fold(Path::<4097>::new(), |p, _| p.add(b"a"));
+    let p = &*(0..4096).fold(Path::<4097>::new(), |p, _| p.with(b"a"));
     let mut st = Stat::default();
     want(b"stat", sys_stat(p, &mut st), ENAMETOOLONG)?;
     want(
@@ -114,7 +114,7 @@ fn check_toolong() -> R {
     want(b"unlink", sys_unlink(p), ENAMETOOLONG)?;
     want(b"rename", sys_rename(p, c"/tmp/x"), ENAMETOOLONG)?;
     want(b"chdir", sys_chdir(p), ENAMETOOLONG)?;
-    let c = (0..256).fold(Path::<262>::new().add(b"/tmp/"), |c, _| c.add(b"b"));
+    let c = (0..256).fold(Path::<262>::new().with(b"/tmp/"), |c, _| c.with(b"b"));
     want(
         b"long name",
         sys_open(&c, O_CREAT | O_WRONLY, 0o644),
@@ -167,8 +167,8 @@ fn trailing_ops() -> R {
     want(b"lstat link/", sys_lstat(c"/tmp/ts_l/", &mut st), 0)?;
     want(
         b"lstat link/ type",
-        (st.st_mode & S_IFMT) as i64,
-        S_IFDIR as i64,
+        i64::from(st.st_mode & S_IFMT),
+        i64::from(S_IFDIR),
     )?;
     let g = c"/tmp/ts_g";
     want(b"rename file/", sys_rename(fs, g), ENOTDIR)?;
@@ -340,16 +340,16 @@ fn link_stack() -> R {
     }
     want(b"stat link", r1, 0)?;
     want(b"stat path", r2, 0)?;
-    want(b"same file", same as i64, 1)?;
+    want(b"same file", i64::from(same), 1)?;
     want(b"stat dir link", r3, 0)?;
     want(b"stat fd path", r4, 0)?;
-    want(b"same fd", same2 as i64, 1)
+    want(b"same fd", i64::from(same2), 1)
 }
 
 /// `pre` + two decimal digits of `i` + `post`
 fn numbered(pre: &[u8], i: usize, post: &[u8]) -> Path {
     let digits = [b'0' + (i / 10 % 10) as u8, b'0' + (i % 10) as u8];
-    Path::new().add(pre).add(&digits).add(post)
+    Path::new().with(pre).with(&digits).with(post)
 }
 
 /// A chain of `n` relative links /tmp/lsr/`c`NN, each body the next
@@ -363,7 +363,7 @@ fn chain(c: u8, n: usize) {
             b"",
         );
         let t = if i + 1 == n {
-            Path::new().add(b"d/.")
+            Path::new().with(b"d/.")
         } else {
             numbered(&[c], i + 1, b"/.")
         };
@@ -428,12 +428,12 @@ fn link_stack_ref() -> R {
     sys_rmdir(c"/tmp/lsr");
     want(b"40 links", r1, 0)?;
     want(b"plain path", r2, 0)?;
-    want(b"same file", same as i64, 1)?;
+    want(b"same file", i64::from(same), 1)?;
     want(b"41 links", r3, ELOOP)?;
     want(b"slash after body", r4, ENOTDIR)?;
     want(b"dirfd", dfd, 42)?;
     want(b"magic link", r5, 0)?;
-    want(b"magic same file", same2 as i64, 1)
+    want(b"magic same file", i64::from(same2), 1)
 }
 
 /// open(O_CREAT) through a dangling symlink creates its target (Linux
@@ -570,7 +570,7 @@ fn cc_chain(n: usize) {
     for i in 0..n {
         let l = numbered(b"/tmp/cc/t", i, b"");
         let t = if i + 1 == n {
-            Path::new().add(b"s/new")
+            Path::new().with(b"s/new")
         } else {
             numbered(b"s/t", i + 1, b"")
         };

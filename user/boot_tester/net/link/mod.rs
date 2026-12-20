@@ -37,7 +37,7 @@ fn listener(groups: &[i32]) -> Option<Nl> {
 }
 
 /// Call `f` for each message on `nl` until none came for `quiet` ms
-fn drain(nl: &Nl, quiet: i32, f: &mut dyn FnMut(&Msg)) {
+fn drain(nl: &Nl, quiet: i32, f: &mut dyn FnMut(&Msg<'_>)) {
     while wait_readable(nl.fd, quiet) {
         let buf = &mut *rxbuf();
         let n = sys_recv(nl.fd, &mut *buf, MSG_DONTWAIT);

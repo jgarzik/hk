@@ -131,7 +131,7 @@ fn test_index_name(fd: i32) {
     const N: &[u8] = b"IOC_INDEX_NAME";
     let mut r = Ifr::named(b"lo");
     if ioc(fd, SIOCGIFINDEX, &mut r) != 0 || r.i32() != 1 {
-        return fail_why(N, b"lo index", r.i32() as i64);
+        return fail_why(N, b"lo index", i64::from(r.i32()));
     }
     let mut r = Ifr([0; 40]);
     r.set_i32(1);
@@ -154,7 +154,7 @@ fn test_lo(fd: i32) {
     ioc(fd, SIOCGIFFLAGS, &mut r);
     let want = IFF_UP | IFF_LOOPBACK | IFF_RUNNING;
     if r.short() & want != want {
-        return fail_why(N, b"flags", r.short() as i64);
+        return fail_why(N, b"flags", i64::from(r.short()));
     }
     let mut r = Ifr::named(b"lo");
     if ioc(fd, SIOCGIFADDR, &mut r) != 0 || r.sin() != [127, 0, 0, 1] {
@@ -166,11 +166,11 @@ fn test_lo(fd: i32) {
     }
     let mut r = Ifr::named(b"lo");
     if ioc(fd, SIOCGIFHWADDR, &mut r) != 0 || r.short() != 772 {
-        return fail_why(N, b"hwaddr family", r.short() as i64);
+        return fail_why(N, b"hwaddr family", i64::from(r.short()));
     }
     let mut r = Ifr::named(b"lo");
     if ioc(fd, SIOCGIFMTU, &mut r) != 0 || r.i32() != 65536 {
-        return fail_why(N, b"mtu", r.i32() as i64);
+        return fail_why(N, b"mtu", i64::from(r.i32()));
     }
     pass(N);
 }
@@ -198,7 +198,7 @@ fn test_eth_link(fd: i32, eth: &Ifr) {
     }
     let mut r = *eth;
     if ioc(fd, SIOCGIFFLAGS, &mut r) != 0 || r.short() & IFF_UP != 0 {
-        return fail_why(N, b"initially up", r.short() as i64);
+        return fail_why(N, b"initially up", i64::from(r.short()));
     }
     if set_up(fd, eth, true) != 0 {
         return fail_why(N, b"set up", 0);
@@ -221,10 +221,10 @@ fn test_eth_link(fd: i32, eth: &Ifr) {
     let mut r = *eth;
     ioc(fd, SIOCGIFFLAGS, &mut r);
     if upf & IFF_UP == 0 || r.short() & IFF_UP != 0 {
-        return fail_why(N, b"up/down flags", upf as i64);
+        return fail_why(N, b"up/down flags", i64::from(upf));
     }
     if s1 != 0 || got != 1400 || s2 != EINVAL {
-        return fail_why(N, b"mtu", got as i64);
+        return fail_why(N, b"mtu", i64::from(got));
     }
     pass(N);
 }
@@ -298,7 +298,7 @@ fn test_ifconf(fd: i32) {
     }
     let need = i32::from_ne_bytes([ifc[0], ifc[1], ifc[2], ifc[3]]);
     if need < 40 || need % 40 != 0 {
-        return fail_why(N, b"size", need as i64);
+        return fail_why(N, b"size", i64::from(need));
     }
     let mut buf = [0u8; 400];
     ifc[..4].copy_from_slice(&400i32.to_ne_bytes());
@@ -388,8 +388,8 @@ fn test_rt(fd: i32, eth: &Ifr) {
         RTF_UP,
         core::ptr::null(),
     );
-    // SAFETY: `rt_dev` is NULL or a C string
     bad[8] = 10; // AF_INET6 destination
+    // SAFETY: `rt_dev` is NULL
     let eaf = unsafe { sys_ioctl_deep(fd, SIOCADDRT, &mut bad) };
     let mut z = *eth;
     z.set_sin([0; 4]);
@@ -500,7 +500,7 @@ fn test_errors(fd: i32, eth: &Ifr) {
     let mut st = 0;
     sys_wait4(pid, Some(&mut st), 0, None);
     if st != 0 {
-        return fail_why(N, b"EPERM child status", st as i64);
+        return fail_why(N, b"EPERM child status", i64::from(st));
     }
     pass(N);
 }

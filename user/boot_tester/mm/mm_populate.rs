@@ -99,7 +99,7 @@ fn killable() {
     if n != 8 || st != 0 {
         sys_close(p[0] as u64);
         sys_close(p[1] as u64);
-        return verdict(name, false, -2 - st as i64);
+        return verdict(name, false, -2 - i64::from(st));
     }
     if full < 100 {
         sys_close(p[0] as u64);
@@ -129,7 +129,7 @@ fn killable() {
         print(b", kill to reap ms ");
         print_num(took);
         println(b"");
-        return verdict(name, false, st as i64);
+        return verdict(name, false, i64::from(st));
     }
     verdict(name, true, 0)
 }

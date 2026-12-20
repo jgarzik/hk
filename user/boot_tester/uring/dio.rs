@@ -42,12 +42,15 @@ const O_DIRECT: u32 = hk_syscall::O_DIRECT;
 const MIB: u64 = 1 << 20;
 const WR: u64 = 13 * MIB;
 
+/// A test and its name
+type Case = (&'static [u8], fn(&BlkDev) -> R);
+
 pub fn run_tests() {
     let Some(p3) = find_blkdev(b"vd", 16384) else {
         report_r(b"IO_URING_DIO", check(b"no vda3", false, 0));
         return;
     };
-    let cases: [(&[u8], fn(&BlkDev) -> R); 6] = [
+    let cases: [Case; 6] = [
         (b"IO_URING_DIO_ASYNC", async_reads),
         (b"IO_URING_DIO_WRITE", writes),
         (b"IO_URING_DIO_CUR_POS", cur_pos),

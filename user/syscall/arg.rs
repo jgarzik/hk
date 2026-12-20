@@ -9,18 +9,25 @@ pub(crate) trait Arg {
 }
 
 macro_rules! int_args {
-    ($($t:ty),*) => {
+    ($($t:ty: |$v:ident| $e:expr;)*) => {
         $(impl Arg for $t {
-            /// Signed values are sign-extended, as C passes them
             #[inline(always)]
             fn reg(self) -> u64 {
-                self as u64
+                let $v = self;
+                $e
             }
         })*
     };
 }
 
-int_args!(i32, u32, i64, u64, usize);
+// Signed values are sign-extended, as C passes them
+int_args! {
+    i32: |v| i64::from(v).cast_unsigned();
+    u32: |v| u64::from(v);
+    i64: |v| v.cast_unsigned();
+    u64: |v| v;
+    usize: |v| v as u64;
+}
 
 impl<T> Arg for *const T {
     #[inline(always)]

@@ -47,19 +47,19 @@ fn test_fin_delack() {
     let pl = port(l);
     sys_listen(l, 8);
     t.eq(b"syn", peer.send(pl, Y, 0, SYN), 40);
-    let (f, s, _) = got(peer.from(pl, 1000));
+    let (f, s, _) = got(peer.next_from(pl, 1000));
     t.eq(b"syn-ack", f, i64::from(SYN | ACK));
     t.eq(b"ack", peer.send(pl, Y + 1, s + 1, ACK), 40);
     t.eq(b"ready", poll1(l, 1, 1000).0, 1);
     let a = sys_accept(l) as i32;
     // The first data is ACKed at once, and sets the delay
-    peer.send_full(PEER_PORT, pl, Y + 1, s + 1, ACK | PSH, &[], b"hi");
-    let (f, _, ack) = got(peer.from(pl, 1000));
+    peer.send_full((PEER_PORT, pl), Y + 1, s + 1, ACK | PSH, &[], b"hi");
+    let (f, _, ack) = got(peer.next_from(pl, 1000));
     t.ok(b"data ack", f == i64::from(ACK) && ack == Y + 3, f);
     // The FIN's ACK waits for something to carry it
     let start = now_ms();
     t.eq(b"fin", peer.send(pl, Y + 3, s + 1, FIN | ACK), 40);
-    let (f, _, ack) = got(peer.from(pl, 1000));
+    let (f, _, ack) = got(peer.next_from(pl, 1000));
     let waited = now_ms() - start;
     t.ok(b"fin ack", f == i64::from(ACK) && ack == Y + 4, f);
     t.ok(b"delayed", DELAY.contains(&waited), waited as i64);
@@ -78,7 +78,7 @@ fn test_write_pending() {
     bind(c, LO, 0);
     let pc = port(c);
     t.eq(b"connect", connect(c, VOID, PEER_PORT), EINPROGRESS);
-    let (f, iss, _) = got(peer.from(pc, 1000));
+    let (f, iss, _) = got(peer.next_from(pc, 1000));
     t.eq(b"syn", f, i64::from(SYN));
     // A writer waits for the connection
     sys_fcntl(c, F_SETFL, 0);
@@ -89,7 +89,7 @@ fn test_write_pending() {
     // It sleeps by now; the SYN goes again only after a second
     sleep_ms(200);
     t.eq(b"syn-ack", peer.send(pc, S, iss + 1, SYN | ACK), 40);
-    let first = peer.from(pc, 1000).unwrap_or_default();
+    let first = peer.next_from(pc, 1000).unwrap_or_default();
     t.ok(
         b"data carries the ack",
         first.len == 2 && first.seq == iss + 1 && first.ack == S + 1,

@@ -52,11 +52,13 @@ pub fn sys_init_module(module_image: impl Src, param_values: &CStr) -> i64 {
 
 #[inline(always)]
 pub fn sys_finit_module(fd: i32, param_values: &CStr, flags: u32) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_FINIT_MODULE, fd, param_values, flags) }
 }
 
 #[inline(always)]
 pub fn sys_delete_module(name: &CStr, flags: u32) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_DELETE_MODULE, name, flags) }
 }
 
@@ -84,11 +86,13 @@ pub fn sys_setdomainname(name: impl Src) -> i64 {
 /// unknown command, no CAP_SYS_BOOT)
 #[inline(always)]
 pub fn sys_reboot_ret(magic1: u64, magic2: u64, cmd: u64) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_REBOOT, magic1, magic2, cmd) }
 }
 
 #[inline(always)]
 pub fn sys_reboot(magic1: u64, magic2: u64, cmd: u64) -> ! {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_REBOOT, magic1, magic2, cmd) };
     loop {
         core::hint::spin_loop();
@@ -104,6 +108,7 @@ pub fn sys_sysinfo(info: &mut [u8; 112]) -> i64 {
 /// acct(filename) - enable/disable process accounting
 #[inline(always)]
 pub fn sys_acct(filename: Option<&CStr>) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_ACCT, filename) }
 }
 
@@ -137,6 +142,7 @@ pub fn sys_syslog(type_: i32, buf: impl Dst) -> i64 {
 /// - -EPERM: Caller lacks CAP_SYS_TTY_CONFIG capability
 #[inline(always)]
 pub fn sys_vhangup() -> i64 {
+    // SAFETY: takes no arguments
     unsafe { syscall!(SYS_VHANGUP) }
 }
 
@@ -167,6 +173,7 @@ pub fn sys_request_key(
     callout_info: Option<&CStr>,
     dest_keyring: i32,
 ) -> i64 {
+    // SAFETY: live strings, which the kernel only reads
     unsafe {
         syscall!(
             SYS_REQUEST_KEY,

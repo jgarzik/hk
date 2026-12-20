@@ -21,7 +21,7 @@ const FAN_OPEN: u64 = 0x20;
 
 pub fn run_tests() {
     // "/" + 300 x 'a' + NUL
-    let path = (0..300).fold(Path::<302>::new().add(b"/"), |p, _| p.add(b"a"));
+    let path = (0..300).fold(Path::<302>::new().with(b"/"), |p, _| p.with(b"a"));
     let path = &*path;
 
     let ifd = sys_inotify_init1(0);

@@ -155,7 +155,7 @@ impl Drop for Ctx {
 
 /// /proc/sys/fs/<name> as a number
 pub fn sysctl(name: &[u8]) -> i64 {
-    let path: Path = Path::new().add(b"/proc/sys/fs/").add(name);
+    let path: Path = Path::new().with(b"/proc/sys/fs/").with(name);
     let mut b = [0u8; 32];
     let n = read_file(&path, &mut b);
     if n <= 0 {
@@ -169,7 +169,7 @@ pub fn sysctl(name: &[u8]) -> i64 {
 
 /// Write `v` to /proc/sys/fs/<name>
 pub fn set_sysctl(name: &[u8], v: i64) -> i64 {
-    let path: Path = Path::new().add(b"/proc/sys/fs/").add(name);
+    let path: Path = Path::new().with(b"/proc/sys/fs/").with(name);
     let fd = sys_open(&path, O_WRONLY, 0);
     if fd < 0 {
         return fd;

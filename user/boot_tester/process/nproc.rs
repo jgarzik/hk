@@ -118,7 +118,7 @@ fn run(name: &[u8], f: fn() -> u64) {
     if st == 0 {
         println(b":OK");
     } else {
-        fail_num(b":FAIL step ", (st >> 8) as i64);
+        fail_num(b":FAIL step ", i64::from(st >> 8));
     }
 }
 

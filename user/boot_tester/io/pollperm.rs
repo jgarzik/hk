@@ -149,7 +149,7 @@ fn test_poll_regular() {
         print(b"POLL_REGULAR_READY:FAIL poll=");
         print_num(p);
         print(b" revents=");
-        print_num(rev as i64);
+        print_num(i64::from(rev));
         print(b" select=");
         print_num(s);
         println(b"");
@@ -216,7 +216,7 @@ fn test_epoll_et_key() {
 fn fionread(fd: i32) -> i64 {
     let mut n = -1i32;
     let r = sys_ioctl(fd, FIONREAD, &mut n);
-    if r < 0 { r } else { n as i64 }
+    if r < 0 { r } else { i64::from(n) }
 }
 
 fn fionread_pipe() -> i64 {

@@ -298,11 +298,11 @@ fn test_clone() {
         print(b", wait4(__WALL) returned ");
         print_num(wait_ret);
         print(b", wstatus=");
-        print_num(wstatus as i64);
+        print_num(i64::from(wstatus));
 
         let child_done = CHILD_DONE.load(Ordering::Acquire);
         print(b"Parent: CHILD_DONE = ");
-        print_num(child_done as i64);
+        print_num(i64::from(child_done));
 
         let exit_status = (wstatus >> 8) & 0xff;
         if plain == -10 && wait_ret == clone_ret && exit_status == 42 && child_done == 42 {
@@ -329,7 +329,11 @@ fn test_clone_settid() {
     }
     if ret == 0 {
         // Child: CLONE_CHILD_SETTID wrote our TID into our copy of ctid
-        sys_exit(if ctid as i64 == sys_gettid() { 0 } else { 1 });
+        sys_exit(if i64::from(ctid) == sys_gettid() {
+            0
+        } else {
+            1
+        });
     }
 
     let mut wstatus: i32 = 0;
@@ -341,7 +345,7 @@ fn test_clone_settid() {
         // Linux writes the child TID (== returned PID for a non-thread
         // clone). hk numbers PIDs and TIDs separately, so only check
         // that the parent TID was written.
-        fail_num(b"CLONE_SETTID:FAIL: parent_tid not set: ", ptid as i64);
+        fail_num(b"CLONE_SETTID:FAIL: parent_tid not set: ", i64::from(ptid));
     } else if child_code != 0 {
         println(b"CLONE_SETTID:FAIL: child_tid not set in child");
     } else {
@@ -376,7 +380,7 @@ fn test_fork() {
         print(b"Parent: wait4() returned ");
         print_num(wait_ret);
         print(b", wstatus=");
-        print_num(wstatus as i64);
+        print_num(i64::from(wstatus));
 
         let exit_status = (wstatus >> 8) & 0xff;
         if wait_ret == fork_ret && exit_status == 99 {
@@ -400,7 +404,7 @@ fn test_fork_memory_isolation() {
         // Child process - modify memory
         FORK_TEST_VAR.store(200, Ordering::Relaxed);
         let val = FORK_TEST_VAR.load(Ordering::Relaxed);
-        print_num(val as i64);
+        print_num(i64::from(val));
         sys_exit(0);
     } else {
         // Parent - wait for child
@@ -409,7 +413,7 @@ fn test_fork_memory_isolation() {
 
         let parent_val = FORK_TEST_VAR.load(Ordering::Relaxed);
         print(b"Parent: FORK_TEST_VAR = ");
-        print_num(parent_val as i64);
+        print_num(i64::from(parent_val));
 
         if parent_val == 100 {
             println(b"FORK_MEMORY_ISOLATION_PASSED");
@@ -440,7 +444,7 @@ fn test_vfork() {
         print(b"Parent: wait4() returned ");
         print_num(wait_ret);
         print(b", wstatus=");
-        print_num(wstatus as i64);
+        print_num(i64::from(wstatus));
 
         let exit_status = (wstatus >> 8) & 0xff;
         if wait_ret == vfork_ret && exit_status == 77 {
@@ -484,9 +488,9 @@ fn test_waitid() {
 
         if waitid_ret == 0 {
             print(b"  si_pid=");
-            print_num(info.si_pid as i64);
+            print_num(i64::from(info.si_pid));
             print(b"  si_status=");
-            print_num(info.si_status as i64);
+            print_num(i64::from(info.si_status));
 
             // ru_utime.tv_usec (offset 8) and ru_stime.tv_usec (offset 24)
             // must be valid microsecond values, not the poison pattern.
@@ -527,9 +531,9 @@ fn test_waitid_pall() {
 
         if waitid_ret == 0 {
             print(b"  si_pid=");
-            print_num(info.si_pid as i64);
+            print_num(i64::from(info.si_pid));
             print(b"  si_status=");
-            print_num(info.si_status as i64);
+            print_num(i64::from(info.si_status));
 
             if info.si_pid == fork_ret4 as i32 && info.si_status == 33 {
                 pass(b"WAITID_PALL");
@@ -605,7 +609,7 @@ fn test_execve() {
         print(b"Parent: wait4() returned ");
         print_num(wait_ret);
         print(b", wstatus=");
-        print_num(wstatus as i64);
+        print_num(i64::from(wstatus));
 
         let exit_status = (wstatus >> 8) & 0xff;
         // boot_tester2 exits with status 123
@@ -613,7 +617,7 @@ fn test_execve() {
             pass(b"EXECVE");
         } else {
             print(b"Expected exit status 123, got ");
-            print_num(exit_status as i64);
+            print_num(i64::from(exit_status));
             println(b"EXECVE:FAIL");
         }
     }
@@ -739,9 +743,9 @@ fn test_getcpu() {
         print(b"GETCPU:FAIL ret=");
         print_num(ret);
         print(b" cpu=");
-        print_num(cpu as i64);
+        print_num(i64::from(cpu));
         print(b" node=");
-        print_num(node as i64);
+        print_num(i64::from(node));
         println(b"");
     }
 }
@@ -749,9 +753,9 @@ fn test_getcpu() {
 /// `cpu` is in /sys/devices/system/node/node<node>/cpulist ("0-1,4")
 fn cpu_in_node(cpu: u32, node: u32) -> bool {
     let path: Path = Path::new()
-        .add(b"/sys/devices/system/node/node")
-        .add(node)
-        .add(b"/cpulist");
+        .with(b"/sys/devices/system/node/node")
+        .with(node)
+        .with(b"/cpulist");
     let mut buf = [0u8; 256];
     let r = crate::helpers::read_file(&path, &mut buf);
     if r <= 0 {
@@ -852,7 +856,7 @@ fn test_setpriority_perm() {
     if st == 0 {
         pass(b"SETPRIORITY_PERM");
     } else {
-        fail_num(b"SETPRIORITY_PERM:FAIL status ", st as i64);
+        fail_num(b"SETPRIORITY_PERM:FAIL status ", i64::from(st));
     }
 }
 
@@ -911,7 +915,7 @@ fn test_setuid() {
         if exit_status == 0 {
             pass(b"SETUID");
         } else {
-            fail_num(b"SETUID:FAIL exit_status=", exit_status as i64);
+            fail_num(b"SETUID:FAIL exit_status=", i64::from(exit_status));
         }
     }
 }
@@ -956,7 +960,7 @@ fn test_setgid() {
         if exit_status == 0 {
             pass(b"SETGID");
         } else {
-            fail_num(b"SETGID:FAIL exit_status=", exit_status as i64);
+            fail_num(b"SETGID:FAIL exit_status=", i64::from(exit_status));
         }
     }
 }
@@ -975,11 +979,11 @@ fn test_getresuid() {
         pass(b"GETRESUID");
     } else {
         print(b"GETRESUID:FAIL uid=");
-        print_num(ruid as i64);
+        print_num(i64::from(ruid));
         print(b" euid=");
-        print_num(euid as i64);
+        print_num(i64::from(euid));
         print(b" suid=");
-        print_num(suid as i64);
+        print_num(i64::from(suid));
         println(b"");
     }
 }
@@ -998,11 +1002,11 @@ fn test_getresgid() {
         pass(b"GETRESGID");
     } else {
         print(b"GETRESGID:FAIL gid=");
-        print_num(rgid as i64);
+        print_num(i64::from(rgid));
         print(b" egid=");
-        print_num(egid as i64);
+        print_num(i64::from(egid));
         print(b" sgid=");
-        print_num(sgid as i64);
+        print_num(i64::from(sgid));
         println(b"");
     }
 }
@@ -1048,7 +1052,7 @@ fn test_setresuid() {
         if exit_status == 0 {
             pass(b"SETRESUID");
         } else {
-            fail_num(b"SETRESUID:FAIL exit_status=", exit_status as i64);
+            fail_num(b"SETRESUID:FAIL exit_status=", i64::from(exit_status));
         }
     }
 }
@@ -1094,7 +1098,7 @@ fn test_setresgid() {
         if exit_status == 0 {
             pass(b"SETRESGID");
         } else {
-            fail_num(b"SETRESGID:FAIL exit_status=", exit_status as i64);
+            fail_num(b"SETRESGID:FAIL exit_status=", i64::from(exit_status));
         }
     }
 }
@@ -1141,7 +1145,7 @@ fn test_setreuid() {
         if exit_status == 0 {
             pass(b"SETREUID");
         } else {
-            fail_num(b"SETREUID:FAIL exit_status=", exit_status as i64);
+            fail_num(b"SETREUID:FAIL exit_status=", i64::from(exit_status));
         }
     }
 }
@@ -1188,7 +1192,7 @@ fn test_setregid() {
         if exit_status == 0 {
             pass(b"SETREGID");
         } else {
-            fail_num(b"SETREGID:FAIL exit_status=", exit_status as i64);
+            fail_num(b"SETREGID:FAIL exit_status=", i64::from(exit_status));
         }
     }
 }
@@ -1418,7 +1422,7 @@ fn test_sched_getscheduler() {
     print_num(policy);
 
     // Default policy should be SCHED_NORMAL (0)
-    if policy == SCHED_NORMAL as i64 {
+    if policy == i64::from(SCHED_NORMAL) {
         pass(b"SCHED_GETSCHEDULER");
     } else if policy < 0 {
         fail_num(b"SCHED_GETSCHEDULER:FAIL errno=", -policy);
@@ -1437,7 +1441,7 @@ fn test_sched_getparam() {
     print(b"sched_getparam(0) = ");
     print_num(ret);
     print(b", priority=");
-    print_num(param.sched_priority as i64);
+    print_num(i64::from(param.sched_priority));
 
     // For SCHED_NORMAL, priority should be 0
     if ret == 0 && param.sched_priority == 0 {
@@ -1655,11 +1659,11 @@ fn test_ioprio_get_set() {
     }
 
     // Verify it matches
-    if got == prio as i64 {
+    if got == i64::from(prio) {
         pass(b"IOPRIO");
     } else {
         print(b"IOPRIO:FAIL expected ");
-        print_num(prio as i64);
+        print_num(i64::from(prio));
         print(b" got ");
         print_num(got);
         println(b"");

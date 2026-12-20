@@ -67,23 +67,23 @@ pub fn run_tests() {
     }
 
     let r = test_xattr_perm();
-    verdict_detail(b"FCAP_XATTR_PERM", r == 0, r as i64);
+    verdict_detail(b"FCAP_XATTR_PERM", r == 0, i64::from(r));
     let r = run_as_user(BIN_EFF, c"fcap_eff", false, false);
-    verdict_detail(b"FCAP_EXEC_EFF", r == 0, r as i64);
+    verdict_detail(b"FCAP_EXEC_EFF", r == 0, i64::from(r));
     let r = run_as_user(BIN_PERM, c"fcap_perm", false, false);
-    verdict_detail(b"FCAP_EXEC_PERM_ONLY", r == 0, r as i64);
+    verdict_detail(b"FCAP_EXEC_PERM_ONLY", r == 0, i64::from(r));
     let r = run_as_user(BIN_V3, c"fcap_eff", false, false);
-    verdict_detail(b"FCAP_EXEC_V3", r == 0, r as i64);
+    verdict_detail(b"FCAP_EXEC_V3", r == 0, i64::from(r));
     let r = run_as_user(BIN_INH, c"fcap_eff", false, true);
-    verdict_detail(b"FCAP_EXEC_INHERITABLE", r == 0, r as i64);
+    verdict_detail(b"FCAP_EXEC_INHERITABLE", r == 0, i64::from(r));
     let r = run_as_user(BIN_MIX, c"fcap_suid_mix", false, false);
-    verdict_detail(b"FCAP_EXEC_SUID_MIX", r == 0, r as i64);
+    verdict_detail(b"FCAP_EXEC_SUID_MIX", r == 0, i64::from(r));
     let r = test_bset_eperm();
-    verdict_detail(b"FCAP_EXEC_BSET_EPERM", r == 0, r as i64);
+    verdict_detail(b"FCAP_EXEC_BSET_EPERM", r == 0, i64::from(r));
     let r = test_nnp_and_nosuid();
-    verdict_detail(b"FCAP_EXEC_NNP_NOSUID", r == 0, r as i64);
+    verdict_detail(b"FCAP_EXEC_NNP_NOSUID", r == 0, i64::from(r));
     let r = test_kill_on_write_and_chown();
-    verdict_detail(b"FCAP_KILL_WRITE_CHOWN", r == 0, r as i64);
+    verdict_detail(b"FCAP_KILL_WRITE_CHOWN", r == 0, i64::from(r));
     cleanup();
 }
 
@@ -131,11 +131,7 @@ fn wait_exit(pid: i64) -> i32 {
     if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid {
         return -1;
     }
-    if st & 0x7f == 0 {
-        ((st >> 8) & 0xff) as i32
-    } else {
-        -1
-    }
+    if st & 0x7f == 0 { (st >> 8) & 0xff } else { -1 }
 }
 
 fn exec_bt2(path: &CStr, mode: &CStr) -> ! {

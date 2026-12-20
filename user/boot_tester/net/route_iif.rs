@@ -105,8 +105,9 @@ fn write_sysctl(path_nul: &CStr, val: &[u8]) -> bool {
     w == val.len() as i64
 }
 
-fn getroute_req(
-    nl: &mut Nl,
+/// What RTM_GETROUTE asks for
+#[derive(Default)]
+struct RtQuery {
     dst: [u8; 4],
     src: Option<[u8; 4]>,
     iif: Option<u32>,
@@ -114,7 +115,18 @@ fn getroute_req(
     flags: u32,
     mark: Option<u32>,
     uid: Option<u32>,
-) -> Result<RtReply, i32> {
+}
+
+fn getroute_req(nl: &mut Nl, q: &RtQuery) -> Result<RtReply, i32> {
+    let RtQuery {
+        dst,
+        src,
+        iif,
+        tos,
+        flags,
+        mark,
+        uid,
+    } = *q;
     let mut rt = [0u8; 12];
     rt[0] = AF_INET;
     rt[1] = 32;
@@ -268,13 +280,12 @@ fn test_getroute_iif(name: &'static [u8]) -> bool {
         i64::from(
             getroute_req(
                 &mut nl,
-                [10, 210, 0, 1],
-                Some([10, 210, 0, 2]),
-                Some(9999),
-                0,
-                0,
-                None,
-                None,
+                &RtQuery {
+                    dst: [10, 210, 0, 1],
+                    src: Some([10, 210, 0, 2]),
+                    iif: Some(9999),
+                    ..Default::default()
+                },
             )
             .err()
             .unwrap_or(0),
@@ -288,13 +299,11 @@ fn test_getroute_iif(name: &'static [u8]) -> bool {
         i64::from(
             getroute_req(
                 &mut nl,
-                [10, 210, 0, 1],
-                None,
-                Some(in_idx),
-                0,
-                0,
-                None,
-                None,
+                &RtQuery {
+                    dst: [10, 210, 0, 1],
+                    iif: Some(in_idx),
+                    ..Default::default()
+                },
             )
             .err()
             .unwrap_or(0),
@@ -306,13 +315,12 @@ fn test_getroute_iif(name: &'static [u8]) -> bool {
         i64::from(
             getroute_req(
                 &mut nl,
-                [10, 210, 0, 1],
-                Some([224, 0, 0, 1]),
-                Some(in_idx),
-                0,
-                0,
-                None,
-                None,
+                &RtQuery {
+                    dst: [10, 210, 0, 1],
+                    src: Some([224, 0, 0, 1]),
+                    iif: Some(in_idx),
+                    ..Default::default()
+                },
             )
             .err()
             .unwrap_or(0),
@@ -323,50 +331,61 @@ fn test_getroute_iif(name: &'static [u8]) -> bool {
     // Local destination via rin0 -> RTN_LOCAL, RTA_IIF == in_idx, no RTA_PREFSRC, no RTA_UID.
     match getroute_req(
         &mut nl,
-        [10, 210, 0, 1],
-        Some([10, 210, 0, 2]),
-        Some(in_idx),
-        0,
-        RTM_F_LOOKUP_TABLE,
-        None,
-        None,
+        &RtQuery {
+            dst: [10, 210, 0, 1],
+            src: Some([10, 210, 0, 2]),
+            iif: Some(in_idx),
+            flags: RTM_F_LOOKUP_TABLE,
+            ..Default::default()
+        },
     ) {
         Ok(rep) => {
-            t.eq(b"local rtype", rep.rtype as i64, RTN_LOCAL as i64);
-            t.eq(b"local iif", rep.iif.map_or(0, i64::from), in_idx as i64);
-            t.eq(b"local oif", rep.oif as i64, 1);
+            t.eq(b"local rtype", i64::from(rep.rtype), i64::from(RTN_LOCAL));
+            t.eq(
+                b"local iif",
+                rep.iif.map_or(0, i64::from),
+                i64::from(in_idx),
+            );
+            t.eq(b"local oif", i64::from(rep.oif), 1);
             // Linux merges `local` into `main` (254) until the first custom
             // FIB rule triggers `fib_unmerge()`; hk keeps them separate (255).
             t.ok(
                 b"local table",
                 rep.table == u32::from(RT_TABLE_LOCAL) || rep.table == 254,
-                rep.table as i64,
+                i64::from(rep.table),
             );
             t.ok(b"local no prefsrc", rep.prefsrc.is_none(), 0);
             t.ok(b"local no uid", rep.uid.is_none(), 0);
         }
         Err(e) => {
-            t.ok(b"local lookup", false, e as i64);
+            t.ok(b"local lookup", false, i64::from(e));
         }
     }
 
     // Subnet broadcast -> RTN_BROADCAST.
     match getroute_req(
         &mut nl,
-        [10, 210, 0, 255],
-        Some([10, 210, 0, 2]),
-        Some(in_idx),
-        0,
-        0,
-        None,
-        None,
+        &RtQuery {
+            dst: [10, 210, 0, 255],
+            src: Some([10, 210, 0, 2]),
+            iif: Some(in_idx),
+            ..Default::default()
+        },
     ) {
         Ok(rep) => {
-            t.eq(b"bcast rtype", rep.rtype as i64, RTN_BROADCAST as i64);
-            t.eq(b"bcast iif", rep.iif.map_or(0, i64::from), in_idx as i64);
+            t.eq(
+                b"bcast rtype",
+                i64::from(rep.rtype),
+                i64::from(RTN_BROADCAST),
+            );
+            t.eq(
+                b"bcast iif",
+                rep.iif.map_or(0, i64::from),
+                i64::from(in_idx),
+            );
         }
         Err(e) => {
-            t.ok(b"bcast lookup", false, e as i64);
+            t.ok(b"bcast lookup", false, i64::from(e));
         }
     }
 
@@ -376,13 +395,12 @@ fn test_getroute_iif(name: &'static [u8]) -> bool {
         i64::from(
             getroute_req(
                 &mut nl,
-                [198, 51, 100, 42],
-                Some([10, 210, 0, 2]),
-                Some(in_idx),
-                0,
-                0,
-                None,
-                None,
+                &RtQuery {
+                    dst: [198, 51, 100, 42],
+                    src: Some([10, 210, 0, 2]),
+                    iif: Some(in_idx),
+                    ..Default::default()
+                },
             )
             .err()
             .unwrap_or(0),
@@ -398,44 +416,48 @@ fn test_getroute_iif(name: &'static [u8]) -> bool {
     );
     match getroute_req(
         &mut nl,
-        [198, 51, 100, 42],
-        Some([10, 210, 0, 2]),
-        Some(in_idx),
-        0,
-        RTM_F_LOOKUP_TABLE,
-        None,
-        None,
+        &RtQuery {
+            dst: [198, 51, 100, 42],
+            src: Some([10, 210, 0, 2]),
+            iif: Some(in_idx),
+            flags: RTM_F_LOOKUP_TABLE,
+            ..Default::default()
+        },
     ) {
         Ok(rep) => {
-            t.eq(b"fwd rtype", rep.rtype as i64, RTN_UNICAST as i64);
-            t.eq(b"fwd iif", rep.iif.map_or(0, i64::from), in_idx as i64);
-            t.eq(b"fwd oif", rep.oif as i64, out_idx as i64);
+            t.eq(b"fwd rtype", i64::from(rep.rtype), i64::from(RTN_UNICAST));
+            t.eq(b"fwd iif", rep.iif.map_or(0, i64::from), i64::from(in_idx));
+            t.eq(b"fwd oif", i64::from(rep.oif), i64::from(out_idx));
             t.ok(b"fwd gw", rep.gw == Some([10, 211, 0, 254]), 0);
             t.ok(b"fwd no prefsrc", rep.prefsrc.is_none(), 0);
         }
         Err(e) => {
-            t.ok(b"fwd lookup", false, e as i64);
+            t.ok(b"fwd lookup", false, i64::from(e));
         }
     }
 
     // RTM_F_FIB_MATCH with RTA_IIF returns the matching FIB route.
     match getroute_req(
         &mut nl,
-        [198, 51, 100, 42],
-        Some([10, 210, 0, 2]),
-        Some(in_idx),
-        0,
-        RTM_F_LOOKUP_TABLE | RTM_F_FIB_MATCH,
-        None,
-        None,
+        &RtQuery {
+            dst: [198, 51, 100, 42],
+            src: Some([10, 210, 0, 2]),
+            iif: Some(in_idx),
+            flags: RTM_F_LOOKUP_TABLE | RTM_F_FIB_MATCH,
+            ..Default::default()
+        },
     ) {
         Ok(rep) => {
-            t.eq(b"fibmatch rtype", rep.rtype as i64, RTN_UNICAST as i64);
-            t.eq(b"fibmatch oif", rep.oif as i64, out_idx as i64);
+            t.eq(
+                b"fibmatch rtype",
+                i64::from(rep.rtype),
+                i64::from(RTN_UNICAST),
+            );
+            t.eq(b"fibmatch oif", i64::from(rep.oif), i64::from(out_idx));
             t.ok(b"fibmatch gw", rep.gw == Some([10, 211, 0, 254]), 0);
         }
         Err(e) => {
-            t.ok(b"fibmatch", false, e as i64);
+            t.ok(b"fibmatch", false, i64::from(e));
         }
     }
 
@@ -459,24 +481,26 @@ fn test_getroute_iif(name: &'static [u8]) -> bool {
     );
     match getroute_req(
         &mut nl,
-        [198, 51, 100, 42],
-        Some([10, 210, 0, 2]),
-        Some(in_idx),
-        0x10,
-        RTM_F_LOOKUP_TABLE,
-        Some(0x42),
-        None,
+        &RtQuery {
+            dst: [198, 51, 100, 42],
+            src: Some([10, 210, 0, 2]),
+            iif: Some(in_idx),
+            tos: 0x10,
+            flags: RTM_F_LOOKUP_TABLE,
+            mark: Some(0x42),
+            ..Default::default()
+        },
     ) {
         Ok(rep) => {
-            t.eq(b"policy table", rep.table as i64, 120);
+            t.eq(b"policy table", i64::from(rep.table), 120);
             // Linux rt_fill_info reports the matched FIB entry's tos/dscp
             // (`res.dscp`), not the query flow's `fl4.flowi4_dscp`.
-            t.eq(b"policy tos", rep.tos as i64, 0);
+            t.eq(b"policy tos", i64::from(rep.tos), 0);
             t.eq(b"policy mark", rep.mark.map_or(0, i64::from), 0x42);
             t.ok(b"policy gw", rep.gw == Some([10, 211, 0, 99]), 0);
         }
         Err(e) => {
-            t.ok(b"policy iif lookup", false, e as i64);
+            t.ok(b"policy iif lookup", false, i64::from(e));
         }
     }
 
@@ -484,23 +508,23 @@ fn test_getroute_iif(name: &'static [u8]) -> bool {
     // lookup with RTM_F_LOOKUP_TABLE must report RT_TABLE_LOCAL (255).
     match getroute_req(
         &mut nl,
-        [10, 210, 0, 1],
-        Some([10, 210, 0, 2]),
-        Some(in_idx),
-        0,
-        RTM_F_LOOKUP_TABLE,
-        None,
-        None,
+        &RtQuery {
+            dst: [10, 210, 0, 1],
+            src: Some([10, 210, 0, 2]),
+            iif: Some(in_idx),
+            flags: RTM_F_LOOKUP_TABLE,
+            ..Default::default()
+        },
     ) {
         Ok(rep) => {
             t.eq(
                 b"local table unmerged",
-                rep.table as i64,
-                RT_TABLE_LOCAL as i64,
+                i64::from(rep.table),
+                i64::from(RT_TABLE_LOCAL),
             );
         }
         Err(e) => {
-            t.ok(b"local unmerged lookup", false, e as i64);
+            t.ok(b"local unmerged lookup", false, i64::from(e));
         }
     }
 

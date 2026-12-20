@@ -123,7 +123,7 @@ fn invisible() -> i32 {
 
 /// /tmp/ph/<own pid>
 fn own() -> Path {
-    Path::new().add(b"/tmp/ph/").add(sys_getpid())
+    Path::new().with(b"/tmp/ph/").with(sys_getpid())
 }
 
 /// gid= member: pid 1 is there

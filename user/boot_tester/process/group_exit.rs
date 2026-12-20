@@ -146,7 +146,7 @@ fn test_exit_group() {
     verdict(
         b"GROUP_EXIT_ALL_THREADS",
         st == Some(7 << 8) && gone,
-        st.unwrap_or(-1) as i64 * if gone { 1 } else { -1 },
+        i64::from(st.unwrap_or(-1)) * if gone { 1 } else { -1 },
     );
 }
 
@@ -166,7 +166,7 @@ fn test_fatal_signal() {
     verdict(
         b"GROUP_FATAL_SIGNAL",
         st == Some(SIGTERM as i32) && gone,
-        st.unwrap_or(-1) as i64 * if gone { 1 } else { -1 },
+        i64::from(st.unwrap_or(-1)) * if gone { 1 } else { -1 },
     );
 }
 
@@ -200,7 +200,7 @@ fn test_leader_delay() {
         if early != 0 {
             -1000 - early
         } else {
-            st.unwrap_or(-1) as i64
+            i64::from(st.unwrap_or(-1))
         },
     );
 }
@@ -222,7 +222,7 @@ fn test_kill_zombie_leader() {
     verdict(
         b"GROUP_KILL_ZOMBIE_LEADER",
         st == Some(SIGKILL as i32) && gone,
-        st.unwrap_or(-1) as i64 * if gone { 1 } else { -1 },
+        i64::from(st.unwrap_or(-1)) * if gone { 1 } else { -1 },
     );
 }
 
@@ -248,7 +248,11 @@ fn test_kill_dead_group() {
         let k = if kill { sys_kill(pid, SIGKILL) } else { 0 };
         let mut st = 0i32;
         let w = sys_wait4(pid, Some(&mut st), 0, None);
-        got[i] = if k != 0 || w != pid { -1 } else { st as i64 };
+        got[i] = if k != 0 || w != pid {
+            -1
+        } else {
+            i64::from(st)
+        };
     }
     verdict(b"GROUP_LAST_THREAD_STATUS", got[0] == 5 << 8, got[0]);
     verdict(b"GROUP_KILL_DEAD_STATUS", got[1] == 5 << 8, got[1]);
@@ -275,7 +279,7 @@ fn test_notice_unseen_sender() {
         }
         let mut st = 0i32;
         sys_wait4(s, Some(&mut st), 0, None);
-        verdict(name, st == 0, (st >> 8) as i64);
+        verdict(name, st == 0, i64::from(st >> 8));
     }
 }
 
@@ -321,11 +325,11 @@ fn notice_steps() -> u64 {
     let r = sys_rt_sigtimedwait(&m, Some(&mut i), Some(&ts));
     let mut st = 0i32;
     let w = sys_wait4(pid, Some(&mut st), 0, None);
-    if r != SIGCHLD as i64 {
+    if r != i64::from(SIGCHLD) {
         1
     } else if i.si_code != CLD_EXITED || i.si_status != if linux_at_least(6, 15) { 5 } else { 3 } {
         2
-    } else if i.si_pid as i64 != pid {
+    } else if i64::from(i.si_pid) != pid {
         3
     } else if w != pid || st != 5 << 8 {
         4
@@ -354,7 +358,7 @@ fn test_exec_leader() {
     verdict(
         b"GROUP_EXEC_LEADER",
         st == Some(3 << 8) && gone,
-        st.unwrap_or(-1) as i64 * if gone { 1 } else { -1 },
+        i64::from(st.unwrap_or(-1)) * if gone { 1 } else { -1 },
     );
 }
 
@@ -376,7 +380,7 @@ fn test_exec_thread() {
     verdict(
         b"GROUP_EXEC_THREAD",
         st == Some(5 << 8) && gone,
-        st.unwrap_or(-1) as i64 * if gone { 1 } else { -1 },
+        i64::from(st.unwrap_or(-1)) * if gone { 1 } else { -1 },
     );
 }
 
@@ -404,7 +408,7 @@ fn peek_zombie(tid: i64) -> bool {
         if r < 0 {
             return false;
         }
-        if info.si_pid as i64 == tid {
+        if i64::from(info.si_pid) == tid {
             return true;
         }
         sleep_ms(10);
@@ -477,7 +481,7 @@ fn test_exec_traced_sibling() {
     } else if alive != 0 {
         alive
     } else {
-        st.unwrap_or(-1) as i64
+        i64::from(st.unwrap_or(-1))
     };
     verdict(b"GROUP_EXEC_TRACED_SIBLING", ok, v);
 }
@@ -508,7 +512,7 @@ fn rt_drain() -> i64 {
         tv_nsec: 0,
     };
     let mut n = 0;
-    while hk_syscall::sys_rt_sigtimedwait(&RTMASK, None, Some(&ts)) == SIGRT as i64 {
+    while hk_syscall::sys_rt_sigtimedwait(&RTMASK, None, Some(&ts)) == i64::from(SIGRT) {
         n += 1;
     }
     n
@@ -590,7 +594,7 @@ fn notice_loop() -> u64 {
     nstart(5, window, 0);
     let mut code = 0;
     for i in 0..N {
-        let c = hk_syscall::sys_clone(SIGRT as u64, None, None);
+        let c = hk_syscall::sys_clone(u64::from(SIGRT), None, None);
         if c == 0 {
             notice_child(i);
         }
@@ -629,5 +633,5 @@ fn test_notify_once() {
     }
     let mut st = -1i32;
     sys_wait4(p, Some(&mut st), 0, None);
-    verdict(b"GROUP_NOTIFY_ONCE", st == 0, st as i64);
+    verdict(b"GROUP_NOTIFY_ONCE", st == 0, i64::from(st));
 }

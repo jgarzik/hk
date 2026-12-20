@@ -56,7 +56,7 @@ static WAKE_FD: AtomicI64 = AtomicI64::new(-1);
 pub fn run_tests() {
     let pid = sys_fork();
     if pid == 0 {
-        sys_exit(child() as u64);
+        sys_exit(u64::from(child()));
     }
     let mut st = 0i32;
     let r = sys_wait4(pid, Some(&mut st), 0, None);
@@ -70,7 +70,7 @@ pub fn run_tests() {
         if fails & (1 << i) == 0 {
             println(b":OK");
         } else {
-            fail_num(b":FAIL status ", st as i64);
+            fail_num(b":FAIL status ", i64::from(st));
         }
     }
 }
@@ -119,7 +119,7 @@ fn child() -> u32 {
     if !catch_usr1() || sys_pipe2(&mut wake, 0) != 0 {
         return 0xff;
     }
-    WAKE_FD.store(wake[0] as i64, Ordering::SeqCst);
+    WAKE_FD.store(i64::from(wake[0]), Ordering::SeqCst);
     let me = sys_getpid();
     let tid = THREAD.start(thread, 0);
     if tid <= 0 || !wait_ready() {

@@ -144,7 +144,7 @@ fn cwd_deleted() -> u64 {
 
 /// /proc/self/fd/<fd>
 fn fd_path(fd: i32) -> Path {
-    Path::new().add(b"/proc/self/fd/").add(fd)
+    Path::new().with(b"/proc/self/fd/").with(fd)
 }
 
 /// Open `fd` again through /proc/self/fd with `flags`

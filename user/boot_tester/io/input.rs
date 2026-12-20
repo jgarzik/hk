@@ -154,7 +154,7 @@ fn emit(ufd: i64, type_: u16, code: u16, value: i32) -> R {
 
 fn find_evdev_by_name(target: &[u8]) -> Option<i64> {
     for i in 0..32usize {
-        let path: Path = Path::new().add(b"/dev/input/event").add(i);
+        let path: Path = Path::new().with(b"/dev/input/event").with(i);
         let fd = sys_open(&path, O_RDWR | O_NONBLOCK, 0);
         if fd < 0 {
             continue;
@@ -609,7 +609,7 @@ fn test_atkbd_diff() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
 
 fn find_evdev_by_prefix(prefix: &[u8]) -> Option<i64> {
     for i in 0..32usize {
-        let path: Path = Path::new().add(b"/dev/input/event").add(i);
+        let path: Path = Path::new().with(b"/dev/input/event").with(i);
         let fd = sys_open(&path, O_RDWR | O_NONBLOCK, 0);
         if fd < 0 {
             continue;

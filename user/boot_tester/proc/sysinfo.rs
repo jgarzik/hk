@@ -189,7 +189,7 @@ fn test_clock_settime_basic() {
 
     // The new time should be close to what we set (within a few seconds)
     let diff = ts_after.tv_sec - new_time.tv_sec;
-    if diff >= 0 && diff < 5 {
+    if (0..5).contains(&diff) {
         pass(b"CLOCK_SETTIME");
     } else {
         print(b"CLOCK_SETTIME:FAIL: time difference too large: ");
@@ -284,7 +284,7 @@ fn num(b: &[u8], i: &mut usize) -> Option<u64> {
     let start = *i;
     let mut v = 0u64;
     while *i < b.len() && b[*i].is_ascii_digit() {
-        v = v * 10 + (b[*i] - b'0') as u64;
+        v = v * 10 + u64::from(b[*i] - b'0');
         *i += 1;
     }
     (*i > start).then_some(v)
@@ -293,7 +293,7 @@ fn num(b: &[u8], i: &mut usize) -> Option<u64> {
 /// Skip the byte `c` at `*i` of `b`
 fn skip(b: &[u8], i: &mut usize, c: u8) -> bool {
     let ok = *i < b.len() && b[*i] == c;
-    *i += ok as usize;
+    *i += usize::from(ok);
     ok
 }
 
@@ -308,7 +308,7 @@ fn test_uptime() {
         let b = &b[..n.max(0) as usize];
         let mut i = 0;
         let mut v = [0u64; 2];
-        for (x, end) in v.iter_mut().zip([b' ', b'\n']) {
+        for (x, end) in v.iter_mut().zip(*b" \n") {
             *x = num(b, &mut i)? * 100;
             let dot = skip(b, &mut i, b'.');
             let from = i;
@@ -427,7 +427,7 @@ fn test_settimeofday_basic() {
 
     // The new time should be close to what we set
     let diff = tv_after.tv_sec - new_time.tv_sec;
-    if diff >= 0 && diff < 5 {
+    if (0..5).contains(&diff) {
         pass(b"SETTIMEOFDAY");
     } else {
         print(b"SETTIMEOFDAY:FAIL: time difference too large: ");

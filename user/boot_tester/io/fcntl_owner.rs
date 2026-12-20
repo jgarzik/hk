@@ -100,7 +100,7 @@ fn test_setown_negative() {
 
     // Get owner back: -pgid
     let owner = sys_fcntl(fd as i32, F_GETOWN, 0);
-    if owner != pg as i64 {
+    if owner != i64::from(pg) {
         print(b"FCNTL_OWNER_PGID:FAIL: F_GETOWN returned ");
         print_num(owner);
         println(b" expected -pgid");
@@ -229,7 +229,7 @@ fn test_setown_session_pid() {
             Some(i) => Err(i as i64 * 1000 + r[i]),
         }
     };
-    reap(c as i64);
+    reap(i64::from(c));
     match r {
         Ok(()) => pass(NAME),
         Err(v) => fail_num(b"FCNTL_OWNER_SESSION_PID:FAIL: step*1000+ret ", v),

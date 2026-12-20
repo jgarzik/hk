@@ -99,7 +99,7 @@ fn tcp_lo_once(l: i32, port: u16, i: u32) -> i32 {
         && recv(c, &mut r, MSG_WAITALL) == 4096
         && r[0] == i as u8;
     let lg = [1i32, (i % 2) as i32];
-    if i % 3 == 0 {
+    if i.is_multiple_of(3) {
         sys_setsockopt(c, SO_LINGER, &lg);
     }
     close(c);
@@ -221,7 +221,7 @@ fn w_unix(until: u64) -> i32 {
         }
         // Receive one message out of two: the other stays in flight
         // and is released with the receiving socket
-        if i % 2 == 0 {
+        if i.is_multiple_of(2) {
             let mut b = [0u8; 4];
             let mut ctl = [0u8; 128];
             let iov = [IoOut::new(&mut b)];
@@ -258,7 +258,7 @@ fn test_churn() {
     }
     let (all, worst) = reap(&pids);
     t.ok(b"all workers finished", all, 0);
-    t.eq(b"worker status", worst as i64, 0);
+    t.eq(b"worker status", i64::from(worst), 0);
     // Restore the Ethernet configuration later tests rely on
     let _ = net_setup_eth0();
     let l = tcp();
@@ -267,7 +267,7 @@ fn test_churn() {
     set_timeo(l, 5000);
     t.eq(
         b"lo works after",
-        tcp_lo_once(l, crate::net::sk::port(l), 7) as i64,
+        i64::from(tcp_lo_once(l, crate::net::sk::port(l), 7)),
         0,
     );
     close(l);
@@ -324,8 +324,8 @@ fn test_trunc_race() {
         }
     }
     t.ok(b"readers finished", all, 0);
-    t.eq(b"reader status", worst as i64, 0);
-    t.eq(b"bytes consumed", total, WORDS as i64 * 4);
+    t.eq(b"reader status", i64::from(worst), 0);
+    t.eq(b"bytes consumed", total, i64::from(WORDS) * 4);
     for fd in [c, l, p[0], p[1]] {
         close(fd);
     }
@@ -347,6 +347,6 @@ fn trunc_reader(s: i32, trunc: bool) -> i64 {
         if n <= 0 {
             return if n == 0 || n == EAGAIN { bytes } else { -1 };
         }
-        bytes += n as i64;
+        bytes += n;
     }
 }

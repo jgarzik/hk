@@ -48,7 +48,7 @@ fn lo_index() -> i32 {
 /// A packet socket seeing every frame of lo, armed for SIGIO to `owner`
 /// (a pid, or a negative process group); its fd or -errno
 fn armed_tap(owner: i64) -> i64 {
-    let p = sys_socket(AF_PACKET, SOCK_RAW, ETH_P_ALL.to_be() as i32);
+    let p = sys_socket(AF_PACKET, SOCK_RAW, i32::from(ETH_P_ALL.to_be()));
     if p < 0 {
         return p;
     }

@@ -79,7 +79,7 @@ fn info_u32(fd: i32, off: usize) -> u32 {
 fn test_window_clamp() {
     let mut t = T::new(b"TCP_WINDOW_CLAMP");
     let fd = tcp();
-    let get = |fd| getint(fd, TCP_WINDOW_CLAMP).1 as i64;
+    let get = |fd| i64::from(getint(fd, TCP_WINDOW_CLAMP).1);
     t.eq(b"default", get(fd), 0);
     t.eq(b"set small", setint(fd, TCP_WINDOW_CLAMP, 100), 0);
     t.eq(b"min", get(fd), 1152);
@@ -96,7 +96,7 @@ fn test_window_clamp() {
     t.ok(
         b"rcv_ssthresh",
         info_u32(fd, 64) <= 5000,
-        info_u32(fd, 64) as i64,
+        i64::from(info_u32(fd, 64)),
     );
     close(s);
     close(fd);
@@ -107,8 +107,8 @@ fn test_window_clamp() {
 fn test_rcv_ssthresh() {
     let mut t = T::new(b"TCP_RCV_SSTHRESH");
     let (c, s, l) = pair();
-    let clamp = getint(s, TCP_WINDOW_CLAMP).1 as i64;
-    let ssth = info_u32(s, 64) as i64;
+    let clamp = i64::from(getint(s, TCP_WINDOW_CLAMP).1);
+    let ssth = i64::from(info_u32(s, 64));
     t.ok(b"clamp", clamp > 0, clamp);
     t.ok(b"within clamp", ssth > 0 && ssth <= clamp, ssth);
     close(c);
@@ -182,7 +182,7 @@ fn bulk(t: &mut T, rcvbuf: i32, limit: usize, stop_above: i64) -> (i64, i64) {
         }
         got += r as usize;
         if stop_above > 0 && got >= next_check {
-            if getint(s, SO_RCVBUF).1 as i64 > stop_above {
+            if i64::from(getint(s, SO_RCVBUF).1) > stop_above {
                 break;
             }
             next_check += 512 * 1024;
@@ -193,11 +193,11 @@ fn bulk(t: &mut T, rcvbuf: i32, limit: usize, stop_above: i64) -> (i64, i64) {
     } else {
         t.ok(b"got", got > 0, got as i64);
     }
-    let grown = getint(s, SO_RCVBUF).1 as i64;
-    let space = info_u32(s, 96) as i64;
+    let grown = i64::from(getint(s, SO_RCVBUF).1);
+    let space = i64::from(info_u32(s, 96));
     close(s);
     close(l);
-    t.eq(b"client", wait_child(child) as i64, 0);
+    t.eq(b"client", i64::from(wait_child(child)), 0);
     (grown, space)
 }
 
@@ -208,7 +208,7 @@ fn test_autotune() {
     let [_, def, max] = sysctl_ints(c"/proc/sys/net/ipv4/tcp_rmem");
     t.ok(b"tcp_rmem", def > 0 && max >= def, def);
     let fd = tcp();
-    t.eq(b"initial", getint(fd, SO_RCVBUF).1 as i64, def);
+    t.eq(b"initial", i64::from(getint(fd, SO_RCVBUF).1), def);
     close(fd);
     let (grown, space) = bulk(&mut t, 0, 32 * MB, def);
     t.ok(b"grown", grown > def && grown <= max, grown);
@@ -224,10 +224,10 @@ fn test_sndbuf() {
     let [min, def, max] = sysctl_ints(c"/proc/sys/net/ipv4/tcp_wmem");
     t.ok(b"tcp_wmem", min > 0 && def >= min && max >= def, def);
     let fd = tcp();
-    t.eq(b"initial", getint(fd, SO_SNDBUF).1 as i64, def);
+    t.eq(b"initial", i64::from(getint(fd, SO_SNDBUF).1), def);
     close(fd);
     let (c, s, l) = pair();
-    let grown = getint(c, SO_SNDBUF).1 as i64;
+    let grown = i64::from(getint(c, SO_SNDBUF).1);
     t.ok(b"expanded", grown > def && grown <= max, grown);
     close(c);
     close(s);
@@ -237,7 +237,7 @@ fn test_sndbuf() {
     setint(c, SO_SNDBUF, 20000);
     connect(c, LO, p);
     let s = accept(l);
-    t.eq(b"fixed", getint(c, SO_SNDBUF).1 as i64, 40000);
+    t.eq(b"fixed", i64::from(getint(c, SO_SNDBUF).1), 40000);
     close(c);
     close(s);
     close(l);
@@ -269,7 +269,7 @@ fn test_max_orphans() {
             2
         });
     }
-    t.eq(b"netns", wait_child(child) as i64, 0);
+    t.eq(b"netns", i64::from(wait_child(child)), 0);
     if n <= 0 {
         t.done();
         return;
@@ -327,7 +327,7 @@ fn test_challenge_limit() {
             4
         });
     }
-    t.eq(b"netns", wait_child(child) as i64, 0);
+    t.eq(b"netns", i64::from(wait_child(child)), 0);
     t.eq(b"init unchanged", sysctl_ints(CHALLENGE)[0], 2147483647);
     t.done();
 }
@@ -374,7 +374,7 @@ fn test_max_tw() {
         }
         sys_exit(tw_refused());
     }
-    t.eq(b"refused", wait_child(child) as i64, 0);
+    t.eq(b"refused", i64::from(wait_child(child)), 0);
     t.eq(b"init unchanged", sysctl_ints(MAX_TW)[0], max);
     t.done();
 }
@@ -426,7 +426,7 @@ fn fw2_entry() -> u64 {
     let fw2 = b[..n].split(|&c| c == b'\n').any(|l| {
         let f: [&[u8]; 6] = {
             let mut it = l.split(|&c| c == b' ').filter(|w| !w.is_empty());
-            [(); 6].map(|_| it.next().unwrap_or(b""))
+            [(); 6].map(|()| it.next().unwrap_or(b""))
         };
         f[3] == b"05" && f[5].starts_with(b"03:")
     });
@@ -462,7 +462,7 @@ fn test_fin_wait2_tw() {
         }
         sys_exit(fw2_entry());
     }
-    t.eq(b"entry", wait_child(child) as i64, 0);
+    t.eq(b"entry", i64::from(wait_child(child)), 0);
     t.done();
 }
 
@@ -472,7 +472,7 @@ fn test_peek_off() {
     if !crate::helpers::linux_at_least(6, 10) {
         t.eq(b"old", setint(s, SO_PEEK_OFF, 0), EOPNOTSUPP);
     } else {
-        t.eq(b"default", getint(s, SO_PEEK_OFF).1 as i64, -1);
+        t.eq(b"default", i64::from(getint(s, SO_PEEK_OFF).1), -1);
         t.eq(b"set", setint(s, SO_PEEK_OFF, 0), 0);
         send(c, b"abcdefgh", 0);
         let mut b = [0u8; 8];
@@ -494,10 +494,10 @@ fn test_peek_off() {
         t.ok(b"peek abc", r == 3 && &x[..3] == b"abc", r);
         let (r, x) = get(MSG_PEEK, 3);
         t.ok(b"peek def", r == 3 && &x[..3] == b"def", r);
-        t.eq(b"offset", getint(s, SO_PEEK_OFF).1 as i64, 6);
+        t.eq(b"offset", i64::from(getint(s, SO_PEEK_OFF).1), 6);
         let (r, x) = get(0, 2);
         t.ok(b"read ab", r == 2 && &x[..2] == b"ab", r);
-        t.eq(b"back", getint(s, SO_PEEK_OFF).1 as i64, 4);
+        t.eq(b"back", i64::from(getint(s, SO_PEEK_OFF).1), 4);
         let (r, x) = get(MSG_PEEK, 2);
         t.ok(b"peek gh", r == 2 && &x[..2] == b"gh", r);
         setint(s, SO_PEEK_OFF, -1);
@@ -513,7 +513,7 @@ fn test_peek_off() {
 fn test_linger2() {
     let mut t = T::new(b"TCP_LINGER2");
     let fd = tcp();
-    let get = |fd| getint(fd, TCP_LINGER2).1 as i64;
+    let get = |fd| i64::from(getint(fd, TCP_LINGER2).1);
     let fin = sysctl_ints(c"/proc/sys/net/ipv4/tcp_fin_timeout")[0];
     t.eq(b"default", get(fd), fin);
     t.eq(b"set", setint(fd, TCP_LINGER2, 30), 0);

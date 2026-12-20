@@ -48,7 +48,7 @@ fn test_exec_mode(name: &[u8], mode: &'static CStr) {
         sys_execve(c"/bin/boot_tester2", &argv, &envp);
         sys_exit(99);
     });
-    verdict(name, st == 0, (st >> 8) as i64);
+    verdict(name, st == 0, i64::from(st >> 8));
 }
 
 /// With RLIMIT_STACK at 64 KiB, the new image's stack VMA is no larger
@@ -64,7 +64,7 @@ fn test_exec_stack_rlimit() {
         sys_execve(c"/bin/boot_tester2", &argv, &[]);
         sys_exit(99);
     });
-    verdict(b"EXEC_STACK_RLIMIT", st == 0, (st >> 8) as i64);
+    verdict(b"EXEC_STACK_RLIMIT", st == 0, i64::from(st >> 8));
 }
 
 /// The value the TLS register is set to before forking
@@ -80,6 +80,7 @@ fn set_tls(v: u64) {
         hk_syscall::sys_arch_prctl_base(hk_syscall::ARCH_SET_FS, v)
     };
     #[cfg(target_arch = "aarch64")]
+    // SAFETY: nothing here keeps data behind the TLS register
     unsafe {
         core::arch::asm!("msr tpidr_el0, {}", in(reg) v)
     };
@@ -90,12 +91,14 @@ fn tls_ok() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         let v: u64;
+        // SAFETY: fs is the address of a block of words
         unsafe { core::arch::asm!("mov {}, fs:[0]", out(reg) v) };
         v == TLS_MAGIC
     }
     #[cfg(target_arch = "aarch64")]
     {
         let v: u64;
+        // SAFETY: reads the TLS register
         unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) v) };
         v == &raw const TLS_BLOCK as u64
     }
@@ -113,7 +116,7 @@ fn test_fork_tls() {
         sys_wait4(pid, Some(&mut st), 0, None);
         sys_exit(if st == 0 { 0 } else { 2 });
     });
-    verdict(b"FORK_INHERITS_TLS", st == 0, (st >> 8) as i64);
+    verdict(b"FORK_INHERITS_TLS", st == 0, i64::from(st >> 8));
 }
 
 static TLS_B: [u64; 2] = [TLS_MAGIC ^ 1, 0];
@@ -124,12 +127,14 @@ fn tls_word() -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
         let v: u64;
+        // SAFETY: fs is the address of a block of words
         unsafe { core::arch::asm!("mov {}, fs:[0]", out(reg) v) };
         v
     }
     #[cfg(target_arch = "aarch64")]
     {
         let v: u64;
+        // SAFETY: reads the TLS register
         unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) v) };
         v
     }
@@ -164,7 +169,11 @@ fn test_tls_switch() {
     let (mut sa, mut sb) = (0i32, 0i32);
     sys_wait4(a, Some(&mut sa), 0, None);
     sys_wait4(b, Some(&mut sb), 0, None);
-    verdict(b"TLS_SURVIVES_SWITCH", sa == 0 && sb == 0, (sa | sb) as i64);
+    verdict(
+        b"TLS_SURVIVES_SWITCH",
+        sa == 0 && sb == 0,
+        i64::from(sa | sb),
+    );
 }
 
 /// newfstatat (fstatat on arm64) on a directory and a missing path
@@ -254,7 +263,7 @@ fn test_itimer_fork() {
         sys_setitimer(which, Some(&off), None);
     }
     let ok = armed == 0 && st == 0 && left.it_value.tv_sec > 0;
-    verdict(b"ITIMER_FORK", ok, (st >> 8) as i64);
+    verdict(b"ITIMER_FORK", ok, i64::from(st >> 8));
 }
 
 /// alarm returns the seconds left on the previous alarm and fires

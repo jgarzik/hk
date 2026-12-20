@@ -42,7 +42,7 @@ fn in_child(name: &[u8], f: fn() -> u64) {
     } else {
         100
     };
-    report_step(name, step as i64);
+    report_step(name, i64::from(step));
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> bool {
@@ -109,7 +109,7 @@ fn limits() -> u64 {
 
 /// Child: hold `groups` (none if empty), become uid/gid 1000, open FILE
 fn open_as(groups: &[u32]) -> u64 {
-    if sys_setgroups(&groups) != 0 {
+    if sys_setgroups(groups) != 0 {
         return 1;
     }
     if sys_setresgid(1000, 1000, 1000) != 0 || sys_setresuid(1000, 1000, 1000) != 0 {
@@ -151,7 +151,7 @@ fn run(f: fn() -> u64) -> i64 {
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);
     if st & 0x7f == 0 {
-        ((st >> 8) & 0xff) as i64
+        i64::from((st >> 8) & 0xff)
     } else {
         100
     }

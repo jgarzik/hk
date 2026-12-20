@@ -44,11 +44,7 @@ fn dioalign() -> R {
         check(b"stx_blksize", bs == blksize, bs)?;
         let mut s = Stat::default();
         let r = sys_stat(&path, &mut s);
-        check(
-            b"st_blksize",
-            r == 0 && s.st_blksize as i64 == blksize,
-            s.st_blksize as i64,
-        )?;
+        check(b"st_blksize", r == 0 && s.blksize() == blksize, s.blksize())?;
     }
     let f = c"/tmp/dioalign";
     let fd = sys_open(f, O_RDWR | O_CREAT, 0o644);

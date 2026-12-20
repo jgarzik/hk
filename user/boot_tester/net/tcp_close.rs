@@ -94,13 +94,13 @@ fn test_reset_poll_err() {
             bad += 1;
             ev = e;
         }
-        t.eq(b"SO_ERROR", getint(c, SO_ERROR).1 as i64, -ECONNRESET);
+        t.eq(b"SO_ERROR", i64::from(getint(c, SO_ERROR).1), -ECONNRESET);
         close(c);
     }
     wait_child(pid);
     close(l);
     t.ok(b"rounds without POLLERR", bad == 0, bad);
-    t.eq(b"events of the last one", ev as i64, 0);
+    t.eq(b"events of the last one", i64::from(ev), 0);
     t.done();
 }
 
@@ -187,8 +187,8 @@ fn test_close_linger() {
     let mut t = T::new(b"TCP_CLOSE_LINGER_SIBLING");
     let (r, ms, st, _) = with_sibling(|c| sys_close(c as u64));
     t.eq(b"close", r, 0);
-    t.eq(b"sibling not blocked", st as i64, 0);
-    t.ok(b"lingered", ms >= 3000 && ms < 15_000, ms as i64);
+    t.eq(b"sibling not blocked", i64::from(st), 0);
+    t.ok(b"lingered", (3000..15_000).contains(&ms), ms as i64);
     t.done();
 }
 
@@ -200,8 +200,8 @@ fn test_dup2_linger() {
     sys_pipe(&mut q);
     let (r, ms, st, c) = with_sibling(|c| dup2(q[0], c));
     t.ok(b"dup2", r >= 0 && r as i32 == c, r);
-    t.eq(b"sibling not blocked", st as i64, 0);
-    t.ok(b"lingered", ms >= 3000 && ms < 15_000, ms as i64);
+    t.eq(b"sibling not blocked", i64::from(st), 0);
+    t.ok(b"lingered", (3000..15_000).contains(&ms), ms as i64);
     t.eq(b"not a socket now", getint(c, SO_TYPE).0, ENOTSOCK);
     close(c);
     close(q[0]);
@@ -229,7 +229,7 @@ fn test_exit_linger() {
     let t0 = now_ms();
     let st = wait_child(pid);
     let ms = now_ms() - t0;
-    t.eq(b"status", st as i64, 0);
+    t.eq(b"status", i64::from(st), 0);
     t.ok(b"prompt exit", ms < 2000, ms as i64);
     close(s);
     close(p[0]);
@@ -293,7 +293,7 @@ fn test_linger_not_orphan() {
         during <= before,
         during - before,
     );
-    t.eq(b"lingered", wait_child(pid) as i64, 0);
+    t.eq(b"lingered", i64::from(wait_child(pid)), 0);
     close(p[0]);
     close(p[1]);
     t.done();

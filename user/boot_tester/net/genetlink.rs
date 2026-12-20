@@ -228,7 +228,7 @@ pub fn run_tests() {
     let mut t = T::new(b"NET_GENETLINK");
     let fd = genl_open();
     if fd < 0 {
-        t.ok(b"open_genl", false, fd as i64);
+        t.ok(b"open_genl", false, i64::from(fd));
         t.done();
         return;
     }
@@ -274,7 +274,7 @@ pub fn run_tests() {
     t.ok(
         b"nlctrl_dump",
         r.is_ok() && saw_ctrl && saw_ethtool_dump,
-        r.err().unwrap_or(0) as i64,
+        i64::from(r.err().unwrap_or(0)),
     );
 
     // 2. nlctrl GETFAMILY by name "ethtool"
@@ -300,7 +300,7 @@ pub fn run_tests() {
     t.ok(
         b"nlctrl_get_ethtool",
         r == Ok(true) && ethtool_id >= GENL_ID_CTRL && ethtool_ver >= 1,
-        ethtool_id as i64,
+        i64::from(ethtool_id),
     );
 
     // 3. nlctrl GETFAMILY by id 16 -> nlctrl
@@ -321,7 +321,7 @@ pub fn run_tests() {
     t.ok(
         b"nlctrl_get_by_id",
         r == Ok(true) && got_ctrl,
-        r.err().unwrap_or(0) as i64,
+        i64::from(r.err().unwrap_or(0)),
     );
 
     // 4. Unknown family -> ENOENT
@@ -331,8 +331,8 @@ pub fn run_tests() {
     genl_send(fd, req.finish());
     t.eq(
         b"nlctrl_unknown_enoent",
-        genl_recv_one(fd, |_, _| {}).err().unwrap_or(0) as i64,
-        ENOENT as i64,
+        i64::from(genl_recv_one(fd, |_, _| {}).err().unwrap_or(0)),
+        i64::from(ENOENT),
     );
 
     if ethtool_id >= GENL_ID_CTRL {
@@ -354,7 +354,7 @@ pub fn run_tests() {
         t.ok(
             b"ethnl_lo_linkstate",
             r == Ok(true) && link == 1,
-            link as i64,
+            i64::from(link),
         );
 
         // 6. ethtool LINKSTATE_GET DUMP across devices
@@ -371,7 +371,7 @@ pub fn run_tests() {
         t.ok(
             b"ethnl_linkstate_dump",
             matches!(r, Ok(n) if n >= 1),
-            r.err().unwrap_or(0) as i64,
+            i64::from(r.err().unwrap_or(0)),
         );
 
         // 7. ethtool FEATURES_GET on lo
@@ -392,7 +392,7 @@ pub fn run_tests() {
         t.ok(
             b"ethnl_lo_features",
             r == Ok(true) && got_hw,
-            r.err().unwrap_or(0) as i64,
+            i64::from(r.err().unwrap_or(0)),
         );
 
         // 8. Nonexistent device -> ENODEV
@@ -402,8 +402,8 @@ pub fn run_tests() {
         genl_send(fd, req.finish());
         t.eq(
             b"ethnl_nonexistent_enodev",
-            genl_recv_one(fd, |_, _| {}).err().unwrap_or(0) as i64,
-            ENODEV as i64,
+            i64::from(genl_recv_one(fd, |_, _| {}).err().unwrap_or(0)),
+            i64::from(ENODEV),
         );
 
         // 9. Ethernet NIC: LINKINFO_GET, LINKMODES_GET, RINGS_GET
@@ -428,7 +428,7 @@ pub fn run_tests() {
             t.ok(
                 b"ethnl_eth_linkinfo",
                 r == Ok(true) && got_port,
-                r.err().unwrap_or(0) as i64,
+                i64::from(r.err().unwrap_or(0)),
             );
 
             let mut req = ReqBuf::new(ethtool_id, NLM_F_REQUEST, seq, ETHTOOL_MSG_LINKMODES_GET, 1);
@@ -448,7 +448,7 @@ pub fn run_tests() {
             t.ok(
                 b"ethnl_eth_linkmodes",
                 r == Ok(true) && got_speed,
-                r.err().unwrap_or(0) as i64,
+                i64::from(r.err().unwrap_or(0)),
             );
 
             let mut req = ReqBuf::new(ethtool_id, NLM_F_REQUEST, seq, ETHTOOL_MSG_RINGS_GET, 1);
@@ -467,7 +467,7 @@ pub fn run_tests() {
             t.ok(
                 b"ethnl_eth_rings",
                 r == Ok(true) && rx_max > 0,
-                rx_max as i64,
+                i64::from(rx_max),
             );
         }
     }

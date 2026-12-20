@@ -38,7 +38,7 @@ pub fn run_tests() {
     let bb = sys_open(c"/bin/busybox", O_RDONLY, 0) as i32;
     let bin = sys_open(c"/bin", O_RDONLY | O_DIRECTORY, 0) as i32;
     if bb < 0 || bin < 0 {
-        verdict_detail(b"EXECVEAT_FEXECVE", false, bb.min(bin) as i64);
+        verdict_detail(b"EXECVEAT_FEXECVE", false, i64::from(bb.min(bin)));
         return;
     }
     check(b"EXECVEAT_FEXECVE", bb, c"", AT_EMPTY_PATH, 0);
@@ -81,7 +81,7 @@ fn noexec_fd() {
     sys_wait4(pid, Some(&mut st), 0, None);
     sys_close(sv[0] as u64);
     if n != 1 || fd < 0 {
-        verdict_detail(name, false, -100 - ((st >> 8) & 0xff) as i64);
+        verdict_detail(name, false, -100 - i64::from((st >> 8) & 0xff));
         return;
     }
     check(name, fd, c"", AT_EMPTY_PATH, EACCES);
@@ -127,5 +127,5 @@ fn check(name: &[u8], dirfd: i32, path: &CStr, flags: i32, errno: i64) {
         return;
     }
     let code = if st & 0x7f == 0 { (st >> 8) & 0xff } else { -1 };
-    verdict_detail(name, code as i64 == errno, code as i64);
+    verdict_detail(name, i64::from(code) == errno, i64::from(code));
 }

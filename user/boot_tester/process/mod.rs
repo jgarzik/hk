@@ -1,5 +1,6 @@
 //! Process, credential and namespace tests
 
+pub mod basics;
 pub mod cap_prctl;
 pub mod capabilities;
 pub mod caps_checks;
@@ -23,7 +24,6 @@ pub mod pidns_proc;
 pub mod prctl;
 pub mod prctl_extra;
 pub mod preempt;
-pub mod process;
 pub mod reboot_cad;
 pub mod rlimit;
 pub mod sched_ids;

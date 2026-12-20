@@ -88,7 +88,7 @@ fn wait_ok(name: &[u8], pid: i64) {
     if st == 0 {
         println(b":OK");
     } else {
-        fail_num(b":FAIL child status ", st as i64);
+        fail_num(b":FAIL child status ", i64::from(st));
     }
 }
 
@@ -135,7 +135,7 @@ fn mode_of(path: &CStr) -> i64 {
     if sys_stat(path, &mut st) != 0 {
         return -1;
     }
-    (st.st_mode & 0o7777) as i64
+    i64::from(st.st_mode & 0o7777)
 }
 
 fn owner_of(path: &CStr) -> (i64, i64) {
@@ -143,7 +143,7 @@ fn owner_of(path: &CStr) -> (i64, i64) {
     if sys_stat(path, &mut st) != 0 {
         return (-1, -1);
     }
-    (st.st_uid as i64, st.st_gid as i64)
+    (i64::from(st.st_uid), i64::from(st.st_gid))
 }
 
 /// open + close; returns the open result (fd >= 0 mapped to 0)
@@ -332,7 +332,7 @@ fn t_chmod(n: &[u8]) -> u64 {
     f += chk(n, b"other", sys_chmod(c"/tmp/dac/f666", 0o777), EPERM);
     let p = c"/tmp/dac/sticky/cm";
     let fd = sys_open(p, O_CREAT | O_WRONLY, 0o644);
-    f += chk(n, b"create", (fd >= 0) as i64, 1);
+    f += chk(n, b"create", i64::from(fd >= 0), 1);
     f += chk(n, b"fchmod own", sys_fchmod(fd as i32, 0o2755), 0);
     f += chk(n, b"own mode", mode_of(p), 0o2755);
     sys_close(fd as u64);
@@ -446,8 +446,8 @@ fn t_owner_new(n: &[u8]) -> u64 {
     let p = c"/tmp/dac/sticky/own";
     f += chk(n, b"create", try_open(p, O_CREAT | O_WRONLY), 0);
     let (u, g) = owner_of(p);
-    f += chk(n, b"uid", u, USER as i64);
-    f += chk(n, b"gid", g, USER as i64);
+    f += chk(n, b"uid", u, i64::from(USER));
+    f += chk(n, b"gid", g, i64::from(USER));
     f += chk(n, b"umask", mode_of(p), 0o600);
     sys_unlink(p);
     let q = c"/tmp/dac/sgid/f";
@@ -478,7 +478,7 @@ fn t_suid_write(n: &[u8]) -> u64 {
     let mut f = 0;
     let p = c"/tmp/dac/suid";
     let fd = sys_open(p, O_WRONLY, 0);
-    f += chk(n, b"open", (fd >= 0) as i64, 1);
+    f += chk(n, b"open", i64::from(fd >= 0), 1);
     f += chk(n, b"write", sys_write(fd as u64, b"x"), 1);
     sys_close(fd as u64);
     f += chk(n, b"mode", mode_of(p), 0o777);

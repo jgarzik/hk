@@ -178,7 +178,7 @@ fn statx(p: &CStr, mask: u32) -> Statx {
 
 /// The path /proc/self/fd/<fd> links to, in `b`
 fn fd_link(fd: i32, b: &mut [u8; 64]) -> usize {
-    let p: Path = Path::new().add(b"/proc/self/fd/").add(fd);
+    let p: Path = Path::new().with(b"/proc/self/fd/").with(fd);
     sys_readlink(&p, &mut b[..64]).max(0) as usize
 }
 

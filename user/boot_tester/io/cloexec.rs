@@ -80,6 +80,6 @@ fn test_exec(name: &[u8], shared: bool) {
     verdict(
         name,
         pid > 0 && st == 0 && mine == FD_CLOEXEC,
-        (st as i64) * 100 + mine,
+        i64::from(st) * 100 + mine,
     );
 }

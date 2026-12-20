@@ -98,8 +98,8 @@ fn test_refused_connected() {
     t.eq(b"recv", recv(c, &mut buf, MSG_DONTWAIT), ECONNREFUSED);
     t.eq(b"recv again", recv(c, &mut buf, MSG_DONTWAIT), EAGAIN);
     send(c, b"d", 0);
-    t.eq(b"SO_ERROR", getint(c, SO_ERROR).1 as i64, 111);
-    t.eq(b"SO_ERROR clear", getint(c, SO_ERROR).1 as i64, 0);
+    t.eq(b"SO_ERROR", i64::from(getint(c, SO_ERROR).1), 111);
+    t.eq(b"SO_ERROR clear", i64::from(getint(c, SO_ERROR).1), 0);
     // Without IP_RECVERR nothing is queued
     t.eq(b"errqueue", recv(c, &mut buf, MSG_ERRQUEUE), EAGAIN);
     close(c);
@@ -113,7 +113,7 @@ fn test_refused_unconnected() {
     let (fd, _) = udp_lo();
     t.eq(b"send 1", send_to(fd, b"a", LO, p, 0), 1);
     t.eq(b"send 2", send_to(fd, b"b", LO, p, 0), 1);
-    t.eq(b"SO_ERROR", getint(fd, SO_ERROR).1 as i64, 0);
+    t.eq(b"SO_ERROR", i64::from(getint(fd, SO_ERROR).1), 0);
     close(fd);
     t.done();
 }
@@ -127,21 +127,21 @@ fn test_recverr() {
     t.eq(b"IP_RECVERR", setint(fd, IP_RECVERR, 1), 0);
     t.eq(b"sendto", send_to(fd, b"hello", LO, p, 0), 5);
     let (_, rev) = poll1(fd, 0, 1000);
-    t.ok(b"POLLERR", rev & POLLERR != 0, rev as i64);
+    t.ok(b"POLLERR", rev & POLLERR != 0, i64::from(rev));
     let mut buf = [0u8; 64];
     let (n, fl, ee, ip, port) = recv_err(fd, &mut buf);
     t.ok(b"payload", n == 5 && &buf[..5] == b"hello", n);
-    t.ok(b"MSG_ERRQUEUE", fl & MSG_ERRQUEUE != 0, fl as i64);
-    t.ok(b"name", ip == LO && port == p, port as i64);
+    t.ok(b"MSG_ERRQUEUE", fl & MSG_ERRQUEUE != 0, i64::from(fl));
+    t.ok(b"name", ip == LO && port == p, i64::from(port));
     match ee {
         Some(e) => {
-            t.eq(b"errno", e.errno as i64, 111);
-            t.eq(b"origin", e.origin as i64, SO_EE_ORIGIN_ICMP as i64);
-            t.ok(b"type/code", e.ty == 3 && e.code == 3, e.ty as i64);
+            t.eq(b"errno", i64::from(e.errno), 111);
+            t.eq(b"origin", i64::from(e.origin), i64::from(SO_EE_ORIGIN_ICMP));
+            t.ok(b"type/code", e.ty == 3 && e.code == 3, i64::from(e.ty));
             t.ok(
                 b"offender",
                 e.off_family == 2 && e.offender == LO,
-                e.off_family as i64,
+                i64::from(e.off_family),
             );
         }
         None => {
@@ -149,9 +149,9 @@ fn test_recverr() {
         }
     }
     t.eq(b"empty", recv(fd, &mut buf, MSG_ERRQUEUE), EAGAIN);
-    t.eq(b"SO_ERROR cleared", getint(fd, SO_ERROR).1 as i64, 0);
+    t.eq(b"SO_ERROR cleared", i64::from(getint(fd, SO_ERROR).1), 0);
     let (_, rev) = poll1(fd, 0, 0);
-    t.ok(b"no POLLERR", rev & POLLERR == 0, rev as i64);
+    t.ok(b"no POLLERR", rev & POLLERR == 0, i64::from(rev));
     // Truncated payload
     send_to(fd, b"hello", LO, p, 0);
     let (n, fl, _, _, _) = recv_err(fd, &mut buf[..2]);
@@ -185,12 +185,12 @@ fn test_hostunreach() {
         t.ok(
             b"ee",
             e.errno == 113 && e.ty == 3 && e.code == 1,
-            e.errno as i64,
+            i64::from(e.errno),
         );
         t.ok(
             b"offender",
             e.offender == [10, 0, 2, 15],
-            e.offender[3] as i64,
+            i64::from(e.offender[3]),
         );
     } else {
         t.ok(b"ee", false, 0);
@@ -219,7 +219,7 @@ fn test_local_emsgsize() {
         t.ok(
             b"ee",
             e.errno == 90 && e.origin == SO_EE_ORIGIN_LOCAL && e.info == 1500,
-            e.info as i64,
+            i64::from(e.info),
         );
     } else {
         t.ok(b"ee", false, 0);
@@ -266,7 +266,7 @@ fn test_pmtu_flush() {
     let u = udp();
     t.eq(b"bind", bind(u, ME, 0), 0);
     t.eq(b"connect", connect(u, DST, 9), 0);
-    t.eq(b"mtu before", getint(u, IP_MTU).1 as i64, 1500);
+    t.eq(b"mtu before", i64::from(getint(u, IP_MTU).1), 1500);
     let r = sys_socket(AF_INET, hk_syscall::SOCK_RAW, IPPROTO_ICMP) as i32;
     let mut pkt = [0u8; 64];
     let n = frag_needed(&mut pkt, 1280, ME, port(u), DST, 9);
@@ -279,7 +279,7 @@ fn test_pmtu_flush() {
         }
         crate::net::nl::msleep(20);
     }
-    t.eq(b"mtu learned", mtu as i64, 1280);
+    t.eq(b"mtu learned", i64::from(mtu), 1280);
     // The error the frag-needed left (EMSGSIZE on Linux) is cleared
     getint(u, SO_ERROR);
     t.eq(
@@ -288,7 +288,7 @@ fn test_pmtu_flush() {
         2,
     );
     t.eq(b"send", send(u, b"x", 0), 1);
-    t.eq(b"mtu after flush", getint(u, IP_MTU).1 as i64, 1500);
+    t.eq(b"mtu after flush", i64::from(getint(u, IP_MTU).1), 1500);
     close(r);
     close(u);
     t.done();
@@ -356,10 +356,10 @@ pub fn run_ping_tests() {
 /// ping_group_range gates creation by effective group, root included
 fn test_ping_group() {
     let mut t = T::new(b"PING_GROUP");
-    t.eq(b"default EACCES", ping_socket() as i64, EACCES);
+    t.eq(b"default EACCES", i64::from(ping_socket()), EACCES);
     t.eq(b"set 0 0", write_file(PING_RANGE, b"0 0"), 3);
     let fd = ping_socket();
-    t.ok(b"root gid 0", fd >= 0, fd as i64);
+    t.ok(b"root gid 0", fd >= 0, i64::from(fd));
     close(fd);
     fn child(range: &[u8]) -> i32 {
         write_file(PING_RANGE, range);
@@ -375,8 +375,8 @@ fn test_ping_group() {
         sys_wait4(pid, Some(&mut st), 0, None);
         (st >> 8) & 0xff
     }
-    t.eq(b"gid 100 outside", child(b"0 0") as i64, 13);
-    t.eq(b"gid 100 inside", child(b"100 100") as i64, 0);
+    t.eq(b"gid 100 outside", i64::from(child(b"0 0")), 13);
+    t.eq(b"gid 100 inside", i64::from(child(b"100 100")), 0);
     write_file(PING_RANGE, b"1 0");
     t.done();
 }
@@ -425,14 +425,14 @@ fn test_ping_lo() {
     t.ok(
         b"reply",
         buf[0] == 0 && buf[1] == 0 && ip == LO,
-        buf[0] as i64,
+        i64::from(buf[0]),
     );
     t.eq(
         b"id",
-        u16::from_be_bytes([buf[4], buf[5]]) as i64,
-        ident as i64,
+        i64::from(u16::from_be_bytes([buf[4], buf[5]])),
+        i64::from(ident),
     );
-    t.eq(b"seq", u16::from_be_bytes([buf[6], buf[7]]) as i64, 7);
+    t.eq(b"seq", i64::from(u16::from_be_bytes([buf[6], buf[7]])), 7);
     t.ok(b"payload", &buf[8..14] == b"hkping", 0);
     // connect + send
     t.eq(b"connect", connect(fd, LO, 0), 0);
@@ -501,7 +501,7 @@ fn test_ping_netns_exit() {
         }
     }
     let fd = ping_socket();
-    t.ok(b"socket after", fd >= 0, fd as i64);
+    t.ok(b"socket after", fd >= 0, i64::from(fd));
     close(fd);
     t.done();
 }
@@ -520,7 +520,7 @@ fn test_ping_rebind() {
     t.eq(b"device", super::disconnect::bind_lo_dev(fd), 0);
     t.eq(b"disconnect", super::disconnect::disconnect(fd), 0);
     t.eq(b"no device", super::disconnect::dev_len(fd), 0);
-    t.eq(b"unhashed", port(fd) as i64, 0);
+    t.eq(b"unhashed", i64::from(port(fd)), 0);
     for round in 0..3 {
         t.eq(b"send again", send_to(fd, &req[..n], LO, 0, 0), n as i64);
         let (r, _) = recv_wait(fd, &mut buf, 2000);
@@ -549,10 +549,10 @@ fn test_ping_errors() {
     close(fd);
     let a = ping_socket();
     t.eq(b"bind", bind(a, LO, 4444), 0);
-    t.eq(b"ident", port(a) as i64, 4444);
+    t.eq(b"ident", i64::from(port(a)), 4444);
     let b = ping_socket();
     // Ping sockets start with SO_REUSEADDR (INET_PROTOSW_REUSE)
-    t.eq(b"reuse default", getint(b, SO_REUSEADDR).1 as i64, 1);
+    t.eq(b"reuse default", i64::from(getint(b, SO_REUSEADDR).1), 1);
     setint(b, SO_REUSEADDR, 0);
     t.eq(b"busy", bind(b, ANY, 4444), EADDRINUSE);
     let c = ping_socket();
@@ -619,7 +619,7 @@ fn test_ping_unreach() {
         n as i64,
     );
     let (r, rev) = poll1(fd, 0, 7000);
-    t.ok(b"POLLERR", r == 1 && rev & POLLERR != 0, rev as i64);
+    t.ok(b"POLLERR", r == 1 && rev & POLLERR != 0, i64::from(rev));
     let mut buf = [0u8; 64];
     let (m, _, ee, ip, _) = recv_err(fd, &mut buf);
     t.ok(

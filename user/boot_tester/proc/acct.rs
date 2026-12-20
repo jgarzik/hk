@@ -159,8 +159,8 @@ fn test_acct_group_once() {
     }
     let pid = sys_fork();
     if pid == 0 {
-        for i in 0..THREADS {
-            WORKERS[i].start(sleeper, 0);
+        for w in WORKERS.iter().take(THREADS) {
+            w.start(sleeper, 0);
         }
         let ts = Timespec {
             tv_sec: 0,
@@ -183,11 +183,11 @@ fn test_acct_group_once() {
     let n = sys_read(fd as u64, &mut buf).max(0) as usize;
     sys_close(fd as u64);
     sys_unlink(path);
-    let pid_of = |r: &[u8]| u32::from_ne_bytes([r[16], r[17], r[18], r[19]]) as i64;
+    let pid_of = |r: &[u8]| i64::from(u32::from_ne_bytes([r[16], r[17], r[18], r[19]]));
     let recs = buf[..n - n % 64].chunks(64);
     let count = |p| recs.clone().filter(|r| pid_of(r) == p).count();
     let (child, second, me) = (count(pid), count(other), count(sys_getpid()));
-    if n % 64 == 0 && child == 1 && second == 1 && me == 1 {
+    if n.is_multiple_of(64) && child == 1 && second == 1 && me == 1 {
         pass(b"ACCT_GROUP_ONCE");
     } else {
         print(b"ACCT_GROUP_ONCE:FAIL bytes ");
@@ -280,7 +280,7 @@ fn test_acct_asu() {
     let n = sys_read(fd as u64, &mut buf).max(0) as usize;
     sys_close(fd as u64);
     sys_unlink(path);
-    let pid_of = |r: &[u8]| u32::from_ne_bytes([r[16], r[17], r[18], r[19]]) as i64;
+    let pid_of = |r: &[u8]| i64::from(u32::from_ne_bytes([r[16], r[17], r[18], r[19]]));
     let flag_of = |pid| {
         buf[..n - n % 64]
             .chunks(64)
@@ -293,11 +293,11 @@ fn test_acct_asu() {
         pass(b"ACCT_ASU");
     } else {
         print(b"ACCT_ASU:FAIL plain ");
-        print_num(p as i64);
+        print_num(i64::from(p));
         print(b" privileged ");
-        print_num(q as i64);
+        print_num(i64::from(q));
         print(b" unneeded ");
-        print_num(u as i64);
+        print_num(i64::from(u));
         println(b"");
     }
 }

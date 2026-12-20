@@ -118,7 +118,7 @@ fn listener(backlog: i32) -> (i32, u16) {
 /// or None
 fn handshake(t: &mut T, peer: &Peer, pl: u16, y: u32) -> Option<u32> {
     t.eq(b"peer syn", peer.send(pl, y, 0, SYN), 40);
-    let (f, s, a) = got(peer.from(pl, 1000));
+    let (f, s, a) = got(peer.next_from(pl, 1000));
     if !t.ok(b"syn-ack", f == i64::from(SYN | ACK) && a == y + 1, f) {
         return None;
     }
@@ -159,7 +159,7 @@ fn test_accept_emfile() {
     t.eq(b"at the limit", acc(), -24);
     hk_syscall::sys_setrlimit(RLIMIT_NOFILE, &old);
     let s = accept_in(l, 2000);
-    t.ok(b"accept", s >= 0, s as i64);
+    t.ok(b"accept", s >= 0, i64::from(s));
     let mut b = [0u8; 4];
     t.eq(b"its data", recv(s, &mut b, 0), 2);
     close(s);
@@ -184,16 +184,16 @@ fn test_tw_isn() {
     // The server closes first: FIN, ACKed; the peer's FIN takes it to
     // TIME_WAIT
     close(a);
-    let (f, seq, _) = got(peer.from(pl, 1000));
+    let (f, seq, _) = got(peer.next_from(pl, 1000));
     t.ok(b"fin", f == i64::from(FIN | ACK) && seq == s + 1, f);
     t.eq(b"peer ack", peer.send(pl, Y + 1, s + 2, ACK), 40);
     t.eq(b"peer fin", peer.send(pl, Y + 1, s + 2, FIN | ACK), 40);
-    let (f, _, ack) = got(peer.from(pl, 1000));
+    let (f, _, ack) = got(peer.next_from(pl, 1000));
     t.ok(b"time_wait ack", f == i64::from(ACK) && ack == Y + 2, f);
     // A new SYN beyond the old sequence space takes the tuple over
     let y2 = Y + 100_000;
     t.eq(b"takeover syn", peer.send(pl, y2, 0, SYN), 40);
-    let (f, seq, ack) = got(peer.from(pl, 1000));
+    let (f, seq, ack) = got(peer.next_from(pl, 1000));
     t.ok(b"syn-ack", f == i64::from(SYN | ACK) && ack == y2 + 1, f);
     let isn = (s + 2).wrapping_add(65535 + 2);
     if !host_mode() {
@@ -234,13 +234,13 @@ fn test_syncookie() {
     let before = names.map(tcpext);
     let (l, pl) = listener(1);
     // One request fills the SYN queue of backlog 1
-    t.eq(b"syn", peer.send_full(P1, pl, Y, 0, SYN, &[], &[]), 40);
-    let (f, _, _) = got(peer.from_to(pl, P1, 1000));
+    t.eq(b"syn", peer.send_full((P1, pl), Y, 0, SYN, &[], &[]), 40);
+    let (f, _, _) = got(peer.next_from_to(pl, P1, 1000));
     t.eq(b"syn-ack", f, i64::from(SYN | ACK));
     // The next SYN gets a cookie
-    let r = peer.send_full(P2, pl, Y, 0, SYN, &syn_opts(100), &[]);
+    let r = peer.send_full((P2, pl), Y, 0, SYN, &syn_opts(100), &[]);
     t.eq(b"cookie syn", r, 60);
-    let sa = peer.from_to(pl, P2, 1000).unwrap_or_default();
+    let sa = peer.next_from_to(pl, P2, 1000).unwrap_or_default();
     t.ok(
         b"cookie syn-ack",
         sa.flags == SYN | ACK && sa.ack == Y + 1,
@@ -255,7 +255,7 @@ fn test_syncookie() {
     t.ok(b"cookie wscale", sa.ws.is_some(), 0);
     // Its ACK, with data, makes the connection
     let ack = ts_opt(101, tsval);
-    let r = peer.send_full(P2, pl, Y + 1, sa.seq + 1, ACK, &ack, b"hello");
+    let r = peer.send_full((P2, pl), Y + 1, sa.seq + 1, ACK, &ack, b"hello");
     t.eq(b"cookie ack", r, 57);
     let a = accept_in(l, 1000);
     t.ok(b"accept", a >= 0, i64::from(a));
@@ -265,15 +265,15 @@ fn test_syncookie() {
     t.eq(b"data", recv(a, &mut b, MSG_DONTWAIT), 5);
     t.ok(b"data bytes", &b[..5] == b"hello", 0);
     // A forged cookie: RST
-    let r = peer.send_full(P3, pl, Y + 1, 0x1234_5678, ACK, &[], &[]);
+    let r = peer.send_full((P3, pl), Y + 1, 0x1234_5678, ACK, &[], &[]);
     t.eq(b"forged ack", r, 40);
-    let (f, seq, _) = got(peer.from_to(pl, P3, 1000));
+    let (f, seq, _) = got(peer.next_from_to(pl, P3, 1000));
     t.ok(b"reset", f == i64::from(RST) && seq == 0x1234_5678, f);
     // A valid cookie whose timestamp names an option turned off since:
     // the listener answers the ACK with a RST (cookie_timestamp_decode
     // fails, cookie_v4_check returns the listener)
-    peer.send_full(P4, pl, Y, 0, SYN, &syn_opts(200), &[]);
-    let sa = peer.from_to(pl, P4, 1000).unwrap_or_default();
+    peer.send_full((P4, pl), Y, 0, SYN, &syn_opts(200), &[]);
+    let sa = peer.next_from_to(pl, P4, 1000).unwrap_or_default();
     t.ok(
         b"sack cookie",
         sa.flags == SYN | ACK && sa.ts.is_some(),
@@ -282,8 +282,8 @@ fn test_syncookie() {
     let (tsval, _) = sa.ts.unwrap_or((0, 0));
     t.eq(b"sack off", write_file(SACK, b"0"), 1);
     let ack = ts_opt(201, tsval);
-    peer.send_full(P4, pl, Y + 1, sa.seq + 1, ACK, &ack, &[]);
-    let (f, seq, _) = got(peer.from_to(pl, P4, 1000));
+    peer.send_full((P4, pl), Y + 1, sa.seq + 1, ACK, &ack, &[]);
+    let (f, seq, _) = got(peer.next_from_to(pl, P4, 1000));
     t.eq(b"sack on", write_file(SACK, b"1"), 1);
     t.ok(
         b"decode reset",
@@ -296,7 +296,7 @@ fn test_syncookie() {
         t.ok(n, after[i] == before[i] + want, after[i] - before[i]);
     }
     abort(a);
-    peer.send_full(P1, pl, Y + 1, 0, RST, &[], &[]);
+    peer.send_full((P1, pl), Y + 1, 0, RST, &[], &[]);
     close(l);
     t.done();
 }
@@ -321,15 +321,15 @@ fn test_max_syn_backlog() {
     let (l, pl) = listener(100);
     // Four requests fit: 4 - qlen < 4 / 4 only at qlen 4
     for i in 0..4u16 {
-        peer.send_full(7801 + i, pl, Y, 0, SYN, &[], &[]);
-        let (f, _, _) = got(peer.from_to(pl, 7801 + i, 1000));
+        peer.send_full((7801 + i, pl), Y, 0, SYN, &[], &[]);
+        let (f, _, _) = got(peer.next_from_to(pl, 7801 + i, 1000));
         t.eq(b"syn-ack", f, i64::from(SYN | ACK));
     }
-    peer.send_full(7805, pl, Y, 0, SYN, &[], &[]);
-    t.eq(b"dropped", got(peer.from_to(pl, 7805, 500)).0, -1);
+    peer.send_full((7805, pl), Y, 0, SYN, &[], &[]);
+    t.eq(b"dropped", got(peer.next_from_to(pl, 7805, 500)).0, -1);
     t.eq(b"ListenDrops", tcpext(b"ListenDrops") - drops, 1);
     for i in 0..4u16 {
-        peer.send_full(7801 + i, pl, Y + 1, 0, RST, &[], &[]);
+        peer.send_full((7801 + i, pl), Y + 1, 0, RST, &[], &[]);
     }
     close(l);
     write_file(COOKIES, b"1");
@@ -352,7 +352,7 @@ fn test_defer_accept() {
     sys_listen(l, 8);
     let drops = tcpext(b"TCPDeferAcceptDrop");
     t.eq(b"syn", peer.send(pl, Y, 0, SYN), 40);
-    let (f, s, _) = got(peer.from(pl, 1000));
+    let (f, s, _) = got(peer.next_from(pl, 1000));
     t.eq(b"syn-ack", f, i64::from(SYN | ACK));
     // The bare ACK is dropped: nothing to accept
     t.eq(b"bare ack", peer.send(pl, Y + 1, s + 1, ACK), 40);
@@ -363,7 +363,7 @@ fn test_defer_accept() {
         1,
     );
     // Data completes it
-    let r = peer.send_full(PEER_PORT, pl, Y + 1, s + 1, ACK, &[], b"hi");
+    let r = peer.send_full((PEER_PORT, pl), Y + 1, s + 1, ACK, &[], b"hi");
     t.eq(b"data", r, 42);
     let a = accept_in(l, 1000);
     t.ok(b"accept", a >= 0, i64::from(a));
@@ -377,11 +377,11 @@ fn test_defer_accept() {
     bind(c, LO, 0);
     t.eq(b"connect", connect(c, VOID, PEER_PORT), EINPROGRESS);
     let pc = port(c);
-    let (f, iss, _) = got(peer.from(pc, 1000));
+    let (f, iss, _) = got(peer.next_from(pc, 1000));
     t.eq(b"client syn", f, i64::from(SYN));
     let start = now_ms();
     t.eq(b"peer syn-ack", peer.send(pc, S, iss + 1, SYN | ACK), 40);
-    let (f, _, ack) = got(peer.from(pc, 1000));
+    let (f, _, ack) = got(peer.next_from(pc, 1000));
     let waited = now_ms() - start;
     t.ok(b"ack", f == i64::from(ACK) && ack == S + 1, f);
     t.ok(b"delayed", (150..1000).contains(&waited), waited as i64);
@@ -417,8 +417,8 @@ fn test_fastopen_server() {
     t.eq(b"TCP_FASTOPEN", setint(l, TCP_FASTOPEN, 5), 0);
     sys_listen(l, 8);
     // A cookie request
-    peer.send_full(P1, pl, Y, 0, SYN, &[34, 2, 1, 1], &[]);
-    let sa = peer.from_to(pl, P1, 1000).unwrap_or_default();
+    peer.send_full((P1, pl), Y, 0, SYN, &[34, 2, 1, 1], &[]);
+    let sa = peer.next_from_to(pl, P1, 1000).unwrap_or_default();
     t.ok(
         b"syn-ack",
         sa.flags == SYN | ACK && sa.ack == Y + 1,
@@ -426,14 +426,14 @@ fn test_fastopen_server() {
     );
     let (clen, cookie) = sa.foc.unwrap_or_default();
     t.eq(b"cookie", clen as i64, 8);
-    peer.send_full(P1, pl, Y + 1, 0, RST, &[], &[]);
+    peer.send_full((P1, pl), Y + 1, 0, RST, &[], &[]);
     // The cookie with data: accepted at once
     let mut opt = [0u8; 12];
     opt[..2].copy_from_slice(&[34, 10]);
     opt[2..10].copy_from_slice(&cookie[..8]);
     opt[10..].copy_from_slice(&[1, 1]);
-    peer.send_full(P2, pl, Y, 0, SYN, &opt, b"hello");
-    let sa = peer.from_to(pl, P2, 1000).unwrap_or_default();
+    peer.send_full((P2, pl), Y, 0, SYN, &opt, b"hello");
+    let sa = peer.next_from_to(pl, P2, 1000).unwrap_or_default();
     t.ok(
         b"data acked",
         sa.flags == SYN | ACK && sa.ack == Y + 6,
@@ -447,18 +447,18 @@ fn test_fastopen_server() {
     t.eq(b"recv", recv(a, &mut b, MSG_DONTWAIT), 5);
     t.ok(b"bytes", &b[..5] == b"hello", 0);
     t.eq(b"send", send(a, b"ok", MSG_DONTWAIT), 2);
-    let d = peer.from_to(pl, P2, 1000).unwrap_or_default();
+    let d = peer.next_from_to(pl, P2, 1000).unwrap_or_default();
     t.ok(
         b"sent early",
         d.len == 2 && d.seq == sa.seq + 1,
         d.len as i64,
     );
-    peer.send_full(P2, pl, Y + 6, sa.seq + 3, ACK, &[], &[]);
+    peer.send_full((P2, pl), Y + 6, sa.seq + 3, ACK, &[], &[]);
     // A wrong cookie: the SYN alone is acknowledged, with the cookie
     let mut bad = opt;
     bad[2..10].fill(0);
-    peer.send_full(P3, pl, Y, 0, SYN, &bad, b"hello");
-    let sa = peer.from_to(pl, P3, 1000).unwrap_or_default();
+    peer.send_full((P3, pl), Y, 0, SYN, &bad, b"hello");
+    let sa = peer.next_from_to(pl, P3, 1000).unwrap_or_default();
     t.ok(
         b"syn only",
         sa.flags == SYN | ACK && sa.ack == Y + 1,
@@ -469,7 +469,7 @@ fn test_fastopen_server() {
         sa.foc.is_some_and(|(n, c)| n == 8 && c == cookie),
         0,
     );
-    peer.send_full(P3, pl, Y + 1, 0, RST, &[], &[]);
+    peer.send_full((P3, pl), Y + 1, 0, RST, &[], &[]);
     // A plain child's buffer, tuned as its handshake completes, is the
     // Fast Open child's (same MSS and window)
     if handshake(&mut t, &peer, pl, Y + 100).is_some() {

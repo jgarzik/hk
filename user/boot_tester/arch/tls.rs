@@ -73,7 +73,7 @@ fn test_ptrace_regs() {
     sys_wait4(pid, Some(&mut st), 0, None);
     let mut regs = [0u64; 27];
     let mut r = sys_ptrace(PTRACE_GETREGS, pid, 0, &mut regs);
-    let mut bad = (r != 0) as i64;
+    let mut bad = i64::from(r != 0);
     let good = regs;
     for idx in [FS_BASE, GS_BASE] {
         for &v in bad_bases() {
@@ -128,11 +128,12 @@ fn test_clone_settls() {
         let pid = unsafe { clone_raw(SIGCHLD | CLONE_SETTLS, 0, 0, 0, V) };
         if pid == 0 {
             let t: u64;
+            // SAFETY: reads the TLS register
             unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) t) };
-            sys_exit((t != V) as u64);
+            sys_exit(u64::from(t != V));
         }
         let mut st = 0i32;
         sys_wait4(pid, Some(&mut st), 0, None);
-        verdict(b"TLS_CLONE_RANGE", pid > 0 && st == 0, st as i64);
+        verdict(b"TLS_CLONE_RANGE", pid > 0 && st == 0, i64::from(st));
     }
 }

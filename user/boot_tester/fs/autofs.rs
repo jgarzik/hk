@@ -3,6 +3,7 @@
 
 use crate::helpers::{print, print_num};
 use core::ffi::CStr;
+use hk_syscall::from_bytes;
 use hk_syscall::*;
 
 const AUTOFS_SUPER_MAGIC: u32 = 0x0187;
@@ -55,6 +56,21 @@ struct AutofsV5Packet {
     name: [u8; 256],
     _pad: u32,
 }
+
+hk_syscall::pod!(AutofsV5Packet {
+    proto_version,
+    ptype,
+    wait_queue_token,
+    dev,
+    ino,
+    uid,
+    gid,
+    pid,
+    tgid,
+    len,
+    name,
+    _pad,
+});
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -162,17 +178,17 @@ fn read_exact(fd: i32, buf: &mut [u8]) -> i64 {
 }
 
 fn ensure_autofs_loaded() -> i32 {
-    let fd = sys_open(c"/dev/autofs", O_RDONLY as u32, 0);
+    let fd = sys_open(c"/dev/autofs", O_RDONLY, 0);
     if fd >= 0 {
         return fd as i32;
     }
     // Reference Linux builds autofs4 as a module (staged in /lib/modules/autofs4.ko).
-    let kfd = sys_open(c"/lib/modules/autofs4.ko", O_RDONLY as u32, 0);
+    let kfd = sys_open(c"/lib/modules/autofs4.ko", O_RDONLY, 0);
     if kfd >= 0 {
         let _ = sys_finit_module(kfd as i32, c"", 0);
         sys_close(kfd as u64);
     }
-    sys_open(c"/dev/autofs", O_RDONLY as u32, 0) as i32
+    sys_open(c"/dev/autofs", O_RDONLY, 0) as i32
 }
 
 fn wait_child(pid: i64) -> i32 {
@@ -194,7 +210,7 @@ pub fn run_tests() {
     // 1. /dev/autofs VERSION ioctl
     let devfd = ensure_autofs_loaded();
     if devfd < 0 {
-        fail(b"AUTOFS_DEV", b"open_dev_autofs", devfd as i64);
+        fail(b"AUTOFS_DEV", b"open_dev_autofs", i64::from(devfd));
         return;
     }
     let mut ver = AutofsDevIoctlBuf::new(-1, b"");
@@ -264,13 +280,13 @@ pub fn run_tests() {
 
     let mut pv = AutofsDevIoctlBuf::new(ioctlfd, b"");
     if sys_ioctl(devfd, AUTOFS_DEV_IOCTL_PROTOVER, &mut pv) != 0 || pv.arg0 != 5 {
-        fail(b"AUTOFS_DIRECT", b"protover", pv.arg0 as i64);
+        fail(b"AUTOFS_DIRECT", b"protover", i64::from(pv.arg0));
         return;
     }
 
     let mut psv = AutofsDevIoctlBuf::new(ioctlfd, b"");
     if sys_ioctl(devfd, AUTOFS_DEV_IOCTL_PROTOSUBVER, &mut psv) != 0 || psv.arg0 < 2 {
-        fail(b"AUTOFS_DIRECT", b"protosubver", psv.arg0 as i64);
+        fail(b"AUTOFS_DIRECT", b"protosubver", i64::from(psv.arg0));
         return;
     }
 
@@ -291,7 +307,7 @@ pub fn run_tests() {
 
     let mut ask = AutofsDevIoctlBuf::new(ioctlfd, b"");
     if sys_ioctl(devfd, AUTOFS_DEV_IOCTL_ASKUMOUNT, &mut ask) != 0 || ask.arg0 != 1 {
-        fail(b"AUTOFS_DIRECT", b"askumount", ask.arg0 as i64);
+        fail(b"AUTOFS_DIRECT", b"askumount", i64::from(ask.arg0));
         return;
     }
 
@@ -299,7 +315,7 @@ pub fn run_tests() {
     let pid = sys_fork();
     if pid == 0 {
         let _ = sys_setsid();
-        let fd = sys_open(c"/tmp/auto_dir/sentinel", O_RDONLY as u32, 0);
+        let fd = sys_open(c"/tmp/auto_dir/sentinel", O_RDONLY, 0);
         if fd < 0 {
             sys_exit(10);
         }
@@ -318,12 +334,12 @@ pub fn run_tests() {
         fail(b"AUTOFS_DIRECT", b"read_pkt", rd);
         return;
     }
-    let pkt: AutofsV5Packet = unsafe { core::ptr::read_unaligned(pkt_bytes.as_ptr().cast()) };
+    let pkt: AutofsV5Packet = from_bytes(&pkt_bytes);
     if pkt.proto_version != 5
         || pkt.ptype != AUTOFS_PTYPE_MISSING_DIRECT
         || pkt.wait_queue_token == 0
     {
-        fail(b"AUTOFS_DIRECT", b"bad_pkt", pkt.ptype as i64);
+        fail(b"AUTOFS_DIRECT", b"bad_pkt", i64::from(pkt.ptype));
         return;
     }
 
@@ -332,7 +348,7 @@ pub fn run_tests() {
     if mr == 0 {
         let sfd = sys_open(
             c"/tmp/auto_dir/sentinel",
-            (O_CREAT | O_WRONLY | O_TRUNC) as u32,
+            O_CREAT | O_WRONLY | O_TRUNC,
             0o644,
         );
         if sfd >= 0 {
@@ -353,7 +369,7 @@ pub fn run_tests() {
     let _ = sys_rmdir(c"/tmp/auto_dir");
 
     if mr != 0 || rr != 0 || child_ec != 0 {
-        fail(b"AUTOFS_DIRECT", b"trigger_ready", child_ec as i64);
+        fail(b"AUTOFS_DIRECT", b"trigger_ready", i64::from(child_ec));
         return;
     }
     print(b"AUTOFS_DIRECT:OK\n");
@@ -388,11 +404,11 @@ pub fn run_tests() {
     let pid2 = sys_fork();
     if pid2 == 0 {
         let _ = sys_setsid();
-        let fd = sys_open(c"/tmp/auto_fail/nope", O_RDONLY as u32, 0);
-        sys_exit(if fd == -(ENOENT as i64) { 0 } else { 20 });
+        let fd = sys_open(c"/tmp/auto_fail/nope", O_RDONLY, 0);
+        sys_exit(if fd == -i64::from(ENOENT) { 0 } else { 20 });
     }
     let rd2 = read_exact(p2[0], &mut pkt_bytes);
-    let pkt2: AutofsV5Packet = unsafe { core::ptr::read_unaligned(pkt_bytes.as_ptr().cast()) };
+    let pkt2: AutofsV5Packet = from_bytes(&pkt_bytes);
     let mut fl = AutofsDevIoctlBuf::new(om2.ioctlfd, b"");
     fl.arg0 = pkt2.wait_queue_token;
     fl.arg1 = (-ENOENT) as u32;
@@ -404,7 +420,7 @@ pub fn run_tests() {
     let _ = sys_umount2(c"/tmp/auto_fail", MNT_DETACH);
     let _ = sys_rmdir(c"/tmp/auto_fail");
     if rd2 != pkt_bytes.len() as i64 || ec2 != 0 {
-        fail(b"AUTOFS_DIRECT_DENY", b"fail_reply", ec2 as i64);
+        fail(b"AUTOFS_DIRECT_DENY", b"fail_reply", i64::from(ec2));
         return;
     }
     print(b"AUTOFS_DIRECT_DENY:OK\n");
@@ -430,7 +446,7 @@ pub fn run_tests() {
         fail(b"AUTOFS_INDIRECT", b"mount", r);
         return;
     }
-    let dirfd = sys_open(c"/tmp/auto_ind", (O_RDONLY | O_DIRECTORY) as u32, 0);
+    let dirfd = sys_open(c"/tmp/auto_ind", O_RDONLY | O_DIRECTORY, 0);
     if dirfd < 0 {
         fail(b"AUTOFS_INDIRECT", b"open_root", dirfd);
         return;
@@ -453,23 +469,23 @@ pub fn run_tests() {
     if pid3 == 0 {
         let _ = sys_setsid();
         // Non-oz mkdir on indirect root must return EACCES without creating a phantom dir.
-        if sys_mkdir(c"/tmp/auto_ind/no_perm", 0o755) != -(EACCES as i64) {
+        if sys_mkdir(c"/tmp/auto_ind/no_perm", 0o755) != -i64::from(EACCES) {
             sys_exit(26);
         }
         // Miss below root (/tmp/auto_ind/sub/missing) must return ENOENT without triggering daemon.
         let mut lst = Stat::default();
-        if sys_lstat(c"/tmp/auto_ind/sub/missing", &mut lst) != -(ENOENT as i64) {
+        if sys_lstat(c"/tmp/auto_ind/sub/missing", &mut lst) != -i64::from(ENOENT) {
             sys_exit(27);
         }
         // RESOLVE_NO_XDEV: indirect root is not a managed transit point so
         // walking from sub -> ".." (root) succeeds, while stepping into root
         // child "sub" (DCACHE_MANAGE_TRANSIT) returns EXDEV on Linux.
-        let subfd = sys_open(c"/tmp/auto_ind/sub", (O_RDONLY | O_DIRECTORY) as u32, 0);
+        let subfd = sys_open(c"/tmp/auto_ind/sub", O_RDONLY | O_DIRECTORY, 0);
         if subfd < 0 {
             sys_exit(28);
         }
         let mut how = [0u8; 24];
-        how[0..8].copy_from_slice(&((O_RDONLY | O_DIRECTORY) as u64).to_ne_bytes());
+        how[0..8].copy_from_slice(&u64::from(O_RDONLY | O_DIRECTORY).to_ne_bytes());
         how[16..24].copy_from_slice(&RESOLVE_NO_XDEV.to_ne_bytes());
         let xfd = sys_openat2(subfd as i32, c"..", &how);
         sys_close(subfd as u64);
@@ -477,16 +493,16 @@ pub fn run_tests() {
             sys_exit(28);
         }
         sys_close(xfd as u64);
-        if sys_openat2(dirfd as i32, c"sub", &how) != -(EXDEV as i64) {
+        if sys_openat2(dirfd as i32, c"sub", &how) != -i64::from(EXDEV) {
             sys_exit(28);
         }
         // Linux follow_automount(): lstat on a missing indirect entry wakes the
         // daemon (negative trigger dentry); when the daemon replies FAIL, lstat
         // returns ENOENT without leaving a phantom directory.
-        if sys_lstat(c"/tmp/auto_ind/ghost_none", &mut lst) != -(ENOENT as i64) {
+        if sys_lstat(c"/tmp/auto_ind/ghost_none", &mut lst) != -i64::from(ENOENT) {
             sys_exit(29);
         }
-        let fd = sys_open(c"/tmp/auto_ind/item/msg", O_RDONLY as u32, 0);
+        let fd = sys_open(c"/tmp/auto_ind/item/msg", O_RDONLY, 0);
         if fd < 0 {
             sys_exit(30);
         }
@@ -501,7 +517,7 @@ pub fn run_tests() {
 
     // 4a. Daemon fails the missing "ghost_none" lstat request.
     let rd_ghost = read_exact(p3[0], &mut pkt_bytes);
-    let pkt_ghost: AutofsV5Packet = unsafe { core::ptr::read_unaligned(pkt_bytes.as_ptr().cast()) };
+    let pkt_ghost: AutofsV5Packet = from_bytes(&pkt_bytes);
     let ghost_ok = rd_ghost == pkt_bytes.len() as i64
         && pkt_ghost.ptype == AUTOFS_PTYPE_MISSING_INDIRECT
         && pkt_ghost.len == 10
@@ -509,12 +525,12 @@ pub fn run_tests() {
     let _ = sys_ioctl(
         dirfd as i32,
         AUTOFS_IOC_FAIL,
-        pkt_ghost.wait_queue_token as u64,
+        u64::from(pkt_ghost.wait_queue_token),
     );
 
     // 4b. Daemon satisfies the "item" mount request.
     let rd3 = read_exact(p3[0], &mut pkt_bytes);
-    let pkt3: AutofsV5Packet = unsafe { core::ptr::read_unaligned(pkt_bytes.as_ptr().cast()) };
+    let pkt3: AutofsV5Packet = from_bytes(&pkt_bytes);
     let name_ok =
         pkt3.ptype == AUTOFS_PTYPE_MISSING_INDIRECT && pkt3.len == 4 && &pkt3.name[..4] == b"item";
     if name_ok {
@@ -528,7 +544,7 @@ pub fn run_tests() {
         );
         let mfd = sys_open(
             c"/tmp/auto_ind/item/msg",
-            (O_CREAT | O_WRONLY | O_TRUNC) as u32,
+            O_CREAT | O_WRONLY | O_TRUNC,
             0o644,
         );
         if mfd >= 0 {
@@ -536,7 +552,11 @@ pub fn run_tests() {
             sys_close(mfd as u64);
         }
     }
-    let _ = sys_ioctl(dirfd as i32, AUTOFS_IOC_READY, pkt3.wait_queue_token as u64);
+    let _ = sys_ioctl(
+        dirfd as i32,
+        AUTOFS_IOC_READY,
+        u64::from(pkt3.wait_queue_token),
+    );
     let ec3 = wait_child(pid3);
 
     // Clean up /tmp/auto_ind/sub/leaf before testing indirect expire on "item".
@@ -552,7 +572,7 @@ pub fn run_tests() {
         sys_exit(if er == 0 { 0 } else { 40 });
     }
     let rd_exp = read_exact(p3[0], &mut pkt_bytes);
-    let pkt_exp: AutofsV5Packet = unsafe { core::ptr::read_unaligned(pkt_bytes.as_ptr().cast()) };
+    let pkt_exp: AutofsV5Packet = from_bytes(&pkt_bytes);
     let exp_ok = rd_exp == pkt_bytes.len() as i64
         && pkt_exp.ptype == AUTOFS_PTYPE_EXPIRE_INDIRECT
         && pkt_exp.len == 4
@@ -561,7 +581,7 @@ pub fn run_tests() {
     let _ = sys_ioctl(
         dirfd as i32,
         AUTOFS_IOC_READY,
-        pkt_exp.wait_queue_token as u64,
+        u64::from(pkt_exp.wait_queue_token),
     );
     let ec_exp = wait_child(pid_exp);
 
@@ -576,7 +596,7 @@ pub fn run_tests() {
         fail(
             b"AUTOFS_INDIRECT",
             b"indirect_trigger",
-            (ec3 as i64) * 100 + ec_exp as i64,
+            i64::from(ec3) * 100 + i64::from(ec_exp),
         );
         return;
     }

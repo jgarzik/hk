@@ -141,7 +141,7 @@ fn max_steps() -> R {
     n?;
     let pid = sys_fork();
     if pid == 0 {
-        sys_exit(unprivileged() as u64);
+        sys_exit(u64::from(unprivileged()));
     }
     let mut ws = 0i32;
     sys_wait4(pid, Some(&mut ws), 0, None);
@@ -186,7 +186,7 @@ fn user_pages() -> R {
     check(b"set hard", write_file(HARD, b"4\n") == 2, 0)?;
     let pid = sys_fork();
     if pid == 0 {
-        sys_exit(limited() as u64);
+        sys_exit(u64::from(limited()));
     }
     let mut ws = 0i32;
     sys_wait4(pid, Some(&mut ws), 0, None);

@@ -68,7 +68,7 @@ pub fn run_tests() {
     report(b"RLIMIT_RAISE_RACE", rlimit_raise_race());
     // SAFETY: the kernel refuses to read NULL
     let r = unsafe { hk_syscall::syscall6(hk_syscall::SYS_SETRLIMIT, 9999, 0, 0, 0, 0, 0) };
-    report(b"SETRLIMIT_EFAULT_FIRST", (r != -14) as u64);
+    report(b"SETRLIMIT_EFAULT_FIRST", u64::from(r != -14));
     report(b"IPC_CAPS", ipc_caps());
     report(b"KEYS_NO_ROOT_BYPASS", in_child(keys_no_root_bypass));
     report(b"CLONE3_ERROR_NO_LEAK", in_child(clone3_error_no_leak));
@@ -467,7 +467,7 @@ fn key_depth() -> u64 {
     const ELOOP: i64 = -40;
     let mut k = [0i64; 9];
     for (i, r) in k.iter_mut().enumerate() {
-        let desc = Path::<8>::new().add(b"dep").add(i);
+        let desc = Path::<8>::new().with(b"dep").with(i);
         *r = add_keyring(&desc);
         if *r <= 0 {
             return 1;
@@ -560,7 +560,7 @@ const EDQUOT: i64 = -122;
 
 /// "<pre>NNN0": three decimal digits of `i`, then a '0'
 fn key_desc(pre: &[u8], i: i32) -> Path<8> {
-    Path::new().add(pre).add(Padded(i as u32, 3)).add(b"0")
+    Path::new().with(pre).with(Padded(i as u32, 3)).with(b"0")
 }
 
 /// An unprivileged user cannot pin unbounded keys: past the per-user
@@ -571,10 +571,9 @@ fn key_quota() -> u64 {
         if sys_setresuid(1000, 1000, 1000) != 0 {
             sys_exit(2);
         }
-        let mut made = 0i32;
         // Unique descriptions; well past the 200-key cap
-        for i in 0..260i32 {
-            let desc = key_desc(b"kq", i);
+        for made in 0..260i32 {
+            let desc = key_desc(b"kq", made);
             let r = hk_syscall::sys_add_key(c"user", &desc, b"x", KEY_SPEC_PROCESS_KEYRING);
             if r == EDQUOT {
                 // The cap is 200/user; keyrings this uid owns count too
@@ -584,7 +583,6 @@ fn key_quota() -> u64 {
             if r <= 0 {
                 sys_exit(4);
             }
-            made += 1;
         }
         // Never hit the quota
         sys_exit(5);
@@ -615,7 +613,7 @@ fn key_update_quota() -> u64 {
             tv_nsec: 10_000_000,
         };
         for (i, k) in keys.iter_mut().enumerate() {
-            let desc = Path::<8>::new().add(b"kuq").add(i);
+            let desc = Path::<8>::new().with(b"kuq").with(i);
             for _ in 0..200 {
                 *k = hk_syscall::sys_add_key(c"user", &desc, b"x", KEY_SPEC_PROCESS_KEYRING);
                 if *k != EDQUOT {
@@ -775,7 +773,7 @@ fn keys_no_root_bypass() -> u64 {
     if keyctl(KEYCTL_SETPERM, k2 as u64, KEY_USR_ALL | 0x3f, 0) != 0 {
         return 5;
     }
-    if keyctl(KEYCTL_CHOWN, k2 as u64, 1000, u32::MAX as u64) != 0 {
+    if keyctl(KEYCTL_CHOWN, k2 as u64, 1000, u64::from(u32::MAX)) != 0 {
         return 6;
     }
     let n = sys_keyctl_get(KEYCTL_DESCRIBE, k2 as u64, &mut buf);
@@ -786,7 +784,7 @@ fn keys_no_root_bypass() -> u64 {
     if sys_setresuid(1000, 1000, 1000) != 0 {
         return 8;
     }
-    if keyctl(KEYCTL_CHOWN, k2 as u64, 0, u32::MAX as u64) != EACCES {
+    if keyctl(KEYCTL_CHOWN, k2 as u64, 0, u64::from(u32::MAX)) != EACCES {
         return 9;
     }
     0
@@ -804,7 +802,7 @@ fn clone3_error_no_leak() -> u64 {
         return 1;
     }
     let mut args = hk_syscall::CloneArgs::new(CLONE_INTO_CGROUP, SIGCHLD).cgroup(fd as u64);
-    let size = core::mem::size_of::<hk_syscall::CloneArgs>();
+    let size = core::mem::size_of::<hk_syscall::CloneArgs<'_>>();
     let r = hk_syscall::sys_clone3(&args, size);
     if r == 0 {
         sys_exit(0);

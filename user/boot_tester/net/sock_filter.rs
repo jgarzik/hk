@@ -156,13 +156,13 @@ fn close_fd(fd: i32) {
 fn test_get_filter() {
     let mut t = T::new(b"SOCK_FILTER_GET");
     let fd = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
-    t.ok(b"socket", fd >= 0, fd as i64);
+    t.ok(b"socket", fd >= 0, i64::from(fd));
 
     // No filter attached: optlen returned is 0.
     let mut buf = [bpf_stmt(0, 0); 8];
     let mut len = 8u32;
     t.eq(b"none", sys_get_filter(fd, &mut buf, &mut len), 0);
-    t.eq(b"none len", len as i64, 0);
+    t.eq(b"none len", i64::from(len), 0);
 
     let prog = [
         bpf_stmt(LD_W_LEN, 0),
@@ -175,7 +175,7 @@ fn test_get_filter() {
     // optlen=0 queries block count without writing optval.
     let mut qlen = 0u32;
     t.eq(b"query", sys_get_filter(fd, &mut [], &mut qlen), 0);
-    t.eq(b"query len", qlen as i64, prog.len() as i64);
+    t.eq(b"query len", i64::from(qlen), prog.len() as i64);
 
     // 0 < optlen < N returns EINVAL.
     let mut short = 2u32;
@@ -184,14 +184,14 @@ fn test_get_filter() {
     // optlen >= N copies original classic instructions and sets optlen = N.
     let mut out_len = 8u32;
     t.eq(b"dump", sys_get_filter(fd, &mut buf, &mut out_len), 0);
-    t.eq(b"dump len", out_len as i64, prog.len() as i64);
+    t.eq(b"dump len", i64::from(out_len), prog.len() as i64);
     t.ok(b"dump match", buf[..prog.len()] == prog, 0);
 
     // Detach, then verify none and second detach -> ENOENT.
     t.eq(b"detach", set_int(fd, SO_DETACH_FILTER, 0), 0);
     let mut after = 8u32;
     t.eq(b"after detach", sys_get_filter(fd, &mut buf, &mut after), 0);
-    t.eq(b"after len", after as i64, 0);
+    t.eq(b"after len", i64::from(after), 0);
     t.eq(b"detach again", set_int(fd, SO_DETACH_FILTER, 0), ENOENT);
 
     close_fd(fd);
@@ -215,11 +215,11 @@ fn test_udp_filter() {
     //   else -> return 0 (drop)
     let prog = [
         bpf_stmt(LD_B_ABS, 8),
-        bpf_jump(JMP_JEQ_K, b'A' as u32, 0, 1),
+        bpf_jump(JMP_JEQ_K, u32::from(b'A'), 0, 1),
         bpf_stmt(RET_K, 0xffff),
-        bpf_jump(JMP_JEQ_K, b'T' as u32, 0, 1),
+        bpf_jump(JMP_JEQ_K, u32::from(b'T'), 0, 1),
         bpf_stmt(RET_K, 12),
-        bpf_jump(JMP_JEQ_K, b'Z' as u32, 0, 1),
+        bpf_jump(JMP_JEQ_K, u32::from(b'Z'), 0, 1),
         bpf_stmt(RET_K, 1),
         bpf_stmt(RET_K, 0),
     ];
@@ -252,7 +252,9 @@ fn test_udp_filter() {
             break;
         }
         if clevel == SOL_SOCKET && ctype == SO_RXQ_OVFL.name() && clen >= 20 {
-            ovfl_drops = u32::from_ne_bytes(cbuf[off + 16..off + 20].try_into().unwrap()) as i64;
+            ovfl_drops = i64::from(u32::from_ne_bytes(
+                cbuf[off + 16..off + 20].try_into().unwrap(),
+            ));
         }
         off += (clen + 7) & !7;
     }
@@ -333,7 +335,7 @@ fn test_tcp_filter() {
     let cli_ok = sys_socket(AF_INET, SOCK_STREAM, 0) as i32;
     t.eq(b"srv lo_check connect", sys_connect(cli_ok, &dst), 0);
     let acc_ok = sys_accept(srv) as i32;
-    t.ok(b"srv lo_check accept", acc_ok >= 0, acc_ok as i64);
+    t.ok(b"srv lo_check accept", acc_ok >= 0, i64::from(acc_ok));
     // Established child also sees real ifindex/hatype (inherited lo_check filter).
     t.eq(b"est lo_check send", sys_send(cli_ok, b"LoOk", 0), 4);
     let mut lbuf = [0u8; 8];
@@ -348,13 +350,13 @@ fn test_tcp_filter() {
     let cli = sys_socket(AF_INET, SOCK_STREAM, 0) as i32;
     t.eq(b"connect", sys_connect(cli, &dst), 0);
     let acc = sys_accept(srv) as i32;
-    t.ok(b"accept", acc >= 0, acc as i64);
+    t.ok(b"accept", acc >= 0, i64::from(acc));
 
     // Accepted child inherits listener's filter.
     let mut got = [bpf_stmt(0, 0); 4];
     let mut glen = 4u32;
     t.eq(b"child get", sys_get_filter(acc, &mut got, &mut glen), 0);
-    t.eq(b"child len", glen as i64, pass_all.len() as i64);
+    t.eq(b"child len", i64::from(glen), pass_all.len() as i64);
     t.ok(b"child match", got[..pass_all.len()] == pass_all, 0);
 
     // Attach doff-independent payload filter on accepted child:
@@ -372,7 +374,7 @@ fn test_tcp_filter() {
         bpf_stmt(ALU_SUB_X, 0),
         bpf_jump(JMP_JEQ_K, 0, 2, 0), // pay_len == 0 -> RET 0xffff
         bpf_stmt(LD_B_IND, 0),
-        bpf_jump(JMP_JEQ_K, b'K' as u32, 0, 1),
+        bpf_jump(JMP_JEQ_K, u32::from(b'K'), 0, 1),
         bpf_stmt(RET_K, 0xffff),
         bpf_stmt(RET_K, 0),
     ];
@@ -407,9 +409,9 @@ fn test_unix_filter() {
     // byte[0] == 'Y' -> keep, byte[0] == 'T' -> trim to 3, else drop.
     let prog = [
         bpf_stmt(LD_B_ABS, 0),
-        bpf_jump(JMP_JEQ_K, b'Y' as u32, 0, 1),
+        bpf_jump(JMP_JEQ_K, u32::from(b'Y'), 0, 1),
         bpf_stmt(RET_K, 0xffff),
-        bpf_jump(JMP_JEQ_K, b'T' as u32, 0, 1),
+        bpf_jump(JMP_JEQ_K, u32::from(b'T'), 0, 1),
         bpf_stmt(RET_K, 3),
         bpf_stmt(RET_K, 0),
     ];
@@ -503,7 +505,7 @@ fn test_raw_filter() {
     let mut t = T::new(b"SOCK_FILTER_RAW");
     let rx = sys_socket(AF_INET, SOCK_RAW, IPPROTO_ICMP) as i32;
     let tx = sys_socket(AF_INET, SOCK_RAW, IPPROTO_ICMP) as i32;
-    t.ok(b"sockets", rx >= 0 && tx >= 0, rx.min(tx) as i64);
+    t.ok(b"sockets", rx >= 0 && tx >= 0, i64::from(rx.min(tx)));
 
     // Accept only ICMP echo request (type 8) whose id high byte (icmp[4]) == 0x5a.
     let prog = [
@@ -529,8 +531,8 @@ fn test_raw_filter() {
     t.ok(b"recv len", n >= 28, n);
     if n >= 28 {
         let ihl = ((rbuf[0] & 0x0f) as usize) * 4;
-        t.eq(b"icmp type", rbuf[ihl] as i64, 8);
-        t.eq(b"icmp id hi", rbuf[ihl + 4] as i64, 0x5a);
+        t.eq(b"icmp type", i64::from(rbuf[ihl]), 8);
+        t.eq(b"icmp id hi", i64::from(rbuf[ihl + 4]), 0x5a);
     }
     let n2 = sys_recv(rx, &mut rbuf, MSG_DONTWAIT);
     t.eq(b"no drop pkt", n2, EAGAIN);
@@ -625,7 +627,7 @@ fn test_ebpf_filter() {
         sys_get_filter(rx, &mut [], &mut after),
         0,
     );
-    t.eq(b"after detach len", after as i64, 0);
+    t.eq(b"after detach len", i64::from(after), 0);
     t.eq(b"send 4 after", sys_sendto(tx, b"pass", 0, &dst), 4);
     let n4 = sys_recv(rx, &mut rbuf, MSG_DONTWAIT);
     t.eq(b"after recv", n4, 4);
@@ -635,7 +637,7 @@ fn test_ebpf_filter() {
     if lo_idx > 0 {
         const ETH_P_TEST: u16 = 0x88b6;
         let mk_pkt = || {
-            let s = sys_socket(AF_PACKET, SOCK_RAW, (ETH_P_TEST.to_be()) as i32) as i32;
+            let s = sys_socket(AF_PACKET, SOCK_RAW, i32::from(ETH_P_TEST.to_be())) as i32;
             let mut sll = [0u8; 20];
             sll[0..2].copy_from_slice(&(AF_PACKET as u16).to_ne_bytes());
             sll[2..4].copy_from_slice(&ETH_P_TEST.to_be_bytes());
@@ -659,7 +661,7 @@ fn test_ebpf_filter() {
         close_fd(fprog as i32);
 
         // Send a raw Ethernet frame with ETH_P_TEST over lo from an outside socket.
-        let snd = sys_socket(AF_PACKET, SOCK_RAW, (ETH_P_TEST.to_be()) as i32) as i32;
+        let snd = sys_socket(AF_PACKET, SOCK_RAW, i32::from(ETH_P_TEST.to_be())) as i32;
         let mut sll = [0u8; 20];
         sll[0..2].copy_from_slice(&(AF_PACKET as u16).to_ne_bytes());
         sll[2..4].copy_from_slice(&ETH_P_TEST.to_be_bytes());

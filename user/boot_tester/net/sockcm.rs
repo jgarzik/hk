@@ -34,7 +34,7 @@ fn send_cm(fd: i32, data: &[u8], port: Option<u16>, ty: i32, d: &[u8]) -> i64 {
     let to = port.map(|p| sin(LO, p));
     let m = MsgOut::new(&io)
         .name(to.as_ref())
-        .control(&c[..16 + (d.len() + 7) / 8 * 8]);
+        .control(&c[..16 + d.len().div_ceil(8) * 8]);
     sys_sendmsg(fd, &m, 0)
 }
 
@@ -90,7 +90,7 @@ fn test_mark_perm() {
     }
     let mut st = 0;
     sys_wait4(pid, Some(&mut st), 0, None);
-    t.eq(b"status", (st >> 8) as i64, -EPERM);
+    t.eq(b"status", i64::from(st >> 8), -EPERM);
     t.done();
 }
 
@@ -100,7 +100,7 @@ fn test_tos_priority() {
     let fd = udp();
     for (tos, prio) in [(0x10, 6), (0x08, 2), (0x02, 0), (0, 0)] {
         t.eq(b"set", setint(fd, IP_TOS, tos), 0);
-        t.eq(b"priority", getint(fd, SO_PRIORITY).1 as i64, prio);
+        t.eq(b"priority", i64::from(getint(fd, SO_PRIORITY).1), prio);
     }
     close(fd);
     t.done();

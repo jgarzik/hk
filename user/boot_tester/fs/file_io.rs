@@ -1293,7 +1293,7 @@ fn test_statx_basic() {
     if buf.stx_mask & STATX_BASIC_STATS == 0 {
         fail_num(
             b"STATX_BASIC:FAIL: stx_mask missing BASIC_STATS: ",
-            buf.stx_mask as i64,
+            i64::from(buf.stx_mask),
         );
         return;
     }
@@ -1315,7 +1315,7 @@ fn test_statx_basic() {
     if buf.stx_mode & s_ifreg != s_ifreg {
         fail_num(
             b"STATX_BASIC:FAIL: not a regular file, mode=",
-            buf.stx_mode as i64,
+            i64::from(buf.stx_mode),
         );
         return;
     }
@@ -1349,7 +1349,7 @@ fn test_statx_at_empty_path() {
     if buf.stx_mask & STATX_BASIC_STATS == 0 {
         fail_num(
             b"STATX_EMPTY_PATH:FAIL: stx_mask missing BASIC_STATS: ",
-            buf.stx_mask as i64,
+            i64::from(buf.stx_mask),
         );
         return;
     }
@@ -1411,9 +1411,9 @@ fn test_ioctl_fionbio() {
         pass(b"IOCTL_FIONBIO");
     } else {
         print(b"IOCTL_FIONBIO:FAIL: has_nb=");
-        print_num(has_nonblock as i64);
+        print_num(i64::from(has_nonblock));
         print(b", still_has_nb=");
-        print_num(still_has_nonblock as i64);
+        print_num(i64::from(still_has_nonblock));
         println(b"");
     }
 }
@@ -1427,7 +1427,7 @@ fn test_ioctl_fioclex() {
         fail_num(b"IOCTL_FIOCLEX:FAIL: pipe2 returned ", ret);
         return;
     }
-    let fd = pipefd[0] as i64; // Use read end of pipe
+    let fd = i64::from(pipefd[0]); // Use read end of pipe
 
     // Get initial fd flags (should not have FD_CLOEXEC)
     let flags1 = sys_fcntl(fd as i32, F_GETFD, 0);
@@ -1464,11 +1464,11 @@ fn test_ioctl_fioclex() {
         pass(b"IOCTL_FIOCLEX");
     } else {
         print(b"IOCTL_FIOCLEX:FAIL: init=");
-        print_num(initially_cloexec as i64);
+        print_num(i64::from(initially_cloexec));
         print(b", has=");
-        print_num(has_cloexec as i64);
+        print_num(i64::from(has_cloexec));
         print(b", still=");
-        print_num(still_cloexec as i64);
+        print_num(i64::from(still_cloexec));
         println(b"");
     }
 }
@@ -1499,7 +1499,7 @@ fn test_trunc_tail() {
         print(b"TRUNC_TAIL_ZERO:FAIL n=");
         print_num(n);
         print(b" byte100=");
-        print_num(buf[100] as i64);
+        print_num(i64::from(buf[100]));
         println(b"");
     }
 }

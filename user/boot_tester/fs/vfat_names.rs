@@ -113,7 +113,7 @@ fn open_cached(p: &CStr) -> i64 {
 
 /// readlink(/proc/self/fd/`fd`) is `want`
 fn fd_is(fd: i64, want: &[u8]) -> bool {
-    let p: Path = Path::new().add(b"/proc/self/fd/").add(fd);
+    let p: Path = Path::new().with(b"/proc/self/fd/").with(fd);
     let mut buf = [0u8; 64];
     let r = sys_readlink(&p, &mut buf);
     r == want.len() as i64 && &buf[..want.len()] == want

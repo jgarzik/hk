@@ -18,6 +18,9 @@ const SIGCONT: u32 = 18;
 const WAIT_MS: u64 = 1500;
 const STOP_MS: u64 = 1000;
 
+/// A test and its name
+type Case = (&'static [u8], fn(i32));
+
 pub fn run_tests() {
     test_stop();
     test_revents();
@@ -53,7 +56,7 @@ fn test_stop() {
     let mut t = T::new(b"RESTART_AFTER_STOP");
     let mut p = [-1i32; 2];
     sys_pipe(&mut p);
-    let waits: [(&[u8], fn(i32)); 3] = [
+    let waits: [Case; 3] = [
         (b"poll", poll_wait),
         (b"nanosleep", sleep_wait),
         (b"futex", futex_wait),
@@ -116,8 +119,8 @@ fn test_revents() {
     fds[0].revents = 0x7f;
     fds[1].revents = 0x7f;
     t.eq(b"poll", sys_poll(&mut fds, 5000), -4);
-    t.eq(b"revents", (fds[0].revents | fds[1].revents) as i64, 0);
-    t.eq(b"events", fds[1].events as i64, 1);
+    t.eq(b"revents", i64::from(fds[0].revents | fds[1].revents), 0);
+    t.eq(b"events", i64::from(fds[1].events), 1);
     crate::time::timing::reset_handler(SIGALRM);
     close(p[0]);
     close(p[1]);

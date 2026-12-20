@@ -74,8 +74,8 @@ fn test_df_modes() {
     let mut inb = [0u8; 4096];
     t.eq(
         b"default",
-        getint(a, IP_MTU_DISCOVER).1 as i64,
-        IP_PMTUDISC_WANT as i64,
+        i64::from(getint(a, IP_MTU_DISCOVER).1),
+        i64::from(IP_PMTUDISC_WANT),
     );
     for (mode, want) in [
         (IP_PMTUDISC_DO, EMSGSIZE),
@@ -107,7 +107,7 @@ fn test_ip_mtu() {
     let (b, pb) = udp_lo();
     connect(a, LO, pb);
     let (r, v) = getint(a, IP_MTU);
-    t.ok(b"connected", r == 0 && v == 1500, v as i64);
+    t.ok(b"connected", r == 0 && v == 1500, i64::from(v));
     close(a);
     close(b);
     t.done();

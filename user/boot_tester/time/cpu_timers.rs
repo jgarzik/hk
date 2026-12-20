@@ -105,7 +105,7 @@ fn timer(clock: i32) -> i64 {
     sev.sigev_notify = SIGEV_SIGNAL;
     let mut id = -1i32;
     let r = sys_timer_create(clock, Some(&sev), &mut id);
-    if r != 0 { r } else { id as i64 }
+    if r != 0 { r } else { i64::from(id) }
 }
 
 pub fn run_tests() {
@@ -148,7 +148,7 @@ fn periodic() {
     sys_timer_settime(id as i32, 0, &spec(20, 20), None);
     burn_until(PROCESS_CLOCK, 4, 3000);
     sys_timer_delete(id as i32);
-    let hits = HITS.load(Ordering::Relaxed) as i64;
+    let hits = i64::from(HITS.load(Ordering::Relaxed));
     verdict(b"CPU_TIMER_PERIODIC", hits >= 4, hits);
 }
 
@@ -208,7 +208,7 @@ fn tai() {
     tx.modes = ADJ_TAI;
     tx.constant = 0;
     sys_adjtimex(&mut tx);
-    let hits = HITS.load(Ordering::Relaxed) as i64;
+    let hits = i64::from(HITS.load(Ordering::Relaxed));
     verdict(
         b"TIMER_CREATE_TAI",
         hits >= 1 && (36..=38).contains(&ahead),
@@ -247,7 +247,7 @@ fn itimers() {
     verdict(
         b"ITIMER_CPU",
         prof >= 1 && virt >= 1 && left_ok(pleft) && left_ok(vleft),
-        (prof * 10 + virt) as i64,
+        i64::from(prof * 10 + virt),
     );
 }
 
@@ -293,7 +293,11 @@ fn rlimit_cpu() {
     sys_wait4(pid, Some(&mut st), 0, None);
     // SIGXCPU seen, soft limit now 2, then killed by SIGKILL
     let ok = n == 2 && msg[0] >= 1 && msg[1] == 2 && st & 0x7f == 9;
-    verdict(b"RLIMIT_CPU_XCPU", ok, st as i64 + 1000 * msg[0] as i64);
+    verdict(
+        b"RLIMIT_CPU_XCPU",
+        ok,
+        i64::from(st) + 1000 * i64::from(msg[0]),
+    );
 }
 
 static STOP: AtomicU32 = AtomicU32::new(0);

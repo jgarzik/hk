@@ -289,7 +289,7 @@ fn test_foreign_mount() {
         pass(b"MNTNS_FOREIGN");
     } else {
         print(b"MNTNS_FOREIGN:FAIL status=");
-        print_num(status as i64);
+        print_num(i64::from(status));
         print(b" marker=");
         print_num(still);
         print(b" umount=");
@@ -322,7 +322,7 @@ fn test_prio_net_raw() {
     if status == 0 {
         pass(b"SO_PRIORITY_NET_RAW");
     } else {
-        fail_num(b"SO_PRIORITY_NET_RAW:FAIL status=", status as i64);
+        fail_num(b"SO_PRIORITY_NET_RAW:FAIL status=", i64::from(status));
     }
 }
 

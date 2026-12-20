@@ -71,7 +71,7 @@ pub fn run_tests() {
     }
     let pid = sys_fork();
     if pid == 0 {
-        sys_exit(child() as u64);
+        sys_exit(u64::from(child()));
     }
     let mut st = 0i32;
     let r = sys_wait4(pid, Some(&mut st), 0, None);
@@ -85,7 +85,7 @@ pub fn run_tests() {
         if fails & (1 << i) == 0 {
             println(b":OK");
         } else {
-            fail_num(b":FAIL status ", st as i64);
+            fail_num(b":FAIL status ", i64::from(st));
         }
     }
 }

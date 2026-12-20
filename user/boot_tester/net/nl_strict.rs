@@ -40,7 +40,7 @@ fn strict(nl: &Nl) -> i64 {
 }
 
 /// Dump by `r`: the messages, and how many `is` does not hold for
-fn dump(nl: &mut Nl, r: &mut Req, is: &dyn Fn(&Msg) -> bool) -> (i32, i64) {
+fn dump(nl: &mut Nl, r: &mut Req, is: &dyn Fn(&Msg<'_>) -> bool) -> (i32, i64) {
     let mut other = 0;
     let n = nl.dump(r, &mut |m| other += i64::from(!is(m)));
     (n, other)
@@ -64,7 +64,7 @@ fn strict_route(name: &'static [u8]) -> bool {
         0,
     );
     t.eq(b"strict", strict(&nl), 0);
-    let marked = |m: &Msg| m.flags & NLM_F_DUMP_FILTERED != 0;
+    let marked = |m: &Msg<'_>| m.flags & NLM_F_DUMP_FILTERED != 0;
     // The kernel's own routes are of the local table
     let (n, bad) = dump(&mut nl, &mut req(rtmsg(0, 0, BOOT, 0, 0)), &|m| {
         m.body[5] == BOOT && m.attr_ip(12, RTA_DST) == Some(dst) && marked(m)
@@ -113,7 +113,7 @@ fn link_filter(name: &'static [u8]) -> bool {
         return false;
     };
     let link = || Req::new(RTM_GETLINK, 0, &ifinfo(0, 0, 0));
-    let marked = |m: &Msg| m.flags & NLM_F_DUMP_FILTERED != 0;
+    let marked = |m: &Msg<'_>| m.flags & NLM_F_DUMP_FILTERED != 0;
     for on in [false, true] {
         if on {
             t.eq(b"strict", strict(&nl), 0);

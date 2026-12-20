@@ -9,8 +9,6 @@ use crate::helpers::{print, println};
 use core::ffi::CStr;
 use hk_syscall::{sys_swapoff, sys_swapon};
 
-#[allow(dead_code)]
-const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
 const EINVAL: i64 = -22;
 

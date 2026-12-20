@@ -54,7 +54,7 @@ fn nr_open() -> i64 {
         if !c.is_ascii_digit() {
             break;
         }
-        v = v.max(0) * 10 + (c - b'0') as i64;
+        v = v.max(0) * 10 + i64::from(c - b'0');
     }
     v
 }
@@ -213,7 +213,7 @@ fn fd_size() -> i64 {
         if !c.is_ascii_digit() {
             break;
         }
-        v = v.max(0) * 10 + (c - b'0') as i64;
+        v = v.max(0) * 10 + i64::from(c - b'0');
     }
     v
 }

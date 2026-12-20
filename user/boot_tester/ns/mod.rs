@@ -10,7 +10,7 @@ use hk_syscall::{Stat, sys_exit, sys_fork, sys_wait4};
 
 /// <pre><pid><post>
 pub fn pid_path(pre: &[u8], pid: i64, post: &[u8]) -> Path {
-    Path::new().add(pre).add(pid).add(post)
+    Path::new().with(pre).with(pid).with(post)
 }
 
 /// The number in "<ty>:[<n>]", what readlink of `path`

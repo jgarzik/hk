@@ -87,7 +87,7 @@ fn leak(name: &[u8], n: u32, f: fn() -> i64) {
         if r < 0 {
             print(name);
             print(b":FAIL step ");
-            print_num(i as i64);
+            print_num(i64::from(i));
             print(b" errno ");
             print_num(-r);
             println(b"");

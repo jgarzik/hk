@@ -31,7 +31,7 @@ pub fn run_tests() {
     }
     let mut st = 0i32;
     sys_wait4(c, Some(&mut st), 0, None);
-    verdict(b"FORK_PGRP_SIGNAL", st == 0, (st >> 8) as i64);
+    verdict(b"FORK_PGRP_SIGNAL", st == 0, i64::from(st >> 8));
 }
 
 fn bit(sig: u32) -> u64 {
@@ -98,8 +98,8 @@ fn run() -> i32 {
 fn kid() -> ! {
     let r = wait_sig(bit(SIGUSR1) | bit(SIGUSR2), 20);
     sys_exit(match r {
-        r if r == SIGUSR1 as i64 => 1,
-        r if r == SIGUSR2 as i64 => 0,
+        r if r == i64::from(SIGUSR1) => 1,
+        r if r == i64::from(SIGUSR2) => 0,
         _ => 2,
     })
 }
@@ -144,7 +144,7 @@ fn round(r: usize) -> Result<bool, i32> {
         got[k] = st == 1 << 8;
         status[k] = st;
     }
-    if wait_sig(bit(SIGUSR1), 0) != SIGUSR1 as i64 {
+    if wait_sig(bit(SIGUSR1), 0) != i64::from(SIGUSR1) {
         return Err(2);
     }
     let Some(last) = last else {

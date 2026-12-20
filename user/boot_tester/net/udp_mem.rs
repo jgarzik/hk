@@ -87,7 +87,7 @@ fn udp_mem() -> i64 {
     let mut w = line.split(|&b| b == b' ').filter(|w| !w.is_empty());
     while let Some(k) = w.next() {
         if k == b"mem" {
-            return w.next().and_then(|v| nums::<1>(v)).map_or(-1, |v| v[0]);
+            return w.next().and_then(nums::<1>).map_or(-1, |v| v[0]);
         }
     }
     -1

@@ -41,6 +41,9 @@ const RD: u64 = 2 * MIB;
 /// Written and put back (9..11 MiB)
 const WR: u64 = 9 * MIB;
 
+/// A test and its name
+type Case = (&'static [u8], fn(&Fds) -> R);
+
 pub fn run_tests() {
     let Some(p3) = find_blkdev(b"vd", 16384) else {
         report_r(b"BLK_DIO", check(b"no vda3", false, 0));
@@ -49,7 +52,7 @@ pub fn run_tests() {
     let d = open(&p3, O_RDWR | O_DIRECT);
     let b = open(&p3, O_RDWR);
     let f = Fds { d, b };
-    let cases: [(&[u8], fn(&Fds) -> R); 9] = [
+    let cases: [Case; 9] = [
         (b"BLK_DIO_RW", rw),
         (b"BLK_DIO_ALIGN", align),
         (b"BLK_DIO_EOF", eof),
@@ -62,7 +65,7 @@ pub fn run_tests() {
     ];
     for (name, t) in cases {
         let r = if d < 0 || b < 0 {
-            check(b"open", false, d.min(b) as i64)
+            check(b"open", false, i64::from(d.min(b)))
         } else {
             t(&f)
         };

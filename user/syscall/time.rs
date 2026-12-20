@@ -52,6 +52,7 @@ pub fn sys_settimeofday(tv: Option<&Timeval>, tz: Option<&[i32; 2]>) -> i64 {
 
 #[inline(always)]
 pub fn sys_timerfd_create(clockid: i32, flags: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_TIMERFD_CREATE, clockid, flags) }
 }
 
@@ -101,12 +102,14 @@ pub fn sys_timer_gettime(timerid: i32, curr_value: &mut ITimerSpec) -> i64 {
 /// timer_getoverrun(timerid)
 #[inline(always)]
 pub fn sys_timer_getoverrun(timerid: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_TIMER_GETOVERRUN, timerid) }
 }
 
 /// timer_delete(timerid)
 #[inline(always)]
 pub fn sys_timer_delete(timerid: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_TIMER_DELETE, timerid) }
 }
 

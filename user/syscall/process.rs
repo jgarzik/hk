@@ -10,36 +10,43 @@ use core::sync::atomic::AtomicI32;
 
 #[inline(always)]
 pub fn sys_getpid() -> i64 {
+    // SAFETY: takes no arguments
     unsafe { syscall!(SYS_GETPID) }
 }
 
 #[inline(always)]
 pub fn sys_getppid() -> i64 {
+    // SAFETY: takes no arguments
     unsafe { syscall!(SYS_GETPPID) }
 }
 
 #[inline(always)]
 pub fn sys_gettid() -> i64 {
+    // SAFETY: takes no arguments
     unsafe { syscall!(SYS_GETTID) }
 }
 
 #[inline(always)]
 pub fn sys_getpgid(pid: u64) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_GETPGID, pid) }
 }
 
 #[inline(always)]
 pub fn sys_getsid(pid: u64) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_GETSID, pid) }
 }
 
 #[inline(always)]
 pub fn sys_setpgid(pid: u64, pgid: u64) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_SETPGID, pid, pgid) }
 }
 
 #[inline(always)]
 pub fn sys_setsid() -> i64 {
+    // SAFETY: takes no arguments
     unsafe { syscall!(SYS_SETSID) }
 }
 
@@ -59,6 +66,7 @@ fn vector(strings: &[&CStr]) -> [*const c_char; EXEC_STRINGS + 1] {
 #[inline(always)]
 pub fn sys_execve(pathname: &CStr, argv: &[&CStr], envp: &[&CStr]) -> i64 {
     let (argv, envp) = (vector(argv), vector(envp));
+    // SAFETY: live strings and NULL-terminated arrays of them
     unsafe { syscall!(SYS_EXECVE, pathname, argv.as_ptr(), envp.as_ptr()) }
 }
 
@@ -86,6 +94,7 @@ pub fn sys_execveat(
     flags: i32,
 ) -> i64 {
     let (argv, envp) = (vector(argv), vector(envp));
+    // SAFETY: live strings and NULL-terminated arrays of them
     unsafe {
         syscall!(
             SYS_EXECVEAT,
@@ -100,6 +109,7 @@ pub fn sys_execveat(
 
 #[inline(always)]
 pub fn sys_exit(status: u64) -> ! {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_EXIT, status) };
     loop {
         core::hint::spin_loop();
@@ -109,6 +119,7 @@ pub fn sys_exit(status: u64) -> ! {
 /// exit_group(status) - terminate all threads in the process
 #[inline(always)]
 pub fn sys_exit_group(status: u64) -> ! {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_EXIT_GROUP, status) };
     loop {
         core::hint::spin_loop();
@@ -140,31 +151,37 @@ pub fn sys_waitid(
 
 #[inline(always)]
 pub fn sys_getuid() -> i64 {
+    // SAFETY: takes no arguments
     unsafe { syscall!(SYS_GETUID) }
 }
 
 #[inline(always)]
 pub fn sys_geteuid() -> i64 {
+    // SAFETY: takes no arguments
     unsafe { syscall!(SYS_GETEUID) }
 }
 
 #[inline(always)]
 pub fn sys_getgid() -> i64 {
+    // SAFETY: takes no arguments
     unsafe { syscall!(SYS_GETGID) }
 }
 
 #[inline(always)]
 pub fn sys_getegid() -> i64 {
+    // SAFETY: takes no arguments
     unsafe { syscall!(SYS_GETEGID) }
 }
 
 #[inline(always)]
 pub fn sys_setuid(uid: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_SETUID, uid) }
 }
 
 #[inline(always)]
 pub fn sys_setgid(gid: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_SETGID, gid) }
 }
 
@@ -182,31 +199,37 @@ pub fn sys_getresgid(rgid: &mut u32, egid: &mut u32, sgid: &mut u32) -> i64 {
 
 #[inline(always)]
 pub fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_SETRESUID, ruid, euid, suid) }
 }
 
 #[inline(always)]
 pub fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_SETRESGID, rgid, egid, sgid) }
 }
 
 #[inline(always)]
 pub fn sys_setreuid(ruid: u32, euid: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_SETREUID, ruid, euid) }
 }
 
 #[inline(always)]
 pub fn sys_setregid(rgid: u32, egid: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_SETREGID, rgid, egid) }
 }
 
 #[inline(always)]
 pub fn sys_setfsuid(uid: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_SETFSUID, uid) }
 }
 
 #[inline(always)]
 pub fn sys_setfsgid(gid: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_SETFSGID, gid) }
 }
 
@@ -248,11 +271,13 @@ pub unsafe fn sys_ptrace_raw(request: i64, pid: i64, addr: u64, data: u64) -> i6
 
 #[inline(always)]
 pub fn sys_unshare(flags: u64) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_UNSHARE, flags) }
 }
 
 #[inline(always)]
 pub fn sys_setns(fd: i32, nstype: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_SETNS, fd, nstype) }
 }
 
@@ -314,9 +339,9 @@ pub fn sys_clone(flags: u64, ptid: Option<&mut i32>, ctid: Option<&mut i32>) -> 
 /// clone3(uargs, size) - create a new process with extended arguments: a
 /// fork, as [`sys_clone`]
 #[inline(always)]
-pub fn sys_clone3(args: &CloneArgs, size: usize) -> i64 {
+pub fn sys_clone3(args: &CloneArgs<'_>, size: usize) -> i64 {
     own_memory(args.flags);
-    assert!(size <= size_of::<CloneArgs>());
+    assert!(size <= size_of::<CloneArgs<'_>>());
     // SAFETY: the child has its own copy of everything; `CloneArgs` holds
     // live addresses
     unsafe { syscall!(SYS_CLONE3, args, size) }
@@ -328,6 +353,7 @@ pub fn sys_clone3(args: &CloneArgs, size: usize) -> i64 {
 /// Otherwise, sets new personality and returns old value.
 #[inline(always)]
 pub fn sys_personality(persona: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_PERSONALITY, persona) }
 }
 
@@ -341,6 +367,7 @@ pub fn sys_personality(persona: u32) -> i64 {
 /// Returns the file descriptor on success, or a negative error code on failure.
 #[inline(always)]
 pub fn sys_pidfd_open(pid: i32, flags: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_PIDFD_OPEN, pid, flags) }
 }
 
@@ -365,6 +392,7 @@ pub fn sys_pidfd_send_signal(pidfd: i32, sig: i32, info: Option<&SigInfo>, flags
 /// Returns the new file descriptor on success, or a negative error code on failure.
 #[inline(always)]
 pub fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_PIDFD_GETFD, pidfd, targetfd, flags) }
 }
 
@@ -387,6 +415,7 @@ pub fn sys_pidfd_getfd(pidfd: i32, targetfd: i32, flags: u32) -> i64 {
 /// * Negative error code on failure (ESRCH, EBADF, EINVAL, EOPNOTSUPP)
 #[inline(always)]
 pub fn sys_kcmp(pid1: u64, pid2: u64, type_: i32, idx1: u64, idx2: u64) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_KCMP, pid1, pid2, type_, idx1, idx2) }
 }
 

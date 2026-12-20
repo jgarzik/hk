@@ -43,7 +43,7 @@ fn test_waitforone() {
     let (mut a, mut b) = ([0u8; 100], [0u8; 100]);
     let r = recv2(rx, &mut a, &mut b, MSG_WAITFORONE);
     t.eq(b"one", r.0, 1);
-    t.eq(b"length", r.1 as i64, 60);
+    t.eq(b"length", i64::from(r.1), 60);
     close(rx);
     close(tx);
     t.done();
@@ -62,10 +62,10 @@ fn test_late_error() {
 
         let r = recv2(rx, &mut a, bad_span(8), MSG_DONTWAIT);
         t.eq(b"first only", r.0, 1);
-        t.ok(b"its data", &a[..3] == b"one", a[0] as i64);
+        t.ok(b"its data", &a[..3] == b"one", i64::from(a[0]));
     };
     two(&mut t);
-    t.eq(b"SO_ERROR", getint(rx, SO_ERROR).1 as i64, -EFAULT);
+    t.eq(b"SO_ERROR", i64::from(getint(rx, SO_ERROR).1), -EFAULT);
     two(&mut t);
     t.eq(b"send 3", send_to(tx, b"three", LO, p, 0), 5);
     let (mut a, mut b) = ([0u8; 8], [0u8; 8]);
@@ -73,7 +73,7 @@ fn test_late_error() {
     t.eq(b"error first", r.0, EFAULT);
     let r = recv2(rx, &mut a, &mut b, MSG_DONTWAIT);
     t.eq(b"then the message", r.0, 1);
-    t.eq(b"nothing pending", getint(rx, SO_ERROR).1 as i64, 0);
+    t.eq(b"nothing pending", i64::from(getint(rx, SO_ERROR).1), 0);
     close(rx);
     close(tx);
     t.done();
@@ -115,8 +115,8 @@ fn test_oob() {
     let (mut a, mut b) = ([0u8; 4], [0u8; 4]);
     let r = recv2(s, &mut a, &mut b, MSG_OOB);
     t.eq(b"recv", r.0, 1);
-    t.ok(b"byte", a[0] == b'!', a[0] as i64);
-    t.eq(b"no error", getint(s, SO_ERROR).1 as i64, 0);
+    t.ok(b"byte", a[0] == b'!', i64::from(a[0]));
+    t.eq(b"no error", i64::from(getint(s, SO_ERROR).1), 0);
     close(c);
     close(s);
     t.done();

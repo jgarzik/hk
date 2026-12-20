@@ -168,8 +168,8 @@ fn test_tcp() {
 
     // Both client and accepted child must account for the 12-byte IP options
     // on top of the 12-byte TCP timestamp option: 1000 - 12 - 12 = 976.
-    t.eq(b"client mss", getint(c, TCP_MAXSEG).1 as i64, 976);
-    t.eq(b"server mss", getint(s, TCP_MAXSEG).1 as i64, 976);
+    t.eq(b"client mss", i64::from(getint(c, TCP_MAXSEG).1), 976);
+    t.eq(b"server mss", i64::from(getint(s, TCP_MAXSEG).1), 976);
 
     // Accepted child inherits the echoed Record Route from the SYN.
     let want = [IPOPT_RR, 11, 12, 127, 0, 0, 1, 127, 0, 0, 1, 0];
@@ -212,11 +212,11 @@ fn test_tcp() {
     // Dynamic IP_OPTIONS update on established socket updates TCP_MAXSEG.
     t.eq(b"clear opts", set_opts(c, &[]), 0);
     t.eq(b"cleared len", get_opts(c, &mut ob).1 as i64, 0);
-    t.eq(b"mss restored", getint(c, TCP_MAXSEG).1 as i64, 988);
+    t.eq(b"mss restored", i64::from(getint(c, TCP_MAXSEG).1), 988);
 
     let rr16 = [IPOPT_RR, 15, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     t.eq(b"set 16b opts", set_opts(c, &rr16), 0);
-    t.eq(b"mss shrunk 16", getint(c, TCP_MAXSEG).1 as i64, 972);
+    t.eq(b"mss shrunk 16", i64::from(getint(c, TCP_MAXSEG).1), 972);
 
     close(c);
     close(s);

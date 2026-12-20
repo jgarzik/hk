@@ -189,7 +189,7 @@ static THREADS: [Thread; LOCKERS] = [const { Thread::new() }; LOCKERS];
 /// Flip page `i`'s protection (the mmap_lock for writing; its VMA
 /// splits and merges)
 fn protect(i: u64) {
-    let prot = if i % 2 == 0 {
+    let prot = if i.is_multiple_of(2) {
         PROT_READ
     } else {
         PROT_READ | PROT_WRITE

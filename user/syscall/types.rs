@@ -39,6 +39,8 @@ pub struct Timespec {
     pub tv_nsec: i64,
 }
 
+crate::pod!(Timespec { tv_sec, tv_nsec });
+
 /// Timeval structure for select syscall
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -92,14 +94,11 @@ impl FdSet {
     }
 
     pub fn zero(&mut self) {
-        // Use volatile writes to ensure compiler doesn't optimize away the zeroing
-        for i in 0..16 {
-            unsafe { core::ptr::write_volatile(&mut self.bits[i], 0) };
-        }
+        self.bits = [0; 16];
     }
 
     pub fn set(&mut self, fd: i32) {
-        if fd >= 0 && fd < 1024 {
+        if (0..1024).contains(&fd) {
             let idx = fd as usize / 64;
             let bit = fd as usize % 64;
             self.bits[idx] |= 1u64 << bit;
@@ -107,7 +106,7 @@ impl FdSet {
     }
 
     pub fn is_set(&self, fd: i32) -> bool {
-        if fd >= 0 && fd < 1024 {
+        if (0..1024).contains(&fd) {
             let idx = fd as usize / 64;
             let bit = fd as usize % 64;
             (self.bits[idx] >> bit) & 1 != 0
@@ -604,6 +603,15 @@ pub struct UtsName {
     /// NIS domain name (set via setdomainname)
     pub domainname: [u8; 65],
 }
+
+crate::pod!(UtsName {
+    sysname,
+    nodename,
+    release,
+    version,
+    machine,
+    domainname
+});
 
 impl Default for UtsName {
     fn default() -> Self {

@@ -217,7 +217,7 @@ fn init_signal() -> i32 {
 fn clone_tid(flags: u64, nr: i32) -> i64 {
     let tids = [nr];
     let args = CloneArgs::new(flags, SIGCHLD).set_tid(&tids);
-    let p = sys_clone3(&args, core::mem::size_of::<CloneArgs>());
+    let p = sys_clone3(&args, core::mem::size_of::<CloneArgs<'_>>());
     if p == 0 {
         sys_exit(u64::from(sys_getpid() != i64::from(nr)));
     }

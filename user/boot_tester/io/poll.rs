@@ -45,7 +45,7 @@ fn in_child_nfds() -> i64 {
     if st & 0x7f != 0 {
         80
     } else {
-        ((st >> 8) & 0xff) as i64
+        i64::from((st >> 8) & 0xff)
     }
 }
 
@@ -74,7 +74,7 @@ fn nfds_check() -> i64 {
         f.revents = 0;
     }
     fds[1999].fd = efd;
-    fds[1999].events = POLLIN as i16;
+    fds[1999].events = POLLIN;
     if sys_poll(&mut fds[..2000], 0) != 1 {
         return 3;
     }
@@ -137,7 +137,7 @@ fn test_poll_pipe_readable() {
         print(b"POLL_PIPE_READ:FAIL ret=");
         print_num(ret);
         print(b" revents=");
-        print_num(fds[0].revents as i64);
+        print_num(i64::from(fds[0].revents));
         println(b"");
     }
 
@@ -182,7 +182,7 @@ fn test_poll_bad_fd() {
         print(b"POLL_BAD_FD:FAIL ret=");
         print_num(ret);
         print(b" revents=");
-        print_num(fds[0].revents as i64);
+        print_num(i64::from(fds[0].revents));
         println(b"");
     }
 }
@@ -207,7 +207,7 @@ fn test_poll_write_ready() {
         print(b"POLL_WRITE_READY:FAIL ret=");
         print_num(ret);
         print(b" revents=");
-        print_num(fds[0].revents as i64);
+        print_num(i64::from(fds[0].revents));
         println(b"");
     }
 
@@ -259,11 +259,11 @@ fn test_select_pipe_readable() {
         print(b"SELECT_PIPE_READ:FAIL ret=");
         print_num(ret);
         print(b" fd0=");
-        print_num(pipefd[0] as i64);
+        print_num(i64::from(pipefd[0]));
         print(b" fd1=");
-        print_num(pipefd[1] as i64);
+        print_num(i64::from(pipefd[1]));
         print(b" nfds=");
-        print_num(nfds as i64);
+        print_num(i64::from(nfds));
         println(b"");
     }
 
@@ -335,7 +335,7 @@ fn test_ppoll_null_sigmask() {
         print(b"PPOLL_NULL_SIGMASK:FAIL ret=");
         print_num(ret);
         print(b" revents=");
-        print_num(fds[0].revents as i64);
+        print_num(i64::from(fds[0].revents));
         println(b"");
     }
 
@@ -432,11 +432,11 @@ fn test_pselect6_null_sigmask() {
         print(b"PSELECT6_NULL_SIGMASK:FAIL ret=");
         print_num(ret);
         print(b" fd0=");
-        print_num(pipefd[0] as i64);
+        print_num(i64::from(pipefd[0]));
         print(b" fd1=");
-        print_num(pipefd[1] as i64);
+        print_num(i64::from(pipefd[1]));
         print(b" nfds=");
-        print_num(nfds as i64);
+        print_num(i64::from(nfds));
         println(b"");
     }
 

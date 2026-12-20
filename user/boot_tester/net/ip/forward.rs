@@ -49,10 +49,10 @@ pub fn run_tests() {
 /// Write `val` to net.ipv4.conf.`dev`.`name`
 pub fn conf(dev: &[u8], name: &[u8], val: &[u8]) -> bool {
     let path: Path = Path::new()
-        .add(b"/proc/sys/net/ipv4/conf/")
-        .add(dev)
-        .add(b"/")
-        .add(name);
+        .with(b"/proc/sys/net/ipv4/conf/")
+        .with(dev)
+        .with(b"/")
+        .with(name);
     write_file(&path, val) > 0
 }
 
@@ -837,7 +837,7 @@ fn lo_route_gone(name: &'static [u8]) -> bool {
     let ok = sk::poll1(straight, 1, 1000).0;
     sys_kill(pid, 9);
     wait_child(pid);
-    t.eq(b"some went straight", i64::from(ok), 1);
+    t.eq(b"some went straight", ok, 1);
     let mut q = [0u8; 100];
     let ttl = if sk::poll1(strayed, 1, 50).0 == 1 {
         sk::recv(strayed, &mut q, sk::MSG_DONTWAIT);

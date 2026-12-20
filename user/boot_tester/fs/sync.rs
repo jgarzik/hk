@@ -59,7 +59,7 @@ fn test_fadvise_ramfs() {
     verdict(
         b"FADVISE_DONTNEED_RAMFS",
         ok,
-        [a, b, c, d, n, back[0] as i64],
+        [a, b, c, d, n, i64::from(back[0])],
     );
 }
 
@@ -144,7 +144,7 @@ fn test_dirty_sysctls() {
         let mut v = 0i64;
         for &c in &b[..n.max(0) as usize] {
             if c.is_ascii_digit() {
-                v = v * 10 + (c - b'0') as i64;
+                v = v * 10 + i64::from(c - b'0');
             }
         }
         if n > 0 { v } else { -1 }
@@ -378,8 +378,10 @@ fn test_membarrier_reg() {
         t.eq(
             b"regs sync",
             sys_membarrier(MEMBARRIER_CMD_GET_REGISTRATIONS, 0, 0),
-            (MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
-                | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE) as i64,
+            i64::from(
+                MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
+                    | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE,
+            ),
         );
         t.eq(
             b"reg global",
@@ -396,9 +398,11 @@ fn test_membarrier_reg() {
             sys_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0),
             0,
         );
-        let all = (MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED
-            | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
-            | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE) as i64;
+        let all = i64::from(
+            MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED
+                | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
+                | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE,
+        );
         t.eq(
             b"regs all",
             sys_membarrier(MEMBARRIER_CMD_GET_REGISTRATIONS, 0, 0),
@@ -411,9 +415,9 @@ fn test_membarrier_reg() {
         }
         let mut st = 0i32;
         sys_wait4(c, Some(&mut st), 0, None);
-        t.eq(b"fork inherits", st as i64, 0);
+        t.eq(b"fork inherits", i64::from(st), 0);
         t.done();
-        sys_exit((fail_count() - before).min(255) as u64);
+        sys_exit(u64::from((fail_count() - before).min(255)));
     }
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);

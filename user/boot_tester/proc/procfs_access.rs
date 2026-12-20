@@ -40,12 +40,12 @@ fn in_child(name: &[u8], f: fn() -> u64) {
     }
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);
-    verdict(name, st == 0, (st >> 8) as i64);
+    verdict(name, st == 0, i64::from(st >> 8));
 }
 
 /// /proc/<pid>/<what>
 fn path(pid: i64, what: &[u8]) -> Path {
-    Path::new().add(b"/proc/").add(pid).add(b"/").add(what)
+    Path::new().with(b"/proc/").with(pid).with(b"/").with(what)
 }
 
 fn open_ret(p: &CStr, flags: u32) -> i64 {
@@ -139,7 +139,7 @@ fn test_nondumpable() {
     sys_wait4(a, None, 0, None);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
-    verdict(b"PROC_ACCESS_NONDUMPABLE", st == 0, (st >> 8) as i64);
+    verdict(b"PROC_ACCESS_NONDUMPABLE", st == 0, i64::from(st >> 8));
 }
 
 static THREAD: Thread = Thread::new();
@@ -209,7 +209,7 @@ fn test_thread_nondumpable() {
     verdict(
         b"PROC_ACCESS_THREAD_NONDUMPABLE",
         before == 0 && after == 1,
-        (before * 10 + after) as i64,
+        i64::from(before * 10 + after),
     );
 }
 
@@ -245,7 +245,7 @@ fn test_suid_differs() {
     sys_wait4(a, None, 0, None);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
-    verdict(b"PROC_ACCESS_SUID_DIFFERS", st == 0, (st >> 8) as i64);
+    verdict(b"PROC_ACCESS_SUID_DIFFERS", st == 0, i64::from(st >> 8));
 }
 
 /// fd/ is the generic check (Linux proc_fd_permission): a dumpable
@@ -291,7 +291,7 @@ fn test_fd_dir_generic() {
     sys_wait4(a, None, 0, None);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
-    verdict(b"PROC_FD_DIR_GENERIC", st == 0, (st >> 8) as i64);
+    verdict(b"PROC_FD_DIR_GENERIC", st == 0, i64::from(st >> 8));
 }
 
 /// A walk in the /proc/<pid> directory of a process that is gone is

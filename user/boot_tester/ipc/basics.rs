@@ -81,9 +81,9 @@ fn test_pipe_basic() {
     print(b"pipe() returned ");
     print_num(ret);
     print(b", fds=[");
-    print_num(pipefd[0] as i64);
+    print_num(i64::from(pipefd[0]));
     print(b", ");
-    print_num(pipefd[1] as i64);
+    print_num(i64::from(pipefd[1]));
     println(b"]");
 
     if ret == 0 && pipefd[0] > 0 && pipefd[1] > 0 {
@@ -207,7 +207,7 @@ fn test_poll_data_ready() {
     print(b"poll() returned ");
     print_num(ret);
     print(b", revents=");
-    print_num(fds[0].revents as i64);
+    print_num(i64::from(fds[0].revents));
 
     sys_close(read_fd as u64);
     sys_close(write_fd as u64);
@@ -240,7 +240,7 @@ fn test_poll_no_data() {
     print(b"poll() returned ");
     print_num(ret);
     print(b", revents=");
-    print_num(fds[0].revents as i64);
+    print_num(i64::from(fds[0].revents));
 
     sys_close(read_fd as u64);
     sys_close(write_fd as u64);
@@ -262,7 +262,7 @@ fn test_poll_invalid_fd() {
     print(b"poll() returned ");
     print_num(ret);
     print(b", revents=");
-    print_num(fds[0].revents as i64);
+    print_num(i64::from(fds[0].revents));
 
     // poll() should return 1 with POLLNVAL set in revents (not EBADF)
     if ret == 1 && (fds[0].revents & POLLNVAL) != 0 {
@@ -291,7 +291,7 @@ fn test_poll_write_ready() {
     print(b"poll() returned ");
     print_num(ret);
     print(b", revents=");
-    print_num(fds[0].revents as i64);
+    print_num(i64::from(fds[0].revents));
 
     sys_close(read_fd as u64);
     sys_close(write_fd as u64);
@@ -580,7 +580,7 @@ fn test_semctl_ipc_stat() {
         print(b" nsems=");
         print_num(nsems as i64);
         print(b" mode=");
-        print_num((mode & 0o777) as i64);
+        print_num(i64::from(mode & 0o777));
         print(b" ctime=");
         print_num(ctime);
         println(b"");

@@ -148,18 +148,14 @@ fn dsync(ro: i32, buf: u64) -> i64 {
     };
     let fd = sys_open(&p3.path(), O_RDWR | O_DIRECT, 0) as i32;
     if fd < 0 {
-        return fd as i64;
+        return i64::from(fd);
     }
     let mut ns = 0;
     let mut off = 8 * MIB;
     while off < 8 * MIB + DSYNC {
         // SAFETY: the 1 MiB benchmark buffer
-        if sys_pread64(
-            ro,
-            unsafe { Span::new(buf as *mut u8, MIB as usize) },
-            off as i64,
-        ) != MIB as i64
-        {
+        let dst = unsafe { Span::new(buf as *mut u8, MIB as usize) };
+        if sys_pread64(ro, dst, off as i64) != MIB as i64 {
             ns = -1;
             break;
         }

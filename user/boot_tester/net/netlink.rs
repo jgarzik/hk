@@ -95,7 +95,7 @@ pub fn run_tests() {
 /// Check `got == want`, printing a failure; returns success
 fn expect(name: &[u8], why: &[u8], got: i32, want: i32) -> bool {
     if got != want {
-        fail_why(name, why, got as i64);
+        fail_why(name, why, i64::from(got));
         return false;
     }
     true
@@ -176,7 +176,7 @@ fn test_autobind() {
     let (fam, pid, _) = sockname(a);
     if fam != AF_NETLINK as u16 || pid != 0 {
         done();
-        return fail_why(N, b"unbound getsockname pid", pid as i64);
+        return fail_why(N, b"unbound getsockname pid", i64::from(pid));
     }
     let any = nladdr(0, 0);
     sys_bind(a, &any);
@@ -185,11 +185,11 @@ fn test_autobind() {
     let pb = sockname(b).1;
     if pa != sys_getpid() as u32 {
         done();
-        return fail_why(N, b"first autobind pid != tgid", pa as i64);
+        return fail_why(N, b"first autobind pid != tgid", i64::from(pa));
     }
     if (pb as i32) >= 0 || pb == pa {
         done();
-        return fail_why(N, b"second autobind pid not negative", pb as i32 as i64);
+        return fail_why(N, b"second autobind pid not negative", i64::from(pb as i32));
     }
     // Rebinding to another pid; taking a used pid; short address
     let other = nladdr(pa.wrapping_add(7777), 0);
@@ -232,16 +232,16 @@ fn test_link_dump() {
         }
     });
     if n < 2 {
-        return fail_why(N, b"dump count/error", n as i64);
+        return fail_why(N, b"dump count/error", i64::from(n));
     }
     if bad != 0 || !lo_ok || !eth_ok {
         print(N);
         print(b":FAIL bad=");
         print_num(bad);
         print(b" lo=");
-        print_num(lo_ok as i64);
+        print_num(i64::from(lo_ok));
         print(b" eth=");
-        print_num(eth_ok as i64);
+        print_num(i64::from(eth_ok));
         println(b"");
         return;
     }
@@ -292,7 +292,7 @@ fn test_addr_order() {
             if got == 0 {
                 Ok(())
             } else {
-                Err((what, got as i64))
+                Err((what, i64::from(got)))
             }
         };
         chk(b"add primary", addr(&mut nl, true, 1, a, 24, ce))?;
@@ -411,19 +411,19 @@ fn test_unconfigured() {
         return fail_why(N, b"no ethernet link", 0);
     };
     if eth.flags & (IFF_UP | IFF_RUNNING) != 0 {
-        return fail_why(N, b"flags", eth.flags as i64);
+        return fail_why(N, b"flags", i64::from(eth.flags));
     }
     if eth.operstate != IF_OPER_DOWN {
-        return fail_why(N, b"operstate", eth.operstate as i64);
+        return fail_why(N, b"operstate", i64::from(eth.operstate));
     }
     let (cnt, _) = addrs_on(&mut nl, eth.index, [0; 4]);
     if cnt != 0 {
-        return fail_why(N, b"ipv4 addresses", cnt as i64);
+        return fail_why(N, b"ipv4 addresses", i64::from(cnt));
     }
     // lo has exactly 127.0.0.1/8
     let (cnt, has) = addrs_on(&mut nl, 1, [127, 0, 0, 1]);
     if cnt != 1 || !has {
-        return fail_why(N, b"lo addresses", cnt as i64);
+        return fail_why(N, b"lo addresses", i64::from(cnt));
     }
     pass(N);
 }
@@ -437,7 +437,7 @@ fn test_getlink() {
         return fail_why(N, b"by index", 0);
     };
     if lo.ltype != ARPHRD_LOOPBACK {
-        return fail_why(N, b"lo type", lo.ltype as i64);
+        return fail_why(N, b"lo type", i64::from(lo.ltype));
     }
     // By name
     let mut r = Req::new(RTM_GETLINK, 0, &ifinfo(0, 0, 0));
@@ -454,7 +454,7 @@ fn test_getlink() {
         });
     }
     if idx != 1 {
-        return fail_why(N, b"by name index", idx as i64);
+        return fail_why(N, b"by name index", i64::from(idx));
     }
     let e1 = nl.ack(&mut Req::new(RTM_GETLINK, 0, &ifinfo(99999, 0, 0)));
     let mut r = Req::new(RTM_GETLINK, 0, &ifinfo(0, 0, 0));
@@ -512,7 +512,7 @@ fn test_ack() {
     if code != EINVAL || elen != 4 + reqlen {
         print(N);
         print(b":FAIL error echo code=");
-        print_num(code as i64);
+        print_num(i64::from(code));
         print(b" len=");
         print_num(elen as i64);
         println(b"");
@@ -567,11 +567,11 @@ fn test_updown() {
         return fail_why(
             N,
             b"not running after up, flags",
-            up.map_or(-1, |l| l.flags as i64),
+            up.map_or(-1, |l| i64::from(l.flags)),
         );
     }
     if r != 0 || down.flags & (IFF_UP | IFF_RUNNING) != 0 || down.operstate != IF_OPER_DOWN {
-        return fail_why(N, b"after down, flags", down.flags as i64);
+        return fail_why(N, b"after down, flags", i64::from(down.flags));
     }
     pass(N);
 }
@@ -666,7 +666,7 @@ fn test_addr_route() {
             if got == want {
                 Ok(())
             } else {
-                Err((what, got as i64))
+                Err((what, i64::from(got)))
             }
         };
         chk(b"newaddr", addr(&mut nl, true, i, TEST_IP, 24, ce), 0)?;
@@ -686,7 +686,7 @@ fn test_addr_route() {
         }
         let s = route_scan(&mut nl, i);
         if !(s.prefix && s.local && s.bcast) {
-            let v = (s.prefix as i64) | (s.local as i64) << 1 | (s.bcast as i64) << 2;
+            let v = i64::from(s.prefix) | i64::from(s.local) << 1 | i64::from(s.bcast) << 2;
             return Err((b"kernel routes (prefix|local|bcast bits)", v));
         }
         chk(
@@ -709,13 +709,13 @@ fn test_addr_route() {
         }
         match route_get(&mut nl, [198, 51, 100, 7]) {
             Ok((oif, gw, src, _)) if oif == i && gw == TEST_GW && src == TEST_IP => {}
-            Ok((oif, ..)) => return Err((b"route get via: oif", oif as i64)),
-            Err(e) => return Err((b"route get via", e as i64)),
+            Ok((oif, ..)) => return Err((b"route get via: oif", i64::from(oif))),
+            Err(e) => return Err((b"route get via", i64::from(e))),
         }
         match route_get(&mut nl, TEST_IP) {
             Ok((oif, _, _, t)) if oif == 1 && t == RTN_LOCAL => {}
-            Ok((oif, ..)) => return Err((b"route get local: oif", oif as i64)),
-            Err(e) => return Err((b"route get local", e as i64)),
+            Ok((oif, ..)) => return Err((b"route get local: oif", i64::from(oif))),
+            Err(e) => return Err((b"route get local", i64::from(e))),
         }
         chk(
             b"route get no route",
@@ -786,10 +786,10 @@ fn test_notify() {
     let seen_link = wait_notify(&mon, RTM_NEWLINK, eth.index);
     set_link_up(&mut nl, eth.index, false);
     if added != 0 || deleted != 0 {
-        return fail_why(N, b"addr add/del", (added | deleted) as i64);
+        return fail_why(N, b"addr add/del", i64::from(added | deleted));
     }
     if !seen_new || !seen_del || !seen_link {
-        let v = seen_new as i64 | (seen_del as i64) << 1 | (seen_link as i64) << 2;
+        let v = i64::from(seen_new) | i64::from(seen_del) << 1 | i64::from(seen_link) << 2;
         return fail_why(N, b"notifications seen (new|del|link bits)", v);
     }
     pass(N);
@@ -930,7 +930,7 @@ fn test_sockopt() {
 
     let (_, v) = getopt(nl.fd, SO_RCVBUF);
     if v != 65536 {
-        return fail_why(N, b"SO_RCVBUF doubled", v as i64);
+        return fail_why(N, b"SO_RCVBUF doubled", i64::from(v));
     }
     let zero: i32 = 0;
     let r = sys_setsockopt(nl.fd, NETLINK_ADD_MEMBERSHIP, &zero) as i32;
@@ -944,7 +944,7 @@ fn test_sockopt() {
     let (_, ty) = getopt(nl.fd, SO_TYPE);
 
     if ty != SOCK_RAW {
-        return fail_why(N, b"SO_TYPE", ty as i64);
+        return fail_why(N, b"SO_TYPE", i64::from(ty));
     }
     pass(N);
 }
@@ -967,7 +967,7 @@ fn test_strict_dump() {
         filtered &= m.flags & NLM_F_DUMP_FILTERED != 0;
     });
     if n < 0 || lo != 1 || other != 0 || !filtered {
-        return fail_why(N, b"ifindex filter", n as i64);
+        return fail_why(N, b"ifindex filter", i64::from(n));
     }
     let mut r = Req::new(RTM_GETADDR, 0, &ifaddr(AF_INET, 8, 0));
     let n = nl.dump(&mut r, &mut |_| {});
@@ -997,7 +997,7 @@ fn test_other_dumps() {
         }
     });
     if n < 1 || bad != 0 || !lo_local {
-        return fail_why(N, b"route dump", n as i64);
+        return fail_why(N, b"route dump", i64::from(n));
     }
     // IPv6 address dump: no IPv4 entries
     let mut v4 = 0;
@@ -1008,20 +1008,20 @@ fn test_other_dumps() {
         }
     });
     if n < 0 || v4 != 0 {
-        return fail_why(N, b"inet6 addr dump", n as i64);
+        return fail_why(N, b"inet6 addr dump", i64::from(n));
     }
     // Neighbours and rules: well-formed dumps
     let mut r = Req::new(RTM_GETNEIGH, 0, &[AF_INET, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     let mut nbad = 0;
-    let n = nl.dump(&mut r, &mut |m| nbad += (m.ty != RTM_NEWNEIGH) as i32);
+    let n = nl.dump(&mut r, &mut |m| nbad += i32::from(m.ty != RTM_NEWNEIGH));
     if n < 0 || nbad != 0 {
-        return fail_why(N, b"neigh dump", n as i64);
+        return fail_why(N, b"neigh dump", i64::from(n));
     }
     let mut r = Req::new(RTM_GETRULE, 0, &[AF_INET, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     let mut rbad = 0;
-    let n = nl.dump(&mut r, &mut |m| rbad += (m.ty != RTM_NEWRULE) as i32);
+    let n = nl.dump(&mut r, &mut |m| rbad += i32::from(m.ty != RTM_NEWRULE));
     if n < 0 || rbad != 0 {
-        return fail_why(N, b"rule dump", n as i64);
+        return fail_why(N, b"rule dump", i64::from(n));
     }
     pass(N);
 }
@@ -1065,12 +1065,12 @@ fn test_eperm() {
     sys_wait4(pid, Some(&mut st), 0, None);
     let code = (st >> 8) & 0xff;
     if st & 0x7f != 0 || code != 0 {
-        return fail_why(N, b"child code", code as i64);
+        return fail_why(N, b"child code", i64::from(code));
     }
     pass(N);
 }
 
-fn sendmsg_iov(fd: i32, iov: &[IoIn]) -> i32 {
+fn sendmsg_iov(fd: i32, iov: &[IoIn<'_>]) -> i32 {
     sys_sendmsg(fd, &MsgOut::new(iov), 0) as i32
 }
 
@@ -1082,16 +1082,18 @@ fn test_overflow() {
     let Some(nl) = Nl::open() else {
         return fail_why(N, b"open", 0);
     };
-    let buf = &mut *rxbuf();
-    let p = buf.as_mut_ptr();
+    // In the program's image, far below the end of user space: a length cut to
+    // MAX_RW_COUNT still ends within it
+    static LOW: [u8; 16] = [0; 16];
+    let buf = &*rxbuf();
     // SAFETY: the kernel refuses the length before it reads there
-    let long = |len| unsafe { Span::new(p, len) };
+    let long = |len| unsafe { Span::new(LOW.as_ptr().cast_mut(), len) };
     let huge = [IoIn::new(&buf[..16]), IoIn::new(long(usize::MAX / 2))];
     if !expect(N, b"huge iov_len", sendmsg_iov(nl.fd, &huge), EFAULT) {
         return;
     }
     // 10 x 32 KB = 320 KB > default sndbuf (212992)
-    let big = [IoIn::new(&*buf); 10];
+    let big = [IoIn::new(buf); 10];
     if !expect(N, b"total > sndbuf", sendmsg_iov(nl.fd, &big), EMSGSIZE) {
         return;
     }
@@ -1173,7 +1175,7 @@ fn test_dump_resume() {
             NLM_F_CREATE | NLM_F_EXCL,
         );
         if r != 0 {
-            return fail_why(N, b"route add", r as i64);
+            return fail_why(N, b"route add", i64::from(r));
         }
     }
     tiny_rcvbuf(small.fd);
@@ -1182,7 +1184,7 @@ fn test_dump_resume() {
     // Link messages (~1 KB+) exceed half of the minimal buffer each
     let links = small.dump(&mut Req::new(RTM_GETLINK, 0, &ifinfo(0, 0, 0)), &mut |_| {});
     if links < 2 {
-        return fail_why(N, b"small rcvbuf: link dump", links as i64);
+        return fail_why(N, b"small rcvbuf: link dump", i64::from(links));
     }
     let (seen2, done2, busy, _) = route_dump(&mut nl, true);
     let (proc_len, proc_seen) = proc_routes();
@@ -1190,20 +1192,20 @@ fn test_dump_resume() {
         route(&mut cfg, false, many_route(i), 32, [0; 4], 1, 0);
     }
     if seen != N_ROUTES || !done || err != 0 || parts < 2 {
-        print_num(err as i64);
+        print_num(i64::from(err));
         print(b" ");
         print_num(parts);
-        return fail_why(N, b"small rcvbuf: routes", seen as i64);
+        return fail_why(N, b"small rcvbuf: routes", i64::from(seen));
     }
     if seen2 != N_ROUTES || !done2 {
-        return fail_why(N, b"routes", seen2 as i64);
+        return fail_why(N, b"routes", i64::from(seen2));
     }
     if !expect(N, b"second dump", busy, EBUSY) {
         return;
     }
     if proc_len <= 4096 || proc_seen != N_ROUTES {
         print_num(proc_len);
-        return fail_why(N, b"/proc/net/route", proc_seen as i64);
+        return fail_why(N, b"/proc/net/route", i64::from(proc_seen));
     }
     pass(N);
 }
@@ -1276,16 +1278,16 @@ fn test_overrun() {
     for i in 0..10 {
         let r = lo_mtu(&mut cfg, if i % 2 == 0 { 65535 } else { 65536 });
         if r != 0 {
-            return fail_why(N, b"mtu", r as i64);
+            return fail_why(N, b"mtu", i64::from(r));
         }
     }
     let (e1, m1) = drain(mon.fd);
     let (e2, m2) = drain(quiet.fd);
-    if !e1 || m1 < 1 || m1 >= 10 {
-        return fail_why(N, b"monitor msgs", m1 as i64);
+    if !e1 || !(1..10).contains(&m1) {
+        return fail_why(N, b"monitor msgs", i64::from(m1));
     }
-    if e2 || m2 < 1 || m2 >= 10 {
-        return fail_why(N, b"NO_ENOBUFS msgs", m2 as i64);
+    if e2 || !(1..10).contains(&m2) {
+        return fail_why(N, b"NO_ENOBUFS msgs", i64::from(m2));
     }
     pass(N);
 }
@@ -1308,12 +1310,12 @@ fn test_mtu_negative() {
         let e = nl.ack(&mut r);
         if e != EINVAL {
             lo_mtu(&mut nl, before.mtu);
-            return fail_why(N, b"mtu > INT_MAX", e as i64);
+            return fail_why(N, b"mtu > INT_MAX", i64::from(e));
         }
     }
     match get_link(&mut nl, 1) {
         Some(l) if l.mtu == before.mtu => pass(N),
-        l => fail_why(N, b"mtu changed", l.map_or(-1, |l| l.mtu as i64)),
+        l => fail_why(N, b"mtu changed", l.map_or(-1, |l| i64::from(l.mtu))),
     }
 }
 
@@ -1335,10 +1337,10 @@ fn newaddr_on(fd: i32, write: bool) -> i32 {
         nl.ack(&mut r)
     };
     core::mem::forget(nl);
-    if code == 0 {
-        if let Some(mut c) = Nl::open() {
-            addr(&mut c, false, 1, TEST_IP, 24, 0);
-        }
+    if code == 0
+        && let Some(mut c) = Nl::open()
+    {
+        addr(&mut c, false, 1, TEST_IP, 24, 0);
     }
     code
 }
@@ -1408,7 +1410,7 @@ fn test_deputy() {
     sys_wait4(pid, Some(&mut st), 0, None);
     let code = (st >> 8) & 0xff;
     if st & 0x7f != 0 || code != 0 {
-        return fail_why(N, b"regained caps / sender, code", code as i64);
+        return fail_why(N, b"regained caps / sender, code", i64::from(code));
     }
     pass(N);
 }
@@ -1452,7 +1454,7 @@ fn test_dead_receiver() {
     sys_wait4(pid, Some(&mut st), 0, None);
     sys_close(tx as u64);
     if r != ECONNREFUSED {
-        return fail_why(N, b"send", r as i64);
+        return fail_why(N, b"send", i64::from(r));
     }
     if ms >= 4000 {
         return fail_why(N, b"woken after ms", ms as i64);
@@ -1477,7 +1479,7 @@ fn test_passcred() {
     let buf = &mut *rxbuf();
     let (n, c) = recv_creds(a.fd, buf);
     if n <= 0 || c != Some((0, 0, 0)) {
-        let pid = c.map_or(-1, |c| c.0 as i64);
+        let pid = c.map_or(-1, |c| i64::from(c.0));
         return fail_why(N, b"kernel creds pid", if n <= 0 { n } else { pid });
     }
     let dst = nladdr(sockname(b.fd).1, 0);
@@ -1487,7 +1489,7 @@ fn test_passcred() {
     let me = sys_getpid() as i32;
     match c {
         Some((pid, 0, 0)) if n == 16 && pid == me => pass(N),
-        _ => fail_why(N, b"peer creds pid", c.map_or(n, |c| c.0 as i64)),
+        _ => fail_why(N, b"peer creds pid", c.map_or(n, |c| i64::from(c.0))),
     }
 }
 
@@ -1508,7 +1510,7 @@ fn test_uevent_bpf() {
         if tx >= 0 {
             sys_close(tx as u64);
         }
-        return fail_why(N, b"socket", rx as i64);
+        return fail_why(N, b"socket", i64::from(rx));
     }
 
     let rx_addr = nladdr(0, UDEV_GROUP);
@@ -1516,7 +1518,7 @@ fn test_uevent_bpf() {
     if r != 0 {
         sys_close(rx as u64);
         sys_close(tx as u64);
-        return fail_why(N, b"bind_rx", r as i64);
+        return fail_why(N, b"bind_rx", i64::from(r));
     }
 
     // Classic BPF: LD W ABS 0; JEQ K 0xfeedcafe (jt=0, jf=1); RET K 0xffffffff; RET K 0
@@ -1530,7 +1532,7 @@ fn test_uevent_bpf() {
     if r != 0 {
         sys_close(rx as u64);
         sys_close(tx as u64);
-        return fail_why(N, b"attach", r as i64);
+        return fail_why(N, b"attach", i64::from(r));
     }
 
     // Broadcast non-matching message to group 2: must be dropped
@@ -1543,7 +1545,7 @@ fn test_uevent_bpf() {
     if s1 != 24 || g1 != EAGAIN {
         sys_close(rx as u64);
         sys_close(tx as u64);
-        return fail_why(N, b"drop_mismatch", g1 as i64);
+        return fail_why(N, b"drop_mismatch", i64::from(g1));
     }
 
     // Broadcast matching message (0xfeedcafe): must be received intact
@@ -1555,7 +1557,7 @@ fn test_uevent_bpf() {
     if s2 != 24 || g2 != 24 || &buf[4..8] != b"udev" {
         sys_close(rx as u64);
         sys_close(tx as u64);
-        return fail_why(N, b"recv_match", g2 as i64);
+        return fail_why(N, b"recv_match", i64::from(g2));
     }
 
     // Truncating filter: RET K 12
@@ -1564,14 +1566,14 @@ fn test_uevent_bpf() {
     if r != 0 {
         sys_close(rx as u64);
         sys_close(tx as u64);
-        return fail_why(N, b"attach_trunc", r as i64);
+        return fail_why(N, b"attach_trunc", i64::from(r));
     }
     sys_sendto(tx, &bad_msg, 0, &dst);
     let g3 = sys_recv(rx, &mut buf, MSG_DONTWAIT) as i32;
     if g3 != 12 {
         sys_close(rx as u64);
         sys_close(tx as u64);
-        return fail_why(N, b"trunc_len", g3 as i64);
+        return fail_why(N, b"trunc_len", i64::from(g3));
     }
 
     // SO_DETACH_FILTER with optlen < 4 must return EINVAL (Linux sk_setsockopt)
@@ -1579,7 +1581,7 @@ fn test_uevent_bpf() {
     if bad_det != EINVAL {
         sys_close(rx as u64);
         sys_close(tx as u64);
-        return fail_why(N, b"detach_optlen0", bad_det as i64);
+        return fail_why(N, b"detach_optlen0", i64::from(bad_det));
     }
 
     // Detach filter: full message now arrives
@@ -1588,14 +1590,14 @@ fn test_uevent_bpf() {
     if r != 0 {
         sys_close(rx as u64);
         sys_close(tx as u64);
-        return fail_why(N, b"detach", r as i64);
+        return fail_why(N, b"detach", i64::from(r));
     }
     sys_sendto(tx, &bad_msg, 0, &dst);
     let g4 = sys_recv(rx, &mut buf, MSG_DONTWAIT) as i32;
     if g4 != 24 {
         sys_close(rx as u64);
         sys_close(tx as u64);
-        return fail_why(N, b"after_detach", g4 as i64);
+        return fail_why(N, b"after_detach", i64::from(g4));
     }
 
     // SO_LOCK_FILTER prevents re-attaching
@@ -1608,7 +1610,7 @@ fn test_uevent_bpf() {
     sys_close(rx as u64);
     sys_close(tx as u64);
     if r != 0 || r2 != EPERM || r3 != 0 || got_lock != 1 {
-        return fail_why(N, b"lock_filter", r2 as i64);
+        return fail_why(N, b"lock_filter", i64::from(r2));
     }
     pass(N);
 }
@@ -1682,7 +1684,7 @@ fn test_usersock_perms() {
     sys_wait4(pid, Some(&mut st), 0, None);
     let code = (st >> 8) & 0xff;
     if st & 0x7f != 0 || code != 0 {
-        return fail_why(N, b"child code", code as i64);
+        return fail_why(N, b"child code", i64::from(code));
     }
     pass(N);
 }

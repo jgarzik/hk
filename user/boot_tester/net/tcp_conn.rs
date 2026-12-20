@@ -69,7 +69,7 @@ fn test_lo_route() {
         lo,
         NLM_F_CREATE | NLM_F_EXCL,
     );
-    if !t.eq(b"route add", r as i64, 0) {
+    if !t.eq(b"route add", i64::from(r), 0) {
         return t.done();
     }
     let c = nb_tcp();
@@ -80,7 +80,7 @@ fn test_lo_route() {
     close(c);
     t.eq(
         b"route del",
-        route(&mut nl, false, VOID, 32, [0; 4], lo, 0) as i64,
+        i64::from(route(&mut nl, false, VOID, 32, [0; 4], lo, 0)),
         0,
     );
     t.done();
@@ -144,7 +144,7 @@ fn test_half_close() {
     let mut b = [0u8; 16];
     t.eq(b"request", recv(s, &mut b[..7], MSG_WAITALL), 7);
     let (n, ev) = poll1(s, POLLIN | POLLRDHUP, 2000);
-    t.ok(b"rdhup", n == 1 && ev & POLLRDHUP != 0, ev as i64);
+    t.ok(b"rdhup", n == 1 && ev & POLLRDHUP != 0, i64::from(ev));
     t.eq(b"server eof", recv(s, &mut b, 0), 0);
     t.eq(b"send after shut", send(c, b"x", MSG_NOSIGNAL), EPIPE);
     t.eq(b"answer", send(s, b"response", 0), 8);
@@ -208,7 +208,7 @@ fn test_rst_unread_last_ack() {
     send(c, b"never read", 0);
     sys_shutdown(c, SHUT_WR);
     let (n, ev) = poll1(s, POLLIN | POLLRDHUP, 2000);
-    t.ok(b"peer fin", n == 1 && ev & POLLRDHUP != 0, ev as i64);
+    t.ok(b"peer fin", n == 1 && ev & POLLRDHUP != 0, i64::from(ev));
     sys_shutdown(s, SHUT_WR);
     t.eq(
         b"last ack",
@@ -274,7 +274,7 @@ fn test_time_wait_bind() {
     let c2 = tcp();
     t.eq(b"reconnect", connect(c2, LO, p), 0);
     let s2 = accept(r);
-    t.ok(b"accept", s2 >= 0, s2 as i64);
+    t.ok(b"accept", s2 >= 0, i64::from(s2));
     for f in [c2, s2, r] {
         close(f);
     }
@@ -372,12 +372,16 @@ fn test_ephemeral_owners() {
     t.eq(b"bind", bind(b, LO, base), 0);
     let c1 = tcp();
     t.eq(b"connect 1", connect(c1, LO, p1), 0);
-    t.eq(b"skips bound port", port(c1) as i64, base as i64 + 1);
+    t.eq(
+        b"skips bound port",
+        i64::from(port(c1)),
+        i64::from(base) + 1,
+    );
     let c2 = tcp();
     t.eq(b"same tuple", connect(c2, LO, p1), EADDRNOTAVAIL);
     let c3 = tcp();
     t.eq(b"other peer", connect(c3, LO, p2), 0);
-    t.eq(b"port shared", port(c3) as i64, base as i64 + 1);
+    t.eq(b"port shared", i64::from(port(c3)), i64::from(base) + 1);
     if n > 0 {
         write_file(PORTS, &old[..n as usize]);
     }
@@ -407,9 +411,9 @@ fn free_pair() -> u16 {
 /// "base base+1\n" for ip_local_port_range
 fn port_range(base: u16) -> ([u8; 16], usize) {
     let mut buf = [0u8; 16];
-    let mut n = put_num(&mut buf, 0, base as u32);
+    let mut n = put_num(&mut buf, 0, u32::from(base));
     buf[n] = b' ';
-    n = put_num(&mut buf, n + 1, base as u32 + 1);
+    n = put_num(&mut buf, n + 1, u32::from(base) + 1);
     buf[n] = b'\n';
     (buf, n + 1)
 }
@@ -445,7 +449,7 @@ fn test_eth0_refused() {
     if r == EINPROGRESS {
         let (n, ev) = poll1(fd, POLLOUT, 5000);
         if n == 1 {
-            let e = getint(fd, SO_ERROR).1 as i64;
+            let e = i64::from(getint(fd, SO_ERROR).1);
             let ok = e == -ECONNREFUSED || e == -ETIMEDOUT;
             if !t.ok(b"refused", ok, e) {
                 // Intermittent (BUGS.md): refused is
@@ -488,7 +492,7 @@ fn test_connect_timeout() {
     if n > 0 {
         write_file(SYN_RETRIES, &old[..n as usize]);
     }
-    t.eq(b"connect failed in time", st as i64, 0);
+    t.eq(b"connect failed in time", i64::from(st), 0);
     t.done();
 }
 
@@ -529,7 +533,7 @@ fn test_connect_race() {
         sh[0].store(round, Ordering::Release);
         let mine = connect(fd, LO, p);
         wait_child(pid);
-        let theirs = sh[2].load(Ordering::Acquire) as i64;
+        let theirs = i64::from(sh[2].load(Ordering::Acquire));
         let starts = [mine, theirs].iter().filter(|&&r| r == EINPROGRESS).count();
         let known = |r: i64| [EINPROGRESS, EALREADY, EISCONN, 0].contains(&r);
         if starts > 1
@@ -597,7 +601,7 @@ fn test_connect_states() {
             r = connect(c, LO, dp);
         }
         t.eq(b"refused", r, ECONNREFUSED);
-        t.ok(b"address reset", name(c).0 == ANY, name(c).0[0] as i64);
+        t.ok(b"address reset", name(c).0 == ANY, i64::from(name(c).0[0]));
         let r = connect(c, LO, p);
         t.ok(b"used again", r == 0 || r == EINPROGRESS, r);
         close(c);
@@ -625,7 +629,7 @@ fn test_recv_after_fin() {
     t.ok(b"reset", poll1(c, 0, 2000).1 & POLLHUP != 0, 0);
     let mut b = [0u8; 4];
     t.eq(b"recv", recv(c, &mut b, 0), 0);
-    t.eq(b"SO_ERROR", getint(c, SO_ERROR).1 as i64, -EPIPE);
+    t.eq(b"SO_ERROR", i64::from(getint(c, SO_ERROR).1), -EPIPE);
     close(c);
     close(l);
     t.done();
@@ -681,7 +685,7 @@ fn test_time_wait_reuse() {
     t.eq(b"not reused", connect(c, LO, p), EADDRNOTAVAIL);
     t.eq(b"reuse over lo", write_file(TW_REUSE, b"2\n"), 2);
     t.eq(b"reused", connect(c, LO, p), 0);
-    t.eq(b"its port", port(c) as i64, base as i64 + 1);
+    t.eq(b"its port", i64::from(port(c)), i64::from(base) + 1);
     let s = accept(l);
     let mut d = [0u8; 4];
     send(c, b"ab", 0);

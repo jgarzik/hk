@@ -47,7 +47,7 @@ fn test_fcntl_nonblock() {
     let fl = sys_fcntl(fd, F_GETFL, 0);
     t.eq(
         b"F_SETFL",
-        sys_fcntl(fd, F_SETFL, (fl as u64) | O_NONBLOCK as u64),
+        sys_fcntl(fd, F_SETFL, (fl as u64) | u64::from(O_NONBLOCK)),
         0,
     );
     let mut buf = [0u8; 4];
@@ -67,7 +67,7 @@ fn test_fionbio() {
     t.eq(b"ioctl", sys_ioctl(fd, FIONBIO, &one), 0);
     t.ok(
         b"F_GETFL",
-        sys_fcntl(fd, F_GETFL, 0) & O_NONBLOCK as i64 != 0,
+        sys_fcntl(fd, F_GETFL, 0) & i64::from(O_NONBLOCK) != 0,
         0,
     );
     let mut buf = [0u8; 4];
@@ -82,7 +82,7 @@ fn test_sock_nonblock() {
     let fd = sys_socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) as i32;
     t.ok(
         b"O_NONBLOCK",
-        sys_fcntl(fd, F_GETFL, 0) & O_NONBLOCK as i64 != 0,
+        sys_fcntl(fd, F_GETFL, 0) & i64::from(O_NONBLOCK) != 0,
         0,
     );
     t.eq(b"FD_CLOEXEC", sys_fcntl(fd, F_GETFD, 0), 1);
@@ -163,7 +163,7 @@ fn test_signals() {
         recv_with_signal(SA_RESTART, 5000),
         EINTR,
     );
-    t.eq(b"handler runs", HITS.load(Ordering::Relaxed) as i64, 3);
+    t.eq(b"handler runs", i64::from(HITS.load(Ordering::Relaxed)), 3);
     t.done();
 }
 
@@ -177,16 +177,16 @@ fn test_fionread() {
     send_to(a, &[2u8; 20], LO, pb, 0);
     let mut v = -1i32;
     t.eq(b"ioctl", sys_ioctl(b, FIONREAD, &mut v), 0);
-    t.eq(b"udp first", v as i64, 10);
+    t.eq(b"udp first", i64::from(v), 10);
     sys_ioctl(a, SIOCOUTQ, &mut v);
-    t.eq(b"outq", v as i64, 0);
+    t.eq(b"outq", i64::from(v), 0);
     close(a);
     close(b);
     let (l, c, s) = tcp_pair();
     send(c, b"0123456", 0);
     msleep(50);
     sys_ioctl(s, FIONREAD, &mut v);
-    t.eq(b"tcp bytes", v as i64, 7);
+    t.eq(b"tcp bytes", i64::from(v), 7);
     for f in [l, c, s] {
         close(f);
     }
@@ -225,7 +225,11 @@ fn test_epipe() {
     }
     let mut st = 0;
     sys_wait4(pid, Some(&mut st), 0, None);
-    t.eq(b"killed by SIGPIPE", (st & 0x7f) as i64, SIGPIPE as i64);
+    t.eq(
+        b"killed by SIGPIPE",
+        i64::from(st & 0x7f),
+        i64::from(SIGPIPE),
+    );
     t.done();
 }
 
@@ -241,13 +245,13 @@ fn test_tcp_accept() {
     let c = tcp();
     connect(c, LO, port(l));
     let (n, ev) = poll1(l, POLLIN, 2000);
-    t.ok(b"poll ready", n == 1 && ev & POLLIN != 0, ev as i64);
+    t.ok(b"poll ready", n == 1 && ev & POLLIN != 0, i64::from(ev));
     t.eq(b"accept4 bad flags", sys_accept4(l, 1), EINVAL);
     let s = sys_accept4(l, SOCK_NONBLOCK | SOCK_CLOEXEC) as i32;
-    t.ok(b"accept4", s >= 0, s as i64);
+    t.ok(b"accept4", s >= 0, i64::from(s));
     t.ok(
         b"new O_NONBLOCK",
-        sys_fcntl(s, F_GETFL, 0) & O_NONBLOCK as i64 != 0,
+        sys_fcntl(s, F_GETFL, 0) & i64::from(O_NONBLOCK) != 0,
         0,
     );
     t.eq(b"new FD_CLOEXEC", sys_fcntl(s, F_GETFD, 0), 1);
@@ -294,7 +298,7 @@ fn test_tcp_rdhup() {
     t.ok(
         b"poll",
         n == 1 && ev & POLLIN != 0 && ev & POLLRDHUP != 0,
-        ev as i64,
+        i64::from(ev),
     );
     let mut buf = [0u8; 4];
     t.eq(b"eof", recv(s, &mut buf, 0), 0);
@@ -317,8 +321,8 @@ fn test_tcp_nb_connect() {
     let r = connect(c, LO, port(l));
     t.ok(b"connect", r == 0 || r == EINPROGRESS, r);
     let (n, ev) = poll1(c, POLLOUT, 2000);
-    t.ok(b"pollout", n == 1 && ev & POLLOUT != 0, ev as i64);
-    t.eq(b"SO_ERROR", getint(c, SO_ERROR).1 as i64, 0);
+    t.ok(b"pollout", n == 1 && ev & POLLOUT != 0, i64::from(ev));
+    t.eq(b"SO_ERROR", i64::from(getint(c, SO_ERROR).1), 0);
     // Linux SS_CONNECTING: the next connect reports success, then EISCONN
     if r == EINPROGRESS {
         t.eq(b"completion", connect(c, LO, port(l)), 0);
@@ -394,7 +398,7 @@ fn eof_round(k: usize, l: i32) -> i64 {
     close(w);
     close(go[0]);
     let fl = sys_fcntl(r, F_GETFL, 0) as u64;
-    sys_fcntl(r, F_SETFL, fl | O_NONBLOCK as u64);
+    sys_fcntl(r, F_SETFL, fl | u64::from(O_NONBLOCK));
     sys_write(go[1] as u64, b"g");
     let mut b = [0u8; 2];
     let t0 = now_ms();

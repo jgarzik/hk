@@ -176,9 +176,9 @@ fn reap(pid: i64) -> i64 {
         return -1;
     }
     if st & 0x7f != 0 {
-        return 0x100 + (st & 0x7f) as i64;
+        return 0x100 + i64::from(st & 0x7f);
     }
-    ((st >> 8) & 0xff) as i64
+    i64::from((st >> 8) & 0xff)
 }
 
 /// The word at `a` holds BEFORE; fork. The child checks it, writes
@@ -849,7 +849,7 @@ fn dontfork() {
             sys_exit(0);
         }
         let r = reap(pid);
-        if r != 0x100 + SIGSEGV as i64 {
+        if r != 0x100 + i64::from(SIGSEGV) {
             10 + r
         } else if get(vm, p) != BEFORE {
             3
@@ -1223,7 +1223,7 @@ extern "C" fn writer(idx: u64) -> ! {
         }
         n += 1;
         // hk does not preempt user mode: a busy thread would keep its CPU
-        if n % 16 == 0 {
+        if n.is_multiple_of(16) {
             sys_sched_yield();
         }
     }
@@ -1269,8 +1269,8 @@ fn cow_race() {
     let Race { vm, .. } = RACE.set(Race { vm, base });
     RACE_STOP.store(0, Ordering::Relaxed);
     let mut started = 0;
-    for i in 0..WRITERS {
-        if THREADS[i].start(writer, i as u64) > 0 {
+    for (i, t) in THREADS.iter().enumerate().take(WRITERS) {
+        if t.start(writer, i as u64) > 0 {
             started += 1;
         }
     }
@@ -1294,8 +1294,8 @@ fn cow_race() {
         }
     }
     RACE_STOP.store(1, Ordering::Relaxed);
-    for i in 0..WRITERS {
-        if !THREADS[i].join() && code == 0 {
+    for t in THREADS.iter().take(WRITERS) {
+        if !t.join() && code == 0 {
             code = -3;
         }
     }

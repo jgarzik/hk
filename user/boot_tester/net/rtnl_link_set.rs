@@ -145,12 +145,13 @@ fn get_attr_of(nl: &mut Nl, idx: u32, ty: u16, out: &mut [u8; 32]) -> i64 {
     let mut len = -1;
     if n > 0 {
         each_msg(&buf[..n as usize], &mut |m| {
-            if m.seq == seq && m.ty == RTM_NEWLINK {
-                if let Some(a) = m.attr(16, ty) {
-                    let k = a.len().min(out.len());
-                    out[..k].copy_from_slice(&a[..k]);
-                    len = a.len() as i64;
-                }
+            if m.seq == seq
+                && m.ty == RTM_NEWLINK
+                && let Some(a) = m.attr(16, ty)
+            {
+                let k = a.len().min(out.len());
+                out[..k].copy_from_slice(&a[..k]);
+                len = a.len() as i64;
             }
         });
     }

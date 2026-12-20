@@ -30,7 +30,7 @@ pub fn dev_len(fd: i32) -> i64 {
     let mut b = [0u8; 16];
     let mut len = 16u32;
     match sys_getsockopt(fd, SO_BINDTODEVICE, &mut b, &mut len) {
-        0 => len as i64,
+        0 => i64::from(len),
         e => e,
     }
 }
@@ -55,7 +55,7 @@ fn test_raw() {
     t.eq(b"send", send_to(tx, b"1", LO, 0, 0), 1);
     t.eq(b"hears", crate::net::icmp::recv_wait(a, &mut b, 2000).0, 21);
     t.eq(b"disconnect", disconnect(a), 0);
-    t.ok(b"no source", name(a).0 == ANY, name(a).0[0] as i64);
+    t.ok(b"no source", name(a).0 == ANY, i64::from(name(a).0[0]));
     t.eq(b"no device", dev_len(a), 0);
     t.eq(b"send again", send_to(tx, b"2", LO, 0, 0), 1);
     t.eq(b"silent", poll1(a, 1, 100).0, 0);

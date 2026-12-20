@@ -145,7 +145,7 @@ fn touch_free() {
     verdict_detail(
         b"MEM_TOUCH_FREE",
         st == 0 && before - after <= slack,
-        st as i64,
+        i64::from(st),
     );
 }
 

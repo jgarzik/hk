@@ -10,6 +10,7 @@
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
 use core::ffi::CStr;
+use hk_syscall::Anon;
 use hk_syscall::Space;
 use hk_syscall::{
     MADV_COLD, MADV_DONTNEED, MADV_KEEPONFORK, MADV_NORMAL, MADV_PAGEOUT, MADV_RANDOM,
@@ -159,7 +160,7 @@ fn test_mmap_write_read() {
         pass(b"MMAP_RW");
     } else {
         print(b"MMAP_RW:FAIL expected 0xDEADBEEF got ");
-        print_num(read_val as i64);
+        print_num(i64::from(read_val));
     }
 
     vm.munmap(ptr as u64, 4096);
@@ -231,9 +232,9 @@ fn test_large_anonymous_mmap() {
             print(b"MMAP_LARGE:FAIL page ");
             print_num(i as i64);
             print(b" expected ");
-            print_num(expected_val as i64);
+            print_num(i64::from(expected_val));
             print(b" got ");
-            print_num(read_val as i64);
+            print_num(i64::from(read_val));
             success = false;
             break;
         }
@@ -270,7 +271,7 @@ fn test_mmap_locked() {
 
     let val = vm.get::<u8>(ptr as u64);
     if val != 42 {
-        fail_num(b"MMAP_LOCKED:FAIL read mismatch got ", val as i64);
+        fail_num(b"MMAP_LOCKED:FAIL read mismatch got ", i64::from(val));
         vm.munmap(ptr as u64, 4096);
         return;
     }
@@ -315,7 +316,7 @@ fn test_mlock_basic() {
     // Read it back
     let val = vm.get::<u8>(ptr as u64);
     if val != 42 {
-        fail_num(b"MLOCK_BASIC:FAIL read mismatch got ", val as i64);
+        fail_num(b"MLOCK_BASIC:FAIL read mismatch got ", i64::from(val));
         vm.munmap(ptr as u64, 4096);
         return;
     }
@@ -363,7 +364,7 @@ fn test_mlock2_onfault() {
     // Verify read
     let val = vm.get::<u8>(ptr as u64);
     if val != 42 {
-        fail_num(b"MLOCK2_ONFAULT:FAIL read mismatch got ", val as i64);
+        fail_num(b"MLOCK2_ONFAULT:FAIL read mismatch got ", i64::from(val));
         vm.munmap(ptr as u64, 4096);
         return;
     }
@@ -510,7 +511,10 @@ fn test_mprotect_add_write() {
     // Read it back
     let val = vm.get::<u8>(ptr as u64);
     if val != 42 {
-        fail_num(b"MPROTECT_ADD_WRITE:FAIL read mismatch got ", val as i64);
+        fail_num(
+            b"MPROTECT_ADD_WRITE:FAIL read mismatch got ",
+            i64::from(val),
+        );
         vm.munmap(ptr as u64, 4096);
         return;
     }
@@ -606,7 +610,7 @@ fn test_mmap_shared_anon() {
     // Read it back
     let val = vm.get::<u32>(ptr as u64);
     if val != 0xCAFEBABE {
-        fail_num(b"MMAP_SHARED_ANON:FAIL read mismatch got ", val as i64);
+        fail_num(b"MMAP_SHARED_ANON:FAIL read mismatch got ", i64::from(val));
         vm.munmap(ptr as u64, 4096);
         return;
     }
@@ -643,7 +647,7 @@ fn test_mmap_denywrite() {
 
     let val = vm.get::<u32>(ptr as u64);
     if val != 0xDEADC0DE {
-        fail_num(b"MMAP_DENYWRITE:FAIL read mismatch got ", val as i64);
+        fail_num(b"MMAP_DENYWRITE:FAIL read mismatch got ", i64::from(val));
         vm.munmap(ptr as u64, 4096);
         return;
     }
@@ -680,7 +684,7 @@ fn test_mmap_executable() {
 
     let val = vm.get::<u32>(ptr as u64);
     if val != 0xE0ECC0DE {
-        fail_num(b"MMAP_EXECUTABLE:FAIL read mismatch got ", val as i64);
+        fail_num(b"MMAP_EXECUTABLE:FAIL read mismatch got ", i64::from(val));
         vm.munmap(ptr as u64, 4096);
         return;
     }
@@ -715,7 +719,7 @@ fn test_mmap_growsdown_basic() {
 
     let val = vm.get::<u32>(ptr as u64);
     if val != 0xDEADBEEF {
-        fail_num(b"MMAP_GROWSDOWN_BASIC:FAIL value=", val as i64);
+        fail_num(b"MMAP_GROWSDOWN_BASIC:FAIL value=", i64::from(val));
         vm.munmap(ptr as u64, 4096);
         return;
     }
@@ -757,9 +761,9 @@ fn test_mmap_growsdown_expand() {
 
     if val1 != 0xAAAAAAAA || val2 != 0xBBBBBBBB {
         print(b"MMAP_GROWSDOWN_EXPAND:FAIL val1=");
-        print_num(val1 as i64);
+        print_num(i64::from(val1));
         print(b" val2=");
-        print_num(val2 as i64);
+        print_num(i64::from(val2));
         println(b"");
         vm.munmap((ptr as u64).wrapping_sub(4096), 8192);
         return;
@@ -811,7 +815,7 @@ fn test_growsdown_moved_pgoff() {
     if st & 0x7f == 11 {
         pass(b"MMAP_GROWSDOWN_MOVED_PGOFF");
     } else {
-        fail_num(b"MMAP_GROWSDOWN_MOVED_PGOFF:FAIL status=", st as i64);
+        fail_num(b"MMAP_GROWSDOWN_MOVED_PGOFF:FAIL status=", i64::from(st));
     }
 }
 
@@ -935,7 +939,7 @@ fn test_mmap_populate() {
 
     let val = vm.get::<u32>(ptr as u64);
     if val != 0xDEADBEEF {
-        fail_num(b"MMAP_POPULATE:FAIL value mismatch got ", val as i64);
+        fail_num(b"MMAP_POPULATE:FAIL value mismatch got ", i64::from(val));
         vm.munmap(ptr as u64, 4096);
         return;
     }
@@ -970,7 +974,7 @@ fn test_mmap_populate_nonblock() {
     if val != 0xCAFEBABE {
         fail_num(
             b"MMAP_POPULATE_NONBLOCK:FAIL value mismatch got ",
-            val as i64,
+            i64::from(val),
         );
         vm.munmap(ptr as u64, 4096);
         return;
@@ -1003,7 +1007,10 @@ fn test_mmap_nonblock_alone() {
 
     let val = vm.get::<u32>(ptr as u64);
     if val != 0x12345678 {
-        fail_num(b"MMAP_NONBLOCK_ALONE:FAIL value mismatch got ", val as i64);
+        fail_num(
+            b"MMAP_NONBLOCK_ALONE:FAIL value mismatch got ",
+            i64::from(val),
+        );
         vm.munmap(ptr as u64, 4096);
         return;
     }
@@ -1034,7 +1041,7 @@ fn test_mmap_stack() {
 
     let val = vm.get::<u32>(ptr as u64);
     if val != 0x57ACE000 {
-        fail_num(b"MMAP_STACK:FAIL value mismatch got ", val as i64);
+        fail_num(b"MMAP_STACK:FAIL value mismatch got ", i64::from(val));
         vm.munmap(ptr as u64, 4096);
         return;
     }
@@ -1312,7 +1319,7 @@ fn test_madvise_dontneed() {
     // Re-read - page should be zeroed (new anonymous page)
     let val = vm.get::<u32>(ptr as u64);
     if val != 0 {
-        fail_num(b"MADVISE_DONTNEED:FAIL expected 0 got ", val as i64);
+        fail_num(b"MADVISE_DONTNEED:FAIL expected 0 got ", i64::from(val));
         vm.munmap(ptr as u64, 4096);
         return;
     }
@@ -1350,7 +1357,7 @@ fn test_madvise_willneed() {
     let val = vm.get::<u32>(ptr as u64);
     // Anonymous pages are zeroed
     if val != 0 {
-        fail_num(b"MADVISE_WILLNEED:FAIL expected 0 got ", val as i64);
+        fail_num(b"MADVISE_WILLNEED:FAIL expected 0 got ", i64::from(val));
         vm.munmap(ptr as u64, 4096);
         return;
     }
@@ -1437,7 +1444,7 @@ fn test_mremap_shrink() {
     // First page data should be preserved
     let val = vm.get::<u32>(new_ptr as u64);
     if val != 0xAAAAAAAA {
-        fail_num(b"MREMAP_SHRINK:FAIL data mismatch got ", val as i64);
+        fail_num(b"MREMAP_SHRINK:FAIL data mismatch got ", i64::from(val));
         vm.munmap(new_ptr as u64, 4096);
         return;
     }
@@ -1478,7 +1485,7 @@ fn test_mremap_expand_inplace() {
     // Original data should be preserved
     let val = vm.get::<u32>(new_ptr as u64);
     if val != 0xDEADBEEF {
-        fail_num(b"MREMAP_EXPAND:FAIL data mismatch got ", val as i64);
+        fail_num(b"MREMAP_EXPAND:FAIL data mismatch got ", i64::from(val));
         vm.munmap(new_ptr as u64, 8192);
         return;
     }
@@ -1513,7 +1520,7 @@ fn test_mremap_expand_maymove() {
     // Try to create a second mapping right after the first
     // (this may or may not succeed depending on address layout)
     let ptr2 = vm.mmap(
-        (ptr1 as u64 + 4096) as u64,
+        ptr1 as u64 + 4096,
         4096,
         PROT_READ | PROT_WRITE,
         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
@@ -1538,7 +1545,7 @@ fn test_mremap_expand_maymove() {
     // Data should be preserved regardless of whether it moved
     let val = vm.get::<u32>(new_ptr as u64);
     if val != 0xCAFEBABE {
-        fail_num(b"MREMAP_MAYMOVE:FAIL data mismatch got ", val as i64);
+        fail_num(b"MREMAP_MAYMOVE:FAIL data mismatch got ", i64::from(val));
         vm.munmap(new_ptr as u64, 8192);
         if ptr2 >= 0 {
             vm.munmap(ptr2 as u64, 4096);
@@ -1605,9 +1612,9 @@ fn test_vma_merge_adjacent_anonymous() {
 
     if val1 != 0x11111111 || val2 != 0x22222222 {
         print(b"VMA_MERGE_ADJACENT:FAIL val1=");
-        print_num(val1 as i64);
+        print_num(i64::from(val1));
         print(b" val2=");
-        print_num(val2 as i64);
+        print_num(i64::from(val2));
         println(b"");
         vm.munmap(ptr1 as u64, 8192);
         return;
@@ -1661,7 +1668,7 @@ fn test_vma_no_merge_different_prot() {
     let val2 = vm.get::<u32>(ptr2 as u64);
 
     if val1 != 0xAAAAAAAA {
-        fail_num(b"VMA_NO_MERGE_PROT:FAIL val1=", val1 as i64);
+        fail_num(b"VMA_NO_MERGE_PROT:FAIL val1=", i64::from(val1));
         vm.munmap(ptr1 as u64, 4096);
         vm.munmap(ptr2 as u64, 4096);
         return;
@@ -1729,9 +1736,9 @@ fn test_vma_merge_after_mprotect() {
 
     if val1 != 0xDEADC0DE || val2 != 0xBEEFCAFE {
         print(b"VMA_MERGE_MPROTECT:FAIL val1=");
-        print_num(val1 as i64);
+        print_num(i64::from(val1));
         print(b" val2=");
-        print_num(val2 as i64);
+        print_num(i64::from(val2));
         println(b"");
         vm.munmap(ptr1 as u64, 8192);
         return;
@@ -1797,9 +1804,9 @@ fn test_vma_merge_multiple() {
             print(b"VMA_MERGE_MULTI:FAIL page ");
             print_num(i as i64);
             print(b" expected ");
-            print_num(expected as i64);
+            print_num(i64::from(expected));
             print(b" got ");
-            print_num(val as i64);
+            print_num(i64::from(val));
             println(b"");
             success = false;
             break;
@@ -1903,7 +1910,7 @@ fn test_mincore_basic() {
     if vec[0] & 1 == 0 {
         fail_num(
             b"MINCORE_BASIC:FAIL page not reported as resident, vec=",
-            vec[0] as i64,
+            i64::from(vec[0]),
         );
         vm.munmap(ptr as u64, 4096);
         return;
@@ -1998,11 +2005,11 @@ fn test_mprotect_partial_vma() {
 
     if v1 != 10 || v2 != 2 || v3 != 30 {
         print(b"MPROTECT_PARTIAL:FAIL read mismatch ");
-        print_num(v1 as i64);
+        print_num(i64::from(v1));
         print(b" ");
-        print_num(v2 as i64);
+        print_num(i64::from(v2));
         print(b" ");
-        print_num(v3 as i64);
+        print_num(i64::from(v3));
         println(b"");
         vm.munmap(ptr as u64, size);
         return;
@@ -2126,32 +2133,26 @@ fn mmap_untouched(vm: &mut Space, pages: u64) -> u64 {
 /// Test: kernel writes into never-touched anonymous pages must demand-fault
 /// them in (Linux: do_user_addr_fault for kernel-mode faults), not panic
 fn test_uaccess_demand_fault() {
-    let mut vm = Space::new();
-    let base = mmap_untouched(&mut vm, 4);
-    if base == 0 {
+    let Ok(mut mem) = Anon::new(4 * 4096) else {
         println(b"UACCESS_DEMAND_FAULT:FAIL mmap");
         return;
-    }
+    };
     // read() into the middle of untouched memory, spanning a page boundary
     let fd = sys_open(c"/test.txt", 0, 0);
     if fd < 0 {
         println(b"UACCESS_DEMAND_FAULT:FAIL open");
         return;
     }
-    let buf = base + 4096 - 5;
-    // SAFETY: the test's own mapping, with no reference to it
-    let n = sys_read(fd as u64, unsafe { Span::new(buf as *mut u8, 17) });
+    let n = sys_read(fd as u64, mem.bytes_mut(4096 - 5, 17));
     sys_close(fd as u64);
-    let got = unsafe { core::slice::from_raw_parts(buf as *const u8, 17) };
+    let read_ok = n == 17 && mem.bytes(4096 - 5, 17) == b"Hello from ramfs!";
     // clock_gettime / uname into further untouched pages
-    // SAFETY: zeroed pages of the mapping, used through these only
-    let ts = unsafe { &mut *((base + 2 * 4096) as *mut Timespec) };
-    let r1 = sys_clock_gettime(1, ts);
-    // SAFETY: as above; it crosses into page 3
-    let uts = unsafe { &mut *((base + 3 * 4096 - 64) as *mut UtsName) };
+    let r1 = sys_clock_gettime(1, &mut mem.slice_mut::<Timespec>(2 * 4096, 1)[0]);
+    // Crosses into page 3
+    let uts = &mut mem.slice_mut::<UtsName>(3 * 4096 - 64, 1)[0];
     let r2 = sys_uname(uts);
     let sysname_ok = uts.sysname[0] != 0;
-    if n == 17 && got == b"Hello from ramfs!" && r1 == 0 && r2 == 0 && sysname_ok {
+    if read_ok && r1 == 0 && r2 == 0 && sysname_ok {
         pass(b"UACCESS_DEMAND_FAULT");
     } else {
         print(b"UACCESS_DEMAND_FAULT:FAIL read=");
@@ -2162,7 +2163,6 @@ fn test_uaccess_demand_fault() {
         print_num(r2);
         println(b"");
     }
-    vm.munmap(base, 4 * 4096);
 }
 
 /// Test: kernel access to an unmapped user address returns EFAULT, no panic
@@ -2198,35 +2198,31 @@ fn test_uaccess_efault() {
 /// Test: a kernel write into a COW-shared page in the child must not leak
 /// into the parent's copy (x86 needs CR0.WP for kernel writes to fault)
 fn test_uaccess_cow_child() {
-    let mut vm = Space::new();
-    let base = mmap_untouched(&mut vm, 1);
-    if base == 0 {
+    let Ok(mut mem) = Anon::new(4096) else {
         println(b"UACCESS_COW:FAIL mmap");
         return;
-    }
-    let p = base as *mut u8;
-    unsafe { core::ptr::write_bytes(p, b'A', 32) };
+    };
+    let p = mem.bytes_mut(0, 32);
+    p.fill(b'A');
     let pid = sys_fork();
     if pid == 0 {
         let fd = sys_open(c"/test.txt", 0, 0);
-        // SAFETY: the test's own mapping, with no reference to it
-        let n = sys_read(fd as u64, unsafe { Span::new(p, 17) });
-        let ok = n == 17 && unsafe { *p } == b'H';
+        let n = sys_read(fd as u64, &mut p[..17]);
+        let ok = n == 17 && p[0] == b'H';
         sys_exit(if ok { 0 } else { 1 });
     }
     let mut status: i32 = 0;
     sys_wait4(pid, Some(&mut status), 0, None);
-    let parent_ok = unsafe { *p == b'A' && *p.add(16) == b'A' };
+    let parent_ok = p[0] == b'A' && p[16] == b'A';
     if pid > 0 && status == 0 && parent_ok {
         pass(b"UACCESS_COW");
     } else {
         print(b"UACCESS_COW:FAIL status=");
-        print_num(status as i64);
+        print_num(i64::from(status));
         print(b" parent_intact=");
-        print_num(parent_ok as i64);
+        print_num(i64::from(parent_ok));
         println(b"");
     }
-    vm.munmap(base, 4096);
 }
 
 /// Files without mmap (Linux do_mmap: no f_op->mmap, ENODEV; procfs

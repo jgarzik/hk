@@ -54,7 +54,7 @@ fn lo_req(nl: &mut Nl, ty: u16, attrs: &dyn Fn(&mut Req)) -> i64 {
 
 /// /proc/<pid>/ns/net
 fn ns_path(pid: i64) -> Path {
-    Path::new().add(b"/proc/").add(pid).add(b"/ns/net")
+    Path::new().with(b"/proc/").with(pid).with(b"/ns/net")
 }
 
 fn test_netns() {
@@ -92,7 +92,7 @@ fn test_netns() {
         );
     }
     let nsfd = sys_open(&ns_path(pid), O_RDONLY, 0) as i32;
-    t.ok(b"open ns file", nsfd >= 0, nsfd as i64);
+    t.ok(b"open ns file", nsfd >= 0, i64::from(nsfd));
     t.eq(
         b"lo to fd's netns",
         lo_req(&mut nl, RTM_SETLINK, &|r| {

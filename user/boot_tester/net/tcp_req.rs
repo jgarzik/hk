@@ -102,8 +102,8 @@ fn requests(port: u16) -> Shown {
 
 /// A SYN from `sport`; the ISN of the SYN-ACK, or None
 fn syn(t: &mut T, peer: &Peer, sport: u16, pl: u16) -> Option<u32> {
-    peer.send_full(sport, pl, Y, 0, SYN, &[], &[]);
-    let (f, s, a) = got(peer.from_to(pl, sport, 1000));
+    peer.send_full((sport, pl), Y, 0, SYN, &[], &[]);
+    let (f, s, a) = got(peer.next_from_to(pl, sport, 1000));
     t.ok(b"syn-ack", f == i64::from(SYN | ACK) && a == Y + 1, f)
         .then_some(s)
 }
@@ -123,7 +123,7 @@ fn test_shown() {
     t.ok(b"timer", s.col(5).starts_with(b"01:"), 0);
     t.ok(b"inode", s.col(9) == b"0", 0);
     t.eq(b"nothing to accept", poll1(l, 1, 0).0, 0);
-    peer.send_full(P, pl, Y + 1, 0, RST, &[], &[]);
+    peer.send_full((P, pl), Y + 1, 0, RST, &[], &[]);
     t.eq(b"gone", requests(pl).n, 0);
     close(l);
     t.done();
@@ -140,16 +140,16 @@ fn test_check() {
         close(l);
         return t.done();
     };
-    let next = || got(peer.from_to(pl, P, 400));
+    let next = || got(peer.next_from_to(pl, P, 400));
     // A RST far out of window is ignored
-    peer.send_full(P, pl, Y - 5, 0, RST, &[], &[]);
+    peer.send_full((P, pl), Y - 5, 0, RST, &[], &[]);
     t.eq(b"still there", requests(pl).n, 1);
     // The SYN again
-    peer.send_full(P, pl, Y, 0, SYN, &[], &[]);
+    peer.send_full((P, pl), Y, 0, SYN, &[], &[]);
     let (f, s2, _) = next();
     t.ok(b"same syn-ack", f == i64::from(SYN | ACK) && s2 == s, f);
     // Data before the window (data is never rate limited)
-    peer.send_full(P, pl, Y - 100, s + 1, ACK, &[], b"old");
+    peer.send_full((P, pl), Y - 100, s + 1, ACK, &[], b"old");
     let (f, seq, ack) = next();
     t.ok(
         b"bare ack",
@@ -157,9 +157,9 @@ fn test_check() {
         f,
     );
     // The right RST, then the ACK finds only the listener
-    peer.send_full(P, pl, Y + 1, 0, RST, &[], &[]);
+    peer.send_full((P, pl), Y + 1, 0, RST, &[], &[]);
     t.eq(b"reset", requests(pl).n, 0);
-    peer.send_full(P, pl, Y + 1, s + 1, ACK, &[], &[]);
+    peer.send_full((P, pl), Y + 1, s + 1, ACK, &[], &[]);
     let (f, seq, _) = next();
     t.ok(b"rst", f == i64::from(RST) && seq == s + 1, f);
     t.eq(b"nothing to accept", poll1(l, 1, 0).0, 0);
@@ -197,9 +197,9 @@ fn test_load() {
     );
     t.eq(b"idle listener's stays", requests(pi).n, 1);
     for i in 0..N {
-        peer.send_full(P + i, pb, Y + 1, 0, RST, &[], &[]);
+        peer.send_full((P + i, pb), Y + 1, 0, RST, &[], &[]);
     }
-    peer.send_full(P, pi, Y + 1, 0, RST, &[], &[]);
+    peer.send_full((P, pi), Y + 1, 0, RST, &[], &[]);
     t.eq(b"ended", requests(pb).n + requests(pi).n, 0);
     close(busy);
     close(idle);

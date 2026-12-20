@@ -38,7 +38,7 @@ const TOL: i64 = 256;
 /// none
 fn slot_slack(caches: i64) -> i64 {
     if host_mode() {
-        caches * 64 * 4 * ncpus_allowed() as i64
+        caches * 64 * 4 * i64::from(ncpus_allowed())
     } else {
         0
     }
@@ -344,7 +344,7 @@ fn noio_reclaim(path: &CStr) {
     if fd >= 0 {
         sys_close(fd as u64);
     }
-    verdict(b"SWAPOUT_NOIO_RECLAIM", fd >= 0 && st == 0, st as i64);
+    verdict(b"SWAPOUT_NOIO_RECLAIM", fd >= 0 && st == 0, i64::from(st));
 }
 
 /// Page out 16 MiB, read it back through fork and mremap, then unmap
@@ -413,7 +413,7 @@ fn fork_reads(vm: &Space, p: u64) {
     sys_wait4(pid, Some(&mut st), 0, None);
     // The part the child wrote (the rest stays swapped out for mremap)
     let bad = check(vm, p, MIB, 1);
-    verdict(b"SWAPOUT_FORK", st == 0 && bad.is_none(), st as i64);
+    verdict(b"SWAPOUT_FORK", st == 0 && bad.is_none(), i64::from(st));
 }
 
 /// mremap the swapped-out range elsewhere: its pages follow; the new
@@ -478,7 +478,7 @@ fn direct_reclaim() {
     }
     let st = wait_bounded(pid, 300);
     vm.munmap(p, len);
-    verdict(b"SWAPOUT_DIRECT_RECLAIM", st == 0, st as i64);
+    verdict(b"SWAPOUT_DIRECT_RECLAIM", st == 0, i64::from(st));
 }
 
 /// wait4 for `pid`, SIGKILLing it after `secs` seconds (a stuck test
@@ -516,7 +516,7 @@ fn protnone_after_swapoff(vm: &mut Space, q: u64) {
     verdict(
         b"SWAPOUT_SWAPOFF_PROTNONE",
         st & 0x7f == 11 && bad.is_none(),
-        st as i64,
+        i64::from(st),
     );
 }
 

@@ -85,7 +85,7 @@ fn set_u32(b: &mut [u8], off: usize, v: u32) {
 
 /// `<prefix><n>`
 fn fmt_pts_path(prefix: &[u8], n: u32) -> Path {
-    Path::new().add(prefix).add(n)
+    Path::new().with(prefix).with(n)
 }
 
 /// Read up to `buf.len()` bytes with a poll timeout per read (ms).
@@ -230,11 +230,15 @@ fn test_devpts() -> R {
 
         let mut idx: u32 = 99;
         let r = sys_ioctl(master as i32, TIOCGPTN, &mut idx);
-        check(b"TIOCGPTN", r == 0 && idx == 0, idx as i64)?;
+        check(b"TIOCGPTN", r == 0 && idx == 0, i64::from(idx))?;
 
         let mut locked: i32 = -1;
         let r = sys_ioctl(master as i32, TIOCGPTLCK, &mut locked);
-        check(b"TIOCGPTLCK initial", r == 0 && locked == 1, locked as i64)?;
+        check(
+            b"TIOCGPTLCK initial",
+            r == 0 && locked == 1,
+            i64::from(locked),
+        )?;
 
         // Slave open and TIOCGPTPEER must fail with EIO while locked
         let bad = sys_open(c"/tmp/ptytest/0", O_RDWR | O_NOCTTY, 0);
@@ -247,7 +251,11 @@ fn test_devpts() -> R {
         let r = sys_ioctl(master as i32, TIOCSPTLCK, &zero);
         check(b"TIOCSPTLCK(0)", r == 0, r)?;
         let r = sys_ioctl(master as i32, TIOCGPTLCK, &mut locked);
-        check(b"TIOCGPTLCK unlocked", r == 0 && locked == 0, locked as i64)?;
+        check(
+            b"TIOCGPTLCK unlocked",
+            r == 0 && locked == 0,
+            i64::from(locked),
+        )?;
 
         // Directory listing contains "ptmx" and "0"
         let dfd = sys_open(mp, O_RDONLY, 0);
@@ -489,7 +497,7 @@ fn test_ntty_isig() -> R {
     check(
         b"child caught SIGINT",
         wr == pid && status == 0,
-        status as i64,
+        i64::from(status),
     )?;
     Ok(())
 }
@@ -560,7 +568,7 @@ fn test_winsz_close() -> R {
         check(
             b"slave SIGWINCH + TIOCGWINSZ",
             wr == pid && status == 0,
-            status as i64,
+            i64::from(status),
         )?;
     }
 
@@ -600,7 +608,7 @@ fn test_winsz_close() -> R {
         check(
             b"master POLLHUP",
             pr == 1 && (pfd.revents & POLLHUP) != 0,
-            pfd.revents as i64,
+            i64::from(pfd.revents),
         )?;
     }
 
@@ -629,13 +637,13 @@ fn test_winsz_close() -> R {
         check(
             b"slave POLLHUP on master close",
             pr == 1 && (pfd.revents & POLLHUP) != 0,
-            pfd.revents as i64,
+            i64::from(pfd.revents),
         )?;
         check(b"slave EOF on master close", r == 0, r)?;
         check(
             b"index not reused while slave open",
             m2 >= 0 && idx2 != idx1,
-            idx2 as i64,
+            i64::from(idx2),
         )?;
     }
 
@@ -681,12 +689,12 @@ fn test_winsz_close() -> R {
         check(
             b"leader exited cleanly",
             wr == pid && status == 0,
-            status as i64,
+            i64::from(status),
         )?;
         check(
             b"master POLLHUP after leader exit",
             pr == 1 && (pfd.revents & POLLHUP) != 0,
-            pfd.revents as i64,
+            i64::from(pfd.revents),
         )?;
         check(b"master EIO after leader exit", rr == EIO, rr)?;
     }

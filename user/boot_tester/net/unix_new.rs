@@ -134,7 +134,7 @@ fn test_notrunc() {
     let (_, _, clen) = recv_msg(b, &mut buf, &mut ctl, 0);
     let fds = cmsg_find(&ctl, clen, SOL_SOCKET, SCM_RIGHTS);
     t.eq(b"files", fds.map_or(0, |d| d.len() as i64), 8);
-    for f in fds.unwrap_or_default().chunks_exact(4) {
+    for f in fds.unwrap_or_default().as_chunks::<4>().0 {
         close(i32::from_ne_bytes([f[0], f[1], f[2], f[3]]));
     }
     t.eq(b"bad value", setint(b, SO_RIGHTS_NOTRUNC, -1), EINVAL);

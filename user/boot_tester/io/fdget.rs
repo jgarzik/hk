@@ -31,7 +31,7 @@ pub fn run_tests() {
         let mut st = 0;
         sys_wait4(pid, Some(&mut st), 0, None);
         if st != 0 {
-            bad = st as i64;
+            bad = i64::from(st);
             break;
         }
     }
@@ -48,7 +48,7 @@ fn round() -> i64 {
     if pid == 0 {
         sys_exit(grow(dir));
     }
-    let mut st: Stat = unsafe { core::mem::zeroed() };
+    let mut st = Stat::default();
     let mut r = 0;
     for i in 0..LOOKUPS {
         let n = if i % 2 == 0 {
@@ -74,7 +74,7 @@ fn round() -> i64 {
 fn grow(dir: i32) -> u64 {
     let mut fd = 70;
     while fd < 1000 {
-        if sys_dup3(dir, fd, 0) != fd as i64 {
+        if sys_dup3(dir, fd, 0) != i64::from(fd) {
             return 3;
         }
         if fd % 3 == 0 {

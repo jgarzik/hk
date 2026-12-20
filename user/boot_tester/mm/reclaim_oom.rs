@@ -87,7 +87,7 @@ fn parse_i64(s: &[u8]) -> Option<i64> {
     let start = i;
     let mut v = 0i64;
     while i < s.len() && s[i].is_ascii_digit() {
-        v = v.saturating_mul(10).saturating_add((s[i] - b'0') as i64);
+        v = v.saturating_mul(10).saturating_add(i64::from(s[i] - b'0'));
         i += 1;
     }
     if i == start {
@@ -120,7 +120,7 @@ fn fmt_u64(mut n: u64, out: &mut [u8; 24]) -> &[u8] {
 }
 
 fn pid_path(pid: i64, suffix: &[u8]) -> Path {
-    Path::new().add(b"/proc/").add(pid).add(suffix)
+    Path::new().with(b"/proc/").with(pid).with(suffix)
 }
 
 fn sleep_ms(ms: i64) {
@@ -151,7 +151,7 @@ fn reclaim_swappiness() {
     } else {
         -1
     };
-    if orig < 0 || orig > 200 {
+    if !(0..=200).contains(&orig) {
         verdict_detail(b"RECLAIM_SWAPPINESS", false, orig);
         return;
     }
@@ -200,16 +200,17 @@ fn reclaim_kswapd() {
                 name_end += 1;
             }
             let name = &dbuf[name_start..name_end];
-            if !name.is_empty() && name.iter().all(|b| b.is_ascii_digit()) {
-                if let Some(pid) = parse_i64(name) {
-                    let mut cbuf = [0u8; 32];
-                    let cn = read_small(&pid_path(pid, b"/comm"), &mut cbuf);
-                    if cn > 0 {
-                        let comm = &cbuf[..cn as usize];
-                        if comm == b"kswapd0\n" || comm == b"kswapd0" {
-                            found = true;
-                            break;
-                        }
+            if !name.is_empty()
+                && name.iter().all(|b| b.is_ascii_digit())
+                && let Some(pid) = parse_i64(name)
+            {
+                let mut cbuf = [0u8; 32];
+                let cn = read_small(&pid_path(pid, b"/comm"), &mut cbuf);
+                if cn > 0 {
+                    let comm = &cbuf[..cn as usize];
+                    if comm == b"kswapd0\n" || comm == b"kswapd0" {
+                        found = true;
+                        break;
                     }
                 }
             }
@@ -521,7 +522,7 @@ fn oom_cgroup_score_adj() {
     verdict_detail(
         b"OOM_CGROUP_SCORE_ADJ",
         ok,
-        (st_vic as i64) * 10000 + (st_prot as i64) * 100 + oom_kill,
+        i64::from(st_vic) * 10000 + i64::from(st_prot) * 100 + oom_kill,
     );
 }
 
@@ -620,7 +621,7 @@ fn oom_cgroup_biggest() {
     verdict_detail(
         b"OOM_CGROUP_BIGGEST",
         ok,
-        (st_big as i64) * 10000 + (st_small as i64) * 100 + (cur_after / 4096),
+        i64::from(st_big) * 10000 + i64::from(st_small) * 100 + (cur_after / 4096),
     );
 }
 
@@ -768,7 +769,7 @@ fn oom_cgroup_remote_victim() {
     verdict_detail(
         b"OOM_CGROUP_REMOTE_VICTIM",
         ok,
-        (st_victim as i64) * 10000 + (st_faulter as i64) * 100 + (st_bystander as i64),
+        i64::from(st_victim) * 10000 + i64::from(st_faulter) * 100 + i64::from(st_bystander),
     );
 }
 
@@ -815,5 +816,5 @@ fn oom_cgroup_inherited_limit() {
     let _ = sys_rmdir(parent_cg);
 
     let ok = (st & 0x7f) == SIGKILL;
-    verdict_detail(b"OOM_CGROUP_INHERITED_LIMIT", ok, st as i64);
+    verdict_detail(b"OOM_CGROUP_INHERITED_LIMIT", ok, i64::from(st));
 }

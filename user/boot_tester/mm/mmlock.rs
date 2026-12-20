@@ -169,7 +169,11 @@ extern "C" fn protector(_: u64) -> ! {
     while STORM_STOP.load(Ordering::Relaxed) == 0 {
         let start = (i * 7) % (STORM_PAGES - 8);
         let len = 1 + (i % 8);
-        let prot = if i % 2 == 0 { RW | PROT_EXEC } else { RW };
+        let prot = if i.is_multiple_of(2) {
+            RW | PROT_EXEC
+        } else {
+            RW
+        };
         if vm.mprotect(base + start * PAGE, len * PAGE, prot) != 0 {
             bump(&STORM_BAD, 1000);
         }
@@ -253,7 +257,7 @@ fn test_shootdown_blocked_reader() {
     verdict(
         b"TLB_SHOOTDOWN_BLOCKED_READER",
         st & 0x7f == SIGSEGV,
-        st as i64,
+        i64::from(st),
     );
 }
 
@@ -289,7 +293,7 @@ extern "C" fn fault_churn(_: u64) -> ! {
     let mut i = 0u64;
     loop {
         put(vm, base + (i % 256) * PAGE, i);
-        if i % 64 == 0 {
+        if i.is_multiple_of(64) {
             vm.madvise(*base, 256 * PAGE, MADV_DONTNEED);
             sys_sched_yield();
         }
@@ -343,7 +347,7 @@ fn test_kill_mmap_storm() {
     verdict(
         b"MMLOCK_KILL",
         started && r == pid && st & 0x7f == SIGKILL as i32,
-        st as i64,
+        i64::from(st),
     );
 }
 
@@ -391,7 +395,7 @@ fn test_remote_cow_race() {
     sys_close(fd as u64);
     sys_unlink(COW_FILE);
     let same = n == PAGE as i64 && back.iter().all(|&c| c == b'A');
-    verdict(b"MM_REMOTE_COW_RACE", st == 0 && same, (st >> 8) as i64);
+    verdict(b"MM_REMOTE_COW_RACE", st == 0 && same, i64::from(st >> 8));
 }
 
 fn cow_race_child() -> u64 {
@@ -457,6 +461,8 @@ extern "C" fn count_signal(_: i32) {
 #[cfg(target_arch = "x86_64")]
 fn regs_loop(pat: u64, n: u64) -> u64 {
     let r: u64;
+    // SAFETY: pops what it pushes, and puts back or names every register
+    // it changes
     unsafe {
         core::arch::asm!(
             "push rbx",
@@ -550,6 +556,8 @@ fn regs_loop(pat: u64, n: u64) -> u64 {
 #[cfg(target_arch = "aarch64")]
 fn regs_loop(pat: u64, n: u64) -> u64 {
     let r: u64;
+    // SAFETY: works in its own stack frame, which it frees, and puts back
+    // or names every register it changes
     unsafe {
         core::arch::asm!(
             // [sp, #88] loop count, #96 pattern, #104 the stack pointer
@@ -697,7 +705,7 @@ extern "C" fn reg_worker(idx: u64) -> ! {
             bump(&REG_BAD, 1);
         }
         round += 1;
-        if round >= 40 && SIGNALS.load(Ordering::Relaxed) < 4 && round % 64 == 0 {
+        if round >= 40 && SIGNALS.load(Ordering::Relaxed) < 4 && round.is_multiple_of(64) {
             sleep_ms(1);
         }
     }

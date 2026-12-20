@@ -46,7 +46,7 @@ fn errnos() -> R {
 }
 
 fn header(c: &Ctx, n: u32) -> R {
-    check(b"aligned", c.0 % 4096 == 0, c.0 as i64)?;
+    check(b"aligned", c.0.is_multiple_of(4096), c.0 as i64)?;
     let w = |i| i64::from(c.word(i).load(core::sync::atomic::Ordering::Relaxed));
     check(b"magic", w(4) == i64::from(AIO_RING_MAGIC), w(4))?;
     check(b"compat", w(5) == 1, w(5))?;

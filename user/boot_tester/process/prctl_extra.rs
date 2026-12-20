@@ -116,7 +116,7 @@ fn test_child_subreaper_default() {
     } else {
         fail_num(
             b"PRCTL_SUBREAPER_DEFAULT:FAIL: expected 0, got ",
-            value as i64,
+            i64::from(value),
         );
     }
 }
@@ -138,7 +138,10 @@ fn test_child_subreaper_set_get() {
         return;
     }
     if value != 1 {
-        fail_num(b"PRCTL_SUBREAPER_SET:FAIL: expected 1, got ", value as i64);
+        fail_num(
+            b"PRCTL_SUBREAPER_SET:FAIL: expected 1, got ",
+            i64::from(value),
+        );
         return;
     }
 
@@ -153,7 +156,10 @@ fn test_child_subreaper_set_get() {
     let mut value: i32 = -1;
     let ret = sys_prctl(PR_GET_CHILD_SUBREAPER, &mut value, 0, 0, 0);
     if ret != 0 || value != 0 {
-        fail_num(b"PRCTL_SUBREAPER_SET:FAIL: after clear, got ", value as i64);
+        fail_num(
+            b"PRCTL_SUBREAPER_SET:FAIL: after clear, got ",
+            i64::from(value),
+        );
         return;
     }
 
@@ -339,7 +345,7 @@ fn test_tsc_mode() {
         print(b"PRCTL_TSC:FAIL: default not PR_TSC_ENABLE, ret=");
         print_num(ret);
         print(b", tsc_mode=");
-        print_num(tsc_mode as i64);
+        print_num(i64::from(tsc_mode));
         println(b"");
         return;
     }
@@ -358,7 +364,7 @@ fn test_tsc_mode() {
         print(b"PRCTL_TSC:FAIL: get returned ret=");
         print_num(ret);
         print(b", tsc_mode=");
-        print_num(tsc_mode as i64);
+        print_num(i64::from(tsc_mode));
         println(b" expected 2");
         return;
     }

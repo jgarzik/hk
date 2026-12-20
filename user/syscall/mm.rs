@@ -296,6 +296,7 @@ pub fn sys_move_pages(
 /// membarrier(cmd, flags, cpu_id) - memory barrier across threads
 #[inline(always)]
 pub fn sys_membarrier(cmd: i32, flags: u32, cpu_id: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_MEMBARRIER, cmd, flags, cpu_id) }
 }
 

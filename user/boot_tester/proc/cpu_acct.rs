@@ -44,7 +44,7 @@ pub fn run_tests() {
 
 /// Stat field 9 (flags) of /proc/<pid>/stat, or None
 fn stat_flags(pid: i64) -> Option<u64> {
-    let path: Path = Path::new().add(b"/proc/").add(pid).add(b"/stat");
+    let path: Path = Path::new().with(b"/proc/").with(pid).with(b"/stat");
     let mut buf = [0u8; 1024];
     let r = crate::helpers::read_file(&path, &mut buf);
     if r <= 0 {
@@ -134,7 +134,7 @@ fn stat_children_ticks() -> i64 {
         if field == 16 || field == 17 {
             let mut v = 0i64;
             for &c in tok {
-                v = v * 10 + (c - b'0') as i64;
+                v = v * 10 + i64::from(c - b'0');
             }
             sum += v;
         }

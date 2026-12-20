@@ -114,10 +114,12 @@ fn in_alt(sp: u64) -> bool {
 #[inline(always)]
 fn cur_sp() -> u64 {
     let sp: u64;
+    // SAFETY: reads the stack pointer
     #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::asm!("mov {}, rsp", out(reg) sp)
     };
+    // SAFETY: reads the stack pointer
     #[cfg(target_arch = "aarch64")]
     unsafe {
         core::arch::asm!("mov {}, sp", out(reg) sp)
@@ -181,7 +183,11 @@ fn mode_onstack() -> R {
     let q = get();
     check(b"sp", q.ss_sp == alt(), q.ss_sp as i64)?;
     check(b"size", q.ss_size == ALT_SIZE, q.ss_size as i64)?;
-    check(b"flags off the stack", q.ss_flags == 0, q.ss_flags as i64)
+    check(
+        b"flags off the stack",
+        q.ss_flags == 0,
+        i64::from(q.ss_flags),
+    )
 }
 
 fn test_minsize() {
@@ -263,7 +269,7 @@ fn ucstack() -> R {
     check(
         b"uc_stack.ss_flags",
         s.uc.ss_flags == 0,
-        s.uc.ss_flags as i64,
+        i64::from(s.uc.ss_flags),
     )?;
     // A stack set with SS_ONSTACK keeps that mode word
     let r = want(SigStack::new(alt(), SS_ONSTACK, ALT_SIZE));
@@ -272,7 +278,7 @@ fn ucstack() -> R {
     check(
         b"uc_stack mode",
         s.uc.ss_flags == SS_ONSTACK,
-        s.uc.ss_flags as i64,
+        i64::from(s.uc.ss_flags),
     )
 }
 
@@ -290,11 +296,11 @@ fn onstack_eperm() -> R {
     check(
         b"query flags",
         s.query.ss_flags == SS_ONSTACK,
-        s.query.ss_flags as i64,
+        i64::from(s.query.ss_flags),
     )?;
     check(b"query sp", s.query.ss_sp == alt(), s.query.ss_sp as i64)?;
     let q = get();
-    check(b"after: flags", q.ss_flags == 0, q.ss_flags as i64)
+    check(b"after: flags", q.ss_flags == 0, i64::from(q.ss_flags))
 }
 
 fn test_autodisarm() {
@@ -310,7 +316,7 @@ fn autodisarm() -> R {
     check(
         b"query flags",
         q.ss_flags == SS_AUTODISARM,
-        q.ss_flags as i64,
+        i64::from(q.ss_flags),
     )?;
     // The handler re-installing it would hide the restore: it tries an
     // invalid mode instead
@@ -321,7 +327,7 @@ fn autodisarm() -> R {
     check(
         b"inside: flags",
         s.query.ss_flags == SS_DISABLE,
-        s.query.ss_flags as i64,
+        i64::from(s.query.ss_flags),
     )?;
     check(
         b"inside: size",
@@ -331,7 +337,7 @@ fn autodisarm() -> R {
     check(
         b"uc_stack flags",
         s.uc.ss_flags == SS_AUTODISARM,
-        s.uc.ss_flags as i64,
+        i64::from(s.uc.ss_flags),
     )?;
     let q = get();
     check(b"after: sp", q.ss_sp == alt(), q.ss_sp as i64)?;
@@ -339,7 +345,7 @@ fn autodisarm() -> R {
     check(
         b"after: flags",
         q.ss_flags == SS_AUTODISARM,
-        q.ss_flags as i64,
+        i64::from(q.ss_flags),
     )
 }
 
@@ -362,15 +368,15 @@ fn fork() -> R {
     check(b"fork", pid > 0, pid)?;
     let mut st = -1i32;
     sys_wait4(pid, Some(&mut st), 0, None);
-    check(b"fork child inherits", st == 0, st as i64)?;
+    check(b"fork child inherits", st == 0, i64::from(st))?;
     vfork_child();
     let saw = stack(CHILD_SAW.get());
-    check(b"vfork child inherits", saw == ss, saw.ss_flags as i64)?;
+    check(b"vfork child inherits", saw == ss, i64::from(saw.ss_flags))?;
     let saw = thread_saw();
     check(
         b"thread flags",
         saw.ss_flags == SS_DISABLE,
-        saw.ss_flags as i64,
+        i64::from(saw.ss_flags),
     )?;
     check(b"thread size", saw.ss_size == 0, saw.ss_size as i64)
 }
@@ -382,7 +388,7 @@ fn vfork_child() {
     const CLONE_VFORK: u64 = 0x4000;
     CHILD_SAW.set([0; 3]);
     let mut oss = SigStack::default();
-    let flags = CLONE_VM | CLONE_VFORK | SIGCHLD as u64;
+    let flags = CLONE_VM | CLONE_VFORK | u64::from(SIGCHLD);
     // SAFETY: the caller sleeps until this child, which only makes calls
     // and leaves `oss` filled, exits
     let c = unsafe { hk_syscall::clone_raw(flags, 0, 0, 0, 0) };
@@ -446,8 +452,8 @@ fn overflow() -> R {
     check(b"fork", pid > 0, pid)?;
     let mut st = -1i32;
     sys_wait4(pid, Some(&mut st), 0, None);
-    check(b"not killed", st & 0x7f == 0, (st & 0x7f) as i64)?;
-    check(b"exit code", st == 0, ((st >> 8) & 0xff) as i64)
+    check(b"not killed", st & 0x7f == 0, i64::from(st & 0x7f))?;
+    check(b"exit code", st == 0, i64::from((st >> 8) & 0xff))
 }
 
 /// Run off the bottom of a 64 KiB stack into its guard page
@@ -474,6 +480,8 @@ fn overflow_child() -> ! {
         sys_exit_group(12);
     }
     let top = base as u64 + len;
+    // SAFETY: never returns; writes down the mapping until the fault ends
+    // the process
     #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::asm!(
@@ -486,6 +494,8 @@ fn overflow_child() -> ! {
             options(noreturn),
         )
     }
+    // SAFETY: never returns; writes down the mapping until the fault ends
+    // the process
     #[cfg(target_arch = "aarch64")]
     unsafe {
         core::arch::asm!(

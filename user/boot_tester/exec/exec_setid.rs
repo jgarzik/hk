@@ -65,47 +65,59 @@ pub fn run_tests() {
         return;
     }
     let root = run(SUID, c"idroot", false);
-    verdict_detail(b"EXEC_SETID_ROOT", root == 0, root as i64);
+    verdict_detail(b"EXEC_SETID_ROOT", root == 0, i64::from(root));
     let group = run(SGID_BIN, c"idgroup", false);
-    verdict_detail(b"EXEC_SETID_GROUP", group == 0, group as i64);
+    verdict_detail(b"EXEC_SETID_GROUP", group == 0, i64::from(group));
     let both = run(BOTH, c"idboth", false);
-    verdict_detail(b"EXEC_SETID_BOTH", both == 0, both as i64);
+    verdict_detail(b"EXEC_SETID_BOTH", both == 0, i64::from(both));
     let mandlock = run(MANDLOCK, c"idplain", false);
-    verdict_detail(b"EXEC_SETID_MANDLOCK", mandlock == 0, mandlock as i64);
+    verdict_detail(b"EXEC_SETID_MANDLOCK", mandlock == 0, i64::from(mandlock));
     let nonroot = run(NONROOT, c"idnonroot", false);
-    verdict_detail(b"EXEC_SETID_NONROOT", nonroot == 0, nonroot as i64);
+    verdict_detail(b"EXEC_SETID_NONROOT", nonroot == 0, i64::from(nonroot));
     let nnp = run(SUID, c"idplain", true);
-    verdict_detail(b"EXEC_SETID_NO_NEW_PRIVS", nnp == 0, nnp as i64);
+    verdict_detail(b"EXEC_SETID_NO_NEW_PRIVS", nnp == 0, i64::from(nnp));
     let script = run(SCRIPT, c"idplain", false);
-    verdict_detail(b"EXEC_SETID_SCRIPT", script == 0, script as i64);
+    verdict_detail(b"EXEC_SETID_SCRIPT", script == 0, i64::from(script));
     let nosuid = nosuid_code();
-    verdict_detail(b"EXEC_SETID_NOSUID", nosuid == 0, nosuid as i64);
+    verdict_detail(b"EXEC_SETID_NOSUID", nosuid == 0, i64::from(nosuid));
     let plain_suid = plain_resets_saved_uid();
     verdict_detail(
         b"EXEC_PLAIN_RESETS_SUID",
         plain_suid == 0,
-        plain_suid as i64,
+        i64::from(plain_suid),
     );
     let plain_caps = plain_drops_caps_and_keepcaps();
-    verdict_detail(b"EXEC_PLAIN_DROPS_CAPS", plain_caps == 0, plain_caps as i64);
+    verdict_detail(
+        b"EXEC_PLAIN_DROPS_CAPS",
+        plain_caps == 0,
+        i64::from(plain_caps),
+    );
     let root_nnp = root_nnp_no_regain_caps();
-    verdict_detail(b"EXEC_ROOT_NNP_CAPS", root_nnp == 0, root_nnp as i64);
+    verdict_detail(b"EXEC_ROOT_NNP_CAPS", root_nnp == 0, i64::from(root_nnp));
     let clone_fs = clone_fs_suppresses_setid();
-    verdict_detail(b"EXEC_SETID_CLONE_FS", clone_fs == 0, clone_fs as i64);
+    verdict_detail(b"EXEC_SETID_CLONE_FS", clone_fs == 0, i64::from(clone_fs));
     let foreign = foreign_mnt_suppresses_setid();
-    verdict_detail(b"EXEC_SETID_FOREIGN_MNT", foreign == 0, foreign as i64);
+    verdict_detail(b"EXEC_SETID_FOREIGN_MNT", foreign == 0, i64::from(foreign));
     let hardened = hardened_setid_exec();
-    verdict_detail(b"EXEC_SETID_HARDENED", hardened == 0, hardened as i64);
+    verdict_detail(b"EXEC_SETID_HARDENED", hardened == 0, i64::from(hardened));
     let ptr_unpriv = ptrace_unpriv_downgrades();
     verdict_detail(
         b"EXEC_SETID_PTRACE_UNPRIV",
         ptr_unpriv == 0,
-        ptr_unpriv as i64,
+        i64::from(ptr_unpriv),
     );
     let ptr_priv = ptrace_priv_preserves();
-    verdict_detail(b"EXEC_SETID_PTRACE_PRIV", ptr_priv == 0, ptr_priv as i64);
+    verdict_detail(
+        b"EXEC_SETID_PTRACE_PRIV",
+        ptr_priv == 0,
+        i64::from(ptr_priv),
+    );
     let vfork_ok = vfork_preserves_parent_dumpable();
-    verdict_detail(b"EXEC_SETID_VFORK_DUMPABLE", vfork_ok == 0, vfork_ok as i64);
+    verdict_detail(
+        b"EXEC_SETID_VFORK_DUMPABLE",
+        vfork_ok == 0,
+        i64::from(vfork_ok),
+    );
     cleanup();
 }
 
@@ -149,11 +161,7 @@ fn run(path: &CStr, mode: &CStr, no_new_privs: bool) -> i32 {
     if sys_wait4(pid, Some(&mut st), 0, None) != pid {
         return -1;
     }
-    if st & 0x7f == 0 {
-        ((st >> 8) & 0xff) as i32
-    } else {
-        -1
-    }
+    if st & 0x7f == 0 { (st >> 8) & 0xff } else { -1 }
 }
 
 /// Wait for `pid` and return its exit code (or -1 on signal/wait error)
@@ -162,11 +170,7 @@ fn wait_exit(pid: i64) -> i32 {
     if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid {
         return -1;
     }
-    if st & 0x7f == 0 {
-        ((st >> 8) & 0xff) as i32
-    } else {
-        -1
-    }
+    if st & 0x7f == 0 { (st >> 8) & 0xff } else { -1 }
 }
 
 /// Exec `path` with `boot_tester2 <mode>`
@@ -340,7 +344,7 @@ fn ptrace_unpriv_downgrades() -> i32 {
             return -1;
         }
         if st & 0x7f == 0 {
-            return ((st >> 8) & 0xff) as i32;
+            return (st >> 8) & 0xff;
         }
         if st & 0xff == 0x7f {
             let sig = ((st >> 8) & 0xff) as u64;
@@ -403,7 +407,7 @@ fn ptrace_priv_preserves() -> i32 {
             return -1;
         }
         if st & 0x7f == 0 {
-            return ((st >> 8) & 0xff) as i32;
+            return (st >> 8) & 0xff;
         }
         if st & 0xff == 0x7f {
             let sig = ((st >> 8) & 0xff) as u64;

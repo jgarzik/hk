@@ -92,7 +92,7 @@ fn legacy_walk(dir: &CStr, n: usize) -> Result<(), (&'static [u8], i64)> {
         let mut off = 0usize;
         while off < r as usize {
             let reclen = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
-            if reclen < 24 || reclen % 8 != 0 || off + reclen > r as usize {
+            if reclen < 24 || !reclen.is_multiple_of(8) || off + reclen > r as usize {
                 sys_close(fd as u64);
                 return Err((b"reclen", reclen as i64));
             }
@@ -292,7 +292,7 @@ fn idx(name: &[u8]) -> Option<usize> {
 /// `dir/name`
 fn join(dir: &CStr, name: &[u8]) -> Path {
     let sep: &[u8] = if name.is_empty() { b"" } else { b"/" };
-    Path::new().add(dir).add(sep).add(name)
+    Path::new().with(dir).with(sep).with(name)
 }
 
 fn fname(i: usize) -> [u8; 4] {
@@ -318,7 +318,7 @@ fn full_pass(fd: i64, n: usize, seen: &mut [u8; 512]) -> Result<(), (&'static [u
         return Err((b"walk", r));
     }
     if let Some(i) = seen[..n].iter().position(|&c| c != 1) {
-        return Err((b"entry count", seen[i] as i64 * 1000 + i as i64));
+        return Err((b"entry count", i64::from(seen[i]) * 1000 + i as i64));
     }
     if dots != 2 || other != 0 {
         return Err((b"dots/other", dots * 1000 + other));
@@ -440,7 +440,7 @@ fn check_fd(fd: i64, dir: &CStr, n: usize) -> Result<(), (&'static [u8], i64)> {
         return Err((b"unlink walk", r));
     }
     if let Some(i) = seen[..n].iter().position(|&c| c != 1) {
-        return Err((b"unlink walk count", seen[i] as i64 * 1000 + i as i64));
+        return Err((b"unlink walk count", i64::from(seen[i]) * 1000 + i as i64));
     }
     Ok(())
 }

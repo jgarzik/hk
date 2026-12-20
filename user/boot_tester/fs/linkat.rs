@@ -177,7 +177,7 @@ fn empty_nocap() {
     sys_wait4(pid, Some(&mut status), 0, None);
     sys_close(fd as u64);
     let ok = status == 0 && st(NAMES[3], true).0 == ENOENT;
-    verdict(b"LINKAT_EMPTY_PATH_NOCAP", ok, status as i64);
+    verdict(b"LINKAT_EMPTY_PATH_NOCAP", ok, i64::from(status));
 }
 
 /// An open but unlinked file stays unlinked
@@ -238,10 +238,10 @@ fn race_unlink() {
     let mut back = [0u8; 512];
     let n = sys_pread64(fd, &mut back, 0);
     sys_close(fd as u64);
-    let ok = bad == 0 && s.st_nlink as u64 == names && n == 512 && back == pat;
+    let ok = bad == 0 && s.nlink() == names && n == 512 && back == pat;
     verdict(
         b"LINKAT_RACE_UNLINK",
         ok,
-        bad as i64 * 1000 + s.st_nlink as i64 * 10 + names as i64,
+        i64::from(bad) * 1000 + s.nlink() as i64 * 10 + names as i64,
     );
 }

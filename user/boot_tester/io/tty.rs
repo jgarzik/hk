@@ -242,7 +242,7 @@ fn test_sigio_out() {
     let fl = sys_fcntl(fd, F_GETFL, 0) as u64;
     let armed = sys_fcntl(fd, F_SETFL, fl | O_ASYNC);
     sys_fcntl(fd, F_SETOWN, sys_getpid() as u64);
-    sys_fcntl(fd, F_SETSIG, SIGRT as u64);
+    sys_fcntl(fd, F_SETSIG, u64::from(SIGRT));
     sys_ioctl(fd, TCXONC, TCOOFF);
     // Fill the stopped UART's queue (flushed below: none of it goes out)
     let buf = [b' '; 1024];
@@ -267,16 +267,16 @@ fn test_sigio_out() {
     sys_close(fd as u64);
     sys_rt_sigprocmask(2, Some(&old), None);
     // struct _sigpoll: si_band at 16 (si_pid's place), si_fd at 24
-    let band = info.si_pid as i64;
+    let band = i64::from(info.si_pid);
     let r = check(b"armed", armed == 0, armed)
         .and_then(|()| check(b"eagain", last == EAGAIN, last))
         .and_then(|()| check(b"filled", total > 0 && held == total, held))
         .and_then(|()| check(b"early", early == EAGAIN, early))
         .and_then(|()| check(b"tcflsh", flushed == 0, flushed))
-        .and_then(|()| check(b"sigio", got == SIGRT as i64, got))
-        .and_then(|()| check(b"code", info.si_code == POLL_OUT, info.si_code as i64))
+        .and_then(|()| check(b"sigio", got == i64::from(SIGRT), got))
+        .and_then(|()| check(b"code", info.si_code == POLL_OUT, i64::from(info.si_code)))
         .and_then(|()| check(b"band", band == 0x304, band))
-        .and_then(|()| check(b"fd", info.si_status == fd, info.si_status as i64))
+        .and_then(|()| check(b"fd", info.si_status == fd, i64::from(info.si_status)))
         .and_then(|()| check(b"once", again == EAGAIN, again));
     report_r(NAME, r);
 }
@@ -472,21 +472,21 @@ fn test_serial_info() {
             check(
                 b"type",
                 ss_get(&ss, SS_TYPE) == ty,
-                ss_get(&ss, SS_TYPE) as i64,
+                i64::from(ss_get(&ss, SS_TYPE)),
             )
         })
         .and_then(|()| {
             check(
                 b"line",
                 ss_get(&ss, SS_LINE) == line,
-                ss_get(&ss, SS_LINE) as i64,
+                i64::from(ss_get(&ss, SS_LINE)),
             )
         })
         .and_then(|()| {
             check(
                 b"port",
                 ss_get(&ss, SS_PORT) == port,
-                ss_get(&ss, SS_PORT) as i64,
+                i64::from(ss_get(&ss, SS_PORT)),
             )
         })
         .and_then(|()| check(b"iomem", !arm || iomem == 0x0900_0000, iomem as i64))
@@ -494,23 +494,23 @@ fn test_serial_info() {
             check(
                 b"fifo",
                 ss_get(&ss, SS_FIFO) == 16,
-                ss_get(&ss, SS_FIFO) as i64,
+                i64::from(ss_get(&ss, SS_FIFO)),
             )
         })
         .and_then(|()| {
             check(
                 b"baud",
                 ss_get(&ss, SS_BAUD) == baud,
-                ss_get(&ss, SS_BAUD) as i64,
+                i64::from(ss_get(&ss, SS_BAUD)),
             )
         })
         .and_then(|()| {
             let v = ss_get16(&ss, SS_CLOSE_DELAY);
-            check(b"close_delay", v == 50, v as i64)
+            check(b"close_delay", v == 50, i64::from(v))
         })
         .and_then(|()| {
             let v = ss_get16(&ss, SS_CLOSING_WAIT);
-            check(b"closing_wait", v == 3000, v as i64)
+            check(b"closing_wait", v == 3000, i64::from(v))
         })
         .and_then(|()| check(b"tiocsserial", s1 == 0, s1))
         .and_then(|()| {
@@ -785,7 +785,7 @@ fn test_hangup_exit() {
     sys_close(res[0] as u64);
     if n == 5 {
         let member = i32::from_ne_bytes([out[0], out[1], out[2], out[3]]);
-        sys_wait4(member as i64, Some(&mut st), 0, None);
+        sys_wait4(i64::from(member), Some(&mut st), 0, None);
     }
     let r = check(b"leader", st & 0x7f == 0, i64::from(st))
         .and_then(|()| check(b"report", n == 5, n))
@@ -942,7 +942,7 @@ fn test_old_pgrp() {
     if n == 5 {
         let m = i32::from_ne_bytes([out[0], out[1], out[2], out[3]]);
         let mut st2 = 0i32;
-        sys_wait4(m as i64, Some(&mut st2), 0, None);
+        sys_wait4(i64::from(m), Some(&mut st2), 0, None);
     }
     let r = check(b"leader", st == 0, i64::from(st))
         .and_then(|()| check(b"report", n == 5, n))
@@ -972,7 +972,7 @@ pub(super) fn in_child(f: fn() -> i32) -> i64 {
     if sys_wait4(pid, Some(&mut st), 0, None) != pid || st & 0x7f != 0 {
         return -1;
     }
-    ((st >> 8) & 0xff) as i64
+    i64::from((st >> 8) & 0xff)
 }
 
 fn test_noctty_enxio() {

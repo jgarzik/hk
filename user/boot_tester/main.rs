@@ -14,6 +14,7 @@ pub mod harness;
 pub mod helpers;
 pub mod io;
 pub mod ipc;
+mod mem;
 pub mod mm;
 pub mod mount;
 pub mod net;
@@ -26,7 +27,6 @@ pub mod thread;
 pub mod time;
 pub mod uring;
 
-use core::ffi::c_void;
 use core::panic::PanicInfo;
 
 use hk_syscall::{
@@ -39,8 +39,10 @@ use helpers::{
     println,
 };
 
-/// Process entry: the kernel enters with a 16-byte aligned sp and no return
-/// address, so realign per the C ABI before calling into Rust.
+/// The program's entry point
+///
+/// # Safety
+/// Only the kernel starts it, with the initial stack.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
@@ -54,6 +56,10 @@ pub unsafe extern "C" fn _start() -> ! {
     )
 }
 
+/// The program's entry point
+///
+/// # Safety
+/// Only the kernel starts it, with the initial stack.
 #[cfg(target_arch = "aarch64")]
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
@@ -88,11 +94,11 @@ extern "C" fn rust_start() -> ! {
 
     if host_mode() {
         print(b"Host mode: ");
-        print_num(fail_count() as i64);
+        print_num(i64::from(fail_count()));
         println(b" failed checks"); // must not itself contain "FAIL"
         // Not init (run directly on a host): report via exit status
         if sys_getpid() != 1 {
-            sys_exit_group((fail_count() != 0) as u64);
+            sys_exit_group(u64::from(fail_count() != 0));
         }
     }
 
@@ -109,83 +115,9 @@ extern "C" fn rust_start() -> ! {
 }
 
 #[panic_handler]
-fn panic(info: &PanicInfo) -> ! {
+fn panic(info: &PanicInfo<'_>) -> ! {
     helpers::print_panic(info);
     sys_exit(1);
-}
-
-// Compiler intrinsics required for no_std
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memset(dest: *mut c_void, c: i32, n: usize) -> *mut c_void {
-    let d = dest as *mut u8;
-    unsafe {
-        let mut i = 0;
-        while i < n {
-            *d.add(i) = c as u8;
-            i += 1;
-        }
-    }
-    dest
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memcpy(dest: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
-    let d = dest as *mut u8;
-    let s = src as *const u8;
-    unsafe {
-        let mut i = 0;
-        while i < n {
-            *d.add(i) = *s.add(i);
-            i += 1;
-        }
-    }
-    dest
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memmove(dest: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
-    let d = dest as *mut u8;
-    let s = src as *const u8;
-    unsafe {
-        if s < d as *const u8 {
-            let mut i = n;
-            while i > 0 {
-                i -= 1;
-                *d.add(i) = *s.add(i);
-            }
-        } else {
-            let mut i = 0;
-            while i < n {
-                *d.add(i) = *s.add(i);
-                i += 1;
-            }
-        }
-    }
-    dest
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memcmp(s1: *const c_void, s2: *const c_void, n: usize) -> i32 {
-    let p1 = s1 as *const u8;
-    let p2 = s2 as *const u8;
-    unsafe {
-        let mut i = 0;
-        while i < n {
-            let a = *p1.add(i);
-            let b = *p2.add(i);
-            if a != b {
-                return a as i32 - b as i32;
-            }
-            i += 1;
-        }
-        0
-    }
-}
-
-// Newer LLVM lowers equality-only memcmp to bcmp
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn bcmp(s1: *const c_void, s2: *const c_void, n: usize) -> i32 {
-    unsafe { memcmp(s1, s2, n) }
 }
 
 /// Run a test group in a child process: boot_tester is init, and a
@@ -200,7 +132,7 @@ fn isolated(name: &[u8], f: fn()) {
     }
     if pid == 0 {
         f();
-        sys_exit((helpers::fail_count() - before).min(255) as u64);
+        sys_exit(u64::from((helpers::fail_count() - before).min(255)));
     }
     let mut st = 0i32;
     let r = loop {
@@ -217,7 +149,7 @@ fn isolated(name: &[u8], f: fn()) {
     if st & 0x7f != 0 {
         helpers::print(name);
         helpers::print(b"_GROUP:FAIL killed by signal ");
-        helpers::print_num((st & 0x7f) as i64);
+        helpers::print_num(i64::from(st & 0x7f));
         helpers::println(b"");
     }
 }
@@ -257,7 +189,7 @@ pub fn run_all_tests() {
     mount::pnode::run_tests();
     mount::detach::run_tests();
     proc::proc_dcache::run_tests();
-    process::process::run_tests();
+    process::basics::run_tests();
     fs::file_io::run_tests();
     fs::bigio::run_tests();
     fs::fs_ops::run_tests();
@@ -306,7 +238,7 @@ pub fn run_all_tests() {
     process::preempt::run_tests();
     signal::fault_signals::run_tests();
     isolated(b"SIGALTSTACK", signal::sigaltstack::run_tests);
-    ipc::ipc::run_tests();
+    ipc::basics::run_tests();
     ipc::shm_info::run_tests();
     mm::mmap::run_tests();
     mm::memfd::run_tests();

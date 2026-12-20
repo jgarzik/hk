@@ -36,7 +36,7 @@ pub fn run_tests() {
 fn atmark(fd: i32) -> i64 {
     let mut v: i32 = -1;
     let r = sys_ioctl(fd, SIOCATMARK, &mut v);
-    if r < 0 { r } else { v as i64 }
+    if r < 0 { r } else { i64::from(v) }
 }
 
 /// recvmsg into `buf`: (return, msg_flags)
@@ -67,7 +67,7 @@ fn test_oob_basic() {
     t.eq(b"FIONREAD", ioctl_fionread(b), 5);
     t.eq(b"not at mark", atmark(b), 0);
     t.eq(b"read to mark", recv(b, &mut buf, 0), 4);
-    t.ok(b"data", &buf[..4] == b"hell", buf[0] as i64);
+    t.ok(b"data", &buf[..4] == b"hell", i64::from(buf[0]));
     t.eq(b"at mark", atmark(b), 1);
     let (r, fl) = recv_flags(b, &mut buf, MSG_OOB | MSG_PEEK);
     t.ok(
@@ -99,7 +99,7 @@ fn test_oob_basic() {
 fn ioctl_fionread(fd: i32) -> i64 {
     let mut v: i32 = -1;
     let r = sys_ioctl(fd, hk_syscall::FIONREAD, &mut v);
-    if r < 0 { r } else { v as i64 }
+    if r < 0 { r } else { i64::from(v) }
 }
 
 /// Without SO_OOBINLINE a read past the mark drops the out-of-band
@@ -112,7 +112,7 @@ fn test_oob_skip() {
     send(a, b"cd", 0);
     t.eq(b"to mark", recv(b, &mut buf, 0), 1);
     t.eq(b"past mark", recv(b, &mut buf, 0), 2);
-    t.ok(b"OOB byte skipped", &buf[..2] == b"cd", buf[0] as i64);
+    t.ok(b"OOB byte skipped", &buf[..2] == b"cd", i64::from(buf[0]));
     // (v6.8 left u->oob_skb set here; no test of the state after)
     // Replaced: "x" stays as data, "y" is the new mark
     send(a, b"x", MSG_OOB);
@@ -120,7 +120,7 @@ fn test_oob_skip() {
     let (r, _) = recv_flags(b, &mut buf, MSG_OOB);
     t.ok(b"newest OOB", r == 1 && buf[0] == b'y', r);
     t.eq(b"old one is data", recv(b, &mut buf, MSG_DONTWAIT), 1);
-    t.ok(b"old data", buf[0] == b'x', buf[0] as i64);
+    t.ok(b"old data", buf[0] == b'x', i64::from(buf[0]));
     close(a);
     close(b);
     t.done();
@@ -136,10 +136,10 @@ fn test_oob_inline() {
     send(a, b"ab", MSG_OOB);
     t.eq(b"MSG_OOB inline", recv(b, &mut buf, MSG_OOB), EINVAL);
     t.eq(b"to mark", recv(b, &mut buf, 0), 1);
-    t.ok(b"first", buf[0] == b'a', buf[0] as i64);
+    t.ok(b"first", buf[0] == b'a', i64::from(buf[0]));
     t.eq(b"at mark", atmark(b), 1);
     t.eq(b"inline byte", recv(b, &mut buf, 0), 1);
-    t.ok(b"OOB data", buf[0] == b'b', buf[0] as i64);
+    t.ok(b"OOB data", buf[0] == b'b', i64::from(buf[0]));
     t.ok(b"no POLLPRI", !has_pri(b), 0);
     close(a);
     close(b);

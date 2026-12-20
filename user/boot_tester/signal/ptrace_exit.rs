@@ -239,7 +239,7 @@ fn take_chld(ms: i64) -> Option<i64> {
     };
     let mut i = SigInfo::zeroed();
     let r = sys_rt_sigtimedwait(&m, Some(&mut i), Some(&ts));
-    (r == SIGCHLD as i64).then_some(i.si_pid as i64)
+    (r == i64::from(SIGCHLD)).then_some(i64::from(i.si_pid))
 }
 
 /// A SIGCHLD from `pid` within 5 s (others taken meanwhile are dropped)
@@ -331,7 +331,7 @@ fn in_child(name: &[u8], f: fn() -> i32) {
     }
     let mut st = 0i32;
     sys_wait4(s, Some(&mut st), 0, None);
-    verdict(name, st == 0, (st >> 8) as i64);
+    verdict(name, st == 0, i64::from(st >> 8));
 }
 
 fn test_zombie_reap() {

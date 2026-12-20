@@ -75,12 +75,12 @@ fn wait(f: impl Fn() -> bool) -> bool {
 
 /// /tmp/dpm/d/d/.../d/c
 fn chain() -> Path<{ 9 + 2 * DEPTH + 3 }> {
-    bottom().add(b"/c")
+    bottom().with(b"/c")
 }
 
 /// The chain's bottom directory, without "/c"
 fn bottom() -> Path<{ 9 + 2 * DEPTH + 3 }> {
-    (0..DEPTH).fold(Path::new().add(b"/tmp/dpm"), |c, _| c.add(b"/d"))
+    (0..DEPTH).fold(Path::new().with(b"/tmp/dpm"), |c, _| c.with(b"/d"))
 }
 
 pub fn run_tests() {

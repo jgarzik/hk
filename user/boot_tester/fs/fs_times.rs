@@ -153,7 +153,7 @@ fn data() {
 /// ctime of `p` as (seconds, nanoseconds)
 fn ctime(p: &CStr) -> (i64, i64) {
     let st = lstat(p);
-    (st.st_ctime, st.st_ctime_nsec as i64)
+    (st.st_ctime, st.st_ctime_nsec)
 }
 
 /// Sleep 20 ms: more than a coarse clock tick, so a new ctime differs

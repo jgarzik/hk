@@ -112,7 +112,7 @@ pub fn coldplug_modules() {
     for _pass in 0..5 {
         let before = proc_modules_lines();
         for dir in BUS_DIRS {
-            let dpath: Path = Path::new().add(dir);
+            let dpath: Path = Path::new().with(dir);
             let fd = sys_open(&dpath, O_RDONLY | O_DIRECTORY, 0);
             if fd < 0 {
                 continue;
@@ -140,7 +140,11 @@ pub fn coldplug_modules() {
                     if dir.len() + 1 + name.len() + tail.len() >= 192 {
                         continue;
                     }
-                    let mpath = Path::<192>::new().add(dir).add(b"/").add(name).add(tail);
+                    let mpath = Path::<192>::new()
+                        .with(dir)
+                        .with(b"/")
+                        .with(name)
+                        .with(tail);
                     let mut alias = [0u8; 128];
                     let n = read_file(&mpath, &mut alias[..127]);
                     if n <= 0 {
@@ -179,7 +183,7 @@ pub fn coldplug_modules() {
                     if alias[..alen].ends_with(b"bc01sc06i01") {
                         continue;
                     }
-                    let _ = run_modprobe(&Path::<128>::new().add(&alias[..alen]));
+                    let _ = run_modprobe(&Path::<128>::new().with(&alias[..alen]));
                 }
             }
             let _ = sys_close(fd as u64);
@@ -273,14 +277,14 @@ impl BlkDev {
 
     /// "/dev/<name>"
     pub fn path(&self) -> Path {
-        Path::new().add(b"/dev/").add(self.name())
+        Path::new().with(b"/dev/").with(self.name())
     }
 }
 
 fn parse_num(f: &[u8]) -> u64 {
     f.iter()
         .take_while(|c| c.is_ascii_digit())
-        .fold(0, |n, &c| n * 10 + (c - b'0') as u64)
+        .fold(0, |n, &c| n * 10 + u64::from(c - b'0'))
 }
 
 /// One data line of /proc/partitions ("major minor #blocks name")
@@ -365,7 +369,7 @@ pub fn linux_at_least(major: u32, minor: u32) -> bool {
     for n in v.iter_mut() {
         let p = parts.next().unwrap_or(b"");
         for &c in p.iter().take_while(|c| c.is_ascii_digit()) {
-            *n = *n * 10 + (c - b'0') as u32;
+            *n = *n * 10 + u32::from(c - b'0');
         }
     }
     (v[0], v[1]) >= (major, minor)
@@ -465,12 +469,12 @@ pub fn proc_kb(path: &CStr, key: &[u8]) -> i64 {
     else {
         return -1;
     };
-    let v = l[key.len()..]
+
+    l[key.len()..]
         .iter()
         .skip_while(|c| !c.is_ascii_digit())
         .take_while(|c| c.is_ascii_digit())
-        .fold(0i64, |n, &c| n * 10 + (c - b'0') as i64);
-    v
+        .fold(0i64, |n, &c| n * 10 + i64::from(c - b'0'))
 }
 
 /// swapon(2) of `path`, no flags

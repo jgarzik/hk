@@ -69,7 +69,7 @@ fn num(s: &[u8]) -> Option<u64> {
         if !c.is_ascii_digit() {
             return None;
         }
-        v = v * 10 + (c - b'0') as u64;
+        v = v * 10 + u64::from(c - b'0');
     }
     Some(v)
 }
@@ -177,13 +177,17 @@ fn statx(path: &CStr, mask: u32) -> Result<Statx, i64> {
 /// asked for it
 fn check_statx(id: u64) -> R {
     let st = statx(c"/tmp/mi", STATX_INO).map_err(|e| (&b"statx"[..], e))?;
-    check(b"mask", st.stx_mask & STATX_MNT_ID != 0, st.stx_mask as i64)?;
+    check(
+        b"mask",
+        st.stx_mask & STATX_MNT_ID != 0,
+        i64::from(st.stx_mask),
+    )?;
     check(b"mnt_id", st.stx_mnt_id == id, st.stx_mnt_id as i64)?;
     let u = statx(c"/tmp/mi", STATX_MNT_ID_UNIQUE).map_err(|e| (&b"statx unique"[..], e))?;
     check(
         b"unique mask",
         u.stx_mask & STATX_MNT_ID_UNIQUE != 0,
-        u.stx_mask as i64,
+        i64::from(u.stx_mask),
     )?;
     // Above 2^31 (Linux 6.11+, hk) or 2^32 (older): never a reused id
     check(
@@ -206,7 +210,7 @@ pub fn octal(s: &[u8]) -> Option<u64> {
         if !(b'0'..=b'7').contains(&c) {
             return None;
         }
-        v = v * 8 + (c - b'0') as u64;
+        v = v * 8 + u64::from(c - b'0');
     }
     Some(v)
 }
@@ -217,7 +221,7 @@ fn check_fdinfo(id: u64) -> R {
     let fd = sys_open(c"/tmp/mi/f", O_CREAT | O_RDWR | O_CLOEXEC, 0o644);
     check(b"open", fd >= 0, fd)?;
     sys_write(fd as u64, b"hello");
-    let path: Path = Path::new().add(b"/proc/self/fdinfo/").add(fd);
+    let path: Path = Path::new().with(b"/proc/self/fdinfo/").with(fd);
     let mut buf = [0u8; 512];
     let n = slurp(&path, &mut buf);
     sys_close(fd as u64);
@@ -227,8 +231,8 @@ fn check_fdinfo(id: u64) -> R {
     let flags = field(t, b"flags").ok_or((&b"flags"[..], 0))?;
     check(b"flags leading 0", flags.first() == Some(&b'0'), 0)?;
     let f = octal(flags).ok_or((&b"flags octal"[..], 0))?;
-    check(b"flags cloexec", f & O_CLOEXEC as u64 != 0, f as i64)?;
-    check(b"flags rdwr", f & 3 == O_RDWR as u64, f as i64)?;
+    check(b"flags cloexec", f & u64::from(O_CLOEXEC) != 0, f as i64)?;
+    check(b"flags rdwr", f & 3 == u64::from(O_RDWR), f as i64)?;
     check(b"mnt_id", field(t, b"mnt_id").and_then(num) == Some(id), 0)?;
     check(
         b"ino",
@@ -262,7 +266,7 @@ fn check_kthread_root() -> R {
 
 /// /proc/<pid>/<what>
 fn proc_path(pid: u32, what: &[u8]) -> Path {
-    Path::new().add(b"/proc/").add(pid).add(b"/").add(what)
+    Path::new().with(b"/proc/").with(pid).with(b"/").with(what)
 }
 
 /// PF_KTHREAD in /proc/<pid>/stat's flags, the 9th field

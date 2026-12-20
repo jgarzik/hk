@@ -144,6 +144,8 @@ pub(crate) struct After {
 macro_rules! run_fault {
     ($insn:literal, $arg:expr) => {{
         let (result, keep1, keep2, fault_pc, resume_pc): (u64, u64, u64, u64, u64);
+        // SAFETY: the instruction faults, and the handler goes on at label 4;
+        // every register used is named
         unsafe {
             core::arch::asm!(
                 "lea r12, [rip + 4f]",
@@ -175,6 +177,8 @@ macro_rules! run_fault {
 macro_rules! run_fault {
     ($insn:literal, $arg:expr) => {{
         let (result, keep1, keep2, fault_pc, resume_pc): (u64, u64, u64, u64, u64);
+        // SAFETY: the instruction faults, and the handler goes on at label 4;
+        // every register used is named
         unsafe {
             core::arch::asm!(
                 "adr x9, 4f",
@@ -250,9 +254,9 @@ fn verify(name: &[u8], after: &After, signo: u32, code: i32, addr: u64, pc: u64)
     print(b" count=");
     print_num(s.count as i64);
     print(b" signo=");
-    print_num(s.signo as i64);
+    print_num(i64::from(s.signo));
     print(b" code=");
-    print_num(s.code as i64);
+    print_num(i64::from(s.code));
     print(b" addr=");
     print_num(s.addr as i64);
     print(b" want ");
@@ -280,7 +284,7 @@ fn in_child(name: &[u8], f: fn() -> u64) {
     sys_wait4(pid, Some(&mut status), 0, None);
     if status & 0x7f != 0 {
         print(name);
-        fail_num(b":FAIL: child killed by signal ", (status & 0x7f) as i64);
+        fail_num(b":FAIL: child killed by signal ", i64::from(status & 0x7f));
     } else if (status >> 8) & 0xff == 9 {
         print(name);
         println(b":FAIL: sigaction");
@@ -316,7 +320,7 @@ fn in_traced_child(name: &[u8], f: fn() -> u64) {
     }
     if status & 0x7f != 0 {
         print(name);
-        fail_num(b":FAIL: child killed by signal ", (status & 0x7f) as i64);
+        fail_num(b":FAIL: child killed by signal ", i64::from(status & 0x7f));
     }
 }
 
@@ -505,7 +509,7 @@ fn expect_killed(name: &[u8], prep: fn() -> bool) {
     if status & 0x7f == SIGSEGV as i32 {
         println(b":OK");
     } else {
-        fail_num(b":FAIL: wait status ", status as i64);
+        fail_num(b":FAIL: wait status ", i64::from(status));
     }
 }
 
@@ -548,7 +552,11 @@ const UC_RIP: usize = 40 + 16 * 8;
 #[cfg(target_arch = "x86_64")]
 extern "C" fn bad_rip_handler(_sig: i32, _info: &SigInfo, uc: *mut u8) {
     // SAFETY: the kernel's ucontext for this handler
-    unsafe { (uc.add(UC_RIP) as *mut u64).write_volatile(0x8000_0000_0000_0000) };
+    unsafe {
+        uc.add(UC_RIP)
+            .cast::<u64>()
+            .write_volatile(0x8000_0000_0000_0000)
+    };
 }
 
 /// BAD_IRET: a sigreturn to a non-canonical RIP dies of SIGSEGV
@@ -569,7 +577,7 @@ fn bad_iret() {
     if r == pid && status & 0x7f == SIGSEGV as i32 {
         pass(b"BAD_IRET");
     } else {
-        fail_num(b"BAD_IRET:FAIL status ", status as i64);
+        fail_num(b"BAD_IRET:FAIL status ", i64::from(status));
     }
 }
 
@@ -608,7 +616,7 @@ fn df_entry() {
     if r == pid && status == 0 {
         pass(b"DF_ENTRY");
     } else {
-        fail_num(b"DF_ENTRY:FAIL status ", status as i64);
+        fail_num(b"DF_ENTRY:FAIL status ", i64::from(status));
     }
 }
 

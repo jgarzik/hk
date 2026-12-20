@@ -81,7 +81,7 @@ fn check() -> Result<(), (i64, i64)> {
     let mut status: i32 = 0;
     let r = sys_wait4(pid, Some(&mut status), 0, None);
     if r != pid || status != 0 {
-        return Err((6, status as i64));
+        return Err((6, i64::from(status)));
     }
     if gs0() != MAGIC {
         return Err((7, gs0() as i64));

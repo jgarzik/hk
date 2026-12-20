@@ -66,7 +66,7 @@ struct SgIoHdr {
 }
 
 fn path(parts: &[&[u8]]) -> Path<256> {
-    parts.iter().fold(Path::new(), |p, part| p.add(*part))
+    parts.iter().fold(Path::new(), |p, part| p.with(*part))
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -137,7 +137,7 @@ fn find_sg_for_blk(blk: &[u8]) -> Option<Path> {
     if !base.starts_with(b"sg") || base.len() > 16 {
         return None;
     }
-    Some(Path::new().add(b"/dev/").add(base))
+    Some(Path::new().with(b"/dev/").with(base))
 }
 
 fn sg_exec(
@@ -148,7 +148,7 @@ fn sg_exec(
     sense: &mut [u8],
 ) -> Result<SgIoHdr, i64> {
     let mut hdr = SgIoHdr {
-        interface_id: b'S' as i32,
+        interface_id: i32::from(b'S'),
         dxfer_direction: dir,
         cmd_len: cdb.len() as u8,
         mx_sb_len: sense.len() as u8,

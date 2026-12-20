@@ -153,7 +153,7 @@ fn unshare_umount_ops(ui: &CStr) -> R {
     }
     let mut ws = 0i32;
     sys_wait4(pid, Some(&mut ws), 0, None);
-    check(b"child", ws == 0, (ws >> 8) as i64)?;
+    check(b"child", ws == 0, i64::from(ws >> 8))?;
     check(b"still mounted here", dev(c"/tmp/ui/f").is_ok(), -1)
 }
 
@@ -272,7 +272,7 @@ fn dotdot_root_overmount() -> R {
     sys_wait4(pid, Some(&mut ws), 0, None);
     sys_unlink(c"/tmp/om/under");
     sys_rmdir(c"/tmp/om");
-    check(b"child", ws == 0, (ws >> 8) as i64)
+    check(b"child", ws == 0, i64::from(ws >> 8))
 }
 
 /// 0, or the step that failed
@@ -315,7 +315,7 @@ fn getcwd_in_mount() -> R {
         check(b"getcwd", cwd_is(b"/tmp/gm/sub\0"), -1)?;
         let fd = sys_open(c"f", O_CREAT | O_WRONLY, 0o644);
         check(b"create", fd >= 0, fd)?;
-        let link: Path = Path::new().add(b"/proc/self/fd/").add(fd);
+        let link: Path = Path::new().with(b"/proc/self/fd/").with(fd);
         let mut buf = [0u8; 64];
         let r = sys_readlink(&link, &mut buf);
         let want = b"/tmp/gm/sub/f";
@@ -616,7 +616,7 @@ fn pivot_real() -> R {
     }
     let mut ws = 0i32;
     sys_wait4(pid, Some(&mut ws), 0, None);
-    check(b"child", ws == 0, (ws >> 8) as i64)
+    check(b"child", ws == 0, i64::from(ws >> 8))
 }
 
 /// 0, or the step that failed
@@ -666,7 +666,7 @@ fn pivot_dot_dot() -> R {
     }
     let mut ws = 0i32;
     sys_wait4(pid, Some(&mut ws), 0, None);
-    check(b"child", ws == 0, (ws >> 8) as i64)
+    check(b"child", ws == 0, i64::from(ws >> 8))
 }
 
 fn pivot_dot_dot_child() -> i32 {
@@ -763,7 +763,11 @@ fn ramfs_mode() -> R {
     sys_umount2(d, 0);
     sys_rmdir(d);
     check(b"mount", r == 0, r)?;
-    check(b"mode", s == 0 && st.st_mode == 0o40710, st.st_mode as i64)
+    check(
+        b"mode",
+        s == 0 && st.st_mode == 0o40710,
+        i64::from(st.st_mode),
+    )
 }
 
 /// A process standing in a mount (its cwd) makes it busy (Linux counts

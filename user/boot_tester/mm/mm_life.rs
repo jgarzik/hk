@@ -78,7 +78,7 @@ pub fn sysinfo_ram(off: usize) -> u64 {
     }
     let v = u64::from_ne_bytes(si[off..off + 8].try_into().unwrap());
     let unit = u32::from_ne_bytes(si[104..108].try_into().unwrap()).max(1);
-    v * unit as u64
+    v * u64::from(unit)
 }
 
 /// RAM above which tests skip filling all of it
@@ -106,7 +106,7 @@ pub fn meminfo(key: &[u8]) -> i64 {
     let mut v: i64 = -1;
     for &b in &l[key.len()..] {
         if b.is_ascii_digit() {
-            v = v.max(0) * 10 + (b - b'0') as i64;
+            v = v.max(0) * 10 + i64::from(b - b'0');
         } else if v >= 0 {
             break;
         }
@@ -169,7 +169,7 @@ fn leak(name: &[u8], n: u32, f: fn() -> bool) {
     let before = user_free();
     for i in 0..n {
         if !f() {
-            verdict_detail(name, false, -2 - i as i64);
+            verdict_detail(name, false, -2 - i64::from(i));
             return;
         }
     }
@@ -239,7 +239,7 @@ fn reap_ok(pid: i64) -> bool {
         print(b" wait ");
         print_num(w);
         print(b" status ");
-        print_num(st as i64);
+        print_num(i64::from(st));
         println(b"");
     }
     w == pid && pid > 0 && st == 0
@@ -449,18 +449,18 @@ fn maps_after_exit() {
     let reaped = read();
     sys_close(fd as u64);
     let bad = match () {
-        _ if fd < 0 => fd as i64,
-        _ if live <= 0 => 1,
-        _ if zombie != 0 => 2,
-        _ if reaped != ESRCH => 3,
-        _ => 0,
+        () if fd < 0 => i64::from(fd),
+        () if live <= 0 => 1,
+        () if zombie != 0 => 2,
+        () if reaped != ESRCH => 3,
+        () => 0,
     };
     verdict_detail(b"MM_LIFE_MAPS_AFTER_EXIT", bad == 0, bad);
 }
 
 /// "/proc/<pid>/<name>\0"
 fn proc_path(pid: i64, name: &[u8]) -> Path {
-    Path::new().add(b"/proc/").add(pid).add(b"/").add(name)
+    Path::new().with(b"/proc/").with(pid).with(b"/").with(name)
 }
 
 /// munmap of the second page of two keeps the first mapped, with its
@@ -488,11 +488,11 @@ fn munmap_partial() {
     let hole = sys_mincore(a + PAGE, PAGE, &mut vec);
     let kept = vm.get::<u8>(a);
     let bad = match () {
-        _ if r != 0 => 1,
-        _ if first != 0 => 2,
-        _ if hole != ENOMEM => 3,
-        _ if kept != 0x11 => 4,
-        _ => 0,
+        () if r != 0 => 1,
+        () if first != 0 => 2,
+        () if hole != ENOMEM => 3,
+        () if kept != 0x11 => 4,
+        () => 0,
     };
     vm.munmap(a, PAGE);
     verdict_detail(b"MM_LIFE_MUNMAP_PARTIAL", bad == 0, bad);
@@ -519,7 +519,7 @@ fn map_fixed_replace() {
     );
     let v = vm.get::<u8>(p as u64);
     vm.munmap(p as u64, PAGE);
-    verdict_detail(b"MM_LIFE_MAP_FIXED_REPLACE", q == p && v == 0, v as i64);
+    verdict_detail(b"MM_LIFE_MAP_FIXED_REPLACE", q == p && v == 0, i64::from(v));
 }
 
 /// mremap(MREMAP_FIXED) onto a written page replaces it with the moved
@@ -548,10 +548,10 @@ fn mremap_fixed_replace() {
     let hole = sys_mincore(a as u64, PAGE, &mut vec);
     vm.munmap(b as u64, PAGE);
     let bad = match () {
-        _ if r != b => 1,
-        _ if v != 0x11 => 2,
-        _ if hole != ENOMEM => 3,
-        _ => 0,
+        () if r != b => 1,
+        () if v != 0x11 => 2,
+        () if hole != ENOMEM => 3,
+        () => 0,
     };
     verdict_detail(b"MM_LIFE_MREMAP_FIXED", bad == 0, bad);
 }

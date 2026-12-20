@@ -37,12 +37,12 @@ pub fn run_tests() {
 /// The /proc/sys/net/ipv4/<sub>/<dir>/<name> path
 fn path(sub: &[u8], dir: &[u8], name: &[u8]) -> Path {
     Path::new()
-        .add(b"/proc/sys/net/ipv4/")
-        .add(sub)
-        .add(b"/")
-        .add(dir)
-        .add(b"/")
-        .add(name)
+        .with(b"/proc/sys/net/ipv4/")
+        .with(sub)
+        .with(b"/")
+        .with(dir)
+        .with(b"/")
+        .with(name)
 }
 
 fn neigh(dir: &[u8], name: &[u8]) -> Path {

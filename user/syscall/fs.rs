@@ -36,6 +36,7 @@ pub const FAN_OPEN: u64 = 0x00000020;
 
 #[inline(always)]
 pub fn sys_openat(dirfd: i32, path: &CStr, flags: u32, mode: u32) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_OPENAT, dirfd, path, flags, mode) }
 }
 
@@ -70,11 +71,13 @@ pub fn sys_open_by_handle_at(mountdirfd: i32, handle: &FileHandle, flags: u32) -
 
 #[inline(always)]
 pub fn sys_mknodat(dirfd: i32, pathname: &CStr, mode: u32, dev: u64) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_MKNODAT, dirfd, pathname, mode, dev) }
 }
 
 #[inline(always)]
 pub fn sys_fchownat(dirfd: i32, pathname: &CStr, owner: u32, group: u32, flags: i32) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_FCHOWNAT, dirfd, pathname, owner, group, flags) }
 }
 
@@ -88,6 +91,7 @@ pub fn sys_readlinkat(dirfd: i32, pathname: &CStr, buf: impl Dst) -> i64 {
 /// linkat(olddirfd, oldpath, newdirfd, newpath, flags)
 #[inline(always)]
 pub fn sys_linkat(olddirfd: i32, oldpath: &CStr, newdirfd: i32, newpath: &CStr, flags: i32) -> i64 {
+    // SAFETY: live strings, which the kernel only reads
     unsafe { syscall!(SYS_LINKAT, olddirfd, oldpath, newdirfd, newpath, flags) }
 }
 
@@ -100,57 +104,68 @@ pub fn sys_renameat2(
     newpath: &CStr,
     flags: u32,
 ) -> i64 {
+    // SAFETY: live strings, which the kernel only reads
     unsafe { syscall!(SYS_RENAMEAT2, olddirfd, oldpath, newdirfd, newpath, flags) }
 }
 
 #[inline(always)]
 pub fn sys_ftruncate(fd: i32, length: i64) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_FTRUNCATE, fd, length) }
 }
 
 #[inline(always)]
 pub fn sys_truncate(pathname: &CStr, length: i64) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_TRUNCATE, pathname, length) }
 }
 
 #[inline(always)]
 pub fn sys_fchmod(fd: i32, mode: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_FCHMOD, fd, mode) }
 }
 
 #[inline(always)]
 pub fn sys_fchown(fd: i32, owner: u32, group: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_FCHOWN, fd, owner, group) }
 }
 
 #[inline(always)]
 pub fn sys_umask(mask: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_UMASK, mask) }
 }
 
 #[inline(always)]
 pub fn sys_chroot(pathname: &CStr) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_CHROOT, pathname) }
 }
 
 /// chdir(pathname)
 pub fn sys_chdir(pathname: &CStr) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_CHDIR, pathname) }
 }
 
 /// fchdir(fd)
 pub fn sys_fchdir(fd: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_FCHDIR, fd) }
 }
 
 /// faccessat(dirfd, pathname, mode, flags) (the syscall has no flags
 /// argument: flags other than 0 go through faccessat2 in libc)
 pub fn sys_faccessat(dirfd: i32, pathname: &CStr, mode: i32) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_FACCESSAT, dirfd, pathname, mode) }
 }
 
 #[inline(always)]
 pub fn sys_fchmodat2(dirfd: i32, pathname: &CStr, mode: u32, flags: i32) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_FCHMODAT2, dirfd, pathname, mode, flags) }
 }
 
@@ -167,21 +182,25 @@ pub fn sys_utimensat(
 
 #[inline(always)]
 pub fn sys_sync() -> i64 {
+    // SAFETY: takes no arguments
     unsafe { syscall!(SYS_SYNC) }
 }
 
 #[inline(always)]
 pub fn sys_fsync(fd: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_FSYNC, fd) }
 }
 
 #[inline(always)]
 pub fn sys_fdatasync(fd: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_FDATASYNC, fd) }
 }
 
 #[inline(always)]
 pub fn sys_syncfs(fd: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_SYNCFS, fd) }
 }
 
@@ -202,11 +221,13 @@ pub fn sys_fstat(fd: i32, statbuf: &mut Stat) -> i64 {
 
 #[inline(always)]
 pub fn sys_flock(fd: i32, operation: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_FLOCK, fd, operation) }
 }
 
 #[inline(always)]
 pub fn sys_fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_FALLOCATE, fd, mode, offset, len) }
 }
 
@@ -293,40 +314,47 @@ pub fn sys_flistxattr(fd: i32, list: impl Dst) -> i64 {
 
 #[inline(always)]
 pub fn sys_removexattr(path: &CStr, name: &CStr) -> i64 {
+    // SAFETY: live strings, which the kernel only reads
     unsafe { syscall!(SYS_REMOVEXATTR, path, name) }
 }
 
 #[inline(always)]
 pub fn sys_lremovexattr(path: &CStr, name: &CStr) -> i64 {
+    // SAFETY: live strings, which the kernel only reads
     unsafe { syscall!(SYS_LREMOVEXATTR, path, name) }
 }
 
 #[inline(always)]
 pub fn sys_fremovexattr(fd: i32, name: &CStr) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_FREMOVEXATTR, fd, name) }
 }
 
 /// inotify_init1(flags) - create inotify instance with flags
 #[inline(always)]
 pub fn sys_inotify_init1(flags: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_INOTIFY_INIT1, flags) }
 }
 
 /// inotify_add_watch(fd, pathname, mask) - add watch to inotify instance
 #[inline(always)]
 pub fn sys_inotify_add_watch(fd: i32, pathname: &CStr, mask: u32) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_INOTIFY_ADD_WATCH, fd, pathname, mask) }
 }
 
 /// inotify_rm_watch(fd, wd) - remove watch from inotify instance
 #[inline(always)]
 pub fn sys_inotify_rm_watch(fd: i32, wd: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_INOTIFY_RM_WATCH, fd, wd) }
 }
 
 /// fanotify_init(flags, event_f_flags) - create fanotify instance
 #[inline(always)]
 pub fn sys_fanotify_init(flags: u32, event_f_flags: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_FANOTIFY_INIT, flags, event_f_flags) }
 }
 
@@ -339,22 +367,26 @@ pub fn sys_fanotify_mark(
     dirfd: i32,
     pathname: Option<&CStr>,
 ) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_FANOTIFY_MARK, fd, flags, mask, dirfd, pathname) }
 }
 
 /// fadvise64(fd, offset, len, advice) - say how the file will be read
 #[inline(always)]
 pub fn sys_fadvise64(fd: i32, offset: i64, len: i64, advice: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_FADVISE64, fd, offset, len, advice) }
 }
 
 pub fn sys_sync_file_range(fd: i32, offset: i64, nbytes: i64, flags: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_SYNC_FILE_RANGE, fd, offset, nbytes, flags) }
 }
 
 /// readahead(fd, offset, count) - initiate file readahead
 #[inline(always)]
 pub fn sys_readahead(fd: i32, offset: i64, count: usize) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_READAHEAD, fd, offset, count) }
 }
 
@@ -368,29 +400,34 @@ pub fn sys_fstatat(dirfd: i32, pathname: &CStr, statbuf: &mut Stat, flags: i32) 
 /// mkdirat(dirfd, pathname, mode)
 #[inline(always)]
 pub fn sys_mkdirat(dirfd: i32, pathname: &CStr, mode: u32) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_MKDIRAT, dirfd, pathname, mode) }
 }
 
 /// unlinkat(dirfd, pathname, flags)
 #[inline(always)]
 pub fn sys_unlinkat(dirfd: i32, pathname: &CStr, flags: i32) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_UNLINKAT, dirfd, pathname, flags) }
 }
 
 /// symlinkat(target, newdirfd, linkpath)
 #[inline(always)]
 pub fn sys_symlinkat(target: &CStr, newdirfd: i32, linkpath: &CStr) -> i64 {
+    // SAFETY: live strings, which the kernel only reads
     unsafe { syscall!(SYS_SYMLINKAT, target, newdirfd, linkpath) }
 }
 
 /// fchmodat(dirfd, pathname, mode, flags)
 #[inline(always)]
 pub fn sys_fchmodat(dirfd: i32, pathname: &CStr, mode: u32, flags: i32) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_FCHMODAT, dirfd, pathname, mode, flags) }
 }
 
 /// renameat(olddirfd, oldpath, newdirfd, newpath)
 #[inline(always)]
 pub fn sys_renameat(olddirfd: i32, oldpath: &CStr, newdirfd: i32, newpath: &CStr) -> i64 {
+    // SAFETY: live strings, which the kernel only reads
     unsafe { syscall!(SYS_RENAMEAT, olddirfd, oldpath, newdirfd, newpath) }
 }

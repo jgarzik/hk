@@ -510,7 +510,7 @@ fn test_flock_ofd() {
     if st == 0 {
         pass(b"FLOCK_OFD");
     } else {
-        fail_num(b"FLOCK_OFD:FAIL status ", st as i64);
+        fail_num(b"FLOCK_OFD:FAIL status ", i64::from(st));
     }
 }
 

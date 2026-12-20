@@ -49,18 +49,18 @@ fn expect(name: &[u8], f: fn() -> i64, want: i64) {
     }
     let mut st = 0i32;
     let ok = pid > 0 && sys_wait4(pid, Some(&mut st), 0, None) == pid && {
-        let sig = (st & 0x7f) as i64;
+        let sig = i64::from(st & 0x7f);
         if want == SIGSEGV {
             sig == SIGSEGV
         } else {
-            sig == 0 && ((st >> 8) & 0xff) as i64 == want
+            sig == 0 && i64::from((st >> 8) & 0xff) == want
         }
     };
     print(name);
     if ok {
         println(b":OK");
     } else {
-        fail_num(b":FAIL wstatus=", st as i64);
+        fail_num(b":FAIL wstatus=", i64::from(st));
     }
 }
 
@@ -175,7 +175,7 @@ unsafe fn call(a: u64) -> i64 {
     let p = core::ptr::with_exposed_provenance::<()>(a as usize);
     // SAFETY: the caller's contract; a page that is not executable faults
     let f: extern "C" fn() -> i32 = unsafe { core::mem::transmute(p) };
-    f() as i64
+    i64::from(f())
 }
 
 fn copy_code(vm: &Space, a: u64) {
@@ -257,7 +257,7 @@ fn exec_cow() -> i64 {
     if st & 0x7f != 0 {
         return 109;
     }
-    ((st >> 8) & 0xff) as i64
+    i64::from((st >> 8) & 0xff)
 }
 
 /// Run code, unmap it, run it again: SIGSEGV
@@ -287,7 +287,7 @@ fn put_ret(vm: &Space, a: u64, v: u8) {
 /// `return v` at `a` (movz w0, #v; ret)
 #[cfg(target_arch = "aarch64")]
 fn put_ret(vm: &Space, a: u64, v: u8) {
-    let movz = 0x5280_0000u32 | ((v as u32) << 5);
+    let movz = 0x5280_0000u32 | (u32::from(v) << 5);
     for (i, w) in [movz, 0xd65f_03c0].iter().enumerate() {
         vm.put::<u32>(a + 4 * i as u64, *w);
     }
@@ -300,15 +300,20 @@ fn put_ret(vm: &Space, a: u64, v: u8) {
 #[cfg(target_arch = "aarch64")]
 fn clear_cache(a: u64, len: u64) {
     let ctr: u64;
+    // SAFETY: reads a register
     unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
     let (dline, iline) = (4u64 << ((ctr >> 16) & 0xf), 4u64 << (ctr & 0xf));
     for va in ((a & !(dline - 1))..a + len).step_by(dline as usize) {
+        // SAFETY: cache maintenance of mapped memory changes no byte
         unsafe { core::arch::asm!("dc cvau, {}", in(reg) va, options(nostack)) };
     }
+    // SAFETY: a barrier
     unsafe { core::arch::asm!("dsb ish", options(nostack)) };
     for va in ((a & !(iline - 1))..a + len).step_by(iline as usize) {
+        // SAFETY: as above
         unsafe { core::arch::asm!("ic ivau, {}", in(reg) va, options(nostack)) };
     }
+    // SAFETY: a barrier
     unsafe { core::arch::asm!("dsb ish", "isb", options(nostack)) };
 }
 
@@ -318,6 +323,7 @@ fn clear_cache(a: u64, len: u64) {
 fn dc_zva() -> i64 {
     let mut vm = Space::new();
     let id: u64;
+    // SAFETY: reads a register
     unsafe { core::arch::asm!("mrs {}, dczid_el0", out(reg) id, options(nomem, nostack)) };
     if id & 0x10 != 0 {
         return 0;
@@ -327,6 +333,7 @@ fn dc_zva() -> i64 {
     for off in (0..4096).step_by(8) {
         put(&vm, a + off, u64::MAX);
     }
+    // SAFETY: zeroes a block of at most the page `vm` mapped
     unsafe { core::arch::asm!("dc zva, {}", in(reg) a, options(nostack)) };
     let zeroed = (0..bs).step_by(8).all(|off| get(&vm, a + off) == 0);
     if zeroed && get(&vm, a + bs) == u64::MAX {
@@ -362,8 +369,8 @@ fn exec_huge_rewrite() -> i64 {
         }
         for (i, &o) in offs.iter().enumerate() {
             // SAFETY: the code written there
-            if unsafe { call(a + o) } != (10 * (round + 1) + i as u8) as i64 {
-                return 113 + round as i64;
+            if unsafe { call(a + o) } != i64::from(10 * (round + 1) + i as u8) {
+                return 113 + i64::from(round);
             }
         }
     }

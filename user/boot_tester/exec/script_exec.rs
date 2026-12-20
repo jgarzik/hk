@@ -83,7 +83,7 @@ fn exec() {
     verdict_detail(
         b"SCRIPT_EXEC",
         st == 0 && output(&mut b) == b"/scr_a x",
-        st as i64,
+        i64::from(st),
     );
 }
 
@@ -94,7 +94,7 @@ fn arg_spaces() {
     verdict_detail(
         b"SCRIPT_ARG_SPACES",
         st == 0 && output(&mut b) == b"a  b /scr_b x\n",
-        st as i64,
+        i64::from(st),
     );
 }
 
@@ -115,7 +115,7 @@ fn nested() {
     verdict_detail(
         b"SCRIPT_NESTED",
         ok5 && ok6,
-        if ok5 { six as i64 } else { five as i64 },
+        if ok5 { i64::from(six) } else { i64::from(five) },
     );
 }
 
@@ -127,7 +127,7 @@ fn bad() {
     verdict_detail(
         b"SCRIPT_BAD",
         missing == 0x80 | ENOENT as i32 && empty == 0x80 | ENOEXEC as i32,
-        (missing << 8 | empty) as i64,
+        i64::from(missing << 8 | empty),
     );
 }
 
@@ -164,6 +164,6 @@ fn by_fd() {
     verdict_detail(
         b"SCRIPT_FD",
         ok && cst == 0x80 | ENOENT as i32,
-        if ok { cst as i64 } else { st as i64 },
+        if ok { i64::from(cst) } else { i64::from(st) },
     );
 }

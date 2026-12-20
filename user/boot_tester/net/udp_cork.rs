@@ -80,12 +80,12 @@ fn test_cork() {
     let (a, _) = udp_lo();
     let (b, pb) = udp_lo();
     t.eq(b"cork", setint(a, UDP_CORK, 1), 0);
-    t.eq(b"get", getint(a, UDP_CORK).1 as i64, 1);
+    t.eq(b"get", i64::from(getint(a, UDP_CORK).1), 1);
     t.eq(b"send 1", send_to(a, b"12", LO, pb, 0), 2);
     t.eq(b"send 2", send_to(a, b"34", LO, pb, 0), 2);
     t.ok(b"held", quiet(b), 0);
     t.eq(b"uncork", setint(a, UDP_CORK, 0), 0);
-    t.eq(b"get off", getint(a, UDP_CORK).1 as i64, 0);
+    t.eq(b"get off", i64::from(getint(a, UDP_CORK).1), 0);
     let mut buf = [0u8; 16];
     let n = recv_wait(b, &mut buf);
     t.ok(b"flushed", n == 4 && &buf[..4] == b"1234", n);
@@ -128,7 +128,7 @@ fn test_cork_efault() {
     t.eq(b"first", send_to(a, b"ab", LO, pb, MSG_MORE), 2);
     let bad = {
         // SAFETY: nothing is mapped there
-        let buf = unsafe { Span::new(1 as *mut u8, 4) };
+        let buf = unsafe { Span::new(core::ptr::without_provenance_mut(1), 4) };
         hk_syscall::sys_send(a, buf, MSG_MORE)
     };
     t.eq(b"bad buffer", bad, EFAULT);
@@ -176,7 +176,7 @@ fn test_segment() {
     let (a, _) = udp_lo();
     let (b, pb) = udp_lo();
     t.eq(b"set", setint(a, UDP_SEGMENT, 100), 0);
-    t.eq(b"get", getint(a, UDP_SEGMENT).1 as i64, 100);
+    t.eq(b"get", i64::from(getint(a, UDP_SEGMENT).1), 100);
     let mut data = [0u8; 250];
     for (i, x) in data.iter_mut().enumerate() {
         *x = i as u8;
@@ -275,13 +275,13 @@ fn test_sol_opts() {
     let mut t = T::new(b"UDP_SOL_OPTS");
     let s = udp();
     t.eq(b"encap l2tp", setint(s, UDP_ENCAP, 3), 0);
-    t.eq(b"encap get", getint(s, UDP_ENCAP).1 as i64, 3);
+    t.eq(b"encap get", i64::from(getint(s, UDP_ENCAP).1), 3);
     t.eq(b"encap bad", setint(s, UDP_ENCAP, 99), ENOPROTOOPT);
     t.eq(b"encap off", setint(s, UDP_ENCAP, 0), 0);
     for opt in [UDP_NO_CHECK6_TX, UDP_NO_CHECK6_RX, UDP_GRO] {
-        t.eq(b"default", getint(s, opt).1 as i64, 0);
+        t.eq(b"default", i64::from(getint(s, opt).1), 0);
         t.eq(b"set", setint(s, opt, 5), 0);
-        t.eq(b"bool", getint(s, opt).1 as i64, 1);
+        t.eq(b"bool", i64::from(getint(s, opt).1), 1);
     }
     t.eq(b"unknown", setint(s, no_opt(SOL_UDP, 999), 1), ENOPROTOOPT);
     close(s);

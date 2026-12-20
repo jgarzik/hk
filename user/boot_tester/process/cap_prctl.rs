@@ -41,19 +41,19 @@ const SUID: &CStr = c"/tmp/bt2_cap/suid";
 
 pub fn run_tests() {
     let r = in_child(test_capbset);
-    verdict_detail(b"CAPBSET_READ_DROP", r == 0, r as i64);
+    verdict_detail(b"CAPBSET_READ_DROP", r == 0, i64::from(r));
     let r = in_child(test_securebits_locking);
-    verdict_detail(b"SECUREBITS_LOCKING", r == 0, r as i64);
+    verdict_detail(b"SECUREBITS_LOCKING", r == 0, i64::from(r));
     let r = in_child(test_securebits_noroot);
-    verdict_detail(b"SECUREBITS_NOROOT", r == 0, r as i64);
+    verdict_detail(b"SECUREBITS_NOROOT", r == 0, i64::from(r));
     let r = in_child(test_securebits_no_setuid_fixup);
-    verdict_detail(b"SECUREBITS_NO_SETUID_FIXUP", r == 0, r as i64);
+    verdict_detail(b"SECUREBITS_NO_SETUID_FIXUP", r == 0, i64::from(r));
     let r = in_child(test_keepcaps_fork_exec);
-    verdict_detail(b"KEEPCAPS_FORK_EXEC", r == 0, r as i64);
+    verdict_detail(b"KEEPCAPS_FORK_EXEC", r == 0, i64::from(r));
     let r = in_child(test_cap_ambient);
-    verdict_detail(b"CAP_AMBIENT_LIFECYCLE", r == 0, r as i64);
+    verdict_detail(b"CAP_AMBIENT_LIFECYCLE", r == 0, i64::from(r));
     let r = in_child(test_capset_rules);
-    verdict_detail(b"CAPSET_INHERITABLE_RULES", r == 0, r as i64);
+    verdict_detail(b"CAPSET_INHERITABLE_RULES", r == 0, i64::from(r));
 }
 
 fn in_child(f: fn() -> i32) -> i32 {
@@ -69,11 +69,7 @@ fn wait_exit(pid: i64) -> i32 {
     if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid {
         return -1;
     }
-    if st & 0x7f == 0 {
-        ((st >> 8) & 0xff) as i32
-    } else {
-        -1
-    }
+    if st & 0x7f == 0 { (st >> 8) & 0xff } else { -1 }
 }
 
 fn exec_bt2(path: &CStr, mode: &CStr) -> ! {
@@ -96,7 +92,7 @@ fn set_caps(data: &[CapUserData; 2]) -> i64 {
         version: _LINUX_CAPABILITY_VERSION_3,
         pid: 0,
     };
-    sys_capset(&hdr, &data)
+    sys_capset(&hdr, data)
 }
 
 fn make_suid_copy() -> bool {
@@ -165,7 +161,8 @@ fn test_capbset() -> i32 {
             return 11;
         }
         // Unprivileged child cannot drop another cap from bset
-        let sub = in_child(|| {
+
+        in_child(|| {
             if sys_setresgid(1000, 1000, 1000) != 0 || sys_setresuid(1000, 1000, 1000) != 0 {
                 return 20;
             }
@@ -176,8 +173,7 @@ fn test_capbset() -> i32 {
                 return 22;
             }
             exec_bt2(SUID, c"capbsetdrop");
-        });
-        sub
+        })
     });
     cleanup_suid();
     rc

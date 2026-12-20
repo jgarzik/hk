@@ -183,7 +183,7 @@ fn child_numbers() -> i32 {
 fn set_tid() -> i32 {
     let mut tids: [i32; 3] = [1, 0, 0];
     let args = CloneArgs::new(CLONE_NEWPID, SIGCHLD);
-    let size = core::mem::size_of::<CloneArgs>();
+    let size = core::mem::size_of::<CloneArgs<'_>>();
     // An outer number nothing holds (skip ones in use)
     let mut p = EEXIST;
     let mut n = 23000 + (sys_getpid() as i32 % 1000);
@@ -476,7 +476,7 @@ fn init_retry() -> i32 {
         return 1;
     }
     let args = CloneArgs::new(CLONE_PIDFD, SIGCHLD);
-    let r = sys_clone3(&args, core::mem::size_of::<CloneArgs>());
+    let r = sys_clone3(&args, core::mem::size_of::<CloneArgs<'_>>());
     if r == 0 {
         sys_exit(0);
     }

@@ -54,7 +54,7 @@ fn reaped_child() -> i64 {
         let ok = sys_unshare(CLONE_NEWNS) == 0
             && remount(c"/", MS_REC | MS_PRIVATE) == 0
             && tmpfs(DIR) == 0;
-        sys_write(ready[1] as u64, &[ok as u8]);
+        sys_write(ready[1] as u64, &[u8::from(ok)]);
         let mut b = [0u8; 1];
         sys_read(go[0] as u64, &mut b);
         sys_exit(0);

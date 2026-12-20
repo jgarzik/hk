@@ -391,10 +391,10 @@ pub fn run_tests() {
     if let Err((why, v)) = verify_rw_flush() {
         return fail_why(N, why, v);
     }
-    if !host_mode() {
-        if let Err((why, v)) = verify_module_lifecycle() {
-            return fail_why(N, why, v);
-        }
+    if !host_mode()
+        && let Err((why, v)) = verify_module_lifecycle()
+    {
+        return fail_why(N, why, v);
     }
 
     pass(N);

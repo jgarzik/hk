@@ -21,7 +21,7 @@ fn make_path(prefix: &CStr, suffix: &[u8]) -> Path {
     let joined =
         pre.is_empty() || pre.ends_with(b"/") || suffix.is_empty() || suffix.starts_with(b"/");
     let sep: &[u8] = if joined { b"" } else { b"/" };
-    Path::new().add(pre).add(sep).add(suffix)
+    Path::new().with(pre).with(sep).with(suffix)
 }
 
 /// getdents64 resume/rewind/seekdir/unlink-walk on 40 entries
@@ -158,7 +158,7 @@ fn test_write_limits(prefix: &CStr, fs_name: &[u8]) {
         let mut st = 0i32;
         hk_syscall::sys_wait4(pid, Some(&mut st), 0, None);
         if st & 0x7f != SIGXFSZ {
-            return 10 + ((st >> 8) & 0xff) as i64;
+            return 10 + i64::from((st >> 8) & 0xff);
         }
         // Growing past both RLIMIT_FSIZE and s_maxbytes: the rlimit is
         // checked first, so SIGXFSZ (Linux inode_newsize_ok)
@@ -175,7 +175,7 @@ fn test_write_limits(prefix: &CStr, fs_name: &[u8]) {
         let mut st = 0i32;
         hk_syscall::sys_wait4(pid, Some(&mut st), 0, None);
         if st & 0x7f != SIGXFSZ {
-            return 30 + ((st >> 8) & 0xff) as i64;
+            return 30 + i64::from((st >> 8) & 0xff);
         }
         0
     })();

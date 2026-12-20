@@ -155,7 +155,7 @@ fn stat(p: &CStr) -> Result<Stat, i64> {
 
 /// /proc/<n><rest>
 fn proc_path(n: i64, rest: &[u8]) -> Path {
-    Path::new().add(b"/proc/").add(n).add(rest)
+    Path::new().with(b"/proc/").with(n).with(rest)
 }
 
 /// A child that waits until its stdin pipe closes or it is killed
@@ -224,8 +224,8 @@ fn fd_closed() -> R {
     let fd = sys_open(c"/proc/self/status", O_RDONLY, 0);
     check(b"open", fd >= 0, fd)?;
     let me = hk_syscall::sys_getpid();
-    let link = proc_path(me, b"/fd/").add(fd);
-    let info = proc_path(me, b"/fdinfo/").add(fd);
+    let link = proc_path(me, b"/fd/").with(fd);
+    let info = proc_path(me, b"/fdinfo/").with(fd);
     let open = stat(&link).is_ok() && stat(&info).is_ok();
     sys_close(fd as u64);
     check(b"open entries", open, -1)?;
@@ -258,10 +258,10 @@ fn owner_refresh() -> R {
     let mut b = [0u8; 1];
     let env = proc_path(pid, b"/environ");
     sys_read(done[0] as u64, &mut b);
-    let before = stat(&env).map_or(-1, |s| s.st_uid as i64);
+    let before = stat(&env).map_or(-1, |s| i64::from(s.st_uid));
     sys_write(go[1] as u64, b"g");
     sys_read(done[0] as u64, &mut b);
-    let after = stat(&env).map_or(-1, |s| s.st_uid as i64);
+    let after = stat(&env).map_or(-1, |s| i64::from(s.st_uid));
     sys_write(go[1] as u64, b"g");
     let mut ws = 0i32;
     sys_wait4(pid, Some(&mut ws), 0, None);
@@ -301,7 +301,7 @@ fn nr_dentry() -> i64 {
         .iter()
         .take_while(|c| c.is_ascii_digit())
     {
-        v = v * 10 + (c - b'0') as i64;
+        v = v * 10 + i64::from(c - b'0');
     }
     v
 }
@@ -320,7 +320,7 @@ fn drop_dentries() -> R {
         *f = sys_open(c"/proc/self/status", O_RDONLY, 0);
     }
     for &f in &fds {
-        let _ = stat(&proc_path(me, b"/fd/").add(f));
+        let _ = stat(&proc_path(me, b"/fd/").with(f));
     }
     let before = nr_dentry();
     // Until they go: drop_caches is best effort. A pass may only clear
@@ -383,7 +383,7 @@ fn umount_freed() -> R {
         *f = sys_open(c"/tmp/dlk/self/status", O_RDONLY, 0);
     }
     for &f in &fds {
-        let p: Path = Path::new().add(b"/tmp/dlk/self/fd/").add(f);
+        let p: Path = Path::new().with(b"/tmp/dlk/self/fd/").with(f);
         let _ = stat(&p);
     }
     for &f in &fds {

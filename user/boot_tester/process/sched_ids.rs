@@ -70,7 +70,7 @@ pub fn run_tests() {
         if bits & (1 << i) == 0 && bits & 0x80 == 0 {
             println(b":OK");
         } else {
-            fail_num(b":FAIL status ", st as i64);
+            fail_num(b":FAIL status ", i64::from(st));
         }
     }
 }

@@ -118,7 +118,7 @@ pub fn run_tests() {
     let mut t = T::new(b"NET_ETHTOOL");
     let fd = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
     if fd < 0 {
-        t.ok(b"socket", false, fd as i64);
+        t.ok(b"socket", false, i64::from(fd));
         t.done();
         return;
     }
@@ -217,10 +217,10 @@ pub fn run_tests() {
         let neg = ks_probe[15] as i8;
         t.ok(
             b"eth_glinksettings_probe",
-            r1 == 0 && neg < 0 && neg >= -16,
-            neg as i64,
+            r1 == 0 && (-16..0).contains(&neg),
+            i64::from(neg),
         );
-        if r1 == 0 && neg < 0 && neg >= -16 {
+        if r1 == 0 && (-16..0).contains(&neg) {
             let nwords = (-neg) as usize;
             let mut ks_full = [0u8; 48 + 3 * 16 * 4];
             ks_full[0..4].copy_from_slice(&ETHTOOL_GLINKSETTINGS.to_ne_bytes());
@@ -250,7 +250,7 @@ pub fn run_tests() {
         t.ok(
             b"eth_sset_features",
             r == 0 && (out_mask & (1u64 << ETH_SS_FEATURES)) != 0 && nfeat > 0,
-            nfeat as i64,
+            i64::from(nfeat),
         );
 
         let mut gf = [0u8; 8 + 16];
@@ -289,7 +289,7 @@ pub fn run_tests() {
     t.ok(
         b"siocgiftxqlen_verify",
         r == 0 && new_q == 512,
-        new_q as i64,
+        i64::from(new_q),
     );
 
     // Negative txqlen -> EINVAL

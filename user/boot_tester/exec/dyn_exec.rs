@@ -60,7 +60,7 @@ fn report(name: &[u8], ok: bool, status: i32, out: &[u8]) {
         println(b":OK");
         return;
     }
-    fail_num(b":FAIL status=", status as i64);
+    fail_num(b":FAIL status=", i64::from(status));
     print(b"  output: ");
     println(out);
 }

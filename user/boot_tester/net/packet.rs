@@ -119,7 +119,7 @@ impl Sll {
 }
 
 pub fn psock(ty: i32, proto: u16) -> i32 {
-    sys_socket(AF_PACKET, ty, proto.to_be() as i32) as i32
+    sys_socket(AF_PACKET, ty, i32::from(proto.to_be())) as i32
 }
 
 pub fn pbind(fd: i32, proto: u16, ifindex: i32) -> i64 {
@@ -235,7 +235,7 @@ fn test_netdev_down() {
             b"unshare(CLONE_NEWNET) not permitted",
         );
     } else {
-        fail_num(b"PACKET_NETDEV_DOWN_NETNS:FAIL status=", st as i64);
+        fail_num(b"PACKET_NETDEV_DOWN_NETNS:FAIL status=", i64::from(st));
     }
 }
 
@@ -248,11 +248,11 @@ fn netdev_down(lo: i32) {
     let idle = bound(SOCK_RAW, 0, lo);
     t.eq(b"down", set_lo(false), 0);
     let (_, rev) = poll1(fd, 1, 0);
-    t.ok(b"POLLERR", rev & hk_syscall::POLLERR != 0, rev as i64);
+    t.ok(b"POLLERR", rev & hk_syscall::POLLERR != 0, i64::from(rev));
     let mut buf = [0u8; 128];
     t.eq(b"recv", recv(fd, &mut buf, MSG_DONTWAIT), ENETDOWN);
     t.eq(b"recv again", recv(fd, &mut buf, MSG_DONTWAIT), EAGAIN);
-    t.eq(b"no protocol", getint(idle, SO_ERROR).1 as i64, 0);
+    t.eq(b"no protocol", i64::from(getint(idle, SO_ERROR).1), 0);
     t.eq(b"up", set_lo(true), 0);
     let tx = psock(SOCK_RAW, 0);
     let mut f = [0u8; 64];
@@ -274,7 +274,7 @@ fn netdev_down(lo: i32) {
     t.eq(b"blocked recv", recv(fd, &mut buf, 0), ENETDOWN);
     let mut st = 0;
     sys_wait4(pid, Some(&mut st), 0, None);
-    t.eq(b"downer", st as i64, 0);
+    t.eq(b"downer", i64::from(st), 0);
     close(tx);
     close(idle);
     close(fd);
@@ -286,18 +286,18 @@ fn test_create() {
     let mut t = T::new(b"PACKET_CREATE");
     t.eq(
         b"stream",
-        psock(SOCK_STREAM, ETH_P_ALL) as i64,
+        i64::from(psock(SOCK_STREAM, ETH_P_ALL)),
         ESOCKTNOSUPPORT,
     );
     for ty in [SOCK_RAW, SOCK_DGRAM] {
         let fd = psock(ty, ETH_P_ALL);
-        t.ok(b"create", fd >= 0, fd as i64);
+        t.ok(b"create", fd >= 0, i64::from(fd));
         t.eq(
             b"SO_DOMAIN",
-            getint(fd, SO_DOMAIN).1 as i64,
-            AF_PACKET as i64,
+            i64::from(getint(fd, SO_DOMAIN).1),
+            i64::from(AF_PACKET),
         );
-        t.eq(b"SO_TYPE", getint(fd, SO_TYPE).1 as i64, ty as i64);
+        t.eq(b"SO_TYPE", i64::from(getint(fd, SO_TYPE).1), i64::from(ty));
         close(fd);
     }
     let pid = sys_fork();
@@ -305,7 +305,7 @@ fn test_create() {
         if sys_setresuid(65534, 65534, 65534) != 0 {
             sys_exit(90);
         }
-        sys_exit(if psock(SOCK_RAW, ETH_P_ALL) as i64 == EPERM {
+        sys_exit(if i64::from(psock(SOCK_RAW, ETH_P_ALL)) == EPERM {
             0
         } else {
             1
@@ -313,7 +313,7 @@ fn test_create() {
     }
     let mut st = 0;
     sys_wait4(pid, Some(&mut st), 0, None);
-    t.eq(b"unprivileged", st as i64, 0);
+    t.eq(b"unprivileged", i64::from(st), 0);
     t.done();
 }
 
@@ -324,16 +324,20 @@ fn test_name(lo: i32) {
     let fd = psock(SOCK_RAW, ETH_P_ALL);
     let (r, len, a) = sockname(fd);
     t.eq(b"getsockname", r, 0);
-    t.eq(b"unbound len", len as i64, 12);
-    t.eq(b"protocol", a.protocol as i64, ETH_P_ALL as i64);
-    t.eq(b"ifindex", a.ifindex as i64, 0);
+    t.eq(b"unbound len", i64::from(len), 12);
+    t.eq(b"protocol", i64::from(a.protocol), i64::from(ETH_P_ALL));
+    t.eq(b"ifindex", i64::from(a.ifindex), 0);
     t.eq(b"bind lo", pbind(fd, 0, lo), 0);
     let (_, len, a) = sockname(fd);
-    t.eq(b"bound len", len as i64, 18);
-    t.eq(b"kept protocol", a.protocol as i64, ETH_P_ALL as i64);
-    t.eq(b"bound ifindex", a.ifindex as i64, lo as i64);
-    t.eq(b"hatype", a.hatype as i64, ARPHRD_LOOPBACK as i64);
-    t.eq(b"halen", a.halen as i64, 6);
+    t.eq(b"bound len", i64::from(len), 18);
+    t.eq(
+        b"kept protocol",
+        i64::from(a.protocol),
+        i64::from(ETH_P_ALL),
+    );
+    t.eq(b"bound ifindex", i64::from(a.ifindex), i64::from(lo));
+    t.eq(b"hatype", i64::from(a.hatype), i64::from(ARPHRD_LOOPBACK));
+    t.eq(b"halen", i64::from(a.halen), 6);
     let mut b = [0u8; 20];
     let mut l = 20u32;
     t.eq(
@@ -392,12 +396,20 @@ fn test_lo_all(lo: i32) {
     };
     match find(fd, &mut buf, 3000, &is_ours) {
         Some((n, a)) => {
-            t.eq(b"first outgoing", a.pkttype as i64, PACKET_OUTGOING as i64);
+            t.eq(
+                b"first outgoing",
+                i64::from(a.pkttype),
+                i64::from(PACKET_OUTGOING),
+            );
             t.eq(b"len", n as i64, 47);
-            t.eq(b"sll_protocol", a.protocol as i64, ETH_P_IP as i64);
-            t.eq(b"sll_ifindex", a.ifindex as i64, lo as i64);
-            t.eq(b"sll_hatype", a.hatype as i64, ARPHRD_LOOPBACK as i64);
-            t.eq(b"sll_halen", a.halen as i64, 6);
+            t.eq(b"sll_protocol", i64::from(a.protocol), i64::from(ETH_P_IP));
+            t.eq(b"sll_ifindex", i64::from(a.ifindex), i64::from(lo));
+            t.eq(
+                b"sll_hatype",
+                i64::from(a.hatype),
+                i64::from(ARPHRD_LOOPBACK),
+            );
+            t.eq(b"sll_halen", i64::from(a.halen), 6);
         }
         None => {
             t.ok(b"outgoing copy", false, 0);
@@ -405,7 +417,7 @@ fn test_lo_all(lo: i32) {
     }
     match find(fd, &mut buf, 3000, &is_ours) {
         Some((_, a)) => {
-            t.eq(b"then host", a.pkttype as i64, PACKET_HOST as i64);
+            t.eq(b"then host", i64::from(a.pkttype), i64::from(PACKET_HOST));
         }
         None => {
             t.ok(b"incoming copy", false, 0);
@@ -428,8 +440,8 @@ fn test_lo_dgram(lo: i32) {
     match find(fd, &mut buf, 3000, &is_ours) {
         Some((n, a)) => {
             t.eq(b"len", n as i64, 33);
-            t.eq(b"pkttype", a.pkttype as i64, PACKET_HOST as i64);
-            t.eq(b"protocol", a.protocol as i64, ETH_P_IP as i64);
+            t.eq(b"pkttype", i64::from(a.pkttype), i64::from(PACKET_HOST));
+            t.eq(b"protocol", i64::from(a.protocol), i64::from(ETH_P_IP));
             t.ok(b"payload", &buf[28..33] == b"dgram", 0);
         }
         None => {
@@ -467,8 +479,12 @@ fn test_send(lo: i32) {
     match find(rx, &mut buf, 3000, &tagged(0x51)) {
         Some((n, a)) => {
             t.eq(b"raw len", n as i64, 60);
-            t.eq(b"raw pkttype", a.pkttype as i64, PACKET_HOST as i64);
-            t.eq(b"raw protocol", a.protocol as i64, ETH_P_TEST as i64);
+            t.eq(b"raw pkttype", i64::from(a.pkttype), i64::from(PACKET_HOST));
+            t.eq(
+                b"raw protocol",
+                i64::from(a.protocol),
+                i64::from(ETH_P_TEST),
+            );
         }
         None => {
             t.ok(b"raw frame", false, 0);
@@ -477,14 +493,14 @@ fn test_send(lo: i32) {
     let seen = find(all, &mut buf, 3000, &tagged(0x51)).map(|(_, a)| a.pkttype);
     t.eq(
         b"other socket outgoing",
-        seen.unwrap_or(99) as i64,
-        PACKET_OUTGOING as i64,
+        i64::from(seen.unwrap_or(99)),
+        i64::from(PACKET_OUTGOING),
     );
     let own = find(tx, &mut buf, 1000, &tagged(0x51)).map(|(_, a)| a.pkttype);
     t.eq(
         b"sender sees incoming only",
-        own.unwrap_or(99) as i64,
-        PACKET_HOST as i64,
+        i64::from(own.unwrap_or(99)),
+        i64::from(PACKET_HOST),
     );
 
     let d = psock(SOCK_DGRAM, 0);
@@ -498,10 +514,10 @@ fn test_send(lo: i32) {
             t.ok(
                 b"dest from sll_addr",
                 buf[..6] == [2, 0, 0, 0, 0, 1],
-                buf[0] as i64,
+                i64::from(buf[0]),
             );
-            t.ok(b"lo zero source", buf[6..12] == [0; 6], buf[6] as i64);
-            t.eq(b"not for lo", a.pkttype as i64, 3);
+            t.ok(b"lo zero source", buf[6..12] == [0; 6], i64::from(buf[6]));
+            t.eq(b"not for lo", i64::from(a.pkttype), 3);
         }
         None => {
             t.ok(b"dgram frame", false, 0);
@@ -534,7 +550,7 @@ fn test_trunc(lo: i32) {
     let mut ctl = [0u8; 8];
     let (n, flags, _) = recv_msg(rx, &mut small, &mut ctl, 0);
     t.eq(b"truncated", n, 16);
-    t.ok(b"MSG_TRUNC flag", flags & MSG_TRUNC != 0, flags as i64);
+    t.ok(b"MSG_TRUNC flag", flags & MSG_TRUNC != 0, i64::from(flags));
     poll1(rx, 1, 3000);
     t.eq(
         b"real length",
@@ -561,7 +577,7 @@ fn test_peek(lo: i32) {
     t.ok(
         b"peek short",
         n == 16 && flags & MSG_TRUNC != 0,
-        flags as i64,
+        i64::from(flags),
     );
     let mut buf = [0u8; 128];
     let n = recv(rx, &mut buf, MSG_PEEK | MSG_DONTWAIT);
@@ -597,13 +613,13 @@ fn test_rcvbuf(lo: i32) {
     let mut len = 8u32;
     let r = sys_getsockopt(rx, PACKET_STATISTICS, &mut st, &mut len);
     t.eq(b"PACKET_STATISTICS", r, 0);
-    t.eq(b"stats len", len as i64, 8);
+    t.eq(b"stats len", i64::from(len), 8);
     t.ok(b"some queued", got >= 1, got);
     t.ok(b"bounded", got < N, got);
-    t.eq(b"drops", st[1] as i64, N - got);
-    t.eq(b"packets", st[0] as i64, N);
+    t.eq(b"drops", i64::from(st[1]), N - got);
+    t.eq(b"packets", i64::from(st[0]), N);
     let r = sys_getsockopt(rx, PACKET_STATISTICS, &mut st, &mut len);
-    t.ok(b"reset", r == 0 && st == [0, 0], st[0] as i64);
+    t.ok(b"reset", r == 0 && st == [0, 0], i64::from(st[0]));
     close(tx);
     close(rx);
     t.done();
@@ -653,9 +669,9 @@ fn test_filter(lo: i32) {
     match cmsg_find(&ctl, clen, SOL_PACKET, PACKET_AUXDATA.name()) {
         Some(aux) if aux.len() >= 12 => {
             let w = |o: usize| u32::from_ne_bytes([aux[o], aux[o + 1], aux[o + 2], aux[o + 3]]);
-            t.eq(b"tp_len", w(4) as i64, 60);
-            t.eq(b"tp_snaplen", w(8) as i64, 20);
-            t.ok(b"TP_STATUS_USER", w(0) & 1 != 0, w(0) as i64);
+            t.eq(b"tp_len", i64::from(w(4)), 60);
+            t.eq(b"tp_snaplen", i64::from(w(8)), 20);
+            t.ok(b"TP_STATUS_USER", w(0) & 1 != 0, i64::from(w(0)));
         }
         _ => {
             t.ok(b"auxdata cmsg", false, clen as i64);
@@ -669,7 +685,7 @@ fn test_filter(lo: i32) {
     t.eq(b"lock", setint(rx, SO_LOCK_FILTER, 1), 0);
     t.eq(b"locked attach", sys_attach_filter(rx, &p), EPERM);
     t.eq(b"unlock", setint(rx, SO_LOCK_FILTER, 0), EPERM);
-    t.eq(b"lock get", getint(rx, SO_LOCK_FILTER).1 as i64, 1);
+    t.eq(b"lock get", i64::from(getint(rx, SO_LOCK_FILTER).1), 1);
     close(tx);
     close(rx);
     t.done();
@@ -751,7 +767,7 @@ fn test_opts(lo: i32) {
         setint(fd, no_opt(SOL_PACKET, 999), 1),
         ENOPROTOOPT,
     );
-    t.eq(b"auxdata get", getint(fd, PACKET_AUXDATA).1 as i64, 0);
+    t.eq(b"auxdata get", i64::from(getint(fd, PACKET_AUXDATA).1), 0);
     close(fd);
     t.done();
 }
@@ -848,7 +864,7 @@ fn discover(out: &mut [u8; 300], mac: &[u8], xid: u32) {
     ]);
     let mut s: u32 = 0;
     for c in ip.chunks(2) {
-        s += u16::from_be_bytes([c[0], c[1]]) as u32;
+        s += u32::from(u16::from_be_bytes([c[0], c[1]]));
     }
     while s >> 16 != 0 {
         s = (s & 0xffff) + (s >> 16);
@@ -878,7 +894,7 @@ fn test_dhcp(eth: i32) {
     t.eq(b"udhcpc filter", sys_attach_filter(rx, &p), 0);
     let all = bound(SOCK_RAW, ETH_P_ALL, eth);
     let (_, _, me) = sockname(rx);
-    t.eq(b"ether", me.hatype as i64, ARPHRD_ETHER as i64);
+    t.eq(b"ether", i64::from(me.hatype), i64::from(ARPHRD_ETHER));
     let xid = 0x4b48_0000 | (now_ms() as u32 & 0xffff);
     let mut pkt = [0u8; 300];
     discover(&mut pkt, &me.addr, xid);
@@ -905,14 +921,14 @@ fn test_dhcp(eth: i32) {
     });
     match offer {
         Some((_, a)) => {
-            t.ok(b"yiaddr", buf[44..48] == [10, 0, 2, 15], buf[47] as i64);
+            t.ok(b"yiaddr", buf[44..48] == [10, 0, 2, 15], i64::from(buf[47]));
             t.ok(
                 b"pkttype",
                 a.pkttype == PACKET_HOST || a.pkttype == PACKET_BROADCAST,
-                a.pkttype as i64,
+                i64::from(a.pkttype),
             );
-            t.eq(b"protocol", a.protocol as i64, ETH_P_IP as i64);
-            t.eq(b"halen", a.halen as i64, 6);
+            t.eq(b"protocol", i64::from(a.protocol), i64::from(ETH_P_IP));
+            t.eq(b"halen", i64::from(a.halen), 6);
             t.ok(b"server mac", a.addr[..6] != [0; 6], 0);
         }
         None => {
@@ -947,13 +963,13 @@ fn test_tx_protocol(lo: i32) {
     );
     t.eq(
         b"outgoing protocol",
-        out.map_or(0, |(_, a)| a.protocol) as i64,
-        ETH_P_TEST as i64,
+        i64::from(out.map_or(0, |(_, a)| a.protocol)),
+        i64::from(ETH_P_TEST),
     );
     let inc = find(all, &mut buf, 3000, &ours);
     t.eq(
         b"incoming protocol",
-        inc.map_or(0, |(_, a)| a.protocol) as i64,
+        i64::from(inc.map_or(0, |(_, a)| a.protocol)),
         0x88b6,
     );
     let any = psock(SOCK_RAW, 0);
@@ -963,8 +979,8 @@ fn test_tx_protocol(lo: i32) {
     let out = find(all, &mut buf, 3000, &mine);
     t.eq(
         b"ETH_P_ALL: the frame's",
-        out.map_or(0, |(_, a)| a.protocol) as i64,
-        ETH_P_TEST as i64,
+        i64::from(out.map_or(0, |(_, a)| a.protocol)),
+        i64::from(ETH_P_TEST),
     );
     close(any);
     close(tx);

@@ -79,7 +79,7 @@ fn test_cork() {
     t.eq(b"last", send_to(a, b"cde", LO, 0, 0), 3);
     let mut buf = [0u8; 64];
     t.eq(b"one packet", recv_wait(b, &mut buf, 2000).0, 25);
-    t.ok(b"data", &buf[20..25] == b"abcde", buf[20] as i64);
+    t.ok(b"data", &buf[20..25] == b"abcde", i64::from(buf[20]));
     t.eq(b"alone", poll1(b, 1, 50).0, 0);
     close(a);
     close(b);
@@ -129,7 +129,7 @@ fn raw(proto: i32) -> i32 {
 pub fn csum(d: &[u8]) -> u16 {
     let mut s: u32 = 0;
     for c in d.chunks(2) {
-        s += u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]) as u32;
+        s += u32::from(u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]));
     }
     while s >> 16 != 0 {
         s = (s & 0xffff) + (s >> 16);
@@ -151,15 +151,19 @@ fn iphdr(out: &mut [u8], proto: u8, id: u16, fo: u16) {
 /// without CAP_NET_RAW; the "port" is the protocol
 fn test_create() {
     let mut t = T::new(b"RAW_CREATE");
-    t.eq(b"proto 0", raw(0) as i64, EPROTONOSUPPORT);
-    t.eq(b"proto 300", raw(300) as i64, EINVAL);
+    t.eq(b"proto 0", i64::from(raw(0)), EPROTONOSUPPORT);
+    t.eq(b"proto 300", i64::from(raw(300)), EINVAL);
     let fd = raw(IPPROTO_ICMP);
-    t.ok(b"icmp", fd >= 0, fd as i64);
-    t.eq(b"port", port(fd) as i64, IPPROTO_ICMP as i64);
-    t.eq(b"hdrincl off", getint(fd, IP_HDRINCL).1 as i64, 0);
+    t.ok(b"icmp", fd >= 0, i64::from(fd));
+    t.eq(b"port", i64::from(port(fd)), i64::from(IPPROTO_ICMP));
+    t.eq(b"hdrincl off", i64::from(getint(fd, IP_HDRINCL).1), 0);
     close(fd);
     let r = raw(IPPROTO_RAW);
-    t.eq(b"IPPROTO_RAW hdrincl", getint(r, IP_HDRINCL).1 as i64, 1);
+    t.eq(
+        b"IPPROTO_RAW hdrincl",
+        i64::from(getint(r, IP_HDRINCL).1),
+        1,
+    );
     close(r);
     let u = udp();
     t.eq(b"udp hdrincl", setint(u, IP_HDRINCL, 1), ENOPROTOOPT);
@@ -169,7 +173,7 @@ fn test_create() {
         if sys_setresuid(65534, 65534, 65534) != 0 {
             sys_exit(90);
         }
-        sys_exit(if raw(IPPROTO_ICMP) as i64 == EPERM {
+        sys_exit(if i64::from(raw(IPPROTO_ICMP)) == EPERM {
             0
         } else {
             1
@@ -177,7 +181,7 @@ fn test_create() {
     }
     let mut st = 0;
     sys_wait4(pid, Some(&mut st), 0, None);
-    t.eq(b"unprivileged", st as i64, 0);
+    t.eq(b"unprivileged", i64::from(st), 0);
     t.done();
 }
 
@@ -232,7 +236,7 @@ fn test_icmp_filter() {
     let mut got: u32 = 0;
     let mut len = 4u32;
     let r = sys_getsockopt(fd, ICMP_FILTER, &mut got, &mut len);
-    t.ok(b"get", r == 0 && got == mask && len == 4, got as i64);
+    t.ok(b"get", r == 0 && got == mask && len == 4, i64::from(got));
     t.eq(b"unknown", setint(fd, no_opt(SOL_RAW, 2), 0), ENOPROTOOPT);
     let mut req = [0u8; 32];
     let n = echo_req(&mut req, 0x5252);
@@ -240,7 +244,7 @@ fn test_icmp_filter() {
     let mut buf = [0u8; 256];
     let (r, _) = recv_wait(fd, &mut buf, 1000);
     let ihl = ((buf[0] & 0xf) * 4) as usize;
-    t.ok(b"only reply", r > 0 && buf[ihl] == 0, buf[ihl] as i64);
+    t.ok(b"only reply", r > 0 && buf[ihl] == 0, i64::from(buf[ihl]));
     let u = raw(IPPROTO_UDP);
     t.eq(b"non-icmp", setint(u, ICMP_FILTER, 0), EOPNOTSUPP);
     close(u);
@@ -424,7 +428,7 @@ fn frag_expire() {
     let ok = Nl::open().map(|mut nl| addr(&mut nl, true, 1, [10, 9, 9, 1], 24, NLM_F_CREATE));
     t.eq(b"address", i64::from(ok.unwrap_or(-1)), 0);
     // AF_PACKET, SOCK_DGRAM, ETH_P_IP: frames from the IP header on
-    let ps = sys_socket(17, 2, 0x0800u16.to_be() as i32) as i32;
+    let ps = sys_socket(17, 2, i32::from(0x0800u16.to_be())) as i32;
     t.ok(b"packet socket", ps >= 0, i64::from(ps));
     let fd = raw(IPPROTO_RAW);
     let mut pkt = [0u8; 36];

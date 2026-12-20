@@ -44,7 +44,7 @@ const TEXT: &[u8] = b"hk kmsg test record 4711";
 pub fn run_tests() {
     let fd = sys_open(c"/dev/kmsg", O_RDWR | O_NONBLOCK, 0) as i32;
     if fd < 0 {
-        report(b"KMSG_WRITE_READ", b"open", fd as i64);
+        report(b"KMSG_WRITE_READ", b"open", i64::from(fd));
         return;
     }
     write_read(fd);
@@ -124,7 +124,7 @@ fn restrict() {
     report(
         b"KMSG_RESTRICT",
         if step == 0 { b"" } else { b"step" },
-        step as i64,
+        i64::from(step),
     );
 }
 

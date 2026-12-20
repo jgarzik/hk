@@ -108,7 +108,7 @@ pub fn run_tests() {
     } else if code == 2 && host_mode() {
         skip(b"SOCKSTAT", b"unshare(CLONE_NEWNET) not permitted");
     } else {
-        fail_num(b"SOCKSTAT:FAIL status=", st as i64);
+        fail_num(b"SOCKSTAT:FAIL status=", i64::from(st));
     }
 }
 

@@ -247,7 +247,7 @@ fn test_multipath(name: &'static [u8]) -> bool {
             }
         }
     });
-    t.eq(b"dump hop count", found_hops as i64, 2);
+    t.eq(b"dump hop count", i64::from(found_hops), 2);
     t.ok(b"dump mp0 w1", saw_w0, 0);
     t.ok(b"dump mp1 w2", saw_w1, 0);
 
@@ -264,15 +264,15 @@ fn test_multipath(name: &'static [u8]) -> bool {
             Ok((oif, gw)) if oif == mp0 && gw == Some([10, 220, 0, 254]) => hits0 += 1,
             Ok((oif, gw)) if oif == mp1 && gw == Some([10, 221, 0, 254]) => hits1 += 1,
             Ok((oif, _)) => {
-                t.ok(b"unexpected oif", false, oif as i64);
+                t.ok(b"unexpected oif", false, i64::from(oif));
             }
             Err(e) => {
-                t.ok(b"ecmp getroute", false, e as i64);
+                t.ok(b"ecmp getroute", false, i64::from(e));
             }
         }
     }
-    t.ok(b"ecmp uses mp0", hits0 > 0, hits0 as i64);
-    t.ok(b"ecmp uses mp1", hits1 > 0, hits1 as i64);
+    t.ok(b"ecmp uses mp0", hits0 > 0, i64::from(hits0));
+    t.ok(b"ecmp uses mp1", hits1 > 0, i64::from(hits1));
 
     // Deleting mp0's last address while mp0 stays UP marks mp0's hop dead;
     // re-adding the address while mp0 stays UP recovers the hop (Linux fib_sync_up).
@@ -284,10 +284,10 @@ fn test_multipath(name: &'static [u8]) -> bool {
     for i in 1u8..=8 {
         match getroute_flow(&mut nl, [198, 51, 100, i], 1500 + u16::from(i), 80) {
             Ok((oif, _)) => {
-                t.eq(b"addr-del failover", oif as i64, mp1 as i64);
+                t.eq(b"addr-del failover", i64::from(oif), i64::from(mp1));
             }
             Err(e) => {
-                t.ok(b"addr-del lookup", false, e as i64);
+                t.ok(b"addr-del lookup", false, i64::from(e));
             }
         }
     }
@@ -308,18 +308,22 @@ fn test_multipath(name: &'static [u8]) -> bool {
             rec_hits0 += 1;
         }
     }
-    t.ok(b"addr-readd recovers mp0", rec_hits0 > 0, rec_hits0 as i64);
+    t.ok(
+        b"addr-readd recovers mp0",
+        rec_hits0 > 0,
+        i64::from(rec_hits0),
+    );
 
     // Take mp0 down -> 100% failover to mp1.
     t.eq(b"mp0 down", set_link_up(&mut nl, mp0, false), 0);
     for i in 1u8..=12 {
         match getroute_flow(&mut nl, [198, 51, 100, i], 2000 + u16::from(i), 443) {
             Ok((oif, gw)) => {
-                t.eq(b"failover oif", oif as i64, mp1 as i64);
+                t.eq(b"failover oif", i64::from(oif), i64::from(mp1));
                 t.ok(b"failover gw", gw == Some([10, 221, 0, 254]), 0);
             }
             Err(e) => {
-                t.ok(b"failover lookup", false, e as i64);
+                t.ok(b"failover lookup", false, i64::from(e));
             }
         }
     }
@@ -339,10 +343,10 @@ fn test_multipath(name: &'static [u8]) -> bool {
     !t.failed()
 }
 
-fn get_nexthop_req(
-    nl: &mut Nl,
-    id: u32,
-) -> Result<(u8, Option<u32>, Option<[u8; 4]>, bool, usize), i32> {
+/// Family, RTA_OIF, gateway, whether a blackhole, and members of a group
+type NextHop = (u8, Option<u32>, Option<[u8; 4]>, bool, usize);
+
+fn get_nexthop_req(nl: &mut Nl, id: u32) -> Result<NextHop, i32> {
     let mut r = Req::new(RTM_GETNEXTHOP, 0, &nhmsg(AF_UNSPEC, 0, 0));
     r.u32(NHA_ID, id);
     let seq = nl.send(&mut r);
@@ -463,25 +467,25 @@ fn test_nexthop(name: &'static [u8]) -> bool {
     // Verify single GETs.
     match get_nexthop_req(&mut nl, 10) {
         Ok((fam, oif, gw, bh, grp_n)) => {
-            t.eq(b"nh10 fam", fam as i64, AF_INET as i64);
-            t.eq(b"nh10 oif", oif.map_or(0, i64::from), nh0 as i64);
+            t.eq(b"nh10 fam", i64::from(fam), i64::from(AF_INET));
+            t.eq(b"nh10 oif", oif.map_or(0, i64::from), i64::from(nh0));
             t.ok(b"nh10 gw", gw == Some([10, 222, 0, 254]), 0);
             t.ok(b"nh10 !bh", !bh, 0);
             t.eq(b"nh10 !grp", grp_n as i64, 0);
         }
         Err(e) => {
-            t.ok(b"get nh 10", false, e as i64);
+            t.ok(b"get nh 10", false, i64::from(e));
         }
     }
     match get_nexthop_req(&mut nl, 30) {
         Ok((fam, oif, gw, bh, _)) => {
-            t.eq(b"nh30 fam", fam as i64, AF_INET as i64);
+            t.eq(b"nh30 fam", i64::from(fam), i64::from(AF_INET));
             t.ok(b"nh30 no oif", oif.is_none(), 0);
             t.ok(b"nh30 no gw", gw.is_none(), 0);
             t.ok(b"nh30 bh", bh, 0);
         }
         Err(e) => {
-            t.ok(b"get nh 30", false, e as i64);
+            t.ok(b"get nh 30", false, i64::from(e));
         }
     }
 
@@ -503,11 +507,11 @@ fn test_nexthop(name: &'static [u8]) -> bool {
 
     match get_nexthop_req(&mut nl, 100) {
         Ok((fam, _, _, _, grp_n)) => {
-            t.eq(b"grp100 fam", fam as i64, AF_UNSPEC as i64);
+            t.eq(b"grp100 fam", i64::from(fam), i64::from(AF_UNSPEC));
             t.eq(b"grp100 count", grp_n as i64, 2);
         }
         Err(e) => {
-            t.ok(b"get grp 100", false, e as i64);
+            t.ok(b"get grp 100", false, i64::from(e));
         }
     }
 
@@ -524,7 +528,7 @@ fn test_nexthop(name: &'static [u8]) -> bool {
             }
         }
     });
-    t.eq(b"dump groups count", gcount as i64, 1);
+    t.eq(b"dump groups count", i64::from(gcount), 1);
     t.ok(b"dump groups saw 100", saw_100, 0);
 
     // Dump all nexthops -> >= 5 (auto, 10, 20, 30, 100).
@@ -535,7 +539,7 @@ fn test_nexthop(name: &'static [u8]) -> bool {
             acount += 1;
         }
     });
-    t.eq(b"dump all count", acount as i64, 5);
+    t.eq(b"dump all count", i64::from(acount), 5);
 
     // Add route referencing group 100 via RTA_NH_ID.
     let mut rt = [0u8; 12];
@@ -614,15 +618,15 @@ fn test_nexthop(name: &'static [u8]) -> bool {
             Ok((oif, gw)) if oif == nh0 && gw == Some([10, 222, 0, 254]) => hits0 += 1,
             Ok((oif, gw)) if oif == nh1 && gw == Some([10, 223, 0, 254]) => hits1 += 1,
             Ok((oif, _)) => {
-                t.ok(b"grp unexpected oif", false, oif as i64);
+                t.ok(b"grp unexpected oif", false, i64::from(oif));
             }
             Err(e) => {
-                t.ok(b"grp lookup", false, e as i64);
+                t.ok(b"grp lookup", false, i64::from(e));
             }
         }
     }
-    t.ok(b"grp uses nh0", hits0 > 0, hits0 as i64);
-    t.ok(b"grp uses nh1", hits1 > 0, hits1 as i64);
+    t.ok(b"grp uses nh0", hits0 > 0, i64::from(hits0));
+    t.ok(b"grp uses nh1", hits1 > 0, i64::from(hits1));
 
     // Atomic NLM_F_REPLACE on nexthop 10: change gateway to 10.222.0.253.
     let mut rep10 = Req::new(
@@ -664,17 +668,17 @@ fn test_nexthop(name: &'static [u8]) -> bool {
             t.eq(b"grp100 shrunk", grp_n as i64, 1);
         }
         Err(e) => {
-            t.ok(b"grp100 still alive", false, e as i64);
+            t.ok(b"grp100 still alive", false, i64::from(e));
         }
     }
     for i in 1u8..=10 {
         match getroute_flow(&mut nl, [203, 0, 113, i], 4000 + u16::from(i), 443) {
             Ok((oif, gw)) => {
-                t.eq(b"shrunk oif", oif as i64, nh1 as i64);
+                t.eq(b"shrunk oif", i64::from(oif), i64::from(nh1));
                 t.ok(b"shrunk gw", gw == Some([10, 223, 0, 254]), 0);
             }
             Err(e) => {
-                t.ok(b"shrunk lookup", false, e as i64);
+                t.ok(b"shrunk lookup", false, i64::from(e));
             }
         }
     }

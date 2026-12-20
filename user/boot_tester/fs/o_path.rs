@@ -296,7 +296,7 @@ fn noperm() -> u64 {
     if sys_open(N, O_RDONLY, 0) != EACCES {
         return 3;
     }
-    let p: Path = Path::new().add(b"/proc/self/fd/").add(fd);
+    let p: Path = Path::new().with(b"/proc/self/fd/").with(fd);
     if sys_open(&p, O_RDONLY, 0) != EACCES {
         return 4;
     }
@@ -489,7 +489,7 @@ fn proc_mode() -> R {
     ] {
         let fd = sys_open(F, fl, 0);
         check(b"open", fd >= 0, fd)?;
-        let p: Path = Path::new().add(b"/proc/self/fd/").add(fd);
+        let p: Path = Path::new().with(b"/proc/self/fd/").with(fd);
         let mut st = Stat::default();
         let r = sys_lstat(&p, &mut st);
         close(fd as i32);

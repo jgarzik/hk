@@ -461,6 +461,18 @@ pub struct Stat {
     pub _unused: [i64; 3],
 }
 
+impl Stat {
+    /// `st_nlink`, whose width the architectures do not share
+    pub fn nlink(&self) -> u64 {
+        self.st_nlink
+    }
+
+    /// `st_blksize`, as [`Self::nlink`]
+    pub fn blksize(&self) -> i64 {
+        self.st_blksize
+    }
+}
+
 pub const O_DIRECT: u32 = 0o40000;
 
 pub const O_LARGEFILE: u32 = 0o100000;
@@ -497,11 +509,13 @@ pub struct Semid64Ds {
 
 #[inline(always)]
 pub fn sys_open(path: &CStr, flags: u32, mode: u32) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_OPEN, path, flags, mode) }
 }
 
 #[inline(always)]
 pub fn sys_dup2(oldfd: i32, newfd: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_DUP2, oldfd, newfd) }
 }
 
@@ -515,21 +529,25 @@ pub fn sys_getdents(fd: u64, dirp: impl Dst) -> i64 {
 
 #[inline(always)]
 pub fn sys_mkdir(pathname: &CStr, mode: u32) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_MKDIR, pathname, mode) }
 }
 
 #[inline(always)]
 pub fn sys_rmdir(pathname: &CStr) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_RMDIR, pathname) }
 }
 
 #[inline(always)]
 pub fn sys_mknod(pathname: &CStr, mode: u32, dev: u64) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_MKNOD, pathname, mode, dev) }
 }
 
 #[inline(always)]
 pub fn sys_symlink(target: &CStr, linkpath: &CStr) -> i64 {
+    // SAFETY: live strings, which the kernel only reads
     unsafe { syscall!(SYS_SYMLINK, target, linkpath) }
 }
 
@@ -542,31 +560,37 @@ pub fn sys_readlink(pathname: &CStr, buf: impl Dst) -> i64 {
 
 #[inline(always)]
 pub fn sys_link(oldpath: &CStr, newpath: &CStr) -> i64 {
+    // SAFETY: live strings, which the kernel only reads
     unsafe { syscall!(SYS_LINK, oldpath, newpath) }
 }
 
 #[inline(always)]
 pub fn sys_unlink(pathname: &CStr) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_UNLINK, pathname) }
 }
 
 #[inline(always)]
 pub fn sys_rename(oldpath: &CStr, newpath: &CStr) -> i64 {
+    // SAFETY: live strings, which the kernel only reads
     unsafe { syscall!(SYS_RENAME, oldpath, newpath) }
 }
 
 #[inline(always)]
 pub fn sys_chmod(pathname: &CStr, mode: u32) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_CHMOD, pathname, mode) }
 }
 
 #[inline(always)]
 pub fn sys_chown(pathname: &CStr, owner: u32, group: u32) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_CHOWN, pathname, owner, group) }
 }
 
 #[inline(always)]
 pub fn sys_lchown(pathname: &CStr, owner: u32, group: u32) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_LCHOWN, pathname, owner, group) }
 }
 
@@ -584,6 +608,7 @@ pub fn sys_lstat(pathname: &CStr, statbuf: &mut Stat) -> i64 {
 
 #[inline(always)]
 pub fn sys_getpgrp() -> i64 {
+    // SAFETY: takes no arguments
     unsafe { syscall!(SYS_GETPGRP) }
 }
 
@@ -636,6 +661,7 @@ pub unsafe fn sys_vfork() -> i64 {
 /// pause() - sleep until a signal handler runs (always -EINTR)
 #[inline(always)]
 pub fn sys_pause() -> i64 {
+    // SAFETY: takes no arguments
     unsafe { syscall!(SYS_PAUSE) }
 }
 
@@ -648,12 +674,14 @@ pub fn sys_time(tloc: Option<&mut i64>) -> i64 {
 /// eventfd(initval) - create eventfd (legacy, x86_64 only)
 #[inline(always)]
 pub fn sys_eventfd(initval: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_EVENTFD, initval) }
 }
 
 /// epoll_create(size) - create an epoll instance (size is ignored but must be > 0)
 #[inline(always)]
 pub fn sys_epoll_create(size: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_EPOLL_CREATE, size) }
 }
 
@@ -733,22 +761,26 @@ pub unsafe fn sys_arch_prctl_base(code: i32, base: u64) -> i64 {
 /// inotify_init(void) - legacy, create inotify instance
 #[inline(always)]
 pub fn sys_inotify_init() -> i64 {
+    // SAFETY: takes no arguments
     unsafe { syscall!(SYS_INOTIFY_INIT) }
 }
 
 #[inline(always)]
 pub fn sys_iopl(level: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_IOPL, level) }
 }
 
 #[inline(always)]
 pub fn sys_ioperm(from: u64, num: u64, turn_on: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_IOPERM, from, num, turn_on) }
 }
 
 /// alarm(seconds) (x86-64 only)
 #[inline(always)]
 pub fn sys_alarm(seconds: u32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_ALARM, seconds) }
 }
 
