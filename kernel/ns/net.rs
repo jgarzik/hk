@@ -525,6 +525,12 @@ impl NetDeviceOps for LoopbackOps {
         features::SG | features::HW_CSUM | features::RXCSUM | features::GSO_SOFTWARE
     }
 
+    fn fixed_features(&self) -> u64 {
+        use crate::net::features;
+        // Linux gen_lo_setup: hw_features is NETIF_F_GSO_SOFTWARE
+        features::SG | features::HW_CSUM | features::RXCSUM
+    }
+
     fn mtu(&self) -> u32 {
         65536 // Loopback has large MTU
     }

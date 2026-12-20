@@ -1,5 +1,6 @@
 //! `SIOCETHTOOL` ioctl dispatch (Linux net/ethtool/ioctl.c)
 
+use alloc::sync::Arc;
 use core::mem::size_of;
 
 use crate::net::NetNamespace;
@@ -8,7 +9,8 @@ use crate::net::ethtool::{
     ETH_GSTRING_LEN, ETH_SS_FEATURES, ETH_SS_LINK_MODES, ETH_SS_STATS, FEATURE_NAMES,
     LINK_MODE_NAMES, STAT_NAMES, XCVR_INTERNAL, get_link, link_mode, stat_values, stats_count,
 };
-use crate::net::{features, rtnl};
+use crate::net::rtnl::{self, RtnlGuard};
+use crate::net::{ethtool, features};
 use crate::uaccess::{UserPtr, ioctl_read};
 use crate::util::error::KernelError;
 use crate::util::pod::FromBytes;
@@ -24,6 +26,13 @@ pub const ETHTOOL_GRINGPARAM: u32 = 0x0000_0010;
 pub const ETHTOOL_GPAUSEPARAM: u32 = 0x0000_0012;
 pub const ETHTOOL_GRXCSUM: u32 = 0x0000_0014;
 pub const ETHTOOL_GTXCSUM: u32 = 0x0000_0016;
+pub const ETHTOOL_SRXCSUM: u32 = 0x0000_0015;
+pub const ETHTOOL_STXCSUM: u32 = 0x0000_0017;
+pub const ETHTOOL_SSG: u32 = 0x0000_0019;
+pub const ETHTOOL_STSO: u32 = 0x0000_001f;
+pub const ETHTOOL_SGSO: u32 = 0x0000_0024;
+pub const ETHTOOL_SFLAGS: u32 = 0x0000_0026;
+pub const ETHTOOL_SGRO: u32 = 0x0000_002c;
 pub const ETHTOOL_GSG: u32 = 0x0000_0018;
 pub const ETHTOOL_GSTRINGS: u32 = 0x0000_001b;
 pub const ETHTOOL_GSTATS: u32 = 0x0000_001d;
@@ -190,6 +199,13 @@ struct EthtoolGfeatures {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct EthtoolSetFeaturesBlock {
+    valid: u32,
+    requested: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct EthtoolGetFeaturesBlock {
     available: u32,
     requested: u32,
@@ -227,6 +243,7 @@ crate::pod!(
     EthtoolGstrings { cmd, string_set, len };
     EthtoolStats { cmd, n_stats };
     EthtoolGfeatures { cmd, size };
+    EthtoolSetFeaturesBlock { valid, requested };
     EthtoolGetFeaturesBlock { available, requested, active, never_changed };
 );
 
@@ -340,9 +357,11 @@ pub fn dev_ethtool(net: &NetNamespace, dev_name: &str, useraddr: u64) -> Result<
                 data: u32::from(dev.features() & feature_mask(ethcmd) != 0),
             })
         }),
-        ETHTOOL_SSET | ETHTOOL_SFEATURES | ETHTOOL_SLINKSETTINGS => {
-            Err(KernelError::OperationNotSupported)
-        }
+        ETHTOOL_SFEATURES => set_features(&rtnl, net, &dev, UserPtr::new(useraddr)),
+        ETHTOOL_SRXCSUM | ETHTOOL_STXCSUM | ETHTOOL_SSG | ETHTOOL_STSO | ETHTOOL_SGSO
+        | ETHTOOL_SGRO => set_feature(&rtnl, net, &dev, UserPtr::new(useraddr)),
+        ETHTOOL_SFLAGS => set_flags(UserPtr::new(useraddr)),
+        ETHTOOL_SSET | ETHTOOL_SLINKSETTINGS => Err(KernelError::OperationNotSupported),
         _ => Err(KernelError::OperationNotSupported),
     }
 }
@@ -576,21 +595,85 @@ fn get_stats(dev: &NetDevice, ptr: UserPtr<EthtoolStats>) -> Result<i64, KernelE
     Ok(0)
 }
 
-/// The features a one-feature command asks about (Linux
+/// The features a one-feature command is about (Linux
 /// ethtool_get_feature_mask); none for GRO and the flags, which hk lacks
 fn feature_mask(cmd: u32) -> u64 {
     match cmd {
-        ETHTOOL_GTXCSUM => features::HW_CSUM,
-        ETHTOOL_GRXCSUM => features::RXCSUM,
-        ETHTOOL_GSG => features::SG,
-        ETHTOOL_GTSO => features::TSO | features::TSO_ECN,
-        ETHTOOL_GGSO => features::GSO,
+        ETHTOOL_GTXCSUM | ETHTOOL_STXCSUM => features::HW_CSUM,
+        ETHTOOL_GRXCSUM | ETHTOOL_SRXCSUM => features::RXCSUM,
+        ETHTOOL_GSG | ETHTOOL_SSG => features::SG,
+        ETHTOOL_GTSO | ETHTOOL_STSO => features::TSO | features::TSO_ECN,
+        ETHTOOL_GGSO | ETHTOOL_SGSO => features::GSO,
         _ => 0,
     }
 }
 
-/// `ETHTOOL_GFEATURES` (`struct ethtool_gfeatures` + trailing blocks):
-/// none can be changed
+/// A command that turns one feature on or off (Linux
+/// ethtool_set_one_feature)
+fn set_feature(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    ptr: UserPtr<EthtoolValue>,
+) -> Result<i64, KernelError> {
+    let v = ptr.read()?;
+    let mask = feature_mask(v.cmd) & dev.features.hw();
+    if mask == 0 {
+        return Err(KernelError::OperationNotSupported);
+    }
+    let val = if v.data != 0 { mask } else { 0 };
+    ethtool::want_features(rtnl, net, dev, val, mask);
+    Ok(0)
+}
+
+/// `ETHTOOL_SFLAGS` (Linux `__ethtool_set_flags`): no device has any of
+/// these features, so none can be turned on
+fn set_flags(ptr: UserPtr<EthtoolValue>) -> Result<i64, KernelError> {
+    const ALL_FLAGS: u32 = 1 << 7 | 1 << 8 | 1 << 15 | 1 << 27 | 1 << 28;
+    match ptr.read()?.data {
+        0 => Ok(0),
+        f if f & !ALL_FLAGS != 0 => Err(KernelError::InvalidArgument),
+        _ => Err(KernelError::OperationNotSupported),
+    }
+}
+
+/// `ETHTOOL_SFEATURES`: ETHTOOL_F_* bits for what was not done (Linux
+/// `ethtool_set_features`)
+fn set_features(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    ptr: UserPtr<EthtoolGfeatures>,
+) -> Result<i64, KernelError> {
+    const UNSUPPORTED: i64 = 1;
+    const WISH: i64 = 2;
+    const BLOCKS: usize = FEATURE_NAMES.len().div_ceil(32);
+    if ptr.read()?.size as usize != BLOCKS {
+        return Err(KernelError::InvalidArgument);
+    }
+    let tail = ptr.tail::<EthtoolSetFeaturesBlock>()?;
+    let (mut valid, mut wanted) = (0u64, 0u64);
+    for i in 0..BLOCKS {
+        let b = tail.offset(i).ok_or(KernelError::BadAddress)?.read()?;
+        valid |= u64::from(b.valid) << (32 * i);
+        wanted |= u64::from(b.requested) << (32 * i);
+    }
+    if valid >> FEATURE_NAMES.len() != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mut r = 0;
+    if valid & !dev.features.hw() != 0 {
+        valid &= dev.features.hw();
+        r |= UNSUPPORTED;
+    }
+    ethtool::want_features(rtnl, net, dev, wanted, valid);
+    if (dev.features.wanted() ^ dev.features()) & valid != 0 {
+        r |= WISH;
+    }
+    Ok(r)
+}
+
+/// `ETHTOOL_GFEATURES` (`struct ethtool_gfeatures` + trailing blocks)
 fn get_features(dev: &NetDevice, ptr: UserPtr<EthtoolGfeatures>) -> Result<i64, KernelError> {
     let req = ptr.read()?;
     let blocks = FEATURE_NAMES.len().div_ceil(32) as u32;
@@ -602,19 +685,12 @@ fn get_features(dev: &NetDevice, ptr: UserPtr<EthtoolGfeatures>) -> Result<i64, 
     })?;
     let tail = ptr.tail::<EthtoolGetFeaturesBlock>()?;
     for blk in 0..copy_blocks {
-        let rem = FEATURE_NAMES.len().saturating_sub(blk * 32);
-        let mask: u32 = if rem >= 32 {
-            u32::MAX
-        } else if rem == 0 {
-            0
-        } else {
-            (1u32 << rem) - 1
-        };
+        let word = |f: u64| (f >> (32 * blk)) as u32;
         let block = EthtoolGetFeaturesBlock {
-            available: 0,
-            requested: 0,
-            active: (dev.features() >> (32 * blk)) as u32,
-            never_changed: mask,
+            available: word(dev.features.hw()),
+            requested: word(dev.features.wanted()),
+            active: word(dev.features()),
+            never_changed: 0,
         };
         tail.offset(blk)
             .ok_or(KernelError::BadAddress)?

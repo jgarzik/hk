@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::net::netlink::policy::{Attr, Kind, table, with};
-use Kind::{Flag, Nested, NulStr, U8, U32};
+use Kind::{Binary, Flag, Nested, NulStr, U8, U32};
 
 pub(super) const ALTIFNAMSIZ: u16 = 128;
 
@@ -63,6 +63,24 @@ pub(super) static STRINGSETS: Policy = Policy::new(&table::<2>(&[(
     Nested(None),
 )]));
 pub(super) static STRINGSET: Policy = Policy::new(&table::<2>(&[(ETHTOOL_A_STRINGSET_ID, U32)]));
+
+pub(super) static BITSET: Policy = Policy::new(&with::<6>(
+    table(&[
+        (ETHTOOL_A_BITSET_NOMASK, Flag),
+        (ETHTOOL_A_BITSET_BITS, Nested(None)),
+        (ETHTOOL_A_BITSET_VALUE, Binary(0)),
+        (ETHTOOL_A_BITSET_MASK, Binary(0)),
+    ]),
+    // ETHNL_MAX_BITSET_SIZE
+    &[(ETHTOOL_A_BITSET_SIZE, Attr::range(U32, 0, i16::MAX as i64))],
+));
+pub(super) static BITS: Policy =
+    Policy::new(&table::<2>(&[(ETHTOOL_A_BITSET_BITS_BIT, Nested(None))]));
+pub(super) static BIT: Policy = Policy::new(&table::<4>(&[
+    (ETHTOOL_A_BITSET_BIT_INDEX, U32),
+    (ETHTOOL_A_BITSET_BIT_NAME, NulStr(0)),
+    (ETHTOOL_A_BITSET_BIT_VALUE, Flag),
+]));
 
 pub(super) static LINKINFO_SET: Policy = Policy::new(&table::<6>(&[
     HDR,

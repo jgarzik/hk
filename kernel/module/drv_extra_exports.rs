@@ -1430,6 +1430,12 @@ impl NetDeviceOps for ModNetDevOps {
             .fold(0, |v, (_, b)| v | b)
     }
 
+    fn fixed_features(&self) -> u64 {
+        // No driver can be told to leave received checksums alone
+        // (Linux ndo_set_features)
+        crate::net::features::RXCSUM
+    }
+
     fn mtu(&self) -> u32 {
         if self.ops.mtu != 0 {
             self.ops.mtu

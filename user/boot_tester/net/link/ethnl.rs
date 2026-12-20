@@ -9,6 +9,10 @@
 //! - ETHNL_STRSET: shared string sets without a device, its own for one;
 //!   EINVAL for a device's without one, EOPNOTSUPP for an unknown set.
 //! - ETHNL_FEATURES_HW: the changeable features come with a mask.
+//! - ETHTOOL_FEATURES_SET: what can be changed is, by ioctl and by name
+//!   over netlink; segmentation goes with scatter-gather and comes back;
+//!   netlink tells what changed, to the sender and to "monitor".
+//! - FEATURE_USO_OFF: lo without UDP segmentation gets single packets.
 //! - NET_SYSCTL_BOUNDS, PROC_ROUTE_METRIC.
 
 use core::ffi::CStr;
@@ -21,6 +25,7 @@ use crate::net::genetlink::{
 };
 use crate::net::nl::*;
 use crate::net::rtnl_ack::in_netns;
+use crate::net::sk;
 use crate::net::vdev::{create_dummy_req, create_veth_req};
 use crate::proc::sysctl::{read_file, write_file};
 
@@ -33,6 +38,12 @@ cmds! {
 const ETHTOOL_GMSGLVL: u32 = 0x7;
 const ETHTOOL_GLINK: u32 = 0xa;
 const ETHTOOL_GSTATS: u32 = 0x1d;
+const ETHTOOL_GSG: u32 = 0x18;
+const ETHTOOL_SSG: u32 = 0x19;
+const ETHTOOL_GTSO: u32 = 0x1e;
+const ETHTOOL_STSO: u32 = 0x1f;
+const ETHTOOL_SFLAGS: u32 = 0x26;
+const ETHTOOL_SFEATURES: u32 = 0x3b;
 const ETHTOOL_GLINKSETTINGS: u32 = 0x4c;
 const EINVAL: i64 = -22;
 const ENODEV: i64 = -19;
@@ -49,6 +60,8 @@ const STRSET_GET: u8 = 1;
 const LINKSTATE_GET: u8 = 6;
 const DEBUG_GET: u8 = 7;
 const FEATURES_GET: u8 = 11;
+const FEATURES_SET: u8 = 12;
+const FEATURES_NTF: u8 = 13;
 const HEADER_DEV_NAME: u16 = 2;
 const HEADER_FLAGS: u16 = 3;
 const COMPACT_BITSETS: u32 = 1;
@@ -56,6 +69,7 @@ const LINKSTATE_LINK: u16 = 2;
 const STRSET_STRINGSETS: u16 = 2;
 const STRSET_COUNTS_ONLY: u16 = 3;
 const FEATURES_HW: u16 = 2;
+const FEATURES_WANTED: u16 = 3;
 const FEATURES_ACTIVE: u16 = 4;
 const BITSET_NOMASK: u16 = 1;
 const BITSET_MASK: u16 = 5;
@@ -68,6 +82,8 @@ pub fn run_tests() {
     in_netns(b"ETHNL_DUMP_DEV", dump_dev);
     in_netns(b"ETHNL_STRSET", strset);
     in_netns(b"ETHNL_FEATURES_HW", features_hw);
+    in_netns(b"ETHTOOL_FEATURES_SET", features_set);
+    in_netns(b"FEATURE_USO_OFF", uso_off);
     in_netns(b"NET_SYSCTL_BOUNDS", sysctl_bounds);
     in_netns(b"PROC_ROUTE_METRIC", route_metric);
 }
@@ -86,8 +102,14 @@ fn ioctl(name: &[u8], data: &mut [u8]) -> i64 {
 
 /// A struct ethtool_value command: its value, or the error
 fn value(name: &[u8], cmd: u32) -> i64 {
+    set_value(name, cmd, 0)
+}
+
+/// The same with a value to set
+fn set_value(name: &[u8], cmd: u32, data: u32) -> i64 {
     let mut v = [0u8; 8];
     v[..4].copy_from_slice(&cmd.to_ne_bytes());
+    v[4..].copy_from_slice(&data.to_ne_bytes());
     match ioctl(name, &mut v) {
         0 => i64::from(u32::from_ne_bytes([v[4], v[5], v[6], v[7]])),
         e => e,
@@ -323,6 +345,188 @@ fn features_hw(name: &'static [u8]) -> bool {
     let of = |m: u32| (m >> BITSET_NOMASK & 1, m >> BITSET_MASK & 1);
     t.ok(b"HW has a mask", of(hw) == (0, 1), i64::from(hw));
     t.ok(b"ACTIVE has none", of(active) == (1, 0), i64::from(active));
+    !t.failed()
+}
+
+/// `name`'s bit in a verbose bitset `set` (Linux ethnl_put_bitset):
+/// None if it is not about that bit, else its value
+fn named_bit(set: &[u8], name: &[u8]) -> Option<bool> {
+    const BITS: u16 = 3;
+    let mut found = None;
+    for_each_attr(set, |ty, bits| {
+        if ty != BITS {
+            return;
+        }
+        for_each_attr(bits, |_, bit| {
+            let (mut is, mut on) = (false, false);
+            for_each_attr(bit, |ty, d| match ty {
+                2 => is = d.strip_suffix(b"\0") == Some(name),
+                3 => on = true,
+                _ => {}
+            });
+            if is {
+                found = Some(on);
+            }
+        });
+    });
+    found
+}
+
+const TSO_NAME: &[u8] = b"tx-tcp-segmentation";
+const USO_NAME: &[u8] = b"tx-udp-segmentation";
+
+/// FEATURES_SET of one feature by name: `f` sees the reply's attributes
+fn set_by_name(dev: &[u8], name: &[u8], on: bool, f: &mut dyn FnMut(u16, &[u8])) -> i64 {
+    // WANTED { BITS { BIT { NAME, VALUE? } } }
+    let build = |r: &mut ReqBuf| {
+        dev_hdr(r, dev, 0);
+        let mut bit = [0u8; 48];
+        let z = name.len() + 1;
+        bit[..2].copy_from_slice(&(4 + z as u16).to_ne_bytes());
+        bit[2] = 2;
+        bit[4..3 + z].copy_from_slice(name);
+        let mut n = (4 + z + 3) & !3;
+        if on {
+            bit[n..n + 4].copy_from_slice(&[4, 0, 3, 0]);
+            n += 4;
+        }
+        let mut bits = [0u8; 56];
+        bits[..2].copy_from_slice(&(4 + n as u16).to_ne_bytes());
+        bits[2..4].copy_from_slice(&(1 | NESTED).to_ne_bytes());
+        bits[4..4 + n].copy_from_slice(&bit[..n]);
+        nest(r, FEATURES_WANTED, &[(3 | NESTED, &bits[..4 + n])]);
+    };
+    ask(FEATURES_SET, 0, &build, f)
+}
+
+/// A socket in the ethtool family's "monitor" group
+fn monitor() -> i32 {
+    const MCAST_GROUPS: u16 = 7;
+    let fd = genl_open();
+    let mut req = ReqBuf::new(GENL_ID_CTRL, 1, 1, CTRL_CMD_GETFAMILY, 2);
+    req.attr_cstr(CTRL_ATTR_FAMILY_NAME, b"ethtool");
+    genl_send(fd, req.finish());
+    let mut group = 0;
+    let _ = genl_recv_one(fd, |_, attrs| {
+        for_each_attr(attrs, |ty, groups| {
+            if ty == MCAST_GROUPS {
+                for_each_attr(groups, |_, g| {
+                    for_each_attr(g, |ty, d| {
+                        if ty == 2 {
+                            group = i32::from_ne_bytes([d[0], d[1], d[2], d[3]]);
+                        }
+                    });
+                });
+            }
+        });
+    });
+    sk::setint(fd, hk_syscall::NETLINK_ADD_MEMBERSHIP, group);
+    fd
+}
+
+/// ETHTOOL_SFEATURES with `size` blocks, the first about no bit
+fn sfeatures(dev: &[u8], size: u32) -> i64 {
+    let mut b = [0u8; 8 + 8 * 4];
+    b[..4].copy_from_slice(&ETHTOOL_SFEATURES.to_ne_bytes());
+    b[4..8].copy_from_slice(&size.to_ne_bytes());
+    ioctl(dev, &mut b)
+}
+
+fn features_set(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let r = create_veth_req(&mut nl, b"ev0\0", b"ev1\0", None);
+    t.eq(b"veth", r, 0);
+    let dev = b"ev0";
+    let has = |cmd| value(dev, cmd);
+    t.eq(b"TSO", has(ETHTOOL_GTSO), 1);
+    t.eq(b"TSO off", set_value(dev, ETHTOOL_STSO, 0), 0);
+    t.eq(b"is off", has(ETHTOOL_GTSO), 0);
+    t.eq(b"TSO on", set_value(dev, ETHTOOL_STSO, 1), 1);
+    t.eq(b"is on", has(ETHTOOL_GTSO), 1);
+    // No TSO without scatter-gather; it stays wanted
+    t.eq(b"SG off", set_value(dev, ETHTOOL_SSG, 0), 0);
+    t.eq(b"no SG", has(ETHTOOL_GSG), 0);
+    t.eq(b"no TSO either", has(ETHTOOL_GTSO), 0);
+    t.eq(b"SG on", set_value(dev, ETHTOOL_SSG, 1), 1);
+    t.eq(b"TSO is back", has(ETHTOOL_GTSO), 1);
+    // lo cannot be without
+    t.eq(b"lo SG", set_value(b"lo", ETHTOOL_SSG, 0), EOPNOTSUPP);
+    t.eq(b"flags", set_value(dev, ETHTOOL_SFLAGS, 0), 0);
+    t.eq(b"bad flags", set_value(dev, ETHTOOL_SFLAGS, 1), EINVAL);
+    t.eq(b"SFEATURES size", sfeatures(dev, 100), EINVAL);
+
+    let mon = monitor();
+    let mut changed = None;
+    let r = set_by_name(dev, TSO_NAME, false, &mut |ty, d| {
+        if ty == FEATURES_ACTIVE {
+            changed = named_bit(d, TSO_NAME);
+        }
+    });
+    t.eq(b"netlink", r, 1);
+    t.ok(b"changed to off", changed == Some(false), 0);
+    let mut cmd = 0;
+    if sk::poll1(mon, 1, 1000).0 == 1 {
+        let _ = genl_recv_one(mon, |c, _| cmd = c);
+    }
+    t.eq(b"notification", i64::from(cmd), i64::from(FEATURES_NTF));
+    // Nothing changes: no notification
+    let r = set_by_name(dev, TSO_NAME, false, &mut |_, _| {});
+    t.eq(b"again", r, 1);
+    t.eq(b"silent", sk::poll1(mon, 1, 50).0, 0);
+    let r = set_by_name(dev, b"no-such-feature", true, &mut |_, _| {});
+    t.eq(b"unknown name", r, EOPNOTSUPP);
+    sk::close(mon);
+    !t.failed()
+}
+
+/// How many UDP packets a tap on lo sees leave for one send of 3000
+/// bytes with UDP_SEGMENT 1000
+fn lo_packets() -> i64 {
+    use crate::net::packet::{ETH_P_ALL, bound, recv_ll};
+    const SOCK_RAW: i32 = 3;
+    const OUTGOING: u8 = 4;
+    let tap = bound(SOCK_RAW, ETH_P_ALL, 1);
+    let (rx, port) = sk::udp_lo();
+    let tx = sk::udp();
+    sk::setint(tx, hk_syscall::UDP_SEGMENT, 1000);
+    let sent = sk::send_to(tx, &[7; 3000], [127, 0, 0, 1], port, 0);
+    let (mut b, mut n) = ([0u8; 64], 0);
+    loop {
+        let (r, a) = recv_ll(tap, &mut b, 50, 0);
+        if r <= 0 {
+            break;
+        }
+        n += i64::from(a.pkttype == OUTGOING && b[23] == 17);
+    }
+    // Three datagrams come in, either way
+    let mut big = [0u8; 3000];
+    let mut got = 0;
+    while sk::recv(rx, &mut big, sk::MSG_DONTWAIT) == 1000 {
+        got += 1;
+    }
+    for fd in [tap, rx, tx] {
+        sk::close(fd);
+    }
+    if sent == 3000 && got == 3 { n } else { -1 }
+}
+
+fn uso_off(name: &'static [u8]) -> bool {
+    let mut t = T::new(name);
+    let Some(mut nl) = Nl::open() else {
+        return false;
+    };
+    let lo = super::index(&mut nl, b"lo\0");
+    t.eq(b"up", i64::from(set_link_up(&mut nl, lo, true)), 0);
+    t.eq(b"whole", lo_packets(), 1);
+    let r = set_by_name(b"lo", USO_NAME, false, &mut |_, _| {});
+    t.eq(b"off", r, 1);
+    t.eq(b"cut up", lo_packets(), 3);
+    let r = set_by_name(b"lo", USO_NAME, true, &mut |_, _| {});
+    t.eq(b"on", r, 1);
+    t.eq(b"whole again", lo_packets(), 1);
     !t.failed()
 }
 

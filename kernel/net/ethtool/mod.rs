@@ -8,6 +8,7 @@ pub mod netlink;
 
 use alloc::sync::Arc;
 
+use crate::net::NetNamespace;
 use crate::net::device::{NetDevice, stat};
 use crate::net::rtnl::RtnlGuard;
 
@@ -236,6 +237,22 @@ pub fn get_link(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) -> Option<bool> {
     }
     crate::net::link_watch::sync_dev(rtnl, dev);
     Some(dev.carrier_ok())
+}
+
+/// Ask for `val` of the features in `mask`, and announce it if those in
+/// use changed (Linux __netdev_update_features, netdev_features_change:
+/// NETDEV_FEAT_CHANGE)
+pub fn want_features(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    val: u64,
+    mask: u64,
+) {
+    if dev.features.want(rtnl, val, mask) {
+        netlink::notify_features(rtnl, net, dev);
+        crate::net::netlink::rtnetlink::notify_link(net, dev, 0);
+    }
 }
 
 /// Number of `ETH_SS_STATS` entries for `dev` (0 for a driver without any)

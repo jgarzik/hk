@@ -124,8 +124,14 @@ pub trait NetDeviceOps: Send + Sync {
         1500
     }
 
-    /// What it can do (`features::*`; Linux hw_features)
+    /// What it can do (`features::*`)
     fn features(&self) -> u64 {
+        0
+    }
+
+    /// Those of `features` that cannot be turned off (Linux: not in
+    /// hw_features)
+    fn fixed_features(&self) -> u64 {
         0
     }
 
@@ -366,8 +372,8 @@ pub struct NetDevice {
     /// Largest MTU the driver supports (Linux max_mtu; 0 = no limit)
     max_mtu: u32,
 
-    /// What it can do (Linux dev->features; `features::*`), for good
-    features: u64,
+    /// What it can do and may be asked to (`features::*`)
+    pub features: crate::net::features::DevFeatures,
 
     /// Device statistics
     pub stats: NetDeviceStats,
@@ -467,7 +473,7 @@ impl NetDevice {
     pub fn new(name: String, mac: [u8; 6], link: LinkInfo, ops: Arc<dyn NetDeviceOps>) -> Self {
         let mtu = ops.mtu();
         let max_mtu = ops.max_mtu();
-        let features = crate::net::features::fix(ops.features());
+        let features = crate::net::features::DevFeatures::new(ops.features(), ops.fixed_features());
         let link_kind = ops.link_kind();
         let flags = link.flags;
         let (txqlen, bcast) = (link.txqlen, mac_word(&link.broadcast));
@@ -746,9 +752,9 @@ impl NetDevice {
         core::mem::replace(&mut *self.ifalias.write(), a)
     }
 
-    /// What the device can do (`features::*`)
+    /// What the device does (Linux dev->features; `features::*`)
     pub fn features(&self) -> u64 {
-        self.features
+        self.features.active()
     }
 
     /// A GSO skb is within what the administrator lets the device have

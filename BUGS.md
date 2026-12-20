@@ -729,10 +729,13 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
 
 **Location**: `net/ethtool/`, `net/netlink/sock_diag/`, `net/netlink/genetlink.rs`
 
-- `SIOCETHTOOL` and the `"ethtool"` generic netlink family are read-only
-  (`ETHTOOL_SSET`/`SFEATURES`/`SLINKSETTINGS` and genetlink `*_SET` return
-  `EOPNOTSUPP`): no pause, coalesce, WOL, EEE, FEC, cable test, EEPROM, or
-  register dump, and no ethtool multicast notifications.
+- Of what a device has, `SIOCETHTOOL` and the `"ethtool"` generic netlink
+  family change the features only (`ETHTOOL_SSET`/`SLINKSETTINGS` and the
+  other genetlink `*_SET` return `EOPNOTSUPP`, and only FEATURES_NTF is
+  sent): no pause, coalesce, WOL, EEE, FEC, cable test, EEPROM, or
+  register dump. A device without checksum offload has no scatter-gather
+  either (`net/core/features.rs fix`; Linux netdev_fix_features leaves
+  it), and a change's RTM_NEWLINK has no IFLA_EVENT.
 - `NETLINK_SOCK_DIAG`: no SOCK_DESTROY (EOPNOTSUPP; it must not destroy
   a child not yet accepted twice, CVE-2026-139098), no dump of bound,
   unconnected TCP sockets (TCPF_BOUND_INACTIVE), no cgroup condition or

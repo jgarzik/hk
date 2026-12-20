@@ -170,7 +170,8 @@ impl GenlFamily {
         self.id.load(Ordering::Relaxed)
     }
 
-    fn group(&self, i: usize) -> u32 {
+    /// Its `i`th multicast group
+    pub fn group(&self, i: usize) -> u32 {
         self.mcgrp_offset.load(Ordering::Relaxed) + i as u32
     }
 
