@@ -190,11 +190,15 @@ impl CpuOps for Aarch64Arch {
 
     #[inline]
     fn enable_and_halt() {
-        // Enable interrupts and wait for interrupt atomically
+        // WFI wakes on any pending IRQ even with DAIF.I set (Linux
+        // cpu_do_idle): execute `dsb sy; wfi` while IRQs are still masked
+        // so a reschedule SGI arriving before `wfi` cannot race and leave
+        // the CPU asleep until the next tick, then unmask IRQs to take it.
         unsafe {
             asm!(
-                "msr daifclr, #2", // Clear I bit (enable IRQ)
+                "dsb sy",
                 "wfi",
+                "msr daifclr, #2", // Clear I bit (enable IRQ)
                 options(nostack)
             );
         }
