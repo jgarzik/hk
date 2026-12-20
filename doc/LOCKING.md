@@ -3970,7 +3970,7 @@ ENODEV, no lock taken, if the attribute is already gone.
 
 #### Mount Namespace & Mount Objects
 
-**Location:** `fs/mount.rs`
+**Location:** `fs/mount/`
 
 A `MountRef` (`fs/mntput.rs`) counts one reference in the mount's
 per-CPU parts `Mount.mnt_pcp` (Linux mnt_pcp): paths, namespace roots,
