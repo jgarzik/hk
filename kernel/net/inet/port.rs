@@ -16,7 +16,7 @@ use crate::net::ipv4::Ipv4Addr;
 pub const PORT_LO: u16 = 32768;
 pub const PORT_HI: u16 = 60999;
 
-/// A namespace's ip_local_port_range (P5 makes it writable via /proc/sys)
+/// A namespace's `ip_local_port_range` (writable via `/proc/sys/net/ipv4/`).
 pub struct PortRange {
     /// `lo << 16 | hi`: one word, so a reader never pairs the low end
     /// of one setting with the high end of another
@@ -83,14 +83,9 @@ pub fn conflict(new: &BindInfo, old: &BindInfo, tcp: bool) -> bool {
     !(reuse || reuseport)
 }
 
-// ============================================================================
-// Ephemeral ports
-// ============================================================================
-
 pub use crate::util::siphash::siphash;
 
-/// Boot-time secret (lazily drawn from the RNG)
-/// Boot secret, set once (a reader never sees half of it)
+/// Boot-time SipHash secret, lazily drawn once from the RNG.
 #[cfg(not(test))]
 static SECRET: spin::Once<[u64; 2]> = spin::Once::new();
 

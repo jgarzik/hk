@@ -1,5 +1,5 @@
-//! IPv4 output routing and what routes learn (Linux net/ipv4/route.c, without a route
-//! cache: every call consults the FIB)
+//! IPv4 output routing and what routes learn (Linux net/ipv4/route.c, without
+//! a route cache: every call consults the FIB)
 //!
 //! `output()` picks the device, next hop and source address for a locally
 //! generated packet (Linux ip_route_output_key_hash_rcu); received ones
@@ -382,14 +382,13 @@ fn output_fib(
     Ok(rt)
 }
 
-/// Validate a caller-chosen source address (Linux
-/// ip_route_output_key_hash_rcu, no FLOWI_FLAG_ANYSRC: there is no
-/// IP_TRANSPARENT; raw IP_HDRINCL senders do not route with their
-/// header's source). Multicast and limited broadcast are EINVAL; any
-/// other address that is not local in this namespace (inet_addr_type !=
-/// RTN_LOCAL, so a deleted address too) is ENETUNREACH, which stops
-/// source spoofing through IP_PKTINFO or a stale bound address. Returns
-/// a device owning it (lo for addresses only covered by a local route).
+/// Validate a caller-chosen local source address (Linux
+/// ip_route_output_key_hash_rcu when `FLOWI_FLAG_ANYSRC` is not set, or to
+/// select the source device for multicast/broadcast without `oif`). Multicast
+/// and limited broadcast are EINVAL; any non-local address (`inet_addr_type !=
+/// RTN_LOCAL`, including a deleted address) is ENETUNREACH, blocking source
+/// spoofing via `IP_PKTINFO` or a stale bind. Returns a device owning it (`lo`
+/// for addresses covered only by a local route).
 fn src_dev(net: &NetNamespace, saddr: Ipv4Addr) -> Result<Arc<NetDevice>, KernelError> {
     if saddr.is_multicast() || saddr.is_broadcast() {
         return Err(KernelError::InvalidArgument);
@@ -480,7 +479,8 @@ static FNHE_LOCK: crate::sync::spin::Mutex<FnheLock> = crate::sync::spin::Mutex:
 pub struct FibNhException {
     daddr: Ipv4Addr,
     /// Sequence counter written under `FNHE_LOCK` so lockless RCU readers
-    /// observe a tear-free snapshot of `(genid, gw, pmtu, mtu_locked, expires)`.
+    /// observe a tear-free snapshot of
+    /// `(genid, gw, pmtu, mtu_locked, expires)`.
     seq: crate::sync::SeqCount,
     /// Generation it was learned in (Linux fnhe_genid), under FNHE_LOCK
     genid: AtomicU32,
@@ -636,7 +636,8 @@ impl NhExceptions {
                 let pmtu = e.pmtu.load(Relaxed);
                 if e.mtu_locked.load(Relaxed) {
                     if new <= pmtu {
-                        // SAFETY: `FNHE_LOCK` (`o`) serializes all writers of `e`.
+                        // SAFETY: `FNHE_LOCK` (`o`) serializes all writers of
+                        // `e`.
                         let _seq = unsafe { e.seq.write() };
                         e.pmtu.store(new, Relaxed);
                         e.mtu_locked.store(false, Relaxed);
