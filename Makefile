@@ -64,7 +64,7 @@ help:
 	@echo "  make check-linux-arm - Same, aarch64 Linux (emulated on x86 hosts)"
 	@echo "  make check-linux-ci, check-linux-arm-ci - Same, on CI's Linux (CI_UBUNTU)"
 	@echo "  make check-debian, check-debian-arm - Debian through L7 (DEBIAN_TARGET=l7)"
-	@echo "  make gate     - Full per-commit gate including Debian on both architectures"
+	@echo "  make gate     - Full gate including Debian on both architectures"
 	@echo "  make check-stress - Repeat hk boot tests and Debian L5 on both architectures"
 	@echo "                  (STRESS_N=10 per arch, STRESS_JOBS=3 at a time)"
 	@echo "  make check-uefi - x86 boot test under UEFI (OVMF, q35, Dell-sized)"
@@ -425,7 +425,7 @@ check-apps-arm:
 	@$(MAKE) build-arm modules-arm
 	tools/debian-apps.sh aarch64 $(APPS)
 
-# The full per-commit gate (tools/gate.sh)
+# The full gate (tools/gate.sh)
 gate:
 	@tools/gate.sh
 

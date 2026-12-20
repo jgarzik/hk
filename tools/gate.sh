@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# The full per-commit gate (CLAUDE.md), boots in parallel:
+# The full gate (CLAUDE.md), boots in parallel:
 #   1. fmt-check, clippy, clippy-arm and clippy with lockdep (-D
 #      warnings), test and test-arm (host unit tests, x86-64 and
 #      arm64): fail fast

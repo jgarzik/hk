@@ -80,7 +80,7 @@ Lifecycle (doc §5.7, §7): `Loaded → Bound → Running → Quiescing → Revo
 - `#[repr(C)]` versioned API table (`HkDriverApi { version, size, fns... }`) passed to the module's init: register access through engine handles (opaque), DMA via handles (no physical address fabrication), sleep/delay, logging, firmware fetch. No Rust ABI across the boundary; panics abort the hook and fail the device (Failed state), never unwind into the kernel.
 - Rust SDK crate (separate workspace under tools/ or a new sdk/) that builds `CODE` sections from safe Rust against the ABI.
 
-## 4. Preparatory phases (largest blast radius first; each commit bisectable, converts its users, LOCKING.md in the same commit)
+## 4. Preparatory phases (largest blast radius first; each converts its users and updates LOCKING.md)
 
 ### H0 — interrupt routing and firmware (prerequisites, Dell UEFI)
 - H0.1 IOAPIC (ACPI MADT, _PRT routing via ACPI tables), x86 IRQ domain; PIC only as fallback.
@@ -106,7 +106,7 @@ Size L; risk high (interrupt delivery is everything). Tests: MSI-X on virtio-net
 - `EthDev<H: EthHw>`: owns rx/tx locks, NAPI poll (budget, deliver after unlock, complete + rearm under rx, MISSED recheck), open/stop, stats, LOCKING rows move to `EthDev.{rx,tx}` (same class/order).
 - `EthHw` trait: irq_causes / irq_mask / irq_unmask -> bool / link_up / tx_post(desc set) / tx_clean / rx_post(buffers) / rx_clean(f) / doorbells / start / stop.
 - **Zero-copy (Q7):** per-RX-queue `PagePool` (Linux page_pool): pages DMA-mapped once, recycled when the stack frees the SkBuff; RX descriptors point at pool fragments; received frames become `SkBuff`s that reference pool pages (frag ownership + release callback) instead of copied buffers. TX: map `SkBuff` data (linear + frags) directly via the DMA API (streaming map, unmap on completion) with scatter/gather descriptors where the ring supports it; copy only below a small threshold (Linux copybreak). Requires: SkBuff page fragments + destructor (net/skb.rs), streaming DMA map/unmap (the API, kept and typed in M4, reshaped for the engine), cache sync on non-coherent arm64.
-- Converts e1000 and virtio-net (two commits, each gated).
+- Converts e1000 and virtio-net.
 - Host tests: fake `EthHw` (budget, rearm race), pool recycle, ring models; QEMU throughput baseline before/after.
 
 ### H4 — second families and descriptions
@@ -136,7 +136,7 @@ Bytecode/IR for complex escapes with a verifier; JIT only if measured; userspace
 1. H3 with e1000 + virtio-net (CI devices): engine boundary proven, zero-copy path in place, throughput not regressed.
 2. H4 e1000e (CI) + RTL8168g (Dell): cross-vendor (head/tail vs owner-bit rings), revisions, firmware.
 3. H5: the e1000e description loaded as a package from initramfs, unloaded, reloaded.
-Success: chip files contain no `unsafe`; e1000 and RTL8168g reduced to description + hooks (RTL8168g excl. PHY tables); host tests for engine, rings, pools, package validator; no throughput/latency regression; LOCKING.md engine section; LOC ledger per doc §8 D; every commit gated.
+Success: chip files contain no `unsafe`; e1000 and RTL8168g reduced to description + hooks (RTL8168g excl. PHY tables); host tests for engine, rings, pools, package validator; no throughput/latency regression; LOCKING.md engine section; LOC ledger per doc §8 D.
 
 ## 6. Risks
 - Interrupt routing (H0) gates all real-hardware work; MSI-X on arm64 needs ITS/v2m.

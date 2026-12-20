@@ -22,7 +22,7 @@ hk: stable-Rust (no nightly) no_std SMP kernel, x86-64 + aarch64, Linux syscall 
 - Small functions, short Linux-style names (`tcp_rcv`, `fib::lookup`). Design/style: `doc/STYLE.md`.
 - `unsafe`: `doc/UNSAFE.md` (wrapper first, `// SAFETY:` on every block, `# Safety` on every unsafe fn, no `static mut`, no refs into device memory). A safe fn that can cause UB is a bug.
 - `user/boot_tester` is no_std, provides its own `mem*`/`bcmp`.
-- Gate only the tip of a series, never each commit. Commits stay small, logical and meant to build alone (bisect). Develop privately, publish a curated series; fixes for gate or review findings go on top. A repro test lands with or after its fix.
+- Gate the tip of a series. Small, logical commits. Develop privately, publish a curated series; fixes for gate or review findings go on top. A repro test lands with or after its fix.
 
 ## Known issues, plan
 `BUGS.md`; phase order and scope: `doc/ROADMAP.md`.

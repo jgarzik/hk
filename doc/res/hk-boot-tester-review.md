@@ -70,7 +70,7 @@ Not for long; diagnosis and iteration cost more than wall time.
    `bt.tier=smoke`), as kselftest `TARGETS=`; `make check SUITE=net`, and the Linux
    runner passes the same arguments.
 3. **Tiers** (xfstests `quick`/`auto`): smoke (under 20 s, iteration), full (the
-   gate, every commit), slow (OOM, swapout, ratio and timing tests, stress) in
+   gate), slow (OOM, swapout, ratio and timing tests, stress) in
    `check-stress`.
 4. **Shards:** the full tier split across 2 to 4 parallel QEMU boots per arch,
    merged from KTAP (`tools/gate.sh` already runs boots in parallel).
@@ -107,8 +107,7 @@ Not for long; diagnosis and iteration cost more than wall time.
   subsystem's file through the harness.
 - No fixed sleeps or wider tolerances for flakes: event-based waits (pidfd, poll,
   eventfd handshakes), or the slow tier.
-- The smoke tier is not the gate: bisectability needs the full tier on every
-  commit.
+- The smoke tier is not the gate, which runs the full tier.
 
 ## Sources
 

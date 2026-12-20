@@ -164,7 +164,7 @@ package).
 ### Full build and test (recommended)
 
 ```bash
-make gate           # The per-commit gate (SUCCESS criteria: GATE-OK)
+make gate           # The full gate (SUCCESS criteria: GATE-OK)
 
 # Its parts, one at a time
 make check          # Build x86-64 + boot test
@@ -431,8 +431,8 @@ Or enable GDB for step-by-step debugging:
 
 ## Debian differential workload
 
-`nice make gate` runs `check-debian` and `check-debian-arm` through L7 on
-every commit. Install qemu-user-binfmt for foreign-architecture rootfs
+`nice make gate` runs `check-debian` and `check-debian-arm` through L7.
+Install qemu-user-binfmt for foreign-architecture rootfs
 builds. The rootfs builder clears `QEMU_CPU` so QEMU system CPU options
 do not affect user emulation. The builder needs unprivileged user namespaces and subordinate
 UID/GID ranges. Use `nice make check-debian DEBIAN_TARGET=l4` for a shorter

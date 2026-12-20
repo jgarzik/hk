@@ -214,7 +214,7 @@ a small set of audited wrappers (`kernel/arch/`, `kernel/mm/` core,
 drivers above those wrappers stay in safe Rust; see `doc/UNSAFE.md` and
 `doc/STYLE.md`.
 
-Every commit must pass `make gate` independently: formatting, warning-free
+The tip of a series must pass `make gate`: formatting, warning-free
 Clippy on `x86-64`, `aarch64`, and `lockdep`, host unit tests, and parallel
 QEMU boot suites against hk and reference Linux kernels. Phase-end gates add
 `LOCKDEP=1`, `OVERFLOW=1`, TCG runs, and multi-boot stress sweeps.
