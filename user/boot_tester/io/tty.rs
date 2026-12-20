@@ -1134,10 +1134,11 @@ fn write_fault(fd: i64) -> i64 {
     sys_write(fd as u64, unsafe { Span::new(8 as *mut u8, 4096) })
 }
 
-/// A child loops writes to the console that fault inside the write
-/// lock (Linux tty_write_lock: trylock, EAGAIN under O_NDELAY); an
-/// O_NONBLOCK writer of the same tty sees it held at some point.
-/// Without the lock two writers interleave inside one write
+/// A child's write sleeps for room, holding the write lock, as output is
+/// stopped (nothing may print meanwhile): an O_NONBLOCK writer gets
+/// EAGAIN before its buffer is looked at (Linux tty_write_lock:
+/// trylock under O_NDELAY). Without the lock two writers interleave
+/// inside one write
 fn test_write_atomic() {
     const NAME: &[u8] = b"TTY_WRITE_ATOMIC";
     let flags = O_WRONLY | O_NOCTTY;
@@ -1146,9 +1147,13 @@ fn test_write_atomic() {
     if fd < 0 || nb < 0 {
         return report(NAME, false, fd.min(nb));
     }
+    sys_ioctl(fd as i32, TCSBRK, 1);
+    sys_ioctl(fd as i32, TCXONC, TCOOFF);
     let pid = sys_fork();
     if pid == 0 {
-        while write_fault(fd) == EFAULT {}
+        // More than the UART's queue takes (flushed below)
+        let buf = [b' '; 1024];
+        while sys_write(fd as u64, &buf) > 0 {}
         sys_exit(1);
     }
     let end = now_sec() + 10;
@@ -1161,6 +1166,8 @@ fn test_write_atomic() {
         sys_kill(pid, SIGKILL);
         sys_wait4(pid, Some(&mut st), 0, None);
     }
+    sys_ioctl(fd as i32, TCFLSH, TCOFLUSH);
+    sys_ioctl(fd as i32, TCXONC, TCOON);
     sys_close(fd as u64);
     sys_close(nb as u64);
     let child_ok = pid > 0 && st & 0x7f == SIGKILL as i32;
