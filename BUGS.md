@@ -664,11 +664,6 @@ user_regset: gdb reads debug registers and FP state through them, arm64
 tracers change the syscall with NT_ARM_SYSTEM_CALL).
 PTRACE_SET_SYSCALL_INFO is unknown (EIO).
 
-PTRACE_TRACER_SIPID (`user/boot_tester/signal/ptrace_stop.rs`
-`test_tracer_sipid`) hung once in 20 `make check-stress OVERFLOW=1` x86
-boots (no output after PTRACE_SINGLESTEP_TRACE, boot timeout); not
-reproduced, cause unknown.
-
 ## NETLINK_ROUTE / SIOC* subset gaps
 
 **Location**: `net/netlink/rtnetlink.rs`, `net/core/neigh_nl.rs`, `net/devioctl.rs`

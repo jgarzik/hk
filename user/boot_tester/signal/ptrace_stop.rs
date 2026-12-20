@@ -471,8 +471,9 @@ fn sipid_tracee(ready: i32) -> ! {
     hk_syscall::sys_rt_sigprocmask(1, Some(&usr1), None);
     let b = 1u8;
     hk_syscall::sys_write(ready as u64, &b);
+    // Not pause(): a signal taken between the check and it would be lost
     while SIPID.load(core::sync::atomic::Ordering::SeqCst) == 0 {
-        hk_syscall::sys_pause();
+        crate::helpers::sleep_ms(1);
     }
     let pid = SIPID.load(core::sync::atomic::Ordering::SeqCst) as u32 as i32;
     hk_syscall::sys_write(ready as u64, &pid);
