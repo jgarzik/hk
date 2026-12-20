@@ -55,8 +55,11 @@ pub fn connect(s: &UnixSock, a: &[u8]) -> Result<(), KernelError> {
         let old = {
             let mut g = s.st.lock();
             let old = g.take();
-            if old.is_some() {
+            if let Some(ref o) = old {
                 s.set_state(CLOSE);
+                // Disconnect peer_wake while still holding `s.st` so a
+                // concurrent `poll(s)` cannot race relinking `peer_wake`.
+                peer_wake_disconnect(s, o);
             }
             old
         };
@@ -82,7 +85,13 @@ pub fn connect(s: &UnixSock, a: &[u8]) -> Result<(), KernelError> {
             }
             s.set_state(ESTABLISHED);
             other.set_state(ESTABLISHED);
-            gs.replace(other.clone())
+            let old = gs.replace(other.clone());
+            // Release `other.st` before acquiring `old.relay` (`st -> relay`)
+            drop(go);
+            if let Some(ref o) = old {
+                peer_wake_disconnect(s, o);
+            }
+            old
         };
         reconnected(s, old, Some(&other));
         return Ok(());
@@ -96,7 +105,6 @@ fn reconnected(s: &UnixSock, old: Option<Arc<UnixSock>>, new: Option<&Arc<UnixSo
     let Some(old) = old else {
         return;
     };
-    peer_wake_disconnect(s, &old);
     s.sk.write_space();
     if new.is_some_and(|n| n.id() == old.id()) {
         return;
@@ -256,13 +264,16 @@ fn peer_died(
         let mut g = s.st.lock();
         if is(&g, other) {
             s.set_state(CLOSE);
-            g.take()
+            let old = g.take();
+            if let Some(ref o) = old {
+                peer_wake_disconnect(s, o);
+            }
+            old
         } else {
             None
         }
     };
     if let Some(o) = was {
-        peer_wake_disconnect(s, &o);
         s.sk.write_space();
         disconnected(s, &o);
         return Err(KernelError::ConnectionRefused);
@@ -493,7 +504,10 @@ pub fn peer_wake_disconnect(s: &UnixSock, other: &UnixSock) {
     let _r = other.relay.lock();
     if s.peer_wake_to.load(Ordering::Acquire) == other.id() {
         other.peer_wait.remove_wait_queue(s.peer_wake());
-        s.peer_wake_to.store(0, Ordering::Release);
+        // CAS ensures a concurrent relink onto a new peer is never clobbered
+        let _ = s
+            .peer_wake_to
+            .compare_exchange(other.id(), 0, Ordering::AcqRel, Ordering::Relaxed);
     }
 }
 

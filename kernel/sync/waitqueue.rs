@@ -86,6 +86,10 @@ use crate::util::list::{Link, List};
 pub const WQ_EXCLUSIVE: u8 = 1;
 /// Unlinked by the waker that woke it (Linux autoremove_wake_function)
 pub const WQ_AUTOREMOVE: u8 = 2;
+/// Unlinked before invoking the wake callback (for one-shot relay callbacks
+/// such as AF_UNIX `peer_wake_relay` so `is_queued()` is already false
+/// when the callback clears its state and wakes pollers)
+pub const WQ_ONCE: u8 = 4;
 
 /// An entry's wake function (Linux wait_queue_func_t): called under the
 /// queue lock with the wake mode and key; true if it woke its waiter
@@ -271,7 +275,7 @@ impl WaitQueue {
     /// unix_dgram_peer_wake_relay)
     pub fn add_wait_queue_once(&self, w: Pin<&WaitEntry>) {
         let mut list = self.head.lock();
-        self.link(&mut list, w, WQ_AUTOREMOVE);
+        self.link(&mut list, w, WQ_ONCE);
     }
 
     /// Unlink `w` if it is on this queue (Linux remove_wait_queue)
@@ -590,6 +594,12 @@ impl WaitQueue {
             // SAFETY: linked entries are live (module docs)
             let e = unsafe { &*p };
             let flags = e.flags.load(Ordering::Relaxed);
+            if flags & WQ_ONCE != 0 {
+                // SAFETY: on this list; unlinked before invoking the
+                // callback so concurrent relinks see `is_queued() == false`
+                unsafe { list.remove(p) };
+                e.wq.store(core::ptr::null_mut(), Ordering::Release);
+            }
             if !e.func.unwrap_or(default_wake)(e, mode, key) {
                 continue;
             }
