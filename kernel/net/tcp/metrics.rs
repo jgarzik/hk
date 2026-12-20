@@ -10,9 +10,9 @@
 //! oldest one's block, its Fast Open state cleared (tcpm_new's reclaim).
 //! Each bucket is a spin leaf (Linux: tcp_metrics_lock and RCU for the
 //! chains, fastopen_seqlock for these fields); entries are allocated
-//! GFP_ATOMIC under it. hk keeps only the Fast Open fields: the rest of
-//! tcp_metrics (RTT, cwnd, ssthresh, reordering, the TCP_METRICS
-//! genetlink family) is missing.
+//! GFP_ATOMIC under it. A namespace's go with it ([`flush`]). hk keeps
+//! only the Fast Open fields: the rest of tcp_metrics (RTT, cwnd,
+//! ssthresh, reordering, the TCP_METRICS genetlink family) is missing.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -126,6 +126,23 @@ pub fn cache_get(net: Key, saddr: Ipv4Addr, daddr: Ipv4Addr, now: u64) -> (u16, 
     (e.mss, c)
 }
 
+/// Drop the blocks of the namespaces `nets`, which are going (Linux
+/// tcp_net_metrics_exit_batch): their addresses, part of the key, may be
+/// another's next
+pub fn flush(nets: &[alloc::sync::Arc<NetNamespace>]) {
+    let Some(t) = TABLE.get() else {
+        return;
+    };
+    for b in &t.buckets {
+        flush_bucket(b, |id| nets.iter().any(|n| net_id(n) == id));
+        crate::task::percpu::cond_resched();
+    }
+}
+
+fn flush_bucket(b: &Mutex<Vec<Entry>>, gone: impl Fn(usize) -> bool) {
+    b.lock().retain(|e| !gone(e.net));
+}
+
 /// Linux tcp_fastopen_cache_set: note the SYN-ACK's MSS and cookie
 /// (`cookie` None or empty: keep the old one, maybe switch option
 /// format, `try_exp`) and whether the SYN was lost, creating the block
@@ -223,5 +240,19 @@ mod tests {
         let d2 = Ipv4Addr(0x0a00_0003);
         cache_set(net, s, d2, 0, None, false, 1, 0);
         assert!(cache_get(net, s, d2, 0).1.exp);
+    }
+
+    /// A namespace's blocks go, another's on the same chain stay
+    #[test]
+    fn flush_one_namespace() {
+        init();
+        let (gone, kept) = (Key { id: 901, mix: 7 }, Key { id: 902, mix: 7 });
+        let (s, d) = (Ipv4Addr(0x0a00_0001), Ipv4Addr(0x0a00_0901));
+        for k in [gone, kept] {
+            cache_set(k, s, d, 1460, None, false, 0, 0);
+        }
+        flush_bucket(bucket(TABLE.get().unwrap(), gone, d), |id| id == 901);
+        assert_eq!(cache_get(gone, s, d, 0).0, 0);
+        assert_eq!(cache_get(kept, s, d, 0).0, 1460);
     }
 }

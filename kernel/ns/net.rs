@@ -612,8 +612,9 @@ fn put_net_last(ns: Arc<NetNamespace>) {
 /// Tear down the namespaces queued (Linux cleanup_net): unlist them so
 /// no walker finds them, unregister their devices (Linux
 /// default_device_exit_batch, loopback last) and end their TIME_WAIT
-/// entries (tcp_twsk_purge), wait for the callbacks queued meanwhile
-/// (rcu_barrier), then drop the passive references the list held
+/// entries (tcp_twsk_purge) and Fast Open cookies, wait for the callbacks
+/// queued meanwhile (rcu_barrier), then drop the passive references the
+/// list held
 fn cleanup_net() {
     let mut nets = Vec::new();
     let mut cur = CLEANUP_LIST.swap(null_mut(), Ordering::Acquire);
@@ -649,6 +650,7 @@ fn cleanup_net() {
         *net.loopback.write() = None;
     }
     crate::net::tcp::table::twsk_purge(&nets);
+    crate::net::tcp::metrics::flush(&nets);
     crate::sync::rcu::rcu_barrier();
 }
 
