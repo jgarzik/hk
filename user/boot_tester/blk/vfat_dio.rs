@@ -15,12 +15,12 @@
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, proc_kb, swap_off, swap_on};
 use crate::path::Path;
+use crate::uring::dio::Buf;
 use core::ffi::CStr;
 use hk_syscall::{
-    MADV_COLD, MADV_PAGEOUT, MAP_ANONYMOUS, MAP_PRIVATE, O_CREAT, O_RDWR, O_TRUNC, PROT_READ,
-    PROT_WRITE, Span, Stat, sys_close, sys_fallocate, sys_fstat, sys_fsync, sys_ftruncate,
-    sys_madvise, sys_mkdir, sys_mmap, sys_mount, sys_munmap, sys_open, sys_pread64, sys_pwrite64,
-    sys_rmdir, sys_umount2, sys_unlink,
+    MADV_COLD, MADV_PAGEOUT, O_CREAT, O_RDWR, O_TRUNC, Stat, sys_close, sys_fallocate, sys_fstat,
+    sys_fsync, sys_ftruncate, sys_madvise, sys_mkdir, sys_mount, sys_munmap, sys_open, sys_pread64,
+    sys_pwrite64, sys_rmdir, sys_umount2, sys_unlink,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
@@ -67,50 +67,6 @@ fn mount(p1: &BlkDev) -> i64 {
         0,
         Some(c"iocharset=cp437"),
     )
-}
-
-/// Anonymous memory (page aligned), unmapped when dropped
-struct Buf {
-    at: u64,
-    len: usize,
-}
-
-impl Buf {
-    fn new(len: usize) -> Result<Self, (&'static [u8], i64)> {
-        let p = sys_mmap(
-            0,
-            len as u64,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
-            -1,
-            0,
-        );
-        check(b"mmap", p > 0, p)?;
-        Ok(Self { at: p as u64, len })
-    }
-
-    fn ptr(&self, off: usize) -> *mut u8 {
-        (self.at + off as u64) as *mut u8
-    }
-
-    /// `n` bytes at `off` for the kernel
-    fn span(&self, off: usize, n: usize) -> Span {
-        assert!(off + n <= self.len);
-        // SAFETY: inside the live mapping; callers drop what `bytes` gave
-        // them before they pass the same bytes to a call
-        unsafe { Span::new(self.ptr(off), n) }
-    }
-
-    fn bytes(&self, off: usize, n: usize) -> &mut [u8] {
-        // SAFETY: inside the mapping, which lives as long as `self`
-        unsafe { core::slice::from_raw_parts_mut(self.ptr(off), n) }
-    }
-}
-
-impl Drop for Buf {
-    fn drop(&mut self) {
-        sys_munmap(self.at, self.len as u64);
-    }
 }
 
 /// /tmp/vfat_dio/<name>
@@ -167,13 +123,13 @@ fn size_of(fd: i32) -> i64 {
 
 /// Where on vda1 the units of `kind` are, read with O_DIRECT through
 /// `buf` (1 MiB): out[i] = the byte offset of unit i, -1 if not found
-fn scan(p1: &BlkDev, buf: &Buf, kind: u8, out: &mut [i64]) -> R {
+fn scan(p1: &BlkDev, buf: &mut Buf, kind: u8, out: &mut [i64]) -> R {
     out.fill(-1);
     let fd = sys_open(&p1.path(), O_RDWR | O_DIRECT, 0) as i32;
     check(b"open vda1", fd >= 0, fd as i64)?;
     let mut off = 0;
     while off < PART {
-        let n = sys_pread64(fd, buf.span(0, MIB), off as i64);
+        let n = sys_pread64(fd, buf.bytes_mut(0, MIB), off as i64);
         if n != MIB as i64 {
             sys_close(fd as u64);
             return check(b"scan read", false, n);
@@ -194,11 +150,11 @@ fn scan(p1: &BlkDev, buf: &Buf, kind: u8, out: &mut [i64]) -> R {
 
 /// Overwrite the unit at byte `off` of vda1 with unit `idx` of `kind`,
 /// straight to the disk
-fn poke(p1: &BlkDev, buf: &Buf, off: i64, kind: u8, idx: u32) -> R {
-    tag(buf.bytes(0, UNIT), kind, idx);
+fn poke(p1: &BlkDev, buf: &mut Buf, off: i64, kind: u8, idx: u32) -> R {
+    tag(buf.bytes_mut(0, UNIT), kind, idx);
     let fd = sys_open(&p1.path(), O_RDWR | O_DIRECT, 0) as i32;
     check(b"open vda1", fd >= 0, fd as i64)?;
-    let w = sys_pwrite64(fd, buf.span(0, UNIT), off);
+    let w = sys_pwrite64(fd, buf.bytes(0, UNIT), off);
     sys_close(fd as u64);
     check(b"poke", w == UNIT as i64, w)
 }
@@ -207,53 +163,53 @@ fn poke(p1: &BlkDev, buf: &Buf, off: i64, kind: u8, idx: u32) -> R {
 /// a write past the initialized bytes goes through the cache (any
 /// alignment) and is read back; at or past the end a read is 0 first
 fn align() -> R {
-    let b = Buf::new(4 * 4096)?;
-    tag_all(b.bytes(0, 8192), b'A', 0);
+    let mut b = Buf::new(4 * 4096)?;
+    tag_all(b.bytes_mut(0, 8192), b'A', 0);
     put(b"ALIGN.BIN", b.bytes(0, 8192))?;
     let fd = open(b"ALIGN.BIN", O_RDWR | O_DIRECT);
     check(b"open", fd >= 0, fd as i64)?;
-    let r = align_fd(fd, &b);
+    let r = align_fd(fd, &mut b);
     sys_close(fd as u64);
     sys_unlink(&path(b"ALIGN.BIN"));
     r
 }
 
-fn align_fd(fd: i32, b: &Buf) -> R {
+fn align_fd(fd: i32, b: &mut Buf) -> R {
     for (what, r) in [
-        (&b"write pos"[..], sys_pwrite64(fd, b.span(0, 512), 100)),
-        (b"write len", sys_pwrite64(fd, b.span(0, 100), 0)),
-        (b"write mem", sys_pwrite64(fd, b.span(1, 512), 0)),
-        (b"read pos", sys_pread64(fd, b.span(0, 512), 100)),
-        (b"read len", sys_pread64(fd, b.span(0, 100), 0)),
-        (b"read mem", sys_pread64(fd, b.span(1, 512), 0)),
+        (&b"write pos"[..], sys_pwrite64(fd, b.bytes(0, 512), 100)),
+        (b"write len", sys_pwrite64(fd, b.bytes(0, 100), 0)),
+        (b"write mem", sys_pwrite64(fd, b.bytes(1, 512), 0)),
+        (b"read pos", sys_pread64(fd, b.bytes_mut(0, 512), 100)),
+        (b"read len", sys_pread64(fd, b.bytes_mut(0, 100), 0)),
+        (b"read mem", sys_pread64(fd, b.bytes_mut(1, 512), 0)),
     ] {
         check(what, r == EINVAL, r)?;
     }
-    let r = sys_pread64(fd, b.span(1, 100), 8192);
+    let r = sys_pread64(fd, b.bytes_mut(1, 100), 8192);
     check(b"read at end", r == 0, r)?;
-    let r = sys_pread64(fd, b.span(1, 100), 20000);
+    let r = sys_pread64(fd, b.bytes_mut(1, 100), 20000);
     check(b"read past end", r == 0, r)?;
     // Past the end, misaligned: through the cache
-    tag(b.bytes(8192, UNIT), b'B', 0);
-    let w = sys_pwrite64(fd, b.span(8193, 100), 8192);
+    tag(b.bytes_mut(8192, UNIT), b'B', 0);
+    let w = sys_pwrite64(fd, b.bytes(8193, 100), 8192);
     check(b"extend unaligned", w == 100, w)?;
     check(b"size", size_of(fd) == 8292, size_of(fd))?;
     // Inside the block that write initialized (Linux mmu_private is its
     // end): direct, so EINVAL misaligned; that drops mmu_private back
     // to the size, and the same write then goes through the cache
-    let w = sys_pwrite64(fd, b.span(8193, 512), 8192);
+    let w = sys_pwrite64(fd, b.bytes(8193, 512), 8192);
     check(b"in last block", w == EINVAL, w)?;
-    let w = sys_pwrite64(fd, b.span(8193, 512), 8192);
+    let w = sys_pwrite64(fd, b.bytes(8193, 512), 8192);
     check(b"past size again", w == 512, w)?;
     check(b"size 2", size_of(fd) == 8704, size_of(fd))?;
     // Aligned, past the end
-    tag_all(b.bytes(4096, 4096), b'C', 0);
-    let w = sys_pwrite64(fd, b.span(4096, 4096), 8704);
+    tag_all(b.bytes_mut(4096, 4096), b'C', 0);
+    let w = sys_pwrite64(fd, b.bytes(4096, 4096), 8704);
     check(b"extend aligned", w == 4096, w)?;
     // All of it read back through the cache
     let bf = open(b"ALIGN.BIN", O_RDWR);
-    let back = Buf::new(4 * 4096)?;
-    let n = sys_pread64(bf, back.span(0, 16384), 0);
+    let mut back = Buf::new(4 * 4096)?;
+    let n = sys_pread64(bf, back.bytes_mut(0, 16384), 0);
     sys_close(bf as u64);
     check(b"read back", n == 12800, n)?;
     let got = back.bytes(0, 12800);
@@ -269,24 +225,24 @@ fn align_fd(fd: i32, b: &Buf) -> R {
 /// At or past the end a read is 0; across it, cut at the size (the
 /// last block read whole); misaligned across it: EINVAL
 fn eof() -> R {
-    let b = Buf::new(8192)?;
-    tag_all(b.bytes(0, 1024), b'E', 0);
+    let mut b = Buf::new(8192)?;
+    tag_all(b.bytes_mut(0, 1024), b'E', 0);
     put(b"EOF.BIN", b.bytes(0, 1000))?;
     let fd = open(b"EOF.BIN", O_RDWR | O_DIRECT);
     check(b"open", fd >= 0, fd as i64)?;
     let r = (|| {
-        let got = Buf::new(8192)?;
-        let n = sys_pread64(fd, got.span(0, 4096), 0);
+        let mut got = Buf::new(8192)?;
+        let n = sys_pread64(fd, got.bytes_mut(0, 4096), 0);
         check(b"from 0", n == 1000, n)?;
         check(b"data", got.bytes(0, 1000) == b.bytes(0, 1000), 0)?;
-        let n = sys_pread64(fd, got.span(0, 1024), 512);
+        let n = sys_pread64(fd, got.bytes_mut(0, 1024), 512);
         check(b"from 512", n == 488, n)?;
         check(b"data 512", got.bytes(0, 488) == b.bytes(512, 488), 1)?;
         for at in [1024, 1536, 4096] {
-            let n = sys_pread64(fd, got.span(0, 512), at);
+            let n = sys_pread64(fd, got.bytes_mut(0, 512), at);
             check(b"past end", n == 0, n)?;
         }
-        let n = sys_pread64(fd, got.span(1, 1024), 0);
+        let n = sys_pread64(fd, got.bytes_mut(1, 1024), 0);
         check(b"misaligned across", n == EINVAL, n)
     })();
     sys_close(fd as u64);
@@ -298,24 +254,24 @@ fn eof() -> R {
 /// a buffered reader with the old pages cached sees it
 fn write_disk(p1: &BlkDev) -> R {
     const N: usize = 16;
-    let b = Buf::new(MIB)?;
-    tag_all(b.bytes(0, N * UNIT), b'V', 0);
+    let mut b = Buf::new(MIB)?;
+    tag_all(b.bytes_mut(0, N * UNIT), b'V', 0);
     put(b"WDISK.BIN", b.bytes(0, N * UNIT))?;
     let bf = open(b"WDISK.BIN", O_RDWR);
     let df = open(b"WDISK.BIN", O_RDWR | O_DIRECT);
     let r = (|| {
         check(b"open", bf >= 0 && df >= 0, bf.min(df) as i64)?;
-        let got = Buf::new(N * UNIT)?;
-        let n = sys_pread64(bf, got.span(0, N * UNIT), 0);
+        let mut got = Buf::new(N * UNIT)?;
+        let n = sys_pread64(bf, got.bytes_mut(0, N * UNIT), 0);
         check(b"cache it", n == (N * UNIT) as i64, n)?;
-        tag_all(b.bytes(0, N * UNIT), b'W', 0);
-        let w = sys_pwrite64(df, b.span(0, N * UNIT), 0);
+        tag_all(b.bytes_mut(0, N * UNIT), b'W', 0);
+        let w = sys_pwrite64(df, b.bytes(0, N * UNIT), 0);
         check(b"direct write", w == (N * UNIT) as i64, w)?;
         let mut at = [0i64; N];
-        scan(p1, &b, b'W', &mut at)?;
+        scan(p1, &mut b, b'W', &mut at)?;
         let missing = at.iter().filter(|&&o| o < 0).count();
         check(b"on disk", missing == 0, missing as i64)?;
-        let n = sys_pread64(bf, got.span(0, N * UNIT), 0);
+        let n = sys_pread64(bf, got.bytes_mut(0, N * UNIT), 0);
         check(b"buffered", n == (N * UNIT) as i64, n)?;
         check(b"buffered data", tagged(got.bytes(0, N * UNIT), b'W', 0), 0)
     })();
@@ -331,29 +287,28 @@ fn write_disk(p1: &BlkDev) -> R {
 fn read_disk(p1: &BlkDev) -> R {
     const N: usize = 3072;
     const LEN: usize = N * UNIT;
-    let b = Buf::new(2 * MIB)?;
-    tag_all(b.bytes(0, LEN), b'R', 0);
+    let mut b = Buf::new(2 * MIB)?;
+    tag_all(b.bytes_mut(0, LEN), b'R', 0);
     put(b"RDISK.BIN", b.bytes(0, LEN))?;
     let bf = open(b"RDISK.BIN", O_RDWR);
     let df = open(b"RDISK.BIN", O_RDWR | O_DIRECT);
     let r = (|| {
         check(b"open", bf >= 0 && df >= 0, bf.min(df) as i64)?;
-        let n = sys_pread64(bf, b.span(0, LEN), 0);
+        let n = sys_pread64(bf, b.bytes_mut(0, LEN), 0);
         check(b"cache it", n == LEN as i64, n)?;
-        let offs = Buf::new(N * 8)?;
-        // SAFETY: the mapping holds N i64s, page aligned
-        let at = unsafe { core::slice::from_raw_parts_mut(offs.ptr(0) as *mut i64, N) };
-        scan(p1, &b, b'R', at)?;
+        let mut offs = Buf::new(N * 8)?;
+        let at = offs.slice_mut::<i64>(0, N);
+        scan(p1, &mut b, b'R', at)?;
         let missing = at.iter().filter(|&&o| o < 0).count();
         check(b"found", missing == 0, missing as i64)?;
-        poke(p1, &b, at[5], b'X', 5)?;
-        poke(p1, &b, at[3000], b'X', 3000)?;
+        poke(p1, &mut b, at[5], b'X', 5)?;
+        poke(p1, &mut b, at[3000], b'X', 3000)?;
         // Buffered, not written back: the direct read writes it back
-        tag(b.bytes(0, UNIT), b'Y', 20);
-        let w = sys_pwrite64(bf, b.span(0, UNIT), 20 * UNIT as i64);
+        tag(b.bytes_mut(0, UNIT), b'Y', 20);
+        let w = sys_pwrite64(bf, b.bytes(0, UNIT), 20 * UNIT as i64);
         check(b"buffered write", w == UNIT as i64, w)?;
-        b.bytes(0, LEN).fill(0);
-        let n = sys_pread64(df, b.span(0, LEN), 0);
+        b.bytes_mut(0, LEN).fill(0);
+        let n = sys_pread64(df, b.bytes_mut(0, LEN), 0);
         check(b"direct read", n == LEN as i64, n)?;
         let got = b.bytes(0, LEN);
         for i in 0..N {
@@ -378,17 +333,17 @@ fn read_disk(p1: &BlkDev) -> R {
 /// the start and from the middle, and see a cluster changed on disk
 fn frag(p1: &BlkDev) -> R {
     const N: usize = 64;
-    let b = Buf::new(MIB)?;
+    let mut b = Buf::new(MIB)?;
     let fa = open(b"FRAGA.BIN", O_RDWR | O_CREAT | O_TRUNC);
     let fb = open(b"FRAGB.BIN", O_RDWR | O_CREAT | O_TRUNC);
     check(b"create", fa >= 0 && fb >= 0, fa.min(fb) as i64)?;
     let mut ok = true;
     for i in 0..N {
-        tag(b.bytes(0, UNIT), b'F', i as u32);
-        tag(b.bytes(UNIT, UNIT), b'G', i as u32);
+        tag(b.bytes_mut(0, UNIT), b'F', i as u32);
+        tag(b.bytes_mut(UNIT, UNIT), b'G', i as u32);
         let at = (i * UNIT) as i64;
-        ok &= sys_pwrite64(fa, b.span(0, UNIT), at) == UNIT as i64;
-        ok &= sys_pwrite64(fb, b.span(UNIT, UNIT), at) == UNIT as i64;
+        ok &= sys_pwrite64(fa, b.bytes(0, UNIT), at) == UNIT as i64;
+        ok &= sys_pwrite64(fb, b.bytes(UNIT, UNIT), at) == UNIT as i64;
     }
     ok &= sys_fsync(fa) == 0 && sys_fsync(fb) == 0;
     sys_close(fa as u64);
@@ -397,21 +352,21 @@ fn frag(p1: &BlkDev) -> R {
     let r = (|| {
         check(b"grow", ok, 0)?;
         let mut at = [0i64; N];
-        scan(p1, &b, b'F', &mut at)?;
+        scan(p1, &mut b, b'F', &mut at)?;
         let missing = at.iter().filter(|&&o| o < 0).count();
         check(b"found", missing == 0, missing as i64)?;
         let breaks = at.windows(2).filter(|w| w[1] != w[0] + UNIT as i64).count();
         check(b"fragmented", breaks >= N / 2, breaks as i64)?;
         let bf = open(b"FRAGA.BIN", O_RDWR);
-        let n = sys_pread64(bf, b.span(0, N * UNIT), 0);
+        let n = sys_pread64(bf, b.bytes_mut(0, N * UNIT), 0);
         sys_close(bf as u64);
         check(b"cache it", n == (N * UNIT) as i64, n)?;
-        poke(p1, &b, at[9], b'Z', 9)?;
+        poke(p1, &mut b, at[9], b'Z', 9)?;
         let df = open(b"FRAGA.BIN", O_RDWR | O_DIRECT);
         check(b"open", df >= 0, df as i64)?;
-        b.bytes(0, N * UNIT).fill(0);
-        let n = sys_pread64(df, b.span(0, N * UNIT), 0);
-        let m = sys_pread64(df, b.span(N * UNIT, 4096), 7 * UNIT as i64);
+        b.bytes_mut(0, N * UNIT).fill(0);
+        let n = sys_pread64(df, b.bytes_mut(0, N * UNIT), 0);
+        let m = sys_pread64(df, b.bytes_mut(N * UNIT, 4096), 7 * UNIT as i64);
         sys_close(df as u64);
         check(b"direct read", n == (N * UNIT) as i64, n)?;
         check(b"from the middle", m == 4096, m)?;
@@ -438,23 +393,23 @@ fn frag(p1: &BlkDev) -> R {
 /// the end, which reads that block from the disk, finds zeros past the
 /// size, not what a truncate left there
 fn eof_tail() -> R {
-    let b = Buf::new(8192)?;
-    b.bytes(0, 2048).fill(b'X');
+    let mut b = Buf::new(8192)?;
+    b.bytes_mut(0, 2048).fill(b'X');
     put(b"TAIL.BIN", b.bytes(0, 2048))?;
     let fd = open(b"TAIL.BIN", O_RDWR);
     check(b"open", fd >= 0, fd as i64)?;
     // The last block keeps its cluster and the old bytes past 1100
     let t = sys_ftruncate(fd, 1100);
-    b.bytes(0, 50).fill(b'Y');
-    let w = sys_pwrite64(fd, b.span(0, 50), 1050);
+    b.bytes_mut(0, 50).fill(b'Y');
+    let w = sys_pwrite64(fd, b.bytes(0, 50), 1050);
     sys_close(fd as u64);
     let r = (|| {
         check(b"truncate", t == 0, t)?;
         check(b"write", w == 50, w)?;
         let df = open(b"TAIL.BIN", O_RDWR | O_DIRECT);
         check(b"open direct", df >= 0, df as i64)?;
-        b.bytes(0, 4096).fill(0xEE);
-        let n = sys_pread64(df, b.span(0, 1536), 0);
+        b.bytes_mut(0, 4096).fill(0xEE);
+        let n = sys_pread64(df, b.bytes_mut(0, 1536), 0);
         sys_close(df as u64);
         check(b"read", n == 1100, n)?;
         let got = b.bytes(0, 1536);
@@ -476,8 +431,8 @@ fn eof_tail() -> R {
 /// write past the size)
 fn write_short() -> R {
     const KEEP_SIZE: i32 = 1;
-    let b = Buf::new(2 * 4096)?;
-    b.bytes(0, 8192).fill(b'S');
+    let mut b = Buf::new(2 * 4096)?;
+    b.bytes_mut(0, 8192).fill(b'S');
     put(b"SHORT.BIN", b.bytes(0, 8192))?;
     let fd = open(b"SHORT.BIN", O_RDWR);
     check(b"open", fd >= 0, fd as i64)?;
@@ -489,7 +444,8 @@ fn write_short() -> R {
     let f = sys_fallocate(fd, KEEP_SIZE, 0, 65536);
     let before = blocks(fd);
     // The second page of the source is gone: the write stops there
-    sys_munmap(b.at + 4096, 4096);
+    let b = b.into_map();
+    sys_munmap(b.addr() + 4096, 4096);
     let w = sys_pwrite64(fd, b.span(0, 8192), 0);
     let after = blocks(fd);
     sys_close(fd as u64);
@@ -510,8 +466,8 @@ fn write_short() -> R {
 fn swapfile_io() -> R {
     const PAGES: usize = 256;
     const ANON: usize = 64;
-    let b = Buf::new(PAGES * 4096)?;
-    let hdr = b.bytes(0, 4096);
+    let mut b = Buf::new(PAGES * 4096)?;
+    let hdr = b.bytes_mut(0, 4096);
     hdr.fill(0);
     // union swap_header: info.version at 1024, info.last_page at 1028
     hdr[1024..1028].copy_from_slice(&1u32.to_ne_bytes());
@@ -527,29 +483,27 @@ fn swapfile_io() -> R {
         check(b"swapon", on == 0, on)?;
         again = swap_on(&q);
         check(b"swapon other path", again == EBUSY, again)?;
-        let a = Buf::new(ANON * 4096)?;
+        let mut a = Buf::new(ANON * 4096)?;
         let word = |i: usize| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let words = |a: &Buf| {
-            // SAFETY: the mapping holds ANON pages of u64s, page aligned
-            unsafe { core::slice::from_raw_parts_mut(a.ptr(0) as *mut u64, ANON * 512) }
-        };
-        for (i, w) in words(&a).iter_mut().enumerate() {
+        for (i, w) in a.slice_mut::<u64>(0, ANON * 512).iter_mut().enumerate() {
             *w = word(i);
         }
-        sys_madvise(a.at, (ANON * 4096) as u64, MADV_COLD);
-        let m = sys_madvise(a.at, (ANON * 4096) as u64, MADV_PAGEOUT);
+        sys_madvise(a.addr(0), (ANON * 4096) as u64, MADV_COLD);
+        let m = sys_madvise(a.addr(0), (ANON * 4096) as u64, MADV_PAGEOUT);
         check(b"pageout", m == 0, m)?;
         let vs = proc_kb(c"/proc/self/status", b"VmSwap:");
         check(b"swapped", vs > 0, vs)?;
-        let bad = words(&a)
+        let bad = a
+            .slice::<u64>(0, ANON * 512)
             .iter()
             .enumerate()
             .position(|(i, &w)| w != word(i));
         check(b"data", bad.is_none(), bad.map_or(0, |i| i as i64))?;
-        sys_madvise(a.at, (ANON * 4096) as u64, MADV_PAGEOUT);
+        sys_madvise(a.addr(0), (ANON * 4096) as u64, MADV_PAGEOUT);
         let off = swap_off(&q);
         check(b"swapoff other path", off == 0, off)?;
-        let bad = words(&a)
+        let bad = a
+            .slice::<u64>(0, ANON * 512)
             .iter()
             .enumerate()
             .position(|(i, &w)| w != word(i));
@@ -577,8 +531,8 @@ fn swapon_full() -> R {
     const N: usize = 40;
     const PAGES: usize = 8;
     const EPERM: i64 = -1;
-    let b = Buf::new(PAGES * 4096)?;
-    let hdr = b.bytes(0, 4096);
+    let mut b = Buf::new(PAGES * 4096)?;
+    let hdr = b.bytes_mut(0, 4096);
     hdr.fill(0);
     hdr[1024..1028].copy_from_slice(&1u32.to_ne_bytes());
     hdr[1028..1032].copy_from_slice(&(PAGES as u32 - 1).to_ne_bytes());
@@ -622,9 +576,9 @@ fn hole(p1: &BlkDev) -> R {
     let r = entry_size(p1, NAME, 4096).and_then(|()| {
         let fd = open(b"HOLE.BIN", O_RDWR | O_DIRECT);
         check(b"open", fd >= 0, fd as i64)?;
-        let b = Buf::new(4096)?;
-        b.bytes(0, 4096).fill(0xa5);
-        let n = sys_pread64(fd, b.span(0, 4096), 0);
+        let mut b = Buf::new(4096)?;
+        b.bytes_mut(0, 4096).fill(0xa5);
+        let n = sys_pread64(fd, b.bytes_mut(0, 4096), 0);
         sys_close(fd as u64);
         check(b"read", n == 4096, n)?;
         let nz = b.bytes(0, 4096).iter().position(|&c| c != 0);
@@ -650,13 +604,13 @@ fn entry_size(p1: &BlkDev, name: &[u8; 11], size: u32) -> R {
 /// The first live short entry `name` on vda1 (not deleted, not a long
 /// name piece) gets `size`, written straight to the disk
 fn poke_entry(p1: &BlkDev, name: &[u8; 11], size: u32) -> R {
-    let buf = Buf::new(MIB)?;
+    let mut buf = Buf::new(MIB)?;
     let fd = sys_open(&p1.path(), O_RDWR | O_DIRECT, 0) as i32;
     check(b"open vda1", fd >= 0, fd as i64)?;
     let r = (|| {
         let mut off = 0;
         while off < PART {
-            let n = sys_pread64(fd, buf.span(0, MIB), off as i64);
+            let n = sys_pread64(fd, buf.bytes_mut(0, MIB), off as i64);
             check(b"entry scan", n == MIB as i64, n)?;
             let hit = buf
                 .bytes(0, MIB)
@@ -664,9 +618,10 @@ fn poke_entry(p1: &BlkDev, name: &[u8; 11], size: u32) -> R {
                 .position(|e| &e[..11] == name && e[11] != 0x0f);
             if let Some(k) = hit {
                 let e = k * 32;
-                buf.bytes(e + 28, 4).copy_from_slice(&size.to_le_bytes());
+                buf.bytes_mut(e + 28, 4)
+                    .copy_from_slice(&size.to_le_bytes());
                 let unit = e / UNIT * UNIT;
-                let w = sys_pwrite64(fd, buf.span(unit, UNIT), (off + unit) as i64);
+                let w = sys_pwrite64(fd, buf.bytes(unit, UNIT), (off + unit) as i64);
                 return check(b"entry write", w == UNIT as i64, w);
             }
             off += MIB;
@@ -684,24 +639,24 @@ fn poke_entry(p1: &BlkDev, name: &[u8; 11], size: u32) -> R {
 /// has it
 fn partial_wb(p1: &BlkDev) -> R {
     const N: usize = 4096 / UNIT;
-    let b = Buf::new(MIB)?;
-    tag_all(b.bytes(0, N * UNIT), b'P', 0);
+    let mut b = Buf::new(MIB)?;
+    tag_all(b.bytes_mut(0, N * UNIT), b'P', 0);
     put(b"PARTWB.BIN", b.bytes(0, N * UNIT))?;
     let fd = open(b"PARTWB.BIN", O_RDWR);
     let r = (|| {
         check(b"open", fd >= 0, fd as i64)?;
         let mut at = [0i64; N];
-        scan(p1, &b, b'P', &mut at)?;
+        scan(p1, &mut b, b'P', &mut at)?;
         let missing = at.iter().filter(|&&o| o < 0).count();
         check(b"found", missing == 0, missing as i64)?;
-        tag(b.bytes(0, UNIT), b'Q', 0);
-        let w = sys_pwrite64(fd, b.span(0, UNIT), 0);
+        tag(b.bytes_mut(0, UNIT), b'Q', 0);
+        let w = sys_pwrite64(fd, b.bytes(0, UNIT), 0);
         check(b"buffered write", w == UNIT as i64, w)?;
-        poke(p1, &b, at[1], b'Q', 1)?;
+        poke(p1, &mut b, at[1], b'Q', 1)?;
         let s = sys_fsync(fd);
         check(b"fsync", s == 0, s)?;
         let mut got = [0i64; N];
-        scan(p1, &b, b'Q', &mut got)?;
+        scan(p1, &mut b, b'Q', &mut got)?;
         check(b"written block", got[0] == at[0], got[0])?;
         check(b"neighbour kept", got[1] == at[1], got[1])
     })();

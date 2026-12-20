@@ -16,10 +16,11 @@
 use crate::blk::dsync::p3_start;
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, linux_at_least};
+use hk_syscall::{Anon, Dst, Map, Src};
 use hk_syscall::{
-    IoIn, IoOut, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_RDONLY, O_RDWR, PROT_READ, PROT_WRITE,
-    Span, sys_close, sys_mmap, sys_munmap, sys_open, sys_pread64, sys_preadv, sys_preadv2,
-    sys_pwrite64, sys_pwritev, sys_pwritev2,
+    IoIn, IoOut, MAP_SHARED, O_RDONLY, O_RDWR, PROT_READ, PROT_WRITE, sys_close, sys_mmap,
+    sys_munmap, sys_open, sys_pread64, sys_preadv, sys_preadv2, sys_pwrite64, sys_pwritev,
+    sys_pwritev2,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
@@ -90,47 +91,35 @@ fn pat(off: u64) -> u8 {
     w.to_le_bytes()[(off % 4) as usize]
 }
 
-/// Anonymous memory, unmapped when dropped
-struct Buf {
-    at: u64,
-    len: u64,
-}
+/// Private anonymous memory for a test's data
+struct Buf(Anon);
 
 impl Buf {
     fn new(len: u64) -> Result<Self, (&'static [u8], i64)> {
-        let p = sys_mmap(
-            0,
-            len,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
-            -1,
-            0,
-        );
-        check(b"mmap", p > 0, p)?;
-        Ok(Self { at: p as u64, len })
+        Anon::new(len as usize)
+            .map(Self)
+            .map_err(|e| (&b"mmap"[..], e))
     }
 
-    fn ptr(&self, off: u64) -> *mut u8 {
-        (self.at + off) as *mut u8
+    fn bytes(&self, off: u64, n: u64) -> &[u8] {
+        self.0.bytes(off as usize, n as usize)
     }
 
-    /// `n` bytes at `off` for the kernel
-    fn span(&self, off: u64, n: u64) -> Span {
-        assert!(off + n <= self.len);
-        // SAFETY: inside the live mapping; callers drop what `bytes` gave
-        // them before they pass the same bytes to a call
-        unsafe { Span::new(self.ptr(off), n as usize) }
+    fn bytes_mut(&mut self, off: u64, n: u64) -> &mut [u8] {
+        self.0.bytes_mut(off as usize, n as usize)
     }
 
-    fn bytes(&self, off: u64, n: u64) -> &mut [u8] {
-        // SAFETY: inside the mapping, which lives as long as `self`
-        unsafe { core::slice::from_raw_parts_mut(self.ptr(off), n as usize) }
+    /// A segment for each (offset, length), none over another
+    fn parts<const N: usize>(&mut self, at: [(u64, u64); N]) -> [IoOut<'_>; N] {
+        let len = at.iter().map(|&(o, n)| o + n).max().unwrap_or(0);
+        let at = at.map(|(o, n)| o as usize..(o + n) as usize);
+        let parts = self.bytes_mut(0, len).get_disjoint_mut(at);
+        parts.expect("segments overlap").map(IoOut::new)
     }
-}
 
-impl Drop for Buf {
-    fn drop(&mut self) {
-        sys_munmap(self.at, self.len);
+    /// The mapping, for a test that changes it
+    fn into_map(self) -> Map {
+        self.0.into_map()
     }
 }
 
@@ -162,52 +151,49 @@ fn same(what: &'static [u8], a: &[u8], b: &[u8]) -> R {
     check(what, bad.is_none(), bad.map_or(0, |i| i as i64))
 }
 
-fn pread(fd: i32, p: *mut u8, n: u64, off: u64) -> i64 {
-    // SAFETY: callers pass part of a live `Buf`, or an address the kernel
-    // refuses
-    let buf = unsafe { Span::new(p, n as usize) };
+fn pread(fd: i32, buf: impl Dst, off: u64) -> i64 {
     sys_pread64(fd, buf, off as i64)
 }
 
-fn pwrite(fd: i32, p: *const u8, n: u64, off: u64) -> i64 {
-    // SAFETY: as in `pread`; a write only reads it
-    let buf = unsafe { Span::new(p.cast_mut(), n as usize) };
+fn pwrite(fd: i32, buf: impl Src, off: u64) -> i64 {
     sys_pwrite64(fd, buf, off as i64)
 }
 
-fn rw2(fd: i32, buf: Span, off: u64, flags: i32, write: bool) -> i64 {
-    if write {
-        sys_pwritev2(fd, &[IoIn::new(buf)], off as i64, flags)
-    } else {
-        sys_preadv2(fd, &mut [IoOut::new(buf)], off as i64, flags)
-    }
+/// preadv2 of one segment
+fn read2(fd: i32, buf: &mut [u8], off: u64, flags: i32) -> i64 {
+    sys_preadv2(fd, &mut [IoOut::new(buf)], off as i64, flags)
+}
+
+/// pwritev2 of one segment
+fn write2(fd: i32, buf: &[u8], off: u64, flags: i32) -> i64 {
+    sys_pwritev2(fd, &[IoIn::new(buf)], off as i64, flags)
 }
 
 /// Put the pattern back at `off`.. with direct writes (which also drop
 /// what the cache held there)
 fn restore(f: &Fds, off: u64, len: u64) -> R {
-    let b = Buf::new(len)?;
-    fill_pat(b.bytes(0, len), off);
-    let w = pwrite(f.d, b.ptr(0), len, off);
+    let mut b = Buf::new(len)?;
+    fill_pat(b.bytes_mut(0, len), off);
+    let w = pwrite(f.d, b.bytes(0, len), off);
     check(b"restore", w == len as i64, w)
 }
 
 /// Aligned direct reads and writes round trip; the pattern is intact
 fn rw(f: &Fds) -> R {
     const N: u64 = 65536;
-    let a = Buf::new(N)?;
-    let n = pread(f.d, a.ptr(0), N, RD);
+    let mut a = Buf::new(N)?;
+    let n = pread(f.d, a.bytes_mut(0, N), RD);
     check(b"read", n == N as i64, n)?;
     is_pat(b"read data", a.bytes(0, N), RD)?;
-    fill_data(a.bytes(0, N), 0x5a);
-    let w = pwrite(f.d, a.ptr(0), N, WR);
+    fill_data(a.bytes_mut(0, N), 0x5a);
+    let w = pwrite(f.d, a.bytes(0, N), WR);
     check(b"write", w == N as i64, w)?;
-    let c = Buf::new(N)?;
-    let n = pread(f.d, c.ptr(0), N, WR);
+    let mut c = Buf::new(N)?;
+    let n = pread(f.d, c.bytes_mut(0, N), WR);
     check(b"read back", n == N as i64, n)?;
     same(b"data back", c.bytes(0, N), a.bytes(0, N))?;
     restore(f, WR, N)?;
-    let n = pread(f.d, c.ptr(0), N, WR);
+    let n = pread(f.d, c.bytes_mut(0, N), WR);
     check(b"read restored", n == N as i64, n)?;
     is_pat(b"restored", c.bytes(0, N), WR)
 }
@@ -216,36 +202,35 @@ fn rw(f: &Fds) -> R {
 /// EINVAL otherwise, with nothing written; a 512-aligned buffer that is
 /// not page-aligned is fine
 fn align(f: &Fds) -> R {
-    let a = Buf::new(3 * PAGE)?;
-    let p = |o: u64| a.ptr(o);
-    let r = pread(f.d, p(0), PAGE, RD + 1);
+    let mut a = Buf::new(3 * PAGE)?;
+    let r = pread(f.d, a.bytes_mut(0, PAGE), RD + 1);
     check(b"read pos", r == EINVAL, r)?;
-    let r = pread(f.d, p(0), PAGE + 1, RD);
+    let r = pread(f.d, a.bytes_mut(0, PAGE + 1), RD);
     check(b"read len", r == EINVAL, r)?;
-    let r = pread(f.d, p(0), 100, RD);
+    let r = pread(f.d, a.bytes_mut(0, 100), RD);
     check(b"read short len", r == EINVAL, r)?;
-    let r = pread(f.d, p(1), PAGE, RD);
+    let r = pread(f.d, a.bytes_mut(1, PAGE), RD);
     check(b"read buf", r == EINVAL, r)?;
-    let r = pread(f.d, p(256), 512, RD);
+    let r = pread(f.d, a.bytes_mut(256, 512), RD);
     check(b"read buf 256", r == EINVAL, r)?;
-    let r = pread(f.d, p(512), PAGE, RD);
+    let r = pread(f.d, a.bytes_mut(512, PAGE), RD);
     check(b"read buf 512", r == PAGE as i64, r)?;
     is_pat(b"read buf 512 data", a.bytes(512, PAGE), RD)?;
-    fill_data(a.bytes(0, 3 * PAGE), 0x33);
-    let r = pwrite(f.d, p(0), PAGE, WR + 1);
+    fill_data(a.bytes_mut(0, 3 * PAGE), 0x33);
+    let r = pwrite(f.d, a.bytes(0, PAGE), WR + 1);
     check(b"write pos", r == EINVAL, r)?;
-    let r = pwrite(f.d, p(0), 100, WR);
+    let r = pwrite(f.d, a.bytes(0, 100), WR);
     check(b"write len", r == EINVAL, r)?;
-    let r = pwrite(f.d, p(1), PAGE, WR);
+    let r = pwrite(f.d, a.bytes(1, PAGE), WR);
     check(b"write buf", r == EINVAL, r)?;
-    let c = Buf::new(2 * PAGE)?;
-    let n = pread(f.d, c.ptr(0), 2 * PAGE, WR);
+    let mut c = Buf::new(2 * PAGE)?;
+    let n = pread(f.d, c.bytes_mut(0, 2 * PAGE), WR);
     check(b"read after", n == 2 * PAGE as i64, n)?;
     is_pat(b"nothing written", c.bytes(0, 2 * PAGE), WR)?;
-    fill_pat(a.bytes(512, PAGE), WR);
-    let r = pwrite(f.d, p(512), PAGE, WR);
+    fill_pat(a.bytes_mut(512, PAGE), WR);
+    let r = pwrite(f.d, a.bytes(512, PAGE), WR);
     check(b"write buf 512", r == PAGE as i64, r)?;
-    let n = pread(f.d, c.ptr(0), PAGE, WR);
+    let n = pread(f.d, c.bytes_mut(0, PAGE), WR);
     check(b"read back", n == PAGE as i64, n)?;
     is_pat(b"back", c.bytes(0, PAGE), WR)
 }
@@ -255,35 +240,35 @@ fn align(f: &Fds) -> R {
 /// write there ENOSPC, one across it short; no bytes is 0 whatever the
 /// alignment
 fn eof(f: &Fds) -> R {
-    let a = Buf::new(2 * PAGE)?;
-    let r = pread(f.d, a.ptr(0), PAGE, SIZE);
+    let mut a = Buf::new(2 * PAGE)?;
+    let r = pread(f.d, a.bytes_mut(0, PAGE), SIZE);
     check(b"read at end", r == 0, r)?;
-    let r = pread(f.d, a.ptr(0), PAGE, SIZE + PAGE);
+    let r = pread(f.d, a.bytes_mut(0, PAGE), SIZE + PAGE);
     check(b"read past end", r == 0, r)?;
-    let r = pread(f.d, a.ptr(0), PAGE, SIZE - 1024);
+    let r = pread(f.d, a.bytes_mut(0, PAGE), SIZE - 1024);
     check(b"read across", r == 1024, r)?;
     // The disk tests changed the last bytes; the first 512 are the pattern
     is_pat(b"read across data", a.bytes(0, 512), SIZE - 1024)?;
-    for (what, p, off) in [
-        (&b"zero"[..], a.ptr(0), RD),
-        (b"zero pos", a.ptr(0), RD + 1),
-        (b"zero buf", a.ptr(1), RD),
+    for (what, at, off) in [
+        (&b"zero"[..], 0, RD),
+        (b"zero pos", 0, RD + 1),
+        (b"zero buf", 1, RD),
     ] {
-        let r = pread(f.d, p, 0, off);
+        let r = pread(f.d, a.bytes_mut(at, 0), off);
         check(what, r == 0, r)?;
     }
-    let r = pwrite(f.d, a.ptr(0), 0, WR + 1);
+    let r = pwrite(f.d, a.bytes(0, 0), WR + 1);
     check(b"write zero", r == 0, r)?;
-    let r = pwrite(f.d, a.ptr(0), PAGE, SIZE);
+    let r = pwrite(f.d, a.bytes(0, PAGE), SIZE);
     check(b"write at end", r == ENOSPC, r)?;
-    let save = Buf::new(PAGE)?;
-    let r = pread(f.d, save.ptr(0), 1024, SIZE - 1024);
+    let mut save = Buf::new(PAGE)?;
+    let r = pread(f.d, save.bytes_mut(0, 1024), SIZE - 1024);
     check(b"save", r == 1024, r)?;
-    fill_data(a.bytes(0, PAGE), 0x77);
-    let w = pwrite(f.d, a.ptr(0), PAGE, SIZE - 1024);
-    let c = Buf::new(PAGE)?;
-    let n = pread(f.d, c.ptr(0), 1024, SIZE - 1024);
-    let back = pwrite(f.d, save.ptr(0), 1024, SIZE - 1024);
+    fill_data(a.bytes_mut(0, PAGE), 0x77);
+    let w = pwrite(f.d, a.bytes(0, PAGE), SIZE - 1024);
+    let mut c = Buf::new(PAGE)?;
+    let n = pread(f.d, c.bytes_mut(0, 1024), SIZE - 1024);
+    let back = pwrite(f.d, save.bytes(0, 1024), SIZE - 1024);
     check(b"write across", w == 1024, w)?;
     check(b"read across back", n == 1024, n)?;
     same(b"across data", c.bytes(0, 1024), a.bytes(0, 1024))?;
@@ -294,23 +279,23 @@ fn eof(f: &Fds) -> R {
 /// back directly; a direct write replaces a cached page (a buffered read
 /// after sees it) and a mapped one (the mapping sees it)
 fn coherent(f: &Fds) -> R {
-    let a = Buf::new(PAGE)?;
-    let c = Buf::new(PAGE)?;
+    let mut a = Buf::new(PAGE)?;
+    let mut c = Buf::new(PAGE)?;
     // A buffered write, still dirty in the cache, read directly
-    fill_data(a.bytes(0, PAGE), 0xa5);
-    let w = pwrite(f.b, a.ptr(0), PAGE, WR);
+    fill_data(a.bytes_mut(0, PAGE), 0xa5);
+    let w = pwrite(f.b, a.bytes(0, PAGE), WR);
     check(b"buffered write", w == PAGE as i64, w)?;
-    let n = pread(f.d, c.ptr(0), PAGE, WR);
+    let n = pread(f.d, c.bytes_mut(0, PAGE), WR);
     check(b"direct read", n == PAGE as i64, n)?;
     same(b"direct sees buffered", c.bytes(0, PAGE), a.bytes(0, PAGE))?;
     // A cached page, then a direct write over it
     let off = WR + 65536;
-    let n = pread(f.b, c.ptr(0), PAGE, off);
+    let n = pread(f.b, c.bytes_mut(0, PAGE), off);
     check(b"cache it", n == PAGE as i64, n)?;
-    fill_data(a.bytes(0, PAGE), 0x3c);
-    let w = pwrite(f.d, a.ptr(0), PAGE, off);
+    fill_data(a.bytes_mut(0, PAGE), 0x3c);
+    let w = pwrite(f.d, a.bytes(0, PAGE), off);
     check(b"direct write", w == PAGE as i64, w)?;
-    let n = pread(f.b, c.ptr(0), PAGE, off);
+    let n = pread(f.b, c.bytes_mut(0, PAGE), off);
     check(b"buffered read", n == PAGE as i64, n)?;
     same(b"buffered sees direct", c.bytes(0, PAGE), a.bytes(0, PAGE))?;
     // A mapped page, then a direct write over it
@@ -319,8 +304,8 @@ fn coherent(f: &Fds) -> R {
     check(b"mmap", m > 0, m)?;
     // SAFETY: inside the mapping
     let first = unsafe { core::ptr::read_volatile(m as *const u8) };
-    fill_data(a.bytes(0, PAGE), 0xc3);
-    let w = pwrite(f.d, a.ptr(0), PAGE, off2);
+    fill_data(a.bytes_mut(0, PAGE), 0xc3);
+    let w = pwrite(f.d, a.bytes(0, PAGE), off2);
     // SAFETY: the mapping, until the munmap below
     let mm = unsafe { core::slice::from_raw_parts(m as *const u8, PAGE as usize) };
     let r = same(b"mapping sees direct", mm, a.bytes(0, PAGE));
@@ -344,34 +329,23 @@ fn readv(f: &Fds) -> R {
         (19456, 3072),
     ];
     const TOTAL: u64 = 10240;
-    let a = Buf::new(8 * PAGE)?;
-    let n = sys_preadv(
-        f.d,
-        &mut SEGS.map(|(o, n)| IoOut::new(a.span(o, n))),
-        (RD + PAGE) as i64,
-    );
+    let mut a = Buf::new(8 * PAGE)?;
+    let n = sys_preadv(f.d, &mut a.parts(SEGS), (RD + PAGE) as i64);
     check(b"preadv", n == TOTAL as i64, n)?;
     let mut at = RD + PAGE;
     for (o, len) in SEGS {
         is_pat(b"preadv data", a.bytes(o, len), at)?;
         at += len;
     }
-    let mut bad = [IoOut::new(a.span(0, 600)), IoOut::new(a.span(PAGE, 424))];
+    let mut bad = a.parts([(0, 600), (PAGE, 424)]);
     let n = sys_preadv(f.d, &mut bad, RD as i64);
     check(b"segment len", n == EINVAL, n)?;
-    let mut bad = [
-        IoOut::new(a.span(0, 512)),
-        IoOut::new(a.span(PAGE + 256, 512)),
-    ];
+    let mut bad = a.parts([(0, 512), (PAGE + 256, 512)]);
     let n = sys_preadv(f.d, &mut bad, RD as i64);
     check(b"segment address", n == EINVAL, n)?;
     // An empty segment between two full ones is skipped, whatever its
     // address
-    let mut gap = [
-        IoOut::new(a.span(0, PAGE)),
-        IoOut::new(a.span(PAGE + 1, 0)),
-        IoOut::new(a.span(2 * PAGE, PAGE)),
-    ];
+    let mut gap = a.parts([(0, PAGE), (PAGE + 1, 0), (2 * PAGE, PAGE)]);
     let n = sys_preadv(f.d, &mut gap, RD as i64);
     // Before 6.18 every segment's address was checked up front
     // (bdev_iter_is_aligned), the empty one's too
@@ -383,12 +357,12 @@ fn readv(f: &Fds) -> R {
     }
     // writev of the same layout, read back in one piece
     for (i, (o, len)) in SEGS.into_iter().enumerate() {
-        fill_data(a.bytes(o, len), i as u8 * 17 + 1);
+        fill_data(a.bytes_mut(o, len), i as u8 * 17 + 1);
     }
-    let w = sys_pwritev(f.d, &SEGS.map(|(o, n)| IoIn::new(a.span(o, n))), WR as i64);
+    let w = sys_pwritev(f.d, &SEGS.map(|(o, n)| IoIn::new(a.bytes(o, n))), WR as i64);
     check(b"pwritev", w == TOTAL as i64, w)?;
-    let c = Buf::new(3 * PAGE)?;
-    let n = pread(f.d, c.ptr(0), TOTAL, WR);
+    let mut c = Buf::new(3 * PAGE)?;
+    let n = pread(f.d, c.bytes_mut(0, TOTAL), WR);
     check(b"read back", n == TOTAL as i64, n)?;
     let mut at = 0;
     for (o, len) in SEGS {
@@ -402,25 +376,29 @@ fn readv(f: &Fds) -> R {
 /// first page, the rest falls back to the cache and faults, so the count
 /// is the first page's; a buffer whose first page is not mapped is EFAULT
 fn fault(f: &Fds) -> R {
-    let a = Buf::new(2 * PAGE)?;
-    sys_munmap(a.at + PAGE, PAGE);
-    let n = pread(f.d, a.ptr(0), 2 * PAGE, RD);
+    let a = Buf::new(2 * PAGE)?.into_map();
+    sys_munmap(a.addr() + PAGE, PAGE);
+    let whole = 2 * PAGE as usize;
+    let n = pread(f.d, a.span(0, whole), RD);
     check(b"read", n == PAGE as i64, n)?;
-    is_pat(b"read data", a.bytes(0, PAGE), RD)?;
-    fill_data(a.bytes(0, PAGE), 0x99);
-    let w = pwrite(f.d, a.ptr(0), 2 * PAGE, WR);
-    let c = Buf::new(2 * PAGE)?;
-    let n = pread(f.d, c.ptr(0), 2 * PAGE, WR);
+    let mut page = [0u8; PAGE as usize];
+    a.read(0, &mut page);
+    is_pat(b"read data", &page, RD)?;
+    fill_data(&mut page, 0x99);
+    a.write(0, &page);
+    let w = pwrite(f.d, a.span(0, whole), WR);
+    let mut c = Buf::new(2 * PAGE)?;
+    let n = pread(f.d, c.bytes_mut(0, 2 * PAGE), WR);
     check(b"write", w == PAGE as i64, w)?;
     check(b"read back", n == 2 * PAGE as i64, n)?;
-    same(b"written", c.bytes(0, PAGE), a.bytes(0, PAGE))?;
+    same(b"written", c.bytes(0, PAGE), &page)?;
     is_pat(b"rest kept", c.bytes(PAGE, PAGE), WR + PAGE)?;
     restore(f, WR, PAGE)?;
-    let e = Buf::new(2 * PAGE)?;
-    sys_munmap(e.at, PAGE);
-    let r = pread(f.d, e.ptr(0), 2 * PAGE, RD);
+    let e = Buf::new(2 * PAGE)?.into_map();
+    sys_munmap(e.addr(), PAGE);
+    let r = pread(f.d, e.span(0, whole), RD);
     check(b"read unmapped", r == EFAULT, r)?;
-    let r = pwrite(f.d, e.ptr(0), 2 * PAGE, WR);
+    let r = pwrite(f.d, e.span(0, whole), WR);
     check(b"write unmapped", r == EFAULT, r)
 }
 
@@ -431,49 +409,49 @@ fn fault(f: &Fds) -> R {
 /// ahead and of uncached data is EAGAIN unless the readahead it starts
 /// is done first.
 fn nowait(f: &Fds) -> R {
-    let a = Buf::new(PAGE)?;
-    let r = rw2(f.d, a.span(0, PAGE), RD + MIB, RWF_NOWAIT, false);
+    let mut a = Buf::new(PAGE)?;
+    let r = read2(f.d, a.bytes_mut(0, PAGE), RD + MIB, RWF_NOWAIT);
     check(b"clean read", r == PAGE as i64, r)?;
     is_pat(b"clean read data", a.bytes(0, PAGE), RD + MIB)?;
     // Dirty in the cache: the read would write it back first
     let off = WR + 4 * 65536;
-    fill_data(a.bytes(0, PAGE), 0x42);
-    let w = pwrite(f.b, a.ptr(0), PAGE, off);
+    fill_data(a.bytes_mut(0, PAGE), 0x42);
+    let w = pwrite(f.b, a.bytes(0, PAGE), off);
     check(b"dirty it", w == PAGE as i64, w)?;
-    let c = Buf::new(PAGE)?;
-    let r = rw2(f.d, c.span(0, PAGE), off, RWF_NOWAIT, false);
+    let mut c = Buf::new(PAGE)?;
+    let r = read2(f.d, c.bytes_mut(0, PAGE), off, RWF_NOWAIT);
     check(b"dirty read", r == EAGAIN, r)?;
-    let r = rw2(f.d, c.span(0, PAGE), off, 0, false);
+    let r = read2(f.d, c.bytes_mut(0, PAGE), off, 0);
     check(b"read", r == PAGE as i64, r)?;
     same(b"read data", c.bytes(0, PAGE), a.bytes(0, PAGE))?;
     // Cached (clean): the write would drop it first
     let off2 = WR + 5 * 65536;
-    let n = pread(f.b, c.ptr(0), PAGE, off2);
+    let n = pread(f.b, c.bytes_mut(0, PAGE), off2);
     check(b"cache it", n == PAGE as i64, n)?;
-    let r = rw2(f.d, a.span(0, PAGE), off2, RWF_NOWAIT, true);
+    let r = write2(f.d, a.bytes(0, PAGE), off2, RWF_NOWAIT);
     check(b"cached write", r == EAGAIN, r)?;
     restore(f, off, 2 * 65536)?;
     // Nothing cached any more: a direct write goes ahead
-    fill_pat(a.bytes(0, PAGE), off2);
-    let r = rw2(f.d, a.span(0, PAGE), off2, RWF_NOWAIT, true);
+    fill_pat(a.bytes_mut(0, PAGE), off2);
+    let r = write2(f.d, a.bytes(0, PAGE), off2, RWF_NOWAIT);
     check(b"uncached write", r == PAGE as i64, r)?;
     // More than one bio's worth
-    let big = Buf::new(4 * MIB)?;
-    let r = rw2(f.d, big.span(0, 4 * MIB), 0, RWF_NOWAIT, false);
+    let mut big = Buf::new(4 * MIB)?;
+    let r = read2(f.d, big.bytes_mut(0, 4 * MIB), 0, RWF_NOWAIT);
     check(b"large read", r == EAGAIN, r)?;
     // Buffered
-    let r = rw2(f.b, a.span(0, PAGE), off2, RWF_NOWAIT, true);
+    let r = write2(f.b, a.bytes(0, PAGE), off2, RWF_NOWAIT);
     check(b"buffered write", r == EOPNOTSUPP, r)?;
-    let n = pread(f.b, c.ptr(0), PAGE, 3 * MIB);
+    let n = pread(f.b, c.bytes_mut(0, PAGE), 3 * MIB);
     check(b"cache read", n == PAGE as i64, n)?;
-    let r = rw2(f.b, c.span(0, PAGE), 3 * MIB, RWF_NOWAIT, false);
+    let r = read2(f.b, c.bytes_mut(0, PAGE), 3 * MIB, RWF_NOWAIT);
     check(b"buffered cached read", r == PAGE as i64, r)?;
     is_pat(b"buffered cached data", c.bytes(0, PAGE), 3 * MIB)?;
     // Uncached: Linux starts readahead (filemap_get_pages calls
     // page_cache_sync_ra before its NOWAIT check) and goes ahead if the
     // page came in meanwhile, so either outcome is Linux's
     let off3 = 6 * MIB + MIB / 2;
-    let r = rw2(f.b, c.span(0, PAGE), off3, RWF_NOWAIT, false);
+    let r = read2(f.b, c.bytes_mut(0, PAGE), off3, RWF_NOWAIT);
     if r == PAGE as i64 {
         return is_pat(b"buffered uncached data", c.bytes(0, PAGE), off3);
     }
@@ -483,19 +461,19 @@ fn nowait(f: &Fds) -> R {
 /// Direct I/O over many bios: 1 MiB and 3 MiB reads, a 1.5 MiB write
 /// read back
 fn large(f: &Fds) -> R {
-    let a = Buf::new(3 * MIB)?;
-    let n = pread(f.d, a.ptr(0), MIB, RD);
+    let mut a = Buf::new(3 * MIB)?;
+    let n = pread(f.d, a.bytes_mut(0, MIB), RD);
     check(b"1M read", n == MIB as i64, n)?;
     is_pat(b"1M data", a.bytes(0, MIB), RD)?;
-    let n = pread(f.d, a.ptr(0), 3 * MIB, 3 * MIB);
+    let n = pread(f.d, a.bytes_mut(0, 3 * MIB), 3 * MIB);
     check(b"3M read", n == 3 * MIB as i64, n)?;
     is_pat(b"3M data", a.bytes(0, 3 * MIB), 3 * MIB)?;
     let len = 3 * MIB / 2;
-    fill_data(a.bytes(0, len), 0x1f);
-    let w = pwrite(f.d, a.ptr(0), len, WR);
+    fill_data(a.bytes_mut(0, len), 0x1f);
+    let w = pwrite(f.d, a.bytes(0, len), WR);
     check(b"write", w == len as i64, w)?;
-    let c = Buf::new(len)?;
-    let n = pread(f.d, c.ptr(0), len, WR);
+    let mut c = Buf::new(len)?;
+    let n = pread(f.d, c.bytes_mut(0, len), WR);
     check(b"read back", n == len as i64, n)?;
     same(b"data back", c.bytes(0, len), a.bytes(0, len))?;
     restore(f, WR, len)
@@ -503,8 +481,8 @@ fn large(f: &Fds) -> R {
 
 /// The written range holds the pattern again, read through the cache
 fn restored(f: &Fds) -> R {
-    let a = Buf::new(2 * MIB)?;
-    let n = pread(f.b, a.ptr(0), 2 * MIB, WR);
+    let mut a = Buf::new(2 * MIB)?;
+    let n = pread(f.b, a.bytes_mut(0, 2 * MIB), WR);
     check(b"read", n == 2 * MIB as i64, n)?;
     is_pat(b"pattern", a.bytes(0, 2 * MIB), WR)
 }
@@ -527,14 +505,14 @@ fn dsync(p3: &BlkDev, f: &Fds) -> R {
 fn sync_writes(f: &Fds, ds: i32, disk: i32, base: u64) -> R {
     check(b"open", ds >= 0 && disk >= 0, i64::from(ds.min(disk)))?;
     let off = WR + 6 * 65536;
-    let a = Buf::new(2 * PAGE)?;
-    fill_data(a.bytes(0, 2 * PAGE), 0x6d);
-    let w = pwrite(ds, a.ptr(0), PAGE, off);
+    let mut a = Buf::new(2 * PAGE)?;
+    fill_data(a.bytes_mut(0, 2 * PAGE), 0x6d);
+    let w = pwrite(ds, a.bytes(0, PAGE), off);
     check(b"O_DSYNC", w == PAGE as i64, w)?;
-    let r = rw2(f.d, a.span(PAGE, PAGE), off + PAGE, RWF_DSYNC, true);
+    let r = write2(f.d, a.bytes(PAGE, PAGE), off + PAGE, RWF_DSYNC);
     check(b"RWF_DSYNC", r == PAGE as i64, r)?;
-    let c = Buf::new(2 * PAGE)?;
-    let n = pread(disk, c.ptr(0), 2 * PAGE, base + off);
+    let mut c = Buf::new(2 * PAGE)?;
+    let n = pread(disk, c.bytes_mut(0, 2 * PAGE), base + off);
     check(b"disk read", n == 2 * PAGE as i64, n)?;
     same(b"on disk", c.bytes(0, 2 * PAGE), a.bytes(0, 2 * PAGE))
 }

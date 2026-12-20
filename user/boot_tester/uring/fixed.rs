@@ -106,13 +106,13 @@ fn fixed_rw(d: &BlkDev) -> R {
 }
 
 fn fixed_rw_in(fd: i32) -> R {
-    let b = Buf::new(2 * SZ)?;
+    let mut b = Buf::new(2 * SZ)?;
     let mut r = ring_with(&b)?;
     let rd = sqe(IORING_OP_READ_FIXED, fd, b.addr(4096), 8192, 1 << 20, 1);
     let n = one(&mut r, rd)?;
     check(b"read res", n == 8192, i64::from(n))?;
     check(b"read data", is_pat(b.bytes(4096, 8192), 1 << 20), 0)?;
-    for (i, x) in b.bytes(SZ, 16384).iter_mut().enumerate() {
+    for (i, x) in b.bytes_mut(SZ, 16384).iter_mut().enumerate() {
         *x = (i as u8).wrapping_mul(13).wrapping_add(5);
     }
     let mut wr = sqe(IORING_OP_WRITE_FIXED, fd, b.addr(SZ), 16384, WR, 2);
@@ -122,7 +122,7 @@ fn fixed_rw_in(fd: i32) -> R {
     let rb = one(&mut r, back);
     let same = b.bytes(0, 16384) == b.bytes(SZ, 16384);
     // Put the pattern back whatever happened
-    for (i, x) in b.bytes(SZ, 16384).iter_mut().enumerate() {
+    for (i, x) in b.bytes_mut(SZ, 16384).iter_mut().enumerate() {
         *x = pat(WR + i as u64);
     }
     let restore = one(&mut r, wr);

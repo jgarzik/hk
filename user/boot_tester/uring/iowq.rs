@@ -321,10 +321,10 @@ fn fixed_pages() -> R {
         let w = sys_write(fd as u64, &data);
         check(b"write", w == 4096, w)?;
         let mut r = Ring::simple(4).map_err(|e| (&b"ring"[..], e))?;
-        let b = Buf::new(4096)?;
-        b.bytes(0, 4096).fill(1);
+        let mut b = Buf::new(4096)?;
+        b.bytes_mut(0, 4096).fill(1);
         let iov = IoVec {
-            iov_base: b.p,
+            iov_base: b.addr(0) as *mut u8,
             iov_len: 4096,
         };
         let n = sys_io_uring_register(
@@ -337,14 +337,14 @@ fn fixed_pages() -> R {
         // New pages at the buffer's address; the registered ones stay
         // pinned, unmapped
         let p = sys_mmap(
-            b.p as u64,
+            b.addr(0),
             4096,
             PROT_READ | PROT_WRITE,
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
             -1,
             0,
         );
-        check(b"remap", p == b.p as i64, p)?;
+        check(b"remap", p as u64 == b.addr(0), p)?;
         r.push(sqe(IORING_OP_READ_FIXED, fd, b.addr(0), 4096, 0, 1));
         let k = r.submit_wait(1, 1);
         check(b"enter", k == 1, k)?;

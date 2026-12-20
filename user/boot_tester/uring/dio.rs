@@ -29,10 +29,11 @@
 use super::{Ring, sqe};
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, host_mode, skip};
+use hk_syscall::Pod;
+use hk_syscall::{Anon, Map};
 use hk_syscall::{
-    IORING_OP_READ, IORING_OP_READV, IORING_OP_WRITE, IoVec, MAP_ANONYMOUS, MAP_PRIVATE, O_RDONLY,
-    O_RDWR, PROT_READ, PROT_WRITE, SEEK_CUR, Span, sys_close, sys_lseek, sys_mmap, sys_munmap,
-    sys_open,
+    IORING_OP_READ, IORING_OP_READV, IORING_OP_WRITE, IoVec, O_RDONLY, O_RDWR, SEEK_CUR, sys_close,
+    sys_lseek, sys_open,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
@@ -70,51 +71,37 @@ pub fn pat(off: u64) -> u8 {
     w.to_le_bytes()[(off % 4) as usize]
 }
 
-/// Anonymous page-aligned memory, unmapped when dropped
-pub struct Buf {
-    pub p: *mut u8,
-    pub len: usize,
-}
+/// Private anonymous memory for a test's data
+pub struct Buf(Anon);
 
 impl Buf {
     pub fn new(len: usize) -> Result<Self, (&'static [u8], i64)> {
-        let p = sys_mmap(
-            0,
-            len as u64,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
-            -1,
-            0,
-        );
-        check(b"mmap", p > 0, p)?;
-        Ok(Self {
-            p: p as *mut u8,
-            len,
-        })
+        Anon::new(len).map(Self).map_err(|e| (&b"mmap"[..], e))
     }
 
-    pub fn bytes(&self, off: usize, n: usize) -> &mut [u8] {
-        assert!(off + n <= self.len);
-        // SAFETY: inside the live mapping
-        unsafe { core::slice::from_raw_parts_mut(self.p.add(off), n) }
+    pub fn bytes(&self, off: usize, n: usize) -> &[u8] {
+        self.0.bytes(off, n)
     }
 
-    /// `n` bytes at `off` for the kernel
-    pub fn span(&self, off: usize, n: usize) -> Span {
-        assert!(off + n <= self.len);
-        // SAFETY: inside the live mapping; callers drop what `bytes` gave
-        // them before they pass the same bytes to a call
-        unsafe { Span::new(self.p.add(off), n) }
+    pub fn bytes_mut(&mut self, off: usize, n: usize) -> &mut [u8] {
+        self.0.bytes_mut(off, n)
+    }
+
+    pub fn slice<T: Pod>(&self, off: usize, n: usize) -> &[T] {
+        self.0.slice(off, n)
+    }
+
+    pub fn slice_mut<T: Pod>(&mut self, off: usize, n: usize) -> &mut [T] {
+        self.0.slice_mut(off, n)
     }
 
     pub fn addr(&self, off: usize) -> u64 {
-        self.p as u64 + off as u64
+        self.0.addr(off)
     }
-}
 
-impl Drop for Buf {
-    fn drop(&mut self) {
-        sys_munmap(self.p as u64, self.len as u64);
+    /// The mapping, for a test that changes it
+    pub fn into_map(self) -> Map {
+        self.0.into_map()
     }
 }
 
@@ -196,8 +183,8 @@ fn writes(d: &BlkDev) -> R {
         const N: u32 = 16;
         const SZ: usize = 65536;
         let mut r = Ring::simple(N).map_err(|e| (&b"ring"[..], e))?;
-        let b = Buf::new(N as usize * SZ)?;
-        mark(b.bytes(0, N as usize * SZ), 3);
+        let mut b = Buf::new(N as usize * SZ)?;
+        mark(b.bytes_mut(0, N as usize * SZ), 3);
         for i in 0..N {
             let at = i as usize * SZ;
             let s = sqe(
@@ -216,7 +203,7 @@ fn writes(d: &BlkDev) -> R {
         });
         let back = read_back(&mut r, fd, &b, N as usize * SZ);
         // Put the pattern back whatever happened
-        let restore = put_pattern(&mut r, fd, &b, N as usize * SZ);
+        let restore = put_pattern(&mut r, fd, &mut b, N as usize * SZ);
         check(b"submit", n == i64::from(N), n)?;
         w?;
         back?;
@@ -230,7 +217,7 @@ fn read_back(r: &mut Ring, fd: i32, b: &Buf, len: usize) -> R {
     let rb = Buf::new(len)?;
     let iov = [
         IoVec {
-            iov_base: rb.p,
+            iov_base: rb.addr(0) as *mut u8,
             iov_len: len / 2,
         },
         IoVec {
@@ -246,8 +233,8 @@ fn read_back(r: &mut Ring, fd: i32, b: &Buf, len: usize) -> R {
 }
 
 /// Write vda3's pattern back over the written range
-fn put_pattern(r: &mut Ring, fd: i32, b: &Buf, len: usize) -> R {
-    for (i, x) in b.bytes(0, len).iter_mut().enumerate() {
+fn put_pattern(r: &mut Ring, fd: i32, b: &mut Buf, len: usize) -> R {
+    for (i, x) in b.bytes_mut(0, len).iter_mut().enumerate() {
         *x = pat(WR + i as u64);
     }
     r.push(sqe(IORING_OP_WRITE, fd, b.addr(0), len as u32, WR, 7));
@@ -355,8 +342,8 @@ fn redirty(d: &BlkDev) -> R {
     check(b"fork", pid > 0, pid)?;
     let r = with_fd(d, O_RDWR | O_DIRECT, |fd| {
         let mut r = Ring::simple(4).map_err(|e| (&b"ring"[..], e))?;
-        let b = Buf::new(4096)?;
-        b.bytes(0, 4096).fill(0x5a);
+        let mut b = Buf::new(4096)?;
+        b.bytes_mut(0, 4096).fill(0x5a);
         for i in 0..200 {
             r.push(sqe(IORING_OP_WRITE, fd, b.addr(0), 4096, RD_PAGE, i));
             reap(&r, 1, 1, &mut |_, res| {
@@ -370,11 +357,11 @@ fn redirty(d: &BlkDev) -> R {
     hk_syscall::sys_wait4(pid, Some(&mut st), 0, None);
     // The pattern back
     let back = with_fd(d, O_RDWR | O_DIRECT, |fd| {
-        let b = Buf::new(4096)?;
-        for (k, v) in b.bytes(0, 4096).iter_mut().enumerate() {
+        let mut b = Buf::new(4096)?;
+        for (k, v) in b.bytes_mut(0, 4096).iter_mut().enumerate() {
             *v = pat(RD_PAGE + k as u64);
         }
-        let w = hk_syscall::sys_pwrite64(fd, b.span(0, 4096), RD_PAGE as i64);
+        let w = hk_syscall::sys_pwrite64(fd, b.bytes(0, 4096), RD_PAGE as i64);
         check(b"restore", w == 4096, w)
     });
     r.and(back)

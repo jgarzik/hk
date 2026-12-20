@@ -258,8 +258,8 @@ fn xhci_work() {
     if fd < 0 {
         return;
     }
-    if let Ok(b) = crate::uring::dio::Buf::new(4096) {
-        sys_pread64(fd as i32, b.span(0, 4096), 0);
+    if let Ok(mut b) = crate::uring::dio::Buf::new(4096) {
+        sys_pread64(fd as i32, b.bytes_mut(0, 4096), 0);
     }
     sys_close(fd as u64);
 }

@@ -44,8 +44,8 @@ fn run(fd: i32, qd: u32, m: Mode) -> i64 {
     };
     if m.fixed {
         let iov = IoVec {
-            iov_base: b.p,
-            iov_len: b.len,
+            iov_base: b.addr(0) as *mut u8,
+            iov_len: qd as usize * 4096,
         };
         let n = sys_io_uring_register(
             r.fd as u32,

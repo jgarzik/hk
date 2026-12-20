@@ -106,7 +106,7 @@ pub fn setint(fd: i32, opt: Opt, v: i32) -> i64 {
 }
 
 /// `len` bytes at [`BAD`]
-pub fn bad_span(len: usize) -> Span {
+pub fn bad_span(len: usize) -> Span<'static> {
     assert!(len < 4096 - BAD as usize);
     // SAFETY: nothing is mapped in the first page
     unsafe { Span::new(BAD as *mut u8, len) }

@@ -108,23 +108,28 @@ unsafe impl<T: Dst> Dst for Option<T> {
 /// device or a second thread may change meanwhile, so that no reference to it
 /// may exist
 #[derive(Clone, Copy)]
-pub struct Span {
+pub struct Span<'a> {
     ptr: *mut u8,
     len: usize,
+    mem: PhantomData<&'a ()>,
 }
 
-impl Span {
+impl Span<'_> {
     /// # Safety
     /// While the span is used, no reference to its `len` bytes exists and
     /// nothing else in the program relies on their content; parts of it that
     /// are not mapped are fine, the kernel refuses them.
     pub unsafe fn new(ptr: *mut u8, len: usize) -> Self {
-        Self { ptr, len }
+        Self {
+            ptr,
+            len,
+            mem: PhantomData,
+        }
     }
 }
 
 // SAFETY: `Span::new`'s contract
-unsafe impl Src for Span {
+unsafe impl Src for Span<'_> {
     #[inline(always)]
     fn raw(self) -> (*const u8, usize) {
         (self.ptr, self.len)
@@ -132,7 +137,7 @@ unsafe impl Src for Span {
 }
 
 // SAFETY: `Span::new`'s contract
-unsafe impl Dst for Span {
+unsafe impl Dst for Span<'_> {
     #[inline(always)]
     fn raw(self) -> (*mut u8, usize) {
         (self.ptr, self.len)
