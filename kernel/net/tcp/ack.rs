@@ -340,8 +340,8 @@ impl TcpCb {
     }
 
     /// TCP_QUICKACK (Linux __tcp_sock_set_quickack): nonzero leaves
-    /// interactive mode and sends an owed ACK if all data was read; zero (or an even value
-    /// after the ACK) enters it
+    /// interactive mode and sends an owed ACK if all data was read; zero (or
+    /// an even value after the ACK) enters it
     pub fn set_quickack(&mut self, val: i32, out: &mut Out) {
         if val == 0 {
             self.live.pingpong.set(true);

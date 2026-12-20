@@ -227,9 +227,7 @@ impl TcpCb {
     }
 }
 
-// ============================================================================
-// Sender: the SACK scoreboard (Linux tcp_sacktag_write_queue and helpers)
-// ============================================================================
+// Sender SACK scoreboard (Linux tcp_sacktag_write_queue and helpers)
 
 /// Per-ACK SACK tagging state (Linux struct tcp_sacktag_state, and the
 /// rate sample's prior_delivered from tcp_rate_skb_delivered)

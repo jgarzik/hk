@@ -687,7 +687,8 @@ impl TcpCb {
         out: &mut Out,
     ) -> Result<Option<bool>, TxErr> {
         if after(self.snd_nxt, self.write_seq) {
-            return Ok(None); // FIN already sent
+            // FIN already sent
+            return Ok(None);
         }
         let avail = self.write_seq.wrapping_sub(self.snd_nxt);
         let mss = self.cur_mss();
@@ -873,8 +874,6 @@ impl TcpCb {
             end
         }
     }
-
-    // --- the retransmit queue ------------------------------------------------
 
     /// Cut the sent skb at `seq` after `len` bytes (Linux tcp_fragment,
     /// TCP_FRAG_IN_RTX_QUEUE): the rest keeps its tags and send time,
@@ -1285,10 +1284,6 @@ pub fn reset_for(s: &SegIn) -> Option<Seg> {
     Some(r)
 }
 
-// ============================================================================
-// Wire format
-// ============================================================================
-
 /// Internet checksum of a TCP segment with the IPv4 pseudo header
 pub fn checksum(saddr: Ipv4Addr, daddr: Ipv4Addr, seg: View<'_>) -> u16 {
     let init = ipv4::pseudo_header_checksum(saddr, daddr, IPPROTO_TCP, seg.len() as u16);
@@ -1554,9 +1549,11 @@ mod tests {
     fn header_bounds() {
         let mut h = [0u8; 24];
         h[13] = flags::SYN;
-        h[12] = 0x40; // doff 4 words: below the minimum
+        // doff 4 words: below the minimum
+        h[12] = 0x40;
         assert!(parse(&h).is_none());
-        h[12] = 0x70; // doff 28 bytes > segment
+        // doff 28 bytes > segment
+        h[12] = 0x70;
         assert!(parse(&h).is_none());
         h[12] = 0x60;
         h[20..24].copy_from_slice(&[2, 4, 0, 0]);

@@ -18,8 +18,8 @@
 //!
 //! Algorithms are built in (no modules, so no key or reference count):
 //! Reno here, CUBIC (the default) in `cubic.rs`.
-//! ECN, TSO and pacing do not exist, so neither do the ECN events, the
-//! in_ack_event, min_tso_segs, sndbuf_expand and cong_control hooks.
+//! ECN and pacing do not exist, and no built-in algorithm uses the
+//! in_ack_event, min_tso_segs, sndbuf_expand or cong_control hooks.
 
 use super::cb::{TcpCb, TcpState, before};
 use super::cubic::{Bictcp, Cubic};

@@ -361,9 +361,9 @@ fn reset_in_syn_received_is_connreset() {
 }
 
 /// A SYN timeout enters CA_Loss (Linux tcp_retransmit_timer's
-/// tcp_enter_loss): ssthresh from the algorithm (reno here, the
-/// options' default: half of 10), and after more than one SYN retransmission the transfer
-/// starts from one packet (tcp_init_transfer)
+/// tcp_enter_loss): ssthresh from the algorithm (reno here, the options'
+/// default: half of 10), and after more than one SYN retransmission the
+/// transfer starts from one packet (tcp_init_transfer)
 #[test]
 fn syn_timeouts_enter_loss() {
     use crate::net::tcp::recovery::CaState;

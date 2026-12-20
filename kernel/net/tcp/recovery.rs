@@ -142,8 +142,6 @@ pub(super) fn seglen(skb: &SkBuff) -> u32 {
 }
 
 impl TcpCb {
-    // --- the retransmit queue by sequence number --------------------------
-
     /// Run `f` on the sent skb starting at `seq`
     pub(super) fn rtx_with<R>(&mut self, seq: u32, f: impl FnOnce(&mut SkBuff) -> R) -> Option<R> {
         let mut c = self.rtx.cursor_floor_mut(|s| !after(s.tcp().seq, seq));
@@ -164,8 +162,6 @@ impl TcpCb {
     pub(super) fn rtx_head(&self) -> Option<u32> {
         self.rtx.first().map(|s| s.tcp().seq)
     }
-
-    // --- counts -----------------------------------------------------------
 
     /// Linux tcp_left_out
     pub(super) fn left_out(&self) -> u32 {
@@ -223,8 +219,6 @@ impl TcpCb {
         self.delivered = self.delivered.wrapping_add(n);
     }
 
-    // --- Reno: duplicate ACKs as SACKed packets ---------------------------
-
     /// Linux tcp_limit_reno_sacked: sacked_out + holes <= packets_out
     fn limit_reno_sacked(&mut self) -> bool {
         let holes = self.lost_out.max(1).min(self.packets_out);
@@ -276,8 +270,6 @@ impl TcpCb {
     fn reset_reno_sack(&mut self) {
         self.sacked_out = 0;
     }
-
-    // --- marking lost -----------------------------------------------------
 
     /// Linux tcp_init_undo
     fn init_undo(&mut self) {
@@ -434,8 +426,6 @@ impl TcpCb {
         }
         self.xmit_retransmit_queue(out);
     }
-
-    // --- undo ---------------------------------------------------------------
 
     /// The ACK's echo is older than our TSval at `when` (Linux
     /// tcp_tsopt_ecr_before)
@@ -613,8 +603,6 @@ impl TcpCb {
         self.highest_sack.unwrap_or(self.snd_max)
     }
 
-    // --- window reduction (PRR) ---------------------------------------------
-
     /// Linux tcp_init_cwnd_reduction
     fn init_cwnd_reduction(&mut self) {
         self.high_seq = self.snd_max;
@@ -716,8 +704,6 @@ impl TcpCb {
         }
         self.set_ca_state(CaState::Recovery);
     }
-
-    // --- the state machine --------------------------------------------------
 
     /// Linux tcp_process_loss: an ACK in CA_Loss ends it when the lost
     /// data is recovered or found spurious (F-RTO, RFC 5682 3.1, or the
@@ -1025,7 +1011,7 @@ impl TcpCb {
         false
     }
 
-    // --- RACK (Linux tcp_recovery.c, RFC 8985) ------------------------------
+    // RACK (Linux tcp_recovery.c, RFC 8985)
 
     /// Linux tcp_rack_advance: the most recently (re)sent packet
     /// s/acked; a retransmission acked sooner than min_rtt is ambiguous
@@ -1177,7 +1163,7 @@ impl TcpCb {
         }
     }
 
-    // --- tail loss probe (Linux tcp_output.c, RFC 8985 TLP) -----------------
+    // Tail loss probe (Linux tcp_output.c, RFC 8985 TLP)
 
     /// Linux tcp_schedule_loss_probe: in Open or CWR with SACK, probe
     /// after 2 RTT (plus the minimum RTO for a lone packet, the delayed
