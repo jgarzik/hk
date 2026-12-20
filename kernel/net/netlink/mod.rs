@@ -1,26 +1,28 @@
 //! AF_NETLINK sockets (Linux net/netlink/af_netlink.c)
 //!
 //! Protocols are described by `NlProto` (Linux netlink_kernel_cfg):
-//! NETLINK_ROUTE (`rtnetlink.rs`) and NETLINK_KOBJECT_UEVENT
-//! (`base/uevent.rs`: events to user space, and a privileged sender's
-//! rebroadcast in its namespace); others are EPROTONOSUPPORT. A socket is identified by its port id (`nl_pid`):
-//! bound explicitly, or autobound on first use to the process's tgid, then
-//! to unique negative values. Multicast groups are a bitmap; kernel
-//! notifications go to every subscribed socket of the namespace.
+//! NETLINK_ROUTE (`rtnetlink.rs`), NETLINK_USERSOCK, NETLINK_SOCK_DIAG
+//! (`sock_diag`), NETLINK_KOBJECT_UEVENT (`base/uevent.rs`: events to
+//! user space, and a privileged sender's rebroadcast in its namespace),
+//! and NETLINK_GENERIC (`genetlink.rs`); others are EPROTONOSUPPORT. A
+//! socket is identified by its port id (`nl_pid`): bound explicitly, or
+//! autobound on first use to the process's tgid, then to unique
+//! negative values. Multicast groups are a bitmap; kernel notifications
+//! go to every subscribed socket of the namespace.
 //!
 //! Requests sent to the kernel (nl_pid 0) are processed synchronously in
 //! the sender's `sendmsg` (Linux netlink_unicast_kernel); replies and
 //! ACKs are queued on the sender's receive queue.
 //!
 //! Every queued message is charged to the receiver's rcvbuf (`truesize`
-//! = buffer allocated + overhead), so per-socket memory is bounded by rcvbuf plus
-//! one message. Kernel messages (replies, ACKs, notifications) that do
-//! not fit are dropped and reported once as ENOBUFS (Linux
-//! netlink_overrun; not with NETLINK_NO_ENOBUFS); user-to-user unicast
-//! waits for room or fails with EAGAIN. Dumps are resumable (Linux
-//! netlink_dump): a `DumpCb` fills NLM_F_MULTI parts, the first at
-//! request time, later ones as recvmsg drains the queue to half of
-//! rcvbuf; NLMSG_DONE ends it. A part takes less than a page, or as much
+//! = buffer allocated + overhead), so per-socket memory is bounded by
+//! rcvbuf plus one message. Kernel messages (replies, ACKs,
+//! notifications) that do not fit are dropped and reported once as
+//! ENOBUFS (Linux netlink_overrun; not with NETLINK_NO_ENOBUFS);
+//! user-to-user unicast waits for room or fails with EAGAIN. Dumps are
+//! resumable (Linux netlink_dump): a `DumpCb` fills NLM_F_MULTI parts,
+//! the first at request time, later ones as recvmsg drains the queue to
+//! half of rcvbuf; NLMSG_DONE ends it. A part takes less than a page, or as much
 //! as the largest buffer the socket was read with (up to 32 KiB). A
 //! cursor is the key of the next object, so that entries removed or
 //! added meanwhile neither hide nor repeat others; where the table
@@ -150,9 +152,10 @@ pub struct NlInfo {
 
 /// What a request's handler reports beside its errno (Linux struct
 /// netlink_ext_ack: _msg, bad_attr, policy), sent back as
-/// NLMSGERR_ATTR_MSG, _OFFS and _POLICY when the socket set NETLINK_EXT_ACK. Lives
-/// on the stack of the request's processing; handlers set it through a
-/// shared reference (Linux NL_SET_ERR_MSG overwrites).
+/// NLMSGERR_ATTR_MSG, _OFFS and _POLICY when the socket set
+/// NETLINK_EXT_ACK. Lives on the stack of the request's processing;
+/// handlers set it through a shared reference (Linux NL_SET_ERR_MSG
+/// overwrites).
 #[derive(Default)]
 pub struct ExtAck {
     msg: core::cell::Cell<Option<&'static str>>,
@@ -265,9 +268,11 @@ pub type NlInput = fn(&Arc<NlSock>, &[u8], bool, &Creds);
 pub struct NlProto {
     /// Multicast groups 1..=ngroups
     pub ngroups: u32,
-    /// Unprivileged sockets may send to non-zero portid/group (`NL_CFG_F_NONROOT_SEND`)
+    /// Unprivileged sockets may send to non-zero portid/group
+    /// (`NL_CFG_F_NONROOT_SEND`)
     pub nonroot_send: bool,
-    /// Unprivileged sockets may subscribe to multicast groups (`NL_CFG_F_NONROOT_RECV`)
+    /// Unprivileged sockets may subscribe to multicast groups
+    /// (`NL_CFG_F_NONROOT_RECV`)
     pub nonroot_recv: bool,
     pub input: Option<NlInput>,
     /// Whether someone sends to a group (Linux netlink_kernel_cfg.bind
@@ -798,18 +803,20 @@ impl NlSock {
         self.rxq.lock().push_back(skb);
     }
 
-    /// Run the socket's attached cBPF/eBPF filter (Linux sk_filter_trim_cap(..., 1)):
-    /// returns false to drop, otherwise trims `skb` to `max(1, res)` when smaller
-    /// than the message length.
+    /// Run the socket's attached cBPF/eBPF filter (Linux
+    /// `sk_filter_trim_cap(..., 1)`): returns false to drop, otherwise
+    /// trims `skb` to `max(1, res)` when smaller than the message
+    /// length.
     fn run_filter(&self, skb: &mut SkBuff) -> bool {
         self.sk.filter_trim_cap(skb, 1, 0)
     }
 
-    /// Queue a kernel message (reply, ACK, notification, broadcast): runs any
-    /// attached cBPF socket filter first (dropping silently without ENOBUFS),
-    /// then drops with an ENOBUFS overrun when the receive buffer is full
-    /// (Linux netlink_unicast/broadcast from the kernel, MSG_DONTWAIT). Dump
-    /// parts run the filter themselves (`dump_step`).
+    /// Queue a kernel message (reply, ACK, notification, broadcast):
+    /// runs any attached cBPF/eBPF socket filter first (dropping
+    /// silently without ENOBUFS), then drops with an ENOBUFS overrun
+    /// when the receive buffer is full (Linux netlink_unicast/broadcast
+    /// from the kernel, MSG_DONTWAIT). Dump parts run the filter
+    /// themselves (`dump_step`).
     pub fn queue(&self, mut skb: SkBuff) -> bool {
         if !self.run_filter(&mut skb) {
             return true;
@@ -1370,9 +1377,10 @@ impl NlNet {
     }
 }
 
-/// An mqueue `SIGEV_THREAD` cookie pre-charged to a netlink socket's receive
-/// buffer (Linux `netlink_attachskb` / `netlink_sendskb` / `netlink_detachskb`).
-/// Dropping without calling [`deliver`](Self::deliver) refunds the charge.
+/// An mqueue `SIGEV_THREAD` cookie pre-charged to a netlink socket's
+/// receive buffer (Linux `netlink_attachskb` / `netlink_sendskb` /
+/// `netlink_detachskb`). Dropping without calling
+/// [`deliver`](Self::deliver) refunds the charge.
 pub struct AttachedCookie {
     sock: Arc<NlSock>,
     skb: Option<Arc<SkBuff>>,
@@ -1464,7 +1472,8 @@ pub fn rcv_skb(
     }
 }
 
-/// Bitmask covering multicast groups `1..=ngroups` (`u64::MAX` for `ngroups >= 64`)
+/// Bitmask covering multicast groups `1..=ngroups` (`u64::MAX` for
+/// `ngroups >= 64`)
 #[inline]
 fn group_mask(ngroups: u32) -> u64 {
     1u64.checked_shl(ngroups).map_or(u64::MAX, |v| v - 1)
