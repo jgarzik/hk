@@ -13,13 +13,12 @@
 
 use crate::helpers::{find_blkdev, print, print_num, println, read_file};
 use core::ffi::CStr;
-use hk_syscall::Space;
+use hk_syscall::{Anon, Map};
 use hk_syscall::{
-    BLKFLSBUF, IoIn, IoOut, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_CREAT, O_RDONLY, O_RDWR,
-    O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, Span, Timespec, sys_clock_gettime, sys_close,
-    sys_exit, sys_fork, sys_fsync, sys_ioctl, sys_mkdir, sys_mount, sys_open, sys_pipe2,
-    sys_pread64, sys_preadv2, sys_pwrite64, sys_pwritev2, sys_read, sys_rmdir, sys_umount2,
-    sys_unlink, sys_wait4, sys_write,
+    BLKFLSBUF, IoIn, IoOut, MAP_ANONYMOUS, MAP_SHARED, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC,
+    O_WRONLY, PROT_READ, PROT_WRITE, Timespec, sys_clock_gettime, sys_close, sys_exit, sys_fork,
+    sys_fsync, sys_ioctl, sys_mkdir, sys_mount, sys_open, sys_pipe2, sys_pread64, sys_preadv2,
+    sys_pwrite64, sys_pwritev2, sys_read, sys_rmdir, sys_umount2, sys_unlink, sys_wait4, sys_write,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
@@ -57,7 +56,6 @@ pub fn wanted() -> bool {
 }
 
 pub fn run_tests() {
-    let mut vm = Space::new();
     if !wanted() {
         return;
     }
@@ -68,28 +66,19 @@ pub fn run_tests() {
     let path = p3.path();
     let d = sys_open(&path, O_RDONLY | O_DIRECT, 0) as i32;
     let b = sys_open(&path, O_RDONLY, 0) as i32;
-    let buf = vm.mmap(
-        0,
-        MIB,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    if d < 0 || b < 0 || buf <= 0 {
-        println(b"DIO_BENCH: setup error");
+    let buf = Anon::new(MIB as usize);
+    if let (0.., 0.., Ok(mut buf)) = (d, b, buf) {
+        let buf = buf.bytes_mut(0, MIB as usize);
+        bench(b, d, buf);
+        vfat(buf);
     } else {
-        bench(&mut vm, b, d, buf as u64);
-        vfat(buf as u64);
-    }
-    if buf > 0 {
-        vm.munmap(buf as u64, MIB);
+        println(b"DIO_BENCH: setup error");
     }
     sys_close(d as u64);
     sys_close(b as u64);
 }
 
-fn bench(vm: &mut Space, b: i32, d: i32, buf: u64) {
+fn bench(b: i32, d: i32, buf: &mut [u8]) {
     let seq = Run {
         len: MIB,
         n: SEQ / MIB,
@@ -122,13 +111,13 @@ fn bench(vm: &mut Space, b: i32, d: i32, buf: u64) {
         n: SEQ / MIB / SEQ_QD,
         ..seq
     };
-    let row = [(&b" direct "[..], parallel(vm, d, s, SEQ_QD))];
+    let row = [(&b" direct "[..], parallel(d, s, SEQ_QD))];
     line(b"seq 1M QD4", &row, SEQ, 0);
     let r = Run {
         n: RAND_QD / RAND_QDN,
         ..rnd
     };
-    let row = [(&b" direct "[..], parallel(vm, d, r, RAND_QDN))];
+    let row = [(&b" direct "[..], parallel(d, r, RAND_QDN))];
     line(b"rand 4K QD8", &row, RAND_QD * 4096, RAND_QD);
     line(b"dsync 1M write", &[(b" direct ", dsync(d, buf))], DSYNC, 0);
     crate::uring::bench::bench(d);
@@ -142,7 +131,7 @@ const DSYNC: u64 = 4 * MIB;
 /// writing back the chunk just read (only the writes are timed); or
 /// the first error. `ro` is the read-only direct fd: a writable one is
 /// opened here
-fn dsync(ro: i32, buf: u64) -> i64 {
+fn dsync(ro: i32, buf: &mut [u8]) -> i64 {
     let Some(p3) = find_blkdev(b"vd", 16384) else {
         return -1;
     };
@@ -153,16 +142,11 @@ fn dsync(ro: i32, buf: u64) -> i64 {
     let mut ns = 0;
     let mut off = 8 * MIB;
     while off < 8 * MIB + DSYNC {
-        // SAFETY: the 1 MiB benchmark buffer
-        let dst = unsafe { Span::new(buf as *mut u8, MIB as usize) };
-        if sys_pread64(ro, dst, off as i64) != MIB as i64 {
+        if sys_pread64(ro, &mut *buf, off as i64) != MIB as i64 {
             ns = -1;
             break;
         }
-        let iov = [IoIn::new(
-            // SAFETY: the 1 MiB benchmark buffer
-            unsafe { Span::new(buf as *mut u8, MIB as usize) },
-        )];
+        let iov = [IoIn::new(&*buf)];
         let t = now_ns();
         let n = sys_pwritev2(fd, &iov, off as i64, RWF_DSYNC);
         if n != MIB as i64 {
@@ -186,7 +170,7 @@ pub fn now_ns() -> i64 {
 }
 
 /// Nanoseconds for one process's run, or the first error
-fn timed(fd: i32, buf: u64, r: Run, cold: bool) -> i64 {
+fn timed(fd: i32, buf: &mut [u8], r: Run, cold: bool) -> i64 {
     if cold {
         sys_ioctl(fd, BLKFLSBUF, 0);
     }
@@ -200,7 +184,7 @@ fn timed(fd: i32, buf: u64, r: Run, cold: bool) -> i64 {
 /// Process `k` of `procs`: its reads of `r`, 0 or the first error.
 /// Sequential: 1 MiB chunks k, k + procs, ...; random: 4 KiB-aligned
 /// offsets in vda3's 16 MiB from a seed of its own
-fn reads(fd: i32, buf: u64, r: Run, k: u64, procs: u64) -> i64 {
+fn reads(fd: i32, buf: &mut [u8], r: Run, k: u64, procs: u64) -> i64 {
     let mut x: u32 = 12345u32.wrapping_add(k as u32 * 7919);
     for i in 0..r.n {
         let off = if r.random {
@@ -209,10 +193,7 @@ fn reads(fd: i32, buf: u64, r: Run, k: u64, procs: u64) -> i64 {
         } else {
             (i * procs + k) * r.len
         };
-        let mut iov = [IoOut::new(
-            // SAFETY: the benchmark buffer, 1 MiB; `len` is no more
-            unsafe { Span::new(buf as *mut u8, r.len as usize) },
-        )];
+        let mut iov = [IoOut::new(&mut buf[..r.len as usize])];
         let n = sys_preadv2(fd, &mut iov, off as i64, r.flags);
         if n != r.len as i64 {
             return n.min(-1);
@@ -226,9 +207,8 @@ fn reads(fd: i32, buf: u64, r: Run, k: u64, procs: u64) -> i64 {
 /// through a pipe: from the start to the last one's last read (each
 /// stores its end time in a shared page; exits are not timed); or an
 /// error
-fn parallel(vm: &mut Space, fd: i32, r: Run, procs: u64) -> i64 {
-    let ends = vm.mmap(
-        0,
+fn parallel(fd: i32, r: Run, procs: u64) -> i64 {
+    let ends = Map::new(
         4096,
         PROT_READ | PROT_WRITE,
         MAP_SHARED | MAP_ANONYMOUS,
@@ -236,16 +216,18 @@ fn parallel(vm: &mut Space, fd: i32, r: Run, procs: u64) -> i64 {
         0,
     );
     let mut pfd = [0i32; 2];
-    if ends <= 0 || sys_pipe2(&mut pfd, 0) < 0 {
+    let Ok(ends) = ends else {
+        return -1;
+    };
+    if sys_pipe2(&mut pfd, 0) < 0 {
         return -1;
     }
-    let ends = ends as u64;
     let mut pids = [0i64; 8];
     for (k, pid) in pids.iter_mut().enumerate().take(procs as usize) {
         *pid = sys_fork();
         if *pid == 0 {
             sys_close(pfd[1] as u64);
-            sys_exit(child(vm, fd, r, k as u64, procs, pfd[0], ends));
+            sys_exit(child(fd, r, k as u64, procs, pfd[0], &ends));
         }
     }
     sys_close(pfd[0] as u64);
@@ -260,35 +242,24 @@ fn parallel(vm: &mut Space, fd: i32, r: Run, procs: u64) -> i64 {
     sys_close(pfd[1] as u64);
     let mut last = 0;
     for k in 0..procs {
-        // SAFETY: the shared page, one slot per process, all exited
-        last = last.max(unsafe { core::ptr::read_volatile((ends as *const i64).add(k as usize)) });
+        last = last.max(ends.get::<i64>(8 * k));
     }
-    vm.munmap(ends, 4096);
     if ok { last - t } else { -1 }
 }
 
 /// A parallel run's process `k`: buffer faulted in, then the start
 /// (a byte on `go`), the reads, its end time in slot `k` of `ends`;
 /// exit status 0 if every read was whole
-fn child(vm: &mut Space, fd: i32, r: Run, k: u64, procs: u64, go: i32, ends: u64) -> u64 {
-    let buf = vm.mmap(
-        0,
-        r.len,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    if buf <= 0 {
+fn child(fd: i32, r: Run, k: u64, procs: u64, go: i32, ends: &Map) -> u64 {
+    let Ok(mut buf) = Anon::new(r.len as usize) else {
         return 1;
-    }
-    // SAFETY: the mapping just made, `r.len` bytes
-    unsafe { core::ptr::write_bytes(buf as *mut u8, 0, r.len as usize) };
+    };
+    let buf = buf.bytes_mut(0, r.len as usize);
+    buf.fill(0);
     let mut b = 0u8;
     sys_read(go as u64, &mut b);
-    let e = reads(fd, buf as u64, r, k, procs);
-    // SAFETY: slot `k` of the shared page (k < 8)
-    unsafe { core::ptr::write_volatile((ends as *mut i64).add(k as usize), now_ns()) };
+    let e = reads(fd, buf, r, k, procs);
+    ends.put::<i64>(8 * k, now_ns());
     u64::from(e != 0)
 }
 
@@ -330,7 +301,7 @@ fn drop_caches() {
 
 /// vfat rows: a 16 MiB file on vda1, buffered (cold) and direct, 1 MiB
 /// sequential and 4 KiB random reads at depth 1
-fn vfat(buf: u64) {
+fn vfat(buf: &mut [u8]) {
     let Some(p1) = find_blkdev(b"vd", 32768) else {
         println(b"DIO_BENCH: no vda1");
         return;
@@ -362,17 +333,17 @@ fn vfat(buf: u64) {
             random: true,
             flags: 0,
         };
-        let cold = |fd, r| {
+        let cold = |fd, buf: &mut [u8], r| {
             drop_caches();
             timed(fd, buf, r, false)
         };
         let row = [
-            (&b" buffered "[..], cold(b, seq)),
+            (&b" buffered "[..], cold(b, buf, seq)),
             (b" direct ", timed(d, buf, seq, false)),
         ];
         line(b"vfat seq 1M QD1", &row, SEQ, 0);
         let row = [
-            (&b" buffered "[..], cold(b, rnd)),
+            (&b" buffered "[..], cold(b, buf, rnd)),
             (b" direct ", timed(d, buf, rnd, false)),
         ];
         line(b"vfat rand 4K QD1", &row, RAND * 4096, RAND);
@@ -387,22 +358,16 @@ fn vfat(buf: u64) {
 }
 
 /// Write the vfat file, 1 MiB at a time through `buf`, and fsync it
-fn vfat_fill(buf: u64) -> bool {
+fn vfat_fill(buf: &mut [u8]) -> bool {
     let fd = sys_open(VFAT_FILE, O_RDWR | O_CREAT | O_TRUNC, 0o644) as i32;
     if fd < 0 {
         return false;
     }
-    // SAFETY: the 1 MiB benchmark buffer
-    unsafe { core::ptr::write_bytes(buf as *mut u8, 0x5a, MIB as usize) };
+    buf.fill(0x5a);
     let mut ok = true;
     let mut off = 0;
     while ok && off < VFAT_SIZE {
-        // SAFETY: the 1 MiB benchmark buffer
-        ok = sys_pwrite64(
-            fd,
-            unsafe { Span::new(buf as *mut u8, MIB as usize) },
-            off as i64,
-        ) == MIB as i64;
+        ok = sys_pwrite64(fd, &*buf, off as i64) == MIB as i64;
         off += MIB;
     }
     ok &= sys_fsync(fd) == 0;

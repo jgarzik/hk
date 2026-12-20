@@ -151,9 +151,7 @@ fn test_inline() -> R {
     let addr = vm.mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd as i32, 0);
     sys_close(fd as u64);
     check(b"mmap_ok", addr >= 0, addr)?;
-    // SAFETY: `addr` is a valid 4096-byte read-only mapping from `sys_mmap`.
-    let mapped = unsafe { core::slice::from_raw_parts(addr as *const u8, 11) };
-    let matches = mapped == b"hello ext4\n";
+    let matches = vm.is(addr as u64, b"hello ext4\n");
     let _ = vm.munmap(addr as u64, 4096);
     check(b"mmap_data", matches, 0)?;
     Ok(())

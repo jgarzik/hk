@@ -5,6 +5,7 @@
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use hk_syscall::Map;
 use hk_syscall::Space;
 use hk_syscall::{
     AF_INET, SHUT_WR, SO_ERROR, SO_LINGER, SO_RCVBUF, SO_REUSEADDR, SO_SNDTIMEO, SOCK_NONBLOCK,
@@ -501,24 +502,22 @@ fn test_connect_timeout() {
 /// (EINPROGRESS); the other sees it under way (EALREADY) or done (0,
 /// EISCONN), never a second start
 fn test_connect_race() {
-    let mut vm = Space::new();
-    use core::sync::atomic::{AtomicI32, Ordering};
+    use core::sync::atomic::Ordering;
     const EALREADY: i64 = -114;
     const EISCONN: i64 = -106;
     let mut t = T::new(b"TCP_CONNECT_RACE");
     let (l, p) = listener(64);
     set_timeo(l, 2_000);
-    let m = vm.mmap(
-        0,
+    let page = Map::new(
         4096,
         hk_syscall::PROT_READ | hk_syscall::PROT_WRITE,
         hk_syscall::MAP_SHARED | hk_syscall::MAP_ANONYMOUS,
         -1,
         0,
-    );
-    // SAFETY: a fresh MAP_SHARED page of 3 i32s: a go flag and the two
-    // results; unmapped below
-    let sh = unsafe { core::slice::from_raw_parts(m as *const AtomicI32, 3) };
+    )
+    .expect("mmap");
+    // A go flag and the two results
+    let sh = page.ints(0, 3);
     for round in 1..=100 {
         let fd = nb_tcp();
         sh[0].store(0, Ordering::Relaxed);
@@ -551,7 +550,6 @@ fn test_connect_race() {
         }
         close(fd);
     }
-    vm.munmap(m as u64, 4096);
     close(l);
     t.done();
 }

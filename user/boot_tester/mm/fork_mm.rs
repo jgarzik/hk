@@ -94,8 +94,8 @@ use hk_syscall::load;
 use hk_syscall::{
     IPC_CREAT, IPC_PRIVATE, IoIn, IoOut, MADV_DONTFORK, MADV_DONTNEED, MADV_REMOVE,
     MADV_WIPEONFORK, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_MAYMOVE, O_CREAT, O_RDONLY,
-    O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE, Remote, Span, Timespec, shm, sys_close, sys_exit,
-    sys_fork, sys_ftruncate, sys_nanosleep, sys_open, sys_pipe, sys_pread64, sys_process_vm_readv,
+    O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE, Remote, Timespec, shm, sys_close, sys_exit, sys_fork,
+    sys_ftruncate, sys_nanosleep, sys_open, sys_pipe, sys_pread64, sys_process_vm_readv,
     sys_process_vm_writev, sys_pwrite64, sys_read, sys_sched_yield, sys_setresuid, sys_shmctl,
     sys_shmget, sys_unlink, sys_wait4, sys_write,
 };
@@ -1522,17 +1522,13 @@ extern "C" fn reader(_: u64) -> ! {
 
 /// Pages of [base, +MP_PAGES) the kernel can still write into (should
 /// be none: the range is read-only)
-fn writable_pages(base: u64) -> i64 {
+fn writable_pages(vm: &Space, base: u64) -> i64 {
     let (r, w) = pipe();
     let mut bad = 0;
     for pg in 0..MP_PAGES {
         // On EFAULT the byte stays in the pipe (at most MP_PAGES pile up)
         send(w);
-        // SAFETY: a read-only page, which the kernel refuses to write
-        if sys_read(r, unsafe {
-            Span::new((base + pg * PAGE + 8) as *mut u8, 1)
-        }) != -14
-        {
+        if sys_read(r, vm.span(base + pg * PAGE + 8, 1)) != -14 {
             bad += 1;
         }
     }
@@ -1566,7 +1562,7 @@ fn mprotect_race() {
             sys_sched_yield();
         }
         vm.mprotect(base, MP_PAGES * PAGE, PROT_READ);
-        let bad = writable_pages(base);
+        let bad = writable_pages(vm, base);
         if bad != 0 {
             code = round * 1000 + bad;
         }

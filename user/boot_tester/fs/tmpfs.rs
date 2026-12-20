@@ -357,11 +357,11 @@ fn tmpfile() {
     }
     let mut s = Stat::default();
     sys_fstat(fd as i32, &mut s);
-    t.eq(b"nlink", s.st_nlink as i64, 0);
+    t.eq(b"nlink", s.nlink() as i64, 0);
     t.eq(b"mode", i64::from(s.st_mode), 0o100600);
     t.eq(b"write", sys_write(fd as u64, b"hello"), 5);
     let mut buf = [0u8; 128];
-    let lp: Path = Path::new().add(b"/proc/self/fd/").add(fd);
+    let lp: Path = Path::new().with(b"/proc/self/fd/").with(fd);
     let r = sys_readlink(&lp, &mut buf);
     let name = &buf[..r.max(0) as usize];
     t.ok(
@@ -375,7 +375,7 @@ fn tmpfile() {
     sys_close(fd as u64);
     let mut s = Stat::default();
     sys_stat(named, &mut s);
-    t.eq(b"linked nlink", s.st_nlink as i64, 1);
+    t.eq(b"linked nlink", s.nlink() as i64, 1);
     let rfd = sys_open(named, O_RDONLY, 0);
     let mut rb = [0u8; 8];
     t.eq(b"content", sys_read(rfd as u64, &mut rb), 5);

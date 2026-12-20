@@ -26,24 +26,24 @@ const EFAULT: i64 = -14;
 const PAGE: u64 = 4096;
 
 pub fn run_tests() {
-    let Some(bad) = unmapped_page() else {
+    let Some(bad) = Hole::new() else {
         println(b"UACCESS_SETUP:FAIL mmap/munmap");
         return;
     };
-    test_readv_bad_base(bad);
-    test_writev_bad_base(bad);
-    test_readv_bad_iov_array(bad);
+    test_readv_bad_base(&bad);
+    test_writev_bad_base(&bad);
+    test_readv_bad_iov_array(&bad);
     test_readv_empty_kernel_seg();
-    test_vmsplice_bad_base(bad);
+    test_vmsplice_bad_base(&bad);
     test_mincore_bad_vec();
     test_unaligned();
-    test_iov_negative_len(bad);
+    test_iov_negative_len(&bad);
 }
 
 /// An iovec length negative as ssize_t is EINVAL, also when an earlier
 /// segment's address is bad (Linux checks lengths while copying the
 /// array in, addresses after)
-fn test_iov_negative_len(bad: u64) {
+fn test_iov_negative_len(bad: &Hole) {
     const EINVAL: i64 = -22;
     let mut p = [0i32; 2];
     let buf = [0u8; 4];
@@ -53,8 +53,7 @@ fn test_iov_negative_len(bad: u64) {
     } else {
         // SAFETY: the kernel refuses the length before it reads anything
         let neg = unsafe { Span::new(buf.as_ptr().cast_mut(), neg) };
-        // SAFETY: not mapped: the kernel refuses it
-        let gone = unsafe { Span::new(bad as *mut u8, 4) };
+        let gone = bad.span(4);
         let one = [IoIn::new(neg)];
         let two = [IoIn::new(gone), IoIn::new(neg)];
         let r1 = sys_writev(p[1] as u64, &one);
@@ -126,20 +125,34 @@ fn test_unaligned() {
 }
 
 /// Address of a page that was mapped and then unmapped
-fn unmapped_page() -> Option<u64> {
-    let mut vm = Space::new();
-    let a = vm.mmap(
-        0,
-        PAGE,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    if a < 0 || vm.munmap(a as u64, PAGE) != 0 {
-        return None;
+///
+/// # Invariants
+/// Nothing is mapped there: what these tests map while they have one goes
+/// where the kernel likes and is not given to a call through it.
+struct Hole(u64);
+
+impl Hole {
+    fn new() -> Option<Self> {
+        let mut vm = Space::new();
+        let a = vm.mmap(
+            0,
+            PAGE,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if a < 0 || vm.munmap(a as u64, PAGE) != 0 {
+            return None;
+        }
+        Some(Self(a as u64))
     }
-    Some(a as u64)
+
+    /// `n` bytes the kernel refuses
+    fn span(&self, n: usize) -> Span<'_> {
+        // SAFETY: not mapped
+        unsafe { Span::new(core::ptr::without_provenance_mut(self.0 as usize), n) }
+    }
 }
 
 fn report(name: &[u8], r: i64) {
@@ -167,45 +180,39 @@ fn close_pipe(fds: [i32; 2]) {
 }
 
 /// readv into an unmapped iov_base
-fn test_readv_bad_base(bad: u64) {
+fn test_readv_bad_base(bad: &Hole) {
     let Some(fds) = pipe() else {
         println(b"READV_BAD_IOV_BASE_EFAULT:FAIL pipe");
         return;
     };
     sys_write(fds[1] as u64, b"data");
-    let mut iov = [IoOut::new(
-        // SAFETY: not mapped: the kernel refuses it
-        unsafe { Span::new(bad as *mut u8, 4) },
-    )];
+    let mut iov = [IoOut::new(bad.span(4))];
     let r = sys_readv(fds[0] as u64, &mut iov);
     close_pipe(fds);
     report(b"READV_BAD_IOV_BASE_EFAULT", r);
 }
 
 /// writev from an unmapped iov_base
-fn test_writev_bad_base(bad: u64) {
+fn test_writev_bad_base(bad: &Hole) {
     let Some(fds) = pipe() else {
         println(b"WRITEV_BAD_IOV_BASE_EFAULT:FAIL pipe");
         return;
     };
-    let iov = [IoIn::new(
-        // SAFETY: not mapped: the kernel refuses it
-        unsafe { Span::new(bad as *mut u8, 4) },
-    )];
+    let iov = [IoIn::new(bad.span(4))];
     let r = sys_writev(fds[1] as u64, &iov);
     close_pipe(fds);
     report(b"WRITEV_BAD_IOV_BASE_EFAULT", r);
 }
 
 /// readv with the iovec array itself unmapped
-fn test_readv_bad_iov_array(bad: u64) {
+fn test_readv_bad_iov_array(bad: &Hole) {
     let Some(fds) = pipe() else {
         println(b"READV_BAD_IOV_ARRAY_EFAULT:FAIL pipe");
         return;
     };
     sys_write(fds[1] as u64, b"data");
     // SAFETY: the vector is not mapped: the kernel refuses it
-    let r = unsafe { syscall6(SYS_READV, fds[0] as u64, bad, 1, 0, 0, 0) };
+    let r = unsafe { syscall6(SYS_READV, fds[0] as u64, bad.0, 1, 0, 0, 0) };
     close_pipe(fds);
     report(b"READV_BAD_IOV_ARRAY_EFAULT", r);
 }
@@ -233,15 +240,12 @@ fn test_readv_empty_kernel_seg() {
 }
 
 /// vmsplice from an unmapped iov_base into a pipe
-fn test_vmsplice_bad_base(bad: u64) {
+fn test_vmsplice_bad_base(bad: &Hole) {
     let Some(fds) = pipe() else {
         println(b"VMSPLICE_BAD_IOV_BASE_EFAULT:FAIL pipe");
         return;
     };
-    let iov = [IoIn::new(
-        // SAFETY: not mapped: the kernel refuses it
-        unsafe { Span::new(bad as *mut u8, 4) },
-    )];
+    let iov = [IoIn::new(bad.span(4))];
     let r = sys_vmsplice(fds[1], &iov, 0);
     close_pipe(fds);
     report(b"VMSPLICE_BAD_IOV_BASE_EFAULT", r);
@@ -263,12 +267,12 @@ fn test_mincore_bad_vec() {
         return;
     }
     // Fresh unmapped page, taken after `a` so it cannot alias it
-    let Some(bad) = unmapped_page() else {
+    let Some(bad) = Hole::new() else {
         println(b"MINCORE_BAD_VEC_EFAULT:FAIL mmap/munmap");
         return;
     };
     // SAFETY: not mapped: the kernel refuses it
-    let r = unsafe { syscall6(SYS_MINCORE, a as u64, PAGE, bad, 0, 0, 0) };
+    let r = unsafe { syscall6(SYS_MINCORE, a as u64, PAGE, bad.0, 0, 0, 0) };
     vm.munmap(a as u64, PAGE);
     report(b"MINCORE_BAD_VEC_EFAULT", r);
 }

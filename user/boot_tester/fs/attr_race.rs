@@ -25,7 +25,7 @@ use core::ffi::CStr;
 use core::sync::atomic::{AtomicI32, Ordering};
 
 use crate::harness::{R, check, report_r};
-use hk_syscall::Space;
+use hk_syscall::Map;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_SHARED, O_CREAT, O_RDONLY, O_WRONLY, PROT_READ, PROT_WRITE, Stat, sys_chmod,
     sys_chown, sys_close, sys_exit, sys_fork, sys_fstat, sys_mkdir, sys_open, sys_pread64,
@@ -58,23 +58,20 @@ fn wait_for(w: &AtomicI32, v: i32) {
 const FILE: &CStr = c"/tmp/attr_race";
 
 fn chmod_chown_race() -> R {
-    let mut vm = Space::new();
     sys_mkdir(c"/tmp", 0o1777);
     let fd = sys_open(FILE, O_CREAT | O_WRONLY, 0o755);
     check(b"create", fd >= 0, fd)?;
     sys_close(fd as u64);
     // [0]: round the parent started; [1]: round the child finished
-    let p = vm.mmap(
-        0,
+    let page = Map::new(
         4096,
         PROT_READ | PROT_WRITE,
         MAP_SHARED | MAP_ANONYMOUS,
         -1,
         0,
-    );
-    check(b"mmap", p > 0, p)?;
-    // SAFETY: a fresh MAP_SHARED page, unmapped only below
-    let sh = unsafe { core::slice::from_raw_parts(p as *const AtomicI32, 2) };
+    )
+    .map_err(|e| (&b"mmap"[..], e))?;
+    let sh = page.ints(0, 2);
     let r = (|| {
         let mut bad = None;
         let pid = sys_fork();
@@ -114,7 +111,6 @@ fn chmod_chown_race() -> R {
         check(b"child", ws == 0, i64::from(ws >> 8))?;
         check(b"setuid root", bad.is_none(), i64::from(bad.unwrap_or(0)))
     })();
-    vm.munmap(p as u64, 4096);
     sys_unlink(FILE);
     r
 }

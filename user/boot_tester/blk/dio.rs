@@ -309,9 +309,9 @@ fn coherent(f: &Fds) -> R {
     let first = vm.get::<u8>(m as u64);
     fill_data(a.bytes_mut(0, PAGE), 0xc3);
     let w = pwrite(f.d, a.bytes(0, PAGE), off2);
-    // SAFETY: the mapping, until the munmap below
-    let mm = unsafe { core::slice::from_raw_parts(m as *const u8, PAGE as usize) };
-    let r = same(b"mapping sees direct", mm, a.bytes(0, PAGE));
+    let mut mm = [0u8; PAGE as usize];
+    vm.read(m as u64, &mut mm);
+    let r = same(b"mapping sees direct", &mm, a.bytes(0, PAGE));
     vm.munmap(m as u64, PAGE);
     check(b"mapped before", first == pat(off2), i64::from(first))?;
     check(b"direct write mapped", w == PAGE as i64, w)?;

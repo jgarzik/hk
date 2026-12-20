@@ -151,7 +151,11 @@ fn disable() {
     set(SigStack::new(0, SS_DISABLE, 0));
 }
 
-extern "C" fn usr1(_sig: i32, _info: &SigInfo, ucp: *mut u8) {
+/// What the test sees of the handler's frame
+///
+/// # Safety
+/// The kernel runs it as an `InfoHandler`.
+unsafe extern "C" fn usr1(_sig: i32, _info: &SigInfo, ucp: *mut u8) {
     let sp = cur_sp();
     // uc_stack follows uc_flags and uc_link on both arches
     // SAFETY: the ucontext of this handler

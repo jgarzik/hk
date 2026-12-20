@@ -11,10 +11,10 @@
 //!   (no window where the file system looks read-only).
 
 use core::ffi::CStr;
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::harness::{fail_num, report_step};
-use hk_syscall::Space;
+use hk_syscall::Map;
 use hk_syscall::{
     LinuxStatFs, MAP_ANONYMOUS, MAP_SHARED, O_CREAT, O_WRONLY, PROT_READ, PROT_WRITE, sys_close,
     sys_exit, sys_fork, sys_mkdir, sys_mount, sys_open, sys_rmdir, sys_sched_yield, sys_statfs,
@@ -105,22 +105,19 @@ fn remount_ro_busy() -> i64 {
 const RACE_OPENS: i32 = 2000;
 
 fn remount_ro_race() -> i64 {
-    let mut vm = Space::new();
     let keep = open_w(c"/tmp/rmro/keep");
-    let p = vm.mmap(
-        0,
+    let page = Map::new(
         4096,
         PROT_READ | PROT_WRITE,
         MAP_SHARED | MAP_ANONYMOUS,
         -1,
         0,
     );
-    if keep < 0 || p <= 0 {
+    let (0.., Ok(page)) = (keep, page) else {
         return 90;
-    }
+    };
     // [0]: the opener is done; [1]: a bad open's result
-    // SAFETY: a fresh MAP_SHARED page of 2 i32s, unmapped below
-    let sh = unsafe { core::slice::from_raw_parts(p as *const AtomicI32, 2) };
+    let sh = page.ints(0, 2);
     let pid = sys_fork();
     if pid == 0 {
         for _ in 0..RACE_OPENS {
@@ -145,7 +142,6 @@ fn remount_ro_race() -> i64 {
     let mut ws = 0;
     sys_wait4(pid, Some(&mut ws), 0, None);
     let bad = i64::from(sh[1].load(Ordering::Relaxed));
-    vm.munmap(p as u64, 4096);
     sys_close(keep as u64);
     sys_unlink(c"/tmp/rmro/keep");
     sys_unlink(c"/tmp/rmro/race");

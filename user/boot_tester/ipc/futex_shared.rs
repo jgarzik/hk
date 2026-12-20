@@ -28,7 +28,7 @@ use hk_syscall::Space;
 use crate::harness::fail_num;
 use crate::helpers::sleep_ms;
 use crate::helpers::{print, println};
-use crate::thread::Thread;
+use crate::thread::{Slot, Thread};
 use hk_syscall::{
     FUTEX_WAIT, FUTEX_WAKE, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_FIXED, MREMAP_MAYMOVE,
     O_CREAT, O_RDWR, PROT_READ, PROT_WRITE, RobustListHead, Timespec, sys_close, sys_exit,
@@ -90,10 +90,11 @@ static ALIAS_RES: AtomicU32 = AtomicU32::new(u32::MAX);
 
 static THREAD: Thread = Thread::new();
 
-extern "C" fn alias_waiter(addr: u64) -> ! {
-    // SAFETY: the word of a mapping that outlives this thread
-    let w = unsafe { AtomicU32::from_ptr(addr as *mut u32) };
-    let r = wait_shared(w, 3000);
+/// The mapping the waiter waits in
+static ALIAS: Slot<Map> = Slot::new();
+
+extern "C" fn alias_waiter(_: u64) -> ! {
+    let r = wait_shared(ALIAS.get().word(0), 3000);
     ALIAS_RES.store(r as u32, Ordering::SeqCst);
     sys_exit(0)
 }
@@ -130,15 +131,17 @@ fn shared_alias() {
         (_, Ok(b)) => return report(NAME, false, b.addr() as i64),
     };
     ALIAS_RES.store(u32::MAX, Ordering::SeqCst);
-    if !spawn(alias_waiter, a.addr()) {
+    ALIAS.set(a);
+    if !spawn(alias_waiter, 0) {
         return report(NAME, false, -1);
     }
     let woke = wake_shared(b.word(0));
     let joined = join();
     let res = i64::from(ALIAS_RES.load(Ordering::SeqCst) as i32);
-    if !joined {
-        // The waiter still uses it
-        a.leak();
+    // A waiter that did not end still uses it
+    if joined {
+        // SAFETY: the waiter is over
+        drop(unsafe { ALIAS.take() });
     }
     report(
         NAME,

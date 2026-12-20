@@ -12,7 +12,7 @@ use crate::helpers::{BlkDev, find_blkdev, msleep, read_file};
 use core::ffi::CStr;
 use hk_syscall::Space;
 use hk_syscall::{
-    MAP_ANONYMOUS, MAP_PRIVATE, O_RDONLY, O_RDWR, O_WRONLY, PROT_READ, PROT_WRITE, Span, Timespec,
+    MAP_ANONYMOUS, MAP_PRIVATE, O_RDONLY, O_RDWR, O_WRONLY, PROT_READ, PROT_WRITE, Timespec,
     sys_clock_gettime, sys_close, sys_open, sys_pread64, sys_pwrite64, sys_write,
 };
 
@@ -94,15 +94,8 @@ fn wait(
     let t0 = now_ms();
     let mut waited = 0;
     while buf > 0 && !seen && waited <= limit {
-        // SAFETY: the page just mapped; `got` below is gone by the next round
-        let n = sys_pread64(
-            disk as i32,
-            unsafe { Span::new(buf as *mut u8, 512) },
-            sector,
-        );
-        // SAFETY: the page just mapped, 512 bytes read into it
-        let got = unsafe { core::slice::from_raw_parts((buf as *const u8).add(at), 8) };
-        seen = n == 512 && got == MSG;
+        let n = sys_pread64(disk as i32, vm.span(buf as u64, 512), sector);
+        seen = n == 512 && vm.is((buf as usize + at) as u64, MSG);
         // Clock time, not sleeps counted: an emulated guest's sleeps run
         // long
         waited = now_ms() - t0;

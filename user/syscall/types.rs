@@ -72,6 +72,12 @@ pub struct PollFd {
     pub revents: i16,
 }
 
+crate::pod!(PollFd {
+    fd,
+    events,
+    revents
+});
+
 impl PollFd {
     pub const fn new(fd: i32, events: i16) -> Self {
         Self {

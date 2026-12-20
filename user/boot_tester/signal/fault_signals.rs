@@ -96,7 +96,11 @@ mod uc {
     pub const PC: usize = 176 + 8 + 31 * 8 + 8;
 }
 
-extern "C" fn fault_handler(signo: i32, info: &SigInfo, ucp: *mut u8) {
+/// What the test sees of the handler's frame
+///
+/// # Safety
+/// The kernel runs it as an `InfoHandler`.
+unsafe extern "C" fn fault_handler(signo: i32, info: &SigInfo, ucp: *mut u8) {
     #[cfg(target_arch = "x86_64")]
     let (pc, result) = (uc::RIP, uc::RAX);
     #[cfg(target_arch = "aarch64")]
@@ -549,8 +553,11 @@ pub fn run_tests() {
 const UC_RIP: usize = 40 + 16 * 8;
 
 /// SIGUSR1 handler: return to a non-canonical RIP
+///
+/// # Safety
+/// The kernel runs it as an `InfoHandler`.
 #[cfg(target_arch = "x86_64")]
-extern "C" fn bad_rip_handler(_sig: i32, _info: &SigInfo, uc: *mut u8) {
+unsafe extern "C" fn bad_rip_handler(_sig: i32, _info: &SigInfo, uc: *mut u8) {
     // SAFETY: the kernel's ucontext for this handler
     unsafe {
         uc.add(UC_RIP)
@@ -624,7 +631,11 @@ fn df_entry() {
 /// ESR, cr2 / fault_address)
 static LAST: Words<3> = Words::new();
 
-extern "C" fn last_handler(_sig: i32, _info: &SigInfo, uc: *mut u8) {
+/// What the test sees of the handler's frame
+///
+/// # Safety
+/// The kernel runs it as an `InfoHandler`.
+unsafe extern "C" fn last_handler(_sig: i32, _info: &SigInfo, uc: *mut u8) {
     // SAFETY: the kernel's ucontext for this handler (Linux layouts)
     unsafe {
         #[cfg(target_arch = "x86_64")]

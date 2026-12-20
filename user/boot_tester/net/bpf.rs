@@ -20,8 +20,8 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
+use hk_syscall::Anon;
 use hk_syscall::Opt;
-use hk_syscall::Space;
 use hk_syscall::{
     AF_INET, BPF_ANY, BPF_MAP_CREATE, BPF_MAP_DELETE_ELEM, BPF_MAP_GET_NEXT_KEY,
     BPF_MAP_LOOKUP_ELEM, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_HASH, BPF_MAP_UPDATE_ELEM, BPF_PROG_LOAD,
@@ -687,30 +687,25 @@ fn test_prog_load() {
 /// allows up to BPF_COMPLEXITY_LIMIT_INSNS: the kernel's copy of it
 /// needs a heap block far past the slab's largest (vmalloc)
 fn test_prog_load_big() {
-    let mut vm = Space::new();
     const N: usize = 600_000;
-    let len = (N * 8) as u64;
-    let p = vm.mmap(0, len, 3, 0x22, -1, 0); // RW, PRIVATE|ANON
-    if p < 0 {
+    let Ok(mut mem) = Anon::new(N * 8) else {
         println(b"BPF_PROG_LOAD_BIG:FAIL mmap");
         return;
-    }
-    // SAFETY: the mapping just made, N u64s
-    let insns = unsafe { core::slice::from_raw_parts_mut(p as *mut u64, N) };
+    };
+    let insns = mem.slice_mut::<u64>(0, N);
     insns.fill(0xb7); // r0 = 0
     insns[N - 1] = 0x95; // exit
     let license = b"GPL\0";
     let mut attr = ProgLoadAttr {
         prog_type: BPF_PROG_TYPE_SOCKET_FILTER,
         insn_cnt: N as u32,
-        insns: p as u64,
+        insns: insns.as_ptr() as u64,
         license: license.as_ptr() as u64,
         ..Default::default()
     };
     // SAFETY: the instructions and the license are live and as long as
     // `attr` says
     let fd = unsafe { sys_bpf(BPF_PROG_LOAD, &mut attr) };
-    vm.munmap(p as u64, len);
     if fd < 0 {
         fail_num(b"BPF_PROG_LOAD_BIG:FAIL returned ", fd);
         return;

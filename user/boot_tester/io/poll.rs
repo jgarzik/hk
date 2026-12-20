@@ -11,7 +11,7 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
-use hk_syscall::Space;
+use hk_syscall::Anon;
 use hk_syscall::{
     FdSet, POLLIN, POLLNVAL, POLLOUT, PollFd, Timespec, Timeval, sys_close, sys_pipe2, sys_poll,
     sys_ppoll, sys_pselect6, sys_read, sys_select, sys_write,
@@ -50,7 +50,6 @@ fn in_child_nfds() -> i64 {
 }
 
 fn nfds_check() -> i64 {
-    let mut vm = Space::new();
     const RLIMIT_NOFILE: u32 = 7;
     const N: usize = 4097;
     let lim = hk_syscall::RLimit {
@@ -62,12 +61,10 @@ fn nfds_check() -> i64 {
     }
     let efd = hk_syscall::sys_eventfd2(1, 0) as i32;
     let size = core::mem::size_of::<PollFd>();
-    let buf = vm.mmap(0, (N * size) as u64, 3, 0x22, -1, 0);
-    if efd < 0 || buf < 0 {
+    let (0.., Ok(mut buf)) = (efd, Anon::new(N * size)) else {
         return 2;
-    }
-    // SAFETY: the mapping just made, N entries
-    let fds = unsafe { core::slice::from_raw_parts_mut(buf as *mut PollFd, N) };
+    };
+    let fds = buf.slice_mut::<PollFd>(0, N);
     for f in fds.iter_mut() {
         f.fd = -1;
         f.events = 0;

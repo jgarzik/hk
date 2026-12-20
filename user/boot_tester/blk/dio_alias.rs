@@ -9,8 +9,8 @@ use crate::harness::{R, check, report_r};
 use crate::helpers::find_blkdev;
 use hk_syscall::Space;
 use hk_syscall::{
-    MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_RDWR, PROT_READ, PROT_WRITE, Span, sys_close,
-    sys_fsync, sys_open, sys_pread64, sys_pwrite64,
+    MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_RDWR, PROT_READ, PROT_WRITE, sys_close, sys_fsync,
+    sys_open, sys_pread64, sys_pwrite64,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
@@ -82,18 +82,16 @@ fn alias() -> R {
 
 fn aliased(vm: &mut Space, dio: i32, m: u64) -> R {
     // Read the range into its own mapping: the same bytes
-    // SAFETY: LEN bytes of the caller's mapping, with no reference to it
-    let map = |off: u64, n| unsafe { Span::new((m + off) as *mut u8, n) };
-    let n = sys_pread64(dio, map(0, LEN), X as i64);
+    let n = sys_pread64(dio, vm.span(m, LEN), X as i64);
     check(b"read same", n == LEN as i64, n)?;
     same(vm, m, 0, LEN, X).map_err(|i| (&b"data same"[..], i))?;
     // Read 1 KiB at X + 512 into the mapping's start: overlapping bytes
     // of one page
-    let n = sys_pread64(dio, map(0, 1024), X as i64 + 512);
+    let n = sys_pread64(dio, vm.span(m, 1024), X as i64 + 512);
     check(b"read overlap", n == 1024, n)?;
     same(vm, m, 0, 1024, X + 512).map_err(|i| (&b"data overlap"[..], i))?;
     // Write the mapping's start back where it came from: overlapping again
-    let n = sys_pwrite64(dio, map(0, 1024), X as i64 + 512);
+    let n = sys_pwrite64(dio, vm.span(m, 1024), X as i64 + 512);
     check(b"write overlap", n == 1024, n)?;
     // Into a buffer of its own (O_DIRECT memory alignment)
     let a = vm.mmap(
@@ -105,18 +103,13 @@ fn aliased(vm: &mut Space, dio: i32, m: u64) -> R {
         0,
     );
     check(b"mmap anon", a >= 0, a)?;
-    // SAFETY: the page just mapped
-    let r = sys_pread64(
-        dio,
-        unsafe { Span::new(a as *mut u8, 1024) },
-        X as i64 + 512,
-    );
+    let r = sys_pread64(dio, vm.span(a as u64, 1024), X as i64 + 512);
     let ok = same(vm, a as u64, 0, 1024, X + 512);
     vm.munmap(a as u64, 4096);
     check(b"read back", r == 1024, r)?;
     ok.map_err(|i| (&b"data back"[..], i))?;
     // And the second page written from its own mapping
-    let n = sys_pwrite64(dio, map(4096, 4096), X as i64 + 4096);
+    let n = sys_pwrite64(dio, vm.span(m + 4096, 4096), X as i64 + 4096);
     check(b"write same", n == 4096, n)?;
     same(vm, m, 4096, 4096, X + 4096).map_err(|i| (&b"data write same"[..], i))
 }

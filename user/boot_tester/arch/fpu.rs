@@ -841,7 +841,11 @@ unsafe fn frame_fp_check_edit(uc: *mut u8) -> u64 {
     0
 }
 
-extern "C" fn fpu_sig_handler(_signo: i32, _info: &SigInfo, uc: *mut u8) {
+/// What the test sees of the handler's frame
+///
+/// # Safety
+/// The kernel runs it as an `InfoHandler`.
+unsafe extern "C" fn fpu_sig_handler(_signo: i32, _info: &SigInfo, uc: *mut u8) {
     let ctrl = read_fp_ctrl();
     // SAFETY: the frame this handler runs on
     let err = unsafe { frame_fp_check_edit(uc) };
@@ -856,8 +860,11 @@ extern "C" fn fpu_sig_handler(_signo: i32, _info: &SigInfo, uc: *mut u8) {
 
 /// Sets a reserved byte of the frame's XSAVE header (bytes 16..64 of
 /// it must be 0 for XRSTOR); exit 77 without an XSAVE image
+///
+/// # Safety
+/// The kernel runs it as an `InfoHandler`.
 #[cfg(target_arch = "x86_64")]
-extern "C" fn badhdr_handler(_signo: i32, _info: &SigInfo, uc: *mut u8) {
+unsafe extern "C" fn badhdr_handler(_signo: i32, _info: &SigInfo, uc: *mut u8) {
     // uc_mcontext at 40; sigcontext.fpstate at +184
     // SAFETY: inside the frame's ucontext
     let fpstate = unsafe { *(uc.add(40 + 184) as *const u64) } as *mut u8;

@@ -10,11 +10,8 @@
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::{host_mode, skip};
-use hk_syscall::Space;
-use hk_syscall::{
-    IoOut, MAP_ANONYMOUS, MAP_PRIVATE, O_RDONLY, PROT_READ, PROT_WRITE, Span, sys_close, sys_open,
-    sys_preadv2,
-};
+use hk_syscall::Anon;
+use hk_syscall::{IoOut, O_RDONLY, sys_close, sys_open, sys_preadv2};
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
 const RWF_NOWAIT: i32 = 8;
@@ -30,25 +27,14 @@ pub fn run_tests() {
 }
 
 fn nowait_sync() -> R {
-    let mut vm = Space::new();
-    let buf = vm.mmap(
-        0,
-        PAGE,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    check(b"mmap", buf > 0, buf)?;
-    let r = reads(buf as u64);
-    vm.munmap(buf as u64, PAGE);
-    r
+    let mut buf = Anon::new(PAGE as usize).map_err(|e| (&b"mmap"[..], e))?;
+    reads(buf.bytes_mut(0, PAGE as usize))
 }
 
 /// (what, open flags, length, RWF flags, expected result)
 type Case = (&'static [u8], u32, u64, i32, i64);
 
-fn reads(buf: u64) -> R {
+fn reads(buf: &mut [u8]) -> R {
     let cases: [Case; 5] = [
         (
             b"nowait direct read",
@@ -79,10 +65,7 @@ fn reads(buf: u64) -> R {
     for (what, flags, len, rwf, want) in cases {
         let fd = sys_open(c"/dev/sda", flags, 0);
         check(b"open sda", fd >= 0, fd)?;
-        let mut iov = [IoOut::new(
-            // SAFETY: the caller's page, with no reference to it
-            unsafe { Span::new(buf as *mut u8, len as usize) },
-        )];
+        let mut iov = [IoOut::new(&mut buf[..len as usize])];
         let n = sys_preadv2(fd as i32, &mut iov, 0, rwf);
         sys_close(fd as u64);
         check(what, n == want, n)?;

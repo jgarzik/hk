@@ -23,9 +23,12 @@ pub struct SigAction {
     mask: u64,
 }
 
-/// A handler that takes the signal's siginfo and its ucontext (which `uc`
-/// points to while the handler runs, and which sigreturn loads)
-pub type InfoHandler = extern "C" fn(sig: i32, info: &SigInfo, uc: *mut u8);
+/// A handler that takes the signal's siginfo and its ucontext
+///
+/// Only the kernel calls it, so it may rely on this: `uc` points to the
+/// ucontext on this handler's frame, which nothing else refers to and which
+/// sigreturn loads.
+pub type InfoHandler = unsafe extern "C" fn(sig: i32, info: &SigInfo, uc: *mut u8);
 
 impl SigAction {
     /// SIG_DFL
