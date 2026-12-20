@@ -962,6 +962,32 @@ QEMU's xHCI hides all of them.
   text. Linux objects pin the module of their release function, or its
   exit waits for them.
 
+## AHCI has no error recovery
+
+**Location**: `modules/ata/ahci/port.rs` (`port_exec_cmd`, `kick_engine`,
+`port_hardreset`), `modules/ata/ata/host.rs`
+
+- After a timeout or a fatal error the port's engine is restarted and
+  that is all (`kick_engine`): the device is not reset, so one that hangs
+  fails every command, each after its timeout. Linux (libata-eh) resets
+  it (ahci_do_hardreset), checks with IDENTIFY that it is the same one
+  (ata_dev_revalidate), sets its modes again and sends the commands again.
+- A port whose engine does not stop is taken offline for good: only a
+  probe (`port_hardreset`) sets `AhciPort.online`.
+- Nothing follows the link: PHY and connect change interrupts start no
+  reset, so a link that drops for a moment leaves the device unconfigured
+  and a new one unseen (no hotplug). A command on an offline port ends as
+  DID_NO_CONNECT, which sd does not retry: a write fails with EIO. Linux
+  holds commands while the port is in recovery.
+
+Planned: an error handler per port in `ata`, a work item that alone
+resets. An error, a timeout or a link change records what happened and
+queues it; commands wait for it, holding no HBA lock. It stops the
+engine, resets with growing timeouts (`port_hardreset`), waits out a short
+link drop, revalidates by IDENTIFY, and then lets the commands be sent
+again or, when it gives up, removes the disk. It takes `AtaPort.state`, as
+commands do.
+
 ## usb-storage writes through a shared buffer
 
 **Location**: `modules/usb/storage/lib.rs` (`msc_execute`),
