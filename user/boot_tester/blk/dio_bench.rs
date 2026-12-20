@@ -13,12 +13,13 @@
 
 use crate::helpers::{find_blkdev, print, print_num, println, read_file};
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     BLKFLSBUF, IoIn, IoOut, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_CREAT, O_RDONLY, O_RDWR,
     O_TRUNC, O_WRONLY, PROT_READ, PROT_WRITE, Span, Timespec, sys_clock_gettime, sys_close,
-    sys_exit, sys_fork, sys_fsync, sys_ioctl, sys_mkdir, sys_mmap, sys_mount, sys_munmap, sys_open,
-    sys_pipe2, sys_pread64, sys_preadv2, sys_pwrite64, sys_pwritev2, sys_read, sys_rmdir,
-    sys_umount2, sys_unlink, sys_wait4, sys_write,
+    sys_exit, sys_fork, sys_fsync, sys_ioctl, sys_mkdir, sys_mount, sys_open, sys_pipe2,
+    sys_pread64, sys_preadv2, sys_pwrite64, sys_pwritev2, sys_read, sys_rmdir, sys_umount2,
+    sys_unlink, sys_wait4, sys_write,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
@@ -56,6 +57,7 @@ pub fn wanted() -> bool {
 }
 
 pub fn run_tests() {
+    let mut vm = Space::new();
     if !wanted() {
         return;
     }
@@ -66,7 +68,7 @@ pub fn run_tests() {
     let path = p3.path();
     let d = sys_open(&path, O_RDONLY | O_DIRECT, 0) as i32;
     let b = sys_open(&path, O_RDONLY, 0) as i32;
-    let buf = sys_mmap(
+    let buf = vm.mmap(
         0,
         MIB,
         PROT_READ | PROT_WRITE,
@@ -77,17 +79,17 @@ pub fn run_tests() {
     if d < 0 || b < 0 || buf <= 0 {
         println(b"DIO_BENCH: setup error");
     } else {
-        bench(b, d, buf as u64);
+        bench(&mut vm, b, d, buf as u64);
         vfat(buf as u64);
     }
     if buf > 0 {
-        sys_munmap(buf as u64, MIB);
+        vm.munmap(buf as u64, MIB);
     }
     sys_close(d as u64);
     sys_close(b as u64);
 }
 
-fn bench(b: i32, d: i32, buf: u64) {
+fn bench(vm: &mut Space, b: i32, d: i32, buf: u64) {
     let seq = Run {
         len: MIB,
         n: SEQ / MIB,
@@ -120,13 +122,13 @@ fn bench(b: i32, d: i32, buf: u64) {
         n: SEQ / MIB / SEQ_QD,
         ..seq
     };
-    let row = [(&b" direct "[..], parallel(d, s, SEQ_QD))];
+    let row = [(&b" direct "[..], parallel(vm, d, s, SEQ_QD))];
     line(b"seq 1M QD4", &row, SEQ, 0);
     let r = Run {
         n: RAND_QD / RAND_QDN,
         ..rnd
     };
-    let row = [(&b" direct "[..], parallel(d, r, RAND_QDN))];
+    let row = [(&b" direct "[..], parallel(vm, d, r, RAND_QDN))];
     line(b"rand 4K QD8", &row, RAND_QD * 4096, RAND_QD);
     line(b"dsync 1M write", &[(b" direct ", dsync(d, buf))], DSYNC, 0);
     crate::uring::bench::bench(d);
@@ -228,8 +230,8 @@ fn reads(fd: i32, buf: u64, r: Run, k: u64, procs: u64) -> i64 {
 /// through a pipe: from the start to the last one's last read (each
 /// stores its end time in a shared page; exits are not timed); or an
 /// error
-fn parallel(fd: i32, r: Run, procs: u64) -> i64 {
-    let ends = sys_mmap(
+fn parallel(vm: &mut Space, fd: i32, r: Run, procs: u64) -> i64 {
+    let ends = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -247,7 +249,7 @@ fn parallel(fd: i32, r: Run, procs: u64) -> i64 {
         *pid = sys_fork();
         if *pid == 0 {
             sys_close(pfd[1] as u64);
-            sys_exit(child(fd, r, k as u64, procs, pfd[0], ends));
+            sys_exit(child(vm, fd, r, k as u64, procs, pfd[0], ends));
         }
     }
     sys_close(pfd[0] as u64);
@@ -265,15 +267,15 @@ fn parallel(fd: i32, r: Run, procs: u64) -> i64 {
         // SAFETY: the shared page, one slot per process, all exited
         last = last.max(unsafe { core::ptr::read_volatile((ends as *const i64).add(k as usize)) });
     }
-    sys_munmap(ends, 4096);
+    vm.munmap(ends, 4096);
     if ok { last - t } else { -1 }
 }
 
 /// A parallel run's process `k`: buffer faulted in, then the start
 /// (a byte on `go`), the reads, its end time in slot `k` of `ends`;
 /// exit status 0 if every read was whole
-fn child(fd: i32, r: Run, k: u64, procs: u64, go: i32, ends: u64) -> u64 {
-    let buf = sys_mmap(
+fn child(vm: &mut Space, fd: i32, r: Run, k: u64, procs: u64, go: i32, ends: u64) -> u64 {
+    let buf = vm.mmap(
         0,
         r.len,
         PROT_READ | PROT_WRITE,

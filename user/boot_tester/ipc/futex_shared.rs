@@ -23,6 +23,7 @@
 use crate::helpers::cas;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use hk_syscall::Map;
+use hk_syscall::Space;
 
 use crate::harness::fail_num;
 use crate::helpers::sleep_ms;
@@ -31,8 +32,7 @@ use crate::thread::Thread;
 use hk_syscall::{
     FUTEX_WAIT, FUTEX_WAKE, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_FIXED, MREMAP_MAYMOVE,
     O_CREAT, O_RDWR, PROT_READ, PROT_WRITE, RobustListHead, Timespec, sys_close, sys_exit,
-    sys_fork, sys_ftruncate, sys_futex, sys_mremap, sys_open, sys_set_robust_list, sys_unlink,
-    sys_wait4,
+    sys_fork, sys_ftruncate, sys_futex, sys_open, sys_set_robust_list, sys_unlink, sys_wait4,
 };
 
 const PAGE: u64 = 4096;
@@ -148,6 +148,7 @@ fn shared_alias() {
 }
 
 fn shared_moved() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"FUTEX_SHARED_MOVED";
     let w = map(MAP_SHARED | MAP_ANONYMOUS, -1);
     // Destination for the child's move, unmapped again (free range)
@@ -161,7 +162,8 @@ fn shared_moved() {
     let pid = sys_fork();
     if pid == 0 {
         let flags = MREMAP_MAYMOVE | MREMAP_FIXED;
-        let moved = sys_mremap(w.leak(), PAGE, PAGE, flags, to);
+        let from = vm.take(w);
+        let moved = vm.mremap(from, PAGE, PAGE, flags, to);
         if moved as u64 != to {
             sys_exit(2)
         }

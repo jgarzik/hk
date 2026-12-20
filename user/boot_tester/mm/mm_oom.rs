@@ -38,14 +38,14 @@ use crate::harness::verdict_detail;
 use crate::helpers::{host_mode, print, print_num, println, skip};
 use crate::mm::mm_life::{exhaust_ok, meminfo};
 use core::ffi::CStr;
-use hk_syscall::{
-    IPC_CREAT, IPC_PRIVATE, MAP_FIXED, shm, sys_shmat, sys_shmctl, sys_shmdt, sys_shmget,
-};
+use hk_syscall::Heap;
+use hk_syscall::Space;
+use hk_syscall::{IPC_CREAT, IPC_PRIVATE, MAP_FIXED, shm, sys_shmctl, sys_shmget};
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_DONTUNMAP, MREMAP_MAYMOVE, O_NONBLOCK, O_RDONLY,
-    PROT_READ, PROT_WRITE, RLIMIT_AS, RLIMIT_MEMLOCK, RLIMIT_NOFILE, RLimit, Timespec, sys_brk,
-    sys_close, sys_exit, sys_fork, sys_mlock, sys_mmap, sys_mremap, sys_munmap, sys_nanosleep,
-    sys_open, sys_pipe2, sys_read, sys_setresuid, sys_setrlimit, sys_wait4, sys_write,
+    PROT_READ, PROT_WRITE, RLIMIT_AS, RLIMIT_MEMLOCK, RLIMIT_NOFILE, RLimit, Timespec, sys_close,
+    sys_exit, sys_fork, sys_mlock, sys_nanosleep, sys_open, sys_pipe2, sys_read, sys_setresuid,
+    sys_setrlimit, sys_wait4, sys_write,
 };
 
 const MAP_NORESERVE: u32 = 0x4000;
@@ -72,9 +72,10 @@ pub fn run_tests() {
 /// Child: mlock more than the machine has; EAGAIN expected (exit 0x80
 /// stands in for the SIGKILL the other children expect)
 fn mlock_hog() -> u64 {
+    let mut vm = Space::new();
     let len = (ram() * 2) & !(PAGE - 1);
     let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
-    let p = sys_mmap(0, len, PROT_READ | PROT_WRITE, flags, -1, 0);
+    let p = vm.mmap(0, len, PROT_READ | PROT_WRITE, flags, -1, 0);
     if p < 0 {
         return 2;
     }
@@ -151,8 +152,9 @@ fn mapped_bytes() -> u64 {
 /// Child: limit the address space to what is mapped plus 16MB, then
 /// grow past the limit three ways. Exit code: 0, or the failed step.
 fn rlimit_as_child() -> u64 {
+    let mut vm = Space::new();
     let anon = MAP_PRIVATE | MAP_ANONYMOUS;
-    let q = sys_mmap(0, 32 * MB, PROT_READ | PROT_WRITE, anon, -1, 0);
+    let q = vm.mmap(0, 32 * MB, PROT_READ | PROT_WRITE, anon, -1, 0);
     if q < 0 {
         return 7;
     }
@@ -168,22 +170,24 @@ fn rlimit_as_child() -> u64 {
         return 2;
     }
     let dontunmap = MREMAP_MAYMOVE | MREMAP_DONTUNMAP;
-    if sys_mremap(q as u64, 32 * MB, 32 * MB, dontunmap, 0) != ENOMEM {
+    if vm.mremap(q as u64, 32 * MB, 32 * MB, dontunmap, 0) != ENOMEM {
         return 8;
     }
-    if sys_mmap(0, 64 * MB, PROT_READ | PROT_WRITE, anon, -1, 0) != ENOMEM {
+    if vm.mmap(0, 64 * MB, PROT_READ | PROT_WRITE, anon, -1, 0) != ENOMEM {
         return 3;
     }
-    let p = sys_mmap(0, 4 * MB, PROT_READ | PROT_WRITE, anon, -1, 0);
+    let p = vm.mmap(0, 4 * MB, PROT_READ | PROT_WRITE, anon, -1, 0);
     if p < 0 {
         return 4;
     }
-    if sys_mremap(p as u64, 4 * MB, 64 * MB, MREMAP_MAYMOVE, 0) != ENOMEM {
+    if vm.mremap(p as u64, 4 * MB, 64 * MB, MREMAP_MAYMOVE, 0) != ENOMEM {
         return 5;
     }
-    sys_munmap(p as u64, 4 * MB);
-    let brk = sys_brk(0);
-    if brk <= 0 || sys_brk(brk as u64 + 64 * MB) != brk {
+    vm.munmap(p as u64, 4 * MB);
+    // SAFETY: this program has no allocator
+    let mut heap = unsafe { Heap::take() };
+    let brk = Heap::end();
+    if brk <= 0 || heap.brk(brk as u64 + 64 * MB) != brk {
         return 6;
     }
     0
@@ -202,24 +206,23 @@ fn limit_as(room: u64) -> bool {
 /// Child: one page mapped and written, a page of room; a 3-page
 /// MAP_FIXED over it is ENOMEM and the page still reads back
 fn rlimit_as_fixed_child() -> u64 {
+    let mut vm = Space::new();
     let anon = MAP_PRIVATE | MAP_ANONYMOUS;
-    let m = sys_mmap(0, 3 * PAGE, PROT_READ | PROT_WRITE, anon, -1, 0);
+    let m = vm.mmap(0, 3 * PAGE, PROT_READ | PROT_WRITE, anon, -1, 0);
     if m < 0 {
         return 1;
     }
     let m = m as u64;
-    sys_munmap(m + PAGE, 2 * PAGE);
-    // SAFETY: the page just mapped
-    unsafe { core::ptr::write_volatile(m as *mut u8, 0xab) };
+    vm.munmap(m + PAGE, 2 * PAGE);
+    vm.put::<u8>(m, 0xab);
     if !limit_as(PAGE) {
         return 2;
     }
-    let r = sys_mmap(m, 3 * PAGE, PROT_READ | PROT_WRITE, anon | MAP_FIXED, -1, 0);
+    let r = vm.mmap(m, 3 * PAGE, PROT_READ | PROT_WRITE, anon | MAP_FIXED, -1, 0);
     if r != ENOMEM {
         return 3;
     }
-    // SAFETY: still mapped if the refused mapping left it (else SIGSEGV)
-    if unsafe { core::ptr::read_volatile(m as *const u8) } != 0xab {
+    if vm.get::<u8>(m) != 0xab {
         return 4;
     }
     0
@@ -228,12 +231,13 @@ fn rlimit_as_fixed_child() -> u64 {
 /// Child: a page-sized segment attached with SHM_REMAP over a mapped
 /// page while the address space is at its limit
 fn rlimit_as_shm_child() -> u64 {
+    let mut vm = Space::new();
     const SHM_REMAP: i32 = 0o40000;
     let id = sys_shmget(IPC_PRIVATE, PAGE as usize, IPC_CREAT | 0o600);
     if id < 0 {
         return 1;
     }
-    let a = sys_mmap(
+    let a = vm.mmap(
         0,
         PAGE,
         PROT_READ | PROT_WRITE,
@@ -243,12 +247,12 @@ fn rlimit_as_shm_child() -> u64 {
     );
     let ok = a > 0 && limit_as(0);
     let r = if ok {
-        sys_shmat(id as i32, a as u64, SHM_REMAP)
+        vm.shmat(id as i32, a as u64, SHM_REMAP)
     } else {
         -1
     };
     if r > 0 {
-        sys_shmdt(r as u64);
+        vm.shmdt(r as u64);
     }
     sys_shmctl(id as i32, shm::IPC_RMID, 0);
     match () {
@@ -261,6 +265,7 @@ fn rlimit_as_shm_child() -> u64 {
 /// Child: RLIMIT_MEMLOCK 64KB, no privileges, 16KB mlocked; growing
 /// the locked mapping to 128KB is EAGAIN, moved or in place
 fn rlimit_memlock_child() -> u64 {
+    let mut vm = Space::new();
     let lim = RLimit {
         rlim_cur: 64 * 1024,
         rlim_max: 64 * 1024,
@@ -268,7 +273,7 @@ fn rlimit_memlock_child() -> u64 {
     if sys_setrlimit(RLIMIT_MEMLOCK, &lim) != 0 || sys_setresuid(65534, 65534, 65534) != 0 {
         return 1;
     }
-    let p = sys_mmap(
+    let p = vm.mmap(
         0,
         4 * PAGE,
         PROT_READ | PROT_WRITE,
@@ -279,10 +284,10 @@ fn rlimit_memlock_child() -> u64 {
     if p < 0 || sys_mlock(p as u64, 4 * PAGE) != 0 {
         return 2;
     }
-    if sys_mremap(p as u64, 4 * PAGE, 32 * PAGE, MREMAP_MAYMOVE, 0) != EAGAIN {
+    if vm.mremap(p as u64, 4 * PAGE, 32 * PAGE, MREMAP_MAYMOVE, 0) != EAGAIN {
         return 3;
     }
-    if sys_mremap(p as u64, 4 * PAGE, 32 * PAGE, 0, 0) != EAGAIN {
+    if vm.mremap(p as u64, 4 * PAGE, 32 * PAGE, 0, 0) != EAGAIN {
         return 4;
     }
     0
@@ -317,16 +322,17 @@ fn ram() -> u64 {
 /// Child: one page per 2MB of a mapping with room for twice RAM's worth
 /// of touches (each costs a data page and a page table page)
 fn hog_sparse() -> u64 {
+    let mut vm = Space::new();
     const STEP: u64 = 2 * MB;
     let len = ram() / (2 * PAGE) * 2 * STEP;
     let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
-    let p = sys_mmap(0, len, PROT_READ | PROT_WRITE, flags, -1, 0);
+    let p = vm.mmap(0, len, PROT_READ | PROT_WRITE, flags, -1, 0);
     if p < 0 {
         return 2;
     }
     let mut a = p as u64;
     while a < p as u64 + len {
-        unsafe { core::ptr::write_volatile(a as *mut u8, 1) };
+        vm.put::<u8>(a, 1);
         a += STEP;
     }
     3
@@ -403,15 +409,16 @@ fn read_int(path: &CStr) -> i64 {
 }
 
 fn touch_all(share: u32) -> u64 {
+    let mut vm = Space::new();
     let len = (ram() * 2) & !(PAGE - 1);
     let flags = share | MAP_ANONYMOUS | MAP_NORESERVE;
-    let p = sys_mmap(0, len, PROT_READ | PROT_WRITE, flags, -1, 0);
+    let p = vm.mmap(0, len, PROT_READ | PROT_WRITE, flags, -1, 0);
     if p < 0 {
         return 2;
     }
     let mut a = p as u64;
     while a < p as u64 + len {
-        unsafe { core::ptr::write_volatile(a as *mut u8, 1) };
+        vm.put::<u8>(a, 1);
         a += PAGE;
     }
     3

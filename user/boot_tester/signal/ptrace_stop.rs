@@ -30,6 +30,8 @@
 
 use crate::harness::T;
 use crate::thread::Thread;
+use hk_syscall::Space;
+use hk_syscall::load;
 use hk_syscall::{
     Int, IoIn, IoOut, PR_SET_DUMPABLE, PTRACE_ATTACH, PTRACE_CONT, PTRACE_DETACH,
     PTRACE_GETSIGINFO, PTRACE_PEEKDATA, PTRACE_PEEKTEXT, PTRACE_SETOPTIONS, PTRACE_SINGLESTEP,
@@ -129,11 +131,11 @@ extern "C" fn poke_target() -> u64 {
 const POISON: u64 = 0x5a5a_5a5a_5a5a_5a5a;
 
 fn text_word() -> u64 {
-    // SAFETY: the function's own (readable) text
-    unsafe { core::ptr::read_volatile(poke_target as *const u64) }
+    load(poke_target as extern "C" fn() -> u64 as usize as u64)
 }
 
 fn test_poke_text() {
+    let mut vm = Space::new();
     const PTRACE_POKETEXT: i64 = 4;
     const EFAULT: i64 = -14;
     const SIGSEGV: i32 = 11;
@@ -141,13 +143,12 @@ fn test_poke_text() {
     let addr = poke_target as *const u64 as u64;
     let orig = text_word();
     // An anonymous page no one touches
-    let fresh = hk_syscall::sys_mmap(0, 4096, 3, 0x22, -1, 0);
+    let fresh = vm.mmap(0, 4096, 3, 0x22, -1, 0);
     // A written page made PROT_NONE: still reachable by a forced access
-    let none = hk_syscall::sys_mmap(0, 4096, 3, 0x22, -1, 0);
+    let none = vm.mmap(0, 4096, 3, 0x22, -1, 0);
     if none > 0 {
-        // SAFETY: the page just mapped read-write
-        unsafe { core::ptr::write_volatile(none as *mut u64, 0x1111) };
-        hk_syscall::sys_mprotect(none as u64, 4096, 0);
+        vm.put::<u64>(none as u64, 0x1111);
+        vm.mprotect(none as u64, 4096, 0);
     }
     let pid = sys_fork();
     if pid == 0 {
@@ -157,8 +158,9 @@ fn test_poke_text() {
             sys_exit(3);
         }
         // Still read-only to the tracee: this faults
-        // SAFETY: deliberately writes read-only text (expected SIGSEGV)
-        unsafe { core::ptr::write_volatile(addr as *mut u64, 0) };
+        // SAFETY: read-only text (expected SIGSEGV), which this child does not
+        // run any more
+        unsafe { core::ptr::with_exposed_provenance_mut::<u64>(addr as usize).write_volatile(0) };
         sys_exit(4);
     }
     let step = (|| {

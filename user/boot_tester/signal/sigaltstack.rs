@@ -24,11 +24,11 @@
 
 use crate::harness::{R, check, report_r};
 use crate::thread::Thread;
+use hk_syscall::Space;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE, SA_ONSTACK, SA_RESTORER,
     SA_SIGINFO, SIGCHLD, SIGSEGV, SIGUSR1, sys_exit, sys_exit_group, sys_fork, sys_getpid,
-    sys_gettid, sys_mmap, sys_mprotect, sys_munmap, sys_rt_sigaction, sys_sigaltstack, sys_tgkill,
-    sys_wait4,
+    sys_gettid, sys_rt_sigaction, sys_sigaltstack, sys_tgkill, sys_wait4,
 };
 
 const SS_ONSTACK: i32 = 1;
@@ -240,8 +240,9 @@ fn test_fresh() {
 }
 
 fn fresh() -> R {
+    let mut vm = Space::new();
     let len = 4 * PAGE;
-    let base = sys_mmap(
+    let base = vm.mmap(
         0,
         len,
         PROT_READ | PROT_WRITE,
@@ -258,7 +259,7 @@ fn fresh() -> R {
     let r = want(StackT::new(base, 0, size));
     let s = raise(SA_ONSTACK);
     disable();
-    sys_munmap(base, len);
+    vm.munmap(base, len);
     check(b"set", r == 0, r)?;
     check(b"ran", s.count == 1, s.count as i64)?;
     check(b"sp on it", s.sp > base && s.sp - base <= size, s.sp as i64)
@@ -468,8 +469,9 @@ fn overflow() -> R {
 
 /// Run off the bottom of a 64 KiB stack into its guard page
 fn overflow_child() -> ! {
+    let mut vm = Space::new();
     let len = ALT_SIZE + PAGE;
-    let base = sys_mmap(
+    let base = vm.mmap(
         0,
         len,
         PROT_READ | PROT_WRITE,
@@ -477,7 +479,7 @@ fn overflow_child() -> ! {
         -1,
         0,
     );
-    if base < 0 || sys_mprotect(base as u64, PAGE, PROT_NONE) != 0 {
+    if base < 0 || vm.mprotect(base as u64, PAGE, PROT_NONE) != 0 {
         sys_exit_group(10);
     }
     unsafe { core::ptr::write_volatile(&raw mut GUARD, base as u64) };

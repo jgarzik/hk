@@ -7,6 +7,7 @@
 //! head, PACKET_QDISC_BYPASS.
 
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     PACKET_AUXDATA, PACKET_QDISC_BYPASS, PACKET_RX_RING, PACKET_VERSION, PACKET_VNET_HDR,
     PACKET_VNET_HDR_SZ, SOCK_DGRAM, SOCK_RAW, SOL_PACKET, UDP_SEGMENT, sys_sendto, sys_setsockopt,
@@ -186,6 +187,7 @@ fn test_snd(lo: i32) {
 /// Receives: the header before the frame (no GSO), a buffer shorter
 /// than it EINVAL; a ring frame's MAC header after a header's room
 fn test_rcv(lo: i32) {
+    let mut vm = Space::new();
     let mut t = T::new(b"PACKET_VNET_RCV");
     let rx = psock(SOCK_RAW, ETH_P_TEST);
     pbind(rx, ETH_P_TEST, lo);
@@ -219,22 +221,22 @@ fn test_rcv(lo: i32) {
         ring_req(rx, PACKET_RX_RING, &[4096, 1, 2048, 2], 16),
         0,
     );
-    let m = map(rx, 4096, 0);
+    let m = map(&mut vm, rx, 4096, 0);
     t.ok(b"map", m > 0, m);
     if m > 0 {
         let base = m as u64;
         let fr = udp_frame(&mut f, 0xb3);
         sys_sendto(tx, fr, 0, &a[..20]);
         let end = now_ms() + 2000;
-        while rd32(base) as u64 & TP_STATUS_USER == 0 && now_ms() < end {
+        while rd32(&vm, base) as u64 & TP_STATUS_USER == 0 && now_ms() < end {
             crate::net::nl::msleep(10);
         }
         // TPACKET_ALIGN(52 + 16) + 10 = 90, the MAC header 14 before
-        t.eq(b"tp_net", rd16(base + 14) as i64, 90);
-        t.eq(b"tp_mac", rd16(base + 12) as i64, 76);
-        t.eq(b"tag", rd8(base + 76 + 15) as i64, 0xb3);
-        t.eq(b"gso none", rd8(base + 76 - 10 + 1) as i64, 0);
-        hk_syscall::sys_munmap(base, 4096);
+        t.eq(b"tp_net", rd16(&vm, base + 14) as i64, 90);
+        t.eq(b"tp_mac", rd16(&vm, base + 12) as i64, 76);
+        t.eq(b"tag", rd8(&vm, base + 76 + 15) as i64, 0xb3);
+        t.eq(b"gso none", rd8(&vm, base + 76 - 10 + 1) as i64, 0);
+        vm.munmap(base, 4096);
     }
     close(tx);
     close(rx);

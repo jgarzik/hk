@@ -8,10 +8,8 @@
 
 use super::*;
 use crate::harness::{R, check, report_r};
-use hk_syscall::{
-    MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_io_cancel, sys_mmap, sys_mremap,
-    sys_munmap,
-};
+use hk_syscall::Space;
+use hk_syscall::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_io_cancel};
 use hk_syscall::{SYS_IO_SETUP, SYS_IO_SUBMIT, syscall6};
 
 const MREMAP_MAYMOVE: u32 = 1;
@@ -108,12 +106,15 @@ fn setup() -> R {
 }
 
 fn mremap() -> R {
+    let mut vm = Space::new();
     let c = Ctx::new(8)?;
     let len = (u64::from(c.nr()) + 1) * 32;
-    let grow = sys_mremap(c.0, len, len + 4096, MREMAP_MAYMOVE, 0);
+    // SAFETY: the new ring; `c` does not touch it before it is forgotten
+    unsafe { vm.adopt(c.0, len) };
+    let grow = vm.mremap(c.0, len, len + 4096, MREMAP_MAYMOVE, 0);
     check(b"grow", grow == EFAULT, grow)?;
     // A free range to move it onto
-    let dst = sys_mmap(
+    let dst = vm.mmap(
         0,
         len,
         PROT_READ | PROT_WRITE,
@@ -124,11 +125,13 @@ fn mremap() -> R {
     check(b"mmap", dst > 0, dst)?;
     let old = c.0;
     c.forget();
-    let m = sys_mremap(old, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, dst as u64);
+    let m = vm.mremap(old, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, dst as u64);
     if m != dst {
-        sys_munmap(dst as u64, len);
+        vm.munmap(dst as u64, len);
     }
     check(b"move", m == dst, m)?;
+    // The context owns it again
+    vm.release(dst as u64, len);
     let c = Ctx(dst as u64);
     let r = sys_io_submit(old, &[]);
     check(b"old id", r == EINVAL, r)?;

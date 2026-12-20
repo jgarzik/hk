@@ -10,10 +10,10 @@ use crate::blk::dsync::{p3_start, pat};
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, msleep, read_file};
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, O_RDONLY, O_RDWR, O_WRONLY, PROT_READ, PROT_WRITE, Span, Timespec,
-    sys_clock_gettime, sys_close, sys_mmap, sys_munmap, sys_open, sys_pread64, sys_pwrite64,
-    sys_write,
+    sys_clock_gettime, sys_close, sys_open, sys_pread64, sys_pwrite64, sys_write,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
@@ -58,11 +58,12 @@ fn periodic() -> R {
 /// Write `MSG` buffered at `OFF` of vda3 and wait for it at byte
 /// `disk_off` of vda (O_DIRECT); vda3 stays open meanwhile
 fn landed(vda: &BlkDev, p3: &BlkDev, disk_off: i64) -> R {
+    let mut vm = Space::new();
     let fd = open_dev(p3, O_RDWR);
     check(b"open vda3", fd >= 0, fd)?;
     let w = sys_pwrite64(fd as i32, &MSG[..8], OFF);
     let r = check(b"write", w == 8, w).and_then(|()| {
-        let waited = wait(vda, disk_off, WAIT_MS)?;
+        let waited = wait(&mut vm, vda, disk_off, WAIT_MS)?;
         check(b"on disk without sync", waited <= WAIT_MS, waited as i64)
     });
     sys_close(fd as u64);
@@ -71,10 +72,15 @@ fn landed(vda: &BlkDev, p3: &BlkDev, disk_off: i64) -> R {
 
 /// Poll the disk's sector holding `disk_off` for `MSG`, up to `limit`
 /// ms: the ms waited when it showed, past `limit` if it never did
-fn wait(vda: &BlkDev, disk_off: i64, limit: u64) -> Result<u64, (&'static [u8], i64)> {
+fn wait(
+    vm: &mut Space,
+    vda: &BlkDev,
+    disk_off: i64,
+    limit: u64,
+) -> Result<u64, (&'static [u8], i64)> {
     let disk = open_dev(vda, O_RDONLY | O_DIRECT);
     check(b"open vda", disk >= 0, disk)?;
-    let buf = sys_mmap(
+    let buf = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -105,7 +111,7 @@ fn wait(vda: &BlkDev, disk_off: i64, limit: u64) -> Result<u64, (&'static [u8], 
         }
     }
     if buf > 0 {
-        sys_munmap(buf as u64, 4096);
+        vm.munmap(buf as u64, 4096);
     }
     sys_close(disk as u64);
     check(b"mmap", buf > 0, buf)?;

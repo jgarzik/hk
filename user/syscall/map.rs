@@ -2,6 +2,7 @@
 
 use crate::arch::*;
 use crate::buf::{Pod, Span};
+use crate::mm::{sys_madvise, sys_mprotect};
 use crate::types::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, PROT_READ, PROT_WRITE,
 };
@@ -116,6 +117,20 @@ impl Map {
         unsafe { Span::new(self.at(off, n), n) }
     }
 
+    /// mprotect of `n` bytes at `off`
+    pub fn protect(&self, off: u64, n: u64, prot: u32) -> i64 {
+        let p = self.at(off, n as usize).addr();
+        // SAFETY: inside the mapping, whose users expect signals
+        unsafe { sys_mprotect(p as u64, n, prot) }
+    }
+
+    /// madvise of `n` bytes at `off`
+    pub fn advise(&self, off: u64, n: u64, advice: i32) -> i64 {
+        let p = self.at(off, n as usize).addr();
+        // SAFETY: inside the mapping, whose bytes may change at any time
+        unsafe { sys_madvise(p as u64, n, advice) }
+    }
+
     /// munmap now, for its result
     pub fn unmap(self) -> i64 {
         let r = self.munmap();
@@ -156,6 +171,17 @@ atomics! {
     int AtomicI32;
     /// The 64-bit word at `off`
     long AtomicU64;
+}
+
+impl Map {
+    /// `n` signed words at `off`
+    pub fn ints(&self, off: u64, n: usize) -> &[AtomicI32] {
+        let size = n.checked_mul(size_of::<AtomicI32>()).expect("size");
+        let p = self.at(off, size).cast::<AtomicI32>();
+        assert!(p.is_aligned());
+        // SAFETY: as for one word, and the words are back to back
+        unsafe { slice::from_raw_parts(p, n) }
+    }
 }
 
 impl Drop for Map {
@@ -212,6 +238,14 @@ impl Anon {
     /// `n` bytes at `off`
     pub fn bytes_mut(&mut self, off: usize, n: usize) -> &mut [u8] {
         self.slice_mut(off, n)
+    }
+
+    /// All of it, never unmapped
+    pub fn leak(self) -> &'static mut [u8] {
+        let (at, len) = (self.0.at(0, 0), self.0.len as usize);
+        core::mem::forget(self);
+        // SAFETY: as in `slice_mut`, and nothing owns the mapping now
+        unsafe { slice::from_raw_parts_mut(at, len) }
     }
 
     /// The mapping, for a test that changes it

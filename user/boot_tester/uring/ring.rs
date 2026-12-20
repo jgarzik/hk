@@ -32,6 +32,7 @@
 use super::{EINVAL, EOPNOTSUPP, Ring};
 use crate::harness::{R, check, report_r};
 use crate::helpers::{host_mode, linux_at_least, skip};
+use hk_syscall::Space;
 use hk_syscall::{GeteventsArg, sys_io_uring_update_files};
 use hk_syscall::{IoOut, IoUringSqe, sys_io_uring_register_files};
 
@@ -43,7 +44,7 @@ use hk_syscall::{
     IORING_ENTER_GETEVENTS, IORING_FEAT_NODROP, IORING_FEAT_RW_CUR_POS, IORING_FEAT_SINGLE_MMAP,
     IORING_OFF_CQ_RING, IORING_OP_NOP, IORING_OP_READ, IORING_OP_READV, IORING_SETUP_CQSIZE,
     IORING_SQ_CQ_OVERFLOW, IoUringParams, MAP_SHARED, PROT_READ, SEEK_CUR, Timespec, sys_close,
-    sys_io_uring_enter, sys_lseek, sys_memfd_create, sys_mmap, sys_munmap, sys_write,
+    sys_io_uring_enter, sys_lseek, sys_memfd_create, sys_write,
 };
 
 pub fn run_tests() {
@@ -78,6 +79,7 @@ fn ring(entries: u32) -> Result<Ring, (&'static [u8], i64)> {
 }
 
 fn mmap() -> R {
+    let mut vm = Space::new();
     let r = ring(8)?;
     let f = r.p.features;
     check(b"features", f & IORING_FEAT_SINGLE_MMAP != 0, i64::from(f))?;
@@ -88,15 +90,15 @@ fn mmap() -> R {
     check(b"cq mask", r.ring_word(cq.ring_mask) == 15, 0)?;
     // The CQ ring offset maps the same region
     let len = u64::from(cq.cqes) + 16 * 16;
-    let p = sys_mmap(0, len, PROT_READ, MAP_SHARED, r.fd, IORING_OFF_CQ_RING);
+    let p = vm.mmap(0, len, PROT_READ, MAP_SHARED, r.fd, IORING_OFF_CQ_RING);
     check(b"mmap cq ring", p > 0, p)?;
     // SAFETY: the word at the CQ entries offset of the new mapping
     let n = unsafe { ((p as u64 + u64::from(cq.ring_entries)) as *const u32).read_volatile() };
-    sys_munmap(p as u64, len);
+    vm.munmap(p as u64, len);
     check(b"cq ring view", n == 16, i64::from(n))?;
     // EINVAL since Linux 7.2 (df645b745941: before, get_unmapped_area
     // turned the error into ENOMEM)
-    let bad = sys_mmap(0, 4096, PROT_READ, MAP_SHARED, r.fd, 0x2000_0000);
+    let bad = vm.mmap(0, 4096, PROT_READ, MAP_SHARED, r.fd, 0x2000_0000);
     let want = if linux_at_least(7, 2) { EINVAL } else { ENOMEM };
     check(b"bad offset", bad == want, bad)
 }
@@ -328,13 +330,14 @@ fn overflow_bound() -> R {
 }
 
 fn mmap_split() -> R {
+    let mut vm = Space::new();
     let mut r = ring(256)?;
     let cq = r.p.cq_off;
     let len = u64::from(cq.cqes) + u64::from(r.p.cq_entries) * 16;
     // Not populated: every page of this view is reached after the split
-    let p = sys_mmap(0, len, PROT_READ, MAP_SHARED, r.fd, IORING_OFF_CQ_RING);
+    let p = vm.mmap(0, len, PROT_READ, MAP_SHARED, r.fd, IORING_OFF_CQ_RING);
     check(b"mmap", p > 0, p)?;
-    let n = sys_munmap(p as u64, 4096);
+    let n = vm.munmap(p as u64, 4096);
     let res = (|| {
         check(b"munmap first page", n == 0, n)?;
         // CQE 300 lies in the mapping's second page or later
@@ -349,7 +352,7 @@ fn mmap_split() -> R {
         let ud = unsafe { ((p as u64 + off) as *const u64).read_volatile() };
         check(b"cqe 300 user_data", ud == 1300, ud as i64)
     })();
-    sys_munmap(p as u64 + 4096, len - 4096);
+    vm.munmap(p as u64 + 4096, len - 4096);
     res
 }
 

@@ -103,7 +103,6 @@ fn spawn_three() -> (i64, [i64; 3]) {
     if c == 0 {
         let mut tids = [0i64; 2];
         for (i, t) in tids.iter_mut().enumerate() {
-            // SAFETY: this process's own stacks, one per thread
             *t = THREADS[i].start(idle, 0);
         }
         sys_write(p[1] as u64, &tids);

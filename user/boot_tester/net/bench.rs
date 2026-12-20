@@ -11,9 +11,10 @@
 //!
 //! Only when the kernel command line has `hk.bench` (`make check BENCH=1`).
 
+use hk_syscall::Anon;
 use hk_syscall::{
-    AF_INET, CLONE_NEWNET, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, TCP_NODELAY,
-    sys_exit, sys_fork, sys_kill, sys_listen, sys_mmap, sys_pipe, sys_read, sys_unshare, sys_write,
+    AF_INET, CLONE_NEWNET, TCP_NODELAY, sys_exit, sys_fork, sys_kill, sys_listen, sys_pipe,
+    sys_read, sys_unshare, sys_write,
 };
 
 use crate::blk::dio_bench::{now_ns, wanted};
@@ -47,19 +48,7 @@ pub fn run_tests() {
 
 /// `CHUNK` bytes of this process's own
 fn buf() -> &'static mut [u8] {
-    let p = sys_mmap(
-        0,
-        CHUNK as u64,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    if p <= 0 {
-        return &mut [];
-    }
-    // SAFETY: a private mapping of CHUNK bytes just made, never unmapped
-    unsafe { core::slice::from_raw_parts_mut(p as *mut u8, CHUNK) }
+    Anon::new(CHUNK).map_or(&mut [], Anon::leak)
 }
 
 /// Busy and total time of all CPUs, in clock ticks (/proc/stat's first

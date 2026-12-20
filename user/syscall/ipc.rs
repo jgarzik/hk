@@ -66,16 +66,6 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: i32) -> i64 {
 }
 
 #[inline(always)]
-pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> i64 {
-    unsafe { syscall!(SYS_SHMAT, shmid, shmaddr, shmflg) }
-}
-
-#[inline(always)]
-pub fn sys_shmdt(shmaddr: u64) -> i64 {
-    unsafe { syscall!(SYS_SHMDT, shmaddr) }
-}
-
-#[inline(always)]
 pub fn sys_shmctl<K: Kind>(shmid: i32, cmd: Shmctl<K>, arg: K::Arg<'_>) -> i64 {
     // SAFETY: the argument the command takes (`Cmd::new`)
     unsafe { syscall!(SYS_SHMCTL, shmid, cmd.nr(), K::reg(arg)) }

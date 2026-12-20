@@ -21,6 +21,7 @@
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
 use hk_syscall::Opt;
+use hk_syscall::Space;
 use hk_syscall::{
     AF_INET, BPF_ANY, BPF_MAP_CREATE, BPF_MAP_DELETE_ELEM, BPF_MAP_GET_NEXT_KEY,
     BPF_MAP_LOOKUP_ELEM, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_HASH, BPF_MAP_UPDATE_ELEM, BPF_PROG_LOAD,
@@ -686,9 +687,10 @@ fn test_prog_load() {
 /// allows up to BPF_COMPLEXITY_LIMIT_INSNS: the kernel's copy of it
 /// needs a heap block far past the slab's largest (vmalloc)
 fn test_prog_load_big() {
+    let mut vm = Space::new();
     const N: usize = 600_000;
     let len = (N * 8) as u64;
-    let p = hk_syscall::sys_mmap(0, len, 3, 0x22, -1, 0); // RW, PRIVATE|ANON
+    let p = vm.mmap(0, len, 3, 0x22, -1, 0); // RW, PRIVATE|ANON
     if p < 0 {
         println(b"BPF_PROG_LOAD_BIG:FAIL mmap");
         return;
@@ -708,7 +710,7 @@ fn test_prog_load_big() {
     // SAFETY: the instructions and the license are live and as long as
     // `attr` says
     let fd = unsafe { sys_bpf(BPF_PROG_LOAD, &mut attr) };
-    hk_syscall::sys_munmap(p as u64, len);
+    vm.munmap(p as u64, len);
     if fd < 0 {
         fail_num(b"BPF_PROG_LOAD_BIG:FAIL returned ", fd);
         return;

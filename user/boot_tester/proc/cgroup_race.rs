@@ -72,11 +72,11 @@ use crate::thread::Thread;
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use crate::harness::report_step;
+use hk_syscall::Map;
 use hk_syscall::{
     CLONE_NEWPID, CloneArgs, MAP_ANONYMOUS, MAP_SHARED, O_DIRECTORY, O_RDONLY, O_WRONLY, PROT_READ,
     PROT_WRITE, sys_clone3, sys_close, sys_exit, sys_fork, sys_getpid, sys_kill, sys_mkdir,
-    sys_mmap, sys_munmap, sys_open, sys_pause, sys_read, sys_rmdir, sys_sched_yield, sys_unshare,
-    sys_wait4, sys_write,
+    sys_open, sys_pause, sys_read, sys_rmdir, sys_sched_yield, sys_unshare, sys_wait4, sys_write,
 };
 
 const EAGAIN: i64 = -11;
@@ -611,20 +611,12 @@ fn pids_max_race() -> i64 {
     if !make_cgroup(cg, b"8") {
         return 90;
     }
-    let p = sys_mmap(
-        0,
-        4096,
-        PROT_READ | PROT_WRITE,
-        MAP_SHARED | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    if p <= 0 {
+    let flags = MAP_SHARED | MAP_ANONYMOUS;
+    let Ok(map) = Map::new(4096, PROT_READ | PROT_WRITE, flags, -1, 0) else {
         remove_cgroup(cg);
         return 91;
-    }
-    // SAFETY: a fresh MAP_SHARED page of 5 i32s, unmapped below
-    let sh = unsafe { core::slice::from_raw_parts(p as *const AtomicI32, 5) };
+    };
+    let sh = map.ints(0, 5);
     let r = in_child(|| {
         // This process and its two forkers: three members
         if !join(cg) {
@@ -651,7 +643,7 @@ fn pids_max_race() -> i64 {
         }
         0
     });
-    sys_munmap(p as u64, 4096);
+    map.unmap();
     if sys_rmdir(&path(cg, b"")) != 0 && r == 0 {
         return 3;
     }
@@ -744,20 +736,12 @@ const RMDIR_ROUNDS: i32 = 200;
 
 fn cgroup_rmdir_race() -> i64 {
     let cg = b"pl_rmrace";
-    let p = sys_mmap(
-        0,
-        4096,
-        PROT_READ | PROT_WRITE,
-        MAP_SHARED | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    if p <= 0 {
+    let flags = MAP_SHARED | MAP_ANONYMOUS;
+    let Ok(map) = Map::new(4096, PROT_READ | PROT_WRITE, flags, -1, 0) else {
         return 90;
-    }
+    };
     // [0]: round started, [1]: the child's join result, [2]: rmdir done
-    // SAFETY: a fresh MAP_SHARED page of 3 i32s, unmapped below
-    let sh = unsafe { core::slice::from_raw_parts(p as *const AtomicI32, 3) };
+    let sh = map.ints(0, 3);
     let mut bad = 0;
     for round in 1..=RMDIR_ROUNDS {
         sys_mkdir(&path(cg, b""), 0o755);
@@ -792,7 +776,7 @@ fn cgroup_rmdir_race() -> i64 {
             sys_rmdir(&path(cg, b""));
         }
     }
-    sys_munmap(p as u64, 4096);
+    map.unmap();
     remove_cgroup(cg);
     bad
 }

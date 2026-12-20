@@ -8,10 +8,11 @@
 use crate::harness::fail_num;
 use crate::helpers::{print, println};
 use core::ffi::CStr;
+use hk_syscall::Space;
+use hk_syscall::load;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, O_CREAT, O_RDWR, O_TRUNC, PROT_EXEC, PROT_READ, PROT_WRITE,
-    sys_close, sys_exit, sys_fork, sys_madvise, sys_mmap, sys_mprotect, sys_munmap, sys_open,
-    sys_unlink, sys_wait4, sys_write,
+    sys_close, sys_exit, sys_fork, sys_open, sys_unlink, sys_wait4, sys_write,
 };
 
 const PAGE: u64 = 4096;
@@ -63,30 +64,30 @@ fn expect(name: &[u8], f: fn() -> i64, want: i64) {
     }
 }
 
-fn map(len: u64, prot: u32) -> u64 {
-    let p = sys_mmap(0, len, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+fn map(vm: &mut Space, len: u64, prot: u32) -> u64 {
+    let p = vm.mmap(0, len, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if p < 0 {
         sys_exit(100);
     }
     p as u64
 }
 
-fn get(a: u64) -> u64 {
-    unsafe { core::ptr::read_volatile(a as *const u64) }
+fn get(vm: &Space, a: u64) -> u64 {
+    vm.get::<u64>(a)
 }
 
-fn put(a: u64, v: u64) {
-    unsafe { core::ptr::write_volatile(a as *mut u64, v) }
+fn put(vm: &Space, a: u64, v: u64) {
+    vm.put::<u64>(a, v)
 }
 
 /// Write then read every page of [a, a + n pages): their translations
 /// are in the TLB
-fn touch(a: u64, n: u64) {
+fn touch(vm: &Space, a: u64, n: u64) {
     for i in 0..n {
-        put(a + i * PAGE, i);
+        put(vm, a + i * PAGE, i);
     }
     for i in 0..n {
-        if get(a + i * PAGE) != i {
+        if get(vm, a + i * PAGE) != i {
             sys_exit(101);
         }
     }
@@ -94,31 +95,34 @@ fn touch(a: u64, n: u64) {
 
 /// Unmap a page just used, then read it: SIGSEGV
 fn munmap_access() -> i64 {
-    let a = map(4 * PAGE, RW);
-    touch(a, 4);
-    sys_munmap(a + PAGE, PAGE);
-    get(a + PAGE) as i64
+    let mut vm = Space::new();
+    let a = map(&mut vm, 4 * PAGE, RW);
+    touch(&vm, a, 4);
+    vm.munmap(a + PAGE, PAGE);
+    load(a + PAGE) as i64
 }
 
 /// Unmap more pages than one ranged flush covers (a full flush), then
 /// read one in the middle: SIGSEGV
 fn munmap_large() -> i64 {
+    let mut vm = Space::new();
     let n = 64;
-    let a = map(n * PAGE, RW);
-    touch(a, n);
-    sys_munmap(a, n * PAGE);
-    get(a + 40 * PAGE) as i64
+    let a = map(&mut vm, n * PAGE, RW);
+    touch(&vm, a, n);
+    vm.munmap(a, n * PAGE);
+    load(a + 40 * PAGE) as i64
 }
 
 /// Write a page, make it read-only, write it again: SIGSEGV
 fn mprotect_ro_write() -> i64 {
-    let a = map(2 * PAGE, RW);
-    touch(a, 2);
-    sys_mprotect(a, PAGE, PROT_READ);
-    if get(a) != 0 {
+    let mut vm = Space::new();
+    let a = map(&mut vm, 2 * PAGE, RW);
+    touch(&vm, a, 2);
+    vm.mprotect(a, PAGE, PROT_READ);
+    if get(&vm, a) != 0 {
         return 102;
     }
-    put(a, 7);
+    put(&vm, a, 7);
     0
 }
 
@@ -126,35 +130,36 @@ fn mprotect_ro_write() -> i64 {
 /// (copy-on-write break while the child reads), the child must still
 /// see the values from before the fork and its own writes stay its own
 fn cow_churn() -> i64 {
+    let mut vm = Space::new();
     let n = 16;
-    let a = map(n * PAGE, RW);
+    let a = map(&mut vm, n * PAGE, RW);
     for round in 1..=12u64 {
         for i in 0..n {
-            put(a + i * PAGE, round * 1000 + i);
+            put(&vm, a + i * PAGE, round * 1000 + i);
         }
         let pid = sys_fork();
         if pid == 0 {
             for _ in 0..50 {
                 for i in 0..n {
-                    if get(a + i * PAGE) != round * 1000 + i {
+                    if get(&vm, a + i * PAGE) != round * 1000 + i {
                         sys_exit(1);
                     }
                 }
             }
             for i in 0..n {
-                put(a + i * PAGE, 7);
+                put(&vm, a + i * PAGE, 7);
             }
             sys_exit(0);
         }
         for i in 0..n {
-            put(a + i * PAGE, round);
+            put(&vm, a + i * PAGE, round);
         }
         let mut st = 0i32;
         if sys_wait4(pid, Some(&mut st), 0, None) != pid || st != 0 {
             return 2;
         }
         for i in 0..n {
-            if get(a + i * PAGE) != round {
+            if get(&vm, a + i * PAGE) != round {
                 return 3;
             }
         }
@@ -163,26 +168,33 @@ fn cow_churn() -> i64 {
 }
 
 /// Call the code at `a`
-fn call(a: u64) -> i64 {
-    let f: extern "C" fn() -> i32 = unsafe { core::mem::transmute(a as usize) };
+///
+/// # Safety
+/// The bytes there are such a function, or the page is not executable.
+unsafe fn call(a: u64) -> i64 {
+    let p = core::ptr::with_exposed_provenance::<()>(a as usize);
+    // SAFETY: the caller's contract; a page that is not executable faults
+    let f: extern "C" fn() -> i32 = unsafe { core::mem::transmute(p) };
     f() as i64
 }
 
-fn copy_code(a: u64) {
+fn copy_code(vm: &Space, a: u64) {
     for (i, b) in CODE.iter().enumerate() {
-        unsafe { core::ptr::write_volatile((a + i as u64) as *mut u8, *b) };
+        vm.put::<u8>(a + i as u64, *b);
     }
 }
 
 /// Code written to a fresh page, then mprotect'ed executable: the
 /// kernel syncs the instruction caches when the page becomes executable
 fn exec_mprotect() -> i64 {
-    let a = map(PAGE, RW);
-    copy_code(a);
-    if sys_mprotect(a, PAGE, PROT_READ | PROT_EXEC) != 0 {
+    let mut vm = Space::new();
+    let a = map(&mut vm, PAGE, RW);
+    copy_code(&vm, a);
+    if vm.mprotect(a, PAGE, PROT_READ | PROT_EXEC) != 0 {
         return 103;
     }
-    call(a)
+    // SAFETY: the code written there
+    unsafe { call(a) }
 }
 
 const FILE: &CStr = c"/tlb_code";
@@ -190,16 +202,18 @@ const FILE: &CStr = c"/tlb_code";
 /// Code in a file, mapped private and executable: the fault copies it
 /// into the page and must sync the instruction caches
 fn exec_file() -> i64 {
+    let mut vm = Space::new();
     let Some(fd) = code_file() else {
         return 104;
     };
-    let p = sys_mmap(0, PAGE, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd as i32, 0);
+    let p = vm.mmap(0, PAGE, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd as i32, 0);
     sys_close(fd);
     sys_unlink(FILE);
     if p < 0 {
         return 105;
     }
-    call(p as u64)
+    // SAFETY: the code written there
+    unsafe { call(p as u64) }
 }
 
 /// The code file (one page)
@@ -216,24 +230,27 @@ fn code_file() -> Option<u64> {
 /// A private writable executable file mapping, copied on write after
 /// fork: the copy the child runs was made by the kernel
 fn exec_cow() -> i64 {
+    let mut vm = Space::new();
     let Some(fd) = code_file() else {
         return 106;
     };
-    let p = sys_mmap(0, PAGE, RW | PROT_EXEC, MAP_PRIVATE, fd as i32, 0);
+    let p = vm.mmap(0, PAGE, RW | PROT_EXEC, MAP_PRIVATE, fd as i32, 0);
     sys_close(fd);
     sys_unlink(FILE);
     if p < 0 {
         return 107;
     }
     let a = p as u64;
-    if call(a) != 42 {
+    // SAFETY: the code written there
+    if unsafe { call(a) } != 42 {
         return 108;
     }
     let pid = sys_fork();
     if pid == 0 {
         // Break the copy-on-write share (past the code), then run it
-        put(a + 64, 1);
-        sys_exit(call(a) as u64);
+        put(&vm, a + 64, 1);
+        // SAFETY: the code written there
+        sys_exit(unsafe { call(a) } as u64);
     }
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);
@@ -245,31 +262,34 @@ fn exec_cow() -> i64 {
 
 /// Run code, unmap it, run it again: SIGSEGV
 fn exec_munmap() -> i64 {
-    let a = map(PAGE, RW);
-    copy_code(a);
-    sys_mprotect(a, PAGE, PROT_READ | PROT_EXEC);
-    if call(a) != 42 {
+    let mut vm = Space::new();
+    let a = map(&mut vm, PAGE, RW);
+    copy_code(&vm, a);
+    vm.mprotect(a, PAGE, PROT_READ | PROT_EXEC);
+    // SAFETY: the code written there
+    if unsafe { call(a) } != 42 {
         return 110;
     }
-    sys_munmap(a, PAGE);
-    call(a)
+    vm.munmap(a, PAGE);
+    // SAFETY: nothing is mapped there: the call faults
+    unsafe { call(a) }
 }
 
 /// `return v` at `a`
 #[cfg(target_arch = "x86_64")]
-fn put_ret(a: u64, v: u8) {
+fn put_ret(vm: &Space, a: u64, v: u8) {
     let code = [0xb8, v, 0, 0, 0, 0xc3];
     for (i, b) in code.iter().enumerate() {
-        unsafe { core::ptr::write_volatile((a + i as u64) as *mut u8, *b) };
+        vm.put::<u8>(a + i as u64, *b);
     }
 }
 
 /// `return v` at `a` (movz w0, #v; ret)
 #[cfg(target_arch = "aarch64")]
-fn put_ret(a: u64, v: u8) {
+fn put_ret(vm: &Space, a: u64, v: u8) {
     let movz = 0x5280_0000u32 | ((v as u32) << 5);
     for (i, w) in [movz, 0xd65f_03c0].iter().enumerate() {
-        unsafe { core::ptr::write_volatile((a + 4 * i as u64) as *mut u32, *w) };
+        vm.put::<u32>(a + 4 * i as u64, *w);
     }
     clear_cache(a, 8);
 }
@@ -296,19 +316,20 @@ fn clear_cache(a: u64, len: u64) {
 /// SCTLR_EL1.DZE): 0 if it did, or if DCZID_EL0 forbids it
 #[cfg(target_arch = "aarch64")]
 fn dc_zva() -> i64 {
+    let mut vm = Space::new();
     let id: u64;
     unsafe { core::arch::asm!("mrs {}, dczid_el0", out(reg) id, options(nomem, nostack)) };
     if id & 0x10 != 0 {
         return 0;
     }
     let bs = 4u64 << (id & 0xf);
-    let a = map(4096, RW);
+    let a = map(&mut vm, 4096, RW);
     for off in (0..4096).step_by(8) {
-        put(a + off, u64::MAX);
+        put(&vm, a + off, u64::MAX);
     }
     unsafe { core::arch::asm!("dc zva, {}", in(reg) a, options(nostack)) };
-    let zeroed = (0..bs).step_by(8).all(|off| get(a + off) == 0);
-    if zeroed && get(a + bs) == u64::MAX {
+    let zeroed = (0..bs).step_by(8).all(|off| get(&vm, a + off) == 0);
+    if zeroed && get(&vm, a + bs) == u64::MAX {
         0
     } else {
         1
@@ -322,24 +343,26 @@ fn dc_zva() -> i64 {
 /// returns what it was last written to return (protection changes and
 /// TLB flushes cover all 2MB; user writes are synced by `clear_cache`)
 fn exec_huge_rewrite() -> i64 {
+    let mut vm = Space::new();
     const HUGE: u64 = 2 << 20;
     const MADV_HUGEPAGE: i32 = 14;
-    let raw = map(2 * HUGE, RW);
+    let raw = map(&mut vm, 2 * HUGE, RW);
     let a = (raw + HUGE - 1) & !(HUGE - 1);
-    sys_madvise(a, HUGE, MADV_HUGEPAGE);
+    vm.madvise(a, HUGE, MADV_HUGEPAGE);
     let offs = [0, HUGE / 2 + 0x340, HUGE - 16];
     for round in 0..2u8 {
-        if sys_mprotect(a, HUGE, RW) != 0 {
+        if vm.mprotect(a, HUGE, RW) != 0 {
             return 111;
         }
         for (i, &o) in offs.iter().enumerate() {
-            put_ret(a + o, 10 * (round + 1) + i as u8);
+            put_ret(&vm, a + o, 10 * (round + 1) + i as u8);
         }
-        if sys_mprotect(a, HUGE, PROT_READ | PROT_EXEC) != 0 {
+        if vm.mprotect(a, HUGE, PROT_READ | PROT_EXEC) != 0 {
             return 112;
         }
         for (i, &o) in offs.iter().enumerate() {
-            if call(a + o) != (10 * (round + 1) + i as u8) as i64 {
+            // SAFETY: the code written there
+            if unsafe { call(a + o) } != (10 * (round + 1) + i as u8) as i64 {
                 return 113 + round as i64;
             }
         }

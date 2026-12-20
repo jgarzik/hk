@@ -14,12 +14,12 @@ use crate::proc::vmstat::majflt;
 use crate::process::preempt::ncpus_allowed;
 use crate::thread::Thread;
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     MADV_COLD, MADV_PAGEOUT, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_FIXED, MREMAP_MAYMOVE,
     O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, PR_SET_IO_FLUSHER, PROT_READ, PROT_WRITE, Span, sys_close,
-    sys_exit, sys_fork, sys_ftruncate, sys_madvise, sys_mkdir, sys_mmap, sys_mount, sys_mprotect,
-    sys_mremap, sys_munmap, sys_open, sys_prctl, sys_read, sys_rmdir, sys_umount2, sys_unlink,
-    sys_wait4,
+    sys_exit, sys_fork, sys_ftruncate, sys_mkdir, sys_mount, sys_open, sys_prctl, sys_read,
+    sys_rmdir, sys_umount2, sys_unlink, sys_wait4,
 };
 
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -70,8 +70,8 @@ fn word(seed: u64, i: u64) -> u64 {
     (i ^ seed).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
-fn map(len: u64) -> u64 {
-    let p = sys_mmap(
+fn map(vm: &mut Space, len: u64) -> u64 {
+    let p = vm.mmap(
         0,
         len,
         PROT_READ | PROT_WRITE,
@@ -83,24 +83,24 @@ fn map(len: u64) -> u64 {
 }
 
 /// Fill [p, p + len) with the pattern of `seed`, one word per 512 bytes
-fn fill(p: u64, len: u64, seed: u64) {
+fn fill(vm: &Space, p: u64, len: u64, seed: u64) {
     for i in (0..len / 8).step_by(64) {
-        unsafe { core::ptr::write_volatile((p + i * 8) as *mut u64, word(seed, i)) };
+        vm.put::<u64>(p + i * 8, word(seed, i));
     }
 }
 
 /// The first word index of [p, p + len) not holding the pattern
-fn check(p: u64, len: u64, seed: u64) -> Option<u64> {
+fn check(vm: &Space, p: u64, len: u64, seed: u64) -> Option<u64> {
     (0..len / 8)
         .step_by(64)
-        .find(|&i| unsafe { core::ptr::read_volatile((p + i * 8) as *const u64) } != word(seed, i))
+        .find(|&i| vm.get::<u64>(p + i * 8) != word(seed, i))
 }
 
 /// `check` of bytes [from, to) of a mapping filled at `p`
-fn check_from(p: u64, from: u64, to: u64, seed: u64) -> Option<u64> {
+fn check_from(vm: &Space, p: u64, from: u64, to: u64, seed: u64) -> Option<u64> {
     (from / 8..to / 8)
         .step_by(64)
-        .find(|&i| unsafe { core::ptr::read_volatile((p + i * 8) as *const u64) } != word(seed, i))
+        .find(|&i| vm.get::<u64>(p + i * 8) != word(seed, i))
 }
 
 fn vmswap() -> i64 {
@@ -143,8 +143,9 @@ pub fn run_tests() {
 /// Shared anonymous (`MAP_SHARED | MAP_ANONYMOUS`) swap-out via `MADV_PAGEOUT`,
 /// intact data on swap-in, and slot release on `munmap` (Linux `shmem_writeout`).
 fn shmem_swapout(base: i64) {
+    let mut vm = Space::new();
     let len = 8 * MIB;
-    let p = sys_mmap(
+    let p = vm.mmap(
         0,
         len,
         PROT_READ | PROT_WRITE,
@@ -157,14 +158,14 @@ fn shmem_swapout(base: i64) {
         return;
     }
     let p = p as u64;
-    fill(p, len, 0x5A11);
-    let r = sys_madvise(p, len, MADV_PAGEOUT);
+    fill(&vm, p, len, 0x5A11);
+    let r = vm.madvise(p, len, MADV_PAGEOUT);
     writeback_settle();
     let after = swapfree();
     let used_kb = base - after;
     let swapped = used_kb >= (len / 1024) as i64 - TOL;
-    let intact = check(p, len, 0x5A11).is_none();
-    sys_munmap(p, len);
+    let intact = check(&vm, p, len, 0x5A11).is_none();
+    vm.munmap(p, len);
     let back = freeswap_within(base, TOL + slot_slack(1)).is_ok();
     verdict(
         b"SWAPOUT_SHMEM",
@@ -175,6 +176,7 @@ fn shmem_swapout(base: i64) {
 
 /// tmpfs mounted with `noswap` keeps its pages in RAM even under `MADV_PAGEOUT`.
 fn tmpfs_noswap(_base: i64) {
+    let mut vm = Space::new();
     let dir = c"/tmp/hk_noswap_test";
     let file = c"/tmp/hk_noswap_test/f";
     let _ = sys_umount2(dir, 0);
@@ -206,7 +208,7 @@ fn tmpfs_noswap(_base: i64) {
         verdict(b"SWAPOUT_TMPFS_NOSWAP", false, -2);
         return;
     }
-    let p = sys_mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd as i32, 0);
+    let p = vm.mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd as i32, 0);
     sys_close(fd as u64);
     if p < 0 {
         let _ = sys_unlink(file);
@@ -216,15 +218,15 @@ fn tmpfs_noswap(_base: i64) {
         return;
     }
     let p = p as u64;
-    fill(p, len, 0x905A);
+    fill(&vm, p, len, 0x905A);
     let before = swapfree();
-    let _ = sys_madvise(p, len, MADV_PAGEOUT);
+    let _ = vm.madvise(p, len, MADV_PAGEOUT);
     writeback_settle();
     let after = swapfree();
     let dropped_kb = before - after;
     let stayed = dropped_kb <= TOL + slot_slack(1);
-    let intact = check(p, len, 0x905A).is_none();
-    sys_munmap(p, len);
+    let intact = check(&vm, p, len, 0x905A).is_none();
+    vm.munmap(p, len);
     let _ = sys_unlink(file);
     let _ = sys_umount2(dir, 0);
     let _ = sys_rmdir(dir);
@@ -233,8 +235,9 @@ fn tmpfs_noswap(_base: i64) {
 
 /// `swapoff` returns swapped tmpfs/shmem pages cleanly (Linux `shmem_unuse`).
 fn shmem_swapoff(path: &CStr) {
+    let mut vm = Space::new();
     let len = 4 * MIB;
-    let p = sys_mmap(
+    let p = vm.mmap(
         0,
         len,
         PROT_READ | PROT_WRITE,
@@ -247,14 +250,14 @@ fn shmem_swapoff(path: &CStr) {
         return;
     }
     let p = p as u64;
-    fill(p, len, 0x7711);
+    fill(&vm, p, len, 0x7711);
     let before = swapfree();
-    let r = sys_madvise(p, len, MADV_PAGEOUT);
+    let r = vm.madvise(p, len, MADV_PAGEOUT);
     writeback_settle();
     let swapped = (before - swapfree()) >= (len / 1024) as i64 - TOL;
     let off = swap_off(path);
-    let intact = check(p, len, 0x7711).is_none();
-    sys_munmap(p, len);
+    let intact = check(&vm, p, len, 0x7711).is_none();
+    vm.munmap(p, len);
     // Re-enable swap for the remaining swapout tests
     let on = swap_on(path);
     verdict(
@@ -287,8 +290,9 @@ fn proc_swaps_check() {
 /// descriptor, still open (the last close drops a block device's cache,
 /// Linux kill_bdev), or -1
 fn read_through(path: &CStr) -> i64 {
+    let mut vm = Space::new();
     let fd = sys_open(path, O_RDONLY, 0);
-    let buf = map(MIB);
+    let buf = map(&mut vm, MIB);
     if fd < 0 || buf == 0 {
         return -1;
     }
@@ -303,7 +307,7 @@ fn read_through(path: &CStr) -> i64 {
         }
         total += n as u64;
     }
-    sys_munmap(buf, MIB);
+    vm.munmap(buf, MIB);
     if total != 64 * MIB {
         sys_close(fd as u64);
         return -1;
@@ -316,6 +320,7 @@ fn read_through(path: &CStr) -> i64 {
 /// 64 MiB partition read into the cache (swap off), then more anonymous
 /// memory than is free touched
 fn noio_reclaim(path: &CStr) {
+    let mut vm = Space::new();
     let fd = read_through(path);
     let pid = sys_fork();
     if pid == 0 {
@@ -324,12 +329,16 @@ fn noio_reclaim(path: &CStr) {
         }
         let free = proc_kb(c"/proc/meminfo", b"MemFree:");
         let len = ((free as u64 * 1024) + 16 * MIB) & !(MIB - 1);
-        let p = map(len);
+        let p = map(&mut vm, len);
         if free <= 0 || p == 0 {
             sys_exit(3);
         }
-        fill(p, len, 5);
-        sys_exit(if check(p, len, 5).is_none() { 0 } else { 1 });
+        fill(&vm, p, len, 5);
+        sys_exit(if check(&vm, p, len, 5).is_none() {
+            0
+        } else {
+            1
+        });
     }
     let st = wait_bounded(pid, 300);
     if fd >= 0 {
@@ -340,14 +349,15 @@ fn noio_reclaim(path: &CStr) {
 
 /// Page out 16 MiB, read it back through fork and mremap, then unmap
 fn pageout_cycle(base: i64) {
-    let p = map(LEN);
+    let mut vm = Space::new();
+    let p = map(&mut vm, LEN);
     if p == 0 {
         println(b"SWAPOUT_MMAP:FAIL");
         return;
     }
-    fill(p, LEN, 1);
-    let cold = sys_madvise(p, LEN, MADV_COLD);
-    let r = sys_madvise(p, LEN, MADV_PAGEOUT);
+    fill(&vm, p, LEN, 1);
+    let cold = vm.madvise(p, LEN, MADV_COLD);
+    let r = vm.madvise(p, LEN, MADV_PAGEOUT);
     let want = base - (LEN / 1024) as i64;
     // SwapFree drops when a slot is allocated, before any write. Linux
     // may hold up to 63 more per CPU in its slot caches, and skips a
@@ -365,18 +375,18 @@ fn pageout_cycle(base: i64) {
         (vs - (LEN / 1024) as i64).abs() <= TOL,
         vs,
     );
-    fork_reads(p);
-    let q = moved(p);
+    fork_reads(&vm, p);
+    let q = moved(&mut vm, p);
     if q != 0 {
-        let bad = check(q, LEN, 1);
+        let bad = check(&vm, q, LEN, 1);
         verdict(b"SWAPOUT_DATA", bad.is_none(), bad.map_or(0, |i| i as i64));
         // The first MADV_PAGEOUT's writes done: the pages faulted back
         // since are swap-cache pages that may still be under writeback
         writeback_settle();
         // Partly out again (swap PTEs and swap-cache pages), then gone:
         // every slot comes back
-        sys_madvise(q, MIB, MADV_PAGEOUT);
-        sys_munmap(q, LEN);
+        vm.madvise(q, MIB, MADV_PAGEOUT);
+        vm.munmap(q, LEN);
     }
     let free = freeswap_within(base, slot_slack(2) + TOL);
     verdict(
@@ -387,13 +397,13 @@ fn pageout_cycle(base: i64) {
 }
 
 /// A fork child sees the swapped-out data and its writes stay its own
-fn fork_reads(p: u64) {
+fn fork_reads(vm: &Space, p: u64) {
     let pid = sys_fork();
     if pid == 0 {
         // Its first 4 MiB (each read is a swap I/O; slow under TCG)
-        let ok = check(p, 4 * MIB, 1).is_none();
-        fill(p, MIB, 2);
-        sys_exit(if ok && check(p, MIB, 2).is_none() {
+        let ok = check(vm, p, 4 * MIB, 1).is_none();
+        fill(vm, p, MIB, 2);
+        sys_exit(if ok && check(vm, p, MIB, 2).is_none() {
             0
         } else {
             1
@@ -402,21 +412,21 @@ fn fork_reads(p: u64) {
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);
     // The part the child wrote (the rest stays swapped out for mremap)
-    let bad = check(p, MIB, 1);
+    let bad = check(vm, p, MIB, 1);
     verdict(b"SWAPOUT_FORK", st == 0 && bad.is_none(), st as i64);
 }
 
 /// mremap the swapped-out range elsewhere: its pages follow; the new
 /// address (0 on failure)
-fn moved(p: u64) -> u64 {
+fn moved(vm: &mut Space, p: u64) -> u64 {
     // A free range twice the size, the mapping moved to its upper half
-    let r = map(2 * LEN);
+    let r = map(vm, 2 * LEN);
     if r == 0 {
         return 0;
     }
-    sys_munmap(r, 2 * LEN);
+    vm.munmap(r, 2 * LEN);
     // Mostly still out: the fork test read back only its first MiB
-    let q = sys_mremap(p, LEN, LEN, MREMAP_MAYMOVE | MREMAP_FIXED, r + LEN);
+    let q = vm.mremap(p, LEN, LEN, MREMAP_MAYMOVE | MREMAP_FIXED, r + LEN);
     verdict(b"SWAPOUT_MREMAP", q == (r + LEN) as i64, q);
     if q < 0 { 0 } else { q as u64 }
 }
@@ -424,6 +434,7 @@ fn moved(p: u64) -> u64 {
 /// More anonymous memory than is free: faults reclaim (swap out) the
 /// oldest pages instead of failing, and every page reads back intact
 fn direct_reclaim() {
+    let mut vm = Space::new();
     let free = proc_kb(c"/proc/meminfo", b"MemFree:");
     let cached = proc_kb(c"/proc/meminfo", b"Cached:").max(0);
     // Size past MemFree + reclaimable caches so both file/shmem reclaim and
@@ -438,7 +449,7 @@ fn direct_reclaim() {
     };
     let len = ((kb as u64) * 1024) & !(MIB - 1);
     let swap_before = swapfree();
-    let p = map(len);
+    let p = map(&mut vm, len);
     if free <= 0 || p == 0 {
         verdict(b"SWAPOUT_DIRECT_RECLAIM", false, free);
         return;
@@ -446,17 +457,17 @@ fn direct_reclaim() {
     // Touched in a child: running out of memory kills it, not init
     let pid = sys_fork();
     if pid == 0 {
-        fill(p, len, 4);
+        fill(&vm, p, len, 4);
         // hk had to swap (either anon VmSwap or shmem/tmpfs swap); Linux may
         // have found the room in its caches
         let swapped = host_mode() || vmswap() > 0 || (swap_before - swapfree()) > 0;
         // The oldest pages went out; read them back (all of it would
         // cycle every page through swap, oldest first)
         let head = 8 * MIB;
-        let tail = check_from(p, len - MIB, len, 4);
+        let tail = check_from(&vm, p, len - MIB, len, 4);
         let code = if !swapped {
             2
-        } else if check(p, head, 4).is_some() {
+        } else if check(&vm, p, head, 4).is_some() {
             3
         } else if tail.is_some() {
             4
@@ -466,7 +477,7 @@ fn direct_reclaim() {
         sys_exit(code);
     }
     let st = wait_bounded(pid, 300);
-    sys_munmap(p, len);
+    vm.munmap(p, len);
     verdict(b"SWAPOUT_DIRECT_RECLAIM", st == 0, st as i64);
 }
 
@@ -491,17 +502,17 @@ fn wait_bounded(pid: i64, secs: u64) -> i32 {
 
 /// After swapoff: a read of PROT_NONE `q` is SIGSEGV; made readable
 /// again it holds its data
-fn protnone_after_swapoff(q: u64) {
+fn protnone_after_swapoff(vm: &mut Space, q: u64) {
     let pid = sys_fork();
     if pid == 0 {
-        let v = unsafe { core::ptr::read_volatile(q as *const u64) };
+        let v = vm.get::<u64>(q);
         sys_exit(if v == 0 { 3 } else { 4 });
     }
     let mut st = 0i32;
     sys_wait4(pid, Some(&mut st), 0, None);
-    sys_mprotect(q, MIB, PROT_READ);
-    let bad = check(q, MIB, 4);
-    sys_munmap(q, MIB);
+    vm.mprotect(q, MIB, PROT_READ);
+    let bad = check(vm, q, MIB, 4);
+    vm.munmap(q, MIB);
     verdict(
         b"SWAPOUT_SWAPOFF_PROTNONE",
         st & 0x7f == 11 && bad.is_none(),
@@ -511,22 +522,23 @@ fn protnone_after_swapoff(q: u64) {
 
 /// swapoff with pages out reads them all back
 fn swapoff_swapped(path: &CStr) {
+    let mut vm = Space::new();
     let len = 4 * MIB;
-    let p = map(len);
+    let p = map(&mut vm, len);
     if p == 0 {
         swap_off(path);
         return;
     }
-    fill(p, len, 3);
+    fill(&vm, p, len, 3);
     // A PROT_NONE range swapped out stays inaccessible after swapoff
     // reads it back (Linux unuse_pte: vma->vm_page_prot)
-    let q = map(MIB);
+    let q = map(&mut vm, MIB);
     if q != 0 {
-        fill(q, MIB, 4);
-        sys_madvise(q, MIB, MADV_PAGEOUT);
-        sys_mprotect(q, MIB, 0);
+        fill(&vm, q, MIB, 4);
+        vm.madvise(q, MIB, MADV_PAGEOUT);
+        vm.mprotect(q, MIB, 0);
     }
-    sys_madvise(p, len, MADV_PAGEOUT);
+    vm.madvise(p, len, MADV_PAGEOUT);
     let out = vmswap();
     let major = majflt();
     let off = swap_off(path);
@@ -534,17 +546,17 @@ fn swapoff_swapped(path: &CStr) {
     let major = majflt() - major;
     verdict(b"SWAPOFF_MAJFLT", major == 0, major);
     if q != 0 {
-        protnone_after_swapoff(q);
+        protnone_after_swapoff(&mut vm, q);
     }
     let total = proc_kb(c"/proc/meminfo", b"SwapTotal:");
-    let bad = check(p, len, 3);
+    let bad = check(&vm, p, len, 3);
     let ok = out >= (len / 1024) as i64 - TOL
         && off == 0
         && total == 0
         && bad.is_none()
         && vmswap() == 0;
     verdict(b"SWAPOUT_SWAPOFF", ok, off * 1000 + out);
-    sys_munmap(p, len);
+    vm.munmap(p, len);
 }
 
 /// Pages written while swapoff runs, per round
@@ -571,6 +583,7 @@ extern "C" fn swapoff_thread(_: u64) -> ! {
 /// data stays; the device is torn down only after its last user (hk:
 /// SwapInfo's release asserts a sleepable context)
 fn swapoff_race(path: &CStr) {
+    let mut vm = Space::new();
     let len = RACE_PAGES * 4096;
     RACE_PATH.store(path.as_ptr() as u64, Ordering::Release);
     let mut code = 0i64;
@@ -579,29 +592,29 @@ fn swapoff_race(path: &CStr) {
             code = 1;
             break;
         }
-        let p = map(len);
+        let p = map(&mut vm, len);
         if p == 0 {
             swap_off(path);
             code = 2;
             break;
         }
-        fill(p, len, 10 + round);
-        sys_madvise(p, len, MADV_PAGEOUT);
+        fill(&vm, p, len, 10 + round);
+        vm.madvise(p, len, MADV_PAGEOUT);
         // Read back: swap-cache pages, mapped read-only
-        let read = check(p, len, 10 + round).is_none();
+        let read = check(&vm, p, len, 10 + round).is_none();
         RACE_RC.store(i64::MIN, Ordering::Relaxed);
         if RACE_THREAD.start(swapoff_thread, 0) <= 0 {
             swap_off(path);
-            sys_munmap(p, len);
+            vm.munmap(p, len);
             code = 3;
             break;
         }
-        fill(p, len, 100 + round);
+        fill(&vm, p, len, 100 + round);
         let joined = RACE_THREAD.join();
         let rc = RACE_RC.load(Ordering::Acquire);
         let total = proc_kb(c"/proc/meminfo", b"SwapTotal:");
-        let data = check(p, len, 100 + round).is_none();
-        sys_munmap(p, len);
+        let data = check(&vm, p, len, 100 + round).is_none();
+        vm.munmap(p, len);
         if !(read && joined && rc == 0 && total == 0 && data) {
             code = 100 + round as i64 * 10 + if rc != 0 { 1 } else { 0 };
             break;

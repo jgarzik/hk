@@ -7,11 +7,12 @@
 
 use crate::harness::verdict;
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
     PROT_READ, PROT_WRITE, SEEK_CUR, Span, Stat, sys_close, sys_exit, sys_fork, sys_fstat,
-    sys_lseek, sys_mmap, sys_munmap, sys_open, sys_pipe, sys_pread64, sys_pwrite64, sys_read,
-    sys_unlink, sys_wait4, sys_write,
+    sys_lseek, sys_open, sys_pipe, sys_pread64, sys_pwrite64, sys_read, sys_unlink, sys_wait4,
+    sys_write,
 };
 
 const REC: usize = 32;
@@ -29,6 +30,7 @@ pub fn run_tests() {
 /// do_mmap refuses only an append-only inode, IS_APPEND, not the open
 /// flag); stores through it reach the file
 fn test_append_mmap() {
+    let mut vm = Space::new();
     let path = c"/tmp/append_map";
     let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC | O_APPEND, 0o644);
     if fd < 0 {
@@ -36,12 +38,12 @@ fn test_append_mmap() {
     }
     let page = [b'a'; 4096];
     sys_write(fd as u64, &page);
-    let m = sys_mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd as i32, 0);
+    let m = vm.mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd as i32, 0);
     let mut buf = [0u8; 4];
     if m >= 0 {
         // SAFETY: a fresh 4096-byte shared mapping of the file
         unsafe { core::ptr::copy_nonoverlapping(b"MAP!".as_ptr(), m as *mut u8, 4) };
-        sys_munmap(m as u64, 4096);
+        vm.munmap(m as u64, 4096);
         sys_pread64(fd as i32, &mut buf, 0);
     }
     sys_close(fd as u64);
@@ -126,8 +128,9 @@ const BIG: usize = 1 << 20;
 /// Child: one 1 MiB O_APPEND write from untouched anonymous memory (the
 /// copy faults in every page) racing NREC small appends
 fn big_appender(path: &CStr) -> ! {
+    let mut vm = Space::new();
     let fd = sys_open(path, O_WRONLY | O_APPEND, 0);
-    let buf = sys_mmap(0, BIG as u64, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let buf = vm.mmap(0, BIG as u64, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if fd < 0 || buf < 0 {
         sys_exit(2);
     }

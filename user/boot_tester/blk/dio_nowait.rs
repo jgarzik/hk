@@ -10,9 +10,10 @@
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::{host_mode, skip};
+use hk_syscall::Space;
 use hk_syscall::{
-    IoOut, MAP_ANONYMOUS, MAP_PRIVATE, O_RDONLY, PROT_READ, PROT_WRITE, Span, sys_close, sys_mmap,
-    sys_munmap, sys_open, sys_preadv2,
+    IoOut, MAP_ANONYMOUS, MAP_PRIVATE, O_RDONLY, PROT_READ, PROT_WRITE, Span, sys_close, sys_open,
+    sys_preadv2,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
@@ -29,7 +30,8 @@ pub fn run_tests() {
 }
 
 fn nowait_sync() -> R {
-    let buf = sys_mmap(
+    let mut vm = Space::new();
+    let buf = vm.mmap(
         0,
         PAGE,
         PROT_READ | PROT_WRITE,
@@ -39,7 +41,7 @@ fn nowait_sync() -> R {
     );
     check(b"mmap", buf > 0, buf)?;
     let r = reads(buf as u64);
-    sys_munmap(buf as u64, PAGE);
+    vm.munmap(buf as u64, PAGE);
     r
 }
 

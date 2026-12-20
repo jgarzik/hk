@@ -6,12 +6,12 @@
 //! Leaves the Ethernet link down without addresses.
 
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     AF_INET, Deep, IfReq, Ioctl, MAP_PRIVATE, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, Out, PROT_READ,
     SIOCGIFADDR, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFNAME, SIOCSIFADDR, SIOCSIFFLAGS,
     SIOCSIFMTU, SOCK_DGRAM, SOCK_RAW, SYS_IOCTL, cmds, sys_close, sys_exit, sys_fork, sys_ioctl,
-    sys_ioctl_deep, sys_mmap, sys_munmap, sys_open, sys_read, sys_socket, sys_unlink, sys_wait4,
-    sys_write, syscall6,
+    sys_ioctl_deep, sys_open, sys_read, sys_socket, sys_unlink, sys_wait4, sys_write, syscall6,
 };
 
 use crate::harness::{fail_why, pass};
@@ -411,11 +411,12 @@ fn test_rt(fd: i32, eth: &Ifr) {
 /// in yet: Linux copies it under RTNL (rtentry_to_fib_config), so the
 /// page fault runs with RTNL held (a sleeping lock)
 fn test_rt_dev_fault(fd: i32) {
+    let mut vm = Space::new();
     const N: &[u8] = b"IOC_ROUTE_DEV_FAULT";
     const PATH: &CStr = c"/tmp/rt_dev_name";
     let f = sys_open(PATH, O_RDWR | O_CREAT | O_TRUNC, 0o600);
     sys_write(f as u64, b"lo\0");
-    let m = sys_mmap(0, 4096, PROT_READ, MAP_PRIVATE, f as i32, 0);
+    let m = vm.mmap(0, 4096, PROT_READ, MAP_PRIVATE, f as i32, 0);
     sys_close(f as u64);
     sys_unlink(PATH);
     if m < 0 {
@@ -432,7 +433,7 @@ fn test_rt_dev_fault(fd: i32) {
     let add = unsafe { sys_ioctl_deep(fd, SIOCADDRT, &mut rt) };
     // SAFETY: `rt_dev` is NULL or a C string
     let del = unsafe { sys_ioctl_deep(fd, SIOCDELRT, &mut rt) };
-    sys_munmap(m as u64, 4096);
+    vm.munmap(m as u64, 4096);
     if add != 0 || del != 0 {
         return fail_why(N, b"add/del", add * 1000 + del);
     }

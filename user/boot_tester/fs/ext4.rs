@@ -28,13 +28,14 @@
 //! - `EXT4_RO_UMOUNT`: clean umount + `jbd2.ko` pinning check + clean unload on hk
 
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     AT_FDCWD, LinuxDirent64, LinuxStatFs, MAP_PRIVATE, O_CREAT, O_DIRECT, O_DIRECTORY, O_RDONLY,
     O_RDWR, O_TRUNC, O_WRONLY, PROT_READ, Stat, sys_close, sys_delete_module, sys_fallocate,
     sys_fsync, sys_ftruncate, sys_getdents64, sys_getxattr, sys_link, sys_listxattr, sys_mkdir,
-    sys_mknod, sys_mmap, sys_mount, sys_munmap, sys_open, sys_pread64, sys_pwrite64, sys_read,
-    sys_readlinkat, sys_removexattr, sys_rename, sys_renameat2, sys_rmdir, sys_setxattr, sys_stat,
-    sys_statfs, sys_symlink, sys_umount2, sys_unlink, sys_write,
+    sys_mknod, sys_mount, sys_open, sys_pread64, sys_pwrite64, sys_read, sys_readlinkat,
+    sys_removexattr, sys_rename, sys_renameat2, sys_rmdir, sys_setxattr, sys_stat, sys_statfs,
+    sys_symlink, sys_umount2, sys_unlink, sys_write,
 };
 
 use crate::harness::{R, check, report_r};
@@ -139,6 +140,7 @@ fn test_mount() -> R {
 }
 
 fn test_inline() -> R {
+    let mut vm = Space::new();
     let mut buf = [0u8; 64];
     let n = read_all(c"/tmp/ext4_ro/hello.txt", &mut buf);
     check(b"read_len", n == 11, n)?;
@@ -146,13 +148,13 @@ fn test_inline() -> R {
 
     let fd = sys_open(c"/tmp/ext4_ro/hello.txt", O_RDONLY, 0);
     check(b"open_mmap", fd >= 0, fd)?;
-    let addr = sys_mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd as i32, 0);
+    let addr = vm.mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd as i32, 0);
     sys_close(fd as u64);
     check(b"mmap_ok", addr >= 0, addr)?;
     // SAFETY: `addr` is a valid 4096-byte read-only mapping from `sys_mmap`.
     let mapped = unsafe { core::slice::from_raw_parts(addr as *const u8, 11) };
     let matches = mapped == b"hello ext4\n";
-    let _ = sys_munmap(addr as u64, 4096);
+    let _ = vm.munmap(addr as u64, 4096);
     check(b"mmap_data", matches, 0)?;
     Ok(())
 }

@@ -16,10 +16,11 @@ use crate::harness::verdict;
 use crate::helpers::{print, print_num, println, skip};
 use crate::mm::mm_life::meminfo;
 use crate::net::sk::now_ms;
+use hk_syscall::Space;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_CREAT, O_RDWR, PROT_READ, PROT_WRITE, Timespec,
-    sys_close, sys_exit, sys_fork, sys_ftruncate, sys_kill, sys_mlock, sys_mmap, sys_munlock,
-    sys_munmap, sys_nanosleep, sys_open, sys_pipe2, sys_read, sys_unlink, sys_wait4, sys_write,
+    sys_close, sys_exit, sys_fork, sys_ftruncate, sys_kill, sys_mlock, sys_munlock, sys_nanosleep,
+    sys_open, sys_pipe2, sys_read, sys_unlink, sys_wait4, sys_write,
 };
 
 const PAGE: u64 = 4096;
@@ -34,6 +35,7 @@ pub fn run_tests() {
 }
 
 fn beyond_eof() {
+    let mut vm = Space::new();
     let path = c"/mlock_eof";
     let fd = sys_open(path, O_CREAT | O_RDWR, 0o600);
     if fd < 0 || sys_ftruncate(fd as i32, PAGE as i64) != 0 {
@@ -41,15 +43,15 @@ fn beyond_eof() {
         return verdict(b"MLOCK_BEYOND_EOF", false, -1);
     }
     let len = 16 * PAGE;
-    let p = sys_mmap(0, len, PROT_READ, MAP_SHARED, fd as i32, 0);
+    let p = vm.mmap(0, len, PROT_READ, MAP_SHARED, fd as i32, 0);
     let lock = if p >= 0 { sys_mlock(p as u64, len) } else { p };
     if p >= 0 {
         sys_munlock(p as u64, len);
-        sys_munmap(p as u64, len);
+        vm.munmap(p as u64, len);
     }
-    let q = sys_mmap(0, len, PROT_READ, MAP_SHARED | MAP_POPULATE, fd as i32, 0);
+    let q = vm.mmap(0, len, PROT_READ, MAP_SHARED | MAP_POPULATE, fd as i32, 0);
     if q >= 0 {
-        sys_munmap(q as u64, len);
+        vm.munmap(q as u64, len);
     }
     sys_close(fd as u64);
     sys_unlink(path);
@@ -61,9 +63,9 @@ fn beyond_eof() {
 }
 
 /// Child: map and mlock `len` bytes; reports the ms it took on `fd`
-fn mlock_child(len: u64, fd: i32) -> ! {
+fn mlock_child(vm: &mut Space, len: u64, fd: i32) -> ! {
     let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
-    let p = sys_mmap(0, len, PROT_READ | PROT_WRITE, flags, -1, 0);
+    let p = vm.mmap(0, len, PROT_READ | PROT_WRITE, flags, -1, 0);
     if p < 0 {
         sys_exit(2);
     }
@@ -75,6 +77,7 @@ fn mlock_child(len: u64, fd: i32) -> ! {
 }
 
 fn killable() {
+    let mut vm = Space::new();
     let name = b"MLOCK_KILLABLE";
     let free_kb = meminfo(b"MemFree:");
     if free_kb <= 0 {
@@ -86,7 +89,7 @@ fn killable() {
     // Calibrate: a full mlock of `len`
     let pid = sys_fork();
     if pid == 0 {
-        mlock_child(len, p[1]);
+        mlock_child(&mut vm, len, p[1]);
     }
     let mut ms = [0i64; 1];
     let n = sys_read(p[0] as u64, &mut ms);
@@ -106,7 +109,7 @@ fn killable() {
     // Again, killed a tenth of the way in
     let pid = sys_fork();
     if pid == 0 {
-        mlock_child(len, p[1]);
+        mlock_child(&mut vm, len, p[1]);
     }
     let wait = full / 10;
     let ts = Timespec {

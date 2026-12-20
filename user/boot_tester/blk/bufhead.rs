@@ -9,10 +9,11 @@
 use crate::blk::dsync::pat;
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev};
+use hk_syscall::Space;
 use hk_syscall::{
     BLKBSZGET, BLKBSZSET, BLKFLSBUF, MAP_ANONYMOUS, MAP_PRIVATE, O_DIRECT, O_RDONLY, O_RDWR,
-    PROT_READ, PROT_WRITE, Span, sys_close, sys_fsync, sys_ioctl, sys_mmap, sys_munmap, sys_open,
-    sys_pread64, sys_pwrite64,
+    PROT_READ, PROT_WRITE, Span, sys_close, sys_fsync, sys_ioctl, sys_open, sys_pread64,
+    sys_pwrite64,
 };
 
 /// A range of vda3 (16 MiB) no other test touches
@@ -103,6 +104,7 @@ fn writes(fd: i64) -> R {
 /// the cache back and dropped it), then from the disk with O_DIRECT
 /// after fsync
 fn verify(p3: &BlkDev, fd: i64) -> R {
+    let mut vm = Space::new();
     let want = expected();
     let mut got = [0u8; LEN];
     let n = sys_pread64(fd as i32, &mut got, BASE);
@@ -121,7 +123,7 @@ fn verify(p3: &BlkDev, fd: i64) -> R {
     check(b"fsync", r == 0, r)?;
     let dfd = open_dev(p3, O_RDONLY | O_DIRECT);
     check(b"open O_DIRECT", dfd >= 0, dfd)?;
-    let m = sys_mmap(
+    let m = vm.mmap(
         0,
         LEN as u64,
         PROT_READ | PROT_WRITE,
@@ -138,7 +140,7 @@ fn verify(p3: &BlkDev, fd: i64) -> R {
     // SAFETY: the mapping just made, LEN bytes
     let disk = unsafe { core::slice::from_raw_parts(m as *const u8, LEN) };
     let d = first_diff(disk, &want);
-    sys_munmap(m as u64, LEN as u64);
+    vm.munmap(m as u64, LEN as u64);
     sys_close(dfd as u64);
     check(b"O_DIRECT read", n == LEN as i64, n)?;
     check(b"disk data", d == -1, d)

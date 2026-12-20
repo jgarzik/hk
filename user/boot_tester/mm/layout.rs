@@ -4,10 +4,11 @@
 
 use crate::harness::verdict;
 use crate::helpers::{host_mode, print, println, skip};
+use hk_syscall::Heap;
+use hk_syscall::Space;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, O_RDONLY, PROT_READ, PROT_WRITE,
-    sys_brk, sys_close, sys_exit, sys_fork, sys_mmap, sys_munmap, sys_open, sys_read, sys_setuid,
-    sys_wait4,
+    sys_close, sys_exit, sys_fork, sys_open, sys_read, sys_setuid, sys_wait4,
 };
 
 /// End of user space
@@ -24,8 +25,9 @@ pub const KERNEL_ADDR: u64 = 0xffff_8880_0010_0000;
 pub const KERNEL_ADDR: u64 = 0xffff_0000_4010_0000;
 
 pub fn run_tests() {
-    test_fixed(b"LAYOUT_MAP_FIXED_400000", 0x40_0000);
-    test_fixed(b"LAYOUT_MAP_FIXED_10000", 0x1_0000);
+    let mut vm = Space::new();
+    test_fixed(&mut vm, b"LAYOUT_MAP_FIXED_400000", 0x40_0000);
+    test_fixed(&mut vm, b"LAYOUT_MAP_FIXED_10000", 0x1_0000);
     test_low_eperm();
     test_topdown();
     test_maps();
@@ -36,10 +38,10 @@ pub fn run_tests() {
 /// the memory is usable. NOREPLACE: the Linux host build of this program
 /// is itself a non-PIE executable at 0x400000 on arm64 (MAP_FIXED would
 /// unmap init's own code)
-fn test_fixed(name: &[u8], addr: u64) {
+fn test_fixed(vm: &mut Space, name: &[u8], addr: u64) {
     const EEXIST: i64 = -17;
     let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
-    let r = sys_mmap(addr, 8192, PROT_READ | PROT_WRITE, flags, -1, 0);
+    let r = vm.mmap(addr, 8192, PROT_READ | PROT_WRITE, flags, -1, 0);
     if r == EEXIST && host_mode() {
         skip(name, b"the host build of boot_tester is loaded there");
         return;
@@ -54,19 +56,20 @@ fn test_fixed(name: &[u8], addr: u64) {
         p.add(512).write_volatile(0x9abc);
     }
     let ok = unsafe { p.read_volatile() == 0x1234_5678 && p.add(512).read_volatile() == 0x9abc };
-    sys_munmap(addr, 8192);
+    vm.munmap(addr, 8192);
     verdict(name, ok, r);
 }
 
 /// Below vm.mmap_min_addr a task without CAP_SYS_RAWIO gets EPERM
 fn test_low_eperm() {
+    let mut vm = Space::new();
     let pid = sys_fork();
     if pid == 0 {
         if sys_setuid(65534) != 0 {
             sys_exit(100);
         }
         let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
-        let r = sys_mmap(0x1000, 4096, PROT_READ | PROT_WRITE, flags, -1, 0);
+        let r = vm.mmap(0x1000, 4096, PROT_READ | PROT_WRITE, flags, -1, 0);
         sys_exit(if r == -1 { 0 } else { 101 });
     }
     let mut st = 0i32;
@@ -76,8 +79,9 @@ fn test_low_eperm() {
 
 /// mmap without a hint goes top-down, high above the program break
 fn test_topdown() {
-    let brk = sys_brk(0);
-    let r = sys_mmap(
+    let mut vm = Space::new();
+    let brk = Heap::end();
+    let r = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -87,7 +91,7 @@ fn test_topdown() {
     );
     let ok = r > 0 && (r as u64) > (1 << 46) && (r as u64) < TASK_SIZE && r > brk;
     if r > 0 {
-        sys_munmap(r as u64, 4096);
+        vm.munmap(r as u64, 4096);
     }
     verdict(b"LAYOUT_MMAP_TOPDOWN", ok, r);
 }

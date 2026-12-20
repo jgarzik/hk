@@ -13,6 +13,7 @@ use crate::net::sk::recv_msg;
 use crate::net::unix::{got_fds, send_fds};
 use crate::path::Path;
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     __O_TMPFILE, AF_UNIX, AT_FDCWD, EpollEvent, F_DUPFD, F_DUPFD_CLOEXEC, F_GET_SEALS, F_GETFD,
     F_GETFL, F_GETLK, F_GETOWN, F_GETSIG, F_SETFD, F_SETFL, F_SETLK, F_SETOWN, FIONREAD, Fcntl,
@@ -21,7 +22,7 @@ use hk_syscall::{
     sys_epoll_ctl, sys_execveat, sys_exit, sys_fchdir, sys_fchmod, sys_fchmodat2, sys_fchown,
     sys_fchownat, sys_fcntl, sys_fgetxattr, sys_flock, sys_fork, sys_fstat, sys_fstatat,
     sys_fstatfs, sys_fsync, sys_ftruncate, sys_getdents64, sys_ioctl, sys_linkat, sys_lseek,
-    sys_lstat, sys_mkdir, sys_mknod, sys_mmap, sys_mount, sys_open, sys_openat, sys_poll, sys_read,
+    sys_lstat, sys_mkdir, sys_mknod, sys_mount, sys_open, sys_openat, sys_poll, sys_read,
     sys_readlinkat, sys_rmdir, sys_setuid, sys_socketpair, sys_stat, sys_symlink, sys_umount2,
     sys_unlink, sys_wait4, sys_write,
 };
@@ -241,6 +242,7 @@ fn io() -> R {
 }
 
 fn io_steps(fd: i32) -> R {
+    let mut vm = Space::new();
     let mut b = [0u8; 8];
     let u = fd as u64;
     let r = sys_read(u, &mut b);
@@ -251,7 +253,7 @@ fn io_steps(fd: i32) -> R {
     check(b"lseek", r == EBADF, r)?;
     let r = sys_fgetxattr(fd, c"user.x", &mut b);
     check(b"fgetxattr", r == EBADF, r)?;
-    let r = sys_mmap(0, 4096, 1, 2, fd, 0);
+    let r = vm.mmap(0, 4096, 1, 2, fd, 0);
     check(b"mmap", r == EBADF, r)?;
     let mut n = 0i32;
     let r = sys_ioctl(fd, FIONREAD, &mut n);

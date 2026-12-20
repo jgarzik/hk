@@ -15,10 +15,11 @@
 use crate::harness::fail_num;
 use crate::helpers::{print, print_num, println};
 use hk_syscall::SYS_GETSOCKOPT;
+use hk_syscall::Space;
 use hk_syscall::{
     FIONREAD, IoIn, IoOut, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, SO_TYPE, SYS_IOCTL,
-    SYS_MINCORE, SYS_READV, Span, sys_close, sys_mmap, sys_munmap, sys_pipe, sys_readv,
-    sys_socketpair, sys_vmsplice, sys_write, sys_writev, syscall6,
+    SYS_MINCORE, SYS_READV, Span, sys_close, sys_pipe, sys_readv, sys_socketpair, sys_vmsplice,
+    sys_write, sys_writev, syscall6,
 };
 
 const EFAULT: i64 = -14;
@@ -129,7 +130,8 @@ fn test_unaligned() {
 
 /// Address of a page that was mapped and then unmapped
 fn unmapped_page() -> Option<u64> {
-    let a = sys_mmap(
+    let mut vm = Space::new();
+    let a = vm.mmap(
         0,
         PAGE,
         PROT_READ | PROT_WRITE,
@@ -137,7 +139,7 @@ fn unmapped_page() -> Option<u64> {
         -1,
         0,
     );
-    if a < 0 || sys_munmap(a as u64, PAGE) != 0 {
+    if a < 0 || vm.munmap(a as u64, PAGE) != 0 {
         return None;
     }
     Some(a as u64)
@@ -250,7 +252,8 @@ fn test_vmsplice_bad_base(bad: u64) {
 
 /// mincore with an unmapped output vector (the queried range is valid)
 fn test_mincore_bad_vec() {
-    let a = sys_mmap(
+    let mut vm = Space::new();
+    let a = vm.mmap(
         0,
         PAGE,
         PROT_READ | PROT_WRITE,
@@ -269,6 +272,6 @@ fn test_mincore_bad_vec() {
     };
     // SAFETY: not mapped: the kernel refuses it
     let r = unsafe { syscall6(SYS_MINCORE, a as u64, PAGE, bad, 0, 0, 0) };
-    sys_munmap(a as u64, PAGE);
+    vm.munmap(a as u64, PAGE);
     report(b"MINCORE_BAD_VEC_EFAULT", r);
 }

@@ -960,7 +960,6 @@ fn pgrp_kill_threads(pg: i64, ready: [i32; 2]) -> i32 {
     setmask(0);
     sys_setpgid(0, pg as u64);
     let q = pipe();
-    // SAFETY: the stack and tid word are this process's alone
     let tid = KILL_THREAD.start(pgrp_kill_sleeper, q[0] as u64);
     if tid < 0 {
         return 72;

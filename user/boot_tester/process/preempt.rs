@@ -45,11 +45,11 @@
 use crate::harness::{fail_num, pass};
 use crate::helpers::sleep_ms;
 use crate::helpers::{print, print_num, println};
+use hk_syscall::Space;
 use hk_syscall::{
     CLOCK_MONOTONIC, MAP_ANONYMOUS, MAP_SHARED, PROT_READ, PROT_WRITE, SA_RESTORER, SIG_DFL,
     SIGKILL, SIGUSR1, Timespec, sys_clock_gettime, sys_exit, sys_fork, sys_getcpu, sys_kill,
-    sys_mmap, sys_munmap, sys_rt_sigaction, sys_sched_getaffinity, sys_sched_setaffinity,
-    sys_wait4,
+    sys_rt_sigaction, sys_sched_getaffinity, sys_sched_setaffinity, sys_wait4,
 };
 
 const WNOHANG: i32 = 1;
@@ -100,6 +100,7 @@ fn test_rt_throttle() {
 
 /// RT_PLACE: see the module doc (Linux select_task_rq_rt)
 fn test_rt_place() {
+    let mut vm = Space::new();
     use crate::harness::T;
     use hk_syscall::{SchedParam, sys_sched_setscheduler};
     let mut t = T::new(b"RT_PLACE");
@@ -110,7 +111,7 @@ fn test_rt_place() {
         println(b"RT_PLACE:SKIP (2 to 8 CPUs)");
         return;
     }
-    let page = sys_mmap(
+    let page = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -187,7 +188,7 @@ fn test_rt_place() {
     for pid in pids.iter().take(n) {
         reap(*pid);
     }
-    sys_munmap(page as u64, 4096);
+    vm.munmap(page as u64, 4096);
     if !settled {
         println(b"RT_PLACE:SKIP (spinners slow to start)");
         return;
@@ -415,9 +416,10 @@ fn spinner(cpu: u32, prio: i32, counter: *mut u64, ms: i64) -> i64 {
 /// throttles rt tasks to 95% of each second, so no throttling within
 /// the window)
 fn test_rt_fifo() {
+    let mut vm = Space::new();
     use crate::harness::T;
     let mut t = T::new(b"RT_FIFO");
-    let page = sys_mmap(
+    let page = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -433,7 +435,7 @@ fn test_rt_fifo() {
     let mut all = [0u64; 16];
     let len = sys_sched_getaffinity(0, &mut all);
     if all[0].count_ones() < 2 {
-        sys_munmap(page as u64, 4096);
+        vm.munmap(page as u64, 4096);
         println(b"RT_FIFO:SKIP (needs 2 CPUs)");
         return;
     }
@@ -478,19 +480,20 @@ fn test_rt_fifo() {
     t.ok(b"first ran", ca > 0, ca as i64);
     t.eq(b"no time slice", cb as i64, 0);
     sys_sched_setaffinity(0, &all[..len as usize / 8]);
-    sys_munmap(page as u64, 4096);
+    vm.munmap(page as u64, 4096);
     t.done();
 }
 
 /// BALANCE: see the module doc (Linux sched_balance_rq)
 fn test_balance() {
+    let mut vm = Space::new();
     let ncpu = ncpus_allowed();
     if ncpu < 2 {
         println(b"BALANCE:SKIP (one CPU)");
         return;
     }
     let n = ncpu.clamp(2, 4) as usize;
-    let page = sys_mmap(
+    let page = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -544,7 +547,7 @@ fn test_balance() {
     for pid in pids.iter().take(n) {
         reap(*pid);
     }
-    sys_munmap(page as u64, 4096);
+    vm.munmap(page as u64, 4096);
     if seen.count_ones() >= 2 {
         pass(b"BALANCE");
     } else {
@@ -620,13 +623,14 @@ pub fn ncpus_allowed() -> u32 {
 /// (fork places a child on the least loaded CPU, Linux
 /// sched_balance_find_dst_cpu); each publishes the CPU it runs on
 fn test_smp_spread() {
+    let mut vm = Space::new();
     let ncpu = ncpus_allowed();
     if ncpu < 2 {
         println(b"SMP_SPREAD:SKIP (one CPU)");
         return;
     }
     let n = ncpu.min(4) as usize;
-    let page = sys_mmap(
+    let page = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -665,7 +669,7 @@ fn test_smp_spread() {
     for pid in pids.iter().take(n) {
         reap(*pid);
     }
-    sys_munmap(page as u64, 4096);
+    vm.munmap(page as u64, 4096);
     if seen.count_ones() >= 2 {
         pass(b"SMP_SPREAD");
     } else {
@@ -757,7 +761,8 @@ fn counter_child(counter: *mut u64) -> i64 {
 /// TIMESLICE: two pinned spinners share their CPU, and a sleeper still
 /// wakes up in time
 fn test_timeslice() {
-    let page = sys_mmap(
+    let mut vm = Space::new();
+    let page = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -784,7 +789,7 @@ fn test_timeslice() {
     let (ca, cb) = unsafe { (counters.read_volatile(), counters.add(1).read_volatile()) };
     reap(a);
     reap(b);
-    sys_munmap(page as u64, 4096);
+    vm.munmap(page as u64, 4096);
 
     let (lo, hi) = (ca.min(cb), ca.max(cb));
     if lo == 0 || hi / lo > 10 || slept > 1000 {

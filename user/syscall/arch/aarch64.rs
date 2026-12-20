@@ -638,3 +638,14 @@ pub fn sys_select(
             .as_mut(),
     )
 }
+
+/// The word at any address, read by an instruction of its own
+#[inline(always)]
+pub(crate) fn load_word(addr: u64) -> u64 {
+    let v;
+    // SAFETY: only reads, and a signal is the handler's business
+    unsafe {
+        core::arch::asm!("ldr {v}, [{a}]", a = in(reg) addr, v = out(reg) v, options(nostack, readonly));
+    }
+    v
+}

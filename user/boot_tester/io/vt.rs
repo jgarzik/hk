@@ -6,13 +6,14 @@ use core::ffi::CStr;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use hk_syscall::Space;
 use hk_syscall::{
     Deep, In, Int, KDGKBMODE, MAP_PRIVATE, MAP_SHARED, O_NONBLOCK, O_RDONLY, O_RDWR, Out, POLLIN,
     POLLPRI, PROT_READ, PROT_WRITE, PollFd, SA_RESTORER, SIG_SETMASK, SIG_UNBLOCK, Stat, Timespec,
     UI_DEV_CREATE, UI_DEV_DESTROY, UI_SET_EVBIT, VT_ACTIVATE, VT_WAITACTIVE, cmds, sys_close,
-    sys_delete_module, sys_exit, sys_fork, sys_ioctl, sys_ioctl_deep, sys_lseek, sys_mmap,
-    sys_munmap, sys_nanosleep, sys_open, sys_poll, sys_read, sys_rt_sigaction, sys_rt_sigprocmask,
-    sys_stat, sys_wait4, sys_write,
+    sys_delete_module, sys_exit, sys_fork, sys_ioctl, sys_ioctl_deep, sys_lseek, sys_nanosleep,
+    sys_open, sys_poll, sys_read, sys_rt_sigaction, sys_rt_sigprocmask, sys_stat, sys_wait4,
+    sys_write,
 };
 
 use crate::harness::{R, check, report_r};
@@ -1617,6 +1618,7 @@ fn test_vt_p8() -> R {
 /// Runs on hk (both x86-64 and arm64); skipped on reference Linux host mode
 /// where `virtio-gpu.ko` is not packaged in the initramfs.
 fn test_virtio_gpu() -> R {
+    let mut vm = Space::new();
     if host_mode() {
         return Ok(());
     }
@@ -1755,7 +1757,7 @@ fn test_virtio_gpu() -> R {
             check(b"vgpu_map_dumb", r == 0 && map.offset != 0, r)?;
 
             // Negative mmap checks: MAP_PRIVATE, oversize (page-aligned & +1), bad offsets.
-            let priv_r = sys_mmap(
+            let priv_r = vm.mmap(
                 0,
                 dumb.size,
                 PROT_READ | PROT_WRITE,
@@ -1764,7 +1766,7 @@ fn test_virtio_gpu() -> R {
                 map.offset,
             );
             check(b"vgpu_mmap_private_einval", priv_r == EINVAL, priv_r)?;
-            let over_r = sys_mmap(
+            let over_r = vm.mmap(
                 0,
                 dumb.size + 4096,
                 PROT_READ | PROT_WRITE,
@@ -1773,7 +1775,7 @@ fn test_virtio_gpu() -> R {
                 map.offset,
             );
             check(b"vgpu_mmap_oversize_einval", over_r == EINVAL, over_r)?;
-            let over1_r = sys_mmap(
+            let over1_r = vm.mmap(
                 0,
                 dumb.size + 1,
                 PROT_READ | PROT_WRITE,
@@ -1782,7 +1784,7 @@ fn test_virtio_gpu() -> R {
                 map.offset,
             );
             check(b"vgpu_mmap_oversize1_einval", over1_r == EINVAL, over1_r)?;
-            let bad_off0 = sys_mmap(
+            let bad_off0 = vm.mmap(
                 0,
                 4096,
                 PROT_READ | PROT_WRITE,
@@ -1791,7 +1793,7 @@ fn test_virtio_gpu() -> R {
                 0,
             );
             check(b"vgpu_mmap_off0_einval", bad_off0 == EINVAL, bad_off0)?;
-            let bad_off_mid = sys_mmap(
+            let bad_off_mid = vm.mmap(
                 0,
                 4096,
                 PROT_READ | PROT_WRITE,
@@ -1801,7 +1803,7 @@ fn test_virtio_gpu() -> R {
             );
             check(b"vgpu_mmap_mid_einval", bad_off_mid == EINVAL, bad_off_mid)?;
             // Valid sub-buffer partial mmap (single page at exact map.offset).
-            let part_addr = sys_mmap(
+            let part_addr = vm.mmap(
                 0,
                 4096,
                 PROT_READ | PROT_WRITE,
@@ -1810,9 +1812,9 @@ fn test_virtio_gpu() -> R {
                 map.offset,
             );
             check(b"vgpu_mmap_partial", part_addr > 0, part_addr)?;
-            let _ = sys_munmap(part_addr as u64, 4096);
+            let _ = vm.munmap(part_addr as u64, 4096);
 
-            let addr = sys_mmap(
+            let addr = vm.mmap(
                 0,
                 dumb.size,
                 PROT_READ | PROT_WRITE,
@@ -1895,7 +1897,7 @@ fn test_virtio_gpu() -> R {
                 };
                 let r = sys_ioctl(drm_fd2 as i32, DRM_IOCTL_MODE_MAP_DUMB, &mut steal_map);
                 check(b"vgpu_iso_map_dumb", r == ENOENT, r)?;
-                let steal_mmap = sys_mmap(
+                let steal_mmap = vm.mmap(
                     0,
                     dumb.size,
                     PROT_READ | PROT_WRITE,
@@ -2066,7 +2068,7 @@ fn test_virtio_gpu() -> R {
                 )?;
                 Ok(())
             })();
-            let _ = sys_munmap(addr as u64, dumb.size);
+            let _ = vm.munmap(addr as u64, dumb.size);
             let mut destroy = DrmModeDestroyDumb {
                 handle: dumb.handle,
             };
@@ -2074,7 +2076,7 @@ fn test_virtio_gpu() -> R {
             map_res?;
 
             // Post-DESTROY_DUMB mmap at stale offset must return -EINVAL.
-            let stale_r = sys_mmap(
+            let stale_r = vm.mmap(
                 0,
                 dumb.size,
                 PROT_READ | PROT_WRITE,
@@ -2147,6 +2149,7 @@ fn test_virtio_gpu() -> R {
 ///   `CREATE_DUMB` + `VM_MIXEDMAP` `mmap` + `ADDFB` + `SETCRTC` + `DIRTYFB`),
 ///   `fbcon` preservation, `rmmod`, and modalias reload.
 fn test_simpledrm() -> R {
+    let mut vm = Space::new();
     if host_mode() {
         return Ok(());
     }
@@ -2255,7 +2258,7 @@ fn test_simpledrm() -> R {
         let r = sys_ioctl(drm_fd as i32, DRM_IOCTL_MODE_MAP_DUMB, &mut map);
         check(b"simpledrm_map_dumb", r == 0 && map.offset != 0, r)?;
 
-        let addr = sys_mmap(
+        let addr = vm.mmap(
             0,
             dumb.size,
             PROT_READ | PROT_WRITE,
@@ -2317,7 +2320,7 @@ fn test_simpledrm() -> R {
             Ok(())
         })();
 
-        let _ = sys_munmap(addr as u64, dumb.size);
+        let _ = vm.munmap(addr as u64, dumb.size);
         let mut destroy = DrmModeDestroyDumb {
             handle: dumb.handle,
         };

@@ -10,16 +10,16 @@
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     MADV_COLD, MADV_DONTNEED, MADV_KEEPONFORK, MADV_NORMAL, MADV_PAGEOUT, MADV_RANDOM,
     MADV_WILLNEED, MADV_WIPEONFORK, MAP_ANONYMOUS, MAP_DENYWRITE, MAP_EXECUTABLE, MAP_FIXED,
     MAP_FIXED_NOREPLACE, MAP_GROWSDOWN, MAP_LOCKED, MAP_NONBLOCK, MAP_POPULATE, MAP_PRIVATE,
     MAP_SHARED, MAP_STACK, MCL_CURRENT, MCL_ONFAULT, MLOCK_ONFAULT, MREMAP_FIXED, MREMAP_MAYMOVE,
     MS_ASYNC, MS_SYNC, O_DIRECTORY, PROT_GROWSDOWN, PROT_GROWSUP, PROT_READ, PROT_WRITE, Span,
-    Timespec, UtsName, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_madvise, sys_mincore,
-    sys_mlock, sys_mlock2, sys_mlockall, sys_mmap, sys_mprotect, sys_mremap, sys_msync,
-    sys_munlock, sys_munlockall, sys_munmap, sys_open, sys_pipe2, sys_read, sys_uname, sys_wait4,
-    sys_write,
+    Timespec, UtsName, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_mincore, sys_mlock,
+    sys_mlock2, sys_mlockall, sys_msync, sys_munlock, sys_munlockall, sys_open, sys_pipe2,
+    sys_read, sys_uname, sys_wait4, sys_write,
 };
 
 /// Run all mmap tests
@@ -100,8 +100,9 @@ pub fn run_tests() {
 
 /// Test: Basic anonymous mmap
 fn test_anonymous_mmap() {
+    let mut vm = Space::new();
     // Map one page (4096 bytes) of anonymous memory
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,                           // addr (let kernel choose)
         4096,                        // length
         PROT_READ | PROT_WRITE,      // prot
@@ -120,7 +121,7 @@ fn test_anonymous_mmap() {
     print_num(ptr);
 
     // Clean up
-    let ret = sys_munmap(ptr as u64, 4096);
+    let ret = vm.munmap(ptr as u64, 4096);
     if ret == 0 {
         pass(b"MMAP_ANON");
     } else {
@@ -131,7 +132,8 @@ fn test_anonymous_mmap() {
 
 /// Test: Write to and read from mmap'd memory
 fn test_mmap_write_read() {
-    let ptr = sys_mmap(
+    let mut vm = Space::new();
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -148,12 +150,10 @@ fn test_mmap_write_read() {
 
     // Write a pattern
     let pattern: u32 = 0xDEADBEEF;
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u32, pattern);
-    }
+    vm.put::<u32>(ptr as u64, pattern);
 
     // Read it back
-    let read_val = unsafe { core::ptr::read_volatile(ptr as *const u32) };
+    let read_val = vm.get::<u32>(ptr as u64);
 
     if read_val == pattern {
         pass(b"MMAP_RW");
@@ -162,12 +162,13 @@ fn test_mmap_write_read() {
         print_num(read_val as i64);
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
 }
 
 /// Test: munmap releases memory
 fn test_munmap() {
-    let ptr = sys_mmap(
+    let mut vm = Space::new();
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -183,7 +184,7 @@ fn test_munmap() {
     }
 
     // Unmap the memory
-    let ret = sys_munmap(ptr as u64, 4096);
+    let ret = vm.munmap(ptr as u64, 4096);
     if ret == 0 {
         pass(b"MUNMAP");
     } else {
@@ -194,8 +195,9 @@ fn test_munmap() {
 
 /// Test: Large anonymous mmap with demand paging
 fn test_large_anonymous_mmap() {
+    let mut vm = Space::new();
     let size: u64 = 1024 * 1024; // 1MB
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         size,
         PROT_READ | PROT_WRITE,
@@ -220,12 +222,10 @@ fn test_large_anonymous_mmap() {
         let expected_val = (i & 0xFF) as u8;
 
         // Write
-        unsafe {
-            core::ptr::write_volatile(addr as *mut u8, expected_val);
-        }
+        vm.put::<u8>(addr, expected_val);
 
         // Read back and verify
-        let read_val = unsafe { core::ptr::read_volatile(addr as *const u8) };
+        let read_val = vm.get::<u8>(addr);
 
         if read_val != expected_val {
             print(b"MMAP_LARGE:FAIL page ");
@@ -240,7 +240,7 @@ fn test_large_anonymous_mmap() {
     }
 
     // Clean up
-    sys_munmap(base, size);
+    vm.munmap(base, size);
 
     if success {
         pass(b"MMAP_LARGE");
@@ -249,8 +249,9 @@ fn test_large_anonymous_mmap() {
 
 /// Test: mmap with MAP_LOCKED flag (Linux ABI compliance)
 fn test_mmap_locked() {
+    let mut vm = Space::new();
     // Map with MAP_LOCKED - pages should be locked in memory
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -265,18 +266,16 @@ fn test_mmap_locked() {
     }
 
     // Write to verify it's accessible (should be locked/populated)
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u8, 42);
-    }
+    vm.put::<u8>(ptr as u64, 42);
 
-    let val = unsafe { core::ptr::read_volatile(ptr as *const u8) };
+    let val = vm.get::<u8>(ptr as u64);
     if val != 42 {
         fail_num(b"MMAP_LOCKED:FAIL read mismatch got ", val as i64);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MMAP_LOCKED");
 }
 
@@ -286,8 +285,9 @@ fn test_mmap_locked() {
 
 /// Test: Basic mlock on anonymous mmap'd region
 fn test_mlock_basic() {
+    let mut vm = Space::new();
     // mmap a page
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -305,20 +305,18 @@ fn test_mlock_basic() {
     let ret = sys_mlock(ptr as u64, 4096);
     if ret != 0 {
         fail_num(b"MLOCK_BASIC:FAIL mlock errno=", -ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
     // Write to verify it's accessible (pages should be populated after mlock)
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u8, 42);
-    }
+    vm.put::<u8>(ptr as u64, 42);
 
     // Read it back
-    let val = unsafe { core::ptr::read_volatile(ptr as *const u8) };
+    let val = vm.get::<u8>(ptr as u64);
     if val != 42 {
         fail_num(b"MLOCK_BASIC:FAIL read mismatch got ", val as i64);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
@@ -326,17 +324,18 @@ fn test_mlock_basic() {
     let ret = sys_munlock(ptr as u64, 4096);
     if ret != 0 {
         fail_num(b"MLOCK_BASIC:FAIL munlock errno=", -ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MLOCK_BASIC");
 }
 
 /// Test: mlock2 with MLOCK_ONFAULT flag
 fn test_mlock2_onfault() {
-    let ptr = sys_mmap(
+    let mut vm = Space::new();
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -354,32 +353,31 @@ fn test_mlock2_onfault() {
     let ret = sys_mlock2(ptr as u64, 4096, MLOCK_ONFAULT);
     if ret != 0 {
         fail_num(b"MLOCK2_ONFAULT:FAIL mlock2 errno=", -ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
     // Write should trigger fault and lock
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u8, 42);
-    }
+    vm.put::<u8>(ptr as u64, 42);
 
     // Verify read
-    let val = unsafe { core::ptr::read_volatile(ptr as *const u8) };
+    let val = vm.get::<u8>(ptr as u64);
     if val != 42 {
         fail_num(b"MLOCK2_ONFAULT:FAIL read mismatch got ", val as i64);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
     sys_munlock(ptr as u64, 4096);
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MLOCK2_ONFAULT");
 }
 
 /// Test: mlock2 with invalid flags returns EINVAL
 fn test_mlock2_invalid_flags() {
+    let mut vm = Space::new();
     // Map a page first
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -397,18 +395,19 @@ fn test_mlock2_invalid_flags() {
     let ret = sys_mlock2(ptr as u64, 4096, 0x1000);
     if ret == -22 {
         // EINVAL
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         pass(b"MLOCK2_EINVAL");
     } else {
         fail_num(b"MLOCK2_EINVAL:FAIL expected -22, got ", ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
     }
 }
 
 /// Test: mlockall with MCL_CURRENT locks all current mappings
 fn test_mlockall_current() {
+    let mut vm = Space::new();
     // First mmap something
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -426,24 +425,22 @@ fn test_mlockall_current() {
     let ret = sys_mlockall(MCL_CURRENT);
     if ret != 0 {
         fail_num(b"MLOCKALL_CURRENT:FAIL mlockall errno=", -ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
     // Write to the region to verify it's accessible
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u8, 123);
-    }
+    vm.put::<u8>(ptr as u64, 123);
 
     // Unlock all
     let ret = sys_munlockall();
     if ret != 0 {
         fail_num(b"MLOCKALL_CURRENT:FAIL munlockall errno=", -ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MLOCKALL_CURRENT");
 }
 
@@ -483,8 +480,9 @@ fn test_munlockall() {
 
 /// Test: mprotect to add write permission (R -> RW)
 fn test_mprotect_add_write() {
+    let mut vm = Space::new();
     // Map a read-only page
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ, // Initially read-only
@@ -499,34 +497,33 @@ fn test_mprotect_add_write() {
     }
 
     // Change to read-write
-    let ret = sys_mprotect(ptr as u64, 4096, PROT_READ | PROT_WRITE);
+    let ret = vm.mprotect(ptr as u64, 4096, PROT_READ | PROT_WRITE);
     if ret != 0 {
         fail_num(b"MPROTECT_ADD_WRITE:FAIL mprotect errno=", -ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
     // Should now be able to write
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u8, 42);
-    }
+    vm.put::<u8>(ptr as u64, 42);
 
     // Read it back
-    let val = unsafe { core::ptr::read_volatile(ptr as *const u8) };
+    let val = vm.get::<u8>(ptr as u64);
     if val != 42 {
         fail_num(b"MPROTECT_ADD_WRITE:FAIL read mismatch got ", val as i64);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MPROTECT_ADD_WRITE");
 }
 
 /// Test: mprotect with zero length is a no-op (success)
 fn test_mprotect_zero_len() {
+    let mut vm = Space::new();
     // Map a page
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -541,20 +538,21 @@ fn test_mprotect_zero_len() {
     }
 
     // mprotect with zero length should succeed (no-op per Linux)
-    let ret = sys_mprotect(ptr as u64, 0, PROT_READ);
+    let ret = vm.mprotect(ptr as u64, 0, PROT_READ);
     if ret == 0 {
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         pass(b"MPROTECT_ZERO_LEN");
     } else {
         fail_num(b"MPROTECT_ZERO_LEN:FAIL expected 0, got ", ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
     }
 }
 
 /// Test: mprotect with unaligned address returns EINVAL
 fn test_mprotect_invalid_addr() {
+    let mut vm = Space::new();
     // Map a page first
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -569,14 +567,14 @@ fn test_mprotect_invalid_addr() {
     }
 
     // Try mprotect with unaligned address (add 1 to make it unaligned)
-    let ret = sys_mprotect(ptr as u64 + 1, 4096, PROT_READ);
+    let ret = vm.mprotect(ptr as u64 + 1, 4096, PROT_READ);
     if ret == -22 {
         // EINVAL
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         pass(b"MPROTECT_EINVAL");
     } else {
         fail_num(b"MPROTECT_EINVAL:FAIL expected -22, got ", ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
     }
 }
 
@@ -586,8 +584,9 @@ fn test_mprotect_invalid_addr() {
 
 /// Test: MAP_SHARED | MAP_ANONYMOUS mapping
 fn test_mmap_shared_anon() {
+    let mut vm = Space::new();
     // Map a shared anonymous page
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -602,19 +601,17 @@ fn test_mmap_shared_anon() {
     }
 
     // Write to verify it's accessible
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u32, 0xCAFEBABE);
-    }
+    vm.put::<u32>(ptr as u64, 0xCAFEBABE);
 
     // Read it back
-    let val = unsafe { core::ptr::read_volatile(ptr as *const u32) };
+    let val = vm.get::<u32>(ptr as u64);
     if val != 0xCAFEBABE {
         fail_num(b"MMAP_SHARED_ANON:FAIL read mismatch got ", val as i64);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MMAP_SHARED_ANON");
 }
 
@@ -624,9 +621,10 @@ fn test_mmap_shared_anon() {
 
 /// Test: MAP_DENYWRITE is accepted (but ignored per Linux behavior)
 fn test_mmap_denywrite() {
+    let mut vm = Space::new();
     // MAP_DENYWRITE should be accepted without returning an error
     // Linux explicitly ignores this flag for ABI compatibility
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -641,18 +639,16 @@ fn test_mmap_denywrite() {
     }
 
     // Verify the mapping works normally (flag is ignored)
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u32, 0xDEADC0DE);
-    }
+    vm.put::<u32>(ptr as u64, 0xDEADC0DE);
 
-    let val = unsafe { core::ptr::read_volatile(ptr as *const u32) };
+    let val = vm.get::<u32>(ptr as u64);
     if val != 0xDEADC0DE {
         fail_num(b"MMAP_DENYWRITE:FAIL read mismatch got ", val as i64);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MMAP_DENYWRITE");
 }
 
@@ -662,9 +658,10 @@ fn test_mmap_denywrite() {
 
 /// Test: MAP_EXECUTABLE is accepted (but ignored per Linux behavior)
 fn test_mmap_executable() {
+    let mut vm = Space::new();
     // MAP_EXECUTABLE should be accepted without returning an error
     // Linux explicitly ignores this flag for ABI compatibility
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -679,18 +676,16 @@ fn test_mmap_executable() {
     }
 
     // Verify the mapping works normally (flag is ignored)
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u32, 0xE0ECC0DE);
-    }
+    vm.put::<u32>(ptr as u64, 0xE0ECC0DE);
 
-    let val = unsafe { core::ptr::read_volatile(ptr as *const u32) };
+    let val = vm.get::<u32>(ptr as u64);
     if val != 0xE0ECC0DE {
         fail_num(b"MMAP_EXECUTABLE:FAIL read mismatch got ", val as i64);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MMAP_EXECUTABLE");
 }
 
@@ -700,7 +695,8 @@ fn test_mmap_executable() {
 
 /// Test: MAP_GROWSDOWN basic - mmap with flag succeeds
 fn test_mmap_growsdown_basic() {
-    let ptr = sys_mmap(
+    let mut vm = Space::new();
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -715,24 +711,23 @@ fn test_mmap_growsdown_basic() {
     }
 
     // Write to allocated page
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u32, 0xDEADBEEF);
-    }
+    vm.put::<u32>(ptr as u64, 0xDEADBEEF);
 
-    let val = unsafe { core::ptr::read_volatile(ptr as *const u32) };
+    let val = vm.get::<u32>(ptr as u64);
     if val != 0xDEADBEEF {
         fail_num(b"MMAP_GROWSDOWN_BASIC:FAIL value=", val as i64);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MMAP_GROWSDOWN_BASIC");
 }
 
 /// Test: MAP_GROWSDOWN expansion - access below VMA expands it
 fn test_mmap_growsdown_expand() {
-    let ptr = sys_mmap(
+    let mut vm = Space::new();
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -747,19 +742,18 @@ fn test_mmap_growsdown_expand() {
     }
 
     // Write to original page
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u32, 0xAAAAAAAA);
-    }
+    vm.put::<u32>(ptr as u64, 0xAAAAAAAA);
 
     // Access one page BELOW - should trigger stack expansion
     let below = (ptr as u64).wrapping_sub(4096) as *mut u32;
-    unsafe {
-        core::ptr::write_volatile(below, 0xBBBBBBBB);
-    }
+    // SAFETY: free, so the mapping grows over it or this is a signal
+    unsafe { below.write_volatile(0xBBBBBBBB) };
+    // SAFETY: the page the mapping just grew by
+    unsafe { vm.adopt(below as u64, 4096) };
 
     // Verify both pages work
-    let val1 = unsafe { core::ptr::read_volatile(ptr as *const u32) };
-    let val2 = unsafe { core::ptr::read_volatile(below as *const u32) };
+    let val1 = vm.get::<u32>(ptr as u64);
+    let val2 = vm.get::<u32>(below as u64);
 
     if val1 != 0xAAAAAAAA || val2 != 0xBBBBBBBB {
         print(b"MMAP_GROWSDOWN_EXPAND:FAIL val1=");
@@ -767,12 +761,12 @@ fn test_mmap_growsdown_expand() {
         print(b" val2=");
         print_num(val2 as i64);
         println(b"");
-        sys_munmap((ptr as u64).wrapping_sub(4096), 8192);
+        vm.munmap((ptr as u64).wrapping_sub(4096), 8192);
         return;
     }
 
     // Unmap expanded region (start at the lower address)
-    sys_munmap((ptr as u64).wrapping_sub(4096), 8192);
+    vm.munmap((ptr as u64).wrapping_sub(4096), 8192);
     pass(b"MMAP_GROWSDOWN_EXPAND");
 }
 
@@ -780,11 +774,12 @@ fn test_mmap_growsdown_expand() {
 /// vm_pgoff): it grows down by at most that many pages (Linux
 /// expand_downwards: grow <= vm_pgoff), beyond is SIGSEGV
 fn test_growsdown_moved_pgoff() {
+    let mut vm = Space::new();
     const LOW: u64 = 0x10_0000; // pgoff 256
     const HIGH: u64 = 0x7000_0000_0000;
     let pid = sys_fork();
     if pid == 0 {
-        let p = sys_mmap(
+        let p = vm.mmap(
             LOW,
             4096,
             PROT_READ | PROT_WRITE,
@@ -795,16 +790,20 @@ fn test_growsdown_moved_pgoff() {
         // Faulted before the move: Linux re-bases the pgoff of a VMA
         // with no pages yet (copy_vma)
         if p == LOW as i64 {
-            unsafe { core::ptr::write_volatile(LOW as *mut u8, 1) };
+            vm.put::<u8>(LOW, 1);
         }
-        let m = sys_mremap(LOW, 4096, 4096, MREMAP_MAYMOVE | MREMAP_FIXED, HIGH);
+        let m = vm.mremap(LOW, 4096, 4096, MREMAP_MAYMOVE | MREMAP_FIXED, HIGH);
         if p != LOW as i64 || m != HIGH as i64 {
             sys_exit(1);
         }
         // One page down: fine
-        unsafe { core::ptr::write_volatile((HIGH - 4096) as *mut u8, 1) };
+        let grown = (HIGH - 4096) as *mut u8;
+        // SAFETY: free, so the mapping grows over it or this is a signal
+        unsafe { grown.write_volatile(1) };
         // 512 pages below: more than its 256 pages of offset
-        unsafe { core::ptr::write_volatile((HIGH - (2 << 20)) as *mut u8, 1) };
+        let far = (HIGH - (2 << 20)) as *mut u8;
+        // SAFETY: as above
+        unsafe { far.write_volatile(1) };
         sys_exit(2);
     }
     let mut st = 0i32;
@@ -822,8 +821,9 @@ fn test_growsdown_moved_pgoff() {
 
 /// Test: PROT_GROWSDOWN extends mprotect to VMA start
 fn test_mprotect_growsdown() {
+    let mut vm = Space::new();
     // Create a 2-page growsdown mapping
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         8192, // 2 pages
         PROT_READ | PROT_WRITE,
@@ -838,20 +838,21 @@ fn test_mprotect_growsdown() {
     }
 
     // mprotect upper page with PROT_GROWSDOWN - should extend to whole VMA
-    let result = sys_mprotect(ptr as u64 + 4096, 4096, PROT_READ | PROT_GROWSDOWN);
+    let result = vm.mprotect(ptr as u64 + 4096, 4096, PROT_READ | PROT_GROWSDOWN);
     if result < 0 {
         fail_num(b"MPROTECT_GROWSDOWN:FAIL errno=", -result);
-        sys_munmap(ptr as u64, 8192);
+        vm.munmap(ptr as u64, 8192);
         return;
     }
 
-    sys_munmap(ptr as u64, 8192);
+    vm.munmap(ptr as u64, 8192);
     pass(b"MPROTECT_GROWSDOWN");
 }
 
 /// Test: PROT_GROWSUP fails on non-growsup VMA (always on x86-64/aarch64)
 fn test_mprotect_growsup_fails() {
-    let ptr = sys_mmap(
+    let mut vm = Space::new();
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -866,21 +867,22 @@ fn test_mprotect_growsup_fails() {
     }
 
     // PROT_GROWSUP should fail with EINVAL (no VM_GROWSUP on x86-64/aarch64)
-    let result = sys_mprotect(ptr as u64, 4096, PROT_READ | PROT_GROWSUP);
+    let result = vm.mprotect(ptr as u64, 4096, PROT_READ | PROT_GROWSUP);
     if result != -22 {
         // EINVAL = 22
         fail_num(b"MPROTECT_GROWSUP:FAIL expected -22 got ", result);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MPROTECT_GROWSUP");
 }
 
 /// Test: PROT_GROWSDOWN | PROT_GROWSUP together fails
 fn test_mprotect_grows_both_fails() {
-    let ptr = sys_mmap(
+    let mut vm = Space::new();
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -895,15 +897,15 @@ fn test_mprotect_grows_both_fails() {
     }
 
     // Both flags together should fail with EINVAL
-    let result = sys_mprotect(ptr as u64, 4096, PROT_READ | PROT_GROWSDOWN | PROT_GROWSUP);
+    let result = vm.mprotect(ptr as u64, 4096, PROT_READ | PROT_GROWSDOWN | PROT_GROWSUP);
     if result != -22 {
         // EINVAL
         fail_num(b"MPROTECT_GROWS_BOTH:FAIL expected -22 got ", result);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MPROTECT_GROWS_BOTH");
 }
 
@@ -913,7 +915,8 @@ fn test_mprotect_grows_both_fails() {
 
 /// Test: MAP_POPULATE prefaults pages immediately
 fn test_mmap_populate() {
-    let ptr = sys_mmap(
+    let mut vm = Space::new();
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -928,26 +931,25 @@ fn test_mmap_populate() {
     }
 
     // Page should already be mapped - write should not need to fault
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u32, 0xDEADBEEF);
-    }
+    vm.put::<u32>(ptr as u64, 0xDEADBEEF);
 
-    let val = unsafe { core::ptr::read_volatile(ptr as *const u32) };
+    let val = vm.get::<u32>(ptr as u64);
     if val != 0xDEADBEEF {
         fail_num(b"MMAP_POPULATE:FAIL value mismatch got ", val as i64);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MMAP_POPULATE");
 }
 
 /// Test: MAP_POPULATE | MAP_NONBLOCK - populate is skipped (non-blocking)
 fn test_mmap_populate_nonblock() {
+    let mut vm = Space::new();
     // When both flags are set, populate is skipped (Linux behavior)
     // Mapping should still succeed, pages demand-faulted instead
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -962,28 +964,27 @@ fn test_mmap_populate_nonblock() {
     }
 
     // Should still work via demand paging
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u32, 0xCAFEBABE);
-    }
+    vm.put::<u32>(ptr as u64, 0xCAFEBABE);
 
-    let val = unsafe { core::ptr::read_volatile(ptr as *const u32) };
+    let val = vm.get::<u32>(ptr as u64);
     if val != 0xCAFEBABE {
         fail_num(
             b"MMAP_POPULATE_NONBLOCK:FAIL value mismatch got ",
             val as i64,
         );
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MMAP_POPULATE_NONBLOCK");
 }
 
 /// Test: MAP_NONBLOCK alone is accepted (no-op without MAP_POPULATE)
 fn test_mmap_nonblock_alone() {
+    let mut vm = Space::new();
     // MAP_NONBLOCK alone should be silently accepted
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -998,24 +999,23 @@ fn test_mmap_nonblock_alone() {
     }
 
     // Verify mapping works
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u32, 0x12345678);
-    }
+    vm.put::<u32>(ptr as u64, 0x12345678);
 
-    let val = unsafe { core::ptr::read_volatile(ptr as *const u32) };
+    let val = vm.get::<u32>(ptr as u64);
     if val != 0x12345678 {
         fail_num(b"MMAP_NONBLOCK_ALONE:FAIL value mismatch got ", val as i64);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MMAP_NONBLOCK_ALONE");
 }
 
 /// Test: MAP_STACK hint flag is accepted (no-op on systems without THP)
 fn test_mmap_stack() {
-    let ptr = sys_mmap(
+    let mut vm = Space::new();
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1030,18 +1030,16 @@ fn test_mmap_stack() {
     }
 
     // Verify mapping works normally (flag is just a hint)
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u32, 0x57ACE000);
-    }
+    vm.put::<u32>(ptr as u64, 0x57ACE000);
 
-    let val = unsafe { core::ptr::read_volatile(ptr as *const u32) };
+    let val = vm.get::<u32>(ptr as u64);
     if val != 0x57ACE000 {
         fail_num(b"MMAP_STACK:FAIL value mismatch got ", val as i64);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MMAP_STACK");
 }
 
@@ -1051,8 +1049,9 @@ fn test_mmap_stack() {
 
 /// Test: MAP_FIXED_NOREPLACE succeeds when no collision
 fn test_mmap_fixed_noreplace_success() {
+    let mut vm = Space::new();
     // First mmap to get a valid address
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1067,10 +1066,10 @@ fn test_mmap_fixed_noreplace_success() {
     }
 
     // Unmap it
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
 
     // Now use MAP_FIXED_NOREPLACE at the same address - should succeed
-    let ptr2 = sys_mmap(
+    let ptr2 = vm.mmap(
         ptr as u64,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1090,18 +1089,19 @@ fn test_mmap_fixed_noreplace_success() {
         print(b" got ");
         print_num(ptr2);
         println(b"");
-        sys_munmap(ptr2 as u64, 4096);
+        vm.munmap(ptr2 as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr2 as u64, 4096);
+    vm.munmap(ptr2 as u64, 4096);
     pass(b"MMAP_FIXED_NOREPLACE_OK");
 }
 
 /// Test: MAP_FIXED_NOREPLACE returns EEXIST on collision
 fn test_mmap_fixed_noreplace_collision() {
+    let mut vm = Space::new();
     // Create a mapping
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1119,7 +1119,7 @@ fn test_mmap_fixed_noreplace_collision() {
     }
 
     // Try MAP_FIXED_NOREPLACE at same address - should fail with EEXIST (-17)
-    let ptr2 = sys_mmap(
+    let ptr2 = vm.mmap(
         ptr as u64,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1132,22 +1132,23 @@ fn test_mmap_fixed_noreplace_collision() {
         // EEXIST
         fail_num(b"MMAP_FIXED_NOREPLACE_EEXIST:FAIL expected -17 got ", ptr2);
         if ptr2 >= 0 {
-            sys_munmap(ptr2 as u64, 4096);
+            vm.munmap(ptr2 as u64, 4096);
         }
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MMAP_FIXED_NOREPLACE_EEXIST");
 }
 
 /// Test: MAP_NORESERVE flag is accepted
 fn test_mmap_noreserve() {
+    let mut vm = Space::new();
     const MAP_NORESERVE: u32 = 0x4000;
 
     // Create anonymous mapping with MAP_NORESERVE
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1162,17 +1163,15 @@ fn test_mmap_noreserve() {
     }
 
     // Verify we can read/write to it
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u32, 0x12345678);
-        let val = core::ptr::read_volatile(ptr as *const u32);
-        if val != 0x12345678 {
-            println(b"MMAP_NORESERVE:FAIL data mismatch");
-            sys_munmap(ptr as u64, 4096);
-            return;
-        }
+    vm.put::<u32>(ptr as u64, 0x12345678);
+    let val = vm.get::<u32>(ptr as u64);
+    if val != 0x12345678 {
+        println(b"MMAP_NORESERVE:FAIL data mismatch");
+        vm.munmap(ptr as u64, 4096);
+        return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MMAP_NORESERVE");
 }
 
@@ -1182,7 +1181,8 @@ fn test_mmap_noreserve() {
 
 /// Test: msync with MS_ASYNC on anonymous mapping
 fn test_msync_basic() {
-    let ptr = sys_mmap(
+    let mut vm = Space::new();
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1197,25 +1197,24 @@ fn test_msync_basic() {
     }
 
     // Write something
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u32, 0xDEADBEEF);
-    }
+    vm.put::<u32>(ptr as u64, 0xDEADBEEF);
 
     // msync with MS_ASYNC (essentially a no-op but should succeed)
     let ret = sys_msync(ptr as u64, 4096, MS_ASYNC);
     if ret != 0 {
         fail_num(b"MSYNC_BASIC:FAIL msync errno=", -ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MSYNC_BASIC");
 }
 
 /// Test: msync with invalid flags returns EINVAL
 fn test_msync_invalid_flags() {
-    let ptr = sys_mmap(
+    let mut vm = Space::new();
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1234,11 +1233,11 @@ fn test_msync_invalid_flags() {
     if ret != -22 {
         // EINVAL
         fail_num(b"MSYNC_EINVAL:FAIL expected -22 got ", ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MSYNC_EINVAL");
 }
 
@@ -1248,7 +1247,8 @@ fn test_msync_invalid_flags() {
 
 /// Test: madvise with MADV_NORMAL
 fn test_madvise_normal() {
-    let ptr = sys_mmap(
+    let mut vm = Space::new();
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1263,27 +1263,28 @@ fn test_madvise_normal() {
     }
 
     // First set to RANDOM, then back to NORMAL
-    let ret = sys_madvise(ptr as u64, 4096, MADV_RANDOM);
+    let ret = vm.madvise(ptr as u64, 4096, MADV_RANDOM);
     if ret != 0 {
         fail_num(b"MADVISE_NORMAL:FAIL madvise RANDOM errno=", -ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    let ret = sys_madvise(ptr as u64, 4096, MADV_NORMAL);
+    let ret = vm.madvise(ptr as u64, 4096, MADV_NORMAL);
     if ret != 0 {
         fail_num(b"MADVISE_NORMAL:FAIL madvise NORMAL errno=", -ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MADVISE_NORMAL");
 }
 
 /// Test: madvise with MADV_DONTNEED zaps pages
 fn test_madvise_dontneed() {
-    let ptr = sys_mmap(
+    let mut vm = Space::new();
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1298,33 +1299,32 @@ fn test_madvise_dontneed() {
     }
 
     // Write something
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u32, 0xDEADBEEF);
-    }
+    vm.put::<u32>(ptr as u64, 0xDEADBEEF);
 
     // MADV_DONTNEED - should zap the pages
-    let ret = sys_madvise(ptr as u64, 4096, MADV_DONTNEED);
+    let ret = vm.madvise(ptr as u64, 4096, MADV_DONTNEED);
     if ret != 0 {
         fail_num(b"MADVISE_DONTNEED:FAIL madvise errno=", -ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
     // Re-read - page should be zeroed (new anonymous page)
-    let val = unsafe { core::ptr::read_volatile(ptr as *const u32) };
+    let val = vm.get::<u32>(ptr as u64);
     if val != 0 {
         fail_num(b"MADVISE_DONTNEED:FAIL expected 0 got ", val as i64);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MADVISE_DONTNEED");
 }
 
 /// Test: madvise with MADV_WILLNEED prefaults pages
 fn test_madvise_willneed() {
-    let ptr = sys_mmap(
+    let mut vm = Space::new();
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1339,29 +1339,30 @@ fn test_madvise_willneed() {
     }
 
     // MADV_WILLNEED - should prefault pages
-    let ret = sys_madvise(ptr as u64, 4096, MADV_WILLNEED);
+    let ret = vm.madvise(ptr as u64, 4096, MADV_WILLNEED);
     if ret != 0 {
         fail_num(b"MADVISE_WILLNEED:FAIL madvise errno=", -ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
     // Should be able to read (page prefaulted)
-    let val = unsafe { core::ptr::read_volatile(ptr as *const u32) };
+    let val = vm.get::<u32>(ptr as u64);
     // Anonymous pages are zeroed
     if val != 0 {
         fail_num(b"MADVISE_WILLNEED:FAIL expected 0 got ", val as i64);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MADVISE_WILLNEED");
 }
 
 /// Test: madvise with invalid advice returns EINVAL
 fn test_madvise_invalid() {
-    let ptr = sys_mmap(
+    let mut vm = Space::new();
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1376,15 +1377,15 @@ fn test_madvise_invalid() {
     }
 
     // Invalid advice (999 is not a valid MADV_* value)
-    let ret = sys_madvise(ptr as u64, 4096, 999);
+    let ret = vm.madvise(ptr as u64, 4096, 999);
     if ret != -22 {
         // EINVAL
         fail_num(b"MADVISE_EINVAL:FAIL expected -22 got ", ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MADVISE_EINVAL");
 }
 
@@ -1394,8 +1395,9 @@ fn test_madvise_invalid() {
 
 /// Test: mremap shrink - reduce mapping size
 fn test_mremap_shrink() {
+    let mut vm = Space::new();
     // Create a 2-page mapping
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         8192, // 2 pages
         PROT_READ | PROT_WRITE,
@@ -1410,16 +1412,14 @@ fn test_mremap_shrink() {
     }
 
     // Write to both pages to verify they're mapped
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u32, 0xAAAAAAAA);
-        core::ptr::write_volatile((ptr as u64 + 4096) as *mut u32, 0xBBBBBBBB);
-    }
+    vm.put::<u32>(ptr as u64, 0xAAAAAAAA);
+    vm.put::<u32>(ptr as u64 + 4096, 0xBBBBBBBB);
 
     // Shrink to 1 page
-    let new_ptr = sys_mremap(ptr as u64, 8192, 4096, 0, 0);
+    let new_ptr = vm.mremap(ptr as u64, 8192, 4096, 0, 0);
     if new_ptr < 0 {
         fail_num(b"MREMAP_SHRINK:FAIL mremap errno=", -new_ptr);
-        sys_munmap(ptr as u64, 8192);
+        vm.munmap(ptr as u64, 8192);
         return;
     }
 
@@ -1430,26 +1430,27 @@ fn test_mremap_shrink() {
         print(b" to ");
         print_num(new_ptr);
         println(b"");
-        sys_munmap(new_ptr as u64, 4096);
+        vm.munmap(new_ptr as u64, 4096);
         return;
     }
 
     // First page data should be preserved
-    let val = unsafe { core::ptr::read_volatile(new_ptr as *const u32) };
+    let val = vm.get::<u32>(new_ptr as u64);
     if val != 0xAAAAAAAA {
         fail_num(b"MREMAP_SHRINK:FAIL data mismatch got ", val as i64);
-        sys_munmap(new_ptr as u64, 4096);
+        vm.munmap(new_ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(new_ptr as u64, 4096);
+    vm.munmap(new_ptr as u64, 4096);
     pass(b"MREMAP_SHRINK");
 }
 
 /// Test: mremap expand in-place
 fn test_mremap_expand_inplace() {
+    let mut vm = Space::new();
     // Create a 1-page mapping
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1464,39 +1465,38 @@ fn test_mremap_expand_inplace() {
     }
 
     // Write test data
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u32, 0xDEADBEEF);
-    }
+    vm.put::<u32>(ptr as u64, 0xDEADBEEF);
 
     // Try to expand to 2 pages (may move if no room)
-    let new_ptr = sys_mremap(ptr as u64, 4096, 8192, MREMAP_MAYMOVE, 0);
+    let new_ptr = vm.mremap(ptr as u64, 4096, 8192, MREMAP_MAYMOVE, 0);
     if new_ptr < 0 {
         fail_num(b"MREMAP_EXPAND:FAIL mremap errno=", -new_ptr);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
     // Original data should be preserved
-    let val = unsafe { core::ptr::read_volatile(new_ptr as *const u32) };
+    let val = vm.get::<u32>(new_ptr as u64);
     if val != 0xDEADBEEF {
         fail_num(b"MREMAP_EXPAND:FAIL data mismatch got ", val as i64);
-        sys_munmap(new_ptr as u64, 8192);
+        vm.munmap(new_ptr as u64, 8192);
         return;
     }
 
     // Second page should be accessible (zeroed for anonymous)
-    let val2 = unsafe { core::ptr::read_volatile((new_ptr as u64 + 4096) as *const u32) };
+    let val2 = vm.get::<u32>(new_ptr as u64 + 4096);
     // Note: expanded page may or may not be zero depending on implementation
     let _ = val2; // Just verify it's accessible
 
-    sys_munmap(new_ptr as u64, 8192);
+    vm.munmap(new_ptr as u64, 8192);
     pass(b"MREMAP_EXPAND");
 }
 
 /// Test: mremap expand with forced move (MREMAP_MAYMOVE)
 fn test_mremap_expand_maymove() {
+    let mut vm = Space::new();
     // Create two adjacent mappings to force a collision
-    let ptr1 = sys_mmap(
+    let ptr1 = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1512,7 +1512,7 @@ fn test_mremap_expand_maymove() {
 
     // Try to create a second mapping right after the first
     // (this may or may not succeed depending on address layout)
-    let ptr2 = sys_mmap(
+    let ptr2 = vm.mmap(
         (ptr1 as u64 + 4096) as u64,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1522,35 +1522,33 @@ fn test_mremap_expand_maymove() {
     );
 
     // Write test data to first mapping
-    unsafe {
-        core::ptr::write_volatile(ptr1 as *mut u32, 0xCAFEBABE);
-    }
+    vm.put::<u32>(ptr1 as u64, 0xCAFEBABE);
 
     // Now try to expand first mapping - if ptr2 succeeded, this should move
-    let new_ptr = sys_mremap(ptr1 as u64, 4096, 8192, MREMAP_MAYMOVE, 0);
+    let new_ptr = vm.mremap(ptr1 as u64, 4096, 8192, MREMAP_MAYMOVE, 0);
     if new_ptr < 0 {
         fail_num(b"MREMAP_MAYMOVE:FAIL mremap errno=", -new_ptr);
-        sys_munmap(ptr1 as u64, 4096);
+        vm.munmap(ptr1 as u64, 4096);
         if ptr2 >= 0 {
-            sys_munmap(ptr2 as u64, 4096);
+            vm.munmap(ptr2 as u64, 4096);
         }
         return;
     }
 
     // Data should be preserved regardless of whether it moved
-    let val = unsafe { core::ptr::read_volatile(new_ptr as *const u32) };
+    let val = vm.get::<u32>(new_ptr as u64);
     if val != 0xCAFEBABE {
         fail_num(b"MREMAP_MAYMOVE:FAIL data mismatch got ", val as i64);
-        sys_munmap(new_ptr as u64, 8192);
+        vm.munmap(new_ptr as u64, 8192);
         if ptr2 >= 0 {
-            sys_munmap(ptr2 as u64, 4096);
+            vm.munmap(ptr2 as u64, 4096);
         }
         return;
     }
 
-    sys_munmap(new_ptr as u64, 8192);
+    vm.munmap(new_ptr as u64, 8192);
     if ptr2 >= 0 {
-        sys_munmap(ptr2 as u64, 4096);
+        vm.munmap(ptr2 as u64, 4096);
     }
     pass(b"MREMAP_MAYMOVE");
 }
@@ -1562,8 +1560,9 @@ fn test_mremap_expand_maymove() {
 
 /// Test: Adjacent anonymous mappings with same flags (triggers VMA merge)
 fn test_vma_merge_adjacent_anonymous() {
+    let mut vm = Space::new();
     // First, allocate a page to get a base address
-    let ptr1 = sys_mmap(
+    let ptr1 = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1580,7 +1579,7 @@ fn test_vma_merge_adjacent_anonymous() {
     // Try to allocate adjacent page using MAP_FIXED_NOREPLACE
     // If it collides, use the hint address mechanism instead
     let adjacent_addr = ptr1 as u64 + 4096;
-    let ptr2 = sys_mmap(
+    let ptr2 = vm.mmap(
         adjacent_addr,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1591,20 +1590,18 @@ fn test_vma_merge_adjacent_anonymous() {
 
     if ptr2 < 0 {
         // Adjacent address not available, skip test
-        sys_munmap(ptr1 as u64, 4096);
+        vm.munmap(ptr1 as u64, 4096);
         println(b"VMA_MERGE_ADJACENT:SKIP (no adjacent space)");
         return;
     }
 
     // Write to both pages
-    unsafe {
-        core::ptr::write_volatile(ptr1 as *mut u32, 0x11111111);
-        core::ptr::write_volatile(ptr2 as *mut u32, 0x22222222);
-    }
+    vm.put::<u32>(ptr1 as u64, 0x11111111);
+    vm.put::<u32>(ptr2 as u64, 0x22222222);
 
     // Read back - if VMA merge worked, pages should still be accessible
-    let val1 = unsafe { core::ptr::read_volatile(ptr1 as *const u32) };
-    let val2 = unsafe { core::ptr::read_volatile(ptr2 as *const u32) };
+    let val1 = vm.get::<u32>(ptr1 as u64);
+    let val2 = vm.get::<u32>(ptr2 as u64);
 
     if val1 != 0x11111111 || val2 != 0x22222222 {
         print(b"VMA_MERGE_ADJACENT:FAIL val1=");
@@ -1612,19 +1609,20 @@ fn test_vma_merge_adjacent_anonymous() {
         print(b" val2=");
         print_num(val2 as i64);
         println(b"");
-        sys_munmap(ptr1 as u64, 8192);
+        vm.munmap(ptr1 as u64, 8192);
         return;
     }
 
     // Unmap both (may be merged into single VMA internally)
-    sys_munmap(ptr1 as u64, 8192);
+    vm.munmap(ptr1 as u64, 8192);
     pass(b"VMA_MERGE_ADJACENT");
 }
 
 /// Test: VMAs with different protection don't merge (verify isolation)
 fn test_vma_no_merge_different_prot() {
+    let mut vm = Space::new();
     // Allocate RW page
-    let ptr1 = sys_mmap(
+    let ptr1 = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1640,7 +1638,7 @@ fn test_vma_no_merge_different_prot() {
 
     // Try to allocate adjacent RO page
     let adjacent_addr = ptr1 as u64 + 4096;
-    let ptr2 = sys_mmap(
+    let ptr2 = vm.mmap(
         adjacent_addr,
         4096,
         PROT_READ, // Different protection - read-only
@@ -1650,39 +1648,38 @@ fn test_vma_no_merge_different_prot() {
     );
 
     if ptr2 < 0 {
-        sys_munmap(ptr1 as u64, 4096);
+        vm.munmap(ptr1 as u64, 4096);
         println(b"VMA_NO_MERGE_PROT:SKIP (no adjacent space)");
         return;
     }
 
     // Write to RW page
-    unsafe {
-        core::ptr::write_volatile(ptr1 as *mut u32, 0xAAAAAAAA);
-    }
+    vm.put::<u32>(ptr1 as u64, 0xAAAAAAAA);
 
     // Read from both (RO page should be readable)
-    let val1 = unsafe { core::ptr::read_volatile(ptr1 as *const u32) };
-    let val2 = unsafe { core::ptr::read_volatile(ptr2 as *const u32) };
+    let val1 = vm.get::<u32>(ptr1 as u64);
+    let val2 = vm.get::<u32>(ptr2 as u64);
 
     if val1 != 0xAAAAAAAA {
         fail_num(b"VMA_NO_MERGE_PROT:FAIL val1=", val1 as i64);
-        sys_munmap(ptr1 as u64, 4096);
-        sys_munmap(ptr2 as u64, 4096);
+        vm.munmap(ptr1 as u64, 4096);
+        vm.munmap(ptr2 as u64, 4096);
         return;
     }
 
     // val2 should be 0 (anonymous zeroed page)
     let _ = val2;
 
-    sys_munmap(ptr1 as u64, 4096);
-    sys_munmap(ptr2 as u64, 4096);
+    vm.munmap(ptr1 as u64, 4096);
+    vm.munmap(ptr2 as u64, 4096);
     pass(b"VMA_NO_MERGE_PROT");
 }
 
 /// Test: mprotect followed by merge opportunity
 fn test_vma_merge_after_mprotect() {
+    let mut vm = Space::new();
     // Create two adjacent RW pages
-    let ptr1 = sys_mmap(
+    let ptr1 = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1697,7 +1694,7 @@ fn test_vma_merge_after_mprotect() {
     }
 
     let adjacent_addr = ptr1 as u64 + 4096;
-    let ptr2 = sys_mmap(
+    let ptr2 = vm.mmap(
         adjacent_addr,
         4096,
         PROT_READ, // Start with different prot
@@ -1707,32 +1704,28 @@ fn test_vma_merge_after_mprotect() {
     );
 
     if ptr2 < 0 {
-        sys_munmap(ptr1 as u64, 4096);
+        vm.munmap(ptr1 as u64, 4096);
         println(b"VMA_MERGE_MPROTECT:SKIP (no adjacent space)");
         return;
     }
 
     // Write to first page
-    unsafe {
-        core::ptr::write_volatile(ptr1 as *mut u32, 0xDEADC0DE);
-    }
+    vm.put::<u32>(ptr1 as u64, 0xDEADC0DE);
 
     // Now mprotect second page to RW (same as first) - may trigger merge
-    let ret = sys_mprotect(ptr2 as u64, 4096, PROT_READ | PROT_WRITE);
+    let ret = vm.mprotect(ptr2 as u64, 4096, PROT_READ | PROT_WRITE);
     if ret != 0 {
         fail_num(b"VMA_MERGE_MPROTECT:FAIL mprotect errno=", -ret);
-        sys_munmap(ptr1 as u64, 4096);
-        sys_munmap(ptr2 as u64, 4096);
+        vm.munmap(ptr1 as u64, 4096);
+        vm.munmap(ptr2 as u64, 4096);
         return;
     }
 
     // Both pages should now be writable
-    unsafe {
-        core::ptr::write_volatile(ptr2 as *mut u32, 0xBEEFCAFE);
-    }
+    vm.put::<u32>(ptr2 as u64, 0xBEEFCAFE);
 
-    let val1 = unsafe { core::ptr::read_volatile(ptr1 as *const u32) };
-    let val2 = unsafe { core::ptr::read_volatile(ptr2 as *const u32) };
+    let val1 = vm.get::<u32>(ptr1 as u64);
+    let val2 = vm.get::<u32>(ptr2 as u64);
 
     if val1 != 0xDEADC0DE || val2 != 0xBEEFCAFE {
         print(b"VMA_MERGE_MPROTECT:FAIL val1=");
@@ -1740,21 +1733,22 @@ fn test_vma_merge_after_mprotect() {
         print(b" val2=");
         print_num(val2 as i64);
         println(b"");
-        sys_munmap(ptr1 as u64, 8192);
+        vm.munmap(ptr1 as u64, 8192);
         return;
     }
 
-    sys_munmap(ptr1 as u64, 8192);
+    vm.munmap(ptr1 as u64, 8192);
     pass(b"VMA_MERGE_MPROTECT");
 }
 
 /// Test: Multiple consecutive mappings (stress test for merge cascade)
 fn test_vma_merge_multiple() {
+    let mut vm = Space::new();
     const NUM_PAGES: u64 = 4;
     let size = NUM_PAGES * 4096;
 
     // Allocate first page to get base
-    let base = sys_mmap(
+    let base = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1772,7 +1766,7 @@ fn test_vma_merge_multiple() {
     let mut success = true;
     for i in 1..NUM_PAGES {
         let addr = base as u64 + i * 4096;
-        let ptr = sys_mmap(
+        let ptr = vm.mmap(
             addr,
             4096,
             PROT_READ | PROT_WRITE,
@@ -1782,7 +1776,7 @@ fn test_vma_merge_multiple() {
         );
         if ptr < 0 {
             // Couldn't allocate consecutive page
-            sys_munmap(base as u64, i * 4096);
+            vm.munmap(base as u64, i * 4096);
             println(b"VMA_MERGE_MULTI:SKIP (no consecutive space)");
             return;
         }
@@ -1791,16 +1785,14 @@ fn test_vma_merge_multiple() {
     // Write pattern to all pages
     for i in 0..NUM_PAGES {
         let addr = base as u64 + i * 4096;
-        unsafe {
-            core::ptr::write_volatile(addr as *mut u32, 0x11111111 * (i + 1) as u32);
-        }
+        vm.put::<u32>(addr, 0x11111111 * (i + 1) as u32);
     }
 
     // Verify all pages
     for i in 0..NUM_PAGES {
         let addr = base as u64 + i * 4096;
         let expected = 0x11111111 * (i + 1) as u32;
-        let val = unsafe { core::ptr::read_volatile(addr as *const u32) };
+        let val = vm.get::<u32>(addr);
         if val != expected {
             print(b"VMA_MERGE_MULTI:FAIL page ");
             print_num(i as i64);
@@ -1814,7 +1806,7 @@ fn test_vma_merge_multiple() {
         }
     }
 
-    sys_munmap(base as u64, size);
+    vm.munmap(base as u64, size);
 
     if success {
         pass(b"VMA_MERGE_MULTI");
@@ -1823,7 +1815,8 @@ fn test_vma_merge_multiple() {
 
 /// Test: mremap with invalid parameters returns EINVAL
 fn test_mremap_einval() {
-    let ptr = sys_mmap(
+    let mut vm = Space::new();
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1838,36 +1831,36 @@ fn test_mremap_einval() {
     }
 
     // new_len = 0 should fail
-    let ret = sys_mremap(ptr as u64, 4096, 0, 0, 0);
+    let ret = vm.mremap(ptr as u64, 4096, 0, 0, 0);
     if ret != -22 {
         // EINVAL
         fail_num(b"MREMAP_EINVAL:FAIL new_len=0 expected -22 got ", ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
     // MREMAP_FIXED without MREMAP_MAYMOVE should fail
-    let ret = sys_mremap(ptr as u64, 4096, 4096, MREMAP_FIXED, 0x100000);
+    let ret = vm.mremap(ptr as u64, 4096, 4096, MREMAP_FIXED, 0x100000);
     if ret != -22 {
         // EINVAL
         fail_num(
             b"MREMAP_EINVAL:FAIL FIXED w/o MAYMOVE expected -22 got ",
             ret,
         );
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
     // unaligned old_addr should fail
-    let ret = sys_mremap(ptr as u64 + 1, 4096, 4096, 0, 0);
+    let ret = vm.mremap(ptr as u64 + 1, 4096, 4096, 0, 0);
     if ret != -22 {
         // EINVAL
         fail_num(b"MREMAP_EINVAL:FAIL unaligned expected -22 got ", ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MREMAP_EINVAL");
 }
 
@@ -1877,8 +1870,9 @@ fn test_mremap_einval() {
 
 /// Test: mincore reports resident pages correctly
 fn test_mincore_basic() {
+    let mut vm = Space::new();
     // Map one page of anonymous memory
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1893,9 +1887,7 @@ fn test_mincore_basic() {
     }
 
     // Touch the page to make it resident
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u32, 0xDEADBEEF);
-    }
+    vm.put::<u32>(ptr as u64, 0xDEADBEEF);
 
     // Call mincore to check residency
     let mut vec: [u8; 1] = [0];
@@ -1903,7 +1895,7 @@ fn test_mincore_basic() {
 
     if ret != 0 {
         fail_num(b"MINCORE_BASIC:FAIL mincore errno=", -ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
@@ -1913,18 +1905,19 @@ fn test_mincore_basic() {
             b"MINCORE_BASIC:FAIL page not reported as resident, vec=",
             vec[0] as i64,
         );
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MINCORE_BASIC");
 }
 
 /// Test: mincore returns EINVAL for unaligned address
 fn test_mincore_invalid_addr() {
+    let mut vm = Space::new();
     // Map one page
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -1945,11 +1938,11 @@ fn test_mincore_invalid_addr() {
     if ret != -22 {
         // EINVAL
         fail_num(b"MINCORE_INVALID:FAIL expected -22 got ", ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MINCORE_INVALID");
 }
 
@@ -1959,9 +1952,10 @@ fn test_mincore_invalid_addr() {
 
 /// Test: mprotect on partial VMA range triggers VMA splitting
 fn test_mprotect_partial_vma() {
+    let mut vm = Space::new();
     // Map 3 pages as a single VMA
     let size: u64 = 3 * 4096;
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         size,
         PROT_READ | PROT_WRITE,
@@ -1976,11 +1970,9 @@ fn test_mprotect_partial_vma() {
     }
 
     // Write to all 3 pages to make sure they're accessible
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u8, 1);
-        core::ptr::write_volatile((ptr as u64 + 4096) as *mut u8, 2);
-        core::ptr::write_volatile((ptr as u64 + 8192) as *mut u8, 3);
-    }
+    vm.put::<u8>(ptr as u64, 1);
+    vm.put::<u8>(ptr as u64 + 4096, 2);
+    vm.put::<u8>(ptr as u64 + 8192, 3);
 
     // mprotect only the middle page to read-only
     // This should split the VMA into 3 parts:
@@ -1988,23 +1980,21 @@ fn test_mprotect_partial_vma() {
     // [ptr+4096, ptr+8192) = R
     // [ptr+8192, ptr+12288) = RW
     let middle = ptr as u64 + 4096;
-    let ret = sys_mprotect(middle, 4096, PROT_READ);
+    let ret = vm.mprotect(middle, 4096, PROT_READ);
     if ret != 0 {
         fail_num(b"MPROTECT_PARTIAL:FAIL mprotect errno=", -ret);
-        sys_munmap(ptr as u64, size);
+        vm.munmap(ptr as u64, size);
         return;
     }
 
     // Verify we can still write to first and third pages
-    unsafe {
-        core::ptr::write_volatile(ptr as *mut u8, 10);
-        core::ptr::write_volatile((ptr as u64 + 8192) as *mut u8, 30);
-    }
+    vm.put::<u8>(ptr as u64, 10);
+    vm.put::<u8>(ptr as u64 + 8192, 30);
 
     // Verify reads work on all pages
-    let v1 = unsafe { core::ptr::read_volatile(ptr as *const u8) };
-    let v2 = unsafe { core::ptr::read_volatile((ptr as u64 + 4096) as *const u8) };
-    let v3 = unsafe { core::ptr::read_volatile((ptr as u64 + 8192) as *const u8) };
+    let v1 = vm.get::<u8>(ptr as u64);
+    let v2 = vm.get::<u8>(ptr as u64 + 4096);
+    let v3 = vm.get::<u8>(ptr as u64 + 8192);
 
     if v1 != 10 || v2 != 2 || v3 != 30 {
         print(b"MPROTECT_PARTIAL:FAIL read mismatch ");
@@ -2014,14 +2004,14 @@ fn test_mprotect_partial_vma() {
         print(b" ");
         print_num(v3 as i64);
         println(b"");
-        sys_munmap(ptr as u64, size);
+        vm.munmap(ptr as u64, size);
         return;
     }
 
     // Note: We can't easily test that writing to middle page fails
     // without handling SIGSEGV, so we just verify the API works
 
-    sys_munmap(ptr as u64, size);
+    vm.munmap(ptr as u64, size);
     pass(b"MPROTECT_PARTIAL");
 }
 
@@ -2031,7 +2021,8 @@ fn test_mprotect_partial_vma() {
 
 /// Test: MADV_COLD hint (no-op, just verify it returns 0)
 fn test_madvise_cold() {
-    let ptr = sys_mmap(
+    let mut vm = Space::new();
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -2045,19 +2036,20 @@ fn test_madvise_cold() {
         return;
     }
 
-    let ret = sys_madvise(ptr as u64, 4096, MADV_COLD);
+    let ret = vm.madvise(ptr as u64, 4096, MADV_COLD);
     if ret == 0 {
         pass(b"MADVISE_COLD");
     } else {
         fail_num(b"MADVISE_COLD:FAIL expected 0, got ", ret);
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
 }
 
 /// Test: MADV_PAGEOUT hint (no-op, just verify it returns 0)
 fn test_madvise_pageout() {
-    let ptr = sys_mmap(
+    let mut vm = Space::new();
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -2071,19 +2063,20 @@ fn test_madvise_pageout() {
         return;
     }
 
-    let ret = sys_madvise(ptr as u64, 4096, MADV_PAGEOUT);
+    let ret = vm.madvise(ptr as u64, 4096, MADV_PAGEOUT);
     if ret == 0 {
         pass(b"MADVISE_PAGEOUT");
     } else {
         fail_num(b"MADVISE_PAGEOUT:FAIL expected 0, got ", ret);
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
 }
 
 /// Test: MADV_WIPEONFORK / MADV_KEEPONFORK
 fn test_madvise_wipeonfork() {
-    let ptr = sys_mmap(
+    let mut vm = Space::new();
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -2098,28 +2091,28 @@ fn test_madvise_wipeonfork() {
     }
 
     // Set WIPEONFORK
-    let ret = sys_madvise(ptr as u64, 4096, MADV_WIPEONFORK);
+    let ret = vm.madvise(ptr as u64, 4096, MADV_WIPEONFORK);
     if ret != 0 {
         fail_num(b"MADVISE_WIPEONFORK:FAIL WIPEONFORK returned ", ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
     // Clear with KEEPONFORK
-    let ret = sys_madvise(ptr as u64, 4096, MADV_KEEPONFORK);
+    let ret = vm.madvise(ptr as u64, 4096, MADV_KEEPONFORK);
     if ret != 0 {
         fail_num(b"MADVISE_WIPEONFORK:FAIL KEEPONFORK returned ", ret);
-        sys_munmap(ptr as u64, 4096);
+        vm.munmap(ptr as u64, 4096);
         return;
     }
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
     pass(b"MADVISE_WIPEONFORK");
 }
 
 /// Map `pages` untouched anonymous pages; returns 0 on failure
-fn mmap_untouched(pages: u64) -> u64 {
-    let p = sys_mmap(
+fn mmap_untouched(vm: &mut Space, pages: u64) -> u64 {
+    let p = vm.mmap(
         0,
         pages * 4096,
         PROT_READ | PROT_WRITE,
@@ -2133,7 +2126,8 @@ fn mmap_untouched(pages: u64) -> u64 {
 /// Test: kernel writes into never-touched anonymous pages must demand-fault
 /// them in (Linux: do_user_addr_fault for kernel-mode faults), not panic
 fn test_uaccess_demand_fault() {
-    let base = mmap_untouched(4);
+    let mut vm = Space::new();
+    let base = mmap_untouched(&mut vm, 4);
     if base == 0 {
         println(b"UACCESS_DEMAND_FAULT:FAIL mmap");
         return;
@@ -2168,17 +2162,18 @@ fn test_uaccess_demand_fault() {
         print_num(r2);
         println(b"");
     }
-    sys_munmap(base, 4 * 4096);
+    vm.munmap(base, 4 * 4096);
 }
 
 /// Test: kernel access to an unmapped user address returns EFAULT, no panic
 fn test_uaccess_efault() {
-    let base = mmap_untouched(1);
+    let mut vm = Space::new();
+    let base = mmap_untouched(&mut vm, 1);
     if base == 0 {
         println(b"UACCESS_EFAULT:FAIL mmap");
         return;
     }
-    sys_munmap(base, 4096);
+    vm.munmap(base, 4096);
     let fd = sys_open(c"/test.txt", 0, 0);
     if fd < 0 {
         println(b"UACCESS_EFAULT:FAIL open");
@@ -2203,7 +2198,8 @@ fn test_uaccess_efault() {
 /// Test: a kernel write into a COW-shared page in the child must not leak
 /// into the parent's copy (x86 needs CR0.WP for kernel writes to fault)
 fn test_uaccess_cow_child() {
-    let base = mmap_untouched(1);
+    let mut vm = Space::new();
+    let base = mmap_untouched(&mut vm, 1);
     if base == 0 {
         println(b"UACCESS_COW:FAIL mmap");
         return;
@@ -2230,13 +2226,14 @@ fn test_uaccess_cow_child() {
         print_num(parent_ok as i64);
         println(b"");
     }
-    sys_munmap(base, 4096);
+    vm.munmap(base, 4096);
 }
 
 /// Files without mmap (Linux do_mmap: no f_op->mmap, ENODEV; procfs
 /// proc_dir_entry files: pde_mmap, EIO). A procfs mapping would fault
 /// in through readers that take the mmap_lock the fault holds.
 fn test_mmap_nodev() {
+    let mut vm = Space::new();
     let files: [(&CStr, u32, i64); 4] = [
         (c"/proc/self/maps", 0, -19),
         (c"/proc/sys/vm/min_free_kbytes", 0, -19),
@@ -2246,7 +2243,7 @@ fn test_mmap_nodev() {
     let mut bad = 0;
     for (path, flags, want) in files {
         let fd = sys_open(path, flags, 0);
-        let r = sys_mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd as i32, 0);
+        let r = vm.mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd as i32, 0);
         sys_close(fd as u64);
         if r != want {
             print(b"MMAP_NODEV: ");
@@ -2259,7 +2256,7 @@ fn test_mmap_nodev() {
     }
     let mut p = [0i32; 2];
     sys_pipe2(&mut p, 0);
-    let r = sys_mmap(0, 4096, PROT_READ, MAP_PRIVATE, p[0], 0);
+    let r = vm.mmap(0, 4096, PROT_READ, MAP_PRIVATE, p[0], 0);
     sys_close(p[0] as u64);
     sys_close(p[1] as u64);
     if r != -19 {
@@ -2278,6 +2275,7 @@ fn test_mmap_nodev() {
 /// A file mapping past the largest file offset is EOVERFLOW (Linux
 /// file_mmap_ok; do_mmap checks the page offset does not wrap)
 fn test_mmap_offset_overflow() {
+    let mut vm = Space::new();
     const EOVERFLOW: i64 = -75;
     let fd = sys_open(c"/tmp_mmap_ovf", 0o100 | 2, 0o600) as i32; // O_CREAT|O_RDWR
     let mut step = 0;
@@ -2288,11 +2286,11 @@ fn test_mmap_offset_overflow() {
             .into_iter()
             .enumerate()
         {
-            let r = sys_mmap(0, 8192, 1, 2, fd, off); // PROT_READ, MAP_PRIVATE
+            let r = vm.mmap(0, 8192, 1, 2, fd, off); // PROT_READ, MAP_PRIVATE
             if r != EOVERFLOW {
                 step = 2 + i as i64;
                 if r > 0 {
-                    sys_munmap(r as u64, 8192);
+                    vm.munmap(r as u64, 8192);
                 }
                 break;
             }

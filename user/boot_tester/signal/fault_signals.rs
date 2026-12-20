@@ -31,10 +31,12 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
+use hk_syscall::Space;
+use hk_syscall::load;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, PROT_NONE, PROT_READ, PTRACE_CONT, PTRACE_TRACEME, SA_RESTORER,
-    SA_SIGINFO, SIG_BLOCK, SIG_IGN, SIGILL, SIGSEGV, SIGTRAP, sys_exit, sys_fork, sys_mmap,
-    sys_munmap, sys_rt_sigaction, sys_rt_sigprocmask, sys_wait4,
+    SA_SIGINFO, SIG_BLOCK, SIG_IGN, SIGILL, SIGSEGV, SIGTRAP, sys_exit, sys_fork, sys_rt_sigaction,
+    sys_rt_sigprocmask, sys_wait4,
 };
 
 const SEGV_MAPERR: i32 = 1;
@@ -355,8 +357,9 @@ fn segv_traced() -> u64 {
 }
 
 fn unmapped_page() -> u64 {
-    let a = sys_mmap(0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    sys_munmap(a as u64, 4096);
+    let mut vm = Space::new();
+    let a = vm.mmap(0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    vm.munmap(a as u64, 4096);
     a as u64
 }
 
@@ -380,18 +383,19 @@ fn segv_maperr() -> u64 {
 }
 
 fn segv_accerr() -> u64 {
+    let mut vm = Space::new();
     if !install(SIGSEGV) {
         return 9;
     }
-    let page = sys_mmap(0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as u64;
+    let page = vm.mmap(0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as u64;
     let addr = page + 0x100;
     // Populate it first: the store then hits a present read-only page
-    unsafe { core::ptr::read_volatile(addr as *const u64) };
+    vm.get::<u64>(addr);
     #[cfg(target_arch = "x86_64")]
     let a = run_fault!("mov qword ptr [rdi], rdx", addr);
     #[cfg(target_arch = "aarch64")]
     let a = run_fault!("str x10, [x0]", addr);
-    sys_munmap(page, 4096);
+    vm.munmap(page, 4096);
     verify(
         b"FAULT_SEGV_ACCERR",
         &a,
@@ -403,16 +407,17 @@ fn segv_accerr() -> u64 {
 }
 
 fn segv_prot_none() -> u64 {
+    let mut vm = Space::new();
     if !install(SIGSEGV) {
         return 9;
     }
-    let page = sys_mmap(0, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as u64;
+    let page = vm.mmap(0, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as u64;
     let addr = page + 0x40;
     #[cfg(target_arch = "x86_64")]
     let a = run_fault!("mov rax, [rdi]", addr);
     #[cfg(target_arch = "aarch64")]
     let a = run_fault!("ldr x12, [x0]", addr);
-    sys_munmap(page, 4096);
+    vm.munmap(page, 4096);
     verify(
         b"FAULT_PROT_NONE",
         &a,
@@ -502,7 +507,7 @@ fn expect_killed(name: &[u8], prep: fn() -> bool) {
             sys_exit(9);
         }
         let addr = unmapped_page();
-        unsafe { core::ptr::read_volatile(addr as *const u64) };
+        load(addr);
         sys_exit(0);
     }
     if pid < 0 {

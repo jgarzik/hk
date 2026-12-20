@@ -13,6 +13,7 @@ use crate::helpers::{
     BlkDev, dev_major, dev_minor, find_blkdev, linux_at_least, print, print_num, println, read_file,
 };
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     BLKBSZGET, BLKBSZSET, BLKGETSIZE, BLKGETSIZE64, BLKPBSZGET, BLKROGET, BLKRRPART, BLKSSZGET, In,
     Ioctl, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, Out, Stat, sys_close, sys_fstat,
@@ -99,18 +100,19 @@ pub fn run_tests() {
 /// MAP_SHARED mapping of the node see one copy; the last close writes
 /// it to the disk (a new open reads it back from there)
 fn cache(p3: &BlkDev) {
-    use hk_syscall::{MAP_SHARED, PROT_READ, PROT_WRITE, sys_mmap, sys_munmap};
+    let mut vm = Space::new();
+    use hk_syscall::{MAP_SHARED, PROT_READ, PROT_WRITE};
     const OFF: u64 = 8 << 20;
     let a = open_dev(p3, O_RDWR);
     let b = open_dev(p3, O_RDWR);
     let w = sys_pwrite64(a, b"coherent", OFF as i64);
-    let p = sys_mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, b, OFF);
+    let p = vm.mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, b, OFF);
     let mut ok = w == 8 && p > 0;
     if p > 0 {
         let m = unsafe { core::slice::from_raw_parts_mut(p as *mut u8, 4096) };
         ok &= &m[..8] == b"coherent";
         m[100..104].copy_from_slice(b"mmap");
-        sys_munmap(p as u64, 4096);
+        vm.munmap(p as u64, 4096);
     }
     let mut got = [0u8; 4];
     sys_pread64(a, &mut got, OFF as i64 + 100);
@@ -236,22 +238,22 @@ fn ioctls(p3: &BlkDev) {
 /// the mapping tracks dirty pages; the first write faults and dirties
 /// it): /proc/meminfo Dirty stays put over 4 MiB of reads
 fn mmap_clean(p3: &BlkDev) {
+    let mut vm = Space::new();
     use crate::helpers::proc_kb;
-    use hk_syscall::{MAP_SHARED, PROT_READ, PROT_WRITE, sys_mmap, sys_munmap};
+    use hk_syscall::{MAP_SHARED, PROT_READ, PROT_WRITE};
     const LEN: u64 = 4 * MIB;
     let fd = open_dev(p3, O_RDWR);
-    let p = sys_mmap(0, LEN, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    let p = vm.mmap(0, LEN, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     let before = proc_kb(c"/proc/meminfo", b"Dirty:");
     let mut sum = 0u32;
     if p > 0 {
         for off in (0..LEN).step_by(4096) {
-            // SAFETY: inside the mapping
-            sum += u32::from(unsafe { core::ptr::read_volatile((p as u64 + off) as *const u8) });
+            sum += u32::from(vm.get::<u8>(p as u64 + off));
         }
     }
     let after = proc_kb(c"/proc/meminfo", b"Dirty:");
     if p > 0 {
-        sys_munmap(p as u64, LEN);
+        vm.munmap(p as u64, LEN);
     }
     sys_close(fd as u64);
     let grew = after - before;
@@ -715,6 +717,7 @@ fn drop_caches() {
 /// activation): swapon checks its header against the file (last_page
 /// 0 and an area past the file are EINVAL); one that fits works
 fn vfat_swapfile() {
+    let mut vm = Space::new();
     use hk_syscall::sys_ftruncate;
     let path = c"/mnt/vd1/SWAP.BIN";
     let mut got = [0i64; 3];
@@ -732,7 +735,7 @@ fn vfat_swapfile() {
         sys_close(fd as u64);
         // A shared writable mapping made before swapon
         let rw = sys_open(path, O_RDWR, 0) as i32;
-        let early = hk_syscall::sys_mmap(
+        let early = vm.mmap(
             0,
             4096,
             hk_syscall::PROT_READ | hk_syscall::PROT_WRITE,
@@ -740,7 +743,7 @@ fn vfat_swapfile() {
             rw,
             4096,
         );
-        let early_ro = hk_syscall::sys_mmap(
+        let early_ro = vm.mmap(
             0,
             4096,
             hk_syscall::PROT_READ,
@@ -750,11 +753,11 @@ fn vfat_swapfile() {
         );
         got[i] = if ok { sys_swapon(path, 0) } else { -1000 };
         if got[i] == 0 {
-            map = swapfile_map(rw, early, early_ro);
+            map = swapfile_map(&mut vm, rw, early, early_ro);
         }
         for m in [early, early_ro] {
             if m > 0 {
-                hk_syscall::sys_munmap(m as u64, 4096);
+                vm.munmap(m as u64, 4096);
             }
         }
         sys_close(rw as u64);
@@ -799,13 +802,13 @@ fn vfat_swapfile() {
 
 /// How a child writing a byte at `p` (after reading it first with
 /// `read_first`) ends: 0x100 + signal, or its exit status
-fn writer_ends(p: i64, read_first: bool) -> i64 {
+fn writer_ends(vm: &Space, p: i64, read_first: bool) -> i64 {
     let pid = hk_syscall::sys_fork();
     if pid == 0 {
         if read_first {
-            unsafe { core::ptr::read_volatile(p as *const u8) };
+            vm.get::<u8>(p as u64);
         }
-        unsafe { core::ptr::write_volatile(p as *mut u8, 1) };
+        vm.put::<u8>(p as u64, 1);
         hk_syscall::sys_exit(0);
     }
     let mut st = 0i32;
@@ -823,11 +826,11 @@ fn writer_ends(p: i64, read_first: bool) -> i64 {
 /// `early` ends (0x100 + signal), mprotect of `early_ro` writable,
 /// mmap shared writable through a write-only descriptor (the swap file
 /// is checked before readability, Linux do_mmap: ETXTBSY)]
-fn swapfile_map(rw: i32, early: i64, early_ro: i64) -> [i64; 5] {
+fn swapfile_map(vm: &mut Space, rw: i32, early: i64, early_ro: i64) -> [i64; 5] {
     use hk_syscall::{MAP_SHARED, PROT_READ, PROT_WRITE};
-    let m = hk_syscall::sys_mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, rw, 0);
+    let m = vm.mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, rw, 0);
     if m > 0 {
-        hk_syscall::sys_munmap(m as u64, 4096);
+        vm.munmap(m as u64, 4096);
     }
     let src = sys_open(c"/mnt/vd1/CFR.SRC", O_RDWR | O_CREAT, 0o600) as i32;
     sys_pwrite64(src, b"y", 0);
@@ -839,12 +842,12 @@ fn swapfile_map(rw: i32, early: i64, early_ro: i64) -> [i64; 5] {
     if early > 0 {
         // A plain write, then a write after a read (the read maps the
         // page read-only; the write-protect fault must refuse it too)
-        let w = writer_ends(early, false);
-        let rw = writer_ends(early, true);
+        let w = writer_ends(vm, early, false);
+        let rw = writer_ends(vm, early, true);
         child = if w == rw { w } else { w * 1000 + rw };
     }
     let mp = if early_ro > 0 {
-        hk_syscall::sys_mprotect(
+        vm.mprotect(
             early_ro as u64,
             4096,
             hk_syscall::PROT_READ | hk_syscall::PROT_WRITE,
@@ -853,9 +856,9 @@ fn swapfile_map(rw: i32, early: i64, early_ro: i64) -> [i64; 5] {
         -1000
     };
     let wo = sys_open(c"/mnt/vd1/SWAP.BIN", O_WRONLY, 0) as i32;
-    let mw = hk_syscall::sys_mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, wo, 0);
+    let mw = vm.mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, wo, 0);
     if mw > 0 {
-        hk_syscall::sys_munmap(mw as u64, 4096);
+        vm.munmap(mw as u64, 4096);
     }
     sys_close(wo as u64);
     [
@@ -870,12 +873,13 @@ fn swapfile_map(rw: i32, early: i64, early_ro: i64) -> [i64; 5] {
 /// A shared mapping of a vfat file is its page cache (Linux
 /// fat_file_mmap): read() sees a write through it, and it sees write()
 fn vfat_mmap_write() {
-    use hk_syscall::{MAP_SHARED, PROT_READ, PROT_WRITE, sys_ftruncate, sys_mmap, sys_munmap};
+    let mut vm = Space::new();
+    use hk_syscall::{MAP_SHARED, PROT_READ, PROT_WRITE, sys_ftruncate};
     let fd = sys_open(c"/mnt/vd1/M.TXT", O_RDWR | O_CREAT, 0o644) as i32;
     let page = [b'w'; 4096];
     let w = sys_pwrite64(fd, &page, 0);
     let t = sys_ftruncate(fd, 8192);
-    let m = sys_mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    let m = vm.mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     let mut ok = fd >= 0 && w == 4096 && t == 0 && m > 0;
     if m > 0 {
         let v = unsafe { core::slice::from_raw_parts_mut(m as *mut u8, 8192) };
@@ -887,19 +891,19 @@ fn vfat_mmap_write() {
         // mapping now must dirty the page again (Linux folio_mkclean)
         ok &= sys_fsync(fd) == 0;
         v[4096..4100].copy_from_slice(b"MMAP");
-        sys_munmap(m as u64, 8192);
+        vm.munmap(m as u64, 8192);
         // Read-only, read, then made writable by mprotect: the store
         // must still dirty the page (Linux vma_wants_writenotify keeps
         // the entry read-only until a write fault). Written back first,
         // so the page is clean.
         ok &= sys_fsync(fd) == 0;
-        let r = sys_mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 4096);
+        let r = vm.mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 4096);
         if r > 0 {
             let w = unsafe { core::slice::from_raw_parts_mut(r as *mut u8, 4096) };
             ok &= w[0] == b'M';
-            ok &= hk_syscall::sys_mprotect(r as u64, 4096, PROT_READ | PROT_WRITE) == 0;
+            ok &= vm.mprotect(r as u64, 4096, PROT_READ | PROT_WRITE) == 0;
             w[100..104].copy_from_slice(b"MPRO");
-            sys_munmap(r as u64, 4096);
+            vm.munmap(r as u64, 4096);
         } else {
             ok = false;
         }

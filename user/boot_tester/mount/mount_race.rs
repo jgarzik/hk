@@ -14,10 +14,11 @@ use core::ffi::CStr;
 use core::sync::atomic::{AtomicI32, Ordering};
 
 use crate::harness::{fail_num, report_step};
+use hk_syscall::Space;
 use hk_syscall::{
     LinuxStatFs, MAP_ANONYMOUS, MAP_SHARED, O_CREAT, O_WRONLY, PROT_READ, PROT_WRITE, sys_close,
-    sys_exit, sys_fork, sys_mkdir, sys_mmap, sys_mount, sys_munmap, sys_open, sys_rmdir,
-    sys_sched_yield, sys_statfs, sys_umount2, sys_unlink, sys_wait4, sys_write,
+    sys_exit, sys_fork, sys_mkdir, sys_mount, sys_open, sys_rmdir, sys_sched_yield, sys_statfs,
+    sys_umount2, sys_unlink, sys_wait4, sys_write,
 };
 
 const MS_RDONLY: u64 = 1;
@@ -104,8 +105,9 @@ fn remount_ro_busy() -> i64 {
 const RACE_OPENS: i32 = 2000;
 
 fn remount_ro_race() -> i64 {
+    let mut vm = Space::new();
     let keep = open_w(c"/tmp/rmro/keep");
-    let p = sys_mmap(
+    let p = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -143,7 +145,7 @@ fn remount_ro_race() -> i64 {
     let mut ws = 0;
     sys_wait4(pid, Some(&mut ws), 0, None);
     let bad = sh[1].load(Ordering::Relaxed) as i64;
-    sys_munmap(p as u64, 4096);
+    vm.munmap(p as u64, 4096);
     sys_close(keep as u64);
     sys_unlink(c"/tmp/rmro/keep");
     sys_unlink(c"/tmp/rmro/race");

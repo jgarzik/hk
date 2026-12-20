@@ -65,15 +65,16 @@
 
 use crate::harness::report_code;
 use crate::helpers::{print, print_num, println};
+use hk_syscall::Heap;
+use hk_syscall::Space;
 use hk_syscall::{
     MADV_COLD, MADV_DODUMP, MADV_DOFORK, MADV_DONTDUMP, MADV_DONTFORK, MADV_DONTNEED, MADV_FREE,
     MADV_KEEPONFORK, MADV_NORMAL, MADV_PAGEOUT, MADV_RANDOM, MADV_REMOVE, MADV_WILLNEED,
     MADV_WIPEONFORK, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_POPULATE, MAP_PRIVATE,
     MAP_SHARED, MCL_CURRENT, MLOCK_ONFAULT, MS_ASYNC, MS_INVALIDATE, MS_SYNC, O_RDONLY, PROT_NONE,
-    PROT_READ, PROT_WRITE, RLIMIT_DATA, RLIMIT_MEMLOCK, RLimit, SYS_MINCORE, sys_brk, sys_close,
-    sys_exit, sys_fork, sys_madvise, sys_mincore, sys_mlock, sys_mlock2, sys_mlockall, sys_mmap,
-    sys_mprotect, sys_msync, sys_munlock, sys_munlockall, sys_munmap, sys_open, sys_read,
-    sys_setrlimit, sys_wait4, syscall6,
+    PROT_READ, PROT_WRITE, RLIMIT_DATA, RLIMIT_MEMLOCK, RLimit, SYS_MINCORE, sys_close, sys_exit,
+    sys_fork, sys_mincore, sys_mlock, sys_mlock2, sys_mlockall, sys_msync, sys_munlock,
+    sys_munlockall, sys_munmap, sys_open, sys_read, sys_setrlimit, sys_wait4, syscall6,
 };
 
 const P: u64 = 4096;
@@ -113,9 +114,14 @@ pub fn run_tests() {
 
 /// Run `cases` (a, b, c, expected) through `f` in order: 0, or the
 /// 1-based index of the first case returning something else (printed)
-fn table(name: &[u8], cases: &[(u64, u64, i64, i64)], f: fn(u64, u64, i64) -> i64) -> i64 {
+fn table(
+    vm: &mut Space,
+    name: &[u8],
+    cases: &[(u64, u64, i64, i64)],
+    f: fn(&mut Space, u64, u64, i64) -> i64,
+) -> i64 {
     for (i, &(a, b, c, want)) in cases.iter().enumerate() {
-        let got = f(a, b, c);
+        let got = f(vm, a, b, c);
         if got != want {
             print(name);
             print(b": case ");
@@ -131,12 +137,12 @@ fn table(name: &[u8], cases: &[(u64, u64, i64, i64)], f: fn(u64, u64, i64) -> i6
     0
 }
 
-fn get(a: u64) -> u64 {
-    unsafe { core::ptr::read_volatile(a as *const u64) }
+fn get(vm: &Space, a: u64) -> u64 {
+    vm.get::<u64>(a)
 }
 
-fn put(a: u64, v: u64) {
-    unsafe { core::ptr::write_volatile(a as *mut u64, v) }
+fn put(vm: &Space, a: u64, v: u64) {
+    vm.put::<u64>(a, v)
 }
 
 fn pattern(a: u64) -> u64 {
@@ -144,22 +150,22 @@ fn pattern(a: u64) -> u64 {
 }
 
 /// Write the pattern word of each page of [a, a + len)
-fn fill(a: u64, len: u64) {
+fn fill(vm: &Space, a: u64, len: u64) {
     for p in (a..a + len).step_by(P as usize) {
-        put(p, pattern(p));
+        put(vm, p, pattern(p));
     }
 }
 
 /// Each page of [a, a + len) holds its pattern word
-fn intact(a: u64, len: u64) -> bool {
+fn intact(vm: &Space, a: u64, len: u64) -> bool {
     (a..a + len)
         .step_by(P as usize)
-        .all(|p| get(p) == pattern(p))
+        .all(|p| get(vm, p) == pattern(p))
 }
 
 /// Each page of [a, a + len) reads zero
-fn zeroed(a: u64, len: u64) -> bool {
-    (a..a + len).step_by(P as usize).all(|p| get(p) == 0)
+fn zeroed(vm: &Space, a: u64, len: u64) -> bool {
+    (a..a + len).step_by(P as usize).all(|p| get(vm, p) == 0)
 }
 
 /// A VMA is mapped at `a` (mincore succeeds)
@@ -170,28 +176,29 @@ fn mapped(a: u64) -> bool {
 
 /// `n` read-write private anonymous pages, filled, with an unmapped
 /// page below and above; None if mmap fails
-fn area(n: u64) -> Option<u64> {
-    let p = sys_mmap(0, (n + 2) * P, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+fn area(vm: &mut Space, n: u64) -> Option<u64> {
+    let p = vm.mmap(0, (n + 2) * P, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if p < 0 {
         return None;
     }
     let p = p as u64;
-    sys_munmap(p, P);
-    sys_munmap(p + (n + 1) * P, P);
-    fill(p + P, n * P);
+    vm.munmap(p, P);
+    vm.munmap(p + (n + 1) * P, P);
+    fill(vm, p + P, n * P);
     Some(p + P)
 }
 
 /// End of the user address space: the largest candidate whose last
 /// page can be mapped (or already is)
 fn top() -> u64 {
+    let mut vm = Space::new();
     #[cfg(target_arch = "x86_64")]
     const C: [u64; 2] = [(1 << 47) - P, (1 << 56) - P];
     #[cfg(target_arch = "aarch64")]
     const C: [u64; 2] = [1 << 48, 1 << 52];
     let mut t = C[0];
     for &c in &C[1..] {
-        if mappable(c - P) {
+        if mappable(&mut vm, c - P) {
             t = c;
         }
     }
@@ -199,8 +206,8 @@ fn top() -> u64 {
 }
 
 /// The page at `a` is a user address (mapping it works or finds it taken)
-fn mappable(a: u64) -> bool {
-    let r = sys_mmap(
+fn mappable(vm: &mut Space, a: u64) -> bool {
+    let r = vm.mmap(
         a,
         P,
         PROT_NONE,
@@ -209,7 +216,7 @@ fn mappable(a: u64) -> bool {
         0,
     );
     if r == a as i64 {
-        sys_munmap(a, P);
+        vm.munmap(a, P);
         return true;
     }
     r == EEXIST
@@ -294,13 +301,14 @@ fn child(f: &dyn Fn() -> bool) -> i64 {
 // madvise
 // ============================================================================
 
-fn madv(a: u64, len: u64, advice: i64) -> i64 {
-    sys_madvise(a, len, advice as i32)
+fn madv(vm: &Space, a: u64, len: u64, advice: i64) -> i64 {
+    vm.madvise(a, len, advice as i32)
 }
 
 fn madv_args() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"MADV_ARGS";
-    let Some(a) = area(4) else {
+    let Some(a) = area(&mut vm, 4) else {
         return report_code(NAME, -1);
     };
     let t = top();
@@ -334,116 +342,121 @@ fn madv_args() {
         (a, 4 * P, MADV_COLD as i64, 0),
         (a, 4 * P, MADV_PAGEOUT as i64, 0),
     ];
-    let mut code = table(NAME, &cases, madv);
-    if code == 0 && !intact(a, 4 * P) {
+    let mut code = table(&mut vm, NAME, &cases, |vm, a, n, v| madv(vm, a, n, v));
+    if code == 0 && !intact(&vm, a, 4 * P) {
         code = 100;
     } else if code == 0 && (vmas(a - P, a + 5 * P) != 1 || mapped(a - P) || mapped(a + 4 * P)) {
         code = 101;
     }
-    sys_munmap(a, 4 * P);
+    vm.munmap(a, 4 * P);
     report_code(NAME, code);
 }
 
 fn madv_holes() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"MADV_HOLES";
-    let Some(b) = area(5) else {
+    let Some(b) = area(&mut vm, 5) else {
         return report_code(NAME, -1);
     };
-    sys_munmap(b + 2 * P, P);
-    let code = madv_holes_on(b);
-    sys_munmap(b, 5 * P);
+    vm.munmap(b + 2 * P, P);
+    let code = madv_holes_on(&vm, b);
+    vm.munmap(b, 5 * P);
     report_code(NAME, code);
 }
 
 /// [b, b + 2P) and [b + 3P, b + 5P) mapped and filled
-fn madv_holes_on(b: u64) -> i64 {
-    if madv(b, 5 * P, MADV_DONTNEED as i64) != ENOMEM {
+fn madv_holes_on(vm: &Space, b: u64) -> i64 {
+    if madv(vm, b, 5 * P, MADV_DONTNEED as i64) != ENOMEM {
         return 1;
     }
-    if !zeroed(b, 2 * P) || !zeroed(b + 3 * P, 2 * P) || mapped(b + 2 * P) {
+    if !zeroed(vm, b, 2 * P) || !zeroed(vm, b + 3 * P, 2 * P) || mapped(b + 2 * P) {
         return 2;
     }
     if vmas(b, b + 5 * P) != 2 {
         return 3;
     }
-    fill(b, 2 * P);
-    fill(b + 3 * P, 2 * P);
-    if madv(b + P, 3 * P, MADV_DONTFORK as i64) != ENOMEM || vmas(b, b + 5 * P) != 4 {
+    fill(vm, b, 2 * P);
+    fill(vm, b + 3 * P, 2 * P);
+    if madv(vm, b + P, 3 * P, MADV_DONTFORK as i64) != ENOMEM || vmas(b, b + 5 * P) != 4 {
         return 4;
     }
     let seen = || {
-        mapped(b) && !mapped(b + P) && !mapped(b + 3 * P) && get(b + 4 * P) == pattern(b + 4 * P)
+        mapped(b)
+            && !mapped(b + P)
+            && !mapped(b + 3 * P)
+            && get(vm, b + 4 * P) == pattern(b + 4 * P)
     };
     if child(&seen) != 0 {
         return 5;
     }
-    if madv(b, 5 * P, MADV_DOFORK as i64) != ENOMEM || vmas(b, b + 5 * P) != 2 {
+    if madv(vm, b, 5 * P, MADV_DOFORK as i64) != ENOMEM || vmas(b, b + 5 * P) != 2 {
         return 6;
     }
-    if madv(b + 2 * P, P, MADV_NORMAL as i64) != ENOMEM {
+    if madv(vm, b + 2 * P, P, MADV_NORMAL as i64) != ENOMEM {
         return 7;
     }
-    if madv(b + 2 * P, 2 * P, MADV_DONTNEED as i64) != ENOMEM {
+    if madv(vm, b + 2 * P, 2 * P, MADV_DONTNEED as i64) != ENOMEM {
         return 8;
     }
-    if get(b + 3 * P) != 0 || !intact(b + 4 * P, P) || !intact(b, 2 * P) {
+    if get(vm, b + 3 * P) != 0 || !intact(vm, b + 4 * P, P) || !intact(vm, b, 2 * P) {
         return 9;
     }
     0
 }
 
 fn madv_split() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"MADV_SPLIT";
-    let Some(a) = area(4) else {
+    let Some(a) = area(&mut vm, 4) else {
         return report_code(NAME, -1);
     };
-    let code = madv_split_on(a);
-    sys_munmap(a, 4 * P);
+    let code = madv_split_on(&vm, a);
+    vm.munmap(a, 4 * P);
     report_code(NAME, code);
 }
 
 /// `a`: four filled pages, one VMA
-fn madv_split_on(a: u64) -> i64 {
+fn madv_split_on(vm: &Space, a: u64) -> i64 {
     let lines = || vmas(a, a + 4 * P);
-    if madv(a + P, P, MADV_DONTFORK as i64) != 0 || lines() != 3 {
+    if madv(vm, a + P, P, MADV_DONTFORK as i64) != 0 || lines() != 3 {
         return 1;
     }
-    if madv(a + 2 * P, P, MADV_WIPEONFORK as i64) != 0 || lines() != 4 {
+    if madv(vm, a + 2 * P, P, MADV_WIPEONFORK as i64) != 0 || lines() != 4 {
         return 2;
     }
     let seen = || {
-        get(a) == pattern(a)
+        get(vm, a) == pattern(a)
             && !mapped(a + P)
-            && get(a + 2 * P) == 0
-            && get(a + 3 * P) == pattern(a + 3 * P)
+            && get(vm, a + 2 * P) == 0
+            && get(vm, a + 3 * P) == pattern(a + 3 * P)
     };
     if child(&seen) != 0 {
         return 3;
     }
-    if madv(a, 4 * P, MADV_DOFORK as i64) != 0 || lines() != 3 {
+    if madv(vm, a, 4 * P, MADV_DOFORK as i64) != 0 || lines() != 3 {
         return 4;
     }
-    if madv(a, 4 * P, MADV_KEEPONFORK as i64) != 0 || lines() != 1 {
+    if madv(vm, a, 4 * P, MADV_KEEPONFORK as i64) != 0 || lines() != 1 {
         return 5;
     }
-    let whole = || intact(a, 4 * P);
+    let whole = || intact(vm, a, 4 * P);
     if child(&whole) != 0 || !whole() {
         return 6;
     }
-    if madv(a + 3 * P, P, MADV_DONTDUMP as i64) != 0 || lines() != 2 {
+    if madv(vm, a + 3 * P, P, MADV_DONTDUMP as i64) != 0 || lines() != 2 {
         return 7;
     }
-    if madv(a, 4 * P, MADV_DODUMP as i64) != 0 || lines() != 1 {
+    if madv(vm, a, 4 * P, MADV_DODUMP as i64) != 0 || lines() != 1 {
         return 8;
     }
     // Nothing changes: no split
-    if madv(a + P, P, MADV_NORMAL as i64) != 0 || lines() != 1 {
+    if madv(vm, a + P, P, MADV_NORMAL as i64) != 0 || lines() != 1 {
         return 9;
     }
-    if madv(a + P, 2 * P, MADV_DONTNEED as i64) != 0 || lines() != 1 {
+    if madv(vm, a + P, 2 * P, MADV_DONTNEED as i64) != 0 || lines() != 1 {
         return 10;
     }
-    if !intact(a, P) || !zeroed(a + P, 2 * P) || !intact(a + 3 * P, P) {
+    if !intact(vm, a, P) || !zeroed(vm, a + P, 2 * P) || !intact(vm, a + 3 * P, P) {
         return 11;
     }
     0
@@ -451,18 +464,19 @@ fn madv_split_on(a: u64) -> i64 {
 
 /// Two pages at `c`: read-write then read-only (two VMAs), filled, the
 /// one at `locked` (0 or 1) locked
-fn locked_pair(locked: u64) -> Option<u64> {
-    let c = area(2)?;
-    if sys_mprotect(c + P, P, PROT_READ) != 0 || sys_mlock(c + locked * P, P) != 0 {
-        sys_munmap(c, 2 * P);
+fn locked_pair(vm: &mut Space, locked: u64) -> Option<u64> {
+    let c = area(vm, 2)?;
+    if vm.mprotect(c + P, P, PROT_READ) != 0 || sys_mlock(c + locked * P, P) != 0 {
+        vm.munmap(c, 2 * P);
         return None;
     }
     Some(c)
 }
 
 fn madv_locked() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"MADV_LOCKED";
-    let Some(c) = locked_pair(1) else {
+    let Some(c) = locked_pair(&mut vm, 1) else {
         return report_code(NAME, -1);
     };
     let l = c + P;
@@ -476,26 +490,31 @@ fn madv_locked() {
         (l, P, MADV_WILLNEED as i64, 0),
         (c, 2 * P, MADV_DONTNEED as i64, EINVAL),
     ];
-    let mut code = table(NAME, &cases, madv);
+    let mut code = table(&mut vm, NAME, &cases, |vm, a, n, v| madv(vm, a, n, v));
     // The unlocked page was emptied before the walk met the locked one
-    if code == 0 && (get(c) != 0 || !intact(l, P)) {
+    if code == 0 && (get(&vm, c) != 0 || !intact(&vm, l, P)) {
         code = 100;
     }
-    if code == 0 && (sys_munlock(l, P) != 0 || madv(l, P, MADV_DONTNEED as i64) != 0 || get(l) != 0)
+    if code == 0
+        && (sys_munlock(l, P) != 0
+            || madv(&vm, l, P, MADV_DONTNEED as i64) != 0
+            || get(&vm, l) != 0)
     {
         code = 101;
     }
-    sys_munmap(c, 2 * P);
+    vm.munmap(c, 2 * P);
     if code == 0 {
-        code = match locked_pair(0) {
+        code = match locked_pair(&mut vm, 0) {
             // Locked first: the walk stops before the second page
             Some(d) => {
-                let r = if madv(d, 2 * P, MADV_DONTNEED as i64) != EINVAL || !intact(d, 2 * P) {
+                let r = if madv(&vm, d, 2 * P, MADV_DONTNEED as i64) != EINVAL
+                    || !intact(&vm, d, 2 * P)
+                {
                     102
                 } else {
                     0
                 };
-                sys_munmap(d, 2 * P);
+                vm.munmap(d, 2 * P);
                 r
             }
             None => 103,
@@ -505,39 +524,40 @@ fn madv_locked() {
 }
 
 fn madv_shared() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"MADV_SHARED";
-    let s = sys_mmap(0, 2 * P, RW, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    let s = vm.mmap(0, 2 * P, RW, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if s < 0 {
         return report_code(NAME, -1);
     }
     let s = s as u64;
-    let q = sys_mmap(s + P, P, RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    let q = vm.mmap(s + P, P, RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     let code = if q != (s + P) as i64 {
         -2
     } else {
-        madv_shared_on(s)
+        madv_shared_on(&vm, s)
     };
-    sys_munmap(s, 2 * P);
+    vm.munmap(s, 2 * P);
     report_code(NAME, code);
 }
 
 /// [s shared][s + P private], both anonymous
-fn madv_shared_on(s: u64) -> i64 {
-    fill(s, 2 * P);
-    if madv(s, 2 * P, MADV_REMOVE as i64) != EINVAL {
+fn madv_shared_on(vm: &Space, s: u64) -> i64 {
+    fill(vm, s, 2 * P);
+    if madv(vm, s, 2 * P, MADV_REMOVE as i64) != EINVAL {
         return 1;
     }
-    if get(s) != 0 || !intact(s + P, P) {
+    if get(vm, s) != 0 || !intact(vm, s + P, P) {
         return 2;
     }
-    fill(s, P);
-    if madv(s, P, MADV_FREE as i64) != EINVAL || !intact(s, P) {
+    fill(vm, s, P);
+    if madv(vm, s, P, MADV_FREE as i64) != EINVAL || !intact(vm, s, P) {
         return 3;
     }
-    if madv(s, 2 * P, MADV_FREE as i64) != EINVAL || !intact(s, 2 * P) {
+    if madv(vm, s, 2 * P, MADV_FREE as i64) != EINVAL || !intact(vm, s, 2 * P) {
         return 4;
     }
-    if madv(s + P, P, MADV_FREE as i64) != 0 {
+    if madv(vm, s + P, P, MADV_FREE as i64) != 0 {
         return 5;
     }
     0
@@ -548,28 +568,29 @@ fn madv_shared_on(s: u64) -> i64 {
 // ============================================================================
 
 /// The page at `p` is locked: MADV_COLD refuses locked memory
-fn locked(p: u64) -> bool {
-    madv(p, P, MADV_COLD as i64) == EINVAL
+fn locked(vm: &Space, p: u64) -> bool {
+    madv(vm, p, P, MADV_COLD as i64) == EINVAL
 }
 
 /// The pages of [a, a + n pages) locked as `want` says, page by page
-fn locks(a: u64, want: &[bool]) -> bool {
+fn locks(vm: &Space, a: u64, want: &[bool]) -> bool {
     want.iter()
         .enumerate()
-        .all(|(i, &w)| locked(a + i as u64 * P) == w)
+        .all(|(i, &w)| locked(vm, a + i as u64 * P) == w)
 }
 
-fn mlock(a: u64, len: u64, _: i64) -> i64 {
+fn mlock(_: &mut Space, a: u64, len: u64, _: i64) -> i64 {
     sys_mlock(a, len)
 }
 
-fn munlock(a: u64, len: u64, _: i64) -> i64 {
+fn munlock(_: &mut Space, a: u64, len: u64, _: i64) -> i64 {
     sys_munlock(a, len)
 }
 
 fn mlock_args() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"MLOCK_ARGS";
-    let Some(a) = area(4) else {
+    let Some(a) = area(&mut vm, 4) else {
         return report_code(NAME, -1);
     };
     let t = top();
@@ -587,60 +608,61 @@ fn mlock_args() {
         (a - P, 2 * P, 0, ENOMEM),
         (a - P, P, 0, ENOMEM),
     ];
-    let mut code = table(NAME, &cases, mlock);
-    if code == 0 && (!locks(a, &[false; 4]) || vmas(a, a + 4 * P) != 1) {
+    let mut code = table(&mut vm, NAME, &cases, mlock);
+    if code == 0 && (!locks(&vm, a, &[false; 4]) || vmas(a, a + 4 * P) != 1) {
         code = 100;
     }
     if code == 0 {
-        code = table(NAME, &cases, munlock);
+        code = table(&mut vm, NAME, &cases, munlock);
     }
     // An unaligned start with length 0 still covers its page
-    if code == 0 && (sys_mlock(a + 1, 0) != 0 || !locks(a, &[true, false, false, false])) {
+    if code == 0 && (sys_mlock(a + 1, 0) != 0 || !locks(&vm, a, &[true, false, false, false])) {
         code = 101;
     }
     if code == 0
-        && (sys_munlock(a + 2, 0) != 0 || !locks(a, &[false; 4]) || vmas(a, a + 4 * P) != 1)
+        && (sys_munlock(a + 2, 0) != 0 || !locks(&vm, a, &[false; 4]) || vmas(a, a + 4 * P) != 1)
     {
         code = 102;
     }
-    sys_munmap(a, 4 * P);
+    vm.munmap(a, 4 * P);
     report_code(NAME, code);
 }
 
 fn mlock_split() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"MLOCK_SPLIT";
-    let Some(a) = area(4) else {
+    let Some(a) = area(&mut vm, 4) else {
         return report_code(NAME, -1);
     };
-    let code = mlock_split_on(a);
-    sys_munmap(a, 4 * P);
+    let code = mlock_split_on(&vm, a);
+    vm.munmap(a, 4 * P);
     report_code(NAME, code);
 }
 
-fn mlock_split_on(a: u64) -> i64 {
+fn mlock_split_on(vm: &Space, a: u64) -> i64 {
     let lines = || vmas(a, a + 4 * P);
-    if sys_mlock(a + P, 2 * P) != 0 || lines() != 3 || !locks(a, &[false, true, true, false]) {
+    if sys_mlock(a + P, 2 * P) != 0 || lines() != 3 || !locks(vm, a, &[false, true, true, false]) {
         return 1;
     }
-    if sys_munlock(a + P, P) != 0 || lines() != 3 || !locks(a, &[false, false, true, false]) {
+    if sys_munlock(a + P, P) != 0 || lines() != 3 || !locks(vm, a, &[false, false, true, false]) {
         return 2;
     }
     if sys_mlock2(a, P, MLOCK_ONFAULT) != 0
         || lines() != 4
-        || !locks(a, &[true, false, true, false])
+        || !locks(vm, a, &[true, false, true, false])
     {
         return 3;
     }
     if sys_mlock(a + 2 * P + 8, 2 * P - 8) != 0
         || lines() != 3
-        || !locks(a, &[true, false, true, true])
+        || !locks(vm, a, &[true, false, true, true])
     {
         return 4;
     }
-    if sys_munlock(a, 4 * P) != 0 || lines() != 1 || !locks(a, &[false; 4]) {
+    if sys_munlock(a, 4 * P) != 0 || lines() != 1 || !locks(vm, a, &[false; 4]) {
         return 5;
     }
-    if !intact(a, 4 * P) {
+    if !intact(vm, a, 4 * P) {
         return 6;
     }
     0
@@ -649,14 +671,15 @@ fn mlock_split_on(a: u64) -> i64 {
 /// mremap growing a locked mapping faults the new part in (Linux
 /// mremap: mm_populate of the added range): resident before any touch
 fn mremap_grow_locked() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"MREMAP_GROW_LOCKED";
-    let Some(a) = area(2) else {
+    let Some(a) = area(&mut vm, 2) else {
         return report_code(NAME, -1);
     };
     let mut code = if sys_mlock(a, 2 * P) == 0 { 0 } else { 1 };
     let mut b = a;
     if code == 0 {
-        let r = hk_syscall::sys_mremap(a, 2 * P, 4 * P, hk_syscall::MREMAP_MAYMOVE, 0);
+        let r = vm.mremap(a, 2 * P, 4 * P, hk_syscall::MREMAP_MAYMOVE, 0);
         if r < 0 {
             code = 2;
         } else {
@@ -669,7 +692,7 @@ fn mremap_grow_locked() {
         }
     }
     sys_munlock(b, 4 * P);
-    sys_munmap(b, 4 * P);
+    vm.munmap(b, 4 * P);
     if code == 0 {
         code = mremap_grow_onfault();
     }
@@ -679,60 +702,62 @@ fn mremap_grow_locked() {
 /// The same with MLOCK_ONFAULT: the added pages stay unpopulated (Linux
 /// populate_vma_page_range skips VM_LOCKONFAULT); 0 if none is resident
 fn mremap_grow_onfault() -> i64 {
-    let Some(a) = area(2) else {
+    let mut vm = Space::new();
+    let Some(a) = area(&mut vm, 2) else {
         return -1;
     };
     if sys_mlock2(a, 2 * P, MLOCK_ONFAULT) != 0 {
-        sys_munmap(a, 2 * P);
+        vm.munmap(a, 2 * P);
         return 20;
     }
-    let r = hk_syscall::sys_mremap(a, 2 * P, 4 * P, hk_syscall::MREMAP_MAYMOVE, 0);
+    let r = vm.mremap(a, 2 * P, 4 * P, hk_syscall::MREMAP_MAYMOVE, 0);
     if r < 0 {
-        sys_munmap(a, 2 * P);
+        vm.munmap(a, 2 * P);
         return 21;
     }
     let b = r as u64;
     let mut v = [0u8; 2];
     sys_mincore(b + 2 * P, 2 * P, &mut v);
     sys_munlock(b, 4 * P);
-    sys_munmap(b, 4 * P);
+    vm.munmap(b, 4 * P);
     v.iter().filter(|&&x| x & 1 != 0).count() as i64
 }
 
 fn mlock_holes() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"MLOCK_HOLES";
-    let Some(a) = area(4) else {
+    let Some(a) = area(&mut vm, 4) else {
         return report_code(NAME, -1);
     };
-    let Some(b) = area(5) else {
-        sys_munmap(a, 4 * P);
+    let Some(b) = area(&mut vm, 5) else {
+        vm.munmap(a, 4 * P);
         return report_code(NAME, -1);
     };
-    sys_munmap(b + 2 * P, P);
-    let code = mlock_holes_on(a, b);
-    sys_munmap(a, 4 * P);
-    sys_munmap(b, 5 * P);
+    vm.munmap(b + 2 * P, P);
+    let code = mlock_holes_on(&vm, a, b);
+    vm.munmap(a, 4 * P);
+    vm.munmap(b, 5 * P);
     report_code(NAME, code);
 }
 
 /// `a`: four pages, one VMA; `b`: [b, b + 2P) hole [b + 3P, b + 5P)
-fn mlock_holes_on(a: u64, b: u64) -> i64 {
-    if sys_mlock(a, 5 * P) != ENOMEM || !locks(a, &[true; 4]) || vmas(a, a + 4 * P) != 1 {
+fn mlock_holes_on(vm: &Space, a: u64, b: u64) -> i64 {
+    if sys_mlock(a, 5 * P) != ENOMEM || !locks(vm, a, &[true; 4]) || vmas(a, a + 4 * P) != 1 {
         return 1;
     }
-    if sys_munlock(a, 5 * P) != ENOMEM || !locks(a, &[false; 4]) {
+    if sys_munlock(a, 5 * P) != ENOMEM || !locks(vm, a, &[false; 4]) {
         return 2;
     }
     let both = [true, true, false, false];
-    if sys_mlock(b, 5 * P) != ENOMEM || !locks(b, &both) || !locks(b + 3 * P, &[false; 2]) {
+    if sys_mlock(b, 5 * P) != ENOMEM || !locks(vm, b, &both) || !locks(vm, b + 3 * P, &[false; 2]) {
         return 3;
     }
-    if sys_munlock(b, 5 * P) != ENOMEM || !locks(b, &[false; 2]) {
+    if sys_munlock(b, 5 * P) != ENOMEM || !locks(vm, b, &[false; 2]) {
         return 4;
     }
     if sys_mlock(b + P, 3 * P) != ENOMEM
-        || !locks(b, &[false, true])
-        || !locks(b + 3 * P, &[false; 2])
+        || !locks(vm, b, &[false, true])
+        || !locks(vm, b + 3 * P, &[false; 2])
     {
         return 5;
     }
@@ -750,7 +775,8 @@ fn mlock_limit() {
 
 /// In a child: no capabilities, RLIMIT_MEMLOCK four pages
 fn mlock_limit_child() -> i64 {
-    let (Some(a), Some(b), Some(c)) = (area(4), area(1), area(3)) else {
+    let mut vm = Space::new();
+    let (Some(a), Some(b), Some(c)) = (area(&mut vm, 4), area(&mut vm, 1), area(&mut vm, 3)) else {
         return 1;
     };
     let lim = RLimit {
@@ -763,14 +789,14 @@ fn mlock_limit_child() -> i64 {
     if sys_mlock(a, 4 * P) != 0 || sys_mlock(a, 4 * P) != 0 {
         return 3;
     }
-    if sys_mlock(b, P) != ENOMEM || locked(b) {
+    if sys_mlock(b, P) != ENOMEM || locked(&vm, b) {
         return 4;
     }
     // One page of the four given back: exactly one more fits
     if sys_munlock(a + P, P) != 0 || sys_mlock(b, P) != 0 || sys_mlock(a + P, P) != ENOMEM {
         return 5;
     }
-    sys_munmap(a, 4 * P);
+    vm.munmap(a, 4 * P);
     if sys_mlock(c, 3 * P) != 0 || sys_mlock(b, P) != 0 || sys_mlock(a, P) >= 0 {
         return 6;
     }
@@ -781,13 +807,14 @@ fn mlock_limit_child() -> i64 {
 // munmap, brk, mprotect, msync, mincore
 // ============================================================================
 
-fn munmap(a: u64, len: u64, _: i64) -> i64 {
-    sys_munmap(a, len)
+fn munmap(vm: &mut Space, a: u64, len: u64, _: i64) -> i64 {
+    vm.munmap(a, len)
 }
 
 fn munmap_args() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"MUNMAP_ARGS";
-    let Some(a) = area(4) else {
+    let Some(a) = area(&mut vm, 4) else {
         return report_code(NAME, -1);
     };
     let t = top();
@@ -806,21 +833,23 @@ fn munmap_args() {
         (a, t - a + 1, 0, EINVAL),
         (a - P, 0, 0, EINVAL),
     ];
-    let mut code = table(NAME, &cases, munmap);
-    if code == 0 && (!intact(a, 4 * P) || vmas(a - P, a + 5 * P) != 1) {
+    let mut code = table(&mut vm, NAME, &cases, munmap);
+    if code == 0 && (!intact(&vm, a, 4 * P) || vmas(a - P, a + 5 * P) != 1) {
         code = 100;
     }
     let ok = [(a - P, P, 0, 0), (a + P, P, 0, 0), (a + 3 * P, 2 * P, 0, 0)];
     if code == 0 {
-        code = table(NAME, &ok, munmap);
+        code = table(&mut vm, NAME, &ok, munmap);
     }
-    if code == 0 && (!intact(a, P) || !intact(a + 2 * P, P) || mapped(a + P) || mapped(a + 3 * P)) {
+    if code == 0
+        && (!intact(&vm, a, P) || !intact(&vm, a + 2 * P, P) || mapped(a + P) || mapped(a + 3 * P))
+    {
         code = 101;
     }
-    if code == 0 && (sys_munmap(a - P, 2 * P) != 0 || mapped(a) || vmas(a - P, a + 5 * P) != 1) {
+    if code == 0 && (vm.munmap(a - P, 2 * P) != 0 || mapped(a) || vmas(a - P, a + 5 * P) != 1) {
         code = 102;
     }
-    sys_munmap(a, 4 * P);
+    vm.munmap(a, 4 * P);
     report_code(NAME, code);
 }
 
@@ -836,12 +865,15 @@ fn up(x: u64) -> u64 {
 
 /// In a child: the break refuses what Linux refuses
 fn brk_child() -> i64 {
-    let cur = sys_brk(0) as u64;
+    let mut vm = Space::new();
+    // SAFETY: this program has no allocator
+    let mut heap = unsafe { Heap::take() };
+    let cur = Heap::end() as u64;
     let t = top();
     let base = up(cur);
     // A mapping 64 pages above the heap
     let m = base + 64 * P;
-    let r = sys_mmap(
+    let r = vm.mmap(
         m,
         P,
         RW,
@@ -865,7 +897,7 @@ fn brk_child() -> i64 {
         m,
     ];
     for (i, &b) in refused.iter().enumerate() {
-        if sys_brk(b) as u64 != cur || sys_brk(0) as u64 != cur {
+        if heap.brk(b) as u64 != cur || Heap::end() as u64 != cur {
             print(b"BRK_ARGS: refused case ");
             print_num(i as i64 + 1);
             println(b"");
@@ -876,22 +908,23 @@ fn brk_child() -> i64 {
         return 2;
     }
     // One page left below the mapping: allowed
-    if sys_brk(m - P) as u64 != m - P {
+    if heap.brk(m - P) as u64 != m - P {
         return 3;
     }
-    put(m - 2 * P, 7);
-    if sys_brk(cur) as u64 != cur || mapped(base) {
+    heap.put(m - 2 * P, 7u64);
+    if heap.brk(cur) as u64 != cur || mapped(base) {
         return 4;
     }
     // The heap unmapped by hand cannot shrink
-    if sys_brk(base + 4 * P) as u64 != base + 4 * P {
+    if heap.brk(base + 4 * P) as u64 != base + 4 * P {
         return 5;
     }
-    sys_munmap(base, 4 * P);
-    if sys_brk(cur) as u64 != base + 4 * P {
+    // SAFETY: pages of `heap`, not used again
+    unsafe { sys_munmap(base, 4 * P) };
+    if heap.brk(cur) as u64 != base + 4 * P {
         return 6;
     }
-    if sys_brk(base + 8 * P) as u64 != base + 8 * P || sys_brk(cur) as u64 != cur {
+    if heap.brk(base + 8 * P) as u64 != base + 8 * P || heap.brk(cur) as u64 != cur {
         return 7;
     }
     let lim = RLimit {
@@ -901,34 +934,35 @@ fn brk_child() -> i64 {
     if sys_setrlimit(RLIMIT_DATA, &lim) != 0 {
         return 8;
     }
-    if sys_brk(base + 4 * P) as u64 != cur || mapped(base) {
+    if heap.brk(base + 4 * P) as u64 != cur || mapped(base) {
         return 9;
     }
     0
 }
 
-fn mprot(a: u64, len: u64, prot: i64) -> i64 {
-    sys_mprotect(a, len, prot as u32)
+fn mprot(vm: &Space, a: u64, len: u64, prot: i64) -> i64 {
+    vm.mprotect(a, len, prot as u32)
 }
 
 fn mprotect_args() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"MPROTECT_ARGS";
-    let Some(a) = area(4) else {
+    let Some(a) = area(&mut vm, 4) else {
         return report_code(NAME, -1);
     };
-    let Some(b) = area(5) else {
-        sys_munmap(a, 4 * P);
+    let Some(b) = area(&mut vm, 5) else {
+        vm.munmap(a, 4 * P);
         return report_code(NAME, -1);
     };
-    sys_munmap(b + 2 * P, P);
-    let code = mprotect_on(a, b);
-    sys_munmap(a, 4 * P);
-    sys_munmap(b, 5 * P);
+    vm.munmap(b + 2 * P, P);
+    let code = mprotect_on(&mut vm, a, b);
+    vm.munmap(a, 4 * P);
+    vm.munmap(b, 5 * P);
     report_code(NAME, code);
 }
 
 /// `a`: four pages, one VMA; `b`: [b, b + 2P) hole [b + 3P, b + 5P)
-fn mprotect_on(a: u64, b: u64) -> i64 {
+fn mprotect_on(vm: &mut Space, a: u64, b: u64) -> i64 {
     let t = top();
     let hi = t + (1 << 28);
     let r = PROT_READ as i64;
@@ -951,7 +985,9 @@ fn mprotect_on(a: u64, b: u64) -> i64 {
         (a - P, 2 * P, r, ENOMEM),
         (b + 2 * P, 2 * P, r, ENOMEM),
     ];
-    let code = table(b"MPROTECT_ARGS", &cases, mprot);
+    let code = table(vm, b"MPROTECT_ARGS", &cases, |vm, a, n, v| {
+        mprot(vm, a, n, v)
+    });
     if code != 0 {
         return code;
     }
@@ -959,50 +995,51 @@ fn mprotect_on(a: u64, b: u64) -> i64 {
         return 100;
     }
     // Into the hole: the first VMA changes, then ENOMEM
-    if sys_mprotect(b, 5 * P, PROT_READ) != ENOMEM
+    if vm.mprotect(b, 5 * P, PROT_READ) != ENOMEM
         || perm(b) != *b"r--p"
         || perm(b + 3 * P) != *b"rw-p"
     {
         return 101;
     }
-    if sys_mprotect(a, 5 * P, PROT_READ) != ENOMEM || perm(a + 3 * P) != *b"r--p" {
+    if vm.mprotect(a, 5 * P, PROT_READ) != ENOMEM || perm(a + 3 * P) != *b"r--p" {
         return 102;
     }
-    if sys_mprotect(b, 5 * P, RW) != ENOMEM || sys_mprotect(a, 4 * P, RW) != 0 {
+    if vm.mprotect(b, 5 * P, RW) != ENOMEM || vm.mprotect(a, 4 * P, RW) != 0 {
         return 103;
     }
     if perm(b) != *b"rw-p"
         || vmas(b, b + 5 * P) != 2
         || vmas(a, a + 4 * P) != 1
-        || !intact(a, 4 * P)
+        || !intact(vm, a, 4 * P)
     {
         return 104;
     }
     0
 }
 
-fn msync(a: u64, len: u64, flags: i64) -> i64 {
+fn msync(_: &mut Space, a: u64, len: u64, flags: i64) -> i64 {
     sys_msync(a, len, flags as i32)
 }
 
 fn msync_args() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"MSYNC_ARGS";
-    let Some(a) = area(4) else {
+    let Some(a) = area(&mut vm, 4) else {
         return report_code(NAME, -1);
     };
-    let Some(b) = area(5) else {
-        sys_munmap(a, 4 * P);
+    let Some(b) = area(&mut vm, 5) else {
+        vm.munmap(a, 4 * P);
         return report_code(NAME, -1);
     };
-    sys_munmap(b + 2 * P, P);
-    let code = msync_on(a, b);
-    sys_munmap(a, 4 * P);
-    sys_munmap(b, 5 * P);
+    vm.munmap(b + 2 * P, P);
+    let code = msync_on(&mut vm, a, b);
+    vm.munmap(a, 4 * P);
+    vm.munmap(b, 5 * P);
     report_code(NAME, code);
 }
 
 /// `a`: four pages, one VMA; `b`: [b, b + 2P) hole [b + 3P, b + 5P)
-fn msync_on(a: u64, b: u64) -> i64 {
+fn msync_on(vm: &mut Space, a: u64, b: u64) -> i64 {
     let t = top();
     let hi = t + (1 << 28);
     let (asy, syn, inv) = (MS_ASYNC as i64, MS_SYNC as i64, MS_INVALIDATE as i64);
@@ -1030,7 +1067,7 @@ fn msync_on(a: u64, b: u64) -> i64 {
         (b, 5 * P, syn, ENOMEM),
         (b, 5 * P, asy | inv, ENOMEM),
     ];
-    let code = table(b"MSYNC_ARGS", &cases, msync);
+    let code = table(vm, b"MSYNC_ARGS", &cases, msync);
     if code != 0 {
         return code;
     }
@@ -1047,7 +1084,7 @@ fn msync_on(a: u64, b: u64) -> i64 {
         (a - P, 5 * P, asy | inv, EBUSY),
         (a - P, 3 * P, inv, ENOMEM),
     ];
-    let code = table(b"MSYNC_ARGS locked", &locked, msync);
+    let code = table(vm, b"MSYNC_ARGS locked", &locked, msync);
     if code != 0 {
         return 200 + code;
     }
@@ -1055,18 +1092,19 @@ fn msync_on(a: u64, b: u64) -> i64 {
     0
 }
 
-fn mincore(a: u64, len: u64, vec: i64) -> i64 {
+fn mincore(_: &mut Space, a: u64, len: u64, vec: i64) -> i64 {
     // SAFETY: the callers pass lengths or vectors the kernel refuses
     unsafe { syscall6(SYS_MINCORE, a, len, vec as u64, 0, 0, 0) }
 }
 
 fn mincore_args() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"MINCORE_ARGS";
-    let Some(a) = area(4) else {
+    let Some(a) = area(&mut vm, 4) else {
         return report_code(NAME, -1);
     };
-    let mut code = mincore_on(a);
-    sys_munmap(a, 4 * P);
+    let mut code = mincore_on(&mut vm, a);
+    vm.munmap(a, 4 * P);
     if code == 0 {
         code = mincore_big();
     }
@@ -1074,7 +1112,7 @@ fn mincore_args() {
 }
 
 /// `a`: four filled pages, holes around
-fn mincore_on(a: u64) -> i64 {
+fn mincore_on(vm: &mut Space, a: u64) -> i64 {
     let t = top();
     let hi = t + (1 << 28);
     let mut v = [0xaau8; 8];
@@ -1095,7 +1133,7 @@ fn mincore_on(a: u64) -> i64 {
         (a, P, -0x10000, EFAULT),
         (a, P, 0, EFAULT),
     ];
-    let code = table(b"MINCORE_ARGS", &cases, mincore);
+    let code = table(vm, b"MINCORE_ARGS", &cases, mincore);
     if code != 0 {
         return code;
     }
@@ -1113,18 +1151,19 @@ fn mincore_on(a: u64) -> i64 {
 
 /// mincore over 5000 pages, one touched: one call, every byte right
 fn mincore_big() -> i64 {
+    let mut vm = Space::new();
     const N: u64 = 5000;
-    let vb = sys_mmap(0, 2 * P, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    let m = sys_mmap(0, N * P, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let vb = vm.mmap(0, 2 * P, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let m = vm.mmap(0, N * P, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if vb < 0 || m < 0 {
         return 300;
     }
     let (vb, m) = (vb as u64, m as u64);
     let mut code = 0;
-    if sys_madvise(m, N * P, MADV_NOHUGEPAGE) != 0 {
+    if vm.madvise(m, N * P, MADV_NOHUGEPAGE) != 0 {
         code = 301;
     }
-    put(m + 4500 * P, 1);
+    put(&vm, m + 4500 * P, 1);
     let v = unsafe { core::slice::from_raw_parts_mut(vb as *mut u8, 2 * P as usize) };
     v.fill(0xaa);
     if code == 0 && sys_mincore(m, N * P - 1, &mut *v) != 0 {
@@ -1138,8 +1177,8 @@ fn mincore_big() -> i64 {
     if code == 0 && !(0..v.len()).all(|i| v[i] == want(i)) {
         code = 303;
     }
-    sys_munmap(m, N * P);
-    sys_munmap(vb, 2 * P);
+    vm.munmap(m, N * P);
+    vm.munmap(vb, 2 * P);
     code
 }
 
@@ -1150,29 +1189,31 @@ fn sparse_populate() {
 
 /// In a child (mlockall locks it all): [p] 64GB hole [q]
 fn sparse_child() -> i64 {
+    let mut vm = Space::new();
     const GAP: u64 = 64 << 30;
     let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
-    let r = sys_mmap(0, GAP + 2 * P, PROT_NONE, flags, -1, 0);
+    let r = vm.mmap(0, GAP + 2 * P, PROT_NONE, flags, -1, 0);
     if r < 0 {
         return 1;
     }
     let p = r as u64;
     let q = p + GAP + P;
-    if sys_munmap(p + P, GAP) != 0 || sys_mprotect(p, P, RW) != 0 || sys_mprotect(q, P, RW) != 0 {
+    if vm.munmap(p + P, GAP) != 0 || vm.mprotect(p, P, RW) != 0 || vm.mprotect(q, P, RW) != 0 {
         return 2;
     }
-    put(p, 1);
-    put(q, 2);
-    if sys_mlock(p, GAP + 2 * P) != ENOMEM || !locked(p) || locked(q) {
+    put(&vm, p, 1);
+    put(&vm, q, 2);
+    if sys_mlock(p, GAP + 2 * P) != ENOMEM || !locked(&vm, p) || locked(&vm, q) {
         return 3;
     }
-    if sys_munlock(p, GAP + 2 * P) != ENOMEM || locked(p) {
+    if sys_munlock(p, GAP + 2 * P) != ENOMEM || locked(&vm, p) {
         return 4;
     }
-    if sys_mlockall(MCL_CURRENT) != 0 || !locked(p) || !locked(q) || sys_munlockall() != 0 {
+    if sys_mlockall(MCL_CURRENT) != 0 || !locked(&vm, p) || !locked(&vm, q) || sys_munlockall() != 0
+    {
         return 5;
     }
-    let m = sys_mmap(
+    let m = vm.mmap(
         0,
         4 * P,
         RW,
@@ -1187,7 +1228,7 @@ fn sparse_child() -> i64 {
     if sys_mincore(m as u64, 4 * P, &mut v) != 0 || v != [1; 4] {
         return 7;
     }
-    if get(p) != 1 || get(q) != 2 {
+    if get(&vm, p) != 1 || get(&vm, q) != 2 {
         return 8;
     }
     0

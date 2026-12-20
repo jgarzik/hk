@@ -12,14 +12,16 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::harness::verdict;
 use crate::helpers::sleep_ms;
+use crate::thread::Slot;
 use crate::thread::Thread;
+use hk_syscall::Space;
+use hk_syscall::load;
 use hk_syscall::{
     CLOCK_MONOTONIC, IoIn, MADV_DONTNEED, MAP_ANONYMOUS, MAP_PRIVATE, O_CREAT, O_RDONLY, O_RDWR,
-    O_TRUNC, PROT_EXEC, PROT_READ, PROT_WRITE, Remote, SA_RESTART, SA_RESTORER, Span, Timespec,
-    sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_getpid, sys_kill, sys_madvise, sys_mmap,
-    sys_mprotect, sys_munmap, sys_open, sys_pipe2, sys_pread64, sys_process_vm_writev,
-    sys_pwrite64, sys_read, sys_rt_sigaction, sys_sched_yield, sys_tgkill, sys_times, sys_unlink,
-    sys_wait4, sys_write,
+    O_TRUNC, PROT_EXEC, PROT_READ, PROT_WRITE, Remote, SA_RESTART, SA_RESTORER, Timespec,
+    sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_getpid, sys_kill, sys_open, sys_pipe2,
+    sys_pread64, sys_process_vm_writev, sys_pwrite64, sys_read, sys_rt_sigaction, sys_sched_yield,
+    sys_tgkill, sys_times, sys_unlink, sys_wait4, sys_write,
 };
 
 const PAGE: u64 = 4096;
@@ -40,17 +42,17 @@ pub fn run_tests() {
     test_thp_zap_split();
 }
 
-fn map(len: u64, prot: u32) -> u64 {
-    let p = sys_mmap(0, len, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+fn map(vm: &mut Space, len: u64, prot: u32) -> u64 {
+    let p = vm.mmap(0, len, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if p < 0 { 0 } else { p as u64 }
 }
 
-fn get(a: u64) -> u64 {
-    unsafe { core::ptr::read_volatile(a as *const u64) }
+fn get(vm: &Space, a: u64) -> u64 {
+    vm.get::<u64>(a)
 }
 
-fn put(a: u64, v: u64) {
-    unsafe { core::ptr::write_volatile(a as *mut u64, v) }
+fn put(vm: &Space, a: u64, v: u64) {
+    vm.put::<u64>(a, v)
 }
 
 /// Add `n` to an error/event counter shared by threads (load + store:
@@ -86,24 +88,22 @@ fn wait_thread(i: usize) -> bool {
 /// follows CLOCK_MONOTONIC. With interrupts off in syscalls the ticks
 /// that fell inside one would be lost.
 fn test_ticks_long_syscall() {
+    let mut vm = Space::new();
     const LEN: u64 = 32 << 20;
-    let buf = map(LEN, RW);
+    let buf = map(&mut vm, LEN, RW);
     let fd = sys_open(c"/dev/zero", O_RDONLY, 0);
     if buf == 0 || fd < 0 {
         verdict(b"IRQ_TICKS_LONG_SYSCALL", false, fd);
         return;
     }
     for i in (0..LEN).step_by(PAGE as usize) {
-        put(buf + i, 1);
+        put(&vm, buf + i, 1);
     }
     let t0 = sys_times(None);
     let m0 = mono_ms();
     let mut n = 0;
     while n < 4 || mono_ms() - m0 < 200 {
-        // SAFETY: the test's own mapping, with no reference to it
-        sys_read(fd as u64, unsafe {
-            Span::new(buf as *mut u8, LEN as usize)
-        });
+        sys_read(fd as u64, vm.span(buf, LEN as usize));
         n += 1;
         if n > 1000 {
             break;
@@ -112,7 +112,7 @@ fn test_ticks_long_syscall() {
     let ticks_ms = (sys_times(None) - t0) * 10;
     let mono = mono_ms() - m0;
     sys_close(fd as u64);
-    sys_munmap(buf, LEN);
+    vm.munmap(buf, LEN);
     // Each end may be a tick (10 ms) off, and an emulator's timer may
     // drift from its TSC; lost ticks would leave about one per syscall
     let ok = ticks_ms * 2 + 30 >= mono;
@@ -125,25 +125,31 @@ fn test_ticks_long_syscall() {
 
 const STORM_PAGES: u64 = 64;
 const FAULTERS: u64 = 3;
-static STORM_BASE: AtomicU64 = AtomicU64::new(0);
+/// The mapping the threads of a test share, and its address
+struct Shared {
+    vm: Space,
+    base: u64,
+}
+
+static STORM: Slot<Shared> = Slot::new();
 static STORM_STOP: AtomicU64 = AtomicU64::new(0);
 static STORM_BAD: AtomicU64 = AtomicU64::new(0);
 
 /// Faulter `idx`: write, check, drop (MADV_DONTNEED) and refault its
 /// pages (every FAULTERS-th one) round after round
 extern "C" fn faulter(idx: u64) -> ! {
-    let base = STORM_BASE.load(Ordering::Relaxed);
+    let Shared { vm, base } = STORM.get();
     for round in 1..=150u64 {
         let mut pg = idx;
         while pg < STORM_PAGES {
             let a = base + pg * PAGE + idx * 8;
-            put(a, round << 8 | idx);
-            if get(a) != round << 8 | idx {
+            put(vm, a, round << 8 | idx);
+            if get(vm, a) != round << 8 | idx {
                 bump(&STORM_BAD, 1);
             }
             if round % 3 == 0 {
-                sys_madvise(base + pg * PAGE, PAGE, MADV_DONTNEED);
-                if get(a) != 0 {
+                vm.madvise(base + pg * PAGE, PAGE, MADV_DONTNEED);
+                if get(vm, a) != 0 {
                     bump(&STORM_BAD, 1);
                 }
             }
@@ -157,19 +163,19 @@ extern "C" fn faulter(idx: u64) -> ! {
 /// Toggle the protection of sliding sub-ranges between RW and RWX:
 /// VMAs split and merge, PTEs change, while the faulters run
 extern "C" fn protector(_: u64) -> ! {
-    let base = STORM_BASE.load(Ordering::Relaxed);
+    let Shared { vm, base } = STORM.get();
     let mut i = 0u64;
     while STORM_STOP.load(Ordering::Relaxed) == 0 {
         let start = (i * 7) % (STORM_PAGES - 8);
         let len = 1 + (i % 8);
         let prot = if i % 2 == 0 { RW | PROT_EXEC } else { RW };
-        if sys_mprotect(base + start * PAGE, len * PAGE, prot) != 0 {
+        if vm.mprotect(base + start * PAGE, len * PAGE, prot) != 0 {
             bump(&STORM_BAD, 1000);
         }
         i += 1;
         sys_sched_yield();
     }
-    sys_mprotect(base, STORM_PAGES * PAGE, RW);
+    vm.mprotect(*base, STORM_PAGES * PAGE, RW);
     sys_exit(0)
 }
 
@@ -177,8 +183,9 @@ extern "C" fn protector(_: u64) -> ! {
 /// protections over them (no permission is ever taken away): every
 /// value written reads back, every dropped page reads zero
 fn test_fault_storm() {
-    let base = map(STORM_PAGES * PAGE, RW);
-    STORM_BASE.store(base, Ordering::Relaxed);
+    let mut vm = Space::new();
+    let base = map(&mut vm, STORM_PAGES * PAGE, RW);
+    STORM.set(Shared { vm, base });
     STORM_STOP.store(0, Ordering::Relaxed);
     STORM_BAD.store(0, Ordering::Relaxed);
     let mut ok = base != 0 && start(3, protector, 0) > 0;
@@ -194,7 +201,8 @@ fn test_fault_storm() {
     // Unmapped only once every thread is done with it (one still running
     // would fault on the hole and kill the group)
     if ok {
-        sys_munmap(base, STORM_PAGES * PAGE);
+        // SAFETY: the threads are over
+        drop(unsafe { STORM.take() });
     }
     verdict(b"MM_FAULT_STORM", ok && bad == 0, bad as i64);
 }
@@ -215,15 +223,16 @@ extern "C" fn blocked_reader(_: u64) -> ! {
 /// unmaps a page it used: the unmap (and its TLB shootdown) completes
 /// and the next access faults (SIGSEGV)
 fn test_shootdown_blocked_reader() {
+    let mut vm = Space::new();
     let mut p = [0i32; 2];
     sys_pipe2(&mut p, 0);
     let pid = sys_fork();
     if pid == 0 {
         sys_close(p[1] as u64);
         PIPE_RD.store(p[0] as u64, Ordering::Relaxed);
-        let a = map(4 * PAGE, RW);
+        let a = map(&mut vm, 4 * PAGE, RW);
         for i in 0..4 {
-            put(a + i * PAGE, i);
+            put(&vm, a + i * PAGE, i);
         }
         if start(0, blocked_reader, 0) <= 0 {
             sys_exit(1);
@@ -231,8 +240,8 @@ fn test_shootdown_blocked_reader() {
         for _ in 0..20 {
             sys_sched_yield();
         }
-        sys_munmap(a, 4 * PAGE);
-        get(a + PAGE); // SIGSEGV
+        vm.munmap(a, 4 * PAGE);
+        load(a + PAGE); // SIGSEGV
         sys_exit(2);
     }
     sys_close(p[0] as u64);
@@ -251,19 +260,22 @@ fn test_shootdown_blocked_reader() {
 // SIGKILL while threads hammer the mmap_lock
 // ---------------------------------------------------------------------
 
+static CHURN: Slot<Shared> = Slot::new();
+
 /// mmap, touch and munmap 4MB regions forever (the mmap_lock taken for
 /// writing again and again, held across each zap)
 extern "C" fn map_churn(_: u64) -> ! {
+    let mut vm = Space::new();
     loop {
         let len = 4 << 20;
-        let a = map(len, RW);
+        let a = map(&mut vm, len, RW);
         if a != 0 {
             let mut i = 0;
             while i < len {
-                put(a + i, i);
+                put(&vm, a + i, i);
                 i += PAGE;
             }
-            sys_munmap(a, len);
+            vm.munmap(a, len);
         }
         // hk does not preempt user mode: let the killer run
         sys_sched_yield();
@@ -271,12 +283,13 @@ extern "C" fn map_churn(_: u64) -> ! {
 }
 
 /// Fault pages of a region in and drop them forever (read holds)
-extern "C" fn fault_churn(base: u64) -> ! {
+extern "C" fn fault_churn(_: u64) -> ! {
+    let Shared { vm, base } = CHURN.get();
     let mut i = 0u64;
     loop {
-        put(base + (i % 256) * PAGE, i);
+        put(vm, base + (i % 256) * PAGE, i);
         if i % 64 == 0 {
-            sys_madvise(base, 256 * PAGE, MADV_DONTNEED);
+            vm.madvise(*base, 256 * PAGE, MADV_DONTNEED);
             sys_sched_yield();
         }
         i += 1;
@@ -286,18 +299,20 @@ extern "C" fn fault_churn(base: u64) -> ! {
 /// SIGKILL reaches a process whose threads wait for its mmap_lock (as
 /// readers and writers): it dies promptly
 fn test_kill_mmap_storm() {
+    let mut vm = Space::new();
     let mut p = [0i32; 2];
     sys_pipe2(&mut p, 0);
     let pid = sys_fork();
     if pid == 0 {
-        let base = map(256 * PAGE, RW);
+        let base = map(&mut vm, 256 * PAGE, RW);
+        CHURN.set(Shared { vm, base });
         let tids = [
             start(0, map_churn, 0),
             start(1, map_churn, 0),
-            start(2, fault_churn, base),
+            start(2, fault_churn, 0),
         ];
         sys_write(p[1] as u64, &tids);
-        fault_churn(base);
+        fault_churn(0);
     }
     let mut tids = [0i64; 3];
     sys_read(p[0] as u64, &mut tids);
@@ -336,15 +351,15 @@ fn test_kill_mmap_storm() {
 // ---------------------------------------------------------------------
 
 const COW_FILE: &CStr = c"/tmp/mmlock_cow";
-static COW_ADDR: AtomicU64 = AtomicU64::new(0);
+static COW: Slot<Shared> = Slot::new();
 static COW_STOP: AtomicU64 = AtomicU64::new(0);
 
 /// Drop the private copy again and again: the next access maps the
 /// file data afresh
 extern "C" fn cow_dropper(_: u64) -> ! {
-    let a = COW_ADDR.load(Ordering::Relaxed);
+    let Shared { vm, base } = COW.get();
     while COW_STOP.load(Ordering::Relaxed) == 0 {
-        sys_madvise(a, PAGE, MADV_DONTNEED);
+        vm.madvise(*base, PAGE, MADV_DONTNEED);
         sys_sched_yield();
     }
     sys_exit(0)
@@ -379,16 +394,17 @@ fn test_remote_cow_race() {
 }
 
 fn cow_race_child() -> u64 {
+    let mut vm = Space::new();
     let fd = sys_open(COW_FILE, O_RDONLY, 0);
     if fd < 0 {
         return 1;
     }
-    let a = sys_mmap(0, PAGE, RW, MAP_PRIVATE, fd as i32, 0);
+    let a = vm.mmap(0, PAGE, RW, MAP_PRIVATE, fd as i32, 0);
     if a < 0 {
         return 2;
     }
     let a = a as u64;
-    COW_ADDR.store(a, Ordering::Relaxed);
+    COW.set(Shared { vm, base: a });
     COW_STOP.store(0, Ordering::Relaxed);
     if start(0, cow_dropper, 0) <= 0 {
         return 3;
@@ -690,6 +706,7 @@ extern "C" fn reg_worker(idx: u64) -> ! {
 /// Signal the pattern threads and unmap touched memory (TLB
 /// shootdowns) until stopped
 extern "C" fn reg_disturber(_: u64) -> ! {
+    let mut vm = Space::new();
     let pid = sys_getpid();
     REG_READY.store(1, Ordering::Release);
     while REG_STOP.load(Ordering::Relaxed) == 0 {
@@ -699,12 +716,12 @@ extern "C" fn reg_disturber(_: u64) -> ! {
                 sys_tgkill(pid, tid as i64, SIGUSR1);
             }
         }
-        let a = map(8 * PAGE, RW);
+        let a = map(&mut vm, 8 * PAGE, RW);
         if a != 0 {
             for i in 0..8 {
-                put(a + i * PAGE, i);
+                put(&vm, a + i * PAGE, i);
             }
-            sys_munmap(a, 8 * PAGE);
+            vm.munmap(a, 8 * PAGE);
         }
         sys_sched_yield();
     }
@@ -752,8 +769,10 @@ fn test_regs_survive() {
 
 const MADV_HUGEPAGE: i32 = 14;
 const HUGE: u64 = 2 << 20;
-static THP_BASE: AtomicU64 = AtomicU64::new(0);
+static THP: Slot<Shared> = Slot::new();
 static THP_GO: AtomicU64 = AtomicU64::new(0);
+/// The last round the splitter is done with
+static THP_DONE: AtomicU64 = AtomicU64::new(0);
 static THP_STOP: AtomicU64 = AtomicU64::new(0);
 
 /// On each go, drop one 4KB page of the 2MB region (a split of its
@@ -769,8 +788,9 @@ extern "C" fn thp_splitter(_: u64) -> ! {
             continue;
         }
         seen = go;
-        let base = THP_BASE.load(Ordering::Relaxed);
-        sys_madvise(base + (go % 511 + 1) * PAGE, PAGE, MADV_DONTNEED);
+        let Shared { vm, base } = THP.get();
+        vm.madvise(base + (go % 511 + 1) * PAGE, PAGE, MADV_DONTNEED);
+        THP_DONE.store(go, Ordering::Release);
     }
     sys_exit(0)
 }
@@ -780,26 +800,27 @@ extern "C" fn thp_splitter(_: u64) -> ! {
 /// after (a zap that lost the race to a split must still clear the
 /// 4KB entries). The number of nonzero pages.
 fn thp_round(round: u64) -> u64 {
-    let raw = map(2 * HUGE, RW);
+    let mut vm = Space::new();
+    let raw = map(&mut vm, 2 * HUGE, RW);
     if raw == 0 {
         return 1;
     }
     let base = (raw + HUGE - 1) & !(HUGE - 1);
-    sys_madvise(base, HUGE, MADV_HUGEPAGE);
+    vm.madvise(base, HUGE, MADV_HUGEPAGE);
     for i in 0..HUGE / PAGE {
-        put(base + i * PAGE, round | 1);
+        put(&vm, base + i * PAGE, round | 1);
     }
-    THP_BASE.store(base, Ordering::Relaxed);
+    let Shared { vm, .. } = THP.set(Shared { vm, base });
     THP_GO.store(round, Ordering::Release);
-    sys_madvise(base, HUGE, MADV_DONTNEED);
+    vm.madvise(base, HUGE, MADV_DONTNEED);
     let bad = (0..HUGE / PAGE)
-        .filter(|i| get(base + i * PAGE) != 0)
+        .filter(|i| get(vm, base + i * PAGE) != 0)
         .count() as u64;
-    // The splitter may still be in its madvise: wait before unmapping
-    for _ in 0..4 {
+    while THP_DONE.load(Ordering::Acquire) != round {
         sys_sched_yield();
     }
-    sys_munmap(raw, 2 * HUGE);
+    // SAFETY: the splitter is done with this round's mapping
+    drop(unsafe { THP.take() });
     bad
 }
 
@@ -811,11 +832,12 @@ fn thp_round(round: u64) -> u64 {
 fn test_thp_zap_split() {
     THP_STOP.store(0, Ordering::Relaxed);
     THP_GO.store(0, Ordering::Relaxed);
+    THP_DONE.store(0, Ordering::Relaxed);
     let mut ok = start(0, thp_splitter, 0) > 0;
     let mut bad = 0;
     let t0 = mono_ms();
     let mut round = 1;
-    while round <= 400 && mono_ms() - t0 < 8000 {
+    while ok && round <= 400 && mono_ms() - t0 < 8000 {
         bad += thp_round(round);
         round += 1;
     }

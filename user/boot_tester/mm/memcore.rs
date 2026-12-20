@@ -30,9 +30,10 @@ use crate::net::sk::{bind, close, connect, now_ms, port, tcp};
 use crate::net::tcp_xfer::accept;
 use crate::proc::sysctl::{read_file, write_file};
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, O_RDONLY, PROT_READ, PROT_WRITE, sys_bind, sys_close, sys_exit,
-    sys_fork, sys_listen, sys_mmap, sys_open, sys_read, sys_wait4,
+    sys_fork, sys_listen, sys_open, sys_read, sys_wait4,
 };
 
 const MB: i64 = 1024;
@@ -71,7 +72,8 @@ fn mem_total() {
 /// Child: touch TOUCH bytes; exit 0 if MemFree dropped by at least 90%
 /// of it meanwhile
 fn toucher(before: i64) -> u64 {
-    let p = sys_mmap(
+    let mut vm = Space::new();
+    let p = vm.mmap(
         0,
         TOUCH,
         PROT_READ | PROT_WRITE,
@@ -84,7 +86,7 @@ fn toucher(before: i64) -> u64 {
     }
     let mut a = p as u64;
     while a < p as u64 + TOUCH {
-        unsafe { core::ptr::write_volatile(a as *mut u8, 1) };
+        vm.put::<u8>(a, 1);
         a += 4096;
     }
     let used = before - meminfo(b"MemFree:");

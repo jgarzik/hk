@@ -11,10 +11,10 @@
 //!   copying page tables before the child joins the group.
 
 use crate::harness::verdict;
+use hk_syscall::Space;
 use hk_syscall::{
-    SigInfo, Timespec, Zeroable, sys_exit, sys_exit_group, sys_fork, sys_kill, sys_mmap,
-    sys_nanosleep, sys_rt_sigpending, sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_setpgid,
-    sys_wait4,
+    SigInfo, Timespec, Zeroable, sys_exit, sys_exit_group, sys_fork, sys_kill, sys_nanosleep,
+    sys_rt_sigpending, sys_rt_sigprocmask, sys_rt_sigtimedwait, sys_setpgid, sys_wait4,
 };
 
 const SIGUSR1: u32 = 10;
@@ -68,17 +68,17 @@ fn wait_sig(mask: u64, secs: i64) -> i64 {
 /// every round's earlier children got the signal and at least half the
 /// rounds' in-flight child did, else the failed step
 fn run() -> i32 {
+    let mut vm = Space::new();
     sys_setpgid(0, 0);
     let m = bit(SIGUSR1) | bit(SIGUSR2);
     sys_rt_sigprocmask(SIG_BLOCK, &m as *const u64 as u64, 0, 8);
     // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS
-    let a = sys_mmap(0, MAP_BYTES, 3, 0x22, -1, 0);
+    let a = vm.mmap(0, MAP_BYTES, 3, 0x22, -1, 0);
     if a < 0 {
         return 1;
     }
     for off in (0..MAP_BYTES).step_by(4096) {
-        // SAFETY: inside the mapping just made
-        unsafe { core::ptr::write_volatile((a as u64 + off) as *mut u8, 1) };
+        vm.put::<u8>(a as u64 + off, 1);
     }
     let mut hits = 0;
     for r in 0..ROUNDS {

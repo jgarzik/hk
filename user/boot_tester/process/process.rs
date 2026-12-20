@@ -9,6 +9,7 @@
 use crate::harness::{R, check, fail_num, pass, report_r};
 use crate::helpers::{print, print_num, println};
 use crate::path::Path;
+use hk_syscall::Heap;
 use hk_syscall::Zeroable;
 #[cfg(target_arch = "x86_64")]
 use hk_syscall::sys_time;
@@ -17,7 +18,7 @@ use hk_syscall::{ARCH_GET_FS, ARCH_SET_FS, sys_arch_prctl, sys_arch_prctl_base};
 use hk_syscall::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, CLONE_CHILD_SETTID, CLONE_PARENT_SETTID, CLONE_VM,
     IOPRIO_CLASS_BE, IOPRIO_WHO_PROCESS, P_ALL, P_PID, PRIO_PROCESS, RUsage, SCHED_NORMAL,
-    SchedParam, SigInfo, Timespec, Timeval, WEXITED, ioprio_prio_value, sys_brk, sys_clock_getres,
+    SchedParam, SigInfo, Timespec, Timeval, WEXITED, ioprio_prio_value, sys_clock_getres,
     sys_clock_nanosleep, sys_clone, sys_execve, sys_exit, sys_fork, sys_getcpu, sys_getegid,
     sys_geteuid, sys_getgid, sys_getpgid, sys_getpid, sys_getppid, sys_getpriority, sys_getresgid,
     sys_getresuid, sys_getrusage, sys_getsid, sys_gettid, sys_getuid, sys_ioprio_get,
@@ -1569,7 +1570,7 @@ fn test_sched_getscheduler_esrch() {
 #[inline(never)]
 fn test_brk_query() {
     // brk(0) returns current program break
-    let current = sys_brk(0);
+    let current = Heap::end();
     print(b"brk(0) = ");
     print_num(current);
 
@@ -1585,7 +1586,9 @@ fn test_brk_query() {
 #[inline(never)]
 fn test_brk_expand() {
     // Get current brk
-    let current = sys_brk(0);
+    // SAFETY: this program has no allocator
+    let mut heap = unsafe { Heap::take() };
+    let current = Heap::end();
     if current <= 0 {
         println(b"BRK_EXPAND:FAIL (query failed)");
         return;
@@ -1593,21 +1596,18 @@ fn test_brk_expand() {
 
     // Try to expand by one page
     let new_brk = (current as u64) + 4096;
-    let result = sys_brk(new_brk);
+    let result = heap.brk(new_brk);
     print(b"brk(current + 4096) = ");
     print_num(result);
 
     if result == new_brk as i64 {
         // Write to the new memory to verify it works (will page fault and allocate)
-        let test_addr = current as *mut u8;
-        unsafe {
-            core::ptr::write_volatile(test_addr, 42);
-            let read_back = core::ptr::read_volatile(test_addr);
-            if read_back == 42 {
-                pass(b"BRK_EXPAND");
-            } else {
-                println(b"BRK_EXPAND:FAIL (write verification)");
-            }
+        heap.put(current as u64, 42u8);
+        let read_back = heap.get::<u8>(current as u64);
+        if read_back == 42 {
+            pass(b"BRK_EXPAND");
+        } else {
+            println(b"BRK_EXPAND:FAIL (write verification)");
         }
     } else {
         println(b"BRK_EXPAND:FAIL");
@@ -1618,21 +1618,23 @@ fn test_brk_expand() {
 #[inline(never)]
 fn test_brk_shrink() {
     // Get current brk
-    let original = sys_brk(0);
+    // SAFETY: this program has no allocator
+    let mut heap = unsafe { Heap::take() };
+    let original = Heap::end();
     if original <= 0 {
         println(b"BRK_SHRINK:FAIL (query failed)");
         return;
     }
 
     // Expand first
-    let expanded = sys_brk((original as u64) + 8192);
+    let expanded = heap.brk((original as u64) + 8192);
     if expanded != (original as u64 + 8192) as i64 {
         println(b"BRK_SHRINK:FAIL (expand failed)");
         return;
     }
 
     // Shrink back to original
-    let shrunk = sys_brk(original as u64);
+    let shrunk = heap.brk(original as u64);
     print(b"brk(original) = ");
     print_num(shrunk);
 

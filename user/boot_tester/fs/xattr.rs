@@ -24,6 +24,7 @@
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
 use crate::path::{Padded, Path};
+use hk_syscall::Space;
 use hk_syscall::{
     O_CREAT, O_RDWR, SYS_SETXATTR, Span, XATTR_CREATE, XATTR_REPLACE, sys_close, sys_fgetxattr,
     sys_fsetxattr, sys_getxattr, sys_listxattr, sys_mkdir, sys_open, sys_removexattr, sys_setxattr,
@@ -114,17 +115,18 @@ fn test_xattr_name_bytes() {
 /// shorter unterminated one that runs off mapped memory is EFAULT
 /// (Linux import_xattr_name)
 fn test_xattr_name_range() {
+    let mut vm = Space::new();
     const EFAULT: i64 = -14;
     let mut t = crate::harness::T::new(b"XATTR_NAME_RANGE");
     let path = c"/tmp/xattr_range";
     let fd = sys_open(path, O_RDWR | O_CREAT, 0o644);
     t.ok(b"open", fd >= 0, fd);
     // Two pages, the second unmapped: names end at the first's end
-    let m = hk_syscall::sys_mmap(0, 8192, 3, 0x22, -1, 0);
+    let m = vm.mmap(0, 8192, 3, 0x22, -1, 0);
     t.ok(b"mmap", m > 0, m);
     if m > 0 {
         let base = m as usize;
-        hk_syscall::sys_munmap(base as u64 + 4096, 4096);
+        vm.munmap(base as u64 + 4096, 4096);
         // SAFETY: the first page is mapped read-write and only this
         // function uses it
         let page = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, 4096) };
@@ -149,7 +151,7 @@ fn test_xattr_name_range() {
         // 100 unterminated bytes up to the unmapped page
         page[4096 - 100..4096 - 95].copy_from_slice(b"user.");
         t.eq(b"100 at end", set(page[4096 - 100..].as_ptr()), EFAULT);
-        hk_syscall::sys_munmap(base as u64, 4096);
+        vm.munmap(base as u64, 4096);
     }
     if fd >= 0 {
         sys_close(fd as u64);
@@ -159,6 +161,7 @@ fn test_xattr_name_range() {
 }
 
 fn test_xattr_space() {
+    let mut vm = Space::new();
     const ENOSPC: i64 = -28;
     const VAL: usize = 65536;
     // 64 * 64 KB is past the 1 MB of 1024 inodes
@@ -175,7 +178,7 @@ fn test_xattr_space() {
         Some(c"nr_inodes=1024"),
     );
     let fd = sys_open(path, O_RDWR | O_CREAT, 0o644) as i32;
-    let val = hk_syscall::sys_mmap(0, VAL as u64, 3, 0x22, -1, 0);
+    let val = vm.mmap(0, VAL as u64, 3, 0x22, -1, 0);
     // SAFETY: that mapping, or a kernel address if it failed (refused)
     let value = unsafe { Span::new(val as *mut u8, VAL) };
     let name = |i: usize| -> Path { Path::new().add(b"user.sp").add(Padded(i as u32, 4)) };
@@ -193,7 +196,7 @@ fn test_xattr_space() {
     let again = sys_fsetxattr(fd, &name(0), value, 0);
     hk_syscall::sys_fremovexattr(fd, &name(0));
     if val > 0 {
-        hk_syscall::sys_munmap(val as u64, VAL as u64);
+        vm.munmap(val as u64, VAL as u64);
     }
     sys_close(fd as u64);
     if mounted == 0 {
@@ -210,12 +213,13 @@ fn test_xattr_space() {
 /// A getxattr buffer past XATTR_SIZE_MAX is clamped, not refused; a
 /// setxattr value past it is E2BIG (Linux do_getxattr, setxattr_copy)
 fn test_xattr_size_limits() {
+    let mut vm = Space::new();
     const E2BIG: i64 = -7;
     const BIG: usize = 100_000;
     let path = c"/tmp/xattr_size";
     let name = c"user.s";
     let fd = sys_open(path, O_RDWR | O_CREAT, 0o644);
-    let buf = hk_syscall::sys_mmap(0, BIG as u64, 3, 0x22, -1, 0);
+    let buf = vm.mmap(0, BIG as u64, 3, 0x22, -1, 0);
     // SAFETY: that mapping, used if it was made, with no reference to it
     let span = |n| unsafe { Span::new(buf as *mut u8, n) };
     let step = if fd < 0 || buf < 0 {
@@ -233,7 +237,7 @@ fn test_xattr_size_limits() {
         sys_close(fd as u64);
     }
     if buf >= 0 {
-        hk_syscall::sys_munmap(buf as u64, BIG as u64);
+        vm.munmap(buf as u64, BIG as u64);
     }
     print(b"XATTR_SIZE_LIMITS");
     if step == 0 {

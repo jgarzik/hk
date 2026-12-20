@@ -12,7 +12,8 @@
 use crate::harness::T;
 use crate::helpers::read_file;
 use crate::mm::mm_life::meminfo;
-use hk_syscall::{IPC_CREAT, Out, Shmctl, shm, sys_shmat, sys_shmctl, sys_shmdt, sys_shmget};
+use hk_syscall::Space;
+use hk_syscall::{IPC_CREAT, Out, Shmctl, shm, sys_shmctl, sys_shmget};
 
 const ENOENT: i64 = -2;
 const EINVAL: i64 = -22;
@@ -32,15 +33,15 @@ fn stat(id: i32, cmd: Shmctl<Out<[u64; 14]>>) -> ([u64; 14], i64) {
 }
 
 fn rmid_attached() {
+    let mut vm = Space::new();
     let mut t = T::new(b"SHM_RMID_ATTACHED");
     let key = 0x1234_abcd;
     let id = sys_shmget(key, 4096, IPC_CREAT | 0o600) as i32;
-    let a = sys_shmat(id, 0, 0);
+    let a = vm.shmat(id, 0, 0);
     if !t.ok(b"attach", id >= 0 && a > 0, a) {
         return t.done();
     }
-    // SAFETY: the 4096-byte attachment made above
-    unsafe { (a as *mut u64).write_volatile(42) };
+    vm.put(a as u64, 42u64);
     t.eq(b"rmid", sys_shmctl(id, shm::IPC_RMID, 0), 0);
     t.eq(b"key gone", sys_shmget(key, 4096, 0), ENOENT);
     let (ds, r) = stat(id, shm::IPC_STAT);
@@ -52,15 +53,14 @@ fn rmid_attached() {
     );
     t.eq(b"key 0", (ds[0] & 0xffff_ffff) as i64, 0);
     t.eq(b"nattch", ds[11] as i64, 1);
-    let b = sys_shmat(id, 0, 0);
+    let b = vm.shmat(id, 0, 0);
     t.ok(b"attach destroyed", b > 0, b);
     if b > 0 {
-        // SAFETY: the 4096-byte attachment made above
-        let v = unsafe { (b as *const u64).read_volatile() };
+        let v = vm.get::<u64>(b as u64);
         t.eq(b"same memory", v as i64, 42);
-        sys_shmdt(b as u64);
+        vm.shmdt(b as u64);
     }
-    t.eq(b"detach", sys_shmdt(a as u64), 0);
+    t.eq(b"detach", vm.shmdt(a as u64), 0);
     t.eq(b"id gone", stat(id, shm::IPC_STAT).1, EINVAL);
     t.done();
 }
@@ -95,19 +95,17 @@ fn put_num(out: &mut [u8], at: usize, v: i64, w: usize) -> usize {
 }
 
 fn info() {
+    let mut vm = Space::new();
     let mut t = T::new(b"SHM_INFO");
     let key = 0x2345_bcde;
     let id = sys_shmget(key, 8192, IPC_CREAT | 0o640) as i32;
-    let a = sys_shmat(id, 0, 0);
+    let a = vm.shmat(id, 0, 0);
     if !t.ok(b"attach", id >= 0 && a > 0, a) {
         return t.done();
     }
     // Two resident pages
-    // SAFETY: the 8192-byte attachment made above
-    unsafe {
-        (a as *mut u8).write_volatile(1);
-        ((a + 4096) as *mut u8).write_volatile(1);
-    }
+    vm.put(a as u64, 1u8);
+    vm.put(a as u64 + 4096, 1u8);
     let mut lim = [0u64; 9];
     let maxidx = sys_shmctl(0, shm::IPC_INFO, &mut lim);
     t.ok(b"IPC_INFO", maxidx >= 0, maxidx);
@@ -150,7 +148,7 @@ fn info() {
         meminfo(b"Shmem:") >= 8,
         meminfo(b"Shmem:"),
     );
-    sys_shmdt(a as u64);
+    vm.shmdt(a as u64);
     sys_shmctl(id, shm::IPC_RMID, 0);
     t.done();
 }

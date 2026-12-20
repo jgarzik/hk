@@ -45,11 +45,11 @@
 
 use crate::harness::report_code;
 use crate::signal::fault_signals::{After, MAGIC1, MAGIC2, fault_seen, install, reset, run_fault};
+use hk_syscall::Space;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, MREMAP_DONTUNMAP, MREMAP_FIXED, MREMAP_MAYMOVE, O_RDONLY,
-    PROT_NONE, PROT_READ, PROT_WRITE, SIGSEGV, Span, sys_close, sys_exit, sys_fork, sys_madvise,
-    sys_mincore, sys_mmap, sys_mprotect, sys_mremap, sys_munmap, sys_open, sys_pipe, sys_read,
-    sys_wait4, sys_write,
+    PROT_NONE, PROT_READ, PROT_WRITE, SIGSEGV, Span, sys_close, sys_exit, sys_fork, sys_mincore,
+    sys_open, sys_pipe, sys_read, sys_wait4, sys_write,
 };
 
 const PAGE: u64 = 4096;
@@ -86,44 +86,47 @@ pub fn run_tests() {
 }
 
 fn mremap_edges() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"MREMAP_EDGES";
-    let p = sys_mmap(0, 8 * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let p = vm.mmap(0, 8 * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if p < 0 {
         return report_code(NAME, -1);
     }
     let p = p as u64;
-    fill(p, 8 * PAGE);
+    fill(&vm, p, 8 * PAGE);
     let dfix = MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP;
-    let mut code = if sys_mremap(p, 2 * PAGE, 3 * PAGE, 0, 0) != ENOMEM {
+    let mut code = if vm.mremap(p, 2 * PAGE, 3 * PAGE, 0, 0) != ENOMEM {
         1
     } else if !matches!(
-        sys_mremap(p, 2 * PAGE, 1 << 62, MREMAP_MAYMOVE, 0),
+        vm.mremap(p, 2 * PAGE, 1 << 62, MREMAP_MAYMOVE, 0),
         EINVAL | ENOMEM
     ) {
         // EINVAL in mainline (check_mremap_params), ENOMEM before
         3
-    } else if sys_mremap(p, 2 * PAGE, 2 * PAGE, dfix, p + PAGE) != EINVAL {
+    } else if vm.mremap(p, 2 * PAGE, 2 * PAGE, dfix, p + PAGE) != EINVAL {
         4
     } else {
         0
     };
     if code == 0 {
         // Grow the first two pages: moved, the other six stay
-        let q = sys_mremap(p, 2 * PAGE, 3 * PAGE, MREMAP_MAYMOVE, 0);
+        let q = vm.mremap(p, 2 * PAGE, 3 * PAGE, MREMAP_MAYMOVE, 0);
         if q < 0 || q as u64 == p {
             code = 5;
-        } else if !moved_intact(q as u64, p, 2 * PAGE) || !intact(p + 2 * PAGE, 6 * PAGE, 0, 0) {
+        } else if !moved_intact(&vm, q as u64, p, 2 * PAGE)
+            || !intact(&vm, p + 2 * PAGE, 6 * PAGE, 0, 0)
+        {
             code = 6;
         } else if maps_perm(p).is_some() {
             code = 7;
         }
         if q > 0 {
-            sys_munmap(q as u64, 3 * PAGE);
+            vm.munmap(q as u64, 3 * PAGE);
         }
     }
     if code == 0 {
         // MREMAP_DONTUNMAP alone: the old range stays, empty
-        let q = sys_mremap(
+        let q = vm.mremap(
             p + 2 * PAGE,
             2 * PAGE,
             2 * PAGE,
@@ -132,14 +135,16 @@ fn mremap_edges() {
         );
         if q < 0 || q as u64 == p + 2 * PAGE {
             code = 8;
-        } else if !moved_intact(q as u64, p + 2 * PAGE, 2 * PAGE) || get(p + 2 * PAGE) != 0 {
+        } else if !moved_intact(&vm, q as u64, p + 2 * PAGE, 2 * PAGE)
+            || get(&vm, p + 2 * PAGE) != 0
+        {
             code = 9;
         }
         if q > 0 {
-            sys_munmap(q as u64, 2 * PAGE);
+            vm.munmap(q as u64, 2 * PAGE);
         }
     }
-    sys_munmap(p, 8 * PAGE);
+    vm.munmap(p, 8 * PAGE);
     if code == 0 {
         code = mremap_shrink_across();
     }
@@ -149,17 +154,18 @@ fn mremap_edges() {
 /// Shrinking may unmap a tail that crosses VMAs: four pages, the third
 /// made a VMA of its own, shrunk to one page
 fn mremap_shrink_across() -> i64 {
-    let p = sys_mmap(0, 4 * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let mut vm = Space::new();
+    let p = vm.mmap(0, 4 * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if p < 0 {
         return -2;
     }
     let p = p as u64;
-    fill(p, 4 * PAGE);
-    let code = if sys_mprotect(p + 2 * PAGE, PAGE, PROT_READ) != 0 {
+    fill(&vm, p, 4 * PAGE);
+    let code = if vm.mprotect(p + 2 * PAGE, PAGE, PROT_READ) != 0 {
         10
-    } else if sys_mremap(p, 4 * PAGE, PAGE, 0, 0) != p as i64 {
+    } else if vm.mremap(p, 4 * PAGE, PAGE, 0, 0) != p as i64 {
         11
-    } else if !intact(p, PAGE, 0, 0)
+    } else if !intact(&vm, p, PAGE, 0, 0)
         || maps_perm(p + PAGE).is_some()
         || maps_perm(p + 3 * PAGE).is_some()
     {
@@ -167,7 +173,7 @@ fn mremap_shrink_across() -> i64 {
     } else {
         0
     };
-    sys_munmap(p, 4 * PAGE);
+    vm.munmap(p, 4 * PAGE);
     code
 }
 
@@ -229,15 +235,16 @@ fn agrees(addr: u64, perm: &[u8; 4]) -> bool {
 }
 
 fn protnone_reuse() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"PROTNONE_REUSE";
     const LEN: u64 = 64 * PAGE;
-    let p = sys_mmap(0, LEN, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let p = vm.mmap(0, LEN, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if p < 0 {
         return report_code(NAME, -1);
     }
     let p = p as u64;
-    fill(p, LEN);
-    let mut code = if sys_mprotect(p, LEN, PROT_NONE) != 0 || sys_munmap(p, LEN) != 0 {
+    fill(&vm, p, LEN);
+    let mut code = if vm.mprotect(p, LEN, PROT_NONE) != 0 || vm.munmap(p, LEN) != 0 {
         1
     } else if load(p + 5 * PAGE) != Err((1, p + 5 * PAGE)) {
         2
@@ -245,36 +252,37 @@ fn protnone_reuse() {
         0
     };
     if code == 0 {
-        let q = sys_mmap(0, 4 * LEN, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        let q = vm.mmap(0, 4 * LEN, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if q < 0 {
             code = 3;
         } else {
             let q = q as u64;
             for a in (q..q + 4 * LEN).step_by(PAGE as usize) {
-                put(a, !pattern(a));
+                put(&vm, a, !pattern(a));
             }
             if !(q..q + 4 * LEN)
                 .step_by(PAGE as usize)
-                .all(|a| get(a) == !pattern(a))
+                .all(|a| get(&vm, a) == !pattern(a))
             {
                 code = 4;
             }
-            sys_munmap(q, 4 * LEN);
+            vm.munmap(q, 4 * LEN);
         }
     }
     report_code(NAME, code);
 }
 
 fn maps_match_mprotect() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"MAPS_MATCH_MPROTECT";
-    let p = sys_mmap(0, 4 * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let p = vm.mmap(0, 4 * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if p < 0 {
         return report_code(NAME, -1);
     }
     let p = p as u64;
-    fill(p, 4 * PAGE);
-    let code = if sys_mprotect(p + PAGE, PAGE, PROT_NONE) != 0
-        || sys_mprotect(p + 2 * PAGE, PAGE, PROT_READ) != 0
+    fill(&vm, p, 4 * PAGE);
+    let code = if vm.mprotect(p + PAGE, PAGE, PROT_NONE) != 0
+        || vm.mprotect(p + 2 * PAGE, PAGE, PROT_READ) != 0
     {
         1
     } else if !agrees(p, b"rw-p") || !agrees(p + 3 * PAGE, b"rw-p") {
@@ -283,81 +291,83 @@ fn maps_match_mprotect() {
         3
     } else if !agrees(p + 2 * PAGE, b"r--p") {
         4
-    } else if sys_mprotect(p, 4 * PAGE, RW) != 0 || !intact(p, 4 * PAGE, 0, 0) {
+    } else if vm.mprotect(p, 4 * PAGE, RW) != 0 || !intact(&vm, p, 4 * PAGE, 0, 0) {
         5
     } else {
         0
     };
-    sys_munmap(p, 4 * PAGE);
+    vm.munmap(p, 4 * PAGE);
     report_code(NAME, code);
 }
 
 fn maps_match_mremap() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"MAPS_MATCH_MREMAP";
-    let p = sys_mmap(0, 8 * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    let dst = free_range(2 * PAGE);
+    let p = vm.mmap(0, 8 * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let dst = free_range(&mut vm, 2 * PAGE);
     if p < 0 || dst == 0 {
         return report_code(NAME, -1);
     }
     let p = p as u64;
-    fill(p, 8 * PAGE);
+    fill(&vm, p, 8 * PAGE);
     let flags = MREMAP_MAYMOVE | MREMAP_FIXED;
     // Shrink [p, p + 2 pages) to one page; then move [p + 4, p + 6) away
-    let code = if sys_mremap(p, 2 * PAGE, PAGE, 0, 0) != p as i64 {
+    let code = if vm.mremap(p, 2 * PAGE, PAGE, 0, 0) != p as i64 {
         1
     } else if maps_perm(p + PAGE).is_some() || load(p + PAGE) != Err((1, p + PAGE)) {
         2
-    } else if !agrees(p, b"rw-p") || !intact(p + 2 * PAGE, 6 * PAGE, 0, 0) {
+    } else if !agrees(p, b"rw-p") || !intact(&vm, p + 2 * PAGE, 6 * PAGE, 0, 0) {
         3
     } else if !agrees(p + 2 * PAGE, b"rw-p") {
         4
-    } else if sys_mremap(p + 4 * PAGE, 2 * PAGE, 2 * PAGE, flags, dst) != dst as i64 {
+    } else if vm.mremap(p + 4 * PAGE, 2 * PAGE, 2 * PAGE, flags, dst) != dst as i64 {
         5
-    } else if !moved_intact(dst, p + 4 * PAGE, 2 * PAGE) || !agrees(dst, b"rw-p") {
+    } else if !moved_intact(&vm, dst, p + 4 * PAGE, 2 * PAGE) || !agrees(dst, b"rw-p") {
         6
     } else if maps_perm(p + 4 * PAGE).is_some() || load(p + 5 * PAGE) != Err((1, p + 5 * PAGE)) {
         7
-    } else if !intact(p + 6 * PAGE, 2 * PAGE, 0, 0) || !agrees(p + 7 * PAGE, b"rw-p") {
+    } else if !intact(&vm, p + 6 * PAGE, 2 * PAGE, 0, 0) || !agrees(p + 7 * PAGE, b"rw-p") {
         8
     } else {
         0
     };
-    sys_munmap(dst, 2 * PAGE);
-    sys_munmap(p, 8 * PAGE);
+    vm.munmap(dst, 2 * PAGE);
+    vm.munmap(p, 8 * PAGE);
     report_code(NAME, code);
 }
 
 /// A free range of `len` bytes: mapped, then unmapped (0 if mmap fails)
-fn free_range(len: u64) -> u64 {
-    let p = sys_mmap(0, len, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+fn free_range(vm: &mut Space, len: u64) -> u64 {
+    let p = vm.mmap(0, len, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if p < 0 {
         return 0;
     }
-    sys_munmap(p as u64, len);
+    vm.munmap(p as u64, len);
     p as u64
 }
 
 fn thp_mremap_move() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"THP_MREMAP_MOVE";
-    let Some(base) = huge_area(2 * HUGE) else {
+    let Some(base) = huge_area(&mut vm, 2 * HUGE) else {
         return report_code(NAME, -1);
     };
-    let dst = free_range(2 * HUGE);
+    let dst = free_range(&mut vm, 2 * HUGE);
     let mut vec = [0u8; 1];
     let flags = MREMAP_MAYMOVE | MREMAP_FIXED;
     let code = if dst == 0 {
         -1
-    } else if sys_mremap(base, 2 * HUGE, 2 * HUGE, flags, dst) != dst as i64 {
+    } else if vm.mremap(base, 2 * HUGE, 2 * HUGE, flags, dst) != dst as i64 {
         1
-    } else if !moved_intact(dst, base, 2 * HUGE) {
+    } else if !moved_intact(&vm, dst, base, 2 * HUGE) {
         2
     } else if sys_mincore(base, PAGE, &mut vec) != ENOMEM {
         3
     } else {
         0
     };
-    sys_munmap(dst, 2 * HUGE);
-    sys_munmap(base, 2 * HUGE);
+    vm.munmap(dst, 2 * HUGE);
+    vm.munmap(base, 2 * HUGE);
     report_code(NAME, code);
 }
 
@@ -407,30 +417,31 @@ fn kernel_denied(addr: u64, ok: u64) -> bool {
 }
 
 /// [a, a + len) holds the pattern written at [from, from + len)
-fn moved_intact(a: u64, from: u64, len: u64) -> bool {
-    (0..len)
-        .step_by(PAGE as usize)
-        .all(|o| get(a + o) == pattern(from + o) && get(a + o + PAGE - 8) == pattern(from + o))
+fn moved_intact(vm: &Space, a: u64, from: u64, len: u64) -> bool {
+    (0..len).step_by(PAGE as usize).all(|o| {
+        get(vm, a + o) == pattern(from + o) && get(vm, a + o + PAGE - 8) == pattern(from + o)
+    })
 }
 
 /// Three read-write pages, filled
-fn three_pages() -> Option<u64> {
-    let p = sys_mmap(0, 3 * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+fn three_pages(vm: &mut Space) -> Option<u64> {
+    let p = vm.mmap(0, 3 * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if p < 0 {
         return None;
     }
-    fill(p as u64, 3 * PAGE);
+    fill(vm, p as u64, 3 * PAGE);
     Some(p as u64)
 }
 
 fn protnone_present() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"PROTNONE_PRESENT";
-    let Some(p) = three_pages() else {
+    let Some(p) = three_pages(&mut vm) else {
         return report_code(NAME, -1);
     };
     let mid = p + PAGE;
     let mut vec = [0u8; 1];
-    let code = if sys_mprotect(mid, PAGE, PROT_NONE) != 0 {
+    let code = if vm.mprotect(mid, PAGE, PROT_NONE) != 0 {
         1
     } else if !denied(mid + 0x40) {
         2
@@ -440,80 +451,83 @@ fn protnone_present() {
         3
     } else if sys_mincore(mid, PAGE, &mut vec) != 0 || vec[0] & 1 == 0 {
         4
-    } else if sys_mprotect(mid, PAGE, RW) != 0 {
+    } else if vm.mprotect(mid, PAGE, RW) != 0 {
         5
-    } else if !intact(p, 3 * PAGE, 0, 0) {
+    } else if !intact(&vm, p, 3 * PAGE, 0, 0) {
         6
-    } else if store(mid) != Ok(()) || get(mid) != STORED {
+    } else if store(mid) != Ok(()) || get(&vm, mid) != STORED {
         7
     } else {
         0
     };
-    sys_munmap(p, 3 * PAGE);
+    vm.munmap(p, 3 * PAGE);
     report_code(NAME, code);
 }
 
 fn protnone_readonly() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"PROTNONE_READONLY";
-    let Some(p) = three_pages() else {
+    let Some(p) = three_pages(&mut vm) else {
         return report_code(NAME, -1);
     };
-    let code = if sys_mprotect(p, 3 * PAGE, PROT_READ) != 0 {
+    let code = if vm.mprotect(p, 3 * PAGE, PROT_READ) != 0 {
         1
     } else if store(p + PAGE) != Err((SEGV_ACCERR, p + PAGE)) {
         2
-    } else if load(p + PAGE) != Ok(pattern(p + PAGE)) || !intact(p, 3 * PAGE, 0, 0) {
+    } else if load(p + PAGE) != Ok(pattern(p + PAGE)) || !intact(&vm, p, 3 * PAGE, 0, 0) {
         3
-    } else if sys_mprotect(p, 3 * PAGE, RW) != 0 || store(p + PAGE) != Ok(()) {
+    } else if vm.mprotect(p, 3 * PAGE, RW) != 0 || store(p + PAGE) != Ok(()) {
         4
     } else {
         0
     };
-    sys_munmap(p, 3 * PAGE);
+    vm.munmap(p, 3 * PAGE);
     report_code(NAME, code);
 }
 
 /// The forked child of PROTNONE_FORK: exit status 0 if right
-fn protnone_child(p: u64) -> u64 {
+fn protnone_child(vm: &Space, p: u64) -> u64 {
     if !denied(p) {
         return 1;
     }
-    if sys_mprotect(p, 3 * PAGE, RW) != 0 || !intact(p, 3 * PAGE, 0, 0) {
+    if vm.mprotect(p, 3 * PAGE, RW) != 0 || !intact(vm, p, 3 * PAGE, 0, 0) {
         return 2;
     }
-    put(p, 0x0c0c);
-    if get(p) != 0x0c0c { 3 } else { 0 }
+    put(vm, p, 0x0c0c);
+    if get(vm, p) != 0x0c0c { 3 } else { 0 }
 }
 
 fn protnone_fork() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"PROTNONE_FORK";
-    let Some(p) = three_pages() else {
+    let Some(p) = three_pages(&mut vm) else {
         return report_code(NAME, -1);
     };
     let mut code = 0;
-    if sys_mprotect(p, 3 * PAGE, PROT_NONE) != 0 {
+    if vm.mprotect(p, 3 * PAGE, PROT_NONE) != 0 {
         code = 1;
     } else {
         let pid = sys_fork();
         if pid == 0 {
-            sys_exit(protnone_child(p));
+            sys_exit(protnone_child(&vm, p));
         }
         let mut st = 0i32;
         if pid < 0 || sys_wait4(pid, Some(&mut st), 0, None) != pid || st != 0 {
             code = 10 + ((st >> 8) & 0xff) as i64;
         } else if !denied(p + PAGE) {
             code = 2;
-        } else if sys_mprotect(p, 3 * PAGE, RW) != 0 || !intact(p, 3 * PAGE, 0, 0) {
+        } else if vm.mprotect(p, 3 * PAGE, RW) != 0 || !intact(&vm, p, 3 * PAGE, 0, 0) {
             code = 3;
         }
     }
-    sys_munmap(p, 3 * PAGE);
+    vm.munmap(p, 3 * PAGE);
     report_code(NAME, code);
 }
 
 fn protnone_writeonly() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"PROTNONE_WRITEONLY";
-    let Some(p) = three_pages() else {
+    let Some(p) = three_pages(&mut vm) else {
         return report_code(NAME, -1);
     };
     let mut fds = [0i32; 2];
@@ -526,15 +540,15 @@ fn protnone_writeonly() {
         // Keeps the pages shared until the parent is done
         let mut b = [0u8; 1];
         sys_read(r, &mut b);
-        sys_exit(if intact(p, 3 * PAGE, 0, 0) { 0 } else { 1 });
+        sys_exit(if intact(&vm, p, 3 * PAGE, 0, 0) { 0 } else { 1 });
     }
     let code = if pid < 0 {
         -3
-    } else if sys_mprotect(p, 3 * PAGE, PROT_WRITE) != 0 {
+    } else if vm.mprotect(p, 3 * PAGE, PROT_WRITE) != 0 {
         1
     } else if load(p + PAGE) != Ok(pattern(p + PAGE)) {
         2
-    } else if store(p + PAGE + 8) != Ok(()) || get(p + PAGE) != pattern(p + PAGE) {
+    } else if store(p + PAGE + 8) != Ok(()) || get(&vm, p + PAGE) != pattern(p + PAGE) {
         3
     } else {
         0
@@ -549,19 +563,20 @@ fn protnone_writeonly() {
     };
     sys_close(r);
     sys_close(w);
-    sys_munmap(p, 3 * PAGE);
+    vm.munmap(p, 3 * PAGE);
     report_code(NAME, code);
 }
 
 fn protnone_thp() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"PROTNONE_THP";
-    let Some(base) = huge_area(2 * HUGE) else {
+    let Some(base) = huge_area(&mut vm, 2 * HUGE) else {
         return report_code(NAME, -1);
     };
     let one = base + HUGE + 3 * PAGE;
-    let code = if sys_mprotect(base, HUGE, PROT_NONE) != 0 {
+    let code = if vm.mprotect(base, HUGE, PROT_NONE) != 0 {
         1
-    } else if sys_mprotect(one, PAGE, PROT_NONE) != 0 {
+    } else if vm.mprotect(one, PAGE, PROT_NONE) != 0 {
         2
     } else if !denied(base) || !denied(base + HUGE / 2) || !denied(one + 0x80) {
         3
@@ -569,51 +584,52 @@ fn protnone_thp() {
         || load(one + PAGE) != Ok(pattern(one + PAGE))
     {
         4
-    } else if sys_mprotect(base, 2 * HUGE, RW) != 0 {
+    } else if vm.mprotect(base, 2 * HUGE, RW) != 0 {
         5
-    } else if !intact(base, 2 * HUGE, 0, 0) {
+    } else if !intact(&vm, base, 2 * HUGE, 0, 0) {
         6
     } else {
         0
     };
-    sys_munmap(base, 2 * HUGE);
+    vm.munmap(base, 2 * HUGE);
     report_code(NAME, code);
 }
 
 fn protnone_mremap() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"PROTNONE_MREMAP";
     const LEN: u64 = 8 * PAGE;
-    let p = sys_mmap(0, LEN, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    let dst = free_range(LEN);
+    let p = vm.mmap(0, LEN, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let dst = free_range(&mut vm, LEN);
     if p < 0 || dst == 0 {
         return report_code(NAME, -1);
     }
     let p = p as u64;
-    fill(p, LEN);
+    fill(&vm, p, LEN);
     let flags = MREMAP_MAYMOVE | MREMAP_FIXED;
-    let code = if sys_mprotect(p, LEN, PROT_NONE) != 0 {
+    let code = if vm.mprotect(p, LEN, PROT_NONE) != 0 {
         1
-    } else if sys_mremap(p, LEN, LEN, flags, dst) != dst as i64 {
+    } else if vm.mremap(p, LEN, LEN, flags, dst) != dst as i64 {
         2
     } else if !denied(dst + 3 * PAGE) {
         3
-    } else if sys_mprotect(dst, LEN, RW) != 0 {
+    } else if vm.mprotect(dst, LEN, RW) != 0 {
         4
-    } else if !moved_intact(dst, p, LEN) {
+    } else if !moved_intact(&vm, dst, p, LEN) {
         5
     } else {
         0
     };
-    sys_munmap(dst, LEN);
+    vm.munmap(dst, LEN);
     report_code(NAME, code);
 }
 
-fn get(a: u64) -> u64 {
-    unsafe { core::ptr::read_volatile(a as *const u64) }
+fn get(vm: &Space, a: u64) -> u64 {
+    vm.get::<u64>(a)
 }
 
-fn put(a: u64, v: u64) {
-    unsafe { core::ptr::write_volatile(a as *mut u64, v) }
+fn put(vm: &Space, a: u64, v: u64) {
+    vm.put::<u64>(a, v)
 }
 
 /// Pattern word of the page at `a`
@@ -622,89 +638,91 @@ fn pattern(a: u64) -> u64 {
 }
 
 /// Write the pattern at the start and end of each page of [a, a + len)
-fn fill(a: u64, len: u64) {
+fn fill(vm: &Space, a: u64, len: u64) {
     for p in (a..a + len).step_by(PAGE as usize) {
-        put(p, pattern(p));
-        put(p + PAGE - 8, pattern(p));
+        put(vm, p, pattern(p));
+        put(vm, p + PAGE - 8, pattern(p));
     }
 }
 
 /// [a, a + len) still holds the pattern, except the pages of [hole, hole_end)
-fn intact(a: u64, len: u64, hole: u64, hole_end: u64) -> bool {
+fn intact(vm: &Space, a: u64, len: u64, hole: u64, hole_end: u64) -> bool {
     (a..a + len)
         .step_by(PAGE as usize)
         .filter(|&p| p < hole || p >= hole_end)
-        .all(|p| get(p) == pattern(p) && get(p + PAGE - 8) == pattern(p))
+        .all(|p| get(vm, p) == pattern(p) && get(vm, p + PAGE - 8) == pattern(p))
 }
 
 /// A mapping of `n` huge-page-eligible bytes at a 2MB-aligned address
 /// (the slack of a larger mapping unmapped), filled with the pattern;
 /// None if mmap fails
-fn huge_area(n: u64) -> Option<u64> {
-    let p = sys_mmap(0, n + HUGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+fn huge_area(vm: &mut Space, n: u64) -> Option<u64> {
+    let p = vm.mmap(0, n + HUGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if p < 0 {
         return None;
     }
     let p = p as u64;
     let base = (p + HUGE - 1) & !(HUGE - 1);
     if base > p {
-        sys_munmap(p, base - p);
+        vm.munmap(p, base - p);
     }
     if p + HUGE > base {
-        sys_munmap(base + n, p + HUGE - base);
+        vm.munmap(base + n, p + HUGE - base);
     }
     // EINVAL without THP support (Linux): the test still holds
-    sys_madvise(base, n, MADV_HUGEPAGE);
-    fill(base, n);
+    vm.madvise(base, n, MADV_HUGEPAGE);
+    fill(vm, base, n);
     Some(base)
 }
 
 fn thp_split_mprotect() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"THP_SPLIT_MPROTECT";
-    let Some(base) = huge_area(2 * HUGE) else {
+    let Some(base) = huge_area(&mut vm, 2 * HUGE) else {
         return report_code(NAME, -1);
     };
     let one = base + HUGE / 2;
     let mut code = 0;
-    if sys_mprotect(one, PAGE, PROT_READ) != 0 {
+    if vm.mprotect(one, PAGE, PROT_READ) != 0 {
         code = 1;
-    } else if !intact(base, 2 * HUGE, 0, 0) {
+    } else if !intact(&vm, base, 2 * HUGE, 0, 0) {
         code = 2;
-    } else if sys_mprotect(one, PAGE, RW) != 0 {
+    } else if vm.mprotect(one, PAGE, RW) != 0 {
         code = 3;
     } else {
-        fill(base, 2 * HUGE);
-        if !intact(base, 2 * HUGE, 0, 0) {
+        fill(&vm, base, 2 * HUGE);
+        if !intact(&vm, base, 2 * HUGE, 0, 0) {
             code = 4;
         }
     }
-    sys_munmap(base, 2 * HUGE);
+    vm.munmap(base, 2 * HUGE);
     report_code(NAME, code);
 }
 
 fn thp_split_munmap() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"THP_SPLIT_MUNMAP";
-    let Some(base) = huge_area(2 * HUGE) else {
+    let Some(base) = huge_area(&mut vm, 2 * HUGE) else {
         return report_code(NAME, -1);
     };
     let hole = base + HUGE + 5 * PAGE;
     let hole_end = hole + 3 * PAGE;
     let mut vec = [0u8; 3];
     let mut code = 0;
-    if sys_munmap(hole, hole_end - hole) != 0 {
+    if vm.munmap(hole, hole_end - hole) != 0 {
         code = 1;
-    } else if !intact(base, 2 * HUGE, hole, hole_end) {
+    } else if !intact(&vm, base, 2 * HUGE, hole, hole_end) {
         code = 2;
     } else if sys_mincore(hole, PAGE, &mut vec) != ENOMEM {
         code = 3;
     } else {
         // The pages around the hole are still writable
-        fill(base + HUGE, 5 * PAGE);
-        fill(hole_end, base + 2 * HUGE - hole_end);
-        if !intact(base, 2 * HUGE, hole, hole_end) {
+        fill(&vm, base + HUGE, 5 * PAGE);
+        fill(&vm, hole_end, base + 2 * HUGE - hole_end);
+        if !intact(&vm, base, 2 * HUGE, hole, hole_end) {
             code = 4;
         }
     }
-    sys_munmap(base, 2 * HUGE);
+    vm.munmap(base, 2 * HUGE);
     report_code(NAME, code);
 }

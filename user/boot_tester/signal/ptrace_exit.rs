@@ -180,8 +180,6 @@ static THREAD: Thread = Thread::new();
 
 /// Start `f(arg)` as a thread of the calling process; its tid
 fn start(f: extern "C" fn(u64) -> !, arg: u64) -> i64 {
-    // SAFETY: the stack is this process's own copy, used by one thread
-    // SAFETY: `f` only reads a pipe and exits
     THREAD.start(f, arg)
 }
 

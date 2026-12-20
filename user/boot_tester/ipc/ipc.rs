@@ -9,14 +9,14 @@
 
 use crate::harness::pass;
 use crate::helpers::{print, print_num, println};
+use hk_syscall::Space;
 use hk_syscall::{
     FdSet, GETALL, IPC_CREAT, IPC_PRIVATE, IoIn, IoOut, O_NONBLOCK, O_RDONLY, POLLIN, POLLNVAL,
     POLLOUT, PollFd, SETALL, SYS_SEMCTL, Sembuf, Semid64Ds, Span, Timespec, Timeval, msg, sem, shm,
     sys_clock_gettime, sys_close, sys_msgctl, sys_msgget, sys_msgrcv, sys_msgsnd, sys_open,
     sys_pipe, sys_pipe2, sys_poll, sys_read, sys_select, sys_semctl, sys_semctl_getall,
-    sys_semctl_setall, sys_semget, sys_semop, sys_semtimedop, sys_sendfile, sys_shmat, sys_shmctl,
-    sys_shmdt, sys_shmget, sys_splice, sys_tee, sys_vmsplice, sys_vmsplice_read, sys_write,
-    syscall6,
+    sys_semctl_setall, sys_semget, sys_semop, sys_semtimedop, sys_sendfile, sys_shmctl, sys_shmget,
+    sys_splice, sys_tee, sys_vmsplice, sys_vmsplice_read, sys_write, syscall6,
 };
 use hk_syscall::{IPC_NOWAIT, SYS_MSGRCV, SYS_MSGSND};
 use hk_syscall::{O_CREAT, O_RDWR, O_TRUNC, sys_pread64, sys_unlink};
@@ -424,6 +424,7 @@ fn test_shmget_create() {
 
 /// Test shmat() to attach and write/read from shared memory
 fn test_shmat_write_read() {
+    let mut vm = Space::new();
     // Create a 4KB shared memory segment
     let shmid = sys_shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0o666);
     if shmid < 0 {
@@ -434,7 +435,7 @@ fn test_shmat_write_read() {
     }
 
     // Attach the segment (kernel chooses address)
-    let addr = sys_shmat(shmid as i32, 0, 0);
+    let addr = vm.shmat(shmid as i32, 0, 0);
 
     print(b"shmat() returned 0x");
     // Print address in hex
@@ -455,13 +456,10 @@ fn test_shmat_write_read() {
     }
 
     // Write a magic value to the shared memory
-    let ptr = addr as *mut u64;
-    unsafe {
-        core::ptr::write_volatile(ptr, 0xDEADBEEF_CAFEBABE);
-    }
+    vm.put::<u64>(addr_val, 0xDEADBEEF_CAFEBABE);
 
     // Read it back
-    let read_val = unsafe { core::ptr::read_volatile(ptr) };
+    let read_val = vm.get::<u64>(addr_val);
 
     print(b" wrote/read=0x");
     let mut val2 = read_val;
@@ -473,7 +471,7 @@ fn test_shmat_write_read() {
     print(&hex_buf2);
 
     // Detach
-    let dt_ret = sys_shmdt(addr as u64);
+    let dt_ret = vm.shmdt(addr as u64);
 
     // Clean up
     sys_shmctl(shmid as i32, shm::IPC_RMID, 0);

@@ -9,9 +9,10 @@
 //!   shown)
 
 use crate::helpers::{print, print_num, println};
+use hk_syscall::Space;
 use hk_syscall::{
-    MAP_ANONYMOUS, MAP_FIXED_NOREPLACE, MAP_PRIVATE, O_RDONLY, PROT_READ, sys_close, sys_mmap,
-    sys_munmap, sys_open, sys_read,
+    MAP_ANONYMOUS, MAP_FIXED_NOREPLACE, MAP_PRIVATE, O_RDONLY, PROT_READ, sys_close, sys_open,
+    sys_read,
 };
 
 /// Below the program image (0x200000 or higher on both arches)
@@ -19,6 +20,7 @@ const BASE: u64 = 0x4_0000;
 const PAGES: u64 = 64;
 
 pub fn run_tests() {
+    let mut vm = Space::new();
     let fd = sys_open(c"/proc/self/maps", O_RDONLY, 0);
     let mut out = [0u8; 16384];
     let mut len = 0;
@@ -29,7 +31,7 @@ pub fn run_tests() {
             // Lower than anything else, and a page apart so it is its own
             // line (adjacent ones merge): shifts every byte offset after it
             let at = BASE + (PAGES - 1 - k) * 8192;
-            let r = sys_mmap(
+            let r = vm.mmap(
                 at,
                 4096,
                 PROT_READ,
@@ -52,7 +54,7 @@ pub fn run_tests() {
     sys_close(fd as u64);
     for (i, m) in mapped.iter().enumerate() {
         if *m {
-            sys_munmap(BASE + i as u64 * 8192, 4096);
+            vm.munmap(BASE + i as u64 * 8192, 4096);
         }
     }
     let lines = || out[..len].split(|&c| c == b'\n').filter(|l| !l.is_empty());

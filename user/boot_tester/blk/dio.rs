@@ -16,11 +16,11 @@
 use crate::blk::dsync::p3_start;
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, linux_at_least};
-use hk_syscall::{Anon, Dst, Map, Src};
+use hk_syscall::Space;
+use hk_syscall::{Anon, Dst, Map, Span, Src};
 use hk_syscall::{
-    IoIn, IoOut, MAP_SHARED, O_RDONLY, O_RDWR, PROT_READ, PROT_WRITE, sys_close, sys_mmap,
-    sys_munmap, sys_open, sys_pread64, sys_preadv, sys_preadv2, sys_pwrite64, sys_pwritev,
-    sys_pwritev2,
+    IoIn, IoOut, MAP_SHARED, O_RDONLY, O_RDWR, PROT_READ, PROT_WRITE, sys_close, sys_open,
+    sys_pread64, sys_preadv, sys_preadv2, sys_pwrite64, sys_pwritev, sys_pwritev2,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
@@ -279,6 +279,7 @@ fn eof(f: &Fds) -> R {
 /// back directly; a direct write replaces a cached page (a buffered read
 /// after sees it) and a mapped one (the mapping sees it)
 fn coherent(f: &Fds) -> R {
+    let mut vm = Space::new();
     let mut a = Buf::new(PAGE)?;
     let mut c = Buf::new(PAGE)?;
     // A buffered write, still dirty in the cache, read directly
@@ -300,16 +301,15 @@ fn coherent(f: &Fds) -> R {
     same(b"buffered sees direct", c.bytes(0, PAGE), a.bytes(0, PAGE))?;
     // A mapped page, then a direct write over it
     let off2 = WR + 131072;
-    let m = sys_mmap(0, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, f.b, off2);
+    let m = vm.mmap(0, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, f.b, off2);
     check(b"mmap", m > 0, m)?;
-    // SAFETY: inside the mapping
-    let first = unsafe { core::ptr::read_volatile(m as *const u8) };
+    let first = vm.get::<u8>(m as u64);
     fill_data(a.bytes_mut(0, PAGE), 0xc3);
     let w = pwrite(f.d, a.bytes(0, PAGE), off2);
     // SAFETY: the mapping, until the munmap below
     let mm = unsafe { core::slice::from_raw_parts(m as *const u8, PAGE as usize) };
     let r = same(b"mapping sees direct", mm, a.bytes(0, PAGE));
-    sys_munmap(m as u64, PAGE);
+    vm.munmap(m as u64, PAGE);
     check(b"mapped before", first == pat(off2), i64::from(first))?;
     check(b"direct write mapped", w == PAGE as i64, w)?;
     r?;
@@ -376,17 +376,20 @@ fn readv(f: &Fds) -> R {
 /// first page, the rest falls back to the cache and faults, so the count
 /// is the first page's; a buffer whose first page is not mapped is EFAULT
 fn fault(f: &Fds) -> R {
-    let a = Buf::new(2 * PAGE)?.into_map();
-    sys_munmap(a.addr() + PAGE, PAGE);
+    let mut vm = Space::new();
+    let a = vm.take(Buf::new(2 * PAGE)?.into_map());
+    vm.munmap(a + PAGE, PAGE);
     let whole = 2 * PAGE as usize;
-    let n = pread(f.d, a.span(0, whole), RD);
+    // SAFETY: `vm` has the first page, the second is not mapped
+    let half = unsafe { Span::new(a as *mut u8, whole) };
+    let n = pread(f.d, half, RD);
     check(b"read", n == PAGE as i64, n)?;
     let mut page = [0u8; PAGE as usize];
-    a.read(0, &mut page);
+    vm.read(a, &mut page);
     is_pat(b"read data", &page, RD)?;
     fill_data(&mut page, 0x99);
-    a.write(0, &page);
-    let w = pwrite(f.d, a.span(0, whole), WR);
+    vm.write(a, &page);
+    let w = pwrite(f.d, half, WR);
     let mut c = Buf::new(2 * PAGE)?;
     let n = pread(f.d, c.bytes_mut(0, 2 * PAGE), WR);
     check(b"write", w == PAGE as i64, w)?;
@@ -394,11 +397,13 @@ fn fault(f: &Fds) -> R {
     same(b"written", c.bytes(0, PAGE), &page)?;
     is_pat(b"rest kept", c.bytes(PAGE, PAGE), WR + PAGE)?;
     restore(f, WR, PAGE)?;
-    let e = Buf::new(2 * PAGE)?.into_map();
-    sys_munmap(e.addr(), PAGE);
-    let r = pread(f.d, e.span(0, whole), RD);
+    let e = vm.take(Buf::new(2 * PAGE)?.into_map());
+    vm.munmap(e, PAGE);
+    // SAFETY: `vm` has the second page, the first is not mapped
+    let half = unsafe { Span::new(e as *mut u8, whole) };
+    let r = pread(f.d, half, RD);
     check(b"read unmapped", r == EFAULT, r)?;
-    let r = pwrite(f.d, e.span(0, whole), WR);
+    let r = pwrite(f.d, half, WR);
     check(b"write unmapped", r == EFAULT, r)
 }
 

@@ -8,6 +8,7 @@
 
 use crate::harness::{fail_why, pass};
 use crate::helpers::*;
+use hk_syscall::Space;
 use hk_syscall::*;
 
 /// The line "`key` <n>" of /proc/vmstat
@@ -28,17 +29,17 @@ type Why = (&'static [u8], i64);
 
 /// Write `PAGES` new pages
 fn fault() -> Result<(), Why> {
+    let mut vm = Space::new();
     let len = PAGES * 4096;
     let rw = PROT_READ | PROT_WRITE;
-    let p = sys_mmap(0, len, rw, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let p = vm.mmap(0, len, rw, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if p < 0 {
         return Err((b"mmap", p));
     }
     for i in 0..PAGES {
-        // SAFETY: a page of the mapping above
-        unsafe { core::ptr::write_volatile((p as u64 + i * 4096) as *mut u8, 1) };
+        vm.put::<u8>(p as u64 + i * 4096, 1);
     }
-    sys_munmap(p as u64, len);
+    vm.munmap(p as u64, len);
     Ok(())
 }
 
@@ -99,16 +100,16 @@ pub fn majflt() -> i64 {
 /// Major faults of a read of /dev/vda's megabyte `MB` through a new
 /// mapping: (this process's, pgmajfault's)
 fn map_disk(fd: i64) -> Result<(i64, i64), Why> {
+    let mut vm = Space::new();
     const MB: u64 = 3 << 20;
-    let p = sys_mmap(0, 4096, PROT_READ, MAP_SHARED, fd as i32, MB);
+    let p = vm.mmap(0, 4096, PROT_READ, MAP_SHARED, fd as i32, MB);
     if p < 0 {
         return Err((b"mmap disk", p));
     }
     let (own, all) = (majflt(), counter(b"pgmajfault"));
-    // SAFETY: the page mapped above
-    unsafe { core::ptr::read_volatile(p as *const u8) };
+    vm.get::<u8>(p as u64);
     let d = (majflt() - own, counter(b"pgmajfault") - all);
-    sys_munmap(p as u64, 4096);
+    vm.munmap(p as u64, 4096);
     Ok(d)
 }
 

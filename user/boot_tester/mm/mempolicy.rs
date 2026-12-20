@@ -5,10 +5,12 @@
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::{linux_at_least, print, print_num, println};
+use hk_syscall::Heap;
 #[allow(unused_imports)]
+use hk_syscall::Space;
 use hk_syscall::{
-    PR_SET_DUMPABLE, sys_brk, sys_get_mempolicy, sys_mbind, sys_migrate_pages, sys_mmap,
-    sys_move_pages, sys_munmap, sys_set_mempolicy,
+    PR_SET_DUMPABLE, sys_get_mempolicy, sys_mbind, sys_migrate_pages, sys_move_pages,
+    sys_set_mempolicy,
 };
 
 // Policy modes
@@ -135,10 +137,11 @@ fn test_set_mempolicy_bind_node0() {
 /// Test: mbind on anonymous mapping
 #[allow(dead_code)]
 fn test_mbind_anonymous() {
+    let mut vm = Space::new();
     print(b"  mbind anonymous: ");
 
     // Create anonymous mapping
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -166,7 +169,7 @@ fn test_mbind_anonymous() {
     );
 
     // Clean up
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
 
     if ret == 0 {
         println(b"PASS");
@@ -245,10 +248,11 @@ fn test_migrate_pages_null_masks() {
 /// Test: move_pages query mode (nodes=NULL)
 #[allow(dead_code)]
 fn test_move_pages_query() {
+    let mut vm = Space::new();
     print(b"  move_pages query: ");
 
     // Create a page to query
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -265,7 +269,7 @@ fn test_move_pages_query() {
     }
 
     // Populate the page: Linux reports -EFAULT status for unmapped pages
-    unsafe { core::ptr::write_volatile(ptr as *mut u8, 1) };
+    vm.put::<u8>(ptr as u64, 1);
 
     let pages: [u64; 1] = [ptr as u64];
     let mut status: [i32; 1] = [-1];
@@ -278,7 +282,7 @@ fn test_move_pages_query() {
         0,
     );
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
 
     // Should return node 0 for single-node system
     if ret == 0 && status[0] == 0 {
@@ -295,9 +299,10 @@ fn test_move_pages_query() {
 /// Test: move_pages to node 0 (should succeed)
 #[allow(dead_code)]
 fn test_move_pages_node0() {
+    let mut vm = Space::new();
     print(b"  move_pages node0: ");
 
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -314,7 +319,7 @@ fn test_move_pages_node0() {
     }
 
     // Populate the page: Linux reports -EFAULT status for unmapped pages
-    unsafe { core::ptr::write_volatile(ptr as *mut u8, 1) };
+    vm.put::<u8>(ptr as u64, 1);
 
     let pages: [u64; 1] = [ptr as u64];
     let nodes: [i32; 1] = [0]; // Node 0
@@ -322,7 +327,7 @@ fn test_move_pages_node0() {
 
     let ret = sys_move_pages(0, &pages, Some(&nodes), &mut status, 0);
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
 
     if ret == 0 && status[0] == 0 {
         println(b"PASS");
@@ -338,9 +343,10 @@ fn test_move_pages_node0() {
 /// Test: move_pages to non-existent node (should fail per-page)
 #[allow(dead_code)]
 fn test_move_pages_invalid_node() {
+    let mut vm = Space::new();
     print(b"  move_pages invalid node: ");
 
-    let ptr = sys_mmap(
+    let ptr = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -364,7 +370,7 @@ fn test_move_pages_invalid_node() {
 
     let ret = sys_move_pages(0, &pages, Some(&nodes), &mut status, 0);
 
-    sys_munmap(ptr as u64, 4096);
+    vm.munmap(ptr as u64, 4096);
 
     // An invalid target node fails the whole call with ENODEV
     // (Linux mm/migrate.c do_pages_move)
@@ -669,9 +675,10 @@ fn fork_inherits() -> R {
 /// with MPOL_F_NODE the node of its page, faulted in if missing (Linux
 /// lookup_node), EFAULT if it cannot be read
 fn addr_policy() -> R {
+    let mut vm = Space::new();
     set1(MPOL_BIND, 1);
     let len = 2 * PAGE;
-    let p = sys_mmap(
+    let p = vm.mmap(
         0,
         len,
         PROT_READ | PROT_WRITE,
@@ -681,30 +688,29 @@ fn addr_policy() -> R {
     );
     check(b"mmap", p > 0, p)?;
     let a = p as u64;
-    let r = addr_checks(a);
-    sys_munmap(a, len);
+    let r = addr_checks(&vm, a);
+    vm.munmap(a, len);
     r?;
     let (r, _, _) = get1(a, MPOL_F_ADDR);
     check(b"unmapped", r == EFAULT, r)?;
-    let q = sys_mmap(0, PAGE, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let q = vm.mmap(0, PAGE, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     check(b"mmap none", q > 0, q)?;
     let (r1, p1, _) = get1(q as u64, MPOL_F_ADDR);
     let (r2, _, _) = get1(q as u64, MPOL_F_ADDR | MPOL_F_NODE);
-    sys_munmap(q as u64, PAGE);
+    vm.munmap(q as u64, PAGE);
     check(b"prot none", r1 == 0 && p1 == MPOL_DEFAULT, r1)?;
     check(b"prot none node", r2 == EFAULT, r2)
 }
 
 /// The MPOL_ADDR checks on the two fresh pages at `a`
-fn addr_checks(a: u64) -> R {
+fn addr_checks(vm: &Space, a: u64) -> R {
     let (r, p, m) = get1(a + 8, MPOL_F_ADDR);
     check(
         b"vma policy",
         r == 0 && p == MPOL_DEFAULT && m == 0,
         i64::from(p),
     )?;
-    // SAFETY: the first page is mapped writable
-    unsafe { core::ptr::write_volatile(a as *mut u8, 1) };
+    vm.put::<u8>(a, 1);
     let (r, p, _) = get1(a, MPOL_F_ADDR | MPOL_F_NODE);
     check(b"touched node", r == 0 && p == 0, r)?;
     let (r, p, _) = get1(a + PAGE, MPOL_F_ADDR | MPOL_F_NODE);
@@ -729,8 +735,8 @@ fn vma_is(a: u64, want: i32, mask: u64) -> R {
 }
 
 /// `pages` fresh anonymous read-write pages
-fn map_pages(pages: u64) -> Result<u64, (&'static [u8], i64)> {
-    let p = sys_mmap(
+fn map_pages(vm: &mut Space, pages: u64) -> Result<u64, (&'static [u8], i64)> {
+    let p = vm.mmap(
         0,
         pages * PAGE,
         PROT_READ | PROT_WRITE,
@@ -743,10 +749,10 @@ fn map_pages(pages: u64) -> Result<u64, (&'static [u8], i64)> {
 }
 
 /// Run `f` on `pages` fresh pages, unmapped after it
-fn with_pages(pages: u64, f: fn(u64) -> R) -> R {
-    let a = map_pages(pages)?;
-    let r = f(a);
-    sys_munmap(a, pages * PAGE);
+fn with_pages(vm: &mut Space, pages: u64, f: fn(&Space, u64) -> R) -> R {
+    let a = map_pages(vm, pages)?;
+    let r = f(vm, a);
+    vm.munmap(a, pages * PAGE);
     r
 }
 
@@ -756,7 +762,8 @@ fn with_pages(pages: u64, f: fn(u64) -> R) -> R {
 /// argument checks (EINVAL: flags, alignment, a wrapping range, the
 /// mode's nodes)
 fn mbind_policy() -> R {
-    with_pages(4, |a| {
+    let mut vm = Space::new();
+    with_pages(&mut vm, 4, |_, a| {
         let r = mbind1(a + PAGE, 2 * PAGE, MPOL_BIND, 1, 0);
         check(b"mbind bind", r == 0, r)?;
         vma_is(a, MPOL_DEFAULT, 0)?;
@@ -811,10 +818,11 @@ fn mbind_policy() -> R {
 /// except for MPOL_DEFAULT; a range with no VMA is EFAULT for every
 /// mode (Linux queue_pages_range, queue_pages_test_walk)
 fn mbind_holes() -> R {
-    let a = map_pages(3)?;
-    sys_munmap(a + PAGE, PAGE);
+    let mut vm = Space::new();
+    let a = map_pages(&mut vm, 3)?;
+    vm.munmap(a + PAGE, PAGE);
     let r = holes(a);
-    sys_munmap(a, 3 * PAGE);
+    vm.munmap(a, 3 * PAGE);
     r?;
     let r = mbind1(a, PAGE, MPOL_DEFAULT, 0, 0);
     check(b"unmapped", r == EFAULT, r)
@@ -845,9 +853,9 @@ fn holes(a: u64) -> R {
 /// is); untouched pages and MPOL_DEFAULT check nothing (Linux
 /// queue_folios_pte_range, strictly_unmovable)
 fn mbind_strict() -> R {
-    with_pages(2, |a| {
-        // SAFETY: the first page is mapped writable
-        unsafe { core::ptr::write_volatile(a as *mut u8, 1) };
+    let mut vm = Space::new();
+    with_pages(&mut vm, 2, |vm, a| {
+        vm.put::<u8>(a, 1);
         let r = mbind1(a, 2 * PAGE, MPOL_BIND, 1, MPOL_MF_STRICT);
         check(b"strict on node 0", r == 0, r)?;
         vma_is(a, MPOL_BIND, 1)?;
@@ -869,8 +877,9 @@ fn mbind_strict() -> R {
 /// MBIND_FORK: a child's VMAs keep their policies (Linux dup_mmap:
 /// vma_dup_policy)
 fn mbind_fork() -> R {
+    let mut vm = Space::new();
     use hk_syscall::{sys_exit, sys_fork, sys_wait4};
-    with_pages(2, |a| {
+    with_pages(&mut vm, 2, |_, a| {
         let r = mbind1(a + PAGE, PAGE, MPOL_INTERLEAVE, 1, 0);
         check(b"mbind", r == 0, r)?;
         let pid = sys_fork();
@@ -890,20 +899,22 @@ fn mbind_fork() -> R {
 /// pages are a VMA of their own, with none (Linux do_brk_flags:
 /// !vma_policy(vma))
 fn mbind_brk() -> R {
-    let b0 = sys_brk(0) as u64;
+    // SAFETY: this program has no allocator
+    let mut heap = unsafe { Heap::take() };
+    let b0 = Heap::end() as u64;
     let base = (b0 + PAGE - 1) & !(PAGE - 1);
-    let r = brk_steps(base);
-    sys_brk(b0);
+    let r = brk_steps(&mut heap, base);
+    heap.brk(b0);
     r
 }
 
-fn brk_steps(base: u64) -> R {
-    let r = sys_brk(base + PAGE) as u64;
+fn brk_steps(heap: &mut Heap, base: u64) -> R {
+    let r = heap.brk(base + PAGE) as u64;
     check(b"brk one page", r == base + PAGE, r as i64)?;
     let r = mbind1(base, PAGE, MPOL_BIND, 1, 0);
     check(b"mbind heap", r == 0, r)?;
     vma_is(base, MPOL_BIND, 1)?;
-    let r = sys_brk(base + 2 * PAGE) as u64;
+    let r = heap.brk(base + 2 * PAGE) as u64;
     check(b"brk grow", r == base + 2 * PAGE, r as i64)?;
     vma_is(base + PAGE, MPOL_DEFAULT, 0)?;
     vma_is(base, MPOL_BIND, 1)

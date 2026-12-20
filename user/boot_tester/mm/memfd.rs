@@ -18,11 +18,12 @@
 use crate::harness::T;
 use crate::helpers::read_file;
 use crate::path::Path;
+use hk_syscall::Space;
 use hk_syscall::{
     F_ADD_SEALS, F_GET_SEALS, F_GETFD, F_GETFL, MAP_PRIVATE, MAP_SHARED, O_RDONLY, PROT_READ,
     PROT_WRITE, Stat, sys_close, sys_exit, sys_fallocate, sys_fchmod, sys_fcntl, sys_fork,
-    sys_fstat, sys_ftruncate, sys_memfd_create, sys_mmap, sys_mprotect, sys_munmap, sys_open,
-    sys_pwrite64, sys_readlink, sys_wait4, sys_write,
+    sys_fstat, sys_ftruncate, sys_memfd_create, sys_open, sys_pwrite64, sys_readlink, sys_wait4,
+    sys_write,
 };
 
 const MFD_CLOEXEC: u32 = 1;
@@ -140,11 +141,12 @@ fn get(fd: i64) -> i64 {
     sys_fcntl(fd as i32, F_GET_SEALS, 0)
 }
 
-fn map(fd: i64, prot: u32, flags: u32) -> i64 {
-    sys_mmap(0, 4096, prot, flags, fd as i32, 0)
+fn map(vm: &mut Space, fd: i64, prot: u32, flags: u32) -> i64 {
+    vm.mmap(0, 4096, prot, flags, fd as i32, 0)
 }
 
 fn seals() {
+    let mut vm = Space::new();
     let mut t = T::new(b"MEMFD_SEALS");
     let rw = PROT_READ | PROT_WRITE;
     // Not sealable: sealed with F_SEAL_SEAL (also any tmpfs file)
@@ -195,30 +197,30 @@ fn seals() {
     );
     t.eq(b"write inside", sys_pwrite64(fd as i32, &buf[..1], 0), 1);
 
-    let m = map(fd, rw, MAP_SHARED);
+    let m = map(&mut vm, fd, rw, MAP_SHARED);
     t.ok(b"map", m > 0, m);
     t.eq(b"write busy", add(fd, WRITE), EBUSY);
-    sys_munmap(m as u64, 4096);
+    vm.munmap(m as u64, 4096);
     // Unknown high mmap flags (MAP_HUGE_* size bits without MAP_HUGETLB)
     // are ignored, never taken for kernel VMA state: still counted
-    let hm = map(fd, rw, MAP_SHARED | 0x4000_0000);
+    let hm = map(&mut vm, fd, rw, MAP_SHARED | 0x4000_0000);
     t.ok(b"map high bit", hm > 0, hm);
     t.eq(b"high bit busy", add(fd, WRITE), EBUSY);
-    sys_munmap(hm as u64, 4096);
+    vm.munmap(hm as u64, 4096);
     t.eq(b"write seal", add(fd, WRITE), 0);
     t.eq(
         b"write sealed",
         sys_pwrite64(fd as i32, &buf[..1], 0),
         EPERM,
     );
-    t.eq(b"map shared rw", map(fd, rw, MAP_SHARED), EPERM);
-    let r = map(fd, PROT_READ, MAP_SHARED);
+    t.eq(b"map shared rw", map(&mut vm, fd, rw, MAP_SHARED), EPERM);
+    let r = map(&mut vm, fd, PROT_READ, MAP_SHARED);
     t.ok(b"map shared ro", r > 0, r);
-    t.eq(b"mprotect", sys_mprotect(r as u64, 4096, rw), EACCES);
-    sys_munmap(r as u64, 4096);
-    let pm = map(fd, rw, MAP_PRIVATE);
+    t.eq(b"mprotect", vm.mprotect(r as u64, 4096, rw), EACCES);
+    vm.munmap(r as u64, 4096);
+    let pm = map(&mut vm, fd, rw, MAP_PRIVATE);
     t.ok(b"map private", pm > 0, pm);
-    sys_munmap(pm as u64, 4096);
+    vm.munmap(pm as u64, 4096);
     t.eq(b"seals", get(fd), (SHRINK | GROW | WRITE) as i64);
     t.eq(b"seal seal", add(fd, SEAL), 0);
     t.eq(b"sealed", add(fd, EXEC), EPERM);
@@ -227,15 +229,15 @@ fn seals() {
     // FUTURE_WRITE: a mapping made before stays writable
     let fd = sys_memfd_create(c"f", MFD_ALLOW_SEALING);
     sys_ftruncate(fd as i32, 4096);
-    let m = map(fd, rw, MAP_SHARED);
+    let m = map(&mut vm, fd, rw, MAP_SHARED);
     t.eq(b"future", add(fd, FUTURE_WRITE), 0);
     if m > 0 {
         // SAFETY: a shared mapping of 4096 bytes made above
         unsafe { (m as *mut u8).write_volatile(5) };
-        sys_munmap(m as u64, 4096);
+        vm.munmap(m as u64, 4096);
     }
     t.eq(b"future write", sys_write(fd as u64, &buf[..1]), EPERM);
-    t.eq(b"future map", map(fd, rw, MAP_SHARED), EPERM);
+    t.eq(b"future map", map(&mut vm, fd, rw, MAP_SHARED), EPERM);
     sys_close(fd as u64);
 
     // EXEC on an executable file implies the write seals

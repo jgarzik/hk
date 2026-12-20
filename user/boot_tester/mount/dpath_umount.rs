@@ -19,9 +19,10 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::harness::T;
 use crate::helpers::{BlkDev, find_blkdev};
 use crate::net::sk::now_ms;
+use hk_syscall::Space;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_SHARED, PROT_READ, PROT_WRITE, sys_chdir, sys_exit, sys_fork, sys_getcwd,
-    sys_mkdir, sys_mmap, sys_mount, sys_munmap, sys_rmdir, sys_sched_yield, sys_umount2, sys_wait4,
+    sys_mkdir, sys_mount, sys_rmdir, sys_sched_yield, sys_umount2, sys_wait4,
 };
 
 /// Directories in the chain: enough that one walk takes long enough
@@ -138,8 +139,9 @@ fn remove_chain(t: &mut T) {
 }
 
 fn race(t: &mut T, dev: &BlkDev) {
+    let mut vm = Space::new();
     let c = chain();
-    let p = sys_mmap(
+    let p = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -205,7 +207,7 @@ fn race(t: &mut T, dev: &BlkDev) {
         i64::from(sh.bad.load(Ordering::Acquire)),
         0,
     );
-    sys_munmap(p as u64, 4096);
+    vm.munmap(p as u64, 4096);
 }
 
 /// The child: each round, stand in the ramfs and walk out of it

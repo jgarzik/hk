@@ -11,10 +11,11 @@
 
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev};
+use hk_syscall::Anon;
+use hk_syscall::Space;
 use hk_syscall::{
-    IoIn, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_RDWR, PROT_READ, PROT_WRITE, Remote, sys_close,
-    sys_getpid, sys_mmap, sys_mprotect, sys_munmap, sys_open, sys_pread64, sys_process_vm_writev,
-    sys_pwrite64,
+    IoIn, MAP_SHARED, O_RDWR, PROT_READ, PROT_WRITE, Remote, sys_close, sys_getpid, sys_open,
+    sys_pread64, sys_process_vm_writev, sys_pwrite64,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
@@ -23,13 +24,14 @@ const PAGE: u64 = 4096;
 const OFF: u64 = (9 << 20) + 7 * 65536;
 
 pub fn run_tests() {
+    let mut vm = Space::new();
     let Some(p3) = find_blkdev(b"vd", 16384) else {
         report_r(b"BLK_MMAP_DIRTY", check(b"no vda3", false, 0));
         return;
     };
     let b = open(&p3, O_RDWR);
     let d = open(&p3, O_RDWR | O_DIRECT);
-    let cases: [(&[u8], fn(u64) -> R); 2] = [
+    let cases: [(&[u8], fn(&Space, u64) -> R); 2] = [
         (b"BLK_MMAP_MPROTECT", mprotect_rw),
         (b"BLK_MMAP_PROCESS_VM", process_vm),
     ];
@@ -38,7 +40,7 @@ pub fn run_tests() {
         let r = if b < 0 || d < 0 {
             check(b"open", false, i64::from(b.min(d)))
         } else {
-            mapped(b, d, off, t)
+            mapped(&mut vm, b, d, off, t)
         };
         report_r(name, r);
     }
@@ -63,55 +65,42 @@ const MSG: &[u8; 8] = b"dirty!!!";
 /// Map page `off` of vda3 shared and writable, fault it in by a read,
 /// run `t` on it (which writes MSG at its start), unmap, then check
 /// with a direct read that MSG reached the disk; the pattern goes back
-fn mapped(b: i32, d: i32, off: u64, t: fn(u64) -> R) -> R {
-    let m = sys_mmap(0, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, b, off);
+fn mapped(vm: &mut Space, b: i32, d: i32, off: u64, t: fn(&Space, u64) -> R) -> R {
+    let m = vm.mmap(0, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, b, off);
     check(b"mmap", m > 0, m)?;
     let m = m as u64;
-    // SAFETY: inside the mapping
-    let first = unsafe { core::ptr::read_volatile(m as *const u8) };
-    let r = t(m);
-    sys_munmap(m, PAGE);
+    let first = vm.get::<u8>(m);
+    let r = t(vm, m);
+    vm.munmap(m, PAGE);
     check(b"read fault", first == pat(off), i64::from(first))?;
     r?;
-    let buf = sys_mmap(
-        0,
-        PAGE,
-        PROT_READ | PROT_WRITE,
-        MAP_PRIVATE | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    check(b"buffer", buf > 0, buf)?;
-    let p = buf as *mut u8;
-    // SAFETY: the mapping just made, zeroed, used through `got` only
-    let got = unsafe { core::slice::from_raw_parts_mut(p, PAGE as usize) };
+    let mut buf = Anon::new(PAGE as usize).map_err(|e| (&b"buffer"[..], e))?;
+    let got = buf.bytes_mut(0, PAGE as usize);
     let n = sys_pread64(d, &mut *got, off as i64);
     let (ok, first_got) = (got[..8] == *MSG, got[0]);
     for (i, x) in got.iter_mut().enumerate() {
         *x = pat(off + i as u64);
     }
     let w = sys_pwrite64(d, &*got, off as i64);
-    sys_munmap(buf as u64, PAGE);
     check(b"direct read", n == PAGE as i64, n)?;
     check(b"on disk", ok, i64::from(first_got))?;
     check(b"restore", w == PAGE as i64, w)
 }
 
 /// mprotect PROT_READ, then PROT_READ|PROT_WRITE, then a store
-fn mprotect_rw(m: u64) -> R {
-    let r = sys_mprotect(m, PAGE, PROT_READ);
+fn mprotect_rw(vm: &Space, m: u64) -> R {
+    let r = vm.mprotect(m, PAGE, PROT_READ);
     check(b"mprotect R", r == 0, r)?;
-    let r = sys_mprotect(m, PAGE, PROT_READ | PROT_WRITE);
+    let r = vm.mprotect(m, PAGE, PROT_READ | PROT_WRITE);
     check(b"mprotect RW", r == 0, r)?;
     for (i, &c) in MSG.iter().enumerate() {
-        // SAFETY: inside the writable mapping
-        unsafe { core::ptr::write_volatile((m + i as u64) as *mut u8, c) };
+        vm.put::<u8>(m + i as u64, c);
     }
     Ok(())
 }
 
 /// process_vm_writev into this very process
-fn process_vm(m: u64) -> R {
+fn process_vm(_: &Space, m: u64) -> R {
     let local = [IoIn::new(MSG)];
     let remote = [Remote { addr: m, len: 8 }];
     // SAFETY: the caller's mapping, with no reference to it

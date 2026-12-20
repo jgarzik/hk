@@ -62,15 +62,16 @@
 use core::sync::atomic::{AtomicI32, Ordering};
 
 use crate::harness::{R, check, report_r};
+use hk_syscall::Map;
 use hk_syscall::{
     CLONE_NEWIPC, CLONE_SYSVSEM, Int, SYS_MSGCTL, SYS_SEMCTL, SYS_SHMCTL, Semctl, msg, sem, shm,
     sys_clone, sys_semctl_getall, sys_unshare, syscall6,
 };
 use hk_syscall::{
     IPC_CREAT, IPC_EXCL, IPC_NOWAIT, IPC_PRIVATE, MAP_ANONYMOUS, MAP_SHARED, PROT_READ, PROT_WRITE,
-    Sembuf, Timespec, sys_clock_gettime, sys_exit, sys_fork, sys_mmap, sys_msgctl, sys_msgget,
-    sys_msgrcv, sys_msgsnd, sys_munmap, sys_semctl, sys_semget, sys_semop, sys_semtimedop,
-    sys_setuid, sys_shmctl, sys_shmget, sys_wait4,
+    Sembuf, Timespec, sys_clock_gettime, sys_exit, sys_fork, sys_msgctl, sys_msgget, sys_msgrcv,
+    sys_msgsnd, sys_semctl, sys_semget, sys_semop, sys_semtimedop, sys_setuid, sys_shmctl,
+    sys_shmget, sys_wait4,
 };
 
 const SIGCHLD: u64 = 17;
@@ -106,26 +107,11 @@ pub fn run_tests() {
     report_r(b"MSG_STAT_STRESS", msg_stat_stress());
 }
 
-/// A shared anonymous array of `n` i32s, zeroed
-fn shared(n: usize) -> &'static [AtomicI32] {
+/// Shared anonymous memory for `n` i32s, zeroed
+fn shared(n: usize) -> Map {
     let len = (n * 4).next_multiple_of(4096) as u64;
-    let p = sys_mmap(
-        0,
-        len,
-        PROT_READ | PROT_WRITE,
-        MAP_SHARED | MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    assert!(p > 0, "mmap");
-    // SAFETY: a fresh zeroed MAP_SHARED mapping of at least n i32s,
-    // never unmapped while the slice is used (see `unshare`)
-    unsafe { core::slice::from_raw_parts(p as *const AtomicI32, n) }
-}
-
-fn unshare(s: &[AtomicI32]) {
-    let len = (s.len() * 4).next_multiple_of(4096) as u64;
-    sys_munmap(s.as_ptr() as u64, len);
+    let flags = MAP_SHARED | MAP_ANONYMOUS;
+    Map::new(len, PROT_READ | PROT_WRITE, flags, -1, 0).expect("mmap")
 }
 
 /// Run `f(i)` in `PROCS` children at once; true if all exited 0
@@ -176,7 +162,8 @@ fn rmid_keys(base: i32) {
 }
 
 fn get_race() -> R {
-    let ids = shared(PROCS * KEYS);
+    let ids_map = shared(PROCS * KEYS);
+    let ids = ids_map.ints(0, PROCS * KEYS);
     let ran = in_children(create, ids);
     rmid_keys(KEY_BASE);
     let r = (|| {
@@ -191,9 +178,10 @@ fn get_race() -> R {
         }
         Ok(())
     })();
-    unshare(ids);
+    ids_map.unmap();
     r?;
-    let res = shared(PROCS * KEYS);
+    let res_map = shared(PROCS * KEYS);
+    let res = res_map.ints(0, PROCS * KEYS);
     let ran = in_children(create_excl, res);
     rmid_keys(KEY_BASE + KEYS as i32);
     let r = (|| {
@@ -207,7 +195,7 @@ fn get_race() -> R {
         }
         Ok(())
     })();
-    unshare(res);
+    res_map.unmap();
     r
 }
 
@@ -337,12 +325,13 @@ fn sem_mutex_stress() -> R {
     let set = Set::new(1);
     check(b"semget", set.0 >= 0, set.0 as i64)?;
     set.set(0, 1);
-    let sh = shared(2 + PROCS);
+    let sh_map = shared(2 + PROCS);
+    let sh = sh_map.ints(0, 2 + PROCS);
     sh[0].store(set.0, Ordering::Relaxed);
     let ran = in_children(mutex_child, sh);
     let count = sh[1].load(Ordering::Relaxed) as i64;
     let failed = (0..PROCS).any(|i| sh[2 + i].load(Ordering::Relaxed) != 0);
-    unshare(sh);
+    sh_map.unmap();
     check(b"children", ran && !failed, 0)?;
     check(b"count", count == (PROCS * ROUNDS) as i64, count)?;
     check(b"value 1", set.get(0) == 1, set.get(0))
@@ -363,7 +352,8 @@ fn sem_getall_sum() -> R {
     let set = Set::new(2);
     check(b"semget", set.0 >= 0, set.0 as i64)?;
     set.set(0, UNITS as u64);
-    let sh = shared(1);
+    let sh_map = shared(1);
+    let sh = sh_map.ints(0, 1);
     sh[0].store(set.0, Ordering::Relaxed);
     let mut pids = [0i64; 2];
     for (i, p) in pids.iter_mut().enumerate() {
@@ -388,7 +378,7 @@ fn sem_getall_sum() -> R {
         let mut ws = 0;
         sys_wait4(p, Some(&mut ws), 0, None);
     }
-    unshare(sh);
+    sh_map.unmap();
     check(b"sum", bad.is_none(), bad.unwrap_or(0) as i64)
 }
 
@@ -437,7 +427,8 @@ fn undo_sysvsem_child(id: i32) -> u64 {
 fn sem_undo_unshare_ipc() -> R {
     let set = Set::new(1);
     check(b"semget", set.0 >= 0, set.0 as i64)?;
-    let flag = shared(1);
+    let flag_map = shared(1);
+    let flag = flag_map.ints(0, 1);
     let pid = sys_fork();
     if pid == 0 {
         let op = [Sembuf::new(0, 3, UNDO)];
@@ -456,7 +447,7 @@ fn sem_undo_unshare_ipc() -> R {
     flag[0].store(2, Ordering::Release);
     let mut ws = 0;
     sys_wait4(pid, Some(&mut ws), 0, None);
-    unshare(flag);
+    flag_map.unmap();
     check(b"semop and unshare", ok, 0)?;
     check(b"undone at unshare", v == 0, v)
 }
@@ -647,14 +638,15 @@ fn sem_mixed_stress() -> R {
     check(b"semget", set.0 >= 0, set.0 as i64)?;
     set.set(0, 1);
     set.set(2, 50);
-    let sh = shared(2 + PROCS);
+    let sh_map = shared(2 + PROCS);
+    let sh = sh_map.ints(0, 2 + PROCS);
     sh[0].store(set.0, Ordering::Relaxed);
     let ran = in_children(mixed_child, sh);
     let count = sh[1].load(Ordering::Relaxed) as i64;
     let failed = (0..PROCS)
         .map(|i| sh[2 + i].load(Ordering::Relaxed) as i64)
         .find(|&r| r != 0);
-    unshare(sh);
+    sh_map.unmap();
     check(b"children", ran, 0)?;
     check(b"semop", failed.is_none(), failed.unwrap_or(0))?;
     check(b"count", count == (2 * MIXED_ROUNDS) as i64, count)?;
@@ -747,7 +739,8 @@ fn msg_child(i: usize, out: &[AtomicI32]) {
 fn msg_stat_stress() -> R {
     let id = sys_msgget(IPC_PRIVATE, IPC_CREAT | 0o600) as i32;
     check(b"msgget", id >= 0, id as i64)?;
-    let sh = shared(3);
+    let sh_map = shared(3);
+    let sh = sh_map.ints(0, 3);
     sh[0].store(id, Ordering::Relaxed);
     let mut pids = [0i64; 2];
     for (i, p) in pids.iter_mut().enumerate() {
@@ -778,7 +771,7 @@ fn msg_stat_stress() -> R {
     let failed = (1..3)
         .map(|i| sh[i].load(Ordering::Relaxed))
         .find(|&r| r != 0);
-    unshare(sh);
+    sh_map.unmap();
     sys_msgctl(id, msg::IPC_RMID, 0);
     check(b"children", failed.is_none(), failed.unwrap_or(0) as i64)?;
     check(b"snapshot", bad.is_none(), bad.unwrap_or(0))

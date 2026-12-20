@@ -39,14 +39,15 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
+use hk_syscall::Space;
 use hk_syscall::{
     AT_EMPTY_PATH, AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, FIOCLEX, FIONBIO,
     FIONCLEX, Int, IoIn, IoOut, Ioctl, LinuxStatFs, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED,
     O_CREAT, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, PROC_SUPER_MAGIC, PROT_READ, STATX_BASIC_STATS,
     SYS_FSTAT, SYS_FSTATFS, SYS_READV, Span, Statx, sys_close, sys_fcntl, sys_fstatfs,
-    sys_ftruncate, sys_getrandom, sys_ioctl, sys_lseek, sys_mmap, sys_munmap, sys_open, sys_pipe2,
-    sys_pread64, sys_preadv, sys_preadv2, sys_pwrite64, sys_pwritev, sys_pwritev2, sys_read,
-    sys_readv, sys_statfs, sys_statx, sys_unlink, sys_write, sys_writev, syscall6,
+    sys_ftruncate, sys_getrandom, sys_ioctl, sys_lseek, sys_open, sys_pipe2, sys_pread64,
+    sys_preadv, sys_preadv2, sys_pwrite64, sys_pwritev, sys_pwritev2, sys_read, sys_readv,
+    sys_statfs, sys_statx, sys_unlink, sys_write, sys_writev, syscall6,
 };
 
 // RWF flags for preadv2/pwritev2
@@ -1508,19 +1509,20 @@ fn test_trunc_tail() {
 /// source fault must not wait on the page lock the write holds (Linux
 /// generic_perform_write faults the source in before locking)
 fn test_write_own_map() {
+    let mut vm = Space::new();
     let path = c"/tmp/write_own_map";
     let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
     let mut buf = [b'a'; 8192];
     buf[4096..].fill(b'b');
     let w = sys_pwrite64(fd, &buf, 0);
-    let map = sys_mmap(0, 8192, PROT_READ, MAP_SHARED, fd, 0);
+    let map = vm.mmap(0, 8192, PROT_READ, MAP_SHARED, fd, 0);
     let (w1, w2) = if map > 0 {
         let m = map as u64;
         // SAFETY: the test's own mapping, with no reference to it
         let w1 = sys_pwrite64(fd, unsafe { Span::new(m as *mut u8, 4096) }, 0);
         // SAFETY: its second page
         let w2 = sys_pwrite64(fd, unsafe { Span::new((m + 4096) as *mut u8, 4096) }, 0);
-        sys_munmap(m, 8192);
+        vm.munmap(m, 8192);
         (w1, w2)
     } else {
         (map, map)
@@ -1546,9 +1548,10 @@ fn test_write_own_map() {
 /// move the first segment and return its length; readv advances the
 /// position by just that
 fn test_iov_partial_fault() {
+    let mut vm = Space::new();
     let path = c"/tmp/iov_partial";
     let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
-    let bad = sys_mmap(0, 4096, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let bad = vm.mmap(0, 4096, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     let data = [b'c'; 10];
     let mut back = [0u8; 10];
     let mut w = -1;
@@ -1575,7 +1578,7 @@ fn test_iov_partial_fault() {
         ];
         r = sys_readv(fd as u64, &mut iov);
         pos = sys_lseek(fd, 0, 1);
-        sys_munmap(bad as u64, 4096);
+        vm.munmap(bad as u64, 4096);
     }
     sys_close(fd as u64);
     sys_unlink(path);
@@ -1598,14 +1601,15 @@ fn test_iov_partial_fault() {
 /// copies). A pipe read is EFAULT instead and consumes nothing (Linux
 /// pipe_read): the data is still there for a good buffer
 fn test_rw_straddle() {
+    let mut vm = Space::new();
     let path = c"/tmp/rw_straddle";
     let fd = sys_open(path, O_CREAT | O_RDWR | O_TRUNC, 0o644) as i32;
     let fill = [b'x'; 8192];
     sys_write(fd as u64, &fill);
-    let base = sys_mmap(0, 8192, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let base = vm.mmap(0, 8192, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     let (mut r, mut w, mut pr) = (-1, -1, -1);
     if base > 0 {
-        sys_munmap(base as u64 + 4096, 4096);
+        vm.munmap(base as u64 + 4096, 4096);
         let p = (base as u64 + 2048) as *mut u8;
         // SAFETY: half mapped, with no reference to it while a call uses
         // it; the kernel refuses the rest
@@ -1630,7 +1634,7 @@ fn test_rw_straddle() {
             sys_close(pfd[0] as u64);
             sys_close(pfd[1] as u64);
         }
-        sys_munmap(base as u64, 4096);
+        vm.munmap(base as u64, 4096);
     }
     sys_close(fd as u64);
     sys_unlink(path);
@@ -1651,11 +1655,12 @@ fn test_rw_straddle() {
 /// store's data whole or not at all (EFAULT), so "12" alone is never
 /// stored
 fn test_sysctl_partial_fault() {
+    let mut vm = Space::new();
     let path = c"/proc/sys/vm/dirty_expire_centisecs";
     let fd = sys_open(path, O_RDWR, 0) as i32;
     let mut before = [0u8; 32];
     let nb = sys_read(fd as u64, &mut before);
-    let bad = sys_mmap(0, 4096, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let bad = vm.mmap(0, 4096, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     let head = *b"12";
     let iov = [
         IoIn::new(&head),
@@ -1668,7 +1673,7 @@ fn test_sysctl_partial_fault() {
     let mut after = [0u8; 32];
     sys_lseek(fd, 0, 0);
     let na = sys_read(fd as u64, &mut after);
-    sys_munmap(bad as u64, 4096);
+    vm.munmap(bad as u64, 4096);
     sys_close(fd as u64);
     if fd >= 0 && w == -14 && nb > 0 && na == nb && before == after {
         pass(b"SYSCTL_PARTIAL_FAULT");

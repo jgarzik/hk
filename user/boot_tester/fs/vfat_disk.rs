@@ -74,13 +74,13 @@ use crate::path::Path;
 use crate::proc::sysfs::each_entry;
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicI32, Ordering};
+use hk_syscall::Space;
 use hk_syscall::sys_fsync;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_SHARED, O_CREAT, O_RDONLY, O_RDWR, O_WRONLY, PROT_READ, PROT_WRITE, Stat,
-    Timespec, UTIME_OMIT, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_mkdir, sys_mmap,
-    sys_mount, sys_munmap, sys_open, sys_pread64, sys_pwrite64, sys_read, sys_rename, sys_rmdir,
-    sys_sched_yield, sys_stat, sys_sync, sys_umount2, sys_unlink, sys_utimensat, sys_wait4,
-    sys_write,
+    Timespec, UTIME_OMIT, sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_mkdir, sys_mount,
+    sys_open, sys_pread64, sys_pwrite64, sys_read, sys_rename, sys_rmdir, sys_sched_yield,
+    sys_stat, sys_sync, sys_umount2, sys_unlink, sys_utimensat, sys_wait4, sys_write,
 };
 
 const MNT: &CStr = c"/tmp/vdk";
@@ -619,8 +619,9 @@ fn wait_for(w: &AtomicI32, v: i32) {
 /// VFAT_UNLINK_RACE: per round the parent makes U<n>, the child opens
 /// it and reads it in a loop, the parent unlinks it meanwhile
 fn unlink_race(dev: &CStr) {
+    let mut vm = Space::new();
     let mut t = T::new(b"VFAT_UNLINK_RACE");
-    let p = sys_mmap(
+    let p = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -671,7 +672,7 @@ fn unlink_race(dev: &CStr) {
     let mut ws = 0;
     sys_wait4(pid, Some(&mut ws), 0, None);
     t.eq(b"child", ws as i64, 0);
-    sys_munmap(p as u64, 4096);
+    vm.munmap(p as u64, 4096);
     t.eq(b"umount", sys_umount2(MNT, 0), 0);
     t.eq(b"remount", mount(dev), 0);
     let mut live = 0;

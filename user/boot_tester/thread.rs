@@ -100,6 +100,58 @@ impl<const N: usize> Thread<N> {
     }
 }
 
+/// A value the threads of a test share, put here before they start
+///
+/// # Invariants
+/// `full` is 2 exactly while `val` holds a value, which is then only read.
+pub struct Slot<T> {
+    val: UnsafeCell<Option<T>>,
+    full: AtomicU32,
+}
+
+// SAFETY: `get` hands out shared references only, `set` and `take` move the
+// value, each between threads
+unsafe impl<T: Send + Sync> Sync for Slot<T> {}
+
+impl<T> Slot<T> {
+    pub const fn new() -> Self {
+        Self {
+            val: UnsafeCell::new(None),
+            full: AtomicU32::new(0),
+        }
+    }
+
+    /// Put `v` in; panics if the slot is not empty
+    pub fn set(&'static self, v: T) -> &'static T {
+        assert!(cas(&self.full, 0, 1) == 0, "the slot is in use");
+        // SAFETY: empty, so nothing refers to it, and 1 keeps others out
+        unsafe { *self.val.get() = Some(v) };
+        self.full.store(2, Ordering::Release);
+        self.get()
+    }
+
+    /// The value; panics if there is none
+    pub fn get(&'static self) -> &'static T {
+        assert!(self.full.load(Ordering::Acquire) == 2, "the slot is empty");
+        // SAFETY: full, so written and only read
+        let v = unsafe { &*self.val.get() };
+        v.as_ref().expect("a full slot")
+    }
+
+    /// Take the value out
+    ///
+    /// # Safety
+    /// No reference [`Self::set`] or [`Self::get`] gave is used from here on:
+    /// the threads that had one are over.
+    pub unsafe fn take(&'static self) -> T {
+        assert!(cas(&self.full, 2, 1) == 2, "the slot is empty");
+        // SAFETY: the caller's contract, and 1 keeps others out
+        let v = unsafe { (*self.val.get()).take() };
+        self.full.store(0, Ordering::Release);
+        v.expect("a full slot")
+    }
+}
+
 /// What [`Thread::start`] shares, and all a task may
 pub const THREAD_FLAGS: u64 = CLONE_VM
     | CLONE_FS

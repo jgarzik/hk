@@ -17,6 +17,7 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{host_mode, print, print_num, println, skip};
+use hk_syscall::Space;
 use hk_syscall::{
     EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLET, EPOLLIN, EPOLLONESHOT,
     EPOLLOUT, EpollEvent, O_NONBLOCK, Timespec, epoll_wait_raw, sys_close, sys_epoll_create,
@@ -721,10 +722,11 @@ fn test_epoll_et_rearm() {
 /// maxevents past the old 4096 cap works (Linux EP_MAX_EVENTS is
 /// INT_MAX / sizeof(epoll_event)); more than that is EINVAL
 fn test_epoll_maxevents() {
+    let mut vm = Space::new();
     let step = (|| {
         const N: usize = 8192;
         let size = core::mem::size_of::<EpollEvent>();
-        let buf = hk_syscall::sys_mmap(0, (N * size) as u64, 3, 0x22, -1, 0);
+        let buf = vm.mmap(0, (N * size) as u64, 3, 0x22, -1, 0);
         let epfd = sys_epoll_create1(0) as i32;
         let efd = sys_eventfd2(1, 0) as i32;
         if buf < 0 || epfd < 0 || efd < 0 {
@@ -740,7 +742,7 @@ fn test_epoll_maxevents() {
         let over = unsafe { epoll_wait_raw(epfd, out, max + 1, 0) };
         sys_close(efd as u64);
         sys_close(epfd as u64);
-        hk_syscall::sys_munmap(buf as u64, (N * size) as u64);
+        vm.munmap(buf as u64, (N * size) as u64);
         if n != 1 {
             2
         } else if over != EINVAL {

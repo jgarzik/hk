@@ -6,12 +6,13 @@
 use crate::harness::pass;
 use crate::helpers::{print, print_num, println};
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     AT_FDCWD, LinuxStatFs, MAP_PRIVATE, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PROT_READ, sys_chmod,
-    sys_chown, sys_close, sys_execve, sys_exit, sys_fork, sys_link, sys_mkdir, sys_mknod, sys_mmap,
-    sys_mount, sys_mprotect, sys_munmap, sys_open, sys_read, sys_removexattr, sys_rename,
-    sys_rmdir, sys_setresgid, sys_setresuid, sys_setxattr, sys_statfs, sys_symlink, sys_truncate,
-    sys_umount2, sys_unlink, sys_utimensat, sys_wait4, sys_write,
+    sys_chown, sys_close, sys_execve, sys_exit, sys_fork, sys_link, sys_mkdir, sys_mknod,
+    sys_mount, sys_open, sys_read, sys_removexattr, sys_rename, sys_rmdir, sys_setresgid,
+    sys_setresuid, sys_setxattr, sys_statfs, sys_symlink, sys_truncate, sys_umount2, sys_unlink,
+    sys_utimensat, sys_wait4, sys_write,
 };
 
 const EPERM: i64 = -1;
@@ -157,6 +158,7 @@ fn test_mountpoint_busy() {
 
 /// PROT_EXEC of a file on a noexec mount: mmap EPERM, mprotect EACCES
 fn test_noexec_mmap() {
+    let mut vm = Space::new();
     let n = b"MOUNT_NOEXEC_MMAP";
     let mp = c"/tmp/mnt_nxm";
     let file = c"/tmp/mnt_nxm/f";
@@ -167,18 +169,18 @@ fn test_noexec_mmap() {
     sys_write(fd as u64, &page);
     sys_close(fd as u64);
     let fd = sys_open(file, O_RDONLY, 0);
-    let r = sys_mmap(0, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd as i32, 0);
+    let r = vm.mmap(0, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd as i32, 0);
     f += chk(n, b"mmap exec", r, EPERM);
-    let a = sys_mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd as i32, 0);
+    let a = vm.mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd as i32, 0);
     f += chk(n, b"mmap read", (a > 0) as i64, 1);
     if a > 0 {
         f += chk(
             n,
             b"mprotect exec",
-            sys_mprotect(a as u64, 4096, PROT_READ | PROT_EXEC),
+            vm.mprotect(a as u64, 4096, PROT_READ | PROT_EXEC),
             EACCES,
         );
-        sys_munmap(a as u64, 4096);
+        vm.munmap(a as u64, 4096);
     }
     sys_close(fd as u64);
     sys_unlink(file);
@@ -190,6 +192,7 @@ fn test_noexec_mmap() {
 /// A file mapping made on a noexec mount never gets PROT_EXEC, even
 /// after the mount is remounted exec (Linux do_mmap clears VM_MAYEXEC)
 fn test_noexec_mayexec() {
+    let mut vm = Space::new();
     let n = b"MOUNT_NOEXEC_MAYEXEC";
     let mp = c"/tmp/mnt_may";
     let file = c"/tmp/mnt_may/f";
@@ -200,16 +203,16 @@ fn test_noexec_mayexec() {
     sys_write(fd as u64, &page);
     sys_close(fd as u64);
     let fd = sys_open(file, O_RDONLY, 0);
-    let a = sys_mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd as i32, 0);
+    let a = vm.mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd as i32, 0);
     f += chk(n, b"remount exec", remount(mp, 0), 0);
     if a > 0 {
         f += chk(
             n,
             b"mprotect exec",
-            sys_mprotect(a as u64, 4096, PROT_READ | PROT_EXEC),
+            vm.mprotect(a as u64, 4096, PROT_READ | PROT_EXEC),
             EACCES,
         );
-        sys_munmap(a as u64, 4096);
+        vm.munmap(a as u64, 4096);
     } else {
         f += chk(n, b"mmap read", a, 0);
     }
@@ -225,6 +228,7 @@ fn test_noexec_mayexec() {
 /// it is EPERM here, where its directory is no mount at all (Linux
 /// path_noexec on f_path.mnt)
 fn test_noexec_fd_passed() {
+    let mut vm = Space::new();
     use crate::net::sk::recv_msg;
     use crate::net::unix::{got_fds, send_fds};
     const CLONE_NEWNS: u64 = 0x20000;
@@ -256,10 +260,10 @@ fn test_noexec_fd_passed() {
     let (fd, _) = got_fds(&ctl, clen);
     let mut f = chk(n, b"recv fd", (r == 1 && fd >= 0) as i64, 1);
     if fd >= 0 {
-        let m = sys_mmap(0, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+        let m = vm.mmap(0, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
         f += chk(n, b"mmap exec", m, EPERM);
         if m > 0 {
-            sys_munmap(m as u64, 4096);
+            vm.munmap(m as u64, 4096);
         }
         sys_close(fd as u64);
     }

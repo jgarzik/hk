@@ -6,9 +6,10 @@ use crate::helpers::msleep;
 use crate::helpers::{print, print_num, println};
 use crate::mm::mm_life::{SI_FREERAM, SI_TOTALRAM, exhaust_ok, sysinfo_ram};
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, O_CREAT, O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE, sys_close,
-    sys_exit, sys_fork, sys_mmap, sys_open, sys_pipe, sys_pread64, sys_read, sys_unlink, sys_wait4,
+    sys_exit, sys_fork, sys_open, sys_pipe, sys_pread64, sys_read, sys_unlink, sys_wait4,
     sys_write,
 };
 
@@ -227,8 +228,8 @@ fn in_child(f: fn()) {
 }
 
 /// Anonymous read-write mapping of `len` bytes (None on failure)
-fn map(len: usize) -> Option<&'static mut [u8]> {
-    let a = sys_mmap(
+fn map(vm: &mut Space, len: usize) -> Option<&'static mut [u8]> {
+    let a = vm.mmap(
         0,
         len as u64,
         PROT_READ | PROT_WRITE,
@@ -250,9 +251,10 @@ fn pattern(i: usize) -> u8 {
 /// One 768 KB write and one 768 KB read of a regular file transfer all
 /// of it
 fn test_file() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"BIGIO_FILE";
     let len = 768 * 1024;
-    let (Some(w), Some(r)) = (map(len), map(len)) else {
+    let (Some(w), Some(r)) = (map(&mut vm, len), map(&mut vm, len)) else {
         return verdict(NAME, b"mmap", -1);
     };
     for (i, b) in w.iter_mut().enumerate() {
@@ -300,9 +302,10 @@ fn file_check(fd: i64, w: &[u8], r: &mut [u8]) -> Result<(), (&'static [u8], i64
 /// A 1.5 MB write to /dev/null is accepted whole (beyond the old 1 MB
 /// cap; Linux MAX_RW_COUNT)
 fn test_null() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"BIGIO_NULL";
     let len = 3 * MB / 2;
-    let Some(w) = map(len) else {
+    let Some(w) = map(&mut vm, len) else {
         return verdict(NAME, b"mmap", -1);
     };
     let fd = sys_open(c"/dev/null", O_RDWR, 0);
@@ -318,6 +321,7 @@ fn test_null() {
 /// A blocking 300 KB pipe write completes in one call while the reader
 /// drains it
 fn test_pipe() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"BIGIO_PIPE";
     const LEN: usize = 300 * 1024;
     let mut fds = [0i32; 2];
@@ -327,7 +331,9 @@ fn test_pipe() {
     let pid = sys_fork();
     if pid == 0 {
         sys_close(fds[0] as u64);
-        let Some(w) = map(LEN) else { sys_exit(2) };
+        let Some(w) = map(&mut vm, LEN) else {
+            sys_exit(2)
+        };
         for (i, b) in w.iter_mut().enumerate() {
             *b = pattern(i);
         }
@@ -366,6 +372,7 @@ fn test_pipe() {
 /// 24 tasks blocked in 1 MB pipe reads at once (more than the hk kernel
 /// heap if each pinned a full-size buffer); all complete
 fn test_blocked_reads() {
+    let mut vm = Space::new();
     const NAME: &[u8] = b"BIGIO_BLOCKED_READS";
     const N: usize = 24;
     let mut pipes = [[0i32; 2]; N];
@@ -376,7 +383,9 @@ fn test_blocked_reads() {
         }
         let pid = sys_fork();
         if pid == 0 {
-            let Some(b) = map(MB) else { sys_exit(2) };
+            let Some(b) = map(&mut vm, MB) else {
+                sys_exit(2)
+            };
             let n = sys_read(pipes[i][0] as u64, &mut b[..MB]);
             sys_exit(if n == 1 && b[0] == b'x' { 0 } else { 1 });
         }

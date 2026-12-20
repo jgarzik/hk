@@ -751,7 +751,6 @@ fn test_group_thread() {
             0,
         ];
         sys_rt_sigaction(SIGUSR1, act.as_ptr() as u64, 0, 8);
-        // SAFETY: the thread's own stack and tid word, used by it alone
         let tid = GROUP_THREAD.start(group_waiter, 0);
         block(bit(SIGUSR1));
         while GROUP_UP.load(Ordering::Acquire) == 0 {
@@ -1239,7 +1238,6 @@ fn test_timer_gone() {
     let c = sys_fork();
     if c == 0 {
         let old = block(bit(SIGRT));
-        // SAFETY: the thread's own stack and tid word
         let tid = GONE_THREAD.start(gone_thread, 0);
         let id = timer(SIGRT, 5, 4, tid as i32);
         GONE_GO.store(1, core::sync::atomic::Ordering::Release);
@@ -1378,8 +1376,6 @@ fn exit_signal_traced() -> i32 {
     if c == 0 {
         let mut b = [0u8; 1];
         sys_read(seized[0] as u64, &mut b);
-        // SAFETY: a stack of our own (this process's copy) for the thread
-        // SAFETY: read_exit only reads a pipe and exits
         let t = TRACED_THREAD.start(read_exit, go[0] as u64);
         if t < 0 {
             hk_syscall::sys_exit_group(1);

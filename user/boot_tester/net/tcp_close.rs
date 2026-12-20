@@ -9,6 +9,7 @@ use hk_syscall::{
     F_DUPFD, SO_ERROR, SO_LINGER, SO_RCVBUF, SO_SNDBUF, SO_TYPE, sys_clone, sys_close, sys_exit,
     sys_fcntl, sys_fork, sys_listen, sys_pipe, sys_read, sys_write,
 };
+use hk_syscall::{MAP_ANONYMOUS, MAP_SHARED, Map, PROT_READ, PROT_WRITE};
 
 use crate::harness::T;
 use crate::helpers::msleep;
@@ -60,17 +61,9 @@ fn reset_poller(sh: &[AtomicI32], rounds: i32) -> ! {
 fn test_reset_poll_err() {
     const ROUNDS: i32 = 2000;
     let mut t = T::new(b"TCP_RESET_POLL_ERR");
-    let m = hk_syscall::sys_mmap(
-        0,
-        4096,
-        hk_syscall::PROT_READ | hk_syscall::PROT_WRITE,
-        hk_syscall::MAP_SHARED | hk_syscall::MAP_ANONYMOUS,
-        -1,
-        0,
-    );
-    // SAFETY: a fresh zeroed MAP_SHARED page, never unmapped: five i32s
-    // of it are only used as atomics
-    let sh = unsafe { core::slice::from_raw_parts(m as *const AtomicI32, 5) };
+    let (prot, flags) = (PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS);
+    let map = Map::new(4096, prot, flags, -1, 0).expect("mmap");
+    let sh = map.ints(0, 5);
     let l = tcp();
     bind(l, LO, 0);
     sys_listen(l, 4);

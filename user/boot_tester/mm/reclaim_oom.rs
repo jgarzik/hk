@@ -30,10 +30,11 @@ use crate::harness::verdict_detail;
 use crate::helpers::{host_mode, print, print_num, println, proc_kb, skip};
 use crate::path::Path;
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, O_DIRECTORY, O_RDONLY, O_WRONLY, PROT_READ, PROT_WRITE, Timespec,
-    sys_close, sys_execve, sys_exit, sys_fork, sys_getdents64, sys_getpid, sys_mkdir, sys_mmap,
-    sys_mount, sys_open, sys_pipe2, sys_read, sys_rmdir, sys_wait4, sys_write,
+    sys_close, sys_execve, sys_exit, sys_fork, sys_getdents64, sys_getpid, sys_mkdir, sys_mount,
+    sys_open, sys_pipe2, sys_read, sys_rmdir, sys_wait4, sys_write,
 };
 
 const PAGE: u64 = 4096;
@@ -346,8 +347,8 @@ fn oom_proc_score() {
     verdict_detail(b"OOM_PROC_SCORE", ok, default_score * 10000 + child_score);
 }
 
-fn fault_anon(bytes: u64) -> bool {
-    let p = sys_mmap(
+fn fault_anon(vm: &mut Space, bytes: u64) -> bool {
+    let p = vm.mmap(
         0,
         bytes,
         PROT_READ | PROT_WRITE,
@@ -360,7 +361,7 @@ fn fault_anon(bytes: u64) -> bool {
     }
     let mut off = 0u64;
     while off < bytes {
-        unsafe { core::ptr::write_volatile((p as u64 + off) as *mut u8, 0x5A) };
+        vm.put::<u8>(p as u64 + off, 0x5A);
         off += PAGE;
     }
     true
@@ -418,6 +419,7 @@ fn oom_cgroup_tests() {
 }
 
 fn oom_cgroup_score_adj() {
+    let mut vm = Space::new();
     let cg = c"/sys/fs/cgroup/hk_oom_adj";
     let procs = c"/sys/fs/cgroup/hk_oom_adj/cgroup.procs";
     let max_f = c"/sys/fs/cgroup/hk_oom_adj/memory.max";
@@ -456,7 +458,7 @@ fn oom_cgroup_score_adj() {
         if write_small(c"/proc/self/oom_score_adj", b"-1000\n") <= 0 {
             sys_exit(12);
         }
-        if !fault_anon(8 * MIB) {
+        if !fault_anon(&mut vm, 8 * MIB) {
             sys_exit(13);
         }
         let b = 1u8;
@@ -480,7 +482,7 @@ fn oom_cgroup_score_adj() {
             sys_exit(21);
         }
         let _ = write_small(c"/proc/self/oom_score_adj", b"500\n");
-        let _ = fault_anon(14 * MIB);
+        let _ = fault_anon(&mut vm, 14 * MIB);
         sys_exit(22);
     }
 
@@ -524,6 +526,7 @@ fn oom_cgroup_score_adj() {
 }
 
 fn oom_cgroup_biggest() {
+    let mut vm = Space::new();
     let cg = c"/sys/fs/cgroup/hk_oom_big";
     let procs = c"/sys/fs/cgroup/hk_oom_big/cgroup.procs";
     let max_f = c"/sys/fs/cgroup/hk_oom_big/memory.max";
@@ -558,7 +561,7 @@ fn oom_cgroup_biggest() {
         if !write_pid_to_procs(procs, sys_getpid()) {
             sys_exit(31);
         }
-        if !fault_anon(2 * MIB) {
+        if !fault_anon(&mut vm, 2 * MIB) {
             sys_exit(32);
         }
         let b = 1u8;
@@ -581,7 +584,7 @@ fn oom_cgroup_biggest() {
         if !write_pid_to_procs(procs, sys_getpid()) {
             sys_exit(41);
         }
-        let _ = fault_anon(18 * MIB);
+        let _ = fault_anon(&mut vm, 18 * MIB);
         sys_exit(42);
     }
 
@@ -622,6 +625,7 @@ fn oom_cgroup_biggest() {
 }
 
 fn oom_cgroup_remote_victim() {
+    let mut vm = Space::new();
     let cg = c"/sys/fs/cgroup/hk_oom_rem";
     let procs = c"/sys/fs/cgroup/hk_oom_rem/cgroup.procs";
     let max_f = c"/sys/fs/cgroup/hk_oom_rem/memory.max";
@@ -665,14 +669,14 @@ fn oom_cgroup_remote_victim() {
         if write_small(c"/proc/self/oom_score_adj", b"-1000\n") <= 0 {
             sys_exit(52);
         }
-        if !fault_anon(11 * MIB) {
+        if !fault_anon(&mut vm, 11 * MIB) {
             sys_exit(53);
         }
         let b = 1u8;
         sys_write(p_ready[1] as u64, &b);
         let mut g = 0u8;
         sys_read(p_go[0] as u64, &mut g);
-        if !fault_anon(4 * MIB) {
+        if !fault_anon(&mut vm, 4 * MIB) {
             sys_exit(54);
         }
         sys_exit(0);
@@ -688,7 +692,7 @@ fn oom_cgroup_remote_victim() {
         if !write_pid_to_procs(procs, sys_getpid()) {
             sys_exit(61);
         }
-        if !fault_anon(2 * MIB) {
+        if !fault_anon(&mut vm, 2 * MIB) {
             sys_exit(62);
         }
         let b = 1u8;
@@ -711,7 +715,7 @@ fn oom_cgroup_remote_victim() {
         if write_small(c"/proc/self/oom_score_adj", b"500\n") <= 0 {
             sys_exit(72);
         }
-        if !fault_anon(16 * MIB) {
+        if !fault_anon(&mut vm, 16 * MIB) {
             sys_exit(73);
         }
         let b = 1u8;
@@ -769,6 +773,7 @@ fn oom_cgroup_remote_victim() {
 }
 
 fn oom_cgroup_inherited_limit() {
+    let mut vm = Space::new();
     let parent_cg = c"/sys/fs/cgroup/hk_oom_inh";
     let child_cg = c"/sys/fs/cgroup/hk_oom_inh/sub";
     let child_procs = c"/sys/fs/cgroup/hk_oom_inh/sub/cgroup.procs";
@@ -799,7 +804,7 @@ fn oom_cgroup_inherited_limit() {
         if !write_pid_to_procs(child_procs, sys_getpid()) {
             sys_exit(81);
         }
-        let _ = fault_anon(24 * MIB);
+        let _ = fault_anon(&mut vm, 24 * MIB);
         sys_exit(82);
     }
 

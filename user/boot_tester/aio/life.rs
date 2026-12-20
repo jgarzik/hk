@@ -22,10 +22,10 @@ use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, linux_at_least, msleep};
 use crate::uring::dio::{Buf, is_pat, open};
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     MADV_DOFORK, MAP_ANONYMOUS, MAP_PRIVATE, MREMAP_FIXED, MREMAP_MAYMOVE, O_RDONLY, PROT_READ,
-    sys_exit, sys_flock, sys_fork, sys_kill, sys_madvise, sys_mincore, sys_mmap, sys_mremap,
-    sys_unlink, sys_wait4,
+    sys_exit, sys_flock, sys_fork, sys_kill, sys_mincore, sys_unlink, sys_wait4,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
@@ -167,7 +167,7 @@ const FORKFILE: &CStr = c"/tmp/aio_fork";
 
 /// In the fork child: nothing mapped at `id` (unless `inherit`), no
 /// context there; an inherited `len`-byte ring there cannot be moved
-fn fork_child(id: u64, len: u64, inherit: bool) -> u64 {
+fn fork_child(vm: &mut Space, id: u64, len: u64, inherit: bool) -> u64 {
     let mut v = [0u8; 1];
     let m = sys_mincore(id, 4096, &mut v);
     if !inherit && m != ENOMEM {
@@ -183,11 +183,14 @@ fn fork_child(id: u64, len: u64, inherit: bool) -> u64 {
     // An inherited ring: moving it is no move of a context (Linux
     // aio_ring_mremap finds none in the child's table)
     if inherit {
-        let to = sys_mmap(0, len, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        // SAFETY: this process's own copy of the ring, which nothing here
+        // refers to: it has no context
+        unsafe { vm.adopt(id, len) };
+        let to = vm.mmap(0, len, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if to < 0 {
             return 4;
         }
-        let m = sys_mremap(id, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, to as u64);
+        let m = vm.mremap(id, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, to as u64);
         if m != EINVAL {
             return 5;
         }
@@ -196,6 +199,7 @@ fn fork_child(id: u64, len: u64, inherit: bool) -> u64 {
 }
 
 fn fork() -> R {
+    let mut vm = Space::new();
     let c = Ctx::new(8)?;
     // The ring VMA is VM_DONTCOPY since Linux 7.1 (c03ce4173c7b); the
     // 6.8 references still copy it to the child (with no context there)
@@ -205,14 +209,14 @@ fn fork() -> R {
     // Not handed down by MADV_DOFORK either: the ring is VM_SPECIAL
     // (Linux 7.0 on, 0b2758f48f22; the 6.8 references refuse VM_IO only,
     // and hand the ring down anyway)
-    let d = sys_madvise(c.0, len, MADV_DOFORK);
+    let d = vm.madvise(c.0, len, MADV_DOFORK);
     if linux_at_least(7, 0) {
         check(b"MADV_DOFORK of the ring", d == EINVAL, d)?;
     }
     let inherit = !dontcopy || d == 0;
     let pid = sys_fork();
     if pid == 0 {
-        let code = fork_child(c.0, len, inherit);
+        let code = fork_child(&mut vm, c.0, len, inherit);
         c.forget();
         sys_exit(code);
     }

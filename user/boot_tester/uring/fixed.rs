@@ -26,11 +26,12 @@ use crate::harness::{R, check, report_code, report_r};
 use crate::helpers::{BlkDev, find_blkdev, host_mode, skip};
 use crate::io::fault_inject::{get, set};
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     IORING_OP_READ_FIXED, IORING_OP_WRITE_FIXED, IoUringParams, MAP_ANONYMOUS, MAP_SHARED, O_CREAT,
     O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE, RLIMIT_MEMLOCK, RLimit, sys_close, sys_exit, sys_fork,
-    sys_io_uring_setup, sys_mkdir, sys_mmap, sys_mount, sys_munmap, sys_open, sys_pwrite64,
-    sys_rmdir, sys_setrlimit, sys_umount2, sys_unlink, sys_wait4,
+    sys_io_uring_setup, sys_mkdir, sys_mount, sys_open, sys_pwrite64, sys_rmdir, sys_setrlimit,
+    sys_umount2, sys_unlink, sys_wait4,
 };
 use hk_syscall::{
     IoUringSqe, RegBuf, sys_io_uring_register_buffers, sys_io_uring_unregister_buffers,
@@ -204,10 +205,11 @@ fn register_one(addr: u64, len: usize) -> Result<i64, (&'static [u8], i64)> {
 
 /// A shared mapping of `fd`'s first `MAP` bytes registered: its result
 fn register_map(fd: i32, flags: u32) -> Result<i64, (&'static [u8], i64)> {
-    let a = sys_mmap(0, MAP as u64, PROT_READ | PROT_WRITE, flags, fd, 0);
+    let mut vm = Space::new();
+    let a = vm.mmap(0, MAP as u64, PROT_READ | PROT_WRITE, flags, fd, 0);
     check(b"mmap", a >= 0, a)?;
     let n = register_one(a as u64, MAP);
-    sys_munmap(a as u64, MAP as u64);
+    vm.munmap(a as u64, MAP as u64);
     n
 }
 

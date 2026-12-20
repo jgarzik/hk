@@ -26,11 +26,12 @@ use crate::harness::{R, check, report_r};
 use crate::helpers::{msleep, read_file};
 use core::ffi::CStr;
 use hk_syscall::GeteventsArg;
+use hk_syscall::Space;
 use hk_syscall::{
     AT_FDCWD, IORING_ENTER_GETEVENTS, IORING_OP_NOP, IORING_OP_OPENAT, IORING_OP_READ,
     IORING_OP_READ_FIXED, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, O_CREAT, O_RDONLY, O_WRONLY,
     PROT_READ, PROT_WRITE, sys_close, sys_exit, sys_fchmod, sys_fork, sys_kill, sys_memfd_create,
-    sys_mmap, sys_openat, sys_pipe2, sys_setresuid, sys_unlink, sys_wait4, sys_write,
+    sys_openat, sys_pipe2, sys_setresuid, sys_unlink, sys_wait4, sys_write,
 };
 use hk_syscall::{IoUringSqe, RegBuf, sys_io_uring_register_buffers};
 
@@ -300,6 +301,7 @@ fn link() -> R {
 }
 
 fn fixed_pages() -> R {
+    let mut vm = Space::new();
     let fd = sys_memfd_create(c"fx", 0);
     check(b"memfd", fd >= 0, fd)?;
     let fd = fd as i32;
@@ -310,32 +312,30 @@ fn fixed_pages() -> R {
         let mut r = Ring::simple(4).map_err(|e| (&b"ring"[..], e))?;
         let mut b = Buf::new(4096)?;
         b.bytes_mut(0, 4096).fill(1);
-        let all = RegBuf {
-            base: b.addr(0),
-            len: 4096,
-        };
+        let b = vm.take(b.into_map());
+        let all = RegBuf { base: b, len: 4096 };
         let n = sys_io_uring_register_buffers(r.fd as u32, &[all]);
         check(b"register", n == 0, n)?;
         // New pages at the buffer's address; the registered ones stay
         // pinned, unmapped
-        let p = sys_mmap(
-            b.addr(0),
+        let p = vm.mmap(
+            b,
             4096,
             PROT_READ | PROT_WRITE,
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
             -1,
             0,
         );
-        check(b"remap", p as u64 == b.addr(0), p)?;
-        // SAFETY: `b` outlives the request, awaited below
-        r.push(unsafe { IoUringSqe::mem(IORING_OP_READ_FIXED, fd, b.addr(0), 4096, 0, 1) });
+        check(b"remap", p as u64 == b, p)?;
+        // SAFETY: mapped until after the request, awaited below
+        r.push(unsafe { IoUringSqe::mem(IORING_OP_READ_FIXED, fd, b, 4096, 0, 1) });
         let k = r.submit_wait(1, 1);
         check(b"enter", k == 1, k)?;
         let c = r.pop().ok_or((&b"no cqe"[..], 0))?;
         check(b"res", c.res == 4096, i64::from(c.res))?;
         check(
             b"new pages untouched",
-            b.bytes(0, 4096).iter().all(|&x| x == 0),
+            vm.differs(b, 4096, |_| 0).is_none(),
             0,
         )
     })();

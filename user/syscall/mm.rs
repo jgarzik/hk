@@ -1,7 +1,8 @@
 //! Memory management and NUMA policy
 
 use crate::arch::*;
-use crate::buf::{IoIn, IoOut, Remote};
+use crate::buf::{IoIn, IoOut, Pod, Remote};
+use crate::types::{MAP_FIXED, MAP_FIXED_NOREPLACE};
 use core::ffi::CStr;
 use core::ptr;
 
@@ -17,58 +18,120 @@ pub const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 6;
 pub const MEMBARRIER_CMD_GET_REGISTRATIONS: i32 = 1 << 9;
 pub const MEMBARRIER_CMD_FLAG_CPU: u32 = 1 << 0;
 
+/// mmap that replaces nothing: without MAP_FIXED
 #[inline(always)]
 pub fn sys_mmap(addr: u64, length: u64, prot: u32, flags: u32, fd: i32, offset: u64) -> i64 {
+    assert!(flags & MAP_FIXED == 0 || flags & MAP_FIXED_NOREPLACE != 0);
+    // SAFETY: goes to a range that was free, so nothing refers to it
     unsafe { syscall!(SYS_MMAP, addr, length, prot, flags, fd, offset) }
 }
 
 #[inline(always)]
 pub fn sys_memfd_create(name: &CStr, flags: u32) -> i64 {
+    // SAFETY: a live string
     unsafe { syscall!(SYS_MEMFD_CREATE, name, flags) }
 }
 
+/// # Safety
+/// No reference to the range exists that the protection would not allow.
 #[inline(always)]
-pub fn sys_mprotect(addr: u64, len: u64, prot: u32) -> i64 {
+pub unsafe fn sys_mprotect(addr: u64, len: u64, prot: u32) -> i64 {
+    // SAFETY: the caller's contract
     unsafe { syscall!(SYS_MPROTECT, addr, len, prot) }
 }
 
+/// # Safety
+/// Nothing refers to the range or uses it from here on.
 #[inline(always)]
-pub fn sys_munmap(addr: u64, length: u64) -> i64 {
+pub unsafe fn sys_munmap(addr: u64, length: u64) -> i64 {
+    // SAFETY: the caller's contract
     unsafe { syscall!(SYS_MUNMAP, addr, length) }
 }
 
-#[inline(always)]
-pub fn sys_brk(addr: u64) -> i64 {
-    unsafe { syscall!(SYS_BRK, addr) }
+/// The heap of a program without an allocator: what is between the break at
+/// its start and the break now, for a test of brk itself
+pub struct Heap {
+    start: u64,
+    end: u64,
+}
+
+impl Heap {
+    /// # Safety
+    /// Nothing else in the program uses the heap from the break now on while
+    /// the value lives.
+    pub unsafe fn take() -> Self {
+        let end = Self::end().cast_unsigned();
+        Self { start: end, end }
+    }
+
+    /// brk(0): where the heap ends
+    pub fn end() -> i64 {
+        // SAFETY: no heap starts at 0, so this only asks
+        unsafe { syscall!(SYS_BRK, 0u64) }
+    }
+
+    /// brk(addr): move the end, or, if that cannot be, only return it;
+    /// `addr` is not inside what was the heap before this value
+    pub fn brk(&mut self, addr: u64) -> i64 {
+        assert!(addr >= self.start || addr <= 4096);
+        // SAFETY: only the part of the heap that is this value's changes
+        let r = unsafe { syscall!(SYS_BRK, addr) };
+        self.end = r.cast_unsigned();
+        r
+    }
+
+    fn at<T: Pod>(&self, addr: u64) -> *mut T {
+        let end = addr.checked_add(size_of::<T>() as u64);
+        assert!(addr >= self.start && end.is_some_and(|e| e <= self.end));
+        let p: *mut T = ptr::with_exposed_provenance_mut(addr as usize);
+        assert!(p.is_aligned());
+        p
+    }
+
+    pub fn get<T: Pod + Copy>(&self, addr: u64) -> T {
+        // SAFETY: in this value's heap, aligned, and any bytes are a `T`
+        unsafe { self.at::<T>(addr).read_volatile() }
+    }
+
+    pub fn put<T: Pod + Copy>(&self, addr: u64, v: T) {
+        // SAFETY: in this value's heap, aligned, and not referred to
+        unsafe { self.at::<T>(addr).write_volatile(v) }
+    }
 }
 
 #[inline(always)]
 pub fn sys_mlock(addr: u64, len: u64) -> i64 {
+    // SAFETY: takes numbers only, and changes no content
     unsafe { syscall!(SYS_MLOCK, addr, len) }
 }
 
 #[inline(always)]
 pub fn sys_mlock2(addr: u64, len: u64, flags: i32) -> i64 {
+    // SAFETY: takes numbers only, and changes no content
     unsafe { syscall!(SYS_MLOCK2, addr, len, flags) }
 }
 
 #[inline(always)]
 pub fn sys_munlock(addr: u64, len: u64) -> i64 {
+    // SAFETY: takes numbers only, and changes no content
     unsafe { syscall!(SYS_MUNLOCK, addr, len) }
 }
 
 #[inline(always)]
 pub fn sys_mlockall(flags: i32) -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_MLOCKALL, flags) }
 }
 
 #[inline(always)]
 pub fn sys_munlockall() -> i64 {
+    // SAFETY: takes numbers only
     unsafe { syscall!(SYS_MUNLOCKALL) }
 }
 
 #[inline(always)]
 pub fn sys_msync(addr: u64, length: u64, flags: i32) -> i64 {
+    // SAFETY: takes numbers only, and changes no content
     unsafe { syscall!(SYS_MSYNC, addr, length, flags) }
 }
 
@@ -79,13 +142,26 @@ pub fn sys_mincore(addr: u64, length: u64, vec: &mut [u8]) -> i64 {
     unsafe { syscall!(SYS_MINCORE, addr, length, vec.as_mut_ptr()) }
 }
 
+/// # Safety
+/// Nothing relies on the range's content, if the advice changes it.
 #[inline(always)]
-pub fn sys_madvise(addr: u64, length: u64, advice: i32) -> i64 {
+pub unsafe fn sys_madvise(addr: u64, length: u64, advice: i32) -> i64 {
+    // SAFETY: the caller's contract
     unsafe { syscall!(SYS_MADVISE, addr, length, advice) }
 }
 
+/// # Safety
+/// Nothing refers to or uses the old range, or with MREMAP_FIXED what is at
+/// the new one, from here on.
 #[inline(always)]
-pub fn sys_mremap(old_addr: u64, old_len: u64, new_len: u64, flags: u32, new_addr: u64) -> i64 {
+pub unsafe fn sys_mremap(
+    old_addr: u64,
+    old_len: u64,
+    new_len: u64,
+    flags: u32,
+    new_addr: u64,
+) -> i64 {
+    // SAFETY: the caller's contract
     unsafe { syscall!(SYS_MREMAP, old_addr, old_len, new_len, flags, new_addr) }
 }
 

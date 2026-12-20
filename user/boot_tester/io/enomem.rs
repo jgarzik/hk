@@ -6,9 +6,10 @@
 //!   list's size or an error)
 
 use crate::harness::T;
+use hk_syscall::Space;
 use hk_syscall::{
     IoOut, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, Remote, Span, sys_getpid,
-    sys_listxattr, sys_mmap, sys_munmap, sys_process_vm_readv,
+    sys_listxattr, sys_process_vm_readv,
 };
 
 const GIB: u64 = 1 << 30;
@@ -18,9 +19,10 @@ const MAP_NORESERVE: u32 = 0x4000;
 static SRC: [u8; 65536] = [0x5a; 65536];
 
 pub fn run_tests() {
+    let mut vm = Space::new();
     let mut t = T::new(b"ENOMEM_USER_SIZED");
     let flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
-    let buf = sys_mmap(0, GIB, PROT_READ | PROT_WRITE, flags, -1, 0);
+    let buf = vm.mmap(0, GIB, PROT_READ | PROT_WRITE, flags, -1, 0);
     if !t.ok(b"mmap 1GiB", buf > 0, buf) {
         return t.done();
     }
@@ -43,6 +45,6 @@ pub fn run_tests() {
     // SAFETY: the test's own mapping, with no reference to it
     let r = sys_listxattr(c"/", unsafe { Span::new(buf as *mut u8, GIB as usize) });
     t.ok(b"listxattr", r >= -95 && r < 65536, r);
-    sys_munmap(buf as u64, GIB);
+    vm.munmap(buf as u64, GIB);
     t.done();
 }

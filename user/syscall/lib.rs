@@ -26,6 +26,7 @@ mod net;
 mod process;
 mod sched;
 mod signal;
+mod space;
 mod sys;
 mod time;
 
@@ -45,5 +46,6 @@ pub use net::*;
 pub use process::*;
 pub use sched::*;
 pub use signal::*;
+pub use space::*;
 pub use sys::*;
 pub use time::*;

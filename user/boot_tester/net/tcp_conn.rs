@@ -5,6 +5,7 @@
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use hk_syscall::Space;
 use hk_syscall::{
     AF_INET, SHUT_WR, SO_ERROR, SO_LINGER, SO_RCVBUF, SO_REUSEADDR, SO_SNDTIMEO, SOCK_NONBLOCK,
     SOCK_STREAM, TCP_INFO, sys_exit, sys_fork, sys_getsockopt, sys_listen, sys_setsockopt,
@@ -317,8 +318,9 @@ fn listen_rounds(sh: &[AtomicU32; 4], me: usize, p: u16) -> (u32, u32) {
 /// when both ask at once (Linux inet_csk_listen_start: TCP_LISTEN is
 /// set before get_port looks for a conflict)
 fn test_listen_race() {
+    let mut vm = Space::new();
     let mut t = T::new(b"TCP_LISTEN_RACE");
-    let m = hk_syscall::sys_mmap(
+    let m = vm.mmap(
         0,
         4096,
         hk_syscall::PROT_READ | hk_syscall::PROT_WRITE,
@@ -347,7 +349,7 @@ fn test_listen_race() {
         t.ok(b"some listened", none < 2000, i64::from(none));
         t.eq(b"child", i64::from(wait_child(pid)), 0);
     }
-    hk_syscall::sys_munmap(m as u64, 4096);
+    vm.munmap(m as u64, 4096);
     t.done();
 }
 
@@ -495,13 +497,14 @@ fn test_connect_timeout() {
 /// (EINPROGRESS); the other sees it under way (EALREADY) or done (0,
 /// EISCONN), never a second start
 fn test_connect_race() {
+    let mut vm = Space::new();
     use core::sync::atomic::{AtomicI32, Ordering};
     const EALREADY: i64 = -114;
     const EISCONN: i64 = -106;
     let mut t = T::new(b"TCP_CONNECT_RACE");
     let (l, p) = listener(64);
     set_timeo(l, 2_000);
-    let m = hk_syscall::sys_mmap(
+    let m = vm.mmap(
         0,
         4096,
         hk_syscall::PROT_READ | hk_syscall::PROT_WRITE,
@@ -544,7 +547,7 @@ fn test_connect_race() {
         }
         close(fd);
     }
-    hk_syscall::sys_munmap(m as u64, 4096);
+    vm.munmap(m as u64, 4096);
     close(l);
     t.done();
 }

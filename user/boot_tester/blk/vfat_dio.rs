@@ -19,9 +19,10 @@ use crate::uring::dio::Buf;
 use core::ffi::CStr;
 use hk_syscall::{
     MADV_COLD, MADV_PAGEOUT, O_CREAT, O_RDWR, O_TRUNC, Stat, sys_close, sys_fallocate, sys_fstat,
-    sys_fsync, sys_ftruncate, sys_madvise, sys_mkdir, sys_mount, sys_munmap, sys_open, sys_pread64,
-    sys_pwrite64, sys_rmdir, sys_umount2, sys_unlink,
+    sys_fsync, sys_ftruncate, sys_mkdir, sys_mount, sys_open, sys_pread64, sys_pwrite64, sys_rmdir,
+    sys_umount2, sys_unlink,
 };
+use hk_syscall::{Space, Span};
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
 const EINVAL: i64 = -22;
@@ -430,6 +431,7 @@ fn eof_tail() -> R {
 /// fallocate gave past the end (Linux fat_write_failed acts only for a
 /// write past the size)
 fn write_short() -> R {
+    let mut vm = Space::new();
     const KEEP_SIZE: i32 = 1;
     let mut b = Buf::new(2 * 4096)?;
     b.bytes_mut(0, 8192).fill(b'S');
@@ -444,9 +446,11 @@ fn write_short() -> R {
     let f = sys_fallocate(fd, KEEP_SIZE, 0, 65536);
     let before = blocks(fd);
     // The second page of the source is gone: the write stops there
-    let b = b.into_map();
-    sys_munmap(b.addr() + 4096, 4096);
-    let w = sys_pwrite64(fd, b.span(0, 8192), 0);
+    let b = vm.take(b.into_map());
+    vm.munmap(b + 4096, 4096);
+    // SAFETY: `vm` has the first page, the second is not mapped
+    let src = unsafe { Span::new(b as *mut u8, 8192) };
+    let w = sys_pwrite64(fd, src, 0);
     let after = blocks(fd);
     sys_close(fd as u64);
     sys_unlink(&path(b"SHORT.BIN"));
@@ -464,6 +468,7 @@ fn write_short() -> R {
 /// (Linux: IS_SWAPFILE under the inode lock, swapoff by f_mapping):
 /// swapon by another spelling is EBUSY, swapoff by one works.
 fn swapfile_io() -> R {
+    let vm = Space::new();
     const PAGES: usize = 256;
     const ANON: usize = 64;
     let mut b = Buf::new(PAGES * 4096)?;
@@ -488,8 +493,8 @@ fn swapfile_io() -> R {
         for (i, w) in a.slice_mut::<u64>(0, ANON * 512).iter_mut().enumerate() {
             *w = word(i);
         }
-        sys_madvise(a.addr(0), (ANON * 4096) as u64, MADV_COLD);
-        let m = sys_madvise(a.addr(0), (ANON * 4096) as u64, MADV_PAGEOUT);
+        vm.madvise(a.addr(0), (ANON * 4096) as u64, MADV_COLD);
+        let m = vm.madvise(a.addr(0), (ANON * 4096) as u64, MADV_PAGEOUT);
         check(b"pageout", m == 0, m)?;
         let vs = proc_kb(c"/proc/self/status", b"VmSwap:");
         check(b"swapped", vs > 0, vs)?;
@@ -499,7 +504,7 @@ fn swapfile_io() -> R {
             .enumerate()
             .position(|(i, &w)| w != word(i));
         check(b"data", bad.is_none(), bad.map_or(0, |i| i as i64))?;
-        sys_madvise(a.addr(0), (ANON * 4096) as u64, MADV_PAGEOUT);
+        vm.madvise(a.addr(0), (ANON * 4096) as u64, MADV_PAGEOUT);
         let off = swap_off(&q);
         check(b"swapoff other path", off == 0, off)?;
         let bad = a

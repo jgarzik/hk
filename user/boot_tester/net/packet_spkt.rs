@@ -3,6 +3,7 @@
 //! send rules, frames received over lo from the link header, no socket
 //! options of its own (EOPNOTSUPP) and no mmap (ENODEV).
 
+use hk_syscall::Space;
 use hk_syscall::{
     PACKET_AUXDATA, SO_TYPE, sys_bind, sys_getsockname, sys_getsockopt, sys_recvfrom, sys_sendto,
 };
@@ -59,7 +60,7 @@ fn test_spkt() {
         sys_getsockopt(fd, PACKET_AUXDATA, &mut v, &mut vl),
         EOPNOTSUPP,
     );
-    t.eq(b"mmap", map(fd, 4096, 0), ENODEV);
+    t.eq(b"mmap", map(&mut Space::new(), fd, 4096, 0), ENODEV);
 
     let tx = psock(SOCK_PACKET, 0);
     let mut f = [0u8; 64];

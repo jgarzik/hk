@@ -17,12 +17,13 @@
 
 use crate::helpers::{print, print_num, println};
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     AT_FDCWD, CLOCK_REALTIME, LinuxStatFs, MAP_PRIVATE, O_CREAT, O_DIRECTORY, O_RDONLY, O_RDWR,
     O_TRUNC, O_WRONLY, PROT_READ, Stat, Timespec, sys_clock_gettime, sys_close, sys_ftruncate,
-    sys_getdents64, sys_link, sys_lstat, sys_mkdir, sys_mknod, sys_mmap, sys_mount, sys_munmap,
-    sys_nanosleep, sys_open, sys_read, sys_readlink, sys_rename, sys_rmdir, sys_statfs,
-    sys_symlink, sys_truncate, sys_umount2, sys_unlink, sys_utimensat, sys_write,
+    sys_getdents64, sys_link, sys_lstat, sys_mkdir, sys_mknod, sys_mount, sys_nanosleep, sys_open,
+    sys_read, sys_readlink, sys_rename, sys_rmdir, sys_statfs, sys_symlink, sys_truncate,
+    sys_umount2, sys_unlink, sys_utimensat, sys_write,
 };
 
 const MP: &CStr = c"/tmp/fst";
@@ -322,6 +323,7 @@ fn make_file(p: &CStr) {
 }
 
 fn atime() {
+    let mut vm = Space::new();
     let f = c"/tmp/fst/f";
     let l = c"/tmp/fst/l";
     let future = 4_000_000_000;
@@ -349,9 +351,9 @@ fn atime() {
     add(b"readlink", atime_of(l) > 2 * OLD);
     set_times(f, OLD, 2 * OLD);
     let fd = sys_open(f, O_RDONLY, 0);
-    let m = sys_mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd as i32, 0);
+    let m = vm.mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd as i32, 0);
     sys_close(fd as u64);
-    sys_munmap(m as u64, 4096);
+    vm.munmap(m as u64, 4096);
     add(b"mmap", atime_of(f) > 2 * OLD);
     // A read-only mount: never (times set before: utimensat is EROFS)
     set_times(f, OLD, 2 * OLD);

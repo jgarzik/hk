@@ -10,9 +10,10 @@
 use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev, host_mode, skip};
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, O_DIRECT, O_RDONLY, PROT_READ, PROT_WRITE, Span, sys_close,
-    sys_madvise, sys_mincore, sys_mmap, sys_munmap, sys_open, sys_pread64,
+    sys_madvise, sys_mincore, sys_open, sys_pread64,
 };
 
 const PAGE: usize = 4096;
@@ -52,8 +53,9 @@ pub fn run_tests() {
 /// Every page state on `d` at byte `off`, checked against a buffered
 /// read of the same bytes
 fn dev(d: &BlkDev, off: i64) -> R {
+    let mut vm = Space::new();
     let path = d.path();
-    let want = sys_mmap(
+    let want = vm.mmap(
         0,
         LEN as u64,
         PROT_READ | PROT_WRITE,
@@ -63,7 +65,7 @@ fn dev(d: &BlkDev, off: i64) -> R {
     );
     check(b"mmap", want > 0, want)?;
     let r = with_want(&path, off, want as *mut u8);
-    sys_munmap(want as u64, LEN as u64);
+    vm.munmap(want as u64, LEN as u64);
     r
 }
 
@@ -130,7 +132,9 @@ fn frame_read(fd: i32, off: i64, want: &[u8], p: Page) -> (R, u64) {
 fn read_into(fd: i32, off: i64, want: &[u8], f: &mut Frame, p: Page) -> R {
     let buf = f.buf.as_mut_ptr();
     if p != Page::Touched {
-        let m = sys_madvise(buf as u64, LEN as u64, MADV_DONTNEED);
+        // SAFETY: the buffer is on this stack, borrowed through `f` alone, and
+        // page-aligned: it becomes zeroes
+        let m = unsafe { sys_madvise(buf as u64, LEN as u64, MADV_DONTNEED) };
         check(b"madvise", m == 0, m)?;
         let mut v = [0u8; LEN / PAGE];
         let m = sys_mincore(buf as u64, LEN as u64, &mut v);

@@ -41,6 +41,7 @@ use crate::helpers::{host_mode, read_file};
 use crate::mm::mm_life::{SI_TOTALRAM, sysinfo_ram};
 use crate::path::Path;
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{
     LinuxStatFs, O_CREAT, O_RDWR, O_WRONLY, Stat, sys_close, sys_fallocate, sys_ftruncate,
     sys_link, sys_mkdir, sys_mount, sys_open, sys_pread64, sys_rmdir, sys_stat, sys_statfs,
@@ -415,20 +416,19 @@ fn tmpfile() {
 }
 
 fn madv_remove() {
-    use hk_syscall::{
-        MADV_REMOVE, MAP_SHARED, PROT_READ, PROT_WRITE, sys_madvise, sys_mmap, sys_munmap,
-    };
+    let mut vm = Space::new();
+    use hk_syscall::{MADV_REMOVE, MAP_SHARED, PROT_READ, PROT_WRITE};
     const EOPNOTSUPP: i64 = -95;
     let mut t = T::new(b"MADV_REMOVE_TMPFS");
     let path = c"/tmp/madv_rm";
     let fd = sys_open(path, O_CREAT | O_RDWR, 0o644);
     let buf = [b'A'; 8192];
     t.eq(b"write", sys_write(fd as u64, &buf), 8192);
-    let m = sys_mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd as i32, 0);
+    let m = vm.mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd as i32, 0);
     if !t.ok(b"mmap", m > 0, m) {
         return t.done();
     }
-    t.eq(b"remove", sys_madvise(m as u64, 4096, MADV_REMOVE), 0);
+    t.eq(b"remove", vm.madvise(m as u64, 4096, MADV_REMOVE), 0);
     // SAFETY: the 8192-byte shared mapping made above
     let (a, b) = unsafe {
         (
@@ -444,7 +444,7 @@ fn madv_remove() {
     let mut s = Stat::default();
     sys_stat(path, &mut s);
     t.eq(b"size", s.st_size, 8192);
-    sys_munmap(m as u64, 8192);
+    vm.munmap(m as u64, 8192);
     sys_close(fd as u64);
     sys_unlink(path);
     if t.eq(
@@ -454,13 +454,13 @@ fn madv_remove() {
     ) {
         let fd = sys_open(c"/tmp/tmpfs_lim/r", O_CREAT | O_RDWR, 0o644);
         sys_write(fd as u64, &buf[..4096]);
-        let m = sys_mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd as i32, 0);
+        let m = vm.mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd as i32, 0);
         t.eq(
             b"ramfs remove",
-            sys_madvise(m as u64, 4096, MADV_REMOVE),
+            vm.madvise(m as u64, 4096, MADV_REMOVE),
             EOPNOTSUPP,
         );
-        sys_munmap(m as u64, 4096);
+        vm.munmap(m as u64, 4096);
         sys_close(fd as u64);
         sys_unlink(c"/tmp/tmpfs_lim/r");
         sys_umount2(MP, 0);

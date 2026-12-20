@@ -15,9 +15,10 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::harness::T;
 use crate::net::sk::now_ms;
+use hk_syscall::Space;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_SHARED, PROT_READ, PROT_WRITE, sys_chdir, sys_exit, sys_fork, sys_getcwd,
-    sys_mkdir, sys_mmap, sys_munmap, sys_rename, sys_rmdir, sys_sched_yield, sys_wait4,
+    sys_mkdir, sys_rename, sys_rmdir, sys_sched_yield, sys_wait4,
 };
 
 /// Directories below /tmp/dr/p/a: a walk long enough to be raced
@@ -86,7 +87,8 @@ pub fn run_tests() {
 }
 
 fn race(t: &mut T) {
-    let p = sys_mmap(
+    let mut vm = Space::new();
+    let p = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -133,7 +135,7 @@ fn race(t: &mut T) {
         i64::from(sh.bad.load(Ordering::Acquire)),
         0,
     );
-    sys_munmap(p as u64, 4096);
+    vm.munmap(p as u64, 4096);
 }
 
 /// The child: stand at the chain's bottom and name it until told to

@@ -25,10 +25,11 @@ use core::ffi::CStr;
 use core::sync::atomic::{AtomicI32, Ordering};
 
 use crate::harness::{R, check, report_r};
+use hk_syscall::Space;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_SHARED, O_CREAT, O_RDONLY, O_WRONLY, PROT_READ, PROT_WRITE, Stat, sys_chmod,
-    sys_chown, sys_close, sys_exit, sys_fork, sys_fstat, sys_mkdir, sys_mmap, sys_munmap, sys_open,
-    sys_pread64, sys_pwrite64, sys_sched_yield, sys_setuid, sys_stat, sys_unlink, sys_wait4,
+    sys_chown, sys_close, sys_exit, sys_fork, sys_fstat, sys_mkdir, sys_open, sys_pread64,
+    sys_pwrite64, sys_sched_yield, sys_setuid, sys_stat, sys_unlink, sys_wait4,
 };
 
 const S_ISUID: u32 = 0o4000;
@@ -57,12 +58,13 @@ fn wait_for(w: &AtomicI32, v: i32) {
 const FILE: &CStr = c"/tmp/attr_race";
 
 fn chmod_chown_race() -> R {
+    let mut vm = Space::new();
     sys_mkdir(c"/tmp", 0o1777);
     let fd = sys_open(FILE, O_CREAT | O_WRONLY, 0o755);
     check(b"create", fd >= 0, fd)?;
     sys_close(fd as u64);
     // [0]: round the parent started; [1]: round the child finished
-    let p = sys_mmap(
+    let p = vm.mmap(
         0,
         4096,
         PROT_READ | PROT_WRITE,
@@ -112,7 +114,7 @@ fn chmod_chown_race() -> R {
         check(b"child", ws == 0, (ws >> 8) as i64)?;
         check(b"setuid root", bad.is_none(), bad.unwrap_or(0) as i64)
     })();
-    sys_munmap(p as u64, 4096);
+    vm.munmap(p as u64, 4096);
     sys_unlink(FILE);
     r
 }

@@ -30,10 +30,10 @@ use crate::harness::{R, check, report_r};
 use crate::helpers::{BlkDev, find_blkdev};
 use crate::uring::dio::{Buf, is_pat, open, pat};
 use core::ffi::CStr;
+use hk_syscall::Space;
 use hk_syscall::{IoIn, IoUringSqe};
 use hk_syscall::{
-    MAP_SHARED, PROT_READ, PROT_WRITE, sys_exit, sys_fork, sys_kill, sys_mmap, sys_pwrite64,
-    sys_wait4,
+    MAP_SHARED, PROT_READ, PROT_WRITE, sys_exit, sys_fork, sys_kill, sys_pwrite64, sys_wait4,
 };
 use hk_syscall::{
     O_CREAT, O_RDONLY, O_TRUNC, sys_eventfd2, sys_mkdir, sys_mount, sys_pread64, sys_read,
@@ -238,17 +238,17 @@ const REDIRTY_N: usize = 200;
 /// In a child: write vda3's page at `page` through a shared mapping
 /// until killed
 pub fn dirtier(d: &BlkDev, page: u64) -> ! {
+    let mut vm = Space::new();
     let Ok(fd) = open(d, hk_syscall::O_RDWR) else {
         sys_exit(1)
     };
-    let m = sys_mmap(0, PAGE as u64, PROT_READ | PROT_WRITE, MAP_SHARED, fd, page);
+    let m = vm.mmap(0, PAGE as u64, PROT_READ | PROT_WRITE, MAP_SHARED, fd, page);
     if m <= 0 {
         sys_exit(2);
     }
     let mut i = 0u8;
     loop {
-        // SAFETY: inside the mapping
-        unsafe { core::ptr::write_volatile((m as *mut u8).add(usize::from(i) * 16), i) };
+        vm.put(m as u64 + u64::from(i) * 16, i);
         i = i.wrapping_add(1);
     }
 }
