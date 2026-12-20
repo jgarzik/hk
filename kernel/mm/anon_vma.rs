@@ -205,7 +205,7 @@ impl AnonVma {
         };
         let _g = first.root.rwsem.write();
         for av in ancestors.iter().chain(leaf) {
-            debug_assert!(Arc::ptr_eq(&av.root, &first.root));
+            assert!(Arc::ptr_eq(&av.root, &first.root));
             // SAFETY: `_g` holds `av.root.rwsem` (same root) exclusively.
             unsafe { av.chain_mut() }.push(avc.clone());
         }
@@ -232,7 +232,7 @@ impl AnonVma {
         };
         let _g = first.root.rwsem.write();
         for av in ancestors.iter().chain(leaf) {
-            debug_assert!(Arc::ptr_eq(&av.root, &first.root));
+            assert!(Arc::ptr_eq(&av.root, &first.root));
             // SAFETY: `_g` holds `av.root.rwsem` (same root) exclusively.
             unsafe { av.chain_mut() }.retain(|c| !(c.pgd == pgd && c.start == start));
         }
@@ -263,7 +263,7 @@ impl AnonVma {
         };
         let _g = first.root.rwsem.write();
         for av in ancestors.iter().chain(leaf) {
-            debug_assert!(Arc::ptr_eq(&av.root, &first.root));
+            assert!(Arc::ptr_eq(&av.root, &first.root));
             // SAFETY: `_g` holds `av.root.rwsem` (same root) exclusively.
             let chain = unsafe { av.chain_mut() };
             if let Some(c) = chain
@@ -272,6 +272,94 @@ impl AnonVma {
             {
                 *c = new.clone();
             }
+        }
+    }
+
+    /// Atomically shrink an existing VMA entry and insert its split sibling
+    /// under a single write lock hold so concurrent rmap/`i_mmap` walkers
+    /// never miss the upper subrange (Linux `vma_adjust`).
+    pub fn split(&self, pgd: u64, old_start: u64, updated: Avc, inserted: Avc) {
+        let _g = self.root.rwsem.write();
+        // SAFETY: `_g` holds `self.root.rwsem` exclusively.
+        let chain = unsafe { self.chain_mut() };
+        if let Some(c) = chain
+            .iter_mut()
+            .find(|c| c.pgd == pgd && c.start == old_start)
+        {
+            *c = updated;
+        }
+        chain.push(inserted);
+    }
+
+    /// Atomically split a VMA across its leaf and ancestor `AnonVma`s under
+    /// one write lock on their shared `AnonVmaRoot`.
+    pub fn split_vma(
+        ancestors: &[Arc<AnonVma>],
+        leaf: Option<&Arc<AnonVma>>,
+        pgd: u64,
+        old_start: u64,
+        updated: &Avc,
+        inserted: &Avc,
+    ) {
+        let Some(first) = leaf.or_else(|| ancestors.first()) else {
+            return;
+        };
+        let _g = first.root.rwsem.write();
+        for av in ancestors.iter().chain(leaf) {
+            assert!(Arc::ptr_eq(&av.root, &first.root));
+            // SAFETY: `_g` holds `av.root.rwsem` (same root) exclusively.
+            let chain = unsafe { av.chain_mut() };
+            if let Some(c) = chain
+                .iter_mut()
+                .find(|c| c.pgd == pgd && c.start == old_start)
+            {
+                *c = updated.clone();
+            }
+            chain.push(inserted.clone());
+        }
+    }
+
+    /// Atomically expand a kept VMA entry and remove the merged neighbor
+    /// under a single write lock hold so concurrent rmap/`i_mmap` walkers
+    /// never miss the merged subrange (Linux `vma_adjust`).
+    pub fn merge(&self, pgd: u64, kept_start: u64, updated: Avc, removed_start: u64) {
+        let _g = self.root.rwsem.write();
+        // SAFETY: `_g` holds `self.root.rwsem` exclusively.
+        let chain = unsafe { self.chain_mut() };
+        if let Some(c) = chain
+            .iter_mut()
+            .find(|c| c.pgd == pgd && c.start == kept_start)
+        {
+            *c = updated;
+        }
+        chain.retain(|c| !(c.pgd == pgd && c.start == removed_start));
+    }
+
+    /// Atomically merge two adjacent VMAs across their shared leaf and
+    /// ancestor `AnonVma`s under one write lock on `AnonVmaRoot`.
+    pub fn merge_vma(
+        ancestors: &[Arc<AnonVma>],
+        leaf: Option<&Arc<AnonVma>>,
+        pgd: u64,
+        kept_start: u64,
+        updated: &Avc,
+        removed_start: u64,
+    ) {
+        let Some(first) = leaf.or_else(|| ancestors.first()) else {
+            return;
+        };
+        let _g = first.root.rwsem.write();
+        for av in ancestors.iter().chain(leaf) {
+            assert!(Arc::ptr_eq(&av.root, &first.root));
+            // SAFETY: `_g` holds `av.root.rwsem` (same root) exclusively.
+            let chain = unsafe { av.chain_mut() };
+            if let Some(c) = chain
+                .iter_mut()
+                .find(|c| c.pgd == pgd && c.start == kept_start)
+            {
+                *c = updated.clone();
+            }
+            chain.retain(|c| !(c.pgd == pgd && c.start == removed_start));
         }
     }
 
