@@ -30,7 +30,7 @@ use crate::net::rtnl_ack::in_netns;
 use crate::net::sk::*;
 use crate::net::snmp::Mib;
 use crate::net::tcp_xfer::accept;
-use crate::net::vdev::create_veth_req;
+use crate::net::vdev::{create_veth_req, get_link_by_name};
 use crate::proc::sysctl::write_file;
 
 const A: [u8; 4] = [10, 77, 9, 1];
@@ -91,6 +91,21 @@ impl Turns {
     }
 }
 
+/// Wait until frames sent on the link `name` leave: its carrier is put
+/// into effect by a work item, until when they are dropped (Linux
+/// linkwatch). A dropped ARP request or SYN is sent again only after a
+/// second, and TCP then starts from a timeout of 3 s
+fn link_ready(nl: &mut Nl, name: &[u8]) -> bool {
+    let end = now_ms() + 5000;
+    while !get_link_by_name(nl, name).is_ok_and(|q| q.operstate == IF_OPER_UP) {
+        if now_ms() > end {
+            return false;
+        }
+        sleep_ms(1);
+    }
+    true
+}
+
 /// What the peer does with its device or its socket `c` at its turn
 /// `n`, from 0
 pub(crate) type OnTurn = fn(nl: &mut Nl, dev: u32, c: i32, n: u32);
@@ -105,7 +120,9 @@ fn mute(nl: &mut Nl, dev: u32, _c: i32, n: u32) {
 fn peer(p: &Turns, act: OnTurn, drain: bool) -> ! {
     sys_unshare(CLONE_NEWNET);
     p.give();
-    let ok = p.wait() && set_up(b"tq1\0", B);
+    let ok = p.wait()
+        && set_up(b"tq1\0", B)
+        && Nl::open().is_some_and(|mut nl| link_ready(&mut nl, b"tq1\0"));
     let l = tcp();
     bind(l, B, PORT);
     sys_listen(l, 1);
@@ -171,6 +188,7 @@ impl Net {
         t.ok(b"up", set_up(b"tq0\0", A), 0);
         turns.give();
         t.ok(b"peer up", turns.wait(), 0);
+        t.ok(b"link ready", link_ready(&mut nl, b"tq0\0"), 0);
         let fd = tcp();
         t.eq(b"connect", connect(fd, B, PORT), 0);
         setint(fd, TCP_NODELAY, 1);

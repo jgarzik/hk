@@ -3917,8 +3917,10 @@ registrations: RTNL -> KERNFS_RWSEM); a namespace's
 devices leave sysfs when it is dropped, in thread context. A NIC
 driver's probe and remove run under its device's lock and take RTNL
 (`register_netdev` / `unregister_netdev`): `Device.lock` -> RTNL ->
-KERNFS_RWSEM; no net device attribute's show() takes RTNL, so the
-removal's drain cannot wait on itself. `unregister_netdev` then waits
+KERNFS_RWSEM. A net device attribute's show() that takes RTNL
+(`carrier`) first breaks its file's active protection (Linux
+sysfs_rtnl_lock), so the removal's drain, which runs under RTNL, does not
+wait for it; it finds the device gone then. `unregister_netdev` then waits
 for the device's references with RTNL released and `Device.lock`
 held (Linux the same, in netdev_run_todo): no holder of a net device
 reference takes a device's lock (its attributes hold it weakly).
@@ -6329,7 +6331,8 @@ changes (`netif_carrier_on/off`, from a driver's NAPI poll
 or `open()`) only queue the device (`link_watch::LW_EVENTS`); a work item
 on `SYSTEM_WQ` handles them under RTNL (Linux linkwatch_event):
 `operstate`, then, for a device that is up, the ARP table's lock, the
-nexthop objects and RTM_NEWLINK. Until the carrier is back transmits are
+nexthop objects and RTM_NEWLINK. RTM_GETLINK, sysfs `carrier` and ethtool
+do so at once for the device asked about (`link_watch::sync_dev`). Until the carrier is back transmits are
 dropped before taps and driver (`tx_active`, Linux's noop qdisc). A driver
 that lost its link with frames in its ring has `NetDevice.restart_work`
 queued on `SYSTEM_WQ` (Linux reset_task): RTNL -> the driver's stop, open

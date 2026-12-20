@@ -213,7 +213,7 @@ fn find_nested_attr(mut b: &[u8], want: u16) -> Option<&[u8]> {
     None
 }
 
-fn del_link_by_index(nl: &mut Nl, idx: u32) -> i64 {
+pub fn del_link_by_index(nl: &mut Nl, idx: u32) -> i64 {
     let mut r = Req::new(RTM_DELLINK, 0, &ifinfo(idx, 0, 0));
     i64::from(nl.ack(&mut r))
 }

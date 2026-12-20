@@ -747,8 +747,10 @@ fn getlink(sk: &NlSock, h: &Hdr, p: &[u8], ext: &ExtAck) -> Result<Done, KernelE
         // No namespace ids (Linux rtnl_get_net_ns_capable failing)
         return Err(KernelError::InvalidArgument);
     }
-    let _r = rtnl::lock();
+    let r = rtnl::lock();
     let dev = link_dev(sk.net(), &ifm, &a)?.ok_or(KernelError::NoDevice)?;
+    // A carrier reported is one that frames are sent on
+    crate::net::link_watch::sync_dev(&r, &dev);
     reply(sk, fill_link(&dev, RTM_NEWLINK, 0, h.seq, sk.portid(), 0));
     Ok(Done::Ok)
 }

@@ -50,6 +50,11 @@ pub fn lock() -> RtnlGuard {
     RtnlGuard(Some(RTNL.lock()))
 }
 
+/// Take RTNL, or give up for a signal (Linux rtnl_lock_interruptible)
+pub fn lock_interruptible() -> Result<RtnlGuard, KernelError> {
+    Ok(RtnlGuard(Some(RTNL.lock_interruptible()?)))
+}
+
 impl RtnlGuard {
     /// Release RTNL without running the todo list (Linux __rtnl_unlock)
     fn unlock(mut self) {
