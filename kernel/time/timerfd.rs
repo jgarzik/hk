@@ -228,16 +228,18 @@ impl Timerfd {
             inner.settime_flags = flags;
             inner.moffs = Some(crate::time::real_offset());
 
+            // Store interval unconditionally, even when disarming
+            // (Linux fs/timerfd.c timerfd_setup: ctx->tintv = it_interval)
+            inner.interval_ns = new_value.interval_to_ns();
+
             // Check if disarming
             if new_value.is_disarmed() {
                 inner.expires_ns = 0;
-                inner.interval_ns = 0;
                 break (old_value, link_cancel);
             }
 
             // Calculate expiration time
             let value_ns = new_value.value_to_ns();
-            inner.interval_ns = new_value.interval_to_ns();
 
             let (expires_ns, clock) = if flags & tfd_timer_flags::TFD_TIMER_ABSTIME != 0 {
                 // Absolute, kept on its clock: a realtime one follows
@@ -275,7 +277,7 @@ impl Timerfd {
     /// Get current value while holding the lock
     fn get_current_value_locked(&self, inner: &TimerfdInner) -> ITimerSpec {
         if inner.expires_ns == 0 {
-            return ITimerSpec::default();
+            return ITimerSpec::from_ns(0, inner.interval_ns);
         }
 
         let remaining = inner.expires_ns.saturating_sub(inner.clock.now());

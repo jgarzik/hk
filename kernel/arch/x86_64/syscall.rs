@@ -592,8 +592,14 @@ pub const SYS_SCHED_GETPARAM: u64 = 143;
 pub const SYS_SCHED_SETSCHEDULER: u64 = 144;
 /// sched_getscheduler(pid)
 pub const SYS_SCHED_GETSCHEDULER: u64 = 145;
+/// sched_get_priority_max(policy)
+pub const SYS_SCHED_GET_PRIORITY_MAX: u64 = 146;
+/// sched_get_priority_min(policy)
+pub const SYS_SCHED_GET_PRIORITY_MIN: u64 = 147;
 /// sched_rr_get_interval(pid, tp)
 pub const SYS_SCHED_RR_GET_INTERVAL: u64 = 148;
+/// creat(pathname, mode)
+pub const SYS_CREAT: u64 = 85;
 /// sched_setaffinity(pid, cpusetsize, mask)
 pub const SYS_SCHED_SETAFFINITY: u64 = 203;
 /// sched_getaffinity(pid, cpusetsize, mask)
@@ -826,6 +832,9 @@ pub fn x86_64_syscall_dispatch(
         SYS_CHOWN => {
             crate::fs::syscall::sys_chown(UserPtr::new(args[0]), args[1] as u32, args[2] as u32)
                 .ret() as u64
+        }
+        SYS_CREAT => {
+            crate::fs::syscall::sys_creat(UserPtr::new(args[0]), args[1] as u32).ret() as u64
         }
         SYS_DUP2 => crate::fs::syscall::sys_dup2(
             crate::task::Fd::from_raw(args[0] as i32),
@@ -1132,6 +1141,8 @@ pub fn sys_of(nr: u64) -> Option<Sys> {
         SYS_SCHED_GETAFFINITY => Sys::SchedGetaffinity,
         SYS_SCHED_GETPARAM => Sys::SchedGetparam,
         SYS_SCHED_GETSCHEDULER => Sys::SchedGetscheduler,
+        SYS_SCHED_GET_PRIORITY_MAX => Sys::SchedGetPriorityMax,
+        SYS_SCHED_GET_PRIORITY_MIN => Sys::SchedGetPriorityMin,
         SYS_SCHED_RR_GET_INTERVAL => Sys::SchedRrGetInterval,
         SYS_SCHED_SETAFFINITY => Sys::SchedSetaffinity,
         SYS_SCHED_SETPARAM => Sys::SchedSetparam,

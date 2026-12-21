@@ -23,6 +23,7 @@ pub fn run_tests() {
     test_timerfd_create_invalid_clock();
     test_timerfd_settime_and_gettime();
     test_timerfd_disarm();
+    test_timerfd_disarm_preserves_interval();
     test_timerfd_nonblock_eagain();
 }
 
@@ -195,6 +196,55 @@ fn test_timerfd_disarm() {
     }
 
     sys_close(fd as u64);
+}
+
+/// Disarming a timerfd with a non-zero it_interval preserves it_interval in
+/// timerfd_gettime and subsequent timerfd_settime old_value (Linux fs/timerfd.c)
+fn test_timerfd_disarm_preserves_interval() {
+    let fd = sys_timerfd_create(CLOCK_MONOTONIC, 0);
+    if fd < 0 {
+        print(b"TIMERFD_DISARM_INTERVAL:FAIL: create returned ");
+        print_num(fd);
+        return;
+    }
+
+    let spec = ITimerSpec {
+        it_value: Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+        it_interval: Timespec {
+            tv_sec: 0,
+            tv_nsec: 1_000_000,
+        },
+    };
+    let ret = sys_timerfd_settime(fd as i32, 0, &spec, None);
+    let mut curr = ITimerSpec::default();
+    let gret = sys_timerfd_gettime(fd as i32, &mut curr);
+    let mut old = ITimerSpec::default();
+    let zero = ITimerSpec::default();
+    let sret = sys_timerfd_settime(fd as i32, 0, &zero, Some(&mut old));
+    sys_close(fd as u64);
+
+    if ret == 0
+        && gret == 0
+        && sret == 0
+        && curr.it_value.tv_sec == 0
+        && curr.it_value.tv_nsec == 0
+        && curr.it_interval.tv_sec == 0
+        && curr.it_interval.tv_nsec == 1_000_000
+        && old.it_value.tv_sec == 0
+        && old.it_value.tv_nsec == 0
+        && old.it_interval.tv_sec == 0
+        && old.it_interval.tv_nsec == 1_000_000
+    {
+        pass(b"TIMERFD_DISARM_INTERVAL");
+    } else {
+        print(b"TIMERFD_DISARM_INTERVAL:FAIL curr_intv=");
+        print_num(curr.it_interval.tv_nsec);
+        print(b" old_intv=");
+        print_num(old.it_interval.tv_nsec);
+    }
 }
 
 /// Test timerfd with TFD_NONBLOCK returns EAGAIN on read when not expired

@@ -1034,6 +1034,16 @@ fn pid_dir_pid(inode: &Inode) -> Option<TaskRef> {
     pid.task()
 }
 
+/// The `struct pid` of a `/proc/<pid>` directory fd (Linux
+/// `fs/proc/base.c:tgid_pidfd_to_pid`), for `pidfd_send_signal`.
+pub fn tgid_pidfd_to_pid(file: &File) -> Option<Arc<crate::task::pid::Pid>> {
+    let inode = file.get_inode()?;
+    with_data(&inode, |d| match d {
+        ProcfsInodeData::PidDirectory { pid } => Some(pid.0.clone()),
+        _ => None,
+    })?
+}
+
 /// `data` from offset `pos` on into `to`
 fn copy_from(data: &[u8], to: &mut IovDest<'_>, pos: u64) -> Result<usize, KernelError> {
     match usize::try_from(pos).ok().and_then(|p| data.get(p..)) {

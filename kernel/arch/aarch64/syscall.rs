@@ -430,6 +430,10 @@ pub const SYS_SCHED_SETAFFINITY: u64 = 122;
 pub const SYS_SCHED_GETAFFINITY: u64 = 123;
 /// sched_yield()
 pub const SYS_SCHED_YIELD: u64 = 124;
+/// sched_get_priority_max(policy)
+pub const SYS_SCHED_GET_PRIORITY_MAX: u64 = 125;
+/// sched_get_priority_min(policy)
+pub const SYS_SCHED_GET_PRIORITY_MIN: u64 = 126;
 /// sched_rr_get_interval(pid, tp)
 pub const SYS_SCHED_RR_GET_INTERVAL: u64 = 127;
 
@@ -793,6 +797,8 @@ pub fn sys_of(nr: u64) -> Option<Sys> {
         SYS_SCHED_GETAFFINITY => Sys::SchedGetaffinity,
         SYS_SCHED_GETPARAM => Sys::SchedGetparam,
         SYS_SCHED_GETSCHEDULER => Sys::SchedGetscheduler,
+        SYS_SCHED_GET_PRIORITY_MAX => Sys::SchedGetPriorityMax,
+        SYS_SCHED_GET_PRIORITY_MIN => Sys::SchedGetPriorityMin,
         SYS_SCHED_RR_GET_INTERVAL => Sys::SchedRrGetInterval,
         SYS_SCHED_SETAFFINITY => Sys::SchedSetaffinity,
         SYS_SCHED_SETPARAM => Sys::SchedSetparam,

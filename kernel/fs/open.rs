@@ -13,7 +13,7 @@ use super::file::flags::AT_FDCWD;
 use super::flags::{
     __O_SYNC, __O_TMPFILE, O_ACCMODE, O_CLOEXEC, O_CREAT, O_DIRECT, O_DIRECTORY, O_DSYNC,
     O_EMPTYPATH, O_EXCL, O_LARGEFILE, O_NOCTTY, O_NOFOLLOW, O_PATH, O_PATH_FLAGS, O_RDONLY, O_RDWR,
-    O_TRUNC, VALID_OPEN_FLAGS,
+    O_TRUNC, O_WRONLY, VALID_OPEN_FLAGS,
 };
 use super::mount::MNT_NODEV;
 use super::syscall::current_fd_table;
@@ -24,6 +24,11 @@ use crate::util::error::KernelResult;
 /// sys_open - open a file: sys_openat with AT_FDCWD
 pub fn sys_open(path: UserPtr<u8>, flags: u32, mode: u32) -> KernelResult<crate::task::Fd> {
     sys_openat(AT_FDCWD, path, flags, mode)
+}
+
+/// sys_creat - create/truncate a file (x86-64 legacy): openat(AT_FDCWD, path, O_CREAT|O_WRONLY|O_TRUNC, mode)
+pub fn sys_creat(path: UserPtr<u8>, mode: u32) -> KernelResult<crate::task::Fd> {
+    sys_openat(AT_FDCWD, path, O_CREAT | O_WRONLY | O_TRUNC, mode)
 }
 
 /// Permission bits a new file may get (Linux S_IALLUGO)

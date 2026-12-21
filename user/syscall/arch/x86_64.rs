@@ -231,10 +231,13 @@ pub const SYS_STATFS: u64 = 137;
 pub const SYS_FSTATFS: u64 = 138;
 pub const SYS_GETPRIORITY: u64 = 140;
 pub const SYS_SETPRIORITY: u64 = 141;
+pub const SYS_CREAT: u64 = 85;
 pub const SYS_SCHED_SETPARAM: u64 = 142;
 pub const SYS_SCHED_GETPARAM: u64 = 143;
 pub const SYS_SCHED_SETSCHEDULER: u64 = 144;
 pub const SYS_SCHED_GETSCHEDULER: u64 = 145;
+pub const SYS_SCHED_GET_PRIORITY_MAX: u64 = 146;
+pub const SYS_SCHED_GET_PRIORITY_MIN: u64 = 147;
 pub const SYS_SCHED_RR_GET_INTERVAL: u64 = 148;
 pub const SYS_MLOCK: u64 = 149;
 pub const SYS_MUNLOCK: u64 = 150;
@@ -511,6 +514,12 @@ pub struct Semid64Ds {
 pub fn sys_open(path: &CStr, flags: u32, mode: u32) -> i64 {
     // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_OPEN, path, flags, mode) }
+}
+
+#[inline(always)]
+pub fn sys_creat(path: &CStr, mode: u32) -> i64 {
+    // SAFETY: a live string, which the kernel only reads
+    unsafe { syscall!(SYS_CREAT, path, mode) }
 }
 
 #[inline(always)]

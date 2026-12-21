@@ -32,6 +32,8 @@
 - [x] sched_setscheduler
 - [x] sched_getparam
 - [x] sched_setparam
+- [x] sched_get_priority_max
+- [x] sched_get_priority_min
 - [x] sched_rr_get_interval
 - [x] getpriority
 - [x] setpriority
@@ -54,7 +56,7 @@
 - [x] openat2 (all RESOLVE_* flags, OPENAT2_REGULAR)
 - [x] close
 - [x] close_range (UNSHARE, CLOEXEC)
-- [ ] creat (x86-64 only, legacy)
+- [x] creat (x86-64 only, legacy)
 - [x] dup
 - [x] dup2 (x86-64 only, legacy)
 - [x] dup3

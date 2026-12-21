@@ -6,9 +6,9 @@ use crate::path::Path;
 use hk_syscall::{
     IOPRIO_CLASS_BE, IOPRIO_WHO_PROCESS, PRIO_PROCESS, SCHED_NORMAL, SchedParam, Timespec,
     ioprio_prio_value, sys_exit, sys_fork, sys_getcpu, sys_getppid, sys_getpriority,
-    sys_ioprio_get, sys_ioprio_set, sys_sched_getaffinity, sys_sched_getparam,
-    sys_sched_getscheduler, sys_sched_rr_get_interval, sys_sched_setaffinity, sys_setpriority,
-    sys_setresgid, sys_setresuid, sys_wait4,
+    sys_ioprio_get, sys_ioprio_set, sys_sched_get_priority_max, sys_sched_get_priority_min,
+    sys_sched_getaffinity, sys_sched_getparam, sys_sched_getscheduler, sys_sched_rr_get_interval,
+    sys_sched_setaffinity, sys_setpriority, sys_setresgid, sys_setresuid, sys_wait4,
 };
 
 pub fn run_tests() {
@@ -24,6 +24,8 @@ pub fn run_tests() {
     test_sched_setaffinity();
     test_sched_rr_get_interval();
     test_sched_getscheduler_esrch();
+    report_r(b"SCHED_AFFINITY_NEG_PID", sched_affinity_neg_pid());
+    report_r(b"SCHED_PRIORITY_MIN_MAX", sched_priority_min_max());
     test_ioprio_get_set();
     report_r(b"IOPRIO_NONE_LEVEL", ioprio_none_level());
 }
@@ -355,4 +357,28 @@ fn ioprio_none_level() -> R {
     check(b"NONE with a hint", r == 0, r)?;
     let r = sys_ioprio_set(IOPRIO_WHO_PROCESS, 0, old as i32);
     check(b"restore", r == 0, r)
+}
+
+/// sched_getaffinity/setaffinity with pid < 0 return ESRCH (-3), not EINVAL
+fn sched_affinity_neg_pid() -> R {
+    let mut mask = 0u64;
+    let r = sys_sched_getaffinity(-1, &mut mask);
+    check(b"getaffinity(-1) ESRCH", r == -3, r)?;
+    let set = 1u64;
+    let r = sys_sched_setaffinity(-1, &set);
+    check(b"setaffinity(-1) ESRCH", r == -3, r)
+}
+
+/// sched_get_priority_min/max across Linux policies
+fn sched_priority_min_max() -> R {
+    for (pol, lo, hi) in [(0, 0, 0), (1, 1, 99), (2, 1, 99), (3, 0, 0), (5, 0, 0)] {
+        let got_lo = sys_sched_get_priority_min(pol);
+        check(b"min", got_lo == lo, got_lo)?;
+        let got_hi = sys_sched_get_priority_max(pol);
+        check(b"max", got_hi == hi, got_hi)?;
+    }
+    let bad_lo = sys_sched_get_priority_min(-1);
+    check(b"bad min EINVAL", bad_lo == -22, bad_lo)?;
+    let bad_hi = sys_sched_get_priority_max(99);
+    check(b"bad max EINVAL", bad_hi == -22, bad_hi)
 }

@@ -48,6 +48,7 @@ pub fn run_tests() {
     test_pidfd_open_invalid_pid();
     test_pidfd_open_invalid_flags();
     test_pidfd_send_signal();
+    test_pidfd_send_signal_proc();
     test_pidfd_poll_exit();
     test_pidfd_poll_autoreap();
     test_pidfd_fdinfo();
@@ -304,6 +305,22 @@ fn test_pidfd_send_signal() {
 
     sys_close(fd as u64);
     pass(b"PIDFD_SIGNAL");
+}
+
+/// pidfd_send_signal also accepts a /proc/<pid> directory fd (Linux tgid_pidfd_to_pid)
+fn test_pidfd_send_signal_proc() {
+    let fd = sys_open(
+        c"/proc/self",
+        hk_syscall::O_RDONLY | hk_syscall::O_DIRECTORY,
+        0,
+    );
+    if fd < 0 {
+        fail_num(b"PIDFD_SIGNAL_PROC:FAIL: open /proc/self returned ", fd);
+        return;
+    }
+    let ret = sys_pidfd_send_signal(fd as i32, 0, None, 0);
+    sys_close(fd as u64);
+    verdict(b"PIDFD_SIGNAL_PROC", ret == 0, ret);
 }
 
 /// Test pidfd poll returns POLLIN when process exits
