@@ -491,13 +491,15 @@ impl ProtoOps for Raw6Sock {
 }
 
 /// Fan out a locally delivered IPv6 upper-layer payload to matching raw sockets.
+/// Deliver an incoming IPv6 packet to matching `SOCK_RAW` sockets.
+/// Returns `true` if at least one raw socket matched the packet.
 pub fn raw6_rcv(
     net: &NetNamespace,
     dev: &Arc<crate::net::device::NetDevice>,
     hdr: &Ipv6Hdr,
     proto: u8,
     skb: &SkBuff,
-) {
+) -> bool {
     let saddr = hdr.src();
     let daddr = hdr.dst();
     let hop_limit = hdr.hop_limit;
@@ -509,14 +511,14 @@ pub fn raw6_rcv(
         })
     };
     if socks.is_empty() {
-        return;
+        return false;
     }
     let len = skb.len();
     let Ok(mut payload) = crate::util::kmem::try_vec(len, 0u8) else {
-        return;
+        return false;
     };
     if len > 0 && !skb.view().copy_bits(0, &mut payload) {
-        return;
+        return false;
     }
     let info = RxInfo6 {
         saddr,
@@ -528,6 +530,7 @@ pub fn raw6_rcv(
         tclass,
     };
 
+    let mut delivered = false;
     for s in socks {
         if s.sk.net.id != net.id || s.proto != proto || s.proto == 255 {
             continue;
@@ -554,5 +557,7 @@ pub fn raw6_rcv(
             data: payload.clone(),
             info,
         });
+        delivered = true;
     }
+    delivered
 }

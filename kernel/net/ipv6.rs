@@ -792,16 +792,38 @@ fn ip6_local_deliver(
         return;
     }
     net.mib.ip6.inc(IPSTATS_MIB_INDELIVERS);
-    crate::net::raw6::raw6_rcv(net, dev, &hdr, nexthdr, &skb);
+    let raw_delivered = crate::net::raw6::raw6_rcv(net, dev, &hdr, nexthdr, &skb);
 
     match nexthdr {
         NEXTHDR_ICMP => icmpv6::icmpv6_rcv(net, dev, saddr, daddr, hdr.hop_limit, skb),
         NEXTHDR_TCP => crate::net::tcp6::tcp6_rcv(net, dev, saddr, daddr, skb),
-        NEXTHDR_UDP => {
-            crate::net::udp6::udp6_rcv(net, dev, saddr, daddr, hdr.hop_limit, hdr.tclass(), skb)
-        }
+        NEXTHDR_UDP => crate::net::udp6::udp6_rcv(
+            net,
+            dev,
+            saddr,
+            daddr,
+            hdr.hop_limit,
+            hdr.tclass(),
+            off,
+            hdr.nexthdr,
+            skb,
+        ),
         _ => {
-            net.mib.ip6.inc(IPSTATS_MIB_INUNKNOWNPROTOS);
+            if !raw_delivered {
+                net.mib.ip6.inc(IPSTATS_MIB_INUNKNOWNPROTOS);
+                if skb.unpull(off).is_some() {
+                    send_param_prob(
+                        net,
+                        dev,
+                        &skb,
+                        saddr,
+                        daddr,
+                        hdr.nexthdr,
+                        icmpv6::code::UNK_NEXTHDR,
+                        nexthdr_off as u32,
+                    );
+                }
+            }
         }
     }
 }
@@ -853,7 +875,7 @@ fn send_param_prob(
     code: u8,
     ptr: u32,
 ) {
-    let len = skb.len();
+    let len = skb.len().min(IPV6_MIN_MTU as usize);
     if let Ok(mut orig) = crate::util::kmem::try_vec(len, 0u8)
         && skb.view().copy_bits(0, &mut orig)
     {

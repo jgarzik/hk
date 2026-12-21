@@ -770,7 +770,17 @@ impl ProtoOps for Udp6Sock {
             && let Some(cbuf) = copy.put(ulen)
         {
             cbuf.copy_from_slice(skb.head());
-            udp6_rcv(&self.sk.net, &rt.dev, rt.saddr, daddr, hops, tclass, copy);
+            udp6_rcv(
+                &self.sk.net,
+                &rt.dev,
+                rt.saddr,
+                daddr,
+                hops,
+                tclass,
+                0,
+                NEXTHDR_UDP,
+                copy,
+            );
         }
 
         self.sk.net.mib.udp6.inc(UDP_MIB_OUTDATAGRAMS);
@@ -888,7 +898,9 @@ impl Udp6Sock {
     }
 }
 
-/// Deliver an incoming IPv6 UDP datagram (`skb` starts at the 8-byte UDP header).
+/// Deliver an incoming IPv6 UDP datagram (`skb` starts at the 8-byte UDP header;
+/// `hdr_off` bytes of IPv6/extension headers were pulled and can be restored via `unpull`).
+#[allow(clippy::too_many_arguments)]
 pub fn udp6_rcv(
     net: &NetNamespace,
     dev: &Arc<crate::net::device::NetDevice>,
@@ -896,6 +908,8 @@ pub fn udp6_rcv(
     daddr: Ipv6Addr,
     hop_limit: u8,
     tclass: u8,
+    hdr_off: usize,
+    orig_nexthdr: u8,
     mut skb: Box<SkBuff>,
 ) {
     if !skb.may_pull(UDP_HLEN) {
@@ -943,6 +957,7 @@ pub fn udp6_rcv(
 
     let cands = udp6_snapshot_all();
     let mut delivered = false;
+    let mut csum_err_counted = false;
     let is_mcast = daddr.is_multicast();
     let mut best_unicast: Option<(i32, Arc<Udp6Sock>)> = None;
 
@@ -974,6 +989,7 @@ pub fn udp6_rcv(
         if !csum_ok && !(cksum == 0 && allow_zero) {
             net.mib.udp6.inc(UDP_MIB_CSUMERRORS);
             net.mib.udp6.inc(UDP_MIB_INERRORS);
+            csum_err_counted = true;
             continue;
         }
 
@@ -998,8 +1014,35 @@ pub fn udp6_rcv(
 
     if delivered {
         net.mib.udp6.inc(UDP_MIB_INDATAGRAMS);
+    } else if !csum_ok {
+        // Invalid checksum with no matching socket: drop without ICMPv6 error
+        // (Linux __udp6_lib_rcv csum_error).
+        if !csum_err_counted {
+            net.mib.udp6.inc(UDP_MIB_CSUMERRORS);
+            net.mib.udp6.inc(UDP_MIB_INERRORS);
+        }
     } else {
         net.mib.udp6.inc(UDP_MIB_NOPORTS);
+        if !is_mcast && hdr_off > 0 && skb.unpull(hdr_off).is_some() {
+            let orig_len = skb.len().min(ipv6::IPV6_MIN_MTU as usize);
+            if let Ok(mut orig) = crate::util::kmem::try_vec(orig_len, 0u8)
+                && skb.view().copy_bits(0, &mut orig)
+            {
+                crate::net::icmpv6::icmpv6_send(
+                    net,
+                    dev,
+                    &crate::net::icmpv6::Icmp6Send {
+                        orig_saddr: saddr,
+                        orig_daddr: daddr,
+                        orig_nexthdr,
+                        orig_pkt: &orig,
+                        err_type: crate::net::icmpv6::ty::DEST_UNREACH,
+                        err_code: crate::net::icmpv6::code::PORT_UNREACH,
+                        info: 0,
+                    },
+                );
+            }
+        }
     }
 }
 
