@@ -21,9 +21,45 @@ pub fn run_tests() {
     test_adjtimex_unsync();
     test_adjtimex_set_errors();
     test_adjtimex_invalid_tick();
+    test_adjtimex_validate();
     test_adjtimex_offset();
     test_adjtimex_freq_constant();
     test_adjtimex_maxerror_grows();
+}
+
+/// Linux timekeeping_validate_timex: ADJ_FREQUENCY multiplication overflow is
+/// EINVAL, and ADJ_ADJTIME ignores ADJ_TICK range checks.
+fn test_adjtimex_validate() {
+    const ADJ_FREQUENCY: u32 = 0x0002;
+    const ADJ_OFFSET_SS_READ: u32 = 0xa001;
+    const EINVAL: i64 = -22;
+
+    let mut hi = Timex::default();
+    hi.modes = ADJ_FREQUENCY;
+    hi.freq = i64::MAX;
+    let r_hi = sys_adjtimex(&mut hi);
+
+    let mut lo = Timex::default();
+    lo.modes = ADJ_FREQUENCY;
+    lo.freq = i64::MIN;
+    let r_lo = sys_adjtimex(&mut lo);
+
+    let mut ss = Timex::default();
+    ss.modes = ADJ_OFFSET_SS_READ | ADJ_TICK;
+    ss.tick = 0;
+    let r_ss = sys_adjtimex(&mut ss);
+
+    if r_hi == EINVAL && r_lo == EINVAL && r_ss >= 0 {
+        pass(b"ADJTIMEX_VALIDATE");
+    } else {
+        print(b"ADJTIMEX_VALIDATE:FAIL: hi=");
+        print_num(r_hi);
+        print(b" lo=");
+        print_num(r_lo);
+        print(b" ss=");
+        print_num(r_ss);
+        println(b"");
+    }
 }
 
 /// maxerror grows 500 us a second (Linux second_overflow): set to 0,

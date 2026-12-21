@@ -186,7 +186,18 @@ fn test_prctl_dumpable() {
 
 /// Test prctl no_new_privs (irreversible)
 fn test_prctl_no_new_privs() {
-    // Get default no_new_privs (should be 0)
+    const EINVAL: i64 = -22;
+    // Non-zero extra arguments must be rejected with EINVAL
+    if sys_prctl(PR_GET_NO_NEW_PRIVS, 1, 0, 0, 0) != EINVAL
+        || sys_prctl(PR_SET_NO_NEW_PRIVS, 1, 1, 0, 0) != EINVAL
+        || sys_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 1, 0) != EINVAL
+        || sys_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 1) != EINVAL
+    {
+        println(b"PRCTL_NO_NEW_PRIVS:FAIL: non-zero extra arg accepted");
+        return;
+    }
+
+    // Get default no_new_privs (should still be 0)
     let ret = sys_prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
     if ret != 0 {
         print(b"PRCTL_NO_NEW_PRIVS:FAIL: default is ");
@@ -495,6 +506,16 @@ fn subreaper_thread() -> i32 {
 
 /// Test: THP_DISABLE set and get
 fn test_thp_disable() {
+    const EINVAL: i64 = -22;
+    if sys_prctl(PR_GET_THP_DISABLE, 1, 0, 0, 0) != EINVAL
+        || sys_prctl(PR_SET_THP_DISABLE, 1, 1, 0, 0) != EINVAL
+        || sys_prctl(PR_SET_THP_DISABLE, 1, 0, 1, 0) != EINVAL
+        || sys_prctl(PR_SET_THP_DISABLE, 1, 0, 0, 1) != EINVAL
+    {
+        println(b"PRCTL_THP_DISABLE:FAIL: non-zero extra arg accepted");
+        return;
+    }
+
     // Get default (should be 0)
     let ret = sys_prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0);
     if ret != 0 {
