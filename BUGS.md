@@ -69,8 +69,6 @@ Remaining raw-pointer/integer patterns that still need a safe wrapper:
   `fs/pageio/buffer.rs` `guard_bio_eod`). Page-cache folios now use
   refcounted `Folio` / `FolioLock` / `LockedFolio` with safe
   `zero_range` / `zero_all` / `zero_from`.
-- **Lists:** an intrusive `CursorMut` for the walk-and-remove loops
-  (futex, waitqueue, sched, percpu).
 - **Callbacks:** smp calls with a plain `usize` (`smp_call_function_many`
   without wait, `stop_one_cpu_nowait`, kthread `fn(usize)`) still carry
   integers or casts; the waiting forms have typed `_ref` variants.

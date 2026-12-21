@@ -495,19 +495,24 @@ impl<A: Adapter> ClassQueues<A> {
     ) -> usize {
         let mut n = 0;
         for p in (0..NUM_PRIORITIES).rev() {
-            let mut it = self.rt.lists[p].front();
-            while let Some(item) = it {
+            let mut cur = self.rt.lists[p].cursor_front_mut();
+            while let Some(item) = cur.current_ptr() {
                 if n == out.len() {
+                    if cur.is_list_empty() {
+                        self.rt.bitmap[p / 64] &= !(1u64 << (p % 64));
+                    }
                     return n;
                 }
-                // SAFETY: `item` is on this list
-                it = unsafe { self.rt.lists[p].next(item) };
                 if f(item) {
-                    // SAFETY: as above
-                    unsafe { self.rt.remove(item, p as Priority) };
+                    let _ = cur.remove_current();
                     out[n] = item;
                     n += 1;
+                } else {
+                    cur.move_next();
                 }
+            }
+            if self.rt.lists[p].is_empty() {
+                self.rt.bitmap[p / 64] &= !(1u64 << (p % 64));
             }
         }
         n + self.take_fair(&mut out[n..], f)
@@ -521,18 +526,17 @@ impl<A: Adapter> ClassQueues<A> {
         mut f: impl FnMut(*const A::Item) -> bool,
     ) -> usize {
         let mut n = 0;
-        let mut it = self.fair.front();
-        while let Some(item) = it {
+        let mut cur = self.fair.cursor_front_mut();
+        while let Some(item) = cur.current_ptr() {
             if n == out.len() {
                 break;
             }
-            // SAFETY: `item` is on the fair list
-            it = unsafe { self.fair.next(item) };
             if f(item) {
-                // SAFETY: as above
-                unsafe { self.fair.remove(item) };
+                let _ = cur.remove_current();
                 out[n] = item;
                 n += 1;
+            } else {
+                cur.move_next();
             }
         }
         n
