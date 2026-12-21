@@ -228,14 +228,126 @@ fn show(net: &NetNamespace, target: &Target, idx: usize) -> Vec<i64> {
     vec![i64::from(v)]
 }
 
+fn validate_range(target: &Target, idx: usize, val: i32) -> Result<(), KernelError> {
+    match idx {
+        ci::HOPLIMIT if !(1..=255).contains(&val) => Err(KernelError::InvalidArgument),
+        ci::MTU6 => {
+            let min = IPV6_MIN_MTU as i32;
+            if val < min {
+                return Err(KernelError::InvalidArgument);
+            }
+            if let Target::Dev(d) = target
+                && val > d.mtu() as i32
+            {
+                return Err(KernelError::InvalidArgument);
+            }
+            Ok(())
+        }
+        ci::ACCEPT_RA if !(0..=2).contains(&val) => Err(KernelError::InvalidArgument),
+        ci::DAD_TRANSMITS
+        | ci::MAX_ADDRESSES
+        | ci::TEMP_VALID_LFT
+        | ci::TEMP_PREFERED_LFT
+        | ci::RTR_SOLICIT_INTERVAL
+        | ci::RTR_SOLICIT_DELAY
+            if val < 0 =>
+        {
+            Err(KernelError::InvalidArgument)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether writing `net.ipv6.conf.all.<key>` propagates to existing devices
+/// (Linux `addrconf_sysctl_*` only broadcasts selected global switches).
+fn all_propagates(idx: usize) -> bool {
+    matches!(
+        idx,
+        ci::FORWARDING
+            | ci::DISABLE_IPV6
+            | ci::ACCEPT_RA
+            | ci::ACCEPT_REDIRECTS
+            | ci::PROXY_NDP
+            | ci::KEEP_ADDR_ON_DOWN
+            | ci::NDISC_EVICT_NOCARRIER
+            | ci::OPTIMISTIC_DAD
+            | ci::USE_OPTIMISTIC
+            | ci::DROP_UNICAST_IN_L2_MULTICAST
+            | ci::DROP_UNSOLICITED_NA
+    )
+}
+
 fn store(net: &NetNamespace, target: &Target, idx: usize, v: &[i64]) -> Result<(), KernelError> {
     let val = i32::try_from(v[0]).map_err(|_| KernelError::Range)?;
+    validate_range(target, idx, val)?;
+
+    if idx == ci::DISABLE_IPV6 {
+        let dis = i32::from(val != 0);
+        match target {
+            Target::Default => net.devconf6_dflt.set(idx, dis),
+            Target::Dev(d) => {
+                let rtnl = crate::net::rtnl::lock();
+                let was = disabled(net, d);
+                d.in6_dev().cnf.set(idx, dis);
+                let now = disabled(net, d);
+                if !was && now {
+                    crate::net::inet6::ifaddr::inet6dev_down(&rtnl, net, d);
+                } else if was && !now && d.is_up() {
+                    crate::net::inet6::ifaddr::inet6dev_up(&rtnl, net, d);
+                }
+            }
+            Target::All => {
+                let rtnl = crate::net::rtnl::lock();
+                let devs = net.devices();
+                let prev: Vec<bool> = devs.iter().map(|d| disabled(net, d)).collect();
+                net.devconf6_all.set(idx, dis);
+                for (d, was) in devs.iter().zip(prev) {
+                    d.in6_dev().cnf.set(idx, dis);
+                    let now = disabled(net, d);
+                    if !was && now {
+                        crate::net::inet6::ifaddr::inet6dev_down(&rtnl, net, d);
+                    } else if was && !now && d.is_up() {
+                        crate::net::inet6::ifaddr::inet6dev_up(&rtnl, net, d);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if idx == ci::FORWARDING {
+        let fwd = i32::from(val != 0);
+        match target {
+            Target::Default => net.devconf6_dflt.set(idx, fwd),
+            Target::Dev(d) => {
+                let _rtnl = crate::net::rtnl::lock();
+                d.in6_dev().cnf.set(idx, fwd);
+                if d.is_up() {
+                    d.in6_dev().sync_all_routers(fwd != 0);
+                }
+            }
+            Target::All => {
+                let _rtnl = crate::net::rtnl::lock();
+                net.devconf6_all.set(idx, fwd);
+                for d in net.devices() {
+                    d.in6_dev().cnf.set(idx, fwd);
+                    if d.is_up() {
+                        d.in6_dev().sync_all_routers(fwd != 0);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
     match target {
         Target::All => {
             net.devconf6_all.set(idx, val);
-            let g = crate::sync::rcu::read_lock();
-            for d in net.devices_rcu(&g) {
-                d.in6_dev().cnf.set(idx, val);
+            if all_propagates(idx) {
+                let g = crate::sync::rcu::read_lock();
+                for d in net.devices_rcu(&g) {
+                    d.in6_dev().cnf.set(idx, val);
+                }
             }
         }
         Target::Default => net.devconf6_dflt.set(idx, val),

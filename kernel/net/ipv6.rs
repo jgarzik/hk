@@ -76,6 +76,9 @@ impl Ipv6Addr {
     /// `ff02::2` (all routers on link).
     pub const ALL_ROUTERS_LINK_LOCAL: Self =
         Self([0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    /// `ff05::2` (all routers in site).
+    pub const ALL_ROUTERS_SITE_LOCAL: Self =
+        Self([0xff, 0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
     /// `ff01::1` (interface-local all nodes).
     pub const ALL_NODES_IF_LOCAL: Self =
         Self([0xff, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);

@@ -256,6 +256,48 @@ pub fn ndisc_send_na(
     );
 }
 
+/// Send Neighbor Advertisement via the normal neighbour output path
+/// (`ndisc::output`), resolving `daddr` if it is not yet in the ND cache.
+/// Used for unicast Neighbor Solicitations that omit SLLAO (RFC 4861 7.2.4).
+fn ndisc_send_na_routed(
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    daddr: Ipv6Addr,
+    target: Ipv6Addr,
+    flags: u8,
+) {
+    let saddr = ipv6_dev_get_saddr(net, Some(dev), daddr).unwrap_or(target);
+    let mut msg = [0u8; 32];
+    msg[0] = icmp6_ty::NEIGHBOR_ADVERTISEMENT;
+    msg[4] = flags;
+    msg[8..24].copy_from_slice(&target.octets());
+    msg[24] = ND_OPT_TARGET_LL_ADDR;
+    msg[25] = 1;
+    msg[26..32].copy_from_slice(&dev.mac());
+
+    let total = IPV6_HLEN + msg.len();
+    let Some(mut skb) = SkBuff::alloc_tx(total, Gfp::ATOMIC) else {
+        return;
+    };
+    let Some(buf) = skb.put(total) else {
+        return;
+    };
+    let hdr = Ipv6Hdr::build(saddr, daddr, msg.len() as u16, NEXTHDR_ICMP, 255, 0, 0);
+    buf[..IPV6_HLEN].copy_from_slice(crate::util::pod::IntoBytes::as_bytes(&hdr));
+    buf[IPV6_HLEN..].copy_from_slice(&msg);
+
+    let init = pseudo_header_checksum(saddr, daddr, NEXTHDR_ICMP, msg.len() as u32);
+    let ck = finish(init, csum(&buf[IPV6_HLEN..]));
+    buf[IPV6_HLEN + 2..IPV6_HLEN + 4].copy_from_slice(&ck.to_be_bytes());
+
+    skb.dev = Some(Arc::clone(dev));
+    net.mib.icmp6_out_count(icmp6_ty::NEIGHBOR_ADVERTISEMENT);
+    net.mib
+        .ip6
+        .upd_po(IPSTATS_MIB_OUTPKTS, IPSTATS_MIB_OUTOCTETS, total);
+    let _ = output(dev, daddr, skb);
+}
+
 /// Send Router Solicitation to `ff02::2` (RFC 4861 section 4.1).
 pub fn ndisc_send_rs(net: &NetNamespace, dev: &Arc<NetDevice>) {
     let saddr = ipv6_dev_get_saddr(net, Some(dev), Ipv6Addr::ALL_ROUTERS_LINK_LOCAL)
@@ -383,7 +425,13 @@ pub fn ndisc_rcv(
     }
 }
 
-fn recv_ns(net: &NetNamespace, dev: &Arc<NetDevice>, saddr: Ipv6Addr, daddr: Ipv6Addr, raw: &[u8]) {
+fn recv_ns(
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    saddr: Ipv6Addr,
+    _daddr: Ipv6Addr,
+    raw: &[u8],
+) {
     if raw.len() < 24 {
         return;
     }
@@ -439,26 +487,22 @@ fn recv_ns(net: &NetNamespace, dev: &Arc<NetDevice>, saddr: Ipv6Addr, daddr: Ipv
         // Defend our non-tentative address with an unsolicited NA to ff02::1.
         let dst = Ipv6Addr::ALL_NODES_LINK_LOCAL;
         ndisc_send_na(net, dev, dst, mc_map(dst), target, rflag | NA_FLAG_OVERRIDE);
-    } else {
-        // For unicast NUD probes without SLLAO, use the sender's cached LLADDR
-        // rather than our own device MAC.
-        let reply_mac = if let Some(ll) = opts.sllao {
-            ll
-        } else if let Some(ll) = nd_tbl()
-            .lookup(dev, &neigh::key6(saddr))
-            .and_then(|n| n.ha_if_valid())
-        {
-            ll
-        } else if daddr.is_multicast() {
-            mc_map(Ipv6Addr::ALL_NODES_LINK_LOCAL)
-        } else {
-            return;
-        };
+    } else if let Some(ll) = opts.sllao {
         ndisc_send_na(
             net,
             dev,
             saddr,
-            reply_mac,
+            ll,
+            target,
+            rflag | NA_FLAG_SOLICITED | NA_FLAG_OVERRIDE,
+        );
+    } else {
+        // Unicast NS without SLLAO (RFC 4861 7.2.4): reply via normal neighbour
+        // output so the solicitor's MAC is resolved if not yet cached.
+        ndisc_send_na_routed(
+            net,
+            dev,
+            saddr,
             target,
             rflag | NA_FLAG_SOLICITED | NA_FLAG_OVERRIDE,
         );
@@ -727,6 +771,71 @@ fn recv_redirect(dev: &Arc<NetDevice>, saddr: Ipv6Addr, raw: &[u8]) {
     }
 }
 
+/// Start Router Solicitations on `dev` after link-local DAD completes
+/// (RFC 4861 section 6.3.7; Linux `addrconf_dad_completed` -> `addrconf_rs_timer`).
+fn start_rs(net: &NetNamespace, dev: &Arc<NetDevice>) {
+    if dev.admin_flags() & dev_flags::IFF_LOOPBACK != 0 || !dev.is_up() || !devconf::accept_ra(dev)
+    {
+        return;
+    }
+    let idev = dev.in6_dev();
+    if idev.if_flags() & if_flags::RA_RCVD != 0 {
+        return;
+    }
+    let cfg_solicits = idev.cnf.get(ci::RTR_SOLICITS);
+    // Linux default RTR_SOLICITS = -1 uses RFC 4861 MAX_RTR_SOLICITATIONS (3).
+    let max_probes = if cfg_solicits < 0 {
+        3u32
+    } else {
+        cfg_solicits as u32
+    };
+    if max_probes == 0 {
+        return;
+    }
+    ndisc_send_rs(net, dev);
+    if max_probes > 1 {
+        schedule_rs_retry(Arc::downgrade(dev), max_probes - 1);
+    }
+}
+
+fn schedule_rs_retry(dev_weak: alloc::sync::Weak<NetDevice>, remaining: u32) {
+    if remaining == 0 {
+        return;
+    }
+    let Some(dev) = dev_weak.upgrade() else {
+        return;
+    };
+    let interval_ms = dev
+        .in6_dev()
+        .cnf
+        .get(ci::RTR_SOLICIT_INTERVAL)
+        .clamp(1000, 60_000) as u64;
+    let dw = dev_weak.clone();
+    if let Ok(w) = try_arc(IrqSpinlock::new(DelayedWork::new(move || {
+        let Some(d) = dw.upgrade() else {
+            return;
+        };
+        if !d.is_up() || !devconf::accept_ra(&d) || d.in6_dev().if_flags() & if_flags::RA_RCVD != 0
+        {
+            return;
+        }
+        if let Some(n) = d.net() {
+            ndisc_send_rs(&n, &d);
+            if remaining > 1 {
+                schedule_rs_retry(Arc::downgrade(&d), remaining - 1);
+            }
+        }
+    }))) {
+        SYSTEM_WQ.queue_delayed_work(w, crate::task::percpu::ms_to_ticks(interval_ms));
+    }
+}
+
+fn dad_completed(net: &NetNamespace, dev: &Arc<NetDevice>, ifa: &Inet6Ifaddr) {
+    if ifa.addr.is_link_local() {
+        start_rs(net, dev);
+    }
+}
+
 /// Start Duplicate Address Detection (RFC 4862 section 5.4) on `ifa`.
 /// Immediately promotes the address if loopback, `IFF_NOARP`, `IFA_F_NODAD`,
 /// `dad_transmits == 0`, or `accept_dad <= 0`. Otherwise marks `IFA_F_TENTATIVE`,
@@ -741,6 +850,7 @@ pub fn start_dad(net: &NetNamespace, dev: &Arc<NetDevice>, ifa: &Arc<Inet6Ifaddr
 
     if skip_dad {
         ifa.clear_flag(IFA_F_TENTATIVE);
+        dad_completed(net, dev, ifa);
         return;
     }
 
@@ -768,11 +878,13 @@ pub fn start_dad(net: &NetNamespace, dev: &Arc<NetDevice>, ifa: &Arc<Inet6Ifaddr
             && let Some(n) = d.net()
         {
             n.dev6_addr_genid.fetch_add(1, Relaxed);
+            dad_completed(&n, &d, &ifa);
         }
     })));
     if let Ok(w) = work {
         SYSTEM_WQ.queue_delayed_work(w, crate::task::percpu::ms_to_ticks(retrans_ms));
     } else {
         ifa.clear_flag(IFA_F_TENTATIVE);
+        dad_completed(net, dev, ifa);
     }
 }

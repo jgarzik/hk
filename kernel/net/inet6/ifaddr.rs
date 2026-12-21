@@ -13,7 +13,7 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
 use crate::net::device::{NetDevice, flags as dev_flags};
@@ -23,8 +23,10 @@ use crate::net::inet::ifaddr::{
 use crate::net::inet6::devconf::{DevConf6, addr_gen, ci};
 use crate::net::ipv6::{IPV6_MIN_MTU, Ipv6Addr, addr_type};
 use crate::net::neigh::NeighParms;
-use crate::net::rtnl::RtnlGuard;
+use crate::net::rtnl::{self, RtnlGuard};
+use crate::sync::IrqSpinlock;
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
+use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};
 use crate::util::error::KernelError;
 use crate::util::list::Link;
 use crate::util::rculist::{RcuIter, RcuList};
@@ -168,28 +170,61 @@ impl Inet6Ifaddr {
     }
 
     pub fn set_lifetime(&self, prefered: u32, valid: u32) {
-        let mut m = self.meta.write();
-        m.valid_lft = valid;
-        m.prefered_lft = prefered;
-        let mut add = 0u32;
-        if valid == INFINITY_LIFE_TIME {
-            add |= IFA_F_PERMANENT;
-        }
-        if prefered == 0 {
-            add |= IFA_F_DEPRECATED;
-        }
-        // Atomic CAS update so concurrent DAD flag transitions (IFA_F_TENTATIVE /
-        // IFA_F_DADFAILED) are never overwritten.
-        let _ = self
-            .flags
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some((cur & !(IFA_F_PERMANENT | IFA_F_DEPRECATED)) | add)
-            });
         let now = now_ms();
-        m.tstamp_ms = now;
-        if m.cstamp_ms == 0 {
-            m.cstamp_ms = now;
+        {
+            let mut m = self.meta.write();
+            m.valid_lft = valid;
+            m.prefered_lft = prefered;
+            let mut add = 0u32;
+            if valid == INFINITY_LIFE_TIME {
+                add |= IFA_F_PERMANENT;
+            }
+            if prefered == 0 {
+                add |= IFA_F_DEPRECATED;
+            }
+            // Atomic CAS update so concurrent DAD flag transitions (IFA_F_TENTATIVE /
+            // IFA_F_DADFAILED) are never overwritten.
+            let _ = self
+                .flags
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some((cur & !(IFA_F_PERMANENT | IFA_F_DEPRECATED)) | add)
+                });
+            m.tstamp_ms = now;
+            if m.cstamp_ms == 0 {
+                m.cstamp_ms = now;
+            }
         }
+        if let Some(delay) = self.next_event_ms(now) {
+            schedule_lifetime_check6(delay);
+        }
+    }
+
+    /// Milliseconds until the next lifetime event (deprecation or expiration),
+    /// or `None` if permanent / no remaining timer event.
+    pub fn next_event_ms(&self, now: u64) -> Option<u64> {
+        let flags = self.flags();
+        if flags & IFA_F_PERMANENT != 0 {
+            return None;
+        }
+        let (tstamp_ms, valid_lft, prefered_lft) = {
+            let m = self.meta.read();
+            (m.tstamp_ms, m.valid_lft, m.prefered_lft)
+        };
+        let age = now.saturating_sub(tstamp_ms);
+        let mut rem: Option<u64> = None;
+        if valid_lft != INFINITY_LIFE_TIME {
+            let d = u64::from(valid_lft)
+                .saturating_mul(1000)
+                .saturating_sub(age);
+            rem = Some(rem.map_or(d, |cur| cur.min(d)));
+        }
+        if prefered_lft != INFINITY_LIFE_TIME && flags & IFA_F_DEPRECATED == 0 {
+            let d = u64::from(prefered_lft)
+                .saturating_mul(1000)
+                .saturating_sub(age);
+            rem = Some(rem.map_or(d, |cur| cur.min(d)));
+        }
+        rem
     }
 
     /// Remaining `(prefered, valid)` seconds and `(cstamp, tstamp)` centiseconds.
@@ -246,6 +281,10 @@ pub struct Inet6Dev {
     pub nd_parms: NeighParms,
     /// IPv6 multicast group subscriptions (`ff02::1`, solicited-node, `IPV6_ADD_MEMBERSHIP`).
     mc_list: crate::sync::spin::RwLock<Vec<(Ipv6Addr, u32)>>,
+    /// Whether this device currently holds its own `ff01::1` / `ff02::1` memberships.
+    all_nodes: AtomicBool,
+    /// Whether this device currently holds its own `ff02::2` / `ff05::2` router memberships.
+    all_routers: AtomicBool,
     off: AtomicBool,
     genid: AtomicU32,
     /// `IF_RS_SENT` / `IF_RA_RCVD` / `IF_READY` flags (Linux `idev->if_flags`).
@@ -268,6 +307,8 @@ impl Default for Inet6Dev {
             cnf: DevConf6::dflt(),
             nd_parms: NeighParms::arp_default(),
             mc_list: crate::sync::spin::RwLock::new(Vec::new()),
+            all_nodes: AtomicBool::new(false),
+            all_routers: AtomicBool::new(false),
             off: AtomicBool::new(false),
             genid: AtomicU32::new(0),
             if_flags: AtomicU32::new(0),
@@ -372,6 +413,20 @@ impl Inet6Dev {
         self.mc_list.write().clear();
     }
 
+    /// Join or leave the all-routers multicast groups (`ff02::2`, `ff05::2`)
+    /// according to `forwarding` (Linux `addrconf_forward_change`).
+    pub fn sync_all_routers(&self, forwarding: bool) {
+        if forwarding {
+            if !self.all_routers.swap(true, Ordering::AcqRel) {
+                self.mc_join(Ipv6Addr::ALL_ROUTERS_LINK_LOCAL);
+                self.mc_join(Ipv6Addr::ALL_ROUTERS_SITE_LOCAL);
+            }
+        } else if self.all_routers.swap(false, Ordering::AcqRel) {
+            self.mc_leave(Ipv6Addr::ALL_ROUTERS_LINK_LOCAL);
+            self.mc_leave(Ipv6Addr::ALL_ROUTERS_SITE_LOCAL);
+        }
+    }
+
     /// Find an address matching `addr` on this device.
     pub fn find_addr(&self, addr: Ipv6Addr) -> Option<Arc<Inet6Ifaddr>> {
         self.addr_list.find(|ifa| ifa.addr == addr)
@@ -402,6 +457,9 @@ pub fn inet6_insert_ifa(
     idev.mc_join(arc.addr.solicited_node_multicast());
     net.fib6.add_ifaddr(_rtnl, net, dev, &arc);
     net.dev6_addr_genid.fetch_add(1, Relaxed);
+    if let Some(delay) = arc.next_event_ms(now_ms()) {
+        schedule_lifetime_check6(delay);
+    }
     Ok(arc)
 }
 
@@ -443,13 +501,16 @@ pub fn inet6dev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     if crate::net::inet6::devconf::disabled(net, dev) || dev.mtu() < IPV6_MIN_MTU {
         return;
     }
-    idev.mc_join(Ipv6Addr::ALL_NODES_IF_LOCAL);
-    idev.mc_join(Ipv6Addr::ALL_NODES_LINK_LOCAL);
+    if !idev.all_nodes.swap(true, Ordering::AcqRel) {
+        idev.mc_join(Ipv6Addr::ALL_NODES_IF_LOCAL);
+        idev.mc_join(Ipv6Addr::ALL_NODES_LINK_LOCAL);
+    }
+    idev.sync_all_routers(crate::net::inet6::devconf::forwarding(dev));
     net.fib6.add_multicast_route(rtnl, dev);
-    // Restore solicited-node multicast and local/prefix routes for addresses
-    // preserved across link-down (KEEP_ADDR_ON_DOWN > 0).
+    // Restore local/prefix routes for addresses preserved across link-down
+    // (KEEP_ADDR_ON_DOWN > 0); their solicited-node multicast memberships were
+    // retained in mc_list across down/up.
     for kept in idev.addrs() {
-        idev.mc_join(kept.addr.solicited_node_multicast());
         net.fib6.add_ifaddr(rtnl, net, dev, &kept);
     }
     idev.set_if_flag(if_flags::READY);
@@ -484,6 +545,8 @@ pub fn inet6dev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
 }
 
 /// Tear down IPv6 state when `dev` goes down (Linux `addrconf_ifdown(..., false)`).
+/// Preserves socket multicast memberships (`IPV6_ADD_MEMBERSHIP`) and kept
+/// addresses' solicited-node groups in `mc_list` across down/up cycles.
 pub fn inet6dev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     let idev = dev.in6_dev();
     idev.clear_if_flags();
@@ -494,7 +557,11 @@ pub fn inet6dev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>)
     if idev.cnf.get(ci::KEEP_ADDR_ON_DOWN) <= 0 {
         inet6_flush_addrs(rtnl, net, dev);
     }
-    idev.mc_clear();
+    if idev.all_nodes.swap(false, Ordering::AcqRel) {
+        idev.mc_leave(Ipv6Addr::ALL_NODES_IF_LOCAL);
+        idev.mc_leave(Ipv6Addr::ALL_NODES_LINK_LOCAL);
+    }
+    idev.sync_all_routers(false);
 }
 
 /// Permanently tear down IPv6 state on `NETDEV_UNREGISTER`.
@@ -507,8 +574,104 @@ pub fn inet6dev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevic
         tbl.flush_dev(dev);
     }
     inet6_flush_addrs(rtnl, net, dev);
+    idev.all_nodes.store(false, Ordering::Release);
+    idev.all_routers.store(false, Ordering::Release);
     idev.mc_clear();
     idev.sysctl_unregister();
+}
+
+#[cfg(not(test))]
+static ADDR6_CHK_WORK: spin::Once<Arc<IrqSpinlock<DelayedWork>>> = spin::Once::new();
+#[cfg(not(test))]
+static NEXT_WAKE6_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[cfg(not(test))]
+fn lifetime_work6() -> &'static Arc<IrqSpinlock<DelayedWork>> {
+    ADDR6_CHK_WORK.call_once(|| {
+        crate::util::kalloc::arc_nofail(IrqSpinlock::new(DelayedWork::new(check_lifetimes6)))
+    })
+}
+
+/// Schedule `check_lifetimes6` to run after at most `delay_ms` milliseconds.
+#[cfg(not(test))]
+pub(crate) fn schedule_lifetime_check6(delay_ms: u64) {
+    let now = now_ms();
+    let target = now.saturating_add(delay_ms);
+    let mut cur = NEXT_WAKE6_MS.load(Ordering::Acquire);
+    while target < cur {
+        match NEXT_WAKE6_MS.compare_exchange_weak(cur, target, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                let ticks = crate::task::percpu::ms_to_ticks(delay_ms.max(50)).max(1);
+                SYSTEM_WQ.mod_delayed_work(lifetime_work6(), ticks);
+                return;
+            }
+            Err(v) => cur = v,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn schedule_lifetime_check6(_delay_ms: u64) {}
+
+/// Periodic IPv6 address lifetime verification (Linux `addrconf_verify`):
+/// deprecates addresses past `prefered_lft` (`IFA_F_DEPRECATED` + `RTM_NEWADDR`),
+/// deletes addresses past `valid_lft` (`RTM_DELADDR`), and re-arms itself for
+/// the next earliest temporary address deadline.
+#[cfg(not(test))]
+fn check_lifetimes6() {
+    let r = rtnl::lock();
+    NEXT_WAKE6_MS.store(u64::MAX, Ordering::Release);
+    let now = now_ms();
+    let mut next_delay: Option<u64> = None;
+
+    for net in crate::ns::net::all_net_ns() {
+        for dev in net.devices() {
+            let addrs = dev.in6_dev().addrs();
+            for ifa in addrs {
+                let flags = ifa.flags();
+                if flags & IFA_F_PERMANENT != 0 {
+                    continue;
+                }
+                let (age, valid, pref) = {
+                    let m = *ifa.meta.read();
+                    (now.saturating_sub(m.tstamp_ms), m.valid_lft, m.prefered_lft)
+                };
+                if valid != INFINITY_LIFE_TIME && age >= u64::from(valid).saturating_mul(1000) {
+                    if let Ok(removed) = inet6_del_ifa(&r, &net, &dev, ifa.addr) {
+                        crate::net::inet6::rtnetlink::notify_addr6(
+                            &net,
+                            &dev,
+                            &removed,
+                            crate::net::netlink::rtnetlink::RTM_DELADDR,
+                            crate::net::netlink::NlInfo::default(),
+                        );
+                    }
+                    continue;
+                }
+                if pref != INFINITY_LIFE_TIME
+                    && age >= u64::from(pref).saturating_mul(1000)
+                    && (flags & IFA_F_DEPRECATED) == 0
+                {
+                    ifa.set_flag(IFA_F_DEPRECATED);
+                    crate::net::inet6::rtnetlink::notify_addr6(
+                        &net,
+                        &dev,
+                        &ifa,
+                        crate::net::netlink::rtnetlink::RTM_NEWADDR,
+                        crate::net::netlink::NlInfo::default(),
+                    );
+                }
+                if let Some(rem) = ifa.next_event_ms(now) {
+                    next_delay = Some(next_delay.map_or(rem, |d| d.min(rem)));
+                }
+            }
+        }
+    }
+    if let Some(delay) = next_delay {
+        schedule_lifetime_check6(delay);
+    }
+    drop(r);
 }
 
 /// Check if `addr` is configured on `dev` (or any device in `net` if `dev` is `None`).
