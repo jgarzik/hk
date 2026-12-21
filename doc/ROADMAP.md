@@ -24,15 +24,19 @@ are gated on both architectures against the reference Linux kernel.
 ## The application ladder
 
 Unmodified Debian programs at work, on the same two architectures and
-against the same reference (`make check-apps`, `check-apps-arm`; by
-hand): procps, strace, SQLite, Git, Redis, nginx, OpenSSH. What a
-program trips over is fixed as found. Next rungs, each a step in
-`tools/debian/apps-test.sh` with its package in
-`tools/debian/apps-root.sh`:
+against the same reference (`make check-apps`, `check-apps-arm`,
+`check-apps-systemd`, `check-apps-systemd-arm`; by hand):
+- `check-apps`: procps, strace, SQLite, Git, Redis, nginx, OpenSSH.
+- `check-apps-systemd`: GPT ext4 rootfs booted under unmodified Debian
+  systemd (`nginx`, `redis-server`, `ssh`, and `postgresql` 17 running
+  with their shipped unit files and default configs), GNU `gzip` 1.13
+  upstream C autotools (`./configure && make -j4 && make check`), and a
+  32-module kernel-exercising CPython 3.13 stdlib suite (backed by a
+  full CPython 3.13 discovery audit at 439/440 module parity with
+  reference Linux 6.8, plus full host IPv6 dual-stack support).
 
-- The same programs as systemd services, with their shipped units.
-- PostgreSQL (SysV and POSIX shared memory, fsync), Python's own test
-  suite, gcc and make building a program, Docker's or Podman's runtime.
+Next rung:
+- Docker's or Podman's container runtime.
 
 | # | Phase | Why here |
 |---|-------|----------|

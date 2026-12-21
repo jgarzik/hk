@@ -160,6 +160,14 @@ data included), and SIOCOUTQ is 0. UDP_GRO reports the
 datagrams of one UDP_SEGMENT send over lo or veth, but a device's are
 not merged (no GRO); UDP_ENCAP
 takes 0 and L2TP only (UDP_ENCAP_ESPINUDP needs XFRM, which hk lacks).
+`IPPROTO_UDPLITE` (protocol 136) is intentionally omitted (`EPROTONOSUPPORT`);
+upstream Linux 6.13+ removed UDP-Lite (`CONFIG_INET_UDPLITE`) completely.
+IPv6 (`net/inet6/`, `net/tcp6.rs`, `net/udp6.rs`, `net/raw6.rs`,
+`net/ping6.rs`) covers host unicast/multicast/anycast, NDP/DAD/SLAAC,
+ICMPv6, FIB6/policy rules, fragmentation/reassembly, dual-stack
+`AF_INET6` sockets, `rtnetlink`/`neigh_nl`/`sock_diag`, `/proc/net/*6`,
+and `net.ipv6.*` sysctls; IPv6 multicast routing (`ip6mr`), mobile IPv6,
+segment routing (`IPV6_SRCRT`), and IPsec/XFRM6 are not implemented.
 
 The wait for an unregistered device (`rtnl.rs take_free`, OWNER_REFS)
 allows one reference more than the todo list's, its owner's; a dummy or
