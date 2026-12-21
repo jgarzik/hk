@@ -31,7 +31,7 @@ KERNEL_FEATURES += $(if $(OVERFLOW),--config profile.release.overflow-checks=tru
 MACHINE ?=
 
 .PHONY: all build debug user modules modules-debug modules-arm iso iso-debug run run-debug test check clean info help vfat-image disk-image
-.PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-bigmem check-uefi check-dell check-gfx check-apps check-apps-arm
+.PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-bigmem check-uefi check-dell check-gfx check-apps check-apps-arm check-apps-systemd check-apps-systemd-arm
 
 # Default: build everything (kernel, user binaries, ISO)
 all: iso
@@ -395,6 +395,17 @@ check-apps:
 check-apps-arm:
 	@$(MAKE) build-arm modules-arm
 	tools/debian/apps.sh aarch64 $(APPS)
+
+# Unmodified Debian systemd services (nginx, redis-server, ssh, postgresql),
+# upstream GNU autotools build, and CPython stdlib tests on GPT ext4 + systemd
+# on reference Linux and hk with e2fsck -fn; APPS="systemd nginx redis" filters.
+check-apps-systemd:
+	@$(MAKE) build modules
+	tools/debian/apps-systemd.sh x86_64 $(APPS)
+
+check-apps-systemd-arm:
+	@$(MAKE) build-arm modules-arm
+	tools/debian/apps-systemd.sh aarch64 $(APPS)
 
 # The full gate (tools/gate.sh)
 gate:
