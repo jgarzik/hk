@@ -493,13 +493,26 @@ impl Inet6 {
                     if gs.contains(&(mc, ifidx)) {
                         return Err(KernelError::AddressInUse);
                     }
-                    gs.push((mc, ifidx));
+                    let ok =
+                        crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+                            if gs.try_reserve(1).is_ok() {
+                                gs.push((mc, ifidx));
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    if !ok {
+                        return Err(KernelError::OutOfMemory);
+                    }
+                    drop(gs);
                     dev.in6_dev().mc_join(mc);
                 } else {
                     let Some(pos) = gs.iter().position(|x| *x == (mc, ifidx)) else {
                         return Err(KernelError::AddressNotAvailable);
                     };
                     gs.swap_remove(pos);
+                    drop(gs);
                     dev.in6_dev().mc_leave(mc);
                 }
                 Ok(())

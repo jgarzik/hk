@@ -1896,17 +1896,27 @@ impl TcpCb {
         &mut self,
         pf: &mut PageFrag,
         max: usize,
+        fill: impl FnMut(&mut [u8]) -> Result<usize, KernelError>,
+    ) -> Result<usize, KernelError> {
+        self.send_with_gfp(pf, max, Gfp::KERNEL, fill)
+    }
+
+    pub fn send_with_gfp(
+        &mut self,
+        pf: &mut PageFrag,
+        max: usize,
+        gfp: Gfp,
         mut fill: impl FnMut(&mut [u8]) -> Result<usize, KernelError>,
     ) -> Result<usize, KernelError> {
         let n = max;
         let (mut done, mut err, mut short) = (0, None, false);
         while done < n {
-            let Some(room) = pf.refill(Gfp::KERNEL) else {
+            let Some(room) = pf.refill(gfp) else {
                 // Linux sk_page_frag_refill failed: wait_for_space
                 self.alloc_failed();
                 break;
             };
-            let Some(mut skb) = self.wq_tail(pf) else {
+            let Some(mut skb) = self.wq_tail(pf, gfp) else {
                 break;
             };
             let goal = self.size_goal() as usize;
@@ -1915,7 +1925,7 @@ impl TcpCb {
                 Ok(None) => 0,
                 Ok(Some(f)) => {
                     let got = f.len();
-                    if skb.add_frag(f, Gfp::KERNEL).is_ok() {
+                    if skb.add_frag(f, gfp).is_ok() {
                         got
                     } else {
                         // The bytes are asked for again by the next call,
@@ -1967,7 +1977,7 @@ impl TcpCb {
     /// full (sk_stream_memory_free before a new segment), a new one
     /// charged its head (tcp_stream_alloc_skb: forced into empty
     /// queues, else sk_wmem_schedule); None without room or memory
-    fn wq_tail(&mut self, pf: &PageFrag) -> Option<Box<SkBuff>> {
+    fn wq_tail(&mut self, pf: &PageFrag, gfp: Gfp) -> Option<Box<SkBuff>> {
         if let Some(t) = self.wq.pop_back() {
             if t.len() < self.size_goal() as usize && t.frag_room(pf) {
                 return Some(t);
@@ -1977,7 +1987,7 @@ impl TcpCb {
         if !self.memory_free() {
             return None;
         }
-        let Some(mut skb) = super::output::stream_alloc(Gfp::KERNEL) else {
+        let Some(mut skb) = super::output::stream_alloc(gfp) else {
             self.alloc_failed();
             return None;
         };

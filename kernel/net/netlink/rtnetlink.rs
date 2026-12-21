@@ -391,7 +391,7 @@ fn bad(e: KernelError, m: &'static str) -> DumpKind {
 /// those of one key. Links: the ifindex; addresses: the device's, and
 /// the index on its list; routes: table, prefix, index; neighbours: the
 /// bucket, and the index in it; rules: the index; nexthops: the id.
-type DumpPos = ([u32; 3], usize);
+type DumpPos = ([u32; 4], usize);
 
 /// A resumable rtnetlink dump
 struct RtDump {
@@ -405,13 +405,23 @@ struct RtDump {
 }
 
 /// The walk order of route `e` of table `table` (`FibTable.entries`):
-/// tables by `fib::table_pos`, prefixes longest first.
-fn route_pos(table: u32, e: &FibEntry) -> [u32; 3] {
-    [0, fib::table_pos(table), 32 - u32::from(e.dst_len.min(32))]
+/// tables by `fib::table_pos`, prefixes longest first, then by address.
+fn route_pos(table: u32, e: &FibEntry) -> [u32; 4] {
+    [
+        0,
+        fib::table_pos(table),
+        32 - u32::from(e.dst_len.min(32)),
+        e.dst.to_u32(),
+    ]
 }
 
-fn route6_pos(table: u32, dst_len: u8) -> [u32; 3] {
-    [1, fib::table_pos(table), 128 - u32::from(dst_len.min(128))]
+fn route6_pos(table: u32, dst_len: u8) -> [u32; 4] {
+    [
+        1,
+        fib::table_pos(table),
+        128 - u32::from(dst_len.min(128)),
+        0,
+    ]
 }
 
 impl RtDump {
@@ -449,7 +459,7 @@ impl RtDump {
     fn take<T>(
         &mut self,
         nb: &mut NlBuf<'_>,
-        items: impl IntoIterator<Item = ([u32; 3], T)>,
+        items: impl IntoIterator<Item = ([u32; 4], T)>,
         f: impl Fn(&mut NlBuf<'_>, T) -> Result<(), KernelError>,
     ) -> Result<bool, KernelError> {
         let mut at = DumpPos::default();
@@ -481,7 +491,7 @@ impl DumpCb for RtDump {
                 self.base_seq = net.dev_base_seq();
                 let devs = net.devices();
                 let devs = devs.iter().filter(|d| lf.matches(d));
-                let devs = devs.map(|d| ([d.ifindex(), 0, 0], d));
+                let devs = devs.map(|d| ([d.ifindex(), 0, 0, 0], d));
                 self.take(nb, devs, |nb, d| {
                     nb.put_raw(&fill_link(d, RTM_NEWLINK, f, seq, pid, 0))
                 })
@@ -498,7 +508,7 @@ impl DumpCb for RtDump {
                         .devices_rcu(&g)
                         .filter(|d| only == 0 || d.ifindex() == only)
                         .flat_map(|d| d.in_dev().addrs(&g).map(move |a| (d, a)))
-                        .map(|(d, a)| ([0, d.ifindex(), 0], (d, a)));
+                        .map(|(d, a)| ([0, d.ifindex(), 0, 0], (d, a)));
                     if !self.take(nb, addrs, |nb, (d, a)| {
                         fill_addr(nb, d, a, RTM_NEWADDR, f, seq, pid)
                     })? {
@@ -510,7 +520,7 @@ impl DumpCb for RtDump {
                         .devices_rcu(&g)
                         .filter(|d| only == 0 || d.ifindex() == only)
                         .flat_map(|d| d.in6_dev().addrs_rcu(&g).map(move |a| (d, a)))
-                        .map(|(d, a)| ([1, d.ifindex(), 0], (d, a)));
+                        .map(|(d, a)| ([1, d.ifindex(), 0, 0], (d, a)));
                     if !self.take(nb, addrs6, |nb, (d, a)| {
                         crate::net::inet6::rtnetlink::fill_addr6(nb, d, a, RTM_NEWADDR, f, seq, pid)
                     })? {
@@ -565,7 +575,7 @@ impl DumpCb for RtDump {
                 // Linux pneigh_dump_table: the chains walked under RCU
                 let g = crate::sync::rcu::read_lock();
                 if family == AF_UNSPEC || family == AF_INET {
-                    let ns = neigh_nl::dump_pneighs(&g, net, nf).map(|(b, n)| ([0, b, 0], n));
+                    let ns = neigh_nl::dump_pneighs(&g, net, nf).map(|(b, n)| ([0, b, 0, 0], n));
                     if !self.take(nb, ns, |nb, n| {
                         neigh_nl::fill_pneigh(nb, AF_INET, n, RTM_NEWNEIGH, f, seq, pid)
                     })? {
@@ -573,7 +583,7 @@ impl DumpCb for RtDump {
                     }
                 }
                 if family == AF_UNSPEC || family == AF_INET6 {
-                    let ns6 = neigh_nl::dump_pneighs6(&g, net, nf).map(|(b, n)| ([1, b, 0], n));
+                    let ns6 = neigh_nl::dump_pneighs6(&g, net, nf).map(|(b, n)| ([1, b, 0, 0], n));
                     if !self.take(nb, ns6, |nb, n| {
                         neigh_nl::fill_pneigh(nb, AF_INET6, n, RTM_NEWNEIGH, f, seq, pid)
                     })? {
@@ -587,7 +597,7 @@ impl DumpCb for RtDump {
                 let g = crate::sync::rcu::read_lock();
                 let now = crate::net::neigh::now_ms();
                 if family == AF_UNSPEC || family == AF_INET {
-                    let ns = neigh_nl::dump_neighs(&g, net, nf).map(|(b, n)| ([0, b, 0], n));
+                    let ns = neigh_nl::dump_neighs(&g, net, nf).map(|(b, n)| ([0, b, 0, 0], n));
                     if !self.take(nb, ns, |nb, n| {
                         neigh_nl::fill_neigh(nb, &n.info(now), RTM_NEWNEIGH, f, seq, pid)
                     })? {
@@ -595,7 +605,7 @@ impl DumpCb for RtDump {
                     }
                 }
                 if family == AF_UNSPEC || family == AF_INET6 {
-                    let ns6 = neigh_nl::dump_neighs6(&g, net, nf).map(|(b, n)| ([1, b, 0], n));
+                    let ns6 = neigh_nl::dump_neighs6(&g, net, nf).map(|(b, n)| ([1, b, 0, 0], n));
                     if !self.take(nb, ns6, |nb, n| {
                         neigh_nl::fill_neigh(nb, &n.info(now), RTM_NEWNEIGH, f, seq, pid)
                     })? {
@@ -610,12 +620,15 @@ impl DumpCb for RtDump {
                 if family == AF_UNSPEC || family == AF_INET {
                     let devs = net.devices_rcu(&g).map(|d| {
                         let i = d.ifindex();
-                        ([0, i, 0], (i.cast_signed(), &d.in_dev().cnf))
+                        ([0, i, 0, 0], (i.cast_signed(), &d.in_dev().cnf))
                     });
                     let fixed = [
-                        ([0, u32::MAX, 0], (netconf::IFINDEX_ALL, &net.devconf_all)),
                         (
-                            [0, u32::MAX, 1],
+                            [0, u32::MAX, 0, 0],
+                            (netconf::IFINDEX_ALL, &net.devconf_all),
+                        ),
+                        (
+                            [0, u32::MAX, 1, 0],
                             (netconf::IFINDEX_DEFAULT, &net.devconf_dflt),
                         ),
                     ];
@@ -633,11 +646,11 @@ impl DumpCb for RtDump {
                 if family == AF_UNSPEC || family == AF_INET6 {
                     let devs6 = net.devices_rcu(&g).map(|d| {
                         let i = d.ifindex();
-                        ([1, i, 0], (i.cast_signed(), &d.in6_dev().cnf))
+                        ([1, i, 0, 0], (i.cast_signed(), &d.in6_dev().cnf))
                     });
                     let fixed6 = [
-                        ([1, u32::MAX, 0], (-1i32, &net.devconf6_all)),
-                        ([1, u32::MAX, 1], (-2i32, &net.devconf6_dflt)),
+                        ([1, u32::MAX, 0, 0], (-1i32, &net.devconf6_all)),
+                        ([1, u32::MAX, 1, 0], (-2i32, &net.devconf6_dflt)),
                     ];
                     if !self.take(nb, devs6.chain(fixed6), |nb, (ifindex, c)| {
                         crate::net::inet6::rtnetlink::fill_netconf6(nb, ifindex, c, f, seq, pid)
@@ -652,7 +665,7 @@ impl DumpCb for RtDump {
                 let g = crate::sync::rcu::read_lock();
                 if family == AF_UNSPEC || family == AF_INET {
                     let rules = &net.fib.rules;
-                    let rs = rules.iter(&g).map(|r| ([0, 0, 0], r));
+                    let rs = rules.iter(&g).map(|r| ([0, 0, 0, 0], r));
                     if !self.take(nb, rs, |nb, r| {
                         crate::net::fib_rules::fill_rule(nb, rules, &g, r, RTM_NEWRULE, f, seq, pid)
                     })? {
@@ -660,7 +673,7 @@ impl DumpCb for RtDump {
                     }
                 }
                 if family == AF_UNSPEC || family == AF_INET6 {
-                    let rs6 = net.fib6.rules.iter(&g).map(|r| ([1, 0, 0], r));
+                    let rs6 = net.fib6.rules.iter(&g).map(|r| ([1, 0, 0, 0], r));
                     if !self.take(nb, rs6, |nb, r| r.fill_into(nb, RTM_NEWRULE, f, seq, pid))? {
                         return Ok(false);
                     }
@@ -671,7 +684,7 @@ impl DumpCb for RtDump {
                 let g = crate::sync::rcu::read_lock();
                 self.base_seq = net.nexthops.base_seq();
                 let nhs = net.nexthops.iter(&g).filter(|n| nf.matches(n));
-                let nhs = nhs.map(|n| ([n.id, 0, 0], n));
+                let nhs = nhs.map(|n| ([n.id, 0, 0, 0], n));
                 self.take(nb, nhs, |nb, n| {
                     fill_nexthop(nb, n, RTM_NEWNEXTHOP, f, seq, pid)
                 })

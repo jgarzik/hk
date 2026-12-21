@@ -68,24 +68,19 @@ impl PneighEntry {
     }
 }
 
-/// The data of a table's proxy lock (Linux tbl->phash_lock): the proof
-/// its holder writes the chains
-///
-/// # Invariants
-/// One value exists: `PneighTable::new` makes it, once (`MADE`).
+/// Unique owner token held by [`PHASH_LOCK`], proving exclusive write
+/// access to every proxy neighbour table's hash chains.
 pub struct PhashLocked(());
 
-// SAFETY: one value exists (type invariant), reachable only through its
-// table's lock
+// SAFETY: one `PhashLocked` exists, inside `PHASH_LOCK`.
 unsafe impl UniqueOwner for PhashLocked {}
 
-/// A proxy table was made (ARP's; IPv6 neighbour discovery gives its
-/// own an owner type of its own)
-static MADE: AtomicBool = AtomicBool::new(false);
+/// Shared sleeping writer lock for proxy neighbour tables (`ARP` and `NDP`).
+/// Fast-path proxy lookups run locklessly under RCU.
+static PHASH_LOCK: Mutex<PhashLocked> = Mutex::new(PhashLocked(()));
 
 /// A table's proxy entries (Linux tbl->phash_buckets)
 pub struct PneighTable {
-    lock: Mutex<PhashLocked>,
     heads: [RcuHList<PneighLink, PhashLocked>; PNEIGH_BUCKETS],
     key_len: usize,
 }
@@ -102,12 +97,9 @@ fn pneigh_hash(key: &Key, key_len: usize) -> usize {
 
 impl PneighTable {
     /// Empty chains for keys of `key_len` bytes (Linux
-    /// neigh_table_init's phash_buckets); panics if one exists already
+    /// neigh_table_init's phash_buckets).
     pub fn new(key_len: usize) -> Self {
-        assert!(!MADE.swap(true, Relaxed), "pneigh: one table only");
         Self {
-            // INVARIANT: the one value (MADE)
-            lock: Mutex::new(PhashLocked(())),
             heads: [const { RcuHList::new() }; PNEIGH_BUCKETS],
             key_len,
         }
@@ -138,7 +130,7 @@ impl PneighTable {
         protocol: u8,
         permanent: bool,
     ) -> Result<(), KernelError> {
-        let mut o = self.lock.lock();
+        let mut o = PHASH_LOCK.lock();
         let c = self.chain(key);
         let found = c.iter_locked(&o).find(|n| {
             n.is(net, key)
@@ -180,7 +172,7 @@ impl PneighTable {
         key: &Key,
         dev: Option<&NetDevice>,
     ) -> Result<(), KernelError> {
-        let mut o = self.lock.lock();
+        let mut o = PHASH_LOCK.lock();
         let same = |n: &PneighEntry| match (&n.dev, dev) {
             (None, None) => true,
             (Some(a), Some(b)) => core::ptr::eq(Arc::as_ptr(a), b),
@@ -198,7 +190,7 @@ impl PneighTable {
     /// Remove the entries of `dev` (Linux pneigh_ifdown_and_unlock;
     /// `skip_perm` keeps the permanent ones, as a carrier loss does)
     pub fn ifdown(&self, dev: &NetDevice, skip_perm: bool) {
-        let mut o = self.lock.lock();
+        let mut o = PHASH_LOCK.lock();
         let doomed = |n: &PneighEntry| {
             n.dev.as_deref().is_some_and(|d| core::ptr::eq(d, dev))
                 && !(skip_perm && n.permanent.load(Relaxed))
@@ -244,7 +236,7 @@ impl PneighTable {
     /// ones included (Linux keeps those until the table is cleared: a
     /// leak)
     pub fn net_exit(&self, net_id: u64) {
-        let mut o = self.lock.lock();
+        let mut o = PHASH_LOCK.lock();
         for head in &self.heads {
             while let Some(u) = head.remove_first(|n| n.net_id == net_id, &mut o) {
                 u.defer();

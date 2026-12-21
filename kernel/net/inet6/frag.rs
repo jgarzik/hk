@@ -216,18 +216,28 @@ impl Frag6Table {
                     let old = qs.remove(0);
                     self.release_mem(&old);
                 }
-                qs.push(Frag6Queue {
-                    key,
-                    created_ms: now,
-                    unfrag_hdr: Vec::new(),
-                    nexthdr_off: 0,
-                    upper_nexthdr: 0,
-                    first_in: false,
-                    last_in: false,
-                    total_len: 0,
-                    received: 0,
-                    pieces: Vec::new(),
+                let ok = crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+                    if qs.try_reserve(1).is_ok() {
+                        qs.push(Frag6Queue {
+                            key,
+                            created_ms: now,
+                            unfrag_hdr: Vec::new(),
+                            nexthdr_off: 0,
+                            upper_nexthdr: 0,
+                            first_in: false,
+                            last_in: false,
+                            total_len: 0,
+                            received: 0,
+                            pieces: Vec::new(),
+                        });
+                        true
+                    } else {
+                        false
+                    }
                 });
+                if !ok {
+                    return Reasm6::Invalid;
+                }
                 qs.len() - 1
             }
         };
@@ -267,12 +277,20 @@ impl Frag6Table {
             return Reasm6::Invalid;
         }
 
-        let Ok(mut copy) = crate::util::kmem::try_vec(payload.len(), 0u8) else {
+        let Ok(mut copy) =
+            crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+                crate::util::kmem::try_vec(payload.len(), 0u8)
+            })
+        else {
             return Reasm6::Invalid;
         };
         copy.copy_from_slice(payload);
         if off == 0 {
-            let Ok(mut hdr_copy) = crate::util::kmem::try_vec(unfrag_hdr.len(), 0u8) else {
+            let Ok(mut hdr_copy) =
+                crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+                    crate::util::kmem::try_vec(unfrag_hdr.len(), 0u8)
+                })
+            else {
                 return Reasm6::Invalid;
             };
             hdr_copy.copy_from_slice(unfrag_hdr);
@@ -282,9 +300,20 @@ impl Frag6Table {
             q.first_in = true;
         }
 
-        self.mem.fetch_add(copy.len(), Relaxed);
-        q.received += copy.len();
-        q.pieces.push(FragPiece { off, data: copy });
+        let piece_len = copy.len();
+        let pushed = crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+            if q.pieces.try_reserve(1).is_ok() {
+                q.pieces.push(FragPiece { off, data: copy });
+                true
+            } else {
+                false
+            }
+        });
+        if !pushed {
+            return Reasm6::Invalid;
+        }
+        self.mem.fetch_add(piece_len, Relaxed);
+        q.received += piece_len;
 
         if q.first_in && q.last_in && q.received == q.total_len {
             let mut done = qs.swap_remove(q_idx);

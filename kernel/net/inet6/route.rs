@@ -119,12 +119,16 @@ impl Pmtu6Table {
         if l.len() >= PMTU6_MAX {
             l.remove(0);
         }
-        l.push(Pmtu6Entry {
-            daddr,
-            oif,
-            mtu,
-            genid,
-            expires_ms,
+        crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+            if l.try_reserve(1).is_ok() {
+                l.push(Pmtu6Entry {
+                    daddr,
+                    oif,
+                    mtu,
+                    genid,
+                    expires_ms,
+                });
+            }
         });
     }
 }

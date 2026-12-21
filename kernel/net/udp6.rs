@@ -66,7 +66,11 @@ fn udp6_register(s: &Arc<Udp6Sock>) {
     let mut t = UDP6_TABLE.lock();
     t.retain(|w| w.strong_count() > 0);
     if !t.iter().any(|w| w.as_ptr() == Arc::as_ptr(s)) {
-        t.push(Arc::downgrade(s));
+        crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+            if t.try_reserve(1).is_ok() {
+                t.push(Arc::downgrade(s));
+            }
+        });
     }
 }
 
@@ -77,7 +81,9 @@ fn udp6_unregister(ptr: *const Udp6Sock) {
 
 fn udp6_snapshot_all() -> Vec<Arc<Udp6Sock>> {
     let t = UDP6_TABLE.lock();
-    t.iter().filter_map(Weak::upgrade).collect()
+    crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+        t.iter().filter_map(Weak::upgrade).collect()
+    })
 }
 
 fn udp6_port_in_use(net_id: u64, laddr: Ipv6Addr, port: u16, reuse: bool) -> bool {
@@ -122,20 +128,26 @@ pub fn snapshot_diag(net: &NetNamespace) -> Vec<Udp6DiagRow> {
         if s.sk.net.id != net.id {
             continue;
         }
-        let st = s.state.lock();
-        if !st.bound {
-            continue;
+        let row = {
+            let st = s.state.lock();
+            if !st.bound {
+                None
+            } else {
+                Some(Udp6DiagRow {
+                    laddr: st.laddr,
+                    lport: st.lport,
+                    raddr: st.raddr,
+                    rport: st.rport,
+                    connected: st.connected,
+                    rxq_bytes: s.rxq_bytes.load(Ordering::Relaxed),
+                    uid: s.sk.cred.euid,
+                    ino: s.sk.ino.load(Ordering::Relaxed),
+                })
+            }
+        };
+        if let Some(row) = row {
+            rows.push(row);
         }
-        rows.push(Udp6DiagRow {
-            laddr: st.laddr,
-            lport: st.lport,
-            raddr: st.raddr,
-            rport: st.rport,
-            connected: st.connected,
-            rxq_bytes: s.rxq_bytes.load(Ordering::Relaxed),
-            uid: s.sk.cred.euid,
-            ino: s.sk.ino.load(Ordering::Relaxed),
-        });
     }
     rows
 }
@@ -248,7 +260,18 @@ impl Udp6Sock {
             self.sk.net.mib.udp6.inc(UDP_MIB_RCVBUFERRORS);
             return;
         }
-        q.push_back(pkt);
+        let pushed = crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+            if q.try_reserve(1).is_ok() {
+                q.push_back(pkt);
+                true
+            } else {
+                false
+            }
+        });
+        if !pushed {
+            self.sk.drops.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         self.rxq_bytes.fetch_add(len, Ordering::Relaxed);
         drop(q);
         self.sk.data_ready();
@@ -916,7 +939,11 @@ pub fn udp6_err(net: &NetNamespace, err: &Icmp6Err) {
         if s.inet6.flag(ip6f::RECVERR) {
             let mut eq = s.errq.lock();
             if eq.len() < 32 {
-                eq.push_back(Err6Pkt { err: *err });
+                crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+                    if eq.try_reserve(1).is_ok() {
+                        eq.push_back(Err6Pkt { err: *err });
+                    }
+                });
             }
             drop(eq);
             s.sk.error_report();

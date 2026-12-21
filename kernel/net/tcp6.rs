@@ -109,7 +109,11 @@ fn tcp6_add_listener(s: &Arc<Tcp6Sock>) {
     let mut t = TCP6_TABLE.lock();
     t.listeners.retain(|w| w.strong_count() > 0);
     if !t.listeners.iter().any(|w| w.as_ptr() == Arc::as_ptr(s)) {
-        t.listeners.push(Arc::downgrade(s));
+        crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
+            if t.listeners.try_reserve(1).is_ok() {
+                t.listeners.push(Arc::downgrade(s));
+            }
+        });
     }
 }
 
@@ -117,7 +121,11 @@ fn tcp6_add_conn(s: &Arc<Tcp6Sock>) {
     let mut t = TCP6_TABLE.lock();
     t.conns.retain(|w| w.strong_count() > 0);
     if !t.conns.iter().any(|w| w.as_ptr() == Arc::as_ptr(s)) {
-        t.conns.push(Arc::downgrade(s));
+        crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
+            if t.conns.try_reserve(1).is_ok() {
+                t.conns.push(Arc::downgrade(s));
+            }
+        });
     }
 }
 
@@ -138,7 +146,9 @@ fn tcp6_find_conn(
 ) -> Option<Arc<Tcp6Sock>> {
     let list: Vec<Arc<Tcp6Sock>> = {
         let t = TCP6_TABLE.lock();
-        t.conns.iter().filter_map(Weak::upgrade).collect()
+        crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
+            t.conns.iter().filter_map(Weak::upgrade).collect()
+        })
     };
     for s in list {
         let hit = {
@@ -165,7 +175,9 @@ fn tcp6_find_listener(
 ) -> Option<Arc<Tcp6Sock>> {
     let list: Vec<Arc<Tcp6Sock>> = {
         let t = TCP6_TABLE.lock();
-        t.listeners.iter().filter_map(Weak::upgrade).collect()
+        crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
+            t.listeners.iter().filter_map(Weak::upgrade).collect()
+        })
     };
     let mut best: Option<(i32, Arc<Tcp6Sock>)> = None;
     for s in list {
@@ -200,11 +212,13 @@ fn tcp6_find_listener(
 fn tcp6_port_in_use(net_id: u64, laddr: Ipv6Addr, port: u16, reuse: bool) -> bool {
     let all: Vec<Arc<Tcp6Sock>> = {
         let t = TCP6_TABLE.lock();
-        t.listeners
-            .iter()
-            .chain(t.conns.iter())
-            .filter_map(Weak::upgrade)
-            .collect()
+        crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
+            t.listeners
+                .iter()
+                .chain(t.conns.iter())
+                .filter_map(Weak::upgrade)
+                .collect()
+        })
     };
     for s in all {
         if s.sk.net.id != net_id {
@@ -247,32 +261,40 @@ fn alloc_ephemeral_port6(net: &NetNamespace, laddr: Ipv6Addr) -> Result<u16, Ker
 pub fn snapshot_diag(net: &NetNamespace) -> Vec<Tcp6DiagRow> {
     let all: Vec<Arc<Tcp6Sock>> = {
         let t = TCP6_TABLE.lock();
-        t.listeners
-            .iter()
-            .chain(t.conns.iter())
-            .filter_map(Weak::upgrade)
-            .collect()
+        crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
+            t.listeners
+                .iter()
+                .chain(t.conns.iter())
+                .filter_map(Weak::upgrade)
+                .collect()
+        })
     };
     let mut rows = Vec::new();
     for s in all {
         if s.sk.net.id != net.id {
             continue;
         }
-        let g = s.inner.lock();
-        if g.cb.state == TcpState::Closed {
-            continue;
+        let row = {
+            let g = s.inner.lock();
+            if g.cb.state == TcpState::Closed {
+                None
+            } else {
+                Some(Tcp6DiagRow {
+                    laddr: g.laddr,
+                    lport: g.lport,
+                    raddr: g.raddr,
+                    rport: g.rport,
+                    state: g.cb.state.linux(),
+                    txq: g.cb.sndq_len(),
+                    rxq: g.cb.rcvq_len(),
+                    uid: s.sk.cred.euid,
+                    ino: s.sk.ino.load(Ordering::Relaxed),
+                })
+            }
+        };
+        if let Some(row) = row {
+            rows.push(row);
         }
-        rows.push(Tcp6DiagRow {
-            laddr: g.laddr,
-            lport: g.lport,
-            raddr: g.raddr,
-            rport: g.rport,
-            state: g.cb.state.linux(),
-            txq: g.cb.sndq_len(),
-            rxq: g.cb.rcvq_len(),
-            uid: s.sk.cred.euid,
-            ino: s.sk.ino.load(Ordering::Relaxed),
-        });
     }
     rows
 }
@@ -612,14 +634,18 @@ impl Tcp6Sock {
                         && p.laddr == daddr
                         && p.lport == seg.dport)
                 });
-                g.pending.push(PendingReq6 {
-                    laddr: daddr,
-                    lport: seg.dport,
-                    raddr: saddr,
-                    rport: seg.sport,
-                    scope_id,
-                    req,
-                    st,
+                crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
+                    if g.pending.try_reserve(1).is_ok() {
+                        g.pending.push(PendingReq6 {
+                            laddr: daddr,
+                            lport: seg.dport,
+                            raddr: saddr,
+                            rport: seg.sport,
+                            scope_id,
+                            req,
+                            st,
+                        });
+                    }
                 });
             }
 
@@ -693,8 +719,14 @@ impl Tcp6Sock {
             let queued = {
                 let mut lg = self.inner.lock();
                 if lg.acceptq.len() < lg.backlog.max(1) {
-                    lg.acceptq.push_back(child_dyn);
-                    true
+                    crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
+                        if lg.acceptq.try_reserve(1).is_ok() {
+                            lg.acceptq.push_back(child_dyn);
+                            true
+                        } else {
+                            false
+                        }
+                    })
                 } else {
                     false
                 }
@@ -1322,7 +1354,7 @@ impl ProtoOps for Tcp6Sock {
                 let mut at = 0usize;
                 let mut pf = crate::mm::page_frag::PageFrag::new();
                 n =
-                    g.cb.send_with(&mut pf, got, |dst| {
+                    g.cb.send_with_gfp(&mut pf, got, Gfp::ATOMIC, |dst| {
                         dst.copy_from_slice(&chunk[at..at + dst.len()]);
                         at += dst.len();
                         Ok(dst.len())

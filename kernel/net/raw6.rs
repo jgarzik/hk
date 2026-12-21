@@ -51,7 +51,11 @@ static RAW6_TABLE: Mutex<Vec<Weak<Raw6Sock>>> = Mutex::new(Vec::new());
 fn raw6_register(s: &Arc<Raw6Sock>) {
     let mut t = RAW6_TABLE.lock();
     t.retain(|w| w.strong_count() > 0);
-    t.push(Arc::downgrade(s));
+    crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+        if t.try_reserve(1).is_ok() {
+            t.push(Arc::downgrade(s));
+        }
+    });
 }
 
 fn raw6_unregister(ptr: *const Raw6Sock) {
@@ -60,21 +64,29 @@ fn raw6_unregister(ptr: *const Raw6Sock) {
 }
 
 pub fn snapshot_diag(net: &NetNamespace) -> Vec<Raw6DiagRow> {
-    let all: Vec<Arc<Raw6Sock>> = RAW6_TABLE.lock().iter().filter_map(Weak::upgrade).collect();
+    let all: Vec<Arc<Raw6Sock>> = {
+        let t = RAW6_TABLE.lock();
+        crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+            t.iter().filter_map(Weak::upgrade).collect()
+        })
+    };
     let mut out = Vec::new();
     for s in all {
         if s.sk.net.id != net.id {
             continue;
         }
-        let st = s.state.lock();
-        out.push(Raw6DiagRow {
-            laddr: st.laddr,
-            raddr: st.raddr,
-            proto: s.proto,
-            rxq_bytes: s.rxq_bytes.load(Ordering::Relaxed),
-            uid: s.sk.cred.euid,
-            ino: s.sk.ino.load(Ordering::Relaxed),
-        });
+        let row = {
+            let st = s.state.lock();
+            Raw6DiagRow {
+                laddr: st.laddr,
+                raddr: st.raddr,
+                proto: s.proto,
+                rxq_bytes: s.rxq_bytes.load(Ordering::Relaxed),
+                uid: s.sk.cred.euid,
+                ino: s.sk.ino.load(Ordering::Relaxed),
+            }
+        };
+        out.push(row);
     }
     out
 }
@@ -159,7 +171,18 @@ impl Raw6Sock {
             self.sk.drops.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        q.push_back(pkt);
+        let pushed = crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+            if q.try_reserve(1).is_ok() {
+                q.push_back(pkt);
+                true
+            } else {
+                false
+            }
+        });
+        if !pushed {
+            self.sk.drops.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         self.rxq_bytes.fetch_add(len, Ordering::Relaxed);
         drop(q);
         self.sk.data_ready();
@@ -467,7 +490,12 @@ pub fn raw6_rcv(
     let daddr = hdr.dst();
     let hop_limit = hdr.hop_limit;
     let tclass = hdr.tclass();
-    let socks: Vec<Arc<Raw6Sock>> = RAW6_TABLE.lock().iter().filter_map(Weak::upgrade).collect();
+    let socks: Vec<Arc<Raw6Sock>> = {
+        let t = RAW6_TABLE.lock();
+        crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+            t.iter().filter_map(Weak::upgrade).collect()
+        })
+    };
     if socks.is_empty() {
         return;
     }

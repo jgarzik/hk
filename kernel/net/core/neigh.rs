@@ -60,9 +60,7 @@ use crate::util::kalloc::{try_arc_gfp, with_gfp};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{
-    AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed,
-};
+use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use crate::mm::page_alloc::Gfp;
 use crate::sync::rcu::{self, RcuArc, RcuHead, RcuReadGuard};
@@ -812,25 +810,26 @@ pub struct NeighInfo {
 }
 
 /// The data of a table's lock (Linux tbl->lock): the gc list, the
-/// managed entries, and the proof its holder writes the hash chains and
-/// the devices' lists
-///
-/// # Invariants
-/// One value exists: `NeighTable::new` makes it, once (`MADE`).
-pub struct TblLocked {
+/// Unique owner token held by [`TBL_LOCK`], proving exclusive write
+/// access to every neighbour table's lists, hash chains, and devices'
+/// neighbour lists.
+pub struct TblLocked(());
+
+// SAFETY: one `TblLocked` exists, inside `TBL_LOCK`.
+unsafe impl UniqueOwner for TblLocked {}
+
+/// Shared writer lock for neighbour tables (`ARP` and `NDP`). Fast-path
+/// lookups run locklessly under RCU; only table mutations, GC, and
+/// device flush acquire this lock.
+static TBL_LOCK: Mutex<TblLocked> = Mutex::new(TblLocked(()));
+
+/// Per-table GC and managed entry lists protected by [`TBL_LOCK`].
+struct TblLists {
     /// Entries GC may free, oldest first (Linux tbl->gc_list)
     gc_list: OwnedList<NeighGcLink>,
     /// Entries `managed_work` keeps resolved (Linux tbl->managed_list)
     managed: OwnedList<NeighManagedLink>,
 }
-
-// SAFETY: one value exists (type invariant), reachable only through
-// its table's lock
-unsafe impl UniqueOwner for TblLocked {}
-
-/// A table was made (one table, ARP, exists; IPv6 neighbour discovery
-/// gives its table an owner type of its own)
-static MADE: AtomicBool = AtomicBool::new(false);
 
 /// The devices' lists of entries, owned by the table lock
 pub type DevNeighbours = crate::sync::LockedBy<OwnedList<NeighDevLink>, TblLocked>;
@@ -896,7 +895,7 @@ pub struct NeighTable {
     pub gc_interval: AtomicI64,
     pub gc_thresh: [AtomicI64; 3],
     /// Linux tbl->lock
-    lock: Mutex<TblLocked>,
+    lists: crate::sync::LockedBy<TblLists, TblLocked>,
     /// Linux tbl->nht: replaced under `lock`
     nht: RcuArc<NeighHash>,
     /// Allocated entries (Linux atomic tbl->entries: neigh_alloc and
@@ -944,10 +943,8 @@ fn sync_timer(n: &Arc<Neighbour>, st: &NState) {
 
 impl NeighTable {
     /// The table, with its first hash of 8 chains (Linux
-    /// neigh_table_init; boot, so it cannot fail). Panics if a table
-    /// exists already (`TblLocked` is unique).
+    /// neigh_table_init; boot, so it cannot fail).
     pub fn new(ops: &'static NeighOps) -> Self {
-        assert!(!MADE.swap(true, Relaxed), "neigh: one table only");
         let nht = NeighHash::alloc(3).expect("neigh: no memory at boot");
         Self {
             ops,
@@ -958,8 +955,7 @@ impl NeighTable {
                 AtomicI64::new(512),
                 AtomicI64::new(1024),
             ],
-            // INVARIANT: the one value (MADE)
-            lock: Mutex::new(TblLocked {
+            lists: crate::sync::LockedBy::new(TblLists {
                 gc_list: OwnedList::new(),
                 managed: OwnedList::new(),
             }),
@@ -1148,7 +1144,7 @@ impl NeighTable {
         n: Arc<Neighbour>,
         exempt: bool,
     ) -> (Result<Arc<Neighbour>, KernelError>, Option<Arc<Neighbour>>) {
-        let mut o = self.lock.lock();
+        let mut o = TBL_LOCK.lock();
         let g = rcu::read_lock();
         let nht = self.nht.read(&g);
         if self.entries.load(Relaxed) > nht.heads.len() {
@@ -1183,7 +1179,7 @@ impl NeighTable {
             self.manage(&mut o, &n);
         }
         if !exempt {
-            o.gc_list.push_back(n.clone());
+            self.lists.access_mut(&mut o).gc_list.push_back(n.clone());
         }
         b.add_head(n.clone(), &mut o);
         (self.ops.dev_list)(&n.dev)
@@ -1210,25 +1206,28 @@ impl NeighTable {
     /// caller holds (Linux refcount_read(&n->refcnt) == 1): its hash
     /// chain, its device's list and, if on them, the gc list and the
     /// managed list
-    fn unused(o: &TblLocked, n: &Arc<Neighbour>, extra: usize) -> bool {
-        let lists = usize::from(o.gc_list.contains(n)) + usize::from(o.managed.contains(n));
+    fn unused(&self, o: &TblLocked, n: &Arc<Neighbour>, extra: usize) -> bool {
+        let l = self.lists.access(o);
+        let lists = usize::from(l.gc_list.contains(n)) + usize::from(l.managed.contains(n));
         Arc::strong_count(n) == 2 + lists + extra
     }
 
     /// Take `n` off the gc list, mark it dead (Linux neigh_mark_dead)
     fn mark_dead(&self, o: &mut TblLocked, n: &Neighbour, i: &mut Inner) {
         i.dead = true;
-        if o.gc_list.remove(n).is_some() {
+        let l = self.lists.access_mut(o);
+        if l.gc_list.remove(n).is_some() {
             self.gc_entries.fetch_sub(1, Relaxed);
         }
-        drop(o.managed.remove(n));
+        drop(l.managed.remove(n));
     }
 
     /// Put `n` on the managed list; the first one starts the probing
     /// (Linux neigh_add_managed_list)
     fn manage(&self, o: &mut TblLocked, n: &Arc<Neighbour>) {
-        let first = o.managed.is_empty();
-        o.managed.push_back(n.clone());
+        let l = self.lists.access_mut(o);
+        let first = l.managed.is_empty();
+        l.managed.push_back(n.clone());
         if let Some(w) = self.managed_work.get().filter(|_| first) {
             SYSTEM_WQ.queue_delayed_work(w.clone(), 0);
         }
@@ -1239,18 +1238,23 @@ impl NeighTable {
     /// list's end and is probed with the table unlocked, as nothing is
     /// sent under its lock.
     fn managed_probe(&self) {
-        let mut o = self.lock.lock();
-        for _ in 0..o.managed.len() {
-            let Some(n) = o.managed.pop_front() else {
+        let mut o = TBL_LOCK.lock();
+        let n_managed = self.lists.access(&o).managed.len();
+        for _ in 0..n_managed {
+            let Some(n) = self.lists.access_mut(&mut o).managed.pop_front() else {
                 break;
             };
-            o.managed.push_back(n.clone());
+            self.lists.access_mut(&mut o).managed.push_back(n.clone());
             drop(o);
             self.event_send(&n);
             drop(n);
-            o = self.lock.lock();
+            o = TBL_LOCK.lock();
         }
-        if let Some(w) = self.managed_work.get().filter(|_| !o.managed.is_empty()) {
+        if let Some(w) = self
+            .managed_work
+            .get()
+            .filter(|_| !self.lists.access(&o).managed.is_empty())
+        {
             let ms = self.parms.val(var::INTERVAL_PROBE_TIME_MS);
             SYSTEM_WQ.queue_delayed_work(w.clone(), crate::task::percpu::ms_to_ticks(ms));
         }
@@ -1291,14 +1295,14 @@ impl NeighTable {
         loop {
             let mut n_notes = 0usize;
             {
-                let mut o = self.lock.lock();
+                let mut o = TBL_LOCK.lock();
                 let g = rcu::read_lock();
                 let nht = self.nht.read(&g);
-                let mut cur = o.gc_list.front();
+                let mut cur = self.lists.access(&o).gc_list.front();
                 while let Some(n) = cur {
-                    cur = o.gc_list.next(&n);
+                    cur = self.lists.access(&o).gc_list.next(&n);
                     // `n` is one reference of ours
-                    if !Self::unused(&o, &n, 1) {
+                    if !self.unused(&o, &n, 1) {
                         continue;
                     }
                     let mut i = n.inner.lock();
@@ -1346,7 +1350,7 @@ impl NeighTable {
     fn periodic_work(&'static self) {
         let now = now_ms();
         let mut notes: [Option<(Arc<NetDevice>, NeighInfo)>; 8] = [const { None }; 8];
-        let mut o = self.lock.lock();
+        let mut o = TBL_LOCK.lock();
         if self.len() >= self.gc_thresh(0) {
             let mut b = 0;
             loop {
@@ -1363,7 +1367,7 @@ impl NeighTable {
                             let mut i = n.inner.lock();
                             // Rechecked under its lock: a user may have come
                             let p = self.nparms(&n, now);
-                            if !Self::unused(&o, &n, 1) || !i.st.stale_gc(&p, now) {
+                            if !self.unused(&o, &n, 1) || !i.st.stale_gc(&p, now) {
                                 break;
                             }
                             notes[n_notes] = Some(self.unlink(&mut o, nht, &n, &mut i));
@@ -1384,7 +1388,7 @@ impl NeighTable {
                         notify_dev(&dev, &info, crate::net::neigh_nl::RTM_DELNEIGH, 0);
                     }
                 }
-                o = self.lock.lock();
+                o = TBL_LOCK.lock();
                 if n_notes < notes.len() {
                     b += 1;
                 }
@@ -1411,7 +1415,7 @@ impl NeighTable {
             if st.used < confirmed && confirmed <= now {
                 st.used = confirmed;
             }
-            Self::unused(o, n, 1) && st.stale_gc(&self.nparms(n, now), now)
+            self.unused(o, n, 1) && st.stale_gc(&self.nparms(n, now), now)
         })
     }
 
@@ -1541,24 +1545,24 @@ impl NeighTable {
     /// the tail (Linux neigh_update_gc_list); the managed list follows
     /// the entry's flag (neigh_update_managed_list)
     fn update_lists(&self, n: &Arc<Neighbour>) {
-        let mut o = self.lock.lock();
+        let mut o = TBL_LOCK.lock();
         let i = n.inner.lock();
         if i.dead {
             return;
         }
         let exempt = i.st.gc_exempt();
         let managed = i.st.flags & ntf::MANAGED != 0;
-        if managed && !o.managed.contains(n) {
+        if managed && !self.lists.access(&o).managed.contains(n) {
             self.manage(&mut o, n);
         } else if !managed {
-            drop(o.managed.remove(n));
+            drop(self.lists.access_mut(&mut o).managed.remove(n));
         }
-        let on = o.gc_list.contains(n);
+        let on = self.lists.access(&o).gc_list.contains(n);
         if exempt && on {
-            drop(o.gc_list.remove(n));
+            drop(self.lists.access_mut(&mut o).gc_list.remove(n));
             self.gc_entries.fetch_sub(1, Relaxed);
         } else if !exempt && !on {
-            o.gc_list.push_back(n.clone());
+            self.lists.access_mut(&mut o).gc_list.push_back(n.clone());
             self.gc_entries.fetch_add(1, Relaxed);
         }
     }
@@ -1610,7 +1614,7 @@ impl NeighTable {
         // neigh_del_timer before the refcount check)
         n.timer.stop();
         i.st.timer = None;
-        let stray = !Self::unused(o, n, 1);
+        let stray = !self.unused(o, n, 1);
         let mut q = if stray {
             i.st.state = if i.st.state & nud::VALID != 0 {
                 nud::NOARP
@@ -1665,13 +1669,13 @@ impl NeighTable {
         let mut drop_q: SkbHead<Box<SkBuff>> = SkbHead::new();
         let mut notes: [Option<(Arc<NetDevice>, NeighInfo)>; 8] = [const { None }; 8];
         let mut remaining = {
-            let o = self.lock.lock();
+            let o = TBL_LOCK.lock();
             (self.ops.dev_list)(dev).access(&o).len()
         };
         while remaining > 0 {
             let mut n_notes = 0usize;
             {
-                let mut o = self.lock.lock();
+                let mut o = TBL_LOCK.lock();
                 let g = rcu::read_lock();
                 let nht = self.nht.read(&g);
                 // Each entry once: one that stays goes to the list's end
@@ -1786,11 +1790,11 @@ impl NeighTable {
     /// tbl->lock); RTM_DELNEIGH announces it
     pub fn remove_one(&self, n: &Arc<Neighbour>) {
         let note = {
-            let mut o = self.lock.lock();
+            let mut o = TBL_LOCK.lock();
             let g = rcu::read_lock();
             let nht = self.nht.read(&g);
             let mut i = n.inner.lock();
-            (!i.dead && Self::unused(&o, n, 1)).then(|| self.unlink(&mut o, nht, n, &mut i))
+            (!i.dead && self.unused(&o, n, 1)).then(|| self.unlink(&mut o, nht, n, &mut i))
         };
         if let Some((dev, info)) = note {
             notify_dev(&dev, &info, crate::net::neigh_nl::RTM_DELNEIGH, 0);

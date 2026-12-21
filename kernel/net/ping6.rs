@@ -95,7 +95,11 @@ impl Ping6Sock {
         let mut t = PING6_TABLE.lock();
         t.retain(|w| w.strong_count() > 0);
         if !t.iter().any(|w| w.as_ptr() == Arc::as_ptr(&me)) {
-            t.push(Arc::downgrade(&me));
+            crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+                if t.try_reserve(1).is_ok() {
+                    t.push(Arc::downgrade(&me));
+                }
+            });
         }
     }
 
@@ -106,7 +110,17 @@ impl Ping6Sock {
         if self.rxq_bytes.load(Ordering::Relaxed) + len > limit && !q.is_empty() {
             return;
         }
-        q.push_back(pkt);
+        let pushed = crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+            if q.try_reserve(1).is_ok() {
+                q.push_back(pkt);
+                true
+            } else {
+                false
+            }
+        });
+        if !pushed {
+            return;
+        }
         self.rxq_bytes.fetch_add(len, Ordering::Relaxed);
         drop(q);
         self.sk.data_ready();
@@ -346,11 +360,12 @@ pub fn ping6_rcv(
         return;
     }
     let ident = u16::from_be_bytes([payload[4], payload[5]]);
-    let socks: Vec<Arc<Ping6Sock>> = PING6_TABLE
-        .lock()
-        .iter()
-        .filter_map(Weak::upgrade)
-        .collect();
+    let socks: Vec<Arc<Ping6Sock>> = {
+        let t = PING6_TABLE.lock();
+        crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+            t.iter().filter_map(Weak::upgrade).collect()
+        })
+    };
     let info = RxInfo6 {
         saddr,
         daddr,
