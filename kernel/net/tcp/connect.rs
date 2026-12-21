@@ -80,12 +80,20 @@ impl TcpSock {
             }
             let a = self.inet.get();
             let ip_opt = self.inet.options();
+            let srr = ip_opt.as_ref().is_some_and(|o| o.m.srr != 0);
+            if srr && daddr.is_unspecified() {
+                return Err(KernelError::InvalidArgument);
+            }
             let rt = self
                 .route((a.saddr, a.sport), (daddr, dport))
                 .inspect_err(|e| self.sk.net.mib.route_err(e))?;
             if matches!(rt.rtype, RouteType::Broadcast | RouteType::Multicast) {
                 return Err(KernelError::NetworkUnreachable);
             }
+            // Linux tcp_v4_connect: without a source route, adopt the
+            // routed destination (rewrites 0.0.0.0 -> 127.0.0.1 so ehash
+            // matches incoming SYN-ACK/RST segments).
+            let daddr = if srr { daddr } else { rt.daddr };
             let saddr = if a.saddr.is_unspecified() {
                 rt.saddr
             } else {

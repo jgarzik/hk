@@ -395,6 +395,13 @@ impl TcpCb {
             self.stats.data_segs_out = self.stats.data_segs_out.wrapping_add(segs);
             self.stats.bytes_sent += u64::from(len);
         }
+        let (fl, urg_ptr) = if self.snd_una != self.snd_up && before(seq, self.snd_up) {
+            let off = self.snd_up.wrapping_sub(seq);
+            let ptr = if off < 0x10000 { off as u16 } else { 0xFFFF };
+            (fl | flags::URG, ptr)
+        } else {
+            (fl, 0)
+        };
         let mut h = Seg {
             seq,
             ack: if fl & flags::ACK != 0 {
@@ -404,6 +411,7 @@ impl TcpCb {
             },
             flags: fl,
             wnd,
+            urg_ptr,
             ts,
             sack,
             ..Default::default()
@@ -1310,7 +1318,8 @@ fn put_hdr(h: &Seg, b: &mut [u8; HLEN_MAX]) -> usize {
     b[8..12].copy_from_slice(&h.ack.to_be_bytes());
     b[12..14].copy_from_slice(&[0, h.flags]);
     b[14..16].copy_from_slice(&h.wnd.to_be_bytes());
-    b[16..20].fill(0);
+    b[16..18].fill(0);
+    b[18..20].copy_from_slice(&h.urg_ptr.to_be_bytes());
     let mut n = HLEN;
     if let Some(m) = h.mss {
         b[n..n + 2].copy_from_slice(&[OPT_MSS, 4]);
@@ -1503,6 +1512,7 @@ pub fn parse(b: &[u8]) -> Option<(Seg, usize)> {
         ack: be32(8),
         flags: b[13] & 0x3f,
         wnd: be16(14),
+        urg_ptr: be16(18),
         sport: be16(0),
         dport: be16(2),
         ..Default::default()

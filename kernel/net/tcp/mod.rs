@@ -265,6 +265,10 @@ struct Snap {
     /// TCP_FASTOPEN_CONNECT deferred the SYN (Linux DEFER_CONNECT,
     /// which tcp_poll reads)
     defer: AtomicBool,
+    /// Valid unread urgent byte pending (POLLPRI)
+    urg_valid: AtomicBool,
+    /// Reader positioned at the urgent mark (SIOCATMARK)
+    at_mark: AtomicBool,
 }
 
 impl Snap {
@@ -279,6 +283,8 @@ impl Snap {
         self.snd_max.store(c.snd_max, Ordering::Release);
         self.tfo.store(c.tfo, Ordering::Release);
         self.defer.store(c.defer_connect, Ordering::Release);
+        self.urg_valid.store(c.has_urg_valid(), Ordering::Release);
+        self.at_mark.store(c.at_urg_mark(), Ordering::Release);
         self.state.store(c.state.linux(), Ordering::Release);
     }
 }
@@ -981,6 +987,12 @@ impl TcpSock {
         }
         if w & cb::wake::DATA != 0 {
             self.sk.data_ready();
+        }
+        if w & cb::wake::PRI != 0 {
+            self.sk.send_sigurg();
+            if w & cb::wake::DATA == 0 {
+                self.sk.data_ready();
+            }
         }
         if w & cb::wake::SPACE != 0 {
             self.sk.stream_write_space();

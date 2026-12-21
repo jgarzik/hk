@@ -25,7 +25,7 @@ use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
 use crate::io::poll::{
-    POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP, POLLRDNORM, POLLWRBAND, POLLWRNORM,
+    POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDHUP, POLLRDNORM, POLLWRBAND, POLLWRNORM,
 };
 use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
@@ -47,7 +47,8 @@ use crate::net::msg::{
 use crate::net::skb::SkBuff;
 use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock, sf};
 use crate::net::socket::{
-    AF_INET6, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_STREAM, SOL_SOCKET, shut_bits,
+    AF_INET6, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SOCK_STREAM, SOL_SOCKET,
+    shut_bits,
 };
 use crate::net::tcp::cb::{self, Live, Open, Out, Seg, SegIn, TcpCb, TcpState, flags, wake};
 use crate::net::tcp::output::{self, HLEN};
@@ -568,6 +569,12 @@ impl Tcp6Sock {
         }
         if out.wake & wake::DATA != 0 {
             self.sk.data_ready();
+        }
+        if out.wake & wake::PRI != 0 {
+            self.sk.send_sigurg();
+            if out.wake & wake::DATA == 0 {
+                self.sk.data_ready();
+            }
         }
         if out.wake & wake::SPACE != 0 {
             self.sk.stream_write_space();
@@ -1228,11 +1235,12 @@ impl ProtoOps for Tcp6Sock {
         if let Some(s4) = self.v4_delegate() {
             return s4.poll();
         }
-        let (state, readable, writable, shut, has_err) = {
+        let (state, readable, urg_valid, writable, shut, has_err) = {
             let g = self.inner.lock();
             (
                 g.cb.state,
                 g.cb.rcvq_len() > 0,
+                g.cb.has_urg_valid(),
                 g.cb.writable(),
                 self.sk.shutdown(),
                 self.sk.has_err(),
@@ -1258,6 +1266,9 @@ impl ProtoOps for Tcp6Sock {
         if readable {
             mask |= POLLIN | POLLRDNORM;
         }
+        if urg_valid {
+            mask |= POLLPRI;
+        }
         if matches!(state, TcpState::Established | TcpState::CloseWait)
             && writable
             && shut & SEND_SHUTDOWN == 0
@@ -1279,6 +1290,11 @@ impl ProtoOps for Tcp6Sock {
             }
             SIOCOUTQ => {
                 let n = self.inner.lock().cb.sndq_len().min(i32::MAX as usize) as i32;
+                crate::uaccess::put_user(arg, n)?;
+                Ok(0)
+            }
+            SIOCATMARK => {
+                let n = i32::from(self.inner.lock().cb.at_urg_mark());
                 crate::uaccess::put_user(arg, n)?;
                 Ok(0)
             }
@@ -1353,11 +1369,9 @@ impl ProtoOps for Tcp6Sock {
         if let Some(s4) = self.v4_delegate() {
             return s4.sendmsg(m, flags);
         }
-        if flags & MSG_OOB != 0 {
-            return Err(KernelError::OperationNotSupported);
-        }
         let nonblock = flags & MSG_DONTWAIT != 0;
-        let more = flags & MSG_MORE != 0;
+        let oob = flags & MSG_OOB != 0;
+        let more = !oob && flags & MSG_MORE != 0;
         let total = m.data.len();
         if total == 0 {
             let st = self.inner.lock().cb.state;
@@ -1412,6 +1426,9 @@ impl ProtoOps for Tcp6Sock {
                     })
                     .unwrap_or(0);
                 if n > 0 {
+                    if oob && sent + n == total {
+                        g.cb.mark_urg();
+                    }
                     g.cb.push(now_ms(), more, &mut out);
                 }
                 laddr = g.laddr;
@@ -1451,16 +1468,27 @@ impl ProtoOps for Tcp6Sock {
         if let Some(s4) = self.v4_delegate() {
             return s4.recvmsg(m, flags);
         }
-        if flags & MSG_OOB != 0 {
-            return Err(KernelError::InvalidArgument);
-        }
         let nonblock = flags & MSG_DONTWAIT != 0;
         let peek = flags & MSG_PEEK != 0;
         let waitall = flags & MSG_WAITALL != 0;
         let trunc = flags & MSG_TRUNC != 0;
+        let oobinline = self.sk.flag(sf::OOBINLINE);
         let total = m.data.len();
         if self.inner.lock().cb.state == TcpState::Listen {
             return Err(KernelError::NotConnected);
+        }
+        if flags & MSG_OOB != 0 {
+            let shut_rd = self.sk.shutdown() & RCV_SHUTDOWN != 0;
+            let (byte, ret_len, mflags) = self
+                .inner
+                .lock()
+                .cb
+                .recv_urg(oobinline, peek, trunc, total, shut_rd)?;
+            m.flags |= mflags;
+            if let Some(b) = byte {
+                m.data.put(0, &[b])?;
+            }
+            return Ok(ret_len);
         }
         if total == 0 {
             return Ok(0);
@@ -1474,15 +1502,16 @@ impl ProtoOps for Tcp6Sock {
         loop {
             let want = (total - copied).min(scratch.len());
             let mut out = Out::default();
-            let (n, state, laddr, lport, raddr, rport, scope_id, due);
+            let (n, stop_at_urg, state, laddr, lport, raddr, rport, scope_id, due);
             {
                 let mut g = self.inner.lock();
                 state = g.cb.state;
                 let mut at = 0usize;
-                let r = g.cb.recv_with(
+                let r = g.cb.recv_with_urg(
                     if peek { copied } else { 0 },
                     want,
                     !peek,
+                    oobinline,
                     |src| {
                         let k = src.len().min(want - at);
                         if !trunc {
@@ -1493,7 +1522,7 @@ impl ProtoOps for Tcp6Sock {
                     },
                     &mut out,
                 );
-                n = r.unwrap_or(0);
+                (n, stop_at_urg) = r.unwrap_or((0, false));
                 laddr = g.laddr;
                 lport = g.lport;
                 raddr = g.raddr;
@@ -1510,7 +1539,7 @@ impl ProtoOps for Tcp6Sock {
                     m.data.put(copied, &scratch[..n])?;
                 }
                 copied += n;
-                if copied >= target || peek {
+                if stop_at_urg || copied >= target || peek {
                     return Ok(copied);
                 }
                 continue;

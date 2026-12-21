@@ -723,9 +723,12 @@ impl ProtoOps for Udp6Sock {
             let pkt = {
                 let mut q = self.rxq.lock();
                 if peek {
-                    q.front().map(|p| Udp6Pkt {
-                        data: p.data.clone(),
-                        info: p.info,
+                    crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
+                        q.front().and_then(|p| {
+                            let mut data = crate::util::kmem::try_vec(p.data.len(), 0u8).ok()?;
+                            data.copy_from_slice(&p.data);
+                            Some(Udp6Pkt { data, info: p.info })
+                        })
                     })
                 } else {
                     let p = q.pop_front();

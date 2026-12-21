@@ -411,6 +411,7 @@ pub struct Seg {
     pub ack: u32,
     pub flags: u8,
     pub wnd: u16,
+    pub urg_ptr: u16,
     /// MSS and window scale options (SYN and SYN-ACK)
     pub mss: Option<u16>,
     pub ws: Option<u8>,
@@ -622,7 +623,14 @@ pub mod wake {
     pub const FIN: u8 = 16;
     /// An error was set under the lock (Linux sk_error_report)
     pub const ERR: u8 = 32;
+    /// Urgent out-of-band data arrived (Linux sk_send_sigurg + POLLPRI)
+    pub const PRI: u8 = 64;
 }
+
+/// Urgent data state bits in `TcpCb::urg_data` (Linux TCP_URG_*)
+pub(super) const TCP_URG_NOTYET: u16 = 0x0100;
+pub(super) const TCP_URG_VALID: u16 = 0x0200;
+pub(super) const TCP_URG_READ: u16 = 0x0400;
 
 /// Socket shutdown bits (same values as `net::sock`)
 pub const RCV_SHUTDOWN: u8 = 1;
@@ -1113,6 +1121,12 @@ pub struct TcpCb {
     pub(super) rcvq: SkbHead<Box<SkBuff>>,
     /// The next byte the reader takes (Linux copied_seq)
     pub(super) copied_seq: u32,
+    /// Send urgent pointer (Linux tp->snd_up): equals snd_una outside urgent mode
+    pub(super) snd_up: u32,
+    /// Sequence number of the received urgent byte (Linux tp->urg_seq)
+    pub(super) urg_seq: u32,
+    /// Urgent byte state (0, TCP_URG_NOTYET, TCP_URG_VALID | byte, TCP_URG_READ)
+    pub(super) urg_data: u16,
     /// Bytes readable: RCV.NXT - copied_seq, less a received FIN
     pub(super) rcv_bytes: usize,
     pub(super) ooo: Ooo,
@@ -1431,6 +1445,9 @@ impl TcpCb {
             rcv_wup: Default::default(),
             rcvq: Default::default(),
             copied_seq: Default::default(),
+            snd_up: 0,
+            urg_seq: 0,
+            urg_data: 0,
             rcv_bytes: Default::default(),
             ooo: Default::default(),
             ooo_fin: Default::default(),
@@ -1569,6 +1586,7 @@ impl TcpCb {
     fn set_iss(&mut self, iss: u32) {
         self.iss = iss;
         self.snd_una = iss;
+        self.snd_up = iss;
         self.snd_nxt = iss.wrapping_add(1);
         self.snd_max = self.snd_nxt;
         self.write_seq = self.snd_nxt;
@@ -2097,6 +2115,97 @@ impl TcpCb {
         free >= q >> 1 && q < self.sndbuf as usize && self.notsent_ok(1)
     }
 
+    /// Mark the latest queued byte as urgent out-of-band data (Linux tcp_mark_urg)
+    pub fn mark_urg(&mut self) {
+        self.snd_up = self.write_seq;
+    }
+
+    /// True if a valid unread urgent byte is pending (Linux EPOLLPRI condition)
+    pub fn has_urg_valid(&self) -> bool {
+        self.urg_data & TCP_URG_VALID != 0
+    }
+
+    /// True if the reader is positioned at the urgent mark (Linux SIOCATMARK)
+    pub fn at_urg_mark(&self) -> bool {
+        self.urg_data != 0 && self.urg_seq == self.copied_seq
+    }
+
+    /// Linux tcp_recv_urg: read (or peek) the single out-of-band urgent byte.
+    /// Returns `(byte_if_present_and_wanted, return_len, msg_flags)` or an errno.
+    pub fn recv_urg(
+        &mut self,
+        oobinline: bool,
+        peek: bool,
+        trunc: bool,
+        len: usize,
+        shut_rd: bool,
+    ) -> Result<(Option<u8>, usize, i32), KernelError> {
+        use crate::net::msg::{MSG_OOB, MSG_TRUNC};
+        if oobinline || self.urg_data == 0 || self.urg_data == TCP_URG_READ {
+            return Err(KernelError::InvalidArgument);
+        }
+        if self.state == TcpState::Closed && !self.fin_rcvd {
+            return Err(KernelError::NotConnected);
+        }
+        if self.urg_data & TCP_URG_VALID != 0 {
+            let c = (self.urg_data & 0xff) as u8;
+            if !peek {
+                self.urg_data = TCP_URG_READ;
+            }
+            if len > 0 {
+                let byte = (!trunc).then_some(c);
+                return Ok((byte, 1, MSG_OOB));
+            }
+            return Ok((None, 0, MSG_OOB | MSG_TRUNC));
+        }
+        if self.state == TcpState::Closed || shut_rd {
+            return Ok((None, 0, 0));
+        }
+        Err(KernelError::WouldBlock)
+    }
+
+    /// Like `recv_with`, honoring TCP urgent marks and `SO_OOBINLINE`
+    /// (Linux tcp_recvmsg_locked). Returns `(bytes_copied, stopped_at_urg)`.
+    pub fn recv_with_urg(
+        &mut self,
+        mut skip: usize,
+        max: usize,
+        take: bool,
+        oobinline: bool,
+        sink: impl FnMut(&[u8]) -> Result<usize, KernelError>,
+        out: &mut Out,
+    ) -> Result<(usize, bool), KernelError> {
+        let mut limit = max;
+        let mut stop_at_urg = false;
+        if self.urg_data != 0 {
+            let seq = self.copied_seq.wrapping_add(skip as u32);
+            if !before(self.urg_seq, seq) {
+                let offset = self.urg_seq.wrapping_sub(seq) as usize;
+                if offset == 0 {
+                    if !oobinline {
+                        if take {
+                            if self.rcv_bytes > 0 {
+                                self.consume(1);
+                                self.rcv_space_adjust();
+                                self.cleanup_rbuf(out);
+                            }
+                            self.urg_data = 0;
+                        } else {
+                            skip += 1;
+                        }
+                    }
+                } else if offset < limit {
+                    limit = offset;
+                    stop_at_urg = true;
+                } else if offset == limit {
+                    stop_at_urg = true;
+                }
+            }
+        }
+        let n = self.recv_with(skip, limit, take, sink, out)?;
+        Ok((n, stop_at_urg && n == limit && n > 0))
+    }
+
     /// Bytes readable
     pub fn rcvq_len(&self) -> usize {
         self.rcv_bytes
@@ -2162,6 +2271,9 @@ impl TcpCb {
     fn consume(&mut self, n: usize) {
         self.copied_seq = self.copied_seq.wrapping_add(n as u32);
         self.rcv_bytes -= n;
+        if self.urg_data != 0 && before(self.urg_seq, self.copied_seq) {
+            self.urg_data = 0;
+        }
         while self
             .rcvq
             .front()
