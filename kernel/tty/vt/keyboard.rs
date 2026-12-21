@@ -1439,14 +1439,14 @@ pub fn vt_do_kdsk_ioctl(
                 if !st.keymaps.cleared_static_map[table]
                     && let Some(s) = default_static_map(table)
                 {
-                    let mut m = spare.take().unwrap();
+                    let mut m = spare.take().ok_or(KernelError::OutOfMemory)?;
                     m.copy_from_slice(s);
                     st.keymaps.dyn_maps[table] = Some(m);
                     Ok(())
                 } else if st.keymaps.keymap_count >= MAX_NR_OF_USER_KEYMAPS && !can_resource {
                     Err(KernelError::NotPermitted)
                 } else {
-                    let mut m = spare.take().unwrap();
+                    let mut m = spare.take().ok_or(KernelError::OutOfMemory)?;
                     m[0] = u_xor(K_ALLOCATED);
                     st.keymaps.dyn_maps[table] = Some(m);
                     st.keymaps.cleared_static_map[table] = false;

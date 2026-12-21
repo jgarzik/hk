@@ -164,7 +164,8 @@ impl UsbHcd {
         // SAFETY: `self.ops.ctx` is valid while `_g` is held.
         let rc = unsafe { (self.ops.root_port_reset)(self.ops.ctx, hw_port) };
         if rc < 0 {
-            return Err(UsbError::from_code(rc).unwrap_err());
+            UsbError::from_code(rc)?;
+            return Err(UsbError::BusError);
         }
         UsbSpeed::from_xhci_speed(rc as u8).ok_or(UsbError::BusError)
     }

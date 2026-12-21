@@ -371,10 +371,14 @@ impl NetNamespace {
             return alloc::string::String::from(template);
         };
         let devs = self.devices();
-        (0..)
-            .map(|i| alloc::format!("{}{}{}", pre, i, post))
-            .find(|n| devs.iter().all(|d| !d.name_eq(n)))
-            .unwrap()
+        let mut i = 0u64;
+        loop {
+            let name = alloc::format!("{pre}{i}{post}");
+            if devs.iter().all(|d| !d.name_eq(&name)) {
+                return name;
+            }
+            i += 1;
+        }
     }
 
     /// This namespace's devices by ascending ifindex, while `g` is
