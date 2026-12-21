@@ -218,6 +218,7 @@ fn netdev_unregister_notify(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetD
     crate::net::packet::netdev_unregister(rtnl, net, dev);
     // Rules naming it detach (Linux fib_rules_event's detach_rules)
     net.fib.rules.detach(dev);
+    net.fib6.rules.detach(dev);
 }
 
 /// References an unregistered device keeps once every holder let it
@@ -465,6 +466,7 @@ pub fn dev_change_name(
     }
     ifaddr::inetdev_changename(rtnl, net, dev);
     net.fib.rules.detach(dev);
+    net.fib6.rules.detach(dev);
     net.fib.rules.attach(dev);
     rtnetlink::notify_link(net, dev, 0);
     Ok(())

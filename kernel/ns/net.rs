@@ -86,6 +86,12 @@ pub struct NetNamespace {
     /// IPv4 routing tables
     pub fib: Fib,
 
+    /// IPv6 routing tables and policy routing rules
+    pub fib6: crate::net::inet6::fib::Fib6,
+
+    /// IPv6 PMTU exception table
+    pub pmtu6: crate::net::inet6::route::Pmtu6Table,
+
     /// Nexthop objects (`RTM_*NEXTHOP`, `RTA_NH_ID`)
     pub nexthops: crate::net::inet::nexthop::NhTable,
 
@@ -123,6 +129,9 @@ pub struct NetNamespace {
 
     /// IPv4 reassembly queues
     pub frags: crate::net::inet::frag::FragTable,
+
+    /// IPv6 reassembly queues
+    pub frags6: crate::net::inet6::frag::Frag6Table,
 
     /// Remote addresses' long-lived state (Linux net->ipv4.peers)
     pub peers: crate::net::inet::peer::InetPeerBase,
@@ -267,6 +276,7 @@ impl NetNamespace {
         user_ns: Arc<super::UserNamespace>,
     ) -> Result<Arc<Self>, KernelError> {
         let fib = Fib::new()?;
+        let fib6 = crate::net::inet6::fib::Fib6::new()?;
         let sysctls = try_arc(Default::default())?;
         let mib = crate::net::mib::NetMib::new()?;
         let tcp_net = try_arc(Default::default())?;
@@ -290,6 +300,8 @@ impl NetNamespace {
             dev6_addr_genid: AtomicU32::new(0),
             next_ifindex: AtomicU32::new(1),
             fib,
+            fib6,
+            pmtu6: Default::default(),
             nexthops: crate::net::inet::nexthop::NhTable::new(),
             fnhe_genid: AtomicU32::new(0),
             nl: Default::default(),
@@ -302,6 +314,7 @@ impl NetNamespace {
             devconf6_dflt: crate::net::inet6::devconf::DevConf6::dflt(),
             sysctls,
             frags: Default::default(),
+            frags6: Default::default(),
             peers: Default::default(),
             icmp: Default::default(),
             ping: Default::default(),
@@ -464,6 +477,7 @@ impl NetNamespace {
         // NETDEV_REGISTER: rules naming it take its index (Linux
         // fib_rules_event's attach_rules)
         self.fib.rules.attach(&dev);
+        self.fib6.rules.attach(&dev);
         // Linux linkwatch_init_dev: reconcile pre-registration carrier state
         dev.linkwatch_init();
         // Sleeping sysfs work

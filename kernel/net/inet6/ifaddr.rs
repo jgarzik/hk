@@ -390,6 +390,7 @@ pub fn inet6_insert_ifa(
     let arc = crate::util::kalloc::try_arc(ifa)?;
     idev.addr_list.push_back(Arc::clone(&arc));
     idev.mc_join(arc.addr.solicited_node_multicast());
+    net.fib6.add_ifaddr(_rtnl, net, dev, &arc);
     net.dev6_addr_genid.fetch_add(1, Relaxed);
     Ok(arc)
 }
@@ -410,6 +411,7 @@ pub fn inet6_del_ifa(
         removed.defer();
     }
     idev.mc_leave(addr.solicited_node_multicast());
+    net.fib6.del_ifaddr(_rtnl, dev, addr, arc.prefixlen);
     net.dev6_addr_genid.fetch_add(1, Relaxed);
     Ok(arc)
 }
@@ -433,6 +435,7 @@ pub fn inet6dev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     }
     idev.mc_join(Ipv6Addr::ALL_NODES_IF_LOCAL);
     idev.mc_join(Ipv6Addr::ALL_NODES_LINK_LOCAL);
+    net.fib6.add_multicast_route(rtnl, dev);
     idev.set_if_flag(if_flags::READY);
 
     let flags = dev.admin_flags();
@@ -466,6 +469,7 @@ pub fn inet6dev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
 pub fn inet6dev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     let idev = dev.in6_dev();
     idev.clear_if_flags();
+    net.fib6.sync_down_dev(rtnl, dev);
     if idev.cnf.get(ci::KEEP_ADDR_ON_DOWN) <= 0 {
         inet6_flush_addrs(rtnl, net, dev);
     }
@@ -477,6 +481,7 @@ pub fn inet6dev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevic
     let idev = dev.in6_dev();
     idev.off.store(true, Ordering::Release);
     idev.clear_if_flags();
+    net.fib6.sync_down_dev(rtnl, dev);
     inet6_flush_addrs(rtnl, net, dev);
     idev.mc_clear();
     idev.sysctl_unregister();
