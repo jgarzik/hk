@@ -435,14 +435,12 @@ impl Aops for ModuleFs {
     ) -> Result<(), KernelError> {
         if let Some(f) = self.ops.read_inline_page {
             let pa = page.phys();
-            // SAFETY: `page` holds the page lock for the duration of `read_folio`.
-            let buf = unsafe { crate::mm::page::frame_bytes(pa) };
-            buf.fill(0);
+            page.zero_all();
             let rc = f(
                 core::ptr::from_ref(inode).cast::<HkInode>(),
                 index,
-                buf.as_mut_ptr(),
-                buf.len(),
+                page.virt_mut_ptr(),
+                1 << crate::mm::page::PAGE_SHIFT,
             );
             if rc > 0 {
                 filemap::set_uptodate(pa.as_u64());

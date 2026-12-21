@@ -624,26 +624,54 @@ pub(crate) fn folio_wait_writeback(phys: u64) {
 /// Buffer completion handler type (Linux `bh_end_io_t`).
 pub trait BhEndIo: crate::block::blkdev::BioRefCb<BufferHead> {}
 
-/// Cut a bio that runs past the end of its device to the device's end
-/// (Linux guard_bio_eod, bio_truncate): a read's part past it zeroed
-///
-/// # Safety
-/// A read bio's first segment is a page the caller holds for the read
-/// (locked, or under the locked buffer it carries).
-pub(crate) unsafe fn guard_bio_eod(bdev: &BlockDevice, bio: &mut Bio) {
+/// Truncate `bio` to `bdev`'s end, returning the bytes kept if it ran past EOD.
+fn bio_eod_keep(bdev: &BlockDevice, bio: &Bio) -> Option<usize> {
     let max = bdev.nr_sects();
     if max == 0 || bio.sector >= max {
-        return;
+        return None;
     }
     let left = max - bio.sector;
     if (bio.size() as u64 >> SECTOR_SHIFT) <= left {
-        return;
+        return None;
     }
-    let keep = (left << SECTOR_SHIFT) as usize;
+    Some((left << SECTOR_SHIFT) as usize)
+}
+
+/// Cut a folio-backed bio that runs past `bdev`'s end (Linux `guard_bio_eod`),
+/// zeroing the tail of a read through the held [`FolioLock`].
+pub(crate) fn guard_bio_eod_folio(bdev: &BlockDevice, bio: &mut Bio, page: &FolioLock<'_>) {
+    let Some(keep) = bio_eod_keep(bdev, bio) else {
+        return;
+    };
     let seg = &mut bio.segs[0];
+    assert_eq!(
+        seg.frame,
+        page.phys_u64(),
+        "guard_bio_eod_folio: wrong folio"
+    );
     if bio.op == BioOp::Read {
-        // SAFETY: the read's page, held for it (contract above); the
-        // segment's tail lies in it
+        page.zero_range(seg.offset + keep, seg.len - keep);
+    }
+    seg.len = keep;
+}
+
+/// Cut a buffer-head bio that runs past `bdev`'s end (Linux `guard_bio_eod`),
+/// zeroing the tail of a read under the locked `bh`.
+fn guard_bio_eod_bh(bdev: &BlockDevice, bio: &mut Bio, bh: &BufferHead) {
+    let Some(keep) = bio_eod_keep(bdev, bio) else {
+        return;
+    };
+    let seg = &mut bio.segs[0];
+    assert!(bh.locked(), "guard_bio_eod_bh: unlocked buffer");
+    assert_eq!(seg.frame, bh.folio(), "guard_bio_eod_bh: wrong folio");
+    assert!(
+        seg.offset + seg.len <= PAGE_SIZE,
+        "guard_bio_eod_bh: segment exceeds page"
+    );
+    if bio.op == BioOp::Read {
+        // SAFETY: `bh` is locked (asserted above) on its live page-cache folio
+        // (`seg.frame == bh.folio()`), and `[seg.offset + keep, seg.offset + seg.len)`
+        // lies within the page.
         unsafe { zero_frame_racy(PhysAddr::new(seg.frame), seg.offset + keep, seg.len - keep) };
     }
     seg.len = keep;
@@ -673,8 +701,7 @@ pub fn bh_submit<C: BhEndIo>(bh: &BufferHead, op: BioOp) {
     let Some(bdev) = bh.bdev() else {
         return bio_io_error(bio, KernelError::Io);
     };
-    // SAFETY: the bio carries the locked buffer `bh`, on its page
-    unsafe { guard_bio_eod(&bdev, &mut bio) };
+    guard_bio_eod_bh(&bdev, &mut bio, bh);
     submit_bio(&bdev, bio);
 }
 

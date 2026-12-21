@@ -459,22 +459,31 @@ impl<'a> IovDest<'a> {
         Ok(n)
     }
 
-    /// Copy `n` bytes at `off` of the page frame `phys` (a page-cache
-    /// page) as `copy_to` would
-    ///
-    /// # Safety
-    /// `phys` is a RAM frame the caller keeps referenced, [off, off + n)
-    /// lies in it, and the caller holds no reference to its bytes.
-    pub unsafe fn copy_from_page(
+    /// Copy `n` bytes at `off` of `folio` as `copy_to` would, using volatile
+    /// folio reads so concurrent userspace writes cannot cause aliasing UB.
+    pub fn copy_from_folio(
         &mut self,
-        phys: u64,
+        folio: &crate::mm::page::Folio,
         off: usize,
         n: usize,
     ) -> Result<usize, KernelError> {
-        // SAFETY: the caller's contract; read only, as the frame's
-        // other readers
-        let bytes: &[u8] = unsafe { crate::mm::page::frame_bytes(crate::mm::PhysAddr::new(phys)) };
-        self.copy_to(&bytes[off..off + n])
+        let mut tmp = [0u8; 512];
+        let mut done = 0;
+        while done < n {
+            let chunk = (n - done).min(tmp.len());
+            folio.copy_out(off + done, &mut tmp[..chunk]);
+            match self.copy_to(&tmp[..chunk]) {
+                Ok(c) => {
+                    done += c;
+                    if c < chunk {
+                        return Ok(done);
+                    }
+                }
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => return Ok(done),
+            }
+        }
+        Ok(done)
     }
 
     /// Copy all of `data`, EFAULT if it does not fit or a fault cuts it
@@ -646,17 +655,28 @@ impl<'a> IovSource<'a> {
         }
     }
 
-    /// Fill `n` bytes at `off` of the locked page frame `phys` (a
-    /// page-cache page) as `copy_from_nofault` would
-    ///
-    /// # Safety
-    /// `phys` is a RAM frame the caller keeps referenced and may write
-    /// (its page lock), [off, off + n) lies in it, and the caller holds
-    /// no reference to its bytes.
-    pub unsafe fn copy_to_page_nofault(&mut self, phys: u64, off: usize, n: usize) -> usize {
-        // SAFETY: the caller's contract
-        let bytes = unsafe { crate::mm::page::frame_bytes(crate::mm::PhysAddr::new(phys)) };
-        self.copy_from_nofault(&mut bytes[off..off + n])
+    /// Fill `n` bytes at `off` of the locked `folio` as `copy_from_nofault`
+    /// would, using volatile folio writes.
+    pub fn copy_to_folio_nofault(
+        &mut self,
+        folio: &crate::mm::page::LockedFolio,
+        off: usize,
+        n: usize,
+    ) -> usize {
+        let mut tmp = [0u8; 512];
+        let mut done = 0;
+        while done < n {
+            let chunk = (n - done).min(tmp.len());
+            let c = self.copy_from_nofault(&mut tmp[..chunk]);
+            if c > 0 {
+                folio.copy_in(off + done, &tmp[..c]);
+                done += c;
+            }
+            if c < chunk {
+                break;
+            }
+        }
+        done
     }
 
     /// Fill as much of `buf` as there is data for (Linux

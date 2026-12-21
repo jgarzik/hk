@@ -25,7 +25,7 @@ use crate::block::blkdev::{Bio, BioOp, BlockDevice, SECTOR_SHIFT, submit_bio};
 use crate::fs::inode::Inode;
 use crate::fs::pageio::buffer::{
     self, BufferHead, GetBlock, folio_buffers, folio_end_read, folio_end_writeback,
-    folio_start_writeback, folio_wait_writeback, guard_bio_eod, ring,
+    folio_start_writeback, folio_wait_writeback, guard_bio_eod_folio, ring,
 };
 use crate::mm::filemap::{self, PAGE_SIZE};
 use crate::mm::page::FolioLock;
@@ -58,25 +58,20 @@ fn run_add<'a>(
     }
 }
 
-/// One bio of `run`'s blocks to or from the start of page `phys`, ending
-/// with `end_io` (Linux bio_alloc + bio_add_folio + mpage_bio_submit_*)
-///
-/// # Safety
-/// The caller holds the page lock of `phys`, a page-cache page, for
-/// the I/O.
-unsafe fn submit(
-    phys: u64,
+/// One bio of `run`'s blocks to or from the start of locked `page`, ending
+/// with `end_io` (Linux bio_alloc + bio_add_folio + mpage_bio_submit_*).
+fn build_bio(
+    page: &FolioLock<'_>,
     run: &Run,
     blkbits: u32,
     op: BioOp,
     end_io: crate::block::blkdev::BioEndIo,
-) {
+) -> Box<Bio> {
     let mut bio = Bio::new(op, run.first_block << (blkbits - SECTOR_SHIFT));
-    bio.add_seg(phys, 0, run.blocks << blkbits);
+    bio.add_seg(page.phys_u64(), 0, run.blocks << blkbits);
     bio.end_io = Some(end_io);
-    // SAFETY: the bio's page is locked for the I/O (contract above)
-    unsafe { guard_bio_eod(&run.bdev, &mut bio) };
-    submit_bio(&run.bdev, bio);
+    guard_bio_eod_folio(&run.bdev, &mut bio, page);
+    bio
 }
 
 /// I/O completion of a read (Linux mpage_read_end_io): the page's read
@@ -163,17 +158,16 @@ pub fn mpage_read_folio(inode: &Inode, page: FolioLock<'_>, get_block: GetBlock)
     }
     match run {
         Some(r) => {
+            let bio = build_bio(
+                &page,
+                &r,
+                blkbits,
+                BioOp::Read,
+                crate::block::blkdev::BioEndIo::from_u64::<MpageReadEndIo>(phys),
+            );
+            // Disarm `page` before `submit_bio` hands `PG_locked` to `MpageReadEndIo`.
             page.disarm();
-            // SAFETY: `page` transferred `PG_locked` ownership to `MpageReadEndIo`.
-            unsafe {
-                submit(
-                    phys,
-                    &r,
-                    blkbits,
-                    BioOp::Read,
-                    crate::block::blkdev::BioEndIo::from_u64::<MpageReadEndIo>(phys),
-                )
-            }
+            submit_bio(&r.bdev, bio);
         }
         // All holes: mark uptodate; `page` unlocks on drop.
         None => filemap::set_uptodate(phys),
@@ -335,12 +329,12 @@ pub fn mpage_write_folio(
     debug_assert!(!filemap::writeback(phys));
     folio_start_writeback(phys);
     // SAFETY: `w` lives on this stack frame until `folio_wait_writeback`
-    // returns, and `phys` stays locked across the wait.
-    unsafe {
-        let end_io =
-            crate::block::blkdev::BioEndIo::from_ref::<MpageWriteEndIo, WriteIo>(&raw const w);
-        submit(phys, &run, inode.blkbits(), BioOp::Write, end_io);
+    // returns, and `page` stays locked across the wait.
+    let end_io = unsafe {
+        crate::block::blkdev::BioEndIo::from_ref::<MpageWriteEndIo, WriteIo>(&raw const w)
     };
+    let bio = build_bio(page, &run, inode.blkbits(), BioOp::Write, end_io);
+    submit_bio(&run.bdev, bio);
     folio_wait_writeback(phys);
     if w.failed.load(Ordering::Relaxed) {
         return Err(KernelError::Io);

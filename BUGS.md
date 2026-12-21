@@ -63,12 +63,6 @@ infallible, so each one is investigated, not written off.
 
 Remaining raw-pointer/integer patterns that still need a safe wrapper:
 
-- **Frames:** an owned / PTL-held frame borrow type in place of the
-  `mm/page.rs` `frame_bytes` unsafe fn (callers: pipe, fault, iov_iter,
-  fs_bridge) and raw-bio `zero_frame_racy` (`block/dio.rs`,
-  `fs/pageio/buffer.rs` `guard_bio_eod`). Page-cache folios now use
-  refcounted `Folio` / `FolioLock` / `LockedFolio` with safe
-  `zero_range` / `zero_all` / `zero_from`.
 - **Callbacks:** smp calls with a plain `usize` (`smp_call_function_many`
   without wait, `stop_one_cpu_nowait`, kthread `fn(usize)`) still carry
   integers or casts; the waiting forms have typed `_ref` variants.
