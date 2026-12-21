@@ -211,6 +211,9 @@ impl ProtoOps for Raw6Sock {
             if sa.scope_id == 0 {
                 return Err(KernelError::InvalidArgument);
             }
+            if self.sk.net.dev_get_by_index(sa.scope_id).is_none() {
+                return Err(KernelError::NoDevice);
+            }
             sa.scope_id
         } else {
             0
@@ -445,13 +448,19 @@ impl ProtoOps for Raw6Sock {
             let pkt = {
                 let mut q = self.rxq.lock();
                 if peek {
-                    crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
-                        q.front().and_then(|p| {
-                            let mut data = crate::util::kmem::try_vec(p.data.len(), 0u8).ok()?;
+                    if let Some(p) = q.front() {
+                        let copy = crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
+                            let mut data = crate::util::kmem::try_vec(p.data.len(), 0u8)?;
                             data.copy_from_slice(&p.data);
-                            Some(Raw6Pkt { data, info: p.info })
-                        })
-                    })
+                            Ok::<Raw6Pkt, KernelError>(Raw6Pkt { data, info: p.info })
+                        });
+                        match copy {
+                            Ok(pk) => Some(pk),
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        None
+                    }
                 } else {
                     let p = q.pop_front();
                     if let Some(ref pk) = p {

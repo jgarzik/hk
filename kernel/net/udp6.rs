@@ -356,10 +356,20 @@ impl ProtoOps for Udp6Sock {
         let reuse = self.sk.flag(sf::REUSEADDR) || self.sk.flag(sf::REUSEPORT);
         let port = if sa.addr.is_unspecified() && !self.inet6.v6only() {
             let s4 = self.ensure_v4_shadow()?;
-            s4.bind(&encode_sin4(Ipv4Addr(0), sa.port))?;
+            if let Err(e) = s4.bind(&encode_sin4(Ipv4Addr(0), sa.port)) {
+                let old = self.state.lock().v4_shadow.take();
+                if let Some(s) = old {
+                    s.release();
+                }
+                return Err(e);
+            }
             let bn = s4.getname(false)?;
             let p = u16::from_be_bytes([bn[2], bn[3]]);
             if udp6_port_in_use(self.sk.net.id, sa.addr, p, reuse) {
+                let old = self.state.lock().v4_shadow.take();
+                if let Some(s) = old {
+                    s.release();
+                }
                 return Err(KernelError::AddressInUse);
             }
             p
@@ -387,12 +397,18 @@ impl ProtoOps for Udp6Sock {
 
     fn connect(&self, addr: &[u8], _nonblock: bool) -> Result<(), KernelError> {
         let Some(sa) = parse_sin6_or_unspec(addr)? else {
-            // AF_UNSPEC disconnects.
-            let mut st = self.state.lock();
-            st.raddr = Ipv6Addr::UNSPECIFIED;
-            st.rport = 0;
-            st.rscope = 0;
-            st.connected = false;
+            // AF_UNSPEC disconnects both IPv6 state and any IPv4 shadow socket.
+            let v4 = {
+                let mut st = self.state.lock();
+                st.raddr = Ipv6Addr::UNSPECIFIED;
+                st.rport = 0;
+                st.rscope = 0;
+                st.connected = false;
+                st.v4_shadow.clone()
+            };
+            if let Some(s4) = v4 {
+                let _ = s4.connect(&[0u8; 16], false);
+            }
             return Ok(());
         };
 
@@ -404,10 +420,14 @@ impl ProtoOps for Udp6Sock {
             s4.connect(&encode_sin4(v4, sa.port), false)?;
             let bn = s4.getname(false)?;
             let lp = u16::from_be_bytes([bn[2], bn[3]]);
+            let lv4 = Ipv4Addr::from_be_bytes([bn[4], bn[5], bn[6], bn[7]]);
             let mut st = self.state.lock();
             if !st.bound {
                 st.lport = lp;
                 st.bound = true;
+            }
+            if st.laddr.is_unspecified() && !lv4.is_unspecified() {
+                st.laddr = Ipv6Addr::from_ipv4_mapped(lv4);
             }
             st.raddr = sa.addr;
             st.rport = sa.port;
@@ -446,9 +466,17 @@ impl ProtoOps for Udp6Sock {
             },
         )?;
 
+        // Allocate ephemeral port outside `self.state` to avoid nesting
+        // `Udp6Sock.state` -> `UDP6_TABLE`.
+        let need_port = !self.state.lock().bound;
+        let alloc_port = if need_port {
+            Some(alloc_udp6_port(&self.sk.net, rt.saddr)?)
+        } else {
+            None
+        };
         let mut st = self.state.lock();
         if !st.bound {
-            st.lport = alloc_udp6_port(&self.sk.net, rt.saddr)?;
+            st.lport = alloc_port.unwrap_or(0);
             st.laddr = rt.saddr;
             st.lscope = scope;
             st.bound = true;
@@ -496,7 +524,13 @@ impl ProtoOps for Udp6Sock {
         if self.has_readable() {
             mask |= POLLIN | POLLRDNORM;
         }
-        if !self.errq.lock().is_empty() || self.sk.has_err() {
+        let v4_err = self
+            .state
+            .lock()
+            .v4_shadow
+            .as_ref()
+            .is_some_and(|s4| s4.poll() & POLLERR != 0);
+        if !self.errq.lock().is_empty() || self.sk.has_err() || v4_err {
             mask |= POLLERR;
         }
         if self.sk.shutdown() == SHUTDOWN_MASK {
@@ -508,13 +542,17 @@ impl ProtoOps for Udp6Sock {
     fn ioctl(&self, cmd: u32, arg: u64) -> Result<i64, KernelError> {
         match cmd {
             SIOCINQ => {
-                let n = self
-                    .rxq
-                    .lock()
-                    .front()
-                    .map(|p| p.data.len())
-                    .unwrap_or(0)
-                    .min(i32::MAX as usize) as i32;
+                let n6 = self.rxq.lock().front().map(|p| p.data.len());
+                let n = match n6 {
+                    Some(k) => k,
+                    None => self
+                        .state
+                        .lock()
+                        .v4_shadow
+                        .as_ref()
+                        .map_or(0, |s4| s4.inq()),
+                }
+                .min(i32::MAX as usize) as i32;
                 crate::uaccess::put_user(arg, n)?;
                 Ok(0)
             }
@@ -604,6 +642,17 @@ impl ProtoOps for Udp6Sock {
             let prev = m.addr.replace(encode_sin4(v4, dport).to_vec());
             let r = s4.sendmsg(m, flags);
             m.addr = prev;
+            if r.is_ok()
+                && !self.state.lock().bound
+                && let Ok(bn) = s4.getname(false)
+            {
+                let lp = u16::from_be_bytes([bn[2], bn[3]]);
+                let mut st = self.state.lock();
+                if !st.bound && lp != 0 {
+                    st.lport = lp;
+                    st.bound = true;
+                }
+            }
             return r;
         }
 
@@ -624,23 +673,45 @@ impl ProtoOps for Udp6Sock {
             return Err(KernelError::InvalidArgument);
         }
 
-        // Ensure local port is bound.
-        let (laddr_bound, sport, no_check) = {
-            let mut st = self.state.lock();
-            if !st.bound {
-                st.lport = alloc_udp6_port(&self.sk.net, st.laddr)?;
-                st.bound = true;
-                let me = self.me.upgrade();
-                drop(st);
-                if let Some(m) = me {
-                    udp6_register(&m);
-                }
-                let st2 = self.state.lock();
-                (st2.laddr, st2.lport, st2.no_check6_tx)
-            } else {
-                (st.laddr, st.lport, st.no_check6_tx)
-            }
+        // Ensure local port is bound without nesting `self.state` -> `UDP6_TABLE`.
+        let (bound_now, cur_laddr) = {
+            let st = self.state.lock();
+            (st.bound, st.laddr)
         };
+        if !bound_now {
+            let p = alloc_udp6_port(&self.sk.net, cur_laddr)?;
+            let mut registered = false;
+            {
+                let mut st = self.state.lock();
+                if !st.bound {
+                    st.lport = p;
+                    st.bound = true;
+                    registered = true;
+                }
+            }
+            if registered && let Some(me) = self.me.upgrade() {
+                udp6_register(&me);
+            }
+        }
+        let (laddr_bound, sport, no_check) = {
+            let st = self.state.lock();
+            (st.laddr, st.lport, st.no_check6_tx)
+        };
+
+        // Validate explicit IPV6_PKTINFO source address against local addresses
+        // unless FREEBIND or TRANSPARENT is enabled.
+        if let Some(src_req) = tx_cmsg.pktinfo_addr
+            && !src_req.is_unspecified()
+            && !self.inet6.flag(ip6f::FREEBIND)
+            && !self.inet6.flag(ip6f::TRANSPARENT)
+        {
+            let dev = (oif != 0)
+                .then(|| self.sk.net.dev_get_by_index(oif))
+                .flatten();
+            if !ipv6_chk_addr(&self.sk.net, src_req, dev.as_deref(), false) {
+                return Err(KernelError::InvalidArgument);
+            }
+        }
 
         let saddr_req = tx_cmsg.pktinfo_addr.unwrap_or(laddr_bound);
         let rt = ip6_route_output(
@@ -690,8 +761,10 @@ impl ProtoOps for Udp6Sock {
         });
         let tclass = tx_cmsg.tclass.unwrap_or_else(|| self.inet6.tclass());
 
-        // Multicast loopback when MC_LOOP is set.
+        // Multicast loopback when MC_LOOP is set (skip when rt.dev is already loopback
+        // since ip6_output will loop it back once).
         if daddr.is_multicast()
+            && !rt.dev.is_loopback()
             && self.inet6.flag(ip6f::MC_LOOP)
             && let Some(mut copy) = SkBuff::alloc_tx(ulen, Gfp::ATOMIC)
             && let Some(cbuf) = copy.put(ulen)
@@ -723,13 +796,19 @@ impl ProtoOps for Udp6Sock {
             let pkt = {
                 let mut q = self.rxq.lock();
                 if peek {
-                    crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
-                        q.front().and_then(|p| {
-                            let mut data = crate::util::kmem::try_vec(p.data.len(), 0u8).ok()?;
+                    if let Some(p) = q.front() {
+                        let copy = crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
+                            let mut data = crate::util::kmem::try_vec(p.data.len(), 0u8)?;
                             data.copy_from_slice(&p.data);
-                            Some(Udp6Pkt { data, info: p.info })
-                        })
-                    })
+                            Ok::<Udp6Pkt, KernelError>(Udp6Pkt { data, info: p.info })
+                        });
+                        match copy {
+                            Ok(pk) => Some(pk),
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        None
+                    }
                 } else {
                     let p = q.pop_front();
                     if let Some(ref pk) = p {
@@ -898,7 +977,7 @@ pub fn udp6_rcv(
         if !csum_ok && !(cksum == 0 && allow_zero) {
             net.mib.udp6.inc(UDP_MIB_CSUMERRORS);
             net.mib.udp6.inc(UDP_MIB_INERRORS);
-            return;
+            continue;
         }
 
         if is_mcast {

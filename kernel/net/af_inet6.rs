@@ -485,12 +485,28 @@ impl Inet6 {
                         .dev_get_by_index(req_if as u32)
                         .ok_or(KernelError::NoDevice)?
                 } else {
-                    sk.net.loopback().ok_or(KernelError::NoDevice)?
+                    crate::net::inet6::route::ip6_route_output(
+                        &sk.net,
+                        &crate::net::inet6::route::Flowi6 {
+                            daddr: mc,
+                            ..crate::net::inet6::route::Flowi6::default()
+                        },
+                    )
+                    .map(|rt| rt.dev)
+                    .ok()
+                    .or_else(|| sk.net.loopback())
+                    .ok_or(KernelError::NoDevice)?
                 };
                 let ifidx = dev.ifindex();
-                let mut gs = self.mc_groups.lock();
                 if opt == IPV6_ADD_MEMBERSHIP {
+                    // Join on Inet6Dev BEFORE inserting into mc_groups so a
+                    // concurrent DROP_MEMBERSHIP / release_mc can never call
+                    // mc_leave before mc_join.
+                    dev.in6_dev().mc_join(mc);
+                    let mut gs = self.mc_groups.lock();
                     if gs.contains(&(mc, ifidx)) {
+                        drop(gs);
+                        dev.in6_dev().mc_leave(mc);
                         return Err(KernelError::AddressInUse);
                     }
                     let ok =
@@ -502,12 +518,13 @@ impl Inet6 {
                                 false
                             }
                         });
+                    drop(gs);
                     if !ok {
+                        dev.in6_dev().mc_leave(mc);
                         return Err(KernelError::OutOfMemory);
                     }
-                    drop(gs);
-                    dev.in6_dev().mc_join(mc);
                 } else {
+                    let mut gs = self.mc_groups.lock();
                     let Some(pos) = gs.iter().position(|x| *x == (mc, ifidx)) else {
                         return Err(KernelError::AddressNotAvailable);
                     };

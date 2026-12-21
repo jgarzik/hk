@@ -11,7 +11,7 @@ use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRBAND, POLLWRNORM};
 use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::af_inet6::{
-    IPPROTO_ICMPV6, Inet6, RxInfo6, SOL_IPV6, emit_rx_cmsg6, encode_sin6, parse_sin6,
+    IPPROTO_ICMPV6, Inet6, RxInfo6, SOL_IPV6, emit_rx_cmsg6, encode_sin6, ip6f, parse_sin6,
     parse_sin6_or_unspec, parse_tx_cmsg6,
 };
 use crate::net::csum::{csum, finish};
@@ -148,6 +148,33 @@ impl ProtoOps for Ping6Sock {
 
     fn bind(&self, addr: &[u8]) -> Result<(), KernelError> {
         let sa = parse_sin6(addr)?;
+        let scope = if sa.addr.needs_scope_id() {
+            if sa.scope_id == 0 {
+                return Err(KernelError::InvalidArgument);
+            }
+            if self.sk.net.dev_get_by_index(sa.scope_id).is_none() {
+                return Err(KernelError::NoDevice);
+            }
+            sa.scope_id
+        } else {
+            0
+        };
+        if !sa.addr.is_unspecified()
+            && !self.inet6.flag(ip6f::FREEBIND)
+            && !self.inet6.flag(ip6f::TRANSPARENT)
+        {
+            let dev = (scope != 0)
+                .then(|| self.sk.net.dev_get_by_index(scope))
+                .flatten();
+            if !crate::net::inet6::ifaddr::ipv6_chk_addr(
+                &self.sk.net,
+                sa.addr,
+                dev.as_deref(),
+                false,
+            ) {
+                return Err(KernelError::AddressNotAvailable);
+            }
+        }
         let mut st = self.state.lock();
         if st.bound {
             return Err(KernelError::InvalidArgument);
@@ -158,7 +185,7 @@ impl ProtoOps for Ping6Sock {
             PING6_ID.fetch_add(1, Ordering::Relaxed).max(1)
         };
         st.laddr = sa.addr;
-        st.lscope = sa.scope_id;
+        st.lscope = scope;
         st.ident = id;
         st.bound = true;
         drop(st);
@@ -264,6 +291,23 @@ impl ProtoOps for Ping6Sock {
             .pktinfo_ifindex
             .or((dscope != 0).then_some(dscope))
             .unwrap_or_else(|| self.sk.bound_dev_if());
+        if let Some(src_req) = tx_cmsg.pktinfo_addr
+            && !src_req.is_unspecified()
+            && !self.inet6.flag(ip6f::FREEBIND)
+            && !self.inet6.flag(ip6f::TRANSPARENT)
+        {
+            let dev = (oif != 0)
+                .then(|| self.sk.net.dev_get_by_index(oif))
+                .flatten();
+            if !crate::net::inet6::ifaddr::ipv6_chk_addr(
+                &self.sk.net,
+                src_req,
+                dev.as_deref(),
+                false,
+            ) {
+                return Err(KernelError::InvalidArgument);
+            }
+        }
         let rt = ip6_route_output(
             &self.sk.net,
             &Flowi6 {
@@ -307,13 +351,22 @@ impl ProtoOps for Ping6Sock {
             let pkt = {
                 let mut q = self.rxq.lock();
                 if peek {
-                    crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
-                        q.front().and_then(|p| {
-                            let mut data = crate::util::kmem::try_vec(p.data.len(), 0u8).ok()?;
-                            data.copy_from_slice(&p.data);
-                            Some(Ping6Pkt { data, info: p.info })
-                        })
-                    })
+                    if let Some(p) = q.front() {
+                        let copy = crate::util::kalloc::with_gfp(
+                            crate::mm::page_alloc::Gfp::ATOMIC,
+                            || {
+                                let mut data = crate::util::kmem::try_vec(p.data.len(), 0u8)?;
+                                data.copy_from_slice(&p.data);
+                                Ok::<Ping6Pkt, KernelError>(Ping6Pkt { data, info: p.info })
+                            },
+                        );
+                        match copy {
+                            Ok(pk) => Some(pk),
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        None
+                    }
                 } else {
                     let p = q.pop_front();
                     if let Some(ref pk) = p {

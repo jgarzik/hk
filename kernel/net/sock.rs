@@ -872,6 +872,9 @@ impl Sock {
                 crate::io::fasync::POLL_PRI,
             );
         }
+        if let Some(p) = self.wake_peer.get().and_then(Weak::upgrade) {
+            p.sk().send_sigurg();
+        }
     }
 
     /// Poll found the socket unwritable: the next `write_space` raises
