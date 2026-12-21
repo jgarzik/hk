@@ -106,6 +106,7 @@ impl TcpSock {
                 raw: None,
                 tcp: Some(self),
             }),
+            ..InetDiagEntry::default()
         }
     }
 }

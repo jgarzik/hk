@@ -793,6 +793,7 @@ impl Drop for Neighbour {
 /// neigh->lock)
 #[derive(Clone, Copy)]
 pub struct NeighInfo {
+    pub family: u8,
     pub key: Key,
     pub ifindex: u32,
     /// RTN_* of the key
@@ -1857,6 +1858,7 @@ impl Neighbour {
     fn info_locked(&self, i: &Inner, now: u64) -> NeighInfo {
         let s = &i.st;
         NeighInfo {
+            family: self.tbl.ops.family,
             key: self.key,
             ifindex: self.dev.ifindex(),
             ty: self.ty,

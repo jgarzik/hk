@@ -213,3 +213,94 @@ pub fn accept_ra(dev: &NetDevice) -> bool {
 pub fn autoconf(dev: &NetDevice) -> bool {
     dev.in6_dev().cnf.get(ci::AUTOCONF) != 0
 }
+
+use crate::net::sysctl::{DevCtl, DevDir, Target};
+use crate::util::error::KernelError;
+use alloc::vec;
+use alloc::vec::Vec;
+
+fn show(net: &NetNamespace, target: &Target, idx: usize) -> Vec<i64> {
+    let v = match target {
+        Target::All => net.devconf6_all.get(idx),
+        Target::Default => net.devconf6_dflt.get(idx),
+        Target::Dev(d) => d.in6_dev().cnf.get(idx),
+    };
+    vec![i64::from(v)]
+}
+
+fn store(net: &NetNamespace, target: &Target, idx: usize, v: &[i64]) -> Result<(), KernelError> {
+    let val = i32::try_from(v[0]).map_err(|_| KernelError::Range)?;
+    match target {
+        Target::All => {
+            net.devconf6_all.set(idx, val);
+            let g = crate::sync::rcu::read_lock();
+            for d in net.devices_rcu(&g) {
+                d.in6_dev().cnf.set(idx, val);
+            }
+        }
+        Target::Default => net.devconf6_dflt.set(idx, val),
+        Target::Dev(d) => d.in6_dev().cnf.set(idx, val),
+    }
+    Ok(())
+}
+
+fn fixed(_: &NetNamespace) -> &'static [(&'static str, bool)] {
+    &[("all", true), ("default", false)]
+}
+
+macro_rules! rw6 {
+    ($name:literal, $idx:expr) => {
+        DevCtl {
+            name: $name,
+            mode: 0o644,
+            default_only: false,
+            show: |n, t| show(n, t, $idx),
+            store: |n, t, v| store(n, t, $idx, v),
+        }
+    };
+}
+
+/// `/proc/sys/net/ipv6/conf/{all,default,<dev>}` (Linux `addrconf_sysctl`).
+pub static CONF6_DIR: DevDir = DevDir {
+    path: "net/ipv6/conf",
+    fixed,
+    ctls: &[
+        rw6!("forwarding", ci::FORWARDING),
+        rw6!("hop_limit", ci::HOPLIMIT),
+        rw6!("mtu", ci::MTU6),
+        rw6!("accept_ra", ci::ACCEPT_RA),
+        rw6!("accept_redirects", ci::ACCEPT_REDIRECTS),
+        rw6!("autoconf", ci::AUTOCONF),
+        rw6!("dad_transmits", ci::DAD_TRANSMITS),
+        rw6!("router_solicitations", ci::RTR_SOLICITS),
+        rw6!("router_solicitation_interval", ci::RTR_SOLICIT_INTERVAL),
+        rw6!("router_solicitation_delay", ci::RTR_SOLICIT_DELAY),
+        rw6!("use_tempaddr", ci::USE_TEMPADDR),
+        rw6!("temp_valid_lft", ci::TEMP_VALID_LFT),
+        rw6!("temp_prefered_lft", ci::TEMP_PREFERED_LFT),
+        rw6!("max_addresses", ci::MAX_ADDRESSES),
+        rw6!("accept_ra_defrtr", ci::ACCEPT_RA_DEFRTR),
+        rw6!("accept_ra_pinfo", ci::ACCEPT_RA_PINFO),
+        rw6!("accept_ra_rtr_pref", ci::ACCEPT_RA_RTR_PREF),
+        rw6!("proxy_ndp", ci::PROXY_NDP),
+        rw6!("optimistic_dad", ci::OPTIMISTIC_DAD),
+        rw6!("accept_source_route", ci::ACCEPT_SOURCE_ROUTE),
+        rw6!("disable_ipv6", ci::DISABLE_IPV6),
+        rw6!("accept_dad", ci::ACCEPT_DAD),
+        rw6!("suppress_frag_ndisc", ci::SUPPRESS_FRAG_NDISC),
+        rw6!("accept_ra_from_local", ci::ACCEPT_RA_FROM_LOCAL),
+        rw6!("accept_ra_mtu", ci::ACCEPT_RA_MTU),
+        rw6!("use_oif_addrs_only", ci::USE_OIF_ADDRS_ONLY),
+        rw6!("accept_ra_min_hop_limit", ci::ACCEPT_RA_MIN_HOP_LIMIT),
+        rw6!(
+            "ignore_routes_with_linkdown",
+            ci::IGNORE_ROUTES_WITH_LINKDOWN
+        ),
+        rw6!("keep_addr_on_down", ci::KEEP_ADDR_ON_DOWN),
+        rw6!("enhanced_dad", ci::ENHANCED_DAD),
+        rw6!("addr_gen_mode", ci::ADDR_GEN_MODE),
+        rw6!("ra_defrtr_metric", ci::RA_DEFRTR_METRIC),
+        rw6!("ndisc_evict_nocarrier", ci::NDISC_EVICT_NOCARRIER),
+        rw6!("accept_untracked_na", ci::ACCEPT_UNTRACKED_NA),
+    ],
+};

@@ -206,14 +206,15 @@ impl Fib6Rule {
             && self.target == o.target
     }
 
-    /// Serialize this rule as a `struct fib_rule_hdr` + attributes.
-    pub fn fill_nlmsg(
+    /// Serialize this rule into `nb` without heap allocation (RCU-safe).
+    pub fn fill_into(
         &self,
+        nb: &mut NlBuf<'_>,
         msg_type: u16,
+        nlflags: u16,
         seq: u32,
         portid: u32,
-        nlflags: u16,
-    ) -> Result<Vec<u8>, KernelError> {
+    ) -> Result<(), KernelError> {
         let mut h = [0u8; 12];
         h[0] = AF_INET6;
         h[1] = self.dst_len;
@@ -234,56 +235,79 @@ impl Fib6Rule {
         }
         h[8..12].copy_from_slice(&flags.to_ne_bytes());
 
+        let m = nb.msg_put(msg_type, nlflags, seq, portid, &h)?;
+        let res = (|| -> Result<(), KernelError> {
+            nb.put_u32(FRA_TABLE, self.table)?;
+            nb.put_u32(FRA_PRIORITY, self.pref)?;
+            if self.dst_len != 0 {
+                nb.put(FRA_DST, &self.dst.octets())?;
+            }
+            if self.src_len != 0 {
+                nb.put(FRA_SRC, &self.src.octets())?;
+            }
+            if self.iifname[0] != 0 {
+                nb.put_str(FRA_IIFNAME, name_str(&self.iifname))?;
+            }
+            if self.oifname[0] != 0 {
+                nb.put_str(FRA_OIFNAME, name_str(&self.oifname))?;
+            }
+            if self.mark != 0 || self.mark_mask != 0 {
+                nb.put_u32(FRA_FWMARK, self.mark)?;
+                if self.mark_mask != 0 && self.mark_mask != u32::MAX {
+                    nb.put_u32(FRA_FWMASK, self.mark_mask)?;
+                }
+            }
+            if self.suppress_prefixlen != -1 {
+                nb.put_u32(FRA_SUPPRESS_PREFIXLEN, self.suppress_prefixlen as u32)?;
+            }
+            if self.suppress_ifgroup != -1 {
+                nb.put_u32(FRA_SUPPRESS_IFGROUP, self.suppress_ifgroup as u32)?;
+            }
+            if self.action == FR_ACT_GOTO {
+                nb.put_u32(FRA_GOTO, self.target)?;
+            }
+            if self.proto != 0 {
+                nb.put(FRA_PROTOCOL, &[self.proto])?;
+            }
+            if self.ip_proto != 0 {
+                nb.put(FRA_IP_PROTO, &[self.ip_proto])?;
+            }
+            if self.uid_range != UID_UNSET {
+                let mut u = [0u8; 8];
+                u[0..4].copy_from_slice(&self.uid_range.0.to_ne_bytes());
+                u[4..8].copy_from_slice(&self.uid_range.1.to_ne_bytes());
+                nb.put(FRA_UID_RANGE, &u)?;
+            }
+            if self.flowlabel_mask != 0 {
+                nb.put_u32(FRA_FLOWLABEL, self.flowlabel.to_be())?;
+                nb.put_u32(FRA_FLOWLABEL_MASK, self.flowlabel_mask.to_be())?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                nb.msg_end(m);
+                Ok(())
+            }
+            Err(e) => {
+                nb.msg_cancel(m);
+                Err(e)
+            }
+        }
+    }
+
+    /// Serialize this rule as a `struct fib_rule_hdr` + attributes.
+    pub fn fill_nlmsg(
+        &self,
+        msg_type: u16,
+        seq: u32,
+        portid: u32,
+        nlflags: u16,
+    ) -> Result<Vec<u8>, KernelError> {
         let cap = msg_size(12) + 8 * attr_size(16);
         let mut buf = nlmsg_new(cap)?;
         let mut nb = NlBuf::new(&mut buf, cap);
-        let m = nb.msg_put(msg_type, nlflags, seq, portid, &h)?;
-        nb.put_u32(FRA_TABLE, self.table)?;
-        nb.put_u32(FRA_PRIORITY, self.pref)?;
-        if self.dst_len != 0 {
-            nb.put(FRA_DST, &self.dst.octets())?;
-        }
-        if self.src_len != 0 {
-            nb.put(FRA_SRC, &self.src.octets())?;
-        }
-        if self.iifname[0] != 0 {
-            nb.put_str(FRA_IIFNAME, name_str(&self.iifname))?;
-        }
-        if self.oifname[0] != 0 {
-            nb.put_str(FRA_OIFNAME, name_str(&self.oifname))?;
-        }
-        if self.mark != 0 || self.mark_mask != 0 {
-            nb.put_u32(FRA_FWMARK, self.mark)?;
-            if self.mark_mask != 0 && self.mark_mask != u32::MAX {
-                nb.put_u32(FRA_FWMASK, self.mark_mask)?;
-            }
-        }
-        if self.suppress_prefixlen != -1 {
-            nb.put_u32(FRA_SUPPRESS_PREFIXLEN, self.suppress_prefixlen as u32)?;
-        }
-        if self.suppress_ifgroup != -1 {
-            nb.put_u32(FRA_SUPPRESS_IFGROUP, self.suppress_ifgroup as u32)?;
-        }
-        if self.action == FR_ACT_GOTO {
-            nb.put_u32(FRA_GOTO, self.target)?;
-        }
-        if self.proto != 0 {
-            nb.put(FRA_PROTOCOL, &[self.proto])?;
-        }
-        if self.ip_proto != 0 {
-            nb.put(FRA_IP_PROTO, &[self.ip_proto])?;
-        }
-        if self.uid_range != UID_UNSET {
-            let mut u = [0u8; 8];
-            u[0..4].copy_from_slice(&self.uid_range.0.to_ne_bytes());
-            u[4..8].copy_from_slice(&self.uid_range.1.to_ne_bytes());
-            nb.put(FRA_UID_RANGE, &u)?;
-        }
-        if self.flowlabel_mask != 0 {
-            nb.put_u32(FRA_FLOWLABEL, self.flowlabel.to_be())?;
-            nb.put_u32(FRA_FLOWLABEL_MASK, self.flowlabel_mask.to_be())?;
-        }
-        nb.msg_end(m);
+        self.fill_into(&mut nb, msg_type, nlflags, seq, portid)?;
         Ok(buf)
     }
 }

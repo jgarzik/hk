@@ -1095,7 +1095,7 @@ pub fn dump_req(
         }
     }
     match p.first() {
-        Some(0) | None => Ok(()),
+        Some(0) | Some(10) | None => Ok(()),
         Some(&f) if rules_of(net, f).is_some() => Ok(()),
         Some(_) => Err((KernelError::AddressFamilyNotSupported, None)),
     }

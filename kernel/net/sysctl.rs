@@ -523,9 +523,10 @@ impl CtlGrab {
     }
 }
 
-/// The per-device directories (Linux devinet's and neigh's tables)
+/// The per-device directories (Linux devinet's, addrconf's, and neigh's tables)
 pub static DEV_DIRS: &[&DevDir] = &[
     &crate::net::inet::devconf::CONF_DIR,
+    &crate::net::inet6::devconf::CONF6_DIR,
     &crate::net::neigh_sysctl::NEIGH_DIR,
 ];
 
@@ -1346,6 +1347,63 @@ pub static CTLS: &[NetCtl] = &[
         show: |n| get_i32(n, |s| &s.unix_max_dgram_qlen),
         store: |n, v| set_int(n, |s| &s.unix_max_dgram_qlen, v, 0, INT_MAX),
         text: None,
+    },
+    NetCtl {
+        path: "net/ipv6/bindv6only",
+        mode: 0o644,
+        global: false,
+        show: |n| get_u8(n, |s| &s.ipv6_bindv6only),
+        store: |n, v| set_bool(n, |s| &s.ipv6_bindv6only, v),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv6/ip6frag_high_thresh",
+        mode: 0o644,
+        global: false,
+        show: |n| vec![n.frags6.high_thresh.load(Ordering::Relaxed) as i64],
+        store: |n, v| {
+            range(v[0], 0, i64::MAX)?;
+            n.frags6.high_thresh.store(v[0] as usize, Ordering::Relaxed);
+            Ok(())
+        },
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv6/ip6frag_low_thresh",
+        mode: 0o644,
+        global: false,
+        show: |n| vec![n.frags6.low_thresh.load(Ordering::Relaxed) as i64],
+        store: |n, v| {
+            range(v[0], 0, i64::MAX)?;
+            n.frags6.low_thresh.store(v[0] as usize, Ordering::Relaxed);
+            Ok(())
+        },
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv6/ip6frag_time",
+        mode: 0o644,
+        global: false,
+        show: |n| vec![(n.frags6.timeout_ms.load(Ordering::Relaxed) / 1000) as i64],
+        store: |n, v| {
+            range(v[0], 1, INT_MAX)?;
+            n.frags6
+                .timeout_ms
+                .store((v[0] as usize).saturating_mul(1000), Ordering::Relaxed);
+            Ok(())
+        },
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv6/route/flush",
+        mode: 0o200,
+        global: false,
+        show: no_ints,
+        store: ro,
+        text: Some(NetText {
+            show: |_| String::new(),
+            store: crate::net::inet::route::rtcache_flush,
+        }),
     },
 ];
 

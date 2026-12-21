@@ -128,7 +128,7 @@ pub(crate) struct FullSock<'a> {
     pub tcp: Option<&'a crate::net::tcp::TcpSock>,
 }
 
-/// One AF_INET socket as a walk finds it
+/// One AF_INET/AF_INET6 socket as a walk finds it
 #[derive(Default)]
 pub(crate) struct InetDiagEntry<'a> {
     pub state: u8,
@@ -138,6 +138,10 @@ pub(crate) struct InetDiagEntry<'a> {
     pub dport: u16,
     pub saddr: Ipv4Addr,
     pub daddr: Ipv4Addr,
+    pub saddr6: Option<crate::net::Ipv6Addr>,
+    pub daddr6: Option<crate::net::Ipv6Addr>,
+    pub uid6: u32,
+    pub ino6: u64,
     pub bound_if: u32,
     pub mark: u32,
     /// ms until the timer ends
@@ -150,7 +154,7 @@ pub(crate) struct InetDiagEntry<'a> {
 impl InetDiagEntry<'_> {
     fn ino(&self) -> u64 {
         let f = self.full.as_ref();
-        f.map_or(0, |f| f.sk.ino.load(Ordering::Relaxed))
+        f.map_or(self.ino6, |f| f.sk.ino.load(Ordering::Relaxed))
     }
 }
 
@@ -266,6 +270,9 @@ impl InetReq {
         pos: &mut Pos,
         emit: &mut dyn FnMut(&InetDiagEntry<'_>) -> bool,
     ) -> Result<(), KernelError> {
+        if self.family == AF_INET6 {
+            return self.walk6(net, pos, emit);
+        }
         let walk: Walk = match self.protocol {
             IPPROTO_TCP => crate::net::tcp::diag::walk,
             IPPROTO_UDP => crate::net::udp::walk_diag,
@@ -274,6 +281,82 @@ impl InetReq {
         };
         if self.family == AF_INET {
             walk(net, pos, &self.want, emit);
+        }
+        Ok(())
+    }
+
+    fn walk6(
+        &self,
+        net: &NetNamespace,
+        pos: &mut Pos,
+        emit: &mut dyn FnMut(&InetDiagEntry<'_>) -> bool,
+    ) -> Result<(), KernelError> {
+        let skip = pos.slot;
+        match self.protocol {
+            IPPROTO_TCP => {
+                let rows = crate::net::tcp6::snapshot_diag(net);
+                for (i, r) in rows.iter().enumerate().skip(skip) {
+                    let e = InetDiagEntry {
+                        state: r.state,
+                        sport: r.lport,
+                        dport: r.rport,
+                        saddr6: Some(r.laddr),
+                        daddr6: Some(r.raddr),
+                        uid6: r.uid,
+                        ino6: r.ino,
+                        rqueue: r.rxq as u32,
+                        wqueue: r.txq as u32,
+                        ..Default::default()
+                    };
+                    if self.want.matches(&e) && !emit(&e) {
+                        pos.slot = i;
+                        return Ok(());
+                    }
+                    pos.slot = i + 1;
+                }
+            }
+            IPPROTO_UDP => {
+                let rows = crate::net::udp6::snapshot_diag(net);
+                for (i, r) in rows.iter().enumerate().skip(skip) {
+                    let e = InetDiagEntry {
+                        state: if r.connected { 1 } else { 7 },
+                        sport: r.lport,
+                        dport: r.rport,
+                        saddr6: Some(r.laddr),
+                        daddr6: Some(r.raddr),
+                        uid6: r.uid,
+                        ino6: r.ino,
+                        rqueue: r.rxq_bytes as u32,
+                        ..Default::default()
+                    };
+                    if self.want.matches(&e) && !emit(&e) {
+                        pos.slot = i;
+                        return Ok(());
+                    }
+                    pos.slot = i + 1;
+                }
+            }
+            IPPROTO_RAW => {
+                let rows = crate::net::raw6::snapshot_diag(net);
+                for (i, r) in rows.iter().enumerate().skip(skip) {
+                    let e = InetDiagEntry {
+                        state: 7,
+                        sport: u16::from(r.proto),
+                        saddr6: Some(r.laddr),
+                        daddr6: Some(r.raddr),
+                        uid6: r.uid,
+                        ino6: r.ino,
+                        rqueue: r.rxq_bytes as u32,
+                        ..Default::default()
+                    };
+                    if self.want.matches(&e) && !emit(&e) {
+                        pos.slot = i;
+                        return Ok(());
+                    }
+                    pos.slot = i + 1;
+                }
+            }
+            _ => return Err(KernelError::NotFound),
         }
         Ok(())
     }
@@ -347,11 +430,23 @@ impl InetReq {
         id.sport = e.sport.to_be_bytes();
         id.dport = e.dport.to_be_bytes();
         id.src[0] = e.saddr.to_be_bytes();
-        id.dst[0] = e.daddr.to_be_bytes();
+        let family = if let (Some(s6), Some(d6)) = (e.saddr6, e.daddr6) {
+            let sb = s6.octets();
+            let db = d6.octets();
+            for i in 0..4 {
+                id.src[i].copy_from_slice(&sb[4 * i..4 * i + 4]);
+                id.dst[i].copy_from_slice(&db[4 * i..4 * i + 4]);
+            }
+            AF_INET6
+        } else {
+            id.src[0] = e.saddr.to_be_bytes();
+            id.dst[0] = e.daddr.to_be_bytes();
+            AF_INET
+        };
         id.idiag_if = e.bound_if;
         id.cookie = cookie(e.ino());
         let hdr = Msg {
-            family: AF_INET,
+            family,
             state: e.state,
             timer: e.timer,
             retrans: e.retrans,
@@ -359,7 +454,7 @@ impl InetReq {
             expires: e.expires,
             rqueue: e.rqueue,
             wqueue: e.wqueue,
-            uid: e.full.as_ref().map_or(0, |f| f.sk.cred.fsuid),
+            uid: e.full.as_ref().map_or(e.uid6, |f| f.sk.cred.fsuid),
             inode: e.ino() as u32,
         };
         r.put(nb, hdr.as_bytes(), |nb| {

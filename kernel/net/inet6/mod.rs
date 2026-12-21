@@ -5,4 +5,6 @@ pub mod fib;
 pub mod fib_rules;
 pub mod frag;
 pub mod ifaddr;
+pub mod proc;
 pub mod route;
+pub mod rtnetlink;
