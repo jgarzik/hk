@@ -583,24 +583,6 @@ impl ExportOps for ModuleFs {
 // ============================================================================
 
 impl SuperOps for ModuleFs {
-    fn alloc_inode(
-        &self,
-        sb: &Arc<SuperBlock>,
-        mode: InodeMode,
-        i_op: &'static dyn InodeOps,
-    ) -> Result<InodeRef, KernelError> {
-        Inode::alloc(Inode::new(
-            sb.alloc_ino(),
-            mode,
-            0,
-            0,
-            0,
-            Timespec::ZERO,
-            Some(sb),
-            i_op,
-        ))
-    }
-
     fn write_inode(&self, inode: &Inode, wbc: &WritebackControl) -> Result<(), KernelError> {
         let Some(f) = self.ops.write_inode else {
             return Ok(());

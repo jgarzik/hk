@@ -51,15 +51,6 @@ struct PseudoSuperOps {
 }
 
 impl SuperOps for PseudoSuperOps {
-    fn alloc_inode(
-        &self,
-        _sb: &Arc<SuperBlock>,
-        _mode: InodeMode,
-        _i_op: &'static dyn super::inode::InodeOps,
-    ) -> Result<InodeRef, KernelError> {
-        Err(KernelError::NotPermitted)
-    }
-
     fn show_path(&self, root: &super::Dentry) -> Option<alloc::vec::Vec<u8>> {
         self.show_path.and_then(|f| f(root))
     }

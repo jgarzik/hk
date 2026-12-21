@@ -36,15 +36,6 @@ pub const NULL_FS_MAGIC: u64 = 0x4E55_4C4C;
 struct NullfsSuperOps;
 
 impl SuperOps for NullfsSuperOps {
-    fn alloc_inode(
-        &self,
-        _sb: &Arc<SuperBlock>,
-        _mode: InodeMode,
-        _i_op: &'static dyn InodeOps,
-    ) -> Result<InodeRef, KernelError> {
-        Err(KernelError::NotPermitted)
-    }
-
     /// Linux simple_statfs
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
         Ok({

@@ -344,15 +344,6 @@ impl SuperOps for DevptsSuperOps {
         true
     }
 
-    fn alloc_inode(
-        &self,
-        _sb: &Arc<SuperBlock>,
-        _mode: InodeMode,
-        _i_op: &'static dyn InodeOps,
-    ) -> Result<InodeRef, KernelError> {
-        Err(KernelError::OperationNotSupported)
-    }
-
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
         Ok(StatFs {
             f_type: DEVPTS_SUPER_MAGIC,

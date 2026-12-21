@@ -11,7 +11,6 @@ use spin::Once;
 
 use crate::fs::KernelError;
 use crate::fs::dentry::Dentry;
-use crate::fs::inode::{InodeMode, InodeOps, InodeRef};
 use crate::fs::kernfs::{self, KNode};
 use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, fs_flags};
 use crate::util::kalloc::try_arc;
@@ -39,15 +38,6 @@ pub fn top_dir(name: &[u8]) -> Arc<KNode> {
 struct SysfsSops;
 
 impl SuperOps for SysfsSops {
-    fn alloc_inode(
-        &self,
-        _sb: &Arc<SuperBlock>,
-        _mode: InodeMode,
-        _i_op: &'static dyn InodeOps,
-    ) -> Result<InodeRef, KernelError> {
-        Err(KernelError::OperationNotSupported)
-    }
-
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
         Ok({
             StatFs {

@@ -432,15 +432,6 @@ pub fn check_opts(data: &[u8]) -> Result<(), KernelError> {
 pub struct TmpfsSuperOps;
 
 impl SuperOps for TmpfsSuperOps {
-    fn alloc_inode(
-        &self,
-        sb: &Arc<SuperBlock>,
-        mode: crate::fs::inode::InodeMode,
-        i_op: &'static dyn crate::fs::inode::InodeOps,
-    ) -> Result<crate::fs::inode::InodeRef, KernelError> {
-        super::RAMFS_SUPER_OPS.alloc_inode(sb, mode, i_op)
-    }
-
     fn statfs(&self, sb: &SuperBlock) -> Result<StatFs, KernelError> {
         Ok(with(sb, ShmemSb::statfs).unwrap_or_default())
     }

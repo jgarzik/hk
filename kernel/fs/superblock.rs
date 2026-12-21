@@ -16,22 +16,11 @@ use crate::sync;
 
 use super::KernelError;
 use super::dentry::DentryRef;
-use super::inode::{Inode, InodeId, InodeMode, InodeOps, InodeRef};
+use super::inode::{Inode, InodeId};
 use crate::util::kalloc::try_arc;
 
 /// Superblock operations trait - filesystem-specific behavior
 pub trait SuperOps: Send + Sync {
-    /// Allocate a new inode
-    fn alloc_inode(
-        &self,
-        sb: &Arc<SuperBlock>,
-        mode: InodeMode,
-        i_op: &'static dyn InodeOps,
-    ) -> Result<InodeRef, KernelError>;
-
-    /// Called when inode is no longer referenced
-    fn drop_inode(&self, _inode: &Inode) {}
-
     /// Write a dirty inode's metadata (Linux ->write_inode): called by
     /// writeback, fsync and the write-back before an eviction, after
     /// its pages, for an inode marked dirty other than by its pages;
@@ -1571,16 +1560,7 @@ impl FsInfo {
 /// Null superblock ops - minimal implementation
 pub struct NullSuperOps;
 
-impl SuperOps for NullSuperOps {
-    fn alloc_inode(
-        &self,
-        _sb: &Arc<SuperBlock>,
-        _mode: InodeMode,
-        _i_op: &'static dyn InodeOps,
-    ) -> Result<InodeRef, KernelError> {
-        Err(KernelError::OperationNotSupported)
-    }
-}
+impl SuperOps for NullSuperOps {}
 
 /// Static null superblock ops
 pub static NULL_SUPER_OPS: NullSuperOps = NullSuperOps;

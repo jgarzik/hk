@@ -149,11 +149,6 @@ pub fn sleep_push(_id: usize, _class: Class, _subclass: u8, _at: Loc) {}
 #[inline(always)]
 pub fn sleep_release(_id: usize) {}
 
-/// Sleeping is about to be possible here (no-op without `lockdep`)
-#[cfg(not(feature = "lockdep"))]
-#[inline(always)]
-pub fn might_sleep() {}
-
 /// `local_irq_save` at `at` turned interrupts off / a restore turned
 /// them back on (no-ops without `lockdep`)
 #[cfg(not(feature = "lockdep"))]

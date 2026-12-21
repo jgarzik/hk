@@ -1,5 +1,6 @@
 use super::*;
 use crate::fs::dentry::Dentry;
+use crate::fs::inode::{InodeMode, InodeOps, InodeRef};
 use core::sync::atomic::AtomicUsize;
 
 /// Evictions of `T1`'s inodes
@@ -206,15 +207,6 @@ impl Drop for T5Data {
 struct T5Ops;
 
 impl SuperOps for T5Ops {
-    fn alloc_inode(
-        &self,
-        _sb: &Arc<SuperBlock>,
-        _mode: InodeMode,
-        _i_op: &'static dyn InodeOps,
-    ) -> Result<InodeRef, KernelError> {
-        Err(KernelError::OperationNotSupported)
-    }
-
     fn put_super(&self, sb: &SuperBlock) {
         sb.kill_fs_info_rcu();
     }

@@ -781,28 +781,6 @@ impl SuperOps for CgroupfsSuperOps {
             }
         })
     }
-
-    fn alloc_inode(
-        &self,
-        sb: &Arc<SuperBlock>,
-        mode: InodeMode,
-        i_op: &'static dyn InodeOps,
-    ) -> Result<InodeRef, KernelError> {
-        let inode = Inode::alloc(Inode::new(
-            sb.alloc_ino(),
-            mode,
-            0,
-            0,
-            0,
-            current_time(),
-            Some(sb),
-            i_op,
-        ))?;
-        inode.set_private(try_arc(CgroupfsInodeData::Directory {
-            cgroup: Weak::new(),
-        })?);
-        Ok(inode)
-    }
 }
 
 /// Static cgroupfs super ops

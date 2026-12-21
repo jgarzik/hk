@@ -1240,15 +1240,6 @@ impl SuperOps for RamfsSuperOps {
             }
         })
     }
-
-    fn alloc_inode(
-        &self,
-        sb: &Arc<SuperBlock>,
-        mode: InodeMode,
-        _i_op: &'static dyn InodeOps,
-    ) -> Result<InodeRef, KernelError> {
-        new_inode(sb, Kind::of(mode), mode, 0, 0, current_time())
-    }
 }
 
 /// Static ramfs super ops
@@ -1330,21 +1321,6 @@ enum Kind {
     Symlink(FileName),
     /// A device, FIFO or socket node
     Dev(DevId),
-}
-
-impl Kind {
-    /// The kind of an inode of `mode` (no symlink target yet)
-    fn of(mode: InodeMode) -> Self {
-        if mode.is_dir() {
-            Self::Dir
-        } else if mode.is_symlink() {
-            Self::Symlink(FileName::default())
-        } else if mode.is_file() {
-            Self::File
-        } else {
-            Self::Dev(DevId::null())
-        }
-    }
 }
 
 /// A new inode of `sb` (Linux ramfs_get_inode, shmem_get_inode): on

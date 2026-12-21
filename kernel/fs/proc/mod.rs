@@ -1010,29 +1010,6 @@ impl SuperOps for ProcfsSuperOps {
             }
         })
     }
-
-    fn alloc_inode(
-        &self,
-        sb: &Arc<SuperBlock>,
-        mode: InodeMode,
-        i_op: &'static dyn InodeOps,
-    ) -> Result<InodeRef, KernelError> {
-        let inode = Inode::alloc(Inode::new(
-            sb.alloc_ino(),
-            mode,
-            0, // uid: root owns all procfs entries
-            0, // gid: root group
-            0,
-            current_time(),
-            Some(sb),
-            i_op,
-        ))?;
-
-        // Default to empty directory
-        set_data(&inode, ProcfsInodeData::new_dir()?)?;
-
-        Ok(inode)
-    }
 }
 
 /// The process of a /proc/<pid> or /proc/<pid>/task/<tid> directory
