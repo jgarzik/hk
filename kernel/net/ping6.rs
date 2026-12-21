@@ -188,15 +188,18 @@ impl ProtoOps for Ping6Sock {
     }
 
     fn getname(&self, peer: bool) -> Result<Vec<u8>, KernelError> {
-        let st = self.state.lock();
-        if peer {
-            if !st.connected {
-                return Err(KernelError::NotConnected);
+        let (addr, port, scope) = {
+            let st = self.state.lock();
+            if peer {
+                if !st.connected {
+                    return Err(KernelError::NotConnected);
+                }
+                (st.raddr, 0, st.rscope)
+            } else {
+                (st.laddr, st.ident, st.lscope)
             }
-            Ok(encode_sin6(st.raddr, 0, 0, st.rscope))
-        } else {
-            Ok(encode_sin6(st.laddr, st.ident, 0, st.lscope))
-        }
+        };
+        Ok(encode_sin6(addr, port, 0, scope))
     }
 
     fn poll(&self) -> u16 {

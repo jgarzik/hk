@@ -653,10 +653,10 @@ carry TOS/DSCP, SO_MARK, owner uid, protocol and ports, while TCP
 segments sent without the socket lock's send path (retransmit timers,
 TIME_WAIT, resets) and ICMP replies carry no mark or uid
 (Linux: the connect-time flow, the skb's mark). Rule dumps of
-other families are EAFNOSUPPORT (Linux lists the IPv6 and IPv4/IPv6
-multicast-routing defaults; hk registers no rules for them). Rule
-changes take RTNL (current Linux: RTNL only for the first custom rule,
-ops->lock after). No FIB notifier chain (call_fib_rule_notifiers).
+other families beyond `AF_INET`/`AF_INET6` are EAFNOSUPPORT (Linux also
+registers IPv4/IPv6 multicast-routing rule defaults). Rule changes take
+RTNL (current Linux: RTNL only for the first custom rule, ops->lock
+after). No FIB notifier chain (call_fib_rule_notifiers).
 RTM_NEWLINK/RTM_SETLINK create `dummy` and `veth` links and apply MTU,
 flags, group, alias, broadcast address, txqlen, GSO/GRO limits, rename
 (`IFLA_IFNAME`), netns moves (`IFLA_NET_NS_PID`/`FD`), operational state
@@ -688,7 +688,8 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
   unconnected TCP sockets (TCPF_BOUND_INACTIVE), no cgroup condition or
   INET_DIAG_CGROUP_ID, no TCP-MD5 or ULP information; the delayed ACK
   timer is not told, and the INET_DIAG_SKMEMINFO fields hk does not
-  count are 0. `AF_INET6` returns an empty dump.
+  count are 0. `AF_INET6` dumps support TCP6/UDP6/RAW6 (without bytecode
+  filtering or extended `INET_DIAG_INFO` attributes).
   A dump's filter (INET_DIAG_REQ_BYTECODE, up to 64 KiB) runs on all
   sockets of one hash chain in one RCU section, which nothing
   preempts: many sockets on one UDP port hold a CPU for long (Linux:
@@ -1326,10 +1327,12 @@ systemd degrades around cleanly:
 - **`prctl(PR_SET_MM)` (`task/prctl.rs`)**: `PR_SET_MM` (cmd 35) returns
   `EINVAL`; systemd uses it only to update process titles for worker
   helpers (`(sd-umount)`, `(sd-remount)`, `(sd-sync)`).
-- **`AF_INET6` and `NETLINK_AUDIT` (`net/`)**: `AF_INET6` is unimplemented
-  (systemd-networkd cleanly brings up IPv4 DHCP when `/proc/net/if_inet6`
-  is absent); `NETLINK_AUDIT` returns `EPROTONOSUPPORT` (systemd logs to
-  journald directly).
+- **`NETLINK_AUDIT` (`net/`)**: `NETLINK_AUDIT` returns `EPROTONOSUPPORT`
+  (systemd logs to journald directly).
+- **IPv6 deferred features (`net/inet6/`, `net/ipv6.rs`)**: MLDv2
+  multicast routing (`MRT6`), IPsec/XFRM (`AH`/`ESP`), Mobile IPv6
+  routing/home-address extension headers, and IPv6 nexthop objects
+  (`RTM_NEWNEXTHOP` `AF_INET6`) are not implemented.
 - **`autofs4` idle expiry (`fs/autofs/`)**: `AUTOFS_IOC_EXPIRE_MULTI` and
   `AUTOFS_DEV_IOCTL_EXPIRE` support `AUTOFS_EXP_IMMEDIATE`, while
   time-based idle-timeout expiry returns `EAGAIN` (nothing expired).

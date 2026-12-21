@@ -467,25 +467,28 @@ impl ProtoOps for Udp6Sock {
     }
 
     fn getname(&self, peer: bool) -> Result<Vec<u8>, KernelError> {
-        let st = self.state.lock();
-        if peer {
-            if !st.connected {
-                return Err(KernelError::NotConnected);
+        let (addr, port, scope) = {
+            let st = self.state.lock();
+            if peer {
+                if !st.connected {
+                    return Err(KernelError::NotConnected);
+                }
+                let scope = if st.raddr.needs_scope_id() {
+                    st.rscope
+                } else {
+                    0
+                };
+                (st.raddr, st.rport, scope)
+            } else {
+                let scope = if st.laddr.needs_scope_id() {
+                    st.lscope
+                } else {
+                    0
+                };
+                (st.laddr, st.lport, scope)
             }
-            let scope = if st.raddr.needs_scope_id() {
-                st.rscope
-            } else {
-                0
-            };
-            Ok(encode_sin6(st.raddr, st.rport, 0, scope))
-        } else {
-            let scope = if st.laddr.needs_scope_id() {
-                st.lscope
-            } else {
-                0
-            };
-            Ok(encode_sin6(st.laddr, st.lport, 0, scope))
-        }
+        };
+        Ok(encode_sin6(addr, port, 0, scope))
     }
 
     fn poll(&self) -> u16 {

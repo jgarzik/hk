@@ -91,6 +91,8 @@ pub struct Tcp6DiagRow {
 struct Tcp6Tables {
     listeners: Vec<Weak<Tcp6Sock>>,
     conns: Vec<Weak<Tcp6Sock>>,
+    /// Orphaned sockets finishing graceful FIN/ACK teardown after userspace close().
+    orphans: Vec<Arc<Tcp6Sock>>,
 }
 
 impl Tcp6Tables {
@@ -98,6 +100,7 @@ impl Tcp6Tables {
         Self {
             listeners: Vec::new(),
             conns: Vec::new(),
+            orphans: Vec::new(),
         }
     }
 }
@@ -129,12 +132,35 @@ fn tcp6_add_conn(s: &Arc<Tcp6Sock>) {
     }
 }
 
-fn tcp6_remove(ptr: *const Tcp6Sock) {
+fn tcp6_add_orphan(s: Arc<Tcp6Sock>) {
     let mut t = TCP6_TABLE.lock();
-    t.listeners
-        .retain(|w| w.strong_count() > 0 && w.as_ptr() != ptr);
-    t.conns
-        .retain(|w| w.strong_count() > 0 && w.as_ptr() != ptr);
+    if t.orphans.len() < 256
+        && !t
+            .orphans
+            .iter()
+            .any(|o| core::ptr::eq(Arc::as_ptr(o), Arc::as_ptr(&s)))
+    {
+        crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
+            if t.orphans.try_reserve(1).is_ok() {
+                t.orphans.push(s);
+            }
+        });
+    }
+}
+
+fn tcp6_remove(ptr: *const Tcp6Sock) {
+    let removed = {
+        let mut t = TCP6_TABLE.lock();
+        t.listeners
+            .retain(|w| w.strong_count() > 0 && w.as_ptr() != ptr);
+        t.conns
+            .retain(|w| w.strong_count() > 0 && w.as_ptr() != ptr);
+        t.orphans
+            .iter()
+            .position(|o| core::ptr::eq(Arc::as_ptr(o), ptr))
+            .map(|i| t.orphans.swap_remove(i))
+    };
+    drop(removed);
 }
 
 fn tcp6_find_conn(
@@ -537,7 +563,7 @@ impl Tcp6Sock {
         } else {
             self.arm_timer(due);
         }
-        if out.wake & wake::STATE != 0 {
+        if out.wake & (wake::STATE | wake::FIN) != 0 {
             self.sk.state_change();
         }
         if out.wake & wake::DATA != 0 {
@@ -620,8 +646,10 @@ impl Tcp6Sock {
                 user_mss: 0,
             };
             let req = Request::new(seg, &open, &cfg, &limits);
-            let st = ReqState::default();
-            let synack = req.synack(now as u32, None);
+            let mut st = ReqState::default();
+            let us = crate::time::monotonic_ns() / 1000;
+            let ts = st.stamp(&req, us);
+            let synack = req.synack(ts, None);
 
             {
                 let mut g = self.inner.lock();
@@ -685,7 +713,7 @@ impl Tcp6Sock {
                 return;
             };
 
-            let Ok(child) = create_tcp6_arc() else {
+            let Ok(child) = create_tcp6_arc_in(self.sk.net.clone()) else {
                 return;
             };
             let child_dyn: Arc<dyn ProtoOps> = child.clone();
@@ -707,9 +735,7 @@ impl Tcp6Sock {
                 cg.scope_id = p.scope_id;
                 cg.bound = true;
                 cg.cb.child_open(&p.req, &p.st, open, seg, now);
-                if seg.data_len() > 0 || seg.has(flags::FIN) {
-                    cg.cb.input(seg, skb, now, &mut out);
-                }
+                cg.cb.input(seg, skb, now, &mut out);
                 due = cg.cb.next_timer();
                 cg.timer_due = due;
             }
@@ -771,7 +797,10 @@ impl Tcp6Sock {
 }
 
 fn create_tcp6_arc() -> Result<Arc<Tcp6Sock>, KernelError> {
-    let net = crate::net::current_net_ns();
+    create_tcp6_arc_in(crate::net::current_net_ns())
+}
+
+fn create_tcp6_arc_in(net: crate::ns::NetRef) -> Result<Arc<Tcp6Sock>, KernelError> {
     let sk = Sock::new(net.clone(), AF_INET6, SOCK_STREAM, IPPROTO_TCP);
     let rmem = sk.net.sysctl.tcp_rmem[1].load(Ordering::Relaxed).max(1) as u32;
     let wmem = sk.net.sysctl.tcp_wmem[1].load(Ordering::Relaxed).max(1) as u32;
@@ -779,7 +808,10 @@ fn create_tcp6_arc() -> Result<Arc<Tcp6Sock>, KernelError> {
     let inet6 = Inet6::new(&net);
     let live = try_arc(Live::default())?;
     let cfg = tcp::cfg(&net);
-    let cb = TcpCb::try_new_box(cfg, Arc::clone(&live), Arc::clone(&net.tcp_net))?;
+    let mut cb = TcpCb::try_new_box(cfg, Arc::clone(&live), Arc::clone(&net.tcp_net))?;
+    cb.mib = Some(Arc::clone(&net.mib));
+    cb.opts.ca = net.sysctl.tcp_ca.load(Ordering::Relaxed) as usize;
+    cb.assign_cc(cb.opts.ca);
     net.mib.inuse_add(INUSE_TCP6, true);
 
     let sock = try_arc_cyclic(|me| Tcp6Sock {
@@ -820,28 +852,43 @@ impl ProtoOps for Tcp6Sock {
 
     fn release(&self) {
         self.inet6.release_mc(&self.sk.net);
-        tcp6_remove(core::ptr::from_ref(self));
-        let (v4l, v4c, acceptq, mut out, laddr, lport, raddr, rport, scope_id) = {
+        let (v4l, v4c, acceptq, out, laddr, lport, raddr, rport, scope_id, due, keep_orphan) = {
             let mut g = self.inner.lock();
             let v4l = g.v4_listener.take();
             let v4c = g.v4_conn.take();
             let aq = core::mem::take(&mut g.acceptq);
             g.pending.clear();
             let mut out = Out::default();
-            if g.cb.state != TcpState::Closed && g.cb.state != TcpState::Listen {
+            let keep_orphan = if g.cb.state != TcpState::Closed && g.cb.state != TcpState::Listen {
                 let (linger_on, linger_secs) = self.sk.linger_opt();
                 g.cb.close_start(linger_on && linger_secs == 0, now_ms(), &mut out);
+                !out.done && !out.timewait && g.cb.state != TcpState::Closed
             } else {
                 g.cb.set_closed(&mut out);
-            }
+                false
+            };
+            let due = if keep_orphan { g.cb.next_timer() } else { None };
+            g.timer_due = due;
             (
-                v4l, v4c, aq, out, g.laddr, g.lport, g.raddr, g.rport, g.scope_id,
+                v4l,
+                v4c,
+                aq,
+                out,
+                g.laddr,
+                g.lport,
+                g.raddr,
+                g.rport,
+                g.scope_id,
+                due,
+                keep_orphan,
             )
         };
-        self.arm_timer(None);
-        while let Some(skb) = out.segs.pop_front() {
-            self.transmit_seg(skb, laddr, lport, raddr, rport, scope_id);
+        if keep_orphan && let Some(me) = self.me.upgrade() {
+            tcp6_add_orphan(me);
+        } else {
+            tcp6_remove(core::ptr::from_ref(self));
         }
+        self.apply_out(out, laddr, lport, raddr, rport, scope_id, due);
         if let Some(s) = v4l {
             s.release();
         }
@@ -1152,25 +1199,29 @@ impl ProtoOps for Tcp6Sock {
             let sin4 = s4.getname(peer)?;
             return Ok(sin4_to_sin6(&sin4));
         }
-        let g = self.inner.lock();
-        if peer {
-            if g.cb.state == TcpState::Closed || g.cb.state == TcpState::Listen || g.rport == 0 {
-                return Err(KernelError::NotConnected);
+        let (addr, port, scope) = {
+            let g = self.inner.lock();
+            if peer {
+                if g.cb.state == TcpState::Closed || g.cb.state == TcpState::Listen || g.rport == 0
+                {
+                    return Err(KernelError::NotConnected);
+                }
+                let scope = if g.raddr.needs_scope_id() {
+                    g.scope_id
+                } else {
+                    0
+                };
+                (g.raddr, g.rport, scope)
+            } else {
+                let scope = if g.laddr.needs_scope_id() {
+                    g.scope_id
+                } else {
+                    0
+                };
+                (g.laddr, g.lport, scope)
             }
-            let scope = if g.raddr.needs_scope_id() {
-                g.scope_id
-            } else {
-                0
-            };
-            Ok(encode_sin6(g.raddr, g.rport, 0, scope))
-        } else {
-            let scope = if g.laddr.needs_scope_id() {
-                g.scope_id
-            } else {
-                0
-            };
-            Ok(encode_sin6(g.laddr, g.lport, 0, scope))
-        }
+        };
+        Ok(encode_sin6(addr, port, 0, scope))
     }
 
     fn poll(&self) -> u16 {
@@ -1595,8 +1646,10 @@ impl Tcp6Sock {
                 g.cb.cfg.syn_retries as i32
             })),
             TCP_INFO => {
+                let st = g.cb.state.linux();
+                drop(g);
                 let mut info = alloc::vec![0u8; 104];
-                info[0] = g.cb.state.linux();
+                info[0] = st;
                 Ok(OptOut::Bytes(info))
             }
             _ => Err(KernelError::NoProtocolOption),

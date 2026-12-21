@@ -247,15 +247,18 @@ impl ProtoOps for Raw6Sock {
     }
 
     fn getname(&self, peer: bool) -> Result<Vec<u8>, KernelError> {
-        let st = self.state.lock();
-        if peer {
-            if !st.connected {
-                return Err(KernelError::NotConnected);
+        let (addr, scope) = {
+            let st = self.state.lock();
+            if peer {
+                if !st.connected {
+                    return Err(KernelError::NotConnected);
+                }
+                (st.raddr, st.rscope)
+            } else {
+                (st.laddr, st.lscope)
             }
-            Ok(encode_sin6(st.raddr, 0, 0, st.rscope))
-        } else {
-            Ok(encode_sin6(st.laddr, 0, 0, st.lscope))
-        }
+        };
+        Ok(encode_sin6(addr, 0, 0, scope))
     }
 
     fn poll(&self) -> u16 {

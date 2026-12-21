@@ -386,7 +386,7 @@ impl TcpCb {
 
     /// Linux tcp_assign_congestion_control / the algorithm switch of
     /// tcp_reinit_congestion_control: its private state zeroed
-    pub(super) fn assign_cc(&mut self, i: usize) {
+    pub(crate) fn assign_cc(&mut self, i: usize) {
         if i < ALGOS.len() {
             self.cong.algo = i;
             self.cong.ca = CaPriv::default();

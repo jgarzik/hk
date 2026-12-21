@@ -380,6 +380,8 @@ pub fn sys_recvmmsg(
 pub const SOL_IP: i32 = 0;
 pub const SOL_SOCKET: i32 = 1;
 pub const SOL_UDP: i32 = 17;
+pub const SOL_IPV6: i32 = 41;
+pub const SOL_ICMPV6: i32 = 58;
 pub const SOL_RAW: i32 = 255;
 pub const SOL_PACKET: i32 = 263;
 pub const SOL_NETLINK: i32 = 270;
@@ -466,6 +468,36 @@ opts! {
         IP_FREEBIND = 15;
         IP_TRANSPARENT = 19;
         IP_PROTOCOL = 52;
+    }
+}
+
+// SAFETY: numbers as in Linux include/uapi/linux/in6.h; each value is its bytes
+opts! {
+    unsafe SOL_IPV6 {
+        IPV6_UNICAST_HOPS = 16;
+        IPV6_MULTICAST_IF = 17;
+        IPV6_MULTICAST_HOPS = 18;
+        IPV6_MULTICAST_LOOP = 19;
+        IPV6_ADD_MEMBERSHIP = 20;
+        IPV6_DROP_MEMBERSHIP = 21;
+        IPV6_MTU_DISCOVER = 23;
+        IPV6_MTU = 24;
+        IPV6_RECVERR = 25;
+        IPV6_V6ONLY = 26;
+        IPV6_RECVPKTINFO = 49;
+        IPV6_PKTINFO = 50;
+        IPV6_RECVHOPLIMIT = 51;
+        IPV6_HOPLIMIT = 52;
+        IPV6_RECVTCLASS = 66;
+        IPV6_TCLASS = 67;
+        IPV6_FREEBIND = 78;
+    }
+}
+
+// SAFETY: numbers as in Linux include/uapi/linux/icmpv6.h; each value is its bytes
+opts! {
+    unsafe SOL_ICMPV6 {
+        ICMP6_FILTER = 1;
     }
 }
 

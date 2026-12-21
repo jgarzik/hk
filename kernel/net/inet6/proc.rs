@@ -5,7 +5,6 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::net::NetNamespace;
-use crate::net::inet::fib::RT_TABLE_MAIN;
 use crate::net::ipv6::{Ipv6Addr, addr_type};
 use crate::net::mib::*;
 
@@ -62,7 +61,7 @@ pub fn proc_net_if_inet6(net: &NetNamespace) -> Vec<u8> {
 pub fn proc_net_ipv6_route(net: &NetNamespace) -> Vec<u8> {
     crate::fs::proc::seq::generate(|m| {
         let g = crate::sync::rcu::read_lock();
-        if let Some(tbl) = net.fib6.get_table(RT_TABLE_MAIN) {
+        for tbl in net.fib6.tables(&g) {
             for e in tbl.entries(&g) {
                 if e.is_dead() {
                     continue;

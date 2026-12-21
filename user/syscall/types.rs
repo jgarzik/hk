@@ -674,6 +674,41 @@ impl SockAddrIn {
     }
 }
 
+/// IPv6 socket address (`struct sockaddr_in6`, 28 bytes)
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SockAddrIn6 {
+    pub sin6_family: u16,
+    pub sin6_port: u16,
+    pub sin6_flowinfo: u32,
+    pub sin6_addr: [u8; 16],
+    pub sin6_scope_id: u32,
+}
+
+crate::pod!(SockAddrIn6 {
+    sin6_family,
+    sin6_port,
+    sin6_flowinfo,
+    sin6_addr,
+    sin6_scope_id
+});
+
+impl SockAddrIn6 {
+    pub const fn new(addr: [u8; 16], port: u16, scope_id: u32) -> Self {
+        Self {
+            sin6_family: AF_INET6 as u16,
+            sin6_port: port.to_be(),
+            sin6_flowinfo: 0,
+            sin6_addr: addr,
+            sin6_scope_id: scope_id,
+        }
+    }
+
+    pub const fn any() -> Self {
+        Self::new([0; 16], 0, 0)
+    }
+}
+
 // Address families
 pub const AF_UNIX: i32 = 1;
 pub const AF_INET: i32 = 2;
@@ -696,6 +731,8 @@ pub const SHUT_RDWR: i32 = 2;
 // Protocol numbers
 pub const IPPROTO_TCP: i32 = 6;
 pub const IPPROTO_UDP: i32 = 17;
+pub const IPPROTO_IPV6: i32 = 41;
+pub const IPPROTO_ICMPV6: i32 = 58;
 
 // Error codes (positive values, syscalls return negative)
 pub const EAFNOSUPPORT: i64 = 97;
