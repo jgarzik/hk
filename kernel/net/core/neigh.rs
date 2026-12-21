@@ -674,6 +674,9 @@ pub struct NeighOps {
     /// The parameters of `dev`'s entries (Linux
     /// neigh_get_dev_parms_rcu: in_dev->arp_parms for ARP)
     pub parms: fn(dev: &NetDevice) -> &NeighParms,
+    /// Per-device neighbour list slot for this table (`neighbours` for ARP,
+    /// `neighbours6` for NDP)
+    pub dev_list: fn(dev: &NetDevice) -> &DevNeighbours,
     /// Process a proxied request again once its delay passed (Linux
     /// tbl->proxy_redo: parp_redo)
     pub proxy_redo: fn(skb: Box<SkBuff>),
@@ -1182,7 +1185,9 @@ impl NeighTable {
             o.gc_list.push_back(n.clone());
         }
         b.add_head(n.clone(), &mut o);
-        n.dev.neighbours.access_mut(&mut o).push_back(n.clone());
+        (self.ops.dev_list)(&n.dev)
+            .access_mut(&mut o)
+            .push_back(n.clone());
         (Ok(n), None)
     }
 
@@ -1267,7 +1272,7 @@ impl NeighTable {
         if let Some(u) = b.del_init(n, o) {
             u.defer();
         }
-        drop(n.dev.neighbours.access_mut(o).remove(n));
+        drop((self.ops.dev_list)(&n.dev).access_mut(o).remove(n));
         self.mark_dead(o, n, i);
         (n.dev.clone(), n.info_locked(i, now_ms()))
     }
@@ -1660,7 +1665,7 @@ impl NeighTable {
         let mut notes: [Option<(Arc<NetDevice>, NeighInfo)>; 8] = [const { None }; 8];
         let mut remaining = {
             let o = self.lock.lock();
-            dev.neighbours.access(&o).len()
+            (self.ops.dev_list)(dev).access(&o).len()
         };
         while remaining > 0 {
             let mut n_notes = 0usize;
@@ -1671,7 +1676,7 @@ impl NeighTable {
                 // Each entry once: one that stays goes to the list's end
                 while remaining > 0 && n_notes < notes.len() {
                     remaining -= 1;
-                    let Some(n) = dev.neighbours.access(&o).front() else {
+                    let Some(n) = (self.ops.dev_list)(dev).access(&o).front() else {
                         remaining = 0;
                         break;
                     };
@@ -1680,7 +1685,7 @@ impl NeighTable {
                         st.state & nud::PERMANENT != 0 || st.flags & ntf::EXT_VALIDATED != 0
                     };
                     if stays {
-                        let l = dev.neighbours.access_mut(&mut o);
+                        let l = (self.ops.dev_list)(dev).access_mut(&mut o);
                         drop(l.remove(&n));
                         l.push_back(n);
                     } else {
@@ -1880,6 +1885,11 @@ impl Neighbour {
     pub fn key4(&self) -> crate::net::Ipv4Addr {
         crate::net::Ipv4Addr::from_be_bytes([self.key[0], self.key[1], self.key[2], self.key[3]])
     }
+
+    /// Protocol address as IPv6 (all 16 key bytes)
+    pub fn key6(&self) -> crate::net::Ipv6Addr {
+        crate::net::Ipv6Addr::from_bytes(self.key)
+    }
 }
 
 /// Announce a neighbour state change to `RTNLGRP_NEIGH` with no table or
@@ -1895,6 +1905,10 @@ pub fn key4(a: crate::net::Ipv4Addr) -> Key {
     let mut k = [0u8; 16];
     k[..4].copy_from_slice(&a.to_be_bytes());
     k
+}
+
+pub fn key6(a: crate::net::Ipv6Addr) -> Key {
+    a.octets()
 }
 
 #[cfg(test)]

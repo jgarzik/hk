@@ -139,6 +139,9 @@ pub struct NetNamespace {
     /// ICMP rate-limit state
     pub icmp: crate::net::icmp::IcmpRate,
 
+    /// ICMPv6 rate-limit state
+    pub icmp6: crate::net::icmpv6::Icmpv6Rate,
+
     /// Ping sockets by echo identifier
     pub ping: crate::net::ping::PingNet,
 
@@ -317,6 +320,7 @@ impl NetNamespace {
             frags6: Default::default(),
             peers: Default::default(),
             icmp: Default::default(),
+            icmp6: Default::default(),
             ping: Default::default(),
             unix: Default::default(),
             packet: Default::default(),

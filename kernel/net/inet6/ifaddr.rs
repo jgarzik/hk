@@ -461,7 +461,9 @@ pub fn inet6dev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
         let ifa = Inet6Ifaddr::new(ll, 64);
         ifa.set_flags(IFA_F_PERMANENT);
         ifa.set_proto(IFAPROT_KERNEL_LL);
-        let _ = inet6_insert_ifa(rtnl, net, dev, ifa);
+        if let Ok(added) = inet6_insert_ifa(rtnl, net, dev, ifa) {
+            crate::net::ndisc::start_dad(net, dev, &added);
+        }
     }
 }
 
@@ -470,6 +472,9 @@ pub fn inet6dev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>)
     let idev = dev.in6_dev();
     idev.clear_if_flags();
     net.fib6.sync_down_dev(rtnl, dev);
+    if let Some(tbl) = crate::net::ndisc::nd_tbl_get() {
+        tbl.flush_dev(dev);
+    }
     if idev.cnf.get(ci::KEEP_ADDR_ON_DOWN) <= 0 {
         inet6_flush_addrs(rtnl, net, dev);
     }
@@ -482,6 +487,9 @@ pub fn inet6dev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevic
     idev.off.store(true, Ordering::Release);
     idev.clear_if_flags();
     net.fib6.sync_down_dev(rtnl, dev);
+    if let Some(tbl) = crate::net::ndisc::nd_tbl_get() {
+        tbl.flush_dev(dev);
+    }
     inet6_flush_addrs(rtnl, net, dev);
     idev.mc_clear();
     idev.sysctl_unregister();

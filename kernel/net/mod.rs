@@ -69,6 +69,7 @@ pub mod fib_rules;
 pub mod filter;
 pub mod gso;
 pub mod icmp;
+pub mod icmpv6;
 pub mod inet;
 pub mod inet6;
 pub mod ipv4;
@@ -77,6 +78,7 @@ pub mod ipv6;
 pub mod link_watch;
 pub mod mib;
 pub mod msg;
+pub mod ndisc;
 #[path = "core/neigh.rs"]
 pub mod neigh;
 #[path = "core/neigh_nl.rs"]
@@ -149,13 +151,16 @@ pub fn init() {
     udp::init();
     inet::frag::init();
     arp::arp_init();
-    // Protocol handlers by EtherType (IPv6 will add 0x86DD here)
-    // Linux's order: dev_add_pack puts each first
+    ndisc::ndisc_init();
+    // Protocol handlers by EtherType (Linux dev_add_pack puts each first)
     static IP_PACKET_TYPE: dev::PacketType =
         dev::PacketType::new(EtherType::Ipv4.to_be(), ipv4::ip_rcv);
+    static IPV6_PACKET_TYPE: dev::PacketType =
+        dev::PacketType::new(EtherType::Ipv6.to_be(), ipv6::ipv6_rcv);
     static ARP_PACKET_TYPE: dev::PacketType =
         dev::PacketType::new(EtherType::Arp.to_be(), arp::arp_rcv);
     dev::dev_add_pack(&IP_PACKET_TYPE);
+    dev::dev_add_pack(&IPV6_PACKET_TYPE);
     dev::dev_add_pack(&ARP_PACKET_TYPE);
     // AF_PACKET sees frames in both directions
     dev::dev_add_tap(packet::tap);
