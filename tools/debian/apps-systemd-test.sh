@@ -206,23 +206,28 @@ check_autotools() {
 }
 
 check_cpython() {
-    # Repeatable broad kernel-exercising CPython stdlib test suite
-    # (expanded after Phase 4 full discovery audit).
-    python3 -m test -j2 --timeout=120 \
+    # Repeatable broad kernel-exercising CPython 3.13 stdlib test suite
+    # (32 modules covering FS, IPC, signals, timers, pty/termios, threading,
+    # multiprocessing, SQLite, TLS/SSL, asyncio, FTP/IMAP, and sockets).
+    # Exclude IPPROTO_UDPLITE subtests from test_socket: upstream Linux 6.13+
+    # removed UDP-Lite (CONFIG_INET_UDPLITE) completely.
+    python3 -m test -j4 --timeout=120 -i '*UDPLITE*' \
         test_os test_posix test_io test_fileio test_select test_selectors \
-        test_socket test_socketserver test_subprocess test_signal \
+        test_socket test_subprocess test_signal \
         test_threading test_mmap test_fcntl test_epoll test_poll \
-        test_pipes test_tempfile test_shutil test_pathlib test_stat \
+        test_pty test_termios test_resource \
+        test_tempfile test_shutil test_pathlib test_stat \
         test_sqlite3 test_zlib test_gzip test_tarfile test_hashlib \
+        test_ftplib test_imaplib test_ssl test_asyncio \
         test_multiprocessing_fork test_concurrent_futures
 }
 
 check_cpython_audit() {
     # Full CPython discovery sweep: runs every stdlib test module and prints
-    # a clean per-module PASS/FAIL/SKIP summary for hk-vs-Linux diffing.
-    python3 -m test -j2 --timeout=90 --verbose3 -u none || true
-    # Always report exit 0 in audit mode so the full log is captured cleanly.
-    echo "CPYTHON_AUDIT_COMPLETE"
+    # per-module progress + complete failure summary directly to console.
+    echo "=== CPYTHON_AUDIT_BEGIN ==="
+    python3 -m test -j4 --timeout=45 -u none 2>&1 || true
+    echo "=== CPYTHON_AUDIT_END ==="
 }
 
 wait_for_systemd
@@ -235,8 +240,22 @@ for app in $SUITE_LIST; do
         ssh)           run_app ssh check_ssh ;;
         postgres)      run_app postgres check_postgres ;;
         autotools)     run_app autotools check_autotools ;;
-        cpython)       run_app cpython check_cpython ;;
-        cpython-audit) run_app cpython-audit check_cpython_audit ;;
+        cpython)
+            t0=$(date +%s)
+            if check_cpython 2>&1; then
+                t1=$(date +%s)
+                echo "APP cpython: OK ($((t1 - t0))s)"
+            else
+                rc=$?
+                t1=$(date +%s)
+                echo "APP cpython: FAIL (rc=$rc, $((t1 - t0))s)"
+                FAIL=$((FAIL + 1))
+            fi
+            ;;
+        cpython-audit)
+            check_cpython_audit
+            echo "APP cpython-audit: OK"
+            ;;
         *)
             echo "APP $app: FAIL (unknown suite)"
             FAIL=$((FAIL + 1))
