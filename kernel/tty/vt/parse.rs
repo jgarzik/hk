@@ -281,7 +281,7 @@ fn emit_unicode(vc: &mut VcState, ch: u32, sw: Option<&dyn Consw>) {
 fn do_control(vc: &mut VcState, b: u8, sw: Option<&dyn Consw>, _resp: &mut RespBuf) -> bool {
     match b {
         0x00 | 0x7f => true,
-        0x07 => true, // BEL (bell hook in P8)
+        0x07 => true, // BEL
         0x08 => {
             vc.bs();
             true

@@ -593,9 +593,3 @@ pub fn vt_ioctl(
     }
     vt_console_ioctl(vc_idx, cmd, arg, perm)
 }
-
-/// Expose `switch` helper for P6 keyboard Alt-Fn / Alt-Left/Right VT switches.
-#[allow(dead_code)]
-pub fn request_console_switch(vc_idx: usize) {
-    set_console(vc_idx);
-}

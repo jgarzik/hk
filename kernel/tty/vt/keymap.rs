@@ -7,8 +7,6 @@
 //! - Values `>= 0xf000` encode `(0xf0 + KT_*) << 8 | value`, where `KT_*` is
 //!   the keysym type (`KT_LATIN = 0` .. `KT_CSI = 15`).
 
-#![allow(dead_code)]
-
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 

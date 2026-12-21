@@ -816,7 +816,7 @@ impl VcState {
         }
     }
 
-    /// Process a single byte with basic C0 control semantics (used by P1 `con_write`
+    /// Process a single byte with basic C0 control semantics (used by `con_write`
     /// and kernel `vt_console_print`, which never runs escape parsing).
     pub fn write_basic_byte(&mut self, b: u8, sw: Option<&dyn Consw>, raw_printk: bool) {
         match b {

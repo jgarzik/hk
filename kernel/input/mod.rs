@@ -3,13 +3,11 @@
 //! Provides:
 //! - [`InputDev`]: hardware or virtual input device (capabilities, live state,
 //!   software autorepeat timer, scancode->keycode table, driver event callback).
-//! - [`InputHandler`] / [`InputHandle`]: kernel event consumers (`evdev` in P5,
-//!   VT `keyboard` handler in P6).
+//! - [`InputHandler`] / [`InputHandle`]: kernel event consumers (`evdev`,
+//!   VT `keyboard` handler).
 //! - `/sys/class/input` class (`INPUT_CLASS`) and devtmpfs `input/` prefix.
-//! - Designed cleanly so P7 loadable `.ko` input drivers (`usbhid`, `i8042`,
+//! - Designed so loadable `.ko` input drivers (`usbhid`, `atkbd`,
 //!   `virtio_input`) can construct and register `InputDev`s directly.
-
-#![allow(dead_code)]
 
 pub mod codes;
 pub mod evdev;
@@ -1166,7 +1164,7 @@ pub fn input_register_handler(handler: &'static dyn InputHandler) -> Result<(), 
     Ok(())
 }
 
-/// Visit every registered `InputDev` (for P6 `KDGETKEYCODE`/`KDSETKEYCODE`/`KDKBDREP`).
+/// Visit every registered `InputDev` (for `KDGETKEYCODE`/`KDSETKEYCODE`/`KDKBDREP`).
 pub fn for_each_device(mut f: impl FnMut(&Arc<InputDev>) -> bool) {
     let reg = INPUT_MUTEX.lock();
     for dev in &reg.devices {

@@ -58,7 +58,7 @@ struct VtGlobalSealed;
 /// # Invariants
 /// Exactly one `VtGlobal` exists, inside the static [`CONSOLE_SEM`].
 pub struct VtGlobal {
-    /// Pending foreground console switch target (P4).
+    /// Pending foreground console switch target.
     pub want_console: Option<usize>,
     /// Previous foreground console index.
     pub last_console: usize,
