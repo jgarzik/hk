@@ -57,13 +57,7 @@ fn info() -> Option<&'static [u8]> {
     Some(unsafe { core::slice::from_raw_parts(base, total) })
 }
 
-fn le32(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
-}
-
-fn le64(b: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
-}
+use crate::util::bytes::{le32, le64};
 
 /// The tags, each as its bytes (header included)
 fn tags() -> impl Iterator<Item = &'static [u8]> {

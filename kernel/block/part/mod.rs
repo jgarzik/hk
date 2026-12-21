@@ -116,18 +116,6 @@ pub fn scan(read: &mut ReadSector<'_>, nr_sects: u64, limit: usize) -> Vec<(u16,
         .collect()
 }
 
-pub(crate) fn le16(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([b[o], b[o + 1]])
-}
-
-pub(crate) fn le32(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
-}
-
-pub(crate) fn le64(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

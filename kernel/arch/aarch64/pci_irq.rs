@@ -35,8 +35,7 @@ struct IntxMap {
 static INTX_MAP: Mutex<Option<IntxMap>> = Mutex::new(None);
 
 fn be32(data: &[u8], cell: usize) -> Option<u32> {
-    let b = data.get(cell * 4..cell * 4 + 4)?;
-    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    crate::util::bytes::be32(data, cell.checked_mul(4)?)
 }
 
 fn prop_u32(node: &crate::dt::Node<'_>, name: &str) -> Option<u32> {

@@ -448,7 +448,7 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
 /// them updates shm_nattch
 pub fn sys_shmdt(shmaddr: u64) -> KernelResult<()> {
     let einval = KernelError::InvalidArgument;
-    let mm = crate::task::percpu::current().mm().ok_or(einval)?;
+    let mm = crate::mm::current_mm().ok_or(einval)?;
     let gone = {
         let mut map = mm
             .mmap_write_killable()

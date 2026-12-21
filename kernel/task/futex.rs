@@ -495,7 +495,7 @@ fn make_key(uaddr: u64, private: bool) -> KernelResult<FutexKey> {
         return Err(KernelError::InvalidArgument);
     }
     let efault = KernelError::BadAddress;
-    let mm = crate::task::percpu::current().mm().ok_or(efault)?;
+    let mm = crate::mm::current_mm().ok_or(efault)?;
     let id = alloc::sync::Arc::as_ptr(&mm) as u64;
     let mm_key = |kind| FutexKey {
         kind,

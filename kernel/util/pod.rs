@@ -21,6 +21,10 @@ use core::mem::size_of;
 ///
 /// # Safety
 /// Any bit pattern of the type's size is a valid value of it.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not plain data (cannot safely construct from arbitrary bytes)",
+    label = "must implement `FromBytes` (add `pod!` or use integer/array fields)"
+)]
 pub unsafe trait FromBytes: Copy {
     /// The all-zero value
     #[inline]
@@ -59,6 +63,10 @@ pub unsafe trait FromBytes: Copy {
 ///
 /// # Safety
 /// The type has no padding bytes (nor anything else uninitialized).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` may contain padding or uninitialized bytes",
+    label = "must implement `IntoBytes` (add `pod!` with explicit padding fields)"
+)]
 pub unsafe trait IntoBytes: Copy {
     /// The value's bytes
     #[inline]

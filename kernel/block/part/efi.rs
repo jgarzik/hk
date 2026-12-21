@@ -9,7 +9,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 
-use super::{Parsed, ReadSector, le16, le32, le64, sector_buf};
+use crate::util::bytes::{le16, le32, le64};
+
+use super::{Parsed, ReadSector, sector_buf};
 
 const SIG: &[u8; 8] = b"EFI PART";
 const PMBR_GPT: u8 = 0xee;
@@ -38,14 +40,17 @@ fn pmbr_valid(s: &[u8; 512], nr_sects: u64) -> bool {
         return false;
     }
     let rec = |i: usize| 0x1be + 16 * i;
-    let Some(g) = (0..4).find(|&i| s[rec(i) + 4] == PMBR_GPT && le32(s, rec(i) + 8) == 1) else {
+    let Some(g) = (0..4).find(|&i| s[rec(i) + 4] == PMBR_GPT && le32(s, rec(i) + 8) == Some(1))
+    else {
         return false;
     };
     let hybrid = (0..4).any(|i| !matches!(s[rec(i) + 4], 0 | PMBR_GPT));
     if hybrid {
         return true;
     }
-    let sz = le32(s, rec(g) + 12);
+    let Some(sz) = le32(s, rec(g) + 12) else {
+        return false;
+    };
     sz == 0xffff_ffff || sz == (nr_sects as u32).wrapping_sub(1)
 }
 
@@ -53,25 +58,25 @@ fn pmbr_valid(s: &[u8; 512], nr_sects: u64) -> bool {
 fn header(read: &mut ReadSector<'_>, last: u64) -> Option<Box<[u8; 512]>> {
     let mut h = sector_buf()?;
     read(1, &mut h).ok()?;
-    let hsize = le32(&h[..], 12) as usize;
+    let hsize = le32(&h[..], 12)? as usize;
     if &h[..8] != SIG || !(HDR_MIN..=512).contains(&hsize) {
         return None;
     }
     // The CRC with its own field zeroed, then restored (Linux
     // is_gpt_valid)
-    let crc = le32(&h[..], 16);
+    let crc = le32(&h[..], 16)?;
     h[16..20].fill(0);
     let ok = crc32(&h[..hsize]) == crc;
     h[16..20].copy_from_slice(&crc.to_le_bytes());
-    if !ok || le64(&h[..], 24) != 1 {
+    if !ok || le64(&h[..], 24)? != 1 {
         return None;
     }
-    let (first, lastu) = (le64(&h[..], 40), le64(&h[..], 48));
+    let (first, lastu) = (le64(&h[..], 40)?, le64(&h[..], 48)?);
     if first > last || lastu > last || lastu < first {
         return None;
     }
-    let n = le32(&h[..], 80) as usize;
-    if le32(&h[..], 84) as usize != ENTRY || n > MAX_ENTRIES {
+    let n = le32(&h[..], 80)? as usize;
+    if le32(&h[..], 84)? as usize != ENTRY || n > MAX_ENTRIES {
         return None;
     }
     Some(h)
@@ -81,8 +86,8 @@ fn header(read: &mut ReadSector<'_>, last: u64) -> Option<Box<[u8; 512]>> {
 fn entries(read: &mut ReadSector<'_>, h: &[u8; 512], last: u64) -> Option<alloc::vec::Vec<u8>> {
     // Bounded by MAX_ENTRIES (header check); the array must lie on the
     // disk, past the header
-    let len = le32(h, 80) as usize * ENTRY;
-    let lba = le64(h, 72);
+    let len = le32(h, 80)? as usize * ENTRY;
+    let lba = le64(h, 72)?;
     let secs = len.div_ceil(512) as u64;
     if lba < 2 || lba.checked_add(secs).is_none_or(|e| e > last + 1) {
         return None;
@@ -92,7 +97,7 @@ fn entries(read: &mut ReadSector<'_>, h: &[u8; 512], last: u64) -> Option<alloc:
         read(lba + i as u64, s).ok()?;
     }
     buf.truncate(len);
-    (crc32(&buf) == le32(h, 88)).then_some(buf)
+    (crc32(&buf) == le32(h, 88)?).then_some(buf)
 }
 
 /// Parse a GPT; true if one was found
@@ -115,8 +120,16 @@ pub fn efi_partition(st: &mut Parsed, read: &mut ReadSector<'_>, nr_sects: u64) 
         return false;
     };
     let limit = st.limit();
-    for (i, p) in e.chunks(ENTRY).enumerate().take(limit.saturating_sub(1)) {
-        let (start, end) = (le64(p, 32), le64(p, 40));
+    for (i, p) in e
+        .as_chunks::<ENTRY>()
+        .0
+        .iter()
+        .enumerate()
+        .take(limit.saturating_sub(1))
+    {
+        let (Some(start), Some(end)) = (le64(p, 32), le64(p, 40)) else {
+            continue;
+        };
         // Linux is_pte_valid: used type GUID, inside the disk
         if p[..16].iter().all(|&b| b == 0) || start > last || end > last || end < start {
             continue;
@@ -134,9 +147,9 @@ fn format_efi_guid(g: &[u8]) -> Option<String> {
     if g.len() < 16 || g[..16].iter().all(|&b| b == 0) {
         return None;
     }
-    let d1 = le32(g, 0);
-    let d2 = le16(g, 4);
-    let d3 = le16(g, 6);
+    let d1 = le32(g, 0)?;
+    let d2 = le16(g, 4)?;
+    let d3 = le16(g, 6)?;
     Some(format!(
         "{d1:08x}-{d2:04x}-{d3:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]
