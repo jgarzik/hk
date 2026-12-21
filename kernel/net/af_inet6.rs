@@ -293,6 +293,25 @@ impl Inet6 {
         }
     }
 
+    /// Copy inherited IPv6 socket options from a listener to a new accepted child
+    /// (Linux `inet6_sk` clone in `tcp_v6_syn_recv_sock`).
+    pub fn clone_opts(&self, src: &Inet6) {
+        self.flags
+            .store(src.flags.load(Ordering::Acquire), Ordering::Release);
+        self.hop_limit
+            .store(src.hop_limit.load(Ordering::Acquire), Ordering::Release);
+        self.mcast_hops
+            .store(src.mcast_hops.load(Ordering::Acquire), Ordering::Release);
+        self.mcast_if
+            .store(src.mcast_if.load(Ordering::Acquire), Ordering::Release);
+        self.tclass
+            .store(src.tclass.load(Ordering::Acquire), Ordering::Release);
+        self.pmtudisc
+            .store(src.pmtudisc.load(Ordering::Acquire), Ordering::Release);
+        self.checksum_off
+            .store(src.checksum_off.load(Ordering::Acquire), Ordering::Release);
+    }
+
     pub fn flag(&self, bit: u32) -> bool {
         self.flags.load(Ordering::Acquire) & bit != 0
     }

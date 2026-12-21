@@ -120,6 +120,8 @@ pub struct Icmp6Err {
     pub inner_proto: u8,
     pub inner_sport: u16,
     pub inner_dport: u16,
+    /// Quoted TCP sequence number (bytes 4..8 of inner transport header; 0 if short).
+    pub inner_seq: u32,
     pub errno: u32,
 }
 
@@ -289,6 +291,16 @@ fn handle_error(
     } else {
         (0, 0)
     };
+    let inner_seq = if take >= IPV6_HLEN + 8 {
+        u32::from_be_bytes([
+            inner_buf[IPV6_HLEN + 4],
+            inner_buf[IPV6_HLEN + 5],
+            inner_buf[IPV6_HLEN + 6],
+            inner_buf[IPV6_HLEN + 7],
+        ])
+    } else {
+        0
+    };
     let (errno, _) = err_to_errno(hdr.icmp6_type, hdr.icmp6_code);
     let err = Icmp6Err {
         ty: hdr.icmp6_type,
@@ -300,6 +312,7 @@ fn handle_error(
         inner_proto,
         inner_sport: sport,
         inner_dport: dport,
+        inner_seq,
         errno,
     };
     match inner_proto {

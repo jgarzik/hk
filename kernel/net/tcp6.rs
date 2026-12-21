@@ -47,8 +47,8 @@ use crate::net::msg::{
 use crate::net::skb::SkBuff;
 use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock, sf};
 use crate::net::socket::{
-    AF_INET6, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SOCK_STREAM, SOL_SOCKET,
-    shut_bits,
+    AF_INET6, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SO_KEEPALIVE, SO_RCVLOWAT,
+    SOCK_STREAM, SOL_SOCKET, shut_bits,
 };
 use crate::net::tcp::cb::{self, Live, Open, Out, Seg, SegIn, TcpCb, TcpState, flags, wake};
 use crate::net::tcp::output::{self, HLEN};
@@ -88,12 +88,25 @@ pub struct Tcp6DiagRow {
     pub ino: u64,
 }
 
+/// Entry in the IPv6 TCP bind table (`TCP6_TABLE.bound`) so bind conflict
+/// checking and port reservation happen atomically under `TCP6_TABLE` without
+/// ever nesting `Tcp6Sock.inner`.
+struct BoundEntry6 {
+    net_id: u64,
+    laddr: Ipv6Addr,
+    lport: u16,
+    reuseaddr: bool,
+    reuseport: bool,
+    listening: bool,
+    sk: Weak<Tcp6Sock>,
+}
+
 /// Global table of IPv6 TCP listeners and active connections (leaf `spin::Mutex`).
 struct Tcp6Tables {
     listeners: Vec<Weak<Tcp6Sock>>,
     conns: Vec<Weak<Tcp6Sock>>,
-    /// Bound sockets not yet listening or connected (prevents duplicate bind).
-    bound: Vec<Weak<Tcp6Sock>>,
+    /// Bound/listening/connected port reservations (Linux `bhash` analogue).
+    bound: Vec<BoundEntry6>,
     /// Orphaned sockets finishing graceful FIN/ACK teardown after userspace close().
     orphans: Vec<Arc<Tcp6Sock>>,
 }
@@ -112,15 +125,99 @@ impl Tcp6Tables {
 static TCP6_TABLE: Mutex<Tcp6Tables> = Mutex::new(Tcp6Tables::new());
 static PORT6_ROVER: AtomicU16 = AtomicU16::new(32768);
 
-fn tcp6_add_bound(s: &Arc<Tcp6Sock>) {
+fn bound_conflict(
+    entries: &[BoundEntry6],
+    net_id: u64,
+    laddr: Ipv6Addr,
+    port: u16,
+    reuseaddr: bool,
+    reuseport: bool,
+    self_ptr: *const Tcp6Sock,
+) -> bool {
+    let reuse = reuseaddr || reuseport;
+    for e in entries {
+        if e.sk.strong_count() == 0 || e.sk.as_ptr() == self_ptr {
+            continue;
+        }
+        if e.net_id != net_id || e.lport != port {
+            continue;
+        }
+        let addr_overlap = laddr.is_unspecified() || e.laddr.is_unspecified() || e.laddr == laddr;
+        if !addr_overlap {
+            continue;
+        }
+        let other_reuse = e.reuseaddr || e.reuseport;
+        if reuse && other_reuse && !e.listening {
+            continue;
+        }
+        if reuseport && e.reuseport && e.listening {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// Atomically check port availability (or allocate an ephemeral port if
+/// `req_port == 0`) and insert the reservation into `TCP6_TABLE.bound`.
+fn tcp6_try_bind(
+    s: &Arc<Tcp6Sock>,
+    net: &NetNamespace,
+    laddr: Ipv6Addr,
+    req_port: u16,
+    reuseaddr: bool,
+    reuseport: bool,
+) -> Result<u16, KernelError> {
+    let self_ptr = Arc::as_ptr(s);
     let mut t = TCP6_TABLE.lock();
-    t.bound.retain(|w| w.strong_count() > 0);
-    if !t.bound.iter().any(|w| w.as_ptr() == Arc::as_ptr(s)) {
-        crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
-            if t.bound.try_reserve(1).is_ok() {
-                t.bound.push(Arc::downgrade(s));
+    t.bound.retain(|e| e.sk.strong_count() > 0);
+    let port = if req_port != 0 {
+        if bound_conflict(
+            &t.bound, net.id, laddr, req_port, reuseaddr, reuseport, self_ptr,
+        ) {
+            return Err(KernelError::AddressInUse);
+        }
+        req_port
+    } else {
+        let (lo, hi) = net.port_range.get();
+        let span = u32::from(hi.saturating_sub(lo)).saturating_add(1);
+        let start = PORT6_ROVER.fetch_add(1, Ordering::Relaxed);
+        let mut chosen = None;
+        for i in 0..span {
+            let p = lo + ((u32::from(start).wrapping_add(i)) % span) as u16;
+            if !bound_conflict(&t.bound, net.id, laddr, p, false, false, self_ptr) {
+                chosen = Some(p);
+                break;
             }
+        }
+        chosen.ok_or(KernelError::AddressNotAvailable)?
+    };
+    if let Some(existing) = t.bound.iter_mut().find(|e| e.sk.as_ptr() == self_ptr) {
+        existing.laddr = laddr;
+        existing.lport = port;
+        existing.reuseaddr = reuseaddr;
+        existing.reuseport = reuseport;
+    } else {
+        t.bound
+            .try_reserve(1)
+            .map_err(|_| KernelError::OutOfMemory)?;
+        t.bound.push(BoundEntry6 {
+            net_id: net.id,
+            laddr,
+            lport: port,
+            reuseaddr,
+            reuseport,
+            listening: false,
+            sk: Arc::downgrade(s),
         });
+    }
+    Ok(port)
+}
+
+fn tcp6_mark_listening(ptr: *const Tcp6Sock) {
+    let mut t = TCP6_TABLE.lock();
+    if let Some(e) = t.bound.iter_mut().find(|e| e.sk.as_ptr() == ptr) {
+        e.listening = true;
     }
 }
 
@@ -172,7 +269,7 @@ fn tcp6_remove(ptr: *const Tcp6Sock) {
         t.conns
             .retain(|w| w.strong_count() > 0 && w.as_ptr() != ptr);
         t.bound
-            .retain(|w| w.strong_count() > 0 && w.as_ptr() != ptr);
+            .retain(|e| e.sk.strong_count() > 0 && e.sk.as_ptr() != ptr);
         t.orphans
             .iter()
             .position(|o| core::ptr::eq(Arc::as_ptr(o), ptr))
@@ -253,55 +350,6 @@ fn tcp6_find_listener(
     best.map(|(_, s)| s)
 }
 
-fn tcp6_port_in_use(net_id: u64, laddr: Ipv6Addr, port: u16, reuse: bool) -> bool {
-    let all: Vec<Arc<Tcp6Sock>> = {
-        let t = TCP6_TABLE.lock();
-        crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
-            t.listeners
-                .iter()
-                .chain(t.conns.iter())
-                .chain(t.bound.iter())
-                .filter_map(Weak::upgrade)
-                .collect()
-        })
-    };
-    for s in all {
-        if s.sk.net.id != net_id {
-            continue;
-        }
-        let g = s.inner.lock();
-        if !g.bound || g.lport != port || g.cb.state == TcpState::TimeWait {
-            continue;
-        }
-        let addr_overlap = laddr.is_unspecified() || g.laddr.is_unspecified() || g.laddr == laddr;
-        if !addr_overlap {
-            continue;
-        }
-        let other_reuse = s.sk.flag(sf::REUSEADDR) || s.sk.flag(sf::REUSEPORT);
-        if reuse && other_reuse && g.cb.state != TcpState::Listen {
-            continue;
-        }
-        if s.sk.flag(sf::REUSEPORT) && reuse && g.cb.state == TcpState::Listen {
-            continue;
-        }
-        return true;
-    }
-    false
-}
-
-fn alloc_ephemeral_port6(net: &NetNamespace, laddr: Ipv6Addr) -> Result<u16, KernelError> {
-    let (lo, hi) = net.port_range.get();
-    let span = u32::from(hi.saturating_sub(lo)).saturating_add(1);
-    let start = PORT6_ROVER.fetch_add(1, Ordering::Relaxed);
-    for i in 0..span {
-        let p = lo + ((u32::from(start).wrapping_add(i)) % span) as u16;
-        if !tcp6_port_in_use(net.id, laddr, p, false) {
-            return Ok(p);
-        }
-    }
-    Err(KernelError::AddressNotAvailable)
-}
-
 /// Snapshot all IPv6 TCP sockets in `net` for `/proc/net/tcp6` and `sock_diag`.
 pub fn snapshot_diag(net: &NetNamespace) -> Vec<Tcp6DiagRow> {
     let all: Vec<Arc<Tcp6Sock>> = {
@@ -353,6 +401,12 @@ struct PendingReq6 {
     scope_id: u32,
     req: Request,
     st: ReqState,
+    retries: u32,
+    expires_ms: u64,
+}
+
+fn next_pending_due(pending: &[PendingReq6]) -> Option<u64> {
+    pending.iter().map(|p| p.expires_ms).min()
 }
 
 struct Tcp6Inner {
@@ -486,21 +540,72 @@ impl Tcp6Sock {
     }
 
     fn on_timer(&self) {
+        let now = now_ms();
+        let mut resend: Vec<(Seg, Ipv6Addr, u16, Ipv6Addr, u16, u32)> = Vec::new();
         let mut out = Out::default();
-        let (laddr, lport, raddr, rport, scope_id, due);
+        let (is_listen, laddr, lport, raddr, rport, scope_id, due);
         {
             let mut g = self.inner.lock();
-            if g.cb.state == TcpState::Closed || g.cb.state == TcpState::Listen {
+            if g.cb.state == TcpState::Closed {
                 return;
             }
-            g.cb.on_timer(now_ms(), &mut out);
-            laddr = g.laddr;
-            lport = g.lport;
-            raddr = g.raddr;
-            rport = g.rport;
-            scope_id = g.scope_id;
-            due = g.cb.next_timer();
-            g.timer_due = due;
+            if g.cb.state == TcpState::Listen {
+                is_listen = true;
+                let max_retries = if g.cb.opts.syncnt != 0 {
+                    g.cb.opts.syncnt
+                } else {
+                    g.cb.cfg.synack_retries
+                };
+                let us = crate::time::monotonic_ns() / 1000;
+                let mut i = 0;
+                while i < g.pending.len() {
+                    if g.pending[i].expires_ms <= now {
+                        if g.pending[i].retries >= max_retries {
+                            g.pending.swap_remove(i);
+                            continue;
+                        }
+                        g.pending[i].retries += 1;
+                        let backoff = (1000u64 << g.pending[i].retries.min(6)).min(120_000);
+                        g.pending[i].expires_ms = now.saturating_add(backoff);
+                        let p = &mut g.pending[i];
+                        let ts = p.st.stamp(&p.req, us);
+                        let synack = p.req.synack(ts, None);
+                        crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
+                            if resend.try_reserve(1).is_ok() {
+                                resend
+                                    .push((synack, p.laddr, p.lport, p.raddr, p.rport, p.scope_id));
+                            }
+                        });
+                    }
+                    i += 1;
+                }
+                due = next_pending_due(&g.pending);
+                g.timer_due = due;
+                laddr = g.laddr;
+                lport = g.lport;
+                raddr = g.raddr;
+                rport = g.rport;
+                scope_id = g.scope_id;
+            } else {
+                is_listen = false;
+                g.cb.on_timer(now, &mut out);
+                laddr = g.laddr;
+                lport = g.lport;
+                raddr = g.raddr;
+                rport = g.rport;
+                scope_id = g.scope_id;
+                due = g.cb.next_timer();
+                g.timer_due = due;
+            }
+        }
+        if is_listen {
+            self.arm_timer(due);
+            for (synack, la, lp, ra, rp, sc) in resend {
+                if let Some(pkt) = output::build6(&synack, la, lp, ra, rp, Gfp::ATOMIC) {
+                    self.transmit_seg(pkt, la, lp, ra, rp, sc);
+                }
+            }
+            return;
         }
         self.apply_out(out, laddr, lport, raddr, rport, scope_id, due);
     }
@@ -646,10 +751,64 @@ impl Tcp6Sock {
         now: u64,
     ) {
         if seg.has(flags::RST) {
+            // Linux tcp_check_req / tcp_v6_rcv: drop matching half-open SYN-RECV request on valid RST.
+            let due = {
+                let mut g = self.inner.lock();
+                let before_len = g.pending.len();
+                g.pending.retain(|p| {
+                    if p.raddr == saddr
+                        && p.rport == seg.sport
+                        && p.laddr == daddr
+                        && p.lport == seg.dport
+                    {
+                        let rcv_nxt = p.req.rcv_isn.wrapping_add(1);
+                        let wnd_end = rcv_nxt.wrapping_add(p.req.rcv_wnd.max(1));
+                        if seg.seq == rcv_nxt || cb::between(seg.seq, p.req.rcv_isn, wnd_end) {
+                            return false;
+                        }
+                    }
+                    true
+                });
+                (g.pending.len() != before_len).then(|| {
+                    let d = next_pending_due(&g.pending);
+                    g.timer_due = d;
+                    d
+                })
+            };
+            if let Some(d) = due {
+                self.arm_timer(d);
+            }
             return;
         }
         let scope_id = if saddr.needs_scope_id() { ifindex } else { 0 };
         if seg.has(flags::SYN) && !seg.has(flags::ACK) {
+            let us = crate::time::monotonic_ns() / 1000;
+            // Retransmitted SYN for an existing pending request: resend the same
+            // SYN-ACK (preserving ISS) rather than creating a fresh ISS.
+            let existing_synack = {
+                let mut g = self.inner.lock();
+                g.pending
+                    .iter_mut()
+                    .find(|p| {
+                        p.raddr == saddr
+                            && p.rport == seg.sport
+                            && p.laddr == daddr
+                            && p.lport == seg.dport
+                    })
+                    .map(|p| {
+                        let ts = p.st.stamp(&p.req, us);
+                        p.req.synack(ts, None)
+                    })
+            };
+            if let Some(synack) = existing_synack {
+                if let Some(pkt) =
+                    output::build6(&synack, daddr, seg.dport, saddr, seg.sport, Gfp::ATOMIC)
+                {
+                    self.transmit_seg(pkt, daddr, seg.dport, saddr, seg.sport, scope_id);
+                }
+                return;
+            }
+
             // New connection request -> send SYN-ACK.
             let Ok(rt) = self.route6(daddr, saddr, scope_id) else {
                 return;
@@ -672,23 +831,19 @@ impl Tcp6Sock {
             };
             let req = Request::new(seg, &open, &cfg, &limits);
             let mut st = ReqState::default();
-            let us = crate::time::monotonic_ns() / 1000;
             let ts = st.stamp(&req, us);
             let synack = req.synack(ts, None);
 
-            {
+            let due = {
                 let mut g = self.inner.lock();
+                if g.cb.state != TcpState::Listen {
+                    return;
+                }
                 let limit = g.backlog.max(16) * 2;
                 if g.pending.len() >= limit {
-                    // Evict oldest half-open SYN request instead of wedging permanently.
+                    // Evict oldest half-open SYN request if queue is saturated.
                     g.pending.remove(0);
                 }
-                g.pending.retain(|p| {
-                    !(p.raddr == saddr
-                        && p.rport == seg.sport
-                        && p.laddr == daddr
-                        && p.lport == seg.dport)
-                });
                 crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
                     if g.pending.try_reserve(1).is_ok() {
                         g.pending.push(PendingReq6 {
@@ -699,10 +854,16 @@ impl Tcp6Sock {
                             scope_id,
                             req,
                             st,
+                            retries: 0,
+                            expires_ms: now.saturating_add(1000),
                         });
                     }
                 });
-            }
+                let d = next_pending_due(&g.pending);
+                g.timer_due = d;
+                d
+            };
+            self.arm_timer(due);
 
             if let Some(pkt) =
                 output::build6(&synack, daddr, seg.dport, saddr, seg.sport, Gfp::ATOMIC)
@@ -714,7 +875,7 @@ impl Tcp6Sock {
 
         if seg.has(flags::ACK) {
             // Complete 3-way handshake if matching a pending request.
-            let matched = {
+            let (matched, listener_opts, listener_due) = {
                 let mut g = self.inner.lock();
                 let pos = g.pending.iter().position(|p| {
                     p.raddr == saddr
@@ -723,8 +884,17 @@ impl Tcp6Sock {
                         && p.lport == seg.dport
                         && seg.ack == p.req.snt_isn.wrapping_add(1)
                 });
-                pos.map(|i| g.pending.swap_remove(i))
+                let m = pos.map(|i| g.pending.swap_remove(i));
+                let d = m.is_some().then(|| {
+                    let d = next_pending_due(&g.pending);
+                    g.timer_due = d;
+                    d
+                });
+                (m, g.cb.opts, d)
             };
+            if let Some(d) = listener_due {
+                self.arm_timer(d);
+            }
             let Some(p) = matched else {
                 // Stray ACK -> send RST.
                 let rst = Seg {
@@ -740,7 +910,7 @@ impl Tcp6Sock {
                 return;
             };
 
-            let Ok(child) = create_tcp6_arc_in(self.sk.net.clone()) else {
+            let Ok(child) = self.create_child_arc() else {
                 return;
             };
             let child_dyn: Arc<dyn ProtoOps> = child.clone();
@@ -761,6 +931,31 @@ impl Tcp6Sock {
                 cg.rport = p.rport;
                 cg.scope_id = p.scope_id;
                 cg.bound = true;
+                cg.cb.opts = listener_opts;
+                if !cg.cb.opts.ca_set {
+                    cg.cb.opts.ca = self.sk.net.sysctl.tcp_ca.load(Ordering::Relaxed) as usize;
+                }
+                let ca = cg.cb.opts.ca;
+                cg.cb.assign_cc(ca);
+                cg.cb.rcvbuf = self.sk.rcvbuf();
+                cg.cb.sndbuf = self.sk.sndbuf();
+                cg.cb.userlocks = (if self.sk.flag(sf::RCVBUF_LOCK) {
+                    crate::net::tcp::buf::RCVBUF_LOCK
+                } else {
+                    0
+                }) | (if self.sk.flag(sf::SNDBUF_LOCK) {
+                    crate::net::tcp::buf::SNDBUF_LOCK
+                } else {
+                    0
+                });
+                if self.sk.flag(sf::KEEPALIVE) {
+                    cg.cb.set_keepalive(true, now);
+                }
+                let lowat = self.sk.rcvlowat();
+                if lowat > 1 {
+                    let v = cg.cb.set_rcvlowat(lowat);
+                    child.sk.set_rcvlowat(v);
+                }
                 cg.cb.child_open(&p.req, &p.st, open, seg, now);
                 cg.cb.input(seg, skb, now, &mut out);
                 due = cg.cb.next_timer();
@@ -824,18 +1019,31 @@ impl Tcp6Sock {
         }
         v4.is_some_and(|l4| l4.poll() & (POLLIN | POLLRDNORM) != 0)
     }
+
+    /// Create an accepted child socket inheriting the listener's credentials,
+    /// socket flags/buffers, and IPv6 options (Linux `sk_clone_lock`).
+    fn create_child_arc(&self) -> Result<Arc<Tcp6Sock>, KernelError> {
+        crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
+            let sk = Sock::clone_from(&self.sk);
+            let inet6 = Inet6::new(&sk.net);
+            inet6.clone_opts(&self.inet6);
+            create_tcp6_from_sock(sk, inet6)
+        })
+    }
 }
 
 fn create_tcp6_arc() -> Result<Arc<Tcp6Sock>, KernelError> {
-    create_tcp6_arc_in(crate::net::current_net_ns())
-}
-
-fn create_tcp6_arc_in(net: crate::ns::NetRef) -> Result<Arc<Tcp6Sock>, KernelError> {
+    let net = crate::net::current_net_ns();
     let sk = Sock::new(net.clone(), AF_INET6, SOCK_STREAM, IPPROTO_TCP);
     let rmem = sk.net.sysctl.tcp_rmem[1].load(Ordering::Relaxed).max(1) as u32;
     let wmem = sk.net.sysctl.tcp_wmem[1].load(Ordering::Relaxed).max(1) as u32;
     sk.init_bufs(rmem, wmem);
     let inet6 = Inet6::new(&net);
+    create_tcp6_from_sock(sk, inet6)
+}
+
+fn create_tcp6_from_sock(sk: Sock, inet6: Inet6) -> Result<Arc<Tcp6Sock>, KernelError> {
+    let net = sk.net.clone();
     let live = try_arc(Live::default())?;
     let cfg = tcp::cfg(&net);
     let mut cb = TcpCb::try_new_box(cfg, Arc::clone(&live), Arc::clone(&net.tcp_net))?;
@@ -993,32 +1201,32 @@ impl ProtoOps for Tcp6Sock {
 
         // Dual-stack wildcard `[::]:P` with `!v6only`: also bind a shadow IPv4 socket
         // on `0.0.0.0:P` so IPv4 port conflicts and IPv4 accept work transparently.
+        let Some(me) = self.me.upgrade() else {
+            return Err(KernelError::InvalidArgument);
+        };
+        let reuseaddr = self.sk.flag(sf::REUSEADDR);
+        let reuseport = self.sk.flag(sf::REUSEPORT);
         let mut shadow_v4: Option<Arc<dyn ProtoOps>> = None;
         let port = if sa.addr.is_unspecified() && !self.inet6.v6only() {
             let s4 = tcp::create()?;
             propagate_v4_opts(&self.sk, &*s4);
-            if let Some(me) = self.me.upgrade() {
-                let p: Arc<dyn ProtoOps> = me;
-                s4.sk().set_wake_peer(Arc::downgrade(&p));
-            }
+            let p_dyn: Arc<dyn ProtoOps> = me.clone();
+            s4.sk().set_wake_peer(Arc::downgrade(&p_dyn));
             s4.bind(&encode_sin4(Ipv4Addr(0), sa.port))?;
             let bound_name = s4.getname(false)?;
             let p = u16::from_be_bytes([bound_name[2], bound_name[3]]);
-            let reuse = self.sk.flag(sf::REUSEADDR) || self.sk.flag(sf::REUSEPORT);
-            if tcp6_port_in_use(self.sk.net.id, sa.addr, p, reuse) {
-                s4.release();
-                return Err(KernelError::AddressInUse);
+            match tcp6_try_bind(&me, &self.sk.net, sa.addr, p, reuseaddr, reuseport) {
+                Ok(reserved) => {
+                    shadow_v4 = Some(s4);
+                    reserved
+                }
+                Err(e) => {
+                    s4.release();
+                    return Err(e);
+                }
             }
-            shadow_v4 = Some(s4);
-            p
-        } else if sa.port == 0 {
-            alloc_ephemeral_port6(&self.sk.net, sa.addr)?
         } else {
-            let reuse = self.sk.flag(sf::REUSEADDR) || self.sk.flag(sf::REUSEPORT);
-            if tcp6_port_in_use(self.sk.net.id, sa.addr, sa.port, reuse) {
-                return Err(KernelError::AddressInUse);
-            }
-            sa.port
+            tcp6_try_bind(&me, &self.sk.net, sa.addr, sa.port, reuseaddr, reuseport)?
         };
 
         {
@@ -1028,9 +1236,6 @@ impl ProtoOps for Tcp6Sock {
             g.scope_id = scope_id;
             g.bound = true;
             g.v4_listener = shadow_v4;
-        }
-        if let Some(me) = self.me.upgrade() {
-            tcp6_add_bound(&me);
         }
         Ok(())
     }
@@ -1044,31 +1249,63 @@ impl ProtoOps for Tcp6Sock {
             (backlog as usize).min(somax)
         };
 
-        let (already_bound, has_v4_conn, existing_v4_l) = {
+        let (state, already_bound, has_v4_conn, existing_v4_l) = {
             let g = self.inner.lock();
-            (g.bound, g.v4_conn.is_some(), g.v4_listener.clone())
+            (
+                g.cb.state,
+                g.bound,
+                g.v4_conn.is_some(),
+                g.v4_listener.clone(),
+            )
         };
-        if has_v4_conn {
+        // Linux inet_listen: only CLOSE or LISTEN sockets may call listen().
+        if has_v4_conn || !matches!(state, TcpState::Closed | TcpState::Listen) {
             return Err(KernelError::InvalidArgument);
         }
 
         // Auto-bind outside `self.inner` so we never nest `self.inner` -> `TCP6_TABLE`.
+        let Some(me) = self.me.upgrade() else {
+            return Err(KernelError::InvalidArgument);
+        };
         let mut new_v4_l: Option<Arc<dyn ProtoOps>> = None;
         let mut auto_port = 0u16;
         if !already_bound {
+            let reuseaddr = self.sk.flag(sf::REUSEADDR);
+            let reuseport = self.sk.flag(sf::REUSEPORT);
             if !self.inet6.v6only() {
                 let s4 = tcp::create()?;
                 propagate_v4_opts(&self.sk, &*s4);
-                if let Some(me) = self.me.upgrade() {
-                    let p: Arc<dyn ProtoOps> = me;
-                    s4.sk().set_wake_peer(Arc::downgrade(&p));
-                }
+                let p_dyn: Arc<dyn ProtoOps> = me.clone();
+                s4.sk().set_wake_peer(Arc::downgrade(&p_dyn));
                 s4.bind(&encode_sin4(Ipv4Addr(0), 0))?;
                 let bn = s4.getname(false)?;
-                auto_port = u16::from_be_bytes([bn[2], bn[3]]);
-                new_v4_l = Some(s4);
+                let p = u16::from_be_bytes([bn[2], bn[3]]);
+                match tcp6_try_bind(
+                    &me,
+                    &self.sk.net,
+                    Ipv6Addr::UNSPECIFIED,
+                    p,
+                    reuseaddr,
+                    reuseport,
+                ) {
+                    Ok(reserved) => {
+                        auto_port = reserved;
+                        new_v4_l = Some(s4);
+                    }
+                    Err(e) => {
+                        s4.release();
+                        return Err(e);
+                    }
+                }
             } else {
-                auto_port = alloc_ephemeral_port6(&self.sk.net, Ipv6Addr::UNSPECIFIED)?;
+                auto_port = tcp6_try_bind(
+                    &me,
+                    &self.sk.net,
+                    Ipv6Addr::UNSPECIFIED,
+                    0,
+                    reuseaddr,
+                    reuseport,
+                )?;
             }
         }
 
@@ -1076,6 +1313,9 @@ impl ProtoOps for Tcp6Sock {
         if let Some(ref l4) = v4_l
             && let Err(e) = l4.listen(backlog)
         {
+            if !already_bound {
+                tcp6_remove(Arc::as_ptr(&me));
+            }
             if let Some(s4) = new_v4_l {
                 s4.release();
             }
@@ -1095,9 +1335,8 @@ impl ProtoOps for Tcp6Sock {
             g.cb.state = TcpState::Listen;
         }
         self.sk.set_flag(sf::ACCEPTCONN, true);
-        if let Some(me) = self.me.upgrade() {
-            tcp6_add_listener(&me);
-        }
+        tcp6_mark_listening(Arc::as_ptr(&me));
+        tcp6_add_listener(&me);
         Ok(())
     }
 
@@ -1230,8 +1469,17 @@ impl ProtoOps for Tcp6Sock {
             let p = self.inner.lock().lport;
             if p != 0 {
                 p
+            } else if let Some(me) = self.me.upgrade() {
+                tcp6_try_bind(
+                    &me,
+                    &self.sk.net,
+                    laddr,
+                    0,
+                    self.sk.flag(sf::REUSEADDR),
+                    self.sk.flag(sf::REUSEPORT),
+                )?
             } else {
-                alloc_ephemeral_port6(&self.sk.net, laddr)?
+                return Err(KernelError::InvalidArgument);
             }
         };
 
@@ -1449,6 +1697,8 @@ impl ProtoOps for Tcp6Sock {
                 Some(self.inet6.setsockopt(&self.sk, opt, v, bound))
             }
             IPPROTO_TCP => Some(self.setsockopt_tcp(opt, v)),
+            SOL_SOCKET if opt == SO_KEEPALIVE => Some(self.set_keepalive(v)),
+            SOL_SOCKET if opt == SO_RCVLOWAT => Some(self.set_rcvlowat(v)),
             SOL_SOCKET => None,
             _ => None,
         }
@@ -1755,6 +2005,11 @@ impl Tcp6Sock {
                     return Err(KernelError::InvalidArgument);
                 }
                 g.cb.opts.keepidle = val as u32;
+                g.cb.arm_keepalive(now_ms());
+                let due = g.cb.next_timer();
+                g.timer_due = due;
+                drop(g);
+                self.arm_timer(due);
                 Ok(())
             }
             TCP_KEEPINTVL => {
@@ -1829,6 +2084,32 @@ impl Tcp6Sock {
             }
             _ => Err(KernelError::NoProtocolOption),
         }
+    }
+
+    fn set_keepalive(&self, v: OptIn) -> Result<(), KernelError> {
+        let on = v.int()? != 0;
+        let due = {
+            let mut g = self.inner.lock();
+            self.sk.set_flag(sf::KEEPALIVE, on);
+            g.cb.set_keepalive(on, now_ms());
+            let d = g.cb.next_timer();
+            g.timer_due = d;
+            d
+        };
+        self.arm_timer(due);
+        Ok(())
+    }
+
+    fn set_rcvlowat(&self, v: OptIn) -> Result<(), KernelError> {
+        let val = v.int()?;
+        let val = if val < 0 { i32::MAX } else { val };
+        {
+            let mut g = self.inner.lock();
+            let v = g.cb.set_rcvlowat(val);
+            self.sk.set_rcvlowat(v);
+        }
+        self.sk.data_ready();
+        Ok(())
     }
 }
 
@@ -1923,7 +2204,7 @@ pub fn tcp6_rcv(
     }
 }
 
-/// Handle an ICMPv6 error referencing a TCP6 connection.
+/// Handle an ICMPv6 error referencing a TCP6 connection (Linux `tcp_v6_err`).
 pub fn tcp6_err(net: &NetNamespace, err: &Icmp6Err) {
     let Some(conn) = tcp6_find_conn(
         net.id,
@@ -1934,35 +2215,45 @@ pub fn tcp6_err(net: &NetNamespace, err: &Icmp6Err) {
     ) else {
         return;
     };
-    if err.ty == crate::net::icmpv6::ty::PKT_TOOBIG {
-        let mut out = Out::default();
-        let (laddr, lport, raddr, rport, scope_id, due);
-        {
-            let mut g = conn.inner.lock();
-            g.cb.pmtu(err.info.max(ipv6::IPV6_MIN_MTU), now_ms(), &mut out);
-            laddr = g.laddr;
-            lport = g.lport;
-            raddr = g.raddr;
-            rport = g.rport;
-            scope_id = g.scope_id;
-            due = g.cb.next_timer();
-            g.timer_due = due;
-        }
-        conn.apply_out(out, laddr, lport, raddr, rport, scope_id, due);
-        return;
-    }
+    let recverr = conn.inet6.flag(ip6f::RECVERR);
     let mut out = Out::default();
-    let (abort, laddr, lport, raddr, rport, scope_id, due);
+    let (apply, hard_err, laddr, lport, raddr, rport, scope_id, due);
     {
         let mut g = conn.inner.lock();
-        if g.cb.state == TcpState::SynSent {
-            // Hard ICMPv6 error during connect(): fail socket and wake connect().
+        if matches!(g.cb.state, TcpState::Closed | TcpState::Listen) {
+            return;
+        }
+        // RFC 5927 / Linux tcp_v6_err: reject ICMPv6 errors whose quoted TCP
+        // sequence number falls outside [snd_una, snd_max].
+        if !cb::between(err.inner_seq, g.cb.snd_una, g.cb.snd_max) {
+            net.mib.net.inc(LINUX_MIB_OUTOFWINDOWICMPS);
+            return;
+        }
+        if err.ty == crate::net::icmpv6::ty::PKT_TOOBIG {
+            g.cb.pmtu(err.info.max(ipv6::IPV6_MIN_MTU), now_ms(), &mut out);
+            apply = true;
+            hard_err = false;
+        } else {
             let kerr =
                 KernelError::from_errno(err.errno as i32).unwrap_or(KernelError::HostUnreachable);
-            g.cb.fail(kerr, &mut out);
-            abort = true;
-        } else {
-            abort = false;
+            match g.cb.state {
+                TcpState::SynSent | TcpState::SynReceived => {
+                    // Hard ICMPv6 error during handshake: fail socket and wake connect().
+                    g.cb.fail(kerr, &mut out);
+                    apply = true;
+                    hard_err = false;
+                }
+                _ if recverr => {
+                    apply = false;
+                    hard_err = true;
+                }
+                _ => {
+                    // Established/other states without IPV6_RECVERR: record soft error only.
+                    g.cb.soft_err = Some(kerr);
+                    apply = false;
+                    hard_err = false;
+                }
+            }
         }
         laddr = g.laddr;
         lport = g.lport;
@@ -1972,10 +2263,10 @@ pub fn tcp6_err(net: &NetNamespace, err: &Icmp6Err) {
         due = g.cb.next_timer();
         g.timer_due = due;
     }
-    if abort {
+    if apply {
         conn.apply_out(out, laddr, lport, raddr, rport, scope_id, due);
-        return;
+    } else if hard_err {
+        conn.sk.store_err(err.errno);
+        conn.sk.error_report();
     }
-    conn.sk.store_err(err.errno);
-    conn.sk.error_report();
 }
