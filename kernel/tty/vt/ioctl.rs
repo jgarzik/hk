@@ -285,190 +285,126 @@ fn tioclinux(tty: &Tty, arg: u64) -> Result<i64, KernelError> {
     }
 }
 
-/// Dispatch a VT/KD ioctl on virtual console `vc_idx` (`0..63`).
-pub fn vt_ioctl(
+fn require_vt_perm(perm: bool) -> Result<(), KernelError> {
+    if perm {
+        Ok(())
+    } else {
+        Err(KernelError::NotPermitted)
+    }
+}
+
+fn kd_sound_hz(divisor: u64) -> u32 {
+    PIT_TICK_RATE
+        .checked_div(divisor)
+        .map_or(0, |v| v.min(u64::from(u32::MAX)) as u32)
+}
+
+fn put_vt_user<T: crate::util::pod::IntoBytes>(arg: u64, val: T) -> Result<i64, KernelError> {
+    put_user(arg, val)?;
+    Ok(0)
+}
+
+fn vt_kd_ioctl(
     vc_idx: usize,
     tty: &Tty,
-    _file: &File,
     cmd: u32,
     arg: u64,
-) -> Result<i64, KernelError> {
-    let perm = is_caller_ctty(tty) || capable(CAP_SYS_TTY_CONFIG);
-
-    match cmd {
-        KDGKBTYPE => {
-            put_user(arg, KB_101)?;
-            Ok(0)
-        }
-        KIOCSOUND => {
-            if !perm {
-                return Err(KernelError::NotPermitted);
-            }
-            let hz = PIT_TICK_RATE
-                .checked_div(arg)
-                .map_or(0, |v| v.min(u64::from(u32::MAX)) as u32);
-            kd_mksound(hz, 0);
-            Ok(0)
-        }
-        KDMKTONE => {
-            if !perm {
-                return Err(KernelError::NotPermitted);
-            }
+    perm: bool,
+) -> Option<Result<i64, KernelError>> {
+    let res = match cmd {
+        KDGKBTYPE => put_vt_user(arg, KB_101),
+        KIOCSOUND => require_vt_perm(perm).map(|()| {
+            kd_mksound(kd_sound_hz(arg), 0);
+            0
+        }),
+        KDMKTONE => require_vt_perm(perm).map(|()| {
             let ms = ((arg >> 16) & 0xffff) as u32;
             let count = if ms != 0 { arg & 0xffff } else { 0 };
-            let hz = PIT_TICK_RATE
-                .checked_div(count)
-                .map_or(0, |v| v.min(u64::from(u32::MAX)) as u32);
-            kd_mksound(hz, ms);
-            Ok(0)
-        }
-        KDFONTOP => {
-            con_font_op(vc_idx, arg, perm)?;
-            Ok(0)
-        }
-        GIO_CMAP => {
-            con_get_cmap(arg)?;
-            Ok(0)
-        }
-        PIO_CMAP => {
-            con_set_cmap(arg, perm)?;
-            Ok(0)
-        }
-        GIO_SCRNMAP => {
-            con_get_scrnmap(arg)?;
-            Ok(0)
-        }
-        PIO_SCRNMAP => {
-            con_set_scrnmap(arg, perm)?;
-            Ok(0)
-        }
-        GIO_UNISCRNMAP => {
-            con_get_uniscrnmap(arg)?;
-            Ok(0)
-        }
-        PIO_UNISCRNMAP => {
-            con_set_uniscrnmap(arg, perm)?;
-            Ok(0)
-        }
-        GIO_UNIMAP => {
-            con_get_unimap(vc_idx, arg, perm)?;
-            Ok(0)
-        }
-        PIO_UNIMAP => {
-            con_set_unimap(vc_idx, arg, perm)?;
-            Ok(0)
-        }
-        PIO_UNIMAPCLR => {
-            con_clear_unimap(vc_idx, arg, perm)?;
-            Ok(0)
-        }
-        KDGETLED => {
-            put_user(arg, vt_do_kdgetled())?;
-            Ok(0)
-        }
-        KDSETLED => {
-            if !perm {
-                return Err(KernelError::NotPermitted);
-            }
+            kd_mksound(kd_sound_hz(count), ms);
+            0
+        }),
+        KDFONTOP => con_font_op(vc_idx, arg, perm).map(|()| 0),
+        GIO_CMAP => con_get_cmap(arg).map(|()| 0),
+        PIO_CMAP => con_set_cmap(arg, perm).map(|()| 0),
+        GIO_SCRNMAP => con_get_scrnmap(arg).map(|()| 0),
+        PIO_SCRNMAP => con_set_scrnmap(arg, perm).map(|()| 0),
+        GIO_UNISCRNMAP => con_get_uniscrnmap(arg).map(|()| 0),
+        PIO_UNISCRNMAP => con_set_uniscrnmap(arg, perm).map(|()| 0),
+        GIO_UNIMAP => con_get_unimap(vc_idx, arg, perm).map(|()| 0),
+        PIO_UNIMAP => con_set_unimap(vc_idx, arg, perm).map(|()| 0),
+        PIO_UNIMAPCLR => con_clear_unimap(vc_idx, arg, perm).map(|()| 0),
+        KDGETLED => put_vt_user(arg, vt_do_kdgetled()),
+        KDSETLED => require_vt_perm(perm).map(|()| {
             vt_do_kdsetled(vc_idx, arg);
-            Ok(0)
-        }
-        KDGKBLED => {
-            put_user(arg, vt_do_kdgkbled(vc_idx))?;
-            Ok(0)
-        }
-        KDSKBLED => {
-            if !perm {
-                return Err(KernelError::NotPermitted);
-            }
-            vt_do_kdskbled(vc_idx, arg)?;
-            Ok(0)
-        }
-        KDGETMODE => {
-            let mode = super::vc_kd_mode(vc_idx);
-            put_user(arg, i32::from(mode))?;
-            Ok(0)
-        }
-        KDSETMODE => {
-            if !perm {
-                return Err(KernelError::NotPermitted);
-            }
+            0
+        }),
+        KDGKBLED => put_vt_user(arg, vt_do_kdgkbled(vc_idx)),
+        KDSKBLED => require_vt_perm(perm)
+            .and_then(|()| vt_do_kdskbled(vc_idx, arg))
+            .map(|()| 0),
+        KDGETMODE => put_vt_user(arg, i32::from(super::vc_kd_mode(vc_idx))),
+        KDSETMODE => require_vt_perm(perm).and_then(|()| {
             let g = CONSOLE_SEM.lock();
             vt_kdsetmode_locked(vc_idx, arg, &g)?;
             Ok(0)
-        }
-        KDGKBMODE => {
-            put_user(arg, vt_do_kdgkbmode(vc_idx))?;
-            Ok(0)
-        }
-        KDSKBMODE => {
-            if !perm {
-                return Err(KernelError::NotPermitted);
-            }
+        }),
+        KDGKBMODE => put_vt_user(arg, vt_do_kdgkbmode(vc_idx)),
+        KDSKBMODE => require_vt_perm(perm).and_then(|()| {
             vt_do_kdskbmode(vc_idx, arg)?;
             tty.flush_input();
             Ok(0)
-        }
-        KDGKBMETA => {
-            put_user(arg, vt_do_kdgkbmeta(vc_idx))?;
-            Ok(0)
-        }
-        KDSKBMETA => {
-            if !perm {
-                return Err(KernelError::NotPermitted);
-            }
-            vt_do_kdskbmeta(vc_idx, arg)?;
-            Ok(0)
-        }
-        KDGKBENT => {
-            vt_do_kdsk_ioctl(vc_idx, false, arg, perm)?;
-            Ok(0)
-        }
-        KDSKBENT => {
-            vt_do_kdsk_ioctl(vc_idx, true, arg, perm)?;
-            Ok(0)
-        }
-        KDGKBSENT => {
-            vt_do_kdgkb_ioctl(false, arg, perm)?;
-            Ok(0)
-        }
-        KDSKBSENT => {
-            vt_do_kdgkb_ioctl(true, arg, perm)?;
-            Ok(0)
-        }
-        KDGKBDIACR => {
-            vt_do_diacrit(false, false, arg, perm)?;
-            Ok(0)
-        }
-        KDSKBDIACR => {
-            vt_do_diacrit(true, false, arg, perm)?;
-            Ok(0)
-        }
-        KDGKBDIACRUC => {
-            vt_do_diacrit(false, true, arg, perm)?;
-            Ok(0)
-        }
-        KDSKBDIACRUC => {
-            vt_do_diacrit(true, true, arg, perm)?;
-            Ok(0)
-        }
-        KDGETKEYCODE => {
-            vt_do_kbkeycode_ioctl(false, arg, perm)?;
-            Ok(0)
-        }
-        KDSETKEYCODE => {
-            vt_do_kbkeycode_ioctl(true, arg, perm)?;
-            Ok(0)
-        }
-        KDKBDREP => {
-            vt_do_kdkbdrep(arg)?;
-            Ok(0)
-        }
-        KDSIGACCEPT => {
-            vt_do_kdsigaccept(arg, perm, current_task_pid())?;
-            Ok(0)
-        }
+        }),
+        KDGKBMETA => put_vt_user(arg, vt_do_kdgkbmeta(vc_idx)),
+        KDSKBMETA => require_vt_perm(perm)
+            .and_then(|()| vt_do_kdskbmeta(vc_idx, arg))
+            .map(|()| 0),
+        KDGKBENT => vt_do_kdsk_ioctl(vc_idx, false, arg, perm).map(|()| 0),
+        KDSKBENT => vt_do_kdsk_ioctl(vc_idx, true, arg, perm).map(|()| 0),
+        KDGKBSENT => vt_do_kdgkb_ioctl(false, arg, perm).map(|()| 0),
+        KDSKBSENT => vt_do_kdgkb_ioctl(true, arg, perm).map(|()| 0),
+        KDGKBDIACR => vt_do_diacrit(false, false, arg, perm).map(|()| 0),
+        KDSKBDIACR => vt_do_diacrit(true, false, arg, perm).map(|()| 0),
+        KDGKBDIACRUC => vt_do_diacrit(false, true, arg, perm).map(|()| 0),
+        KDSKBDIACRUC => vt_do_diacrit(true, true, arg, perm).map(|()| 0),
+        KDGETKEYCODE => vt_do_kbkeycode_ioctl(false, arg, perm).map(|()| 0),
+        KDSETKEYCODE => vt_do_kbkeycode_ioctl(true, arg, perm).map(|()| 0),
+        KDKBDREP => vt_do_kdkbdrep(arg).map(|()| 0),
+        KDSIGACCEPT => vt_do_kdsigaccept(arg, perm, current_task_pid()).map(|()| 0),
         TIOCLINUX => tioclinux(tty, arg),
+        _ => return None,
+    };
+    Some(res)
+}
+
+fn vt_resizex(arg: u64) -> Result<i64, KernelError> {
+    let mut v: VtConsize = get_user(arg)?;
+    if v.v_clin > 32 {
+        return Err(KernelError::InvalidArgument);
+    }
+    if v.v_clin != 0 && v.v_vlin != 0 {
+        let rows = v.v_vlin / v.v_clin;
+        if v.v_rows != rows {
+            if v.v_rows != 0 {
+                return Err(KernelError::InvalidArgument);
+            }
+            v.v_rows = rows;
+        }
+    }
+    if v.v_vcol != 0 && v.v_ccol != 0 {
+        let cols = v.v_vcol / v.v_ccol;
+        if v.v_cols != cols {
+            if v.v_cols != 0 {
+                return Err(KernelError::InvalidArgument);
+            }
+            v.v_cols = cols;
+        }
+    }
+    vt_resize_all(usize::from(v.v_cols), usize::from(v.v_rows))?;
+    Ok(0)
+}
+
+fn vt_console_ioctl(vc_idx: usize, cmd: u32, arg: u64, perm: bool) -> Result<i64, KernelError> {
+    match cmd {
         VT_GETMODE => {
             let mode = {
                 let g = CONSOLE_SEM.lock();
@@ -481,9 +417,7 @@ pub fn vt_ioctl(
             Ok(0)
         }
         VT_SETMODE => {
-            if !perm {
-                return Err(KernelError::NotPermitted);
-            }
+            require_vt_perm(perm)?;
             let mut mode: VtMode = get_user(arg)?;
             if mode.mode != VT_AUTO && mode.mode != VT_PROCESS {
                 return Err(KernelError::InvalidArgument);
@@ -527,30 +461,21 @@ pub fn vt_ioctl(
         VT_OPENQRY => {
             let found = {
                 let _g = CONSOLE_SEM.lock();
-                let mut res: i32 = -1;
-                for i in 0..MAX_NR_CONSOLES {
-                    if !vt_in_use(i) {
-                        res = (i + 1) as i32;
-                        break;
-                    }
-                }
-                res
+                (0..MAX_NR_CONSOLES)
+                    .find(|&i| !vt_in_use(i))
+                    .map_or(-1i32, |i| (i + 1) as i32)
             };
             put_user(arg, found)?;
             Ok(0)
         }
         VT_RELDISP => {
-            if !perm {
-                return Err(KernelError::NotPermitted);
-            }
+            require_vt_perm(perm)?;
             let mut g = CONSOLE_SEM.lock();
             vt_reldisp_locked(vc_idx, arg, &mut g)?;
             Ok(0)
         }
         VT_ACTIVATE => {
-            if !perm {
-                return Err(KernelError::NotPermitted);
-            }
+            require_vt_perm(perm)?;
             if arg == 0 || arg > MAX_NR_CONSOLES as u64 {
                 return Err(KernelError::NoDeviceOrAddress);
             }
@@ -563,9 +488,7 @@ pub fn vt_ioctl(
             Ok(0)
         }
         VT_SETACTIVATE => {
-            if !perm {
-                return Err(KernelError::NotPermitted);
-            }
+            require_vt_perm(perm)?;
             let mut vsa: VtSetActivate = get_user(arg)?;
             if vsa.console == 0 || vsa.console > MAX_NR_CONSOLES as u32 {
                 return Err(KernelError::NoDeviceOrAddress);
@@ -588,9 +511,7 @@ pub fn vt_ioctl(
             Ok(0)
         }
         VT_WAITACTIVE => {
-            if !perm {
-                return Err(KernelError::NotPermitted);
-            }
+            require_vt_perm(perm)?;
             if arg == 0 || arg > MAX_NR_CONSOLES as u64 {
                 return Err(KernelError::NoDeviceOrAddress);
             }
@@ -605,54 +526,20 @@ pub fn vt_ioctl(
             Ok(0)
         }
         VT_RESIZE => {
-            if !perm {
-                return Err(KernelError::NotPermitted);
-            }
+            require_vt_perm(perm)?;
             let sz: VtSizes = get_user(arg)?;
             vt_resize_all(usize::from(sz.v_cols), usize::from(sz.v_rows))?;
             Ok(0)
         }
         VT_RESIZEX => {
-            if !perm {
-                return Err(KernelError::NotPermitted);
-            }
-            let mut v: VtConsize = get_user(arg)?;
-            if v.v_clin > 32 {
-                return Err(KernelError::InvalidArgument);
-            }
-            if v.v_clin != 0 && v.v_vlin != 0 {
-                let rows = v.v_vlin / v.v_clin;
-                if v.v_rows != rows {
-                    if v.v_rows != 0 {
-                        return Err(KernelError::InvalidArgument);
-                    }
-                    v.v_rows = rows;
-                }
-            }
-            if v.v_vcol != 0 && v.v_ccol != 0 {
-                let cols = v.v_vcol / v.v_ccol;
-                if v.v_cols != cols {
-                    if v.v_cols != 0 {
-                        return Err(KernelError::InvalidArgument);
-                    }
-                    v.v_cols = cols;
-                }
-            }
-            vt_resize_all(usize::from(v.v_cols), usize::from(v.v_rows))?;
-            Ok(0)
+            require_vt_perm(perm)?;
+            vt_resizex(arg)
         }
-        VT_LOCKSWITCH => {
+        VT_LOCKSWITCH | VT_UNLOCKSWITCH => {
             if !capable(CAP_SYS_TTY_CONFIG) {
                 return Err(KernelError::NotPermitted);
             }
-            CONSOLE_SEM.lock().lock_switch = true;
-            Ok(0)
-        }
-        VT_UNLOCKSWITCH => {
-            if !capable(CAP_SYS_TTY_CONFIG) {
-                return Err(KernelError::NotPermitted);
-            }
-            CONSOLE_SEM.lock().lock_switch = false;
+            CONSOLE_SEM.lock().lock_switch = cmd == VT_LOCKSWITCH;
             Ok(0)
         }
         VT_GETHIFONTMASK => {
@@ -690,6 +577,21 @@ pub fn vt_ioctl(
         }
         _ => Err(KernelError::NotTty),
     }
+}
+
+/// Dispatch a VT/KD ioctl on virtual console `vc_idx` (`0..63`).
+pub fn vt_ioctl(
+    vc_idx: usize,
+    tty: &Tty,
+    _file: &File,
+    cmd: u32,
+    arg: u64,
+) -> Result<i64, KernelError> {
+    let perm = is_caller_ctty(tty) || capable(CAP_SYS_TTY_CONFIG);
+    if let Some(res) = vt_kd_ioctl(vc_idx, tty, cmd, arg, perm) {
+        return res;
+    }
+    vt_console_ioctl(vc_idx, cmd, arg, perm)
 }
 
 /// Expose `switch` helper for P6 keyboard Alt-Fn / Alt-Left/Right VT switches.

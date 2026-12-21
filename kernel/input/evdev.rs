@@ -536,6 +536,191 @@ fn bits_to_user<const W: usize>(
     Ok(n as i64)
 }
 
+fn evdev_keycode_ioctl(
+    dev: &InputDev,
+    write: bool,
+    size: usize,
+    arg: u64,
+) -> Result<i64, KernelError> {
+    if size == 8 {
+        let pair: [u32; 2] = get_user(arg)?;
+        let mut ke = InputKeymapEntry {
+            flags: 0,
+            len: 4,
+            index: 0,
+            keycode: if write { pair[1] } else { 0 },
+            scancode: [0; 32],
+        };
+        ke.scancode[..4].copy_from_slice(&pair[0].to_ne_bytes());
+        if write {
+            dev.set_keycode(&ke)?;
+        } else {
+            dev.get_keycode(&mut ke)?;
+            put_user(arg, [pair[0], ke.keycode])?;
+        }
+        Ok(0)
+    } else if size == size_of::<InputKeymapEntry>() {
+        let mut ke: InputKeymapEntry = get_user(arg)?;
+        if write {
+            dev.set_keycode(&ke)?;
+        } else {
+            dev.get_keycode(&mut ke)?;
+            put_user(arg, ke)?;
+        }
+        Ok(0)
+    } else {
+        Err(KernelError::InvalidArgument)
+    }
+}
+
+fn evdev_bits_ioctl(dev: &InputDev, ev: u16, arg: u64, size: usize) -> Result<i64, KernelError> {
+    let caps = dev.event_lock.lock().caps.clone();
+    match ev {
+        0 => bits_to_user(&caps.evbit, EV_CNT, arg, size),
+        EV_KEY => bits_to_user(&caps.keybit, KEY_CNT, arg, size),
+        EV_REL => bits_to_user(&caps.relbit, REL_CNT, arg, size),
+        EV_ABS => bits_to_user(&caps.absbit, ABS_CNT, arg, size),
+        EV_MSC => bits_to_user(&caps.mscbit, MSC_CNT, arg, size),
+        EV_LED => bits_to_user(&caps.ledbit, LED_CNT, arg, size),
+        EV_SND => bits_to_user(&caps.sndbit, SND_CNT, arg, size),
+        EV_SW => bits_to_user(&caps.swbit, SW_CNT, arg, size),
+        _ => {
+            let zero = Bitmap::<1>::new();
+            bits_to_user(&zero, 64, arg, size)
+        }
+    }
+}
+
+fn evdev_grab_ioctl(client: &Arc<EvdevClient>, arg: u64) -> Result<i64, KernelError> {
+    let _m = client.evdev.mutex.lock();
+    let Some(handle) = client.evdev.upgrade_handle() else {
+        return Err(KernelError::NoDevice);
+    };
+    if arg != 0 {
+        // Grab (Linux `evdev_grab` returns -EBUSY even if already grabbed by self).
+        {
+            let mut g = client.evdev.clients.lock();
+            if g.grab_client_id.is_some() {
+                return Err(KernelError::Busy);
+            }
+            g.grab_client_id = Some(client.id);
+        }
+        if let Err(e) = input_grab_device(&handle) {
+            let mut g = client.evdev.clients.lock();
+            if g.grab_client_id == Some(client.id) {
+                g.grab_client_id = None;
+            }
+            return Err(e);
+        }
+        Ok(0)
+    } else {
+        let was_mine = {
+            let mut g = client.evdev.clients.lock();
+            if g.grab_client_id == Some(client.id) {
+                g.grab_client_id = None;
+                true
+            } else {
+                false
+            }
+        };
+        if !was_mine {
+            return Err(KernelError::InvalidArgument);
+        }
+        input_release_device(&handle);
+        Ok(0)
+    }
+}
+
+fn evdev_revoke_ioctl(client: &Arc<EvdevClient>, arg: u64) -> Result<i64, KernelError> {
+    if arg != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let _m = client.evdev.mutex.lock();
+    client.revoked.store(true, Ordering::Release);
+    let was_grabber = {
+        let mut g = client.evdev.clients.lock();
+        if g.grab_client_id == Some(client.id) {
+            g.grab_client_id = None;
+            true
+        } else {
+            false
+        }
+    };
+    if was_grabber && let Some(h) = client.evdev.upgrade_handle() {
+        input_release_device(&h);
+    }
+    client.wq.wake_all();
+    Ok(0)
+}
+
+fn evdev_get_mask(client: &Arc<EvdevClient>, arg: u64) -> Result<i64, KernelError> {
+    let mask: InputMask = get_user(arg)?;
+    if mask.type_ > EV_MAX as u32 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let total_sz = mask.codes_size as usize;
+    let mut tmp = [0u8; 128];
+    let sz = total_sz.min(tmp.len());
+    {
+        let ring = client.ring.lock();
+        let m = &ring.masks;
+        let copied = match mask.type_ as u16 {
+            0 => m.ev.copy_bytes(&mut tmp[..sz], EV_CNT),
+            EV_KEY => m.key.copy_bytes(&mut tmp[..sz], KEY_CNT),
+            EV_REL => m.rel.copy_bytes(&mut tmp[..sz], REL_CNT),
+            EV_ABS => m.abs.copy_bytes(&mut tmp[..sz], ABS_CNT),
+            EV_MSC => m.msc.copy_bytes(&mut tmp[..sz], MSC_CNT),
+            EV_SW => m.sw.copy_bytes(&mut tmp[..sz], SW_CNT),
+            EV_LED => m.led.copy_bytes(&mut tmp[..sz], LED_CNT),
+            EV_SND => m.snd.copy_bytes(&mut tmp[..sz], SND_CNT),
+            _ => 0,
+        };
+        if copied < sz {
+            tmp[copied..sz].fill(0);
+        }
+    }
+    if sz > 0 {
+        copy_to_user(mask.codes_ptr, &tmp[..sz])?;
+    }
+    // Zero any caller bytes beyond our 128-byte bitmap window.
+    if total_sz > tmp.len() {
+        let zeros = [0u8; 128];
+        let mut off = tmp.len();
+        while off < total_sz {
+            let chunk = (total_sz - off).min(zeros.len());
+            copy_to_user(mask.codes_ptr.wrapping_add(off as u64), &zeros[..chunk])?;
+            off += chunk;
+        }
+    }
+    Ok(0)
+}
+
+fn evdev_set_mask(client: &Arc<EvdevClient>, arg: u64) -> Result<i64, KernelError> {
+    let mask: InputMask = get_user(arg)?;
+    if mask.type_ > EV_MAX as u32 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mut tmp = [0u8; 128];
+    let sz = (mask.codes_size as usize).min(tmp.len());
+    if sz > 0 {
+        copy_from_user(&mut tmp[..sz], mask.codes_ptr, sz)?;
+    }
+    let mut ring = client.ring.lock();
+    let m = &mut ring.masks;
+    match mask.type_ as u16 {
+        0 => m.ev.load_bytes(&tmp[..sz]),
+        EV_KEY => m.key.load_bytes(&tmp[..sz]),
+        EV_REL => m.rel.load_bytes(&tmp[..sz]),
+        EV_ABS => m.abs.load_bytes(&tmp[..sz]),
+        EV_MSC => m.msc.load_bytes(&tmp[..sz]),
+        EV_SW => m.sw.load_bytes(&tmp[..sz]),
+        EV_LED => m.led.load_bytes(&tmp[..sz]),
+        EV_SND => m.snd.load_bytes(&tmp[..sz]),
+        _ => {}
+    }
+    Ok(0)
+}
+
 fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: IoctlCmd, arg: u64) -> Result<i64, KernelError> {
     if cmd.ty() != b'E' {
         return Err(KernelError::NotTty);
@@ -546,17 +731,16 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: IoctlCmd, arg: u64) -> Result<i64
     let dev = &client.evdev.dev;
 
     match (nr, dir) {
-        // EVIOCGVERSION
+        // EVIOCGVERSION / EVIOCGID
         (0x01, IocDir::Read) => {
             put_user(arg, EV_VERSION)?;
             Ok(0)
         }
-        // EVIOCGID
         (0x02, IocDir::Read) => {
             put_user(arg, dev.id)?;
             Ok(0)
         }
-        // EVIOCGREP
+        // EVIOCGREP / EVIOCSREP
         (0x03, IocDir::Read) => {
             let rep = {
                 let st = dev.event_lock.lock();
@@ -568,7 +752,6 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: IoctlCmd, arg: u64) -> Result<i64
             put_user(arg, rep)?;
             Ok(0)
         }
-        // EVIOCSREP
         (0x03, IocDir::Write) => {
             let rep: [u32; 2] = get_user(arg)?;
             {
@@ -580,52 +763,9 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: IoctlCmd, arg: u64) -> Result<i64
             }
             Ok(0)
         }
-        // EVIOCGKEYCODE / EVIOCGKEYCODE_V2
-        (0x04, IocDir::Read) => {
-            if size == 8 {
-                let pair: [u32; 2] = get_user(arg)?;
-                let mut ke = InputKeymapEntry {
-                    flags: 0,
-                    len: 4,
-                    index: 0,
-                    keycode: 0,
-                    scancode: [0; 32],
-                };
-                ke.scancode[..4].copy_from_slice(&pair[0].to_ne_bytes());
-                dev.get_keycode(&mut ke)?;
-                put_user(arg, [pair[0], ke.keycode])?;
-                Ok(0)
-            } else if size == size_of::<InputKeymapEntry>() {
-                let mut ke: InputKeymapEntry = get_user(arg)?;
-                dev.get_keycode(&mut ke)?;
-                put_user(arg, ke)?;
-                Ok(0)
-            } else {
-                Err(KernelError::InvalidArgument)
-            }
-        }
-        // EVIOCSKEYCODE / EVIOCSKEYCODE_V2
-        (0x04, IocDir::Write) => {
-            if size == 8 {
-                let pair: [u32; 2] = get_user(arg)?;
-                let mut ke = InputKeymapEntry {
-                    flags: 0,
-                    len: 4,
-                    index: 0,
-                    keycode: pair[1],
-                    scancode: [0; 32],
-                };
-                ke.scancode[..4].copy_from_slice(&pair[0].to_ne_bytes());
-                dev.set_keycode(&ke)?;
-                Ok(0)
-            } else if size == size_of::<InputKeymapEntry>() {
-                let ke: InputKeymapEntry = get_user(arg)?;
-                dev.set_keycode(&ke)?;
-                Ok(0)
-            } else {
-                Err(KernelError::InvalidArgument)
-            }
-        }
+        // EVIOCGKEYCODE / EVIOCSKEYCODE (v1 and v2)
+        (0x04, IocDir::Read) => evdev_keycode_ioctl(dev, false, size, arg),
+        (0x04, IocDir::Write) => evdev_keycode_ioctl(dev, true, size, arg),
         // EVIOCGNAME / EVIOCGPHYS / EVIOCGUNIQ / EVIOCGPROP
         (0x06, IocDir::Read) => str_to_user(&dev.name, arg, size),
         (0x07, IocDir::Read) => str_to_user(&dev.phys, arg, size),
@@ -652,25 +792,8 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: IoctlCmd, arg: u64) -> Result<i64
             bits_to_user(&bm, SW_CNT, arg, size)
         }
         // EVIOCGBIT(ev, len)
-        (0x20..=0x3f, IocDir::Read) => {
-            let ev = u16::from(nr - 0x20);
-            let caps = dev.event_lock.lock().caps.clone();
-            match ev {
-                0 => bits_to_user(&caps.evbit, EV_CNT, arg, size),
-                EV_KEY => bits_to_user(&caps.keybit, KEY_CNT, arg, size),
-                EV_REL => bits_to_user(&caps.relbit, REL_CNT, arg, size),
-                EV_ABS => bits_to_user(&caps.absbit, ABS_CNT, arg, size),
-                EV_MSC => bits_to_user(&caps.mscbit, MSC_CNT, arg, size),
-                EV_LED => bits_to_user(&caps.ledbit, LED_CNT, arg, size),
-                EV_SND => bits_to_user(&caps.sndbit, SND_CNT, arg, size),
-                EV_SW => bits_to_user(&caps.swbit, SW_CNT, arg, size),
-                _ => {
-                    let zero = Bitmap::<1>::new();
-                    bits_to_user(&zero, 64, arg, size)
-                }
-            }
-        }
-        // EVIOCGABS(abs)
+        (0x20..=0x3f, IocDir::Read) => evdev_bits_ioctl(dev, u16::from(nr - 0x20), arg, size),
+        // EVIOCGABS(abs) / EVIOCSABS(abs)
         (0x40..=0x7f, IocDir::Read) => {
             let abs = usize::from(nr - 0x40);
             let info = dev
@@ -682,7 +805,6 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: IoctlCmd, arg: u64) -> Result<i64
             put_user(arg, info)?;
             Ok(0)
         }
-        // EVIOCSABS(abs)
         (0xc0..=0xff, IocDir::Write) => {
             let abs = usize::from(nr - 0xc0);
             let info: InputAbsInfo = get_user(arg)?;
@@ -693,137 +815,11 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: IoctlCmd, arg: u64) -> Result<i64
             arr[abs] = info;
             Ok(0)
         }
-        // EVIOCGRAB
-        (0x90, IocDir::Write) => {
-            let _m = client.evdev.mutex.lock();
-            let Some(handle) = client.evdev.upgrade_handle() else {
-                return Err(KernelError::NoDevice);
-            };
-            if arg != 0 {
-                // Grab (Linux `evdev_grab` returns -EBUSY even if already grabbed by self).
-                {
-                    let mut g = client.evdev.clients.lock();
-                    if g.grab_client_id.is_some() {
-                        return Err(KernelError::Busy);
-                    }
-                    g.grab_client_id = Some(client.id);
-                }
-                if let Err(e) = input_grab_device(&handle) {
-                    let mut g = client.evdev.clients.lock();
-                    if g.grab_client_id == Some(client.id) {
-                        g.grab_client_id = None;
-                    }
-                    return Err(e);
-                }
-                Ok(0)
-            } else {
-                // Ungrab
-                let was_mine = {
-                    let mut g = client.evdev.clients.lock();
-                    if g.grab_client_id == Some(client.id) {
-                        g.grab_client_id = None;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if !was_mine {
-                    return Err(KernelError::InvalidArgument);
-                }
-                input_release_device(&handle);
-                Ok(0)
-            }
-        }
-        // EVIOCREVOKE
-        (0x91, IocDir::Write) => {
-            if arg != 0 {
-                return Err(KernelError::InvalidArgument);
-            }
-            let _m = client.evdev.mutex.lock();
-            client.revoked.store(true, Ordering::Release);
-            let was_grabber = {
-                let mut g = client.evdev.clients.lock();
-                if g.grab_client_id == Some(client.id) {
-                    g.grab_client_id = None;
-                    true
-                } else {
-                    false
-                }
-            };
-            if was_grabber && let Some(h) = client.evdev.upgrade_handle() {
-                input_release_device(&h);
-            }
-            client.wq.wake_all();
-            Ok(0)
-        }
-        // EVIOCGMASK
-        (0x92, IocDir::Read) => {
-            let mask: InputMask = get_user(arg)?;
-            if mask.type_ > EV_MAX as u32 {
-                return Err(KernelError::InvalidArgument);
-            }
-            let total_sz = mask.codes_size as usize;
-            let mut tmp = [0u8; 128];
-            let sz = total_sz.min(tmp.len());
-            {
-                let ring = client.ring.lock();
-                let m = &ring.masks;
-                let copied = match mask.type_ as u16 {
-                    0 => m.ev.copy_bytes(&mut tmp[..sz], EV_CNT),
-                    EV_KEY => m.key.copy_bytes(&mut tmp[..sz], KEY_CNT),
-                    EV_REL => m.rel.copy_bytes(&mut tmp[..sz], REL_CNT),
-                    EV_ABS => m.abs.copy_bytes(&mut tmp[..sz], ABS_CNT),
-                    EV_MSC => m.msc.copy_bytes(&mut tmp[..sz], MSC_CNT),
-                    EV_SW => m.sw.copy_bytes(&mut tmp[..sz], SW_CNT),
-                    EV_LED => m.led.copy_bytes(&mut tmp[..sz], LED_CNT),
-                    EV_SND => m.snd.copy_bytes(&mut tmp[..sz], SND_CNT),
-                    _ => 0,
-                };
-                if copied < sz {
-                    tmp[copied..sz].fill(0);
-                }
-            }
-            if sz > 0 {
-                copy_to_user(mask.codes_ptr, &tmp[..sz])?;
-            }
-            // Zero any caller bytes beyond our 128-byte bitmap window.
-            if total_sz > tmp.len() {
-                let zeros = [0u8; 128];
-                let mut off = tmp.len();
-                while off < total_sz {
-                    let chunk = (total_sz - off).min(zeros.len());
-                    copy_to_user(mask.codes_ptr.wrapping_add(off as u64), &zeros[..chunk])?;
-                    off += chunk;
-                }
-            }
-            Ok(0)
-        }
-        // EVIOCSMASK
-        (0x93, IocDir::Write) => {
-            let mask: InputMask = get_user(arg)?;
-            if mask.type_ > EV_MAX as u32 {
-                return Err(KernelError::InvalidArgument);
-            }
-            let mut tmp = [0u8; 128];
-            let sz = (mask.codes_size as usize).min(tmp.len());
-            if sz > 0 {
-                copy_from_user(&mut tmp[..sz], mask.codes_ptr, sz)?;
-            }
-            let mut ring = client.ring.lock();
-            let m = &mut ring.masks;
-            match mask.type_ as u16 {
-                0 => m.ev.load_bytes(&tmp[..sz]),
-                EV_KEY => m.key.load_bytes(&tmp[..sz]),
-                EV_REL => m.rel.load_bytes(&tmp[..sz]),
-                EV_ABS => m.abs.load_bytes(&tmp[..sz]),
-                EV_MSC => m.msc.load_bytes(&tmp[..sz]),
-                EV_SW => m.sw.load_bytes(&tmp[..sz]),
-                EV_LED => m.led.load_bytes(&tmp[..sz]),
-                EV_SND => m.snd.load_bytes(&tmp[..sz]),
-                _ => {}
-            }
-            Ok(0)
-        }
+        // EVIOCGRAB / EVIOCREVOKE / EVIOCGMASK / EVIOCSMASK
+        (0x90, IocDir::Write) => evdev_grab_ioctl(client, arg),
+        (0x91, IocDir::Write) => evdev_revoke_ioctl(client, arg),
+        (0x92, IocDir::Read) => evdev_get_mask(client, arg),
+        (0x93, IocDir::Write) => evdev_set_mask(client, arg),
         // EVIOCSCLOCKID
         (0xa0, IocDir::Write) => {
             let clk: i32 = get_user(arg)?;
