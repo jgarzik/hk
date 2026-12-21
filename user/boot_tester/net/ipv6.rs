@@ -10,14 +10,14 @@
 
 use core::ffi::CStr;
 use hk_syscall::{
-    AF_INET, AF_INET6 as SYS_AF_INET6, CLONE_NEWNET, ICMP6_FILTER, IPPROTO_ICMPV6, IPPROTO_TCP,
-    IPV6_HOPLIMIT, IPV6_PKTINFO, IPV6_RECVHOPLIMIT, IPV6_RECVPKTINFO, IPV6_RECVTCLASS, IPV6_TCLASS,
-    IPV6_UNICAST_HOPS, IPV6_V6ONLY, IoOut, MsgIn, O_RDONLY, POLLIN, PollFd, SHUT_WR, SOCK_CLOEXEC,
-    SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, SOL_IPV6, SockAddrIn, SockAddrIn6, sys_accept_from,
-    sys_bind, sys_close, sys_connect, sys_exit, sys_fork, sys_getpeername, sys_getsockname,
-    sys_listen, sys_open, sys_pipe2, sys_poll, sys_read, sys_recv, sys_recvfrom, sys_recvmsg,
-    sys_send, sys_sendto, sys_setsockopt, sys_shutdown, sys_socket, sys_unshare, sys_wait4,
-    sys_write,
+    AF_INET, AF_INET6 as SYS_AF_INET6, CLONE_NEWNET, ECONNREFUSED, ICMP6_FILTER, IPPROTO_ICMPV6,
+    IPPROTO_TCP, IPV6_HOPLIMIT, IPV6_PKTINFO, IPV6_RECVHOPLIMIT, IPV6_RECVPKTINFO, IPV6_RECVTCLASS,
+    IPV6_TCLASS, IPV6_UNICAST_HOPS, IPV6_V6ONLY, IoOut, MsgIn, O_RDONLY, POLLIN, PollFd, SHUT_WR,
+    SO_KEEPALIVE, SO_RCVLOWAT, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, SOL_IPV6,
+    SockAddrIn, SockAddrIn6, sys_accept_from, sys_bind, sys_close, sys_connect, sys_exit, sys_fork,
+    sys_getpeername, sys_getsockname, sys_listen, sys_open, sys_pipe2, sys_poll, sys_read,
+    sys_recv, sys_recvfrom, sys_recvmsg, sys_send, sys_sendto, sys_setsockopt, sys_shutdown,
+    sys_socket, sys_unshare, sys_wait4, sys_write,
 };
 
 use crate::harness::T;
@@ -25,7 +25,7 @@ use crate::helpers::{println, sleep_ms};
 use crate::net::device::vdev::ensure_vdev_modules;
 use crate::net::netlink::rtnl_ack::in_netns;
 use crate::net::nl::*;
-use crate::net::sk::{LO, close, getint, setint, sin};
+use crate::net::sk::{EADDRINUSE, EINVAL, LO, close, getint, setint, sin};
 
 const LO6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 const ANY6: [u8; 16] = [0; 16];
@@ -269,6 +269,26 @@ fn test_loopback_tcp(name: &'static [u8]) -> bool {
     sys_wait4(pid, Some(&mut st), 0, None);
     t.eq(b"child ok", i64::from(st), 0);
 
+    // Regression: listen() on a connected IPv6 TCP socket must fail with EINVAL,
+    // and SO_KEEPALIVE / SO_RCVLOWAT must succeed.
+    t.eq(b"listen connected EINVAL", sys_listen(acc, 4), EINVAL);
+    t.eq(b"SO_KEEPALIVE on tcp6", setint(acc, SO_KEEPALIVE, 1), 0);
+    t.eq(b"SO_RCVLOWAT on tcp6", setint(acc, SO_RCVLOWAT, 4), 0);
+
+    // Regression: duplicate bind on the same [::1]:port without SO_REUSEADDR fails with EADDRINUSE.
+    let b1 = tcp6();
+    let b2 = tcp6();
+    t.eq(b"dup bind 1", sys_bind(b1, &sin6(LO6, 0, 0)), 0);
+    let (bsa, _) = sockname6(b1);
+    let bport = u16::from_be(bsa.sin6_port);
+    t.eq(
+        b"dup bind 2 EADDRINUSE",
+        sys_bind(b2, &sin6(LO6, bport, 0)),
+        EADDRINUSE,
+    );
+    close(b2);
+    close(b1);
+
     close(acc);
     close(cli);
     close(srv);
@@ -359,8 +379,15 @@ fn test_loopback_udp(name: &'static [u8]) -> bool {
     t.eq(b"recv connected", sys_recv(rx, &mut b2, 0), 5);
     t.ok(b"conn6 eq", &b2[..5] == b"conn6", 0);
 
-    close(tx);
+    // Regression: UDP6 to a closed port produces ICMPv6 PORT_UNREACH -> ECONNREFUSED.
     close(rx);
+    t.eq(b"send closed udp6", sys_send(tx, b"boom", 0), 4);
+    sleep_ms(10);
+    let mut errbuf = [0u8; 8];
+    let rr = sys_recv(tx, &mut errbuf, 0);
+    t.eq(b"udp6 port unreach ECONNREFUSED", rr, -ECONNREFUSED);
+
+    close(tx);
     !t.failed()
 }
 
@@ -414,7 +441,7 @@ fn test_dualstack(name: &'static [u8]) -> bool {
     close(c6);
     close(srv);
 
-    // 2. AF_INET6 client connecting to ::ffff:127.0.0.1 on an IPv4 listener
+    // 2. AF_INET6 client (including pre-bound [::]:0) connecting to ::ffff:127.0.0.1
     let l4 = sys_socket(AF_INET, SOCK_STREAM, 0) as i32;
     t.eq(b"bind v4", sys_bind(l4, &sin(LO, 0)), 0);
     t.eq(b"listen v4", sys_listen(l4, 4), 0);
@@ -423,6 +450,7 @@ fn test_dualstack(name: &'static [u8]) -> bool {
     sys_getsockname(l4, &mut sa4, &mut sa4len);
     let p4 = u16::from_be(sa4.sin_port);
     let cm = tcp6();
+    t.eq(b"pre-bind [::]:0", sys_bind(cm, &sin6(ANY6, 0, 0)), 0);
     t.eq(
         b"v6 connect mapped",
         sys_connect(cm, &sin6(V4MAPPED_LO, p4, 0)),
