@@ -4,7 +4,7 @@
 
 use super::percpu::{Cur, current, current_pt_regs, current_tid, policy_class, wake_up_new_task};
 use super::tasklist::{TASKLIST, TaskRef, task_ref};
-use crate::arch::{ArchPageTable, ContextOps, CpuOps, CurrentArch, FrameAlloc, SchedArch};
+use crate::arch::{ArchPageTable, ContextOps, CpuOps, CurrentArch, SchedArch};
 use crate::printkln;
 use crate::task::sched;
 use crate::task::{Task, TaskKind, TaskState, Tid};
@@ -135,10 +135,7 @@ fn check_set_tid(ns: &crate::ns::PidNamespace, set_tid: &[u32]) -> KernelResult<
 /// * Ok(child's pid as the caller numbers it) on success (the child
 ///   returns 0 when scheduled)
 /// * Err(e) on failure
-pub fn do_clone<FA: FrameAlloc<PhysAddr = u64>>(
-    config: CloneConfig,
-    frame_alloc: &mut FA,
-) -> KernelResult<Tid> {
+pub fn do_clone(config: CloneConfig) -> KernelResult<Tid> {
     use crate::task::clone_flags::*;
     use crate::task::ptrace::{self, PTRACE_EVENT_CLONE, PTRACE_EVENT_FORK, PTRACE_EVENT_VFORK};
 
@@ -162,7 +159,7 @@ pub fn do_clone<FA: FrameAlloc<PhysAddr = u64>>(
         }
     };
 
-    let (child_task, child_tid) = copy_process(&config, trace, frame_alloc)?;
+    let (child_task, child_tid) = copy_process(&config, trace)?;
 
     // The child's number as the caller sees it, for the return value
     // and CLONE_PARENT_SETTID, taken before it can run and be reaped
@@ -447,17 +444,12 @@ fn sched_fork(t: &Task, me: &Cur) {
 
 /// Linux copy_mm: the child's address space, shared for CLONE_VM, else
 /// a copy (dup_mm), and the page table it runs on
-fn copy_mm<FA: FrameAlloc<PhysAddr = u64>>(
-    t: &mut Task,
-    me: &Cur,
-    flags: u64,
-    frame_alloc: &mut FA,
-) -> KernelResult<()> {
+fn copy_mm(t: &mut Task, me: &Cur, flags: u64) -> KernelResult<()> {
     let mm = match me.mm_ref() {
         None => return Ok(()),
         Some(pm) if flags & crate::task::clone_flags::CLONE_VM != 0 => pm,
         Some(pm) => {
-            let mut pt = ArchPageTable::new_user(frame_alloc).ok_or(KernelError::OutOfMemory)?;
+            let mut pt = ArchPageTable::new_user().ok_or(KernelError::OutOfMemory)?;
             pt.copy_kernel_mappings();
             crate::mm::dup_mm(&pm, pt.root_table_phys())?
         }
@@ -562,11 +554,7 @@ fn fork_pid(
 /// RLIMIT_NPROC charge, cgroup charge, pidfd reservation) give theirs
 /// back (Linux's bad_fork_* labels). Returns the task, not yet running,
 /// and its tid.
-fn copy_process<FA: FrameAlloc<PhysAddr = u64>>(
-    config: &CloneConfig,
-    trace: u32,
-    frame_alloc: &mut FA,
-) -> KernelResult<(TaskRef, Tid)> {
+fn copy_process(config: &CloneConfig, trace: u32) -> KernelResult<(TaskRef, Tid)> {
     use crate::task::clone_flags::*;
 
     let me = current();
@@ -592,7 +580,7 @@ fn copy_process<FA: FrameAlloc<PhysAddr = u64>>(
         config.flags & (CLONE_VM | CLONE_VFORK) == CLONE_VM,
     )?;
     *t.sig.get_mut() = child_sig;
-    copy_mm(t, &me, config.flags, frame_alloc)?;
+    copy_mm(t, &me, config.flags)?;
     let child_ns = crate::ns::fork_nsproxy(config.flags, child_fs.as_ref().map(|f| f.as_fs()))?;
     if let Some(inner) = t.inner.get_mut() {
         inner.user_ns = Some(child_ns.user_ns.clone());
@@ -834,8 +822,7 @@ pub fn create_io_thread(
         set_tid_size: 0,
         io_thread: Some((f, arg)),
     };
-    let mut fa = crate::mm::frame_alloc::FrameAllocRef(&crate::FRAME_ALLOCATOR);
-    do_clone(config, &mut fa)
+    do_clone(config)
 }
 
 /// First code an io thread runs: its function, then a thread exit

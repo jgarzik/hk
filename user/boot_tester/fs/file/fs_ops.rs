@@ -457,6 +457,7 @@ fn mount_vfat() -> bool {
     let target = c"/vfat_test";
     let fstype = c"vfat";
 
+    let _ = sys_mkdir(target, 0o755);
     print(b"Mounting /dev/sda at /vfat_test... ");
     let ret = sys_mount(Some(source), target, Some(fstype), 0, None);
     if ret == 0 {

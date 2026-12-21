@@ -134,8 +134,7 @@ fn umh_entry(arg: Arc<dyn core::any::Any + Send + Sync>) {
     let done = work.done.clone();
     drop(work);
 
-    let mut frame_alloc = crate::mm::frame_alloc::FrameAllocRef(&crate::FRAME_ALLOCATOR);
-    match crate::task::exec::do_execve(path, argv, envp, u64::MAX, &mut frame_alloc) {
+    match crate::task::exec::do_execve(path, argv, envp, u64::MAX) {
         Ok(never) => match never {},
         Err(e) => {
             done.complete(e.to_errno_neg());

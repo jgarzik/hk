@@ -208,12 +208,6 @@ impl PtRegs {
 
 impl Arch for X86_64Arch {
     type TrapFrame = PtRegs;
-    type VirtAddr = u64;
-    type PhysAddr = u64;
-
-    fn user_entry_frame(entry: Self::VirtAddr, user_stack_top: Self::VirtAddr) -> Self::TrapFrame {
-        PtRegs::new_user(entry, user_stack_top)
-    }
 }
 
 // ============================================================================
@@ -247,7 +241,6 @@ impl SchedArch for X86_64Arch {
 use crate::arch::{
     ArchBusOps, EarlyConOps, ExceptionOps, HaltOps, HwCpuId, InitramfsOps, LocalTimerOps,
     MemoryLayoutOps, PlatformInfo, PlatformOps, PowerInfo, PowerOps, SmpOps, TimekeeperOps,
-    VfsInitOps,
 };
 
 impl HaltOps for X86_64Arch {
@@ -335,11 +328,8 @@ impl PlatformOps for X86_64Arch {
 }
 
 impl SmpOps for X86_64Arch {
-    fn smp_init<FA: crate::arch::FrameAlloc<PhysAddr = u64>>(
-        platform: &PlatformInfo,
-        frame_alloc: &mut FA,
-    ) -> usize {
-        smp::init(&platform.cpus, frame_alloc)
+    fn smp_init(platform: &PlatformInfo) -> usize {
+        smp::init(&platform.cpus)
     }
 
     fn enable_ap_scheduling() {
@@ -491,15 +481,6 @@ impl InitramfsOps for X86_64Arch {
         // SAFETY: a module the info structure lists, reserved since
         // boot (`boot_ranges`); `find_module` never returns it
         unsafe { crate::fs::ramfs::cpio::Initrd::loaded(start, end) }
-    }
-}
-
-impl VfsInitOps for X86_64Arch {
-    fn init_vfs_extras() {
-        // Create /vfat_test mount point for USB disk VFAT testing (matches aarch64)
-        if let Ok(root_dentry) = crate::fs::lookup_path(b"/") {
-            let _ = crate::fs::ramfs::ramfs_create_dir(&root_dentry, b"vfat_test");
-        }
     }
 }
 

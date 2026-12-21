@@ -19,7 +19,7 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arch::{FrameAlloc, Leaf, MapError, PageFlags, PageTable};
+use crate::arch::{Leaf, MapError, PageFlags, PageTable};
 
 /// Page size (4KB)
 pub const PAGE_SIZE: u64 = 4096;
@@ -839,8 +839,8 @@ impl Aarch64PageTable {
     }
 
     /// Create a new user page table (allocates L0)
-    pub fn new_user<FA: FrameAlloc<PhysAddr = u64>>(frame_alloc: &mut FA) -> Option<Self> {
-        let l0_phys = frame_alloc.alloc_frame()?;
+    pub fn new_user() -> Option<Self> {
+        let l0_phys = crate::FRAME_ALLOCATOR.alloc()?;
         // SAFETY: a fresh frame, reached through the linear map
         unsafe { core::ptr::write_bytes(phys_to_virt(l0_phys), 0, PAGE_SIZE as usize) };
         // SAFETY: a fresh zeroed table frame, the result's
@@ -851,13 +851,7 @@ impl Aarch64PageTable {
     pub fn copy_kernel_mappings(&mut self) {}
 
     /// Map a virtual address to physical with on-demand page table allocation
-    pub fn map_with_alloc<FA: FrameAlloc<PhysAddr = u64>>(
-        &mut self,
-        va: u64,
-        pa: u64,
-        flags: PageFlags,
-        frame_alloc: &mut FA,
-    ) -> Result<(), MapError> {
+    pub fn map_with_alloc(&mut self, va: u64, pa: u64, flags: PageFlags) -> Result<(), MapError> {
         let attrs = leaf_attrs(flags);
 
         let (l0_idx, l1_idx, l2_idx, l3_idx) = page_indices(va);
@@ -872,8 +866,8 @@ impl Aarch64PageTable {
             // Get or create L1 table
             let l0_entry = (*l0).entry_mut(l0_idx);
             if !l0_entry.is_valid() {
-                let l1_phys = frame_alloc
-                    .alloc_frame()
+                let l1_phys = crate::FRAME_ALLOCATOR
+                    .alloc()
                     .ok_or(MapError::FrameAllocationFailed)?;
                 core::ptr::write_bytes(phys_to_virt(l1_phys), 0, PAGE_SIZE as usize);
                 l0_entry.set_table(l1_phys);
@@ -886,8 +880,8 @@ impl Aarch64PageTable {
             // Get or create L2 table
             let l1_entry = (*l1).entry_mut(l1_idx);
             if !l1_entry.is_valid() {
-                let l2_phys = frame_alloc
-                    .alloc_frame()
+                let l2_phys = crate::FRAME_ALLOCATOR
+                    .alloc()
                     .ok_or(MapError::FrameAllocationFailed)?;
                 core::ptr::write_bytes(phys_to_virt(l2_phys), 0, PAGE_SIZE as usize);
                 l1_entry.set_table(l2_phys);
@@ -900,8 +894,8 @@ impl Aarch64PageTable {
             // Get or create L3 table
             let l2_entry = (*l2).entry_mut(l2_idx);
             if !l2_entry.is_valid() {
-                let l3_phys = frame_alloc
-                    .alloc_frame()
+                let l3_phys = crate::FRAME_ALLOCATOR
+                    .alloc()
                     .ok_or(MapError::FrameAllocationFailed)?;
                 core::ptr::write_bytes(phys_to_virt(l3_phys), 0, PAGE_SIZE as usize);
                 l2_entry.set_table(l3_phys);
@@ -930,11 +924,8 @@ impl Aarch64PageTable {
 // ============================================================================
 
 impl PageTable for Aarch64PageTable {
-    type VirtAddr = u64;
-    type PhysAddr = u64;
-
     /// Translate a virtual address to physical address
-    fn translate(&self, va: Self::VirtAddr) -> Option<Self::PhysAddr> {
+    fn translate(&self, va: u64) -> Option<u64> {
         let (l0_idx, l1_idx, l2_idx, l3_idx) = page_indices(va);
         let offset = va & 0xFFF;
 
@@ -981,25 +972,19 @@ impl PageTable for Aarch64PageTable {
         }
     }
 
-    fn map_with_alloc<FA: FrameAlloc<PhysAddr = Self::PhysAddr>>(
-        &mut self,
-        va: Self::VirtAddr,
-        pa: Self::PhysAddr,
-        flags: PageFlags,
-        frame_alloc: &mut FA,
-    ) -> Result<(), MapError> {
-        Aarch64PageTable::map_with_alloc(self, va, pa, flags, frame_alloc)
+    fn map_with_alloc(&mut self, va: u64, pa: u64, flags: PageFlags) -> Result<(), MapError> {
+        Aarch64PageTable::map_with_alloc(self, va, pa, flags)
     }
 
-    fn new_user<FA: FrameAlloc<PhysAddr = Self::PhysAddr>>(frame_alloc: &mut FA) -> Option<Self> {
-        Aarch64PageTable::new_user(frame_alloc)
+    fn new_user() -> Option<Self> {
+        Aarch64PageTable::new_user()
     }
 
     fn copy_kernel_mappings(&mut self) {
         Aarch64PageTable::copy_kernel_mappings(self)
     }
 
-    fn root_table_phys(&self) -> Self::PhysAddr {
+    fn root_table_phys(&self) -> u64 {
         self.root_phys
     }
 

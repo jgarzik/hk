@@ -10,7 +10,7 @@ use super::cpu;
 use super::lapic::LocalApic;
 use super::paging::phys_to_virt;
 use super::percpu::{self, MAX_CPUS};
-use crate::arch::{FrameAlloc, HwCpuId};
+use crate::arch::HwCpuId;
 use crate::printkln;
 
 /// Trampoline code location in low memory (must be below 1MB for real mode)
@@ -45,7 +45,7 @@ static AP_READY: AtomicU32 = AtomicU32::new(0);
 ///
 /// Returns the total number of CPUs online (including BSP).
 /// Note: Caller must have already initialized LAPIC via LocalApic::new()
-pub fn init<F: FrameAlloc<PhysAddr = u64>>(cpus: &[HwCpuId], frame_alloc: &mut F) -> usize {
+pub fn init(cpus: &[HwCpuId]) -> usize {
     // Use existing LAPIC instance (already mapped via ioremap in main.rs)
     let lapic = LocalApic::get();
     let bsp_apic_id = u32::from(lapic.id());
@@ -91,11 +91,11 @@ pub fn init<F: FrameAlloc<PhysAddr = u64>>(cpus: &[HwCpuId], frame_alloc: &mut F
         // Its stack, IST stacks (in its TSS before it loads it) and IRQ
         // stack (Linux irq_init_percpu_irqstack at bringup): all or none
         let irq = crate::mm::vmstack::alloc();
-        let stack_base = allocate_ap_stack(frame_alloc);
-        let ist = stack_base != 0 && cpu::alloc_ist(cpu_id, frame_alloc);
+        let stack_base = allocate_ap_stack();
+        let ist = stack_base != 0 && cpu::alloc_ist(cpu_id);
         let Some(irq) = irq.filter(|_| ist) else {
             if stack_base != 0 {
-                cpu::free_stack(frame_alloc, stack_base, AP_STACK_SIZE);
+                cpu::free_stack(stack_base, AP_STACK_SIZE);
             }
             printkln!("SMP: Failed to allocate stacks for APIC {}", apic_id);
             continue;
@@ -147,8 +147,8 @@ pub fn init<F: FrameAlloc<PhysAddr = u64>>(cpus: &[HwCpuId], frame_alloc: &mut F
 
 /// Allocate a stack for an AP (physically contiguous, used through
 /// the direct map); its virtual base, 0 if out of memory
-fn allocate_ap_stack<F: FrameAlloc<PhysAddr = u64>>(frame_alloc: &mut F) -> u64 {
-    let Some(phys) = frame_alloc.alloc_contig(AP_STACK_SIZE / PAGE_SIZE) else {
+fn allocate_ap_stack() -> u64 {
+    let Some(phys) = crate::FRAME_ALLOCATOR.alloc_contig(AP_STACK_SIZE / PAGE_SIZE) else {
         return 0;
     };
     let base = phys_to_virt(phys);

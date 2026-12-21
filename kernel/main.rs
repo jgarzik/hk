@@ -80,7 +80,7 @@ use crate::arch::ArchPageTable;
 use crate::arch::CurrentArch;
 use crate::arch::{
     CpuOps, ExceptionOps, HaltOps, InitramfsOps, LocalTimerOps, MemoryLayoutOps, PlatformOps,
-    PowerOps, SmpOps, TimekeeperOps, VfsInitOps,
+    PowerOps, SmpOps, TimekeeperOps,
 };
 
 use crate::hw::dma::{DirectDmaOps, dma_init};
@@ -142,13 +142,12 @@ pub(crate) fn kmain() -> ! {
     init_numa_topology();
     CurrentArch::init_exceptions();
 
-    let mut frame_alloc = mm::frame_alloc::FrameAllocRef(&FRAME_ALLOCATOR);
-    boot_platform_smp(&mut frame_alloc);
+    boot_platform_smp();
     hw::swiotlb::init();
     CurrentArch::power_enable();
     crate::net::init();
 
-    let init = boot_scheduler(&mut frame_alloc);
+    let init = boot_scheduler();
     boot_vfs_and_drivers(&init);
     boot_initramfs();
 
@@ -186,7 +185,7 @@ fn boot_memory() {
 
 /// Phase 3: ACPI/DT platform discovery, per-CPU areas, local interrupt
 /// controller, SMP bring-up, local timer, timekeeper, and CRNG.
-fn boot_platform_smp(frame_alloc: &mut mm::frame_alloc::FrameAllocRef<'_>) {
+fn boot_platform_smp() {
     let Some(platform) = CurrentArch::platform_info() else {
         panic!("no usable ACPI tables or device tree");
     };
@@ -210,7 +209,7 @@ fn boot_platform_smp(frame_alloc: &mut mm::frame_alloc::FrameAllocRef<'_>) {
     // SAFETY: the controller just mapped, on the BSP, once
     unsafe { CurrentArch::init_local_interrupt_controller(ic_virt as u64) };
 
-    let online = CurrentArch::smp_init(&platform, frame_alloc);
+    let online = CurrentArch::smp_init(&platform);
     smp::init(online as u32);
     mm::numa::print_topology();
 
@@ -231,8 +230,8 @@ fn boot_platform_smp(frame_alloc: &mut mm::frame_alloc::FrameAllocRef<'_>) {
 
 /// Phase 4: create PID 1, start core kernel threads (RCU, timers, workqueue,
 /// softnet), enable interrupts, and enter `SystemState::Scheduling`.
-fn boot_scheduler(frame_alloc: &mut mm::frame_alloc::FrameAllocRef<'_>) -> task::tasklist::TaskRef {
-    let Some(mut user_pt) = ArchPageTable::new_user(frame_alloc) else {
+fn boot_scheduler() -> task::tasklist::TaskRef {
+    let Some(mut user_pt) = ArchPageTable::new_user() else {
         printkln!("ERR: page table alloc");
         CurrentArch::halt_loop();
     };
@@ -313,7 +312,6 @@ fn boot_vfs_and_drivers(init: &task::tasklist::TaskRef) {
     if let Some(fs) = crate::fs::FsStruct::new_root() {
         crate::fs::init_task_fs(init, fs);
     }
-    CurrentArch::init_vfs_extras();
 }
 
 /// Phase 6: unpack initramfs into rootfs and release the boot archive.
@@ -391,15 +389,8 @@ fn try_init(path: &str, args: &cmdline::InitArgs) -> util::error::KernelError {
     if let Err(e) = args_ok {
         return e;
     }
-    let mut frame_alloc = mm::frame_alloc::FrameAllocRef(&FRAME_ALLOCATOR);
     // From the kernel: no syscall in its frame (Linux kernel_execve)
-    match task::exec::do_execve(
-        path.as_bytes().to_vec(),
-        argv,
-        envp,
-        u64::MAX,
-        &mut frame_alloc,
-    ) {
+    match task::exec::do_execve(path.as_bytes().to_vec(), argv, envp, u64::MAX) {
         Ok(never) => match never {},
         Err(e) => e,
     }

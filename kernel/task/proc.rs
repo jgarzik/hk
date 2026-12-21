@@ -110,8 +110,7 @@ pub fn sys_clone(
 /// Create the task described by `config` (do_clone with the global
 /// frame allocator): the child's tid
 fn clone(config: super::fork::CloneConfig) -> KernelResult<i64> {
-    let mut frame_alloc = crate::mm::frame_alloc::FrameAllocRef(&crate::FRAME_ALLOCATOR);
-    Ok(super::fork::do_clone(config, &mut frame_alloc)? as i64)
+    Ok(super::fork::do_clone(config)? as i64)
 }
 
 /// sys_fork - create a new process (classic fork)

@@ -9,7 +9,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::arch::{FrameAlloc, Leaf, MapError, PageFlags, PageTable};
+use crate::arch::{Leaf, MapError, PageFlags, PageTable};
 
 /// Page size (4KB)
 pub const PAGE_SIZE: u64 = 4096;
@@ -683,8 +683,8 @@ impl X86_64PageTable {
     }
 
     /// Create a new user page table (allocates PML4)
-    pub fn new_user<FA: FrameAlloc<PhysAddr = u64>>(frame_alloc: &mut FA) -> Option<Self> {
-        let pml4_phys = frame_alloc.alloc_frame()?;
+    pub fn new_user() -> Option<Self> {
+        let pml4_phys = crate::FRAME_ALLOCATOR.alloc()?;
         // SAFETY: a fresh frame, reached through the direct map
         unsafe { core::ptr::write_bytes(phys_to_virt(pml4_phys), 0, PAGE_SIZE as usize) };
         // SAFETY: a fresh zeroed table frame, the result's
@@ -695,13 +695,7 @@ impl X86_64PageTable {
     ///
     /// This version allocates intermediate page tables (PDPT, PD, PT) as needed.
     /// Returns Err(MapError) if frame allocation fails.
-    pub fn map_with_alloc<FA: FrameAlloc<PhysAddr = u64>>(
-        &mut self,
-        va: u64,
-        pa: u64,
-        flags: PageFlags,
-        frame_alloc: &mut FA,
-    ) -> Result<(), MapError> {
+    pub fn map_with_alloc(&mut self, va: u64, pa: u64, flags: PageFlags) -> Result<(), MapError> {
         // Convert flags to x86-64 page table flags
         let mut entry_flags = PAGE_PRESENT;
         if flags.contains(PageFlags::WRITE) {
@@ -730,8 +724,8 @@ impl X86_64PageTable {
             // Get or create PDPT
             let pml4_entry = (*pml4).entry_mut(pml4_idx);
             if !pml4_entry.is_present() {
-                let pdpt_phys = frame_alloc
-                    .alloc_frame()
+                let pdpt_phys = crate::FRAME_ALLOCATOR
+                    .alloc()
                     .ok_or(MapError::FrameAllocationFailed)?;
                 core::ptr::write_bytes(phys_to_virt(pdpt_phys), 0, PAGE_SIZE as usize);
                 pml4_entry.set(pdpt_phys, intermediate_flags);
@@ -750,8 +744,8 @@ impl X86_64PageTable {
             // Get or create PD
             let pdpt_entry = (*pdpt).entry_mut(pdpt_idx);
             if !pdpt_entry.is_present() {
-                let pd_phys = frame_alloc
-                    .alloc_frame()
+                let pd_phys = crate::FRAME_ALLOCATOR
+                    .alloc()
                     .ok_or(MapError::FrameAllocationFailed)?;
                 core::ptr::write_bytes(phys_to_virt(pd_phys), 0, PAGE_SIZE as usize);
                 pdpt_entry.set(pd_phys, intermediate_flags);
@@ -773,8 +767,8 @@ impl X86_64PageTable {
             // Get or create PT
             let pd_entry = (*pd).entry_mut(pd_idx);
             if !pd_entry.is_present() {
-                let pt_phys = frame_alloc
-                    .alloc_frame()
+                let pt_phys = crate::FRAME_ALLOCATOR
+                    .alloc()
                     .ok_or(MapError::FrameAllocationFailed)?;
                 core::ptr::write_bytes(phys_to_virt(pt_phys), 0, PAGE_SIZE as usize);
                 pd_entry.set(pt_phys, intermediate_flags);
@@ -845,10 +839,7 @@ fn page_indices(vaddr: u64) -> (usize, usize, usize, usize) {
 }
 
 impl PageTable for X86_64PageTable {
-    type VirtAddr = u64;
-    type PhysAddr = u64;
-
-    fn translate(&self, va: Self::VirtAddr) -> Option<Self::PhysAddr> {
+    fn translate(&self, va: u64) -> Option<u64> {
         let (pml4_idx, pdpt_idx, pd_idx, pt_idx) = page_indices(va);
         let offset = va & 0xFFF;
 
@@ -895,28 +886,19 @@ impl PageTable for X86_64PageTable {
         }
     }
 
-    fn map_with_alloc<FA: FrameAlloc<PhysAddr = Self::PhysAddr>>(
-        &mut self,
-        va: Self::VirtAddr,
-        pa: Self::PhysAddr,
-        flags: PageFlags,
-        frame_alloc: &mut FA,
-    ) -> Result<(), MapError> {
-        // Delegate to the inherent method
-        X86_64PageTable::map_with_alloc(self, va, pa, flags, frame_alloc)
+    fn map_with_alloc(&mut self, va: u64, pa: u64, flags: PageFlags) -> Result<(), MapError> {
+        X86_64PageTable::map_with_alloc(self, va, pa, flags)
     }
 
-    fn new_user<FA: FrameAlloc<PhysAddr = Self::PhysAddr>>(frame_alloc: &mut FA) -> Option<Self> {
-        // Delegate to the inherent method
-        X86_64PageTable::new_user(frame_alloc)
+    fn new_user() -> Option<Self> {
+        X86_64PageTable::new_user()
     }
 
     fn copy_kernel_mappings(&mut self) {
-        // Delegate to the inherent method
         X86_64PageTable::copy_kernel_mappings(self)
     }
 
-    fn root_table_phys(&self) -> Self::PhysAddr {
+    fn root_table_phys(&self) -> u64 {
         self.pml4_phys
     }
 

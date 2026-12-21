@@ -41,9 +41,9 @@ pub mod uapi;
 use core::arch::asm;
 
 use crate::arch::{
-    Arch, ArchBusOps, ContextOps, CpuOps, ExceptionOps, FrameAlloc, HaltOps, HwCpuId, InitramfsOps,
+    Arch, ArchBusOps, ContextOps, CpuOps, ExceptionOps, HaltOps, HwCpuId, InitramfsOps,
     LocalTimerOps, MemoryLayoutOps, PerCpuOps, PlatformInfo, PlatformOps, PowerInfo, PowerOps,
-    SchedArch, SmpOps, TimekeeperOps, UserModeOps, VfsInitOps,
+    SchedArch, SmpOps, TimekeeperOps, UserModeOps,
 };
 
 /// AArch64 trap frame for saving/restoring CPU state on exception entry
@@ -149,15 +149,10 @@ pub use context::Aarch64TaskContext;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Aarch64Arch;
 
-impl Arch for Aarch64Arch {
-    type TrapFrame = Aarch64TrapFrame;
-    type VirtAddr = u64;
-    type PhysAddr = u64;
-
-    fn user_entry_frame(entry: Self::VirtAddr, user_stack_top: Self::VirtAddr) -> Self::TrapFrame {
-        // SPSR: EL0t (return to EL0, use SP_EL0), DAIF clear (interrupts enabled)
-        // Bits [3:0] = 0b0000 (EL0t), bits [9:6] = 0 (DAIF clear)
-        Aarch64TrapFrame {
+impl Aarch64TrapFrame {
+    /// A frame for entering EL0t user mode with interrupts enabled.
+    fn new_user(entry: u64, user_stack_top: u64) -> Self {
+        Self {
             elr: entry,
             sp: user_stack_top,
             spsr: 0,
@@ -165,6 +160,10 @@ impl Arch for Aarch64Arch {
             ..Default::default()
         }
     }
+}
+
+impl Arch for Aarch64Arch {
+    type TrapFrame = Aarch64TrapFrame;
 }
 
 // ============================================================================
@@ -267,10 +266,7 @@ impl PlatformOps for Aarch64Arch {
 // ============================================================================
 
 impl SmpOps for Aarch64Arch {
-    fn smp_init<FA: FrameAlloc<PhysAddr = u64>>(
-        platform: &PlatformInfo,
-        _frame_alloc: &mut FA,
-    ) -> usize {
+    fn smp_init(platform: &PlatformInfo) -> usize {
         smp::init(&platform.cpus)
     }
 
@@ -461,7 +457,7 @@ impl UserModeOps for Aarch64Arch {
             as *mut Aarch64TrapFrame;
         // The exec syscall's number stays (Linux start_thread keeps
         // syscallno)
-        let mut frame = Self::user_entry_frame(entry, user_stack);
+        let mut frame = Aarch64TrapFrame::new_user(entry, user_stack);
         frame.syscallno = syscall_nr;
         // SAFETY: the top of this task's kernel stack, below the caller's
         // frames only if the caller runs on another stack (init)
@@ -667,16 +663,6 @@ impl InitramfsOps for Aarch64Arch {
 /// Embedded initramfs for aarch64 (fallback when DTB doesn't provide initramfs)
 /// This embeds the initramfs directly into the kernel binary.
 static EMBEDDED_INITRAMFS: &[u8] = include_bytes!("../../../target/user/initramfs-aarch64.cpio");
-
-impl VfsInitOps for Aarch64Arch {
-    fn init_vfs_extras() {
-        // Create /vfat_test mount point for USB disk VFAT testing
-        // (Similar to x86's init_vfat_ramdisk which creates this directory)
-        if let Ok(root_dentry) = crate::fs::lookup_path(b"/") {
-            let _ = crate::fs::ramfs::ramfs_create_dir(&root_dentry, b"vfat_test");
-        }
-    }
-}
 
 /// AArch64 Kernel entry point called from boot.S
 ///

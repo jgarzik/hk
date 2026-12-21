@@ -9,7 +9,7 @@ use crate::fs::file::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::arch::{FrameAlloc, PageFlags, PageTable, phys_to_virt};
+use crate::arch::{PageFlags, PageTable, phys_to_virt};
 
 use super::percpu::{self, current};
 use super::tasklist::{TASKLIST, TaskRef, task_ref};
@@ -340,17 +340,13 @@ impl StackSize {
 
 /// Map the new image's page `frame` at `va`: the address space frees it
 /// from then on. It is freed here if a page table cannot be allocated
-fn map_frame<FA: FrameAlloc<PhysAddr = u64>>(
+fn map_frame(
     page_table: &mut ArchPageTable,
-    frame_alloc: &mut FA,
     va: u64,
     frame: u64,
     flags: PageFlags,
 ) -> KernelResult<()> {
-    if page_table
-        .map_with_alloc(va, frame, flags, frame_alloc)
-        .is_err()
-    {
+    if page_table.map_with_alloc(va, frame, flags).is_err() {
         crate::FRAME_ALLOCATOR.free(frame);
         return Err(KernelError::OutOfMemory);
     }
@@ -358,9 +354,8 @@ fn map_frame<FA: FrameAlloc<PhysAddr = u64>>(
     Ok(())
 }
 
-fn setup_user_stack<FA: FrameAlloc<PhysAddr = u64>>(
+fn setup_user_stack(
     page_table: &mut ArchPageTable,
-    frame_alloc: &mut FA,
     argv: &ArgStrings,
     envp: &ArgStrings,
     info: &ExecInfo<'_>,
@@ -379,7 +374,7 @@ fn setup_user_stack<FA: FrameAlloc<PhysAddr = u64>>(
             ::core::ptr::write_bytes(crate::arch::phys_to_virt(frame), 0, PAGE_SIZE as usize);
         }
         let flags = PageFlags::READ | PageFlags::WRITE | PageFlags::USER;
-        map_frame(page_table, frame_alloc, va, frame, flags)?;
+        map_frame(page_table, va, frame, flags)?;
     }
 
     let mut w = StackWriter {
@@ -466,9 +461,8 @@ fn highest_gap(spans: &mut [(u64, u64)], top: u64, low: u64) -> Option<u64> {
 /// The arch's signal return page, if it has one (arm64: Linux's vDSO
 /// sigtramp), mapped read+exec in free space clear of the new image's
 /// `vmas`; its VMA
-fn map_sigpage<FA: FrameAlloc<PhysAddr = u64>>(
+fn map_sigpage(
     page_table: &mut ArchPageTable,
-    frame_alloc: &mut FA,
     vmas: &[crate::mm::Vma],
 ) -> KernelResult<Option<crate::mm::Vma>> {
     use crate::mm::{PROT_EXEC, PROT_READ, VM_SIGPAGE};
@@ -488,7 +482,7 @@ fn map_sigpage<FA: FrameAlloc<PhysAddr = u64>>(
     }
     crate::arch::paging::sync_page(frame, true);
     let flags = PageFlags::READ | PageFlags::EXECUTE | PageFlags::USER;
-    map_frame(page_table, frame_alloc, va, frame, flags)?;
+    map_frame(page_table, va, frame, flags)?;
     let mut vma = anon_vma(va, va + PAGE_SIZE, PROT_READ | PROT_EXEC);
     vma.flags |= VM_SIGPAGE;
     Ok(Some(vma))
@@ -753,11 +747,10 @@ fn interp_base(interp: &ElfExecutable, prog: &ElfExecutable, prog_base: u64) -> 
 /// (`span_file`), so the VMAs of `segment_vmas` cover each page mapped
 ///
 /// Returns the end address of the highest loaded segment (for setting brk).
-fn load_elf_segments<FA: FrameAlloc<PhysAddr = u64>>(
+fn load_elf_segments(
     elf: &ElfExecutable,
     image: &FileImage<'_>,
     page_table: &mut ArchPageTable,
-    frame_alloc: &mut FA,
     base_addr: u64,
     lazy: bool,
 ) -> KernelResult<u64> {
@@ -782,7 +775,7 @@ fn load_elf_segments<FA: FrameAlloc<PhysAddr = u64>>(
                 // The kernel wrote it: code reaches the instruction
                 // caches (arm64; Linux __sync_icache_dcache)
                 crate::arch::paging::sync_page(frame, seg.flags.execute);
-                map_frame(page_table, frame_alloc, va, frame, flags)?;
+                map_frame(page_table, va, frame, flags)?;
             }
             va += PAGE_SIZE;
         }
@@ -1271,33 +1264,28 @@ fn exec_fatal() {
 ///
 /// On success, this function never returns - it jumps to the new program.
 /// On error, it returns the error code and the process continues.
-pub fn do_execve<FA: FrameAlloc<PhysAddr = u64>>(
+pub fn do_execve(
     path: Vec<u8>,
     argv: ArgStrings,
     envp: ArgStrings,
     syscall_nr: u64,
-    frame_alloc: &mut FA,
 ) -> KernelResult<Infallible> {
     let mut open = kernel_open_exec;
-    exec_file(path, &mut open, false, argv, envp, syscall_nr, frame_alloc)
+    exec_file(path, &mut open, false, argv, envp, syscall_nr)
 }
 
 /// do_execve with the file opened by `open` from the name (Linux
 /// bprm->filename: the path, or /dev/fd/N[/path] for execveat), once
 /// the credential guard is held
 #[inline(never)]
-fn exec_file<FA>(
+fn exec_file(
     path: Vec<u8>,
     open: &mut dyn FnMut(&[u8]) -> KernelResult<FileRef>,
     path_inaccessible: bool,
     argv: ArgStrings,
     envp: ArgStrings,
     syscall_nr: u64,
-    frame_alloc: &mut FA,
-) -> KernelResult<Infallible>
-where
-    FA: FrameAlloc<PhysAddr = u64>,
-{
+) -> KernelResult<Infallible> {
     let guard = crate::signal::CredGuard::lock(&percpu::current())?;
     let (unsafe_share, in_exec) = check_unsafe_fs();
     crate::task::nproc_exec_check()?;
@@ -1307,7 +1295,7 @@ where
     let exe_file = DenyWrite::new(&file)?;
     percpu::sched_exec();
 
-    let loaded = load_exec_image(&file, pathname, &argv, &envp, unsafe_share, frame_alloc)?;
+    let loaded = load_exec_image(&file, pathname, &argv, &envp, unsafe_share)?;
 
     // Point of no return (Linux begin_new_exec): failures below kill the
     // process instead of returning to the old image.
@@ -1352,13 +1340,12 @@ struct LoadedExec {
 /// Parse the executable and optional PT_INTERP, load segments into a fresh
 /// address space, apply static PIE relocations, and build the initial user
 /// stack and VMA list (all before the point of no return).
-fn load_exec_image<FA: FrameAlloc<PhysAddr = u64>>(
+fn load_exec_image(
     file: &FileRef,
     pathname: &[u8],
     argv: &ArgStrings,
     envp: &ArgStrings,
     unsafe_share: bool,
-    frame_alloc: &mut FA,
 ) -> KernelResult<LoadedExec> {
     let image = FileImage::new(file)?;
     let elf = ElfExecutable::parse(&image)?;
@@ -1394,7 +1381,7 @@ fn load_exec_image<FA: FrameAlloc<PhysAddr = u64>>(
         None => elf.entry + base_addr,
     };
 
-    let Some(mut new_page_table) = ArchPageTable::new_user(frame_alloc) else {
+    let Some(mut new_page_table) = ArchPageTable::new_user() else {
         return Err(KernelError::OutOfMemory);
     };
     new_page_table.copy_kernel_mappings();
@@ -1407,7 +1394,6 @@ fn load_exec_image<FA: FrameAlloc<PhysAddr = u64>>(
         &elf,
         &image,
         &mut new_page_table,
-        frame_alloc,
         base_addr,
         exe_map.is_some(),
     )?;
@@ -1416,7 +1402,6 @@ fn load_exec_image<FA: FrameAlloc<PhysAddr = u64>>(
             ie,
             iimg,
             &mut new_page_table,
-            frame_alloc,
             interp_base,
             interp_map.is_some(),
         )?;
@@ -1439,12 +1424,12 @@ fn load_exec_image<FA: FrameAlloc<PhysAddr = u64>>(
         cred: &staged.cred,
         secure: staged.secure,
     };
-    let args = setup_user_stack(&mut new_page_table, frame_alloc, argv, envp, &info, &stack)?;
+    let args = setup_user_stack(&mut new_page_table, argv, envp, &info, &stack)?;
     let mut vmas = image_vmas(&elf, base_addr, stack.bottom(), exe_map);
     if let Some(ie) = &interp {
         vmas.extend(segment_vmas(ie, interp_base, interp_map));
     }
-    if let Some(v) = map_sigpage(&mut new_page_table, frame_alloc, &vmas)? {
+    if let Some(v) = map_sigpage(&mut new_page_table, &vmas)? {
         vmas.push(v);
     }
     let start_brk = segments_end
@@ -1549,9 +1534,8 @@ pub fn sys_execve(
 ) -> KernelResult<i64> {
     let path = crate::fs::namei::getname(pathname, false)?;
     let (argv, envp) = copy_args(&path, argv, envp)?;
-    let mut frame_alloc = crate::mm::frame_alloc::FrameAllocRef(&crate::FRAME_ALLOCATOR);
     let nr = percpu::current_pt_regs().syscall_nr();
-    match do_execve(path, argv, envp, nr, &mut frame_alloc)? {}
+    match do_execve(path, argv, envp, nr)? {}
 }
 
 /// sys_execveat - execute a program relative to a directory file descriptor
@@ -1588,17 +1572,8 @@ pub fn sys_execveat(
             & crate::io::pipe::FD_CLOEXEC
             != 0;
     let mut open = |_: &[u8]| exec_lookup(dirfd, &path, flags).and_then(crate::fs::open_exec);
-    let mut frame_alloc = crate::mm::frame_alloc::FrameAllocRef(&crate::FRAME_ALLOCATOR);
     let nr = percpu::current_pt_regs().syscall_nr();
-    match exec_file(
-        name,
-        &mut open,
-        inaccessible,
-        argv,
-        envp,
-        nr,
-        &mut frame_alloc,
-    )? {}
+    match exec_file(name, &mut open, inaccessible, argv, envp, nr)? {}
 }
 
 /// bprm->filename for execveat: the path itself when absolute or from

@@ -25,7 +25,6 @@
 //! - [`LocalTimerOps`] - Per-CPU timer operations
 //! - [`TimekeeperOps`] - Clock source and RTC operations
 //! - [`PowerOps`] - Power management (shutdown, reboot)
-//! - [`HardwareAccess`] - Driver I/O abstraction (port I/O vs MMIO)
 
 extern crate alloc;
 
@@ -284,13 +283,6 @@ pub trait UserRegs {
 pub trait Arch {
     /// Trap frame type for saving/restoring CPU state (Linux pt_regs)
     type TrapFrame: Default + Clone + UserRegs;
-    /// Virtual address type
-    type VirtAddr: Copy + Eq;
-    /// Physical address type
-    type PhysAddr: Copy + Eq;
-
-    /// Create a trap frame for entering user mode
-    fn user_entry_frame(entry: Self::VirtAddr, user_stack_top: Self::VirtAddr) -> Self::TrapFrame;
 }
 
 /// Error type for page table mapping operations
@@ -325,29 +317,20 @@ pub enum Leaf {
 /// - x86-64: 4-level paging (PML4 → PDPT → PD → PT)
 /// - aarch64: 4-level translation tables (TTBR → L0 → L1 → L2 → L3)
 pub trait PageTable: Sized {
-    type VirtAddr: Copy;
-    type PhysAddr: Copy;
-
     /// Translate a virtual address to a physical address
-    fn translate(&self, va: Self::VirtAddr) -> Option<Self::PhysAddr>;
+    fn translate(&self, va: u64) -> Option<u64>;
 
     /// Map a virtual address to physical, allocating intermediate tables as needed
     ///
     /// This is the primary mapping function for user space page tables where
     /// intermediate page table levels may not exist yet.
-    fn map_with_alloc<FA: FrameAlloc<PhysAddr = Self::PhysAddr>>(
-        &mut self,
-        va: Self::VirtAddr,
-        pa: Self::PhysAddr,
-        flags: PageFlags,
-        frame_alloc: &mut FA,
-    ) -> Result<(), MapError>;
+    fn map_with_alloc(&mut self, va: u64, pa: u64, flags: PageFlags) -> Result<(), MapError>;
 
     /// Create a new user-space page table
     ///
     /// Allocates the root page table (PML4 on x86-64, L0 on aarch64).
     /// Returns None if frame allocation fails.
-    fn new_user<FA: FrameAlloc<PhysAddr = Self::PhysAddr>>(frame_alloc: &mut FA) -> Option<Self>;
+    fn new_user() -> Option<Self>;
 
     /// Copy kernel mappings from the current page table to this one
     ///
@@ -360,42 +343,12 @@ pub trait PageTable: Sized {
     /// Returns the address to load into the hardware page table register:
     /// - x86-64: CR3 (PML4 physical address)
     /// - aarch64: TTBR0/TTBR1 (translation table base)
-    fn root_table_phys(&self) -> Self::PhysAddr;
+    fn root_table_phys(&self) -> u64;
 
     /// The root of the table kernel threads run on (x86 swapper, arm64
     /// empty TTBR0), to load only: the shared kernel table is never a
     /// page-table value, so nothing can map into it through one
-    fn kernel_root() -> Self::PhysAddr;
-}
-
-/// Frame allocator trait
-pub trait FrameAlloc {
-    type PhysAddr;
-
-    /// Allocate a physical frame
-    fn alloc_frame(&mut self) -> Option<Self::PhysAddr>;
-
-    /// Free a physical frame
-    fn free_frame(&mut self, frame: Self::PhysAddr);
-
-    /// Drop the caller's reference to a frame that a user mapping may
-    /// also hold (a page-cache page mapped MAP_SHARED): freed with the
-    /// last reference. Without reference counts it is `free_frame`.
-    fn put_frame(&mut self, frame: Self::PhysAddr) {
-        self.free_frame(frame)
-    }
-
-    /// Allocate `n` physically contiguous frames (kernel stacks, DMA
-    /// buffers). None if unsupported or no such run is free.
-    fn alloc_contig(&mut self, _n: usize) -> Option<Self::PhysAddr> {
-        None
-    }
-
-    /// Memory is down to the low watermark: callers adding unevictable
-    /// user data (ramfs pages) must fail instead
-    fn reserve_low(&self) -> bool {
-        false
-    }
+    fn kernel_root() -> u64;
 }
 
 // ============================================================================
@@ -654,7 +607,7 @@ pub trait UserModeOps {
 /// ```
 pub trait SchedArch: Arch + PerCpuOps + CpuOps + ContextOps + UserModeOps {
     /// The page table type for this architecture
-    type SchedPageTable: PageTable<PhysAddr = u64, VirtAddr = u64>;
+    type SchedPageTable: PageTable;
 
     /// Save the calling task's user FP/SIMD state for a clone child whose
     /// TrapFrame (at the top of its kernel stack) is at `regs`; returns
@@ -900,18 +853,9 @@ pub trait PlatformOps {
 /// Handles initialization of additional CPU cores beyond the bootstrap
 /// processor.
 pub trait SmpOps {
-    /// Initialize and start application processors
-    ///
-    /// # Arguments
-    /// * `platform` - Platform hardware info with CPU list
-    /// * `frame_alloc` - Frame allocator for AP stacks
-    ///
-    /// # Returns
-    /// Number of CPUs successfully brought online (including BSP)
-    fn smp_init<FA: FrameAlloc<PhysAddr = u64>>(
-        platform: &PlatformInfo,
-        frame_alloc: &mut FA,
-    ) -> usize;
+    /// Initialize and start application processors.
+    /// Returns the number of CPUs brought online (including BSP).
+    fn smp_init(platform: &PlatformInfo) -> usize;
 
     /// Enable scheduling on application processors
     ///
@@ -1050,18 +994,4 @@ pub trait InitramfsOps {
     /// The initramfs (cpio archive) from the boot information, freed
     /// after unpacking. Panics if there is none (required for boot).
     fn get_initramfs() -> crate::fs::ramfs::cpio::Initrd;
-}
-
-/// Optional VFS initialization extensions
-///
-/// Allows architectures to perform additional VFS setup after core init.
-/// On x86_64 this sets up VFAT ramdisk from multiboot2 module.
-/// On aarch64 this is typically a no-op.
-pub trait VfsInitOps {
-    /// Additional VFS setup after core init
-    ///
-    /// Called after ramfs root, procfs, and /dev are initialized.
-    /// Can create additional device nodes or mount points.
-    /// Use fs::lookup_path() to find directories if needed.
-    fn init_vfs_extras();
 }

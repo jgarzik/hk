@@ -8,7 +8,6 @@
 //! Everything here is IRQ-safe (per-CPU lists with interrupts off, the
 //! zone lock an `IrqSpinlock` leaf).
 
-use crate::arch::FrameAlloc;
 use crate::mm::page_alloc::{Gfp, Pcp, Wmark, Zone};
 use crate::mm::pgdat::{Pgdat, ZoneType};
 
@@ -377,53 +376,6 @@ pub struct MemoryStats {
     pub total_bytes: u64,
     /// Free memory in bytes
     pub free_bytes: u64,
-}
-
-impl FrameAlloc for &FrameAllocator {
-    type PhysAddr = u64;
-
-    fn alloc_contig(&mut self, n: usize) -> Option<Self::PhysAddr> {
-        FrameAllocator::alloc_contig(self, n)
-    }
-
-    fn alloc_frame(&mut self) -> Option<Self::PhysAddr> {
-        self.alloc()
-    }
-
-    fn free_frame(&mut self, frame: Self::PhysAddr) {
-        self.free(frame)
-    }
-
-    fn put_frame(&mut self, frame: Self::PhysAddr) {
-        self.decref(frame);
-    }
-}
-
-/// Wrapper for using the static FRAME_ALLOCATOR with traits requiring &mut self
-pub struct FrameAllocRef<'a>(pub &'a FrameAllocator);
-
-impl FrameAlloc for FrameAllocRef<'_> {
-    type PhysAddr = u64;
-
-    fn alloc_contig(&mut self, n: usize) -> Option<Self::PhysAddr> {
-        self.0.alloc_contig(n)
-    }
-
-    fn reserve_low(&self) -> bool {
-        self.0.low()
-    }
-
-    fn alloc_frame(&mut self) -> Option<Self::PhysAddr> {
-        self.0.alloc()
-    }
-
-    fn free_frame(&mut self, frame: Self::PhysAddr) {
-        self.0.free(frame)
-    }
-
-    fn put_frame(&mut self, frame: Self::PhysAddr) {
-        self.0.decref(frame);
-    }
 }
 
 /// /proc/sys/vm files of the page allocator and reclaim subsystem
