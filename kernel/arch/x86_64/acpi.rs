@@ -421,10 +421,7 @@ fn parse_madt_mapped(madt_phys: u64) -> Result<AcpiInfo, KernelError> {
     info
 }
 
-/// Little-endian u32 at `off` in `b` (None past its end)
-fn le32(b: &[u8], off: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
-}
+use crate::util::bytes::le32;
 
 /// The subtables of an ACPI table's body (MADT: `[type, length, ...]`
 /// each). A length under 2 or past the table is an error, as in Linux

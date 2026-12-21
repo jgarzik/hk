@@ -448,6 +448,15 @@ fn do_huge_anon(mm: &Mm, t: PgTables<'_>, addr: u64, area: &Area) -> bool {
     true
 }
 
+/// Resolved page for a non-swap fault: physical frame with a PTE reference,
+/// optional page-cache lock guard (held across PTE install), and whether it
+/// must be mapped read-only (write-protect).
+struct FaultPage {
+    phys: u64,
+    guard: Option<super::page::PageGuard>,
+    wp: bool,
+}
+
 /// The page to map at `addr` of a VMA with no page there yet, with a
 /// reference for the new PTE: the page cache's for a file that maps its
 /// cache (tmpfs files of shared anonymous memory and SysV shm included,
@@ -458,15 +467,6 @@ fn do_huge_anon(mm: &Mm, t: PgTables<'_>, addr: u64, area: &Area) -> bool {
 /// once mapped) and whether it must be mapped read-only (a private
 /// mapping's page-cache page: a write copies it, Linux do_read_fault).
 /// `major` as in `fault`.
-/// Resolved page for a non-swap fault: physical frame with a PTE reference,
-/// optional page-cache lock guard (held across PTE install), and whether it
-/// must be mapped read-only (write-protect).
-struct FaultPage {
-    phys: u64,
-    guard: Option<super::page::PageGuard>,
-    wp: bool,
-}
-
 fn fault_page(
     addr: u64,
     area: &Area,
@@ -525,23 +525,22 @@ fn file_page(
         return None;
     }
     let exec = area.prot & PROT_EXEC != 0;
-    let guard = match super::filemap::fault(&inode, off / PAGE_SIZE, major) {
-        Ok(g) => g,
+    let locked = match super::filemap::fault(&inode, off / PAGE_SIZE, major) {
+        Ok(l) => l,
         Err(e) => return Some(Err(e)),
     };
-    let page = guard.phys_u64();
+    let page = locked.phys_u64();
     paging::sync_page(page, exec);
     if area.shared && area.prot & PROT_WRITE != 0 && inode.is_swapfile() {
         // An active swap file is written only by swap: a write through
         // a mapping made before swapon is SIGBUS (Linux
         // do_page_mkwrite), a read maps the page read-only
         if access == Access::Write {
-            drop(guard);
-            super::filemap::put_page(page);
             return Some(Err(VmFault::Bus));
         }
+        let (phys, guard) = locked.into_raw_and_guard();
         return Some(Ok(FaultPage {
-            phys: page,
+            phys,
             guard: Some(guard),
             wp: true,
         }));
@@ -556,31 +555,32 @@ fn file_page(
         if notify && access == Access::Write {
             super::filemap::dirty_page(inode.i_mapping(), page);
         }
+        let (phys, guard) = locked.into_raw_and_guard();
         return Some(Ok(FaultPage {
-            phys: page,
+            phys,
             guard: Some(guard),
             wp: notify && access != Access::Write,
         }));
     }
     if access != Access::Write {
+        let (phys, guard) = locked.into_raw_and_guard();
         return Some(Ok(FaultPage {
-            phys: page,
+            phys,
             guard: Some(guard),
             wp: true,
         }));
     }
     // Release PG_locked before charging/allocating the COW page so memcg
     // reclaim/OOM never runs while holding a page-cache page lock.
-    let page_pa = guard.phys();
-    drop(guard);
+    let folio = locked.unlock();
     let copy = alloc_user_charged(crate::cgroup::memory::ChargeKind::Anon);
     if let Some(new) = copy {
-        let _copy_guard = super::page::PageGuard::lock(page_pa);
-        // SAFETY: the new frame is ours; the cache page is locked and referenced
-        unsafe { super::page::copy_page(super::PhysAddr::new(new), page_pa) };
+        let _copy_lock = folio.lock();
+        // SAFETY: the new frame is ours; the cache folio is locked and referenced
+        unsafe { super::page::copy_page(super::PhysAddr::new(new), folio.phys()) };
         paging::sync_page(new, exec);
     }
-    super::filemap::put_page(page);
+    drop(folio);
     Some(
         copy.map(|phys| FaultPage {
             phys,
@@ -658,31 +658,36 @@ fn do_swap_page(
     major: &mut bool,
 ) -> Result<(), VmFault> {
     let e = SwapEntry::from_pte(pte);
-    let _guard = match super::swap::swap_state::read_swap_page(e, major) {
+    let locked = match super::swap::swap_state::read_swap_page(e, major) {
         Err(VmFault::Retry) => return Ok(()),
         r => r?,
     };
-    let page = _guard.phys_u64();
-    paging::sync_page(page, area.prot & PROT_EXEC != 0);
-    map_swap_page(mm, ptep, pte, page, addr, area, access)
+    paging::sync_page(locked.phys_u64(), area.prot & PROT_EXEC != 0);
+    map_swap_page(mm, ptep, pte, locked, addr, area, access)
 }
 
-/// The locked swap-cache page `page`, with a reference that becomes the
+/// The locked swap-cache folio `locked`, with a reference that becomes the
 /// PTE's, replaces the swap PTE `pte` if the entry still holds it
 fn map_swap_page(
     mm: &Mm,
     ptep: Pte<'_>,
     pte: u64,
-    page: u64,
+    locked: super::page::LockedFolio,
     addr: u64,
     area: &Area,
     access: Access,
 ) -> Result<(), VmFault> {
+    // Declared before `t` so the PTE spinlock always drops before `PG_locked`
+    // unlocks (matching lock order: page lock -> PTE lock).
+    let _guard;
     let t = ptep.lock();
     if t.get(addr) != pte {
-        FRAME_ALLOCATOR.decref(page);
+        drop(t);
+        drop(locked);
         return Ok(());
     }
+    let page;
+    (page, _guard) = locked.into_raw_and_guard();
     super::swap::swapfile::swap_free(SwapEntry::from_pte(pte));
     // The cache lets the page go on a write, or when swap runs short
     // (Linux should_try_to_free_swap: vm_swap_full), if no other swap

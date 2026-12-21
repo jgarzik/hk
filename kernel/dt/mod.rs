@@ -683,18 +683,12 @@ fn read_cells(data: &[u8], offset: usize, cells: usize) -> u64 {
 /// Read a big-endian u32; FDT_END (a terminator) when out of range, so a
 /// walk over a truncated or malformed blob ends instead of panicking
 fn read_be32(data: &[u8], offset: usize) -> u32 {
-    match data.get(offset..).and_then(|s| s.get(..4)) {
-        Some(b) => u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
-        None => FDT_END,
-    }
+    crate::util::bytes::be32(data, offset).unwrap_or(FDT_END)
 }
 
 /// Read a big-endian u64; 0 when out of range
 fn read_be64(data: &[u8], offset: usize) -> u64 {
-    match data.get(offset..).and_then(|s| s.get(..8)) {
-        Some(b) => u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-        None => 0,
-    }
+    crate::util::bytes::be64(data, offset).unwrap_or(0)
 }
 
 /// Align to 4-byte boundary (saturating, so a malformed length cannot

@@ -6,7 +6,9 @@
 use alloc::format;
 use alloc::string::String;
 
-use super::{Parsed, ReadSector, le32, sector_buf};
+use crate::util::bytes::{le16, le32};
+
+use super::{Parsed, ReadSector, sector_buf};
 
 const TABLE: usize = 0x1be;
 /// Offset of 4-byte NT/Linux disk signature in MBR (Linux `msdos_partition`).
@@ -28,8 +30,8 @@ fn entry(s: &[u8; 512], i: usize) -> (u8, u8, u64, u64) {
     (
         s[o],
         s[o + 4],
-        u64::from(le32(s, o + 8)),
-        u64::from(le32(s, o + 12)),
+        u64::from(le32(s, o + 8).unwrap_or(0)),
+        u64::from(le32(s, o + 12).unwrap_or(0)),
     )
 }
 
@@ -45,7 +47,7 @@ fn fat_media(m: u8) -> bool {
 /// A FAT boot sector without a partition table (Linux: `reserved`,
 /// `fats` and `media` of struct fat_boot_sector)
 fn fat_boot(s: &[u8; 512]) -> bool {
-    super::le16(s, 14) != 0 && s[16] != 0 && fat_media(s[21])
+    le16(s, 14).unwrap_or(0) != 0 && s[16] != 0 && fat_media(s[21])
 }
 
 /// Parse an MBR; true if one was found (possibly a bare FAT boot
@@ -65,7 +67,7 @@ pub fn msdos_partition(st: &mut Parsed, read: &mut ReadSector<'_>) -> bool {
     if (0..4).any(|i| entry(&s, i).1 == EFI_GPT) {
         return false;
     }
-    let sig = le32(&s[..], DISK_SIG_OFF);
+    let sig = le32(&s[..], DISK_SIG_OFF).unwrap_or(0);
     st.next = 5;
     for i in 0..4 {
         let (_, sys, start, size) = entry(&s, i);

@@ -59,7 +59,7 @@ use crate::fs::inode::Inode;
 use crate::fs::superblock::SuperBlock;
 use crate::mm::PhysAddr;
 use crate::mm::filemap::{self, AddressSpace, PAGE_SIZE};
-use crate::mm::page::{PageGuard, zero_frame_racy};
+use crate::mm::page::{FolioLock, LockedFolio, zero_frame_racy};
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::{page_wait_queue, var_waitqueue};
 use crate::util::error::KernelError;
@@ -528,6 +528,58 @@ pub fn wait_on_buffer(bh: &BufferHead) {
     crate::sync::might_sleep();
     if bh.locked() {
         bh_waitqueue(bh).wait_event(|| !bh.locked());
+    }
+}
+
+/// RAII guard holding `BH_LOCK` on a [`BufferHead`] (Linux `lock_buffer` /
+/// `unlock_buffer`). Dropping the guard unlocks the buffer and wakes waiters.
+#[must_use = "dropping a BufferGuard immediately unlocks the buffer"]
+pub struct BufferGuard<'a> {
+    bh: &'a BufferHead,
+    armed: bool,
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl<'a> BufferGuard<'a> {
+    /// Lock `bh` and return an RAII guard (Linux `lock_buffer`).
+    pub fn lock(bh: &'a BufferHead) -> Self {
+        lock_buffer(bh);
+        Self {
+            bh,
+            armed: true,
+            _not_send: core::marker::PhantomData,
+        }
+    }
+
+    /// Try to lock `bh` without sleeping (Linux `trylock_buffer`).
+    pub fn try_lock(bh: &'a BufferHead) -> Option<Self> {
+        // Lazy `then` (never `then_some`) so a failed try_lock never drops an armed guard.
+        trylock_buffer(bh).then(|| Self {
+            bh,
+            armed: true,
+            _not_send: core::marker::PhantomData,
+        })
+    }
+
+    /// The locked buffer head.
+    #[inline]
+    pub fn bh(&self) -> &'a BufferHead {
+        self.bh
+    }
+
+    /// Transfer ownership of `BH_LOCK` (e.g. to an async bio completion)
+    /// without unlocking on drop.
+    #[inline]
+    pub fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BufferGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            unlock_buffer(self.bh);
+        }
     }
 }
 
@@ -1056,8 +1108,8 @@ fn grow_dev_folio(
     size: usize,
 ) -> Result<bool, KernelError> {
     let m = bdev.bd_inode.i_mapping();
-    let guard = filemap::grab(m, index)?;
-    let phys = guard.phys_u64();
+    let page = filemap::grab(m, index)?;
+    let phys = page.phys_u64();
     let mut end_block = 0;
     let mut r = Ok(());
     // SAFETY: `grab` returned it locked
@@ -1080,8 +1132,7 @@ fn grow_dev_folio(
             None => r = Err(KernelError::OutOfMemory),
         },
     }
-    drop(guard);
-    filemap::put_page(phys);
+    drop(page);
     r.map(|()| block < end_block)
 }
 
@@ -1138,15 +1189,11 @@ fn find_get_block_slow(bdev: &BlockDevice, block: u64, atomic: bool) -> Option<B
     let inode = &bdev.bd_inode;
     let m = inode.i_mapping();
     let index = (block << buffer_bits(inode)) / PAGE_SIZE as u64;
-    let phys = filemap::find_get(m, index)?;
-    let found = {
-        let _g = atomic.then(|| m.i_private_lock.lock());
-        let _pg = (!atomic).then(|| PageGuard::lock(PhysAddr::new(phys)));
-        // SAFETY: under the page lock or `i_private_lock`
-        unsafe { folio_buffers(phys) }.and_then(|h| ring_find(bdev, inode, h, block))
-    };
-    filemap::put_page(phys);
-    found
+    let folio = filemap::find_get(m, index)?;
+    let _g = atomic.then(|| m.i_private_lock.lock());
+    let _pg = (!atomic).then(|| folio.lock());
+    // SAFETY: under the page lock or `i_private_lock`
+    unsafe { folio_buffers(folio.phys_u64()) }.and_then(|h| ring_find(bdev, inode, h, block))
 }
 
 /// The mapped buffer of `block` in the ring at `head`, referenced
@@ -1219,9 +1266,11 @@ pub fn bdev_getblk(bdev: &Arc<BlockDevice>, block: u64, size: usize) -> Result<B
 }
 
 /// Read the locked buffer (Linux __bh_read): with `wait`, until done
-/// (EIO if it failed)
-pub fn bh_read_locked(bh: &BufferHead, wait: bool) -> Result<(), KernelError> {
+/// (EIO if it failed). Ownership of `BH_LOCK` transfers to `BhEndRead`.
+pub fn bh_read_locked(guard: BufferGuard<'_>, wait: bool) -> Result<(), KernelError> {
+    let bh = guard.bh();
     assert!(bh.locked());
+    guard.disarm();
     bh_submit::<BhEndRead>(bh, BioOp::Read);
     if wait {
         wait_on_buffer(bh);
@@ -1234,29 +1283,28 @@ pub fn bh_read_locked(bh: &BufferHead, wait: bool) -> Result<(), KernelError> {
 
 /// Start reading the buffer (Linux bh_read_nowait)
 fn bh_read_nowait(bh: &BufferHead) {
-    lock_buffer(bh);
-    let _ = bh_read_locked(bh, false);
+    let _ = bh_read_locked(BufferGuard::lock(bh), false);
 }
 
 /// Start reading the buffer unless it is uptodate or locked (Linux
 /// bh_readahead)
 pub fn bh_readahead(bh: &BufferHead) {
-    if !bh.uptodate() && trylock_buffer(bh) {
-        if bh.uptodate() {
-            unlock_buffer(bh);
-        } else {
-            let _ = bh_read_locked(bh, false);
-        }
+    if !bh.uptodate()
+        && let Some(guard) = BufferGuard::try_lock(bh)
+        && !bh.uptodate()
+    {
+        let _ = bh_read_locked(guard, false);
     }
 }
 
 /// Linux __bread_slow: read it now unless it became uptodate
 fn bread_slow(bh: BhRef) -> Result<BhRef, KernelError> {
-    lock_buffer(&bh);
+    let guard = BufferGuard::lock(&bh);
     if bh.uptodate() {
-        unlock_buffer(&bh);
+        drop(guard);
         return Ok(bh);
     }
+    guard.disarm();
     bh_submit::<BhEndRead>(&bh, BioOp::Read);
     wait_on_buffer(&bh);
     if bh.uptodate() {
@@ -1378,27 +1426,26 @@ pub fn block_dirty_folio(m: &AddressSpace, phys: u64) {
 
 /// Start writing the buffer if dirty (Linux write_dirty_buffer)
 pub fn write_dirty_buffer(bh: &BufferHead) {
-    lock_buffer(bh);
+    let guard = BufferGuard::lock(bh);
     if !bh.test_clear(BH_DIRTY) {
-        unlock_buffer(bh);
         return;
     }
+    guard.disarm();
     bh_submit::<BhEndWrite>(bh, BioOp::Write);
 }
 
 /// Write the buffer if dirty and wait (Linux __sync_dirty_buffer,
 /// sync_dirty_buffer): EIO if it failed or lost its mapping
 pub fn sync_dirty_buffer(bh: &BhRef) -> Result<(), KernelError> {
-    lock_buffer(bh);
+    let guard = BufferGuard::lock(bh);
     if !bh.test_clear(BH_DIRTY) {
-        unlock_buffer(bh);
         return Ok(());
     }
     // Unmapped: the device went away (Linux: hot removal)
     if !bh.mapped() {
-        unlock_buffer(bh);
         return Err(KernelError::Io);
     }
+    guard.disarm();
     bh_submit::<BhEndWrite>(bh, BioOp::Write);
     wait_on_buffer(bh);
     if !bh.uptodate() {
@@ -1417,22 +1464,27 @@ const BUFFER_FLAGS_DISCARD: u32 = BH_MAPPED | BH_NEW | BH_REQ;
 
 /// Truncate a buffer entirely (Linux discard_buffer)
 fn discard_buffer(bh: &BufferHead) {
-    lock_buffer(bh);
+    let _guard = BufferGuard::lock(bh);
     bh.clear_dirty();
     put_bdev(bh.b_bdev.swap(null_mut(), Ordering::AcqRel));
     bh.b_state
         .fetch_and(!BUFFER_FLAGS_DISCARD, Ordering::Relaxed);
-    unlock_buffer(bh);
 }
 
-/// Bytes [offset, offset + length) of the locked page `phys` of `m`
+/// Bytes [offset, offset + length) of the locked `page` of `m`
 /// were truncated (Linux block_invalidate_folio): the buffers wholly
 /// inside are discarded (no dirty one left, no I/O on them), and all of
 /// them released if the whole page went
-pub fn block_invalidate_folio(m: &AddressSpace, phys: u64, offset: usize, length: usize) {
+pub fn block_invalidate_folio(
+    m: &AddressSpace,
+    page: &FolioLock<'_>,
+    offset: usize,
+    length: usize,
+) {
+    let phys = page.phys_u64();
     let stop = offset + length;
     assert!(stop <= PAGE_SIZE, "block_invalidate_folio: past the page");
-    // SAFETY: the caller holds the page lock
+    // SAFETY: `page` holds the page lock
     let Some(head) = (unsafe { folio_buffers(phys) }) else {
         return;
     };
@@ -1517,11 +1569,12 @@ pub fn clean_bdev_aliases(bdev: &BlockDevice, block: u64, len: u64) {
     let mut index = (block << bits) / PAGE_SIZE as u64;
     let end = ((block + len - 1) << bits) / PAGE_SIZE as u64;
     while index <= end {
-        let Some((i, phys)) = filemap::find_get_range(m, index, end) else {
+        let Some((i, folio)) = filemap::find_get_range(m, index, end) else {
             return;
         };
+        let phys = folio.phys_u64();
         if filemap::folio_private(phys).is_some() {
-            let _guard = PageGuard::lock(PhysAddr::new(phys));
+            let _lock = folio.lock();
             // Rechecked under the page lock, which pins the buffers
             // SAFETY: under the page lock
             if let Some(head) = unsafe { folio_buffers(phys) } {
@@ -1538,7 +1591,7 @@ pub fn clean_bdev_aliases(bdev: &BlockDevice, block: u64, len: u64) {
                 }
             }
         }
-        filemap::put_page(phys);
+        drop(folio);
         index = i + 1;
         crate::task::percpu::cond_resched();
     }
@@ -1553,7 +1606,7 @@ pub fn clean_bdev_aliases(bdev: &BlockDevice, block: u64, len: u64) {
 /// block_read_full_folio): unmapped blocks are mapped by `get_block`
 /// (holes zeroed), the others read asynchronously. The page is
 /// unlocked when the read ends, uptodate if every block is.
-pub fn block_read_full_folio(inode: &Inode, page: PageGuard, get_block: GetBlock) {
+pub fn block_read_full_folio(inode: &Inode, page: FolioLock<'_>, get_block: GetBlock) {
     let phys = page.phys_u64();
     let limit = inode.get_size();
     // SAFETY: `page` holds the page lock until the read ends (transferred to
@@ -1587,14 +1640,14 @@ pub fn block_read_full_folio(inode: &Inode, page: PageGuard, get_block: GetBlock
                 continue;
             }
         }
-        lock_buffer(bh);
+        let guard = BufferGuard::lock(bh);
         if bh.uptodate() {
-            unlock_buffer(bh);
             continue;
         }
         // The page comes unlocked when no locked async buffer is left;
         // the page lock keeps new async reads out meanwhile
         bh.set(BH_ASYNC_READ);
+        guard.disarm();
         if let Some(p) = prev {
             bh_submit::<BhEndAsyncRead>(p, BioOp::Read);
         }
@@ -1624,10 +1677,11 @@ pub fn block_read_full_folio(inode: &Inode, page: PageGuard, get_block: GetBlock
 /// failed (its buffer marked by `mark_buffer_write_io_error`).
 pub fn block_write_full_folio_locked(
     inode: &Inode,
-    phys: u64,
+    page: &FolioLock<'_>,
     get_block: GetBlock,
 ) -> Result<(), KernelError> {
-    // SAFETY: the caller holds the page lock, kept throughout
+    let phys = page.phys_u64();
+    // SAFETY: `page` holds the page lock, kept throughout
     let head = unsafe { folio_create_buffers(inode, phys, BH_DIRTY | BH_UPTODATE) };
     let blocksize = head.size() as u64;
     let first = filemap::folio_pos(phys) / blocksize;
@@ -1657,8 +1711,9 @@ pub fn block_write_full_folio_locked(
         // still, so no stale data shows (Linux recover:)
         for bh in ring(head) {
             if bh.mapped() && bh.dirty() {
-                lock_buffer(bh);
+                let guard = BufferGuard::lock(bh);
                 bh.set(BH_ASYNC_WRITE);
+                guard.disarm();
             } else {
                 bh.clear_dirty();
             }
@@ -1698,11 +1753,10 @@ fn lock_dirty_buffers(head: &BufferHead) {
         if !bh.mapped() {
             continue;
         }
-        lock_buffer(bh);
+        let guard = BufferGuard::lock(bh);
         if bh.test_clear(BH_DIRTY) {
             bh.set(BH_ASYNC_WRITE);
-        } else {
-            unlock_buffer(bh);
+            guard.disarm();
         }
     }
 }
@@ -1726,20 +1780,20 @@ fn collect_writes(head: &BufferHead, sent: &mut [*const BufferHead; MAX_BUF_PER_
 /// zeroed first (it may be mapped); one wholly past it is not written
 pub fn block_write_full_folio(
     inode: &Inode,
-    page: &PageGuard,
+    page: &FolioLock<'_>,
     get_block: GetBlock,
 ) -> Result<(), KernelError> {
     let phys = page.phys_u64();
     let size = inode.get_size();
     let pos = filemap::folio_pos(phys);
     if pos + PAGE_SIZE as u64 <= size {
-        return block_write_full_folio_locked(inode, phys, get_block);
+        return block_write_full_folio_locked(inode, page, get_block);
     }
     if pos >= size {
         return Ok(());
     }
     page.zero_from((size - pos) as usize);
-    block_write_full_folio_locked(inode, phys, get_block)
+    block_write_full_folio_locked(inode, page, get_block)
 }
 
 /// A newly allocated block's device-cache alias stops being written
@@ -1753,7 +1807,7 @@ pub(crate) fn clean_bdev_bh_alias(bh: &BufferHead) {
 /// New buffers of the locked page in [from, to) are zeroed if the page
 /// is not uptodate, marked uptodate and dirty, and no longer new (Linux
 /// folio_zero_new_buffers)
-pub fn folio_zero_new_buffers(page: &PageGuard, from: usize, to: usize) {
+pub fn folio_zero_new_buffers(page: &FolioLock<'_>, from: usize, to: usize) {
     let phys = page.phys_u64();
     // SAFETY: `page` holds the page lock
     let Some(head) = (unsafe { folio_buffers(phys) }) else {
@@ -1775,8 +1829,8 @@ pub fn folio_zero_new_buffers(page: &PageGuard, from: usize, to: usize) {
     }
 }
 
-/// Zero [s1, e1) and [s2, e2) of the locked page (Linux folio_zero_segments)
-fn zero_segments(page: &PageGuard, s1: usize, e1: usize, s2: usize, e2: usize) {
+/// Zero [s1, e1) and [s2, e2) of the locked folio (Linux folio_zero_segments)
+fn zero_segments(page: &FolioLock<'_>, s1: usize, e1: usize, s2: usize, e2: usize) {
     if e1 > s1 {
         page.zero_range(s1, e1 - s1);
     }
@@ -1791,7 +1845,7 @@ fn zero_segments(page: &PageGuard, s1: usize, e1: usize, s2: usize, e2: usize) {
 /// part read in
 pub fn block_write_begin_int(
     inode: &Inode,
-    page: &PageGuard,
+    page: &FolioLock<'_>,
     pos: u64,
     len: usize,
     get_block: GetBlock,
@@ -1862,11 +1916,12 @@ pub fn block_write_begin_int(
     err
 }
 
-/// Bytes [from, to) of the locked page were written: their buffers are
+/// Bytes [from, to) of the locked `page` were written: their buffers are
 /// uptodate and dirty, and the page uptodate if every buffer now is
 /// (Linux block_commit_write)
-pub fn block_commit_write(phys: u64, from: usize, to: usize) {
-    // SAFETY: the caller holds the page lock
+pub fn block_commit_write(page: &FolioLock<'_>, from: usize, to: usize) {
+    let phys = page.phys_u64();
+    // SAFETY: `page` holds the page lock
     let Some(head) = (unsafe { folio_buffers(phys) }) else {
         return;
     };
@@ -1903,15 +1958,10 @@ pub fn block_write_begin(
     pos: u64,
     len: usize,
     get_block: GetBlock,
-) -> Result<PageGuard, KernelError> {
+) -> Result<LockedFolio, KernelError> {
     let index = pos / PAGE_SIZE as u64;
     let page = filemap::grab(inode.i_mapping(), index)?;
-    if let Err(e) = block_write_begin_int(inode, &page, pos, len, get_block) {
-        let phys = page.phys_u64();
-        drop(page);
-        filemap::put_page(phys);
-        return Err(e);
-    }
+    block_write_begin_int(inode, page.as_lock(), pos, len, get_block)?;
     Ok(page)
 }
 
@@ -1919,7 +1969,7 @@ pub fn block_write_begin(
 /// (Linux block_write_end): a short copy into a page that is not
 /// uptodate counts as none (a partly written buffer could be read over
 /// by read_folio). The bytes committed.
-pub fn block_write_end(page: &PageGuard, pos: u64, len: usize, copied: usize) -> usize {
+pub fn block_write_end(page: &FolioLock<'_>, pos: u64, len: usize, copied: usize) -> usize {
     let phys = page.phys_u64();
     let start = (pos % PAGE_SIZE as u64) as usize;
     let mut copied = copied;
@@ -1929,7 +1979,7 @@ pub fn block_write_end(page: &PageGuard, pos: u64, len: usize, copied: usize) ->
         }
         folio_zero_new_buffers(page, start + copied, start + len);
     }
-    block_commit_write(phys, start, start + copied);
+    block_commit_write(page, start, start + copied);
     copied
 }
 
@@ -1943,16 +1993,14 @@ pub fn generic_write_end(
     pos: u64,
     len: usize,
     copied: usize,
-    page: PageGuard,
+    page: LockedFolio,
 ) -> usize {
-    let phys = page.phys_u64();
-    let copied = block_write_end(&page, pos, len, copied);
+    let copied = block_write_end(page.as_lock(), pos, len, copied);
     let grown = pos + copied as u64 > inode.get_size();
     if grown {
         inode.set_size(pos + copied as u64);
     }
     drop(page);
-    filemap::put_page(phys);
     if grown {
         crate::fs::pageio::fs_writeback::mark_inode_dirty(inode);
     }
@@ -2017,7 +2065,7 @@ pub fn cont_write_begin(
     len: usize,
     get_block: GetBlock,
     bytes: &AtomicU64,
-) -> Result<PageGuard, KernelError> {
+) -> Result<LockedFolio, KernelError> {
     cont_expand_zero(inode, pos, bytes)?;
     if pos + len as u64 > bytes.load(Ordering::Relaxed) {
         round_bytes(bytes, buffer_size(inode) as u64);
@@ -2063,11 +2111,9 @@ pub fn block_truncate_page(
             bh.set_uptodate();
         }
         if !bh.uptodate() {
-            lock_buffer(bh);
-            if bh.uptodate() {
-                unlock_buffer(bh);
-            } else {
-                bh_read_locked(bh, true)?;
+            let guard = BufferGuard::lock(bh);
+            if !bh.uptodate() {
+                bh_read_locked(guard, true)?;
             }
         }
         page.zero_range(offset, blocksize - length);
@@ -2075,7 +2121,6 @@ pub fn block_truncate_page(
         Ok(())
     })();
     drop(page);
-    filemap::put_page(phys);
     r
 }
 
@@ -2099,11 +2144,11 @@ pub fn generic_cont_expand_simple(inode: &Inode, size: u64) -> Result<(), Kernel
     Ok(())
 }
 
-/// The bytes [from, from + count) of the page are all in uptodate
+/// The bytes [from, from + count) of the locked `page` are all in uptodate
 /// buffers (Linux block_is_partially_uptodate)
-pub fn block_is_partially_uptodate(phys: u64, from: usize, count: usize) -> bool {
-    // SAFETY: the caller holds the page lock
-    let Some(head) = (unsafe { folio_buffers(phys) }) else {
+pub fn block_is_partially_uptodate(page: &FolioLock<'_>, from: usize, count: usize) -> bool {
+    // SAFETY: `page` holds the page lock
+    let Some(head) = (unsafe { folio_buffers(page.phys_u64()) }) else {
         return false;
     };
     let blocksize = head.size();
@@ -2729,10 +2774,13 @@ mod tests {
         h.next().next().set(BH_DIRTY);
         assert!(ring(h).any(buffer_busy));
         h.next().next().clear_dirty();
-        assert!(trylock_buffer(h));
-        assert!(!trylock_buffer(h));
-        assert!(ring(h).any(buffer_busy));
-        unlock_buffer(h);
+        {
+            let _g = BufferGuard::try_lock(h).expect("unlocked buffer");
+            assert!(BufferGuard::try_lock(h).is_none());
+            assert!(h.locked(), "failed BufferGuard::try_lock must not unlock");
+            assert!(ring(h).any(buffer_busy));
+        }
+        assert!(!h.locked());
         assert!(!ring(h).any(buffer_busy));
         free(head);
     }

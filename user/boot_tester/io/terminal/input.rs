@@ -776,7 +776,7 @@ const LINUX_REBOOT_CMD_CAD_ON: u64 = 0x89abcdef;
 const LINUX_REBOOT_CMD_CAD_OFF: u64 = 0x0000_0000;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Termios {
     c_iflag: u32,
     c_oflag: u32,
@@ -927,14 +927,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
     }
 
     // Save termios and put tty1 in raw mode (no ICANON/ECHO/ISIG/ICRNL).
-    let mut orig_tio = Termios {
-        c_iflag: 0,
-        c_oflag: 0,
-        c_cflag: 0,
-        c_lflag: 0,
-        c_line: 0,
-        c_cc: [0; 19],
-    };
+    let mut orig_tio = Termios::default();
     let r = sys_ioctl(tfd as i32, TCGETS, &mut orig_tio);
     if r < 0 {
         let _ = sys_close(tfd2 as u64);

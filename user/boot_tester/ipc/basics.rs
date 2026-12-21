@@ -20,6 +20,7 @@ use hk_syscall::{
 };
 use hk_syscall::{IPC_NOWAIT, SYS_MSGRCV, SYS_MSGSND};
 use hk_syscall::{O_CREAT, O_RDWR, O_TRUNC, sys_pread64, sys_unlink};
+use hk_syscall::{sys_exit, sys_fork, sys_setresuid, sys_wait4};
 
 /// Run all IPC tests
 pub fn run_tests() {
@@ -60,6 +61,7 @@ pub fn run_tests() {
     test_semget_create();
     test_semctl_setval_getval();
     test_semctl_ipc_stat();
+    test_semctl_stat_setval_order();
     test_semop_increment();
     test_semtimedop_timeout();
     test_semctl_all_efault();
@@ -583,6 +585,77 @@ fn test_semctl_ipc_stat() {
         print_num(i64::from(mode & 0o777));
         print(b" ctime=");
         print_num(ctime);
+        println(b"");
+    }
+}
+
+/// Test semctl(SEM_STAT / SEM_STAT_ANY) by table index and SETVAL error order
+/// (ERANGE -> EINVAL semnum -> EACCES).
+fn test_semctl_stat_setval_order() {
+    const EACCES: i64 = -13;
+    const EINVAL: i64 = -22;
+    const ERANGE: i64 = -34;
+
+    let semid = sys_semget(IPC_PRIVATE, 2, IPC_CREAT | 0o600);
+    if semid < 0 {
+        println(b"SEMCTL_STAT_SETVAL:FAIL: semget");
+        return;
+    }
+    let semid = semid as i32;
+    let mut ds = Semid64Ds::default();
+    let mut found_idx = -1i32;
+    for idx in 0..64 {
+        let r = sys_semctl(idx, 0, sem::SEM_STAT, &mut ds);
+        if r == i64::from(semid) {
+            found_idx = idx;
+            break;
+        }
+    }
+    let stat_ok = found_idx >= 0 && ds.sem_nsems == 2 && (ds.sem_perm.mode & 0o777) == 0o600;
+    let mut ds_any = Semid64Ds::default();
+    let any_ok = found_idx >= 0
+        && sys_semctl(found_idx, 0, sem::SEM_STAT_ANY, &mut ds_any) == i64::from(semid);
+
+    let pid = sys_fork();
+    if pid == 0 {
+        if sys_setresuid(65534, 65534, 65534) != 0 {
+            sys_exit(10);
+        }
+        let mut child_ds = Semid64Ds::default();
+        if sys_semctl(found_idx, 0, sem::SEM_STAT, &mut child_ds) != EACCES {
+            sys_exit(11);
+        }
+        if sys_semctl(found_idx, 0, sem::SEM_STAT_ANY, &mut child_ds) != i64::from(semid) {
+            sys_exit(12);
+        }
+        if sys_semctl(semid, 0, sem::SETVAL, (-1i32) as u64) != ERANGE {
+            sys_exit(13);
+        }
+        if sys_semctl(semid, 99, sem::SETVAL, 1) != EINVAL {
+            sys_exit(14);
+        }
+        if sys_semctl(semid, 0, sem::SETVAL, 1) != EACCES {
+            sys_exit(15);
+        }
+        sys_exit(0);
+    }
+    let mut st = 0i32;
+    let w = if pid > 0 {
+        sys_wait4(pid, Some(&mut st), 0, None)
+    } else {
+        -1
+    };
+    sys_semctl(semid, 0, sem::IPC_RMID, 0);
+
+    if stat_ok && any_ok && w == pid && st == 0 {
+        pass(b"SEMCTL_STAT_SETVAL");
+    } else {
+        print(b"SEMCTL_STAT_SETVAL:FAIL: stat=");
+        print_num(i64::from(stat_ok));
+        print(b" any=");
+        print_num(i64::from(any_ok));
+        print(b" st=");
+        print_num(i64::from(st));
         println(b"");
     }
 }

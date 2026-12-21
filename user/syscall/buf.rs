@@ -8,7 +8,17 @@ use core::ptr;
 /// # Safety
 /// The type has no padding, every bit pattern is a valid value of it, and it
 /// has no interior mutability.
-pub unsafe trait Pod {}
+pub unsafe trait Pod {
+    /// The all-zero value.
+    #[inline]
+    fn zeroed() -> Self
+    where
+        Self: Sized,
+    {
+        // SAFETY: every bit pattern, zero included, is valid (`Pod` contract).
+        unsafe { core::mem::zeroed() }
+    }
+}
 
 macro_rules! ints {
     ($($t:ty),*) => {

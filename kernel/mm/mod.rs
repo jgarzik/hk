@@ -366,6 +366,19 @@ impl MmStruct {
         self.relink(idx, start);
     }
 
+    /// Update flags on every VMA in address order, refreshing rmap entries
+    /// whenever a VMA's flags change.
+    pub fn update_all_vma_flags(&mut self, mut f: impl FnMut(&Vma) -> u32) {
+        for idx in 0..self.vmas.len() {
+            let flags = f(&self.vmas[idx]);
+            if flags != self.vmas[idx].flags {
+                let start = self.vmas[idx].start;
+                self.vmas[idx].flags = flags;
+                self.relink(idx, start);
+            }
+        }
+    }
+
     /// Move the end of the VMA at `idx` (brk)
     pub fn set_end(&mut self, idx: usize, end: u64) {
         let start = self.vmas[idx].start;
@@ -1253,9 +1266,15 @@ pub fn mmget_not_zero(mm: &Arc<Mm>) -> Option<MmRef> {
     None
 }
 
+/// The current task's address space, lock-free (`None` for kernel threads).
+#[inline]
+pub fn current_mm() -> Option<Arc<Mm>> {
+    crate::task::percpu::current().mm()
+}
+
 /// The address space of task `t` (an mm_count reference; the task
 /// itself holds the user reference, so it stays mapped while the task
-/// uses it). The current task's is `current().mm()`, lock-free.
+/// uses it). The current task's is [`current_mm`], lock-free.
 pub fn get_task_mm(t: &crate::task::Task) -> Option<Arc<Mm>> {
     t.task_lock().mm().map(|m| m.arc().clone())
 }

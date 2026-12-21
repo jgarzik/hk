@@ -176,7 +176,7 @@ fn global() -> KernelResult<()> {
 
 /// Linux membarrier_private_expedited (no FLAG_CPU: only RSEQ takes it)
 fn private_expedited(flags: u32) -> KernelResult<()> {
-    let Some(mm) = crate::task::percpu::current().mm() else {
+    let Some(mm) = crate::mm::current_mm() else {
         return Err(KernelError::InvalidArgument);
     };
     let ready = if flags == FLAG_SYNC_CORE {
@@ -208,7 +208,7 @@ fn private_expedited(flags: u32) -> KernelResult<()> {
 /// bits, update the cached copy of every CPU running the address space
 /// (Linux sync_runqueues_membarrier_state), then mark it ready
 fn register(set: u32, ready: u32) -> KernelResult<()> {
-    let Some(mm) = crate::task::percpu::current().mm() else {
+    let Some(mm) = crate::mm::current_mm() else {
         return Err(KernelError::InvalidArgument);
     };
     let st = mm.membarrier_state();

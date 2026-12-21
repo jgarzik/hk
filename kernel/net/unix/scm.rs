@@ -321,8 +321,9 @@ fn check_creds(data: &[u8]) -> Result<Creds, KernelError> {
     if data.len() != 12 {
         return Err(KernelError::InvalidArgument);
     }
-    let w = |o: usize| u32::from_ne_bytes(data[o..o + 4].try_into().unwrap());
-    let (pid, uid, gid) = (w(0) as i32, w(4), w(8));
+    let [pid, uid, gid] = <[u32; 3] as crate::util::pod::FromBytes>::read_from(data)
+        .ok_or(KernelError::InvalidArgument)?;
+    let pid = pid as i32;
     // Linux make_kuid / make_kgid in cred->user_ns; -1 never maps
     let ns = crate::ns::current_user_ns();
     let kid = |id: u32, k: Option<u32>| k.filter(|_| id != u32::MAX);

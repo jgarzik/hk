@@ -232,8 +232,8 @@ pub fn read_fprog(v: crate::net::socket::OptIn, locked: bool) -> Result<Filter, 
     if locked {
         return Err(KernelError::NotPermitted);
     }
-    let n = u16::from_ne_bytes([b[0], b[1]]) as usize;
-    let ptr = u64::from_ne_bytes(b[8..16].try_into().unwrap());
+    let n = crate::util::bytes::ne16(&b, 0).ok_or(KernelError::InvalidArgument)? as usize;
+    let ptr = crate::util::bytes::ne64(&b, 8).ok_or(KernelError::InvalidArgument)?;
     if ptr == 0 || n == 0 || n > BPF_MAXINSNS {
         return Err(KernelError::InvalidArgument);
     }

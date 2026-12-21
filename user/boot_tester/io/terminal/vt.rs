@@ -1354,11 +1354,7 @@ fn test_vt_p8() -> R {
 
         let mut copy_op = ConsoleFontOp {
             op: KD_FONT_OP_COPY,
-            flags: 0,
-            width: 0,
-            height: 0,
-            charcount: 0,
-            data: 0,
+            ..Default::default()
         };
         // SAFETY: `data` is 0, or a live buffer of 32 bytes for each of `charcount`
         // glyphs
@@ -1445,11 +1441,7 @@ fn test_vt_p8() -> R {
             };
             let mut dop = ConsoleFontOp {
                 op: KD_FONT_OP_SET_DEFAULT,
-                flags: 0,
-                width: 0,
-                height: 0,
-                charcount: 0,
-                data: 0,
+                ..Default::default()
             };
             // SAFETY: `data` is 0, or a live buffer of 32 bytes for each of `charcount`
             // glyphs
@@ -1462,11 +1454,10 @@ fn test_vt_p8() -> R {
             // arm64 dummycon: KDFONTOP GET/SET_DEFAULT return ENOSYS
             let mut fop = ConsoleFontOp {
                 op: KD_FONT_OP_GET,
-                flags: 0,
                 width: 8,
                 height: 32,
                 charcount: 256,
-                data: 0,
+                ..Default::default()
             };
             // SAFETY: `data` is 0, or a live buffer of 32 bytes for each of `charcount`
             // glyphs
@@ -1474,11 +1465,7 @@ fn test_vt_p8() -> R {
             check(b"p8_dummy_font_enosys", r == ENOSYS, r)?;
             let mut dop = ConsoleFontOp {
                 op: KD_FONT_OP_SET_DEFAULT,
-                flags: 0,
-                width: 0,
-                height: 0,
-                charcount: 0,
-                data: 0,
+                ..Default::default()
             };
             // SAFETY: `data` is 0, or a live buffer of 32 bytes for each of `charcount`
             // glyphs
@@ -1939,10 +1926,7 @@ fn test_virtio_gpu() -> R {
                 // ANNOTATE_COPY with odd num_clips -> EINVAL.
                 let mut dirty_bad_fb = DrmModeFbDirtyCmd {
                     fb_id: 0xDEAD,
-                    flags: 0,
-                    color: 0,
-                    num_clips: 0,
-                    clips_ptr: 0,
+                    ..Default::default()
                 };
                 // SAFETY: `clips_ptr` is 0 or a live array of at least `num_clips`
                 let r = unsafe {
@@ -1952,10 +1936,8 @@ fn test_virtio_gpu() -> R {
 
                 let mut dirty_bad_ptr = DrmModeFbDirtyCmd {
                     fb_id: fb.fb_id,
-                    flags: 0,
-                    color: 0,
-                    num_clips: 0,
                     clips_ptr: (&raw const clip) as u64,
+                    ..Default::default()
                 };
                 // SAFETY: `clips_ptr` is 0 or a live array of at least `num_clips`
                 let r = unsafe {
@@ -1966,9 +1948,9 @@ fn test_virtio_gpu() -> R {
                 let mut dirty_odd_copy = DrmModeFbDirtyCmd {
                     fb_id: fb.fb_id,
                     flags: 1, // DRM_MODE_FB_DIRTY_ANNOTATE_COPY
-                    color: 0,
                     num_clips: 1,
                     clips_ptr: (&raw const clip) as u64,
+                    ..Default::default()
                 };
                 // SAFETY: `clips_ptr` is 0 or a live array of at least `num_clips`
                 let r = unsafe {
@@ -1978,10 +1960,9 @@ fn test_virtio_gpu() -> R {
 
                 let mut dirty_clip = DrmModeFbDirtyCmd {
                     fb_id: fb.fb_id,
-                    flags: 0,
-                    color: 0,
                     num_clips: 1,
                     clips_ptr: (&raw const clip) as u64,
+                    ..Default::default()
                 };
                 // SAFETY: `clips_ptr` is 0 or a live array of at least `num_clips`
                 let r = unsafe {
@@ -1991,10 +1972,7 @@ fn test_virtio_gpu() -> R {
 
                 let mut dirty_full = DrmModeFbDirtyCmd {
                     fb_id: fb.fb_id,
-                    flags: 0,
-                    color: 0,
-                    num_clips: 0,
-                    clips_ptr: 0,
+                    ..Default::default()
                 };
                 // SAFETY: `clips_ptr` is 0 or a live array of at least `num_clips`
                 let r = unsafe {
@@ -2046,11 +2024,7 @@ fn test_virtio_gpu() -> R {
             check(b"vgpu_open_tty0", fd0 >= 0, fd0)?;
             let mut dop = ConsoleFontOp {
                 op: KD_FONT_OP_SET_DEFAULT,
-                flags: 0,
-                width: 0,
-                height: 0,
-                charcount: 0,
-                data: 0,
+                ..Default::default()
             };
             // SAFETY: `data` is 0, or a live buffer of 32 bytes for each of `charcount`
             // glyphs
@@ -2082,11 +2056,7 @@ fn test_virtio_gpu() -> R {
     check(b"vgpu_tty0_after", fd0 >= 0, fd0)?;
     let mut dop = ConsoleFontOp {
         op: KD_FONT_OP_SET_DEFAULT,
-        flags: 0,
-        width: 0,
-        height: 0,
-        charcount: 0,
-        data: 0,
+        ..Default::default()
     };
     // SAFETY: `data` is 0, or a live buffer of 32 bytes for each of `charcount`
     // glyphs
@@ -2295,11 +2265,7 @@ fn test_simpledrm() -> R {
     check(b"simpledrm_tty0_after", fd0 >= 0, fd0)?;
     let mut dop = ConsoleFontOp {
         op: KD_FONT_OP_SET_DEFAULT,
-        flags: 0,
-        width: 0,
-        height: 0,
-        charcount: 0,
-        data: 0,
+        ..Default::default()
     };
     // SAFETY: `data` is 0, or a live buffer of 32 bytes for each of `charcount`
     // glyphs

@@ -163,9 +163,8 @@ pub const POSIX_FADV_NOREUSE: i32 = 5;
 fn willneed(inode: &Inode, first: u64, last: u64) {
     let end = inode.get_size().div_ceil(PAGE_SIZE as u64);
     for index in first..end.min(last.saturating_add(1)) {
-        match filemap::read_page(inode, index) {
-            Ok(p) => filemap::put_page(p),
-            Err(_) => return,
+        if filemap::read_page(inode, index).is_err() {
+            return;
         }
     }
 }

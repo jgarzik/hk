@@ -25,7 +25,7 @@ use super::swapfile::{
 };
 use crate::FRAME_ALLOCATOR;
 use crate::mm::fault::VmFault;
-use crate::mm::page::{PG_SWAPCACHE, PageGuard, phys_to_page};
+use crate::mm::page::{Folio, LockedFolio, PG_SWAPCACHE, PageGuard, phys_to_page};
 use crate::util::error::KernelError;
 
 /// The swap-cache page of `e`, with a reference (Linux
@@ -175,15 +175,16 @@ pub fn try_reclaim_swap(e: SwapEntry) {
 /// (page lock, I/O): mmap_lock held for reading, no spinlock. `Retry`
 /// if the slot was freed meanwhile (the PTE changed). `major` is set if
 /// the page was not in the cache (Linux VM_FAULT_MAJOR).
-pub fn read_swap_page(e: SwapEntry, major: &mut bool) -> Result<PageGuard, VmFault> {
+pub fn read_swap_page(e: SwapEntry, major: &mut bool) -> Result<LockedFolio, VmFault> {
     loop {
         if let Some(phys) = lookup(e) {
-            let guard = PageGuard::lock(crate::mm::PhysAddr::new(phys));
+            // SAFETY: `lookup` returned a live swap-cache frame with an owned
+            // `FRAME_ALLOCATOR` reference.
+            let folio = unsafe { Folio::from_raw(crate::mm::PhysAddr::new(phys)) };
+            let locked = folio.lock_owned();
             if holds(phys, e) {
-                return Ok(guard);
+                return Ok(locked);
             }
-            drop(guard);
-            FRAME_ALLOCATOR.decref(phys);
             continue;
         }
         *major = true;
@@ -210,17 +211,20 @@ fn settled(e: SwapEntry) -> bool {
 
 /// Read `e`, whose slot this task claimed (SWAP_HAS_CACHE), into a new
 /// locked swap-cache page
-fn read_new(e: SwapEntry) -> Result<PageGuard, VmFault> {
+fn read_new(e: SwapEntry) -> Result<LockedFolio, VmFault> {
     let Some(phys) = crate::mm::fault::alloc_user_charged(crate::cgroup::memory::ChargeKind::Anon)
     else {
         swapcache_clear(e);
         return Err(VmFault::Oom);
     };
     let pa = crate::mm::PhysAddr::new(phys);
-    let guard = PageGuard::try_lock(pa).expect("freshly allocated page unlocked");
+    // SAFETY: `phys` is a freshly allocated user anon frame with our refcount.
+    let folio = unsafe { Folio::from_raw(pa) };
+    let locked = folio
+        .try_lock_owned()
+        .ok()
+        .expect("freshly allocated page unlocked");
     if !add(e, phys) {
-        drop(guard);
-        FRAME_ALLOCATOR.decref(phys);
         swapcache_clear(e);
         return Err(VmFault::Oom);
     }
@@ -228,8 +232,6 @@ fn read_new(e: SwapEntry) -> Result<PageGuard, VmFault> {
     super::swapfile::swap_wait(e).wake_all();
     if swap_read_page(e, phys).is_err() {
         delete(e, phys);
-        drop(guard);
-        FRAME_ALLOCATOR.decref(phys);
         return Err(VmFault::Bus);
     }
     // Mark swap-backed BEFORE adding to the LRU (Linux folio_set_swapbacked in
@@ -239,7 +241,7 @@ fn read_new(e: SwapEntry) -> Result<PageGuard, VmFault> {
         pg.set_flag(crate::mm::page::PG_SWAPBACKED);
     }
     super::lru::lru_add(phys);
-    Ok(guard)
+    Ok(locked)
 }
 
 /// swapoff: bring every page of `si` back into memory (Linux

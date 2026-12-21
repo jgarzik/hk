@@ -8,8 +8,8 @@ use core::sync::atomic::{AtomicI32, Ordering};
 use hk_syscall::Zeroable;
 use hk_syscall::clone_on;
 use hk_syscall::{
-    CLONE_CHILD_SETTID, CLONE_PARENT_SETTID, CLONE_VM, P_ALL, P_PID, RUsage, SigInfo, Timeval,
-    WEXITED, sys_clone, sys_exit, sys_fork, sys_getpid, sys_getppid, sys_gettid,
+    CLONE_CHILD_SETTID, CLONE_PARENT_SETTID, CLONE_VM, P_ALL, P_PGID, P_PID, P_PIDFD, RUsage,
+    SigInfo, Timeval, WEXITED, sys_clone, sys_exit, sys_fork, sys_getpid, sys_getppid, sys_gettid,
     sys_sched_getscheduler, sys_vfork, sys_wait4, sys_waitid,
 };
 
@@ -22,6 +22,7 @@ pub fn run_tests() {
     test_waitid();
     test_waitid_pall();
     test_waitid_wnowait();
+    test_waitid_einval();
     test_wait4_wnowait_einval();
     int_args();
 }
@@ -340,6 +341,25 @@ fn test_waitid_wnowait() {
         b"WAITID_WNOWAIT:OK"
     } else {
         b"WAITID_WNOWAIT:FAIL"
+    });
+}
+
+/// waitid rejects P_PID <= 0, P_PGID < 0, P_PIDFD < 0, and unknown option bits
+/// with EINVAL (Linux kernel_waitid_prepare).
+fn test_waitid_einval() {
+    const EINVAL: i64 = -22;
+    let mut info = SigInfo::zeroed();
+    let neg1 = u64::from((-1i32) as u32);
+    let r1 = sys_waitid(P_PID, 0, Some(&mut info), WEXITED, None);
+    let r2 = sys_waitid(P_PID, neg1, Some(&mut info), WEXITED, None);
+    let r3 = sys_waitid(P_PGID, neg1, Some(&mut info), WEXITED, None);
+    let r4 = sys_waitid(P_PIDFD, neg1, Some(&mut info), WEXITED, None);
+    let r5 = sys_waitid(P_ALL, 0, Some(&mut info), WEXITED | 0x100, None);
+    let ok = r1 == EINVAL && r2 == EINVAL && r3 == EINVAL && r4 == EINVAL && r5 == EINVAL;
+    println(if ok {
+        b"WAITID_EINVAL:OK"
+    } else {
+        b"WAITID_EINVAL:FAIL"
     });
 }
 

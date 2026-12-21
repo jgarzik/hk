@@ -94,7 +94,7 @@ impl LogBuf {
     }
 
     fn rd16(&self, at: usize) -> usize {
-        u16::from_le_bytes([self.data[at], self.data[at + 1]]) as usize
+        crate::util::bytes::le16(&self.data, at).map_or(0, usize::from)
     }
 
     /// The real start of a record at `idx`: a zero length or the end of
@@ -116,9 +116,9 @@ impl LogBuf {
         let at = self.unwrap_idx(idx);
         let len = self.rd16(at);
         let text_len = self.rd16(at + 2);
-        let pri = u16::from_le_bytes([self.data[at + 4], self.data[at + 5]]);
-        let ts = u64::from_le_bytes(self.data[at + 8..at + 16].try_into().unwrap());
-        let text = &self.data[at + HDR..at + HDR + text_len];
+        let pri = crate::util::bytes::le16(&self.data, at + 4)?;
+        let ts = crate::util::bytes::le64(&self.data, at + 8)?;
+        let text = self.data.get(at + HDR..at + HDR + text_len)?;
         Some((
             Rec {
                 seq,

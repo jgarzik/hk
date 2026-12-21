@@ -38,7 +38,6 @@ program trips over is fixed as found. Next rungs, each a step in
 |---|-------|----------|
 | 9 | D — Dell OptiPlex 3020 bring-up | interrupt routing, xHCI, AHCI, UEFI, NIC |
 | 11 | K — remaining `.ko` driver ABI | micro-macrokernel boundary (`DESIGN.md`) |
-| 12 | S1 — idioms | small, wide |
 | 13 | S2 — docs | last: describes the final code |
 | 14 | E — eBPF attach points, then a JIT | extends `bpf/` (verified engine already in tree) |
 
@@ -69,13 +68,8 @@ Extend the existing micro-macrokernel boundary (`DESIGN.md`, `modules/`):
   generic class cores (`kernel/gfx/` DRM/fbcon core), early consoles, and
   essential virtual filesystems in `kernel/`.
 
-## 12–13. S1, S2
+## 13. S2 — docs
 
-- S1 O(n²) VMA loops to iterators; sentinels to Option;
-  `from_ne_bytes(..try_into().unwrap())` to `pod!`; `current_mm()`;
-  struct-update syntax in user/;
-  one LE/BE byte reader, no slice `unwrap` on
-  device or disk data.
 - S2 `# Arguments`/`# Returns` blocks and `// ====` banners removed;
   history and speculative comments rewritten to the current state;
   `TODO(unsafe)` lines kept.

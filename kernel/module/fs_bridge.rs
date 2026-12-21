@@ -430,7 +430,7 @@ impl Aops for ModuleFs {
     fn read_folio(
         &self,
         inode: &Inode,
-        page: crate::mm::page::PageGuard,
+        page: crate::mm::page::FolioLock<'_>,
         index: u64,
     ) -> Result<(), KernelError> {
         if let Some(f) = self.ops.read_inline_page {
@@ -459,7 +459,7 @@ impl Aops for ModuleFs {
     fn writepage(
         &self,
         inode: &Inode,
-        page: &crate::mm::page::PageGuard,
+        page: &crate::mm::page::FolioLock<'_>,
         _index: u64,
     ) -> Result<(), KernelError> {
         mpage::mpage_write_folio(inode, page, mod_get_block_trampoline)
@@ -470,7 +470,7 @@ impl Aops for ModuleFs {
         inode: &Inode,
         pos: u64,
         len: usize,
-    ) -> Result<crate::mm::page::PageGuard, KernelError> {
+    ) -> Result<crate::mm::page::LockedFolio, KernelError> {
         if let Some(pre) = self.ops.pre_write {
             errno_to_result(pre(core::ptr::from_ref(inode).cast::<HkInode>(), pos, len))?;
         }
@@ -493,7 +493,7 @@ impl Aops for ModuleFs {
         pos: u64,
         len: usize,
         copied: usize,
-        page: crate::mm::page::PageGuard,
+        page: crate::mm::page::LockedFolio,
     ) -> usize {
         let written = buffer::generic_write_end(inode, pos, len, copied, page);
         if written < len {
@@ -505,8 +505,14 @@ impl Aops for ModuleFs {
         written
     }
 
-    fn invalidate_folio(&self, m: &AddressSpace, phys: u64, offset: usize, length: usize) {
-        buffer::block_invalidate_folio(m, phys, offset, length);
+    fn invalidate_folio(
+        &self,
+        m: &AddressSpace,
+        page: &crate::mm::page::FolioLock<'_>,
+        offset: usize,
+        length: usize,
+    ) {
+        buffer::block_invalidate_folio(m, page, offset, length);
     }
 
     fn release_folio(&self, m: &AddressSpace, phys: u64) -> bool {

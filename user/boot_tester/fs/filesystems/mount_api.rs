@@ -93,29 +93,7 @@ hk_syscall::pod!(StatMountBuf {
 
 impl Default for StatMountBuf {
     fn default() -> Self {
-        Self {
-            size: 0,
-            __spare1: 0,
-            mask: 0,
-            sb_dev_major: 0,
-            sb_dev_minor: 0,
-            sb_magic: 0,
-            sb_flags: 0,
-            fs_type: 0,
-            mnt_id: 0,
-            mnt_parent_id: 0,
-            mnt_id_old: 0,
-            mnt_parent_id_old: 0,
-            mnt_attr: 0,
-            mnt_propagation: 0,
-            mnt_peer_group: 0,
-            mnt_master: 0,
-            propagate_from: 0,
-            mnt_root: 0,
-            mnt_point: 0,
-            __spare2: [0; 50],
-            str_buf: [0; 512],
-        }
+        hk_syscall::Pod::zeroed()
     }
 }
 

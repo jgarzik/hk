@@ -563,13 +563,13 @@ pub fn cmsgs(c: &[u8]) -> impl Iterator<Item = Result<(i32, i32, &[u8]), KernelE
         if c.len() - off < CMSG_HDR {
             return None;
         }
-        let len = u64::from_ne_bytes(c[off..off + 8].try_into().unwrap()) as usize;
+        let len = crate::util::bytes::ne64(c, off)? as usize;
         if len < CMSG_HDR || len > c.len() - off {
             off = c.len();
             return Some(Err(KernelError::InvalidArgument));
         }
-        let level = i32::from_ne_bytes(c[off + 8..off + 12].try_into().unwrap());
-        let ty = i32::from_ne_bytes(c[off + 12..off + 16].try_into().unwrap());
+        let level = crate::util::bytes::ne32(c, off + 8)? as i32;
+        let ty = crate::util::bytes::ne32(c, off + 12)? as i32;
         let data = &c[off + CMSG_HDR..off + len];
         off = (off + cmsg_align(len)).min(c.len());
         Some(Ok((level, ty, data)))

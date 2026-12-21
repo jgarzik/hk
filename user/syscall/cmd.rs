@@ -269,6 +269,8 @@ pub mod sem {
             GETNCNT = 14 => Int;
             GETZCNT = 15 => Int;
             SETVAL = 16 => Int;
+            SEM_STAT = 18 => Out<Semid64Ds>;
+            SEM_STAT_ANY = 20 => Out<Semid64Ds>;
         }
     }
 }

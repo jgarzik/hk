@@ -66,8 +66,9 @@ Remaining raw-pointer/integer patterns that still need a safe wrapper:
 - **Frames:** an owned / PTL-held frame borrow type in place of the
   `mm/page.rs` `frame_bytes` unsafe fn (callers: pipe, fault, iov_iter,
   fs_bridge) and raw-bio `zero_frame_racy` (`block/dio.rs`,
-  `fs/pageio/buffer.rs` `guard_bio_eod`). Locked page-cache pages now
-  carry `PageGuard` with safe `zero_range`/`zero_all`/`zero_from`.
+  `fs/pageio/buffer.rs` `guard_bio_eod`). Page-cache folios now use
+  refcounted `Folio` / `FolioLock` / `LockedFolio` with safe
+  `zero_range` / `zero_all` / `zero_from`.
 - **Lists:** an intrusive `CursorMut` for the walk-and-remove loops
   (futex, waitqueue, sched, percpu).
 - **Callbacks:** smp calls with a plain `usize` (`smp_call_function_many`
@@ -463,7 +464,7 @@ EPERM).
 ## Before user namespaces grant capabilities
 
 **Location**: `task/mod.rs` (`capable`), `fs/dac.rs`, `ns/mod.rs`,
-`fs/mount.rs`, `fs/pnode.rs`, `fs/fhandle.rs`, `net/netlink/rtnetlink.rs`
+`fs/mount/`, `fs/pnode.rs`, `fs/fhandle.rs`, `net/netlink/rtnetlink.rs`
 
 Safe today only because a user namespace grants no capabilities. First:
 - each `capable()` becomes Linux's `ns_capable(<owner>->user_ns)` (or
@@ -608,7 +609,7 @@ hub6, where Linux moves the port (uart_change_port).
 
 ## Mount flag gaps
 
-**Location**: `fs/misc.rs` sys_mount/sys_umount2, `fs/mount.rs`
+**Location**: `fs/misc.rs` sys_mount/sys_umount2, `fs/mount/`
 
 Accepted without effect: MS_SILENT, MS_MANDLOCK, MS_POSIXACL,
 MS_I_VERSION, MS_LAZYTIME. Mount options are
@@ -626,7 +627,7 @@ NS_MNT_GET_INFO's nr_mounts is a walk of its tree under NAMESPACE_SEM
 
 ## nullfs gaps
 
-**Location**: `fs/nullfs.rs`, `fs/mount.rs` init_mount_tree,
+**Location**: `fs/nullfs.rs`, `fs/mount/tree.rs` init_mount_tree,
 `fs/fsstruct.rs` KTHREAD_FS
 
 The nullfs root (Linux 7.0), the kernel threads' private nullfs (7.3)
@@ -960,7 +961,7 @@ QEMU's xHCI hides all of them.
 
 ## Module loading and unloading gaps
 
-**Location**: `kernel/module/loader.rs`, `kernel/module/drv_exports.rs`
+**Location**: `kernel/module/loader.rs`, `kernel/module/drv_exports/`
 
 - A module that needs a symbol of one whose init still runs fails to load
   at once (`find_symbol` sees only live modules: ENOENT). Linux
@@ -1308,6 +1309,14 @@ A TSC without the invariant flag only logs a warning and stays the
 clocksource. Linux marks it unstable (check_system_tsc_reliable,
 mark_tsc_unstable, the clocksource watchdog) and falls back to HPET or
 the ACPI PM timer, which hk lacks.
+
+## `prctl(PR_SET_TSC, PR_TSC_SIGSEGV)` is not enforced
+
+**Location**: `task/misc.rs` (`prctl_tsc`), `arch/x86_64/`
+
+`PR_SET_TSC` stores the preference and `PR_GET_TSC` reads it back, but
+`CR4.TSD` is never toggled on context switch (Linux `set_tsc_mode` /
+`switch_to_bitmap`), so `RDTSC` does not raise `SIGSEGV`.
 
 ## adjtimex does not steer the clock
 

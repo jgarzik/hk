@@ -31,11 +31,11 @@ use core::ffi::CStr;
 use hk_syscall::Space;
 use hk_syscall::{
     AT_FDCWD, LinuxDirent64, LinuxStatFs, MAP_PRIVATE, O_CREAT, O_DIRECT, O_DIRECTORY, O_RDONLY,
-    O_RDWR, O_TRUNC, O_WRONLY, PROT_READ, Stat, sys_close, sys_delete_module, sys_fallocate,
-    sys_fsync, sys_ftruncate, sys_getdents64, sys_getxattr, sys_link, sys_listxattr, sys_mkdir,
-    sys_mknod, sys_mount, sys_open, sys_pread64, sys_pwrite64, sys_read, sys_readlinkat,
-    sys_removexattr, sys_rename, sys_renameat2, sys_rmdir, sys_setxattr, sys_stat, sys_statfs,
-    sys_symlink, sys_umount2, sys_unlink, sys_write,
+    O_RDWR, O_TRUNC, O_WRONLY, PROT_READ, Stat, sys_close, sys_delete_module, sys_execve, sys_exit,
+    sys_fallocate, sys_fork, sys_fsync, sys_ftruncate, sys_getdents64, sys_getxattr, sys_link,
+    sys_listxattr, sys_mkdir, sys_mknod, sys_mount, sys_open, sys_pipe2, sys_pread64, sys_pwrite64,
+    sys_read, sys_readlinkat, sys_removexattr, sys_rename, sys_renameat2, sys_rmdir, sys_setxattr,
+    sys_stat, sys_statfs, sys_symlink, sys_umount2, sys_unlink, sys_wait4, sys_write,
 };
 
 use crate::harness::{R, check, report_r};
@@ -921,6 +921,147 @@ fn test_jbd2_replay() -> R {
     Ok(())
 }
 
+/// Concurrent cold-cache reads and execs of files on ext4 from multiple
+/// processes at once (regression test for PageGuard::try_lock unlocking a
+/// page while another reader's async bio is in flight).
+fn test_concurrent_read_exec() -> R {
+    const BB_DST: &CStr = c"/tmp/ext4_ro/conc_bb";
+    const DATA_DST: &CStr = c"/tmp/ext4_ro/conc_data";
+    const DATA_PAGES: usize = 16;
+    const ROUNDS: usize = 3;
+    const NREADERS: usize = 3;
+    const NEXECS: usize = 3;
+
+    // Copy /bin/busybox to ext4 with executable mode.
+    let src = sys_open(c"/bin/busybox", O_RDONLY, 0);
+    check(b"open_bb", src >= 0, src)?;
+    let dst = sys_open(BB_DST, O_CREAT | O_WRONLY | O_TRUNC, 0o755);
+    if dst < 0 {
+        sys_close(src as u64);
+        return Err((b"open_conc_bb", dst));
+    }
+    let mut chunk = [0u8; 4096];
+    let mut copy_err = 0i64;
+    loop {
+        let n = sys_read(src as u64, &mut chunk);
+        if n < 0 {
+            copy_err = n;
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        let mut off = 0usize;
+        while off < n as usize {
+            let w = sys_write(dst as u64, &chunk[off..n as usize]);
+            if w <= 0 {
+                copy_err = if w < 0 { w } else { -5 };
+                break;
+            }
+            off += w as usize;
+        }
+        if copy_err != 0 {
+            break;
+        }
+    }
+    let sync_bb = sys_fsync(dst as i32);
+    sys_close(src as u64);
+    sys_close(dst as u64);
+    check(b"copy_bb", copy_err == 0, copy_err)?;
+    check(b"fsync_bb", sync_bb == 0, sync_bb)?;
+
+    // Write a 64 KiB patterned file to ext4.
+    let dfd = sys_open(DATA_DST, O_CREAT | O_WRONLY | O_TRUNC, 0o644);
+    check(b"open_data", dfd >= 0, dfd)?;
+    for p in 0..DATA_PAGES {
+        chunk.fill((p + 1) as u8);
+        let w = sys_write(dfd as u64, &chunk);
+        if w != chunk.len() as i64 {
+            sys_close(dfd as u64);
+            return Err((b"write_data", w));
+        }
+    }
+    let sync_d = sys_fsync(dfd as i32);
+    sys_close(dfd as u64);
+    check(b"fsync_data", sync_d == 0, sync_d)?;
+
+    for _ in 0..ROUNDS {
+        // Cold remount so every page must be read asynchronously from disk.
+        let ur = sys_umount2(MNT, 0);
+        check(b"cold_umount", ur == 0, ur)?;
+        let mr = sys_mount(Some(DEV), MNT, Some(c"ext4"), 0, None);
+        check(b"cold_mount", mr == 0, mr)?;
+
+        let mut pfd = [0i32; 2];
+        let pr = sys_pipe2(&mut pfd, 0);
+        check(b"pipe", pr == 0, pr)?;
+
+        let mut pids = [0i64; NREADERS + NEXECS];
+        for (i, slot) in pids.iter_mut().enumerate() {
+            let pid = sys_fork();
+            if pid == 0 {
+                sys_close(pfd[1] as u64);
+                let mut go = [0u8; 1];
+                if sys_read(pfd[0] as u64, &mut go) != 1 {
+                    sys_exit(10);
+                }
+                sys_close(pfd[0] as u64);
+                if i < NREADERS {
+                    let fd = sys_open(DATA_DST, O_RDONLY, 0);
+                    if fd < 0 {
+                        sys_exit(20);
+                    }
+                    let mut buf = [0u8; 4096];
+                    for p in 0..DATA_PAGES {
+                        let mut got = 0usize;
+                        while got < buf.len() {
+                            let n = sys_read(fd as u64, &mut buf[got..]);
+                            if n <= 0 {
+                                sys_exit(21);
+                            }
+                            got += n as usize;
+                        }
+                        if buf.iter().any(|&b| b != (p + 1) as u8) {
+                            sys_exit(22);
+                        }
+                    }
+                    sys_close(fd as u64);
+                    sys_exit(0);
+                } else {
+                    let argv = [c"true"];
+                    sys_execve(BB_DST, &argv, &[]);
+                    sys_exit(30);
+                }
+            }
+            if pid < 0 {
+                sys_close(pfd[0] as u64);
+                sys_close(pfd[1] as u64);
+                return Err((b"fork", pid));
+            }
+            *slot = pid;
+        }
+        sys_close(pfd[0] as u64);
+        let release = [1u8; NREADERS + NEXECS];
+        let wr = sys_write(pfd[1] as u64, &release);
+        sys_close(pfd[1] as u64);
+        check(b"barrier", wr == release.len() as i64, wr)?;
+
+        let mut bad = 0i64;
+        for &pid in &pids {
+            let mut st = 0i32;
+            let w = sys_wait4(pid, Some(&mut st), 0, None);
+            if w != pid || st != 0 {
+                bad = if w != pid { -1 } else { i64::from(st) };
+            }
+        }
+        check(b"children", bad == 0, bad)?;
+    }
+
+    let _ = sys_unlink(BB_DST);
+    let _ = sys_unlink(DATA_DST);
+    Ok(())
+}
+
 fn test_umount() -> R {
     let r = sys_umount2(MNT, 0);
     check(b"umount", r == 0, r)?;
@@ -963,5 +1104,6 @@ pub fn run_tests() {
     report_r(b"EXT4_RW_XATTR", test_rw_xattr());
     report_r(b"EXT4_RW_PERSIST", test_rw_persist());
     report_r(b"EXT4_JBD2_REPLAY", test_jbd2_replay());
+    report_r(b"EXT4_CONCURRENT_READ_EXEC", test_concurrent_read_exec());
     report_r(b"EXT4_RO_UMOUNT", test_umount());
 }

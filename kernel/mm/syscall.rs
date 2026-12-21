@@ -243,7 +243,7 @@ pub fn do_mmap(
     mm_guard.add_total_vm(length / PAGE_SIZE);
 
     if driver {
-        if let (Some(mm), Some(v)) = (crate::task::percpu::current().mm(), mm_guard.get_vma(idx)) {
+        if let (Some(mm), Some(v)) = (super::current_mm(), mm_guard.get_vma(idx)) {
             let v = v.clone();
             let _ = super::fault::insert_driver_pages(&mm, &mm_guard, &v);
         }
@@ -414,7 +414,7 @@ pub fn sys_munmap(addr: u64, length: u64) -> KernelResult<()> {
         return Err(KernelError::InvalidArgument);
     }
 
-    let Some(mm) = crate::task::percpu::current().mm() else {
+    let Some(mm) = super::current_mm() else {
         // No mm, nothing to unmap
         return Ok(());
     };
@@ -475,7 +475,7 @@ pub(crate) fn munmap_locked(
 /// a rounded break that wraps, within a page of the next mapping, past
 /// RLIMIT_AS). `brk(0)` queries.
 pub fn sys_brk(brk: u64) -> KernelResult<u64> {
-    let Some(mm) = crate::task::percpu::current().mm() else {
+    let Some(mm) = super::current_mm() else {
         return Ok(0);
     };
     let Ok(mut map) = mm.mmap_write_killable() else {
@@ -609,7 +609,7 @@ fn can_do_mlock() -> bool {
 /// The mm lock is not held between faults (the kernel is preemptible:
 /// no cond_resched needed); a VMA changed meanwhile is looked up again.
 fn populate_range(start: u64, len: u64, ignore_errors: bool) -> Result<(), KernelError> {
-    let Some(mm) = crate::task::percpu::current().mm() else {
+    let Some(mm) = super::current_mm() else {
         return Ok(());
     };
     let end = start.saturating_add(len).min(TASK_SIZE);
@@ -850,7 +850,7 @@ fn mlock_fixup(
 /// 0 on success, negative errno on failure
 pub fn sys_munlock(addr: u64, len: u64) -> KernelResult<()> {
     let (start, len) = lock_range(addr, len);
-    let Some(mm) = crate::task::percpu::current().mm() else {
+    let Some(mm) = super::current_mm() else {
         return Ok(());
     };
     let mut map = mm.mmap_write_killable()?;
@@ -941,19 +941,13 @@ pub fn sys_mlockall(flags: i32) -> KernelResult<()> {
 
         // Second pass: update VMA flags and collect ranges to populate
         let mut ranges_to_populate: Vec<(u64, u64)> = Vec::new();
-        for i in 0..mm_guard.iter().count() {
-            let Some(vma) = mm_guard.get_vma(i) else {
-                break;
-            };
+        mm_guard.update_all_vma_flags(|vma| {
             // Collect range for population if not ONFAULT
             if vm_flags & VM_LOCKONFAULT == 0 {
                 ranges_to_populate.push((vma.start, vma.end - vma.start));
             }
-
-            // Set the lock flags
-            let flags = (vma.flags & !VM_LOCKED_MASK) | vm_flags;
-            mm_guard.set_flags(i, flags);
-        }
+            (vma.flags & !VM_LOCKED_MASK) | vm_flags
+        });
 
         // Update locked_vm counter after iteration
         mm_guard.add_locked_vm(pages_to_add);
@@ -976,7 +970,7 @@ pub fn sys_mlockall(flags: i32) -> KernelResult<()> {
 /// # Returns
 /// 0 on success, negative errno on failure
 pub fn sys_munlockall() -> KernelResult<()> {
-    let Some(mm) = crate::task::percpu::current().mm() else {
+    let Some(mm) = super::current_mm() else {
         // No mm, nothing to unlock
         return Ok(());
     };
@@ -987,11 +981,7 @@ pub fn sys_munlockall() -> KernelResult<()> {
     mm_guard.set_def_flags(0);
 
     // Clear VM_LOCKED on all VMAs
-    for i in 0..mm_guard.iter().count() {
-        if let Some(f) = mm_guard.get_vma(i).map(|v| v.flags) {
-            mm_guard.set_flags(i, f & !VM_LOCKED_MASK);
-        }
-    }
+    mm_guard.update_all_vma_flags(|vma| vma.flags & !VM_LOCKED_MASK);
 
     // Reset locked_vm counter
     mm_guard.reset_locked_vm();

@@ -387,36 +387,8 @@ impl CharDevice for UinputCharDevice {
         let size = cmd.size();
 
         match (nr, dir) {
-            // UI_DEV_CREATE
-            (1, _) => {
-                let mut st = uf.state.lock();
-                if st.phase != UinputPhase::SetupDone || st.name.is_empty() {
-                    return Err(KernelError::InvalidArgument);
-                }
-                let abs = if st.caps.evbit.test(usize::from(EV_ABS)) {
-                    let mut copy = super::alloc_absinfo_box()?;
-                    copy.copy_from_slice(&st.absinfo[..]);
-                    Some(copy)
-                } else {
-                    None
-                };
-                let dev = InputDev::try_new(InputDevConfig {
-                    name: st.name.clone(),
-                    phys: st.phys.clone(),
-                    uniq: String::new(),
-                    id: st.id,
-                    caps: st.caps.clone(),
-                    absinfo: abs,
-                    keycode_map: alloc::vec::Vec::new(),
-                    ops: Some(Arc::clone(&uf.feedback) as Arc<dyn InputDevOps>),
-                })?;
-                input_register_device(Arc::clone(&dev))?;
-                st.dev = Some(dev);
-                st.phase = UinputPhase::Created;
-                uf.feedback.created.store(true, Ordering::Release);
-                Ok(0)
-            }
-            // UI_DEV_DESTROY
+            // UI_DEV_CREATE / UI_DEV_DESTROY
+            (1, _) => uinput_dev_create(&uf),
             (2, _) => {
                 let mut st = uf.state.lock();
                 UinputFile::destroy_locked(&mut st, &uf.feedback);
@@ -454,174 +426,136 @@ impl CharDevice for UinputCharDevice {
                 st.absinfo[code] = setup.absinfo;
                 Ok(0)
             }
-            // UI_GET_SYSNAME(len)
-            (44, IocDir::Read) => {
-                let sysname = {
-                    let st = uf.state.lock();
-                    if st.phase != UinputPhase::Created {
-                        return Err(KernelError::InvalidArgument);
-                    }
-                    st.dev
-                        .as_ref()
-                        .and_then(|d| d.sysfs_name())
-                        .ok_or(KernelError::InvalidArgument)?
-                };
-                let bytes = sysname.as_bytes();
-                let total = bytes.len() + 1;
-                let to_copy = total.min(size);
-                let data_len = to_copy.min(bytes.len());
-                if data_len > 0 {
-                    copy_to_user(arg, &bytes[..data_len])?;
-                }
-                if to_copy > bytes.len() {
-                    copy_to_user(arg.wrapping_add(bytes.len() as u64), &[0u8])?;
-                }
-                Ok(to_copy as i64)
-            }
-            // UI_GET_VERSION
+            // UI_GET_SYSNAME(len) / UI_GET_VERSION
+            (44, IocDir::Read) => uinput_get_sysname(&uf, arg, size),
             (45, IocDir::Read) => {
                 put_user(arg, UINPUT_VERSION)?;
                 Ok(0)
             }
-            // UI_SET_EVBIT .. UI_SET_PROPBIT (arg is bit number by value, except UI_SET_PHYS)
-            (100, IocDir::Write) => {
-                let bit = arg as usize;
-                if bit > EV_MAX || bit >= EV_CNT {
-                    return Err(KernelError::InvalidArgument);
-                }
-                let mut st = uf.state.lock();
-                if st.phase == UinputPhase::Created {
-                    return Err(KernelError::InvalidArgument);
-                }
-                st.caps.evbit.set(bit);
-                Ok(0)
-            }
-            (101, IocDir::Write) => {
-                let bit = arg as usize;
-                if bit >= KEY_CNT {
-                    return Err(KernelError::InvalidArgument);
-                }
-                let mut st = uf.state.lock();
-                if st.phase == UinputPhase::Created {
-                    return Err(KernelError::InvalidArgument);
-                }
-                st.caps.keybit.set(bit);
-                Ok(0)
-            }
-            (102, IocDir::Write) => {
-                let bit = arg as usize;
-                if bit >= REL_CNT {
-                    return Err(KernelError::InvalidArgument);
-                }
-                let mut st = uf.state.lock();
-                if st.phase == UinputPhase::Created {
-                    return Err(KernelError::InvalidArgument);
-                }
-                st.caps.relbit.set(bit);
-                Ok(0)
-            }
-            (103, IocDir::Write) => {
-                let bit = arg as usize;
-                if bit >= ABS_CNT {
-                    return Err(KernelError::InvalidArgument);
-                }
-                let mut st = uf.state.lock();
-                if st.phase == UinputPhase::Created {
-                    return Err(KernelError::InvalidArgument);
-                }
-                st.caps.absbit.set(bit);
-                Ok(0)
-            }
-            (104, IocDir::Write) => {
-                let bit = arg as usize;
-                if bit >= MSC_CNT {
-                    return Err(KernelError::InvalidArgument);
-                }
-                let mut st = uf.state.lock();
-                if st.phase == UinputPhase::Created {
-                    return Err(KernelError::InvalidArgument);
-                }
-                st.caps.mscbit.set(bit);
-                Ok(0)
-            }
-            (105, IocDir::Write) => {
-                let bit = arg as usize;
-                if bit >= LED_CNT {
-                    return Err(KernelError::InvalidArgument);
-                }
-                let mut st = uf.state.lock();
-                if st.phase == UinputPhase::Created {
-                    return Err(KernelError::InvalidArgument);
-                }
-                st.caps.ledbit.set(bit);
-                Ok(0)
-            }
-            (106, IocDir::Write) => {
-                let bit = arg as usize;
-                if bit >= SND_CNT {
-                    return Err(KernelError::InvalidArgument);
-                }
-                let mut st = uf.state.lock();
-                if st.phase == UinputPhase::Created {
-                    return Err(KernelError::InvalidArgument);
-                }
-                st.caps.sndbit.set(bit);
-                Ok(0)
-            }
-            (107, IocDir::Write) => {
-                // UI_SET_FFBIT: accepted as no-op (no force feedback effects yet)
-                let st = uf.state.lock();
-                if st.phase == UinputPhase::Created {
-                    return Err(KernelError::InvalidArgument);
-                }
-                Ok(0)
-            }
-            (108, IocDir::Write) => {
-                // UI_SET_PHYS: arg is a user NUL-terminated string pointer
-                let mut buf = [0u8; 128];
-                let mut len = 0usize;
-                while len < buf.len() - 1 {
-                    let b: u8 = get_user(arg.wrapping_add(len as u64))?;
-                    if b == 0 {
-                        break;
-                    }
-                    buf[len] = b;
-                    len += 1;
-                }
-                let mut st = uf.state.lock();
-                if st.phase == UinputPhase::Created {
-                    return Err(KernelError::InvalidArgument);
-                }
-                st.phys = String::from_utf8_lossy(&buf[..len]).into_owned();
-                Ok(0)
-            }
-            (109, IocDir::Write) => {
-                let bit = arg as usize;
-                if bit >= SW_CNT {
-                    return Err(KernelError::InvalidArgument);
-                }
-                let mut st = uf.state.lock();
-                if st.phase == UinputPhase::Created {
-                    return Err(KernelError::InvalidArgument);
-                }
-                st.caps.swbit.set(bit);
-                Ok(0)
-            }
-            (110, IocDir::Write) => {
-                let bit = arg as usize;
-                if bit >= INPUT_PROP_CNT {
-                    return Err(KernelError::InvalidArgument);
-                }
-                let mut st = uf.state.lock();
-                if st.phase == UinputPhase::Created {
-                    return Err(KernelError::InvalidArgument);
-                }
-                st.caps.propbit.set(bit);
-                Ok(0)
-            }
+            // UI_SET_PHYS
+            (108, IocDir::Write) => uinput_set_phys(&uf, arg),
+            // UI_SET_EVBIT .. UI_SET_PROPBIT (arg is bit number by value)
+            (100..=107 | 109..=110, IocDir::Write) => uinput_set_bit(&uf, nr, arg),
             _ => Err(KernelError::NotTty),
         }
     }
+}
+
+fn uinput_dev_create(uf: &UinputFile) -> Result<i64, KernelError> {
+    let mut st = uf.state.lock();
+    if st.phase != UinputPhase::SetupDone || st.name.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let abs = if st.caps.evbit.test(usize::from(EV_ABS)) {
+        let mut copy = super::alloc_absinfo_box()?;
+        copy.copy_from_slice(&st.absinfo[..]);
+        Some(copy)
+    } else {
+        None
+    };
+    let dev = InputDev::try_new(InputDevConfig {
+        name: st.name.clone(),
+        phys: st.phys.clone(),
+        uniq: String::new(),
+        id: st.id,
+        caps: st.caps.clone(),
+        absinfo: abs,
+        keycode_map: alloc::vec::Vec::new(),
+        ops: Some(Arc::clone(&uf.feedback) as Arc<dyn InputDevOps>),
+    })?;
+    input_register_device(Arc::clone(&dev))?;
+    st.dev = Some(dev);
+    st.phase = UinputPhase::Created;
+    uf.feedback.created.store(true, Ordering::Release);
+    Ok(0)
+}
+
+fn uinput_get_sysname(uf: &UinputFile, arg: u64, size: usize) -> Result<i64, KernelError> {
+    let sysname = {
+        let st = uf.state.lock();
+        if st.phase != UinputPhase::Created {
+            return Err(KernelError::InvalidArgument);
+        }
+        st.dev
+            .as_ref()
+            .and_then(|d| d.sysfs_name())
+            .ok_or(KernelError::InvalidArgument)?
+    };
+    let bytes = sysname.as_bytes();
+    let total = bytes.len() + 1;
+    let to_copy = total.min(size);
+    let data_len = to_copy.min(bytes.len());
+    if data_len > 0 {
+        copy_to_user(arg, &bytes[..data_len])?;
+    }
+    if to_copy > bytes.len() {
+        copy_to_user(arg.wrapping_add(bytes.len() as u64), &[0u8])?;
+    }
+    Ok(to_copy as i64)
+}
+
+fn uinput_set_phys(uf: &UinputFile, arg: u64) -> Result<i64, KernelError> {
+    let mut buf = [0u8; 128];
+    let mut len = 0usize;
+    while len < buf.len() - 1 {
+        let b: u8 = get_user(arg.wrapping_add(len as u64))?;
+        if b == 0 {
+            break;
+        }
+        buf[len] = b;
+        len += 1;
+    }
+    let mut st = uf.state.lock();
+    if st.phase == UinputPhase::Created {
+        return Err(KernelError::InvalidArgument);
+    }
+    st.phys = String::from_utf8_lossy(&buf[..len]).into_owned();
+    Ok(0)
+}
+
+fn uinput_set_bit(uf: &UinputFile, nr: u8, arg: u64) -> Result<i64, KernelError> {
+    if nr == 107 {
+        // UI_SET_FFBIT: accepted as no-op (no force feedback effects yet)
+        let st = uf.state.lock();
+        return if st.phase == UinputPhase::Created {
+            Err(KernelError::InvalidArgument)
+        } else {
+            Ok(0)
+        };
+    }
+    let bit = arg as usize;
+    let max = match nr {
+        100 => EV_CNT.min(EV_MAX + 1),
+        101 => KEY_CNT,
+        102 => REL_CNT,
+        103 => ABS_CNT,
+        104 => MSC_CNT,
+        105 => LED_CNT,
+        106 => SND_CNT,
+        109 => SW_CNT,
+        110 => INPUT_PROP_CNT,
+        _ => return Err(KernelError::NotTty),
+    };
+    if bit >= max {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mut st = uf.state.lock();
+    if st.phase == UinputPhase::Created {
+        return Err(KernelError::InvalidArgument);
+    }
+    match nr {
+        100 => st.caps.evbit.set(bit),
+        101 => st.caps.keybit.set(bit),
+        102 => st.caps.relbit.set(bit),
+        103 => st.caps.absbit.set(bit),
+        104 => st.caps.mscbit.set(bit),
+        105 => st.caps.ledbit.set(bit),
+        106 => st.caps.sndbit.set(bit),
+        109 => st.caps.swbit.set(bit),
+        110 => st.caps.propbit.set(bit),
+        _ => unreachable!(),
+    }
+    Ok(0)
 }
 
 /// Register `/dev/uinput` as misc minor 223 (`UINPUT_MINOR`).
