@@ -1235,11 +1235,12 @@ impl ProtoOps for Tcp6Sock {
         if let Some(s4) = self.v4_delegate() {
             return s4.poll();
         }
+        let oobinline = self.sk.flag(sf::OOBINLINE);
         let (state, readable, urg_valid, writable, shut, has_err) = {
             let g = self.inner.lock();
             (
                 g.cb.state,
-                g.cb.rcvq_len() > 0,
+                g.cb.readable_non_oob(oobinline) > 0,
                 g.cb.has_urg_valid(),
                 g.cb.writable(),
                 self.sk.shutdown(),
@@ -1426,7 +1427,7 @@ impl ProtoOps for Tcp6Sock {
                     })
                     .unwrap_or(0);
                 if n > 0 {
-                    if oob && sent + n == total {
+                    if oob {
                         g.cb.mark_urg();
                     }
                     g.cb.push(now_ms(), more, &mut out);
@@ -1497,21 +1498,36 @@ impl ProtoOps for Tcp6Sock {
         let target = if waitall { total } else { 1 };
         let mut timeo = self.sk.rcv_timeo(nonblock);
         let mut copied = 0usize;
+        let mut urg_hole = 0usize;
         let mut scratch = crate::util::kmem::try_vec(total.min(16384), 0u8)?;
 
         loop {
             let want = (total - copied).min(scratch.len());
             let mut out = Out::default();
-            let (n, stop_at_urg, state, laddr, lport, raddr, rport, scope_id, due);
+            let (
+                n,
+                stop_at_urg,
+                skipped_oob,
+                state,
+                fin_rcvd,
+                laddr,
+                lport,
+                raddr,
+                rport,
+                scope_id,
+                due,
+            );
             {
                 let mut g = self.inner.lock();
                 state = g.cb.state;
+                fin_rcvd = g.cb.fin_rcvd;
                 let mut at = 0usize;
                 let r = g.cb.recv_with_urg(
-                    if peek { copied } else { 0 },
+                    if peek { copied + urg_hole } else { 0 },
                     want,
                     !peek,
                     oobinline,
+                    copied,
                     |src| {
                         let k = src.len().min(want - at);
                         if !trunc {
@@ -1522,7 +1538,7 @@ impl ProtoOps for Tcp6Sock {
                     },
                     &mut out,
                 );
-                (n, stop_at_urg) = r.unwrap_or((0, false));
+                (n, stop_at_urg, skipped_oob) = r.unwrap_or((0, false, 0));
                 laddr = g.laddr;
                 lport = g.lport;
                 raddr = g.raddr;
@@ -1535,20 +1551,24 @@ impl ProtoOps for Tcp6Sock {
             dev::netif_rx_flush_local();
 
             if n > 0 {
-                if !trunc {
-                    m.data.put(copied, &scratch[..n])?;
+                if !trunc && let Err(e) = m.data.put(copied, &scratch[..n]) {
+                    return if copied > 0 { Ok(copied) } else { Err(e) };
                 }
                 copied += n;
+                urg_hole += skipped_oob;
                 if stop_at_urg || copied >= target || peek {
                     return Ok(copied);
                 }
                 continue;
             }
-            if copied > 0 {
+            if stop_at_urg || copied > 0 {
                 return Ok(copied);
             }
             if let Some(err) = self.sk.take_err() {
                 return Err(err);
+            }
+            if state == TcpState::Closed && !fin_rcvd {
+                return Err(KernelError::NotConnected);
             }
             if self.sk.shutdown() & RCV_SHUTDOWN != 0
                 || matches!(
@@ -1562,9 +1582,10 @@ impl ProtoOps for Tcp6Sock {
             {
                 return Ok(0);
             }
+            let logical_skip = if peek { copied } else { 0 };
             timeo = self.sk.wait_data(timeo, || {
                 let g = self.inner.lock();
-                g.cb.rcvq_len() > 0
+                g.cb.readable_non_oob(oobinline) > logical_skip
                     || self.sk.shutdown() & RCV_SHUTDOWN != 0
                     || self.sk.has_err()
                     || !matches!(

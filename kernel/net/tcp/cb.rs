@@ -2164,46 +2164,71 @@ impl TcpCb {
         Err(KernelError::WouldBlock)
     }
 
+    /// True if a non-inline urgent byte currently sits inside `rcvq` (so
+    /// normal non-inline readers see `rcvq_len() - 1` readable bytes).
+    pub fn has_urg_in_rcvq(&self) -> bool {
+        self.urg_data != 0
+            && !before(self.urg_seq, self.copied_seq)
+            && (self.urg_seq.wrapping_sub(self.copied_seq) as usize) < self.rcv_bytes
+    }
+
+    /// Readable bytes visible to a normal reader (excluding 1 non-inline OOB
+    /// byte if present in `rcvq`).
+    pub fn readable_non_oob(&self, oobinline: bool) -> usize {
+        if !oobinline && self.has_urg_in_rcvq() {
+            self.rcv_bytes.saturating_sub(1)
+        } else {
+            self.rcv_bytes
+        }
+    }
+
     /// Like `recv_with`, honoring TCP urgent marks and `SO_OOBINLINE`
-    /// (Linux tcp_recvmsg_locked). Returns `(bytes_copied, stopped_at_urg)`.
+    /// (Linux tcp_recvmsg_locked). Returns `(bytes_copied, stopped_at_urg, skipped_oob)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn recv_with_urg(
         &mut self,
         mut skip: usize,
         max: usize,
         take: bool,
         oobinline: bool,
+        already_copied: usize,
         sink: impl FnMut(&[u8]) -> Result<usize, KernelError>,
         out: &mut Out,
-    ) -> Result<(usize, bool), KernelError> {
+    ) -> Result<(usize, bool, usize), KernelError> {
+        if max == 0 {
+            return Ok((0, false, 0));
+        }
         let mut limit = max;
         let mut stop_at_urg = false;
+        let mut skipped_oob = 0usize;
         if self.urg_data != 0 {
             let seq = self.copied_seq.wrapping_add(skip as u32);
             if !before(self.urg_seq, seq) {
                 let offset = self.urg_seq.wrapping_sub(seq) as usize;
                 if offset == 0 {
-                    if !oobinline {
+                    // Linux tcp_recvmsg_locked: if we already copied data in
+                    // this recvmsg, stop at the urgent mark so SIOCATMARK == 1.
+                    if already_copied > 0 {
+                        return Ok((0, true, 0));
+                    }
+                    if !oobinline && self.rcv_bytes > skip {
                         if take {
-                            if self.rcv_bytes > 0 {
-                                self.consume(1);
-                                self.rcv_space_adjust();
-                                self.cleanup_rbuf(out);
-                            }
-                            self.urg_data = 0;
+                            self.consume(1);
+                            self.rcv_space_adjust();
+                            self.cleanup_rbuf(out);
                         } else {
                             skip += 1;
+                            skipped_oob = 1;
                         }
                     }
-                } else if offset < limit {
+                } else if offset <= limit {
                     limit = offset;
-                    stop_at_urg = true;
-                } else if offset == limit {
                     stop_at_urg = true;
                 }
             }
         }
         let n = self.recv_with(skip, limit, take, sink, out)?;
-        Ok((n, stop_at_urg && n == limit && n > 0))
+        Ok((n, stop_at_urg && n == limit && n > 0, skipped_oob))
     }
 
     /// Bytes readable

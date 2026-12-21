@@ -421,10 +421,15 @@ impl TcpSock {
         Err(e)
     }
 
-    /// Readers can stop waiting: more than `more_than` bytes queued, or
-    /// an end (read with no lock, Linux sk_wait_data)
+    /// Readers can stop waiting: more than `more_than` normal readable bytes
+    /// queued (excluding a non-inline OOB byte), or an end (read with no lock,
+    /// Linux sk_wait_data)
     pub(super) fn rx_ready(&self, more_than: usize) -> bool {
-        self.snap.rcvq.load(Ordering::Acquire) > more_than
+        let mut rcvq = self.snap.rcvq.load(Ordering::Acquire);
+        if !self.sk.flag(sf::OOBINLINE) && self.snap.urg_in_rcvq.load(Ordering::Acquire) {
+            rcvq = rcvq.saturating_sub(1);
+        }
+        rcvq > more_than
             || self.sk.has_err()
             || self.sk.shutdown() & RCV_SHUTDOWN != 0
             || self.state() == TcpState::Closed

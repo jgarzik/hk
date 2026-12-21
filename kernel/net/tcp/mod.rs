@@ -269,6 +269,8 @@ struct Snap {
     urg_valid: AtomicBool,
     /// Reader positioned at the urgent mark (SIOCATMARK)
     at_mark: AtomicBool,
+    /// Unread OOB byte currently resides inside `rcvq` (subtract 1 for non-inline poll/rx_ready)
+    urg_in_rcvq: AtomicBool,
 }
 
 impl Snap {
@@ -285,6 +287,8 @@ impl Snap {
         self.defer.store(c.defer_connect, Ordering::Release);
         self.urg_valid.store(c.has_urg_valid(), Ordering::Release);
         self.at_mark.store(c.at_urg_mark(), Ordering::Release);
+        self.urg_in_rcvq
+            .store(c.has_urg_in_rcvq(), Ordering::Release);
         self.state.store(c.state.linux(), Ordering::Release);
     }
 }

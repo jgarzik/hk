@@ -657,6 +657,9 @@ impl TcpCb {
                     return;
                 }
                 self.snd_una = self.iss.wrapping_add(1);
+                if after(self.snd_una, self.snd_up) {
+                    self.snd_up = self.snd_una;
+                }
                 self.syn_unacked = false;
             }
             if !self.rcv_ack(s, now, flag::SLOWPATH, out) {
@@ -683,7 +686,12 @@ impl TcpCb {
         if s.has(flags::URG) {
             // BSD urgent pointer (Linux default tcp_stdurg == 0): points 1 past urgent byte
             let ptr = u32::from(s.urg_ptr).saturating_sub(1).wrapping_add(s.seq);
-            if !before(ptr, self.copied_seq) && (self.urg_data == 0 || after(ptr, self.urg_seq)) {
+            // Linux tcp_check_urg: ignore stale/retransmitted URG pointing before
+            // copied_seq or rcv_nxt, or behind an already-known urgent sequence.
+            if !before(ptr, self.copied_seq)
+                && !before(ptr, self.rcv_nxt)
+                && (self.urg_data == 0 || after(ptr, self.urg_seq))
+            {
                 self.urg_seq = ptr;
                 self.urg_data = TCP_URG_NOTYET;
                 self.pred_flags = 0;
@@ -702,7 +710,8 @@ impl TcpCb {
                     .and_then(|p| p.first())
                 {
                     self.urg_data = TCP_URG_VALID | u16::from(b);
-                    out.wake |= wake::DATA | wake::PRI;
+                    // Linux tcp_urg: data_ready only (SIGURG was already sent in check_urg).
+                    out.wake |= wake::DATA;
                 } else {
                     self.urg_data = TCP_URG_READ;
                 }

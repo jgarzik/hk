@@ -121,6 +121,29 @@ fn test_tcp_oob() {
     t.ok(b"post-mark skips oob", &buf[..5] == b"world", 0);
     t.eq(b"atmark=0", i64::from(atmark(s)), 0);
 
+    // Standalone 1-byte OOB (SO_OOBINLINE = 0): poll reports POLLPRI without POLLIN,
+    // and MSG_PEEK | MSG_DONTWAIT returns EAGAIN (no livelock / no spurious EOF).
+    t.eq(b"send 1-byte oob", send(c, b"Z", MSG_OOB), 1);
+    let (pn1, pev1) = poll1(s, POLLIN | POLLPRI, 500);
+    t.ok(
+        b"standalone POLLPRI no POLLIN",
+        pn1 == 1 && pev1 & POLLPRI != 0 && pev1 & POLLIN == 0,
+        i64::from(pev1),
+    );
+    t.eq(
+        b"standalone peek EAGAIN",
+        recv(s, &mut buf, MSG_PEEK | MSG_DONTWAIT),
+        EAGAIN,
+    );
+    t.eq(b"recv 1-byte oob", recv(s, &mut ob, MSG_OOB), 1);
+    t.eq(b"1-byte oob val", i64::from(ob[0]), i64::from(b'Z'));
+    // Consume/skip the standalone OOB byte
+    t.eq(
+        b"skip standalone oob",
+        recv(s, &mut buf, MSG_DONTWAIT),
+        EAGAIN,
+    );
+
     // 2. IPv4 SO_OOBINLINE = 1 (ftplib ABOR pattern)
     let on = 1i32;
     t.eq(b"set oobinline", sys_setsockopt(s, SO_OOBINLINE, &on), 0);

@@ -59,13 +59,21 @@ pub(super) fn recv_some(
     copied: usize,
     skip: usize,
     flags: i32,
-) -> Result<(usize, bool), KernelError> {
+) -> Result<(usize, bool, usize), KernelError> {
     let peek = flags & MSG_PEEK != 0;
     let oobinline = s.sk.flag(sf::OOBINLINE);
     let want = m.data.len() - copied;
     let mut out = s.out();
     let r = if flags & MSG_TRUNC != 0 {
-        g.cb.recv_with_urg(skip, want, !peek, oobinline, |d| Ok(d.len()), &mut out)
+        g.cb.recv_with_urg(
+            skip,
+            want,
+            !peek,
+            oobinline,
+            copied,
+            |d| Ok(d.len()),
+            &mut out,
+        )
     } else {
         let mut at = copied;
         g.cb.recv_with_urg(
@@ -73,6 +81,7 @@ pub(super) fn recv_some(
             want,
             !peek,
             oobinline,
+            copied,
             |d| {
                 let n = m.data.put(at, d)?;
                 at += n;
@@ -82,7 +91,7 @@ pub(super) fn recv_some(
         )
     };
     s.finish(g, &mut out);
-    if let Ok((n, _)) = r {
+    if let Ok((n, _, _)) = r {
         let n = n.min(i32::MAX as usize) as i32;
         if peek {
             s.sk.peek_offset_fwd(n);
@@ -123,6 +132,7 @@ pub(super) fn recvmsg_locked(
     }
     let len = m.data.len();
     let peek = flags & MSG_PEEK != 0;
+    let oobinline = s.sk.flag(sf::OOBINLINE);
     let mut timeo = s.sk.rcv_timeo(flags & MSG_DONTWAIT != 0);
     // Linux sock_rcvlowat
     let target = if flags & MSG_WAITALL != 0 {
@@ -131,22 +141,27 @@ pub(super) fn recvmsg_locked(
         (s.sk.rcvlowat().max(0) as usize).min(len)
     }
     .max(1);
-    // MSG_PEEK reads from SO_PEEK_OFF on (Linux sk_peek_offset)
+    // MSG_PEEK reads from SO_PEEK_OFF on (Linux sk_peek_offset); `urg_hole`
+    // tracks skipped non-inline OOB bytes across peek iterations.
     let base = s.sk.peek_offset(flags).max(0) as usize;
     let mut copied = 0;
+    let mut urg_hole = 0;
     loop {
-        let skip = if peek { base + copied } else { 0 };
+        let skip = if peek { base + copied + urg_hole } else { 0 };
+        let logical_skip = if peek { base + copied } else { 0 };
         match recv_some(s, g, m, copied, skip, flags) {
-            Ok((n, stop_at_urg)) if n > 0 => {
+            Ok((n, stop_at_urg, skipped_oob)) if n > 0 => {
                 copied += n;
+                urg_hole += skipped_oob;
                 if stop_at_urg {
                     break;
                 }
             }
+            Ok((_, true, _)) => break,
             // Data, but no room for it (a zero-length read)
-            Ok(_) if g.cb.rcvq_len() > skip => break,
+            Ok(_) if g.cb.readable_non_oob(oobinline) > logical_skip => break,
             Ok(_) => {
-                if !recv_wait(s, g, &mut timeo, copied, target, skip)? {
+                if !recv_wait(s, g, &mut timeo, copied, target, logical_skip)? {
                     break;
                 }
             }
@@ -359,7 +374,7 @@ pub(super) fn send_some(
     let mut out = s.out();
     if n > 0 {
         let oob = flags & MSG_OOB != 0;
-        if oob && sent + n == total {
+        if oob {
             g.cb.mark_urg();
         }
         let more = !oob && sent + n == total && flags & MSG_MORE != 0;
@@ -690,7 +705,10 @@ impl ProtoOps for TcpSock {
         }
         let tfo = self.snap.tfo.load(Ordering::Acquire);
         if state != TcpState::SynSent && (state != TcpState::SynReceived || tfo) {
-            let inq = self.snap.rcvq.load(Ordering::Acquire);
+            let mut inq = self.snap.rcvq.load(Ordering::Acquire);
+            if !self.sk.flag(sf::OOBINLINE) && self.snap.urg_in_rcvq.load(Ordering::Acquire) {
+                inq = inq.saturating_sub(1);
+            }
             if inq >= self.sk.rcvlowat().max(1) as usize {
                 mask |= POLLIN | POLLRDNORM;
             }

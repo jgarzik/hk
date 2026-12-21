@@ -144,6 +144,11 @@ impl TcpCb {
     /// millisecond of the rate cwnd allows, and more the closer the peer
     /// is (tcp_tso_autosize), within the route's limits
     fn tso_autosize(&self, mss: u32) -> u32 {
+        // Linux tcp_write_xmit: disable GSO/TSO in urgent mode so each
+        // segment carries an exact urg_ptr.
+        if self.snd_una != self.snd_up {
+            return 1;
+        }
         let max = u64::from(self.gso.size);
         let mut bytes = self.pacing_rate >> PACING_SHIFT;
         let r = self.min_rtt() >> TSO_RTT_LOG;
@@ -396,9 +401,13 @@ impl TcpCb {
             self.stats.bytes_sent += u64::from(len);
         }
         let (fl, urg_ptr) = if self.snd_una != self.snd_up && before(seq, self.snd_up) {
-            let off = self.snd_up.wrapping_sub(seq);
-            let ptr = if off < 0x10000 { off as u16 } else { 0xFFFF };
-            (fl | flags::URG, ptr)
+            if before(self.snd_up, seq.wrapping_add(0x10000)) {
+                (fl | flags::URG, self.snd_up.wrapping_sub(seq) as u16)
+            } else if after(seq.wrapping_add(0xFFFF), self.snd_nxt) {
+                (fl | flags::URG, 0xFFFF)
+            } else {
+                (fl, 0)
+            }
         } else {
             (fl, 0)
         };
@@ -606,9 +615,9 @@ impl TcpCb {
     }
 
     /// Hold a partial segment (Linux tcp_nagle_check with Minshall's
-    /// rule; cork and MSG_MORE hold all partial segments)
+    /// rule; cork and MSG_MORE hold all partial segments, urgent mode bypasses)
     fn nagle_hold(&self, push: Push) -> bool {
-        if push.one() || push == Push::NagleOff {
+        if push.one() || push == Push::NagleOff || self.snd_una != self.snd_up {
             return false;
         }
         if self.opts.cork || push == Push::More {
@@ -1132,6 +1141,7 @@ impl TcpCb {
         now: u64,
         out: &mut Out,
     ) -> Result<u32, TxErr> {
+        let segs = if self.snd_una != self.snd_up { 1 } else { segs };
         let r = self.retransmit_raw(seq, segs, out);
         let at = r.unwrap_or(seq);
         let sent = r.is_ok();
