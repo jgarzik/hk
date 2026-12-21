@@ -1,15 +1,14 @@
 //! Kernel threads (subset of Linux kernel/kthread.c)
 //!
 //! ```ignore
-//! fn worker(arg: usize) {
+//! let k = kthread_run("worker", Some(1), || {
 //!     while !kthread_should_stop() {
 //!         WQ.wait_event(|| work_ready() || kthread_should_stop());
 //!         if kthread_should_park() { kthread_parkme(); }
 //!         // ...
 //!     }
-//! }
-//! let k = kthread_run("worker", worker, 0, Some(1))?;   // bound to CPU 1
-//! kthread_stop(&k);                                     // waits for exit
+//! })?; // bound to CPU 1
+//! kthread_stop(&k); // waits for exit
 //! ```
 //!
 //! Kernel threads run in kernel mode only, with pid 0 (user pids are
@@ -25,7 +24,8 @@
 //! atomics plus a direct `try_to_wake_up`; requesters wait on the control
 //! block's `WaitQueue` for the thread to acknowledge.
 
-use crate::util::kalloc::try_arc;
+use crate::util::kalloc::{try_arc, try_box};
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -44,8 +44,7 @@ pub struct KThread {
     task: spin::Once<TaskRef>,
     /// CPU the thread is bound to
     pub cpu: u32,
-    func: fn(usize),
-    arg: usize,
+    func: spin::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     should_stop: AtomicBool,
     should_park: AtomicBool,
     parked: AtomicBool,
@@ -75,37 +74,35 @@ pub fn current_kthread() -> Option<Arc<KThread>> {
     crate::task::percpu::current().kthread.lock().clone()
 }
 
-/// Create and start a kernel thread running `func(arg)`
+/// Create and start a kernel thread running `func`.
 ///
 /// `cpu`: bind to that CPU, or `None` to pick one round-robin among CPUs
 /// that run a scheduler. Returns the control block for stop/park.
 pub fn kthread_run(
     name: &str,
-    func: fn(usize),
-    arg: usize,
     cpu: Option<u32>,
+    func: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<KThread>, KernelError> {
-    kthread_run_prio(name, func, arg, cpu, PRIORITY_NORMAL)
+    kthread_run_prio(name, cpu, PRIORITY_NORMAL, func)
 }
 
 /// [`kthread_run`] with an explicit scheduling priority
 pub fn kthread_run_prio(
     name: &str,
-    func: fn(usize),
-    arg: usize,
     cpu: Option<u32>,
     priority: Priority,
+    func: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<KThread>, KernelError> {
     let cpu = match cpu {
         Some(c) if cpu_has_scheduler(c) => c,
         Some(_) => return Err(KernelError::InvalidArgument),
         None => pick_cpu(),
     };
+    let boxed: Box<dyn FnOnce() + Send> = try_box(func)?;
     let k = try_arc(KThread {
         task: spin::Once::new(),
         cpu,
-        func,
-        arg,
+        func: spin::Mutex::new(Some(boxed)),
         should_stop: AtomicBool::new(false),
         should_park: AtomicBool::new(false),
         parked: AtomicBool::new(false),
@@ -143,7 +140,10 @@ extern "C" fn kthread_entry() -> ! {
     CurrentArch::enable_interrupts();
 
     if let Some(k) = current_kthread() {
-        (k.func)(k.arg);
+        let func = k.func.lock().take();
+        if let Some(f) = func {
+            f();
+        }
         k.exited.store(true, Ordering::Release);
         k.ack.wake_all();
     }

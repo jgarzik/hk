@@ -59,14 +59,6 @@ infallible, so each one is investigated, not written off.
   offers, and for as many none of its ACKs. BUSYBOX_UDHCPC runs it again
   after such a reply; drop that when the image's busybox has a fix.
 
-## unsafe not yet wrapped (doc/UNSAFE.md)
-
-Remaining raw-pointer/integer patterns that still need a safe wrapper:
-
-- **Callbacks:** smp calls with a plain `usize` (`smp_call_function_many`
-  without wait, `stop_one_cpu_nowait`, kthread `fn(usize)`) still carry
-  integers or casts; the waiting forms have typed `_ref` variants.
-
 ## cgroup controller application gaps
 
 **Location**: `cgroup/mod.rs`, `cgroup/cgroupfs.rs`

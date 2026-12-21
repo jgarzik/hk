@@ -2626,7 +2626,7 @@ mod lru {
 
     /// Drop this CPU's references (Linux invalidate_bh_lru), in its
     /// cross-CPU call (interrupts off)
-    fn invalidate_cpu(_: usize) {
+    fn invalidate_cpu() {
         let mut b = BH_LRUS.this().lock();
         for slot in b.bhs.iter_mut() {
             let p = core::mem::replace(slot, core::ptr::null());
@@ -2640,7 +2640,7 @@ mod lru {
     /// Whether `cpu`'s LRU holds a buffer (Linux has_bh_in_lru): read
     /// under that CPU's lock, stale once it is dropped, as Linux's
     /// unlocked read
-    fn has_bh_in_lru(cpu: u32, _: usize) -> bool {
+    fn has_bh_in_lru(cpu: u32) -> bool {
         BH_LRUS.get(cpu).lock().bhs.iter().any(|p| !p.is_null())
     }
 
@@ -2655,7 +2655,7 @@ mod lru {
     /// Empty every CPU's LRU (Linux invalidate_bh_lrus): a cross-CPU
     /// call only on those holding a buffer (on_each_cpu_cond)
     pub fn invalidate_bh_lrus() {
-        crate::smp::on_each_cpu_cond(has_bh_in_lru, invalidate_cpu, 0);
+        crate::smp::on_each_cpu_cond(has_bh_in_lru, invalidate_cpu);
     }
 }
 

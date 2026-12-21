@@ -519,7 +519,7 @@ pub fn start_kswapd() {
         {
             return;
         }
-        if let Err(e) = crate::task::kthread::kthread_run("kswapd0", kswapd_main, 0, None) {
+        if let Err(e) = crate::task::kthread::kthread_run("kswapd0", None, kswapd_main) {
             KSWAPD_STARTED.store(false, Ordering::Release);
             crate::printkln!("mm: failed to spawn kswapd0: {:?}", e);
         }
@@ -529,7 +529,7 @@ pub fn start_kswapd() {
 /// `kswapd0` main loop (Linux `kswapd`): sleeps until an allocation finds
 /// no zone it may use above `Wmark::Low`, then balances the node for it.
 #[cfg(not(test))]
-fn kswapd_main(_arg: usize) {
+fn kswapd_main() {
     // Mark as PF_MEMALLOC | PF_KSWAPD so kswapd's own allocations never
     // recurse into direct reclaim and can dip into reserves.
     let cur = crate::task::percpu::current();

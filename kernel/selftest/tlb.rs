@@ -13,7 +13,7 @@ fn canary_read() -> u64 {
 /// Canary reader (another CPU): read the page often enough that its
 /// TLB caches the translation, then again after the remap. Spins with
 /// interrupts on, so the flush IPI reaches it.
-fn canary_reader(_arg: usize) {
+fn canary_reader() {
     let mut v = 0;
     for _ in 0..1000 {
         v = canary_read();
@@ -78,7 +78,7 @@ fn canary_run(f1: u64, f2: u64, cpu: u32) -> Result<(u64, u64), (&'static str, u
     CANARY_VA.store(va, Ordering::Release);
     CANARY_PHASE.store(0, Ordering::Release);
     let r = (|| {
-        kthread_run("tlb-canary", canary_reader, 0, Some(cpu))
+        kthread_run("tlb-canary", Some(cpu), canary_reader)
             .map_err(|e| ("tlb_canary_thread", e.errno() as u64))?;
         if !canary_wait(1) {
             return Err(("tlb_canary_hang", 1));

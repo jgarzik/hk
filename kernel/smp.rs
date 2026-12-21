@@ -86,7 +86,7 @@ pub fn stop_other_cpus() {
     if others.is_empty() {
         return;
     }
-    smp_call_function_many(&others, stop_this_cpu, 0, false);
+    smp_call_function_many(&others, stop_this_cpu, false);
     let gone = || ACTIVE.snapshot().and(&others).is_empty();
     if crate::time::delay::poll_timeout(1_000_000, 10, gone).is_err() {
         let left = ACTIVE.snapshot().and(&others);
@@ -96,7 +96,7 @@ pub fn stop_other_cpus() {
 
 /// Leave the active mask and halt (Linux stop_this_cpu), from the
 /// call-function IPI
-fn stop_this_cpu(_: usize) {
+fn stop_this_cpu() {
     ACTIVE.clear(this_id());
     CurrentArch::halt_loop();
 }
@@ -131,7 +131,7 @@ pub fn active_cpus() -> CpuSet {
 /// Run `func(info)` on each active CPU of `mask` other than this one
 /// (Linux smp_call_function_many); with `wait`, return once all of them
 /// finished it. Thread context only; interrupts may be off.
-pub fn smp_call_function_many(mask: &CpuSet, func: fn(usize), info: usize, wait: bool) {
+fn smp_call_function_many_raw(mask: &CpuSet, func: fn(usize), info: usize, wait: bool) {
     check_context();
     let me = this_id();
     let mut targets = mask.and(&ACTIVE.snapshot());
@@ -159,29 +159,41 @@ pub fn smp_call_function_many(mask: &CpuSet, func: fn(usize), info: usize, wait:
     }
 }
 
-/// Run `func(info)` on every active CPU, this one included (with
-/// interrupts off, as on the others), and wait for all (Linux
-/// on_each_cpu)
-pub fn on_each_cpu(func: fn(usize), info: usize) {
-    smp_call_function_many(&ACTIVE.snapshot(), func, info, true);
-    let _irq = local_irq_guard();
-    func(info);
+/// Trampoline for no-argument [`smp_call_function_many`] calls.
+fn call_noarg(info: usize) {
+    // SAFETY: `info` is a valid `fn()` pointer stored by `smp_call_function_many`.
+    let func: fn() = unsafe { core::mem::transmute(info) };
+    func();
 }
 
-/// Run `func(info)` on each active CPU for which `cond(cpu, info)`
-/// holds, this one included (interrupts off), and wait for all (Linux
-/// on_each_cpu_cond): `cond` runs here, for each CPU, before any call
-pub fn on_each_cpu_cond(cond: fn(u32, usize) -> bool, func: fn(usize), info: usize) {
+/// Run `func()` on each active CPU of `mask` other than this one (Linux
+/// `smp_call_function_many`); with `wait`, return once all of them finished it.
+pub fn smp_call_function_many(mask: &CpuSet, func: fn(), wait: bool) {
+    smp_call_function_many_raw(mask, call_noarg, func as usize, wait);
+}
+
+/// Run `func()` on every active CPU, this one included (with interrupts off,
+/// as on the others), and wait for all (Linux `on_each_cpu`).
+pub fn on_each_cpu(func: fn()) {
+    smp_call_function_many(&ACTIVE.snapshot(), func, true);
+    let _irq = local_irq_guard();
+    func();
+}
+
+/// Run `func()` on each active CPU for which `cond(cpu)` holds, this one
+/// included (interrupts off), and wait for all (Linux `on_each_cpu_cond`):
+/// `cond` runs here, for each CPU, before any call.
+pub fn on_each_cpu_cond(cond: fn(u32) -> bool, func: fn()) {
     let mut mask = CpuSet::new();
     for cpu in ACTIVE.snapshot().iter() {
-        if cond(cpu, info) {
+        if cond(cpu) {
             mask.set(cpu);
         }
     }
-    smp_call_function_many(&mask, func, info, true);
+    smp_call_function_many(&mask, func, true);
     if mask.test(this_id()) {
         let _irq = local_irq_guard();
-        func(info);
+        func();
     }
 }
 
@@ -189,13 +201,16 @@ pub fn on_each_cpu_cond(cond: fn(u32, usize) -> bool, func: fn(usize), info: usi
 /// call returns once every target ran `func(arg)`, so `arg` outlives them
 pub fn smp_call_many_ref<T: Sync>(mask: &CpuSet, func: fn(&T), arg: &T) {
     let call = (func, arg);
-    smp_call_function_many(mask, call_ref::<T>, (&raw const call).addr(), true);
+    smp_call_function_many_raw(mask, call_ref::<T>, (&raw const call).addr(), true);
 }
 
 /// [`on_each_cpu`] with a borrowed argument
 pub fn on_each_cpu_ref<T: Sync>(func: fn(&T), arg: &T) {
     let call = (func, arg);
-    on_each_cpu(call_ref::<T>, (&raw const call).addr());
+    let info = (&raw const call).addr();
+    smp_call_function_many_raw(&ACTIVE.snapshot(), call_ref::<T>, info, true);
+    let _irq = local_irq_guard();
+    func(arg);
 }
 
 /// The target side of the `_ref` calls: `info` is the address of the

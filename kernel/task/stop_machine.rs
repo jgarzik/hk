@@ -20,11 +20,19 @@ use crate::sync::Mutex;
 use crate::sync::completion::Completion;
 use crate::sync::waitqueue::WaitQueue;
 
+/// Typed payload for a queued CPU stopper work item.
+#[derive(Clone, Copy)]
+enum StopFn {
+    /// Asynchronous no-wait callback invoked with the target CPU ID.
+    Nowait(fn(u32)),
+    /// Synchronous callback backed by `smp::call_ref::<T>`.
+    Ref { func: fn(usize), arg: usize },
+}
+
 /// One queued call (Linux cpu_stop_work)
 #[derive(Clone, Copy)]
 struct Work {
-    func: fn(usize),
-    arg: usize,
+    call: StopFn,
     /// Null for `stop_one_cpu_nowait`
     done: *const Completion,
 }
@@ -57,7 +65,7 @@ crate::percpu! {
 /// Run `func(arg)` on `cpu` from its stopper and wait for it (Linux
 /// stop_one_cpu); thread context, may sleep. False if `cpu` has no
 /// stopper (yet).
-pub fn stop_one_cpu(cpu: u32, func: fn(usize), arg: usize) -> bool {
+fn stop_one_cpu_raw(cpu: u32, func: fn(usize), arg: usize) -> bool {
     let Some(st) = STOPPERS.try_get(cpu) else {
         return false;
     };
@@ -71,8 +79,7 @@ pub fn stop_one_cpu(cpu: u32, func: fn(usize), arg: usize) -> bool {
         let mut w = st.work.lock();
         if w.is_none() {
             *w = Some(Work {
-                func,
-                arg,
+                call: StopFn::Ref { func, arg },
                 done: &raw const done,
             });
             break;
@@ -85,17 +92,17 @@ pub fn stop_one_cpu(cpu: u32, func: fn(usize), arg: usize) -> bool {
     true
 }
 
-/// [`stop_one_cpu`] with a borrowed argument (the call waits, so `arg`
-/// outlives it)
+/// Run `func(arg)` on `cpu` from its stopper and wait for it (Linux
+/// `stop_one_cpu`): the call waits, so `arg` outlives it.
 pub fn stop_one_cpu_ref<T: Sync>(cpu: u32, func: fn(&T), arg: &T) -> bool {
     let call = (func, arg);
-    stop_one_cpu(cpu, crate::smp::call_ref::<T>, (&raw const call).addr())
+    stop_one_cpu_raw(cpu, crate::smp::call_ref::<T>, (&raw const call).addr())
 }
 
-/// Queue `func(arg)` on `cpu`'s stopper without waiting (Linux
-/// stop_one_cpu_nowait); any context. False if it has no stopper or
+/// Queue `func(cpu)` on `cpu`'s stopper without waiting (Linux
+/// `stop_one_cpu_nowait`); any context. False if it has no stopper or
 /// already has a call queued.
-pub fn stop_one_cpu_nowait(cpu: u32, func: fn(usize), arg: usize) -> bool {
+pub fn stop_one_cpu_nowait(cpu: u32, func: fn(u32)) -> bool {
     let Some(st) = STOPPERS.try_get(cpu) else {
         return false;
     };
@@ -108,8 +115,7 @@ pub fn stop_one_cpu_nowait(cpu: u32, func: fn(usize), arg: usize) -> bool {
             return false;
         }
         *w = Some(Work {
-            func,
-            arg,
+            call: StopFn::Nowait(func),
             done: core::ptr::null(),
         });
     }
@@ -119,14 +125,17 @@ pub fn stop_one_cpu_nowait(cpu: u32, func: fn(usize), arg: usize) -> bool {
 
 /// `migration/N`: run what is queued for this CPU (Linux
 /// cpu_stopper_thread)
-fn stopper_thread(cpu: usize) {
-    let st = STOPPERS.get(cpu as u32);
+fn stopper_thread(cpu: u32) {
+    let st = STOPPERS.get(cpu);
     loop {
         st.wq.wait_event(|| st.work.lock().is_some());
         let Some(w) = st.work.lock().take() else {
             continue;
         };
-        (w.func)(w.arg);
+        match w.call {
+            StopFn::Nowait(f) => f(cpu),
+            StopFn::Ref { func, arg } => func(arg),
+        }
         // SAFETY: the caller waits for this before its stack goes
         if let Some(done) = unsafe { w.done.as_ref() } {
             done.complete();
@@ -144,10 +153,11 @@ pub fn start() {
         let name = alloc::format!("migration/{}", cpu);
         match super::kthread::kthread_run_prio(
             &name,
-            stopper_thread,
-            cpu as usize,
             Some(cpu),
             super::PRIORITY_REALTIME,
+            move || {
+                stopper_thread(cpu);
+            },
         ) {
             Ok(_) => STOPPERS.get(cpu).enabled.store(true, Ordering::Release),
             Err(e) => crate::printkln!("stop_machine: cannot start {}: {:?}", name, e),
