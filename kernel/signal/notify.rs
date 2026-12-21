@@ -310,7 +310,7 @@ pub fn notify(table: &GlobalTaskTable, z: Zombie) -> Told {
 /// status, and its CPU times with its group's exited threads
 fn chld_notice(table: &GlobalTaskTable, tid: Tid, ns: &crate::ns::PidNamespace) -> Option<SigInfo> {
     let t = table.get(tid)?;
-    let crate::task::TaskState::Zombie(own) = t.state() else {
+    let crate::task::ExitState::Zombie(own) = t.exit_state() else {
         return None;
     };
     let status = match t.task.cpu_group().map(|s| s.group_exit()) {

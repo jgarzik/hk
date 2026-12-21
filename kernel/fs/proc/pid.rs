@@ -25,7 +25,7 @@ pub(super) fn group_threads(
     ns: &PidNamespace,
 ) -> Vec<(*const crate::task::Task, crate::task::Tid, u32)> {
     crate::task::tasklist::GlobalTaskTable::collect_group(t, |_, x| {
-        if matches!(x.state(), crate::task::TaskState::Zombie(_)) {
+        if x.is_zombie() {
             return None;
         }
         let nr = x.thread_pid()?.nr_in(ns)?;

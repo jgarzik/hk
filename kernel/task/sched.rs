@@ -9,7 +9,6 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use super::Priority;
 use crate::sync::LockedCell;
 use crate::util::list::{Adapter, Link, List};
 
@@ -356,7 +355,7 @@ impl<A: Adapter> PrioQueue<A> {
     /// # Safety
     /// `item` is live, on no priority list, and stays live until
     /// removed.
-    pub unsafe fn push(&mut self, item: *const A::Item, prio: Priority) {
+    pub unsafe fn push(&mut self, item: *const A::Item, prio: u8) {
         let p = prio as usize;
         // SAFETY: see above
         unsafe { self.lists[p].push_back(item) };
@@ -367,7 +366,7 @@ impl<A: Adapter> PrioQueue<A> {
     ///
     /// # Safety
     /// As for `push`.
-    pub unsafe fn push_front(&mut self, item: *const A::Item, prio: Priority) {
+    pub unsafe fn push_front(&mut self, item: *const A::Item, prio: u8) {
         let p = prio as usize;
         // SAFETY: see above
         unsafe { self.lists[p].push_front(item) };
@@ -378,7 +377,7 @@ impl<A: Adapter> PrioQueue<A> {
     ///
     /// # Safety
     /// `item` is on the list of `prio`.
-    pub unsafe fn remove(&mut self, item: *const A::Item, prio: Priority) {
+    pub unsafe fn remove(&mut self, item: *const A::Item, prio: u8) {
         let p = prio as usize;
         // SAFETY: see above
         unsafe { self.lists[p].remove(item) };

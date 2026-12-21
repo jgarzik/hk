@@ -17,7 +17,7 @@ use crate::task::percpu;
 use crate::task::tasklist;
 use crate::task::tasklist::TASKLIST;
 use crate::task::tasklist::TaskRef;
-use crate::task::{CAP_SYS_PTRACE, Pid, Task, TaskState, capable};
+use crate::task::{CAP_SYS_PTRACE, Pid, Task, capable};
 use crate::uaccess::{UserPtr, copy_to_user};
 use crate::util::error::{KernelError, KernelResult};
 use core::sync::atomic::Ordering;
@@ -1304,9 +1304,7 @@ fn detach_live(me: &crate::task::Task) -> bool {
     // SIGKILL flushes nothing; declared first, dropped after TASKLIST
     let mut gone = signal::SigPending::new();
     let mut table = TASKLIST.write();
-    let Some(v) = table.find(|t| {
-        t.task.ptrace() != 0 && t.traced_by(me) && !matches!(t.state, TaskState::Zombie(_))
-    }) else {
+    let Some(v) = table.find(|t| t.task.ptrace() != 0 && t.traced_by(me) && !t.is_zombie()) else {
         return false;
     };
     let exitkill = v.ptrace_options & PTRACE_O_EXITKILL != 0;

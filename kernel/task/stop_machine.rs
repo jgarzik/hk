@@ -151,10 +151,10 @@ pub fn start() {
             continue;
         }
         let name = alloc::format!("migration/{}", cpu);
-        match super::kthread::kthread_run_prio(
+        match super::kthread::kthread_run_class(
             &name,
             Some(cpu),
-            super::PRIORITY_REALTIME,
+            super::KthreadClass::Stop,
             move || {
                 stopper_thread(cpu);
             },

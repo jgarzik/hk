@@ -906,8 +906,7 @@ fn group_kill(g: &SigGuard<'_>, p: &Task, sig: Signal) {
 
 /// `t` has not started exiting (Linux !PF_EXITING, not a zombie)
 pub fn task_live(t: &crate::task::tasklist::TaskView<'_>) -> bool {
-    !t.task.has_flag(crate::task::pf::EXITING)
-        && !matches!(t.state(), crate::task::TaskState::Zombie(_))
+    !t.task.has_flag(crate::task::pf::EXITING) && !t.is_zombie()
 }
 
 /// SIGKILL every thread of group `s` that has not started exiting

@@ -458,22 +458,20 @@ pub fn copy_creds(clone_flags: u64, parent_cred: &Arc<Cred>) -> Result<Arc<Cred>
     }
 }
 
-/// Task priority type (0 = lowest, 255 = highest)
-pub type Priority = u8;
-
-/// Idle priority - only runs when nothing else is ready
-pub const PRIORITY_IDLE: Priority = 0;
-/// Low priority for background tasks
-pub const PRIORITY_LOW: Priority = 64;
-/// Normal priority for regular tasks
-pub const PRIORITY_NORMAL: Priority = 128;
-/// SCHED_NORMAL at nice -20: a kernel thread that must run before
-/// ordinary ones (Linux the workqueue highpri pools, WQ_HIGHPRI)
-pub const PRIORITY_NICE_MIN: Priority = 160;
-/// High priority for important tasks
-pub const PRIORITY_HIGH: Priority = 192;
-/// Realtime priority - preempts everything else
-pub const PRIORITY_REALTIME: Priority = 255;
+/// Scheduling class for kernel threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KthreadClass {
+    /// Per-CPU idle thread (`swapper`, `Class::Idle`).
+    Idle,
+    /// Ordinary kernel thread (`SCHED_NORMAL`, nice 0).
+    Normal,
+    /// High-priority workqueue worker (`SCHED_NORMAL`, nice -20).
+    HighPri,
+    /// Realtime kernel thread (`SCHED_FIFO` 1, e.g. `ktimers/N`, `rcu_gp`).
+    Rt,
+    /// Stop-machine thread (`Class::Stop`, `SCHED_FIFO` 99).
+    Stop,
+}
 
 /// Priority "which" values for getpriority/setpriority syscalls
 pub const PRIO_PROCESS: i32 = 0;
@@ -550,17 +548,31 @@ pub enum TaskKind {
     UserProcess,
 }
 
-/// Task state
+/// Task exit state (Linux `exit_state` + `exit_code`).
+///
+/// Live run/sleep state is tracked by the scheduler (`SleepState` in
+/// `SchedEntity`); this records only whether the task has exited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskState {
-    /// Ready to run
-    Ready,
-    /// Currently running
-    Running,
-    /// Sleeping/waiting
-    Sleeping,
-    /// Exited with status
+pub enum ExitState {
+    /// Task is alive (not yet exited).
+    Alive,
+    /// Task has exited with wait status.
     Zombie(i32),
+}
+
+impl ExitState {
+    /// True once the task has become a zombie.
+    pub const fn is_zombie(self) -> bool {
+        matches!(self, Self::Zombie(_))
+    }
+
+    /// Exit wait status (0 while alive).
+    pub const fn exit_code(self) -> i32 {
+        match self {
+            Self::Alive => 0,
+            Self::Zombie(code) => code,
+        }
+    }
 }
 
 // =============================================================================
@@ -1140,8 +1152,6 @@ pub struct TaskInner {
     // =========================================================================
     // Exit handling (like Linux task_struct exit fields)
     // =========================================================================
-    /// Exit status code (set when task becomes zombie)
-    exit_code: i32,
     /// Signal to send to parent on exit (default SIGCHLD, from clone3
     /// exit_signal; -1 for a thread, Linux)
     exit_signal: crate::signal::ExitSignal,
@@ -1151,12 +1161,8 @@ pub struct TaskInner {
     /// Signal to send when parent dies (set via prctl PR_SET_PDEATHSIG)
     pdeath_signal: Option<crate::signal::Signal>,
 
-    // =========================================================================
-    // Credentials (like Linux task_struct->cred)
-    // =========================================================================
-    /// Current state
-    state: TaskState,
-    /// CPU affinity mask (bit N = CPU N is allowed)
+    /// Exit state and wait status (Linux `exit_state` + `exit_code`)
+    exit_state: ExitState,
     /// Top-level page table it runs on: its mm's, else the kernel's
     /// (`ArchPageTable::kernel_root`)
     pgd: u64,
@@ -1243,18 +1249,17 @@ pub struct TaskInner {
 }
 
 impl TaskInner {
-    /// A task in `state` on page table `pgd`: a leader with no exit
-    /// signal, nothing shared, not traced; each creation path sets the
-    /// rest (struct update)
-    pub fn new(state: TaskState, pgd: u64) -> Self {
+    /// A live task on page table `pgd`: a leader with no exit signal,
+    /// nothing shared, not traced; each creation path sets the rest
+    /// (struct update)
+    pub fn new(pgd: u64) -> Self {
         Self {
             pids_linked: false,
             user_ns: None,
-            exit_code: 0,
             exit_signal: crate::signal::ExitSignal::NONE,
             parent_exec_id: 0,
             pdeath_signal: None,
-            state,
+            exit_state: ExitState::Alive,
             pgd,
             clear_child_tid: 0,
             set_child_tid: 0,
@@ -1278,14 +1283,19 @@ impl TaskInner {
         self.leader
     }
 
-    /// Its current state
-    pub fn state(&self) -> TaskState {
-        self.state
+    /// Its exit state
+    pub fn exit_state(&self) -> ExitState {
+        self.exit_state
+    }
+
+    /// Whether the task is a zombie
+    pub fn is_zombie(&self) -> bool {
+        self.exit_state.is_zombie()
     }
 
     /// Its exit status, once a zombie
     pub fn exit_code(&self) -> i32 {
-        self.exit_code
+        self.exit_state.exit_code()
     }
 
     /// The signal its exit sends its parent

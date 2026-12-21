@@ -122,7 +122,7 @@ pub fn pgrp_orphaned(pg: &crate::task::pid::Pid) -> bool {
         a.is_some_and(|a| core::ptr::eq(a, b))
     };
     !table.pgrp(pg).any(|m| {
-        if matches!(m.state, crate::task::TaskState::Zombie(_)) {
+        if m.is_zombie() {
             return false;
         }
         let Some(parent) = m.real_parent() else {

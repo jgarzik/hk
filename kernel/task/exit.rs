@@ -9,7 +9,7 @@ use super::percpu::{
 };
 use super::tasklist::{GlobalTaskTable, TASKLIST, TaskRef, TaskView, task_ref};
 use crate::signal::notify::{Told, Zombie, notify};
-use crate::task::{Pid, Task, TaskState, Tid};
+use crate::task::{ExitState, Pid, Task, Tid};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -93,7 +93,7 @@ struct Wait {
 /// parent an untraced leader by the __WALL/__WCLONE rule (a zombie
 /// ptracee is visible only to its ptracer)
 fn reapable(table: &GlobalTaskTable, t: &TaskView<'_>, w: &Wait) -> bool {
-    if !matches!(t.state, TaskState::Zombie(_)) || !wait_match(t, w.target_pid, w.pgid) {
+    if !t.is_zombie() || !wait_match(t, w.target_pid, w.pgid) {
         return false;
     }
     if t.leader && group_pending(table, t.task.pid, &[t.task.tid()]) {
@@ -203,10 +203,7 @@ fn wait_zombie(table: &mut GlobalTaskTable, w: &Wait) -> Option<(WaitReport, Unh
 /// time is its group's (every thread gone) and its children's (wait's
 /// rusage, Linux RUSAGE_BOTH); a thread's its own
 fn zombie_report(table: &GlobalTaskTable, z: &TaskView<'_>) -> WaitReport {
-    let own = match z.state {
-        TaskState::Zombie(s) => s,
-        _ => 0,
-    };
+    let own = z.exit_code();
     // Linux wait_task_zombie: thread_group_cputime_adjusted
     let (mut utime, mut stime) = if z.leader {
         crate::task::cputime::thread_group_cputime_adjusted(table, z.task.pid)
@@ -307,9 +304,7 @@ pub fn wait_jobctl(
         if !(child || traced) || !wait_match(&t, target_pid, pgid) {
             return None;
         }
-        if matches!(t.state, TaskState::Zombie(_))
-            && !group_pending(&table, t.task.pid, &[t.task.tid()])
-        {
+        if t.is_zombie() && !group_pending(&table, t.task.pid, &[t.task.tid()]) {
             return None;
         }
         let s = t.signal()?;
@@ -582,8 +577,7 @@ fn exit_locked(table: &mut GlobalTaskTable, tid: Tid, status: i32) -> Option<Unh
         thread_teller(table, pid, tid)
     };
     if let Some(mut t) = table.get_mut(tid) {
-        t.exit_code = status;
-        t.state = TaskState::Zombie(status);
+        t.exit_state = ExitState::Zombie(status);
     }
     if !stays {
         // An untraced thread's pidfd pollers (Linux exit_notify:
@@ -733,9 +727,7 @@ fn detach_zombie(table: &mut GlobalTaskTable, me: &Task) -> Option<Unhashed> {
 /// A zombie `me` traces, a leader first: its tid, pid, whether it
 /// leads, its real parent's pid
 fn traced_zombie(table: &GlobalTaskTable, me: &Task) -> Option<(Tid, Pid, bool, Pid)> {
-    let mine = |t: &TaskView<'_>| {
-        t.task.ptrace() != 0 && t.traced_by(me) && matches!(t.state, TaskState::Zombie(_))
-    };
+    let mine = |t: &TaskView<'_>| t.task.ptrace() != 0 && t.traced_by(me) && t.is_zombie();
     table
         .find(|t| mine(t) && t.leader)
         .or_else(|| table.find(|t| mine(t)))
@@ -764,18 +756,16 @@ pub fn pidfd_exited(pid: &crate::task::pid::Pid) -> Option<bool> {
     let tid = table.pid_tid(pid)?;
     let t = table.get(tid)?;
     let delayed = t.leader && group_pending(&table, t.task.pid, &[tid]);
-    Some(matches!(t.state, TaskState::Zombie(_)) && !delayed)
+    Some(t.is_zombie() && !delayed)
 }
 
 /// Thread `tid` of process `pid` is the last but its zombie leader:
 /// its removal leaves the leader with no thread to wait for (Linux
 /// release_task: thread_group_empty and the leader's EXIT_ZOMBIE)
 fn last_thread(table: &GlobalTaskTable, pid: Pid, tid: Tid) -> bool {
-    table.get(pid).is_some_and(|l| {
-        l.leader
-            && matches!(l.state, TaskState::Zombie(_))
-            && !group_pending(table, pid, &[pid, tid])
-    })
+    table
+        .get(pid)
+        .is_some_and(|l| l.leader && l.is_zombie() && !group_pending(table, pid, &[pid, tid]))
 }
 
 /// Process `pid`'s leader is an untraced zombie with no other thread
@@ -783,10 +773,7 @@ fn last_thread(table: &GlobalTaskTable, pid: Pid, tid: Tid) -> bool {
 /// EXIT_ZOMBIE, thread_group_empty); a traced one is its tracer's
 fn leader_waits(table: &GlobalTaskTable, pid: Pid) -> bool {
     table.get(pid).is_some_and(|l| {
-        l.leader
-            && l.task.ptrace() == 0
-            && matches!(l.state, TaskState::Zombie(_))
-            && !group_pending(table, pid, &[pid])
+        l.leader && l.task.ptrace() == 0 && l.is_zombie() && !group_pending(table, pid, &[pid])
     })
 }
 
@@ -804,9 +791,7 @@ struct Reaped {
 /// Take zombie `tid` out of the task list for [`release`]
 fn reap_locked(table: &mut GlobalTaskTable, tid: Tid) -> Option<Reaped> {
     let (ucounts, pid, parent) = match table.get(tid) {
-        Some(t) if matches!(t.state, TaskState::Zombie(_)) => {
-            (t.ucounts(), t.thread_pid(), t.real_parent().map(task_ref))
-        }
+        Some(t) if t.is_zombie() => (t.ucounts(), t.thread_pid(), t.real_parent().map(task_ref)),
         _ => return None,
     };
     table.remove(tid).map(|t| Reaped {

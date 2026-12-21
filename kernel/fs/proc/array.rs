@@ -23,7 +23,15 @@ use crate::fs::KernelError;
 use crate::mm::{Mm, MmLayout, MmStruct, PROT_EXEC, PROT_WRITE, VM_GROWSDOWN, VM_SHARED};
 use crate::ns::PidNamespace;
 use crate::task::tasklist::{TASKLIST, TaskRef};
-use crate::task::{Cred, Pid, Task, TaskKind, TaskState};
+use crate::task::{Cred, ExitState, Pid, Task, TaskKind};
+
+/// Display run/exit state for `/proc/<pid>/{stat,status}`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcState {
+    Running,
+    Sleeping,
+    Zombie,
+}
 
 /// Linux PF_KTHREAD / PF_EXITING (stat field 9)
 const PF_EXITING: u64 = 0x0000_0004;
@@ -46,7 +54,7 @@ struct Snap {
     /// from pid->numbers)
     pids: [Option<Arc<crate::task::pid::Pid>>; 4],
     comm: [u8; 16],
-    state: TaskState,
+    state: ProcState,
     /// In a ptrace stop (Linux __TASK_TRACED; JOBCTL_TRACED under its
     /// siglock)
     traced: bool,
@@ -136,16 +144,15 @@ fn snap(task: &Task, ns: &PidNamespace) -> Option<Box<Snap>> {
         sid: u64::from(nr(se, ns)),
         pids,
         comm,
-        state: match t.state() {
-            // The run state as of its last switch (Linux task_state)
-            TaskState::Ready | TaskState::Running | TaskState::Sleeping => {
+        state: match t.exit_state() {
+            ExitState::Zombie(_) => ProcState::Zombie,
+            ExitState::Alive => {
                 if t.task.se.state() != crate::task::percpu::SleepState::Running as u8 {
-                    TaskState::Sleeping
+                    ProcState::Sleeping
                 } else {
-                    TaskState::Running
+                    ProcState::Running
                 }
             }
-            s => s,
         },
         traced,
         stopped,
@@ -186,11 +193,11 @@ fn snap(task: &Task, ns: &PidNamespace) -> Option<Box<Snap>> {
 /// Linux task_state_array letter and name
 fn state(s: &Snap) -> (char, &'static str) {
     match s.state {
-        TaskState::Zombie(_) => ('Z', "zombie"),
+        ProcState::Zombie => ('Z', "zombie"),
         _ if s.traced => ('t', "tracing stop"),
         _ if s.stopped => ('T', "stopped"),
-        TaskState::Ready | TaskState::Running => ('R', "running"),
-        TaskState::Sleeping => ('S', "sleeping"),
+        ProcState::Running => ('R', "running"),
+        ProcState::Sleeping => ('S', "sleeping"),
     }
 }
 
@@ -440,7 +447,7 @@ fn fmt_stat(
     let rt = s.policy == crate::task::SCHED_FIFO || s.policy == crate::task::SCHED_RR;
     let prio = if rt { -1 - s.rt_priority } else { 20 + s.nice };
     let flags = if s.kthread { PF_KTHREAD } else { 0 } | if s.exiting { PF_EXITING } else { 0 };
-    let running = matches!(s.state, TaskState::Running | TaskState::Ready);
+    let running = s.state == ProcState::Running;
     let wchan = u8::from(permitted && s.threads < 2 && !running);
     let mut o = TextBuf::default();
     let _ = write!(o, "{} (", s.pid);
@@ -571,7 +578,7 @@ mod tests {
             sid: 30,
             pids: [None, None, None, None],
             comm: c,
-            state: TaskState::Sleeping,
+            state: ProcState::Sleeping,
             traced: false,
             stopped: false,
             cred: Cred::root(),

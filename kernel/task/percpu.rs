@@ -19,7 +19,7 @@ use crate::arch::{ContextOps, CpuOps, PerCpuOps};
 use crate::printkln;
 use crate::sync::IrqSpinlock;
 use crate::task::sched::{self, Class, ClassQueues, SeRq};
-use crate::task::{Cred, PRIORITY_IDLE, Pid, Priority, Task, TaskKind, TaskState, Tid};
+use crate::task::{Cred, KthreadClass, Pid, Task, TaskKind, Tid};
 use crate::util::error::{KernelError, KernelResult};
 
 use super::tasklist::{GlobalTaskTable, TASKLIST, TaskRef};
@@ -733,7 +733,7 @@ pub fn current_percpu_sched() -> Option<&'static PerCpuScheduler> {
 
 /// Idle task entry function - runs when no other work is available
 ///
-/// This is the lowest priority task (PRIORITY_IDLE = 0) on each CPU.
+/// This is the idle task (`KthreadClass::Idle`) on each CPU.
 /// It halts the CPU until an interrupt arrives, then yields immediately
 /// to give higher priority tasks a chance to run.
 fn idle_task_entry() -> ! {
@@ -778,7 +778,7 @@ fn create_kernel_task(
     cpu_id: u32,
     name: &str,
     entry: usize,
-    priority: Priority,
+    class: KthreadClass,
     idle: bool,
 ) -> Result<TaskRef, KernelError> {
     let thread_pid = if idle {
@@ -798,7 +798,7 @@ fn create_kernel_task(
 
     // In no process group or session (never signalled by group); no
     // exit signal, no user-space resources, never traced
-    let task_inner = crate::task::TaskInner::new(TaskState::Ready, ArchPageTable::kernel_root());
+    let task_inner = crate::task::TaskInner::new(ArchPageTable::kernel_root());
     // Built in its block; on failure the stack goes with the task's
     // parts
     let task = crate::util::kalloc::try_arc_with(|| {
@@ -821,7 +821,7 @@ fn create_kernel_task(
         )
     })?;
 
-    set_kthread_class(&task.se, priority);
+    set_kthread_class(&task.se, class);
     // SAFETY: not on a run queue yet
     unsafe { *task.se.ctx() = TaskContext::new_kernel_thread(entry, stack_top) };
     task.se.stack.set(stack);
@@ -876,7 +876,7 @@ pub(super) fn wake_up_new_task(p: &TaskRef) {
 
 /// Create the idle task for a specific CPU and mark its scheduler ready
 ///
-/// The idle task is always runnable at PRIORITY_IDLE (0). The CPU may enter
+/// The idle task runs in `KthreadClass::Idle`. The CPU may enter
 /// the scheduler only once this is done, so `initialized` is set last.
 fn create_idle_task(cpu_id: u32) -> Result<(), KernelError> {
     crate::time::timer::init_cpu(cpu_id);
@@ -884,7 +884,7 @@ fn create_idle_task(cpu_id: u32) -> Result<(), KernelError> {
         cpu_id,
         "swapper",
         idle_task_entry as *const () as usize,
-        PRIORITY_IDLE,
+        KthreadClass::Idle,
         true,
     )?;
     // Its ticks report quiescent states from here (Linux
@@ -904,12 +904,12 @@ pub fn create_kthread_task(
     cpu_id: u32,
     name: &str,
     entry: usize,
-    priority: Priority,
+    class: KthreadClass,
 ) -> Result<TaskRef, KernelError> {
     if !get_percpu_sched(cpu_id).initialized.load(Ordering::Acquire) {
         return Err(KernelError::InvalidArgument);
     }
-    create_kernel_task(cpu_id, name, entry, priority, false)
+    create_kernel_task(cpu_id, name, entry, class, false)
 }
 
 /// Give every online AP a scheduler (idle task); each AP switches into it
@@ -979,7 +979,7 @@ pub(crate) fn create_umh_task(
     let task_inner = crate::task::TaskInner {
         user_ns: Some(crate::ns::INIT_USER_NS.clone()),
         exit_signal: crate::signal::ExitSignal::NONE,
-        ..crate::task::TaskInner::new(TaskState::Ready, ArchPageTable::kernel_root())
+        ..crate::task::TaskInner::new(ArchPageTable::kernel_root())
     };
     let task = crate::util::kalloc::try_arc_with(|| {
         Task::new(
@@ -1076,7 +1076,7 @@ pub fn create_user_task(config: UserTaskConfig) -> Result<TaskRef, KernelError> 
         user_ns: Some(crate::ns::INIT_USER_NS.clone()),
         exit_signal: crate::signal::ExitSignal::SIGCHLD,
         // Shared resources: set by the caller via init_* functions
-        ..crate::task::TaskInner::new(TaskState::Running, config.page_table.root_table_phys())
+        ..crate::task::TaskInner::new(config.page_table.root_table_phys())
     };
     // The boot-time init task, built in its block: failure cannot be
     // reported
@@ -1509,22 +1509,16 @@ pub(super) fn policy_class(policy: i32) -> Class {
     }
 }
 
-/// A kernel thread's class from its creator's priority hint: the idle
-/// task, the stoppers (Linux sched_set_stop_task, shown as FIFO 99),
-/// SCHED_FIFO 1 for the high ones (`ktimers/N`, as Linux PREEMPT_RT
-/// ktimers), SCHED_NORMAL nice -20 for the highpri workqueue workers,
-/// the rest SCHED_NORMAL nice 0
-fn set_kthread_class(se: &sched::SchedEntity, prio: Priority) {
-    use crate::task::{
-        PRIORITY_HIGH, PRIORITY_NICE_MIN, PRIORITY_REALTIME, SCHED_FIFO, SCHED_NORMAL,
-    };
+/// Configure a kernel thread's scheduling class from [`KthreadClass`].
+fn set_kthread_class(se: &sched::SchedEntity, class: KthreadClass) {
+    use crate::task::{SCHED_FIFO, SCHED_NORMAL};
     let d = sched::DEFAULT_PRIO;
-    match prio {
-        PRIORITY_IDLE => se.set_params(Class::Idle, SCHED_NORMAL, d, 0),
-        PRIORITY_REALTIME => se.set_params(Class::Stop, SCHED_FIFO, d, 99),
-        PRIORITY_HIGH => se.set_params(Class::Rt, SCHED_FIFO, d, 1),
-        PRIORITY_NICE_MIN => se.set_params(Class::Fair, SCHED_NORMAL, d - 20, 0),
-        _ => se.set_params(Class::Fair, SCHED_NORMAL, d, 0),
+    match class {
+        KthreadClass::Idle => se.set_params(Class::Idle, SCHED_NORMAL, d, 0),
+        KthreadClass::Stop => se.set_params(Class::Stop, SCHED_FIFO, d, 99),
+        KthreadClass::Rt => se.set_params(Class::Rt, SCHED_FIFO, d, 1),
+        KthreadClass::HighPri => se.set_params(Class::Fair, SCHED_NORMAL, d - 20, 0),
+        KthreadClass::Normal => se.set_params(Class::Fair, SCHED_NORMAL, d, 0),
     }
 }
 

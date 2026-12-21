@@ -276,10 +276,10 @@ fn gp_kthread() {
 /// Start `rcu_gp` once the boot CPU's scheduler runs, before any other
 /// CPU's (Linux rcu_spawn_gp_kthread, an early_initcall before smp_init)
 pub fn start() {
-    match crate::task::kthread::kthread_run_prio(
+    match crate::task::kthread::kthread_run_class(
         "rcu_gp",
         None,
-        crate::task::PRIORITY_HIGH,
+        crate::task::KthreadClass::Rt,
         gp_kthread,
     ) {
         Ok(_) => STARTED.store(true, Ordering::Release),

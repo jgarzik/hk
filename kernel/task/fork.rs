@@ -7,7 +7,7 @@ use super::tasklist::{TASKLIST, TaskRef, task_ref};
 use crate::arch::{ArchPageTable, ContextOps, CpuOps, CurrentArch, SchedArch};
 use crate::printkln;
 use crate::task::sched;
-use crate::task::{Task, TaskKind, TaskState, Tid};
+use crate::task::{Task, TaskKind, Tid};
 use crate::util::error::{KernelError, KernelResult};
 use ::core::sync::atomic::Ordering;
 use alloc::sync::Arc;
@@ -344,7 +344,7 @@ fn dup_task_struct(me: &Cur, config: &CloneConfig) -> KernelResult<TaskRef> {
         iopl_emul: iopl,
         // Copied like the rest of task->flags
         leader: config.flags & CLONE_THREAD == 0,
-        ..crate::task::TaskInner::new(TaskState::Ready, pgd)
+        ..crate::task::TaskInner::new(pgd)
     };
     let group_pid = if config.flags & CLONE_THREAD != 0 {
         pid

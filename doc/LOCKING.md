@@ -1825,10 +1825,10 @@ takes `exec_update` for reading but not `cred_guard`; the exec takes
 
 #### Deferred State Updates
 
-Wakeups do not update `Task.state: Sleeping → Ready` because:
-- Run queue membership is the source of truth for runnability
-- Updating would require TASKLIST lock (unsafe in ISR)
-- `TaskState` is only checked for zombie detection in `waitpid()`
+Wakeups do not touch `TASKLIST`:
+- Run queue membership (`SchedEntity.state`) is the source of truth for runnability
+- Updating `TASKLIST` would require its lock (unsafe in ISR)
+- `ExitState` in `TASKLIST` records only whether a task has exited (`Alive` vs `Zombie(status)`)
 
 #### Per-CPU Current Task Access (Lock-Free)
 
@@ -1875,8 +1875,9 @@ list, seccomp filter) are `TaskInner` fields under TASKLIST.
 
 ### 3.1.3 Task State Invariants
 
-The `TaskState` enum in `TASKLIST` is informational (and records
-`Zombie(wait_status)`), not the scheduling source of truth:
+The `ExitState` enum in `TASKLIST` records only `Alive` vs
+`Zombie(wait_status)` (Linux `exit_state` + `exit_code`); scheduling
+state lives solely in `SchedEntity`:
 
 **ptrace stops** (`task/ptrace.rs`, Linux ptrace_stop; JOBCTL_TRACED,
 JOBCTL_PTRACE_FROZEN, exit_code and last_siginfo under siglock): a
@@ -1961,12 +1962,12 @@ TASKLIST's read lock after the siglock is dropped.
 2. **Current**: `CpuRunQueue.current`
 3. **Sleeping**: entry `state != Running`, not queued, not current; reachable
    from a wait queue, futex bucket, a timer, or a signal
-4. **Zombie**: `TaskState::Zombie(status)` set AND the entry removed from the
+4. **Zombie**: `ExitState::Zombie(status)` set AND the entry removed from the
    rq (`exit_current`)
 
-Wakers (possibly in IRQ context) never touch `TASKLIST`; code must NOT rely
-on `TaskState` for scheduling decisions. `Zombie(status)` holds the Linux
-wait status word (`code << 8` or the killing signal).
+Wakers (possibly in IRQ context) never touch `TASKLIST`.
+`ExitState::Zombie(status)` holds the Linux wait status word (`code << 8` or
+the killing signal).
 
 ### 3.2 Memory Management
 

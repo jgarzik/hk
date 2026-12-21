@@ -16,7 +16,7 @@ use super::tasklist::{TASKLIST, TaskRef, task_ref};
 use crate::arch::{CurrentArch, UserModeOps};
 use crate::fs::{File, kernel_open_exec};
 use crate::mm::{ELF_ET_DYN_BASE, MmLayout, STACK_TOP};
-use crate::task::{Task, TaskState};
+use crate::task::Task;
 use crate::uaccess::UserPtr;
 use crate::util::elf::ElfExecutable;
 use crate::util::error::{KernelError, KernelResult};
@@ -1698,9 +1698,10 @@ mod tests {
 /// thread still listed, a traced zombie until its tracer releases it,
 /// but the leader once it is a zombie
 pub fn exec_waits(me: &Task) -> bool {
-    TASKLIST.read().threads(me.pid).any(|u| {
-        !core::ptr::eq(u.task, me) && !(u.leader && matches!(u.state, TaskState::Zombie(_)))
-    })
+    TASKLIST
+        .read()
+        .threads(me.pid)
+        .any(|u| !core::ptr::eq(u.task, me) && !(u.leader && u.is_zombie()))
 }
 
 /// After de_thread: `caller` is the only thread of its group left
@@ -1736,7 +1737,7 @@ pub fn take_leadership(caller: &Task) -> Vec<TaskRef> {
     }
     let (start, ucounts) = (l.task.start_time(), l.ucounts());
     for t in table.threads(tgid) {
-        if t.task.tid() != tid && matches!(t.state, TaskState::Zombie(_)) {
+        if t.task.tid() != tid && t.is_zombie() {
             zombies.push(task_ref(t.task));
         }
     }

@@ -848,12 +848,12 @@ impl Workqueue {
     /// A WQ_HIGHPRI queue's worker runs at nice -20 (Linux the highpri
     /// worker pools)
     pub fn start(&'static self, cpu: Option<u32>) -> Result<(), crate::util::error::KernelError> {
-        let prio = if self.flags & wq_flags::WQ_HIGHPRI != 0 {
-            crate::task::PRIORITY_NICE_MIN
+        let class = if self.flags & wq_flags::WQ_HIGHPRI != 0 {
+            crate::task::KthreadClass::HighPri
         } else {
-            crate::task::PRIORITY_NORMAL
+            crate::task::KthreadClass::Normal
         };
-        let k = crate::task::kthread::kthread_run_prio(self.name, cpu, prio, move || {
+        let k = crate::task::kthread::kthread_run_class(self.name, cpu, class, move || {
             worker_thread_fn(self);
         })?;
         let mut inner = self.inner.lock();

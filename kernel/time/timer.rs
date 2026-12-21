@@ -492,10 +492,10 @@ pub fn start_ktimers() {
             continue;
         }
         let name = alloc::format!("ktimers/{}", cpu);
-        if let Err(e) = crate::task::kthread::kthread_run_prio(
+        if let Err(e) = crate::task::kthread::kthread_run_class(
             &name,
             Some(cpu),
-            crate::task::PRIORITY_HIGH,
+            crate::task::KthreadClass::Rt,
             move || ktimers(cpu),
         ) {
             crate::printkln!("timer: cannot start {}: {:?}", name, e);

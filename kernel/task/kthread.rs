@@ -35,7 +35,7 @@ use crate::task::percpu::{
     set_current_state, try_to_wake_up,
 };
 use crate::task::tasklist::TaskRef;
-use crate::task::{PRIORITY_NORMAL, Priority, Tid};
+use crate::task::{KthreadClass, Tid};
 use crate::util::error::KernelError;
 
 /// Kernel thread control block (Linux struct kthread)
@@ -83,14 +83,14 @@ pub fn kthread_run(
     cpu: Option<u32>,
     func: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<KThread>, KernelError> {
-    kthread_run_prio(name, cpu, PRIORITY_NORMAL, func)
+    kthread_run_class(name, cpu, KthreadClass::Normal, func)
 }
 
-/// [`kthread_run`] with an explicit scheduling priority
-pub fn kthread_run_prio(
+/// [`kthread_run`] with an explicit kernel thread scheduling class
+pub fn kthread_run_class(
     name: &str,
     cpu: Option<u32>,
-    priority: Priority,
+    class: KthreadClass,
     func: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<KThread>, KernelError> {
     let cpu = match cpu {
@@ -110,7 +110,7 @@ pub fn kthread_run_prio(
         ack: WaitQueue::new(),
     })?;
     // The task is created asleep: register it before it can look itself up
-    let task = create_kthread_task(cpu, name, kthread_entry as *const () as usize, priority)?;
+    let task = create_kthread_task(cpu, name, kthread_entry as *const () as usize, class)?;
     // Found by the thread itself through its task (Linux to_kthread)
     *task.kthread.lock() = Some(k.clone());
     k.task.call_once(|| task);
