@@ -879,8 +879,9 @@ fn send_param_prob(
     ptr: u32,
 ) {
     let len = skb.len().min(IPV6_MIN_MTU as usize);
-    if let Ok(mut orig) = crate::util::kmem::try_vec(len, 0u8)
-        && skb.view().copy_bits(0, &mut orig)
+    if let Ok(mut orig) = crate::util::kalloc::with_gfp(crate::mm::page_alloc::Gfp::ATOMIC, || {
+        crate::util::kmem::try_vec(len, 0u8)
+    }) && skb.view().copy_bits(0, &mut orig)
     {
         icmpv6::icmpv6_send(
             net,

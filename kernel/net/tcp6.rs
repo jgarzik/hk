@@ -198,8 +198,7 @@ fn tcp6_try_bind(
         existing.reuseaddr = reuseaddr;
         existing.reuseport = reuseport;
     } else {
-        t.bound
-            .try_reserve(1)
+        crate::util::kalloc::with_gfp(Gfp::ATOMIC, || t.bound.try_reserve(1))
             .map_err(|_| KernelError::OutOfMemory)?;
         t.bound.push(BoundEntry6 {
             net_id: net.id,

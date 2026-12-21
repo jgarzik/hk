@@ -1025,8 +1025,9 @@ pub fn udp6_rcv(
         net.mib.udp6.inc(UDP_MIB_NOPORTS);
         if !is_mcast && hdr_off > 0 && skb.unpull(hdr_off).is_some() {
             let orig_len = skb.len().min(ipv6::IPV6_MIN_MTU as usize);
-            if let Ok(mut orig) = crate::util::kmem::try_vec(orig_len, 0u8)
-                && skb.view().copy_bits(0, &mut orig)
+            if let Ok(mut orig) = crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
+                crate::util::kmem::try_vec(orig_len, 0u8)
+            }) && skb.view().copy_bits(0, &mut orig)
             {
                 crate::net::icmpv6::icmpv6_send(
                     net,
