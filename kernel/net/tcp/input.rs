@@ -497,6 +497,135 @@ impl TcpCb {
         }
     }
 
+    /// Validate an incoming segment against PAWS, sequence window, RST, and
+    /// SYN rules (Linux `tcp_validate_incoming`). Returns `Some(cross)` when
+    /// the segment should continue to ACK/data processing, where `cross` is
+    /// true for a simultaneous-open SYN-ACK completing `SYN_RECEIVED`.
+    fn rcv_validate_incoming(&mut self, s: &SegIn, now: u64, out: &mut Out) -> Option<bool> {
+        // Fast Open child retransmitted SYN (SYN-ACK lost; rate limited).
+        if self.tfo
+            && s.has(flags::SYN)
+            && !s.has(flags::ACK | flags::RST)
+            && s.seq == self.irs
+            && !self.paws_reject(s)
+        {
+            if !self.oow_recent() {
+                self.rtx_synack(now, out);
+            } else {
+                self.net_stat(LINUX_MIB_TCPACKSKIPPEDSYNRECV);
+            }
+            return None;
+        }
+        if self.paws_reject(s) {
+            if s.has(flags::SYN) {
+                self.syn_challenge(out);
+                return None;
+            }
+            if s.has(flags::ACK) && s.seq_len() == 0 && before(s.seq, self.rcv_nxt) {
+                self.net_stat(LINUX_MIB_PAWS_OLD_ACK);
+                return None;
+            }
+            self.net_stat(LINUX_MIB_PAWSESTABREJECTED);
+            if !self.oow_limited(s, LINUX_MIB_TCPACKSKIPPEDPAWS) {
+                self.send_ack(out);
+            }
+            return None;
+        }
+        if let Err(why) = self.acceptable(s) {
+            if s.has(flags::SYN) {
+                self.syn_challenge(out);
+                return None;
+            }
+            if s.has(flags::RST) {
+                if self.rst_after_fin(s) {
+                    self.on_reset(out);
+                }
+                return None;
+            }
+            self.net_stat_if(why == OutOfWindow::Beyond, LINUX_MIB_BEYOND_WINDOW);
+            if !self.oow_limited(s, LINUX_MIB_TCPACKSKIPPEDSEQ) {
+                self.dupack(s, out);
+            }
+            return None;
+        }
+        if s.has(flags::RST) {
+            if !self.rst_taken(s) {
+                if self.syn_fastopen
+                    && self.stats.data_segs_in == 0
+                    && self.state == TcpState::Established
+                {
+                    out.tfo_disable = true;
+                }
+                self.challenge_ack(out);
+            } else if self.tfo {
+                self.tcp_stat(TCP_MIB_ATTEMPTFAILS);
+                self.tfo_reset = true;
+                self.on_reset(out);
+            } else {
+                self.on_reset(out);
+            }
+            return None;
+        }
+        let cross = self.state == TcpState::SynReceived
+            && !self.passive
+            && s.has(flags::ACK)
+            && s.seq_len() == 1
+            && s.seq.wrapping_add(1) == self.rcv_nxt
+            && s.ack == self.snd_nxt;
+        if s.has(flags::SYN) && !cross {
+            if self.tfo {
+                self.tcp_stat(TCP_MIB_ATTEMPTFAILS);
+                if let Some(r) = super::output::reset_for(s) {
+                    self.reset_seg(r, out);
+                }
+            } else {
+                self.syn_challenge(out);
+            }
+            return None;
+        }
+        s.has(flags::ACK).then_some(cross)
+    }
+
+    /// Complete the handshake on an ACK arriving in `SYN_RECEIVED`. Returns
+    /// `false` if the segment was rejected.
+    fn rcv_syn_received_ack(&mut self, s: &SegIn, cross: bool, now: u64, out: &mut Out) -> bool {
+        if !after(s.ack, self.snd_una) || after(s.ack, self.snd_max) {
+            self.reset_seg(
+                Seg {
+                    seq: s.ack,
+                    flags: flags::RST,
+                    ..Default::default()
+                },
+                out,
+            );
+            return false;
+        }
+        if self.passive {
+            self.snd_una = self.iss.wrapping_add(1);
+            self.syn_unacked = false;
+            if !self.rcv_ack(s, now, flag::SLOWPATH, out) {
+                return false;
+            }
+        } else {
+            self.update_ts_recent(s);
+            self.net_stat_if(s.seq_len() == 0, LINUX_MIB_TCPPUREACKS);
+            self.snd_una = s.ack;
+            self.count_delivered(1);
+            self.net_stat(LINUX_MIB_TCPDELIVERED);
+            self.syn_unacked = false;
+        }
+        self.count_delivered(1);
+        self.established(s, now, out);
+        self.snd_wnd = u32::from(s.wnd) << self.snd_wscale;
+        self.fast_path_on(self.snd_wnd >> self.snd_wscale);
+        if cross {
+            self.net_stat(LINUX_MIB_DELAYEDACKLOST);
+            self.enter_quickack();
+            self.ack_now = true;
+        }
+        true
+    }
+
     /// Synchronized states and SYN_RECEIVED
     fn rcv_synced(&mut self, s: &SegIn, skb: Box<SkBuff>, now: u64, out: &mut Out) {
         let skb = if self.state == TcpState::Established {
@@ -507,166 +636,15 @@ impl TcpCb {
         } else {
             skb
         };
-        // A Fast Open child still holding its request, in SYN_RECEIVED
-        // or closed to FIN_WAIT_1 (Linux tcp_rcv_state_process runs
-        // tcp_check_req with fastopen for it)
-        if self.tfo
-            && s.has(flags::SYN)
-            && !s.has(flags::ACK | flags::RST)
-            && s.seq == self.irs
-            && !self.paws_reject(s)
-        {
-            // Retransmitted SYN: the SYN-ACK was lost (Linux
-            // tcp_check_req, rate limited)
-            if !self.oow_recent() {
-                self.rtx_synack(now, out);
-            } else {
-                self.net_stat(LINUX_MIB_TCPACKSKIPPEDSYNRECV);
-            }
+        let Some(cross) = self.rcv_validate_incoming(s, now, out) else {
             return;
-        }
-        if self.paws_reject(s) {
-            if s.has(flags::SYN) {
-                self.syn_challenge(out);
-                return;
-            }
-            if s.has(flags::ACK) && s.seq_len() == 0 && before(s.seq, self.rcv_nxt) {
-                // An old pure ACK is just dropped (Linux
-                // tcp_disordered_ack_check TCP_RFC7323_PAWS_ACK)
-                self.net_stat(LINUX_MIB_PAWS_OLD_ACK);
-                return;
-            }
-            self.net_stat(LINUX_MIB_PAWSESTABREJECTED);
-            if !self.oow_limited(s, LINUX_MIB_TCPACKSKIPPEDPAWS) {
-                // Duplicate ACK
-                self.send_ack(out);
-            }
-            return;
-        }
-        if let Err(why) = self.acceptable(s) {
-            if s.has(flags::SYN) {
-                self.syn_challenge(out);
-                return;
-            }
-            if s.has(flags::RST) {
-                if self.rst_after_fin(s) {
-                    self.on_reset(out);
-                }
-                return;
-            }
-            self.net_stat_if(why == OutOfWindow::Beyond, LINUX_MIB_BEYOND_WINDOW);
-            if !self.oow_limited(s, LINUX_MIB_TCPACKSKIPPEDSEQ) {
-                self.dupack(s, out);
-            }
-            return;
-        }
-        if s.has(flags::RST) {
-            if !self.rst_taken(s) {
-                // Linux tcp_validate_incoming: an out-of-order RST before
-                // any data on an active Fast Open connection
-                if self.syn_fastopen
-                    && self.stats.data_segs_in == 0
-                    && self.state == TcpState::Established
-                {
-                    out.tfo_disable = true;
-                }
-                // RFC 5961 3.2
-                self.challenge_ack(out);
-            } else if self.tfo {
-                // Linux tcp_check_req embryonic_reset for Fast Open:
-                // reqsk_fastopen_remove(reset), then tcp_reset
-                self.tcp_stat(TCP_MIB_ATTEMPTFAILS);
-                self.tfo_reset = true;
-                self.on_reset(out);
-            } else {
-                self.on_reset(out);
-            }
-            return;
-        }
-        // Crossed SYNs: the peer's bare SYN-ACK for our SYN completes
-        // the handshake (Linux tcp_validate_incoming, since 6.11; a user
-        // socket only: not a request, not an orphan)
-        // (Linux also tests sk->sk_socket: an orphan never stays in
-        // SYN_RECEIVED here, close() takes it to FIN_WAIT_1 or CLOSED)
-        let cross = self.state == TcpState::SynReceived
-            && !self.passive
-            && s.has(flags::ACK)
-            && s.seq_len() == 1
-            && s.seq.wrapping_add(1) == self.rcv_nxt
-            && s.ack == self.snd_nxt;
-        if s.has(flags::SYN) && !cross {
-            if self.tfo {
-                // A new SYN in window is only answered with a RST (Linux
-                // tcp_check_req embryonic_reset: "try not to reset the
-                // local connection")
-                self.tcp_stat(TCP_MIB_ATTEMPTFAILS);
-                if let Some(r) = super::output::reset_for(s) {
-                    self.reset_seg(r, out);
-                }
-            } else {
-                // RFC 5961 4.2
-                self.syn_challenge(out);
-            }
-            return;
-        }
-        if !s.has(flags::ACK) {
-            return;
-        }
+        };
         if self.state == TcpState::SynReceived {
-            if !after(s.ack, self.snd_una) || after(s.ack, self.snd_max) {
-                self.reset_seg(
-                    Seg {
-                        seq: s.ack,
-                        flags: flags::RST,
-                        ..Default::default()
-                    },
-                    out,
-                );
+            if !self.rcv_syn_received_ack(s, cross, now, out) {
                 return;
-            }
-            if self.passive {
-                // Linux tcp_create_openreq_child: the child's SND.UNA is
-                // past its SYN-ACK; tcp_rcv_state_process then runs
-                // tcp_ack(FLAG_SLOWPATH), which cleans what a Fast Open
-                // child sent meanwhile from the retransmit queue
-                self.snd_una = self.iss.wrapping_add(1);
-                self.syn_unacked = false;
-                if !self.rcv_ack(s, now, flag::SLOWPATH, out) {
-                    return;
-                }
-            } else {
-                self.update_ts_recent(s);
-                // Linux tcp_rcv_state_process: tcp_ack(FLAG_SLOWPATH)
-                self.net_stat_if(s.seq_len() == 0, LINUX_MIB_TCPPUREACKS);
-                self.snd_una = s.ack;
-                // Simultaneous open: our SYN is on the retransmit queue,
-                // acked in tcp_ack (tcp_clean_rtx_queue, TCPDelivered)
-                self.count_delivered(1);
-                self.net_stat(LINUX_MIB_TCPDELIVERED);
-                self.syn_unacked = false;
-            }
-            // SYN-ACK delivery, which tcp_ack does not track
-            self.count_delivered(1);
-            self.established(s, now, out);
-            // Linux tcp_rcv_state_process scales the completing
-            // segment's window, a SYN-ACK's too
-            self.snd_wnd = u32::from(s.wnd) << self.snd_wscale;
-            self.fast_path_on(self.snd_wnd >> self.snd_wscale);
-            if cross {
-                // Its SYN is old: a duplicate, ACKed at once (Linux
-                // tcp_data_queue: a retransmit, DelayedACKLost)
-                self.net_stat(LINUX_MIB_DELAYEDACKLOST);
-                self.enter_quickack();
-                self.ack_now = true;
             }
         } else {
             if self.tfo {
-                // A Fast Open child closed in SYN_RECEIVED: its SND.UNA
-                // is past its SYN-ACK (Linux tcp_create_openreq_child),
-                // so an ACK not past it is old (tcp_ack's old_ack); one
-                // beyond SND.MAX acknowledges unsent data. Neither is
-                // acceptable (challenged), and both are refused before
-                // SND.UNA moves
                 if !after(s.ack, self.iss) || after(s.ack, self.snd_max) {
                     self.challenge_ack(out);
                     return;
@@ -678,7 +656,6 @@ impl TcpCb {
                 return;
             }
             if self.tfo {
-                // Linux tcp_rcv_state_process FIN_WAIT1 with fastopen_rsk
                 self.synrecv_fastopen(now);
             }
         }
@@ -686,7 +663,6 @@ impl TcpCb {
             return;
         }
         if self.state == TcpState::Established && !out.established {
-            // Linux tcp_rcv_established, after tcp_ack
             self.rcv_rtt_measure_ts(s.seq_len());
         }
         self.rcv_text(s, skb, now, out);

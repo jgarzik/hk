@@ -147,48 +147,10 @@ impl ModuleArchOps for super::Aarch64Arch {
 
         match r_type {
             R_AARCH64_NONE => Ok(()),
-            R_AARCH64_ABS64 => {
-                // SAFETY: caller guarantees `loc` is writable for at least 8 bytes.
-                unsafe { core::ptr::write_unaligned(loc.cast::<u64>(), val.to_le()) };
-                Ok(())
-            }
-            R_AARCH64_ABS32 => {
-                let sval = val as i64;
-                if sval < i64::from(i32::MIN) || sval > i64::from(u32::MAX) {
-                    return Err(KernelError::ExecFormat);
-                }
-                // SAFETY: caller guarantees `loc` is writable for at least 4 bytes.
-                unsafe { core::ptr::write_unaligned(loc.cast::<u32>(), (val as u32).to_le()) };
-                Ok(())
-            }
-            R_AARCH64_ABS16 => {
-                let sval = val as i64;
-                if sval < i64::from(i16::MIN) || sval > i64::from(u16::MAX) {
-                    return Err(KernelError::ExecFormat);
-                }
-                // SAFETY: caller guarantees `loc` is writable for at least 2 bytes.
-                unsafe { core::ptr::write_unaligned(loc.cast::<u16>(), (val as u16).to_le()) };
-                Ok(())
-            }
-            R_AARCH64_PREL64 => {
-                let delta = val.wrapping_sub(place);
-                // SAFETY: caller guarantees `loc` is writable for at least 8 bytes.
-                unsafe { core::ptr::write_unaligned(loc.cast::<u64>(), delta.to_le()) };
-                Ok(())
-            }
-            R_AARCH64_PREL32 => {
-                let delta = val.wrapping_sub(place) as i64;
-                let v = i32::try_from(delta).map_err(|_| KernelError::ExecFormat)?;
-                // SAFETY: caller guarantees `loc` is writable for at least 4 bytes.
-                unsafe { core::ptr::write_unaligned(loc.cast::<i32>(), v.to_le()) };
-                Ok(())
-            }
-            R_AARCH64_PREL16 => {
-                let delta = val.wrapping_sub(place) as i64;
-                let v = i16::try_from(delta).map_err(|_| KernelError::ExecFormat)?;
-                // SAFETY: caller guarantees `loc` is writable for at least 2 bytes.
-                unsafe { core::ptr::write_unaligned(loc.cast::<i16>(), v.to_le()) };
-                Ok(())
+            R_AARCH64_ABS64 | R_AARCH64_ABS32 | R_AARCH64_ABS16 | R_AARCH64_PREL64
+            | R_AARCH64_PREL32 | R_AARCH64_PREL16 => {
+                // SAFETY: caller guarantees `loc` is writable for `reloc_width(r_type)` bytes.
+                unsafe { reloc_data(loc, r_type, place, val) }
             }
             R_AARCH64_MOVW_UABS_G0
             | R_AARCH64_MOVW_UABS_G0_NC
@@ -196,149 +158,235 @@ impl ModuleArchOps for super::Aarch64Arch {
             | R_AARCH64_MOVW_UABS_G1_NC
             | R_AARCH64_MOVW_UABS_G2
             | R_AARCH64_MOVW_UABS_G2_NC
-            | R_AARCH64_MOVW_UABS_G3 => {
-                let (shift, check) = match r_type {
-                    R_AARCH64_MOVW_UABS_G0 => (0u32, true),
-                    R_AARCH64_MOVW_UABS_G0_NC => (0u32, false),
-                    R_AARCH64_MOVW_UABS_G1 => (16u32, true),
-                    R_AARCH64_MOVW_UABS_G1_NC => (16u32, false),
-                    R_AARCH64_MOVW_UABS_G2 => (32u32, true),
-                    R_AARCH64_MOVW_UABS_G2_NC => (32u32, false),
-                    _ => (48u32, false),
-                };
-                if check && (val >> (shift + 16)) != 0 {
-                    return Err(KernelError::ExecFormat);
-                }
-                let imm16 = ((val >> shift) & 0xffff) as u32;
-                // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                let insn = unsafe { read_insn(loc) };
-                // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                unsafe { write_insn(loc, encode_movw_imm16(insn, imm16)) };
-                Ok(())
-            }
-            R_AARCH64_ADR_PREL_LO21 => {
-                let delta = val.wrapping_sub(place) as i64;
-                if !check_signed_bits(delta, 21) {
-                    return Err(KernelError::ExecFormat);
-                }
-                // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                let insn = unsafe { read_insn(loc) };
-                // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                unsafe { write_insn(loc, encode_adr_imm(insn, delta)) };
-                Ok(())
-            }
-            R_AARCH64_ADR_PREL_PG_HI21 | R_AARCH64_ADR_PREL_PG_HI21_NC => {
-                let page_delta = ((val & !0xfff).wrapping_sub(place & !0xfff) as i64) >> 12;
-                if r_type == R_AARCH64_ADR_PREL_PG_HI21 && !check_signed_bits(page_delta, 21) {
-                    return Err(KernelError::ExecFormat);
-                }
-                // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                let insn = unsafe { read_insn(loc) };
-                // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                unsafe { write_insn(loc, encode_adr_imm(insn, page_delta)) };
-                Ok(())
-            }
-            R_AARCH64_ADD_ABS_LO12_NC | R_AARCH64_LDST8_ABS_LO12_NC => {
-                let imm12 = (val & 0xfff) as u32;
-                // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                let insn = unsafe { read_insn(loc) };
-                // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                unsafe { write_insn(loc, encode_imm12(insn, imm12)) };
-                Ok(())
-            }
-            R_AARCH64_LDST16_ABS_LO12_NC
+            | R_AARCH64_MOVW_UABS_G3
+            | R_AARCH64_ADR_PREL_LO21
+            | R_AARCH64_ADR_PREL_PG_HI21
+            | R_AARCH64_ADR_PREL_PG_HI21_NC
+            | R_AARCH64_ADD_ABS_LO12_NC
+            | R_AARCH64_LDST8_ABS_LO12_NC
+            | R_AARCH64_LDST16_ABS_LO12_NC
             | R_AARCH64_LDST32_ABS_LO12_NC
             | R_AARCH64_LDST64_ABS_LO12_NC
             | R_AARCH64_LDST128_ABS_LO12_NC => {
-                let shift = match r_type {
-                    R_AARCH64_LDST16_ABS_LO12_NC => 1u32,
-                    R_AARCH64_LDST32_ABS_LO12_NC => 2u32,
-                    R_AARCH64_LDST64_ABS_LO12_NC => 3u32,
-                    _ => 4u32,
-                };
-                if (val & ((1 << shift) - 1)) != 0 {
-                    return Err(KernelError::ExecFormat);
-                }
-                let imm12 = ((val & 0xfff) >> shift) as u32;
                 // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                let insn = unsafe { read_insn(loc) };
-                // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                unsafe { write_insn(loc, encode_imm12(insn, imm12)) };
-                Ok(())
+                unsafe { reloc_imm_insn(loc, r_type, place, val) }
             }
-            R_AARCH64_TSTBR14 => {
-                let delta = val.wrapping_sub(place) as i64;
-                if (delta & 3) != 0 || !check_signed_bits(delta >> 2, 14) {
-                    return Err(KernelError::ExecFormat);
-                }
-                let imm14 = ((delta >> 2) as u32) & 0x3fff;
+            R_AARCH64_TSTBR14
+            | R_AARCH64_CONDBR19
+            | R_AARCH64_CALL26
+            | R_AARCH64_JUMP26
+            | R_AARCH64_ADR_GOT_PAGE
+            | R_AARCH64_LD64_GOT_LO12_NC => {
                 // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                let insn = unsafe { read_insn(loc) };
-                let patched = (insn & !(0x3fff << 5)) | (imm14 << 5);
-                // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                unsafe { write_insn(loc, patched) };
-                Ok(())
-            }
-            R_AARCH64_CONDBR19 => {
-                let delta = val.wrapping_sub(place) as i64;
-                if (delta & 3) != 0 || !check_signed_bits(delta >> 2, 19) {
-                    return Err(KernelError::ExecFormat);
-                }
-                let imm19 = ((delta >> 2) as u32) & 0x7_ffff;
-                // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                let insn = unsafe { read_insn(loc) };
-                let patched = (insn & !(0x7_ffff << 5)) | (imm19 << 5);
-                // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                unsafe { write_insn(loc, patched) };
-                Ok(())
-            }
-            R_AARCH64_CALL26 | R_AARCH64_JUMP26 => {
-                // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                let insn = unsafe { read_insn(loc) };
-                let patched = match patch_branch26(place, val, insn) {
-                    Some(p) => p,
-                    None => {
-                        let veneer = plt
-                            .get_or_emit(val, PLT_ENTRY_BYTES, emit_plt_veneer)
-                            .ok_or(KernelError::ExecFormat)?;
-                        patch_branch26(place, veneer, insn).ok_or(KernelError::ExecFormat)?
-                    }
-                };
-                // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                unsafe { write_insn(loc, patched) };
-                Ok(())
-            }
-            R_AARCH64_ADR_GOT_PAGE => {
-                let slot = got
-                    .get_or_emit(val, 8, emit_got_entry)
-                    .ok_or(KernelError::ExecFormat)?;
-                let page_delta = ((slot & !0xfff).wrapping_sub(place & !0xfff) as i64) >> 12;
-                if !check_signed_bits(page_delta, 21) {
-                    return Err(KernelError::ExecFormat);
-                }
-                // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                let insn = unsafe { read_insn(loc) };
-                // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                unsafe { write_insn(loc, encode_adr_imm(insn, page_delta)) };
-                Ok(())
-            }
-            R_AARCH64_LD64_GOT_LO12_NC => {
-                let slot = got
-                    .get_or_emit(val, 8, emit_got_entry)
-                    .ok_or(KernelError::ExecFormat)?;
-                if (slot & 7) != 0 {
-                    return Err(KernelError::ExecFormat);
-                }
-                let imm12 = ((slot & 0xfff) >> 3) as u32;
-                // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                let insn = unsafe { read_insn(loc) };
-                // SAFETY: caller guarantees `loc` is writable for 4 bytes.
-                unsafe { write_insn(loc, encode_imm12(insn, imm12)) };
-                Ok(())
+                unsafe { reloc_branch_or_got(loc, r_type, place, val, plt, got) }
             }
             _ => Err(KernelError::ExecFormat),
         }
     }
+}
+
+/// Read, transform, and write back one 32-bit AArch64 instruction at `loc`.
+///
+/// # Safety
+/// `loc` must be valid for unaligned 4-byte reads and writes.
+#[inline]
+unsafe fn patch_insn(loc: *mut u8, f: impl FnOnce(u32) -> u32) {
+    // SAFETY: caller contract.
+    let insn = unsafe { read_insn(loc) };
+    // SAFETY: caller contract.
+    unsafe { write_insn(loc, f(insn)) };
+}
+
+/// Apply absolute and PC-relative data relocations (`ABS{16,32,64}`, `PREL{16,32,64}`).
+///
+/// # Safety
+/// `loc` must be writable for the relocation width of `r_type`.
+unsafe fn reloc_data(loc: *mut u8, r_type: u32, place: u64, val: u64) -> Result<(), KernelError> {
+    match r_type {
+        R_AARCH64_ABS64 => {
+            // SAFETY: caller contract (8 bytes).
+            unsafe { core::ptr::write_unaligned(loc.cast::<u64>(), val.to_le()) };
+        }
+        R_AARCH64_ABS32 => {
+            let sval = val as i64;
+            if sval < i64::from(i32::MIN) || sval > i64::from(u32::MAX) {
+                return Err(KernelError::ExecFormat);
+            }
+            // SAFETY: caller contract (4 bytes).
+            unsafe { core::ptr::write_unaligned(loc.cast::<u32>(), (val as u32).to_le()) };
+        }
+        R_AARCH64_ABS16 => {
+            let sval = val as i64;
+            if sval < i64::from(i16::MIN) || sval > i64::from(u16::MAX) {
+                return Err(KernelError::ExecFormat);
+            }
+            // SAFETY: caller contract (2 bytes).
+            unsafe { core::ptr::write_unaligned(loc.cast::<u16>(), (val as u16).to_le()) };
+        }
+        R_AARCH64_PREL64 => {
+            let delta = val.wrapping_sub(place);
+            // SAFETY: caller contract (8 bytes).
+            unsafe { core::ptr::write_unaligned(loc.cast::<u64>(), delta.to_le()) };
+        }
+        R_AARCH64_PREL32 => {
+            let delta = val.wrapping_sub(place) as i64;
+            let v = i32::try_from(delta).map_err(|_| KernelError::ExecFormat)?;
+            // SAFETY: caller contract (4 bytes).
+            unsafe { core::ptr::write_unaligned(loc.cast::<i32>(), v.to_le()) };
+        }
+        R_AARCH64_PREL16 => {
+            let delta = val.wrapping_sub(place) as i64;
+            let v = i16::try_from(delta).map_err(|_| KernelError::ExecFormat)?;
+            // SAFETY: caller contract (2 bytes).
+            unsafe { core::ptr::write_unaligned(loc.cast::<i16>(), v.to_le()) };
+        }
+        _ => return Err(KernelError::ExecFormat),
+    }
+    Ok(())
+}
+
+/// Apply `MOVW`, `ADR`/`ADRP`, and `ADD`/`LDST` immediate instruction relocations.
+///
+/// # Safety
+/// `loc` must be writable for 4 bytes.
+unsafe fn reloc_imm_insn(
+    loc: *mut u8,
+    r_type: u32,
+    place: u64,
+    val: u64,
+) -> Result<(), KernelError> {
+    match r_type {
+        R_AARCH64_MOVW_UABS_G0
+        | R_AARCH64_MOVW_UABS_G0_NC
+        | R_AARCH64_MOVW_UABS_G1
+        | R_AARCH64_MOVW_UABS_G1_NC
+        | R_AARCH64_MOVW_UABS_G2
+        | R_AARCH64_MOVW_UABS_G2_NC
+        | R_AARCH64_MOVW_UABS_G3 => {
+            let (shift, check) = match r_type {
+                R_AARCH64_MOVW_UABS_G0 => (0u32, true),
+                R_AARCH64_MOVW_UABS_G0_NC => (0u32, false),
+                R_AARCH64_MOVW_UABS_G1 => (16u32, true),
+                R_AARCH64_MOVW_UABS_G1_NC => (16u32, false),
+                R_AARCH64_MOVW_UABS_G2 => (32u32, true),
+                R_AARCH64_MOVW_UABS_G2_NC => (32u32, false),
+                _ => (48u32, false),
+            };
+            if check && (val >> (shift + 16)) != 0 {
+                return Err(KernelError::ExecFormat);
+            }
+            let imm16 = ((val >> shift) & 0xffff) as u32;
+            // SAFETY: caller contract.
+            unsafe { patch_insn(loc, |i| encode_movw_imm16(i, imm16)) };
+        }
+        R_AARCH64_ADR_PREL_LO21 => {
+            let delta = val.wrapping_sub(place) as i64;
+            if !check_signed_bits(delta, 21) {
+                return Err(KernelError::ExecFormat);
+            }
+            // SAFETY: caller contract.
+            unsafe { patch_insn(loc, |i| encode_adr_imm(i, delta)) };
+        }
+        R_AARCH64_ADR_PREL_PG_HI21 | R_AARCH64_ADR_PREL_PG_HI21_NC => {
+            let page_delta = ((val & !0xfff).wrapping_sub(place & !0xfff) as i64) >> 12;
+            if r_type == R_AARCH64_ADR_PREL_PG_HI21 && !check_signed_bits(page_delta, 21) {
+                return Err(KernelError::ExecFormat);
+            }
+            // SAFETY: caller contract.
+            unsafe { patch_insn(loc, |i| encode_adr_imm(i, page_delta)) };
+        }
+        R_AARCH64_ADD_ABS_LO12_NC | R_AARCH64_LDST8_ABS_LO12_NC => {
+            let imm12 = (val & 0xfff) as u32;
+            // SAFETY: caller contract.
+            unsafe { patch_insn(loc, |i| encode_imm12(i, imm12)) };
+        }
+        R_AARCH64_LDST16_ABS_LO12_NC
+        | R_AARCH64_LDST32_ABS_LO12_NC
+        | R_AARCH64_LDST64_ABS_LO12_NC
+        | R_AARCH64_LDST128_ABS_LO12_NC => {
+            let shift = match r_type {
+                R_AARCH64_LDST16_ABS_LO12_NC => 1u32,
+                R_AARCH64_LDST32_ABS_LO12_NC => 2u32,
+                R_AARCH64_LDST64_ABS_LO12_NC => 3u32,
+                _ => 4u32,
+            };
+            if (val & ((1 << shift) - 1)) != 0 {
+                return Err(KernelError::ExecFormat);
+            }
+            let imm12 = ((val & 0xfff) >> shift) as u32;
+            // SAFETY: caller contract.
+            unsafe { patch_insn(loc, |i| encode_imm12(i, imm12)) };
+        }
+        _ => return Err(KernelError::ExecFormat),
+    }
+    Ok(())
+}
+
+/// Apply branch (`TSTBR14`, `CONDBR19`, `CALL26`/`JUMP26` with PLT veneers)
+/// and GOT (`ADR_GOT_PAGE`, `LD64_GOT_LO12_NC`) instruction relocations.
+///
+/// # Safety
+/// `loc` must be writable for 4 bytes.
+unsafe fn reloc_branch_or_got(
+    loc: *mut u8,
+    r_type: u32,
+    place: u64,
+    val: u64,
+    plt: &mut ModulePlt,
+    got: &mut ModulePlt,
+) -> Result<(), KernelError> {
+    match r_type {
+        R_AARCH64_TSTBR14 | R_AARCH64_CONDBR19 => {
+            let bits = if r_type == R_AARCH64_TSTBR14 { 14 } else { 19 };
+            let delta = val.wrapping_sub(place) as i64;
+            if (delta & 3) != 0 || !check_signed_bits(delta >> 2, bits) {
+                return Err(KernelError::ExecFormat);
+            }
+            let mask = (1u32 << bits) - 1;
+            let imm = ((delta >> 2) as u32) & mask;
+            // SAFETY: caller contract.
+            unsafe { patch_insn(loc, |i| (i & !(mask << 5)) | (imm << 5)) };
+        }
+        R_AARCH64_CALL26 | R_AARCH64_JUMP26 => {
+            // SAFETY: caller contract.
+            let insn = unsafe { read_insn(loc) };
+            let patched = match patch_branch26(place, val, insn) {
+                Some(p) => p,
+                None => {
+                    let veneer = plt
+                        .get_or_emit(val, PLT_ENTRY_BYTES, emit_plt_veneer)
+                        .ok_or(KernelError::ExecFormat)?;
+                    patch_branch26(place, veneer, insn).ok_or(KernelError::ExecFormat)?
+                }
+            };
+            // SAFETY: caller contract.
+            unsafe { write_insn(loc, patched) };
+        }
+        R_AARCH64_ADR_GOT_PAGE => {
+            let slot = got
+                .get_or_emit(val, 8, emit_got_entry)
+                .ok_or(KernelError::ExecFormat)?;
+            let page_delta = ((slot & !0xfff).wrapping_sub(place & !0xfff) as i64) >> 12;
+            if !check_signed_bits(page_delta, 21) {
+                return Err(KernelError::ExecFormat);
+            }
+            // SAFETY: caller contract.
+            unsafe { patch_insn(loc, |i| encode_adr_imm(i, page_delta)) };
+        }
+        R_AARCH64_LD64_GOT_LO12_NC => {
+            let slot = got
+                .get_or_emit(val, 8, emit_got_entry)
+                .ok_or(KernelError::ExecFormat)?;
+            if (slot & 7) != 0 {
+                return Err(KernelError::ExecFormat);
+            }
+            let imm12 = ((slot & 0xfff) >> 3) as u32;
+            // SAFETY: caller contract.
+            unsafe { patch_insn(loc, |i| encode_imm12(i, imm12)) };
+        }
+        _ => return Err(KernelError::ExecFormat),
+    }
+    Ok(())
 }
 
 #[cfg(test)]

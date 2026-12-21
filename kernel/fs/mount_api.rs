@@ -9,6 +9,7 @@
 //! - `statmount(2)` (457)
 //! - `listmount(2)` (458)
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::any::Any;
 
@@ -652,220 +653,237 @@ pub fn sys_fsconfig(
     let fc = fscontext_of(&file)?;
 
     match cmd {
-        FSCONFIG_SET_FLAG => {
-            if key_ptr.is_null() || !val_ptr.is_null() || aux != 0 {
-                return Err(KernelError::InvalidArgument);
-            }
-            let key = strncpy_from_user_str(key_ptr.addr(), MAX_KEY_LEN).map_err(|e| match e {
-                UaccessError::Encoding => KernelError::InvalidArgument,
-                _ => map_uaccess_str(e),
-            })?;
-            if key.is_empty() {
-                return Err(KernelError::InvalidArgument);
-            }
-            let mut st = fc.state.lock();
-            if !matches!(st.phase, FcPhase::Create | FcPhase::Reconfigure) {
-                return Err(KernelError::Busy);
-            }
-            if !parse_vfs_flag(&mut st, &key) {
-                append_option(&mut st.options, key.as_bytes(), None)?;
-            }
-            Ok(0)
-        }
-
-        FSCONFIG_SET_STRING => {
-            if key_ptr.is_null() || val_ptr.is_null() || aux != 0 {
-                return Err(KernelError::InvalidArgument);
-            }
-            let key = strncpy_from_user_str(key_ptr.addr(), MAX_KEY_LEN).map_err(|e| match e {
-                UaccessError::Encoding => KernelError::InvalidArgument,
-                _ => map_uaccess_str(e),
-            })?;
-            if key.is_empty() {
-                return Err(KernelError::InvalidArgument);
-            }
-            let val = strncpy_from_user(val_ptr.addr(), MAX_MOUNT_DATA).map_err(map_uaccess_str)?;
-            let mut st = fc.state.lock();
-            if !matches!(st.phase, FcPhase::Create | FcPhase::Reconfigure) {
-                return Err(KernelError::Busy);
-            }
-            if key == "source" {
-                if st.phase == FcPhase::Create {
-                    if st.source.is_some() {
-                        return Err(KernelError::InvalidArgument);
-                    }
-                    st.source = Some(val);
-                }
-                // On reconfigure, Linux ignores "source" (vfs_parse_fs_param_source).
-                return Ok(0);
-            }
-            append_option(&mut st.options, key.as_bytes(), Some(&val))?;
-            Ok(0)
-        }
-
-        FSCONFIG_SET_BINARY => {
-            if key_ptr.is_null() || val_ptr.is_null() || aux <= 0 || aux > 1024 * 1024 {
-                return Err(KernelError::InvalidArgument);
-            }
-            let key = strncpy_from_user_str(key_ptr.addr(), MAX_KEY_LEN).map_err(|e| match e {
-                UaccessError::Encoding => KernelError::InvalidArgument,
-                _ => map_uaccess_str(e),
-            })?;
-            if key.is_empty() {
-                return Err(KernelError::InvalidArgument);
-            }
-            let mut buf = Vec::new();
-            buf.try_reserve_exact(aux as usize)
-                .map_err(|_| KernelError::OutOfMemory)?;
-            buf.resize(aux as usize, 0);
-            copy_from_user(&mut buf, val_ptr.addr(), aux as usize)
-                .map_err(|_| KernelError::BadAddress)?;
-            let st = fc.state.lock();
-            if !matches!(st.phase, FcPhase::Create | FcPhase::Reconfigure) {
-                return Err(KernelError::Busy);
-            }
-            // No filesystem currently accepts binary mount params.
-            Err(KernelError::InvalidArgument)
-        }
-
+        FSCONFIG_SET_FLAG => fsconfig_set_flag(fc, key_ptr, val_ptr, aux),
+        FSCONFIG_SET_STRING => fsconfig_set_string(fc, key_ptr, val_ptr, aux),
+        FSCONFIG_SET_BINARY => fsconfig_set_binary(fc, key_ptr, val_ptr, aux),
         FSCONFIG_SET_PATH | FSCONFIG_SET_PATH_EMPTY => {
-            if key_ptr.is_null() || val_ptr.is_null() {
-                return Err(KernelError::InvalidArgument);
-            }
-            let key = strncpy_from_user_str(key_ptr.addr(), MAX_KEY_LEN).map_err(|e| match e {
-                UaccessError::Encoding => KernelError::InvalidArgument,
-                _ => map_uaccess_str(e),
-            })?;
-            if key.is_empty() {
-                return Err(KernelError::InvalidArgument);
-            }
-            let empty_ok = cmd == FSCONFIG_SET_PATH_EMPTY;
-            let raw_path = getname(val_ptr, empty_ok)?;
-            let resolved = filename_lookup(aux, &raw_path, LookupFlags::open())?;
-            let fs_root = crate::task::percpu::current_fs()
-                .ok_or(KernelError::NotFound)?
-                .get_root();
-            let (full, _) = crate::fs::dentry::d_path(&resolved, &fs_root);
-
-            let mut st = fc.state.lock();
-            if !matches!(st.phase, FcPhase::Create | FcPhase::Reconfigure) {
-                return Err(KernelError::Busy);
-            }
-            if key == "source" {
-                if st.phase == FcPhase::Create {
-                    if st.source.is_some() {
-                        return Err(KernelError::InvalidArgument);
-                    }
-                    st.source = Some(full);
-                }
-                return Ok(0);
-            }
-            append_option(&mut st.options, key.as_bytes(), Some(&full))?;
-            Ok(0)
+            fsconfig_set_path(fc, cmd == FSCONFIG_SET_PATH_EMPTY, key_ptr, val_ptr, aux)
         }
-
-        FSCONFIG_SET_FD => {
-            if key_ptr.is_null() || !val_ptr.is_null() || aux < 0 {
-                return Err(KernelError::InvalidArgument);
-            }
-            let key = strncpy_from_user_str(key_ptr.addr(), MAX_KEY_LEN).map_err(|e| match e {
-                UaccessError::Encoding => KernelError::InvalidArgument,
-                _ => map_uaccess_str(e),
-            })?;
-            if key.is_empty() {
-                return Err(KernelError::InvalidArgument);
-            }
-            // Verify the supplied fd exists (EBADF if invalid) and pin its FileRef.
-            let fd_file = fget(crate::task::Fd::from_raw(aux))?;
-            let mut st = fc.state.lock();
-            if !matches!(st.phase, FcPhase::Create | FcPhase::Reconfigure) {
-                return Err(KernelError::Busy);
-            }
-            // Only filesystems that explicitly accept an fd parameter (autofs "fd")
-            // take FSCONFIG_SET_FD; unknown options must return EINVAL (systemd
-            // probes fsconfig support with "adefinitelynotexistingmountoption").
-            if st.fs_type.name == "autofs" && key == "fd" {
-                let fd_str = alloc::format!("{aux}");
-                append_option(&mut st.options, b"fd", Some(fd_str.as_bytes()))?;
-                st.fd_file = Some((aux, fd_file));
-                return Ok(0);
-            }
-            Err(KernelError::InvalidArgument)
-        }
-
+        FSCONFIG_SET_FD => fsconfig_set_fd(fc, key_ptr, val_ptr, aux),
         FSCONFIG_CMD_CREATE | FSCONFIG_CMD_CREATE_EXCL => {
-            if !key_ptr.is_null() || !val_ptr.is_null() || aux != 0 {
-                return Err(KernelError::InvalidArgument);
-            }
-            if !capable(CAP_SYS_ADMIN) {
-                return Err(KernelError::NotPermitted);
-            }
-            let mut st = fc.state.lock();
-            if st.phase != FcPhase::Create {
-                return Err(KernelError::Busy);
-            }
-            let source = st.source.as_deref().unwrap_or(b"");
-            let ctx = FsContext {
-                fs_type: st.fs_type.as_type(),
-                sb_flags: st.sb_flags,
-                source,
-                data: &st.options,
-                fd_file: st.fd_file.as_ref().map(|(n, f)| (*n, f)),
-            };
-            let sb = match vfs_get_tree(&ctx) {
-                Ok(locked) => locked.unlock(),
-                Err(e) => {
-                    st.phase = FcPhase::Failed;
-                    return Err(e);
-                }
-            };
-            if cmd == FSCONFIG_CMD_CREATE_EXCL && !sb.s_mounts.lock().is_empty() {
-                st.phase = FcPhase::Failed;
-                drop(sb);
-                return Err(KernelError::Busy);
-            }
-            st.sb = Some(sb);
-            st.phase = FcPhase::AwaitingMount;
-            Ok(0)
+            fsconfig_cmd_create(fc, cmd == FSCONFIG_CMD_CREATE_EXCL, key_ptr, val_ptr, aux)
         }
-
-        FSCONFIG_CMD_RECONFIGURE => {
-            if !key_ptr.is_null() || !val_ptr.is_null() || aux != 0 {
-                return Err(KernelError::InvalidArgument);
-            }
-            if !capable(CAP_SYS_ADMIN) {
-                return Err(KernelError::NotPermitted);
-            }
-            let mut st = fc.state.lock();
-            if st.phase != FcPhase::Reconfigure {
-                return Err(KernelError::Busy);
-            }
-            let mnt = st.pick_mnt.clone().ok_or(KernelError::InvalidArgument)?;
-            let target_ro = if st.sb_flags_mask & SB_RDONLY != 0 {
-                st.sb_flags & SB_RDONLY != 0
-            } else {
-                mnt.sb.rdonly()
-            };
-            {
-                let _s = mnt.sb.s_umount.write();
-                if let Err(e) = reconfigure_super(&mnt.sb, target_ro, &st.options) {
-                    st.phase = FcPhase::Failed;
-                    return Err(e);
-                }
-                if st.sb_flags_mask & (SB_SYNCHRONOUS | SB_DIRSYNC) != 0 {
-                    let cur = mnt.sb.flags() & (SB_SYNCHRONOUS | SB_DIRSYNC);
-                    let mask = st.sb_flags_mask & (SB_SYNCHRONOUS | SB_DIRSYNC);
-                    mnt.sb.set_sync_flags((cur & !mask) | (st.sb_flags & mask));
-                }
-            }
-            touch_mnt_ns(mnt.ns());
-            st.options.clear();
-            st.sb_flags_mask = 0;
-            Ok(0)
-        }
-
+        FSCONFIG_CMD_RECONFIGURE => fsconfig_cmd_reconfigure(fc, key_ptr, val_ptr, aux),
         _ => Err(KernelError::OperationNotSupported),
     }
+}
+
+fn read_fsconfig_key(key_ptr: UserPtr<u8>) -> KernelResult<String> {
+    if key_ptr.is_null() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let key = strncpy_from_user_str(key_ptr.addr(), MAX_KEY_LEN).map_err(|e| match e {
+        UaccessError::Encoding => KernelError::InvalidArgument,
+        _ => map_uaccess_str(e),
+    })?;
+    if key.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(key)
+}
+
+fn fsconfig_store_kv(st: &mut FsContextState, key: &str, val: Vec<u8>) -> KernelResult<i64> {
+    if !matches!(st.phase, FcPhase::Create | FcPhase::Reconfigure) {
+        return Err(KernelError::Busy);
+    }
+    if key == "source" {
+        if st.phase == FcPhase::Create {
+            if st.source.is_some() {
+                return Err(KernelError::InvalidArgument);
+            }
+            st.source = Some(val);
+        }
+        // On reconfigure, Linux ignores "source" (vfs_parse_fs_param_source).
+        return Ok(0);
+    }
+    append_option(&mut st.options, key.as_bytes(), Some(&val))?;
+    Ok(0)
+}
+
+fn fsconfig_set_flag(
+    fc: &FsContextFile,
+    key_ptr: UserPtr<u8>,
+    val_ptr: UserPtr<u8>,
+    aux: i32,
+) -> KernelResult<i64> {
+    if !val_ptr.is_null() || aux != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let key = read_fsconfig_key(key_ptr)?;
+    let mut st = fc.state.lock();
+    if !matches!(st.phase, FcPhase::Create | FcPhase::Reconfigure) {
+        return Err(KernelError::Busy);
+    }
+    if !parse_vfs_flag(&mut st, &key) {
+        append_option(&mut st.options, key.as_bytes(), None)?;
+    }
+    Ok(0)
+}
+
+fn fsconfig_set_string(
+    fc: &FsContextFile,
+    key_ptr: UserPtr<u8>,
+    val_ptr: UserPtr<u8>,
+    aux: i32,
+) -> KernelResult<i64> {
+    if val_ptr.is_null() || aux != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let key = read_fsconfig_key(key_ptr)?;
+    let val = strncpy_from_user(val_ptr.addr(), MAX_MOUNT_DATA).map_err(map_uaccess_str)?;
+    fsconfig_store_kv(&mut fc.state.lock(), &key, val)
+}
+
+fn fsconfig_set_binary(
+    fc: &FsContextFile,
+    key_ptr: UserPtr<u8>,
+    val_ptr: UserPtr<u8>,
+    aux: i32,
+) -> KernelResult<i64> {
+    if val_ptr.is_null() || aux <= 0 || aux > 1024 * 1024 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let _key = read_fsconfig_key(key_ptr)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(aux as usize)
+        .map_err(|_| KernelError::OutOfMemory)?;
+    buf.resize(aux as usize, 0);
+    copy_from_user(&mut buf, val_ptr.addr(), aux as usize).map_err(|_| KernelError::BadAddress)?;
+    let st = fc.state.lock();
+    if !matches!(st.phase, FcPhase::Create | FcPhase::Reconfigure) {
+        return Err(KernelError::Busy);
+    }
+    // No filesystem currently accepts binary mount params.
+    Err(KernelError::InvalidArgument)
+}
+
+fn fsconfig_set_path(
+    fc: &FsContextFile,
+    empty_ok: bool,
+    key_ptr: UserPtr<u8>,
+    val_ptr: UserPtr<u8>,
+    aux: i32,
+) -> KernelResult<i64> {
+    if val_ptr.is_null() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let key = read_fsconfig_key(key_ptr)?;
+    let raw_path = getname(val_ptr, empty_ok)?;
+    let resolved = filename_lookup(aux, &raw_path, LookupFlags::open())?;
+    let fs_root = crate::task::percpu::current_fs()
+        .ok_or(KernelError::NotFound)?
+        .get_root();
+    let (full, _) = crate::fs::dentry::d_path(&resolved, &fs_root);
+    fsconfig_store_kv(&mut fc.state.lock(), &key, full)
+}
+
+fn fsconfig_set_fd(
+    fc: &FsContextFile,
+    key_ptr: UserPtr<u8>,
+    val_ptr: UserPtr<u8>,
+    aux: i32,
+) -> KernelResult<i64> {
+    if !val_ptr.is_null() || aux < 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let key = read_fsconfig_key(key_ptr)?;
+    let fd_file = fget(crate::task::Fd::from_raw(aux))?;
+    let mut st = fc.state.lock();
+    if !matches!(st.phase, FcPhase::Create | FcPhase::Reconfigure) {
+        return Err(KernelError::Busy);
+    }
+    // Only filesystems that explicitly accept an fd parameter (autofs "fd")
+    // take FSCONFIG_SET_FD; unknown options must return EINVAL (systemd
+    // probes fsconfig support with "adefinitelynotexistingmountoption").
+    if st.fs_type.name == "autofs" && key == "fd" {
+        let fd_str = alloc::format!("{aux}");
+        append_option(&mut st.options, b"fd", Some(fd_str.as_bytes()))?;
+        st.fd_file = Some((aux, fd_file));
+        return Ok(0);
+    }
+    Err(KernelError::InvalidArgument)
+}
+
+fn fsconfig_cmd_create(
+    fc: &FsContextFile,
+    excl: bool,
+    key_ptr: UserPtr<u8>,
+    val_ptr: UserPtr<u8>,
+    aux: i32,
+) -> KernelResult<i64> {
+    if !key_ptr.is_null() || !val_ptr.is_null() || aux != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    if !capable(CAP_SYS_ADMIN) {
+        return Err(KernelError::NotPermitted);
+    }
+    let mut st = fc.state.lock();
+    if st.phase != FcPhase::Create {
+        return Err(KernelError::Busy);
+    }
+    let source = st.source.as_deref().unwrap_or(b"");
+    let ctx = FsContext {
+        fs_type: st.fs_type.as_type(),
+        sb_flags: st.sb_flags,
+        source,
+        data: &st.options,
+        fd_file: st.fd_file.as_ref().map(|(n, f)| (*n, f)),
+    };
+    let sb = match vfs_get_tree(&ctx) {
+        Ok(locked) => locked.unlock(),
+        Err(e) => {
+            st.phase = FcPhase::Failed;
+            return Err(e);
+        }
+    };
+    if excl && !sb.s_mounts.lock().is_empty() {
+        st.phase = FcPhase::Failed;
+        drop(sb);
+        return Err(KernelError::Busy);
+    }
+    st.sb = Some(sb);
+    st.phase = FcPhase::AwaitingMount;
+    Ok(0)
+}
+
+fn fsconfig_cmd_reconfigure(
+    fc: &FsContextFile,
+    key_ptr: UserPtr<u8>,
+    val_ptr: UserPtr<u8>,
+    aux: i32,
+) -> KernelResult<i64> {
+    if !key_ptr.is_null() || !val_ptr.is_null() || aux != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    if !capable(CAP_SYS_ADMIN) {
+        return Err(KernelError::NotPermitted);
+    }
+    let mut st = fc.state.lock();
+    if st.phase != FcPhase::Reconfigure {
+        return Err(KernelError::Busy);
+    }
+    let mnt = st.pick_mnt.clone().ok_or(KernelError::InvalidArgument)?;
+    let target_ro = if st.sb_flags_mask & SB_RDONLY != 0 {
+        st.sb_flags & SB_RDONLY != 0
+    } else {
+        mnt.sb.rdonly()
+    };
+    {
+        let _s = mnt.sb.s_umount.write();
+        if let Err(e) = reconfigure_super(&mnt.sb, target_ro, &st.options) {
+            st.phase = FcPhase::Failed;
+            return Err(e);
+        }
+        if st.sb_flags_mask & (SB_SYNCHRONOUS | SB_DIRSYNC) != 0 {
+            let cur = mnt.sb.flags() & (SB_SYNCHRONOUS | SB_DIRSYNC);
+            let mask = st.sb_flags_mask & (SB_SYNCHRONOUS | SB_DIRSYNC);
+            mnt.sb.set_sync_flags((cur & !mask) | (st.sb_flags & mask));
+        }
+    }
+    touch_mnt_ns(mnt.ns());
+    st.options.clear();
+    st.sb_flags_mask = 0;
+    Ok(0)
 }
 
 /// `fsmount(int fs_fd, unsigned int flags, unsigned int attr_flags)` (syscall 432).
