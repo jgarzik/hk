@@ -80,12 +80,20 @@ impl TcpSock {
             }
             let a = self.inet.get();
             let ip_opt = self.inet.options();
+            let srr = ip_opt.as_ref().is_some_and(|o| o.m.srr != 0);
+            if srr && daddr.is_unspecified() {
+                return Err(KernelError::InvalidArgument);
+            }
             let rt = self
                 .route((a.saddr, a.sport), (daddr, dport))
                 .inspect_err(|e| self.sk.net.mib.route_err(e))?;
             if matches!(rt.rtype, RouteType::Broadcast | RouteType::Multicast) {
                 return Err(KernelError::NetworkUnreachable);
             }
+            // Linux tcp_v4_connect: without a source route, adopt the
+            // routed destination (rewrites 0.0.0.0 -> 127.0.0.1 so ehash
+            // matches incoming SYN-ACK/RST segments).
+            let daddr = if srr { daddr } else { rt.daddr };
             let saddr = if a.saddr.is_unspecified() {
                 rt.saddr
             } else {
@@ -413,10 +421,15 @@ impl TcpSock {
         Err(e)
     }
 
-    /// Readers can stop waiting: more than `more_than` bytes queued, or
-    /// an end (read with no lock, Linux sk_wait_data)
+    /// Readers can stop waiting: more than `more_than` normal readable bytes
+    /// queued (excluding a non-inline OOB byte), or an end (read with no lock,
+    /// Linux sk_wait_data)
     pub(super) fn rx_ready(&self, more_than: usize) -> bool {
-        self.snap.rcvq.load(Ordering::Acquire) > more_than
+        let mut rcvq = self.snap.rcvq.load(Ordering::Acquire);
+        if !self.sk.flag(sf::OOBINLINE) && self.snap.urg_in_rcvq.load(Ordering::Acquire) {
+            rcvq = rcvq.saturating_sub(1);
+        }
+        rcvq > more_than
             || self.sk.has_err()
             || self.sk.shutdown() & RCV_SHUTDOWN != 0
             || self.state() == TcpState::Closed

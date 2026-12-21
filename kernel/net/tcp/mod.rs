@@ -265,6 +265,12 @@ struct Snap {
     /// TCP_FASTOPEN_CONNECT deferred the SYN (Linux DEFER_CONNECT,
     /// which tcp_poll reads)
     defer: AtomicBool,
+    /// Valid unread urgent byte pending (POLLPRI)
+    urg_valid: AtomicBool,
+    /// Reader positioned at the urgent mark (SIOCATMARK)
+    at_mark: AtomicBool,
+    /// Unread OOB byte currently resides inside `rcvq` (subtract 1 for non-inline poll/rx_ready)
+    urg_in_rcvq: AtomicBool,
 }
 
 impl Snap {
@@ -279,6 +285,10 @@ impl Snap {
         self.snd_max.store(c.snd_max, Ordering::Release);
         self.tfo.store(c.tfo, Ordering::Release);
         self.defer.store(c.defer_connect, Ordering::Release);
+        self.urg_valid.store(c.has_urg_valid(), Ordering::Release);
+        self.at_mark.store(c.at_urg_mark(), Ordering::Release);
+        self.urg_in_rcvq
+            .store(c.has_urg_in_rcvq(), Ordering::Release);
         self.state.store(c.state.linux(), Ordering::Release);
     }
 }
@@ -367,7 +377,7 @@ pub fn create() -> Result<Arc<dyn ProtoOps>, KernelError> {
 }
 
 /// Connection knobs from the namespace's sysctls
-pub(super) fn cfg(net: &NetNamespace) -> Cfg {
+pub(crate) fn cfg(net: &NetNamespace) -> Cfg {
     let s = &net.sysctl;
     let secs = |v: &core::sync::atomic::AtomicI32| v.load(Ordering::Relaxed).max(1) as u64 * 1000;
     Cfg {
@@ -981,6 +991,12 @@ impl TcpSock {
         }
         if w & cb::wake::DATA != 0 {
             self.sk.data_ready();
+        }
+        if w & cb::wake::PRI != 0 {
+            self.sk.send_sigurg();
+            if w & cb::wake::DATA == 0 {
+                self.sk.data_ready();
+            }
         }
         if w & cb::wake::SPACE != 0 {
             self.sk.stream_write_space();

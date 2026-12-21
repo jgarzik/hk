@@ -250,7 +250,7 @@ fn rcv_msg(
         if !matches!(
             h.ty,
             RTM_GETLINK | RTM_GETADDR | RTM_GETROUTE | RTM_GETNEIGH | RTM_GETRULE | RTM_GETNEXTHOP
-        ) && !(h.ty == RTM_GETNETCONF && family == AF_INET)
+        ) && !(h.ty == RTM_GETNETCONF && matches!(family, AF_UNSPEC | AF_INET | AF_INET6))
         {
             crate::trace::compat::netlink(NETLINK_ROUTE, h.ty);
             return Err(KernelError::OperationNotSupported);
@@ -282,8 +282,16 @@ fn rcv_msg(
         RTM_NEWRULE | RTM_DELRULE => {
             let r = rtnl::lock();
             let net = sk.net();
-            match h.ty {
-                RTM_NEWRULE => crate::net::fib_rules::newrule(&r, net, h.flags, p, nl, ext)?,
+            match (family, h.ty) {
+                (AF_INET6, RTM_NEWRULE) => {
+                    crate::net::inet6::rtnetlink::newrule6(&r, net, h.flags, p, nl)?;
+                }
+                (AF_INET6, _) => {
+                    crate::net::inet6::rtnetlink::delrule6(&r, net, p, nl)?;
+                }
+                (_, RTM_NEWRULE) => {
+                    crate::net::fib_rules::newrule(&r, net, h.flags, p, nl, ext)?;
+                }
                 _ => crate::net::fib_rules::delrule(&r, net, p, nl, ext)?,
             }
             Ok(Done::Ok)
@@ -293,6 +301,13 @@ fn rcv_msg(
             reply(
                 sk,
                 netconf::get(sk.net(), p, strict, h.seq, sk.portid(), ext)?,
+            );
+            Ok(Done::Ok)
+        }
+        RTM_GETNETCONF if family == AF_INET6 => {
+            reply(
+                sk,
+                crate::net::inet6::rtnetlink::getnetconf6(sk.net(), p, h.seq, sk.portid())?,
             );
             Ok(Done::Ok)
         }
@@ -311,7 +326,28 @@ fn rcv_msg(
                 RTM_DELROUTE => delroute(sk, h, p, nl, ext),
                 _ => getroute(sk, h, p, ext),
             },
-            AF_INET6 => Err(KernelError::AddressFamilyNotSupported),
+            AF_INET6 => match h.ty {
+                RTM_NEWADDR => {
+                    crate::net::inet6::rtnetlink::newaddr6(sk, h, p, nl, ext)?;
+                    Ok(Done::Ok)
+                }
+                RTM_DELADDR => {
+                    crate::net::inet6::rtnetlink::deladdr6(sk, p, nl, ext)?;
+                    Ok(Done::Ok)
+                }
+                RTM_NEWROUTE => {
+                    crate::net::inet6::rtnetlink::newroute6(sk, h, p, nl, ext)?;
+                    Ok(Done::Ok)
+                }
+                RTM_DELROUTE => {
+                    crate::net::inet6::rtnetlink::delroute6(sk, p, nl, ext)?;
+                    Ok(Done::Ok)
+                }
+                _ => {
+                    reply(sk, crate::net::inet6::rtnetlink::getroute6(sk, h, p)?);
+                    Ok(Done::Ok)
+                }
+            },
             _ => {
                 crate::trace::compat::netlink(NETLINK_ROUTE, h.ty);
                 Err(KernelError::OperationNotSupported)
@@ -327,17 +363,17 @@ fn rcv_msg(
 /// What a dump lists
 enum DumpKind {
     Link(LinkFilter),
-    /// Addresses (of one ifindex if non-zero)
-    Addr(u32),
-    Route(RouteFilter),
+    /// Addresses (family, of one ifindex if non-zero)
+    Addr(u8, u32),
+    Route(u8, RouteFilter),
     /// Neighbours or proxy entries
-    Neigh(NeighFilter),
-    /// IPv4 routing rules
-    Rule,
+    Neigh(u8, NeighFilter),
+    /// IPv4 / IPv6 routing rules
+    Rule(u8),
     /// Nexthop objects (filtered by family, oif, groups_only)
     Nexthop(NhFilter),
-    /// IPv4 settings: the devices', then "all" and "default"
-    Netconf,
+    /// IPv4 / IPv6 settings: the devices', then "all" and "default"
+    Netconf(u8),
     /// Nothing (other families, RTM_F_CLONED)
     Empty,
     /// Request rejected by strict checking: DONE carries the error and
@@ -355,7 +391,7 @@ fn bad(e: KernelError, m: &'static str) -> DumpKind {
 /// those of one key. Links: the ifindex; addresses: the device's, and
 /// the index on its list; routes: table, prefix, index; neighbours: the
 /// bucket, and the index in it; rules: the index; nexthops: the id.
-type DumpPos = ([u32; 3], usize);
+type DumpPos = ([u32; 4], usize);
 
 /// A resumable rtnetlink dump
 struct RtDump {
@@ -369,12 +405,22 @@ struct RtDump {
 }
 
 /// The walk order of route `e` of table `table` (`FibTable.entries`):
-/// tables by `fib::table_pos`, prefixes longest first, then by address
-fn route_pos(table: u32, e: &FibEntry) -> [u32; 3] {
+/// tables by `fib::table_pos`, prefixes longest first, then by address.
+fn route_pos(table: u32, e: &FibEntry) -> [u32; 4] {
     [
+        0,
         fib::table_pos(table),
         32 - u32::from(e.dst_len.min(32)),
         e.dst.to_u32(),
+    ]
+}
+
+fn route6_pos(table: u32, dst_len: u8) -> [u32; 4] {
+    [
+        1,
+        fib::table_pos(table),
+        128 - u32::from(dst_len.min(128)),
+        0,
     ]
 }
 
@@ -382,17 +428,17 @@ impl RtDump {
     fn new(sk: &NlSock, h: &Hdr, family: u8, p: &[u8]) -> Self {
         let strict = sk.has_flag(sflags::STRICT_CHK);
         let mut flags = NLM_F_MULTI;
-        let inet = family != AF_INET6;
+        let known_af = matches!(family, AF_UNSPEC | AF_INET | AF_INET6);
         let kind = match h.ty {
             RTM_GETLINK => link_dump_kind(p, strict, &mut flags),
-            RTM_GETADDR if inet => addr_dump_kind(sk.net(), p, strict, &mut flags),
-            RTM_GETROUTE if inet => route_dump_kind(sk.net(), family, p, strict, &mut flags),
-            RTM_GETNEIGH if inet => neigh_dump_kind(p, strict, &mut flags),
-            RTM_GETRULE => rule_dump_kind(sk.net(), p, strict),
+            RTM_GETADDR if known_af => addr_dump_kind(sk.net(), family, p, strict, &mut flags),
+            RTM_GETROUTE if known_af => route_dump_kind(sk.net(), family, p, strict, &mut flags),
+            RTM_GETNEIGH if known_af => neigh_dump_kind(family, p, strict, &mut flags),
+            RTM_GETRULE => rule_dump_kind(sk.net(), family, p, strict),
             RTM_GETNEXTHOP => nexthop_dump_kind(p, family, &mut flags),
-            RTM_GETNETCONF => match netconf::dump_req(p) {
+            RTM_GETNETCONF if known_af => match netconf::dump_req(p) {
                 Err(m) if strict => bad(KernelError::InvalidArgument, m),
-                _ => DumpKind::Netconf,
+                _ => DumpKind::Netconf(family),
             },
             _ => DumpKind::Empty,
         };
@@ -413,7 +459,7 @@ impl RtDump {
     fn take<T>(
         &mut self,
         nb: &mut NlBuf<'_>,
-        items: impl IntoIterator<Item = ([u32; 3], T)>,
+        items: impl IntoIterator<Item = ([u32; 4], T)>,
         f: impl Fn(&mut NlBuf<'_>, T) -> Result<(), KernelError>,
     ) -> Result<bool, KernelError> {
         let mut at = DumpPos::default();
@@ -445,96 +491,200 @@ impl DumpCb for RtDump {
                 self.base_seq = net.dev_base_seq();
                 let devs = net.devices();
                 let devs = devs.iter().filter(|d| lf.matches(d));
-                let devs = devs.map(|d| ([d.ifindex(), 0, 0], d));
+                let devs = devs.map(|d| ([d.ifindex(), 0, 0, 0], d));
                 self.take(nb, devs, |nb, d| {
                     nb.put_raw(&fill_link(d, RTM_NEWLINK, f, seq, pid, 0))
                 })
             }
-            DumpKind::Addr(only) => {
-                // Linux inet_dump_ifaddr: devices and addresses walked
-                // under RCU, filled into the part as they are reached
+            DumpKind::Addr(family, only) => {
+                // Linux inet_dump_ifaddr / inet6_dump_ifaddr: devices and
+                // addresses walked under RCU, filled into the part as reached
                 let g = crate::sync::rcu::read_lock();
                 if only == 0 {
                     self.base_seq = ifaddr::inet_base_seq(net);
                 }
-                let addrs = net
-                    .devices_rcu(&g)
-                    .filter(|d| only == 0 || d.ifindex() == only)
-                    .flat_map(|d| d.in_dev().addrs(&g).map(move |a| (d, a)))
-                    .map(|(d, a)| ([d.ifindex(), 0, 0], (d, a)));
-                self.take(nb, addrs, |nb, (d, a)| {
-                    fill_addr(nb, d, a, RTM_NEWADDR, f, seq, pid)
-                })
+                if family == AF_UNSPEC || family == AF_INET {
+                    let addrs = net
+                        .devices_rcu(&g)
+                        .filter(|d| only == 0 || d.ifindex() == only)
+                        .flat_map(|d| d.in_dev().addrs(&g).map(move |a| (d, a)))
+                        .map(|(d, a)| ([0, d.ifindex(), 0, 0], (d, a)));
+                    if !self.take(nb, addrs, |nb, (d, a)| {
+                        fill_addr(nb, d, a, RTM_NEWADDR, f, seq, pid)
+                    })? {
+                        return Ok(false);
+                    }
+                }
+                if family == AF_UNSPEC || family == AF_INET6 {
+                    let addrs6 = net
+                        .devices_rcu(&g)
+                        .filter(|d| only == 0 || d.ifindex() == only)
+                        .flat_map(|d| d.in6_dev().addrs_rcu(&g).map(move |a| (d, a)))
+                        .map(|(d, a)| ([1, d.ifindex(), 0, 0], (d, a)));
+                    if !self.take(nb, addrs6, |nb, (d, a)| {
+                        crate::net::inet6::rtnetlink::fill_addr6(nb, d, a, RTM_NEWADDR, f, seq, pid)
+                    })? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
-            DumpKind::Route(rf) => {
-                // Linux inet_dump_fib: the tables walked under RCU, each
-                // route filled into the part as it is reached
+            DumpKind::Route(family, rf) => {
+                // Linux inet_dump_fib / inet6_dump_fib: tables walked under RCU
                 let g = crate::sync::rcu::read_lock();
-                let rts = net
-                    .fib
-                    .tables(&g)
-                    .filter(|t| rf.table == 0 || t.id == rf.table)
-                    .flat_map(|t| t.entries(&g).map(move |e| (route_pos(t.id, e), e)))
-                    .filter(|(_, e)| rf.matches(e));
-                self.take(nb, rts, |nb, e| {
-                    fill_route(nb, e, RTM_NEWROUTE, f, seq, pid)
-                })
+                if family == AF_UNSPEC || family == AF_INET {
+                    let rts = net
+                        .fib
+                        .tables(&g)
+                        .filter(|t| rf.table == 0 || t.id == rf.table)
+                        .flat_map(|t| t.entries(&g).map(move |e| (route_pos(t.id, e), e)))
+                        .filter(|(_, e)| rf.matches(e));
+                    if !self.take(nb, rts, |nb, e| {
+                        fill_route(nb, e, RTM_NEWROUTE, f, seq, pid)
+                    })? {
+                        return Ok(false);
+                    }
+                }
+                if family == AF_UNSPEC || family == AF_INET6 {
+                    let rts6 = net
+                        .fib6
+                        .tables(&g)
+                        .filter(|t| rf.table == 0 || t.id == rf.table)
+                        .flat_map(|t| {
+                            t.entries(&g)
+                                .filter(|e| !e.is_dead())
+                                .filter(|e| {
+                                    (rf.protocol == 0 || e.proto == rf.protocol)
+                                        && (rf.rtype == 0 || e.rtype as u8 == rf.rtype)
+                                        && (rf.oif == 0
+                                            || e.dev
+                                                .as_ref()
+                                                .is_some_and(|d| d.ifindex() == rf.oif))
+                                })
+                                .map(move |e| (route6_pos(t.id, e.dst_len), e))
+                        });
+                    if !self.take(nb, rts6, |nb, e| {
+                        crate::net::inet6::rtnetlink::fill_route6(nb, e, RTM_NEWROUTE, f, seq, pid)
+                    })? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
-            DumpKind::Neigh(nf) if nf.proxy => {
+            DumpKind::Neigh(family, nf) if nf.proxy => {
                 // Linux pneigh_dump_table: the chains walked under RCU
                 let g = crate::sync::rcu::read_lock();
-                let ns = neigh_nl::dump_pneighs(&g, net, nf).map(|(b, n)| ([b, 0, 0], n));
-                self.take(nb, ns, |nb, n| {
-                    neigh_nl::fill_pneigh(nb, n, RTM_NEWNEIGH, f, seq, pid)
-                })
+                if family == AF_UNSPEC || family == AF_INET {
+                    let ns = neigh_nl::dump_pneighs(&g, net, nf).map(|(b, n)| ([0, b, 0, 0], n));
+                    if !self.take(nb, ns, |nb, n| {
+                        neigh_nl::fill_pneigh(nb, AF_INET, n, RTM_NEWNEIGH, f, seq, pid)
+                    })? {
+                        return Ok(false);
+                    }
+                }
+                if family == AF_UNSPEC || family == AF_INET6 {
+                    let ns6 = neigh_nl::dump_pneighs6(&g, net, nf).map(|(b, n)| ([1, b, 0, 0], n));
+                    if !self.take(nb, ns6, |nb, n| {
+                        neigh_nl::fill_pneigh(nb, AF_INET6, n, RTM_NEWNEIGH, f, seq, pid)
+                    })? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
-            DumpKind::Neigh(nf) => {
-                // Linux neigh_dump_table: the buckets walked under RCU,
-                // each entry of the namespace filled as it is reached
+            DumpKind::Neigh(family, nf) => {
+                // Linux neigh_dump_table: the buckets walked under RCU
                 let g = crate::sync::rcu::read_lock();
                 let now = crate::net::neigh::now_ms();
-                let ns = neigh_nl::dump_neighs(&g, net, nf).map(|(b, n)| ([b, 0, 0], n));
-                self.take(nb, ns, |nb, n| {
-                    neigh_nl::fill_neigh(nb, &n.info(now), RTM_NEWNEIGH, f, seq, pid)
-                })
+                if family == AF_UNSPEC || family == AF_INET {
+                    let ns = neigh_nl::dump_neighs(&g, net, nf).map(|(b, n)| ([0, b, 0, 0], n));
+                    if !self.take(nb, ns, |nb, n| {
+                        neigh_nl::fill_neigh(nb, &n.info(now), RTM_NEWNEIGH, f, seq, pid)
+                    })? {
+                        return Ok(false);
+                    }
+                }
+                if family == AF_UNSPEC || family == AF_INET6 {
+                    let ns6 = neigh_nl::dump_neighs6(&g, net, nf).map(|(b, n)| ([1, b, 0, 0], n));
+                    if !self.take(nb, ns6, |nb, n| {
+                        neigh_nl::fill_neigh(nb, &n.info(now), RTM_NEWNEIGH, f, seq, pid)
+                    })? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
-            DumpKind::Netconf => {
-                // Linux inet_netconf_dump_devconf
+            DumpKind::Netconf(family) => {
+                // Linux inet_netconf_dump_devconf / inet6_netconf_dump_devconf
                 let g = crate::sync::rcu::read_lock();
-                let devs = net.devices_rcu(&g).map(|d| {
-                    let i = d.ifindex();
-                    ([i, 0, 0], (i.cast_signed(), &d.in_dev().cnf))
-                });
-                let fixed = [
-                    ([u32::MAX, 0, 0], (netconf::IFINDEX_ALL, &net.devconf_all)),
-                    (
-                        [u32::MAX, 1, 0],
-                        (netconf::IFINDEX_DEFAULT, &net.devconf_dflt),
-                    ),
-                ];
-                self.take(nb, devs.chain(fixed), |nb, (ifindex, c)| {
-                    let c = netconf::About {
-                        ifindex,
-                        cnf: Some(c),
-                        which: netconf::Which::All,
-                    };
-                    netconf::fill(nb, c, netconf::RTM_NEWNETCONF, f, seq, pid)
-                })
+                if family == AF_UNSPEC || family == AF_INET {
+                    let devs = net.devices_rcu(&g).map(|d| {
+                        let i = d.ifindex();
+                        ([0, i, 0, 0], (i.cast_signed(), &d.in_dev().cnf))
+                    });
+                    let fixed = [
+                        (
+                            [0, u32::MAX, 0, 0],
+                            (netconf::IFINDEX_ALL, &net.devconf_all),
+                        ),
+                        (
+                            [0, u32::MAX, 1, 0],
+                            (netconf::IFINDEX_DEFAULT, &net.devconf_dflt),
+                        ),
+                    ];
+                    if !self.take(nb, devs.chain(fixed), |nb, (ifindex, c)| {
+                        let c = netconf::About {
+                            ifindex,
+                            cnf: Some(c),
+                            which: netconf::Which::All,
+                        };
+                        netconf::fill(nb, c, netconf::RTM_NEWNETCONF, f, seq, pid)
+                    })? {
+                        return Ok(false);
+                    }
+                }
+                if family == AF_UNSPEC || family == AF_INET6 {
+                    let devs6 = net.devices_rcu(&g).map(|d| {
+                        let i = d.ifindex();
+                        ([1, i, 0, 0], (i.cast_signed(), &d.in6_dev().cnf))
+                    });
+                    let fixed6 = [
+                        ([1, u32::MAX, 0, 0], (-1i32, &net.devconf6_all)),
+                        ([1, u32::MAX, 1, 0], (-2i32, &net.devconf6_dflt)),
+                    ];
+                    if !self.take(nb, devs6.chain(fixed6), |nb, (ifindex, c)| {
+                        crate::net::inet6::rtnetlink::fill_netconf6(nb, ifindex, c, f, seq, pid)
+                    })? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
-            DumpKind::Rule => {
+            DumpKind::Rule(family) => {
                 // Linux dump_rules: the list walked under RCU
                 let g = crate::sync::rcu::read_lock();
-                let rules = &net.fib.rules;
-                let rs = rules.iter(&g).map(|r| ([0; 3], r));
-                self.take(nb, rs, |nb, r| {
-                    crate::net::fib_rules::fill_rule(nb, rules, &g, r, RTM_NEWRULE, f, seq, pid)
-                })
+                if family == AF_UNSPEC || family == AF_INET {
+                    let rules = &net.fib.rules;
+                    let rs = rules.iter(&g).map(|r| ([0, 0, 0, 0], r));
+                    if !self.take(nb, rs, |nb, r| {
+                        crate::net::fib_rules::fill_rule(nb, rules, &g, r, RTM_NEWRULE, f, seq, pid)
+                    })? {
+                        return Ok(false);
+                    }
+                }
+                if family == AF_UNSPEC || family == AF_INET6 {
+                    let rs6 = net.fib6.rules.iter(&g).map(|r| ([1, 0, 0, 0], r));
+                    if !self.take(nb, rs6, |nb, r| r.fill_into(nb, RTM_NEWRULE, f, seq, pid))? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
             DumpKind::Nexthop(nf) => {
                 let g = crate::sync::rcu::read_lock();
                 self.base_seq = net.nexthops.base_seq();
                 let nhs = net.nexthops.iter(&g).filter(|n| nf.matches(n));
-                let nhs = nhs.map(|n| ([n.id, 0, 0], n));
+                let nhs = nhs.map(|n| ([n.id, 0, 0, 0], n));
                 self.take(nb, nhs, |nb, n| {
                     fill_nexthop(nb, n, RTM_NEWNEXTHOP, f, seq, pid)
                 })
@@ -556,21 +706,21 @@ impl DumpCb for RtDump {
 
 /// Neighbour dump request (Linux neigh_dump_info): its filter, or the
 /// strict check's error
-fn neigh_dump_kind(p: &[u8], strict: bool, flags: &mut u16) -> DumpKind {
+fn neigh_dump_kind(family: u8, p: &[u8], strict: bool, flags: &mut u16) -> DumpKind {
     let ext = ExtAck::default();
     match neigh_nl::dump_req(p, strict, &ext) {
         Ok(nf) => {
             *flags |= nf.nlflags();
-            DumpKind::Neigh(nf)
+            DumpKind::Neigh(family, nf)
         }
         Err(e) => DumpKind::Bad(e, ext.get_msg()),
     }
 }
 
 /// Rule dump request (Linux fib_nl_dumprule)
-fn rule_dump_kind(net: &NetNamespace, p: &[u8], strict: bool) -> DumpKind {
+fn rule_dump_kind(net: &NetNamespace, family: u8, p: &[u8], strict: bool) -> DumpKind {
     match crate::net::fib_rules::dump_req(net, p, strict) {
-        Ok(()) => DumpKind::Rule,
+        Ok(()) => DumpKind::Rule(family),
         Err((e, m)) => DumpKind::Bad(e, m),
     }
 }
@@ -1292,11 +1442,13 @@ fn validate_linkmsg(dev: &NetDevice, a: &Attrs<'_>, ext: &ExtAck) -> Result<(), 
     }
     if let Some(b) = a.get(IFLA_AF_SPEC) {
         for (af, b) in nested(b)? {
-            // hk has no IPv6: no such ops (Linux rtnl_af_lookup)
-            if af != u16::from(AF_INET) {
+            if af == u16::from(AF_INET) {
+                devconf::validate_link_af(b, ext)?;
+            } else if af == u16::from(AF_INET6) {
+                crate::net::inet6::rtnetlink::validate_link_af6(b)?;
+            } else {
                 return Err(KernelError::AddressFamilyNotSupported);
             }
-            devconf::validate_link_af(b, ext)?;
         }
     }
     Ok(())
@@ -1455,8 +1607,12 @@ fn do_setlink(
         return Err(OperationNotSupported);
     }
     // Checked by validate_linkmsg
-    for (_, b) in nested(a.get(IFLA_AF_SPEC).unwrap_or_default())? {
-        devconf::set_link_af(r, active_net, dev, b, ext)?;
+    for (af, b) in nested(a.get(IFLA_AF_SPEC).unwrap_or_default())? {
+        if af == u16::from(AF_INET6) {
+            crate::net::inet6::rtnetlink::set_link_af6(dev, b)?;
+        } else {
+            devconf::set_link_af(r, active_net, dev, b, ext)?;
+        }
         notify = true;
     }
     // No device supports proto_down (Linux do_set_proto_down)
@@ -1685,10 +1841,16 @@ fn ifaddrmsg(p: &[u8]) -> Result<IfAddrMsg, KernelError> {
 }
 
 /// Address dump filter (Linux inet_valid_dump_ifaddr_req when strict)
-fn addr_dump_kind(net: &NetNamespace, p: &[u8], strict: bool, flags: &mut u16) -> DumpKind {
+fn addr_dump_kind(
+    net: &NetNamespace,
+    family: u8,
+    p: &[u8],
+    strict: bool,
+    flags: &mut u16,
+) -> DumpKind {
     use KernelError::InvalidArgument as E;
     if !strict {
-        return DumpKind::Addr(0);
+        return DumpKind::Addr(family, 0);
     }
     let Ok(ifm) = ifaddrmsg(p) else {
         return bad(E, "ipv4: Invalid header for address dump request");
@@ -1716,7 +1878,7 @@ fn addr_dump_kind(net: &NetNamespace, p: &[u8], strict: bool, flags: &mut u16) -
     if ifm.index != 0 && net.dev_get_by_index(ifm.index).is_none() {
         return DumpKind::Bad(KernelError::NoDevice, None);
     }
-    DumpKind::Addr(ifm.index)
+    DumpKind::Addr(family, ifm.index)
 }
 
 /// Largest address message (Linux inet_nlmsg_size): IFA_ADDRESS,
@@ -2082,7 +2244,7 @@ fn route_dump_kind(
         return if rtm_flags & RTM_F_PREFIX != 0 {
             DumpKind::Empty
         } else {
-            DumpKind::Route(RouteFilter::default())
+            DumpKind::Route(family, RouteFilter::default())
         };
     }
     let ext = ExtAck::default();
@@ -2096,17 +2258,13 @@ fn route_dump_kind(
     if rtm_flags & RTM_F_PREFIX != 0 {
         return DumpKind::Empty;
     }
-    if rf.table != 0 && !net.fib.has_table(rf.table) {
-        return if family == AF_INET {
-            bad(KernelError::NotFound, "ipv4: FIB table does not exist")
-        } else {
-            DumpKind::Empty
-        };
+    if rf.table != 0 && family == AF_INET && !net.fib.has_table(rf.table) {
+        return bad(KernelError::NotFound, "ipv4: FIB table does not exist");
     }
     if rtm_flags & RTM_F_CLONED != 0 {
         return DumpKind::Empty;
     }
-    DumpKind::Route(rf)
+    DumpKind::Route(family, rf)
 }
 
 /// Strict route dump request (Linux ip_valid_fib_dump_req)

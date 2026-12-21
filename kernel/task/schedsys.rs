@@ -458,16 +458,16 @@ pub fn sys_sched_getaffinity(
 ) -> KernelResult<i64> {
     use crate::uaccess::copy_to_user;
 
-    // pid < 0 is invalid
-    if pid < 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-
     // Room for nr_cpu_ids bits, in whole longs (Linux)
     if cpusetsize.saturating_mul(8) < u64::from(crate::cpu::nr_cpu_ids())
         || !cpusetsize.is_multiple_of(8)
     {
         return Err(KernelError::InvalidArgument);
+    }
+
+    // Linux sched_getaffinity -> find_process_by_pid(pid): negative pid is ESRCH
+    if pid < 0 {
+        return Err(KernelError::NoProcess);
     }
 
     let t = sched_target(pid)?;
@@ -516,13 +516,8 @@ fn cpumask_size() -> usize {
 pub fn sys_sched_setaffinity(pid: i64, cpusetsize: u64, mask_ptr: UserPtr<u8>) -> KernelResult<()> {
     use crate::uaccess::copy_from_user;
 
-    // pid < 0 is invalid
-    if pid < 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-
     // Up to cpumask_size() bytes; a shorter mask is zero-extended
-    // (Linux get_user_cpu_mask)
+    // (Linux get_user_cpu_mask, checked before pid lookup)
     let len = (cpusetsize as usize).min(cpumask_size());
     let mut bytes = alloc::vec![0u8; cpumask_size()];
     copy_from_user(&mut bytes[..len], mask_ptr.addr(), len)?;
@@ -533,6 +528,11 @@ pub fn sys_sched_setaffinity(pid: i64, cpusetsize: u64, mask_ptr: UserPtr<u8>) -
         .map(|c| u64::from_ne_bytes(*c))
         .collect();
     let mask = crate::util::cpumask::CpuSet::from_words(&words);
+
+    // Linux sched_setaffinity -> find_process_by_pid(pid): negative pid is ESRCH
+    if pid < 0 {
+        return Err(KernelError::NoProcess);
+    }
 
     let t = sched_target(pid)?;
 
@@ -550,6 +550,28 @@ pub fn sys_sched_setaffinity(pid: i64, cpusetsize: u64, mask_ptr: UserPtr<u8>) -
 
     // Set the CPU affinity mask
     super::percpu::set_task_cpus_allowed(&t, mask)
+}
+
+/// sys_sched_get_priority_max - return maximum RT priority for a scheduling policy
+/// (Linux kernel/sched/syscalls.c: MAX_RT_PRIO - 1 = 99 for FIFO/RR, 0 for others)
+pub fn sys_sched_get_priority_max(policy: i32) -> KernelResult<i64> {
+    use super::{SCHED_BATCH, SCHED_DEADLINE, SCHED_FIFO, SCHED_IDLE, SCHED_NORMAL, SCHED_RR};
+    match policy {
+        SCHED_FIFO | SCHED_RR => Ok(99),
+        SCHED_NORMAL | SCHED_BATCH | SCHED_IDLE | SCHED_DEADLINE => Ok(0),
+        _ => Err(KernelError::InvalidArgument),
+    }
+}
+
+/// sys_sched_get_priority_min - return minimum RT priority for a scheduling policy
+/// (Linux kernel/sched/syscalls.c: 1 for FIFO/RR, 0 for others)
+pub fn sys_sched_get_priority_min(policy: i32) -> KernelResult<i64> {
+    use super::{SCHED_BATCH, SCHED_DEADLINE, SCHED_FIFO, SCHED_IDLE, SCHED_NORMAL, SCHED_RR};
+    match policy {
+        SCHED_FIFO | SCHED_RR => Ok(1),
+        SCHED_NORMAL | SCHED_BATCH | SCHED_IDLE | SCHED_DEADLINE => Ok(0),
+        _ => Err(KernelError::InvalidArgument),
+    }
 }
 
 /// sys_sched_rr_get_interval - get round-robin time quantum

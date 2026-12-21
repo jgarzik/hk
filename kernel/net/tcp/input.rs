@@ -17,8 +17,9 @@
 
 use super::ack::SegLen;
 use super::cb::{
-    Ins, MemKind, OOW_RATELIMIT, Out, PAWS_WRAP, RCV_SHUTDOWN, Seg, SegIn, TS_LEN, TcpCb, TcpState,
-    Tmr, after, before, between, flags, skb_mstamp_us, wake,
+    Ins, MemKind, OOW_RATELIMIT, Out, PAWS_WRAP, RCV_SHUTDOWN, Seg, SegIn, TCP_URG_NOTYET,
+    TCP_URG_READ, TCP_URG_VALID, TS_LEN, TcpCb, TcpState, Tmr, after, before, between, flags,
+    skb_mstamp_us, wake,
 };
 use super::cong::AckSample;
 use super::mem;
@@ -246,6 +247,9 @@ impl TcpCb {
 
     /// The handshake completed with `s`
     fn established(&mut self, s: &SegIn, now: u64, out: &mut Out) {
+        if after(self.snd_una, self.snd_up) {
+            self.snd_up = self.snd_una;
+        }
         self.set_state(TcpState::Established);
         // The handshake's timeouts are over (Linux tcp_finish_connect,
         // tcp_rcv_state_process SYN_RECV: icsk_retransmits = 0)
@@ -397,11 +401,14 @@ impl TcpCb {
         self.pred_flags = ((self.tcp_header_len() / 4) << 28) | (u32::from(flags::ACK) << 16) | wnd;
     }
 
-    /// Linux tcp_fast_path_check: back on with nothing out of order, an
-    /// open window and sk_rmem_alloc below sk_rcvbuf (hk has no urgent
-    /// data)
+    /// Linux tcp_fast_path_check: back on with nothing out of order, no
+    /// urgent data, an open window and sk_rmem_alloc below sk_rcvbuf
     fn fast_path_check(&mut self) {
-        if self.ooo_empty() && self.rcv_wnd() != 0 && self.rmem_alloc() < self.rcvbuf as usize {
+        if self.ooo_empty()
+            && self.urg_data == 0
+            && self.rcv_wnd() != 0
+            && self.rmem_alloc() < self.rcvbuf as usize
+        {
             self.fast_path_on(self.snd_wnd >> self.snd_wscale);
         }
     }
@@ -650,6 +657,9 @@ impl TcpCb {
                     return;
                 }
                 self.snd_una = self.iss.wrapping_add(1);
+                if after(self.snd_una, self.snd_up) {
+                    self.snd_up = self.snd_una;
+                }
                 self.syn_unacked = false;
             }
             if !self.rcv_ack(s, now, flag::SLOWPATH, out) {
@@ -665,8 +675,48 @@ impl TcpCb {
         if self.state == TcpState::Established && !out.established {
             self.rcv_rtt_measure_ts(s.seq_len());
         }
+        self.rcv_urg(s, &skb, out);
         self.rcv_text(s, skb, now, out);
         self.output(now, out);
+    }
+
+    /// Linux tcp_check_urg + tcp_urg: record an incoming urgent pointer and
+    /// extract the urgent byte once the segment containing it arrives.
+    fn rcv_urg(&mut self, s: &SegIn, skb: &SkBuff, out: &mut Out) {
+        if s.has(flags::URG) {
+            // BSD urgent pointer (Linux default tcp_stdurg == 0): points 1 past urgent byte
+            let ptr = u32::from(s.urg_ptr).saturating_sub(1).wrapping_add(s.seq);
+            // Linux tcp_check_urg: ignore stale/retransmitted URG pointing before
+            // copied_seq or rcv_nxt, or behind an already-known urgent sequence.
+            if !before(ptr, self.copied_seq)
+                && !before(ptr, self.rcv_nxt)
+                && (self.urg_data == 0 || after(ptr, self.urg_seq))
+            {
+                self.urg_seq = ptr;
+                self.urg_data = TCP_URG_NOTYET;
+                self.pred_flags = 0;
+                out.wake |= wake::PRI;
+            }
+        }
+        if self.urg_data == TCP_URG_NOTYET && !s.has(flags::SYN) {
+            let off = self.urg_seq.wrapping_sub(s.seq) as usize;
+            if off < skb.len() {
+                if let Some(&b) = skb
+                    .view()
+                    .skip(off)
+                    .first(1)
+                    .pieces()
+                    .next()
+                    .and_then(|p| p.first())
+                {
+                    self.urg_data = TCP_URG_VALID | u16::from(b);
+                    // Linux tcp_urg: data_ready only (SIGURG was already sent in check_urg).
+                    out.wake |= wake::DATA;
+                } else {
+                    self.urg_data = TCP_URG_READ;
+                }
+            }
+        }
     }
 
     /// Linux tcp_reset_check: a RST at RCV.NXT - 1 after a FIN (macOS
@@ -899,6 +949,9 @@ impl TcpCb {
         if acked != 0 {
             self.stats.bytes_acked += u64::from(acked);
             self.snd_una = ack;
+            if after(self.snd_una, self.snd_up) {
+                self.snd_up = self.snd_una;
+            }
             if self.syn_unacked {
                 // Linux tcp_clean_rtx_queue: the SYN skb, FLAG_SYN_ACKED
                 self.syn_unacked = false;

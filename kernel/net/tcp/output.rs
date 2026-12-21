@@ -144,6 +144,11 @@ impl TcpCb {
     /// millisecond of the rate cwnd allows, and more the closer the peer
     /// is (tcp_tso_autosize), within the route's limits
     fn tso_autosize(&self, mss: u32) -> u32 {
+        // Linux tcp_write_xmit: disable GSO/TSO in urgent mode so each
+        // segment carries an exact urg_ptr.
+        if self.snd_una != self.snd_up {
+            return 1;
+        }
         let max = u64::from(self.gso.size);
         let mut bytes = self.pacing_rate >> PACING_SHIFT;
         let r = self.min_rtt() >> TSO_RTT_LOG;
@@ -395,6 +400,17 @@ impl TcpCb {
             self.stats.data_segs_out = self.stats.data_segs_out.wrapping_add(segs);
             self.stats.bytes_sent += u64::from(len);
         }
+        let (fl, urg_ptr) = if self.snd_una != self.snd_up && before(seq, self.snd_up) {
+            if before(self.snd_up, seq.wrapping_add(0x10000)) {
+                (fl | flags::URG, self.snd_up.wrapping_sub(seq) as u16)
+            } else if after(seq.wrapping_add(0xFFFF), self.snd_nxt) {
+                (fl | flags::URG, 0xFFFF)
+            } else {
+                (fl, 0)
+            }
+        } else {
+            (fl, 0)
+        };
         let mut h = Seg {
             seq,
             ack: if fl & flags::ACK != 0 {
@@ -404,6 +420,7 @@ impl TcpCb {
             },
             flags: fl,
             wnd,
+            urg_ptr,
             ts,
             sack,
             ..Default::default()
@@ -598,9 +615,9 @@ impl TcpCb {
     }
 
     /// Hold a partial segment (Linux tcp_nagle_check with Minshall's
-    /// rule; cork and MSG_MORE hold all partial segments)
+    /// rule; cork and MSG_MORE hold all partial segments, urgent mode bypasses)
     fn nagle_hold(&self, push: Push) -> bool {
-        if push.one() || push == Push::NagleOff {
+        if push.one() || push == Push::NagleOff || self.snd_una != self.snd_up {
             return false;
         }
         if self.opts.cork || push == Push::More {
@@ -1124,6 +1141,7 @@ impl TcpCb {
         now: u64,
         out: &mut Out,
     ) -> Result<u32, TxErr> {
+        let segs = if self.snd_una != self.snd_up { 1 } else { segs };
         let r = self.retransmit_raw(seq, segs, out);
         let at = r.unwrap_or(seq);
         let sent = r.is_ok();
@@ -1310,7 +1328,8 @@ fn put_hdr(h: &Seg, b: &mut [u8; HLEN_MAX]) -> usize {
     b[8..12].copy_from_slice(&h.ack.to_be_bytes());
     b[12..14].copy_from_slice(&[0, h.flags]);
     b[14..16].copy_from_slice(&h.wnd.to_be_bytes());
-    b[16..20].fill(0);
+    b[16..18].fill(0);
+    b[18..20].copy_from_slice(&h.urg_ptr.to_be_bytes());
     let mut n = HLEN;
     if let Some(m) = h.mss {
         b[n..n + 2].copy_from_slice(&[OPT_MSS, 4]);
@@ -1439,6 +1458,45 @@ pub fn build(h: &Seg, t: &Tuple, gfp: Gfp) -> Option<Box<SkBuff>> {
     skb.checksum_help().then_some(skb)
 }
 
+/// Complete an IPv6 TCP segment header (ports and IPv6 pseudo-header checksum).
+pub fn finish_hdr6(
+    skb: &mut SkBuff,
+    laddr: crate::net::Ipv6Addr,
+    lport: u16,
+    raddr: crate::net::Ipv6Addr,
+    rport: u16,
+) -> Option<()> {
+    let len = skb.len();
+    let d = skb.head_mut()?;
+    if d.len() < HLEN {
+        return None;
+    }
+    d[0..2].copy_from_slice(&lport.to_be_bytes());
+    d[2..4].copy_from_slice(&rport.to_be_bytes());
+    d[16..18].fill(0);
+    let init = crate::net::ipv6::pseudo_header_checksum(laddr, raddr, IPPROTO_TCP, len as u32);
+    let ck = finish(init, csum_view(skb.view()));
+    if let Some(h) = skb.head_mut() {
+        h[16..18].copy_from_slice(&ck.to_be_bytes());
+    }
+    Some(())
+}
+
+/// Build a standalone IPv6 TCP control segment (RST, SYN-ACK) with full checksum.
+pub fn build6(
+    h: &Seg,
+    laddr: crate::net::Ipv6Addr,
+    lport: u16,
+    raddr: crate::net::Ipv6Addr,
+    rport: u16,
+    gfp: Gfp,
+) -> Option<Box<SkBuff>> {
+    let mut skb = SkBuff::alloc_tx(0, gfp)?;
+    put_seg(&mut skb, h)?;
+    finish_hdr6(&mut skb, laddr, lport, raddr, rport)?;
+    Some(skb)
+}
+
 /// Parse a received segment, its whole header in the linear part
 pub fn parse_skb(skb: &SkBuff) -> Option<(Seg, usize)> {
     let (mut s, doff) = parse(skb.head())?;
@@ -1464,6 +1522,7 @@ pub fn parse(b: &[u8]) -> Option<(Seg, usize)> {
         ack: be32(8),
         flags: b[13] & 0x3f,
         wnd: be16(14),
+        urg_ptr: be16(18),
         sport: be16(0),
         dport: be16(2),
         ..Default::default()

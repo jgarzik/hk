@@ -359,11 +359,11 @@ pub fn sock_create(
 
 type CreateFn = fn(i32, i32) -> Result<Arc<dyn ProtoOps>, KernelError>;
 
-/// Registered families (AF_INET6 joins with IPv6; until then socket()
-/// is EAFNOSUPPORT for it)
+/// Registered address families
 static FAMILIES: &[(u16, CreateFn)] = &[
     (AF_UNIX, crate::net::unix::create),
     (AF_INET, crate::net::af_inet::create),
+    (AF_INET6, crate::net::af_inet6::create),
     (AF_NETLINK, crate::net::netlink::create),
     (AF_PACKET, crate::net::packet::create),
 ];

@@ -14,7 +14,8 @@ use crate::net::NetNamespace;
 use crate::net::arp::arp_tbl;
 use crate::net::device::NetDevice;
 use crate::net::inet::fib::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RouteType};
-use crate::net::neigh::{Key, NeighInfo, Neighbour, ntf, nud, upd};
+use crate::net::ndisc::nd_tbl;
+use crate::net::neigh::{Key, NeighInfo, NeighTable, Neighbour, ntf, nud, upd};
 use crate::net::netlink::attr::{Attrs, NlBuf, align, attr_size, msg_size, nlmsg_new};
 use crate::net::netlink::policy::{Attr, DEPRECATED_STRICT, Kind, LIBERAL, Policy, table, with};
 use crate::net::netlink::{
@@ -30,6 +31,7 @@ pub const RTM_DELNEIGH: u16 = 29;
 pub const RTNLGRP_NEIGH: u32 = 3;
 
 const AF_INET: u8 = 2;
+const AF_INET6: u8 = 10;
 
 // NDA_*
 const NDA_DST: u16 = 1;
@@ -86,8 +88,10 @@ pub const NDMSG_LEN: usize = 12;
 const MAX_ADDR_LEN: usize = 32;
 /// Ethernet address length (hk neighbours are on Ethernet-like links)
 const ETH_ALEN: usize = 6;
-/// The ARP table's key length
-const KEY_LEN: usize = 4;
+/// The ARP / NDP table key length for `family`.
+fn key_len_for(family: u8) -> usize {
+    if family == AF_INET6 { 16 } else { 4 }
+}
 
 /// An RTM_*NEIGH message (Linux neigh_nlmsg_size: DST, LLADDR,
 /// CACHEINFO, PROBES, FLAGS_EXT, PROTOCOL)
@@ -100,10 +104,19 @@ const NEIGH_NLMSG_SIZE: usize = msg_size(
         + attr_size(1),
 );
 
+/// Neighbour table for `family` (Linux `neigh_find_table`).
+fn tbl_for(family: u8) -> Result<&'static NeighTable, KernelError> {
+    match family {
+        AF_INET => Ok(arp_tbl()),
+        AF_INET6 => Ok(nd_tbl()),
+        _ => Err(KernelError::AddressFamilyNotSupported),
+    }
+}
+
 /// struct ndmsg bytes
-fn ndmsg_hdr(ifindex: u32, state: u16, flags: u8, ty: u8) -> [u8; NDMSG_LEN] {
+fn ndmsg_hdr(family: u8, ifindex: u32, state: u16, flags: u8, ty: u8) -> [u8; NDMSG_LEN] {
     let mut h = [0u8; NDMSG_LEN];
-    h[0] = AF_INET;
+    h[0] = family;
     h[4..8].copy_from_slice(&ifindex.to_ne_bytes());
     h[8..10].copy_from_slice(&state.to_ne_bytes());
     h[10] = flags;
@@ -122,6 +135,7 @@ pub fn fill_neigh(
     pid: u32,
 ) -> Result<(), KernelError> {
     let h = ndmsg_hdr(
+        e.family,
         e.ifindex,
         u16::from(e.state),
         (e.flags & NTF_OLD_MASK) as u8,
@@ -142,7 +156,7 @@ pub fn fill_neigh(
 
 /// A neighbour's attributes (__neigh_fill_info's nla_puts)
 fn neigh_attrs(nb: &mut NlBuf<'_>, e: &NeighInfo) -> Result<(), KernelError> {
-    nb.put(NDA_DST, &e.key[..KEY_LEN])?;
+    nb.put(NDA_DST, &e.key[..key_len_for(e.family)])?;
     if e.state & nud::VALID != 0 {
         nb.put(NDA_LLADDR, &e.ha)?;
     }
@@ -168,6 +182,7 @@ fn neigh_attrs(nb: &mut NlBuf<'_>, e: &NeighInfo) -> Result<(), KernelError> {
 /// NTF_PROXY, NUD_NONE
 pub fn fill_pneigh(
     nb: &mut NlBuf<'_>,
+    family: u8,
     pn: &PneighEntry,
     ty: u16,
     flags: u16,
@@ -176,6 +191,7 @@ pub fn fill_pneigh(
 ) -> Result<(), KernelError> {
     let f = pn.flags();
     let h = ndmsg_hdr(
+        family,
         pn.ifindex(),
         0,
         (f & NTF_OLD_MASK) as u8 | NTF_PROXY as u8,
@@ -183,7 +199,7 @@ pub fn fill_pneigh(
     );
     let m = nb.msg_put(ty, flags, seq, pid, &h)?;
     let r = (|| {
-        nb.put(NDA_DST, &pn.key[..KEY_LEN])?;
+        nb.put(NDA_DST, &pn.key[..key_len_for(family)])?;
         if pn.protocol() != 0 {
             nb.put(NDA_PROTOCOL, &[pn.protocol()])?;
         }
@@ -260,17 +276,16 @@ fn nd_req<'a>(p: &'a [u8], attrs: Attrs<'a>) -> NdReq<'a> {
 }
 
 /// The key of NDA_DST `dst`, after the family check (Linux
-/// neigh_find_table: only ARP here)
+/// neigh_find_table: ARP and NDP)
 fn key_of(family: u8, dst: &[u8], ext: &ExtAck, msg: &'static str) -> Result<Key, KernelError> {
-    if family != AF_INET {
-        return Err(KernelError::AddressFamilyNotSupported);
-    }
-    if dst.len() < KEY_LEN {
+    let _ = tbl_for(family)?;
+    let klen = key_len_for(family);
+    if dst.len() < klen {
         ext.msg(msg);
         return Err(KernelError::InvalidArgument);
     }
     let mut k = [0u8; 16];
-    k[..KEY_LEN].copy_from_slice(&dst[..KEY_LEN]);
+    k[..klen].copy_from_slice(&dst[..klen]);
     Ok(k)
 }
 
@@ -321,6 +336,7 @@ pub fn newneigh(sk: &NlSock, nlflags: u16, p: &[u8], ext: &ExtAck) -> Result<(),
         return Err(KernelError::InvalidArgument);
     }
     let key = key_of(r.family, dst, ext, "Invalid network address")?;
+    let tbl = tbl_for(r.family)?;
     // ndm_state is a u16 on the wire holding a u8 NUD_* state bitmask.
     let state = r.state as u8;
     if ndm_flags & NTF_PROXY != 0 {
@@ -329,7 +345,7 @@ pub fn newneigh(sk: &NlSock, nlflags: u16, p: &[u8], ext: &ExtAck) -> Result<(),
             return Err(KernelError::InvalidArgument);
         }
         let perm = state & nud::PERMANENT != 0;
-        return arp_tbl()
+        return tbl
             .phash
             .create(net, &key, dev.as_ref(), ndm_flags, protocol, perm);
     }
@@ -343,7 +359,6 @@ pub fn newneigh(sk: &NlSock, nlflags: u16, p: &[u8], ext: &ExtAck) -> Result<(),
         None => None,
         Some(l) => Some(lladdr_of(l).ok_or(KernelError::InvalidArgument)?),
     };
-    let tbl = arp_tbl();
     let mut flags = upd::ADMIN | upd::OVERRIDE | upd::OVERRIDE_ISROUTER;
     let n = match tbl.lookup(&dev, &key) {
         None if nlflags & NLM_F_CREATE == 0 => return Err(KernelError::NotFound),
@@ -417,7 +432,7 @@ pub fn delneigh(sk: &NlSock, p: &[u8], ext: &ExtAck) -> Result<(), KernelError> 
     let net = sk.net();
     let dev = nd_dev(net, r.ifindex)?;
     let key = key_of(r.family, dst, ext, "Invalid network address")?;
-    let tbl = arp_tbl();
+    let tbl = tbl_for(r.family)?;
     if u32::from(r.flags) & NTF_PROXY != 0 {
         return tbl.phash.delete(net, &key, dev.as_deref());
     }
@@ -478,12 +493,15 @@ pub fn getneigh(
     let r = ndmsg(p, DEPRECATED_STRICT, ext)?;
     valid_get_req(&r, ext)?;
     let mut v = nlmsg_new(NEIGH_NLMSG_SIZE)?;
-    if r.family != AF_INET {
-        ext.msg("Unsupported family in header for neighbor get request");
-        return Err(KernelError::AddressFamilyNotSupported);
-    }
+    let tbl = match tbl_for(r.family) {
+        Ok(t) => t,
+        Err(e) => {
+            ext.msg("Unsupported family in header for neighbor get request");
+            return Err(e);
+        }
+    };
     let dst = r.attrs.get(NDA_DST).unwrap_or_default();
-    if dst.len() != KEY_LEN {
+    if dst.len() != key_len_for(r.family) {
         ext.msg("Invalid network address in neighbor get request");
         return Err(KernelError::InvalidArgument);
     }
@@ -495,15 +513,15 @@ pub fn getneigh(
     let pid = sk.portid();
     if u32::from(r.flags) & NTF_PROXY != 0 {
         let g = crate::sync::rcu::read_lock();
-        let Some(pn) = arp_tbl().phash.get(&g, net, &key, dev.as_deref()) else {
+        let Some(pn) = tbl.phash.get(&g, net, &key, dev.as_deref()) else {
             ext.msg("Proxy neighbour entry not found");
             return Err(KernelError::NotFound);
         };
-        fill_pneigh(&mut nb, pn, RTM_NEWNEIGH, 0, seq, pid)?;
+        fill_pneigh(&mut nb, r.family, pn, RTM_NEWNEIGH, 0, seq, pid)?;
     } else {
         // valid_get_req required a device
         let dev = dev.ok_or(KernelError::InvalidArgument)?;
-        let Some(e) = arp_tbl().info(&dev, &key) else {
+        let Some(e) = tbl.info(&dev, &key) else {
             ext.msg("Neighbour entry not found");
             return Err(KernelError::NotFound);
         };
@@ -592,8 +610,7 @@ pub fn dump_req(p: &[u8], strict: bool, ext: &ExtAck) -> Result<NeighFilter, Ker
     Ok(f)
 }
 
-/// `net`'s neighbours a dump with `f` lists, and their buckets, under `g`
-/// (Linux neigh_dump_table)
+/// `net`'s IPv4 ARP neighbours a dump with `f` lists, under `g`.
 pub fn dump_neighs<'a>(
     g: &'a crate::sync::rcu::RcuReadGuard,
     net: &'a NetNamespace,
@@ -604,14 +621,36 @@ pub fn dump_neighs<'a>(
         .filter(move |(_, n)| n.dev.net_is(net) && !f.filtered(Some(&n.dev)))
 }
 
-/// `net`'s proxy entries a dump with `f` lists, and their chains, under `g`
-/// (Linux pneigh_dump_table)
+/// `net`'s IPv6 NDP neighbours a dump with `f` lists, under `g`.
+pub fn dump_neighs6<'a>(
+    g: &'a crate::sync::rcu::RcuReadGuard,
+    net: &'a NetNamespace,
+    f: NeighFilter,
+) -> impl Iterator<Item = (u32, &'a Neighbour)> + 'a {
+    nd_tbl()
+        .iter_buckets(g)
+        .filter(move |(_, n)| n.dev.net_is(net) && !f.filtered(Some(&n.dev)))
+}
+
+/// `net`'s IPv4 proxy entries a dump with `f` lists, under `g`.
 pub fn dump_pneighs<'a>(
     g: &'a crate::sync::rcu::RcuReadGuard,
     net: &'a NetNamespace,
     f: NeighFilter,
 ) -> impl Iterator<Item = (u32, &'a PneighEntry)> + 'a {
     arp_tbl()
+        .phash
+        .iter(g, net)
+        .filter(move |(_, n)| !f.filtered(n.dev.as_deref()))
+}
+
+/// `net`'s IPv6 proxy entries a dump with `f` lists, under `g`.
+pub fn dump_pneighs6<'a>(
+    g: &'a crate::sync::rcu::RcuReadGuard,
+    net: &'a NetNamespace,
+    f: NeighFilter,
+) -> impl Iterator<Item = (u32, &'a PneighEntry)> + 'a {
+    nd_tbl()
         .phash
         .iter(g, net)
         .filter(move |(_, n)| !f.filtered(n.dev.as_deref()))

@@ -4,6 +4,7 @@ pub(crate) mod bench;
 mod bpf;
 pub(crate) mod device;
 pub(crate) mod ipv4;
+mod ipv6;
 pub(crate) mod net_stress;
 pub(crate) mod netlink;
 pub(crate) mod nl;
@@ -25,6 +26,7 @@ pub fn run_tests() {
     device::run_tests();
     routing::neighbors();
     ipv4::run_tests();
+    ipv6::run_tests();
     packet::run_tests();
     tcp::run_tests();
     net_stress::run_tests();

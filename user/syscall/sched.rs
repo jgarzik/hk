@@ -81,6 +81,18 @@ pub fn sys_sched_rr_get_interval(pid: i64, tp: &mut Timespec) -> i64 {
 }
 
 #[inline(always)]
+pub fn sys_sched_get_priority_max(policy: i32) -> i64 {
+    // SAFETY: takes numbers only
+    unsafe { syscall!(SYS_SCHED_GET_PRIORITY_MAX, policy) }
+}
+
+#[inline(always)]
+pub fn sys_sched_get_priority_min(policy: i32) -> i64 {
+    // SAFETY: takes numbers only
+    unsafe { syscall!(SYS_SCHED_GET_PRIORITY_MIN, policy) }
+}
+
+#[inline(always)]
 pub fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> i64 {
     // SAFETY: takes numbers only
     unsafe { syscall!(SYS_IOPRIO_SET, which, who, ioprio) }

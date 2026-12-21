@@ -465,6 +465,15 @@ impl<'a> Attrs<'a> {
             .map(|p| crate::net::Ipv4Addr::from_be_bytes([p[0], p[1], p[2], p[3]])))
     }
 
+    /// IPv6 address attribute (16 network-order bytes)
+    pub fn in6_addr(&self, ty: u16) -> Result<Option<crate::net::Ipv6Addr>, KernelError> {
+        Ok(self.min(ty, 16)?.map(|p| {
+            let mut b = [0u8; 16];
+            b.copy_from_slice(&p[..16]);
+            crate::net::Ipv6Addr::from_bytes(b)
+        }))
+    }
+
     /// String attribute up to the first NUL (NLA_STRING with a length
     /// limit: ERANGE if `max` bytes or longer; EINVAL if not UTF-8)
     pub fn str(&self, ty: u16, max: usize) -> Result<Option<&'a str>, KernelError> {

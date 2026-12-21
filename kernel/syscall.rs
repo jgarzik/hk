@@ -219,6 +219,8 @@ pub enum Sys {
     SchedGetaffinity,
     SchedGetparam,
     SchedGetscheduler,
+    SchedGetPriorityMax,
+    SchedGetPriorityMin,
     SchedRrGetInterval,
     SchedSetaffinity,
     SchedSetparam,
@@ -1091,7 +1093,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         .ret() as u64,
         Sys::SchedGetaffinity => crate::task::syscall::sys_sched_getaffinity(
             i64::from(a[0] as i32),
-            a[1],
+            u64::from(a[1] as u32),
             UserPtr::new(a[2]),
         )
         .ret() as u64,
@@ -1102,6 +1104,12 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         Sys::SchedGetscheduler => {
             crate::task::syscall::sys_sched_getscheduler(i64::from(a[0] as i32)).ret() as u64
         }
+        Sys::SchedGetPriorityMax => {
+            crate::task::syscall::sys_sched_get_priority_max(a[0] as i32).ret() as u64
+        }
+        Sys::SchedGetPriorityMin => {
+            crate::task::syscall::sys_sched_get_priority_min(a[0] as i32).ret() as u64
+        }
         Sys::SchedRrGetInterval => crate::task::syscall::sys_sched_rr_get_interval(
             i64::from(a[0] as i32),
             UserPtr::new(a[1]),
@@ -1109,7 +1117,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         .ret() as u64,
         Sys::SchedSetaffinity => crate::task::syscall::sys_sched_setaffinity(
             i64::from(a[0] as i32),
-            a[1],
+            u64::from(a[1] as u32),
             UserPtr::new(a[2]),
         )
         .ret() as u64,

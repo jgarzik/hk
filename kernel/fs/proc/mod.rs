@@ -225,10 +225,12 @@ pub enum ProcfsInodeData {
     },
     /// File with content generator
     File { generator: ContentGenerator },
-    /// Per-PID root directory (/proc/<pid>)
+    /// Per-PID root directory (/proc/<pid>) or thread directory (/proc/<pid>/task/<tid>)
     ///
-    /// Children are generated dynamically based on PID.
-    PidDirectory { pid: ProcPid },
+    /// Children are generated dynamically based on PID. `tid_dir` is true for
+    /// `/proc/<pid>/task/<tid>` (Linux `proc_tid_base_operations`, rejected by
+    /// `pidfd_send_signal` with `-EBADF`).
+    PidDirectory { pid: ProcPid, tid_dir: bool },
     /// Per-PID namespace directory (/proc/<pid>/ns)
     ///
     /// Contains namespace files for setns(2).
@@ -314,9 +316,17 @@ impl ProcfsInodeData {
         }
     }
 
-    /// Create per-PID directory data
+    /// Create per-PID directory data (`/proc/<pid>`)
     pub fn new_pid_dir(pid: ProcPid) -> Self {
-        Self::PidDirectory { pid }
+        Self::PidDirectory {
+            pid,
+            tid_dir: false,
+        }
+    }
+
+    /// Create per-TID directory data (`/proc/<pid>/task/<tid>`)
+    pub fn new_tid_dir(pid: ProcPid) -> Self {
+        Self::PidDirectory { pid, tid_dir: true }
     }
 
     /// Create per-PID namespace directory data
@@ -365,7 +375,7 @@ impl ProcfsInodeData {
     /// Get PID for per-PID entries
     pub fn pid(&self) -> Option<ProcPid> {
         match self {
-            Self::PidDirectory { pid }
+            Self::PidDirectory { pid, .. }
             | Self::PidNsDirectory { pid }
             | Self::NamespaceFile { pid, .. }
             | Self::PidFdDirectory { pid }
@@ -781,7 +791,7 @@ enum Perm {
 /// Which of [`Perm`] `inode` has, and its process
 fn pid_perm(inode: &Inode) -> Option<(Perm, ProcPid)> {
     with_data(inode, |d| match d {
-        ProcfsInodeData::PidDirectory { pid } => Some((Perm::PidDir, pid.clone())),
+        ProcfsInodeData::PidDirectory { pid, .. } => Some((Perm::PidDir, pid.clone())),
         ProcfsInodeData::PidFdDirectory { pid } => Some((Perm::FdDir, pid.clone())),
         ProcfsInodeData::PidFdinfoDirectory { pid } | ProcfsInodeData::FdinfoFile { pid, .. } => {
             Some((Perm::Fdinfo, pid.clone()))
@@ -891,7 +901,7 @@ fn proc_lookup(dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError> {
                 children.get(name).cloned(),
                 children.contains_key("version"),
             ),
-            ProcfsInodeData::PidDirectory { pid } => Dir::Pid(pid.clone()),
+            ProcfsInodeData::PidDirectory { pid, .. } => Dir::Pid(pid.clone()),
             ProcfsInodeData::PidNsDirectory { pid } => Dir::Ns(pid.clone()),
             ProcfsInodeData::PidFdDirectory { pid } => Dir::Fd(pid.clone()),
             ProcfsInodeData::PidTaskDirectory { pid } => Dir::Task(pid.clone()),
@@ -966,7 +976,7 @@ fn proc_lookup(dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError> {
             create_dir_inode(
                 dir,
                 pid_ino(thread.tid(), 0),
-                ProcfsInodeData::new_pid_dir(tp),
+                ProcfsInodeData::new_tid_dir(tp),
             )
         }
         Dir::Fdinfo(p) => lookup_pid_fdinfo_entry(dir, &p, name),
@@ -1028,10 +1038,25 @@ impl SuperOps for ProcfsSuperOps {
 /// The process of a /proc/<pid> or /proc/<pid>/task/<tid> directory
 fn pid_dir_pid(inode: &Inode) -> Option<TaskRef> {
     let pid = with_data(inode, |d| match d {
-        ProcfsInodeData::PidDirectory { pid } => Some(pid.clone()),
+        ProcfsInodeData::PidDirectory { pid, .. } => Some(pid.clone()),
         _ => None,
     })??;
     pid.task()
+}
+
+/// The `struct pid` of a `/proc/<pid>` directory fd (Linux
+/// `fs/proc/base.c:tgid_pidfd_to_pid`), for `pidfd_send_signal`.
+/// Rejects `/proc/<pid>/task/<tid>` (`tid_dir == true`), matching Linux's
+/// `file->f_op != &proc_tgid_base_operations` check.
+pub fn tgid_pidfd_to_pid(file: &File) -> Option<Arc<crate::task::pid::Pid>> {
+    let inode = file.get_inode()?;
+    with_data(&inode, |d| match d {
+        ProcfsInodeData::PidDirectory {
+            pid,
+            tid_dir: false,
+        } => Some(pid.0.clone()),
+        _ => None,
+    })?
 }
 
 /// `data` from offset `pos` on into `to`

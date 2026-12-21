@@ -76,11 +76,21 @@ pub struct NetNamespace {
     /// net->ipv4.dev_addr_genid): a lock-free counter
     pub dev_addr_genid: AtomicU32,
 
+    /// Counts the changes of the devices' IPv6 addresses (Linux
+    /// net->ipv6.dev_addr_genid): a lock-free counter
+    pub dev6_addr_genid: AtomicU32,
+
     /// Next interface index (Linux dev_new_index; lo gets 1)
     next_ifindex: AtomicU32,
 
     /// IPv4 routing tables
     pub fib: Fib,
+
+    /// IPv6 routing tables and policy routing rules
+    pub fib6: crate::net::inet6::fib::Fib6,
+
+    /// IPv6 PMTU exception table
+    pub pmtu6: crate::net::inet6::route::Pmtu6Table,
 
     /// Nexthop objects (`RTM_*NEXTHOP`, `RTA_NH_ID`)
     pub nexthops: crate::net::inet::nexthop::NhTable,
@@ -108,6 +118,11 @@ pub struct NetNamespace {
     pub devconf_all: crate::net::inet::devconf::DevConf,
     pub devconf_dflt: crate::net::inet::devconf::DevConf,
 
+    /// IPv6 device configuration: "all" and "default" (Linux
+    /// net->ipv6.devconf_all / devconf_dflt)
+    pub devconf6_all: crate::net::inet6::devconf::DevConf6,
+    pub devconf6_dflt: crate::net::inet6::devconf::DevConf6,
+
     /// Its sysctl registration, held by its /proc/sys/net inodes
     /// (Linux net->sysctls' headers)
     pub sysctls: Arc<crate::net::sysctl::SysctlSet>,
@@ -115,11 +130,17 @@ pub struct NetNamespace {
     /// IPv4 reassembly queues
     pub frags: crate::net::inet::frag::FragTable,
 
+    /// IPv6 reassembly queues
+    pub frags6: crate::net::inet6::frag::Frag6Table,
+
     /// Remote addresses' long-lived state (Linux net->ipv4.peers)
     pub peers: crate::net::inet::peer::InetPeerBase,
 
     /// ICMP rate-limit state
     pub icmp: crate::net::icmp::IcmpRate,
+
+    /// ICMPv6 rate-limit state
+    pub icmp6: crate::net::icmpv6::Icmpv6Rate,
 
     /// Ping sockets by echo identifier
     pub ping: crate::net::ping::PingNet,
@@ -221,6 +242,10 @@ impl NetNamespace {
             .copy_from(&crate::net::INIT_NET_NS.devconf_all);
         ns.devconf_dflt
             .copy_from(&crate::net::INIT_NET_NS.devconf_dflt);
+        ns.devconf6_all
+            .copy_from(&crate::net::INIT_NET_NS.devconf6_all);
+        ns.devconf6_dflt
+            .copy_from(&crate::net::INIT_NET_NS.devconf6_dflt);
         // ... and its tcp_rmem / tcp_wmem
         let init = &crate::net::INIT_NET_NS.sysctl;
         for (d, s) in [
@@ -254,6 +279,7 @@ impl NetNamespace {
         user_ns: Arc<super::UserNamespace>,
     ) -> Result<Arc<Self>, KernelError> {
         let fib = Fib::new()?;
+        let fib6 = crate::net::inet6::fib::Fib6::new()?;
         let sysctls = try_arc(Default::default())?;
         let mib = crate::net::mib::NetMib::new()?;
         let tcp_net = try_arc(Default::default())?;
@@ -274,8 +300,11 @@ impl NetNamespace {
             devices: RcuList::new(),
             dev_base_seq: AtomicU32::new(1),
             dev_addr_genid: AtomicU32::new(0),
+            dev6_addr_genid: AtomicU32::new(0),
             next_ifindex: AtomicU32::new(1),
             fib,
+            fib6,
+            pmtu6: Default::default(),
             nexthops: crate::net::inet::nexthop::NhTable::new(),
             fnhe_genid: AtomicU32::new(0),
             nl: Default::default(),
@@ -284,10 +313,14 @@ impl NetNamespace {
             sysctl: Default::default(),
             devconf_all: crate::net::inet::devconf::DevConf::all(),
             devconf_dflt: crate::net::inet::devconf::DevConf::dflt(),
+            devconf6_all: crate::net::inet6::devconf::DevConf6::all(),
+            devconf6_dflt: crate::net::inet6::devconf::DevConf6::dflt(),
             sysctls,
             frags: Default::default(),
+            frags6: Default::default(),
             peers: Default::default(),
             icmp: Default::default(),
+            icmp6: Default::default(),
             ping: Default::default(),
             unix: Default::default(),
             packet: Default::default(),
@@ -440,13 +473,15 @@ impl NetNamespace {
         };
         dev.set_net(self, idx);
         dev.set_registered(&dev);
-        // Linux inetdev_init from the NETDEV_REGISTER notifier
+        // Linux inetdev_init / ipv6_add_dev from the NETDEV_REGISTER notifier
         dev.in_dev().init(self, &dev.name());
+        dev.in6_dev().init(self, dev.mtu(), &dev.name());
         crate::net::inet::netconf::notify_new(self, &dev);
         self.list_device_inner(dev.clone());
         // NETDEV_REGISTER: rules naming it take its index (Linux
         // fib_rules_event's attach_rules)
         self.fib.rules.attach(&dev);
+        self.fib6.rules.attach(&dev);
         // Linux linkwatch_init_dev: reconcile pre-registration carrier state
         dev.linkwatch_init();
         // Sleeping sysfs work

@@ -45,6 +45,152 @@ pub fn run_tests() {
     test_eth0_refused();
     test_connect_timeout();
     test_lo_route();
+    test_connect_unspec();
+    test_tcp_oob();
+}
+
+/// Connecting to 0.0.0.0:port rewrites the peer address to 127.0.0.1
+/// (Linux tcp_v4_connect: daddr = fl4->daddr) so both RST (ECONNREFUSED)
+/// and SYN-ACK (ESTABLISHED) match ehash immediately.
+fn test_connect_unspec() {
+    let mut t = T::new(b"TCP_CONNECT_UNSPEC");
+    // Unbound port -> immediate ECONNREFUSED, never hangs
+    let c = sys_socket(AF_INET, SOCK_STREAM, 0) as i32;
+    set_timeo(c, 2_000);
+    t.eq(b"refused", connect(c, [0, 0, 0, 0], 143), ECONNREFUSED);
+    close(c);
+
+    // Listening on 127.0.0.1 -> connect(0.0.0.0:p) connects and reports 127.0.0.1
+    let (l, p) = listener(4);
+    let c2 = sys_socket(AF_INET, SOCK_STREAM, 0) as i32;
+    set_timeo(c2, 2_000);
+    t.eq(b"connect 0.0.0.0", connect(c2, [0, 0, 0, 0], p), 0);
+    let s = accept(l);
+    t.ok(b"accept", s >= 0, i64::from(s));
+    let mut sa = [0u8; 16];
+    let mut len = 16u32;
+    t.eq(
+        b"getpeername",
+        hk_syscall::sys_getpeername(c2, &mut sa, &mut len),
+        0,
+    );
+    t.ok(b"peer is 127.0.0.1", sa[4..8] == LO, 0);
+    close(s);
+    close(c2);
+    close(l);
+    t.done();
+}
+
+/// TCP urgent data (MSG_OOB, SO_OOBINLINE, POLLPRI, SIOCATMARK) on IPv4 and IPv6
+fn test_tcp_oob() {
+    use hk_syscall::{AF_INET6, Out, POLLPRI, SO_OOBINLINE, SockAddrIn6, cmds, sys_ioctl};
+    cmds! {
+        unsafe Ioctl {
+            SIOCATMARK = 0x8905 => Out<i32>;
+        }
+    }
+    let atmark = |fd: i32| -> i32 {
+        let mut v = -1i32;
+        let _ = sys_ioctl(fd, SIOCATMARK, &mut v);
+        v
+    };
+
+    let mut t = T::new(b"TCP_OOB");
+    // 1. IPv4 default (SO_OOBINLINE = 0): POLLPRI, recv(MSG_OOB), stop at mark, skip OOB byte
+    let (l, p) = listener(4);
+    let c = sys_socket(AF_INET, SOCK_STREAM, 0) as i32;
+    t.eq(b"v4 connect", connect(c, LO, p), 0);
+    let s = accept(l);
+    t.ok(b"v4 accept", s >= 0, i64::from(s));
+
+    t.eq(b"send oob", send(c, b"hello!", MSG_OOB), 6);
+    let (pn, pev) = poll1(s, POLLPRI, 500);
+    t.ok(b"POLLPRI", pn == 1 && pev & POLLPRI != 0, i64::from(pev));
+    let mut ob = [0u8; 4];
+    t.eq(b"recv oob", recv(s, &mut ob, MSG_OOB), 1);
+    t.eq(b"oob byte", i64::from(ob[0]), i64::from(b'!'));
+    t.eq(b"recv oob again", recv(s, &mut ob, MSG_OOB), EINVAL);
+
+    let mut buf = [0u8; 16];
+    t.eq(b"recv pre-mark", recv(s, &mut buf, 0), 5);
+    t.ok(b"pre-mark data", &buf[..5] == b"hello", 0);
+    t.eq(b"atmark=1", i64::from(atmark(s)), 1);
+
+    t.eq(b"send post", send(c, b"world", 0), 5);
+    t.eq(b"recv post-mark", recv(s, &mut buf, 0), 5);
+    t.ok(b"post-mark skips oob", &buf[..5] == b"world", 0);
+    t.eq(b"atmark=0", i64::from(atmark(s)), 0);
+
+    // Standalone 1-byte OOB (SO_OOBINLINE = 0): poll reports POLLPRI without POLLIN,
+    // and MSG_PEEK | MSG_DONTWAIT returns EAGAIN (no livelock / no spurious EOF).
+    t.eq(b"send 1-byte oob", send(c, b"Z", MSG_OOB), 1);
+    let (pn1, pev1) = poll1(s, POLLIN | POLLPRI, 500);
+    t.ok(
+        b"standalone POLLPRI no POLLIN",
+        pn1 == 1 && pev1 & POLLPRI != 0 && pev1 & POLLIN == 0,
+        i64::from(pev1),
+    );
+    t.eq(
+        b"standalone peek EAGAIN",
+        recv(s, &mut buf, MSG_PEEK | MSG_DONTWAIT),
+        EAGAIN,
+    );
+    t.eq(b"recv 1-byte oob", recv(s, &mut ob, MSG_OOB), 1);
+    t.eq(b"1-byte oob val", i64::from(ob[0]), i64::from(b'Z'));
+    // Consume/skip the standalone OOB byte
+    t.eq(
+        b"skip standalone oob",
+        recv(s, &mut buf, MSG_DONTWAIT),
+        EAGAIN,
+    );
+
+    // 2. IPv4 SO_OOBINLINE = 1 (ftplib ABOR pattern)
+    let on = 1i32;
+    t.eq(b"set oobinline", sys_setsockopt(s, SO_OOBINLINE, &on), 0);
+    t.eq(b"send ABOR oob", send(c, b"ABOR\r\n", MSG_OOB), 6);
+    t.eq(b"recv inline 1", recv(s, &mut buf, 0), 5);
+    t.ok(b"inline part 1", &buf[..5] == b"ABOR\r", 0);
+    t.eq(b"inline atmark=1", i64::from(atmark(s)), 1);
+    t.eq(b"recv inline 2", recv(s, &mut buf, 0), 1);
+    t.eq(b"inline part 2", i64::from(buf[0]), i64::from(b'\n'));
+    t.eq(b"inline atmark=0", i64::from(atmark(s)), 0);
+    close(s);
+    close(c);
+    close(l);
+
+    // 3. IPv6 loopback MSG_OOB + SO_OOBINLINE
+    let l6 = sys_socket(AF_INET6, SOCK_STREAM, 0) as i32;
+    if l6 >= 0 {
+        let mut lo6 = [0u8; 16];
+        lo6[15] = 1;
+        let sa6 = SockAddrIn6::new(lo6, 0, 0);
+        t.eq(b"v6 bind", hk_syscall::sys_bind(l6, &sa6), 0);
+        t.eq(b"v6 listen", sys_listen(l6, 4), 0);
+        let mut bound = SockAddrIn6::new([0; 16], 0, 0);
+        let mut blen = core::mem::size_of::<SockAddrIn6>() as u32;
+        t.eq(
+            b"v6 getsockname",
+            hk_syscall::sys_getsockname(l6, &mut bound, &mut blen),
+            0,
+        );
+        let p6 = u16::from_be(bound.sin6_port);
+        let c6 = sys_socket(AF_INET6, SOCK_STREAM, 0) as i32;
+        let dst6 = SockAddrIn6::new(lo6, p6, 0);
+        t.eq(b"v6 connect", hk_syscall::sys_connect(c6, &dst6), 0);
+        let s6 = accept(l6);
+        t.ok(b"v6 accept", s6 >= 0, i64::from(s6));
+        t.eq(b"v6 oobinline", sys_setsockopt(s6, SO_OOBINLINE, &on), 0);
+        t.eq(b"v6 send oob", send(c6, b"ABOR\r\n", MSG_OOB), 6);
+        t.eq(b"v6 recv 1", recv(s6, &mut buf, 0), 5);
+        t.eq(b"v6 atmark=1", i64::from(atmark(s6)), 1);
+        t.eq(b"v6 recv 2", recv(s6, &mut buf, 0), 1);
+        t.eq(b"v6 byte", i64::from(buf[0]), i64::from(b'\n'));
+        t.eq(b"v6 atmark=0", i64::from(atmark(s6)), 0);
+        close(s6);
+        close(c6);
+        close(l6);
+    }
+    t.done();
 }
 
 /// A SYN over a unicast route out lo to an address not ours arrives

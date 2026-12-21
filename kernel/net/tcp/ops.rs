@@ -7,7 +7,7 @@ use core::any::Any;
 use core::sync::atomic::Ordering;
 
 use crate::io::poll::{
-    POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP, POLLRDNORM, POLLWRBAND, POLLWRNORM,
+    POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDHUP, POLLRDNORM, POLLWRBAND, POLLWRNORM,
 };
 use crate::net::af_inet::{self, IPPROTO_TCP as PROTO_TCP, SOL_IP};
 use crate::net::dev;
@@ -20,8 +20,8 @@ use crate::net::msg::{
 use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock};
 use crate::net::sock_reuseport;
 use crate::net::socket::{
-    AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SO_KEEPALIVE, SO_RCVLOWAT, SOL_SOCKET,
-    shut_bits,
+    AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SO_KEEPALIVE, SO_RCVLOWAT,
+    SOL_SOCKET, shut_bits,
 };
 use crate::net::tcp::cb::Out;
 use crate::sync::waitqueue::Relock;
@@ -59,18 +59,29 @@ pub(super) fn recv_some(
     copied: usize,
     skip: usize,
     flags: i32,
-) -> Result<usize, KernelError> {
+) -> Result<(usize, bool, usize), KernelError> {
     let peek = flags & MSG_PEEK != 0;
+    let oobinline = s.sk.flag(sf::OOBINLINE);
     let want = m.data.len() - copied;
     let mut out = s.out();
     let r = if flags & MSG_TRUNC != 0 {
-        g.cb.recv_with(skip, want, !peek, |d| Ok(d.len()), &mut out)
-    } else {
-        let mut at = copied;
-        g.cb.recv_with(
+        g.cb.recv_with_urg(
             skip,
             want,
             !peek,
+            oobinline,
+            copied,
+            |d| Ok(d.len()),
+            &mut out,
+        )
+    } else {
+        let mut at = copied;
+        g.cb.recv_with_urg(
+            skip,
+            want,
+            !peek,
+            oobinline,
+            copied,
             |d| {
                 let n = m.data.put(at, d)?;
                 at += n;
@@ -80,7 +91,7 @@ pub(super) fn recv_some(
         )
     };
     s.finish(g, &mut out);
-    if let Ok(n) = r {
+    if let Ok((n, _, _)) = r {
         let n = n.min(i32::MAX as usize) as i32;
         if peek {
             s.sk.peek_offset_fwd(n);
@@ -91,10 +102,10 @@ pub(super) fn recv_some(
     r
 }
 
-/// Linux tcp_recvmsg_locked (no urgent data): copy straight from the
-/// receive queue to user memory as the owner; wait for data with the
-/// socket released (sk_wait_data); the end conditions are tested owned,
-/// with everything that arrived before them processed
+/// Linux tcp_recvmsg_locked: copy straight from the receive queue to user
+/// memory as the owner; wait for data with the socket released
+/// (sk_wait_data); the end conditions are tested owned, with everything
+/// that arrived before them processed. Supports MSG_OOB and SO_OOBINLINE.
 pub(super) fn recvmsg_locked(
     s: &TcpSock,
     g: &mut Guard<'_>,
@@ -105,10 +116,23 @@ pub(super) fn recvmsg_locked(
         return Err(KernelError::NotConnected);
     }
     if flags & MSG_OOB != 0 {
-        return Err(KernelError::InvalidArgument);
+        let oobinline = s.sk.flag(sf::OOBINLINE);
+        let peek = flags & MSG_PEEK != 0;
+        let trunc = flags & MSG_TRUNC != 0;
+        let shut_rd = s.sk.shutdown() & RCV_SHUTDOWN != 0;
+        let (byte, ret_len, mflags) =
+            g.cb.recv_urg(oobinline, peek, trunc, m.data.len(), shut_rd)?;
+        let mut out = s.out();
+        s.finish(g, &mut out);
+        m.flags |= mflags;
+        if let Some(b) = byte {
+            m.data.put(0, &[b])?;
+        }
+        return Ok(ret_len);
     }
     let len = m.data.len();
     let peek = flags & MSG_PEEK != 0;
+    let oobinline = s.sk.flag(sf::OOBINLINE);
     let mut timeo = s.sk.rcv_timeo(flags & MSG_DONTWAIT != 0);
     // Linux sock_rcvlowat
     let target = if flags & MSG_WAITALL != 0 {
@@ -117,17 +141,27 @@ pub(super) fn recvmsg_locked(
         (s.sk.rcvlowat().max(0) as usize).min(len)
     }
     .max(1);
-    // MSG_PEEK reads from SO_PEEK_OFF on (Linux sk_peek_offset)
+    // MSG_PEEK reads from SO_PEEK_OFF on (Linux sk_peek_offset); `urg_hole`
+    // tracks skipped non-inline OOB bytes across peek iterations.
     let base = s.sk.peek_offset(flags).max(0) as usize;
     let mut copied = 0;
+    let mut urg_hole = 0;
     loop {
-        let skip = if peek { base + copied } else { 0 };
+        let skip = if peek { base + copied + urg_hole } else { 0 };
+        let logical_skip = if peek { base + copied } else { 0 };
         match recv_some(s, g, m, copied, skip, flags) {
-            Ok(n) if n > 0 => copied += n,
+            Ok((n, stop_at_urg, skipped_oob)) if n > 0 => {
+                copied += n;
+                urg_hole += skipped_oob;
+                if stop_at_urg {
+                    break;
+                }
+            }
+            Ok((_, true, _)) => break,
             // Data, but no room for it (a zero-length read)
-            Ok(_) if g.cb.rcvq_len() > skip => break,
+            Ok(_) if g.cb.readable_non_oob(oobinline) > logical_skip => break,
             Ok(_) => {
-                if !recv_wait(s, g, &mut timeo, copied, target, skip)? {
+                if !recv_wait(s, g, &mut timeo, copied, target, logical_skip)? {
                     break;
                 }
             }
@@ -296,9 +330,6 @@ pub(super) fn tcp_sendmsg(
     m: &mut SendMsg<'_>,
     flags: i32,
 ) -> Result<usize, KernelError> {
-    if flags & MSG_OOB != 0 {
-        return Err(KernelError::OperationNotSupported);
-    }
     let mut g = s.lock_sock();
     let r = sendmsg_locked(s, &mut g, m, flags);
     drop(g);
@@ -342,7 +373,11 @@ pub(super) fn send_some(
         .with(|pf| g.cb.send_with(pf, total - sent, fill))?;
     let mut out = s.out();
     if n > 0 {
-        let more = sent + n == total && flags & MSG_MORE != 0;
+        let oob = flags & MSG_OOB != 0;
+        if oob {
+            g.cb.mark_urg();
+        }
+        let more = !oob && sent + n == total && flags & MSG_MORE != 0;
         g.cb.push(now_ms(), more, &mut out);
     }
     let no_mem = n == 0 && g.cb.memory_free();
@@ -670,9 +705,15 @@ impl ProtoOps for TcpSock {
         }
         let tfo = self.snap.tfo.load(Ordering::Acquire);
         if state != TcpState::SynSent && (state != TcpState::SynReceived || tfo) {
-            let inq = self.snap.rcvq.load(Ordering::Acquire);
+            let mut inq = self.snap.rcvq.load(Ordering::Acquire);
+            if !self.sk.flag(sf::OOBINLINE) && self.snap.urg_in_rcvq.load(Ordering::Acquire) {
+                inq = inq.saturating_sub(1);
+            }
             if inq >= self.sk.rcvlowat().max(1) as usize {
                 mask |= POLLIN | POLLRDNORM;
+            }
+            if self.snap.urg_valid.load(Ordering::Acquire) {
+                mask |= POLLPRI;
             }
             let writable = || self.snap.writable.load(Ordering::Acquire);
             if sh & SEND_SHUTDOWN != 0 || writable() {
@@ -711,6 +752,7 @@ impl ProtoOps for TcpSock {
         let v = match cmd {
             SIOCINQ => self.lock_sock().cb.rcvq_len(),
             SIOCOUTQ => self.snap.sndq.load(Ordering::Acquire),
+            SIOCATMARK => usize::from(self.snap.at_mark.load(Ordering::Acquire)),
             _ => return Err(KernelError::NotTty),
         };
         crate::uaccess::ioctl_read(arg, || Ok(v as i32))

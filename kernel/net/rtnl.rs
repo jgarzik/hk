@@ -138,6 +138,7 @@ pub fn dev_set_promiscuity(rtnl: &RtnlGuard, dev: &NetDevice, inc: i32) {
 /// NETDEV_UP: the addresses' routes, then the packet sockets
 fn netdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     ifaddr::inetdev_up(rtnl, net, dev);
+    crate::net::inet6::ifaddr::inet6dev_up(rtnl, net, dev);
     crate::net::packet::netdev_up(net, dev);
 }
 
@@ -145,6 +146,7 @@ fn netdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
 /// it get ENETDOWN
 fn netdev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     ifaddr::inetdev_down(rtnl, net, dev);
+    crate::net::inet6::ifaddr::inet6dev_down(rtnl, net, dev);
     crate::net::packet::netdev_down(net, dev);
 }
 
@@ -212,9 +214,11 @@ fn netdev_unregister_notify(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetD
     // inetdev_destroy's fib_disable_ip flushes its ARP entries too
     // (Linux fib_netdev_event -> fib_disable_ip -> arp_ifdown)
     ifaddr::inetdev_destroy(rtnl, net, dev);
+    crate::net::inet6::ifaddr::inet6dev_destroy(rtnl, net, dev);
     crate::net::packet::netdev_unregister(rtnl, net, dev);
     // Rules naming it detach (Linux fib_rules_event's detach_rules)
     net.fib.rules.detach(dev);
+    net.fib6.rules.detach(dev);
 }
 
 /// References an unregistered device keeps once every holder let it
@@ -363,6 +367,9 @@ pub fn netns_exit(net: &Arc<crate::net::NetNamespace>) {
     // Device-less proxy entries go with their namespace (Linux keeps
     // them until the table is cleared: a leak)
     crate::net::arp::arp_tbl().phash.net_exit(net.id);
+    if let Some(tbl6) = crate::net::ndisc::nd_tbl_get() {
+        tbl6.phash.net_exit(net.id);
+    }
     drop(r);
 }
 
@@ -384,9 +391,16 @@ pub fn dev_set_mtu(
     if mtu != dev.mtu() {
         let orig = dev.mtu();
         dev.store_mtu(mtu);
-        // Linux NETDEV_CHANGEMTU: inetdev_event, fib_netdev_event,
+        // Linux NETDEV_CHANGEMTU: inetdev_event, addrconf_notify, fib_netdev_event,
         // nh_netdev_event
         crate::net::inet::ifaddr::inetdev_changemtu(rtnl, net, dev);
+        if mtu < crate::net::ipv6::IPV6_MIN_MTU {
+            crate::net::inet6::ifaddr::inet6dev_down(rtnl, net, dev);
+        } else {
+            dev.in6_dev()
+                .cnf
+                .set(crate::net::inet6::devconf::ci::MTU6, mtu as i32);
+        }
         crate::net::inet::fib::fib_sync_mtu(rtnl, net, dev, orig);
         crate::net::inet::nexthop::nexthop_sync_mtu(rtnl, net, dev, orig);
         rtnetlink::notify_link(net, dev, 0);
@@ -411,6 +425,9 @@ pub fn dev_set_mac_address(
     dev.store_mac(mac, crate::net::device::addr_assign::SET);
     if let Some(tbl) = crate::net::arp::arp_tbl_get() {
         tbl.changeaddr(dev);
+    }
+    if let Some(tbl6) = crate::net::ndisc::nd_tbl_get() {
+        tbl6.changeaddr(dev);
     }
     rtnetlink::notify_link(net, dev, 0);
     Ok(())
@@ -461,8 +478,11 @@ pub fn dev_change_name(
         return Err(e);
     }
     ifaddr::inetdev_changename(rtnl, net, dev);
+    dev.in6_dev().sysctl_register(&resolved);
     net.fib.rules.detach(dev);
+    net.fib6.rules.detach(dev);
     net.fib.rules.attach(dev);
+    net.fib6.rules.attach(dev);
     rtnetlink::notify_link(net, dev, 0);
     Ok(())
 }
@@ -530,9 +550,11 @@ pub fn dev_change_net_namespace(
     dev.set_name(rtnl, &new_name);
     dev.set_net(target, new_ifindex);
     dev.in_dev().init(target, &new_name);
+    dev.in6_dev().init(target, dev.mtu(), &new_name);
     crate::net::inet::netconf::notify_new(target, dev);
     target.list_device(rtnl, Arc::clone(dev));
     target.fib.rules.attach(dev);
+    target.fib6.rules.attach(dev);
     // Retag sysfs entries and emit "add" uevent in the target namespace.
     let _ = crate::net::sysfs::netdev_rename_kobject(dev, &new_name, target.id);
     rtnetlink::notify_link(target, dev, !0);

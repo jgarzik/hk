@@ -50,6 +50,7 @@ use alloc::sync::Arc;
 pub use crate::ns::{INIT_NET_NS, NetNamespace, NetRef, current_net_ns, init_net_ns};
 
 pub mod af_inet;
+pub mod af_inet6;
 pub mod arp;
 pub mod csum;
 #[path = "core/dev.rs"]
@@ -69,12 +70,16 @@ pub mod fib_rules;
 pub mod filter;
 pub mod gso;
 pub mod icmp;
+pub mod icmpv6;
 pub mod inet;
+pub mod inet6;
 pub mod ipv4;
+pub mod ipv6;
 #[path = "core/link_watch.rs"]
 pub mod link_watch;
 pub mod mib;
 pub mod msg;
+pub mod ndisc;
 #[path = "core/neigh.rs"]
 pub mod neigh;
 #[path = "core/neigh_nl.rs"]
@@ -84,10 +89,12 @@ pub mod neigh_sysctl;
 pub mod netlink;
 pub mod packet;
 pub mod ping;
+pub mod ping6;
 #[path = "core/pneigh.rs"]
 pub mod pneigh;
 pub mod proc;
 pub mod raw;
+pub mod raw6;
 pub mod rtnl;
 pub mod skb;
 pub mod sock;
@@ -101,7 +108,9 @@ pub mod syscall;
 pub mod sysctl;
 pub mod sysfs;
 pub mod tcp;
+pub mod tcp6;
 pub mod udp;
+pub mod udp6;
 pub mod unix;
 pub mod vdev;
 pub mod wmem;
@@ -109,6 +118,7 @@ pub mod wmem;
 pub use device::{NetDevice, NetDeviceOps, NetDeviceStats};
 pub use ethernet::EtherType;
 pub use ipv4::Ipv4Addr;
+pub use ipv6::Ipv6Addr;
 pub use skb::SkBuff;
 
 use crate::util::error::KernelError;
@@ -146,13 +156,16 @@ pub fn init() {
     udp::init();
     inet::frag::init();
     arp::arp_init();
-    // Protocol handlers by EtherType (IPv6 will add 0x86DD here)
-    // Linux's order: dev_add_pack puts each first
+    ndisc::ndisc_init();
+    // Protocol handlers by EtherType (Linux dev_add_pack puts each first)
     static IP_PACKET_TYPE: dev::PacketType =
         dev::PacketType::new(EtherType::Ipv4.to_be(), ipv4::ip_rcv);
+    static IPV6_PACKET_TYPE: dev::PacketType =
+        dev::PacketType::new(EtherType::Ipv6.to_be(), ipv6::ipv6_rcv);
     static ARP_PACKET_TYPE: dev::PacketType =
         dev::PacketType::new(EtherType::Arp.to_be(), arp::arp_rcv);
     dev::dev_add_pack(&IP_PACKET_TYPE);
+    dev::dev_add_pack(&IPV6_PACKET_TYPE);
     dev::dev_add_pack(&ARP_PACKET_TYPE);
     // AF_PACKET sees frames in both directions
     dev::dev_add_tap(packet::tap);

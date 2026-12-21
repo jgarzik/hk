@@ -219,6 +219,7 @@ pub static ARP_OPS: NeighOps = NeighOps {
     output: ipv4::ip_finish_output,
     error_report: ipv4::ip_link_failure,
     parms: |dev| &dev.in_dev().arp_parms,
+    dev_list: |dev| &dev.neighbours,
     proxy_redo: arp_process,
     proxy_timer: |_| arp_tbl().proxy_process(),
 };

@@ -102,15 +102,25 @@ fi
 
 IS_DISK=0
 IS_SYSTEMD=0
+IS_APPS_SYSTEMD=0
 if [ "$MODE" = disk-ro ] || [ "$MODE" = disk-rw ]; then
     IS_DISK=1
 elif [ "$MODE" = systemd ] || [ "$MODE" = systemd-probe ]; then
     IS_DISK=1
     IS_SYSTEMD=1
+elif [ "$MODE" = apps-systemd ]; then
+    IS_DISK=1
+    IS_SYSTEMD=1
+    IS_APPS_SYSTEMD=1
 fi
 
 # Ensure base Debian rootfs exists (cached by input hash)
-if [ "$IS_SYSTEMD" = 1 ]; then
+if [ "$IS_APPS_SYSTEMD" = 1 ]; then
+    if [ -z "${DEBIAN_BASE_CPIO:-}" ]; then
+        "$TOP/tools/debian/apps-systemd-root.sh" "$ARCH" >/dev/null
+    fi
+    BASE_CPIO=${DEBIAN_BASE_CPIO:-$TOP/target/debian/debian-apps-systemd-$ARCH.cpio}
+elif [ "$IS_SYSTEMD" = 1 ]; then
     if [ -z "${DEBIAN_BASE_CPIO:-}" ]; then
         "$TOP/tools/debian/systemd-root.sh" "$ARCH" >/dev/null
     fi
@@ -131,7 +141,10 @@ DISK_IMG_COPY=
 EXTRA_CMDLINE=
 
 if [ "$IS_DISK" = 1 ]; then
-    if [ "$IS_SYSTEMD" = 1 ]; then
+    if [ "$IS_APPS_SYSTEMD" = 1 ]; then
+        "$TOP/tools/debian/apps-systemd-disk.sh" "$ARCH" >/dev/null
+        BASE_DISK="$TOP/target/debian/debian-apps-systemd-$ARCH.img"
+    elif [ "$IS_SYSTEMD" = 1 ]; then
         "$TOP/tools/debian/systemd-disk.sh" "$ARCH" >/dev/null
         BASE_DISK="$TOP/target/debian/debian-systemd-$ARCH.img"
     else
@@ -325,13 +338,52 @@ DISK_INIT
         : > "$LMOD_STAGE/lib/modules/$KVER/modules.builtin"
         : > "$LMOD_STAGE/lib/modules/$KVER/modules.builtin.modinfo"
         echo "kernel/fs/autofs/autofs4.ko" > "$LMOD_STAGE/lib/modules/$KVER/modules.order"
+        if [ "$IS_APPS_SYSTEMD" = 1 ]; then
+            BINFMT_CACHE="$KDIR/binfmt_misc.ko"
+            if [ ! -f "$BINFMT_CACHE" ]; then
+                exec 8>"$KDIR/.fetch.lock"
+                flock 8
+                if [ ! -f "$BINFMT_CACHE" ]; then
+                    HOST_BINFMT="/lib/modules/$KVER/kernel/fs/binfmt_misc.ko"
+                    if $NATIVE && [ -f "${HOST_BINFMT}.zst" ] && command -v zstd >/dev/null 2>&1; then
+                        zstd -dcq "${HOST_BINFMT}.zst" > "$BINFMT_CACHE.tmp" && mv "$BINFMT_CACHE.tmp" "$BINFMT_CACHE" || rm -f "$BINFMT_CACHE.tmp"
+                    elif $NATIVE && [ -f "$HOST_BINFMT" ]; then
+                        cp "$HOST_BINFMT" "$BINFMT_CACHE.tmp" && mv "$BINFMT_CACHE.tmp" "$BINFMT_CACHE" || rm -f "$BINFMT_CACHE.tmp"
+                    else
+                        MOD_TMP="$WORK/linux-mods-binfmt"
+                        mkdir -p "$MOD_TMP"
+                        if $USE_APT; then
+                            fetch_deb "linux-modules-$KVER" "$DEB_ARCH" "$MOD_TMP/linux-modules.deb"
+                        else
+                            fetch_deb "linux-modules-$KVER" "$DEB_ARCH" "$MOD_TMP/linux-modules.deb" "$PKGVER"
+                        fi
+                        dpkg-deb -x "$MOD_TMP"/linux-modules*.deb "$MOD_TMP/ext"
+                        FOUND_BF=$(find "$MOD_TMP/ext" -name 'binfmt_misc.ko*' | head -n 1 || true)
+                        if [ -n "$FOUND_BF" ]; then
+                            case "$FOUND_BF" in
+                                *.zst) zstd -dcq "$FOUND_BF" > "$BINFMT_CACHE.tmp" ;;
+                                *.xz)  xz -dc "$FOUND_BF" > "$BINFMT_CACHE.tmp" ;;
+                                *)     cp "$FOUND_BF" "$BINFMT_CACHE.tmp" ;;
+                            esac && mv "$BINFMT_CACHE.tmp" "$BINFMT_CACHE" || rm -f "$BINFMT_CACHE.tmp"
+                        fi
+                    fi
+                fi
+                exec 8>&-
+            fi
+            if [ -f "$BINFMT_CACHE" ]; then
+                cp "$BINFMT_CACHE" "$LMOD_STAGE/lib/modules/$KVER/kernel/fs/binfmt_misc.ko"
+                echo "kernel/fs/binfmt_misc.ko" >> "$LMOD_STAGE/lib/modules/$KVER/modules.order"
+            fi
+        fi
         DEPMOD=$(command -v depmod || echo /usr/sbin/depmod)
         "$DEPMOD" -b "$LMOD_STAGE" -a "$KVER"
         (cd "$LMOD_STAGE" && find lib | sort | cpio -o -H newc --owner=0:0 --quiet >> "$COMBINED_CPIO")
     fi
 
     if [ -z "$ROOT_SPEC" ]; then
-        if [ "$IS_SYSTEMD" = 1 ]; then
+        if [ "$IS_APPS_SYSTEMD" = 1 ]; then
+            ROOT_SPEC="PARTUUID=6b4d2e10-0000-4000-8000-000000006d03"
+        elif [ "$IS_SYSTEMD" = 1 ]; then
             ROOT_SPEC="PARTUUID=6b4d2e10-0000-4000-8000-000000005d03"
         elif [ "$MODE" = disk-ro ]; then
             ROOT_SPEC="PARTUUID=6b4d2e10-0000-4000-8000-00000000de01"
@@ -340,6 +392,10 @@ DISK_INIT
         fi
     fi
     EXTRA_CMDLINE="root=$ROOT_SPEC rootfstype=ext4 ro"
+    if [ "$IS_APPS_SYSTEMD" = 1 ] && [ -n "${DEBIAN_APPS:-}" ]; then
+        APPS_CSV=$(printf '%s' "$DEBIAN_APPS" | tr ' ' ',')
+        EXTRA_CMDLINE="$EXTRA_CMDLINE hk.apps=$APPS_CSV"
+    fi
     if [ "$MODE" = disk-rw ]; then
         EXTRA_CMDLINE="$EXTRA_CMDLINE hk.epoch=$(date +%s)"
         QEMU_NET_EXTRA="${QEMU_NET_EXTRA:+$QEMU_NET_EXTRA,}guestfwd=tcp:10.0.2.100:3142-cmd:python3 -I $TOP/tools/netpeer/apt.py"
@@ -535,7 +591,7 @@ if [ "$KERNEL_KIND" = linux ]; then
     if [ "$STRACE" = 1 ]; then
         rm -f "$STRACE_LOG"
         CMDLINE="$CMDLINE hk.strace=1"
-        if [ "$IS_SYSTEMD" = 1 ]; then
+        if [ "$MODE" = systemd ]; then
             CMDLINE="$CMDLINE init=/usr/local/sbin/hk-init-strace"
         fi
         QEMU_ARGS+=(
@@ -556,11 +612,27 @@ if [ "$KERNEL_KIND" = linux ]; then
 
     echo "debian-boot: booting Debian ($ARCH, mode=$MODE) on Linux ($KVER, mem=$MEM)..."
     timeout "$TIMEOUT" "$QEMU_BIN" "${QEMU_ARGS[@]}" </dev/null || {
-        if [ "$MODE" = full ] || [ "$MODE" = disk-rw ] || [ "$MODE" = disk-ro ] || [ "$MODE" = systemd ] || [ "$MODE" = systemd-probe ]; then
+        if [ "$MODE" = full ] || [ "$MODE" = disk-rw ] || [ "$MODE" = disk-ro ] || [ "$MODE" = systemd ] || [ "$MODE" = systemd-probe ] || [ "$MODE" = apps-systemd ]; then
             echo "debian-boot: FAIL: Linux QEMU timed out or exited non-zero ($SERIAL_LOG)" >&2
             exit 1
         fi
     }
+    if [ "$FSCK_AFTER" = 1 ] && [ -n "$DISK_IMG_COPY" ]; then
+        E2FSCK=$(command -v e2fsck || echo /usr/sbin/e2fsck)
+        if [ "$IS_APPS_SYSTEMD" = 1 ]; then
+            dd if="$DISK_IMG_COPY" of="$WORK/root.after.ext4" bs=1M skip=101 count=2456 status=none
+        elif [ "$IS_SYSTEMD" = 1 ]; then
+            dd if="$DISK_IMG_COPY" of="$WORK/root.after.ext4" bs=1M skip=101 count=664 status=none
+        else
+            dd if="$DISK_IMG_COPY" of="$WORK/root.after.ext4" bs=1M skip=1 count=510 status=none
+        fi
+        if "$E2FSCK" -fn "$WORK/root.after.ext4"; then
+            echo "debian-boot: e2fsck -fn PASS (linux $ARCH, mode=$MODE)"
+        else
+            echo "debian-boot: FAIL: e2fsck -fn found errors after $MODE on linux $ARCH" >&2
+            exit 1
+        fi
+    fi
 
     if [ "$MODE" = systemd-probe ] && [ "$STRACE" = 1 ] && [ -s "$STRACE_LOG" ]; then
         nice python3 "$TOP/tools/debian/manifest.py" \
@@ -597,9 +669,9 @@ if [ "$KERNEL_KIND" = linux ]; then
         fi
     fi
 else
-    # Boot on hk; omit tp_printk in mode=systemd so concurrent compat trace
+    # Boot on hk; omit tp_printk in mode=systemd/apps-systemd so concurrent compat trace
     # printks from systemd daemons cannot split guest verification lines.
-    if [ "$MODE" = systemd ]; then
+    if [ "$MODE" = systemd ] || [ "$MODE" = apps-systemd ]; then
         HK_CMDLINE="console=$CONSOLE rdinit=/init hk.deb=$MODE $EXTRA_CMDLINE"
     else
         HK_CMDLINE="console=$CONSOLE rdinit=/init hk.deb=$MODE $EXTRA_CMDLINE trace_event=compat tp_printk"
@@ -653,7 +725,7 @@ GRUB
 
     echo "debian-boot: booting Debian ($ARCH, mode=$MODE) on hk (mem=$MEM)..."
     timeout "$TIMEOUT" "$QEMU_BIN" "${QEMU_ARGS[@]}" </dev/null || {
-        if [ "$MODE" = full ] || [ "$MODE" = disk-rw ] || [ "$MODE" = disk-ro ] || [ "$MODE" = systemd ]; then
+        if [ "$MODE" = full ] || [ "$MODE" = disk-rw ] || [ "$MODE" = disk-ro ] || [ "$MODE" = systemd ] || [ "$MODE" = apps-systemd ]; then
             echo "debian-boot: FAIL: QEMU timed out or exited non-zero ($SERIAL_LOG)" >&2
             exit 1
         fi
@@ -661,7 +733,9 @@ GRUB
     echo "debian-boot: hk serial log -> $SERIAL_LOG"
     if [ "$FSCK_AFTER" = 1 ] && [ -n "$DISK_IMG_COPY" ]; then
         E2FSCK=$(command -v e2fsck || echo /usr/sbin/e2fsck)
-        if [ "$IS_SYSTEMD" = 1 ]; then
+        if [ "$IS_APPS_SYSTEMD" = 1 ]; then
+            dd if="$DISK_IMG_COPY" of="$WORK/root.after.ext4" bs=1M skip=101 count=2456 status=none
+        elif [ "$IS_SYSTEMD" = 1 ]; then
             dd if="$DISK_IMG_COPY" of="$WORK/root.after.ext4" bs=1M skip=101 count=664 status=none
         else
             dd if="$DISK_IMG_COPY" of="$WORK/root.after.ext4" bs=1M skip=1 count=510 status=none

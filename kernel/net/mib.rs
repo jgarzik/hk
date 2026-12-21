@@ -127,16 +127,32 @@ pub const INUSE_TCP: usize = 1;
 pub const INUSE_UDP: usize = 2;
 pub const INUSE_RAW: usize = 3;
 pub const INUSE_TW: usize = 4;
-pub const INUSE_MAX: usize = 5;
+pub const INUSE_TCP6: usize = 5;
+pub const INUSE_UDP6: usize = 6;
+pub const INUSE_RAW6: usize = 7;
+pub const INUSE_MAX: usize = 8;
 
-/// A namespace's MIBs (Linux struct netns_mib, IPv4 part)
+/// ICMPv6 MIB indices (Linux `include/uapi/linux/snmp.h`).
+pub const ICMP6_MIB_INMSGS: usize = 1;
+pub const ICMP6_MIB_INERRORS: usize = 2;
+pub const ICMP6_MIB_OUTMSGS: usize = 3;
+pub const ICMP6_MIB_OUTERRORS: usize = 4;
+pub const ICMP6_MIB_CSUMERRORS: usize = 5;
+pub const ICMP6_MIB_RATELIMITHOST: usize = 6;
+pub const ICMP6_MIB_MAX: usize = 7;
+
+/// A namespace's MIBs (Linux struct netns_mib)
 pub struct NetMib {
     pub ip: Mib<IPSTATS_MIB_MAX>,
+    pub ip6: Mib<IPSTATS_MIB_MAX>,
     pub icmp: Mib<ICMP_MIB_MAX>,
     /// Messages by type: In at the type, Out at 256 + type
     pub icmpmsg: Box<[AtomicU64; ICMPMSG_MIB_MAX]>,
+    pub icmp6: Mib<ICMP6_MIB_MAX>,
+    pub icmp6msg: Box<[AtomicU64; ICMPMSG_MIB_MAX]>,
     pub tcp: Mib<TCP_MIB_MAX>,
     pub udp: Mib<UDP_MIB_MAX>,
+    pub udp6: Mib<UDP_MIB_MAX>,
     /// TcpExt (Linux net_statistics)
     pub net: Mib<LINUX_MIB_MAX>,
     /// `INUSE_*` gauges
@@ -144,14 +160,18 @@ pub struct NetMib {
 }
 
 impl NetMib {
-    /// A new namespace's MIBs (Linux ipv4_mib_init_net); ENOMEM
+    /// A new namespace's MIBs (Linux ipv4_mib_init_net / ipv6_mib_init_net); ENOMEM
     pub fn new() -> Result<Arc<Self>, KernelError> {
         let m = crate::util::kalloc::try_arc(Self {
             ip: Mib::new()?,
+            ip6: Mib::new()?,
             icmp: Mib::new()?,
             icmpmsg: crate::util::kalloc::try_box_array(|| AtomicU64::new(0))?,
+            icmp6: Mib::new()?,
+            icmp6msg: crate::util::kalloc::try_box_array(|| AtomicU64::new(0))?,
             tcp: Mib::new()?,
             udp: Mib::new()?,
+            udp6: Mib::new()?,
             net: Mib::new()?,
             inuse: Mib::new()?,
         })?;
@@ -211,6 +231,19 @@ impl NetMib {
 
     pub fn icmpmsg(&self, i: usize) -> u64 {
         self.icmpmsg[i].load(Ordering::Relaxed)
+    }
+
+    pub fn icmp6_out_count(&self, ty: u8) {
+        self.icmp6msg[256 + usize::from(ty)].fetch_add(1, Ordering::Relaxed);
+        self.icmp6.inc(ICMP6_MIB_OUTMSGS);
+    }
+
+    pub fn icmp6msg_in(&self, ty: u8) {
+        self.icmp6msg[usize::from(ty)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn icmp6msg(&self, i: usize) -> u64 {
+        self.icmp6msg[i].load(Ordering::Relaxed)
     }
 }
 

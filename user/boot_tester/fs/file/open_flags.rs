@@ -24,6 +24,8 @@ const F: &CStr = c"/tmp/oflags";
 pub fn run_tests() {
     report_r(b"OPEN_FLAGS_GETFL", getfl());
     report_r(b"OPEN_FLAGS_SYNC", sync());
+    #[cfg(target_arch = "x86_64")]
+    report_r(b"CREAT_SYSCALL", creat_syscall());
     sys_unlink(F);
 }
 
@@ -58,4 +60,21 @@ fn sync() -> R {
     sys_close(fd as u64);
     let want = i64::from(O_WRONLY | O_LARGEFILE | __O_SYNC | O_DSYNC);
     check(b"F_GETFL", got == want, got)
+}
+
+/// Legacy x86-64 creat(2) creates/truncates a file write-only
+#[cfg(target_arch = "x86_64")]
+fn creat_syscall() -> R {
+    sys_unlink(F);
+    let fd = hk_syscall::sys_creat(F, 0o644);
+    check(b"creat", fd >= 0, fd)?;
+    let w = hk_syscall::sys_write(fd as u64, b"hello");
+    sys_close(fd as u64);
+    check(b"write", w == 5, w)?;
+    let fd2 = hk_syscall::sys_creat(F, 0o644);
+    check(b"creat trunc", fd2 >= 0, fd2)?;
+    let mut st = hk_syscall::Stat::default();
+    let sr = hk_syscall::sys_fstat(fd2 as i32, &mut st);
+    sys_close(fd2 as u64);
+    check(b"fstat", sr == 0 && st.st_size == 0, st.st_size)
 }
