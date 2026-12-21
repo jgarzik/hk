@@ -430,7 +430,7 @@ impl Aops for BdevAops {
     fn read_folio(
         &self,
         inode: &Inode,
-        page: crate::mm::page::PageGuard,
+        page: crate::mm::page::FolioLock<'_>,
         _index: u64,
     ) -> Result<(), KernelError> {
         let _b = inode_bdev(inode)?;
@@ -443,7 +443,7 @@ impl Aops for BdevAops {
     fn writepage(
         &self,
         inode: &Inode,
-        page: &crate::mm::page::PageGuard,
+        page: &crate::mm::page::FolioLock<'_>,
         _index: u64,
     ) -> Result<(), KernelError> {
         let _b = inode_bdev(inode)?;
@@ -457,7 +457,7 @@ impl Aops for BdevAops {
         inode: &Inode,
         pos: u64,
         len: usize,
-    ) -> Result<crate::mm::page::PageGuard, KernelError> {
+    ) -> Result<crate::mm::page::LockedFolio, KernelError> {
         buffer::block_write_begin(inode, pos, len, blkdev_get_block)
     }
 
@@ -470,13 +470,9 @@ impl Aops for BdevAops {
         pos: u64,
         len: usize,
         copied: usize,
-        page: crate::mm::page::PageGuard,
+        page: crate::mm::page::LockedFolio,
     ) -> usize {
-        let phys = page.phys_u64();
-        let n = buffer::block_write_end(&page, pos, len, copied);
-        drop(page);
-        filemap::put_page(phys);
-        n
+        buffer::block_write_end(page.as_lock(), pos, len, copied)
     }
 
     /// The page without waiting (Linux FGP_NOWAIT), then its blocks: a
@@ -487,14 +483,9 @@ impl Aops for BdevAops {
         inode: &Inode,
         pos: u64,
         len: usize,
-    ) -> Result<crate::mm::page::PageGuard, KernelError> {
+    ) -> Result<crate::mm::page::LockedFolio, KernelError> {
         let page = filemap::grab_nowait(inode, pos, len)?;
-        if let Err(e) = buffer::block_write_begin_int(inode, &page, pos, len, blkdev_get_block) {
-            let phys = page.phys_u64();
-            drop(page);
-            filemap::put_page(phys);
-            return Err(e);
-        }
+        buffer::block_write_begin_int(inode, page.as_lock(), pos, len, blkdev_get_block)?;
         Ok(page)
     }
 
@@ -502,7 +493,7 @@ impl Aops for BdevAops {
     fn invalidate_folio(
         &self,
         m: &filemap::AddressSpace,
-        page: &crate::mm::page::PageGuard,
+        page: &crate::mm::page::FolioLock<'_>,
         offset: usize,
         len: usize,
     ) {

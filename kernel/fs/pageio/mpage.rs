@@ -28,7 +28,7 @@ use crate::fs::pageio::buffer::{
     folio_start_writeback, folio_wait_writeback, guard_bio_eod, ring,
 };
 use crate::mm::filemap::{self, PAGE_SIZE};
-use crate::mm::page::PageGuard;
+use crate::mm::page::FolioLock;
 use crate::util::error::KernelError;
 
 /// The disk run a page's first blocks map to: its first block, how many
@@ -142,7 +142,7 @@ fn map_read(inode: &Inode, phys: u64, get_block: GetBlock) -> Option<(Option<Run
 /// only at the end are read in one bio, the holes zeroed; otherwise
 /// block_read_full_folio. The page is unlocked when the read ends,
 /// uptodate if it worked.
-pub fn mpage_read_folio(inode: &Inode, page: PageGuard, get_block: GetBlock) {
+pub fn mpage_read_folio(inode: &Inode, page: FolioLock<'_>, get_block: GetBlock) {
     let phys = page.phys_u64();
     // SAFETY: `page` holds the page lock
     let mapped = if unsafe { folio_buffers(phys) }.is_some() {
@@ -159,8 +159,7 @@ pub fn mpage_read_folio(inode: &Inode, page: PageGuard, get_block: GetBlock) {
     };
     let blkbits = inode.blkbits();
     if first_hole != PAGE_SIZE >> blkbits {
-        // SAFETY: `page` is a pinned, locked page-cache frame for `inode`.
-        unsafe { page.zero_range(first_hole << blkbits, PAGE_SIZE - (first_hole << blkbits)) };
+        page.zero_range(first_hole << blkbits, PAGE_SIZE - (first_hole << blkbits));
     }
     match run {
         Some(r) => {
@@ -298,7 +297,7 @@ unsafe fn clean_buffers(phys: u64, blocks: usize) {
 /// locked; EIO if the write failed.
 pub fn mpage_write_folio(
     inode: &Inode,
-    page: &PageGuard,
+    page: &FolioLock<'_>,
     get_block: GetBlock,
 ) -> Result<(), KernelError> {
     let phys = page.phys_u64();
@@ -325,8 +324,7 @@ pub fn mpage_write_folio(
         // The page straddles i_size: zeroed past it on each and every
         // write, as it may be mmapped
         let length = (i_size - pos) as usize;
-        // SAFETY: `page` is a pinned, locked page-cache frame for `inode`.
-        unsafe { page.zero_range(length, PAGE_SIZE - length) };
+        page.zero_range(length, PAGE_SIZE - length);
     }
     let w = WriteIo {
         phys,

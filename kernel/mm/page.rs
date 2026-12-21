@@ -555,53 +555,6 @@ impl PageGuard {
         self.phys.as_u64()
     }
 
-    /// Zero `[off, off + len)` of this locked page using volatile stores
-    /// (safe even while user mappings may read the page; Linux
-    /// `folio_zero_range`). Panics if the range exceeds `PAGE_SIZE`.
-    ///
-    /// # Safety
-    /// `self` must guard a live, pinned user/page-cache RAM frame meant to be
-    /// written (not slab, page-table, kernel data, or unmapped physical memory),
-    /// since [`PageGuard::lock`] accepts any raw `PhysAddr`.
-    #[inline]
-    pub unsafe fn zero_range(&self, off: usize, len: usize) {
-        assert!(
-            off.checked_add(len)
-                .is_some_and(|end| end <= 1 << PAGE_SHIFT),
-            "PageGuard::zero_range out of bounds: off={off} len={len}"
-        );
-        if len == 0 {
-            return;
-        }
-        // SAFETY: `self` holds `PG_locked`, `[off, off + len)` was bounds-checked
-        // against `PAGE_SIZE`, and the caller guarantees this is a writable RAM frame.
-        unsafe { zero_frame_racy(self.phys, off, len) };
-    }
-
-    /// Zero this entire locked page (`[0, PAGE_SIZE)`).
-    ///
-    /// # Safety
-    /// Same as [`Self::zero_range`].
-    #[inline]
-    pub unsafe fn zero_all(&self) {
-        // SAFETY: caller contract; full page range is in bounds.
-        unsafe { self.zero_range(0, 1 << PAGE_SHIFT) };
-    }
-
-    /// Zero `[from, PAGE_SIZE)` of this locked page.
-    ///
-    /// # Safety
-    /// Same as [`Self::zero_range`].
-    #[inline]
-    pub unsafe fn zero_from(&self, from: usize) {
-        assert!(
-            from <= 1 << PAGE_SHIFT,
-            "PageGuard::zero_from out of bounds: from={from}"
-        );
-        // SAFETY: caller contract; `[from, PAGE_SIZE)` is in bounds.
-        unsafe { self.zero_range(from, (1 << PAGE_SHIFT) - from) };
-    }
-
     /// Transfer ownership of `PG_locked` (e.g., to a caller expecting a locked
     /// page or an async bio completion) without unlocking on drop.
     #[inline]
@@ -625,6 +578,305 @@ impl Drop for PageGuard {
         if self.armed {
             unlock_page(self.phys);
         }
+    }
+}
+
+/// Owned reference to a live, pinned, writable user/page-cache RAM frame
+/// (Linux `struct folio` refcount). Dropping releases one reference via
+/// `FRAME_ALLOCATOR.decref`.
+///
+/// Because a `Folio` can only be constructed for a live, writable user or
+/// page-cache frame (never slab, page-table, kernel data, or non-vmemmap
+/// addresses), locking it yields a [`FolioLock`] / [`LockedFolio`] whose
+/// `zero_range` / `zero_all` / `zero_from` methods are safe.
+#[must_use = "dropping a Folio immediately releases its page reference"]
+pub struct Folio {
+    phys: PhysAddr,
+}
+
+impl Folio {
+    /// Wrap a physical address whose caller transfers one owned
+    /// `FRAME_ALLOCATOR` reference on a live, writable user/page-cache frame.
+    ///
+    /// # Safety
+    /// - `phys` must be a valid RAM frame (`phys_to_page(phys).is_some()`)
+    ///   dedicated to user or page-cache data (never kernel slab/page tables).
+    /// - The caller transfers one owned reference count that `Drop` will
+    ///   release via `FRAME_ALLOCATOR.decref`.
+    #[inline]
+    pub unsafe fn from_raw(phys: PhysAddr) -> Self {
+        debug_assert!(
+            phys_to_page(phys).is_some(),
+            "Folio::from_raw: invalid phys"
+        );
+        Self { phys }
+    }
+
+    /// Physical address of this folio frame.
+    #[inline]
+    pub fn phys(&self) -> PhysAddr {
+        self.phys
+    }
+
+    /// Physical address of this folio frame as a raw `u64`.
+    #[inline]
+    pub fn phys_u64(&self) -> u64 {
+        self.phys.as_u64()
+    }
+
+    /// Consume this `Folio` and transfer its owned reference count (e.g., to a
+    /// PTE or `free_frozen`) without calling `decref`.
+    #[inline]
+    pub fn into_raw(self) -> PhysAddr {
+        let phys = self.phys;
+        core::mem::forget(self);
+        phys
+    }
+
+    /// Consume this `Folio` and transfer its owned reference count as a `u64`.
+    #[inline]
+    pub fn into_raw_u64(self) -> u64 {
+        self.into_raw().as_u64()
+    }
+
+    /// Lock this folio (`PG_locked`) while borrowing its reference.
+    #[track_caller]
+    #[inline]
+    pub fn lock(&self) -> FolioLock<'_> {
+        FolioLock {
+            guard: PageGuard::lock(self.phys),
+            _folio: core::marker::PhantomData,
+        }
+    }
+
+    /// Try to lock this folio (`PG_locked`) without sleeping while borrowing
+    /// its reference.
+    #[inline]
+    pub fn try_lock(&self) -> Option<FolioLock<'_>> {
+        PageGuard::try_lock(self.phys).map(|guard| FolioLock {
+            guard,
+            _folio: core::marker::PhantomData,
+        })
+    }
+
+    /// Lock this folio (`PG_locked`), returning a [`LockedFolio`] that owns
+    /// both the lock and the reference (unlocking before `decref` on drop).
+    #[track_caller]
+    #[inline]
+    pub fn lock_owned(self) -> LockedFolio {
+        let lock = FolioLock {
+            guard: PageGuard::lock(self.phys),
+            _folio: core::marker::PhantomData,
+        };
+        LockedFolio { lock, folio: self }
+    }
+
+    /// Try to lock this folio (`PG_locked`) without sleeping; returns
+    /// `Err(self)` on contention so the caller retains the reference.
+    #[inline]
+    pub fn try_lock_owned(self) -> Result<LockedFolio, Self> {
+        match PageGuard::try_lock(self.phys) {
+            Some(guard) => Ok(LockedFolio {
+                lock: FolioLock {
+                    guard,
+                    _folio: core::marker::PhantomData,
+                },
+                folio: self,
+            }),
+            None => Err(self),
+        }
+    }
+}
+
+impl Drop for Folio {
+    fn drop(&mut self) {
+        crate::FRAME_ALLOCATOR.decref(self.phys.as_u64());
+    }
+}
+
+/// Guard holding `PG_locked` on a live, pinned user/page-cache [`Folio`].
+///
+/// Proves both exclusive `PG_locked` ownership and a writable user/page-cache
+/// RAM frame, so [`Self::zero_range`], [`Self::zero_all`], and
+/// [`Self::zero_from`] are safe.
+#[must_use = "dropping a FolioLock immediately unlocks the page"]
+pub struct FolioLock<'a> {
+    guard: PageGuard,
+    _folio: core::marker::PhantomData<&'a Folio>,
+}
+
+impl<'a> FolioLock<'a> {
+    /// Wrap an existing `PageGuard` known to lock a live, pinned user or
+    /// page-cache frame (e.g., an isolated page under reclaim).
+    ///
+    /// # Safety
+    /// The guarded frame must be a live, pinned user/page-cache RAM frame
+    /// meant to be written (never slab, page-table, or unmapped memory) for
+    /// the entire lifetime `'a`.
+    #[inline]
+    pub unsafe fn from_locked_guard(guard: PageGuard) -> Self {
+        Self {
+            guard,
+            _folio: core::marker::PhantomData,
+        }
+    }
+
+    /// Physical address of the locked folio frame.
+    #[inline]
+    pub fn phys(&self) -> PhysAddr {
+        self.guard.phys()
+    }
+
+    /// Physical address of the locked folio frame as a raw `u64`.
+    #[inline]
+    pub fn phys_u64(&self) -> u64 {
+        self.guard.phys_u64()
+    }
+
+    /// Zero `[off, off + len)` of this locked folio using volatile stores
+    /// (safe even while user mappings may read the page; Linux
+    /// `folio_zero_range`). Panics if the range exceeds `PAGE_SIZE`.
+    #[inline]
+    pub fn zero_range(&self, off: usize, len: usize) {
+        assert!(
+            off.checked_add(len)
+                .is_some_and(|end| end <= 1 << PAGE_SHIFT),
+            "FolioLock::zero_range out of bounds: off={off} len={len}"
+        );
+        if len == 0 {
+            return;
+        }
+        // SAFETY: `FolioLock` proves both `PG_locked` and a pinned, writable
+        // user/page-cache RAM frame (`Folio` invariant), and `[off, off + len)`
+        // was bounds-checked against `PAGE_SIZE`.
+        unsafe { zero_frame_racy(self.guard.phys(), off, len) };
+    }
+
+    /// Zero this entire locked folio (`[0, PAGE_SIZE)`).
+    #[inline]
+    pub fn zero_all(&self) {
+        self.zero_range(0, 1 << PAGE_SHIFT);
+    }
+
+    /// Zero `[from, PAGE_SIZE)` of this locked folio.
+    #[inline]
+    pub fn zero_from(&self, from: usize) {
+        assert!(
+            from <= 1 << PAGE_SHIFT,
+            "FolioLock::zero_from out of bounds: from={from}"
+        );
+        self.zero_range(from, (1 << PAGE_SHIFT) - from);
+    }
+
+    /// Transfer ownership of `PG_locked` (e.g., to an async bio completion)
+    /// without unlocking on drop.
+    #[inline]
+    pub fn disarm(self) {
+        self.guard.disarm();
+    }
+
+    /// Unlock a refcount-frozen page immediately before `free_frozen` without
+    /// waking waiters.
+    #[inline]
+    pub fn unlock_frozen(self) {
+        self.guard.unlock_frozen();
+    }
+}
+
+/// Owned, locked [`Folio`]: holds both `PG_locked` and one `FRAME_ALLOCATOR`
+/// reference. Dropping unlocks `PG_locked` **first** and releases the page
+/// reference **second**.
+#[must_use = "dropping a LockedFolio unlocks and releases the folio"]
+pub struct LockedFolio {
+    // Field order is load-bearing: `lock` drops before `folio`.
+    lock: FolioLock<'static>,
+    folio: Folio,
+}
+
+impl LockedFolio {
+    /// Wrap a physical address whose caller transfers both one owned
+    /// `FRAME_ALLOCATOR` reference and exclusive `PG_locked` ownership on a
+    /// live, writable user/page-cache RAM frame.
+    ///
+    /// # Safety
+    /// Same as [`Folio::from_raw`], plus the caller must already hold
+    /// `PG_locked` on `phys` and transfer ownership of that lock here.
+    #[inline]
+    pub unsafe fn from_locked_raw(phys: PhysAddr) -> Self {
+        // SAFETY: caller contract.
+        let folio = unsafe { Folio::from_raw(phys) };
+        // SAFETY: caller contract.
+        let guard = unsafe { PageGuard::from_locked(phys) };
+        Self {
+            lock: FolioLock {
+                guard,
+                _folio: core::marker::PhantomData,
+            },
+            folio,
+        }
+    }
+
+    /// Physical address of this locked folio frame.
+    #[inline]
+    pub fn phys(&self) -> PhysAddr {
+        self.folio.phys()
+    }
+
+    /// Physical address of this locked folio frame as a raw `u64`.
+    #[inline]
+    pub fn phys_u64(&self) -> u64 {
+        self.folio.phys_u64()
+    }
+
+    /// Borrow the locked folio proof (`&FolioLock<'_>`).
+    #[inline]
+    pub fn as_lock(&self) -> &FolioLock<'_> {
+        &self.lock
+    }
+
+    /// Zero `[off, off + len)` of this locked folio (Linux `folio_zero_range`).
+    #[inline]
+    pub fn zero_range(&self, off: usize, len: usize) {
+        self.lock.zero_range(off, len);
+    }
+
+    /// Zero this entire locked folio (`[0, PAGE_SIZE)`).
+    #[inline]
+    pub fn zero_all(&self) {
+        self.lock.zero_all();
+    }
+
+    /// Zero `[from, PAGE_SIZE)` of this locked folio.
+    #[inline]
+    pub fn zero_from(&self, from: usize) {
+        self.lock.zero_from(from);
+    }
+
+    /// Unlock `PG_locked` and return the still-referenced [`Folio`].
+    #[inline]
+    pub fn unlock(self) -> Folio {
+        let Self { lock, folio } = self;
+        drop(lock);
+        folio
+    }
+
+    /// Pass ownership of `PG_locked` (as a [`FolioLock`] scoped to `&folio`)
+    /// to `f` (e.g., `Aops::read_folio`), returning the still-referenced
+    /// [`Folio`] and `f`'s result.
+    #[inline]
+    pub fn consume_lock<R>(self, f: impl FnOnce(FolioLock<'_>) -> R) -> (Folio, R) {
+        let Self { lock, folio } = self;
+        let r = f(lock);
+        (folio, r)
+    }
+
+    /// Transfer the owned `FRAME_ALLOCATOR` reference (e.g., to a newly
+    /// installed PTE) while returning the armed [`PageGuard`] so the caller
+    /// can keep `PG_locked` held across PTE installation.
+    #[inline]
+    pub fn into_raw_and_guard(self) -> (u64, PageGuard) {
+        let Self { lock, folio } = self;
+        (folio.into_raw_u64(), lock.guard)
     }
 }
 

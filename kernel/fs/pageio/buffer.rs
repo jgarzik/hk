@@ -59,7 +59,7 @@ use crate::fs::inode::Inode;
 use crate::fs::superblock::SuperBlock;
 use crate::mm::PhysAddr;
 use crate::mm::filemap::{self, AddressSpace, PAGE_SIZE};
-use crate::mm::page::{PageGuard, zero_frame_racy};
+use crate::mm::page::{FolioLock, LockedFolio, zero_frame_racy};
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::{page_wait_queue, var_waitqueue};
 use crate::util::error::KernelError;
@@ -1108,8 +1108,8 @@ fn grow_dev_folio(
     size: usize,
 ) -> Result<bool, KernelError> {
     let m = bdev.bd_inode.i_mapping();
-    let guard = filemap::grab(m, index)?;
-    let phys = guard.phys_u64();
+    let page = filemap::grab(m, index)?;
+    let phys = page.phys_u64();
     let mut end_block = 0;
     let mut r = Ok(());
     // SAFETY: `grab` returned it locked
@@ -1132,8 +1132,7 @@ fn grow_dev_folio(
             None => r = Err(KernelError::OutOfMemory),
         },
     }
-    drop(guard);
-    filemap::put_page(phys);
+    drop(page);
     r.map(|()| block < end_block)
 }
 
@@ -1190,15 +1189,11 @@ fn find_get_block_slow(bdev: &BlockDevice, block: u64, atomic: bool) -> Option<B
     let inode = &bdev.bd_inode;
     let m = inode.i_mapping();
     let index = (block << buffer_bits(inode)) / PAGE_SIZE as u64;
-    let phys = filemap::find_get(m, index)?;
-    let found = {
-        let _g = atomic.then(|| m.i_private_lock.lock());
-        let _pg = (!atomic).then(|| PageGuard::lock(PhysAddr::new(phys)));
-        // SAFETY: under the page lock or `i_private_lock`
-        unsafe { folio_buffers(phys) }.and_then(|h| ring_find(bdev, inode, h, block))
-    };
-    filemap::put_page(phys);
-    found
+    let folio = filemap::find_get(m, index)?;
+    let _g = atomic.then(|| m.i_private_lock.lock());
+    let _pg = (!atomic).then(|| folio.lock());
+    // SAFETY: under the page lock or `i_private_lock`
+    unsafe { folio_buffers(folio.phys_u64()) }.and_then(|h| ring_find(bdev, inode, h, block))
 }
 
 /// The mapped buffer of `block` in the ring at `head`, referenced
@@ -1480,7 +1475,12 @@ fn discard_buffer(bh: &BufferHead) {
 /// were truncated (Linux block_invalidate_folio): the buffers wholly
 /// inside are discarded (no dirty one left, no I/O on them), and all of
 /// them released if the whole page went
-pub fn block_invalidate_folio(m: &AddressSpace, page: &PageGuard, offset: usize, length: usize) {
+pub fn block_invalidate_folio(
+    m: &AddressSpace,
+    page: &FolioLock<'_>,
+    offset: usize,
+    length: usize,
+) {
     let phys = page.phys_u64();
     let stop = offset + length;
     assert!(stop <= PAGE_SIZE, "block_invalidate_folio: past the page");
@@ -1569,11 +1569,12 @@ pub fn clean_bdev_aliases(bdev: &BlockDevice, block: u64, len: u64) {
     let mut index = (block << bits) / PAGE_SIZE as u64;
     let end = ((block + len - 1) << bits) / PAGE_SIZE as u64;
     while index <= end {
-        let Some((i, phys)) = filemap::find_get_range(m, index, end) else {
+        let Some((i, folio)) = filemap::find_get_range(m, index, end) else {
             return;
         };
+        let phys = folio.phys_u64();
         if filemap::folio_private(phys).is_some() {
-            let _guard = PageGuard::lock(PhysAddr::new(phys));
+            let _lock = folio.lock();
             // Rechecked under the page lock, which pins the buffers
             // SAFETY: under the page lock
             if let Some(head) = unsafe { folio_buffers(phys) } {
@@ -1590,7 +1591,7 @@ pub fn clean_bdev_aliases(bdev: &BlockDevice, block: u64, len: u64) {
                 }
             }
         }
-        filemap::put_page(phys);
+        drop(folio);
         index = i + 1;
         crate::task::percpu::cond_resched();
     }
@@ -1605,7 +1606,7 @@ pub fn clean_bdev_aliases(bdev: &BlockDevice, block: u64, len: u64) {
 /// block_read_full_folio): unmapped blocks are mapped by `get_block`
 /// (holes zeroed), the others read asynchronously. The page is
 /// unlocked when the read ends, uptodate if every block is.
-pub fn block_read_full_folio(inode: &Inode, page: PageGuard, get_block: GetBlock) {
+pub fn block_read_full_folio(inode: &Inode, page: FolioLock<'_>, get_block: GetBlock) {
     let phys = page.phys_u64();
     let limit = inode.get_size();
     // SAFETY: `page` holds the page lock until the read ends (transferred to
@@ -1628,8 +1629,7 @@ pub fn block_read_full_folio(inode: &Inode, page: PageGuard, get_block: GetBlock
                 page_error = true;
             }
             if !bh.mapped() {
-                // SAFETY: `page` is a pinned, locked page-cache frame for `inode`.
-                unsafe { page.zero_range(bh.offset(), bh.size()) };
+                page.zero_range(bh.offset(), bh.size());
                 if !err {
                     bh.set_uptodate();
                 }
@@ -1677,7 +1677,7 @@ pub fn block_read_full_folio(inode: &Inode, page: PageGuard, get_block: GetBlock
 /// failed (its buffer marked by `mark_buffer_write_io_error`).
 pub fn block_write_full_folio_locked(
     inode: &Inode,
-    page: &PageGuard,
+    page: &FolioLock<'_>,
     get_block: GetBlock,
 ) -> Result<(), KernelError> {
     let phys = page.phys_u64();
@@ -1780,7 +1780,7 @@ fn collect_writes(head: &BufferHead, sent: &mut [*const BufferHead; MAX_BUF_PER_
 /// zeroed first (it may be mapped); one wholly past it is not written
 pub fn block_write_full_folio(
     inode: &Inode,
-    page: &PageGuard,
+    page: &FolioLock<'_>,
     get_block: GetBlock,
 ) -> Result<(), KernelError> {
     let phys = page.phys_u64();
@@ -1792,8 +1792,7 @@ pub fn block_write_full_folio(
     if pos >= size {
         return Ok(());
     }
-    // SAFETY: `page` is a pinned, locked page-cache frame for `inode`.
-    unsafe { page.zero_from((size - pos) as usize) };
+    page.zero_from((size - pos) as usize);
     block_write_full_folio_locked(inode, page, get_block)
 }
 
@@ -1808,7 +1807,7 @@ pub(crate) fn clean_bdev_bh_alias(bh: &BufferHead) {
 /// New buffers of the locked page in [from, to) are zeroed if the page
 /// is not uptodate, marked uptodate and dirty, and no longer new (Linux
 /// folio_zero_new_buffers)
-pub fn folio_zero_new_buffers(page: &PageGuard, from: usize, to: usize) {
+pub fn folio_zero_new_buffers(page: &FolioLock<'_>, from: usize, to: usize) {
     let phys = page.phys_u64();
     // SAFETY: `page` holds the page lock
     let Some(head) = (unsafe { folio_buffers(phys) }) else {
@@ -1820,8 +1819,7 @@ pub fn folio_zero_new_buffers(page: &PageGuard, from: usize, to: usize) {
         if bh.new_block() && block_end > from && block_start < to {
             if !filemap::uptodate(phys) {
                 let (s, e) = (from.max(block_start), to.min(block_end));
-                // SAFETY: `page` is a pinned, locked page-cache frame with buffers attached.
-                unsafe { page.zero_range(s, e - s) };
+                page.zero_range(s, e - s);
                 bh.set_uptodate();
             }
             bh.clear(BH_NEW);
@@ -1831,18 +1829,13 @@ pub fn folio_zero_new_buffers(page: &PageGuard, from: usize, to: usize) {
     }
 }
 
-/// Zero [s1, e1) and [s2, e2) of the locked page-cache frame (Linux folio_zero_segments)
-///
-/// # Safety
-/// `page` must guard a live, pinned page-cache frame meant to be written.
-unsafe fn zero_segments(page: &PageGuard, s1: usize, e1: usize, s2: usize, e2: usize) {
+/// Zero [s1, e1) and [s2, e2) of the locked folio (Linux folio_zero_segments)
+fn zero_segments(page: &FolioLock<'_>, s1: usize, e1: usize, s2: usize, e2: usize) {
     if e1 > s1 {
-        // SAFETY: caller contract.
-        unsafe { page.zero_range(s1, e1 - s1) };
+        page.zero_range(s1, e1 - s1);
     }
     if e2 > s2 {
-        // SAFETY: caller contract.
-        unsafe { page.zero_range(s2, e2 - s2) };
+        page.zero_range(s2, e2 - s2);
     }
 }
 
@@ -1852,7 +1845,7 @@ unsafe fn zero_segments(page: &PageGuard, s1: usize, e1: usize, s2: usize, e2: u
 /// part read in
 pub fn block_write_begin_int(
     inode: &Inode,
-    page: &PageGuard,
+    page: &FolioLock<'_>,
     pos: u64,
     len: usize,
     get_block: GetBlock,
@@ -1895,8 +1888,7 @@ pub fn block_write_begin_int(
                     continue;
                 }
                 if be > to || bs < from {
-                    // SAFETY: `page` is a pinned, locked page-cache frame for `inode`.
-                    unsafe { zero_segments(page, to, be, bs, from) };
+                    zero_segments(page, to, be, bs, from);
                 }
                 continue;
             }
@@ -1927,7 +1919,7 @@ pub fn block_write_begin_int(
 /// Bytes [from, to) of the locked `page` were written: their buffers are
 /// uptodate and dirty, and the page uptodate if every buffer now is
 /// (Linux block_commit_write)
-pub fn block_commit_write(page: &PageGuard, from: usize, to: usize) {
+pub fn block_commit_write(page: &FolioLock<'_>, from: usize, to: usize) {
     let phys = page.phys_u64();
     // SAFETY: `page` holds the page lock
     let Some(head) = (unsafe { folio_buffers(phys) }) else {
@@ -1966,15 +1958,10 @@ pub fn block_write_begin(
     pos: u64,
     len: usize,
     get_block: GetBlock,
-) -> Result<PageGuard, KernelError> {
+) -> Result<LockedFolio, KernelError> {
     let index = pos / PAGE_SIZE as u64;
     let page = filemap::grab(inode.i_mapping(), index)?;
-    if let Err(e) = block_write_begin_int(inode, &page, pos, len, get_block) {
-        let phys = page.phys_u64();
-        drop(page);
-        filemap::put_page(phys);
-        return Err(e);
-    }
+    block_write_begin_int(inode, page.as_lock(), pos, len, get_block)?;
     Ok(page)
 }
 
@@ -1982,7 +1969,7 @@ pub fn block_write_begin(
 /// (Linux block_write_end): a short copy into a page that is not
 /// uptodate counts as none (a partly written buffer could be read over
 /// by read_folio). The bytes committed.
-pub fn block_write_end(page: &PageGuard, pos: u64, len: usize, copied: usize) -> usize {
+pub fn block_write_end(page: &FolioLock<'_>, pos: u64, len: usize, copied: usize) -> usize {
     let phys = page.phys_u64();
     let start = (pos % PAGE_SIZE as u64) as usize;
     let mut copied = copied;
@@ -2006,16 +1993,14 @@ pub fn generic_write_end(
     pos: u64,
     len: usize,
     copied: usize,
-    page: PageGuard,
+    page: LockedFolio,
 ) -> usize {
-    let phys = page.phys_u64();
-    let copied = block_write_end(&page, pos, len, copied);
+    let copied = block_write_end(page.as_lock(), pos, len, copied);
     let grown = pos + copied as u64 > inode.get_size();
     if grown {
         inode.set_size(pos + copied as u64);
     }
     drop(page);
-    filemap::put_page(phys);
     if grown {
         crate::fs::pageio::fs_writeback::mark_inode_dirty(inode);
     }
@@ -2036,8 +2021,7 @@ fn round_bytes(bytes: &AtomicU64, blocksize: u64) {
 fn cont_zero(inode: &Inode, pos: u64, len: usize) -> Result<(), KernelError> {
     let a = inode.i_mapping().aops();
     let page = a.write_begin(inode, pos, len)?;
-    // SAFETY: `write_begin` returned a pinned, locked page-cache frame for `inode`.
-    unsafe { page.zero_range((pos % PAGE_SIZE as u64) as usize, len) };
+    page.zero_range((pos % PAGE_SIZE as u64) as usize, len);
     let n = a.write_end(inode, pos, len, len, page);
     // Linux BUG_ON(err != len): a whole copy is always committed
     debug_assert_eq!(n, len);
@@ -2081,7 +2065,7 @@ pub fn cont_write_begin(
     len: usize,
     get_block: GetBlock,
     bytes: &AtomicU64,
-) -> Result<PageGuard, KernelError> {
+) -> Result<LockedFolio, KernelError> {
     cont_expand_zero(inode, pos, bytes)?;
     if pos + len as u64 > bytes.load(Ordering::Relaxed) {
         round_bytes(bytes, buffer_size(inode) as u64);
@@ -2132,13 +2116,11 @@ pub fn block_truncate_page(
                 bh_read_locked(guard, true)?;
             }
         }
-        // SAFETY: `page` is a pinned, locked page-cache frame from `filemap::grab`.
-        unsafe { page.zero_range(offset, blocksize - length) };
+        page.zero_range(offset, blocksize - length);
         mark_buffer_dirty(bh);
         Ok(())
     })();
     drop(page);
-    filemap::put_page(phys);
     r
 }
 
@@ -2164,7 +2146,7 @@ pub fn generic_cont_expand_simple(inode: &Inode, size: u64) -> Result<(), Kernel
 
 /// The bytes [from, from + count) of the locked `page` are all in uptodate
 /// buffers (Linux block_is_partially_uptodate)
-pub fn block_is_partially_uptodate(page: &PageGuard, from: usize, count: usize) -> bool {
+pub fn block_is_partially_uptodate(page: &FolioLock<'_>, from: usize, count: usize) -> bool {
     // SAFETY: `page` holds the page lock
     let Some(head) = (unsafe { folio_buffers(page.phys_u64()) }) else {
         return false;

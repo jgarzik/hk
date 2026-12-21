@@ -815,12 +815,11 @@ fn parse_header(hdr: &[u8; PAGE_SIZE], size: u64) -> Result<u64, KernelError> {
 /// A swap area's header page, read through the page cache of its file
 /// or device inode (Linux read_mapping_folio); `hdr` is a page long
 fn read_header(inode: &Inode, hdr: &mut [u8]) -> Result<(), KernelError> {
-    let phys = crate::mm::filemap::read_page(inode, 0)?;
+    let folio = crate::mm::filemap::read_page(inode, 0)?;
     assert!(hdr.len() <= PAGE_SIZE);
-    // SAFETY: a page-cache page our reference keeps allocated; `hdr`
+    // SAFETY: a page-cache folio our reference keeps allocated; `hdr`
     // is at most a page
-    unsafe { crate::mm::page::copy_from_frame_racy(hdr, crate::mm::PhysAddr::new(phys), 0) };
-    crate::mm::filemap::put_page(phys);
+    unsafe { crate::mm::page::copy_from_frame_racy(hdr, folio.phys(), 0) };
     Ok(())
 }
 
