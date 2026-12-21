@@ -211,7 +211,14 @@ check_cpython() {
     # multiprocessing, SQLite, TLS/SSL, asyncio, FTP/IMAP, and sockets).
     # Exclude IPPROTO_UDPLITE subtests from test_socket: upstream Linux 6.13+
     # removed UDP-Lite (CONFIG_INET_UDPLITE) completely.
-    python3 -m test -j4 --timeout=120 -i '*UDPLITE*' \
+    # Under emulated aarch64 TCG, reduce worker concurrency and raise the
+    # per-test timeout so reference Linux arm64 does not time out.
+    local jobs=4 tmo=120
+    if [ "$(uname -m)" = "aarch64" ]; then
+        jobs=2
+        tmo=360
+    fi
+    python3 -m test -j"$jobs" --timeout="$tmo" -i '*UDPLITE*' \
         test_os test_posix test_io test_fileio test_select test_selectors \
         test_socket test_subprocess test_signal \
         test_threading test_mmap test_fcntl test_epoll test_poll \
