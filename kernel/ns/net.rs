@@ -76,6 +76,10 @@ pub struct NetNamespace {
     /// net->ipv4.dev_addr_genid): a lock-free counter
     pub dev_addr_genid: AtomicU32,
 
+    /// Counts the changes of the devices' IPv6 addresses (Linux
+    /// net->ipv6.dev_addr_genid): a lock-free counter
+    pub dev6_addr_genid: AtomicU32,
+
     /// Next interface index (Linux dev_new_index; lo gets 1)
     next_ifindex: AtomicU32,
 
@@ -107,6 +111,11 @@ pub struct NetNamespace {
     /// copy (Linux net->ipv4.devconf_all / devconf_dflt)
     pub devconf_all: crate::net::inet::devconf::DevConf,
     pub devconf_dflt: crate::net::inet::devconf::DevConf,
+
+    /// IPv6 device configuration: "all" and "default" (Linux
+    /// net->ipv6.devconf_all / devconf_dflt)
+    pub devconf6_all: crate::net::inet6::devconf::DevConf6,
+    pub devconf6_dflt: crate::net::inet6::devconf::DevConf6,
 
     /// Its sysctl registration, held by its /proc/sys/net inodes
     /// (Linux net->sysctls' headers)
@@ -221,6 +230,10 @@ impl NetNamespace {
             .copy_from(&crate::net::INIT_NET_NS.devconf_all);
         ns.devconf_dflt
             .copy_from(&crate::net::INIT_NET_NS.devconf_dflt);
+        ns.devconf6_all
+            .copy_from(&crate::net::INIT_NET_NS.devconf6_all);
+        ns.devconf6_dflt
+            .copy_from(&crate::net::INIT_NET_NS.devconf6_dflt);
         // ... and its tcp_rmem / tcp_wmem
         let init = &crate::net::INIT_NET_NS.sysctl;
         for (d, s) in [
@@ -274,6 +287,7 @@ impl NetNamespace {
             devices: RcuList::new(),
             dev_base_seq: AtomicU32::new(1),
             dev_addr_genid: AtomicU32::new(0),
+            dev6_addr_genid: AtomicU32::new(0),
             next_ifindex: AtomicU32::new(1),
             fib,
             nexthops: crate::net::inet::nexthop::NhTable::new(),
@@ -284,6 +298,8 @@ impl NetNamespace {
             sysctl: Default::default(),
             devconf_all: crate::net::inet::devconf::DevConf::all(),
             devconf_dflt: crate::net::inet::devconf::DevConf::dflt(),
+            devconf6_all: crate::net::inet6::devconf::DevConf6::all(),
+            devconf6_dflt: crate::net::inet6::devconf::DevConf6::dflt(),
             sysctls,
             frags: Default::default(),
             peers: Default::default(),
@@ -440,8 +456,9 @@ impl NetNamespace {
         };
         dev.set_net(self, idx);
         dev.set_registered(&dev);
-        // Linux inetdev_init from the NETDEV_REGISTER notifier
+        // Linux inetdev_init / ipv6_add_dev from the NETDEV_REGISTER notifier
         dev.in_dev().init(self, &dev.name());
+        dev.in6_dev().init(self, dev.mtu(), &dev.name());
         crate::net::inet::netconf::notify_new(self, &dev);
         self.list_device_inner(dev.clone());
         // NETDEV_REGISTER: rules naming it take its index (Linux

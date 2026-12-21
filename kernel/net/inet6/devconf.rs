@@ -1,0 +1,215 @@
+//! IPv6 per-device configuration (Linux `net/ipv6/addrconf.c`:
+//! `struct ipv6_devconf`, `ipv6_devconf`, `ipv6_devconf_dflt`).
+//!
+//! Each namespace keeps an `all` and `default` set (`NetNamespace.devconf6_all`,
+//! `devconf6_dflt`) and each device keeps its own (`Inet6Dev.cnf`), initialized
+//! from `default` on registration. Values are atomics read locklessly
+//! (`Ordering::Relaxed`).
+
+use core::sync::atomic::{AtomicI32, Ordering::Relaxed};
+
+use crate::net::NetNamespace;
+use crate::net::device::NetDevice;
+use crate::net::ipv6::{IPV6_DEFAULT_HOPLIMIT, IPV6_MIN_MTU};
+
+/// Address generation modes (Linux `in6_addr_gen_mode` in `include/uapi/linux/if_link.h`).
+pub mod addr_gen {
+    pub const EUI64: i32 = 0;
+    pub const NONE: i32 = 1;
+    pub const STABLE_PRIVACY: i32 = 2;
+    pub const RANDOM: i32 = 3;
+}
+
+/// Attribute indices matching Linux `DEVCONF_*` (`include/uapi/linux/ipv6.h`).
+pub mod ci {
+    pub const FORWARDING: usize = 0;
+    pub const HOPLIMIT: usize = 1;
+    pub const MTU6: usize = 2;
+    pub const ACCEPT_RA: usize = 3;
+    pub const ACCEPT_REDIRECTS: usize = 4;
+    pub const AUTOCONF: usize = 5;
+    pub const DAD_TRANSMITS: usize = 6;
+    pub const RTR_SOLICITS: usize = 7;
+    pub const RTR_SOLICIT_INTERVAL: usize = 8;
+    pub const RTR_SOLICIT_DELAY: usize = 9;
+    pub const USE_TEMPADDR: usize = 10;
+    pub const TEMP_VALID_LFT: usize = 11;
+    pub const TEMP_PREFERED_LFT: usize = 12;
+    pub const REGEN_MAX_RETRY: usize = 13;
+    pub const MAX_DESYNC_FACTOR: usize = 14;
+    pub const MAX_ADDRESSES: usize = 15;
+    pub const FORCE_MLD_VERSION: usize = 16;
+    pub const ACCEPT_RA_DEFRTR: usize = 17;
+    pub const ACCEPT_RA_PINFO: usize = 18;
+    pub const ACCEPT_RA_RTR_PREF: usize = 19;
+    pub const RTR_PROBE_INTERVAL: usize = 20;
+    pub const ACCEPT_RA_RT_INFO_MAX_PLEN: usize = 21;
+    pub const PROXY_NDP: usize = 22;
+    pub const OPTIMISTIC_DAD: usize = 23;
+    pub const ACCEPT_SOURCE_ROUTE: usize = 24;
+    pub const MC_FORWARDING: usize = 25;
+    pub const DISABLE_IPV6: usize = 26;
+    pub const ACCEPT_DAD: usize = 27;
+    pub const FORCE_TLLAO: usize = 28;
+    pub const NDISC_NOTIFY: usize = 29;
+    pub const MLDV1_UNSOLICITED_REPORT_INTERVAL: usize = 30;
+    pub const MLDV2_UNSOLICITED_REPORT_INTERVAL: usize = 31;
+    pub const SUPPRESS_FRAG_NDISC: usize = 32;
+    pub const ACCEPT_RA_FROM_LOCAL: usize = 33;
+    pub const USE_OPTIMISTIC: usize = 34;
+    pub const ACCEPT_RA_MTU: usize = 35;
+    pub const STABLE_SECRET: usize = 36;
+    pub const USE_OIF_ADDRS_ONLY: usize = 37;
+    pub const ACCEPT_RA_MIN_HOP_LIMIT: usize = 38;
+    pub const IGNORE_ROUTES_WITH_LINKDOWN: usize = 39;
+    pub const DROP_UNICAST_IN_L2_MULTICAST: usize = 40;
+    pub const DROP_UNSOLICITED_NA: usize = 41;
+    pub const KEEP_ADDR_ON_DOWN: usize = 42;
+    pub const RTR_SOLICIT_MAX_INTERVAL: usize = 43;
+    pub const SEG6_ENABLED: usize = 44;
+    pub const SEG6_REQUIRE_HMAC: usize = 45;
+    pub const ENHANCED_DAD: usize = 46;
+    pub const ADDR_GEN_MODE: usize = 47;
+    pub const DISABLE_POLICY: usize = 48;
+    pub const ACCEPT_RA_RT_INFO_MIN_PLEN: usize = 49;
+    pub const NDISC_TCLASS: usize = 50;
+    pub const RPL_SEG_ENABLED: usize = 51;
+    pub const RA_DEFRTR_METRIC: usize = 52;
+    pub const IOAM6_ENABLED: usize = 53;
+    pub const IOAM6_ID: usize = 54;
+    pub const IOAM6_ID_WIDE: usize = 55;
+    pub const NDISC_EVICT_NOCARRIER: usize = 56;
+    pub const ACCEPT_UNTRACKED_NA: usize = 57;
+    pub const ACCEPT_RA_MIN_LFT: usize = 58;
+    pub const FORCE_FORWARDING: usize = 59;
+    pub const MAX: usize = 60;
+}
+
+/// IPv6 per-device configuration array (Linux `struct ipv6_devconf`).
+pub struct DevConf6 {
+    data: [AtomicI32; ci::MAX],
+}
+
+type Init = &'static [(usize, i32)];
+
+/// Common defaults matching Linux `net/ipv6/addrconf.c` (`ipv6_devconf` / `ipv6_devconf_dflt`).
+const COMMON_INIT: Init = &[
+    (ci::HOPLIMIT, IPV6_DEFAULT_HOPLIMIT as i32),
+    (ci::MTU6, IPV6_MIN_MTU as i32),
+    (ci::ACCEPT_RA, 1),
+    (ci::ACCEPT_REDIRECTS, 1),
+    (ci::AUTOCONF, 1),
+    (ci::DAD_TRANSMITS, 1),
+    (ci::RTR_SOLICITS, -1),
+    (ci::RTR_SOLICIT_INTERVAL, 4000),
+    (ci::RTR_SOLICIT_MAX_INTERVAL, 3_600_000),
+    (ci::RTR_SOLICIT_DELAY, 1000),
+    (ci::TEMP_VALID_LFT, 604_800),
+    (ci::TEMP_PREFERED_LFT, 86_400),
+    (ci::REGEN_MAX_RETRY, 3),
+    (ci::MAX_DESYNC_FACTOR, 600),
+    (ci::MAX_ADDRESSES, 16),
+    (ci::ACCEPT_RA_DEFRTR, 1),
+    (ci::ACCEPT_RA_PINFO, 1),
+    (ci::ACCEPT_RA_RTR_PREF, 1),
+    (ci::RTR_PROBE_INTERVAL, 60_000),
+    (ci::MLDV1_UNSOLICITED_REPORT_INTERVAL, 10_000),
+    (ci::MLDV2_UNSOLICITED_REPORT_INTERVAL, 1000),
+    (ci::SUPPRESS_FRAG_NDISC, 1),
+    (ci::ACCEPT_RA_MTU, 1),
+    (ci::ACCEPT_RA_MIN_HOP_LIMIT, 1),
+    (ci::ENHANCED_DAD, 1),
+    (ci::ADDR_GEN_MODE, addr_gen::EUI64),
+    (ci::RA_DEFRTR_METRIC, 1024),
+    (ci::NDISC_EVICT_NOCARRIER, 1),
+];
+
+impl DevConf6 {
+    fn from_common() -> Self {
+        let c = Self {
+            data: [const { AtomicI32::new(0) }; ci::MAX],
+        };
+        for &(i, v) in COMMON_INIT {
+            c.data[i].store(v, Relaxed);
+        }
+        c
+    }
+
+    /// Linux `ipv6_devconf` (`all`): `accept_dad = 0`.
+    pub fn all() -> Self {
+        Self::from_common()
+    }
+
+    /// Linux `ipv6_devconf_dflt` (`default`): `accept_dad = 1`.
+    pub fn dflt() -> Self {
+        let c = Self::from_common();
+        c.data[ci::ACCEPT_DAD].store(1, Relaxed);
+        c
+    }
+
+    pub fn get(&self, i: usize) -> i32 {
+        self.data[i].load(Relaxed)
+    }
+
+    pub fn set(&self, i: usize, v: i32) {
+        self.data[i].store(v, Relaxed);
+    }
+
+    pub fn copy_from(&self, src: &Self) {
+        for (d, s) in self.data.iter().zip(src.data.iter()) {
+            d.store(s.load(Relaxed), Relaxed);
+        }
+    }
+
+    /// Export the `DEVCONF_*` array in Linux `IFLA_INET6_CONF` order.
+    pub fn export_array(&self) -> [i32; ci::MAX] {
+        let mut out = [0i32; ci::MAX];
+        for (d, s) in out.iter_mut().zip(self.data.iter()) {
+            *d = s.load(Relaxed);
+        }
+        out
+    }
+}
+
+/// Effective IPv6 forwarding on `dev` (Linux `idev->cnf.forwarding`).
+pub fn forwarding(dev: &NetDevice) -> bool {
+    dev.in6_dev().cnf.get(ci::FORWARDING) != 0
+}
+
+/// Effective IPv6 disable flag on `dev` (`all || dev`).
+pub fn disabled(net: &NetNamespace, dev: &NetDevice) -> bool {
+    net.devconf6_all.get(ci::DISABLE_IPV6) != 0 || dev.in6_dev().cnf.get(ci::DISABLE_IPV6) != 0
+}
+
+/// Effective IPv6 hop limit for `dev` (clamped to `1..=255`).
+pub fn hop_limit(dev: &NetDevice) -> u8 {
+    let v = dev.in6_dev().cnf.get(ci::HOPLIMIT);
+    if (1..=255).contains(&v) {
+        v as u8
+    } else {
+        IPV6_DEFAULT_HOPLIMIT
+    }
+}
+
+/// Effective IPv6 MTU for `dev` (at least `IPV6_MIN_MTU`, at most device MTU).
+pub fn mtu6(dev: &NetDevice) -> u32 {
+    let dev_mtu = dev.mtu();
+    let cnf_mtu = dev.in6_dev().cnf.get(ci::MTU6).max(0) as u32;
+    if cnf_mtu >= IPV6_MIN_MTU {
+        cnf_mtu.min(dev_mtu).max(IPV6_MIN_MTU)
+    } else {
+        dev_mtu.max(IPV6_MIN_MTU)
+    }
+}
+
+/// Effective `accept_ra` on `dev` (Linux `addrconf_accept_ra`: 0 off,
+/// 1 accept if not forwarding, 2 accept even when forwarding).
+pub fn accept_ra(dev: &NetDevice) -> bool {
+    let v = dev.in6_dev().cnf.get(ci::ACCEPT_RA);
+    v >= 2 || (v == 1 && !forwarding(dev))
+}
+
+/// Effective `autoconf` on `dev`.
+pub fn autoconf(dev: &NetDevice) -> bool {
+    dev.in6_dev().cnf.get(ci::AUTOCONF) != 0
+}

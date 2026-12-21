@@ -70,7 +70,9 @@ pub mod filter;
 pub mod gso;
 pub mod icmp;
 pub mod inet;
+pub mod inet6;
 pub mod ipv4;
+pub mod ipv6;
 #[path = "core/link_watch.rs"]
 pub mod link_watch;
 pub mod mib;
@@ -109,6 +111,7 @@ pub mod wmem;
 pub use device::{NetDevice, NetDeviceOps, NetDeviceStats};
 pub use ethernet::EtherType;
 pub use ipv4::Ipv4Addr;
+pub use ipv6::Ipv6Addr;
 pub use skb::SkBuff;
 
 use crate::util::error::KernelError;

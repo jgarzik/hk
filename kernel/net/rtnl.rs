@@ -138,6 +138,7 @@ pub fn dev_set_promiscuity(rtnl: &RtnlGuard, dev: &NetDevice, inc: i32) {
 /// NETDEV_UP: the addresses' routes, then the packet sockets
 fn netdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     ifaddr::inetdev_up(rtnl, net, dev);
+    crate::net::inet6::ifaddr::inet6dev_up(rtnl, net, dev);
     crate::net::packet::netdev_up(net, dev);
 }
 
@@ -145,6 +146,7 @@ fn netdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
 /// it get ENETDOWN
 fn netdev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     ifaddr::inetdev_down(rtnl, net, dev);
+    crate::net::inet6::ifaddr::inet6dev_down(rtnl, net, dev);
     crate::net::packet::netdev_down(net, dev);
 }
 
@@ -212,6 +214,7 @@ fn netdev_unregister_notify(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetD
     // inetdev_destroy's fib_disable_ip flushes its ARP entries too
     // (Linux fib_netdev_event -> fib_disable_ip -> arp_ifdown)
     ifaddr::inetdev_destroy(rtnl, net, dev);
+    crate::net::inet6::ifaddr::inet6dev_destroy(rtnl, net, dev);
     crate::net::packet::netdev_unregister(rtnl, net, dev);
     // Rules naming it detach (Linux fib_rules_event's detach_rules)
     net.fib.rules.detach(dev);

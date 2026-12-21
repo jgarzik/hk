@@ -10,6 +10,7 @@ use crate::sync::spin::RwLock;
 use crate::net::KernelError;
 use crate::net::dev_addr::{HwAddr, HwAddrs, RxMode};
 use crate::net::inet::ifaddr::InDevice;
+use crate::net::inet6::ifaddr::Inet6Dev;
 use crate::net::skb::SkBuff;
 use crate::task::workqueue::{SYSTEM_WQ, Work};
 use crate::util::kalloc::try_arc;
@@ -379,9 +380,13 @@ pub struct NetDevice {
     /// Device statistics
     pub stats: NetDeviceStats,
 
-    /// IPv4 state and addresses (Linux ip_ptr, an in_device; IPv6
-    /// adds an inet6_dev): read under RCU, changed under RTNL
+    /// IPv4 state and addresses (Linux ip_ptr, an in_device): read under
+    /// RCU, changed under RTNL
     ip_ptr: InDevice,
+
+    /// IPv6 state and addresses (Linux ip6_ptr, an inet6_dev): read under
+    /// RCU, changed under RTNL
+    ip6_ptr: Inet6Dev,
 
     /// Network namespace the device lives in (weak: the namespace owns
     /// its devices). Thread context only; read on every received packet.
@@ -464,6 +469,9 @@ pub struct NetDevice {
     /// Its ARP entries (Linux dev->neighbours[NEIGH_ARP_TABLE]), under
     /// the ARP table's lock
     pub neighbours: crate::net::neigh::DevNeighbours,
+    /// Its NDP entries (Linux dev->neighbours[NEIGH_ND_TABLE]), under
+    /// the ND table's lock
+    pub neighbours6: crate::net::neigh::DevNeighbours,
     /// On the unregistration todo list (Linux todo_list; `net::rtnl`)
     todo_list: crate::util::list::Link,
 }
@@ -496,6 +504,7 @@ impl NetDevice {
             features,
             stats: NetDeviceStats::default(),
             ip_ptr: InDevice::default(),
+            ip6_ptr: Inet6Dev::default(),
             net: RwLock::new(Weak::new()),
             carrier: AtomicBool::new(true),
             this: spin::Once::new(),
@@ -526,6 +535,7 @@ impl NetDevice {
             kdev: spin::Once::new(),
             dev_list: crate::util::list::Link::new(),
             neighbours: crate::net::neigh::dev_neighbours(),
+            neighbours6: crate::net::neigh::dev_neighbours(),
             todo_list: crate::util::list::Link::new(),
         }
     }
@@ -1153,6 +1163,11 @@ impl NetDevice {
     /// IPv4 state: the addresses (Linux __in_dev_get_rcu)
     pub fn in_dev(&self) -> &InDevice {
         &self.ip_ptr
+    }
+
+    /// IPv6 state: the addresses (Linux __in6_dev_get)
+    pub fn in6_dev(&self) -> &Inet6Dev {
+        &self.ip6_ptr
     }
 
     /// Transmit a packet. The driver counts those it sent, at the time
