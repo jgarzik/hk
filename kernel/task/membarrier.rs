@@ -123,13 +123,13 @@ pub fn sys_membarrier(cmd: i32, flags: u32, _cpu_id: i32) -> KernelResult<i64> {
 }
 
 /// Full barrier, run on each interrupted CPU (Linux ipi_mb)
-fn ipi_mb(_: usize) {
+fn ipi_mb() {
     fence(Ordering::SeqCst);
 }
 
 /// Full barrier plus instruction-stream serialization (Linux
 /// ipi_sync_core)
-fn ipi_sync_core(_: usize) {
+fn ipi_sync_core() {
     fence(Ordering::SeqCst);
     crate::arch::barrier::sync_core();
 }
@@ -148,7 +148,7 @@ fn ipi_sync_state(mm: &Mm) {
 /// Run `f` on the other active CPUs whose scheduler `pick` selects and
 /// wait for all, between full barriers on this one (Linux guard(mb)
 /// around smp_call_function_many)
-fn barrier_cpus(f: fn(usize), pick: impl Fn(&PerCpuScheduler) -> bool) {
+fn barrier_cpus(f: fn(), pick: impl Fn(&PerCpuScheduler) -> bool) {
     fence(Ordering::SeqCst);
     let mut mask = CpuSet::default();
     for cpu in crate::smp::active_cpus().iter() {
@@ -156,7 +156,7 @@ fn barrier_cpus(f: fn(usize), pick: impl Fn(&PerCpuScheduler) -> bool) {
             mask.set(cpu);
         }
     }
-    crate::smp::smp_call_function_many(&mask, f, 0, true);
+    crate::smp::smp_call_function_many(&mask, f, true);
     fence(Ordering::SeqCst);
 }
 
@@ -197,7 +197,7 @@ fn private_expedited(flags: u32) -> KernelResult<()> {
         // This CPU too (Linux on_each_cpu_mask): the caller may move and
         // another thread of the address space take its place here
         barrier_cpus(ipi_sync_core, |s| s.curr_mm.load(Ordering::Relaxed) == me);
-        ipi_sync_core(0);
+        ipi_sync_core();
     } else {
         barrier_cpus(ipi_mb, |s| s.curr_mm.load(Ordering::Relaxed) == me);
     }

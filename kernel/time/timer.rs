@@ -454,8 +454,7 @@ pub fn run_local() {
 
 /// `ktimers/N`: runs CPU N's SOFT timer and hrtimer callbacks (Linux
 /// ktimers / the TIMER and HRTIMER softirqs)
-fn ktimers(cpu: usize) {
-    let cpu = cpu as u32;
+fn ktimers(cpu: u32) {
     let soft = &BASES.get(cpu)[1];
     loop {
         soft.wq.wait_event(|| {
@@ -495,10 +494,9 @@ pub fn start_ktimers() {
         let name = alloc::format!("ktimers/{}", cpu);
         if let Err(e) = crate::task::kthread::kthread_run_prio(
             &name,
-            ktimers,
-            cpu as usize,
             Some(cpu),
             crate::task::PRIORITY_HIGH,
+            move || ktimers(cpu),
         ) {
             crate::printkln!("timer: cannot start {}: {:?}", name, e);
         }

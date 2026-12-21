@@ -30,8 +30,10 @@ const RTCCR: usize = 0x00C; // Control Register
 
 /// Early-boot PL031 MMIO window (mapped for the kernel's lifetime).
 static EARLY_RTC: IoMem = {
-    // SAFETY: `PL031_BASE` is the PL031 4 KiB MMIO block, mapped by early page tables.
-    unsafe { IoMem::new(NonNull::new(PL031_BASE as *mut u8).unwrap(), PL031_LEN) }
+    const { assert!(PL031_BASE != 0) };
+    // SAFETY: `PL031_BASE` is non-zero (asserted above) and maps the PL031
+    // 4 KiB MMIO block in the early page tables.
+    unsafe { IoMem::new(NonNull::new_unchecked(PL031_BASE as *mut u8), PL031_LEN) }
 };
 
 /// Read the current time from the PL031 RTC (early boot)

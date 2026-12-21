@@ -715,7 +715,7 @@ pub unsafe fn device_create_raw(args: HkDeviceCreateArgs) -> ModResult<DeviceRef
         return Err(err);
     }
     // SAFETY: `hk_device_create` returned an owned `Arc<Device>`.
-    Ok(unsafe { DeviceRef::from_owned_raw(raw) }.unwrap())
+    unsafe { DeviceRef::from_owned_raw(raw) }.ok_or(err)
 }
 
 /// Default empty `HkDeviceCreateArgs` for `name`.

@@ -5,8 +5,8 @@ use std::process::Command;
 
 fn main() {
     let target = std::env::var("TARGET").unwrap_or_default();
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    let out_dir = std::env::var("OUT_DIR").unwrap();
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
 
     // x86_64 bare-metal target
     if target == "x86_64-unknown-none" {

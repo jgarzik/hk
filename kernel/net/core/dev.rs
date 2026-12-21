@@ -499,14 +499,14 @@ pub fn net_dev_init() {
 /// picked up on the threads' first pass.
 pub fn softnet_init() {
     let mut started = 0;
-    for cpu in 0..crate::cpu::nr_cpu_ids() as usize {
-        if !cpu_has_scheduler(cpu as u32) {
+    for cpu in 0..crate::cpu::nr_cpu_ids() {
+        if !cpu_has_scheduler(cpu) {
             continue;
         }
         let name = alloc::format!("softnet/{cpu}");
-        match crate::task::kthread::kthread_run(&name, softnet_thread, cpu, Some(cpu as u32)) {
+        match crate::task::kthread::kthread_run(&name, Some(cpu), move || softnet_thread(cpu)) {
             Ok(k) => {
-                SOFTNET.get(cpu as u32).thread.call_once(|| k);
+                SOFTNET.get(cpu).thread.call_once(|| k);
                 started += 1;
             }
             Err(e) => crate::printkln!("net: cannot start softnet/{}: {:?}", cpu, e),
@@ -517,8 +517,8 @@ pub fn softnet_init() {
 }
 
 /// Body of `softnet/N` (Linux net_rx_action + ksoftirqd)
-fn softnet_thread(cpu: usize) {
-    let sd = SOFTNET.get(cpu as u32);
+fn softnet_thread(cpu: u32) {
+    let sd = SOFTNET.get(cpu);
     loop {
         sd.wq.wait_event(|| sd.has_work());
         let mut budget = NETDEV_BUDGET;

@@ -2,7 +2,8 @@
 #
 # unsafe use per source directory (kernel/, modules/ and user/; doc/UNSAFE.md):
 # unsafe blocks, unsafe fns, unsafe impls, and how many blocks and impls
-# have a `// SAFETY:` comment within the three lines above them.
+# have a `// SAFETY:` comment above them (walking contiguous comment/attribute
+# lines plus the enclosing expression head).
 #
 # Usage: tools/unsafe-stats.sh   (or make unsafe-stats)
 
@@ -10,7 +11,32 @@ cd "$(dirname "$0")/.." || exit 1
 
 out=$(find kernel modules user -name '*.rs' |
     sort | xargs awk '
-    FNR == 1 { p1 = p2 = p3 = "" }
+    FNR == 1 {
+        # Track recent lines (ring of last 12 lines) to handle multi-line
+        # `// SAFETY:` blocks and outer-statement `SAFETY:` comments without
+        # falsely counting unrelated earlier comments.
+        nwin = 0
+        for (k = 0; k < 12; k++) win[k] = ""
+    }
+    function has_safety(cur,   k, s, code, code_seen) {
+        if (cur ~ /SAFETY/) return 1
+        code_seen = 0
+        for (k = nwin - 1; k >= 0; k--) {
+            s = win[k]
+            if (s ~ /SAFETY/) return 1
+            if (s ~ /^[ \t]*(\/\/|#\[|$)/) continue
+            # Strip trailing inline comments before checking statement boundaries.
+            code = s
+            sub(/\/\/.*/, "", code)
+            # Allow up to 3 enclosing expression lines (e.g. `let x =`, `match`,
+            # `.then(||`, multi-line call arguments) between `// SAFETY:` and
+            # `unsafe {` / `unsafe impl`.
+            if (code ~ /[;{}][ \t]*$/) break
+            code_seen++
+            if (code_seen > 3) break
+        }
+        return 0
+    }
     {
         d = FILENAME
         if (d ~ /^kernel\//) {
@@ -31,17 +57,22 @@ out=$(find kernel modules user -name '*.rs' |
         }
         line = $0
         sub(/\/\/.*/, "", line)
-        ctx = p1 p2 p3 $0
+        ok = has_safety($0)
         n = gsub(/unsafe[ \t]*\{/, "&", line)
         blk[d] += n
-        if (n && ctx ~ /SAFETY/) doc[d] += n
+        if (n && ok) doc[d] += n
         if (line ~ /unsafe[ \t]+(extern[ \t]+"[^"]*"[ \t]+)?fn[ \t]/) fn_[d]++
         if (line ~ /unsafe[ \t]+impl/) {
             imp[d]++
-            if (ctx ~ /SAFETY/) doc[d]++
+            if (ok) doc[d]++
         }
         dirs[d] = 1
-        p1 = p2; p2 = p3; p3 = $0
+        if (nwin < 12) {
+            win[nwin++] = $0
+        } else {
+            for (k = 0; k < 11; k++) win[k] = win[k + 1]
+            win[11] = $0
+        }
     }
     END {
         for (d in dirs) {

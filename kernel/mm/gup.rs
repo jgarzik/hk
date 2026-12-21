@@ -63,6 +63,48 @@ pub struct PageSeg {
     pub len: u32,
 }
 
+/// Borrowed slice of [`PageSeg`]s pinned for writing (a direct-I/O read's
+/// destination frames), encapsulating bounds-checked volatile zeroing.
+///
+/// # Invariants
+/// Every segment in `0` refers to a user RAM frame pinned for writing for the
+/// entire lifetime `'a`, with `off + len <= PAGE_SIZE`.
+#[derive(Clone, Copy)]
+pub struct PinnedWriteSegs<'a>(&'a [PageSeg]);
+
+impl<'a> PinnedWriteSegs<'a> {
+    /// Wrap segments proven to be pinned for writing for `'a`.
+    ///
+    /// # Safety
+    /// Every segment in `segs` must refer to a live, writable user RAM frame
+    /// pinned for the entire lifetime `'a`, with `s.off + s.len <= PAGE_SIZE`.
+    #[inline]
+    pub unsafe fn from_raw(segs: &'a [PageSeg]) -> Self {
+        Self(segs)
+    }
+
+    /// Underlying segment slice.
+    #[inline]
+    pub fn as_slice(&self) -> &'a [PageSeg] {
+        self.0
+    }
+
+    /// Zero `len` bytes starting at byte `at` within segment `idx`.
+    #[inline]
+    pub fn zero_seg(&self, idx: usize, at: usize, len: usize) {
+        let s = self.0[idx];
+        assert!(
+            at.checked_add(len).is_some_and(|end| {
+                end <= s.len as usize && s.off as usize + end <= crate::mm::PAGE_SIZE as usize
+            }),
+            "PinnedWriteSegs::zero_seg out of bounds"
+        );
+        // SAFETY: type invariant guarantees `s.phys` is a live writable pinned
+        // frame, and `[s.off + at, s.off + at + len)` is within the frame.
+        unsafe { super::page::zero_frame_racy(s.phys, s.off as usize + at, len) };
+    }
+}
+
 /// User memory pinned for DMA (Linux FOLL_PIN pages with their offsets
 /// and lengths, as iov_iter_extract_pages gives them): unpinned when
 /// dropped, and first marked dirty if `set_dirty` was called (Linux

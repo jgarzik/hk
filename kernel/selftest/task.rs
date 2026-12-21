@@ -84,7 +84,7 @@ pub(super) fn run(check: &mut dyn FnMut(&str, bool, u64)) {
     } else {
         0
     };
-    match kthread_run("kselftest-child", child_thread, 0, Some(other)) {
+    match kthread_run("kselftest-child", Some(other), child_thread) {
         Ok(child) => {
             let started =
                 EVENT_WQ.wait_event_timeout(|| CHILD_COUNT.load(Ordering::Acquire) > 0, 100);
@@ -108,7 +108,7 @@ pub(super) fn run(check: &mut dyn FnMut(&str, bool, u64)) {
 }
 
 /// Counts loop iterations, parking and stopping on request
-fn child_thread(_arg: usize) {
+fn child_thread() {
     while !kthread_should_stop() {
         if kthread_should_park() {
             kthread_parkme();

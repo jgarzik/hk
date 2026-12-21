@@ -495,19 +495,23 @@ impl<A: Adapter> ClassQueues<A> {
     ) -> usize {
         let mut n = 0;
         for p in (0..NUM_PRIORITIES).rev() {
-            let mut it = self.rt.lists[p].front();
-            while let Some(item) = it {
-                if n == out.len() {
-                    return n;
-                }
-                // SAFETY: `item` is on this list
-                it = unsafe { self.rt.lists[p].next(item) };
+            let mut cur = self.rt.lists[p].cursor_front_mut();
+            while n < out.len()
+                && let Some(item) = cur.current_ptr()
+            {
                 if f(item) {
-                    // SAFETY: as above
-                    unsafe { self.rt.remove(item, p as Priority) };
+                    let _ = cur.remove_current();
                     out[n] = item;
                     n += 1;
+                } else {
+                    cur.move_next();
                 }
+            }
+            if self.rt.lists[p].is_empty() {
+                self.rt.bitmap[p / 64] &= !(1u64 << (p % 64));
+            }
+            if n == out.len() {
+                return n;
             }
         }
         n + self.take_fair(&mut out[n..], f)
@@ -521,18 +525,17 @@ impl<A: Adapter> ClassQueues<A> {
         mut f: impl FnMut(*const A::Item) -> bool,
     ) -> usize {
         let mut n = 0;
-        let mut it = self.fair.front();
-        while let Some(item) = it {
+        let mut cur = self.fair.cursor_front_mut();
+        while let Some(item) = cur.current_ptr() {
             if n == out.len() {
                 break;
             }
-            // SAFETY: `item` is on the fair list
-            it = unsafe { self.fair.next(item) };
             if f(item) {
-                // SAFETY: as above
-                unsafe { self.fair.remove(item) };
+                let _ = cur.remove_current();
                 out[n] = item;
                 n += 1;
+            } else {
+                cur.move_next();
             }
         }
         n
@@ -560,6 +563,7 @@ mod tests {
     fn highest_first_fifo_within() {
         let (a, b, c, d) = (n(1), n(2), n(3), n(4));
         let mut q: PrioQueue<NA> = PrioQueue::new();
+        // SAFETY: `a..=d` live on this stack frame and are popped before drop.
         unsafe {
             q.push(&a, 10);
             q.push(&b, 200);
@@ -567,8 +571,11 @@ mod tests {
             q.push(&d, 0);
             q.remove(&c, 10);
         }
-        let got: alloc::vec::Vec<u32> =
-            core::iter::from_fn(|| q.pop().map(|p| unsafe { (*p).v })).collect();
+        let got: alloc::vec::Vec<u32> = core::iter::from_fn(|| {
+            // SAFETY: popped item points to a live stack node `a..=d`.
+            q.pop().map(|p| unsafe { (*p).v })
+        })
+        .collect();
         assert_eq!(got, [2, 1, 4]);
         assert!(q.is_empty());
     }

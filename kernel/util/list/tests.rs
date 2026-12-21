@@ -127,6 +127,7 @@ fn push_remove_order() {
     assert_eq!(vals(&l), [3, 1, 2]);
     assert_eq!(Arc::strong_count(&a), 2);
     // Middle, then ends
+    // SAFETY: `a` is linked on `l`.
     let got = unsafe { l.remove(&a) };
     assert!(Arc::ptr_eq(&got, &a));
     drop(got);
@@ -134,6 +135,7 @@ fn push_remove_order() {
     assert_eq!(vals(&l), [3, 2]);
     assert_eq!(l.pop_front().map(|n| n.v), Some(3));
     assert_eq!(l.front().map(|n| n.v), Some(2));
+    // SAFETY: `b` is linked on `l`.
     drop(unsafe { l.remove(&b) });
     assert!(l.is_empty() && l.front().is_none());
     // Reinsert after removal
@@ -228,6 +230,7 @@ fn weak_list_entries_leave_in_teardown() {
     // A walk continues after an entry it holds
     let after: Vec<u32> = {
         let g = l.lock();
+        // SAFETY: `a` is linked on `l` under guard `g`.
         unsafe { g.iter_after(&a) }
             .filter_map(|e| e.upgrade())
             .map(|n| n.v)
@@ -253,13 +256,16 @@ fn raw_list_stack_items() {
         link: Link::new(),
     };
     let mut l: List<NodeA> = List::new();
+    // SAFETY: `x` and `y` live on this stack frame and are unlinked before drop.
     unsafe {
         l.push_back(&x);
         l.push_back(&y);
     }
     assert_eq!(l.iter().map(|n| n.v).collect::<Vec<_>>(), [5, 6]);
+    // SAFETY: `y` is linked on `l`.
     unsafe { l.remove(&y) };
     assert_eq!(l.len(), 1);
+    // SAFETY: popped item `p` points to live stack node `x`.
     assert_eq!(l.pop_front().map(|p| unsafe { (*p).v }), Some(5));
     assert!(l.is_empty());
 }
@@ -274,18 +280,23 @@ fn append_moves_all() {
     let (mut l, mut m): (List<NodeA>, List<NodeA>) = (List::new(), List::new());
     l.append(&mut m);
     assert!(l.is_empty());
+    // SAFETY: `a` and `b` live on this stack frame and are unlinked before drop.
     unsafe {
         m.push_back(&a);
         m.push_back(&b);
     }
     l.append(&mut m);
     assert!(m.is_empty() && m.front().is_none());
+    // SAFETY: `c` lives on this stack frame and is unlinked before drop.
     unsafe { m.push_back(&c) };
     l.append(&mut m);
     assert_eq!(l.iter().map(|n| n.v).collect::<Vec<_>>(), [1, 2, 3]);
     assert_eq!(l.len(), 3);
+    // SAFETY: `c` is linked on `l`.
     unsafe { l.remove(&c) };
+    // SAFETY: popped items point to live stack nodes `a` and `b`.
     assert_eq!(l.pop_front().map(|p| unsafe { (*p).v }), Some(1));
+    // SAFETY: popped item points to live stack node `b`.
     assert_eq!(l.pop_front().map(|p| unsafe { (*p).v }), Some(2));
     assert!(l.is_empty());
 }
@@ -298,6 +309,7 @@ fn insert_after_middle_and_tail() {
     };
     let (a, b, c) = (n(1), n(3), n(2));
     let mut l: List<NodeA> = List::new();
+    // SAFETY: `a`, `b`, `c` live on this stack frame and are drained before drop.
     unsafe {
         l.push_back(&a);
         l.insert_after(&a, &b);
@@ -305,12 +317,15 @@ fn insert_after_middle_and_tail() {
     }
     assert_eq!(l.iter().map(|n| n.v).collect::<Vec<_>>(), [1, 2, 3]);
     let d = n(4);
+    // SAFETY: `b` is on `l`, and `d` lives until removed below.
     unsafe { l.insert_after(&b, &d) };
     assert_eq!(l.len(), 4);
+    // SAFETY: `d` is linked on `l`.
     unsafe { l.remove(&d) };
     assert_eq!(l.iter().map(|n| n.v).collect::<Vec<_>>(), [1, 2, 3]);
     // The tail moved back to `b`
     let e = n(5);
+    // SAFETY: `e` lives on this stack frame and is drained below.
     unsafe { l.push_back(&e) };
     assert_eq!(l.iter().map(|n| n.v).collect::<Vec<_>>(), [1, 2, 3, 5]);
     while l.pop_front().is_some() {}
@@ -324,6 +339,7 @@ fn cursor_front_mut_remove_and_reset() {
     };
     let (a, b, c, d) = (n(1), n(2), n(3), n(4));
     let mut l: List<NodeA> = List::new();
+    // SAFETY: `a..=d` live on this stack frame and are unlinked before drop.
     unsafe {
         l.push_back(&a);
         l.push_back(&b);
@@ -335,6 +351,7 @@ fn cursor_front_mut_remove_and_reset() {
     while let Some(item) = cur.current() {
         if item.v % 2 == 0 {
             let p = cur.remove_current().expect("current item");
+            // SAFETY: `p` points to one of the live stack nodes `a..=d`.
             removed.push(unsafe { (*p).v });
         } else {
             cur.move_next();

@@ -179,6 +179,18 @@ pub(crate) fn alloc_user_charged(kind: crate::cgroup::memory::ChargeKind) -> Opt
     Some(phys)
 }
 
+/// Allocate a user page charged to the current task's memory cgroup as an
+/// exclusively owned [`super::page::OwnedFrame`].
+#[track_caller]
+fn alloc_user_charged_frame(
+    kind: crate::cgroup::memory::ChargeKind,
+) -> Option<super::page::OwnedFrame> {
+    let phys = alloc_user_charged(kind)?;
+    // SAFETY: `alloc_user_charged` returned a freshly allocated, page-aligned,
+    // exclusively owned RAM frame with no aliases or mappings.
+    Some(unsafe { super::page::OwnedFrame::from_raw(super::PhysAddr::new(phys)) })
+}
+
 /// Replace the present entry `old` for `addr` in the locked table `t`
 /// by `new`, which maps another page (Linux ptep_clear_flush +
 /// set_pte_at): the entry is cleared and its TLB entry flushed before
@@ -484,22 +496,22 @@ fn fault_page(
     {
         return r;
     }
-    let frame = alloc_user_charged(crate::cgroup::memory::ChargeKind::Anon).ok_or(VmFault::Oom)?;
-    // SAFETY: a fresh frame, ours alone
-    let buf = unsafe { super::page::frame_bytes(super::PhysAddr::new(frame)) };
-    buf.fill(0);
+    let mut frame =
+        alloc_user_charged_frame(crate::cgroup::memory::ChargeKind::Anon).ok_or(VmFault::Oom)?;
+    frame.clear();
     let file = matches!((area.anon, &area.file), (false, Some(_)));
     if let (false, Some(f)) = (area.anon, &area.file) {
         // A short read (EOF, error) leaves the rest zero
-        let _ = f.pread(buf, area.pgoff(addr));
+        let _ = f.pread(frame.as_bytes_mut(), area.pgoff(addr));
     }
+    let phys = frame.into_raw_u64();
     // Executable, even zeroed: the frame's old code may still sit in
     // the instruction caches (Linux __sync_icache_dcache)
     if file || exec {
-        paging::sync_page(frame, exec);
+        paging::sync_page(phys, exec);
     }
     Ok(FaultPage {
-        phys: frame,
+        phys,
         guard: None,
         wp: false,
     })

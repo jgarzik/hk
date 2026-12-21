@@ -1315,12 +1315,14 @@ CPU being idle) is a quiescent state for a future QSBR RCU.
 
 #### Kernel Threads (task/kthread.rs)
 
-`kthread_run(name, fn, arg, cpu)` creates a pid-0 task bound to one CPU
+`kthread_run(name, cpu, func)` creates a pid-0 task bound to one CPU
 (created asleep in that CPU's rq, then woken). The thread finds its
 control block through its task: `Task.kthread`
 (`spin::Mutex<Option<Arc<KThread>>>`, a leaf; Linux task->worker_private
 read by to_kthread), set before the first wakeup, taken when the thread
-exits, never held across a wakeup or sleep. A kernel thread (`TaskKind::KernelThread`) with no fs of its
+exits, never held across a wakeup or sleep. `KThread.func`
+(`spin::Mutex<Option<Box<dyn FnOnce() + Send>>>`, a leaf) is taken once
+at thread entry before invoking the closure. A kernel thread (`TaskKind::KernelThread`) with no fs of its
 own gets the shared knullfs fs_struct from `get_task_fs` and
 `current_fs` (fs/fsstruct.rs `KTHREAD_FS`; no lock).
 `kthread_should_stop/should_park/parkme` and
@@ -1335,7 +1337,7 @@ workqueue worker, `softnet/N` (one per CPU, network receive; see 3.10),
 
 **Stoppers (task/stop_machine.rs, Linux stop_machine.c):**
 `migration/N`, one per CPU at the highest priority, runs calls queued
-with `stop_one_cpu` (thread context; the caller sleeps until done). Per
+with `stop_one_cpu_ref` (thread context; the caller sleeps until done). Per
 CPU: `Stopper.lock` (sleeping `sync::Mutex`, one caller at a time, held
 until the call completes) → `Stopper.work` (IrqSpinlock leaf, the
 slot). `stop_one_cpu_nowait` (any context) only fills an empty slot:

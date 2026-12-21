@@ -461,15 +461,17 @@ fn do_splice_file_to_pipe(
     flags: u32,
 ) -> KernelResult<usize> {
     // Zeroed: a read that claims more than it wrote cannot pass old
-    // memory to the pipe's reader
-    let page = pipe_page(Gfp::HIGHUSER_MOVABLE.with(Gfp::ZERO)).ok_or(KernelError::OutOfMemory)?;
+    // memory to the pipe's reader; allocate both frame and Arc upfront so an
+    // OOM never drops bytes already consumed from `file`.
+    let mut page =
+        pipe_page(Gfp::HIGHUSER_MOVABLE.with(Gfp::ZERO)).ok_or(KernelError::OutOfMemory)?;
     let mut g = pipe.lock_room(flags & SPLICE_F_NONBLOCK != 0)?;
 
     // Read into the new page, not page cache pages: works for every
     // file (Linux copy_splice_read)
-    // SAFETY: under Pipe.inner; the page is fresh (zero-filled by its
-    // allocation), in no pipe yet, and this is its only reference
-    let buf = unsafe { &mut page.bytes()[..len.min(PAGE_SIZE)] };
+    let buf = &mut Arc::get_mut(&mut page)
+        .ok_or(KernelError::OutOfMemory)?
+        .as_bytes_mut()[..len.min(PAGE_SIZE)];
     // pread at the offset, else read (advances the file position)
     let n = match off_in {
         Some(off_in) => file.pread(buf, off_in),
@@ -524,8 +526,7 @@ fn do_splice_pipe_to_file(
         let to_write = (len - written).min(avail);
         // Written from the pipe's page (Linux iter_file_splice_write's
         // bvec over the buffers)
-        // SAFETY: read under Pipe.inner
-        let buf = unsafe { &page.bytes()[offset..offset + to_write] };
+        let buf = &page.as_bytes()[offset..offset + to_write];
         let r = match off_out {
             Some(o) => file.pwrite(buf, o + written as u64),
             None => file.write(buf),
@@ -579,17 +580,12 @@ fn bounce_page() -> KernelResult<alloc::vec::Vec<u8>> {
     crate::util::kmem::try_vec(PAGE_SIZE, 0u8)
 }
 
-/// Allocate a page for pipe buffer
-fn allocate_pipe_page() -> Option<Arc<PipePage>> {
-    // User data (Linux GFP_HIGHUSER | __GFP_ACCOUNT): stops at the low
-    // watermark like the user pages it was copied from
-    pipe_page(Gfp::HIGHUSER_MOVABLE)
-}
-
-/// A page for a pipe buffer, allocated with `gfp`
+/// Allocate an `Arc<PipePage>` backed by a fresh `OwnedFrame` with `gfp`.
 fn pipe_page(gfp: Gfp) -> Option<Arc<PipePage>> {
     let frame = crate::FRAME_ALLOCATOR.alloc_gfp(gfp)?;
-    try_arc(PipePage::new(frame)).ok()
+    // SAFETY: freshly allocated, page-aligned, exclusively owned RAM frame.
+    let owned = unsafe { crate::mm::page::OwnedFrame::from_raw(crate::mm::PhysAddr::new(frame)) };
+    try_arc(PipePage::new(owned)).ok()
 }
 
 /// sys_tee - duplicate pipe content
@@ -727,11 +723,11 @@ fn iter_to_pipe(g: &mut PipeGuard<'_>, segs: &[IoVec]) -> KernelResult<usize> {
 /// page; not mergeable (Linux: a later write takes a new buffer):
 /// EFAULT, ENOMEM
 fn page_from_user(addr: u64, len: u64) -> KernelResult<PipeBuffer> {
-    let page = allocate_pipe_page().ok_or(KernelError::OutOfMemory)?;
+    let mut page = pipe_page(Gfp::HIGHUSER_MOVABLE).ok_or(KernelError::OutOfMemory)?;
     let n = len.min(PAGE_SIZE as u64 - addr % PAGE_SIZE as u64) as usize;
-    // SAFETY: page.frame is a freshly allocated, kernel-mapped page of
-    // PAGE_SIZE bytes owned by this buffer, and `n <= PAGE_SIZE`
-    let dst = unsafe { core::slice::from_raw_parts_mut(crate::arch::phys_to_virt(page.frame), n) };
+    let dst = &mut Arc::get_mut(&mut page)
+        .ok_or(KernelError::OutOfMemory)?
+        .as_bytes_mut()[..n];
     copy_from_user(dst, addr, n).map_err(|_| KernelError::BadAddress)?;
     Ok(PipeBuffer::new(page, 0, n as u32, pipe_buf_flags::OWNED))
 }

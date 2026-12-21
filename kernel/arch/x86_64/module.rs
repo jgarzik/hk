@@ -112,8 +112,9 @@ mod tests {
     fn x86_relocs_basic_and_overflow() {
         let mut buf = [0u8; 16];
         let mut got_buf = [0u8; 32];
-        // SAFETY: empty PLT is unused on x86-64; `got_buf` holds 4 GOT entries.
+        // SAFETY: empty PLT is unused on x86-64.
         let mut plt = unsafe { ModulePlt::new(core::ptr::null_mut(), 0) };
+        // SAFETY: `got_buf` holds 4 GOT entries.
         let mut got = unsafe { ModulePlt::new(got_buf.as_mut_ptr(), 4) };
 
         // R_X86_64_64

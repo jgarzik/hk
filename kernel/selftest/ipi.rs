@@ -10,7 +10,7 @@ crate::percpu! {
 static IPI_DONE: AtomicU64 = AtomicU64::new(0);
 
 /// One stress call: count it on the CPU running it
-fn ipi_count(_info: usize) {
+fn ipi_count() {
     // SAFETY: IPI_RECV slots are only mutated by their owning CPU.
     unsafe { IPI_RECV.this_add(1) };
 }
@@ -19,7 +19,7 @@ fn ipi_count(_info: usize) {
 /// other CPU, some without waiting, some with interrupts off (as from a
 /// syscall: the wait polls this CPU's own queue), then one call
 /// everywhere including here
-fn ipi_stress_thread(_arg: usize) {
+fn ipi_stress_thread() {
     use crate::smp::{active_cpus, on_each_cpu, smp_call_function_many};
     use crate::sync::local_irq_guard;
     let all = active_cpus();
@@ -27,12 +27,12 @@ fn ipi_stress_thread(_arg: usize) {
         let wait = r % 4 != 3 || r == IPI_ROUNDS - 1;
         if r % 3 == 0 {
             let _irq = local_irq_guard();
-            smp_call_function_many(&all, ipi_count, 0, wait);
+            smp_call_function_many(&all, ipi_count, wait);
         } else {
-            smp_call_function_many(&all, ipi_count, 0, wait);
+            smp_call_function_many(&all, ipi_count, wait);
         }
     }
-    on_each_cpu(ipi_count, 0);
+    on_each_cpu(ipi_count);
     IPI_DONE.fetch_add(1, Ordering::Release);
 }
 
@@ -49,7 +49,7 @@ pub(super) fn run() -> Result<(), (&'static str, u64)> {
     }
     IPI_DONE.store(0, Ordering::Relaxed);
     for cpu in cpus.iter() {
-        kthread_run("ipi-stress", ipi_stress_thread, 0, Some(cpu))
+        kthread_run("ipi-stress", Some(cpu), ipi_stress_thread)
             .map_err(|e| ("ipi_stress_thread", e.errno() as u64))?;
     }
     // 10 s: a deadlock or a lost IPI leaves a thread waiting forever

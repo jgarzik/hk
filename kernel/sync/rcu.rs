@@ -261,7 +261,7 @@ fn grace_period() {
 }
 
 /// `rcu_gp` (Linux rcu_gp_kthread): grace periods while requested
-fn gp_kthread(_: usize) {
+fn gp_kthread() {
     loop {
         GP_KICK.wait_event(|| {
             !done(
@@ -278,10 +278,9 @@ fn gp_kthread(_: usize) {
 pub fn start() {
     match crate::task::kthread::kthread_run_prio(
         "rcu_gp",
-        gp_kthread,
-        0,
         None,
         crate::task::PRIORITY_HIGH,
+        gp_kthread,
     ) {
         Ok(_) => STARTED.store(true, Ordering::Release),
         Err(e) => panic!("rcu: cannot start rcu_gp: {:?}", e),
@@ -1143,8 +1142,8 @@ fn do_batch(d: &RcuData) {
 }
 
 /// `rcuc/N` (Linux rcu_cpu_kthread): CPU N's ready callbacks
-fn rcuc(cpu: usize) {
-    let d = RDP.get(cpu as u32);
+fn rcuc(cpu: u32) {
+    let d = RDP.get(cpu);
     loop {
         d.wq.wait_event(|| {
             done(
@@ -1165,7 +1164,7 @@ pub fn spawn_core_kthreads() {
             continue;
         }
         let name = alloc::format!("rcuc/{}", cpu);
-        if let Err(e) = crate::task::kthread::kthread_run(&name, rcuc, cpu as usize, Some(cpu)) {
+        if let Err(e) = crate::task::kthread::kthread_run(&name, Some(cpu), move || rcuc(cpu)) {
             panic!("rcu: cannot start {}: {:?}", name, e);
         }
     }

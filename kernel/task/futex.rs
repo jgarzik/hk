@@ -47,7 +47,7 @@ use crate::task::wake_q::WakeQ;
 use crate::time::time_syscall::LinuxTimespec;
 use crate::uaccess::{UserPtr, get_user};
 use crate::util::error::{KernelError, KernelResult};
-use crate::util::list::{Link, List};
+use crate::util::list::{CursorMut, Link, List};
 
 // Architecture-specific uaccess implementation
 
@@ -254,23 +254,25 @@ impl Drop for FutexQ {
     }
 }
 
-/// Dequeue `q` from `b` for a wakeup (Linux futex_wake_mark): a
-/// reference to its task first (the waiter may return once `lock_ptr`
-/// clears), the entry off the list, `lock_ptr` cleared (the last touch
-/// of `q`), then the task on `wq`. The claim comes after the condition
-/// store: if another queue holds the task, that queue's wakeup follows
-/// its claim, which follows our store (wake_q_add_safe's barrier), so the
-/// task sees it
-///
-/// # Safety
-/// `q` is on `b`, whose lock the caller holds (`list`).
-unsafe fn wake_mark(b: &FutexHashBucket, list: &mut List<QAdapter>, q: &FutexQ, wq: &mut WakeQ) {
-    // SAFETY: the waiter is alive while its entry is queued
+/// Dequeue the cursor's current entry from `b` for a wakeup (Linux
+/// futex_wake_mark): a reference to its task first (the waiter may return once
+/// `lock_ptr` clears), the entry off the list, `lock_ptr` cleared (the last
+/// touch of `q`), then the task on `wq`.
+fn wake_mark_current(b: &FutexHashBucket, cur: &mut CursorMut<'_, QAdapter>, wq: &mut WakeQ) {
+    let Some(q) = cur.current() else {
+        return;
+    };
+    // SAFETY: the waiter is alive while its entry is queued on `b`
     let t = crate::task::tasklist::task_ref(unsafe { &*q.task });
-    // SAFETY: see above
-    unsafe { list.remove(q) };
+    let Some(p) = cur.remove_current() else {
+        return;
+    };
     b.dec_waiters();
-    q.lock_ptr.store(core::ptr::null_mut(), Ordering::Release);
+    // SAFETY: `p` stays alive until `lock_ptr` clears below (the last touch)
+    unsafe {
+        (*p).lock_ptr
+            .store(core::ptr::null_mut(), Ordering::Release)
+    };
     wq.add_safe(t);
 }
 
@@ -649,18 +651,15 @@ pub fn futex_wake(uaddr: u64, num_wake: i32, bitset: u32, is_private: bool) -> K
     let mut to_wake = WakeQ::new();
     {
         let mut list = bucket.waiters.lock();
-        let mut cur = list.front();
-        while let Some(p) = cur
+        let mut cur = list.cursor_front_mut();
+        while let Some(q) = cur.current()
             && woken < num_wake
         {
-            // SAFETY: on the list; its next is read before it may go
-            cur = unsafe { list.next(p) };
-            // SAFETY: queued entries are live
-            let q = unsafe { &*p };
             if q.key() == key && q.bitset & bitset != 0 {
-                // SAFETY: on this bucket, locked
-                unsafe { wake_mark(bucket, &mut list, q, &mut to_wake) };
+                wake_mark_current(bucket, &mut cur, &mut to_wake);
                 woken += 1;
+            } else {
+                cur.move_next();
             }
         }
     }
@@ -776,34 +775,35 @@ impl Requeue {
             return Err(KernelError::WouldBlock);
         }
         let (mut woken, mut requeued) = (0i32, 0i32);
-        let mut cur = l1.front();
-        while let Some(p) = cur {
-            // SAFETY: on the list; its next is read before it may move
-            cur = unsafe { l1.next(p) };
-            // SAFETY: queued entries are live
-            let q = unsafe { &*p };
+        let mut cur = l1.cursor_front_mut();
+        while let Some(q) = cur.current() {
             if q.key() != self.key1 {
+                cur.move_next();
                 continue;
             }
             if woken < self.nr_wake {
-                // SAFETY: on b1, locked
-                unsafe { wake_mark(b1, l1, q, wq) };
+                wake_mark_current(b1, &mut cur, wq);
                 woken += 1;
             } else if requeued < self.nr_requeue {
                 // SAFETY: both buckets are locked (Linux requeue_futex)
                 unsafe { *q.key.get() = self.key2 };
                 if let Some(l2) = l2.as_deref_mut() {
-                    // SAFETY: on b1; moved to b2, both locked
-                    unsafe {
-                        l1.remove(q);
-                        l2.push_back(q);
-                    }
+                    let Some(p) = cur.remove_current() else {
+                        break;
+                    };
+                    // SAFETY: just unlinked from b1; moved to b2, both locked
+                    unsafe { l2.push_back(p) };
                     b1.dec_waiters();
                     b2.inc_waiters();
-                    q.lock_ptr.store(
-                        core::ptr::from_ref::<FutexHashBucket>(b2).cast_mut(),
-                        Ordering::Release,
-                    );
+                    // SAFETY: `p` is queued on locked b2
+                    unsafe {
+                        (*p).lock_ptr.store(
+                            core::ptr::from_ref::<FutexHashBucket>(b2).cast_mut(),
+                            Ordering::Release,
+                        );
+                    }
+                } else {
+                    cur.move_next();
                 }
                 requeued += 1;
             } else {

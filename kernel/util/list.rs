@@ -439,6 +439,15 @@ impl<A: Adapter> CursorMut<'_, A> {
         Some(unsafe { &*A::item(self.cur) })
     }
 
+    /// Raw pointer to the current entry, if not past the end.
+    pub fn current_ptr(&self) -> Option<*const A::Item> {
+        if self.cur.is_null() {
+            return None;
+        }
+        // SAFETY: `cur` is a live link on `self.list` (cursor and list invariants).
+        Some(unsafe { A::item(self.cur) })
+    }
+
     /// Advance to the next entry without removing the current one.
     pub fn move_next(&mut self) {
         if !self.cur.is_null() {

@@ -637,29 +637,40 @@ impl WaitQueue {
     fn wake_common(&self, mode: WakeMode, nr_exclusive: usize, key: usize) -> usize {
         let mut list = self.head.lock();
         let (mut woken, mut excl) = (0, nr_exclusive);
-        let mut cur = list.front();
-        while let Some(p) = cur {
-            // SAFETY: on the list; its next is read before it may go
-            cur = unsafe { list.next(p) };
-            // SAFETY: linked entries are live (module docs)
-            let e = unsafe { &*p };
+        let mut cur = list.cursor_front_mut();
+        while let Some(e) = cur.current() {
             let flags = e.flags.get();
             if flags & WQ_ONCE != 0 {
-                // SAFETY: on this list; unlinked before invoking the
-                // callback so concurrent relinks see `is_queued() == false`
-                unsafe { list.remove(p) };
+                // Unlink before invoking the callback so concurrent relinks see
+                // `is_queued() == false`.
+                let Some(p) = cur.remove_current() else {
+                    break;
+                };
+                // SAFETY: `p` is live until `e.wq` clears below; `WQ_ONCE`
+                // entries stay alive across the callback under `self.head`.
+                let e = unsafe { &*p };
                 e.wq.store(core::ptr::null_mut(), Ordering::Release);
-            }
-            if !e.func.unwrap_or(default_wake)(e, mode, key) {
-                continue;
+                if !e.func.unwrap_or(default_wake)(e, mode, key) {
+                    continue;
+                }
+            } else {
+                let woke = e.func.unwrap_or(default_wake)(e, mode, key);
+                if !woke {
+                    cur.move_next();
+                    continue;
+                }
+                if flags & WQ_AUTOREMOVE != 0 {
+                    let Some(p) = cur.remove_current() else {
+                        break;
+                    };
+                    // SAFETY: last touch of `p`; the waiter may return once it
+                    // sees `wq == null`.
+                    unsafe { (*p).wq.store(core::ptr::null_mut(), Ordering::Release) };
+                } else {
+                    cur.move_next();
+                }
             }
             woken += 1;
-            if flags & WQ_AUTOREMOVE != 0 {
-                // SAFETY: on this list
-                unsafe { list.remove(p) };
-                // Last touch: the waiter may return once it sees this
-                e.wq.store(core::ptr::null_mut(), Ordering::Release);
-            }
             if flags & WQ_EXCLUSIVE != 0 {
                 excl -= 1;
                 if excl == 0 {

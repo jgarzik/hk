@@ -1716,10 +1716,7 @@ fn read_with(
                         super::swap::lru::mark_page_accessed(phys);
                     }
                 }
-                // SAFETY: an uptodate page with our reference, no
-                // reference to it held; writers hold its lock, a racing
-                // one gives torn data as on Linux
-                unsafe { to.copy_from_page(phys, off, n) }
+                to.copy_from_folio(&folio, off, n)
             }
             None => to.zero(n),
         };
@@ -1847,9 +1844,7 @@ fn copy_page(
     n: usize,
 ) -> Result<usize, usize> {
     let off = (at % PAGE_SIZE as u64) as usize;
-    // SAFETY: the locked page with our reference, no reference to it
-    // held
-    let c = unsafe { from.copy_to_page_nofault(page.phys_u64(), off, n) };
+    let c = from.copy_to_folio_nofault(&page, off, n);
     let status = a.write_end(inode, at, n, c, page);
     from.revert(c - status);
     if status == 0 {

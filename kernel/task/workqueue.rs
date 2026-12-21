@@ -853,13 +853,9 @@ impl Workqueue {
         } else {
             crate::task::PRIORITY_NORMAL
         };
-        let k = crate::task::kthread::kthread_run_prio(
-            self.name,
-            worker_thread_fn,
-            core::ptr::from_ref::<Workqueue>(self) as usize,
-            cpu,
-            prio,
-        )?;
+        let k = crate::task::kthread::kthread_run_prio(self.name, cpu, prio, move || {
+            worker_thread_fn(self);
+        })?;
         let mut inner = self.inner.lock();
         inner.worker_tid = k.tid();
         inner.kthread = Some(k);
@@ -918,12 +914,10 @@ impl Workqueue {
 
 /// Worker thread: run pending work, promote expired delayed work, sleep
 /// until new work or the next delay expires
-fn worker_thread_fn(arg: usize) {
+fn worker_thread_fn(wq: &'static Workqueue) {
     use crate::task::kthread::kthread_should_stop;
     use crate::task::percpu::MAX_SCHEDULE_TIMEOUT;
 
-    // Safety: `start` takes `&'static self`
-    let wq: &'static Workqueue = unsafe { &*(arg as *const Workqueue) };
     loop {
         let (next, seen_gen) = wq.promote_delayed(get_ticks());
         wq.process_pending();

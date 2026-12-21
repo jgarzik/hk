@@ -581,6 +581,108 @@ impl Drop for PageGuard {
     }
 }
 
+/// Uniquely-owned 4 KiB physical RAM frame allocated from `FRAME_ALLOCATOR`.
+///
+/// Unlike [`Folio`] (which shares a refcounted page-cache frame), an
+/// `OwnedFrame` holds the sole reference and exclusive access to its bytes
+/// (no concurrent mappings or aliases exist). Dropping it frees the frame back
+/// to `FRAME_ALLOCATOR`.
+///
+/// # Invariants
+/// - `phys` is page-aligned and refers to a live RAM frame allocated from
+///   `FRAME_ALLOCATOR`.
+/// - While `OwnedFrame` is alive, no other reference or mapping aliases its
+///   bytes.
+#[must_use]
+pub struct OwnedFrame {
+    phys: PhysAddr,
+}
+
+impl OwnedFrame {
+    /// Wrap a newly allocated, uniquely-owned RAM frame.
+    ///
+    /// # Safety
+    /// - `phys` must be a page-aligned valid RAM frame allocated from
+    ///   `FRAME_ALLOCATOR` with refcount 1 and no aliases or mappings.
+    /// - Ownership of the frame is transferred to `OwnedFrame`, which will
+    ///   call `FRAME_ALLOCATOR.free` on drop.
+    #[inline]
+    pub unsafe fn from_raw(phys: PhysAddr) -> Self {
+        debug_assert_eq!(
+            phys.as_u64() & (crate::mm::PAGE_SIZE - 1),
+            0,
+            "OwnedFrame::from_raw: unaligned phys"
+        );
+        debug_assert!(
+            phys_to_page(phys).is_some(),
+            "OwnedFrame::from_raw: invalid phys"
+        );
+        Self { phys }
+    }
+
+    /// Physical address of this frame.
+    #[inline]
+    pub fn phys(&self) -> PhysAddr {
+        self.phys
+    }
+
+    /// Physical address of this frame as a raw `u64`.
+    #[inline]
+    pub fn phys_u64(&self) -> u64 {
+        self.phys.as_u64()
+    }
+
+    /// Shared view of the frame's 4 KiB bytes.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: type invariant guarantees `phys` is a live, direct-mapped
+        // RAM frame with no concurrent writers while `&self` is borrowed
+        // (uses `from_raw_parts` so concurrent shared `&OwnedFrame` readers
+        // never materialize aliasing `&mut [u8]`).
+        unsafe {
+            core::slice::from_raw_parts(
+                crate::arch::phys_to_virt(self.phys.as_u64()).cast_const(),
+                1 << PAGE_SHIFT,
+            )
+        }
+    }
+
+    /// Exclusive mutable view of the frame's 4 KiB bytes.
+    #[inline]
+    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: type invariant guarantees `phys` is a live, exclusively owned
+        // RAM frame and `&mut self` proves unique access.
+        unsafe { frame_bytes(self.phys) }
+    }
+
+    /// Zero the entire 4 KiB frame.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.as_bytes_mut().fill(0);
+    }
+
+    /// Consume the handle without freeing and return the raw physical address.
+    #[inline]
+    pub fn into_raw(self) -> PhysAddr {
+        let this = core::mem::ManuallyDrop::new(self);
+        this.phys
+    }
+
+    /// Consume the handle without freeing and return the raw physical address
+    /// as `u64`.
+    #[inline]
+    pub fn into_raw_u64(self) -> u64 {
+        self.into_raw().as_u64()
+    }
+}
+
+impl Drop for OwnedFrame {
+    #[inline]
+    fn drop(&mut self) {
+        crate::FRAME_ALLOCATOR.free(self.phys.as_u64());
+    }
+}
+
 /// Owned reference to a live, pinned, writable user/page-cache RAM frame
 /// (Linux `struct folio` refcount). Dropping releases one reference via
 /// `FRAME_ALLOCATOR.decref`.
@@ -643,6 +745,21 @@ impl Folio {
     #[inline]
     pub fn into_raw_u64(self) -> u64 {
         self.into_raw().as_u64()
+    }
+
+    /// Copy bytes out of `[off, off + dst.len())` using volatile reads, sound
+    /// even if a userspace mapping concurrently writes to the folio.
+    #[inline]
+    pub fn copy_out(&self, off: usize, dst: &mut [u8]) {
+        assert!(
+            off.checked_add(dst.len())
+                .is_some_and(|end| end <= 1 << PAGE_SHIFT),
+            "Folio::copy_out out of bounds: off={off} len={}",
+            dst.len()
+        );
+        // SAFETY: `self` owns a live reference to a page-aligned RAM frame
+        // (type invariant), and `[off, off + dst.len())` is in bounds.
+        unsafe { copy_from_frame_racy(dst, self.phys, off) };
     }
 
     /// Lock this folio (`PG_locked`) while borrowing its reference.
@@ -779,6 +896,28 @@ impl<'a> FolioLock<'a> {
         self.zero_range(from, (1 << PAGE_SHIFT) - from);
     }
 
+    /// Copy `src` into `[off, off + src.len())` of this locked folio using
+    /// volatile writes, sound even if mapped in userspace.
+    #[inline]
+    pub fn copy_in(&self, off: usize, src: &[u8]) {
+        assert!(
+            off.checked_add(src.len())
+                .is_some_and(|end| end <= 1 << PAGE_SHIFT),
+            "FolioLock::copy_in out of bounds: off={off} len={}",
+            src.len()
+        );
+        // SAFETY: `self` holds `PG_locked` on a live, page-aligned user/page-cache
+        // RAM frame (type invariant), and `[off, off + src.len())` is in bounds.
+        unsafe { copy_to_frame_racy(self.guard.phys(), off, src) };
+    }
+
+    /// Direct-map virtual pointer to the start of this locked folio frame
+    /// (for C-ABI module callbacks such as `read_inline_page`).
+    #[inline]
+    pub fn virt_mut_ptr(&self) -> *mut u8 {
+        crate::arch::phys_to_virt(self.guard.phys_u64())
+    }
+
     /// Transfer ownership of `PG_locked` (e.g., to an async bio completion)
     /// without unlocking on drop.
     #[inline]
@@ -863,6 +1002,12 @@ impl LockedFolio {
         self.lock.zero_from(from);
     }
 
+    /// Copy `src` into `[off, off + src.len())` of this locked folio.
+    #[inline]
+    pub fn copy_in(&self, off: usize, src: &[u8]) {
+        self.lock.copy_in(off, src);
+    }
+
     /// Unlock `PG_locked` and return the still-referenced [`Folio`].
     #[inline]
     pub fn unlock(self) -> Folio {
@@ -902,7 +1047,7 @@ impl LockedFolio {
 /// holds its page lock, or keeps it referenced while no one else writes
 /// it; and no other reference to its bytes is alive meanwhile.
 #[inline]
-pub unsafe fn frame_bytes<'a>(phys: PhysAddr) -> &'a mut [u8] {
+unsafe fn frame_bytes<'a>(phys: PhysAddr) -> &'a mut [u8] {
     // SAFETY: a direct-mapped RAM frame; exclusivity is the caller's
     unsafe {
         core::slice::from_raw_parts_mut(crate::arch::phys_to_virt(phys.as_u64()), 1 << PAGE_SHIFT)
@@ -912,7 +1057,8 @@ pub unsafe fn frame_bytes<'a>(phys: PhysAddr) -> &'a mut [u8] {
 /// Zero the page frame at `phys` (Linux clear_page)
 ///
 /// # Safety
-/// As [`frame_bytes`].
+/// `phys` is a direct-mapped RAM frame the caller has exclusive write access to
+/// for this call, with no other live references to its bytes.
 #[inline]
 pub unsafe fn clear_page(phys: PhysAddr) {
     // SAFETY: the caller's contract
@@ -922,13 +1068,20 @@ pub unsafe fn clear_page(phys: PhysAddr) {
 /// Copy the page frame `src` to `dst` (Linux copy_page)
 ///
 /// # Safety
-/// As [`frame_bytes`] for `dst`; `src` is a different RAM frame no
-/// one writes meanwhile.
+/// `dst` is a direct-mapped RAM frame with exclusive write access; `src` is a
+/// different live RAM frame that no one writes meanwhile.
 #[inline]
 pub unsafe fn copy_page(dst: PhysAddr, src: PhysAddr) {
     debug_assert_ne!(dst, src);
-    // SAFETY: the caller's contract; two different frames
-    unsafe { frame_bytes(dst).copy_from_slice(frame_bytes(src)) };
+    // SAFETY: the caller's contract; `src` is read-only and disjoint from `dst`
+    let src_bytes = unsafe {
+        core::slice::from_raw_parts(
+            crate::arch::phys_to_virt(src.as_u64()).cast_const(),
+            1 << PAGE_SHIFT,
+        )
+    };
+    // SAFETY: the caller's contract; `dst` is exclusively owned and disjoint from `src`
+    unsafe { frame_bytes(dst) }.copy_from_slice(src_bytes);
 }
 
 /// Copy the page frame `src`, which another party (user space, a
@@ -937,8 +1090,8 @@ pub unsafe fn copy_page(dst: PhysAddr, src: PhysAddr) {
 /// write gives some mix of old and new bytes, never undefined behavior
 ///
 /// # Safety
-/// As [`frame_bytes`] for `dst`; `src` is a different RAM frame that
-/// stays allocated meanwhile.
+/// `dst` is a direct-mapped RAM frame with exclusive write access; `src` is a
+/// different RAM frame that stays allocated meanwhile.
 pub unsafe fn copy_page_racy(dst: PhysAddr, src: PhysAddr) {
     debug_assert_ne!(dst, src);
     let words = (1usize << PAGE_SHIFT) / 8;

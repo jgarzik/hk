@@ -29,7 +29,7 @@ mod tlb;
 /// Start the self-test thread
 pub fn start() {
     let cpu = if cpu_has_scheduler(1) { 1 } else { 0 };
-    if let Err(e) = kthread_run("kselftest", selftest_thread, 0, Some(cpu)) {
+    if let Err(e) = kthread_run("kselftest", Some(cpu), selftest_thread) {
         printkln!("\nKSELFTEST:FAIL cannot start kthread: {:?}", e);
     }
 }
@@ -38,7 +38,7 @@ fn sleep_ms(ms: u64) {
     let _ = sleep_until_ns(crate::time::monotonic_ns() + ms * 1_000_000, false);
 }
 
-fn selftest_thread(_arg: usize) {
+fn selftest_thread() {
     let mut ok = true;
     let mut check = |name: &str, pass: bool, detail: u64| {
         if !pass {

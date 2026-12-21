@@ -267,11 +267,12 @@ impl Pl011 {
 }
 
 /// Global UART instance (its methods take `&self`: MMIO only)
-static UART: Pl011 = Pl011::new(
-    // SAFETY: `PL011_BASE` is the PL011 4 KiB MMIO block, mapped by the early page
-    // tables for the kernel's lifetime.
-    unsafe { IoMem::new(NonNull::new(PL011_BASE as *mut u8).unwrap(), PL011_LEN) },
-);
+static UART: Pl011 = Pl011::new({
+    const { assert!(PL011_BASE != 0) };
+    // SAFETY: `PL011_BASE` is non-zero (asserted above) and maps the PL011
+    // 4 KiB MMIO block in the early page tables for the kernel's lifetime.
+    unsafe { IoMem::new(NonNull::new_unchecked(PL011_BASE as *mut u8), PL011_LEN) }
+});
 
 /// The PL011's transmitter (Linux amba_pl011_pops), under the port lock
 impl UartOps for Pl011 {

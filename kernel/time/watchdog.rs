@@ -40,8 +40,8 @@ pub fn set_thresh(s: u32) {
 }
 
 /// On the stopper: the CPU scheduled (Linux softlockup_fn)
-fn touch(cpu: usize) {
-    let c = CPUS.get(cpu as u32);
+fn touch(cpu: u32) {
+    let c = CPUS.get(cpu);
     c.touched
         .store(crate::time::monotonic_ns(), Ordering::Relaxed);
     c.reported.store(false, Ordering::Relaxed);
@@ -60,7 +60,7 @@ pub fn tick() {
     let c = CPUS.get(cpu);
     let now = crate::time::monotonic_ns();
     if now.saturating_sub(c.kicked.load(Ordering::Relaxed)) >= thresh * 2 / 5
-        && crate::task::stop_machine::stop_one_cpu_nowait(cpu, touch, cpu as usize)
+        && crate::task::stop_machine::stop_one_cpu_nowait(cpu, touch)
     {
         c.kicked.store(now, Ordering::Relaxed);
         if c.touched.load(Ordering::Relaxed) == 0 {

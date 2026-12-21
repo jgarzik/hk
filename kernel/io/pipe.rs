@@ -183,29 +183,20 @@ pub mod pipe_buf_flags {
 /// A page of pipe data (Linux the page of a pipe_buffer): shared by
 /// the buffers that hold it (tee, splice), freed with the last
 pub struct PipePage {
-    pub frame: u64,
+    frame: crate::mm::page::OwnedFrame,
 }
 
 impl PipePage {
-    pub fn new(frame: u64) -> Self {
+    pub fn new(frame: crate::mm::page::OwnedFrame) -> Self {
         Self { frame }
     }
 
-    /// Its bytes
-    ///
-    /// # Safety
-    /// Under the pipe's `Pipe.inner`; written only while no other buffer
-    /// shares the page (CAN_MERGE).
-    #[expect(clippy::mut_from_ref)]
-    pub unsafe fn bytes(&self) -> &mut [u8] {
-        // SAFETY: the page's own frame; the caller's contract
-        unsafe { crate::mm::page::frame_bytes(crate::mm::PhysAddr::new(self.frame)) }
+    pub fn as_bytes(&self) -> &[u8] {
+        self.frame.as_bytes()
     }
-}
 
-impl Drop for PipePage {
-    fn drop(&mut self) {
-        crate::FRAME_ALLOCATOR.free(self.frame);
+    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+        self.frame.as_bytes_mut()
     }
 }
 
@@ -454,12 +445,14 @@ impl PipeInner {
                 pipe_buf_flags::CAN_MERGE
             };
         while !from.is_empty() && !self.is_full() {
-            let Some(page) = allocate_pipe_page() else {
+            let Some(mut page) = allocate_pipe_page() else {
                 return (written, Some(KernelError::OutOfMemory));
             };
             let n = from.len().min(PAGE_SIZE);
-            // SAFETY: a page just allocated for this buffer, under Pipe.inner
-            let r = from.copy_from(unsafe { &mut page.bytes()[..n] });
+            let Some(inner) = Arc::get_mut(&mut page) else {
+                return (written, Some(KernelError::OutOfMemory));
+            };
+            let r = from.copy_from(&mut inner.as_bytes_mut()[..n]);
             match r {
                 Ok(c) if c == n => {}
                 _ => return (written, Some(KernelError::BadAddress)),
@@ -491,11 +484,11 @@ impl PipeInner {
         if buf.flags & pipe_buf_flags::CAN_MERGE == 0 || off + chars > PAGE_SIZE {
             return Ok(0);
         }
-        let Some(page) = buf.page.as_ref() else {
+        // Only merge into an unshared buffer (`Arc::get_mut` proves exclusivity).
+        let Some(page) = buf.page.as_mut().and_then(Arc::get_mut) else {
             return Ok(0);
         };
-        // SAFETY: under Pipe.inner, an unshared CAN_MERGE page
-        let c = from.copy_from(unsafe { &mut page.bytes()[off..off + chars] })?;
+        let c = from.copy_from(&mut page.as_bytes_mut()[off..off + chars])?;
         if c < chars {
             return Err(KernelError::BadAddress);
         }
@@ -518,10 +511,7 @@ impl PipeInner {
             };
             let (off, len) = (buf.offset as usize, buf.len as usize);
             let want = len.min(to.len());
-            // SAFETY: read under Pipe.inner
-            let c = to
-                .copy_to(unsafe { &page.bytes()[off..off + want] })
-                .unwrap_or(0);
+            let c = to.copy_to(&page.as_bytes()[off..off + want]).unwrap_or(0);
             // A short copy (a fault) consumes nothing of this buffer;
             // EFAULT if nothing was read (Linux pipe_read)
             if c < want {
@@ -553,18 +543,16 @@ impl PipeInner {
     }
 }
 
-/// Allocate a page for pipe buffer data
-///
-/// Creates a page for holding pipe data.
+/// Allocate an `Arc<PipePage>` backed by a fresh `OwnedFrame`.
 fn allocate_pipe_page() -> Option<Arc<PipePage>> {
     use crate::FRAME_ALLOCATOR;
 
-    // Allocate a physical frame
     // User data (Linux GFP_HIGHUSER | __GFP_ACCOUNT): stops at the low
     // watermark like the user pages it was copied from
     let frame = FRAME_ALLOCATOR.alloc_gfp(crate::mm::page_alloc::Gfp::HIGHUSER_MOVABLE)?;
-
-    try_arc(PipePage::new(frame)).ok()
+    // SAFETY: freshly allocated, page-aligned, exclusively owned RAM frame.
+    let owned = unsafe { crate::mm::page::OwnedFrame::from_raw(crate::mm::PhysAddr::new(frame)) };
+    try_arc(PipePage::new(owned)).ok()
 }
 
 /// Shared pipe structure

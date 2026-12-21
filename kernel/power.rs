@@ -75,7 +75,7 @@ pub fn ctrl_alt_del() {
 
 /// Dedicated kthread entry for Ctrl-Alt-Del reboot (Linux `orderly_reboot`)
 /// so `SYSTEM_TRANSITION` and `device_shutdown()` never block `SYSTEM_WQ`.
-fn orderly_reboot_thread(_: usize) {
+fn orderly_reboot_thread() {
     let _transition = SYSTEM_TRANSITION.lock();
     let _ = do_power_transition(cmd::RESTART);
 }
@@ -83,8 +83,7 @@ fn orderly_reboot_thread(_: usize) {
 /// Workqueue handler for Ctrl-Alt-Del (Linux `deferred_cad` / `kill_cad_pid`).
 fn deferred_cad() {
     if C_A_D.load(Ordering::Relaxed) != 0 {
-        if crate::task::kthread::kthread_run("orderly_reboot", orderly_reboot_thread, 0, None)
-            .is_err()
+        if crate::task::kthread::kthread_run("orderly_reboot", None, orderly_reboot_thread).is_err()
         {
             // Fallback on OOM so Ctrl-Alt-Del still reboots.
             let _transition = SYSTEM_TRANSITION.lock();
