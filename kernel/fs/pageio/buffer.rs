@@ -643,6 +643,7 @@ pub(crate) fn guard_bio_eod_folio(bdev: &BlockDevice, bio: &mut Bio, page: &Foli
     let Some(keep) = bio_eod_keep(bdev, bio) else {
         return;
     };
+    assert_eq!(bio.segs.len(), 1, "guard_bio_eod_folio: multi-seg bio");
     let seg = &mut bio.segs[0];
     assert_eq!(
         seg.frame,
@@ -661,6 +662,7 @@ fn guard_bio_eod_bh(bdev: &BlockDevice, bio: &mut Bio, bh: &BufferHead) {
     let Some(keep) = bio_eod_keep(bdev, bio) else {
         return;
     };
+    assert_eq!(bio.segs.len(), 1, "guard_bio_eod_bh: multi-seg bio");
     let seg = &mut bio.segs[0];
     assert!(bh.locked(), "guard_bio_eod_bh: unlocked buffer");
     assert_eq!(seg.frame, bh.folio(), "guard_bio_eod_bh: wrong folio");

@@ -445,18 +445,18 @@ impl PipeInner {
                 pipe_buf_flags::CAN_MERGE
             };
         while !from.is_empty() && !self.is_full() {
-            let Some(mut frame) = allocate_pipe_frame() else {
+            let Some(mut page) = allocate_pipe_page() else {
                 return (written, Some(KernelError::OutOfMemory));
             };
             let n = from.len().min(PAGE_SIZE);
-            let r = from.copy_from(&mut frame.as_bytes_mut()[..n]);
+            let Some(inner) = Arc::get_mut(&mut page) else {
+                return (written, Some(KernelError::OutOfMemory));
+            };
+            let r = from.copy_from(&mut inner.as_bytes_mut()[..n]);
             match r {
                 Ok(c) if c == n => {}
                 _ => return (written, Some(KernelError::BadAddress)),
             }
-            let Ok(page) = try_arc(PipePage::new(frame)) else {
-                return (written, Some(KernelError::OutOfMemory));
-            };
             if self
                 .push_buffer(PipeBuffer::new(page, 0, n as u32, flags))
                 .is_err()
@@ -543,15 +543,16 @@ impl PipeInner {
     }
 }
 
-/// Allocate an exclusively owned frame for pipe buffer data.
-fn allocate_pipe_frame() -> Option<crate::mm::page::OwnedFrame> {
+/// Allocate an `Arc<PipePage>` backed by a fresh `OwnedFrame`.
+fn allocate_pipe_page() -> Option<Arc<PipePage>> {
     use crate::FRAME_ALLOCATOR;
 
     // User data (Linux GFP_HIGHUSER | __GFP_ACCOUNT): stops at the low
     // watermark like the user pages it was copied from
     let frame = FRAME_ALLOCATOR.alloc_gfp(crate::mm::page_alloc::Gfp::HIGHUSER_MOVABLE)?;
     // SAFETY: freshly allocated, page-aligned, exclusively owned RAM frame.
-    Some(unsafe { crate::mm::page::OwnedFrame::from_raw(crate::mm::PhysAddr::new(frame)) })
+    let owned = unsafe { crate::mm::page::OwnedFrame::from_raw(crate::mm::PhysAddr::new(frame)) };
+    try_arc(PipePage::new(owned)).ok()
 }
 
 /// Shared pipe structure

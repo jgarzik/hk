@@ -2,7 +2,7 @@
 //!
 //! Each CPU with a scheduler runs `migration/N`, a kernel thread bound
 //! to it at the highest priority: work queued for it with
-//! [`stop_one_cpu`] preempts whatever runs there at its next scheduling
+//! [`stop_one_cpu_ref`] preempts whatever runs there at its next scheduling
 //! point (a reschedule IPI and the task's return to user mode; the
 //! kernel is not preemptive) and runs with no task of that CPU queued
 //! ahead. The scheduler uses it to move a task off a CPU it may no

@@ -1,6 +1,6 @@
 //! Cross-CPU function calls and the reschedule IPI (Linux kernel/smp.c)
 //!
-//! [`smp_call_function_many`] runs `func(info)` on other CPUs from their
+//! [`smp_call_function_many`] runs `func()` on other CPUs from their
 //! call-function IPI and, with `wait`, returns once every one has
 //! finished. Each target has a lock-free queue of pending calls
 //! (`QUEUE`, Linux call_single_queue: an llist); each sender has one

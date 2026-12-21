@@ -635,9 +635,16 @@ impl OwnedFrame {
     /// Shared view of the frame's 4 KiB bytes.
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        // SAFETY: type invariant guarantees `phys` is a live, exclusively owned
-        // RAM frame with no concurrent writers while `&self` is borrowed.
-        unsafe { frame_bytes(self.phys) }
+        // SAFETY: type invariant guarantees `phys` is a live, direct-mapped
+        // RAM frame with no concurrent writers while `&self` is borrowed
+        // (uses `from_raw_parts` so concurrent shared `&OwnedFrame` readers
+        // never materialize aliasing `&mut [u8]`).
+        unsafe {
+            core::slice::from_raw_parts(
+                crate::arch::phys_to_virt(self.phys.as_u64()).cast_const(),
+                1 << PAGE_SHIFT,
+            )
+        }
     }
 
     /// Exclusive mutable view of the frame's 4 KiB bytes.
@@ -1050,7 +1057,8 @@ unsafe fn frame_bytes<'a>(phys: PhysAddr) -> &'a mut [u8] {
 /// Zero the page frame at `phys` (Linux clear_page)
 ///
 /// # Safety
-/// As [`frame_bytes`].
+/// `phys` is a direct-mapped RAM frame the caller has exclusive write access to
+/// for this call, with no other live references to its bytes.
 #[inline]
 pub unsafe fn clear_page(phys: PhysAddr) {
     // SAFETY: the caller's contract
@@ -1060,13 +1068,20 @@ pub unsafe fn clear_page(phys: PhysAddr) {
 /// Copy the page frame `src` to `dst` (Linux copy_page)
 ///
 /// # Safety
-/// As [`frame_bytes`] for `dst`; `src` is a different RAM frame no
-/// one writes meanwhile.
+/// `dst` is a direct-mapped RAM frame with exclusive write access; `src` is a
+/// different live RAM frame that no one writes meanwhile.
 #[inline]
 pub unsafe fn copy_page(dst: PhysAddr, src: PhysAddr) {
     debug_assert_ne!(dst, src);
-    // SAFETY: the caller's contract; two different frames
-    unsafe { frame_bytes(dst).copy_from_slice(frame_bytes(src)) };
+    // SAFETY: the caller's contract; `src` is read-only and disjoint from `dst`
+    let src_bytes = unsafe {
+        core::slice::from_raw_parts(
+            crate::arch::phys_to_virt(src.as_u64()).cast_const(),
+            1 << PAGE_SHIFT,
+        )
+    };
+    // SAFETY: the caller's contract; `dst` is exclusively owned and disjoint from `src`
+    unsafe { frame_bytes(dst) }.copy_from_slice(src_bytes);
 }
 
 /// Copy the page frame `src`, which another party (user space, a
@@ -1075,8 +1090,8 @@ pub unsafe fn copy_page(dst: PhysAddr, src: PhysAddr) {
 /// write gives some mix of old and new bytes, never undefined behavior
 ///
 /// # Safety
-/// As [`frame_bytes`] for `dst`; `src` is a different RAM frame that
-/// stays allocated meanwhile.
+/// `dst` is a direct-mapped RAM frame with exclusive write access; `src` is a
+/// different RAM frame that stays allocated meanwhile.
 pub unsafe fn copy_page_racy(dst: PhysAddr, src: PhysAddr) {
     debug_assert_ne!(dst, src);
     let words = (1usize << PAGE_SHIFT) / 8;

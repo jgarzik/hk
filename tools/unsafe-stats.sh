@@ -18,17 +18,20 @@ out=$(find kernel modules user -name '*.rs' |
         nwin = 0
         for (k = 0; k < 12; k++) win[k] = ""
     }
-    function has_safety(cur,   k, s, code_seen) {
+    function has_safety(cur,   k, s, code, code_seen) {
         if (cur ~ /SAFETY/) return 1
         code_seen = 0
         for (k = nwin - 1; k >= 0; k--) {
             s = win[k]
             if (s ~ /SAFETY/) return 1
             if (s ~ /^[ \t]*(\/\/|#\[|$)/) continue
+            # Strip trailing inline comments before checking statement boundaries.
+            code = s
+            sub(/\/\/.*/, "", code)
             # Allow up to 3 enclosing expression lines (e.g. `let x =`, `match`,
             # `.then(||`, multi-line call arguments) between `// SAFETY:` and
             # `unsafe {` / `unsafe impl`.
-            if (s ~ /[;{}][ \t]*$/) break
+            if (code ~ /[;{}][ \t]*$/) break
             code_seen++
             if (code_seen > 3) break
         }

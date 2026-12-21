@@ -1337,7 +1337,7 @@ workqueue worker, `softnet/N` (one per CPU, network receive; see 3.10),
 
 **Stoppers (task/stop_machine.rs, Linux stop_machine.c):**
 `migration/N`, one per CPU at the highest priority, runs calls queued
-with `stop_one_cpu` (thread context; the caller sleeps until done). Per
+with `stop_one_cpu_ref` (thread context; the caller sleeps until done). Per
 CPU: `Stopper.lock` (sleeping `sync::Mutex`, one caller at a time, held
 until the call completes) → `Stopper.work` (IrqSpinlock leaf, the
 slot). `stop_one_cpu_nowait` (any context) only fills an empty slot:

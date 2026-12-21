@@ -496,13 +496,9 @@ impl<A: Adapter> ClassQueues<A> {
         let mut n = 0;
         for p in (0..NUM_PRIORITIES).rev() {
             let mut cur = self.rt.lists[p].cursor_front_mut();
-            while let Some(item) = cur.current_ptr() {
-                if n == out.len() {
-                    if cur.is_list_empty() {
-                        self.rt.bitmap[p / 64] &= !(1u64 << (p % 64));
-                    }
-                    return n;
-                }
+            while n < out.len()
+                && let Some(item) = cur.current_ptr()
+            {
                 if f(item) {
                     let _ = cur.remove_current();
                     out[n] = item;
@@ -513,6 +509,9 @@ impl<A: Adapter> ClassQueues<A> {
             }
             if self.rt.lists[p].is_empty() {
                 self.rt.bitmap[p / 64] &= !(1u64 << (p % 64));
+            }
+            if n == out.len() {
+                return n;
             }
         }
         n + self.take_fair(&mut out[n..], f)
