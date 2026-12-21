@@ -96,6 +96,7 @@ pub enum Reasm6 {
     Complete {
         packet: Box<SkBuff>,
         nexthdr: u8,
+        nexthdr_off: usize,
         payload_off: usize,
     },
     /// Invalid or overlapping fragment (dropped, RFC 5722).
@@ -243,14 +244,17 @@ impl Frag6Table {
         };
 
         let q = &mut qs[q_idx];
-        // RFC 5722 overlap / duplicate check.
+        // RFC 5722 overlap / duplicate check (including zero-length final fragments).
         for p in &q.pieces {
             let p_end = p.off + p.data.len();
             if p.off == off && p_end == end {
                 // Exact duplicate: drop silently.
                 return Reasm6::Pending;
             }
-            if off < p_end && p.off < end {
+            if (off < p_end && p.off < end)
+                || (payload.is_empty() && !mf && p.off >= off)
+                || (p.data.is_empty() && off >= p.off)
+            {
                 // Overlap: discard entire queue (RFC 5722).
                 let dead = qs.swap_remove(q_idx);
                 self.release_mem(&dead);
@@ -380,6 +384,7 @@ fn build_reassembled(
     Reasm6::Complete {
         packet: skb,
         nexthdr: upper_nexthdr,
+        nexthdr_off,
         payload_off: unfrag_hdr.len(),
     }
 }
@@ -400,7 +405,10 @@ pub struct Frag6Params {
 /// Split an IPv6 upper-layer payload exceeding `p.mtu` into MTU-sized IPv6
 /// fragment `SkBuff`s (each starting at the 40-byte `Ipv6Hdr`).
 pub fn fragment_ipv6(p: Frag6Params, payload: &[u8]) -> Result<Vec<Box<SkBuff>>, KernelError> {
-    let mtu = p.mtu.max(IPV6_MIN_MTU) as usize;
+    if payload.len() > MAX_DATAGRAM {
+        return Err(KernelError::MessageTooLong);
+    }
+    let mtu = p.mtu.clamp(IPV6_MIN_MTU, u32::from(u16::MAX)) as usize;
     let max_frag_payload = (mtu.saturating_sub(IPV6_HLEN + FRAG6_HLEN)) & !7usize;
     if max_frag_payload == 0 {
         return Err(KernelError::MessageTooLong);
@@ -500,6 +508,7 @@ mod tests {
                     packet,
                     nexthdr,
                     payload_off,
+                    ..
                 } => {
                     completed = Some((packet, nexthdr, payload_off));
                 }

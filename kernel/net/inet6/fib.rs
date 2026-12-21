@@ -217,13 +217,13 @@ impl Fib6Entry {
     }
 
     fn same_key(&self, o: &Self) -> bool {
+        // Linux fib6_add_rt2node: match prefix, source prefix, and metric so
+        // NLM_F_REPLACE updates gateway/device in place rather than duplicating.
         self.dst == o.dst
             && self.dst_len == o.dst_len
             && self.src == o.src
             && self.src_len == o.src_len
             && self.metric == o.metric
-            && self.gateway == o.gateway
-            && self.dev.as_ref().map(|d| d.ifindex()) == o.dev.as_ref().map(|d| d.ifindex())
     }
 }
 
@@ -256,29 +256,26 @@ impl Fib6Table {
         self.entries.snapshot()
     }
 
-    /// Lookup longest-prefix match (lowest metric breaks ties).
+    /// Lookup longest-prefix match (lowest metric breaks ties) under a single
+    /// RCU read lock (taking an `Arc` directly via `RcuRef::get`, no ABA).
     pub fn lookup(&self, dst: Ipv6Addr, src: Ipv6Addr, oif: u32) -> Option<Arc<Fib6Entry>> {
         let g = crate::sync::rcu::read_lock();
-        let mut best: Option<(u8, u32, usize)> = None;
-        let mut best_ptr: Option<*const Fib6Entry> = None;
-        for e in self.entries.iter(&g) {
+        let mut best: Option<(u8, u32, Arc<Fib6Entry>)> = None;
+        for r in self.entries.iter_ref(&g) {
+            let e = &*r;
             if !e.matches(dst, src, oif) {
                 continue;
             }
             let cand = (e.dst_len, core::cmp::Reverse(e.metric));
-            let better = match best {
+            let better = match &best {
                 None => true,
-                Some((plen, met, _)) => cand > (plen, core::cmp::Reverse(met)),
+                Some((plen, met, _)) => cand > (*plen, core::cmp::Reverse(*met)),
             };
             if better {
-                best = Some((e.dst_len, e.metric, 0));
-                best_ptr = Some(core::ptr::from_ref(e));
+                best = Some((e.dst_len, e.metric, r.get()));
             }
         }
-        let ptr = best_ptr?;
-        drop(g);
-        self.entries
-            .find(|e| core::ptr::eq(core::ptr::from_ref(e), ptr))
+        best.map(|(_, _, a)| a)
     }
 
     /// Insert `entry` into this table under RTNL, preserving `(dst_len DESC, metric ASC)` order.
@@ -372,8 +369,11 @@ pub struct Fib6 {
 impl Fib6 {
     pub fn new() -> Result<Self, KernelError> {
         let tables = RcuList::new();
-        tables.push_back(try_arc(Fib6Table::new(RT_TABLE_LOCAL))?);
+        // Keep tables sorted ascending by `fib::table_pos(id)` (RT_TABLE_MAIN
+        // 0xfe00_0000 before RT_TABLE_LOCAL 0xff00_0000) so multi-part
+        // RTM_GETROUTE dumps resume monotonically without skipping tables.
         tables.push_back(try_arc(Fib6Table::new(RT_TABLE_MAIN))?);
+        tables.push_back(try_arc(Fib6Table::new(RT_TABLE_LOCAL))?);
         let rules = Fib6Rules::new()?;
         Ok(Self { tables, rules })
     }
@@ -399,7 +399,10 @@ impl Fib6 {
             return Ok(t);
         }
         let t = try_arc(Fib6Table::new(id))?;
-        self.tables.push_back(Arc::clone(&t));
+        let key = crate::net::inet::fib::table_pos(id);
+        self.tables.insert_before(Arc::clone(&t), |existing| {
+            key < crate::net::inet::fib::table_pos(existing.id)
+        });
         Ok(t)
     }
 
@@ -446,12 +449,22 @@ impl Fib6 {
     }
 
     /// Remove all routes pointing to `dev` (on `NETDEV_DOWN` / `NETDEV_UNREGISTER`).
+    /// When `lo` goes down, preserve `/128` local routes belonging to other live interfaces.
     pub fn sync_down_dev(&self, rtnl: &RtnlGuard, dev: &NetDevice) -> usize {
         let idx = dev.ifindex();
+        let is_lo = dev.admin_flags() & dev_flags::IFF_LOOPBACK != 0;
         let tables = self.tables.snapshot();
         let mut n = 0;
         for t in tables {
-            n += t.flush_where(rtnl, |e| e.dev.as_ref().is_some_and(|d| d.ifindex() == idx));
+            n += t.flush_where(rtnl, |e| {
+                if !e.dev.as_ref().is_some_and(|d| d.ifindex() == idx) {
+                    return false;
+                }
+                if is_lo && e.rtype == RouteType::Local && e.dst != Ipv6Addr::LOOPBACK {
+                    return false;
+                }
+                true
+            });
         }
         n
     }
@@ -517,25 +530,29 @@ impl Fib6 {
         let _ = self.insert(rtnl, cfg, NLM_F_CREATE | NLM_F_REPLACE);
     }
 
-    /// Remove local `/128` and (if no sibling address remains) prefix route for a deleted address.
+    /// Remove local `/128` (only if no other interface in `net` still owns `addr`)
+    /// and (if no sibling address remains) prefix route for a deleted address.
     pub fn del_ifaddr(
         &self,
         rtnl: &RtnlGuard,
+        net: &NetNamespace,
         dev: &Arc<NetDevice>,
         addr: Ipv6Addr,
         prefixlen: u8,
     ) {
-        let _ = self.delete(
-            rtnl,
-            Fib6Config {
-                table: RT_TABLE_LOCAL,
-                dst: addr,
-                dst_len: 128,
-                metric: 0,
-                proto: 0,
-                ..Fib6Config::default()
-            },
-        );
+        if !crate::net::inet6::ifaddr::ipv6_chk_addr(net, addr, None, false) {
+            let _ = self.delete(
+                rtnl,
+                Fib6Config {
+                    table: RT_TABLE_LOCAL,
+                    dst: addr,
+                    dst_len: 128,
+                    metric: 0,
+                    proto: 0,
+                    ..Fib6Config::default()
+                },
+            );
+        }
         if prefixlen > 0 && prefixlen < 128 {
             let pfx = addr.prefix(prefixlen);
             let still_has = dev

@@ -237,12 +237,10 @@ fn send_echo_reply(
     let Ok(rt) = ip6_route_output(net, &fl) else {
         return;
     };
-    let src = if !rt.saddr.is_unspecified() {
-        rt.saddr
-    } else {
-        our_dst
-    };
-    let init = pseudo_header_checksum(src, peer, NEXTHDR_ICMP, len as u32);
+    if rt.saddr.is_unspecified() {
+        return;
+    }
+    let init = pseudo_header_checksum(rt.saddr, peer, NEXTHDR_ICMP, len as u32);
     let ck = finish(init, csum(reply.head()));
     if let Some(h) = reply.head_mut() {
         h[2..4].copy_from_slice(&ck.to_be_bytes());
@@ -364,11 +362,15 @@ pub fn icmpv6_send(net: &NetNamespace, in_dev: &Arc<NetDevice>, req: &Icmp6Send<
     } else {
         0
     };
+    // Linux net/ipv6/icmp.c: only reuse orig_daddr as source if it is actually
+    // a local address on this host (never spoof remote destinations on forwarded packets).
+    let local_src = !orig_daddr.is_multicast()
+        && crate::net::inet6::ifaddr::ipv6_chk_addr(net, orig_daddr, Some(in_dev), false);
     let fl = Flowi6 {
-        saddr: if orig_daddr.is_multicast() {
-            Ipv6Addr::UNSPECIFIED
-        } else {
+        saddr: if local_src {
             orig_daddr
+        } else {
+            Ipv6Addr::UNSPECIFIED
         },
         daddr: orig_saddr,
         oif,
@@ -378,6 +380,9 @@ pub fn icmpv6_send(net: &NetNamespace, in_dev: &Arc<NetDevice>, req: &Icmp6Send<
     let Ok(rt) = ip6_route_output(net, &fl) else {
         return;
     };
+    if rt.saddr.is_unspecified() {
+        return;
+    }
     let Some(mut skb) = SkBuff::alloc_tx(total, Gfp::ATOMIC) else {
         return;
     };

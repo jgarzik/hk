@@ -38,6 +38,7 @@ pub struct Rt6Info {
     pub saddr: Ipv6Addr,
     pub daddr: Ipv6Addr,
     pub rtype: RouteType,
+    pub table: u32,
     pub mtu: u32,
     pub hoplimit: u8,
     pub flags: u32,
@@ -168,6 +169,11 @@ pub fn ip6_route_output(net: &NetNamespace, fl: &Flowi6) -> Result<Rt6Info, Kern
             saddr,
             daddr: fl.daddr,
             rtype,
+            table: if rtype == RouteType::Local {
+                crate::net::inet::fib::RT_TABLE_LOCAL
+            } else {
+                crate::net::inet::fib::RT_TABLE_MAIN
+            },
             mtu,
             hoplimit,
             flags: 0,
@@ -220,6 +226,7 @@ pub fn ip6_route_output(net: &NetNamespace, fl: &Flowi6) -> Result<Rt6Info, Kern
         saddr,
         daddr: fl.daddr,
         rtype: e.rtype,
+        table: e.table,
         mtu,
         hoplimit,
         flags: e.flags,
@@ -244,8 +251,12 @@ pub fn ip6_route_input(
     flowlabel: u32,
 ) -> Input6 {
     if daddr.is_multicast() {
+        let scope = daddr.octets()[1] & 0x0f;
+        if scope == 0 || (scope == 1 && !in_dev.is_loopback()) {
+            return Input6::Drop;
+        }
         if daddr == Ipv6Addr::ALL_NODES_LINK_LOCAL
-            || daddr == Ipv6Addr::ALL_NODES_IF_LOCAL
+            || (daddr == Ipv6Addr::ALL_NODES_IF_LOCAL && in_dev.is_loopback())
             || in_dev.in6_dev().mc_check(daddr)
         {
             return Input6::Local;

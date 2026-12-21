@@ -27,7 +27,7 @@ use crate::net::inet::fib::{NLM_F_EXCL, RT_TABLE_LOCAL, RT_TABLE_MAIN, RTPROT_KE
 use crate::net::inet::ifaddr::IFNAMSIZ;
 use crate::net::inet6::route::Flowi6;
 use crate::net::ipv6::Ipv6Addr;
-use crate::net::netlink::attr::{Attrs, NlBuf, attr_size, msg_size, nlmsg_new};
+use crate::net::netlink::attr::{Attrs, NlBuf, nlmsg_new};
 use crate::net::rtnl::RtnlGuard;
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
 use crate::util::error::KernelError;
@@ -203,6 +203,12 @@ impl Fib6Rule {
             && self.dscp_mask == o.dscp_mask
             && self.flowlabel == o.flowlabel
             && self.flowlabel_mask == o.flowlabel_mask
+            && self.sport == o.sport
+            && self.sport_mask == o.sport_mask
+            && self.dport == o.dport
+            && self.dport_mask == o.dport_mask
+            && self.suppress_prefixlen == o.suppress_prefixlen
+            && self.suppress_ifgroup == o.suppress_ifgroup
             && self.target == o.target
     }
 
@@ -278,9 +284,33 @@ impl Fib6Rule {
                 u[4..8].copy_from_slice(&self.uid_range.1.to_ne_bytes());
                 nb.put(FRA_UID_RANGE, &u)?;
             }
+            if self.dscp_mask != 0 {
+                nb.put(FRA_DSCP, &[self.dscp >> 2])?;
+                if self.dscp_mask != INET_DSCP_MASK {
+                    nb.put(FRA_DSCP_MASK, &[self.dscp_mask >> 2])?;
+                }
+            }
             if self.flowlabel_mask != 0 {
                 nb.put_u32(FRA_FLOWLABEL, self.flowlabel.to_be())?;
                 nb.put_u32(FRA_FLOWLABEL_MASK, self.flowlabel_mask.to_be())?;
+            }
+            if self.sport != PortRange::default() {
+                let mut pr = [0u8; 4];
+                pr[0..2].copy_from_slice(&self.sport.start.to_ne_bytes());
+                pr[2..4].copy_from_slice(&self.sport.end.to_ne_bytes());
+                nb.put(FRA_SPORT_RANGE, &pr)?;
+                if self.sport_mask != u16::MAX {
+                    nb.put_u16(FRA_SPORT_MASK, self.sport_mask)?;
+                }
+            }
+            if self.dport != PortRange::default() {
+                let mut pr = [0u8; 4];
+                pr[0..2].copy_from_slice(&self.dport.start.to_ne_bytes());
+                pr[2..4].copy_from_slice(&self.dport.end.to_ne_bytes());
+                nb.put(FRA_DPORT_RANGE, &pr)?;
+                if self.dport_mask != u16::MAX {
+                    nb.put_u16(FRA_DPORT_MASK, self.dport_mask)?;
+                }
             }
             Ok(())
         })();
@@ -304,7 +334,7 @@ impl Fib6Rule {
         portid: u32,
         nlflags: u16,
     ) -> Result<Vec<u8>, KernelError> {
-        let cap = msg_size(12) + 8 * attr_size(16);
+        let cap = 512;
         let mut buf = nlmsg_new(cap)?;
         let mut nb = NlBuf::new(&mut buf, cap);
         self.fill_into(&mut nb, msg_type, nlflags, seq, portid)?;
@@ -477,6 +507,9 @@ impl Fib6Rules {
             r.ip_proto = ip;
         }
         if let Some(d) = tb.u8(FRA_DSCP)? {
+            if d > 63 {
+                return Err(KernelError::InvalidArgument);
+            }
             r.dscp = d << 2;
             r.dscp_mask = tb
                 .u8(FRA_DSCP_MASK)?
@@ -487,7 +520,11 @@ impl Fib6Rules {
             r.dscp_mask = INET_DSCP_MASK;
         }
         if let Some(fl) = tb.u32(FRA_FLOWLABEL)? {
-            r.flowlabel = u32::from_be(fl) & 0x000f_ffff;
+            let v = u32::from_be(fl);
+            if v > 0x000f_ffff {
+                return Err(KernelError::InvalidArgument);
+            }
+            r.flowlabel = v;
             r.flowlabel_mask = tb
                 .u32(FRA_FLOWLABEL_MASK)?
                 .map(|m| u32::from_be(m) & 0x000f_ffff)
@@ -532,6 +569,9 @@ impl Fib6Rules {
         has_pref: bool,
         nlflags: u16,
     ) -> Result<Arc<Fib6Rule>, KernelError> {
+        if rule.action == 0 {
+            return Err(KernelError::InvalidArgument);
+        }
         if !has_pref {
             // Linux default priority: just before the first non-zero rule.
             let g = crate::sync::rcu::read_lock();
@@ -569,11 +609,25 @@ impl Fib6Rules {
             (!has_pref || r.pref == spec.pref)
                 && (spec.action == 0 || r.action == spec.action)
                 && (spec.table == 0 || r.table == spec.table)
+                && (spec.flags == 0 || r.flags == spec.flags)
                 && (spec.src_len == 0 || (r.src_len == spec.src_len && r.src == spec.src))
                 && (spec.dst_len == 0 || (r.dst_len == spec.dst_len && r.dst == spec.dst))
                 && (spec.mark_mask == 0 || (r.mark == spec.mark && r.mark_mask == spec.mark_mask))
                 && (spec.iifname[0] == 0 || r.iifname == spec.iifname)
                 && (spec.oifname[0] == 0 || r.oifname == spec.oifname)
+                && (spec.uid_range == UID_UNSET || r.uid_range == spec.uid_range)
+                && (spec.ip_proto == 0 || r.ip_proto == spec.ip_proto)
+                && (spec.dscp_mask == 0 || (r.dscp == spec.dscp && r.dscp_mask == spec.dscp_mask))
+                && (spec.flowlabel_mask == 0
+                    || (r.flowlabel == spec.flowlabel && r.flowlabel_mask == spec.flowlabel_mask))
+                && (spec.sport == PortRange::default()
+                    || (r.sport == spec.sport && r.sport_mask == spec.sport_mask))
+                && (spec.dport == PortRange::default()
+                    || (r.dport == spec.dport && r.dport_mask == spec.dport_mask))
+                && (spec.suppress_prefixlen == -1
+                    || r.suppress_prefixlen == spec.suppress_prefixlen)
+                && (spec.suppress_ifgroup == -1 || r.suppress_ifgroup == spec.suppress_ifgroup)
+                && (spec.target == 0 || r.target == spec.target)
         });
         let Some(arc) = found else {
             return Err(KernelError::NotFound);

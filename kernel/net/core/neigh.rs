@@ -778,6 +778,14 @@ crate::hadapter!(NeighHashLink, Neighbour, hash);
 crate::owned_adapter!(pub NeighDevLink, Neighbour, dev_list, dev_owner);
 crate::owned_adapter!(NeighGcLink, Neighbour, gc_list, gc_owner);
 crate::owned_adapter!(NeighManagedLink, Neighbour, managed_list, managed_owner);
+
+impl Neighbour {
+    /// Cached link-layer address if this neighbour currently has a valid NUD state.
+    pub fn ha_if_valid(&self) -> Option<[u8; 6]> {
+        let g = self.inner.lock();
+        (g.st.state & nud::VALID != 0).then_some(g.st.ha)
+    }
+}
 crate::rcu_head!(Neighbour, rcu);
 
 impl Drop for Neighbour {

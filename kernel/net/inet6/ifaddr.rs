@@ -169,16 +169,22 @@ impl Inet6Ifaddr {
 
     pub fn set_lifetime(&self, prefered: u32, valid: u32) {
         let mut m = self.meta.write();
-        let mut f = self.flags() & !(IFA_F_PERMANENT | IFA_F_DEPRECATED);
         m.valid_lft = valid;
-        if valid == INFINITY_LIFE_TIME {
-            f |= IFA_F_PERMANENT;
-        }
         m.prefered_lft = prefered;
-        if prefered == 0 {
-            f |= IFA_F_DEPRECATED;
+        let mut add = 0u32;
+        if valid == INFINITY_LIFE_TIME {
+            add |= IFA_F_PERMANENT;
         }
-        self.set_flags(f);
+        if prefered == 0 {
+            add |= IFA_F_DEPRECATED;
+        }
+        // Atomic CAS update so concurrent DAD flag transitions (IFA_F_TENTATIVE /
+        // IFA_F_DADFAILED) are never overwritten.
+        let _ = self
+            .flags
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some((cur & !(IFA_F_PERMANENT | IFA_F_DEPRECATED)) | add)
+            });
         let now = now_ms();
         m.tstamp_ms = now;
         if m.cstamp_ms == 0 {
@@ -415,7 +421,7 @@ pub fn inet6_del_ifa(
         removed.defer();
     }
     idev.mc_leave(addr.solicited_node_multicast());
-    net.fib6.del_ifaddr(_rtnl, dev, addr, arc.prefixlen);
+    net.fib6.del_ifaddr(_rtnl, net, dev, addr, arc.prefixlen);
     net.dev6_addr_genid.fetch_add(1, Relaxed);
     Ok(arc)
 }
@@ -440,6 +446,12 @@ pub fn inet6dev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     idev.mc_join(Ipv6Addr::ALL_NODES_IF_LOCAL);
     idev.mc_join(Ipv6Addr::ALL_NODES_LINK_LOCAL);
     net.fib6.add_multicast_route(rtnl, dev);
+    // Restore solicited-node multicast and local/prefix routes for addresses
+    // preserved across link-down (KEEP_ADDR_ON_DOWN > 0).
+    for kept in idev.addrs() {
+        idev.mc_join(kept.addr.solicited_node_multicast());
+        net.fib6.add_ifaddr(rtnl, net, dev, &kept);
+    }
     idev.set_if_flag(if_flags::READY);
 
     let flags = dev.admin_flags();

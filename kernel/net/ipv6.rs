@@ -500,15 +500,23 @@ pub fn ipv6_rcv(mut skb: Box<SkBuff>) {
 
     let saddr = hdr.src();
     let daddr = hdr.dst();
-    // RFC 4291: multicast source address is always invalid.
-    if saddr.is_multicast() {
+    let is_lo = dev.is_loopback();
+    // RFC 4291: multicast source, IPv4-mapped on wire, loopback source on non-lo,
+    // multicast scope 0 (reserved), and interface-local multicast on non-lo are invalid.
+    if saddr.is_multicast()
+        || saddr.is_ipv4_mapped()
+        || daddr.is_ipv4_mapped()
+        || (saddr.is_loopback() && !is_lo)
+    {
         net.mib.ip6.inc(IPSTATS_MIB_INADDRERRORS);
         return;
     }
-    // IPv4-mapped addresses must not appear on the wire.
-    if saddr.is_ipv4_mapped() || daddr.is_ipv4_mapped() {
-        net.mib.ip6.inc(IPSTATS_MIB_INADDRERRORS);
-        return;
+    if daddr.is_multicast() {
+        let scope = daddr.octets()[1] & 0x0f;
+        if scope == 0 || (scope == 1 && !is_lo) {
+            net.mib.ip6.inc(IPSTATS_MIB_INADDRERRORS);
+            return;
+        }
     }
 
     skb.mark_network_header();
@@ -581,9 +589,10 @@ fn ip6_forward(
     if !skb.may_pull(IPV6_HLEN) {
         return;
     }
-    if let Some(h) = skb.head_mut() {
-        h[7] = hdr.hop_limit - 1;
-    }
+    let Some(h) = skb.head_mut() else {
+        return;
+    };
+    h[7] = hdr.hop_limit - 1;
     skb.dev = Some(Arc::clone(&rt.dev));
     net.mib.ip6.inc(IPSTATS_MIB_OUTFORWDATAGRAMS);
     let _ = crate::net::ndisc::output(&rt.dev, rt.nexthop(), skb);
@@ -591,16 +600,37 @@ fn ip6_forward(
 
 /// Walk IPv6 extension headers and deliver to the upper-layer protocol
 /// (Linux `ip6_input_finish`).
-fn ip6_local_deliver(net: &NetNamespace, dev: &Arc<NetDevice>, hdr: Ipv6Hdr, mut skb: Box<SkBuff>) {
+fn ip6_local_deliver(
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    mut hdr: Ipv6Hdr,
+    mut skb: Box<SkBuff>,
+) {
     let saddr = hdr.src();
     let daddr = hdr.dst();
     let mut nexthdr = hdr.nexthdr;
     let mut nexthdr_off = 6usize;
     let mut off = IPV6_HLEN;
+    let mut reached_upper = false;
 
     // Linearize if extension headers are present so TLV/fragment walking is safe.
-    for _ in 0..IP6_MAX_EXT_HDRS_CNT {
+    for step in 0..IP6_MAX_EXT_HDRS_CNT {
         match nexthdr {
+            NEXTHDR_HOP if step > 0 => {
+                // RFC 8200 4.1: Hop-by-Hop options may only appear immediately after IPv6 header.
+                send_param_prob(
+                    net,
+                    dev,
+                    &skb,
+                    saddr,
+                    daddr,
+                    hdr.nexthdr,
+                    icmpv6::code::UNK_NEXTHDR,
+                    nexthdr_off as u32,
+                );
+                net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
+                return;
+            }
             NEXTHDR_HOP | NEXTHDR_DEST => {
                 if !skb.may_pull(off + 2) {
                     net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
@@ -612,9 +642,11 @@ fn ip6_local_deliver(net: &NetNamespace, dev: &Arc<NetDevice>, hdr: Ipv6Hdr, mut
                     net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
                     return;
                 }
-                if let Err(param_ptr) =
-                    parse_tlv_options(&skb.head()[off + 2..off + ext_len], off + 2)
-                {
+                if let Err(param_ptr) = parse_tlv_options(
+                    &skb.head()[off + 2..off + ext_len],
+                    off + 2,
+                    daddr.is_multicast(),
+                ) {
                     if let Some(ptr) = param_ptr {
                         send_param_prob(
                             net,
@@ -716,13 +748,25 @@ fn ip6_local_deliver(net: &NetNamespace, dev: &Arc<NetDevice>, hdr: Ipv6Hdr, mut
                         return;
                     }
                     Reasm6::Complete {
-                        packet,
+                        mut packet,
                         nexthdr: nh,
+                        nexthdr_off: nh_off,
                         payload_off,
                     } => {
                         net.mib.ip6.inc(IPSTATS_MIB_REASMOKS);
+                        packet.dev = Some(Arc::clone(dev));
+                        packet.mark_network_header();
+                        if let Some(new_hdr) = packet
+                            .head()
+                            .get(..IPV6_HLEN)
+                            .and_then(crate::util::pod::FromBytes::ref_from)
+                            .copied()
+                        {
+                            hdr = new_hdr;
+                        }
                         skb = packet;
                         nexthdr = nh;
+                        nexthdr_off = nh_off;
                         off = payload_off;
                     }
                 }
@@ -731,8 +775,16 @@ fn ip6_local_deliver(net: &NetNamespace, dev: &Arc<NetDevice>, hdr: Ipv6Hdr, mut
                 net.mib.ip6.inc(IPSTATS_MIB_INDELIVERS);
                 return;
             }
-            _ => break,
+            _ => {
+                reached_upper = true;
+                break;
+            }
         }
+    }
+
+    if !reached_upper {
+        net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
+        return;
     }
 
     if skb.pull(off).is_none() {
@@ -756,7 +808,7 @@ fn ip6_local_deliver(net: &NetNamespace, dev: &Arc<NetDevice>, hdr: Ipv6Hdr, mut
 
 /// Validate RFC 8200 Hop-by-Hop / Destination Options TLVs.
 /// Returns `Err(Some(ptr))` to send Parameter Problem code 2, `Err(None)` to drop silently.
-fn parse_tlv_options(opts: &[u8], base_off: usize) -> Result<(), Option<u32>> {
+fn parse_tlv_options(opts: &[u8], base_off: usize, dst_multicast: bool) -> Result<(), Option<u32>> {
     let mut i = 0;
     while i < opts.len() {
         let opt_type = opts[i];
@@ -775,9 +827,13 @@ fn parse_tlv_options(opts: &[u8], base_off: usize) -> Result<(), Option<u32>> {
         if opt_type != 1 {
             // Unknown option: top two bits determine action (RFC 8200 section 4.2).
             match opt_type >> 6 {
-                0b00 => {}                                              // skip
-                0b01 => return Err(None),                               // discard silently
-                0b10 | 0b11 => return Err(Some((base_off + i) as u32)), // discard + ParamProb
+                0b00 => {}                                       // skip
+                0b01 => return Err(None),                        // discard silently
+                0b10 => return Err(Some((base_off + i) as u32)), // discard + ParamProb
+                0b11 => {
+                    // Discard; send ParamProb only if destination is NOT multicast.
+                    return Err((!dst_multicast).then_some((base_off + i) as u32));
+                }
                 _ => {}
             }
         }
@@ -829,6 +885,9 @@ pub fn ip6_output(
     flow_label: u32,
 ) -> Result<(), KernelError> {
     let payload_len = skb.len();
+    if payload_len > usize::from(u16::MAX) {
+        return Err(KernelError::MessageTooLong);
+    }
     let total = IPV6_HLEN + payload_len;
     let mtu = rt.mtu.max(IPV6_MIN_MTU) as usize;
 

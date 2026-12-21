@@ -155,9 +155,16 @@ pub fn newaddr6(
         .in6_addr(IFA_LOCAL)?
         .or(a.in6_addr(IFA_ADDRESS)?)
         .ok_or(KernelError::InvalidArgument)?;
-    let flags = a.u32(IFA_FLAGS)?.unwrap_or(hdr_flags);
-    let rt_prio = a.u32(IFA_RT_PRIORITY)?.unwrap_or(0);
-    let proto = a.u8(IFA_PROTO)?.unwrap_or(0);
+    // Linux addrconf.c:5052: mask out kernel-only state flags so userspace
+    // cannot inject IFA_F_TENTATIVE / IFA_F_DADFAILED / IFA_F_OPTIMISTIC.
+    const KERNEL_ONLY_IFA_FLAGS: u32 = crate::net::inet6::ifaddr::IFA_F_TENTATIVE
+        | crate::net::inet6::ifaddr::IFA_F_DADFAILED
+        | crate::net::inet6::ifaddr::IFA_F_OPTIMISTIC
+        | crate::net::inet::ifaddr::IFA_F_DEPRECATED
+        | crate::net::inet::ifaddr::IFA_F_PERMANENT;
+    let flags = a.u32(IFA_FLAGS)?.unwrap_or(hdr_flags) & !KERNEL_ONLY_IFA_FLAGS;
+    let rt_prio_opt = a.u32(IFA_RT_PRIORITY)?;
+    let proto_opt = a.u8(IFA_PROTO)?;
     let (pref_lft, valid_lft) = if let Some(ci) = a.get(IFA_CACHEINFO)
         && ci.len() >= 8
     {
@@ -184,8 +191,12 @@ pub fn newaddr6(
             return Err(KernelError::AlreadyExists);
         }
         existing.set_lifetime(pref_lft, valid_lft);
-        existing.set_rt_priority(rt_prio);
-        existing.set_proto(proto);
+        if let Some(rp) = rt_prio_opt {
+            existing.set_rt_priority(rp);
+        }
+        if let Some(pr) = proto_opt {
+            existing.set_proto(pr);
+        }
         drop(rtnl);
         notify_addr6(net, &dev, &existing, RTM_NEWADDR, nl);
         return Ok(());
@@ -194,8 +205,8 @@ pub fn newaddr6(
     let ifa = Inet6Ifaddr::new(addr, prefixlen);
     ifa.set_flags(flags);
     ifa.set_lifetime(pref_lft, valid_lft);
-    ifa.set_rt_priority(rt_prio);
-    ifa.set_proto(proto);
+    ifa.set_rt_priority(rt_prio_opt.unwrap_or(0));
+    ifa.set_proto(proto_opt.unwrap_or(0));
     let added = inet6_insert_ifa(&rtnl, net, &dev, ifa)?;
     if flags & IFA_F_NODAD == 0 && dev.is_up() {
         crate::net::ndisc::start_dad(net, &dev, &added);
@@ -371,20 +382,23 @@ pub fn newroute6(
     let mut cfg = parse_route6_cfg(net, p)?;
     // If gateway given without oif, resolve oif via route to gateway.
     if cfg.dev.is_none()
-        && let Some(gw) = cfg.gateway
         && !matches!(
             cfg.rtype,
             RouteType::Blackhole | RouteType::Unreachable | RouteType::Prohibit
         )
     {
-        let rt = ip6_route_output(
-            net,
-            &Flowi6 {
-                daddr: gw,
-                ..Flowi6::default()
-            },
-        )?;
-        cfg.dev = Some(rt.dev);
+        if let Some(gw) = cfg.gateway {
+            let rt = ip6_route_output(
+                net,
+                &Flowi6 {
+                    daddr: gw,
+                    ..Flowi6::default()
+                },
+            )?;
+            cfg.dev = Some(rt.dev);
+        } else if cfg.rtype == RouteType::Unicast {
+            return Err(KernelError::NoDevice);
+        }
     }
     if cfg.metric == 0 {
         cfg.metric = IP6_RT_PRIO_USER;
@@ -440,7 +454,7 @@ pub fn getroute6(sk: &NlSock, h: &Hdr, p: &[u8]) -> Result<Vec<u8>, KernelError>
     )?;
 
     let e = Fib6Entry::from_cfg(Fib6Config {
-        table: RT_TABLE_MAIN,
+        table: rt.table,
         dst: daddr,
         dst_len: 128,
         gateway: rt.gateway,

@@ -328,7 +328,11 @@ fn parse_nd_opts(mut b: &[u8]) -> Option<NdOpts> {
             ND_OPT_MTU if opt_len >= 8 => {
                 out.mtu = Some(u32::from_be_bytes([body[4], body[5], body[6], body[7]]));
             }
-            ND_OPT_PREFIX_INFO if opt_len >= 32 => {
+            ND_OPT_PREFIX_INFO
+                if opt_len >= 32
+                    && out.prefixes.len() < 64
+                    && out.prefixes.try_reserve(1).is_ok() =>
+            {
                 let mut pfx = [0u8; 16];
                 pfx.copy_from_slice(&body[16..32]);
                 let flags = body[3];
@@ -372,7 +376,7 @@ pub fn ndisc_rcv(
 
     match hdr.icmp6_type {
         icmp6_ty::NEIGHBOR_SOLICITATION => recv_ns(net, dev, saddr, daddr, &raw),
-        icmp6_ty::NEIGHBOR_ADVERTISEMENT => recv_na(net, dev, saddr, &raw),
+        icmp6_ty::NEIGHBOR_ADVERTISEMENT => recv_na(net, dev, saddr, daddr, &raw),
         icmp6_ty::ROUTER_ADVERTISEMENT => recv_ra(net, dev, saddr, &raw),
         icmp6_ty::REDIRECT => recv_redirect(dev, saddr, &raw),
         _ => {}
@@ -436,13 +440,20 @@ fn recv_ns(net: &NetNamespace, dev: &Arc<NetDevice>, saddr: Ipv6Addr, daddr: Ipv
         let dst = Ipv6Addr::ALL_NODES_LINK_LOCAL;
         ndisc_send_na(net, dev, dst, mc_map(dst), target, rflag | NA_FLAG_OVERRIDE);
     } else {
-        let reply_mac = opts.sllao.unwrap_or_else(|| {
-            if daddr.is_multicast() {
-                mc_map(Ipv6Addr::ALL_NODES_LINK_LOCAL)
-            } else {
-                dev.mac()
-            }
-        });
+        // For unicast NUD probes without SLLAO, use the sender's cached LLADDR
+        // rather than our own device MAC.
+        let reply_mac = if let Some(ll) = opts.sllao {
+            ll
+        } else if let Some(ll) = nd_tbl()
+            .lookup(dev, &neigh::key6(saddr))
+            .and_then(|n| n.ha_if_valid())
+        {
+            ll
+        } else if daddr.is_multicast() {
+            mc_map(Ipv6Addr::ALL_NODES_LINK_LOCAL)
+        } else {
+            return;
+        };
         ndisc_send_na(
             net,
             dev,
@@ -454,11 +465,24 @@ fn recv_ns(net: &NetNamespace, dev: &Arc<NetDevice>, saddr: Ipv6Addr, daddr: Ipv
     }
 }
 
-fn recv_na(net: &NetNamespace, dev: &Arc<NetDevice>, _saddr: Ipv6Addr, raw: &[u8]) {
+fn recv_na(
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    _saddr: Ipv6Addr,
+    daddr: Ipv6Addr,
+    raw: &[u8],
+) {
     if raw.len() < 24 {
         return;
     }
     let flags = raw[4];
+    let is_router = flags & NA_FLAG_ROUTER != 0;
+    let is_solicited = flags & NA_FLAG_SOLICITED != 0;
+    let is_override = flags & NA_FLAG_OVERRIDE != 0;
+    // RFC 4861 7.1.2: Solicited NA must not have a multicast destination.
+    if daddr.is_multicast() && is_solicited {
+        return;
+    }
     let mut tbytes = [0u8; 16];
     tbytes.copy_from_slice(&raw[8..24]);
     let target = Ipv6Addr::from_bytes(tbytes);
@@ -478,9 +502,10 @@ fn recv_na(net: &NetNamespace, dev: &Arc<NetDevice>, _saddr: Ipv6Addr, raw: &[u8
         return;
     }
 
-    let is_router = flags & NA_FLAG_ROUTER != 0;
-    let is_solicited = flags & NA_FLAG_SOLICITED != 0;
-    let is_override = flags & NA_FLAG_OVERRIDE != 0;
+    if !is_solicited && dev.in6_dev().cnf.get(ci::DROP_UNSOLICITED_NA) != 0 {
+        return;
+    }
+
     let mut uflags = upd::OVERRIDE_ISROUTER;
     if is_override {
         uflags |= upd::OVERRIDE;
@@ -497,7 +522,7 @@ fn recv_na(net: &NetNamespace, dev: &Arc<NetDevice>, _saddr: Ipv6Addr, raw: &[u8
     let key = neigh::key6(target);
     let n = if let Some(existing) = nd_tbl().lookup(dev, &key) {
         Some(existing)
-    } else if dev.in6_dev().cnf.get(ci::ACCEPT_UNTRACKED_NA) > 0 || opts.tllao.is_some() {
+    } else if dev.in6_dev().cnf.get(ci::ACCEPT_UNTRACKED_NA) > 0 && opts.tllao.is_some() {
         nd_tbl().create(dev, &key, false).ok()
     } else {
         None
@@ -547,12 +572,12 @@ fn recv_ra(net: &NetNamespace, dev: &Arc<NetDevice>, saddr: Ipv6Addr, raw: &[u8]
     }
 
     // Defer RTNL route + SLAAC address mutations to SYSTEM_WQ (never take RTNL in softnet).
+    let Some(net_arc) = dev.net() else {
+        return;
+    };
     let dev_weak = Arc::downgrade(dev);
-    let net_arc = net
-        .loopback()
-        .and_then(|lo| lo.net())
-        .unwrap_or_else(|| crate::net::init_net_ns().passive().clone());
     let net_weak = Arc::downgrade(&net_arc);
+    let _ = net;
     let prefixes = opts.prefixes;
     let work = try_arc(IrqSpinlock::new(Work::new(move || {
         apply_ra_rtnl(&net_weak, &dev_weak, saddr, rt_lifetime, &prefixes);
