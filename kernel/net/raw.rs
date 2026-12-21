@@ -634,11 +634,7 @@ impl ProtoOps for RawSock {
     }
 }
 
-// ============================================================================
-// Table (per namespace) and delivery
-// ============================================================================
-
-/// Chains of the raw table (Linux RAW_HTABLE_LOG)
+/// Chains of the global raw socket table (Linux RAW_HTABLE_LOG)
 const RAW_HTABLE_LOG: u32 = 8;
 
 crate::hadapter!(RawNode, RawSock, node);

@@ -158,7 +158,6 @@ impl PktQueue {
         self.rmem.load(Ordering::Acquire) < sk.rcvbuf() as usize
     }
 
-    /// Queue a frame
     pub(super) fn enqueue(&self, sk: &Sock, skb: Arc<SkBuff>) {
         self.rmem.fetch_add(skb.truesize(), Ordering::AcqRel);
         self.q.lock().push_back(skb);
@@ -296,10 +295,6 @@ fn auxdata(f: &PktCb, snaplen: usize) -> [u8; 20] {
     b
 }
 
-// ============================================================================
-// Table (per namespace) and the device tap
-// ============================================================================
-
 crate::adapter!(pub(super) PacketLink, PacketSock, link);
 crate::rcu_head!(PacketSock, rcu);
 
@@ -314,7 +309,6 @@ pub struct PacketTable {
 }
 
 impl PacketTable {
-    /// The sockets under RCU
     pub(super) fn iter<'a>(
         &'a self,
         g: &'a crate::sync::rcu::RcuReadGuard,

@@ -398,70 +398,20 @@ pub fn sys_waitid(
     options: i32,
     rusage: UserPtr<Rusage>,
 ) -> KernelResult<i64> {
-    use super::wait_options::{P_ALL, P_PGID, P_PID, P_PIDFD, WEXITED, WNOHANG};
+    use super::percpu::{SleepState, schedule};
+    use super::wait_options::{WCONTINUED, WEXITED, WNOHANG, WUNTRACED as WSTOPPED};
+    use crate::sync::waitqueue::{WaitEntry, signal_pending};
 
-    use crate::signal::si_code;
-    use crate::uaccess::access_ok;
-
-    let current_pid = super::percpu::current_pid();
-
-    // Validate infop pointer if non-null
-    if !infop.is_null() && !access_ok(infop.addr(), WAITID_INFO) {
+    if !infop.is_null() && !crate::uaccess::access_ok(infop.addr(), WAITID_INFO) {
         return Err(KernelError::BadAddress);
     }
-
-    // Validate idtype
-    if idtype != P_ALL && idtype != P_PID && idtype != P_PGID && idtype != P_PIDFD {
-        return Err(KernelError::InvalidArgument);
-    }
-
-    // At least one of WEXITED, WSTOPPED, WCONTINUED (Linux waitid)
-    use super::wait_options::{WCONTINUED, WUNTRACED as WSTOPPED};
     if options & (WEXITED | WSTOPPED | WCONTINUED) == 0 {
         return Err(KernelError::InvalidArgument);
     }
 
-    // An O_NONBLOCK pidfd waits as with WNOHANG, EAGAIN where WNOHANG
-    // itself would return 0 (Linux kernel_waitid_prepare, kernel_waitid)
-    let mut nohang = options & WNOHANG != 0;
+    let current_pid = super::percpu::current_pid();
+    let (wait_pid, nohang) = waitid_resolve_target(idtype, id, options & WNOHANG != 0)?;
 
-    // Convert idtype/id to the pid format used by wait4/reap_zombie_child:
-    // pid > 0: specific child
-    // pid == -1: any child (P_ALL)
-    // pid == 0: same process group
-    // pid < -1: process group -pid
-    let wait_pid: i64 = match idtype {
-        P_ALL => -1,
-        P_PID => id as i64,
-        P_PGID => {
-            if id == 0 {
-                0 // Same process group as caller
-            } else {
-                -(id as i64) // Specific process group
-            }
-        }
-        P_PIDFD => {
-            // id is a file descriptor - get the PID from the pidfd
-            let file = crate::fs::io::fget(super::Fd::from_raw(id as i32))?;
-            // not a pidfd: EBADF
-            let pid = crate::task::pidfd::get_pidfd_pid(&file).ok_or(KernelError::BadFd)?;
-            nohang |= file.get_flags() & crate::fs::file::flags::O_NONBLOCK != 0;
-            pid as i64
-        }
-        _ => return Err(KernelError::InvalidArgument),
-    };
-    // A pidfd names its pid by root number already
-    let wait_pid = if idtype == P_PIDFD {
-        wait_pid
-    } else {
-        wait_target(wait_pid).ok_or(KernelError::NoChild)?
-    };
-
-    use super::percpu::{SleepState, schedule};
-    use crate::sync::waitqueue::{WaitEntry, signal_pending};
-
-    // Sleep on the group's wait_chldexit until a matching child is
-    // reportable (Linux do_wait)
     let sig = super::percpu::current()
         .cpu_group()
         .cloned()
@@ -471,72 +421,17 @@ pub fn sys_waitid(
     let result = loop {
         wq.prepare_to_wait(w.as_ref(), SleepState::Interruptible);
 
-        // A tracee's ptrace stop (CLD_TRAPPED)
-        let wnowait = options & super::wait_options::WNOWAIT != 0;
-        if let Some((tid, code, (utime, stime))) =
-            super::exit::wait_traced(current_pid, wait_pid, wnowait)
-        {
-            let info = chld_info(si_code::CLD_TRAPPED, tid as i32, code as i32);
-            break Ok(Some((info, utime, stime)));
+        if let Some(found) = waitid_try_collect(current_pid, wait_pid, options) {
+            break Ok(Some(found));
         }
-
-        // Reap a zombie child (with WNOWAIT, only report it); only for
-        // WEXITED
-        let zombie = if options & WEXITED != 0 {
-            super::exit::reap_zombie_child_times(current_pid, wait_pid, options)
-        } else {
-            None
-        };
-        if let Some((child_pid, wait_status, utime, stime)) = zombie {
-            // Decode the wait status word (exit code vs. killing signal)
-            let termsig = wait_status & 0x7f;
-            let (code, status) = if termsig == 0 {
-                (si_code::CLD_EXITED, (wait_status >> 8) & 0xff)
-            } else if wait_status & 0x80 != 0 {
-                (si_code::CLD_DUMPED, termsig)
-            } else {
-                (si_code::CLD_KILLED, termsig)
-            };
-            let info = chld_info(code, child_pid as i32, status);
-            break Ok(Some((info, utime, stime)));
-        }
-        // A group stop (CLD_STOPPED, its signal) or continue
-        // (CLD_CONTINUED, SIGCONT) with the child's uid, and its CPU
-        // time (Linux wait_task_stopped / wait_task_continued:
-        // getrusage(p, RUSAGE_BOTH))
-        if let Some((tid, r, uid, (utime, stime))) =
-            super::exit::wait_jobctl(current_pid, wait_pid, options)
-        {
-            let (code, status) = match r {
-                super::exit::JobReport::Stopped(c) => (si_code::CLD_STOPPED, c as i32),
-                super::exit::JobReport::Continued => {
-                    (si_code::CLD_CONTINUED, crate::signal::SIGCONT.nr() as i32)
-                }
-            };
-            let fields = crate::signal::SigFields::Chld {
-                pid: tid as i32,
-                uid,
-                status,
-                utime: 0,
-                stime: 0,
-            };
-            let info = crate::signal::SigInfo::new(crate::signal::SIGCHLD, code, fields);
-            break Ok(Some((info, utime, stime)));
-        }
-
-        // No zombie child found - check if we have any children at all
         if !super::exit::has_children(current_pid, wait_pid, options)
             && !super::exit::has_tracees(current_pid, wait_pid)
         {
             break Err(KernelError::NoChild);
         }
-
-        // If WNOHANG, return 0 with a zeroed siginfo (si_pid 0: no
-        // child); EAGAIN for a non-blocking pidfd without WNOHANG
         if nohang {
             break Ok(None);
         }
-
         if signal_pending() {
             break Err(KernelError::RestartSys);
         }
@@ -558,6 +453,91 @@ pub fn sys_waitid(
             Ok(0)
         }
     }
+}
+
+/// Resolve `waitid(idtype, id)` to a root-namespace wait target and effective
+/// non-blocking flag (O_NONBLOCK on a pidfd implies non-blocking wait).
+fn waitid_resolve_target(idtype: i32, id: u64, mut nohang: bool) -> KernelResult<(i64, bool)> {
+    use super::wait_options::{P_ALL, P_PGID, P_PID, P_PIDFD};
+    let raw = match idtype {
+        P_ALL => -1,
+        P_PID => id as i64,
+        P_PGID => {
+            if id == 0 {
+                0
+            } else {
+                -(id as i64)
+            }
+        }
+        P_PIDFD => {
+            let file = crate::fs::io::fget(super::Fd::from_raw(id as i32))?;
+            let pid = crate::task::pidfd::get_pidfd_pid(&file).ok_or(KernelError::BadFd)?;
+            nohang |= file.get_flags() & crate::fs::file::flags::O_NONBLOCK != 0;
+            return Ok((pid as i64, nohang));
+        }
+        _ => return Err(KernelError::InvalidArgument),
+    };
+    let target = wait_target(raw).ok_or(KernelError::NoChild)?;
+    Ok((target, nohang))
+}
+
+/// Poll for a reportable traced, zombie, or job-control child event.
+fn waitid_try_collect(
+    current_pid: super::Pid,
+    wait_pid: i64,
+    options: i32,
+) -> Option<(SigInfo, u64, u64)> {
+    use super::wait_options::{WEXITED, WNOWAIT};
+    use crate::signal::si_code;
+
+    if let Some((tid, code, (utime, stime))) =
+        super::exit::wait_traced(current_pid, wait_pid, options & WNOWAIT != 0)
+    {
+        return Some((
+            chld_info(si_code::CLD_TRAPPED, tid as i32, code as i32),
+            utime,
+            stime,
+        ));
+    }
+
+    if options & WEXITED != 0
+        && let Some((child_pid, wait_status, utime, stime)) =
+            super::exit::reap_zombie_child_times(current_pid, wait_pid, options)
+    {
+        let termsig = wait_status & 0x7f;
+        let (code, status) = if termsig == 0 {
+            (si_code::CLD_EXITED, (wait_status >> 8) & 0xff)
+        } else if wait_status & 0x80 != 0 {
+            (si_code::CLD_DUMPED, termsig)
+        } else {
+            (si_code::CLD_KILLED, termsig)
+        };
+        return Some((chld_info(code, child_pid as i32, status), utime, stime));
+    }
+
+    if let Some((tid, r, uid, (utime, stime))) =
+        super::exit::wait_jobctl(current_pid, wait_pid, options)
+    {
+        let (code, status) = match r {
+            super::exit::JobReport::Stopped(c) => (si_code::CLD_STOPPED, c as i32),
+            super::exit::JobReport::Continued => {
+                (si_code::CLD_CONTINUED, crate::signal::SIGCONT.nr() as i32)
+            }
+        };
+        let fields = crate::signal::SigFields::Chld {
+            pid: tid as i32,
+            uid,
+            status,
+            utime: 0,
+            stime: 0,
+        };
+        return Some((
+            crate::signal::SigInfo::new(crate::signal::SIGCHLD, code, fields),
+            utime,
+            stime,
+        ));
+    }
+    None
 }
 
 /// sys_set_tid_address - Set pointer for thread ID clearing on exit

@@ -1,7 +1,4 @@
-//! IPv4 Protocol Implementation
-//!
-//! This module handles IPv4 packet parsing, building, routing,
-//! and checksum computation.
+//! IPv4 packet parsing, building, routing, fragmentation, and delivery.
 
 use crate::mm::page_alloc::Gfp;
 use alloc::boxed::Box;
@@ -24,58 +21,45 @@ use crate::net::skb::SkBuff;
 use crate::net::tcp;
 use crate::net::udp;
 
-/// IP protocol numbers
 pub const IPPROTO_ICMP: u8 = 1;
-/// Any protocol, for sockets that only send
+/// Wildcard protocol for send-only raw sockets.
 pub const IPPROTO_RAW: u8 = 255;
 pub const IPPROTO_TCP: u8 = 6;
 pub const IPPROTO_UDP: u8 = 17;
 
-/// IP header minimum length
 pub const IP_HLEN_MIN: usize = 20;
-
-/// IP header maximum length (with options)
 pub const IP_HLEN_MAX: usize = 60;
-
-/// Default TTL
 pub const IP_DEFAULT_TTL: u8 = 64;
 
-/// IPv4 address
+/// IPv4 address stored in host byte order.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Ipv4Addr(pub u32);
 
 impl Ipv4Addr {
-    /// Create from octets
     pub const fn new(a: u8, b: u8, c: u8, d: u8) -> Self {
         Self(((a as u32) << 24) | ((b as u32) << 16) | ((c as u32) << 8) | (d as u32))
     }
 
-    /// Create from big-endian bytes
     pub fn from_be_bytes(bytes: [u8; 4]) -> Self {
         Self(u32::from_be_bytes(bytes))
     }
 
-    /// Create from network byte order u32
     pub fn from_be(value: u32) -> Self {
         Self(u32::from_be(value))
     }
 
-    /// Convert to network byte order bytes
     pub fn to_be_bytes(self) -> [u8; 4] {
         self.0.to_be_bytes()
     }
 
-    /// Convert to network byte order u32
     pub fn to_be(self) -> u32 {
         self.0.to_be()
     }
 
-    /// Get as host byte order u32
     pub fn to_u32(self) -> u32 {
         self.0
     }
 
-    /// Get octets
     pub fn octets(self) -> [u8; 4] {
         [
             (self.0 >> 24) as u8,
@@ -85,32 +69,30 @@ impl Ipv4Addr {
         ]
     }
 
-    /// Check if this is a loopback address (127.0.0.0/8)
+    /// 127.0.0.0/8
     pub fn is_loopback(self) -> bool {
         (self.0 >> 24) == 127
     }
 
-    /// Check if this is a broadcast address
+    /// 255.255.255.255 (limited broadcast)
     pub fn is_broadcast(self) -> bool {
         self.0 == 0xFFFFFFFF
     }
 
-    /// Check if this is a multicast address (224.0.0.0/4)
+    /// 224.0.0.0/4
     pub fn is_multicast(self) -> bool {
         (self.0 >> 28) == 0x0E
     }
 
-    /// Check if this is the any address (0.0.0.0)
+    /// 0.0.0.0
     pub fn is_unspecified(self) -> bool {
         self.0 == 0
     }
 
-    /// Apply netmask
     pub fn mask(self, netmask: Self) -> Self {
         Self(self.0 & netmask.0)
     }
 
-    /// Broadcast address for a network
     pub fn broadcast(self, netmask: Self) -> Self {
         Self(self.0 | !netmask.0)
     }
@@ -137,75 +119,60 @@ impl core::ops::BitAnd for Ipv4Addr {
     }
 }
 
-/// IPv4 header (without options)
+/// Fixed 20-byte IPv4 header (big-endian multi-byte fields).
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct Ipv4Hdr {
-    /// Version (4 bits) + IHL (4 bits)
+    /// High nibble: version (4); low nibble: IHL in 32-bit words.
     pub version_ihl: u8,
-    /// Type of Service
     pub tos: u8,
-    /// Total length (big-endian)
     pub tot_len: [u8; 2],
-    /// Identification (big-endian)
     pub id: [u8; 2],
-    /// Flags (3 bits) + Fragment offset (13 bits) (big-endian)
+    /// High 3 bits: flags; low 13 bits: fragment offset in 8-byte units.
     pub frag_off: [u8; 2],
-    /// Time to Live
     pub ttl: u8,
-    /// Protocol
     pub protocol: u8,
-    /// Header checksum (big-endian)
     pub check: [u8; 2],
-    /// Source address (big-endian)
     pub saddr: [u8; 4],
-    /// Destination address (big-endian)
     pub daddr: [u8; 4],
 }
 
 impl Ipv4Hdr {
-    /// Get IP version (should be 4)
     pub fn version(&self) -> u8 {
         self.version_ihl >> 4
     }
 
-    /// Get header length in bytes
+    /// Header length in bytes.
     pub fn ihl(&self) -> usize {
         ((self.version_ihl & 0x0F) as usize) * 4
     }
 
-    /// Get total packet length
     pub fn tot_len(&self) -> u16 {
         u16::from_be_bytes(self.tot_len)
     }
 
-    /// Get fragment flags
     pub fn flags(&self) -> u8 {
         (self.frag_off[0] >> 5) & 0x07
     }
 
-    /// Get fragment offset
+    /// Fragment offset in bytes.
     pub fn frag_offset(&self) -> u16 {
         u16::from_be_bytes([self.frag_off[0] & 0x1F, self.frag_off[1]]) * 8
     }
 
-    /// Check if packet is fragmented
     pub fn is_fragment(&self) -> bool {
-        // More Fragments flag set or fragment offset > 0
+        // More Fragments (MF) bit set or non-zero fragment offset.
         (self.frag_off[0] & 0x20 != 0) || self.frag_offset() > 0
     }
 
-    /// Get source address
     pub fn saddr(&self) -> Ipv4Addr {
         Ipv4Addr::from_be_bytes(self.saddr)
     }
 
-    /// Get destination address
     pub fn daddr(&self) -> Ipv4Addr {
         Ipv4Addr::from_be_bytes(self.daddr)
     }
 
-    /// Get checksum
     pub fn checksum(&self) -> u16 {
         u16::from_be_bytes(self.check)
     }
@@ -258,41 +225,26 @@ pub fn select_ident(
     idents_reserve(h as u32, u32::from(segs)) as u16
 }
 
-/// Compute IP checksum
-///
-/// The checksum is the 16-bit one's complement of the one's complement
-/// sum of all 16-bit words in the header.
+/// 16-bit one's complement Internet checksum (RFC 1071).
 pub fn ip_checksum(data: &[u8]) -> u16 {
     !crate::net::csum::csum(data)
 }
 
-/// Verify IP header checksum
 pub fn ip_check_checksum(hdr: &[u8]) -> bool {
     ip_checksum(hdr) == 0
 }
 
-/// Compute TCP/UDP pseudo-header checksum
-///
-/// Used for TCP and UDP checksum computation.
+/// Unfolded IPv4 pseudo-header sum for TCP/UDP checksums.
 pub fn pseudo_header_checksum(saddr: Ipv4Addr, daddr: Ipv4Addr, protocol: u8, len: u16) -> u32 {
     let mut sum: u32 = 0;
-
-    // Source address
     let s = saddr.to_be_bytes();
     sum += u32::from(u16::from_be_bytes([s[0], s[1]]));
     sum += u32::from(u16::from_be_bytes([s[2], s[3]]));
-
-    // Destination address
     let d = daddr.to_be_bytes();
     sum += u32::from(u16::from_be_bytes([d[0], d[1]]));
     sum += u32::from(u16::from_be_bytes([d[2], d[3]]));
-
-    // Protocol
     sum += u32::from(protocol);
-
-    // Length
     sum += u32::from(len);
-
     sum
 }
 
@@ -1061,16 +1013,12 @@ pub fn ip_link_failure(skb: Box<SkBuff>) {
     crate::net::icmp::link_failure(&skb);
 }
 
-/// Build IP header and transmit (called by ARP when resolution completes)
+/// Prepend Ethernet header and transmit (called by ARP once resolved).
 pub fn ip_finish_output(mut skb: Box<SkBuff>, dest_mac: [u8; ETH_ALEN]) -> Result<(), KernelError> {
     let dev = skb.dev.as_ref().ok_or(KernelError::NoDevice)?;
     let source_mac = dev.mac();
-
-    // Build Ethernet header
     ethernet::eth_header(&mut skb, &dest_mac, &source_mac, EtherType::Ipv4)
         .ok_or(KernelError::NoBufferSpace)?;
-
-    // Transmit
     crate::net::dev::dev_queue_xmit(skb)
 }
 

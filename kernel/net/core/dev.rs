@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! NIC IRQ ──► driver ISR: ack + mask device IRQs, napi_schedule()
-//!                          │ (IRQ-safe: poll_list IrqSpinlock + WaitQueue wake)
+//!                          │ (IRQ-safe: poll_list IrqSpinlock + WaitQueue)
 //!                          ▼
 //!              softnet/N kthread (CPU N) ──► napi poll(budget 64)
 //!                          │                    └► netif_receive_skb()
@@ -67,7 +67,6 @@ use crate::sync::waitqueue::WaitQueue;
 use crate::task::kthread::KThread;
 use crate::task::percpu::cpu_has_scheduler;
 
-/// IPv4's EtherType
 const ETH_P_IP: u16 = 0x0800;
 
 /// Default NAPI weight (Linux NAPI_POLL_WEIGHT)
@@ -77,12 +76,10 @@ pub const NETDEV_BUDGET: usize = 300;
 /// Per-CPU backlog limit (Linux netdev_max_backlog)
 pub const NETDEV_MAX_BACKLOG: usize = 1000;
 
-// ============================================================================
-// Protocol handlers (Linux packet_type / dev_add_pack)
-// ============================================================================
-
-/// Protocol receive handler: takes ownership of an skb whose MAC header was
-/// pulled (`skb.data()` starts at the network header)
+/// Protocol handlers (Linux packet_type / dev_add_pack).
+///
+/// A receive handler takes ownership of an skb whose MAC header was pulled
+/// (`skb.data()` starts at the network header).
 pub type PacketHandler = fn(Box<SkBuff>);
 
 /// A frame shown to the taps (Linux ptype_all delivery): received
@@ -195,10 +192,6 @@ fn ptype_lookup(ethertype: u16) -> Option<PacketHandler> {
         .map(|pt| pt.func)
 }
 
-// ============================================================================
-// NAPI
-// ============================================================================
-
 /// Driver side of NAPI: process up to `budget` packets
 pub trait NapiPoll: Send + Sync {
     /// Poll the device. Returns the number of packets processed. If it
@@ -257,7 +250,6 @@ impl Napi {
         })
     }
 
-    /// Number of polls run so far
     pub fn polls(&self) -> u64 {
         self.polls.load(Ordering::Relaxed)
     }
@@ -402,10 +394,6 @@ fn napi_wait() {
     let ms = crate::time::monotonic_ns() + 1_000_000;
     let _ = crate::task::percpu::sleep_until_ns(ms, false);
 }
-
-// ============================================================================
-// Per-CPU softnet data
-// ============================================================================
 
 /// Per-CPU receive state (Linux struct softnet_data)
 struct Softnet {
@@ -690,10 +678,6 @@ pub fn netif_rx_flush_local() {
         sd.wq.wake_all();
     }
 }
-
-// ============================================================================
-// Receive dispatch
-// ============================================================================
 
 /// Deliver a received frame to the protocol handlers (Linux
 /// `netif_receive_skb` / `__netif_receive_skb_core`). Thread context.

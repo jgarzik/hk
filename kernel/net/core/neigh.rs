@@ -39,9 +39,11 @@
 //! - Each entry runs on its device's parameters (`NeighParms`, Linux
 //!   n->parms; `NeighOps::parms`); the table's are the defaults new
 //!   devices copy.
-//! - State changes are announced to RTNLGRP_NEIGH under the entry's
-//!   lock (Linux __neigh_notify, GFP_ATOMIC), and an entry leaving the
-//!   table with RTM_DELNEIGH (neigh_cleanup_and_release); the messages
+//! - State changes are announced to RTNLGRP_NEIGH after dropping the table
+//!   and entry locks (deviating from Linux `__neigh_notify`, which notifies
+//!   under `neigh->lock`, to avoid lock nesting with `NlSock.rxq`; still
+//!   allocated `Gfp::ATOMIC` for timer/softnet callers), and an entry leaving
+//!   the table with RTM_DELNEIGH (neigh_cleanup_and_release); the messages
 //!   are built in `neigh_nl`. Proxy entries are in `pneigh`.
 //!
 //! ## Locking (thread context only; see doc/LOCKING.md)
@@ -50,10 +52,9 @@
 //! (Linux neigh->lock) -> the timer base (an `ArcTimer` armed or deleted
 //! under `inner`). The table lock serializes the hash chains, the gc
 //! list and every device's list (their writers borrow `TblLocked`). No
-//! packet is transmitted, solicited or reported under either lock:
-//! state changes return actions that run after the unlock. Notifications
-//! are queued under `inner` (-> `NlSock.rxq`, as Linux sends them under
-//! neigh->lock).
+//! packet is transmitted, solicited, reported, or announced over netlink
+//! under either lock: state changes return actions and notification
+//! snapshots that run after unlocking.
 
 use crate::util::kalloc::{try_arc_gfp, with_gfp};
 use alloc::boxed::Box;
@@ -313,11 +314,7 @@ impl NeighParms {
     }
 }
 
-// ============================================================================
-// State machine (pure)
-// ============================================================================
-
-/// What the caller must do after a state change
+/// What the caller must do after a state-machine step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
     None,
@@ -648,10 +645,6 @@ impl NState {
     }
 }
 
-// ============================================================================
-// Table
-// ============================================================================
-
 /// Random words of a hash table (Linux NEIGH_NUM_HASH_RND)
 pub const HASH_RND: usize = 4;
 
@@ -923,7 +916,6 @@ pub struct NeighTable {
     managed_work: spin::Once<Arc<IrqSpinlock<DelayedWork>>>,
 }
 
-/// Milliseconds on the monotonic clock
 pub fn now_ms() -> u64 {
     crate::time::monotonic_ns() / 1_000_000
 }
@@ -1379,7 +1371,7 @@ impl NeighTable {
                     break;
                 }
                 // Drop `o` before emitting netlink notifications and between
-                // chains even if the hash grows meanwhile (Linux's cond_resched)
+                // chains even if the hash grows meanwhile (Linux cond_resched).
                 drop(o);
                 for slot in &mut notes[..n_notes] {
                     if let Some((dev, info)) = slot.take() {
@@ -1485,10 +1477,10 @@ impl NeighTable {
     }
 
     /// New information about `n` (Linux __neigh_update): a change is
-    /// announced under the entry's lock, naming port `pid` (the request
-    /// behind it, 0: none); EPERM for a dead entry (it changes no more)
-    /// or a non-administrative change of a NOARP or PERMANENT one,
-    /// EINVAL for a valid state without any address
+    /// announced after unlocking, naming port `pid` (the request behind it,
+    /// 0: none); EPERM for a dead entry (it changes no more) or a
+    /// non-administrative change of a NOARP or PERMANENT one, EINVAL for a
+    /// valid state without any address.
     pub fn update(
         &self,
         n: &Arc<Neighbour>,
@@ -1857,7 +1849,6 @@ impl Neighbour {
         self.info_locked(&self.inner.lock(), now)
     }
 
-    /// Its state from its locked part
     fn info_locked(&self, i: &Inner, now: u64) -> NeighInfo {
         let s = &i.st;
         NeighInfo {
@@ -1900,7 +1891,6 @@ fn notify_dev(dev: &NetDevice, info: &NeighInfo, ty: u16, pid: u32) {
     crate::net::neigh_nl::notify(&net, info, ty, pid);
 }
 
-/// Key of an IPv4 address
 pub fn key4(a: crate::net::Ipv4Addr) -> Key {
     let mut k = [0u8; 16];
     k[..4].copy_from_slice(&a.to_be_bytes());

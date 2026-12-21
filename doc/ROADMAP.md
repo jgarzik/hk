@@ -38,10 +38,9 @@ program trips over is fixed as found. Next rungs, each a step in
 |---|-------|----------|
 | 9 | D — Dell OptiPlex 3020 bring-up | interrupt routing, xHCI, AHCI, UEFI, NIC |
 | 11 | K — remaining `.ko` driver ABI | micro-macrokernel boundary (`DESIGN.md`) |
-| 12 | M5 — split functions over 150 lines | pure moves |
-| 13 | S1 — idioms | small, wide |
-| 14 | S2 — docs | last: describes the final code |
-| 15 | E — eBPF attach points, then a JIT | extends `bpf/` (verified engine already in tree) |
+| 12 | S1 — idioms | small, wide |
+| 13 | S2 — docs | last: describes the final code |
+| 14 | E — eBPF attach points, then a JIT | extends `bpf/` (verified engine already in tree) |
 
 Not scheduled: HADL proper (`doc/ideas/HADL-driver-architecture-research.md`:
 declarative DSL, `.hkd` data packages, and native escape modules). The
@@ -70,12 +69,8 @@ Extend the existing micro-macrokernel boundary (`DESIGN.md`, `modules/`):
   generic class cores (`kernel/gfx/` DRM/fbcon core), early consoles, and
   essential virtual filesystems in `kernel/`.
 
-## 12–14. M5, S1, S2
+## 12–13. S1, S2
 
-- M5 the functions over 150 lines (copy_process, sys_prctl,
-  kmain, do_mmap, exec_file, sys_semctl, sys_mremap, the arm64 DT NUMA
-  parser, exit_current, waitid, adjtimex) split into per-command or
-  per-step helpers.
 - S1 O(n²) VMA loops to iterators; sentinels to Option;
   `from_ne_bytes(..try_into().unwrap())` to `pod!`; `current_mm()`;
   struct-update syntax in user/;
@@ -85,7 +80,7 @@ Extend the existing micro-macrokernel boundary (`DESIGN.md`, `modules/`):
   history and speculative comments rewritten to the current state;
   `TODO(unsafe)` lines kept.
 
-## 15. E — eBPF attach points, then a JIT
+## 14. E — eBPF attach points, then a JIT
 
 `kernel/bpf/` runs seccomp, classic socket filters, and native
 `BPF_PROG_TYPE_SOCKET_FILTER` programs (`SO_ATTACH_BPF`/`SO_DETACH_BPF`,

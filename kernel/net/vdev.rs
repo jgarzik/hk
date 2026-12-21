@@ -74,11 +74,7 @@ pub fn dev_valid_name(name: &str) -> bool {
         .any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace())
 }
 
-// ============================================================================
-// dummy (Linux drivers/net/dummy.c)
-// ============================================================================
-
-/// Driver operations for a `dummy` interface.
+/// Driver operations for a `dummy` interface (Linux `drivers/net/dummy.c`).
 pub struct DummyOps {
     mac: [u8; 6],
 }
@@ -150,11 +146,8 @@ pub fn new_dummy(name: String, mac: [u8; 6]) -> Result<Arc<NetDevice>, KernelErr
     try_arc(NetDevice::new(name, mac, LinkInfo::DUMMY, ops))
 }
 
-// ============================================================================
-// veth (Linux drivers/net/veth.c)
-// ============================================================================
-
-/// Driver operations for one end of a `veth` pair.
+/// Driver operations for one end of a `veth` pair (Linux
+/// `drivers/net/veth.c`).
 pub struct VethOps {
     mac: [u8; 6],
     /// Peer device (weak to prevent reference cycles; cleared on teardown).
@@ -317,8 +310,8 @@ impl NetDeviceOps for VethOps {
     }
 }
 
-/// Construct a connected, unregistered `veth` pair `(primary, peer)`.
-/// Both ends start with carrier off (Linux `veth_newlink` -> `netif_carrier_off`).
+/// Construct a connected, unregistered `veth` pair `(primary, peer)`. Both
+/// ends start with carrier off (Linux `veth_newlink` -> `netif_carrier_off`).
 pub fn new_veth_pair(
     name: String,
     mac: [u8; 6],

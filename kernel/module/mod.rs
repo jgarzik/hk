@@ -10,7 +10,6 @@
 pub mod blk_exports;
 pub mod drv_abi;
 pub mod drv_exports;
-pub mod drv_extra_exports;
 pub mod elf;
 pub mod exports;
 pub mod fs_abi;

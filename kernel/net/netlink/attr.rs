@@ -3,9 +3,9 @@
 //!
 //! `Msg` builds one message (header, fixed family header, attributes,
 //! nests); `NlBuf` appends messages to a buffer allocated beforehand,
-//! EMSGSIZE when full (nlmsg_put/nla_put into an skb); `parse` splits a request's attributes into a table indexed by
-//! type, rejecting malformed ones like Linux's deprecated (liberal)
-//! validation.
+//! EMSGSIZE when full (nlmsg_put/nla_put into an skb); `parse` splits a
+//! request's attributes into a table indexed by type, rejecting
+//! malformed ones like Linux's deprecated (liberal) validation.
 
 use alloc::vec::Vec;
 

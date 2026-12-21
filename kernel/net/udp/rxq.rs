@@ -30,7 +30,6 @@ use crate::sync::spin::Mutex;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc_gfp;
 
-/// What `UdpRxq.st` guards
 #[derive(Default)]
 struct RxState {
     q: SkbHead,

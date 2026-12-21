@@ -195,9 +195,8 @@ pub fn note_context_switch() {
 
 /// The idle loop, preemptible and holding nothing: a quiescent state
 pub fn idle() {
-    let f = crate::sync::local_irq_save();
+    let _irq = crate::sync::local_irq_guard();
     report(true);
-    crate::sync::local_irq_restore(f);
 }
 
 /// Wait until every reader that might be running now has finished

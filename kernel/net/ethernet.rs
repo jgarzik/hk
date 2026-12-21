@@ -1,46 +1,29 @@
-//! Ethernet Layer (Layer 2)
-//!
-//! This module handles Ethernet frame parsing, building, and
-//! EtherType demultiplexing.
+//! Ethernet frame parsing, building, and EtherType demultiplexing.
 
 use crate::net::device::NetDevice;
 use crate::net::skb::SkBuff;
 
-/// Ethernet address length
 pub const ETH_ALEN: usize = 6;
-
-/// Ethernet header length
 pub const ETH_HLEN: usize = 14;
-
-/// Minimum Ethernet frame size (without FCS)
+/// Minimum Ethernet frame size without FCS.
 pub const ETH_ZLEN: usize = 60;
-
-/// Maximum Ethernet payload (standard MTU)
+/// Standard Ethernet payload MTU.
 pub const ETH_DATA_LEN: usize = 1500;
-
-/// Maximum Ethernet frame size (without FCS)
+/// Maximum Ethernet frame size without FCS.
 pub const ETH_FRAME_LEN: usize = 1514;
-
-/// Broadcast MAC address
 pub const ETH_BROADCAST: [u8; 6] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
 
-/// EtherType values
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EtherType {
-    /// IPv4 (0x0800)
     Ipv4,
-    /// ARP (0x0806)
     Arp,
-    /// IPv6 (0x86DD)
     Ipv6,
-    /// VLAN tagged (0x8100)
     Vlan,
-    /// Unknown protocol
     Unknown(u16),
 }
 
 impl EtherType {
-    /// Convert from network byte order u16
+    /// Decode from big-endian wire value (host-order `u16`).
     pub fn from_be(value: u16) -> Self {
         match value {
             0x0800 => EtherType::Ipv4,
@@ -51,7 +34,7 @@ impl EtherType {
         }
     }
 
-    /// Convert to network byte order u16
+    /// Encode to wire EtherType value (host-order `u16`).
     pub const fn to_be(self) -> u16 {
         match self {
             EtherType::Ipv4 => 0x0800,
@@ -69,15 +52,12 @@ impl Default for EtherType {
     }
 }
 
-/// Ethernet header structure
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct EthHdr {
-    /// Destination MAC address
     pub h_dest: [u8; ETH_ALEN],
-    /// Source MAC address
     pub h_source: [u8; ETH_ALEN],
-    /// Protocol type (big-endian)
+    /// Big-endian EtherType.
     pub h_proto: [u8; 2],
 }
 crate::pod!(EthHdr {
@@ -87,23 +67,19 @@ crate::pod!(EthHdr {
 });
 
 impl EthHdr {
-    /// Get the EtherType
     pub fn protocol(&self) -> EtherType {
         let proto = u16::from_be_bytes(self.h_proto);
         EtherType::from_be(proto)
     }
 
-    /// Set the EtherType
     pub fn set_protocol(&mut self, proto: EtherType) {
         self.h_proto = proto.to_be().to_be_bytes();
     }
 
-    /// Check if destination is broadcast
     pub fn is_broadcast(&self) -> bool {
         self.h_dest == ETH_BROADCAST
     }
 
-    /// Check if destination is multicast
     pub fn is_multicast(&self) -> bool {
         self.h_dest[0] & 0x01 != 0
     }
@@ -176,9 +152,7 @@ pub fn eth_type_trans(skb: &mut SkBuff, dev: &NetDevice) -> Option<u16> {
     Some(proto)
 }
 
-/// Build an Ethernet header
-///
-/// Prepends an Ethernet header to the skb.
+/// Prepend an Ethernet header to `skb`.
 pub fn eth_header(
     skb: &mut SkBuff,
     dest: &[u8; ETH_ALEN],
@@ -186,21 +160,14 @@ pub fn eth_header(
     proto: EtherType,
 ) -> Option<()> {
     let hdr = skb.push(ETH_HLEN)?;
-
-    // Destination MAC
     hdr[0..6].copy_from_slice(dest);
-    // Source MAC
     hdr[6..12].copy_from_slice(source);
-    // EtherType
     let proto_bytes = proto.to_be().to_be_bytes();
     hdr[12..14].copy_from_slice(&proto_bytes);
-
     Some(())
 }
 
-/// Parse Ethernet header from skb
-///
-/// Returns header reference and advances data pointer.
+/// Borrow the leading Ethernet header from `skb` without advancing data.
 pub fn eth_hdr(skb: &SkBuff) -> Option<&EthHdr> {
     if skb.headlen() < ETH_HLEN {
         return None;
@@ -210,7 +177,6 @@ pub fn eth_hdr(skb: &SkBuff) -> Option<&EthHdr> {
     crate::util::pod::FromBytes::ref_from(skb.head())
 }
 
-/// Format a MAC address as string
 pub fn format_mac(mac: &[u8; 6]) -> [u8; 17] {
     let hex = b"0123456789abcdef";
     let mut buf = [0u8; 17];

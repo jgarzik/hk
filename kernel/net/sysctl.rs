@@ -645,9 +645,8 @@ fn mem3_show(m: &[AtomicI32; 3]) -> Vec<i64> {
         .collect()
 }
 
-/// tcp_rmem / tcp_wmem: three integers, each at least 1 (Linux
-/// proc_dointvec_minmax, extra1 SYSCTL_ONE)
-/// tcp_rmem and tcp_wmem, each at least `min`
+/// tcp_rmem / tcp_wmem: three integers, each at least `min` (Linux
+/// proc_dointvec_minmax)
 fn mem3_store(m: &[AtomicI32; 3], v: &[i64], min: i64) -> Result<(), KernelError> {
     for &x in v {
         range(x, min, INT_MAX)?;

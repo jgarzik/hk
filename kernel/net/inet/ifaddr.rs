@@ -14,7 +14,7 @@
 //! /32 in table local always, and while the device is up the subnet
 //! broadcast (local) and the prefix route (main, scope link). Deleting it
 //! removes them again (`fib_inetaddr_down`); deleting a primary also deletes
-//! its secondaries (Linux default, promote_secondaries=0).
+//! its secondaries unless `promote_secondaries` is enabled.
 //!
 //! ## Locking
 //!
@@ -24,9 +24,10 @@
 //! `rcu::read_lock`, with no lock and no copy (Linux
 //! in_dev_for_each_ifa_rcu). An address deleted is freed a grace period
 //! later (`RcuUnlinked::defer_with`, Linux inet_free_ifa's call_rcu).
-//! Its address fields never change once it is listed; `flags`,
-//! `rt_priority` and `proto` change in place under RTNL (NLM_F_REPLACE)
-//! and are read without it (Linux READ_ONCE). Order: RTNL -> address
+//! Its address fields never change once it is listed; `flags` is an
+//! `AtomicU32` read locklessly (Linux READ_ONCE), and `label`,
+//! `rt_priority`, `proto`, and lifetimes live under the per-address leaf
+//! spin `RwLock` (`meta`), updated under RTNL. Order: RTNL -> address
 //! lists -> FIB -> netlink socket queues (notifications).
 
 use alloc::sync::{Arc, Weak};
@@ -242,8 +243,8 @@ impl InIfaddr {
 
     /// Set preferred and valid lifetimes in seconds (Linux `set_ifa_lifetime`):
     /// clears `IFA_F_PERMANENT | IFA_F_DEPRECATED`, sets `IFA_F_PERMANENT` if
-    /// `valid == INFINITY_LIFE_TIME`, sets `IFA_F_DEPRECATED` if `prefered == 0`,
-    /// and updates `tstamp` (preserving `cstamp` when already non-zero).
+    /// `valid == INFINITY_LIFE_TIME`, sets `IFA_F_DEPRECATED` if
+    /// `prefered == 0`, and updates `tstamp` (preserving non-zero `cstamp`).
     pub fn set_lifetime(&self, prefered: u32, valid: u32) {
         let mut m = self.meta.write();
         let mut f = self.flags() & !(IFA_F_PERMANENT | IFA_F_DEPRECATED);
@@ -263,9 +264,9 @@ impl InIfaddr {
         }
     }
 
-    /// Remaining `(prefered, valid)` lifetimes in seconds and `(cstamp, tstamp)`
-    /// in centiseconds (1/100 s since boot) for `IFA_CACHEINFO`
-    /// (Linux `inet_fill_ifaddr` -> `put_cacheinfo`).
+    /// Remaining `(prefered, valid)` lifetimes in seconds and
+    /// `(cstamp, tstamp)` in centiseconds (1/100 s since boot) for
+    /// `IFA_CACHEINFO` (Linux `inet_fill_ifaddr` -> `put_cacheinfo`).
     pub fn cacheinfo(&self) -> (u32, u32, u32, u32) {
         let (m, flags) = {
             let g = self.meta.read();
@@ -493,17 +494,14 @@ static INET_ADDR_LST: [RcuList<IfaHash>; IN4_ADDR_HSIZE] =
 
 /// Linux inet_addr_hash: the address mixed with the namespace, hash_32
 fn inet_addr_hash(net_id: u64, addr: Ipv4Addr) -> usize {
-    let val = addr.0 ^ (net_id as u32); // the low half mixes enough
+    // The low 32 bits of `net_id` mix enough.
+    let val = addr.0 ^ (net_id as u32);
     (val.wrapping_mul(0x61C8_8647) >> (32 - IN4_ADDR_HSIZE_SHIFT)) as usize
 }
 
 fn hash_chain(ifa: &InIfaddr) -> &'static RcuList<IfaHash> {
     &INET_ADDR_LST[inet_addr_hash(ifa.net_id, ifa.local)]
 }
-
-// ============================================================================
-// Queries (no RTNL needed)
-// ============================================================================
 
 /// Linux inet_select_addr: a source address on `dev` with scope <= `scope`
 /// (preferring one in `dst`'s subnet), else any non-link-scope primary of
@@ -623,11 +621,7 @@ pub fn ip_dev_find(net: &NetNamespace, addr: Ipv4Addr) -> Option<Arc<NetDevice>>
         .and_then(|ifa| ifa.dev.upgrade())
 }
 
-// ============================================================================
-// Changes (RTNL held)
-// ============================================================================
-
-/// Insert `ifa` on `dev` (Linux __inet_insert_ifa): EEXIST for the same
+/// Insert `ifa` on `dev` (RTNL held; Linux __inet_insert_ifa): EEXIST for the
 /// local address in the same subnet, EINVAL for a secondary of another
 /// scope (each with Linux's message for `ext`); secondaries are
 /// detected here. A
@@ -691,7 +685,7 @@ pub fn inet_insert_ifa(
     Ok(())
 }
 
-/// The addresses of `net` changed (Linux fib_inetaddr_event; single writer under RTNL)
+/// Bump the namespace address generation (Linux fib_inetaddr_event; RTNL held).
 fn addr_genid_bump(net: &NetNamespace) {
     let next = net.dev_addr_genid.load(Ordering::Relaxed).wrapping_add(1);
     net.dev_addr_genid.store(next, Ordering::Release);
@@ -1036,10 +1030,6 @@ pub fn inet_addr_type(net: &NetNamespace, addr: Ipv4Addr) -> RouteType {
     net.fib.addr_type(addr)
 }
 
-// ============================================================================
-// Address lifetime timer (Linux check_lifetime)
-// ============================================================================
-
 fn now_ms() -> u64 {
     crate::time::monotonic_ns() / 1_000_000
 }
@@ -1070,10 +1060,10 @@ fn schedule_lifetime_check(delay_ms: u64) {
     }
 }
 
-/// Periodic IPv4 address lifetime check (Linux `check_lifetime` on `SYSTEM_WQ`):
-/// expires addresses past `valid_lft` (`RTM_DELADDR`), deprecates addresses past
-/// `prefered_lft` (`IFA_F_DEPRECATED` + `RTM_NEWADDR`), and re-arms itself for
-/// the next earliest temporary address deadline.
+/// Periodic IPv4 address lifetime check (Linux `check_lifetime`, `SYSTEM_WQ`):
+/// expires addresses past `valid_lft` (`RTM_DELADDR`), deprecates addresses
+/// past `prefered_lft` (`IFA_F_DEPRECATED` + `RTM_NEWADDR`), and re-arms
+/// itself for the next earliest temporary address deadline.
 fn check_lifetimes() {
     let r = rtnl::lock();
     // Reset and re-arm under RTNL so concurrent inet_insert_ifa /

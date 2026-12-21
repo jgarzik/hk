@@ -35,7 +35,6 @@ static URGENT: AtomicBool = AtomicBool::new(false);
 /// linkwatch_nextevent); written under RTNL
 static NEXT_EVENT: AtomicU64 = AtomicU64::new(0);
 
-/// Ticks in a second
 const HZ: u64 = 1000 / TICK_MS;
 
 /// Devices handled in one run (Linux MAX_DO_DEV_PER_LOOP), twice as many
@@ -121,7 +120,6 @@ pub fn run_queue(rtnl: &RtnlGuard, urgent_only: bool) {
     }
 }
 
-/// Back to the queue's end, still pending
 fn requeue(dev: Arc<NetDevice>) {
     let mut l = LW_EVENTS.lock();
     if !dev.link_watch_list.is_linked() {

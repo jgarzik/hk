@@ -249,10 +249,8 @@ fn write_tracked(
     .unwrap_or(Ok(Wrote::Absent));
     if let Some(p) = page {
         if let Some(inode) = vma.inode() {
-            let pa = crate::mm::PhysAddr::new(p);
-            crate::mm::page::lock_page(pa);
+            let _guard = crate::mm::page::PageGuard::lock(crate::mm::PhysAddr::new(p));
             crate::mm::filemap::dirty_page(inode.i_mapping(), p);
-            crate::mm::page::unlock_page(pa);
         }
         crate::mm::filemap::put_page(p);
     }

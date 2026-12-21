@@ -22,10 +22,10 @@
 //!   completion, never as a request) for the bind conflict rules; an
 //!   owner that came from bind()/listen() (`by_bind`, Linux
 //!   tb->fastreuse >= 0) keeps connect()'s ephemeral port selection off
-//!   its port, while ports chosen by connect() are shared by different four-tuples
-//!   (Linux __inet_hash_connect). A bucket is allocated GFP_ATOMIC under
-//!   its chain's lock (Linux inet_bind_bucket_create) and freed with
-//!   its last owner.
+//!   its port, while ports chosen by connect() are shared by different
+//!   four-tuples (Linux __inet_hash_connect). A bucket is allocated
+//!   GFP_ATOMIC under its chain's lock (Linux inet_bind_bucket_create)
+//!   and freed with its last owner.
 //!
 //! ## Locking
 //!
@@ -170,7 +170,8 @@ impl Owners {
 
 /// The tables (Linux struct inet_hashinfo)
 struct Hashinfo {
-    /// Connections and TIME_WAIT entries, one chain per bucket
+    /// Connections, requests, and TIME_WAIT entries, one chain per
+    /// bucket
     ehash: Box<[NullsHead<EhLink>]>,
     lhash: Box<[NullsHead<SkLhash>]>,
     bhash: Box<[Mutex<ArcList<BucketLink>>]>,
@@ -390,8 +391,6 @@ impl TcpTables {
         e.net == self.id() && e.key.is(t)
     }
 
-    // --- bind ----------------------------------------------------------------
-
     /// Run `f` on `port`'s bucket of this namespace, made (GFP_ATOMIC,
     /// Linux inet_bind_bucket_create) if `make` and there is none;
     /// None without a bucket or memory
@@ -530,8 +529,6 @@ impl TcpTables {
         drop(c);
         drop(gone);
     }
-
-    // --- connections ---------------------------------------------------------
 
     /// Hash `eh` (`s`'s entry) under `t` for connect() if no connection
     /// of this namespace has the tuple, nor a TIME_WAIT entry that may
@@ -723,8 +720,6 @@ impl TcpTables {
         }
     }
 
-    // --- TIME_WAIT -------------------------------------------------------------
-
     /// `s` entered TIME_WAIT: `tw` replaces it in ehash (its entry
     /// `tw_eh` for `s`'s `eh`, hashed first under the bucket's one lock,
     /// so a lookup finds one of them) and as port owner (Linux
@@ -781,8 +776,6 @@ impl TcpTables {
             tw.net().mib.inuse_add(INUSE_TW, false);
         }
     }
-
-    // --- listeners -------------------------------------------------------------
 
     /// Hash the listener `s`, joining or starting a group if it has
     /// SO_REUSEPORT (Linux inet_hash into lhash2); fails if the group

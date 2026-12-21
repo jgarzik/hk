@@ -33,9 +33,10 @@
 //! changes and the hook (RUNNING: the device tap delivers to the
 //! socket), taken by bind, the device notifiers and release:
 //! `sk_lock` -> `bind_lock`. The binding is one atomic word, read
-//! lock-free (receive, send, getname); `rxq` (an `SkbQueue`, spin leaf: frames are
-//! copied into skbs GFP_ATOMIC before it, freed after it) and `filter`
-//! (`crate::sync::spin::RwLock` leaf, the `Arc` is cloned out before running it).
+//! lock-free (receive, send, getname); `rxq` (an `SkbQueue`, spin leaf:
+//! frames are copied into skbs GFP_ATOMIC before it, freed after it)
+//! and `filter` (`crate::sync::spin::RwLock` leaf, the `Arc` is cloned
+//! out before running it).
 //! `mclist` (sleeping `crate::sync::Mutex` leaf; Linux keeps po->mclist
 //! under RTNL) is changed under RTNL, which device promiscuity changes
 //! need: RTNL -> `mclist`.
@@ -158,7 +159,6 @@ struct Dest {
     addr: Option<[u8; 8]>,
 }
 
-/// An AF_PACKET socket
 pub struct PacketSock {
     sk: Sock,
     /// Bound protocol (host order, 0 = none) << 32 | ifindex (0 = all,
@@ -273,7 +273,6 @@ pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelErro
     Ok(s)
 }
 
-/// Bound to `dev`
 fn bound_to(s: &PacketSock, dev: &NetDevice) -> bool {
     let (_, ifindex) = s.bound();
     ifindex > 0 && ifindex as u32 == dev.ifindex()
@@ -348,7 +347,8 @@ impl PacketSock {
     /// Hook the socket on the tap (Linux __register_prot_hook)
     fn register_hook(&self, _g: &BindGuard<'_>) {
         if !self.flag(pf::RUNNING) {
-            // Release `self.fanout` before `fanout_link` (`Fanout.arr.write()`).
+            // Release `self.fanout` before `fanout_link`
+            // (`Fanout.arr.write()`).
             let f = self.fanout.lock().clone();
             if let Some(f) = f {
                 self.fanout_link(&f);
@@ -360,7 +360,8 @@ impl PacketSock {
     /// Clear RUNNING, out of the fanout group if in one
     fn unhook(&self) {
         if self.flag(pf::RUNNING) {
-            // Release `self.fanout` before `fanout_unlink` (`Fanout.arr.write()`).
+            // Release `self.fanout` before `fanout_unlink`
+            // (`Fanout.arr.write()`).
             let f = self.fanout.lock().clone();
             if let Some(f) = f {
                 self.fanout_unlink(&f);

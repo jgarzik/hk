@@ -820,8 +820,8 @@ mod tests {
         assert_eq!(q.mem, ts);
     }
 
-    /// A duplicate/overlapping final fragment must not latch `last_in` and wedge
-    /// reassembly of subsequent valid fragments
+    /// A duplicate/overlapping final fragment must not latch `last_in` and
+    /// wedge reassembly of subsequent valid fragments.
     #[test]
     fn dup_final_does_not_wedge() {
         let mut q = Frags::default();

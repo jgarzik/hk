@@ -118,11 +118,6 @@ impl Iov {
     }
 }
 
-// ============================================================================
-// msghdr, socket addresses, control messages (Linux net/socket.c,
-// net/core/scm.c put_cmsg)
-// ============================================================================
-
 /// Largest socket address (sizeof(struct sockaddr_storage))
 pub const SOCKADDR_MAX: usize = 128;
 /// Largest control buffer accepted from sendmsg (Linux optmem_max)

@@ -53,13 +53,12 @@ pub fn next_from<'a>(
     let Some(w) = crate::cpu::own_slot(len).and_then(part) else {
         return shared.fetch_add(1, Ordering::Relaxed) + 1;
     };
-    let irq = crate::sync::local_irq_save();
+    let _irq = crate::sync::local_irq_guard();
     let mut res = w.load(Ordering::Relaxed) as u64;
     if res.is_multiple_of(BATCH) {
         res = shared.fetch_add(BATCH, Ordering::Relaxed);
     }
     res += 1;
     w.store(res as isize, Ordering::Relaxed);
-    crate::sync::local_irq_restore(irq);
     res
 }

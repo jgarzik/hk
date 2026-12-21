@@ -14,12 +14,13 @@
 //! picks "\0" + 5 hex digits. Unlinking the file does not unbind.
 //!
 //! Data moves between sockets directly: a sender queues skbs (`UnixCb`
-//! in their cb) on the receiver's queue (`rq`). Each is charged to the sender's `wmem` until
-//! it is consumed or dropped, so a sender is bounded by its SO_SNDBUF
-//! (Linux sock_alloc_send_pskb / sock_wfree). Datagram receivers are
-//! also bounded by queue length (`backlog`: net.unix.max_dgram_qlen,
-//! or the listen backlog for listeners, whose queue holds embryo
-//! connections) for senders they are not connected back to.
+//! in their cb) on the receiver's queue (`rq`). Each is charged to the
+//! sender's `wmem` until it is consumed or dropped, so a sender is
+//! bounded by its SO_SNDBUF (Linux sock_alloc_send_pskb / sock_wfree).
+//! Datagram receivers are also bounded by queue length (`backlog`:
+//! net.unix.max_dgram_qlen, or the listen backlog for listeners, whose
+//! queue holds embryo connections) for senders they are not connected
+//! back to.
 //!
 //! ## Locking (Linux af_unix order; see doc/LOCKING.md)
 //!
@@ -31,9 +32,9 @@
 //! - `iolock` (`sync::Mutex`, sleeping): one reader at a time across
 //!   dequeue -> user copy -> consume (Linux u->iolock); never held
 //!   while waiting for data.
-//! - `st` (`crate::sync::spin::Mutex`, the Linux unix_state_lock): peer pointer;
-//!   `state`, shutdown bits and `dead` change under it. Two at once:
-//!   a listener's before the connecting socket's (stream connect),
+//! - `st` (`crate::sync::spin::Mutex`, Linux unix_state_lock): peer
+//!   pointer; `state`, shutdown bits and `dead` change under it. Two at
+//!   once: a listener's before the connecting socket's (stream connect),
 //!   otherwise in ascending address order (`lock2`, Linux
 //!   unix_state_double_lock).
 //! - `rq` (an `SkbOwnedQueue`, spin): receive queue, under `st`
@@ -729,8 +730,6 @@ impl UnixSock {
         }
     }
 
-    // --- binding -----------------------------------------------------------
-
     /// Linux unix_bind
     fn do_bind(&self, a: &[u8]) -> Result<(), KernelError> {
         if a.len() == SUN_PATH && family(a) == AF_UNIX {
@@ -835,8 +834,6 @@ impl UnixSock {
         Ok(())
     }
 
-    // --- release -----------------------------------------------------------
-
     /// Linux unix_release_sock: unhash, mark dead, hang up a connected
     /// peer (ECONNRESET if we leave unread data or are an unaccepted
     /// embryo), drop our queue (a listener's pending connections are
@@ -927,8 +924,6 @@ impl UnixSock {
         }
     }
 
-    // --- wakeups -----------------------------------------------------------
-
     /// Room was made in our queue: wake blocked writers and, through
     /// their `peer_wake` entries, pollers of senders waiting for room
     /// (Linux wake_up_interruptible_sync_poll on peer_wait, relayed by
@@ -938,13 +933,10 @@ impl UnixSock {
             .wake_poll(u32::from(POLLOUT | POLLWRNORM | POLLWRBAND));
     }
 
-    /// Our `peer_wake`, pinned
     fn peer_wake(&self) -> Pin<&WaitEntry> {
         // SAFETY: never moved out of its Arc (type invariant)
         unsafe { Pin::new_unchecked(&self.peer_wake) }
     }
-
-    // --- options -----------------------------------------------------------
 
     /// SO_PEERCRED: struct ucred of the peer captured at connect,
     /// listen or socketpair
@@ -1297,10 +1289,6 @@ impl ProtoOps for UnixSock {
     }
 }
 
-// ============================================================================
-// /proc/net/unix (Linux unix_seq_show)
-// ============================================================================
-
 /// __SO_ACCEPTCON
 const SO_ACCEPTCON: u32 = 1 << 16;
 /// socket_state
@@ -1349,7 +1337,7 @@ fn proc_line(m: &mut SeqBuf, s: &UnixSock, refs: usize) {
     let _ = m.write_char('\n');
 }
 
-/// `/proc/net/unix` of `net`
+/// `/proc/net/unix` of `net` (Linux unix_seq_show)
 pub fn proc_net_unix(net: &crate::net::NetNamespace) -> Vec<u8> {
     crate::fs::proc::seq::generate(|m| {
         let _ = m.write_str("Num       RefCount Protocol Flags    Type St Inode Path\n");
@@ -1392,7 +1380,6 @@ fn queue_oob(to: &UnixSock, skb: Arc<SkBuff>) -> Option<Arc<SkBuff>> {
     old
 }
 
-/// Shutdown bits test helper
 fn rcv_shut(s: &UnixSock) -> bool {
     s.sk.shutdown() & RCV_SHUTDOWN != 0
 }

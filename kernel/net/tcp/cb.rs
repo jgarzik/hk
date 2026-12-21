@@ -10,11 +10,12 @@
 //! (`connect`, `send`, `recv`, `close`, ...), segments (`input`, which
 //! takes the received skb) and timer expiry (`on_timer`) only change
 //! state and append what must happen to an [`Out`]: segments to send
-//! (skbs, their TCP header on, but for ports and checksum), wakeups, errors, shutdown
-//! bits, "done" (leave the tables) and timer changes (`next_timer`).
-//! The socket glue (`tcp/mod.rs`) transmits them under the socket
-//! lock and wakes after it; host unit tests (`tcp/tests.rs`) drive two control
-//! blocks over a simulated lossy network with a virtual clock.
+//! (skbs, their TCP header on, but for ports and checksum), wakeups,
+//! errors, shutdown bits, "done" (leave the tables) and timer changes
+//! (`next_timer`). The socket glue (`tcp/mod.rs`) transmits them under
+//! the socket lock and wakes after it; host unit tests (`tcp/tests.rs`)
+//! drive two control blocks over a simulated lossy network with a
+//! virtual clock.
 //!
 //! Time is in milliseconds on any monotonic clock chosen by the caller.
 //! Sequence numbers compare modulo 2^32 (`before`/`after`).
@@ -26,7 +27,7 @@
 //! secure_tcp_seq_and_ts_off over the four-tuple). SACK (RFC 2018,
 //! RFC 2883 D-SACK) is negotiated likewise (`sack.rs`).
 //! Delayed ACKs live in `ack.rs`, Nagle/cork in `output.rs`, keepalive
-//! and the user timeout in `time/timer.rs`.
+//! and the user timeout in `timer.rs`.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -695,7 +696,8 @@ const TMR_AT: u64 = (1 << 61) - 1;
 /// fastopenq.max_qlen). They are the block's own fields, not copies,
 /// kept apart from it so a reader may load them while the socket
 /// lock's holder stores them: the socket shares this with its block
-/// (`TcpSock.live`), and the block with its `Cong`. One writer: the block's holder.
+/// (`TcpSock.live`), and the block with its `Cong`. One writer: the
+/// block's holder.
 #[derive(Debug, Default)]
 pub struct Live {
     /// The retransmit or zero-window probe timer and its deadline
@@ -723,12 +725,12 @@ pub struct Live {
     pub(super) quick: SoleCell<u32>,
     pub(super) pingpong: SoleCell<bool>,
     pub(super) ato: SoleCell<u64>,
-    /// `Cong`'s window and slow start threshold (bytes)
+    /// `Cong`'s window and slow start threshold (packets)
     pub(super) cwnd: SoleCell<u32>,
     pub(super) ssthresh: SoleCell<u32>,
-    /// TCP_FASTOPEN queue length (stored only: no TFO). The socket's,
-    /// not the connection's (Linux fastopenq, in the accept queue): a
-    /// new block keeps it, a listener's child starts at 0
+    /// TCP_FASTOPEN queue length. The socket's, not the connection's
+    /// (Linux fastopenq, in the accept queue): a new block keeps it, a
+    /// listener's child starts at 0
     pub(super) fastopen: SoleCell<u32>,
     /// A writer or poll found the send buffer full (Linux SOCK_NOSPACE,
     /// a socket flag: set lock-free by tcp_poll and under the lock by a
@@ -1063,7 +1065,6 @@ pub struct TcpCb {
     pub cfg: Cfg,
     pub opts: Opts,
 
-    // --- send sequence space (RFC 9293 3.3.1) -----------------------------
     pub iss: u32,
     pub snd_una: u32,
     /// Next sequence number to send (Linux snd_nxt: never moves back)
@@ -1097,7 +1098,6 @@ pub struct TcpCb {
     /// End of the last segment shorter than the MSS (Nagle, Minshall)
     pub(super) snd_sml: u32,
 
-    // --- receive sequence space -------------------------------------------
     pub irs: u32,
     pub rcv_nxt: u32,
     /// Right edge of the window last advertised (it moves left only for
@@ -1158,7 +1158,6 @@ pub struct TcpCb {
     /// FIN_WAIT_1/2 resets the connection (Linux tcp_rcv_state_process)
     pub rcv_shut: bool,
 
-    // --- options (RFC 7323) ------------------------------------------------
     /// Window scale shifts: the peer's (applied to its window field)
     /// and ours; 0 unless both SYNs carried the option
     pub snd_wscale: u8,
@@ -1188,7 +1187,6 @@ pub struct TcpCb {
     pub(super) tcp_clock_cache: u64,
     pub(super) tcp_mstamp: u64,
 
-    // --- segment sizes (the send MSS is `live.mss`) ------------------------
     pub(super) peer_mss: u32,
     /// Path MTU - 40 (route, then ICMP frag needed)
     pub(super) path_mss: u32,
@@ -1199,7 +1197,6 @@ pub struct TcpCb {
     /// MSS we advertise (our device MTU - 40)
     pub adv_mss: u32,
 
-    // --- timers and RTT (RFC 6298) ----------------------------------------
     /// Linux srtt_us (8 x SRTT), mdev_us (4 x mean deviation),
     /// mdev_max_us (the round's maximum), rttvar_us, us; rtt_seq: the
     /// SND.NXT that ends the round
@@ -1261,7 +1258,6 @@ pub struct TcpCb {
 
     pub(super) cong: Cong,
 
-    // --- loss recovery (Linux tcp_sock, tcp_input.c; `recovery.rs`) -------
     /// Packets sent and not cumulatively acknowledged, of them SACKed
     /// (without SACK: duplicate ACKs), marked lost and retransmitted
     /// (Linux packets_out, sacked_out, lost_out, retrans_out)
@@ -1323,7 +1319,6 @@ pub struct TcpCb {
     /// backoff, probes, MSS, the delayed ACK mode, cwnd / ssthresh
     pub live: Arc<Live>,
 
-    // --- misc -------------------------------------------------------------
     /// Closed by the user (no file refers to it any more)
     pub orphan: bool,
     /// Last ICMP error (Linux sk_err_soft), reported if the connection
@@ -1392,8 +1387,9 @@ impl TcpCb {
         unsafe { slot.assume_init() }
     }
 
-    /// Allocate a closed control block directly on the heap via `try_box_with`
-    /// so the ~1.2 KiB `TcpCb` never sits on the NAPI/syscall stack.
+    /// Allocate a closed control block directly on the heap via
+    /// `try_box_uninit` so the ~1.2 KiB `TcpCb` never sits on the
+    /// NAPI/syscall stack.
     #[inline(never)]
     pub fn try_new_box(
         cfg: Cfg,
@@ -1885,8 +1881,6 @@ impl TcpCb {
         }
     }
 
-    // --- user calls --------------------------------------------------------
-
     /// Queue up to `max` bytes for sending, stored by `fill` in page
     /// fragments from `pf` (Linux tcp_sendmsg_locked with sk_page_frag;
     /// the caller calls `output`): into the tail skb of the write queue
@@ -1969,10 +1963,10 @@ impl TcpCb {
 
     /// The skb new data from `pf` goes into: the write queue's tail
     /// while short of the MSS (Linux tcp_sendmsg_locked: size_goal -
-    /// skb->len) with a fragment to spare, else, with the buffer not full (sk_stream_memory_free before a
-    /// new segment), a new one charged its head (tcp_stream_alloc_skb:
-    /// forced into empty queues, else sk_wmem_schedule); None without
-    /// room or memory
+    /// skb->len) with a fragment to spare, else, with the buffer not
+    /// full (sk_stream_memory_free before a new segment), a new one
+    /// charged its head (tcp_stream_alloc_skb: forced into empty
+    /// queues, else sk_wmem_schedule); None without room or memory
     fn wq_tail(&mut self, pf: &PageFrag) -> Option<Box<SkBuff>> {
         if let Some(t) = self.wq.pop_back() {
             if t.len() < self.size_goal() as usize && t.frag_room(pf) {
@@ -2531,8 +2525,6 @@ impl TcpCb {
         }
     }
 
-    // --- receive window ----------------------------------------------------
-
     /// Window currently offered (Linux tcp_receive_window)
     pub fn rcv_wnd(&self) -> u32 {
         if before(self.rcv_adv, self.rcv_nxt) {
@@ -2647,8 +2639,6 @@ impl TcpCb {
         }
     }
 
-    // --- memory ------------------------------------------------------------
-
     /// Truesize in the queues (Linux sk_wmem_queued + sk_rmem_alloc)
     fn mem_used(&self) -> usize {
         self.wmem_queued + self.rmem_alloc()
@@ -2741,8 +2731,6 @@ impl TcpCb {
         }
         self.held.set(now);
     }
-
-    // --- timers --------------------------------------------------------------
 
     /// Earliest deadline the caller must call `on_timer` at
     pub fn next_timer(&self) -> Option<u64> {

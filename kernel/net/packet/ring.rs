@@ -510,10 +510,6 @@ impl PacketSock {
     }
 }
 
-// ============================================================================
-// Ring setup (Linux packet_set_ring)
-// ============================================================================
-
 /// Set up (`req.block_nr` != 0) or tear down a ring, `sk_lock` held
 /// (Linux packet_set_ring: EBUSY while mapped or when a ring exists;
 /// the socket unhooked across the swap)

@@ -17,7 +17,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use hk_mod::dev::DeviceRef;
-use hk_mod::dma::{DmaCoherent, FRAME_SIZE, IoRemap};
+use hk_mod::dma::{DmaBox, IoRemap};
 use hk_mod::drv_abi::{HkDevice, HkDriverOps};
 use hk_mod::err::{EBUSY, EIO, ENODEV, ENOMEM, ModResult};
 use hk_mod::irq::{IrqRegistration, IrqReturn};
@@ -434,11 +434,9 @@ impl VpDevice {
         let off = self.r16(common::Q_NOFF) as usize * self.notify_mul as usize;
         let notify = self.notify.sub(off, 2).ok_or(ENODEV)?;
         let lay = Layout::new(num);
-        let mem = DmaCoherent::alloc(DMA_MASK_64, lay.size, FRAME_SIZE, false).ok_or(ENODEV)?;
+        let mem = DmaBox::alloc(DMA_MASK_64, lay.size, false).ok_or(ENODEV)?;
         let base = mem.dma_addr();
         let (Some(avail), Some(used)) = (base.offset(lay.avail), base.offset(lay.used)) else {
-            // SAFETY: never handed to the device.
-            unsafe { mem.free() };
             return Err(ENODEV);
         };
         self.w16(common::Q_SIZE, num);
@@ -447,11 +445,12 @@ impl VpDevice {
         self.w64(common::Q_USED, used.raw());
         self.w16(common::Q_ENABLE, 1);
 
+        let (cpu_addr, base, size) = mem.into_raw();
         Ok(HkVirtqueueInfo {
             mem: HkVqMem {
-                cpu_addr: mem.cpu_addr(),
+                cpu_addr,
                 dma_addr: base.raw(),
-                size: lay.size,
+                size,
                 owner: core::ptr::from_ref::<Self>(self) as usize,
             },
             notify_mmio: notify.addr() as *mut u8,
@@ -469,10 +468,8 @@ impl VpDevice {
         let owner = core::ptr::from_ref::<Self>(self) as usize;
         for m in mems {
             if r.is_ok() && m.owner == owner && !m.cpu_addr.is_null() {
-                // SAFETY: device is reset; ring memory came from `DmaCoherent::alloc`.
-                unsafe {
-                    hk_mod::drv_abi::hk_dma_free_coherent(m.cpu_addr, m.dma_addr, m.size);
-                }
+                // SAFETY: device is reset; ring memory came from `DmaBox::into_raw`.
+                let _ = unsafe { DmaBox::from_raw(m.cpu_addr, m.dma_addr, m.size) };
             }
         }
         r

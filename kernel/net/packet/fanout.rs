@@ -4,9 +4,10 @@
 //! Sockets bound alike (protocol and device) join a group by id;
 //! the group takes their frames instead of them and hands each frame
 //! to one member, chosen by flow hash, round robin, CPU, random,
-//! queue (always 0 here: one receive queue), rollover or a classic BPF
-//! program. With PACKET_FANOUT_FLAG_ROLLOVER a member short of room
-//! passes the frame on to the next with room (PACKET_ROLLOVER_STATS).
+//! queue (always 0 here: one receive queue), rollover, or a classic
+//! or eBPF program. With PACKET_FANOUT_FLAG_ROLLOVER a member short of
+//! room passes the frame on to the next with room
+//! (PACKET_ROLLOVER_STATS).
 //!
 //! Locking: `FANOUT` (sleeping, Linux fanout_mutex) serializes joins,
 //! leaves and the id allocator (global, as Linux's fanout_next_id; the
@@ -556,9 +557,8 @@ pub fn set(s: &PacketSock, v: OptIn) -> Result<(), KernelError> {
 }
 
 /// PACKET_FANOUT_DATA (Linux fanout_set_data): a classic program for a
-/// CBPF group (EPERM with a locked filter), an eBPF program fd for an
-/// EBPF group (hk has no bpf(2): EBADF for a closed fd, else EINVAL, as
-/// a descriptor that is no BPF program)
+/// CBPF group or a `BPF_PROG_TYPE_SOCKET_FILTER` program fd for an EBPF
+/// group (EPERM with a locked filter)
 pub fn set_data(s: &PacketSock, v: OptIn) -> Result<(), KernelError> {
     let f = s
         .fanout

@@ -256,10 +256,6 @@ pub fn owns_group(group: u32) -> bool {
     find(|f| (0..f.mcast_groups.len()).any(|i| f.group(i) == group)).is_some()
 }
 
-// ============================================================================
-// Requests
-// ============================================================================
-
 /// Kernel receiver for NETLINK_GENERIC (Linux genl_rcv)
 pub fn rcv(sk: &Arc<NlSock>, data: &[u8], explicit: bool, _creds: &Creds) {
     rcv_skb(sk, data, |h, msg, ext| rcv_msg(sk, h, msg, explicit, ext));
@@ -320,10 +316,6 @@ fn rcv_msg(
         ext,
     })
 }
-
-// ============================================================================
-// The controller
-// ============================================================================
 
 static FAMILY_POLICY: Policy = Policy::new(&table::<{ CTRL_ATTR_FAMILY_NAME as usize + 1 }>(&[
     (CTRL_ATTR_FAMILY_ID, Kind::U16),

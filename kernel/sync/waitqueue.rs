@@ -771,7 +771,48 @@ pub fn run_locking_tests() {
     test_preempt_count_tracking();
     test_wait_queue_operations();
     test_page_wait_table_hash();
+    test_page_guard_try_lock();
     printkln!("All locking tests passed!");
+}
+
+/// Verify that a failed `PageGuard::try_lock` leaves an already-held page lock intact.
+fn test_page_guard_try_lock() {
+    use crate::mm::PhysAddr;
+    use crate::mm::page::{PageGuard, phys_to_page};
+    use crate::printkln;
+
+    let frame = crate::FRAME_ALLOCATOR
+        .alloc()
+        .expect("page guard selftest frame alloc");
+    let pa = PhysAddr::new(frame);
+    let pg = phys_to_page(pa).expect("page guard selftest struct page");
+    assert!(!pg.is_locked(), "fresh frame must be unlocked");
+
+    {
+        let _guard = PageGuard::lock(pa);
+        assert!(pg.is_locked(), "PageGuard::lock must set PG_LOCKED");
+        assert!(
+            PageGuard::try_lock(pa).is_none(),
+            "PageGuard::try_lock must fail on a locked page"
+        );
+        assert!(
+            pg.is_locked(),
+            "failed PageGuard::try_lock must not unlock a held page"
+        );
+    }
+    assert!(!pg.is_locked(), "dropping PageGuard must unlock the page");
+
+    {
+        let _guard = PageGuard::try_lock(pa).expect("PageGuard::try_lock on unlocked page");
+        assert!(pg.is_locked(), "PageGuard::try_lock must set PG_LOCKED");
+    }
+    assert!(
+        !pg.is_locked(),
+        "dropping PageGuard from try_lock must unlock the page"
+    );
+
+    crate::FRAME_ALLOCATOR.free(frame);
+    printkln!("  PageGuard::try_lock: OK");
 }
 
 /// Test that IrqSpinlock correctly tracks preempt_count

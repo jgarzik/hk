@@ -39,8 +39,9 @@ impl<const N: usize> Mib<N> {
     fn new() -> Result<Self, KernelError> {
         let n = crate::cpu::nr_possible() as usize;
         let mut v = crate::util::kmem::KVec::<Part<N>>::try_with_capacity(n)?.into_vec();
-        // SAFETY: `Part<N>` wraps `[AtomicU64; N]`, for which all-zero bytes
-        // are a valid `AtomicU64::new(0)` representation, and `v` has capacity >= n.
+        // SAFETY: `Part<N>` wraps `[AtomicU64; N]`, whose all-zero bytes are
+        // a valid `AtomicU64::new(0)` representation, and `v` has capacity
+        // >= `n`.
         unsafe {
             core::ptr::write_bytes(v.as_mut_ptr(), 0, n);
             v.set_len(n);
@@ -165,7 +166,8 @@ impl NetMib {
         self.tcp.add(TCP_MIB_RTOALGORITHM, 1);
         self.tcp.add(TCP_MIB_RTOMIN, RTO_MIN);
         self.tcp.add(TCP_MIB_RTOMAX, RTO_MAX);
-        self.tcp.add(TCP_MIB_MAXCONN, u64::MAX); // -1
+        // -1 (no dynamic connection limit, RFC 2012 tcpMaxConn).
+        self.tcp.add(TCP_MIB_MAXCONN, u64::MAX);
     }
 
     /// Gauge `f` up or down by one (Linux sock_prot_inuse_add)
@@ -207,16 +209,13 @@ impl NetMib {
         self.ip.inc(IPSTATS_MIB_OUTDISCARDS);
     }
 
-    /// An IcmpMsg entry
     pub fn icmpmsg(&self, i: usize) -> u64 {
         self.icmpmsg[i].load(Ordering::Relaxed)
     }
 }
 
-// ============================================================================
-// Entries (Linux include/uapi/linux/snmp.h; those hk never reads or
-// prints are left out, the others keep Linux's numbers)
-// ============================================================================
+// MIB indices (Linux include/uapi/linux/snmp.h; unused ones omitted, remaining
+// entries preserve Linux numbers).
 
 pub const IPSTATS_MIB_INPKTS: usize = 1;
 pub const IPSTATS_MIB_INOCTETS: usize = 2;

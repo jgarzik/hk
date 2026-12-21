@@ -53,7 +53,8 @@ pub struct NhEntry {
 #[derive(Clone)]
 pub struct NhGroupMember {
     pub nh: Arc<Nexthop>,
-    /// Weight in `1..=65536` (wire `nexthop_grp.weight + (weight_high << 8) + 1`).
+    /// Weight in `1..=65536` (wire `nexthop_grp.weight + (weight_high << 8)
+    /// + 1`).
     pub weight: u32,
 }
 
@@ -535,7 +536,8 @@ pub fn nexthop_add(
         if excl || !replace {
             return Err(KernelError::AlreadyExists);
         }
-        // Linux replace_nexthop: group must replace group, single must replace single.
+        // Linux replace_nexthop: group must replace group, single must replace
+        // single.
         let old_is_group = existing.is_group();
         if old_is_group != new_kind.is_group() {
             return Err(KernelError::InvalidArgument);
@@ -639,7 +641,7 @@ fn remove_nexthop(rtnl: &RtnlGuard, net: &NetNamespace, nh: &Arc<Nexthop>, nl: N
         }
     }
 
-    // 2. Remove `nh` from each affected group; delete any group that becomes empty.
+    // 2. Remove `nh` from each affected group; delete any group left empty.
     for grp_nh in affected_groups {
         let old_kind = grp_nh.kind();
         let NhKind::Group(ref grp) = *old_kind else {

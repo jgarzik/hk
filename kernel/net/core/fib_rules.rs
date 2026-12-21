@@ -98,7 +98,6 @@ const RT_TABLE_COMPAT: u8 = 252;
 /// fib_kuid_range_unset
 const UID_UNSET: (u32, u32) = (0, u32::MAX);
 
-/// struct fib_rule_hdr fields
 #[derive(Clone, Copy, Default)]
 pub struct RuleHdr {
     pub family: u8,
@@ -377,7 +376,6 @@ impl FibRules {
         })
     }
 
-    /// The rules, while `g` is held
     pub fn iter<'a>(&'a self, g: &'a RcuReadGuard) -> impl Iterator<Item = &'a Rule> + 'a {
         self.list.iter(g)
     }
@@ -492,12 +490,8 @@ fn name_is(name: &[u8; IFNAMSIZ], s: &str) -> bool {
     name[0] != 0 && &name[..n] == s.as_bytes()
 }
 
-// ============================================================================
-// Netlink
-// ============================================================================
-
-/// The request's attributes, read as Linux's fib_rule_policy validates
-/// them, before anything else
+/// Netlink request attributes, read as Linux's fib_rule_policy validates
+/// them, before anything else.
 struct RuleAttrs<'a> {
     tb: Attrs<'a>,
     src: Option<&'a [u8]>,

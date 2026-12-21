@@ -4,7 +4,8 @@
 //!
 //! RTM_NEWNEIGH / RTM_DELNEIGH / RTM_GETNEIGH for the ARP table and its
 //! proxy entries (NTF_PROXY), the dumps' filters, and the RTNLGRP_NEIGH
-//! notifications the table sends under an entry's lock (GFP_ATOMIC).
+//! notifications the table sends after dropping its locks (GFP_ATOMIC for
+//! timer/softnet callers).
 
 use alloc::sync::Arc;
 
@@ -204,10 +205,10 @@ pub fn fill_pneigh(
     }
 }
 
-/// Announce `e` to RTNLGRP_NEIGH (Linux __neigh_notify), with the
-/// port id of the request that caused it (0: none): called under the
-/// entry's lock, so the message is allocated GFP_ATOMIC; without
-/// memory the group's listeners get ENOBUFS (rtnl_set_sk_err)
+/// Announce `e` to RTNLGRP_NEIGH (Linux __neigh_notify), with the port id
+/// of the request that caused it (0: none). Callers hold no neighbour locks,
+/// but may run in timer or softnet contexts, so allocation uses GFP_ATOMIC;
+/// without memory the group's listeners get ENOBUFS (rtnl_set_sk_err).
 pub fn notify(net: &NetNamespace, e: &NeighInfo, ty: u16, pid: u32) {
     let built = with_gfp(Gfp::ATOMIC, || {
         let mut v = nlmsg_new(NEIGH_NLMSG_SIZE)?;
@@ -227,10 +228,6 @@ pub fn notify(net: &NetNamespace, e: &NeighInfo, ty: u16, pid: u32) {
         ),
     }
 }
-
-// ============================================================================
-// Requests
-// ============================================================================
 
 /// struct ndmsg fields and the request's attributes
 struct NdReq<'a> {
@@ -324,7 +321,8 @@ pub fn newneigh(sk: &NlSock, nlflags: u16, p: &[u8], ext: &ExtAck) -> Result<(),
         return Err(KernelError::InvalidArgument);
     }
     let key = key_of(r.family, dst, ext, "Invalid network address")?;
-    let state = r.state as u8; // ndm_state is a u16 holding a u8 state
+    // ndm_state is a u16 on the wire holding a u8 NUD_* state bitmask.
+    let state = r.state as u8;
     if ndm_flags & NTF_PROXY != 0 {
         if ndm_flags & (ntf::MANAGED | ntf::EXT_VALIDATED) != 0 {
             ext.msg("Invalid NTF_* flag combination");
@@ -514,10 +512,6 @@ pub fn getneigh(
     Ok(v)
 }
 
-// ============================================================================
-// Dumps
-// ============================================================================
-
 /// What a neighbour dump lists (Linux struct neigh_dump_filter and the
 /// proxy choice)
 #[derive(Clone, Copy)]
@@ -598,8 +592,8 @@ pub fn dump_req(p: &[u8], strict: bool, ext: &ExtAck) -> Result<NeighFilter, Ker
     Ok(f)
 }
 
-/// `net`'s neighbours a dump with `f` lists, and their buckets, under `g` (Linux
-/// neigh_dump_table)
+/// `net`'s neighbours a dump with `f` lists, and their buckets, under `g`
+/// (Linux neigh_dump_table)
 pub fn dump_neighs<'a>(
     g: &'a crate::sync::rcu::RcuReadGuard,
     net: &'a NetNamespace,
@@ -610,8 +604,8 @@ pub fn dump_neighs<'a>(
         .filter(move |(_, n)| n.dev.net_is(net) && !f.filtered(Some(&n.dev)))
 }
 
-/// `net`'s proxy entries a dump with `f` lists, and their chains, under `g` (Linux
-/// pneigh_dump_table)
+/// `net`'s proxy entries a dump with `f` lists, and their chains, under `g`
+/// (Linux pneigh_dump_table)
 pub fn dump_pneighs<'a>(
     g: &'a crate::sync::rcu::RcuReadGuard,
     net: &'a NetNamespace,
@@ -627,7 +621,6 @@ pub fn dump_pneighs<'a>(
 mod tests {
     use super::*;
 
-    /// A short NDA_LLADDR is refused, never indexed past its end
     #[test]
     fn lladdr_short() {
         assert_eq!(lladdr_of(&[1]), None);

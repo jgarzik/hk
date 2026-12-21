@@ -66,7 +66,6 @@ pub trait SockHooks<T> {
     fn release_cb(&self, t: &mut T, d: Deferred);
 }
 
-/// What `slock` protects
 struct Slock {
     /// Linux sk_lock.owned
     owned: bool,

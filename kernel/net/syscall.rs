@@ -31,7 +31,6 @@ fn sockfd(fd: i32) -> KernelResult<(FileRef, Arc<dyn ProtoOps>)> {
     Ok((file, s))
 }
 
-/// The flags of a new descriptor
 fn fd_flags(cloexec: bool) -> u32 {
     if cloexec { crate::task::FD_CLOEXEC } else { 0 }
 }
@@ -49,7 +48,6 @@ fn type_flags(f: i32) -> KernelResult<(bool, bool)> {
     Ok((f & SOCK_NONBLOCK != 0, f & SOCK_CLOEXEC != 0))
 }
 
-/// socket(domain, type, protocol)
 pub fn sys_socket(domain: i32, stype: i32, protocol: i32) -> KernelResult<crate::task::Fd> {
     let (nb, cloexec) = type_flags(stype & !SOCK_TYPE_MASK)?;
     let s = create_logged(domain, stype & SOCK_TYPE_MASK, protocol)?;
@@ -113,13 +111,11 @@ fn addr_arg(addr: UserPtr<u8>, len: u64) -> KernelResult<Vec<u8>> {
     Ok(addr_in(addr, len)?.unwrap_or_default())
 }
 
-/// bind(fd, addr, addrlen)
 pub fn sys_bind(fd: i32, addr: UserPtr<u8>, len: u64) -> KernelResult<()> {
     let (_, s) = sockfd(fd)?;
     s.bind(&addr_arg(addr, len)?)
 }
 
-/// connect(fd, addr, addrlen)
 pub fn sys_connect(fd: i32, addr: UserPtr<u8>, len: u64) -> KernelResult<()> {
     let (file, s) = sockfd(fd)?;
     let a = addr_arg(addr, len)?;
@@ -129,13 +125,11 @@ pub fn sys_connect(fd: i32, addr: UserPtr<u8>, len: u64) -> KernelResult<()> {
     r
 }
 
-/// listen(fd, backlog)
 pub fn sys_listen(fd: i32, backlog: i32) -> KernelResult<()> {
     let (_, s) = sockfd(fd)?;
     s.listen(backlog)
 }
 
-/// accept(fd, addr, addrlen)
 pub fn sys_accept(fd: i32, addr: UserPtr<u8>, lenp: UserPtr<u32>) -> KernelResult<i32> {
     sys_accept4(fd, addr, lenp, 0)
 }
@@ -167,12 +161,10 @@ pub fn sys_accept4(
     Ok(newfd.install(newfile).raw())
 }
 
-/// getsockname(fd, addr, addrlen)
 pub fn sys_getsockname(fd: i32, addr: UserPtr<u8>, lenp: UserPtr<u32>) -> KernelResult<()> {
     getname(fd, addr, lenp, false)
 }
 
-/// getpeername(fd, addr, addrlen)
 pub fn sys_getpeername(fd: i32, addr: UserPtr<u8>, lenp: UserPtr<u32>) -> KernelResult<()> {
     getname(fd, addr, lenp, true)
 }
@@ -182,7 +174,6 @@ fn getname(fd: i32, addr: UserPtr<u8>, lenp: UserPtr<u32>, peer: bool) -> Kernel
     addr_out(addr, lenp, &s.getname(peer)?)
 }
 
-/// shutdown(fd, how)
 pub fn sys_shutdown(fd: i32, how: i32) -> KernelResult<()> {
     let (_, s) = sockfd(fd)?;
     let r = s.shutdown(how);
@@ -190,7 +181,6 @@ pub fn sys_shutdown(fd: i32, how: i32) -> KernelResult<()> {
     r
 }
 
-/// setsockopt(fd, level, optname, optval, optlen)
 pub fn sys_setsockopt(
     fd: i32,
     level: i32,
@@ -220,7 +210,6 @@ pub fn sys_setsockopt(
     r
 }
 
-/// getsockopt(fd, level, optname, optval, optlen)
 pub fn sys_getsockopt(
     fd: i32,
     level: i32,
@@ -262,7 +251,6 @@ pub fn sys_getsockopt(
     put_opt(out, val, lenp, len)
 }
 
-/// sendto(fd, buf, len, flags, addr, addrlen)
 pub fn sys_sendto(
     fd: i32,
     buf: UserPtr<u8>,
@@ -283,7 +271,6 @@ pub fn sys_sendto(
     r
 }
 
-/// recvfrom(fd, buf, len, flags, addr, addrlen)
 pub fn sys_recvfrom(
     fd: i32,
     buf: UserPtr<u8>,
@@ -320,7 +307,6 @@ fn sendmsg_one(
     r
 }
 
-/// sendmsg(fd, msg, flags)
 pub fn sys_sendmsg(fd: i32, msg: UserPtr<UserMsgHdr>, flags: i32) -> KernelResult<usize> {
     let (file, s) = sockfd(fd)?;
     sendmsg_one(&file, &*s, msg, flags)
@@ -362,7 +348,6 @@ fn recvmsg_one(
     Ok((n, fl))
 }
 
-/// recvmsg(fd, msg, flags)
 pub fn sys_recvmsg(fd: i32, msg: UserPtr<UserMsgHdr>, flags: i32) -> KernelResult<usize> {
     let (file, s) = sockfd(fd)?;
     recvmsg_one(&file, &*s, msg, flags).map(|(n, _)| n)

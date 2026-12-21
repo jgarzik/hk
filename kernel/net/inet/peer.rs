@@ -3,10 +3,10 @@
 //! One [`InetPeer`] per remote address a namespace has heard from
 //! (Linux struct inet_peer in net->ipv4.peers): the IP identifier
 //! counter of fragments received from it (`rid`, for ipfrag_max_dist)
-//! and the rate limits of ICMP errors and redirects sent to it. Peers are created on demand and collected once
-//! unreferenced and old enough (Linux inet_peer_gc: a time to live
-//! falling from 10 to 2 minutes as the table nears its threshold, 0
-//! past it).
+//! and the rate limits of ICMP errors and redirects sent to it. Peers are
+//! created on demand and collected once unreferenced and old enough (Linux
+//! inet_peer_gc: a time to live falling from 10 to 2 minutes as the table
+//! nears its threshold, 0 past it).
 //!
 //! The collector looks at the entries a locked lookup passes on its
 //! way down the tree (Linux lookup()'s gc_stack, at most PEER_MAX_GC),
@@ -274,7 +274,6 @@ impl InetPeerBase {
     }
 }
 
-/// A peer's tree node
 type PeerNode = crate::util::rbtree::RbTreeNode<Key, Arc<InetPeer>>;
 
 #[cfg(test)]

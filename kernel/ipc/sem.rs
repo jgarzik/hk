@@ -1072,225 +1072,162 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: u64) -> KernelResult<i
     let cmd_only = cmd & !IPC_64;
 
     match cmd_only {
-        IPC_STAT | SEM_STAT => {
-            let sem = ns
-                .sem_ids()
-                .find_by_id(semid)
-                .ok_or(KernelError::InvalidArgument)?;
-
-            ipc_checkperm(sem.perm(), IPC_PERM_READ)?;
-
-            let sem_array: &SemArray = &sem;
-
-            let mut ds = Semid64Ds::default();
-            let mut l = sem_array.lock_all();
-            sem_array.fill_semid64_ds(&mut l, &mut ds);
-            drop(l);
-
-            let buf = UserPtr::<Semid64Ds>::new(arg);
-            if !buf.is_null() {
-                buf.write(&ds)?;
-            }
-
-            Ok(0)
-        }
-
-        IPC_SET => {
-            // Copied in first, before the IPC locks (Linux: the copy
-            // may fault)
-            let ds: Semid64Ds = UserPtr::<Semid64Ds>::new(arg).read()?;
-            let _w = ns.sem_ids().rwsem.write();
-            let sem = ns
-                .sem_ids()
-                .find_by_id(semid)
-                .ok_or(KernelError::InvalidArgument)?;
-
-            let uid = crate::task::percpu::current_cred().euid;
-            let perm = sem.perm();
-            {
-                let mut p = perm.lock.lock();
-                if !KernIpcPerm::is_owner(&p, perm.cuid, uid) {
-                    return Err(KernelError::NotPermitted);
-                }
-                p.uid = ds.sem_perm.uid;
-                p.gid = ds.sem_perm.gid;
-                p.mode = ds.sem_perm.mode & 0o777;
-            }
-            if let Some(g) = sem.lock_all().global() {
-                g.ctime = current_time_secs();
-            }
-
-            Ok(0)
-        }
-
-        IPC_RMID => {
-            let _w = ns.sem_ids().rwsem.write();
-            let sem = ns
-                .sem_ids()
-                .find_by_id(semid)
-                .ok_or(KernelError::InvalidArgument)?;
-
-            let uid = crate::task::percpu::current_cred().euid;
-            let perm = sem.perm();
-            if !KernIpcPerm::is_owner(&perm.lock.lock(), perm.cuid, uid) {
-                return Err(KernelError::NotPermitted);
-            }
-
-            if let Some(removed) = ns.sem_ids().remove(semid) {
-                removed.destroy();
-            }
-
-            Ok(0)
-        }
-
-        GETVAL => {
-            let sem = ns
-                .sem_ids()
-                .find_by_id(semid)
-                .ok_or(KernelError::InvalidArgument)?;
-
-            ipc_checkperm(sem.perm(), IPC_PERM_READ)?;
-
-            let sem_array: &SemArray = &sem;
-
-            if semnum < 0 || semnum as u32 >= sem_array.nsems {
-                return Err(KernelError::InvalidArgument);
-            }
-
-            Ok(sem_array.lock_valid()?.sem(semnum as usize).val)
-        }
-
-        SETVAL => {
-            let sem = ns
-                .sem_ids()
-                .find_by_id(semid)
-                .ok_or(KernelError::InvalidArgument)?;
-
-            ipc_checkperm(sem.perm(), IPC_PERM_WRITE)?;
-
-            let sem_array: &SemArray = &sem;
-
-            if semnum < 0 || semnum as u32 >= sem_array.nsems {
-                return Err(KernelError::InvalidArgument);
-            }
-
-            let val = arg as i32;
-            if !(0..=SEMVMX).contains(&val) {
-                return Err(KernelError::Range);
-            }
-
-            // Linux semctl_setval
-            let mut l = sem_array.lock_valid()?;
-            l.clear_adj(Some(semnum as usize));
-            let s = l.sem(semnum as usize);
-            s.val = val;
-            s.pid = crate::task::pid::vnr(current_pid()) as i32;
-            if let Some(g) = l.global() {
-                g.ctime = current_time_secs();
-            }
-            sem_array.unlock_and_wake(l, None);
-
-            Ok(0)
-        }
-
-        GETALL => {
-            let sem = ns
-                .sem_ids()
-                .find_by_id(semid)
-                .ok_or(KernelError::InvalidArgument)?;
-
-            ipc_checkperm(sem.perm(), IPC_PERM_READ)?;
-
-            let sem_array: &SemArray = &sem;
-
-            // A snapshot under the lock into a buffer sized before it
-            // (nsems is fixed), copied out after it
-            let mut vals = crate::util::kmem::try_vec(sem_array.nsems as usize, 0i32)?;
-            {
-                let mut l = sem_array.lock_valid()?;
-                for (i, v) in vals.iter_mut().enumerate() {
-                    *v = l.sem(i).val;
-                }
-            }
-            // Values are at most SEMVMX: each fits a u16
-            let mut w = UserSlice::new(arg, vals.len() * 2).writer();
-            for &v in &vals {
-                w.write(&(v as u16))?;
-            }
-
-            Ok(0)
-        }
-
-        SETALL => {
-            let sem = ns
-                .sem_ids()
-                .find_by_id(semid)
-                .ok_or(KernelError::InvalidArgument)?;
-
-            ipc_checkperm(sem.perm(), IPC_PERM_WRITE)?;
-
-            let sem_array: &SemArray = &sem;
-
-            // Copied in and checked first, then set under the lock
-            // (Linux semctl_main SETALL)
-            let mut vals = vec![0i32; sem_array.nsems as usize];
-            let mut r = UserSlice::new(arg, vals.len() * 2).reader();
-            for v in vals.iter_mut() {
-                *v = i32::from(r.read::<u16>()?);
-            }
-            if vals.iter().any(|&v| v > SEMVMX) {
-                return Err(KernelError::Range);
-            }
-            let pid = crate::task::pid::vnr(current_pid()) as i32;
-            let mut l = sem_array.lock_valid()?;
-            l.clear_adj(None);
-            for (i, &v) in vals.iter().enumerate() {
-                let s = l.sem(i);
-                s.val = v;
-                s.pid = pid;
-            }
-            if let Some(g) = l.global() {
-                g.ctime = current_time_secs();
-            }
-            sem_array.unlock_and_wake(l, None);
-
-            Ok(0)
-        }
-
-        GETPID => {
-            let sem = ns
-                .sem_ids()
-                .find_by_id(semid)
-                .ok_or(KernelError::InvalidArgument)?;
-
-            ipc_checkperm(sem.perm(), IPC_PERM_READ)?;
-
-            let sem_array: &SemArray = &sem;
-
-            if semnum < 0 || semnum as u32 >= sem_array.nsems {
-                return Err(KernelError::InvalidArgument);
-            }
-
-            Ok(sem_array.lock_valid()?.sem(semnum as usize).pid)
-        }
-
-        GETNCNT | GETZCNT => {
-            let sem = ns
-                .sem_ids()
-                .find_by_id(semid)
-                .ok_or(KernelError::InvalidArgument)?;
-
-            ipc_checkperm(sem.perm(), IPC_PERM_READ)?;
-            let sem_array: &SemArray = &sem;
-            if semnum < 0 || semnum as u32 >= sem_array.nsems {
-                return Err(KernelError::InvalidArgument);
-            }
-            let mut l = sem_array.lock_valid()?;
-            Ok(count_semcnt(&mut l, semnum as usize, cmd_only == GETZCNT) as i32)
-        }
-
+        IPC_STAT | SEM_STAT => semctl_stat(&ns, semid, arg),
+        IPC_SET => semctl_set(&ns, semid, arg),
+        IPC_RMID => semctl_rmid(&ns, semid),
+        GETVAL | GETPID | GETNCNT | GETZCNT => semctl_get_single(&ns, semid, semnum, cmd_only),
+        SETVAL => semctl_setval(&ns, semid, semnum, arg as i32),
+        GETALL => semctl_getall(&ns, semid, arg),
+        SETALL => semctl_setall(&ns, semid, arg),
         _ => Err(KernelError::InvalidArgument),
     }
+}
+
+fn semctl_lookup(ns: &super::IpcNamespace, semid: i32, perm: u16) -> KernelResult<Arc<SemArray>> {
+    let sem = ns
+        .sem_ids()
+        .find_by_id(semid)
+        .ok_or(KernelError::InvalidArgument)?;
+    ipc_checkperm(sem.perm(), perm)?;
+    Ok(sem)
+}
+
+fn semctl_index(sem: &SemArray, semnum: i32) -> KernelResult<usize> {
+    if semnum < 0 || semnum as u32 >= sem.nsems {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(semnum as usize)
+}
+
+fn semctl_stat(ns: &super::IpcNamespace, semid: i32, arg: u64) -> KernelResult<i32> {
+    let sem = semctl_lookup(ns, semid, IPC_PERM_READ)?;
+    let mut ds = Semid64Ds::default();
+    let mut l = sem.lock_all();
+    sem.fill_semid64_ds(&mut l, &mut ds);
+    drop(l);
+    let buf = UserPtr::<Semid64Ds>::new(arg);
+    if !buf.is_null() {
+        buf.write(&ds)?;
+    }
+    Ok(0)
+}
+
+fn semctl_set(ns: &super::IpcNamespace, semid: i32, arg: u64) -> KernelResult<i32> {
+    // Copied in first, before the IPC locks (Linux: the copy may fault).
+    let ds: Semid64Ds = UserPtr::<Semid64Ds>::new(arg).read()?;
+    let _w = ns.sem_ids().rwsem.write();
+    let sem = ns
+        .sem_ids()
+        .find_by_id(semid)
+        .ok_or(KernelError::InvalidArgument)?;
+    let uid = crate::task::percpu::current_cred().euid;
+    let perm = sem.perm();
+    {
+        let mut p = perm.lock.lock();
+        if !KernIpcPerm::is_owner(&p, perm.cuid, uid) {
+            return Err(KernelError::NotPermitted);
+        }
+        p.uid = ds.sem_perm.uid;
+        p.gid = ds.sem_perm.gid;
+        p.mode = ds.sem_perm.mode & 0o777;
+    }
+    if let Some(g) = sem.lock_all().global() {
+        g.ctime = current_time_secs();
+    }
+    Ok(0)
+}
+
+fn semctl_rmid(ns: &super::IpcNamespace, semid: i32) -> KernelResult<i32> {
+    let _w = ns.sem_ids().rwsem.write();
+    let sem = ns
+        .sem_ids()
+        .find_by_id(semid)
+        .ok_or(KernelError::InvalidArgument)?;
+    let uid = crate::task::percpu::current_cred().euid;
+    let perm = sem.perm();
+    if !KernIpcPerm::is_owner(&perm.lock.lock(), perm.cuid, uid) {
+        return Err(KernelError::NotPermitted);
+    }
+    if let Some(removed) = ns.sem_ids().remove(semid) {
+        removed.destroy();
+    }
+    Ok(0)
+}
+
+fn semctl_get_single(
+    ns: &super::IpcNamespace,
+    semid: i32,
+    semnum: i32,
+    cmd: i32,
+) -> KernelResult<i32> {
+    let sem = semctl_lookup(ns, semid, IPC_PERM_READ)?;
+    let idx = semctl_index(&sem, semnum)?;
+    let mut l = sem.lock_valid()?;
+    Ok(match cmd {
+        GETVAL => l.sem(idx).val,
+        GETPID => l.sem(idx).pid,
+        GETNCNT | GETZCNT => count_semcnt(&mut l, idx, cmd == GETZCNT) as i32,
+        _ => unreachable!(),
+    })
+}
+
+fn semctl_setval(ns: &super::IpcNamespace, semid: i32, semnum: i32, val: i32) -> KernelResult<i32> {
+    let sem = semctl_lookup(ns, semid, IPC_PERM_WRITE)?;
+    let idx = semctl_index(&sem, semnum)?;
+    if !(0..=SEMVMX).contains(&val) {
+        return Err(KernelError::Range);
+    }
+    let mut l = sem.lock_valid()?;
+    l.clear_adj(Some(idx));
+    let s = l.sem(idx);
+    s.val = val;
+    s.pid = crate::task::pid::vnr(current_pid()) as i32;
+    if let Some(g) = l.global() {
+        g.ctime = current_time_secs();
+    }
+    sem.unlock_and_wake(l, None);
+    Ok(0)
+}
+
+fn semctl_getall(ns: &super::IpcNamespace, semid: i32, arg: u64) -> KernelResult<i32> {
+    let sem = semctl_lookup(ns, semid, IPC_PERM_READ)?;
+    let mut vals = crate::util::kmem::try_vec(sem.nsems as usize, 0i32)?;
+    {
+        let mut l = sem.lock_valid()?;
+        for (i, v) in vals.iter_mut().enumerate() {
+            *v = l.sem(i).val;
+        }
+    }
+    let mut w = UserSlice::new(arg, vals.len() * 2).writer();
+    for &v in &vals {
+        w.write(&(v as u16))?;
+    }
+    Ok(0)
+}
+
+fn semctl_setall(ns: &super::IpcNamespace, semid: i32, arg: u64) -> KernelResult<i32> {
+    let sem = semctl_lookup(ns, semid, IPC_PERM_WRITE)?;
+    let mut vals = crate::util::kmem::try_vec(sem.nsems as usize, 0i32)?;
+    let mut r = UserSlice::new(arg, vals.len() * 2).reader();
+    for v in vals.iter_mut() {
+        *v = i32::from(r.read::<u16>()?);
+    }
+    if vals.iter().any(|&v| v > SEMVMX) {
+        return Err(KernelError::Range);
+    }
+    let pid = crate::task::pid::vnr(current_pid()) as i32;
+    let mut l = sem.lock_valid()?;
+    l.clear_adj(None);
+    for (i, &v) in vals.iter().enumerate() {
+        let s = l.sem(i);
+        s.val = v;
+        s.pid = pid;
+    }
+    if let Some(g) = l.global() {
+        g.ctime = current_time_secs();
+    }
+    sem.unlock_and_wake(l, None);
+    Ok(0)
 }
 
 // ============================================================================

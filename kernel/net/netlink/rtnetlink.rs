@@ -2,8 +2,9 @@
 //! fib_frontend.c, route.c, net/core/neighbour.c)
 //!
 //! Requests are dispatched by message type and family: links (any
-//! family), IPv4 addresses and routes (AF_INET), the ARP neighbour
-//! table (RTM_{NEW,DEL,GET}NEIGH, `neigh_nl`) and the IPv4 rule dump. AF_INET6
+//! family), IPv4 addresses, routes, and netconf (AF_INET), nexthop
+//! objects (`nexthop`), the ARP neighbour table (RTM_{NEW,DEL,GET}NEIGH,
+//! `neigh_nl`), and IPv4 routing rules (RTM_{NEW,DEL,GET}RULE). AF_INET6
 //! requests get empty dumps (no IPv6 addresses/routes exist yet; rule
 //! dumps are EAFNOSUPPORT) and EAFNOSUPPORT for changes. NEW/DEL/SET
 //! need CAP_NET_ADMIN.
@@ -209,10 +210,6 @@ enum Done {
     /// A dump was queued (no ACK; DONE ends it)
     Dump,
 }
-
-// ============================================================================
-// Request processing
-// ============================================================================
 
 /// Process a buffer of requests sent to the kernel (Linux
 /// netlink_rcv_skb + rtnetlink_rcv_msg)
@@ -570,10 +567,6 @@ fn neigh_dump_kind(p: &[u8], strict: bool, flags: &mut u16) -> DumpKind {
     }
 }
 
-// ============================================================================
-// Rules
-// ============================================================================
-
 /// Rule dump request (Linux fib_nl_dumprule)
 fn rule_dump_kind(net: &NetNamespace, p: &[u8], strict: bool) -> DumpKind {
     match crate::net::fib_rules::dump_req(net, p, strict) {
@@ -581,10 +574,6 @@ fn rule_dump_kind(net: &NetNamespace, p: &[u8], strict: bool) -> DumpKind {
         Err((e, m)) => DumpKind::Bad(e, m),
     }
 }
-
-// ============================================================================
-// Links
-// ============================================================================
 
 /// What a link dump lists (Linux link_dump_filtered)
 #[derive(Clone, Copy, Default)]
@@ -810,8 +799,8 @@ fn setlink(sk: &NlSock, p: &[u8], ext: &ExtAck) -> Result<Done, KernelError> {
     Ok(Done::Ok)
 }
 
-/// RTM_NEWLINK (Linux rtnl_newlink): no link kinds are registered, so
-/// it only changes existing devices (rtnl_changelink) or a group
+/// RTM_NEWLINK (Linux rtnl_newlink): change an existing device
+/// (rtnl_changelink) or group, or create a `dummy` / `veth` link.
 fn newlink(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<Done, KernelError> {
     let ifm = ifinfo(p)?;
     let a = Attrs::checked(&p[IFINFOMSG_LEN..], &policy::LINK, LIBERAL, ext)?;
@@ -870,8 +859,8 @@ fn newlink(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<D
         if h.flags & NLM_F_REPLACE != 0 {
             return Err(KernelError::OperationNotSupported);
         }
-        // Kind data needs the device's link ops, slave data its
-        // master's: hk devices have neither
+        // No device implements changelink (IFLA_INFO_DATA) or slave ops
+        // (IFLA_INFO_SLAVE_DATA)
         if let Some(li) = &linkinfo
             && (li.has(IFLA_INFO_DATA) || li.has(IFLA_INFO_SLAVE_DATA))
         {
@@ -1238,9 +1227,10 @@ fn create_veth(
     let peer_attr_src = peer_attrs.as_ref().unwrap_or(a);
     apply_create_attrs(r, peer_net, &peer, peer_attr_src, ext)?;
 
-    // Register peer first, then primary (matching Linux veth_newlink), rolling
-    // back peer cleanly if primary registration fails (e.g. peer auto-allocated
-    // primary's requested ifindex -> EBUSY, Linux veth_newlink err_register_dev).
+    // Register peer first, then primary (matching Linux veth_newlink),
+    // rolling back peer cleanly if primary registration fails (e.g.
+    // peer auto-allocated primary's requested ifindex -> EBUSY, Linux
+    // veth_newlink err_register_dev).
     peer_net
         .passive()
         .register_device_at(r, Arc::clone(&peer), peer_ifm.index)?;
@@ -1434,7 +1424,8 @@ fn do_setlink(
             }
         }
     }
-    // Operational state and link mode (Linux do_setlink: set_operstate + link_mode)
+    // Operational state and link mode (Linux do_setlink:
+    // set_operstate + link_mode)
     if let Some(t) = a.u8(IFLA_OPERSTATE)?
         && dev.set_operstate(r, t)
     {
@@ -1673,10 +1664,6 @@ fn rtnl_announce(net: &NetNamespace, m: Result<Vec<u8>, KernelError>, group: u32
     }
 }
 
-// ============================================================================
-// Addresses
-// ============================================================================
-
 /// struct ifaddrmsg fields
 struct IfAddrMsg {
     prefixlen: u8,
@@ -1732,14 +1719,16 @@ fn addr_dump_kind(net: &NetNamespace, p: &[u8], strict: bool, flags: &mut u16) -
     DumpKind::Addr(ifm.index)
 }
 
-/// Largest address message (Linux inet_nlmsg_size)
+/// Largest address message (Linux inet_nlmsg_size): IFA_ADDRESS,
+/// IFA_LOCAL, IFA_BROADCAST, IFA_LABEL, IFA_PROTO, IFA_FLAGS,
+/// IFA_RT_PRIORITY, and IFA_CACHEINFO
 const ADDR_NLMSG_SIZE: usize = msg_size(IFADDRMSG_LEN)
-    + attr_size(4) * 3 // IFA_ADDRESS, IFA_LOCAL, IFA_BROADCAST
-    + attr_size(IFNAMSIZ) // IFA_LABEL
-    + attr_size(1) // IFA_PROTO
-    + attr_size(4) // IFA_FLAGS
-    + attr_size(4) // IFA_RT_PRIORITY
-    + attr_size(16); // IFA_CACHEINFO
+    + attr_size(4) * 3
+    + attr_size(IFNAMSIZ)
+    + attr_size(1)
+    + attr_size(4)
+    + attr_size(4)
+    + attr_size(16);
 
 /// An RTM_NEWADDR/DELADDR message in `nb` (Linux inet_fill_ifaddr):
 /// EMSGSIZE, nothing left behind, if it does not fit
@@ -1756,7 +1745,8 @@ pub fn fill_addr(
     let mut h = [0u8; IFADDRMSG_LEN];
     h[0] = AF_INET;
     h[1] = ifa.prefixlen;
-    h[2] = ifa_flags as u8; // ifa_flags holds the low byte
+    // struct ifaddrmsg.ifa_flags holds the low byte
+    h[2] = ifa_flags as u8;
     h[3] = ifa.scope;
     h[4..8].copy_from_slice(&dev.ifindex().to_ne_bytes());
     let m = nb.msg_put(ty, flags, seq, pid, &h)?;
@@ -1924,10 +1914,6 @@ fn deladdr(sk: &NlSock, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<Done, Kern
     ifaddr::inet_del_ifa(&r, net, &dev, &ifa, nl);
     Ok(Done::Ok)
 }
-
-// ============================================================================
-// Routes
-// ============================================================================
 
 /// struct rtmsg fields
 struct RtMsg {
@@ -2175,7 +2161,8 @@ fn route_nlmsg_size(e: &FibEntry) -> usize {
         e.nexthops.len()
     };
     if nh_count > 1 {
-        let per_hop = RTNH_LEN + attr_size(4); // rtnexthop + optional RTA_GATEWAY
+        // struct rtnexthop + optional RTA_GATEWAY
+        let per_hop = RTNH_LEN + attr_size(4);
         base.saturating_add(attr_size(nh_count.saturating_mul(per_hop)))
     } else {
         base
@@ -2526,10 +2513,6 @@ fn fill_rt(
     m.finish()
 }
 
-// ============================================================================
-// Nexthop objects (RTM_NEWNEXTHOP / DELNEXTHOP / GETNEXTHOP)
-// ============================================================================
-
 /// Dump filter for `RTM_GETNEXTHOP` (`NLM_F_DUMP`).
 #[derive(Clone, Copy, Default)]
 struct NhFilter {
@@ -2795,8 +2778,9 @@ fn nexthop_dump_kind(p: &[u8], family: u8, flags: &mut u16) -> DumpKind {
         }
         let a = Attrs::checked(&p[NHMSG_LEN..], &policy::NH_DUMP, STRICT, &ext)?;
         if a.has(NHA_MASTER) {
+            // No VRF masters: impossible family yields an empty dump
             return Ok(NhFilter {
-                family: 255, // no VRF masters -> empty dump
+                family: 255,
                 oif: 0,
                 groups_only: false,
             });

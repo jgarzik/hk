@@ -124,7 +124,6 @@ impl Default for Retire {
     }
 }
 
-/// Block `n`
 fn blk(ring: &PgRing, n: u32) -> &SharedRegion {
     ring.pg.block(n as usize)
 }

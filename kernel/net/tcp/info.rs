@@ -102,16 +102,20 @@ pub fn tcp_info(cb: &TcpCb, now: u64) -> Vec<u8> {
     b.u32((cb.live.ato.get() * 1000) as u32);
     b.u32(mss);
     b.u32(cb.dack.rcv_mss);
-    b.u32(cb.packets_out); // unacked
+    // tcpi_unacked, sacked, lost, retrans, fackets (no longer kept)
+    b.u32(cb.packets_out);
     b.u32(cb.sacked_out);
     b.u32(cb.lost_out);
     b.u32(cb.retrans_out);
-    b.u32(0); // fackets (no longer kept, as Linux)
-    b.ms_ago(now, cb.lsndtime); // last_data_sent
-    b.u32(0); // last_ack_sent
+    b.u32(0);
+    // tcpi_last_data_sent, last_ack_sent (0), last_data_recv,
+    // last_ack_recv
+    b.ms_ago(now, cb.lsndtime);
+    b.u32(0);
     b.ms_ago(now, st.last_data_recv);
     b.ms_ago(now, cb.rcv_tstamp);
-    b.u32(cb.path_mss + super::cb::HDRS); // pmtu
+    // tcpi_pmtu, rcv_ssthresh, rtt, rttvar
+    b.u32(cb.path_mss + super::cb::HDRS);
     b.u32(cb.rcv_ssthresh());
     let (srtt, var) = cb.rtt();
     b.u32(srtt);
@@ -123,43 +127,46 @@ pub fn tcp_info(cb: &TcpCb, now: u64) -> Vec<u8> {
     b.u32(cb.rcv_rtt.rtt_us >> 3);
     b.u32(cb.rcvq_space.space);
     b.u32(st.total_retrans);
+    // tcpi_pacing_rate, max_pacing_rate
     b.u64(cb.pacing_rate);
-    b.u64(u64::MAX); // max_pacing_rate
+    b.u64(u64::MAX);
     b.u64(st.bytes_acked);
     b.u64(st.bytes_received);
     b.u32(st.segs_out);
     b.u32(st.segs_in);
     b.u32(cb.unsent() as u32);
-    b.u32(cb.rtt_min.get()); // min_rtt (Linux tcp_min_rtt)
+    // tcpi_min_rtt (Linux tcp_min_rtt)
+    b.u32(cb.rtt_min.get());
     b.u32(st.data_segs_in);
     b.u32(st.data_segs_out);
-    b.u64(0); // delivery_rate
+    // tcpi_delivery_rate, busy_time, rwnd_limited, sndbuf_limited
+    b.u64(0);
     for _ in 0..3 {
-        b.u64(0); // busy_time, rwnd_limited, sndbuf_limited
+        b.u64(0);
     }
+    // tcpi_delivered, delivered_ce
     b.u32(cb.delivered);
-    b.u32(0); // delivered_ce
+    b.u32(0);
     b.u64(st.bytes_sent);
     b.u64(st.bytes_retrans);
     b.u32(cb.dsack_dups);
     b.u32(cb.reord_seen);
-    b.u32(0); // rcv_ooopack
+    // tcpi_rcv_ooopack
+    b.u32(0);
     b.u32(if synced { cb.snd_wnd } else { 0 });
     b.u32(if synced { cb.rcv_wnd() } else { 0 });
-    b.u32(0); // rehash
+    // tcpi_rehash, total_rto, total_rto_recoveries, total_rto_time
+    b.u32(0);
     b.u16(st.rto_count.min(u32::from(u16::MAX)) as u16);
-    b.u16(0); // total_rto_recoveries
-    b.u32(0); // total_rto_time
+    b.u16(0);
+    b.u32(0);
+    // tcpi_received_ce, AccECN counters, ecn bits
     for _ in 0..8 {
-        b.u32(0); // received_ce, AccECN counters, ecn bits
+        b.u32(0);
     }
     debug_assert_eq!(b.0.len(), INFO_LEN);
     b.0
 }
-
-// ============================================================================
-// /proc/net/tcp
-// ============================================================================
 
 /// Address as the raw network-order word (Linux prints __be32 with %08X)
 fn raw(a: crate::net::ipv4::Ipv4Addr) -> u32 {

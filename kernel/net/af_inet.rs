@@ -1,10 +1,9 @@
 //! AF_INET sockets (Linux net/ipv4/af_inet.c, ip_sockglue.c)
 //!
 //! `create` dispatches (type, protocol) to the transport (Linux inetsw:
-//! TCP and UDP today; raw and ping sockets in P5). `Inet` is the
-//! IPv4 part of a transport socket (Linux inet_sock): addresses, ports,
-//! IP-level options. IPv6 will add a sibling family reusing the TCP/UDP
-//! cores with its own address part.
+//! TCP, UDP, ping, and raw sockets). `Inet` is the IPv4 part of a transport
+//! socket (Linux inet_sock): addresses, ports, IP-level options. IPv6 will
+//! add a sibling family reusing the TCP/UDP cores with its own address part.
 //!
 //! ## Locking
 //!
@@ -544,10 +543,10 @@ pub fn options_get(
 /// Ports below this need CAP_NET_BIND_SERVICE (ip_unprivileged_port_start)
 const PROT_SOCK: u16 = 1024;
 
-/// bind() address/port checks shared by UDP and TCP (Linux
-/// __inet_bind): AF_UNSPEC only with INADDR_ANY; EADDRNOTAVAIL for an
-/// address that is not local (unless IP_FREEBIND or IP_TRANSPARENT); EACCES for a
-/// privileged port. Returns (address, port, address type).
+/// bind() address/port checks shared by UDP and TCP (Linux `__inet_bind`):
+/// AF_UNSPEC only with INADDR_ANY; EADDRNOTAVAIL for a non-local address
+/// (unless IP_FREEBIND or IP_TRANSPARENT); EACCES for a privileged port.
+/// Returns (address, port, address type).
 pub fn bind_check(
     sk: &Sock,
     inet: &Inet,
@@ -581,14 +580,9 @@ pub fn bind_check(
     Ok((addr, port, ty))
 }
 
-// ============================================================================
-// Extended errors (Linux ip_sockglue.c ip_icmp_error / ip_local_error /
-// ip_recv_error)
-// ============================================================================
-
-/// Queue an ICMP error for a socket with IP_RECVERR (Linux
-/// ip_icmp_error): the offending packet's destination and `port` become
-/// msg_name, `payload` (its transport payload as quoted) the data
+/// Queue an ICMP error for a socket with IP_RECVERR (Linux `ip_icmp_error`,
+/// ip_sockglue.c): the offending packet's destination and `port` become
+/// msg_name, `payload` (its transport payload as quoted) the data.
 pub fn ip_icmp_error(
     sk: &Sock,
     e: &crate::net::icmp::IcmpErr<'_>,

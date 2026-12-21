@@ -538,7 +538,8 @@ impl TcpCb {
             }
             self.net_stat(LINUX_MIB_PAWSESTABREJECTED);
             if !self.oow_limited(s, LINUX_MIB_TCPACKSKIPPEDPAWS) {
-                self.send_ack(out); // dupack
+                // Duplicate ACK
+                self.send_ack(out);
             }
             return;
         }
@@ -569,7 +570,8 @@ impl TcpCb {
                 {
                     out.tfo_disable = true;
                 }
-                self.challenge_ack(out); // RFC 5961 3.2
+                // RFC 5961 3.2
+                self.challenge_ack(out);
             } else if self.tfo {
                 // Linux tcp_check_req embryonic_reset for Fast Open:
                 // reqsk_fastopen_remove(reset), then tcp_reset
@@ -602,7 +604,8 @@ impl TcpCb {
                     self.reset_seg(r, out);
                 }
             } else {
-                self.syn_challenge(out); // RFC 5961 4.2
+                // RFC 5961 4.2
+                self.syn_challenge(out);
             }
             return;
         }

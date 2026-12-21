@@ -573,25 +573,17 @@ fn copy_process<FA: FrameAlloc<PhysAddr = u64>>(
     let current_tid = current_tid();
     clone_flags_ok(config, &me)?;
 
-    // Signals that came before this point are handled before the fork
-    // (ERESTARTNOINTR: it restarts after them); multiprocess ones sent
-    // from now on are delayed for the child
     let delay = crate::signal::fork_signals_begin(&me, config.flags & CLONE_THREAD != 0)?;
 
     let mut child_task = dup_task_struct(&me, config)?;
     let t = Arc::get_mut(&mut child_task).expect("copy_process: an unlisted task is unshared");
     let nproc = fork_creds(t, &me, config.flags)?;
     sched_fork(t, &me);
-    // CLONE_SYSVSEM shares the parent's undo list, made now if it has
-    // none (Linux copy_semundo's get_undo_list): SEM_UNDO from either
-    // side then lands in the one list
     if config.flags & CLONE_SYSVSEM != 0 {
         crate::ipc::sem::get_or_create_undo_list(&me)?;
     }
-    // Its files and fs context, installed once it is listed
     let child_files = crate::task::fdtable::fork_task_fd(config.flags & CLONE_FILES != 0)?;
     let child_fs = crate::fs::fsstruct::fork_fs(config.flags & CLONE_FS != 0)?;
-    // copy_sighand, copy_signal
     let (child_sig, child_signal) = crate::signal::fork_signal(
         &me,
         config.flags & CLONE_SIGHAND != 0,
@@ -601,14 +593,10 @@ fn copy_process<FA: FrameAlloc<PhysAddr = u64>>(
     )?;
     *t.sig.get_mut() = child_sig;
     copy_mm(t, &me, config.flags, frame_alloc)?;
-    // Its namespaces (a new mount namespace moves its fs context),
-    // installed once it is listed; its credentials' user namespace: a
-    // new one with CLONE_NEWUSER (Linux copy_creds -> create_user_ns)
     let child_ns = crate::ns::fork_nsproxy(config.flags, child_fs.as_ref().map(|f| f.as_fs()))?;
     if let Some(inner) = t.inner.get_mut() {
         inner.user_ns = Some(child_ns.user_ns.clone());
     }
-    // copy_io
     let child_io = if config.flags & CLONE_IO != 0 {
         Some(crate::task::fork_io(true)?)
     } else {
@@ -616,22 +604,13 @@ fn copy_process<FA: FrameAlloc<PhysAddr = u64>>(
     };
     copy_thread(t, config)?;
     let child_thread_pid = fork_pid(t, &child_ns, config)?;
-    // Its numbers go back if the fork fails (Linux bad_fork_free_pid)
     let new_pid = crate::task::pid::NewPid::new(&child_thread_pid);
     let child_tid = Tid::from(child_thread_pid.nr());
-    // A new process numbered 1 is its namespace's init (Linux
-    // copy_process: is_child_reaper)
     let child_init = config.flags & CLONE_THREAD == 0 && child_thread_pid.is_child_reaper();
     if child_init {
         child_signal.set_unkillable();
     }
 
-    // CLONE_PIDFD: the child's pidfd descriptor is reserved in the
-    // caller's table and its number stored before the child exists; the
-    // file is installed past the point of no return, so a failure
-    // releases the reservation and leaves no descriptor (Linux
-    // copy_process: pidfd_prepare and put_user, bad_fork_put_pidfd,
-    // fd_install at the end)
     let pidfd = if config.flags & CLONE_PIDFD != 0 {
         Some(clone_pidfd(
             child_thread_pid,
@@ -641,9 +620,6 @@ fn copy_process<FA: FrameAlloc<PhysAddr = u64>>(
     } else {
         None
     };
-    // Admitted into the target cgroup now (Linux cgroup_can_fork: a bad
-    // fd is EBADF, the pids limit is charged here, EAGAIN past it); an
-    // error below gives the charge back when `fork_cg` drops
     let into_cgroup = if config.flags & CLONE_INTO_CGROUP != 0 {
         Some(crate::task::cgroup_from_fd(config.cgroup_fd)?)
     } else {
@@ -652,194 +628,161 @@ fn copy_process<FA: FrameAlloc<PhysAddr = u64>>(
     let fork_cg = crate::cgroup::can_fork(into_cgroup)?;
 
     crate::signal::fork_cpu_watch(&child_task, &child_signal);
-    // Add to global task table
-    {
-        let mut table = TASKLIST.write();
-        // Not into a namespace whose init died meanwhile (Linux
-        // copy_process: PIDNS_ADDING under tasklist_lock, ENOMEM): its
-        // zap walks the list after disabling allocation, so it sees
-        // this child or this sees the namespace dying
-        if !crate::task::pid::ns_adding(child_task.pid_ns()) {
-            drop(table);
-            // The reservation goes with `pidfd` (put_unused_fd)
-            return Err(KernelError::OutOfMemory);
-        }
-        // A fatal signal ends the fork here: the caller dies, and its
-        // child must not slip out of the kill (Linux copy_process:
-        // fatal_signal_pending under siglock, EINTR)
-        if crate::signal::task_fatal_pending(&me) {
-            drop(table);
-            return Err(KernelError::Interrupted);
-        }
-        if child_init {
-            crate::task::pidns::attach_init(&mut table, &child_task);
-        }
-        // CLONE_PARENT/CLONE_THREAD: the caller's real parent and its
-        // exec id as they are now, under the write lock (Linux
-        // copy_process): a reparent since the snapshot above moved the
-        // caller to its reaper, never to a gone parent
-        if config.flags & (CLONE_PARENT | CLONE_THREAD) != 0 {
-            let cur = table
-                .view(&me)
-                .map(|v| (v.real_parent().map(task_ref), v.parent_exec_id));
-            if let Some((rp, eid)) = cur {
-                child_task.set_parent(rp.as_deref(), &mut table);
-                table.inner_mut_of(&child_task).parent_exec_id = eid;
-            }
-        } else if table.view(&me).is_some() {
-            // Else the caller (Linux copy_process: p->real_parent =
-            // current), listed
-            child_task.set_parent(Some(&*me), &mut table);
-        }
-        table.insert(child_task.clone());
-        new_pid.attached();
-        // Its handlers and group state, in the section that lists it
-        // (Linux copy_process: visible with its sighand and signal)
-        crate::signal::install_fork_signal(&mut table, &child_task, child_signal, delay);
-        // CLONE_PTRACE, or a fork event its tracer asked for: traced as
-        // the caller is now, with its options, by its tracer, and
-        // stopped before it first runs (Linux ptrace_init_task under
-        // tasklist_lock: never a tracer that has detached its tracees on
-        // its way out); syscall tracing and single-stepping are the
-        // caller's own (Linux: thread flags, not inherited)
-        if config.flags & (CLONE_PTRACE | CLONE_UNTRACED) == CLONE_PTRACE || trace != 0 {
-            use crate::task::ptrace::{PT_SEIZED, PT_SINGLESTEP, PT_SYSCALL_TRACE};
-            let cur = table
-                .view(&me)
-                .filter(|v| v.task.ptrace() != 0)
-                .and_then(|v| {
-                    Some((
-                        v.task.ptrace(),
-                        v.ptrace_options,
-                        task_ref(v.tracer()?),
-                        v.ptracer_cred.clone(),
-                    ))
-                });
-            let seized = if let Some((pt, opts, tr, tr_cred)) = cur
-                && let Some(mut c) = table.view_mut(&child_task)
-            {
-                let pt = pt & !(PT_SYSCALL_TRACE | PT_SINGLESTEP);
-                c.set_ptrace(pt);
-                c.ptrace_options = opts;
-                c.set_tracer(Some(&tr));
-                c.ptracer_cred = tr_cred;
-                Some(pt & PT_SEIZED != 0)
-            } else {
-                None
-            };
-            if let Some(seized) = seized {
-                crate::signal::stop::ptrace_init_child(&child_task, seized);
-            }
-        }
-        // A new thread joins a group stop in progress or in effect
-        // (Linux copy_process: task_join_group_stop under siglock)
-        if config.flags & CLONE_THREAD != 0 {
-            crate::signal::stop::join_group_stop(&me, &child_task);
-        }
-        // A new process joins its real parent's children (Linux: only
-        // group leaders are on children lists)
-        if config.flags & CLONE_THREAD == 0 {
-            table.link_child(&child_task);
-        }
-    }
+    list_forked_task(
+        &me,
+        &child_task,
+        config.flags,
+        trace,
+        child_init,
+        new_pid,
+        child_signal,
+        delay,
+    )?;
 
-    // Its fs context (CLONE_FS: the parent's, cwd changes affect both;
-    // else a copy)
     if let Some(fs) = child_fs {
         fs.install(&child_task);
     }
-
-    // Handle FD table (CLONE_FILES)
-    // If CLONE_FILES is set, child shares parent's FD table
-    // Otherwise, child gets an independent deep copy
     crate::task::fdtable::init_task_fd(&child_task, child_files);
-
-    // Its namespaces (CLONE_NEW* flags), built above
     crate::ns::init_task_ns(&child_task, child_ns);
-
-    // Its cgroup: the CLONE_INTO_CGROUP target, else the parent's,
-    // charged above (Linux cgroup_post_fork)
     if let Some(fc) = fork_cg {
         fc.post_fork(&child_task);
     }
-
-    // A thread cloned into a dying group dies too (its signal state was
-    // attached in the listing section)
     if config.flags & CLONE_THREAD != 0 {
         crate::signal::zap_new_thread(&me, &child_task);
     }
-
-    // Handle I/O context (CLONE_IO)
-    // If CLONE_IO is set, child shares parent's I/O context (ioprio changes affect both)
-    // Otherwise, child gets an independent copy with inherited ioprio value
-    // NOTE: Only run when explicitly requested or basic fork
     if let Some(io) = child_io {
         crate::task::set_task_io_context(&child_task, io);
     }
-
-    // Handle SysV semaphore undo list (CLONE_SYSVSEM)
-    // If CLONE_SYSVSEM is set, child shares parent's semaphore undo list
-    // Otherwise, child starts with no undo list (allocated on first SEM_UNDO operation)
     if config.flags & CLONE_SYSVSEM != 0 {
         crate::ipc::sem::clone_task_semundo(&me, &child_task, true);
     }
+    install_clone_tid_ptrs(&child_task, child_tid, config);
 
-    // Handle CLONE_CHILD_SETTID: write child TID to child's address space
-    // For threads (CLONE_VM set), parent and child share address space, so we can write now.
-    // For fork (CLONE_VM not set), store for clone_child_entry to write in child's context.
-    if config.flags & CLONE_CHILD_SETTID != 0 && config.child_tidptr != 0 {
-        if config.flags & CLONE_VM != 0 {
-            // Shared address space - write directly, the child's own
-            // number in its namespace (Linux schedule_tail writes it)
-
-            use crate::uaccess::put_user;
-            let own = crate::task::pid::nr_ns(child_tid, child_task.pid_ns()) as i32;
-            if put_user::<i32>(config.child_tidptr, own).is_err() {
-                printkln!("CLONE: CLONE_CHILD_SETTID write failed");
-            }
-        } else {
-            // Separate address space (fork) - store for clone_child_entry to write
-            crate::task::set_set_child_tid(&child_task, config.child_tidptr);
-        }
-    }
-
-    // Handle CLONE_CHILD_CLEARTID: store address to clear and wake on exit
-    // This enables pthread_join to work by waking when thread exits
-    if config.flags & CLONE_CHILD_CLEARTID != 0 && config.child_tidptr != 0 {
-        crate::task::set_clear_child_tid(&child_task, config.child_tidptr);
-    }
-
-    // Nothing fails from here: the pidfd goes in its descriptor (Linux
-    // copy_process: fd_install(pidfd, pidfile))
     if let Some((fd, file)) = pidfd {
         fd.install(file);
     }
-
-    // The child exists now: its charge is released with it; the parent
-    // forked within its limit (Linux clears PF_NPROC_EXCEEDED)
     nproc.keep();
-    {
-        if let Some(t) = TASKLIST.read().get(current_tid) {
-            t.task.clear_flag(crate::task::pf::NPROC_EXCEEDED);
-        }
+    if let Some(t) = TASKLIST.read().get(current_tid) {
+        t.task.clear_flag(crate::task::pf::NPROC_EXCEEDED);
     }
-
-    // An io thread: its function, PF_IO_WORKER, every signal but
-    // SIGKILL and SIGSTOP blocked (Linux copy_process with io_thread)
     if let Some(f) = config.io_thread.clone() {
-        child_task.io_thread.call_once(|| f);
-        child_task.set_flag(crate::task::pf::IO_WORKER);
-        let mut keep = crate::signal::SigSet::new();
-        keep.add(crate::signal::SIGKILL);
-        keep.add(crate::signal::SIGSTOP);
-        crate::signal::with_task_signal_state(&child_task, |s| {
-            s.blocked = crate::signal::SigSet::from_bits(!keep.bits());
-        });
-        let mut name = [0u8; 16];
-        io_thread_name(&mut name, current_tid);
-        child_task.task_lock().set_comm(name);
+        init_io_worker_task(&child_task, current_tid, f);
     }
     Ok((child_task, child_tid))
+}
+
+/// Publish `child_task` into `TASKLIST` under its write lock: checks namespace
+/// liveness and fatal pending signals, links parent/children, attaches signals
+/// and ptrace state, and joins any active group stop.
+#[expect(clippy::too_many_arguments)]
+fn list_forked_task(
+    me: &crate::task::Task,
+    child_task: &TaskRef,
+    flags: u64,
+    trace: u32,
+    child_init: bool,
+    new_pid: crate::task::pid::NewPid,
+    child_signal: crate::signal::ForkSignal,
+    delay: crate::signal::ForkDelay,
+) -> KernelResult<()> {
+    use crate::task::clone_flags::*;
+
+    let mut table = TASKLIST.write();
+    if !crate::task::pid::ns_adding(child_task.pid_ns()) {
+        return Err(KernelError::OutOfMemory);
+    }
+    if crate::signal::task_fatal_pending(me) {
+        return Err(KernelError::Interrupted);
+    }
+    if child_init {
+        crate::task::pidns::attach_init(&mut table, child_task);
+    }
+    if flags & (CLONE_PARENT | CLONE_THREAD) != 0 {
+        let cur = table
+            .view(me)
+            .map(|v| (v.real_parent().map(task_ref), v.parent_exec_id));
+        if let Some((rp, eid)) = cur {
+            child_task.set_parent(rp.as_deref(), &mut table);
+            table.inner_mut_of(child_task).parent_exec_id = eid;
+        }
+    } else if table.view(me).is_some() {
+        child_task.set_parent(Some(me), &mut table);
+    }
+    table.insert(child_task.clone());
+    new_pid.attached();
+    crate::signal::install_fork_signal(&mut table, child_task, child_signal, delay);
+
+    if flags & (CLONE_PTRACE | CLONE_UNTRACED) == CLONE_PTRACE || trace != 0 {
+        use crate::task::ptrace::{PT_SEIZED, PT_SINGLESTEP, PT_SYSCALL_TRACE};
+        let cur = table
+            .view(me)
+            .filter(|v| v.task.ptrace() != 0)
+            .and_then(|v| {
+                Some((
+                    v.task.ptrace(),
+                    v.ptrace_options,
+                    task_ref(v.tracer()?),
+                    v.ptracer_cred.clone(),
+                ))
+            });
+        let seized = if let Some((pt, opts, tr, tr_cred)) = cur
+            && let Some(mut c) = table.view_mut(child_task)
+        {
+            let pt = pt & !(PT_SYSCALL_TRACE | PT_SINGLESTEP);
+            c.set_ptrace(pt);
+            c.ptrace_options = opts;
+            c.set_tracer(Some(&tr));
+            c.ptracer_cred = tr_cred;
+            Some(pt & PT_SEIZED != 0)
+        } else {
+            None
+        };
+        if let Some(seized) = seized {
+            crate::signal::stop::ptrace_init_child(child_task, seized);
+        }
+    }
+    if flags & CLONE_THREAD != 0 {
+        crate::signal::stop::join_group_stop(me, child_task);
+    } else {
+        table.link_child(child_task);
+    }
+    Ok(())
+}
+
+/// Apply `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID` to `child_task`.
+fn install_clone_tid_ptrs(child_task: &TaskRef, child_tid: Tid, config: &CloneConfig) {
+    use crate::task::clone_flags::*;
+    if config.child_tidptr == 0 {
+        return;
+    }
+    if config.flags & CLONE_CHILD_SETTID != 0 {
+        if config.flags & CLONE_VM != 0 {
+            let own = crate::task::pid::nr_ns(child_tid, child_task.pid_ns()) as i32;
+            if crate::uaccess::put_user::<i32>(config.child_tidptr, own).is_err() {
+                printkln!("CLONE: CLONE_CHILD_SETTID write failed");
+            }
+        } else {
+            crate::task::set_set_child_tid(child_task, config.child_tidptr);
+        }
+    }
+    if config.flags & CLONE_CHILD_CLEARTID != 0 {
+        crate::task::set_clear_child_tid(child_task, config.child_tidptr);
+    }
+}
+
+/// Configure a `PF_IO_WORKER` child thread (blocked signals + comm name).
+fn init_io_worker_task(child_task: &TaskRef, current_tid: Tid, func: crate::task::IoThreadFn) {
+    child_task.io_thread.call_once(|| func);
+    child_task.set_flag(crate::task::pf::IO_WORKER);
+    let mut keep = crate::signal::SigSet::new();
+    keep.add(crate::signal::SIGKILL);
+    keep.add(crate::signal::SIGSTOP);
+    crate::signal::with_task_signal_state(child_task, |s| {
+        s.blocked = crate::signal::SigSet::from_bits(!keep.bits());
+    });
+    let mut name = [0u8; 16];
+    io_thread_name(&mut name, current_tid);
+    child_task.task_lock().set_comm(name);
 }
 
 /// CLONE_PIDFD: a close-on-exec descriptor reserved in the caller's

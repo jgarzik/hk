@@ -104,19 +104,21 @@ impl<'a> SkBuffEnv<'a> {
         let put = |b: &mut [u8], off: usize, v: u32| {
             b[off..off + 4].copy_from_slice(&v.to_ne_bytes());
         };
-        put(&mut b, 0, c.data.len() as u32); // len
-        put(&mut b, 4, u32::from(c.pkt_type)); // pkt_type
-        put(&mut b, 8, c.mark); // mark
-        put(&mut b, 12, c.queue_mapping); // queue_mapping
-        // Linux __sk_buff.protocol is network-byte-order __be16 zero-extended to u32.
-        put(&mut b, 16, u32::from(c.protocol.to_be())); // protocol
+        // Populate `struct __sk_buff` fields at Linux UAPI offsets.
+        put(&mut b, 0, c.data.len() as u32);
+        put(&mut b, 4, u32::from(c.pkt_type));
+        put(&mut b, 8, c.mark);
+        put(&mut b, 12, c.queue_mapping);
+        // Linux __sk_buff.protocol is network-byte-order __be16 zero-extended
+        // to u32.
+        put(&mut b, 16, u32::from(c.protocol.to_be()));
         // 20..32: vlan_present, vlan_tci, vlan_proto (0)
-        put(&mut b, 32, c.priority); // priority
-        put(&mut b, 36, c.ingress_ifindex); // ingress_ifindex
-        put(&mut b, 40, c.ifindex); // ifindex
+        put(&mut b, 32, c.priority);
+        put(&mut b, 36, c.ingress_ifindex);
+        put(&mut b, 40, c.ifindex);
         // 44..48: tc_index (0)
         // 48..68: cb[5] (writable scratch, zeroed at entry)
-        put(&mut b, 68, c.hash); // hash
+        put(&mut b, 68, c.hash);
         // 84..88: napi_id (0), 164..168: gso_segs (0), 176..180: gso_size (0)
         Self {
             buf: b,
@@ -131,7 +133,8 @@ impl interp::Env for SkBuffEnv<'_> {
         &self.buf
     }
 
-    /// Only `__sk_buff.cb[0..5]` (offsets 48..68) is writable for `SOCKET_FILTER`.
+    /// Only `__sk_buff.cb[0..5]` (offsets 48..68) is writable for
+    /// `SOCKET_FILTER`.
     fn ctx_write(&mut self, off: usize, src: &[u8]) -> bool {
         if off < 48 || off.checked_add(src.len()).is_none_or(|end| end > 68) {
             return false;
@@ -186,7 +189,8 @@ impl Filter {
         })
     }
 
-    /// Wrap a verified `BPF_PROG_TYPE_SOCKET_FILTER` eBPF program (`SO_ATTACH_BPF`).
+    /// Wrap a verified `BPF_PROG_TYPE_SOCKET_FILTER` eBPF program
+    /// (`SO_ATTACH_BPF`).
     pub fn from_ebpf(prog: Arc<BpfProg>) -> Self {
         Self {
             inner: FilterProg::Ebpf(prog),
@@ -307,7 +311,8 @@ mod tests {
     fn validation() {
         let bad = |v: Vec<Insn>| Filter::new(v).is_err();
         assert!(bad(alloc::vec![]));
-        assert!(bad(alloc::vec![stmt(LD | IMM, 1)])); // no RET
+        // Missing RET
+        assert!(bad(alloc::vec![stmt(LD | IMM, 1)]));
         assert!(bad(alloc::vec![stmt(0xffff, 0), stmt(RET | K, 0)]));
         assert!(bad(alloc::vec![stmt(ALU | DIV | K, 0), stmt(RET | K, 0)]));
         assert!(bad(alloc::vec![stmt(ALU | LSH | K, 32), stmt(RET | K, 0)]));

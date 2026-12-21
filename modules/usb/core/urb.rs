@@ -8,7 +8,7 @@ use alloc::sync::Arc;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 
-use hk_mod::dma::DmaCoherent;
+use hk_mod::dma::DmaBox;
 use hk_mod::err::ModResult;
 use hk_mod::sync::{IrqSpinlock, might_sleep};
 use hk_mod::try_arc;
@@ -129,7 +129,7 @@ pub struct Urb {
     slot_id: u8,
     pipe: Pipe,
     setup: Option<SetupPacket>,
-    buf: Option<DmaCoherent>,
+    buf: Option<DmaBox>,
     complete: UrbComplete,
     /// Lock class 5: leaf taken under `Xhci.lock` / `GivebackBh::list`.
     st: IrqSpinlock<UrbState>,
@@ -183,7 +183,7 @@ impl Urb {
     }
 
     pub fn capacity(&self) -> usize {
-        self.buf.as_ref().map_or(0, DmaCoherent::size)
+        self.buf.as_ref().map_or(0, |b| b.size())
     }
 
     pub fn dma_addr(&self) -> u64 {
@@ -282,15 +282,6 @@ impl Urb {
             _pad: [0; 4],
             dma_addr: self.dma_addr(),
             len,
-        }
-    }
-}
-
-impl Drop for Urb {
-    fn drop(&mut self) {
-        if let Some(b) = self.buf.take() {
-            // SAFETY: last reference; not queued on HCD.
-            unsafe { b.free() };
         }
     }
 }

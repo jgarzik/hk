@@ -310,8 +310,8 @@ impl ProtoOps for PingSock {
 
     fn getname(&self, peer: bool) -> Result<Vec<u8>, KernelError> {
         if peer {
-            // Load `connected` (Acquire) BEFORE `inet.get()` so peer address
-            // fields stored before `connected.store(true, Release)` are visible.
+            // Load `connected` (Acquire) before `inet.get()` so peer address
+            // fields written before `connected.store(true, Release)` show.
             if !self.connected.load(Ordering::Acquire) {
                 return Err(KernelError::NotConnected);
             }
@@ -446,11 +446,7 @@ impl ProtoOps for PingSock {
     }
 }
 
-// ============================================================================
-// Identifier table (per namespace)
-// ============================================================================
-
-/// Chains of the identifier table (Linux PING_HTABLE_SIZE)
+/// Chains of the global identifier table (Linux PING_HTABLE_SIZE)
 const PING_HTABLE_SIZE: usize = 64;
 
 crate::hadapter!(PingNode, PingSock, node);

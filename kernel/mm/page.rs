@@ -522,17 +522,71 @@ impl PageGuard {
 
     /// Try to lock the page at `phys` without sleeping (Linux `folio_trylock`).
     pub fn try_lock(phys: PhysAddr) -> Option<Self> {
-        trylock_page(phys).then_some(Self {
+        trylock_page(phys).then(|| Self {
             phys,
             armed: true,
             _not_send: core::marker::PhantomData,
         })
     }
 
+    /// Wrap a page frame whose `PG_locked` bit the caller has already acquired.
+    ///
+    /// # Safety
+    /// The caller must hold `PG_locked` on `phys` (a valid RAM frame) and
+    /// transfer exclusive ownership of that lock to this guard.
+    #[inline]
+    pub unsafe fn from_locked(phys: PhysAddr) -> Self {
+        Self {
+            phys,
+            armed: true,
+            _not_send: core::marker::PhantomData,
+        }
+    }
+
     /// Physical address of the locked page frame.
     #[inline]
     pub fn phys(&self) -> PhysAddr {
         self.phys
+    }
+
+    /// Physical address of the locked page frame as a raw `u64`.
+    #[inline]
+    pub fn phys_u64(&self) -> u64 {
+        self.phys.as_u64()
+    }
+
+    /// Zero `[off, off + len)` of this locked page using volatile stores
+    /// (safe even while user mappings may read the page; Linux
+    /// `folio_zero_range`). Panics if the range exceeds `PAGE_SIZE`.
+    #[inline]
+    pub fn zero_range(&self, off: usize, len: usize) {
+        assert!(
+            off.checked_add(len)
+                .is_some_and(|end| end <= 1 << PAGE_SHIFT),
+            "PageGuard::zero_range out of bounds: off={off} len={len}"
+        );
+        if len == 0 {
+            return;
+        }
+        // SAFETY: `self` proves `PG_locked` is held on a live RAM frame and
+        // `[off, off + len)` was bounds-checked against `PAGE_SIZE`.
+        unsafe { zero_frame_racy(self.phys, off, len) };
+    }
+
+    /// Zero this entire locked page (`[0, PAGE_SIZE)`).
+    #[inline]
+    pub fn zero_all(&self) {
+        self.zero_range(0, 1 << PAGE_SHIFT);
+    }
+
+    /// Zero `[from, PAGE_SIZE)` of this locked page.
+    #[inline]
+    pub fn zero_from(&self, from: usize) {
+        assert!(
+            from <= 1 << PAGE_SHIFT,
+            "PageGuard::zero_from out of bounds: from={from}"
+        );
+        self.zero_range(from, (1 << PAGE_SHIFT) - from);
     }
 
     /// Transfer ownership of `PG_locked` (e.g., to a caller expecting a locked

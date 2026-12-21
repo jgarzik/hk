@@ -564,8 +564,8 @@ fn lookup1<'a>(net: &NetNamespace, k: &Key, g: &'a RcuReadGuard) -> Option<&'a U
 }
 
 /// Socket for a unicast datagram or an ICMP error (Linux
-/// __udp4_lib_lookup): connected to its source, or bound to `daddr`, else bound to
-/// INADDR_ANY, else the port slot fallback
+/// __udp4_lib_lookup): connected to its source, or bound to `daddr`,
+/// else bound to INADDR_ANY, else the port slot fallback
 pub(super) fn lookup(net: &NetNamespace, k: &Key) -> Option<Arc<UdpSock>> {
     let g = crate::sync::rcu::read_lock();
     let s2 = hslot2(portaddr_hash(net, k.daddr, k.dport));

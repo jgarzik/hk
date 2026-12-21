@@ -21,8 +21,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI64, Ordering};
 
-use crate::sync::IrqSpinlock;
-use crate::sync::{IrqFlags, local_irq_restore, local_irq_save};
+use crate::sync::{IrqSpinlock, local_irq_guard};
 use crate::util::error::KernelError;
 
 /// One CPU's part, alone on its cache line
@@ -33,24 +32,6 @@ struct Part(AtomicI64);
 impl Clone for Part {
     fn clone(&self) -> Self {
         Self(AtomicI64::new(self.0.load(Ordering::Relaxed)))
-    }
-}
-
-/// Interrupts off on this CPU until dropped (Linux local_irq_save /
-/// local_irq_restore around a part's read-check-add)
-struct IrqOff(Option<IrqFlags>);
-
-impl IrqOff {
-    fn new() -> Self {
-        Self(Some(local_irq_save()))
-    }
-}
-
-impl Drop for IrqOff {
-    fn drop(&mut self) {
-        if let Some(f) = self.0.take() {
-            local_irq_restore(f);
-        }
     }
 }
 
@@ -86,7 +67,7 @@ impl PercpuCounter {
 
     /// Add `amount` (Linux percpu_counter_add_batch)
     pub fn add(&self, amount: i64) {
-        let _irq = IrqOff::new();
+        let _irq = local_irq_guard();
         if let Some(p) = self.part() {
             use crate::cpu::LocalWord;
             // SAFETY: this CPU's own part (own_slot), interrupts off
@@ -122,7 +103,7 @@ impl PercpuCounter {
             return true;
         }
         let unknown = self.batch * self.parts.len() as i64;
-        let _irq = IrqOff::new();
+        let _irq = local_irq_guard();
         let part = self.part();
         // Clearly inside: the calling CPU's part, no lock
         if let Some(p) = part {
