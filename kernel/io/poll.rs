@@ -264,7 +264,7 @@ impl PollContext {
 impl Drop for PollContext {
     fn drop(&mut self) {
         for (wq, entry) in self.entries.drain(..) {
-            // Safety: the wait queues belong to files in `self.files` or
+            // SAFETY: the wait queues belong to files in `self.files` or
             // objects in `self.owners`, still alive (dropped after this
             // loop)
             unsafe { (*wq).remove_wait_queue(entry.as_ref()) };

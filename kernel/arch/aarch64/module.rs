@@ -399,8 +399,9 @@ mod tests {
         let mut code = [0u8; 64];
         let mut plt_buf = [0u8; 64];
         let mut got_buf = [0u8; 32];
-        // SAFETY: `plt_buf` holds 4 PLT entries and `got_buf` holds 4 GOT entries.
+        // SAFETY: `plt_buf` holds 4 PLT entries.
         let mut plt = unsafe { ModulePlt::new(plt_buf.as_mut_ptr(), 4) };
+        // SAFETY: `got_buf` holds 4 GOT entries.
         let mut got = unsafe { ModulePlt::new(got_buf.as_mut_ptr(), 4) };
 
         // ADRP x0, #0 (0x90000000) targeting +2 pages

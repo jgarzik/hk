@@ -983,6 +983,7 @@ pub mod tests {
     impl SlabPages for HostPages {
         fn alloc(&self, order: u32) -> Option<usize> {
             let l = Layout::from_size_align(4096 << order, 4096 << order).unwrap();
+            // SAFETY: non-zero power-of-two layout for host test slab page.
             let p = unsafe { std::alloc::alloc(l) } as usize;
             let pg: &'static Page = Box::leak(Box::new(Page::new()));
             self.pages.lock().unwrap().insert(p, pg);
@@ -993,6 +994,7 @@ pub mod tests {
             let l = Layout::from_size_align(4096 << order, 4096 << order).unwrap();
             self.pages.lock().unwrap().remove(&base).unwrap();
             self.live.fetch_sub(1, Ordering::Relaxed);
+            // SAFETY: `base` was allocated with identical layout `l` in `alloc`.
             unsafe { std::alloc::dealloc(base as *mut u8, l) };
         }
         fn page(&self, base: usize) -> &Page {
@@ -1131,6 +1133,7 @@ pub mod tests {
         let mut v: Vec<usize> = (0..1000).map(|_| c.alloc() as usize).collect();
         for &o in &v {
             assert!(o != 0 && o % 32 == 0);
+            // SAFETY: `o` is a freshly allocated 96-byte object from `c`.
             unsafe { core::ptr::write_bytes(o as *mut u8, 0xab, 96) };
         }
         let mut s = v.clone();

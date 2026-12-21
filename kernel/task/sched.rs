@@ -564,6 +564,7 @@ mod tests {
     fn highest_first_fifo_within() {
         let (a, b, c, d) = (n(1), n(2), n(3), n(4));
         let mut q: PrioQueue<NA> = PrioQueue::new();
+        // SAFETY: `a..=d` live on this stack frame and are popped before drop.
         unsafe {
             q.push(&a, 10);
             q.push(&b, 200);
@@ -571,8 +572,11 @@ mod tests {
             q.push(&d, 0);
             q.remove(&c, 10);
         }
-        let got: alloc::vec::Vec<u32> =
-            core::iter::from_fn(|| q.pop().map(|p| unsafe { (*p).v })).collect();
+        let got: alloc::vec::Vec<u32> = core::iter::from_fn(|| {
+            // SAFETY: popped item points to a live stack node `a..=d`.
+            q.pop().map(|p| unsafe { (*p).v })
+        })
+        .collect();
         assert_eq!(got, [2, 1, 4]);
         assert!(q.is_empty());
     }
