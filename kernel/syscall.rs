@@ -1093,7 +1093,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         .ret() as u64,
         Sys::SchedGetaffinity => crate::task::syscall::sys_sched_getaffinity(
             i64::from(a[0] as i32),
-            a[1],
+            u64::from(a[1] as u32),
             UserPtr::new(a[2]),
         )
         .ret() as u64,
@@ -1117,7 +1117,7 @@ pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
         .ret() as u64,
         Sys::SchedSetaffinity => crate::task::syscall::sys_sched_setaffinity(
             i64::from(a[0] as i32),
-            a[1],
+            u64::from(a[1] as u32),
             UserPtr::new(a[2]),
         )
         .ret() as u64,

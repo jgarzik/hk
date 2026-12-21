@@ -214,7 +214,7 @@ impl FileOps for ProcfsFileOps {
         let kind = with_data(&inode, |d| -> Result<_, KernelError> {
             Ok(match d {
                 ProcfsInodeData::Directory { children } => Dir::Static(children.clone()),
-                ProcfsInodeData::PidDirectory { pid } => Dir::Pid(pid.clone()),
+                ProcfsInodeData::PidDirectory { pid, .. } => Dir::Pid(pid.clone()),
                 ProcfsInodeData::PidNsDirectory { pid } => Dir::Ns(pid.clone()),
                 ProcfsInodeData::PidFdDirectory { pid } => Dir::Fd(pid.clone()),
                 ProcfsInodeData::PidTaskDirectory { pid } => Dir::Task(pid.clone()),

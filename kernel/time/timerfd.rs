@@ -219,6 +219,15 @@ impl Timerfd {
             }
             let link_cancel = Self::setup_cancel_locked(&mut inner, flags);
 
+            // Advance an already-expired periodic timer past `now` before
+            // snapshotting `old_value` (Linux fs/timerfd.c:528-536).
+            if inner.expired && inner.interval_ns != 0 {
+                let now = inner.clock.now();
+                let (_, next) =
+                    crate::time::timer::forward(inner.expires_ns, inner.interval_ns, now);
+                inner.expires_ns = next.unwrap_or(0);
+            }
+
             // Save old value
             let old_value = self.get_current_value_locked(&inner);
 

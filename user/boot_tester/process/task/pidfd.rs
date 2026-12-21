@@ -308,6 +308,7 @@ fn test_pidfd_send_signal() {
 }
 
 /// pidfd_send_signal also accepts a /proc/<pid> directory fd (Linux tgid_pidfd_to_pid)
+/// and rejects /proc/<pid>/task/<tid> with EBADF (-9).
 fn test_pidfd_send_signal_proc() {
     let fd = sys_open(
         c"/proc/self",
@@ -320,7 +321,22 @@ fn test_pidfd_send_signal_proc() {
     }
     let ret = sys_pidfd_send_signal(fd as i32, 0, None, 0);
     sys_close(fd as u64);
-    verdict(b"PIDFD_SIGNAL_PROC", ret == 0, ret);
+    if ret != 0 {
+        fail_num(b"PIDFD_SIGNAL_PROC:FAIL: /proc/self ret=", ret);
+        return;
+    }
+    let tid_path: Path = Path::new().with(b"/proc/self/task/").with(sys_getpid());
+    let tfd = sys_open(&tid_path, hk_syscall::O_RDONLY | hk_syscall::O_DIRECTORY, 0);
+    if tfd < 0 {
+        fail_num(
+            b"PIDFD_SIGNAL_PROC:FAIL: open /proc/self/task/tid returned ",
+            tfd,
+        );
+        return;
+    }
+    let tret = sys_pidfd_send_signal(tfd as i32, 0, None, 0);
+    sys_close(tfd as u64);
+    verdict(b"PIDFD_SIGNAL_PROC", tret == -9, tret);
 }
 
 /// Test pidfd poll returns POLLIN when process exits

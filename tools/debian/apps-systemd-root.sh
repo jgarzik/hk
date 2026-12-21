@@ -65,7 +65,7 @@ if [ ! -f "$KEYRING" ]; then
     echo "debian-apps-systemd-root: missing $KEYRING (install debian-archive-keyring)" >&2
     exit 1
 fi
-if [ "$ARCH" != "$(uname -m)" ] && [ ! -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] && [ ! -e /proc/sys/fs/binfmt_misc/qemu-x86_64 ]; then
+if [ "$ARCH" != "$(uname -m)" ] && [ ! -e "/proc/sys/fs/binfmt_misc/qemu-$ARCH" ]; then
     echo "debian-apps-systemd-root: foreign arch $ARCH requires qemu-user-binfmt" >&2
     exit 1
 fi
@@ -180,7 +180,9 @@ fi
 
 ln -sfn "$CACHED_CPIO" "$OUT_CPIO"
 cache_used "$CACHED_CPIO"
-stat -c '%s' "$CACHED_CPIO" > "$TOP/target/debian/debian-apps-systemd-$ARCH.size"
-printf '%s\n' "$HASH" > "$TOP/target/debian/debian-apps-systemd-$ARCH.hash"
+stat -c '%s' "$CACHED_CPIO" > "$TOP/target/debian/debian-apps-systemd-$ARCH.size.$$"
+mv -f "$TOP/target/debian/debian-apps-systemd-$ARCH.size.$$" "$TOP/target/debian/debian-apps-systemd-$ARCH.size"
+printf '%s\n' "$HASH" > "$TOP/target/debian/debian-apps-systemd-$ARCH.hash.$$"
+mv -f "$TOP/target/debian/debian-apps-systemd-$ARCH.hash.$$" "$TOP/target/debian/debian-apps-systemd-$ARCH.hash"
 SIZE_MB=$(( ($(stat -c '%s' "$CACHED_CPIO") + 1048575) / 1048576 ))
 echo "debian-apps-systemd-root: $OUT_CPIO -> ${SIZE_MB} MiB (hash $HASH)"

@@ -14,8 +14,8 @@
 set -euo pipefail
 
 TOP=$(cd "$(dirname "$0")/../.." && pwd)
-ARCH=$1
-shift
+ARCH=${1:-x86_64}
+shift || true
 
 case "$ARCH" in
     x86_64|amd64)   ARCH=x86_64;  DEFAULT_TIMEOUT=900 ;;
@@ -41,6 +41,16 @@ for k in $LANES; do
 done
 
 declare -A pid
+cleanup_lanes() {
+    for p in "${pid[@]:-}"; do
+        [ -n "$p" ] && kill "$p" 2>/dev/null || true
+    done
+    for p in "${pid[@]:-}"; do
+        [ -n "$p" ] && wait "$p" 2>/dev/null || true
+    done
+}
+trap 'cleanup_lanes; exit 130' INT TERM
+
 for k in $LANES; do
     "$TOP/tools/debian/boot.sh" --kernel "$k" --arch "$ARCH" \
         --mode apps-systemd --fsck-after \

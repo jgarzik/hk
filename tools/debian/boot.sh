@@ -346,9 +346,9 @@ DISK_INIT
                 if [ ! -f "$BINFMT_CACHE" ]; then
                     HOST_BINFMT="/lib/modules/$KVER/kernel/fs/binfmt_misc.ko"
                     if $NATIVE && [ -f "${HOST_BINFMT}.zst" ] && command -v zstd >/dev/null 2>&1; then
-                        zstd -dcq "${HOST_BINFMT}.zst" > "$BINFMT_CACHE.tmp" && mv "$BINFMT_CACHE.tmp" "$BINFMT_CACHE"
+                        zstd -dcq "${HOST_BINFMT}.zst" > "$BINFMT_CACHE.tmp" && mv "$BINFMT_CACHE.tmp" "$BINFMT_CACHE" || rm -f "$BINFMT_CACHE.tmp"
                     elif $NATIVE && [ -f "$HOST_BINFMT" ]; then
-                        cp "$HOST_BINFMT" "$BINFMT_CACHE.tmp" && mv "$BINFMT_CACHE.tmp" "$BINFMT_CACHE"
+                        cp "$HOST_BINFMT" "$BINFMT_CACHE.tmp" && mv "$BINFMT_CACHE.tmp" "$BINFMT_CACHE" || rm -f "$BINFMT_CACHE.tmp"
                     else
                         MOD_TMP="$WORK/linux-mods-binfmt"
                         mkdir -p "$MOD_TMP"
@@ -364,8 +364,7 @@ DISK_INIT
                                 *.zst) zstd -dcq "$FOUND_BF" > "$BINFMT_CACHE.tmp" ;;
                                 *.xz)  xz -dc "$FOUND_BF" > "$BINFMT_CACHE.tmp" ;;
                                 *)     cp "$FOUND_BF" "$BINFMT_CACHE.tmp" ;;
-                            esac
-                            mv "$BINFMT_CACHE.tmp" "$BINFMT_CACHE"
+                            esac && mv "$BINFMT_CACHE.tmp" "$BINFMT_CACHE" || rm -f "$BINFMT_CACHE.tmp"
                         fi
                     fi
                 fi
@@ -592,7 +591,7 @@ if [ "$KERNEL_KIND" = linux ]; then
     if [ "$STRACE" = 1 ]; then
         rm -f "$STRACE_LOG"
         CMDLINE="$CMDLINE hk.strace=1"
-        if [ "$IS_SYSTEMD" = 1 ]; then
+        if [ "$MODE" = systemd ]; then
             CMDLINE="$CMDLINE init=/usr/local/sbin/hk-init-strace"
         fi
         QEMU_ARGS+=(

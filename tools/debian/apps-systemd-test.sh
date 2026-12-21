@@ -118,17 +118,26 @@ check_redis() {
     redis-cli rpush hk:list a b c >/dev/null || return 1
     [ "$(redis-cli llen hk:list)" = "3" ] || return 1
 
-    # BGSAVE exercises fork() + COW + fsync() on ext4 under systemd hardening
-    local before after tries=0
-    before=$(redis-cli lastsave)
+    # BGSAVE exercises fork() + COW + fsync() on ext4 under systemd hardening.
+    # Poll INFO persistence (checking redis-cli exit status) so neither a crash
+    # nor same-second LASTSAVE completion can false-pass or flake.
+    local info tries=0 done=0
     redis-cli bgsave >/dev/null || return 1
     while [ $tries -lt 40 ]; do
-        after=$(redis-cli lastsave)
-        [ "$after" != "$before" ] && break
+        info=$(redis-cli info persistence 2>/dev/null | tr -d '\r') || return 1
+        if printf '%s\n' "$info" | grep -qx 'rdb_bgsave_in_progress:0'; then
+            printf '%s\n' "$info" | grep -qx 'rdb_last_bgsave_status:ok' || {
+                echo "BGSAVE failed: $(printf '%s\n' "$info" | grep rdb_last_bgsave_status)"
+                return 1
+            }
+            done=1
+            break
+        fi
         sleep 0.25 2>/dev/null || sleep 1
         tries=$((tries + 1))
     done
-    [ "$after" != "$before" ] || { echo "BGSAVE did not complete"; return 1; }
+    [ "$done" = 1 ] || { echo "BGSAVE did not complete"; return 1; }
+    [ "$(redis-cli ping)" = "PONG" ] || return 1
 }
 
 check_ssh() {
@@ -147,7 +156,7 @@ check_ssh() {
     echo "$pty_out" | grep -q '/dev/pts/' || { echo "no pty: $pty_out"; return 1; }
     echo "$pty_out" | grep -q 'PTY_OK' || { echo "missing PTY_OK: $pty_out"; return 1; }
 
-    dd if=/dev/urandom of=/tmp/scp_src.bin bs=4096 count=16 status=none
+    dd if=/dev/urandom of=/tmp/scp_src.bin bs=4096 count=16 status=none || return 1
     chmod 0644 /tmp/scp_src.bin
     su - debuser -c "scp $opts /tmp/scp_src.bin debuser@127.0.0.1:/tmp/scp_dst.bin" || return 1
     cmp -s /tmp/scp_src.bin /tmp/scp_dst.bin || { echo "scp mismatch"; return 1; }

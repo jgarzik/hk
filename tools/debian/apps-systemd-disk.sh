@@ -159,6 +159,7 @@ fi
 
 ln -sfn "$CACHED_IMG" "$OUT_IMG"
 cache_used "$CACHED_IMG"
-printf '%s\n' "$HASH" > "$TOP/target/debian/debian-apps-systemd-disk-$ARCH.hash"
+printf '%s\n' "$HASH" > "$TOP/target/debian/debian-apps-systemd-disk-$ARCH.hash.$$"
+mv -f "$TOP/target/debian/debian-apps-systemd-disk-$ARCH.hash.$$" "$TOP/target/debian/debian-apps-systemd-disk-$ARCH.hash"
 SIZE_MB=$(( ($(stat -c '%s' "$CACHED_IMG") + 1048575) / 1048576 ))
 echo "debian-apps-systemd-disk: $OUT_IMG -> ${SIZE_MB} MiB (hash $HASH)"
