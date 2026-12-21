@@ -599,12 +599,18 @@ impl Folio {
     /// `FRAME_ALLOCATOR` reference on a live, writable user/page-cache frame.
     ///
     /// # Safety
-    /// - `phys` must be a valid RAM frame (`phys_to_page(phys).is_some()`)
-    ///   dedicated to user or page-cache data (never kernel slab/page tables).
+    /// - `phys` must be a page-aligned valid RAM frame
+    ///   (`phys_to_page(phys).is_some()`) dedicated to user or page-cache data
+    ///   (never kernel slab/page tables).
     /// - The caller transfers one owned reference count that `Drop` will
     ///   release via `FRAME_ALLOCATOR.decref`.
     #[inline]
     pub unsafe fn from_raw(phys: PhysAddr) -> Self {
+        debug_assert_eq!(
+            phys.as_u64() & (crate::mm::PAGE_SIZE - 1),
+            0,
+            "Folio::from_raw: unaligned phys"
+        );
         debug_assert!(
             phys_to_page(phys).is_some(),
             "Folio::from_raw: invalid phys"
@@ -710,11 +716,16 @@ impl<'a> FolioLock<'a> {
     /// page-cache frame (e.g., an isolated page under reclaim).
     ///
     /// # Safety
-    /// The guarded frame must be a live, pinned user/page-cache RAM frame
-    /// meant to be written (never slab, page-table, or unmapped memory) for
-    /// the entire lifetime `'a`.
+    /// The guarded frame must be a page-aligned, live, pinned user/page-cache
+    /// RAM frame meant to be written (never slab, page-table, or unmapped
+    /// memory) for the entire lifetime `'a`.
     #[inline]
     pub unsafe fn from_locked_guard(guard: PageGuard) -> Self {
+        debug_assert_eq!(
+            guard.phys_u64() & (crate::mm::PAGE_SIZE - 1),
+            0,
+            "FolioLock::from_locked_guard: unaligned phys"
+        );
         Self {
             guard,
             _folio: core::marker::PhantomData,

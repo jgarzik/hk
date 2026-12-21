@@ -2128,7 +2128,7 @@ pub fn active_file_referenced(phys: u64) -> bool {
 /// strips private buffer heads via `filemap_release_folio`, and freezes/frees
 /// the page atomically under `i_pages.lock()`.
 pub fn reclaim_file_page(phys: u64, io: bool) -> FileReclaim {
-    // Declare `inode` and `umount` before `guard` so Rust always unlocks
+    // Declare `inode` and `_umount` before `lock` so Rust always unlocks
     // `PG_locked` before releasing `s_umount` or running `iput` (`inode` drop).
     let inode;
     let _umount;
