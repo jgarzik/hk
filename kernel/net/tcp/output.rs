@@ -1439,6 +1439,45 @@ pub fn build(h: &Seg, t: &Tuple, gfp: Gfp) -> Option<Box<SkBuff>> {
     skb.checksum_help().then_some(skb)
 }
 
+/// Complete an IPv6 TCP segment header (ports and IPv6 pseudo-header checksum).
+pub fn finish_hdr6(
+    skb: &mut SkBuff,
+    laddr: crate::net::Ipv6Addr,
+    lport: u16,
+    raddr: crate::net::Ipv6Addr,
+    rport: u16,
+) -> Option<()> {
+    let len = skb.len();
+    let d = skb.head_mut()?;
+    if d.len() < HLEN {
+        return None;
+    }
+    d[0..2].copy_from_slice(&lport.to_be_bytes());
+    d[2..4].copy_from_slice(&rport.to_be_bytes());
+    d[16..18].fill(0);
+    let init = crate::net::ipv6::pseudo_header_checksum(laddr, raddr, IPPROTO_TCP, len as u32);
+    let ck = finish(init, csum_view(skb.view()));
+    if let Some(h) = skb.head_mut() {
+        h[16..18].copy_from_slice(&ck.to_be_bytes());
+    }
+    Some(())
+}
+
+/// Build a standalone IPv6 TCP control segment (RST, SYN-ACK) with full checksum.
+pub fn build6(
+    h: &Seg,
+    laddr: crate::net::Ipv6Addr,
+    lport: u16,
+    raddr: crate::net::Ipv6Addr,
+    rport: u16,
+    gfp: Gfp,
+) -> Option<Box<SkBuff>> {
+    let mut skb = SkBuff::alloc_tx(0, gfp)?;
+    put_seg(&mut skb, h)?;
+    finish_hdr6(&mut skb, laddr, lport, raddr, rport)?;
+    Some(skb)
+}
+
 /// Parse a received segment, its whole header in the linear part
 pub fn parse_skb(skb: &SkBuff) -> Option<(Seg, usize)> {
     let (mut s, doff) = parse(skb.head())?;

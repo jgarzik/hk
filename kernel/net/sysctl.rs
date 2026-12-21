@@ -151,6 +151,8 @@ pub struct NetSysctl {
     /// udp_wmem_min (Linux uses it for SK_MEM_SEND charges, which UDP
     /// never makes)
     pub udp_wmem_min: AtomicI32,
+    /// net.ipv6.bindv6only: default IPV6_V6ONLY for new AF_INET6 sockets (0 or 1)
+    pub ipv6_bindv6only: AtomicU8,
 }
 
 impl Default for NetSysctl {
@@ -231,6 +233,7 @@ impl Default for NetSysctl {
             // Linux udp_sysctl_init: PAGE_SIZE
             udp_rmem_min: AtomicI32::new(4096),
             udp_wmem_min: AtomicI32::new(4096),
+            ipv6_bindv6only: AtomicU8::new(0),
         }
     }
 }

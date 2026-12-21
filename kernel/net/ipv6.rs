@@ -740,11 +740,13 @@ fn ip6_local_deliver(net: &NetNamespace, dev: &Arc<NetDevice>, hdr: Ipv6Hdr, mut
         return;
     }
     net.mib.ip6.inc(IPSTATS_MIB_INDELIVERS);
+    crate::net::raw6::raw6_rcv(net, dev, &hdr, nexthdr, &skb);
 
     match nexthdr {
         NEXTHDR_ICMP => icmpv6::icmpv6_rcv(net, dev, saddr, daddr, hdr.hop_limit, skb),
-        NEXTHDR_TCP | NEXTHDR_UDP => {
-            // Transport dispatch wired in the AF_INET6 socket commit.
+        NEXTHDR_TCP => crate::net::tcp6::tcp6_rcv(net, dev, saddr, daddr, skb),
+        NEXTHDR_UDP => {
+            crate::net::udp6::udp6_rcv(net, dev, saddr, daddr, hdr.hop_limit, hdr.tclass(), skb)
         }
         _ => {
             net.mib.ip6.inc(IPSTATS_MIB_INUNKNOWNPROTOS);

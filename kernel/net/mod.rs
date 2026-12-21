@@ -50,6 +50,7 @@ use alloc::sync::Arc;
 pub use crate::ns::{INIT_NET_NS, NetNamespace, NetRef, current_net_ns, init_net_ns};
 
 pub mod af_inet;
+pub mod af_inet6;
 pub mod arp;
 pub mod csum;
 #[path = "core/dev.rs"]
@@ -88,10 +89,12 @@ pub mod neigh_sysctl;
 pub mod netlink;
 pub mod packet;
 pub mod ping;
+pub mod ping6;
 #[path = "core/pneigh.rs"]
 pub mod pneigh;
 pub mod proc;
 pub mod raw;
+pub mod raw6;
 pub mod rtnl;
 pub mod skb;
 pub mod sock;
@@ -105,7 +108,9 @@ pub mod syscall;
 pub mod sysctl;
 pub mod sysfs;
 pub mod tcp;
+pub mod tcp6;
 pub mod udp;
+pub mod udp6;
 pub mod unix;
 pub mod vdev;
 pub mod wmem;

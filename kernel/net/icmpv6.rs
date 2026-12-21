@@ -179,7 +179,7 @@ pub fn icmpv6_rcv(
             }
         }
         ty::ECHO_REPLY => {
-            // Ping6 delivery hook (wired in socket commit).
+            crate::net::ping6::ping6_rcv(net, dev, saddr, daddr, hop_limit, &skb);
         }
         ty::ROUTER_SOLICITATION
         | ty::ROUTER_ADVERTISEMENT
@@ -292,7 +292,7 @@ fn handle_error(
         (0, 0)
     };
     let (errno, _) = err_to_errno(hdr.icmp6_type, hdr.icmp6_code);
-    let _err = Icmp6Err {
+    let err = Icmp6Err {
         ty: hdr.icmp6_type,
         code: hdr.icmp6_code,
         info,
@@ -304,6 +304,11 @@ fn handle_error(
         inner_dport: dport,
         errno,
     };
+    match inner_proto {
+        crate::net::ipv6::NEXTHDR_TCP => crate::net::tcp6::tcp6_err(net, &err),
+        crate::net::ipv6::NEXTHDR_UDP => crate::net::udp6::udp6_err(net, &err),
+        _ => {}
+    }
 }
 
 /// Arguments for [`icmpv6_send`].
