@@ -531,6 +531,58 @@ pub fn wait_on_buffer(bh: &BufferHead) {
     }
 }
 
+/// RAII guard holding `BH_LOCK` on a [`BufferHead`] (Linux `lock_buffer` /
+/// `unlock_buffer`). Dropping the guard unlocks the buffer and wakes waiters.
+#[must_use = "dropping a BufferGuard immediately unlocks the buffer"]
+pub struct BufferGuard<'a> {
+    bh: &'a BufferHead,
+    armed: bool,
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl<'a> BufferGuard<'a> {
+    /// Lock `bh` and return an RAII guard (Linux `lock_buffer`).
+    pub fn lock(bh: &'a BufferHead) -> Self {
+        lock_buffer(bh);
+        Self {
+            bh,
+            armed: true,
+            _not_send: core::marker::PhantomData,
+        }
+    }
+
+    /// Try to lock `bh` without sleeping (Linux `trylock_buffer`).
+    pub fn try_lock(bh: &'a BufferHead) -> Option<Self> {
+        // Lazy `then` (never `then_some`) so a failed try_lock never drops an armed guard.
+        trylock_buffer(bh).then(|| Self {
+            bh,
+            armed: true,
+            _not_send: core::marker::PhantomData,
+        })
+    }
+
+    /// The locked buffer head.
+    #[inline]
+    pub fn bh(&self) -> &'a BufferHead {
+        self.bh
+    }
+
+    /// Transfer ownership of `BH_LOCK` (e.g. to an async bio completion)
+    /// without unlocking on drop.
+    #[inline]
+    pub fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BufferGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            unlock_buffer(self.bh);
+        }
+    }
+}
+
 // ============================================================================
 // Page flags of a buffered folio (Linux folio_end_read, writeback)
 // ============================================================================
@@ -1219,9 +1271,11 @@ pub fn bdev_getblk(bdev: &Arc<BlockDevice>, block: u64, size: usize) -> Result<B
 }
 
 /// Read the locked buffer (Linux __bh_read): with `wait`, until done
-/// (EIO if it failed)
-pub fn bh_read_locked(bh: &BufferHead, wait: bool) -> Result<(), KernelError> {
+/// (EIO if it failed). Ownership of `BH_LOCK` transfers to `BhEndRead`.
+pub fn bh_read_locked(guard: BufferGuard<'_>, wait: bool) -> Result<(), KernelError> {
+    let bh = guard.bh();
     assert!(bh.locked());
+    guard.disarm();
     bh_submit::<BhEndRead>(bh, BioOp::Read);
     if wait {
         wait_on_buffer(bh);
@@ -1234,29 +1288,28 @@ pub fn bh_read_locked(bh: &BufferHead, wait: bool) -> Result<(), KernelError> {
 
 /// Start reading the buffer (Linux bh_read_nowait)
 fn bh_read_nowait(bh: &BufferHead) {
-    lock_buffer(bh);
-    let _ = bh_read_locked(bh, false);
+    let _ = bh_read_locked(BufferGuard::lock(bh), false);
 }
 
 /// Start reading the buffer unless it is uptodate or locked (Linux
 /// bh_readahead)
 pub fn bh_readahead(bh: &BufferHead) {
-    if !bh.uptodate() && trylock_buffer(bh) {
-        if bh.uptodate() {
-            unlock_buffer(bh);
-        } else {
-            let _ = bh_read_locked(bh, false);
-        }
+    if !bh.uptodate()
+        && let Some(guard) = BufferGuard::try_lock(bh)
+        && !bh.uptodate()
+    {
+        let _ = bh_read_locked(guard, false);
     }
 }
 
 /// Linux __bread_slow: read it now unless it became uptodate
 fn bread_slow(bh: BhRef) -> Result<BhRef, KernelError> {
-    lock_buffer(&bh);
+    let guard = BufferGuard::lock(&bh);
     if bh.uptodate() {
-        unlock_buffer(&bh);
+        drop(guard);
         return Ok(bh);
     }
+    guard.disarm();
     bh_submit::<BhEndRead>(&bh, BioOp::Read);
     wait_on_buffer(&bh);
     if bh.uptodate() {
@@ -1378,27 +1431,26 @@ pub fn block_dirty_folio(m: &AddressSpace, phys: u64) {
 
 /// Start writing the buffer if dirty (Linux write_dirty_buffer)
 pub fn write_dirty_buffer(bh: &BufferHead) {
-    lock_buffer(bh);
+    let guard = BufferGuard::lock(bh);
     if !bh.test_clear(BH_DIRTY) {
-        unlock_buffer(bh);
         return;
     }
+    guard.disarm();
     bh_submit::<BhEndWrite>(bh, BioOp::Write);
 }
 
 /// Write the buffer if dirty and wait (Linux __sync_dirty_buffer,
 /// sync_dirty_buffer): EIO if it failed or lost its mapping
 pub fn sync_dirty_buffer(bh: &BhRef) -> Result<(), KernelError> {
-    lock_buffer(bh);
+    let guard = BufferGuard::lock(bh);
     if !bh.test_clear(BH_DIRTY) {
-        unlock_buffer(bh);
         return Ok(());
     }
     // Unmapped: the device went away (Linux: hot removal)
     if !bh.mapped() {
-        unlock_buffer(bh);
         return Err(KernelError::Io);
     }
+    guard.disarm();
     bh_submit::<BhEndWrite>(bh, BioOp::Write);
     wait_on_buffer(bh);
     if !bh.uptodate() {
@@ -1417,12 +1469,11 @@ const BUFFER_FLAGS_DISCARD: u32 = BH_MAPPED | BH_NEW | BH_REQ;
 
 /// Truncate a buffer entirely (Linux discard_buffer)
 fn discard_buffer(bh: &BufferHead) {
-    lock_buffer(bh);
+    let _guard = BufferGuard::lock(bh);
     bh.clear_dirty();
     put_bdev(bh.b_bdev.swap(null_mut(), Ordering::AcqRel));
     bh.b_state
         .fetch_and(!BUFFER_FLAGS_DISCARD, Ordering::Relaxed);
-    unlock_buffer(bh);
 }
 
 /// Bytes [offset, offset + length) of the locked `page` of `m`
@@ -1589,14 +1640,14 @@ pub fn block_read_full_folio(inode: &Inode, page: PageGuard, get_block: GetBlock
                 continue;
             }
         }
-        lock_buffer(bh);
+        let guard = BufferGuard::lock(bh);
         if bh.uptodate() {
-            unlock_buffer(bh);
             continue;
         }
         // The page comes unlocked when no locked async buffer is left;
         // the page lock keeps new async reads out meanwhile
         bh.set(BH_ASYNC_READ);
+        guard.disarm();
         if let Some(p) = prev {
             bh_submit::<BhEndAsyncRead>(p, BioOp::Read);
         }
@@ -1660,8 +1711,9 @@ pub fn block_write_full_folio_locked(
         // still, so no stale data shows (Linux recover:)
         for bh in ring(head) {
             if bh.mapped() && bh.dirty() {
-                lock_buffer(bh);
+                let guard = BufferGuard::lock(bh);
                 bh.set(BH_ASYNC_WRITE);
+                guard.disarm();
             } else {
                 bh.clear_dirty();
             }
@@ -1701,11 +1753,10 @@ fn lock_dirty_buffers(head: &BufferHead) {
         if !bh.mapped() {
             continue;
         }
-        lock_buffer(bh);
+        let guard = BufferGuard::lock(bh);
         if bh.test_clear(BH_DIRTY) {
             bh.set(BH_ASYNC_WRITE);
-        } else {
-            unlock_buffer(bh);
+            guard.disarm();
         }
     }
 }
@@ -2076,11 +2127,9 @@ pub fn block_truncate_page(
             bh.set_uptodate();
         }
         if !bh.uptodate() {
-            lock_buffer(bh);
-            if bh.uptodate() {
-                unlock_buffer(bh);
-            } else {
-                bh_read_locked(bh, true)?;
+            let guard = BufferGuard::lock(bh);
+            if !bh.uptodate() {
+                bh_read_locked(guard, true)?;
             }
         }
         // SAFETY: `page` is a pinned, locked page-cache frame from `filemap::grab`.
@@ -2743,10 +2792,13 @@ mod tests {
         h.next().next().set(BH_DIRTY);
         assert!(ring(h).any(buffer_busy));
         h.next().next().clear_dirty();
-        assert!(trylock_buffer(h));
-        assert!(!trylock_buffer(h));
-        assert!(ring(h).any(buffer_busy));
-        unlock_buffer(h);
+        {
+            let _g = BufferGuard::try_lock(h).expect("unlocked buffer");
+            assert!(BufferGuard::try_lock(h).is_none());
+            assert!(h.locked(), "failed BufferGuard::try_lock must not unlock");
+            assert!(ring(h).any(buffer_busy));
+        }
+        assert!(!h.locked());
         assert!(!ring(h).any(buffer_busy));
         free(head);
     }
