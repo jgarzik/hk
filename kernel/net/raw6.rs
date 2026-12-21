@@ -454,10 +454,7 @@ impl ProtoOps for Raw6Sock {
                             data.copy_from_slice(&p.data);
                             Ok::<Raw6Pkt, KernelError>(Raw6Pkt { data, info: p.info })
                         });
-                        match copy {
-                            Ok(pk) => Some(pk),
-                            Err(e) => return Err(e),
-                        }
+                        Some(copy?)
                     } else {
                         None
                     }

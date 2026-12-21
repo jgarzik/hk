@@ -802,10 +802,7 @@ impl ProtoOps for Udp6Sock {
                             data.copy_from_slice(&p.data);
                             Ok::<Udp6Pkt, KernelError>(Udp6Pkt { data, info: p.info })
                         });
-                        match copy {
-                            Ok(pk) => Some(pk),
-                            Err(e) => return Err(e),
-                        }
+                        Some(copy?)
                     } else {
                         None
                     }

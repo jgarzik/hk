@@ -360,10 +360,7 @@ impl ProtoOps for Ping6Sock {
                                 Ok::<Ping6Pkt, KernelError>(Ping6Pkt { data, info: p.info })
                             },
                         );
-                        match copy {
-                            Ok(pk) => Some(pk),
-                            Err(e) => return Err(e),
-                        }
+                        Some(copy?)
                     } else {
                         None
                     }
