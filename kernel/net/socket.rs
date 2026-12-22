@@ -756,39 +756,32 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
 /// struct timeval of SO_RCVTIMEO/SO_SNDTIMEO -> ns (Linux
 /// sock_set_timeout: EDOM for bad usec, negative = 0, zero = forever)
 fn read_timeval(v: OptIn) -> Result<u64, KernelError> {
-    if v.len < 16 {
+    use crate::time::uapi::{LinuxTimeval, USEC_PER_SEC};
+    if v.len < core::mem::size_of::<LinuxTimeval>() {
         return Err(KernelError::InvalidArgument);
     }
-    let sec = get_user::<i64>(v.ptr).map_err(|_| KernelError::BadAddress)?;
-    let usec = get_user::<i64>(v.ptr + 8).map_err(|_| KernelError::BadAddress)?;
-    if !(0..1_000_000).contains(&usec) {
+    let tv = LinuxTimeval::read_user(UserPtr::new(v.ptr))?;
+    if !(0..USEC_PER_SEC).contains(&tv.tv_usec) {
         return Err(KernelError::MathDomain);
     }
-    if sec < 0 {
+    if tv.tv_sec < 0 {
         return Ok(0);
     }
-    if sec == 0 && usec == 0 {
+    if tv.tv_sec == 0 && tv.tv_usec == 0 {
         return Ok(TIMEO_FOREVER);
     }
-    Ok((sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(usec as u64 * 1000)
-        .min(TIMEO_FOREVER - 1))
+    Ok(tv.to_duration_ns()?.min(TIMEO_FOREVER - 1))
 }
 
 fn timeval_bytes(ns: u64) -> Vec<u8> {
-    let (sec, usec) = if ns == TIMEO_FOREVER {
-        (0, 0)
+    use crate::time::uapi::LinuxTimeval;
+    use crate::util::pod::IntoBytes;
+    let tv = if ns == TIMEO_FOREVER {
+        LinuxTimeval::default()
     } else {
-        (
-            (ns / 1_000_000_000) as i64,
-            ((ns % 1_000_000_000) / 1000) as i64,
-        )
+        LinuxTimeval::from_ns(ns)
     };
-    let mut b = Vec::with_capacity(16);
-    b.extend_from_slice(&sec.to_ne_bytes());
-    b.extend_from_slice(&usec.to_ne_bytes());
-    b
+    tv.as_bytes().to_vec()
 }
 
 /// SO_BINDTODEVICE: interface name; empty unbinds; changing an existing

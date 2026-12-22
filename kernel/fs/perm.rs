@@ -9,7 +9,7 @@
 
 use crate::fs::dac::{self, MAY_ACCESS};
 use crate::fs::{Dentry, InodeRef, KernelError, LookupFlags, Path};
-use crate::time::time_syscall::{LinuxTimespec, Timeval};
+use crate::time::uapi::{LinuxTimespec, LinuxTimeval, USEC_PER_SEC};
 use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
 
@@ -310,11 +310,11 @@ pub fn sys_utimensat(
 }
 
 /// sys_utimes - change file timestamps (microsecond precision)
-pub fn sys_utimes(pathname: UserPtr<u8>, times: UserPtr<[Timeval; 2]>) -> KernelResult<()> {
+pub fn sys_utimes(pathname: UserPtr<u8>, times: UserPtr<[LinuxTimeval; 2]>) -> KernelResult<()> {
     let ts = match read_opt(times)? {
         None => None,
         Some(tv) => {
-            if tv.iter().any(|t| !(0..1_000_000).contains(&t.tv_usec)) {
+            if tv.iter().any(|t| !(0..USEC_PER_SEC).contains(&t.tv_usec)) {
                 return Err(KernelError::InvalidArgument);
             }
             Some(tv.map(|t| LinuxTimespec {

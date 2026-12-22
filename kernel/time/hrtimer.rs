@@ -57,6 +57,15 @@ pub enum HrClock {
 }
 
 impl HrClock {
+    /// Select `Realtime` when `realtime` is true, else `Monotonic`.
+    pub const fn from_realtime(realtime: bool) -> Self {
+        if realtime {
+            HrClock::Realtime
+        } else {
+            HrClock::Monotonic
+        }
+    }
+
     /// The clock's time now, in ns
     pub fn now(self) -> u64 {
         match self {
@@ -548,6 +557,70 @@ pub fn run_soft(cpu: u32) {
     let _irq = crate::sync::local_irq_guard();
     SOFT_ACTIVATED.get(cpu).store(false, Ordering::Relaxed);
     reprogram(cpu);
+}
+
+/// Why [`sleep_until_woken`] returned.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WakeReason {
+    /// The caller's wakeup predicate returned `true`.
+    Woken,
+    /// A pending signal permitted by `state` interrupted the sleep.
+    Signal,
+    /// The optional deadline passed.
+    Timeout,
+}
+
+/// Sleep until `woken()` returns `true`, a signal permitted by `state`
+/// arrives, or `deadline` (absolute ns on `clock`) expires (`None` = no
+/// timeout).
+///
+/// Sets `state` before evaluating `woken()` on every iteration so a
+/// concurrent waker that updates the condition and wakes this task can never
+/// be missed. Always restores `SleepState::Running` before returning.
+pub fn sleep_until_woken(
+    mut woken: impl FnMut() -> bool,
+    deadline: Option<u64>,
+    clock: HrClock,
+    state: crate::task::sched::SleepState,
+) -> WakeReason {
+    use crate::task::sched::{SleepState, set_current_state};
+
+    let reason = loop {
+        // State first, then check `woken()`: pairs with the waker's Release
+        // store + try_to_wake_up (no missed wakeup).
+        set_current_state(state);
+        if woken() {
+            break WakeReason::Woken;
+        }
+        match state {
+            SleepState::Interruptible => {
+                // Run TIF_NOTIFY_SIGNAL task_work in-place without returning
+                // a spurious Signal; since running task_work resets state to
+                // Running, loop around to re-arm state and recheck `woken()`.
+                let me = crate::task::current::current();
+                if me.has_tif(crate::task::tif::NOTIFY_SIGNAL) && !me.sigpending() {
+                    set_current_state(SleepState::Running);
+                    crate::task::task_work::task_work_run();
+                    continue;
+                }
+                if me.sigpending() {
+                    break WakeReason::Signal;
+                }
+            }
+            SleepState::Killable => {
+                if crate::signal::fatal_signal_pending() {
+                    break WakeReason::Signal;
+                }
+            }
+            SleepState::Running | SleepState::Uninterruptible | SleepState::Dead => {}
+        }
+        if deadline.is_some_and(|d| clock.now() >= d) {
+            break WakeReason::Timeout;
+        }
+        schedule_hrtimeout(deadline, clock);
+    };
+    set_current_state(SleepState::Running);
+    reason
 }
 
 /// Sleep until woken or `deadline` ns on `clock` passes (Linux

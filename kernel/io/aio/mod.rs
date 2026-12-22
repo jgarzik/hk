@@ -450,13 +450,12 @@ pub fn sys_io_cancel(ctx_id: u64, iocb: u64, _result: u64) -> KernelResult<i64> 
 /// timespec64_to_ktime, unvalidated: negative is now); 0 stays 0 (no
 /// wait)
 fn deadline(ts: u64) -> KernelResult<Option<u64>> {
-    if ts == 0 {
+    let Some(ts) =
+        crate::time::uapi::LinuxTimespec::read_user_opt(crate::uaccess::UserPtr::new(ts))?
+    else {
         return Ok(None);
-    }
-    let [sec, nsec]: [i64; 2] = copy_val_from_user(ts)?;
-    let ns = (i128::from(sec) * 1_000_000_000 + i128::from(nsec)).clamp(0, i128::from(u64::MAX));
-    // Lossless after the clamp
-    let ns = ns as u64;
+    };
+    let ns = ts.to_ktime_clamped();
     if ns == 0 {
         return Ok(Some(0));
     }

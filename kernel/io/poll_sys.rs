@@ -6,7 +6,7 @@ use crate::fs::KernelError;
 use crate::io::poll::PollFd;
 use crate::signal::SigSet;
 use crate::signal::restart::{RestartBlock, set_restart};
-use crate::time::time_syscall::{LinuxTimespec, Timeval};
+use crate::time::uapi::{LinuxTimespec, LinuxTimeval};
 use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
 
@@ -35,57 +35,40 @@ fn restore_poll_sigmask(result: &KernelResult<usize>) {
 
 use crate::time::{Deadline, deadline_ms as poll_deadline};
 
-/// The deadline of a (sec, nsec) timeout; EINVAL if invalid
-fn ts_deadline(sec: i64, nsec: i64) -> KernelResult<Deadline> {
-    crate::time::deadline_ts(sec, nsec)
-}
-
-/// The user's timeout format
-#[derive(Clone, Copy)]
-enum PollTs {
-    Timeval,
-    Timespec,
-}
-
-/// Write the time left back to the user's timeout (Linux
-/// poll_select_finish): not for a zero timeout; a fault turns a restart
-/// into -EINTR (the restart could not see the time left)
-fn poll_finish(
+/// Write the remaining time back to a user `LinuxTimespec` (Linux
+/// `poll_select_finish`): skipped for a zero timeout; a fault turns a restart
+/// into `-EINTR` (the restart could not see the time left).
+fn poll_finish_ts(
     deadline: Deadline,
-    uptr: UserPtr<[i64; 2]>,
-    kind: PollTs,
+    uptr: UserPtr<LinuxTimespec>,
     ret: KernelResult<usize>,
 ) -> KernelResult<usize> {
     let Some(end) = deadline.filter(|&d| d != 0 && !uptr.is_null()) else {
         return ret;
     };
     let left = end.saturating_sub(crate::time::monotonic_ns());
-    let (sec, ns) = ((left / 1_000_000_000) as i64, (left % 1_000_000_000) as i64);
-    let sub = match kind {
-        PollTs::Timeval => ns / 1000,
-        PollTs::Timespec => ns,
-    };
-    if uptr.write(&[sec, sub]).is_err() && ret == Err(KernelError::RestartNoHand) {
+    if uptr.write(&LinuxTimespec::from_ns(left)).is_err() && ret == Err(KernelError::RestartNoHand)
+    {
         return Err(KernelError::Interrupted);
     }
     ret
 }
 
-/// Read a user timeout (NULL = forever) as a [`Deadline`]; a timeval's
-/// microseconds carry into seconds like Linux kern_select
-fn read_ts(uptr: UserPtr<[i64; 2]>, kind: PollTs) -> KernelResult<Deadline> {
-    if uptr.is_null() {
-        return Ok(None);
+/// Write the remaining time back to a user `LinuxTimeval` (Linux
+/// `poll_select_finish`).
+fn poll_finish_tv(
+    deadline: Deadline,
+    uptr: UserPtr<LinuxTimeval>,
+    ret: KernelResult<usize>,
+) -> KernelResult<usize> {
+    let Some(end) = deadline.filter(|&d| d != 0 && !uptr.is_null()) else {
+        return ret;
+    };
+    let left = end.saturating_sub(crate::time::monotonic_ns());
+    if uptr.write(&LinuxTimeval::from_ns(left)).is_err() && ret == Err(KernelError::RestartNoHand) {
+        return Err(KernelError::Interrupted);
     }
-    let [sec, sub] = uptr.read()?;
-    match kind {
-        PollTs::Timespec => ts_deadline(sec, sub),
-        PollTs::Timeval if sub < 0 => Err(KernelError::InvalidArgument),
-        PollTs::Timeval => ts_deadline(
-            sec.saturating_add(sub / 1_000_000),
-            (sub % 1_000_000) * 1000,
-        ),
-    }
+    ret
 }
 
 /// Called after a scan (done with the task state set Interruptible) found
@@ -321,8 +304,9 @@ pub fn sys_ppoll(
     sigmask_ptr: UserPtr<u64>,
     sigsetsize: u64,
 ) -> KernelResult<usize> {
-    let tmo_p = tmo_p.cast::<[i64; 2]>();
-    let deadline = read_ts(tmo_p, PollTs::Timespec)?;
+    let deadline = LinuxTimespec::read_user_opt(tmo_p)?
+        .map(|ts| ts.to_poll_deadline())
+        .transpose()?;
 
     // Handle signal mask atomically
     let saved_mask = if !sigmask_ptr.is_null() {
@@ -345,7 +329,7 @@ pub fn sys_ppoll(
     if saved_mask.is_some() {
         restore_poll_sigmask(&result);
     }
-    poll_finish(deadline, tmo_p, PollTs::Timespec, result)
+    poll_finish_ts(deadline, tmo_p, result)
 }
 
 // =============================================================================
@@ -376,14 +360,15 @@ pub fn sys_select(
     readfds: UserPtr<u64>,
     writefds: UserPtr<u64>,
     exceptfds: UserPtr<u64>,
-    timeout: UserPtr<Timeval>,
+    timeout: UserPtr<LinuxTimeval>,
 ) -> KernelResult<usize> {
-    let timeout = timeout.cast::<[i64; 2]>();
-    let deadline = read_ts(timeout, PollTs::Timeval)?;
+    let deadline = LinuxTimeval::read_user_opt(timeout)?
+        .map(|tv| tv.normalize_to_timespec()?.to_poll_deadline())
+        .transpose()?;
 
     // select() doesn't change signal mask, so don't return EINTR for most signals
     let r = do_select_internal(nfds, readfds, writefds, exceptfds, deadline);
-    poll_finish(deadline, timeout, PollTs::Timeval, r)
+    poll_finish_tv(deadline, timeout, r)
 }
 
 /// pselect6 - synchronous I/O multiplexing with timespec and signal mask
@@ -409,8 +394,9 @@ pub fn sys_pselect6(
     timeout: UserPtr<LinuxTimespec>,
     sigmask: UserPtr<[u64; 2]>,
 ) -> KernelResult<usize> {
-    let timeout = timeout.cast::<[i64; 2]>();
-    let deadline = read_ts(timeout, PollTs::Timespec)?;
+    let deadline = LinuxTimespec::read_user_opt(timeout)?
+        .map(|ts| ts.to_poll_deadline())
+        .transpose()?;
 
     // Handle signal mask atomically
     // The sigmask parameter in pselect6 is a pointer to a struct:
@@ -441,7 +427,7 @@ pub fn sys_pselect6(
     if saved_mask.is_some() {
         restore_poll_sigmask(&result);
     }
-    poll_finish(deadline, timeout, PollTs::Timespec, result)
+    poll_finish_ts(deadline, timeout, result)
 }
 
 /// Internal select implementation (see [`Deadline`])

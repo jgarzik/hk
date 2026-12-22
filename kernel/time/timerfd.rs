@@ -39,7 +39,7 @@ use crate::io::poll::{POLLIN, POLLRDNORM, PollTable};
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::time::hrtimer::{HRTIMER_HARD, HrClock, HrTimer};
-use crate::time::time_syscall::LinuxTimespec;
+use crate::time::uapi::ITimerSpec;
 
 /// Timerfd create flags
 pub mod tfd_flags {
@@ -56,57 +56,6 @@ pub mod tfd_timer_flags {
     /// A CLOCK_REALTIME absolute timer's read fails with ECANCELED
     /// once the clock is set
     pub const TFD_TIMER_CANCEL_ON_SET: i32 = 2;
-}
-
-/// Linux itimerspec structure
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct ITimerSpec {
-    /// Interval for periodic timer (0 = one-shot)
-    pub it_interval: LinuxTimespec,
-    /// Initial expiration time
-    pub it_value: LinuxTimespec,
-}
-crate::pod!(ITimerSpec {
-    it_interval,
-    it_value
-});
-
-impl ITimerSpec {
-    /// Check if this timer spec represents a disarmed timer
-    pub fn is_disarmed(&self) -> bool {
-        self.it_value.tv_sec == 0 && self.it_value.tv_nsec == 0
-    }
-
-    /// Convert it_value to nanoseconds
-    pub fn value_to_ns(&self) -> u64 {
-        crate::time::timespec_to_ns(self.it_value.tv_sec, self.it_value.tv_nsec)
-    }
-
-    /// Convert it_interval to nanoseconds
-    pub fn interval_to_ns(&self) -> u64 {
-        crate::time::timespec_to_ns(self.it_interval.tv_sec, self.it_interval.tv_nsec)
-    }
-
-    /// Linux itimerspec64_valid: no negative seconds, nanoseconds < 1e9
-    pub fn is_valid(&self) -> bool {
-        let ok = |t: &LinuxTimespec| t.tv_sec >= 0 && (0..1_000_000_000).contains(&t.tv_nsec);
-        ok(&self.it_value) && ok(&self.it_interval)
-    }
-
-    /// Create from nanosecond values
-    pub fn from_ns(value_ns: u64, interval_ns: u64) -> Self {
-        Self {
-            it_value: LinuxTimespec {
-                tv_sec: (value_ns / 1_000_000_000) as i64,
-                tv_nsec: (value_ns % 1_000_000_000) as i64,
-            },
-            it_interval: LinuxTimespec {
-                tv_sec: (interval_ns / 1_000_000_000) as i64,
-                tv_nsec: (interval_ns % 1_000_000_000) as i64,
-            },
-        }
-    }
 }
 
 /// Internal timerfd state

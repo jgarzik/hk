@@ -27,6 +27,10 @@ use crate::fs::FileRef;
 use crate::fs::name::FileName;
 use crate::signal::Signal;
 use crate::time::hrtimer::HrClock;
+use crate::time::uapi::{
+    LinuxTimespec, SigEvent,
+    sigev_notify::{SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD, SIGEV_THREAD_ID},
+};
 use crate::util::kalloc::{try_arc, try_box};
 use crate::util::list::{BoxList, Link};
 use crate::util::rbtree::{RbTree, RbTreeNode, RbTreeNodeReservation};
@@ -84,12 +88,6 @@ const O_EXCL: i32 = 0o200;
 const O_NONBLOCK: i32 = 0o4000;
 const O_CLOEXEC: i32 = 0o2000000;
 
-// Notification types
-const SIGEV_SIGNAL: i32 = 0;
-const SIGEV_NONE: i32 = 1;
-const SIGEV_THREAD: i32 = 2;
-const SIGEV_THREAD_ID: i32 = 4;
-
 /// `SIGEV_THREAD` netlink cookie constants (Linux `include/linux/mqueue.h`).
 const NOTIFY_COOKIE_LEN: usize = 32;
 const NOTIFY_WOKENUP: u8 = 1;
@@ -115,24 +113,6 @@ crate::pod!(MqAttr {
     mq_msgsize,
     mq_curmsgs,
     __reserved
-});
-
-/// sigevent structure (Linux ABI compatible)
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct SigEvent {
-    pub sigev_value: u64,
-    pub sigev_signo: i32,
-    pub sigev_notify: i32,
-    pub sigev_notify_tid: i32,
-    pub _pad: [i32; 11],
-}
-crate::pod!(SigEvent {
-    sigev_value,
-    sigev_signo,
-    sigev_notify,
-    sigev_notify_tid,
-    _pad
 });
 
 /// A queued message (Linux struct msg_msg, m_type the priority),
@@ -833,18 +813,13 @@ pub fn sys_mq_unlink(name_ptr: UserPtr<u8>) -> KernelResult<()> {
     Ok(())
 }
 
-/// The absolute CLOCK_REALTIME deadline of a timeout (`struct timespec
-/// *`, NULL = none; EINVAL for a bad tv_nsec, EFAULT), kept on that clock
+/// The absolute CLOCK_REALTIME deadline of a timeout (`struct timespec *`,
+/// NULL = none; EINVAL for negative/unnormalized, EFAULT), kept on that clock
 /// so it follows clock_settime (Linux do_mq_timedsend: HRTIMER_MODE_ABS)
-fn mq_deadline(abs: UserPtr<[i64; 2]>) -> KernelResult<Option<u64>> {
-    if abs.is_null() {
-        return Ok(None);
-    }
-    let [sec, nsec] = abs.read()?;
-    if !(0..1_000_000_000).contains(&nsec) || sec < 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    Ok(Some(crate::time::timespec_to_ns(sec, nsec)))
+fn mq_deadline(abs: UserPtr<LinuxTimespec>) -> KernelResult<Option<u64>> {
+    LinuxTimespec::read_user_opt(abs)?
+        .map(|ts| ts.to_abs_deadline())
+        .transpose()
 }
 
 /// mq_timedsend - send a message to a queue
@@ -853,7 +828,7 @@ pub fn sys_mq_timedsend(
     msg_ptr: UserPtr<u8>,
     msg_len: usize,
     msg_prio: u32,
-    abs_timeout: UserPtr<[i64; 2]>,
+    abs_timeout: UserPtr<LinuxTimespec>,
 ) -> KernelResult<()> {
     // Validate priority
     if msg_prio >= MQ_PRIO_MAX {
@@ -895,7 +870,7 @@ pub fn sys_mq_timedreceive(
     msg_ptr: UserPtr<u8>,
     msg_len: usize,
     prio_ptr: UserPtr<u32>,
-    abs_timeout: UserPtr<[i64; 2]>,
+    abs_timeout: UserPtr<LinuxTimespec>,
 ) -> KernelResult<usize> {
     let file = fget(mqdes)?;
     let mq_ops = mq_of(&file).ok_or(KernelError::BadFd)?;
@@ -932,11 +907,9 @@ pub fn sys_mq_timedreceive(
 pub fn sys_mq_notify(mqdes: crate::task::Fd, sevp_ptr: UserPtr<SigEvent>) -> KernelResult<()> {
     // The sigevent is read and checked before the descriptor is looked
     // up (Linux sys_mq_notify, do_mq_notify)
-    let kind = if sevp_ptr.is_null() {
-        None
-    } else {
-        Some(notify_event(sevp_ptr.read()?)?)
-    };
+    let kind = SigEvent::read_user_opt(sevp_ptr)?
+        .map(notify_event)
+        .transpose()?;
     let file = fget(mqdes)?;
     let mq_ops = mq_of(&file).ok_or(KernelError::BadFd)?;
 

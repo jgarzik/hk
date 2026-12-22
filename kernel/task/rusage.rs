@@ -5,6 +5,7 @@ use crate::task::current::{current, current_pid, task_count};
 use crate::task::sched::{cputime, get_ticks};
 use crate::task::tasklist::{GlobalTaskTable, TASKLIST};
 use crate::task::{Pid, Task};
+use crate::time::uapi::LinuxTimeval;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::pod::FromBytes;
@@ -107,17 +108,6 @@ crate::pod!(SysInfo {
 // Compile-time assertion that SysInfo is 112 bytes (matches Linux and userspace)
 const _: () = assert!(core::mem::size_of::<SysInfo>() == 112);
 
-/// Timeval structure for rusage (matches Linux)
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct Timeval {
-    /// Seconds
-    pub tv_sec: i64,
-    /// Microseconds
-    pub tv_usec: i64,
-}
-crate::pod!(Timeval { tv_sec, tv_usec });
-
 /// Linux rusage structure (144 bytes)
 ///
 /// This matches the Linux kernel's struct rusage layout exactly.
@@ -126,9 +116,9 @@ crate::pod!(Timeval { tv_sec, tv_usec });
 #[derive(Clone, Copy, Default)]
 pub struct Rusage {
     /// User CPU time used
-    pub ru_utime: Timeval,
+    pub ru_utime: LinuxTimeval,
     /// System CPU time used
-    pub ru_stime: Timeval,
+    pub ru_stime: LinuxTimeval,
     /// Maximum resident set size (in kilobytes)
     pub ru_maxrss: i64,
     /// Integral shared memory size (unused)
@@ -236,22 +226,14 @@ pub fn sys_sysinfo(info_ptr: UserPtr<SysInfo>) -> KernelResult<()> {
     Ok(())
 }
 
-/// Convert nanoseconds to Timeval
-fn timeval_from_ns(ns: u64) -> Timeval {
-    Timeval {
-        tv_sec: (ns / 1_000_000_000) as i64,
-        tv_usec: ((ns % 1_000_000_000) / 1000) as i64,
-    }
-}
-
 /// Write a `struct rusage` holding the given CPU times to user space.
 ///
 /// Used by waitid()/wait4() to report a reaped child's resource usage.
 /// Fields other than utime/stime are not tracked and are zeroed.
 pub fn put_rusage_times(usage: UserPtr<Rusage>, utime_ns: u64, stime_ns: u64) -> KernelResult<()> {
     let r = Rusage {
-        ru_utime: timeval_from_ns(utime_ns),
-        ru_stime: timeval_from_ns(stime_ns),
+        ru_utime: LinuxTimeval::from_ns(utime_ns),
+        ru_stime: LinuxTimeval::from_ns(stime_ns),
         ..Rusage::default()
     };
     Ok(usage.write(&r)?)
@@ -325,8 +307,8 @@ pub fn sys_getrusage(who: i32, usage_ptr: UserPtr<Rusage>) -> KernelResult<()> {
             // RUSAGE_THREAD: return current thread's stats only
             let (utime_ns, stime_ns) = get_task_times(&current());
             Rusage {
-                ru_utime: timeval_from_ns(utime_ns),
-                ru_stime: timeval_from_ns(stime_ns),
+                ru_utime: LinuxTimeval::from_ns(utime_ns),
+                ru_stime: LinuxTimeval::from_ns(stime_ns),
                 ..Rusage::default()
             }
         }
@@ -335,8 +317,8 @@ pub fn sys_getrusage(who: i32, usage_ptr: UserPtr<Rusage>) -> KernelResult<()> {
             let pid = current_pid();
             let (utime_ns, stime_ns) = get_process_times(pid);
             Rusage {
-                ru_utime: timeval_from_ns(utime_ns),
-                ru_stime: timeval_from_ns(stime_ns),
+                ru_utime: LinuxTimeval::from_ns(utime_ns),
+                ru_stime: LinuxTimeval::from_ns(stime_ns),
                 ..Rusage::default()
             }
         }
@@ -344,8 +326,8 @@ pub fn sys_getrusage(who: i32, usage_ptr: UserPtr<Rusage>) -> KernelResult<()> {
             // Reaped children and theirs (Linux signal->cutime/cstime)
             let (utime_ns, stime_ns) = children_times();
             Rusage {
-                ru_utime: timeval_from_ns(utime_ns),
-                ru_stime: timeval_from_ns(stime_ns),
+                ru_utime: LinuxTimeval::from_ns(utime_ns),
+                ru_stime: LinuxTimeval::from_ns(stime_ns),
                 ..Rusage::default()
             }
         }

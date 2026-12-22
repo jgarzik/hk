@@ -20,7 +20,8 @@ use crate::net::socket::{
     NewSock, OptIn, ProtoOps, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_TYPE_MASK, SOL_SOCKET, file_nb,
     put_opt, sock_alloc_file, sock_create, sock_getsockopt, sock_of, sock_sendmsg, sock_setsockopt,
 };
-use crate::time::time_syscall::LinuxTimespec;
+use crate::time::ClockId;
+use crate::time::uapi::LinuxTimespec;
 use crate::uaccess::{UserPtr, copy_to_user};
 use crate::util::error::{KernelError, KernelResult};
 
@@ -523,15 +524,7 @@ fn mmsg_err(sk: &crate::net::sock::Sock, e: KernelError) {
 
 /// CLOCK_MONOTONIC deadline of a recvmmsg timeout
 fn mmsg_deadline(ts: UserPtr<LinuxTimespec>) -> KernelResult<Option<u64>> {
-    if ts.is_null() {
-        return Ok(None);
-    }
-    let LinuxTimespec { tv_sec, tv_nsec } = ts.read()?;
-    if tv_sec < 0 || !(0..1_000_000_000).contains(&tv_nsec) {
-        return Err(KernelError::InvalidArgument);
-    }
-    let d = (tv_sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(tv_nsec as u64);
-    Ok(Some(crate::time::monotonic_ns().saturating_add(d)))
+    LinuxTimespec::read_user_opt(ts)?
+        .map(|t| t.to_rel_deadline(ClockId::Monotonic))
+        .transpose()
 }

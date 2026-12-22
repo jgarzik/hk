@@ -956,15 +956,12 @@ pub fn sys_epoll_pwait2(
     epfd: Fd,
     events_ptr: UserPtr<EpollEvent>,
     maxevents: i32,
-    timeout_ptr: UserPtr<crate::time::time_syscall::LinuxTimespec>,
+    timeout_ptr: UserPtr<crate::time::uapi::LinuxTimespec>,
     sigmask: UserPtr<u64>,
     sigsetsize: u64,
 ) -> KernelResult<usize> {
-    let deadline = if timeout_ptr.is_null() {
-        None
-    } else {
-        let ts = timeout_ptr.read()?;
-        crate::time::deadline_ts(ts.tv_sec, ts.tv_nsec)?
-    };
+    let deadline = crate::time::uapi::LinuxTimespec::read_user_opt(timeout_ptr)?
+        .map(|ts| ts.to_poll_deadline())
+        .transpose()?;
     do_epoll_pwait(epfd, events_ptr, maxevents, deadline, sigmask, sigsetsize)
 }

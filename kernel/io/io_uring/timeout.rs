@@ -33,8 +33,10 @@ use super::abi::*;
 use super::req::{IoReq, IssueFlags, IssueResult, OpData, TimeoutPrep, done};
 use super::{Cq, IoRing, Submit};
 use crate::fs::FileRef;
+use crate::time::ClockId;
 use crate::time::hrtimer::{HRTIMER_HARD, HrClock, HrTimer};
-use crate::uaccess::copy_val_from_user;
+use crate::time::uapi::LinuxTimespec;
+use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
 use crate::util::list::{ArcList, Link};
@@ -186,22 +188,20 @@ pub fn parse_timespec(sec: i64, nsec: i64, op_flags: u32) -> KernelResult<(HrClo
     if op_flags & IORING_TIMEOUT_BOOTTIME != 0 && op_flags & IORING_TIMEOUT_REALTIME != 0 {
         return Err(KernelError::InvalidArgument);
     }
-    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
-        return Err(KernelError::InvalidArgument);
-    }
-    let ns = (sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(nsec as u64);
-    let clock = if op_flags & IORING_TIMEOUT_REALTIME != 0 {
-        HrClock::Realtime
+    let ts = LinuxTimespec {
+        tv_sec: sec,
+        tv_nsec: nsec,
+    };
+    let (clock, clock_id) = if op_flags & IORING_TIMEOUT_REALTIME != 0 {
+        (HrClock::Realtime, ClockId::Realtime)
     } else {
         // Default CLOCK_MONOTONIC (and CLOCK_BOOTTIME, which aliases Monotonic in hk)
-        HrClock::Monotonic
+        (HrClock::Monotonic, ClockId::Monotonic)
     };
     let deadline = if op_flags & IORING_TIMEOUT_ABS != 0 {
-        ns
+        ts.to_abs_deadline()?
     } else {
-        crate::time::deadline_after(clock.now(), ns)
+        ts.to_rel_deadline(clock_id)?
     };
     Ok((clock, deadline))
 }
@@ -220,8 +220,8 @@ pub fn prep_timeout(
     if sqe.flags & IOSQE_FIXED_FILE != 0 {
         return Err(KernelError::InvalidArgument);
     }
-    let [sec, nsec] = copy_val_from_user::<[i64; 2]>(sqe.addr)?;
-    let (clock, deadline) = parse_timespec(sec, nsec, sqe.op_flags)?;
+    let ts = LinuxTimespec::read_user(UserPtr::new(sqe.addr))?;
+    let (clock, deadline) = parse_timespec(ts.tv_sec, ts.tv_nsec, sqe.op_flags)?;
     Ok(OpData::Timeout(TimeoutPrep {
         clock,
         deadline,

@@ -18,7 +18,7 @@ use crate::signal::{
 };
 use crate::task::current::{current, current_tid, get_all_pids};
 use crate::task::tasklist::TaskRef;
-use crate::time::time_syscall::LinuxTimespec;
+use crate::time::uapi::LinuxTimespec;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 
@@ -494,11 +494,9 @@ pub fn sys_rt_sigtimedwait(
         return Err(KernelError::InvalidArgument);
     }
     let wait_set = SigSet::from_bits(set.read()?);
-    let timeout_ns = if uts.is_null() {
-        None // Infinite wait
-    } else {
-        Some(uts.read()?.to_ns()?)
-    };
+    let timeout_ns = LinuxTimespec::read_user_opt(uts)?
+        .map(|ts| ts.to_duration_ns())
+        .transpose()?;
 
     let me = current();
 
@@ -515,7 +513,8 @@ pub fn sys_rt_sigtimedwait(
             st.blocked = old.subtract(&mask);
             old
         });
-        let deadline = timeout_ns.map(|ns| crate::time::monotonic_ns().saturating_add(ns));
+        let deadline =
+            timeout_ns.map(|ns| crate::time::deadline_after(crate::time::monotonic_ns(), ns));
         sleep_until_signal(deadline);
         if let Some(old) = saved {
             with_task_signal_state(&me, |st| {
@@ -545,19 +544,12 @@ pub fn sys_rt_sigtimedwait(
 /// Sleep interruptibly until a signal is deliverable or the
 /// CLOCK_MONOTONIC `deadline` (ns) passes
 fn sleep_until_signal(deadline: Option<u64>) {
-    use crate::task::sched::{SleepState, set_current_state};
-    use crate::time::hrtimer::{HrClock, schedule_hrtimeout};
-    loop {
-        set_current_state(SleepState::Interruptible);
-        if crate::sync::waitqueue::signal_pending_run_work() {
-            break;
-        }
-        if deadline.is_some_and(|d| crate::time::monotonic_ns() >= d) {
-            break;
-        }
-        schedule_hrtimeout(deadline, HrClock::Monotonic);
-    }
-    set_current_state(SleepState::Running);
+    let _ = crate::time::hrtimer::sleep_until_woken(
+        || false,
+        deadline,
+        crate::time::hrtimer::HrClock::Monotonic,
+        crate::task::sched::SleepState::Interruptible,
+    );
 }
 
 /// sigaltstack(ss, oss): set and/or read the alternate signal stack;

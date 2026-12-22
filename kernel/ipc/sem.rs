@@ -24,9 +24,12 @@ use crate::ipc::{
 };
 use crate::sync::Spinlock;
 use crate::task::current::current_pid;
+use crate::task::sched::SleepState;
 use crate::task::sched::wake_q::WakeQ;
 use crate::task::{Cred, Gid, Task, Uid};
-use crate::time::TIMEKEEPER;
+use crate::time::hrtimer::{HrClock, WakeReason, sleep_until_woken};
+use crate::time::uapi::LinuxTimespec;
+use crate::time::{ClockId, TIMEKEEPER};
 use crate::uaccess::{UserPtr, UserSlice};
 use crate::util::error::{KernelError, KernelResult};
 
@@ -902,15 +905,6 @@ pub fn sys_semop(semid: i32, sops_ptr: UserPtr<Sembuf>, nsops: usize) -> KernelR
     sys_semtimedop(semid, sops_ptr, nsops, UserPtr::new(0))
 }
 
-/// Timespec structure for semtimedop timeout (matches Linux ABI)
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SemTimespec {
-    tv_sec: i64,
-    tv_nsec: i64,
-}
-crate::pod!(SemTimespec { tv_sec, tv_nsec });
-
 /// semtimedop - semaphore operations with timeout
 ///
 /// # Arguments
@@ -922,18 +916,14 @@ pub fn sys_semtimedop(
     semid: i32,
     sops_ptr: UserPtr<Sembuf>,
     nsops: usize,
-    timeout_ptr: UserPtr<SemTimespec>,
+    timeout_ptr: UserPtr<LinuxTimespec>,
 ) -> KernelResult<i32> {
     let ns = current_ipc_ns();
     let einval = KernelError::InvalidArgument;
 
     // Linux order: the timeout is copied in, then nsops (E2BIG, EINVAL),
     // the operations, semid and the timeout's validity
-    let ts = if timeout_ptr.is_null() {
-        None
-    } else {
-        Some(timeout_ptr.read()?)
-    };
+    let ts = LinuxTimespec::read_user_opt(timeout_ptr)?;
     if nsops > ns.sem_ctls[2] as usize {
         return Err(KernelError::ArgListTooLong);
     }
@@ -950,16 +940,9 @@ pub fn sys_semtimedop(
         return Err(einval);
     }
     // A relative timeout on CLOCK_MONOTONIC (Linux ktime_get() + timeout)
-    let deadline_ns = match ts {
-        Some(ts) if ts.tv_sec < 0 || !(0..1_000_000_000).contains(&ts.tv_nsec) => {
-            return Err(einval);
-        }
-        Some(ts) => Some(crate::time::deadline_after(
-            crate::time::monotonic_ns(),
-            crate::time::timespec_to_ns(ts.tv_sec, ts.tv_nsec),
-        )),
-        None => None,
-    };
+    let deadline_ns = ts
+        .map(|ts| ts.to_rel_deadline(ClockId::Monotonic))
+        .transpose()?;
 
     let max = sops.iter().map(|s| u32::from(s.sem_num)).max().unwrap_or(0);
     let has_undo = sops.iter().any(|s| s.sem_flg & SEM_UNDO != 0);
@@ -1018,7 +1001,12 @@ pub fn sys_semtimedop(
     queue(&mut l, q);
     drop(l);
     loop {
-        let why = sem_sleep(q, deadline_ns);
+        let why = sleep_until_woken(
+            || q.status.load(Ordering::Acquire) != WAITING,
+            deadline_ns,
+            HrClock::Monotonic,
+            SleepState::Interruptible,
+        );
         let st = q.status.load(Ordering::Acquire);
         if st != WAITING {
             return status_result(st).map(|()| 0);
@@ -1034,46 +1022,14 @@ pub fn sys_semtimedop(
             KernelError::IdentifierRemoved
         } else {
             match why {
-                SemSleep::Woken => continue,
-                SemSleep::Timeout => KernelError::WouldBlock,
-                SemSleep::Signal => KernelError::Interrupted,
+                WakeReason::Woken => continue,
+                WakeReason::Timeout => KernelError::WouldBlock,
+                WakeReason::Signal => KernelError::Interrupted,
             }
         };
         unlink_queue(&mut l, q);
         return Err(err);
     }
-}
-
-/// Why a semop sleep ended
-enum SemSleep {
-    /// Its status is set
-    Woken,
-    Signal,
-    Timeout,
-}
-
-/// Sleep until `q` is completed, a signal arrives or the deadline (on
-/// CLOCK_MONOTONIC) passes (Linux do_semtimedop's schedule loop; semop
-/// is never restarted: EINTR)
-fn sem_sleep(q: &SemQueue, deadline: Option<u64>) -> SemSleep {
-    use crate::task::sched::{SleepState, set_current_state};
-    use crate::time::hrtimer::{HrClock, schedule_hrtimeout};
-    let clock = HrClock::Monotonic;
-    let why = loop {
-        set_current_state(SleepState::Interruptible);
-        if q.status.load(Ordering::Acquire) != WAITING {
-            break SemSleep::Woken;
-        }
-        if crate::sync::waitqueue::signal_pending() {
-            break SemSleep::Signal;
-        }
-        if deadline.is_some_and(|d| clock.now() >= d) {
-            break SemSleep::Timeout;
-        }
-        schedule_hrtimeout(deadline, clock);
-    };
-    set_current_state(SleepState::Running);
-    why
 }
 
 /// The waiters blocked on semaphore `n`: decrements, or waits for zero

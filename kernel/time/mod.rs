@@ -25,6 +25,7 @@ pub mod rtc;
 pub(crate) mod time_syscall;
 pub mod timer;
 pub mod timerfd;
+pub mod uapi;
 pub mod watchdog;
 
 use ::core::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
@@ -72,6 +73,20 @@ pub enum ClockId {
     /// CLOCK_TAI - realtime plus the TAI offset, read in the same
     /// seqlock pass
     Tai,
+}
+
+impl ClockId {
+    /// Current time of this clock in nanoseconds (clamped to `[0, KTIME_MAX]`).
+    pub fn now_ns(self) -> u64 {
+        match self {
+            ClockId::Monotonic => monotonic_ns(),
+            ClockId::Realtime => realtime_ns(),
+            ClockId::Tai => {
+                let ts = TIMEKEEPER.read(ClockId::Tai, TIMEKEEPER.get_read_cycles());
+                timespec_to_ns(ts.sec, i64::from(ts.nsec))
+            }
+        }
+    }
 }
 
 /// Placeholder function for uninitialized TSC reader
@@ -539,21 +554,6 @@ pub fn deadline_ms(ms: i32) -> Deadline {
         0 => Some(0),
         t => Some(deadline_after(monotonic_ns(), t as u64 * 1_000_000)),
     }
-}
-
-/// The deadline of a relative (sec, nsec) timeout; EINVAL if invalid
-/// (Linux poll_select_set_timeout)
-pub fn deadline_ts(sec: i64, nsec: i64) -> Result<Deadline, crate::util::error::KernelError> {
-    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
-        return Err(crate::util::error::KernelError::InvalidArgument);
-    }
-    if sec == 0 && nsec == 0 {
-        return Ok(Some(0));
-    }
-    Ok(Some(deadline_after(
-        monotonic_ns(),
-        timespec_to_ns(sec, nsec),
-    )))
 }
 
 /// CLOCK_REALTIME now in ns (0 before the epoch)

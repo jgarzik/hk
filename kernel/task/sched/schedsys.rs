@@ -11,7 +11,7 @@
 use crate::task::current::{current_euid, current_pgid, current_pid_ns, current_tid, current_uid};
 use crate::task::tasklist::TaskRef;
 use crate::task::{SchedParam, Task};
-use crate::time::time_syscall::LinuxTimespec;
+use crate::time::uapi::LinuxTimespec;
 use crate::uaccess::{UserPtr, access_ok};
 use crate::util::error::{KernelError, KernelResult};
 
