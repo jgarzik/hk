@@ -800,6 +800,7 @@ fn alloc_task_struct(spec: &CopySpec<'_>) -> KernelResult<UnpublishedTask> {
             } else {
                 0
             };
+            let mempolicy = me.task_lock().mempolicy();
             let task = Task::alloc(TaskInit {
                 tid: 0,
                 pid: group_pid,
@@ -812,7 +813,7 @@ fn alloc_task_struct(spec: &CopySpec<'_>) -> KernelResult<UnpublishedTask> {
                 mm: None,
                 alloc: TaskAlloc {
                     comm: me.comm(),
-                    mempolicy: me.task_lock().mempolicy(),
+                    mempolicy,
                 },
                 sig: crate::signal::TaskSignalState::new(),
                 inner,
