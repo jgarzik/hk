@@ -124,9 +124,88 @@ impl Eh {
         matches!(&self.ent, Ent::Req(q) if core::ptr::eq(Arc::as_ptr(q), r))
     }
 
+    /// Publish `t` as this entry's ehash key before inserting into a bucket.
+    /// For native IPv6 `Ent::Sk`, the full 32-byte address pair is stored on
+    /// `TcpSock.eh_v6` before the `Release` store of `key.ports`; `Ent::Tw`
+    /// and `Ent::Req` already hold their immutable `tuple`.
+    fn set_key(&self, t: &Tuple) {
+        let t = t.canonical();
+        let (fam, word, ports) = EhKey::encode(&t);
+        if fam == AF_INET6 {
+            let (IpAddr::V6(l), IpAddr::V6(r)) = (t.laddr, t.raddr) else {
+                unreachable!()
+            };
+            match &self.ent {
+                Ent::Sk(sk) => {
+                    for (slot, val) in sk.eh_v6.iter().zip(encode_v6_words(l, r)) {
+                        slot.store(val, Ordering::Relaxed);
+                    }
+                }
+                Ent::Tw(tw) => debug_assert_eq!(tw.tuple.canonical(), t),
+                Ent::Req(req) => debug_assert_eq!(req.tuple.canonical(), t),
+            }
+        }
+        self.key.set_raw(fam, word, ports);
+    }
+
+    /// True if this entry is hashed under `t` (lockless RCU or bucket lock).
+    fn matches(&self, t: &Tuple) -> bool {
+        let t = t.canonical();
+        let (fam, word, ports) = EhKey::encode(&t);
+        if !self.key.matches_raw(fam, word, ports) {
+            return false;
+        }
+        if fam != AF_INET6 {
+            return true;
+        }
+        let (IpAddr::V6(l), IpAddr::V6(r)) = (t.laddr, t.raddr) else {
+            return false;
+        };
+        match &self.ent {
+            Ent::Sk(sk) => {
+                let want = encode_v6_words(l, r);
+                sk.eh_v6
+                    .iter()
+                    .zip(want)
+                    .all(|(slot, w)| slot.load(Ordering::Relaxed) == w)
+            }
+            Ent::Tw(tw) => {
+                let twt = tw.tuple.canonical();
+                twt.laddr == t.laddr && twt.raddr == t.raddr
+            }
+            Ent::Req(req) => {
+                let rt = req.tuple.canonical();
+                rt.laddr == t.laddr && rt.raddr == t.raddr
+            }
+        }
+    }
+
     /// The tuple it was last hashed under
     fn tuple(&self) -> Tuple {
-        self.key.get()
+        let (fam, word, lport, rport) = self.key.get_raw();
+        if fam == AF_INET6 {
+            match &self.ent {
+                Ent::Sk(sk) => {
+                    let w = [
+                        sk.eh_v6[0].load(Ordering::Relaxed),
+                        sk.eh_v6[1].load(Ordering::Relaxed),
+                        sk.eh_v6[2].load(Ordering::Relaxed),
+                        sk.eh_v6[3].load(Ordering::Relaxed),
+                    ];
+                    let (l, r) = decode_v6_words(w);
+                    Tuple::v6(l, lport, r, rport)
+                }
+                Ent::Tw(tw) => tw.tuple.canonical(),
+                Ent::Req(req) => req.tuple.canonical(),
+            }
+        } else {
+            Tuple::v4(
+                Ipv4Addr((word >> 32) as u32),
+                lport,
+                Ipv4Addr(word as u32),
+                rport,
+            )
+        }
     }
 }
 
@@ -277,95 +356,86 @@ fn porthash(net: usize, port: u16) -> u64 {
     port::secure_hash(0x7463_7062_6861, &[net as u64, u64::from(port)])
 }
 
-/// An entry's ehash key (Linux sk_portpair / sk_addrpair / sk_v6_*): written
-/// before it is hashed, read by lockless lookups
+fn encode_v6_words(l: Ipv6Addr, r: Ipv6Addr) -> [u64; 4] {
+    let lb = l.octets();
+    let rb = r.octets();
+    [
+        u64::from_be_bytes([lb[0], lb[1], lb[2], lb[3], lb[4], lb[5], lb[6], lb[7]]),
+        u64::from_be_bytes([lb[8], lb[9], lb[10], lb[11], lb[12], lb[13], lb[14], lb[15]]),
+        u64::from_be_bytes([rb[0], rb[1], rb[2], rb[3], rb[4], rb[5], rb[6], rb[7]]),
+        u64::from_be_bytes([rb[8], rb[9], rb[10], rb[11], rb[12], rb[13], rb[14], rb[15]]),
+    ]
+}
+
+fn decode_v6_words(w: [u64; 4]) -> (Ipv6Addr, Ipv6Addr) {
+    let mut lb = [0u8; 16];
+    let mut rb = [0u8; 16];
+    lb[0..8].copy_from_slice(&w[0].to_be_bytes());
+    lb[8..16].copy_from_slice(&w[1].to_be_bytes());
+    rb[0..8].copy_from_slice(&w[2].to_be_bytes());
+    rb[8..16].copy_from_slice(&w[3].to_be_bytes());
+    (Ipv6Addr::from_bytes(lb), Ipv6Addr::from_bytes(rb))
+}
+
+fn v6_addr_digest(w: &[u64; 4]) -> u64 {
+    let mut h = w[0].wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17)
+        ^ w[1].wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(31)
+        ^ w[2].wrapping_mul(0x94d0_49bb_1331_11eb).rotate_left(47)
+        ^ w[3].wrapping_mul(0xd6e8_feb8_6659_fd93);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^ (h >> 27)
+}
+
+/// An entry's compact 16-byte ehash key (Linux `sk_portpair` / `sk_addrpair`),
+/// written before hashing and read by lockless lookups. For IPv4 `addrs` holds
+/// `(laddr << 32) | raddr` directly; for native IPv6 it holds a 64-bit digest
+/// of `(laddr, raddr)` and `Eh::matches` verifies the exact 32-byte address
+/// pair on `Eh.ent` only on a 96-bit `(ports, digest)` hit.
 pub(super) struct EhKey {
-    family: core::sync::atomic::AtomicU8,
+    addrs: core::sync::atomic::AtomicU64,
     ports: core::sync::atomic::AtomicU32,
-    addrs: [core::sync::atomic::AtomicU64; 4],
+    family: core::sync::atomic::AtomicU8,
 }
 
 impl EhKey {
     pub(super) const fn new() -> Self {
         Self {
-            family: core::sync::atomic::AtomicU8::new(0),
+            addrs: core::sync::atomic::AtomicU64::new(0),
             ports: core::sync::atomic::AtomicU32::new(0),
-            addrs: [
-                core::sync::atomic::AtomicU64::new(0),
-                core::sync::atomic::AtomicU64::new(0),
-                core::sync::atomic::AtomicU64::new(0),
-                core::sync::atomic::AtomicU64::new(0),
-            ],
+            family: core::sync::atomic::AtomicU8::new(0),
         }
     }
 
-    fn set(&self, t: &Tuple) {
-        let (fam, addrs, ports) = Self::encode(t);
+    fn set_raw(&self, fam: u8, word: u64, ports: u32) {
         self.family.store(fam, Ordering::Relaxed);
-        for (slot, val) in self.addrs.iter().zip(addrs) {
-            slot.store(val, Ordering::Relaxed);
-        }
+        self.addrs.store(word, Ordering::Relaxed);
         self.ports.store(ports, Ordering::Release);
     }
 
-    fn is(&self, t: &Tuple) -> bool {
-        let (fam, addrs, ports) = Self::encode(t);
-        if self.ports.load(Ordering::Acquire) != ports || self.family.load(Ordering::Relaxed) != fam
-        {
-            return false;
-        }
-        let n = if fam == AF_INET6 { 4 } else { 1 };
-        (0..n).all(|i| self.addrs[i].load(Ordering::Relaxed) == addrs[i])
+    fn matches_raw(&self, fam: u8, word: u64, ports: u32) -> bool {
+        self.ports.load(Ordering::Acquire) == ports
+            && self.family.load(Ordering::Relaxed) == fam
+            && self.addrs.load(Ordering::Relaxed) == word
     }
 
-    fn get(&self) -> Tuple {
+    fn get_raw(&self) -> (u8, u64, u16, u16) {
         let p = self.ports.load(Ordering::Acquire);
         let fam = self.family.load(Ordering::Relaxed);
-        let lport = (p >> 16) as u16;
-        let rport = p as u16;
-        if fam == AF_INET6 {
-            let mut lb = [0u8; 16];
-            let mut rb = [0u8; 16];
-            lb[0..8].copy_from_slice(&self.addrs[0].load(Ordering::Relaxed).to_be_bytes());
-            lb[8..16].copy_from_slice(&self.addrs[1].load(Ordering::Relaxed).to_be_bytes());
-            rb[0..8].copy_from_slice(&self.addrs[2].load(Ordering::Relaxed).to_be_bytes());
-            rb[8..16].copy_from_slice(&self.addrs[3].load(Ordering::Relaxed).to_be_bytes());
-            Tuple::v6(
-                Ipv6Addr::from_bytes(lb),
-                lport,
-                Ipv6Addr::from_bytes(rb),
-                rport,
-            )
-        } else {
-            let a = self.addrs[0].load(Ordering::Relaxed);
-            Tuple::v4(Ipv4Addr((a >> 32) as u32), lport, Ipv4Addr(a as u32), rport)
-        }
+        let word = self.addrs.load(Ordering::Relaxed);
+        (fam, word, (p >> 16) as u16, p as u16)
     }
 
-    fn encode(t: &Tuple) -> (u8, [u64; 4], u32) {
-        let t = t.canonical();
+    fn encode(t: &Tuple) -> (u8, u64, u32) {
         let ports = (u32::from(t.lport) << 16) | u32::from(t.rport);
         match (t.laddr, t.raddr) {
             (IpAddr::V6(l), IpAddr::V6(r)) => {
-                let lb = l.octets();
-                let rb = r.octets();
-                let a = [
-                    u64::from_be_bytes([lb[0], lb[1], lb[2], lb[3], lb[4], lb[5], lb[6], lb[7]]),
-                    u64::from_be_bytes([
-                        lb[8], lb[9], lb[10], lb[11], lb[12], lb[13], lb[14], lb[15],
-                    ]),
-                    u64::from_be_bytes([rb[0], rb[1], rb[2], rb[3], rb[4], rb[5], rb[6], rb[7]]),
-                    u64::from_be_bytes([
-                        rb[8], rb[9], rb[10], rb[11], rb[12], rb[13], rb[14], rb[15],
-                    ]),
-                ];
-                (AF_INET6, a, ports)
+                (AF_INET6, v6_addr_digest(&encode_v6_words(l, r)), ports)
             }
             (IpAddr::V4(l), IpAddr::V4(r)) => {
-                let a = [(u64::from(l.0) << 32) | u64::from(r.0), 0, 0, 0];
-                (AF_INET, a, ports)
+                (AF_INET, (u64::from(l.0) << 32) | u64::from(r.0), ports)
             }
-            _ => (0, [0; 4], ports),
+            _ => (0, 0, ports),
         }
     }
 }
@@ -472,7 +542,7 @@ impl TcpTables {
 
     /// `e` is this namespace's entry for `t`
     fn is(&self, e: &Eh, t: &Tuple) -> bool {
-        e.net == self.id() && e.key.is(t)
+        e.net == self.id() && e.matches(t)
     }
 
     /// Run `f` on `port`'s bucket of this namespace, made (GFP_ATOMIC,
@@ -648,7 +718,7 @@ impl TcpTables {
                 reuse = Some((w, r));
                 continue;
             }
-            eh.key.set(t);
+            eh.set_key(t);
             g.add_head_rcu(eh.clone());
             tcp_inuse(s, true);
             let Some(old) = old else {
@@ -733,7 +803,7 @@ impl TcpTables {
         if g.find(|x| self.is(x, &t)).is_some() {
             return false;
         }
-        eh.key.set(&t);
+        eh.set_key(&t);
         g.add_head_rcu(eh.clone());
         true
     }
@@ -759,7 +829,7 @@ impl TcpTables {
         if !ok {
             return false;
         }
-        eh.key.set(&t);
+        eh.set_key(&t);
         g.add_head_rcu(eh.clone());
         tcp_inuse(s, true);
         if let Some(u) = old.and_then(|o| g.del_rcu(&o)) {
@@ -799,7 +869,7 @@ impl TcpTables {
         loop {
             let e = head.find_rcu(&g, |x| self.is(x, t))?;
             let ent = e.get().ent.clone();
-            if e.get().key.is(t) {
+            if e.get().matches(t) {
                 return Some(ent);
             }
         }
@@ -829,7 +899,7 @@ impl TcpTables {
         });
         drop(c);
         let mib = &s.sk.net.mib;
-        tw_eh.key.set(&tw.tuple);
+        tw_eh.set_key(&tw.tuple);
         let mut g = self.ehead(&tw.tuple).lock();
         g.add_head_rcu(tw_eh.clone());
         mib.inuse_add(INUSE_TW, true);

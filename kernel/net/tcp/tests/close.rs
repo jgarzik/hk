@@ -474,6 +474,10 @@ fn time_wait_entry_is_compact() {
     // well under the control block
     let tw = crate::util::kalloc::arc_layout::<crate::net::tcp::timewait::TimeWait>().size();
     assert!(tw <= 512 && tw < cb, "Arc<TimeWait> {tw} B vs TcpCb {cb} B");
+    // `Arc<Eh>` must stay in `kmalloc-128` so TIME_WAIT slab overhead stays
+    // bounded under both default and lockdep builds.
+    let eh = crate::util::kalloc::arc_layout::<crate::net::tcp::table::Eh>().size();
+    assert!(eh <= 128, "Arc<Eh> {eh} B exceeds kmalloc-128");
 }
 
 #[test]

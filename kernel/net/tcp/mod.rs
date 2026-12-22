@@ -392,6 +392,11 @@ pub struct TcpSock {
     lh_link: NullsLink,
     bind_link: Link,
     by_bind: AtomicBool,
+    /// Full IPv6 `(laddr, raddr)` words for `table::Eh` lookups so `EhKey`
+    /// stays 16 B (`Arc<Eh> <= 128 B` in `kmalloc-128`). Written by
+    /// `Eh::set_key` before publishing `EhKey.ports` with `Release`; read
+    /// by `Eh::matches` / `Eh::tuple` after `Acquire` on `EhKey.ports`.
+    pub(super) eh_v6: [core::sync::atomic::AtomicU64; 4],
     /// Counted in its namespace's INUSE_TCP (`table::tcp_inuse`)
     pub(super) inuse: AtomicBool,
     /// The tables' references, dropped a grace period after unhashing
@@ -595,6 +600,7 @@ impl TcpSock {
             lh_link: NullsLink::new(),
             bind_link: Link::new(),
             by_bind: AtomicBool::new(false),
+            eh_v6: [const { core::sync::atomic::AtomicU64::new(0) }; 4],
             inuse: AtomicBool::new(false),
             rcu_puts: RcuPuts::new(),
             accept_link: Link::new(),
