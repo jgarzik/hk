@@ -96,17 +96,28 @@ pub fn rmap_walk(phys: u64, f: &mut RmapOne<'_>) -> bool {
     true
 }
 
+/// Result of attempting to unmap all PTEs referencing a folio (Linux `try_to_unmap`)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnmapResult {
+    /// All PTEs mapping the folio were cleared/replaced (`mapcount == 0`)
+    Unmapped,
+    /// At least one mapping is `VM_LOCKED` or the folio is DMA-pinned
+    Unevictable,
+    /// Could not complete unmap (chain lock contention, swap failure, or racing map)
+    Busy,
+}
+
 /// Replace every PTE mapping the locked swap-cache page `phys` by the
 /// swap entry `e` (Linux try_to_unmap_one): each swap PTE takes a slot
 /// reference, each PTE's page reference goes (the caller holds its own).
-/// Stops at a memory-locked VMA. True if no PTE maps the page any more:
-/// a mapping the walk did not find keeps the map count up, and the
-/// page is then never freed.
-pub fn try_to_unmap(phys: u64, e: crate::mm::SwapEntry) -> bool {
+/// Stops at a memory-locked VMA or DMA-pinned page.
+pub fn try_to_unmap(phys: u64, e: crate::mm::SwapEntry) -> UnmapResult {
+    let mut unevictable = false;
     rmap_walk(phys, &mut |mm, avc, addr, t, pte| {
         // Pinned since reclaim checked (under this PTE lock, which a pin
         // takes): keep it mapped
         if avc.locked || crate::mm::vma::gup::maybe_dma_pinned(phys) {
+            unevictable = true;
             return false;
         }
         if !crate::mm::reclaim::swap::swapfile::swap_duplicate(e) {
@@ -130,7 +141,13 @@ pub fn try_to_unmap(phys: u64, e: crate::mm::SwapEntry) -> bool {
         crate::FRAME_ALLOCATOR.decref(phys);
         true
     });
-    phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.mapcount() == 0)
+    if phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.mapcount() == 0) {
+        UnmapResult::Unmapped
+    } else if unevictable {
+        UnmapResult::Unevictable
+    } else {
+        UnmapResult::Busy
+    }
 }
 
 /// Atomically clear the accessed/young bit on PTE `p` mapping `phys` (PTE lock
@@ -162,20 +179,23 @@ pub enum FolioRef {
     /// First PTE access (e.g. instantiating fault): clear young, mark
     /// `PG_REFERENCED`, and rotate on the inactive list for a second chance
     Keep,
-    /// Accessed more than once or in a `VM_LOCKED` VMA: promote to active list
+    /// Accessed more than once: promote to active list
     Activate,
+    /// Mapped in a `VM_LOCKED` VMA: unevictable
+    Unevictable,
 }
 
 /// Linux `folio_check_references`: distinguish one-shot instantiating faults
 /// (rotate on inactive with `PG_REFERENCED` set) from genuinely hot pages
-/// (second access promotes to active) and cold pages (no PTE refs -> reclaim).
+/// (second access promotes to active), `VM_LOCKED` mappings (unevictable),
+/// and cold pages (no PTE refs -> reclaim).
 pub fn check_references(
     pg: &crate::mm::alloc::page::Page,
     referenced_ptes: usize,
     vm_locked: bool,
 ) -> FolioRef {
     if vm_locked {
-        return FolioRef::Activate;
+        return FolioRef::Unevictable;
     }
     let referenced_folio = pg.test_clear_referenced();
     if referenced_ptes > 0 {
@@ -260,20 +280,19 @@ pub fn folio_referenced_file(
 
 /// Unmap every PTE mapping page-cache page `(m, index, phys)` via `m.i_mmap`
 /// (Linux `try_to_unmap` for file/shmem pages). Preserves hardware dirty bit
-/// into the page's `PG_DIRTY` flag before clearing the PTE. Returns `false` if
-/// any mapping is `VM_LOCKED`, DMA-pinned, or `i_mmap` could not be trylocked.
+/// into the page's `PG_DIRTY` flag before clearing the PTE.
 pub fn try_to_unmap_file(
     m: &crate::mm::cache::filemap::AddressSpace,
     index: u64,
     phys: u64,
-) -> bool {
+) -> UnmapResult {
     use crate::arch::paging;
     let reclaiming = crate::task::current::current().has_flag(crate::task::pf::MEMALLOC);
     let Some(chain) = m.i_mmap.read_for(reclaiming) else {
-        return false;
+        return UnmapResult::Busy;
     };
     let mut dirtied = false;
-    let mut ok = true;
+    let mut status = UnmapResult::Unmapped;
     for (avc, snap, tables) in chain.entries() {
         let Some(addr) = snap.address(index) else {
             continue;
@@ -293,7 +312,7 @@ pub fn try_to_unmap_file(
                 break;
             }
             if snap.locked || crate::mm::vma::gup::maybe_dma_pinned(phys) {
-                ok = false;
+                status = UnmapResult::Unevictable;
                 break;
             }
             match p.compare_exchange(cur, 0, Ordering::AcqRel, Ordering::Acquire) {
@@ -314,7 +333,7 @@ pub fn try_to_unmap_file(
         if decref {
             crate::FRAME_ALLOCATOR.decref(phys);
         }
-        if !ok {
+        if status != UnmapResult::Unmapped {
             break;
         }
     }
@@ -322,7 +341,7 @@ pub fn try_to_unmap_file(
     if dirtied {
         crate::mm::cache::filemap::dirty_page(m, phys);
     }
-    ok
+    status
 }
 
 /// Swap the entry `p` (last seen as `pte`) from mapping `phys` to the

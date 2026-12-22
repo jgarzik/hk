@@ -2480,44 +2480,60 @@ pub struct Zone {
   reached 0 is left for `page_freed`, which takes the lock and unlinks
   it. Reclaim never takes an mmap_lock while holding it.
 
-#### Reclaim (mm/reclaim/vmscan.rs, mm/cache/filemap.rs; Linux mm/vmscan.c)
+#### Reclaim (mm/reclaim/vmscan.rs, mm/cache/filemap.rs, mm/cache/shmem.rs; Linux mm/vmscan.c)
 
-- `shrink_folio_list` works on pages it isolated (each with a
-  reference) and holds no lock between pages.
-  - Anon page: page lock by trylock (never waits), PTE accessed check
-    (`folio_referenced_anon`: `AnonVmaRoot.rwsem` read -> PTE lock),
-    swap cache add (cache lock, then slot counts), reverse map
-    (`AnonVmaRoot.rwsem` read -> PTE lock -> slot counts, TLB flush),
-    swap write with only the page lock held (block I/O sleeps), and the
-    delete with its count frozen under the cache lock.
-  - File page (`filemap::reclaim_file_page`): page lock by trylock
-    (never waits), `host_igrab` + `super_trylock_shared` (`s_umount`
-    read trylock so unmount never deadlocks), PTE accessed check and
-    unmap (`i_mmap` read -> PTE lock, propagating hardware dirty bit),
-    dirty writeback (`Aops::writepage` with only page lock + `s_umount`
-    read held), `filemap_release_folio` (strips buffer heads under page
-    lock + `i_private_lock`), and refcount freeze (`2 -> 0`) + XArray
-    erase under `i_pages.lock()`. `s_umount` and the `InodeRef` are
-    always dropped AFTER releasing the page lock so a final `iput`
-    never nests under a page lock.
-  - Shmem/tmpfs page (`filemap::reclaim_shmem_page`, `PG_SWAPBACKED` on
-    `InactiveAnon`/`ActiveAnon` for `AS_SHMEM` mappings; `noswap` tmpfs
-    keeps `AS_UNEVICTABLE`): page lock by trylock -> `host_igrab` ->
-    `folio_referenced_file` / `try_to_unmap_file` (`i_mmap` read -> PTE
-    lock, clearing PTEs to 0) -> `get_swap_page` + `swap_write_page`
-    (only page lock held during I/O) -> `swap_duplicate` -> refcount
-    freeze (`2 -> 0`) + replace `i_pages[index]` with `xa_mk_swap(e)`
-    under `i_pages.lock()` -> `swapcache_clear(e)` outside `i_pages` ->
-    drop `InodeRef` after unlocking. Swap-in (`shmem_swapin`) installs a
-    locked `!PG_UPTODATE` page into `i_pages` under `i_pages.lock()`
-    (under `invalidate_lock` read on read/fault/unuse), performs
-    `swap_read_page` under the page lock, marks uptodate, and calls
-    `swap_free(e)`. `swapoff` (`filemap::unuse_shmem`) iterates
-    superblocks (`s_umount` read) and `s_inodes` to swap back entries
-    belonging to the deactivated swap device.
-  - Neither path ever takes an `mmap_lock` (callers may hold one for
-    reading: `MADV_PAGEOUT`, a fault's direct reclaim), and neither
-    holds any spinlock across I/O or a sleeping lock.
+- `shrink_folio_list` runs one unified Linux-shaped pipeline over isolated
+  folios (each holding an isolation reference) and holds no lock between
+  pages (`ReclaimFate`: `Reclaimed`, `Activate`, `Keep`, `Unevictable`).
+  - Common entry: page lock by trylock (never waits), DMA-pin check
+    (`maybe_dma_pinned`), and `PG_WRITEBACK` check.
+  - Classification & pinning: anon pages classify via `PG_ANON`; non-anon
+    page-cache pages call `filemap::classify_reclaim_folio` (checks
+    `PG_UPTODATE`, `locked_mapping`, `AS_UNEVICTABLE`, `AS_SHMEM`, and
+    `host_igrab`). Regular file pages additionally take
+    `super_trylock_shared` (`s_umount` read trylock so unmount never
+    deadlocks). Drop order is strictly `PG_locked` -> `s_umount` -> `iput`
+    on every path (including early returns).
+  - Reference check (`rmap::check_references`): honors
+    `opts.ignore_references` (`MADV_PAGEOUT`) uniformly for anon, shmem,
+    and file pages; otherwise checks PTE accessed bits
+    (`folio_referenced_anon`: `AnonVmaRoot.rwsem` read -> PTE lock;
+    `folio_referenced_file`: `i_mmap` read -> PTE lock).
+  - Unmap (`try_to_unmap` / `try_to_unmap_file`): anon allocates a swap
+    slot and inserts into the swap cache (`add_to_swap`: cache lock, then
+    slot counts) before replacing PTEs with swap entries; file and shmem
+    clear PTEs to 0 via `i_mmap` (propagating hardware dirty bits). Any
+    `VM_LOCKED` or DMA-pinned mapping stops unmap as `Unevictable`.
+  - Kind-specific writeout/swapout (`pageout`):
+    - Anon: `swap_write_page` with only `PG_locked` held (block I/O sleeps).
+    - File: `filemap::reclaim_writepage` (`Aops::writepage` with only
+      `PG_locked` + `s_umount` read held; permitted ONLY for `kswapd0` via
+      `ScanControl.may_writepage`).
+    - Shmem/tmpfs (`PG_SWAPBACKED` on `InactiveAnon`/`ActiveAnon` for
+      `AS_SHMEM` mappings; `noswap` tmpfs keeps `AS_UNEVICTABLE`):
+      `shmem::shmem_pageout` allocates a swap slot, writes via
+      `swap_write_page` (only `PG_locked` held during I/O), and takes the
+      XArray slot ref (`swap_duplicate`).
+  - Shared `remove_mapping` + free: anon calls `swap_state::delete_frozen`
+    under the swap-cache lock; file and shmem share `filemap::remove_mapping`
+    (`filemap_release_folio` under `PG_locked` + `i_private_lock` for regular
+    files, then refcount freeze `2 -> 0` + XArray erase or `xa_mk_swap(e)`
+    replacement under `i_pages.lock()`, followed by `swapcache_clear(e)`
+    outside `i_pages` for shmem). Frozen folios unlock via `unlock_frozen`
+    and free via `FRAME_ALLOCATOR.free_frozen` (uncharging memcg in
+    `page_alloc::release`).
+  - Swap-in (`shmem_swapin`) installs a locked `!PG_UPTODATE` page into
+    `i_pages` under `i_pages.lock()` (under `invalidate_lock` read on
+    read/fault/unuse), performs `swap_read_page` under the page lock, marks
+    uptodate, and calls `swap_free(e)`. `swapoff` (`filemap::unuse_shmem`)
+    iterates superblocks (`s_umount` read) and `s_inodes` to swap back
+    entries belonging to the deactivated swap device.
+  - Global (`try_to_free_pages`) and memcg (`try_to_free_memcg_pages`)
+    direct reclaim share one `do_try_to_free_pages(sc: &mut ScanControl)`
+    priority loop (`DEF_PRIORITY..=0`, parameterized by `sc.target_memcg`).
+  - No reclaim path ever takes an `mmap_lock` (callers may hold one for
+    reading: `MADV_PAGEOUT`, a fault's direct reclaim), and none holds any
+    spinlock across I/O or a sleeping lock.
 - `kswapd0` (`KSWAPD_WAIT`, `WaitQueue` with `IrqSpinlock`, `pf::KSWAPD`):
   woken from `page_alloc` in any context (including atomic/softirq/IRQ,
   outside allocator and run-queue locks) when an allocation finds no

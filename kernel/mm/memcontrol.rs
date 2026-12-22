@@ -323,6 +323,34 @@ pub struct MemoryState {
 }
 
 impl MemoryState {
+    /// Host-test constructor for a standalone `MemoryState`
+    #[cfg(test)]
+    pub(crate) fn new_for_test(slot_id: u16, parent: Option<Arc<MemoryState>>) -> Arc<Self> {
+        Arc::new(Self::with_slot(slot_id, parent))
+    }
+
+    /// Host-test breakdown usage for `kind` in bytes
+    #[cfg(test)]
+    pub(crate) fn kind_bytes(&self, kind: ChargeKind) -> u64 {
+        self.kind_counter(kind).load(Ordering::Relaxed).max(0) as u64
+    }
+
+    /// Host-test hierarchical charge helper
+    #[cfg(test)]
+    pub(crate) fn charge_for_test(
+        self: &Arc<Self>,
+        pages: u64,
+        kind: ChargeKind,
+    ) -> Result<(), Arc<MemoryState>> {
+        try_charge_hierarchy(self, (pages * PAGE_BYTES) as i64, kind, false)
+    }
+
+    /// Host-test hierarchical uncharge helper
+    #[cfg(test)]
+    pub(crate) fn uncharge_for_test(&self, pages: u64, kind: ChargeKind) {
+        uncharge_hierarchy(self, (pages * PAGE_BYTES) as i64, kind);
+    }
+
     fn with_slot(slot_id: u16, parent: Option<Arc<MemoryState>>) -> Self {
         Self {
             slot_id,

@@ -4,13 +4,13 @@
 use core::sync::atomic::Ordering;
 
 use super::filemap::{
-    AS_SHMEM, AS_UNEVICTABLE, AddressSpace, FileReclaim, Lookup, PAGE_SIZE, count_file, find_get,
-    grab, host_igrab, locked_mapping, lookup_entry, page, put_page, remove, set_uptodate, uptodate,
+    AS_SHMEM, AddressSpace, Lookup, PAGE_SIZE, count_file, find_get, grab, lookup_entry, page,
+    put_page, remove, set_uptodate, uptodate,
 };
 use crate::FRAME_ALLOCATOR;
 use crate::fs::inode::Inode;
 use crate::mm::PhysAddr;
-use crate::mm::alloc::page::{Folio, LockedFolio, PG_LOCKED, PG_SWAPBACKED, PageGuard};
+use crate::mm::alloc::page::{Folio, LockedFolio, PG_LOCKED, PG_SWAPBACKED};
 use crate::mm::reclaim::swap::swap_entry::SwapEntry;
 use crate::util::error::KernelError;
 
@@ -202,71 +202,26 @@ fn undo_falloc(m: &AddressSpace, first: u64, last: u64) {
     }
 }
 
-/// Swap out one isolated tmpfs/shmem page (Linux `shmem_writeout`):
-/// checks references, unmaps PTEs via `i_mmap`, allocates a swap slot, writes
-/// the page to swap, freezes refcount `2 -> 0` under `i_pages.lock()`, and
-/// replaces the XArray entry with `xa_mk_swap(e)` (keeping tmpfs `used_blocks`
-/// charged while swapped).
-pub fn reclaim_shmem_page(phys: u64, io: bool, ignore_references: bool) -> FileReclaim {
-    if !io {
-        return FileReclaim::Keep { active: false };
-    }
-    // Declare `inode` before `guard` so `PG_locked` always unlocks before `iput`.
-    let inode;
-    let Some(guard) = PageGuard::try_lock(PhysAddr::new(phys)) else {
-        return FileReclaim::Keep { active: false };
-    };
-    if crate::mm::vma::gup::maybe_dma_pinned(phys) {
-        return FileReclaim::Keep { active: true };
-    }
-    // Never swap out a `!PG_UPTODATE` page (e.g. an unzeroed `fallocate`
-    // placeholder), or subsequent `shmem_swapin()` would mark stale RAM uptodate.
-    if !uptodate(phys) {
-        return FileReclaim::Keep { active: false };
-    }
+/// Allocate a swap slot, write the unmapped locked shmem page `phys` to swap,
+/// and acquire the XArray swap-slot reference (`SWAP_HAS_CACHE | 1`) in
+/// preparation for `filemap::remove_mapping(..., Some(e))` (Linux
+/// `shmem_writeout`).
+///
+/// Called by `vmscan::shrink_folio_list` after locking, reference checking,
+/// and unmapping via `i_mmap`. Returns `None` if another holder holds a
+/// refcount (`> 2`), swap space is full, or swap I/O fails.
+pub fn shmem_pageout(phys: u64) -> Option<SwapEntry> {
     let pg = page(phys);
-    // SAFETY: page lock is held; we release it only after last use of `m`.
-    let Some(m_ptr) = (unsafe { locked_mapping(phys) }).map(core::ptr::from_ref) else {
-        return FileReclaim::Keep { active: false };
-    };
-    // SAFETY: `m_ptr` points to the page's `AddressSpace`, kept live while
-    // `phys` is locked (and pinned by `inode` below).
-    let m = unsafe { &*m_ptr };
-    if !m.has_flag(AS_SHMEM) || m.has_flag(AS_UNEVICTABLE) {
-        return FileReclaim::Keep { active: true };
-    }
-    inode = match host_igrab(m) {
-        Some(i) => i,
-        None => return FileReclaim::Keep { active: false },
-    };
-    let m = inode.i_mapping();
-    let index = pg.index.load(Ordering::Relaxed);
-
-    if !ignore_references {
-        let (refs, locked, _exec) = crate::mm::vma::rmap::folio_referenced_file(m, index, phys);
-        match crate::mm::vma::rmap::check_references(pg, refs, locked) {
-            crate::mm::vma::rmap::FolioRef::Activate => return FileReclaim::Keep { active: true },
-            crate::mm::vma::rmap::FolioRef::Keep => return FileReclaim::Keep { active: false },
-            crate::mm::vma::rmap::FolioRef::Reclaim => {}
-        }
-    }
-
-    if !crate::mm::vma::rmap::try_to_unmap_file(m, index, phys) {
-        return FileReclaim::Keep { active: true };
-    }
-
     // Fast-fail before allocating swap / doing I/O if another reader holds a ref
     if pg.refcount.load(Ordering::Acquire) > 2 {
-        return FileReclaim::Keep { active: false };
+        return None;
     }
 
-    let Some(e) = crate::mm::reclaim::swap::swapfile::get_swap_page() else {
-        return FileReclaim::Keep { active: false };
-    };
+    let e = crate::mm::reclaim::swap::swapfile::get_swap_page()?;
 
     if crate::mm::reclaim::swap::swapfile::swap_write_page(e, phys).is_err() {
         crate::mm::reclaim::swap::swapfile::swapcache_clear(e);
-        return FileReclaim::Keep { active: false };
+        return None;
     }
 
     // Take the shmem XArray's swap-slot reference (count becomes SWAP_HAS_CACHE | 1)
@@ -275,42 +230,10 @@ pub fn reclaim_shmem_page(phys: u64, io: bool, ignore_references: bool) -> FileR
     // immediately, our `swapcache_clear(e)` drops the slot cleanly to 0.
     if !crate::mm::reclaim::swap::swapfile::swap_duplicate(e) {
         crate::mm::reclaim::swap::swapfile::swapcache_clear(e);
-        return FileReclaim::Keep { active: false };
+        return None;
     }
 
-    let frozen = {
-        let mut pages = m.i_pages.lock();
-        if pg.mapping.load(Ordering::Acquire) == m.key()
-            && pages.load(index) == phys
-            && pg
-                .refcount
-                .compare_exchange(2, 0, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            let old = pages.store(index, xa_mk_swap(e), &mut || None);
-            debug_assert_eq!(old, Some(phys));
-            pg.mapping.store(0, Ordering::Release);
-            crate::sync::Sole::sole_add(&m.nrpages, u64::MAX);
-            crate::sync::Sole::sole_add(&m.swapped, 1);
-            true
-        } else {
-            false
-        }
-    };
-
-    if frozen {
-        crate::mm::reclaim::swap::swapfile::swapcache_clear(e);
-        // Swapped shmem pages leave RAM (NR_FILE_PAGES / NR_SHMEM decrease),
-        // while tmpfs `used_blocks` remains charged until truncated/evicted.
-        count_file(m, -1);
-        guard.unlock_frozen();
-        FRAME_ALLOCATOR.free_frozen(phys);
-        FileReclaim::Freed
-    } else {
-        crate::mm::reclaim::swap::swapfile::swap_free(e);
-        crate::mm::reclaim::swap::swapfile::swapcache_clear(e);
-        FileReclaim::Keep { active: false }
-    }
+    Some(e)
 }
 
 /// `swapoff`: swap back in every shmem page residing on swap device `ty`

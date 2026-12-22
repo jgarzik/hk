@@ -234,14 +234,16 @@ fn can_do_file_pageout(vma: &Vma) -> bool {
         || crate::fs::dac::generic_permission(&cred, &inode, crate::fs::dac::MAY_WRITE).is_ok()
 }
 
-/// MADV_COLD (deactivate) or MADV_PAGEOUT (reclaim) the anonymous or
-/// caller-writable shmem pages of [start, end) that this mapping alone maps
+/// MADV_COLD (deactivate) or MADV_PAGEOUT (reclaim) the anonymous, shmem, or
+/// caller-writable file pages of [start, end) that this mapping alone maps
 /// (Linux madvise_cold_or_pageout_pte_range), mm lock held for reading: 2MB
 /// pages are split first, the pages taken off the LRU under each
 /// table's PTE lock, then reclaimed with no spinlock held (the swap
 /// writes sleep), one table's worth at a time like Linux's per-PMD
-/// reclaim_pages. Without swap, PAGEOUT leaves anonymous memory alone.
+/// reclaim_pages. Without swap, PAGEOUT skips anonymous and shmem pages
+/// while still reclaiming clean file pages.
 fn cold_or_pageout(vma: &Vma, owner: &Mm, t: PgTables<'_>, start: u64, end: u64, pageout: bool) {
+    let has_file = vma.file().is_some();
     let is_shmem = vma.file().is_some_and(|f| {
         f.get_inode()
             .is_some_and(|i| i.i_mapping().has_flag(crate::mm::cache::filemap::AS_SHMEM))
@@ -251,10 +253,12 @@ fn cold_or_pageout(vma: &Vma, owner: &Mm, t: PgTables<'_>, start: u64, end: u64,
     if pageout && !is_anon(vma) && vma.is_shared() && !file_ok {
         return;
     }
-    let shmem_ok = is_shmem && (!pageout || file_ok);
-    if (!vma.has_anon_vma() && !shmem_ok)
-        || (pageout && crate::mm::reclaim::swap::swapfile::swap_totals().0 == 0)
-    {
+    let has_swap = crate::mm::reclaim::swap::swapfile::swap_totals().0 > 0;
+    let file_pages_ok = has_file && (!pageout || file_ok);
+    if !vma.has_anon_vma() && !file_pages_ok {
+        return;
+    }
+    if pageout && !has_swap && (is_anon(vma) || is_shmem || !file_ok) {
         return;
     }
     crate::mm::reclaim::lru::lru_add_drain_all();
@@ -262,6 +266,7 @@ fn cold_or_pageout(vma: &Vma, owner: &Mm, t: PgTables<'_>, start: u64, end: u64,
         mm: owner,
         pageout,
         anon_only: pageout && !file_ok,
+        has_swap,
         pages: Vec::new(),
     };
     let _ = crate::mm::pgtable::pagewalk::walk_pte_range(t, start, end, &mut w);
@@ -279,6 +284,8 @@ struct Cold<'a> {
     /// Linux `pageout_anon_only_filter`: skip non-anon (shared/file/shmem)
     /// pages when the caller lacks write/owner access to the backing file.
     anon_only: bool,
+    /// True when at least one swap device is active
+    has_swap: bool,
     pages: Vec<u64>,
 }
 
@@ -317,7 +324,7 @@ impl crate::mm::pgtable::pagewalk::PteWalk for Cold<'_> {
     }
 
     fn pte(&mut self, e: &AtomicU64, _: u64) -> Result<(), Self::Err> {
-        if let Some(phys) = own_page(e, self.anon_only) {
+        if let Some(phys) = own_page(e, self.anon_only, self.pageout, self.has_swap) {
             if !self.pageout {
                 crate::mm::reclaim::lru::deactivate(phys);
             } else if self.pages.len() < self.pages.capacity()
@@ -331,9 +338,9 @@ impl crate::mm::pgtable::pagewalk::PteWalk for Cold<'_> {
     }
 }
 
-/// The anonymous or shmem page the entry `e` maps, if no other PTE maps it
-/// (Linux skips shared folios: folio_maybe_mapped_shared), PTE lock held
-fn own_page(e: &AtomicU64, anon_only: bool) -> Option<u64> {
+/// The anonymous, shmem, or LRU file page the entry `e` maps, if no other PTE
+/// maps it (Linux skips shared folios: folio_maybe_mapped_shared), PTE lock held
+fn own_page(e: &AtomicU64, anon_only: bool, pageout: bool, has_swap: bool) -> Option<u64> {
     use crate::arch::paging;
     let pte = e.load(Ordering::Acquire);
     if !paging::pte_present(pte) {
@@ -341,7 +348,22 @@ fn own_page(e: &AtomicU64, anon_only: bool) -> Option<u64> {
     }
     let phys = paging::pte_addr(pte);
     crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys))
-        .filter(|pg| pg.mapcount() == 1 && (pg.is_anon() || (!anon_only && pg.is_swapbacked())))
+        .filter(|pg| {
+            if pg.mapcount() != 1 {
+                return false;
+            }
+            if pg.is_anon() {
+                return !pageout || has_swap;
+            }
+            if anon_only {
+                return false;
+            }
+            if pg.is_swapbacked() {
+                !pageout || has_swap
+            } else {
+                pg.is_on_lru()
+            }
+        })
         .map(|_| phys)
 }
 
