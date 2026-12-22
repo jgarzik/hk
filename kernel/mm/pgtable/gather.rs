@@ -13,8 +13,9 @@
 //! the address space (`mm::pgtable::tlb`): a CPU already past it skips it, one
 //! that missed several flushes everything once.
 
+use super::UserTables;
 use super::tlb::{self, PAGE_SHIFT, PMD_SHIFT};
-use crate::arch::{Leaf, paging};
+use crate::arch::Leaf;
 use crate::mm::{Mm, PAGE_SIZE};
 use crate::util::kmem::KVec;
 
@@ -80,7 +81,7 @@ pub struct Gather<'a> {
     /// (Linux tlb->active)
     active: usize,
     /// Detached page tables to free after the flush (exit)
-    tables: Option<paging::UserTables>,
+    tables: Option<UserTables>,
     /// Emptied page-table frames unlinked by munmap, freed after the
     /// flush (Linux tlb_remove_table)
     table_frames: alloc::vec::Vec<u64>,
@@ -132,7 +133,7 @@ impl<'a> Gather<'a> {
 
     /// The user tables were detached: free them, and what they still
     /// map, after the flush (Linux free_pgtables + tlb_remove_table)
-    pub fn free_tables(&mut self, t: paging::UserTables) {
+    pub fn free_tables(&mut self, t: UserTables) {
         self.freed_tables = true;
         self.tables = Some(t);
     }

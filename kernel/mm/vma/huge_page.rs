@@ -131,7 +131,6 @@ pub fn free_deposits(table: u64) {
 /// Returns the physical base of the split page; None if `pmd` maps no
 /// 2MB page.
 pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Option<u64> {
-    use crate::arch::paging;
     assert_eq!(mm.pgd(), pmd.pgd(), "2MB entry of another mm");
     if !pmd.huge() {
         return None;
@@ -168,7 +167,7 @@ pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Option<u64> {
     // is the value cleared
     // SAFETY: `pt` is the withdrawn deposit or the spare, ours and in
     // no table yet
-    let base = unsafe { paging::split_table(pt, old) };
+    let base = unsafe { crate::mm::pgtable::split_table(pt, old) };
     // The 512 pages are separate pages (refcounts, rmap) before any walker
     // can see them: a zap waiting out PMD_SPLITTING frees them through
     // the table the moment it appears (Linux __split_huge_pmd_locked:

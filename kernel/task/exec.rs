@@ -9,7 +9,9 @@ use crate::fs::file::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::arch::{PageFlags, PageTable, phys_to_virt};
+use crate::arch::phys_to_virt;
+use crate::mm::pgtable::PgTables;
+use crate::mm::{Mm, Prot};
 
 use super::current::{self, current};
 use super::sched;
@@ -158,7 +160,7 @@ pub struct ExecInfo<'a> {
 
 /// Writes the initial stack image through the new page table
 struct StackWriter<'a> {
-    pt: &'a ArchPageTable,
+    tables: PgTables<'a>,
     /// Next free byte below the data written so far
     top: u64,
 }
@@ -170,7 +172,7 @@ impl StackWriter<'_> {
         while done < data.len() {
             let at = va + done as u64;
             let n = ((PAGE_SIZE - at % PAGE_SIZE) as usize).min(data.len() - done);
-            let phys = self.pt.translate(at).ok_or(KernelError::BadAddress)?;
+            let phys = self.tables.translate(at).ok_or(KernelError::BadAddress)?;
             // SAFETY: `phys` is a stack frame of the new address space,
             // mapped above, and `n` bytes stay within its page
             unsafe {
@@ -341,13 +343,8 @@ impl StackSize {
 
 /// Map the new image's page `frame` at `va`: the address space frees it
 /// from then on. It is freed here if a page table cannot be allocated
-fn map_frame(
-    page_table: &mut ArchPageTable,
-    va: u64,
-    frame: u64,
-    flags: PageFlags,
-) -> KernelResult<()> {
-    if page_table.map_with_alloc(va, frame, flags).is_err() {
+fn map_frame(mm: &Mm, tables: PgTables<'_>, va: u64, frame: u64, prot: Prot) -> KernelResult<()> {
+    if tables.map_user_page(mm, va, frame, prot).is_err() {
         crate::FRAME_ALLOCATOR.free(frame);
         return Err(KernelError::OutOfMemory);
     }
@@ -356,7 +353,8 @@ fn map_frame(
 }
 
 fn setup_user_stack(
-    page_table: &mut ArchPageTable,
+    mm: &Mm,
+    tables: PgTables<'_>,
     argv: &ArgStrings,
     envp: &ArgStrings,
     info: &ExecInfo<'_>,
@@ -374,12 +372,11 @@ fn setup_user_stack(
         unsafe {
             ::core::ptr::write_bytes(crate::arch::phys_to_virt(frame), 0, PAGE_SIZE as usize);
         }
-        let flags = PageFlags::READ | PageFlags::WRITE | PageFlags::USER;
-        map_frame(page_table, va, frame, flags)?;
+        map_frame(mm, tables, va, frame, Prot::READ | Prot::WRITE)?;
     }
 
     let mut w = StackWriter {
-        pt: page_table,
+        tables,
         top: STACK_TOP - 8, // NULL end marker (Linux)
     };
     let execfn = w.push_str(info.execfn)?;
@@ -413,7 +410,7 @@ fn setup_user_stack(
     // cache for the user mapping)
     let mut va = sp & !(PAGE_SIZE - 1);
     while va < STACK_TOP {
-        if let Some(phys) = page_table.translate(va) {
+        if let Some(phys) = tables.translate(va) {
             crate::arch::paging::sync_page(phys & !(PAGE_SIZE - 1), false);
         }
         va += PAGE_SIZE;
@@ -463,10 +460,11 @@ fn highest_gap(spans: &mut [(u64, u64)], top: u64, low: u64) -> Option<u64> {
 /// sigtramp), mapped read+exec in free space clear of the new image's
 /// `vmas`; its VMA
 fn map_sigpage(
-    page_table: &mut ArchPageTable,
+    mm: &Mm,
+    tables: PgTables<'_>,
     vmas: &[crate::mm::Vma],
 ) -> KernelResult<Option<crate::mm::Vma>> {
-    use crate::mm::{Prot, VmFlags};
+    use crate::mm::VmFlags;
     let Some(code) = crate::arch::signal::SIGPAGE else {
         return Ok(None);
     };
@@ -482,8 +480,7 @@ fn map_sigpage(
         }
     }
     crate::arch::paging::sync_page(frame, true);
-    let flags = PageFlags::READ | PageFlags::EXECUTE | PageFlags::USER;
-    map_frame(page_table, va, frame, flags)?;
+    map_frame(mm, tables, va, frame, Prot::READ | Prot::EXEC)?;
     let vma = anon_vma(va, va + PAGE_SIZE, Prot::READ | Prot::EXEC).with_flags(VmFlags::SIGPAGE);
     Ok(Some(vma))
 }
@@ -758,7 +755,8 @@ fn interp_base(interp: &ElfExecutable, prog: &ElfExecutable, prog_base: u64) -> 
 fn load_elf_segments(
     elf: &ElfExecutable,
     image: &FileImage<'_>,
-    page_table: &mut ArchPageTable,
+    mm: &Mm,
+    tables: PgTables<'_>,
     base_addr: u64,
     lazy: bool,
 ) -> KernelResult<u64> {
@@ -769,12 +767,12 @@ fn load_elf_segments(
         } else {
             None
         };
-        let mut flags = PageFlags::READ | PageFlags::USER;
+        let mut prot = Prot::READ;
         if seg.flags.write {
-            flags |= PageFlags::WRITE;
+            prot |= Prot::WRITE;
         }
         if seg.flags.execute {
-            flags |= PageFlags::EXECUTE;
+            prot |= Prot::EXEC;
         }
         let mut va = sp.start;
         while va < sp.end {
@@ -783,7 +781,7 @@ fn load_elf_segments(
                 // The kernel wrote it: code reaches the instruction
                 // caches (arm64; Linux __sync_icache_dcache)
                 crate::arch::paging::sync_page(frame, seg.flags.execute);
-                map_frame(page_table, va, frame, flags)?;
+                map_frame(mm, tables, va, frame, prot)?;
             }
             va += PAGE_SIZE;
         }
@@ -834,7 +832,7 @@ fn apply_relocations(
     elf: &ElfExecutable,
     image: &FileImage<'_>,
     base_addr: u64,
-    page_table: &ArchPageTable,
+    tables: PgTables<'_>,
 ) {
     elf.for_each_relocation(image, &mut |reloc| {
         // The 8-byte store must stay inside one user page of the image:
@@ -847,7 +845,7 @@ fn apply_relocations(
         }
         let value = (base_addr as i64).wrapping_add(reloc.addend) as u64;
 
-        if let Some(phys) = page_table.translate(target_vaddr) {
+        if let Some(phys) = tables.translate(target_vaddr) {
             // SAFETY: `target_vaddr` is 8-byte aligned and translated to a
             // newly allocated page owned exclusively by the not-yet-running
             // exec address space.
@@ -1398,48 +1396,42 @@ fn load_exec_image(
     let maps = |f: &File| f.get_inode().is_some_and(|i| i.i_op().maps_cache());
     let exe_map = (maps(file) && !(elf.is_pie && interp.is_none())).then_some(file);
     let interp_map = interp_file.as_ref().filter(|f| maps(f));
-    let segments_end = load_elf_segments(
-        &elf,
-        &image,
-        &mut new_page_table,
-        base_addr,
-        exe_map.is_some(),
-    )?;
-    if let (Some(ie), Some(iimg)) = (&interp, &interp_image) {
-        load_elf_segments(
-            ie,
-            iimg,
-            &mut new_page_table,
-            interp_base,
-            interp_map.is_some(),
-        )?;
-    }
-    if elf.is_pie && interp.is_none() {
-        apply_relocations(&elf, &image, base_addr, &new_page_table);
-    }
+    let (segments_end, args, vmas) = {
+        let map = mm.mmap_read();
+        let tables = PgTables::new(&mm, &map);
+        let segments_end =
+            load_elf_segments(&elf, &image, &mm, tables, base_addr, exe_map.is_some())?;
+        if let (Some(ie), Some(iimg)) = (&interp, &interp_image) {
+            load_elf_segments(ie, iimg, &mm, tables, interp_base, interp_map.is_some())?;
+        }
+        if elf.is_pie && interp.is_none() {
+            apply_relocations(&elf, &image, base_addr, tables);
+        }
 
-    let info = ExecInfo {
-        entry: elf.entry + base_addr,
-        base: interp_base,
-        phdr: if elf.phdr != 0 {
-            elf.phdr + base_addr
-        } else {
-            0
-        },
-        phent: elf.phent,
-        phnum: elf.phnum,
-        execfn: pathname,
-        cred: &staged.cred,
-        secure: staged.secure,
+        let info = ExecInfo {
+            entry: elf.entry + base_addr,
+            base: interp_base,
+            phdr: if elf.phdr != 0 {
+                elf.phdr + base_addr
+            } else {
+                0
+            },
+            phent: elf.phent,
+            phnum: elf.phnum,
+            execfn: pathname,
+            cred: &staged.cred,
+            secure: staged.secure,
+        };
+        let args = setup_user_stack(&mm, tables, argv, envp, &info, &stack)?;
+        let mut vmas = image_vmas(&elf, base_addr, stack.bottom(), exe_map);
+        if let Some(ie) = &interp {
+            vmas.extend(segment_vmas(ie, interp_base, interp_map));
+        }
+        if let Some(v) = map_sigpage(&mm, tables, &vmas)? {
+            vmas.push(v);
+        }
+        (segments_end, args, vmas)
     };
-    let args = setup_user_stack(&mut new_page_table, argv, envp, &info, &stack)?;
-    let mut vmas = image_vmas(&elf, base_addr, stack.bottom(), exe_map);
-    if let Some(ie) = &interp {
-        vmas.extend(segment_vmas(ie, interp_base, interp_map));
-    }
-    if let Some(v) = map_sigpage(&mut new_page_table, &vmas)? {
-        vmas.push(v);
-    }
     let start_brk = segments_end
         .checked_next_multiple_of(PAGE_SIZE)
         .unwrap_or(crate::mm::TASK_SIZE);

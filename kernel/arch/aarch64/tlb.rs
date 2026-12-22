@@ -245,3 +245,46 @@ pub unsafe fn load_mm(root: u64, ctx: Option<&ArchCtx>) {
         )
     };
 }
+
+impl crate::arch::TlbOps for super::Aarch64Arch {
+    type ArchCtx = ArchCtx;
+
+    const FLUSH_CEILING: u64 = FLUSH_CEILING;
+
+    #[inline]
+    fn new_ctx() -> Self::ArchCtx {
+        ArchCtx::new()
+    }
+
+    #[inline]
+    fn local_flush_one(va: u64) {
+        local_flush_one(va);
+    }
+
+    #[inline]
+    fn local_flush_all() {
+        local_flush_all();
+    }
+
+    #[inline]
+    fn flush_mm_range(
+        ctx: &Self::ArchCtx,
+        start: u64,
+        end: u64,
+        shift: u32,
+        freed_tables: bool,
+    ) -> bool {
+        flush_mm_range(ctx, start, end, shift, freed_tables)
+    }
+
+    #[inline]
+    fn flush_kernel_range(start: u64, end: u64) -> bool {
+        flush_kernel_range(start, end)
+    }
+
+    #[inline]
+    unsafe fn load_mm(root: u64, ctx: Option<&Self::ArchCtx>) {
+        // SAFETY: forwarded from caller.
+        unsafe { load_mm(root, ctx) };
+    }
+}

@@ -31,8 +31,9 @@
 //!   the tree (`memory::free_pgtables`).
 //!
 //! Each is a pointer-sized copy of what the open-coded `*mut u64` was;
-//! the walk itself stays in `arch::paging`, whose walkers are `unsafe
-//! fn`s on a raw root reached only from here.
+//! the 4-level user walk lives once in [`walker`], parameterized over
+//! [`crate::arch::UserPteOps`], and is reached only through the pinned
+//! handles here.
 
 pub mod gather;
 pub mod ioremap;
@@ -40,6 +41,9 @@ pub mod pagewalk;
 pub mod ptl;
 pub mod swapper;
 pub mod tlb;
+pub mod walker;
+
+pub use walker::{UserPageTable, UserTables};
 
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -48,7 +52,9 @@ use self::ptl::{PtLock, PteLock, table_lock};
 use super::alloc::page::{Page, phys_to_page};
 use super::vma::huge_page::{HUGE_PAGE_MASK, pmd_settled};
 use super::{Mm, PAGE_SIZE, VmaMap};
-use crate::arch::{paging, phys_to_virt, virt_to_phys};
+use crate::arch::{
+    CurrentArch, MapError, Pte as ArchPte, UserPteOps, paging, phys_to_virt, virt_to_phys,
+};
 
 /// The page tables of one address space, pinned for `'a`
 ///
@@ -121,7 +127,7 @@ impl<'a> PgTables<'a> {
         }
         // SAFETY: `pgd` is live and no table under it mapping `addr`, an
         // address of the pinned range, is freed for 'a (type invariant)
-        let p = unsafe { paging::pte_ptr(self.pgd, addr) }?;
+        let p = unsafe { walker::pte_ptr::<CurrentArch>(self.pgd, addr) }?;
         // SAFETY: `p` is the entry of `addr` in a table under `pgd`,
         // through the direct map, which stays for 'a (type invariant);
         // page-table entries are only accessed atomically
@@ -138,7 +144,7 @@ impl<'a> PgTables<'a> {
             return None;
         }
         // SAFETY: as in `pte`
-        let p = unsafe { paging::pmd_ptr(self.pgd, addr) }?;
+        let p = unsafe { walker::pmd_ptr::<CurrentArch>(self.pgd, addr) }?;
         // SAFETY: as in `pte`: the 2MB-level entry of `addr`, in a
         // table under `pgd` kept for 'a
         let slot = unsafe { AtomicU64::from_ptr(p) };
@@ -163,7 +169,7 @@ impl<'a> PgTables<'a> {
         let mut put = |slot: &AtomicU64| unsafe { install(mm, slot) };
         // SAFETY: as in `pte`; `put` changes an entry only through
         // `table_install`
-        let p = unsafe { paging::pmd_alloc(self.pgd, addr, &mut put) }?;
+        let p = unsafe { walker::pmd_alloc::<CurrentArch>(self.pgd, addr, &mut put) }?;
         // SAFETY: as in `pmd`
         let slot = unsafe { AtomicU64::from_ptr(p) };
         // INVARIANT: as in `pmd`
@@ -182,7 +188,7 @@ impl<'a> PgTables<'a> {
             return None;
         }
         // SAFETY: as in `pte`
-        unsafe { paging::translate(self.pgd, addr) }
+        unsafe { walker::translate::<CurrentArch>(self.pgd, addr) }
     }
 
     /// The top-level table, where a range walk starts
@@ -211,11 +217,34 @@ impl<'a> PgTables<'a> {
         // SAFETY: as in `pmd_alloc`
         let mut put = |slot: &AtomicU64| unsafe { install(mm, slot) };
         // SAFETY: as in `pmd_alloc`
-        let p = unsafe { paging::pte_alloc(self.pgd, addr, &mut put) }?;
+        let p = unsafe { walker::pte_alloc::<CurrentArch>(self.pgd, addr, &mut put) }?;
         // SAFETY: as in `pte`: the entry of `addr`, under `pgd`
         let slot = unsafe { AtomicU64::from_ptr(p) };
         // INVARIANT: as in `pte`
         Some(Pte { slot })
+    }
+
+    /// Map the 4KB user frame `frame` at `addr` with protection `prot` into an
+    /// empty entry, allocating missing intermediate tables in `mm`.
+    ///
+    /// Returns `Err(MapError::FrameAllocationFailed)` if out of memory or a
+    /// 2MB page covers `addr`, or `Err(MapError::AlreadyMapped)` if the leaf
+    /// entry is already non-empty.
+    pub fn map_user_page(
+        &self,
+        mm: &Mm,
+        addr: u64,
+        frame: u64,
+        prot: crate::mm::Prot,
+    ) -> Result<(), MapError> {
+        let pte = self
+            .pte_alloc(mm, addr)
+            .ok_or(MapError::FrameAllocationFailed)?;
+        let val = <CurrentArch as UserPteOps>::mk_pte(frame, prot);
+        if !pte.lock().set(addr, 0, val.raw()) {
+            return Err(MapError::AlreadyMapped);
+        }
+        Ok(())
     }
 }
 
@@ -230,14 +259,14 @@ impl<'a> PgTables<'a> {
 ///
 /// `slot` is an upper-level entry of `mm`'s tables, kept for the call.
 unsafe fn install(mm: &Mm, slot: &AtomicU64) -> bool {
-    let Some(new) = paging::table_alloc() else {
+    let Some(new) = walker::table_alloc::<CurrentArch>() else {
         return false;
     };
     let l = self::ptl::pt_lock(mm);
     // SAFETY: an upper-level entry of `mm`'s live tables (the caller's
     // guarantee), its page_table_lock `l` held; `new` is a zeroed table
     // frame, ours
-    let put = unsafe { paging::table_install(slot, new) };
+    let put = unsafe { walker::table_install::<CurrentArch>(slot, new) };
     drop(l);
     if !put {
         crate::FRAME_ALLOCATOR.free(new);
@@ -404,7 +433,7 @@ impl Pmd<'_> {
 /// its VMA tree borrowed mutably, holds no VMA any more, so no chain
 /// entry of it is left and no `PgTables` of it can be made. The caller
 /// frees them only after flushing every CPU (`Gather::free_tables`).
-pub(crate) fn detach_user(mm: &Mm, map: &mut VmaMap) -> paging::UserTables {
+pub(crate) fn detach_user(mm: &Mm, map: &mut VmaMap) -> UserTables {
     assert!(mm.holds(map), "tables detached under another mm's VMAs");
     assert!(
         map.iter().next().is_none(),
@@ -413,7 +442,17 @@ pub(crate) fn detach_user(mm: &Mm, map: &mut VmaMap) -> paging::UserTables {
     // SAFETY: `mm`'s live top-level table; no VMA left means no chain
     // entry and no table user, and `map` is borrowed mutably; the
     // gather frees the tables after its full flush
-    unsafe { paging::detach_user(mm.pgd()) }
+    unsafe { walker::detach_user::<CurrentArch>(mm.pgd()) }
+}
+
+/// Fill the PTE table `pt` with the 512 4KB entries of the 2MB entry `pmd`.
+///
+/// # Safety
+/// `pt` is a table frame owned by the caller that no table holds yet.
+#[inline]
+pub(crate) unsafe fn split_table(pt: u64, pmd: u64) -> u64 {
+    // SAFETY: forwarded from caller.
+    unsafe { walker::split_table::<CurrentArch>(pt, ArchPte::new(pmd)) }
 }
 
 /// Slot `i` (mod 512) of the table frame `table`, through the direct map

@@ -1,10 +1,11 @@
 //! Per-CPU data structures
 //!
 //! This module provides per-CPU data storage accessed via the GS segment.
-//! Each CPU has its own `PerCpu` structure containing CPU-local state.
+//! Each CPU has its own [`ArchPerCpu`] structure containing x86-64-specific
+//! assembly-pinned fields followed by [`PerCpuCommon`].
 //!
 //! GS follows Linux's SWAPGS model: in the kernel MSR_GS_BASE holds this
-//! CPU's `PerCpu` and MSR_KERNEL_GS_BASE the user's GS base; every entry
+//! CPU's `ArchPerCpu` and MSR_KERNEL_GS_BASE the user's GS base; every entry
 //! from user mode (syscall, IDT stubs when the saved CS is a user
 //! selector) runs `swapgs` first and every return to user mode runs it
 //! last, so user code has its own GS base (`mov gs`, ARCH_SET_GS) and
@@ -13,142 +14,105 @@
 //! MSR_GS_BASE instead (a kernel address is negative; a user one is
 //! below TASK_SIZE).
 
-use ::core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use ::core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+
+use crate::arch::{PerCpuCommon, PerCpuOps};
+
+use super::X86_64Arch;
 
 /// Per-CPU data slots (logical CPU ids are below this)
 pub const MAX_CPUS: usize = crate::util::cpumask::NR_CPUS;
 
-/// Per-CPU data structure
+/// x86-64 per-CPU control block (distinct from `crate::cpu::PerCpu<T>`).
 ///
 /// Accessed via the GS segment base register. The first field must be
-/// a self-pointer so that `mov rax, gs:0` gives us the PerCpu address.
-/// Every field is an atomic or set once at `init` before the CPU is
-/// published, so other CPUs, IRQs and the asm entry code only ever need
-/// `&PerCpu` (no `&mut` exists after boot).
+/// a self-pointer at offset 0 so that `mov rax, gs:0` gives us the
+/// `ArchPerCpu` address. Every field is an atomic or set once at `init`
+/// before the CPU is published, so other CPUs, IRQs and the asm entry code
+/// only ever need `&ArchPerCpu` (no `&mut` exists after boot).
 #[repr(C, align(64))]
-pub struct PerCpu {
-    /// Self-pointer for GS:0 access
-    pub self_ptr: AtomicPtr<PerCpu>,
+pub struct ArchPerCpu {
+    /// Self-pointer for `gs:0` access (pinned at offset 0)
+    pub self_ptr: AtomicPtr<ArchPerCpu>,
 
     /// Top of the current task's kernel stack: `syscall_entry` switches
-    /// to it (Linux cpu_current_top_of_stack); set with TSS.RSP0 at
+    /// to it (Linux `cpu_current_top_of_stack`); set with TSS.RSP0 at
     /// every switch to a user task
     pub top_of_stack: AtomicU64,
 
     /// The user RSP while `syscall_entry` switches stacks (Linux
-    /// cpu_tss_rw.x86_tss.sp2 scratch)
+    /// `cpu_tss_rw.x86_tss.sp2` scratch)
     pub user_rsp: AtomicU64,
-
-    /// Logical CPU ID (0 = BSP, 1+ = APs)
-    pub cpu_id: AtomicU32,
 
     /// Hardware APIC ID
     pub apic_id: AtomicU32,
 
-    /// Is this the bootstrap processor?
-    pub is_bsp: AtomicBool,
-
-    /// Has this CPU completed initialization?
-    pub is_online: AtomicBool,
-
-    /// Timer tick count for this CPU
-    pub ticks: AtomicU64,
-
-    /// The running task (`*const Task`; 0: the boot task,
-    /// `task::current::INIT_TASK`), set by the scheduler at each switch
-    pub curr: AtomicUsize,
-
-    /// Nesting depth of interrupt handlers (to avoid rescheduling in nested interrupts)
-    pub interrupt_depth: AtomicU32,
-
-    /// The interrupt being handled came from user mode (Linux
-    /// __irq_regs, as user_mode(regs)): written only by this CPU at
-    /// interrupt entry and exit (`irq_regs_enter`/`_exit`), read by its
-    /// tick
-    pub irq_user: AtomicBool,
-
-    /// Preemption count - tracks nested critical sections
-    ///
-    /// When > 0, preemption is disabled on this CPU. This count includes:
-    /// - Explicit preempt_disable() calls
-    /// - Spinlock hold counts (each spinlock increments this)
-    /// - Interrupt context (optional - some kernels track this separately)
-    ///
-    /// Preemption is only allowed when this reaches 0 and need_resched is set.
-    pub preempt_count: AtomicU32,
+    /// Architecture-independent per-CPU state
+    pub common: PerCpuCommon,
 }
 
-impl PerCpu {
-    /// Create an uninitialized PerCpu
+const _: () = assert!(core::mem::offset_of!(ArchPerCpu, self_ptr) == 0);
+
+impl ArchPerCpu {
+    /// Create an uninitialized `ArchPerCpu`
     const fn uninit() -> Self {
         Self {
             self_ptr: AtomicPtr::new(core::ptr::null_mut()),
             top_of_stack: AtomicU64::new(0),
             user_rsp: AtomicU64::new(0),
-            cpu_id: AtomicU32::new(0),
             apic_id: AtomicU32::new(0),
-            is_bsp: AtomicBool::new(false),
-            is_online: AtomicBool::new(false),
-            ticks: AtomicU64::new(0),
-            curr: AtomicUsize::new(0),
-            interrupt_depth: AtomicU32::new(0),
-            irq_user: AtomicBool::new(false),
-            preempt_count: AtomicU32::new(0),
+            common: PerCpuCommon::uninit(),
         }
     }
 
-    /// Initialize the PerCpu structure
+    /// Initialize the `ArchPerCpu` structure
     pub fn init(&self, cpu_id: u32, apic_id: u32, is_bsp: bool) {
         set_tsc_aux(cpu_id);
         self.self_ptr.store(self.as_ptr(), Ordering::Relaxed);
-        self.cpu_id.store(cpu_id, Ordering::Relaxed);
         self.apic_id.store(apic_id, Ordering::Relaxed);
-        self.is_bsp.store(is_bsp, Ordering::Relaxed);
-        self.ticks.store(0, Ordering::Relaxed);
-        self.curr.store(0, Ordering::Relaxed);
-        self.interrupt_depth.store(0, Ordering::Relaxed);
-        self.irq_user.store(false, Ordering::Relaxed);
-        self.preempt_count.store(0, Ordering::Relaxed);
+        self.common.init(cpu_id, is_bsp);
         // Don't set is_online yet - that happens after full init
     }
 
     /// This CPU's address, for GS base (only ever read through as
-    /// `&PerCpu`, whose mutable fields are atomics)
-    fn as_ptr(&self) -> *mut PerCpu {
+    /// `&ArchPerCpu`, whose mutable fields are atomics)
+    fn as_ptr(&self) -> *mut ArchPerCpu {
         (&raw const *self).cast_mut()
     }
 
     /// Logical CPU id
+    #[inline]
     pub fn id(&self) -> u32 {
-        self.cpu_id.load(Ordering::Relaxed)
+        self.common.id()
     }
 
     /// Mark this CPU as online
+    #[inline]
     pub fn set_online(&self) {
-        self.is_online.store(true, Ordering::Release);
+        self.common.set_online();
     }
 }
 
 /// Global array of per-CPU data
 ///
-/// This is statically allocated to avoid heap allocation during early boot.
-static PERCPU_ARRAY: [PerCpu; MAX_CPUS] = [const { PerCpu::uninit() }; MAX_CPUS];
+/// Statically allocated to avoid heap allocation during early boot.
+static PERCPU_ARRAY: [ArchPerCpu; MAX_CPUS] = [const { ArchPerCpu::uninit() }; MAX_CPUS];
 
 /// Number of CPUs that have come online
 pub static CPU_COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// A CPU's per-CPU data by CPU id (panics past MAX_CPUS)
-pub fn get_percpu(cpu_id: u32) -> &'static PerCpu {
+pub fn get_percpu(cpu_id: u32) -> &'static ArchPerCpu {
     &PERCPU_ARRAY[cpu_id as usize]
 }
 
-/// The current CPU's per-CPU data, from GS:0
+/// The current CPU's per-CPU data, from `gs:0`
 ///
 /// # Safety
-/// GS base must be this CPU's `PerCpu` (`init_bsp`/`init_ap` ran on it).
+/// GS base must be this CPU's `ArchPerCpu` (`init_bsp`/`init_ap` ran on it).
 #[inline]
-pub unsafe fn current_cpu() -> &'static PerCpu {
-    let ptr: *const PerCpu;
+pub unsafe fn current_cpu() -> &'static ArchPerCpu {
+    let ptr: *const ArchPerCpu;
     // SAFETY: a load from GS:0, which the caller guarantees is mapped.
     // nomem: reads only the self-pointer that never changes after init.
     // Not pure: a task may resume on another CPU after any call that
@@ -161,19 +125,19 @@ pub unsafe fn current_cpu() -> &'static PerCpu {
         );
     }
     // SAFETY: GS:0 holds the address of an element of the static
-    // PERCPU_ARRAY (`init`), and PerCpu is only shared (`&`)
+    // PERCPU_ARRAY (`init`), and ArchPerCpu is only shared (`&`)
     unsafe { &*ptr }
 }
 
-/// Try to get current CPU data (None before the boot CPU's per-CPU
-/// data exists): a load of gs:0, valid on every CPU running kernel code
+/// Try to get current CPU data (`None` before the boot CPU's per-CPU
+/// data exists): a load of `gs:0`, valid on every CPU running kernel code
 /// once `init_bsp` ran (an AP sets its GS base first thing, `init_ap`)
 #[inline]
-pub fn try_current_cpu() -> Option<&'static PerCpu> {
+pub fn try_current_cpu() -> Option<&'static ArchPerCpu> {
     if !crate::task::current::PERCPU_UP.load(Ordering::Relaxed) {
         return None;
     }
-    // SAFETY: GS base is this CPU's PerCpu (see above)
+    // SAFETY: GS base is this CPU's ArchPerCpu (see above)
     unsafe { Some(current_cpu()) }
 }
 
@@ -234,7 +198,7 @@ fn set_tsc_aux(cpu_id: u32) {
     unsafe { super::msr::wrmsr(MSR_TSC_AUX, u64::from(cpu_id)) };
 }
 
-/// MSR_GS_BASE: the live GS base (in the kernel: this CPU's PerCpu)
+/// MSR_GS_BASE: the live GS base (in the kernel: this CPU's ArchPerCpu)
 pub const MSR_GS_BASE: u32 = 0xC0000101;
 /// MSR_KERNEL_GS_BASE: the base `swapgs` exchanges it with (in the
 /// kernel: the user's GS base)
@@ -256,18 +220,18 @@ pub fn set_gs_base(addr: u64) {
 }
 
 /// The current task's user GS base, while in the kernel (Linux
-/// x86_gsbase_read_cpu_inactive)
+/// `x86_gsbase_read_cpu_inactive`)
 pub fn read_user_gsbase() -> u64 {
     rdmsr(MSR_KERNEL_GS_BASE)
 }
 
 /// Set the user GS base the next return to user mode swaps in (Linux
-/// x86_gsbase_write_cpu_inactive); `addr` passed `fs_base_ok`
+/// `x86_gsbase_write_cpu_inactive`); `addr` passed `fs_base_ok`
 pub fn write_user_gsbase(addr: u64) {
     wrmsr(MSR_KERNEL_GS_BASE, addr);
 }
 
-/// Load the null selector into the user's GS (Linux load_gs_index(0)):
+/// Load the null selector into the user's GS (Linux `load_gs_index(0)`):
 /// the selector load acts on the live GS, so it runs between two
 /// `swapgs`, with interrupts off. It may change the user base, which
 /// the caller sets next.
@@ -292,17 +256,13 @@ pub fn load_user_gs_null() {
 /// MSR address for FS base register (user TLS on x86_64)
 pub const MSR_FS_BASE: u32 = 0xC0000100;
 
-/// Set the FS base register (user TLS pointer)
-///
-/// This is used for user-space thread-local storage. The FS segment
-/// register's base address is set via this MSR on x86_64. `addr` must
-/// pass `fs_base_ok` (a non-canonical base #GPs the WRMSR).
-/// A user FS/GS base must lie below TASK_SIZE_MAX (Linux
-/// do_arch_prctl_64, putreg)
+/// A user FS/GS base must lie below `TASK_SIZE_MAX` (Linux
+/// `do_arch_prctl_64`, `putreg`)
 pub fn fs_base_ok(addr: u64) -> bool {
     addr < crate::arch::x86_64::paging::TASK_SIZE
 }
 
+/// Set the FS base register (user TLS pointer)
 pub fn write_fs_base(addr: u64) {
     wrmsr(MSR_FS_BASE, addr);
 }
@@ -330,18 +290,31 @@ pub const ARCH_GET_CPUID: i32 = 0x1011;
 pub const ARCH_SET_CPUID: i32 = 0x1012;
 
 // ============================================================================
-// Preemption Control
+// Preemption & IRQ depth control
 // ============================================================================
 
+/// Add `$v` (wrapping) to this CPU's u32 field `common.$f` of its `ArchPerCpu`
+/// in one unlocked instruction on the GS base (Linux `raw_cpu_add_4`:
+/// `addl %gs:`): only this CPU writes the field, and an interrupt
+/// cannot split one instruction (one that changes the field restores
+/// it before returning). No `nomem`: a compiler barrier, as Linux's
+/// `preempt_disable` has.
+macro_rules! this_cpu_add {
+    ($f:ident, $v:expr) => {
+        // SAFETY: GS base is this CPU's ArchPerCpu once PERCPU_UP is set (its
+        // callers check), and `common.$f` is a u32 field of it
+        unsafe {
+            ::core::arch::asm!(
+                "add dword ptr gs:[{o}], {v:e}",
+                o = const ::core::mem::offset_of!(ArchPerCpu, common.$f),
+                v = in(reg) $v,
+                options(nostack)
+            )
+        }
+    };
+}
+
 /// Disable preemption on the current CPU
-///
-/// Increments the preempt_count. While preempt_count > 0, the scheduler
-/// will not preempt this CPU even if a higher-priority task becomes runnable.
-///
-/// This is used by spinlocks and other critical sections that cannot be
-/// interrupted by a context switch.
-///
-/// Must be paired with `preempt_enable()`.
 #[inline]
 pub fn preempt_disable() {
     if crate::task::current::PERCPU_UP.load(Ordering::Relaxed) {
@@ -349,49 +322,19 @@ pub fn preempt_disable() {
     }
 }
 
-/// Add `$v` (wrapping) to this CPU's u32 field `$f` of its `PerCpu`
-/// in one unlocked instruction on the GS base (Linux raw_cpu_add_4:
-/// `addl %gs:`): only this CPU writes the field, and an interrupt
-/// cannot split one instruction (one that changes the field restores
-/// it before returning). No `nomem`: a compiler barrier, as Linux's
-/// preempt_disable has
-macro_rules! this_cpu_add {
-    ($f:ident, $v:expr) => {
-        // SAFETY: GS base is this CPU's PerCpu once PERCPU_UP is set (its
-        // callers check), and `$f` is a u32 field of it
-        unsafe {
-            ::core::arch::asm!(
-                "add dword ptr gs:[{o}], {v:e}",
-                o = const ::core::mem::offset_of!(PerCpu, $f),
-                v = in(reg) $v,
-                options(nostack)
-            )
-        }
-    };
-}
-pub(super) use this_cpu_add;
-
 /// Enable preemption on the current CPU
-///
-/// Decrements the preempt_count. If it reaches 0 and need_resched is set,
-/// this may trigger a reschedule (depending on implementation).
-///
-/// Must be paired with `preempt_disable()`.
 #[inline]
 pub fn preempt_enable() {
     if crate::task::current::PERCPU_UP.load(Ordering::Relaxed) {
         debug_assert!(
-            preempt_count() > 0,
+            <X86_64Arch as PerCpuOps>::preempt_count() > 0,
             "preempt_enable called with preempt_count == 0"
         );
         this_cpu_add!(preempt_count, u32::MAX);
-        // A reschedule this enable could owe waits for the next check
-        // point (interrupt exit, yield): the kernel is not preemptive
     }
 }
 
-/// Enter interrupt context on this CPU (Linux irq_enter's
-/// preempt_count HARDIRQ_OFFSET): `interrupt_depth` + 1
+/// Enter interrupt context on this CPU (`interrupt_depth` + 1)
 #[inline]
 pub fn irq_depth_enter() {
     if crate::task::current::PERCPU_UP.load(Ordering::Relaxed) {
@@ -407,89 +350,80 @@ pub fn irq_depth_exit() {
     }
 }
 
-/// Entering an interrupt that came from user mode or not (Linux
-/// set_irq_regs): recorded for the tick (`irq_from_user`); returns the
-/// value of the context it interrupted, for `irq_regs_exit`
+/// Entering an interrupt that came from user mode or not (Linux `set_irq_regs`)
 #[inline]
 pub fn irq_regs_enter(user: bool) -> bool {
-    // This CPU's word, interrupts off: a load and a store
-    try_current_cpu().is_some_and(|p| {
-        let old = p.irq_user.load(Ordering::Relaxed);
-        p.irq_user.store(user, Ordering::Relaxed);
-        old
-    })
+    try_current_cpu().is_some_and(|p| p.common.irq_regs_enter(user))
 }
 
 /// Leaving the interrupt: restore the interrupted context's value
 #[inline]
 pub fn irq_regs_exit(old: bool) {
     if let Some(p) = try_current_cpu() {
-        p.irq_user.store(old, Ordering::Relaxed);
+        p.common.irq_regs_exit(old);
     }
-}
-
-/// Get the current preempt_count value (for debugging)
-#[inline]
-pub fn preempt_count() -> u32 {
-    try_current_cpu()
-        .map(|percpu| percpu.preempt_count.load(Ordering::Relaxed))
-        .unwrap_or(0)
 }
 
 // ============================================================================
 // PerCpuOps trait implementation
 // ============================================================================
 
-use crate::arch::PerCpuOps;
-
-use super::X86_64Arch;
-
 impl PerCpuOps for X86_64Arch {
     #[inline]
-    fn try_current_cpu_id() -> Option<u32> {
-        try_current_cpu().map(PerCpu::id)
+    fn try_current_common() -> Option<&'static PerCpuCommon> {
+        try_current_cpu().map(|p| &p.common)
     }
 
     #[inline]
-    fn current_task_ptr() -> usize {
-        match try_current_cpu() {
-            Some(p) => p.curr.load(Ordering::Relaxed),
-            None => crate::task::current::no_percpu_task(),
-        }
+    fn common_of(cpu: u32) -> Option<&'static PerCpuCommon> {
+        PERCPU_ARRAY.get(cpu as usize).map(|p| &p.common)
     }
 
     #[inline]
-    fn set_current_task_ptr(t: usize) {
-        if let Some(p) = try_current_cpu() {
-            p.curr.store(t, Ordering::Relaxed);
-        }
-    }
-
-    fn current_task_ptr_of(cpu: u32) -> usize {
-        get_percpu(cpu).curr.load(Ordering::Relaxed)
+    fn preempt_disable() {
+        preempt_disable();
     }
 
     #[inline]
-    fn interrupt_depth() -> u32 {
-        try_current_cpu()
-            .map(|percpu| percpu.interrupt_depth.load(Ordering::Relaxed))
-            .unwrap_or(0)
+    fn preempt_enable() {
+        preempt_enable();
+    }
+
+    #[inline(always)]
+    unsafe fn local_add_u64(p: *mut u64, v: u64) {
+        // SAFETY: caller upholds `PerCpuOps::local_add_u64` invariants.
+        unsafe { local_add_u64(p, v) };
+    }
+
+    #[inline(always)]
+    unsafe fn local_xadd_u64(p: *mut u64, v: u64) -> u64 {
+        // SAFETY: caller upholds `PerCpuOps::local_xadd_u64` invariants.
+        unsafe { local_xadd_u64(p, v) }
     }
 
     #[inline]
-    fn irq_from_user() -> bool {
-        try_current_cpu().is_some_and(|p| p.irq_user.load(Ordering::Relaxed))
+    fn read_user_tls() -> u64 {
+        read_fs_base()
     }
 
-    fn cpu_online(cpu: u32) -> bool {
-        (cpu as usize) < MAX_CPUS && get_percpu(cpu).is_online.load(Ordering::Acquire)
+    #[inline]
+    fn user_tls_ok(addr: u64) -> bool {
+        fs_base_ok(addr)
+    }
+
+    #[inline]
+    fn read_user_gsbase() -> u64 {
+        read_user_gsbase()
+    }
+
+    #[inline]
+    fn write_user_gsbase(addr: u64) {
+        write_user_gsbase(addr);
     }
 }
 
 /// Add `v` to the word at `p` in one unlocked instruction (Linux
-/// this_cpu_add on x86: `add`): for a per-CPU word only this CPU
-/// writes. The kernel is not preemptive, so the caller stays on the CPU
-/// whose word it chose, and an interrupt cannot split one instruction.
+/// `this_cpu_add` on x86: `add`).
 ///
 /// # Safety
 /// `p` is valid, aligned, and written only by this CPU (its interrupts
@@ -507,8 +441,8 @@ pub unsafe fn local_add_u64(p: *mut u64, v: u64) {
     };
 }
 
-/// [`local_add_u64`] returning the old value (Linux
-/// this_cpu_add_return: an unlocked `xadd`)
+/// [`local_add_u64`] returning the old value (Linux `this_cpu_add_return`:
+/// an unlocked `xadd`).
 ///
 /// # Safety
 /// As [`local_add_u64`].

@@ -19,7 +19,7 @@
 
 use super::PtRegs;
 use super::cpu::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};
-use super::percpu::PerCpu;
+use super::percpu::ArchPerCpu;
 use crate::util::error::KernelError;
 
 /// RFLAGS.TF and RFLAGS.RF: SYSRET cannot restore them (Linux
@@ -95,8 +95,8 @@ pub unsafe extern "C" fn syscall_entry() {
         "mov rsp, [rsp + 24]",  // the user stack
         "swapgs",
         "sysretq",
-        user_rsp = const core::mem::offset_of!(PerCpu, user_rsp),
-        top = const core::mem::offset_of!(PerCpu, top_of_stack),
+        user_rsp = const core::mem::offset_of!(ArchPerCpu, user_rsp),
+        top = const core::mem::offset_of!(ArchPerCpu, top_of_stack),
         uds = const USER_DATA_SELECTOR as u64,
         ucs = const USER_CODE_SELECTOR as u64,
         enosys = const KernelError::NotImplemented.sysret(),

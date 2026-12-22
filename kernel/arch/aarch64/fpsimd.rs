@@ -44,7 +44,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering, compiler_fence};
 
-use super::percpu::{PerCpu, try_current_cpu};
+use super::percpu::{ArchPerCpu, try_current_cpu};
 use crate::task::{Task, tif};
 
 /// The user FP/SIMD registers (Linux struct user_fpsimd_state)
@@ -141,7 +141,7 @@ impl Drop for CpuFpContext {
 }
 
 /// This CPU's per-CPU data
-fn this_cpu() -> &'static PerCpu {
+fn this_cpu() -> &'static ArchPerCpu {
     try_current_cpu().expect("fpsimd: no per-CPU data")
 }
 

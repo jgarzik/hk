@@ -215,7 +215,7 @@ fn irq_body(user: bool) {
     let old = super::percpu::irq_regs_enter(user);
     // In an interrupt handler from here to the end (in_atomic(), the
     // signal-context check)
-    let depth = super::percpu::try_current_cpu().map(|p| &p.interrupt_depth);
+    let depth = super::percpu::try_current_cpu().map(|p| &p.common.interrupt_depth);
     if let Some(d) = depth {
         super::percpu::this_cpu_add(d, 1);
     }

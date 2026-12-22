@@ -42,8 +42,8 @@ use core::arch::asm;
 
 use crate::arch::{
     Arch, ArchBusOps, ContextOps, CpuOps, ExceptionOps, HaltOps, HwCpuId, InitramfsOps,
-    LocalTimerOps, MemoryLayoutOps, PerCpuOps, PlatformInfo, PlatformOps, PowerInfo, PowerOps,
-    SchedArch, SmpOps, TimekeeperOps, UserModeOps,
+    LocalTimerOps, MemoryLayoutOps, PlatformInfo, PlatformOps, PowerInfo, PowerOps, SchedArch,
+    SmpOps, TimekeeperOps, UserModeOps,
 };
 
 /// AArch64 trap frame for saving/restoring CPU state on exception entry
@@ -475,61 +475,6 @@ impl UserModeOps for Aarch64Arch {
                 options(noreturn)
             );
         }
-    }
-}
-
-// ============================================================================
-// PerCpuOps trait implementation
-// ============================================================================
-
-impl PerCpuOps for Aarch64Arch {
-    #[inline]
-    fn try_current_cpu_id() -> Option<u32> {
-        percpu::try_current_cpu().map(percpu::PerCpu::id)
-    }
-
-    #[inline]
-    fn current_task_ptr() -> usize {
-        match percpu::try_current_cpu() {
-            Some(p) => p.curr.load(core::sync::atomic::Ordering::Relaxed),
-            None => crate::task::current::no_percpu_task(),
-        }
-    }
-
-    #[inline]
-    fn set_current_task_ptr(t: usize) {
-        if let Some(p) = percpu::try_current_cpu() {
-            p.curr.store(t, core::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    fn current_task_ptr_of(cpu: u32) -> usize {
-        percpu::get_percpu(cpu)
-            .curr
-            .load(core::sync::atomic::Ordering::Relaxed)
-    }
-
-    #[inline]
-    fn interrupt_depth() -> u32 {
-        percpu::try_current_cpu()
-            .map(|p| {
-                p.interrupt_depth
-                    .load(core::sync::atomic::Ordering::Relaxed)
-            })
-            .unwrap_or(0)
-    }
-
-    #[inline]
-    fn irq_from_user() -> bool {
-        percpu::try_current_cpu()
-            .is_some_and(|p| p.irq_user.load(core::sync::atomic::Ordering::Relaxed))
-    }
-
-    fn cpu_online(cpu: u32) -> bool {
-        (cpu as usize) < percpu::MAX_CPUS
-            && percpu::get_percpu(cpu)
-                .is_online
-                .load(core::sync::atomic::Ordering::Acquire)
     }
 }
 

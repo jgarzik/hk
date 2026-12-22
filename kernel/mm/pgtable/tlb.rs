@@ -66,7 +66,7 @@ impl MmContext {
         Self {
             cpumask: CpuMask::new(),
             tlb_gen: AtomicU64::new(0),
-            arch: ArchCtx::new(),
+            arch: arch::new_ctx(),
         }
     }
 }
