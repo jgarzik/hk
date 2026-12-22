@@ -22,30 +22,24 @@ mod tests;
 
 #[cfg(not(test))]
 mod driver {
-    use alloc::boxed::Box;
     use alloc::sync::Arc;
-    use core::ffi::c_void;
-    use core::mem::MaybeUninit;
-    use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-    use hk_mod::dev::DeviceRef;
     use hk_mod::dma::{IoRemap, wmb};
-    use hk_mod::drv_abi::{
-        HkDevice, HkDriverOps, HkEthtoolInfo, HkEthtoolRing, HkNetDev, HkNetDevOps, HkRxMode, HkSkb,
-    };
+    use hk_mod::drv_abi::{HkEthtoolInfo, HkEthtoolRing};
     use hk_mod::err::{EIO, ENODEV, ENOMEM, ModResult};
     use hk_mod::firmware::firmware_request_nowarn;
     use hk_mod::irq::IrqReturn;
     use hk_mod::net::{
-        EthAddr, NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevRef,
-        NetDevRegistration, NetDevWeak, RxMode, Sent, Skb, ethtool,
+        EthAddr, NAPI_POLL_WEIGHT, NET_SKB_PAD, NapiHandle, NetDevBorrow, NetDevConfig, NetDevOps,
+        NetDevRef, NetDevRegistration, NetDevWeak, RxMode, Sent, Skb, ethtool,
     };
     use hk_mod::pci::{
-        PCI_IRQ_ALL_TYPES, PCI_IRQ_LEGACY, PciDev, PciDriver, PciId, PciIrqHandler, PciIrqMode,
-        PciIrqVectors,
+        PCI_IRQ_ALL_TYPES, PCI_IRQ_LEGACY, PciDev, PciDriver, PciDriverOps, PciId, PciIrqHandler,
+        PciIrqMode, PciIrqVectors,
     };
-    use hk_mod::sync::{SleepMutex, SpinLock};
-    use hk_mod::{printkln, try_arc, try_box};
+    use hk_mod::sync::{OnceSlot, SleepMutex, SpinLock};
+    use hk_mod::{printkln, try_arc};
 
     use crate::desc::{RING_SIZE, RxOutcome, RxRing, TxRing};
     use crate::fw::ParsedFirmware;
@@ -68,7 +62,7 @@ mod driver {
     }
 
     struct R8169 {
-        pdev: DeviceRef,
+        pci: PciDev,
         regs: IoRemap,
         mac: [u8; 6],
         supports_gmii: bool,
@@ -81,9 +75,9 @@ mod driver {
         rx: SpinLock<Option<RxRing>>,
         /// Coherent TX descriptor ring (`SpinLock` class 6).
         tx: SpinLock<Option<TxRing>>,
-        /// Lock-free pointer to owned `Box<NapiHandle>` set before requesting
-        /// the IRQ handler and taken/freed on `remove` after IRQ teardown.
-        napi: AtomicPtr<NapiHandle>,
+        /// Lock-free write-once NAPI handle set before requesting the IRQ handler
+        /// and dropped automatically when `R8169` drops after teardown.
+        napi: OnceSlot<NapiHandle>,
         /// Weak reference to the registered `NetDevice` (`SpinLock` class 7).
         netdev: SpinLock<Option<NetDevWeak>>,
         pending_isr: AtomicU32,
@@ -92,9 +86,9 @@ mod driver {
     }
 
     impl R8169 {
-        fn pci(&self) -> PciDev {
-            // SAFETY: `self.pdev` owns a live PCI `DeviceRef`.
-            unsafe { PciDev::from_raw(self.pdev.as_ptr()) }
+        #[inline]
+        fn pci(&self) -> &PciDev {
+            &self.pci
         }
 
         #[inline]
@@ -107,14 +101,7 @@ mod driver {
         }
 
         fn napi_ref(&self) -> Option<&NapiHandle> {
-            let p = self.napi.load(Ordering::Acquire);
-            if p.is_null() {
-                None
-            } else {
-                // SAFETY: `p` stays valid while IRQ/NAPI/netdev callbacks can run
-                // (freed only after `unregister_netdev`, `napi_disable`, and IRQ free).
-                Some(unsafe { &*p })
-            }
+            self.napi.get()
         }
 
         #[inline]
@@ -396,116 +383,68 @@ mod driver {
         }
     }
 
-    /// # Safety
-    /// Kernel calls with `ctx` from `Arc::into_raw(R8169)` and owned `skb`.
-    unsafe extern "C" fn r8169_xmit(ctx: *mut c_void, skb: *mut HkSkb) -> i32 {
-        // SAFETY: `ctx` points to live `R8169`.
-        let dev = unsafe { &*ctx.cast::<R8169>() };
-        // SAFETY: kernel transfers ownership of `skb`; `Drop` calls `hk_skb_free`.
-        let skb = unsafe { Skb::from_raw(skb) };
-        match dev.transmit(&skb) {
-            Ok(()) => 0,
-            Err(e) => e,
+    impl NetDevOps for R8169 {
+        fn xmit(&self, skb: Skb) -> ModResult<()> {
+            self.transmit(&skb)
         }
-    }
 
-    /// # Safety
-    /// Kernel calls with `ctx` from `Arc::into_raw(R8169)` and live `dev`.
-    unsafe extern "C" fn r8169_open(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
-        // SAFETY: `ctx` points to live `R8169`.
-        let d = unsafe { &*ctx.cast::<R8169>() };
-        // SAFETY: `dev` is live during `open`.
-        let nd = unsafe { NetDevBorrow::from_raw(dev) };
-        match d.open(nd) {
-            Ok(()) => 0,
-            Err(e) => e,
+        fn open(&self, dev: NetDevBorrow) -> ModResult<()> {
+            R8169::open(self, dev)
         }
-    }
 
-    /// # Safety
-    /// Kernel calls with `ctx` from `Arc::into_raw(R8169)` and live `dev`.
-    unsafe extern "C" fn r8169_stop(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
-        // SAFETY: `ctx` points to live `R8169`.
-        let d = unsafe { &*ctx.cast::<R8169>() };
-        // SAFETY: `dev` is live during `stop`.
-        d.stop(unsafe { NetDevBorrow::from_raw(dev) });
-        0
-    }
-
-    /// # Safety
-    /// Kernel calls with `ctx` from `Arc::into_raw(R8169)`.
-    unsafe extern "C" fn r8169_set_rx_mode(ctx: *mut c_void, mode: *const HkRxMode) {
-        // SAFETY: `ctx` points to live `R8169`.
-        let d = unsafe { &*ctx.cast::<R8169>() };
-        // SAFETY: `mode` is live for this call.
-        d.set_rx_mode(&unsafe { RxMode::from_raw(mode) });
-    }
-
-    /// # Safety
-    /// Kernel calls with `ctx` from `Arc::into_raw(R8169)` and writable `out`.
-    unsafe extern "C" fn r8169_ethtool(ctx: *mut c_void, out: *mut HkEthtoolInfo) {
-        // SAFETY: `ctx` points to live `R8169`.
-        let d = unsafe { &*ctx.cast::<R8169>() };
-        let link = read_link_info(&d.io());
-        let mut modes = ethtool::link_mode::BIT_10BASE_T_HALF
-            | ethtool::link_mode::BIT_10BASE_T_FULL
-            | ethtool::link_mode::BIT_100BASE_T_HALF
-            | ethtool::link_mode::BIT_100BASE_T_FULL
-            | ethtool::link_mode::BIT_AUTONEG
-            | ethtool::link_mode::BIT_TP;
-        if d.supports_gmii {
-            modes |= ethtool::link_mode::BIT_1000BASE_T_FULL;
+        fn stop(&self, dev: NetDevBorrow) -> ModResult<()> {
+            R8169::stop(self, dev);
+            Ok(())
         }
-        let mut info = ethtool::info_default("r8169");
-        info.has_link_settings = true;
-        info.speed = link.speed.unwrap_or(ethtool::SPEED_UNKNOWN);
-        info.duplex = if !link.up {
-            ethtool::DUPLEX_UNKNOWN
-        } else if link.full_duplex {
-            ethtool::DUPLEX_FULL
-        } else {
-            ethtool::DUPLEX_HALF
-        };
-        info.port = ethtool::PORT_TP;
-        info.autoneg = ethtool::AUTONEG_ENABLE;
-        info.supported = modes;
-        info.advertising = modes;
-        info.has_ring = true;
-        info.ring = HkEthtoolRing {
-            rx_max_pending: RING_SIZE as u32,
-            tx_max_pending: RING_SIZE as u32,
-            rx_pending: RING_SIZE as u32,
-            tx_pending: RING_SIZE as u32,
-        };
-        // SAFETY: `out` is a valid writable `HkEthtoolInfo`.
-        unsafe { *out = info };
-    }
 
-    /// # Safety
-    /// Kernel calls under RTNL right before publishing `dev`.
-    unsafe extern "C" fn r8169_post_alloc(ctx: *mut c_void, dev: *const HkNetDev) -> i32 {
-        // SAFETY: `ctx` points to live `R8169`.
-        let d = unsafe { &*ctx.cast::<R8169>() };
-        // SAFETY: `dev` is a live `Arc<NetDevice>`.
-        let nd = unsafe { NetDevBorrow::from_raw(dev) };
-        let Some(weak) = nd.downgrade() else {
-            return ENOMEM;
-        };
-        if read_link_info(&d.io()).up {
-            nd.carrier_on();
-        } else {
-            nd.carrier_off();
+        fn set_rx_mode(&self, mode: &RxMode<'_>) {
+            R8169::set_rx_mode(self, mode);
         }
-        *d.netdev.lock() = Some(weak);
-        0
-    }
 
-    /// # Safety
-    /// Kernel calls once when `ModNetDevOps` drops.
-    unsafe extern "C" fn r8169_drop_ops_ctx(ctx: *mut c_void) {
-        if !ctx.is_null() {
-            // SAFETY: `ctx` came from `Arc::into_raw` in `r8169_setup`.
-            unsafe { drop(Arc::from_raw(ctx.cast::<R8169>())) };
+        fn ethtool_info(&self) -> Option<HkEthtoolInfo> {
+            let link = read_link_info(&self.io());
+            let mut modes = ethtool::link_mode::BIT_10BASE_T_HALF
+                | ethtool::link_mode::BIT_10BASE_T_FULL
+                | ethtool::link_mode::BIT_100BASE_T_HALF
+                | ethtool::link_mode::BIT_100BASE_T_FULL
+                | ethtool::link_mode::BIT_AUTONEG
+                | ethtool::link_mode::BIT_TP;
+            if self.supports_gmii {
+                modes |= ethtool::link_mode::BIT_1000BASE_T_FULL;
+            }
+            let mut info = ethtool::info_default("r8169");
+            info.has_link_settings = true;
+            info.speed = link.speed.unwrap_or(ethtool::SPEED_UNKNOWN);
+            info.duplex = if !link.up {
+                ethtool::DUPLEX_UNKNOWN
+            } else if link.full_duplex {
+                ethtool::DUPLEX_FULL
+            } else {
+                ethtool::DUPLEX_HALF
+            };
+            info.port = ethtool::PORT_TP;
+            info.autoneg = ethtool::AUTONEG_ENABLE;
+            info.supported = modes;
+            info.advertising = modes;
+            info.has_ring = true;
+            info.ring = HkEthtoolRing {
+                rx_max_pending: RING_SIZE as u32,
+                tx_max_pending: RING_SIZE as u32,
+                rx_pending: RING_SIZE as u32,
+                tx_pending: RING_SIZE as u32,
+            };
+            Some(info)
+        }
+
+        fn post_alloc(&self, nd: NetDevBorrow) -> ModResult<()> {
+            let weak = nd.downgrade().ok_or(ENOMEM)?;
+            if read_link_info(&self.io()).up {
+                nd.carrier_on();
+            } else {
+                nd.carrier_off();
+            }
+            *self.netdev.lock() = Some(weak);
+            Ok(())
         }
     }
 
@@ -549,11 +488,6 @@ mod driver {
             if let Some(slot) = slot {
                 drop(slot.handler);
                 drop(slot._vectors);
-            }
-            let napi_ptr = d.napi.swap(core::ptr::null_mut(), Ordering::AcqRel);
-            if !napi_ptr.is_null() {
-                // SAFETY: `napi_ptr` came from `Box::into_raw`; IRQ freed & NAPI disabled.
-                unsafe { drop(Box::from_raw(napi_ptr)) };
             }
             let weak = d.netdev.lock().take();
             drop(weak);
@@ -616,8 +550,7 @@ mod driver {
     }
 
     fn r8169_setup(
-        pdev_ref: DeviceRef,
-        pci: PciDev,
+        pci: &PciDev,
         bar: u32,
         mmio_phys: u64,
         mmio_len: usize,
@@ -700,7 +633,7 @@ mod driver {
         let irq_slot = SpinLock::try_new(None, 4)?;
 
         let device = try_arc(R8169 {
-            pdev: pdev_ref.clone(),
+            pci: pci.clone(),
             regs,
             mac,
             supports_gmii,
@@ -710,7 +643,7 @@ mod driver {
             hw: hw_lock,
             rx: rx_lock,
             tx: tx_lock,
-            napi: AtomicPtr::new(core::ptr::null_mut()),
+            napi: OnceSlot::new(),
             netdev: netdev_weak_lock,
             pending_isr: AtomicU32::new(0),
             irqs: AtomicU64::new(0),
@@ -718,62 +651,36 @@ mod driver {
         })?;
 
         let weak_dev = Arc::downgrade(&device);
-        let napi_box = try_box(NapiHandle::create(NAPI_POLL_WEIGHT, move |budget| {
+        let napi = NapiHandle::create(NAPI_POLL_WEIGHT, move |budget| {
             weak_dev.upgrade().map_or(0, |d| d.poll(budget))
-        })?)?;
-        device
-            .napi
-            .store(Box::into_raw(napi_box), Ordering::Release);
-
-        let cleanup_napi = |d: &R8169| {
-            let p = d.napi.swap(core::ptr::null_mut(), Ordering::AcqRel);
-            if !p.is_null() {
-                // SAFETY: the NAPI was never enabled; `p` came from `Box::into_raw`.
-                unsafe {
-                    drop(Box::from_raw(p));
-                }
-            }
-        };
+        })?;
+        let _ = device.napi.set(napi);
 
         let irq_dev = Arc::clone(&device);
         let irq_handler = match irq_vectors.request(0, move |_irq| irq_dev.isr()) {
             Ok(h) => h,
             Err(e) => {
                 printkln!("r8169: failed to request IRQ ({})", e);
-                cleanup_napi(&device);
                 return Err(e);
             }
         };
 
-        let ops = HkNetDevOps {
-            ctx: Arc::into_raw(Arc::clone(&device))
-                .cast_mut()
-                .cast::<c_void>(),
-            xmit: r8169_xmit,
-            open: Some(r8169_open),
-            stop: Some(r8169_stop),
-            set_rx_mode: Some(r8169_set_rx_mode),
-            ethtool_info: Some(r8169_ethtool),
-            post_alloc: Some(r8169_post_alloc),
-            drop_ctx: Some(r8169_drop_ops_ctx),
+        let cfg = NetDevConfig {
+            template: "eth%d",
+            mac: addr,
+            parent: Some(pci.as_device()),
+            init_carrier_off: true,
             mtu: 1500,
             max_mtu: 1500,
             features: 0,
             unicast_filter: false,
-            set_link: None,
-            set_ring: None,
-            set_channels: None,
         };
-        // SAFETY: `ops` callbacks match `R8169`; `register_raw` drops `ctx` on failure.
-        let netdev = match unsafe {
-            NetDevRegistration::register_raw("eth%d", addr, Some(&pdev_ref), true, ops)
-        } {
+        let netdev = match NetDevRegistration::register(cfg, Arc::clone(&device)) {
             Ok(nd) => nd,
             Err(e) => {
                 device.hw.lock().hw_quiesce(&device.io());
                 drop(irq_handler);
                 drop(irq_vectors);
-                cleanup_napi(&device);
                 return Err(e);
             }
         };
@@ -807,75 +714,39 @@ mod driver {
         })
     }
 
-    /// # Safety
-    /// Kernel PCI bus invokes `probe` on a matching `dev`.
-    unsafe extern "C" fn r8169_pci_probe(
-        _ctx: *mut c_void,
-        dev: *const HkDevice,
-        bound_out: *mut *mut c_void,
-    ) -> i32 {
-        let slot = match try_box(MaybeUninit::<R8169Bound>::uninit()) {
-            Ok(s) => s,
-            Err(e) => return e,
-        };
-        // SAFETY: `dev` is a live PCI `HkDevice`.
-        let pci = unsafe { PciDev::from_raw(dev) };
-        // SAFETY: `dev` is a live `Arc<Device>`.
-        let Some(pdev_ref) = (unsafe { DeviceRef::from_borrowed_raw(dev) }) else {
-            return ENODEV;
-        };
+    struct R8169Driver;
 
-        let Some((bar, mmio_phys, mmio_len)) = select_mmio_bar(&pci) else {
-            printkln!("r8169: no usable MMIO BAR on {}", pci.bus_id());
-            return ENODEV;
-        };
+    impl PciDriverOps for R8169Driver {
+        type Bound = R8169Bound;
 
-        pci.enable_memory_space();
-        pci.disable_device();
+        fn probe(&self, pci: &PciDev) -> ModResult<R8169Bound> {
+            let Some((bar, mmio_phys, mmio_len)) = select_mmio_bar(pci) else {
+                printkln!("r8169: no usable MMIO BAR on {}", pci.bus_id());
+                return Err(ENODEV);
+            };
 
-        let bound = match r8169_setup(pdev_ref, pci, bar, mmio_phys, mmio_len) {
-            Ok(b) => b,
-            Err(e) => {
-                pci.disable_device();
-                return e;
+            pci.enable_memory_space();
+            pci.disable_device();
+
+            match r8169_setup(pci, bar, mmio_phys, mmio_len) {
+                Ok(b) => Ok(b),
+                Err(e) => {
+                    pci.disable_device();
+                    Err(e)
+                }
             }
-        };
-        let boxed = Box::write(slot, bound);
-        // SAFETY: `bound_out` is a valid writable output pointer from PCI probe.
-        unsafe { *bound_out = Box::into_raw(boxed).cast::<c_void>() };
-        0
-    }
+        }
 
-    /// # Safety
-    /// `bound` came from `r8169_pci_probe`.
-    unsafe extern "C" fn r8169_pci_remove(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` points to live `R8169Bound`.
-            unsafe { &*bound.cast::<R8169Bound>() }.remove();
+        fn remove(&self, bound: &R8169Bound) {
+            bound.remove();
+        }
+
+        fn shutdown(&self, bound: &R8169Bound) {
+            bound.shutdown();
         }
     }
 
-    /// # Safety
-    /// `bound` came from `r8169_pci_probe`.
-    unsafe extern "C" fn r8169_pci_shutdown(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` points to live `R8169Bound`.
-            unsafe { &*bound.cast::<R8169Bound>() }.shutdown();
-        }
-    }
-
-    /// # Safety
-    /// `bound` came from `Box::into_raw(R8169Bound)` in `r8169_pci_probe`.
-    unsafe extern "C" fn r8169_pci_drop_bound(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: transfers ownership back to drop `R8169Bound`.
-            unsafe { drop(Box::from_raw(bound.cast::<R8169Bound>())) };
-        }
-    }
-
-    static DRIVER: AtomicPtr<PciDriver> = AtomicPtr::new(core::ptr::null_mut());
-
-    extern "C" fn r8169_init() -> i32 {
+    fn r8169_init() -> ModResult<PciDriver> {
         static IDS: [PciId; 16] = [
             PciId::device(VENDOR_REALTEK, DEVICE_2502),
             PciId::device(VENDOR_REALTEK, DEVICE_2600),
@@ -894,33 +765,7 @@ mod driver {
             PciId::device(VENDOR_AT, DEVICE_AT_C107),
             PciId::device(VENDOR_USR, DEVICE_USR_0116),
         ];
-        let ops = HkDriverOps {
-            ctx: core::ptr::null_mut(),
-            probe: r8169_pci_probe,
-            remove: Some(r8169_pci_remove),
-            shutdown: Some(r8169_pci_shutdown),
-            drop_bound: Some(r8169_pci_drop_bound),
-            drop_ctx: None,
-        };
-        // SAFETY: callbacks match `R8169Bound`.
-        let drv = match unsafe { PciDriver::register_raw("r8169", Some("r8169"), &IDS, ops) } {
-            Ok(d) => d,
-            Err(e) => return e,
-        };
-        let boxed = match try_box(drv) {
-            Ok(b) => b,
-            Err(e) => return e,
-        };
-        DRIVER.store(Box::into_raw(boxed), Ordering::Release);
-        0
-    }
-
-    extern "C" fn r8169_exit() {
-        let p = DRIVER.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !p.is_null() {
-            // SAFETY: `p` came from `Box::into_raw` in `r8169_init`.
-            unsafe { drop(Box::from_raw(p)) };
-        }
+        PciDriver::register("r8169", Some("r8169"), &IDS, R8169Driver)
     }
 
     hk_mod::define_module! {
@@ -943,7 +788,7 @@ mod driver {
         alias: "pci:v00001186d00004302sv*sd*bc*sc*i*",
         alias: "pci:v00001259d0000C107sv*sd*bc*sc*i*",
         alias: "pci:v000016ECd00000116sv*sd*bc*sc*i*",
+        state: PciDriver,
         init: r8169_init,
-        exit: Some(r8169_exit),
     }
 }

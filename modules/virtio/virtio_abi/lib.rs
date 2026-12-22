@@ -13,13 +13,23 @@ pub mod ring;
 
 use alloc::boxed::Box;
 use alloc::string::String;
+#[cfg(not(test))]
+use alloc::sync::Arc;
 use core::ffi::c_void;
+#[cfg(not(test))]
+use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
+#[cfg(not(test))]
+use hk_mod::dev::DeviceRef;
 use hk_mod::dma::{IoMem, wmb};
 use hk_mod::drv_abi::HkDevice;
+#[cfg(not(test))]
+use hk_mod::err::EINVAL;
 use hk_mod::err::{ENODEV, ENOMEM, ModResult};
+#[cfg(not(test))]
+use hk_mod::try_arc;
 use hk_mod::try_box;
 
 pub use ring::{Desc, Layout, Sg, VqError, Vring, VringCb, set_chain};
@@ -609,6 +619,28 @@ impl VirtioDevRef {
 }
 
 #[cfg(not(test))]
+/// Safe virtio device driver callbacks implemented by loadable virtio `.ko`
+/// drivers (`virtio_blk`, `virtio_net`, `virtio_input`, `virtio_gpu`).
+pub trait VirtioDriverOps: Send + Sync + 'static {
+    /// Per-device bound state returned by [`probe`](Self::probe).
+    type Bound: Send + Sync + 'static;
+
+    /// Driver feature bitmask offered during virtio feature negotiation.
+    fn features(&self) -> u64 {
+        0
+    }
+
+    /// Probe a matching virtio device and return its bound state.
+    fn probe(&self, dev: &DeviceRef, vdev: &VirtioDevRef) -> ModResult<Self::Bound>;
+
+    /// Unbind / remove a bound virtio device (called before `Self::Bound` drops).
+    fn remove(&self, _bound: &Self::Bound) {}
+
+    /// Quiesce a bound virtio device on system power-off or reboot.
+    fn shutdown(&self, _bound: &Self::Bound) {}
+}
+
+#[cfg(not(test))]
 /// Registered virtio driver handle; unregisters on `Drop`.
 pub struct VirtioDriverReg {
     raw: *mut HkVirtioDrv,
@@ -623,18 +655,116 @@ unsafe impl Sync for VirtioDriverReg {}
 
 #[cfg(not(test))]
 impl VirtioDriverReg {
-    /// Register a virtio driver on `virtio.ko`'s `"virtio"` bus.
-    ///
-    /// # Safety
-    /// All callbacks in `ops` must be sound while the driver is registered.
-    pub unsafe fn register_raw(
+    /// Register a virtio driver on `virtio.ko`'s `"virtio"` bus backed by safe
+    /// [`VirtioDriverOps`].
+    pub fn register<D: VirtioDriverOps>(
         name: &str,
         mod_name: &str,
         ids: &[HkVirtioId],
-        ops: HkVirtioDriverOps,
+        driver: D,
     ) -> ModResult<Self> {
+        struct BoundWrap<D: VirtioDriverOps> {
+            drv: Arc<D>,
+            bound: D::Bound,
+        }
+
+        /// # Safety
+        /// Invoked by `virtio.ko` with `ctx` from `Arc::into_raw(D)`, live `dev`
+        /// and `vdev_raw`, and writable `bound_out`.
+        unsafe extern "C" fn tramp_probe<D: VirtioDriverOps>(
+            ctx: *mut c_void,
+            dev: *const HkDevice,
+            vdev_raw: *const HkVirtioDev,
+            bound_out: *mut *mut c_void,
+        ) -> i32 {
+            if dev.is_null() || vdev_raw.is_null() || bound_out.is_null() {
+                return EINVAL;
+            }
+            // Pre-allocate the bound box before invoking `probe` so OOM here
+            // never leaves a live probed device to roll back.
+            let slot = match try_box(MaybeUninit::<BoundWrap<D>>::uninit()) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            // SAFETY: `dev` is a live `Arc<Device>` for the duration of `probe`.
+            let Some(dev_ref) = (unsafe { DeviceRef::from_borrowed_raw(dev) }) else {
+                return ENODEV;
+            };
+            // SAFETY: `vdev_raw` is a live `HkVirtioDev` for the duration of `probe`.
+            let Some(vdev) = (unsafe { VirtioDevRef::from_borrowed_raw(vdev_raw) }) else {
+                return ENODEV;
+            };
+            // SAFETY: `ctx` is an `Arc<D>` owned by `VirtioDriverCtx`; borrow without altering refcount.
+            let drv = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(ctx.cast::<D>()) });
+            match drv.probe(&dev_ref, &vdev) {
+                Ok(bound) => {
+                    let boxed = Box::write(
+                        slot,
+                        BoundWrap {
+                            drv: Arc::clone(&drv),
+                            bound,
+                        },
+                    );
+                    // SAFETY: `bound_out` is writable per caller contract.
+                    unsafe { *bound_out = Box::into_raw(boxed).cast::<c_void>() };
+                    0
+                }
+                Err(e) => e,
+            }
+        }
+
+        /// # Safety
+        /// `bound` is null or a live `Box<BoundWrap<D>>` from `tramp_probe`.
+        unsafe extern "C" fn tramp_remove<D: VirtioDriverOps>(bound: *mut c_void) {
+            if !bound.is_null() {
+                // SAFETY: `bound` points to live `BoundWrap<D>`.
+                let w = unsafe { &*bound.cast::<BoundWrap<D>>() };
+                w.drv.remove(&w.bound);
+            }
+        }
+
+        /// # Safety
+        /// `bound` is null or a live `Box<BoundWrap<D>>` from `tramp_probe`.
+        unsafe extern "C" fn tramp_shutdown<D: VirtioDriverOps>(bound: *mut c_void) {
+            if !bound.is_null() {
+                // SAFETY: `bound` points to live `BoundWrap<D>`.
+                let w = unsafe { &*bound.cast::<BoundWrap<D>>() };
+                w.drv.shutdown(&w.bound);
+            }
+        }
+
+        /// # Safety
+        /// `bound` is null or an owned `Box<BoundWrap<D>>` from `tramp_probe`; called once.
+        unsafe extern "C" fn tramp_drop_bound<D: VirtioDriverOps>(bound: *mut c_void) {
+            if !bound.is_null() {
+                // SAFETY: matches `Box::into_raw` in `tramp_probe`.
+                unsafe { drop(Box::from_raw(bound.cast::<BoundWrap<D>>())) };
+            }
+        }
+
+        /// # Safety
+        /// `ctx` is null or an owned `Arc<D>` from `Arc::into_raw`; called once.
+        unsafe extern "C" fn tramp_drop_ctx<D: VirtioDriverOps>(ctx: *mut c_void) {
+            if !ctx.is_null() {
+                // SAFETY: matches `Arc::into_raw` below.
+                unsafe { drop(Arc::from_raw(ctx.cast::<D>())) };
+            }
+        }
+
+        let features = driver.features();
+        let drv_arc = try_arc(driver)?;
+        let ops = HkVirtioDriverOps {
+            ctx: Arc::into_raw(drv_arc).cast_mut().cast::<c_void>(),
+            features,
+            probe: tramp_probe::<D>,
+            remove: Some(tramp_remove::<D>),
+            shutdown: Some(tramp_shutdown::<D>),
+            drop_bound: Some(tramp_drop_bound::<D>),
+            drop_ctx: Some(tramp_drop_ctx::<D>),
+        };
         let mut err = ENOMEM;
-        // SAFETY: caller contract.
+        // SAFETY: `ops` callbacks match `D` and `BoundWrap<D>`; `virtio.ko`
+        // invokes `drop_ctx` unconditionally on error.
         let raw = unsafe {
             hk_virtio_register_driver(
                 name.as_ptr(),

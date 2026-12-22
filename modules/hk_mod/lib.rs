@@ -47,7 +47,9 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
+use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Fallible `Box::new` returning `Err(ENOMEM)` instead of aborting on OOM.
 pub fn try_box<T>(val: T) -> err::ModResult<Box<T>> {
@@ -195,10 +197,107 @@ macro_rules! printkln {
     }};
 }
 
+/// Const-constructible slot owning a loadable module's registration state
+/// between `init` and `exit` (used internally by `define_module!`).
+///
+/// Drops the stored state **outside** its internal lock so `Drop::drop` may
+/// freely sleep, unregister drivers, and acquire kernel mutexes.
+pub struct ModuleSlot<T> {
+    lock: AtomicBool,
+    val: UnsafeCell<Option<T>>,
+}
+
+// SAFETY: `ModuleSlot` serializes access via `lock` and transfers ownership of `T: Send`.
+unsafe impl<T: Send> Sync for ModuleSlot<T> {}
+
+impl<T: Send> ModuleSlot<T> {
+    pub const fn new() -> Self {
+        Self {
+            lock: AtomicBool::new(false),
+            val: UnsafeCell::new(None),
+        }
+    }
+
+    fn with_lock<R>(&self, f: impl FnOnce(&mut Option<T>) -> R) -> R {
+        while self
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        // SAFETY: `self.lock` is held exclusively by this caller.
+        let res = f(unsafe { &mut *self.val.get() });
+        self.lock.store(false, Ordering::Release);
+        res
+    }
+
+    /// Store module registration state (infallible; drops any prior value outside the lock).
+    pub fn store(&self, state: T) {
+        let old = self.with_lock(|slot| slot.replace(state));
+        drop(old);
+    }
+
+    /// Take and drop the stored module registration state outside the lock.
+    pub fn clear(&self) {
+        let old = self.with_lock(Option::take);
+        drop(old);
+    }
+}
+
+impl<T: Send> Default for ModuleSlot<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Declare a loadable `.ko` module's runtime hooks, allocator, panic handler,
 /// `.gnu.linkonce.this_module` descriptor, and `.modinfo` tags.
+///
+/// Supports two forms:
+/// - **Stateful RAII form** (preferred): `state: StateType, init: fn() -> ModResult<StateType>`.
+///   `define_module!` stores the returned `StateType` in a `ModuleSlot<StateType>`
+///   and automatically drops it on module unload (`exit`).
+/// - **Raw form**: `init: extern "C" fn() -> i32, exit: Option<extern "C" fn()>`.
 #[macro_export]
 macro_rules! define_module {
+    (
+        name: $name:literal,
+        license: $license:literal,
+        description: $desc:literal,
+        $(alias: $alias:literal,)*
+        state: $state:ty,
+        init: $init:expr $(,)?
+    ) => {
+        #[cfg(not(test))]
+        static __HK_MOD_STATE: $crate::ModuleSlot<$state> = $crate::ModuleSlot::new();
+
+        #[cfg(not(test))]
+        extern "C" fn __hk_mod_init_tramp() -> i32 {
+            let f: fn() -> $crate::err::ModResult<$state> = $init;
+            match f() {
+                Ok(st) => {
+                    __HK_MOD_STATE.store(st);
+                    0
+                }
+                Err(e) => e,
+            }
+        }
+
+        #[cfg(not(test))]
+        extern "C" fn __hk_mod_exit_tramp() {
+            __HK_MOD_STATE.clear();
+        }
+
+        $crate::define_module! {
+            name: $name,
+            license: $license,
+            description: $desc,
+            $(alias: $alias,)*
+            init: __hk_mod_init_tramp,
+            exit: Some(__hk_mod_exit_tramp),
+        }
+    };
     (
         name: $name:literal,
         license: $license:literal,
@@ -334,4 +433,46 @@ macro_rules! export_symbol {
             };
         };
     };
+}
+
+#[cfg(test)]
+mod module_slot_tests {
+    use super::ModuleSlot;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn module_slot_drops_outside_lock_on_clear_and_replace() {
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        static SLOT: ModuleSlot<Guard> = ModuleSlot::new();
+
+        struct Guard {
+            val: usize,
+            reenter: bool,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if self.reenter {
+                    // Re-entering `clear()` during `Drop` must not deadlock, proving
+                    // `Drop` runs outside the internal lock.
+                    SLOT.clear();
+                }
+                DROPS.fetch_add(self.val, Ordering::Relaxed);
+            }
+        }
+
+        SLOT.store(Guard {
+            val: 1,
+            reenter: false,
+        });
+        assert_eq!(DROPS.load(Ordering::Relaxed), 0);
+        SLOT.store(Guard {
+            val: 10,
+            reenter: true,
+        });
+        assert_eq!(DROPS.load(Ordering::Relaxed), 1);
+        SLOT.clear();
+        assert_eq!(DROPS.load(Ordering::Relaxed), 11);
+        SLOT.clear();
+        assert_eq!(DROPS.load(Ordering::Relaxed), 11);
+    }
 }

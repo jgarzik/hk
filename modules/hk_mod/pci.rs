@@ -2,8 +2,11 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
 
+use crate::dev::DeviceRef;
 use crate::drv_abi::{
     HK_IRQ_HANDLED, HK_IRQ_NONE, HK_PCI_IRQ_ALL_TYPES, HK_PCI_IRQ_LEGACY, HK_PCI_IRQ_MODE_MSI,
     HK_PCI_IRQ_MODE_MSIX, HK_PCI_IRQ_MSI, HK_PCI_IRQ_MSIX, HkDevice, HkDriver, HkDriverOps,
@@ -15,9 +18,9 @@ use crate::drv_abi::{
     hk_pci_irq_vectors_free_handler, hk_pci_irq_vectors_len, hk_pci_irq_vectors_mode,
     hk_pci_irq_vectors_request, hk_pci_set_power_d3hot, hk_pci_vendor_id,
 };
-use crate::err::{ENODEV, ENOMEM, ModResult};
+use crate::err::{EINVAL, ENODEV, ENOMEM, ModResult};
 use crate::irq::{IrqRegistration, IrqReturn};
-use crate::try_box;
+use crate::{try_arc, try_box};
 
 /// Flags for [`PciDev::alloc_irq_vectors`] (matching Linux `PCI_IRQ_*`).
 pub const PCI_IRQ_LEGACY: u32 = HK_PCI_IRQ_LEGACY;
@@ -36,6 +39,23 @@ pub enum PciIrqMode {
 /// PCI device match ID (matches Linux `struct pci_device_id`).
 pub type PciId = HkPciId;
 
+/// Safe PCI driver callbacks implemented by loadable PCI `.ko` drivers.
+pub trait PciDriverOps: Send + Sync + 'static {
+    /// Per-device state returned by [`probe`](Self::probe) and kept bound to
+    /// the PCI function until unbind/unload.
+    type Bound: Send + Sync + 'static;
+
+    /// Probe a matching PCI function and return its bound state.
+    fn probe(&self, dev: &PciDev) -> ModResult<Self::Bound>;
+
+    /// Unbind / remove a bound PCI function (called under device lock before
+    /// `Self::Bound` is dropped).
+    fn remove(&self, _bound: &Self::Bound) {}
+
+    /// Quiesce a bound PCI function prior to system power-off or reboot.
+    fn shutdown(&self, _bound: &Self::Bound) {}
+}
+
 /// Registered dynamic PCI driver; unregisters and unbinds all devices on `Drop`.
 pub struct PciDriver {
     raw: *mut HkDriver,
@@ -47,21 +67,112 @@ unsafe impl Send for PciDriver {}
 unsafe impl Sync for PciDriver {}
 
 impl PciDriver {
-    /// Register a dynamic PCI driver on `PCI_BUS`.
-    ///
-    /// # Safety
-    /// All callbacks in `ops` must be sound for the driver's lifetime.
-    pub unsafe fn register_raw(
+    /// Register a dynamic PCI driver on `PCI_BUS` backed by safe [`PciDriverOps`].
+    pub fn register<D: PciDriverOps>(
         name: &str,
         mod_name: Option<&str>,
         ids: &[PciId],
-        ops: HkDriverOps,
+        driver: D,
     ) -> ModResult<Self> {
+        struct BoundWrap<D: PciDriverOps> {
+            drv: Arc<D>,
+            bound: D::Bound,
+        }
+
+        /// # Safety
+        /// Invoked by PCI bus core with `ctx` from `Arc::into_raw(D)`, live `dev`,
+        /// and writable `bound_out`.
+        unsafe extern "C" fn tramp_probe<D: PciDriverOps>(
+            ctx: *mut c_void,
+            dev: *const HkDevice,
+            bound_out: *mut *mut c_void,
+        ) -> i32 {
+            if dev.is_null() || bound_out.is_null() {
+                return EINVAL;
+            }
+            // Pre-allocate the bound box before invoking `probe` so OOM here
+            // never leaves a live probed device to roll back.
+            let slot = match try_box(MaybeUninit::<BoundWrap<D>>::uninit()) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            // SAFETY: `dev` is a live PCI `Arc<Device>` for the duration of `probe`.
+            let Some(dev_ref) = (unsafe { DeviceRef::from_borrowed_raw(dev) }) else {
+                return ENODEV;
+            };
+            let pci = PciDev { dev: dev_ref };
+            // SAFETY: `ctx` is an `Arc<D>` owned by `ModDriverOps`; borrow without altering refcount.
+            let drv = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(ctx.cast::<D>()) });
+            match drv.probe(&pci) {
+                Ok(bound) => {
+                    let boxed = Box::write(
+                        slot,
+                        BoundWrap {
+                            drv: Arc::clone(&drv),
+                            bound,
+                        },
+                    );
+                    // SAFETY: `bound_out` is writable per caller contract.
+                    unsafe { *bound_out = Box::into_raw(boxed).cast::<c_void>() };
+                    0
+                }
+                Err(e) => e,
+            }
+        }
+
+        /// # Safety
+        /// `bound` is null or a live `Box<BoundWrap<D>>` from `tramp_probe`.
+        unsafe extern "C" fn tramp_remove<D: PciDriverOps>(bound: *mut c_void) {
+            if !bound.is_null() {
+                // SAFETY: `bound` points to live `BoundWrap<D>`.
+                let w = unsafe { &*bound.cast::<BoundWrap<D>>() };
+                w.drv.remove(&w.bound);
+            }
+        }
+
+        /// # Safety
+        /// `bound` is null or a live `Box<BoundWrap<D>>` from `tramp_probe`.
+        unsafe extern "C" fn tramp_shutdown<D: PciDriverOps>(bound: *mut c_void) {
+            if !bound.is_null() {
+                // SAFETY: `bound` points to live `BoundWrap<D>`.
+                let w = unsafe { &*bound.cast::<BoundWrap<D>>() };
+                w.drv.shutdown(&w.bound);
+            }
+        }
+
+        /// # Safety
+        /// `bound` is null or an owned `Box<BoundWrap<D>>` from `tramp_probe`; called once.
+        unsafe extern "C" fn tramp_drop_bound<D: PciDriverOps>(bound: *mut c_void) {
+            if !bound.is_null() {
+                // SAFETY: matches `Box::into_raw` in `tramp_probe`.
+                unsafe { drop(Box::from_raw(bound.cast::<BoundWrap<D>>())) };
+            }
+        }
+
+        /// # Safety
+        /// `ctx` is null or an owned `Arc<D>` from `Arc::into_raw`; called once.
+        unsafe extern "C" fn tramp_drop_ctx<D: PciDriverOps>(ctx: *mut c_void) {
+            if !ctx.is_null() {
+                // SAFETY: matches `Arc::into_raw` below.
+                unsafe { drop(Arc::from_raw(ctx.cast::<D>())) };
+            }
+        }
+
+        let drv_arc = try_arc(driver)?;
+        let ops = HkDriverOps {
+            ctx: Arc::into_raw(drv_arc).cast_mut().cast::<c_void>(),
+            probe: tramp_probe::<D>,
+            remove: Some(tramp_remove::<D>),
+            shutdown: Some(tramp_shutdown::<D>),
+            drop_bound: Some(tramp_drop_bound::<D>),
+            drop_ctx: Some(tramp_drop_ctx::<D>),
+        };
         let (mptr, mlen) = match mod_name {
             Some(m) => (m.as_ptr(), m.len()),
             None => (core::ptr::null(), 0),
         };
-        // SAFETY: caller contract.
+        // SAFETY: `ops` callbacks match `D` and `BoundWrap<D>`; kernel invokes
+        // `drop_ctx` unconditionally on error.
         let raw = unsafe {
             hk_pci_driver_register(
                 name.as_ptr(),
@@ -89,110 +200,109 @@ impl Drop for PciDriver {
     }
 }
 
-/// Borrowed view over a PCI `*const HkDevice` (e.g. inside `probe` or held via `DeviceRef`).
-#[derive(Clone, Copy)]
+/// Owned reference to a PCI function (`DeviceRef` with safe PCI config, BAR,
+/// capability, and IRQ accessors).
+#[derive(Clone)]
 pub struct PciDev {
-    raw: *const HkDevice,
+    dev: DeviceRef,
 }
 
-// SAFETY: PCI config/BAR accessors synchronize internally inside the kernel.
-unsafe impl Send for PciDev {}
-// SAFETY: same as Send.
-unsafe impl Sync for PciDev {}
-
 impl PciDev {
-    /// Wrap a PCI `*const HkDevice`.
-    ///
-    /// # Safety
-    /// `raw` must remain alive while this `PciDev` is used.
-    pub const unsafe fn from_raw(raw: *const HkDevice) -> Self {
-        Self { raw }
+    #[inline]
+    fn raw(&self) -> *const HkDevice {
+        self.dev.as_ptr()
+    }
+
+    /// Underlying generic device reference (e.g. for parent links).
+    #[inline]
+    pub fn as_device(&self) -> &DeviceRef {
+        &self.dev
     }
 
     pub fn bar_addr(&self, bar: u32) -> Option<u64> {
         let mut addr = 0u64;
-        // SAFETY: `self.raw` is live; `addr` is writable.
-        let ok = unsafe { hk_pci_bar_addr(self.raw, bar, &raw mut addr) };
+        // SAFETY: `self.dev` keeps the PCI device alive; `addr` is writable.
+        let ok = unsafe { hk_pci_bar_addr(self.raw(), bar, &raw mut addr) };
         ok.then_some(addr)
     }
 
     pub fn bar_size(&self, bar: u32) -> u64 {
-        // SAFETY: `self.raw` is live.
-        unsafe { hk_pci_bar_size(self.raw, bar) }
+        // SAFETY: `self.dev` keeps the PCI device alive.
+        unsafe { hk_pci_bar_size(self.raw(), bar) }
     }
 
     pub fn bar_is_mmio(&self, bar: u32) -> bool {
-        // SAFETY: `self.raw` is live.
-        unsafe { hk_pci_bar_is_mmio(self.raw, bar) }
+        // SAFETY: `self.dev` keeps the PCI device alive.
+        unsafe { hk_pci_bar_is_mmio(self.raw(), bar) }
     }
 
     pub fn enable_memory_space(&self) {
-        // SAFETY: `self.raw` is live.
-        unsafe { hk_pci_enable_mem(self.raw) };
+        // SAFETY: `self.dev` keeps the PCI device alive.
+        unsafe { hk_pci_enable_mem(self.raw()) };
     }
 
     pub fn enable_bus_master(&self) {
-        // SAFETY: `self.raw` is live.
-        unsafe { hk_pci_enable_bus_master(self.raw) };
+        // SAFETY: `self.dev` keeps the PCI device alive.
+        unsafe { hk_pci_enable_bus_master(self.raw()) };
     }
 
     pub fn disable_device(&self) {
-        // SAFETY: `self.raw` is live.
-        unsafe { hk_pci_disable_device(self.raw) };
+        // SAFETY: `self.dev` keeps the PCI device alive.
+        unsafe { hk_pci_disable_device(self.raw()) };
     }
 
     pub fn set_power_d3hot(&self) {
-        // SAFETY: `self.raw` is live.
-        unsafe { hk_pci_set_power_d3hot(self.raw) };
+        // SAFETY: `self.dev` keeps the PCI device alive.
+        unsafe { hk_pci_set_power_d3hot(self.raw()) };
     }
 
     pub fn vendor_id(&self) -> u16 {
-        // SAFETY: `self.raw` is live.
-        unsafe { hk_pci_vendor_id(self.raw) }
+        // SAFETY: `self.dev` keeps the PCI device alive.
+        unsafe { hk_pci_vendor_id(self.raw()) }
     }
 
     pub fn device_id(&self) -> u16 {
-        // SAFETY: `self.raw` is live.
-        unsafe { hk_pci_device_id(self.raw) }
+        // SAFETY: `self.dev` keeps the PCI device alive.
+        unsafe { hk_pci_device_id(self.raw()) }
     }
 
     pub fn bus_id(&self) -> String {
         let mut buf = [0u8; 32];
-        // SAFETY: `self.raw` is live; `buf` is writable.
-        let len = unsafe { hk_pci_bus_id(self.raw, buf.as_mut_ptr(), buf.len()) };
+        // SAFETY: `self.dev` keeps the PCI device alive; `buf` is writable.
+        let len = unsafe { hk_pci_bus_id(self.raw(), buf.as_mut_ptr(), buf.len()) };
         let n = len.min(buf.len());
         String::from(core::str::from_utf8(&buf[..n]).unwrap_or(""))
     }
 
     pub fn cfg_read8(&self, off: u8) -> u8 {
-        // SAFETY: `self.raw` is live.
-        unsafe { hk_pci_cfg_read8(self.raw, off) }
+        // SAFETY: `self.dev` keeps the PCI device alive.
+        unsafe { hk_pci_cfg_read8(self.raw(), off) }
     }
 
     pub fn cfg_read16(&self, off: u8) -> u16 {
-        // SAFETY: `self.raw` is live.
-        unsafe { hk_pci_cfg_read16(self.raw, off) }
+        // SAFETY: `self.dev` keeps the PCI device alive.
+        unsafe { hk_pci_cfg_read16(self.raw(), off) }
     }
 
     pub fn cfg_write16(&self, off: u8, val: u16) {
-        // SAFETY: `self.raw` is live.
-        unsafe { hk_pci_cfg_write16(self.raw, off, val) };
+        // SAFETY: `self.dev` keeps the PCI device alive.
+        unsafe { hk_pci_cfg_write16(self.raw(), off, val) };
     }
 
     pub fn cfg_read32(&self, off: u8) -> u32 {
-        // SAFETY: `self.raw` is live.
-        unsafe { hk_pci_cfg_read32(self.raw, off) }
+        // SAFETY: `self.dev` keeps the PCI device alive.
+        unsafe { hk_pci_cfg_read32(self.raw(), off) }
     }
 
     pub fn cfg_write32(&self, off: u8, val: u32) {
-        // SAFETY: `self.raw` is live.
-        unsafe { hk_pci_cfg_write32(self.raw, off, val) };
+        // SAFETY: `self.dev` keeps the PCI device alive.
+        unsafe { hk_pci_cfg_write32(self.raw(), off, val) };
     }
 
     /// Iterate `(offset, cap_id)` pairs across this PCI function's capability list.
-    pub fn caps(&self) -> PciCapIter {
+    pub fn caps(&self) -> PciCapIter<'_> {
         PciCapIter {
-            raw: self.raw,
+            dev: self,
             prev_pos: 0,
             done: false,
         }
@@ -225,10 +335,10 @@ impl PciDev {
         } else {
             cpus.as_ptr()
         };
-        // SAFETY: `self.raw` is live; `cpus` is readable when non-empty; `err` is writable.
+        // SAFETY: `self.dev` keeps the PCI device alive; `cpus` is readable when non-empty; `err` is writable.
         let raw = unsafe {
             hk_pci_alloc_irq_vectors(
-                self.raw,
+                self.raw(),
                 min_vecs,
                 max_vecs,
                 flags,
@@ -272,19 +382,19 @@ impl PciDev {
         &self,
         handler: F,
     ) -> ModResult<IrqRegistration> {
-        // SAFETY: `self.raw` is a live PCI `HkDevice`.
-        unsafe { IrqRegistration::request_pci(self.raw, handler) }
+        // SAFETY: `self.dev` keeps the PCI `HkDevice` alive.
+        unsafe { IrqRegistration::request_pci(self.raw(), handler) }
     }
 }
 
 /// Iterator over a PCI device's capability list.
-pub struct PciCapIter {
-    raw: *const HkDevice,
+pub struct PciCapIter<'a> {
+    dev: &'a PciDev,
     prev_pos: u8,
     done: bool,
 }
 
-impl Iterator for PciCapIter {
+impl Iterator for PciCapIter<'_> {
     type Item = (u8, u8);
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -292,8 +402,8 @@ impl Iterator for PciCapIter {
             return None;
         }
         let mut id = 0u8;
-        // SAFETY: `self.raw` is a live PCI `HkDevice`; `id` is writable.
-        let pos = unsafe { hk_pci_cap_next(self.raw, self.prev_pos, &raw mut id) };
+        // SAFETY: `self.dev` is a live PCI `PciDev`; `id` is writable.
+        let pos = unsafe { hk_pci_cap_next(self.dev.raw(), self.prev_pos, &raw mut id) };
         if pos == 0 {
             self.done = true;
             None

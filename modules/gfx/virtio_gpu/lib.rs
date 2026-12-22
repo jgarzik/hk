@@ -259,22 +259,21 @@ pub fn pick_primary_mode(info: &VirtioGpuRespDisplayInfo, num_scanouts: u32) -> 
 
 #[cfg(not(test))]
 mod driver {
-    use alloc::boxed::Box;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
-    use core::ffi::c_void;
     use core::mem::{offset_of, size_of};
-    use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+    use hk_mod::dev::DeviceRef;
     use hk_mod::dma::{DmaAddr, DmaBox, Pod, dma_rmb, dma_wmb};
     use hk_mod::drm::{DrmDev, DrmOps, format as drm_fmt};
-    use hk_mod::drv_abi::{HkDevice, HkDrmSgEntry};
+    use hk_mod::drv_abi::HkDrmSgEntry;
     use hk_mod::err::{EINVAL, EIO, ENODEV, ENOMEM, ETIMEDOUT, ModResult};
     use hk_mod::sync::{Completion, IrqSpinlock, SleepMutex};
-    use hk_mod::{printkln, try_arc, try_box};
+    use hk_mod::{printkln, try_arc};
     use hk_virtio_abi::{
-        HkVirtioDev, HkVirtioDriverOps, HkVirtioId, Sg, VIRTIO_DEV_ANY_ID, VirtioDevRef,
-        VirtioDriverReg, VirtioIrq, Virtqueue, id,
+        HkVirtioId, Sg, VIRTIO_DEV_ANY_ID, VirtioDevRef, VirtioDriverOps, VirtioDriverReg,
+        VirtioIrq, Virtqueue, id,
     };
 
     use super::{
@@ -671,9 +670,7 @@ mod driver {
         }
     }
 
-    fn probe_inner(vdev_raw: *const HkVirtioDev) -> ModResult<Box<GpuBound>> {
-        // SAFETY: `vdev_raw` is live during `probe`.
-        let vdev = unsafe { VirtioDevRef::from_borrowed_raw(vdev_raw) }.ok_or(ENODEV)?;
+    fn probe_inner(vdev: &VirtioDevRef) -> ModResult<GpuBound> {
         let num_scanouts = vdev
             .read_config(|d| d.cfg32(CFG_NUM_SCANOUTS))
             .min(super::MAX_SCANOUTS as u32);
@@ -785,76 +782,34 @@ mod driver {
             height,
             drm.minor()
         );
-        let core_cleanup = Arc::clone(&core);
-        match try_box(GpuBound { core, drm }) {
-            Ok(b) => Ok(b),
-            Err(e) => {
-                // `drm` already dropped inside `try_box` (ran `hk_drm_put` -> `unregister`).
-                core_cleanup.unloading.store(true, Ordering::Release);
-                core_cleanup.done.complete_all();
-                let _ = vdev.reset();
-                vdev.free_irq();
-                del_vqs(&core_cleanup);
-                Err(e)
-            }
-        }
+        Ok(GpuBound { core, drm })
     }
 
-    /// # Safety
-    /// Invoked by `virtio.ko` on matching device probe.
-    unsafe extern "C" fn gpu_probe(
-        _ctx: *mut c_void,
-        _dev: *const HkDevice,
-        vdev_raw: *const HkVirtioDev,
-        bound_out: *mut *mut c_void,
-    ) -> i32 {
-        match probe_inner(vdev_raw) {
-            Ok(b) => {
-                // SAFETY: `bound_out` is writable.
-                unsafe { *bound_out = Box::into_raw(b).cast::<c_void>() };
-                0
-            }
-            Err(e) => e,
-        }
-    }
+    struct VirtioGpuDriver;
 
-    /// # Safety
-    /// Invoked by `virtio.ko` on unbind / unload.
-    unsafe extern "C" fn gpu_remove(bound: *mut c_void) {
-        if bound.is_null() {
-            return;
-        }
-        // SAFETY: `bound` points to live `GpuBound` from `Box::into_raw`.
-        let b = unsafe { &*bound.cast::<GpuBound>() };
-        // 1. Detach fbcon, /dev/dri/cardN, disable scanout, and unref resources
-        //    while controlq is still live.
-        b.drm.unregister();
-        // 2. Stop device and free IRQ + virtqueues.
-        b.core.unloading.store(true, Ordering::Release);
-        b.core.done.complete_all();
-        let _ = b.core.vdev.reset();
-        b.core.vdev.free_irq();
-        del_vqs(&b.core);
-    }
+    impl VirtioDriverOps for VirtioGpuDriver {
+        type Bound = GpuBound;
 
-    /// # Safety
-    /// Invoked by `virtio.ko` on power-off / reboot.
-    unsafe extern "C" fn gpu_shutdown(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` points to live `GpuBound`.
-            let b = unsafe { &*bound.cast::<GpuBound>() };
+        fn probe(&self, _dev: &DeviceRef, vdev: &VirtioDevRef) -> ModResult<GpuBound> {
+            probe_inner(vdev)
+        }
+
+        fn remove(&self, b: &GpuBound) {
+            // 1. Detach fbcon, /dev/dri/cardN, disable scanout, and unref resources
+            //    while controlq is still live.
+            b.drm.unregister();
+            // 2. Stop device and free IRQ + virtqueues.
             b.core.unloading.store(true, Ordering::Release);
             b.core.done.complete_all();
             let _ = b.core.vdev.reset();
+            b.core.vdev.free_irq();
+            del_vqs(&b.core);
         }
-    }
 
-    /// # Safety
-    /// Invoked by `virtio.ko` after `gpu_remove` to drop the boxed driver state.
-    unsafe extern "C" fn gpu_drop_bound(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: matches `Box::into_raw` in `gpu_probe`.
-            drop(unsafe { Box::from_raw(bound.cast::<GpuBound>()) });
+        fn shutdown(&self, b: &GpuBound) {
+            b.core.unloading.store(true, Ordering::Release);
+            b.core.done.complete_all();
+            let _ = b.core.vdev.reset();
         }
     }
 
@@ -863,39 +818,8 @@ mod driver {
         vendor: VIRTIO_DEV_ANY_ID,
     }];
 
-    static DRIVER_REG: AtomicPtr<VirtioDriverReg> = AtomicPtr::new(core::ptr::null_mut());
-
-    extern "C" fn virtio_gpu_init() -> i32 {
-        let ops = HkVirtioDriverOps {
-            ctx: core::ptr::null_mut(),
-            features: 0,
-            probe: gpu_probe,
-            remove: Some(gpu_remove),
-            shutdown: Some(gpu_shutdown),
-            drop_bound: Some(gpu_drop_bound),
-            drop_ctx: None,
-        };
-        // SAFETY: `IDS` and `ops` stay valid until `virtio_gpu_exit`.
-        let reg =
-            match unsafe { VirtioDriverReg::register_raw("virtio_gpu", "virtio_gpu", &IDS, ops) } {
-                Ok(r) => r,
-                Err(e) => return e,
-            };
-        match try_box(reg) {
-            Ok(b) => {
-                DRIVER_REG.store(Box::into_raw(b), Ordering::Release);
-                0
-            }
-            Err(e) => e,
-        }
-    }
-
-    extern "C" fn virtio_gpu_exit() {
-        let p = DRIVER_REG.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !p.is_null() {
-            // SAFETY: `p` came from `Box::into_raw` in `virtio_gpu_init`.
-            drop(unsafe { Box::from_raw(p) });
-        }
+    fn virtio_gpu_init() -> ModResult<VirtioDriverReg> {
+        VirtioDriverReg::register("virtio_gpu", "virtio_gpu", &IDS, VirtioGpuDriver)
     }
 
     hk_mod::define_module! {
@@ -903,8 +827,8 @@ mod driver {
         license: "MIT",
         description: "VirtIO GPU 2D DRM and fbcon driver",
         alias: "virtio:d00000010v*",
+        state: VirtioDriverReg,
         init: virtio_gpu_init,
-        exit: Some(virtio_gpu_exit),
     }
 }
 

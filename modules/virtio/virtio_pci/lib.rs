@@ -9,21 +9,19 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
-use hk_mod::dev::DeviceRef;
 use hk_mod::dma::{DmaBox, IoRemap};
-use hk_mod::drv_abi::{HkDevice, HkDriverOps};
 use hk_mod::err::{EBUSY, EIO, ENODEV, ENOMEM, ModResult};
 use hk_mod::irq::{IrqRegistration, IrqReturn};
-use hk_mod::pci::{PCI_IRQ_MSIX, PciDev, PciDriver, PciId, PciIrqHandler, PciIrqVectors};
+use hk_mod::pci::{
+    PCI_IRQ_MSIX, PciDev, PciDriver, PciDriverOps, PciId, PciIrqHandler, PciIrqVectors,
+};
 use hk_mod::sync::SpinLock;
-use hk_mod::{printkln, try_arc, try_box};
+use hk_mod::{printkln, try_arc};
 use hk_virtio_abi::{
     HkVirtioDev, HkVirtioIrqOps, HkVirtioTransportOps, HkVirtqueueInfo, HkVqMem, Layout, feature,
     ring, status,
@@ -88,7 +86,7 @@ struct Caps {
     notify_mul: u32,
 }
 
-fn find_caps(pci: PciDev) -> Caps {
+fn find_caps(pci: &PciDev) -> Caps {
     let mut c = Caps::default();
     for (pos, id) in pci.caps() {
         if id != PCI_CAP_ID_VNDR || pci.cfg_read8(pos.wrapping_add(2)) < 16 {
@@ -122,7 +120,7 @@ fn find_caps(pci: PciDev) -> Caps {
     c
 }
 
-fn map_cap(pci: PciDev, cap: Cap, max: u32) -> ModResult<IoRemap> {
+fn map_cap(pci: &PciDev, cap: Cap, max: u32) -> ModResult<IoRemap> {
     let len = cap.len.min(max);
     let bar = u32::from(cap.bar);
     let base = match pci.bar_addr(bar) {
@@ -189,7 +187,7 @@ impl IrqSlot {
 }
 
 struct VpDevice {
-    pdev: DeviceRef,
+    pci: PciDev,
     common: IoRemap,
     isr: IoRemap,
     device: Option<IoRemap>,
@@ -200,31 +198,29 @@ struct VpDevice {
 }
 
 impl VpDevice {
-    fn pci(&self) -> PciDev {
-        // SAFETY: `self.pdev` owns a live PCI `DeviceRef`.
-        unsafe { PciDev::from_raw(self.pdev.as_ptr()) }
+    #[inline]
+    fn pci(&self) -> &PciDev {
+        &self.pci
     }
 
-    fn map(pdev: DeviceRef) -> ModResult<Self> {
-        // SAFETY: `pdev` is a live PCI device.
-        let pci = unsafe { PciDev::from_raw(pdev.as_ptr()) };
-        let caps = find_caps(pci);
+    fn map(pci: PciDev) -> ModResult<Self> {
+        let caps = find_caps(&pci);
         let (Some(c), Some(n), Some(i)) = (caps.common, caps.notify, caps.isr) else {
             printkln!("virtio-pci: {} lacks a required capability", pci.bus_id());
             return Err(ENODEV);
         };
-        let common = map_cap(pci, c, common::LEN)?;
+        let common = map_cap(&pci, c, common::LEN)?;
         if common.len() < common::LEN as usize {
             return Err(ENODEV);
         }
-        let notify = map_cap(pci, n, u32::MAX)?;
-        let isr = map_cap(pci, i, 1)?;
+        let notify = map_cap(&pci, n, u32::MAX)?;
+        let isr = map_cap(&pci, i, 1)?;
         let device = match caps.device {
-            Some(d) => Some(map_cap(pci, d, 0x1000)?),
+            Some(d) => Some(map_cap(&pci, d, 0x1000)?),
             None => None,
         };
         Ok(Self {
-            pdev,
+            pci,
             common,
             isr,
             device,
@@ -798,152 +794,92 @@ impl VirtioPciBound {
 }
 
 #[cfg(not(test))]
-/// # Safety
-/// Kernel PCI bus invokes `virtio_pci_probe` on a matching `dev`.
-unsafe extern "C" fn virtio_pci_probe(
-    _ctx: *mut c_void,
-    dev: *const HkDevice,
-    bound_out: *mut *mut c_void,
-) -> i32 {
-    // SAFETY: `dev` is a live PCI `HkDevice`.
-    let pci = unsafe { PciDev::from_raw(dev) };
-    let vid = pci.vendor_id();
-    let did = pci.device_id();
-    if vid != VENDOR_VIRTIO || !(MODERN_BASE..=MODERN_LAST).contains(&did) {
-        return ENODEV;
-    }
-    let virtio_id = u32::from(did - MODERN_BASE);
-    let subvendor = u32::from(pci.cfg_read16(PCI_SUBSYSTEM_VENDOR_ID_OFF));
+struct VirtioPciDriver;
 
-    let slot = match try_box(MaybeUninit::<VirtioPciBound>::uninit()) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-    let vdev_slot = match SpinLock::try_new(None, 1) {
-        Ok(l) => l,
-        Err(e) => return e,
-    };
-    // SAFETY: `dev` is a live `Arc<Device>`.
-    let Some(pdev_ref) = (unsafe { DeviceRef::from_borrowed_raw(dev) }) else {
-        return ENODEV;
-    };
+#[cfg(not(test))]
+impl PciDriverOps for VirtioPciDriver {
+    type Bound = VirtioPciBound;
 
-    pci.enable_memory_space();
-    pci.enable_bus_master();
-    let vp = match VpDevice::map(pdev_ref).and_then(try_arc) {
-        Ok(v) => v,
-        Err(e) => {
-            pci.disable_device();
-            return e;
+    fn probe(&self, pci: &PciDev) -> ModResult<VirtioPciBound> {
+        let vid = pci.vendor_id();
+        let did = pci.device_id();
+        if vid != VENDOR_VIRTIO || !(MODERN_BASE..=MODERN_LAST).contains(&did) {
+            return Err(ENODEV);
         }
-    };
-    if let Err(e) = vp.reset() {
-        pci.disable_device();
-        return e;
-    }
-    vp.set_status(status::ACKNOWLEDGE);
+        let virtio_id = u32::from(did - MODERN_BASE);
+        let subvendor = u32::from(pci.cfg_read16(PCI_SUBSYSTEM_VENDOR_ID_OFF));
+        let vdev_slot = SpinLock::try_new(None, 1)?;
 
-    let tops = HkVirtioTransportOps {
-        ctx: Arc::into_raw(Arc::clone(&vp)).cast_mut().cast::<c_void>(),
-        status: vp_status,
-        set_status: vp_set_status,
-        reset: vp_reset,
-        device_features: vp_device_features,
-        finalize_features: vp_finalize_features,
-        num_queues: vp_num_queues,
-        config_generation: vp_config_generation,
-        cfg_read: vp_cfg_read,
-        cfg_write: vp_cfg_write,
-        alloc_vectors: vp_alloc_vectors,
-        msix_enabled: vp_msix_enabled,
-        setup_vq: vp_setup_vq,
-        del_vqs: vp_del_vqs,
-        request_irq: vp_request_irq,
-        free_irq: vp_free_irq,
-        irqs: vp_irqs,
-        bus_id: vp_bus_id,
-        dma_mask: vp_dma_mask,
-        drop_ctx: Some(vp_drop_ctx),
-    };
-    let mut err = ENOMEM;
-    // SAFETY: `dev` is live; `tops` callbacks match `VpDevice` (dropped on error).
-    let vdev = unsafe {
-        hk_virtio_register_device(dev, virtio_id, subvendor, &raw const tops, &raw mut err)
-    };
-    if vdev.is_null() {
-        let _ = vp.reset();
-        vp.free_irq();
-        pci.disable_device();
-        return err;
-    }
-    *vdev_slot.lock() = Some(vdev);
-    let boxed = Box::write(
-        slot,
-        VirtioPciBound {
+        pci.enable_memory_space();
+        pci.enable_bus_master();
+        let vp = match VpDevice::map(pci.clone()).and_then(try_arc) {
+            Ok(v) => v,
+            Err(e) => {
+                pci.disable_device();
+                return Err(e);
+            }
+        };
+        if let Err(e) = vp.reset() {
+            pci.disable_device();
+            return Err(e);
+        }
+        vp.set_status(status::ACKNOWLEDGE);
+
+        let tops = HkVirtioTransportOps {
+            ctx: Arc::into_raw(Arc::clone(&vp)).cast_mut().cast::<c_void>(),
+            status: vp_status,
+            set_status: vp_set_status,
+            reset: vp_reset,
+            device_features: vp_device_features,
+            finalize_features: vp_finalize_features,
+            num_queues: vp_num_queues,
+            config_generation: vp_config_generation,
+            cfg_read: vp_cfg_read,
+            cfg_write: vp_cfg_write,
+            alloc_vectors: vp_alloc_vectors,
+            msix_enabled: vp_msix_enabled,
+            setup_vq: vp_setup_vq,
+            del_vqs: vp_del_vqs,
+            request_irq: vp_request_irq,
+            free_irq: vp_free_irq,
+            irqs: vp_irqs,
+            bus_id: vp_bus_id,
+            dma_mask: vp_dma_mask,
+            drop_ctx: Some(vp_drop_ctx),
+        };
+        let mut err = ENOMEM;
+        // SAFETY: `pci.as_device()` is live; `tops` callbacks match `VpDevice` (dropped on error).
+        let vdev = unsafe {
+            hk_virtio_register_device(
+                pci.as_device().as_ptr(),
+                virtio_id,
+                subvendor,
+                &raw const tops,
+                &raw mut err,
+            )
+        };
+        if vdev.is_null() {
+            let _ = vp.reset();
+            vp.free_irq();
+            pci.disable_device();
+            return Err(err);
+        }
+        *vdev_slot.lock() = Some(vdev);
+        Ok(VirtioPciBound {
             vp,
             vdev: vdev_slot,
-        },
-    );
-    // SAFETY: `bound_out` is a valid writable output pointer.
-    unsafe { *bound_out = Box::into_raw(boxed).cast::<c_void>() };
-    0
-}
+        })
+    }
 
-#[cfg(not(test))]
-/// # Safety
-/// `bound` came from `virtio_pci_probe`.
-unsafe extern "C" fn virtio_pci_remove(bound: *mut c_void) {
-    if !bound.is_null() {
-        // SAFETY: `bound` points to live `VirtioPciBound`.
-        unsafe { &*bound.cast::<VirtioPciBound>() }.remove();
+    fn remove(&self, bound: &VirtioPciBound) {
+        bound.remove();
     }
 }
 
 #[cfg(not(test))]
-/// # Safety
-/// `bound` came from `Box::into_raw(VirtioPciBound)`.
-unsafe extern "C" fn virtio_pci_drop_bound(bound: *mut c_void) {
-    if !bound.is_null() {
-        // SAFETY: transfers ownership back to drop `VirtioPciBound`.
-        unsafe { drop(Box::from_raw(bound.cast::<VirtioPciBound>())) };
-    }
-}
-
-#[cfg(not(test))]
-static DRIVER: AtomicPtr<PciDriver> = AtomicPtr::new(core::ptr::null_mut());
-
-#[cfg(not(test))]
-extern "C" fn virtio_pci_init() -> i32 {
+fn virtio_pci_init() -> ModResult<PciDriver> {
     static IDS: [PciId; 1] = [PciId::vendor(VENDOR_VIRTIO)];
-    let ops = HkDriverOps {
-        ctx: core::ptr::null_mut(),
-        probe: virtio_pci_probe,
-        remove: Some(virtio_pci_remove),
-        shutdown: None,
-        drop_bound: Some(virtio_pci_drop_bound),
-        drop_ctx: None,
-    };
-    // SAFETY: callbacks match `VirtioPciBound`.
-    let drv = match unsafe { PciDriver::register_raw("virtio-pci", Some("virtio_pci"), &IDS, ops) }
-    {
-        Ok(d) => d,
-        Err(e) => return e,
-    };
-    let boxed = match try_box(drv) {
-        Ok(b) => b,
-        Err(e) => return e,
-    };
-    DRIVER.store(Box::into_raw(boxed), Ordering::Release);
-    0
-}
-
-#[cfg(not(test))]
-extern "C" fn virtio_pci_exit() {
-    let p = DRIVER.swap(core::ptr::null_mut(), Ordering::AcqRel);
-    if !p.is_null() {
-        // SAFETY: `p` came from `Box::into_raw` in `virtio_pci_init`.
-        unsafe { drop(Box::from_raw(p)) };
-    }
+    PciDriver::register("virtio-pci", Some("virtio_pci"), &IDS, VirtioPciDriver)
 }
 
 #[cfg(not(test))]
@@ -952,6 +888,6 @@ hk_mod::define_module! {
     license: "MIT",
     description: "Virtio modern PCI transport",
     alias: "pci:v00001AF4d*sv*sd*bc*sc*i*",
+    state: PciDriver,
     init: virtio_pci_init,
-    exit: Some(virtio_pci_exit),
 }

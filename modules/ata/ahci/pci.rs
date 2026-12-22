@@ -2,22 +2,16 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, Ordering};
 
-use hk_mod::dev::DeviceRef;
-use hk_mod::drv_abi::{HkDevice, HkDriverOps};
-use hk_mod::err::{EINVAL, ENODEV, ENOMEM, ENOSPC, ModResult};
+use hk_mod::err::{ENODEV, ENOMEM, ENOSPC, ModResult};
 use hk_mod::irq::IrqReturn;
 use hk_mod::pci::{
-    PCI_IRQ_LEGACY, PCI_IRQ_MSI, PCI_IRQ_MSIX, PciDev, PciDriver, PciId, PciIrq, PciIrqHandler,
-    PciIrqVectors,
+    PCI_IRQ_LEGACY, PCI_IRQ_MSI, PCI_IRQ_MSIX, PciDev, PciDriver, PciDriverOps, PciId, PciIrq,
+    PciIrqHandler, PciIrqVectors,
 };
-use hk_mod::sync::ModuleOwner;
-use hk_mod::try_box;
+use hk_mod::sync::{ModuleOwner, SleepMutex};
 
 use crate::ctrl::AhciController;
 use crate::regs::hflags;
@@ -26,14 +20,16 @@ use crate::{
     wants_port_irqs,
 };
 
-/// A bound AHCI function. `teardown` runs once: at remove, shutdown or drop
-struct BoundAhci {
+/// Active AHCI function state. Dropping detaches from `ata.ko`, halts the HBA,
+/// waits out interrupt handlers, disables bus mastering, and frees the controller.
+struct AhciActive {
     ctrl: Option<Arc<AhciController>>,
     irq: Option<AhciIrq>,
     pci_dev: PciDev,
-    /// Keeps the device `pci_dev` points to
-    _dev_ref: DeviceRef,
 }
+
+/// Bound AHCI function; `teardown` runs at most once across remove, shutdown, or drop.
+struct BoundAhci(SleepMutex<Option<AhciActive>>);
 
 fn apply_intel_pcs_quirk(pci_dev: &PciDev, ctrl: &AhciController) {
     if (ctrl.hflags & hflags::INTEL_PCS_QUIRK) == 0 {
@@ -117,11 +113,8 @@ impl AhciIrq {
 }
 
 #[inline(never)]
-fn ahci_probe_inner(owner: &ModuleOwner, dev: *const HkDevice) -> ModResult<Box<BoundAhci>> {
-    // SAFETY: `dev` is a live PCI `HkDevice` for the duration of `probe`.
-    let dev_ref = unsafe { DeviceRef::from_borrowed_raw(dev) }.ok_or(ENODEV)?;
-    // SAFETY: `dev_ref` keeps `dev` alive for the lifetime of `BoundAhci`.
-    let pci_dev = unsafe { PciDev::from_raw(dev_ref.as_ptr()) };
+fn ahci_probe_inner(owner: &ModuleOwner, pci_dev: &PciDev) -> ModResult<BoundAhci> {
+    let slot = SleepMutex::try_new(None, 0)?;
     let vendor = pci_dev.vendor_id();
     let device = pci_dev.device_id();
     let bus_id = pci_dev.bus_id();
@@ -156,21 +149,22 @@ fn ahci_probe_inner(owner: &ModuleOwner, dev: *const HkDevice) -> ModResult<Box<
     );
 
     // SAFETY: the device's BAR 5, checked above, is AHCI's registers (its
-    // class); `BoundAhci` frees the controller before the device goes.
-    let ctrl = unsafe { AhciController::new(dev_ref.clone(), bar_addr, bar_size, flags) }
-        .inspect_err(|_| pci_dev.disable_device())?;
+    // class); `AhciActive` frees the controller before the device goes.
+    let ctrl =
+        unsafe { AhciController::new(pci_dev.as_device().clone(), bar_addr, bar_size, flags) }
+            .inspect_err(|_| pci_dev.disable_device())?;
     // From here on its drop undoes everything
-    let mut bound = BoundAhci {
+    let mut active = AhciActive {
         ctrl: Some(ctrl),
         irq: None,
-        pci_dev,
-        _dev_ref: dev_ref,
+        pci_dev: pci_dev.clone(),
     };
-    bound.start(owner)?;
-    try_box(bound)
+    active.start(owner)?;
+    *slot.lock() = Some(active);
+    Ok(BoundAhci(slot))
 }
 
-impl BoundAhci {
+impl AhciActive {
     fn start(&mut self, owner: &ModuleOwner) -> ModResult<()> {
         let ctrl = self.ctrl.as_ref().ok_or(ENODEV)?;
         apply_intel_pcs_quirk(&self.pci_dev, ctrl);
@@ -194,110 +188,68 @@ impl BoundAhci {
     }
 }
 
+impl Drop for AhciActive {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
+impl BoundAhci {
+    fn teardown(&self) {
+        let active = self.0.lock().take();
+        drop(active);
+    }
+}
+
 impl Drop for BoundAhci {
     fn drop(&mut self) {
         self.teardown();
     }
 }
 
-/// # Safety
-/// - Invoked by the PCI bus core during device bind.
-/// - `ctx` is the driver's `ModuleOwner`.
-/// - `dev` must be a live PCI `HkDevice` pointer for the duration of the call.
-/// - `bound_out` must be a valid writable pointer.
-unsafe extern "C" fn ahci_probe(
-    ctx: *mut c_void,
-    dev: *const HkDevice,
-    bound_out: *mut *mut c_void,
-) -> i32 {
-    if dev.is_null() || bound_out.is_null() {
-        return EINVAL;
+struct AhciDriver {
+    owner: ModuleOwner,
+}
+
+impl PciDriverOps for AhciDriver {
+    type Bound = BoundAhci;
+
+    fn probe(&self, dev: &PciDev) -> ModResult<BoundAhci> {
+        ahci_probe_inner(&self.owner, dev)
     }
-    // SAFETY: `ctx` is the live `ModuleOwner` the driver was registered with.
-    let owner = unsafe { &*ctx.cast::<ModuleOwner>() };
-    match ahci_probe_inner(owner, dev) {
-        Ok(b) => {
-            // SAFETY: `bound_out` is non-null and writable per caller contract.
-            unsafe { *bound_out = Box::into_raw(b).cast::<c_void>() };
-            0
-        }
-        Err(e) => e,
+
+    fn remove(&self, bound: &BoundAhci) {
+        bound.teardown();
+    }
+
+    fn shutdown(&self, bound: &BoundAhci) {
+        bound.teardown();
     }
 }
 
-/// # Safety
-/// - Invoked by the PCI bus core on unbind / `rmmod ahci`.
-/// - `bound` must be null or a pointer previously stored via `ahci_probe` and not yet dropped.
-unsafe extern "C" fn ahci_remove(bound: *mut c_void) {
-    if !bound.is_null() {
-        // SAFETY: `bound` is a live `BoundAhci` exclusively unbinding.
-        unsafe { &mut *bound.cast::<BoundAhci>() }.teardown();
-    }
+struct AhciMod {
+    drv: Option<PciDriver>,
 }
 
-/// # Safety
-/// - Invoked by the PCI bus core on system shutdown.
-/// - `bound` must be null or a pointer previously stored via `ahci_probe` and not yet dropped.
-unsafe extern "C" fn ahci_shutdown(bound: *mut c_void) {
-    if !bound.is_null() {
-        // SAFETY: `bound` is a live `BoundAhci`.
-        unsafe { &mut *bound.cast::<BoundAhci>() }.teardown();
+impl Drop for AhciMod {
+    fn drop(&mut self) {
+        drop(self.drv.take());
+        hk_mod::printkln!("ahci: unloaded");
     }
-}
-
-/// # Safety
-/// - Invoked at most once when the driver core drops `bound`.
-/// - `bound` must be null or a pointer previously stored via `ahci_probe`.
-unsafe extern "C" fn ahci_drop_bound(bound: *mut c_void) {
-    if !bound.is_null() {
-        // SAFETY: `bound` came from `Box::into_raw`.
-        unsafe { drop(Box::from_raw(bound.cast::<BoundAhci>())) };
-    }
-}
-
-/// # Safety
-/// Invoked once, when the driver is unregistered, with its `ModuleOwner`.
-unsafe extern "C" fn ahci_drop_ctx(ctx: *mut c_void) {
-    // SAFETY: `ctx` came from `Box::into_raw` in `ahci_init`.
-    unsafe { drop(Box::from_raw(ctx.cast::<ModuleOwner>())) };
 }
 
 static AHCI_IDS: [PciId; 1] = [PciId::class(PCI_CLASS_STORAGE_SATA_AHCI, 0xFF_FFFF)];
-static PCI_DRIVER: AtomicPtr<PciDriver> = AtomicPtr::new(core::ptr::null_mut());
 
-extern "C" fn ahci_init() -> i32 {
-    let owner = match try_box(ModuleOwner::capture()) {
-        Ok(b) => b,
-        Err(e) => return e,
-    };
-    let ops = HkDriverOps {
-        ctx: Box::into_raw(owner).cast::<c_void>(),
-        probe: ahci_probe,
-        remove: Some(ahci_remove),
-        shutdown: Some(ahci_shutdown),
-        drop_bound: Some(ahci_drop_bound),
-        drop_ctx: Some(ahci_drop_ctx),
-    };
-    // SAFETY: `AHCI_IDS` is static; callbacks remain valid until `ahci_exit`.
-    let drv = match unsafe { PciDriver::register_raw("ahci", Some("ahci"), &AHCI_IDS, ops) } {
-        Ok(d) => d,
-        Err(e) => return e,
-    };
-    let boxed = match try_box(drv) {
-        Ok(b) => b,
-        Err(e) => return e,
-    };
-    PCI_DRIVER.store(Box::into_raw(boxed), Ordering::Release);
-    0
-}
-
-extern "C" fn ahci_exit() {
-    let p = PCI_DRIVER.swap(core::ptr::null_mut(), Ordering::AcqRel);
-    if !p.is_null() {
-        // SAFETY: `p` came from `Box::into_raw` in `ahci_init`.
-        unsafe { drop(Box::from_raw(p)) };
-    }
-    hk_mod::printkln!("ahci: unloaded");
+fn ahci_init() -> ModResult<AhciMod> {
+    let drv = PciDriver::register(
+        "ahci",
+        Some("ahci"),
+        &AHCI_IDS,
+        AhciDriver {
+            owner: ModuleOwner::capture(),
+        },
+    )?;
+    Ok(AhciMod { drv: Some(drv) })
 }
 
 hk_mod::define_module! {
@@ -305,6 +257,6 @@ hk_mod::define_module! {
     license: "MIT",
     description: "AHCI SATA PCI Host Bus Adapter driver",
     alias: "pci:v*d*sv*sd*bc01sc06i01*",
+    state: AhciMod,
     init: ahci_init,
-    exit: Some(ahci_exit),
 }

@@ -9,33 +9,46 @@
 
 extern crate alloc;
 
+#[cfg(not(test))]
 use alloc::boxed::Box;
+#[cfg(not(test))]
 use alloc::string::String;
+#[cfg(not(test))]
 use alloc::sync::Arc;
+#[cfg(not(test))]
 use alloc::vec::Vec;
+#[cfg(not(test))]
 use core::ffi::c_void;
-use core::mem::{MaybeUninit, offset_of};
-use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering};
+#[cfg(not(test))]
+use core::mem::offset_of;
+#[cfg(not(test))]
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
+#[cfg(not(test))]
 use hk_mod::dev::DeviceRef;
+#[cfg(not(test))]
 use hk_mod::dma::{DmaAddr, DmaDirection, DmaMapping, DmaRing, dma_max_mapping_size, phys_to_virt};
+#[cfg(not(test))]
 use hk_mod::drv_abi::{
-    HK_MQ_BUSY, HK_MQ_FAILED, HK_MQ_RESOURCE, HK_MQ_STARTED, HkBio, HkBioList, HkBioSeg, HkDevice,
-    HkDiskOps, HkHdGeometry, HkMqOps, HkQueueLimits, WriteCache,
+    HK_MQ_BUSY, HK_MQ_FAILED, HK_MQ_RESOURCE, HK_MQ_STARTED, HkBio, HkBioList, HkBioSeg, HkDiskOps,
+    HkHdGeometry, HkMqOps, HkQueueLimits, WriteCache,
 };
+#[cfg(not(test))]
 use hk_mod::err::{EINVAL, EIO, ENODEV, ENOENT, ENOMEM, ENXIO, EOPNOTSUPP, ModResult};
+#[cfg(not(test))]
 use hk_mod::gendisk::{
     BLK_DEF_MAX_SECTORS_CAP, BioOp, BioRef, BlkMqHandle, DiskRegistration, SECTOR_SHIFT, disk_name,
     register_blkdev, unregister_blkdev,
 };
-use hk_mod::sync::{Ida, ModuleOwner, SleepMutex, SpinLock};
-use hk_mod::{group_cpus_first_cpu, modparam_u32, nr_cpu_ids, printkln, try_arc, try_box, try_vec};
-use hk_virtio_abi::{
-    Desc, HkVirtioDev, HkVirtioDriverOps, HkVirtioId, Sg, VIRTIO_DEV_ANY_ID, Virtqueue, feature,
-    id, set_chain,
-};
 #[cfg(not(test))]
-use hk_virtio_abi::{VirtioDevRef, VirtioDriverReg, VirtioIrq};
+use hk_mod::sync::{Ida, ModuleOwner, SleepMutex, SpinLock};
+#[cfg(not(test))]
+use hk_mod::{group_cpus_first_cpu, modparam_u32, nr_cpu_ids, printkln, try_arc, try_box, try_vec};
+#[cfg(not(test))]
+use hk_virtio_abi::{
+    Desc, HkVirtioId, Sg, VIRTIO_DEV_ANY_ID, VirtioDevRef, VirtioDriverOps, VirtioDriverReg,
+    VirtioIrq, Virtqueue, feature, id, set_chain,
+};
 
 mod blk_feature {
     pub const SIZE_MAX: u32 = 1;
@@ -520,26 +533,20 @@ mod driver {
         poll_queues: AtomicU32,
     }
 
-    static GLOBALS: AtomicPtr<VbGlobals> = AtomicPtr::new(core::ptr::null_mut());
-    static DRIVER: AtomicPtr<VirtioDriverReg> = AtomicPtr::new(core::ptr::null_mut());
-
-    fn globals() -> Option<&'static VbGlobals> {
-        let p = GLOBALS.load(Ordering::Acquire);
-        if p.is_null() {
-            None
-        } else {
-            // SAFETY: `GLOBALS` lives for the module's lifetime.
-            Some(unsafe { &*p })
+    impl Drop for VbGlobals {
+        fn drop(&mut self) {
+            unregister_blkdev(self.major, "virtblk");
         }
     }
 
-    struct VdIndex(u32);
+    struct VdIndex {
+        id: u32,
+        globals: Arc<VbGlobals>,
+    }
 
     impl Drop for VdIndex {
         fn drop(&mut self) {
-            if let Some(g) = globals() {
-                g.ida.free(self.0);
-            }
+            self.globals.ida.free(self.id);
         }
     }
 
@@ -723,14 +730,15 @@ mod driver {
         Ok(())
     }
 
-    fn nr_poll(nq: u16) -> u16 {
-        let want = globals().map_or(0, |g| g.poll_queues.load(Ordering::Relaxed));
+    fn nr_poll(g: &VbGlobals, nq: u16) -> u16 {
+        let want = g.poll_queues.load(Ordering::Relaxed);
         u16::try_from(want)
             .unwrap_or(u16::MAX)
             .min(nq.saturating_sub(1))
     }
 
     fn setup_queues(
+        g: &VbGlobals,
         vdev: &VirtioDevRef,
         reset_state: &Arc<AtomicU8>,
     ) -> ModResult<(Arc<BlkMqHandle>, HkQueueLimits, usize, usize)> {
@@ -740,7 +748,7 @@ mod driver {
         let r = (|| {
             let nq = nr_queues(vdev)?;
             vqs.try_reserve_exact(usize::from(nq)).map_err(|_| ENOMEM)?;
-            npoll = nr_poll(nq);
+            npoll = nr_poll(g, nq);
             alloc_vectors(vdev, nq - npoll)?;
             for i in 0..nq {
                 let vq = if i < nq - npoll {
@@ -820,270 +828,171 @@ mod driver {
         Ok((mq, lim, ndef, usize::from(npoll)))
     }
 
-    /// # Safety
-    /// Virtio bus calls `probe` with live `dev` and `vdev`.
-    pub unsafe extern "C" fn vb_probe(
-        _ctx: *mut c_void,
-        dev: *const HkDevice,
-        vdev_raw: *const HkVirtioDev,
-        bound_out: *mut *mut c_void,
-    ) -> i32 {
-        let Some(g) = globals() else {
-            return ENODEV;
-        };
-        let slot = match try_box(MaybeUninit::<VirtioBlkBound>::uninit()) {
-            Ok(s) => s,
-            Err(e) => return e,
-        };
-        let disk_slot = match SpinLock::try_new(None, 0) {
-            Ok(l) => l,
-            Err(e) => return e,
-        };
-        // SAFETY: `dev` is a live `Arc<Device>`.
-        let Some(dev_ref) = (unsafe { DeviceRef::from_borrowed_raw(dev) }) else {
-            return ENODEV;
-        };
-        // SAFETY: `vdev_raw` is a live `HkVirtioDev`.
-        let Some(vdev) = (unsafe { VirtioDevRef::from_borrowed_raw(vdev_raw) }) else {
-            return ENODEV;
-        };
+    struct VirtioBlkDriver {
+        globals: Arc<VbGlobals>,
+    }
 
-        let index = VdIndex(g.ida.alloc());
-        let i = index.0;
-        if i as usize * VD_MINORS as usize > u16::MAX as usize - VD_MINORS as usize {
-            return EIO;
+    impl VirtioDriverOps for VirtioBlkDriver {
+        type Bound = VirtioBlkBound;
+
+        fn features(&self) -> u64 {
+            [
+                blk_feature::SIZE_MAX,
+                blk_feature::SEG_MAX,
+                blk_feature::GEOMETRY,
+                blk_feature::RO,
+                blk_feature::BLK_SIZE,
+                blk_feature::FLUSH,
+                blk_feature::TOPOLOGY,
+                blk_feature::MQ,
+            ]
+            .iter()
+            .fold(0u64, |f, b| f | (1u64 << b))
         }
-        let cap = vdev.read_config(|d| d.cfg64(cfg::CAPACITY));
-        let vdev_lock = match SleepMutex::try_new(Some(vdev.clone()), 1) {
-            Ok(l) => l,
-            Err(e) => return e,
-        };
-        let disk_state = match try_arc(VdDiskState {
-            _index: index,
-            capacity: cap,
-            vdev: vdev_lock,
-        }) {
-            Ok(a) => a,
-            Err(e) => return e,
-        };
-        let reset_state = match try_arc(AtomicU8::new(RESET_NONE)) {
-            Ok(a) => a,
-            Err(e) => return e,
-        };
 
-        let (mq, lim, nq, npoll) = match setup_queues(&vdev, &reset_state) {
-            Ok(x) => x,
-            Err(e) => {
-                vdev.free_irq();
-                return e;
+        fn probe(&self, dev_ref: &DeviceRef, vdev: &VirtioDevRef) -> ModResult<VirtioBlkBound> {
+            let g = &self.globals;
+            let disk_slot = SpinLock::try_new(None, 0)?;
+
+            let index = VdIndex {
+                id: g.ida.alloc(),
+                globals: Arc::clone(g),
+            };
+            let i = index.id;
+            if i as usize * VD_MINORS as usize > u16::MAX as usize - VD_MINORS as usize {
+                return Err(EIO);
             }
-        };
+            let cap = vdev.read_config(|d| d.cfg64(cfg::CAPACITY));
+            let vdev_lock = SleepMutex::try_new(Some(vdev.clone()), 1)?;
+            let disk_state = try_arc(VdDiskState {
+                _index: index,
+                capacity: cap,
+                vdev: vdev_lock,
+            })?;
+            let reset_state = try_arc(AtomicU8::new(RESET_NONE))?;
 
-        let fail_mq = |e: i32| {
-            let ok = vdev.reset().is_ok();
-            vdev.free_irq();
-            reset_state.store(if ok { RESET_OK } else { RESET_FAILED }, Ordering::Release);
-            mq.release();
-            e
-        };
+            let (mq, lim, nq, npoll) = match setup_queues(g, vdev, &reset_state) {
+                Ok(x) => x,
+                Err(e) => {
+                    vdev.free_irq();
+                    return Err(e);
+                }
+            };
 
-        if let Err(e) = vdev.request_irq(VbIrq {
-            mq: Arc::clone(&mq),
-        }) {
-            printkln!("virtio-blk: no IRQ ({})", e);
-            return fail_mq(ENODEV);
-        }
-        vdev.ready();
+            let fail_mq = |e: i32| {
+                let ok = vdev.reset().is_ok();
+                vdev.free_irq();
+                reset_state.store(if ok { RESET_OK } else { RESET_FAILED }, Ordering::Release);
+                mq.release();
+                Err(e)
+            };
 
-        let wc = vdev.has_feature(blk_feature::FLUSH);
-        let ro = vdev.has_feature(blk_feature::RO);
-        let dname = disk_name("vd", i);
-        let owner = ModuleOwner::capture();
-        let ops = HkDiskOps {
-            ctx: Arc::into_raw(Arc::clone(&disk_state))
-                .cast_mut()
-                .cast::<c_void>(),
-            submit_bio: None,
-            getgeo: Some(vb_getgeo),
-            ioctl: None,
-            drop_ctx: Some(vb_drop_disk_state),
-            check_media: None,
-        };
-        // SAFETY: `ops` callbacks match `VdDiskState`; kernel drops `ctx` on failure.
-        let disk_reg = match unsafe {
-            DiskRegistration::add_raw(
-                g.major,
-                i as u16 * VD_MINORS,
-                VD_MINORS,
-                &dname,
+            if let Err(e) = vdev.request_irq(VbIrq {
+                mq: Arc::clone(&mq),
+            }) {
+                printkln!("virtio-blk: no IRQ ({})", e);
+                return fail_mq(ENODEV);
+            }
+            vdev.ready();
+
+            let wc = vdev.has_feature(blk_feature::FLUSH);
+            let ro = vdev.has_feature(blk_feature::RO);
+            let dname = disk_name("vd", i);
+            let owner = ModuleOwner::capture();
+            let ops = HkDiskOps {
+                ctx: Arc::into_raw(Arc::clone(&disk_state))
+                    .cast_mut()
+                    .cast::<c_void>(),
+                submit_bio: None,
+                getgeo: Some(vb_getgeo),
+                ioctl: None,
+                drop_ctx: Some(vb_drop_disk_state),
+                check_media: None,
+            };
+            // SAFETY: `ops` callbacks match `VdDiskState`; kernel drops `ctx` on failure.
+            let disk_reg = match unsafe {
+                DiskRegistration::add_raw(
+                    g.major,
+                    i as u16 * VD_MINORS,
+                    VD_MINORS,
+                    &dname,
+                    cap,
+                    lim,
+                    if wc {
+                        WriteCache::Back
+                    } else {
+                        WriteCache::Through
+                    },
+                    ro,
+                    Some(dev_ref),
+                    Some(&owner),
+                    Some(&mq),
+                    Some(ops),
+                )
+            } {
+                Ok(d) => d,
+                Err(e) => return fail_mq(e),
+            };
+
+            printkln!(
+                "virtio-blk: {} {} sectors, {}/{} bytes, {} queues ({}), {} poll{}{}",
+                dname,
                 cap,
-                lim,
-                if wc {
-                    WriteCache::Back
-                } else {
-                    WriteCache::Through
-                },
-                ro,
-                Some(&dev_ref),
-                Some(&owner),
-                Some(&mq),
-                Some(ops),
-            )
-        } {
-            Ok(d) => d,
-            Err(e) => return fail_mq(e),
-        };
+                lim.logical_block_size,
+                lim.physical_block_size,
+                nq,
+                if vdev.msix() { "MSI-X" } else { "INTx" },
+                npoll,
+                if wc { ", write cache" } else { "" },
+                if ro { ", read-only" } else { "" },
+            );
 
-        printkln!(
-            "virtio-blk: {} {} sectors, {}/{} bytes, {} queues ({}), {} poll{}{}",
-            dname,
-            cap,
-            lim.logical_block_size,
-            lim.physical_block_size,
-            nq,
-            if vdev.msix() { "MSI-X" } else { "INTx" },
-            npoll,
-            if wc { ", write cache" } else { "" },
-            if ro { ", read-only" } else { "" },
-        );
-
-        *disk_slot.lock() = Some(disk_reg);
-        let boxed = Box::write(
-            slot,
-            VirtioBlkBound {
+            *disk_slot.lock() = Some(disk_reg);
+            Ok(VirtioBlkBound {
                 name: dname,
-                vdev,
+                vdev: vdev.clone(),
                 mq,
                 disk: disk_slot,
                 disk_state,
                 reset_state,
-            },
-        );
-        // SAFETY: `bound_out` is a valid writable output pointer.
-        unsafe { *bound_out = Box::into_raw(boxed).cast::<c_void>() };
-        0
-    }
+            })
+        }
 
-    /// # Safety
-    /// `bound` came from `vb_probe`.
-    pub unsafe extern "C" fn vb_remove(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` points to live `VirtioBlkBound`.
-            unsafe { &*bound.cast::<VirtioBlkBound>() }.remove();
+        fn remove(&self, bound: &VirtioBlkBound) {
+            bound.remove();
+        }
+
+        fn shutdown(&self, bound: &VirtioBlkBound) {
+            bound.shutdown();
         }
     }
 
-    /// # Safety
-    /// `bound` came from `vb_probe`.
-    pub unsafe extern "C" fn vb_shutdown(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` points to live `VirtioBlkBound`.
-            unsafe { &*bound.cast::<VirtioBlkBound>() }.shutdown();
-        }
-    }
-
-    /// # Safety
-    /// `bound` came from `Box::into_raw(VirtioBlkBound)`.
-    pub unsafe extern "C" fn vb_drop_bound(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: transfers ownership back to drop `VirtioBlkBound`.
-            unsafe { drop(Box::from_raw(bound.cast::<VirtioBlkBound>())) };
-        }
-    }
-
-    pub extern "C" fn virtio_blk_init() -> i32 {
-        let major = match register_blkdev(0, "virtblk") {
-            Ok(m) => m,
-            Err(e) => return e,
-        };
+    fn virtio_blk_init() -> ModResult<VirtioDriverReg> {
+        let major = register_blkdev(0, "virtblk")?;
         let ida = match Ida::try_new() {
             Ok(i) => i,
             Err(e) => {
                 unregister_blkdev(major, "virtblk");
-                return e;
+                return Err(e);
             }
         };
         let poll_queues = modparam_u32("virtio_blk", "poll_queues").unwrap_or(0);
-        let g = match try_box(VbGlobals {
+        // `VbGlobals::drop` unregisters `major` on any subsequent error or unload.
+        let globals = try_arc(VbGlobals {
             major,
             ida,
             poll_queues: AtomicU32::new(poll_queues),
-        }) {
-            Ok(b) => b,
-            Err(e) => {
-                unregister_blkdev(major, "virtblk");
-                return e;
-            }
-        };
-        let drv_slot = match try_box(MaybeUninit::<VirtioDriverReg>::uninit()) {
-            Ok(s) => s,
-            Err(e) => {
-                unregister_blkdev(major, "virtblk");
-                return e;
-            }
-        };
-        GLOBALS.store(Box::into_raw(g), Ordering::Release);
-
+        })?;
         static IDS: [HkVirtioId; 1] = [HkVirtioId {
             device: id::BLOCK,
             vendor: VIRTIO_DEV_ANY_ID,
         }];
-        let features = [
-            blk_feature::SIZE_MAX,
-            blk_feature::SEG_MAX,
-            blk_feature::GEOMETRY,
-            blk_feature::RO,
-            blk_feature::BLK_SIZE,
-            blk_feature::FLUSH,
-            blk_feature::TOPOLOGY,
-            blk_feature::MQ,
-        ]
-        .iter()
-        .fold(0u64, |f, b| f | (1u64 << b));
-
-        let ops = HkVirtioDriverOps {
-            ctx: core::ptr::null_mut(),
-            features,
-            probe: vb_probe,
-            remove: Some(vb_remove),
-            shutdown: Some(vb_shutdown),
-            drop_bound: Some(vb_drop_bound),
-            drop_ctx: None,
-        };
-        // SAFETY: callbacks match `VirtioBlkBound`; `GLOBALS` is live during `probe`.
-        let drv =
-            match unsafe { VirtioDriverReg::register_raw("virtio_blk", "virtio_blk", &IDS, ops) } {
-                Ok(d) => d,
-                Err(e) => {
-                    let p = GLOBALS.swap(core::ptr::null_mut(), Ordering::AcqRel);
-                    if !p.is_null() {
-                        // SAFETY: `p` came from `Box::into_raw` above.
-                        unsafe { drop(Box::from_raw(p)) };
-                    }
-                    unregister_blkdev(major, "virtblk");
-                    return e;
-                }
-            };
-        let drv_box = Box::write(drv_slot, drv);
-        DRIVER.store(Box::into_raw(drv_box), Ordering::Release);
-        0
-    }
-
-    pub extern "C" fn virtio_blk_exit() {
-        // Unregister driver first so all disks unbind while `GLOBALS` is still live.
-        let dp = DRIVER.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !dp.is_null() {
-            // SAFETY: `dp` came from `Box::into_raw` in `virtio_blk_init`.
-            unsafe { drop(Box::from_raw(dp)) };
-        }
-        let p = GLOBALS.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !p.is_null() {
-            // SAFETY: `p` came from `Box::into_raw` in `virtio_blk_init`.
-            let g = unsafe { Box::from_raw(p) };
-            let major = g.major;
-            drop(g);
-            unregister_blkdev(major, "virtblk");
-        }
+        VirtioDriverReg::register(
+            "virtio_blk",
+            "virtio_blk",
+            &IDS,
+            VirtioBlkDriver { globals },
+        )
     }
 
     hk_mod::define_module! {
@@ -1091,7 +1000,7 @@ mod driver {
         license: "MIT",
         description: "Virtio block device driver",
         alias: "virtio:d00000002v*",
+        state: VirtioDriverReg,
         init: virtio_blk_init,
-        exit: Some(virtio_blk_exit),
     }
 }
