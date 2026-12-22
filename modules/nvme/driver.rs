@@ -6,32 +6,28 @@
 //! `PciDev::alloc_irq_vectors`, and registers each active namespace as a
 //! `blk-mq` gendisk (`nvme<ctrl>n<nsid>`).
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ffi::c_void;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use hk_mod::dma::{
     DmaBox, DmaDirection, DmaMapping, DmaRing, IoMem, IoRemap, dma_max_mapping_size, phys_to_virt,
 };
-use hk_mod::drv_abi::{
-    HK_MQ_FAILED, HK_MQ_RESOURCE, HK_MQ_STARTED, HkBio, HkBioList, HkBioSeg, HkMqOps,
-    HkQueueLimits, WriteCache,
-};
+use hk_mod::drv_abi::{HkBioSeg, HkQueueLimits, WriteCache};
 use hk_mod::err::{EINVAL, EIO, ENODEV, ENOMEM, ETIMEDOUT, ModResult};
 use hk_mod::gendisk::{
-    BioOp, BioRef, BlkMqHandle, DiskRegistration, SECTOR_SHIFT, register_blkdev, unregister_blkdev,
+    BioListRef, BioOp, BioRef, BlkMqHandle, DiskConfig, DiskRegistration, MqOps, MqQueued,
+    SECTOR_SHIFT, register_blkdev, unregister_blkdev,
 };
 use hk_mod::irq::IrqReturn;
 use hk_mod::pci::{
     PCI_IRQ_ALL_TYPES, PciDev, PciDriver, PciDriverOps, PciId, PciIrqHandler, PciIrqVectors,
 };
 use hk_mod::sync::{Completion, Ida, IrqSpinlock, ModuleOwner, SleepMutex, poll_timeout};
-use hk_mod::{nr_cpu_ids, printkln, try_arc, try_box, try_to_vec, try_vec};
+use hk_mod::{nr_cpu_ids, printkln, try_arc, try_to_vec, try_vec};
 
 use crate::PCI_CLASS_STORAGE_NVME;
 use crate::proto::{
@@ -578,9 +574,7 @@ impl NvmeIoQueue {
         }
     }
 
-    /// # Safety
-    /// `done` must be the `*mut HkBioList` passed to `HkMqOps::complete`.
-    unsafe fn drain_ns_done(&self, ns_idx: u16, done: *mut HkBioList) {
+    fn drain_ns_done(&self, ns_idx: u16, done: &mut BioListRef) {
         let mut g = self.inner.lock();
         let g = &mut *g;
         let idx = usize::from(ns_idx);
@@ -618,8 +612,7 @@ impl NvmeIoQueue {
                 }
                 bio.set_status(status);
                 g.free_tags.push(tag);
-                // SAFETY: caller contract.
-                unsafe { bio.push_to_list(done) };
+                done.push(bio);
             } else {
                 if let Some(b) = bounce_opt {
                     g.bounce_pool.push(b);
@@ -879,7 +872,7 @@ impl IoQueueInner {
 }
 
 // ============================================================================
-// blk-mq trampolines
+// blk-mq ops
 // ============================================================================
 
 struct NvmeMqCtx {
@@ -890,57 +883,30 @@ struct NvmeMqCtx {
     max_xfer_bytes: usize,
 }
 
-/// # Safety
-/// Kernel blk-mq calls under hctx `IrqSpinlock` with `ctx` = `Box<NvmeMqCtx>`.
-unsafe extern "C" fn nvme_mq_queue_rq(ctx: *mut c_void, bio: *mut HkBio, err_out: *mut i32) -> i32 {
-    // SAFETY: `ctx` points to live `NvmeMqCtx`.
-    let c = unsafe { &*ctx.cast::<NvmeMqCtx>() };
-    // SAFETY: kernel transfers `bio` ownership; on Resource/Failed we reclaim via `into_raw`.
-    let bio_ref = unsafe { BioRef::from_raw(bio) };
-    match c
-        .ioq
-        .queue_rq(bio_ref, c.ns_idx, c.nsid, c.lbads, c.max_xfer_bytes)
-    {
-        Ok(()) => HK_MQ_STARTED,
-        // The controller queue serves every namespace: what it lacks may
-        // be held by requests of another disk
-        Err((b, None)) => {
-            let _ = b.into_raw();
-            HK_MQ_RESOURCE
-        }
-        Err((b, Some(e))) => {
-            let _ = b.into_raw();
-            if !err_out.is_null() {
-                // SAFETY: caller contract.
-                unsafe { *err_out = e };
-            }
-            HK_MQ_FAILED
+impl MqOps for NvmeMqCtx {
+    fn depth(&self) -> usize {
+        self.ioq.depth()
+    }
+
+    fn queue_rq(&mut self, bio: BioRef) -> MqQueued {
+        match self
+            .ioq
+            .queue_rq(bio, self.ns_idx, self.nsid, self.lbads, self.max_xfer_bytes)
+        {
+            Ok(()) => MqQueued::Started,
+            // The controller queue serves every namespace: what it lacks may
+            // be held by requests of another disk
+            Err((b, None)) => MqQueued::Resource(b),
+            Err((b, Some(e))) => MqQueued::Failed(b, e),
         }
     }
-}
 
-/// # Safety
-/// Kernel blk-mq calls under hctx `IrqSpinlock` with `ctx` = `Box<NvmeMqCtx>`.
-unsafe extern "C" fn nvme_mq_commit(ctx: *mut c_void) {
-    // SAFETY: `ctx` points to live `NvmeMqCtx`.
-    unsafe { &*ctx.cast::<NvmeMqCtx>() }.ioq.commit();
-}
+    fn commit(&mut self) {
+        self.ioq.commit();
+    }
 
-/// # Safety
-/// Kernel blk-mq calls under hctx `IrqSpinlock` with `ctx` = `Box<NvmeMqCtx>`.
-unsafe extern "C" fn nvme_mq_complete(ctx: *mut c_void, done: *mut HkBioList) {
-    // SAFETY: `ctx` points to live `NvmeMqCtx`; `done` is valid per caller contract.
-    let c = unsafe { &*ctx.cast::<NvmeMqCtx>() };
-    // SAFETY: caller contract.
-    unsafe { c.ioq.drain_ns_done(c.ns_idx, done) };
-}
-
-/// # Safety
-/// `ctx` came from `Box::into_raw(NvmeMqCtx)`.
-unsafe extern "C" fn nvme_mq_drop(ctx: *mut c_void) {
-    if !ctx.is_null() {
-        // SAFETY: transfers ownership back to drop `NvmeMqCtx`.
-        unsafe { drop(Box::from_raw(ctx.cast::<NvmeMqCtx>())) };
+    fn complete(&mut self, done: &mut BioListRef) {
+        self.ioq.drain_ns_done(self.ns_idx, done);
     }
 }
 
@@ -1164,40 +1130,20 @@ fn build_ns_mq(
     lbads: u8,
     max_xfer_bytes: usize,
 ) -> ModResult<Arc<BlkMqHandle>> {
-    let mut hw_ops: Vec<HkMqOps> = Vec::new();
-    hw_ops
+    let mut hw_queues: Vec<NvmeMqCtx> = Vec::new();
+    hw_queues
         .try_reserve_exact(io_queues.len())
         .map_err(|_| ENOMEM)?;
     for ioq in io_queues {
-        let ctx = try_box(NvmeMqCtx {
+        hw_queues.push(NvmeMqCtx {
             ioq: Arc::clone(ioq),
             ns_idx,
             nsid,
             lbads,
             max_xfer_bytes,
         });
-        let ctx = match ctx {
-            Ok(b) => b,
-            Err(e) => {
-                for op in hw_ops.drain(..) {
-                    // SAFETY: `op.ctx` came from `Box::into_raw(NvmeMqCtx)`.
-                    unsafe { nvme_mq_drop(op.ctx) };
-                }
-                return Err(e);
-            }
-        };
-        hw_ops.push(HkMqOps {
-            ctx: Box::into_raw(ctx).cast::<c_void>(),
-            queue_rq: nvme_mq_queue_rq,
-            commit: nvme_mq_commit,
-            complete: nvme_mq_complete,
-            depth: ioq.depth(),
-            drop_ctx: Some(nvme_mq_drop),
-        });
     }
-    // SAFETY: `hw_ops` callbacks match `NvmeMqCtx`; `hk_blkmq_create` takes
-    // ownership of `ctx` and invokes `nvme_mq_drop` on error or release.
-    let mq = unsafe { BlkMqHandle::create_raw(&hw_ops, &[]) }?;
+    let mq = BlkMqHandle::create(hw_queues, Vec::new())?;
     try_arc(mq)
 }
 
@@ -1547,27 +1493,23 @@ fn nvme_probe_inner(g: &Arc<NvmeGlobals>, pci_dev: &PciDev) -> ModResult<BoundNv
             nowait: true,
             _pad: [0; 2],
         };
-        // SAFETY: `mq` stays alive in `BoundNamespace` until after `disk.del()`.
-        let disk = unsafe {
-            DiskRegistration::add_raw(
-                g.major,
-                first_minor,
-                NVME_MINORS,
-                &name,
-                ns_info.sectors_512,
-                limits,
-                if vwc {
-                    WriteCache::Back
-                } else {
-                    WriteCache::Through
-                },
-                ns_info.read_only,
-                Some(bound.pci_dev.as_device()),
-                Some(&g.owner),
-                Some(&mq),
-                None,
-            )
-        }?;
+        let cfg = DiskConfig {
+            major: g.major,
+            first_minor,
+            minors: NVME_MINORS,
+            name: &name,
+            sectors: ns_info.sectors_512,
+            limits,
+            cache: if vwc {
+                WriteCache::Back
+            } else {
+                WriteCache::Through
+            },
+            read_only: ns_info.read_only,
+            parent: Some(bound.pci_dev.as_device()),
+            owner: Some(&g.owner),
+        };
+        let disk = DiskRegistration::add_mq(&cfg, &mq)?;
         printkln!(
             "nvme: registered /dev/{} ({} sectors, lbs={} B, ro={}, vwc={})",
             name,

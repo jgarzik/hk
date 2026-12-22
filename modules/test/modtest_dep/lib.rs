@@ -40,23 +40,27 @@ pub extern "C" fn hk_modtest_calls() -> u64 {
 }
 export_symbol!(hk_modtest_calls);
 
-extern "C" fn mod_init() -> i32 {
-    CALLS.store(0, Ordering::Relaxed);
-    printkln!("hk_modtest_dep: initialized");
-    0
+struct ModTestDep;
+
+impl Drop for ModTestDep {
+    fn drop(&mut self) {
+        printkln!(
+            "hk_modtest_dep: unloaded (calls={})",
+            CALLS.load(Ordering::Relaxed)
+        );
+    }
 }
 
-extern "C" fn mod_exit() {
-    printkln!(
-        "hk_modtest_dep: unloaded (calls={})",
-        CALLS.load(Ordering::Relaxed)
-    );
+fn mod_init() -> hk_mod::err::ModResult<ModTestDep> {
+    CALLS.store(0, Ordering::Relaxed);
+    printkln!("hk_modtest_dep: initialized");
+    Ok(ModTestDep)
 }
 
 define_module! {
     name: "hk_modtest_dep",
     license: "MIT",
     description: "hk module loader dependency test",
+    state: ModTestDep,
     init: mod_init,
-    exit: Some(mod_exit),
 }

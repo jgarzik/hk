@@ -64,17 +64,11 @@ pub(crate) fn fat_alloc_new_dir(
 }
 
 /// VFAT inode operations
-pub(crate) fn vfat_lookup_found(dir: Inode, name: &[u8]) -> Result<HkFound, i32> {
+pub(crate) fn vfat_lookup_found(dir: Inode, name: &[u8]) -> Result<Found, i32> {
     let version = dir.iversion();
     match vfat_lookup(dir, name) {
-        Ok(i) => Ok(HkFound {
-            inode: i.into_raw(),
-            d_time: 0,
-        }),
-        Err(ENOENT) => Ok(HkFound {
-            inode: core::ptr::null_mut(),
-            d_time: version,
-        }),
+        Ok(i) => Ok(Found::some(i)),
+        Err(ENOENT) => Ok(Found::with_d_time(None, version)),
         Err(e) => Err(e),
     }
 }

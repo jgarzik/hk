@@ -80,12 +80,11 @@ mod runtime {
     use core::sync::atomic::{AtomicPtr, Ordering};
 
     use hk_mod::dev::{Bus, Class, Driver};
-    use hk_mod::drv_abi::HkBusOps;
     use hk_mod::err::{ENOSPC, ModResult};
     use hk_mod::sync::Ida;
     use hk_mod::{try_arc, try_box};
 
-    use crate::bus::{scsi_bus_match, scsi_bus_uevent};
+    use crate::bus::ScsiBus;
     use crate::sd::ko as sd;
     use crate::sg::ko::Sg;
 
@@ -104,22 +103,11 @@ mod runtime {
         /// The midlayer, then its drivers; if one fails, what is up goes
         /// in reverse order
         fn new() -> ModResult<Self> {
-            let bus_ops = HkBusOps {
-                ctx: core::ptr::null_mut(),
-                matches: scsi_bus_match,
-                uevent: Some(scsi_bus_uevent),
-                drv_attrs: None,
-                drop_ctx: None,
-            };
-            // SAFETY: the callbacks live for the module's lifetime.
-            let bus = unsafe { Bus::register_raw("scsi", bus_ops) }?;
-            // SAFETY: default class with no callbacks.
-            let host_class = unsafe { Class::register_raw("scsi_host", None) }?;
-            // SAFETY: default class with no callbacks.
-            let device_class = unsafe { Class::register_raw("scsi_device", None) }?;
+            let bus = Bus::register("scsi", ScsiBus)?;
+            let host_class = Class::register_simple("scsi_host")?;
+            let device_class = Class::register_simple("scsi_device")?;
             let host_index = try_arc(Ida::try_new()?)?;
-            // SAFETY: the driver drops before the bus, here and in `Self`.
-            let sd = unsafe { sd::register(&bus) }?;
+            let sd = sd::register(&bus)?;
             Ok(Self {
                 sg: Sg::new()?,
                 _sd: sd,
@@ -136,7 +124,7 @@ mod runtime {
     /// None: not initialized yet. All that calls here is a transport's
     /// module or a device of one, so it is gone before the exit
     pub(crate) fn globals() -> Option<&'static Globals> {
-        // SAFETY: null or from `scsi_init`; freed by `scsi_exit`, when
+        // SAFETY: null or from `scsi_init`; freed by `ScsiMod::drop`, when
         // nothing calls here (above).
         unsafe { GLOBALS.load(Ordering::Acquire).as_ref() }
     }
@@ -172,28 +160,30 @@ mod runtime {
         }
     }
 
-    extern "C" fn scsi_init() -> i32 {
-        match Globals::new().and_then(try_box) {
-            Ok(g) => {
-                GLOBALS.store(Box::into_raw(g), Ordering::Release);
-                hk_mod::printkln!("SCSI subsystem initialized");
-                0
-            }
-            Err(e) => {
-                hk_mod::printkln!("SCSI subsystem failed to initialize, error = {}", -e);
-                e
-            }
+    struct ScsiMod {
+        globals: Option<Box<Globals>>,
+    }
+
+    impl Drop for ScsiMod {
+        fn drop(&mut self) {
+            GLOBALS.store(core::ptr::null_mut(), Ordering::Release);
+            drop(self.globals.take());
+            hk_mod::printkln!("scsi: unloaded");
         }
     }
 
-    extern "C" fn scsi_exit() {
-        let g = GLOBALS.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !g.is_null() {
-            // SAFETY: from `scsi_init`; the transports' modules, which use
-            // this one, are unloaded, so nothing else has it.
-            unsafe { drop(Box::from_raw(g)) };
+    fn scsi_init() -> ModResult<ScsiMod> {
+        match Globals::new().and_then(try_box) {
+            Ok(g) => {
+                GLOBALS.store(core::ptr::from_ref(&*g).cast_mut(), Ordering::Release);
+                hk_mod::printkln!("SCSI subsystem initialized");
+                Ok(ScsiMod { globals: Some(g) })
+            }
+            Err(e) => {
+                hk_mod::printkln!("SCSI subsystem failed to initialize, error = {}", -e);
+                Err(e)
+            }
         }
-        hk_mod::printkln!("scsi: unloaded");
     }
 
     hk_mod::define_module! {
@@ -204,8 +194,8 @@ mod runtime {
         alias: "scsi:t-0x07*",
         alias: "scsi:t-0x0e*",
         alias: "char-major-21-*",
+        state: ScsiMod,
         init: scsi_init,
-        exit: Some(scsi_exit),
     }
 }
 

@@ -176,17 +176,15 @@ pub fn blit_sg_rect(
 
 #[cfg(not(test))]
 mod ko {
-    use alloc::boxed::Box;
     use alloc::vec::Vec;
     use core::ptr::NonNull;
-    use core::sync::atomic::{AtomicPtr, Ordering};
 
     use hk_mod::dma::{IoMem, IoRemap, phys_to_virt};
     use hk_mod::drm::{DrmDev, DrmOps, boot_fb_info};
     use hk_mod::drv_abi::HkDrmSgEntry;
     use hk_mod::err::{EINVAL, ENODEV, ENOMEM, ModResult};
+    use hk_mod::printkln;
     use hk_mod::sync::SleepMutex;
-    use hk_mod::{printkln, try_box};
 
     use super::{ScanoutWindow, blit_sg_rect, compute_blit_rect, dumb_pitch, validate_boot_fb};
 
@@ -358,9 +356,7 @@ mod ko {
         }
     }
 
-    static STATE: AtomicPtr<DrmDev> = AtomicPtr::new(core::ptr::null_mut());
-
-    fn init_inner() -> ModResult<Box<DrmDev>> {
+    fn simpledrm_init() -> ModResult<DrmDev> {
         let fb = boot_fb_info().ok_or(ENODEV)?;
         let fb_bpp = validate_boot_fb(&fb).ok_or(EINVAL)?;
         let fb_len = usize::try_from(fb.size).map_err(|_| ENOMEM)?;
@@ -408,25 +404,7 @@ mod ko {
             fb.phys_addr,
             drm.minor()
         );
-        try_box(drm)
-    }
-
-    extern "C" fn simpledrm_init() -> i32 {
-        match init_inner() {
-            Ok(dev) => {
-                STATE.store(Box::into_raw(dev), Ordering::Release);
-                0
-            }
-            Err(e) => e,
-        }
-    }
-
-    extern "C" fn simpledrm_exit() {
-        let p = STATE.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !p.is_null() {
-            // SAFETY: `p` came from `Box::into_raw` in `simpledrm_init`.
-            drop(unsafe { Box::from_raw(p) });
-        }
+        Ok(drm)
     }
 
     hk_mod::define_module! {
@@ -435,8 +413,8 @@ mod ko {
         description: "Simple framebuffer DRM/KMS driver",
         alias: "platform:simple-framebuffer",
         alias: "of:N*T*Csimple-framebuffer",
+        state: DrmDev,
         init: simpledrm_init,
-        exit: Some(simpledrm_exit),
     }
 }
 

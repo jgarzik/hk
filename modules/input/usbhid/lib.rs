@@ -82,9 +82,10 @@ mod ko {
     use alloc::format;
     use alloc::sync::{Arc, Weak};
     use core::ffi::c_void;
-    use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-    use hk_mod::drv_abi::{HkDevice, HkDriver, HkDriverOps, HkInputId};
+    use hk_mod::dev::DeviceRef;
+    use hk_mod::drv_abi::HkInputId;
     use hk_mod::err::{EIO, ENODEV, ENOMEM, ModResult};
     use hk_mod::input::codes::{
         BUS_USB, EV_KEY, EV_LED, EV_REP, LED_CAPSL, LED_COMPOSE, LED_KANA, LED_NUML, LED_SCROLLL,
@@ -94,11 +95,11 @@ mod ko {
     use hk_mod::work::Work;
     use hk_mod::{printkln, try_arc, try_box};
     use hk_usb_abi::{
-        EndpointType, HkUsbIntf, HkUsbIntfInfo, HkUsbUrb, SetupPacket, UsbDeviceId, UsbError,
-        class, hk_usb_control_msg, hk_usb_driver_register, hk_usb_driver_unregister,
-        hk_usb_intf_from_device, hk_usb_intf_info, hk_usb_intf_put, hk_usb_urb_actual_length,
-        hk_usb_urb_copy_out, hk_usb_urb_fill, hk_usb_urb_new, hk_usb_urb_poison, hk_usb_urb_put,
-        hk_usb_urb_status, hk_usb_urb_submit,
+        EndpointType, HkUsbIntf, HkUsbIntfInfo, HkUsbUrb, SetupPacket, UsbDeviceId, UsbDriverOps,
+        UsbDriverReg, UsbError, class, hk_usb_control_msg, hk_usb_intf_from_device,
+        hk_usb_intf_info, hk_usb_intf_put, hk_usb_urb_actual_length, hk_usb_urb_copy_out,
+        hk_usb_urb_fill, hk_usb_urb_new, hk_usb_urb_poison, hk_usb_urb_put, hk_usb_urb_status,
+        hk_usb_urb_submit,
     };
 
     use super::{USB_KBD_KEYCODE, diff_boot_report};
@@ -110,8 +111,6 @@ mod ko {
     const HID_REQ_SET_PROTOCOL: u8 = 0x0B;
 
     const HID_CTRL_TIMEOUT_MS: u64 = 1000;
-
-    static USBHID_DRV: AtomicPtr<HkDriver> = AtomicPtr::new(core::ptr::null_mut());
 
     struct IntfHandle(*mut HkUsbIntf);
     // SAFETY: `HkUsbIntf` wraps `Arc<UsbIntfHandle>` (`Send + Sync`) inside `usbcore.ko`.
@@ -301,9 +300,9 @@ mod ko {
         }
     }
 
-    fn probe_inner(dev: *const HkDevice) -> ModResult<Box<UsbHidBound>> {
-        // SAFETY: `dev` is a live USB interface `HkDevice`.
-        let intf_raw = unsafe { hk_usb_intf_from_device(dev) };
+    fn probe_inner(dev: &DeviceRef) -> ModResult<UsbHidBound> {
+        // SAFETY: `dev` is a live USB interface `DeviceRef`.
+        let intf_raw = unsafe { hk_usb_intf_from_device(dev.as_ptr()) };
         if intf_raw.is_null() {
             return Err(ENODEV);
         }
@@ -444,17 +443,9 @@ mod ko {
         }
         let irq_urb = UrbHandle(urb_raw);
 
-        let bound = match try_box(UsbHidBound {
+        let bound = UsbHidBound {
             kbd: Arc::clone(&kbd),
             irq_urb,
-        }) {
-            Ok(b) => b,
-            Err(e) => {
-                kbd.shared.disconnected.store(true, Ordering::Release);
-                kbd.input.unregister();
-                kbd.led_work.flush();
-                return Err(e);
-            }
         };
 
         let mut filled = 0usize;
@@ -492,44 +483,21 @@ mod ko {
         Ok(bound)
     }
 
-    /// # Safety
-    /// Invoked by `usbcore` when a matching HID boot keyboard interface probes.
-    unsafe extern "C" fn usbhid_probe(
-        _ctx: *mut c_void,
-        dev: *const HkDevice,
-        bound_out: *mut *mut c_void,
-    ) -> i32 {
-        match probe_inner(dev) {
-            Ok(b) => {
-                // SAFETY: `bound_out` is writable.
-                unsafe { *bound_out = Box::into_raw(b).cast::<c_void>() };
-                0
-            }
-            Err(e) => e,
-        }
-    }
+    struct UsbHidDriver;
 
-    /// # Safety
-    /// Invoked by `usbcore` on interface disconnect or module unload.
-    unsafe extern "C" fn usbhid_remove(bound: *mut c_void) {
-        if bound.is_null() {
-            return;
-        }
-        // SAFETY: `bound` points to live `UsbHidBound`.
-        let b = unsafe { &*bound.cast::<UsbHidBound>() };
-        b.kbd.shared.disconnected.store(true, Ordering::Release);
-        // SAFETY: poison waits synchronously for any in-flight URB giveback.
-        unsafe { hk_usb_urb_poison(b.irq_urb.0) };
-        b.kbd.input.unregister();
-        b.kbd.led_work.flush();
-    }
+    impl UsbDriverOps for UsbHidDriver {
+        type Bound = UsbHidBound;
 
-    /// # Safety
-    /// Invoked once when `UsbHidBound` drops.
-    unsafe extern "C" fn usbhid_drop_bound(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` came from `Box::into_raw`.
-            drop(unsafe { Box::from_raw(bound.cast::<UsbHidBound>()) });
+        fn probe(&self, dev: &DeviceRef) -> ModResult<UsbHidBound> {
+            probe_inner(dev)
+        }
+
+        fn remove(&self, b: &UsbHidBound) {
+            b.kbd.shared.disconnected.store(true, Ordering::Release);
+            // SAFETY: poison waits synchronously for any in-flight URB giveback.
+            unsafe { hk_usb_urb_poison(b.irq_urb.0) };
+            b.kbd.input.unregister();
+            b.kbd.led_work.flush();
         }
     }
 
@@ -539,41 +507,8 @@ mod ko {
         HID_PROTOCOL_KEYBOARD,
     )];
 
-    extern "C" fn usbhid_init() -> i32 {
-        let ops = HkDriverOps {
-            ctx: core::ptr::null_mut(),
-            probe: usbhid_probe,
-            remove: Some(usbhid_remove),
-            shutdown: None,
-            drop_bound: Some(usbhid_drop_bound),
-            drop_ctx: None,
-        };
-        let name = b"usbhid";
-        // SAFETY: static strings, `IDS`, and `ops` are valid until `usbhid_exit`.
-        let drv = unsafe {
-            hk_usb_driver_register(
-                name.as_ptr(),
-                name.len(),
-                name.as_ptr(),
-                name.len(),
-                IDS.as_ptr(),
-                IDS.len(),
-                &raw const ops,
-            )
-        };
-        if drv.is_null() {
-            return ENODEV;
-        }
-        USBHID_DRV.store(drv, Ordering::Release);
-        0
-    }
-
-    extern "C" fn usbhid_exit() {
-        let drv = USBHID_DRV.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        if !drv.is_null() {
-            // SAFETY: `drv` came from `hk_usb_driver_register`.
-            unsafe { hk_usb_driver_unregister(drv) };
-        }
+    fn usbhid_init() -> ModResult<UsbDriverReg> {
+        UsbDriverReg::register("usbhid", Some("usbhid"), &IDS, UsbHidDriver)
     }
 
     hk_mod::define_module! {
@@ -581,8 +516,8 @@ mod ko {
         license: "MIT",
         description: "USB HID Boot Protocol keyboard driver",
         alias: "usb:v*p*d*dc*dsc*dp*ic03isc01ip01in*",
+        state: UsbDriverReg,
         init: usbhid_init,
-        exit: Some(usbhid_exit),
     }
 }
 

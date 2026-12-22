@@ -10,15 +10,11 @@
 extern crate alloc;
 
 #[cfg(not(test))]
-use alloc::boxed::Box;
-#[cfg(not(test))]
 use alloc::string::String;
 #[cfg(not(test))]
 use alloc::sync::Arc;
 #[cfg(not(test))]
 use alloc::vec::Vec;
-#[cfg(not(test))]
-use core::ffi::c_void;
 #[cfg(not(test))]
 use core::mem::offset_of;
 #[cfg(not(test))]
@@ -29,21 +25,18 @@ use hk_mod::dev::DeviceRef;
 #[cfg(not(test))]
 use hk_mod::dma::{DmaAddr, DmaDirection, DmaMapping, DmaRing, dma_max_mapping_size, phys_to_virt};
 #[cfg(not(test))]
-use hk_mod::drv_abi::{
-    HK_MQ_BUSY, HK_MQ_FAILED, HK_MQ_RESOURCE, HK_MQ_STARTED, HkBio, HkBioList, HkBioSeg, HkDiskOps,
-    HkHdGeometry, HkMqOps, HkQueueLimits, WriteCache,
-};
+use hk_mod::drv_abi::{HkBioSeg, HkHdGeometry, HkQueueLimits, WriteCache};
 #[cfg(not(test))]
 use hk_mod::err::{EINVAL, EIO, ENODEV, ENOENT, ENOMEM, ENXIO, EOPNOTSUPP, ModResult};
 #[cfg(not(test))]
 use hk_mod::gendisk::{
-    BLK_DEF_MAX_SECTORS_CAP, BioOp, BioRef, BlkMqHandle, DiskRegistration, SECTOR_SHIFT, disk_name,
-    register_blkdev, unregister_blkdev,
+    BLK_DEF_MAX_SECTORS_CAP, BioListRef, BioOp, BioRef, BlkMqHandle, DiskConfig, DiskOps,
+    DiskRegistration, MqOps, MqQueued, SECTOR_SHIFT, disk_name, register_blkdev, unregister_blkdev,
 };
 #[cfg(not(test))]
 use hk_mod::sync::{Ida, ModuleOwner, SleepMutex, SpinLock};
 #[cfg(not(test))]
-use hk_mod::{group_cpus_first_cpu, modparam_u32, nr_cpu_ids, printkln, try_arc, try_box, try_vec};
+use hk_mod::{group_cpus_first_cpu, modparam_u32, nr_cpu_ids, printkln, try_arc, try_vec};
 #[cfg(not(test))]
 use hk_virtio_abi::{
     Desc, HkVirtioId, Sg, VIRTIO_DEV_ANY_ID, VirtioDevRef, VirtioDriverOps, VirtioDriverReg,
@@ -442,9 +435,7 @@ mod driver {
             self.vq_mut().kick();
         }
 
-        /// # Safety
-        /// `done` must be the `*mut HkBioList` supplied to `HkMqOps::complete`.
-        unsafe fn complete(&mut self, done: *mut HkBioList) {
+        fn complete(&mut self, done: &mut BioListRef) {
             while let Some((t, _)) = self.vq_mut().get() {
                 let t = t as u16;
                 let Some(mut bio) = self.slots[t as usize].bio.take() else {
@@ -469,61 +460,31 @@ mod driver {
                 };
                 bio.set_status(res);
                 self.free.push(t);
-                // SAFETY: caller contract.
-                unsafe { bio.push_to_list(done) };
+                done.push(bio);
             }
         }
     }
 
-    /// # Safety
-    /// Kernel blk-mq calls under hctx IrqSpinlock with `ctx` = `Box<VbQueue>`.
-    unsafe extern "C" fn vbq_queue_rq(ctx: *mut c_void, bio: *mut HkBio, err_out: *mut i32) -> i32 {
-        // SAFETY: `ctx` points to exclusively locked `VbQueue`.
-        let q = unsafe { &mut *ctx.cast::<VbQueue>() };
-        // SAFETY: kernel transfers `bio` ownership; if Busy/Failed we call `into_raw`
-        // so kernel reclaims ownership without dropping.
-        let bio_ref = unsafe { BioRef::from_raw(bio) };
-        match q.queue_rq(bio_ref) {
-            Ok(()) => HK_MQ_STARTED,
-            Err((b, Refused::Busy)) => {
-                let _ = b.into_raw();
-                HK_MQ_BUSY
-            }
-            Err((b, Refused::Resource)) => {
-                let _ = b.into_raw();
-                HK_MQ_RESOURCE
-            }
-            Err((b, Refused::Failed(e))) => {
-                let _ = b.into_raw();
-                if !err_out.is_null() {
-                    // SAFETY: caller contract.
-                    unsafe { *err_out = e };
-                }
-                HK_MQ_FAILED
+    impl MqOps for VbQueue {
+        fn depth(&self) -> usize {
+            self.slots.len()
+        }
+
+        fn queue_rq(&mut self, bio: BioRef) -> MqQueued {
+            match VbQueue::queue_rq(self, bio) {
+                Ok(()) => MqQueued::Started,
+                Err((b, Refused::Busy)) => MqQueued::Busy(b),
+                Err((b, Refused::Resource)) => MqQueued::Resource(b),
+                Err((b, Refused::Failed(e))) => MqQueued::Failed(b, e),
             }
         }
-    }
 
-    /// # Safety
-    /// Kernel blk-mq calls under hctx IrqSpinlock with `ctx` = `Box<VbQueue>`.
-    unsafe extern "C" fn vbq_commit(ctx: *mut c_void) {
-        // SAFETY: `ctx` points to exclusively locked `VbQueue`.
-        unsafe { &mut *ctx.cast::<VbQueue>() }.commit();
-    }
+        fn commit(&mut self) {
+            VbQueue::commit(self);
+        }
 
-    /// # Safety
-    /// Kernel blk-mq calls under hctx IrqSpinlock with `ctx` = `Box<VbQueue>`.
-    unsafe extern "C" fn vbq_complete(ctx: *mut c_void, done: *mut HkBioList) {
-        // SAFETY: `ctx` points to exclusively locked `VbQueue`; `done` is valid.
-        unsafe { (&mut *ctx.cast::<VbQueue>()).complete(done) };
-    }
-
-    /// # Safety
-    /// `ctx` came from `Box::into_raw(VbQueue)`.
-    unsafe extern "C" fn vbq_drop(ctx: *mut c_void) {
-        if !ctx.is_null() {
-            // SAFETY: transfers ownership back to drop `VbQueue`.
-            unsafe { drop(Box::from_raw(ctx.cast::<VbQueue>())) };
+        fn complete(&mut self, done: &mut BioListRef) {
+            VbQueue::complete(self, done);
         }
     }
 
@@ -558,39 +519,27 @@ mod driver {
         vdev: SleepMutex<Option<VirtioDevRef>>,
     }
 
-    /// # Safety
-    /// `ctx` points to live `Arc<VdDiskState>`; `geo_out` is writable.
-    unsafe extern "C" fn vb_getgeo(ctx: *mut c_void, geo_out: *mut HkHdGeometry) -> i32 {
-        if ctx.is_null() || geo_out.is_null() {
-            return EINVAL;
-        }
-        // SAFETY: `ctx` points to live `VdDiskState`.
-        let st = unsafe { &*ctx.cast::<VdDiskState>() };
-        let g = st.vdev.lock();
-        let Some(vdev) = g.as_ref() else {
-            return ENXIO;
-        };
-        let mut geo = HkHdGeometry::default();
-        if vdev.has_feature(blk_feature::GEOMETRY) {
-            geo.cylinders = vdev.read_config(|d| d.cfg16(cfg::CYLINDERS));
-            geo.heads = vdev.read_config(|d| d.cfg8(cfg::HEADS));
-            geo.sectors = vdev.read_config(|d| d.cfg8(cfg::SECTORS));
-        } else {
-            geo.heads = 1 << 6;
-            geo.sectors = 1 << 5;
-            geo.cylinders = (st.capacity >> 11) as u16;
-        }
-        // SAFETY: `geo_out` is writable.
-        unsafe { *geo_out = geo };
-        0
-    }
+    struct VdDiskOps(Arc<VdDiskState>);
 
-    /// # Safety
-    /// `ctx` came from `Arc::into_raw(VdDiskState)`.
-    unsafe extern "C" fn vb_drop_disk_state(ctx: *mut c_void) {
-        if !ctx.is_null() {
-            // SAFETY: transfers ownership back to drop `Arc<VdDiskState>`.
-            unsafe { drop(Arc::from_raw(ctx.cast::<VdDiskState>())) };
+    impl DiskOps for VdDiskOps {
+        const HAS_GETGEO: bool = true;
+
+        fn getgeo(&self) -> ModResult<HkHdGeometry> {
+            let g = self.0.vdev.lock();
+            let Some(vdev) = g.as_ref() else {
+                return Err(ENXIO);
+            };
+            let mut geo = HkHdGeometry::default();
+            if vdev.has_feature(blk_feature::GEOMETRY) {
+                geo.cylinders = vdev.read_config(|d| d.cfg16(cfg::CYLINDERS));
+                geo.heads = vdev.read_config(|d| d.cfg8(cfg::HEADS));
+                geo.sectors = vdev.read_config(|d| d.cfg8(cfg::SECTORS));
+            } else {
+                geo.heads = 1 << 6;
+                geo.sectors = 1 << 5;
+                geo.cylinders = (self.0.capacity >> 11) as u16;
+            }
+            Ok(geo)
         }
     }
 
@@ -773,10 +722,10 @@ mod driver {
         };
 
         let ndef = vqs.len() - usize::from(npoll);
-        let mut hw_ops: Vec<HkMqOps> = Vec::new();
-        let mut poll_ops: Vec<HkMqOps> = Vec::new();
-        if hw_ops.try_reserve_exact(ndef).is_err()
-            || poll_ops.try_reserve_exact(usize::from(npoll)).is_err()
+        let mut hw_queues: Vec<VbQueue> = Vec::new();
+        let mut poll_queues: Vec<VbQueue> = Vec::new();
+        if hw_queues.try_reserve_exact(ndef).is_err()
+            || poll_queues.try_reserve_exact(usize::from(npoll)).is_err()
         {
             let _ = vdev.del_vqs(vqs);
             return Err(ENOMEM);
@@ -790,41 +739,25 @@ mod driver {
                 &mut vq_slot,
                 lim.max_segments as usize,
                 Arc::clone(reset_state),
-            )
-            .and_then(try_box)
-            {
-                Ok(b) => b,
+            ) {
+                Ok(q) => q,
                 Err(e) => {
                     let ok = vdev.reset().is_ok();
                     reset_state.store(if ok { RESET_OK } else { RESET_FAILED }, Ordering::Release);
-                    for o in hw_ops.drain(..).chain(poll_ops.drain(..)) {
-                        // SAFETY: `o.ctx` came from `Box::into_raw(VbQueue)`.
-                        unsafe { vbq_drop(o.ctx) };
-                    }
+                    drop(hw_queues);
+                    drop(poll_queues);
                     let _ = vdev.del_vqs(vq_slot.into_iter().chain(it.map(|(_, q)| q)));
                     return Err(e);
                 }
             };
-            let depth = q.slots.len();
-            let op = HkMqOps {
-                ctx: Box::into_raw(q).cast::<c_void>(),
-                queue_rq: vbq_queue_rq,
-                commit: vbq_commit,
-                complete: vbq_complete,
-                depth,
-                drop_ctx: Some(vbq_drop),
-            };
             if i < ndef {
-                hw_ops.push(op);
+                hw_queues.push(q);
             } else {
-                poll_ops.push(op);
+                poll_queues.push(q);
             }
         }
 
-        // SAFETY: `hw_ops` and `poll_ops` callbacks match `VbQueue`; on failure
-        // `hk_blkmq_create` / `BlkMqHandle::drop` drops every `VbQueue`, whose
-        // `Drop` resets the device and frees rings + pools cleanly.
-        let mq = unsafe { BlkMqHandle::create_raw(&hw_ops, &poll_ops) }.and_then(try_arc)?;
+        let mq = BlkMqHandle::create(hw_queues, poll_queues).and_then(try_arc)?;
         Ok((mq, lim, ndef, usize::from(npoll)))
     }
 
@@ -899,37 +832,27 @@ mod driver {
             let ro = vdev.has_feature(blk_feature::RO);
             let dname = disk_name("vd", i);
             let owner = ModuleOwner::capture();
-            let ops = HkDiskOps {
-                ctx: Arc::into_raw(Arc::clone(&disk_state))
-                    .cast_mut()
-                    .cast::<c_void>(),
-                submit_bio: None,
-                getgeo: Some(vb_getgeo),
-                ioctl: None,
-                drop_ctx: Some(vb_drop_disk_state),
-                check_media: None,
+            let cfg = DiskConfig {
+                major: g.major,
+                first_minor: i as u16 * VD_MINORS,
+                minors: VD_MINORS,
+                name: &dname,
+                sectors: cap,
+                limits: lim,
+                cache: if wc {
+                    WriteCache::Back
+                } else {
+                    WriteCache::Through
+                },
+                read_only: ro,
+                parent: Some(dev_ref),
+                owner: Some(&owner),
             };
-            // SAFETY: `ops` callbacks match `VdDiskState`; kernel drops `ctx` on failure.
-            let disk_reg = match unsafe {
-                DiskRegistration::add_raw(
-                    g.major,
-                    i as u16 * VD_MINORS,
-                    VD_MINORS,
-                    &dname,
-                    cap,
-                    lim,
-                    if wc {
-                        WriteCache::Back
-                    } else {
-                        WriteCache::Through
-                    },
-                    ro,
-                    Some(dev_ref),
-                    Some(&owner),
-                    Some(&mq),
-                    Some(ops),
-                )
-            } {
+            let disk_reg = match DiskRegistration::add_mq_with_ops(
+                &cfg,
+                &mq,
+                VdDiskOps(Arc::clone(&disk_state)),
+            ) {
                 Ok(d) => d,
                 Err(e) => return fail_mq(e),
             };

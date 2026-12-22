@@ -37,31 +37,32 @@ pub mod ko {
 
     use hk_mod::chardev::CharDevRegistration;
     use hk_mod::dev::{
-        Bus, DeviceRef, Driver, UeventEnv, bus_hex_fields, dev_create_file_show, device_args_named,
-        device_create_raw, driver_attach_raw, driver_ctx_raw, driver_name_raw,
-        knode_create_file_wo,
+        Bus, BusOps, DeviceBuilder, DeviceRef, Driver, DriverOps, DriverRef, KNodeRef, UeventEnv,
+        bus_hex_fields, driver_attach_raw,
     };
     use hk_mod::drv_abi::{
-        HkBus, HkBusOps, HkDevice, HkDriver, HkDriverOps, HkKNode, HkUeventEnv, hk_device_data,
-        hk_device_parent, hk_device_put, hk_driver_register, hk_driver_unregister,
+        HkBus, HkDevice, HkDriver, hk_device_data, hk_device_parent, hk_device_put,
     };
     use hk_mod::err::{EINVAL, ENODEV, ENOMEM, ENOSPC, ModResult};
     use hk_mod::sync::{Ida, ModuleOwner, SleepMutex, SpinLock, WaitQueue};
     use hk_mod::work::{HK_WQ_HIGHPRI, Workqueue};
     use hk_mod::{try_arc, try_box};
     use hk_usb_abi::{
-        EndpointType, HkUsbHcd, HkUsbHcdOps, HkUsbIntf, HkUsbIntfInfo, HkUsbRootHub, HkUsbUrb,
-        Pipe, SetupPacket, SlotTopology, UsbConfig, UsbDeviceId, UsbEndpoint, UsbError,
-        UsbInterface, UsbSpeed, class, cur_altsettings, descriptor_type, id_match,
+        EndpointType, HkUsbDriverOps, HkUsbDrv, HkUsbHcd, HkUsbHcdOps, HkUsbIntf, HkUsbIntfInfo,
+        HkUsbRootHub, HkUsbUrb, Pipe, SetupPacket, SlotTopology, UsbConfig, UsbDeviceId,
+        UsbEndpoint, UsbError, UsbInterface, UsbSpeed, class, cur_altsettings, descriptor_type,
+        id_match,
     };
 
     use super::bcd;
-    use crate::devio::imp::{UsbDevState, register_usb_chardev, usb_devnode_cb, usbfs_driver_ops};
+    use crate::devio::imp::{
+        BoundUsbfs, UsbDevState, register_usb_chardev, usb_devnode, usbfs_probe, usbfs_remove,
+    };
     use crate::driver::{
         UsbDeviceMatchInfo, id_matches, modalias, product_env_strings, usb_match_id,
     };
     use crate::hcd::UsbHcd;
-    use crate::hub::imp::{HUB_IDS, PendingHubScan, hub_driver_ops};
+    use crate::hub::imp::{BoundHub, HUB_IDS, PendingHubScan, hub_probe, hub_remove};
     use crate::message::{clear_halt, usb_bulk_msg_len, usb_control_msg};
     use crate::urb::{
         Urb, UrbComplete, usb_hcd_giveback_urb, usb_kill_urb, usb_poison_urb, usb_submit_urb,
@@ -313,13 +314,23 @@ pub mod ko {
         Interface(Arc<UsbIntfNode>),
     }
 
-    /// # Safety
-    /// Invoked once when a `USB_BUS` device drops.
-    unsafe extern "C" fn drop_usb_bus_data(p: *mut c_void) {
-        if !p.is_null() {
-            // SAFETY: `p` came from `Box::into_raw(try_box(UsbBusData))`.
-            unsafe { drop(Box::from_raw(p.cast::<UsbBusData>())) };
+    pub(crate) fn usb_devnode_of(dev: &DeviceRef) -> Option<Arc<UsbDevNode>> {
+        // SAFETY: all devices on `USB_BUS` with non-null `data` store `UsbBusData`.
+        match unsafe { dev.data_ref::<UsbBusData>() }? {
+            UsbBusData::Device(n) => Some(n.clone()),
+            UsbBusData::Interface(_) => None,
         }
+    }
+
+    pub(crate) fn usb_intf_of(dev: &DeviceRef) -> Option<(Arc<UsbDevNode>, UsbInterface)> {
+        // SAFETY: all devices on `USB_BUS` with non-null `data` store `UsbBusData`.
+        let intf = match unsafe { dev.data_ref::<UsbBusData>() }? {
+            UsbBusData::Interface(f) => f.intf.clone(),
+            UsbBusData::Device(_) => return None,
+        };
+        let parent = dev.parent()?;
+        let node = usb_devnode_of(&parent)?;
+        Some((node, intf))
     }
 
     pub(crate) fn usb_devnode_of_raw(dev: *const HkDevice) -> Option<Arc<UsbDevNode>> {
@@ -373,153 +384,193 @@ pub mod ko {
     // Driver wrapper, `USB_BUS` match, uevent, and `new_id`/`remove_id`
     // ========================================================================
 
-    struct UsbDrvCtx {
+    enum UsbDriverKind {
+        Generic,
+        Hub,
+        Usbfs,
+        External(HkUsbDriverOps),
+    }
+
+    // SAFETY: `External` carries module-owned C callbacks warranted Send + Sync.
+    unsafe impl Send for UsbDriverKind {}
+    // SAFETY: same as Send.
+    unsafe impl Sync for UsbDriverKind {}
+
+    enum UsbBound {
+        Generic(UsbGeneric),
+        Hub(BoundHub),
+        Usbfs(BoundUsbfs),
+        External {
+            inner: *mut c_void,
+            ops: HkUsbDriverOps,
+        },
+    }
+
+    // SAFETY: `External` bound state is synchronized by the kernel device lock.
+    unsafe impl Send for UsbBound {}
+    // SAFETY: same as Send.
+    unsafe impl Sync for UsbBound {}
+
+    impl Drop for UsbBound {
+        fn drop(&mut self) {
+            if let Self::External { inner, ops } = self
+                && let Some(f) = ops.drop_bound
+            {
+                // SAFETY: `inner` came from external driver `probe`.
+                unsafe { f(*inner) };
+            }
+        }
+    }
+
+    struct UsbDriverBridge {
         drv_name: String,
         is_device_driver: bool,
         ids: Vec<UsbDeviceId>,
-        inner: HkDriverOps,
+        kind: UsbDriverKind,
     }
 
-    /// # Safety
-    /// Invoked by kernel driver core when a USB driver binds a device/interface.
-    unsafe extern "C" fn usb_drv_probe(
-        ctx: *mut c_void,
-        dev: *const HkDevice,
-        bound_out: *mut *mut c_void,
-    ) -> i32 {
-        // SAFETY: `ctx` is a live `UsbDrvCtx`.
-        let c = unsafe { &*ctx.cast::<UsbDrvCtx>() };
-        // SAFETY: delegate to inner driver `probe`.
-        unsafe { (c.inner.probe)(c.inner.ctx, dev, bound_out) }
-    }
-
-    /// # Safety
-    /// Invoked once when a USB driver unregisters.
-    unsafe extern "C" fn usb_drv_drop_ctx(ctx: *mut c_void) {
-        if !ctx.is_null() {
-            // SAFETY: `ctx` came from `Box::into_raw(try_box(UsbDrvCtx))`.
-            let c = unsafe { Box::from_raw(ctx.cast::<UsbDrvCtx>()) };
+    impl Drop for UsbDriverBridge {
+        fn drop(&mut self) {
             if let Some(g) = globals() {
-                g.dynids.lock().retain(|e| e.drv != c.drv_name);
+                g.dynids.lock().retain(|e| e.drv != self.drv_name);
             }
-            if let Some(f) = c.inner.drop_ctx {
-                // SAFETY: inner `drop_ctx` matches `inner.ctx`.
-                unsafe { f(c.inner.ctx) };
+            if let UsbDriverKind::External(ops) = self.kind
+                && let Some(f) = ops.drop_ctx
+            {
+                // SAFETY: external `drop_ctx` matches `ops.ctx`.
+                unsafe { f(ops.ctx) };
             }
         }
     }
 
-    /// # Safety
-    /// Invoked by kernel driver core on `USB_BUS`.
-    unsafe extern "C" fn usb_bus_match(
-        _ctx: *mut c_void,
-        dev: *const HkDevice,
-        drv: *const HkDriver,
-    ) -> bool {
-        // SAFETY: `drv` is live.
-        let dctx = unsafe { driver_ctx_raw(drv) };
-        if dctx.is_null() {
-            return false;
-        }
-        // SAFETY: every driver registered on `USB_BUS` stores `UsbDrvCtx`.
-        let c = unsafe { &*dctx.cast::<UsbDrvCtx>() };
-        if c.is_device_driver {
-            usb_devnode_of_raw(dev).is_some()
-        } else if let Some((node, intf)) = usb_intf_of_raw(dev) {
-            let mi = node.dev.match_info();
-            let dynamic = globals().is_some_and(|g| {
-                g.dynids
-                    .lock()
-                    .iter()
-                    .any(|e| e.drv == c.drv_name && id_matches(&e.id, &mi, &intf))
-            });
-            dynamic || usb_match_id(&c.ids, &mi, &intf).is_some()
-        } else {
-            false
-        }
-    }
+    impl DriverOps for UsbDriverBridge {
+        type Bound = UsbBound;
 
-    /// # Safety
-    /// Invoked by kernel driver core for `USB_BUS` uevents.
-    unsafe extern "C" fn usb_bus_uevent(
-        _ctx: *mut c_void,
-        dev: *const HkDevice,
-        env_raw: *mut HkUeventEnv,
-    ) {
-        // SAFETY: `env_raw` is live for this callback.
-        let mut env = unsafe { UeventEnv::from_raw(env_raw) };
-        if let Some(n) = usb_devnode_of_raw(dev) {
-            let (prod, ty) = product_env_strings(&n.dev.match_info());
-            env.add(&prod);
-            env.add(&ty);
-            env.add(&format!("BUSNUM={:03}", n.busnum));
-            env.add(&format!("DEVNUM={:03}", n.devnum));
-        } else if let Some((n, f)) = usb_intf_of_raw(dev) {
-            let mi = n.dev.match_info();
-            let (prod, ty) = product_env_strings(&mi);
-            env.add(&prod);
-            env.add(&ty);
-            env.add(&format!(
-                "INTERFACE={}/{}/{}",
-                f.class, f.subclass, f.protocol
-            ));
-            env.add(&format!("MODALIAS={}", modalias(&mi, &f)));
-        }
-    }
-
-    /// # Safety
-    /// Invoked by kernel driver core when creating a `USB_BUS` driver's sysfs directory.
-    unsafe extern "C" fn usb_bus_drv_attrs(
-        _ctx: *mut c_void,
-        drv: *const HkDriver,
-        dir: *const HkKNode,
-    ) {
-        // SAFETY: `drv` is live.
-        let dctx = unsafe { driver_ctx_raw(drv) };
-        if dctx.is_null() {
-            return;
-        }
-        // SAFETY: `dctx` is `UsbDrvCtx`.
-        let c = unsafe { &*dctx.cast::<UsbDrvCtx>() };
-        if c.is_device_driver {
-            return;
-        }
-        // SAFETY: `drv` is live.
-        let drv_name = unsafe { driver_name_raw(drv) };
-        let drv_addr = drv as usize;
-        let name_new = drv_name.clone();
-        let new_id_store = move |data: &[u8]| {
-            let g = globals().ok_or(ENODEV)?;
-            let f = bus_hex_fields(data, 5);
-            if f.len() < 2 {
-                return Err(EINVAL);
+        fn probe(&self, dev: &DeviceRef) -> ModResult<UsbBound> {
+            match self.kind {
+                UsbDriverKind::Generic => generic_probe(dev).map(UsbBound::Generic),
+                UsbDriverKind::Hub => hub_probe(dev).map(UsbBound::Hub),
+                UsbDriverKind::Usbfs => usbfs_probe(dev).map(UsbBound::Usbfs),
+                UsbDriverKind::External(ops) => {
+                    let mut inner: *mut c_void = core::ptr::null_mut();
+                    // SAFETY: external USB driver `probe` contract.
+                    let rc = unsafe { (ops.probe)(ops.ctx, dev.as_ptr(), &raw mut inner) };
+                    if rc != 0 {
+                        return Err(rc);
+                    }
+                    Ok(UsbBound::External { inner, ops })
+                }
             }
-            let mut id = UsbDeviceId::device(f[0] as u16, f[1] as u16);
-            if f.len() > 2 && f[2] != 0 {
-                if f[2] > 255 {
+        }
+
+        fn remove(&self, bound: &UsbBound) {
+            match bound {
+                UsbBound::Generic(b) => generic_remove(b),
+                UsbBound::Hub(b) => hub_remove(b),
+                UsbBound::Usbfs(b) => usbfs_remove(b),
+                UsbBound::External { inner, ops } => {
+                    if let Some(f) = ops.remove {
+                        // SAFETY: external USB driver `remove` contract.
+                        unsafe { f(*inner) };
+                    }
+                }
+            }
+        }
+
+        fn shutdown(&self, bound: &UsbBound) {
+            if let UsbBound::External { inner, ops } = bound
+                && let Some(f) = ops.shutdown
+            {
+                // SAFETY: external USB driver `shutdown` contract.
+                unsafe { f(*inner) };
+            }
+        }
+    }
+
+    struct UsbBus;
+
+    impl BusOps for UsbBus {
+        fn matches(&self, dev: &DeviceRef, drv: &DriverRef) -> bool {
+            // SAFETY: every driver registered on `USB_BUS` uses `UsbDriverBridge`.
+            let Some(c) = (unsafe { drv.ctx_ref::<UsbDriverBridge>() }) else {
+                return false;
+            };
+            if c.is_device_driver {
+                usb_devnode_of(dev).is_some()
+            } else if let Some((node, intf)) = usb_intf_of(dev) {
+                let mi = node.dev.match_info();
+                let dynamic = globals().is_some_and(|g| {
+                    g.dynids
+                        .lock()
+                        .iter()
+                        .any(|e| e.drv == c.drv_name && id_matches(&e.id, &mi, &intf))
+                });
+                dynamic || usb_match_id(&c.ids, &mi, &intf).is_some()
+            } else {
+                false
+            }
+        }
+
+        fn uevent(&self, dev: &DeviceRef, env: &mut UeventEnv) {
+            if let Some(n) = usb_devnode_of(dev) {
+                let (prod, ty) = product_env_strings(&n.dev.match_info());
+                env.add(&prod);
+                env.add(&ty);
+                env.add(&format!("BUSNUM={:03}", n.busnum));
+                env.add(&format!("DEVNUM={:03}", n.devnum));
+            } else if let Some((n, f)) = usb_intf_of(dev) {
+                let mi = n.dev.match_info();
+                let (prod, ty) = product_env_strings(&mi);
+                env.add(&prod);
+                env.add(&ty);
+                env.add(&format!(
+                    "INTERFACE={}/{}/{}",
+                    f.class, f.subclass, f.protocol
+                ));
+                env.add(&format!("MODALIAS={}", modalias(&mi, &f)));
+            }
+        }
+
+        fn drv_attrs(&self, drv: &DriverRef, dir: &KNodeRef) {
+            // SAFETY: every driver registered on `USB_BUS` uses `UsbDriverBridge`.
+            let Some(c) = (unsafe { drv.ctx_ref::<UsbDriverBridge>() }) else {
+                return;
+            };
+            if c.is_device_driver {
+                return;
+            }
+            let drv_name = drv.name();
+            let drv_addr = drv.as_ptr() as usize;
+            let name_new = drv_name.clone();
+            let new_id_store = move |data: &[u8]| {
+                let g = globals().ok_or(ENODEV)?;
+                let f = bus_hex_fields(data, 5);
+                if f.len() < 2 {
                     return Err(EINVAL);
                 }
-                id.b_interface_class = f[2] as u8;
-                id.match_flags |= id_match::INT_CLASS;
-            }
-            let entry = DynIdEntry {
-                drv: name_new.clone(),
-                id,
+                let mut id = UsbDeviceId::device(f[0] as u16, f[1] as u16);
+                if f.len() > 2 && f[2] != 0 {
+                    if f[2] > 255 {
+                        return Err(EINVAL);
+                    }
+                    id.b_interface_class = f[2] as u8;
+                    id.match_flags |= id_match::INT_CLASS;
+                }
+                let entry = DynIdEntry {
+                    drv: name_new.clone(),
+                    id,
+                };
+                {
+                    let mut list = g.dynids.lock();
+                    list.push(entry);
+                }
+                // SAFETY: attribute active ref keeps `drv` alive while `store` runs.
+                unsafe { driver_attach_raw(drv_addr as *const HkDriver) };
+                Ok(data.len())
             };
-            {
-                let mut list = g.dynids.lock();
-                list.push(entry);
-            }
-            // SAFETY: attribute active ref keeps `drv` alive while `store` runs.
-            unsafe { driver_attach_raw(drv_addr as *const HkDriver) };
-            Ok(data.len())
-        };
-        // SAFETY: `dir` is live; attribute is removed before `drv` unregisters.
-        let _ = unsafe { knode_create_file_wo(dir, "new_id", 0o200, new_id_store) };
-        let name_rem = drv_name;
-        // SAFETY: `dir` is live.
-        let _ = unsafe {
-            knode_create_file_wo(dir, "remove_id", 0o200, move |data| {
+            let _ = dir.create_file_wo("new_id", 0o200, new_id_store);
+            let name_rem = drv_name;
+            let _ = dir.create_file_wo("remove_id", 0o200, move |data| {
                 let g = globals().ok_or(ENODEV)?;
                 let f = bus_hex_fields(data, 2);
                 if f.len() < 2 {
@@ -534,8 +585,8 @@ pub mod ko {
                     list.remove(pos);
                 }
                 Ok(data.len())
-            })
-        };
+            });
+        }
     }
 
     // ========================================================================
@@ -556,117 +607,92 @@ pub mod ko {
         u32::from(d.config.max_power) * if d.speed.is_super() { 8 } else { 2 }
     }
 
-    /// # Safety
-    /// `dev` must be a live `*const HkDevice` during its `attrs` callback.
     #[inline(never)]
-    unsafe fn add_str_attr(dev: *const HkDevice, name: &str, v: String) -> ModResult<()> {
-        // SAFETY: `dev` is live during `attrs` callback.
-        unsafe { dev_create_file_show(dev, name, 0o444, move |o| o.bytes(v.as_bytes())) }
+    fn add_str_attr(dev: &DeviceRef, name: &str, v: String) -> ModResult<()> {
+        dev.create_file_show(name, 0o444, move |o| o.bytes(v.as_bytes()))
     }
 
-    /// # Safety
-    /// Invoked by `hk_device_create` for `DEVTYPE=usb_device`.
-    unsafe extern "C" fn usb_dev_attrs_cb(_ctx: *mut c_void, dev: *const HkDevice) -> i32 {
-        let create = || -> ModResult<()> {
-            let Some(n) = usb_devnode_of_raw(dev) else {
-                return Ok(());
-            };
-            let d = &n.dev;
-            let cfg = |s: String| {
-                if d.config.value != 0 {
-                    s
-                } else {
-                    String::new()
-                }
-            };
-            // SAFETY: `dev` is live during `attrs` callback.
-            unsafe {
-                add_str_attr(dev, "idVendor", format!("{:04x}\n", d.vendor_id))?;
-                add_str_attr(dev, "idProduct", format!("{:04x}\n", d.product_id))?;
-                add_str_attr(dev, "bcdDevice", format!("{:04x}\n", d.bcd_device))?;
-                add_str_attr(dev, "bDeviceClass", format!("{:02x}\n", d.device_class))?;
-                add_str_attr(
-                    dev,
-                    "bDeviceSubClass",
-                    format!("{:02x}\n", d.device_subclass),
-                )?;
-                add_str_attr(
-                    dev,
-                    "bDeviceProtocol",
-                    format!("{:02x}\n", d.device_protocol),
-                )?;
-                add_str_attr(
-                    dev,
-                    "bNumConfigurations",
-                    format!("{}\n", d.num_configurations),
-                )?;
-                add_str_attr(dev, "bMaxPacketSize0", format!("{}\n", d.max_packet_size0))?;
-                add_str_attr(
-                    dev,
-                    "bConfigurationValue",
-                    cfg(format!("{}\n", d.config.value)),
-                )?;
-                add_str_attr(
-                    dev,
-                    "bNumInterfaces",
-                    cfg(format!("{:2}\n", d.config.num_interfaces)),
-                )?;
-                add_str_attr(
-                    dev,
-                    "bmAttributes",
-                    cfg(format!("{:2x}\n", d.config.attributes)),
-                )?;
-                add_str_attr(dev, "bMaxPower", cfg(format!("{}mA\n", max_power_ma(d))))?;
-                add_str_attr(dev, "speed", format!("{}\n", speed_mbps(d.speed)))?;
-                add_str_attr(dev, "busnum", format!("{}\n", n.busnum))?;
-                add_str_attr(dev, "devnum", format!("{}\n", n.devnum))?;
-                add_str_attr(dev, "devpath", format!("{}\n", n.devpath))?;
-                add_str_attr(
-                    dev,
-                    "version",
-                    format!("{:2x}.{:02x}\n", d.bcd_usb >> 8, d.bcd_usb & 0xff),
-                )?;
-                let node = n.clone();
-                dev_create_file_show(dev, "maxchild", 0o444, move |o| {
-                    let _ = writeln!(o, "{}", node.maxchild.load(Ordering::Acquire));
-                })?;
-            }
-            Ok(())
+    fn usb_dev_attrs(dev: &DeviceRef) -> ModResult<()> {
+        let Some(n) = usb_devnode_of(dev) else {
+            return Ok(());
         };
-        match create() {
-            Ok(()) => 0,
-            Err(e) => e,
-        }
+        let d = &n.dev;
+        let cfg = |s: String| {
+            if d.config.value != 0 {
+                s
+            } else {
+                String::new()
+            }
+        };
+        add_str_attr(dev, "idVendor", format!("{:04x}\n", d.vendor_id))?;
+        add_str_attr(dev, "idProduct", format!("{:04x}\n", d.product_id))?;
+        add_str_attr(dev, "bcdDevice", format!("{:04x}\n", d.bcd_device))?;
+        add_str_attr(dev, "bDeviceClass", format!("{:02x}\n", d.device_class))?;
+        add_str_attr(
+            dev,
+            "bDeviceSubClass",
+            format!("{:02x}\n", d.device_subclass),
+        )?;
+        add_str_attr(
+            dev,
+            "bDeviceProtocol",
+            format!("{:02x}\n", d.device_protocol),
+        )?;
+        add_str_attr(
+            dev,
+            "bNumConfigurations",
+            format!("{}\n", d.num_configurations),
+        )?;
+        add_str_attr(dev, "bMaxPacketSize0", format!("{}\n", d.max_packet_size0))?;
+        add_str_attr(
+            dev,
+            "bConfigurationValue",
+            cfg(format!("{}\n", d.config.value)),
+        )?;
+        add_str_attr(
+            dev,
+            "bNumInterfaces",
+            cfg(format!("{:2}\n", d.config.num_interfaces)),
+        )?;
+        add_str_attr(
+            dev,
+            "bmAttributes",
+            cfg(format!("{:2x}\n", d.config.attributes)),
+        )?;
+        add_str_attr(dev, "bMaxPower", cfg(format!("{}mA\n", max_power_ma(d))))?;
+        add_str_attr(dev, "speed", format!("{}\n", speed_mbps(d.speed)))?;
+        add_str_attr(dev, "busnum", format!("{}\n", n.busnum))?;
+        add_str_attr(dev, "devnum", format!("{}\n", n.devnum))?;
+        add_str_attr(dev, "devpath", format!("{}\n", n.devpath))?;
+        add_str_attr(
+            dev,
+            "version",
+            format!("{:2x}.{:02x}\n", d.bcd_usb >> 8, d.bcd_usb & 0xff),
+        )?;
+        let node = n.clone();
+        dev.create_file_show("maxchild", 0o444, move |o| {
+            let _ = writeln!(o, "{}", node.maxchild.load(Ordering::Acquire));
+        })?;
+        Ok(())
     }
 
-    /// # Safety
-    /// Invoked by `hk_device_create` for `DEVTYPE=usb_interface`.
-    unsafe extern "C" fn usb_intf_attrs_cb(_ctx: *mut c_void, dev: *const HkDevice) -> i32 {
-        let create = || -> ModResult<()> {
-            let Some((n, f)) = usb_intf_of_raw(dev) else {
-                return Ok(());
-            };
-            let mi = n.dev.match_info();
-            // SAFETY: `dev` is live during `attrs` callback.
-            unsafe {
-                add_str_attr(dev, "bInterfaceNumber", format!("{:02x}\n", f.number))?;
-                add_str_attr(
-                    dev,
-                    "bAlternateSetting",
-                    format!("{:2}\n", f.alternate_setting),
-                )?;
-                add_str_attr(dev, "bNumEndpoints", format!("{:02x}\n", f.num_endpoints))?;
-                add_str_attr(dev, "bInterfaceClass", format!("{:02x}\n", f.class))?;
-                add_str_attr(dev, "bInterfaceSubClass", format!("{:02x}\n", f.subclass))?;
-                add_str_attr(dev, "bInterfaceProtocol", format!("{:02x}\n", f.protocol))?;
-                add_str_attr(dev, "modalias", format!("{}\n", modalias(&mi, &f)))?;
-            }
-            Ok(())
+    fn usb_intf_attrs(dev: &DeviceRef) -> ModResult<()> {
+        let Some((n, f)) = usb_intf_of(dev) else {
+            return Ok(());
         };
-        match create() {
-            Ok(()) => 0,
-            Err(e) => e,
-        }
+        let mi = n.dev.match_info();
+        add_str_attr(dev, "bInterfaceNumber", format!("{:02x}\n", f.number))?;
+        add_str_attr(
+            dev,
+            "bAlternateSetting",
+            format!("{:2}\n", f.alternate_setting),
+        )?;
+        add_str_attr(dev, "bNumEndpoints", format!("{:02x}\n", f.num_endpoints))?;
+        add_str_attr(dev, "bInterfaceClass", format!("{:02x}\n", f.class))?;
+        add_str_attr(dev, "bInterfaceSubClass", format!("{:02x}\n", f.subclass))?;
+        add_str_attr(dev, "bInterfaceProtocol", format!("{:02x}\n", f.protocol))?;
+        add_str_attr(dev, "modalias", format!("{}\n", modalias(&mi, &f)))?;
+        Ok(())
     }
 
     // ========================================================================
@@ -777,21 +803,15 @@ pub mod ko {
         let ((maj, min), cdev) = register_usb_chardev(&node)?;
         *node.chardev.lock() = Some(cdev);
 
-        let data_ptr = Box::into_raw(try_box(UsbBusData::Device(node.clone()))?).cast::<c_void>();
-        let mut args = device_args_named(name);
-        args.parent = parent.as_ptr();
-        args.bus = g.bus.as_ptr();
-        args.devtype = b"usb_device".as_ptr();
-        args.devtype_len = b"usb_device".len();
-        args.data = data_ptr;
-        args.drop_data = Some(drop_usb_bus_data);
-        args.devnode = Some(usb_devnode_cb);
-        args.attrs = Some(usb_dev_attrs_cb);
-        args.major = maj;
-        args.minor = min;
-        args.has_devt = true;
-        // SAFETY: all pointers in `args` are valid; kernel takes ownership of `data_ptr`.
-        match unsafe { device_create_raw(args) } {
+        let res = DeviceBuilder::new(name)
+            .parent(parent)
+            .bus(&g.bus)
+            .devtype("usb_device")
+            .devt(maj, min)
+            .data(UsbBusData::Device(node.clone()))
+            .and_then(|b| b.devnode(usb_devnode))
+            .and_then(|b| b.create_with_attrs(usb_dev_attrs));
+        match res {
             Ok(d) => Ok(d),
             Err(e) => {
                 let old = node.chardev.lock().take();
@@ -849,27 +869,10 @@ pub mod ko {
         intfs: Vec<DeviceRef>,
     }
 
-    /// # Safety
-    /// Invoked by driver core when `"usb"` generic driver binds a `usb_device`.
-    unsafe extern "C" fn generic_probe(
-        _ctx: *mut c_void,
-        dev: *const HkDevice,
-        bound_out: *mut *mut c_void,
-    ) -> i32 {
-        match generic_probe_inner(dev) {
-            Ok(b) => {
-                // SAFETY: `bound_out` is writable.
-                unsafe { *bound_out = Box::into_raw(b).cast::<c_void>() };
-                0
-            }
-            Err(e) => e,
-        }
-    }
-
     #[inline(never)]
     fn create_one_intf(
         g: &UsbCoreGlobals,
-        dev: *const HkDevice,
+        dev: &DeviceRef,
         n: &Arc<UsbDevNode>,
         f: &UsbInterface,
     ) -> Option<(u8, DeviceRef)> {
@@ -885,23 +888,13 @@ pub mod ko {
                 return None;
             }
         };
-        let data_ptr = match try_box(UsbBusData::Interface(inode)) {
-            Ok(b) => Box::into_raw(b).cast::<c_void>(),
-            Err(e) => {
-                hk_mod::printkln!("usb {}: interface box failed: {e}", name);
-                return None;
-            }
-        };
-        let mut iargs = device_args_named(&name);
-        iargs.parent = dev;
-        iargs.bus = g.bus.as_ptr();
-        iargs.devtype = b"usb_interface".as_ptr();
-        iargs.devtype_len = b"usb_interface".len();
-        iargs.data = data_ptr;
-        iargs.drop_data = Some(drop_usb_bus_data);
-        iargs.attrs = Some(usb_intf_attrs_cb);
-        // SAFETY: all pointers in `iargs` are valid.
-        match unsafe { device_create_raw(iargs) } {
+        let res = DeviceBuilder::new(&name)
+            .parent(dev)
+            .bus(&g.bus)
+            .devtype("usb_interface")
+            .data(UsbBusData::Interface(inode))
+            .and_then(|b| b.create_with_attrs(usb_intf_attrs));
+        match res {
             Ok(i) => Some((ifno, i)),
             Err(e) => {
                 hk_mod::printkln!("usb {}: interface add failed: {e}", name);
@@ -911,13 +904,13 @@ pub mod ko {
     }
 
     #[inline(never)]
-    fn generic_probe_inner(dev: *const HkDevice) -> ModResult<Box<UsbGeneric>> {
+    fn generic_probe(dev: &DeviceRef) -> ModResult<UsbGeneric> {
         let g = globals().ok_or(ENODEV)?;
-        let n = usb_devnode_of_raw(dev).ok_or(ENODEV)?;
-        let mut bound = try_box(UsbGeneric {
+        let n = usb_devnode_of(dev).ok_or(ENODEV)?;
+        let mut bound = UsbGeneric {
             node: n.clone(),
             intfs: Vec::new(),
-        })?;
+        };
         if n.dev.config.value != 0 {
             for f in cur_altsettings(&n.dev.interfaces) {
                 if let Some((ifno, i)) = create_one_intf(g, dev, &n, f) {
@@ -929,54 +922,30 @@ pub mod ko {
         Ok(bound)
     }
 
-    /// # Safety
-    /// Invoked on unbind of `"usb"` generic driver.
-    unsafe extern "C" fn generic_remove(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` is a live `UsbGeneric`.
-            let b = unsafe { &*bound.cast::<UsbGeneric>() };
-            b.node.intfs.lock().clear();
-            for f in b.intfs.iter().rev() {
-                f.del();
-            }
-        }
-    }
-
-    /// # Safety
-    /// Invoked once on `UsbGeneric` drop.
-    unsafe extern "C" fn generic_drop_bound(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` came from `Box::into_raw`.
-            unsafe { drop(Box::from_raw(bound.cast::<UsbGeneric>())) };
+    fn generic_remove(b: &UsbGeneric) {
+        b.node.intfs.lock().clear();
+        for f in b.intfs.iter().rev() {
+            f.del();
         }
     }
 
     fn register_internal_driver(
-        bus: *const HkBus,
+        bus: &Bus,
         name: &str,
         is_device_driver: bool,
         ids: &[UsbDeviceId],
-        inner: HkDriverOps,
+        kind: UsbDriverKind,
     ) -> ModResult<Driver> {
         let mut id_vec = Vec::new();
         id_vec.try_reserve_exact(ids.len()).map_err(|_| ENOMEM)?;
         id_vec.extend_from_slice(ids);
-        let ctx_box = try_box(UsbDrvCtx {
+        let bridge = UsbDriverBridge {
             drv_name: String::from(name),
             is_device_driver,
             ids: id_vec,
-            inner,
-        })?;
-        let wrapped = HkDriverOps {
-            ctx: Box::into_raw(ctx_box).cast::<c_void>(),
-            probe: usb_drv_probe,
-            remove: inner.remove,
-            shutdown: inner.shutdown,
-            drop_bound: inner.drop_bound,
-            drop_ctx: Some(usb_drv_drop_ctx),
+            kind,
         };
-        // SAFETY: `bus` is live; `wrapped.ctx` is owned by `Driver`.
-        unsafe { Driver::register_raw(name, bus, None, wrapped) }
+        Driver::register(name, bus, None, bridge)
     }
 
     // ========================================================================
@@ -1248,11 +1217,11 @@ pub mod ko {
         mod_name_len: usize,
         ids: *const UsbDeviceId,
         id_count: usize,
-        ops: *const HkDriverOps,
-    ) -> *mut HkDriver {
-        let drop_inner = |o: &HkDriverOps| {
+        ops: *const HkUsbDriverOps,
+    ) -> *mut HkUsbDrv {
+        let drop_inner = |o: &HkUsbDriverOps| {
             if let Some(f) = o.drop_ctx {
-                // SAFETY: registration failed before passing to `hk_driver_register`.
+                // SAFETY: registration failed before transferring ownership to `UsbDriverBridge`.
                 unsafe { f(o.ctx) };
             }
         };
@@ -1276,14 +1245,18 @@ pub mod ko {
             drop_inner(&inner);
             return core::ptr::null_mut();
         };
-        if !mod_name.is_null() && mod_name_len > 0 {
+        let m_str = if !mod_name.is_null() && mod_name_len > 0 {
             // SAFETY: caller contract.
-            let mslice = unsafe { core::slice::from_raw_parts(mod_name, mod_name_len) };
-            if core::str::from_utf8(mslice).is_err() {
+            let Ok(ms) = core::str::from_utf8(unsafe {
+                core::slice::from_raw_parts(mod_name, mod_name_len)
+            }) else {
                 drop_inner(&inner);
                 return core::ptr::null_mut();
-            }
-        }
+            };
+            Some(ms)
+        } else {
+            None
+        };
         let mut id_vec = Vec::new();
         if id_vec.try_reserve_exact(id_count).is_err() {
             drop_inner(&inner);
@@ -1293,34 +1266,18 @@ pub mod ko {
             // SAFETY: caller contract.
             id_vec.extend_from_slice(unsafe { core::slice::from_raw_parts(ids, id_count) });
         }
-        let Ok(ctx_box) = try_box(UsbDrvCtx {
+        let bridge = UsbDriverBridge {
             drv_name: String::from(n_str),
             is_device_driver: false,
             ids: id_vec,
-            inner,
-        }) else {
-            drop_inner(&inner);
+            kind: UsbDriverKind::External(inner),
+        };
+        let Ok(drv) = Driver::register(n_str, &g.bus, m_str, bridge) else {
             return core::ptr::null_mut();
         };
-        let wrapped = HkDriverOps {
-            ctx: Box::into_raw(ctx_box).cast::<c_void>(),
-            probe: usb_drv_probe,
-            remove: inner.remove,
-            shutdown: inner.shutdown,
-            drop_bound: inner.drop_bound,
-            drop_ctx: Some(usb_drv_drop_ctx),
-        };
-        // SAFETY: `name`/`mod_name` verified UTF-8, `g.bus` non-null; `hk_driver_register`
-        // unconditionally takes ownership of `wrapped.ctx`.
-        unsafe {
-            hk_driver_register(
-                name,
-                name_len,
-                g.bus.as_ptr(),
-                mod_name,
-                mod_name_len,
-                &raw const wrapped,
-            )
+        match try_box(drv) {
+            Ok(b) => Box::into_raw(b).cast::<HkUsbDrv>(),
+            Err(_) => core::ptr::null_mut(),
         }
     }
     hk_mod::export_symbol!(hk_usb_driver_register);
@@ -1330,10 +1287,10 @@ pub mod ko {
     /// # Safety
     /// `drv` must be null or a pointer returned by `hk_usb_driver_register`.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn hk_usb_driver_unregister(drv: *mut HkDriver) {
+    pub unsafe extern "C" fn hk_usb_driver_unregister(drv: *mut HkUsbDrv) {
         if !drv.is_null() {
-            // SAFETY: caller contract.
-            unsafe { hk_driver_unregister(drv) };
+            // SAFETY: `drv` came from `Box::into_raw(Driver)` above.
+            unsafe { drop(Box::from_raw(drv.cast::<Driver>())) };
         }
     }
     hk_mod::export_symbol!(hk_usb_driver_unregister);
@@ -1789,88 +1746,66 @@ pub mod ko {
     // Module lifecycle (`mod_init` / `mod_exit`)
     // ========================================================================
 
-    extern "C" fn usbcore_init() -> i32 {
-        let init = || -> ModResult<Box<UsbCoreGlobals>> {
-            let owner = ModuleOwner::capture();
-            let bh_wq = Workqueue::try_new("usb_bh", HK_WQ_HIGHPRI)?;
-            let hub_wq = Workqueue::try_new("usb_hub_wq", 0)?;
-            let bus_ida = try_arc(Ida::try_new()?)?;
-            let dynids = SleepMutex::try_new(Vec::new(), 2)?;
-            let usbfs_claims = SleepMutex::try_new(BTreeMap::new(), 2)?;
-            let kill_urb_wq = WaitQueue::try_new()?;
-            let pending_hub_scans = SleepMutex::try_new(None, 2)?;
+    struct UsbCoreMod {
+        state: Option<Box<UsbCoreGlobals>>,
+    }
 
-            let bus_ops = HkBusOps {
-                ctx: core::ptr::null_mut(),
-                matches: usb_bus_match,
-                uevent: Some(usb_bus_uevent),
-                drv_attrs: Some(usb_bus_drv_attrs),
-                drop_ctx: None,
-            };
-            // SAFETY: callbacks live until `usbcore_exit`.
-            let bus = unsafe { Bus::register_raw("usb", bus_ops) }?;
-            let bus_ptr = bus.as_ptr();
-
-            let gen_ops = HkDriverOps {
-                ctx: core::ptr::null_mut(),
-                probe: generic_probe,
-                remove: Some(generic_remove),
-                shutdown: None,
-                drop_bound: Some(generic_drop_bound),
-                drop_ctx: None,
-            };
-            let generic_driver = register_internal_driver(bus_ptr, "usb", true, &[], gen_ops)?;
-            let hub_driver =
-                register_internal_driver(bus_ptr, "hub", false, &HUB_IDS, hub_driver_ops())?;
-            let usbfs_driver =
-                register_internal_driver(bus_ptr, "usbfs", false, &[], usbfs_driver_ops())?;
-
-            try_box(UsbCoreGlobals {
-                usbfs_driver,
-                hub_driver,
-                generic_driver,
-                hub_wq,
-                bh_wq,
-                bus,
-                bus_ida,
-                dynids,
-                usbfs_claims,
-                kill_urb_wq,
-                pending_hub_scans,
-                owner,
-            })
-        };
-        match init() {
-            Ok(g) => {
-                GLOBALS.store(Box::into_raw(g), Ordering::Release);
-                hk_mod::printkln!("usbcore: USB core subsystem initialized");
-                0
-            }
-            Err(e) => e,
+    impl Drop for UsbCoreMod {
+        fn drop(&mut self) {
+            // Keep `GLOBALS` published while `UsbCoreGlobals` drops its fields in
+            // declaration order (drivers -> workqueues -> bus -> support state) so
+            // teardown hooks (`UsbDriverBridge::drop`, `usbfs_remove`) see live
+            // `dynids` and `usbfs_claims`, then clear `GLOBALS`.
+            drop(self.state.take());
+            GLOBALS.store(core::ptr::null_mut(), Ordering::Release);
+            hk_mod::printkln!("usbcore: unloaded");
         }
     }
 
-    extern "C" fn usbcore_exit() {
-        let p = GLOBALS.load(Ordering::Acquire);
-        if !p.is_null() {
-            // SAFETY: exclusive teardown in `mod_exit`; all dependent modules
-            // (`xhci_hcd`, `usb_storage`, `ftdi_sio`) and open usbfs fds are gone.
-            // Keep `GLOBALS` published while `UsbCoreGlobals` drops its fields in
-            // declaration order (drivers -> workqueues -> bus -> support state) so
-            // teardown hooks (`usb_drv_drop_ctx`, `usbfs_remove`) see live `dynids`
-            // and `usbfs_claims`, then clear `GLOBALS`.
-            unsafe { drop(Box::from_raw(p)) };
-            GLOBALS.store(core::ptr::null_mut(), Ordering::Release);
-        }
-        hk_mod::printkln!("usbcore: unloaded");
+    fn usbcore_init() -> ModResult<UsbCoreMod> {
+        let owner = ModuleOwner::capture();
+        let bh_wq = Workqueue::try_new("usb_bh", HK_WQ_HIGHPRI)?;
+        let hub_wq = Workqueue::try_new("usb_hub_wq", 0)?;
+        let bus_ida = try_arc(Ida::try_new()?)?;
+        let dynids = SleepMutex::try_new(Vec::new(), 2)?;
+        let usbfs_claims = SleepMutex::try_new(BTreeMap::new(), 2)?;
+        let kill_urb_wq = WaitQueue::try_new()?;
+        let pending_hub_scans = SleepMutex::try_new(None, 2)?;
+
+        let bus = Bus::register("usb", UsbBus)?;
+
+        let generic_driver =
+            register_internal_driver(&bus, "usb", true, &[], UsbDriverKind::Generic)?;
+        let hub_driver =
+            register_internal_driver(&bus, "hub", false, &HUB_IDS, UsbDriverKind::Hub)?;
+        let usbfs_driver =
+            register_internal_driver(&bus, "usbfs", false, &[], UsbDriverKind::Usbfs)?;
+
+        let g = try_box(UsbCoreGlobals {
+            usbfs_driver,
+            hub_driver,
+            generic_driver,
+            hub_wq,
+            bh_wq,
+            bus,
+            bus_ida,
+            dynids,
+            usbfs_claims,
+            kill_urb_wq,
+            pending_hub_scans,
+            owner,
+        })?;
+        GLOBALS.store(core::ptr::from_ref(&*g).cast_mut(), Ordering::Release);
+        hk_mod::printkln!("usbcore: USB core subsystem initialized");
+        Ok(UsbCoreMod { state: Some(g) })
     }
 
     hk_mod::define_module! {
         name: "usbcore",
         license: "MIT",
         description: "USB core (bus, hub driver, URBs, usbfs)",
+        state: UsbCoreMod,
         init: usbcore_init,
-        exit: Some(usbcore_exit),
     }
 }
 

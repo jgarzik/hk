@@ -13,21 +13,19 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::vec::Vec;
-use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, Ordering};
 
 use hk_mod::dma::{FRAME_SIZE, alloc_dma_frame, free_dma_frame, phys_to_virt};
-use hk_mod::drv_abi::{HkBio, HkDiskOps, HkQueueLimits, WriteCache};
+use hk_mod::drv_abi::{HkQueueLimits, WriteCache};
 use hk_mod::err::{EINVAL, ENOMEM, ModResult};
 use hk_mod::gendisk::{
-    BioOp, BioRef, DiskRegistration, SECTOR_SHIFT, major, register_blkdev, unregister_blkdev,
+    BioOp, BioRef, DiskConfig, DiskOps, DiskRegistration, SECTOR_SHIFT, major, register_blkdev,
+    unregister_blkdev,
 };
 use hk_mod::sync::{ModuleOwner, SleepMutex};
-use hk_mod::{modparam_u32, printkln, try_box};
+use hk_mod::{modparam_u32, printkln};
 
 const PAGE: u64 = FRAME_SIZE as u64;
 const DEFAULT_RD_NR: u32 = 1;
@@ -140,23 +138,10 @@ impl Drop for BrdDevice {
     }
 }
 
-/// # Safety
-/// Kernel calls with `ctx` from `Box::into_raw(BrdDevice)` and owned `bio`.
-unsafe extern "C" fn brd_submit_bio(ctx: *mut c_void, bio: *mut HkBio) {
-    // SAFETY: `ctx` points to live `BrdDevice` owned by `Disk`.
-    let dev = unsafe { &*ctx.cast::<BrdDevice>() };
-    // SAFETY: kernel transfers ownership of `bio` to `submit_bio`.
-    let bio = unsafe { BioRef::from_raw(bio) };
-    let res = dev.do_bio(&bio);
-    bio.finish(res);
-}
-
-/// # Safety
-/// Kernel calls once when the `Disk` drops its `BlockDriver`.
-unsafe extern "C" fn brd_drop_ctx(ctx: *mut c_void) {
-    if !ctx.is_null() {
-        // SAFETY: `ctx` came from `Box::into_raw` in `brd_init`.
-        unsafe { drop(Box::from_raw(ctx.cast::<BrdDevice>())) };
+impl DiskOps for BrdDevice {
+    fn submit_bio(&self, bio: BioRef) {
+        let res = self.do_bio(&bio);
+        bio.finish(res);
     }
 }
 
@@ -164,25 +149,33 @@ struct BrdModuleState {
     disks: Vec<DiskRegistration>,
 }
 
-static STATE: AtomicPtr<BrdModuleState> = AtomicPtr::new(core::ptr::null_mut());
+impl Drop for BrdModuleState {
+    fn drop(&mut self) {
+        for d in self.disks.drain(..) {
+            let _ = d.del();
+        }
+        unregister_blkdev(major::RAMDISK, "ramdisk");
+        printkln!("brd: module unloaded");
+    }
+}
 
-extern "C" fn brd_init() -> i32 {
+fn brd_init() -> ModResult<BrdModuleState> {
     let rd_nr = modparam_u32("brd", "rd_nr").unwrap_or(DEFAULT_RD_NR);
     if rd_nr == 0 || rd_nr > MAX_RD_NR {
         printkln!("brd: invalid rd_nr={} (1..={})", rd_nr, MAX_RD_NR);
-        return EINVAL;
+        return Err(EINVAL);
     }
     let rd_size_kb = modparam_u32("brd", "rd_size").unwrap_or(DEFAULT_RD_SIZE_KB);
     if rd_size_kb < 4 {
         printkln!("brd: invalid rd_size={} KiB", rd_size_kb);
-        return EINVAL;
+        return Err(EINVAL);
     }
     let bytes = u64::from(rd_size_kb) * 1024;
     let sectors = bytes >> SECTOR_SHIFT;
 
     if let Err(e) = register_blkdev(major::RAMDISK, "ramdisk") {
         printkln!("brd: register_blkdev failed: {}", e);
-        return e;
+        return Err(e);
     }
 
     let owner = ModuleOwner::capture();
@@ -195,7 +188,7 @@ extern "C" fn brd_init() -> i32 {
     let mut disks = Vec::new();
     if disks.try_reserve_exact(rd_nr as usize).is_err() {
         unregister_blkdev(major::RAMDISK, "ramdisk");
-        return ENOMEM;
+        return Err(ENOMEM);
     }
 
     for minor in 0..rd_nr as u16 {
@@ -204,80 +197,39 @@ extern "C" fn brd_init() -> i32 {
             Err(e) => {
                 drop(disks);
                 unregister_blkdev(major::RAMDISK, "ramdisk");
-                return e;
+                return Err(e);
             }
-        };
-        let dev = match try_box(brd) {
-            Ok(b) => b,
-            Err(e) => {
-                drop(disks);
-                unregister_blkdev(major::RAMDISK, "ramdisk");
-                return e;
-            }
-        };
-        let ops = HkDiskOps {
-            ctx: Box::into_raw(dev).cast::<c_void>(),
-            submit_bio: Some(brd_submit_bio),
-            getgeo: None,
-            ioctl: None,
-            drop_ctx: Some(brd_drop_ctx),
-            check_media: None,
         };
         let name = format!("ram{}", minor);
-        // SAFETY: `ops` callbacks match `BrdDevice`; `add_raw` drops `ctx` on failure.
-        match unsafe {
-            DiskRegistration::add_raw(
-                major::RAMDISK,
-                minor,
-                1,
-                &name,
-                sectors,
-                limits,
-                WriteCache::Through,
-                false,
-                None,
-                Some(&owner),
-                None,
-                Some(ops),
-            )
-        } {
+        let cfg = DiskConfig {
+            major: major::RAMDISK,
+            first_minor: minor,
+            minors: 1,
+            name: &name,
+            sectors,
+            limits,
+            cache: WriteCache::Through,
+            read_only: false,
+            parent: None,
+            owner: Some(&owner),
+        };
+        match DiskRegistration::add_bio(&cfg, brd) {
             Ok(d) => disks.push(d),
             Err(e) => {
                 drop(disks);
                 unregister_blkdev(major::RAMDISK, "ramdisk");
-                return e;
+                return Err(e);
             }
         }
     }
 
-    let state = match try_box(BrdModuleState { disks }) {
-        Ok(b) => b,
-        Err(e) => {
-            unregister_blkdev(major::RAMDISK, "ramdisk");
-            return e;
-        }
-    };
-    STATE.store(Box::into_raw(state), Ordering::Release);
     printkln!(
         "brd: module loaded ({} disk{}, {} KiB each)",
         rd_nr,
         if rd_nr == 1 { "" } else { "s" },
         rd_size_kb
     );
-    0
-}
-
-extern "C" fn brd_exit() {
-    let ptr = STATE.swap(core::ptr::null_mut(), Ordering::AcqRel);
-    if !ptr.is_null() {
-        // SAFETY: `ptr` came from `Box::into_raw` in `brd_init`.
-        let st = unsafe { Box::from_raw(ptr) };
-        for d in st.disks {
-            let _ = d.del();
-        }
-    }
-    unregister_blkdev(major::RAMDISK, "ramdisk");
-    printkln!("brd: module unloaded");
+    Ok(BrdModuleState { disks })
 }
 
 #[cfg(not(test))]
@@ -286,6 +238,6 @@ hk_mod::define_module! {
     license: "MIT",
     description: "RAM backed block device driver",
     alias: "block-major-1-*",
+    state: BrdModuleState,
     init: brd_init,
-    exit: Some(brd_exit),
 }

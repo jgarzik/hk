@@ -20,10 +20,9 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use hk_mod::dev::{
-    Bus, DeviceRef, Driver, SysBuf, UeventEnv, dev_create_file_show, device_args_named,
-    device_create_raw, device_name_raw, driver_ctx_raw,
+    Bus, BusOps, DeviceBuilder, DeviceRef, Driver, DriverOps, DriverRef, SysBuf, UeventEnv,
 };
-use hk_mod::drv_abi::{HkBusOps, HkDevice, HkDriver, HkDriverOps, HkUeventEnv, hk_device_data};
+use hk_mod::drv_abi::HkDevice;
 use hk_mod::err::{EINVAL, ENODEV, ENOMEM, ModResult};
 use hk_mod::sync::{Ida, SleepMutex, SpinLock};
 use hk_mod::{printkln, try_arc, try_box};
@@ -194,239 +193,138 @@ impl Drop for VirtioBound {
     }
 }
 
-/// # Safety
-/// Kernel device core invokes `virtio_match` with live `dev` and `drv`.
-unsafe extern "C" fn virtio_match(
-    _ctx: *mut c_void,
-    dev: *const HkDevice,
-    drv: *const HkDriver,
-) -> bool {
-    // SAFETY: `dev` is a virtio bus device whose `data` is `Arc<VirtioDevCore>`.
-    let dptr = unsafe { hk_device_data(dev) };
-    // SAFETY: `drv` is a virtio driver whose `ctx` is `Box<VirtioDriverCtx>`.
-    let cptr = unsafe { driver_ctx_raw(drv) };
-    if dptr.is_null() || cptr.is_null() {
-        return false;
+struct VirtioBus;
+
+impl BusOps for VirtioBus {
+    fn matches(&self, dev: &DeviceRef, drv: &DriverRef) -> bool {
+        // SAFETY: every device on `"virtio"` bus stores `Arc<VirtioDevCore>` as `data`.
+        let Some(v) = (unsafe { dev.data_ref::<VirtioDevCore>() }) else {
+            return false;
+        };
+        // SAFETY: every driver on `"virtio"` bus is registered with `VirtioDriverCtx`.
+        let Some(dctx) = (unsafe { drv.ctx_ref::<VirtioDriverCtx>() }) else {
+            return false;
+        };
+        dctx.ids.iter().any(|id| {
+            id.device == v.id && (id.vendor == VIRTIO_DEV_ANY_ID || id.vendor == v.vendor)
+        })
     }
-    // SAFETY: `dptr` points to live `VirtioDevCore` owned by `Device.data`.
-    let v = unsafe { &*dptr.cast::<VirtioDevCore>() };
-    // SAFETY: `cptr` points to live `VirtioDriverCtx` owned by `Driver`.
-    let dctx = unsafe { &*cptr.cast::<VirtioDriverCtx>() };
-    dctx.ids
-        .iter()
-        .any(|id| id.device == v.id && (id.vendor == VIRTIO_DEV_ANY_ID || id.vendor == v.vendor))
+
+    fn uevent(&self, dev: &DeviceRef, env: &mut UeventEnv) {
+        // SAFETY: every device on `"virtio"` bus stores `Arc<VirtioDevCore>` as `data`.
+        let Some(v) = (unsafe { dev.data_ref::<VirtioDevCore>() }) else {
+            return;
+        };
+        env.add(&format!("MODALIAS={}", v.modalias()));
+    }
 }
 
-/// # Safety
-/// Kernel device core invokes `virtio_uevent` with live `dev` and `env`.
-unsafe extern "C" fn virtio_uevent(_ctx: *mut c_void, dev: *const HkDevice, env: *mut HkUeventEnv) {
-    // SAFETY: `dev` is a virtio bus device.
-    let dptr = unsafe { hk_device_data(dev) };
-    if dptr.is_null() {
-        return;
-    }
-    // SAFETY: `dptr` points to live `VirtioDevCore`.
-    let v = unsafe { &*dptr.cast::<VirtioDevCore>() };
-    // SAFETY: `env` is valid for this callback.
-    let mut e = unsafe { UeventEnv::from_raw(env) };
-    e.add(&format!("MODALIAS={}", v.modalias()));
-}
-
-/// # Safety
-/// Kernel calls `virtio_attrs` during `device_create` with live `dev`.
-unsafe extern "C" fn virtio_attrs(_ctx: *mut c_void, dev: *const HkDevice) -> i32 {
-    // SAFETY: `dev` has `Arc<VirtioDevCore>` in `data`.
-    let dptr = unsafe { hk_device_data(dev) };
-    if dptr.is_null() {
-        return ENODEV;
-    }
-    // SAFETY: borrow `Arc<VirtioDevCore>` without altering refcount, then clone.
-    let v_borrow =
-        core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(dptr.cast::<VirtioDevCore>()) });
-    let v = Arc::clone(&v_borrow);
-
+fn virtio_attrs(dev: &DeviceRef, v: Arc<VirtioDevCore>) -> ModResult<()> {
     let text: [(&str, String); 3] = [
         ("device", format!("0x{:04x}\n", v.id)),
         ("vendor", format!("0x{:04x}\n", v.vendor)),
         ("modalias", format!("{}\n", v.modalias())),
     ];
     for (name, s) in text {
-        // SAFETY: `dev` is live during `attrs`.
-        if let Err(e) = unsafe {
-            dev_create_file_show(dev, name, 0o444, move |o: &mut SysBuf| {
-                o.bytes(s.as_bytes());
-            })
-        } {
-            return e;
-        }
+        dev.create_file_show(name, 0o444, move |o: &mut SysBuf| {
+            o.bytes(s.as_bytes());
+        })?;
     }
     let st = Arc::clone(&v);
-    // SAFETY: `dev` is live during `attrs`.
-    if let Err(e) = unsafe {
-        dev_create_file_show(dev, "status", 0o444, move |o: &mut SysBuf| {
-            let mut tmp = String::new();
-            let _ = writeln!(tmp, "0x{:08x}", st.status());
-            o.bytes(tmp.as_bytes());
-        })
-    } {
-        return e;
-    }
-    // SAFETY: `dev` is live during `attrs`.
-    if let Err(e) = unsafe {
-        dev_create_file_show(dev, "features", 0o444, move |o: &mut SysBuf| {
-            let f = v.features.load(Ordering::Acquire);
-            let mut line = [b'0'; 129];
-            for (i, slot) in line.iter_mut().take(64).enumerate() {
-                if f & (1u64 << i) != 0 {
-                    *slot = b'1';
-                }
+    dev.create_file_show("status", 0o444, move |o: &mut SysBuf| {
+        let mut tmp = String::new();
+        let _ = writeln!(tmp, "0x{:08x}", st.status());
+        o.bytes(tmp.as_bytes());
+    })?;
+    dev.create_file_show("features", 0o444, move |o: &mut SysBuf| {
+        let f = v.features.load(Ordering::Acquire);
+        let mut line = [b'0'; 129];
+        for (i, slot) in line.iter_mut().take(64).enumerate() {
+            if f & (1u64 << i) != 0 {
+                *slot = b'1';
             }
-            line[128] = b'\n';
-            o.bytes(&line);
-        })
-    } {
-        return e;
-    }
-    0
-}
-
-/// # Safety
-/// Kernel calls when `Device.data` drops.
-unsafe extern "C" fn drop_vdev_data(data: *mut c_void) {
-    if !data.is_null() {
-        // SAFETY: `data` came from `Arc::into_raw` in `hk_virtio_register_device`.
-        unsafe { drop(Arc::from_raw(data.cast::<VirtioDevCore>())) };
-    }
-}
-
-/// # Safety
-/// Kernel driver core calls `virtio_drv_probe` with `ctx` = `VirtioDriverCtx`.
-unsafe extern "C" fn virtio_drv_probe(
-    ctx: *mut c_void,
-    dev: *const HkDevice,
-    bound_out: *mut *mut c_void,
-) -> i32 {
-    if ctx.is_null() || dev.is_null() || bound_out.is_null() {
-        return EINVAL;
-    }
-    // SAFETY: `ctx` points to live `VirtioDriverCtx`.
-    let dctx = unsafe { &*ctx.cast::<VirtioDriverCtx>() };
-    // SAFETY: `dev` has `Arc<VirtioDevCore>` in `data`.
-    let dptr = unsafe { hk_device_data(dev) };
-    if dptr.is_null() {
-        return ENODEV;
-    }
-    // SAFETY: borrow and clone `Arc<VirtioDevCore>`.
-    let v_borrow =
-        core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(dptr.cast::<VirtioDevCore>()) });
-    let vdev = Arc::clone(&v_borrow);
-
-    let slot = match try_box(core::mem::MaybeUninit::<VirtioBound>::uninit()) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-
-    // Virtio 1.2 §3.1.1: if a prior failed probe left FAILED/FEATURES_OK set,
-    // reset back to clean ACKNOWLEDGE before setting DRIVER and negotiating.
-    if vdev.status() != status::ACKNOWLEDGE {
-        let rc = vdev.reset();
-        if rc != 0 {
-            return rc;
         }
-        vdev.add_status(status::ACKNOWLEDGE);
-    }
-    vdev.add_status(status::DRIVER);
-    if let Err(e) = vdev.negotiate_features(dctx.ops.features) {
-        vdev.add_status(status::FAILED);
-        return e;
-    }
-    // SAFETY: `dev` is live.
-    let dname = unsafe { device_name_raw(dev) };
-    printkln!(
-        "virtio: {} ({}) device {} features {:#x}",
-        dname,
-        vdev.bus_id(),
-        vdev.id,
-        vdev.features.load(Ordering::Acquire),
-    );
-    let mut inner: *mut c_void = core::ptr::null_mut();
-    // SAFETY: `dctx.ops.probe` contract.
-    let rc = unsafe {
-        (dctx.ops.probe)(
-            dctx.ops.ctx,
-            dev,
-            Arc::as_ptr(&vdev).cast::<HkVirtioDev>(),
-            &raw mut inner,
-        )
-    };
-    if rc != 0 {
-        vdev.add_status(status::FAILED);
-        return rc;
-    }
-    let bound = Box::write(
-        slot,
-        VirtioBound {
-            inner,
-            ops: dctx.ops,
-            vdev,
-        },
-    );
-    // SAFETY: `bound_out` is valid writable pointer.
-    unsafe { *bound_out = Box::into_raw(bound).cast::<c_void>() };
-    0
+        line[128] = b'\n';
+        o.bytes(&line);
+    })?;
+    Ok(())
 }
 
-/// # Safety
-/// `bound` came from `virtio_drv_probe`.
-unsafe extern "C" fn virtio_drv_remove(bound: *mut c_void) {
-    if bound.is_null() {
-        return;
-    }
-    // SAFETY: `bound` points to live `VirtioBound`.
-    let b = unsafe { &*bound.cast::<VirtioBound>() };
-    if let Some(f) = b.ops.remove {
-        // SAFETY: driver remove callback.
-        unsafe { f(b.inner) };
-    }
-    if b.vdev.status() != 0 {
+impl DriverOps for VirtioDriverCtx {
+    type Bound = VirtioBound;
+
+    fn probe(&self, dev: &DeviceRef) -> ModResult<VirtioBound> {
+        let dptr = dev.data_ptr();
+        if dptr.is_null() {
+            return Err(ENODEV);
+        }
+        // SAFETY: every device on `"virtio"` bus stores `Arc<VirtioDevCore>` via `data_arc`.
+        let v_borrow =
+            core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(dptr.cast::<VirtioDevCore>()) });
+        let vdev = Arc::clone(&v_borrow);
+
+        // Virtio 1.2 §3.1.1: if a prior failed probe left FAILED/FEATURES_OK set,
+        // reset back to clean ACKNOWLEDGE before setting DRIVER and negotiating.
+        if vdev.status() != status::ACKNOWLEDGE {
+            let rc = vdev.reset();
+            if rc != 0 {
+                return Err(rc);
+            }
+            vdev.add_status(status::ACKNOWLEDGE);
+        }
+        vdev.add_status(status::DRIVER);
+        if let Err(e) = vdev.negotiate_features(self.ops.features) {
+            vdev.add_status(status::FAILED);
+            return Err(e);
+        }
         printkln!(
-            "virtio: {}: driver left the device unreset",
-            b.vdev.bus_id()
+            "virtio: {} ({}) device {} features {:#x}",
+            dev.name(),
+            vdev.bus_id(),
+            vdev.id,
+            vdev.features.load(Ordering::Acquire),
         );
-        let _ = b.vdev.reset();
+        let mut inner: *mut c_void = core::ptr::null_mut();
+        // SAFETY: `self.ops.probe` contract.
+        let rc = unsafe {
+            (self.ops.probe)(
+                self.ops.ctx,
+                dev.as_ptr(),
+                Arc::as_ptr(&vdev).cast::<HkVirtioDev>(),
+                &raw mut inner,
+            )
+        };
+        if rc != 0 {
+            vdev.add_status(status::FAILED);
+            return Err(rc);
+        }
+        Ok(VirtioBound {
+            inner,
+            ops: self.ops,
+            vdev,
+        })
     }
-    b.vdev.add_status(status::ACKNOWLEDGE);
-}
 
-/// # Safety
-/// `bound` came from `virtio_drv_probe`.
-unsafe extern "C" fn virtio_drv_shutdown(bound: *mut c_void) {
-    if bound.is_null() {
-        return;
+    fn remove(&self, b: &VirtioBound) {
+        if let Some(f) = b.ops.remove {
+            // SAFETY: driver remove callback.
+            unsafe { f(b.inner) };
+        }
+        if b.vdev.status() != 0 {
+            printkln!(
+                "virtio: {}: driver left the device unreset",
+                b.vdev.bus_id()
+            );
+            let _ = b.vdev.reset();
+        }
+        b.vdev.add_status(status::ACKNOWLEDGE);
     }
-    // SAFETY: `bound` points to live `VirtioBound`.
-    let b = unsafe { &*bound.cast::<VirtioBound>() };
-    if let Some(f) = b.ops.shutdown {
-        // SAFETY: driver shutdown callback.
-        unsafe { f(b.inner) };
-    }
-}
 
-/// # Safety
-/// `bound` came from `Box::into_raw(VirtioBound)` in `virtio_drv_probe`.
-unsafe extern "C" fn virtio_drv_drop_bound(bound: *mut c_void) {
-    if !bound.is_null() {
-        // SAFETY: transfers ownership back to drop `VirtioBound`.
-        unsafe { drop(Box::from_raw(bound.cast::<VirtioBound>())) };
-    }
-}
-
-/// # Safety
-/// `ctx` came from `Box::into_raw(VirtioDriverCtx)` in `hk_virtio_register_driver`.
-unsafe extern "C" fn virtio_drv_drop_ctx(ctx: *mut c_void) {
-    if !ctx.is_null() {
-        // SAFETY: transfers ownership back to drop `VirtioDriverCtx`.
-        unsafe { drop(Box::from_raw(ctx.cast::<VirtioDriverCtx>())) };
+    fn shutdown(&self, b: &VirtioBound) {
+        if let Some(f) = b.ops.shutdown {
+            // SAFETY: driver shutdown callback.
+            unsafe { f(b.inner) };
+        }
     }
 }
 
@@ -502,14 +400,16 @@ pub unsafe extern "C" fn hk_virtio_register_device(
         }
     };
     let name = format!("virtio{}", index);
-    let mut args = device_args_named(&name);
-    args.parent = parent;
-    args.bus = g.bus.as_ptr();
-    args.data = Arc::into_raw(Arc::clone(&vdev)).cast_mut().cast::<c_void>();
-    args.drop_data = Some(drop_vdev_data);
-    args.attrs = Some(virtio_attrs);
-    // SAFETY: `args` fields are valid; `device_create_raw` invokes `drop_data` on failure.
-    let kdev = match unsafe { device_create_raw(args) } {
+    // SAFETY: `parent` is null or a live `*const HkDevice` per caller contract.
+    let parent_ref = unsafe { DeviceRef::from_borrowed_raw(parent) };
+    let mut builder = DeviceBuilder::new(&name)
+        .bus(&g.bus)
+        .data_arc(Arc::clone(&vdev));
+    if let Some(ref p) = parent_ref {
+        builder = builder.parent(p);
+    }
+    let vdev_attrs = Arc::clone(&vdev);
+    let kdev = match builder.create_with_attrs(|dev| virtio_attrs(dev, Arc::clone(&vdev_attrs))) {
         Ok(d) => d,
         Err(e) => {
             g.ida.free(index);
@@ -614,26 +514,11 @@ pub unsafe extern "C" fn hk_virtio_register_driver(
         // SAFETY: caller contract.
         id_vec.extend_from_slice(unsafe { core::slice::from_raw_parts(ids, id_count) });
     }
-    let dctx = match try_box(VirtioDriverCtx {
+    let dctx = VirtioDriverCtx {
         ids: id_vec,
         ops: ops_val,
-    }) {
-        Ok(b) => b,
-        Err(e) => {
-            set_err(err_out, e);
-            return core::ptr::null_mut();
-        }
     };
-    let drv_ops = HkDriverOps {
-        ctx: Box::into_raw(dctx).cast::<c_void>(),
-        probe: virtio_drv_probe,
-        remove: Some(virtio_drv_remove),
-        shutdown: Some(virtio_drv_shutdown),
-        drop_bound: Some(virtio_drv_drop_bound),
-        drop_ctx: Some(virtio_drv_drop_ctx),
-    };
-    // SAFETY: `drv_ops` callbacks match `VirtioDriverCtx` / `VirtioBound`.
-    let drv = match unsafe { Driver::register_raw(name_str, g.bus.as_ptr(), mod_str, drv_ops) } {
+    let drv = match Driver::register(name_str, &g.bus, mod_str, dctx) {
         Ok(d) => d,
         Err(e) => {
             set_err(err_out, e);
@@ -1041,37 +926,22 @@ mod ksym {
     hk_mod::export_symbol!(hk_virtio_dev_irqs);
 }
 
-extern "C" fn virtio_init() -> i32 {
-    let ida = match Ida::try_new() {
-        Ok(i) => i,
-        Err(e) => return e,
-    };
-    let ops = HkBusOps {
-        ctx: core::ptr::null_mut(),
-        matches: virtio_match,
-        uevent: Some(virtio_uevent),
-        drv_attrs: None,
-        drop_ctx: None,
-    };
-    // SAFETY: `ops` callbacks match `VirtioDevCore` / `VirtioDriverCtx`.
-    let bus = match unsafe { Bus::register_raw("virtio", ops) } {
-        Ok(b) => b,
-        Err(e) => return e,
-    };
-    let g = match try_box(VirtioGlobals { bus, ida }) {
-        Ok(b) => b,
-        Err(e) => return e,
-    };
-    GLOBALS.store(Box::into_raw(g), Ordering::Release);
-    0
+struct VirtioMod {
+    _globals: Box<VirtioGlobals>,
 }
 
-extern "C" fn virtio_exit() {
-    let p = GLOBALS.swap(core::ptr::null_mut(), Ordering::AcqRel);
-    if !p.is_null() {
-        // SAFETY: `p` came from `Box::into_raw` in `virtio_init`.
-        unsafe { drop(Box::from_raw(p)) };
+impl Drop for VirtioMod {
+    fn drop(&mut self) {
+        GLOBALS.store(core::ptr::null_mut(), Ordering::Release);
     }
+}
+
+fn virtio_init() -> ModResult<VirtioMod> {
+    let ida = Ida::try_new()?;
+    let bus = Bus::register("virtio", VirtioBus)?;
+    let g = try_box(VirtioGlobals { bus, ida })?;
+    GLOBALS.store(core::ptr::from_ref(&*g).cast_mut(), Ordering::Release);
+    Ok(VirtioMod { _globals: g })
 }
 
 #[cfg(not(test))]
@@ -1079,6 +949,6 @@ hk_mod::define_module! {
     name: "virtio",
     license: "MIT",
     description: "Virtio bus core",
+    state: VirtioMod,
     init: virtio_init,
-    exit: Some(virtio_exit),
 }

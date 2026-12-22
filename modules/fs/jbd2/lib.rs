@@ -471,18 +471,18 @@ mod runtime {
     }
     hk_mod::export_symbol!(jbd2_journal_destroy);
 
-    extern "C" fn jbd2_init() -> i32 {
-        0
-    }
+    struct Jbd2Mod;
 
-    extern "C" fn jbd2_exit() {}
+    fn jbd2_init() -> ModResult<Jbd2Mod> {
+        Ok(Jbd2Mod)
+    }
 
     hk_mod::define_module! {
         name: "jbd2",
         license: "MIT",
         description: "Journaling Block Device v2",
+        state: Jbd2Mod,
         init: jbd2_init,
-        exit: Some(jbd2_exit),
     }
 }
 

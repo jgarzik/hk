@@ -1,27 +1,25 @@
 //! SCSI hosts and the C ABI of their transports (Linux `drivers/scsi/hosts.c`)
 
-use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use hk_mod::dev::{DeviceRef, device_args_named, device_create_raw};
+use hk_mod::dev::{DeviceBuilder, DeviceRef};
 use hk_mod::drv_abi::HkDevice;
-use hk_mod::err::{EINVAL, ENODEV, ENOMEM, ModResult};
+use hk_mod::err::{EINVAL, ENODEV, ModResult};
 use hk_mod::sync::{ModuleOwner, SleepMutex, SpinLock};
-use hk_mod::{try_arc, try_box};
+use hk_mod::try_arc;
 use hk_scsi_abi::{HkScsiCompletion, HkScsiHost, HkScsiHostOps, ModeSense};
 
-use crate::bus::{ScsiBusData, drop_bus_data};
+use crate::bus::ScsiBusData;
 use crate::cmd::ScsiCmd;
 use crate::device::{ScsiDevice, ScsiTarget, teardown_sdev};
 use crate::scan::scsi_scan_host_selected;
 use crate::state::{ScsiHostState, host_state_legal};
-use crate::sysfs::shost_attrs_cb;
+use crate::sysfs::shost_attrs;
 use crate::{Index, SCAN_WILD_CARD, globals};
 
 pub(crate) struct HostTransport {
@@ -270,37 +268,36 @@ pub unsafe extern "C" fn hk_scsi_host_add(host: *mut HkScsiHost, parent: *const 
     let shost = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(host.cast::<ScsiHostDev>()) });
     let name = format!("host{}", shost.host_no());
 
-    let Ok(hdata) = try_box(ScsiBusData::Host(Arc::clone(&shost))) else {
-        return ENOMEM;
+    // SAFETY: `parent` is null or a live `*const HkDevice` per caller contract.
+    let parent_ref = unsafe { DeviceRef::from_borrowed_raw(parent) };
+    let mut builder = DeviceBuilder::new(&name).bus(&g.bus).devtype("scsi_host");
+    if let Some(ref p) = parent_ref {
+        builder = builder.parent(p);
+    }
+    let builder = match builder.data(ScsiBusData::Host(Arc::clone(&shost))) {
+        Ok(b) => b,
+        Err(e) => return e,
     };
-    let mut args = device_args_named(&name);
-    args.parent = parent;
-    args.bus = g.bus.as_ptr();
-    args.devtype = b"scsi_host".as_ptr();
-    args.devtype_len = b"scsi_host".len();
-    args.data = Box::into_raw(hdata).cast::<c_void>();
-    args.drop_data = Some(drop_bus_data);
-    // SAFETY: all pointers in `args` are valid.
-    let gendev = match unsafe { device_create_raw(args) } {
+    let gendev = match builder.create() {
         Ok(d) => d,
         Err(e) => return e,
     };
     *shost.shost_gendev.lock() = Some(gendev.clone());
 
-    let Ok(cdata) = try_box(ScsiBusData::Host(Arc::clone(&shost))) else {
-        let old = shost.shost_gendev.lock().take();
-        drop(old);
-        gendev.del();
-        return ENOMEM;
+    let cbuilder = match DeviceBuilder::new(&name)
+        .parent(&gendev)
+        .class(&g.host_class)
+        .data(ScsiBusData::Host(Arc::clone(&shost)))
+    {
+        Ok(b) => b,
+        Err(e) => {
+            let old = shost.shost_gendev.lock().take();
+            drop(old);
+            gendev.del();
+            return e;
+        }
     };
-    let mut cargs = device_args_named(&name);
-    cargs.parent = gendev.as_ptr();
-    cargs.class = g.host_class.as_ptr();
-    cargs.data = Box::into_raw(cdata).cast::<c_void>();
-    cargs.drop_data = Some(drop_bus_data);
-    cargs.attrs = Some(shost_attrs_cb);
-    // SAFETY: all pointers in `cargs` are valid.
-    let cls_dev = match unsafe { device_create_raw(cargs) } {
+    let cls_dev = match cbuilder.create_with_attrs(shost_attrs) {
         Ok(d) => d,
         Err(e) => {
             let old = shost.shost_gendev.lock().take();

@@ -37,20 +37,15 @@ pub fn parse_hub_descriptor(buf: &[u8]) -> Option<HubDesc> {
 
 #[cfg(not(test))]
 pub mod imp {
-    use alloc::boxed::Box;
     use alloc::collections::VecDeque;
     use alloc::format;
     use alloc::string::String;
     use alloc::sync::{Arc, Weak};
     use alloc::vec::Vec;
-    use core::ffi::c_void;
     use core::fmt::Write as _;
     use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-    use hk_mod::dev::{
-        DeviceRef, dev_create_file_show, device_args_named, device_create_raw, device_name_raw,
-    };
-    use hk_mod::drv_abi::{HkDevice, HkDriverOps};
+    use hk_mod::dev::{DeviceBuilder, DeviceRef};
     use hk_mod::err::{EIO, ENODEV, ENOMEM, ModResult};
     use hk_mod::sync::{Completion, SleepMutex, SpinLock, mdelay};
     use hk_mod::work::Work;
@@ -63,7 +58,7 @@ pub mod imp {
     use super::{HubDesc, parse_hub_descriptor};
     use crate::hcd::UsbHcd;
     use crate::ko::{
-        UsbDevNode, UsbDevice, alloc_child_node, globals, usb_disconnect_device, usb_intf_of_raw,
+        UsbDevNode, UsbDevice, alloc_child_node, globals, usb_disconnect_device, usb_intf_of,
         usb_new_device,
     };
     use crate::message::usb_control_msg;
@@ -110,48 +105,19 @@ pub mod imp {
         connected: AtomicU8,
     }
 
-    /// # Safety
-    /// Invoked once when a port `Device` drops.
-    unsafe extern "C" fn drop_port_data(p: *mut c_void) {
-        if !p.is_null() {
-            // SAFETY: `p` came from `Arc::into_raw` in `setup_hub`.
-            unsafe { drop(Arc::from_raw(p.cast::<UsbPortData>())) };
-        }
-    }
-
-    /// # Safety
-    /// Invoked by `hk_device_create` for `DEVTYPE=usb_port`.
-    unsafe extern "C" fn port_attrs_cb(_ctx: *mut c_void, dev: *const HkDevice) -> i32 {
-        let create = || -> ModResult<()> {
-            // SAFETY: `dev` is live and carries `Arc<UsbPortData>` in `data`.
-            let p = unsafe { hk_mod::drv_abi::hk_device_data(dev) };
-            if p.is_null() {
-                return Err(ENODEV);
-            }
-            // SAFETY: borrow `Arc<UsbPortData>` and clone it for the attribute closure.
-            let data =
-                core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(p.cast::<UsbPortData>()) });
-            let d = Arc::clone(&data);
-            // SAFETY: `dev` is live during `attrs` callback.
-            unsafe {
-                dev_create_file_show(dev, "state", 0o444, move |o| {
-                    let s = if d.connected.load(Ordering::Acquire) != 0 {
-                        "configured"
-                    } else {
-                        "not attached"
-                    };
-                    let _ = writeln!(o, "{s}");
-                })?;
-                dev_create_file_show(dev, "disable", 0o444, |o| {
-                    let _ = writeln!(o, "0");
-                })?;
-            }
-            Ok(())
-        };
-        match create() {
-            Ok(()) => 0,
-            Err(e) => e,
-        }
+    fn port_attrs(dev: &DeviceRef, d: Arc<UsbPortData>) -> ModResult<()> {
+        dev.create_file_show("state", 0o444, move |o| {
+            let s = if d.connected.load(Ordering::Acquire) != 0 {
+                "configured"
+            } else {
+                "not attached"
+            };
+            let _ = writeln!(o, "{s}");
+        })?;
+        dev.create_file_show("disable", 0o444, |o| {
+            let _ = writeln!(o, "0");
+        })?;
+        Ok(())
     }
 
     struct HubChild {
@@ -648,10 +614,8 @@ pub mod imp {
     }
 
     #[inline(never)]
-    fn setup_hub(intf_dev: *const HkDevice) -> ModResult<HubSetup> {
-        let (hub_node, intf) = usb_intf_of_raw(intf_dev).ok_or(ENODEV)?;
-        // SAFETY: `intf_dev` is live during `probe`.
-        let intf_ref = unsafe { DeviceRef::from_borrowed_raw(intf_dev) }.ok_or(ENODEV)?;
+    fn setup_hub(intf_ref: &DeviceRef) -> ModResult<HubSetup> {
+        let (hub_node, intf) = usb_intf_of(intf_ref).ok_or(ENODEV)?;
         let hub_dev = intf_ref.parent().ok_or(ENODEV)?;
         let hcd = hub_node.dev.bus.clone().ok_or(ENODEV)?;
 
@@ -702,8 +666,7 @@ pub mod imp {
             (desc.num_ports, int_ep)
         };
 
-        // SAFETY: `intf_dev` is live.
-        let intf_name = unsafe { device_name_raw(intf_dev) };
+        let intf_name = intf_ref.name();
         hk_mod::printkln!(
             "hub {}: {} port{} ({})",
             intf_name,
@@ -767,15 +730,13 @@ pub mod imp {
                     return Err(e);
                 }
             };
-            let mut pargs = device_args_named(&pname);
-            pargs.parent = intf_ref.as_ptr();
-            pargs.devtype = b"usb_port".as_ptr();
-            pargs.devtype_len = b"usb_port".len();
-            pargs.data = Arc::into_raw(pd.clone()).cast_mut().cast::<c_void>();
-            pargs.drop_data = Some(drop_port_data);
-            pargs.attrs = Some(port_attrs_cb);
-            // SAFETY: all pointers in `pargs` are valid.
-            match unsafe { device_create_raw(pargs) } {
+            let pd_attrs = Arc::clone(&pd);
+            match DeviceBuilder::new(&pname)
+                .parent(intf_ref)
+                .devtype("usb_port")
+                .data_arc(Arc::clone(&pd))
+                .create_with_attrs(|dev| port_attrs(dev, Arc::clone(&pd_attrs)))
+            {
                 Ok(pdev) => {
                     ports.push(pdev);
                     port_data.push(pd);
@@ -839,37 +800,14 @@ pub mod imp {
         }
     }
 
-    struct BoundHub {
+    pub(crate) struct BoundHub {
         hub: Arc<UsbHub>,
     }
 
-    /// # Safety
-    /// Invoked by driver core when a hub interface binds.
-    unsafe extern "C" fn hub_probe(
-        _ctx: *mut c_void,
-        dev: *const HkDevice,
-        bound_out: *mut *mut c_void,
-    ) -> i32 {
-        match hub_probe_inner(dev) {
-            Ok(b) => {
-                // SAFETY: `bound_out` is writable.
-                unsafe { *bound_out = Box::into_raw(b).cast::<c_void>() };
-                0
-            }
-            Err(e) => e,
-        }
-    }
-
     #[inline(never)]
-    fn hub_probe_inner(intf_dev: *const HkDevice) -> ModResult<Box<BoundHub>> {
+    pub(crate) fn hub_probe(intf_dev: &DeviceRef) -> ModResult<BoundHub> {
         let HubSetup { hub, int_ep } = setup_hub(intf_dev)?;
-        let bound = match try_box(BoundHub { hub: hub.clone() }) {
-            Ok(b) => b,
-            Err(e) => {
-                hub.teardown();
-                return Err(e);
-            }
-        };
+        let bound = BoundHub { hub: hub.clone() };
         // If we are discovering an external hub from inside an active
         // `usb_hub_wq` scan/event loop, queue it for iterative top-of-stack
         // scanning instead of recursing on the 16 KiB `usb_hub_wq` stack.
@@ -928,34 +866,8 @@ pub mod imp {
         Ok(bound)
     }
 
-    /// # Safety
-    /// Invoked on hub unbind/remove.
-    unsafe extern "C" fn hub_remove(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` is a live `BoundHub`.
-            let b = unsafe { &*bound.cast::<BoundHub>() };
-            b.hub.teardown();
-        }
-    }
-
-    /// # Safety
-    /// Invoked once on `BoundHub` drop.
-    unsafe extern "C" fn hub_drop_bound(bound: *mut c_void) {
-        if !bound.is_null() {
-            // SAFETY: `bound` came from `Box::into_raw`.
-            unsafe { drop(Box::from_raw(bound.cast::<BoundHub>())) };
-        }
-    }
-
-    pub fn hub_driver_ops() -> HkDriverOps {
-        HkDriverOps {
-            ctx: core::ptr::null_mut(),
-            probe: hub_probe,
-            remove: Some(hub_remove),
-            shutdown: None,
-            drop_bound: Some(hub_drop_bound),
-            drop_ctx: None,
-        }
+    pub(crate) fn hub_remove(b: &BoundHub) {
+        b.hub.teardown();
     }
 }
 
