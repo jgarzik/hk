@@ -214,15 +214,30 @@ impl Attr for SubsysAttr {
     }
 }
 
-/// Populate the built-in `cgroup.*` kernfs files inside `cg.kn()`.
+/// Creator `(uid, gid)` for a newly created cgroup directory (Linux
+/// `cgroup_kn_set_ugid`: uses `current_fsuid()` and `current_fsgid()`).
+pub(crate) fn cgroup_kn_creator_ugid() -> (u32, u32) {
+    crate::task::current::with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()))
+}
+
+/// Populate the built-in `cgroup.*` kernfs files inside `cg.kn()`, inheriting
+/// the directory's owner UID/GID (Linux `cgroup_add_file` +
+/// `cgroup_kn_set_ugid`).
 pub(crate) fn populate_core_files(cg: &Arc<Cgroup>) -> Result<(), KernelError> {
     let dir = cg.kn();
+    let (uid, gid) = dir.ugid();
     for &file_type in CgroupControlFileType::all() {
         let attr: Arc<dyn Attr> = try_arc(ControlAttr {
             cgroup: Arc::downgrade(cg),
             file_type,
         })?;
-        let kn = dir.create_file(file_type.filename().as_bytes(), file_type.mode(), attr)?;
+        let kn = dir.create_file_ugid(
+            file_type.filename().as_bytes(),
+            file_type.mode(),
+            uid,
+            gid,
+            attr,
+        )?;
         if file_type == CgroupControlFileType::Events {
             cg.set_events_kn(kn);
         }
@@ -230,8 +245,9 @@ pub(crate) fn populate_core_files(cg: &Arc<Cgroup>) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// Populate the kernfs files for `controller` inside `cg.kn()` (Linux
-/// `cgroup_addrm_files(..., is_add = true)`).
+/// Populate the kernfs files for `controller` inside `cg.kn()`, inheriting the
+/// directory's owner UID/GID (Linux `cgroup_addrm_files(..., is_add = true)` +
+/// `cgroup_add_file`).
 pub(crate) fn populate_subsys_files(
     cg: &Arc<Cgroup>,
     controller: ControllerType,
@@ -240,6 +256,7 @@ pub(crate) fn populate_subsys_files(
         return Ok(());
     };
     let dir = cg.kn();
+    let (uid, gid) = dir.ugid();
     let files = ops.control_files();
     for (idx, cf) in files.iter().enumerate() {
         let attr: Arc<dyn Attr> = match try_arc(SubsysAttr {
@@ -255,7 +272,7 @@ pub(crate) fn populate_subsys_files(
                 return Err(e);
             }
         };
-        if let Err(e) = dir.create_file(cf.name.as_bytes(), cf.mode, attr) {
+        if let Err(e) = dir.create_file_ugid(cf.name.as_bytes(), cf.mode, uid, gid, attr) {
             for prev in &files[..idx] {
                 dir.remove_child(prev.name.as_bytes());
             }
@@ -1110,5 +1127,149 @@ mod tests {
             parse_cgroup_opts(b"no_such_cgroup_opt"),
             Err(KernelError::InvalidArgument)
         ));
+    }
+
+    /// Finding #9: A cgroup created by a non-root `fsuid`/`fsgid` must own its
+    /// directory and control files (core + controller files), and controller
+    /// files added later via `cgroup.subtree_control` must inherit the target
+    /// cgroup directory's owner UID/GID.
+    #[test]
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn cgroup_mkdir_and_subtree_control_set_ugid_from_creator() {
+        use crate::task::current::set_test_current;
+        use crate::task::{Cred, Gid, Task, TaskAlloc, TaskInit, TaskInner, TaskKind, Uid};
+        use crate::util::cpumask::CpuSet;
+
+        let sb = mount_test_sb();
+        let root_cg = CGROUP_ROOT.root_cgroup().unwrap();
+
+        // Ensure +pids is enabled on root so newly created children under root
+        // also receive controller files during `cgroup_mkdir`.
+        let root_d = sb.get_root().unwrap();
+        let root_sc_d = {
+            let i = root_d.get_inode().unwrap();
+            let _l = i.lock_shared();
+            lookup_one(&root_d, b"cgroup.subtree_control", LookupBits::empty()).unwrap()
+        };
+        let root_sc_f = open_kernfs_file(&root_sc_d, fflags::O_RDWR);
+        write_all(&root_sc_f, b"+pids");
+        drop(root_sc_f);
+        drop(root_sc_d);
+
+        let make_task_with_fsugid = |fsuid: u32, fsgid: u32| -> Arc<Task> {
+            let mut cred = Cred::new(Uid::new(fsuid), Gid::new(fsgid));
+            // Keep real/effective uid distinct to prove fsuid/fsgid are used.
+            cred.uid = Uid::ROOT;
+            cred.euid = Uid::ROOT;
+            cred.gid = Gid::ROOT;
+            cred.egid = Gid::ROOT;
+            cred.fsuid = Uid::new(fsuid);
+            cred.fsgid = Gid::new(fsgid);
+            Task::alloc(TaskInit {
+                tid: 0,
+                pid: 0,
+                thread_pid: None,
+                kind: TaskKind::UserProcess,
+                kstack_top: 0,
+                cpu: 0,
+                cpus: CpuSet::all(),
+                cred: Arc::new(cred),
+                mm: None,
+                alloc: TaskAlloc::named(b"cg-ugid"),
+                sig: crate::signal::TaskSignalState::new(),
+                inner: TaskInner::new(0),
+            })
+            .expect("Task::alloc")
+        };
+
+        let lookup_uid_gid = |dir_d: &DentryRef, name: &[u8]| -> (u32, u32) {
+            let dir_i = dir_d.get_inode().unwrap();
+            let d = {
+                let _l = dir_i.lock_shared();
+                lookup_one(dir_d, name, LookupBits::empty()).expect("lookup")
+            };
+            let i = d.get_inode().unwrap();
+            (i.uid(), i.gid())
+        };
+
+        // 1. Create parent cgroup as fsuid=1000, fsgid=1001.
+        let parent_cg = {
+            let _cur = set_test_current(make_task_with_fsugid(1000, 1001));
+            cgroup_mkdir(&root_cg, b"ut_cg_ugid").expect("mkdir ut_cg_ugid")
+        };
+        struct CgCleanup {
+            parent: Arc<Cgroup>,
+            root: Arc<Cgroup>,
+            has_child: bool,
+        }
+        impl Drop for CgCleanup {
+            fn drop(&mut self) {
+                if self.has_child {
+                    let _ = cgroup_rmdir(&self.parent, b"sub");
+                }
+                let _ = cgroup_rmdir(&self.root, b"ut_cg_ugid");
+            }
+        }
+        let mut cleanup = CgCleanup {
+            parent: parent_cg.clone(),
+            root: root_cg.clone(),
+            has_child: false,
+        };
+
+        let p_d = kernfs::vfs::kernfs_node_dentry(&sb, &parent_cg.kn()).expect("node_dentry");
+        let p_i = p_d.get_inode().unwrap();
+        assert_eq!(
+            (p_i.uid(), p_i.gid()),
+            (1000, 1001),
+            "new cgroup directory must inherit creator's fsuid/fsgid"
+        );
+        assert_eq!(
+            lookup_uid_gid(&p_d, b"cgroup.procs"),
+            (1000, 1001),
+            "cgroup.procs must inherit creator's fsuid/fsgid"
+        );
+        assert_eq!(
+            lookup_uid_gid(&p_d, b"cgroup.events"),
+            (1000, 1001),
+            "cgroup.events must inherit creator's fsuid/fsgid"
+        );
+        assert_eq!(
+            lookup_uid_gid(&p_d, b"pids.max"),
+            (1000, 1001),
+            "controller files created at mkdir must inherit creator's fsuid/fsgid"
+        );
+
+        // 2. Create child `sub` as fsuid=2000, fsgid=2001 BEFORE parent enables
+        //    +pids in its subtree_control.
+        let sub_cg = {
+            let _cur = set_test_current(make_task_with_fsugid(2000, 2001));
+            cgroup_mkdir(&parent_cg, b"sub").expect("mkdir sub")
+        };
+        cleanup.has_child = true;
+        assert!(sub_cg.kn().find(b"pids.max").is_none());
+
+        // 3. As root (0:0), write `+pids` to parent's `cgroup.subtree_control`.
+        //    Dynamically added `sub/pids.max` must inherit `sub`'s dir owner (2000:2001).
+        let p_sc_d = {
+            let _l = p_i.lock_shared();
+            lookup_one(&p_d, b"cgroup.subtree_control", LookupBits::empty()).unwrap()
+        };
+        let p_sc_f = open_kernfs_file(&p_sc_d, fflags::O_RDWR);
+        write_all(&p_sc_f, b"+pids");
+
+        let sub_d = kernfs::vfs::kernfs_node_dentry(&sb, &sub_cg.kn()).expect("node_dentry sub");
+        assert_eq!(
+            lookup_uid_gid(&sub_d, b"pids.max"),
+            (2000, 2001),
+            "controller files added via subtree_control must inherit cgroup dir owner"
+        );
+
+        write_all(&p_sc_f, b"-pids");
+        drop(sub_d);
+        drop(p_sc_f);
+        drop(p_sc_d);
+        drop(p_i);
+        drop(p_d);
+        drop(cleanup);
     }
 }

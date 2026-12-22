@@ -420,6 +420,29 @@ impl KNode {
         ))
     }
 
+    /// Attach initial UID/GID to an unpublished node's `iattr` before linking
+    /// it into its parent (Linux `cgroup_kn_set_ugid`). Leaves `iattr` as
+    /// `None` for root (`0:0`).
+    fn with_ugid(mut self, uid: u32, gid: u32) -> Self {
+        if uid != 0 || gid != 0 {
+            *self.iattr.get_mut() = Some(Iattr {
+                uid: Some(uid),
+                gid: Some(gid),
+                ..Iattr::default()
+            });
+        }
+        self
+    }
+
+    /// Owner `(uid, gid)` recorded on this node (`(0, 0)` if unset).
+    pub fn ugid(&self) -> (u32, u32) {
+        let slot = self.iattr.lock();
+        match *slot {
+            Some(a) => (a.uid.unwrap_or(0), a.gid.unwrap_or(0)),
+            None => (0, 0),
+        }
+    }
+
     /// Borrow typed private data attached to this node (Linux `kernfs_node.priv`).
     pub fn priv_data<T: core::any::Any + Send + Sync>(&self) -> Option<&T> {
         self.priv_data.as_deref()?.downcast_ref::<T>()
@@ -583,22 +606,21 @@ impl KNode {
         self.create_dir_ns(name, mode, 0)
     }
 
-    /// New directory `name` with private data attached (Linux
-    /// `kernfs_create_dir_ns` with `priv`)
+    /// New directory `name` with private data and initial owner `(uid, gid)`
+    /// set before linking into `self` (Linux `kernfs_create_dir_ns` +
+    /// `cgroup_kn_set_ugid`).
     pub fn create_dir_priv(
         self: &Arc<Self>,
         name: &[u8],
         mode: u16,
+        uid: u32,
+        gid: u32,
         priv_data: Arc<dyn core::any::Any + Send + Sync>,
     ) -> Result<Arc<KNode>, KernelError> {
         let kind = Kind::Dir(RwSem::new(BTreeMap::new()));
-        self.add(try_arc(Self::new_full(
-            name,
-            mode,
-            kind,
-            0,
-            Some(priv_data),
-        ))?)
+        self.add(try_arc(
+            Self::new_full(name, mode, kind, 0, Some(priv_data)).with_ugid(uid, gid),
+        )?)
     }
 
     /// New permanently empty directory `name`, r-x for all (Linux
@@ -628,12 +650,28 @@ impl KNode {
         mode: u16,
         ops: Arc<dyn Attr>,
     ) -> Result<Arc<KNode>, KernelError> {
+        self.create_file_ugid(name, mode, 0, 0, ops)
+    }
+
+    /// New attribute `name` with permission bits `mode` and initial owner
+    /// `(uid, gid)` set before linking into `self` (Linux `cgroup_add_file` +
+    /// `cgroup_kn_set_ugid`).
+    pub fn create_file_ugid(
+        self: &Arc<Self>,
+        name: &[u8],
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        ops: Arc<dyn Attr>,
+    ) -> Result<Arc<KNode>, KernelError> {
         let a = AttrNode {
             ops: SpinRwLock::new(Some(ops)),
             event: AtomicU32::new(0),
             poll: WaitQueue::new(),
         };
-        self.add(try_arc(Self::new(name, mode, Kind::Attr(a)))?)
+        self.add(try_arc(
+            Self::new(name, mode, Kind::Attr(a)).with_ugid(uid, gid),
+        )?)
     }
 
     /// New binary attribute `name`

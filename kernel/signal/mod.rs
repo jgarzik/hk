@@ -1184,9 +1184,50 @@ pub struct ForkSignal {
     joined: bool,
 }
 
+/// Seccomp state snapshotted atomically from a parent under its `siglock`
+/// (Linux `copy_seccomp`): `no_new_privs`, `seccomp_mode`, and
+/// `seccomp_filter` must be read together so a child can never inherit a
+/// TSYNC-installed filter without `no_new_privs`.
+struct ForkSeccomp {
+    mode: u8,
+    filter: Option<Arc<crate::seccomp::SeccompFilter>>,
+    no_new_privs: bool,
+}
+
+impl ForkSeccomp {
+    const fn disabled() -> Self {
+        Self {
+            mode: crate::seccomp::SECCOMP_MODE_DISABLED,
+            filter: None,
+            no_new_privs: false,
+        }
+    }
+
+    fn snapshot(parent: &Task, s: &TaskSignalState) -> Self {
+        Self {
+            mode: parent.seccomp_mode(),
+            filter: s.seccomp_filter.clone(),
+            no_new_privs: parent.no_new_privs(),
+        }
+    }
+
+    /// Apply `no_new_privs` and `seccomp_mode` onto `child`. Sets
+    /// `no_new_privs` before releasing `seccomp_mode` so no reader can observe
+    /// a filter mode without `no_new_privs`.
+    fn apply_task_flags(&self, child: &Task) {
+        if self.no_new_privs {
+            child.set_no_new_privs();
+        }
+        child
+            .seccomp_mode
+            .store(self.mode, core::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Build a child's signal state for fork/clone, or ENOMEM (Linux
-/// copy_sighand, copy_signal): its per-task state (for `Task::alloc`) and
-/// its shared objects
+/// copy_sighand, copy_signal, copy_seccomp): installs its per-task signal
+/// state and seccomp flags (`no_new_privs`, `seccomp_mode`, `seccomp_filter`)
+/// onto `child` and returns its shared objects (`ForkSignal`).
 ///
 /// If `share_sighand` is true (CLONE_SIGHAND), share the Arc<SigHand>.
 /// Otherwise, deep clone the signal handlers.
@@ -1201,11 +1242,12 @@ pub struct ForkSignal {
 /// memory at once, so it starts without one).
 pub fn fork_signal(
     parent: &Task,
+    child: &mut Task,
     share_sighand: bool,
     share_pending: bool,
     clear_sighand: bool,
     reset_sas: bool,
-) -> Result<(TaskSignalState, ForkSignal, u8), KernelError> {
+) -> Result<ForkSignal, KernelError> {
     // Get parent's sighand and signal_state
     // The parent's blocked mask, seccomp state and shared set (no queued
     // info is copied: a child starts with nothing pending)
@@ -1221,13 +1263,16 @@ pub fn fork_signal(
                 // inherited under the shared siglock in `install_fork_signal`
                 // as the child joins `signal.threads` so it is serialized
                 // with any concurrent TSYNC (and avoids dropping a filter
-                // under siglock).
-                let (seccomp_mode, seccomp_filter) = if share_pending {
-                    (crate::seccomp::SECCOMP_MODE_DISABLED, None)
+                // under siglock). For non-thread fork, snapshot
+                // `(no_new_privs, seccomp_mode, seccomp_filter)` atomically
+                // under `siglock` so a TSYNC filter is never inherited without
+                // `no_new_privs`.
+                let seccomp = if share_pending {
+                    ForkSeccomp::disabled()
                 } else {
-                    (p.task.seccomp_mode(), s.seccomp_filter.clone())
+                    ForkSeccomp::snapshot(p.task, &s)
                 };
-                Some((s.blocked, s.trap, s.altstack, seccomp_mode, seccomp_filter))
+                Some((s.blocked, s.trap, s.altstack, seccomp))
             }),
         )
     };
@@ -1257,9 +1302,9 @@ pub fn fork_signal(
     // pending set): CLONE_THREAD shares it
     let (signal, joined) = fork_signal_struct(parent, share_pending)?;
 
-    // Clone per-task signal state
-    let (child_state, child_seccomp_mode) = match parent_state {
-        Some((blocked, trap, altstack, seccomp_mode, seccomp_filter)) => (
+    // Clone per-task signal state and apply seccomp state onto `child`.
+    let (child_state, seccomp) = match parent_state {
+        Some((blocked, trap, altstack, mut seccomp)) => (
             TaskSignalState {
                 blocked, // Inherit blocked mask
                 saved_sigmask: SigSet::EMPTY,
@@ -1273,22 +1318,21 @@ pub fn fork_signal(
                 jobctl: 0,
                 ptrace_code: 0,
                 last_siginfo: None,
-                seccomp_filter,
+                seccomp_filter: seccomp.filter.take(),
             },
-            seccomp_mode,
+            seccomp,
         ),
-        None => (
-            TaskSignalState::new(),
-            crate::seccomp::SECCOMP_MODE_DISABLED,
-        ),
+        None => (TaskSignalState::new(), ForkSeccomp::disabled()),
     };
+    *child.sig.get_mut() = child_state;
+    seccomp.apply_task_flags(child);
     let fork = ForkSignal {
         sighand: child_sighand,
         signal,
         share_signal: share_pending,
         joined,
     };
-    Ok((child_state, fork, child_seccomp_mode))
+    Ok(fork)
 }
 
 impl ForkSignal {
@@ -1357,16 +1401,10 @@ pub fn install_fork_signal(
         // serializing with any concurrent TSYNC (Linux copy_seccomp).
         if f.share_signal {
             let me = crate::task::current::current();
-            let parent_filter = sig_of(&me, &g).seccomp_filter.clone();
-            let parent_mode = me.seccomp_mode();
-            child
-                .seccomp_mode
-                .store(parent_mode, core::sync::atomic::Ordering::Release);
-            if me.no_new_privs() {
-                child.set_no_new_privs();
-            }
+            let mut sc = ForkSeccomp::snapshot(&me, &sig_of(&me, &g));
             debug_assert!(sig_of(child, &g).seccomp_filter.is_none());
-            sig_of(child, &g).seccomp_filter = parent_filter;
+            sig_of(child, &g).seccomp_filter = sc.filter.take();
+            sc.apply_task_flags(child);
         }
         drop(g);
         // Not named before (the child is new): nothing to retire

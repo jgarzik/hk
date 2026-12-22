@@ -1087,16 +1087,15 @@ pub fn copy_process(spec: CopySpec<'_>) -> KernelResult<TaskRef> {
             if let Some(fs) = crate::fs::fsstruct::fork_fs(config.flags & CLONE_FS != 0)? {
                 guard.set_fs(fs);
             }
-            let (child_sig, child_signal, child_seccomp_mode) = crate::signal::fork_signal(
+            let child_signal = crate::signal::fork_signal(
                 &me,
+                guard.task_mut(),
                 config.flags & CLONE_SIGHAND != 0,
                 config.flags & CLONE_THREAD != 0,
                 config.flags & CLONE_CLEAR_SIGHAND != 0,
                 config.flags & (CLONE_VM | CLONE_VFORK) == CLONE_VM,
             )?;
             let t = guard.task_mut();
-            *t.sig.get_mut() = child_sig;
-            t.seccomp_mode.store(child_seccomp_mode, Ordering::Relaxed);
             if config.child_tidptr != 0 {
                 let priv_state = t.private.get_mut();
                 if config.flags & CLONE_CHILD_SETTID != 0 && config.flags & CLONE_VM == 0 {
@@ -1681,6 +1680,118 @@ mod tests {
         assert_eq!(
             boot.rx_cpu.load(Ordering::Relaxed),
             alloc.rx_cpu.load(Ordering::Relaxed)
+        );
+    }
+
+    /// Finding #1: A non-thread fork whose parent had `no_new_privs == false`
+    /// during `alloc_task_struct` and then received a TSYNC seccomp filter
+    /// (`no_new_privs = true`, `seccomp_mode = FILTER`, filter installed under
+    /// `siglock`) before `fork_signal` MUST propagate `no_new_privs = true`
+    /// onto the child together with the filter.
+    #[test]
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn fork_signal_inherits_tsync_no_new_privs_atomically() {
+        use crate::bpf::classic::{self, Insn};
+        use crate::seccomp::{SECCOMP_MODE_FILTER, SECCOMP_RET_ALLOW, SeccompFilter};
+
+        let ns = &crate::ns::INIT_PID_NS;
+        let ucounts = alloc_ucounts(Uid::new(51_010)).expect("alloc_ucounts");
+        let mut cred = Cred::root();
+        cred.uid = Uid::new(51_010);
+        cred.ucounts = ucounts.clone();
+        let cred = Arc::new(cred);
+
+        let pid = crate::task::pid::alloc_pid(ns).expect("alloc_pid");
+        let tid = Tid::from(pid.nr());
+        let sighand = Arc::new(crate::signal::SigHand::new());
+        let signal = crate::signal::SignalStruct::alloc().expect("SignalStruct::alloc");
+
+        let mut parent_guard = UnpublishedTask::new(make_test_task(cred.clone(), b"tsync-parent"));
+        parent_guard.charge_nproc(ucounts.clone());
+        parent_guard
+            .set_files(crate::task::fdtable::try_create_empty_fd_table().expect("empty fd"));
+        parent_guard.set_signal(PendingSignal::Fresh {
+            sighand,
+            signal,
+            pgrp: None,
+            session: None,
+            unkillable: false,
+        });
+        parent_guard.assign_pid(pid, false);
+        let parent = parent_guard.publish(PublishMode::Umh).expect("publish");
+
+        // Ensure TASKLIST and ucounts are always cleaned up even if assertions fail.
+        struct ParentCleanup {
+            parent: Option<TaskRef>,
+            tid: Tid,
+            ucounts: crate::task::UcountsRef,
+        }
+        impl Drop for ParentCleanup {
+            fn drop(&mut self) {
+                if let Some(p) = self.parent.take() {
+                    crate::task::fdtable::exit_task_fd(&p);
+                    let removed = TASKLIST.write().remove(self.tid);
+                    drop(removed);
+                    self.ucounts.dec(Ucount::Nproc, 1);
+                    // SAFETY: `PublishMode::Umh` called `attach_asleep`, which
+                    // leaked one `Arc` count for the run queue; this test task
+                    // is never scheduled.
+                    drop(unsafe { Arc::from_raw(Arc::as_ptr(&p)) });
+                    drop(p);
+                }
+            }
+        }
+        let _cleanup = ParentCleanup {
+            parent: Some(parent.clone()),
+            tid,
+            ucounts,
+        };
+
+        // 1. Allocate child while parent still has `no_new_privs == false`
+        //    (mirroring `alloc_task_struct`).
+        assert!(!parent.no_new_privs());
+        let mut child_guard = UnpublishedTask::new(make_test_task(cred, b"tsync-child"));
+        if parent.no_new_privs() {
+            child_guard.task().set_no_new_privs();
+        }
+        assert!(!child_guard.task().no_new_privs());
+
+        // 2. Simulate sibling TSYNC installing a filter + setting no_new_privs
+        //    on `parent` under `parent`'s `siglock`.
+        let filter = SeccompFilter::new(
+            alloc::vec![Insn {
+                code: classic::RET | classic::K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            }],
+            None,
+        )
+        .expect("SeccompFilter::new");
+        {
+            let rcu = crate::sync::rcu::read_lock();
+            let g = crate::signal::lock_task_sighand(&parent, &rcu).expect("lock_task_sighand");
+            crate::signal::sig_of(&parent, &g)
+                .seccomp_filter
+                .replace(filter);
+            parent.set_no_new_privs();
+            parent
+                .seccomp_mode
+                .store(SECCOMP_MODE_FILTER, Ordering::Release);
+            drop(g);
+            drop(rcu);
+        }
+
+        // 3. Run non-thread `fork_signal` as `copy_process` step 6 does.
+        let child = child_guard.task_mut();
+        let _child_signal = crate::signal::fork_signal(&parent, child, false, false, false, false)
+            .expect("fork_signal");
+
+        assert_eq!(child.seccomp_mode(), SECCOMP_MODE_FILTER);
+        assert!(child.sig.get_mut().seccomp_filter.is_some());
+        assert!(
+            child.no_new_privs(),
+            "child inherited seccomp filter without no_new_privs"
         );
     }
 }

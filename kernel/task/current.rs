@@ -169,9 +169,52 @@ impl Cur {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_CURRENT_TASK: core::cell::Cell<*const Task> =
+        const { core::cell::Cell::new(core::ptr::null()) };
+}
+
+/// Restores this host test thread's `current()` override on drop.
+#[cfg(test)]
+pub(crate) struct TestCurrentGuard {
+    prev: *const Task,
+    _task: Arc<Task>,
+}
+
+#[cfg(test)]
+impl Drop for TestCurrentGuard {
+    fn drop(&mut self) {
+        TEST_CURRENT_TASK.with(|c| c.set(self.prev));
+    }
+}
+
+/// Override `current()` on the calling host test thread only, keeping parallel
+/// tests completely isolated from each other and from `INIT_TASK`.
+#[cfg(test)]
+pub(crate) fn set_test_current(task: Arc<Task>) -> TestCurrentGuard {
+    let ptr = Arc::as_ptr(&task);
+    let prev = TEST_CURRENT_TASK.with(|c| c.replace(ptr));
+    TestCurrentGuard { prev, _task: task }
+}
+
 /// The running task of this CPU (Linux `current`)
 #[inline]
 pub fn current() -> Cur {
+    #[cfg(test)]
+    {
+        let tp = TEST_CURRENT_TASK.with(core::cell::Cell::get);
+        if !tp.is_null() {
+            // SAFETY: `TestCurrentGuard` keeps the `Arc<Task>` alive for as
+            // long as `TEST_CURRENT_TASK` points to it on this thread, and
+            // `Cur` is `!Send`.
+            let task = unsafe { &*tp };
+            return Cur {
+                task,
+                _not_send: core::marker::PhantomData,
+            };
+        }
+    }
     let p = CurrentArch::current_task_ptr() as *const Task;
     let task = if p.is_null() {
         &INIT_TASK

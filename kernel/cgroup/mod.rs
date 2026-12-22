@@ -914,11 +914,15 @@ pub fn cgroup_mkdir_mode(
         return Err(KernelError::AlreadyExists);
     }
 
-    // Create new cgroup and its kernfs directory node
+    // Create new cgroup and its kernfs directory node owned by the creator's
+    // `fsuid`/`fsgid` (Linux `cgroup_kn_set_ugid`).
     let new_cg = Cgroup::new(&mut hier, Vec::from(name), Some(parent))?;
     let priv_data: Arc<dyn core::any::Any + Send + Sync> =
         try_arc(cgroupfs::CgDirPriv::new(&new_cg))?;
-    let child_kn = parent.kn().create_dir_priv(name, mode, priv_data)?;
+    let (uid, gid) = cgroupfs::cgroup_kn_creator_ugid();
+    let child_kn = parent
+        .kn()
+        .create_dir_priv(name, mode, uid, gid, priv_data)?;
     new_cg.set_kn(child_kn.clone());
 
     // Populate core files and enabled controller CSS + files. Track created

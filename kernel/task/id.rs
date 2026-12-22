@@ -90,7 +90,7 @@ pub fn sys_getresgid(
 
 /// sys_setuid - set user identity (Linux-compatible)
 pub fn sys_setuid(uid: u32) -> KernelResult<()> {
-    let uid = Uid::new(uid);
+    let uid = Uid::from_opt(uid).ok_or(KernelError::InvalidArgument)?;
     let mut new = prepare_creds()?;
     with_current_cred(|old| transition_setuid(old, &mut new, uid, || capable(CAP_SETUID)))?;
     set_cred_ucounts(&mut new)?;
@@ -100,7 +100,7 @@ pub fn sys_setuid(uid: u32) -> KernelResult<()> {
 
 /// sys_setgid - set group identity (Linux-compatible)
 pub fn sys_setgid(gid: u32) -> KernelResult<()> {
-    let gid = Gid::new(gid);
+    let gid = Gid::from_opt(gid).ok_or(KernelError::InvalidArgument)?;
     let mut new = prepare_creds()?;
     with_current_cred(|old| transition_setgid(old, &mut new, gid, || capable(CAP_SETGID)))?;
     commit_creds(new);
@@ -262,4 +262,50 @@ pub fn sys_setgroups(size: i32, list: UserPtr<u32>) -> KernelResult<()> {
     new.groups = GroupInfo::new(gids);
     commit_creds(new);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task::current::set_test_current;
+    use crate::task::{Cred, Task, TaskAlloc, TaskInit, TaskInner, TaskKind};
+    use crate::util::cpumask::CpuSet;
+    use alloc::sync::Arc;
+
+    fn make_root_task() -> Arc<Task> {
+        Task::alloc(TaskInit {
+            tid: 0,
+            pid: 0,
+            thread_pid: None,
+            kind: TaskKind::UserProcess,
+            kstack_top: 0,
+            cpu: 0,
+            cpus: CpuSet::all(),
+            cred: Arc::new(Cred::root()),
+            mm: None,
+            alloc: TaskAlloc::named(b"id-test"),
+            sig: crate::signal::TaskSignalState::new(),
+            inner: TaskInner::new(0),
+        })
+        .expect("Task::alloc")
+    }
+
+    /// Finding #8: `setuid(-1)` and `setgid(-1)` must return `EINVAL` even for
+    /// a privileged (root) caller, while `setre*`/`setres*`/`setfs*` keep
+    /// `-1` as their "leave unchanged / query" sentinel.
+    #[test]
+    fn setuid_and_setgid_reject_invalid_sentinel_for_root() {
+        let _cur = set_test_current(make_root_task());
+
+        assert_eq!(sys_setuid(u32::MAX), Err(KernelError::InvalidArgument));
+        assert_eq!(sys_setgid(u32::MAX), Err(KernelError::InvalidArgument));
+
+        // `-1` remains valid as "no-op / query" for setre*, setres*, setfs*.
+        assert_eq!(sys_setreuid(u32::MAX, u32::MAX), Ok(()));
+        assert_eq!(sys_setregid(u32::MAX, u32::MAX), Ok(()));
+        assert_eq!(sys_setresuid(u32::MAX, u32::MAX, u32::MAX), Ok(()));
+        assert_eq!(sys_setresgid(u32::MAX, u32::MAX, u32::MAX), Ok(()));
+        assert_eq!(sys_setfsuid(u32::MAX), 0);
+        assert_eq!(sys_setfsgid(u32::MAX), 0);
+    }
 }

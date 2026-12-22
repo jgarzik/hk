@@ -528,6 +528,9 @@ pub fn transition_setuid(
     uid: Uid,
     can_setuid: impl FnOnce() -> bool,
 ) -> KernelResult<()> {
+    if !uid.is_valid() {
+        return Err(KernelError::InvalidArgument);
+    }
     if can_setuid() {
         apply_resuid(old, new, Some(uid), Some(uid), Some(uid));
         return Ok(());
@@ -546,6 +549,9 @@ pub fn transition_setgid(
     gid: Gid,
     can_setgid: impl FnOnce() -> bool,
 ) -> KernelResult<()> {
+    if !gid.is_valid() {
+        return Err(KernelError::InvalidArgument);
+    }
     if can_setgid() {
         apply_resgid(new, Some(gid), Some(gid), Some(gid));
         return Ok(());
@@ -566,6 +572,13 @@ pub fn transition_setresuid(
     suid: Option<Uid>,
     mut can_setuid: impl FnMut() -> bool,
 ) -> KernelResult<()> {
+    if [ruid, euid, suid]
+        .into_iter()
+        .flatten()
+        .any(|u| !u.is_valid())
+    {
+        return Err(KernelError::InvalidArgument);
+    }
     let is_permitted = |v: Uid| v == old.uid || v == old.euid || v == old.suid;
     for target in [ruid, euid, suid].into_iter().flatten() {
         if !is_permitted(target) && !can_setuid() {
@@ -585,6 +598,13 @@ pub fn transition_setresgid(
     sgid: Option<Gid>,
     mut can_setgid: impl FnMut() -> bool,
 ) -> KernelResult<()> {
+    if [rgid, egid, sgid]
+        .into_iter()
+        .flatten()
+        .any(|g| !g.is_valid())
+    {
+        return Err(KernelError::InvalidArgument);
+    }
     let is_permitted = |v: Gid| v == old.gid || v == old.egid || v == old.sgid;
     for target in [rgid, egid, sgid].into_iter().flatten() {
         if !is_permitted(target) && !can_setgid() {
@@ -603,6 +623,9 @@ pub fn transition_setreuid(
     euid: Option<Uid>,
     mut can_setuid: impl FnMut() -> bool,
 ) -> KernelResult<()> {
+    if [ruid, euid].into_iter().flatten().any(|u| !u.is_valid()) {
+        return Err(KernelError::InvalidArgument);
+    }
     if let Some(r) = ruid
         && r != old.uid
         && r != old.euid
@@ -638,6 +661,9 @@ pub fn transition_setregid(
     egid: Option<Gid>,
     mut can_setgid: impl FnMut() -> bool,
 ) -> KernelResult<()> {
+    if [rgid, egid].into_iter().flatten().any(|g| !g.is_valid()) {
+        return Err(KernelError::InvalidArgument);
+    }
     if let Some(r) = rgid
         && r != old.gid
         && r != old.egid
@@ -1151,5 +1177,51 @@ mod tests {
         assert!(!transition_setfsgid(&g_old, &mut g4, Gid::new(999), || {
             false
         }));
+    }
+
+    #[test]
+    fn setuid_and_setgid_transitions_reject_invalid_sentinel() {
+        let root = Cred::root();
+        let unpriv = Cred::new(Uid::new(1000), Gid::new(1000));
+
+        let mut new = root.clone();
+        assert_eq!(
+            transition_setuid(&root, &mut new, Uid::INVALID, || true),
+            Err(KernelError::InvalidArgument)
+        );
+        let mut new = unpriv.clone();
+        assert_eq!(
+            transition_setuid(&unpriv, &mut new, Uid::INVALID, || false),
+            Err(KernelError::InvalidArgument)
+        );
+
+        let mut new = root.clone();
+        assert_eq!(
+            transition_setgid(&root, &mut new, Gid::INVALID, || true),
+            Err(KernelError::InvalidArgument)
+        );
+        let mut new = unpriv.clone();
+        assert_eq!(
+            transition_setgid(&unpriv, &mut new, Gid::INVALID, || false),
+            Err(KernelError::InvalidArgument)
+        );
+
+        let mut new = root.clone();
+        assert_eq!(
+            transition_setreuid(&root, &mut new, Some(Uid::INVALID), None, || true),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            transition_setregid(&root, &mut new, None, Some(Gid::INVALID), || true),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            transition_setresuid(&root, &mut new, None, None, Some(Uid::INVALID), || true),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            transition_setresgid(&root, &mut new, Some(Gid::INVALID), None, None, || true),
+            Err(KernelError::InvalidArgument)
+        );
     }
 }
