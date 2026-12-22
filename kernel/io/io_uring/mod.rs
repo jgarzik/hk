@@ -53,7 +53,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use abi::*;
 use opdef::OpFlags;
-use req::{IoReq, IssueFlags, IssueResult};
+use req::{IoReq, IssueFlags, IssueResult, LinkedOutcome};
 use rings::Rings;
 use timeout::TimeoutAdapter;
 
@@ -61,7 +61,7 @@ use crate::fs::FileRef;
 use crate::fs::KernelError;
 use crate::fs::file::{File, FileOps, flags};
 use crate::io::pipe::FD_CLOEXEC;
-use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
+use crate::io::poll::{POLLHUP, POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::sync::waitqueue::WaitQueue;
 use crate::sync::{IrqSpinlock, Mutex};
@@ -145,8 +145,17 @@ pub struct IoRing {
     /// IO_CHECK_CQ_DROPPED_BIT): set under `cq`, cleared by the wait
     /// that returns EBADR
     dropped: AtomicBool,
-    /// Pollers of the ring fd (Linux poll_wq)
-    wq: WaitQueue,
+    /// Pollers of the ring fd (Linux poll_wq). Stored in its own `Arc` so
+    /// another (or the same) `IoRing`'s `PollArm` can register on it via
+    /// `PollOwner::Object` without holding a strong `FileRef` / `Arc<IoRing>`
+    /// reference cycle.
+    pub(super) wq: Arc<WaitQueue>,
+    /// Set once `teardown()` begins so weak ring pollers observe `POLLHUP`.
+    closed: AtomicBool,
+    /// Single reusable `SYSTEM_WQ` work item (lazily created when a `TIMEOUT`
+    /// with a linked chain arms) that calls `timeout::reap_done_timeouts` in
+    /// thread context so `timeout_fire` never runs chain ops in hardirq.
+    timeout_tail_work: spin::Once<Arc<IrqSpinlock<crate::task::workqueue::Work>>>,
     /// GETEVENTS waiters (Linux cq_wait), woken by every CQE posted
     cq_wait: WaitQueue,
     /// Asynchronous requests in flight (Linux ctx->refs as a count)
@@ -299,11 +308,13 @@ impl Submit {
 impl IoRing {
     fn new(sq: u32, cq: u32, flags: u32) -> KernelResult<Arc<Self>> {
         let rings = Rings::new(sq, cq)?;
+        let wq = try_arc(WaitQueue::new())?;
         let acct = rsrc::acct_user();
         let ring_pages = rings.pages();
         rsrc::account(acct.as_ref(), ring_pages)?;
         try_arc(Self::with_rings(
             rings,
+            wq,
             flags & IORING_SETUP_IOPOLL != 0,
             acct,
             ring_pages,
@@ -314,6 +325,7 @@ impl IoRing {
 
     fn with_rings(
         rings: Rings,
+        wq: Arc<WaitQueue>,
         iopoll: bool,
         acct: Option<crate::task::UcountsRef>,
         ring_pages: u64,
@@ -340,7 +352,9 @@ impl IoRing {
             }),
             overflowed: AtomicBool::new(false),
             dropped: AtomicBool::new(false),
-            wq: WaitQueue::new(),
+            wq,
+            closed: AtomicBool::new(false),
+            timeout_tail_work: spin::Once::new(),
             cq_wait: WaitQueue::new(),
             inflight: AtomicU32::new(0),
             idle: WaitQueue::new(),
@@ -348,12 +362,58 @@ impl IoRing {
         }
     }
 
+    /// Initialize `timeout_tail_work` once (thread context, before arming a
+    /// `TIMEOUT` with a linked chain tail).
+    pub(super) fn ensure_timeout_tail_work(self: &Arc<Self>) -> KernelResult<()> {
+        let weak = Arc::downgrade(self);
+        self.timeout_tail_work.try_call_once(|| {
+            let work = crate::task::workqueue::Work::try_new(move || {
+                if let Some(ring) = weak.upgrade() {
+                    timeout::reap_done_timeouts(&ring);
+                }
+            })?;
+            try_arc(IrqSpinlock::new(work))
+        })?;
+        Ok(())
+    }
+
+    /// Schedule `timeout_tail_work` on `SYSTEM_WQ` (IRQ-safe, zero allocation;
+    /// MUST be called strictly AFTER dropping `self.cq`).
+    pub(super) fn schedule_timeout_tail_work(&self) {
+        #[cfg(not(test))]
+        if let Some(w) = self.timeout_tail_work.get() {
+            crate::task::workqueue::SYSTEM_WQ.queue_work(w.clone());
+        }
+        #[cfg(test)]
+        {
+            // Host unit tests drive `timeout::reap_done_timeouts(&ring)` directly.
+            let _ = &self.timeout_tail_work;
+        }
+    }
+
+    /// Poll readiness mask for this ring fd (Linux `io_uring_poll`).
+    pub(super) fn poll_mask(&self) -> u16 {
+        if self.closed.load(Ordering::Acquire) {
+            return POLLHUP;
+        }
+        let mut mask = 0;
+        if self.rings.sq_tail().wrapping_sub(self.sq_head()) != self.rings.sq_entries() {
+            mask |= POLLOUT | POLLWRNORM;
+        }
+        if self.cq_ready() {
+            mask |= POLLIN | POLLRDNORM;
+        }
+        mask
+    }
+
     /// Disarm all pending `PollArm`s and cancel/wait out all pending
     /// `TimeoutArm` `HrTimer`s (idempotent; called from `IoUringFileOps::release`
     /// and `IoRing::drop`).
     pub(super) fn teardown(&self) {
+        self.closed.store(true, Ordering::Release);
         poll::teardown_polls(self);
         timeout::teardown_timeouts(self);
+        self.wq.wake_poll(u32::from(POLLHUP));
     }
 
     /// Consume up to `nr` published SQEs and run them (Linux
@@ -464,6 +524,7 @@ impl IoRing {
     fn issue_req(&self, s: &mut Submit, req: IoReq) {
         let ud = req.user_data;
         let sqe_flags = req.sqe_flags;
+        let etime_success = req.etime_success();
         let Some(def) = opdef::op_def(req.opcode) else {
             self.post_cqe(ud, KernelError::InvalidArgument.to_errno_neg(), 0);
             return;
@@ -477,7 +538,13 @@ impl IoRing {
             IssueFlags::NONBLOCK | IssueFlags::SUBMIT_LOCKED,
             Some(s),
         ) {
-            IssueResult::Done(res) => IoReq::post_cqe_res(self, ud, sqe_flags, res),
+            IssueResult::Done(res) => IoReq::post_cqe_outcome(
+                self,
+                ud,
+                sqe_flags,
+                res,
+                IoReq::is_success(res, etime_success),
+            ),
             IssueResult::Queued => {}
             IssueResult::NeedAsync(req) => self.punt_req(req),
         }
@@ -535,7 +602,7 @@ impl IoRing {
         for r in reqs.iter() {
             let _ = uds.try_push(r.user_data);
         }
-        match iowq::Work::new(iowq::WorkKind::Chain(reqs)) {
+        match iowq::Work::new(iowq::WorkKind::Chain(reqs.into_vec())) {
             Ok(w) => wq.queue(w, unbound),
             Err(e) => {
                 for &ud in uds.iter() {
@@ -547,10 +614,14 @@ impl IoRing {
 
     /// Run a link chain inline in `io_uring_enter`. Releases `IoRing.submit`
     /// around potentially blocking chain members so concurrent submitters and
-    /// `io-wq` workers cannot deadlock on `submit`.
+    /// `io-wq` workers cannot deadlock on `submit`. If a member arms
+    /// asynchronously (`POLL_ADD` or `TIMEOUT`), it takes ownership of the
+    /// remaining tail and this function returns immediately.
     fn chain_inline(self: &Arc<Self>, sg: &mut SubmitGuard<'_>, reqs: KVec<IoReq>) {
+        let mut stack = reqs.into_vec();
+        stack.reverse();
         let mut failed = false;
-        for req in reqs.into_vec() {
+        while let Some(req) = stack.pop() {
             crate::task::sched::cond_resched();
             if failed {
                 req.cancel();
@@ -560,11 +631,16 @@ impl IoRing {
                 d.flags
                     .intersects(OpFlags::NEEDS_ASYNC_WQ | OpFlags::SUPPORTS_NOWAIT)
             });
-            failed = if blocking {
-                sg.unlocked(|| req.run_linked(None))
+            let outcome = if blocking {
+                sg.unlocked(|| req.run_linked(None, &mut stack))
             } else {
-                req.run_linked(Some(sg.get()))
+                req.run_linked(Some(sg.get()), &mut stack)
             };
+            match outcome {
+                LinkedOutcome::Continue => {}
+                LinkedOutcome::Failed => failed = true,
+                LinkedOutcome::Armed => break,
+            }
         }
     }
 
@@ -723,16 +799,21 @@ impl IoRing {
     /// overflow list; advances `cq_seq` and fires any count-based timeouts
     /// whose threshold has been met.
     pub fn post_cqe(&self, user_data: u64, res: i32, flags: u32) {
-        {
+        let schedule_tail = {
             let mut cq = self.cq.lock();
-            self.post_cqe_locked(&mut cq, user_data, res, flags, true);
-        }
+            self.post_cqe_locked(&mut cq, user_data, res, flags, true)
+        };
         self.cq_wake();
+        if schedule_tail {
+            self.schedule_timeout_tail_work();
+        }
     }
 
     /// Post a CQE while `self.cq` is already held (IRQ-safe). When `bump_seq`
     /// is true (non-timeout CQEs), increments `cq.cq_seq` and completes any
-    /// count-based `TimeoutArm`s whose threshold was reached.
+    /// count-based `TimeoutArm`s whose threshold was reached. Returns `true`
+    /// if a completed count-based timeout has a linked chain tail awaiting
+    /// `schedule_timeout_tail_work()` after unlocking `self.cq`.
     pub(super) fn post_cqe_locked(
         &self,
         cq: &mut Cq,
@@ -740,7 +821,7 @@ impl IoRing {
         res: i32,
         flags: u32,
         bump_seq: bool,
-    ) {
+    ) -> bool {
         let cqe = IoUringCqe {
             user_data,
             res,
@@ -755,7 +836,9 @@ impl IoRing {
         }
         if bump_seq {
             cq.cq_seq = cq.cq_seq.wrapping_add(1);
-            timeout::flush_count_timeouts_locked(self, cq);
+            timeout::flush_count_timeouts_locked(self, cq)
+        } else {
+            false
         }
     }
 
@@ -982,14 +1065,7 @@ impl FileOps for IoUringFileOps {
         if let Some(pt) = pt {
             pt.poll_wait(&r.wq);
         }
-        let mut mask = 0;
-        if r.rings.sq_tail().wrapping_sub(r.sq_head()) != r.rings.sq_entries() {
-            mask |= POLLOUT | POLLWRNORM;
-        }
-        if r.cq_ready() {
-            mask |= POLLIN | POLLRDNORM;
-        }
-        mask
+        r.poll_mask()
     }
 
     /// The rings map at IORING_OFF_SQ_RING, CQ_RING or SQES only (Linux
@@ -1204,6 +1280,7 @@ mod tests {
         fn new_for_test(sq: u32, cq: u32) -> Arc<Self> {
             Arc::new(Self::with_rings(
                 Rings::new_for_test(sq, cq),
+                Arc::new(WaitQueue::new()),
                 false,
                 None,
                 0,
@@ -1759,5 +1836,682 @@ mod tests {
             .test_pop_cqe()
             .expect("missing TIMEOUT_REMOVE CQE");
         assert_eq!(c3.res, KernelError::NotFound.to_errno_neg());
+    }
+
+    fn make_test_task() -> Arc<crate::task::Task> {
+        use crate::task::{Cred, Task, TaskAlloc, TaskInit, TaskInner, TaskKind};
+        use crate::util::cpumask::CpuSet;
+        Task::alloc(TaskInit {
+            tid: 0,
+            pid: 0,
+            thread_pid: None,
+            kind: TaskKind::UserProcess,
+            kstack_top: 0,
+            cpu: 0,
+            cpus: CpuSet::all(),
+            cred: Arc::new(Cred::root()),
+            mm: None,
+            alloc: TaskAlloc::named(b"uring-test"),
+            sig: crate::signal::TaskSignalState::new(),
+            inner: TaskInner::new(0),
+        })
+        .expect("Task::alloc")
+    }
+
+    /// Reproduces Finding #2: link chains must wait for armed `POLL_ADD` and
+    /// `TIMEOUT` requests instead of running the linked tail immediately, and
+    /// must respect normal-link vs hardlink vs `IORING_TIMEOUT_ETIME_SUCCESS`.
+    #[test]
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn link_chain_waits_for_armed_poll_and_timeout() {
+        let _cur = crate::task::current::set_test_current(make_test_task());
+        let ring = IoRing::new_for_test(16, 32);
+        let etime = KernelError::TimerExpired.to_errno_neg();
+        let canceled = KernelError::Canceled.to_errno_neg();
+        let mock = Arc::new(MockPollFile {
+            wq: WaitQueue::new(),
+            ready: AtomicU16::new(0),
+            fsync_calls: AtomicUsize::new(0),
+        });
+        let file = make_mock_file(
+            InodeMode::fifo(0o600),
+            flags::O_RDWR,
+            &MOCK_POLL_FOPS,
+            mock.clone(),
+        );
+        ring.set_fixed_files_for_test(alloc::vec![Some(file)]);
+
+        let drain_iowq = || {
+            if let Some(t) = crate::task::current::current().io_uring.get() {
+                t.drain_iowq_for_test();
+            }
+        };
+
+        // 1. Chain: [POLL_ADD | IOSQE_IO_LINK, NOP] while poll is NOT ready.
+        ring.rings.test_push_sqe(IoUringSqe {
+            opcode: IORING_OP_POLL_ADD,
+            flags: IOSQE_FIXED_FILE | IOSQE_IO_LINK,
+            fd: 0,
+            op_flags: u32::from(POLLIN),
+            user_data: 0xB101,
+            ..Default::default()
+        });
+        ring.rings.test_push_sqe(IoUringSqe {
+            opcode: IORING_OP_NOP,
+            user_data: 0xB102,
+            ..Default::default()
+        });
+        assert_eq!(ring.submit(2), 2);
+        assert!(
+            ring.rings.test_pop_cqe().is_none(),
+            "linked NOP must NOT run while POLL_ADD is still armed"
+        );
+        // Waking the poll posts its CQE first, then runs the linked NOP on io-wq.
+        mock.ready.store(POLLIN, Ordering::Release);
+        assert_eq!(mock.wq.wake_poll(u32::from(POLLIN)), 1);
+        ring.drain_poll_work();
+        drain_iowq();
+        let c1 = ring.rings.test_pop_cqe().expect("poll CQE");
+        let c2 = ring.rings.test_pop_cqe().expect("linked NOP CQE");
+        assert_eq!((c1.user_data, c1.res), (0xB101, i32::from(POLLIN)));
+        assert_eq!((c2.user_data, c2.res), (0xB102, 0));
+
+        // 2. Cancelled normal-linked POLL_ADD cancels its linked NOP (-ECANCELED).
+        mock.ready.store(0, Ordering::Release);
+        ring.rings.test_push_sqe(IoUringSqe {
+            opcode: IORING_OP_POLL_ADD,
+            flags: IOSQE_FIXED_FILE | IOSQE_IO_LINK,
+            fd: 0,
+            op_flags: u32::from(POLLIN),
+            user_data: 0xB111,
+            ..Default::default()
+        });
+        ring.rings.test_push_sqe(IoUringSqe {
+            opcode: IORING_OP_NOP,
+            user_data: 0xB112,
+            ..Default::default()
+        });
+        assert_eq!(ring.submit(2), 2);
+        assert!(ring.rings.test_pop_cqe().is_none());
+        ring.rings.test_push_sqe(IoUringSqe {
+            opcode: IORING_OP_POLL_REMOVE,
+            addr: 0xB111,
+            user_data: 0xB113,
+            ..Default::default()
+        });
+        assert_eq!(ring.submit(1), 1);
+        let c1 = ring.rings.test_pop_cqe().expect("cancelled poll CQE");
+        let c2 = ring.rings.test_pop_cqe().expect("cancelled linked NOP CQE");
+        let c3 = ring.rings.test_pop_cqe().expect("POLL_REMOVE CQE");
+        assert_eq!((c1.user_data, c1.res), (0xB111, canceled));
+        assert_eq!((c2.user_data, c2.res), (0xB112, canceled));
+        assert_eq!((c3.user_data, c3.res), (0xB113, 0));
+
+        // 3. Cancelled HARDLINK POLL_ADD still runs its linked NOP (res == 0).
+        ring.rings.test_push_sqe(IoUringSqe {
+            opcode: IORING_OP_POLL_ADD,
+            flags: IOSQE_FIXED_FILE | IOSQE_IO_HARDLINK,
+            fd: 0,
+            op_flags: u32::from(POLLIN),
+            user_data: 0xB121,
+            ..Default::default()
+        });
+        ring.rings.test_push_sqe(IoUringSqe {
+            opcode: IORING_OP_NOP,
+            user_data: 0xB122,
+            ..Default::default()
+        });
+        assert_eq!(ring.submit(2), 2);
+        assert!(ring.rings.test_pop_cqe().is_none());
+        ring.rings.test_push_sqe(IoUringSqe {
+            opcode: IORING_OP_POLL_REMOVE,
+            addr: 0xB121,
+            user_data: 0xB123,
+            ..Default::default()
+        });
+        assert_eq!(ring.submit(1), 1);
+        drain_iowq();
+        let mut cqes = alloc::vec![];
+        while let Some(c) = ring.rings.test_pop_cqe() {
+            cqes.push((c.user_data, c.res));
+        }
+        cqes.sort_unstable();
+        assert_eq!(
+            cqes,
+            alloc::vec![(0xB121, canceled), (0xB122, 0), (0xB123, 0)]
+        );
+
+        let submit_timeout_chain =
+            |ud_t: u64, ud_n: u64, flags: u8, deadline: u64, count: u64, etime_success: bool| {
+                let mut reqs = KVec::new();
+                reqs.try_push(IoReq::from_data_for_test(
+                    &ring,
+                    ud_t,
+                    IORING_OP_TIMEOUT,
+                    flags,
+                    None,
+                    req::OpData::Timeout(req::TimeoutPrep {
+                        clock: HrClock::Monotonic,
+                        deadline,
+                        count,
+                        etime_success,
+                    }),
+                ))
+                .unwrap();
+                reqs.try_push(IoReq::from_data_for_test(
+                    &ring,
+                    ud_n,
+                    IORING_OP_NOP,
+                    0,
+                    None,
+                    req::OpData::Nop,
+                ))
+                .unwrap();
+                let mut sg = SubmitGuard::lock(&ring);
+                ring.chain(&mut sg, reqs);
+                drop(sg);
+            };
+
+        // 4. [TIMEOUT | LINK (no ETIME_SUCCESS), NOP]: waits, then expiry breaks chain.
+        submit_timeout_chain(0xB201, 0xB202, IOSQE_IO_LINK, u64::MAX / 2, 0, false);
+        assert!(
+            ring.rings.test_pop_cqe().is_none(),
+            "linked NOP must NOT run while TIMEOUT is still armed"
+        );
+        let arm = timeout::front_timeout_for_test(&ring).expect("armed timeout");
+        arm.fire_for_test();
+        drop(arm);
+        timeout::reap_done_timeouts(&ring);
+        drain_iowq();
+        let c1 = ring.rings.test_pop_cqe().expect("timeout CQE");
+        let c2 = ring.rings.test_pop_cqe().expect("cancelled NOP CQE");
+        assert_eq!((c1.user_data, c1.res), (0xB201, etime));
+        assert_eq!((c2.user_data, c2.res), (0xB202, canceled));
+
+        // 5. [TIMEOUT | LINK (ETIME_SUCCESS), NOP]: waits, expiry posts -ETIME and runs NOP.
+        submit_timeout_chain(0xB211, 0xB212, IOSQE_IO_LINK, u64::MAX / 2, 0, true);
+        assert!(ring.rings.test_pop_cqe().is_none());
+        let arm = timeout::front_timeout_for_test(&ring).expect("armed timeout");
+        arm.fire_for_test();
+        drop(arm);
+        timeout::reap_done_timeouts(&ring);
+        drain_iowq();
+        let c1 = ring.rings.test_pop_cqe().expect("timeout CQE");
+        let c2 = ring.rings.test_pop_cqe().expect("continued NOP CQE");
+        assert_eq!((c1.user_data, c1.res), (0xB211, etime));
+        assert_eq!((c2.user_data, c2.res), (0xB212, 0));
+
+        // 6. [TIMEOUT | HARDLINK (no ETIME_SUCCESS), NOP]: expiry posts -ETIME and runs NOP.
+        submit_timeout_chain(0xB221, 0xB222, IOSQE_IO_HARDLINK, u64::MAX / 2, 0, false);
+        assert!(ring.rings.test_pop_cqe().is_none());
+        let arm = timeout::front_timeout_for_test(&ring).expect("armed timeout");
+        arm.fire_for_test();
+        drop(arm);
+        timeout::reap_done_timeouts(&ring);
+        drain_iowq();
+        let c1 = ring.rings.test_pop_cqe().expect("timeout CQE");
+        let c2 = ring.rings.test_pop_cqe().expect("hardlinked NOP CQE");
+        assert_eq!((c1.user_data, c1.res), (0xB221, etime));
+        assert_eq!((c2.user_data, c2.res), (0xB222, 0));
+
+        // 7. Count-based [TIMEOUT(count=1) | LINK, NOP]: count triggers res==0 and runs NOP.
+        submit_timeout_chain(0xB231, 0xB232, IOSQE_IO_LINK, u64::MAX / 2, 1, false);
+        assert!(ring.rings.test_pop_cqe().is_none());
+        ring.post_cqe(0xB230, 0, 0);
+        timeout::reap_done_timeouts(&ring);
+        drain_iowq();
+        let c0 = ring.rings.test_pop_cqe().expect("trigger CQE");
+        let c1 = ring.rings.test_pop_cqe().expect("count timeout CQE");
+        let c2 = ring.rings.test_pop_cqe().expect("linked NOP CQE");
+        assert_eq!((c0.user_data, c0.res), (0xB230, 0));
+        assert_eq!((c1.user_data, c1.res), (0xB231, 0));
+        assert_eq!((c2.user_data, c2.res), (0xB232, 0));
+
+        // 8. Already-expired [TIMEOUT(deadline=0, ETIME_SUCCESS) | LINK, NOP]:
+        //    posts -ETIME and continues chain synchronously!
+        submit_timeout_chain(0xB241, 0xB242, IOSQE_IO_LINK, 0, 0, true);
+        let c1 = ring.rings.test_pop_cqe().expect("expired timeout CQE");
+        let c2 = ring.rings.test_pop_cqe().expect("continued NOP CQE");
+        assert_eq!((c1.user_data, c1.res), (0xB241, etime));
+        assert_eq!((c2.user_data, c2.res), (0xB242, 0));
+        assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
+    }
+
+    /// Reproduces Finding #3: `POLL_ADD` on a ring's own fd (or mutual ring
+    /// polls) must not create a strong reference cycle that leaks the ring on
+    /// close, and task exit must cancel any armed polls/timeouts on open rings.
+    #[test]
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn poll_add_on_ring_fd_does_not_leak_ring() {
+        let _cur = crate::task::current::set_test_current(make_test_task());
+
+        // 1. Self-poll: close(ring_fd) frees the ring immediately without task exit.
+        let ring = IoRing::new_for_test(8, 16);
+        let weak = alloc::sync::Arc::downgrade(&ring);
+        let ring_file = make_mock_file(
+            InodeMode::regular(0o600),
+            flags::O_RDWR,
+            &IO_URING_FOPS,
+            ring.clone(),
+        );
+        let req = IoReq::from_data_for_test(
+            &ring,
+            0xC001,
+            IORING_OP_POLL_ADD,
+            0,
+            Some(ring_file.clone()),
+            req::OpData::PollAdd {
+                events: u32::from(POLLIN | POLLERR | POLLHUP),
+                multishot: false,
+            },
+        );
+        assert!(matches!(
+            poll::issue_poll_add(req, IssueFlags::NONBLOCK, None),
+            IssueResult::Queued
+        ));
+        assert_eq!(ring.polls.lock().len(), 1);
+        drop(ring);
+        crate::fs::file::fput_close_sync(ring_file);
+        assert!(
+            weak.upgrade().is_none(),
+            "IoRing leaked after closing self-polled ring fd"
+        );
+
+        // 2. Mutual ring poll (A <-> B): closing both frees both immediately,
+        //    and closing A wakes B's poll with POLLHUP without UAF.
+        let ring_a = IoRing::new_for_test(8, 16);
+        let ring_b = IoRing::new_for_test(8, 16);
+        let weak_a = alloc::sync::Arc::downgrade(&ring_a);
+        let weak_b = alloc::sync::Arc::downgrade(&ring_b);
+        let file_a = make_mock_file(
+            InodeMode::regular(0o600),
+            flags::O_RDWR,
+            &IO_URING_FOPS,
+            ring_a.clone(),
+        );
+        let file_b = make_mock_file(
+            InodeMode::regular(0o600),
+            flags::O_RDWR,
+            &IO_URING_FOPS,
+            ring_b.clone(),
+        );
+        let req_ab = IoReq::from_data_for_test(
+            &ring_a,
+            0xC101,
+            IORING_OP_POLL_ADD,
+            0,
+            Some(file_b.clone()),
+            req::OpData::PollAdd {
+                events: u32::from(POLLIN | POLLERR | POLLHUP),
+                multishot: false,
+            },
+        );
+        let req_ba = IoReq::from_data_for_test(
+            &ring_b,
+            0xC102,
+            IORING_OP_POLL_ADD,
+            0,
+            Some(file_a.clone()),
+            req::OpData::PollAdd {
+                events: u32::from(POLLIN | POLLERR | POLLHUP),
+                multishot: false,
+            },
+        );
+        assert!(matches!(
+            poll::issue_poll_add(req_ab, IssueFlags::NONBLOCK, None),
+            IssueResult::Queued
+        ));
+        assert!(matches!(
+            poll::issue_poll_add(req_ba, IssueFlags::NONBLOCK, None),
+            IssueResult::Queued
+        ));
+        drop(ring_a);
+        crate::fs::file::fput_close_sync(file_a);
+        assert!(
+            weak_a.upgrade().is_none(),
+            "ring A leaked after closing in mutual A<->B poll"
+        );
+        ring_b.drain_poll_work();
+        let hup = ring_b
+            .rings
+            .test_pop_cqe()
+            .expect("ring B poll must complete with POLLHUP when ring A closes");
+        assert_eq!((hup.user_data, hup.res), (0xC102, i32::from(POLLHUP)));
+        drop(ring_b);
+        crate::fs::file::fput_close_sync(file_b);
+        assert!(
+            weak_b.upgrade().is_none(),
+            "ring B leaked after closing in mutual A<->B poll"
+        );
+
+        // 3. Task exit (`task_cancel(false)`) cancels armed polls & timeouts
+        //    owned by the exiting task on a still-open shared ring.
+        let shared = IoRing::new_for_test(8, 16);
+        let mock = Arc::new(MockPollFile {
+            wq: WaitQueue::new(),
+            ready: AtomicU16::new(0),
+            fsync_calls: AtomicUsize::new(0),
+        });
+        let file = make_mock_file(
+            InodeMode::fifo(0o600),
+            flags::O_RDWR,
+            &MOCK_POLL_FOPS,
+            mock.clone(),
+        );
+        shared.set_fixed_files_for_test(alloc::vec![Some(file)]);
+        {
+            let _exiting = crate::task::current::set_test_current(make_test_task());
+            shared.rings.test_push_sqe(IoUringSqe {
+                opcode: IORING_OP_POLL_ADD,
+                flags: IOSQE_FIXED_FILE,
+                fd: 0,
+                op_flags: u32::from(POLLIN),
+                user_data: 0xC201,
+                ..Default::default()
+            });
+            assert_eq!(shared.submit(1), 1);
+            let treq = IoReq::from_data_for_test(
+                &shared,
+                0xC202,
+                IORING_OP_TIMEOUT,
+                0,
+                None,
+                req::OpData::Timeout(req::TimeoutPrep {
+                    clock: HrClock::Monotonic,
+                    deadline: u64::MAX / 2,
+                    count: 0,
+                    etime_success: false,
+                }),
+            );
+            assert!(matches!(
+                timeout::issue_timeout(treq, IssueFlags::NONBLOCK, None),
+                IssueResult::Queued
+            ));
+            assert!(!mock.wq.is_empty());
+            assert_eq!(shared.inflight.load(Ordering::Acquire), 1);
+
+            task_cancel(false);
+        }
+        assert!(mock.wq.is_empty(), "task exit must disarm task's PollArm");
+        assert!(shared.polls.lock().is_empty());
+        assert_eq!(shared.inflight.load(Ordering::Acquire), 0);
+        let mut cqes = alloc::vec![];
+        while let Some(c) = shared.rings.test_pop_cqe() {
+            cqes.push((c.user_data, c.res));
+        }
+        cqes.sort_unstable();
+        let canceled = KernelError::Canceled.to_errno_neg();
+        assert_eq!(cqes, alloc::vec![(0xC201, canceled), (0xC202, canceled)]);
+    }
+
+    /// Reproduces Finding #4: `IOSQE_IO_DRAIN` must wait for armed `POLL_ADD`
+    /// requests (both single-shot and multishot) until final completion or
+    /// cancellation.
+    #[test]
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn drain_waits_for_armed_poll() {
+        let _cur = crate::task::current::set_test_current(make_test_task());
+        let ring = IoRing::new_for_test(8, 16);
+        let mock = Arc::new(MockPollFile {
+            wq: WaitQueue::new(),
+            ready: AtomicU16::new(0),
+            fsync_calls: AtomicUsize::new(0),
+        });
+        let file = make_mock_file(
+            InodeMode::fifo(0o600),
+            flags::O_RDWR,
+            &MOCK_POLL_FOPS,
+            mock.clone(),
+        );
+        ring.set_fixed_files_for_test(alloc::vec![Some(file)]);
+
+        let drain_iowq = || {
+            if let Some(t) = crate::task::current::current().io_uring.get() {
+                t.drain_iowq_for_test();
+            }
+        };
+
+        // 1. Single-shot POLL_ADD + NOP | IOSQE_IO_DRAIN.
+        ring.rings.test_push_sqe(IoUringSqe {
+            opcode: IORING_OP_POLL_ADD,
+            flags: IOSQE_FIXED_FILE,
+            fd: 0,
+            op_flags: u32::from(POLLIN),
+            user_data: 0xD001,
+            ..Default::default()
+        });
+        ring.rings.test_push_sqe(IoUringSqe {
+            opcode: IORING_OP_NOP,
+            flags: IOSQE_IO_DRAIN,
+            user_data: 0xD002,
+            ..Default::default()
+        });
+        assert_eq!(ring.submit(2), 2);
+        assert!(
+            ring.rings.test_pop_cqe().is_none(),
+            "IOSQE_IO_DRAIN NOP must wait until armed POLL_ADD completes"
+        );
+        assert_eq!(ring.inflight.load(Ordering::Acquire), 1);
+
+        // Complete the poll -> flushes the deferred drain NOP!
+        mock.ready.store(POLLIN, Ordering::Release);
+        assert_eq!(mock.wq.wake_poll(u32::from(POLLIN)), 1);
+        ring.drain_poll_work();
+        drain_iowq();
+        let c1 = ring.rings.test_pop_cqe().expect("poll CQE");
+        let c2 = ring.rings.test_pop_cqe().expect("drained NOP CQE");
+        assert_eq!((c1.user_data, c1.res), (0xD001, i32::from(POLLIN)));
+        assert_eq!((c2.user_data, c2.res), (0xD002, 0));
+        assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
+
+        // 2. Multishot POLL_ADD + NOP | IOSQE_IO_DRAIN: intermediate multishot
+        //    CQE (`IORING_CQE_F_MORE`) must NOT release the drain!
+        mock.ready.store(0, Ordering::Release);
+        ring.rings.test_push_sqe(IoUringSqe {
+            opcode: IORING_OP_POLL_ADD,
+            flags: IOSQE_FIXED_FILE,
+            fd: 0,
+            len: IORING_POLL_ADD_MULTI,
+            op_flags: u32::from(POLLIN),
+            user_data: 0xD011,
+            ..Default::default()
+        });
+        ring.rings.test_push_sqe(IoUringSqe {
+            opcode: IORING_OP_NOP,
+            flags: IOSQE_IO_DRAIN,
+            user_data: 0xD012,
+            ..Default::default()
+        });
+        assert_eq!(ring.submit(2), 2);
+        assert!(ring.rings.test_pop_cqe().is_none());
+
+        // Intermediate multishot wake: posts MORE CQE, drain stays held!
+        mock.ready.store(POLLIN, Ordering::Release);
+        assert_eq!(mock.wq.wake_poll(u32::from(POLLIN)), 1);
+        ring.drain_poll_work();
+        drain_iowq();
+        let cm = ring.rings.test_pop_cqe().expect("multishot MORE CQE");
+        assert_eq!(cm.user_data, 0xD011);
+        assert_eq!(cm.res, i32::from(POLLIN));
+        assert_eq!(cm.flags, IORING_CQE_F_MORE);
+        assert!(
+            ring.rings.test_pop_cqe().is_none(),
+            "drain NOP must stay deferred after non-final multishot CQE"
+        );
+        assert_eq!(ring.inflight.load(Ordering::Acquire), 1);
+
+        // Cancel multishot poll -> releases inflight and runs deferred drain NOP!
+        assert_eq!(poll::cancel_polls(&ring, 0xD011, false), 1);
+        drain_iowq();
+        let cc = ring.rings.test_pop_cqe().expect("cancelled multishot CQE");
+        let cd = ring.rings.test_pop_cqe().expect("drained NOP CQE");
+        assert_eq!(
+            (cc.user_data, cc.res),
+            (0xD011, KernelError::Canceled.to_errno_neg())
+        );
+        assert_eq!((cd.user_data, cd.res), (0xD012, 0));
+        assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
+    }
+
+    /// Reproduces Finding #5: `IORING_TIMEOUT_ETIME_SUCCESS` must still post
+    /// `-ETIME` (not `0`) on expiry, in both the timer-callback and
+    /// already-expired paths, while allowing `IOSQE_CQE_SKIP_SUCCESS` to skip
+    /// the expiry CQE.
+    #[test]
+    fn timeout_etime_success_posts_etime_not_zero() {
+        let ring = IoRing::new_for_test(8, 16);
+        let etime = KernelError::TimerExpired.to_errno_neg();
+
+        // 1. Already-expired path (`deadline == 0`) with ETIME_SUCCESS.
+        let req_expired = IoReq::from_data_for_test(
+            &ring,
+            0xE001,
+            IORING_OP_TIMEOUT,
+            0,
+            None,
+            req::OpData::Timeout(req::TimeoutPrep {
+                clock: HrClock::Monotonic,
+                deadline: 0,
+                count: 0,
+                etime_success: true,
+            }),
+        );
+        match timeout::issue_timeout(req_expired, IssueFlags::NONBLOCK, None) {
+            IssueResult::Done(res) => assert_eq!(
+                res, etime,
+                "already-expired ETIME_SUCCESS timeout must return -ETIME"
+            ),
+            _ => panic!("already-expired timeout must complete synchronously"),
+        }
+
+        // 2. Already-expired + CQE_SKIP_SUCCESS: skipped iff ETIME_SUCCESS.
+        {
+            let mut s = ring.submit.lock();
+            ring.issue_req(
+                &mut s,
+                IoReq::from_data_for_test(
+                    &ring,
+                    0xE011,
+                    IORING_OP_TIMEOUT,
+                    IOSQE_CQE_SKIP_SUCCESS,
+                    None,
+                    req::OpData::Timeout(req::TimeoutPrep {
+                        clock: HrClock::Monotonic,
+                        deadline: 0,
+                        count: 0,
+                        etime_success: true,
+                    }),
+                ),
+            );
+            assert!(
+                ring.rings.test_pop_cqe().is_none(),
+                "already-expired ETIME_SUCCESS + CQE_SKIP_SUCCESS skips CQE"
+            );
+
+            ring.issue_req(
+                &mut s,
+                IoReq::from_data_for_test(
+                    &ring,
+                    0xE012,
+                    IORING_OP_TIMEOUT,
+                    IOSQE_CQE_SKIP_SUCCESS,
+                    None,
+                    req::OpData::Timeout(req::TimeoutPrep {
+                        clock: HrClock::Monotonic,
+                        deadline: 0,
+                        count: 0,
+                        etime_success: false,
+                    }),
+                ),
+            );
+            let cqe = ring
+                .rings
+                .test_pop_cqe()
+                .expect("already-expired non-ETIME_SUCCESS + CQE_SKIP_SUCCESS must post -ETIME");
+            assert_eq!((cqe.user_data, cqe.res), (0xE012, etime));
+        }
+
+        // 3. Armed HrTimer expiry callback path with ETIME_SUCCESS -> -ETIME.
+        let req_armed = IoReq::from_data_for_test(
+            &ring,
+            0xE002,
+            IORING_OP_TIMEOUT,
+            0,
+            None,
+            req::OpData::Timeout(req::TimeoutPrep {
+                clock: HrClock::Monotonic,
+                deadline: u64::MAX / 2,
+                count: 0,
+                etime_success: true,
+            }),
+        );
+        assert!(matches!(
+            timeout::issue_timeout(req_armed, IssueFlags::NONBLOCK, None),
+            IssueResult::Queued
+        ));
+        let arm = timeout::front_timeout_for_test(&ring).expect("TimeoutArm must be armed");
+        arm.fire_for_test();
+        drop(arm);
+        timeout::reap_done_timeouts(&ring);
+        let cqe = ring.rings.test_pop_cqe().expect("expired timeout CQE");
+        assert_eq!(cqe.user_data, 0xE002);
+        assert_eq!(
+            cqe.res, etime,
+            "timer-expired ETIME_SUCCESS timeout must post -ETIME"
+        );
+
+        // 4. Armed HrTimer expiry + CQE_SKIP_SUCCESS: skipped iff ETIME_SUCCESS.
+        let req_skip_ok = IoReq::from_data_for_test(
+            &ring,
+            0xE021,
+            IORING_OP_TIMEOUT,
+            IOSQE_CQE_SKIP_SUCCESS,
+            None,
+            req::OpData::Timeout(req::TimeoutPrep {
+                clock: HrClock::Monotonic,
+                deadline: u64::MAX / 2,
+                count: 0,
+                etime_success: true,
+            }),
+        );
+        assert!(matches!(
+            timeout::issue_timeout(req_skip_ok, IssueFlags::NONBLOCK, None),
+            IssueResult::Queued
+        ));
+        let arm = timeout::front_timeout_for_test(&ring).unwrap();
+        arm.fire_for_test();
+        drop(arm);
+        timeout::reap_done_timeouts(&ring);
+        assert!(
+            ring.rings.test_pop_cqe().is_none(),
+            "timer-expired ETIME_SUCCESS + CQE_SKIP_SUCCESS skips CQE"
+        );
+
+        let req_skip_fail = IoReq::from_data_for_test(
+            &ring,
+            0xE022,
+            IORING_OP_TIMEOUT,
+            IOSQE_CQE_SKIP_SUCCESS,
+            None,
+            req::OpData::Timeout(req::TimeoutPrep {
+                clock: HrClock::Monotonic,
+                deadline: u64::MAX / 2,
+                count: 0,
+                etime_success: false,
+            }),
+        );
+        assert!(matches!(
+            timeout::issue_timeout(req_skip_fail, IssueFlags::NONBLOCK, None),
+            IssueResult::Queued
+        ));
+        let arm = timeout::front_timeout_for_test(&ring).unwrap();
+        arm.fire_for_test();
+        drop(arm);
+        timeout::reap_done_timeouts(&ring);
+        let cqe = ring
+            .rings
+            .test_pop_cqe()
+            .expect("timer-expired non-ETIME_SUCCESS + CQE_SKIP_SUCCESS must post -ETIME");
+        assert_eq!((cqe.user_data, cqe.res), (0xE022, etime));
     }
 }

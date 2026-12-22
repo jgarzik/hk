@@ -11,11 +11,13 @@
 //! - its intrusive link for `Tctx.reqs` (`AsyncIo` completions) and its
 //!   in-flight accounting on `IoRing` and `Tctx`.
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use super::abi::*;
+use super::iowq::{self, IoWq};
 use super::opdef::{self, OpFlags};
 use super::rw::{RwData, RwMem};
 use super::tctx::{Tctx, tctx};
@@ -29,7 +31,6 @@ use crate::task::tasklist::{TaskRef, task_ref};
 use crate::task::{Cred, override_creds};
 use crate::time::hrtimer::HrClock;
 use crate::util::error::{KernelError, KernelResult};
-use crate::util::kmem::KVec;
 use crate::util::list::Link;
 
 /// Valid SQE flags (Linux `SQE_VALID_FLAGS`).
@@ -54,6 +55,86 @@ bitflags::bitflags! {
         /// Running as a member of a link chain (run to completion synchronously).
         const CHAIN         = 1 << 3;
     }
+}
+
+/// Remaining members of a link chain transferred onto an armed `PollArm` or
+/// `TimeoutArm`. Pre-boxed as an `iowq::Work` with the submitter's `IoWq`
+/// captured at arming time so completion dispatches or cancels the tail with
+/// zero allocation and runs user-context ops safely on `io-wq`.
+pub(super) struct ArmedTail {
+    work: Box<iowq::Work>,
+    wq: Arc<IoWq>,
+    unbound: bool,
+}
+
+impl ArmedTail {
+    /// Prepare `remaining` (in execution order) for asynchronous continuation
+    /// after an armed `POLL_ADD` or `TIMEOUT`. On error, returns the untouched
+    /// requests alongside the error so the caller can restore them and fail
+    /// the chain cleanly.
+    pub(super) fn prepare(mut remaining: Vec<IoReq>) -> Result<Self, (KernelError, Vec<IoReq>)> {
+        let mut unbound = false;
+        let mut wq_slot = None;
+        for req in remaining.iter_mut() {
+            let t = match req.prepare_async() {
+                Ok(t) => t,
+                Err(e) => return Err((e, remaining)),
+            };
+            if wq_slot.is_none() {
+                match t.io_wq() {
+                    Ok(wq) => wq_slot = Some(wq),
+                    Err(e) => return Err((e, remaining)),
+                }
+            }
+            unbound |= req.unbound();
+        }
+        let Some(wq) = wq_slot else {
+            return Err((KernelError::InvalidArgument, remaining));
+        };
+        let ring = remaining[0].ring.clone();
+        let mut uds = match crate::util::kmem::KVec::try_with_capacity(remaining.len()) {
+            Ok(v) => v,
+            Err(e) => return Err((e, remaining)),
+        };
+        for req in remaining.iter() {
+            let _ = uds.try_push(req.user_data);
+        }
+        for req in remaining.iter() {
+            req.count();
+        }
+        match iowq::Work::new(iowq::WorkKind::Chain(remaining)) {
+            Ok(work) => Ok(Self { work, wq, unbound }),
+            Err(e) => {
+                for &ud in uds.iter() {
+                    ring.post_cqe(ud, KernelError::Canceled.to_errno_neg(), 0);
+                }
+                Err((e, Vec::new()))
+            }
+        }
+    }
+
+    /// Dispatch this tail in thread context with NO ring completion/poll locks
+    /// held: queues onto `io-wq` if `continue_chain`, else cancels every
+    /// remaining request with `-ECANCELED`.
+    pub(super) fn dispatch(self, continue_chain: bool) {
+        if continue_chain {
+            self.wq.queue(self.work, self.unbound);
+        } else {
+            (*self.work).cancel();
+        }
+    }
+}
+
+/// Outcome of running one member of a link chain (`IoReq::run_linked`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LinkedOutcome {
+    /// Member completed successfully (or was hard-linked); continue the chain.
+    Continue,
+    /// Member failed (or short I/O without hardlink); cancel remaining members.
+    Failed,
+    /// Member armed asynchronously (`POLL_ADD` or `TIMEOUT`) and took
+    /// ownership of any remaining tail; caller must stop iterating.
+    Armed,
 }
 
 /// Result of issuing an [`IoReq`] via [`super::opdef::IoOpDef::issue`].
@@ -380,11 +461,30 @@ impl IoReq {
         }
     }
 
-    /// Post a CQE for `res` respecting `IOSQE_CQE_SKIP_SUCCESS`.
-    pub fn post_cqe_res(ring: &IoRing, user_data: u64, sqe_flags: u8, res: i32) {
-        if res < 0 || sqe_flags & IOSQE_CQE_SKIP_SUCCESS == 0 {
+    /// True if this is an `IORING_OP_TIMEOUT` with `IORING_TIMEOUT_ETIME_SUCCESS`.
+    pub(super) fn etime_success(&self) -> bool {
+        matches!(self.data, OpData::Timeout(p) if p.etime_success)
+    }
+
+    /// True if result `res` counts as success for `IOSQE_CQE_SKIP_SUCCESS` and
+    /// `IOSQE_IO_LINK` (Linux `REQ_F_FAIL` absent: non-negative, or `-ETIME`
+    /// with `IORING_TIMEOUT_ETIME_SUCCESS`).
+    #[inline]
+    pub(super) fn is_success(res: i32, etime_success: bool) -> bool {
+        res >= 0 || (etime_success && res == KernelError::TimerExpired.to_errno_neg())
+    }
+
+    /// Post a CQE for `res` respecting `IOSQE_CQE_SKIP_SUCCESS` based on
+    /// whether the operation succeeded (`ok`).
+    pub fn post_cqe_outcome(ring: &IoRing, user_data: u64, sqe_flags: u8, res: i32, ok: bool) {
+        if !ok || sqe_flags & IOSQE_CQE_SKIP_SUCCESS == 0 {
             ring.post_cqe(user_data, res, 0);
         }
+    }
+
+    /// Post a CQE for `res` respecting `IOSQE_CQE_SKIP_SUCCESS`.
+    pub fn post_cqe_res(ring: &IoRing, user_data: u64, sqe_flags: u8, res: i32) {
+        Self::post_cqe_outcome(ring, user_data, sqe_flags, res, res >= 0);
     }
 
     /// Run this request to completion inside an `io-wq` worker thread and post
@@ -393,13 +493,16 @@ impl IoReq {
         let ring = self.ring.clone();
         let ud = self.user_data;
         let sqe_flags = self.sqe_flags;
+        let etime_success = self.etime_success();
         let _creds = self.creds.clone().map(override_creds);
         let res = match opdef::op_def(self.opcode) {
             Some(def) => (def.issue)(self, IssueFlags::WORKER, None),
             None => IssueResult::Done(KernelError::InvalidArgument.to_errno_neg()),
         };
         match res {
-            IssueResult::Done(v) => Self::post_cqe_res(&ring, ud, sqe_flags, v),
+            IssueResult::Done(v) => {
+                Self::post_cqe_outcome(&ring, ud, sqe_flags, v, Self::is_success(v, etime_success));
+            }
             IssueResult::Queued => {}
             IssueResult::NeedAsync(_) => {
                 Self::post_cqe_res(&ring, ud, sqe_flags, KernelError::WouldBlock.to_errno_neg());
@@ -414,11 +517,18 @@ impl IoReq {
     }
 
     /// Run this request as a link-chain member, posting its CQE, and return
-    /// whether it broke the chain (Linux `req_set_fail`: an error or short
-    /// read/write unless `IOSQE_IO_HARDLINK` is set).
-    pub fn run_linked(self, held: Option<&mut Submit>) -> bool {
+    /// whether the chain continues, failed (Linux `req_set_fail`: error or
+    /// short read/write unless `IOSQE_IO_HARDLINK` is set), or armed
+    /// asynchronously (taking ownership of `tail_rev`, which holds the
+    /// remaining chain members in reverse execution order).
+    pub(super) fn run_linked(
+        self,
+        held: Option<&mut Submit>,
+        tail_rev: &mut Vec<IoReq>,
+    ) -> LinkedOutcome {
         let hard = self.sqe_flags & IOSQE_IO_HARDLINK != 0;
         let want = self.want();
+        let etime_success = self.etime_success();
         let ring = self.ring.clone();
         let ud = self.user_data;
         let sqe_flags = self.sqe_flags;
@@ -428,20 +538,38 @@ impl IoReq {
         } else {
             IssueFlags::CHAIN | IssueFlags::WORKER
         };
-        let res = match opdef::op_def(self.opcode) {
-            Some(def) => (def.issue)(self, flags, held),
-            None => IssueResult::Done(KernelError::InvalidArgument.to_errno_neg()),
+        let res = match self.opcode {
+            IORING_OP_POLL_ADD => {
+                super::poll::issue_poll_add_with_tail(self, flags, held, tail_rev)
+            }
+            IORING_OP_TIMEOUT => {
+                super::timeout::issue_timeout_with_tail(self, flags, held, tail_rev)
+            }
+            op => match opdef::op_def(op) {
+                Some(def) => (def.issue)(self, flags, held),
+                None => IssueResult::Done(KernelError::InvalidArgument.to_errno_neg()),
+            },
         };
         match res {
             IssueResult::Done(v) => {
-                Self::post_cqe_res(&ring, ud, sqe_flags, v);
-                !hard && (v < 0 || want.is_some_and(|w| (v as usize) < w))
+                let ok = Self::is_success(v, etime_success);
+                Self::post_cqe_outcome(&ring, ud, sqe_flags, v, ok);
+                let broke = !hard && (!ok || (v >= 0 && want.is_some_and(|w| (v as usize) < w)));
+                if broke {
+                    LinkedOutcome::Failed
+                } else {
+                    LinkedOutcome::Continue
+                }
             }
-            IssueResult::Queued => false,
+            IssueResult::Queued => LinkedOutcome::Armed,
             IssueResult::NeedAsync(_) => {
                 let v = KernelError::WouldBlock.to_errno_neg();
                 Self::post_cqe_res(&ring, ud, sqe_flags, v);
-                !hard
+                if hard {
+                    LinkedOutcome::Continue
+                } else {
+                    LinkedOutcome::Failed
+                }
             }
         }
     }
@@ -572,14 +700,21 @@ impl Drop for IoReq {
 
 /// Run a link chain of [`IoReq`]s in order inside an `io-wq` worker; a failed
 /// member (or short read/write) cancels the remainder with `-ECANCELED` unless
-/// `IOSQE_IO_HARDLINK` is set.
-pub fn run_chain(c: KVec<IoReq>) {
+/// `IOSQE_IO_HARDLINK` is set. If a member arms asynchronously (`POLL_ADD` or
+/// `TIMEOUT`), it takes ownership of the remaining tail and this function
+/// returns immediately.
+pub fn run_chain(mut c: Vec<IoReq>) {
+    c.reverse();
     let mut failed = false;
-    for req in c.into_vec() {
+    while let Some(req) = c.pop() {
         if failed {
             req.cancel();
-        } else {
-            failed = req.run_linked(None);
+            continue;
+        }
+        match req.run_linked(None, &mut c) {
+            LinkedOutcome::Continue => {}
+            LinkedOutcome::Failed => failed = true,
+            LinkedOutcome::Armed => break,
         }
     }
 }

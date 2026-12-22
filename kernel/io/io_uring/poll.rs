@@ -18,16 +18,20 @@
 //!   updates `PollArm.st`, drops `PollArm.st`, and schedules `PollArm.work` on
 //!   `SYSTEM_WQ` without ever sleeping, allocating, or touching `IoRing.polls`
 //!   or `IoRing.cq`.
-//! - No reference cycle: `PollArm` holds `Weak<IoRing>`, and `UringPollConsumer`
-//!   holds `Weak<PollArm>`. Disarming unlinks every `PollReg` (synchronizing
-//!   against any in-flight `wake()` under the `WaitQueue` lock) before dropping
-//!   `Arc<PollArm>`.
+//! - No reference cycle: `PollArm` holds `Weak<IoRing>` (and `Weak<Tctx>`),
+//!   `UringPollConsumer` holds `Weak<PollArm>`, and polling an `io_uring` fd
+//!   holds `Weak<IoRing>` + `Arc<WaitQueue>` (never a strong `FileRef`) so
+//!   self-poll and mutual ring-poll cycles cannot pin a ring's `File` alive.
+//!   Disarming unlinks every `PollReg` (synchronizing against any in-flight
+//!   `wake()` under the `WaitQueue` lock) before dropping `Arc<PollArm>`.
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::abi::*;
-use super::req::{IoReq, IssueFlags, IssueResult, OpData, done};
+use super::req::{ArmedTail, IoReq, IssueFlags, IssueResult, OpData, done};
+use super::tctx::{Tctx, tctx};
 use super::{IoRing, Submit};
 use crate::fs::FileRef;
 use crate::io::poll::{
@@ -57,17 +61,48 @@ struct PollArmState {
     woken_key: u32,
 }
 
+/// Target watched by one [`PollArm`].
+///
+/// Polling another (or the same) `io_uring` fd stores a `Weak<IoRing>` plus
+/// its `Arc<WaitQueue>` instead of a strong `FileRef`, so self-poll and mutual
+/// ring-poll never form a `FileRef` / `Arc<IoRing>` cycle that leaks ring
+/// pages and locked-memory charges on `close(fd)` or task exit.
+enum PollTarget {
+    File(FileRef),
+    Ring {
+        target: Weak<IoRing>,
+        wq: Arc<WaitQueue>,
+    },
+}
+
 /// One armed `IORING_OP_POLL_ADD` request backed by real [`PollReg`] entries.
 pub struct PollArm {
     ring: Weak<IoRing>,
+    owner_tctx: Weak<Tctx>,
     pub user_data: u64,
-    file: FileRef,
+    target: PollTarget,
     events: u32,
     multishot: bool,
     sqe_flags: u8,
+    /// Counted against `IoRing.inflight` while armed so `IOSQE_IO_DRAIN` waits
+    /// until final completion, cancellation, or teardown.
+    counted_ring: AtomicBool,
+    /// Optional linked chain tail waiting for this poll's final completion
+    /// (leaf mutex; always taken and dropped before dispatching to `io-wq`).
+    tail: Mutex<Option<ArmedTail>>,
     regs: Mutex<Vec<PollReg>>,
     st: IrqSpinlock<PollArmState>,
     work: Arc<IrqSpinlock<Work>>,
+}
+
+impl Drop for PollArm {
+    fn drop(&mut self) {
+        if *self.counted_ring.get_mut()
+            && let Some(ring) = self.ring.upgrade()
+        {
+            ring.inflight_put();
+        }
+    }
 }
 
 /// [`PollConsumer`] adapter for one [`PollArm`].
@@ -108,8 +143,9 @@ impl PollQueue for UringPollSink<'_> {
 impl PollArm {
     fn new(
         ring: &Arc<IoRing>,
+        owner_tctx: Weak<Tctx>,
         user_data: u64,
-        file: FileRef,
+        target: PollTarget,
         events: u32,
         multishot: bool,
         sqe_flags: u8,
@@ -126,17 +162,46 @@ impl PollArm {
         })?))?;
         let arm = try_arc(Self {
             ring: Arc::downgrade(ring),
+            owner_tctx,
             user_data,
-            file,
+            target,
             events,
             multishot,
             sqe_flags,
+            counted_ring: AtomicBool::new(false),
+            tail: Mutex::new(None),
             regs: Mutex::new(Vec::new()),
             st: IrqSpinlock::new(PollArmState::default()),
             work,
         })?;
         *arm_slot.lock() = Some(Arc::downgrade(&arm));
         Ok(arm)
+    }
+
+    /// Increment `ring.inflight` once when armed.
+    fn count_ring(&self, ring: &IoRing) {
+        if !self.counted_ring.swap(true, Ordering::AcqRel) {
+            ring.inflight_get();
+        }
+    }
+
+    /// Decrement `ring.inflight` at most once (on final completion, cancel, or
+    /// teardown — never on non-final multishot CQEs).
+    fn release_inflight(&self, ring: &IoRing) {
+        if self.counted_ring.swap(false, Ordering::AcqRel) {
+            ring.inflight_put();
+        }
+    }
+
+    /// Re-poll the underlying file or target `IoRing` without registering.
+    fn poll_target(&self) -> u16 {
+        match &self.target {
+            PollTarget::File(f) => f.poll(None),
+            PollTarget::Ring { target, .. } => match target.upgrade() {
+                Some(r) => r.poll_mask(),
+                None => POLLHUP,
+            },
+        }
     }
 
     /// Handle a wakeup under the polled file's `WaitQueue` lock (IRQ-safe).
@@ -222,7 +287,7 @@ pub(super) fn poll_complete_work(arm: &Arc<PollArm>) {
         return;
     }
 
-    let polled = u32::from(arm.file.poll(None)) & arm.events;
+    let polled = u32::from(arm.poll_target()) & arm.events;
 
     let (post_mask, finish_single, requeue) = {
         let mut st = arm.st.lock();
@@ -274,6 +339,12 @@ pub(super) fn poll_complete_work(arm: &Arc<PollArm>) {
         drop(dropped);
         if let Some(ring) = arm.ring.upgrade() {
             IoReq::post_cqe_res(&ring, arm.user_data, arm.sqe_flags, post_mask as i32);
+            if let Some(tail) = arm.tail.lock().take() {
+                tail.dispatch(true);
+            }
+            arm.release_inflight(&ring);
+        } else {
+            drop(arm.tail.lock().take());
         }
         return;
     }
@@ -312,17 +383,55 @@ pub fn prep_poll_add(
 /// `IORING_OP_POLL_ADD` issue: check immediate readiness while registering on
 /// the file's wait queues via [`PollReg`]. Ready single-shot polls complete
 /// immediately; otherwise the [`PollArm`] stays armed on `IoRing.polls`.
-pub fn issue_poll_add(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_poll_add(req: IoReq, flags: IssueFlags, held: Option<&mut Submit>) -> IssueResult {
+    let mut empty = Vec::new();
+    issue_poll_add_with_tail(req, flags, held, &mut empty)
+}
+
+/// `IORING_OP_POLL_ADD` issue with an optional reversed linked-chain tail
+/// (`tail_rev`). If the poll arms asynchronously, `tail_rev` is consumed and
+/// attached to the [`PollArm`] so the remaining linked SQEs wait for the
+/// poll's final completion instead of running immediately.
+pub(super) fn issue_poll_add_with_tail(
+    req: IoReq,
+    _flags: IssueFlags,
+    _held: Option<&mut Submit>,
+    tail_rev: &mut Vec<IoReq>,
+) -> IssueResult {
     let OpData::PollAdd { events, multishot } = req.data else {
         return done(Err(KernelError::InvalidArgument));
     };
     let Some(file) = req.file.clone() else {
         return done(Err(KernelError::BadFd));
     };
+    let owner_tctx = match req.tctx() {
+        Some(t) => t.clone(),
+        None => match tctx() {
+            Ok(t) => t,
+            Err(e) => return done(Err(e)),
+        },
+    };
+    if let Err(e) = owner_tctx.note_armed(&req.ring) {
+        return done(Err(e));
+    }
+
+    // Target io_uring files use `Weak<IoRing>` + `Arc<WaitQueue>` (no strong
+    // `FileRef` on `PollArm` or `PollReg`) to prevent self-poll / mutual-poll
+    // reference cycles.
+    let target_ring = super::get_io_uring(&file);
+    let target = match &target_ring {
+        Some(tr) => PollTarget::Ring {
+            target: Arc::downgrade(tr),
+            wq: tr.wq.clone(),
+        },
+        None => PollTarget::File(file),
+    };
+
     let arm = match PollArm::new(
         &req.ring,
+        Arc::downgrade(&owner_tctx),
         req.user_data,
-        file,
+        target,
         events,
         multishot,
         req.sqe_flags,
@@ -336,18 +445,37 @@ pub fn issue_poll_add(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>
     };
 
     let mut regs_guard = arm.regs.lock();
-    let (ready, sink_err) = {
-        let mut sink = UringPollSink {
-            regs: &mut regs_guard,
-            consumer,
-            error: None,
-        };
-        let mut pt = PollTable::new(&mut sink);
-        pt.key = events;
-        pt.hold_file(&arm.file);
-        let ready = u32::from(arm.file.poll(Some(&mut pt))) & events;
-        (ready, sink.error)
+    let (ready, sink_err) = match &arm.target {
+        PollTarget::Ring { wq, .. } => {
+            let mut err = None;
+            if regs_guard.try_reserve(1).is_err() {
+                err = Some(KernelError::OutOfMemory);
+            } else {
+                match PollReg::register(wq, consumer, PollOwner::Object { _obj: wq.clone() }) {
+                    Ok(reg) => regs_guard.push(reg),
+                    Err(e) => err = Some(e),
+                }
+            }
+            let ready = target_ring
+                .as_ref()
+                .map_or(u32::from(POLLHUP), |tr| u32::from(tr.poll_mask()))
+                & events;
+            (ready, err)
+        }
+        PollTarget::File(f) => {
+            let mut sink = UringPollSink {
+                regs: &mut regs_guard,
+                consumer,
+                error: None,
+            };
+            let mut pt = PollTable::new(&mut sink);
+            pt.key = events;
+            pt.hold_file(f);
+            let ready = u32::from(f.poll(Some(&mut pt))) & events;
+            (ready, sink.error)
+        }
     };
+    drop(target_ring);
 
     if let Some(e) = sink_err {
         arm.st.lock().completed = true;
@@ -373,9 +501,45 @@ pub fn issue_poll_add(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>
         return IssueResult::Done(ready as i32);
     }
 
+    // Transfer any remaining linked chain onto this armed `PollArm` BEFORE
+    // making `arm` visible on `ring.polls`.
+    let mut prepared_tail = None;
+    if !tail_rev.is_empty() {
+        let mut remaining = core::mem::take(tail_rev);
+        remaining.reverse();
+        match ArmedTail::prepare(remaining) {
+            Ok(t) => prepared_tail = Some(t),
+            Err((e, mut back)) => {
+                back.reverse();
+                *tail_rev = back;
+                arm.st.lock().completed = true;
+                for reg in regs_guard.iter() {
+                    reg.unlink();
+                }
+                let dropped = core::mem::take(&mut *regs_guard);
+                drop(regs_guard);
+                drop(dropped);
+                return done(Err(e));
+            }
+        }
+    }
+    if let Some(t) = prepared_tail {
+        *arm.tail.lock() = Some(t);
+    }
+
     // Arm on `ring.polls` while holding `regs_guard` so any racing wakeup's
     // `poll_complete_work` waits until `arm` is visible in `ring.polls`.
-    let push_res = req.ring.polls.lock().try_push(arm.clone());
+    // Increment `ring.inflight` while holding `ring.polls` so a subsequent
+    // `IOSQE_IO_DRAIN` sees `inflight > 0` and concurrent cancel cannot drop
+    // `inflight` before it is accounted.
+    let push_res = {
+        let mut polls = req.ring.polls.lock();
+        let r = polls.try_push(arm.clone());
+        if r.is_ok() {
+            arm.count_ring(&req.ring);
+        }
+        r
+    };
     if let Err(e) = push_res {
         arm.st.lock().completed = true;
         for reg in regs_guard.iter() {
@@ -384,6 +548,9 @@ pub fn issue_poll_add(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>
         let dropped = core::mem::take(&mut *regs_guard);
         drop(regs_guard);
         drop(dropped);
+        if let Some(tail) = arm.tail.lock().take() {
+            tail.dispatch(false);
+        }
         return done(Err(e));
     }
 
@@ -457,10 +624,41 @@ pub fn cancel_polls(ring: &IoRing, target: u64, all: bool) -> i32 {
     for arm in removed.into_vec() {
         if arm.disarm_for_cancel() {
             ring.post_cqe(arm.user_data, KernelError::Canceled.to_errno_neg(), 0);
+            if let Some(tail) = arm.tail.lock().take() {
+                tail.dispatch(arm.sqe_flags & IOSQE_IO_HARDLINK != 0);
+            }
+            arm.release_inflight(ring);
             cancelled += 1;
         }
     }
     cancelled
+}
+
+/// Cancel every armed [`PollArm`] on `ring` submitted by `tctx` (called on
+/// task exit/exec via `Tctx::cancel`).
+pub fn cancel_tctx_polls(ring: &IoRing, owner: &Tctx) {
+    let mut removed = KVec::<Arc<PollArm>>::new();
+    {
+        let mut polls = ring.polls.lock();
+        let matching = polls
+            .iter()
+            .filter(|a| core::ptr::eq(a.owner_tctx.as_ptr(), owner))
+            .count();
+        let _ = removed.try_reserve(matching);
+        polls.retain(|arm| {
+            !(core::ptr::eq(arm.owner_tctx.as_ptr(), owner)
+                && removed.try_push(arm.clone()).is_ok())
+        });
+    }
+    for arm in removed.into_vec() {
+        if arm.disarm_for_cancel() {
+            ring.post_cqe(arm.user_data, KernelError::Canceled.to_errno_neg(), 0);
+            if let Some(tail) = arm.tail.lock().take() {
+                tail.dispatch(false);
+            }
+            arm.release_inflight(ring);
+        }
+    }
 }
 
 /// Disarm every remaining [`PollArm`] on `ring` during close / drop.
@@ -471,5 +669,7 @@ pub fn teardown_polls(ring: &IoRing) {
     };
     for arm in pending.into_vec() {
         let _ = arm.disarm_for_cancel();
+        drop(arm.tail.lock().take());
+        arm.release_inflight(ring);
     }
 }

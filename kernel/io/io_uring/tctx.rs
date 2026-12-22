@@ -47,6 +47,10 @@ pub struct Tctx {
     /// Rings where this task has (or had) deferred (`IOSQE_IO_DRAIN`)
     /// requests so `cancel` can drain and cancel them on exit/exec.
     deferred: crate::sync::Mutex<KVec<Weak<IoRing>>>,
+    /// Rings where this task has armed `POLL_ADD` or `TIMEOUT` requests so
+    /// `cancel` can disarm and cancel them on exit/exec (leaf mutex; taken
+    /// only to register/drain the list, never held across ring cancellation).
+    armed: crate::sync::Mutex<KVec<Weak<IoRing>>>,
     /// Its io-wq, made by its first request that needs one and gone at
     /// exit or exec (Linux tctx->io_wq, tctx->in_cancel)
     io_wq: WqSlot<IoWq>,
@@ -144,6 +148,7 @@ impl Tctx {
             idle: WaitQueue::new(),
             polled: crate::sync::Mutex::new(KVec::new()),
             deferred: crate::sync::Mutex::new(KVec::new()),
+            armed: crate::sync::Mutex::new(KVec::new()),
             io_wq: WqSlot::new(),
         })?;
         // Named weakly: a queued callback never keeps the context alive
@@ -203,6 +208,11 @@ impl Tctx {
         note_live(&mut self.deferred.lock(), r)
     }
 
+    /// Note that the task armed a `POLL_ADD` or `TIMEOUT` request on `r`
+    pub fn note_armed(&self, r: &Arc<IoRing>) -> KernelResult<()> {
+        note_live(&mut self.armed.lock(), r)
+    }
+
     /// Cancel any deferred requests owned by this task across rings it
     /// submitted to (prevents pre-exec deferred requests surviving exec)
     fn cancel_deferred(&self) {
@@ -210,6 +220,26 @@ impl Tctx {
         prune(&mut l);
         for r in l.iter().filter_map(Weak::upgrade) {
             r.cancel_tctx_deferred(self);
+        }
+    }
+
+    /// Cancel any armed `PollArm` or `TimeoutArm` requests owned by this task
+    /// across rings it submitted to (Linux `io_uring_cancel_generic`). Drains
+    /// `self.armed` without allocation and releases the lock before touching
+    /// any ring lock (keeps `Tctx.armed` a strict leaf).
+    fn cancel_armed(&self) {
+        let rings = core::mem::replace(&mut *self.armed.lock(), KVec::new());
+        for r in rings.into_vec().into_iter().filter_map(|w| w.upgrade()) {
+            super::poll::cancel_tctx_polls(&r, self);
+            super::timeout::cancel_tctx_timeouts(&r, self);
+        }
+    }
+
+    /// Drive all queued `io-wq` work synchronously (host unit tests).
+    #[cfg(test)]
+    pub(super) fn drain_iowq_for_test(&self) {
+        if let Ok(Some(wq)) = self.io_wq.get_live() {
+            wq.drain_for_test();
         }
     }
 
@@ -236,6 +266,7 @@ impl Tctx {
             wq.cancel();
         }
         self.cancel_deferred();
+        self.cancel_armed();
         loop {
             task_work_run();
             self.poll_rings();
