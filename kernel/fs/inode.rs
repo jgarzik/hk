@@ -183,35 +183,88 @@ pub struct Found {
     pub d_time: u64,
 }
 
-/// Inode operations trait - filesystem-specific behavior
-pub trait InodeOps: Send + Sync {
-    /// Look up a child entry in a directory inode
-    fn lookup(&self, dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError>;
-
-    /// [`InodeOps::lookup`] as the dcache asks it (Linux ->lookup): a
-    /// filesystem that keeps negative dentries (one its d_revalidate
-    /// can tell is stale) answers a missing name with `inode` None,
-    /// both stamped with `d_time`. Default: `lookup`, ENOENT caching
-    /// nothing (Linux procfs's ERR_PTR(-ENOENT); a negative dentry
-    /// killed at its last put, ramfs's always_delete_dentry).
-    fn lookup_neg(&self, dir: &Inode, name: &[u8]) -> Result<Found, KernelError> {
-        Ok(Found {
-            inode: Some(self.lookup(dir, name)?),
+impl Found {
+    /// Positive lookup result with `d_time = 0`
+    #[inline]
+    pub fn positive(inode: InodeRef) -> Self {
+        Self {
+            inode: Some(inode),
             d_time: 0,
-        })
+        }
     }
 
-    /// Lookup variant invoked by VFS `d_alloc_lookup` that indicates whether
-    /// the lookup is part of a path walk that will subsequently run `d_manage`
-    /// (`may_automount = true`) vs a create/unlink/rename lookup (`false`).
-    fn lookup_for_walk(
+    /// Positive lookup result stamped with `d_time`
+    #[inline]
+    pub fn positive_at(inode: InodeRef, d_time: u64) -> Self {
+        Self {
+            inode: Some(inode),
+            d_time,
+        }
+    }
+
+    /// Negative dentry lookup result stamped with `d_time`
+    #[inline]
+    pub fn negative(d_time: u64) -> Self {
+        Self {
+            inode: None,
+            d_time,
+        }
+    }
+}
+
+/// Attribute change request (Linux `struct iattr`).
+///
+/// Passed through [`notify_change`] to [`InodeOps::setattr`], unifying chmod,
+/// chown, utimes/utimensat, and truncate/`O_TRUNC` onto one VFS interface.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Iattr {
+    /// New permission bits (lower 12 bits; file type `S_IFMT` is preserved) (`ATTR_MODE`)
+    pub mode: Option<u16>,
+    /// New owner UID (`ATTR_UID`)
+    pub uid: Option<Uid>,
+    /// New owner GID (`ATTR_GID`)
+    pub gid: Option<Gid>,
+    /// New file size (`ATTR_SIZE`)
+    pub size: Option<u64>,
+    /// New access time (`ATTR_ATIME`)
+    pub atime: Option<Timespec>,
+    /// New modification time (`ATTR_MTIME`)
+    pub mtime: Option<Timespec>,
+    /// New status change time (`ATTR_CTIME`)
+    pub ctime: Option<Timespec>,
+    /// Explicit user-supplied atime (`ATTR_ATIME_SET` / `ATTR_TIMES_SET`)
+    pub atime_set: bool,
+    /// Explicit user-supplied mtime (`ATTR_MTIME_SET` / `ATTR_TIMES_SET`)
+    pub mtime_set: bool,
+    /// Touch-style timestamp update (`ATTR_TOUCH`: `utimes(..., NULL)` or both `UTIME_NOW`)
+    pub touch: bool,
+    /// Clear set-user-ID bit (`ATTR_KILL_SUID`)
+    pub kill_suid: bool,
+    /// Clear set-group-ID bit (`ATTR_KILL_SGID`)
+    pub kill_sgid: bool,
+    /// Clear `security.capability` file capabilities (`ATTR_KILL_PRIV`)
+    pub kill_priv: bool,
+    /// Bypass permission checks in [`setattr_prepare`] (`ATTR_FORCE`)
+    pub force: bool,
+    /// Attribute change comes from `open(..., O_TRUNC)` (`ATTR_OPEN`)
+    pub open: bool,
+}
+
+/// Inode operations trait - filesystem-specific behavior
+pub trait InodeOps: Send + Sync {
+    /// Look up child `name` in directory `dir` (Linux `i_op->lookup`).
+    ///
+    /// Filesystems that cache negative dentries (vfat, kernfs, cgroupfs, ext4)
+    /// return `Ok(Found::negative(d_time))`; filesystems that do not return
+    /// `Err(KernelError::NotFound)`. `flags` carries the walk's [`LookupBits`]
+    /// (e.g., `LookupBits::AUTOMOUNT` for traversal lookups that may trigger
+    /// autofs indirect mounts, `LookupBits::CREATE` / `LookupBits::RENAME_TARGET`).
+    fn lookup(
         &self,
         dir: &Inode,
         name: &[u8],
-        _may_automount: bool,
-    ) -> Result<Found, KernelError> {
-        self.lookup_neg(dir, name)
-    }
+        flags: super::dentry::LookupBits,
+    ) -> Result<Found, KernelError>;
 
     /// A directory that is permanently empty (Linux is_empty_dir_inode:
     /// make_empty_dir_inode's operations), so a mount on it hides
@@ -228,14 +281,6 @@ pub trait InodeOps: Send + Sync {
         super::dac::generic_permission(cred, inode, mask)
     }
 
-    /// Whether attributes may change at all (Linux ->setattr refusing
-    /// before setattr_prepare): chmod, chown and utimes ask first.
-    /// Default yes; the shared anonymous inode refuses (EOPNOTSUPP).
-    fn setattr_ok(&self, inode: &Inode) -> Result<(), KernelError> {
-        let _ = inode;
-        Ok(())
-    }
-
     /// A time update (Linux ->update_time, else generic_update_time):
     /// atime, or mtime and ctime, become `now`. A filesystem with
     /// coarser times or times of its own on disk overrides it (vfat).
@@ -243,48 +288,17 @@ pub trait InodeOps: Send + Sync {
         generic_update_time(inode, what, now);
     }
 
-    /// A setattr's end (Linux ->setattr: utimes, truncate, chmod, chown),
-    /// under i_rwsem, after the VFS's checks and its changes of mode,
-    /// ids and size: the times it computed (ATTR_ATIME, ATTR_MTIME,
-    /// ATTR_CTIME) set, and the inode kept (a filesystem with its own
-    /// copy saves it: kernfs's kn->iattr; vfat marks it dirty). Default
-    /// setattr_copy's times.
-    fn setattr(
-        &self,
-        inode: &Inode,
-        atime: Option<Timespec>,
-        mtime: Option<Timespec>,
-        ctime: Option<Timespec>,
-    ) {
-        setattr_copy_times(inode, atime, mtime, ctime);
+    /// Apply attribute changes under exclusive `i_rwsem` (Linux `i_op->setattr`):
+    /// handles chmod, chown, utimes/utimensat, and truncate/`O_TRUNC`.
+    /// Default: [`simple_setattr`] (`setattr_prepare` + reject size + `setattr_copy`).
+    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
+        simple_setattr(inode, attr)
     }
 
     /// Create a new file in a directory
     fn create(&self, dir: &Inode, name: &[u8], mode: InodeMode) -> Result<InodeRef, KernelError> {
         let _ = (dir, name, mode);
         Err(KernelError::OperationNotSupported)
-    }
-
-    /// chmod to `perm` may change the mode (after the owner check; Linux
-    /// ->setattr refusing ATTR_MODE); default yes
-    fn chmod_ok(&self, inode: &Inode, perm: u16) -> Result<(), KernelError> {
-        let _ = (inode, perm);
-        Ok(())
-    }
-
-    /// chown may change the owner or group (after the owner checks;
-    /// Linux ->setattr refusing ATTR_UID / ATTR_GID); default yes
-    fn chown_ok(&self, inode: &Inode) -> Result<(), KernelError> {
-        let _ = inode;
-        Ok(())
-    }
-
-    /// chown is about to set the owner (`uid`) and/or the group (`gid`),
-    /// under i_rwsem, before it does (Linux ->setattr seeing ATTR_UID /
-    /// ATTR_GID ahead of simple_setattr: tracefs pins them). Default
-    /// nothing.
-    fn setattr_ids(&self, inode: &Inode, uid: bool, gid: bool) {
-        let _ = (inode, uid, gid);
     }
 
     /// A new regular file of `dir`'s file system with no name (nlink 0)
@@ -407,15 +421,6 @@ pub trait InodeOps: Send + Sync {
         len: u64,
     ) -> Result<(), KernelError> {
         let _ = (inode, mode, offset, len);
-        Err(KernelError::OperationNotSupported)
-    }
-
-    /// Truncate or extend a file to a specified length
-    ///
-    /// If the file was larger than length, the extra data is discarded.
-    /// If the file was shorter, it is extended with null bytes.
-    fn truncate(&self, inode: &InodeRef, length: u64) -> Result<(), KernelError> {
-        let _ = (inode, length);
         Err(KernelError::OperationNotSupported)
     }
 
@@ -585,6 +590,10 @@ impl InodeTime {
 
 /// Bits of `Inode.i_flags`
 pub mod iflags {
+    /// Append-only file (Linux `S_APPEND`): attribute changes and truncate refused
+    pub const S_APPEND: u32 = 1 << 2;
+    /// Immutable file (Linux `S_IMMUTABLE`): no writes or attribute changes
+    pub const S_IMMUTABLE: u32 = 1 << 3;
     /// A removed directory (Linux S_DEAD): set by rmdir, or a rename
     /// replacing it, under its i_rwsem; mount refuses it
     pub const S_DEAD: u32 = 1 << 4;
@@ -1472,6 +1481,27 @@ impl Inode {
         }
     }
 
+    /// Immutable inode (Linux `IS_IMMUTABLE`)
+    pub fn is_immutable(&self) -> bool {
+        self.iflag(iflags::S_IMMUTABLE)
+    }
+
+    /// Mark an inode immutable (`S_IMMUTABLE`)
+    pub fn set_immutable(&self, on: bool) {
+        self.set_iflag(iflags::S_IMMUTABLE, on);
+    }
+
+    /// Append-only inode (Linux `IS_APPEND`)
+    pub fn is_append(&self) -> bool {
+        self.iflag(iflags::S_APPEND)
+    }
+
+    /// Mark an inode append-only (`S_APPEND`)
+    #[cfg_attr(not(test), expect(dead_code, reason = "S_APPEND setter for chattr/+a"))]
+    pub fn set_append(&self, on: bool) {
+        self.set_iflag(iflags::S_APPEND, on);
+    }
+
     /// Mark a removed directory dead (caller holds its i_rwsem)
     pub fn set_dead(&self) {
         self.set_iflag(iflags::S_DEAD, true);
@@ -1613,17 +1643,6 @@ impl Inode {
             return;
         }
         self.i_op().update_time(self, TimeUpdate::CMtime, now);
-    }
-
-    /// Times from a setattr (utimes, truncate, chmod, chown) through the
-    /// filesystem (Linux notify_change -> ->setattr), under i_rwsem
-    pub fn set_times(
-        &self,
-        atime: Option<Timespec>,
-        mtime: Option<Timespec>,
-        ctime: Option<Timespec>,
-    ) {
-        self.i_op().setattr(self, atime, mtime, ctime);
     }
 
     /// An access through `mnt` (Linux touch_atime): atime becomes the
@@ -1947,7 +1966,12 @@ impl Drop for InodeLockShared<'_> {
 pub struct NullInodeOps;
 
 impl InodeOps for NullInodeOps {
-    fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+    fn lookup(
+        &self,
+        _dir: &Inode,
+        _name: &[u8],
+        _flags: super::dentry::LookupBits,
+    ) -> Result<Found, KernelError> {
         Err(KernelError::OperationNotSupported)
     }
 }
@@ -1962,22 +1986,255 @@ pub enum TimeUpdate {
     CMtime,
 }
 
-/// Linux setattr_copy's times: those given are set
-pub fn setattr_copy_times(
-    inode: &Inode,
-    atime: Option<Timespec>,
-    mtime: Option<Timespec>,
-    ctime: Option<Timespec>,
-) {
-    if let Some(t) = atime {
-        inode.set_atime(t);
+/// Validate an attribute change with explicit credentials (Linux
+/// `setattr_prepare`, `fs/attr.c`).
+///
+/// Checks in Linux's exact errno order:
+/// 1. `S_IMMUTABLE` -> `EPERM`
+/// 2. `S_APPEND` -> `EPERM` (for mode/uid/gid/size/explicit-times/touch)
+/// 3. `S_SWAPFILE` on size change -> `ETXTBSY`
+/// 4. Unless `attr.force`:
+///    a. `ATTR_UID`: owner keeping same uid or `CAP_CHOWN` -> `EPERM`
+///    b. `ATTR_GID`: owner keeping same gid / in target group or `CAP_CHOWN` -> `EPERM`
+///    c. `ATTR_MODE`: owner or `CAP_FOWNER` -> `EPERM`
+///    d. `ATTR_ATIME_SET` / `ATTR_MTIME_SET`: owner or `CAP_FOWNER` -> `EPERM`
+///    e. `ATTR_TOUCH`: owner or `CAP_FOWNER`, else `MAY_WRITE` -> `EACCES` / `EROFS`
+/// 5. `ATTR_SIZE`: [`Inode::newsize_ok`] (`RLIMIT_FSIZE` -> `SIGXFSZ`+`EFBIG`,
+///    `s_maxbytes` -> `EFBIG`, `S_SWAPFILE` -> `ETXTBSY`)
+pub fn setattr_prepare_as(c: &Cred, inode: &Inode, attr: &Iattr) -> Result<(), KernelError> {
+    if inode.is_immutable() {
+        return Err(KernelError::NotPermitted);
     }
-    if let Some(t) = mtime {
-        inode.set_mtime(t);
+    if inode.is_append()
+        && (attr.mode.is_some()
+            || attr.uid.is_some()
+            || attr.gid.is_some()
+            || attr.size.is_some()
+            || attr.atime_set
+            || attr.mtime_set
+            || attr.touch)
+    {
+        return Err(KernelError::NotPermitted);
     }
-    if let Some(t) = ctime {
-        inode.set_ctime(t);
+    if attr.size.is_some() && inode.is_swapfile() {
+        return Err(KernelError::TextBusy);
     }
+
+    if !attr.force {
+        if let Some(uid) = attr.uid
+            && !super::dac::chown_ok(c, inode, uid)
+        {
+            return Err(KernelError::NotPermitted);
+        }
+        if let Some(gid) = attr.gid
+            && !super::dac::chgrp_ok(c, inode, gid)
+        {
+            return Err(KernelError::NotPermitted);
+        }
+        if attr.mode.is_some() && !super::dac::owner_or_capable(c, inode) {
+            return Err(KernelError::NotPermitted);
+        }
+        if (attr.atime_set || attr.mtime_set) && !super::dac::owner_or_capable(c, inode) {
+            return Err(KernelError::NotPermitted);
+        }
+        if attr.touch && !super::dac::owner_or_capable(c, inode) {
+            super::dac::permission_as(c, inode, super::dac::MAY_WRITE)?;
+        }
+    }
+
+    if let Some(size) = attr.size {
+        inode.newsize_ok(size)?;
+    }
+    Ok(())
+}
+
+/// Validate an attribute change for the current task (Linux `setattr_prepare`).
+pub fn setattr_prepare(inode: &Inode, attr: &Iattr) -> Result<(), KernelError> {
+    setattr_prepare_as(&super::dac::cred(), inode, attr)
+}
+
+/// Apply validated attribute fields (`mode`, `uid`, `gid`, `atime`, `mtime`,
+/// `ctime`) to `inode` (Linux `setattr_copy`). Does not modify `size` (handled
+/// by the filesystem's `setattr` implementation).
+pub fn setattr_copy(inode: &Inode, attr: &Iattr) {
+    if let Some(uid) = attr.uid {
+        inode.set_uid(uid);
+    }
+    if let Some(gid) = attr.gid {
+        inode.set_gid(gid);
+    }
+    if let Some(atime) = attr.atime {
+        inode.set_atime(atime);
+    }
+    if let Some(mtime) = attr.mtime {
+        inode.set_mtime(mtime);
+    }
+    if let Some(ctime) = attr.ctime {
+        inode.set_ctime(ctime);
+    }
+    if let Some(perm) = attr.mode {
+        inode.set_mode_perm(perm);
+    }
+}
+
+/// Default [`InodeOps::setattr`] implementation (Linux `simple_setattr`):
+/// validates via [`setattr_prepare`], rejects size changes with
+/// `OperationNotSupported`, and copies the remaining attributes via
+/// [`setattr_copy`].
+pub fn simple_setattr(inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
+    setattr_prepare(inode, attr)?;
+    if attr.size.is_some() {
+        return Err(KernelError::OperationNotSupported);
+    }
+    setattr_copy(inode, attr);
+    Ok(())
+}
+
+/// Apply an attribute change to `inode` through its filesystem's
+/// [`InodeOps::setattr`] (Linux `notify_change`, `fs/attr.c`).
+///
+/// Caller MUST hold `inode.lock()` (exclusive `i_rwsem`).
+///
+/// Preserves exact Linux semantics:
+/// - Checks `S_IMMUTABLE` (`EPERM`), `S_APPEND` (`EPERM`), and `S_SWAPFILE`
+///   on size changes (`ETXTBSY`).
+/// - Translates `kill_suid` / `kill_sgid` into an implied `mode` update
+///   (unless an explicit `mode` was already provided).
+/// - Strips `S_ISGID` on explicit `mode` updates when the caller is neither
+///   in the target group nor holds `CAP_FSETID` (unless `force`).
+/// - Fills `ctime` (and `mtime` when `size` changes) with a single timestamp
+///   sampled under `i_rwsem` so timestamps never move backwards.
+/// - Dispatches to `inode.i_op().setattr(inode, &attr)`.
+/// - On success, strips `security.capability` when `kill_priv` is set and
+///   emits `IN_ATTRIB` / `IN_MODIFY` / `IN_ACCESS` inotify events.
+pub fn notify_change(inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
+    use super::dac::{S_ISGID, S_ISUID, S_IXGRP, cred, in_group_or_capable, kill_fcap};
+    use crate::io::inotify::{IN_ACCESS, IN_ATTRIB, IN_MODIFY, notify_inode};
+
+    if inode.is_immutable() {
+        return Err(KernelError::NotPermitted);
+    }
+    if inode.is_append()
+        && (attr.mode.is_some()
+            || attr.uid.is_some()
+            || attr.gid.is_some()
+            || attr.size.is_some()
+            || attr.atime_set
+            || attr.mtime_set
+            || attr.touch)
+    {
+        return Err(KernelError::NotPermitted);
+    }
+    if attr.size.is_some() && inode.is_swapfile() {
+        return Err(KernelError::TextBusy);
+    }
+
+    let mut local = *attr;
+    let c = cred();
+
+    // Sample one timestamp under i_rwsem if any field needs current time.
+    let size_changed = local.size.is_some_and(|sz| sz != inode.get_size());
+    let needs_now = local.touch
+        || size_changed
+        || (local.ctime.is_none()
+            && (local.mode.is_some()
+                || local.uid.is_some()
+                || local.gid.is_some()
+                || local.atime.is_some()
+                || local.mtime.is_some()
+                || local.kill_suid
+                || local.kill_sgid));
+    let now = needs_now.then(|| crate::time::TIMEKEEPER.current_time());
+
+    if local.touch
+        && let Some(t) = now
+    {
+        if local.atime.is_none() {
+            local.atime = Some(t);
+        }
+        if local.mtime.is_none() {
+            local.mtime = Some(t);
+        }
+        if local.ctime.is_none() {
+            local.ctime = Some(t);
+        }
+    }
+
+    // Translate ATTR_KILL_SUID / ATTR_KILL_SGID into an explicit mode change
+    // when no explicit mode was provided (Linux notify_change).
+    if local.mode.is_none() && (local.kill_suid || local.kill_sgid) {
+        let p = inode.mode().perm();
+        let mut kill = 0u16;
+        if local.kill_suid && p & S_ISUID != 0 {
+            kill |= S_ISUID;
+        }
+        if local.kill_sgid
+            && p & S_ISGID != 0
+            && (p & S_IXGRP != 0 || !in_group_or_capable(&c, inode.gid()))
+        {
+            kill |= S_ISGID;
+        }
+        if kill != 0 {
+            local.mode = Some(p & !kill);
+        }
+    } else if let Some(ref mut perm) = local.mode {
+        *perm &= 0o7777;
+        local.kill_suid = false;
+        local.kill_sgid = false;
+        let target_gid = local.gid.unwrap_or_else(|| inode.gid());
+        if !local.force && !in_group_or_capable(&c, target_gid) {
+            *perm &= !S_ISGID;
+        }
+    }
+
+    if size_changed && let Some(t) = now {
+        if local.mtime.is_none() {
+            local.mtime = Some(t);
+        }
+        if local.ctime.is_none() {
+            local.ctime = Some(t);
+        }
+    }
+    if local.ctime.is_none()
+        && (local.mode.is_some()
+            || local.uid.is_some()
+            || local.gid.is_some()
+            || local.atime.is_some()
+            || local.mtime.is_some())
+        && let Some(t) = now
+    {
+        local.ctime = Some(t);
+    }
+
+    inode.i_op().setattr(inode, &local)?;
+
+    if local.kill_priv && !inode.mode().is_dir() {
+        kill_fcap(inode);
+    }
+
+    // Linux fsnotify_change: compute IN_ATTRIB / IN_MODIFY / IN_ACCESS mask
+    let mut mask = 0u32;
+    if local.uid.is_some() || local.gid.is_some() || local.mode.is_some() {
+        mask |= IN_ATTRIB;
+    }
+    if local.size.is_some() {
+        mask |= IN_MODIFY;
+    }
+    if (local.atime.is_some() && local.mtime.is_some())
+        || local.touch
+        || local.atime_set
+        || local.mtime_set
+    {
+        mask |= IN_ATTRIB;
+    } else if local.atime.is_some() {
+        mask |= IN_ACCESS;
+    } else if local.mtime.is_some() {
+        mask |= IN_MODIFY;
+    }
+    if mask != 0 {
+        notify_inode(inode, mask);
+    }
+    Ok(())
 }
 
 /// Linux generic_update_time: the times `what` names become `now`
@@ -2263,7 +2520,12 @@ mod tests {
     struct TestOps;
 
     impl InodeOps for TestOps {
-        fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+        fn lookup(
+            &self,
+            _dir: &Inode,
+            _name: &[u8],
+            _flags: super::super::dentry::LookupBits,
+        ) -> Result<Found, KernelError> {
             Err(KernelError::NotFound)
         }
     }
@@ -2278,7 +2540,12 @@ mod tests {
     struct CountOps;
 
     impl InodeOps for CountOps {
-        fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+        fn lookup(
+            &self,
+            _dir: &Inode,
+            _name: &[u8],
+            _flags: super::super::dentry::LookupBits,
+        ) -> Result<Found, KernelError> {
             Err(KernelError::NotFound)
         }
 
@@ -2413,5 +2680,458 @@ mod tests {
         .unwrap();
         i.set_data(1u32).unwrap();
         let _ = i.set_data(2u32);
+    }
+
+    /// Custom `InodeOps` for testing atomic multi-field `setattr` and
+    /// single-hook positive/negative `lookup`.
+    struct AttrLookupOps;
+
+    impl InodeOps for AttrLookupOps {
+        fn lookup(
+            &self,
+            dir: &Inode,
+            name: &[u8],
+            flags: super::super::dentry::LookupBits,
+        ) -> Result<Found, KernelError> {
+            match name {
+                b"hit" => {
+                    let child = Inode::alloc(Inode::new(
+                        99,
+                        InodeMode::regular(0o644),
+                        0,
+                        0,
+                        0,
+                        Timespec::ZERO,
+                        None,
+                        &ATTR_LOOKUP_OPS,
+                    ))?;
+                    Ok(Found::positive_at(child, dir.iversion()))
+                }
+                b"auto" if flags.contains(super::super::dentry::LookupBits::AUTOMOUNT) => {
+                    let child = Inode::alloc(Inode::new(
+                        100,
+                        InodeMode::directory(0o755),
+                        0,
+                        0,
+                        0,
+                        Timespec::ZERO,
+                        None,
+                        &ATTR_LOOKUP_OPS,
+                    ))?;
+                    Ok(Found::positive(child))
+                }
+                b"neg" => Ok(Found::negative(dir.iversion())),
+                _ => Err(KernelError::NotFound),
+            }
+        }
+
+        fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
+            setattr_prepare(inode, attr)?;
+            if let Some(sz) = attr.size {
+                // Reject sentinel size to verify no partial attribute mutation on error
+                if sz == 0xDEAD_BEEF {
+                    return Err(KernelError::Io);
+                }
+                inode.set_size(sz);
+            }
+            setattr_copy(inode, attr);
+            Ok(())
+        }
+    }
+
+    static ATTR_LOOKUP_OPS: AttrLookupOps = AttrLookupOps;
+
+    /// Verify `setattr_prepare_as` Linux errno order:
+    /// immutable/append -> swapfile -> uid/gid/mode/times/touch -> force
+    #[test]
+    fn setattr_prepare_errno_order() {
+        use crate::task::GroupInfo;
+
+        let i = Inode::alloc(Inode::new(
+            10,
+            InodeMode::regular(0o644),
+            1000,
+            1000,
+            64,
+            Timespec::ZERO,
+            None,
+            &ATTR_LOOKUP_OPS,
+        ))
+        .unwrap();
+
+        let owner = Cred::new(1000, 1000);
+        let mut other = Cred::new(2000, 2000);
+        let mut owner_in_grp = Cred::new(1000, 1000);
+        owner_in_grp.groups = GroupInfo::new(alloc::vec![3000]);
+
+        // Unprivileged non-owner: uid/gid/mode/explicit-times -> EPERM
+        assert_eq!(
+            setattr_prepare_as(
+                &other,
+                &i,
+                &Iattr {
+                    uid: Some(2000),
+                    ..Default::default()
+                }
+            ),
+            Err(KernelError::NotPermitted)
+        );
+        assert_eq!(
+            setattr_prepare_as(
+                &other,
+                &i,
+                &Iattr {
+                    gid: Some(2000),
+                    ..Default::default()
+                }
+            ),
+            Err(KernelError::NotPermitted)
+        );
+        assert_eq!(
+            setattr_prepare_as(
+                &other,
+                &i,
+                &Iattr {
+                    mode: Some(0o600),
+                    ..Default::default()
+                }
+            ),
+            Err(KernelError::NotPermitted)
+        );
+        assert_eq!(
+            setattr_prepare_as(
+                &other,
+                &i,
+                &Iattr {
+                    atime: Some(Timespec::from_secs(1)),
+                    atime_set: true,
+                    ..Default::default()
+                }
+            ),
+            Err(KernelError::NotPermitted)
+        );
+
+        // Touch (utimes NULL): non-owner without write bit -> EACCES; with write bit -> Ok
+        assert_eq!(
+            setattr_prepare_as(
+                &other,
+                &i,
+                &Iattr {
+                    touch: true,
+                    ..Default::default()
+                }
+            ),
+            Err(KernelError::PermissionDenied)
+        );
+        i.set_mode_perm(0o666);
+        assert_eq!(
+            setattr_prepare_as(
+                &other,
+                &i,
+                &Iattr {
+                    touch: true,
+                    ..Default::default()
+                }
+            ),
+            Ok(())
+        );
+        // Explicit mtime_set still requires owner even with 0o666 -> EPERM
+        assert_eq!(
+            setattr_prepare_as(
+                &other,
+                &i,
+                &Iattr {
+                    mtime: Some(Timespec::from_secs(2)),
+                    mtime_set: true,
+                    ..Default::default()
+                }
+            ),
+            Err(KernelError::NotPermitted)
+        );
+
+        // Owner may keep own uid, change to supplementary group, chmod, explicit times
+        assert_eq!(
+            setattr_prepare_as(
+                &owner_in_grp,
+                &i,
+                &Iattr {
+                    uid: Some(1000),
+                    gid: Some(3000),
+                    mode: Some(0o640),
+                    atime: Some(Timespec::from_secs(5)),
+                    atime_set: true,
+                    ..Default::default()
+                }
+            ),
+            Ok(())
+        );
+        // Owner cannot chown to another uid without CAP_CHOWN
+        assert_eq!(
+            setattr_prepare_as(
+                &owner,
+                &i,
+                &Iattr {
+                    uid: Some(2000),
+                    ..Default::default()
+                }
+            ),
+            Err(KernelError::NotPermitted)
+        );
+        // Owner cannot chgrp to group they are not in
+        assert_eq!(
+            setattr_prepare_as(
+                &owner,
+                &i,
+                &Iattr {
+                    gid: Some(4000),
+                    ..Default::default()
+                }
+            ),
+            Err(KernelError::NotPermitted)
+        );
+
+        // Force bypasses ownership checks
+        other.fsuid = 2000;
+        assert_eq!(
+            setattr_prepare_as(
+                &other,
+                &i,
+                &Iattr {
+                    mode: Some(0o600),
+                    force: true,
+                    ..Default::default()
+                }
+            ),
+            Ok(())
+        );
+
+        // S_IMMUTABLE beats everything (EPERM), even with force or swapfile
+        i.set_swapfile(true);
+        i.set_immutable(true);
+        assert_eq!(
+            setattr_prepare_as(
+                &owner,
+                &i,
+                &Iattr {
+                    size: Some(0),
+                    force: true,
+                    ..Default::default()
+                }
+            ),
+            Err(KernelError::NotPermitted)
+        );
+
+        // Without immutable, S_SWAPFILE on size change -> ETXTBSY
+        i.set_immutable(false);
+        assert_eq!(
+            setattr_prepare_as(
+                &owner,
+                &i,
+                &Iattr {
+                    size: Some(0),
+                    force: true,
+                    ..Default::default()
+                }
+            ),
+            Err(KernelError::TextBusy)
+        );
+        i.set_swapfile(false);
+
+        // S_APPEND refuses mode/uid/gid/size/explicit-times/touch with EPERM
+        i.set_append(true);
+        assert_eq!(
+            setattr_prepare_as(
+                &owner,
+                &i,
+                &Iattr {
+                    mode: Some(0o644),
+                    ..Default::default()
+                }
+            ),
+            Err(KernelError::NotPermitted)
+        );
+        assert_eq!(
+            setattr_prepare_as(
+                &owner,
+                &i,
+                &Iattr {
+                    size: Some(0),
+                    ..Default::default()
+                }
+            ),
+            Err(KernelError::NotPermitted)
+        );
+        assert_eq!(
+            setattr_prepare_as(
+                &owner,
+                &i,
+                &Iattr {
+                    touch: true,
+                    ..Default::default()
+                }
+            ),
+            Err(KernelError::NotPermitted)
+        );
+    }
+
+    /// Verify `notify_change`: SUID/SGID clearing on chown & truncate, and
+    /// atomic multi-field `Iattr` (including no partial updates on failure).
+    #[test]
+    // notify_change reads current task credentials (unavailable in aarch64 EL0 host tests)
+    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn notify_change_suid_sgid_and_multi_field() {
+        let i = Inode::alloc(Inode::new(
+            11,
+            InodeMode::regular(0o6755), // SUID | SGID | rwxr-xr-x
+            0,
+            0,
+            128,
+            Timespec::ZERO,
+            None,
+            &ATTR_LOOKUP_OPS,
+        ))
+        .unwrap();
+
+        // 1. Chown clears SUID and SGID (since S_IXGRP is set) on regular file
+        {
+            let _l = i.lock();
+            notify_change(
+                &i,
+                &Iattr {
+                    uid: Some(1000),
+                    gid: Some(1000),
+                    kill_suid: true,
+                    kill_sgid: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(i.uid(), 1000);
+        assert_eq!(i.gid(), 1000);
+        assert_eq!(i.mode().perm(), 0o0755);
+
+        // 2. Truncate with kill_suid/kill_sgid clears set-id bits atomically with size
+        i.set_mode_perm(0o6755);
+        {
+            let _l = i.lock();
+            notify_change(
+                &i,
+                &Iattr {
+                    size: Some(32),
+                    kill_suid: true,
+                    kill_sgid: true,
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(i.get_size(), 32);
+        assert_eq!(i.mode().perm(), 0o0755);
+
+        // 3. Atomic multi-field Iattr applies mode + uid + gid + size + times together
+        let t_a = Timespec::from_secs(100);
+        let t_m = Timespec::from_secs(200);
+        let t_c = Timespec::from_secs(300);
+        {
+            let _l = i.lock();
+            notify_change(
+                &i,
+                &Iattr {
+                    mode: Some(0o640),
+                    uid: Some(500),
+                    gid: Some(600),
+                    size: Some(16),
+                    atime: Some(t_a),
+                    mtime: Some(t_m),
+                    ctime: Some(t_c),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(i.mode().perm(), 0o640);
+        assert_eq!(i.uid(), 500);
+        assert_eq!(i.gid(), 600);
+        assert_eq!(i.get_size(), 16);
+        assert_eq!(i.atime(), t_a);
+        assert_eq!(i.mtime(), t_m);
+        assert_eq!(i.ctime(), t_c);
+
+        // 4. Failed setattr leaves inode attributes unchanged (no partial mutation)
+        {
+            let _l = i.lock();
+            let err = notify_change(
+                &i,
+                &Iattr {
+                    mode: Some(0o777),
+                    uid: Some(42),
+                    size: Some(0xDEAD_BEEF),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(err, Err(KernelError::Io));
+        }
+        assert_eq!(i.mode().perm(), 0o640);
+        assert_eq!(i.uid(), 500);
+        assert_eq!(i.get_size(), 16);
+    }
+
+    /// Verify unified single `InodeOps::lookup` returning `Found` for positive,
+    /// negative (`d_time`), automount-flagged, and ENOENT lookups.
+    #[test]
+    fn unified_lookup_positive_negative_and_flags() {
+        use super::super::dentry::LookupBits;
+
+        let dir = Inode::alloc(Inode::new(
+            12,
+            InodeMode::directory(0o755),
+            0,
+            0,
+            0,
+            Timespec::ZERO,
+            None,
+            &ATTR_LOOKUP_OPS,
+        ))
+        .unwrap();
+        dir.inc_iversion();
+        dir.inc_iversion();
+        assert_eq!(dir.iversion(), 2);
+
+        // Positive entry carries inode and d_time
+        let hit = dir
+            .i_op()
+            .lookup(&dir, b"hit", LookupBits::empty())
+            .unwrap();
+        assert_eq!(hit.inode.as_ref().map(|i| i.ino), Some(99));
+        assert_eq!(hit.d_time, 2);
+
+        // Negative dentry carries None inode and d_time
+        let neg = dir
+            .i_op()
+            .lookup(&dir, b"neg", LookupBits::empty())
+            .unwrap();
+        assert!(neg.inode.is_none());
+        assert_eq!(neg.d_time, 2);
+
+        // LookupBits::AUTOMOUNT distinguishes traversal from create/unlink lookups
+        assert!(
+            dir.i_op()
+                .lookup(&dir, b"auto", LookupBits::empty())
+                .is_err()
+        );
+        let auto = dir
+            .i_op()
+            .lookup(&dir, b"auto", LookupBits::AUTOMOUNT)
+            .unwrap();
+        assert_eq!(auto.inode.as_ref().map(|i| i.ino), Some(100));
+
+        // Missing non-cached entry returns ENOENT
+        assert!(
+            dir.i_op()
+                .lookup(&dir, b"missing", LookupBits::empty())
+                .is_err()
+        );
     }
 }

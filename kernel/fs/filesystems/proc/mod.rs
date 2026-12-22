@@ -525,10 +525,15 @@ impl InodeOps for ProcfsInodeOps {
     /// A new per-process inode takes the task's owner (Linux
     /// proc_pid_make_inode -> pid_update_inode), so its first permission
     /// check sees it
-    fn lookup(&self, dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError> {
+    fn lookup(
+        &self,
+        dir: &Inode,
+        name: &[u8],
+        _flags: crate::fs::dentry::LookupBits,
+    ) -> Result<crate::fs::inode::Found, KernelError> {
         let inode = proc_lookup(dir, name)?;
         pid_update_inode(&inode);
-        Ok(inode)
+        Ok(crate::fs::inode::Found::positive(inode))
     }
 
     /// Procfs files have no backing storage; `ftruncate`/`truncate` (and
@@ -536,10 +541,12 @@ impl InodeOps for ProcfsInodeOps {
     /// `proc_nochmod_setattr` / `proc_setattr` / `proc_sys_setattr` ->
     /// `setattr_copy` (relied on by `pam_loginuid.so` before writing
     /// `/proc/self/loginuid`).
-    fn truncate(&self, inode: &InodeRef, _length: u64) -> Result<(), KernelError> {
-        if !inode.mode().is_file() {
+    fn setattr(&self, inode: &InodeRef, attr: &crate::fs::inode::Iattr) -> Result<(), KernelError> {
+        crate::fs::inode::setattr_prepare(inode, attr)?;
+        if attr.size.is_some() && !inode.mode().is_file() {
             return Err(KernelError::InvalidArgument);
         }
+        crate::fs::inode::setattr_copy(inode, attr);
         Ok(())
     }
 

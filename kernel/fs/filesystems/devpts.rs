@@ -28,7 +28,7 @@ use crate::fs::KernelError;
 use crate::fs::chardev::{DevId, major};
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef};
 use crate::fs::file::{DirContext, File, FileOps, RwFlags};
-use crate::fs::inode::{Inode, InodeMode, InodeOps, InodeRef};
+use crate::fs::inode::{Inode, InodeMode, InodeOps};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::libfs;
 use crate::fs::mount::MountRef;
@@ -273,7 +273,12 @@ struct DevptsInodeOps;
 impl InodeOps for DevptsInodeOps {
     /// Linux simple_lookup: every entry (`ptmx` and live `<N>`) is pinned in
     /// the dcache, so any lookup miss is `ENOENT`.
-    fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+    fn lookup(
+        &self,
+        _dir: &Inode,
+        _name: &[u8],
+        _flags: crate::fs::dentry::LookupBits,
+    ) -> Result<crate::fs::inode::Found, KernelError> {
         Err(KernelError::NotFound)
     }
 

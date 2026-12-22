@@ -244,7 +244,18 @@ fn do_entry(root: &DentryRef, e: &Entry<'_>, links: &mut Links) -> Result<bool, 
             // Linux opens an existing file O_TRUNC and writes the body:
             // a later archive (an overlay) replaces it
             let old = existing.ok_or(CpioError::KernelError)?;
-            old.i_op().truncate(&old, 0).map_err(fs_err)?;
+            {
+                let _lock = old.lock();
+                crate::fs::inode::notify_change(
+                    &old,
+                    &crate::fs::inode::Iattr {
+                        size: Some(0),
+                        force: true,
+                        ..Default::default()
+                    },
+                )
+                .map_err(fs_err)?;
+            }
             ramfs_fill_file(&old, e.body).map_err(fs_err)?;
             old.set_mode_perm((e.mode & 0o7777) as u16);
             old.set_uid(e.uid);

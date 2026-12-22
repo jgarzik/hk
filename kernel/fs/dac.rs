@@ -41,10 +41,10 @@ pub const MAY_NOT_BLOCK: u32 = 128;
 
 pub use super::file::flags::O_NOATIME;
 
-const S_ISUID: u16 = 0o4000;
-const S_ISGID: u16 = 0o2000;
+pub(super) const S_ISUID: u16 = 0o4000;
+pub(super) const S_ISGID: u16 = 0o2000;
 const S_ISVTX: u16 = 0o1000;
-const S_IXGRP: u16 = 0o010;
+pub(super) const S_IXGRP: u16 = 0o010;
 const S_IXUGO: u16 = 0o111;
 
 /// Credentials of the current task
@@ -439,7 +439,7 @@ pub fn read_vfs_cap(
 /// Remove `security.capability` if present on `inode` (Linux
 /// `cap_inode_need_killpriv` + `cap_inode_killpriv`). Caller holds
 /// exclusive `i_rwsem`.
-fn kill_fcap(inode: &Inode) {
+pub(super) fn kill_fcap(inode: &Inode) {
     if inode
         .i_op()
         .getxattr(inode, XATTR_NAME_CAPS, &mut [])
@@ -474,32 +474,25 @@ pub fn remove_privs(inode: &Inode) {
 /// around notify_change), so a racing chown or write cannot slip
 /// between them.
 pub fn chmod(p: &super::Path, perm: u16) -> Result<(), KernelError> {
-    let inode = &*p.dentry.get_inode().ok_or(KernelError::NotFound)?;
+    let inode = p.dentry.get_inode().ok_or(KernelError::NotFound)?;
     let _w = p.mnt.want_write()?;
     let _l = inode.lock();
-    inode.i_op().setattr_ok(inode)?;
-    let c = cred();
-    if !owner_or_capable(&c, inode) {
-        return Err(KernelError::NotPermitted);
-    }
-    let mut perm = perm & 0o7777;
-    if !in_group_or_capable(&c, inode.gid()) {
-        perm &= !S_ISGID;
-    }
-    inode.i_op().chmod_ok(inode, perm)?;
-    inode.set_mode_perm(perm);
-    inode.set_times(None, None, Some(crate::time::TIMEKEEPER.current_time()));
-    Ok(())
+    let attr = super::inode::Iattr {
+        mode: Some(perm & 0o7777),
+        ctime: Some(crate::time::TIMEKEEPER.current_time()),
+        ..Default::default()
+    };
+    super::inode::notify_change(&inode, &attr)
 }
 
 /// chown_ok: CAP_CHOWN, or the owner "changing" the owner to itself
-fn chown_ok(c: &Cred, inode: &Inode, uid: Uid) -> bool {
+pub(super) fn chown_ok(c: &Cred, inode: &Inode, uid: Uid) -> bool {
     (c.fsuid == inode.uid() && uid == inode.uid()) || capable(c, CAP_CHOWN)
 }
 
 /// chgrp_ok: CAP_CHOWN, or the owner moving the file to its own group
 /// or to a group it is in
-fn chgrp_ok(c: &Cred, inode: &Inode, gid: Gid) -> bool {
+pub(super) fn chgrp_ok(c: &Cred, inode: &Inode, gid: Gid) -> bool {
     (c.fsuid == inode.uid() && (gid == inode.gid() || in_group(c, gid))) || capable(c, CAP_CHOWN)
 }
 
@@ -509,68 +502,20 @@ fn chgrp_ok(c: &Cred, inode: &Inode, gid: Gid) -> bool {
 /// Under i_rwsem across the checks, the kill computed from the current
 /// mode, and the id, mode and ctime changes (Linux chown_common).
 pub fn chown(p: &super::Path, uid: Option<Uid>, gid: Option<Gid>) -> Result<(), KernelError> {
-    let inode = &*p.dentry.get_inode().ok_or(KernelError::NotFound)?;
+    let inode = p.dentry.get_inode().ok_or(KernelError::NotFound)?;
     let _w = p.mnt.want_write()?;
     let _l = inode.lock();
-    inode.i_op().setattr_ok(inode)?;
-    let c = cred();
-    if uid.is_some_and(|u| !chown_ok(&c, inode, u)) || gid.is_some_and(|g| !chgrp_ok(&c, inode, g))
-    {
-        return Err(KernelError::NotPermitted);
-    }
-    let mode = inode.mode();
-    let p = mode.perm();
-    let mut kill = 0;
-    if !mode.is_dir() {
-        kill = p & S_ISUID;
-        if p & S_ISGID != 0 && (p & S_IXGRP != 0 || !in_group_or_capable(&c, inode.gid())) {
-            kill |= S_ISGID;
-        }
-    }
-    // The implied mode change is itself a setattr ATTR_MODE
-    if kill != 0 && !owner_or_capable(&c, inode) {
-        return Err(KernelError::NotPermitted);
-    }
-    if uid.is_some() || gid.is_some() {
-        inode.i_op().chown_ok(inode)?;
-    }
-    // The filesystem learns which ids change before they do (Linux
-    // tracefs_setattr sets its PERM_SET flags, then simple_setattr)
-    if uid.is_some() || gid.is_some() {
-        inode
-            .i_op()
-            .setattr_ids(inode, uid.is_some(), gid.is_some());
-    }
-    if let Some(u) = uid {
-        inode.set_uid(u);
-    }
-    if let Some(g) = gid {
-        inode.set_gid(g);
-    }
-    if kill != 0 {
-        inode.clear_mode_bits(kill);
-    }
-    // Linux `chown_common`: ATTR_KILL_PRIV strips security.capability
-    // on non-directories even for root
-    if !mode.is_dir() {
-        kill_fcap(inode);
-    }
-    // chown_common: ATTR_CTIME even when no id changes
-    inode.set_times(None, None, Some(crate::time::TIMEKEEPER.current_time()));
-    Ok(())
-}
-
-/// Timestamp updates: explicit times need ownership (or CAP_FOWNER);
-/// "now" needs ownership or write permission
-pub fn may_utimes(inode: &Inode, explicit: bool) -> Result<(), KernelError> {
-    let c = cred();
-    if owner_or_capable(&c, inode) {
-        return Ok(());
-    }
-    if explicit {
-        return Err(KernelError::NotPermitted);
-    }
-    permission_as(&c, inode, MAY_WRITE)
+    let is_dir = inode.mode().is_dir();
+    let attr = super::inode::Iattr {
+        uid,
+        gid,
+        ctime: Some(crate::time::TIMEKEEPER.current_time()),
+        kill_suid: !is_dir,
+        kill_sgid: !is_dir,
+        kill_priv: !is_dir,
+        ..Default::default()
+    };
+    super::inode::notify_change(&inode, &attr)
 }
 
 /// vfs_truncate checks by path: directories EISDIR, other non-regular

@@ -17,14 +17,14 @@ use crate::abi::{
     hk_inode_mark_dirty, hk_inode_mark_dirty_sync, hk_inode_mmb_dirty, hk_inode_mmb_invalidate,
     hk_inode_mmb_sync, hk_inode_mode, hk_inode_new, hk_inode_nlink, hk_inode_put, hk_inode_rdev,
     hk_inode_ref, hk_inode_remove_privs, hk_inode_sb, hk_inode_set_metadata_writeback,
-    hk_inode_set_mode_perm, hk_inode_set_nlink, hk_inode_set_size, hk_inode_set_times,
-    hk_inode_set_times_raw, hk_inode_set_uid_gid, hk_inode_size, hk_inode_sync_metadata,
-    hk_inode_times, hk_inode_truncate_pagecache, hk_inode_truncate_setsize, hk_inode_uid,
-    hk_inode_write_now, hk_name_hash_nocase, hk_register_fs, hk_sb_alloc_ino, hk_sb_bdev,
-    hk_sb_blocksize, hk_sb_blocksize_bits, hk_sb_bread, hk_sb_flag_word, hk_sb_flags,
-    hk_sb_fs_info, hk_sb_getblk, hk_sb_is_rdonly, hk_sb_min_blocksize, hk_sb_set_blocksize,
-    hk_sb_set_fs_info, hk_sb_set_maxbytes, hk_sb_set_root, hk_sb_set_sync_flags,
-    hk_sb_sync_filesystem, hk_simple_fsync_noflush, hk_unregister_fs,
+    hk_inode_set_mode_perm, hk_inode_set_nlink, hk_inode_set_size, hk_inode_set_times_raw,
+    hk_inode_set_uid_gid, hk_inode_size, hk_inode_sync_metadata, hk_inode_times,
+    hk_inode_truncate_pagecache, hk_inode_truncate_setsize, hk_inode_uid, hk_inode_write_now,
+    hk_name_hash_nocase, hk_register_fs, hk_sb_alloc_ino, hk_sb_bdev, hk_sb_blocksize,
+    hk_sb_blocksize_bits, hk_sb_bread, hk_sb_flag_word, hk_sb_flags, hk_sb_fs_info, hk_sb_getblk,
+    hk_sb_is_rdonly, hk_sb_min_blocksize, hk_sb_set_blocksize, hk_sb_set_fs_info,
+    hk_sb_set_maxbytes, hk_sb_set_root, hk_sb_set_sync_flags, hk_sb_sync_filesystem,
+    hk_simple_fsync_noflush, hk_unregister_fs,
 };
 use crate::blk::{Bdev, Bh};
 use crate::err::{EIO, ENOMEM, ModResult, check};
@@ -515,26 +515,6 @@ impl Inode {
         // SAFETY: `self.0` is valid.
         unsafe {
             hk_inode_set_times_raw(
-                self.0,
-                atime.is_some(),
-                atime.unwrap_or_default(),
-                mtime.is_some(),
-                mtime.unwrap_or_default(),
-                ctime.is_some(),
-                ctime.unwrap_or_default(),
-            );
-        }
-    }
-
-    pub fn set_times(
-        self,
-        atime: Option<HkTimespec>,
-        mtime: Option<HkTimespec>,
-        ctime: Option<HkTimespec>,
-    ) {
-        // SAFETY: `self.0` is valid.
-        unsafe {
-            hk_inode_set_times(
                 self.0,
                 atime.is_some(),
                 atime.unwrap_or_default(),

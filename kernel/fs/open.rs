@@ -573,22 +573,26 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
         None
     };
 
-    // O_TRUNC of an existing regular file (Linux handle_truncate)
+    // O_TRUNC of an existing regular file (Linux handle_truncate -> do_truncate -> notify_change)
     if flags & O_TRUNC != 0 && !created && inode.mode().is_file() {
         let _lock = inode.lock();
-        // An active swap file (S_SWAPFILE, set under i_rwsem): ETXTBSY
-        if inode.is_swapfile() {
-            return Err(KernelError::TextBusy);
-        }
-        dac::remove_privs(&inode);
+        let now = crate::time::TIMEKEEPER.current_time();
+        let kill = dac::kill_bits(&dac::cred(), &inode);
         // ATTR_MTIME | ATTR_CTIME, also for a file already empty; a
-        // refusal (a sealed memfd: EPERM) fails the open
-        match inode.i_op().truncate(&inode, 0) {
-            Ok(()) => {
-                let now = crate::time::TIMEKEEPER.current_time();
-                inode.set_times(None, Some(now), Some(now));
-            }
-            Err(KernelError::OperationNotSupported) => {}
+        // refusal (a sealed memfd: EPERM, active swapfile: ETXTBSY) fails the open
+        let attr = super::inode::Iattr {
+            size: Some(0),
+            mtime: Some(now),
+            ctime: Some(now),
+            kill_suid: kill & dac::S_ISUID != 0,
+            kill_sgid: kill & dac::S_ISGID != 0,
+            kill_priv: true,
+            force: kill != 0,
+            open: true,
+            ..Default::default()
+        };
+        match super::inode::notify_change(&inode, &attr) {
+            Ok(()) | Err(KernelError::OperationNotSupported) => {}
             Err(e) => return Err(e),
         }
     }

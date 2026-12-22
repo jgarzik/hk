@@ -39,10 +39,11 @@ mod runtime {
     use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
     use hk_mod::abi::{
-        FS_REQUIRES_DEV, HK_ATTR_BLKSIZE, HK_ATTR_BLOCKS, HK_TIME_ATIME, HkBh, HkDentry, HkDirCtx,
-        HkExportOps, HkFile, HkFound, HkFsHandle, HkFsOps, HkInode, HkInodeAttr, HkSb, HkStatFs,
-        HkTimespec, S_IFBLK, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, hk_register_fs,
-        hk_unregister_fs,
+        FS_REQUIRES_DEV, HK_ATTR_ATIME, HK_ATTR_BLKSIZE, HK_ATTR_BLOCKS, HK_ATTR_CTIME,
+        HK_ATTR_GID, HK_ATTR_MODE, HK_ATTR_MTIME, HK_ATTR_SIZE, HK_ATTR_UID, HK_TIME_ATIME, HkBh,
+        HkDentry, HkDirCtx, HkExportOps, HkFile, HkFound, HkFsHandle, HkFsOps, HkIattr, HkInode,
+        HkInodeAttr, HkSb, HkStatFs, HkTimespec, S_IFBLK, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT,
+        S_IFREG, hk_register_fs, hk_unregister_fs,
     };
     use hk_mod::blk::{Bdev, Bh, MapBh};
     use hk_mod::err::{
@@ -840,6 +841,7 @@ mod runtime {
         dir_raw: *const HkInode,
         name_ptr: *const u8,
         name_len: usize,
+        _flags: u32,
         out: *mut HkFound,
     ) -> i32 {
         // SAFETY: kernel guarantees `dir_raw`, `name_ptr..name_ptr+name_len`, and `out` are valid.
@@ -1965,82 +1967,100 @@ mod runtime {
         }
     }
 
-    extern "C" fn ext4_truncate(inode_raw: *const HkInode, new_size: u64) -> i32 {
-        // SAFETY: `inode_raw` is valid.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
-        let res = (|| -> ModResult<()> {
-            let sb = inode.sb();
-            let esb = sb_data(sb)?;
-            if esb.is_rdonly() {
-                return Err(EROFS);
-            }
-            let ei = inode_data(inode)?;
-            inode.dio_wait();
-
-            let old_size = inode.size();
-            let bs = u64::from(esb.block_size);
-            let now = current_time();
-
-            // Promote inline file to extent file before non-zero truncate.
-            if new_size > 0 && ei.meta.lock().has_inline_data() {
-                let tx = esb.start_tx()?;
-                {
-                    let mut meta = ei.meta.lock();
-                    if meta.has_inline_data() {
-                        extents::convert_inline_file(esb, sb, ei.ino, &mut meta, tx.as_ref())?;
-                        persist_inode(esb, inode, ei, &meta, tx.as_ref())?;
-                    }
-                }
-                if let Some(h) = tx {
-                    h.stop()?;
-                }
-            }
-
-            if new_size < old_size {
-                if new_size > 0 && !new_size.is_multiple_of(bs) {
-                    inode.block_truncate_page(new_size)?;
-                }
-                inode.truncate_setsize(new_size);
-                let keep_blocks = new_size.div_ceil(bs);
-                let tx = esb.start_tx()?;
-                let r = {
-                    let mut meta = ei.meta.lock();
-                    extents::truncate_blocks(
-                        esb,
-                        sb,
-                        ei.ino,
-                        ei.generation,
-                        &mut meta,
-                        keep_blocks,
-                        tx.as_ref(),
-                    )?;
-                    meta.size = new_size;
-                    inode.set_times_raw(None, Some(now), Some(now));
-                    persist_inode(esb, inode, ei, &meta, tx.as_ref())
-                };
-                if let Some(h) = tx {
-                    h.stop()?;
-                }
-                r?;
+    /// Apply non-size attribute fields from `attr` to `inode` and `meta`.
+    fn ext4_apply_attr_fields(inode: Inode, meta: &mut InodeMeta, attr: &HkIattr) {
+        if attr.valid & HK_ATTR_MODE != 0 {
+            inode.set_mode_perm(attr.mode);
+            meta.mode = inode.mode();
+        }
+        if attr.valid & (HK_ATTR_UID | HK_ATTR_GID) != 0 {
+            let uid = if attr.valid & HK_ATTR_UID != 0 {
+                attr.uid
             } else {
-                inode.set_size(new_size);
-                let tx = esb.start_tx()?;
-                let r = {
-                    let mut meta = ei.meta.lock();
-                    meta.size = new_size;
-                    inode.set_times_raw(None, Some(now), Some(now));
-                    persist_inode(esb, inode, ei, &meta, tx.as_ref())
-                };
-                if let Some(h) = tx {
-                    h.stop()?;
+                inode.uid()
+            };
+            let gid = if attr.valid & HK_ATTR_GID != 0 {
+                attr.gid
+            } else {
+                inode.gid()
+            };
+            inode.set_uid_gid(uid, gid);
+        }
+        let a = (attr.valid & HK_ATTR_ATIME != 0).then_some(attr.atime);
+        let m = (attr.valid & HK_ATTR_MTIME != 0).then_some(attr.mtime);
+        let c = (attr.valid & HK_ATTR_CTIME != 0).then_some(attr.ctime);
+        if a.is_some() || m.is_some() || c.is_some() {
+            inode.set_times_raw(a, m, c);
+        }
+    }
+
+    fn ext4_do_truncate(
+        esb: &Ext4Sb,
+        sb: Sb,
+        inode: Inode,
+        ei: &Ext4Inode,
+        attr: &HkIattr,
+    ) -> ModResult<()> {
+        let new_size = attr.size;
+        inode.dio_wait();
+
+        let old_size = inode.size();
+        let bs = u64::from(esb.block_size);
+
+        // Promote inline file to extent file before non-zero truncate.
+        if new_size > 0 && ei.meta.lock().has_inline_data() {
+            let tx = esb.start_tx()?;
+            {
+                let mut meta = ei.meta.lock();
+                if meta.has_inline_data() {
+                    extents::convert_inline_file(esb, sb, ei.ino, &mut meta, tx.as_ref())?;
+                    persist_inode(esb, inode, ei, &meta, tx.as_ref())?;
                 }
-                r?;
             }
-            Ok(())
-        })();
-        match res {
-            Ok(()) => 0,
-            Err(e) => e,
+            if let Some(h) = tx {
+                h.stop()?;
+            }
+        }
+
+        if new_size < old_size {
+            if new_size > 0 && !new_size.is_multiple_of(bs) {
+                inode.block_truncate_page(new_size)?;
+            }
+            inode.truncate_setsize(new_size);
+            let keep_blocks = new_size.div_ceil(bs);
+            let tx = esb.start_tx()?;
+            let r = {
+                let mut meta = ei.meta.lock();
+                extents::truncate_blocks(
+                    esb,
+                    sb,
+                    ei.ino,
+                    ei.generation,
+                    &mut meta,
+                    keep_blocks,
+                    tx.as_ref(),
+                )?;
+                meta.size = new_size;
+                ext4_apply_attr_fields(inode, &mut meta, attr);
+                persist_inode(esb, inode, ei, &meta, tx.as_ref())
+            };
+            if let Some(h) = tx {
+                h.stop()?;
+            }
+            r
+        } else {
+            inode.set_size(new_size);
+            let tx = esb.start_tx()?;
+            let r = {
+                let mut meta = ei.meta.lock();
+                meta.size = new_size;
+                ext4_apply_attr_fields(inode, &mut meta, attr);
+                persist_inode(esb, inode, ei, &meta, tx.as_ref())
+            };
+            if let Some(h) = tx {
+                h.stop()?;
+            }
+            r
         }
     }
 
@@ -2207,43 +2227,32 @@ mod runtime {
         inode.mark_dirty();
     }
 
-    extern "C" fn ext4_setattr(
-        inode_raw: *const HkInode,
-        has_a: bool,
-        a: HkTimespec,
-        has_m: bool,
-        m: HkTimespec,
-        has_c: bool,
-        c: HkTimespec,
-    ) {
-        // SAFETY: `inode_raw` is valid.
+    extern "C" fn ext4_setattr(inode_raw: *const HkInode, attr_raw: *const HkIattr) -> i32 {
+        // SAFETY: `inode_raw` and `attr_raw` are valid.
         let inode = unsafe { Inode::from_raw(inode_raw) };
-        inode.set_times_raw(has_a.then_some(a), has_m.then_some(m), has_c.then_some(c));
-        inode.mark_dirty();
-    }
-
-    extern "C" fn ext4_chmod_ok(inode_raw: *const HkInode, _perm: u16) -> i32 {
-        // SAFETY: `inode_raw` is valid.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
-        if let Ok(esb) = sb_data(inode.sb())
-            && esb.is_rdonly()
-        {
-            return EROFS;
+        // SAFETY: caller contract.
+        let attr = unsafe { &*attr_raw };
+        let res = (|| -> ModResult<()> {
+            let sb = inode.sb();
+            let esb = sb_data(sb)?;
+            if esb.is_rdonly() {
+                return Err(EROFS);
+            }
+            let ei = inode_data(inode)?;
+            if attr.valid & HK_ATTR_SIZE != 0 {
+                return ext4_do_truncate(esb, sb, inode, ei, attr);
+            }
+            {
+                let mut meta = ei.meta.lock();
+                ext4_apply_attr_fields(inode, &mut meta, attr);
+            }
+            inode.mark_dirty();
+            Ok(())
+        })();
+        match res {
+            Ok(()) => 0,
+            Err(e) => e,
         }
-        inode.mark_dirty();
-        0
-    }
-
-    extern "C" fn ext4_chown_ok(inode_raw: *const HkInode) -> i32 {
-        // SAFETY: `inode_raw` is valid.
-        let inode = unsafe { Inode::from_raw(inode_raw) };
-        if let Ok(esb) = sb_data(inode.sb())
-            && esb.is_rdonly()
-        {
-            return EROFS;
-        }
-        inode.mark_dirty();
-        0
     }
 
     extern "C" fn ext4_getxattr(
@@ -2478,12 +2487,9 @@ mod runtime {
         ops.unlink = Some(ext4_unlink);
         ops.rmdir = Some(ext4_rmdir);
         ops.rename = Some(ext4_rename);
-        ops.truncate = Some(ext4_truncate);
         ops.fallocate = Some(ext4_fallocate);
         ops.update_time = Some(ext4_update_time);
         ops.setattr = Some(ext4_setattr);
-        ops.chmod_ok = Some(ext4_chmod_ok);
-        ops.chown_ok = Some(ext4_chown_ok);
         ops.getattr = Some(ext4_getattr);
         ops.getxattr = Some(ext4_getxattr);
         ops.setxattr = Some(ext4_setxattr);

@@ -694,7 +694,12 @@ impl RamfsInodeOps {
 }
 
 impl InodeOps for RamfsInodeOps {
-    fn lookup(&self, dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError> {
+    fn lookup(
+        &self,
+        dir: &Inode,
+        name: &[u8],
+        _flags: crate::fs::dentry::LookupBits,
+    ) -> Result<crate::fs::inode::Found, KernelError> {
         let ramfs_data = dir.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
 
         ramfs_data
@@ -702,6 +707,7 @@ impl InodeOps for RamfsInodeOps {
             .read()
             .get(name)
             .cloned()
+            .map(crate::fs::inode::Found::positive)
             .ok_or(KernelError::NotFound)
     }
 
@@ -742,13 +748,30 @@ impl InodeOps for RamfsInodeOps {
         true
     }
 
-    /// F_SEAL_EXEC keeps the exec bits (Linux shmem_setattr)
-    fn chmod_ok(&self, inode: &Inode, perm: u16) -> Result<(), KernelError> {
-        if seals(inode) & crate::mm::cache::memfd::F_SEAL_EXEC != 0
+    /// Linux `shmem_setattr` / `simple_setattr`: enforce `F_SEAL_EXEC` on
+    /// mode changes and `F_SEAL_SHRINK` / `F_SEAL_GROW` on size changes.
+    fn setattr(&self, inode: &InodeRef, attr: &crate::fs::inode::Iattr) -> Result<(), KernelError> {
+        crate::fs::inode::setattr_prepare(inode, attr)?;
+        let sl = seals(inode);
+        if let Some(perm) = attr.mode
+            && sl & crate::mm::cache::memfd::F_SEAL_EXEC != 0
             && (inode.mode().perm() ^ perm) & 0o111 != 0
         {
             return Err(KernelError::NotPermitted);
         }
+        if let Some(length) = attr.size {
+            if inode.mode().is_dir() {
+                return Err(KernelError::IsDirectory);
+            }
+            let old = inode.get_size();
+            if (length < old && sl & crate::mm::cache::memfd::F_SEAL_SHRINK != 0)
+                || (length > old && sl & crate::mm::cache::memfd::F_SEAL_GROW != 0)
+            {
+                return Err(KernelError::NotPermitted);
+            }
+            filemap::truncate_setsize(inode, length);
+        }
+        crate::fs::inode::setattr_copy(inode, attr);
         Ok(())
     }
 
@@ -812,21 +835,6 @@ impl InodeOps for RamfsInodeOps {
             .write()
             .insert(FileName::from(name), target_inode.clone());
         crate::fs::libfs::simple_link_times(dir, target_inode);
-        Ok(())
-    }
-
-    fn truncate(&self, inode: &InodeRef, length: u64) -> Result<(), KernelError> {
-        if inode.mode().is_dir() {
-            return Err(KernelError::IsDirectory);
-        }
-        // Linux shmem_setattr: a sealed size (EPERM)
-        let (old, sl) = (inode.get_size(), seals(inode));
-        if (length < old && sl & crate::mm::cache::memfd::F_SEAL_SHRINK != 0)
-            || (length > old && sl & crate::mm::cache::memfd::F_SEAL_GROW != 0)
-        {
-            return Err(KernelError::NotPermitted);
-        }
-        filemap::truncate_setsize(inode, length);
         Ok(())
     }
 

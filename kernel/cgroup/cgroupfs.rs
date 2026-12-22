@@ -145,41 +145,40 @@ impl InodeOps for CgroupfsInodeOps {
     /// Linux kernfs_iop_lookup (cgroup2 is kernfs there): a missing
     /// name is a negative dentry stamped with the directory's revision,
     /// read before the lookup (a change after the read moves it on)
-    fn lookup_neg(&self, dir: &Inode, name: &[u8]) -> Result<crate::fs::inode::Found, KernelError> {
+    fn lookup(
+        &self,
+        dir: &Inode,
+        name: &[u8],
+        _flags: crate::fs::dentry::LookupBits,
+    ) -> Result<crate::fs::inode::Found, KernelError> {
         let rev = cgroup_of(dir).map_or(0, |c| c.rev());
-        match self.lookup(dir, name) {
-            Ok(i) => Ok(crate::fs::inode::Found {
-                inode: Some(i),
-                d_time: rev,
-            }),
-            Err(KernelError::NotFound) => Ok(crate::fs::inode::Found {
-                inode: None,
-                d_time: rev,
-            }),
-            Err(e) => Err(e),
-        }
-    }
-
-    fn lookup(&self, dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError> {
         let data = dir.data::<CgroupfsInodeData>().ok_or(KernelError::Io)?;
 
         match data {
             CgroupfsInodeData::Directory { cgroup } => {
-                let cg = cgroup.upgrade().ok_or(KernelError::NotFound)?;
+                let Some(cg) = cgroup.upgrade() else {
+                    return Ok(crate::fs::inode::Found::negative(rev));
+                };
 
                 // First check for child cgroups
                 if let Some(child) = cg.lookup_child(name) {
-                    return create_cgroup_dir_inode(dir, &child);
+                    return Ok(crate::fs::inode::Found::positive_at(
+                        create_cgroup_dir_inode(dir, &child)?,
+                        rev,
+                    ));
                 }
 
                 // Control files have text names
                 let Ok(name) = core::str::from_utf8(name) else {
-                    return Err(KernelError::NotFound);
+                    return Ok(crate::fs::inode::Found::negative(rev));
                 };
 
                 // Check for built-in control files
                 if let Some(file_type) = CgroupControlFileType::from_name(name) {
-                    return create_control_file_inode(dir, &cg, file_type);
+                    return Ok(crate::fs::inode::Found::positive_at(
+                        create_control_file_inode(dir, &cg, file_type)?,
+                        rev,
+                    ));
                 }
 
                 // Check for controller-specific files
@@ -187,13 +186,16 @@ impl InodeOps for CgroupfsInodeOps {
                     if let Some(ops) = CGROUP_ROOT.get_controller(controller) {
                         for cf in ops.control_files() {
                             if cf.name == name {
-                                return create_subsys_file_inode(dir, &cg, controller, cf.name);
+                                return Ok(crate::fs::inode::Found::positive_at(
+                                    create_subsys_file_inode(dir, &cg, controller, cf.name)?,
+                                    rev,
+                                ));
                             }
                         }
                     }
                 }
 
-                Err(KernelError::NotFound)
+                Ok(crate::fs::inode::Found::negative(rev))
             }
             _ => Err(KernelError::NotDirectory),
         }

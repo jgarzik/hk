@@ -519,7 +519,12 @@ pub fn bdev_inode(dev: DevId, size: u64) -> Result<InodeRef, KernelError> {
 struct BdevInodeOps;
 
 impl crate::fs::inode::InodeOps for BdevInodeOps {
-    fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+    fn lookup(
+        &self,
+        _dir: &Inode,
+        _name: &[u8],
+        _flags: crate::fs::dentry::LookupBits,
+    ) -> Result<crate::fs::inode::Found, KernelError> {
         Err(KernelError::NotDirectory)
     }
 

@@ -25,8 +25,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Once;
 
 use crate::fs::FileRef;
+use crate::fs::dentry::LookupBits;
 use crate::fs::file::{File, FileOps};
-use crate::fs::inode::{Inode, InodeMode, InodeOps, InodeRef, Timespec};
+use crate::fs::inode::{Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, Timespec};
 use crate::sync::IrqSpinlock;
 use crate::util::error::KernelError;
 
@@ -61,11 +62,11 @@ pub fn get_next_ino() -> u64 {
 struct AnonInodeOps;
 
 impl InodeOps for AnonInodeOps {
-    fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
         Err(KernelError::OperationNotSupported)
     }
 
-    fn setattr_ok(&self, _inode: &Inode) -> Result<(), KernelError> {
+    fn setattr(&self, _inode: &InodeRef, _attr: &Iattr) -> Result<(), KernelError> {
         Err(KernelError::OperationNotSupported)
     }
 }

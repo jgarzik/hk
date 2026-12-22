@@ -28,44 +28,27 @@ use crate::task::fdtable::UnusedFd;
 /// are set even when the size stays; without it only a size change
 /// sets them (the file system's setattr, as ext4, tmpfs and vfat).
 fn do_truncate(inode: &super::InodeRef, length: u64, times: bool) -> KernelResult<()> {
-    // Check RLIMIT_FSIZE when extending the file
-    let current_size = inode.get_size();
-    // RLIMIT_FSIZE (SIGXFSZ), then the filesystem's largest file (Linux
-    // inode_newsize_ok's order)
-    if length > current_size {
-        let limit = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_FSIZE);
-        if limit != crate::task::rlimit::RLIM_INFINITY && length > limit {
-            let _ = crate::signal::send_signal(
-                &crate::task::current::current(),
-                crate::signal::SIGXFSZ,
-            );
-            return Err(KernelError::FileTooLarge);
-        }
-        if length > inode.maxbytes() {
-            return Err(KernelError::FileTooLarge);
-        }
-    }
-
     // Write access first (Linux vfs_truncate / do_sys_ftruncate):
     // ETXTBSY while the file runs
     let _w = inode.get_write_access()?;
     // Under i_rwsem, like Linux do_truncate: atomic with writes; an
-    // active swap area (set by swapon under i_rwsem) is ETXTBSY
+    // active swap area (set by swapon under i_rwsem) is ETXTBSY, and
+    // RLIMIT_FSIZE / s_maxbytes / SUID+SGID removal happen inside the
+    // single notify_change call.
     let lock = inode.lock();
-    let r = if inode.is_swapfile() {
-        Err(KernelError::TextBusy)
-    } else {
-        // The set-id kill with the size change (Linux do_truncate:
-        // ATTR_KILL_* in the same notify_change)
-        super::dac::remove_privs(inode);
-        let changed = inode.get_size() != length;
-        inode.i_op().truncate(inode, length).inspect(|()| {
-            if times || changed {
-                let now = crate::time::TIMEKEEPER.current_time();
-                inode.set_times(None, Some(now), Some(now));
-            }
-        })
+    let ts = times.then(|| crate::time::TIMEKEEPER.current_time());
+    let kill = super::dac::kill_bits(&super::dac::cred(), inode);
+    let attr = super::inode::Iattr {
+        size: Some(length),
+        mtime: ts,
+        ctime: ts,
+        kill_suid: kill & super::dac::S_ISUID != 0,
+        kill_sgid: kill & super::dac::S_ISGID != 0,
+        kill_priv: inode.mode().is_file(),
+        force: kill != 0,
+        ..Default::default()
     };
+    let r = super::inode::notify_change(inode, &attr);
     drop(lock);
     // A file system without truncate: EINVAL; else its own error (Linux
     // do_truncate returns notify_change's)

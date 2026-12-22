@@ -68,7 +68,12 @@ struct DebugfsIops;
 
 impl InodeOps for DebugfsIops {
     /// Linux simple_lookup: every entry is in the dcache
-    fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+    fn lookup(
+        &self,
+        _dir: &Inode,
+        _name: &[u8],
+        _flags: crate::fs::dentry::LookupBits,
+    ) -> Result<crate::fs::inode::Found, KernelError> {
         Err(KernelError::NotFound)
     }
 }

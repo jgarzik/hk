@@ -26,7 +26,7 @@ use core::sync::atomic::Ordering;
 use super::NSFS;
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef};
 use crate::fs::file::{File, FileOps};
-use crate::fs::inode::{Inode, InodeMode, InodeOps, InodeRef};
+use crate::fs::inode::{Inode, InodeMode, InodeOps};
 use crate::fs::path_ref::Path;
 use crate::ns::{MntNamespace, Namespace, NsRef};
 use crate::util::error::KernelError;
@@ -303,7 +303,12 @@ impl Drop for NsInode {
 struct NsInodeOps;
 
 impl InodeOps for NsInodeOps {
-    fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+    fn lookup(
+        &self,
+        _dir: &Inode,
+        _name: &[u8],
+        _flags: crate::fs::dentry::LookupBits,
+    ) -> Result<crate::fs::inode::Found, KernelError> {
         Err(KernelError::OperationNotSupported)
     }
 

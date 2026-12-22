@@ -25,8 +25,12 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::{ATTR_MAX, AttrNode, BinAttr, KNode, Kind, SysBuf};
 use crate::fs::KernelError;
+use crate::fs::dentry::LookupBits;
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags, generic_llseek};
-use crate::fs::inode::{FileType, Found, Inode, InodeAttr, InodeMode, InodeOps, InodeRef};
+use crate::fs::inode::{
+    FileType, Found, Iattr, Inode, InodeAttr, InodeMode, InodeOps, InodeRef, setattr_copy,
+    setattr_prepare,
+};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::superblock::SuperBlock;
 use crate::io::poll::{DEFAULT_POLLMASK, POLLERR, POLLPRI, PollTable};
@@ -94,12 +98,7 @@ pub fn inode(sb: &Arc<SuperBlock>, kn: &Arc<KNode>) -> Result<InodeRef, KernelEr
     i.set_data(KfInode(kn.clone()))?;
     let saved = *kn.iattr.lock();
     if let Some(a) = saved {
-        i.set_mode_perm(a.perm);
-        i.set_uid(a.uid);
-        i.set_gid(a.gid);
-        i.set_atime(a.atime);
-        i.set_mtime(a.mtime);
-        i.set_ctime(a.ctime);
+        setattr_copy(&i, &a);
     }
     Ok(i)
 }
@@ -112,58 +111,44 @@ impl InodeOps for KernfsIops {
         knode(inode).is_some_and(|k| k.empty)
     }
 
-    fn lookup(&self, dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError> {
-        self.lookup_neg(dir, name)?
-            .inode
-            .ok_or(KernelError::NotFound)
-    }
-
     /// Linux kernfs_iop_lookup: the node and the directory's revision
     /// read together, the new dentry (negative for no node) stamped
     /// with it (kernfs_set_rev); a node being removed is invisible and
     /// its negative entry stamped with nothing (always stale)
-    fn lookup_neg(&self, dir: &Inode, name: &[u8]) -> Result<Found, KernelError> {
+    fn lookup(&self, dir: &Inode, name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
         let d = knode(dir).ok_or(KernelError::Io)?;
         let (kn, rev) = d.find_rev(name, sb_ns(dir));
         let Some(kn) = kn else {
-            return Ok(Found {
-                inode: None,
-                d_time: rev,
-            });
+            return Ok(Found::negative(rev));
         };
         if kn.removed() {
-            return Ok(Found {
-                inode: None,
-                d_time: 0,
-            });
+            return Ok(Found::negative(0));
         }
         let sb = dir.superblock().ok_or(KernelError::Io)?;
-        Ok(Found {
-            inode: Some(inode(sb, &kn)?),
-            d_time: rev,
-        })
+        Ok(Found::positive_at(inode(sb, &kn)?, rev))
     }
 
-    /// Linux kernfs_iop_setattr: setattr_copy, then the node keeps the
-    /// attributes, so an inode made after this one is dropped shows
-    /// them too
-    fn setattr(
-        &self,
-        inode: &Inode,
-        atime: Option<crate::time::Timespec>,
-        mtime: Option<crate::time::Timespec>,
-        ctime: Option<crate::time::Timespec>,
-    ) {
-        crate::fs::inode::setattr_copy_times(inode, atime, mtime, ctime);
-        let Some(kn) = knode(inode) else { return };
-        *kn.iattr.lock() = Some(super::Iattr {
-            perm: inode.mode().perm(),
-            uid: inode.uid(),
-            gid: inode.gid(),
-            atime: inode.atime(),
-            mtime: inode.mtime(),
-            ctime: inode.ctime(),
-        });
+    /// Linux kernfs_iop_setattr: setattr_prepare + setattr_copy, then the
+    /// node keeps the attributes, so an inode made after this one is dropped
+    /// shows them too
+    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
+        setattr_prepare(inode, attr)?;
+        if attr.size.is_some() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        setattr_copy(inode, attr);
+        if let Some(kn) = knode(inode) {
+            *kn.iattr.lock() = Some(Iattr {
+                mode: Some(inode.mode().perm()),
+                uid: Some(inode.uid()),
+                gid: Some(inode.gid()),
+                atime: Some(inode.atime()),
+                mtime: Some(inode.mtime()),
+                ctime: Some(inode.ctime()),
+                ..Iattr::default()
+            });
+        }
+        Ok(())
     }
 
     fn readlink(&self, inode: &Inode) -> Result<Vec<u8>, KernelError> {

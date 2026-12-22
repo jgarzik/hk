@@ -256,6 +256,8 @@ bitflags::bitflags! {
         const FOLLOW = 1 << 0;
         /// The result must be a directory
         const DIRECTORY = 1 << 1;
+        /// Path walk may trigger automounts on missing entries (Linux `LOOKUP_AUTOMOUNT`)
+        const AUTOMOUNT = 1 << 2;
         /// linkat AT_EMPTY_PATH
         const LINKAT_EMPTY = 1 << 4;
         /// An RCU walk asks (no reference held)

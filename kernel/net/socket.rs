@@ -21,13 +21,15 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::Ordering;
 
+use crate::fs::dentry::LookupBits;
 use crate::fs::file::{File, FileOps, RwFlags, flags as fflags, nowait_rw};
-use crate::fs::inode::{Inode, InodeMode, InodeOps, InodeRef, setattr_copy_times};
+use crate::fs::inode::{
+    Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, setattr_copy, setattr_prepare,
+};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::PollTable;
 use crate::net::msg::{Dst, MSG_DONTWAIT, MSG_NOSIGNAL, RecvMsg, SendMsg, Src};
 use crate::net::sock::{Sock, TIMEO_FOREVER, sf};
-use crate::time::Timespec;
 use crate::uaccess::{UserPtr, copy_from_user, copy_to_user, get_user};
 use crate::util::error::KernelError;
 
@@ -231,24 +233,25 @@ pub const SOCK_MODE: u16 = 0o777;
 struct SockInodeOps;
 
 impl InodeOps for SockInodeOps {
-    fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
         Err(KernelError::OperationNotSupported)
     }
 
     /// Linux sockfs_setattr; the socket learns the mode, as it has no
     /// way back to its inode
-    fn setattr(
-        &self,
-        inode: &Inode,
-        atime: Option<Timespec>,
-        mtime: Option<Timespec>,
-        ctime: Option<Timespec>,
-    ) {
-        setattr_copy_times(inode, atime, mtime, ctime);
-        if let Some(s) = inode_sock(inode) {
+    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
+        setattr_prepare(inode, attr)?;
+        if attr.size.is_some() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        setattr_copy(inode, attr);
+        if attr.mode.is_some()
+            && let Some(s) = inode_sock(inode)
+        {
             let perm = inode.mode().perm();
             s.sk().mode.store(perm, Ordering::Relaxed);
         }
+        Ok(())
     }
 
     fn evict_inode(&self, inode: &Inode) {

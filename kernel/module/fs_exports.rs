@@ -643,29 +643,6 @@ pub unsafe extern "C" fn hk_inode_set_times_raw(
 }
 export_symbol!(hk_inode_set_times_raw);
 
-/// Set `inode`'s timestamps via `Inode::set_times`.
-///
-/// # Safety
-/// `inode` must be valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_inode_set_times(
-    inode: *const HkInode,
-    has_a: bool,
-    a: HkTimespec,
-    has_m: bool,
-    m: HkTimespec,
-    has_c: bool,
-    c: HkTimespec,
-) {
-    // SAFETY: caller contract.
-    unsafe { inode_ref(inode) }.set_times(
-        has_a.then(|| hk_ts_from(a)),
-        has_m.then(|| hk_ts_from(m)),
-        has_c.then(|| hk_ts_from(c)),
-    );
-}
-export_symbol!(hk_inode_set_times);
-
 /// Return whether `inode` requires synchronous writes (`IS_SYNC`).
 ///
 /// # Safety

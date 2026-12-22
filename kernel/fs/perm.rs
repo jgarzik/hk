@@ -249,26 +249,40 @@ fn do_utimes(
     // checks too (setattr_prepare: owner, CAP_FOWNER or write access),
     // so a racing chown cannot leave the old owner's decision standing
     let lock = inode.lock();
-    inode.i_op().setattr_ok(&inode)?;
-    dac::may_utimes(&inode, times.is_some())?;
     // The time is taken in the hold, so ctime never goes backwards
     // between racing updates (Linux notify_change under inode_lock)
     let now = current_time();
-    let pick = |t: &LinuxTimespec| match t.tv_nsec {
-        UTIME_OMIT => None,
-        UTIME_NOW => Some(now),
-        n => Some(crate::time::Timespec {
-            sec: t.tv_sec,
-            nsec: n as u32,
-        }),
+    let (atime, mtime, atime_set, mtime_set, touch) = match &times {
+        None => (Some(now), Some(now), false, false, true),
+        Some(t) => {
+            let pick = |ts: &LinuxTimespec| match ts.tv_nsec {
+                UTIME_OMIT => (None, false),
+                UTIME_NOW => (Some(now), true),
+                n => (
+                    Some(crate::time::Timespec {
+                        sec: ts.tv_sec,
+                        nsec: n as u32,
+                    }),
+                    true,
+                ),
+            };
+            let (a, aset) = pick(&t[0]);
+            let (m, mset) = pick(&t[1]);
+            (a, m, aset, mset, false)
+        }
     };
-    let (atime, mtime) = match &times {
-        None => (Some(now), Some(now)),
-        Some(t) => (pick(&t[0]), pick(&t[1])),
+    let attr = crate::fs::inode::Iattr {
+        atime,
+        mtime,
+        ctime: Some(now),
+        atime_set,
+        mtime_set,
+        touch,
+        ..Default::default()
     };
-    inode.set_times(atime, mtime, Some(now));
+    let res = crate::fs::inode::notify_change(&inode, &attr);
     drop(lock);
-    Ok(())
+    res
 }
 
 /// The `T` at `ptr`, None for NULL

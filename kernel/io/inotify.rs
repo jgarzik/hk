@@ -446,6 +446,28 @@ pub fn d_iput(inode: &Inode) {
     }
 }
 
+/// Deliver `mask` (`IN_ATTRIB`, `IN_MODIFY`, `IN_ACCESS`, ...) to every watch
+/// on `inode` interested in any bit of `mask` (Linux `fsnotify_inode`).
+/// Fast-path returns immediately without allocating when `inode` has no watches.
+pub fn notify_inode(inode: &Inode, mask: u32) {
+    if mask == 0 || inode.fsnotify.is_empty() {
+        return;
+    }
+    let targets: Vec<(Weak<Inotify>, i32)> = {
+        let list = inode.fsnotify.list.lock();
+        if list.is_empty() {
+            return;
+        }
+        list.iter().map(|m| (m.group.clone(), m.wd)).collect()
+    };
+    let isdir = if inode.mode().is_dir() { IN_ISDIR } else { 0 };
+    for (group, wd) in targets {
+        if let Some(g) = group.upgrade() {
+            g.deliver_watch(wd, inode, mask, isdir);
+        }
+    }
+}
+
 /// Every watch on `inode` gets `mask` (IN_DELETE_SELF if it asked for
 /// it; IN_UNMOUNT always), with IN_ISDIR for a directory, then
 /// IN_IGNORED, and goes (Linux fsnotify_inode, then
@@ -623,6 +645,34 @@ impl Inotify {
     /// (Linux idr_preload); under `mark_mutex`, so it stays for this add
     fn watch_preload(&self) -> Result<(), KernelError> {
         crate::util::kmem::grow_locked(|| self.inner.lock(), |i| &mut i.watches, drop)
+    }
+
+    /// Deliver `mask` to watch `wd` on `inode` if its mask intersects `mask`
+    /// (Linux `inotify_handle_inode_event` + `fsnotify_insert_event`).
+    fn deliver_watch(self: &Arc<Self>, wd: i32, inode: &Inode, mask: u32, isdir: u32) {
+        let ev = ev_alloc(wd, mask | isdir);
+        let mut inner = self.inner.lock();
+        let Ok(i) = inner.find(wd) else {
+            drop(inner);
+            drop(ev);
+            return;
+        };
+        if !core::ptr::eq(InodeRef::as_ptr(&inner.watches[i].1.inode), inode) {
+            drop(inner);
+            drop(ev);
+            return;
+        }
+        let (q, left) = if inner.watches[i].1.mask & mask != 0 {
+            inner.events.insert(ev)
+        } else {
+            (false, ev)
+        };
+        drop(inner);
+        drop(left);
+        if q {
+            self.wait_queue.wake_all();
+            kill_fasync(&self.fasync, crate::signal::SIGIO, POLL_IN);
+        }
     }
 
     /// Watch `wd` on `inode` gets `mask` (if it asks for it, or it is

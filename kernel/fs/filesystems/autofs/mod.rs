@@ -491,20 +491,18 @@ impl AutofsInodeOps {
 }
 
 impl InodeOps for AutofsInodeOps {
-    fn lookup(&self, dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError> {
-        self.lookup_impl(dir, name, false)
-    }
-
-    fn lookup_for_walk(
+    fn lookup(
         &self,
         dir: &Inode,
         name: &[u8],
-        may_automount: bool,
+        flags: crate::fs::dentry::LookupBits,
     ) -> Result<Found, KernelError> {
-        Ok(Found {
-            inode: Some(self.lookup_impl(dir, name, may_automount)?),
-            d_time: 0,
-        })
+        let may_automount = flags.contains(crate::fs::dentry::LookupBits::AUTOMOUNT);
+        Ok(Found::positive(self.lookup_impl(
+            dir,
+            name,
+            may_automount,
+        )?))
     }
 
     fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {

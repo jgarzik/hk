@@ -3,7 +3,10 @@
 use alloc::vec::Vec;
 use core::ops::ControlFlow;
 
-use hk_mod::abi::{HK_ATTR_BLKSIZE, HK_ATTR_BLOCKS, HK_TIME_ATIME, HkTimespec as Timespec};
+use hk_mod::abi::{
+    HK_ATTR_ATIME, HK_ATTR_BLKSIZE, HK_ATTR_BLOCKS, HK_ATTR_GID, HK_ATTR_MODE, HK_ATTR_MTIME,
+    HK_ATTR_SIZE, HK_ATTR_UID, HK_TIME_ATIME, HkIattr, HkTimespec as Timespec,
+};
 use hk_mod::err::{EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOMEM, ENOTDIR, ENOTEMPTY, ModResult};
 use hk_mod::fs::{Inode, OwnedInode, Sb};
 
@@ -61,7 +64,7 @@ pub(crate) fn fat_alloc_new_dir(
 }
 
 /// VFAT inode operations
-pub(crate) fn vfat_lookup_neg(dir: Inode, name: &[u8]) -> Result<HkFound, i32> {
+pub(crate) fn vfat_lookup_found(dir: Inode, name: &[u8]) -> Result<HkFound, i32> {
     let version = dir.iversion();
     match vfat_lookup(dir, name) {
         Ok(i) => Ok(HkFound {
@@ -104,19 +107,34 @@ pub(crate) fn vfat_update_time(inode: Inode, what: u32, _now: Timespec) {
     mark_inode_dirty_sync(inode);
 }
 
-pub(crate) fn vfat_setattr(
-    inode: Inode,
-    atime: Option<Timespec>,
-    mtime: Option<Timespec>,
-    _ctime: Option<Timespec>,
-) {
-    if let Some(t) = atime {
-        fat_truncate_time(inode, Some(t), true, false);
+pub(crate) fn vfat_setattr(inode: Inode, attr: &HkIattr) -> ModResult<()> {
+    if attr.valid & HK_ATTR_SIZE != 0 {
+        vfat_truncate(inode, attr.size)?;
     }
-    if let Some(t) = mtime {
-        fat_truncate_time(inode, Some(t), false, true);
+    if attr.valid & HK_ATTR_MODE != 0 {
+        inode.set_mode_perm(attr.mode);
+    }
+    if attr.valid & (HK_ATTR_UID | HK_ATTR_GID) != 0 {
+        let uid = if attr.valid & HK_ATTR_UID != 0 {
+            attr.uid
+        } else {
+            inode.uid()
+        };
+        let gid = if attr.valid & HK_ATTR_GID != 0 {
+            attr.gid
+        } else {
+            inode.gid()
+        };
+        inode.set_uid_gid(uid, gid);
+    }
+    if attr.valid & HK_ATTR_ATIME != 0 {
+        fat_truncate_time(inode, Some(attr.atime), true, false);
+    }
+    if attr.valid & HK_ATTR_MTIME != 0 {
+        fat_truncate_time(inode, Some(attr.mtime), false, true);
     }
     mark_inode_dirty(inode);
+    Ok(())
 }
 
 pub(crate) fn vfat_getattr(inode: Inode) -> HkInodeAttr {

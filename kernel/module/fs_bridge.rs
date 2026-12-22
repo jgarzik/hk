@@ -14,8 +14,8 @@ use crate::fs::dentry::{Dentry, DentryOps, DentryRef, LookupBits, d_find_alias_b
 use crate::fs::exportfs::{Encoded, ExportOps};
 use crate::fs::file::{DirContext, File, FileOps, RwFlags};
 use crate::fs::inode::{
-    DevId, Found, Inode, InodeAttr, InodeMode, InodeOps, InodeRef, TimeUpdate, Timespec,
-    generic_fillattr, generic_update_time, setattr_copy_times,
+    DevId, Found, Iattr, Inode, InodeAttr, InodeMode, InodeOps, InodeRef, TimeUpdate, Timespec,
+    generic_fillattr, generic_update_time, setattr_copy, setattr_prepare,
 };
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::pageio::buffer::{self, BufferHead, MappingMetadataBhs};
@@ -33,8 +33,11 @@ use crate::util::kalloc::{try_arc, try_box};
 use crate::util::list::WeakList;
 
 use super::fs_abi::{
-    HK_ATTR_BLKSIZE, HK_ATTR_BLOCKS, HK_TIME_ATIME, HK_TIME_MTIME_CTIME, HkBh, HkDentry, HkDirCtx,
-    HkFile, HkFound, HkFsOps, HkInode, HkInodeAttr, HkSb, HkStatFs, HkTimespec,
+    HK_ATTR_ATIME, HK_ATTR_ATIME_SET, HK_ATTR_BLKSIZE, HK_ATTR_BLOCKS, HK_ATTR_CTIME,
+    HK_ATTR_FORCE, HK_ATTR_GID, HK_ATTR_KILL_SGID, HK_ATTR_KILL_SUID, HK_ATTR_MODE, HK_ATTR_MTIME,
+    HK_ATTR_MTIME_SET, HK_ATTR_OPEN, HK_ATTR_SIZE, HK_ATTR_TOUCH, HK_ATTR_UID, HK_TIME_ATIME,
+    HK_TIME_MTIME_CTIME, HkBh, HkDentry, HkDirCtx, HkFile, HkFound, HkFsOps, HkIattr, HkInode,
+    HkInodeAttr, HkSb, HkStatFs, HkTimespec,
 };
 use super::fs_dio;
 use super::loader::{Module, ModuleRef, current_loading_module, try_module_get};
@@ -51,6 +54,91 @@ fn hk_to_ts(ts: HkTimespec) -> Timespec {
     Timespec {
         sec: ts.sec,
         nsec: ts.nsec.clamp(0, 999_999_999) as u32,
+    }
+}
+
+fn iattr_to_hk(attr: &Iattr) -> HkIattr {
+    let mut valid = 0u32;
+    let mode = match attr.mode {
+        Some(m) => {
+            valid |= HK_ATTR_MODE;
+            m
+        }
+        None => 0,
+    };
+    let uid = match attr.uid {
+        Some(u) => {
+            valid |= HK_ATTR_UID;
+            u
+        }
+        None => 0,
+    };
+    let gid = match attr.gid {
+        Some(g) => {
+            valid |= HK_ATTR_GID;
+            g
+        }
+        None => 0,
+    };
+    let size = match attr.size {
+        Some(s) => {
+            valid |= HK_ATTR_SIZE;
+            s
+        }
+        None => 0,
+    };
+    let atime = match attr.atime {
+        Some(t) => {
+            valid |= HK_ATTR_ATIME;
+            ts_to_hk(t)
+        }
+        None => HkTimespec::default(),
+    };
+    let mtime = match attr.mtime {
+        Some(t) => {
+            valid |= HK_ATTR_MTIME;
+            ts_to_hk(t)
+        }
+        None => HkTimespec::default(),
+    };
+    let ctime = match attr.ctime {
+        Some(t) => {
+            valid |= HK_ATTR_CTIME;
+            ts_to_hk(t)
+        }
+        None => HkTimespec::default(),
+    };
+    if attr.atime_set {
+        valid |= HK_ATTR_ATIME_SET;
+    }
+    if attr.mtime_set {
+        valid |= HK_ATTR_MTIME_SET;
+    }
+    if attr.force {
+        valid |= HK_ATTR_FORCE;
+    }
+    if attr.kill_suid {
+        valid |= HK_ATTR_KILL_SUID;
+    }
+    if attr.kill_sgid {
+        valid |= HK_ATTR_KILL_SGID;
+    }
+    if attr.open {
+        valid |= HK_ATTR_OPEN;
+    }
+    if attr.touch {
+        valid |= HK_ATTR_TOUCH;
+    }
+    HkIattr {
+        valid,
+        mode,
+        _pad: 0,
+        uid,
+        gid,
+        size,
+        atime,
+        mtime,
+        ctime,
     }
 }
 
@@ -673,12 +761,7 @@ impl SuperOps for ModuleFs {
 // ============================================================================
 
 impl InodeOps for ModuleFs {
-    fn lookup(&self, dir: &Inode, name: &[u8]) -> Result<InodeRef, KernelError> {
-        let f = self.lookup_neg(dir, name)?;
-        f.inode.ok_or(KernelError::NotFound)
-    }
-
-    fn lookup_neg(&self, dir: &Inode, name: &[u8]) -> Result<Found, KernelError> {
+    fn lookup(&self, dir: &Inode, name: &[u8], flags: LookupBits) -> Result<Found, KernelError> {
         let Some(f) = self.ops.lookup else {
             return Err(KernelError::NotFound);
         };
@@ -690,6 +773,7 @@ impl InodeOps for ModuleFs {
             core::ptr::from_ref(dir).cast::<HkInode>(),
             name.as_ptr(),
             name.len(),
+            flags.bits(),
             &raw mut out,
         ))?;
         let inode = if out.inode.is_null() {
@@ -863,13 +947,6 @@ impl InodeOps for ModuleFs {
         ))
     }
 
-    fn truncate(&self, inode: &InodeRef, length: u64) -> Result<(), KernelError> {
-        let Some(f) = self.ops.truncate else {
-            return Err(KernelError::OperationNotSupported);
-        };
-        errno_to_result(f(core::ptr::from_ref(&**inode).cast::<HkInode>(), length))
-    }
-
     fn fallocate(
         &self,
         inode: &InodeRef,
@@ -909,41 +986,20 @@ impl InodeOps for ModuleFs {
         }
     }
 
-    fn setattr(
-        &self,
-        inode: &Inode,
-        atime: Option<Timespec>,
-        mtime: Option<Timespec>,
-        ctime: Option<Timespec>,
-    ) {
+    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
+        setattr_prepare(inode, attr)?;
         if let Some(f) = self.ops.setattr {
-            f(
-                core::ptr::from_ref(inode).cast::<HkInode>(),
-                atime.is_some(),
-                atime.map_or_else(HkTimespec::default, ts_to_hk),
-                mtime.is_some(),
-                mtime.map_or_else(HkTimespec::default, ts_to_hk),
-                ctime.is_some(),
-                ctime.map_or_else(HkTimespec::default, ts_to_hk),
-            );
+            let hk = iattr_to_hk(attr);
+            errno_to_result(f(
+                core::ptr::from_ref(&**inode).cast::<HkInode>(),
+                &raw const hk,
+            ))
         } else {
-            setattr_copy_times(inode, atime, mtime, ctime);
+            if attr.size.is_some() {
+                return Err(KernelError::OperationNotSupported);
+            }
+            setattr_copy(inode, attr);
             mark_inode_dirty(inode);
-        }
-    }
-
-    fn chmod_ok(&self, inode: &Inode, perm: u16) -> Result<(), KernelError> {
-        if let Some(f) = self.ops.chmod_ok {
-            errno_to_result(f(core::ptr::from_ref(inode).cast::<HkInode>(), perm))
-        } else {
-            Ok(())
-        }
-    }
-
-    fn chown_ok(&self, inode: &Inode) -> Result<(), KernelError> {
-        if let Some(f) = self.ops.chown_ok {
-            errno_to_result(f(core::ptr::from_ref(inode).cast::<HkInode>()))
-        } else {
             Ok(())
         }
     }

@@ -13,7 +13,12 @@ static EVICTS: AtomicUsize = AtomicUsize::new(0);
 struct EvictOps;
 
 impl InodeOps for EvictOps {
-    fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+    fn lookup(
+        &self,
+        _dir: &Inode,
+        _name: &[u8],
+        _flags: crate::fs::dentry::LookupBits,
+    ) -> Result<crate::fs::inode::Found, KernelError> {
         Err(KernelError::NotFound)
     }
 
@@ -261,7 +266,12 @@ static T6_KEPT: std::sync::Mutex<Option<InodeRef>> = std::sync::Mutex::new(None)
 struct T6Ops;
 
 impl InodeOps for T6Ops {
-    fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+    fn lookup(
+        &self,
+        _dir: &Inode,
+        _name: &[u8],
+        _flags: crate::fs::dentry::LookupBits,
+    ) -> Result<crate::fs::inode::Found, KernelError> {
         Err(KernelError::NotFound)
     }
 

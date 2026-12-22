@@ -312,7 +312,7 @@ pub fn lookup_one(
     let d = match lookup_dcache(parent, &dir, name, flags)? {
         Some(d) => d,
         None if dir.is_dead() => return Err(KernelError::NotFound),
-        None => d_alloc_lookup(parent, &dir, name, false)?,
+        None => d_alloc_lookup(parent, &dir, name, flags)?,
     };
     positive(d)
 }
@@ -338,16 +338,16 @@ fn positive(d: DentryRef) -> Result<DentryRef, KernelError> {
 /// Ask the file system for `name` in `dir`, `parent`'s inode, whose
 /// lock the caller holds (Linux d_alloc + ->lookup + d_splice_alias):
 /// the new dentry is cached, negative where the file system keeps one
-/// (`InodeOps::lookup_neg`: vfat, kernfs, cgroupfs; one killed at its
-/// last put, as ramfs's always_delete_dentry, is gone at once), else
-/// none (procfs: ENOENT)
+/// (`InodeOps::lookup` returning `Found::negative`: vfat, kernfs,
+/// cgroupfs, ext4; one killed at its last put, as ramfs's
+/// always_delete_dentry, is gone at once), else none (procfs: ENOENT)
 fn d_alloc_lookup(
     parent: &DentryRef,
     dir: &Inode,
     name: &[u8],
-    may_automount: bool,
+    flags: LookupBits,
 ) -> Result<DentryRef, KernelError> {
-    let found = dir.i_op().lookup_for_walk(dir, name, may_automount)?;
+    let found = dir.i_op().lookup(dir, name, flags)?;
     // Stamped before it is hashed (Linux vfat_d_version_set,
     // kernfs_set_rev before d_splice_alias)
     let d = Dentry::prealloc(parent, name)?;
@@ -425,7 +425,7 @@ fn __lookup_slow(
     }
     match lookup_dcache(parent, dir, name, flags)? {
         Some(d) => Ok(d),
-        None => d_alloc_lookup(parent, dir, name, true),
+        None => d_alloc_lookup(parent, dir, name, flags | LookupBits::AUTOMOUNT),
     }
 }
 
@@ -991,10 +991,17 @@ impl<'a> Nd<'a> {
         // (Linux ->lookup's NULL)
         let d = match lookup_dcache(parent, dir, name, bits)? {
             Some(d) => Some(d),
-            None => match d_alloc_lookup(parent, dir, name, !create) {
-                Err(KernelError::NotFound) => None,
-                r => Some(r?),
-            },
+            None => {
+                let lflags = if create {
+                    bits
+                } else {
+                    bits | LookupBits::AUTOMOUNT
+                };
+                match d_alloc_lookup(parent, dir, name, lflags) {
+                    Err(KernelError::NotFound) => None,
+                    r => Some(r?),
+                }
+            }
         };
         // A negative one is not held while the made inode fills its name
         if let Some(d) = d.filter(|d| !d.is_negative()) {

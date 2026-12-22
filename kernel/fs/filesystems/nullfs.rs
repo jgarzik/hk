@@ -23,9 +23,11 @@ use alloc::sync::Arc;
 
 use crate::fs::KernelError;
 use crate::fs::dac::MAY_WRITE;
-use crate::fs::dentry::Dentry;
+use crate::fs::dentry::{Dentry, LookupBits};
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags};
-use crate::fs::inode::{FileType, Inode, InodeMode, InodeOps, InodeRef};
+use crate::fs::inode::{
+    FileType, Found, Iattr, Inode, InodeMode, InodeOps, setattr_copy, setattr_prepare,
+};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps};
 use crate::task::Cred;
@@ -55,7 +57,7 @@ struct NullfsInodeOps;
 
 impl InodeOps for NullfsInodeOps {
     /// Empty: every name is negative
-    fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
         Err(KernelError::NotFound)
     }
 
@@ -71,8 +73,12 @@ impl InodeOps for NullfsInodeOps {
         crate::fs::dac::generic_permission(cred, inode, mask)
     }
 
-    /// S_IMMUTABLE: no chmod, chown or utimes, so no atime either
-    fn setattr_ok(&self, _inode: &Inode) -> Result<(), KernelError> {
+    /// S_IMMUTABLE: no chmod, chown, truncate or utimes
+    fn setattr(
+        &self,
+        _inode: &crate::fs::inode::InodeRef,
+        _attr: &Iattr,
+    ) -> Result<(), KernelError> {
         Err(KernelError::NotPermitted)
     }
 }
@@ -150,18 +156,22 @@ fn is_file(file: &File) -> bool {
 struct NullfsFileInodeOps;
 
 impl InodeOps for NullfsFileInodeOps {
-    fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
         Err(KernelError::NotDirectory)
     }
 
-    /// Linux nullfs_file_setattr: ATTR_MODE is EPERM
-    fn chmod_ok(&self, _inode: &Inode, _perm: u16) -> Result<(), KernelError> {
-        Err(KernelError::NotPermitted)
-    }
-
-    /// Linux nullfs_file_setattr: ATTR_UID / ATTR_GID are EPERM
-    fn chown_ok(&self, _inode: &Inode) -> Result<(), KernelError> {
-        Err(KernelError::NotPermitted)
+    /// Linux nullfs_file_setattr: ATTR_MODE / ATTR_UID / ATTR_GID are EPERM;
+    /// times may still be updated.
+    fn setattr(&self, inode: &crate::fs::inode::InodeRef, attr: &Iattr) -> Result<(), KernelError> {
+        setattr_prepare(inode, attr)?;
+        if attr.mode.is_some() || attr.uid.is_some() || attr.gid.is_some() {
+            return Err(KernelError::NotPermitted);
+        }
+        if attr.size.is_some() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        setattr_copy(inode, attr);
+        Ok(())
     }
 }
 
@@ -203,6 +213,7 @@ fn fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
         Some(sb),
         &NULLFS_INODE_OPS,
     ))?;
+    root.set_immutable(true);
     sb.set_root(crate::fs::DentryRef::new(Dentry::new_root(
         root,
         Arc::downgrade(sb),

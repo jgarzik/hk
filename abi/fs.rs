@@ -89,7 +89,38 @@ pub struct HkInodeAttr {
 pub const HK_ATTR_BLOCKS: u32 = 1 << 0;
 pub const HK_ATTR_BLKSIZE: u32 = 1 << 1;
 
-/// Lookup result for `lookup_neg`: optional owned `HkInode` + dentry `d_time`.
+/// `HkIattr::valid` bitmask flags (Linux `ATTR_*`).
+pub const HK_ATTR_MODE: u32 = 1 << 0;
+pub const HK_ATTR_UID: u32 = 1 << 1;
+pub const HK_ATTR_GID: u32 = 1 << 2;
+pub const HK_ATTR_SIZE: u32 = 1 << 3;
+pub const HK_ATTR_ATIME: u32 = 1 << 4;
+pub const HK_ATTR_MTIME: u32 = 1 << 5;
+pub const HK_ATTR_CTIME: u32 = 1 << 6;
+pub const HK_ATTR_ATIME_SET: u32 = 1 << 7;
+pub const HK_ATTR_MTIME_SET: u32 = 1 << 8;
+pub const HK_ATTR_FORCE: u32 = 1 << 9;
+pub const HK_ATTR_KILL_SUID: u32 = 1 << 11;
+pub const HK_ATTR_KILL_SGID: u32 = 1 << 12;
+pub const HK_ATTR_OPEN: u32 = 1 << 15;
+pub const HK_ATTR_TOUCH: u32 = 1 << 16;
+
+/// Unified attribute change request across the module boundary (Linux `struct iattr`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HkIattr {
+    pub valid: u32,
+    pub mode: u16,
+    pub _pad: u16,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    pub atime: HkTimespec,
+    pub mtime: HkTimespec,
+    pub ctime: HkTimespec,
+}
+
+/// Lookup result for `lookup`: optional owned `HkInode` + dentry `d_time`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HkFound {
@@ -114,7 +145,8 @@ pub const FS_REQUIRES_DEV: u32 = 2;
 pub const HK_TIME_ATIME: u32 = 0;
 pub const HK_TIME_MTIME_CTIME: u32 = 1;
 
-/// `LookupBits` values passed to `d_revalidate` (match `fs/dentry.rs`).
+/// `LookupBits` values passed to `lookup` and `d_revalidate` (match `fs/dentry.rs`).
+pub const LOOKUP_AUTOMOUNT: u32 = 1 << 2;
 pub const LOOKUP_RCU: u32 = 1 << 8;
 pub const LOOKUP_CREATE: u32 = 1 << 17;
 pub const LOOKUP_RENAME_TARGET: u32 = 1 << 19;
@@ -291,7 +323,13 @@ pub struct HkFsOps {
 
     // --- Directory & inode operations ---
     pub lookup: Option<
-        extern "C" fn(dir: *const HkInode, name: *const u8, len: usize, out: *mut HkFound) -> i32,
+        extern "C" fn(
+            dir: *const HkInode,
+            name: *const u8,
+            len: usize,
+            flags: u32,
+            out: *mut HkFound,
+        ) -> i32,
     >,
     pub readdir: Option<extern "C" fn(file: *const HkFile, ctx: *mut HkDirCtx) -> i32>,
     pub create: Option<
@@ -368,23 +406,10 @@ pub struct HkFsOps {
             flags: u32,
         ) -> i32,
     >,
-    pub truncate: Option<extern "C" fn(inode: *const HkInode, length: u64) -> i32>,
     pub fallocate:
         Option<extern "C" fn(inode: *const HkInode, mode: i32, offset: u64, len: u64) -> i32>,
     pub update_time: Option<extern "C" fn(inode: *const HkInode, what: u32, now: HkTimespec)>,
-    pub setattr: Option<
-        extern "C" fn(
-            inode: *const HkInode,
-            has_a: bool,
-            a: HkTimespec,
-            has_m: bool,
-            m: HkTimespec,
-            has_c: bool,
-            c: HkTimespec,
-        ),
-    >,
-    pub chmod_ok: Option<extern "C" fn(inode: *const HkInode, perm: u16) -> i32>,
-    pub chown_ok: Option<extern "C" fn(inode: *const HkInode) -> i32>,
+    pub setattr: Option<extern "C" fn(inode: *const HkInode, attr: *const HkIattr) -> i32>,
     pub getattr: Option<extern "C" fn(inode: *const HkInode, out: *mut HkInodeAttr)>,
 
     // --- Extended attributes ---
@@ -465,12 +490,9 @@ impl HkFsOps {
             unlink: None,
             rmdir: None,
             rename: None,
-            truncate: None,
             fallocate: None,
             update_time: None,
             setattr: None,
-            chmod_ok: None,
-            chown_ok: None,
             getattr: None,
             getxattr: None,
             setxattr: None,

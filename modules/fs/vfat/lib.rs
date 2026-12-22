@@ -24,8 +24,9 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use hk_mod::abi::{
     DT_DIR, DT_REG, FALLOC_FL_KEEP_SIZE, FS_REQUIRES_DEV, HkBh, HkDentry, HkDentryOps, HkDirCtx,
-    HkFile, HkFound, HkFsOps, HkInode, HkInodeAttr, HkSb, HkStatFs, HkTimespec as Timespec,
-    LOOKUP_CREATE, LOOKUP_RCU, LOOKUP_RENAME_TARGET, PAGE_SIZE, S_IFDIR, S_IFREG,
+    HkFile, HkFound, HkFsOps, HkIattr, HkInode, HkInodeAttr, HkSb, HkStatFs,
+    HkTimespec as Timespec, LOOKUP_CREATE, LOOKUP_RCU, LOOKUP_RENAME_TARGET, PAGE_SIZE, S_IFDIR,
+    S_IFREG,
 };
 use hk_mod::blk::{Bdev, MapBh};
 use hk_mod::err::{
@@ -1294,13 +1295,14 @@ extern "C" fn cb_lookup(
     dir: *const HkInode,
     name: *const u8,
     len: usize,
+    _flags: u32,
     out: *mut HkFound,
 ) -> i32 {
     // SAFETY: kernel passes valid `dir`, `name..name+len`, and `out`.
     let dir = unsafe { Inode::from_raw(dir) };
     // SAFETY: valid name slice.
     let slice = unsafe { core::slice::from_raw_parts(name, len) };
-    match vfat_lookup_neg(dir, slice) {
+    match vfat_lookup_found(dir, slice) {
         Ok(found) => {
             // SAFETY: `out` is writable.
             unsafe { *out = found };
@@ -1426,14 +1428,6 @@ extern "C" fn cb_rename(
     }
 }
 
-extern "C" fn cb_truncate(inode: *const HkInode, len: u64) -> i32 {
-    // SAFETY: kernel passes valid `inode`.
-    match vfat_truncate(unsafe { Inode::from_raw(inode) }, len) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
-}
-
 extern "C" fn cb_fallocate(inode: *const HkInode, mode: i32, offset: u64, len: u64) -> i32 {
     // SAFETY: kernel passes valid `inode`.
     match vfat_fallocate(unsafe { Inode::from_raw(inode) }, mode, offset, len) {
@@ -1447,22 +1441,12 @@ extern "C" fn cb_update_time(inode: *const HkInode, what: u32, now: Timespec) {
     vfat_update_time(unsafe { Inode::from_raw(inode) }, what, now);
 }
 
-extern "C" fn cb_setattr(
-    inode: *const HkInode,
-    has_a: bool,
-    a: Timespec,
-    has_m: bool,
-    m: Timespec,
-    has_c: bool,
-    c: Timespec,
-) {
-    // SAFETY: kernel passes valid `inode`.
-    vfat_setattr(
-        unsafe { Inode::from_raw(inode) },
-        has_a.then_some(a),
-        has_m.then_some(m),
-        has_c.then_some(c),
-    );
+extern "C" fn cb_setattr(inode: *const HkInode, attr: *const HkIattr) -> i32 {
+    // SAFETY: kernel passes valid `inode` and `attr`.
+    match vfat_setattr(unsafe { Inode::from_raw(inode) }, unsafe { &*attr }) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
 }
 
 extern "C" fn cb_getattr(inode: *const HkInode, out: *mut HkInodeAttr) {
@@ -1500,7 +1484,6 @@ static VFAT_OPS: HkFsOps = {
     o.unlink = Some(cb_unlink);
     o.rmdir = Some(cb_rmdir);
     o.rename = Some(cb_rename);
-    o.truncate = Some(cb_truncate);
     o.fallocate = Some(cb_fallocate);
     o.update_time = Some(cb_update_time);
     o.setattr = Some(cb_setattr);

@@ -205,7 +205,6 @@ macro_rules! hk_syms_fs {
             unsafe fn hk_inode_inc_iversion(inode: *const $crate::fs::HkInode);
             unsafe fn hk_inode_times(inode: *const $crate::fs::HkInode, atime: *mut $crate::fs::HkTimespec, mtime: *mut $crate::fs::HkTimespec, ctime: *mut $crate::fs::HkTimespec);
             unsafe fn hk_inode_set_times_raw(inode: *const $crate::fs::HkInode, has_a: bool, a: $crate::fs::HkTimespec, has_m: bool, m: $crate::fs::HkTimespec, has_c: bool, c: $crate::fs::HkTimespec);
-            unsafe fn hk_inode_set_times(inode: *const $crate::fs::HkInode, has_a: bool, a: $crate::fs::HkTimespec, has_m: bool, m: $crate::fs::HkTimespec, has_c: bool, c: $crate::fs::HkTimespec);
             unsafe fn hk_inode_is_sync(inode: *const $crate::fs::HkInode) -> bool;
             unsafe fn hk_inode_is_dirsync(inode: *const $crate::fs::HkInode) -> bool;
             unsafe fn hk_inode_remove_privs(inode: *const $crate::fs::HkInode);
@@ -653,7 +652,7 @@ mod tests {
 
     #[test]
     fn symbol_counts() {
-        assert_eq!(HK_IMPORTED_SYM_COUNT, 375);
-        assert_eq!(HK_VERIFIED_SYM_COUNT, 376);
+        assert_eq!(HK_IMPORTED_SYM_COUNT, 374);
+        assert_eq!(HK_VERIFIED_SYM_COUNT, 375);
     }
 }

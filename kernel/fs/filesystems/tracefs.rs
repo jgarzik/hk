@@ -118,7 +118,12 @@ struct TracefsIops;
 impl InodeOps for TracefsIops {
     /// Linux simple_lookup: every entry is in the dcache, so a name
     /// that is not is not there
-    fn lookup(&self, _dir: &Inode, _name: &[u8]) -> Result<InodeRef, KernelError> {
+    fn lookup(
+        &self,
+        _dir: &Inode,
+        _name: &[u8],
+        _flags: crate::fs::dentry::LookupBits,
+    ) -> Result<crate::fs::inode::Found, KernelError> {
         Err(KernelError::NotFound)
     }
 
@@ -142,11 +147,23 @@ impl InodeOps for TracefsIops {
         crate::fs::inode::generic_fillattr(inode)
     }
 
-    /// Linux tracefs_setattr: ATTR_UID / ATTR_GID pin the inode's own
-    fn setattr_ids(&self, inode: &Inode, uid: bool, gid: bool) {
-        let Some(t) = ti(inode) else { return };
-        let f = if uid { UID_PERM_SET } else { 0 } | if gid { GID_PERM_SET } else { 0 };
-        t.flags.fetch_or(f, Ordering::AcqRel);
+    /// Linux tracefs_setattr: bring owner up to date, validate, pin
+    /// ATTR_UID / ATTR_GID on the inode, then copy attributes.
+    fn setattr(&self, inode: &InodeRef, attr: &crate::fs::inode::Iattr) -> Result<(), KernelError> {
+        set_owner(inode);
+        crate::fs::inode::setattr_prepare(inode, attr)?;
+        if let Some(t) = ti(inode) {
+            let f = if attr.uid.is_some() { UID_PERM_SET } else { 0 }
+                | if attr.gid.is_some() { GID_PERM_SET } else { 0 };
+            if f != 0 {
+                t.flags.fetch_or(f, Ordering::AcqRel);
+            }
+        }
+        if attr.size.is_some() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        crate::fs::inode::setattr_copy(inode, attr);
+        Ok(())
     }
 }
 
@@ -630,8 +647,16 @@ mod tests {
         let a = TRACEFS_IOPS.getattr(&di);
         assert_eq!((a.uid, a.gid), (1000, 2000));
         // chown of the owner alone pins it; the group still follows
-        TRACEFS_IOPS.setattr_ids(&fi, true, false);
-        fi.set_uid(5);
+        TRACEFS_IOPS
+            .setattr(
+                &fi,
+                &crate::fs::inode::Iattr {
+                    uid: Some(5),
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         ri.set_uid(3000);
         ri.set_gid(4000);
         set_owner(&fi);
