@@ -1,9 +1,10 @@
 //! `#[repr(C)]` ABI types shared across the kernel / driver `.ko` boundary.
 //!
-//! Every exported `hk_*` driver primitive taking pointers to these types is
-//! hashed recursively from DWARF by `tools/genmodcrc.py`, so any field/size/
-//! offset mismatch rejects incompatible `.ko` modules at load time with
-//! `-ENOEXEC`.
+//! `tools/genmodcrc.py` hashes exported kernel symbols from kernel DWARF and
+//! stamps `.ko` modules with matching CRCs by symbol name at build time
+//! (catching stale `.ko` builds against a rebuilt kernel, not declaration drift
+//! between separate files). Keep layouts aligned with `modules/hk_mod/drv_abi.rs`
+//! until unified into a shared leaf ABI crate.
 //!
 //! Strictly generic kernel-wide primitives only — zero subsystem-specific
 //! (SCSI, USB, etc.) types live here.

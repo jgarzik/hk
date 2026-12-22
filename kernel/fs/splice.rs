@@ -1,28 +1,14 @@
 //! Splice, Tee, Sendfile, and Vmsplice syscall implementations
 //!
-//! This module implements zero-copy data transfer syscalls following Linux semantics.
+//! Implements Linux data-transfer syscalls (`fs/splice.c`):
+//! - **splice**: Move data between a pipe and a file or socket in kernel space
+//! - **tee**: Duplicate pipe page references to another pipe without consuming
+//! - **sendfile**: Copy file data to a socket or file in kernel space
+//! - **vmsplice**: Copy user memory into pipe pages
 //!
-//! ## Overview
-//!
-//! - **splice**: Move data between pipe and file/socket without copying through userspace
-//! - **tee**: Duplicate data from one pipe to another without consuming source
-//! - **sendfile**: Send file data to socket/file (zero-copy when possible)
-//! - **vmsplice**: Map user memory into pipe
-//!
-//! ## Zero-Copy Architecture
-//!
-//! These syscalls work by manipulating page references rather than copying data:
-//!
-//! 1. File-to-pipe: Get page from page cache, increment refcount, insert into pipe
-//! 2. Pipe-to-file: Extract page from pipe, write to file's page cache
-//! 3. Pipe-to-pipe (tee): Increment page refcount, share between pipes
-//! 4. User-to-pipe (vmsplice): Copy user data into pipe pages
-//!
-//! ## References
-//!
-//! - Linux fs/splice.c
-//! - Linux include/linux/pipe_fs_i.h
-//! - Linux include/linux/splice.h
+//! Pipe-to-pipe (`tee`) shares `PipePage` references zero-copy; file-to-pipe,
+//! pipe-to-file, `sendfile`, and `vmsplice` currently copy a page at a time
+//! through kernel buffers.
 
 use alloc::sync::Arc;
 

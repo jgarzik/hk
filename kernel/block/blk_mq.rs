@@ -1,7 +1,7 @@
 //! blk-mq-lite: per-CPU software queues feeding hardware queues
 //!
-//! Linux reference: block/blk-mq.c (no scheduler, no tags shared across
-//! queues, no plugging).
+//! Linux reference: block/blk-mq.c (plugging lives in `block/plug.rs`;
+//! no I/O scheduler or cross-queue shared tags).
 //!
 //! A submitter puts its bio on its CPU's software queue (Linux
 //! blk_mq_ctx), then runs the hardware queue that CPU maps to (Linux

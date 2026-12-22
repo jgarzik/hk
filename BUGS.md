@@ -73,16 +73,16 @@ with tasks) is not enforced. A pids charge goes back when the task
 exits; Linux keeps a zombie charged until it is reaped (pids_release
 from release_task).
 
-No controller but pids is applied: CPU bandwidth, memory and IO
-limits, and cgroup.freeze are stored (and read back) but nothing is
-charged, throttled or frozen. cpu.stat, memory.current/stat/events and
-io.stat report zeros. When they are applied, use Linux's shapes: CPU
-bandwidth under the bandwidth lock (cfs_b->lock, an IrqSpinlock: the
-period timer), memory by page_counter_try_charge (add, check, roll
-back up the hierarchy), the IO token bucket under the queue's lock
-(blk-throttle), freezing under cgroup_mutex. io.max takes any MAJ:MIN
-(`cgroup/io.rs` `io_max_write`); Linux resolves it to a live whole
-disk first (blkg_conf_open_bdev: ENODEV otherwise).
+Memory charging and cgroup OOM enforcement are implemented for user
+pages (`cgroup/memory.rs` + `mm/fault.rs` + `mm/oom_kill.rs`). CPU
+bandwidth, IO limits, and `cgroup.freeze` are stored (and read back)
+without throttling or freezing yet, and `cpu.stat`/`io.stat` report
+zeros. When they are applied, use Linux's shapes: CPU bandwidth under
+the bandwidth lock (`cfs_b->lock`, an `IrqSpinlock`: the period timer),
+the IO token bucket under the queue's lock (`blk-throttle`), and
+freezing under `cgroup_mutex`. `io.max` takes any `MAJ:MIN`
+(`cgroup/io.rs` `io_max_write`); Linux resolves it to a live whole disk
+first (`blkg_conf_open_bdev`: `ENODEV` otherwise).
 
 ## Network stack gaps
 
@@ -166,8 +166,11 @@ IPv6 (`net/inet6/`, `net/tcp6.rs`, `net/udp6.rs`, `net/raw6.rs`,
 `net/ping6.rs`) covers host unicast/multicast/anycast, NDP/DAD/SLAAC,
 ICMPv6, FIB6/policy rules, fragmentation/reassembly, dual-stack
 `AF_INET6` sockets, `rtnetlink`/`neigh_nl`/`sock_diag`, `/proc/net/*6`,
-and `net.ipv6.*` sysctls; IPv6 multicast routing (`ip6mr`), mobile IPv6,
-segment routing (`IPV6_SRCRT`), and IPsec/XFRM6 are not implemented.
+and `net.ipv6.*` sysctls. Current IPv6 socket layers run beside IPv4
+rather than sharing the IPv4 socket core and lack TIME_WAIT, SYN
+cookies, backlog/Fast Open, socket filters (`SO_ATTACH_FILTER`), and
+hashed tables; IPv6 multicast routing (`ip6mr`), mobile IPv6, segment
+routing (`IPV6_SRCRT`), and IPsec/XFRM6 are not implemented.
 
 The wait for an unregistered device (`rtnl.rs take_free`, OWNER_REFS)
 allows one reference more than the todo list's, its owner's; a dummy or

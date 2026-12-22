@@ -34,7 +34,7 @@ pub const RWF_SYNC: i32 = 0x00000004;
 pub const RWF_NOWAIT: i32 = 0x00000008;
 /// Per-IO O_APPEND - append to file
 pub const RWF_APPEND: i32 = 0x00000010;
-/// Negate O_APPEND (no-op in our implementation)
+/// Negate O_APPEND for this write (Linux `RWF_NOAPPEND`)
 pub const RWF_NOAPPEND: i32 = 0x00000020;
 /// Atomic write (not supported)
 pub const RWF_ATOMIC: i32 = 0x00000040;

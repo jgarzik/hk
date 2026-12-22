@@ -192,7 +192,7 @@ type Walk = fn(&NetNamespace, &mut Pos, &InetWant, &mut dyn FnMut(&InetDiagEntry
 
 /// A parsed request
 pub(super) struct InetReq {
-    /// AF_INET6 has no sockets yet
+    /// Address family (`AF_INET` or `AF_INET6`)
     family: u8,
     /// INET_DIAG_REQ_PROTOCOL, else the header's
     protocol: u32,

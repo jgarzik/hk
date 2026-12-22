@@ -208,11 +208,14 @@ hk designs for high core counts from the start:
 
 ## Safety and verification
 
-hk uses stable Rust (`no_std`, no nightly features) and confines `unsafe` to
-a small set of audited wrappers (`kernel/arch/`, `kernel/mm/` core,
-`kernel/sync/`, `kernel/uaccess.rs`, and MMIO/DMA primitives). Subsystems and
-drivers above those wrappers stay in safe Rust; see `doc/UNSAFE.md` and
-`doc/STYLE.md`.
+hk uses stable Rust (`no_std`, no nightly features) and enforces `doc/UNSAFE.md`
+across the tree (zero `static mut`, `unsafe_op_in_unsafe_fn` denied, 100%
+`// SAFETY:` and `# Safety` coverage checked by Clippy and `make unsafe-stats`).
+Low-level wrappers (`kernel/arch/`, `kernel/mm/`, `kernel/sync/`, `kernel/util/`,
+`kernel/uaccess.rs`, `kernel/module/`) hold most `unsafe` blocks, with smaller
+FFI/RCU/intrusive-list surfaces in `fs/`, `task/`, and `modules/` and near-zero
+`unsafe` in `net/`, `bpf/`, `ns/`, `cgroup/`, `keys/`, and `seccomp/`. See
+`doc/UNSAFE.md` and `doc/STYLE.md`.
 
 The tip of a series must pass `make gate`: formatting, warning-free
 Clippy on `x86-64`, `aarch64`, and `lockdep`, host unit tests, and parallel

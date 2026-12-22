@@ -5,7 +5,8 @@
 //! lock and allows each CPU to schedule independently.
 //!
 //! Key invariants:
-//! - Each CPU only modifies its own run queue
+//! - Run queue mutations hold the target CPU's run-queue lock (ordered by CPU
+//!   ID when locking two queues for load balancing or migration)
 //! - Run queue lock must be held with IRQs disabled
 //! - Context switch happens with the run queue lock held
 

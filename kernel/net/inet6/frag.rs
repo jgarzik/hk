@@ -5,8 +5,8 @@
 //!
 //! `Frag6Table.queues` is a leaf `spin::Mutex<Vec<Frag6Queue>>` (bounded by
 //! `MAX_QUEUES` and per-namespace memory threshold `ip6frag_high_thresh`).
-//! Completed datagrams and expired-fragment ICMPv6 errors are returned out of
-//! the lock and processed with no lock held.
+//! Completed datagrams are returned out of the lock; expired queues are
+//! dropped on subsequent fragment arrivals.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;

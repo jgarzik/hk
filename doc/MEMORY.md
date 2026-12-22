@@ -13,8 +13,9 @@ Linux: `Documentation/arch/x86/x86_64/mm.rst`.
 |---|---|---|
 | `0000000000000000 - 00007fffffffefff` | 128 TB | user space (`TASK_SIZE`) |
 | `ffff888000000000 - ...` | RAM | direct map of all RAM (`PAGE_OFFSET`) |
-| `ffffc90000000000 - ffffc9003fffffff` | 1 GB | vmalloc/ioremap window (`VMALLOC_START`) |
+| `ffffc90000000000 - ffffc9003fffffff` | 1 GB | ioremap window (`VMALLOC_START`) |
 | `ffffc90040000000 - ffffc9005fffffff` | 512 MB | kernel stacks, 64 KB slots (`VMSTACK_START`) |
+| `ffffc90100000000 - ffffc904ffffffff` | 16 GB | vmalloc window (`VMALLOC_AREA`) |
 | `ffffea0000000000 - ...` | 1/64 of RAM | struct page array (`VMEMMAP_START`) |
 | `ffffffff80000000 - ...` | image | kernel image (`__START_KERNEL_map`, -2 GB) |
 | `ffffffffc0000000 - ffffffffc3ffffff` | 64 MB | loadable `.ko` modules (`MODULES_VADDR`) |
@@ -61,9 +62,10 @@ Linux: `Documentation/arch/arm64/memory.rst`.
 | `ffff000000000000 - ...` | RAM | linear map of RAM (`PAGE_OFFSET` + phys) |
 | `ffff800040100000 - ...` | image | kernel image (`KIMAGE_OFFSET` + phys) |
 | `ffff800044000000 - ffff800047ffffff` | 64 MB | loadable `.ko` modules (`MODULES_VADDR`) |
-| `ffff800100000000 - ffff80013fffffff` | 1 GB | vmalloc/ioremap window |
+| `ffff800100000000 - ffff80013fffffff` | 1 GB | ioremap window (`VMALLOC_START`) |
 | `ffff800140000000 - ffff80015fffffff` | 512 MB | kernel stacks, 64 KB slots (`VMSTACK_START`) |
 | `ffff800200000000 - ffff80023fffffff` | 1 GB | device window: physical 0-1 GB as Device-nGnRnE (`io_va`) |
+| `ffff800400000000 - ffff8007ffffffff` | 16 GB | vmalloc window (`VMALLOC_AREA`) |
 | `fffffc0000000000 - ...` | 1/64 of RAM | struct page array (`VMEMMAP_START`) |
 
 - **Kernel stacks**: as on x86 (`mm/vmstack.rs`). Every EL1 stack is
@@ -183,16 +185,17 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   (the heap in interrupt context) a quarter lower. A fault that finds
   free memory at low reclaims (direct reclaim: swaps the oldest
   anonymous pages out, `mm/swap/vmscan.rs`), with no spinlock held, then
-  drains the per-CPU lists and retries while reclaim frees pages. User
-  allocations stop at low until the OOM killer (P6); then Linux's min.
-  A page read
-  back from swap keeps its slot as a clean copy, unless swap is over
-  half full (Linux vm_swap_full). mlock that cannot fault its range in fails with EAGAIN. A user fault that finds no memory kills its process
-  with SIGKILL, logged as `Out of memory: Killed process <pid> (<comm>)`
-  (Linux pagefault_out_of_memory; hk has no OOM killer choosing another
-  victim, and never retries the fault in a loop); a kernel uaccess that
-  finds none fails with EFAULT (Linux kernelmode_fixup_or_oops). Past
-  RLIMIT_AS, mmap/mremap fail with ENOMEM and brk keeps the break.
+  drains the per-CPU lists and retries while reclaim frees pages. When
+  system or memcg memory is exhausted after reclaim, `mm/oom_kill.rs`
+  (`out_of_memory`) scores candidates by `oom_badness` (`oom_score_adj`
+  + RSS/swap/pgtables, skipping PID 1, kthreads, and `-1000`) and kills
+  the highest-scoring victim with SIGKILL, logged as
+  `Out of memory: Killed process <pid> (<comm>)`. A page read back from
+  swap keeps its slot as a clean copy, unless swap is over half full
+  (Linux `vm_swap_full`). `mlock` that cannot fault its range in fails
+  with `EAGAIN`. A kernel uaccess that finds no memory fails with
+  `EFAULT` (Linux `kernelmode_fixup_or_oops`). Past `RLIMIT_AS`,
+  `mmap`/`mremap` fail with `ENOMEM` and `brk` keeps the break.
 - `access_ok` accepts a range only if it ends at or below `TASK_SIZE`;
   SMAP (x86) and PAN (arm64) catch stray kernel accesses to user memory.
 

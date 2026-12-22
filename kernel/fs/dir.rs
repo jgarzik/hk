@@ -235,7 +235,7 @@ pub fn sys_mknod(pathname_ptr: UserPtr<u8>, mode: u32, dev: u64) -> KernelResult
 /// Device nodes need CAP_MKNOD (checked after the parent's permission,
 /// like vfs_mknod). Sockets get an S_IFSOCK inode (connectable only
 /// once an AF_UNIX socket binds it, so a mknod'ed one refuses
-/// connections); FIFOs are created as regular files for now.
+/// connections); FIFOs open with `FIFO_FOPS` backed by an inode pipe.
 pub fn sys_mknodat(dirfd: i32, pathname_ptr: UserPtr<u8>, mode: u32, dev: u64) -> KernelResult<()> {
     const S_IFREG: u32 = 0o100000;
     const S_IFCHR: u32 = 0o020000;

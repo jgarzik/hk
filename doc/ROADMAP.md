@@ -33,7 +33,7 @@ against the same reference (`make check-apps`, `check-apps-arm`,
   upstream C autotools (`./configure && make -j4 && make check`), and a
   32-module kernel-exercising CPython 3.13 stdlib suite (backed by a
   full CPython 3.13 discovery audit at 439/440 module parity with
-  reference Linux 6.8, plus full host IPv6 dual-stack support).
+  reference Linux 6.8, plus host IPv6 dual-stack networking).
 
 Next rung:
 - Docker's or Podman's container runtime.

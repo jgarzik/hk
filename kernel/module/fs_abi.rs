@@ -1,8 +1,10 @@
 //! `#[repr(C)]` ABI types shared across the kernel / filesystem `.ko` boundary.
 //!
-//! Every exported function taking pointers to these types is hashed recursively
-//! from DWARF by `tools/genmodcrc.py`, so any field/size/offset change rejects
-//! mismatched `.ko` modules at load time with `-ENOEXEC`.
+//! `tools/genmodcrc.py` hashes exported kernel symbols from kernel DWARF and
+//! stamps `.ko` modules with matching CRCs by symbol name at build time
+//! (catching stale `.ko` builds, not declaration drift between separate files).
+//! Keep layouts aligned with `modules/hk_mod/abi.rs` until unified into a
+//! shared leaf ABI crate.
 
 use core::ffi::c_void;
 

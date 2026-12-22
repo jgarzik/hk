@@ -156,7 +156,7 @@ impl PacketType {
     }
 }
 
-/// The protocol handlers (IPv4, ARP; IPv6 later; Linux ptype_base):
+/// The protocol handlers (IPv4, IPv6, ARP; Linux ptype_base):
 /// read under RCU, added to at boot
 static PTYPE_BASE: RcuList<PtypeLink, &'static PacketType> = RcuList::new();
 /// Taps that see all frames, both directions (AF_PACKET)
