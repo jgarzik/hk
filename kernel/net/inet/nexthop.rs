@@ -3,7 +3,7 @@
 //!
 //! Per network namespace, nexthop objects live in an RCU-readable list sorted
 //! by ascending `id` (`NhTable`), mutated only under RTNL. Each `Nexthop`
-//! holds an `RwLock<Arc<NhKind>>` (strict leaf lock, never held across
+//! holds an `SpinRwLock<Arc<NhKind>>` (strict leaf lock, never held across
 //! allocations or other locks) so `NLM_F_REPLACE` atomically updates the
 //! nexthop definition seen by referencing groups and FIB routes.
 
@@ -24,8 +24,8 @@ use crate::net::inet::route::NhExceptions;
 use crate::net::ipv4::Ipv4Addr;
 use crate::net::netlink::{NlInfo, rtnetlink};
 use crate::net::rtnl::RtnlGuard;
+use crate::sync::SpinRwLock;
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
-use crate::sync::spin::RwLock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 use crate::util::list::Link;
@@ -175,7 +175,7 @@ pub struct Nexthop {
     flags: AtomicU32,
     dead: AtomicBool,
     /// Current definition; leaf lock (only held to clone or swap the `Arc`).
-    inner: RwLock<Arc<NhKind>>,
+    inner: SpinRwLock<Arc<NhKind>>,
     link: Link,
     rcu: RcuHead,
 }
@@ -568,7 +568,7 @@ pub fn nexthop_add(
         protocol: AtomicU8::new(cfg.protocol),
         flags: AtomicU32::new(cfg.flags),
         dead: AtomicBool::new(false),
-        inner: RwLock::new(new_kind),
+        inner: SpinRwLock::new(new_kind),
         link: Link::new(),
         rcu: RcuHead::new(),
     })?;

@@ -20,7 +20,7 @@
 //! to the entry: `time::timer::ArcTimer`) and runs in `ktimers/N`; it
 //! only unhashes the entry (Linux tw_timer_handler).
 //!
-//! Locking: `inner` is a `crate::sync::spin::Mutex` in the place of a
+//! Locking: `inner` is a `crate::sync::Spinlock` in the place of a
 //! socket's `TcpSock.lock` slock (thread context only; table and timer
 //! locks may be taken under it). Linux reads and writes the tw fields
 //! with READ_ONCE/WRITE_ONCE and no lock; hk keeps them under `inner`
@@ -30,7 +30,7 @@ use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc_cyclic;
 use alloc::sync::{Arc, Weak};
 
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 
 use super::cb::{
     OOW_RATELIMIT, PAWS_WRAP, Seg, SegIn, TIMEWAIT_LEN, TcpCb, TcpState, after, before, flags,
@@ -337,13 +337,13 @@ pub struct TimeWait {
     params: IpParams,
     oif: u32,
     /// The connection's fields, armed deadline (ms), and `killed` latch
-    inner: Mutex<(TwCb, Option<u64>, bool)>,
+    inner: Spinlock<(TwCb, Option<u64>, bool)>,
     /// 2MSL (Linux tw_timer)
     timer: ArcTimer<TimeWait>,
     /// Its ehash entry while hashed (a leaf: set before the hand-over,
     /// taken by whoever unhashes it), its bhash owner link (Linux
     /// tw_bind_node), and whether its socket took the port with bind()
-    eh: Mutex<Option<Arc<super::table::Eh>>>,
+    eh: Spinlock<Option<Arc<super::table::Eh>>>,
     pub(super) bind_link: Link,
     pub(super) by_bind: bool,
     /// Counted in its namespace's TIME_WAIT entries (from allocation to
@@ -388,9 +388,9 @@ impl TimeWait {
             net,
             params,
             oif,
-            inner: Mutex::new((cb, None, false)),
+            inner: Spinlock::new((cb, None, false)),
             timer: ArcTimer::new(TimeWait::tw_timer),
-            eh: Mutex::new(None),
+            eh: Spinlock::new(None),
             bind_link: Link::new(),
             by_bind,
             counted: AtomicBool::new(true),

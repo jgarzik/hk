@@ -46,7 +46,7 @@ use crate::fs::{Inode, InodeRef};
 use crate::io::fasync::{FasyncList, POLL_IN, fasync_helper, kill_fasync};
 use crate::io::poll::{POLLIN, POLLRDNORM, PollTable};
 use crate::sync::IrqSpinlock;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::sync::waitqueue::{WaitQueue, var_waitqueue};
 use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
@@ -382,7 +382,7 @@ struct Mark {
 /// Under `m`, with room for one more item: `f` pushes it, or not; the
 /// vector grows with the lock released first if it is full
 /// (`kmem::grow_locked`): ENOMEM if it cannot
-fn push_if<T>(m: &Mutex<Vec<T>>, f: impl FnOnce(&mut Vec<T>)) -> Result<(), KernelError> {
+fn push_if<T>(m: &Spinlock<Vec<T>>, f: impl FnOnce(&mut Vec<T>)) -> Result<(), KernelError> {
     crate::util::kmem::grow_locked(|| m.lock(), |v| &mut **v, |mut v| f(&mut v))
 }
 
@@ -390,7 +390,7 @@ fn push_if<T>(m: &Mutex<Vec<T>>, f: impl FnOnce(&mut Vec<T>)) -> Result<(), Kern
 /// spin leaf
 #[derive(Default)]
 pub struct Marks {
-    list: Mutex<Vec<Mark>>,
+    list: Spinlock<Vec<Mark>>,
 }
 
 impl Marks {
@@ -488,7 +488,7 @@ fn max_user_watches() -> i64 {
 /// UCOUNT_INOTIFY_WATCHES ucounts); a leaf, never taken under a group's
 /// `inner` lock. It grows with the lock released (`push_if`, Linux
 /// alloc_ucounts allocating before ucounts_lock)
-static USER_WATCHES: Mutex<Vec<(u32, i64)>> = Mutex::new(Vec::new());
+static USER_WATCHES: Spinlock<Vec<(u32, i64)>> = Spinlock::new(Vec::new());
 
 /// Charge one watch to `uid`: ENOSPC at max_user_watches (Linux
 /// inc_inotify_watches -> inc_ucount)

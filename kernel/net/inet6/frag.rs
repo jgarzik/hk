@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use crate::mm::page_alloc::Gfp;
 use crate::net::ipv6::{IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_FRAGMENT};
 use crate::net::skb::SkBuff;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 
 /// Size of IPv6 Fragment Header (`struct frag_hdr`).
@@ -107,7 +107,7 @@ pub enum Reasm6 {
 
 /// Per-namespace IPv6 fragment reassembly table.
 pub struct Frag6Table {
-    queues: Mutex<Vec<Frag6Queue>>,
+    queues: Spinlock<Vec<Frag6Queue>>,
     mem: AtomicUsize,
     pub high_thresh: AtomicUsize,
     pub low_thresh: AtomicUsize,
@@ -118,7 +118,7 @@ pub struct Frag6Table {
 impl Default for Frag6Table {
     fn default() -> Self {
         Self {
-            queues: Mutex::new(Vec::new()),
+            queues: Spinlock::new(Vec::new()),
             mem: AtomicUsize::new(0),
             high_thresh: AtomicUsize::new(DEFAULT_HIGH_THRESH),
             low_thresh: AtomicUsize::new(DEFAULT_LOW_THRESH),

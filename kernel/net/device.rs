@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 
 use crate::net::KernelError;
 use crate::net::dev_addr::{HwAddr, HwAddrs, RxMode};
@@ -325,11 +325,11 @@ impl LinkInfo {
 /// is derived from it and the carrier on every read, like Linux
 /// `dev_get_flags()`. Configuration changes (up/down, MTU, addresses) are
 /// serialized by RTNL (`net::rtnl`); the fields are atomics or leaf
-/// `RwLock`s so the receive path reads them without RTNL.
+/// `SpinRwLock`s so the receive path reads them without RTNL.
 pub struct NetDevice {
-    /// Interface name (e.g., "eth0"); leaf spin RwLock, written only under RTNL
+    /// Interface name (e.g., "eth0"); leaf spin SpinRwLock, written only under RTNL
     /// (`dev_change_name` / `dev_change_net_namespace`).
-    name: RwLock<Arc<str>>,
+    name: SpinRwLock<Arc<str>>,
 
     /// Interface index, unique per network namespace (lo = 1); 0 until
     /// registered
@@ -356,11 +356,11 @@ pub struct NetDevice {
 
     /// Device operations (provided by driver): None once the device is
     /// unregistered (Linux reg_state past NETREG_REGISTERED). Leaf
-    /// `RwLock`, thread context only; written only under RTNL
+    /// `SpinRwLock`, thread context only; written only under RTNL
     /// (`detach_ops`). Read-held across a driver's `xmit`, so detaching
     /// waits for transmits in flight (Linux synchronize_net after
     /// dev_deactivate): after it no driver callback runs.
-    ops: RwLock<Option<Arc<dyn NetDeviceOps>>>,
+    ops: SpinRwLock<Option<Arc<dyn NetDeviceOps>>>,
 
     /// Virtual link kind (e.g. `"dummy"`, `"veth"`), retained past `detach_ops`
     /// so `RTM_DELLINK` still reports `IFLA_INFO_KIND`.
@@ -385,7 +385,7 @@ pub struct NetDevice {
 
     /// Network namespace the device lives in (weak: the namespace owns
     /// its devices). Thread context only; read on every received packet.
-    net: RwLock<Weak<crate::net::NetNamespace>>,
+    net: SpinRwLock<Weak<crate::net::NetNamespace>>,
 
     /// Physical link state (Linux carrier)
     carrier: AtomicBool,
@@ -434,7 +434,7 @@ pub struct NetDevice {
 
     /// Alias (IFLA_IFALIAS; Linux dev->ifalias, RCU): replaced whole
     /// under RTNL, a leaf lock for readers; empty when unset
-    ifalias: RwLock<Option<Arc<str>>>,
+    ifalias: SpinRwLock<Option<Arc<str>>>,
 
     /// GSO/GRO limits (Linux gso_max_size, gso_max_segs,
     /// gro_max_size, gso_ipv4_max_size, gro_ipv4_max_size): set under
@@ -485,7 +485,7 @@ impl NetDevice {
         let flags = link.flags;
         let (txqlen, bcast) = (link.txqlen, mac_word(&link.broadcast));
         Self {
-            name: RwLock::new(Arc::from(name.as_str())),
+            name: SpinRwLock::new(Arc::from(name.as_str())),
             ifindex: AtomicU32::new(0),
             link,
             mac: AtomicU64::new(mac_word(&mac)),
@@ -493,14 +493,14 @@ impl NetDevice {
             perm_mac: spin::Once::new(),
             mtu: AtomicU32::new(mtu),
             flags: AtomicU32::new(flags),
-            ops: RwLock::new(Some(ops)),
+            ops: SpinRwLock::new(Some(ops)),
             link_kind,
             max_mtu,
             features,
             stats: NetDeviceStats::default(),
             ip_ptr: InDevice::default(),
             ip6_ptr: Inet6Dev::default(),
-            net: RwLock::new(Weak::new()),
+            net: SpinRwLock::new(Weak::new()),
             carrier: AtomicBool::new(true),
             this: spin::Once::new(),
             linkwatch_pending: AtomicBool::new(false),
@@ -514,7 +514,7 @@ impl NetDevice {
             group: AtomicU32::new(0),
             txqlen: AtomicU32::new(txqlen),
             broadcast: AtomicU64::new(bcast),
-            ifalias: RwLock::new(None),
+            ifalias: SpinRwLock::new(None),
             gso: [
                 AtomicU32::new(gso::GSO_LEGACY_MAX_SIZE),
                 AtomicU32::new(gso::GSO_MAX_SEGS),

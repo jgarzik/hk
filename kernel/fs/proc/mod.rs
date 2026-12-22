@@ -44,7 +44,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 
 use super::KernelError;
 use super::dentry::Dentry;
@@ -386,7 +386,7 @@ impl AsAny for ProcfsInodeData {
 impl InodeData for ProcfsInodeData {}
 
 /// Wrapper to allow interior mutability for procfs data
-pub struct ProcfsInodeWrapper(pub RwLock<ProcfsInodeData>);
+pub struct ProcfsInodeWrapper(pub SpinRwLock<ProcfsInodeData>);
 
 impl AsAny for ProcfsInodeWrapper {
     fn as_any(&self) -> &dyn core::any::Any {
@@ -665,7 +665,7 @@ fn set_data(inode: &InodeRef, data: ProcfsInodeData) -> Result<(), KernelError> 
         .superblock()
         .and_then(|sb| sb.fs_info::<opts::ProcOpts>());
     inode.set_private_rcu(try_arc(ProcRcu::of(&data, opts))?);
-    inode.set_private(try_arc(ProcfsInodeWrapper(RwLock::new(data)))?);
+    inode.set_private(try_arc(ProcfsInodeWrapper(SpinRwLock::new(data)))?);
     Ok(())
 }
 

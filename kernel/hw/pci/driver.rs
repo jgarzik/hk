@@ -19,7 +19,7 @@ use super::PciDevice;
 use crate::base::bus::BusType;
 use crate::base::{Device, DeviceInfo, Driver, device_create};
 use crate::fs::kernfs::{self, Attr, BinAttr, SysBuf};
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc, try_box};
 
@@ -39,8 +39,8 @@ crate::adapter!(DynIdLink, DynId, link);
 /// Ids added through drivers' new_id files, by driver name (Linux
 /// pci_driver.dynids, list_add_tail under dynids.lock; spin leaf,
 /// nothing allocated under it)
-static DYNIDS: Mutex<crate::util::list::BoxList<DynIdLink>> =
-    Mutex::new(crate::util::list::BoxList::new());
+static DYNIDS: Spinlock<crate::util::list::BoxList<DynIdLink>> =
+    Spinlock::new(crate::util::list::BoxList::new());
 
 /// Remove all dynamic PCI IDs belonging to `drv_name` (called when unloading a
 /// dynamically registered PCI driver so no `DynId` retains its name pointer).

@@ -31,7 +31,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::mm::page_alloc::Gfp;
-use crate::sync::spin::{Mutex, MutexGuard};
+use crate::sync::{Spinlock, SpinlockGuard};
 use crate::util::list::{Link, ListPtr, OwnedList, Owner, PtrList};
 use crate::util::rbtree::{RbNode, RbRoot};
 
@@ -854,7 +854,7 @@ pub type SkbHead<P = Arc<SkBuff>> = PtrList<SkbLink, P>;
 /// handler), a leaf: nothing is taken under it and nothing is dropped
 /// under it that could take a lock or sleep
 pub struct SkbQueue<P: ListPtr<Target = SkBuff> = Arc<SkBuff>> {
-    q: Mutex<SkbHead<P>>,
+    q: Spinlock<SkbHead<P>>,
 }
 
 impl<P: ListPtr<Target = SkBuff>> SkbQueue<P> {
@@ -863,14 +863,14 @@ impl<P: ListPtr<Target = SkBuff>> SkbQueue<P> {
     #[track_caller]
     pub const fn new() -> Self {
         Self {
-            q: Mutex::new(SkbHead::new()),
+            q: Spinlock::new(SkbHead::new()),
         }
     }
 
     /// Take the queue's lock for several steps at once (Linux
     /// spin_lock(&list->lock) around `__skb_*` calls)
     #[track_caller]
-    pub fn lock(&self) -> MutexGuard<'_, SkbHead<P>> {
+    pub fn lock(&self) -> SpinlockGuard<'_, SkbHead<P>> {
         self.q.lock()
     }
 
@@ -909,20 +909,20 @@ impl SkbQueue<Arc<SkBuff>> {
 /// was purged meanwhile (the skb is then on no queue: nothing happens).
 /// Thread context only, a leaf; nothing is dropped under it.
 pub struct SkbOwnedQueue {
-    q: Mutex<OwnedList<SkbOwned>>,
+    q: Spinlock<OwnedList<SkbOwned>>,
 }
 
 impl SkbOwnedQueue {
     #[track_caller]
     pub fn new() -> Self {
         Self {
-            q: Mutex::new(OwnedList::new()),
+            q: Spinlock::new(OwnedList::new()),
         }
     }
 
     /// Take the lock for several steps (`push_back`, `len`, a walk)
     #[track_caller]
-    pub fn lock(&self) -> MutexGuard<'_, OwnedList<SkbOwned>> {
+    pub fn lock(&self) -> SpinlockGuard<'_, OwnedList<SkbOwned>> {
         self.q.lock()
     }
 

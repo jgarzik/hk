@@ -86,7 +86,7 @@ use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use crate::net::sock_lock::{BhGuard, SockGuard, SockHooks, SockLock};
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::kalloc::{try_arc, try_arc_cyclic};
 
 use self::cb::{Cfg, Open, Out, Seg, TcpCb, TxErr, flags};
@@ -297,7 +297,7 @@ pub struct TcpSock {
     pub sk: Sock,
     pub inet: Inet,
     lock: SockLock<Inner>,
-    queue: Mutex<Option<Accept>>,
+    queue: Spinlock<Option<Accept>>,
     /// Children ready to accept (Linux sk_ack_backlog): changed under
     /// `queue` with its `ready` list (sk_acceptq_added / removed),
     /// read lock-free by poll, accept's wait and /proc (READ_ONCE)
@@ -339,7 +339,7 @@ pub struct TcpSock {
     /// A listener's options as its children inherit them, for the
     /// lockless SYN path (Linux reads the listener's fields with no
     /// lock): copied at the end of every locked step in LISTEN; leaf
-    listen_opts: Mutex<cb::Opts>,
+    listen_opts: Spinlock<cb::Opts>,
     /// A listener's last SYN queue overflow, jiffies (Linux
     /// rx_opt.ts_recent_stamp of a listener: tcp_synq_overflow,
     /// written and read with no lock)
@@ -349,7 +349,7 @@ pub struct TcpSock {
     synflood_warned: AtomicBool,
     /// Its own Fast Open keys (TCP_FASTOPEN_KEY; Linux fastopenq.ctx);
     /// leaf
-    fastopen_ctx: Mutex<Option<fastopen::Ctx>>,
+    fastopen_ctx: Spinlock<Option<fastopen::Ctx>>,
     /// A listener's SO_REUSEPORT group (Linux sk_reuseport_cb): joined
     /// and left under the socket lock and its lhash bucket's
     reuse: ReuseCb<TcpSock>,
@@ -620,7 +620,7 @@ impl TcpSock {
                 bufs: (0, 0),
                 fastopen_req: false,
             }),
-            queue: Mutex::new(None),
+            queue: Spinlock::new(None),
             ack_backlog: AtomicU32::new(0),
             req_qlen: AtomicI32::new(0),
             req_young: AtomicI32::new(0),
@@ -641,10 +641,10 @@ impl TcpSock {
             rcu_puts: RcuPuts::new(),
             accept_link: Link::new(),
             accept_owner: Owner::new(),
-            listen_opts: Mutex::new(cb::Opts::default()),
+            listen_opts: Spinlock::new(cb::Opts::default()),
             synq_overflow_ts: AtomicU32::new(0),
             synflood_warned: AtomicBool::new(false),
-            fastopen_ctx: Mutex::new(None),
+            fastopen_ctx: Spinlock::new(None),
             reuse: ReuseCb::new(),
             me: me.clone(),
         })

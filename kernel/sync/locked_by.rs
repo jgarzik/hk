@@ -154,7 +154,7 @@ impl<T, A: UniqueOwner, B: UniqueOwner> LockedByEither<T, A, B> {
 /// whole life (implement it with [`instance_lock!`](crate::instance_lock)).
 pub unsafe trait InstanceLock {
     type Data;
-    fn instance_lock(&self) -> &crate::sync::spin::Mutex<Self::Data>;
+    fn instance_lock(&self) -> &crate::sync::Spinlock<Self::Data>;
 }
 
 /// Implement [`InstanceLock`] for a type through its field `$field`, a
@@ -165,7 +165,7 @@ macro_rules! instance_lock {
         // SAFETY: a field of the object, fixed for its life
         unsafe impl $crate::sync::InstanceLock for $t {
             type Data = $data;
-            fn instance_lock(&self) -> &$crate::sync::spin::Mutex<$data> {
+            fn instance_lock(&self) -> &$crate::sync::Spinlock<$data> {
                 &self.$field
             }
         }
@@ -180,7 +180,7 @@ macro_rules! instance_lock {
 #[must_use]
 pub struct InstanceGuard<'a, B: InstanceLock> {
     owner: &'a B,
-    _g: crate::sync::spin::MutexGuard<'a, B::Data>,
+    _g: crate::sync::SpinlockGuard<'a, B::Data>,
 }
 
 impl<'a, B: InstanceLock> InstanceGuard<'a, B> {
@@ -581,13 +581,13 @@ mod tests {
     }
 
     struct Inst {
-        lock: crate::sync::spin::Mutex<()>,
+        lock: crate::sync::Spinlock<()>,
     }
     crate::instance_lock!(Inst, lock, ());
 
     fn inst() -> Inst {
         Inst {
-            lock: crate::sync::spin::Mutex::new(()),
+            lock: crate::sync::Spinlock::new(()),
         }
     }
 

@@ -42,12 +42,12 @@ use super::pgtable::PgTables;
 #[cfg(not(test))]
 type RootLock = crate::sync::RwSem<()>;
 #[cfg(test)]
-type RootLock = crate::sync::spin::RwLock<()>;
+type RootLock = crate::sync::SpinRwLock<()>;
 
 #[cfg(not(test))]
 type RootReadGuard<'a> = crate::sync::RwSemReadGuard<'a, ()>;
 #[cfg(test)]
-type RootReadGuard<'a> = crate::sync::spin::RwLockReadGuard<'a, ()>;
+type RootReadGuard<'a> = crate::sync::SpinRwReadGuard<'a, ()>;
 
 /// Shared lock at the root of an `AnonVma` fork hierarchy (Linux
 /// `anon_vma->root->rwsem`). Every `AnonVma` in a fork tree shares one

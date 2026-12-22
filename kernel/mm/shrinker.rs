@@ -9,7 +9,7 @@
 //!
 //! ## Locking
 //!
-//! `SHRINKERS` is a spin `RwLock` guarding the static-lifetime registry.
+//! `SHRINKERS` is a spin `SpinRwLock` guarding the static-lifetime registry.
 //! `shrink_slab()` snapshots the registered shrinker references under the
 //! read lock and releases it before calling `count_objects()` or
 //! `scan_objects()`, so callbacks may sleep and take subsystem locks
@@ -18,7 +18,7 @@
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicI64, Ordering};
 
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 
 /// Default seeks per object (Linux `DEFAULT_SEEKS`)
 pub const DEFAULT_SEEKS: usize = 2;
@@ -81,8 +81,8 @@ const MAX_SHRINKERS: usize = 32;
 
 /// Global shrinker registry (Linux `shrinker_list`), fixed-capacity so
 /// registration never allocates under the spin lock.
-static SHRINKERS: RwLock<([Option<&'static Entry>; MAX_SHRINKERS], usize)> =
-    RwLock::new(([None; MAX_SHRINKERS], 0));
+static SHRINKERS: SpinRwLock<([Option<&'static Entry>; MAX_SHRINKERS], usize)> =
+    SpinRwLock::new(([None; MAX_SHRINKERS], 0));
 
 /// Register a shrinker globally (Linux `register_shrinker`).
 /// Idempotent by pointer equality so repeated calls or tests never duplicate.

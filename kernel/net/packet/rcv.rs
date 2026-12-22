@@ -304,7 +304,7 @@ pub struct PacketTable {
     sklist: RcuList<PacketLink>,
     /// Fanout groups (Linux fanout_list, its entries of this
     /// namespace; changed under the fanout mutex)
-    pub(super) fanouts: crate::sync::spin::RwLock<Vec<Arc<super::fanout::Fanout>>>,
+    pub(super) fanouts: crate::sync::SpinRwLock<Vec<Arc<super::fanout::Fanout>>>,
 }
 
 impl PacketTable {

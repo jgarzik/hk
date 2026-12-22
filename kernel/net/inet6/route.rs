@@ -11,7 +11,7 @@ use crate::net::inet::fib::RouteType;
 use crate::net::inet6::devconf;
 use crate::net::inet6::ifaddr::{ipv6_chk_addr, ipv6_dev_get_saddr};
 use crate::net::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 
 /// Flow lookup key for IPv6 routing (Linux `struct flowi6`).
@@ -60,9 +60,9 @@ struct Pmtu6Entry {
     expires_ms: u64,
 }
 
-/// Per-namespace IPv6 PMTU exception table (leaf spin `Mutex`).
+/// Per-namespace IPv6 PMTU exception table (leaf spin `Spinlock`).
 pub struct Pmtu6Table {
-    entries: Mutex<Vec<Pmtu6Entry>>,
+    entries: Spinlock<Vec<Pmtu6Entry>>,
 }
 
 const PMTU6_MAX: usize = 256;
@@ -83,7 +83,7 @@ fn now_ms() -> u64 {
 impl Default for Pmtu6Table {
     fn default() -> Self {
         Self {
-            entries: Mutex::new(Vec::new()),
+            entries: Spinlock::new(Vec::new()),
         }
     }
 }

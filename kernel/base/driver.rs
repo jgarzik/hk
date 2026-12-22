@@ -16,7 +16,7 @@ use super::core::Device;
 use crate::fs::KernelError;
 use crate::fs::kernfs::sysfs;
 use crate::fs::kernfs::{Attr, KNode, SysBuf};
-use crate::sync::spin::Mutex as SpinMutex;
+use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::util::kalloc::{arc_nofail, try_box};
 
@@ -70,10 +70,10 @@ pub struct Driver {
     pub probe: ProbeFn,
     /// Opaque context for dynamically registered (`.ko`) drivers
     pub priv_ctx: usize,
-    dir: SpinMutex<Option<Arc<KNode>>>,
+    dir: Spinlock<Option<Arc<KNode>>>,
     /// Counts active `driver_probe_device` calls; `unregister` sets `dying`
     /// and waits for `active == 0` without holding any lock across `probe()`.
-    probe_gate: SpinMutex<ProbeGate>,
+    probe_gate: Spinlock<ProbeGate>,
     unreg_wait: WaitQueue,
 }
 
@@ -159,8 +159,8 @@ impl Driver {
             ids,
             probe,
             priv_ctx: 0,
-            dir: SpinMutex::new(None),
-            probe_gate: SpinMutex::new(ProbeGate {
+            dir: Spinlock::new(None),
+            probe_gate: Spinlock::new(ProbeGate {
                 active: 0,
                 dying: false,
             }),
@@ -196,8 +196,8 @@ impl Driver {
             ids,
             probe,
             priv_ctx,
-            dir: SpinMutex::new(None),
-            probe_gate: SpinMutex::new(ProbeGate {
+            dir: Spinlock::new(None),
+            probe_gate: Spinlock::new(ProbeGate {
                 active: 0,
                 dying: false,
             }),

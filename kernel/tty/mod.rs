@@ -46,7 +46,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use crate::base::{Class, DevNode, Device, DeviceInfo, device_create};
 
 use crate::sync::IrqSpinlock;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
 
 use crate::console::ConsoleDriver;
@@ -384,9 +384,9 @@ pub struct Tty {
     /// Device number (/dev node)
     dev: DevId,
     /// Terminal settings
-    pub termios: Mutex<KTermios>,
+    pub termios: Spinlock<KTermios>,
     /// Locked termios bitmask (Linux `tty->termios_locked`, TIOCGLCKTRMIOS/TIOCSLCKTRMIOS)
-    termios_locked: Mutex<Termios>,
+    termios_locked: Spinlock<Termios>,
     /// Hardware or virtual driver
     driver: TtyDriverRef,
     /// N_TTY input state (sleeping: Linux termios_rwsem's role for the
@@ -418,11 +418,11 @@ pub struct Tty {
     /// checked for room goes out whole (Linux n_tty_data.output_lock)
     output_lock: crate::sync::Mutex<()>,
     /// Session, foreground group, window size
-    ctrl: Mutex<TtyCtrl>,
+    ctrl: Spinlock<TtyCtrl>,
     /// O_ASYNC files (Linux tty->fasync)
     fasync: FasyncList,
     /// Output flow control (Linux tty->flow, under flow.lock)
-    flow: Mutex<Flow>,
+    flow: Spinlock<Flow>,
     /// The driver is throttled (Linux TTY_THROTTLED under
     /// throttle_mutex)
     throttle: crate::sync::Mutex<bool>,
@@ -544,8 +544,8 @@ impl Tty {
         unsafe {
             (&raw mut (*p).name).write(name);
             (&raw mut (*p).dev).write(dev);
-            (&raw mut (*p).termios).write(Mutex::new(KTermios::from_termios(termios)));
-            (&raw mut (*p).termios_locked).write(Mutex::new(Termios::zero()));
+            (&raw mut (*p).termios).write(Spinlock::new(KTermios::from_termios(termios)));
+            (&raw mut (*p).termios_locked).write(Spinlock::new(Termios::zero()));
             (&raw mut (*p).driver).write(TtyDriverRef::Dyn(driver));
             crate::sync::Mutex::init_at(&raw mut (*p).ldata, |d| {
                 n_tty::NTtyData::init_at(d, icanon);
@@ -563,9 +563,9 @@ impl Tty {
             (&raw mut (*p).read_lock).write(crate::sync::Mutex::new(()));
             (&raw mut (*p).write_lock).write(crate::sync::Mutex::new(()));
             (&raw mut (*p).output_lock).write(crate::sync::Mutex::new(()));
-            (&raw mut (*p).ctrl).write(Mutex::new(TtyCtrl::new()));
+            (&raw mut (*p).ctrl).write(Spinlock::new(TtyCtrl::new()));
             (&raw mut (*p).fasync).write(FasyncList::new());
-            (&raw mut (*p).flow).write(Mutex::new(Flow {
+            (&raw mut (*p).flow).write(Spinlock::new(Flow {
                 stopped: false,
                 tco_stopped: false,
             }));
@@ -635,8 +635,8 @@ impl Tty {
         Self {
             name: Cow::Borrowed(name),
             dev,
-            termios: Mutex::new(KTermios::from_termios(termios)),
-            termios_locked: Mutex::new(Termios::zero()),
+            termios: Spinlock::new(KTermios::from_termios(termios)),
+            termios_locked: Spinlock::new(Termios::zero()),
             driver,
             ldata: crate::sync::Mutex::new(n_tty::NTtyData::new()),
             avail: n_tty::Avail::new(),
@@ -648,9 +648,9 @@ impl Tty {
             output_lock: crate::sync::Mutex::new(()),
             read_wait: WaitQueue::new(),
             write_wait: WaitQueue::new(),
-            ctrl: Mutex::new(TtyCtrl::new()),
+            ctrl: Spinlock::new(TtyCtrl::new()),
             fasync: FasyncList::new(),
-            flow: Mutex::new(Flow {
+            flow: Spinlock::new(Flow {
                 stopped: false,
                 tco_stopped: false,
             }),

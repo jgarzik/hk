@@ -9,7 +9,7 @@ use core::fmt;
 use crate::fs::chardev::{DevId, major};
 use crate::hw::mmio::IoMem;
 use crate::irq::{IrqFn, IrqRegistration, IrqReturn};
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::time::timer::{TIMER_HARD, TimerList};
@@ -704,7 +704,7 @@ pub static PL011_DRIVER: crate::base::Driver = crate::base::Driver::new(
 /// A bound PL011: its IRQ and tty device
 struct Pl011Port {
     /// Set by probe, taken by remove (spin leaf: dropped unlocked)
-    irq: Mutex<Option<IrqRegistration<IrqFn>>>,
+    irq: Spinlock<Option<IrqRegistration<IrqFn>>>,
     tty: Option<alloc::sync::Arc<crate::base::Device>>,
 }
 
@@ -735,7 +735,7 @@ fn pl011_probe(
 ) -> Result<alloc::boxed::Box<dyn crate::base::Bound>, crate::util::error::KernelError> {
     // Allocated first, so ENOMEM leaves nothing registered
     let mut port = try_box(Pl011Port {
-        irq: Mutex::new(None),
+        irq: Spinlock::new(None),
         tty: None,
     })?;
     register_console();

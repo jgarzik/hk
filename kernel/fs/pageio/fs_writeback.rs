@@ -76,7 +76,7 @@ use crate::fs::inode::{ILocked, Inode, InodeList, InodeRef};
 use crate::fs::superblock::{SuperBlock, iterate_supers, super_trylock_shared};
 use crate::mm::writeback::{BdiWriteback, WbLists};
 use crate::mm::xarray::{MARK_DIRTY, MARK_WRITEBACK};
-use crate::sync::spin::MutexGuard;
+use crate::sync::SpinlockGuard;
 use crate::util::error::KernelError;
 
 crate::adapter!(pub IoListA, Inode, i_io_list);
@@ -341,8 +341,8 @@ fn inode_sync_complete(inode: &Inode, il: &ILocked) {
 /// asleep and held again on return. The caller keeps the inode live.
 pub(in crate::fs) fn inode_wait_for_writeback<'a>(
     inode: &'a Inode,
-    mut l: MutexGuard<'a, ILocked>,
-) -> MutexGuard<'a, ILocked> {
+    mut l: SpinlockGuard<'a, ILocked>,
+) -> SpinlockGuard<'a, ILocked> {
     use crate::sync::waitqueue::WaitEntry;
     inode.assert_locked(&l);
     if inode.state() & I_SYNC == 0 {
@@ -366,7 +366,7 @@ pub(in crate::fs) fn inode_wait_for_writeback<'a>(
 /// Sleep until I_SYNC is cleared, once, for a caller holding no
 /// reference (Linux inode_sleep_on_writeback): its `i_lock` (`l`) is
 /// dropped here, after which the inode may go
-fn inode_sleep_on_writeback(inode: &Inode, l: MutexGuard<'_, ILocked>) {
+fn inode_sleep_on_writeback(inode: &Inode, l: SpinlockGuard<'_, ILocked>) {
     use crate::sync::waitqueue::WaitEntry;
     inode.assert_locked(&l);
     let q = sync_waitqueue(inode);

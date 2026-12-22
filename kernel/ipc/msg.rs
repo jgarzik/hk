@@ -18,7 +18,7 @@ use crate::ipc::util::{
 use crate::ipc::{
     IPC_64, IPC_NOWAIT, IPC_RMID, IPC_SET, IPC_STAT, IpcNamespace, Msqid64Ds, current_ipc_ns,
 };
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::percpu::current_pid;
 use crate::time::TIMEKEEPER;
@@ -122,7 +122,7 @@ pub struct MsgQueue {
     /// IPC permissions and ID
     pub perm: KernIpcPerm,
     /// The messages, counters, limit, times and pids
-    q: Mutex<MsgState>,
+    q: Spinlock<MsgState>,
     /// Wait queue for blocked operations
     pub waitq: WaitQueue,
 }
@@ -132,7 +132,7 @@ impl MsgQueue {
     pub fn new(key: i32, mode: u16, ns: Arc<IpcNamespace>) -> KernelResult<Arc<Self>> {
         try_arc(Self {
             perm: KernIpcPerm::new(key, mode),
-            q: Mutex::new(MsgState {
+            q: Spinlock::new(MsgState {
                 qbytes: u64::from(ns.msg_ctlmnb),
                 ctime: current_time_secs(),
                 ..Default::default()

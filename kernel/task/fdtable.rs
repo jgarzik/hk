@@ -7,7 +7,7 @@
 //!
 //! ## Locking
 //!
-//! `Files` wraps the table's `crate::sync::spin::Mutex` (Linux
+//! `Files` wraps the table's `crate::sync::Spinlock` (Linux
 //! files->file_lock), a leaf: nothing is allocated, flushed or closed
 //! under it. A table too small for a new descriptor is replaced by a
 //! bigger one allocated with the lock dropped (Linux expand_files,
@@ -31,8 +31,8 @@
 //! __fget_light): only its own task changes it.
 
 use crate::sync::rcu;
-use crate::sync::spin::{Mutex, MutexGuard};
 use crate::sync::waitqueue::WaitQueue;
+use crate::sync::{Spinlock, SpinlockGuard};
 use crate::util::kalloc::{arc_nofail, try_arc};
 use crate::util::rcuslots::{Lookup, RcuSlots};
 use alloc::sync::Arc;
@@ -46,7 +46,7 @@ use crate::util::error::{KernelError, KernelResult};
 
 /// A descriptor table (Linux files_struct)
 pub struct Files {
-    table: Mutex<FdTable<FileRef>>,
+    table: Spinlock<FdTable<FileRef>>,
     /// The table's slots, for lookups under RCU (Linux files->fdt),
     /// replaced under `table`'s lock when it grows
     slots: RcuSlots<FileRef>,
@@ -62,7 +62,7 @@ pub struct Files {
 }
 
 /// The locked table (Linux spin_lock(&files->file_lock))
-pub type FilesGuard<'a> = MutexGuard<'a, FdTable<FileRef>>;
+pub type FilesGuard<'a> = SpinlockGuard<'a, FdTable<FileRef>>;
 
 /// Source of `Files::id`
 static NEXT_FILES_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
@@ -82,7 +82,7 @@ impl Files {
         let slots = unsafe { RcuSlots::new(t.slots()) };
         Self {
             slots,
-            table: Mutex::new(t),
+            table: Spinlock::new(t),
             id: NEXT_FILES_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             users: core::sync::atomic::AtomicUsize::new(0),
             resize_wait: WaitQueue::new(),

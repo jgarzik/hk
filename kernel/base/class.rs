@@ -11,7 +11,7 @@ use super::core::{DevNode, Device};
 use crate::fs::KernelError;
 use crate::fs::kernfs::KNode;
 use crate::fs::kernfs::sysfs;
-use crate::sync::spin::Mutex as SpinMutex;
+use crate::sync::Spinlock;
 use crate::util::kalloc::try_box;
 
 static CLASS_DIR: Once<Arc<KNode>> = Once::new();
@@ -33,7 +33,7 @@ pub struct Class {
     pub uevent: Option<super::bus::UeventFn>,
     /// Opaque context for dynamically registered (`.ko`) classes
     pub priv_ctx: usize,
-    dir: SpinMutex<Option<Arc<KNode>>>,
+    dir: Spinlock<Option<Arc<KNode>>>,
 }
 
 impl Class {
@@ -44,7 +44,7 @@ impl Class {
             blk: false,
             uevent: None,
             priv_ctx: 0,
-            dir: SpinMutex::new(None),
+            dir: Spinlock::new(None),
         }
     }
 
@@ -56,7 +56,7 @@ impl Class {
             blk: false,
             uevent: Some(uevent),
             priv_ctx: 0,
-            dir: SpinMutex::new(None),
+            dir: Spinlock::new(None),
         }
     }
 
@@ -72,7 +72,7 @@ impl Class {
             blk: false,
             uevent: Some(uevent),
             priv_ctx: 0,
-            dir: SpinMutex::new(None),
+            dir: Spinlock::new(None),
         }
     }
 
@@ -84,7 +84,7 @@ impl Class {
             blk: true,
             uevent,
             priv_ctx: 0,
-            dir: SpinMutex::new(None),
+            dir: Spinlock::new(None),
         }
     }
 
@@ -104,7 +104,7 @@ impl Class {
             blk,
             uevent,
             priv_ctx,
-            dir: SpinMutex::new(None),
+            dir: Spinlock::new(None),
         }) {
             Ok(b) => b,
             Err(e) => {

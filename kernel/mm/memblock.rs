@@ -15,10 +15,10 @@
 //! to it once at boot (Linux memblock_free_all), and memblock is not used
 //! afterwards.
 //!
-//! Locking: `MEMBLOCK` is a `spin::Mutex` leaf, taken only on the boot
+//! Locking: `MEMBLOCK` is a `Spinlock` leaf, taken only on the boot
 //! CPU before SMP (thread context, never in IRQ context).
 
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 
 /// Ranges per set: four times Linux INIT_MEMBLOCK_REGIONS (hk does not
 /// grow the arrays later, Linux memblock_double_array); the largest
@@ -406,7 +406,7 @@ impl Memblock {
 }
 
 /// The boot memory map
-pub static MEMBLOCK: Mutex<Memblock> = Mutex::new(Memblock::new());
+pub static MEMBLOCK: Spinlock<Memblock> = Spinlock::new(Memblock::new());
 
 /// Report RAM at [base, base + size)
 pub fn add(base: u64, size: u64) {

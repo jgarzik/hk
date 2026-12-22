@@ -5,7 +5,7 @@
 //! - Permission checking following Linux semantics
 //! - Common traits and structures for IPC objects
 
-use crate::sync::spin::{Mutex, RwLock};
+use crate::sync::{SpinRwLock, Spinlock};
 use crate::util::rbtree::{RbTree, RbTreeNode, RbTreeNodeReservation};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -54,7 +54,7 @@ pub struct KernIpcPermMutable {
 /// The mutable fields are inside `lock` (spin leaf).
 pub struct KernIpcPerm {
     /// The mutable fields (Linux kern_ipc_perm.lock)
-    pub lock: Mutex<KernIpcPermMutable>,
+    pub lock: Spinlock<KernIpcPermMutable>,
     /// Deletion marker (lock-free, checked under RCU-like patterns)
     pub deleted: AtomicBool,
     /// User-supplied key; IPC_PRIVATE once a removed shm segment lives
@@ -73,7 +73,7 @@ impl KernIpcPerm {
         let uid = cred.euid;
         let gid = cred.egid;
         Self {
-            lock: Mutex::new(KernIpcPermMutable {
+            lock: Spinlock::new(KernIpcPermMutable {
                 id: -1,
                 uid,
                 gid,
@@ -145,7 +145,7 @@ pub trait IpcObject: Send + Sync {
 // IPC IDs Table
 // ============================================================================
 
-/// Inner state of IPC IDs table (protected by RwLock)
+/// Inner state of IPC IDs table (protected by SpinRwLock)
 pub struct IpcIdsInner<T> {
     /// Number of allocated IDs
     pub in_use: u32,
@@ -205,7 +205,7 @@ pub struct IpcIds<T> {
     /// one object and the namespace totals never overshoot. Sleeping;
     /// `inner` (the lookup table, Linux's idr) is taken under it.
     pub rwsem: crate::sync::RwSem<()>,
-    pub inner: RwLock<IpcIdsInner<T>>,
+    pub inner: SpinRwLock<IpcIdsInner<T>>,
 }
 
 impl<T: IpcObject> IpcIds<T> {
@@ -213,7 +213,7 @@ impl<T: IpcObject> IpcIds<T> {
     pub fn new() -> Self {
         Self {
             rwsem: crate::sync::RwSem::new(()),
-            inner: RwLock::new(IpcIdsInner::new()),
+            inner: SpinRwLock::new(IpcIdsInner::new()),
         }
     }
 

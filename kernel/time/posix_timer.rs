@@ -33,7 +33,7 @@ use core::pin::Pin;
 
 use crate::signal::{PidType, SIGALRM, SigQueue, Signal};
 use crate::sync::IrqSpinlock;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::task::{Task, Tid};
 use crate::time::hrtimer::{HrClock, HrTimer};
 use crate::time::time_syscall::CLOCK_REALTIME;
@@ -182,7 +182,7 @@ pub struct PosixTimer {
     pid_type: PidType,
     /// Its preallocated signal entry while not queued (Linux sigq,
     /// SIGQUEUE_PREALLOC): spin leaf, thread context
-    sigq: Mutex<Option<Box<SigQueue>>>,
+    sigq: Spinlock<Option<Box<SigQueue>>>,
     /// Notification settings
     sigevent: SigEvent,
     /// Inner state protected by IRQ spinlock
@@ -233,7 +233,7 @@ impl PosixTimer {
             clockid,
             target: None,
             pid_type: PidType::Tgid,
-            sigq: Mutex::new(None),
+            sigq: Spinlock::new(None),
             sigevent,
             inner: IrqSpinlock::new(PosixTimerInner::new()),
             timer: HrTimer::new(fire, 0),
@@ -286,7 +286,7 @@ impl PosixTimer {
             clockid,
             target,
             pid_type,
-            sigq: Mutex::new(None),
+            sigq: Spinlock::new(None),
             sigevent,
             inner: IrqSpinlock::new(PosixTimerInner::new()),
             timer: HrTimer::new(posix_timer_fire, 0),

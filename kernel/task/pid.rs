@@ -28,7 +28,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::ns::{Namespace, PidNamespace};
 use crate::sync::LockedBy;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::task::tasklist::GlobalTaskTable;
 use crate::task::tasklist::{PgrpLink, SessionLink};
 use crate::util::rcuhlist::RcuHListBare;
@@ -414,7 +414,7 @@ static HASH: [AtomicPtr<UPid>; BUCKETS] =
 
 /// Protects the hash chains and `PidMapTable`-owned state (Linux
 /// pidmap_lock; spin leaf, thread context, nothing allocates under it).
-static PIDMAP_LOCK: Mutex<PidMapTable> = Mutex::new(PidMapTable(()));
+static PIDMAP_LOCK: Spinlock<PidMapTable> = Spinlock::new(PidMapTable(()));
 
 fn bucket(ns: &PidNamespace, nr: u32) -> &'static AtomicPtr<UPid> {
     let h = (core::ptr::from_ref::<PidNamespace>(ns) as usize >> 4)

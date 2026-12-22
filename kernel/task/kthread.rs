@@ -42,7 +42,7 @@ use crate::util::error::KernelError;
 pub struct KThread {
     /// The thread (set before it first runs)
     task: spin::Once<TaskRef>,
-    func: spin::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    func: crate::sync::Spinlock<Option<Box<dyn FnOnce() + Send>>>,
     should_stop: AtomicBool,
     should_park: AtomicBool,
     parked: AtomicBool,
@@ -99,7 +99,7 @@ pub fn kthread_run_class(
     let boxed: Box<dyn FnOnce() + Send> = try_box(func)?;
     let k = try_arc(KThread {
         task: spin::Once::new(),
-        func: spin::Mutex::new(Some(boxed)),
+        func: crate::sync::Spinlock::new(Some(boxed)),
         should_stop: AtomicBool::new(false),
         should_park: AtomicBool::new(false),
         parked: AtomicBool::new(false),

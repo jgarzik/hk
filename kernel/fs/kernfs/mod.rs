@@ -29,10 +29,10 @@
 //! - `KNode.children` (sleeping `RwSem`; Linux keeps the children's
 //!   rbtree under kernfs_rwsem): taken alone for lookups and listings,
 //!   or under `KERNFS_RWSEM` for changes; thread context only.
-//! - `KNode.parent` and `KNode.name` (spin `RwLock`, leaf): written only
+//! - `KNode.parent` and `KNode.name` (spin `SpinRwLock`, leaf): written only
 //!   under `KERNFS_RWSEM` (write) when linked, unlinked, or renamed. `KNode.ns`
 //!   is an `AtomicU64` updated under `KERNFS_RWSEM` (write) on `rename_ns`.
-//! - `AttrNode.ops` (spin `RwLock`, leaf): read to clone the operations
+//! - `AttrNode.ops` (spin `SpinRwLock`, leaf): read to clone the operations
 //!   under an active reference; cleared once, after the drain.
 //! - `KNode.active`: incremented lock-free by `get_active` (CAS, refused
 //!   once negative); the deactivation bias is added only under the
@@ -48,7 +48,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use crate::sync::RwSem;
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc};
@@ -120,7 +120,7 @@ pub fn show(f: impl Fn(&mut SysBuf) + Send + Sync + 'static) -> Arc<dyn Attr> {
 /// An attribute node's state
 pub struct AttrNode {
     /// None once the node is removed
-    ops: RwLock<Option<Arc<dyn Attr>>>,
+    ops: SpinRwLock<Option<Arc<dyn Attr>>>,
     /// Bumped by `notify` (Linux kernfs_open_node.event)
     event: AtomicU32,
     /// Pollers of `event`
@@ -140,7 +140,7 @@ impl AttrNode {
 /// keeps holds no device object
 pub struct BinNode {
     /// None once the node is removed
-    ops: RwLock<Option<Arc<dyn BinAttr>>>,
+    ops: SpinRwLock<Option<Arc<dyn BinAttr>>>,
 }
 
 impl BinNode {
@@ -182,8 +182,8 @@ pub struct KNode {
     /// Node name; written only under `KERNFS_RWSEM` (write) on `rename_ns`.
     /// Stored as `Arc<[u8]>` so readers clone the handle under the spin lock
     /// without allocating.
-    name: RwLock<Arc<[u8]>>,
-    parent: RwLock<Weak<KNode>>,
+    name: SpinRwLock<Arc<[u8]>>,
+    parent: SpinRwLock<Weak<KNode>>,
     /// Permission bits
     pub mode: u16,
     pub ino: u64,
@@ -199,7 +199,7 @@ pub struct KNode {
     /// Removal waits here for `active` to drain
     drain: WaitQueue,
     /// What chmod/chown/utimes set (None: the defaults)
-    pub iattr: crate::sync::spin::Mutex<Option<Iattr>>,
+    pub iattr: crate::sync::Spinlock<Option<Iattr>>,
     /// A directory's revision (Linux kernfs_node dir.rev): bumped as a
     /// child is linked or unlinked (kernfs_inc_rev), under
     /// `KERNFS_RWSEM` write and the children's lock; a negative dentry
@@ -303,8 +303,8 @@ impl KNode {
 
     fn new_ns(name: &[u8], mode: u16, kind: Kind, ns: u64) -> Self {
         Self {
-            name: RwLock::new(Arc::from(name)),
-            parent: RwLock::new(Weak::new()),
+            name: SpinRwLock::new(Arc::from(name)),
+            parent: SpinRwLock::new(Weak::new()),
             mode,
             ino: NEXT_INO.fetch_add(1, Ordering::Relaxed),
             ns: AtomicU64::new(ns),
@@ -312,7 +312,7 @@ impl KNode {
             empty: false,
             active: AtomicI32::new(0),
             drain: WaitQueue::new(),
-            iattr: crate::sync::spin::Mutex::new(None),
+            iattr: crate::sync::Spinlock::new(None),
             rev: AtomicU64::new(0),
         }
     }
@@ -512,7 +512,7 @@ impl KNode {
         ops: Arc<dyn Attr>,
     ) -> Result<Arc<KNode>, KernelError> {
         let a = AttrNode {
-            ops: RwLock::new(Some(ops)),
+            ops: SpinRwLock::new(Some(ops)),
             event: AtomicU32::new(0),
             poll: WaitQueue::new(),
         };
@@ -527,7 +527,7 @@ impl KNode {
         ops: Arc<dyn BinAttr>,
     ) -> Result<Arc<KNode>, KernelError> {
         let b = BinNode {
-            ops: RwLock::new(Some(ops)),
+            ops: SpinRwLock::new(Some(ops)),
         };
         self.add(try_arc(Self::new(name, mode, Kind::Bin(b)))?)
     }

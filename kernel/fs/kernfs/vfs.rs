@@ -34,7 +34,7 @@ use crate::fs::superblock::SuperBlock;
 use crate::io::poll::{DEFAULT_POLLMASK, POLLERR, POLLPRI, PollTable};
 use crate::mm::filemap::PAGE_SIZE;
 use crate::sync::Mutex;
-use crate::sync::spin::Mutex as SpinMutex;
+use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;
 use crate::util::kmem::try_vec;
 
@@ -255,7 +255,7 @@ struct SeqBuf {
 /// (spin leaf; Linux keeps the node itself, kernfs_get, in
 /// private_data: nothing copied under the lock)
 struct OpenDir {
-    last: SpinMutex<Option<(u32, Arc<KNode>)>>,
+    last: Spinlock<Option<(u32, Arc<KNode>)>>,
 }
 
 /// An open attribute (Linux kernfs_open_file)
@@ -426,7 +426,7 @@ impl FileOps for KernfsFops {
         let kn = knode(&inode).ok_or(KernelError::Io)?;
         if kn.is_dir() {
             let od = try_arc(OpenDir {
-                last: SpinMutex::new(None),
+                last: Spinlock::new(None),
             })?;
             file.private.call_once(|| od);
             return Ok(());

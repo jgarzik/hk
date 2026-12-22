@@ -58,7 +58,7 @@ pub struct Tctx {
 /// after exit (Linux io_queue_iowq: no io_wq, -ECANCELED); after exec
 /// the task may make a new one (Linux frees the tctx).
 struct WqSlot<T> {
-    s: crate::sync::spin::Mutex<SlotState<T>>,
+    s: crate::sync::Spinlock<SlotState<T>>,
 }
 
 struct SlotState<T> {
@@ -69,7 +69,7 @@ struct SlotState<T> {
 impl<T> WqSlot<T> {
     const fn new() -> Self {
         Self {
-            s: crate::sync::spin::Mutex::new(SlotState {
+            s: crate::sync::Spinlock::new(SlotState {
                 wq: None,
                 in_cancel: false,
             }),

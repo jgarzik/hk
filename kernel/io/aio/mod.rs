@@ -22,7 +22,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::uaccess::{UserPtr, copy_val_from_user, get_user, put_user};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
@@ -37,7 +37,7 @@ use ring::{AIO_RING_FOPS, AioRing, ring_size};
 
 /// Events asked for by every live context (Linux aio_nr under
 /// aio_nr_lock: system-wide by definition)
-static AIO_NR: Mutex<u64> = Mutex::new(0);
+static AIO_NR: Spinlock<u64> = Spinlock::new(0);
 /// Most events all contexts may ask for (Linux aio_max_nr)
 static AIO_MAX_NR: AtomicU64 = AtomicU64::new(0x10000);
 
@@ -93,7 +93,7 @@ pub static AIO_CTLS: &[crate::sysctl::Ctl] = &[
 /// An address space's AIO contexts by id (Linux kioctx_table): a spin
 /// leaf, thread context; taken under the mmap_lock by mremap
 pub struct IoctxTable {
-    slots: Mutex<Vec<Option<Arc<Kioctx>>>>,
+    slots: Spinlock<Vec<Option<Arc<Kioctx>>>>,
 }
 
 impl Default for IoctxTable {
@@ -105,7 +105,7 @@ impl Default for IoctxTable {
 impl IoctxTable {
     pub const fn new() -> Self {
         Self {
-            slots: Mutex::new(Vec::new()),
+            slots: Spinlock::new(Vec::new()),
         }
     }
 

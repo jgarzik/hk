@@ -27,7 +27,7 @@ use crate::fs::superblock::{
     unregister_filesystem,
 };
 use crate::mm::filemap::{self, AddressSpace, Aops};
-use crate::sync::spin::Mutex as SpinMutex;
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 use crate::util::list::WeakList;
@@ -222,7 +222,7 @@ fn fs_of_inode(inode: &Inode) -> Option<&'static ModuleFs> {
 }
 
 /// Registry of active `ModuleFs` instances (matched by `FileSystemType` pointer in `mount`).
-static MOD_FS_LIST: SpinMutex<Vec<&'static ModuleFs>> = SpinMutex::new(Vec::new());
+static MOD_FS_LIST: Spinlock<Vec<&'static ModuleFs>> = Spinlock::new(Vec::new());
 
 /// Static kernel adapter for one registered `.ko` filesystem.
 pub(crate) struct ModuleFs {

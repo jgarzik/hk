@@ -18,7 +18,7 @@
 //! Complex lock ordering is unnecessary since VFS guarantees no
 //! concurrent directory modifications.
 //!
-//! File data (`RamfsInodeData.data`) uses RwLock independently for concurrent
+//! File data (`RamfsInodeData.data`) uses SpinRwLock independently for concurrent
 //! read access and exclusive write access during file I/O.
 
 pub mod cpio;
@@ -32,7 +32,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::sync::RwSem;
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 use core::sync::atomic::Ordering;
 
 use crate::mm::filemap::{self, Aops};
@@ -209,7 +209,7 @@ struct XattrsInner {
 /// before the spin lock (Linux simple_xattr_alloc), and the list grows
 /// with it released (`kmem::spare`): nothing allocates under it.
 #[derive(Default)]
-pub struct Xattrs(RwLock<XattrsInner>);
+pub struct Xattrs(SpinRwLock<XattrsInner>);
 
 impl Xattrs {
     fn find(v: &[Xattr], name: &[u8]) -> Result<usize, usize> {

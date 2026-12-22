@@ -40,7 +40,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::signal::restart::{RestartBlock, set_restart};
-use crate::sync::spin::Mutex as SpinMutex;
+use crate::sync::Spinlock;
 use crate::task::Task;
 use crate::task::Tid;
 use crate::task::wake_q::WakeQ;
@@ -339,7 +339,7 @@ fn futex_sleep<F: Fn() -> bool>(queued: F, deadline_ns: Option<u64>, realtime: b
 /// lock acquisition when there are no waiters.
 pub struct FutexHashBucket {
     /// Queued entries (FIFO)
-    waiters: SpinMutex<List<QAdapter>>,
+    waiters: Spinlock<List<QAdapter>>,
     /// Waiter count for fast-path optimization
     waiter_count: AtomicU32,
 }
@@ -348,7 +348,7 @@ impl FutexHashBucket {
     /// Create a new empty hash bucket
     pub const fn new() -> Self {
         Self {
-            waiters: SpinMutex::new(List::new()),
+            waiters: Spinlock::new(List::new()),
             waiter_count: AtomicU32::new(0),
         }
     }

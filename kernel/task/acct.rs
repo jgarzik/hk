@@ -26,7 +26,7 @@ use crate::fs::FileRef;
 use crate::fs::KernelError;
 use crate::fs::file::File;
 use crate::ns::PidNamespace;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::task::CAP_SYS_PACCT;
 use crate::task::Task;
 use crate::uaccess::UserPtr;
@@ -187,11 +187,11 @@ fn encode_float(mut value: u64) -> u32 {
 /// acct->file). A leaf spin lock, thread context only: users clone the
 /// file out and write with no lock held (the write sleeps), and a
 /// replaced file is released after unlocking.
-pub struct Acct(Mutex<Option<FileRef>>);
+pub struct Acct(Spinlock<Option<FileRef>>);
 
 impl Default for Acct {
     fn default() -> Self {
-        Self(Mutex::new(None))
+        Self(Spinlock::new(None))
     }
 }
 

@@ -23,11 +23,11 @@ use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg, SendMsg};
 use crate::net::skb::SkBuff;
 use crate::net::sock::Sock;
 use crate::net::socket::{AF_INET6, OptIn, OptOut, ProtoOps, SOCK_DGRAM};
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc_cyclic;
 
-static PING6_TABLE: Mutex<Vec<Weak<Ping6Sock>>> = Mutex::new(Vec::new());
+static PING6_TABLE: Spinlock<Vec<Weak<Ping6Sock>>> = Spinlock::new(Vec::new());
 static PING6_ID: AtomicU16 = AtomicU16::new(1);
 
 fn group_ok(net: &NetNamespace) -> bool {
@@ -55,8 +55,8 @@ struct Ping6State {
 pub struct Ping6Sock {
     pub sk: Sock,
     pub inet6: Inet6,
-    state: Mutex<Ping6State>,
-    rxq: Mutex<VecDeque<Ping6Pkt>>,
+    state: Spinlock<Ping6State>,
+    rxq: Spinlock<VecDeque<Ping6Pkt>>,
     rxq_bytes: AtomicUsize,
     me: Weak<Ping6Sock>,
 }
@@ -71,7 +71,7 @@ pub fn create() -> Result<Arc<dyn ProtoOps>, KernelError> {
     let sock = try_arc_cyclic(|me| Ping6Sock {
         sk,
         inet6,
-        state: Mutex::new(Ping6State {
+        state: Spinlock::new(Ping6State {
             laddr: Ipv6Addr::UNSPECIFIED,
             lscope: 0,
             raddr: Ipv6Addr::UNSPECIFIED,
@@ -80,7 +80,7 @@ pub fn create() -> Result<Arc<dyn ProtoOps>, KernelError> {
             bound: false,
             connected: false,
         }),
-        rxq: Mutex::new(VecDeque::new()),
+        rxq: Spinlock::new(VecDeque::new()),
         rxq_bytes: AtomicUsize::new(0),
         me: me.clone(),
     })?;

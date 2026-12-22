@@ -13,8 +13,8 @@
 //! ## Locking (thread context only; see `doc/LOCKING.md`)
 //!
 //! `Tcp6Sock.op` (sleeping `sync::Mutex<()>`, syscall serialization) ->
-//! `Tcp6Sock.inner` (`spin::Mutex`, never held across sleep, transmit, or
-//! uaccess). `TCP6_TABLE` (`spin::Mutex`) is an independent leaf never nested
+//! `Tcp6Sock.inner` (`Spinlock`, never held across sleep, transmit, or
+//! uaccess). `TCP6_TABLE` (`Spinlock`) is an independent leaf never nested
 //! with `Tcp6Sock.inner`.
 
 use alloc::boxed::Box;
@@ -59,7 +59,7 @@ use crate::net::tcp::{
     TCP_KEEPINTVL, TCP_LINGER2, TCP_MAXSEG, TCP_NODELAY, TCP_QUICKACK, TCP_SYNCNT,
     TCP_USER_TIMEOUT, TCP_WINDOW_CLAMP,
 };
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::time::timer::ArcTimer;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_arc_cyclic};
@@ -91,7 +91,7 @@ struct BoundEntry6 {
     sk: Weak<Tcp6Sock>,
 }
 
-/// Global table of IPv6 TCP listeners and active connections (leaf `spin::Mutex`).
+/// Global table of IPv6 TCP listeners and active connections (leaf `Spinlock`).
 struct Tcp6Tables {
     listeners: Vec<Weak<Tcp6Sock>>,
     conns: Vec<Weak<Tcp6Sock>>,
@@ -112,7 +112,7 @@ impl Tcp6Tables {
     }
 }
 
-static TCP6_TABLE: Mutex<Tcp6Tables> = Mutex::new(Tcp6Tables::new());
+static TCP6_TABLE: Spinlock<Tcp6Tables> = Spinlock::new(Tcp6Tables::new());
 static PORT6_ROVER: AtomicU16 = AtomicU16::new(32768);
 
 fn bound_conflict(
@@ -422,7 +422,7 @@ pub struct Tcp6Sock {
     pub sk: Sock,
     pub inet6: Inet6,
     op: crate::sync::Mutex<()>,
-    inner: Mutex<Tcp6Inner>,
+    inner: Spinlock<Tcp6Inner>,
     timer: ArcTimer<Tcp6Sock>,
     me: Weak<Tcp6Sock>,
     inuse_counted: AtomicBool,
@@ -1045,7 +1045,7 @@ fn create_tcp6_from_sock(sk: Sock, inet6: Inet6) -> Result<Arc<Tcp6Sock>, Kernel
         sk,
         inet6,
         op: crate::sync::Mutex::new(()),
-        inner: Mutex::new(Tcp6Inner {
+        inner: Spinlock::new(Tcp6Inner {
             cb,
             laddr: Ipv6Addr::UNSPECIFIED,
             lport: 0,

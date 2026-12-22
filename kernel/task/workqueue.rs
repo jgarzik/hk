@@ -1025,9 +1025,9 @@ mod tests {
     use super::*;
     use alloc::vec::Vec;
 
-    use crate::sync::spin::Mutex;
+    use crate::sync::Spinlock;
 
-    static LOG: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    static LOG: Spinlock<Vec<u32>> = Spinlock::new(Vec::new());
 
     fn work(n: u32) -> Arc<IrqSpinlock<Work>> {
         Arc::new(IrqSpinlock::new(Work::new(move || LOG.lock().push(n))))
@@ -1126,7 +1126,7 @@ mod tests {
         static RUNQ: Workqueue = Workqueue::new("run", 0);
         static OTHER: Workqueue = Workqueue::new("other3", 0);
         static ME: spin::Once<Arc<IrqSpinlock<Work>>> = spin::Once::new();
-        static DONE: Mutex<Vec<Arc<Completion>>> = Mutex::new(Vec::new());
+        static DONE: Spinlock<Vec<Arc<Completion>>> = Spinlock::new(Vec::new());
         let w = ME.call_once(|| {
             Arc::new(IrqSpinlock::new(Work::new(|| {
                 if RUNS.fetch_add(1, Ordering::Relaxed) != 0 {

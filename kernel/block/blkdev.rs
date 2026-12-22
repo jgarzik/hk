@@ -2047,7 +2047,7 @@ pub fn blkdev_issue_flush(bdev: &BlockDevice) -> Result<(), KernelError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync::spin::Mutex;
+    use crate::sync::Spinlock;
 
     fn bio(sector: u64) -> Box<Bio> {
         Bio::new(BioOp::Read, sector)
@@ -2078,7 +2078,7 @@ mod tests {
     /// A bio-based driver that logs each bio's operation and flags, and
     /// fails the ones in `fail`
     struct LogDrv {
-        log: Mutex<Vec<(BioOp, BioFlags)>>,
+        log: Spinlock<Vec<(BioOp, BioFlags)>>,
         fail: Vec<BioOp>,
     }
 
@@ -2093,7 +2093,7 @@ mod tests {
     }
 
     /// The owner's view of a completion: (calls, last status)
-    static DONE: Mutex<(u32, Option<Result<(), KernelError>>)> = Mutex::new((0, None));
+    static DONE: Spinlock<(u32, Option<Result<(), KernelError>>)> = Spinlock::new((0, None));
 
     struct OwnerDone;
 
@@ -2116,7 +2116,7 @@ mod tests {
         (u32, Option<Result<(), KernelError>>),
     ) {
         let drv = Arc::new(LogDrv {
-            log: Mutex::new(Vec::new()),
+            log: Spinlock::new(Vec::new()),
             fail,
         });
         let q = RequestQueue::new_bio(drv.clone(), QueueLimits::default(), cache);
@@ -2157,8 +2157,8 @@ mod tests {
     /// A bio-based driver that logs each bio and holds it for the test
     /// to end
     struct HoldDrv {
-        held: Mutex<Vec<Box<Bio>>>,
-        log: Mutex<Vec<BioOp>>,
+        held: Spinlock<Vec<Box<Bio>>>,
+        log: Spinlock<Vec<BioOp>>,
     }
 
     impl BlockDriver for HoldDrv {
@@ -2168,7 +2168,7 @@ mod tests {
         }
     }
 
-    static OWNED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    static OWNED: Spinlock<Vec<u64>> = Spinlock::new(Vec::new());
 
     fn owner_seen(bio: Box<Bio>) {
         assert!(bio.status.is_ok());
@@ -2178,8 +2178,8 @@ mod tests {
     #[test]
     fn postflushes_coalesce() {
         let drv = Arc::new(HoldDrv {
-            held: Mutex::new(Vec::new()),
-            log: Mutex::new(Vec::new()),
+            held: Spinlock::new(Vec::new()),
+            log: Spinlock::new(Vec::new()),
         });
         let q = RequestQueue::new_bio(drv.clone(), QueueLimits::default(), WriteCache::Back);
         let write = |sector| {

@@ -177,8 +177,8 @@ fn is_first(l: &WaitList, w: &Waiter) -> bool {
 
 /// Construct `RwSem`'s internal leaf wait-list spinlock with its own
 /// dedicated lockdep class (never colliding with the owning `RwSem`'s class).
-const fn new_wait() -> spin::Mutex<WaitList> {
-    spin::Mutex::new(List::new())
+const fn new_wait() -> spin::Spinlock<WaitList> {
+    spin::Spinlock::new(List::new())
 }
 
 /// Sleeping reader/writer lock over a `T`
@@ -192,7 +192,7 @@ const fn new_wait() -> spin::Mutex<WaitList> {
 pub struct RwSem<T: ?Sized = ()> {
     class: Class,
     count: AtomicI64,
-    wait: spin::Mutex<WaitList>,
+    wait: spin::Spinlock<WaitList>,
     data: UnsafeCell<T>,
 }
 

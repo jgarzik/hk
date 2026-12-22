@@ -17,7 +17,7 @@
 //!
 //! ## Locking
 //!
-//! `MATRIX` (spin `Mutex`, thread context, leaf; Linux vector_lock with
+//! `MATRIX` (spin `Spinlock`, thread context, leaf; Linux vector_lock with
 //! the irq_matrix) hands out lines and vectors in `msi_alloc` and takes
 //! them back in `msi_free`. Each CPU's `VECTOR_IRQ` table (Linux
 //! per-CPU vector_irq) maps its vectors to lines: written under
@@ -31,7 +31,7 @@ use super::ioapic::{self, NR_GSI};
 use super::{X86_64Arch, pic};
 use crate::arch::IrqChipOps;
 use crate::irq::{ChipInfo, MsiMsg};
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::cpumask::NR_CPUS;
 
 /// MSI device vectors (below are PIC 0x20-0x2f, timer 0x40, and IOAPIC
@@ -59,7 +59,7 @@ struct Matrix {
     lines: [Option<(u16, u8)>; NR_MSI],
 }
 
-static MATRIX: Mutex<Matrix> = Mutex::new(Matrix::new());
+static MATRIX: Spinlock<Matrix> = Spinlock::new(Matrix::new());
 
 impl Matrix {
     const fn new() -> Self {

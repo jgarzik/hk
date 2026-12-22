@@ -63,8 +63,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use crate::mm::page_alloc::Gfp;
+use crate::sync::Spinlock;
 use crate::sync::rcu::{self, RcuArc, RcuHead, RcuReadGuard};
-use crate::sync::spin::Mutex;
 use crate::sync::{IrqSpinlock, UniqueOwner};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};
 use crate::time::timer::{Alarm, ArcTimer};
@@ -772,7 +772,7 @@ pub struct Neighbour {
     pub dev: Arc<NetDevice>,
     /// Its address's type, RTN_* (Linux neigh->type)
     ty: u8,
-    inner: Mutex<Inner>,
+    inner: Spinlock<Inner>,
 }
 
 crate::hadapter!(NeighHashLink, Neighbour, hash);
@@ -822,7 +822,7 @@ unsafe impl UniqueOwner for TblLocked {}
 /// Shared writer lock for neighbour tables (`ARP` and `NDP`). Fast-path
 /// lookups run locklessly under RCU; only table mutations, GC, and
 /// device flush acquire this lock.
-static TBL_LOCK: Mutex<TblLocked> = Mutex::new(TblLocked(()));
+static TBL_LOCK: Spinlock<TblLocked> = Spinlock::new(TblLocked(()));
 
 /// Per-table GC and managed entry lists protected by [`TBL_LOCK`].
 struct TblLists {
@@ -910,7 +910,7 @@ pub struct NeighTable {
     /// Proxy entries (Linux tbl->phash_buckets)
     pub phash: crate::net::pneigh::PneighTable,
     /// Proxied requests waiting for their delay (Linux tbl->proxy_queue)
-    proxy: Mutex<SkbHead<Box<SkBuff>>>,
+    proxy: Spinlock<SkbHead<Box<SkBuff>>>,
     /// Fires at the earliest one's time (Linux tbl->proxy_timer)
     proxy_timer: Alarm,
     /// neigh_periodic_work (Linux tbl->gc_work), set by `start`
@@ -965,7 +965,7 @@ impl NeighTable {
             gc_entries: AtomicUsize::new(0),
             last_flush: AtomicU64::new(0),
             phash: crate::net::pneigh::PneighTable::new(ops.key_len),
-            proxy: Mutex::new(SkbHead::new()),
+            proxy: Spinlock::new(SkbHead::new()),
             proxy_timer: Alarm::new(ops.proxy_timer),
             gc_work: spin::Once::new(),
             managed_work: spin::Once::new(),
@@ -1119,7 +1119,7 @@ impl NeighTable {
                 key: *key,
                 dev: dev.clone(),
                 ty,
-                inner: Mutex::new(Inner {
+                inner: Spinlock::new(Inner {
                     st,
                     arp_queue: SkbHead::new(),
                     arp_queue_len_bytes: 0,

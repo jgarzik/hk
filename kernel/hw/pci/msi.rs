@@ -4,7 +4,7 @@
 //!
 //! ## Locking
 //!
-//! `MsiVectors.mask_lock` (`sync::spin::Mutex<()>`, thread context only, leaf)
+//! `MsiVectors.mask_lock` (`sync::Spinlock<()>`, thread context only, leaf)
 //! serializes read-modify-write updates to the PCI MSI per-vector mask register
 //! when handlers are registered or dropped concurrently.
 
@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use super::msix::{MsixHandler, MsixVectors};
 use super::{PciDevice, cap_id, command};
 use crate::irq::{IrqHandler, IrqRegistration, MsiIrq, MsiMsg, msi_alloc_contiguous, request_irq};
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 use crate::util::kmem::KVec;
@@ -129,7 +129,7 @@ pub const fn encode_msi_ctrl(orig_ctrl: u16, count: usize) -> u16 {
 pub struct MsiVectors {
     pci: PciDevice,
     info: MsiCapInfo,
-    mask_lock: Mutex<()>,
+    mask_lock: Spinlock<()>,
     irqs: Vec<MsiIrq>,
 }
 
@@ -196,7 +196,7 @@ impl MsiVectors {
         let v = Self {
             pci: pci.clone(),
             info,
-            mask_lock: Mutex::new(()),
+            mask_lock: Spinlock::new(()),
             irqs,
         };
         v.program(msg);

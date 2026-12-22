@@ -15,7 +15,7 @@ use alloc::sync::Arc;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::Relaxed};
 
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::list::{Adapter, Link, List};
 
 /// The hook an entry embeds (Linux struct klist_node); `link` is what the
@@ -77,7 +77,7 @@ macro_rules! klist_adapter {
 /// The links on `list` are of live items, each holding the reference the
 /// list took with `Arc::into_raw`, and each with `owner` set to this list.
 pub struct Klist<A: KlistAdapter> {
-    list: Mutex<List<A>>,
+    list: Spinlock<List<A>>,
     _owns: PhantomData<Arc<A::Item>>,
 }
 
@@ -90,7 +90,7 @@ impl<A: KlistAdapter> Klist<A> {
     #[track_caller]
     pub const fn new() -> Self {
         Self {
-            list: Mutex::new(List::new()),
+            list: Spinlock::new(List::new()),
             _owns: PhantomData,
         }
     }

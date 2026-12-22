@@ -37,8 +37,8 @@ static RTNL: Mutex<()> = Mutex::new(());
 
 /// Devices unregistered under the current RTNL hold, waited for when it
 /// is released (Linux net_todo_list); added to and taken under RTNL
-static NET_TODO: crate::sync::spin::Mutex<ArcList<TodoList>> =
-    crate::sync::spin::Mutex::new(ArcList::new());
+static NET_TODO: crate::sync::Spinlock<ArcList<TodoList>> =
+    crate::sync::Spinlock::new(ArcList::new());
 
 /// Proof that RTNL is held; dropping it releases RTNL and runs the
 /// todo list (Linux rtnl_unlock)

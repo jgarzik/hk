@@ -32,9 +32,9 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use crate::sync::Spinlock;
 use crate::sync::UniqueOwner;
 use crate::sync::rcu::RcuPuts;
-use crate::sync::spin::Mutex;
 use crate::util::rcuhlist::{HNode, RcuHList};
 
 use crate::net::af_inet::{self, Inet, RxInfo, SOL_IP, ipf};
@@ -656,12 +656,12 @@ unsafe impl UniqueOwner for RawLocked {}
 /// under the table lock)
 struct RawTable {
     hash: [RcuHList<RawNode, RawLocked>; 1 << RAW_HTABLE_LOG],
-    lock: Mutex<RawLocked>,
+    lock: Spinlock<RawLocked>,
 }
 
 static RAW_TABLE: RawTable = RawTable {
     hash: [const { RcuHList::new() }; 1 << RAW_HTABLE_LOG],
-    lock: Mutex::new(RawLocked(())),
+    lock: Spinlock::new(RawLocked(())),
 };
 
 /// Linux raw_hashfunc: hash_32 of the namespace's random mix and the

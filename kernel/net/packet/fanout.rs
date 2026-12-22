@@ -32,7 +32,7 @@ use crate::net::gso::Gso;
 use crate::net::inet::frag::{self, Defrag};
 use crate::net::skb::SkBuff;
 use crate::net::socket::{OptIn, OptOut};
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 use crate::util::kmem::KVec;
@@ -77,9 +77,9 @@ pub struct Fanout {
     ifindex: i32,
     ignore_outgoing: bool,
     rr_cur: AtomicU32,
-    bpf: RwLock<Option<Arc<Filter>>>,
+    bpf: SpinRwLock<Option<Arc<Filter>>>,
     /// Running members (Linux arr[num_members])
-    arr: RwLock<Vec<Arc<PacketSock>>>,
+    arr: SpinRwLock<Vec<Arc<PacketSock>>>,
     /// Members, running or not (Linux sk_ref; under `FANOUT`)
     sk_ref: AtomicU32,
 }
@@ -437,8 +437,8 @@ pub fn add(s: &PacketSock, id: u16, type_flags: u16, max: u32) -> Result<(), Ker
                 ifindex: ifindex.max(0),
                 ignore_outgoing: type_flags & FLAG_IGNORE_OUTGOING != 0,
                 rr_cur: AtomicU32::new(0),
-                bpf: RwLock::new(None),
-                arr: RwLock::new(arr),
+                bpf: SpinRwLock::new(None),
+                arr: SpinRwLock::new(arr),
                 sk_ref: AtomicU32::new(0),
             })?;
             list_add(net, f.clone())?;

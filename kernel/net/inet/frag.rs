@@ -44,8 +44,8 @@ use crate::net::inet::rt_input::{InKey, Input, input};
 use crate::net::ipv4::Ipv4Addr;
 use crate::net::mib::*;
 use crate::net::skb::{SkBuff, SkbCb, SkbTree};
+use crate::sync::Spinlock;
 use crate::sync::rcu::RcuPuts;
-use crate::sync::spin::Mutex;
 use crate::time::timer::ArcTimer;
 use crate::util::hlist_nulls::{NullsHead, NullsLink};
 use crate::util::kalloc::try_arc_gfp;
@@ -301,7 +301,7 @@ pub struct FragQueue {
     bkt: usize,
     /// Its namespace (Linux q->fqdir->net)
     net: Weak<NetNamespace>,
-    st: Mutex<Frags>,
+    st: Spinlock<Frags>,
     /// Its source's peer, with ipfrag_max_dist set (Linux qp->peer)
     peer: Option<Arc<crate::net::inet::peer::InetPeer>>,
     /// Link on its hash bucket (Linux q->node)
@@ -521,7 +521,7 @@ impl FragTable {
                 key: *key,
                 bkt,
                 net: Arc::downgrade(net),
-                st: Mutex::new(Frags::default()),
+                st: Spinlock::new(Frags::default()),
                 peer,
                 link: NullsLink::new(),
                 timer: ArcTimer::new(ip_expire),

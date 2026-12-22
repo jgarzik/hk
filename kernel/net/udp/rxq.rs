@@ -26,7 +26,7 @@ use crate::net::dgram::{QueueErr, now};
 use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK};
 use crate::net::skb::{SkBuff, SkbHead};
 use crate::net::sock::{RCV_SHUTDOWN, Sock, sf};
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc_gfp;
 
@@ -46,7 +46,7 @@ struct RxState {
 
 #[derive(Default)]
 pub struct UdpRxq {
-    st: Mutex<RxState>,
+    st: Spinlock<RxState>,
     /// Bytes queued (Linux sk_rmem_alloc)
     rmem: AtomicUsize,
 }

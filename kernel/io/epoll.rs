@@ -194,7 +194,7 @@ pub struct EpItem {
     data: AtomicU64,
     /// Removed: no longer reported or queued
     dead: AtomicBool,
-    regs: crate::sync::spin::Mutex<EpRegs>,
+    regs: crate::sync::Spinlock<EpRegs>,
 }
 
 // SAFETY: `ep_raw` is followed only while registered (see above); the
@@ -372,7 +372,7 @@ impl Eventpoll {
             events: AtomicU32::new(ev.events),
             data: AtomicU64::new(ev.data),
             dead: AtomicBool::new(false),
-            regs: crate::sync::spin::Mutex::new(EpRegs {
+            regs: crate::sync::Spinlock::new(EpRegs {
                 entries: Vec::new(),
                 owners: Vec::new(),
                 item: w.as_ptr(),

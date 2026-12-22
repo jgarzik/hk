@@ -22,7 +22,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::sync::IrqSpinlock;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 
 use super::TtyPort;
 use super::termios::{
@@ -332,14 +332,14 @@ pub struct UartPort {
     desc: UartDesc,
     /// Spin leaf, thread context: under the tty's `port` mutex (Linux
     /// port->mutex) for TIOCSSERIAL, alone for probe
-    cfg: Mutex<UartCfg>,
+    cfg: Spinlock<UartCfg>,
 }
 
 impl UartPort {
     pub const fn new(desc: UartDesc, cfg: UartCfg) -> Self {
         Self {
             desc,
-            cfg: Mutex::new(cfg),
+            cfg: Spinlock::new(cfg),
             xmit: IrqSpinlock::new(Xmit {
                 fifo: Kfifo::new(),
                 tx_on: false,

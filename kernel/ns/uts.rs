@@ -11,10 +11,10 @@
 //!
 //! ## Locking
 //!
-//! `UtsNamespace.name` is protected by `RwLock` for read-heavy access
+//! `UtsNamespace.name` is protected by `SpinRwLock` for read-heavy access
 //! (uname is called frequently, sethostname/setdomainname are rare).
 
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -82,7 +82,7 @@ crate::pod!(NewUtsname {
 ///
 /// ## Fields
 ///
-/// - `name`: The actual utsname data, protected by RwLock
+/// - `name`: The actual utsname data, protected by SpinRwLock
 /// - `user_ns`: Owning user namespace (for capability checks)
 ///
 /// ## Usage
@@ -102,9 +102,9 @@ crate::pod!(NewUtsname {
 pub struct UtsNamespace {
     /// The utsname data for this namespace
     ///
-    /// Protected by RwLock for concurrent reads (uname) with
+    /// Protected by SpinRwLock for concurrent reads (uname) with
     /// exclusive writes (sethostname/setdomainname).
-    pub name: RwLock<NewUtsname>,
+    pub name: SpinRwLock<NewUtsname>,
 
     /// The user namespace that owns it (Linux uts_namespace.user_ns)
     pub user_ns: Arc<super::UserNamespace>,
@@ -138,7 +138,7 @@ impl UtsNamespace {
         copy_str(&mut name.domainname, b"(none)");
 
         Self {
-            name: RwLock::new(name),
+            name: SpinRwLock::new(name),
             user_ns: super::INIT_USER_NS.clone(),
             ns: super::NsCommon::init(super::inum::Inum::fixed(super::inum::UTS_INIT)),
         }
@@ -156,7 +156,7 @@ impl UtsNamespace {
         let nodes = super::tree::Nodes::new()?;
         let inum = super::inum::Inum::alloc()?;
         let ns = try_arc(Self {
-            name: RwLock::new(name_copy),
+            name: SpinRwLock::new(name_copy),
             user_ns: user_ns.clone(),
             ns: super::NsCommon::new(inum),
         })?;

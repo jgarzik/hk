@@ -31,7 +31,7 @@ use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::kernfs::sysfs;
 use crate::fs::libfs::{self, PinnedFs};
 use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, fs_flags};
-use crate::sync::spin::Mutex as SpinMutex;
+use crate::sync::Spinlock;
 use crate::task::Cred;
 use crate::util::kalloc::try_arc;
 
@@ -398,7 +398,7 @@ impl SuperOps for TracefsSops {
 /// The superblock's mount options (Linux tracefs_fs_info in s_fs_info:
 /// uid, gid, mode), a spin leaf: replaced by each mount or remount,
 /// read by show_options
-struct FsInfo(SpinMutex<(u32, u32, u16)>);
+struct FsInfo(Spinlock<(u32, u32, u16)>);
 
 impl crate::fs::superblock::SuperBlockData for FsInfo {}
 
@@ -501,7 +501,7 @@ fn tracefs_d_delete(d: &Dentry) -> bool {
 /// 1), then tracefs_apply_options(sb, false): the default mode
 fn fill_super(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
     sb.set_d_op(&TRACEFS_DOPS);
-    let fsi = FsInfo(SpinMutex::new((0, 0, TRACEFS_DEFAULT_MODE)));
+    let fsi = FsInfo(Spinlock::new((0, 0, TRACEFS_DEFAULT_MODE)));
     sb.set_fs_info(crate::fs::superblock::FsInfo::new(try_arc(fsi)?)?);
     let mode = InodeMode::directory(TRACEFS_DEFAULT_MODE);
     let ri = new_inode(Some(sb), 1, mode, (0, 0), (None, false))?;

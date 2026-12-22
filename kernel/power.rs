@@ -50,7 +50,7 @@ static C_A_D: AtomicI32 = AtomicI32::new(1);
 /// The process Ctrl-Alt-Del signals when C_A_D is off (Linux cad_pid:
 /// init's, set as it starts, changed through kernel.cad_pid); a spin
 /// leaf, its reference dropped after it
-static CAD_PID: crate::sync::spin::Mutex<Option<Arc<Pid>>> = crate::sync::spin::Mutex::new(None);
+static CAD_PID: crate::sync::Spinlock<Option<Arc<Pid>>> = crate::sync::Spinlock::new(None);
 
 /// Deferred work item for Ctrl-Alt-Del triggered from keyboard IRQ context
 /// (Linux `cad_work` / `deferred_cad`).

@@ -27,7 +27,7 @@ pub use key::{Key, KeySerial, KeyState};
 pub use syscall::{sys_add_key, sys_keyctl, sys_request_key};
 pub use types::KeyType;
 
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_cyclic_nofail, try_arc_cyclic};
 use crate::util::rbtree::{RbTree, RbTreeNodeReservation};
@@ -138,7 +138,7 @@ struct KeyEntry {
 /// own entry (invalidated, or freed). Nothing drops an `Arc<Key>` under
 /// this lock (lookups upgrade after releasing it), so a key's Drop may
 /// take it.
-static KEY_DATABASE: RwLock<RbTree<KeySerial, KeyEntry>> = RwLock::new(RbTree::new());
+static KEY_DATABASE: SpinRwLock<RbTree<KeySerial, KeyEntry>> = SpinRwLock::new(RbTree::new());
 
 type SerialNode = RbTreeNodeReservation<KeySerial, KeyEntry>;
 
@@ -260,7 +260,7 @@ struct KeyUser {
 /// Users' key quotas (Linux key_user_tree under key_user_lock, a
 /// spinlock: key_user_lookup allocates a candidate before taking it and
 /// looks again); entries live as long as the system
-static KEY_USERS: RwLock<RbTree<u32, KeyUser>> = RwLock::new(RbTree::new());
+static KEY_USERS: SpinRwLock<RbTree<u32, KeyUser>> = SpinRwLock::new(RbTree::new());
 
 /// `uid`'s quota entry, made if absent: the node is allocated before the
 /// lock and dropped after it if another made the entry first

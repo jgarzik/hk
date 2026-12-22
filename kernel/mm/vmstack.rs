@@ -33,7 +33,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::vmalloc::VmArea;
 use crate::arch::paging::VMSTACK_START;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 
 /// Kernel stack size (Linux THREAD_SIZE on x86-64 and arm64)
 pub const THREAD_SIZE: usize = 16 * 1024;
@@ -69,7 +69,7 @@ struct Slots {
     nr_dirty: usize,
 }
 
-static SLOTS: Mutex<Slots> = Mutex::new(Slots::new());
+static SLOTS: Spinlock<Slots> = Spinlock::new(Slots::new());
 
 /// One flusher at a time (sleeping, thread context): a second one must
 /// not clean, from an older snapshot, a slot freed again after the first

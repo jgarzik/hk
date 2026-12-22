@@ -687,12 +687,12 @@ pub fn selftest() -> bool {
 ///
 /// The callback must call [`Alarm::fired`] before it scans its state and
 /// then re-arm for the earliest remaining deadline, so a deadline set
-/// concurrently is never lost. Locking: `st` is a `crate::sync::spin::Mutex`
+/// concurrently is never lost. Locking: `st` is a `crate::sync::Spinlock`
 /// taken in thread context only and held across arming (-> the timer
 /// base's IrqSpinlock); the callback runs in `ktimers/N`.
 pub struct Alarm {
     /// Armed deadline (ns; u64::MAX: none)
-    st: crate::sync::spin::Mutex<u64>,
+    st: crate::sync::Spinlock<u64>,
     timer: TimerList,
     cb: fn(u64),
 }
@@ -700,7 +700,7 @@ pub struct Alarm {
 impl Alarm {
     pub const fn new(cb: fn(u64)) -> Self {
         Self {
-            st: crate::sync::spin::Mutex::new(u64::MAX),
+            st: crate::sync::Spinlock::new(u64::MAX),
             timer: TimerList::new(alarm_fire, 0),
             cb,
         }

@@ -18,7 +18,7 @@ use crate::fs::KernelError;
 use crate::fs::kernfs::sysfs;
 use crate::fs::kernfs::{Attr, KNode, SysBuf};
 use crate::sync::Mutex as SleepMutex;
-use crate::sync::spin::Mutex as SpinMutex;
+use crate::sync::Spinlock;
 use crate::util::kalloc::{arc_nofail, try_box};
 use crate::util::klist::{Klist, KlistIter};
 
@@ -90,7 +90,7 @@ pub struct BusType {
     pub drv_attrs: Option<DrvAttrsFn>,
     /// Opaque context for dynamically registered (`.ko`) buses
     pub priv_ctx: usize,
-    p: SpinMutex<Option<BusPriv>>,
+    p: Spinlock<Option<BusPriv>>,
     /// Probe new devices and drivers (drivers_autoprobe)
     autoprobe: AtomicBool,
     /// Devices in registration order (Linux klist_devices), walked while
@@ -185,7 +185,7 @@ impl BusType {
             uevent,
             drv_attrs,
             priv_ctx: 0,
-            p: SpinMutex::new(None),
+            p: Spinlock::new(None),
             autoprobe: AtomicBool::new(true),
             devices: Klist::new(),
             drivers: SleepMutex::new(Vec::new()),
@@ -210,7 +210,7 @@ impl BusType {
             uevent,
             drv_attrs,
             priv_ctx,
-            p: SpinMutex::new(None),
+            p: Spinlock::new(None),
             autoprobe: AtomicBool::new(true),
             devices: Klist::new(),
             drivers: SleepMutex::new(Vec::new()),

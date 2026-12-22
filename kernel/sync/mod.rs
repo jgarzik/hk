@@ -12,7 +12,6 @@ pub mod completion;
 pub mod waitqueue;
 
 mod irqflags;
-mod irqspin;
 pub mod lockdep;
 mod locked_by;
 mod mutex;
@@ -26,7 +25,6 @@ mod sole;
 pub mod spin;
 
 pub use irqflags::{irqs_disabled, local_irq_guard};
-pub use irqspin::{IrqRwLock, IrqSpinlock, IrqSpinlockGuard};
 pub use locked_by::{
     InstanceCell, InstanceGuard, InstanceLock, InstanceRefMut, LockedBy, LockedByBoth,
     LockedByEither, LockedCell, UniqueOwner,
@@ -36,6 +34,9 @@ pub use racy::RacyCell;
 pub use rwsem::{RwSem, RwSemReadGuard, RwSemWriteGuard};
 pub use seqlock::{SeqCount, SeqCountGuard, SeqLock};
 pub use sole::{Sole, SoleCell, Word};
+#[cfg(test)]
+pub use spin::SpinRwReadGuard;
+pub use spin::{IrqRwLock, IrqSpinlock, IrqSpinlockGuard, SpinRwLock, Spinlock, SpinlockGuard};
 
 /// What the sleeping locks take from the scheduler
 #[cfg(not(test))]

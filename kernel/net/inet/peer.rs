@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use crate::mm::page_alloc::Gfp;
 use crate::net::ipv4::Ipv4Addr;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc_gfp;
 use crate::util::rbtree::{RbTree, RbTreeNodeReservation};
 
@@ -162,13 +162,13 @@ impl InetPeer {
 
 /// A namespace's peers (Linux struct inet_peer_base)
 pub struct InetPeerBase {
-    tree: Mutex<RbTree<Key, Arc<InetPeer>>>,
+    tree: Spinlock<RbTree<Key, Arc<InetPeer>>>,
 }
 
 impl Default for InetPeerBase {
     fn default() -> Self {
         Self {
-            tree: Mutex::new(RbTree::new()),
+            tree: Spinlock::new(RbTree::new()),
         }
     }
 }

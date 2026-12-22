@@ -28,9 +28,9 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::sync::Spinlock;
 use crate::sync::UniqueOwner;
 use crate::sync::rcu::RcuPuts;
-use crate::sync::spin::Mutex;
 use crate::util::rcuhlist::{HNode, RcuHList};
 
 use crate::net::af_inet::{self, Inet, RxInfo, SOL_IP};
@@ -470,12 +470,12 @@ struct PingTable {
     hash: [RcuHList<PingNode, PingLocked>; PING_HTABLE_SIZE],
     /// Linux ping_table.lock: an identifier search and the insert it
     /// decides are one step; removals too
-    lock: Mutex<PingLocked>,
+    lock: Spinlock<PingLocked>,
 }
 
 static PING_TABLE: PingTable = PingTable {
     hash: [const { RcuHList::new() }; PING_HTABLE_SIZE],
-    lock: Mutex::new(PingLocked(())),
+    lock: Spinlock::new(PingLocked(())),
 };
 
 /// A namespace's part of the ping table (Linux net->ipv4.ping_port_rover)

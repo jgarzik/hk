@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::sync::IrqSpinlock;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::task::Task;
 use crate::util::error::KernelError;
 
@@ -52,7 +52,7 @@ pub struct SignalStruct {
     group_exit: AtomicU64,
     /// The timer_create timers (Linux signal->posix_timers): spin,
     /// thread context only
-    pub posix_timers: Mutex<crate::time::posix_timer::PosixTimerRegistry>,
+    pub posix_timers: Spinlock<crate::time::posix_timer::PosixTimerRegistry>,
     /// The interval timers (Linux signal->real_timer, signal->it[]),
     /// made with the SignalStruct, so setitimer cannot fail
     pub itimers: crate::time::posix_timer::ITimers,
@@ -148,7 +148,7 @@ pub struct SignalStruct {
     /// The process's controlling tty and the group of one a hangup took
     /// (Linux signal->tty, signal->tty_old_pgrp, under siglock): spin
     /// leaf, thread context, under TASKLIST when held
-    pub ctty: Mutex<crate::tty::jobctrl::Ctty>,
+    pub ctty: Spinlock<crate::tty::jobctrl::Ctty>,
     /// Packed `(oom_score_adj: i16, oom_score_adj_min: i16)` in low/high 16 bits
     /// (Linux signal->oom_score_adj, signal->oom_score_adj_min); lock-free atomic.
     oom_score_adj: core::sync::atomic::AtomicU32,
@@ -157,7 +157,7 @@ pub struct SignalStruct {
     /// `exit_mmap()` finishes freeing pages and sets `MMF_OOM_SKIP`, even
     /// after `SIGKILL` is dequeued and `exit_mm()` drops `mm_users` to 0.
     /// Spin leaf, thread context, under `OOM_LOCK`.
-    oom_mm: Mutex<Option<Arc<crate::mm::Mm>>>,
+    oom_mm: Spinlock<Option<Arc<crate::mm::Mm>>>,
 }
 
 const GROUP_EXIT: u64 = 1 << 63;
@@ -321,7 +321,7 @@ impl SignalStruct {
             cred_guard: crate::sync::Mutex::new(()),
             exec_update: crate::sync::RwSem::new(()),
             group_exit: AtomicU64::new(0),
-            posix_timers: Mutex::new(crate::time::posix_timer::PosixTimerRegistry::new()),
+            posix_timers: Spinlock::new(crate::time::posix_timer::PosixTimerRegistry::new()),
             itimers: itimers,
             leader_pid: crate::sync::rcu::RcuLockedArc::none(),
             pgrp: crate::sync::rcu::RcuLockedArc::none(),
@@ -338,9 +338,9 @@ impl SignalStruct {
             ignored_timers: crate::sync::InstanceCell::new(crate::util::list::OwnedList::new()),
             subreaper: crate::task::TableCell::new(false),
             unkillable: AtomicBool::new(false),
-            ctty: Mutex::new(crate::tty::jobctrl::Ctty::new()),
+            ctty: Spinlock::new(crate::tty::jobctrl::Ctty::new()),
             oom_score_adj: core::sync::atomic::AtomicU32::new(0),
-            oom_mm: Mutex::new(None),
+            oom_mm: Spinlock::new(None),
         }
     }
 

@@ -551,9 +551,9 @@ fn syslog_take(
 
 /// One open of /dev/kmsg
 struct KmsgUser {
-    cur: crate::sync::spin::Mutex<(u64, usize)>,
+    cur: crate::sync::Spinlock<(u64, usize)>,
     /// Writes in the current 5 s window, and when it began
-    rate: crate::sync::spin::Mutex<(u32, u64)>,
+    rate: crate::sync::Spinlock<(u32, u64)>,
 }
 
 fn user(file: &crate::fs::File) -> Result<&KmsgUser, KernelError> {
@@ -633,8 +633,8 @@ impl crate::fs::FileOps for KmsgFileOps {
             (log.buf.first_seq(), log.buf.first_idx())
         };
         let u = try_arc(KmsgUser {
-            cur: crate::sync::spin::Mutex::new(first),
-            rate: crate::sync::spin::Mutex::new((0, 0)),
+            cur: crate::sync::Spinlock::new(first),
+            rate: crate::sync::Spinlock::new((0, 0)),
         })?;
         file.private.call_once(|| u);
         Ok(())

@@ -35,7 +35,7 @@
 //! `sk_lock` -> `bind_lock`. The binding is one atomic word, read
 //! lock-free (receive, send, getname); `rxq` (an `SkbQueue`, spin leaf:
 //! frames are copied into skbs GFP_ATOMIC before it, freed after it)
-//! and `filter` (`crate::sync::spin::RwLock` leaf, the `Arc` is cloned
+//! and `filter` (`crate::sync::SpinRwLock` leaf, the `Arc` is cloned
 //! out before running it).
 //! `mclist` (sleeping `crate::sync::Mutex` leaf; Linux keeps po->mclist
 //! under RTNL) is changed under RTNL, which device promiscuity changes
@@ -169,7 +169,7 @@ pub struct PacketSock {
     /// Linux lock_sock: bind and the ring options
     sk_lock: crate::sync::Mutex<()>,
     /// Linux po->bind_lock: the binding's changes and RUNNING
-    bind_lock: crate::sync::spin::Mutex<()>,
+    bind_lock: crate::sync::Spinlock<()>,
     flags: AtomicU32,
     rxq: rcv::PktQueue,
     /// PACKET_STATISTICS since the last read (Linux po->stats,
@@ -182,9 +182,9 @@ pub struct PacketSock {
     pg_vec_lock: crate::sync::Mutex<()>,
     /// The receive ring (Linux po->rx_ring, under the receive queue
     /// lock)
-    rx: crate::sync::spin::Mutex<ring::RxRing>,
+    rx: crate::sync::Spinlock<ring::RxRing>,
     /// The transmit ring (Linux po->tx_ring)
-    tx: crate::sync::spin::Mutex<tx::TxRing>,
+    tx: crate::sync::Spinlock<tx::TxRing>,
     /// TX ring frames sent and not yet freed (Linux tx_ring's
     /// pending_refcnt, per CPU there: one counter per socket here, hit
     /// once per frame each way), and wait queue woken when it reaches 0
@@ -194,8 +194,8 @@ pub struct PacketSock {
     me: spin::Once<alloc::sync::Weak<PacketSock>>,
     /// Its fanout group (Linux po->fanout; changed under `FANOUT` and
     /// `bind_lock`) and rollover state (po->rollover)
-    fanout: crate::sync::spin::Mutex<Option<Arc<fanout::Fanout>>>,
-    rollover: crate::sync::spin::Mutex<Option<Arc<fanout::Rollover>>>,
+    fanout: crate::sync::Spinlock<Option<Arc<fanout::Fanout>>>,
+    rollover: crate::sync::Spinlock<Option<Arc<fanout::Rollover>>>,
     /// The V3 ring's retire timer (Linux prb_bdqc.retire_blk_timer)
     retire: Arc<v3::Retire>,
     /// User mappings of the rings (Linux po->mapped)
@@ -236,20 +236,20 @@ pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelErro
         sk: Sock::new(net.clone(), AF_PACKET, stype, protocol),
         bind: AtomicU64::new(pack(proto, 0)),
         sk_lock: crate::sync::Mutex::new(()),
-        bind_lock: crate::sync::spin::Mutex::new(()),
+        bind_lock: crate::sync::Spinlock::new(()),
         flags: AtomicU32::new(0),
         rxq: rcv::PktQueue::default(),
         packets: AtomicU32::new(0),
         drops: AtomicU32::new(0),
         freeze_q_cnt: AtomicU32::new(0),
         pg_vec_lock: crate::sync::Mutex::new(()),
-        rx: crate::sync::spin::Mutex::new(ring::RxRing::default()),
-        tx: crate::sync::spin::Mutex::new(tx::TxRing::default()),
+        rx: crate::sync::Spinlock::new(ring::RxRing::default()),
+        tx: crate::sync::Spinlock::new(tx::TxRing::default()),
         tx_pending: AtomicU32::new(0),
         tx_wq: crate::sync::waitqueue::WaitQueue::new(),
         me: spin::Once::new(),
-        fanout: crate::sync::spin::Mutex::new(None),
-        rollover: crate::sync::spin::Mutex::new(None),
+        fanout: crate::sync::Spinlock::new(None),
+        rollover: crate::sync::Spinlock::new(None),
         retire,
         mapped,
         tp_version: AtomicU32::new(ring::TPACKET_V1),
@@ -336,7 +336,7 @@ fn unpack(w: u64) -> (u16, i32) {
 }
 
 /// `PacketSock.bind_lock` held
-type BindGuard<'a> = crate::sync::spin::MutexGuard<'a, ()>;
+type BindGuard<'a> = crate::sync::SpinlockGuard<'a, ()>;
 
 impl PacketSock {
     /// (protocol, ifindex) bound

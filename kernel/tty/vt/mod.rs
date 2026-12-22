@@ -31,7 +31,7 @@ use crate::fs::chardev::{CharDevice, DevId, major, register_chardev};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::PollTable;
 use crate::sync::IrqSpinlock;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::tty::{
     Redirect, TTY_CLASS, Termios, Tty, TtyDriver, TtyRef, Via, Winsize, termios::IUTF8,
@@ -205,8 +205,8 @@ pub static VC_TABLE: IrqSpinlock<[Option<Arc<Vc>>; MAX_NR_CONSOLES]> =
 pub static FG_CONSOLE: AtomicUsize = AtomicUsize::new(0);
 
 /// Lazily allocated `Tty` instances for `tty1..tty63` (live for kernel lifetime).
-static VT_TTYS: Mutex<[Option<Arc<Tty>>; MAX_NR_CONSOLES]> =
-    Mutex::new([const { None }; MAX_NR_CONSOLES]);
+static VT_TTYS: Spinlock<[Option<Arc<Tty>>; MAX_NR_CONSOLES]> =
+    Spinlock::new([const { None }; MAX_NR_CONSOLES]);
 
 /// Lock-free pointers to live VT `Tty`s for IRQ keyboard input lookup.
 static VT_TTY_PTRS: [AtomicPtr<Tty>; MAX_NR_CONSOLES] =

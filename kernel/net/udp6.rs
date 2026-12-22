@@ -8,7 +8,7 @@
 //! ## Locking (thread context only; see `doc/LOCKING.md`)
 //!
 //! `UDP6_TABLE`, `Udp6Sock.state`, `Udp6Sock.rxq`, and `Udp6Sock.errq` are
-//! independent `spin::Mutex` leaves never nested with one another.
+//! independent `Spinlock` leaves never nested with one another.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -40,7 +40,7 @@ use crate::net::socket::{
     AF_INET6, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_DGRAM, shut_bits,
 };
 use crate::net::udp::{SOL_UDP, UDP_HLEN};
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc_cyclic;
 
@@ -59,7 +59,7 @@ pub struct Udp6DiagRow {
     pub ino: u64,
 }
 
-static UDP6_TABLE: Mutex<Vec<Weak<Udp6Sock>>> = Mutex::new(Vec::new());
+static UDP6_TABLE: Spinlock<Vec<Weak<Udp6Sock>>> = Spinlock::new(Vec::new());
 static UDP6_ROVER: AtomicU16 = AtomicU16::new(32768);
 
 fn udp6_register(s: &Arc<Udp6Sock>) {
@@ -179,10 +179,10 @@ struct Udp6State {
 pub struct Udp6Sock {
     pub sk: Sock,
     pub inet6: Inet6,
-    state: Mutex<Udp6State>,
-    rxq: Mutex<VecDeque<Udp6Pkt>>,
+    state: Spinlock<Udp6State>,
+    rxq: Spinlock<VecDeque<Udp6Pkt>>,
     rxq_bytes: AtomicUsize,
-    errq: Mutex<VecDeque<Err6Pkt>>,
+    errq: Spinlock<VecDeque<Err6Pkt>>,
     me: Weak<Udp6Sock>,
     inuse_counted: AtomicBool,
 }
@@ -195,7 +195,7 @@ pub fn create() -> Result<Arc<dyn ProtoOps>, KernelError> {
     let sock = try_arc_cyclic(|me| Udp6Sock {
         sk,
         inet6,
-        state: Mutex::new(Udp6State {
+        state: Spinlock::new(Udp6State {
             laddr: Ipv6Addr::UNSPECIFIED,
             lport: 0,
             lscope: 0,
@@ -208,9 +208,9 @@ pub fn create() -> Result<Arc<dyn ProtoOps>, KernelError> {
             no_check6_rx: false,
             v4_shadow: None,
         }),
-        rxq: Mutex::new(VecDeque::new()),
+        rxq: Spinlock::new(VecDeque::new()),
         rxq_bytes: AtomicUsize::new(0),
-        errq: Mutex::new(VecDeque::new()),
+        errq: Spinlock::new(VecDeque::new()),
         me: me.clone(),
         inuse_counted: AtomicBool::new(true),
     })?;

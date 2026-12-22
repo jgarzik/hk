@@ -4,13 +4,13 @@
 use super::*;
 use crate::net::mib::*;
 use crate::net::tcp::cb::{Link, TxErr};
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// A device that keeps what it gets
 struct Slow {
-    held: Mutex<Vec<Box<SkBuff>>>,
+    held: Spinlock<Vec<Box<SkBuff>>>,
     limit: usize,
     throttled: AtomicUsize,
 }
@@ -18,7 +18,7 @@ struct Slow {
 impl Slow {
     fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
-            held: Mutex::new(Vec::new()),
+            held: Spinlock::new(Vec::new()),
             limit,
             throttled: AtomicUsize::new(0),
         })

@@ -140,7 +140,7 @@ use crate::ns::NsProxy;
 use crate::seccomp::SeccompFilter;
 use crate::signal::{SigHand, TaskSignalState};
 
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 
 /// Process ID type
 pub type Pid = u64;
@@ -953,12 +953,12 @@ pub struct Task {
     pub sig: crate::sync::InstanceCell<TaskSignalState, SigHand>,
     /// Keyring references (Linux cred->thread_keyring etc.): spin lock,
     /// thread context; the key database is taken under it
-    pub keyrings: crate::sync::spin::Mutex<crate::keys::keyring::TaskKeyrings>,
+    pub keyrings: crate::sync::Spinlock<crate::keys::keyring::TaskKeyrings>,
     /// Its cgroup (Linux task->cgroups): spin leaf, thread context
     /// A kernel thread's control block (Linux task->worker_private, read
     /// by to_kthread); taken when the thread exits (spin leaf)
-    pub kthread: crate::sync::spin::Mutex<Option<Arc<crate::task::kthread::KThread>>>,
-    pub cgroup: crate::sync::spin::Mutex<Option<Arc<crate::cgroup::Cgroup>>>,
+    pub kthread: crate::sync::Spinlock<Option<Arc<crate::task::kthread::KThread>>>,
+    pub cgroup: crate::sync::Spinlock<Option<Arc<crate::cgroup::Cgroup>>>,
     /// On its cgroup's task list (Linux task->cg_list on its css_set),
     /// under that cgroup's `tasks` lock
     pub cg_node: crate::util::list::Link,
@@ -991,10 +991,10 @@ pub struct Task {
     /// itself reads or writes it.
     cred_override: CredOverride,
     /// Linux task_lock(p) (p->alloc_lock): guards the cells below. Spin
-    /// Mutex, thread context only; order TASKLIST -> pidmap ->
+    /// Spinlock, thread context only; order TASKLIST -> pidmap ->
     /// alloc_lock -> `sig`; only memory is freed under it (rule 4: the
     /// old value is taken or replaced under it, dropped after)
-    alloc_lock: Mutex<()>,
+    alloc_lock: Spinlock<()>,
     /// Address space, one mm_users reference (shared when CLONE_VM)
     mm: OwnCell<Option<crate::mm::MmRef>>,
     /// File descriptor table (shared when CLONE_FILES)
@@ -1601,7 +1601,7 @@ impl TaskAlloc {
 /// fields readable, and writable under the owner rule ([`OwnCell`])
 pub struct TaskLock<'a> {
     task: &'a Task,
-    _g: crate::sync::spin::MutexGuard<'a, ()>,
+    _g: crate::sync::SpinlockGuard<'a, ()>,
 }
 
 impl TaskLock<'_> {
@@ -1772,9 +1772,9 @@ impl Task {
             thread: crate::arch::ThreadStruct::new(),
             seccomp_mode: AtomicU8::new(ids.seccomp_mode),
             sig: crate::sync::InstanceCell::new(sig),
-            keyrings: crate::sync::spin::Mutex::new(crate::keys::keyring::TaskKeyrings::new()),
-            kthread: crate::sync::spin::Mutex::new(None),
-            cgroup: crate::sync::spin::Mutex::new(None),
+            keyrings: crate::sync::Spinlock::new(crate::keys::keyring::TaskKeyrings::new()),
+            kthread: crate::sync::Spinlock::new(None),
+            cgroup: crate::sync::Spinlock::new(None),
             cg_node: crate::util::list::Link::new(),
             task_works: task_work::TaskWorks::new(),
             io_thread: spin::Once::new(),
@@ -1784,7 +1784,7 @@ impl Task {
             wake_q: AtomicPtr::new(core::ptr::null_mut()),
             cred: TaskCred::new(cred),
             cred_override: CredOverride::none(),
-            alloc_lock: Mutex::new(()),
+            alloc_lock: Spinlock::new(()),
             mm: OwnCell::new(mm),
             files: OwnCell::new(None),
             fs: OwnCell::new(None),
@@ -1851,9 +1851,9 @@ impl Task {
             thread: crate::arch::ThreadStruct::new(),
             seccomp_mode: AtomicU8::new(0),
             sig: crate::sync::InstanceCell::new(TaskSignalState::boot()),
-            keyrings: crate::sync::spin::Mutex::new(crate::keys::keyring::TaskKeyrings::new()),
-            kthread: crate::sync::spin::Mutex::new(None),
-            cgroup: crate::sync::spin::Mutex::new(None),
+            keyrings: crate::sync::Spinlock::new(crate::keys::keyring::TaskKeyrings::new()),
+            kthread: crate::sync::Spinlock::new(None),
+            cgroup: crate::sync::Spinlock::new(None),
             cg_node: crate::util::list::Link::new(),
             task_works: task_work::TaskWorks::new(),
             io_thread: spin::Once::new(),
@@ -1863,7 +1863,7 @@ impl Task {
             wake_q: AtomicPtr::new(core::ptr::null_mut()),
             cred: TaskCred::boot(),
             cred_override: CredOverride::none(),
-            alloc_lock: Mutex::new(()),
+            alloc_lock: Spinlock::new(()),
             mm: OwnCell::new(None),
             files: OwnCell::new(None),
             fs: OwnCell::new(None),

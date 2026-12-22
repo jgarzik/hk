@@ -19,7 +19,7 @@
 //! mark), then remove it from the table (`IpcIds.inner`) after releasing
 //! it; a detach may run under the mm lock (both are leaves below it).
 
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -107,7 +107,7 @@ pub struct ShmidKernel {
     /// Creator PID
     pub cpid: i32,
     /// Mutable segment metadata (attach count, timestamps, lpid, destroyed)
-    pub state: Mutex<ShmState>,
+    pub state: Spinlock<ShmState>,
     /// The segment's file on the kernel's tmpfs (its pages)
     pub file: crate::fs::FileRef,
     /// That file's inode (its resident pages, read under the table lock)
@@ -132,7 +132,7 @@ impl ShmidKernel {
             perm: KernIpcPerm::new(key, mode),
             segsz: size,
             cpid: pid,
-            state: Mutex::new(ShmState {
+            state: Spinlock::new(ShmState {
                 nattch: 0,
                 atim: 0,
                 dtim: 0,

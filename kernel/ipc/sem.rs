@@ -22,7 +22,7 @@ use crate::ipc::{
     IPC_64, IPC_NOWAIT, IPC_RMID, IPC_SET, IPC_STAT, IpcNamespace, Sembuf, Semid64Ds,
     current_ipc_ns,
 };
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::task::Task;
 use crate::task::percpu::current_pid;
 use crate::task::wake_q::WakeQ;
@@ -209,7 +209,7 @@ impl PerSem {
 
 /// A semaphore and its lock; `data` is reached only through `SemLock`
 struct SemSlot {
-    lock: Mutex<()>,
+    lock: Spinlock<()>,
     data: UnsafeCell<PerSem>,
 }
 
@@ -242,7 +242,7 @@ pub struct SemArray {
     /// The semaphores
     sems: Vec<SemSlot>,
     /// Linux sem_perm.lock
-    global: Mutex<GlobalState>,
+    global: Spinlock<GlobalState>,
     /// Complex mode (Linux use_global_lock): written under `global`,
     /// read by the single-operation fast path without it
     use_global_lock: AtomicU32,
@@ -263,11 +263,11 @@ enum SemLock<'a> {
     One {
         arr: &'a SemArray,
         n: usize,
-        _g: crate::sync::spin::MutexGuard<'a, ()>,
+        _g: crate::sync::SpinlockGuard<'a, ()>,
     },
     All {
         arr: &'a SemArray,
-        g: crate::sync::spin::MutexGuard<'a, GlobalState>,
+        g: crate::sync::SpinlockGuard<'a, GlobalState>,
     },
 }
 
@@ -658,7 +658,7 @@ impl SemArray {
     pub fn new(key: i32, nsems: u32, mode: u16, ns: Arc<IpcNamespace>) -> KernelResult<Arc<Self>> {
         let sems = (0..nsems)
             .map(|_| SemSlot {
-                lock: Mutex::new(()),
+                lock: Spinlock::new(()),
                 data: UnsafeCell::new(PerSem::new()),
             })
             .collect();
@@ -666,7 +666,7 @@ impl SemArray {
             perm: KernIpcPerm::new(key, mode),
             nsems,
             sems,
-            global: Mutex::new(GlobalState {
+            global: Spinlock::new(GlobalState {
                 pending_alter: List::new(),
                 pending_const: List::new(),
                 complex_count: 0,
@@ -1319,7 +1319,7 @@ pub struct SemUndoList {
     refcnt: AtomicU32,
     /// Its undo structures, most recently used first (Linux ulp->lock
     /// and list_proc); taken under an array's global lock, or alone
-    list_proc: Mutex<ArcList<UndoProcA>>,
+    list_proc: Spinlock<ArcList<UndoProcA>>,
 }
 
 impl SemUndoList {
@@ -1327,7 +1327,7 @@ impl SemUndoList {
     pub fn new() -> Self {
         Self {
             refcnt: AtomicU32::new(1),
-            list_proc: Mutex::new(ArcList::new()),
+            list_proc: Spinlock::new(ArcList::new()),
         }
     }
 }

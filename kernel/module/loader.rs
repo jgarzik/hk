@@ -6,7 +6,7 @@
 //!   `delete_module`, and `/proc/modules` iteration. Always dropped before
 //!   invoking a module's `init()` or `exit()` so modules may take arbitrary
 //!   subsystem locks (such as `FS_TYPES`) without lock-order inversions.
-//! - `MODULES`: `sync::spin::RwLock<Vec<Arc<Module>>>`, leaf lock protecting
+//! - `MODULES`: `sync::SpinRwLock<Vec<Arc<Module>>>`, leaf lock protecting
 //!   the live module list (no heap allocation while held).
 //! - `LOADING`: sleeping `sync::Mutex<Vec<(u64, Arc<Module>)>>`, maps currently
 //!   executing `init()` task tid -> `Arc<Module>` so subsystem registration
@@ -22,7 +22,7 @@ use spin::Once;
 
 use crate::fs::kernfs::{self, KNode};
 use crate::sync::Mutex as SleepMutex;
-use crate::sync::spin::{Mutex as SpinMutex, RwLock};
+use crate::sync::{SpinRwLock, Spinlock};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 use crate::util::kmem;
@@ -36,7 +36,7 @@ const STATE_LIVE: u8 = 0;
 const STATE_GOING: u8 = 2;
 
 static MODULE_MUTEX: SleepMutex<()> = SleepMutex::new(());
-static MODULES: RwLock<Vec<Arc<Module>>> = RwLock::new(Vec::new());
+static MODULES: SpinRwLock<Vec<Arc<Module>>> = SpinRwLock::new(Vec::new());
 static MODULES_DISABLED: AtomicBool = AtomicBool::new(false);
 static SYS_MODULE: Once<Arc<KNode>> = Once::new();
 static LOADING: SleepMutex<Vec<(u64, Arc<Module>)>> = SleepMutex::new(Vec::new());
@@ -101,7 +101,7 @@ pub struct Module {
     deps: Vec<ModuleRef>,
     exports: Vec<ExportedSym>,
     exit_fn: Option<extern "C" fn()>,
-    sysfs_dir: SpinMutex<Option<Arc<KNode>>>,
+    sysfs_dir: Spinlock<Option<Arc<KNode>>>,
 }
 
 impl Module {
@@ -299,7 +299,7 @@ pub fn load_module(elf_bytes: &[u8], uargs: &str, flags: u32) -> Result<(), Kern
         deps: dep_refs,
         exports: loaded.exports,
         exit_fn: loaded.exit_fn,
-        sysfs_dir: SpinMutex::new(None),
+        sysfs_dir: Spinlock::new(None),
     })?;
 
     // Publish as COMING (grow backing Vec outside the spinlock via grow_locked).

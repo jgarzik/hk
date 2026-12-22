@@ -37,7 +37,7 @@ use crate::fs::chardev::DevId;
 use crate::fs::kernfs::sysfs;
 use crate::fs::kernfs::{self, Attr, KNode, SysBuf};
 use crate::sync::Mutex;
-use crate::sync::spin::{Mutex as SpinMutex, RwLock};
+use crate::sync::{SpinRwLock, Spinlock};
 use crate::util::kalloc::{try_arc, try_arc_cyclic};
 
 static DEVICES: Once<Arc<KNode>> = Once::new();
@@ -152,12 +152,12 @@ impl DeviceInfo<'_> {
 
 /// Every registered device, parents before children (Linux
 /// devices_kset list, linked through `Device.kset_link`)
-static DEVICES_LIST: SpinMutex<crate::util::list::ArcList<DevKset>> =
-    SpinMutex::new(crate::util::list::ArcList::new());
+static DEVICES_LIST: Spinlock<crate::util::list::ArcList<DevKset>> =
+    Spinlock::new(crate::util::list::ArcList::new());
 
 /// A device (Linux struct device)
 pub struct Device {
-    name: RwLock<Arc<str>>,
+    name: SpinRwLock<Arc<str>>,
     parent: Option<Arc<Device>>,
     /// Depth in the device hierarchy (0 for root devices), used to give
     /// `Device.lock` a per-bus/class/depth lockdep class so parent->child
@@ -182,10 +182,10 @@ pub struct Device {
     /// device is not bound again
     pub lock: Mutex<bool>,
     /// What `add` registered so far, for `del` and failure unwinding
-    added: SpinMutex<Added>,
-    driver: RwLock<Option<&'static Driver>>,
+    added: Spinlock<Added>,
+    driver: SpinRwLock<Option<&'static Driver>>,
     /// The bound driver's state (Linux drvdata)
-    bound: SpinMutex<Option<Arc<dyn Bound>>>,
+    bound: Spinlock<Option<Arc<dyn Bound>>>,
     /// On its bus's device klist (Linux p->knode_bus)
     pub(super) knode_bus: crate::util::klist::KlistNode,
     /// On `DEVICES_LIST` (Linux kobj.entry in devices_kset)
@@ -576,7 +576,7 @@ pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
         h
     };
     let d = try_arc_cyclic(|me| Device {
-        name: RwLock::new(Arc::from(info.name.as_str())),
+        name: SpinRwLock::new(Arc::from(info.name.as_str())),
         parent: info.parent.cloned(),
         depth,
         bus: info.bus,
@@ -595,9 +595,9 @@ pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
             false,
             crate::sync::lockdep::Class::from_named("dev", lock_key),
         ),
-        added: SpinMutex::new(Added::default()),
-        driver: RwLock::new(None),
-        bound: SpinMutex::new(None),
+        added: Spinlock::new(Added::default()),
+        driver: SpinRwLock::new(None),
+        bound: Spinlock::new(None),
         knode_bus: crate::util::klist::KlistNode::new(),
         kset_link: crate::util::list::Link::new(),
         me: me.clone(),

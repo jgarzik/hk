@@ -20,7 +20,7 @@ use crate::arch::paging::{VMALLOC_START, phys_to_virt, phys_to_virt_table};
 use crate::arch::{CurrentArch, IoremapOps};
 use crate::mm::swapper::{self, idx, swapper_phys};
 use crate::mm::tlb::flush_tlb_kernel_range;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::scope::ScopeGuard;
 
@@ -44,14 +44,14 @@ const IOREMAP_PAGES: usize = (IOREMAP_SIZE / PAGE_SIZE) as usize;
 const WORDS: usize = IOREMAP_PAGES.div_ceil(64);
 
 /// The window's pages
-static IOREMAP: Mutex<Alloc<WORDS>> = Mutex::new(Alloc::new());
+static IOREMAP: Spinlock<Alloc<WORDS>> = Spinlock::new(Alloc::new());
 
 /// Serializes adding lower tables to the vmalloc area (ioremap window
 /// and kernel stacks), shared by every address space (Linux
 /// init_mm.page_table_lock): two mappings in one new table must not
 /// both create it. Spin leaf, thread context; a table's frame is
 /// allocated before it and freed after it if another mapping won.
-static KTABLES: Mutex<()> = Mutex::new(());
+static KTABLES: Spinlock<()> = Spinlock::new(());
 
 /// First-fit page allocator over a `W`-word bitmap (1 = used),
 /// searching from a hint and wrapping once

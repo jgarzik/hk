@@ -21,7 +21,7 @@ use super::cb::Foc;
 use crate::mm::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::ipv4::Ipv4Addr;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::kalloc::with_gfp;
 
 /// Linux TCP_METRICS_RECLAIM_DEPTH
@@ -45,7 +45,7 @@ struct Entry {
 }
 
 struct Table {
-    buckets: Box<[Mutex<Vec<Entry>>]>,
+    buckets: Box<[Spinlock<Vec<Entry>>]>,
     log: u32,
 }
 
@@ -60,7 +60,7 @@ pub fn init() {
         8 * 1024
     };
     let mut v = Vec::new();
-    v.resize_with(slots, || Mutex::new(Vec::new()));
+    v.resize_with(slots, || Spinlock::new(Vec::new()));
     TABLE.call_once(|| Table {
         buckets: v.into_boxed_slice(),
         log: slots.trailing_zeros(),
@@ -89,7 +89,7 @@ impl Key {
 }
 
 /// Linux: ipv4_addr_hash(daddr) ^ net_hash_mix(net), hash_32
-fn bucket(t: &Table, net: Key, daddr: Ipv4Addr) -> &Mutex<Vec<Entry>> {
+fn bucket(t: &Table, net: Key, daddr: Ipv4Addr) -> &Spinlock<Vec<Entry>> {
     let h = daddr.0.to_be() ^ net.mix;
     let i = h.wrapping_mul(0x61C8_8647) >> (32 - t.log);
     &t.buckets[i as usize]
@@ -139,7 +139,7 @@ pub fn flush(nets: &[alloc::sync::Arc<NetNamespace>]) {
     }
 }
 
-fn flush_bucket(b: &Mutex<Vec<Entry>>, gone: impl Fn(usize) -> bool) {
+fn flush_bucket(b: &Spinlock<Vec<Entry>>, gone: impl Fn(usize) -> bool) {
     b.lock().retain(|e| !gone(e.net));
 }
 

@@ -37,8 +37,8 @@ use crate::signal::siginfo::{SigFields, SigInfo, si_code};
 use crate::signal::{SIGIO, SIGURG, SendInfo, Signal, send_sig_info_in, valid_signal};
 
 use crate::sync::IrqRwLock;
+use crate::sync::Spinlock;
 use crate::sync::rcu::RcuHead;
-use crate::sync::spin::Mutex;
 use crate::task::Uid;
 use crate::task::pid::Pid;
 use crate::task::tasklist::{TASKLIST, TaskRef, TaskView};
@@ -299,7 +299,7 @@ impl Fasync {
 /// Serializes changes to every fasync list (Linux fasync_lock): a
 /// find-then-insert or remove is one step. Spin, thread context; under
 /// `File.f_lock`, above each entry's `fa`
-static FASYNC_LOCK: Mutex<()> = Mutex::new(());
+static FASYNC_LOCK: Spinlock<()> = Spinlock::new(());
 
 /// The files to signal when an object becomes ready (Linux struct
 /// fasync_struct *, e.g. pipe->fasync_readers): read under RCU

@@ -8,7 +8,7 @@
 //! ## Locking (thread context only; see `doc/LOCKING.md`)
 //!
 //! Order: `RTNL` -> `Inet6Dev.addr_list` writer lock -> `Inet6Ifaddr.meta`
-//! (`spin::RwLock`, leaf). Readers take RCU only (plus `Inet6Ifaddr.meta` read
+//! (`SpinRwLock`, leaf). Readers take RCU only (plus `Inet6Ifaddr.meta` read
 //! when inspecting lifetimes/origin) and never allocate under a lock.
 
 use alloc::sync::Arc;
@@ -53,7 +53,7 @@ pub const IFAPROT_KERNEL_LO: u8 = 1;
 pub const IFAPROT_KERNEL_RA: u8 = 2;
 pub const IFAPROT_KERNEL_LL: u8 = 3;
 
-/// Mutable non-hot-path metadata of an [`Inet6Ifaddr`] (leaf `spin::RwLock`).
+/// Mutable non-hot-path metadata of an [`Inet6Ifaddr`] (leaf `SpinRwLock`).
 #[derive(Clone, Copy)]
 struct Ifa6Meta {
     rt_priority: u32,
@@ -73,7 +73,7 @@ pub struct Inet6Ifaddr {
     /// `IFA_F_*` flags read locklessly under RCU.
     flags: AtomicU32,
     /// Lifetimes, protocol, and prefix-route priority.
-    meta: crate::sync::spin::RwLock<Ifa6Meta>,
+    meta: crate::sync::SpinRwLock<Ifa6Meta>,
     link: Link,
     rcu: RcuHead,
 }
@@ -100,7 +100,7 @@ impl Inet6Ifaddr {
             prefixlen,
             scope: addr.rt_scope(),
             flags: AtomicU32::new(IFA_F_PERMANENT),
-            meta: crate::sync::spin::RwLock::new(Ifa6Meta {
+            meta: crate::sync::SpinRwLock::new(Ifa6Meta {
                 rt_priority: 0,
                 proto: IFAPROT_UNSPEC,
                 valid_lft: INFINITY_LIFE_TIME,
@@ -261,7 +261,7 @@ pub struct Inet6Dev {
     pub cnf: DevConf6,
     pub nd_parms: NeighParms,
     /// IPv6 multicast group subscriptions (`ff02::1`, solicited-node, `IPV6_ADD_MEMBERSHIP`).
-    mc_list: crate::sync::spin::RwLock<Vec<(Ipv6Addr, u32)>>,
+    mc_list: crate::sync::SpinRwLock<Vec<(Ipv6Addr, u32)>>,
     /// Whether this device currently holds its own `ff01::1` / `ff02::1` memberships.
     all_nodes: AtomicBool,
     /// Whether this device currently holds its own `ff02::2` / `ff05::2` router memberships.
@@ -269,7 +269,7 @@ pub struct Inet6Dev {
     /// `IF_RS_SENT` / `IF_RA_RCVD` / `IF_READY` flags (Linux `idev->if_flags`).
     if_flags: AtomicU32,
     /// Sysctl registration handle for `net/ipv6/{conf,neigh}/<dev>`.
-    sysctl: crate::sync::spin::Mutex<Option<Arc<crate::net::sysctl::DevSysctl>>>,
+    sysctl: crate::sync::Spinlock<Option<Arc<crate::net::sysctl::DevSysctl>>>,
 }
 
 /// `Inet6Dev.if_flags` bits (Linux `include/net/if_inet6.h`).
@@ -285,11 +285,11 @@ impl Default for Inet6Dev {
             addr_list: RcuList::new(),
             cnf: DevConf6::dflt(),
             nd_parms: NeighParms::arp_default(),
-            mc_list: crate::sync::spin::RwLock::new(Vec::new()),
+            mc_list: crate::sync::SpinRwLock::new(Vec::new()),
             all_nodes: AtomicBool::new(false),
             all_routers: AtomicBool::new(false),
             if_flags: AtomicU32::new(0),
-            sysctl: crate::sync::spin::Mutex::new(None),
+            sysctl: crate::sync::Spinlock::new(None),
         }
     }
 }

@@ -9,7 +9,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 
-use crate::sync::spin::Mutex as SpinMutex;
+use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::system_state::{SystemState, system_state};
 use crate::task::argstr::ArgStrings;
@@ -72,7 +72,7 @@ struct UmhArgs {
 }
 
 struct UmhWork {
-    args: SpinMutex<Option<UmhArgs>>,
+    args: Spinlock<Option<UmhArgs>>,
     done: Arc<UmhDone>,
 }
 
@@ -97,7 +97,7 @@ pub fn call_usermodehelper(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> Kerne
 
     let done = try_arc(UmhDone::new())?;
     let work = try_arc(UmhWork {
-        args: SpinMutex::new(Some(UmhArgs {
+        args: Spinlock::new(Some(UmhArgs {
             path: path_vec,
             argv: arg_s,
             envp: env_s,

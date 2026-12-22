@@ -6,7 +6,7 @@
 
 use crate::console::register_console;
 use crate::irq::{IrqRegistration, IrqReturn};
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 
@@ -160,7 +160,7 @@ pub struct SerialTty {
     poll: &'static TimerList,
     /// Its interrupt while the port is up (Linux serial_link_irq_chain;
     /// spin leaf, thread context, the registration dropped unlocked)
-    irq: Mutex<Option<IrqRegistration<PortIrq>>>,
+    irq: Spinlock<Option<IrqRegistration<PortIrq>>>,
 }
 
 impl SerialTty {
@@ -192,7 +192,7 @@ impl SerialTty {
             ),
             ier: AtomicU8::new(0),
             poll,
-            irq: Mutex::new(None),
+            irq: Spinlock::new(None),
         }
     }
 

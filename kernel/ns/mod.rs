@@ -16,7 +16,7 @@
 //!
 //! - `Task.alloc_lock` (Linux task_lock): the nsproxy field (lock-free
 //!   for the task itself, which alone replaces it)
-//! - Per-namespace data: `crate::sync::spin::RwLock` (read-heavy)
+//! - Per-namespace data: `crate::sync::SpinRwLock` (read-heavy)
 //!
 //! ## Lock Ordering
 //!
@@ -33,7 +33,7 @@ pub mod tree;
 pub mod user;
 pub mod uts;
 
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::Arc;
@@ -142,7 +142,7 @@ pub fn mnt_ns_adjoined(id: u64, previous: bool) -> Result<Arc<MntNamespace>, Ker
 /// When CLONE_NEWNS is used, the entire mount tree is cloned.
 pub struct MntNamespace {
     /// Root mount of this namespace
-    pub root: RwLock<Option<MountRef>>,
+    pub root: SpinRwLock<Option<MountRef>>,
     /// Its inode number and nsfs dentry (Linux ns)
     pub ns: NsCommon,
     /// The user namespace that owns it (Linux mnt_namespace.user_ns),
@@ -226,7 +226,7 @@ impl MntNamespace {
     /// An empty namespace with common part `ns`, owned by `user_ns`
     fn with(ns: NsCommon, user_ns: Arc<UserNamespace>, events: Arc<MntEvents>) -> Self {
         Self {
-            root: RwLock::new(None),
+            root: SpinRwLock::new(None),
             ns,
             user_ns,
             events,

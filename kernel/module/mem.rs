@@ -6,7 +6,7 @@
 //! module `init()` executes (`TEXT` R+X + icache sync, `RODATA` R, `DATA` RW NX).
 //!
 //! Locking (doc/LOCKING.md 3.11 Modules):
-//! - `AREA`: spin leaf (`sync::spin::Mutex<Map>`), bitmap updates only.
+//! - `AREA`: spin leaf (`sync::Spinlock<Map>`), bitmap updates only.
 //! - `FLUSH`: sleeping `sync::Mutex<()>`, serializes lazy TLB purges.
 
 use crate::arch::paging::{MODULES_SIZE, MODULES_VADDR};
@@ -15,7 +15,7 @@ use crate::mm::ioremap::{vmap_page, vmap_set_prot, vunmap_page};
 use crate::mm::tlb::flush_tlb_kernel_range;
 use crate::mm::vmalloc::Map;
 use crate::sync::Mutex as SleepMutex;
-use crate::sync::spin::Mutex as SpinMutex;
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 
 const PAGE_SIZE: u64 = 4096;
@@ -23,7 +23,7 @@ const PAGES: usize = (MODULES_SIZE / PAGE_SIZE) as usize;
 const WORDS: usize = PAGES / 64;
 const AREA_END: u64 = MODULES_VADDR + MODULES_SIZE;
 
-static AREA: SpinMutex<Map<WORDS>> = SpinMutex::new(Map::new());
+static AREA: Spinlock<Map<WORDS>> = Spinlock::new(Map::new());
 static FLUSH: SleepMutex<()> = SleepMutex::new(());
 
 fn page_va(p: usize) -> u64 {

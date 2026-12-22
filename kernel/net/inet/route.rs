@@ -471,7 +471,7 @@ unsafe impl crate::sync::UniqueOwner for FnheLock {}
 /// Serializes the writers of every nexthop's exceptions (Linux
 /// fnhe_lock: a spin lock, leaf, thread context: ICMP input in softnet,
 /// expiry found by route output)
-static FNHE_LOCK: crate::sync::spin::Mutex<FnheLock> = crate::sync::spin::Mutex::new(FnheLock(()));
+static FNHE_LOCK: crate::sync::Spinlock<FnheLock> = crate::sync::Spinlock::new(FnheLock(()));
 
 /// A learned exception for one destination through a nexthop (Linux
 /// struct fib_nh_exception). Peer-driven (ICMP frag needed, redirects),

@@ -38,7 +38,7 @@
 //! - `PTYPE_BASE`: an RCU list of static `PacketType`s (Linux ptype_base),
 //!   added to at boot, read under RCU; the handler is copied out and
 //!   called after the guard is dropped.
-//! - `PTYPE_ALL`: `crate::sync::spin::RwLock`, thread context only, leaf;
+//! - `PTYPE_ALL`: `crate::sync::SpinRwLock`, thread context only, leaf;
 //!   taps are copied out and called after the guard is dropped. They
 //!   run in the receive path (softnet or an inline backlog flush) and in
 //!   `dev_queue_xmit` callers, with no lock held by this module.
@@ -50,7 +50,7 @@ use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 use crate::util::list::{ArcList, Link};
 use crate::util::rculist::RcuList;
 use spin::Once;
@@ -160,7 +160,7 @@ impl PacketType {
 /// read under RCU, added to at boot
 static PTYPE_BASE: RcuList<PtypeLink, &'static PacketType> = RcuList::new();
 /// Taps that see all frames, both directions (AF_PACKET)
-static PTYPE_ALL: RwLock<[Option<PacketTap>; MAX_TAPS]> = RwLock::new([None; MAX_TAPS]);
+static PTYPE_ALL: SpinRwLock<[Option<PacketTap>; MAX_TAPS]> = SpinRwLock::new([None; MAX_TAPS]);
 
 /// Register a protocol handler (Linux dev_add_pack: first on the list)
 pub fn dev_add_pack(pt: &'static PacketType) {

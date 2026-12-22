@@ -120,7 +120,7 @@ pub struct PollIocb {
     reg: Mutex<AioRegs>,
     st: IrqSpinlock<PollSt>,
     /// The request while it waits (its completion's reference)
-    me: crate::sync::spin::Mutex<Option<Arc<Kiocb>>>,
+    me: crate::sync::Spinlock<Option<Arc<Kiocb>>>,
     work: Arc<IrqSpinlock<Work>>,
 }
 
@@ -131,7 +131,7 @@ impl PollIocb {
             events,
             reg: Mutex::new(AioRegs::new(Weak::as_ptr(me))),
             st: IrqSpinlock::new(PollSt::default()),
-            me: crate::sync::spin::Mutex::new(None),
+            me: crate::sync::Spinlock::new(None),
             work: arc_nofail(IrqSpinlock::new(Work::new(move || {
                 if let Some(k) = w.upgrade() {
                     complete_work(&k);

@@ -75,8 +75,8 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsiz
 use self::attr::NlBuf;
 use crate::mm::page_alloc::Gfp;
 use crate::net::skb::{SkBuff, SkbCb, SkbQueue};
+use crate::sync::Spinlock;
 use crate::sync::rcu::RcuPuts;
-use crate::sync::spin::Mutex;
 use crate::sync::{LockedBy, UniqueOwner};
 use crate::util::kalloc::try_arc_gfp;
 use crate::util::rcuhlist::{HNode, RcuHList};
@@ -363,7 +363,7 @@ pub struct NlSock {
     groups: AtomicU64,
     /// Destination (portid, group) of a connected socket (Linux
     /// NETLINK_CONNECTED, dst_portid, dst_group)
-    dst: Mutex<Option<(u32, u32)>>,
+    dst: Spinlock<Option<(u32, u32)>>,
     /// Receive queue (Linux sk_receive_queue): each message an skb in
     /// its `Arc`, made before the lock
     rxq: SkbQueue,
@@ -526,7 +526,7 @@ impl NlSock {
             proto,
             portid: AtomicU32::new(0),
             groups: AtomicU64::new(0),
-            dst: Mutex::new(None),
+            dst: Spinlock::new(None),
             rxq: SkbQueue::new(),
             rmem: AtomicUsize::new(0),
             flags: AtomicU32::new(0),
@@ -1291,12 +1291,12 @@ unsafe impl UniqueOwner for NlLocked {}
 /// nl_table[].hash: read under RCU)
 struct NlTable {
     hash: spin::Once<Box<[RcuHList<NlNode, NlLocked>]>>,
-    lock: Mutex<NlLocked>,
+    lock: Spinlock<NlLocked>,
 }
 
 static NL_TABLE: NlTable = NlTable {
     hash: spin::Once::new(),
-    lock: Mutex::new(NlLocked(())),
+    lock: Spinlock::new(NlLocked(())),
 };
 
 /// Size the port id table from memory (Linux grows its rhashtable;

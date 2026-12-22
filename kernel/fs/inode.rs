@@ -9,7 +9,7 @@ use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 
 use crate::sync::rcu::RcuHead;
-use crate::sync::spin::{Mutex, MutexGuard, RwLock};
+use crate::sync::{SpinRwLock, Spinlock, SpinlockGuard};
 use crate::util::kalloc::try_box_uninit;
 use crate::util::list;
 use ::core::sync::atomic::{AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering};
@@ -799,7 +799,7 @@ unsafe fn iput(p: NonNull<Inode>) {
 ///
 /// # Safety
 /// `p`'s count reached zero under `l`, its `i_lock`; called once.
-unsafe fn iput_final(p: NonNull<Inode>, l: MutexGuard<'_, ILocked>) {
+unsafe fn iput_final(p: NonNull<Inode>, l: SpinlockGuard<'_, ILocked>) {
     // SAFETY: live until `evict` queues its free
     let i = unsafe { p.as_ref() };
     let drop = i.get_nlink() == 0 || !i.i_hash_node.is_linked();
@@ -1046,11 +1046,11 @@ pub struct Inode {
     i_dio_count: AtomicU32,
 
     /// Filesystem-specific private data
-    pub private: ManuallyDrop<RwLock<Option<Arc<dyn InodeData>>>>,
+    pub private: ManuallyDrop<SpinRwLock<Option<Arc<dyn InodeData>>>>,
 
     /// A FIFO's pipe while it is open, and how many files have it open
     /// (Linux inode->i_pipe and pipe->files)
-    pub i_pipe: ManuallyDrop<Mutex<PipeSlot>>,
+    pub i_pipe: ManuallyDrop<Spinlock<PipeSlot>>,
 
     /// The file's page cache (Linux i_data), reached through
     /// [`Inode::i_mapping`]
@@ -1107,7 +1107,7 @@ pub struct Inode {
     i_private_rcu: ManuallyDrop<spin::Once<Arc<dyn InodeData>>>,
     /// Linux i_lock: a spin lock over its dentries and the `i_state`
     /// writes, taken before any d_lock (`fs::dentry`)
-    pub(super) i_lock: Mutex<ILocked>,
+    pub(super) i_lock: Spinlock<ILocked>,
 }
 
 /// What `Inode.i_lock` guards
@@ -1129,14 +1129,14 @@ crate::adapter!(pub SbInodeA, Inode, i_sb_list);
 /// before ->evict_inode (Linux), which runs while its superblock is (the
 /// inode's reference keeps the memory, its shutdown evicts every inode
 /// before it ends).
-pub type SbInodes = Mutex<InodeList<SbInodeA>>;
+pub type SbInodes = Spinlock<InodeList<SbInodeA>>;
 
 /// A superblock's empty `s_inodes`
 #[track_caller]
 pub fn sb_inodes() -> SbInodes {
     // SAFETY: an inode's eviction unlinks it under this lock
     // (`sb_list_del`) before its memory goes
-    Mutex::new(unsafe { InodeList::new() })
+    Spinlock::new(unsafe { InodeList::new() })
 }
 
 /// List a new inode on its superblock (Linux inode_sb_list_add)
@@ -1398,8 +1398,8 @@ impl Inode {
             i_op: i.i_op,
             i_rwsem: RwSem::new(()),
             i_dio_count: AtomicU32::new(0),
-            private: ManuallyDrop::new(RwLock::new(None)),
-            i_pipe: ManuallyDrop::new(Mutex::new(None)),
+            private: ManuallyDrop::new(SpinRwLock::new(None)),
+            i_pipe: ManuallyDrop::new(Spinlock::new(None)),
             i_data: ManuallyDrop::new(crate::mm::filemap::AddressSpace::new()),
             fsnotify: ManuallyDrop::new(crate::io::inotify::Marks::default()),
             dirtied_when: AtomicU64::new(0),
@@ -1414,7 +1414,7 @@ impl Inode {
             i_sb_list: list::Link::new(),
             i_link: ManuallyDrop::new(spin::Once::new()),
             i_private_rcu: ManuallyDrop::new(spin::Once::new()),
-            i_lock: Mutex::new(ILocked {
+            i_lock: Spinlock::new(ILocked {
                 i_dentry: list::List::new(),
             }),
         }

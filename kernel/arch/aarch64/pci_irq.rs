@@ -18,7 +18,7 @@
 
 use alloc::vec::Vec;
 
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 
 use super::gic::{self, IrqSpec};
 use crate::dt::DeviceTree;
@@ -32,7 +32,7 @@ struct IntxMap {
 }
 
 /// Filled at boot from the DTB (process context only)
-static INTX_MAP: Mutex<Option<IntxMap>> = Mutex::new(None);
+static INTX_MAP: Spinlock<Option<IntxMap>> = Spinlock::new(None);
 
 fn be32(data: &[u8], cell: usize) -> Option<u32> {
     crate::util::bytes::be32(data, cell.checked_mul(4)?)

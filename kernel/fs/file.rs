@@ -8,7 +8,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use ::core::mem::ManuallyDrop;
 use ::core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
@@ -557,7 +557,7 @@ pub struct File {
     f_pos_lock: sync::Mutex<()>,
 
     /// Open flags (protected by f_lock, like Linux)
-    f_lock: Mutex<u32>,
+    f_lock: Spinlock<u32>,
 
     /// The flags' I/O part (Linux f_iocb_flags, `RwFlags::from_file`):
     /// written under `f_lock` with the flags, read lock-free by each
@@ -598,7 +598,7 @@ pub struct File {
     /// The epoll items watching this file (Linux f_ep), linked through
     /// their `fllink` (no allocation), removed at its last close (spin
     /// leaf)
-    pub f_ep: Mutex<crate::util::list::ArcList<crate::io::epoll::FlAdapter>>,
+    pub f_ep: Spinlock<crate::util::list::ArcList<crate::io::epoll::FlAdapter>>,
 
     /// The writeback errors of its mapping and filesystem it has seen
     /// (Linux f_wb_err, f_sb_err): sampled at open, advanced by fsync
@@ -664,8 +664,8 @@ impl File {
             mnt,
             pos: AtomicU64::new(0),
             f_pos_lock: sync::Mutex::new(()),
-            f_ep: Mutex::new(crate::util::list::ArcList::new()),
-            f_lock: Mutex::new(flags),
+            f_ep: Spinlock::new(crate::util::list::ArcList::new()),
+            f_lock: Spinlock::new(flags),
             f_iocb: AtomicU32::new(RwFlags::from_file(flags).bits()),
             can_odirect: false,
             f_op,
@@ -890,7 +890,7 @@ impl File {
     /// `io::fasync::fasync_helper`, which sets or clears O_ASYNC with the
     /// list change under it, so the flag means "on a fasync list" (Linux
     /// fasync_insert_entry / fasync_remove_entry)
-    pub(crate) fn f_lock(&self) -> crate::sync::spin::MutexGuard<'_, u32> {
+    pub(crate) fn f_lock(&self) -> crate::sync::SpinlockGuard<'_, u32> {
         self.f_lock.lock()
     }
 
@@ -1023,7 +1023,7 @@ impl File {
 fn advance(
     seq: &crate::util::errseq::ErrSeq,
     since: &AtomicU32,
-    lock: &Mutex<u32>,
+    lock: &Spinlock<u32>,
 ) -> Result<(), KernelError> {
     if seq.check(since.load(Ordering::Relaxed)).is_none() {
         return Ok(());
@@ -1091,8 +1091,8 @@ impl File {
                 mnt,
                 pos: AtomicU64::new(0),
                 f_pos_lock: sync::Mutex::new(()),
-                f_ep: Mutex::new(crate::util::list::ArcList::new()),
-                f_lock: Mutex::new(flags),
+                f_ep: Spinlock::new(crate::util::list::ArcList::new()),
+                f_lock: Spinlock::new(flags),
                 f_iocb: AtomicU32::new(RwFlags::from_file(flags).bits()),
                 can_odirect: false,
                 f_op,

@@ -21,7 +21,7 @@ use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use crate::sync::IrqSpinlock;
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 use crate::task::workqueue::{Work, Workqueue};
 use spin::Lazy;
 
@@ -36,7 +36,7 @@ use crate::util::rculist::RcuList;
 ///
 /// Tables are reached only through the lookup/insert methods below, which
 /// return owned values or `Arc` handles and never let a lock guard escape,
-/// so the backing synchronization (today `RwLock`/`Mutex`, thread context
+/// so the backing synchronization (today `SpinRwLock`/`Mutex`, thread context
 /// only, leaf locks) can later become RCU without touching callers. Lock
 /// order: a socket lock may be held while calling these; none of them is
 /// held while taking a socket lock.
@@ -162,7 +162,7 @@ pub struct NetNamespace {
     pub tcp_net: Arc<crate::net::tcp::netns::TcpNet>,
 
     /// Loopback device for this namespace
-    loopback: RwLock<Option<Arc<NetDevice>>>,
+    loopback: SpinRwLock<Option<Arc<NetDevice>>>,
 
     /// Active references (Linux net->ns.count: [`NetRef`]s, held by
     /// tasks' nsproxies and user sockets); the `Arc` count is the
@@ -327,7 +327,7 @@ impl NetNamespace {
             ip_id_key,
             mib,
             tcp_net,
-            loopback: RwLock::new(None),
+            loopback: SpinRwLock::new(None),
             active: AtomicUsize::new(0),
             cleanup_next: AtomicPtr::new(null_mut()),
         })

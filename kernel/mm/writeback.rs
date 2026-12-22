@@ -22,7 +22,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::block::blkdev::DevId;
 use crate::fs::inode::InodeList;
 use crate::fs::pageio::fs_writeback::IoListA;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::task::workqueue::{DelayedWork, Workqueue, wq_flags};
 
 /// The periodic writeback's interval in scheduler ticks
@@ -50,7 +50,7 @@ pub fn default_bdi_init() {
 pub struct BdiWriteback {
     /// Linux wb->list_lock and the inode lists it guards
     /// (`fs_writeback`): a spin leaf, thread context
-    pub(crate) list_lock: Mutex<WbLists>,
+    pub(crate) list_lock: Spinlock<WbLists>,
     /// One writeback pass over the lists at a time (sleeping, held
     /// across the pass's I/O; Linux runs them one at a time from the
     /// wb's work list)
@@ -88,7 +88,7 @@ impl BdiWriteback {
         Self {
             // SAFETY: an inode's eviction takes it off any list under
             // `list_lock` (`fs_writeback::inode_io_list_del`)
-            list_lock: Mutex::new(unsafe {
+            list_lock: Spinlock::new(unsafe {
                 WbLists {
                     b_dirty: InodeList::new(),
                     b_io: InodeList::new(),

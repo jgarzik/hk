@@ -29,7 +29,7 @@ use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg, SendMsg};
 use crate::net::skb::SkBuff;
 use crate::net::sock::Sock;
 use crate::net::socket::{AF_INET6, OptIn, OptOut, ProtoOps, SIOCINQ, SOCK_RAW};
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc_cyclic;
 
@@ -46,7 +46,7 @@ pub struct Raw6DiagRow {
     pub ino: u64,
 }
 
-static RAW6_TABLE: Mutex<Vec<Weak<Raw6Sock>>> = Mutex::new(Vec::new());
+static RAW6_TABLE: Spinlock<Vec<Weak<Raw6Sock>>> = Spinlock::new(Vec::new());
 
 fn raw6_register(s: &Arc<Raw6Sock>) {
     let mut t = RAW6_TABLE.lock();
@@ -111,8 +111,8 @@ pub struct Raw6Sock {
     pub sk: Sock,
     pub inet6: Inet6,
     proto: u8,
-    state: Mutex<Raw6State>,
-    rxq: Mutex<VecDeque<Raw6Pkt>>,
+    state: Spinlock<Raw6State>,
+    rxq: Spinlock<VecDeque<Raw6Pkt>>,
     rxq_bytes: AtomicUsize,
     inuse_counted: AtomicBool,
 }
@@ -137,7 +137,7 @@ pub fn create(protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelError> {
         sk,
         inet6,
         proto: protocol as u8,
-        state: Mutex::new(Raw6State {
+        state: Spinlock::new(Raw6State {
             laddr: Ipv6Addr::UNSPECIFIED,
             lscope: 0,
             raddr: Ipv6Addr::UNSPECIFIED,
@@ -146,7 +146,7 @@ pub fn create(protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelError> {
             connected: false,
             icmp6_filter: [0; 8],
         }),
-        rxq: Mutex::new(VecDeque::new()),
+        rxq: Spinlock::new(VecDeque::new()),
         rxq_bytes: AtomicUsize::new(0),
         inuse_counted: AtomicBool::new(true),
     })?;

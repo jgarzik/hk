@@ -62,7 +62,7 @@ pub struct HkSleepMutex {
     _opaque: [u8; 0],
 }
 
-/// Opaque handle to a kernel `sync::spin::Mutex<()>` (tracked by lockdep).
+/// Opaque handle to a kernel `sync::Spinlock<()>` (tracked by lockdep).
 #[repr(C)]
 pub struct HkSpinLock {
     _opaque: [u8; 0],

@@ -50,7 +50,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 
 use super::TcpSock;
 use super::output::Tuple;
@@ -136,7 +136,7 @@ struct BindBucket {
     port: u16,
     /// Linux tb->owners (sockets) and the TIME_WAIT entries that took
     /// their place; a leaf under the chain lock
-    owners: Mutex<Owners>,
+    owners: Spinlock<Owners>,
 }
 
 #[derive(Default)]
@@ -174,7 +174,7 @@ struct Hashinfo {
     /// bucket
     ehash: Box<[NullsHead<EhLink>]>,
     lhash: Box<[NullsHead<SkLhash>]>,
-    bhash: Box<[Mutex<ArcList<BucketLink>>]>,
+    bhash: Box<[Spinlock<ArcList<BucketLink>>]>,
 }
 
 static HASHINFO: spin::Once<Hashinfo> = spin::Once::new();
@@ -190,7 +190,7 @@ pub fn init() {
         .next_power_of_two()
         .clamp(1 << 10, 1 << 20);
     let mut bhash = alloc::vec::Vec::new();
-    bhash.resize_with(n, || Mutex::new(ArcList::new()));
+    bhash.resize_with(n, || Spinlock::new(ArcList::new()));
     super::mem::set_max_orphans(n);
     super::netns::set_max_tw_default(n);
     HASHINFO.call_once(|| Hashinfo {
@@ -297,7 +297,7 @@ pub struct TcpTables {
     _id: u8,
     /// The namespace's Fast Open keys (Linux net->ipv4.tcp_fastopen_ctx,
     /// replaced whole: tcp_fastopen_reset_cipher); leaf
-    fastopen_ctx: Mutex<Option<super::fastopen::Ctx>>,
+    fastopen_ctx: Spinlock<Option<super::fastopen::Ctx>>,
     /// Active Fast Open paused (Linux tfo_active_disable_stamp, ms, and
     /// tfo_active_disable_times)
     pub tfo_disable_stamp: core::sync::atomic::AtomicU64,
@@ -377,7 +377,7 @@ impl TcpTables {
         &h.lhash[(porthash(self.id(), port) as usize) & (LHASH - 1)]
     }
 
-    fn bchain(&self, port: u16) -> &'static Mutex<ArcList<BucketLink>> {
+    fn bchain(&self, port: u16) -> &'static Spinlock<ArcList<BucketLink>> {
         let h = hi();
         &h.bhash[(porthash(self.id(), port) as usize) & (h.bhash.len() - 1)]
     }
@@ -413,7 +413,7 @@ impl TcpTables {
                 link: Link::new(),
                 net: id,
                 port,
-                owners: Mutex::new(Owners::default()),
+                owners: Spinlock::new(Owners::default()),
             },
             Gfp::ATOMIC,
         )

@@ -374,7 +374,7 @@ pub struct SigHand {
     /// table, one per signal at [`Signal::idx`] (Linux action[sig - 1]),
     /// built in the heap: the array moved through fork's stack frames
     /// used ~9 KB of the 16 KB kernel stack
-    siglock: crate::sync::spin::Mutex<Box<[SigAction]>>,
+    siglock: crate::sync::Spinlock<Box<[SigAction]>>,
     /// References dropped a grace period late: a table a task stops
     /// naming may still be read under RCU (Linux frees it
     /// SLAB_TYPESAFE_BY_RCU)
@@ -389,8 +389,8 @@ crate::instance_lock!(SigHand, siglock, Box<[SigAction]>);
 pub type SigGuard<'a> = crate::sync::InstanceGuard<'a, SigHand>;
 
 /// A table's siglock over its actions, one lockdep class for every table
-fn new_siglock(actions: Box<[SigAction]>) -> crate::sync::spin::Mutex<Box<[SigAction]>> {
-    crate::sync::spin::Mutex::new(actions)
+fn new_siglock(actions: Box<[SigAction]>) -> crate::sync::Spinlock<Box<[SigAction]>> {
+    crate::sync::Spinlock::new(actions)
 }
 
 /// `sig`'s action in the table whose siglock `g` holds (Linux

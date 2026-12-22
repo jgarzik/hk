@@ -28,7 +28,7 @@
 //! gone (Linux io_wq_exit_start, io_wq_put_and_exit); SIGKILL (a group
 //! exit, exec's de_thread) ends them too.
 //!
-//! Locking: `Acct.q` and `IoWq.workers` are spin Mutex leaves, thread
+//! Locking: `Acct.q` and `IoWq.workers` are spin Spinlock leaves, thread
 //! context (no work is queued from an interrupt handler: completions go
 //! through the task context first); workers are started and woken after
 //! they are released. Work comes boxed (`Work::new`) and a worker's node
@@ -41,7 +41,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::opreq::{OpReq, run_chain};
 use super::rw::Req;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::percpu::current;
 use crate::task::task_work::{TaskWork, WorkHead, task_work_run};
@@ -108,7 +108,7 @@ impl Work {
 
 /// One pool (Linux io_wq_acct)
 struct Acct {
-    q: Mutex<AcctQ>,
+    q: Spinlock<AcctQ>,
     /// Its workers wait here for work
     wait: WaitQueue,
 }
@@ -124,7 +124,7 @@ struct AcctQ {
 impl Acct {
     const fn new() -> Self {
         Self {
-            q: Mutex::new(AcctQ {
+            q: Spinlock::new(AcctQ {
                 list: BoxList::new(),
                 workers: 0,
                 idle: 0,
@@ -148,7 +148,7 @@ pub struct IoWq {
     /// The running workers, to interrupt them at `cancel` (Linux
     /// wq->all_list through io_worker.all_list): each links itself, its
     /// node allocated when it was started
-    workers: Mutex<ArcList<WorkerLink>>,
+    workers: Spinlock<ArcList<WorkerLink>>,
     /// Woken when a worker exits
     gone: WaitQueue,
     /// Queued on the owner to start workers asked for elsewhere
@@ -196,7 +196,7 @@ impl IoWq {
             owner,
             me: spin::Once::new(),
             exiting: AtomicBool::new(false),
-            workers: Mutex::new(ArcList::new()),
+            workers: Spinlock::new(ArcList::new()),
             gone: WaitQueue::new(),
             spawn: spawn.clone(),
             retry,

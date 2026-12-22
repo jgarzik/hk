@@ -13,7 +13,7 @@ use crate::net::sock::Sock;
 use crate::net::socket::{
     AF_INET, AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
 };
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 
 pub const SOL_IPV6: i32 = 41;
@@ -272,7 +272,7 @@ pub struct Inet6 {
     pmtudisc: AtomicU8,
     checksum_off: AtomicI32,
     /// Multicast groups joined by this socket (`(group, ifindex)`), released on drop.
-    mc_groups: Mutex<Vec<(Ipv6Addr, u32)>>,
+    mc_groups: Spinlock<Vec<(Ipv6Addr, u32)>>,
 }
 
 impl Inet6 {
@@ -289,7 +289,7 @@ impl Inet6 {
             tclass: AtomicI32::new(-1),
             pmtudisc: AtomicU8::new(1), // IPV6_PMTUDISC_WANT
             checksum_off: AtomicI32::new(-1),
-            mc_groups: Mutex::new(Vec::new()),
+            mc_groups: Spinlock::new(Vec::new()),
         }
     }
 

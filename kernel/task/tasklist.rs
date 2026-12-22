@@ -5,7 +5,7 @@
 
 use super::percpu::INIT_TASK;
 use crate::ns::Namespace;
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 use crate::task::{Cred, Pid, Task, TaskInner, Tid};
 use ::core::sync::atomic::Ordering;
 use alloc::sync::Arc;
@@ -835,10 +835,10 @@ impl GlobalTaskTable {
     }
 }
 
-/// Every task (Linux tasklist_lock and the task list): spin RwLock,
+/// Every task (Linux tasklist_lock and the task list): spin SpinRwLock,
 /// thread context only (Linux write_lock_irq: hk never takes it in an
 /// interrupt handler, so interrupts stay on)
-pub static TASKLIST: RwLock<GlobalTaskTable> = RwLock::new(GlobalTaskTable::new());
+pub static TASKLIST: SpinRwLock<GlobalTaskTable> = SpinRwLock::new(GlobalTaskTable::new());
 
 /// A reference to task `tid` (a root number), found under RCU
 pub fn find_task(tid: Tid) -> Option<TaskRef> {

@@ -16,7 +16,7 @@ use core::sync::atomic::{
     AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::sync::{RwSem, RwSemReadGuard, RwSemWriteGuard};
 use crate::util::error::{KernelError, KernelResult};
 
@@ -963,7 +963,7 @@ pub struct Mm {
     /// mm->mmap_lock, a sleeping rw_semaphore)
     map: RwSem<MmStruct>,
     /// Page-table structure changes (Linux mm->page_table_lock, `ptl`)
-    page_table_lock: Mutex<()>,
+    page_table_lock: Spinlock<()>,
     /// Dumpability (Linux mm->flags MMF_DUMPABLE: `task::dumpable`),
     /// shared by every task of the address space
     dumpable: AtomicU8,
@@ -1002,11 +1002,11 @@ crate::owned_adapter!(pub MmlistLink, Mm, mmlist, mmlist_owner);
 /// lock), unlinked by its last user after exit_mmap; swapoff walks it.
 /// A spin leaf, thread context; nothing allocates under it, and no
 /// user reference is dropped under it.
-static MMLIST: spin::Once<Mutex<crate::util::list::OwnedList<MmlistLink>>> = spin::Once::new();
+static MMLIST: spin::Once<Spinlock<crate::util::list::OwnedList<MmlistLink>>> = spin::Once::new();
 
 /// The list of address spaces with swap entries (`MMLIST`)
-pub fn mmlist() -> &'static Mutex<crate::util::list::OwnedList<MmlistLink>> {
-    MMLIST.call_once(|| Mutex::new(crate::util::list::OwnedList::new()))
+pub fn mmlist() -> &'static Spinlock<crate::util::list::OwnedList<MmlistLink>> {
+    MMLIST.call_once(|| Spinlock::new(crate::util::list::OwnedList::new()))
 }
 
 /// `mm` may hold swap entries from now on: put it on `MMLIST` unless
@@ -1081,7 +1081,7 @@ impl Mm {
     }
 
     /// The page_table_lock (taken through `ptl::pt_lock`)
-    pub(crate) fn page_table_lock(&self) -> &Mutex<()> {
+    pub(crate) fn page_table_lock(&self) -> &Spinlock<()> {
         &self.page_table_lock
     }
 
@@ -1182,7 +1182,7 @@ impl MmRef {
                 users: AtomicUsize::new(1),
                 pgd,
                 map: RwSem::new(map),
-                page_table_lock: Mutex::new(()),
+                page_table_lock: Spinlock::new(()),
                 dumpable: AtomicU8::new(crate::task::dumpable::SUID_DUMP_USER),
                 ctx: tlb::MmContext::new(),
                 membarrier: AtomicU32::new(0),

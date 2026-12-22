@@ -34,7 +34,7 @@
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::arch::paging::{VMALLOC_AREA, VMALLOC_AREA_SIZE};
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 
 const PAGE_SIZE: u64 = 4096;
 /// Pages in the area
@@ -239,7 +239,7 @@ impl VmArea {
     }
 }
 
-static AREA: Mutex<Map<WORDS>> = Mutex::new(Map::new());
+static AREA: Spinlock<Map<WORDS>> = Spinlock::new(Map::new());
 
 /// One purge at a time: a second one must not clean, from an older
 /// snapshot, pages freed again after the first flush

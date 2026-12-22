@@ -9,10 +9,10 @@
 //! gone. Its swap cache (`SwapInfo.cache`) holds those pages by slot.
 //!
 //! Locking (Linux si->lock, swap_lock, swapon_mutex): `SwapInfo.map`
-//! (`spin::Mutex`, thread context only) guards the counts and the
+//! (`Spinlock`, thread context only) guards the counts and the
 //! allocation hint; it is a leaf taken under the PTE lock (fork, zap,
 //! swap-in), never with the swap cache's lock held. `SWAP_INFO` (a
-//! spin `RwLock`, read mostly; Linux swap_lock and swap_info[]) holds
+//! spin `SpinRwLock`, read mostly; Linux swap_lock and swap_info[]) holds
 //! the devices and the types in use: swapon reserves a type under it
 //! first (alloc_swap_info), sets the area up under its file's i_rwsem
 //! and publishes it under it (enable_swap_info); swapoff takes
@@ -37,7 +37,7 @@ use alloc::vec::Vec;
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use crate::sync::spin::{Mutex, RwLock};
+use crate::sync::{SpinRwLock, Spinlock};
 
 use super::swap_entry::{MAX_SWAPFILES, SwapEntry};
 use crate::block::BlockDevice;
@@ -177,7 +177,7 @@ impl SwapTable {
 const _: () = assert!(MAX_SWAPFILES <= u32::BITS as usize);
 
 /// The swap types and their devices (Linux swap_lock, swap_info[])
-pub static SWAP_INFO: RwLock<SwapTable> = RwLock::new(SwapTable {
+pub static SWAP_INFO: SpinRwLock<SwapTable> = SpinRwLock::new(SwapTable {
     dev: [const { None }; MAX_SWAPFILES],
     used: 0,
     avail: [0; MAX_SWAPFILES],
@@ -364,7 +364,7 @@ pub struct SwapInfo {
     /// One past the last usable slot (slot 0 is the header)
     pub max: u64,
     /// Slot counts (Linux si->lock + swap_map)
-    map: Mutex<SwapMap>,
+    map: Spinlock<SwapMap>,
     /// Slots in use (counted or cached)
     pub inuse: AtomicU64,
     /// The swap cache: page frame by slot (Linux swapper_spaces
@@ -442,7 +442,7 @@ impl SwapInfo {
             priority,
             swap_type,
             max,
-            map: Mutex::new(map),
+            map: Spinlock::new(map),
             inuse: AtomicU64::new(0),
             cache: IrqSpinlock::new(XArray::new()),
             cached: AtomicU64::new(0),

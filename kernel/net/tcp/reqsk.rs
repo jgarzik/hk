@@ -27,7 +27,7 @@ use crate::net::ipv4::{IpParams, TxOpt};
 use crate::net::mib::*;
 use crate::net::netlink::sock_diag::InetDiagEntry;
 use crate::net::skb::SkBuff;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::time::timer::ArcTimer;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc_gfp;
@@ -40,7 +40,7 @@ pub struct ReqSock {
     r: Request,
     /// The SYN's IP options, echoed (Linux ireq_opt)
     opt: Option<IpOptions>,
-    st: Mutex<State>,
+    st: Spinlock<State>,
     timer: ArcTimer<ReqSock>,
 }
 
@@ -400,7 +400,7 @@ impl TcpSock {
                 tuple: t,
                 r,
                 opt,
-                st: Mutex::new(State::default()),
+                st: Spinlock::new(State::default()),
                 timer: ArcTimer::new(ReqSock::on_timer),
             },
             Gfp::ATOMIC,

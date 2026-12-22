@@ -14,7 +14,7 @@ type Arch = crate::arch::CurrentArch;
 type Arch = Host;
 
 #[cfg(test)]
-pub(super) struct Host;
+pub struct Host;
 
 #[cfg(test)]
 impl IrqFlagsOps for Host {

@@ -5,7 +5,7 @@
 //!
 //! ## Locking Model
 //!
-//! Following Linux's `d_lock` pattern, each dentry has a single RwLock (`d_lock`)
+//! Following Linux's `d_lock` pattern, each dentry has a single SpinRwLock (`d_lock`)
 //! that protects all mutable state. This simplifies lock ordering and matches
 //! the proven Linux design.
 //!
@@ -24,7 +24,7 @@ use core::sync::atomic::{
     AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed, fence,
 };
 
-use crate::sync::spin::{Mutex as SpinMutex, RwLock};
+use crate::sync::{SpinRwLock, Spinlock};
 use crate::util::hlist_bl::BlHead;
 use crate::util::list::{Link, List, OwnedList, Owner};
 
@@ -109,7 +109,7 @@ struct DentryLru {
 // pointers to `Sync` `Dentry` items unlinked before they are freed.
 unsafe impl Send for DentryLru {}
 
-static DENTRY_LRU: SpinMutex<DentryLru> = SpinMutex::new(DentryLru { list: List::new() });
+static DENTRY_LRU: Spinlock<DentryLru> = Spinlock::new(DentryLru { list: List::new() });
 
 /// An inode's dentries (Linux i_dentry) are in what its `i_lock` guards
 type Aliases = super::inode::ILocked;
@@ -601,7 +601,7 @@ pub struct Dentry {
     d_name: DNameSlot,
 
     /// Single lock protecting all mutable state (like Linux d_lock)
-    d_lock: RwLock<DentryInner>,
+    d_lock: SpinRwLock<DentryInner>,
 }
 
 impl Drop for Dentry {
@@ -657,7 +657,7 @@ impl Dentry {
             d_lru: Link::new(),
             d_lru_flags: AtomicU8::new(0),
             d_name: DNameSlot::new(name),
-            d_lock: RwLock::new(DentryInner {
+            d_lock: SpinRwLock::new(DentryInner {
                 children: OwnedList::new(),
             }),
         }
@@ -2223,14 +2223,14 @@ pub fn d_exchange(a: &DentryRef, b: &DentryRef) {
 /// A more sophisticated implementation would use an LRU cache with hash table.
 pub struct DentryCache {
     /// Root dentry of the namespace (pinned for liveness via `set_root`)
-    _root: RwLock<Option<DentryRef>>,
+    _root: SpinRwLock<Option<DentryRef>>,
 }
 
 impl DentryCache {
     /// Create a new empty dentry cache
     pub const fn new() -> Self {
         Self {
-            _root: RwLock::new(None),
+            _root: SpinRwLock::new(None),
         }
     }
 

@@ -11,7 +11,7 @@
 //!   `IrqDesc.lock`): serializes `IOREGSEL`/`IOWIN` indirect register pairs,
 //!   ISO lookups, and per-GSI trigger/polarity configuration without
 //!   allocating.
-//! - `PRT_TABLE` (`sync::spin::Mutex<Vec<PrtEntry>>`, thread context only,
+//! - `PRT_TABLE` (`sync::Spinlock<Vec<PrtEntry>>`, thread context only,
 //!   leaf): populated once during ACPI parsing and queried during PCI probe
 //!   (`pci_intx_irq`).
 
@@ -22,7 +22,7 @@ use super::acpi::{IoApicInfo, IsoInfo};
 use crate::hw::acpi::prt::{self, PrtEntry};
 use crate::hw::mmio::IoMem;
 use crate::sync::IrqSpinlock;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 
 /// Number of IOAPIC/legacy GSI lines reserved in `X86_64Arch::NR_IRQS`.
 pub const NR_GSI: u32 = 48;
@@ -61,7 +61,7 @@ const MAX_ISOS: usize = 32;
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Parsed ACPI `_PRT` routes (thread context only, leaf).
-static PRT_TABLE: Mutex<Vec<PrtEntry>> = Mutex::new(Vec::new());
+static PRT_TABLE: Spinlock<Vec<PrtEntry>> = Spinlock::new(Vec::new());
 
 /// One mapped I/O APIC controller.
 #[derive(Clone, Copy)]

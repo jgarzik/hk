@@ -26,7 +26,7 @@ use crate::net::ethtool::set::{EthtoolSet, SetOps};
 use crate::net::ethtool::{DUPLEX_FULL, EthtoolChannels, EthtoolInfo, PORT_TP};
 use crate::net::features;
 use crate::net::skb::SkBuff;
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 
@@ -142,13 +142,13 @@ pub fn new_dummy(name: String, mac: [u8; 6]) -> Result<Arc<NetDevice>, KernelErr
 /// `drivers/net/veth.c`).
 pub struct VethOps {
     /// Peer device (weak to prevent reference cycles; cleared on teardown).
-    peer: RwLock<Weak<NetDevice>>,
+    peer: SpinRwLock<Weak<NetDevice>>,
 }
 
 impl VethOps {
     fn new() -> Self {
         Self {
-            peer: RwLock::new(Weak::new()),
+            peer: SpinRwLock::new(Weak::new()),
         }
     }
 

@@ -214,7 +214,7 @@ pub struct Sock {
     pub mode: AtomicU16,
     /// Error queue (IP_RECVERR, MSG_ERRQUEUE; Linux sk_error_queue)
     /// and its memory charge
-    errq: crate::sync::spin::Mutex<ErrQueue>,
+    errq: crate::sync::Spinlock<ErrQueue>,
     /// O_ASYNC files of the socket (Linux socket_wq.fasync_list)
     pub fasync: FasyncList,
     /// The socket file's owner (F_SETOWN; Linux sk->sk_socket->file's
@@ -232,7 +232,7 @@ pub struct Sock {
     /// `sk->sk_filter` + `SOCK_FILTER_LOCKED`). Spin RwLock leaf: readers
     /// clone the `Arc` and drop the guard before executing the filter;
     /// writers drop the replaced `Arc` after unlock.
-    pub filter: crate::sync::spin::RwLock<FilterSlot>,
+    pub filter: crate::sync::SpinRwLock<FilterSlot>,
     /// Optional dual-stack parent socket to forward wakeups to (set once on
     /// internal IPv4 shadow sockets created by AF_INET6 dual-stack sockets).
     wake_peer: spin::Once<Weak<dyn crate::net::socket::ProtoOps>>,
@@ -329,13 +329,13 @@ impl Sock {
             drops: AtomicU32::new(0),
             ino: AtomicU64::new(0),
             mode: AtomicU16::new(super::socket::SOCK_MODE),
-            errq: crate::sync::spin::Mutex::new(ErrQueue::new()),
+            errq: crate::sync::Spinlock::new(ErrQueue::new()),
             fasync: FasyncList::new(),
             fown: spin::Once::new(),
             wq_flags: AtomicU32::new(0),
             inuse: AtomicU8::new(INUSE_NOT_YET),
             peek_off: AtomicI32::new(-1),
-            filter: crate::sync::spin::RwLock::new(FilterSlot {
+            filter: crate::sync::SpinRwLock::new(FilterSlot {
                 prog: None,
                 locked: false,
             }),

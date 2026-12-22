@@ -9,7 +9,7 @@
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 
-use crate::sync::spin::{Mutex, MutexGuard};
+use crate::sync::{Spinlock, SpinlockGuard};
 
 /// A sequence counter whose writers hold a lock of their own (Linux
 /// seqcount_t)
@@ -103,7 +103,7 @@ impl Drop for SeqCountGuard<'_> {
 /// and locking readers own `T` (a [`super::UniqueOwner`] for data kept
 /// elsewhere, as the mount tree's links under mount_lock)
 pub struct SeqLock<T = ()> {
-    lock: Mutex<T>,
+    lock: Spinlock<T>,
     seq: SeqCount,
 }
 
@@ -111,7 +111,7 @@ pub struct SeqLock<T = ()> {
 /// drop in order, so the count goes even before the lock is released
 pub struct SeqWriteGuard<'a, T = ()> {
     _c: SeqCountGuard<'a>,
-    g: MutexGuard<'a, T>,
+    g: SpinlockGuard<'a, T>,
 }
 
 impl<T> core::ops::Deref for SeqWriteGuard<'_, T> {
@@ -131,7 +131,7 @@ impl<T> SeqLock<T> {
     #[track_caller]
     pub const fn new(v: T) -> Self {
         Self {
-            lock: Mutex::new(v),
+            lock: Spinlock::new(v),
             seq: SeqCount::new(),
         }
     }
@@ -154,7 +154,7 @@ impl<T> SeqLock<T> {
 
     /// A locking read: no writer, nor another locking reader, while
     /// held; the sequence does not move (Linux read_seqlock_excl)
-    pub fn read_excl(&self) -> MutexGuard<'_, T> {
+    pub fn read_excl(&self) -> SpinlockGuard<'_, T> {
         self.lock.lock()
     }
 

@@ -111,7 +111,7 @@ fn preempt_enable() {}
 #[must_use]
 pub struct PtLock<'m> {
     pgd: u64,
-    _g: crate::sync::spin::MutexGuard<'m, ()>,
+    _g: crate::sync::SpinlockGuard<'m, ()>,
 }
 
 impl PtLock<'_> {

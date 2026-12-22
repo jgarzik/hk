@@ -131,7 +131,7 @@ pub struct InIfaddr {
     flags: AtomicU32,
     /// Label, prefix-route priority, originating protocol, and lifetime
     /// timestamps (all read/written coherently under leaf spin `RwLock`).
-    meta: crate::sync::spin::RwLock<IfaMeta>,
+    meta: crate::sync::SpinRwLock<IfaMeta>,
     /// The device it is on (Linux ifa_dev), set when inserted
     dev: Weak<NetDevice>,
     /// Its device's namespace (`NetNamespace::id`), the hash key's half
@@ -159,7 +159,7 @@ impl InIfaddr {
             broadcast: Ipv4Addr(0),
             scope: RT_SCOPE_UNIVERSE,
             flags: AtomicU32::new(IFA_F_PERMANENT),
-            meta: crate::sync::spin::RwLock::new(IfaMeta {
+            meta: crate::sync::SpinRwLock::new(IfaMeta {
                 label: IfaLabel::new(label),
                 rt_priority: 0,
                 proto: 0,
@@ -385,7 +385,7 @@ pub struct InDevice {
     /// The registration of its net/ipv4/{conf,neigh}/<name> directories
     /// (Linux cnf.sysctl, arp_parms->sysctl_table): set and taken
     /// under RTNL, read by /proc lookups (spin leaf)
-    sysctl: crate::sync::spin::Mutex<Option<Arc<crate::net::sysctl::DevSysctl>>>,
+    sysctl: crate::sync::Spinlock<Option<Arc<crate::net::sysctl::DevSysctl>>>,
     /// IPv4 left the device: it is unregistered or its MTU is too small
     /// (Linux dev->ip_ptr NULL). Written under RTNL; a reader may act
     /// on the old value as one of Linux's on the old in_device.
@@ -396,7 +396,7 @@ pub struct InDevice {
     genid: AtomicU32,
 
     /// The device is in the all-hosts group (ip_mc_up); serialized by RTNL
-    all_hosts: crate::sync::spin::Mutex<bool>,
+    all_hosts: crate::sync::Spinlock<bool>,
 }
 
 /// The least MTU IPv4 works on a device with (Linux IPV4_MIN_MTU,
@@ -409,10 +409,10 @@ impl Default for InDevice {
             ifa_list: RcuList::new(),
             cnf: crate::net::inet::devconf::DevConf::dflt(),
             arp_parms: crate::net::neigh::NeighParms::arp_default(),
-            sysctl: crate::sync::spin::Mutex::new(None),
+            sysctl: crate::sync::Spinlock::new(None),
             off: AtomicBool::new(false),
             genid: AtomicU32::new(0),
-            all_hosts: crate::sync::spin::Mutex::new(false),
+            all_hosts: crate::sync::Spinlock::new(false),
         }
     }
 }

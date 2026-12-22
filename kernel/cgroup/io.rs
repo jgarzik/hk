@@ -9,7 +9,7 @@
 //! - `io.max`: Per-device limits ("$MAJ:$MIN rbps=$N wbps=$N riops=$N wiops=$N")
 //! - `io.stat`: Per-device I/O statistics
 
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;
 use crate::util::rbtree::{RbTree, RbTreeNodeReservation};
 use alloc::format;
@@ -60,13 +60,13 @@ impl IoMax {
 pub struct IoState {
     /// The devices with limits, by device (an entry without limits is
     /// removed)
-    devices: Mutex<RbTree<DevId, IoMax>>,
+    devices: Spinlock<RbTree<DevId, IoMax>>,
 }
 
 impl Default for IoState {
     fn default() -> Self {
         Self {
-            devices: Mutex::new(RbTree::new()),
+            devices: Spinlock::new(RbTree::new()),
         }
     }
 }

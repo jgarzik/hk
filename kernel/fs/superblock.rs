@@ -6,8 +6,8 @@
 use alloc::sync::{Arc, Weak};
 
 use crate::sync::rcu::{RcuOnceArc, RcuReadGuard};
-use crate::sync::spin::{Mutex, RwLock};
 use crate::sync::{LockedBy, UniqueOwner};
+use crate::sync::{SpinRwLock, Spinlock};
 use crate::util::list::{Adapter, Link, WeakList};
 use ::core::mem::ManuallyDrop;
 use ::core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -416,7 +416,7 @@ unsafe impl UniqueOwner for SbLists {}
 /// changes, `sget`'s test, and setting SB_DEAD with its wakeup (the
 /// flags' wait queue lock). Walkers drop it per superblock; no
 /// reference to a superblock is dropped under it.
-static SB_LOCK: Mutex<SbLists> = Mutex::new(SbLists {
+static SB_LOCK: Spinlock<SbLists> = Spinlock::new(SbLists {
     supers: WeakList::new(),
 });
 
@@ -1065,7 +1065,7 @@ pub struct SuperBlock {
     s_instances: Link,
 
     /// Root dentry of this filesystem
-    pub root: RwLock<Option<DentryRef>>,
+    pub root: SpinRwLock<Option<DentryRef>>,
 
     /// Superblock operations
     pub s_op: &'static dyn SuperOps,
@@ -1090,7 +1090,7 @@ pub struct SuperBlock {
     /// Its mounts (Linux s_mounts, through `Mount.mnt_instance`), for a
     /// read-only remount to hold their writers: a spin leaf, added to
     /// under MOUNT_LOCK; a mount leaves it in its teardown
-    pub(super) s_mounts: Mutex<WeakList<MntInstanceA>>,
+    pub(super) s_mounts: Spinlock<WeakList<MntInstanceA>>,
 
     /// Inode numbers, handed out in per-CPU batches (Linux shmem's
     /// ino_batch, get_next_ino)
@@ -1136,7 +1136,7 @@ pub struct SuperBlock {
     s_bdev: spin::Once<Arc<BlockDevice>>,
     /// The device held open until its shutdown's kill_sb releases it
     /// (Linux s_bdev_file): a spin leaf, taken to set and to take it
-    s_bdev_file: Mutex<Option<crate::block::blkdev::BdevHandle>>,
+    s_bdev_file: Spinlock<Option<crate::block::blkdev::BdevHandle>>,
 
     /// Its inodes (Linux s_inodes, under its s_inode_list_lock)
     pub(super) s_inodes: super::inode::SbInodes,
@@ -1146,7 +1146,7 @@ pub struct SuperBlock {
     /// count's `var_waitqueue` by the last put
     pub(crate) s_fsnotify_watched: AtomicUsize,
 
-    /// Mutex for cross-directory renames (like Linux s_vfs_rename_mutex)
+    /// Spinlock for cross-directory renames (like Linux s_vfs_rename_mutex)
     ///
     /// Serializes all cross-directory renames on this filesystem to
     /// prevent races during ancestor relationship checks. Same-directory
@@ -1213,14 +1213,14 @@ impl SuperBlock {
             fs_type,
             s_list: Link::new(),
             s_instances: Link::new(),
-            root: RwLock::new(None),
+            root: SpinRwLock::new(None),
             s_op,
             s_flags: AtomicU32::new(flags),
             s_active: AtomicU32::new(1),
             s_d_op: spin::Once::new(),
             s_writers: AtomicU64::new(0),
             s_readonly_remount: AtomicBool::new(false),
-            s_mounts: Mutex::new(WeakList::new()),
+            s_mounts: Spinlock::new(WeakList::new()),
             next_ino: crate::util::id_batch::IdBatch::new(),
             s_dev: AtomicU32::new(0),
             s_maxbytes: AtomicU64::new(MAX_LFS_FILESIZE),
@@ -1228,7 +1228,7 @@ impl SuperBlock {
             s_fs_info: RcuOnceArc::none(),
             s_fsnotify_watched: AtomicUsize::new(0),
             s_bdev: spin::Once::new(),
-            s_bdev_file: Mutex::new(None),
+            s_bdev_file: Spinlock::new(None),
             s_inodes: super::inode::sb_inodes(),
             s_vfs_rename_mutex: sync::Mutex::new(()),
             s_wb_err: crate::util::errseq::ErrSeq::new(),
@@ -1573,7 +1573,7 @@ pub struct FsList {
 unsafe impl UniqueOwner for FsList {}
 
 /// Linux file_systems_lock: a spin rwlock leaf, thread context only
-static FILE_SYSTEMS: RwLock<FsList> = RwLock::new(FsList { head: None });
+static FILE_SYSTEMS: SpinRwLock<FsList> = SpinRwLock::new(FsList { head: None });
 
 /// The registered types, in registration order
 fn types(l: &FsList) -> impl Iterator<Item = &'static FileSystemType> + '_ {

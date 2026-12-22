@@ -46,8 +46,8 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use crate::fs::FileRef;
 use crate::net::skb::SkbOwned;
 use crate::sync::IrqSpinlock;
-use crate::sync::spin::{Mutex, MutexGuard};
 use crate::sync::{LockedBy, SeqLock, UniqueOwner};
+use crate::sync::{Spinlock, SpinlockGuard};
 use crate::task::ucount::{Ucount, UcountsRef};
 use crate::task::workqueue::{SYSTEM_WQ, Work};
 use crate::util::kalloc::try_arc;
@@ -88,12 +88,12 @@ const INDEX_MARK2: usize = 1;
 const INDEX_START: usize = 2;
 
 /// Linux unix_gc_lock
-static UNIX_GC: spin::Once<Mutex<Graph>> = spin::Once::new();
+static UNIX_GC: spin::Once<Spinlock<Graph>> = spin::Once::new();
 
-fn lock() -> MutexGuard<'static, Graph> {
+fn lock() -> SpinlockGuard<'static, Graph> {
     UNIX_GC
         .call_once(|| {
-            Mutex::new(Graph {
+            Spinlock::new(Graph {
                 unvisited: OwnedList::new(),
                 visited: OwnedList::new(),
                 unvisited_index: INDEX_MARK1,

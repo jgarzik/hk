@@ -59,7 +59,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use alloc::sync::{Arc, Weak};
 
 use crate::sync::IrqSpinlock;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::workqueue::{
     DelayedWork, Work, Workqueue, wq_flags::WQ_HIGHPRI, wq_flags::WQ_MEM_RECLAIM,
@@ -249,7 +249,7 @@ const RESOURCE_DELAY: u64 = 3_u64.div_ceil(crate::task::percpu::TICK_MS);
 /// queues while it is queued (the work drops it after the run)
 struct HctxRun {
     work: Arc<IrqSpinlock<Work>>,
-    hold: Arc<Mutex<Option<Arc<BlkMq>>>>,
+    hold: Arc<Spinlock<Option<Arc<BlkMq>>>>,
     /// The run after `RESOURCE_DELAY`, queued from any context: it holds
     /// nothing, and finds the queues gone if they are
     delayed: Arc<IrqSpinlock<DelayedWork>>,
@@ -257,7 +257,7 @@ struct HctxRun {
 
 impl HctxRun {
     fn new(h: usize, me: &Arc<spin::Once<Weak<BlkMq>>>) -> Result<Self, KernelError> {
-        let hold: Arc<Mutex<Option<Arc<BlkMq>>>> = try_arc(Mutex::new(None))?;
+        let hold: Arc<Spinlock<Option<Arc<BlkMq>>>> = try_arc(Spinlock::new(None))?;
         let k = hold.clone();
         let work = try_arc(IrqSpinlock::new(Work::new(move || {
             // Taken under the lock, run and dropped unlocked: it may be

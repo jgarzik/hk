@@ -9,7 +9,7 @@
 //! The architecture claims the legacy ranges at boot (x86
 //! reserve_standard_io_resources).
 //!
-//! Locking: `IOPORT` is a spin RwLock leaf (Linux resource_lock), thread
+//! Locking: `IOPORT` is a spin SpinRwLock leaf (Linux resource_lock), thread
 //! context only; a new range is allocated before it is taken, and the
 //! tree is relinked or copied out under it, nothing allocated or freed
 //! there.
@@ -17,7 +17,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 use crate::util::error::KernelError;
 
 bitflags::bitflags! {
@@ -187,7 +187,7 @@ struct Line {
 impl Resource {}
 
 /// Linux ioport_resource
-static IOPORT: RwLock<Resource> = RwLock::new(Resource::root("PCI IO", 0xffff));
+static IOPORT: SpinRwLock<Resource> = SpinRwLock::new(Resource::root("PCI IO", 0xffff));
 
 /// Claim the I/O ports [start, start + n) for `name` (Linux
 /// request_region); EBUSY if a busy range overlaps them or they lie

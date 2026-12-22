@@ -19,7 +19,7 @@ use crate::fs::File;
 use crate::fs::chardev::{CharDevice, DevId, major, register_chardev};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::arc_nofail;
 
@@ -32,7 +32,7 @@ pub static VC_CLASS: Class = Class::new("vc", None);
 /// Live `/sys/class/vc/{vcsN,vcsuN,vcsaN}` class devices for dynamically
 /// allocated VCs (`N >= 2`, i.e., `vc_idx >= 1`).
 type VcsNodes = [Option<[Arc<Device>; 3]>; MAX_NR_CONSOLES];
-static VCS_DEVICES: Mutex<VcsNodes> = Mutex::new([const { None }; MAX_NR_CONSOLES]);
+static VCS_DEVICES: Spinlock<VcsNodes> = Spinlock::new([const { None }; MAX_NR_CONSOLES]);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VcsKind {

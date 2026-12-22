@@ -23,7 +23,7 @@
 //! - `io`: Block I/O bandwidth limits
 
 use crate::sync::RwSem;
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
@@ -57,7 +57,7 @@ pub use subsys::{CgroupSubsysOps, ControllerType, CssPrivate};
 /// - `children`, `subsys`: sleeping RwSems, written under CGROUP_MUTEX
 ///   (Linux cgroup_mutex; lookups read `children` as kernfs_rwsem's
 ///   readers do); thread context, never under a spin lock
-/// - `tasks`: spin RwLock (Linux css_set_lock), a leaf
+/// - `tasks`: spin SpinRwLock (Linux css_set_lock), a leaf
 pub struct Cgroup {
     /// Name of this cgroup (directory name, empty for root): bytes, any
     /// but '/', NUL and newline (Linux kernfs, cgroup_mkdir)
@@ -85,7 +85,7 @@ pub struct Cgroup {
     /// Tasks currently in this cgroup (pid list for iteration)
     /// Member tasks, linked through `Task.cg_node` (Linux css_set->tasks
     /// under css_set_lock): nothing allocates to join
-    tasks: RwLock<crate::util::list::List<CgTask>>,
+    tasks: SpinRwLock<crate::util::list::List<CgTask>>,
 
     /// Removed (Linux CGRP_DEAD): set under CGROUP_MUTEX by rmdir, read
     /// under it (and lock-free by the file paths, which then fail
@@ -156,7 +156,7 @@ impl Cgroup {
             level,
             ancestors,
             subsys: RwSem::new(BTreeMap::new()),
-            tasks: RwLock::new(crate::util::list::List::new()),
+            tasks: SpinRwLock::new(crate::util::list::List::new()),
             dead: AtomicBool::new(false),
             subtree_control: AtomicU64::new(0),
             frozen: AtomicBool::new(false),

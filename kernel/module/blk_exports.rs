@@ -11,7 +11,7 @@ use crate::fs::inode::Inode;
 use crate::fs::pageio::buffer::{self, BhRef, BufferHead};
 use crate::fs::superblock::SuperBlock;
 use crate::sync::Mutex as SleepMutex;
-use crate::sync::spin::Mutex as SpinMutex;
+use crate::sync::Spinlock;
 
 use super::fs_abi::{HkBdev, HkBh, HkInode, HkSb, HkSleepMutex, HkSpinLock, HkTimespec};
 use super::fs_bridge::with_inode_mmb;
@@ -125,11 +125,11 @@ pub unsafe extern "C" fn hk_sleep_mutex_free(m: *mut HkSleepMutex) {
 }
 export_symbol!(hk_sleep_mutex_free);
 
-/// Allocate a kernel spinlock (`sync::spin::Mutex<()>`, tracked by lockdep).
+/// Allocate a kernel spinlock (`sync::Spinlock<()>`, tracked by lockdep).
 /// `class_key` is a per-site lockdep class key hashed by the calling module.
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_spin_lock_new(class_key: u64) -> *mut HkSpinLock {
-    let m = SpinMutex::new_with_class((), crate::sync::lockdep::Class::from_module(class_key));
+    let m = Spinlock::new_with_class((), crate::sync::lockdep::Class::from_module(class_key));
     match crate::util::kalloc::try_box(m) {
         Ok(b) => Box::into_raw(b).cast::<HkSpinLock>(),
         Err(_) => core::ptr::null_mut(),
@@ -144,7 +144,7 @@ export_symbol!(hk_spin_lock_new);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_spin_lock_acquire(l: *mut HkSpinLock) {
     // SAFETY: caller contract.
-    let lock = unsafe { &*l.cast::<SpinMutex<()>>() };
+    let lock = unsafe { &*l.cast::<Spinlock<()>>() };
     lock.lock_raw();
 }
 export_symbol!(hk_spin_lock_acquire);
@@ -156,7 +156,7 @@ export_symbol!(hk_spin_lock_acquire);
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_spin_lock_release(l: *mut HkSpinLock) {
     // SAFETY: caller contract.
-    let lock = unsafe { &*l.cast::<SpinMutex<()>>() };
+    let lock = unsafe { &*l.cast::<Spinlock<()>>() };
     // SAFETY: matches `lock.lock_raw()` above.
     unsafe { lock.unlock_raw() };
 }
@@ -170,7 +170,7 @@ export_symbol!(hk_spin_lock_release);
 pub unsafe extern "C" fn hk_spin_lock_free(l: *mut HkSpinLock) {
     if !l.is_null() {
         // SAFETY: caller contract.
-        unsafe { drop(Box::from_raw(l.cast::<SpinMutex<()>>())) };
+        unsafe { drop(Box::from_raw(l.cast::<Spinlock<()>>())) };
     }
 }
 export_symbol!(hk_spin_lock_free);

@@ -32,7 +32,7 @@ use crate::mm::page_alloc::Gfp;
 use crate::net::socket::ProtoOps;
 use crate::sync::UniqueOwner;
 use crate::sync::rcu::{HasRcuPuts, RcuLockedArc, RcuPuts, RcuReadGuard};
-use crate::sync::spin::{Mutex, MutexGuard};
+use crate::sync::{Spinlock, SpinlockGuard};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, with_gfp};
 
@@ -47,10 +47,10 @@ pub struct ReuseLocked(());
 unsafe impl UniqueOwner for ReuseLocked {}
 
 /// Linux reuseport_lock
-static REUSEPORT_LOCK: Mutex<ReuseLocked> = Mutex::new(ReuseLocked(()));
+static REUSEPORT_LOCK: Spinlock<ReuseLocked> = Spinlock::new(ReuseLocked(()));
 
 /// Take `REUSEPORT_LOCK` (inside the protocol's table lock)
-pub fn lock() -> MutexGuard<'static, ReuseLocked> {
+pub fn lock() -> SpinlockGuard<'static, ReuseLocked> {
     REUSEPORT_LOCK.lock()
 }
 

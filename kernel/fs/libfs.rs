@@ -27,7 +27,7 @@ use crate::fs::inode::{FileType, Inode, InodeRef};
 use crate::fs::iov_iter::IovDest;
 use crate::fs::mount::{Mount, MountRef};
 use crate::fs::superblock::{FileSystemType, FsContext, vfs_get_tree};
-use crate::sync::spin::Mutex as SpinMutex;
+use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;
 
 /// The generic fsync of a simple filesystem, with no disk flush (Linux
@@ -297,11 +297,11 @@ pub fn simple_read_from_buffer(
 
 /// A filesystem's kernel mount and how many hold it (Linux
 /// simple_pin_fs's `mount` and `count`, under pin_fs_lock)
-pub struct PinnedFs(SpinMutex<(Option<MountRef>, usize)>);
+pub struct PinnedFs(Spinlock<(Option<MountRef>, usize)>);
 
 impl PinnedFs {
     pub const fn new() -> Self {
-        Self(SpinMutex::new((None, 0)))
+        Self(Spinlock::new((None, 0)))
     }
 }
 

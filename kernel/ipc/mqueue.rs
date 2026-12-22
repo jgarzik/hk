@@ -45,7 +45,7 @@ use crate::fs::iov_iter::IovDest;
 use crate::io::pipe::FD_CLOEXEC;
 use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
 use crate::sync::RwSem;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::rlimit;
 use crate::task::{Ucount, UcountsRef};
@@ -258,7 +258,7 @@ impl MqNotify {
 pub struct MqQueue {
     maxmsg: i64,
     msgsize: i64,
-    messages: Mutex<MsgTree>,
+    messages: Spinlock<MsgTree>,
     /// `messages.node_cache` is empty, read without the lock to decide
     /// whether to allocate a spare first (Linux reads info->node_cache
     /// unlocked); written under it
@@ -318,7 +318,7 @@ impl MqQueue {
         Self {
             maxmsg,
             msgsize,
-            messages: Mutex::new(MsgTree::new()),
+            messages: Spinlock::new(MsgTree::new()),
             cache_empty: core::sync::atomic::AtomicBool::new(true),
             mode,
             // Linux mqueue_get_inode: the creator's fsuid and fsgid
@@ -617,7 +617,7 @@ const MSG_TREE_NODE_SIZE: u64 = 48;
 /// (UCOUNT_RLIMIT_MSGQUEUE) and returned under it too, as Linux
 /// mqueue_get_inode and mqueue_evict_inode do. A leaf, taken under
 /// `MQ_REGISTRY` by a create and by a queue's Drop
-static MQ_ACCT: Mutex<u32> = Mutex::new(0);
+static MQ_ACCT: Spinlock<u32> = Spinlock::new(0);
 
 /// What a queue of `maxmsg` messages of `msgsize` bytes charges its
 /// creator against RLIMIT_MSGQUEUE (Linux mqueue_get_inode's mq_bytes);

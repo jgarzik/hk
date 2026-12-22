@@ -125,7 +125,7 @@ pub struct IoRing {
     acct: Option<crate::task::UcountsRef>,
     ring_pages: u64,
     submit: Mutex<Submit>,
-    cq: crate::sync::spin::Mutex<Cq>,
+    cq: crate::sync::Spinlock<Cq>,
     /// `cq.overflow` holds CQEs (Linux IO_CHECK_CQ_OVERFLOW_BIT): set and
     /// cleared under `cq`, read lock-free by poll and GETEVENTS to skip
     /// the lock when nothing waits
@@ -144,7 +144,7 @@ pub struct IoRing {
     idle: WaitQueue,
     /// Requests held back by a drain (Linux defer_list), in order: each
     /// boxed before the lock and linked through its own node
-    defer: crate::sync::spin::Mutex<crate::util::list::BoxList<DeferredLink>>,
+    defer: crate::sync::Spinlock<crate::util::list::BoxList<DeferredLink>>,
 }
 
 /// The SQEs' link state across one submission: a chain's members are
@@ -289,7 +289,7 @@ impl IoRing {
                 bufs: None,
                 pending: KVec::new(),
             }),
-            cq: crate::sync::spin::Mutex::new(Cq {
+            cq: crate::sync::Spinlock::new(Cq {
                 tail: 0,
                 overflow: KDeque::new(),
             }),
@@ -299,7 +299,7 @@ impl IoRing {
             cq_wait: WaitQueue::new(),
             inflight: AtomicU32::new(0),
             idle: WaitQueue::new(),
-            defer: crate::sync::spin::Mutex::new(crate::util::list::BoxList::new()),
+            defer: crate::sync::Spinlock::new(crate::util::list::BoxList::new()),
         })
         // A failed allocation drops the ring it was given, whose Drop
         // gives the charge back: nothing to undo here

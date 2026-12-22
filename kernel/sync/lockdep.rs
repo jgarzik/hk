@@ -21,7 +21,7 @@
 //!   once per site, attributed to the exact innermost atomic lock.
 //!
 //! State:
-//! - per-CPU stack of held atomic locks (`spin::Mutex`, `spin::RwLock`,
+//! - per-CPU stack of held atomic locks (`Spinlock`, `SpinRwLock`,
 //!   `IrqSpinlock`, `IrqRwLock`), updated with interrupts masked;
 //! - per-`Task` stack of held sleeping locks (`sync::Mutex`, `sync::RwSem`,
 //!   `SockLock`);
@@ -959,8 +959,8 @@ mod imp {
         });
     }
 
-    /// Before taking a non-IRQ-safe tracked spinlock (`spin::Mutex`,
-    /// `spin::RwLock`, `hlist_bl`).
+    /// Before taking a non-IRQ-safe tracked spinlock (`Spinlock`,
+    /// `SpinRwLock`, `hlist_bl`).
     pub fn acquire(id: usize, class: Class, at: Loc, check: bool) {
         let Some(c) = cpu() else {
             return;

@@ -99,8 +99,8 @@ type WaitList = List<WaiterAdapter>;
 
 /// Construct `Mutex`'s internal leaf wait-list spinlock with its own
 /// dedicated lockdep class (never colliding with the owning `Mutex`'s class).
-const fn new_wait() -> spin::Mutex<WaitList> {
-    spin::Mutex::new(List::new())
+const fn new_wait() -> spin::Spinlock<WaitList> {
+    spin::Spinlock::new(List::new())
 }
 
 /// Sleeping mutual-exclusion lock
@@ -115,7 +115,7 @@ const fn new_wait() -> spin::Mutex<WaitList> {
 pub struct Mutex<T> {
     class: Class,
     owner: AtomicU64,
-    wait: spin::Mutex<WaitList>,
+    wait: spin::Spinlock<WaitList>,
     data: UnsafeCell<T>,
 }
 

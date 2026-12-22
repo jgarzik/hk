@@ -55,14 +55,14 @@ struct CpuBw {
 /// cpu.max write never tears against a read (thread context only; no
 /// bandwidth is enforced yet, see BUGS "cgroup controller application")
 pub struct CpuState {
-    bw: crate::sync::spin::Mutex<CpuBw>,
+    bw: crate::sync::Spinlock<CpuBw>,
 }
 
 impl CpuState {
     /// Create a new CPU state
     pub fn new() -> Self {
         Self {
-            bw: crate::sync::spin::Mutex::new(CpuBw {
+            bw: crate::sync::Spinlock::new(CpuBw {
                 weight: CPU_WEIGHT_DEFAULT,
                 quota: CPU_QUOTA_UNLIMITED,
                 period: CPU_PERIOD_DEFAULT,

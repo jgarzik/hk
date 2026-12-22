@@ -2301,7 +2301,7 @@ struct MmbInner {
 /// a running `mmb_sync` holds on its own list; all of them change under
 /// `lock` (a spin lock, Linux mmb->lock): `i_private_lock` -> it.
 pub struct MappingMetadataBhs {
-    lock: crate::sync::spin::Mutex<MmbInner>,
+    lock: crate::sync::Spinlock<MmbInner>,
     /// The `wb_err` of the mapping whose fsync writes them, where a write
     /// error goes (Linux mmb->mapping's): the only part of the mapping
     /// a completion touches, valid after the mapping's drop (`new`)
@@ -2336,7 +2336,7 @@ impl MappingMetadataBhs {
         const { assert!(!core::mem::needs_drop::<crate::util::errseq::ErrSeq>()) };
         let sb = mapping.host_sb().unwrap_or_default();
         Self {
-            lock: crate::sync::spin::Mutex::new(MmbInner {
+            lock: crate::sync::Spinlock::new(MmbInner {
                 list: AssocHead::new(),
                 used: false,
             }),

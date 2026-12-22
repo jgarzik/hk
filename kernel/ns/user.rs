@@ -21,10 +21,10 @@
 //!
 //! ## Locking
 //!
-//! - `UserNamespace.uid_map.extents`: RwLock
-//! - `UserNamespace.gid_map.extents`: RwLock
+//! - `UserNamespace.uid_map.extents`: SpinRwLock
+//! - `UserNamespace.gid_map.extents`: SpinRwLock
 
-use crate::sync::spin::RwLock;
+use crate::sync::SpinRwLock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::Arc;
@@ -70,7 +70,7 @@ struct UidGidMapInner {
 /// IDs in this namespace and IDs in the parent namespace.
 #[derive(Default)]
 pub struct UidGidMap {
-    inner: RwLock<UidGidMapInner>,
+    inner: SpinRwLock<UidGidMapInner>,
 }
 
 impl UidGidMap {

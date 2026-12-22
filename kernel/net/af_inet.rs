@@ -7,7 +7,7 @@
 //!
 //! ## Locking
 //!
-//! `Inet.addr` is a `crate::sync::spin::Mutex` leaf (thread context only); the
+//! `Inet.addr` is a `crate::sync::Spinlock` leaf (thread context only); the
 //! IP-level options are atomics.
 
 use alloc::boxed::Box;
@@ -15,7 +15,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 
 use crate::mm::page_alloc::Gfp;
 use crate::net::icmp::IcmpErr;
@@ -96,7 +96,7 @@ pub struct InetAddr {
 
 /// IP part of a transport socket (Linux inet_sock)
 pub struct Inet {
-    pub addr: Mutex<InetAddr>,
+    pub addr: Spinlock<InetAddr>,
     /// Unicast TTL (-1 = sysctl default)
     ttl: AtomicI32,
     tos: AtomicU8,
@@ -108,7 +108,7 @@ pub struct Inet {
     id: AtomicU16,
     /// IP_OPTIONS (Linux inet->inet_opt, RCU): copied out per packet
     /// under this leaf lock
-    opt: Mutex<Option<crate::net::inet::options::IpOptions>>,
+    opt: Spinlock<Option<crate::net::inet::options::IpOptions>>,
 }
 
 /// `Inet.flags` bits
@@ -129,14 +129,14 @@ pub mod ipf {
 impl Default for Inet {
     fn default() -> Self {
         Self {
-            addr: Mutex::new(InetAddr::default()),
+            addr: Spinlock::new(InetAddr::default()),
             ttl: AtomicI32::new(-1),
             tos: AtomicU8::new(0),
             flags: AtomicU32::new(ipf::MC_LOOP),
             pmtudisc: AtomicU8::new(pmtu::WANT),
             mc_ttl: AtomicU8::new(1),
             id: AtomicU16::new(crate::random::get_random_u32() as u16),
-            opt: Mutex::new(None),
+            opt: Spinlock::new(None),
         }
     }
 }

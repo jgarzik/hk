@@ -39,7 +39,7 @@ use super::xarray::{MARK_DIRTY, MARK_WRITEBACK, XArray};
 use crate::FRAME_ALLOCATOR;
 use crate::fs::inode::{Inode, InodeRef};
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 
 /// Page size
@@ -204,7 +204,7 @@ static NO_AOPS: NoAops = NoAops;
 /// The page cache of one file (Linux struct address_space)
 pub struct AddressSpace {
     /// Cached pages by index (Linux i_pages; its lock is the xa_lock)
-    i_pages: Mutex<XArray>,
+    i_pages: Spinlock<XArray>,
     /// Resident RAM pages in `i_pages`
     nrpages: AtomicU64,
     /// Swapped-out shmem entries in `i_pages` (Linux shmem_inode_info.swapped)
@@ -236,7 +236,7 @@ pub struct AddressSpace {
     /// Its pages' private data (buffer heads) attached, freed and
     /// dirtied against each other (Linux i_private_lock): spin, thread
     /// context; page lock -> it -> `i_pages`
-    pub i_private_lock: Mutex<()>,
+    pub i_private_lock: Spinlock<()>,
     /// Keeps pages from being created and filled while the mapping's
     /// geometry changes (Linux invalidate_lock): read held by a read or
     /// fault that must fill a page (`read_page`), written by
@@ -252,7 +252,7 @@ pub struct AddressSpace {
 impl AddressSpace {
     pub fn new() -> Self {
         Self {
-            i_pages: Mutex::new(XArray::new()),
+            i_pages: Spinlock::new(XArray::new()),
             nrpages: AtomicU64::new(0),
             swapped: AtomicU64::new(0),
             flags: AtomicU32::new(0),
@@ -263,7 +263,7 @@ impl AddressSpace {
             i_mmap: AnonVma::default(),
             host: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             wb_err: crate::util::errseq::ErrSeq::new(),
-            i_private_lock: Mutex::new(()),
+            i_private_lock: Spinlock::new(()),
             invalidate_lock: crate::sync::RwSem::new(()),
             last_read_index: AtomicU64::new(u64::MAX),
         }

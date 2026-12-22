@@ -52,7 +52,7 @@ use spin::Once;
 
 use super::inode::{Inode, InodeList, InodeRef};
 use super::superblock::SuperBlock;
-use crate::sync::spin::Mutex;
+use crate::sync::Spinlock;
 use crate::sync::{LockedBy, UniqueOwner};
 use crate::util::error::KernelError;
 
@@ -66,7 +66,7 @@ pub struct InodeHash(());
 unsafe impl UniqueOwner for InodeHash {}
 
 /// Linux inode_hash_lock
-static INODE_HASH_LOCK: Mutex<InodeHash> = Mutex::new(InodeHash(()));
+static INODE_HASH_LOCK: Spinlock<InodeHash> = Spinlock::new(InodeHash(()));
 
 /// One bucket (Linux hlist_head): the hashed inodes, holding no
 /// reference
@@ -141,7 +141,7 @@ fn find(
 /// `INODE_HASH_LOCK` (`l`, dropped here), so the eviction's wakeup after
 /// its unhash under that lock is never missed; one sleep, then the
 /// caller searches again (a shared queue's other wakeups included)
-fn wait_freed(l: crate::sync::spin::MutexGuard<'_, InodeHash>, addr: usize) {
+fn wait_freed(l: crate::sync::SpinlockGuard<'_, InodeHash>, addr: usize) {
     use crate::sync::waitqueue::{WaitEntry, var_waitqueue};
     let q = var_waitqueue(addr);
     let w = core::pin::pin!(WaitEntry::new());
