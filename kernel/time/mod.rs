@@ -21,6 +21,7 @@ pub mod cpu_timer;
 pub mod delay;
 pub mod hrtimer;
 pub mod posix_timer;
+pub mod rtc;
 pub(crate) mod time_syscall;
 pub mod timer;
 pub mod timerfd;

@@ -5743,7 +5743,7 @@ holds `OUTPUT_LOCK` or `CONSOLE_SEM`. The printk subsystem handles this with:
 
 1. **`OOPS_IN_PROGRESS` flag** - Atomic bool set at panic entry via `set_oops_in_progress()`
 2. **`try_lock()` fallback** - Non-blocking lock attempt in panic mode
-3. **Direct serial + VT panic flush** - If `OUTPUT_LOCK` or `CONSOLE_SEM` is unavailable, emit directly to serial (`direct_serial_write`) and unblank/flush directly to the active foreground VT (`vt::console::console_flush_on_panic` using `try_lock` on `VC_TABLE`, `Vc.draw`, and `Consw` with zero heap allocation)
+3. **Direct serial + panic flush hook** - If `OUTPUT_LOCK` or `CONSOLE_SEM` is unavailable, emit directly to serial (`direct_serial_write`) and invoke the lock-free registered panic flush callback (`console::panic_flush`, registered by `tty::vt::con_init` to `vt::console::console_flush_on_panic` using `try_lock` on `VC_TABLE`, `Vc.draw`, and `Consw` with zero heap allocation)
 
 ```rust
 // In PrintkWriter::write_str() during panic:
@@ -5752,7 +5752,7 @@ if let Some(ref mut g) = self.guard {
 } else {
     direct_serial_write(s.as_bytes());           // Panic fallback, no lock
     if OOPS_IN_PROGRESS.load(Ordering::Acquire) {
-        console_flush_on_panic(s.as_bytes());    // Try-lock VT screen flush
+        crate::console::panic_flush(s.as_bytes()); // Try-lock registered screen flush
     }
 }
 ```
@@ -5763,7 +5763,7 @@ if let Some(ref mut g) = self.guard {
 2. **OUTPUT_LOCK ensures atomic messages** - Multi-CPU printk won't interleave
 3. **Per-TTY locks are independent** - No ordering constraints between TTYs
 4. **Renderers are `Consw` leaves** - `FB_CON.state` and `VGA_CON.state` are only `try_lock`ed during rendering
-5. **Panic bypasses blocking locks** - Direct serial and `console_flush_on_panic` guarantee panic visibility
+5. **Panic bypasses blocking locks** - Direct serial and `console::panic_flush` guarantee panic visibility
 6. **ConsoleFlags control console behavior** - ENABLED, BOOT, CONSDEV flags
 
 ### 3.10 Device Drivers

@@ -672,6 +672,7 @@ pub fn con_init() {
     if let Some(idx) = crate::cmdline::vt_console_index() {
         console::set_console_index(idx);
     }
+    crate::console::register_panic_flush(console::console_flush_on_panic);
     register_console(&console::VT_CONSOLE, ConsoleFlags::PRINTBUFFER);
 }
 

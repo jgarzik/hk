@@ -699,6 +699,9 @@ pub trait IoremapOps {
     fn in_io_window(_va: u64) -> bool {
         false
     }
+    /// Verify the CPU's write-combining memory attribute table is programmed
+    /// as expected (x86-64 `IA32_PAT`, aarch64 `MAIR_EL1`)
+    fn verify_wc_attrs() -> Result<(), (&'static str, u64)>;
 }
 
 /// Architecture-specific PLT veneer allocator for out-of-range module branches

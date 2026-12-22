@@ -346,7 +346,7 @@ impl Write for PrintkWriter {
             crate::kmsg::log_text(s.as_bytes(), true);
             direct_serial_write(s.as_bytes());
             if OOPS_IN_PROGRESS.load(Ordering::Acquire) {
-                crate::tty::vt::console::console_flush_on_panic(s.as_bytes());
+                crate::console::panic_flush(s.as_bytes());
             }
         }
         Ok(())

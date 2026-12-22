@@ -626,6 +626,23 @@ pub unsafe fn unregister_dynamic_console(ptr: *const dyn ConsoleDriver) {
     }
 }
 
+/// Lock-free panic-path flush hook registered by the VT console subsystem so
+/// `console.rs` and `printk.rs` have no direct dependency on `tty::vt`.
+static PANIC_FLUSH: spin::Once<fn(&[u8])> = spin::Once::new();
+
+/// Register a lock-free panic-path flush handler (called once during console
+/// bring-up, e.g. by `tty::vt::con_init`).
+pub fn register_panic_flush(f: fn(&[u8])) {
+    PANIC_FLUSH.call_once(|| f);
+}
+
+/// Invoke the registered panic-path flush handler, if any. Wait-free.
+pub(crate) fn panic_flush(data: &[u8]) {
+    if let Some(f) = PANIC_FLUSH.get() {
+        f(data);
+    }
+}
+
 /// Write `data` (at ring position `next_seq`) to all enabled consoles.
 /// Called from `printk` with `OUTPUT_LOCK` held.
 pub(crate) fn console_write_at(data: &[u8], next_seq: u64) {
@@ -636,7 +653,7 @@ pub(crate) fn console_write_at(data: &[u8], next_seq: u64) {
             // by tick()/proc_consoles()/etc.; never block on it during oops.
             let Some(reg) = CONSOLE_REGISTRY.try_lock() else {
                 CurrentArch::early_write(data);
-                crate::tty::vt::console::console_flush_on_panic(data);
+                panic_flush(data);
                 return;
             };
             reg

@@ -1,22 +1,7 @@
 /// Verify write-combining attribute tables (x86 IA32_PAT / arm64 MAIR_EL1),
 /// `ioremap_wc` mapping/unmapping, and bulk `IoMem` copies on real hardware.
 pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let pat = crate::arch::x86_64::msr::rdmsr(0x277);
-        if ((pat >> 8) & 0xff) != 0x01 || ((pat >> 24) & 0xff) != 0x00 {
-            return Err(("ioremap_wc_pat", pat));
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let mair: u64;
-        // SAFETY: reading MAIR_EL1 at EL1 has no side effects.
-        unsafe { core::arch::asm!("mrs {}, mair_el1", out(reg) mair, options(nostack)) };
-        if ((mair >> 16) & 0xff) != 0x44 {
-            return Err(("ioremap_wc_mair", mair));
-        }
-    }
+    <crate::arch::CurrentArch as crate::arch::IoremapOps>::verify_wc_attrs()?;
 
     let frame = crate::FRAME_ALLOCATOR
         .alloc()
@@ -81,14 +66,14 @@ pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
     r
 }
 
-/// Boot self-test of `hw::firmware`: missing file returns `-ENOENT`, invalid
+/// Boot self-test of `base::firmware`: missing file returns `-ENOENT`, invalid
 /// traversal name returns `-EINVAL`, and a file under `/lib/firmware/` on the
 /// initramfs rootfs loads cleanly with exact payload bytes.
 pub(super) fn firmware() -> Result<(), (&'static str, u64)> {
+    use crate::base::firmware::{firmware_request_nowarn, release_firmware, request_firmware};
     use crate::fs::InodeMode;
     use crate::fs::filesystems::ramfs::{ramfs_create_dir, ramfs_create_file_with_timestamp};
     use crate::fs::inode::Timespec;
-    use crate::hw::firmware::{firmware_request_nowarn, release_firmware, request_firmware};
     use crate::util::error::KernelError;
 
     if firmware_request_nowarn("hk_nonexistent_selftest.fw").err() != Some(KernelError::NotFound) {

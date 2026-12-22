@@ -15,7 +15,7 @@ use core::ptr::NonNull;
 use crate::base::amba::{AMBA_BUS, AmbaId, AmbaIds, adev};
 use crate::base::{Bound, Device, Driver};
 use crate::hw::mmio::{IoMem, IoRemap};
-use crate::hw::rtc::{RtcDevice, RtcOps, rtc_device_register};
+use crate::time::rtc::{RtcDevice, RtcOps, rtc_device_register};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 

@@ -148,7 +148,7 @@ pub(super) fn has_pending() -> bool {
 /// Uses `try_lock` on `VC_TABLE`, `vc.draw`, and the active `Consw` with zero
 /// heap allocation so kernel panics always reach VGA/fbcon screens even if the
 /// panicking CPU held `OUTPUT_LOCK` or `CONSOLE_SEM`.
-pub fn console_flush_on_panic(data: &[u8]) {
+pub(super) fn console_flush_on_panic(data: &[u8]) {
     if data.is_empty() {
         return;
     }

@@ -308,7 +308,7 @@ fn boot_vfs_and_drivers(init: &task::tasklist::TaskRef) {
     mm::cache::writeback::default_bdi_init();
     block::genhd::genhd_init();
     base::amba::amba_init();
-    hw::rtc::rtc_init();
+    time::rtc::rtc_init();
     CurrentArch::platform_init();
     hw::pci::pci_scan();
     trace::register_system(&trace::compat::TRACE_SYSTEM);

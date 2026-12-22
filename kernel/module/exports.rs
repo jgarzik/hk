@@ -7,8 +7,8 @@
 use alloc::boxed::Box;
 use core::alloc::Layout;
 
+use crate::base::firmware::{self, Firmware};
 use crate::export_symbol;
-use crate::hw::firmware::{self, Firmware};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_box;
 

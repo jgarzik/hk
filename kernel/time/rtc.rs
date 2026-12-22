@@ -119,30 +119,48 @@ pub fn unix_to_rtc_time(secs: i64) -> RtcTime {
     }
 }
 
-/// Validate [`RtcTime`] and convert to Unix epoch seconds in O(1) (Linux
-/// `rtc_valid_tm` + `rtc_tm_to_time64`).
-pub fn rtc_time_to_unix(tm: &RtcTime) -> Result<i64, KernelError> {
-    let year = i64::from(tm.tm_year) + 1900;
-    if !(1970..=9999).contains(&year) || !(0..=11).contains(&tm.tm_mon) {
+/// Validate a Gregorian civil date/time (year `1970..=9999`, month `1..=12`,
+/// day `1..=days_in_month`, hour `0..=23`, min `0..=59`, sec `0..=59`) and
+/// convert to Unix epoch seconds in O(1).
+pub fn ymd_hms_to_unix(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    min: i64,
+    sec: i64,
+) -> Result<i64, KernelError> {
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
         return Err(KernelError::InvalidArgument);
     }
-    let md = days_in_month(year, tm.tm_mon as usize);
-    if !(1..=md).contains(&i64::from(tm.tm_mday))
-        || !(0..=23).contains(&tm.tm_hour)
-        || !(0..=59).contains(&tm.tm_min)
-        || !(0..=59).contains(&tm.tm_sec)
+    let md = days_in_month(year, (month - 1) as usize);
+    if !(1..=md).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=59).contains(&sec)
     {
         return Err(KernelError::InvalidArgument);
     }
 
-    let days = days_from_civil(year, i64::from(tm.tm_mon) + 1, i64::from(tm.tm_mday));
-    let secs = days
-        .checked_mul(86_400)
-        .and_then(|s| s.checked_add(i64::from(tm.tm_hour) * 3600))
-        .and_then(|s| s.checked_add(i64::from(tm.tm_min) * 60))
-        .and_then(|s| s.checked_add(i64::from(tm.tm_sec)))
-        .ok_or(KernelError::InvalidArgument)?;
-    Ok(secs)
+    let days = days_from_civil(year, month, day);
+    days.checked_mul(86_400)
+        .and_then(|s| s.checked_add(hour * 3600))
+        .and_then(|s| s.checked_add(min * 60))
+        .and_then(|s| s.checked_add(sec))
+        .ok_or(KernelError::InvalidArgument)
+}
+
+/// Validate [`RtcTime`] and convert to Unix epoch seconds in O(1) (Linux
+/// `rtc_valid_tm` + `rtc_tm_to_time64`).
+pub fn rtc_time_to_unix(tm: &RtcTime) -> Result<i64, KernelError> {
+    ymd_hms_to_unix(
+        i64::from(tm.tm_year) + 1900,
+        i64::from(tm.tm_mon) + 1,
+        i64::from(tm.tm_mday),
+        i64::from(tm.tm_hour),
+        i64::from(tm.tm_min),
+        i64::from(tm.tm_sec),
+    )
 }
 
 /// Hardware operations implemented by an RTC driver (e.g. PL031, CMOS RTC).
@@ -408,5 +426,16 @@ mod tests {
             let t = unix_to_rtc_time(ts);
             assert_eq!(rtc_time_to_unix(&t).unwrap(), ts);
         }
+
+        // Direct ymd_hms_to_unix validation and edge cases
+        assert_eq!(ymd_hms_to_unix(1970, 1, 1, 0, 0, 0).unwrap(), 0);
+        assert_eq!(ymd_hms_to_unix(2000, 3, 1, 0, 0, 0).unwrap(), 951_868_800);
+        assert!(ymd_hms_to_unix(2026, 2, 28, 23, 59, 59).is_ok());
+        assert!(ymd_hms_to_unix(2026, 2, 29, 0, 0, 0).is_err());
+        assert!(ymd_hms_to_unix(2028, 2, 29, 0, 0, 0).is_ok());
+        assert!(ymd_hms_to_unix(2026, 13, 1, 0, 0, 0).is_err());
+        assert!(ymd_hms_to_unix(2026, 0, 1, 0, 0, 0).is_err());
+        assert!(ymd_hms_to_unix(2026, 1, 32, 0, 0, 0).is_err());
+        assert!(ymd_hms_to_unix(2026, 1, 1, 24, 0, 0).is_err());
     }
 }

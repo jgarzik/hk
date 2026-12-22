@@ -137,8 +137,9 @@ on `hk-kernel`. All hardware and on-disk filesystem drivers—block (`brd`,
 `ftdi_sio`), input (`atkbd`, `pcspkr`, `usbhid`, `virtio_input`),
 graphics (`simpledrm`, `virtio_gpu`), and filesystems (`vfat`, `jbd2`,
 `ext4`)—build and ship unconditionally as `.ko` modules under `modules/`.
-`kernel/hw/` retains only bus cores, DMA/MMIO primitives, firmware
-loading, ACPI, RTC, and early serial console support:
+`kernel/hw/` retains only bus cores, DMA/MMIO primitives, ACPI, and early
+serial console support (firmware loading lives in `kernel/base/firmware.rs`
+and the RTC class lives in `kernel/time/rtc.rs`):
 
 - Hardware-touching bus cores and early boot consoles stay in `kernel/hw/`
   or `kernel/arch/`; generic protocol and policy layers stay out of
