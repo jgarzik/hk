@@ -52,18 +52,6 @@ pub struct HkFsHandle {
     _opaque: [u8; 0],
 }
 
-/// Opaque handle to a kernel sleeping `sync::Mutex<()>`.
-#[repr(C)]
-pub struct HkSleepMutex {
-    _opaque: [u8; 0],
-}
-
-/// Opaque handle to a kernel `sync::Spinlock<()>` (tracked by lockdep).
-#[repr(C)]
-pub struct HkSpinLock {
-    _opaque: [u8; 0],
-}
-
 /// Timestamp across the module boundary (matches `kernel::time::Timespec`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

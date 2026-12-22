@@ -21,7 +21,7 @@ use hk_mod::dev::DeviceRef;
 use hk_mod::dma::{DmaAddr, DmaDirection, DmaMapping, DmaRing, dma_max_mapping_size, phys_to_virt};
 use hk_mod::drv_abi::{
     HK_MQ_BUSY, HK_MQ_FAILED, HK_MQ_RESOURCE, HK_MQ_STARTED, HkBio, HkBioList, HkBioSeg, HkDevice,
-    HkHdGeometry, HkMqDiskCallbacks, HkMqOps, HkQueueLimits, WriteCache,
+    HkDiskOps, HkHdGeometry, HkMqOps, HkQueueLimits, WriteCache,
 };
 use hk_mod::err::{EINVAL, EIO, ENODEV, ENOENT, ENOMEM, ENXIO, EOPNOTSUPP, ModResult};
 use hk_mod::gendisk::{
@@ -310,7 +310,7 @@ mod driver {
             let write = op == BioOp::Read;
             maps.clear();
             set_chain(table, 0, Sg::new(self.hdr_dma(t), 16), false);
-            let got = bio.rq_fill_segs(&mut self.segs[..n]);
+            let got = bio.fill_segs(&mut self.segs[..n]);
             if got != n {
                 return Err(Refused::Failed(EIO));
             }
@@ -372,7 +372,7 @@ mod driver {
         }
 
         fn queue_rq(&mut self, bio: BioRef) -> Result<(), (BioRef, Refused)> {
-            let n = bio.rq_nr_segs();
+            let n = bio.nr_segs();
             if n > self.max_segs {
                 return Err((bio, Refused::Failed(EIO)));
             }
@@ -899,17 +899,19 @@ mod driver {
         let ro = vdev.has_feature(blk_feature::RO);
         let dname = disk_name("vd", i);
         let owner = ModuleOwner::capture();
-        let cbs = HkMqDiskCallbacks {
+        let ops = HkDiskOps {
             ctx: Arc::into_raw(Arc::clone(&disk_state))
                 .cast_mut()
                 .cast::<c_void>(),
+            submit_bio: None,
             getgeo: Some(vb_getgeo),
             ioctl: None,
             drop_ctx: Some(vb_drop_disk_state),
+            check_media: None,
         };
-        // SAFETY: `cbs` callbacks match `VdDiskState`; kernel drops `ctx` on failure.
+        // SAFETY: `ops` callbacks match `VdDiskState`; kernel drops `ctx` on failure.
         let disk_reg = match unsafe {
-            DiskRegistration::add_mq_raw(
+            DiskRegistration::add_raw(
                 g.major,
                 i as u16 * VD_MINORS,
                 VD_MINORS,
@@ -924,8 +926,8 @@ mod driver {
                 ro,
                 Some(&dev_ref),
                 Some(&owner),
-                &mq,
-                Some(cbs),
+                Some(&mq),
+                Some(ops),
             )
         } {
             Ok(d) => d,

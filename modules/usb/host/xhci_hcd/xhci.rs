@@ -1014,7 +1014,13 @@ pub mod imp {
         fn shutdown_hc(&self) {
             let spurious_wakeup = self.quirks.contains(XhciQuirks::SPURIOUS_WAKEUP);
             if self.quirks.contains(XhciQuirks::SPURIOUS_REBOOT) {
-                self.pci_dev().disable_intel_ports();
+                // Intel Panther/Lynx Point quirk (Linux `usb_disable_xhci_ports`):
+                // route switchable SuperSpeed/USB2 ports back to EHCI on shutdown.
+                const USB_INTEL_XUSB2PR: u8 = 0xD0;
+                const USB_INTEL_USB3_PSSEN: u8 = 0xD8;
+                let pci = self.pci_dev();
+                pci.cfg_write32(USB_INTEL_USB3_PSSEN, 0);
+                pci.cfg_write32(USB_INTEL_XUSB2PR, 0);
             }
             let mut st = self.lock.lock();
             st.xhc_state |= xhc_state::HALTED;

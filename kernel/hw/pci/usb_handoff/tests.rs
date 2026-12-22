@@ -345,8 +345,6 @@ fn intel_port_switch() {
         regs: core::cell::RefCell::new([0, 0x7fff, 0, 0x3f]),
     };
     assert_eq!(switch_intel_ports(&p), (0x3f, 0x7fff));
-    disable_intel_ports(&p);
-    assert_eq!(*p.regs.borrow(), [0, 0x7fff, 0, 0x3f]);
 }
 
 /// The hc_init hook runs after the SMIs are off, before the halt

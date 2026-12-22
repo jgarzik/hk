@@ -125,8 +125,30 @@ impl TtyDriver for ModTtyDriver {
         }
     }
 
-    fn set_termios(&self, _tty: &Tty, _new: &mut KTermios, _old: &KTermios) {
-        // Accept software termios changes for module USB/serial TTYs.
+    fn set_termios(&self, _tty: &Tty, new: &mut KTermios, old: &KTermios) {
+        let Some(f) = self.ops.set_termios else {
+            new.copy_hw(old);
+            return;
+        };
+        let mut new_abi = HkTtyTermios {
+            c_cflag: new.c_cflag,
+            c_ispeed: new.c_ispeed,
+            c_ospeed: new.c_ospeed,
+        };
+        let old_abi = HkTtyTermios {
+            c_cflag: old.c_cflag,
+            c_ispeed: old.c_ispeed,
+            c_ospeed: old.c_ospeed,
+        };
+        // SAFETY: `new_abi` and `old_abi` are valid stack locals; `Tty::set_termios`
+        // holds only `Tty.ldata` (sleeping Mutex), never a spinlock.
+        unsafe { f(self.ops.ctx, &raw mut new_abi, &raw const old_abi) };
+        new.c_cflag = new_abi.c_cflag;
+        new.c_ispeed = new_abi.c_ispeed;
+        new.c_ospeed = new_abi.c_ospeed;
+        if new_abi.c_ospeed != new.baud() || new_abi.c_ispeed != new.input_baud() {
+            new.encode_baud_rate(new_abi.c_ispeed, new_abi.c_ospeed);
+        }
     }
 
     fn console_write(&self, data: &[u8]) {

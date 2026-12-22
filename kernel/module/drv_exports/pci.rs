@@ -12,7 +12,6 @@ use crate::base::driver::Driver;
 use crate::export_symbol;
 use crate::hw::pci::driver::{PCI_BUS, PciDeviceId, PciIds, pci_dev, purge_dynids};
 use crate::hw::pci::msi::{PciIrqHandler, PciIrqMode, PciIrqVectors};
-use crate::hw::pci::msix::{MsixHandler, MsixVectors};
 use crate::irq::{IrqHandler, IrqRegistration, IrqReturn};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
@@ -274,21 +273,6 @@ pub unsafe extern "C" fn hk_pci_set_power_d3hot(dev: *const HkDevice) {
 }
 export_symbol!(hk_pci_set_power_d3hot);
 
-/// Route Intel Panther/Lynx Point switchable USB ports back to EHCI on shutdown.
-///
-/// # Safety
-/// `dev` must be a valid PCI `*const HkDevice`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_pci_disable_intel_ports(dev: *const HkDevice) {
-    if !dev.is_null() {
-        // SAFETY: caller contract.
-        if let Some(p) = pci_dev(unsafe { &*dev.cast::<Device>() }) {
-            crate::hw::pci::usb_handoff::disable_intel_ports(p);
-        }
-    }
-}
-export_symbol!(hk_pci_disable_intel_ports);
-
 /// Return PCI vendor ID of `dev`.
 ///
 /// # Safety
@@ -541,154 +525,26 @@ pub unsafe extern "C" fn hk_pci_irq_num(handle: *const HkIrqHandle) -> u32 {
 }
 export_symbol!(hk_pci_irq_num);
 
-/// Enable MSI-X on PCI device `dev` with one vector per element of `cpus[..nr_cpus]`.
-///
-/// # Safety
-/// `dev` must be a valid PCI `*const HkDevice`; `cpus` must point to `nr_cpus` readable `u32`s.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_pci_msix_enable(
-    dev: *const HkDevice,
-    cpus: *const u32,
-    nr_cpus: usize,
-    err_out: *mut i32,
-) -> *mut HkMsixVectors {
-    if dev.is_null() || cpus.is_null() || nr_cpus == 0 {
-        set_err(err_out, KernelError::InvalidArgument);
-        return core::ptr::null_mut();
-    }
-    // SAFETY: caller contract.
-    let Some(p) = pci_dev(unsafe { &*dev.cast::<crate::base::Device>() }) else {
-        set_err(err_out, KernelError::NoDevice);
-        return core::ptr::null_mut();
-    };
-    // SAFETY: caller contract.
-    let cpu_slice = unsafe { core::slice::from_raw_parts(cpus, nr_cpus) };
-    let vecs = match MsixVectors::enable(p, cpu_slice) {
-        Ok(v) => v,
-        Err(e) => {
-            set_err(err_out, e);
-            return core::ptr::null_mut();
-        }
-    };
-    match try_arc(vecs) {
-        Ok(a) => Arc::into_raw(a).cast_mut().cast::<HkMsixVectors>(),
-        Err(e) => {
-            set_err(err_out, e);
-            core::ptr::null_mut()
-        }
-    }
-}
-export_symbol!(hk_pci_msix_enable);
-
-/// Return the number of MSI-X vectors in `vecs`.
-///
-/// # Safety
-/// `vecs` must be a valid pointer returned by `hk_pci_msix_enable`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_pci_msix_len(vecs: *const HkMsixVectors) -> usize {
-    if vecs.is_null() {
-        return 0;
-    }
-    // SAFETY: caller contract.
-    unsafe { &*vecs.cast::<MsixVectors>() }.len()
-}
-export_symbol!(hk_pci_msix_len);
-
-/// Register an IRQ handler on MSI-X vector `index` and unmask it.
-///
-/// On failure, `drop_ctx(ctx)` is invoked before returning null.
-///
-/// # Safety
-/// `vecs` must be a valid pointer from `hk_pci_msix_enable`; `handler` must be IRQ-safe.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_pci_msix_request(
-    vecs: *const HkMsixVectors,
-    index: usize,
-    handler: unsafe extern "C" fn(u32, *mut c_void) -> i32,
-    ctx: *mut c_void,
-    drop_ctx: Option<unsafe extern "C" fn(*mut c_void)>,
-    err_out: *mut i32,
-) -> *mut HkMsixHandler {
-    let mut ctx_guard = DropCtx {
-        ptr: ctx,
-        drop_fn: drop_ctx,
-    };
-    if vecs.is_null() {
-        set_err(err_out, KernelError::InvalidArgument);
-        return core::ptr::null_mut();
-    }
-    // SAFETY: `vecs` is a live `Arc<MsixVectors>`; borrow without altering refcount.
-    let v_arc = core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(vecs.cast::<MsixVectors>()) });
-    ctx_guard.disarm();
-    let h = match try_arc(ModIrqHandler {
-        func: handler,
-        ctx: DropCtx {
-            ptr: ctx,
-            drop_fn: drop_ctx,
-        },
-    }) {
-        Ok(a) => a,
-        Err(e) => {
-            set_err(err_out, e);
-            return core::ptr::null_mut();
-        }
-    };
-    match v_arc.request(index, h) {
-        Ok(reg) => match try_box(reg) {
-            Ok(b) => Box::into_raw(b).cast::<HkMsixHandler>(),
-            Err(e) => {
-                set_err(err_out, e);
-                core::ptr::null_mut()
-            }
-        },
-        Err(e) => {
-            set_err(err_out, e);
-            core::ptr::null_mut()
-        }
-    }
-}
-export_symbol!(hk_pci_msix_request);
-
-/// Mask and unregister an MSI-X vector handler returned by `hk_pci_msix_request`.
-///
-/// # Safety
-/// `handle` must be null or an owned pointer returned by `hk_pci_msix_request`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_pci_msix_free_handler(handle: *mut HkMsixHandler) {
-    if !handle.is_null() {
-        // SAFETY: caller contract.
-        drop(unsafe { Box::from_raw(handle.cast::<MsixHandler<ModIrqHandler>>()) });
-    }
-}
-export_symbol!(hk_pci_msix_free_handler);
-
-/// Release the driver's reference to `vecs` returned by `hk_pci_msix_enable`.
-///
-/// # Safety
-/// `vecs` must be null or an owned pointer returned by `hk_pci_msix_enable`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_pci_msix_free_vectors(vecs: *mut HkMsixVectors) {
-    if !vecs.is_null() {
-        // SAFETY: caller contract.
-        drop(unsafe { Arc::from_raw(vecs.cast::<MsixVectors>()) });
-    }
-}
-export_symbol!(hk_pci_msix_free_vectors);
-
 /// Allocate PCI interrupt vectors on `dev` with automatic MSI-X -> MSI -> INTx
-/// fallback (Linux `pci_alloc_irq_vectors`).
+/// fallback (Linux `pci_alloc_irq_vectors` / `pci_alloc_irq_vectors_affinity`).
+///
+/// When `nr_cpus == 0`, default CPU affinity is used and `cpus` may be null.
+/// When `nr_cpus > 0`, `cpus` must point to `nr_cpus` readable target CPU IDs.
 ///
 /// # Safety
-/// `dev` must be a valid PCI `*const HkDevice`; `err_out` must be null or writable.
+/// `dev` must be a valid PCI `*const HkDevice`; if `nr_cpus > 0`, `cpus` must
+/// point to `nr_cpus` readable `u32`s; `err_out` must be null or writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_pci_alloc_irq_vectors(
     dev: *const HkDevice,
     min_vecs: u32,
     max_vecs: u32,
     flags: u32,
+    cpus: *const u32,
+    nr_cpus: usize,
     err_out: *mut i32,
 ) -> *mut HkPciIrqVectors {
-    if dev.is_null() {
+    if dev.is_null() || (nr_cpus > 0 && cpus.is_null()) {
         set_err(err_out, KernelError::InvalidArgument);
         return core::ptr::null_mut();
     }
@@ -697,7 +553,9 @@ pub unsafe extern "C" fn hk_pci_alloc_irq_vectors(
         set_err(err_out, KernelError::NoDevice);
         return core::ptr::null_mut();
     };
-    match PciIrqVectors::alloc(p, min_vecs as usize, max_vecs as usize, flags) {
+    // SAFETY: caller contract (`nr_cpus > 0 && !cpus.is_null()`).
+    let affinity = (nr_cpus > 0).then(|| unsafe { core::slice::from_raw_parts(cpus, nr_cpus) });
+    match PciIrqVectors::alloc(p, min_vecs as usize, max_vecs as usize, flags, affinity) {
         Ok(a) => Arc::into_raw(a).cast_mut().cast::<HkPciIrqVectors>(),
         Err(e) => {
             set_err(err_out, e);

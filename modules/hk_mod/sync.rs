@@ -5,7 +5,7 @@ use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 
-use crate::abi::{
+use crate::drv_abi::{
     HkSleepMutex, HkSpinLock, HkTimespec, hk_capable, hk_cond_resched, hk_current_fsgid,
     hk_current_fsuid, hk_current_time, hk_current_umask, hk_sleep_mutex_free, hk_sleep_mutex_lock,
     hk_sleep_mutex_new, hk_sleep_mutex_unlock, hk_spin_lock_acquire, hk_spin_lock_free,

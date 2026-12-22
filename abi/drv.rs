@@ -7,10 +7,23 @@
 use core::ffi::c_void;
 
 use crate::fs::HkFile;
+pub use crate::fs::HkTimespec;
 
 // ============================================================================
 // Opaque kernel handles
 // ============================================================================
+
+/// Opaque handle to a kernel sleeping `sync::Mutex<()>`.
+#[repr(C)]
+pub struct HkSleepMutex {
+    _opaque: [u8; 0],
+}
+
+/// Opaque handle to a kernel `sync::Spinlock<()>` (tracked by lockdep).
+#[repr(C)]
+pub struct HkSpinLock {
+    _opaque: [u8; 0],
+}
 
 /// Opaque weak reference to a loadable module (`Box<Weak<Module>>`).
 /// Does NOT increment `Module.refcnt`; used to pin owning modules on `open()`.
@@ -139,18 +152,6 @@ pub struct HkIrqHandle {
     _opaque: [u8; 0],
 }
 
-/// Opaque PCI MSI-X vector set (`Arc<MsixVectors>`).
-#[repr(C)]
-pub struct HkMsixVectors {
-    _opaque: [u8; 0],
-}
-
-/// Opaque PCI MSI-X per-vector handler registration (`Box<MsixHandler<_>>`).
-#[repr(C)]
-pub struct HkMsixHandler {
-    _opaque: [u8; 0],
-}
-
 /// Opaque unified PCI IRQ vector set (`Arc<PciIrqVectors>`).
 #[repr(C)]
 pub struct HkPciIrqVectors {
@@ -187,7 +188,7 @@ pub struct HkBio {
     _opaque: [u8; 0],
 }
 
-/// One physical segment from `Bio::rq_segs()` (used by `hk_bio_rq_fill_segs`).
+/// One physical segment from `Bio::rq_segs()` (used by `hk_bio_fill_segs`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HkBioSeg {
@@ -639,7 +640,7 @@ pub struct HkCharDevOps {
     pub _pad: [u8; 6],
 }
 
-/// Queue limits passed to `hk_disk_add` and `hk_disk_add_mq`.
+/// Queue limits passed to `hk_disk_add`.
 /// Zero fields inherit `QueueLimits::default()`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -699,24 +700,6 @@ pub struct HkMqOps {
     pub commit: unsafe extern "C" fn(ctx: *mut c_void),
     pub complete: unsafe extern "C" fn(ctx: *mut c_void, done: *mut HkBioList),
     pub depth: usize,
-    pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
-}
-
-/// Optional per-disk callbacks for `hk_disk_add_mq` (`getgeo`, `ioctl`).
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct HkMqDiskCallbacks {
-    pub ctx: *mut c_void,
-    pub getgeo: Option<unsafe extern "C" fn(ctx: *mut c_void, geo_out: *mut HkHdGeometry) -> i32>,
-    pub ioctl: Option<
-        unsafe extern "C" fn(
-            ctx: *mut c_void,
-            from: BdevOpen,
-            cmd: u32,
-            arg: u64,
-            ret_out: *mut i64,
-        ) -> i32,
-    >,
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
 }
 
@@ -867,12 +850,14 @@ pub struct HkNetDevOps {
     pub set_channels: Option<unsafe extern "C" fn(ctx: *mut c_void, combined: u32) -> i32>,
 }
 
-/// Operations table for a dynamically registered bio-based `Disk`.
+/// Operations table for a dynamically registered `Disk` (bio-based or blk-mq).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HkDiskOps {
     pub ctx: *mut c_void,
-    pub submit_bio: unsafe extern "C" fn(ctx: *mut c_void, bio: *mut HkBio),
+    /// Required for bio-based disks (`mq == null`); `None` for blk-mq disks.
+    pub submit_bio: Option<unsafe extern "C" fn(ctx: *mut c_void, bio: *mut HkBio)>,
+    pub getgeo: Option<unsafe extern "C" fn(ctx: *mut c_void, geo_out: *mut HkHdGeometry) -> i32>,
     pub ioctl: Option<
         unsafe extern "C" fn(
             ctx: *mut c_void,
@@ -887,6 +872,15 @@ pub struct HkDiskOps {
     /// if it changed, what it is in `*medium`; 0 if not; -ENOMEDIUM
     /// without one.
     pub check_media: Option<unsafe extern "C" fn(ctx: *mut c_void, medium: *mut Medium) -> i32>,
+}
+
+/// Subset of `KTermios` passed across the module TTY `set_termios` boundary.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HkTtyTermios {
+    pub c_cflag: u32,
+    pub c_ispeed: u32,
+    pub c_ospeed: u32,
 }
 
 /// Operations table for a dynamically registered TTY / console driver.
@@ -909,6 +903,12 @@ pub struct HkTtyOps {
     pub shutdown: Option<unsafe extern "C" fn(ctx: *mut c_void, down: bool, drop_dtr: bool)>,
     pub activate:
         Option<unsafe extern "C" fn(ctx: *mut c_void, admin: bool, up_out: *mut bool) -> i32>,
+    /// Apply hardware line settings (baud rate, data bits, parity, stop bits).
+    /// Runs in thread context under `Tty.ldata` (sleeping Mutex); may update
+    /// `*new` in place to reflect hardware-clamped settings.
+    pub set_termios: Option<
+        unsafe extern "C" fn(ctx: *mut c_void, new: *mut HkTtyTermios, old: *const HkTtyTermios),
+    >,
     pub console_write: Option<unsafe extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize)>,
     pub console_kick: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,

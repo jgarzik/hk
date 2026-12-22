@@ -5,11 +5,10 @@ use alloc::string::String;
 use crate::dev::DeviceRef;
 use crate::drv_abi::{
     HK_BIO_FLUSH, HK_BIO_READ, HK_BIO_WRITE, HkBio, HkBioList, HkBioSeg, HkBlkMq, HkDiskHandle,
-    HkDiskOps, HkMqDiskCallbacks, HkMqOps, HkQueueLimits, WriteCache, hk_bio_endio, hk_bio_fua,
-    hk_bio_list_push, hk_bio_op, hk_bio_rq_fill_segs, hk_bio_rq_nr_segs, hk_bio_rq_seg,
-    hk_bio_sector, hk_bio_seg, hk_bio_seg_count, hk_bio_set_status, hk_blkmq_complete,
-    hk_blkmq_create, hk_blkmq_free, hk_blkmq_poll_all, hk_blkmq_release, hk_disk_add,
-    hk_disk_add_mq, hk_disk_del, hk_disk_name, hk_register_blkdev, hk_unregister_blkdev,
+    HkDiskOps, HkMqOps, HkQueueLimits, WriteCache, hk_bio_endio, hk_bio_fill_segs, hk_bio_fua,
+    hk_bio_list_push, hk_bio_nr_segs, hk_bio_op, hk_bio_sector, hk_bio_seg, hk_bio_set_status,
+    hk_blkmq_complete, hk_blkmq_create, hk_blkmq_free, hk_blkmq_poll_all, hk_blkmq_release,
+    hk_disk_add, hk_disk_del, hk_disk_name, hk_register_blkdev, hk_unregister_blkdev,
 };
 use crate::err::{ENOMEM, ModResult};
 use crate::sync::ModuleOwner;
@@ -82,11 +81,13 @@ impl BioRef {
         unsafe { hk_bio_sector(self.raw) }
     }
 
-    pub fn seg_count(&self) -> usize {
+    /// Total physical segments across this bio and any merged bios (`Bio::rq_nr_segs`).
+    pub fn nr_segs(&self) -> usize {
         // SAFETY: `self.raw` is live.
-        unsafe { hk_bio_seg_count(self.raw) }
+        unsafe { hk_bio_nr_segs(self.raw) }
     }
 
+    /// Segment `idx` across this bio and any merged bios (`Bio::rq_segs`).
     pub fn seg(&self, idx: usize) -> Option<BioSeg> {
         let mut frame = 0u64;
         let mut offset = 0usize;
@@ -97,30 +98,14 @@ impl BioRef {
         ok.then_some(BioSeg { frame, offset, len })
     }
 
-    /// Total physical segments across this bio and any merged bios (`Bio::rq_nr_segs`).
-    pub fn rq_nr_segs(&self) -> usize {
-        // SAFETY: `self.raw` is live.
-        unsafe { hk_bio_rq_nr_segs(self.raw) }
-    }
-
-    /// Segment `idx` across this bio and any merged bios (`Bio::rq_segs`).
-    pub fn rq_seg(&self, idx: usize) -> Option<BioSeg> {
-        let mut frame = 0u64;
-        let mut offset = 0usize;
-        let mut len = 0usize;
-        // SAFETY: `self.raw` is live; output pointers are writable locals.
-        let ok =
-            unsafe { hk_bio_rq_seg(self.raw, idx, &raw mut frame, &raw mut offset, &raw mut len) };
-        ok.then_some(BioSeg { frame, offset, len })
-    }
-
-    /// Fill `out` with up to `out.len()` segments of the merged request in one O(N) pass.
-    pub fn rq_fill_segs(&self, out: &mut [HkBioSeg]) -> usize {
+    /// Fill `out` with up to `out.len()` physical segments (including merged bios)
+    /// in a single O(N) pass.
+    pub fn fill_segs(&self, out: &mut [HkBioSeg]) -> usize {
         if out.is_empty() {
             return 0;
         }
         // SAFETY: `self.raw` is live; `out` is writable for `out.len()` entries.
-        unsafe { hk_bio_rq_fill_segs(self.raw, out.as_mut_ptr(), out.len()) }
+        unsafe { hk_bio_fill_segs(self.raw, out.as_mut_ptr(), out.len()) }
     }
 
     /// Set completion status without ending the bio (used before pushing onto `HkBioList`).
@@ -283,10 +268,11 @@ unsafe impl Send for DiskRegistration {}
 unsafe impl Sync for DiskRegistration {}
 
 impl DiskRegistration {
-    /// Add a bio-based gendisk.
+    /// Add a bio-based (`mq == None`, `ops` with `submit_bio`) or blk-mq
+    /// (`mq == Some`, optional `ops`) gendisk.
     ///
     /// # Safety
-    /// All callbacks in `ops` must be sound while the disk is registered.
+    /// All callbacks in `ops` (if provided) must be sound while the disk is registered.
     #[expect(clippy::too_many_arguments)]
     pub unsafe fn add_raw(
         major: u16,
@@ -299,10 +285,13 @@ impl DiskRegistration {
         read_only: bool,
         parent: Option<&DeviceRef>,
         owner: Option<&ModuleOwner>,
-        ops: HkDiskOps,
+        mq: Option<&BlkMqHandle>,
+        ops: Option<HkDiskOps>,
     ) -> ModResult<Self> {
         let parent_ptr = parent.map_or(core::ptr::null(), DeviceRef::as_ptr);
         let owner_ptr = owner.map_or(core::ptr::null(), ModuleOwner::as_ptr);
+        let mq_ptr = mq.map_or(core::ptr::null(), BlkMqHandle::as_ptr);
+        let ops_ptr = ops.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
         let mut err = ENOMEM;
         // SAFETY: caller contract.
         let raw = unsafe {
@@ -318,55 +307,8 @@ impl DiskRegistration {
                 read_only,
                 parent_ptr,
                 owner_ptr,
-                &raw const ops,
-                &raw mut err,
-            )
-        };
-        if raw.is_null() {
-            return Err(err);
-        }
-        Ok(Self { raw })
-    }
-
-    /// Add a blk-mq gendisk backed by `mq`.
-    ///
-    /// # Safety
-    /// Any callbacks in `cbs` must be sound while the disk exists.
-    #[expect(clippy::too_many_arguments)]
-    pub unsafe fn add_mq_raw(
-        major: u16,
-        first_minor: u16,
-        minors: u16,
-        name: &str,
-        sectors: u64,
-        limits: HkQueueLimits,
-        cache: WriteCache,
-        read_only: bool,
-        parent: Option<&DeviceRef>,
-        owner: Option<&ModuleOwner>,
-        mq: &BlkMqHandle,
-        cbs: Option<HkMqDiskCallbacks>,
-    ) -> ModResult<Self> {
-        let parent_ptr = parent.map_or(core::ptr::null(), DeviceRef::as_ptr);
-        let owner_ptr = owner.map_or(core::ptr::null(), ModuleOwner::as_ptr);
-        let cbs_ptr = cbs.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
-        let mut err = ENOMEM;
-        // SAFETY: caller contract.
-        let raw = unsafe {
-            hk_disk_add_mq(
-                major,
-                first_minor,
-                minors,
-                name.as_ptr(),
-                name.len(),
-                sectors,
-                &raw const limits,
-                cache,
-                read_only,
-                parent_ptr,
-                owner_ptr,
-                mq.as_ptr(),
-                cbs_ptr,
+                mq_ptr,
+                ops_ptr,
                 &raw mut err,
             )
         };

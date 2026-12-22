@@ -608,8 +608,8 @@ impl NvmeIoQueue {
             if let Some(mut bio) = bio_opt {
                 if let Some(b) = bounce_opt {
                     if bio.op() == BioOp::Read && status.is_ok() {
-                        let n = bio.rq_nr_segs().min(g.segs_scratch.len());
-                        let got = bio.rq_fill_segs(&mut g.segs_scratch[..n]);
+                        let n = bio.nr_segs().min(g.segs_scratch.len());
+                        let got = bio.fill_segs(&mut g.segs_scratch[..n]);
                         b.copy_to_segs(&g.segs_scratch[..got]);
                     }
                     g.bounce_pool.push(b);
@@ -676,11 +676,11 @@ impl IoQueueInner {
             return Ok(());
         }
 
-        let n = bio.rq_nr_segs();
+        let n = bio.nr_segs();
         if n == 0 || n > self.segs_scratch.len() {
             return Err((bio, Some(EIO)));
         }
-        let got = bio.rq_fill_segs(&mut self.segs_scratch[..n]);
+        let got = bio.fill_segs(&mut self.segs_scratch[..n]);
         if got != n {
             return Err((bio, Some(EIO)));
         }
@@ -1541,7 +1541,7 @@ fn nvme_probe_inner(dev: *const HkDevice) -> ModResult<Box<BoundNvme>> {
         };
         // SAFETY: `mq` stays alive in `BoundNamespace` until after `disk.del()`.
         let disk = unsafe {
-            DiskRegistration::add_mq_raw(
+            DiskRegistration::add_raw(
                 g.major,
                 first_minor,
                 NVME_MINORS,
@@ -1556,7 +1556,7 @@ fn nvme_probe_inner(dev: *const HkDevice) -> ModResult<Box<BoundNvme>> {
                 ns_info.read_only,
                 Some(&bound._dev_ref),
                 Some(&g.owner),
-                &mq,
+                Some(&mq),
                 None,
             )
         }?;

@@ -21,7 +21,7 @@ use hk_mod::dma::{DmaBox, IoRemap};
 use hk_mod::drv_abi::{HkDevice, HkDriverOps};
 use hk_mod::err::{EBUSY, EIO, ENODEV, ENOMEM, ModResult};
 use hk_mod::irq::{IrqRegistration, IrqReturn};
-use hk_mod::pci::{MsixHandler, MsixVectors, PciDev, PciDriver, PciId};
+use hk_mod::pci::{PCI_IRQ_MSIX, PciDev, PciDriver, PciId, PciIrqHandler, PciIrqVectors};
 use hk_mod::sync::SpinLock;
 use hk_mod::{printkln, try_arc, try_box};
 use hk_virtio_abi::{
@@ -166,10 +166,10 @@ impl IrqCb {
 
 enum IrqSlot {
     Free,
-    Vectors { v: Arc<MsixVectors>, shared: bool },
+    Vectors { v: Arc<PciIrqVectors>, shared: bool },
     Claimed,
     Intx(IrqRegistration),
-    Msix { _handlers: Vec<MsixHandler> },
+    Msix { _handlers: Vec<PciIrqHandler> },
 }
 
 impl IrqSlot {
@@ -180,7 +180,7 @@ impl IrqSlot {
         Some(core::mem::replace(self, Self::Free))
     }
 
-    fn vectors(&self) -> Option<(&Arc<MsixVectors>, bool)> {
+    fn vectors(&self) -> Option<(&Arc<PciIrqVectors>, bool)> {
         match self {
             Self::Vectors { v, shared } => Some((v, *shared)),
             _ => None,
@@ -365,12 +365,15 @@ impl VpDevice {
         want.extend_from_slice(cpus);
 
         let pci = self.pci();
-        let (v, shared) = match pci.enable_msix(&want) {
+        let n = want.len() as u32;
+        let (v, shared) = match pci.alloc_irq_vectors_affinity(n, n, PCI_IRQ_MSIX, &want) {
             Ok(v) => (v, false),
-            Err(_) if cpus.len() > 1 => match pci.enable_msix(&[0, 0]) {
-                Ok(v) => (v, true),
-                Err(_) => return Ok(false),
-            },
+            Err(_) if cpus.len() > 1 => {
+                match pci.alloc_irq_vectors_affinity(2, 2, PCI_IRQ_MSIX, &[0, 0]) {
+                    Ok(v) => (v, true),
+                    Err(_) => return Ok(false),
+                }
+            }
             Err(_) => return Ok(false),
         };
         let v = try_arc(v)?;
@@ -529,10 +532,10 @@ impl VpDevice {
 
     fn request_msix(
         self: &Arc<Self>,
-        v: &Arc<MsixVectors>,
+        v: &Arc<PciIrqVectors>,
         shared: bool,
         cb: Arc<IrqCb>,
-    ) -> ModResult<Vec<MsixHandler>> {
+    ) -> ModResult<Vec<PciIrqHandler>> {
         let n = v.len();
         let mut hs = Vec::new();
         hs.try_reserve_exact(n).map_err(|_| ENOMEM)?;

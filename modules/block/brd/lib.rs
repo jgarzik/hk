@@ -113,7 +113,7 @@ impl BrdDevice {
         }
         let write = op == BioOp::Write;
         let mut pos = bio.sector() << SECTOR_SHIFT;
-        let nsegs = bio.seg_count();
+        let nsegs = bio.nr_segs();
         for i in 0..nsegs {
             let Some(seg) = bio.seg(i) else {
                 break;
@@ -217,7 +217,8 @@ extern "C" fn brd_init() -> i32 {
         };
         let ops = HkDiskOps {
             ctx: Box::into_raw(dev).cast::<c_void>(),
-            submit_bio: brd_submit_bio,
+            submit_bio: Some(brd_submit_bio),
+            getgeo: None,
             ioctl: None,
             drop_ctx: Some(brd_drop_ctx),
             check_media: None,
@@ -236,7 +237,8 @@ extern "C" fn brd_init() -> i32 {
                 false,
                 None,
                 Some(&owner),
-                ops,
+                None,
+                Some(ops),
             )
         } {
             Ok(d) => disks.push(d),

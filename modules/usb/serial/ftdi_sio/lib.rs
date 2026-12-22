@@ -77,6 +77,93 @@ pub fn console_push<const N: usize>(fifo: &mut Kfifo<N>, data: &[u8]) {
     }
 }
 
+/// Linux `c_cflag` bits (`include/uapi/asm-generic/termbits.h`).
+pub const CSIZE: u32 = 0x30;
+pub const CS5: u32 = 0x00;
+pub const CS6: u32 = 0x10;
+pub const CS7: u32 = 0x20;
+pub const CS8: u32 = 0x30;
+pub const CSTOPB: u32 = 0x40;
+pub const PARENB: u32 = 0x100;
+pub const PARODD: u32 = 0x200;
+pub const CMSPAR: u32 = 0x4000_0000;
+
+/// FTDI vendor control requests (Linux `drivers/usb/serial/ftdi_sio.h`).
+pub const FTDI_REQ_TYPE_OUT: u8 = 0x40;
+pub const FTDI_SIO_SET_BAUDRATE_REQUEST: u8 = 0x03;
+pub const FTDI_SIO_SET_DATA_REQUEST: u8 = 0x04;
+
+/// Minimum and maximum representable baud rates for FT232 (48 MHz / 16 base).
+pub const FTDI_MIN_BAUD: u32 = 184;
+pub const FTDI_MAX_BAUD: u32 = 3_000_000;
+
+/// Encode a requested baud rate into FTDI FT232 `(wValue, wIndex)` divisor
+/// words (Linux `ftdi_232bm_baud_base_to_divisor`, 48 MHz clock base).
+///
+/// A requested baud of `0` defaults to `9600`; non-zero rates outside
+/// `[FTDI_MIN_BAUD, FTDI_MAX_BAUD]` are clamped.
+pub fn ftdi_baud_divisor(baud: u32) -> (u16, u16) {
+    const DIVFRAC: [u32; 8] = [0, 3, 2, 4, 1, 5, 6, 7];
+    const BASE_DIV2: u64 = 24_000_000; // 48 MHz / 2 = 3 MHz * 8 (1/8-step fixed point)
+    const MAX_DIVISOR3: u32 = (0x3FFF << 3) | 7;
+
+    let clamped = if baud == 0 {
+        9600
+    } else {
+        baud.clamp(FTDI_MIN_BAUD, FTDI_MAX_BAUD)
+    };
+    let b = u64::from(clamped);
+    let divisor3 = ((BASE_DIV2 + b / 2) / b).clamp(8, u64::from(MAX_DIVISOR3)) as u32;
+    let mut encoded = (divisor3 >> 3) | (DIVFRAC[(divisor3 & 7) as usize] << 14);
+    // Hardware special cases (FTDI AN232B-05 / Linux `ftdi_232bm_baud_base_to_divisor`).
+    if encoded == 1 {
+        encoded = 0; // 3,000,000 baud
+    } else if encoded == 0x4001 {
+        encoded = 1; // 2,000,000 baud
+    }
+    ((encoded & 0xFFFF) as u16, ((encoded >> 16) & 0xFFFF) as u16)
+}
+
+/// Encode termios `c_cflag` data bits, parity, and stop bits into the FTDI
+/// `FTDI_SIO_SET_DATA_REQUEST` `wValue` word (Linux `ftdi_set_termios`).
+///
+/// FT232 supports 7 or 8 data bits; `CS5`/`CS6` are promoted to 8 data bits.
+pub fn ftdi_data_bits_val(c_cflag: u32) -> u16 {
+    const PARITY_NONE: u16 = 0x0 << 8;
+    const PARITY_ODD: u16 = 0x1 << 8;
+    const PARITY_EVEN: u16 = 0x2 << 8;
+    const PARITY_MARK: u16 = 0x3 << 8;
+    const PARITY_SPACE: u16 = 0x4 << 8;
+    const STOP_BITS_1: u16 = 0x0 << 11;
+    const STOP_BITS_2: u16 = 0x2 << 11;
+
+    let data_bits: u16 = match c_cflag & CSIZE {
+        CS7 => 7,
+        _ => 8,
+    };
+    let parity = if c_cflag & PARENB != 0 {
+        if c_cflag & CMSPAR != 0 {
+            if c_cflag & PARODD != 0 {
+                PARITY_MARK
+            } else {
+                PARITY_SPACE
+            }
+        } else if c_cflag & PARODD != 0 {
+            PARITY_ODD
+        } else {
+            PARITY_EVEN
+        }
+    } else {
+        PARITY_NONE
+    };
+    let stop_bits = if c_cflag & CSTOPB != 0 {
+        STOP_BITS_2
+    } else {
+        STOP_BITS_1
+    };
+    data_bits | parity | stop_bits
+}
+
 #[cfg(not(test))]
 mod ko {
     use alloc::boxed::Box;
@@ -86,7 +173,7 @@ mod ko {
 
     use hk_mod::chardev::major;
     use hk_mod::dev::{DeviceRef, device_name_raw};
-    use hk_mod::drv_abi::{HkDevice, HkDriver, HkDriverOps, HkTtyOps};
+    use hk_mod::drv_abi::{HkDevice, HkDriver, HkDriverOps, HkTtyOps, HkTtyTermios};
     use hk_mod::err::{EIO, ENODEV, ENOMEM, ENXIO, ModResult};
     use hk_mod::sync::{IrqSpinlock, ModuleOwner, with_gfp_atomic};
     use hk_mod::tty::{
@@ -95,13 +182,18 @@ mod ko {
     use hk_mod::work::{Work, flush_system_wq};
     use hk_mod::{try_arc, try_box};
     use hk_usb_abi::{
-        EndpointType, HkUsbIntfInfo, HkUsbUrb, UsbDeviceId, UsbError, hk_usb_driver_register,
-        hk_usb_driver_unregister, hk_usb_intf_from_device, hk_usb_intf_info, hk_usb_intf_put,
-        hk_usb_urb_fill, hk_usb_urb_get, hk_usb_urb_new, hk_usb_urb_poison, hk_usb_urb_put,
-        hk_usb_urb_status, hk_usb_urb_submit,
+        EndpointType, HkUsbIntf, HkUsbIntfInfo, HkUsbUrb, SetupPacket, USB_CTRL_SET_TIMEOUT,
+        UsbDeviceId, UsbError, hk_usb_control_msg, hk_usb_driver_register,
+        hk_usb_driver_unregister, hk_usb_intf_from_device, hk_usb_intf_get, hk_usb_intf_info,
+        hk_usb_intf_put, hk_usb_urb_fill, hk_usb_urb_get, hk_usb_urb_new, hk_usb_urb_poison,
+        hk_usb_urb_put, hk_usb_urb_status, hk_usb_urb_submit,
     };
 
-    use super::{Kfifo, console_push};
+    use super::{
+        CS5, CS6, CS8, CSIZE, FTDI_MAX_BAUD, FTDI_MIN_BAUD, FTDI_REQ_TYPE_OUT,
+        FTDI_SIO_SET_BAUDRATE_REQUEST, FTDI_SIO_SET_DATA_REQUEST, Kfifo, console_push,
+        ftdi_baud_divisor, ftdi_data_bits_val,
+    };
 
     const FTDI_VID: u16 = 0x0403;
     const FTDI_8U232AM_PID: u16 = 0x6001;
@@ -135,8 +227,36 @@ mod ko {
         }
     }
 
+    /// Owned handle to a bound USB interface exported by `usbcore.ko`.
+    struct IntfHandle {
+        raw: *mut HkUsbIntf,
+    }
+
+    // SAFETY: `HkUsbIntf` is an `Arc<UsbIntfHandle>` (`Send + Sync`) inside `usbcore.ko`.
+    unsafe impl Send for IntfHandle {}
+    // SAFETY: same as Send.
+    unsafe impl Sync for IntfHandle {}
+
+    impl Clone for IntfHandle {
+        fn clone(&self) -> Self {
+            // SAFETY: `self.raw` is a live owned handle (`hk_usb_intf_get` is atomic refcount bump).
+            let raw = unsafe { hk_usb_intf_get(self.raw) };
+            Self { raw }
+        }
+    }
+
+    impl Drop for IntfHandle {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                // SAFETY: releases one owned reference.
+                unsafe { hk_usb_intf_put(self.raw) };
+            }
+        }
+    }
+
     struct PortState {
         out: Option<(u8, u8)>,
+        intf: Option<IntfHandle>,
         fifo: Kfifo<WRITE_FIFO_SIZE>,
         urb: Option<UrbHandle>,
         tty: Option<Arc<TtyHandle>>,
@@ -379,6 +499,85 @@ mod ko {
     }
 
     /// # Safety
+    /// Invoked by kernel TTY core in thread context under `Tty.ldata` (sleeping Mutex);
+    /// `new` is writable and `old` is readable.
+    unsafe extern "C" fn tty_set_termios(
+        _ctx: *mut c_void,
+        new: *mut HkTtyTermios,
+        _old: *const HkTtyTermios,
+    ) {
+        if new.is_null() {
+            return;
+        }
+        // SAFETY: kernel provides a valid writable `HkTtyTermios`.
+        let t = unsafe { &mut *new };
+        // FT232 only supports 7 or 8 data bits; promote CS5/CS6 to CS8.
+        if matches!(t.c_cflag & CSIZE, CS5 | CS6) {
+            t.c_cflag = (t.c_cflag & !CSIZE) | CS8;
+        }
+        let data_val = ftdi_data_bits_val(t.c_cflag);
+        let baud = (t.c_ospeed != 0).then(|| {
+            let clamped = t.c_ospeed.clamp(FTDI_MIN_BAUD, FTDI_MAX_BAUD);
+            t.c_ospeed = clamped;
+            t.c_ispeed = clamped;
+            clamped
+        });
+
+        let Some(g) = globals() else {
+            return;
+        };
+        // Clone `IntfHandle` under `g.port` (`IrqSpinlock`) and release before sleeping USB I/O.
+        let intf = {
+            let p = g.port.lock();
+            p.intf.clone()
+        };
+        let Some(intf) = intf else {
+            return;
+        };
+
+        let set_data = SetupPacket {
+            request_type: FTDI_REQ_TYPE_OUT,
+            request: FTDI_SIO_SET_DATA_REQUEST,
+            value: data_val,
+            index: 0,
+            length: 0,
+        };
+        // SAFETY: `intf.raw` is live; zero-length OUT control transfer in thread context.
+        let _ = unsafe {
+            hk_usb_control_msg(
+                intf.raw,
+                &raw const set_data,
+                core::ptr::null_mut(),
+                0,
+                USB_CTRL_SET_TIMEOUT,
+                core::ptr::null_mut(),
+            )
+        };
+
+        if let Some(b) = baud {
+            let (w_value, w_index) = ftdi_baud_divisor(b);
+            let set_baud = SetupPacket {
+                request_type: FTDI_REQ_TYPE_OUT,
+                request: FTDI_SIO_SET_BAUDRATE_REQUEST,
+                value: w_value,
+                index: w_index,
+                length: 0,
+            };
+            // SAFETY: `intf.raw` is live; zero-length OUT control transfer in thread context.
+            let _ = unsafe {
+                hk_usb_control_msg(
+                    intf.raw,
+                    &raw const set_baud,
+                    core::ptr::null_mut(),
+                    0,
+                    USB_CTRL_SET_TIMEOUT,
+                    core::ptr::null_mut(),
+                )
+            };
+        }
+    }
+
+    /// # Safety
     /// Invoked by kernel console subsystem (any context, under `OUTPUT_LOCK`).
     unsafe extern "C" fn tty_console_write(_ctx: *mut c_void, data: *const u8, len: usize) {
         let Some(g) = globals() else {
@@ -450,26 +649,23 @@ mod ko {
         if intf_raw.is_null() {
             return Err(ENODEV);
         }
+        let intf = IntfHandle { raw: intf_raw };
         let mut info = HkUsbIntfInfo::default();
-        // SAFETY: `intf_raw` and `info` are valid.
-        let ok = unsafe { hk_usb_intf_info(intf_raw, &raw mut info) };
+        // SAFETY: `intf.raw` and `info` are valid.
+        let ok = unsafe { hk_usb_intf_info(intf.raw, &raw mut info) };
         if !ok {
-            // SAFETY: release owned `intf_raw`.
-            unsafe { hk_usb_intf_put(intf_raw) };
             return Err(ENODEV);
         }
         // SAFETY: `dev` is live.
         let dname = unsafe { device_name_raw(dev) };
         if !info.has_bulk_eps {
             hk_mod::printkln!("ftdi_sio {}: no bulk endpoints", dname);
-            // SAFETY: release owned `intf_raw`.
-            unsafe { hk_usb_intf_put(intf_raw) };
             return Err(ENODEV);
         }
-        // SAFETY: `intf_raw` is live; `write_bulk_callback` lives until `ftdi_exit`.
+        // SAFETY: `intf.raw` is live; `write_bulk_callback` lives until `ftdi_exit`.
         let urb_raw = unsafe {
             hk_usb_urb_new(
-                intf_raw,
+                intf.raw,
                 EndpointType::Bulk,
                 info.bulk_out_ep & 0x0f,
                 core::ptr::null(),
@@ -479,8 +675,6 @@ mod ko {
                 None,
             )
         };
-        // SAFETY: release owned `intf_raw` now that the URB holds its own `UsbHcd`.
-        unsafe { hk_usb_intf_put(intf_raw) };
         if urb_raw.is_null() {
             return Err(ENOMEM);
         }
@@ -493,21 +687,24 @@ mod ko {
             info.bulk_out_ep
         );
 
-        // Claim port 0 if available.
-        let claimed = {
+        // Claim port 0 if available; keep unclaimed `intf`/`urb` to drop outside lock.
+        let unclaimed = {
             let mut p = g.port.lock();
             if p.out.is_some() {
-                false
+                Some((intf, urb))
             } else {
                 p.out = Some((info.slot_id, info.bulk_out_ep));
+                p.intf = Some(intf);
                 p.fifo.reset();
                 p.urb = Some(urb);
                 p.busy = false;
                 p.stopped = false;
                 p.x_char = 0;
-                true
+                None
             }
         };
+        let claimed = unclaimed.is_none();
+        drop(unclaimed);
 
         let (tty, console) = if claimed {
             // SAFETY: `dev` is live during `probe`.
@@ -523,6 +720,7 @@ mod ko {
                 flush_buffer: Some(tty_flush_buffer),
                 shutdown: Some(tty_shutdown),
                 activate: Some(tty_activate),
+                set_termios: Some(tty_set_termios),
                 console_write: Some(tty_console_write),
                 console_kick: Some(tty_console_kick),
                 drop_ctx: None,
@@ -550,9 +748,11 @@ mod ko {
                     hk_mod::printkln!("ftdi_sio {}: ttyUSB0 create failed: {e}", dname);
                     let mut p = g.port.lock();
                     p.out = None;
+                    let old_intf = p.intf.take();
                     let old_urb = p.urb.take();
                     drop(p);
                     drop(old_urb);
+                    drop(old_intf);
                     (None, None)
                 }
             }
@@ -571,8 +771,8 @@ mod ko {
             Err(e) => {
                 // `bound` was moved into `try_box` and dropped on OOM (unregistering
                 // console and dropping our local `tty` ref); clear `g.port` if this
-                // probe claimed it so no orphaned `tty`/`urb` remains behind.
-                let (old_tty, old_urb) = {
+                // probe claimed it so no orphaned `tty`/`urb`/`intf` remains behind.
+                let (old_tty, old_urb, old_intf) = {
                     let mut p = g.port.lock();
                     if p.out == Some((info.slot_id, info.bulk_out_ep)) {
                         p.out = None;
@@ -580,9 +780,9 @@ mod ko {
                         p.stopped = false;
                         p.x_char = 0;
                         p.fifo.reset();
-                        (p.tty.take(), p.urb.take())
+                        (p.tty.take(), p.urb.take(), p.intf.take())
                     } else {
-                        (None, None)
+                        (None, None, None)
                     }
                 };
                 if let Some(ref t) = old_tty {
@@ -593,6 +793,7 @@ mod ko {
                     unsafe { hk_usb_urb_poison(u.raw) };
                     drop(u);
                 }
+                drop(old_intf);
                 drop(old_tty);
                 return Err(e);
             }
@@ -620,14 +821,14 @@ mod ko {
         if let Some(ref t) = b.tty {
             t.hangup();
         }
-        // 3. Detach port state and take the write URB.
-        let (urb, tty_in_port) = {
+        // 3. Detach port state and take the interface + write URB.
+        let (intf, urb, tty_in_port) = {
             let mut p = g.port.lock();
             p.out = None;
             p.fifo.reset();
             p.stopped = false;
             p.x_char = 0;
-            (p.urb.take(), p.tty.take())
+            (p.intf.take(), p.urb.take(), p.tty.take())
         };
         if let Some(ref t) = b.tty {
             t.write_wakeup();
@@ -638,6 +839,7 @@ mod ko {
             unsafe { hk_usb_urb_poison(u.raw) };
             drop(u);
         }
+        drop(intf);
         // 5. Flush deferred write work and TTY flip buffer before destroying TTY.
         g.write_work.flush();
         if let Some(ref t) = b.tty {
@@ -664,6 +866,7 @@ mod ko {
             let port = IrqSpinlock::try_new(
                 PortState {
                     out: None,
+                    intf: None,
                     fifo: Kfifo::try_new()?,
                     urb: None,
                     tty: None,
@@ -747,7 +950,10 @@ mod ko {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kfifo, console_push};
+    use super::{
+        CMSPAR, CS5, CS6, CS7, CS8, CSTOPB, Kfifo, PARENB, PARODD, console_push, ftdi_baud_divisor,
+        ftdi_data_bits_val,
+    };
 
     #[test]
     fn console_cr_after_lf() {
@@ -756,5 +962,42 @@ mod tests {
         let mut b = [0u8; 64];
         let n = f.pop(&mut b);
         assert_eq!(&b[..n], b"a\n\rb\n\r\n\rc");
+    }
+
+    #[test]
+    fn baud_divisor_standard_and_clamp() {
+        // 9600: 24_000_000 / 9600 = 2500 -> int=312 (0x138), frac=4 (divfrac[4]=1 -> 0x4000)
+        assert_eq!(ftdi_baud_divisor(9600), (0x4138, 0));
+        // 115200: round(24_000_000 / 115200) = 208 -> int=26 (0x1A), frac=0
+        assert_eq!(ftdi_baud_divisor(115200), (0x001A, 0));
+        // 38400: 24_000_000 / 38400 = 625 -> int=78 (0x4E), frac=1 (divfrac[1]=3 -> 0xC000)
+        assert_eq!(ftdi_baud_divisor(38400), (0xC04E, 0));
+        // 0 defaults to 9600 without dividing by zero
+        assert_eq!(ftdi_baud_divisor(0), ftdi_baud_divisor(9600));
+        // High special cases and clamping
+        assert_eq!(ftdi_baud_divisor(3_000_000), (0, 0));
+        assert_eq!(ftdi_baud_divisor(10_000_000), (0, 0));
+        assert_eq!(ftdi_baud_divisor(2_000_000), (1, 0));
+        // Low clamping stays within 14-bit integer divisor without overflow
+        assert_eq!(ftdi_baud_divisor(50), ftdi_baud_divisor(184));
+        // Fractional sub-divisor using bit 16 in wIndex (e.g. divfrac[3] = 4 -> wIndex = 1)
+        let (_, idx) = ftdi_baud_divisor(24_000_000 / ((100 << 3) | 3));
+        assert_eq!(idx, 1);
+    }
+
+    #[test]
+    fn data_bits_encoding() {
+        // 8N1
+        assert_eq!(ftdi_data_bits_val(CS8), 0x0008);
+        // 7E1
+        assert_eq!(ftdi_data_bits_val(CS7 | PARENB), 0x0207);
+        // 8O2
+        assert_eq!(ftdi_data_bits_val(CS8 | PARENB | PARODD | CSTOPB), 0x1108);
+        // CS5/CS6 promote to 8 data bits
+        assert_eq!(ftdi_data_bits_val(CS5), 0x0008);
+        assert_eq!(ftdi_data_bits_val(CS6), 0x0008);
+        // Mark & Space parity (CMSPAR)
+        assert_eq!(ftdi_data_bits_val(CS8 | PARENB | CMSPAR | PARODD), 0x0308);
+        assert_eq!(ftdi_data_bits_val(CS8 | PARENB | CMSPAR), 0x0408);
     }
 }

@@ -1,7 +1,5 @@
-//! Granular `extern "C"` exports for block devices, buffer heads, kernel locks,
-//! timekeeping, and credentials (`__ksymtab`).
+//! Granular `extern "C"` exports for block devices and buffer heads (`__ksymtab`).
 
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::ffi::c_void;
 
@@ -10,18 +8,11 @@ use crate::export_symbol;
 use crate::fs::inode::Inode;
 use crate::fs::pageio::buffer::{self, BhRef, BufferHead};
 use crate::fs::superblock::SuperBlock;
-use crate::sync::Mutex as SleepMutex;
-use crate::sync::Spinlock;
+use crate::util::error::KernelError;
 
-use super::fs_abi::{HkBdev, HkBh, HkInode, HkSb, HkSleepMutex, HkSpinLock, HkTimespec};
+use super::fs_abi::{HkBdev, HkBh, HkInode, HkSb};
 use super::fs_bridge::with_inode_mmb;
-
-pub(crate) fn err_to_i32(r: Result<(), crate::util::error::KernelError>) -> i32 {
-    match r {
-        Ok(()) => 0,
-        Err(e) => e.to_errno_neg(),
-    }
-}
+use super::{err_to_i32, set_err};
 
 /// Convert a borrowed `*const HkSb` back to `&SuperBlock`.
 ///
@@ -70,154 +61,6 @@ fn bh_into_raw(bh: BhRef) -> *mut HkBh {
     core::mem::forget(bh);
     ptr.cast_mut().cast::<HkBh>()
 }
-
-// ============================================================================
-// Kernel-tracked locks (lockdep + preempt_count aware)
-// ============================================================================
-
-/// Allocate a sleeping kernel mutex (`sync::Mutex<()>`).
-/// `class_key` is a per-site lockdep class key hashed by the calling module.
-#[unsafe(no_mangle)]
-pub extern "C" fn hk_sleep_mutex_new(class_key: u64) -> *mut HkSleepMutex {
-    let m = SleepMutex::new_with_class((), crate::sync::lockdep::Class::from_module(class_key));
-    match crate::util::kalloc::try_box(m) {
-        Ok(b) => Box::into_raw(b).cast::<HkSleepMutex>(),
-        Err(_) => core::ptr::null_mut(),
-    }
-}
-export_symbol!(hk_sleep_mutex_new);
-
-/// Acquire a sleeping kernel mutex.
-///
-/// # Safety
-/// `m` must be a valid pointer returned by `hk_sleep_mutex_new`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_sleep_mutex_lock(m: *mut HkSleepMutex) {
-    // SAFETY: caller contract.
-    let mtx = unsafe { &*m.cast::<SleepMutex<()>>() };
-    mtx.lock_raw();
-}
-export_symbol!(hk_sleep_mutex_lock);
-
-/// Release a sleeping kernel mutex previously acquired by the current task.
-///
-/// # Safety
-/// `m` must be held by the current task via `hk_sleep_mutex_lock`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_sleep_mutex_unlock(m: *mut HkSleepMutex) {
-    // SAFETY: caller contract.
-    let mtx = unsafe { &*m.cast::<SleepMutex<()>>() };
-    // SAFETY: caller holds `m` via `lock_raw`.
-    unsafe { mtx.unlock_raw() };
-}
-export_symbol!(hk_sleep_mutex_unlock);
-
-/// Free a sleeping kernel mutex.
-///
-/// # Safety
-/// `m` must have been returned by `hk_sleep_mutex_new` and no longer referenced.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_sleep_mutex_free(m: *mut HkSleepMutex) {
-    if !m.is_null() {
-        // SAFETY: caller contract.
-        unsafe { drop(Box::from_raw(m.cast::<SleepMutex<()>>())) };
-    }
-}
-export_symbol!(hk_sleep_mutex_free);
-
-/// Allocate a kernel spinlock (`sync::Spinlock<()>`, tracked by lockdep).
-/// `class_key` is a per-site lockdep class key hashed by the calling module.
-#[unsafe(no_mangle)]
-pub extern "C" fn hk_spin_lock_new(class_key: u64) -> *mut HkSpinLock {
-    let m = Spinlock::new_with_class((), crate::sync::lockdep::Class::from_module(class_key));
-    match crate::util::kalloc::try_box(m) {
-        Ok(b) => Box::into_raw(b).cast::<HkSpinLock>(),
-        Err(_) => core::ptr::null_mut(),
-    }
-}
-export_symbol!(hk_spin_lock_new);
-
-/// Acquire a kernel spinlock.
-///
-/// # Safety
-/// `l` must be a valid pointer returned by `hk_spin_lock_new`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_spin_lock_acquire(l: *mut HkSpinLock) {
-    // SAFETY: caller contract.
-    let lock = unsafe { &*l.cast::<Spinlock<()>>() };
-    lock.lock_raw();
-}
-export_symbol!(hk_spin_lock_acquire);
-
-/// Release a kernel spinlock previously acquired on this CPU.
-///
-/// # Safety
-/// `l` must currently be held on this CPU via `hk_spin_lock_acquire`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_spin_lock_release(l: *mut HkSpinLock) {
-    // SAFETY: caller contract.
-    let lock = unsafe { &*l.cast::<Spinlock<()>>() };
-    // SAFETY: matches `lock.lock_raw()` above.
-    unsafe { lock.unlock_raw() };
-}
-export_symbol!(hk_spin_lock_release);
-
-/// Free a kernel spinlock.
-///
-/// # Safety
-/// `l` must have been returned by `hk_spin_lock_new` and no longer referenced.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_spin_lock_free(l: *mut HkSpinLock) {
-    if !l.is_null() {
-        // SAFETY: caller contract.
-        unsafe { drop(Box::from_raw(l.cast::<Spinlock<()>>())) };
-    }
-}
-export_symbol!(hk_spin_lock_free);
-
-// ============================================================================
-// Time, scheduler, credentials
-// ============================================================================
-
-#[unsafe(no_mangle)]
-pub extern "C" fn hk_current_time() -> HkTimespec {
-    let ts = crate::time::TIMEKEEPER.current_time();
-    HkTimespec {
-        sec: ts.sec,
-        nsec: i64::from(ts.nsec),
-    }
-}
-export_symbol!(hk_current_time);
-
-#[unsafe(no_mangle)]
-pub extern "C" fn hk_cond_resched() {
-    crate::task::sched::cond_resched();
-}
-export_symbol!(hk_cond_resched);
-
-#[unsafe(no_mangle)]
-pub extern "C" fn hk_current_fsuid() -> u32 {
-    crate::fs::dac::cred().fsuid
-}
-export_symbol!(hk_current_fsuid);
-
-#[unsafe(no_mangle)]
-pub extern "C" fn hk_current_fsgid() -> u32 {
-    crate::fs::dac::cred().fsgid
-}
-export_symbol!(hk_current_fsgid);
-
-#[unsafe(no_mangle)]
-pub extern "C" fn hk_current_umask() -> u16 {
-    crate::task::current::current_fs().map_or(0o022, |f| f.get_umask())
-}
-export_symbol!(hk_current_umask);
-
-#[unsafe(no_mangle)]
-pub extern "C" fn hk_capable(cap: u32) -> bool {
-    crate::task::capable(cap)
-}
-export_symbol!(hk_capable);
 
 // ============================================================================
 // Block device & buffer head exports
@@ -310,10 +153,7 @@ pub unsafe extern "C" fn hk_sb_bread(sb: *const HkSb, block: u64, err_out: *mut 
     match buffer::sb_bread(unsafe { sb_ref(sb) }, block) {
         Ok(bh) => bh_into_raw(bh),
         Err(e) => {
-            if !err_out.is_null() {
-                // SAFETY: caller provided valid `err_out`.
-                unsafe { *err_out = e.to_errno_neg() };
-            }
+            set_err(err_out, e);
             core::ptr::null_mut()
         }
     }
@@ -330,10 +170,7 @@ pub unsafe extern "C" fn hk_sb_getblk(sb: *const HkSb, block: u64, err_out: *mut
     match buffer::sb_getblk(unsafe { sb_ref(sb) }, block) {
         Ok(bh) => bh_into_raw(bh),
         Err(e) => {
-            if !err_out.is_null() {
-                // SAFETY: caller provided valid `err_out`.
-                unsafe { *err_out = e.to_errno_neg() };
-            }
+            set_err(err_out, e);
             core::ptr::null_mut()
         }
     }
@@ -353,19 +190,13 @@ pub unsafe extern "C" fn hk_bdev_bread(
 ) -> *mut HkBh {
     // SAFETY: caller contract.
     let Some(bdev) = unsafe { sb_ref(sb) }.bdev() else {
-        if !err_out.is_null() {
-            // SAFETY: caller provided valid `err_out`.
-            unsafe { *err_out = crate::util::error::KernelError::NoDevice.to_errno_neg() };
-        }
+        set_err(err_out, KernelError::NoDevice);
         return core::ptr::null_mut();
     };
     match buffer::bread(bdev, block, size as usize) {
         Ok(bh) => bh_into_raw(bh),
         Err(e) => {
-            if !err_out.is_null() {
-                // SAFETY: caller provided valid `err_out`.
-                unsafe { *err_out = e.to_errno_neg() };
-            }
+            set_err(err_out, e);
             core::ptr::null_mut()
         }
     }
@@ -385,19 +216,13 @@ pub unsafe extern "C" fn hk_bdev_getblk(
 ) -> *mut HkBh {
     // SAFETY: caller contract.
     let Some(bdev) = unsafe { sb_ref(sb) }.bdev() else {
-        if !err_out.is_null() {
-            // SAFETY: caller provided valid `err_out`.
-            unsafe { *err_out = crate::util::error::KernelError::NoDevice.to_errno_neg() };
-        }
+        set_err(err_out, KernelError::NoDevice);
         return core::ptr::null_mut();
     };
     match buffer::bdev_getblk(bdev, block, size as usize) {
         Ok(bh) => bh_into_raw(bh),
         Err(e) => {
-            if !err_out.is_null() {
-                // SAFETY: caller provided valid `err_out`.
-                unsafe { *err_out = e.to_errno_neg() };
-            }
+            set_err(err_out, e);
             core::ptr::null_mut()
         }
     }
@@ -430,10 +255,7 @@ pub unsafe extern "C" fn hk_bdev_bread_raw(
     match buffer::bread(&bd, block, size as usize) {
         Ok(bh) => bh_into_raw(bh),
         Err(e) => {
-            if !err_out.is_null() {
-                // SAFETY: caller provided valid `err_out`.
-                unsafe { *err_out = e.to_errno_neg() };
-            }
+            set_err(err_out, e);
             core::ptr::null_mut()
         }
     }
@@ -456,10 +278,7 @@ pub unsafe extern "C" fn hk_bdev_getblk_raw(
     match buffer::bdev_getblk(&bd, block, size as usize) {
         Ok(bh) => bh_into_raw(bh),
         Err(e) => {
-            if !err_out.is_null() {
-                // SAFETY: caller provided valid `err_out`.
-                unsafe { *err_out = e.to_errno_neg() };
-            }
+            set_err(err_out, e);
             core::ptr::null_mut()
         }
     }

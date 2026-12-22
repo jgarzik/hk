@@ -9,7 +9,9 @@ use crate::drv_abi::{
 use crate::err::{ENOMEM, ModResult};
 use crate::sync::ModuleOwner;
 
-pub use crate::drv_abi::{HK_CON_BOOT, HK_CON_CONSDEV, HK_CON_ENABLED, HK_CON_PRINTBUFFER};
+pub use crate::drv_abi::{
+    HK_CON_BOOT, HK_CON_CONSDEV, HK_CON_ENABLED, HK_CON_PRINTBUFFER, HkTtyTermios,
+};
 
 /// Standard wakeup threshold for TTY write buffers (Linux `WAKEUP_CHARS`).
 pub const WAKEUP_CHARS: usize = 256;

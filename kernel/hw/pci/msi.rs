@@ -331,16 +331,23 @@ pub enum PciIrqHandler<T: IrqHandler + 'static> {
 impl PciIrqVectors {
     /// Allocate between `min_vecs` and `max_vecs` interrupt vectors on `pci`
     /// using allowed modes in `flags` (`PCI_IRQ_MSIX | PCI_IRQ_MSI | PCI_IRQ_LEGACY`).
+    ///
+    /// When `cpus` is `Some` and non-empty, MSI-X vector `i` targets
+    /// `cpus[i % cpus.len()]` and classic MSI targets `cpus[0]`. When `None`
+    /// or empty, MSI-X vectors round-robin across possible CPUs and classic
+    /// MSI targets CPU 0.
     pub fn alloc(
         pci: &PciDevice,
         min_vecs: usize,
         max_vecs: usize,
         flags: u32,
+        cpus: Option<&[u32]>,
     ) -> Result<Arc<Self>, KernelError> {
         if min_vecs == 0 || max_vecs < min_vecs || (flags & PCI_IRQ_ALL_TYPES) == 0 {
             return Err(KernelError::InvalidArgument);
         }
 
+        let affinity = cpus.filter(|c| !c.is_empty());
         let mut last_err = KernelError::NoDevice;
 
         if flags & PCI_IRQ_MSIX != 0
@@ -350,11 +357,22 @@ impl PciIrqVectors {
             let mut n = max_vecs.min(cap_max);
             let nr_cpus = crate::cpu::nr_cpu_ids().max(1);
             loop {
-                let mut cpus = KVec::try_with_capacity(n)?;
-                for i in 0..n {
-                    cpus.try_push((i as u32) % nr_cpus)?;
-                }
-                match MsixVectors::enable(pci, &cpus) {
+                let res = if let Some(aff) = affinity
+                    && n <= aff.len()
+                {
+                    MsixVectors::enable(pci, &aff[..n])
+                } else {
+                    let mut target_cpus = KVec::try_with_capacity(n)?;
+                    for i in 0..n {
+                        let cpu = match affinity {
+                            Some(aff) => aff[i % aff.len()],
+                            None => (i as u32) % nr_cpus,
+                        };
+                        target_cpus.try_push(cpu)?;
+                    }
+                    MsixVectors::enable(pci, &target_cpus)
+                };
+                match res {
                     Ok(v) => {
                         let v_arc = try_arc(v)?;
                         return try_arc(Self {
@@ -373,7 +391,8 @@ impl PciIrqVectors {
         }
 
         if flags & PCI_IRQ_MSI != 0 {
-            match MsiVectors::enable(pci, min_vecs, max_vecs, 0) {
+            let target_cpu = affinity.map_or(0, |a| a[0]);
+            match MsiVectors::enable(pci, min_vecs, max_vecs, target_cpu) {
                 Ok(v) => {
                     let v_arc = try_arc(v)?;
                     return try_arc(Self {

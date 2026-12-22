@@ -551,7 +551,7 @@ pub(crate) mod ko {
                 return self.sync_cache().map_err(|_| EIO);
             }
             let mut pos = bio.sector() << SECTOR_SHIFT;
-            let nsegs = bio.seg_count();
+            let nsegs = bio.nr_segs();
             for idx in 0..nsegs {
                 let seg = bio.seg(idx).ok_or(EIO)?;
                 if !pos.is_multiple_of(ss) || !(seg.len as u64).is_multiple_of(ss) {
@@ -807,7 +807,8 @@ pub(crate) mod ko {
         let dctx_raw = Box::into_raw(dctx).cast::<c_void>();
         let disk_ops = HkDiskOps {
             ctx: dctx_raw,
-            submit_bio: sd_submit_bio,
+            submit_bio: Some(sd_submit_bio),
+            getgeo: None,
             ioctl: Some(sd_ioctl),
             drop_ctx: Some(sd_disk_drop),
             check_media: scsi_disk
@@ -829,7 +830,8 @@ pub(crate) mod ko {
                 false,
                 Some(&parent_ref),
                 Some(&scsi_disk.sdev.host.owner),
-                disk_ops,
+                None,
+                Some(disk_ops),
             )
         } {
             Ok(reg) => reg,

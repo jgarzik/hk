@@ -144,6 +144,40 @@ pub(crate) fn cstr_from_array(buf: &[u8]) -> Result<&str, KernelError> {
     core::str::from_utf8(&buf[..end]).map_err(|_| KernelError::ExecFormat)
 }
 
+/// Convert a positive or negative Linux errno from a `.ko` module into `KernelError`.
+#[inline]
+pub(in crate::module) fn errno_to_err(rc: i32) -> KernelError {
+    KernelError::from_errno(rc.unsigned_abs() as i32).unwrap_or(KernelError::Io)
+}
+
+/// Convert a C-ABI return code (`0` = Ok, non-zero = errno) into `Result<(), KernelError>`.
+#[inline]
+pub(in crate::module) fn errno_to_result(rc: i32) -> Result<(), KernelError> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(errno_to_err(rc))
+    }
+}
+
+/// Convert `Result<(), KernelError>` into a C-ABI return code (`0` or negative errno).
+#[inline]
+pub(in crate::module) fn err_to_i32(r: Result<(), KernelError>) -> i32 {
+    match r {
+        Ok(()) => 0,
+        Err(e) => e.to_errno_neg(),
+    }
+}
+
+/// Write a negative errno to `err_out` if non-null.
+#[inline]
+pub(in crate::module) fn set_err(err_out: *mut i32, e: KernelError) {
+    if !err_out.is_null() {
+        // SAFETY: caller provided a valid writable `err_out`.
+        unsafe { *err_out = e.to_errno_neg() };
+    }
+}
+
 /// Lookup an active module by name for callers holding a module reference
 /// (e.g. filesystem registration).
 pub fn current_loading_module() -> Option<Arc<Module>> {

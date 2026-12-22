@@ -38,14 +38,7 @@ use super::fs_abi::{
 };
 use super::fs_dio;
 use super::loader::{Module, ModuleRef, current_loading_module, try_module_get};
-
-fn errno_to_result(rc: i32) -> Result<(), KernelError> {
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(KernelError::from_errno(rc.unsigned_abs() as i32).unwrap_or(KernelError::Io))
-    }
-}
+use super::{errno_to_err, errno_to_result};
 
 fn ts_to_hk(ts: Timespec) -> HkTimespec {
     HkTimespec {
@@ -295,7 +288,7 @@ fn mod_d_revalidate(
             flags.bits(),
         );
         if rc < 0 {
-            return Err(KernelError::from_errno(-rc).unwrap_or(KernelError::Io));
+            return Err(errno_to_err(rc));
         }
         return Ok(rc != 0);
     }
@@ -567,7 +560,7 @@ impl ExportOps for ModuleFs {
             &raw mut err,
         );
         if err < 0 {
-            return Err(KernelError::from_errno(-err).unwrap_or(KernelError::Io));
+            return Err(errno_to_err(err));
         }
         if ptr.is_null() {
             return Ok(None);
@@ -731,9 +724,7 @@ impl InodeOps for ModuleFs {
             &raw mut err,
         );
         if ptr.is_null() {
-            return Err(
-                KernelError::from_errno(err.unsigned_abs() as i32).unwrap_or(KernelError::Io)
-            );
+            return Err(errno_to_err(err));
         }
         // SAFETY: `create` returns an owned `*mut HkInode`.
         Ok(unsafe { inode_from_raw(ptr) })
@@ -752,9 +743,7 @@ impl InodeOps for ModuleFs {
             &raw mut err,
         );
         if ptr.is_null() {
-            return Err(
-                KernelError::from_errno(err.unsigned_abs() as i32).unwrap_or(KernelError::Io)
-            );
+            return Err(errno_to_err(err));
         }
         // SAFETY: `mkdir` returns an owned `*mut HkInode`.
         Ok(unsafe { inode_from_raw(ptr) })
@@ -780,9 +769,7 @@ impl InodeOps for ModuleFs {
             &raw mut err,
         );
         if ptr.is_null() {
-            return Err(
-                KernelError::from_errno(err.unsigned_abs() as i32).unwrap_or(KernelError::Io)
-            );
+            return Err(errno_to_err(err));
         }
         // SAFETY: `mknod` returns an owned `*mut HkInode`.
         Ok(unsafe { inode_from_raw(ptr) })
@@ -802,9 +789,7 @@ impl InodeOps for ModuleFs {
             &raw mut err,
         );
         if ptr.is_null() {
-            return Err(
-                KernelError::from_errno(err.unsigned_abs() as i32).unwrap_or(KernelError::Io)
-            );
+            return Err(errno_to_err(err));
         }
         // SAFETY: `symlink` returns an owned `*mut HkInode`.
         Ok(unsafe { inode_from_raw(ptr) })
@@ -821,7 +806,7 @@ impl InodeOps for ModuleFs {
             buf.len(),
         );
         if n < 0 {
-            return Err(KernelError::from_errno((-n) as i32).unwrap_or(KernelError::Io));
+            return Err(errno_to_err(n as i32));
         }
         buf.truncate((n as usize).min(buf.len()));
         Ok(buf)
@@ -1004,7 +989,7 @@ impl InodeOps for ModuleFs {
             value.len(),
         );
         if n < 0 {
-            Err(KernelError::from_errno((-n) as i32).unwrap_or(KernelError::Io))
+            Err(errno_to_err(n as i32))
         } else {
             Ok(n as usize)
         }
@@ -1040,7 +1025,7 @@ impl InodeOps for ModuleFs {
             list.len(),
         );
         if n < 0 {
-            Err(KernelError::from_errno((-n) as i32).unwrap_or(KernelError::Io))
+            Err(errno_to_err(n as i32))
         } else {
             Ok(n as usize)
         }

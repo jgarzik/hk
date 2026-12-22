@@ -29,23 +29,11 @@ use crate::util::error::KernelError;
 use crate::util::kalloc::try_box;
 
 use super::drv_abi::*;
+pub(super) use super::{errno_to_err, set_err};
 
 // ============================================================================
 // Internal conversion helpers
 // ============================================================================
-
-#[inline]
-pub(super) fn errno_to_err(rc: i32) -> KernelError {
-    KernelError::from_errno(rc.unsigned_abs() as i32).unwrap_or(KernelError::Io)
-}
-
-#[inline]
-pub(super) fn set_err(err_out: *mut i32, e: KernelError) {
-    if !err_out.is_null() {
-        // SAFETY: caller provided a valid writable `err_out`.
-        unsafe { *err_out = e.to_errno_neg() };
-    }
-}
 
 /// Read a UTF-8 string slice from `(ptr, len)` passed across FFI.
 ///

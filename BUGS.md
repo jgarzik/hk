@@ -1031,9 +1031,10 @@ its own down to the URB.
   past a Bulk-Only reset there is no port reset (Linux
   `usb_stor_port_reset`, `usb_reset_device`) or SCSI error handler.
 - ftdi_sio: single-port output-only driver for the FT232 (0403:6001):
-  exposes `/dev/ttyUSB0` (major 188, minor 0) and registers as console
-  `ttyUSB0`, but has no usb-serial bus, no baud rate or modem control
-  requests, and the bulk IN endpoint is never read.
+  exposes `/dev/ttyUSB0` (major 188, minor 0), registers as console
+  `ttyUSB0`, and applies baud rate and data format via `set_termios`,
+  but has no usb-serial bus, no modem control (DTR/RTS) requests, and
+  the bulk IN endpoint is never read.
 
 ## /proc/<pid>/smaps gaps
 

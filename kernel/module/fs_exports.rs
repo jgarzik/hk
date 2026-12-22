@@ -17,7 +17,8 @@ use crate::fs::superblock::{SB_DIRSYNC, SB_SYNCHRONOUS, sb_flag_word};
 use crate::mm::cache::filemap;
 use crate::util::kalloc::try_arc;
 
-use super::blk_exports::{err_to_i32, inode_ref, sb_ref};
+use super::blk_exports::{inode_ref, sb_ref};
+use super::err_to_i32;
 use super::fs_abi::{
     HkBdev, HkDentry, HkDirCtx, HkFile, HkFsHandle, HkFsOps, HkInode, HkSb, HkTimespec,
 };

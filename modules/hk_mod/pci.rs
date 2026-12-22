@@ -7,15 +7,13 @@ use core::ffi::c_void;
 use crate::drv_abi::{
     HK_IRQ_HANDLED, HK_IRQ_NONE, HK_PCI_IRQ_ALL_TYPES, HK_PCI_IRQ_LEGACY, HK_PCI_IRQ_MODE_MSI,
     HK_PCI_IRQ_MODE_MSIX, HK_PCI_IRQ_MSI, HK_PCI_IRQ_MSIX, HkDevice, HkDriver, HkDriverOps,
-    HkMsixHandler, HkMsixVectors, HkPciId, HkPciIrqHandler, HkPciIrqVectors,
-    hk_pci_alloc_irq_vectors, hk_pci_bar_addr, hk_pci_bar_is_mmio, hk_pci_bar_size, hk_pci_bus_id,
-    hk_pci_cap_next, hk_pci_cfg_read8, hk_pci_cfg_read16, hk_pci_cfg_read32, hk_pci_cfg_write16,
-    hk_pci_cfg_write32, hk_pci_device_id, hk_pci_disable_device, hk_pci_disable_intel_ports,
-    hk_pci_driver_register, hk_pci_driver_unregister, hk_pci_enable_bus_master, hk_pci_enable_mem,
-    hk_pci_free_irq_vectors, hk_pci_irq_vector, hk_pci_irq_vectors_free_handler,
-    hk_pci_irq_vectors_len, hk_pci_irq_vectors_mode, hk_pci_irq_vectors_request,
-    hk_pci_msix_enable, hk_pci_msix_free_handler, hk_pci_msix_free_vectors, hk_pci_msix_len,
-    hk_pci_msix_request, hk_pci_set_power_d3hot, hk_pci_vendor_id,
+    HkPciId, HkPciIrqHandler, HkPciIrqVectors, hk_pci_alloc_irq_vectors, hk_pci_bar_addr,
+    hk_pci_bar_is_mmio, hk_pci_bar_size, hk_pci_bus_id, hk_pci_cap_next, hk_pci_cfg_read8,
+    hk_pci_cfg_read16, hk_pci_cfg_read32, hk_pci_cfg_write16, hk_pci_cfg_write32, hk_pci_device_id,
+    hk_pci_disable_device, hk_pci_driver_register, hk_pci_driver_unregister,
+    hk_pci_enable_bus_master, hk_pci_enable_mem, hk_pci_free_irq_vectors, hk_pci_irq_vector,
+    hk_pci_irq_vectors_free_handler, hk_pci_irq_vectors_len, hk_pci_irq_vectors_mode,
+    hk_pci_irq_vectors_request, hk_pci_set_power_d3hot, hk_pci_vendor_id,
 };
 use crate::err::{ENODEV, ENOMEM, ModResult};
 use crate::irq::{IrqRegistration, IrqReturn};
@@ -148,11 +146,6 @@ impl PciDev {
         unsafe { hk_pci_set_power_d3hot(self.raw) };
     }
 
-    pub fn disable_intel_ports(&self) {
-        // SAFETY: `self.raw` is live.
-        unsafe { hk_pci_disable_intel_ports(self.raw) };
-    }
-
     pub fn vendor_id(&self) -> u16 {
         // SAFETY: `self.raw` is live.
         unsafe { hk_pci_vendor_id(self.raw) }
@@ -205,17 +198,6 @@ impl PciDev {
         }
     }
 
-    /// Enable MSI-X with one vector per CPU in `cpus`.
-    pub fn enable_msix(&self, cpus: &[u32]) -> ModResult<MsixVectors> {
-        let mut err = ENOMEM;
-        // SAFETY: `self.raw` is live; `cpus` is readable.
-        let raw = unsafe { hk_pci_msix_enable(self.raw, cpus.as_ptr(), cpus.len(), &raw mut err) };
-        if raw.is_null() {
-            return Err(err);
-        }
-        Ok(MsixVectors { raw })
-    }
-
     /// Allocate `min_vecs..=max_vecs` interrupt vectors with automatic MSI-X ->
     /// MSI -> INTx fallback (Linux `pci_alloc_irq_vectors`).
     pub fn alloc_irq_vectors(
@@ -224,10 +206,37 @@ impl PciDev {
         max_vecs: u32,
         flags: u32,
     ) -> ModResult<PciIrqVectors> {
+        self.alloc_irq_vectors_affinity(min_vecs, max_vecs, flags, &[])
+    }
+
+    /// Allocate `min_vecs..=max_vecs` interrupt vectors with explicit per-vector
+    /// CPU affinity `cpus` (empty slice uses default affinity; Linux
+    /// `pci_alloc_irq_vectors_affinity`).
+    pub fn alloc_irq_vectors_affinity(
+        &self,
+        min_vecs: u32,
+        max_vecs: u32,
+        flags: u32,
+        cpus: &[u32],
+    ) -> ModResult<PciIrqVectors> {
         let mut err = ENOMEM;
-        // SAFETY: `self.raw` is live; `err` is writable.
-        let raw =
-            unsafe { hk_pci_alloc_irq_vectors(self.raw, min_vecs, max_vecs, flags, &raw mut err) };
+        let cpu_ptr = if cpus.is_empty() {
+            core::ptr::null()
+        } else {
+            cpus.as_ptr()
+        };
+        // SAFETY: `self.raw` is live; `cpus` is readable when non-empty; `err` is writable.
+        let raw = unsafe {
+            hk_pci_alloc_irq_vectors(
+                self.raw,
+                min_vecs,
+                max_vecs,
+                flags,
+                cpu_ptr,
+                cpus.len(),
+                &raw mut err,
+            )
+        };
         if raw.is_null() {
             return Err(err);
         }
@@ -291,101 +300,6 @@ impl Iterator for PciCapIter {
         } else {
             self.prev_pos = pos;
             Some((pos, id))
-        }
-    }
-}
-
-/// Enabled MSI-X vector set; dropping releases the vector table once all handlers drop.
-pub struct MsixVectors {
-    raw: *mut HkMsixVectors,
-}
-
-// SAFETY: `HkMsixVectors` wraps an `Arc<MsixVectors>` in the kernel.
-unsafe impl Send for MsixVectors {}
-// SAFETY: same as Send.
-unsafe impl Sync for MsixVectors {}
-
-impl MsixVectors {
-    pub fn len(&self) -> usize {
-        // SAFETY: `self.raw` is live.
-        unsafe { hk_pci_msix_len(self.raw) }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Register `handler` on MSI-X vector `index` and unmask it.
-    pub fn request<F: Fn(u32) -> IrqReturn + Send + Sync + 'static>(
-        &self,
-        index: usize,
-        handler: F,
-    ) -> ModResult<MsixHandler> {
-        /// # Safety
-        /// Invoked in IRQ context with `ctx` from `Box::into_raw`.
-        unsafe extern "C" fn tramp<F: Fn(u32) -> IrqReturn + Send + Sync + 'static>(
-            irq: u32,
-            ctx: *mut c_void,
-        ) -> i32 {
-            // SAFETY: `ctx` points to live `Box<F>` owned by the kernel MSI-X action.
-            match unsafe { (&*ctx.cast::<F>())(irq) } {
-                IrqReturn::Handled => HK_IRQ_HANDLED,
-                IrqReturn::None => HK_IRQ_NONE,
-            }
-        }
-        /// # Safety
-        /// Invoked once on handler teardown with `ctx` from `Box::into_raw`.
-        unsafe extern "C" fn drop_fn<F: Fn(u32) -> IrqReturn + Send + Sync + 'static>(
-            ctx: *mut c_void,
-        ) {
-            // SAFETY: `ctx` came from `Box::into_raw` below.
-            unsafe { drop(Box::from_raw(ctx.cast::<F>())) };
-        }
-        let boxed = try_box(handler)?;
-        let ctx = Box::into_raw(boxed).cast::<c_void>();
-        let mut err = ENOMEM;
-        // SAFETY: `self.raw` is live; `tramp` and `drop_fn` match `ctx`.
-        let raw = unsafe {
-            hk_pci_msix_request(
-                self.raw,
-                index,
-                tramp::<F>,
-                ctx,
-                Some(drop_fn::<F>),
-                &raw mut err,
-            )
-        };
-        if raw.is_null() {
-            return Err(err);
-        }
-        Ok(MsixHandler { raw })
-    }
-}
-
-impl Drop for MsixVectors {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            // SAFETY: `self.raw` came from `hk_pci_msix_enable`.
-            unsafe { hk_pci_msix_free_vectors(self.raw) };
-        }
-    }
-}
-
-/// Active MSI-X vector handler; dropping masks the entry and frees the IRQ.
-pub struct MsixHandler {
-    raw: *mut HkMsixHandler,
-}
-
-// SAFETY: `HkMsixHandler` owns a kernel `MsixHandler`.
-unsafe impl Send for MsixHandler {}
-// SAFETY: same as Send.
-unsafe impl Sync for MsixHandler {}
-
-impl Drop for MsixHandler {
-    fn drop(&mut self) {
-        if !self.raw.is_null() {
-            // SAFETY: `self.raw` came from `hk_pci_msix_request`.
-            unsafe { hk_pci_msix_free_handler(self.raw) };
         }
     }
 }
