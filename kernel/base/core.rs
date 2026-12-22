@@ -158,14 +158,11 @@ static DEVICES_LIST: Spinlock<crate::util::list::ArcList<DevKset>> =
 /// A device (Linux struct device)
 pub struct Device {
     name: SpinRwLock<Arc<str>>,
-    parent: Option<Arc<Device>>,
     /// Depth in the device hierarchy (0 for root devices), used to give
     /// `Device.lock` a per-bus/class/depth lockdep class so parent->child
     /// locking across subsystem locks (RTNL, Disk.open_mutex, USB/SCSI)
     /// does not alias into a single class.
     depth: u8,
-    pub bus: Option<Arc<BusType>>,
-    pub class: Option<Arc<Class>>,
     pub devt: Option<DevId>,
     devnode_fn: Option<fn(&Device) -> Option<DevNode>>,
     devnode_dyn: Option<DevnodeDynFn>,
@@ -183,9 +180,15 @@ pub struct Device {
     pub lock: Mutex<bool>,
     /// What `add` registered so far, for `del` and failure unwinding
     added: Spinlock<Added>,
-    driver: SpinRwLock<Option<Arc<Driver>>>,
-    /// The bound driver's state (Linux drvdata)
+    /// The bound driver's state (Linux drvdata). Declared before `driver`,
+    /// `bus`, `class`, and `parent` (and `devnode_dyn` / `data` above) so
+    /// `.ko` destructors run while owning `Arc<Module>` references remain
+    /// alive.
     bound: Spinlock<Option<Arc<dyn Bound>>>,
+    driver: SpinRwLock<Option<Arc<Driver>>>,
+    pub bus: Option<Arc<BusType>>,
+    pub class: Option<Arc<Class>>,
+    parent: Option<Arc<Device>>,
     /// On its bus's device klist (Linux p->knode_bus)
     pub(super) knode_bus: crate::util::klist::KlistNode,
     /// On `DEVICES_LIST` (Linux kobj.entry in devices_kset)

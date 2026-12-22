@@ -198,7 +198,7 @@ impl LinuxTimeval {
 
     /// Strictly validate as a relative timeout and compute an absolute
     /// deadline on `clock`, clamping overflow to [`KTIME_MAX`].
-    #[allow(dead_code)] // Part of canonical time::uapi API; covered by unit tests.
+    #[cfg(test)]
     pub fn to_rel_deadline(self, clock: ClockId) -> KernelResult<u64> {
         self.to_timespec()?.to_rel_deadline(clock)
     }

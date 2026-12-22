@@ -775,14 +775,13 @@ pub fn tick() {
 /// The ttys of the enabled consoles, in `CON_CONSDEV`-first list order
 /// (Linux `show_cons_active` reverses this so the preferred console is last).
 pub fn console_ttys() -> [Option<Arc<crate::tty::Tty>>; MAX_CONSOLES] {
-    let reg = CONSOLE_REGISTRY.lock();
+    // Snapshot under `CONSOLE_REGISTRY` and drop the IRQ spinlock before
+    // calling `.tty()`, which may allocate lazily (e.g. `VtConsole::tty`).
+    let snapshot = CONSOLE_REGISTRY.lock().enabled_consoles_snapshot();
     let mut out = [const { None }; MAX_CONSOLES];
     let mut idx = 0;
-    for entry in reg.consoles.iter().take(reg.count) {
-        if entry.flags.contains(ConsoleFlags::ENABLED)
-            && let Some(ref c) = entry.console
-            && let Some(tty) = c.tty()
-        {
+    for c in snapshot.iter().flatten() {
+        if let Some(tty) = c.tty() {
             out[idx] = Some(tty);
             idx += 1;
         }
@@ -793,16 +792,8 @@ pub fn console_ttys() -> [Option<Arc<crate::tty::Tty>>; MAX_CONSOLES] {
 /// The tty of the first enabled console with a tty binding: `/dev/console`'s
 /// target (Linux `console_device`).
 pub fn console_device() -> Option<Arc<crate::tty::Tty>> {
-    let reg = CONSOLE_REGISTRY.lock();
-    for entry in reg.consoles.iter().take(reg.count) {
-        if entry.flags.contains(ConsoleFlags::ENABLED)
-            && let Some(ref c) = entry.console
-            && let Some(tty) = c.tty()
-        {
-            return Some(tty);
-        }
-    }
-    None
+    let snapshot = CONSOLE_REGISTRY.lock().enabled_consoles_snapshot();
+    snapshot.into_iter().flatten().find_map(|c| c.tty())
 }
 
 /// Early boot console (`CON_BOOT`) registered only when `earlycon` or
@@ -847,38 +838,22 @@ pub fn init_null_console() {
 /// Format `/proc/consoles` (Linux fs/proc/consoles.c `show_console_dev`)
 pub fn proc_consoles() -> alloc::vec::Vec<u8> {
     use core::fmt::Write;
-    #[derive(Clone, Copy)]
-    struct Snap {
-        name: [u8; 32],
-        name_len: usize,
-        flags: ConsoleFlags,
-        dev: Option<crate::fs::chardev::DevId>,
-    }
-    let mut snap: [Option<Snap>; MAX_CONSOLES] = [None; MAX_CONSOLES];
+    let mut snap: [Option<(ConsoleRef, ConsoleFlags)>; MAX_CONSOLES] =
+        [const { None }; MAX_CONSOLES];
     let mut n = 0usize;
     {
         let reg = CONSOLE_REGISTRY.lock();
         for entry in &reg.consoles[..reg.count] {
             if let Some(ref con) = entry.console {
-                let bytes = con.name().as_bytes();
-                let mut name = [0u8; 32];
-                let name_len = bytes.len().min(name.len());
-                name[..name_len].copy_from_slice(&bytes[..name_len]);
-                snap[n] = Some(Snap {
-                    name,
-                    name_len,
-                    flags: entry.flags,
-                    dev: con.tty().map(|t| t.dev()),
-                });
+                snap[n] = Some((con.clone(), entry.flags));
                 n += 1;
             }
         }
     }
     let mut out = alloc::string::String::new();
-    for item in snap[..n].iter().flatten() {
-        let name = core::str::from_utf8(&item.name[..item.name_len]).unwrap_or("?");
-        let flags = item.flags;
-        let dev = item.dev;
+    for (con, flags) in snap[..n].iter().flatten() {
+        let name = con.name();
+        let dev = con.tty().map(|t| t.dev());
         let f_en = if flags.contains(ConsoleFlags::ENABLED) {
             'E'
         } else {
