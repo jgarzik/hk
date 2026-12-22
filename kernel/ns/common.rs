@@ -3,17 +3,21 @@
 //! and [`NsRef`], a counted reference to a namespace of any type with
 //! its type's operations
 //!
-//! Active references (Linux __ns_ref_active, kernel/nscommon.c): a
-//! namespace is in active use while something holds one, as opposed to
-//! merely being kept in memory by a counted reference. An nsproxy holds
-//! one on each of its namespaces once installed on a task, a task in
-//! the task list one on its user namespace, a `Pid` one on the
-//! namespace it was made in, and an nsfs inode one on its namespace
-//! ([`Namespace::active_get`] callers). The namespace tree hands out
-//! only active namespaces (listns(2), Linux ns_get_unless_inactive).
-//! A namespace's first active reference takes one on its owning user
-//! namespace and its last puts that one, up the chain of owners; the
-//! initial namespaces are always active and never counted.
+//! Active references (Linux `__ns_ref_active`, `kernel/nscommon.c`): a
+//! namespace is in active use while at least one [`NsActive<T>`] guard
+//! exists, as opposed to merely being kept in memory by a passive `Arc<T>`.
+//! An `NsProxy` holds `NsActive<T>` for each of its non-user namespaces, a
+//! listed task holds `NsActive<UserNamespace>` in `TaskInner.user_ns`, a
+//! hashed `Pid` holds `NsActive<PidNamespace>`, an nsfs inode holds an
+//! [`ActiveNsRef`], and network sockets/procfs entries hold `NetRef`
+//! (`NsActive<NetNamespace>`). Because active counts are exclusively
+//! managed by [`NsActive<T>`]'s constructors, `Clone`, and `Drop`, leaked
+//! or double-put active references are impossible by construction. The
+//! namespace tree hands out only active namespaces (`listns(2)`, Linux
+//! `ns_get_unless_inactive`). A namespace's first active reference takes
+//! one on its owning user namespace and its last puts that one, up the
+//! chain of owners; the initial namespaces are always active and never
+//! counted.
 //!
 //! Locking: `stashed` is an atomic pointer, set by a compare-exchange
 //! and cleared the same way by the dentry's kill (`fs::nsfs`); a reader
@@ -116,6 +120,24 @@ impl NsCommon {
         prev == 0
     }
 
+    /// Increment the active count only if it is currently non-zero
+    /// (Linux `refcount_inc_not_zero`).
+    fn active_try_inc(&self) -> bool {
+        let mut n = self.active.load(Ordering::Relaxed);
+        loop {
+            if n == 0 {
+                return false;
+            }
+            match self
+                .active
+                .compare_exchange_weak(n, n + 1, Ordering::Acquire, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(cur) => n = cur,
+            }
+        }
+    }
+
     /// One active reference fewer; true if it was the last (Linux
     /// atomic_dec_and_test)
     fn active_dec(&self) -> bool {
@@ -124,51 +146,123 @@ impl NsCommon {
         debug_assert!(prev != 0, "ns: active count underflow, id {}", self.ns_id);
         prev == 1
     }
+
+    /// Current active reference count (for diagnostics/tests).
+    #[cfg(test)]
+    pub fn active_count(&self) -> u32 {
+        self.active.load(Ordering::Acquire)
+    }
 }
 
-/// A namespace of any type, for its active references (Linux struct
-/// ns_common with ops->owner)
-pub trait Namespace {
+/// Take an active reference (Linux `__ns_ref_active_get`): a first one
+/// takes one on its owner, and so on up the owners until one was
+/// already active. Any context: atomics only.
+fn active_get<T: Namespace>(ns: &T) {
+    let c = ns.ns_common();
+    if c.is_init() || !c.active_inc() {
+        return;
+    }
+    let mut owner = ns.ns_owner();
+    // Linux ns_owner skips the initial user namespace: always active
+    while let Some(u) = owner.filter(|u| !u.ns.is_init()) {
+        if !u.ns.active_inc() {
+            return;
+        }
+        owner = u.parent.as_deref();
+    }
+}
+
+/// Put an active reference (Linux `__ns_ref_active_put`): the last one
+/// puts its owner's, and so on up while each was the last. Returns
+/// `true` iff this put took a non-initial namespace's active count from
+/// 1 to 0. Any context.
+fn active_put<T: Namespace>(ns: &T) -> bool {
+    let c = ns.ns_common();
+    if c.is_init() || !c.active_dec() {
+        return false;
+    }
+    let mut owner = ns.ns_owner();
+    while let Some(u) = owner.filter(|u| !u.ns.is_init()) {
+        if !u.ns.active_dec() {
+            break;
+        }
+        owner = u.parent.as_deref();
+    }
+    true
+}
+
+/// A namespace of any type, for its active references (Linux `struct
+/// ns_common` with `ops->owner`).
+pub trait Namespace: Sized {
     /// Its common part
     fn ns_common(&self) -> &NsCommon;
 
-    /// The user namespace that owns it (Linux ns_owner's ops->owner): a
-    /// user namespace's parent, None for the initial user namespace
+    /// The user namespace that owns it (Linux `ns_owner`'s `ops->owner`): a
+    /// user namespace's parent, `None` for the initial user namespace.
     fn ns_owner(&self) -> Option<&UserNamespace>;
 
-    /// Take an active reference (Linux __ns_ref_active_get): a first one
-    /// takes one on its owner, and so on up the owners until one was
-    /// already active. Any context: atomics only.
-    fn active_get(&self) {
-        let c = self.ns_common();
-        if c.is_init() || !c.active_inc() {
-            return;
-        }
-        let mut owner = self.ns_owner();
-        // Linux ns_owner skips the initial user namespace: always active
-        while let Some(u) = owner.filter(|u| !u.ns.is_init()) {
-            if !u.ns.active_inc() {
-                return;
-            }
-            owner = u.parent.as_deref();
-        }
+    /// Hook invoked when the last [`NsActive<Self>`] drops (active count
+    /// reaches 0 on a non-initial namespace), receiving the passive `Arc`.
+    ///
+    /// Most namespaces do nothing (their teardown runs in `Drop` when the
+    /// last passive `Arc` drops); `NetNamespace` queues `cleanup_net`.
+    fn on_last_active(_ns: Arc<Self>) {}
+}
+
+/// RAII guard for an active reference to a namespace `T` (Linux
+/// `__ns_ref_active_get` / `__ns_ref_active_put`, and `get_net` / `put_net`).
+///
+/// While at least one `NsActive<T>` exists, the namespace is active in
+/// `ns::tree` and keeps its owning user-namespace chain active. It derefs
+/// to `T`; [`passive`](Self::passive) borrows the underlying `Arc<T>`
+/// (passive reference, keeping memory alive without keeping the namespace
+/// active). Cloning takes a new active reference; dropping puts it and
+/// invokes [`Namespace::on_last_active`] when the last active reference goes.
+pub struct NsActive<T: Namespace>(Option<Arc<T>>);
+
+impl<T: Namespace> NsActive<T> {
+    /// Acquire an active reference unconditionally (for an initial or
+    /// newly created namespace, or when activating an existing namespace
+    /// into an nsproxy / nsfs inode / pid / task).
+    pub fn new_initial(ns: Arc<T>) -> Self {
+        active_get(&*ns);
+        Self(Some(ns))
     }
 
-    /// Put an active reference (Linux __ns_ref_active_put): the last one
-    /// puts its owner's, and so on up while each was the last. The
-    /// holder keeps a counted reference, which keeps the owners in
-    /// memory. Any context.
-    fn active_put(&self) {
-        let c = self.ns_common();
-        if c.is_init() || !c.active_dec() {
-            return;
-        }
-        let mut owner = self.ns_owner();
-        while let Some(u) = owner.filter(|u| !u.ns.is_init()) {
-            if !u.ns.active_dec() {
-                return;
-            }
-            owner = u.parent.as_deref();
+    /// Acquire an active reference only if `ns` is currently active
+    /// (`active > 0` or an initial namespace), returning `None` once its
+    /// active count has reached 0 (Linux `maybe_get_net` / `refcount_inc_not_zero`).
+    pub fn try_new(ns: Arc<T>) -> Option<Self> {
+        let c = ns.ns_common();
+        (c.is_init() || c.active_try_inc()).then(|| Self(Some(ns)))
+    }
+
+    /// Borrow the underlying passive `Arc<T>` reference.
+    pub fn passive(&self) -> &Arc<T> {
+        self.0.as_ref().expect("NsActive: taken")
+    }
+}
+
+impl<T: Namespace> core::ops::Deref for NsActive<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.passive()
+    }
+}
+
+impl<T: Namespace> Clone for NsActive<T> {
+    fn clone(&self) -> Self {
+        let arc = Arc::clone(self.passive());
+        active_get(&*arc);
+        Self(Some(arc))
+    }
+}
+
+impl<T: Namespace> Drop for NsActive<T> {
+    fn drop(&mut self) {
+        let Some(ns) = self.0.take() else { return };
+        if active_put(&*ns) {
+            T::on_last_active(ns);
         }
     }
 }
@@ -187,14 +281,7 @@ macro_rules! owned_namespace {
     )*};
 }
 
-owned_namespace!(
-    MntNamespace,
-    UtsNamespace,
-    IpcNamespace,
-    super::NetNamespace,
-    PidNamespace,
-    CgroupNamespace
-);
+owned_namespace!(UtsNamespace, IpcNamespace, PidNamespace, CgroupNamespace);
 
 impl Namespace for UserNamespace {
     fn ns_common(&self) -> &NsCommon {
@@ -202,23 +289,6 @@ impl Namespace for UserNamespace {
     }
     fn ns_owner(&self) -> Option<&UserNamespace> {
         self.parent.as_deref()
-    }
-}
-
-impl Namespace for NsRef {
-    fn ns_common(&self) -> &NsCommon {
-        self.common()
-    }
-    fn ns_owner(&self) -> Option<&UserNamespace> {
-        match self {
-            Self::Mnt(n) => n.ns_owner(),
-            Self::Uts(n) => n.ns_owner(),
-            Self::Ipc(n) => n.ns_owner(),
-            Self::Net(n) => (**n).ns_owner(),
-            Self::Pid(n) => n.ns_owner(),
-            Self::User(n) => n.ns_owner(),
-            Self::Cgroup(n) => n.ns_owner(),
-        }
     }
 }
 
@@ -335,5 +405,153 @@ impl NsRef {
     #[cfg(test)]
     pub fn ptr_eq(&self, other: &Self) -> bool {
         core::ptr::eq(self.common(), other.common())
+    }
+}
+
+/// Type-erased active namespace guard, pairing each namespace variant with
+/// [`NsActive<T>`] so nsfs inodes automatically release their active
+/// reference on eviction or drop.
+#[derive(Clone)]
+pub enum ActiveNsRef {
+    Mnt(NsActive<MntNamespace>),
+    Uts(NsActive<UtsNamespace>),
+    Ipc(NsActive<IpcNamespace>),
+    Net(NetRef),
+    Pid(NsActive<PidNamespace>),
+    User(NsActive<UserNamespace>),
+    Cgroup(NsActive<CgroupNamespace>),
+}
+
+impl ActiveNsRef {
+    /// Activate any [`NsRef`] into an RAII active guard.
+    pub fn from_ns_ref(ns: NsRef) -> Self {
+        match ns {
+            NsRef::Mnt(n) => Self::Mnt(NsActive::new_initial(n)),
+            NsRef::Uts(n) => Self::Uts(NsActive::new_initial(n)),
+            NsRef::Ipc(n) => Self::Ipc(NsActive::new_initial(n)),
+            NsRef::Net(n) => Self::Net(n),
+            NsRef::Pid(n) => Self::Pid(NsActive::new_initial(n)),
+            NsRef::User(n) => Self::User(NsActive::new_initial(n)),
+            NsRef::Cgroup(n) => Self::Cgroup(NsActive::new_initial(n)),
+        }
+    }
+
+    /// Return a counted [`NsRef`] for the underlying namespace.
+    pub fn to_ns_ref(&self) -> NsRef {
+        match self {
+            Self::Mnt(n) => NsRef::Mnt(n.passive().clone()),
+            Self::Uts(n) => NsRef::Uts(n.passive().clone()),
+            Self::Ipc(n) => NsRef::Ipc(n.passive().clone()),
+            Self::Net(n) => NsRef::Net(n.clone()),
+            Self::Pid(n) => NsRef::Pid(n.passive().clone()),
+            Self::User(n) => NsRef::User(n.passive().clone()),
+            Self::Cgroup(n) => NsRef::Cgroup(n.passive().clone()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ns::{INIT_USER_NS, INIT_UTS_NS, UidGidMap};
+    use crate::util::kalloc::try_arc;
+
+    struct DummyNs {
+        ns: NsCommon,
+        owner: Arc<UserNamespace>,
+        last_active_hits: AtomicU32,
+    }
+
+    impl Namespace for DummyNs {
+        fn ns_common(&self) -> &NsCommon {
+            &self.ns
+        }
+
+        fn ns_owner(&self) -> Option<&UserNamespace> {
+            Some(&self.owner)
+        }
+
+        fn on_last_active(ns: Arc<Self>) {
+            ns.last_active_hits.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn make_child_user_ns() -> Arc<UserNamespace> {
+        try_arc(UserNamespace {
+            uid_map: UidGidMap::default(),
+            gid_map: UidGidMap::default(),
+            level: 1,
+            parent: Some(INIT_USER_NS.clone()),
+            owner: 0,
+            ns: NsCommon::new(Inum::alloc().unwrap()),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn ns_active_tracks_refcount_owner_and_try_new() {
+        let owner = make_child_user_ns();
+        let raw = try_arc(DummyNs {
+            ns: NsCommon::new(Inum::alloc().unwrap()),
+            owner: owner.clone(),
+            last_active_hits: AtomicU32::new(0),
+        })
+        .unwrap();
+
+        // Starts inactive: try_new returns None
+        assert!(!raw.ns.is_active());
+        assert_eq!(raw.ns.active_count(), 0);
+        assert_eq!(owner.ns.active_count(), 0);
+        assert!(NsActive::try_new(raw.clone()).is_none());
+
+        // First active ref via new_initial activates both ns and its owner
+        let a1 = NsActive::new_initial(raw.clone());
+        assert!(a1.ns.is_active());
+        assert_eq!(raw.ns.active_count(), 1);
+        assert_eq!(owner.ns.active_count(), 1);
+        assert!(Arc::ptr_eq(a1.passive(), &raw));
+
+        // Clone increments active count without double-counting owner
+        let a2 = a1.clone();
+        assert_eq!(raw.ns.active_count(), 2);
+        assert_eq!(owner.ns.active_count(), 1);
+
+        // try_new succeeds while active
+        let a3 = NsActive::try_new(raw.clone()).expect("live ns should succeed");
+        assert_eq!(raw.ns.active_count(), 3);
+        assert_eq!(owner.ns.active_count(), 1);
+
+        // Dropping non-last refs decrements count exactly once each, no on_last_active
+        drop(a3);
+        assert_eq!(raw.ns.active_count(), 2);
+        assert_eq!(raw.last_active_hits.load(Ordering::Acquire), 0);
+        assert!(owner.ns.is_active());
+
+        drop(a2);
+        assert_eq!(raw.ns.active_count(), 1);
+        assert_eq!(raw.last_active_hits.load(Ordering::Acquire), 0);
+        assert!(owner.ns.is_active());
+
+        // Dropping last ref deactivates ns and owner and runs on_last_active once
+        drop(a1);
+        assert_eq!(raw.ns.active_count(), 0);
+        assert!(!raw.ns.is_active());
+        assert_eq!(owner.ns.active_count(), 0);
+        assert!(!owner.ns.is_active());
+        assert_eq!(raw.last_active_hits.load(Ordering::Acquire), 1);
+
+        // Once active count hits 0, try_new returns None
+        assert!(NsActive::try_new(raw.clone()).is_none());
+    }
+
+    #[test]
+    fn ns_active_initial_namespace_always_active() {
+        let a1 = NsActive::new_initial(INIT_UTS_NS.clone());
+        let a2 = NsActive::try_new(INIT_UTS_NS.clone()).expect("init ns always active");
+        let a3 = a1.clone();
+        assert_eq!(INIT_UTS_NS.ns.active_count(), 1);
+        drop((a1, a2, a3));
+        assert!(INIT_UTS_NS.ns.is_active());
+        assert_eq!(INIT_UTS_NS.ns.active_count(), 1);
     }
 }

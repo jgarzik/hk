@@ -18,8 +18,9 @@ use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
+use crate::ns::{INIT_USER_NS, Namespace, NsActive, NsCommon, NsRef, UserNamespace, inum, tree};
 use crate::sync::IrqSpinlock;
 use crate::sync::SpinRwLock;
 use crate::task::workqueue::{Work, Workqueue};
@@ -58,10 +59,10 @@ pub struct NetNamespace {
     pub hash_mix: u32,
 
     /// Its inode number and nsfs dentry (Linux ns)
-    pub ns: super::NsCommon,
+    pub ns: NsCommon,
 
     /// The user namespace that owns it (Linux net->user_ns)
-    pub user_ns: Arc<super::UserNamespace>,
+    pub user_ns: Arc<UserNamespace>,
 
     /// Network devices in this namespace, by ascending ifindex (Linux
     /// dev_base_head and dev_by_index, whose order dumps use): read under
@@ -164,71 +165,42 @@ pub struct NetNamespace {
     /// Loopback device for this namespace
     loopback: SpinRwLock<Option<Arc<NetDevice>>>,
 
-    /// Active references (Linux net->ns.count: [`NetRef`]s, held by
-    /// tasks' nsproxies and user sockets); the `Arc` count is the
-    /// passive one (Linux net->passive: the memory)
-    active: AtomicUsize,
-
     /// Next on `CLEANUP_LIST` once inactive (Linux net->cleanup_list)
     cleanup_next: AtomicPtr<NetNamespace>,
 }
 
-/// An active reference to a network namespace (Linux get_net/put_net):
+/// An active reference to a network namespace (Linux `get_net`/`put_net`):
 /// while one exists the namespace is listed and keeps its devices. It
-/// derefs to the namespace; [`passive`](Self::passive) is the `Arc`
-/// under it (a passive reference, Linux net->passive: the memory only),
-/// cloned only by holders that must not keep the namespace alive
-/// (TIME_WAIT entries, devices' back pointers). Dropping the last one queues the
-/// namespace's teardown (Linux __put_net -> cleanup_net) and allocates
-/// nothing: any context.
-pub struct NetRef(Option<Arc<NetNamespace>>);
+/// derefs to the namespace; `passive()` borrows the `Arc` under it
+/// (Linux `net->passive`: memory only), cloned only by holders that must
+/// not keep the namespace alive (TIME_WAIT entries, devices' back
+/// pointers). Dropping the last one queues the namespace's teardown
+/// (Linux `__put_net` -> `cleanup_net`) via [`Namespace::on_last_active`]
+/// and allocates nothing: any context.
+pub type NetRef = NsActive<NetNamespace>;
 
-impl NetRef {
-    /// The first active reference of a new namespace
-    fn first(ns: Arc<NetNamespace>) -> Self {
-        ns.active.store(1, Ordering::Release);
-        Self(Some(ns))
+impl Namespace for NetNamespace {
+    fn ns_common(&self) -> &NsCommon {
+        &self.ns
     }
 
-    /// The passive reference under it (Linux net->passive)
-    pub fn passive(&self) -> &Arc<NetNamespace> {
-        self.0.as_ref().expect("NetRef: taken")
+    fn ns_owner(&self) -> Option<&UserNamespace> {
+        Some(&self.user_ns)
     }
-}
 
-impl core::ops::Deref for NetRef {
-    type Target = NetNamespace;
-    fn deref(&self) -> &NetNamespace {
-        self.passive()
-    }
-}
-
-impl Clone for NetRef {
-    /// Linux get_net: the holder keeps one already
-    fn clone(&self) -> Self {
-        self.active.fetch_add(1, Ordering::Relaxed);
-        Self(Some(self.passive().clone()))
-    }
-}
-
-impl Drop for NetRef {
-    /// Linux put_net: the last one queues the teardown
-    fn drop(&mut self) {
-        let Some(a) = self.0.take() else { return };
-        if a.active.fetch_sub(1, Ordering::AcqRel) == 1 {
-            put_net_last(a);
-        }
+    fn on_last_active(ns: Arc<Self>) {
+        put_net_last(ns);
     }
 }
 
 impl NetNamespace {
     /// Create a new network namespace owned by `user_ns` with loopback
     /// device, or ENOMEM (Linux copy_net_ns -> setup_net)
-    pub fn create(user_ns: &Arc<super::UserNamespace>) -> Result<NetRef, KernelError> {
+    pub fn create(user_ns: &Arc<UserNamespace>) -> Result<NetRef, KernelError> {
         // The device first: nothing to undo but itself
         let lo = try_arc(loopback_device(try_arc(LoopbackOps)?))?;
-        let nodes = super::tree::Nodes::new()?;
-        let common = super::NsCommon::new(super::inum::Inum::alloc()?);
+        let nodes = tree::Nodes::new()?;
+        let common = NsCommon::new(inum::Inum::alloc()?);
         let ns = Self::fresh_arc(common, user_ns.clone())?;
         // Linux tcp_sk_init: init_net's default congestion control
         let ca = crate::net::INIT_NET_NS
@@ -263,21 +235,18 @@ impl NetNamespace {
     /// The initial namespace (boot: failure cannot be reported)
     fn new_init() -> NetRef {
         let ns = Self::fresh_arc(
-            super::NsCommon::init(super::inum::Inum::fixed(super::inum::NET_INIT)),
-            super::INIT_USER_NS.clone(),
+            NsCommon::init(inum::Inum::fixed(inum::NET_INIT)),
+            INIT_USER_NS.clone(),
         )
         .expect("init_net: no memory at boot");
         let lo = arc_nofail(loopback_device(arc_nofail(LoopbackOps)));
-        Self::attach(ns, lo, super::tree::Nodes::nofail())
+        Self::attach(ns, lo, tree::Nodes::nofail())
     }
 
     /// Allocate and initialize a namespace directly inside an `Arc` via
     /// `try_arc_with` so the ~1.5 KiB `NetNamespace` never sits on the stack.
     #[inline(never)]
-    fn fresh_arc(
-        ns: super::NsCommon,
-        user_ns: Arc<super::UserNamespace>,
-    ) -> Result<Arc<Self>, KernelError> {
+    fn fresh_arc(ns: NsCommon, user_ns: Arc<UserNamespace>) -> Result<Arc<Self>, KernelError> {
         let fib = Fib::new()?;
         let fib6 = crate::net::inet6::fib::Fib6::new()?;
         let sysctls = try_arc(Default::default())?;
@@ -328,7 +297,6 @@ impl NetNamespace {
             mib,
             tcp_net,
             loopback: SpinRwLock::new(None),
-            active: AtomicUsize::new(0),
             cleanup_next: AtomicPtr::new(null_mut()),
         })
     }
@@ -337,17 +305,17 @@ impl NetNamespace {
     /// loopback device `lo`. Register `lo` and publish `ns.loopback` BEFORE
     /// inserting `ns` into `NET_NAMESPACE_LIST` / `NS_TREE` so concurrent
     /// walkers never observe a namespace without its loopback device.
-    fn attach(ns: Arc<Self>, lo: Arc<NetDevice>, nodes: super::tree::Nodes) -> NetRef {
+    fn attach(ns: Arc<Self>, lo: Arc<NetDevice>, nodes: tree::Nodes) -> NetRef {
         // Loopback device: ifindex 1, down and without addresses until
         // brought up (then 127.0.0.1/8, like Linux); namespace not yet visible.
         let _ = ns.register_device_inner(None, Arc::clone(&lo), 0);
         *ns.loopback.write() = Some(lo);
 
-        let ns = NetRef::first(ns);
+        let ns = NsActive::new_initial(ns);
         // Linux setup_net: ns_tree_add_raw and list_add_tail_rcu under
         // net_rwsem (write); `cleanup_net` unlists it
         let mut l = NET_NAMESPACE_LIST.write();
-        super::tree::add(&super::NsRef::Net(ns.clone()), nodes);
+        tree::add(&NsRef::Net(ns.clone()), nodes);
         l.push(Arc::downgrade(ns.passive()));
         drop(l);
 
@@ -358,7 +326,7 @@ impl NetNamespace {
     ///
     /// Network namespaces don't copy state - new namespace starts fresh
     /// with only loopback device (unlike mount namespace which clones tree).
-    pub fn clone_ns(&self, user_ns: &Arc<super::UserNamespace>) -> Result<NetRef, KernelError> {
+    pub fn clone_ns(&self, user_ns: &Arc<UserNamespace>) -> Result<NetRef, KernelError> {
         Self::create(user_ns)
     }
 
@@ -366,19 +334,7 @@ impl NetNamespace {
     /// maybe_get_net: refcount_inc_not_zero), for a walker that reached
     /// it through a passive one
     pub fn maybe_get(self: &Arc<Self>) -> Option<NetRef> {
-        let mut n = self.active.load(Ordering::Relaxed);
-        loop {
-            if n == 0 {
-                return None;
-            }
-            match self
-                .active
-                .compare_exchange_weak(n, n + 1, Ordering::Acquire, Ordering::Relaxed)
-            {
-                Ok(_) => return Some(NetRef(Some(self.clone()))),
-                Err(cur) => n = cur,
-            }
-        }
+        NsActive::try_new(Arc::clone(self))
     }
 
     // ========================================================================
@@ -699,7 +655,7 @@ fn cleanup_net() {
     // net_rwsem (write)
     let mut l = NET_NAMESPACE_LIST.write();
     for net in &nets {
-        super::tree::remove(&net.ns);
+        tree::remove(&net.ns);
     }
     l.retain(|w| {
         !nets
@@ -748,7 +704,7 @@ pub fn for_each_net(mut f: impl FnMut(&Arc<NetNamespace>)) {
 pub fn get_net_ns_by_pid(pid: u32) -> Result<NetRef, KernelError> {
     let t =
         crate::task::tasklist::find_task_by_vpid(u64::from(pid)).ok_or(KernelError::NoProcess)?;
-    let np = super::get_task_ns(&t).ok_or(KernelError::NoProcess)?;
+    let np = crate::ns::get_task_ns(&t).ok_or(KernelError::NoProcess)?;
     Ok(np.net_ns.clone())
 }
 
@@ -758,7 +714,7 @@ pub fn get_net_ns_by_fd(fd: u32) -> Result<NetRef, KernelError> {
     use crate::fs::filesystems::pseudo::nsfs;
     let file = crate::fs::io::fget(crate::task::Fd::from_raw(fd.cast_signed()))?;
     if nsfs::proc_ns_file(&file)
-        && let Some(super::NsRef::Net(n)) = file.get_inode().and_then(|i| nsfs::get_proc_ns(&i))
+        && let Some(NsRef::Net(n)) = file.get_inode().and_then(|i| nsfs::get_proc_ns(&i))
     {
         return Ok(n);
     }

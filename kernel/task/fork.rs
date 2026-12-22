@@ -665,7 +665,7 @@ fn clone_flags_ok(config: &CloneConfig, me: &Cur) -> KernelResult<()> {
     // A thread stays in its group's pid namespace: CLONE_THREAD with
     // CLONE_NEWPID or CLONE_NEWUSER, or after an unshare(CLONE_NEWPID)
     if flags & CLONE_THREAD != 0 {
-        let for_children = me.nsproxy().map(|ns| Arc::as_ptr(&ns.pid_ns));
+        let for_children = me.nsproxy().map(|ns| Arc::as_ptr(ns.pid_ns.passive()));
         let own: *const crate::ns::PidNamespace = me.pid_ns();
         if flags & (CLONE_NEWPID | CLONE_NEWUSER) != 0 || for_children.is_some_and(|p| p != own) {
             return Err(KernelError::InvalidArgument);
@@ -735,7 +735,9 @@ fn alloc_task_struct(spec: &CopySpec<'_>) -> KernelResult<UnpublishedTask> {
                 alloc: TaskAlloc::named(b"kworker/umh"),
                 sig: crate::signal::TaskSignalState::new(),
                 inner: TaskInner {
-                    user_ns: Some(crate::ns::INIT_USER_NS.clone()),
+                    user_ns: Some(crate::ns::NsActive::new_initial(
+                        crate::ns::INIT_USER_NS.clone(),
+                    )),
                     exit_signal: crate::signal::ExitSignal::NONE,
                     ..TaskInner::new(ArchPageTable::kernel_root())
                 },
@@ -758,7 +760,9 @@ fn alloc_task_struct(spec: &CopySpec<'_>) -> KernelResult<UnpublishedTask> {
                 alloc: TaskAlloc::named(b"init"),
                 sig: crate::signal::TaskSignalState::new(),
                 inner: TaskInner {
-                    user_ns: Some(crate::ns::INIT_USER_NS.clone()),
+                    user_ns: Some(crate::ns::NsActive::new_initial(
+                        crate::ns::INIT_USER_NS.clone(),
+                    )),
                     exit_signal: crate::signal::ExitSignal::SIGCHLD,
                     ..TaskInner::new(pgd)
                 },
@@ -970,7 +974,7 @@ fn alloc_fork_pid(
 ) -> KernelResult<Arc<crate::task::pid::Pid>> {
     let set_tid = &config.set_tid[..config.set_tid_size];
     check_set_tid(&ns.pid_ns, set_tid)?;
-    crate::task::pid::alloc_pid_nr(&ns.pid_ns, set_tid)
+    crate::task::pid::alloc_pid_nr(ns.pid_ns.passive(), set_tid)
 }
 
 /// Unified Linux-shaped `copy_process` entry point for ALL task creation:
@@ -1112,7 +1116,7 @@ pub fn copy_process(spec: CopySpec<'_>) -> KernelResult<TaskRef> {
             copy_mm(guard.task_mut(), &me, config.flags)?;
             let child_ns = crate::ns::fork_nsproxy(config.flags, guard.fs_ref())?;
             if let Some(inner) = guard.task_mut().inner.get_mut() {
-                inner.user_ns = Some(child_ns.user_ns.clone());
+                inner.user_ns = Some(crate::ns::NsActive::new_initial(child_ns.user_ns.clone()));
             }
             guard.set_nsproxy(child_ns);
             if config.flags & CLONE_IO != 0 {

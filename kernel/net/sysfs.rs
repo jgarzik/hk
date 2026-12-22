@@ -291,7 +291,7 @@ pub fn netdev_rename_kobject(
 pub fn net_sysfs_init() {
     NET_CLASS.register();
     NET_SYSFS.call_once(|| ());
-    for net in crate::ns::net::all_net_ns() {
+    for net in crate::net::netns::all_net_ns() {
         for n in net.devices() {
             netdev_register_kobject(&n);
         }

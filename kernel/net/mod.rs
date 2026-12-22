@@ -26,7 +26,7 @@
 //! Device core (core/dev.rs: netif_receive_skb, NAPI, softnet/N threads)
 //!         |
 //!         v
-//! Device Driver (modules/net/{virtio_net,e1000,e1000e,r8169}; loopback in ns/net.rs)
+//! Device Driver (modules/net/{virtio_net,e1000,e1000e,r8169}; loopback in net/netns.rs)
 //! ```
 //!
 //! Receive processing never runs in interrupt context: driver ISRs only
@@ -44,7 +44,8 @@
 use crate::util::kalloc::arc_nofail;
 use alloc::sync::Arc;
 
-pub use crate::ns::{INIT_NET_NS, NetNamespace, NetRef, current_net_ns, init_net_ns};
+pub use crate::ns::current_net_ns;
+pub use netns::{INIT_NET_NS, NetNamespace, NetRef, init_net_ns};
 
 pub mod core;
 pub mod csum;
@@ -60,6 +61,7 @@ pub mod inet6;
 pub mod mib;
 pub mod msg;
 pub mod netlink;
+pub mod netns;
 pub mod packet;
 pub mod proc;
 pub mod rtnl;
@@ -105,7 +107,7 @@ pub fn net_ratelimit() -> bool {
 /// Start the per-CPU softnet threads (after scheduling is enabled)
 pub fn start_threads() {
     core::dev::softnet_init();
-    crate::ns::net::net_ns_start();
+    netns::net_ns_start();
     tcp::mem::start();
 }
 
@@ -114,7 +116,7 @@ pub fn init() {
     core::dev::net_dev_init();
     netlink::init();
     core::link_watch::init();
-    crate::ns::net::net_ns_init();
+    netns::net_ns_init();
     netlink::genetlink::init();
     ethtool::netlink::init();
     tcp::mem::init();

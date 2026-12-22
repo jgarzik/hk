@@ -22,9 +22,9 @@ use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags, WRITE_CHUNK}
 use crate::fs::inode::{FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::seq_file::copy_slice_at;
-use crate::net::sysctl::{CtlRef, DEV_DIRS, DevDir, Sel, registered};
+use crate::net::sysctl::{CtlRef, DEV_DIRS, DevDir, NetCtlEntry, Sel, registered};
 use crate::net::{NetNamespace, NetRef};
-use crate::sysctl::Entry;
+use crate::sysctl::{Entry, Perm};
 use crate::task::Cred;
 
 /// Base offset for dynamically allocated `/proc/sys/net/*` inodes, disjoint
@@ -47,7 +47,7 @@ impl SysctlData {
     /// Network namespace id for `d_compare` (Linux `proc_sys_compare`).
     pub(super) fn net_id(&self) -> Option<u64> {
         match self {
-            Self::File(ctl) => ctl.net_id(),
+            Self::File(ctl) => ctl.ns_id(),
             Self::Dir { net, .. } => net.as_ref().map(|n| n.id),
         }
     }
@@ -63,13 +63,11 @@ impl SysctlData {
         }
     }
 
-    fn perm(&self) -> crate::sysctl::Perm {
+    fn perm(&self) -> Perm {
         match self {
             Self::File(ctl) => ctl.perm(),
-            Self::Dir { net, .. } => crate::sysctl::Perm {
-                mode: 0o555,
-                net: net.is_some(),
-            },
+            Self::Dir { net: Some(_), .. } => Perm::with_cap(0o555, crate::task::CAP_NET_ADMIN),
+            Self::Dir { net: None, .. } => Perm::global(0o555),
         }
     }
 }
@@ -256,7 +254,7 @@ fn make_inode(
             )?;
             set_data(
                 &i,
-                ProcfsInodeData::Sysctl(SysctlData::File(Entry::net(ctl, net.passive()))),
+                ProcfsInodeData::Sysctl(SysctlData::File(NetCtlEntry::entry(ctl, net.passive())?)),
             )?;
             i
         }

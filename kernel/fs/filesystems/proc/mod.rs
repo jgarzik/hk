@@ -176,18 +176,18 @@ impl NamespaceType {
         let ns = task_nsproxy(t)?;
         Some(match self {
             Self::Net => NsRef::Net(ns.net_ns.clone()),
-            Self::Uts => NsRef::Uts(ns.uts_ns.clone()),
-            Self::Ipc => NsRef::Ipc(ns.ipc_ns.clone()),
+            Self::Uts => NsRef::Uts(ns.uts_ns.passive().clone()),
+            Self::Ipc => NsRef::Ipc(ns.ipc_ns.passive().clone()),
             Self::Pid => NsRef::Pid(t.get_pid_ns()),
             Self::PidForChildren => {
                 if !crate::task::pidns::has_reaper(&ns.pid_ns) {
                     return None;
                 }
-                NsRef::Pid(ns.pid_ns.clone())
+                NsRef::Pid(ns.pid_ns.passive().clone())
             }
             Self::User => NsRef::User(ns.user_ns.clone()),
-            Self::Mnt => NsRef::Mnt(ns.mnt_ns.clone()),
-            Self::Cgroup => NsRef::Cgroup(ns.cgroup_ns.clone()),
+            Self::Mnt => NsRef::Mnt(ns.mnt_ns.passive().clone()),
+            Self::Cgroup => NsRef::Cgroup(ns.cgroup_ns.passive().clone()),
         })
     }
 

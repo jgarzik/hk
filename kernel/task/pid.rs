@@ -26,7 +26,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
-use crate::ns::{Namespace, PidNamespace};
+use crate::ns::PidNamespace;
 use crate::sync::LockedBy;
 use crate::sync::Spinlock;
 use crate::task::tasklist::GlobalTaskTable;
@@ -157,12 +157,11 @@ pub struct Pid {
     /// the leader carries): what it registered before an exec is not
     /// delivered after it
     exec_gen: AtomicU64,
-    /// Its numbers are hashed and taken, and it holds an active
-    /// reference to the namespace it was made in (Linux alloc_pid's
-    /// ns_ref_active_get): from alloc until the last task leaves it
-    /// (`release_numbers`, Linux free_pid) or it is dropped; protected by
-    /// `PIDMAP_LOCK`.
-    hashed: LockedBy<bool, PidMapTable>,
+    /// Holds an active reference to the PID namespace this `Pid` was made in
+    /// while its numbers are hashed (`Some` from `alloc_pid_nr` until
+    /// `release_numbers`; Linux `alloc_pid`'s `ns_ref_active_get` /
+    /// `free_pid`'s `ns_ref_active_put`). Protected by `PIDMAP_LOCK`.
+    active_ns: LockedBy<Option<crate::ns::NsActive<PidNamespace>>, PidMapTable>,
     /// The hash holds a reference to it (one, taken as it is hashed:
     /// Linux alloc_pid's count), dropped through `put_rcu` once it is
     /// unhashed (`release_numbers`); protected by `PIDMAP_LOCK`.
@@ -501,7 +500,7 @@ pub fn alloc_pid_nr(ns: &Arc<PidNamespace>, set_tid: &[u32]) -> Result<Arc<Pid>,
             session: RcuHListBare::new(),
             wait_pidfd: crate::sync::waitqueue::WaitQueue::new(),
             exec_gen: AtomicU64::new(0),
-            hashed: LockedBy::new(false),
+            active_ns: LockedBy::new(None),
             hash_ref: LockedBy::new(false),
             puts: crate::sync::rcu::RcuPuts::new(),
         }
@@ -523,9 +522,8 @@ pub fn alloc_pid_nr(ns: &Arc<PidNamespace>, set_tid: &[u32]) -> Result<Arc<Pid>,
         }
         // It holds its namespace active until its numbers go back (Linux
         // alloc_pid: ns_ref_active_get, put by free_pid)
-        ns.active_get();
+        *pid.active_ns.access_mut(&mut g) = Some(crate::ns::NsActive::new_initial(ns.clone()));
         TOTAL_FORKS.fetch_add(1, Ordering::Relaxed);
-        *pid.hashed.access_mut(&mut g) = true;
         // The hash's reference, given back by `release_numbers`
         let _ = Arc::into_raw(pid.clone());
         *pid.hash_ref.access_mut(&mut g) = true;
@@ -670,7 +668,7 @@ pub static INIT_STRUCT_PID: spin::Lazy<Arc<Pid>> = spin::Lazy::new(|| {
         session: RcuHListBare::new(),
         wait_pidfd: crate::sync::waitqueue::WaitQueue::new(),
         exec_gen: AtomicU64::new(0),
-        hashed: LockedBy::new(false),
+        active_ns: LockedBy::new(None),
         hash_ref: LockedBy::new(false),
         puts: crate::sync::rcu::RcuPuts::new(),
     })
@@ -802,11 +800,13 @@ impl Pid {
     pub fn release_numbers(&self) -> u64 {
         let mut zapping = 0u64;
         let hash_ref;
+        let active_ns;
         {
             let mut g = PIDMAP_LOCK.lock();
-            if !core::mem::replace(self.hashed.access_mut(&mut g), false) {
+            let Some(ns_guard) = self.active_ns.access_mut(&mut g).take() else {
                 return 0;
-            }
+            };
+            active_ns = ns_guard;
             hash_ref = core::mem::replace(self.hash_ref.access_mut(&mut g), false);
             for (l, u) in self.numbers.iter().enumerate() {
                 zapping |= u64::from(uncount(&u.ns, &mut g)) << l;
@@ -831,7 +831,7 @@ impl Pid {
             u.ns.map.free(u.nr);
         }
         // Linux free_pid: ns_ref_active_put(pid->numbers[level].ns)
-        self.ns().active_put();
+        drop(active_ns);
         if hash_ref {
             // SAFETY: the hash's reference (`alloc_pid_nr`: the
             // `Arc::into_raw` of this Pid), taken back once here
@@ -871,7 +871,7 @@ impl Drop for Pid {
     /// reference until then. Fast-path skips `PIDMAP_LOCK` when already
     /// unhashed (P2-22).
     fn drop(&mut self) {
-        if !*self.hashed.get_mut() {
+        if self.active_ns.get_mut().is_none() {
             return;
         }
         self.release_unlocked();

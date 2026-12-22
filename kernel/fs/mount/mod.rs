@@ -19,6 +19,7 @@ use super::dentry::{Dentry, DentryRef};
 mod api;
 pub mod mntput;
 pub mod mount_api;
+pub mod ns;
 pub mod pnode;
 pub mod syscall;
 mod tree;
@@ -33,6 +34,7 @@ pub use api::*;
 use core::sync::atomic::AtomicBool;
 pub use mntput::MountRef;
 use mntput::{__cleanup_mnt, MNT_NS_INTERNAL, MntOwned};
+pub use ns::{MntNamespace, mnt_ns_same_owner};
 pub use tree::*;
 use tree::{
     KNULLFS, KNULLFS_FILE, check_for_nsfs_mounts, detach_mnt, graft, has_locked_children,

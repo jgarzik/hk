@@ -466,7 +466,7 @@ pub(super) fn instantiate_pde(
             set_data(
                 &inode,
                 ProcfsInodeData::Sysctl(proc_sysctl::SysctlData::File(
-                    crate::sysctl::Entry::Global(ctl),
+                    crate::sysctl::Entry::from_global(ctl)?,
                 )),
             )?;
             Ok(inode)

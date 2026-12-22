@@ -326,7 +326,7 @@ crate::pod!(Sembuf {
 pub fn current_ipc_ns() -> Arc<IpcNamespace> {
     // Get from task's namespace proxy
     if let Some(ns_proxy) = crate::task::current::current().nsproxy() {
-        ns_proxy.ipc_ns.clone()
+        ns_proxy.ipc_ns.passive().clone()
     } else {
         INIT_IPC_NS.clone()
     }

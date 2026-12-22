@@ -7,12 +7,12 @@ use alloc::vec::Vec;
 
 use crate::fs::Path;
 use crate::fs::dentry::{d_path, dentry_path};
+use crate::fs::mount::ns::MntNamespace;
 use crate::fs::mount::{
     MNT_NOATIME, MNT_NODEV, MNT_NODIRATIME, MNT_NOEXEC, MNT_NOSUID, MNT_NOSYMFOLLOW, MNT_READONLY,
     MNT_RELATIME, Mount, MountRef, NsTree, namespace_read, walk,
 };
 use crate::fs::name::mangle;
-use crate::ns::MntNamespace;
 use crate::task::tasklist::TaskRef;
 use crate::util::error::KernelError;
 use alloc::sync::Arc;
@@ -32,7 +32,7 @@ const MOUNTINFO_LINE: usize = 128;
 /// without its fs)
 pub fn task_view(t: &TaskRef) -> Result<MntView, KernelError> {
     let ns = super::task_nsproxy(t)
-        .map(|n| n.mnt_ns.clone())
+        .map(|n| n.mnt_ns.passive().clone())
         .ok_or(KernelError::InvalidArgument)?;
     let fs = crate::fs::get_task_fs(t).ok_or(KernelError::NotFound)?;
     Ok(MntView {

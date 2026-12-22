@@ -110,7 +110,7 @@ pub fn mount_too_revealing(sb: &SuperBlock, mnt_flags: &mut u32) -> bool {
 /// restrictive than `new` in its locked read-only and atime flags, and
 /// no locked submount covering anything but a permanently empty
 /// directory; `new` takes its locked flags. Under NAMESPACE_SEM read.
-fn mnt_already_visible(ns: &crate::ns::MntNamespace, sb: &SuperBlock, new: &mut u32) -> bool {
+fn mnt_already_visible(ns: &super::MntNamespace, sb: &SuperBlock, new: &mut u32) -> bool {
     let Some(root) = ns.get_root() else {
         return false;
     };
@@ -587,7 +587,7 @@ fn commit_one(ns: &mut NsTree, child: MountRef, is_source: bool, root_mp: MpPtr,
     // Propagated into a namespace of another user namespace (Linux:
     // its parent's mnt_ns->user_ns not the destination's)
     let pns = child.parent_in(&*ns).map_or(0, Mount::ns);
-    if pns != dest_ns && !crate::ns::mnt_ns_same_owner(pns, dest_ns) {
+    if pns != dest_ns && !super::mnt_ns_same_owner(pns, dest_ns) {
         lock_mnt_tree(ns, &child);
     }
     let q = {

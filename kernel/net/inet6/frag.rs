@@ -605,7 +605,7 @@ mod tests {
 
     fn test_init() {
         crate::time::timer::init_cpu(0);
-        crate::ns::net::net_ns_init();
+        crate::net::netns::net_ns_init();
         init();
     }
 

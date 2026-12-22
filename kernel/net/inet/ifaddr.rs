@@ -1057,7 +1057,7 @@ fn check_lifetimes() {
     let now = now_ms();
     let mut next_delay: Option<u64> = None;
 
-    for net in crate::ns::net::all_net_ns() {
+    for net in crate::net::netns::all_net_ns() {
         for dev in net.devices() {
             let addrs = dev.in_dev().ifa_list.snapshot();
             for ifa in addrs {

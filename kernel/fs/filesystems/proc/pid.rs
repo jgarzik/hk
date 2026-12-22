@@ -1693,9 +1693,10 @@ fn get_task_cgroup_path(t: &TaskRef) -> Vec<u8> {
     let Some(cgroup) = task_cgroup else {
         return Vec::from(b"/".as_slice());
     };
-    let cgroup_ns = crate::task::current::current()
-        .nsproxy()
-        .map_or_else(|| INIT_CGROUP_NS.clone(), |ns| ns.cgroup_ns.clone());
+    let cgroup_ns = crate::task::current::current().nsproxy().map_or_else(
+        || INIT_CGROUP_NS.clone(),
+        |ns| ns.cgroup_ns.passive().clone(),
+    );
     cgroup_ns.translate_path(&cgroup)
 }
 

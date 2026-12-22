@@ -16,7 +16,8 @@ use alloc::sync::Arc;
 
 use super::{
     CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER,
-    CLONE_NEWUTS, CLONE_NS_FLAGS, INIT_NSPROXY, NsProxy, NsRef, current, switch_task_namespaces,
+    CLONE_NEWUTS, CLONE_NS_FLAGS, INIT_NSPROXY, NsActive, NsProxy, NsRef, current,
+    switch_task_namespaces,
 };
 use crate::fs::FsStruct;
 use crate::task::{CAP_SYS_ADMIN, CAP_SYS_CHROOT, capable};
@@ -115,17 +116,17 @@ impl NsSet {
                 if !core::ptr::eq(a, active) {
                     return Err(KernelError::InvalidArgument);
                 }
-                self.np().pid_ns = p.clone();
+                self.np().pid_ns = NsActive::new_initial(p.clone());
                 Ok(())
             }
             NsRef::Uts(u) => {
                 may_install()?;
-                self.np().uts_ns = u.clone();
+                self.np().uts_ns = NsActive::new_initial(u.clone());
                 Ok(())
             }
             NsRef::Ipc(i) => {
                 may_install()?;
-                self.np().ipc_ns = i.clone();
+                self.np().ipc_ns = NsActive::new_initial(i.clone());
                 Ok(())
             }
             NsRef::Net(n) => {
@@ -135,8 +136,8 @@ impl NsSet {
             }
             NsRef::Cgroup(c) => {
                 may_install()?;
-                if !Arc::ptr_eq(c, &self.nsproxy.cgroup_ns) {
-                    self.np().cgroup_ns = c.clone();
+                if !Arc::ptr_eq(c, self.nsproxy.cgroup_ns.passive()) {
+                    self.np().cgroup_ns = NsActive::new_initial(c.clone());
                 }
                 Ok(())
             }
@@ -159,11 +160,14 @@ impl NsSet {
             .ok_or(KernelError::NoProcess)?;
         let order = [
             (CLONE_NEWUSER, NsRef::User(nsp.user_ns.clone())),
-            (CLONE_NEWNS, NsRef::Mnt(nsp.mnt_ns.clone())),
-            (CLONE_NEWUTS, NsRef::Uts(nsp.uts_ns.clone())),
-            (CLONE_NEWIPC, NsRef::Ipc(nsp.ipc_ns.clone())),
+            (CLONE_NEWNS, NsRef::Mnt(nsp.mnt_ns.passive().clone())),
+            (CLONE_NEWUTS, NsRef::Uts(nsp.uts_ns.passive().clone())),
+            (CLONE_NEWIPC, NsRef::Ipc(nsp.ipc_ns.passive().clone())),
             (CLONE_NEWPID, NsRef::Pid(t.get_pid_ns())),
-            (CLONE_NEWCGROUP, NsRef::Cgroup(nsp.cgroup_ns.clone())),
+            (
+                CLONE_NEWCGROUP,
+                NsRef::Cgroup(nsp.cgroup_ns.passive().clone()),
+            ),
             (CLONE_NEWNET, NsRef::Net(nsp.net_ns.clone())),
         ];
         for (flag, ns) in &order {
@@ -185,7 +189,7 @@ impl NsSet {
             return Err(KernelError::InvalidArgument);
         }
         let root = m.root_path().ok_or(KernelError::NotFound)?;
-        self.np().mnt_ns = m.clone();
+        self.np().mnt_ns = NsActive::new_initial(m.clone());
         if let Some(fs) = &self.fs {
             fs.set_pwd(root.clone());
             fs.set_root(root);

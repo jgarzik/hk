@@ -4,7 +4,6 @@
 //! friends.
 
 use super::current::INIT_TASK;
-use crate::ns::Namespace;
 use crate::sync::SpinRwLock;
 use crate::task::{Cred, Pid, Task, TaskInner, Tid};
 use ::core::sync::atomic::Ordering;
@@ -485,14 +484,11 @@ impl GlobalTaskTable {
     /// its group's thread list where it gets its group
     /// (`install_fork_signal`, `init_fresh_signal_locked`).
     pub fn insert(&mut self, task: TaskRef) {
-        let thread_pid = task.inner().access(self).as_ref().and_then(|i| {
-            // Its credentials' user namespace is active while it is
-            // listed (Linux copy_creds: get_cred_namespaces)
-            if let Some(u) = &i.user_ns {
-                u.active_get();
-            }
-            task.thread_pid.get_protected(self)
-        });
+        let thread_pid = task
+            .inner()
+            .access(self)
+            .as_ref()
+            .and_then(|_| task.thread_pid.get_protected(self));
         // The pid hash names it (Linux attach_pid PIDTYPE_PID), joining
         // the list in this section
         if let Some(p) = &thread_pid {
@@ -593,15 +589,9 @@ impl GlobalTaskTable {
         if release {
             self.detach_thread_pid(&t);
         }
-        // Linux release_task: exit_cred_namespaces (atomics only; the
-        // namespace itself goes with the task, after the unlock)
-        if let Some(u) = t
-            .inner()
-            .access(self)
-            .as_ref()
-            .and_then(|i| i.user_ns.as_ref())
-        {
-            u.active_put();
+        // Linux release_task: exit_cred_namespaces (drops `NsActive<UserNamespace>`)
+        if let Some(i) = t.inner().access_mut(self).as_mut() {
+            i.user_ns = None;
         }
         // Off its group's thread list, its CPU time given to the group,
         // and its handlers gone, under its table's siglock (Linux

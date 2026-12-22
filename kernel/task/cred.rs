@@ -16,7 +16,6 @@ use super::current::{current, current_pid, with_current_cred};
 use super::tasklist::TASKLIST;
 use super::ucount::{Ucount, UcountsRef};
 use super::{Task, flag_nproc_exceeded};
-use crate::ns::Namespace;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
@@ -469,15 +468,14 @@ pub fn switch_cred_namespaces(t: &Task, new: &Arc<crate::ns::UserNamespace>) {
         let Some(mut v) = table.view_mut(t) else {
             return;
         };
-        if v.user_ns.as_ref().is_some_and(|u| Arc::ptr_eq(u, new)) {
+        if v.user_ns
+            .as_ref()
+            .is_some_and(|u| Arc::ptr_eq(u.passive(), new))
+        {
             return;
         }
-        new.active_get();
-        let old = v.user_ns.replace(new.clone());
-        if let Some(o) = &old {
-            o.active_put();
-        }
-        old
+        v.user_ns
+            .replace(crate::ns::NsActive::new_initial(new.clone()))
     };
     drop(old);
 }

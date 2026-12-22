@@ -9,6 +9,7 @@ use super::{
     DumpCtx, DumpCursor, DumpStart, RTM_DELLINK, RTM_NEWLINK, RTNLGRP_LINK, reply, rtnl_notify,
 };
 use crate::net::NetNamespace;
+use crate::net::NetRef;
 use crate::net::device::{NetDevice, addr_assign};
 use crate::net::inet::devconf;
 use crate::net::netlink::attr::{Attrs, Hdr, Msg, NlBuf, align, header};
@@ -18,7 +19,6 @@ use crate::net::rtnl::{self, RtnlGuard};
 use crate::net::uapi::{
     AF_INET, AF_INET6, AF_UNSPEC, IFNAMSIZ, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE,
 };
-use crate::ns::NetRef;
 use crate::util::error::KernelError;
 
 // IFLA_*
@@ -325,10 +325,10 @@ fn ensure_unique_netns(a: &Attrs<'_>, ext: &ExtAck) -> Result<(), KernelError> {
 /// (Linux `rtnl_link_get_net_capable`).
 fn link_get_net(a: &Attrs<'_>) -> Result<Option<NetRef>, KernelError> {
     if let Some(pid) = a.u32(IFLA_NET_NS_PID)? {
-        return Ok(Some(crate::ns::net::get_net_ns_by_pid(pid)?));
+        return Ok(Some(crate::net::netns::get_net_ns_by_pid(pid)?));
     }
     if let Some(fd) = a.u32(IFLA_NET_NS_FD)? {
-        return Ok(Some(crate::ns::net::get_net_ns_by_fd(fd)?));
+        return Ok(Some(crate::net::netns::get_net_ns_by_fd(fd)?));
     }
     if a.has(IFLA_TARGET_NETNSID) {
         return Err(KernelError::InvalidArgument);

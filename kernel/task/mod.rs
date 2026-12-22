@@ -890,14 +890,14 @@ pub struct TaskInner {
     /// `session`'s lists
     pids_linked: bool,
     /// The user namespace of its credentials (Linux
-    /// real_cred->user_ns; hk keeps the namespace itself in the
+    /// `real_cred->user_ns`; hk keeps the namespace itself in the
     /// nsproxy, `NsProxy.user_ns`, which goes at exit): while the task
-    /// is in the task list, zombie included, it holds an active
-    /// reference to it (Linux get_cred_namespaces at fork,
-    /// exit_cred_namespaces at release_task), moved by
-    /// `cred::switch_cred_namespaces`. None for kernel threads (the
-    /// initial one, always active)
-    user_ns: Option<Arc<crate::ns::UserNamespace>>,
+    /// is in the task list, zombie included, this [`NsActive`] guard
+    /// holds an active reference to it (Linux `get_cred_namespaces` at
+    /// fork, `exit_cred_namespaces` at `release_task`), moved by
+    /// `cred::switch_cred_namespaces`. `None` for kernel threads (the
+    /// initial one, always active).
+    user_ns: Option<crate::ns::NsActive<crate::ns::UserNamespace>>,
     // =========================================================================
     // Exit handling (like Linux task_struct exit fields)
     // =========================================================================

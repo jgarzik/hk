@@ -27,8 +27,9 @@ use super::NSFS;
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef};
 use crate::fs::file::{File, FileOps};
 use crate::fs::inode::{Inode, InodeMode, InodeOps};
+use crate::fs::mount::ns::{MntNamespace, mnt_ns_adjoined};
 use crate::fs::path_ref::Path;
-use crate::ns::{MntNamespace, Namespace, NsRef};
+use crate::ns::{ActiveNsRef, NsRef};
 use crate::util::error::KernelError;
 
 use crate::fs::ioctl::{IocDir, IoctlCmd};
@@ -79,7 +80,7 @@ const _: () = assert!(core::mem::size_of::<MntNsInfo>() == MNT_NS_INFO_SIZE_VER0
 /// Copy struct mnt_ns_info for `m` to `to`, the first `usize` bytes the
 /// caller knows of (Linux copy_ns_info_to_user): size, mounts but the
 /// root, id
-fn copy_ns_info(m: &crate::ns::MntNamespace, to: u64, usize: usize) -> Result<(), KernelError> {
+fn copy_ns_info(m: &MntNamespace, to: u64, usize: usize) -> Result<(), KernelError> {
     use crate::util::pod::IntoBytes;
     let size = usize.min(MNT_NS_INFO_SIZE_VER0);
     let info = MntNsInfo {
@@ -129,12 +130,12 @@ fn pidns_ioctl(ns: &NsRef, cmd: u32, arg: u64) -> Result<i64, KernelError> {
 /// new O_CLOEXEC descriptor, with its struct mnt_ns_info copied to
 /// `to` first (EFAULT leaves no descriptor)
 fn mnt_ns_adjoined_fd(
-    m: &crate::ns::MntNamespace,
+    m: &MntNamespace,
     previous: bool,
     to: u64,
     usize: usize,
 ) -> Result<i64, KernelError> {
-    let next = crate::ns::mnt_ns_adjoined(m.id(), previous)?;
+    let next = mnt_ns_adjoined(m.id(), previous)?;
     let fd = crate::fs::io::get_unused_fd_flags(crate::task::FD_CLOEXEC)?;
     let file = ns_file(NsRef::Mnt(next.clone()))?;
     copy_ns_info(&next, to, usize)?;
@@ -277,26 +278,19 @@ pub static NS_DENTRY_OPS: DentryOps = DentryOps {
     ..DentryOps::NONE
 };
 
-/// A namespace file inode's private data (Linux i_private): the
-/// namespace, held until the inode goes, and an active reference to
-/// it, taken as the inode is made (Linux nsfs_init_inode: one made for
-/// an inactive namespace, as SIOCGSKNS's, brings it and its owners back
-/// to life) and put as it goes (Linux nsfs_evict, synchronously in
-/// `evict_inode` so dropping a `MntNamespace` never runs in an RCU callback).
-struct NsInode(crate::sync::Spinlock<Option<NsRef>>);
+/// A namespace file inode's private data (Linux `i_private`): holds an
+/// [`ActiveNsRef`] (`NsActive<T>` guard) until `evict_inode` (synchronously
+/// in thread context so dropping a `MntNamespace` never runs in an RCU
+/// callback) or drop. Creating one for an inactive namespace (e.g., via
+/// `NS_MNT_GET_NEXT`) brings it and its owners back to life automatically,
+/// and releasing it puts the active reference exactly once.
+struct NsInode(crate::sync::Spinlock<Option<ActiveNsRef>>);
 
 impl NsInode {
     fn new(ns: NsRef) -> Self {
-        ns.active_get();
-        Self(crate::sync::Spinlock::new(Some(ns)))
-    }
-}
-
-impl Drop for NsInode {
-    fn drop(&mut self) {
-        if let Some(ns) = self.0.get_mut().take() {
-            ns.active_put();
-        }
+        Self(crate::sync::Spinlock::new(Some(ActiveNsRef::from_ns_ref(
+            ns,
+        ))))
     }
 }
 
@@ -314,10 +308,7 @@ impl InodeOps for NsInodeOps {
 
     fn evict_inode(&self, inode: &Inode) {
         let ns = inode.data::<NsInode>().and_then(|n| n.0.lock().take());
-        if let Some(ns) = ns {
-            ns.active_put();
-            drop(ns);
-        }
+        drop(ns);
     }
 }
 
@@ -326,7 +317,12 @@ static NS_INODE_OPS: NsInodeOps = NsInodeOps;
 /// The namespace an nsfs inode holds (Linux get_proc_ns), None for
 /// any other inode
 pub fn get_proc_ns(inode: &Inode) -> Option<NsRef> {
-    inode.data::<NsInode>()?.0.lock().clone()
+    inode
+        .data::<NsInode>()?
+        .0
+        .lock()
+        .as_ref()
+        .map(ActiveNsRef::to_ns_ref)
 }
 
 /// `file` is a namespace file (Linux proc_ns_file: its f_op)

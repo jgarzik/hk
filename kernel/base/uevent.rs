@@ -92,7 +92,7 @@ fn send(
         msg.extend_from_slice(v);
         msg.push(0);
     }
-    crate::ns::net::for_each_net(|net| {
+    crate::net::netns::for_each_net(|net| {
         if ns == 0 || net.id == ns {
             netlink::broadcast(
                 net,

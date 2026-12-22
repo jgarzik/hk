@@ -1122,7 +1122,7 @@ mod tests {
         INIT.call_once(|| {
             crate::time::timer::init_cpu(0);
             dev::net_dev_init();
-            crate::ns::net::net_ns_init();
+            crate::net::netns::net_ns_init();
             crate::net::tcp::table::init();
             crate::net::tcp::tsq::init();
             crate::net::inet::arp::arp_init();

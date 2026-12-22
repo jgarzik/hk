@@ -4039,7 +4039,7 @@ sysfs entries, devtmpfs nodes, uevents) under the disk's `open_mutex`:
 sequentially, never nested). Their attributes read the block device
 without it.
 
-uevents (base/uevent.rs) broadcast under `ns::net::NET_NAMESPACE_LIST`
+uevents (base/uevent.rs) broadcast under `net::netns::NET_NAMESPACE_LIST`
 (sleeping `sync::RwSem`, Linux net_namespace_list under net_rwsem: read
 by `for_each_net` and the sysfs setup's snapshot, which registers
 devices and so sends uevents after releasing it; written at namespace
@@ -4118,7 +4118,7 @@ of its namespace under MOUNT_LOCK.
 
 | Field | Type | Purpose |
 |-------|------|---------|
-| `MntNamespace.root` (`ns/mod.rs`) | `RwLock<Option<MountRef>>` | Root of the namespace's mount tree (one per mount namespace) |
+| `MntNamespace.root` (`fs/mount/ns.rs`) | `RwLock<Option<MountRef>>` | Root of the namespace's mount tree (one per mount namespace) |
 | `Mount.mnt_parent` | `AtomicPtr<Mount>` (a `Weak::into_raw`) | Parent mount (Linux mnt_parent; no reference: `get_parent` takes one with `try_get_mnt`): no lock of its own, written under NAMESPACE_SEM write and `MOUNT_LOCK` write (`attach_mnt`'s mnt_set_mountpoint, `detach_mnt`, `put_mnt_ns`, a teardown's `unhang_children`), read under either (`parent_in`, `get_parent`, `up`), or under an RCU read guard checked by MOUNT_LOCK's sequence (`up_rcu`, `__lookup_mnt`) |
 | `Mount.mnt_mountpoint` | `AtomicPtr<Dentry>` | Where it is mounted (Linux mnt_mountpoint): no reference, the dentry pinned by its `Mountpoint` (m_dentry) while set; set and cleared with `mnt_parent` in one MOUNT_LOCK write section (a teardown's `unhang_children` too, its last mountpoints to `NsTree.ex_mountpoints`), or for a mount torn down off its parent cleared under MOUNT_LOCK's locking read just before its mountpoint is put (`put_mountpoint`); `get_mountpoint` takes a reference under an RCU read guard (`DentryRef::try_get`) |
 | `Mount.mnt_mp` | `AtomicPtr<Mountpoint>` | Its mountpoint (Linux mnt_mp), which counts it: set and cleared with `mnt_mountpoint` (`set_mountpoint`, `take_mountpoint`), read under NAMESPACE_SEM or MOUNT_LOCK while the mount has a parent (`mp_in`: copy_tree attaches a copy on its source's, pivot_root pins the old root's) |
@@ -4874,8 +4874,9 @@ Fallback:** if scheduling is not yet enabled, page locking spins.
 ### 3.4 Namespaces
 
 **Location:** `ns/mod.rs`, `ns/uts.rs`, `ns/user.rs`, `ns/pid.rs`,
-`ns/cgroup.rs`, `ns/net.rs`, `ns/inum.rs`, `ns/common.rs`, `ns/tree.rs`,
-`ns/setns.rs`, `ns/listns.rs`, `fs/filesystems/pseudo/nsfs.rs`
+`ns/cgroup.rs`, `ns/inum.rs`, `ns/common.rs`, `ns/tree.rs`,
+`ns/setns.rs`, `ns/listns.rs`, `fs/mount/ns.rs`, `net/netns.rs`,
+`fs/filesystems/pseudo/nsfs.rs`
 
 The namespace subsystem follows Linux's `nsproxy` pattern, where each task has
 a reference to an `NsProxy` that holds pointers to its namespaces. Multiple
@@ -4887,17 +4888,16 @@ tasks can share the same `NsProxy` (e.g., threads created without CLONE_NEW* fla
 |----------|------|---------|
 | `Task.nsproxy` | `Option<Arc<NsProxy>>` under `Task.alloc_lock` | The task's namespaces |
 | `UtsNamespace.name` | `RwLock<NewUtsname>` | Per-namespace UTS data |
-| `MntNamespace.root` | `RwLock<Option<MountRef>>` | Mount tree root (3.3) |
+| `MntNamespace.root` (`fs/mount/ns.rs`) | `RwLock<Option<MountRef>>` | Mount tree root (3.3) |
 | `UserNamespace.uid_map.extents` | `RwLock<Vec<UidGidExtent>>` | UID mapping extents |
 | `UserNamespace.gid_map` | `RwLock<GidMapState>` | GID mapping extents and `setgroups_denied` (updated atomically together) |
 | `PidNamespace.alloc` | `LockedBy<u32, PidMapTable>` under `PIDMAP_LOCK` | Pid count, `NS_ADDING`, `NS_INIT` (3.1.1) |
 | `PidNamespace.reaper`, `reboot` | `TableCell` (TASKLIST) | Child reaper, reboot(2) status (3.1.1) |
-| `NET_NAMESPACE_LIST` | `SpinRwLock<Vec<Arc<NetNamespace>>>` | All live network namespaces; written under RTNL (`NetNamespace::attach` publishes only after loopback registration; `cleanup_net` unlists under write lock before dropping) |
+| `NET_NAMESPACE_LIST` (`net/netns.rs`) | `RwSem<Vec<Weak<NetNamespace>>>` | All live network namespaces; written under RTNL (`NetNamespace::attach` publishes only after loopback registration; `cleanup_net` unlists under write lock before dropping) |
 | `ns::tree` `NS_TREE` | `IrqSpinlock<Trees>` leaf, global | Every namespace of every type by `ns_id` (Linux ns_tree_lock, a seqlock, and ns_unified_root, the per-type roots, each user namespace's ns_owner_root, here one tree keyed by (owner id, id)): each entry a `Weak` (a network namespace's passive) and its owner's id. Global as Linux's: a lookup by id must see every namespace. `tree::add` lists a namespace once made whole, its three nodes allocated before it is made (`tree::Nodes`: creation fails with ENOMEM, the insert cannot); `tree::remove` takes it out where its last reference goes (`NsCommon`'s drop; a network namespace's `cleanup_net` under NET_NAMESPACE_LIST write, a mount namespace's drop before its unmount), so in any context, hence IRQ-safe; the nodes are freed after the unlock. Lookups and walks (`lookup`, `lookup_at`, `adjoined`, `adjoined_any`, `walk`) upgrade a `Weak` under it (an atomic) and check the namespace (`Strong::get`: in active use, Linux ns_get_unless_inactive, and a network namespace's counted reference, `get_net`) or drop the reference only after the unlock. Under it nothing is allocated, freed or dropped and no lock taken: innermost, below any lock a namespace's last put may run under |
 | `NsCommon.linked` | `AtomicBool` under `NS_TREE` | The namespace is in the tree (Linux !RB_EMPTY_NODE(ns_tree_node)): set by `tree::add`, cleared by `tree::remove`, both under `NS_TREE`; `NsCommon`'s drop reads it with exclusive access and takes the lock only if set |
-| `NsCommon.active` | `AtomicU32` (no lock) | Active references (Linux __ns_ref_active, an atomic_t), changed lock-free in any context, TASKLIST and PIDMAP_LOCK-free paths included (`Namespace::active_get`/`active_put`): a first one takes one on the owning user namespace and a last puts it, walking up the owners (each kept in memory by its child's `Arc`); 1 and never changed for an initial namespace. Held by an installed nsproxy for each namespace but the user one (`NsProxy.active`), by a listed task for its credentials' user namespace (`TaskInner.user_ns`), by a `Pid` for its namespace (alloc to `release_numbers`) and by an nsfs inode (`NsInode`, made to dropped). `tree`'s hand-out reads it after the unlock, racily, as Linux |
-| `NsProxy.active` | `bool` (no lock) | It holds its namespaces' active references (Linux deactivate_nsproxy vs nsproxy_free): set once by `activate` at install (`init_task_ns`) while the `Arc` is still unique, read by its drop |
-| `TaskInner.user_ns` | `TableCell` (TASKLIST) | The user namespace whose active reference the task holds while listed (Linux real_cred->user_ns: get_cred_namespaces, exit_cred_namespaces): taken in `GlobalTaskTable::insert`, put in `remove_task`, moved by `switch_cred_namespaces` (the task itself, TASKLIST write; the old `Arc` dropped after) |
+| `NsCommon.active` | `AtomicU32` (no lock) | Active references (Linux `__ns_ref_active`, an `atomic_t`), exclusively managed via the RAII guard `NsActive<T>` (`ns/common.rs`, with `NetRef = NsActive<NetNamespace>`), changed lock-free in any context (`TASKLIST` and `PIDMAP_LOCK` paths included): a first active ref takes one on the owning user namespace and the last puts it, walking up the owners (each kept in memory by its child's `Arc`), then invokes `Namespace::on_last_active` (`NetNamespace` queues `cleanup_net`); 1 and never changed for an initial namespace. Held by `NsProxy` for each non-user namespace (`NsActive<T>` fields), by a listed task for its credentials' user namespace (`TaskInner.user_ns: Option<NsActive<UserNamespace>>`), by a hashed `Pid` (`Pid.active_ns: LockedBy<Option<NsActive<PidNamespace>>, PidMapTable>`), by an nsfs inode (`NsInode` holding `ActiveNsRef`), and by network sockets/procfs handles (`NetRef`). `NsActive::try_new` uses a CAS loop that fails once the count reaches 0; `tree`'s hand-out reads it after the unlock, racily, as Linux |
+| `TaskInner.user_ns` | `TableCell` (`TASKLIST`), `Option<NsActive<UserNamespace>>` | The user namespace whose active reference the task holds while listed (Linux `real_cred->user_ns`: `get_cred_namespaces`, `exit_cred_namespaces`): wrapped in `NsActive<UserNamespace>` at fork, dropped in `unhash`, and replaced by `switch_cred_namespaces` (the task itself, `TASKLIST` write; the old `NsActive` dropped after unlocking) |
 | `NsCommon.stashed` | `AtomicPtr<Dentry>` (no lock) | The namespace's nsfs dentry while one lives, no reference (Linux ns->stashed): set by a compare-exchange from null (`ns_get_path`; the loser drops its own dentry and retries), cleared by a compare-exchange from that dentry in its kill (`DentryOps.d_prune`, Linux ns_prune_dentry) before its memory's grace period starts; a reader loads it and takes a reference under an RCU read guard (`DentryRef::try_get`, Linux lockref_get_not_dead) |
 
 `CgroupNamespace`, and a `PidNamespace`'s level, parent and number
@@ -6227,7 +6227,7 @@ Rules:
 
 #### Network Subsystem
 
-**Location:** `net/`, `net/core/dev.rs`, `ns/net.rs`
+**Location:** `net/`, `net/core/dev.rs`, `net/netns.rs`
 
 **Execution model (NAPI-like, no softirqs).** No protocol code runs in
 interrupt context. A NIC ISR only reads/acks its interrupt cause, masks the

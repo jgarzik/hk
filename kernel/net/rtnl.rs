@@ -1066,7 +1066,7 @@ mod tests {
         use crate::net::inet6::ndisc::ndisc_init_for_test;
 
         crate::time::timer::init_cpu(0);
-        crate::ns::net::net_ns_init();
+        crate::net::netns::net_ns_init();
         let arp = arp_init_for_test();
         let nd = ndisc_init_for_test();
         let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
@@ -1133,7 +1133,7 @@ mod tests {
         use crate::net::netlink::{NETLINK_ROUTE, NlSock};
         use crate::net::uapi::{AF_INET, AF_INET6};
 
-        crate::ns::net::net_ns_init();
+        crate::net::netns::net_ns_init();
         let old_net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
         let target = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
         let grp_mask = (1u64 << (RTNLGRP_IPV4_NETCONF - 1)) | (1u64 << (RTNLGRP_IPV6_NETCONF - 1));
@@ -1194,7 +1194,7 @@ mod tests {
         );
 
         crate::time::timer::init_cpu(0);
-        crate::ns::net::net_ns_init();
+        crate::net::netns::net_ns_init();
         let arp = arp_init_for_test();
         let nd = ndisc_init_for_test();
         let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();

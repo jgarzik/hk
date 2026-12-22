@@ -204,7 +204,7 @@ pub fn init() {
     super::metrics::init();
     // Linux tcp_sk_init(init_net) -> tcp_set_hashinfo, after tcp_init
     // sized the table: the initial namespace was made before it
-    crate::ns::net::init_net_ns()
+    crate::net::netns::init_net_ns()
         .sysctl
         .tcp_max_syn_backlog
         .store(max_syn_backlog(), Ordering::Relaxed);
